@@ -708,6 +708,50 @@ fn clearing_a_range_also_removes_its_whole_files_before_compacting() {
     assert_eq!(scan(&mut lsm, &mut disk, &v, b"a", b"b", ts(99, 0)).len(), 200);
 }
 
+#[test]
+fn a_range_that_comes_back_after_a_drop_is_seen_whole_at_the_newest_mark() {
+    // A clearing's tombstones lie at the newest mark (`CLEARED`), so a read at that mark, as the
+    // ranges' readers of "the newest version" do (the recount of the counts, the local keys), does
+    // not see what they cover. A drop leaves them until an ordinary compaction collects them; a
+    // range that comes back to the core before that must not land under them. The ingestion
+    // refuses an interval a tombstone covers, the embedder clears it (which compacts the
+    // tombstones away), and then everything that comes in, and every write after it, shows at
+    // the newest mark.
+    let newest = Hlc { physical: u64::MAX, logical: u32::MAX };
+    let cfg = LsmConfig { compaction_bytes_per_sec: 1 << 40, codec: Codec::None, ..small() };
+    let intervals = vec![(b"k".to_vec(), b"l".to_vec())];
+    let (mut disk, mut a_disk) = (MemDisk::new(), MemDisk::new());
+    let mut lsm = two_ranges(&cfg, &mut disk);
+    let id = lsm.drop_range(G, intervals.clone());
+    assert_eq!(lsm.run_io(&mut disk, Nanos::ZERO).cleared, vec![id]);
+    let v = lsm.view();
+    assert_eq!(scan(&mut lsm, &mut disk, &v, b"k", b"l", newest).len(), 0, "dropped");
+    // The range comes back with other data.
+    let mut a = open(&cfg, &mut a_disk);
+    for i in 0..100u64 {
+        a.put(G, i + 1, &key(i), ts(50, 0), b"back").unwrap();
+    }
+    let files = export(&mut a, &mut a_disk, b"k", b"l", ts(99, 0));
+    let files = send(&files, &mut a_disk, &mut disk);
+    let id = lsm.ingest_range(files.clone(), intervals.clone(), (G, 100));
+    assert_eq!(
+        lsm.run_io(&mut disk, Nanos::ZERO).ingested,
+        vec![(id, Err(LsmError::IngestOverlap))],
+        "the drop's tombstones still cover the interval"
+    );
+    let id = lsm.clear_range(G, intervals.clone());
+    assert_eq!(lsm.run_io(&mut disk, Nanos::ZERO).cleared, vec![id]);
+    let id = lsm.ingest_range(files, intervals, (G, 100));
+    assert_eq!(lsm.run_io(&mut disk, Nanos::ZERO).ingested, vec![(id, Ok(()))]);
+    lsm.put(G, 101, &key(5), ts(60, 0), b"after").unwrap();
+    let v = lsm.view();
+    assert_eq!(scan(&mut lsm, &mut disk, &v, b"k", b"l", newest).len(), 100);
+    assert_eq!(get(&mut lsm, &mut disk, &v, &key(5), newest).map(|r| r.3), Some(b"after".to_vec()));
+    assert_eq!(get(&mut lsm, &mut disk, &v, &key(6), newest).map(|r| r.3), Some(b"back".to_vec()));
+    // The other range kept its data.
+    assert_eq!(scan(&mut lsm, &mut disk, &v, b"a", b"b", newest).len(), 200);
+}
+
 /// Large documents in value files (FR-034): an export to another node writes each value with its
 /// key, so its files travel alone; the receiving LSM puts them in value files of its own when it
 /// compacts them.
