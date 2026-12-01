@@ -604,6 +604,7 @@ fn nth_set_bit_from_end(bits: &BooleanBuffer, n: usize) -> Option<usize> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::physical::expressions::{Column, Literal};

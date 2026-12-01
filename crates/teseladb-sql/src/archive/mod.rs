@@ -117,8 +117,13 @@ pub fn files_to_read(
     // The faulty variant `archive_read_before_release` (025 FR-088, T159) also reads the files of windows released
     // above the mark, whose local documents the read still sees: the simulator's `sql-archive` workload gets those
     // rows twice.
-    let released_by =
-        |mark: Hlc| mark <= read || cfg!(teseladb_bug = "archive_read_before_release");
+    #[cfg(not(teseladb_bug = "archive_read_before_release"))]
+    let released_by = |mark: Hlc| mark <= read;
+    #[cfg(teseladb_bug = "archive_read_before_release")]
+    let released_by = |mark: Hlc| {
+        let _ = (mark, read);
+        true
+    };
     for frozen in range.frozen() {
         for released in frozen.released.iter().filter(|r| released_by(r.mark)) {
             let Some(keys) = intersect(&released.span, scan) else { continue };

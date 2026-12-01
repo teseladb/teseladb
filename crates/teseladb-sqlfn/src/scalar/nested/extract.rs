@@ -1022,6 +1022,7 @@ where
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{
         array_element_udf, general_array_any_value, general_array_element,

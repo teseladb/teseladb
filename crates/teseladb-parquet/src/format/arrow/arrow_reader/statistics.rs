@@ -2131,4 +2131,179 @@ impl<'a> StatisticsConverter<'a> {
     }
 }
 
-// See tests in parquet/tests/arrow_reader/statistics.rs
+// The converter's tests over whole files are in tests/format_arrow_reader/statistics.rs; these drive the
+// conversions of decimals and dates from each physical type directly.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::basic::BoundaryOrder;
+    use crate::format::data_type::{ByteArray, FixedLenByteArray};
+    use crate::format::file::page_index::column_index::{
+        ByteArrayColumnIndex, PrimitiveColumnIndex,
+    };
+    use teseladb_columns::array::Array;
+
+    /// The big-endian two's complement of `v` in `width` bytes, as the format stores a decimal.
+    fn be(v: i64, width: usize) -> Vec<u8> {
+        v.to_be_bytes()[8 - width..].to_vec()
+    }
+
+    const MIN: i64 = -300;
+    const MAX: i64 = 1_234;
+
+    fn int32_index() -> ColumnIndexMetaData {
+        let (min, max) = ((MIN as i32).to_le_bytes(), (MAX as i32).to_le_bytes());
+        ColumnIndexMetaData::INT32(
+            PrimitiveColumnIndex::try_new(
+                vec![false],
+                BoundaryOrder::UNORDERED,
+                None,
+                None,
+                None,
+                None,
+                vec![&min[..]],
+                vec![&max[..]],
+            )
+            .unwrap(),
+        )
+    }
+
+    fn int64_index() -> ColumnIndexMetaData {
+        let (min, max) = (MIN.to_le_bytes(), MAX.to_le_bytes());
+        ColumnIndexMetaData::INT64(
+            PrimitiveColumnIndex::try_new(
+                vec![false],
+                BoundaryOrder::UNORDERED,
+                None,
+                None,
+                None,
+                None,
+                vec![&min[..]],
+                vec![&max[..]],
+            )
+            .unwrap(),
+        )
+    }
+
+    /// The index of a decimal stored as bytes: variable length when `fixed` is false.
+    fn bytes_index(fixed: bool) -> ColumnIndexMetaData {
+        let (min, max) = (be(MIN, 2), be(MAX, 2));
+        let index = ByteArrayColumnIndex::try_new(
+            vec![false],
+            BoundaryOrder::UNORDERED,
+            None,
+            None,
+            None,
+            None,
+            vec![&min[..]],
+            vec![&max[..]],
+        )
+        .unwrap();
+        if fixed {
+            ColumnIndexMetaData::FIXED_LEN_BYTE_ARRAY(index)
+        } else {
+            ColumnIndexMetaData::BYTE_ARRAY(index)
+        }
+    }
+
+    /// The page minimum and maximum of `index` as `data_type`, as signed integers.
+    fn page_bounds(data_type: &DataType, index: &ColumnIndexMetaData) -> (i128, i128) {
+        let physical = match index {
+            ColumnIndexMetaData::INT32(_) => PhysicalType::INT32,
+            ColumnIndexMetaData::INT64(_) => PhysicalType::INT64,
+            ColumnIndexMetaData::BYTE_ARRAY(_) => PhysicalType::BYTE_ARRAY,
+            _ => PhysicalType::FIXED_LEN_BYTE_ARRAY,
+        };
+        let pages = || std::iter::once((1, Some(index)));
+        let min = min_page_statistics(data_type, pages(), Some(physical)).unwrap();
+        let max = max_page_statistics(data_type, pages(), Some(physical)).unwrap();
+        (integer(&min), integer(&max))
+    }
+
+    /// The one value of `array` as an integer, whatever its decimal or date type.
+    fn integer(array: &ArrayRef) -> i128 {
+        assert_eq!(array.len(), 1);
+        let any = array.as_any();
+        if let Some(a) = any.downcast_ref::<Decimal32Array>() {
+            return i128::from(a.value(0));
+        }
+        if let Some(a) = any.downcast_ref::<Decimal64Array>() {
+            return i128::from(a.value(0));
+        }
+        if let Some(a) = any.downcast_ref::<Decimal128Array>() {
+            return a.value(0);
+        }
+        if let Some(a) = any.downcast_ref::<Decimal256Array>() {
+            return a.value(0).as_i128();
+        }
+        match any.downcast_ref::<Date64Array>() {
+            Some(a) => i128::from(a.value(0)),
+            None => panic!("not a decimal or a date: {:?}", array.data_type()),
+        }
+    }
+
+    /// The page bounds of a decimal come from any physical type it may be stored as: integers, or the
+    /// big-endian bytes of the format, sign-extended to the decimal's width.
+    #[test]
+    fn page_bounds_of_decimals_are_read_from_every_physical_type() {
+        let expected = (i128::from(MIN), i128::from(MAX));
+        for data_type in [
+            DataType::Decimal32(9, 2),
+            DataType::Decimal64(18, 2),
+            DataType::Decimal128(38, 2),
+            DataType::Decimal256(76, 2),
+        ] {
+            for index in [int32_index(), int64_index(), bytes_index(false), bytes_index(true)] {
+                assert_eq!(page_bounds(&data_type, &index), expected, "{data_type:?} {index:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn page_bounds_of_dates_in_milliseconds_are_read_from_days_or_milliseconds() {
+        const MS_PER_DAY: i128 = 24 * 60 * 60 * 1000;
+        let days = page_bounds(&DataType::Date64, &int32_index());
+        assert_eq!(days, (i128::from(MIN) * MS_PER_DAY, i128::from(MAX) * MS_PER_DAY));
+        let millis = page_bounds(&DataType::Date64, &int64_index());
+        assert_eq!(millis, (i128::from(MIN), i128::from(MAX)));
+    }
+
+    /// The row group bounds of a decimal stored as bytes, variable or fixed, read as the decimal's width.
+    #[test]
+    fn row_group_bounds_of_decimals_stored_as_bytes_are_sign_extended() {
+        let variable = ParquetStatistics::byte_array(
+            Some(ByteArray::from(be(MIN, 2))),
+            Some(ByteArray::from(be(MAX, 2))),
+            None,
+            Some(0),
+            false,
+        );
+        let fixed = ParquetStatistics::fixed_len_byte_array(
+            Some(FixedLenByteArray::from(be(MIN, 2))),
+            Some(FixedLenByteArray::from(be(MAX, 2))),
+            None,
+            Some(0),
+            false,
+        );
+        for data_type in [
+            DataType::Decimal32(9, 2),
+            DataType::Decimal64(18, 2),
+            DataType::Decimal128(38, 2),
+            DataType::Decimal256(76, 2),
+        ] {
+            for (stats, physical) in [
+                (&variable, PhysicalType::BYTE_ARRAY),
+                (&fixed, PhysicalType::FIXED_LEN_BYTE_ARRAY),
+            ] {
+                let min = min_statistics(&data_type, std::iter::once(Some(stats)), Some(physical));
+                let max = max_statistics(&data_type, std::iter::once(Some(stats)), Some(physical));
+                let bounds = (integer(&min.unwrap()), integer(&max.unwrap()));
+                assert_eq!(
+                    bounds,
+                    (i128::from(MIN), i128::from(MAX)),
+                    "{data_type:?} {physical:?}"
+                );
+            }
+        }
+    }
+}

@@ -548,6 +548,7 @@ fn append_substr_view(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::array::{
         Array, ArrayRef, AsArray, Int64Array, StringArray, StringViewArray,

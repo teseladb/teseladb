@@ -132,6 +132,7 @@ impl ScalarUDFImpl for GreatestFunc {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use crate::scalar::core;
     use teseladb_columns::datatypes::DataType;

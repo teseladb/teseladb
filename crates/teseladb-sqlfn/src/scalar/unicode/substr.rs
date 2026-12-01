@@ -385,6 +385,7 @@ fn generic_string_substr<T: OffsetSizeTrait>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::rc::Rc;
 

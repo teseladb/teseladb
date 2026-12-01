@@ -273,6 +273,7 @@ fn initcap_string(input: &str, container: &mut String) {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::scalar::unicode::initcap::InitcapFunc;
     use crate::scalar::utils::test::{sliced_byte_array, test_function};

@@ -191,6 +191,7 @@ pub fn register_all(registry: &mut dyn FunctionRegistry) -> Result<()> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::aggregate::all_default_aggregate_functions;
     use crate::aggregate::approx_distinct::approx_distinct_udaf;

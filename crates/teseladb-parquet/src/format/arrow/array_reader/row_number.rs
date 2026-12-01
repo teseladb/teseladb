@@ -328,8 +328,11 @@ mod tests {
 
         // Select only row groups WITH ordinals — must still fail.
         let selected = vec![&metadata.row_groups()[0], &metadata.row_groups()[2]];
-        let Err(err) = RowNumberReader::try_new(&metadata, selected.into_iter()) else {
-            panic!("mixed ordinals with ordinal-only selection must fail");
+        let err = match RowNumberReader::try_new(&metadata, selected.into_iter()) {
+            Err(err) => err,
+            _ => {
+                panic!("mixed ordinals with ordinal-only selection must fail");
+            }
         };
         assert!(
             err.to_string().contains("inconsistent row-group ordinals"),
@@ -348,8 +351,11 @@ mod tests {
     fn test_no_ordinals_error() {
         let metadata = create_test_parquet_metadata_opt(vec![(None, 2), (None, 2)]);
         let selected = vec![&metadata.row_groups()[0]];
-        let Err(err) = RowNumberReader::try_new(&metadata, selected.into_iter()) else {
-            panic!("row numbers without any ordinals must fail");
+        let err = match RowNumberReader::try_new(&metadata, selected.into_iter()) {
+            Err(err) => err,
+            _ => {
+                panic!("row numbers without any ordinals must fail");
+            }
         };
         assert!(err.to_string().contains("missing ordinal field"), "unexpected error: {err}");
     }

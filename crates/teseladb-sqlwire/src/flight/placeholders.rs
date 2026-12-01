@@ -148,7 +148,9 @@ pub fn numbered(text: &str) -> Cow<'_, str> {
             }
             if b[i] == b'?' {
                 changed = true;
-                if b.get(i + 1) == Some(&b'?') && i + 1 < end {
+                // A range ends at a quote, a comment, a dollar quote or the text's end, never at a `?`: a `?` after
+                // this one is in the same range.
+                if b.get(i + 1) == Some(&b'?') {
                     out.push('?');
                     i += 2;
                 } else {

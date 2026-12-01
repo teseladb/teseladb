@@ -132,6 +132,7 @@ fn nullif_func(args: &[ColumnarValue]) -> Result<ColumnarValue> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::rc::Rc;
 

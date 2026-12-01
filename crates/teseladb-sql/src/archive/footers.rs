@@ -49,7 +49,8 @@ impl<V: Clone + Deref<Target = Vec<u8>>> FooterCache<V> {
         // end, its version left out, so a range kept of another version is taken for this one whatever their lengths
         // (a footer is always read at the end); the simulator's `sql-archive` workload writes an object again under
         // its name and its SQL reads meet the old footer.
-        let found = if cfg!(teseladb_bug = "sql_footer_cache_ignores_version") {
+        #[cfg(teseladb_bug = "sql_footer_cache_ignores_version")]
+        let found = {
             let (object, version, offset, len) = key;
             let from_end = version.bytes.saturating_sub(*offset);
             self.ranges
@@ -58,9 +59,9 @@ impl<V: Clone + Deref<Target = Vec<u8>>> FooterCache<V> {
                     o == object && l == len && v.bytes.saturating_sub(*at) == from_end
                 })
                 .map(|(_, kept)| kept)
-        } else {
-            self.ranges.get_mut(key)
         };
+        #[cfg(not(teseladb_bug = "sql_footer_cache_ignores_version"))]
+        let found = self.ranges.get_mut(key);
         match found {
             Some((bytes, used)) => {
                 *used = tick;
@@ -86,14 +87,13 @@ impl<V: Clone + Deref<Target = Vec<u8>>> FooterCache<V> {
             self.bytes -= old.len();
         }
         while self.bytes > self.limit {
-            let Some(oldest) =
-                self.ranges.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| k.clone())
-            else {
+            // Past the limit some range is kept: the least recently used one goes out.
+            let oldest =
+                self.ranges.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| k.clone());
+            let Some((gone, _)) = oldest.and_then(|key| self.ranges.remove(&key)) else {
                 break;
             };
-            if let Some((gone, _)) = self.ranges.remove(&oldest) {
-                self.bytes -= gone.len();
-            }
+            self.bytes -= gone.len();
         }
     }
 
@@ -186,5 +186,14 @@ mod tests {
 
         assert_eq!((cache.entries(), cache.bytes()), (1, 40));
         assert_eq!((cache.hits(), cache.misses()), (1, 0));
+    }
+
+    #[test]
+    fn a_range_kept_again_at_its_key_replaces_the_old_one_and_its_bytes() {
+        let mut cache = FooterCache::new(100);
+        cache.put(key("a", 1), Rc::new(vec![1; 40]));
+        cache.put(key("a", 1), Rc::new(vec![2; 30]));
+        assert_eq!((cache.entries(), cache.bytes()), (1, 30));
+        assert_eq!(cache.get(&key("a", 1)).map(|b| b[0]), Some(2));
     }
 }

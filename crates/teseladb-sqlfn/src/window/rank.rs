@@ -350,6 +350,7 @@ impl PartitionEvaluator for RankEvaluator {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use teseladb_sqlplan::common::cast::{as_float64_array, as_uint64_array};

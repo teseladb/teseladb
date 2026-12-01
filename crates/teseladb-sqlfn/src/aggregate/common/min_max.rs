@@ -666,6 +666,7 @@ pub fn max_batch(values: &ArrayRef) -> Result<ScalarValue> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

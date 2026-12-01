@@ -185,6 +185,7 @@ fn append_reversed<B: BulkNullStringArrayBuilder>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::array::{Array, LargeStringArray, StringArray, StringViewArray};
     use teseladb_columns::datatypes::DataType::{LargeUtf8, Utf8, Utf8View};

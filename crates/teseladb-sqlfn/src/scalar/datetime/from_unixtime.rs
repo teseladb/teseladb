@@ -290,6 +290,7 @@ fn validate_local_datetime_range(values: &ColumnarValue, timezone: Option<&str>)
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use crate::scalar::datetime::from_unixtime::FromUnixtimeFunc;
     use std::rc::Rc;

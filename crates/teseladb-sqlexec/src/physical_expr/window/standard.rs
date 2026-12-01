@@ -238,17 +238,6 @@ impl WindowExpr for StandardWindowExpr {
         &self.window_frame
     }
 
-    fn get_reverse_expr(&self) -> Option<Rc<dyn WindowExpr>> {
-        self.expr.reverse_expr().map(|reverse_expr| {
-            Rc::new(StandardWindowExpr::new(
-                reverse_expr,
-                &self.partition_by.clone(),
-                &self.order_by.iter().map(|e| e.reverse()).collect::<Vec<_>>(),
-                Rc::new(self.window_frame.reverse()),
-            )) as _
-        })
-    }
-
     fn uses_bounded_memory(&self) -> bool {
         if let Ok(evaluator) = self.expr.create_evaluator() {
             evaluator.supports_bounded_execution()
@@ -256,9 +245,5 @@ impl WindowExpr for StandardWindowExpr {
         } else {
             false
         }
-    }
-
-    fn create_window_fn(&self) -> Result<WindowFn> {
-        Ok(WindowFn::Builtin(self.expr.create_evaluator()?))
     }
 }

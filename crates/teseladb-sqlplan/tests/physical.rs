@@ -58,8 +58,21 @@ impl PhysicalExpr for Place {
 }
 
 /// One child passed through: the least an expression with something under it can be.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, Eq)]
 struct Wrap(Rc<dyn PhysicalExpr>);
+
+// By hand, as the expressions of the crate do: a derive over `Rc<dyn PhysicalExpr>` moves out of the reference.
+impl PartialEq for Wrap {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq(&other.0)
+    }
+}
+
+impl std::hash::Hash for Wrap {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
 
 impl fmt::Display for Wrap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

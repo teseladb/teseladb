@@ -174,18 +174,6 @@ pub fn get_typed_column_writer<T: DataType>(col_writer: ColumnWriter) -> ColumnW
 }
 
 /// Similar to `get_typed_column_writer` but returns a reference.
-pub fn get_typed_column_writer_ref<'a, 'b: 'a, T: DataType>(
-    col_writer: &'b ColumnWriter<'a>,
-) -> &'b ColumnWriterImpl<'a, T> {
-    T::get_column_writer_ref(col_writer).unwrap_or_else(|| {
-        panic!(
-            "Failed to convert column writer into a typed column writer for `{}` type",
-            T::get_physical_type()
-        )
-    })
-}
-
-/// Similar to `get_typed_column_writer` but returns a reference.
 pub fn get_typed_column_writer_mut<'a, 'b: 'a, T: DataType>(
     col_writer: &'a mut ColumnWriter<'b>,
 ) -> &'a mut ColumnWriterImpl<'b, T> {
@@ -759,18 +747,9 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
             + self.page_writer.buffered_memory_size()
     }
 
-    /// Returns total number of bytes written by this column writer so far.
-    /// This value is also returned when column writer is closed.
-    ///
-    /// Note: this value does not include any buffered data that has not
-    /// yet been flushed to a page.
-    pub fn get_total_bytes_written(&self) -> u64 {
-        self.column_metrics.total_bytes_written
-    }
-
     /// Returns the estimated total encoded bytes for this column writer.
     ///
-    /// Unlike [`Self::get_total_bytes_written`] this includes an estimate
+    /// Unlike the bytes written so far, this includes an estimate
     /// of any data that has not yet been flushed to a page, based on it's
     /// anticipated encoded size.
     pub(crate) fn get_estimated_total_bytes(&self) -> u64 {
@@ -778,12 +757,6 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
             + self.column_metrics.total_bytes_written
             + self.encoder.estimated_data_page_size() as u64
             + self.encoder.estimated_dict_page_size().unwrap_or_default() as u64
-    }
-
-    /// Returns total number of rows written by this column writer so far.
-    /// This value is also returned when column writer is closed.
-    pub fn get_total_rows_written(&self) -> u64 {
-        self.column_metrics.total_rows_written
     }
 
     /// Returns a reference to a [`ColumnDescPtr`]
@@ -2083,11 +2056,14 @@ mod tests {
         let mut writer = get_test_column_writer::<Int32Type>(page_writer, 1, 1, props);
         let res = writer.write_batch(&[1, 2, 3, 4], Some(&[1, 1, 1]), Some(&[0, 0]));
         assert!(res.is_err());
-        if let Err(err) = res {
-            assert_eq!(
-                format!("{err}"),
-                "Parquet error: Inconsistent length of definition and repetition levels: 3 != 2"
-            );
+        match res {
+            Err(err) => {
+                assert_eq!(
+                    format!("{err}"),
+                    "Parquet error: Inconsistent length of definition and repetition levels: 3 != 2"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
     }
 
@@ -2098,11 +2074,14 @@ mod tests {
         let mut writer = get_test_column_writer::<Int32Type>(page_writer, 1, 0, props);
         let res = writer.write_batch(&[1, 2, 3, 4], None, None);
         assert!(res.is_err());
-        if let Err(err) = res {
-            assert_eq!(
-                format!("{err}"),
-                "Parquet error: Definition levels are required, because max definition level = 1"
-            );
+        match res {
+            Err(err) => {
+                assert_eq!(
+                    format!("{err}"),
+                    "Parquet error: Definition levels are required, because max definition level = 1"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
     }
 
@@ -2113,11 +2092,14 @@ mod tests {
         let mut writer = get_test_column_writer::<Int32Type>(page_writer, 0, 1, props);
         let res = writer.write_batch(&[1, 2, 3, 4], None, None);
         assert!(res.is_err());
-        if let Err(err) = res {
-            assert_eq!(
-                format!("{err}"),
-                "Parquet error: Repetition levels are required, because max repetition level = 1"
-            );
+        match res {
+            Err(err) => {
+                assert_eq!(
+                    format!("{err}"),
+                    "Parquet error: Repetition levels are required, because max repetition level = 1"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
     }
 
@@ -2128,11 +2110,14 @@ mod tests {
         let mut writer = get_test_column_writer::<Int32Type>(page_writer, 1, 0, props);
         let res = writer.write_batch(&[1, 2], Some(&[1, 1, 1, 1]), None);
         assert!(res.is_err());
-        if let Err(err) = res {
-            assert_eq!(
-                format!("{err}"),
-                "Parquet error: Expected to write 4 values, but have only 2"
-            );
+        match res {
+            Err(err) => {
+                assert_eq!(
+                    format!("{err}"),
+                    "Parquet error: Expected to write 4 values, but have only 2"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
     }
 
@@ -2570,17 +2555,20 @@ mod tests {
         assert_eq!(metadata.uncompressed_size(), 20);
         assert_eq!(metadata.data_page_offset(), 0);
         assert_eq!(metadata.dictionary_page_offset(), Some(0));
-        if let Some(stats) = metadata.statistics() {
-            assert_eq!(stats.null_count_opt(), Some(0));
-            assert_eq!(stats.distinct_count_opt(), None);
-            if let Statistics::Int32(stats) = stats {
-                assert_eq!(stats.min_opt().unwrap(), &1);
-                assert_eq!(stats.max_opt().unwrap(), &4);
-            } else {
-                panic!("expecting Statistics::Int32");
+        match metadata.statistics() {
+            Some(stats) => {
+                assert_eq!(stats.null_count_opt(), Some(0));
+                assert_eq!(stats.distinct_count_opt(), None);
+                if let Statistics::Int32(stats) = stats {
+                    assert_eq!(stats.min_opt().unwrap(), &1);
+                    assert_eq!(stats.max_opt().unwrap(), &4);
+                } else {
+                    panic!("expecting Statistics::Int32");
+                }
             }
-        } else {
-            panic!("metadata missing statistics");
+            _ => {
+                panic!("metadata missing statistics");
+            }
         }
     }
 
@@ -2614,27 +2602,30 @@ mod tests {
             )
             .unwrap();
         let metadata = writer.close().unwrap().metadata;
-        if let Some(stats) = metadata.statistics() {
-            if let Statistics::ByteArray(stats) = stats {
-                assert_eq!(
-                    stats.min_opt().unwrap(),
-                    &ByteArray::from(vec![
-                        255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 179u8, 172u8, 19u8,
-                        35u8, 231u8, 90u8, 0u8, 0u8,
-                    ])
-                );
-                assert_eq!(
-                    stats.max_opt().unwrap(),
-                    &ByteArray::from(vec![
-                        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 41u8, 162u8, 36u8, 26u8, 246u8,
-                        44u8, 0u8, 0u8,
-                    ])
-                );
-            } else {
-                panic!("expecting Statistics::ByteArray");
+        match metadata.statistics() {
+            Some(stats) => {
+                if let Statistics::ByteArray(stats) = stats {
+                    assert_eq!(
+                        stats.min_opt().unwrap(),
+                        &ByteArray::from(vec![
+                            255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 179u8, 172u8,
+                            19u8, 35u8, 231u8, 90u8, 0u8, 0u8,
+                        ])
+                    );
+                    assert_eq!(
+                        stats.max_opt().unwrap(),
+                        &ByteArray::from(vec![
+                            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 41u8, 162u8, 36u8, 26u8, 246u8,
+                            44u8, 0u8, 0u8,
+                        ])
+                    );
+                } else {
+                    panic!("expecting Statistics::ByteArray");
+                }
             }
-        } else {
-            panic!("metadata missing statistics");
+            _ => {
+                panic!("metadata missing statistics");
+            }
         }
     }
 
@@ -2658,8 +2649,11 @@ mod tests {
             .unwrap();
         let metadata = writer.close().unwrap().metadata;
         let stats = metadata.statistics().expect("metadata missing statistics");
-        let Statistics::ByteArray(stats) = stats else {
-            panic!("expecting Statistics::ByteArray");
+        let stats = match stats {
+            Statistics::ByteArray(stats) => stats,
+            _ => {
+                panic!("expecting Statistics::ByteArray");
+            }
         };
         // -129
         assert_eq!(stats.min_opt().unwrap(), &ByteArray::from(vec![255u8, 127u8]));
@@ -2679,15 +2673,18 @@ mod tests {
         );
         writer.write_batch(&[0, 1, 2, 3, 4, 5], None, None).unwrap();
         let metadata = writer.close().unwrap().metadata;
-        if let Some(stats) = metadata.statistics() {
-            if let Statistics::Int32(stats) = stats {
-                assert_eq!(stats.min_opt().unwrap(), &0,);
-                assert_eq!(stats.max_opt().unwrap(), &5,);
-            } else {
-                panic!("expecting Statistics::Int32");
+        match metadata.statistics() {
+            Some(stats) => {
+                if let Statistics::Int32(stats) = stats {
+                    assert_eq!(stats.min_opt().unwrap(), &0,);
+                    assert_eq!(stats.max_opt().unwrap(), &5,);
+                } else {
+                    panic!("expecting Statistics::Int32");
+                }
             }
-        } else {
-            panic!("metadata missing statistics");
+            _ => {
+                panic!("metadata missing statistics");
+            }
         }
     }
 
@@ -2723,17 +2720,20 @@ mod tests {
         assert_eq!(metadata.uncompressed_size(), 20);
         assert_eq!(metadata.data_page_offset(), 0);
         assert_eq!(metadata.dictionary_page_offset(), Some(0));
-        if let Some(stats) = metadata.statistics() {
-            assert_eq!(stats.null_count_opt(), Some(0));
-            assert_eq!(stats.distinct_count_opt().unwrap_or(0), 55);
-            if let Statistics::Int32(stats) = stats {
-                assert_eq!(stats.min_opt().unwrap(), &-17);
-                assert_eq!(stats.max_opt().unwrap(), &9000);
-            } else {
-                panic!("expecting Statistics::Int32");
+        match metadata.statistics() {
+            Some(stats) => {
+                assert_eq!(stats.null_count_opt(), Some(0));
+                assert_eq!(stats.distinct_count_opt().unwrap_or(0), 55);
+                if let Statistics::Int32(stats) = stats {
+                    assert_eq!(stats.min_opt().unwrap(), &-17);
+                    assert_eq!(stats.max_opt().unwrap(), &9000);
+                } else {
+                    panic!("expecting Statistics::Int32");
+                }
             }
-        } else {
-            panic!("metadata missing statistics");
+            _ => {
+                panic!("metadata missing statistics");
+            }
         }
     }
 
@@ -3551,11 +3551,14 @@ mod tests {
         // Booleans have an unsigned sort order and so are not compatible
         // with the deprecated `min` and `max` statistics
         assert!(!stats.is_min_max_backwards_compatible());
-        if let Statistics::Boolean(stats) = stats {
-            assert_eq!(stats.min_opt().unwrap(), &false);
-            assert_eq!(stats.max_opt().unwrap(), &true);
-        } else {
-            panic!("expecting Statistics::Boolean, got {stats:?}");
+        match stats {
+            Statistics::Boolean(stats) => {
+                assert_eq!(stats.min_opt().unwrap(), &false);
+                assert_eq!(stats.max_opt().unwrap(), &true);
+            }
+            _ => {
+                panic!("expecting Statistics::Boolean, got {stats:?}");
+            }
         }
     }
 
@@ -3563,11 +3566,14 @@ mod tests {
     fn test_int32_statistics() {
         let stats = statistics_roundtrip::<Int32Type>(&[-1, 3, -2, 2]);
         assert!(stats.is_min_max_backwards_compatible());
-        if let Statistics::Int32(stats) = stats {
-            assert_eq!(stats.min_opt().unwrap(), &-2);
-            assert_eq!(stats.max_opt().unwrap(), &3);
-        } else {
-            panic!("expecting Statistics::Int32, got {stats:?}");
+        match stats {
+            Statistics::Int32(stats) => {
+                assert_eq!(stats.min_opt().unwrap(), &-2);
+                assert_eq!(stats.max_opt().unwrap(), &3);
+            }
+            _ => {
+                panic!("expecting Statistics::Int32, got {stats:?}");
+            }
         }
     }
 
@@ -3575,11 +3581,14 @@ mod tests {
     fn test_int64_statistics() {
         let stats = statistics_roundtrip::<Int64Type>(&[-1, 3, -2, 2]);
         assert!(stats.is_min_max_backwards_compatible());
-        if let Statistics::Int64(stats) = stats {
-            assert_eq!(stats.min_opt().unwrap(), &-2);
-            assert_eq!(stats.max_opt().unwrap(), &3);
-        } else {
-            panic!("expecting Statistics::Int64, got {stats:?}");
+        match stats {
+            Statistics::Int64(stats) => {
+                assert_eq!(stats.min_opt().unwrap(), &-2);
+                assert_eq!(stats.max_opt().unwrap(), &3);
+            }
+            _ => {
+                panic!("expecting Statistics::Int64, got {stats:?}");
+            }
         }
     }
 
@@ -3596,11 +3605,14 @@ mod tests {
 
         let stats = statistics_roundtrip::<Int96Type>(&input);
         assert!(!stats.is_min_max_backwards_compatible());
-        if let Statistics::Int96(stats) = stats {
-            assert_eq!(stats.min_opt().unwrap(), &Int96::from(vec![3, 20, 10]));
-            assert_eq!(stats.max_opt().unwrap(), &Int96::from(vec![2, 20, 30]));
-        } else {
-            panic!("expecting Statistics::Int96, got {stats:?}");
+        match stats {
+            Statistics::Int96(stats) => {
+                assert_eq!(stats.min_opt().unwrap(), &Int96::from(vec![3, 20, 10]));
+                assert_eq!(stats.max_opt().unwrap(), &Int96::from(vec![2, 20, 30]));
+            }
+            _ => {
+                panic!("expecting Statistics::Int96, got {stats:?}");
+            }
         }
     }
 
@@ -3608,11 +3620,14 @@ mod tests {
     fn test_float_statistics() {
         let stats = statistics_roundtrip::<FloatType>(&[-1.0, 3.0, -2.0, 2.0]);
         assert!(!stats.is_min_max_backwards_compatible());
-        if let Statistics::Float(stats) = stats {
-            assert_eq!(stats.min_opt().unwrap(), &-2.0);
-            assert_eq!(stats.max_opt().unwrap(), &3.0);
-        } else {
-            panic!("expecting Statistics::Float, got {stats:?}");
+        match stats {
+            Statistics::Float(stats) => {
+                assert_eq!(stats.min_opt().unwrap(), &-2.0);
+                assert_eq!(stats.max_opt().unwrap(), &3.0);
+            }
+            _ => {
+                panic!("expecting Statistics::Float, got {stats:?}");
+            }
         }
     }
 
@@ -3620,11 +3635,14 @@ mod tests {
     fn test_double_statistics() {
         let stats = statistics_roundtrip::<DoubleType>(&[-1.0, 3.0, -2.0, 2.0]);
         assert!(!stats.is_min_max_backwards_compatible());
-        if let Statistics::Double(stats) = stats {
-            assert_eq!(stats.min_opt().unwrap(), &-2.0);
-            assert_eq!(stats.max_opt().unwrap(), &3.0);
-        } else {
-            panic!("expecting Statistics::Double, got {stats:?}");
+        match stats {
+            Statistics::Double(stats) => {
+                assert_eq!(stats.min_opt().unwrap(), &-2.0);
+                assert_eq!(stats.max_opt().unwrap(), &3.0);
+            }
+            _ => {
+                panic!("expecting Statistics::Double, got {stats:?}");
+            }
         }
     }
 
@@ -3635,11 +3653,14 @@ mod tests {
 
         let stats = statistics_roundtrip::<ByteArrayType>(&input);
         assert!(!stats.is_min_max_backwards_compatible());
-        if let Statistics::ByteArray(stats) = stats {
-            assert_eq!(stats.min_opt().unwrap(), &ByteArray::from("aaw"));
-            assert_eq!(stats.max_opt().unwrap(), &ByteArray::from("zz"));
-        } else {
-            panic!("expecting Statistics::ByteArray, got {stats:?}");
+        match stats {
+            Statistics::ByteArray(stats) => {
+                assert_eq!(stats.min_opt().unwrap(), &ByteArray::from("aaw"));
+                assert_eq!(stats.max_opt().unwrap(), &ByteArray::from("zz"));
+            }
+            _ => {
+                panic!("expecting Statistics::ByteArray, got {stats:?}");
+            }
         }
     }
 
@@ -3652,13 +3673,16 @@ mod tests {
 
         let stats = statistics_roundtrip::<FixedLenByteArrayType>(&input);
         assert!(!stats.is_min_max_backwards_compatible());
-        if let Statistics::FixedLenByteArray(stats) = stats {
-            let expected_min: FixedLenByteArray = ByteArray::from("aaw  ").into();
-            assert_eq!(stats.min_opt().unwrap(), &expected_min);
-            let expected_max: FixedLenByteArray = ByteArray::from("zz   ").into();
-            assert_eq!(stats.max_opt().unwrap(), &expected_max);
-        } else {
-            panic!("expecting Statistics::FixedLenByteArray, got {stats:?}");
+        match stats {
+            Statistics::FixedLenByteArray(stats) => {
+                let expected_min: FixedLenByteArray = ByteArray::from("aaw  ").into();
+                assert_eq!(stats.min_opt().unwrap(), &expected_min);
+                let expected_max: FixedLenByteArray = ByteArray::from("zz   ").into();
+                assert_eq!(stats.max_opt().unwrap(), &expected_max);
+            }
+            _ => {
+                panic!("expecting Statistics::FixedLenByteArray, got {stats:?}");
+            }
         }
     }
 
@@ -3678,14 +3702,17 @@ mod tests {
         let values = vec![pos_nan, neg_zero, pos_inf, neg_one, neg_nan, pos_one, neg_inf, pos_zero];
 
         let stats = statistics_roundtrip::<FloatType>(&values);
-        if let Statistics::Float(stats) = stats {
-            // With IEEE 754 total order, min should be -NaN, max should be +NaN
-            // But since we filter out NaN values, min should be -Inf, max should be +Inf
-            assert_eq!(stats.min_opt().unwrap(), &neg_inf);
-            assert_eq!(stats.max_opt().unwrap(), &pos_inf);
-            assert_eq!(stats.nan_count_opt(), Some(2)); // neg_nan and pos_nan
-        } else {
-            panic!("Expected float statistics");
+        match stats {
+            Statistics::Float(stats) => {
+                // With IEEE 754 total order, min should be -NaN, max should be +NaN
+                // But since we filter out NaN values, min should be -Inf, max should be +Inf
+                assert_eq!(stats.min_opt().unwrap(), &neg_inf);
+                assert_eq!(stats.max_opt().unwrap(), &pos_inf);
+                assert_eq!(stats.nan_count_opt(), Some(2)); // neg_nan and pos_nan
+            }
+            _ => {
+                panic!("Expected float statistics");
+            }
         }
     }
 
@@ -3703,13 +3730,16 @@ mod tests {
         let values = vec![neg_nan1, neg_nan2, neg_nan3, pos_nan1, pos_nan2, pos_nan3];
 
         let stats = statistics_roundtrip::<FloatType>(&values);
-        if let Statistics::Float(stats) = stats {
-            // With IEEE 754 total order, min should be `neg_nan3`, max `pos_nan3`
-            assert_eq!(stats.min_opt().unwrap().total_cmp(&neg_nan3), Ordering::Equal);
-            assert_eq!(stats.max_opt().unwrap().total_cmp(&pos_nan3), Ordering::Equal);
-            assert_eq!(stats.nan_count_opt(), Some(6));
-        } else {
-            panic!("Expected float statistics");
+        match stats {
+            Statistics::Float(stats) => {
+                // With IEEE 754 total order, min should be `neg_nan3`, max `pos_nan3`
+                assert_eq!(stats.min_opt().unwrap().total_cmp(&neg_nan3), Ordering::Equal);
+                assert_eq!(stats.max_opt().unwrap().total_cmp(&pos_nan3), Ordering::Equal);
+                assert_eq!(stats.nan_count_opt(), Some(6));
+            }
+            _ => {
+                panic!("Expected float statistics");
+            }
         }
     }
 
@@ -3728,13 +3758,16 @@ mod tests {
         let values = vec![pos_nan, neg_zero, pos_inf, neg_one, neg_nan, pos_one, neg_inf, pos_zero];
 
         let stats = statistics_roundtrip::<DoubleType>(&values);
-        if let Statistics::Double(stats) = stats {
-            // With IEEE 754 total order, and NaN filtering
-            assert_eq!(stats.min_opt().unwrap(), &neg_inf);
-            assert_eq!(stats.max_opt().unwrap(), &pos_inf);
-            assert_eq!(stats.nan_count_opt(), Some(2));
-        } else {
-            panic!("Expected double statistics");
+        match stats {
+            Statistics::Double(stats) => {
+                // With IEEE 754 total order, and NaN filtering
+                assert_eq!(stats.min_opt().unwrap(), &neg_inf);
+                assert_eq!(stats.max_opt().unwrap(), &pos_inf);
+                assert_eq!(stats.nan_count_opt(), Some(2));
+            }
+            _ => {
+                panic!("Expected double statistics");
+            }
         }
     }
 
@@ -3752,13 +3785,16 @@ mod tests {
         let values = vec![neg_nan1, neg_nan2, neg_nan3, pos_nan1, pos_nan2, pos_nan3];
 
         let stats = statistics_roundtrip::<DoubleType>(&values);
-        if let Statistics::Double(stats) = stats {
-            // With IEEE 754 total order, min should be `neg_nan3`, max `pos_nan3`
-            assert_eq!(stats.min_opt().unwrap().total_cmp(&neg_nan3), Ordering::Equal);
-            assert_eq!(stats.max_opt().unwrap().total_cmp(&pos_nan3), Ordering::Equal);
-            assert_eq!(stats.nan_count_opt(), Some(6));
-        } else {
-            panic!("Expected float statistics");
+        match stats {
+            Statistics::Double(stats) => {
+                // With IEEE 754 total order, min should be `neg_nan3`, max `pos_nan3`
+                assert_eq!(stats.min_opt().unwrap().total_cmp(&neg_nan3), Ordering::Equal);
+                assert_eq!(stats.max_opt().unwrap().total_cmp(&pos_nan3), Ordering::Equal);
+                assert_eq!(stats.nan_count_opt(), Some(6));
+            }
+            _ => {
+                panic!("Expected float statistics");
+            }
         }
     }
 
@@ -3768,12 +3804,15 @@ mod tests {
         let values = vec![-0.0_f32, 0.0_f32, -0.0_f32, 0.0_f32];
 
         let stats = statistics_roundtrip::<FloatType>(&values);
-        if let Statistics::Float(stats) = stats {
-            // With IEEE 754 total order, -0.0 < +0.0
-            assert_eq!(stats.min_opt().unwrap().to_bits(), (-0.0_f32).to_bits());
-            assert_eq!(stats.max_opt().unwrap().to_bits(), 0.0_f32.to_bits());
-        } else {
-            panic!("Expected float statistics");
+        match stats {
+            Statistics::Float(stats) => {
+                // With IEEE 754 total order, -0.0 < +0.0
+                assert_eq!(stats.min_opt().unwrap().to_bits(), (-0.0_f32).to_bits());
+                assert_eq!(stats.max_opt().unwrap().to_bits(), 0.0_f32.to_bits());
+            }
+            _ => {
+                panic!("Expected float statistics");
+            }
         }
     }
 
@@ -3781,12 +3820,15 @@ mod tests {
     fn test_float_statistics_nan_middle() {
         let stats = statistics_roundtrip::<FloatType>(&[1.0, f32::NAN, 2.0]);
         assert!(!stats.is_min_max_backwards_compatible());
-        if let Statistics::Float(stats) = stats {
-            assert_eq!(stats.min_opt().unwrap(), &1.0);
-            assert_eq!(stats.max_opt().unwrap(), &2.0);
-            assert_eq!(stats.nan_count_opt(), Some(1))
-        } else {
-            panic!("expecting Statistics::Float");
+        match stats {
+            Statistics::Float(stats) => {
+                assert_eq!(stats.min_opt().unwrap(), &1.0);
+                assert_eq!(stats.max_opt().unwrap(), &2.0);
+                assert_eq!(stats.nan_count_opt(), Some(1))
+            }
+            _ => {
+                panic!("expecting Statistics::Float");
+            }
         }
     }
 
@@ -3794,12 +3836,15 @@ mod tests {
     fn test_float_statistics_nan_start() {
         let stats = statistics_roundtrip::<FloatType>(&[f32::NAN, 1.0, 2.0]);
         assert!(!stats.is_min_max_backwards_compatible());
-        if let Statistics::Float(stats) = stats {
-            assert_eq!(stats.min_opt().unwrap(), &1.0);
-            assert_eq!(stats.max_opt().unwrap(), &2.0);
-            assert_eq!(stats.nan_count_opt(), Some(1))
-        } else {
-            panic!("expecting Statistics::Float");
+        match stats {
+            Statistics::Float(stats) => {
+                assert_eq!(stats.min_opt().unwrap(), &1.0);
+                assert_eq!(stats.max_opt().unwrap(), &2.0);
+                assert_eq!(stats.nan_count_opt(), Some(1))
+            }
+            _ => {
+                panic!("expecting Statistics::Float");
+            }
         }
     }
 
@@ -3817,13 +3862,16 @@ mod tests {
     fn test_float_statistics_zero_only() {
         let stats = statistics_roundtrip::<FloatType>(&[0.0]);
         assert!(!stats.is_min_max_backwards_compatible());
-        if let Statistics::Float(stats) = stats {
-            assert_eq!(stats.min_opt().unwrap(), &0.0);
-            assert!(stats.min_opt().unwrap().is_sign_positive());
-            assert_eq!(stats.max_opt().unwrap(), &0.0);
-            assert!(stats.max_opt().unwrap().is_sign_positive());
-        } else {
-            panic!("expecting Statistics::Float");
+        match stats {
+            Statistics::Float(stats) => {
+                assert_eq!(stats.min_opt().unwrap(), &0.0);
+                assert!(stats.min_opt().unwrap().is_sign_positive());
+                assert_eq!(stats.max_opt().unwrap(), &0.0);
+                assert!(stats.max_opt().unwrap().is_sign_positive());
+            }
+            _ => {
+                panic!("expecting Statistics::Float");
+            }
         }
     }
 
@@ -3831,13 +3879,16 @@ mod tests {
     fn test_float_statistics_neg_zero_only() {
         let stats = statistics_roundtrip::<FloatType>(&[-0.0]);
         assert!(!stats.is_min_max_backwards_compatible());
-        if let Statistics::Float(stats) = stats {
-            assert_eq!(stats.min_opt().unwrap(), &-0.0);
-            assert!(stats.min_opt().unwrap().is_sign_negative());
-            assert_eq!(stats.max_opt().unwrap(), &-0.0);
-            assert!(stats.max_opt().unwrap().is_sign_negative());
-        } else {
-            panic!("expecting Statistics::Float");
+        match stats {
+            Statistics::Float(stats) => {
+                assert_eq!(stats.min_opt().unwrap(), &-0.0);
+                assert!(stats.min_opt().unwrap().is_sign_negative());
+                assert_eq!(stats.max_opt().unwrap(), &-0.0);
+                assert!(stats.max_opt().unwrap().is_sign_negative());
+            }
+            _ => {
+                panic!("expecting Statistics::Float");
+            }
         }
     }
 
@@ -3845,12 +3896,15 @@ mod tests {
     fn test_float_statistics_zero_min() {
         let stats = statistics_roundtrip::<FloatType>(&[0.0, 1.0, f32::NAN, 2.0]);
         assert!(!stats.is_min_max_backwards_compatible());
-        if let Statistics::Float(stats) = stats {
-            assert_eq!(stats.min_opt().unwrap(), &0.0);
-            assert!(stats.min_opt().unwrap().is_sign_positive());
-            assert_eq!(stats.max_opt().unwrap(), &2.0);
-        } else {
-            panic!("expecting Statistics::Float");
+        match stats {
+            Statistics::Float(stats) => {
+                assert_eq!(stats.min_opt().unwrap(), &0.0);
+                assert!(stats.min_opt().unwrap().is_sign_positive());
+                assert_eq!(stats.max_opt().unwrap(), &2.0);
+            }
+            _ => {
+                panic!("expecting Statistics::Float");
+            }
         }
     }
 
@@ -3858,12 +3912,15 @@ mod tests {
     fn test_float_statistics_neg_zero_max() {
         let stats = statistics_roundtrip::<FloatType>(&[-0.0, -1.0, f32::NAN, -2.0]);
         assert!(!stats.is_min_max_backwards_compatible());
-        if let Statistics::Float(stats) = stats {
-            assert_eq!(stats.min_opt().unwrap(), &-2.0);
-            assert_eq!(stats.max_opt().unwrap(), &-0.0);
-            assert!(stats.max_opt().unwrap().is_sign_negative());
-        } else {
-            panic!("expecting Statistics::Float");
+        match stats {
+            Statistics::Float(stats) => {
+                assert_eq!(stats.min_opt().unwrap(), &-2.0);
+                assert_eq!(stats.max_opt().unwrap(), &-0.0);
+                assert!(stats.max_opt().unwrap().is_sign_negative());
+            }
+            _ => {
+                panic!("expecting Statistics::Float");
+            }
         }
     }
 
@@ -3871,12 +3928,15 @@ mod tests {
     fn test_double_statistics_nan_middle() {
         let stats = statistics_roundtrip::<DoubleType>(&[1.0, f64::NAN, 2.0]);
         assert!(!stats.is_min_max_backwards_compatible());
-        if let Statistics::Double(stats) = stats {
-            assert_eq!(stats.min_opt().unwrap(), &1.0);
-            assert_eq!(stats.max_opt().unwrap(), &2.0);
-            assert_eq!(stats.nan_count_opt(), Some(1))
-        } else {
-            panic!("expecting Statistics::Double");
+        match stats {
+            Statistics::Double(stats) => {
+                assert_eq!(stats.min_opt().unwrap(), &1.0);
+                assert_eq!(stats.max_opt().unwrap(), &2.0);
+                assert_eq!(stats.nan_count_opt(), Some(1))
+            }
+            _ => {
+                panic!("expecting Statistics::Double");
+            }
         }
     }
 
@@ -3884,12 +3944,15 @@ mod tests {
     fn test_double_statistics_nan_start() {
         let stats = statistics_roundtrip::<DoubleType>(&[f64::NAN, 1.0, 2.0]);
         assert!(!stats.is_min_max_backwards_compatible());
-        if let Statistics::Double(stats) = stats {
-            assert_eq!(stats.min_opt().unwrap(), &1.0);
-            assert_eq!(stats.max_opt().unwrap(), &2.0);
-            assert_eq!(stats.nan_count_opt(), Some(1))
-        } else {
-            panic!("expecting Statistics::Double");
+        match stats {
+            Statistics::Double(stats) => {
+                assert_eq!(stats.min_opt().unwrap(), &1.0);
+                assert_eq!(stats.max_opt().unwrap(), &2.0);
+                assert_eq!(stats.nan_count_opt(), Some(1))
+            }
+            _ => {
+                panic!("expecting Statistics::Double");
+            }
         }
     }
 
@@ -3907,13 +3970,16 @@ mod tests {
     fn test_double_statistics_zero_only() {
         let stats = statistics_roundtrip::<DoubleType>(&[0.0]);
         assert!(!stats.is_min_max_backwards_compatible());
-        if let Statistics::Double(stats) = stats {
-            assert_eq!(stats.min_opt().unwrap(), &0.0);
-            assert!(stats.min_opt().unwrap().is_sign_positive());
-            assert_eq!(stats.max_opt().unwrap(), &0.0);
-            assert!(stats.max_opt().unwrap().is_sign_positive());
-        } else {
-            panic!("expecting Statistics::Double");
+        match stats {
+            Statistics::Double(stats) => {
+                assert_eq!(stats.min_opt().unwrap(), &0.0);
+                assert!(stats.min_opt().unwrap().is_sign_positive());
+                assert_eq!(stats.max_opt().unwrap(), &0.0);
+                assert!(stats.max_opt().unwrap().is_sign_positive());
+            }
+            _ => {
+                panic!("expecting Statistics::Double");
+            }
         }
     }
 
@@ -3921,13 +3987,16 @@ mod tests {
     fn test_double_statistics_neg_zero_only() {
         let stats = statistics_roundtrip::<DoubleType>(&[-0.0]);
         assert!(!stats.is_min_max_backwards_compatible());
-        if let Statistics::Double(stats) = stats {
-            assert_eq!(stats.min_opt().unwrap(), &-0.0);
-            assert!(stats.min_opt().unwrap().is_sign_negative());
-            assert_eq!(stats.max_opt().unwrap(), &-0.0);
-            assert!(stats.max_opt().unwrap().is_sign_negative());
-        } else {
-            panic!("expecting Statistics::Double");
+        match stats {
+            Statistics::Double(stats) => {
+                assert_eq!(stats.min_opt().unwrap(), &-0.0);
+                assert!(stats.min_opt().unwrap().is_sign_negative());
+                assert_eq!(stats.max_opt().unwrap(), &-0.0);
+                assert!(stats.max_opt().unwrap().is_sign_negative());
+            }
+            _ => {
+                panic!("expecting Statistics::Double");
+            }
         }
     }
 
@@ -3935,12 +4004,15 @@ mod tests {
     fn test_double_statistics_zero_min() {
         let stats = statistics_roundtrip::<DoubleType>(&[0.0, 1.0, f64::NAN, 2.0]);
         assert!(!stats.is_min_max_backwards_compatible());
-        if let Statistics::Double(stats) = stats {
-            assert_eq!(stats.min_opt().unwrap(), &0.0);
-            assert!(stats.min_opt().unwrap().is_sign_positive());
-            assert_eq!(stats.max_opt().unwrap(), &2.0);
-        } else {
-            panic!("expecting Statistics::Double");
+        match stats {
+            Statistics::Double(stats) => {
+                assert_eq!(stats.min_opt().unwrap(), &0.0);
+                assert!(stats.min_opt().unwrap().is_sign_positive());
+                assert_eq!(stats.max_opt().unwrap(), &2.0);
+            }
+            _ => {
+                panic!("expecting Statistics::Double");
+            }
         }
     }
 
@@ -3948,12 +4020,15 @@ mod tests {
     fn test_double_statistics_neg_zero_max() {
         let stats = statistics_roundtrip::<DoubleType>(&[-0.0, -1.0, f64::NAN, -2.0]);
         assert!(!stats.is_min_max_backwards_compatible());
-        if let Statistics::Double(stats) = stats {
-            assert_eq!(stats.min_opt().unwrap(), &-2.0);
-            assert_eq!(stats.max_opt().unwrap(), &-0.0);
-            assert!(stats.max_opt().unwrap().is_sign_negative());
-        } else {
-            panic!("expecting Statistics::Double");
+        match stats {
+            Statistics::Double(stats) => {
+                assert_eq!(stats.min_opt().unwrap(), &-2.0);
+                assert_eq!(stats.max_opt().unwrap(), &-0.0);
+                assert!(stats.max_opt().unwrap().is_sign_negative());
+            }
+            _ => {
+                panic!("expecting Statistics::Double");
+            }
         }
     }
 
@@ -3999,7 +4074,12 @@ mod tests {
         let r = writer.close().unwrap();
         assert!(r.column_index.is_some());
         let col_idx = r.column_index.unwrap();
-        let ColumnIndexMetaData::INT32(col_idx) = col_idx else { panic!("wrong stats type") };
+        let col_idx = match col_idx {
+            ColumnIndexMetaData::INT32(col_idx) => col_idx,
+            _ => {
+                panic!("wrong stats type")
+            }
+        };
         // null_pages should be true for page 0
         assert!(col_idx.is_null_page(0));
         // min and max should be empty byte arrays
@@ -4035,8 +4115,11 @@ mod tests {
         assert_eq!(8, r.rows_written);
 
         // column index
-        let ColumnIndexMetaData::INT32(column_index) = column_index else {
-            panic!("wrong stats type")
+        let column_index = match column_index {
+            ColumnIndexMetaData::INT32(column_index) => column_index,
+            _ => {
+                panic!("wrong stats type")
+            }
         };
         assert_eq!(2, column_index.num_pages());
         assert_eq!(2, offset_index.page_locations.len());
@@ -4046,20 +4129,23 @@ mod tests {
             assert_eq!(0, column_index.null_count(0).unwrap());
         }
 
-        if let Some(stats) = r.metadata.statistics() {
-            assert_eq!(stats.null_count_opt(), Some(0));
-            assert_eq!(stats.distinct_count_opt(), None);
-            if let Statistics::Int32(stats) = stats {
-                // first page is [1,2,3,4]
-                // second page is [-5,2,4,8]
-                // note that we don't increment here, as this is a non BinaryArray type.
-                assert_eq!(stats.min_opt(), column_index.min_value(1));
-                assert_eq!(stats.max_opt(), column_index.max_value(1));
-            } else {
-                panic!("expecting Statistics::Int32");
+        match r.metadata.statistics() {
+            Some(stats) => {
+                assert_eq!(stats.null_count_opt(), Some(0));
+                assert_eq!(stats.distinct_count_opt(), None);
+                if let Statistics::Int32(stats) = stats {
+                    // first page is [1,2,3,4]
+                    // second page is [-5,2,4,8]
+                    // note that we don't increment here, as this is a non BinaryArray type.
+                    assert_eq!(stats.min_opt(), column_index.min_value(1));
+                    assert_eq!(stats.max_opt(), column_index.max_value(1));
+                } else {
+                    panic!("expecting Statistics::Int32");
+                }
             }
-        } else {
-            panic!("metadata missing statistics");
+            _ => {
+                panic!("metadata missing statistics");
+            }
         }
 
         // page location
@@ -4094,8 +4180,11 @@ mod tests {
         let column_index = r.column_index.unwrap();
         let offset_index = r.offset_index.unwrap();
 
-        let ColumnIndexMetaData::FIXED_LEN_BYTE_ARRAY(column_index) = column_index else {
-            panic!("wrong stats type")
+        let column_index = match column_index {
+            ColumnIndexMetaData::FIXED_LEN_BYTE_ARRAY(column_index) => column_index,
+            _ => {
+                panic!("wrong stats type")
+            }
         };
 
         assert_eq!(3, r.rows_written);
@@ -4107,37 +4196,40 @@ mod tests {
         assert!(!column_index.is_null_page(0));
         assert_eq!(Some(0), column_index.null_count(0));
 
-        if let Some(stats) = r.metadata.statistics() {
-            assert_eq!(stats.null_count_opt(), Some(0));
-            assert_eq!(stats.distinct_count_opt(), None);
-            if let Statistics::FixedLenByteArray(stats) = stats {
-                let column_index_min_value = column_index.min_value(0).unwrap();
-                let column_index_max_value = column_index.max_value(0).unwrap();
+        match r.metadata.statistics() {
+            Some(stats) => {
+                assert_eq!(stats.null_count_opt(), Some(0));
+                assert_eq!(stats.distinct_count_opt(), None);
+                if let Statistics::FixedLenByteArray(stats) = stats {
+                    let column_index_min_value = column_index.min_value(0).unwrap();
+                    let column_index_max_value = column_index.max_value(0).unwrap();
 
-                // Column index stats are truncated, while the column chunk's aren't.
-                assert_ne!(stats.min_bytes_opt().unwrap(), column_index_min_value);
-                assert_ne!(stats.max_bytes_opt().unwrap(), column_index_max_value);
+                    // Column index stats are truncated, while the column chunk's aren't.
+                    assert_ne!(stats.min_bytes_opt().unwrap(), column_index_min_value);
+                    assert_ne!(stats.max_bytes_opt().unwrap(), column_index_max_value);
 
-                assert_eq!(
-                    column_index_min_value.len(),
-                    DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH.unwrap()
-                );
-                assert_eq!(column_index_min_value, &[97_u8; 64]);
-                assert_eq!(
-                    column_index_max_value.len(),
-                    DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH.unwrap()
-                );
+                    assert_eq!(
+                        column_index_min_value.len(),
+                        DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH.unwrap()
+                    );
+                    assert_eq!(column_index_min_value, &[97_u8; 64]);
+                    assert_eq!(
+                        column_index_max_value.len(),
+                        DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH.unwrap()
+                    );
 
-                // We expect the last byte to be incremented
-                assert_eq!(
-                    *column_index_max_value.last().unwrap(),
-                    *column_index_max_value.first().unwrap() + 1
-                );
-            } else {
-                panic!("expecting Statistics::FixedLenByteArray");
+                    // We expect the last byte to be incremented
+                    assert_eq!(
+                        *column_index_max_value.last().unwrap(),
+                        *column_index_max_value.first().unwrap() + 1
+                    );
+                } else {
+                    panic!("expecting Statistics::FixedLenByteArray");
+                }
             }
-        } else {
-            panic!("metadata missing statistics");
+            _ => {
+                panic!("metadata missing statistics");
+            }
         }
     }
 
@@ -4164,8 +4256,11 @@ mod tests {
         let column_index = r.column_index.unwrap();
         let offset_index = r.offset_index.unwrap();
 
-        let ColumnIndexMetaData::FIXED_LEN_BYTE_ARRAY(column_index) = column_index else {
-            panic!("wrong stats type")
+        let column_index = match column_index {
+            ColumnIndexMetaData::FIXED_LEN_BYTE_ARRAY(column_index) => column_index,
+            _ => {
+                panic!("wrong stats type")
+            }
         };
 
         assert_eq!(1, r.rows_written);
@@ -4177,26 +4272,29 @@ mod tests {
         assert!(!column_index.is_null_page(0));
         assert_eq!(Some(0), column_index.null_count(0));
 
-        if let Some(stats) = r.metadata.statistics() {
-            assert_eq!(stats.null_count_opt(), Some(0));
-            assert_eq!(stats.distinct_count_opt(), None);
-            if let Statistics::FixedLenByteArray(_stats) = stats {
-                let column_index_min_value = column_index.min_value(0).unwrap();
-                let column_index_max_value = column_index.max_value(0).unwrap();
+        match r.metadata.statistics() {
+            Some(stats) => {
+                assert_eq!(stats.null_count_opt(), Some(0));
+                assert_eq!(stats.distinct_count_opt(), None);
+                if let Statistics::FixedLenByteArray(_stats) = stats {
+                    let column_index_min_value = column_index.min_value(0).unwrap();
+                    let column_index_max_value = column_index.max_value(0).unwrap();
 
-                assert_eq!(column_index_min_value.len(), 1);
-                assert_eq!(column_index_max_value.len(), 1);
+                    assert_eq!(column_index_min_value.len(), 1);
+                    assert_eq!(column_index_max_value.len(), 1);
 
-                assert_eq!(b"B", column_index_min_value);
-                assert_eq!(b"C", column_index_max_value);
+                    assert_eq!(b"B", column_index_min_value);
+                    assert_eq!(b"C", column_index_max_value);
 
-                assert_ne!(column_index_min_value, stats.min_bytes_opt().unwrap());
-                assert_ne!(column_index_max_value, stats.max_bytes_opt().unwrap());
-            } else {
-                panic!("expecting Statistics::FixedLenByteArray");
+                    assert_ne!(column_index_min_value, stats.min_bytes_opt().unwrap());
+                    assert_ne!(column_index_max_value, stats.max_bytes_opt().unwrap());
+                } else {
+                    panic!("expecting Statistics::FixedLenByteArray");
+                }
             }
-        } else {
-            panic!("metadata missing statistics");
+            _ => {
+                panic!("metadata missing statistics");
+            }
         }
     }
 
@@ -4222,8 +4320,11 @@ mod tests {
         // stats should still be written
         // ensure bytes weren't truncated for column index
         let column_index = r.column_index.unwrap();
-        let ColumnIndexMetaData::FIXED_LEN_BYTE_ARRAY(column_index) = column_index else {
-            panic!("wrong stats type")
+        let column_index = match column_index {
+            ColumnIndexMetaData::FIXED_LEN_BYTE_ARRAY(column_index) => column_index,
+            _ => {
+                panic!("wrong stats type")
+            }
         };
         let column_index_min_bytes = column_index.min_value(0).unwrap();
         let column_index_max_bytes = column_index.max_value(0).unwrap();
@@ -4232,13 +4333,16 @@ mod tests {
 
         // ensure bytes weren't truncated for statistics
         let stats = r.metadata.statistics().unwrap();
-        if let Statistics::FixedLenByteArray(stats) = stats {
-            let stats_min_bytes = stats.min_bytes_opt().unwrap();
-            let stats_max_bytes = stats.max_bytes_opt().unwrap();
-            assert_eq!(expected_value, stats_min_bytes);
-            assert_eq!(expected_value, stats_max_bytes);
-        } else {
-            panic!("expecting Statistics::FixedLenByteArray");
+        match stats {
+            Statistics::FixedLenByteArray(stats) => {
+                let stats_min_bytes = stats.min_bytes_opt().unwrap();
+                let stats_max_bytes = stats.max_bytes_opt().unwrap();
+                assert_eq!(expected_value, stats_min_bytes);
+                assert_eq!(expected_value, stats_max_bytes);
+            }
+            _ => {
+                panic!("expecting Statistics::FixedLenByteArray");
+            }
         }
     }
 
@@ -4268,20 +4372,23 @@ mod tests {
         assert_eq!(2, r.rows_written);
 
         let stats = r.metadata.statistics().expect("statistics");
-        if let Statistics::ByteArray(stats) = stats {
-            // Decimal columns must never be truncated, regardless of
-            // `statistics_truncate_length`.
-            assert!(stats.min_is_exact());
-            assert!(stats.max_is_exact());
+        match stats {
+            Statistics::ByteArray(stats) => {
+                // Decimal columns must never be truncated, regardless of
+                // `statistics_truncate_length`.
+                assert!(stats.min_is_exact());
+                assert!(stats.max_is_exact());
 
-            let min_value = stats.min_bytes_opt().unwrap();
-            let max_value = stats.max_bytes_opt().unwrap();
+                let min_value = stats.min_bytes_opt().unwrap();
+                let max_value = stats.max_bytes_opt().unwrap();
 
-            // Correct signed (two's-complement) ordering: -200 < 200.
-            assert_eq!(negative_200, min_value);
-            assert_eq!(positive_200, max_value);
-        } else {
-            panic!("expecting Statistics::ByteArray");
+                // Correct signed (two's-complement) ordering: -200 < 200.
+                assert_eq!(negative_200, min_value);
+                assert_eq!(positive_200, max_value);
+            }
+            _ => {
+                panic!("expecting Statistics::ByteArray");
+            }
         }
     }
 
@@ -4305,26 +4412,29 @@ mod tests {
         assert_eq!(1, r.rows_written);
 
         let stats = r.metadata.statistics().expect("statistics");
-        if let Statistics::ByteArray(stats) = stats {
-            let min_value = stats.min_opt().unwrap();
-            let max_value = stats.max_opt().unwrap();
+        match stats {
+            Statistics::ByteArray(stats) => {
+                let min_value = stats.min_opt().unwrap();
+                let max_value = stats.max_opt().unwrap();
 
-            assert!(!stats.min_is_exact());
-            assert!(!stats.max_is_exact());
+                assert!(!stats.min_is_exact());
+                assert!(!stats.max_is_exact());
 
-            let expected_len = 64;
-            assert_eq!(min_value.len(), expected_len);
-            assert_eq!(max_value.len(), expected_len);
+                let expected_len = 64;
+                assert_eq!(min_value.len(), expected_len);
+                assert_eq!(max_value.len(), expected_len);
 
-            let expected_min =
-                "This string is longer than 64 bytes, so it will almost certainly".as_bytes();
-            assert_eq!(expected_min, min_value.as_bytes());
-            // note the max value is different from the min value: the last byte is incremented
-            let expected_max =
-                "This string is longer than 64 bytes, so it will almost certainlz".as_bytes();
-            assert_eq!(expected_max, max_value.as_bytes());
-        } else {
-            panic!("expecting Statistics::ByteArray");
+                let expected_min =
+                    "This string is longer than 64 bytes, so it will almost certainly".as_bytes();
+                assert_eq!(expected_min, min_value.as_bytes());
+                // note the max value is different from the min value: the last byte is incremented
+                let expected_max =
+                    "This string is longer than 64 bytes, so it will almost certainlz".as_bytes();
+                assert_eq!(expected_max, max_value.as_bytes());
+            }
+            _ => {
+                panic!("expecting Statistics::ByteArray");
+            }
         }
     }
 
@@ -4355,20 +4465,23 @@ mod tests {
         let stats = r.metadata.statistics().expect("statistics");
         assert_eq!(stats.null_count_opt(), Some(0));
         assert_eq!(stats.distinct_count_opt(), None);
-        if let Statistics::ByteArray(stats) = stats {
-            let min_value = stats.min_opt().unwrap();
-            let max_value = stats.max_opt().unwrap();
+        match stats {
+            Statistics::ByteArray(stats) => {
+                let min_value = stats.min_opt().unwrap();
+                let max_value = stats.max_opt().unwrap();
 
-            assert!(!stats.min_is_exact());
-            assert!(!stats.max_is_exact());
+                assert!(!stats.min_is_exact());
+                assert!(!stats.max_is_exact());
 
-            assert_eq!(min_value.len(), TEST_TRUNCATE_LENGTH);
-            assert_eq!(max_value.len(), TEST_TRUNCATE_LENGTH);
+                assert_eq!(min_value.len(), TEST_TRUNCATE_LENGTH);
+                assert_eq!(max_value.len(), TEST_TRUNCATE_LENGTH);
 
-            assert_eq!(b"B", min_value.as_bytes());
-            assert_eq!(b"C", max_value.as_bytes());
-        } else {
-            panic!("expecting Statistics::ByteArray");
+                assert_eq!(b"B", min_value.as_bytes());
+                assert_eq!(b"C", max_value.as_bytes());
+            }
+            _ => {
+                panic!("expecting Statistics::ByteArray");
+            }
         }
     }
 
@@ -4407,64 +4520,67 @@ mod tests {
         let stats = r.metadata.statistics().expect("statistics");
         assert_eq!(stats.null_count_opt(), Some(0));
         assert_eq!(stats.distinct_count_opt(), None);
-        if let Statistics::FixedLenByteArray(stats) = stats {
-            let min_value = stats.min_opt().unwrap();
-            let max_value = stats.max_opt().unwrap();
+        match stats {
+            Statistics::FixedLenByteArray(stats) => {
+                let min_value = stats.min_opt().unwrap();
+                let max_value = stats.max_opt().unwrap();
 
-            assert!(!stats.min_is_exact());
-            assert!(!stats.max_is_exact());
+                assert!(!stats.min_is_exact());
+                assert!(!stats.max_is_exact());
 
-            assert_eq!(min_value.len(), TEST_TRUNCATE_LENGTH);
-            assert_eq!(max_value.len(), TEST_TRUNCATE_LENGTH);
+                assert_eq!(min_value.len(), TEST_TRUNCATE_LENGTH);
+                assert_eq!(max_value.len(), TEST_TRUNCATE_LENGTH);
 
-            assert_eq!(EXPECTED_MIN.as_slice(), min_value.as_bytes());
-            assert_eq!(EXPECTED_MAX.as_slice(), max_value.as_bytes());
+                assert_eq!(EXPECTED_MIN.as_slice(), min_value.as_bytes());
+                assert_eq!(EXPECTED_MAX.as_slice(), max_value.as_bytes());
 
-            let reconstructed_min = i128::from_be_bytes([
-                min_value.as_bytes()[0],
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ]);
+                let reconstructed_min = i128::from_be_bytes([
+                    min_value.as_bytes()[0],
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]);
 
-            let reconstructed_max = i128::from_be_bytes([
-                max_value.as_bytes()[0],
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ]);
+                let reconstructed_max = i128::from_be_bytes([
+                    max_value.as_bytes()[0],
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]);
 
-            // check that the inner value is correctly bounded by the min/max
-            println!("min: {reconstructed_min} {PSEUDO_DECIMAL_VALUE}");
-            assert!(reconstructed_min <= PSEUDO_DECIMAL_VALUE);
-            println!("max {reconstructed_max} {PSEUDO_DECIMAL_VALUE}");
-            assert!(reconstructed_max >= PSEUDO_DECIMAL_VALUE);
-        } else {
-            panic!("expecting Statistics::FixedLenByteArray");
+                // check that the inner value is correctly bounded by the min/max
+                println!("min: {reconstructed_min} {PSEUDO_DECIMAL_VALUE}");
+                assert!(reconstructed_min <= PSEUDO_DECIMAL_VALUE);
+                println!("max {reconstructed_max} {PSEUDO_DECIMAL_VALUE}");
+                assert!(reconstructed_max >= PSEUDO_DECIMAL_VALUE);
+            }
+            _ => {
+                panic!("expecting Statistics::FixedLenByteArray");
+            }
         }
     }
 
@@ -4491,19 +4607,22 @@ mod tests {
     #[test]
     fn test_increment_utf8() {
         let test_inc = |o: &str, expected: &str| {
-            if let Ok(v) = String::from_utf8(increment_utf8(o).unwrap()) {
-                // Got the expected result...
-                assert_eq!(v, expected);
-                // and it's greater than the original string
-                assert!(*v > *o);
-                // Also show that BinaryArray level comparison works here
-                let mut greater = ByteArray::new();
-                greater.set_data(Bytes::from(v));
-                let mut original = ByteArray::new();
-                original.set_data(Bytes::from(o.as_bytes().to_vec()));
-                assert!(greater > original);
-            } else {
-                panic!("Expected incremented UTF8 string to also be valid.");
+            match String::from_utf8(increment_utf8(o).unwrap()) {
+                Ok(v) => {
+                    // Got the expected result...
+                    assert_eq!(v, expected);
+                    // and it's greater than the original string
+                    assert!(*v > *o);
+                    // Also show that BinaryArray level comparison works here
+                    let mut greater = ByteArray::new();
+                    greater.set_data(Bytes::from(v));
+                    let mut original = ByteArray::new();
+                    original.set_data(Bytes::from(o.as_bytes().to_vec()));
+                    assert!(greater > original);
+                }
+                _ => {
+                    panic!("Expected incremented UTF8 string to also be valid.");
+                }
             }
         };
 
@@ -5251,10 +5370,11 @@ mod tests {
         writer.write_batch(values, None, None).unwrap();
 
         let metadata = writer.close().unwrap().metadata;
-        if let Some(stats) = metadata.statistics() {
-            stats.clone()
-        } else {
-            panic!("metadata missing statistics");
+        match metadata.statistics() {
+            Some(stats) => stats.clone(),
+            _ => {
+                panic!("metadata missing statistics");
+            }
         }
     }
 

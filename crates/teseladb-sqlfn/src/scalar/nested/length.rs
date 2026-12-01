@@ -208,6 +208,7 @@ fn compute_array_length(arr: Option<ArrayRef>, dimension: Option<i64>) -> Result
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use teseladb_columns::array::{GenericListArray, Int32Array, OffsetSizeTrait};

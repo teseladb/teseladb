@@ -496,6 +496,7 @@ impl Accumulator for NthValueAccumulator {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::array::{Array, ListArray};
     use teseladb_columns::datatypes::Int64Type;

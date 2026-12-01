@@ -293,3 +293,51 @@ macro_rules! izip {
     };
 }
 pub(crate) use izip;
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::{Either, Itertools};
+
+    #[test]
+    fn the_walks_give_the_items_in_their_order() {
+        assert_eq!([1, 2, 3].iter().join(", "), "1, 2, 3");
+        assert_eq!(std::iter::empty::<i32>().join(", "), "");
+        assert_eq!([1, 1, 2, 2, 1].into_iter().dedup().collect::<Vec<_>>(), vec![1, 2, 1]);
+        assert_eq!([1, 2, 3].into_iter().tuple_windows().collect::<Vec<_>>(), vec![(1, 2), (2, 3)]);
+        assert_eq!([3, 5, 6].into_iter().find_or_first(|v| v % 2 == 0), Some(6));
+        assert_eq!([3, 5].into_iter().find_or_first(|v| v % 2 == 0), Some(3));
+        assert_eq!([4].into_iter().find_or_first(|v| v % 2 == 0), Some(4));
+        assert_eq!(std::iter::empty::<i32>().find_or_first(|_| true), None);
+        assert_eq!(
+            [1, 4, 6, 7].into_iter().positions(|v| v % 2 == 0).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        let collected: Result<Vec<i32>, String> =
+            Itertools::try_collect([Ok(1), Err("no".to_string()), Ok(3)].into_iter());
+        assert_eq!(collected, Err("no".to_string()));
+    }
+
+    #[test]
+    fn runs_merge_in_order_with_ties_from_the_earlier_run_first() {
+        let runs = vec![vec![(1, 'a'), (4, 'a')], vec![], vec![(1, 'c'), (2, 'c')], vec![(3, 'd')]];
+        let merged: Vec<_> = runs.into_iter().kmerge_by(|a, b| a.0 < b.0).collect();
+        assert_eq!(merged, vec![(1, 'a'), (1, 'c'), (2, 'c'), (3, 'd'), (4, 'a')]);
+        assert_eq!(Vec::<Vec<i32>>::new().into_iter().kmerge_by(|a, b| a < b).next(), None);
+    }
+
+    #[test]
+    fn either_walks_the_iterator_it_holds() {
+        let left: Either<std::ops::Range<i32>, std::vec::IntoIter<i32>> = Either::Left(0..2);
+        assert!(left.is_left() && !left.is_right());
+        assert_eq!(left.clone().collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(left.left(), Some(0..2));
+        let right: Either<std::ops::Range<i32>, std::vec::IntoIter<i32>> =
+            Either::Right(vec![7].into_iter());
+        assert!(right.is_right());
+        assert_eq!(right.clone().collect::<Vec<_>>(), vec![7]);
+        assert_eq!(right.left(), None);
+        assert_eq!(Either::<i32, i32>::Right(5).right(), Some(5));
+        assert_eq!(Either::<i32, i32>::Left(5).right(), None);
+    }
+}

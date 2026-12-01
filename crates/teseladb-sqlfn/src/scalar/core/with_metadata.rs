@@ -135,6 +135,7 @@ impl ScalarUDFImpl for WithMetadataFunc {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use std::rc::Rc;

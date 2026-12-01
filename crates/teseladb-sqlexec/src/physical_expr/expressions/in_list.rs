@@ -3485,4 +3485,35 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn in_lists_describe_themselves_and_compare_their_values_as_bags() -> Result<()> {
+        use std::hash::BuildHasher;
+        let hasher = teseladb_hash::Keyed::new(0);
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]);
+        let make = |column: &str, values: [i64; 2], negated: bool| {
+            InListExpr::try_new(
+                col(column, &schema)?,
+                values.iter().map(|value| lit(*value)).collect(),
+                negated,
+                &schema,
+            )
+        };
+
+        let expr = make("a", [1, 2], false)?;
+        assert_eq!(expr.len(), 2);
+        assert!(!expr.is_empty());
+        let debug = format!("{expr:?}");
+        assert!(debug.starts_with("InListExpr") && debug.contains("negated: false"), "{debug}");
+
+        assert!(expr == make("a", [2, 1], false)?);
+        assert_eq!(hasher.hash_one(&expr), hasher.hash_one(make("a", [1, 2], false)?));
+        assert!(expr != make("b", [1, 2], false)?);
+        assert!(expr != make("a", [1, 3], false)?);
+        assert!(expr != make("a", [1, 2], true)?);
+        Ok(())
+    }
 }

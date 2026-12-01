@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Parquet schema definitions and methods to print and parse schema.
+//! Parquet schema definitions and methods to parse a schema.
 //!
 //! * [`SchemaDescriptor`] describes the data types of the columns stored in a file
 //! * [`ColumnDescriptor`]: Describes the schema of a single (leaf) column.
@@ -36,7 +36,7 @@
 //! ```rust
 //! use teseladb_parquet::format::{
 //!     basic::{ConvertedType, Repetition, Type as PhysicalType},
-//!     schema::{parser, printer, types::Type},
+//!     schema::{parser, types::Type},
 //! };
 //! use std::rc::Rc;
 //!
@@ -63,19 +63,15 @@
 //!     .build()
 //!     .unwrap();
 //!
-//! let mut buf = Vec::new();
-//!
-//! // Print schema into buffer
-//! printer::print_schema(&mut buf, &schema);
-//!
-//! // Parse schema from the string
-//! let string_schema = String::from_utf8(buf).unwrap();
-//! let parsed_schema = parser::parse_message_type(&string_schema).unwrap();
+//! // The same schema from its text
+//! let parsed_schema = parser::parse_message_type(
+//!     "message schema { OPTIONAL BYTE_ARRAY a (UTF8); REQUIRED INT32 b; }",
+//! )
+//! .unwrap();
 //!
 //! assert_eq!(schema, parsed_schema);
 //! ```
 
 pub mod parser;
-pub mod printer;
 pub mod types;
 pub mod visitor;

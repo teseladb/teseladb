@@ -187,6 +187,7 @@ pub fn ascii(args: &[ArrayRef]) -> Result<ArrayRef> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::scalar::string::ascii::AsciiFunc;
     use crate::scalar::utils::test::test_function;

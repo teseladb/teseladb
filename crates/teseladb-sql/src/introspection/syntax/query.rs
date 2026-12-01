@@ -50,14 +50,19 @@ fn from_is_empty(from: &[TableWithJoins], reads: &CatalogueReads) -> bool {
 fn has_no_rows(select: &Select, reads: &CatalogueReads) -> bool {
     from_is_empty(&select.from, reads)
         && select.having.is_none()
-        && matches!(&select.group_by,
-            GroupByExpr::Expressions(exprs, modifiers) if exprs.is_empty() && modifiers.is_empty())
+        && is_not_grouped(select)
         && !select.projection.iter().any(|item| match item {
             SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
                 aggregates(expr)
             }
             _ => false,
         })
+}
+
+/// Whether `select` has no `GROUP BY`. The parser gives an empty list of expressions only without the clause:
+/// `GROUP BY` takes at least one, or `ALL`, before any `WITH ROLLUP`, so the list alone says it.
+fn is_not_grouped(select: &Select) -> bool {
+    matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if exprs.is_empty())
 }
 
 /// Whether `expr` calls an aggregate outside its subqueries (theirs aggregate their own rows).
@@ -118,13 +123,12 @@ fn only_columns_from_and_filter(select: &Select, distinct: bool) -> bool {
     (distinct || select.distinct.is_none())
         && select.optimizer_hints.is_empty()
         && select.top.is_none()
-        && select.exclude.is_none()
+        // The parser never sets `exclude` on a `SELECT` (an `EXCLUDE` belongs to its wildcard), so it is not asked.
         && select.into.is_none()
         && select.lateral_views.is_empty()
         && select.prewhere.is_none()
         && select.connect_by.is_empty()
-        && matches!(&select.group_by,
-            GroupByExpr::Expressions(exprs, modifiers) if exprs.is_empty() && modifiers.is_empty())
+        && is_not_grouped(select)
         && select.cluster_by.is_empty()
         && select.distribute_by.is_empty()
         && select.sort_by.is_empty()

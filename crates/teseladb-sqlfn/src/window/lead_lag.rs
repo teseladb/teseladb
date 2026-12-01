@@ -394,8 +394,7 @@ struct WindowShiftEvaluator {
 }
 
 fn offset_magnitude(offset: i64) -> usize {
-    let offset = offset.unsigned_abs();
-    if offset > usize::MAX as u64 { usize::MAX } else { offset as usize }
+    usize::try_from(offset.unsigned_abs()).unwrap_or(usize::MAX)
 }
 
 enum ShiftIndexBuilder {
@@ -683,6 +682,7 @@ impl PartitionEvaluator for WindowShiftEvaluator {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::physical::expressions::{Column, Literal};

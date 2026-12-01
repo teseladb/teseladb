@@ -182,6 +182,7 @@ pub(crate) fn unary_with_input_check<T: ArrowPrimitiveType>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use teseladb_columns::array::Float64Array;

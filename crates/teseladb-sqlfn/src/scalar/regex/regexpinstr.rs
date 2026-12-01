@@ -384,6 +384,7 @@ fn get_index(value: &str, pattern: &Regex, start: i64, n: i64, subexpr: i64) -> 
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::iter::izip;

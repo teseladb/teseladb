@@ -87,13 +87,13 @@ impl Session {
         match statement.kind() {
             StatementKind::Transaction => Ok(Answer::Accepted(StatementKind::Transaction)),
             StatementKind::Cleanup => self.clean(statement.statement()),
-            StatementKind::Set if is_set_transaction(statement.statement()) => {
-                Ok(self.set_transaction(statement.statement()))
-            }
             StatementKind::Query
             | StatementKind::Explain
             | StatementKind::Show
             | StatementKind::Set => {
+                if let Some(modes) = transaction_modes(statement.statement()) {
+                    return Ok(self.set_transaction(modes));
+                }
                 let plan = plan_of(statement, catalog, Some(self.vars.time_zone()))?;
                 self.answer(plan, params)
             }
@@ -103,15 +103,12 @@ impl Session {
     /// `SET [SESSION CHARACTERISTICS AS] TRANSACTION ...`: the node has one isolation, so the level is kept as the
     /// session's variable `transaction_isolation` (shown by `SHOW TRANSACTION ISOLATION LEVEL`) without an effect,
     /// as for any other variable the connectors set (contracts/bi-wire.md).
-    fn set_transaction(&mut self, statement: &Statement) -> Answer {
-        if let Statement::Set(Set::SetTransaction { modes, .. }) = statement {
-            for mode in modes {
-                if let TransactionMode::IsolationLevel(level) = mode {
-                    // Any name the protocol's tools give is a valid level: keeping it cannot fail.
-                    let _ = self
-                        .vars
-                        .set(TRANSACTION_ISOLATION, &level.to_string().to_ascii_lowercase());
-                }
+    fn set_transaction(&mut self, modes: &[TransactionMode]) -> Answer {
+        for mode in modes {
+            if let TransactionMode::IsolationLevel(level) = mode {
+                // Any name the protocol's tools give is a valid level: keeping it cannot fail.
+                let _ =
+                    self.vars.set(TRANSACTION_ISOLATION, &level.to_string().to_ascii_lowercase());
             }
         }
         Answer::Set
@@ -158,14 +155,14 @@ impl Session {
                 let analysed = prepared.analysed();
                 match analysed.kind() {
                     StatementKind::Cleanup => self.clean(analysed.statement()),
-                    StatementKind::Set if is_set_transaction(analysed.statement()) => {
-                        Ok(self.set_transaction(analysed.statement()))
-                    }
-                    StatementKind::Set => {
-                        // A SET plans without tables: planning it is reading its name and its value.
-                        let plan = plan_of(analysed, &StatementCatalog::new(""), None)?;
-                        self.answer(plan, params)
-                    }
+                    StatementKind::Set => match transaction_modes(analysed.statement()) {
+                        Some(modes) => Ok(self.set_transaction(modes)),
+                        None => {
+                            // A SET plans without tables: planning it is reading its name and its value.
+                            let plan = plan_of(analysed, &StatementCatalog::new(""), None)?;
+                            self.answer(plan, params)
+                        }
+                    },
                     kind => Ok(Answer::Accepted(kind)),
                 }
             }
@@ -255,8 +252,8 @@ impl Session {
         ]));
         let names = StringArray::from_iter_values(rows.iter().map(|(n, _)| n.as_str()));
         let values = StringArray::from_iter_values(rows.iter().map(|(_, v)| v.as_str()));
-        RecordBatch::try_new(schema, vec![Rc::new(names), Rc::new(values)])
-            .map_err(|e| SqlError::Internal(e.to_string()))
+        // Two columns of as many rows, neither with a NULL: the batch is made.
+        Ok(RecordBatch::try_new(schema, vec![Rc::new(names), Rc::new(values)])?)
     }
 
     /// `DISCARD`, `DEALLOCATE` or `RESET`.
@@ -298,9 +295,12 @@ const TRANSACTION_ISOLATION_NAMES: [&str; 2] =
 /// The level a session shows until a tool sets one: the protocol's default.
 const DEFAULT_ISOLATION: &str = "read committed";
 
-/// Whether `statement` is `SET [SESSION CHARACTERISTICS AS] TRANSACTION ...`.
-fn is_set_transaction(statement: &Statement) -> bool {
-    matches!(statement, Statement::Set(Set::SetTransaction { .. }))
+/// The modes of `statement` when it is `SET [SESSION CHARACTERISTICS AS] TRANSACTION ...`.
+fn transaction_modes(statement: &Statement) -> Option<&[TransactionMode]> {
+    match statement {
+        Statement::Set(Set::SetTransaction { modes, .. }) => Some(modes.as_slice()),
+        _ => None,
+    }
 }
 
 /// The types the plan of `statement` over the tables of `catalog` infers for its parameters (`$1`, `$2`…), by number,

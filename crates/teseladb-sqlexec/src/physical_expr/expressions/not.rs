@@ -325,6 +325,59 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn not_expressions_follow_their_argument() -> Result<()> {
+        use std::hash::BuildHasher;
+        let hasher = teseladb_hash::Keyed::new(0);
+        let schema = schema();
+        let a = NotExpr::new(col("a", &schema)?);
+        assert!(a == NotExpr::new(col("a", &schema)?));
+        assert!(a != NotExpr::new(Rc::new(Column::new("b", 0))));
+        assert_eq!(hasher.hash_one(&a), hasher.hash_one(NotExpr::new(col("a", &schema)?)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_certain_result_fixes_the_argument_to_its_opposite() -> Result<()> {
+        let expr = not(col("a", &schema())?)?;
+        let unknown = Interval::make(Some(false), Some(true))?;
+        assert_eq!(
+            expr.propagate_constraints(&Interval::TRUE, &[&unknown])?,
+            Some(vec![Interval::FALSE])
+        );
+        assert_eq!(
+            expr.propagate_constraints(&Interval::FALSE, &[&unknown])?,
+            Some(vec![Interval::TRUE])
+        );
+        // NOT true cannot be true.
+        assert_eq!(expr.propagate_constraints(&Interval::TRUE, &[&Interval::TRUE])?, None);
+        Ok(())
+    }
+
+    #[test]
+    #[expect(deprecated)]
+    fn statistics_of_not_turn_the_probability_around() -> Result<()> {
+        let expr = not(col("a", &schema())?)?;
+        let bernoulli = |p: f64| Distribution::new_bernoulli(ScalarValue::from(p));
+        let certain = bernoulli(1.0)?;
+        let impossible = bernoulli(0.0)?;
+        let even = bernoulli(0.5)?;
+
+        assert_eq!(expr.propagate_statistics(&certain, &[&certain])?, None);
+        assert_eq!(expr.propagate_statistics(&certain, &[&even])?, Some(vec![bernoulli(0.0)?]));
+        assert_eq!(expr.propagate_statistics(&impossible, &[&impossible])?, None);
+        assert_eq!(expr.propagate_statistics(&impossible, &[&even])?, Some(vec![bernoulli(1.0)?]));
+        assert_eq!(expr.propagate_statistics(&even, &[&even])?, Some(vec![]));
+
+        let gaussian = Distribution::new_gaussian(ScalarValue::from(1.0), ScalarValue::from(1.0))?;
+        let err = expr.propagate_statistics(&even, &[&gaussian]).unwrap_err();
+        assert!(err.to_string().contains("NotExpr can only operate on Boolean datatypes"));
+
+        let unknown_probability = Distribution::new_bernoulli(ScalarValue::Float64(None))?;
+        assert_eq!(expr.evaluate_statistics(&[&unknown_probability])?, unknown_probability);
+        Ok(())
+    }
+
     fn schema() -> SchemaRef {
         thread_local! {
             static SCHEMA: SchemaRef = {

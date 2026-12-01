@@ -413,9 +413,8 @@ fn round_columnar(
     number_rows: usize,
     return_type: &DataType,
 ) -> Result<ColumnarValue> {
+    // Reached only when an argument is an array: two scalars are rounded by `invoke_with_args`.
     let value_array = value.to_array(number_rows)?;
-    let both_scalars = matches!(value, ColumnarValue::Scalar(_))
-        && matches!(decimal_places, ColumnarValue::Scalar(_));
     let decimal_places_is_array = matches!(decimal_places, ColumnarValue::Array(_));
 
     let arr: ArrayRef = match (value_array.data_type(), return_type) {
@@ -534,11 +533,7 @@ fn round_columnar(
         (other, _) => exec_err!("Unsupported data type {other:?} for function round")?,
     };
 
-    if both_scalars {
-        ScalarValue::try_from_array(&arr, 0).map(ColumnarValue::Scalar)
-    } else {
-        Ok(ColumnarValue::Array(arr))
-    }
+    Ok(ColumnarValue::Array(arr))
 }
 
 fn round_signed_integer<T>(value: T, decimal_places: i32, type_name: &str) -> Result<T, ArrowError>
@@ -560,14 +555,12 @@ where
     let mut quotient = value / factor;
     let remainder = value % factor;
 
+    // `factor` is at least 10, so the quotient is at most a tenth of the type's range and one more
+    // or one less still fits: only the product below can leave the range.
     if remainder >= threshold {
-        quotient = quotient.checked_add(&one).ok_or_else(|| {
-            ArrowError::ComputeError(format!("Overflow while rounding {type_name}"))
-        })?;
+        quotient = quotient + one;
     } else if remainder <= -threshold {
-        quotient = quotient.checked_sub(&one).ok_or_else(|| {
-            ArrowError::ComputeError(format!("Overflow while rounding {type_name}"))
-        })?;
+        quotient = quotient - one;
     }
 
     quotient
@@ -598,10 +591,9 @@ where
     let mut quotient = value / factor;
     let remainder = value % factor;
 
+    // As for signed integers, one more than the quotient still fits.
     if remainder >= threshold {
-        quotient = quotient.checked_add(&one).ok_or_else(|| {
-            ArrowError::ComputeError(format!("Overflow while rounding {type_name}"))
-        })?;
+        quotient = quotient + one;
     }
 
     quotient
@@ -794,12 +786,8 @@ fn round_decimal<V: ArrowNativeTypeOp>(
     let diff = diff as u32;
 
     let one = V::ONE;
-    let two = V::from_usize(2).ok_or_else(|| {
-        ArrowError::ComputeError("Internal error: could not create constant 2".into())
-    })?;
-    let ten = V::from_usize(10).ok_or_else(|| {
-        ArrowError::ComputeError("Internal error: could not create constant 10".into())
-    })?;
+    let two = V::from_usize(2).expect("2 is a value of every decimal type");
+    let ten = V::from_usize(10).expect("10 is a value of every decimal type");
 
     let factor = ten.pow_checked(diff).map_err(|_| {
         ArrowError::ComputeError(format!(
@@ -811,15 +799,12 @@ fn round_decimal<V: ArrowNativeTypeOp>(
     let remainder = value.mod_wrapping(factor);
 
     // `factor` is an even number (10^n, n > 0), so `factor / 2` is the tie threshold
+    // `factor` is at least 10, so one more or one less than the quotient still fits.
     let threshold = factor.div_wrapping(two);
     if remainder >= threshold {
-        quotient = quotient
-            .add_checked(one)
-            .map_err(|_| ArrowError::ComputeError("Overflow while rounding decimal".into()))?;
+        quotient = quotient.add_wrapping(one);
     } else if remainder <= threshold.neg_wrapping() {
-        quotient = quotient
-            .sub_checked(one)
-            .map_err(|_| ArrowError::ComputeError("Overflow while rounding decimal".into()))?;
+        quotient = quotient.sub_wrapping(one);
     }
 
     // `quotient` is the rounded value at scale `decimal_places`. Rescale to the desired
@@ -852,13 +837,12 @@ fn round_decimal_or_zero<V: ArrowNativeTypeOp>(
     if let Some(dp) = normalize_decimal_places_for_decimal(decimal_places, precision, input_scale) {
         round_decimal(value, input_scale, output_scale, dp)
     } else {
-        V::from_usize(0).ok_or_else(|| {
-            ArrowError::ComputeError("Internal error: could not create constant 0".into())
-        })
+        Ok(V::ZERO)
     }
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use std::rc::Rc;
 

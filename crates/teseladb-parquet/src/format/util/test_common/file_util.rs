@@ -34,8 +34,11 @@ mod files {
     /// The folder of the format's shared test files, from `PARQUET_TEST_DATA`. The repository does not hold
     /// them; a test that needs them fails, naming the variable, when it is unset or names no folder.
     pub fn parquet_test_data() -> String {
-        let Ok(folder) = std::env::var(TEST_DATA_VARIABLE) else {
-            panic!("{TEST_DATA_VARIABLE} is not set: this test {NEEDS_TEST_FILES}");
+        let folder = match std::env::var(TEST_DATA_VARIABLE) {
+            Ok(folder) => folder,
+            _ => {
+                panic!("{TEST_DATA_VARIABLE} is not set: this test {NEEDS_TEST_FILES}");
+            }
         };
         if !PathBuf::from(&folder).is_dir() {
             panic!("{TEST_DATA_VARIABLE}={folder} is not a folder: this test {NEEDS_TEST_FILES}");

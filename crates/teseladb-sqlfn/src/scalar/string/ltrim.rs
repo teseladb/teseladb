@@ -125,6 +125,7 @@ impl ScalarUDFImpl for LtrimFunc {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::array::{Array, StringArray, StringViewArray};
     use teseladb_columns::datatypes::DataType::{Utf8, Utf8View};

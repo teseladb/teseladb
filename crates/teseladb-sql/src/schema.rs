@@ -82,10 +82,7 @@ impl SqlSchema {
     /// The schema a `$jsonSchema` writes, as `sqlSetSchema` or the validator give it. A `bsonType` the table of types
     /// does not have is refused.
     pub fn from_json_schema(json_schema: &Document, source: Source) -> Result<Self, SchemaError> {
-        let DataType::Struct(fields) = object_type(json_schema)? else {
-            return Err(SchemaError::BadValue("the schema is not an object".to_owned()));
-        };
-        Ok(Self::new(fields.iter().map(|field| field.as_ref().clone()).collect(), source))
+        Ok(Self::new(object_fields(json_schema)?, source))
     }
 
     /// The schema of the table: `_id` first, the columns of the fields, then `_doc`. Every document has an `_id`, and
@@ -165,7 +162,8 @@ fn scale(property: &Document) -> Result<Option<i8>, SchemaError> {
         })
 }
 
-fn object_type(object: &Document) -> Result<DataType, SchemaError> {
+/// The fields of an object's `properties`, each with a column.
+fn object_fields(object: &Document) -> Result<Vec<Field>, SchemaError> {
     let mut fields = Vec::new();
     if let Some(properties) = object.get("properties") {
         let Value::Document(properties) = properties else {
@@ -182,7 +180,7 @@ fn object_type(object: &Document) -> Result<DataType, SchemaError> {
             }
         }
     }
-    Ok(DataType::Struct(Fields::from(fields)))
+    Ok(fields)
 }
 
 /// The column type of a property, `None` when it has no column.
@@ -200,7 +198,7 @@ fn property_type(property: &Document) -> Result<Option<DataType>, SchemaError> {
                 decimal = true;
                 continue;
             }
-            "object" => object_type(property)?,
+            "object" => DataType::Struct(Fields::from(object_fields(property)?)),
             "array" => match property.get("items") {
                 Some(Value::Document(items)) => match property_type(items)? {
                     Some(element) => DataType::new_list(element, true),

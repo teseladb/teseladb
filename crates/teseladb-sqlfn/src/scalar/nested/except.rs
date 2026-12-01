@@ -215,6 +215,7 @@ fn general_except<OffsetSize: OffsetSizeTrait>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{ArrayExcept, general_except};
     use std::rc::Rc;

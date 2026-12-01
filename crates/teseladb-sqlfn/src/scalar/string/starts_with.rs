@@ -201,6 +201,7 @@ impl ScalarUDFImpl for StartsWithFunc {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::scalar::utils::test::test_function;
     use teseladb_columns::array::{Array, BooleanArray, StringArray};
