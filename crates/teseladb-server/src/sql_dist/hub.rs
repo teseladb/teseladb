@@ -327,26 +327,9 @@ pub(super) fn moved_partitions(
     partitions: &[(u32, u32)],
     lost: &BTreeSet<NodeId>,
 ) -> Option<Vec<(u32, u32)>> {
-    let gone = |node: u32| lost.contains(&NodeId(u64::from(node)));
-    let left: Vec<(u32, u32)> =
-        partitions.iter().copied().filter(|&(node, _)| !gone(node)).collect();
-    if left.is_empty() {
-        return None;
-    }
-    let mut next = 0;
-    Some(
-        partitions
-            .iter()
-            .map(|&partition| {
-                if !gone(partition.0) {
-                    return partition;
-                }
-                let moved = left[next % left.len()];
-                next += 1;
-                moved
-            })
-            .collect(),
-    )
+    teseladb_sqlexec::keyed::opening::moved_partitions(partitions, |node: u32| {
+        lost.contains(&NodeId(u64::from(node)))
+    })
 }
 
 /// An error that lets the client run the statement again.
