@@ -416,3 +416,55 @@ impl<Tz: TimeZone> super::Datelike for DateTime<Tz> {
         self.map_local(|local| super::Datelike::with_ordinal(&local, ordinal))
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use crate::time::{
+        DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Timelike,
+    };
+
+    fn local(
+        date: (i32, u32, u32),
+        hour: u32,
+        minute: u32,
+        second: u32,
+        nano: u32,
+    ) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(date.0, date.1, date.2)
+            .and_then(|day| day.and_hms_nano_opt(hour, minute, second, nano))
+            .expect("a date and a time")
+    }
+
+    fn an_hour_east() -> DateTime<FixedOffset> {
+        let zone = FixedOffset::east_opt(3_600).expect("an offset under a day");
+        zone.from_local_datetime(&local((2024, 3, 15), 10, 20, 30, 0))
+            .single()
+            .expect("one instant")
+    }
+
+    fn local_of(instant: Option<DateTime<FixedOffset>>) -> Option<NaiveDateTime> {
+        instant.map(|instant| instant.naive_local())
+    }
+
+    #[test]
+    fn an_instant_changes_one_field_of_its_local_time() {
+        let instant = an_hour_east();
+        assert_eq!(local_of(instant.with_minute(5)), Some(local((2024, 3, 15), 10, 5, 30, 0)));
+        assert_eq!(local_of(instant.with_second(7)), Some(local((2024, 3, 15), 10, 20, 7, 0)));
+        assert_eq!(local_of(instant.with_nanosecond(9)), Some(local((2024, 3, 15), 10, 20, 30, 9)));
+        assert_eq!(local_of(instant.with_minute(60)), None);
+    }
+
+    #[test]
+    fn an_instant_changes_the_year_or_the_day_of_the_year_of_its_local_date() {
+        let instant = an_hour_east();
+        assert_eq!(local_of(instant.with_year(2023)), Some(local((2023, 3, 15), 10, 20, 30, 0)));
+        assert_eq!(local_of(instant.with_ordinal(1)), Some(local((2024, 1, 1), 10, 20, 30, 0)));
+        assert_eq!(local_of(instant.with_ordinal(367)), None);
+        assert_eq!(
+            instant.with_year(2023).map(|changed| changed.offset().local_minus_utc()),
+            Some(3_600)
+        );
+    }
+}

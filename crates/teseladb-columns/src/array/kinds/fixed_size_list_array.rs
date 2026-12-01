@@ -354,19 +354,6 @@ impl FixedSizeListArray {
         self.values.slice(self.value_offset_at(i), self.value_length() as usize)
     }
 
-    /// Returns the offset for value at index `i`.
-    ///
-    /// Note this doesn't do any bound checking, for performance reason.
-    ///
-    /// Past `i32::MAX` child elements the offset does not fit the return type
-    /// and wraps negative. Use [`Self::value_offset_at`], which stays in
-    /// `usize`.
-    #[deprecated(since = "60.0.0", note = "Use value_offset_at instead")]
-    #[inline]
-    pub fn value_offset(&self, i: usize) -> i32 {
-        self.value_offset_at(i) as i32
-    }
-
     /// Returns the length for an element.
     ///
     /// All elements have the same length as the array is a fixed size.
@@ -620,6 +607,59 @@ mod tests {
     use crate::array::{Int32Array, new_empty_array};
 
     use super::*;
+
+    fn pairs_with_a_null() -> FixedSizeListArray {
+        let field = Rc::new(Field::new_list_field(DataType::Int32, true));
+        let values: ArrayRef = Rc::new(Int32Array::from(vec![1, 2, 3, 4]));
+        // SAFETY: two lists of two values, two null bits, and the field has the values' type.
+        unsafe {
+            FixedSizeListArray::new_unchecked(
+                field,
+                2,
+                values,
+                Some(NullBuffer::from(vec![true, false])),
+                2,
+            )
+        }
+    }
+
+    #[test]
+    fn a_fixed_size_list_answers_as_an_array_and_as_an_accessor() {
+        let array = pairs_with_a_null();
+        assert_eq!((array.len(), array.null_count(), Array::offset(&array)), (2, 1, 0));
+        let first = Int32Array::from(vec![1, 2]);
+        assert_eq!(ArrayAccessor::value(&array, 0).as_primitive::<Int32Type>(), &first);
+        assert_eq!(ArrayAccessor::value(&&array, 0).as_primitive::<Int32Type>(), &first);
+        // SAFETY: index 1 is within the two lists.
+        let second = unsafe {
+            (ArrayAccessor::value_unchecked(&array, 1), ArrayAccessor::value_unchecked(&&array, 1))
+        };
+        assert_eq!(second.0.as_primitive::<Int32Type>(), &Int32Array::from(vec![3, 4]));
+        assert_eq!(second.1.as_primitive::<Int32Type>(), &Int32Array::from(vec![3, 4]));
+        let read: Vec<_> = IntoIterator::into_iter(&array).map(|list| list.is_some()).collect();
+        assert_eq!(read, [true, false]);
+        assert!(format!("{array:?}").starts_with("FixedSizeListArray<2>\n["));
+
+        let mut sized = array.clone();
+        sized.shrink_to_fit();
+        assert_eq!(sized, array);
+        assert!(array.get_buffer_memory_size() >= 16);
+        assert!(array.get_array_memory_size() > array.get_buffer_memory_size());
+
+        let (field, size, values, nulls) = array.into_parts();
+        assert_eq!((field.data_type(), size, values.len()), (&DataType::Int32, 2, 4));
+        assert_eq!(nulls.map(|n| n.null_count()), Some(1));
+    }
+
+    #[test]
+    fn a_fixed_size_list_of_negative_size_is_refused() {
+        let field = Rc::new(Field::new_list_field(DataType::Int32, true));
+        let values: ArrayRef = Rc::new(Int32Array::from(Vec::<i32>::new()));
+        let error = FixedSizeListArray::try_new_with_length(field, -1, values, None, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Size cannot be negative, got -1"), "{error}");
+    }
 
     #[test]
     fn test_fixed_size_list_array() {

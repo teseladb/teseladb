@@ -929,6 +929,40 @@ mod tests {
     use crate::test_rand::rng;
 
     #[test]
+    fn a_boolean_array_reads_its_values_through_indices_and_pairs() {
+        let nulls = NullBuffer::from(vec![true, false, true]);
+        // SAFETY: three values and three null bits.
+        let array = unsafe {
+            BooleanArray::new_unchecked(BooleanBuffer::from(vec![true, true, false]), Some(nulls))
+        };
+        let indices = [Some(2), None, Some(0)];
+        let taken: Vec<_> = array.take_iter(indices.into_iter()).collect();
+        assert_eq!(taken, [Some(false), None, Some(true)]);
+        // SAFETY: every index is under the length 3.
+        let unchecked: Vec<_> = unsafe { array.take_iter_unchecked(indices.into_iter()) }.collect();
+        assert_eq!(unchecked, taken);
+
+        let left = crate::array::Int32Array::from(vec![Some(1), Some(2), None]);
+        let right = crate::array::Int32Array::from(vec![Some(1), Some(3), Some(4)]);
+        let equal = BooleanArray::from_binary(&left, &right, |a, b| a == b);
+        assert_eq!(equal, BooleanArray::from(vec![Some(true), Some(false), None]));
+
+        let mut sized = array.clone();
+        sized.shrink_to_fit();
+        assert_eq!(sized, array);
+        assert_eq!(BooleanArray::from(Array::into_data(array.clone())), array);
+    }
+
+    #[test]
+    fn a_boolean_array_collects_from_references_and_from_iterators_of_unknown_length() {
+        let flags = [true, false, true];
+        let from_refs: BooleanArray = flags.iter().collect();
+        assert_eq!(from_refs, BooleanArray::from(vec![true, false, true]));
+        let filtered: BooleanArray = flags.iter().filter(|flag| **flag).collect();
+        assert_eq!(filtered, BooleanArray::from(vec![true, true]));
+    }
+
+    #[test]
     fn test_boolean_fmt_debug() {
         let arr = BooleanArray::from(vec![true, false, false]);
         assert_eq!("BooleanArray\n[\n  true,\n  false,\n  false,\n]", format!("{arr:?}"));
