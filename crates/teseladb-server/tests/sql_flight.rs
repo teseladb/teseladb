@@ -156,7 +156,8 @@ fn a_long_query_streams_its_batches_with_their_types() {
     let answered = info(&mut h2, &query, SHOP);
     let (schema, got) = fetch(&mut h2, &answered, SHOP);
     assert_eq!(schema.field(0).name(), "_id");
-    assert_eq!(schema.field(0).data_type(), &DataType::Int32, "the column's type, not Int64");
+    // The documents' int32 `_id` is a column of Int64, as every integer of a collection (FR-020).
+    assert_eq!(schema.field(0).data_type(), &DataType::Int64, "the column's type");
     assert_eq!(got.iter().map(RecordBatch::num_rows).collect::<Vec<_>>(), [2, 2, 1]);
     node.stop();
 }
@@ -359,8 +360,9 @@ fn a_prepared_statement_runs_with_the_parameters_do_put_binds() {
     assert_eq!(schema_of_message(&dataset_schema).unwrap().field(0).name(), "_id");
     let announced = schema_of_message(&parameter_schema).unwrap();
     assert_eq!(announced.fields().len(), 1);
-    // The plan infers `$1` from `_id`: a driver binds it as that type, not as text.
-    assert_eq!(announced.field(0).data_type(), &DataType::Int32, "{announced:?}");
+    // The plan infers `$1` from `_id`, a column of Int64 (FR-020: int32 and int64 are Int64): a driver binds it as
+    // that type, not as text.
+    assert_eq!(announced.field(0).data_type(), &DataType::Int64, "{announced:?}");
     let values = RecordBatch::try_new(
         std::rc::Rc::new(Schema::new(vec![Field::new("from", DataType::Int64, true)])),
         vec![std::rc::Rc::new(Int64Array::from(vec![3]))],
