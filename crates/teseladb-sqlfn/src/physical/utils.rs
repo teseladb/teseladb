@@ -16,9 +16,8 @@ use crate::physical::expressions::Column;
 pub fn collect_columns(expr: &Rc<dyn PhysicalExpr>) -> HashSet<Column> {
     let mut columns = HashSet::<Column>::default();
     expr.apply(|expr| {
-        if let Some(column) = expr.downcast_ref::<Column>()
-            && !columns.contains(column)
-        {
+        // The set keeps each column once however often the expression reads it.
+        if let Some(column) = expr.downcast_ref::<Column>() {
             columns.insert(column.clone());
         }
         Ok(TreeNodeRecursion::Continue)
