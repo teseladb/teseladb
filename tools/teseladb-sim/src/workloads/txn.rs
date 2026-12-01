@@ -41,6 +41,13 @@ const START: &[u8] = b"\x01";
 pub const CUT: &[u8] = b"\x01m";
 const END: &[u8] = b"\x03";
 const MAJORITY: WriteConcern = WriteConcern { w: W::Majority, j: true };
+/// Versions of one node and mark that a failed counts check notes at most.
+const MAX_KEY_NOTES: usize = 2_000;
+
+/// `bytes` in hexadecimal, for the notes of a trace.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 /// One step of a client's transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -330,6 +337,7 @@ impl TxnDriver {
     /// Runs the `doc_counts` check on the replicas of both ranges on `nodes` that are alive: their
     /// exact counts against a scan, and the counts' key against the intents unresolved.
     fn check_counts(&mut self, w: &mut World, nodes: impl IntoIterator<Item = u32>) {
+        let failed_before = self.counts_failure.is_some();
         for node in nodes {
             if self.counts_failure.is_some() || !w.nodes[node as usize].alive {
                 continue;
@@ -347,6 +355,68 @@ impl TxnDriver {
                         self.counts_failure = Some(format!("node {node}: {detail}"));
                         break;
                     }
+                }
+            }
+        }
+        if !failed_before && let Some(failure) = self.counts_failure.clone() {
+            self.note_keys(w, &failure);
+        }
+    }
+
+    /// Notes in a kept trace, when the counts check fails, each node's versions of the first
+    /// range: key, mark, kind, first byte of the value (its type) and length, read at the newest
+    /// mark (as the check's scan reads) and one tick below it (where a clearing's tombstones, at
+    /// the newest mark, hide nothing). It runs only in a kept trace, once the run has already
+    /// failed; a block that is not in memory ends that node's dump (its read is then queued, as
+    /// any reader's would be).
+    fn note_keys(&self, w: &mut World, failure: &str) {
+        if !w.trace.keeps() {
+            return;
+        }
+        let now = w.now();
+        w.trace.note(now, &format!("keys of the first range after the counts check: {failure}"));
+        let newest = Hlc { physical: u64::MAX, logical: u32::MAX };
+        let below = Hlc { physical: u64::MAX, logical: u32::MAX - 1 };
+        for node in 0..self.nodes {
+            let Some(lsm) = w.nodes[node as usize].cores[self.core as usize].lsm.clone() else {
+                w.trace.note(now, &format!("keys n{node}: no LSM open"));
+                continue;
+            };
+            for (label, at) in [("newest", newest), ("below-newest", below)] {
+                let mut lines = Vec::new();
+                let mut scan = lsm.borrow().view().scan(START, self.cut, at);
+                loop {
+                    if lines.len() >= MAX_KEY_NOTES {
+                        lines.push(format!("keys n{node} {label}: more than {MAX_KEY_NOTES}"));
+                        break;
+                    }
+                    let step = scan.next(&mut lsm.borrow_mut());
+                    match step {
+                        teseladb_lsm::Step::Item(i) => lines.push(format!(
+                            "keys n{node} {label} {} ts {}.{} {:?} type {:?} len {}",
+                            hex(&i.key),
+                            i.ts.physical,
+                            i.ts.logical,
+                            i.kind,
+                            i.value.first(),
+                            i.value.len()
+                        )),
+                        teseladb_lsm::Step::Done => {
+                            lines.push(format!("keys n{node} {label}: end"));
+                            break;
+                        }
+                        teseladb_lsm::Step::Miss(_) => {
+                            lines.push(format!("keys n{node} {label}: a block on the disk, stop"));
+                            break;
+                        }
+                        teseladb_lsm::Step::Failed(e) => {
+                            lines.push(format!("keys n{node} {label}: failed {e}"));
+                            break;
+                        }
+                    }
+                }
+                for line in &lines {
+                    w.trace.note(now, line);
                 }
             }
         }

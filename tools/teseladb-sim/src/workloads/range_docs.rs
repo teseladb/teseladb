@@ -326,7 +326,12 @@ pub struct RangeDocsWorkload {
     outside: Option<Outside>,
     /// Documents read through the leader at the edge of the clock margin cut off at that time.
     edge_docs: (Nanos, Vec<u64>),
+    /// When the next note of the replicas' state goes into a kept trace, after the heal.
+    next_note: Nanos,
 }
+
+/// How often a kept trace notes the replicas' state after the heal.
+const NOTE_EVERY: Nanos = Nanos::from_millis(250);
 
 /// The reads served outside the core of `outside-reads`.
 #[derive(Debug, Default)]
@@ -415,7 +420,68 @@ impl RangeDocsWorkload {
             follower_served: 0,
             outside: None,
             edge_docs: (Nanos::ZERO, Vec::new()),
+            next_note: Nanos::ZERO,
         }
+    }
+
+    /// Notes in a kept trace, for each node, what tells why its replica of the range moves on or
+    /// stops: powered and frozen, the Raft status, a snapshot waiting for its data, the state
+    /// machine's applied index, whether it waits for a snapshot and whether its counts are
+    /// estimated (its leader then proposes recounts), its LSM's flushed index, and the snapshot
+    /// transfer in progress to it. Nothing of it goes into the trace's hash.
+    fn note_state(&self, w: &mut World, why: &str) {
+        if !w.trace.keeps() {
+            return;
+        }
+        let now = w.now();
+        w.trace.note(now, &format!("range-docs state ({why})"));
+        for node in 0..self.nodes {
+            let line = self.node_state(w, node);
+            w.trace.note(now, &line);
+        }
+    }
+
+    /// One node's line of [`Self::note_state`].
+    fn node_state(&self, w: &mut World, node: u32) -> String {
+        let core = self.core;
+        let alive = w.nodes[node as usize].alive;
+        let frozen = w.frozen(node, core);
+        let flushed = w.nodes[node as usize].cores[core as usize]
+            .lsm
+            .as_ref()
+            .and_then(|l| l.try_borrow().ok().map(|l| l.flushed_index(G)));
+        let transfer = match self.transfers.get(&node) {
+            None => "none".to_owned(),
+            Some((index, Transfer::Exporting { leader, exports, .. })) => {
+                format!("exporting@{index} from n{leader} ({} left)", exports.len())
+            }
+            Some((index, Transfer::Ingesting { id, .. })) => format!("ingesting@{index} id {id}"),
+            Some((index, Transfer::Clearing { id, .. })) => format!("clearing@{index} id {id}"),
+        };
+        let waiting = self.waiting.get(&node).copied();
+        let host = self.hosts.contains_key(&node);
+        let core_state = match w.paused_core(node, core) {
+            None => "no core".to_owned(),
+            Some(c) => {
+                let status = c.status(G);
+                let awaited = c.awaited_snapshot(G).is_some();
+                let sm = match c.state_machine(G) {
+                    Some(crate::node::NodeSm::Range(sm)) => format!(
+                        "sm applied {} needs_snapshot {} counts_dirty {}",
+                        sm.applied_index(),
+                        sm.needs_snapshot(),
+                        teseladb_range::sm::RangeState::counts_dirty(sm),
+                    ),
+                    Some(_) => "sm of another kind".to_owned(),
+                    None => "no sm".to_owned(),
+                };
+                format!("status {status:?} awaited_snapshot {awaited} {sm}")
+            }
+        };
+        format!(
+            "n{node} alive {alive} frozen {frozen} host {host} flushed {flushed:?} \
+             transfer {transfer} waiting {waiting:?} {core_state}"
+        )
     }
 
     fn next_turn(w: &mut World, client: u32) {
@@ -1228,7 +1294,17 @@ impl RangeDocsWorkload {
     /// one waiting, and its core told once the data is there (FR-012).
     fn transfer(&mut self, w: &mut World) {
         for (node, core, g, index) in std::mem::take(&mut w.snapshot_waits) {
-            if g == G && core == self.core && !self.transfers.contains_key(&node) {
+            let taken = g == G && core == self.core && !self.transfers.contains_key(&node);
+            if w.trace.keeps() {
+                let now = w.now();
+                let busy = self.transfers.get(&node).map(|(i, _)| *i);
+                let text = format!(
+                    "n{node}c{core} waits for the data of the snapshot of {g:?} at {index}: \
+                     taken {taken}, transfer in progress at {busy:?}"
+                );
+                w.trace.note(now, &text);
+            }
+            if taken {
                 self.waiting.insert(node, index);
             }
         }
@@ -1332,6 +1408,8 @@ impl RangeDocsWorkload {
                 match mine {
                     None => Some(Transfer::Ingesting { id, files }),
                     Some(Ok(())) => {
+                        let at = w.now();
+                        w.trace.note(at, &format!("n{node} ingested the snapshot at {index}"));
                         // A transfer ends with its replica's crash: the core is there.
                         let now = w.local(node);
                         let c = w.cluster_core(node, self.core).expect("powered on, not frozen");
@@ -1341,6 +1419,8 @@ impl RangeDocsWorkload {
                     }
                     // Old data of the range is still here: it goes first.
                     Some(Err(LsmError::IngestOverlap)) => {
+                        let at = w.now();
+                        w.trace.note(at, &format!("n{node} clears old data before {index}"));
                         let lsm = w.nodes[node as usize].cores[core].lsm.clone().expect("open");
                         let intervals = vec![local_interval(G), (START.to_vec(), END.to_vec())];
                         let id = lsm.borrow_mut().clear_range(G, intervals);
@@ -1348,7 +1428,9 @@ impl RangeDocsWorkload {
                         Some(Transfer::Clearing { id, files })
                     }
                     // A full disk refused it (a stopped LSM restarts the node): it starts over.
-                    Some(Err(_)) => {
+                    Some(Err(e)) => {
+                        let at = w.now();
+                        w.trace.note(at, &format!("n{node} ingest of {index} failed: {e:?}"));
                         self.waiting.insert(node, index);
                         None
                     }
@@ -1410,6 +1492,10 @@ impl Workload for RangeDocsWorkload {
     fn on_client(&mut self, w: &mut World, client: u32) {
         if client == 0 {
             self.check(w);
+            if self.heal_at.is_some() && w.now() >= self.next_note {
+                self.next_note = w.now() + NOTE_EVERY;
+                self.note_state(w, "after the heal");
+            }
         }
         if self.retries.get(&client).is_some_and(|r| r.due <= w.now()) {
             self.retry(w, client);
@@ -1496,6 +1582,7 @@ impl Workload for RangeDocsWorkload {
 
     fn on_heal(&mut self, w: &mut World) {
         self.heal_at = Some(w.now());
+        self.note_state(w, "heal");
     }
 
     fn history(&self) -> Option<&History> {
@@ -1503,6 +1590,7 @@ impl Workload for RangeDocsWorkload {
     }
 
     fn finish(&mut self, w: &mut World) -> Result<(), Violation> {
+        self.note_state(w, "finish");
         let mut stats = self.stats.get();
         stats.unsent = self.retries.len() as u64;
         self.stats.set(stats);
