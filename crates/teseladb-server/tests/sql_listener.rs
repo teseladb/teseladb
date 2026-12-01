@@ -645,7 +645,9 @@ fn an_error_of_syntax_carries_its_place_in_the_statement() {
     let node = node(&pki, TlsMode::RequireTls, 1_000);
     let mut bi = Bi::connect(node.sql_addrs()[0], &pki, true).unwrap();
     assert!(signed_in(&bi.login(USER, PASSWORD)));
-    let answer = bi.query("SELECT 1 FROM orders WHERE WHERE");
+    // A word where an expression goes is read as a column's name, as the grammar brought does (a second `WHERE`
+    // is the column `WHERE`, 42703): a closing parenthesis there is an error of syntax, at character 28.
+    let answer = bi.query("SELECT 1 FROM orders WHERE )");
     assert_eq!(sqlstate(&answer).as_deref(), Some("42601"), "{answer:?}");
     let place = answer.iter().find_map(|m| match m {
         Backend::ErrorResponse(f) => f.iter().find(|(k, _)| *k == b'P').map(|(_, v)| v.clone()),
