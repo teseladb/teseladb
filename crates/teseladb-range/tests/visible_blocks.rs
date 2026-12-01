@@ -11,7 +11,7 @@ use teseladb_bson::{Document, RawValue, Value};
 use teseladb_keys::KeyBuilder;
 use teseladb_keys::columns::{Bounds, Pieces};
 use teseladb_lsm::ViewCache;
-use teseladb_range::view::{HiddenWindow, Part, RangeView, Visible};
+use teseladb_range::view::{HiddenWindow, Part, RangeView, Unseen, Visible};
 
 /// Documents written.
 const DOCS: i64 = 300;
@@ -216,4 +216,47 @@ fn a_window_that_reaches_a_block_in_part_or_a_mark_past_the_closed_one_sends_the
         |need| supply(disk, &view, need),
     );
     assert!(got.is_none());
+}
+
+#[test]
+fn the_view_says_why_it_cannot_give_the_documents_seen_locally() {
+    let (mut c, n) = written(true);
+    let hidden = [window(LATEST - 99, LATEST + 1)];
+    let (docs, _) = from_scan(&mut c, n, &hidden);
+    let at = at_closed(&c, n);
+    let now = c.now;
+    let view = c.nodes[&n].host.views().get(G).expect("the view");
+    let ask = ("when", hidden.as_slice());
+    // A block the cache lacks and nothing can read (a node whose disks are in memory has no files for this thread
+    // to read): unsupplied, and the caller reads the span.
+    let got = view.visible_at_why(
+        &mut ViewCache::default(),
+        (START, END),
+        ask,
+        None,
+        at,
+        || now,
+        |_| false,
+    );
+    match got {
+        Ok(seen) => assert_eq!(seen.docs, docs, "every block in the cache"),
+        Err(why) => assert_eq!(why, Unseen::Unsupplied),
+    }
+    // Past the closed mark.
+    let mut past = at;
+    past.logical += 1;
+    let disk = &mut c.nodes.get_mut(&n).unwrap().disk;
+    let got = view.visible_at_why(
+        &mut ViewCache::default(),
+        (START, END),
+        ask,
+        None,
+        past,
+        || now,
+        |need| supply(disk, &view, need),
+    );
+    assert_eq!(got.err(), Some(Unseen::AboveClosed));
+    // Every reason has its own name.
+    let names: std::collections::BTreeSet<&str> = Unseen::ALL.iter().map(|w| w.name()).collect();
+    assert_eq!(names.len(), Unseen::ALL.len());
 }
