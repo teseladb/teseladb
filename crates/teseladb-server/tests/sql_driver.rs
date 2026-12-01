@@ -95,6 +95,12 @@ mod cases {
         }
     }
 
+    thread_local! {
+        /// The steps of a [`Spin`] that ran outside an engine thread on this shard: an operator may wait for an
+        /// answer of a core (a scan of a range), which only an engine thread may do.
+        static STEPS_OUTSIDE_A_THREAD: Cell<u32> = const { Cell::new(0) };
+    }
+
     /// An operator that works `spin` in each of `steps` steps, then gives one batch of one row and ends.
     #[derive(Debug)]
     struct Spin {
@@ -120,6 +126,9 @@ mod cases {
 
     impl Operator for Spin {
         fn step(&mut self, budget: &mut Budget, _: &mut Inputs, _: &StatementEnv) -> Step {
+            if !wait::in_engine_thread() {
+                STEPS_OUTSIDE_A_THREAD.set(STEPS_OUTSIDE_A_THREAD.get() + 1);
+            }
             if self.steps > 0 {
                 self.steps -= 1;
                 let until = Instant::now() + self.spin;
@@ -220,7 +229,8 @@ mod cases {
     }
 
     fn operator_yields() {
-        let (rows, during) = on_shard(0, || {
+        let (rows, during, outside) = on_shard(0, || {
+            STEPS_OUTSIDE_A_THREAD.set(0);
             let rows = Rc::new(Cell::new(None));
             let out = Rc::clone(&rows);
             let during = others_ran_during(move || {
@@ -230,13 +240,16 @@ mod cases {
                     options(),
                 )));
             });
-            (rows.get(), during)
+            (rows.get(), during, STEPS_OUTSIDE_A_THREAD.get())
         });
         assert_eq!(rows, Some(Ok(1)));
         assert!(
             during >= 10,
             "the shard ran its other work between the steps: {during} times in 40 ms"
         );
+        // After the shard gave the core back, the next step still runs in the statement's engine thread: an operator
+        // that waits there for a core's answer (a table's scan) would otherwise abort the engine.
+        assert_eq!(outside, 0, "steps that ran outside an engine thread");
     }
 
     /// A statement with many joins, filters and aggregates: many rules have work on it.
