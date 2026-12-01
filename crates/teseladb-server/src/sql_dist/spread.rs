@@ -109,6 +109,20 @@ fn filters_to(hub: &Rc<RefCell<Hub>>, fragments: std::ops::Range<u32>) -> Bounds
     }))
 }
 
+/// [`filters_to`] for a hash join, which calls it once, when its build side is whole: after the filters, the credit
+/// held back from the fragments goes to them ([`Hub::bounds_went`]), also when no bound can travel.
+fn bounds_to(hub: &Rc<RefCell<Hub>>, fragments: std::ops::Range<u32>) -> BoundsSink {
+    let hub = Rc::clone(hub);
+    BoundsSink(Rc::new(move |bounds: &[KeyBounds]| {
+        // The join runs in the statement's driver, never inside a step of a receiver that holds the hub.
+        let Ok(mut hub) = hub.try_borrow_mut() else { return };
+        for filter in bounds.iter().filter_map(DynamicFilter::of_bounds) {
+            hub.send_filter(fragments.clone(), &filter);
+        }
+        hub.bounds_went(fragments.clone());
+    }))
+}
+
 /// [`filters_to`] the leaf fragments of input `input` of the last stage of the hub's keyed cut `tree`, those of its
 /// opening when the bounds come: a cut opened again after a node fell (FR-055) gets them in its new leaves.
 fn tree_filters_to(hub: &Rc<RefCell<Hub>>, (tree, input): (usize, usize)) -> BoundsSink {
@@ -152,6 +166,15 @@ impl LeafFactory for Spread<'_> {
     fn last_gather_filters(&mut self) -> Option<BoundsSink> {
         let fragments = self.last_leaves.clone()?;
         Some(filters_to(&self.hub, fragments))
+    }
+
+    /// [`Spread::last_gather_filters`] for a hash join over the leaf: its fragments read their first credit and get
+    /// no more until the join's bounds went to them, since the coordinator gives a sender its bytes back as soon as it
+    /// holds them and would otherwise let them read everything before the build side is whole (025 FR-052).
+    fn last_join_filters(&mut self) -> Option<BoundsSink> {
+        let fragments = self.last_leaves.clone()?;
+        self.hub.borrow_mut().hold_credit(fragments.clone());
+        Some(bounds_to(&self.hub, fragments))
     }
 
     /// Sends the threshold a top-k over the keyed stage opened last takes to the fragments of that stage's input

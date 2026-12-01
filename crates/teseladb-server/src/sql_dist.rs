@@ -18,6 +18,7 @@
 //! partition counts its operators where it runs and tells them in its `SqlEnd`, which [`counters_of`] maps back to
 //! their stage (FR-039).
 
+mod held;
 mod hub;
 mod opening;
 mod placement;
@@ -225,6 +226,9 @@ struct Hub {
     filters: BTreeMap<u32, Vec<(String, Bytes)>>,
     /// The hash joins of keyed stages whose partitions send the bounds of their parts of the build side.
     keyed_bounds: Vec<KeyedBounds>,
+    /// The credit held back from the fragments of a join's probe side until the join's bounds went to them, with the
+    /// node and frame of each grant owed meanwhile (025 FR-052).
+    held: held::HeldCredits<(NodeId, SqlFrame)>,
 }
 
 /// A hash join of a keyed stage whose unmatched probe rows may be dropped: the coordinator joins the bounds each of
