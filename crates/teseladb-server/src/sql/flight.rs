@@ -42,8 +42,8 @@ use teseladb_sqlwire::flight::service::{Answer, FlightService, FlightStream};
 
 use super::flight_auth::{
     AUTH_DB, Fetching, Signer, Tokens, basic_credentials, count_connection, counts_as_failed,
-    handshake_token, may_cancel, new_token, password_matches, presents_credential, refused,
-    token_sign_in,
+    handshake_refused, handshake_token, may_cancel, new_token, password_proves,
+    presents_credential, refused, token_sign_in,
 };
 use super::flight_engine::NodeFlight;
 use super::ports::NO_DATABASE;
@@ -680,20 +680,20 @@ fn handshake(ctx: &Ctx, request: &Request, call: &grpc::Call) -> Answered {
         let refuses = |f: &mut teseladb_auth::throttle::FailedLogins| {
             f.refuses(Some(&address), Some(&key), now)
         };
+        // A refused attempt is answered as a wrong password is, after the same work, so that neither the limit nor
+        // whether the user exists shows (security review R54).
+        let credentials = exec.scram_credentials(&user, AUTH_DB);
+        let exists = credentials.is_some();
         if super::listener::with_failed_logins(&exec, refuses) {
-            return Answered::Failed(Status::new(
-                Code::Unauthenticated,
-                "too many failed attempts: try again later",
-            ));
+            let _ = password_proves(None, &password);
+            return Answered::Failed(handshake_refused());
         }
-        let proved = exec
-            .scram_credentials(&user, AUTH_DB)
-            .is_some_and(|credentials| password_matches(&credentials, &password));
+        let proved = password_proves(credentials.as_ref(), &password);
         if exec.login_proven(&user, AUTH_DB, proved).is_err() {
-            super::listener::with_failed_logins(&exec, |f| {
-                f.failed(Some(&address), Some(&key), now)
-            });
-            return Answered::Failed(Status::new(Code::Unauthenticated, "Authentication failed."));
+            // Only a user that exists counts for itself: a made-up name would take the room of the users followed.
+            let counted = exists.then_some(key.as_str());
+            super::listener::with_failed_logins(&exec, |f| f.failed(Some(&address), counted, now));
+            return Answered::Failed(handshake_refused());
         }
         super::listener::with_failed_logins(&exec, |f| f.succeeded(&key));
         if let Err(r) = tenant_switch(&mut exec, Surface::Rest) {

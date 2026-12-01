@@ -395,6 +395,52 @@ fn drain(
     panic!("no end")
 }
 
+/// Security review R54: the keys a local side notes are held until the files are read, and every local document of
+/// the files' keys is noted. They are charged to the statement's account, which ends the statement past its limit
+/// instead of holding memory nothing counts; the charge goes back when the union drops.
+#[test]
+fn the_keys_a_local_side_notes_are_charged_to_the_statement() {
+    use teseladb_sqlexec::operator::{Inputs, Operator, StatementEnv, Step};
+    let (_, bytes, rows) = archived();
+    let read = whole_read(&bytes, rows);
+    let projection = [0_usize, 2, 3];
+    let union_of = |keys: &teseladb_sql::archive::union::LocalKeys| {
+        let local = local(&[37, 55]);
+        let mut decoder = BatchDecoder::new(table(), Some(&projection));
+        for (_, doc) in &local {
+            decoder.push_row(doc).unwrap();
+        }
+        let side = decoder.finish().unwrap();
+        let source = teseladb_sqlexec::source::BatchSource::new(side.schema(), vec![side]);
+        let archive = ArchiveScan::new(vec![read.clone()], table(), Some(&projection), None);
+        teseladb_sql::archive::union::ReleasedUnion::new(Box::new(source), Rc::clone(keys), archive)
+    };
+    // Many keys noted, as a range of many local documents inside the files' keys notes them.
+    let many: Vec<Vec<u8>> = (0..10_000).map(|i| format!("key-{i:08}").into_bytes()).collect();
+    let noted: usize = many.iter().map(|k| k.capacity()).sum();
+    let keys: teseladb_sql::archive::union::LocalKeys = Rc::new(std::cell::RefCell::new(many));
+    let mut union = union_of(&keys);
+    let account = teseladb_columns::account::MemoryAccount::new(noted / 2);
+    let env = StatementEnv::new(0, 0, account.clone());
+    let mut inputs = Inputs::new(0);
+    let mut budget = teseladb_sqlexec::budget::Budget::new(1 << 20);
+
+    let step = union.step(&mut budget, &mut inputs, &env);
+
+    assert!(matches!(step, Step::Failed(_)), "past the statement's limit");
+    assert!(account.used() >= noted, "{} bytes charged for {noted}", account.used());
+    drop(union);
+    assert_eq!(account.used(), 0, "the charge goes back with the union");
+    // Within the limit the union reads as before, its keys charged.
+    let few: teseladb_sql::archive::union::LocalKeys =
+        Rc::new(std::cell::RefCell::new(vec![key(37), key(55)]));
+    let roomy = teseladb_columns::account::MemoryAccount::new(usize::MAX);
+    let env = StatementEnv::new(0, 0, roomy.clone());
+    let mut union = union_of(&few);
+    assert!(matches!(union.step(&mut budget, &mut inputs, &env), Step::Output(_)));
+    assert!(roomy.used() > 0, "the noted keys count");
+}
+
 #[test]
 fn a_union_reads_the_local_side_then_the_files_without_the_keys_it_gave() {
     let (_, bytes, rows) = archived();

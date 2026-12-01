@@ -381,11 +381,13 @@ impl Session {
     /// address and the user in the limit of failed password attempts.
     fn failed(&mut self) {
         if let Some((user, db)) = self.engine.asked().cloned() {
-            let key = user_key(&user, &db);
+            // Only a user that exists counts for itself: a made-up name would take the room of the users followed
+            // (security review R54); the address counts either way.
+            let key = self.engine.asked_exists().then(|| user_key(&user, &db));
             let (address, now) = (self.engine.address().to_owned(), crate::clock::wall_ms());
             let exec = self.engine.executor().clone();
             let mut exec = exec.borrow_mut();
-            with_failed_logins(&exec, |f| f.failed(Some(&address), Some(&key), now));
+            with_failed_logins(&exec, |f| f.failed(Some(&address), key.as_deref(), now));
             // Run for the audit of the failed attempt it writes: with `proved` false it always answers
             // `AuthenticationFailed`, which the connection already sent the client.
             let _ = exec.login_proven(&user, &db, false);
