@@ -160,24 +160,6 @@ impl SpreadStages {
     }
 }
 
-/// The exchange by which `leaf`'s fragments send to the partitions of a keyed stage: by the hash of the columns its
-/// specification sends by.
-pub fn hash_exchange(leaf: &LeafCut) -> ExchangeKind {
-    let (keys, columns) = leaf
-        .spec
-        .out
-        .keys
-        .iter()
-        .filter_map(|key| match key {
-            ExprSpec::Column(name) => {
-                leaf.schema.index_of(name).ok().map(|column| (name.clone(), column))
-            }
-            _ => None,
-        })
-        .unzip();
-    ExchangeKind::Hash { keys, columns }
-}
-
 /// The exchange by which a leaf's fragments or a keyed stage's partitions, sending with `out` batches whose columns
 /// are named `names`, send to the next stage.
 fn exchange_of(out: &OutSpec, names: &[String]) -> ExchangeKind {

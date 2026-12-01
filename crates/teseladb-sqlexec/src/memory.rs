@@ -350,3 +350,82 @@ impl ContextProvider for StatementScope<'_> {
         self.catalogue.udwf_names()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use teseladb_columns::account::MemoryAccount;
+    use teseladb_columns::datatypes::{Field, Schema};
+
+    use crate::operator::StatementEnv;
+
+    fn env() -> StatementEnv {
+        StatementEnv::new(1_700_000_000_000_000, 42, MemoryAccount::new(1 << 30))
+    }
+
+    fn catalogue() -> MemoryCatalogue {
+        let schema = Rc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        MemoryCatalogue::default()
+            .with_table("t", Rc::clone(&schema), vec![], vec![])
+            .with_table("b", schema, vec![], vec![])
+    }
+
+    /// The error of planning `sql` outside a statement and inside one: both must be the same.
+    fn errors(sql: &str) -> [String; 2] {
+        let catalogue = catalogue();
+        let env = env();
+        let outside = catalogue.optimized(sql).expect_err("outside a statement");
+        let inside = catalogue.optimized_in(sql, Some(&env.functions)).expect_err("in a statement");
+        [outside.to_string(), inside.to_string()]
+    }
+
+    #[test]
+    fn debug_lists_the_tables_by_name() {
+        assert_eq!(format!("{:?}", catalogue()), r#"MemoryCatalogue { tables: ["b", "t"] }"#);
+    }
+
+    #[test]
+    fn text_without_a_statement_is_a_plan_error() {
+        let err = catalogue().optimized("").expect_err("no statement");
+        assert!(matches!(&err, SqlError::Plan(text) if text == "no statement"), "{err}");
+    }
+
+    #[test]
+    fn a_misspelt_function_suggests_the_nearest_scalar_name() {
+        for err in errors("SELECT abss(a) FROM t") {
+            assert!(err.contains("Did you mean 'abs'?"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_misspelt_window_function_suggests_the_nearest_window_name() {
+        for err in errors("SELECT rownumber() OVER () FROM t") {
+            assert!(err.contains("Did you mean 'row_number'?"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_variable_has_no_type_in_memory() {
+        for err in errors("SELECT @x FROM t") {
+            assert!(err.contains("has no type information"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_scan_of_a_table_the_catalogue_lacks_is_a_plan_error() {
+        let catalogue = catalogue();
+        let spec = ScanSpec {
+            table: TableReference::bare("missing"),
+            projection: None,
+            schema: Rc::new(Schema::empty()),
+            filters: vec![],
+            fetch: None,
+            ranges: vec![],
+        };
+        let Err(err) = Scans(&catalogue).scan(&spec) else {
+            panic!("a scan of a missing table");
+        };
+        assert!(matches!(&err, SqlError::Plan(text) if text == "no table missing"), "{err}");
+    }
+}
