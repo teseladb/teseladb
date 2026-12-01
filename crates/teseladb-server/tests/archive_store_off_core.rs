@@ -65,7 +65,8 @@ mod cases {
         let made = std::process::Command::new("mkfifo").arg(&pipe).status().expect("mkfifo");
         assert!(made.success());
         let url = format!("file://{}", dir.display());
-        let files = Arc::new(ArchiveFiles::new(ArchiveConfig { url, ..ArchiveConfig::default() }));
+        // `ArchiveFiles::new` gives the files shared already.
+        let files = ArchiveFiles::new(ArchiveConfig { url, ..ArchiveConfig::default() });
 
         // The read, in an engine thread of shard 0, as a SQL fragment's scan or an MQL read makes it.
         let (tx, read) = mpsc::sync_channel(1);

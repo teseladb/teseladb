@@ -36,27 +36,64 @@ struct Kept {
     /// The entries of an index the documents of a file give, by object and index prefix.
     entries: HashMap<(String, Vec<u8>), FileEntries>,
     bytes: usize,
-    /// The [`GENERATION`] they were kept in.
-    generation: u64,
 }
 
-/// Bumped by [`forget`]: rows kept in an older generation are read again.
-static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Drops the rows, the footers and the opened seals every node of the process kept: the next read of a file goes
-/// to the store again (after objects were deleted, and in the tests that take the store away).
-pub fn forget() {
-    GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-}
-
-/// The kept rows of `m`, emptied when [`forget`] was called since they were kept.
-fn kept(m: &Mutex<Kept>) -> std::sync::MutexGuard<'_, Kept> {
-    let mut k = lock(m);
-    let now = GENERATION.load(std::sync::atomic::Ordering::Acquire);
-    if k.generation != now {
-        *k = Kept { generation: now, ..Kept::default() };
+impl Kept {
+    /// Drops what was kept of the objects `forgotten` says, and its bytes.
+    fn drop_objects(&mut self, forgotten: impl Fn(&str) -> bool) {
+        let mut freed = 0;
+        self.files.retain(|object, rows| {
+            let keep = !forgotten(object);
+            if !keep {
+                freed += rows.iter().map(|(k, d)| k.len() + d.len()).sum::<usize>();
+            }
+            keep
+        });
+        self.entries.retain(|(object, _), entries| {
+            let keep = !forgotten(object);
+            if !keep {
+                freed += entries.iter().map(|(k, v, d)| k.len() + v.len() + d.len()).sum::<usize>();
+            }
+            keep
+        });
+        self.bytes = self.bytes.saturating_sub(freed);
     }
-    k
+}
+
+/// The stores of the process's nodes, each once it is made ([`ArchiveFiles::new`]), which [`forget_store`] and
+/// [`forget_objects`] reach; a store dropped leaves its slot to be cleared.
+static LIVE: Mutex<Vec<std::sync::Weak<ArchiveFiles>>> = Mutex::new(Vec::new());
+
+/// The live stores of the process whose URL is `url`.
+fn live(url: &str) -> Vec<Arc<ArchiveFiles>> {
+    let mut all = LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    all.retain(|w| w.strong_count() > 0);
+    all.iter().filter_map(std::sync::Weak::upgrade).filter(|f| f.config.url == url).collect()
+}
+
+/// Drops the rows, the footers and the opened seals the nodes of the process kept of the store at `url`, and only
+/// of it: the next read of one of its files goes to the store again (in the tests that take the store away; a
+/// store of another URL keeps what it kept).
+pub fn forget_store(url: &str) {
+    for files in live(url) {
+        files.drop_objects(|_| true);
+    }
+}
+
+/// Drops what the nodes of the process kept of the objects `objects` of the store at `url`, as after the archive
+/// job deleted them: their names are never used again, so this only frees what was kept.
+pub fn forget_objects(url: &str, objects: &[String]) {
+    if objects.is_empty() {
+        return;
+    }
+    for files in live(url) {
+        files.drop_objects(|o| objects.iter().any(|x| x == o));
+    }
+}
+
+/// The kept rows of `m`.
+fn kept(m: &Mutex<Kept>) -> std::sync::MutexGuard<'_, Kept> {
+    lock(m)
 }
 
 /// The error of a read whose file the store says it does not have: `DataCorruptionDetected`
@@ -103,8 +140,6 @@ struct Footers {
     tick: u64,
     hits: u64,
     misses: u64,
-    /// The [`GENERATION`] they were kept in.
-    generation: u64,
 }
 
 impl Footers {
@@ -144,6 +179,20 @@ impl Footers {
             }
         }
     }
+
+    /// Drops the ranges of the objects `forgotten` says. The counters of hits and misses go on: `serverStatus`
+    /// shows them since the process started.
+    fn drop_objects(&mut self, forgotten: impl Fn(&str) -> bool) {
+        let mut freed = 0;
+        self.ranges.retain(|(object, ..), (bytes, _)| {
+            let keep = !forgotten(object);
+            if !keep {
+                freed += bytes.len();
+            }
+            keep
+        });
+        self.bytes = self.bytes.saturating_sub(freed);
+    }
 }
 
 /// The seal of an object as the node opened it: `None` for an object in clear.
@@ -153,8 +202,6 @@ type Seal = Option<Arc<teseladb_parquet::crypt::Opened>>;
 #[derive(Default)]
 struct Seals {
     opened: HashMap<(String, Stored), Seal>,
-    /// The [`GENERATION`] they were opened in.
-    generation: u64,
 }
 
 /// The most opened stores the node keeps between two operations: one per operation running at once, up to this.
@@ -199,26 +246,12 @@ fn lock(m: &Mutex<Kept>) -> std::sync::MutexGuard<'_, Kept> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The kept footers of `m`, emptied when [`forget`] was called since they were kept.
 fn lock_footers(m: &Mutex<Footers>) -> std::sync::MutexGuard<'_, Footers> {
-    let mut f = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let now = GENERATION.load(std::sync::atomic::Ordering::Acquire);
-    if f.generation != now {
-        // The counters of hits and misses go on: `serverStatus` shows them since the process started.
-        let (hits, misses) = (f.hits, f.misses);
-        *f = Footers { generation: now, hits, misses, ..Footers::default() };
-    }
-    f
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The opened seals of `m`, emptied when [`forget`] was called since they were opened.
 fn lock_seals(m: &Mutex<Seals>) -> std::sync::MutexGuard<'_, Seals> {
-    let mut s = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let now = GENERATION.load(std::sync::atomic::Ordering::Acquire);
-    if s.generation != now {
-        *s = Seals { generation: now, ..Seals::default() };
-    }
-    s
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl std::fmt::Debug for ArchiveFiles {
@@ -229,17 +262,28 @@ impl std::fmt::Debug for ArchiveFiles {
 }
 
 impl ArchiveFiles {
-    /// The files of the store of `config`.
+    /// The files of the store of `config`, which [`forget_store`] and [`forget_objects`] of its URL reach.
     #[must_use]
-    pub fn new(config: ArchiveConfig) -> ArchiveFiles {
-        ArchiveFiles {
+    pub fn new(config: ArchiveConfig) -> Arc<ArchiveFiles> {
+        let files = Arc::new(ArchiveFiles {
             config,
             kept: Mutex::new(Kept::default()),
             footers: Mutex::new(Footers::default()),
             seals: Mutex::new(Seals::default()),
             idle: Mutex::new(Vec::new()),
             opened: AtomicU64::new(0),
-        }
+        });
+        let mut all = LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        all.retain(|w| w.strong_count() > 0);
+        all.push(Arc::downgrade(&files));
+        files
+    }
+
+    /// Drops the rows, footers and seals kept of the objects `forgotten` says.
+    fn drop_objects(&self, forgotten: impl Fn(&str) -> bool) {
+        kept(&self.kept).drop_objects(&forgotten);
+        lock_footers(&self.footers).drop_objects(&forgotten);
+        lock_seals(&self.seals).opened.retain(|(object, _), _| !forgotten(object));
     }
 
     /// The stores this node opened for its reads since it started: one per operation running at once, not one per
@@ -315,7 +359,7 @@ impl ArchiveFiles {
         let entries: FileEntries = Arc::new(entries);
         let mut held = kept(&self.kept);
         if held.bytes + size > CACHE_BYTES {
-            *held = Kept { generation: held.generation, ..Kept::default() };
+            *held = Kept::default();
         }
         if size <= CACHE_BYTES {
             held.bytes += size;
@@ -450,7 +494,8 @@ impl ArchiveFiles {
     /// fragment's scan of the file asks for, its footer, page index, Bloom filters and column chunks (025 FR-067).
     /// A sealed object's range is read from the chunks it touches and authenticated. The ranges of a footer and a
     /// page index (`metadata`) are kept node-wide by object and version, least recently used out past
-    /// [`FOOTER_CACHE_BYTES`], until [`forget`]: an object written again under its name is another version.
+    /// [`FOOTER_CACHE_BYTES`], until [`forget_store`] or [`forget_objects`]: an object written again under its name
+    /// is another version.
     ///
     /// # Errors
     ///
@@ -538,7 +583,7 @@ impl ArchiveFiles {
         let rows: FileRows = Arc::new(rows);
         let mut held = kept(&self.kept);
         if held.bytes + size > CACHE_BYTES {
-            *held = Kept { generation: held.generation, ..Kept::default() };
+            *held = Kept::default();
         }
         if size <= CACHE_BYTES {
             held.bytes += size;
@@ -643,7 +688,8 @@ mod tests {
         put(&mut store, "c/1/whole.parquet", &whole.bytes);
         // The entry names five rows; the object under its name holds four.
         put(&mut store, "c/1/short.parquet", &short.bytes);
-        let files = ArchiveFiles::new(ArchiveConfig { url, ..ArchiveConfig::default() });
+        let files =
+            ArchiveFiles::new(ArchiveConfig { url: url.clone(), ..ArchiveConfig::default() });
 
         let rows = files.rows(&released("c/1/whole.parquet", &whole)).unwrap();
         assert_eq!(rows.len(), 5);
@@ -651,7 +697,7 @@ mod tests {
         assert_eq!(e.code.code, 347, "{e:?}");
         let mut other = released("c/1/whole.parquet", &whole);
         other.checksum ^= 1;
-        crate::archive_reads::forget();
+        forget_store(&url);
         let e = files.rows(&other).unwrap_err();
         assert_eq!(e.code.code, 347, "{e:?}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -707,7 +753,7 @@ mod tests {
     }
 
     /// An object written again under its name, as its manifest entry names it (another checksum), never takes the
-    /// footer kept of the one before; [`forget`] drops the footers and the opened seals with the rows.
+    /// footer kept of the one before; [`forget_store`] drops the footers and the opened seals with the rows.
     #[test]
     fn a_footer_kept_is_of_one_version_of_its_object_and_forget_drops_it() {
         let dir = std::env::temp_dir()
@@ -720,7 +766,8 @@ mod tests {
             store.run(Op::Put { key: name.into(), body }).unwrap();
         };
         put(&mut store, vec![1; 256]);
-        let files = ArchiveFiles::new(ArchiveConfig { url, ..ArchiveConfig::default() });
+        let files =
+            ArchiveFiles::new(ArchiveConfig { url: url.clone(), ..ArchiveConfig::default() });
         let old = Stored { bytes: 256, checksum: 1 };
         assert_eq!(files.range(name, (192, 64), old, true).unwrap(), vec![1; 64]);
 
@@ -733,26 +780,59 @@ mod tests {
             "another version"
         );
 
-        forget();
+        assert_eq!(lock_seals(&files.seals).opened.len(), 2, "a seal looked up for each version");
+
+        forget_store(&url);
+        assert!(lock_seals(&files.seals).opened.is_empty(), "the seals opened before were dropped");
         assert_eq!(files.range(name, (192, 64), old, true).unwrap(), vec![2; 64], "read again");
-        assert!(lock_seals(&files.seals).opened.len() <= 1, "the seals opened before were dropped");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// [`forget_store`] and [`forget_objects`] drop what the stores of their URL kept, and only that: another
+    /// store, or another object of the same store, keeps its footers. Each store here has a URL of its own, so the
+    /// tests that run beside this one never see their entries dropped.
     #[test]
-    fn forget_empties_the_footers_and_the_seals_but_keeps_their_counters() {
-        let footers = Mutex::new(Footers::default());
-        let seals = Mutex::new(Seals::default());
+    fn forgetting_a_store_or_its_objects_leaves_the_other_stores_and_objects_kept() {
+        let url =
+            |n: &str| format!("file:///teseladb-archive-reads-forget-{n}-{}", std::process::id());
+        let (a, b) = (url("a"), url("b"));
+        let one = ArchiveFiles::new(ArchiveConfig { url: a.clone(), ..ArchiveConfig::default() });
+        let two = ArchiveFiles::new(ArchiveConfig { url: b.clone(), ..ArchiveConfig::default() });
+        let version = Stored { bytes: 1, checksum: 1 };
+        for (files, objects) in [(&one, ["x", "y"]), (&two, ["x", "y"])] {
+            for object in objects {
+                let key = (object.to_owned(), version, 0_u64, 1_u32);
+                lock_footers(&files.footers).put(key, Arc::new(vec![1]));
+                lock_seals(&files.seals).opened.insert((object.to_owned(), version), None);
+            }
+        }
+        let kept = |files: &ArchiveFiles, object: &str| {
+            lock_footers(&files.footers).ranges.contains_key(&(object.to_owned(), version, 0, 1))
+        };
+
+        forget_objects(&a, &["x".to_owned()]);
+
+        assert!(!kept(&one, "x") && kept(&one, "y"), "only the object forgotten");
+        assert!(kept(&two, "x") && kept(&two, "y"), "another store keeps its own");
+        assert_eq!(lock_footers(&one.footers).bytes, 1);
+
+        forget_store(&a);
+
+        assert!(!kept(&one, "y") && lock_seals(&one.seals).opened.is_empty());
+        assert!(kept(&two, "x") && lock_seals(&two.seals).opened.len() == 2);
+    }
+
+    #[test]
+    fn a_footer_dropped_keeps_the_counters_of_hits_and_misses() {
+        let mut footers = Footers::default();
         let key = (String::from("o"), Stored { bytes: 1, checksum: 1 }, 0_u64, 1_u32);
-        lock_footers(&footers).put(key.clone(), Arc::new(vec![1]));
-        lock_seals(&seals).opened.insert((String::from("o"), key.1), None);
+        footers.put(key.clone(), Arc::new(vec![1]));
+        assert!(footers.get(&key).is_some());
 
-        forget();
+        footers.drop_objects(|_| true);
 
-        let mut f = lock_footers(&footers);
-        assert!(f.get(&key).is_none());
-        assert_eq!(f.misses, 1, "the counters go on across a forget");
-        assert!(lock_seals(&seals).opened.is_empty());
+        assert!(footers.get(&key).is_none());
+        assert_eq!((footers.hits, footers.misses, footers.bytes), (1, 1, 0));
     }
 
     #[test]

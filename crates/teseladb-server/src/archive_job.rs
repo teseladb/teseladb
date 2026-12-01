@@ -127,6 +127,9 @@ pub struct PassReport {
 #[derive(Debug)]
 pub struct ArchiveJob {
     store: ArchiveStore,
+    /// The store's URL, by which the reads of this process keep what they read of its objects (empty for a job
+    /// made from a store alone).
+    url: String,
     /// The node's own ring, on a node with encryption at rest: it wraps the cluster's archive keys
     /// for the node, whose current one seals the objects.
     encryption: Option<teseladb_crypto::at_rest::Encryption>,
@@ -231,6 +234,7 @@ impl ArchiveJob {
     pub fn new(store: ArchiveStore) -> ArchiveJob {
         ArchiveJob {
             store,
+            url: String::new(),
             encryption: None,
             shared: None,
             keys: crate::archive_keys::KeyCell::default(),
@@ -255,7 +259,12 @@ impl ArchiveJob {
     pub fn open(cfg: &ArchiveConfig) -> Result<ArchiveJob, String> {
         let store = ArchiveStore::open(&cfg.url, cfg.insecure, cfg.fips)?;
         let job = ArchiveJob::new(store).sealed_with(cfg.encryption.clone());
-        Ok(ArchiveJob { shared: cfg.shared.clone(), keys: cfg.keys.clone(), ..job })
+        Ok(ArchiveJob {
+            url: cfg.url.clone(),
+            shared: cfg.shared.clone(),
+            keys: cfg.keys.clone(),
+            ..job
+        })
     }
 
     /// Takes the cluster's archive keys for this node (`crate::archive_keys::take`): the rings it
@@ -399,7 +408,7 @@ impl ArchiveJob {
     /// collection's, or one whose rule was taken away with `purge`: 025 FR-068, T158), on the
     /// node that owns the range of the collection's first key, and removes each entry once its
     /// object is gone. A store that does not answer leaves the rest for a later pass. The node's
-    /// kept rows are dropped after ([`crate::archive_reads::forget`]). Objects of another
+    /// kept rows of them are dropped after ([`crate::archive_reads::forget_objects`]). Objects of another
     /// cluster (a restored backup's) never reach these manifests.
     ///
     /// A manifest waits as a tombstone for the cluster's backup retention
@@ -444,11 +453,13 @@ impl ArchiveJob {
                 continue;
             }
             let mut done = Ok(());
+            let mut deleted = Vec::new();
             for entry in state.entries.values().filter(|e| !e.foreign) {
                 if let Err(e) = self.store.run(Op::Delete { key: entry.object.clone() }) {
                     done = Err(StepError::from(e));
                     break;
                 }
+                deleted.push(entry.object.clone());
                 let remove = CatalogCommand::ArchiveManifestRemove { collection: id, id: entry.id };
                 if let Err(e) = backend.catalog_write(remove) {
                     done = Err(StepError::from(e));
@@ -456,8 +467,8 @@ impl ArchiveJob {
                 }
                 report.dropped += 1;
             }
-            // Names are never used again: this only frees the rows the nodes kept of them.
-            crate::archive_reads::forget();
+            // Names are never used again: this only frees what the reads kept of the objects deleted.
+            crate::archive_reads::forget_objects(&self.url, &deleted);
             done?;
         }
         Ok(())

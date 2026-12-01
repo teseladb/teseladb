@@ -712,7 +712,7 @@ impl ClientListener {
         if let Some(cfg) = cfg.archive.clone() {
             // The reads of released windows take their files from the same store (025 T157).
             let files = crate::archive_reads::ArchiveFiles::new(cfg.clone());
-            h.routes.set_archive_files(Arc::new(files));
+            h.routes.set_archive_files(files);
             let ha = h.clone();
             let archive = Box::new(move |stop: &crate::client_tasks::TaskStop| {
                 let backend = ServerBackend::new(ha, seed(u64::MAX - 4 - RESOLVERS as u64))
