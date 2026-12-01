@@ -56,17 +56,9 @@ pub(super) fn table_of_statement<B: Backend + ?Sized>(
             format!("table '{}' not found", name.namespace()),
         ));
     };
-    // The windows a range released are read from the archive's files (FR-063), which this node cannot read yet:
-    // the statement is refused instead of answering without them.
-    if ctx.backend.archive_state(entry.id).is_some_and(|s| s.entries.values().any(|e| e.released)) {
-        return Err(CommandError::new(
-            COMMAND_NOT_SUPPORTED,
-            format!(
-                "table '{}' has released windows, which the sql command does not read yet",
-                name.namespace()
-            ),
-        ));
-    }
+    // A collection with released windows is read like any other: the fragments over its ranges read the files the
+    // statement's mark takes beside the local documents (FR-064), and the backend's own reads are the union the MQL
+    // reads use.
     let schema = ctx.backend.sql_schema(entry.id);
     let kept = schema.as_ref().is_some_and(|e| e.schema.is_some());
     if super::super::query::reads_measurements(&entry, ctx.cmd)? {
