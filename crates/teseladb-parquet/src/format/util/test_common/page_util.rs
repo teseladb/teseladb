@@ -242,6 +242,7 @@ impl<I: Iterator<Item = Vec<Page>>> Iterator for InMemoryPageIterator<I> {
 impl<I: Iterator<Item = Vec<Page>>> PageIterator for InMemoryPageIterator<I> {}
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::format::basic::Type;

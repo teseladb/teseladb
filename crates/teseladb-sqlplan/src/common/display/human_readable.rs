@@ -84,6 +84,7 @@ pub fn human_readable_duration(nanos: u64) -> String {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

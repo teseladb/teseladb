@@ -906,6 +906,7 @@ pub(crate) fn get_file_magic() -> &'static [u8; 4] {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

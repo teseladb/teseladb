@@ -133,6 +133,7 @@ pub(crate) fn decode_dictionary_page(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::format::arrow::ArrowWriter;

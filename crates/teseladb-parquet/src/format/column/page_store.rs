@@ -199,6 +199,7 @@ impl PageStoreFactory for InMemoryPageStoreFactory {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

@@ -164,6 +164,7 @@ pub enum ExprSimplifyResult {
 pub const REGEX_PLANNING_SIZE_LIMIT_BYTES: usize = 256 * 1024;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

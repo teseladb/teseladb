@@ -118,6 +118,7 @@ pub trait TypeVisitor<R, C> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::TypeVisitor;
     use crate::format::basic::Type as PhysicalType;

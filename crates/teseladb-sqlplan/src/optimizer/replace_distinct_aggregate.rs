@@ -193,6 +193,7 @@ impl OptimizerRule for ReplaceDistinctWithAggregate {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::assert_optimized_plan_eq_snapshot;
     use crate::optimizer::replace_distinct_aggregate::ReplaceDistinctWithAggregate;

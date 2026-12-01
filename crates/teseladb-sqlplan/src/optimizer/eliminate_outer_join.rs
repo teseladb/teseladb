@@ -332,6 +332,7 @@ fn extract_null_rejecting_sides(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::assert_optimized_plan_eq_snapshot;

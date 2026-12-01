@@ -841,6 +841,7 @@ impl PartialEq for AggregateFunctionExpr {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

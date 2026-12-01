@@ -9,7 +9,7 @@ use teseladb_columns::array::{
     Array, ArrayRef, BooleanArray, Int64Array, StructArray, UInt32Array,
 };
 use teseladb_columns::compute::{cast, concat, take};
-use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema};
+use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema, TimeUnit};
 use teseladb_sqlfn::aggregate;
 use teseladb_sqlfn::aggregate::common::aggregate::groups_accumulator::GroupsAccumulatorAdapter;
 use teseladb_sqlfn::physical::PhysicalExpr;
@@ -137,7 +137,7 @@ fn column(kind: &DataType, values: &[Option<i64>]) -> ArrayRef {
     }
     let through = match kind {
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView => Some(DataType::Utf8),
-        DataType::Date32 => Some(DataType::Int32),
+        DataType::Date32 | DataType::Time32(_) => Some(DataType::Int32),
         _ => None,
     };
     let ints = match through {
@@ -199,6 +199,7 @@ fn assert_groups(values: &ArrayRef, expected: &[ScalarValue], what: &str) -> Res
 fn check(call: &Call) -> Result<()> {
     let what = call.what();
     let parts = parts(call);
+    check_no_rows(call, &parts[0], &what)?;
     let mut whole = call.accumulator()?;
     let mut merged = call.accumulator()?;
     for part in &parts {
@@ -227,6 +228,12 @@ fn check(call: &Call) -> Result<()> {
             rest.update_batch(part)?;
         }
         assert_same(&sliding.evaluate()?, &rest.evaluate()?, &format!("{what} sliding"));
+        // The state of a sliding accumulator merged into a fresh one gives its value.
+        assert!(sliding.size() > 0, "{what}: the size of the sliding one");
+        let state = arrays(&sliding.state()?)?;
+        let mut from_state = call.function.create_sliding_accumulator(call.args()?)?;
+        from_state.merge_batch(&state)?;
+        assert_same(&from_state.evaluate()?, &rest.evaluate()?, &format!("{what} sliding state"));
     }
 
     if call.function.groups_accumulator_supported(call.args()?) {
@@ -239,6 +246,43 @@ fn check(call: &Call) -> Result<()> {
         Ok(Box::new(GroupsAccumulatorAdapter::new(factory.clone())))
     };
     check_groups(call, &parts, &format!("{what} adapted"), &adapter)
+}
+
+/// Batches of no rows and states of no rows change nothing: an accumulator fed only those gives the value of no
+/// rows, and one fed the rows of `part` around them gives the value of `part`.
+fn check_no_rows(call: &Call, part: &[ArrayRef], what: &str) -> Result<()> {
+    let no_rows: Vec<ArrayRef> = part.iter().map(|column| column.slice(0, 0)).collect();
+    let mut fresh = call.accumulator()?;
+    let empty_value = fresh.evaluate()?;
+    let mut fed = call.accumulator()?;
+    fed.update_batch(&no_rows)?;
+    let state = arrays(&call.accumulator()?.state()?)?;
+    let no_states: Vec<ArrayRef> = state.iter().map(|column| column.slice(0, 0)).collect();
+    fed.merge_batch(&no_states)?;
+    assert_same(&fed.evaluate()?, &empty_value, &format!("{what} of no rows"));
+
+    let mut around = call.accumulator()?;
+    around.update_batch(&no_rows)?;
+    around.update_batch(part)?;
+    around.update_batch(&no_rows)?;
+    around.merge_batch(&no_states)?;
+    if around.supports_retract_batch() {
+        around.retract_batch(&no_rows)?;
+    }
+    assert_same(&around.evaluate()?, &call.value_of(part)?, &format!("{what} around no rows"));
+
+    if call.function.groups_accumulator_supported(call.args()?) {
+        let mut groups = call.function.create_groups_accumulator(call.args()?)?;
+        groups.update_batch(&no_rows, &[], None, GROUPS)?;
+        let groups_state = groups.state(EmitTo::All)?;
+        let mut merged = call.function.create_groups_accumulator(call.args()?)?;
+        let no_group_states: Vec<ArrayRef> =
+            groups_state.iter().map(|column| column.slice(0, 0)).collect();
+        merged.merge_batch(&no_group_states, &[], GROUPS)?;
+        let values = merged.evaluate(EmitTo::All)?;
+        assert_groups(&values, &vec![empty_value; GROUPS], &format!("{what} groups of no rows"))?;
+    }
+    Ok(())
 }
 
 /// A maker of accumulators of `call` that owns what it needs, as the adapter keeps it.
@@ -480,14 +524,16 @@ fn bitwise_and_logical_aggregates_agree() -> Result<()> {
 
 #[test]
 fn moments_of_one_and_two_columns_agree() -> Result<()> {
-    for function in [
-        aggregate::variance::var_samp_udaf(),
-        aggregate::variance::var_pop_udaf(),
-        aggregate::stddev::stddev_udaf(),
-        aggregate::stddev::stddev_pop_udaf(),
-    ] {
+    for function in [aggregate::variance::var_samp_udaf(), aggregate::variance::var_pop_udaf()] {
         check(&Call::new(Rc::clone(&function), &[DataType::Float64], &[]))?;
         check(&Call::new(function, &[DataType::Float64], &[]).distinct())?;
+    }
+    // The planner removes the duplicates before a distinct deviation: its accumulator takes no distinct.
+    for function in [aggregate::stddev::stddev_udaf(), aggregate::stddev::stddev_pop_udaf()] {
+        check(&Call::new(Rc::clone(&function), &[DataType::Float64], &[]))?;
+        let distinct = Call::new(function, &[DataType::Float64], &[]).distinct();
+        let error = distinct.accumulator().expect_err("no distinct deviation");
+        assert!(error.to_string().contains("(DISTINCT) aggregations are not available"), "{error}");
     }
     let pair = [DataType::Float64, DataType::Float64];
     for function in [
@@ -541,6 +587,33 @@ fn values_kept_in_the_order_of_the_rows_agree() -> Result<()> {
         for kind in [DataType::Int64, DataType::Utf8] {
             check(&Call::new(Rc::clone(&function), std::slice::from_ref(&kind), &[]))?;
             check(&Call::new(Rc::clone(&function), &[kind], &[]).ignoring_nulls())?;
+        }
+    }
+    // The first and last values keep a column of each primitive kind.
+    let kinds = [
+        DataType::Int8,
+        DataType::Int16,
+        DataType::UInt8,
+        DataType::UInt16,
+        DataType::UInt32,
+        DataType::Float32,
+        DataType::Decimal32(5, 1),
+        DataType::Decimal64(12, 2),
+        DataType::Decimal256(40, 3),
+        DataType::Timestamp(TimeUnit::Second, None),
+        DataType::Timestamp(TimeUnit::Millisecond, None),
+        DataType::Timestamp(TimeUnit::Microsecond, None),
+        DataType::Date64,
+        DataType::Time32(TimeUnit::Second),
+        DataType::Time32(TimeUnit::Millisecond),
+        DataType::Time64(TimeUnit::Microsecond),
+        DataType::Time64(TimeUnit::Nanosecond),
+    ];
+    for function in
+        [aggregate::first_last::first_value_udaf(), aggregate::first_last::last_value_udaf()]
+    {
+        for call in calls_of(&function, &kinds) {
+            check(&call)?;
         }
     }
     let nth = aggregate::nth_value::nth_value_udaf();

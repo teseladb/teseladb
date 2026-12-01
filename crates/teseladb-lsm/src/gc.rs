@@ -114,12 +114,38 @@ impl GcTable {
 
     /// This table with `ts` as the threshold of `intervals`: the entries they overlap keep their
     /// threshold over the parts outside them.
+    ///
+    /// One pass over the entries and the intervals, both in key order: the table keeps an entry
+    /// for every interval a range of the core ever had, and the LSM gives it the clearings of every
+    /// range that left the core, so the cut of each entry by each interval took their product on
+    /// every threshold handed (lane LOAD: 0.85 ms of each poll of a core after 300 collections
+    /// created and dropped).
     pub(crate) fn with_intervals(&self, intervals: &[(Vec<u8>, Vec<u8>)], ts: Hlc) -> GcTable {
-        let mut ranges: Vec<_> = self
-            .ranges
-            .iter()
-            .flat_map(|(s, e, t)| outside(s, e, intervals).into_iter().map(|(s, e)| (s, e, *t)))
-            .collect();
+        let cuts = merged(intervals);
+        let mut ranges = Vec::with_capacity(self.ranges.len() + intervals.len());
+        // The cuts that end at or before an entry's start end before every later entry's start.
+        let mut first = 0;
+        for (s, e, t) in &self.ranges {
+            let (s, e) = (s.as_slice(), e.as_slice());
+            while cuts.get(first).is_some_and(|&(_, ce)| ce <= s) {
+                first += 1;
+            }
+            let mut at: &[u8] = s;
+            for &(cs, ce) in cuts[first..].iter().take_while(|&&(cs, _)| cs < e) {
+                if cs > at {
+                    ranges.push((at.to_vec(), cs.to_vec(), *t));
+                }
+                if ce > at {
+                    at = ce;
+                }
+                if at >= e {
+                    break;
+                }
+            }
+            if at < e {
+                ranges.push((at.to_vec(), e.to_vec(), *t));
+            }
+        }
         ranges.extend(
             intervals.iter().filter(|(s, e)| s < e).map(|(s, e)| (s.clone(), e.clone(), ts)),
         );
@@ -159,6 +185,24 @@ impl GcTable {
         }
         lowest
     }
+}
+
+/// The non-empty intervals of `intervals` in key order, those that overlap or touch joined.
+fn merged(intervals: &[(Vec<u8>, Vec<u8>)]) -> Vec<(&[u8], &[u8])> {
+    let mut sorted: Vec<(&[u8], &[u8])> = intervals
+        .iter()
+        .filter(|(s, e)| s < e)
+        .map(|(s, e)| (s.as_slice(), e.as_slice()))
+        .collect();
+    sorted.sort_unstable();
+    let mut out: Vec<(&[u8], &[u8])> = Vec::with_capacity(sorted.len());
+    for (s, e) in sorted {
+        match out.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => out.push((s, e)),
+        }
+    }
+    out
 }
 
 /// The parts of `[start, end)` outside every interval of `cuts`, in order.
@@ -313,6 +357,48 @@ mod tests {
             (b"h".to_vec(), b"z".to_vec(), ts(20)),
         ]);
         assert_eq!(set, expected, "the empty interval adds nothing");
+    }
+
+    #[test]
+    fn new_intervals_trim_the_entries_as_cutting_each_entry_by_each_interval_does() {
+        // Thousands of entries and of intervals, some overlapping, touching or empty, as a core
+        // that saw many ranges come and go hands them: the same table as the cut of every entry
+        // by every interval.
+        let mut seed = 7u64;
+        let mut next = |below: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % below
+        };
+        let key = |n: u64| n.to_be_bytes().to_vec();
+        let mut at = 0;
+        let mut entries = Vec::new();
+        for _ in 0..1_000 {
+            let start = at + next(3);
+            at = start + 1 + next(20);
+            entries.push((key(start), key(at), ts(next(100))));
+        }
+        let intervals: Vec<(Vec<u8>, Vec<u8>)> = (0..800)
+            .map(|_| {
+                let s = next(at + 10);
+                (key(s), key(s + next(40)))
+            })
+            .collect();
+        let table = GcTable::new(entries.clone());
+        let naive: Vec<_> = entries
+            .iter()
+            .flat_map(|(s, e, t)| outside(s, e, &intervals).into_iter().map(|(s, e)| (s, e, *t)))
+            .chain(
+                intervals.iter().filter(|(s, e)| s < e).map(|(s, e)| (s.clone(), e.clone(), ts(5))),
+            )
+            .collect();
+        assert_eq!(table.with_intervals(&intervals, ts(5)), GcTable::new(naive));
+        assert_eq!(
+            table.with_intervals(&[], ts(5)),
+            table,
+            "no interval leaves the table as it is"
+        );
     }
 
     #[test]

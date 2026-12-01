@@ -2134,6 +2134,7 @@ impl<'a> StatisticsConverter<'a> {
 // The converter's tests over whole files are in tests/format_arrow_reader/statistics.rs; these drive the
 // conversions of decimals and dates from each physical type directly.
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::format::basic::BoundaryOrder;

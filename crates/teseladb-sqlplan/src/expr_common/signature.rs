@@ -1530,6 +1530,7 @@ impl Signature {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::common::types::{
         NativeType, logical_float64, logical_int32, logical_int64, logical_string,

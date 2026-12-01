@@ -2,8 +2,8 @@
 //!
 //! The statement's analysis and planning run in an engine thread of the SQL's scheduling group
 //! ([`in_sql_group`]), which gives the core back between two rules of the analyzer or the optimizer
-//! ([`yield_point`]). Its operators are driven from a coroutine of the engine (`make_coroutine`) in the same group
-//! ([`drive`]): one operator step at a time with the budget of `sqlStepBudgetMicros`, a `maybe_yield` between two
+//! ([`yield_point`]). Its operators are driven in that same engine thread ([`drive_here`], [`Drive::until_batch_here`]):
+//! one operator step at a time with the budget of `sqlStepBudgetMicros`, the core given back between two
 //! steps, and the statement's kill and deadline looked at before each step. Each step is timed; one longer than its
 //! budget counts in `teseladb_sql_steps_over_budget_total`.
 
@@ -17,7 +17,7 @@ use teseladb::engine::core::coroutine::make_coroutine;
 use teseladb::engine::core::future::{ExceptionPtr, Future, make_exception_future};
 use teseladb::engine::core::scheduling::current_scheduling_group;
 use teseladb::engine::core::thread::{Thread, ThreadAttributes};
-use teseladb::engine::coroutine::maybe_yield::maybe_yield;
+
 use teseladb_columns::account::MemoryAccount;
 use teseladb_columns::time::DateTime;
 use teseladb_io::engine::disk::ShardDisk;
@@ -26,7 +26,7 @@ use teseladb_sqlexec::budget::Budget;
 use teseladb_sqlexec::driver::{Advance, Node, Stepper, Stepping};
 use teseladb_sqlexec::error::{interrupted, max_time_expired};
 use teseladb_sqlexec::operator::{
-    Batch, FOLD_BATCH_ROWS, IoRequest, REACTOR_BATCH_ROWS, StatementEnv,
+    Batch, FOLD_BATCH_ROWS, IoRequest, IoResult, REACTOR_BATCH_ROWS, StatementEnv,
 };
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result, SqlError};
@@ -304,40 +304,12 @@ fn in_thread_of<T: 'static>(
     }
 }
 
-/// Drives the tree under `root` to its end from a coroutine of the current scheduling group (the SQL's, when called
-/// from [`in_sql_group`]) and gives every batch of its root; its operators spill to memory.
-pub fn drive(
-    root: Node,
-    env: Rc<StatementEnv>,
-    control: Control,
-    options: StepOptions,
-) -> Future<Result<Vec<Batch>>> {
-    drive_with(root, env, (control, options), SqlSpill::new(None), None)
-}
-
-/// [`drive`] with the operators' spill in `spill`, whose files `disk` (the shard's executor) writes, reads and removes
-/// without blocking the shard (FR-035). Whatever ends the statement, its files go before the answer.
-pub fn drive_with(
-    root: Node,
-    env: Rc<StatementEnv>,
-    (control, options): (Control, StepOptions),
-    spill: SqlSpill,
-    disk: Option<ShardDisk>,
-) -> Future<Result<Vec<Batch>>> {
-    debug_assert!(group::known().is_none_or(|g| g == current_scheduling_group()));
-    make_coroutine(async move {
-        let mut drive = Drive::new(root, env, spill, disk);
-        let mut out = Vec::new();
-        let ended = loop {
-            match drive.until_batch(&control, options).await {
-                Ok(Some(batch)) => out.push(batch),
-                Ok(None) => break Ok(()),
-                Err(e) => break Err(e),
-            }
-        };
-        drive.clear().await;
-        Ok::<_, ExceptionPtr>(ended.map(|()| out))
-    })
+/// Gives the core back between two steps of a statement when the engine asks for it, from the statement's engine
+/// thread, which stays the one the next step runs in. Off a reactor (a test) nothing happens.
+fn step_yield() {
+    if teseladb::engine::core::reactor::engine_is_ready() && Thread::running_in_thread() {
+        Thread::maybe_yield();
+    }
 }
 
 /// A statement's operators on its shard, driven a batch at a time: the tree, the stepper where it stopped and the
@@ -398,13 +370,16 @@ impl Drive {
     }
 
     /// Steps the tree until its root gives a batch (`Some`) or ends (`None`), one step at a time with the budget of
-    /// `options`, a `maybe_yield` after each, `control` looked at before each and the disk requests of the spill
-    /// waited for between two steps.
+    /// `options`, the core given back after each ([`step_yield`]), `control` looked at before each and the disk
+    /// requests of the spill waited for between two steps. Every step runs in the calling engine thread (the
+    /// statement's), also after the core was given back: an operator may wait there for a core's answer (a scan of a
+    /// range), which only an engine thread may do, and a step resumed on the reactor aborted the engine.
     ///
     /// # Errors
     ///
-    /// What an operator failed with; `Interrupted` (11601) or `MaxTimeMSExpired` (50) from `control`.
-    pub async fn until_batch(
+    /// What an operator failed with; `Interrupted` (11601) or `MaxTimeMSExpired` (50) from `control`; an internal
+    /// error when the engine failed a disk operation's coroutine.
+    pub fn until_batch_here(
         &mut self,
         control: &Control,
         options: StepOptions,
@@ -425,10 +400,7 @@ impl Drive {
                         metrics::spilled(operator, chunk.len() as u64);
                     }
                     // The disk operation is waited for here, between two steps: the core serves others meanwhile.
-                    let result = match &self.disk {
-                        Some(disk) => spill::execute_on_shard(&mut self.spill, disk, request).await,
-                        None => spill::execute_in(&mut self.spill, None, request),
-                    };
+                    let result = self.io_here(request)?;
                     self.stepper.complete_io(&mut self.root, result);
                     None
                 }
@@ -436,31 +408,41 @@ impl Drive {
                 Stepping::Advanced(Advance::Done) => return Ok(None),
                 Stepping::Advanced(Advance::Stepped(_)) => None,
             };
-            maybe_yield().await;
+            step_yield();
             if let Some(batch) = given {
                 return Ok(batch);
             }
         }
     }
 
-    /// [`Drive::until_batch`] from a coroutine of the current scheduling group, waited for in the engine thread that
-    /// calls it (the statement's): the drive comes back with what the step gave.
+    /// The disk request `request` of a step, waited for in the calling engine thread: on the shard's executor, in a
+    /// coroutine the thread waits for parked, so that the next step runs in the thread again; in memory without one.
+    fn io_here(&mut self, request: IoRequest) -> Result<IoResult> {
+        let Some(disk) = self.disk.clone() else {
+            return Ok(spill::execute_in(&mut self.spill, None, request));
+        };
+        let spill = std::mem::replace(&mut self.spill, SqlSpill::new(None));
+        let done = make_coroutine(async move {
+            let mut spill = spill;
+            let result = spill::execute_on_shard(&mut spill, &disk, request).await;
+            Ok::<_, ExceptionPtr>((spill, result))
+        });
+        let (spill, result) = done.get().map_err(|e| {
+            SqlError::Internal(format!("the statement's disk operation failed: {e}"))
+        })?;
+        self.spill = spill;
+        Ok(result)
+    }
+
+    /// [`Drive::until_batch_here`] in the engine thread that calls it (the statement's): the drive comes back with
+    /// what the step gave.
     pub fn next_here(
-        self,
+        mut self,
         control: Control,
         options: StepOptions,
     ) -> (Option<Drive>, Result<Option<Batch>>) {
-        let future = make_coroutine(async move {
-            let mut drive = self;
-            let given = drive.until_batch(&control, options).await;
-            Ok::<_, ExceptionPtr>((drive, given))
-        });
-        match future.get() {
-            Ok((drive, given)) => (Some(drive), given),
-            Err(e) => {
-                (None, Err(SqlError::Internal(format!("the statement's coroutine failed: {e}"))))
-            }
-        }
+        let given = self.until_batch_here(&control, options);
+        (Some(self), given)
     }
 
     /// Removes the spill files of its operators: whatever ended the statement, before its answer or once its cursor
@@ -490,11 +472,12 @@ impl Drive {
     }
 }
 
-/// [`drive`], waited for in the engine thread that calls it (that of [`in_sql_group`]).
+/// Drives the tree under `root` to its end in the engine thread that calls it (that of [`in_sql_group`]) and gives
+/// every batch of its root; its operators spill to memory.
 ///
 /// # Errors
 ///
-/// What the statement failed with, or an internal error when the engine failed the coroutine.
+/// What the statement failed with, or an internal error when the engine failed a disk operation's coroutine.
 pub fn drive_here(
     root: Node,
     env: Rc<StatementEnv>,
@@ -516,19 +499,20 @@ pub fn drive_here_in(
     (control, options): (Control, StepOptions),
     temp: Option<Arc<TempStore>>,
 ) -> Result<Vec<Batch>> {
+    debug_assert!(group::known().is_none_or(|g| g == current_scheduling_group()));
     // The shard's executor opens here, in the statement's engine thread, which may wait for it.
-    let disk = match &temp {
-        Some(t) => Some(
-            ShardSpillDisk::new(t.root().to_path_buf())
-                .shard_disk()
-                .map_err(|e| SqlError::Internal(format!("the temporary store: {}", e.message)))?,
-        ),
-        None => None,
+    let mut drive = Drive::in_temp(root, env, temp)?;
+    let mut out = Vec::new();
+    let ended = loop {
+        match drive.until_batch_here(&control, options) {
+            Ok(Some(batch)) => out.push(batch),
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        }
     };
-    let spill = SqlSpill::new(temp);
-    drive_with(root, env, (control, options), spill, disk).get().unwrap_or_else(|e| {
-        Err(SqlError::Internal(format!("the statement's coroutine failed: {e}")))
-    })
+    // Whatever ended the statement, its files go before the answer (FR-035).
+    drive.clear_here();
+    ended.map(|()| out)
 }
 
 #[cfg(test)]

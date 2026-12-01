@@ -352,6 +352,7 @@ pub trait GroupsAccumulator: std::any::Any {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{EmitTo, GroupSelection};
 

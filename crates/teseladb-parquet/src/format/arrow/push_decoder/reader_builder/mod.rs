@@ -896,6 +896,7 @@ fn loaded_row_ranges_for_projection(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::format::arrow::array_reader::StructArrayReader;

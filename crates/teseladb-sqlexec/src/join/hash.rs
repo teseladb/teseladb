@@ -442,13 +442,10 @@ impl HashJoin {
                     }
                     if building {
                         self.add_build(&slice)?;
-                        while self.held() > env.operator_memory_limit {
-                            if !self.spill_largest(env)? {
-                                return Err(error::exceeded_memory_limit(
-                                    "the build side of a hash join does not fit and has nothing left to spill",
-                                ));
-                            }
-                        }
+                        // With every partition that holds rows spilled, what is left is the empty tables' one block
+                        // each, which no spill gives back, and the rows that come next go to the files: the join goes
+                        // on (FR-034). The statement's limit is weighed below.
+                        while self.held() > env.operator_memory_limit && self.spill_largest(env)? {}
                         // The statement's memory is weighed once a whole batch is in, as the aggregation weighs it:
                         // what spills does not depend on where the budget cut the steps.
                         if self.pending.is_none() {
@@ -579,6 +576,7 @@ impl HashJoin {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::array::{AsArray, Int64Array, StringViewArray};
 

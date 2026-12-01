@@ -305,6 +305,7 @@ impl Operator for TopK {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::array::{ArrayRef, Int64Array, StringArray};
     use teseladb_columns::datatypes::{DataType, Field, Schema};

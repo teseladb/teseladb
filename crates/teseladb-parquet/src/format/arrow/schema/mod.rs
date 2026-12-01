@@ -930,6 +930,7 @@ fn field_id(field: &Field) -> Option<i32> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

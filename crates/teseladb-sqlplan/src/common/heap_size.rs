@@ -469,6 +469,7 @@ impl_array_heap_size!(
 );
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

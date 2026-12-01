@@ -724,6 +724,7 @@ fn parse_v1_level(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

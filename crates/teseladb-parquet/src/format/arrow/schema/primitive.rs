@@ -317,6 +317,7 @@ fn from_fixed_len_byte_array(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::format::basic::{DecimalType, Repetition};

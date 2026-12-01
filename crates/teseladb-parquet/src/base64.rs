@@ -92,6 +92,7 @@ pub fn decode(text: &str) -> Result<Vec<u8>, DecodeError> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

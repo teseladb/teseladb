@@ -158,6 +158,7 @@ pub fn like(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use super::*;
     use crate::physical_expr::expressions::col;

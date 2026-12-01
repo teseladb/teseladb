@@ -319,6 +319,7 @@ fn generate_schema_search_terms(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use super::*;
 

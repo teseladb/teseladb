@@ -330,6 +330,7 @@ pub fn split_vec_min_alloc<T>(vec: &mut Vec<T>, n: usize) -> Vec<T> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod split_vec_min_alloc_tests {
     use super::split_vec_min_alloc;
 

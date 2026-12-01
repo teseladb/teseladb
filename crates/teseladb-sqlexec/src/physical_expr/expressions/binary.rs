@@ -1366,6 +1366,7 @@ pub fn similar_to(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::physical_expr::expressions::{Column, Literal, col, lit, try_cast};
@@ -6517,6 +6518,124 @@ mod tests {
             err.to_string(),
             "Logical operators are only compatible with `Bernoulli` distributions"
         );
+        Ok(())
+    }
+
+    /// A batch of one boolean column `a` of `values`.
+    fn booleans(values: &[bool]) -> Result<RecordBatch> {
+        let schema = Schema::new(vec![Field::new("a", DataType::Boolean, false)]);
+        Ok(RecordBatch::try_new(
+            Rc::new(schema),
+            vec![Rc::new(BooleanArray::from(values.to_vec()))],
+        )?)
+    }
+
+    #[test]
+    fn an_or_with_a_null_right_value_gives_null_only_where_the_left_is_false() -> Result<()> {
+        // Few false rows: only they look at the right side, a null, and the rest stay true.
+        for falses in [vec![0, 9], vec![4]] {
+            let values: Vec<bool> = (0..10).map(|row| !falses.contains(&row)).collect();
+            let batch = booleans(&values)?;
+            let or = BinaryExpr::new(
+                col("a", &batch.schema())?,
+                Operator::Or,
+                lit(ScalarValue::Boolean(None)),
+            );
+            let result = or.evaluate(&batch)?.into_array(batch.num_rows())?;
+            let expected: Vec<Option<bool>> =
+                values.iter().map(|&value| if value { Some(true) } else { None }).collect();
+            assert_eq!(result.as_boolean(), &BooleanArray::from(expected), "false rows {falses:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_or_whose_right_value_is_not_a_boolean_is_an_internal_error() -> Result<()> {
+        let values: Vec<bool> = (0..10).map(|row| row != 3).collect();
+        let batch = booleans(&values)?;
+        let or = BinaryExpr::new(col("a", &batch.schema())?, Operator::Or, lit(1i32));
+        let error = or.evaluate(&batch).unwrap_err();
+        assert_contains!(error.to_string(), "Expected boolean scalar value");
+        Ok(())
+    }
+
+    #[test]
+    fn an_or_over_no_rows_gives_no_rows() -> Result<()> {
+        let batch = booleans(&[])?;
+        let or = BinaryExpr::new(col("a", &batch.schema())?, Operator::Or, lit(false));
+        assert_eq!(or.evaluate(&batch)?.into_array(0)?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_column_xor_or_shifted_right_by_a_value_is_computed_per_row() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let batch = RecordBatch::try_new(
+            Rc::new(schema.clone()),
+            vec![Rc::new(Int32Array::from(vec![12, 5, -8]))],
+        )?;
+        let xor = BinaryExpr::new(col("a", &schema)?, Operator::BitwiseXor, lit(6i32));
+        let found = xor.evaluate(&batch)?.into_array(3)?;
+        assert_eq!(
+            found.as_primitive::<Int32Type>(),
+            &Int32Array::from(vec![12 ^ 6, 5 ^ 6, -8 ^ 6])
+        );
+        let shifted = BinaryExpr::new(col("a", &schema)?, Operator::BitwiseShiftRight, lit(2i32));
+        let found = shifted.evaluate(&batch)?.into_array(3)?;
+        assert_eq!(found.as_primitive::<Int32Type>(), &Int32Array::from(vec![3, 1, -2]));
+        Ok(())
+    }
+
+    #[test]
+    fn comparisons_and_logic_derive_their_ordering_and_their_range() -> Result<()> {
+        let asc = SortOptions { descending: false, nulls_first: false };
+        let properties = |sort_properties: SortProperties, range: Interval| ExprProperties {
+            sort_properties,
+            range,
+            preserves_lex_ordering: false,
+            strictly_order_preserving: false,
+        };
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]);
+        // An ascending `a` in [0, 10] against a constant `b` in [20, 30].
+        let children = [
+            properties(SortProperties::Ordered(asc), Interval::make(Some(0), Some(10))?),
+            properties(SortProperties::Singleton, Interval::make(Some(20), Some(30))?),
+        ];
+        let compare = |op| -> Result<ExprProperties> {
+            BinaryExpr::new(col("a", &schema)?, op, col("b", &schema)?).get_properties(&children)
+        };
+        let desc = SortProperties::Ordered(SortOptions { descending: true, nulls_first: false });
+        for (op, order, range) in [
+            (Operator::Gt, SortProperties::Ordered(asc), Interval::FALSE),
+            (Operator::GtEq, SortProperties::Ordered(asc), Interval::FALSE),
+            (Operator::Lt, desc, Interval::TRUE),
+            (Operator::LtEq, desc, Interval::TRUE),
+        ] {
+            let found = compare(op)?;
+            assert_eq!(found.sort_properties, order, "{op}");
+            assert_eq!(found.range, range, "{op}");
+        }
+        // Other operators know nothing of their result.
+        let found = compare(Operator::Modulo)?;
+        assert_eq!(found.sort_properties, SortProperties::Unordered);
+
+        let logic = Schema::new(vec![
+            Field::new("p", DataType::Boolean, false),
+            Field::new("q", DataType::Boolean, false),
+        ]);
+        let truths = [
+            properties(SortProperties::Singleton, Interval::FALSE),
+            properties(SortProperties::Singleton, Interval::TRUE_OR_FALSE),
+        ];
+        let and = BinaryExpr::new(col("p", &logic)?, Operator::And, col("q", &logic)?);
+        let found = and.get_properties(&truths)?;
+        assert_eq!(found.sort_properties, SortProperties::Singleton);
+        assert_eq!(found.range, Interval::FALSE);
+        let or = BinaryExpr::new(col("p", &logic)?, Operator::Or, col("q", &logic)?);
+        assert_eq!(or.get_properties(&truths)?.range, Interval::TRUE_OR_FALSE);
         Ok(())
     }
 }

@@ -186,6 +186,7 @@ pub(crate) fn widest_value(array: &dyn Array) -> usize {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::rc::Rc;
 

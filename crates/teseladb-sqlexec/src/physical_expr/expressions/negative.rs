@@ -206,6 +206,7 @@ pub fn negative(arg: Rc<dyn PhysicalExpr>, input_schema: &Schema) -> Result<Rc<d
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::physical_expr::expressions::{Column, col};

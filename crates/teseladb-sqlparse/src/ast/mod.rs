@@ -3894,6 +3894,7 @@ impl From<ResetStatement> for Statement {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::tokenizer::Location;
 

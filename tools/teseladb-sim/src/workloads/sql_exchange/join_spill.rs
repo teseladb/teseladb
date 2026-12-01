@@ -98,37 +98,40 @@ impl Drawn {
 
     /// The rows the join gives, by a map of the right keys, sorted: a null key matches nothing, and the anti join of
     /// `NOT IN` gives no row when the right side has a null key and every left row when it has no row.
-    fn oracle(&self) -> Vec<String> {
-        let mut by_key: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+    fn oracle(&self) -> Vec<u64> {
+        let place = |i: usize| u32::try_from(i).expect("a side has fewer rows than u32::MAX");
+        let mut by_key: BTreeMap<i64, Vec<u32>> = BTreeMap::new();
         for (j, key) in self.right.iter().enumerate() {
             if let Some(key) = key {
-                by_key.entry(*key).or_default().push(j);
+                by_key.entry(*key).or_default().push(place(j));
             }
         }
         let right_has_null = self.right.iter().any(Option::is_none);
         let mut matched = vec![false; self.right.len()];
         let mut out = Vec::new();
+        let none: &[u32] = &[];
         for (i, key) in self.left.iter().enumerate() {
-            let found = key.and_then(|key| by_key.get(&key)).cloned().unwrap_or_default();
-            for &j in &found {
-                matched[j] = true;
+            let l = Some(place(i));
+            let found = key.and_then(|key| by_key.get(&key)).map_or(none, Vec::as_slice);
+            for &j in found {
+                matched[j as usize] = true;
             }
             match self.kind {
-                JoinType::Semi if !found.is_empty() => out.push(format!("l{i}")),
+                JoinType::Semi if !found.is_empty() => out.push(row_code(l, None)),
                 JoinType::Semi => {}
                 JoinType::Anti if self.null_aware => {
                     let keeps = self.right.is_empty()
                         || (!right_has_null && key.is_some() && found.is_empty());
                     if keeps {
-                        out.push(format!("l{i}"));
+                        out.push(row_code(l, None));
                     }
                 }
-                JoinType::Anti if found.is_empty() => out.push(format!("l{i}")),
+                JoinType::Anti if found.is_empty() => out.push(row_code(l, None)),
                 JoinType::Anti => {}
                 _ => {
-                    out.extend(found.iter().map(|j| format!("l{i}|r{j}")));
+                    out.extend(found.iter().map(|&j| row_code(l, Some(j))));
                     if found.is_empty() && matches!(self.kind, JoinType::Left | JoinType::Full) {
-                        out.push(format!("l{i}|-"));
+                        out.push(row_code(l, None));
                     }
                 }
             }
@@ -139,36 +142,61 @@ impl Drawn {
                     .iter()
                     .enumerate()
                     .filter(|(_, done)| !**done)
-                    .map(|(j, _)| format!("-|r{j}")),
+                    .map(|(j, _)| row_code(None, Some(place(j)))),
             );
         }
-        out.sort();
+        out.sort_unstable();
         out
     }
 }
 
-/// The rows of a join's batches as text, sorted: the left value alone, or the left and the right value, `-` for a
-/// null.
-fn pairs(batches: &[RecordBatch], alone: bool) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
+/// The number of a side's missing row (a null): above every row's place, so it sorts last.
+const NO_ROW: u64 = u32::MAX as u64;
+
+/// A row of a join as one number: the place of its left row in the high half and of its right row in the low half,
+/// [`NO_ROW`] for a side the row does not have. Joins of the heavy key give millions of rows; numbers compare and
+/// sort without an allocation per row, where the rows as text took most of a seed's time.
+fn row_code(left: Option<u32>, right: Option<u32>) -> u64 {
+    let place = |side: Option<u32>| side.map_or(NO_ROW, u64::from);
+    (place(left) << 32) | place(right)
+}
+
+/// The place a side's value names (`l7`, `r12`): the value is the side's prefix and the row's place ([`side`]).
+fn place_of(value: &str) -> Result<u32, String> {
+    value
+        .get(1..)
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| format!("a join's value {value:?} names no row"))
+}
+
+/// The rows of a join's batches as numbers ([`row_code`]), sorted: the left row alone, or the left and the right row.
+fn pairs(batches: &[RecordBatch], alone: bool) -> Result<Vec<u64>, String> {
+    let mut out = Vec::with_capacity(batches.iter().map(RecordBatch::num_rows).sum());
     for batch in batches {
-        let text = |column: usize, row: usize| -> Result<String, String> {
-            let array = batch
+        let column = |column: usize| -> Result<&StringArray, String> {
+            batch
                 .columns()
                 .get(column)
                 .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-                .ok_or_else(|| format!("a join's row without its text column {column}"))?;
-            Ok(if array.is_null(row) { "-".to_owned() } else { array.value(row).to_owned() })
+                .ok_or_else(|| format!("a join's row without its text column {column}"))
         };
+        let place = |array: &StringArray, row: usize| -> Result<Option<u32>, String> {
+            match array.is_null(row) {
+                true => Ok(None),
+                false => place_of(array.value(row)).map(Some),
+            }
+        };
+        let left = column(1)?;
+        let right = if alone { None } else { Some(column(3)?) };
         for row in 0..batch.num_rows() {
-            out.push(if alone {
-                text(1, row)?
-            } else {
-                format!("{}|{}", text(1, row)?, text(3, row)?)
-            });
+            let r = match right {
+                Some(array) => place(array, row)?,
+                None => None,
+            };
+            out.push(row_code(place(left, row)?, r));
         }
     }
-    out.sort();
+    out.sort_unstable();
     Ok(out)
 }
 
@@ -313,6 +341,47 @@ mod tests {
         };
         assert_eq!(spread.check_join(&not_in, (8 << 10, None, 7)), Ok(()));
         assert!(spread.joins_spilled >= 12, "{}", spread.joins_spilled);
+    }
+
+    #[test]
+    fn a_joins_rows_are_numbered_by_their_two_sides_with_none_for_a_null_side() {
+        let schema = Rc::new(Schema::new(vec![
+            Field::new("lk", DataType::Int64, true),
+            Field::new("lv", DataType::Utf8, true),
+            Field::new("rk", DataType::Int64, true),
+            Field::new("rv", DataType::Utf8, true),
+        ]));
+        let keys: ArrayRef = Rc::new(Int64Array::from(vec![Some(1), None, Some(2)]));
+        let left: ArrayRef = Rc::new(StringArray::from(vec![Some("l7"), None, Some("l0")]));
+        let right: ArrayRef = Rc::new(StringArray::from(vec![Some("r3"), Some("r12"), None]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Rc::clone(&keys), left, Rc::clone(&keys), right])
+                .expect("batch");
+        assert_eq!(
+            pairs(std::slice::from_ref(&batch), false),
+            Ok(vec![row_code(Some(0), None), row_code(Some(7), Some(3)), row_code(None, Some(12))])
+        );
+        assert_eq!(
+            pairs(&[batch], true),
+            Ok(vec![row_code(Some(0), None), row_code(Some(7), None), row_code(None, None)])
+        );
+        assert!(row_code(Some(0), Some(0)) < row_code(Some(0), None), "a null side sorts last");
+    }
+
+    #[test]
+    fn the_oracle_numbers_the_rows_of_a_join_by_a_map() {
+        let drawn = Drawn {
+            kind: JoinType::Full,
+            build: BuildSide::Right,
+            null_aware: false,
+            left: vec![Some(1), None, Some(5)],
+            right: vec![Some(1), Some(1), Some(9)],
+        };
+        let mut expected =
+            vec![row_code(Some(0), Some(0)), row_code(Some(0), Some(1)), row_code(Some(1), None)];
+        expected.extend([row_code(Some(2), None), row_code(None, Some(2))]);
+        expected.sort_unstable();
+        assert_eq!(drawn.oracle(), expected);
     }
 
     #[test]

@@ -793,6 +793,7 @@ where
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::ast::Statement;
@@ -1251,6 +1252,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod visit_mut_tests {
     use crate::ast::{Ident, Statement, Value, ValueWithSpan, VisitMut, VisitorMut};
     use crate::dialect::Dialect;

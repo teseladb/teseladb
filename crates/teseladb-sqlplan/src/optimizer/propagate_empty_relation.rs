@@ -333,6 +333,7 @@ fn has_empty_grouping_set(group_expr: &[Expr]) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
 
     use teseladb_columns::datatypes::{DataType, Field, Metadata, Schema};

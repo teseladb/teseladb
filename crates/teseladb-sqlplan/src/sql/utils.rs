@@ -695,6 +695,7 @@ pub(crate) fn rewrite_recursive_unnest_bottom_up(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::{ops::Add, rc::Rc};
 

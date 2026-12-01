@@ -121,6 +121,68 @@ pub struct Ranges {
     /// The non-voting nodes that are not removed (025 FR-080): their replicas are no voters of any range, whatever
     /// role a settled descriptor gives them ([`teseladb_router::table::route_voters`]).
     pub non_voting: Vec<NodeId>,
+    /// What the catalog holds of the data space: a range that holds none of it is vacant.
+    pub occupied: Occupied,
+}
+
+/// What the catalog holds of the data space (007 FR-009): the key span of each of its collections,
+/// every partition included, by first key, and the dropped collections whose documents are still to
+/// delete. A range that holds none of it is vacant: the collections it held were dropped and purged
+/// (a run of SQL logic tests creates and drops a database per file), and it merges into its left
+/// neighbour without waiting to be cold, moving first to that neighbour's core. Without it the
+/// partitions of every dropped collection kept their ranges, one per core, for good: ranges on two
+/// cores never merge (lane LOAD: about 960 range numbers on a node of 3 cores, none freed).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Occupied {
+    /// The first key of each collection and the first key after it.
+    spans: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// The first number of each dropped collection not purged yet: its tenant and partitions are no
+    /// longer known.
+    dropped: BTreeSet<u32>,
+}
+
+impl Occupied {
+    /// The spans of `collections` (tenant and numbers) and the `dropped` ones.
+    pub fn of(
+        collections: impl Iterator<Item = (u32, teseladb_keys::partition::Partitions)>,
+        dropped: &BTreeSet<u32>,
+    ) -> Occupied {
+        let spans = collections
+            .map(|(t, p)| (p.start(t).as_bytes().to_vec(), p.end(t).as_bytes().to_vec()))
+            .collect();
+        Occupied { spans, dropped: dropped.clone() }
+    }
+
+    /// Whether `[start, end)` holds no key of a collection of the catalog. Only a range of the data
+    /// space whose both bounds name a collection number can be: the first range and the last one,
+    /// which reach the other spaces, never are.
+    pub fn vacant(&self, start: &[u8], end: &[u8]) -> bool {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let (Some((t0, n0)), Some((t1, n1))) = (collection_of(start), collection_of(end)) else {
+            return false;
+        };
+        if start >= end {
+            return false;
+        }
+        let inside = self.spans.range::<[u8], _>((Included(start), Excluded(end))).next();
+        let before = self.spans.range::<[u8], _>((Unbounded, Excluded(start))).next_back();
+        if inside.is_some() || before.is_some_and(|(_, e)| e.as_slice() > start) {
+            return false;
+        }
+        // A dropped collection may have any number from its first up to the most partitions, in
+        // any tenant the range spans.
+        let most = u32::from(teseladb_keys::partition::MAX_PARTITIONS);
+        !self.dropped.iter().any(|d| t0 != t1 || (*d <= n1 && d.saturating_add(most) > n0))
+    }
+}
+
+/// The tenant and collection number a key of the data space starts with.
+fn collection_of(key: &[u8]) -> Option<(u32, u32)> {
+    if key.first() != Some(&teseladb_keys::space::DATA) {
+        return None;
+    }
+    let word = |i: usize| key.get(i..i + 4).and_then(|w| w.try_into().ok()).map(u32::from_be_bytes);
+    Some((word(1)?, word(5)?))
 }
 
 /// The stored value of cluster parameter `name` in a copy of Group 0.
@@ -200,6 +262,13 @@ impl Ranges {
             older_range_state: !crate::node_versions::newer_range_state(sm),
             snapshot_counts: crate::node_versions::snapshot_counts(sm),
             non_voting: sm.permanent_learners(),
+            occupied: Occupied::of(
+                sm.catalog.collections.values().map(|c| {
+                    let single = teseladb_keys::partition::Partitions::single(c.id);
+                    (c.tenant, c.partitions().unwrap_or(single))
+                }),
+                &sm.catalog.dropped,
+            ),
         }
     }
 }
@@ -211,6 +280,8 @@ pub struct Replicas {
     split_bytes: u64,
     /// Group 0's descriptors of the ranges this node holds on this core.
     descs: BTreeMap<GroupId, RangeDesc>,
+    /// The ranges of `descs` by first key.
+    by_start: BTreeMap<Vec<u8>, GroupId>,
     splits: BTreeMap<GroupId, GroupId>,
     merges: BTreeMap<GroupId, (GroupId, u64)>,
     /// Every range Group 0 has, on any node and core, and the last number it gave.
@@ -250,6 +321,8 @@ pub struct Replicas {
     /// The cut each range asked for, as the node's log said it (FR-005): a request Group 0 has
     /// not applied goes again every second, and its line once.
     told: BTreeMap<GroupId, Vec<u8>>,
+    /// What the catalog holds of the data space, which tells the vacant ranges.
+    occupied: Occupied,
 }
 
 /// The rule that asked for a split (FR-005, FR-006, FR-009), as the node's log says it.
@@ -320,6 +393,7 @@ impl Replicas {
             core,
             split_bytes,
             descs: BTreeMap::new(),
+            by_start: BTreeMap::new(),
             splits: BTreeMap::new(),
             merges: BTreeMap::new(),
             known: (BTreeSet::new(), 0, BTreeMap::new()),
@@ -339,6 +413,7 @@ impl Replicas {
             asked_moves: BTreeMap::new(),
             chunks: (BTreeMap::new(), None),
             told: BTreeMap::new(),
+            occupied: Occupied::default(),
         }
     }
 
@@ -367,6 +442,7 @@ impl Replicas {
             .filter(|d| d.nodes().contains(&me))
             .map(|d| (d.group, d.clone()))
             .collect();
+        self.by_start = self.descs.values().map(|d| (d.start.clone(), d.group)).collect();
         self.hosting.1 = version;
     }
 
@@ -387,6 +463,7 @@ impl Replicas {
         self.capped.clone_from(&ranges.capped);
         self.partition_edges.clone_from(&ranges.partition_edges);
         self.chunks = (ranges.chunk_bytes.clone(), ranges.chunk_size);
+        self.occupied.clone_from(&ranges.occupied);
         let ids = ranges.descs.iter().map(|d| d.group).chain(ranges.meta2_groups.iter().copied());
         self.known = (ids.collect(), ranges.last_group, ranges.last_ids.clone());
     }
@@ -407,6 +484,28 @@ impl Replicas {
     /// Group 0's descriptors of the ranges this node holds on this core.
     pub fn descs(&self) -> impl Iterator<Item = &RangeDesc> {
         self.descs.values()
+    }
+
+    /// The range of this core that starts at `key`.
+    pub fn starting_at(&self, key: &[u8]) -> Option<&RangeDesc> {
+        self.by_start.get(key).and_then(|g| self.descs.get(g))
+    }
+
+    /// Whether range `d` holds no key of a collection of the catalog ([`Occupied::vacant`]).
+    pub fn vacant(&self, d: &RangeDesc) -> bool {
+        self.occupied.vacant(&d.start, &d.end)
+    }
+
+    /// The range that ends where `d` starts, on whichever core of the node, with the core it runs on
+    /// or Group 0 moves it to.
+    pub fn left_neighbour(&self, d: &RangeDesc) -> Option<(&RangeDesc, u16)> {
+        let left = self.all.iter().find(|l| !l.end.is_empty() && l.end == d.start)?;
+        Some((left, self.moving_to.get(&left.group).copied().unwrap_or(left.core)))
+    }
+
+    /// Whether Group 0 recorded a move of range `g` to another core that has not ended.
+    pub fn moving(&self, g: GroupId) -> bool {
+        self.moving_to.contains_key(&g)
     }
 
     /// The replicas open on this core.
@@ -1512,6 +1611,95 @@ mod tests {
         r.set(&Ranges { descs: descs.collect(), ..Ranges::default() });
         // Every core from 1 to 7 holds one range and core 0 only Group 0: core 1 wins.
         assert_eq!(r.least_loaded_core(), 1);
+    }
+
+    #[test]
+    fn a_range_holds_no_collection_once_its_collections_were_dropped_and_purged() {
+        use teseladb_keys::KeyBuilder;
+        use teseladb_keys::partition::Partitions;
+        let edge = |n: u32| KeyBuilder::collection_start(0, n).as_bytes().to_vec();
+        // Collection 10 over three partitions (10 to 12) and collection 20 alone.
+        let live = [(0, Partitions::new(10, 3)), (0, Partitions::single(20))];
+        let o = Occupied::of(live.into_iter(), &BTreeSet::new());
+        // A partition of a live collection, and a range that reaches into one, hold it.
+        assert!(!o.vacant(&edge(11), &edge(12)));
+        assert!(!o.vacant(&edge(5), &edge(11)));
+        assert!(!o.vacant(&edge(13), &edge(21)));
+        // The numbers between them, of dropped collections, are no one's.
+        assert!(o.vacant(&edge(13), &edge(20)));
+        assert!(o.vacant(&edge(3), &edge(10)));
+        // The first and last ranges reach other spaces and never are.
+        assert!(!o.vacant(&[1], &edge(10)));
+        assert!(!o.vacant(&edge(21), &[4]));
+        assert!(!o.vacant(&edge(21), &[]));
+        // A dropped collection whose documents are still to delete holds its numbers and the next
+        // ones its partitions might have taken.
+        let o = Occupied::of(live.into_iter(), &BTreeSet::from([14]));
+        assert!(!o.vacant(&edge(13), &edge(20)));
+        assert!(o.vacant(&edge(3), &edge(10)));
+        // Across tenants, its tenant is not known: any such range holds it.
+        let other = KeyBuilder::collection_start(1, 2).as_bytes().to_vec();
+        assert!(!o.vacant(&edge(100), &other));
+        let o = Occupied::of(live.into_iter(), &BTreeSet::new());
+        assert!(o.vacant(&edge(100), &other));
+    }
+
+    #[test]
+    fn a_vacant_range_merges_into_its_neighbour_at_once_and_moves_to_its_core_first() {
+        use crate::merges::Merges;
+        use teseladb_keys::KeyBuilder;
+        use teseladb_keys::partition::Partitions;
+        let edge = |n: u32| KeyBuilder::collection_start(0, n).as_bytes().to_vec();
+        let mut o = One::new();
+        // Range 1 holds the live collection 10; range 2 the numbers of a dropped one.
+        let descs = || vec![desc(1, &edge(10), &edge(13)), desc(2, &edge(13), &edge(16))];
+        let occupied = Occupied::of([(0, Partitions::single(10))].into_iter(), &BTreeSet::new());
+        let ranges = |descs: Vec<RangeDesc>| Ranges {
+            descs,
+            occupied: occupied.clone(),
+            ..Ranges::default()
+        };
+        o.r.set(&ranges(descs()));
+        let lsm = o.lsm.clone();
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        o.run(50);
+        let ask = |o: &mut One, m: &mut Merges| {
+            let lsm = o.lsm.clone();
+            m.step(&mut o.core, &mut o.host, &mut o.r, &lsm, o.now)
+        };
+        // Neither cold nor small by the merge size (here none is): the vacant and empty right
+        // range goes all the same.
+        let mut m = Merges::new(ME, 0, Nanos::from_secs(600));
+        let intent = |out: &[Group0Command]| {
+            out.contains(&Group0Command::MergeRanges { left: G, right: GroupId(2) })
+        };
+        assert!(intent(&ask(&mut o, &mut m)));
+        // A right range that holds a live collection waits to be cold, as before.
+        let live = [(0, Partitions::single(10)), (0, Partitions::single(14))];
+        let occupied_too = Occupied::of(live.into_iter(), &BTreeSet::new());
+        o.r.set(&Ranges { descs: descs(), occupied: occupied_too, ..Ranges::default() });
+        let mut cold = Merges::new(ME, 1, Nanos::from_secs(600));
+        assert!(!intent(&ask(&mut o, &mut cold)));
+        // On another core than its left neighbour, the vacant range moves to that core first, once
+        // per pause, and not while Group 0 moves it.
+        let mut far = descs();
+        far[0].core = 2;
+        o.r.set(&ranges(far.clone()));
+        let mut m = Merges::new(ME, 1, Nanos::from_secs(600));
+        let out = ask(&mut o, &mut m);
+        assert!(
+            out.contains(&Group0Command::RelocateRange { group: GroupId(2), core: 2 }),
+            "{out:?}"
+        );
+        assert!(!intent(&out));
+        let out = ask(&mut o, &mut m);
+        assert!(!out.iter().any(|c| matches!(c, Group0Command::RelocateRange { .. })), "{out:?}");
+        let mut moving = ranges(far);
+        moving.relocations.insert(GroupId(2), (2, 9));
+        o.r.set(&moving);
+        o.now = o.now + Nanos::from_secs(1);
+        let out = ask(&mut o, &mut m);
+        assert!(!out.iter().any(|c| matches!(c, Group0Command::RelocateRange { .. })), "{out:?}");
     }
 
     #[test]

@@ -309,6 +309,7 @@ pub fn negate_clause(expr: Expr) -> Expr {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{is_one, is_zero};
     use crate::common::ScalarValue;

@@ -879,6 +879,7 @@ impl ExprFunctionExt for Expr {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use super::*;
     use crate::common::error::_not_impl_err as not_impl_err;

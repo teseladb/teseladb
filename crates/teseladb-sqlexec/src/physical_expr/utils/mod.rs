@@ -118,6 +118,7 @@ pub fn reassign_expr_columns(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub(crate) mod tests {
 
     use super::*;

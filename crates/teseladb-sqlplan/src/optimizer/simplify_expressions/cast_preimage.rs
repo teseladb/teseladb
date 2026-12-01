@@ -166,6 +166,7 @@ fn cast_input_and_type_ref(cast_expr: &Expr) -> Option<(&Expr, &DataType)> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::common::HashMap;

@@ -53,6 +53,7 @@ pub(crate) fn common_prefix_length(a: &[u8], b: &[u8]) -> usize {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

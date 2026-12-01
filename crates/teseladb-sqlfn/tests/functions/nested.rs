@@ -515,8 +515,14 @@ fn union_and_intersection_with_a_side_of_nulls_or_no_rows_are_the_distinct_other
     let numbers = || int_lists(vec![ints(&[1, 1, 2])]);
     let distinct = vec![Some(vec![int(1), int(2)])];
     for function in [array_union_udf(), array_intersect_udf()] {
-        let found = call(&function, vec![column(Rc::clone(&null_items)), column(numbers())], 1)?;
-        assert_eq!(list_rows(&found), distinct, "{}", function.name());
+        // Lists of nulls on both sides: the distinct values of the second, a single null.
+        let found = call(
+            &function,
+            vec![column(Rc::clone(&null_items)), column(Rc::clone(&null_items))],
+            1,
+        )?;
+        assert_eq!(list_rows(&found), vec![Some(vec![ScalarValue::Null])], "{}", function.name());
+        // The type of the call is the first list's: a list of nulls second gives the first's distinct values.
         let found = call(&function, vec![column(numbers()), column(Rc::clone(&null_items))], 1)?;
         assert_eq!(list_rows(&found), distinct, "{}", function.name());
         let found = call(&function, vec![column(int_lists(vec![])), column(int_lists(vec![]))], 0)?;

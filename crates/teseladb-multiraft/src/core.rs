@@ -2041,7 +2041,12 @@ impl<S: StateMachine> MultiRaftCore<S> {
     fn note_superseded(&mut self, g: GroupId, index: u64) {
         let log = self.store.group(g).expect("a group of this core");
         let last = log.last_index().min(index);
-        let old = log.entries(log.first_index(), last + 1, u64::MAX).expect("the log's entries");
+        // The entries a group with no other replica shed once applied keep no data and are no
+        // longer given (`GroupLog::shed`): applied, they were committed and nothing supersedes
+        // them. Asked for from the first index, the log refused, and the core panicked when such
+        // a replica got a snapshot right after a node joined (`tests/split.rs`, one run in two).
+        let from = log.first_index().max(log.shed_index() + 1);
+        let old = log.entries(from, last + 1, u64::MAX).expect("the log's entries");
         let terms = &self.groups[&g].terms;
         let superseded = old.iter().filter(|o| {
             o.kind == WalKind::Normal

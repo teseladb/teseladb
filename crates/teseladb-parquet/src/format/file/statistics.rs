@@ -713,6 +713,7 @@ impl<T: ParquetValueType> fmt::Debug for ValueStatistics<T> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

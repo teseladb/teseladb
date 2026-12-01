@@ -1268,6 +1268,7 @@ pub fn qualified_name(qualifier: Option<&TableReference>, name: &str) -> String 
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::common::HashMap;
     use teseladb_sqltest::assert_contains;

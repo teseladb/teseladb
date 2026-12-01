@@ -127,6 +127,7 @@ fn expr_match(needle: &Expr, expr: &Expr) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use std::ops::Add;
     use std::rc::Rc;

@@ -467,6 +467,7 @@ fn wrapped_lambda(expr: &Rc<dyn PhysicalExpr>) -> Option<&LambdaExpr> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::rc::Rc;
 

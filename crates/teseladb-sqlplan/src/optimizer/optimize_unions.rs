@@ -124,6 +124,7 @@ fn extract_plan_from_distinct(plan: Rc<LogicalPlan>) -> Rc<LogicalPlan> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::assert_optimized_plan_eq_snapshot;

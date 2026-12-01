@@ -34,6 +34,7 @@ pub fn is_system_variables(variable_names: &[String]) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use super::*;
 

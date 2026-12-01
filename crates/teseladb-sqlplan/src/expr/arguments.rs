@@ -161,6 +161,7 @@ fn reorder_named_arguments(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::expr::lit;

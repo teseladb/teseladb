@@ -134,6 +134,7 @@ impl Equivalent<(Expr, Expr)> for ExprPair<'_> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use crate::expr::{Expr, col};
     use crate::optimizer::join_key_set::JoinKeySet;

@@ -641,6 +641,7 @@ impl From<PageIndex> for PageIndexBuilder {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::format::basic::Type as PhysicalType;

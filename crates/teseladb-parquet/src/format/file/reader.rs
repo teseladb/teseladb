@@ -80,6 +80,7 @@ pub trait ChunkReader: Length {
 // Local files are read by the tests only: the node reads the archive by byte ranges through its own I/O
 // (025 FR-062), so the crate does no I/O of its own.
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod file_chunks {
     use super::*;
     use std::fs::File;
@@ -269,6 +270,7 @@ impl Iterator for FilePageIterator {
 impl PageIterator for FilePageIterator {}
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

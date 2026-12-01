@@ -1330,6 +1330,7 @@ fn align_union_input(input: LogicalPlan, target: &ExtractionTarget) -> Result<Lo
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
 
     use super::*;

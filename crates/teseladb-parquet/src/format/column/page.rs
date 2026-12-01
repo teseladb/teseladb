@@ -490,6 +490,7 @@ pub trait PageWriter {
 pub trait PageIterator: Iterator<Item = Result<Box<dyn PageReader>>> {}
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

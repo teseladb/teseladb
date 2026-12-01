@@ -96,6 +96,7 @@ pub fn is_null(arg: Rc<dyn PhysicalExpr>) -> Result<Rc<dyn PhysicalExpr>> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::physical_expr::expressions::col;

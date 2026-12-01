@@ -317,7 +317,12 @@ impl CatalogOps {
         match op {
             Ok(op) if forwarded => drop(self.forwarded.insert(op, to)),
             Ok(op) => drop(self.local.insert(op, to)),
-            Err(_) => drop(to.send(CatalogAnswer::Unavailable)),
+            Err(OpError::NotLeader { .. }) => drop(to.send(CatalogAnswer::Unavailable)),
+            // The leader refused it for now (its queue full, its clock out of margin or waiting for
+            // its bound on disk): no answer, and the change goes again after a pause until its
+            // deadline. Said as "no leader", it ended with `NotWritablePrimary` from the leader
+            // itself, and a driver then left the node aside for 30 s (lane LOAD).
+            Err(_) => drop(to),
         }
     }
 
@@ -353,9 +358,14 @@ impl CatalogOps {
         // its copy (H-017): an answer sent here came before the copy, and the client's next read
         // missed the change.
         if let Some(to) = self.local.remove(&op) {
+            // Its proposal lost to another leader's entry, or this node stopped leading: no leader
+            // to take it now. Any other end (its deadline passed) leaves it to go again.
+            let leader_lost =
+                matches!(r, Err(OpError::NotLeader { .. } | OpError::ProposalDropped));
             match applied(commit, r) {
                 Some(a) => self.waiting.push((a.index, fence, answer(Some(a)), to)),
-                None => drop(to.send(answer(None))),
+                None if leader_lost => drop(to.send(answer(None))),
+                None => drop(to),
             }
             return Some(None);
         }
@@ -489,6 +499,31 @@ mod tests {
         assert!(rx.try_recv().is_err(), "answered before the copy was published");
         ops.poll(11, 0);
         assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_change_the_leader_refuses_for_now_is_not_told_as_without_a_leader() {
+        // Only a replica that does not lead says Group 0 has no leader; a refusal of the leader
+        // itself (its queue full, its clock out of margin) leaves the change to go again.
+        let mut ops = CatalogOps::default();
+        let (tx, rx) = teseladb_io::engine::answer::channel();
+        ops.local(Err(OpError::NotLeader { hint: NodeId(0) }), false, tx);
+        assert_eq!(rx.try_recv().ok(), Some(CatalogAnswer::Unavailable));
+        for refused in [OpError::Overloaded, OpError::Timeout] {
+            let (tx, rx) = teseladb_io::engine::answer::channel();
+            ops.local(Err(refused), false, tx);
+            assert_eq!(rx.try_recv().ok(), None, "{refused:?}");
+        }
+        assert!(ops.local.is_empty() && ops.forwarded.is_empty());
+        // Proposed, it ends without a leader only when another leader's entry took its place.
+        for (end, told) in
+            [(OpError::ProposalDropped, Some(CatalogAnswer::Unavailable)), (OpError::Timeout, None)]
+        {
+            let (tx, rx) = teseladb_io::engine::answer::channel();
+            ops.local(Ok(OpId(9)), false, tx);
+            assert_eq!(ops.on_done(OpId(9), Err(end), 10), Some(None));
+            assert_eq!(rx.try_recv().ok(), told, "{end:?}");
+        }
     }
 
     #[test]

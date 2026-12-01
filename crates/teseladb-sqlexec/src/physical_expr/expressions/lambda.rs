@@ -264,6 +264,7 @@ fn all_unique(params: &[String]) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::physical_expr::PhysicalExpr;
     use crate::physical_expr::expressions::{Column, LambdaVariable, lambda::lambda, lit};

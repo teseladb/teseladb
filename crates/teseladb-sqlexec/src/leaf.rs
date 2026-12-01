@@ -657,6 +657,7 @@ fn spread_join(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::datatypes::{DataType, Field};
     use teseladb_sqlfn::aggregate::sum::sum_udaf;

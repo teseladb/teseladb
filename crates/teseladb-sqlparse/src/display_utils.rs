@@ -132,6 +132,7 @@ pub(crate) fn starts_with_operator_char(value: &impl Display) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

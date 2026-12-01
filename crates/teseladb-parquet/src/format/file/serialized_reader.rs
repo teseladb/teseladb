@@ -41,6 +41,7 @@ use std::{io::Read, rc::Rc};
 
 // Local files are opened by the tests only: the crate does no I/O of its own (025 FR-062).
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod file_readers {
     use super::*;
     use std::fs::File;
@@ -1135,6 +1136,7 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::fs::File;
     use std::path::Path;

@@ -1889,10 +1889,12 @@ fn update_distinct_values_seen(
 use crate::format as parquet_crate;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 #[path = "../../../../tests/format_arrow_writer/roundtrip_helpers.rs"]
 mod roundtrip_helpers;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::roundtrip_helpers::{
         RoundTripTest, SMALL_SIZE, required_and_optional, roundtrip_opts,
