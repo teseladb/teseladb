@@ -445,6 +445,73 @@ fn sums_and_averages_agree_however_their_rows_are_gathered() -> Result<()> {
 }
 
 #[test]
+fn averages_of_every_decimal_width_and_of_durations_agree() -> Result<()> {
+    let avg = aggregate::average::avg_udaf();
+    let sum = aggregate::sum::sum_udaf();
+    // Each width, and precisions whose average needs the next width up.
+    let decimals = [
+        DataType::Decimal32(7, 2),
+        DataType::Decimal32(9, 2),
+        DataType::Decimal64(12, 2),
+        DataType::Decimal64(17, 3),
+        DataType::Decimal128(36, 2),
+        DataType::Decimal256(40, 2),
+    ];
+    let durations = [
+        DataType::Duration(TimeUnit::Second),
+        DataType::Duration(TimeUnit::Millisecond),
+        DataType::Duration(TimeUnit::Microsecond),
+        DataType::Duration(TimeUnit::Nanosecond),
+    ];
+    let mut calls = calls_of(&avg, &decimals);
+    calls.extend(calls_of(&avg, &durations));
+    calls.extend(calls_of(&sum, &decimals));
+    calls.extend(calls_of(&sum, &durations));
+    for kind in &decimals {
+        calls.push(Call::new(Rc::clone(&avg), std::slice::from_ref(kind), &[]).distinct());
+        calls.push(Call::new(Rc::clone(&sum), std::slice::from_ref(kind), &[]).distinct());
+    }
+    for call in &calls {
+        check(call)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn extremes_agree_for_every_numeric_and_temporal_kind() -> Result<()> {
+    let kinds = [
+        DataType::Int16,
+        DataType::Int32,
+        DataType::UInt16,
+        DataType::UInt32,
+        DataType::UInt64,
+        DataType::Float32,
+        DataType::Date64,
+        DataType::Time32(TimeUnit::Second),
+        DataType::Time32(TimeUnit::Millisecond),
+        DataType::Time64(TimeUnit::Microsecond),
+        DataType::Time64(TimeUnit::Nanosecond),
+        DataType::Timestamp(TimeUnit::Second, None),
+        DataType::Timestamp(TimeUnit::Millisecond, Some("+01:00".into())),
+        DataType::Timestamp(TimeUnit::Microsecond, None),
+        DataType::Timestamp(TimeUnit::Nanosecond, None),
+        DataType::Duration(TimeUnit::Second),
+        DataType::Duration(TimeUnit::Millisecond),
+        DataType::Duration(TimeUnit::Microsecond),
+        DataType::Duration(TimeUnit::Nanosecond),
+        DataType::Decimal32(7, 2),
+        DataType::Decimal64(12, 2),
+        DataType::Decimal256(40, 2),
+    ];
+    for function in [aggregate::min_max::min_udaf(), aggregate::min_max::max_udaf()] {
+        for call in calls_of(&function, &kinds) {
+            check(&call)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn extremes_agree_for_every_kind_of_value() -> Result<()> {
     let kinds = [
         DataType::Int64,
@@ -627,6 +694,194 @@ fn values_kept_in_the_order_of_the_rows_agree() -> Result<()> {
             &[kind],
             &[ScalarValue::Utf8(Some(", ".to_string()))],
         ))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn first_and_last_values_and_lists_agree_for_more_kinds() -> Result<()> {
+    let kinds = [
+        DataType::Int32,
+        DataType::UInt64,
+        DataType::Float64,
+        DataType::Decimal128(20, 2),
+        DataType::Date32,
+        DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+        DataType::Duration(TimeUnit::Second),
+        DataType::Duration(TimeUnit::Millisecond),
+        DataType::Duration(TimeUnit::Microsecond),
+        DataType::Duration(TimeUnit::Nanosecond),
+        DataType::Boolean,
+        DataType::LargeUtf8,
+        DataType::Utf8View,
+        DataType::Binary,
+        DataType::LargeBinary,
+        DataType::BinaryView,
+    ];
+    for function in [
+        aggregate::first_last::first_value_udaf(),
+        aggregate::first_last::last_value_udaf(),
+        aggregate::array_agg::array_agg_udaf(),
+    ] {
+        for call in calls_of(&function, &kinds) {
+            check(&call)?;
+        }
+        for kind in [DataType::Int32, DataType::Utf8View, DataType::Boolean] {
+            check(&Call::new(Rc::clone(&function), &[kind], &[]).ignoring_nulls())?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn approximate_percentiles_and_medians_agree() -> Result<()> {
+    let percentile = aggregate::approx_percentile_cont::approx_percentile_cont_udaf();
+    // The signature casts integers to floats: the accumulator takes floats.
+    let kinds = [DataType::Float64, DataType::Float32];
+    for kind in &kinds {
+        for fraction in [0.0, 0.5, 1.0] {
+            check(&Call::new(
+                Rc::clone(&percentile),
+                std::slice::from_ref(kind),
+                &[ScalarValue::Float64(Some(fraction))],
+            ))?;
+        }
+        // A size of the digest given as an unsigned or a positive integer, larger than the rows: a smaller
+        // digest compresses, and a merged one is then only near the whole one.
+        for size in [
+            ScalarValue::UInt32(Some(50)),
+            ScalarValue::Int64(Some(80)),
+            ScalarValue::Int8(Some(100)),
+        ] {
+            check(&Call::new(
+                Rc::clone(&percentile),
+                std::slice::from_ref(kind),
+                &[ScalarValue::Float64(Some(0.5)), size],
+            ))?;
+        }
+    }
+    let ints =
+        Call::new(Rc::clone(&percentile), &[DataType::Int64], &[ScalarValue::Float64(Some(0.5))]);
+    let error = ints.accumulator().expect_err("integers are cast before");
+    assert!(error.to_string().contains("for data type Int64 is not implemented"), "{error}");
+    for (size, reason) in [
+        (ScalarValue::Int64(Some(0)), "must be UInt > 0 literal"),
+        (ScalarValue::Float64(Some(5.0)), "requires integer centroids input types"),
+    ] {
+        let call = Call::new(
+            Rc::clone(&percentile),
+            &[DataType::Float64],
+            &[ScalarValue::Float64(Some(0.5)), size],
+        );
+        let error = call.accumulator().expect_err("not a size");
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    // The weighted percentile reads its fraction from the batch: its batches carry the literal column too.
+    let weighted =
+        aggregate::approx_percentile_cont_with_weight::approx_percentile_cont_with_weight_udaf();
+    let call = Call::new(
+        Rc::clone(&weighted),
+        &[DataType::Float64, DataType::Float64],
+        &[ScalarValue::Float64(Some(0.5))],
+    );
+    let with_fraction = |part: Vec<ArrayRef>| -> Vec<ArrayRef> {
+        let rows = part[0].len();
+        let fraction: ArrayRef =
+            Rc::new(teseladb_columns::array::Float64Array::from(vec![0.5; rows]));
+        part.into_iter().chain([fraction]).collect()
+    };
+    let mut whole = call.accumulator()?;
+    let mut merged = call.accumulator()?;
+    for part in parts(&call) {
+        let part = with_fraction(part);
+        whole.update_batch(&part)?;
+        let mut partial = call.accumulator()?;
+        partial.update_batch(&part)?;
+        merged.merge_batch(&arrays(&partial.state()?)?)?;
+    }
+    assert!(whole.size() > 0);
+    assert_same(&merged.evaluate()?, &whole.evaluate()?, "weighted percentile");
+    // Weights pull the percentile: one heavy value is the median.
+    let mut heavy = call.accumulator()?;
+    let values: ArrayRef = Rc::new(teseladb_columns::array::Float64Array::from(vec![
+        Some(1.0),
+        Some(2.0),
+        Some(50.0),
+        None,
+    ]));
+    let weights: ArrayRef = Rc::new(teseladb_columns::array::Float64Array::from(vec![
+        Some(1.0),
+        None,
+        Some(100.0),
+        Some(3.0),
+    ]));
+    heavy.update_batch(&with_fraction(vec![values, weights]))?;
+    // The digest interpolates inside the heavy centroid: the median is just under its value.
+    let ScalarValue::Float64(Some(median)) = heavy.evaluate()? else { panic!("a float") };
+    assert!(median > 45.0 && median <= 50.0, "{median}");
+    let distinct = Call::new(
+        weighted,
+        &[DataType::Float64, DataType::Float64],
+        &[ScalarValue::Float64(Some(0.5))],
+    )
+    .distinct();
+    assert!(distinct.accumulator().is_err(), "no distinct weighted percentile");
+    let median = aggregate::approx_median::approx_median_udaf();
+    for call in calls_of(&median, &kinds) {
+        check(&call)?;
+    }
+    let exact = aggregate::percentile_cont::percentile_cont_udaf();
+    for kind in [DataType::Float32, DataType::Decimal64(12, 2), decimal()] {
+        check(&Call::new(Rc::clone(&exact), &[kind], &[ScalarValue::Float64(Some(0.75))]))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn distinct_counts_agree_for_temporal_decimal_and_dictionary_kinds() -> Result<()> {
+    let count = aggregate::count::count_udaf();
+    let approx = aggregate::approx_distinct::approx_distinct_udaf();
+    let kinds = [
+        DataType::Date64,
+        DataType::Time32(TimeUnit::Second),
+        DataType::Time32(TimeUnit::Millisecond),
+        DataType::Time64(TimeUnit::Microsecond),
+        DataType::Time64(TimeUnit::Nanosecond),
+        DataType::Timestamp(TimeUnit::Second, None),
+        DataType::Timestamp(TimeUnit::Millisecond, None),
+        DataType::Timestamp(TimeUnit::Microsecond, None),
+        DataType::Timestamp(TimeUnit::Nanosecond, None),
+        DataType::Duration(TimeUnit::Second),
+        DataType::Duration(TimeUnit::Millisecond),
+        DataType::Duration(TimeUnit::Microsecond),
+        DataType::Duration(TimeUnit::Nanosecond),
+        DataType::Decimal32(7, 2),
+        DataType::Decimal64(12, 2),
+        DataType::Decimal256(40, 2),
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+        DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int64)),
+    ];
+    for kind in kinds {
+        check(&Call::new(Rc::clone(&count), std::slice::from_ref(&kind), &[]).distinct())?;
+        check(&Call::new(Rc::clone(&count), &[kind], &[]))?;
+    }
+    for call in calls_of(
+        &approx,
+        &[
+            DataType::Int8,
+            DataType::Int32,
+            DataType::UInt16,
+            DataType::UInt64,
+            DataType::Date32,
+            DataType::Date64,
+            DataType::Time32(TimeUnit::Second),
+            DataType::Time64(TimeUnit::Nanosecond),
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            DataType::Duration(TimeUnit::Second),
+        ],
+    ) {
+        check(&call)?;
     }
     Ok(())
 }
