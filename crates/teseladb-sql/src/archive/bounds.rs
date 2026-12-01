@@ -167,6 +167,61 @@ pub fn group_answer(
     Some(GroupAnswer { group, rows: u64::try_from(rg.num_rows()).ok()?, bounds })
 }
 
+/// Why [`group_answer`] gives `None` for row group `group` of `read`, as it decides it, step by step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unanswered {
+    /// No such row group, or its `_key` column has no statistics, or no least or greatest key.
+    KeyStatistics,
+    /// Its keys do not all lie inside the read's.
+    Span,
+    /// Its `_key` column counts nulls, or a key the local part holds again lies between its bounds.
+    Keys,
+    /// A column's least or greatest value is not exact, or its rows do not count.
+    Inexact,
+}
+
+/// The step of [`group_answer`] that refuses row group `group` of `read`; `None` when it answers it.
+#[must_use]
+pub fn group_unanswered(
+    metadata: &ParquetMetaData,
+    schema: &Schema,
+    group: usize,
+    read: &FileRead,
+    columns: &[String],
+    rewritten: &[Vec<u8>],
+) -> Option<Unanswered> {
+    if group >= metadata.num_row_groups() {
+        return Some(Unanswered::KeyStatistics);
+    }
+    let rg = metadata.row_group(group);
+    let Some(stats) = rg
+        .columns()
+        .iter()
+        .find(|c| c.column_path().string() == KEY_COLUMN)
+        .and_then(|k| k.statistics())
+    else {
+        return Some(Unanswered::KeyStatistics);
+    };
+    let (Some(least), Some(greatest)) = (stats.min_bytes_opt(), stats.max_bytes_opt()) else {
+        return Some(Unanswered::KeyStatistics);
+    };
+    let inside = least >= read.keys.0.as_slice()
+        && (read.keys.1.is_empty() || greatest < read.keys.1.as_slice());
+    if !inside {
+        return Some(Unanswered::Span);
+    }
+    let first = rewritten.partition_point(|k| k.as_slice() < least);
+    if stats.null_count_opt().is_some_and(|n| n > 0)
+        || rewritten.get(first).is_some_and(|k| k.as_slice() <= greatest)
+    {
+        return Some(Unanswered::Keys);
+    }
+    match group_answer(metadata, schema, group, read, columns, rewritten) {
+        Some(_) => None,
+        None => Some(Unanswered::Inexact),
+    }
+}
+
 /// The states the partial half of the fragment's aggregation gives for the answered row group `answer`, of its output
 /// `schema`: the count of its rows for a [`ArchiveShape::Count`], or each aggregate's least or greatest value for
 /// [`ArchiveShape::Bounds`], whose row groups were answered for [`ArchiveShape::columns`].
