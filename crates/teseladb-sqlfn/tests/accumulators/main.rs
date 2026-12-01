@@ -199,6 +199,7 @@ fn assert_groups(values: &ArrayRef, expected: &[ScalarValue], what: &str) -> Res
 fn check(call: &Call) -> Result<()> {
     let what = call.what();
     let parts = parts(call);
+    check_no_rows(call, &parts[0], &what)?;
     let mut whole = call.accumulator()?;
     let mut merged = call.accumulator()?;
     for part in &parts {
@@ -239,6 +240,43 @@ fn check(call: &Call) -> Result<()> {
         Ok(Box::new(GroupsAccumulatorAdapter::new(factory.clone())))
     };
     check_groups(call, &parts, &format!("{what} adapted"), &adapter)
+}
+
+/// Batches of no rows and states of no rows change nothing: an accumulator fed only those gives the value of no
+/// rows, and one fed the rows of `part` around them gives the value of `part`.
+fn check_no_rows(call: &Call, part: &[ArrayRef], what: &str) -> Result<()> {
+    let no_rows: Vec<ArrayRef> = part.iter().map(|column| column.slice(0, 0)).collect();
+    let mut fresh = call.accumulator()?;
+    let empty_value = fresh.evaluate()?;
+    let mut fed = call.accumulator()?;
+    fed.update_batch(&no_rows)?;
+    let state = arrays(&call.accumulator()?.state()?)?;
+    let no_states: Vec<ArrayRef> = state.iter().map(|column| column.slice(0, 0)).collect();
+    fed.merge_batch(&no_states)?;
+    assert_same(&fed.evaluate()?, &empty_value, &format!("{what} of no rows"));
+
+    let mut around = call.accumulator()?;
+    around.update_batch(&no_rows)?;
+    around.update_batch(part)?;
+    around.update_batch(&no_rows)?;
+    around.merge_batch(&no_states)?;
+    if around.supports_retract_batch() {
+        around.retract_batch(&no_rows)?;
+    }
+    assert_same(&around.evaluate()?, &call.value_of(part)?, &format!("{what} around no rows"));
+
+    if call.function.groups_accumulator_supported(call.args()?) {
+        let mut groups = call.function.create_groups_accumulator(call.args()?)?;
+        groups.update_batch(&no_rows, &[], None, GROUPS)?;
+        let groups_state = groups.state(EmitTo::All)?;
+        let mut merged = call.function.create_groups_accumulator(call.args()?)?;
+        let no_group_states: Vec<ArrayRef> =
+            groups_state.iter().map(|column| column.slice(0, 0)).collect();
+        merged.merge_batch(&no_group_states, &[], GROUPS)?;
+        let values = merged.evaluate(EmitTo::All)?;
+        assert_groups(&values, &vec![empty_value; GROUPS], &format!("{what} groups of no rows"))?;
+    }
+    Ok(())
 }
 
 /// A maker of accumulators of `call` that owns what it needs, as the adapter keeps it.
