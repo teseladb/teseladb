@@ -133,30 +133,6 @@ impl Type {
         }
     }
 
-    /// Gets precision of this primitive type.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called on a non-primitive type
-    pub fn get_precision(&self) -> i32 {
-        match *self {
-            Type::PrimitiveType { precision, .. } => precision,
-            Type::GroupType { .. } => panic!("Cannot call get_precision() on non-primitive type"),
-        }
-    }
-
-    /// Gets scale of this primitive type.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called on a non-primitive type
-    pub fn get_scale(&self) -> i32 {
-        match *self {
-            Type::PrimitiveType { scale, .. } => scale,
-            Type::GroupType { .. } => panic!("Cannot call get_scale() on non-primitive type"),
-        }
-    }
-
     /// Checks if `sub_type` schema is part of current schema.
     /// This method can be used to check if projected columns are part of the root schema.
     pub fn check_contains(&self, sub_type: &Type) -> bool {
@@ -1200,16 +1176,6 @@ impl SchemaDescriptor {
     pub fn get_column_root(&self, i: usize) -> &Type {
         let result = self.column_root_of(i);
         result.as_ref()
-    }
-
-    /// Returns column root [`Type`] pointer for a leaf position.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `i >= self.num_columns()`
-    pub fn get_column_root_ptr(&self, i: usize) -> TypePtr {
-        let result = self.column_root_of(i);
-        result.clone()
     }
 
     /// Returns the index of the root column for a field position

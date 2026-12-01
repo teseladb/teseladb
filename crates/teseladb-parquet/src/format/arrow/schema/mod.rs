@@ -67,7 +67,7 @@ pub fn parquet_to_arrow_schema_by_columns(
 /// Determines the Arrow Schema from a Parquet schema
 ///
 /// Looks for an Arrow schema metadata "hint" (see
-/// [`parquet_to_arrow_field_levels`]), and uses it if present to ensure
+/// [`parquet_to_arrow_field_levels_with_virtual`]), and uses it if present to ensure
 /// lossless round trips.
 pub(crate) fn parquet_to_arrow_schema_and_fields(
     parquet_schema: &SchemaDescriptor,
@@ -107,34 +107,6 @@ pub(crate) fn parquet_to_arrow_schema_and_fields(
 pub struct FieldLevels {
     pub(crate) fields: Fields,
     pub(crate) levels: Option<ParquetField>,
-}
-
-/// Convert a parquet [`SchemaDescriptor`] to [`FieldLevels`]
-///
-/// Columns not included within [`ProjectionMask`] will be ignored.
-///
-/// The optional `hint` parameter is the desired Arrow schema. See the
-/// [`arrow`] module documentation for more information.
-///
-/// [`arrow`]: crate::format::arrow
-///
-/// # Notes:
-/// Where a field type in `hint` is compatible with the corresponding parquet type in `schema`, it
-/// will be used, otherwise the default arrow type for the given parquet column type will be used.
-///
-/// This is to accommodate arrow types that cannot be round-tripped through parquet natively.
-/// Depending on the parquet writer, this can lead to a mismatch between a file's parquet schema
-/// and its embedded arrow schema. The parquet `schema` must be treated as authoritative in such
-/// an event. See #1663 for more information
-///
-/// Note: this is a low-level API, most users will want to make use of the higher-level
-/// [`parquet_to_arrow_schema`] for decoding metadata from a parquet file.
-pub fn parquet_to_arrow_field_levels(
-    schema: &SchemaDescriptor,
-    mask: ProjectionMask,
-    hint: Option<&Fields>,
-) -> Result<FieldLevels> {
-    parquet_to_arrow_field_levels_with_virtual(schema, mask, hint, &[])
 }
 
 /// Convert a parquet [`SchemaDescriptor`] to [`FieldLevels`] with support for virtual columns

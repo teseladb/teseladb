@@ -674,11 +674,6 @@ impl ArrowWriterOptions {
         Self { skip_arrow_metadata, ..self }
     }
 
-    /// Set the name of the root parquet schema element (defaults to `"columns_schema"`)
-    pub fn with_schema_root(self, schema_root: String) -> Self {
-        Self { schema_root: Some(schema_root), ..self }
-    }
-
     /// Explicitly specify the Parquet schema to be used
     ///
     /// If omitted (the default), the [`ArrowSchemaConverter`] is used to compute the

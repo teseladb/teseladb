@@ -521,11 +521,6 @@ impl EncodingMask {
         Ok(Self(val))
     }
 
-    /// Return an integer representation of this `EncodingMask`.
-    pub fn as_i32(&self) -> i32 {
-        self.0
-    }
-
     /// Create a new `EncodingMask` from a collection of [`Encoding`]s.
     pub fn new_from_encodings<'a>(encodings: impl Iterator<Item = &'a Encoding>) -> Self {
         let mut mask = 0;
@@ -1003,27 +998,6 @@ impl ColumnOrder {
                 Self::get_sort_order_for_type(logical_type, converted_type, physical_type, true);
             ColumnOrder::TYPE_DEFINED_ORDER(sort_order)
         }
-    }
-
-    /// Returns sort order for a physical/logical type.
-    ///
-    /// `is_type_defined` indicates whether the column order for this type is
-    /// [`ColumnOrder::TYPE_DEFINED_ORDER`].
-    ///
-    /// It is now preferred to obtain this via [`Self::sort_order`].
-    #[deprecated(since = "60.0.0", note = "use `ColumnOrder::sort_order` instead")]
-    pub fn sort_order_for_type(
-        logical_type: Option<&LogicalType>,
-        converted_type: ConvertedType,
-        physical_type: Type,
-        is_type_defined: bool,
-    ) -> SortOrder {
-        ColumnOrder::get_sort_order_for_type(
-            logical_type,
-            converted_type,
-            physical_type,
-            is_type_defined,
-        )
     }
 
     // this is pub(crate) so it can be used in the thrift parser to correctly instantiate

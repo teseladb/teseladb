@@ -747,18 +747,9 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
             + self.page_writer.buffered_memory_size()
     }
 
-    /// Returns total number of bytes written by this column writer so far.
-    /// This value is also returned when column writer is closed.
-    ///
-    /// Note: this value does not include any buffered data that has not
-    /// yet been flushed to a page.
-    pub fn get_total_bytes_written(&self) -> u64 {
-        self.column_metrics.total_bytes_written
-    }
-
     /// Returns the estimated total encoded bytes for this column writer.
     ///
-    /// Unlike [`Self::get_total_bytes_written`] this includes an estimate
+    /// Unlike the bytes written so far, this includes an estimate
     /// of any data that has not yet been flushed to a page, based on it's
     /// anticipated encoded size.
     pub(crate) fn get_estimated_total_bytes(&self) -> u64 {
@@ -766,12 +757,6 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
             + self.column_metrics.total_bytes_written
             + self.encoder.estimated_data_page_size() as u64
             + self.encoder.estimated_dict_page_size().unwrap_or_default() as u64
-    }
-
-    /// Returns total number of rows written by this column writer so far.
-    /// This value is also returned when column writer is closed.
-    pub fn get_total_rows_written(&self) -> u64 {
-        self.column_metrics.total_rows_written
     }
 
     /// Returns a reference to a [`ColumnDescPtr`]

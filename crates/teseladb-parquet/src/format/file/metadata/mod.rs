@@ -302,11 +302,6 @@ impl ParquetMetaDataBuilder {
         Self(ParquetMetaData::new(file_meta_data, vec![]))
     }
 
-    /// Create a new builder from an existing ParquetMetaData
-    pub fn new_from_metadata(metadata: ParquetMetaData) -> Self {
-        Self(metadata)
-    }
-
     /// Adds a row group to the metadata
     pub fn add_row_group(mut self, row_group: RowGroupMetaData) -> Self {
         self.0.row_groups.push(row_group);
@@ -342,11 +337,6 @@ impl ParquetMetaDataBuilder {
     pub fn set_page_index(mut self, page_index: Option<Rc<dyn PageIndexProvider>>) -> Self {
         self.0.page_index = page_index;
         self
-    }
-
-    /// Returns the current [`PageIndexProvider`] from the builder, replacing it with `None`
-    pub fn take_page_index(&mut self) -> Option<Rc<dyn PageIndexProvider>> {
-        std::mem::take(&mut self.0.page_index)
     }
 
     /// Return a reference to the current [`PageIndexProvider`], if any
@@ -1105,9 +1095,10 @@ impl ColumnChunkMetaData {
 /// let column_chunk_metadata = get_column_chunk_metadata();
 /// // create a new builder from existing column chunk metadata
 /// let builder = ColumnChunkMetaDataBuilder::from(column_chunk_metadata);
-/// // clear the statistics:
+/// // forget its Bloom filter:
 /// let column_chunk_metadata: ColumnChunkMetaData = builder
-///   .clear_statistics()
+///   .set_bloom_filter_offset(None)
+///   .set_bloom_filter_length(None)
 ///   .build()
 ///   .unwrap();
 /// ```
@@ -1143,12 +1134,6 @@ impl ColumnChunkMetaDataBuilder {
             repetition_level_histogram: None,
             definition_level_histogram: None,
         })
-    }
-
-    /// Sets list of encodings for this column chunk.
-    pub fn set_encodings(mut self, encodings: Vec<Encoding>) -> Self {
-        self.0.encodings = EncodingMask::new_from_encodings(encodings.iter());
-        self
     }
 
     /// Sets the encodings mask for this column chunk.
@@ -1223,12 +1208,6 @@ impl ColumnChunkMetaDataBuilder {
         self
     }
 
-    /// Clears the statistics for this column chunk.
-    pub fn clear_statistics(mut self) -> Self {
-        self.0.statistics = None;
-        self
-    }
-
     /// Sets page encoding stats for this column chunk.
     ///
     /// This will overwrite any existing stats, either `Vec` based or bitmask.
@@ -1242,12 +1221,6 @@ impl ColumnChunkMetaDataBuilder {
     /// This will overwrite any existing stats, either `Vec` based or bitmask.
     pub fn set_page_encoding_stats_mask(mut self, value: EncodingMask) -> Self {
         self.0.encoding_stats = Some(ParquetPageEncodingStats::Mask(value));
-        self
-    }
-
-    /// Clears the page encoding stats for this column chunk.
-    pub fn clear_page_encoding_stats(mut self) -> Self {
-        self.0.encoding_stats = None;
         self
     }
 
