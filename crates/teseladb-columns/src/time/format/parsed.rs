@@ -436,11 +436,8 @@ impl Parsed {
         };
         let datetime = self.to_naive_datetime_with_offset(offset)?;
         let zone = FixedOffset::east_opt(offset).ok_or(ParseError::OutOfRange)?;
-        match zone.from_local_datetime(&datetime) {
-            LocalResult::Single(instant) => Ok(instant),
-            LocalResult::None => Err(ParseError::Impossible),
-            LocalResult::Ambiguous(..) => Err(ParseError::NotEnough),
-        }
+        // A fixed offset gives every local time one instant, or none when that instant is out of the dates.
+        zone.from_local_datetime(&datetime).single().ok_or(ParseError::Impossible)
     }
 
     /// The instant the fields fix as a local time of a zone. An offset that was read must be the one the zone
@@ -481,5 +478,510 @@ impl Parsed {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::{
+        Datelike, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset,
+        ParseError, Parsed, TimeZone, Timelike, Weekday,
+    };
+
+    const HOUR: i32 = 3_600;
+    const LAST_YEAR: i64 = 262_142;
+
+    fn date(year: i32, month: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(year, month, day).expect("a date of the calendar")
+    }
+
+    fn at(date: NaiveDate, hour: u32, minute: u32, second: u32) -> NaiveDateTime {
+        date.and_hms_opt(hour, minute, second).expect("a time of the day")
+    }
+
+    fn leap_second_of(date: NaiveDate) -> NaiveDateTime {
+        date.and_hms_nano_opt(23, 59, 59, 1_000_000_000).expect("the leap second of the day")
+    }
+
+    fn east(seconds: i32) -> FixedOffset {
+        FixedOffset::east_opt(seconds).expect("an offset under a day")
+    }
+
+    /// The fields of a year, a month and a day.
+    fn ymd(year: i64, month: i64, day: i64) -> Parsed {
+        let mut parsed = Parsed::new();
+        parsed.set_year(year).expect("a year");
+        parsed.set_month(month).expect("a month");
+        parsed.set_day(day).expect("a day");
+        parsed
+    }
+
+    /// The fields of a year, a month, a day, an hour and a minute.
+    fn ymd_hm(year: i64, month: i64, day: i64, hour: i64, minute: i64) -> Parsed {
+        let mut parsed = ymd(year, month, day);
+        parsed.set_hour(hour).expect("an hour");
+        parsed.set_minute(minute).expect("a minute");
+        parsed
+    }
+
+    /// The fields of a count of seconds from 1970 alone.
+    fn count(seconds: i64) -> Parsed {
+        let mut parsed = Parsed::new();
+        parsed.set_timestamp(seconds).expect("a count of seconds");
+        parsed
+    }
+
+    /// A zone an hour east of UTC whose clocks skip the local hour 2 and show the local hour 3 twice, the second
+    /// time at UTC.
+    #[derive(Clone, Copy, Debug)]
+    struct SkippingZone;
+
+    impl TimeZone for SkippingZone {
+        type Offset = FixedOffset;
+
+        fn from_offset(_offset: &FixedOffset) -> Self {
+            Self
+        }
+
+        fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> LocalResult<FixedOffset> {
+            match local.hour() {
+                2 => LocalResult::None,
+                3 => LocalResult::Ambiguous(east(HOUR), east(0)),
+                _ => LocalResult::Single(east(HOUR)),
+            }
+        }
+
+        fn offset_from_utc_datetime(&self, _utc: &NaiveDateTime) -> FixedOffset {
+            east(HOUR)
+        }
+    }
+
+    #[test]
+    fn a_field_read_twice_keeps_one_value_and_refuses_another() {
+        let mut parsed = Parsed::new();
+        assert_eq!(parsed.set_month(3), Ok(()));
+        assert_eq!(parsed.set_month(3), Ok(()));
+        assert_eq!(parsed.set_month(4), Err(ParseError::Impossible));
+        assert_eq!(parsed.set_hour(13), Ok(()));
+        assert_eq!(parsed.set_ampm(false), Err(ParseError::Impossible));
+        assert_eq!(parsed.set_hour12(1), Ok(()));
+        assert_eq!(parsed.set_hour12(2), Err(ParseError::Impossible));
+    }
+
+    #[test]
+    fn a_field_out_of_its_bounds_is_refused() {
+        let mut parsed = Parsed::new();
+        assert_eq!(parsed.set_year(i64::MAX), Err(ParseError::OutOfRange));
+        assert_eq!(parsed.set_year_div_100(-1), Err(ParseError::OutOfRange));
+        assert_eq!(parsed.set_year_mod_100(100), Err(ParseError::OutOfRange));
+        assert_eq!(parsed.set_year_mod_100(-1), Err(ParseError::OutOfRange));
+        assert_eq!(parsed.set_isoyear(i64::MIN), Err(ParseError::OutOfRange));
+        assert_eq!(parsed.set_isoyear_mod_100(100), Err(ParseError::OutOfRange));
+        assert_eq!(parsed.set_quarter(5), Err(ParseError::OutOfRange));
+        assert_eq!(parsed.set_month(0), Err(ParseError::OutOfRange));
+        assert_eq!(parsed.set_week_from_sun(54), Err(ParseError::OutOfRange));
+        assert_eq!(parsed.set_week_from_mon(-1), Err(ParseError::OutOfRange));
+        assert_eq!(parsed.set_isoweek(0), Err(ParseError::OutOfRange));
+        assert_eq!(parsed.set_ordinal(367), Err(ParseError::OutOfRange));
+        assert_eq!(parsed.set_day(32), Err(ParseError::OutOfRange));
+        assert_eq!(parsed.set_hour12(0), Err(ParseError::OutOfRange));
+        assert_eq!(parsed.set_hour12(13), Err(ParseError::OutOfRange));
+        assert_eq!(parsed.set_hour(24), Err(ParseError::OutOfRange));
+        assert_eq!(parsed.set_hour(-1), Err(ParseError::OutOfRange));
+        assert_eq!(parsed.set_minute(60), Err(ParseError::OutOfRange));
+        assert_eq!(parsed.set_second(61), Err(ParseError::OutOfRange));
+        assert_eq!(parsed.set_nanosecond(1_000_000_000), Err(ParseError::OutOfRange));
+        assert_eq!(parsed.set_offset(i64::MAX), Err(ParseError::OutOfRange));
+        assert_eq!(parsed, Parsed::new());
+    }
+
+    #[test]
+    fn a_year_and_its_parts_must_be_the_same_year() {
+        let mut agreeing = ymd(2024, 3, 15);
+        agreeing.set_year_div_100(20).expect("hundreds");
+        agreeing.set_year_mod_100(24).expect("last two digits");
+        assert_eq!(agreeing.to_naive_date(), Ok(date(2024, 3, 15)));
+
+        let mut other_hundreds = ymd(2024, 3, 15);
+        other_hundreds.set_year_div_100(19).expect("hundreds");
+        assert_eq!(other_hundreds.to_naive_date(), Err(ParseError::Impossible));
+
+        let mut other_last_two = ymd(2024, 3, 15);
+        other_last_two.set_year_mod_100(23).expect("last two digits");
+        assert_eq!(other_last_two.to_naive_date(), Err(ParseError::Impossible));
+
+        let mut negative = Parsed::new();
+        negative.set_year(-5).expect("a year");
+        negative.set_year_mod_100(5).expect("last two digits");
+        negative.set_ordinal(1).expect("a day of the year");
+        assert_eq!(negative.to_naive_date(), Err(ParseError::Impossible));
+    }
+
+    #[test]
+    fn a_year_of_hundreds_and_two_digits_or_of_two_digits_alone() {
+        let mut parts = Parsed::new();
+        parts.set_year_div_100(19).expect("hundreds");
+        parts.set_year_mod_100(99).expect("last two digits");
+        parts.set_ordinal(1).expect("a day of the year");
+        assert_eq!(parts.to_naive_date(), Ok(date(1999, 1, 1)));
+
+        let mut too_many_hundreds = parts;
+        too_many_hundreds.year_div_100 = Some(i32::MAX);
+        assert_eq!(too_many_hundreds.to_naive_date(), Err(ParseError::OutOfRange));
+
+        let mut before_pivot = Parsed::new();
+        before_pivot.set_year_mod_100(69).expect("last two digits");
+        before_pivot.set_ordinal(1).expect("a day of the year");
+        assert_eq!(before_pivot.to_naive_date(), Ok(date(2069, 1, 1)));
+
+        let mut at_pivot = Parsed::new();
+        at_pivot.set_year_mod_100(70).expect("last two digits");
+        at_pivot.set_ordinal(1).expect("a day of the year");
+        assert_eq!(at_pivot.to_naive_date(), Ok(date(1970, 1, 1)));
+
+        let mut hundreds_alone = Parsed::new();
+        hundreds_alone.set_year_div_100(20).expect("hundreds");
+        hundreds_alone.set_ordinal(1).expect("a day of the year");
+        assert_eq!(hundreds_alone.to_naive_date(), Err(ParseError::NotEnough));
+    }
+
+    #[test]
+    fn a_date_of_a_day_of_the_year() {
+        let mut leap_year = Parsed::new();
+        leap_year.set_year(2024).expect("a year");
+        leap_year.set_ordinal(75).expect("a day of the year");
+        assert_eq!(leap_year.to_naive_date(), Ok(date(2024, 3, 15)));
+
+        let mut other_month = leap_year;
+        other_month.set_month(4).expect("a month");
+        assert_eq!(other_month.to_naive_date(), Err(ParseError::Impossible));
+
+        let mut last_of_common_year = Parsed::new();
+        last_of_common_year.set_year(2023).expect("a year");
+        last_of_common_year.set_ordinal(366).expect("a day of the year");
+        assert_eq!(last_of_common_year.to_naive_date(), Err(ParseError::OutOfRange));
+
+        let mut past_the_dates = Parsed::new();
+        past_the_dates.set_year(LAST_YEAR + 1).expect("a year");
+        past_the_dates.set_ordinal(1).expect("a day of the year");
+        assert_eq!(past_the_dates.to_naive_date(), Err(ParseError::OutOfRange));
+
+        let mut negative = Parsed::new();
+        negative.set_year(-5).expect("a year");
+        negative.set_ordinal(1).expect("a day of the year");
+        assert_eq!(negative.to_naive_date(), Ok(date(-5, 1, 1)));
+    }
+
+    #[test]
+    fn a_date_of_a_week_counted_from_sunday_or_from_monday() {
+        // The first Sunday of 2024 is the 7th of January, and the first Monday its 1st.
+        let mut from_sunday = Parsed::new();
+        from_sunday.set_year(2024).expect("a year");
+        from_sunday.set_week_from_sun(10).expect("a week");
+        from_sunday.set_weekday(Weekday::Fri).expect("a day of the week");
+        assert_eq!(from_sunday.to_naive_date(), Ok(date(2024, 3, 15)));
+
+        let mut from_monday = Parsed::new();
+        from_monday.set_year(2024).expect("a year");
+        from_monday.set_week_from_mon(11).expect("a week");
+        from_monday.set_weekday(Weekday::Fri).expect("a day of the week");
+        assert_eq!(from_monday.to_naive_date(), Ok(date(2024, 3, 15)));
+
+        let mut week_zero = Parsed::new();
+        week_zero.set_year(2024).expect("a year");
+        week_zero.set_week_from_sun(0).expect("a week");
+        week_zero.set_weekday(Weekday::Mon).expect("a day of the week");
+        assert_eq!(week_zero.to_naive_date(), Ok(date(2024, 1, 1)));
+
+        // 2023 starts on a Sunday: its week 0 has no Saturday.
+        let mut before_the_year = Parsed::new();
+        before_the_year.set_year(2023).expect("a year");
+        before_the_year.set_week_from_sun(0).expect("a week");
+        before_the_year.set_weekday(Weekday::Sat).expect("a day of the week");
+        assert_eq!(before_the_year.to_naive_date(), Err(ParseError::Impossible));
+
+        let mut other_day = from_monday;
+        other_day.set_day(16).expect("a day");
+        assert_eq!(other_day.to_naive_date(), Err(ParseError::Impossible));
+
+        let mut past_the_dates = Parsed::new();
+        past_the_dates.set_year(LAST_YEAR + 1).expect("a year");
+        past_the_dates.set_week_from_mon(1).expect("a week");
+        past_the_dates.set_weekday(Weekday::Mon).expect("a day of the week");
+        assert_eq!(past_the_dates.to_naive_date(), Err(ParseError::OutOfRange));
+    }
+
+    #[test]
+    fn a_date_of_an_iso_week() {
+        let mut full_year = Parsed::new();
+        full_year.set_isoyear(2024).expect("an ISO year");
+        full_year.set_isoweek(11).expect("an ISO week");
+        full_year.set_weekday(Weekday::Fri).expect("a day of the week");
+        assert_eq!(full_year.to_naive_date(), Ok(date(2024, 3, 15)));
+
+        let mut two_digits = Parsed::new();
+        two_digits.set_isoyear_mod_100(24).expect("an ISO year of two digits");
+        two_digits.set_isoweek(11).expect("an ISO week");
+        two_digits.set_weekday(Weekday::Fri).expect("a day of the week");
+        assert_eq!(two_digits.to_naive_date(), Ok(date(2024, 3, 15)));
+
+        let mut other_year = full_year.clone();
+        other_year.set_year(2023).expect("a year");
+        assert_eq!(other_year.to_naive_date(), Err(ParseError::Impossible));
+
+        let mut other_year_parts = full_year.clone();
+        other_year_parts.set_year_div_100(20).expect("hundreds");
+        other_year_parts.set_year_mod_100(23).expect("last two digits");
+        assert_eq!(other_year_parts.to_naive_date(), Err(ParseError::Impossible));
+
+        let mut other_month = full_year.clone();
+        other_month.set_month(4).expect("a month");
+        assert_eq!(other_month.to_naive_date(), Err(ParseError::Impossible));
+
+        let mut other_ordinal = full_year;
+        other_ordinal.set_ordinal(76).expect("a day of the year");
+        assert_eq!(other_ordinal.to_naive_date(), Err(ParseError::Impossible));
+
+        // 2021 has 52 ISO weeks.
+        let mut week_53 = Parsed::new();
+        week_53.set_isoyear(2021).expect("an ISO year");
+        week_53.set_isoweek(53).expect("an ISO week");
+        week_53.set_weekday(Weekday::Mon).expect("a day of the week");
+        assert_eq!(week_53.to_naive_date(), Err(ParseError::OutOfRange));
+    }
+
+    #[test]
+    fn every_other_field_must_agree_with_the_date() {
+        let day = date(2024, 3, 15);
+        let mut all = ymd(2024, 3, 15);
+        all.set_isoyear(2024).expect("an ISO year");
+        all.set_isoyear_mod_100(24).expect("an ISO year of two digits");
+        all.set_isoweek(11).expect("an ISO week");
+        all.set_weekday(Weekday::Fri).expect("a day of the week");
+        all.set_ordinal(i64::from(day.ordinal())).expect("a day of the year");
+        all.set_week_from_sun(10).expect("a week from Sunday");
+        all.set_week_from_mon(11).expect("a week from Monday");
+        all.set_quarter(1).expect("a quarter");
+        assert_eq!(all.to_naive_date(), Ok(day));
+
+        let disagreeing: [fn(&mut Parsed); 8] = [
+            |parsed| parsed.isoyear = Some(2023),
+            |parsed| parsed.isoyear_mod_100 = Some(23),
+            |parsed| parsed.isoweek = Some(12),
+            |parsed| parsed.weekday = Some(Weekday::Thu),
+            |parsed| parsed.ordinal = Some(76),
+            |parsed| parsed.week_from_sun = Some(11),
+            |parsed| parsed.week_from_mon = Some(10),
+            |parsed| parsed.quarter = Some(2),
+        ];
+        for change in disagreeing {
+            let mut parsed = all.clone();
+            change(&mut parsed);
+            assert_eq!(parsed.to_naive_date(), Err(ParseError::Impossible), "{parsed:?}");
+        }
+
+        assert_eq!(ymd(2023, 2, 29).to_naive_date(), Err(ParseError::OutOfRange));
+        assert_eq!(Parsed::new().to_naive_date(), Err(ParseError::NotEnough));
+    }
+
+    #[test]
+    fn a_time_needs_its_hour_half_of_the_day_and_minute() {
+        let mut hour_alone = Parsed::new();
+        hour_alone.set_hour(10).expect("an hour");
+        assert_eq!(hour_alone.to_naive_time(), Err(ParseError::NotEnough));
+
+        let mut no_half = Parsed::new();
+        no_half.set_hour12(12).expect("an hour of twelve");
+        no_half.set_minute(30).expect("a minute");
+        assert_eq!(no_half.to_naive_time(), Err(ParseError::NotEnough));
+
+        let mut midnight = no_half.clone();
+        midnight.set_ampm(false).expect("the morning");
+        assert_eq!(
+            midnight.to_naive_time(),
+            NaiveTime::from_hms_opt(0, 30, 0).ok_or(ParseError::Invalid)
+        );
+
+        let mut noon = no_half;
+        noon.set_ampm(true).expect("the afternoon");
+        assert_eq!(
+            noon.to_naive_time(),
+            NaiveTime::from_hms_opt(12, 30, 0).ok_or(ParseError::Invalid)
+        );
+
+        let mut fraction_alone = hour_alone.clone();
+        fraction_alone.set_minute(0).expect("a minute");
+        fraction_alone.set_nanosecond(5).expect("a fraction");
+        assert_eq!(fraction_alone.to_naive_time(), Err(ParseError::NotEnough));
+
+        let mut fraction = fraction_alone;
+        fraction.set_second(7).expect("a second");
+        assert_eq!(
+            fraction.to_naive_time(),
+            NaiveTime::from_hms_nano_opt(10, 0, 7, 5).ok_or(ParseError::Invalid)
+        );
+
+        let mut leap = Parsed::new();
+        leap.set_hour(23).expect("an hour");
+        leap.set_minute(59).expect("a minute");
+        leap.set_second(60).expect("the leap second");
+        assert_eq!(
+            leap.to_naive_time(),
+            NaiveTime::from_hms_nano_opt(23, 59, 59, 1_000_000_000).ok_or(ParseError::Invalid)
+        );
+    }
+
+    #[test]
+    fn a_count_of_seconds_must_be_that_of_the_date_and_time() {
+        let mut matching = ymd_hm(1970, 1, 2, 1, 0);
+        matching.set_timestamp(86_400).expect("a count of seconds");
+        assert_eq!(matching.to_naive_datetime_with_offset(HOUR), Ok(at(date(1970, 1, 2), 1, 0, 0)));
+        assert_eq!(matching.to_naive_datetime_with_offset(0), Err(ParseError::Impossible));
+
+        let mut leap = ymd_hm(1970, 1, 1, 23, 59);
+        leap.set_second(60).expect("the leap second");
+        let mut counted_as_its_second = leap.clone();
+        counted_as_its_second.set_timestamp(86_399).expect("a count of seconds");
+        assert_eq!(
+            counted_as_its_second.to_naive_datetime_with_offset(0),
+            Ok(leap_second_of(date(1970, 1, 1)))
+        );
+        let mut counted_as_the_next = leap.clone();
+        counted_as_the_next.set_timestamp(86_400).expect("a count of seconds");
+        assert_eq!(
+            counted_as_the_next.to_naive_datetime_with_offset(0),
+            Ok(leap_second_of(date(1970, 1, 1)))
+        );
+        let mut counted_too_late = leap;
+        counted_too_late.set_timestamp(86_401).expect("a count of seconds");
+        assert_eq!(counted_too_late.to_naive_datetime_with_offset(0), Err(ParseError::Impossible));
+
+        assert_eq!(Parsed::new().to_naive_datetime_with_offset(0), Err(ParseError::NotEnough));
+        let date_alone = ymd(1970, 1, 1);
+        assert_eq!(date_alone.to_naive_datetime_with_offset(0), Err(ParseError::NotEnough));
+    }
+
+    #[test]
+    fn a_count_of_seconds_fills_what_is_missing() {
+        assert_eq!(
+            count(86_400).to_naive_datetime_with_offset(HOUR),
+            Ok(at(date(1970, 1, 2), 1, 0, 0))
+        );
+
+        let mut agreeing_hour = count(86_400);
+        agreeing_hour.set_hour(0).expect("an hour");
+        assert_eq!(
+            agreeing_hour.to_naive_datetime_with_offset(0),
+            Ok(at(date(1970, 1, 2), 0, 0, 0))
+        );
+
+        let mut other_hour = count(86_400);
+        other_hour.set_hour(5).expect("an hour");
+        assert_eq!(other_hour.to_naive_datetime_with_offset(0), Err(ParseError::Impossible));
+
+        for seconds in [86_399, 86_400] {
+            let mut leap = count(seconds);
+            leap.set_second(60).expect("the leap second");
+            assert_eq!(leap.to_naive_datetime_with_offset(0), Ok(leap_second_of(date(1970, 1, 1))));
+        }
+        let mut leap_far_from_the_count = count(86_398);
+        leap_far_from_the_count.set_second(60).expect("the leap second");
+        assert_eq!(
+            leap_far_from_the_count.to_naive_datetime_with_offset(0),
+            Err(ParseError::Impossible)
+        );
+    }
+
+    #[test]
+    fn a_count_of_seconds_does_not_mend_a_wrong_field() {
+        let mut missing_day = ymd(2023, 2, 29);
+        missing_day.set_timestamp(0).expect("a count of seconds");
+        assert_eq!(missing_day.to_naive_datetime_with_offset(0), Err(ParseError::OutOfRange));
+
+        let mut other_quarter = ymd(2024, 3, 15);
+        other_quarter.set_quarter(2).expect("a quarter");
+        other_quarter.set_timestamp(0).expect("a count of seconds");
+        assert_eq!(other_quarter.to_naive_datetime_with_offset(0), Err(ParseError::Impossible));
+
+        assert_eq!(count(i64::MAX).to_naive_datetime_with_offset(1), Err(ParseError::OutOfRange));
+        assert_eq!(count(i64::MAX).to_naive_datetime_with_offset(0), Err(ParseError::OutOfRange));
+    }
+
+    #[test]
+    fn an_instant_with_the_offset_that_was_read() {
+        assert_eq!(
+            ymd_hm(2024, 3, 15, 10, 0).to_datetime().map(|_| ()),
+            Err(ParseError::NotEnough)
+        );
+
+        let utc = count(86_400).to_datetime().expect("an instant in UTC");
+        assert_eq!((utc.timestamp(), utc.offset().local_minus_utc()), (86_400, 0));
+
+        let mut east_of_utc = ymd_hm(2024, 3, 15, 10, 0);
+        east_of_utc.set_offset(i64::from(HOUR)).expect("an offset");
+        let instant = east_of_utc.to_datetime().expect("an instant");
+        assert_eq!(instant.timestamp(), at(date(2024, 3, 15), 9, 0, 0).and_utc().timestamp());
+        assert_eq!(instant.offset().fix().local_minus_utc(), HOUR);
+
+        let mut a_day_east = ymd_hm(2024, 3, 15, 10, 0);
+        a_day_east.set_offset(86_400).expect("an offset");
+        assert_eq!(a_day_east.to_datetime().map(|_| ()), Err(ParseError::OutOfRange));
+
+        // The last hour there is, an hour west of UTC, is an instant after the last one.
+        let mut past_the_instants = ymd_hm(LAST_YEAR, 12, 31, 23, 0);
+        past_the_instants.set_offset(i64::from(-HOUR)).expect("an offset");
+        assert_eq!(past_the_instants.to_datetime().map(|_| ()), Err(ParseError::Impossible));
+    }
+
+    #[test]
+    fn an_instant_of_a_local_time_of_a_zone() {
+        let zone = SkippingZone;
+        let skipped = ymd_hm(2024, 3, 15, 2, 30);
+        assert_eq!(
+            skipped.to_datetime_with_timezone(&zone).map(|_| ()),
+            Err(ParseError::Impossible)
+        );
+
+        let single = ymd_hm(2024, 3, 15, 5, 0);
+        let instant = single.to_datetime_with_timezone(&zone).expect("one instant");
+        assert_eq!(instant.timestamp(), at(date(2024, 3, 15), 4, 0, 0).and_utc().timestamp());
+
+        let mut single_other_offset = single;
+        single_other_offset.set_offset(0).expect("an offset");
+        assert_eq!(
+            single_other_offset.to_datetime_with_timezone(&zone).map(|_| ()),
+            Err(ParseError::Impossible)
+        );
+
+        let twice = ymd_hm(2024, 3, 15, 3, 30);
+        assert_eq!(twice.to_datetime_with_timezone(&zone).map(|_| ()), Err(ParseError::NotEnough));
+        for (offset, utc_hour) in [(HOUR, 2), (0, 3)] {
+            let mut chosen = twice.clone();
+            chosen.set_offset(i64::from(offset)).expect("an offset");
+            let instant = chosen.to_datetime_with_timezone(&zone).expect("the chosen instant");
+            assert_eq!(
+                instant.timestamp(),
+                at(date(2024, 3, 15), utc_hour, 30, 0).and_utc().timestamp()
+            );
+        }
+        let mut neither = twice;
+        neither.set_offset(i64::from(2 * HOUR)).expect("an offset");
+        assert_eq!(
+            neither.to_datetime_with_timezone(&zone).map(|_| ()),
+            Err(ParseError::Impossible)
+        );
+    }
+
+    #[test]
+    fn a_count_of_seconds_in_a_zone_takes_the_offset_of_that_instant() {
+        let zone = SkippingZone;
+        let instant = count(0).to_datetime_with_timezone(&zone).expect("an instant");
+        assert_eq!(instant.timestamp(), 0);
+        assert_eq!(instant.naive_local(), at(date(1970, 1, 1), 1, 0, 0));
+        assert_eq!(
+            count(i64::MAX).to_datetime_with_timezone(&zone).map(|_| ()),
+            Err(ParseError::OutOfRange)
+        );
     }
 }
