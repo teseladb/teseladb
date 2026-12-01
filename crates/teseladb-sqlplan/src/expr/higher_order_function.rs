@@ -1338,6 +1338,7 @@ fn all_unique(params: &[String]) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use std::hash::DefaultHasher;

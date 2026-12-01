@@ -847,6 +847,7 @@ pub fn cast_subquery_columns(subquery: Subquery, cast_to_types: &[DataType]) -> 
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::common::HashMap;
 

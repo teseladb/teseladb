@@ -290,6 +290,7 @@ impl PartialEq<BTreeMap<String, String>> for Metadata {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

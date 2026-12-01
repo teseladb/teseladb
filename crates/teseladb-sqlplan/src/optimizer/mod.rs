@@ -52,6 +52,7 @@ pub mod utils;
 
 /// What the tests of the rules share. Test code, kept under `tests/`.
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 #[path = "../../tests/support/optimizer/mod.rs"]
 mod test;
 

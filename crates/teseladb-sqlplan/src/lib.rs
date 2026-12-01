@@ -3,6 +3,7 @@
 //!
 //! Its nodes are shared within one thread: a statement is planned by the thread that received it.
 #![deny(unsafe_code)]
+#![cfg_attr(coverage, feature(coverage_attribute))]
 
 // The helpers of the tests live under `tests/` and name the crate by its name, so that the unit tests and the
 // integration tests can both take them.

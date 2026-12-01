@@ -812,6 +812,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod record_batch_tests {
     use super::*;
     use std::rc::Rc;

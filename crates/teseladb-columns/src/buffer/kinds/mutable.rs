@@ -1262,6 +1262,7 @@ impl<T: ArrowNativeType> std::iter::FromIterator<T> for MutableBuffer {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

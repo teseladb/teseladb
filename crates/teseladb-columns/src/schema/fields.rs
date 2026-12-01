@@ -648,6 +648,7 @@ impl FromIterator<(i8, FieldRef)> for UnionFields {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::schema::UnionMode;

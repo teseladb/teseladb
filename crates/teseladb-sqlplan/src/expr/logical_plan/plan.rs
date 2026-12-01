@@ -4985,6 +4985,7 @@ fn get_unnested_columns(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::common::Constraints;

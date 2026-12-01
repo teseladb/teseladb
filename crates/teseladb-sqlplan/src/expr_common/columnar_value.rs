@@ -415,6 +415,7 @@ impl fmt::Display for ColumnarValue {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use teseladb_columns::{

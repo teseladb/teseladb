@@ -1574,6 +1574,7 @@ fn expr_columns(exprs: &[Expr]) -> HashSet<Column> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::cmp::Ordering;
     use std::fmt::{Debug, Formatter};

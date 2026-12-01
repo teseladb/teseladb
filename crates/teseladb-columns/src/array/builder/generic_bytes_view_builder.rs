@@ -692,6 +692,7 @@ pub fn make_view(data: &[u8], block_id: u32, offset: u32) -> u128 {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use core::str;
 

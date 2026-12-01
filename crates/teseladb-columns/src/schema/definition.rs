@@ -612,6 +612,7 @@ impl AsRef<Schema> for Schema {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::hash_table::HashMap;
     use crate::schema::datatype::DataType;

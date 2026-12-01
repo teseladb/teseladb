@@ -1625,6 +1625,7 @@ pub enum DistinctHandling {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use crate::common::error::_not_impl_err as not_impl_err;
     use crate::common::{Result, ScalarValue};

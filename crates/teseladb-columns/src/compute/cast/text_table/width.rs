@@ -39,6 +39,7 @@ pub(super) fn text_width(text: &str) -> usize {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::super::width_tables::{NONE, TWO};
     use super::text_width;

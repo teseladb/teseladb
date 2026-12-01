@@ -122,6 +122,7 @@ impl Hash for dyn LogicalType {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::common::types::{

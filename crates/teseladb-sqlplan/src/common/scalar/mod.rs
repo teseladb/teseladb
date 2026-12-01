@@ -5621,6 +5621,7 @@ impl ScalarType<i32> for Date32Type {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
 
     use super::*;

@@ -186,6 +186,7 @@ pub type MapArrayIter<'a> = ArrayIter<&'a MapArray>;
 /// an iterator that returns Some(T) or None, that can be used on any ListArray
 pub type GenericListViewArrayIter<'a, O> = ArrayIter<&'a GenericListViewArray<O>>;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::array::iterator::ArrayIter;
     use crate::array::kinds::{ArrayRef, BinaryArray, BooleanArray, Int32Array, StringArray};

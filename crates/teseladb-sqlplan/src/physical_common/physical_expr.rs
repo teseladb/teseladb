@@ -679,6 +679,7 @@ pub fn is_volatile(expr: &Rc<dyn PhysicalExpr>) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use crate::expr_common::columnar_value::ColumnarValue;
     use crate::physical_common::physical_expr::PhysicalExpr;
