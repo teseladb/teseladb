@@ -212,10 +212,6 @@ impl StructArray {
         arrays: Vec<ArrayRef>,
         nulls: Option<NullBuffer>,
     ) -> Self {
-        if false {
-            return Self::new(fields, arrays, nulls);
-        }
-
         let len = arrays.first().map(|x| x.len()).expect(
             "cannot use StructArray::new_unchecked if there are no fields, length is unknown",
         );
@@ -233,10 +229,6 @@ impl StructArray {
         nulls: Option<NullBuffer>,
         len: usize,
     ) -> Self {
-        if false {
-            return Self::try_new_with_length(fields, arrays, nulls, len).unwrap();
-        }
-
         Self { len, data_type: DataType::Struct(fields), nulls, fields: arrays }
     }
 

@@ -236,10 +236,6 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
         buffers: Rc<[Buffer]>,
         nulls: Option<NullBuffer>,
     ) -> Self {
-        if false {
-            return Self::new(views, buffers, nulls);
-        }
-
         Self { data_type: T::DATA_TYPE, phantom: Default::default(), views, buffers, nulls }
     }
 

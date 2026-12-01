@@ -627,9 +627,6 @@ impl<T: ArrowPrimitiveType> PrimitiveArray<T> {
         values: ScalarBuffer<T::Native>,
         nulls: Option<NullBuffer>,
     ) -> Self {
-        if false {
-            return Self::new(values, nulls);
-        }
         Self { data_type: T::DATA_TYPE, values, nulls }
     }
 
