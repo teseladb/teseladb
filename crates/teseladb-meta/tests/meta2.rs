@@ -345,7 +345,16 @@ fn version_13_snapshots_still_restore_without_meta1() {
     back.restore(&old).unwrap();
     // Nor the catalog changes of change streams, nor the mark of the last entry (version 17).
     assert_eq!(back.ddl.applied_mark, None);
+    // Nor the history of the users and roles (025 lane R47): with no mark in the snapshot, the
+    // log holds nothing and its floor is set by the first entry this copy applies, so no
+    // history before that entry is claimed.
+    let unknown = teseladb_meta::security_log::SecurityLog::starting_at(None);
+    assert_eq!(*back.security_log, unknown);
+    let mut next = back.clone();
+    run(&mut next, Group0Command::AddNode { node: addrs("n4", 2), cert_fingerprint: [4; 32] });
+    assert_eq!(next.security_log.floor, ctx(next.applied_index()).ts);
     back.ddl = sm.ddl.clone();
+    back.security_log = sm.security_log.clone();
     // Nor the marks of the ranges' moves (version 20).
     let mut never = sm.clone();
     never.ranges.values_mut().for_each(|r| r.moved_ms = 0);
