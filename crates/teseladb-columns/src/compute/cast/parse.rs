@@ -1722,6 +1722,64 @@ mod tests {
         assert_eq!(Date64Type::parse_formatted("not a date", "%Y-%m-%d %H:%M:%S %z"), None);
     }
 
+    #[test]
+    fn a_timestamp_with_a_stray_separator_in_its_date_or_time_is_refused() {
+        for (text, reason) in [
+            ("1997-01/31T09:26:56Z", "error parsing date"),
+            ("1997-01-31T09:26/56Z", "error parsing time"),
+        ] {
+            let error = string_to_datetime(&Utc, text).unwrap_err().to_string();
+            assert!(error.contains(reason), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_time_needs_four_characters_without_its_meridiem_and_two_minute_digits() {
+        assert_eq!(string_to_time("1:2 AM"), None);
+        assert_eq!(string_to_time("12:3"), None);
+        assert_eq!(string_to_time("1:23 PM"), NaiveTime::from_hms_opt(13, 23, 0));
+    }
+
+    #[test]
+    fn a_number_ignores_the_format_it_is_given() {
+        assert_eq!(Int32Type::parse_formatted("12", "%Y"), Some(12));
+        assert_eq!(Int32Type::parse_formatted("twelve", "%Y"), None);
+    }
+
+    #[test]
+    fn an_interval_amount_refuses_bad_parts_and_too_many_decimals() {
+        for (text, reason) in [
+            ("a.5", "Failed to parse a.5 as interval amount"),
+            ("1.5x", "Failed to parse 1.5x as interval amount"),
+            ("1.1234567890123456", "exceeds the precision available for interval amount"),
+        ] {
+            let error = IntervalAmount::from_str(text).unwrap_err().to_string();
+            assert!(error.contains(reason), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_interval_refuses_shapes_and_amounts_its_units_cannot_hold() {
+        let error = Interval::new(1, 0, 5).to_year_months().unwrap_err().to_string();
+        assert!(error.contains("as year-months"), "{error}");
+        let error = Interval::new(0, 0, 3_000_000_000_000_000).to_day_time().unwrap_err();
+        assert!(error.to_string().contains("as milliseconds in a signed 32-bit integer"));
+
+        for (integer, unit, reason) in [
+            (2_000_000, IntervalUnit::Century, "2000000 centuries as months"),
+            (20_000_000, IntervalUnit::Decade, "20000000 decades as months"),
+            (200_000_000, IntervalUnit::Year, "200000000 years as months"),
+            (3_000_000_000, IntervalUnit::Month, "3000000000 months in a signed 32-bit integer"),
+            (400_000_000, IntervalUnit::Week, "400000000 weeks as days"),
+        ] {
+            let error = Interval::default()
+                .add(IntervalAmount::new(integer, 0), unit)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
     /// Parses `s` without a precision check, for probing the native range
     fn parse_native<T: DecimalType>(s: &str, scale: i8) -> Result<T::Native, DecimalParseError> {
         parse_decimal_native::<T>(s, scale).map(|(value, _)| value)

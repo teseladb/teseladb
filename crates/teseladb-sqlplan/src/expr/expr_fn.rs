@@ -627,11 +627,8 @@ pub fn lambda(params: impl IntoIterator<Item = impl Into<String>>, body: Expr) -
 
 /// Create an unresolved lambda variable expression
 ///
-/// The expression tree or [`LogicalPlan`] which
-/// owns this variable must be resolved before usage with either
-/// [`Expr::resolve_lambda_variables`] or [`LogicalPlan::resolve_lambda_variables`].
-///
-/// [LogicalPlan::resolve_lambda_variables]: crate::expr::LogicalPlan::resolve_lambda_variables
+/// The expression tree which owns this variable must be resolved before usage
+/// with [`Expr::resolve_lambda_variables`].
 pub fn lambda_var(name: impl Into<String>) -> Expr {
     Expr::LambdaVariable(LambdaVariable::new(name.into(), None))
 }

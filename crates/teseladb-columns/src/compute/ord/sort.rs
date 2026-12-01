@@ -1275,6 +1275,66 @@ mod tests {
         );
     }
 
+    #[test]
+    fn short_strings_with_one_padded_prefix_sort_by_length() {
+        let array = StringArray::from(vec!["ab\0", "ab"]);
+        assert_eq!(sort_to_indices(&array, None, None).unwrap(), UInt32Array::from(vec![1, 0]));
+    }
+
+    #[test]
+    fn inline_views_sort_descending_and_long_views_by_their_whole_bytes() {
+        let descending = SortOptions { descending: true, nulls_first: false };
+        let inline = StringViewArray::from(vec!["a", "c", "b"]);
+        assert_eq!(
+            sort_to_indices(&inline, Some(descending), None).unwrap(),
+            UInt32Array::from(vec![1, 2, 0])
+        );
+        let long =
+            StringViewArray::from(vec!["prefix of a long text b", "prefix of a long text a"]);
+        assert_eq!(sort_to_indices(&long, None, None).unwrap(), UInt32Array::from(vec![1, 0]));
+    }
+
+    /// `columns` sort columns: the first holds `first`, the others zeros.
+    fn sort_columns(first: &[i32], columns: usize) -> Vec<SortColumn> {
+        let zeros: ArrayRef = Rc::new(Int32Array::from(vec![0; first.len()]));
+        let mut sort_columns = vec![SortColumn {
+            values: Rc::new(Int32Array::from(first.to_vec())) as ArrayRef,
+            options: None,
+        }];
+        sort_columns
+            .extend((1..columns).map(|_| SortColumn { values: Rc::clone(&zeros), options: None }));
+        sort_columns
+    }
+
+    #[test]
+    fn a_small_limit_keeps_the_least_rows_through_a_bounded_heap() {
+        // A root that lands between its children stays where it is.
+        let mut first = vec![1, 2, 10, 5];
+        first.extend(std::iter::repeat_n(100, 26));
+        for columns in [2, 6] {
+            let indices = lexsort_to_indices(&sort_columns(&first, columns), Some(3)).unwrap();
+            assert_eq!(indices, UInt32Array::from(vec![0, 1, 3]), "{columns} columns");
+        }
+    }
+
+    #[test]
+    fn a_lexical_sort_refuses_no_columns_and_gives_nothing_up_to_nothing() {
+        let error = lexsort_to_indices(&[], None).unwrap_err();
+        assert!(error.to_string().contains("Sort requires at least one column"), "{error}");
+        let indices = lexsort_to_indices(&sort_columns(&[2, 1], 2), Some(0)).unwrap();
+        assert_eq!(indices.len(), 0);
+    }
+
+    #[test]
+    fn a_fixed_comparator_needs_as_many_columns_as_it_compares() {
+        let error = FixedLexicographicalComparator::<3>::try_new(&sort_columns(&[2, 1], 2)).err();
+        assert!(
+            error.is_some_and(|error| error
+                .to_string()
+                .contains("Could not create fixed size array"))
+        );
+    }
+
     fn create_decimal_array<T: DecimalType>(
         data: Vec<Option<usize>>,
         precision: u8,

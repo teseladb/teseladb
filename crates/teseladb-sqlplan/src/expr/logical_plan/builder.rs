@@ -3245,4 +3245,85 @@ mod tests {
          received data of type Boolean for field of type Date32"
         );
     }
+
+    fn int64_schema() -> DFSchemaRef {
+        Rc::new(
+            DFSchema::from_unqualified_fields(
+                vec![Field::new("a", DataType::Int64, true)].into(),
+                <HashMap<_, _>>::default(),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn values_refuse_no_rows_no_columns_and_rows_of_another_width() {
+        let error = LogicalPlanBuilder::values(vec![]).unwrap_err();
+        assert!(error.to_string().contains("Values list cannot be empty"), "{error}");
+        let error = LogicalPlanBuilder::values(vec![vec![]]).unwrap_err();
+        assert!(error.to_string().contains("Values list cannot be zero length"), "{error}");
+
+        let schema = int64_schema();
+        let error = LogicalPlanBuilder::values_with_schema(vec![], &schema).unwrap_err();
+        assert!(error.to_string().contains("Values list cannot be empty"), "{error}");
+        let no_columns = Rc::new(DFSchema::empty());
+        let error =
+            LogicalPlanBuilder::values_with_schema(vec![vec![lit(1i64)]], &no_columns).unwrap_err();
+        assert!(error.to_string().contains("Values list cannot be zero length"), "{error}");
+        let error =
+            LogicalPlanBuilder::values_with_schema(vec![vec![lit(1i64), lit(2i64)]], &schema)
+                .unwrap_err();
+        assert!(error.to_string().contains("got 2 values in row 0 but expected 1"), "{error}");
+    }
+
+    #[test]
+    fn values_of_the_schema_type_or_castable_to_it_take_the_schema_type() -> Result<()> {
+        let plan = LogicalPlanBuilder::values_with_schema(
+            vec![vec![lit(1i64)], vec![lit(2i32)]],
+            &int64_schema(),
+        )?
+        .build()?;
+        assert_eq!(plan.schema().field(0).data_type(), &DataType::Int64);
+        assert!(plan.schema().field(0).is_nullable());
+        Ok(())
+    }
+
+    /// A source that is a view: it hands its plan to the builder to inline.
+    struct ViewSource {
+        plan: LogicalPlan,
+    }
+
+    impl TableSource for ViewSource {
+        fn schema(&self) -> SchemaRef {
+            Rc::new(self.plan.schema().as_arrow().clone())
+        }
+
+        fn get_logical_plan(&self) -> Option<Cow<'_, LogicalPlan>> {
+            Some(Cow::Borrowed(&self.plan))
+        }
+    }
+
+    #[test]
+    fn a_scan_of_a_view_inlines_its_plan_under_the_scan_name() -> Result<()> {
+        let base = Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]);
+        let view: Rc<dyn TableSource> =
+            Rc::new(ViewSource { plan: table_scan(Some("base"), &base, None)?.build()? });
+
+        let whole = LogicalPlanBuilder::scan("v", Rc::clone(&view), None)?.build()?;
+        assert_snapshot!(whole, @r"
+        SubqueryAlias: v
+          TableScan: base
+        ");
+
+        let projected = LogicalPlanBuilder::scan("v", view, Some(vec![1]))?.build()?;
+        assert_snapshot!(projected, @r"
+        SubqueryAlias: v
+          Projection: base.b
+            TableScan: base
+        ");
+        Ok(())
+    }
 }

@@ -32,8 +32,7 @@ use crate::expr::type_coercion::other::coerce_union_type;
 use crate::expr::utils::{
     check_aggregate_and_window_nesting, check_no_window_functions, enumerate_grouping_sets,
     expr_to_columns, exprlist_to_fields, find_out_reference_exprs, get_unnested_list_field,
-    grouping_set_expr_count, grouping_set_to_exprlist, merge_schema, passthrough_field_index,
-    split_conjunction,
+    grouping_set_expr_count, grouping_set_to_exprlist, passthrough_field_index, split_conjunction,
 };
 use crate::expr::{
     BinaryExpr, Execute, Expr, ExprSchemable, GroupingSet, LogicalPlanBuilder, Operator, Prepare,
@@ -2113,20 +2112,17 @@ impl LogicalPlan {
                     }
                     LogicalPlan::Limit(limit) => {
                         // Attempt to display `skip` and `fetch` as literals if possible, otherwise as expressions.
-                        let skip_str = match limit.get_skip_type() {
-                            Ok(SkipType::Literal(n)) => n.to_string(),
-                            _ => limit
-                                .skip
-                                .as_ref()
-                                .map_or_else(|| "None".to_string(), |x| x.to_string()),
+                        // A missing skip or fetch is a literal, so the other
+                        // arms only see an expression.
+                        let skip_str = match (limit.get_skip_type(), &limit.skip) {
+                            (Ok(SkipType::Literal(n)), _) => n.to_string(),
+                            (_, Some(skip)) => skip.to_string(),
+                            (_, None) => "None".to_string(),
                         };
-                        let fetch_str = match limit.get_fetch_type() {
-                            Ok(FetchType::Literal(Some(n))) => n.to_string(),
-                            Ok(FetchType::Literal(None)) => "None".to_string(),
-                            _ => limit
-                                .fetch
-                                .as_ref()
-                                .map_or_else(|| "None".to_string(), |x| x.to_string()),
+                        let fetch_str = match (limit.get_fetch_type(), &limit.fetch) {
+                            (Ok(FetchType::Literal(Some(n))), _) => n.to_string(),
+                            (Ok(FetchType::Literal(None)), _) | (_, None) => "None".to_string(),
+                            (_, Some(fetch)) => fetch.to_string(),
                         };
                         write!(f, "Limit: skip={skip_str}, fetch={fetch_str}")
                     }
@@ -2208,17 +2204,6 @@ impl LogicalPlan {
             }
         }
         Wrapper(self)
-    }
-
-    /// Return a `LogicalPLan` with all [`LambdaVariable`]'s resolved
-    ///
-    /// [`LambdaVariable`]: crate::expr::expr::LambdaVariable
-    pub fn resolve_lambda_variables(self) -> Result<Transformed<LogicalPlan>> {
-        self.transform_with_subqueries(|plan| {
-            let schema = merge_schema(&plan.inputs());
-
-            plan.map_expressions(|expr| expr.resolve_lambda_variables(&schema))
-        })
     }
 }
 
@@ -2926,25 +2911,6 @@ impl Hash for TableScan {
         self.projected_schema.hash(state);
         self.filters.hash(state);
         self.fetch.hash(state);
-    }
-}
-
-impl TableScan {
-    /// Initialize TableScan with appropriate schema from the given
-    /// arguments.
-    #[deprecated(since = "54.0.0", note = "use `TableScanBuilder` instead")]
-    pub fn try_new(
-        table_name: impl Into<TableReference>,
-        table_source: Rc<dyn TableSource>,
-        projection: Option<Vec<usize>>,
-        filters: Vec<Expr>,
-        fetch: Option<usize>,
-    ) -> Result<Self> {
-        TableScanBuilder::new(table_name, table_source)
-            .with_projection(projection)
-            .with_filters(filters)
-            .with_fetch(fetch)
-            .build()
     }
 }
 
@@ -6925,6 +6891,214 @@ mod tests {
         assert!(!subquery("a").can_normalize());
         assert!(subquery("a").normalize_eq(&subquery("a")));
         assert!(!subquery("a").normalize_eq(&subquery("b")));
+        Ok(())
+    }
+
+    fn id_scan(name: &str) -> Result<LogicalPlan> {
+        let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+        table_scan(Some(name), &schema, None)?.build()
+    }
+
+    struct PlainSource(SchemaRef);
+
+    impl TableSource for PlainSource {
+        fn schema(&self) -> SchemaRef {
+            Rc::clone(&self.0)
+        }
+    }
+
+    struct RefusingSource(SchemaRef);
+
+    impl TableSource for RefusingSource {
+        fn schema(&self) -> SchemaRef {
+            Rc::clone(&self.0)
+        }
+
+        fn supports_filters_pushdown(
+            &self,
+            _filters: &[&Expr],
+        ) -> Result<Vec<TableProviderFilterPushDown>> {
+            plan_err!("this source says nothing about filters")
+        }
+    }
+
+    #[test]
+    fn a_source_with_only_a_schema_is_a_base_table_that_takes_no_filter() -> Result<()> {
+        let schema = Rc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let plain: Rc<dyn TableSource> = Rc::new(PlainSource(Rc::clone(&schema)));
+        assert!(plain.constraints().is_none());
+        assert_eq!(plain.table_type(), crate::expr::TableType::Base);
+        assert_eq!(crate::expr::TableType::Base.to_string(), "Base");
+        assert_eq!(crate::expr::TableType::View.to_string(), "View");
+        assert_eq!(crate::expr::TableType::Temporary.to_string(), "Temporary");
+        assert!(!plain.supports_skip_pushdown());
+        assert!(plain.get_logical_plan().is_none());
+        assert!(plain.is::<PlainSource>());
+        assert!(plain.downcast_ref::<RefusingSource>().is_none());
+
+        let filter = col("id").gt(lit(1i32));
+        let scan = TableScanBuilder::new("t", plain).with_filters(vec![filter.clone()]).build()?;
+        assert_eq!(
+            LogicalPlan::TableScan(scan).display().to_string(),
+            "TableScan: t, unsupported_filters=[id > Int32(1)]"
+        );
+
+        let refusing: Rc<dyn TableSource> = Rc::new(RefusingSource(schema));
+        let scan = TableScanBuilder::new("t", refusing).with_filters(vec![filter]).build()?;
+        assert_eq!(LogicalPlan::TableScan(scan).display().to_string(), "TableScan: t");
+        Ok(())
+    }
+
+    #[test]
+    fn a_limit_by_expressions_shows_the_expressions() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(id_scan("t1")?)
+            .limit_by_expr(Some(placeholder("$1")), Some(placeholder("$2")))?
+            .build()?;
+        assert_eq!(plan.display().to_string(), "Limit: skip=$1, fetch=$2");
+        Ok(())
+    }
+
+    #[test]
+    fn a_range_repartition_takes_one_expression_per_ordering_key() -> Result<()> {
+        let scan = id_scan("t1")?;
+        let range = RangePartitioning::try_new(vec![col("t1.id").sort(true, false)], vec![])?;
+        let plan = LogicalPlan::Repartition(Repartition {
+            partitioning_scheme: Partitioning::Range(range),
+            input: Rc::new(scan.clone()),
+        });
+        let error =
+            plan.with_new_exprs(vec![col("t1.id"), col("t1.id")], vec![scan.clone()]).unwrap_err();
+        assert!(
+            error.to_string().contains("Incorrect number of expressions for Range partitioning"),
+            "{error}"
+        );
+        assert_eq!(plan.with_new_exprs(vec![col("t1.id")], vec![scan])?, plan);
+        Ok(())
+    }
+
+    #[test]
+    fn a_union_holds_at_most_the_rows_of_its_inputs() -> Result<()> {
+        let two_rows = LogicalPlanBuilder::values(vec![vec![lit(1i32)], vec![lit(2i32)]])?;
+        let one_row = LogicalPlanBuilder::values(vec![vec![lit(3i32)]])?.build()?;
+        assert_eq!(two_rows.clone().union(one_row)?.build()?.max_rows(), Some(3));
+        assert_eq!(two_rows.union(id_scan("t1")?)?.build()?.max_rows(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn an_inner_join_with_only_a_filter_may_give_no_rows() -> Result<()> {
+        let side = |alias: &str| -> Result<Rc<LogicalPlan>> {
+            Ok(Rc::new(
+                LogicalPlanBuilder::values(vec![vec![lit(1i32)], vec![lit(2i32)]])?
+                    .alias(alias)?
+                    .build()?,
+            ))
+        };
+        let join = |filter: Option<Expr>| -> Result<LogicalPlan> {
+            Ok(LogicalPlan::Join(Join::try_new(
+                side("l")?,
+                side("r")?,
+                vec![],
+                filter,
+                JoinType::Inner,
+                JoinConstraint::On,
+                NullEquality::NullEqualsNothing,
+                false,
+            )?))
+        };
+        assert_eq!(join(None)?.min_rows(), 4);
+        assert_eq!(join(Some(lit(true)))?.min_rows(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn the_first_output_of_a_plan_follows_its_shape() -> Result<()> {
+        let aggregate = LogicalPlanBuilder::from(id_scan("t1")?)
+            .aggregate(Vec::<Expr>::new(), vec![count(col("id"))])?
+            .build()?;
+        assert_eq!(
+            aggregate.head_output_expr()?.map(|expr| expr.schema_name().to_string()),
+            Some("count(t1.id)".to_string())
+        );
+
+        let join = LogicalPlanBuilder::from(id_scan("t1")?).cross_join(id_scan("t2")?)?.build()?;
+        assert_eq!(join.head_output_expr()?, Some(col("t1.id")));
+        let join = LogicalPlanBuilder::empty(false).cross_join(id_scan("t2")?)?.build()?;
+        assert_eq!(join.head_output_expr()?, Some(col("t2.id")));
+
+        let alias = LogicalPlanBuilder::from(id_scan("t1")?).alias("s")?.build()?;
+        assert_eq!(alias.head_output_expr()?, Some(col("s.id")));
+        Ok(())
+    }
+
+    #[test]
+    fn outer_references_are_listed_once() -> Result<()> {
+        let outer = || crate::expr::out_ref_col(DataType::Int32, "outer.x");
+        let plan = LogicalPlanBuilder::from(id_scan("t1")?)
+            .filter(col("t1.id").eq(outer()).and(col("t1.id").gt(outer())))?
+            .build()?;
+        assert_eq!(plan.all_out_ref_exprs(), vec![outer()]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_filter_is_scalar_only_on_a_unique_non_null_key_compared_with_a_value() {
+        let scan_with = |nullable: bool| {
+            let schema = Rc::new(Schema::new(vec![Field::new("id", DataType::Int32, nullable)]));
+            let projected_schema =
+                DFSchema::try_from_qualified_schema(TableReference::bare("tab"), &schema)
+                    .unwrap()
+                    .with_functional_dependencies(FunctionalDependencies::new_from_constraints(
+                        Some(&Constraints::new_unverified(vec![Constraint::Unique(vec![0])])),
+                        1,
+                    ))
+                    .unwrap();
+            Rc::new(LogicalPlan::TableScan(TableScan {
+                table_name: TableReference::bare("tab"),
+                source: Rc::new(LogicalTableSource::new(schema)),
+                projection: None,
+                projected_schema: Rc::new(projected_schema),
+                filters: vec![],
+                fetch: None,
+                skip: None,
+                statistics_requests: Box::default(),
+            }))
+        };
+        let id = || Expr::Column(Column::new(Some(TableReference::bare("tab")), "id"));
+        assert!(Filter::try_new(id().eq(lit(1i32)), scan_with(false)).unwrap().is_scalar());
+        assert!(!Filter::try_new(id().eq(lit(1i32)), scan_with(true)).unwrap().is_scalar());
+        assert!(!Filter::try_new(id().eq(id()), scan_with(false)).unwrap().is_scalar());
+    }
+
+    #[test]
+    fn empty_relations_order_by_their_row_and_not_at_all_with_other_schemas() -> Result<()> {
+        let none = Rc::new(DFSchema::empty());
+        let one_column = Rc::clone(id_scan("t1")?.schema());
+        let empty = |produce_one_row, schema: &DFSchemaRef| EmptyRelation {
+            produce_one_row,
+            schema: Rc::clone(schema),
+        };
+        assert_eq!(empty(false, &none).partial_cmp(&empty(true, &none)), Some(Ordering::Less));
+        assert_eq!(empty(false, &none).partial_cmp(&empty(false, &none)), Some(Ordering::Equal));
+        assert_eq!(empty(false, &none).partial_cmp(&empty(false, &one_column)), None);
+        Ok(())
+    }
+
+    #[test]
+    fn recursive_queries_order_by_name_then_terms_then_distinctness() -> Result<()> {
+        let term = Rc::new(id_scan("t1")?);
+        let query = |name: &str, is_distinct| {
+            RecursiveQuery::try_new(
+                name.to_string(),
+                Rc::clone(&term),
+                Rc::clone(&term),
+                is_distinct,
+            )
+            .unwrap()
+        };
+        assert_eq!(query("a", false).partial_cmp(&query("a", false)), Some(Ordering::Equal));
+        assert_eq!(query("a", false).partial_cmp(&query("b", false)), Some(Ordering::Less));
+        assert_eq!(query("a", false).partial_cmp(&query("a", true)), Some(Ordering::Less));
         Ok(())
     }
 
