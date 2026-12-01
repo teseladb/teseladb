@@ -325,12 +325,7 @@ impl Run {
         for node in nodes() {
             Client::connect(addr(node), READY)?.ok(DB, compact("cols"))?;
         }
-        let down = || {
-            Document::new()
-                .with("setFeatureCompatibilityVersion", "8.3")
-                .with("confirm", true)
-                .with("maxTimeMS", 20_000)
-        };
+        let down = way_down_command;
         let mut admin = Client::connect(addr(Node(1)), READY)?;
         match admin.run("admin", down())? {
             Reply::Failed(CONFLICTING, _) => {}
@@ -365,6 +360,13 @@ enum Expect {
     NoSql,
     /// The statement's rows.
     Sql,
+}
+
+/// The way down to 8.3. Without a `maxTimeMS`: the command waits until the node's own deadline
+/// and answers `ConflictingOperationInProgress` while pieces are left, whereas a wait cut by the
+/// client's `maxTimeMS` answers `MaxTimeMSExpired` (50), as every command does.
+fn way_down_command() -> Document {
+    Document::new().with("setFeatureCompatibilityVersion", "8.3").with("confirm", true)
 }
 
 /// `compact` of `coll` on a node, forced: a node that leads ranges refuses it otherwise (code 20),
@@ -439,6 +441,14 @@ mod tests {
         assert_eq!(refusal_of("0.2.2"), COMMAND_NOT_FOUND);
         assert_eq!(refusal_of("0.3.0"), COMMAND_NOT_SUPPORTED);
         assert_eq!(refusal_of("0.3.0+pieces"), COMMAND_NOT_SUPPORTED);
+    }
+
+    #[test]
+    fn the_way_down_runs_to_the_nodes_deadline_without_a_time_limit_of_its_own() {
+        let d = way_down_command();
+        assert_eq!(d.get("setFeatureCompatibilityVersion"), Some(&Value::from("8.3")));
+        assert_eq!(d.get("confirm"), Some(&Value::Boolean(true)));
+        assert_eq!(d.get("maxTimeMS"), None);
     }
 
     #[test]
