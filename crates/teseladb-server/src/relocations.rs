@@ -58,6 +58,34 @@ const FILE_BASE: u32 = 0x7fff_0000;
 const FILE_SPAN: u32 = 0x0000_ffff;
 /// The newest mark: an export carries every version.
 const NEWEST: Hlc = Hlc { physical: u64::MAX, logical: u32::MAX };
+
+/// The steps of core changes that began on this node's cores (a range leaves a core, or arrives on one), and those
+/// that ended (handed over, imported), since the node started.
+static MOVES_BEGUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MOVES_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts the step `msg` of a core change ([`range_moves`]).
+fn count_move(msg: &str) {
+    let counter = match msg {
+        "a range leaves this core: exporting it"
+        | "a range leaves this core: exporting it while it runs"
+        | "a range arrives on this core: writing its files" => &MOVES_BEGUN,
+        "a range leaves this core: handed over" | "a range arrived on this core: imported" => {
+            &MOVES_ENDED
+        }
+        _ => return,
+    };
+    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The steps of core changes of the ranges of this node that began and that ended since it started (each change has
+/// two of each: its leaving core's and its arriving core's): a test waits until they are equal and stay so, that is,
+/// until no range moves between the node's cores.
+pub fn range_moves() -> (u64, u64) {
+    let load =
+        |counter: &std::sync::atomic::AtomicU64| counter.load(std::sync::atomic::Ordering::Relaxed);
+    (load(&MOVES_BEGUN), load(&MOVES_ENDED))
+}
 /// Disk operations of this module in the disk thread's queue at most (007 FR-011): what a core
 /// asks of its disk meanwhile, an append to its log or a block for a read, waits behind four
 /// of them and not behind every file of a hand-over.
@@ -315,6 +343,7 @@ impl Relocations {
     /// between its export and its start on the target core, and the log says how long each step
     /// took.
     fn told(&self, msg: &str, g: GroupId, other: u16) {
+        count_move(msg);
         crate::log::defer_at(
             crate::log::Level::Info,
             crate::log::Pending {
