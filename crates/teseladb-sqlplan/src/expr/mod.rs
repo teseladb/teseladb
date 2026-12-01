@@ -125,11 +125,6 @@ pub use udaf::{
     UdafWindowFunctionDisplayNameBuilder, UdafWindowFunctionSchemaNameBuilder,
     udaf_default_return_field,
 };
-#[expect(deprecated)]
-pub use udaf::{
-    udaf_default_display_name, udaf_default_human_display, udaf_default_schema_name,
-    udaf_default_window_function_display_name, udaf_default_window_function_schema_name,
-};
 pub use udf::{ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, StructFieldMapping};
 pub use udwf::{LimitEffect, ReversedUDWF, WindowUDF, WindowUDFImpl};
 pub use window_frame::{WindowFrame, WindowFrameBound, WindowFrameUnits};
