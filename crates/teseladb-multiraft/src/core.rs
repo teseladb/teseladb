@@ -2299,7 +2299,8 @@ impl<S: StateMachine> MultiRaftCore<S> {
         for id in timed {
             self.save_pending_snapshot(id);
             let grp = self.groups.get_mut(&id).expect("group");
-            let applied = grp.sm.applied_index();
+            // The index `take_snapshot_now` takes the new one at.
+            let applied = grp.sm.applied_index().min(grp.raw.applied());
             let waits_below = grp.pending_snap.as_ref().is_some_and(|(m, _)| m.index < applied);
             if !behind && waits_below && !grp.loading && grp.own.is_none() {
                 grp.pending_snap = None;
@@ -2407,7 +2408,12 @@ impl<S: StateMachine> MultiRaftCore<S> {
         if grp.stopped || grp.loading || grp.installing {
             return;
         }
-        let upto = grp.sm.applied_index().min(grp.export_hold.unwrap_or(u64::MAX));
+        // Up to the entry Raft applied, never past it, as for a snapshot taken now: a state
+        // machine that reports more as applied (reopened over storage that holds them) would
+        // have the data of entries Raft has still to hand out shed, those written to the log
+        // while the ones before them were applied, and the group would stop.
+        let applied = grp.sm.applied_index().min(grp.raw.applied());
+        let upto = applied.min(grp.export_hold.unwrap_or(u64::MAX));
         self.store.shed(g, upto);
     }
 
