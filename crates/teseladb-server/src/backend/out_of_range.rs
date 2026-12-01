@@ -1,13 +1,13 @@
 //! The bound on a request that one range keeps refusing as outside it (`OutOfRange`): a routing table behind a split
 //! or a move is brought up to date by Group 0 within a few ticks, so a range that refuses the key again and again
 //! while the table names it at the same generation refuses what was asked of it (such as the count of a collection
-//! number it holds no documents of). The request then fails with the range, its generation, the key and the
-//! collection number the key names, instead of waiting out the command's time.
+//! number it holds no documents of). The request then fails, retryable, with the range, its generation, the key and
+//! the collection number the key names, instead of waiting out the command's time.
 
 use std::time::Instant;
 
 use teseladb_types::GroupId;
-use teseladb_wire::error::{CommandError, INTERNAL_ERROR};
+use teseladb_wire::error::{CommandError, STALE_CONFIG};
 
 use super::{OUT_OF_RANGE_MOST, OUT_OF_RANGE_WAIT, hex};
 
@@ -45,12 +45,14 @@ impl OutOfRangeRun {
             || now.saturating_duration_since(self.since) >= OUT_OF_RANGE_WAIT
     }
 
-    /// The error of a request for `key` that this run ended.
+    /// The error of a request for `key` that this run ended: `StaleConfig` (13388), as for a routing table the node
+    /// cannot trust, labelled `RetryableError` so that a driver or a SQL coordinator sends the request again, by
+    /// which time the table may name the range that holds the key.
     pub(super) fn error(&self, key: &[u8]) -> CommandError {
         let ((g, generation), took) = (self.at, self.since.elapsed());
         let number = collection_number(key).map_or_else(|| "none".to_owned(), |n| n.to_string());
         CommandError::new(
-            INTERNAL_ERROR,
+            STALE_CONFIG,
             format!(
                 "range {} (generation {generation}) refused key {} of collection number {number} as outside it {} \
                  times in {} ms while the routing table did not change",
@@ -60,6 +62,7 @@ impl OutOfRangeRun {
                 took.as_millis()
             ),
         )
+        .with_label(crate::tenant_limits::RETRYABLE)
     }
 }
 
@@ -125,7 +128,8 @@ mod tests {
         let key = [teseladb_keys::space::DATA, 0, 0, 0, 7, 0, 0, 0, 41, 0, 0, 0, 0, 9];
         let run = OutOfRangeRun { at: (GroupId(7), 3), tries: 5, since: Instant::now() };
         let e = run.error(&key);
-        assert_eq!(e.code, INTERNAL_ERROR);
+        assert_eq!(e.code, STALE_CONFIG);
+        assert!(e.labels.contains(&crate::tenant_limits::RETRYABLE), "{:?}", e.labels);
         assert!(e.errmsg.contains("range 7 (generation 3)"), "{}", e.errmsg);
         assert!(e.errmsg.contains("collection number 41"), "{}", e.errmsg);
         assert!(e.errmsg.contains("010000000700000029"), "{}", e.errmsg);
