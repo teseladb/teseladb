@@ -234,6 +234,11 @@ harness = false
 name = "sql_archive_reads"
 harness = false
 
+# Its own `main`: a read of a slow archive store in an engine thread leaves its core running, in one engine (D4).
+[[test]]
+name = "archive_store_off_core"
+harness = false
+
 [[test]]
 name = "sql_secrets"
 harness = false

@@ -638,9 +638,10 @@ impl Operator for LocalCount {
     }
 }
 
-/// A [`ReleasedUnion`] whose reads of the files go to the node's archive store on the calling thread, as the MQL
-/// reads of released windows do: the store's errors are the MQL reads' (`HostUnreachable`, 6, when it does not
-/// answer; `DataCorruptionDetected`, 347, when it lost an object).
+/// A [`ReleasedUnion`] whose reads of the files go to the node's archive store, as the MQL reads of released windows
+/// do: off the core, the fragment's engine thread parked meanwhile, on a store of the node's pool
+/// ([`ArchiveFiles::range`]); the store's errors are the MQL reads' (`HostUnreachable`, 6, when it does not answer;
+/// `DataCorruptionDetected`, 347, when it lost an object).
 struct ArchiveFetch {
     union: ReleasedUnion,
     inputs: Inputs,
