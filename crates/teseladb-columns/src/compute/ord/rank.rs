@@ -735,7 +735,7 @@ mod tests {
                 missing,
                 Some("zebra long value 3"),
                 Some("abcdefghijklmnop-y"),
-                Some("mongoose long value"),
+                Some("marmoset long value"),
                 Some("aardvark long value one"),
                 Some("kiwi long value 77"),
             ];
