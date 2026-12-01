@@ -296,6 +296,54 @@ fn a_null_aware_anti_join_refuses_to_build_its_left_side() {
     assert!(driver.run(&mut node).is_err());
 }
 
+#[test]
+fn a_join_with_keys_of_another_count_on_each_side_is_refused_by_the_plan() {
+    let error = HashJoin::try_new(
+        JoinType::Inner,
+        side_schema("l"),
+        side_schema("r"),
+        vec![0, 1],
+        vec![0],
+        BuildSide::Right,
+    )
+    .err()
+    .expect("refused");
+    assert!(
+        matches!(&error, teseladb_sqlplan::common::SqlError::Plan(m) if m.contains("as many keys")),
+        "{error}"
+    );
+}
+
+#[test]
+fn empty_batches_on_either_side_change_nothing_of_the_join() {
+    use teseladb_sqlexec::operator::Operator;
+    let left = keys(40, 9, true);
+    let right = keys(30, 7, true);
+    // Each side with an empty batch before its rows.
+    let with_empty = |prefix: &str, keys: &[Option<i64>]| {
+        let mut full = side_kept(prefix, keys, 8, &|_| true);
+        let schema = side_schema(prefix);
+        let empty = RecordBatch::new_empty(Rc::clone(&schema));
+        let (out, _) = run_with(&env(), &mut full, None);
+        let mut batches = vec![empty];
+        batches.extend(out);
+        Node::leaf(Box::new(BatchSource::new(schema, batches)))
+    };
+    let op = HashJoin::try_new(
+        JoinType::Inner,
+        side_schema("l"),
+        side_schema("r"),
+        vec![0],
+        vec![0],
+        BuildSide::Right,
+    )
+    .expect("a join");
+    assert_eq!((op.name(), op.inputs(), op.schema().fields().len()), ("HashJoin", 2, 4));
+    let mut node = Node::new(Box::new(op), vec![with_empty("l", &left), with_empty("r", &right)]);
+    let (out, _) = run_with(&env(), &mut node, Some(13));
+    assert_eq!(pairs(&out, 4), oracle(JoinType::Inner, &left, &right));
+}
+
 /// The rows of `keys` whose key `keep` keeps, labelled by their place among all of `keys`, in batches of `per_batch`.
 fn side_kept(
     prefix: &str,

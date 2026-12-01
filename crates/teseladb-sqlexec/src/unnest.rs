@@ -425,3 +425,118 @@ impl Operator for Unnest {
         "Unnest"
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use teseladb_columns::account::MemoryAccount;
+    use teseladb_columns::array::{
+        FixedSizeListArray, Int64Array, LargeListArray, StringArray, StructArray,
+    };
+    use teseladb_columns::buffer::NullBuffer;
+    use teseladb_columns::datatypes::{Fields, Int64Type};
+
+    use super::*;
+    use crate::driver::Driver;
+    use crate::source::BatchSource;
+
+    /// The rows `unnest` gives over `batch`, each column's value as text ("NULL" for a null).
+    fn rows(unnest: Unnest, batch: RecordBatch) -> Vec<String> {
+        let source = Node::leaf(Box::new(BatchSource::new(batch.schema(), vec![batch])));
+        let mut root = Node::new(Box::new(unnest), vec![source]);
+        let env = StatementEnv::new(0, 0, MemoryAccount::new(1 << 30));
+        let batches = Driver::with_units(&env, 2).run(&mut root).expect("rows");
+        let mut out = Vec::new();
+        for batch in batches {
+            for row in 0..batch.num_rows() {
+                let values: Vec<String> = batch
+                    .columns()
+                    .iter()
+                    .map(|column| {
+                        if column.is_null(row) {
+                            return "NULL".to_owned();
+                        }
+                        if let Some(ints) = column.as_any().downcast_ref::<Int64Array>() {
+                            return ints.value(row).to_string();
+                        }
+                        column.as_string::<i32>().value(row).to_owned()
+                    })
+                    .collect();
+                out.push(values.join("|"));
+            }
+        }
+        out
+    }
+
+    fn element_schema(name: &str) -> SchemaRef {
+        Rc::new(Schema::new(vec![Field::new(name, DataType::Int64, true)]))
+    }
+
+    #[test]
+    fn large_and_fixed_size_lists_give_a_row_per_element() {
+        let large: ArrayRef =
+            Rc::new(LargeListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+                Some(vec![Some(1), Some(2)]),
+                None,
+                Some(vec![]),
+                Some(vec![Some(3)]),
+            ]));
+        let batch = RecordBatch::try_new(
+            Rc::new(Schema::new(vec![Field::new("l", large.data_type().clone(), true)])),
+            vec![Rc::clone(&large)],
+        )
+        .expect("a batch");
+        // Nulls and empty lists dropped, as the original does by default.
+        let plain = Unnest::new(vec![0], Vec::new(), false, false, element_schema("l"));
+        assert_eq!(rows(plain, batch.clone()), vec!["1", "2", "3"]);
+        // A null list gives a null when nulls are kept, an empty one when empty lists are expanded.
+        let kept = Unnest::new(vec![0], Vec::new(), true, true, element_schema("l"));
+        assert_eq!(rows(kept, batch), vec!["1", "2", "NULL", "NULL", "3"]);
+        let fixed: ArrayRef = Rc::new(FixedSizeListArray::from_iter_primitive::<Int64Type, _, _>(
+            vec![Some(vec![Some(4), Some(5)]), None, Some(vec![Some(6), None])],
+            2,
+        ));
+        let batch = RecordBatch::try_new(
+            Rc::new(Schema::new(vec![Field::new("f", fixed.data_type().clone(), true)])),
+            vec![fixed],
+        )
+        .expect("a batch");
+        let unnest = Unnest::new(vec![0], Vec::new(), false, false, element_schema("f"));
+        assert_eq!(rows(unnest, batch), vec!["4", "5", "6", "NULL"]);
+    }
+
+    #[test]
+    fn a_null_struct_gives_null_fields() {
+        let fields = Fields::from(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+        ]);
+        let parts: Vec<ArrayRef> = vec![
+            Rc::new(Int64Array::from(vec![Some(1), Some(2)])),
+            Rc::new(StringArray::from(vec![Some("x"), Some("y")])),
+        ];
+        let nulls = Some(NullBuffer::from(vec![true, false]));
+        let structs: ArrayRef = Rc::new(StructArray::new(fields.clone(), parts, nulls));
+        let batch = RecordBatch::try_new(
+            Rc::new(Schema::new(vec![Field::new("s", structs.data_type().clone(), true)])),
+            vec![structs],
+        )
+        .expect("a batch");
+        let schema = Rc::new(Schema::new(fields.iter().cloned().collect::<Vec<_>>()));
+        let unnest = Unnest::new(Vec::new(), vec![0], false, false, schema);
+        assert_eq!(Operator::name(&unnest), "Unnest");
+        assert_eq!(Operator::inputs(&unnest), 1);
+        assert_eq!(Operator::schema(&unnest).fields().len(), 2);
+        assert_eq!(rows(unnest, batch), vec!["1|x", "NULL|NULL"]);
+    }
+
+    #[test]
+    fn a_column_that_is_no_list_is_refused_as_internal() {
+        let column = Int64Array::from(vec![1]);
+        let error = list_spans(&column).expect_err("no list");
+        assert!(matches!(error, SqlError::Internal(_)), "{error}");
+        let error = element_field(&Field::new("n", DataType::Int64, true)).expect_err("no list");
+        assert!(matches!(error, SqlError::Internal(_)), "{error}");
+        let nulls = element_field(&Field::new("n", DataType::Null, true)).expect("a null field");
+        assert_eq!(nulls.data_type(), &DataType::Null);
+    }
+}
