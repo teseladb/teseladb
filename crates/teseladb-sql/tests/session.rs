@@ -55,9 +55,10 @@ fn an_alias_the_outer_select_repeats_takes_the_suffix_of_the_results_repeated_na
         let plan = plan_of(session.run(&statement, &catalog(), &[]).expect(sql));
         plan.schema().fields().iter().map(|f| f.name().clone()).collect()
     };
+    // A statement that reads no table of the catalogue keeps the case of its names: `n` and `N` are two names.
     assert_eq!(
         names(&mut session, "SELECT 1 AS n, 2 AS n, 3 AS N, 4 AS m"),
-        ["n", "n_2", "n_3", "m"]
+        ["n", "n_2", "N", "m"]
     );
     assert_eq!(names(&mut session, r#"SELECT 1 AS "N", 2 AS "N", 3 AS n"#), ["N", "N_2", "n"]);
     assert_eq!(names(&mut session, "SELECT total AS t, country AS t FROM orders"), ["t", "t_2"]);
@@ -103,6 +104,56 @@ fn a_column_without_alias_the_outer_select_repeats_takes_the_same_suffix_in_ever
     let inner =
         one(&mut session, "SELECT s.country FROM (SELECT country, country FROM orders) AS s");
     assert!(session.run(&inner, &catalog(), &[]).is_err());
+}
+
+/// The names of the result of `sql` planned over `catalog`.
+fn result_names(session: &mut Session, catalog: &StatementCatalog, sql: &str) -> Vec<String> {
+    let statement = one(session, sql);
+    let plan = plan_of(session.run(&statement, catalog, &[]).expect(sql));
+    plan.schema().fields().iter().map(|f| f.name().clone()).collect()
+}
+
+#[test]
+fn over_collections_names_that_differ_in_case_are_two_names() {
+    let mut session = session();
+    assert_eq!(
+        result_names(&mut session, &catalog(), "SELECT total AS n, country AS N FROM orders"),
+        ["n", "N"]
+    );
+    assert_eq!(
+        result_names(
+            &mut session,
+            &catalog(),
+            "SELECT total AS n, country AS N, _id AS n FROM orders"
+        ),
+        ["n", "N", "n_2"]
+    );
+}
+
+#[test]
+fn over_the_catalogue_alone_unquoted_names_repeat_in_lower_case() {
+    // A statement whose tables are all the protocol's catalogue folds its unquoted names, as the protocol does: `N`
+    // and `AMNAME` are `n` and `amname`, a quoted name keeps its case.
+    let am = Schema::new(vec![Field::new("amname", DataType::Utf8, true)]);
+    let catalogue = catalog().with_table(TableName::new("pg_catalog", "pg_am"), &am);
+    let mut session = session();
+    assert_eq!(
+        result_names(&mut session, &catalogue, "SELECT 1 AS n, 2 AS N FROM pg_am"),
+        ["n", "n_2"]
+    );
+    assert_eq!(
+        result_names(
+            &mut session,
+            &catalogue,
+            r#"SELECT amname, AMNAME, amname AS "Amname" FROM pg_catalog.pg_am"#
+        ),
+        ["amname", "amname_2", "Amname"]
+    );
+    // Beside a collection the statement keeps the case of its names.
+    assert_eq!(
+        result_names(&mut session, &catalogue, "SELECT 1 AS n, 2 AS N FROM pg_am, orders"),
+        ["n", "N"]
+    );
 }
 
 #[test]
