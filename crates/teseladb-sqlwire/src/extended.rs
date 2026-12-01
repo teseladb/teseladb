@@ -12,6 +12,21 @@ use crate::messages::{Backend, Frontend, Target};
 use crate::simple::{Kind, answer_itself, classify, is_blank, row_description, split};
 use crate::types::{self, oid};
 
+/// The result formats of a Bind for `columns` columns: none, one for all or one per column. Any other count would
+/// leave columns in a format the client did not ask for, so the protocol refuses it.
+fn check_result_formats(formats: &[i16], columns: usize) -> Result<(), SqlError> {
+    if formats.len() > 1 && formats.len() != columns {
+        return Err(SqlError::error(
+            sqlstate::PROTOCOL_VIOLATION,
+            format!(
+                "bind message has {} result formats but query has {columns} columns",
+                formats.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 impl Connection {
     /// Takes one message of the extended query.
     pub(crate) fn extended(&mut self, message: Frontend, engine: &mut dyn Engine) {
@@ -155,20 +170,8 @@ impl Connection {
                 "the formats of the parameters do not match them",
             ));
         }
-        // None, one for all or one per column: any other count would leave columns in a format the client did not
-        // ask for, so the protocol refuses it.
-        if let Some(columns) = &stmt.columns
-            && result_formats.len() > 1
-            && result_formats.len() != columns.len()
-        {
-            return Err(SqlError::error(
-                sqlstate::PROTOCOL_VIOLATION,
-                format!(
-                    "bind message has {} result formats but query has {} columns",
-                    result_formats.len(),
-                    columns.len()
-                ),
-            ));
+        if let Some(columns) = &stmt.columns {
+            check_result_formats(&result_formats, columns.len())?;
         }
         if let Some(bad) =
             result_formats.iter().chain(param_formats).find(|f| !matches!(**f, 0 | 1))
@@ -293,6 +296,8 @@ impl Connection {
                 }
                 Outcome::Rows { columns, rows } => {
                     check_columns(&columns)?;
+                    // A statement whose columns were not known at Bind is checked once they are.
+                    check_result_formats(&portal.formats, columns.len())?;
                     portal.columns = Some(columns);
                     portal.state = PortalState::Running(rows, 0);
                 }

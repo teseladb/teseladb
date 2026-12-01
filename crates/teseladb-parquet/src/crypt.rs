@@ -98,9 +98,14 @@ impl Layout {
         (ciphertext_len(self.mode, self.plain_of(index)) + TRAILER_LEN) as u64
     }
 
-    fn object_len(&self) -> u64 {
+    /// The bytes of the whole object; `None` past what a length holds (a tail and a header that name a plain length
+    /// and a chunk size no object has).
+    fn object_len(&self) -> Option<u64> {
         let last = self.chunks() - 1;
-        self.offset_of(last) + self.sealed_of(last) + TAIL_LEN as u64
+        last.checked_mul(self.stride())?
+            .checked_add(HEADER_LEN as u64)?
+            .checked_add(self.sealed_of(last))?
+            .checked_add(TAIL_LEN as u64)
     }
 
     /// The chunks a plain range touches, first to last.
@@ -299,7 +304,7 @@ impl Opened {
         length.copy_from_slice(&tail[..8]);
         let layout =
             Layout { mode: key.mode(), chunk_bytes, plain_len: u64::from_le_bytes(length) };
-        if layout.plain_len > object_len || layout.object_len() != object_len {
+        if layout.plain_len > object_len || layout.object_len() != Some(object_len) {
             return Err(crypt_err("the object was cut or extended"));
         }
         Ok(Self { key, id: id.to_vec(), layout })
@@ -331,7 +336,9 @@ impl Opened {
             return Err(crypt_err("the bytes are not the range named for the read"));
         }
         let (first, last) = self.layout.chunks_of(&range);
-        let mut plain = Vec::with_capacity((last - first + 1) as usize * self.layout.chunk_bytes);
+        // The plain bytes are fewer than the sealed ones: the header's chunk size is not authenticated, and an object
+        // of one short chunk opens whatever size it names, so the chunks' size never sizes what is held.
+        let mut plain = Vec::with_capacity(bytes.len());
         let mut at = 0usize;
         for index in first..=last {
             let sealed = self.layout.sealed_of(index) as usize;

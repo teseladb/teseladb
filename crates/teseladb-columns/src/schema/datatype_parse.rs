@@ -43,16 +43,24 @@ fn make_error_expected(val: &str, expected: &Token, actual: &Token) -> ArrowErro
     make_error(val, &format!("Expected '{expected}', got '{actual}'"))
 }
 
+/// The most types one name nests, one inside another (a list of a struct of …): twice the deepest document the node
+/// stores (180 levels, a list and a struct for each) and some to spare. The names come from other nodes (the types of
+/// a fragment's columns and of its typed literals) and are parsed by recursion: past this bound the name is refused
+/// instead of overflowing the stack.
+pub(crate) const MAX_TYPE_DEPTH: usize = 400;
+
 /// Implementation of `parse_data_type`, modeled after
 #[derive(Debug)]
 struct Parser<'a> {
     val: &'a str,
     tokenizer: Peekable<Tokenizer<'a>>,
+    /// The types being parsed, one inside another.
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(val: &'a str) -> Self {
-        Self { val, tokenizer: Tokenizer::new(val).peekable() }
+        Self { val, tokenizer: Tokenizer::new(val).peekable(), depth: 0 }
     }
 
     fn parse(mut self) -> ArrowResult<DataType> {
@@ -68,8 +76,22 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// parses the next full DataType
+    /// parses the next full DataType, at most [`MAX_TYPE_DEPTH`] types deep
     fn parse_next_type(&mut self) -> ArrowResult<DataType> {
+        if self.depth >= MAX_TYPE_DEPTH {
+            return Err(make_error(
+                self.val,
+                &format!("types nested more than {MAX_TYPE_DEPTH} deep"),
+            ));
+        }
+        self.depth += 1;
+        let parsed = self.parse_one_type();
+        self.depth -= 1;
+        parsed
+    }
+
+    /// parses the next full DataType, whose inner types go through [`Parser::parse_next_type`]
+    fn parse_one_type(&mut self) -> ArrowResult<DataType> {
         match self.next_token()? {
             Token::SimpleType(data_type) => Ok(data_type),
             Token::Timestamp => self.parse_timestamp(),
@@ -1424,6 +1446,31 @@ mod test {
                 "Parsing '{data_type_string}', expecting '{expected_data_type}'"
             );
         }
+    }
+
+    #[test]
+    fn a_type_nested_past_the_bound_is_refused_instead_of_overflowing_the_stack() {
+        let nested = |depth: usize, inner: &str| {
+            format!("{}{inner}{}", "List(".repeat(depth), ")".repeat(depth))
+        };
+        // The deepest a name may nest parses; one more is refused, and so is a name a frame could carry.
+        let deepest = parse_data_type(&nested(MAX_TYPE_DEPTH - 1, "Int64")).expect("parses");
+        assert!(matches!(deepest, DataType::List(_)));
+        let error = parse_data_type(&nested(MAX_TYPE_DEPTH, "Int64")).expect_err("one too deep");
+        assert!(error.to_string().contains("nested more than"), "{error}");
+        parse_data_type(&nested(200_000, "Int64")).expect_err("refused");
+        // A struct inside lists counts its own level too.
+        let structs = nested(MAX_TYPE_DEPTH - 1, "Struct(\"a\": Int64)");
+        parse_data_type(&structs).expect_err("past the bound through a struct's field");
+        // The depth comes back after a nested type: types side by side do not add up.
+        let wide = format!(
+            "Struct({})",
+            (0..MAX_TYPE_DEPTH * 2)
+                .map(|i| format!("\"f{i}\": List(Int64)"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        parse_data_type(&wide).expect("wide, not deep");
     }
 
     #[test]

@@ -425,7 +425,12 @@ pub(crate) fn decode_chunked(
                         let size = line.split(|&b| b == b';').next().unwrap_or_default();
                         let text =
                             std::str::from_utf8(size).map_err(|_| malformed("chunk size"))?;
-                        let n = usize::from_str_radix(text.trim_end_matches([' ', '\t']), 16)
+                        // Hex digits only (RFC 9112, 7.1): the parser of integers also takes a leading `+`.
+                        let digits = text.trim_end_matches([' ', '\t']);
+                        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(malformed("chunk size"));
+                        }
+                        let n = usize::from_str_radix(digits, 16)
                             .map_err(|_| malformed("chunk size"))?;
                         if body.len().saturating_add(n) > limits.max_body {
                             return Err(HttpError::TooLarge("body"));
