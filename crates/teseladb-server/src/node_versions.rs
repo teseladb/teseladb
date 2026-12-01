@@ -310,13 +310,13 @@ pub fn stage_chains(sm: &Group0Sm) -> bool {
     protocols_at_least(sm, teseladb_io::peer::STAGE_CHAINS_VERSION)
 }
 
-/// Whether every node that is not removed recorded a protocol of at least `least`.
+/// Whether every node that is not removed recorded a protocol of at least `least`. A node that recorded nothing yet
+/// does not pass: what it speaks is not known (a node of an older build may have joined), and a gate of the SQL
+/// frames opens only once every node said it reads them. A node records its versions on its first ticks with Group 0,
+/// so the gate stays shut only for that moment after a node starts or joins.
 fn protocols_at_least(sm: &Group0Sm, least: u16) -> bool {
-    sm.nodes
-        .values()
-        .filter(|n| n.state != NodeState::Removed)
-        .filter_map(|n| sm.settings.get(&key(n.id)))
-        .all(|v| {
+    sm.nodes.values().filter(|n| n.state != NodeState::Removed).all(|n| {
+        sm.settings.get(&key(n.id)).is_some_and(|v| {
             let version = match RawDoc::from_bytes(v).ok().and_then(|d| d.get(PROTOCOL)) {
                 Some(teseladb_bson::RawValue::Int64(p)) => u16::try_from(p).unwrap_or(0),
                 Some(teseladb_bson::RawValue::Int32(p)) => u16::try_from(p).unwrap_or(0),
@@ -324,6 +324,7 @@ fn protocols_at_least(sm: &Group0Sm, least: u16) -> bool {
             };
             version >= least
         })
+    })
 }
 
 /// The highest feature compatibility version every node that is not removed runs, if one runs
@@ -398,6 +399,24 @@ mod tests {
         assert!(!stage_chains(&sm), "node 2 runs the build before");
         sm.settings.insert(key(NodeId(2)), ours());
         assert!(stage_chains(&sm), "a removed node does not count");
+    }
+
+    /// Lane R56: a node that recorded no versions yet may run a build that does not read chained stages (or the SQL
+    /// frames at all); the gates stay shut until it records them, even when every other node reads them.
+    #[test]
+    fn a_node_that_recorded_no_protocol_yet_keeps_the_sql_gates_shut() {
+        use NodeState::{Active, Removed};
+        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None), (3, Removed, None)]);
+        sm.settings.insert(key(NodeId(1)), ours());
+        assert!(!sql_frames(&sm), "node 2 recorded nothing");
+        assert!(!stage_chains(&sm), "node 2 recorded nothing");
+        sm.settings.insert(key(NodeId(2)), ours());
+        assert!(sql_frames(&sm), "a removed node without a record does not count");
+        assert!(stage_chains(&sm), "a removed node without a record does not count");
+        // A record without a protocol (a build before the protocol was recorded) does not pass either.
+        sm.settings.insert(key(NodeId(2)), Document::new().with(FCV, "9.0").to_bytes().unwrap());
+        assert!(!sql_frames(&sm));
+        assert!(!stage_chains(&sm));
     }
 
     #[test]

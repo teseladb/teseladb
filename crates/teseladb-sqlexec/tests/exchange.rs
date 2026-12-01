@@ -120,6 +120,64 @@ fn a_sender_to_one_partition_sends_it_every_row_and_ends_every_partition() {
     assert!(receivers.iter().all(ExchangeReceiver::is_finished), "every partition got the end");
 }
 
+/// Lane R56: a local exchange (every row to the partition of its own place) sends the other partitions no frame per
+/// batch, only the end of the sender; the partition it sends to gets its rows and one mark per batch.
+#[test]
+fn a_sender_to_one_partition_sends_the_others_only_its_end_and_no_frame_per_batch() {
+    const BATCHES: usize = 6;
+    let mut sender = sender(0, Partitioning::To { partition: 1 }, 3);
+    let mut receivers: Vec<_> = (0..3).map(|_| receiver(1)).collect();
+    for partition in 0..3 {
+        sender.grant(partition, 1 << 30);
+    }
+    for (chunk, batch) in numbers(600, 100).into_iter().enumerate() {
+        sender.push(chunk as u32, &batch).expect("pushed");
+        sender.end_chunk(chunk as u32);
+    }
+    sender.finish();
+    let frames = drain(&mut sender);
+    let to = |partition: usize| frames.iter().filter(|(p, _)| *p == partition).count();
+    assert_eq!(to(0), 1, "only the end of the sender");
+    assert_eq!(to(2), 1, "only the end of the sender");
+    // Each batch fits one frame: its rows, its mark, and the end of the sender.
+    assert_eq!(to(1), 2 * BATCHES + 1);
+    for (partition, frame) in frames {
+        receivers[partition].receive(frame).expect("received");
+    }
+    let counts: Vec<usize> =
+        receivers.iter_mut().map(|receiver| rows(&delivered(receiver))).collect();
+    assert_eq!(counts, vec![0, 600, 0]);
+    assert!(receivers.iter().all(ExchangeReceiver::is_finished), "every partition got the end");
+}
+
+/// Lane R56: a hash exchange marks the end of a batch only to the partitions that got rows of it; a partition that got
+/// none still ends with the sender and keeps nothing of that batch.
+#[test]
+fn a_hash_exchange_marks_a_batch_only_where_its_rows_went() {
+    let mut sender = sender(0, Partitioning::Hash { keys: vec![1] }, 4);
+    let mut receivers: Vec<_> = (0..4).map(|_| receiver(1)).collect();
+    for partition in 0..4 {
+        sender.grant(partition, 1 << 30);
+    }
+    // Batches of one row: each goes to one partition.
+    let batches = numbers(8, 1);
+    for (chunk, batch) in batches.iter().enumerate() {
+        sender.push(chunk as u32, batch).expect("pushed");
+        sender.end_chunk(chunk as u32);
+    }
+    sender.finish();
+    let frames = drain(&mut sender);
+    let marks = frames.iter().filter(|(_, frame)| frame.bytes.is_empty()).count();
+    // One mark per batch (one partition each) and one end of the sender per partition.
+    assert_eq!(marks, batches.len() + 4);
+    for (partition, frame) in frames {
+        receivers[partition].receive(frame).expect("received");
+    }
+    let total: usize = receivers.iter_mut().map(|receiver| rows(&delivered(receiver))).sum();
+    assert_eq!(total, 8);
+    assert!(receivers.iter().all(ExchangeReceiver::is_finished));
+}
+
 #[test]
 fn a_broadcast_sends_every_row_to_every_partition_and_a_gather_to_one() {
     for (partitioning, partitions) in [(Partitioning::Broadcast, 3), (Partitioning::Gather, 1)] {
