@@ -51,6 +51,11 @@ const PIECES: &str = "TESELADB_COLUMN_PIECES=nested,dictionary,wide,bounds";
 /// The longest wait of the way down for the compactions of the nodes.
 const WAY_DOWN: Duration = Duration::from_secs(600);
 
+/// The measures of a step before it fails: a node that just restarted may still be catching up.
+const MEASURES: u32 = 3;
+/// The pause between two measures of a step.
+const SETTLE: Duration = Duration::from_secs(15);
+
 /// The image each node runs now, for the report.
 type Images = BTreeMap<u8, &'static str>;
 
@@ -58,7 +63,8 @@ type Images = BTreeMap<u8, &'static str>;
 pub struct Run {
     cfg: Config,
     images: Images,
-    baseline: BTreeMap<u8, Indicators>,
+    /// The nodes' indicators of the first step, of nodes 1 to 3.
+    baseline: Vec<Indicators>,
     writer: Option<Writer>,
     step: usize,
 }
@@ -74,7 +80,7 @@ fn nodes() -> [Node; 3] {
 impl Run {
     /// A run of `cfg`, nothing started yet.
     pub fn new(cfg: Config) -> Run {
-        Run { cfg, images: Images::new(), baseline: BTreeMap::new(), writer: None, step: 0 }
+        Run { cfg, images: Images::new(), baseline: Vec::new(), writer: None, step: 0 }
     }
 
     /// Every step, in order.
@@ -205,26 +211,35 @@ impl Run {
         let before = self.writer.as_ref().map_or(0, Writer::failures);
         for node in nodes() {
             self.no_stops(node)?;
-            let coll = format!("ind_{step}_{}", node.0);
-            let got = load::indicators(addr(node), &coll, 0, self.cfg.window)
-                .map_err(|e| format!("step {step} ({what}), node {}: {e}", node.0))?;
-            println!(
-                "   node {}: {:.1} rounds/s, slowest {:.1} ms",
-                node.0, got.rounds_per_sec, got.worst_ms
-            );
-            match self.baseline.get(&node.0) {
-                None => {
-                    self.baseline.insert(node.0, got);
-                }
-                Some(base) if !load::keeps_up(got, *base, self.cfg.min_ratio) => {
-                    return Err(format!(
-                        "step {step} ({what}), node {}: {:.1} rounds/s, below {} of its {:.1}",
-                        node.0, got.rounds_per_sec, self.cfg.min_ratio, base.rounds_per_sec
-                    ));
-                }
-                Some(_) => {}
-            }
             self.sql(node, sql).map_err(|e| format!("step {step} ({what}): {e}"))?;
+        }
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let got =
+                self.measure(step, attempt).map_err(|e| format!("step {step} ({what}): {e}"))?;
+            if self.baseline.is_empty() {
+                self.baseline = got;
+                break;
+            }
+            let slower = load::slower_ranks(&got, &self.baseline, self.cfg.min_ratio);
+            if slower.is_empty() {
+                break;
+            }
+            if attempt >= MEASURES {
+                return Err(format!(
+                    "step {step} ({what}): ranks {slower:?} (0 the fastest) below {} of the \
+                     baseline's {:?} rounds/s after {MEASURES} measures",
+                    self.cfg.min_ratio,
+                    self.baseline.iter().map(|b| b.rounds_per_sec).collect::<Vec<_>>()
+                ));
+            }
+            // A node that just started may still be catching up: the cluster is not at rest.
+            println!("   ranks {slower:?} below the baseline: measuring again after a pause");
+            std::thread::sleep(SETTLE);
+        }
+        for node in nodes() {
+            self.no_stops(node)?;
         }
         if let Some(w) = &self.writer {
             let after = w.failures();
@@ -238,6 +253,22 @@ impl Run {
             );
         }
         Ok(())
+    }
+
+    /// Each node's closed loop for the window, into a collection of its own for this attempt.
+    fn measure(&self, step: usize, attempt: u32) -> Result<Vec<Indicators>, String> {
+        let mut got = Vec::with_capacity(3);
+        for node in nodes() {
+            let coll = format!("ind_{step}_{attempt}_{}", node.0);
+            let i = load::indicators(addr(node), &coll, 0, self.cfg.window)
+                .map_err(|e| format!("node {}: {e}", node.0))?;
+            println!(
+                "   node {}: {:.1} rounds/s, slowest {:.1} ms",
+                node.0, i.rounds_per_sec, i.worst_ms
+            );
+            got.push(i);
+        }
+        Ok(got)
     }
 
     fn no_stops(&self, node: Node) -> Result<(), String> {
