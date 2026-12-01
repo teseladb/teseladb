@@ -38,7 +38,7 @@ use teseladb_sqlplan::expr::expr::{
     AggregateFunction, AggregateFunctionParams, NullTreatment, physical_name,
 };
 use teseladb_sqlplan::expr::physical_planning_context::PhysicalPlanningContext;
-use teseladb_sqlplan::expr::{AggregateUDF, Expr, ReversedUDAF};
+use teseladb_sqlplan::expr::{AggregateUDF, Expr};
 use teseladb_sqlplan::expr_common::accumulator::Accumulator;
 use teseladb_sqlplan::expr_common::groups_accumulator::GroupsAccumulator;
 use teseladb_sqlplan::expr_common::type_coercion::aggregates::check_arg_count;
@@ -354,12 +354,6 @@ impl AggregateExprBuilder {
         self
     }
 
-    /// Whether the aggregate takes its input in the reverse of its order.
-    pub fn with_reversed(mut self, is_reversed: bool) -> Self {
-        self.is_reversed = is_reversed;
-        self
-    }
-
     /// The aggregate counts each distinct value once.
     pub fn distinct(mut self) -> Self {
         self.is_distinct = true;
@@ -651,11 +645,6 @@ impl AggregateFunctionExpr {
         self.human_display.as_ref().and_then(AggregateHumanDisplay::alias)
     }
 
-    fn return_field_metadata(&self) -> Option<FieldMetadata> {
-        let metadata = FieldMetadata::from(self.return_field.as_ref());
-        (!metadata.is_empty()).then_some(metadata)
-    }
-
     /// Return if the aggregation is distinct
     pub fn is_distinct(&self) -> bool {
         self.is_distinct
@@ -818,101 +807,6 @@ impl AggregateFunctionExpr {
         self.fun.create_groups_accumulator(args)
     }
 
-    /// An expression that calculates the aggregate in reverse, with the output
-    /// `name` carried over unchanged; `None` when the function cannot be
-    /// reversed. Typically the "reverse" expression is itself (e.g. SUM, COUNT).
-    ///
-    /// Window operators derive their output schema from the window expression's
-    /// field, which for aggregate-backed window expressions is this expression's
-    /// `name`. If reversal renamed it, the rebuilt window operator would expose a
-    /// differently named column while parent plan nodes still reference the old
-    /// one. Only the lowered expression in `human_display` is rewritten.
-    pub(crate) fn reverse_expr_preserving_name(&self) -> Option<AggregateFunctionExpr> {
-        match self.fun.reverse_udf() {
-            ReversedUDAF::NotSupported => None,
-            ReversedUDAF::Identical => Some(self.clone()),
-            ReversedUDAF::Reversed(reverse_udf) => {
-                let name = self.name().to_string();
-                let mut human_display = self.human_display.clone();
-                // If the function is changed, we need to reverse order_by clause as well
-                // i.e. First(a order by b asc null first) -> Last(a order by b desc null last)
-                if let Some(human_display) = human_display.as_mut() {
-                    if self.fun().name() != reverse_udf.name() {
-                        replace_order_by_clause(&mut human_display.expression);
-                    }
-                    replace_fn_name_clause(
-                        &mut human_display.expression,
-                        self.fun.name(),
-                        reverse_udf.name(),
-                    );
-                }
-
-                let mut builder = AggregateExprBuilder::new(reverse_udf, self.args.to_vec())
-                    .order_by(self.order_bys.iter().map(|e| e.reverse()).collect())
-                    .schema(Rc::new(self.schema.clone()))
-                    .alias(name)
-                    .output_metadata(self.return_field_metadata())
-                    .with_ignore_nulls(self.ignore_nulls)
-                    .with_distinct(self.is_distinct)
-                    .with_reversed(!self.is_reversed);
-                if let Some(human_display) = human_display {
-                    builder = builder.human_display(human_display.expression);
-                    if let Some(alias) = human_display.alias {
-                        builder = builder.human_display_alias(alias);
-                    }
-                }
-                builder.build().ok()
-            }
-        }
-    }
-
-    /// Returns all expressions used in the [`AggregateFunctionExpr`].
-    /// These expressions are  (1)function arguments, (2) order by expressions.
-    pub fn all_expressions(&self) -> AggregatePhysicalExpressions {
-        let args = self.expressions();
-        let order_by_exprs =
-            self.order_bys().iter().map(|sort_expr| Rc::clone(&sort_expr.expr)).collect();
-        AggregatePhysicalExpressions { args, order_by_exprs }
-    }
-
-    /// Rewrites [`AggregateFunctionExpr`], with new expressions given. The argument should be consistent
-    /// with the return value of the [`AggregateFunctionExpr::all_expressions`] method.
-    /// Returns `Some(Rc<dyn AggregateExpr>)` if re-write is supported, otherwise returns `None`.
-    pub fn with_new_expressions(
-        &self,
-        args: Vec<Rc<dyn PhysicalExpr>>,
-        order_by_exprs: Vec<Rc<dyn PhysicalExpr>>,
-    ) -> Option<AggregateFunctionExpr> {
-        if args.len() != self.args.len() || order_by_exprs.len() != self.order_bys.len() {
-            return None;
-        }
-
-        let new_order_bys = self
-            .order_bys
-            .iter()
-            .zip(order_by_exprs)
-            .map(|(req, new_expr)| PhysicalSortExpr { expr: new_expr, options: req.options })
-            .collect();
-
-        Some(AggregateFunctionExpr {
-            fun: self.fun.clone(),
-            args,
-            // TODO: need to align arg_fields here with new args
-            arg_fields: self.arg_fields.clone(),
-            return_field: Rc::clone(&self.return_field),
-            name: self.name.clone(),
-            // TODO: Human name should be updated after re-write to not mislead
-            human_display: self.human_display.clone(),
-            schema: self.schema.clone(),
-            order_bys: new_order_bys,
-            ignore_nulls: self.ignore_nulls,
-            ordering_fields: self.ordering_fields.clone(),
-            is_distinct: self.is_distinct,
-            is_reversed: false,
-            input_fields: self.input_fields.clone(),
-        })
-    }
-
     /// If this function is max, return (output_field, true)
     /// if the function is min, return (output_field, false)
     /// otherwise return None (the default)
@@ -932,14 +826,6 @@ impl AggregateFunctionExpr {
     }
 }
 
-/// Stores the physical expressions used inside the `AggregateExpr`.
-pub struct AggregatePhysicalExpressions {
-    /// Aggregate function arguments
-    pub args: Vec<Rc<dyn PhysicalExpr>>,
-    /// Order by expressions
-    pub order_by_exprs: Vec<Rc<dyn PhysicalExpr>>,
-}
-
 impl PartialEq for AggregateFunctionExpr {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name
@@ -951,37 +837,6 @@ impl PartialEq for AggregateFunctionExpr {
                 .iter()
                 .zip(other.args.iter())
                 .all(|(this_arg, other_arg)| this_arg.eq(other_arg))
-    }
-}
-
-fn replace_order_by_clause(order_by: &mut String) {
-    let suffixes = [
-        (" DESC NULLS FIRST]", " ASC NULLS LAST]"),
-        (" ASC NULLS FIRST]", " DESC NULLS LAST]"),
-        (" DESC NULLS LAST]", " ASC NULLS FIRST]"),
-        (" ASC NULLS LAST]", " DESC NULLS FIRST]"),
-    ];
-
-    if let Some(start) = order_by.find("ORDER BY [")
-        && let Some(end) = order_by[start..].find(']')
-    {
-        let order_by_start = start + 9;
-        let order_by_end = start + end;
-
-        let column_order = &order_by[order_by_start..=order_by_end];
-        for (suffix, replacement) in suffixes {
-            if column_order.ends_with(suffix) {
-                let new_order = column_order.replace(suffix, replacement);
-                order_by.replace_range(order_by_start..=order_by_end, &new_order);
-                break;
-            }
-        }
-    }
-}
-
-fn replace_fn_name_clause(aggr_name: &mut String, fn_name_old: &str, fn_name_new: &str) {
-    if let Some(rest) = aggr_name.strip_prefix(fn_name_old) {
-        *aggr_name = format!("{fn_name_new}{rest}");
     }
 }
 
@@ -1125,17 +980,10 @@ mod tests {
     fn order_insensitive_aggregate_discards_order_by() -> Result<()> {
         let expr = build_with_order_by(true)?;
         assert!(expr.order_bys().is_empty());
-        assert!(expr.all_expressions().order_by_exprs.is_empty());
         // Only the value: the default `state_fields` has no ordering fields to append
         assert_eq!(expr.state_fields()?.len(), 1);
         let err = expr.create_accumulator().unwrap_err();
         assert!(err.message().contains("accumulator with 0 order_bys"));
-
-        // Rewriting the expressions does not bring the ORDER BY back
-        let rewritten =
-            expr.with_new_expressions(expr.expressions(), vec![]).expect("rewrite is supported");
-        assert!(rewritten.order_bys().is_empty());
-        assert_eq!(rewritten.state_fields()?.len(), 1);
 
         Ok(())
     }
@@ -1144,7 +992,6 @@ mod tests {
     fn order_sensitive_aggregate_keeps_order_by() -> Result<()> {
         let expr = build_with_order_by(false)?;
         assert_eq!(expr.order_bys().len(), 1);
-        assert_eq!(expr.all_expressions().order_by_exprs.len(), 1);
         // The value, followed by the ordering field
         assert_eq!(expr.state_fields()?.len(), 2);
         let err = expr.create_accumulator().unwrap_err();
@@ -1241,54 +1088,6 @@ mod tests {
     }
 
     #[test]
-    fn reversing_first_value_gives_last_value_under_the_same_name() -> Result<()> {
-        let expr = first_value_builder()
-            .output_metadata(Some(test_metadata()))
-            .human_display("first_value(v) ORDER BY [k ASC NULLS LAST]")
-            .human_display_alias("first_v")
-            .build()?;
-        assert_eq!(expr.human_display(), Some("first_value(v) ORDER BY [k ASC NULLS LAST]"));
-
-        let reversed = expr.reverse_expr_preserving_name().expect("first_value reverses");
-        assert_eq!(reversed.fun().name(), "last_value");
-        assert_eq!(reversed.name(), "first_v");
-        assert_eq!(reversed.human_display(), Some("last_value(v) ORDER BY [k DESC NULLS FIRST]"));
-        assert_eq!(reversed.human_display_alias(), Some("first_v"));
-        assert!(reversed.is_reversed());
-        assert_eq!(
-            reversed.order_bys()[0].options,
-            SortOptions { descending: true, nulls_first: true }
-        );
-        assert_eq!(reversed.field().metadata().get("some_key"), Some(&"some_value".to_string()));
-        Ok(())
-    }
-
-    #[test]
-    fn reversing_keeps_a_display_without_alias_and_no_display_at_all() -> Result<()> {
-        let shown = first_value_builder().human_display("first_value(v)").build()?;
-        let reversed = shown.reverse_expr_preserving_name().expect("first_value reverses");
-        assert_eq!(reversed.human_display(), Some("last_value(v)"));
-        assert_eq!(reversed.human_display_alias(), None);
-
-        let bare = first_value_builder().build()?;
-        let reversed = bare.reverse_expr_preserving_name().expect("first_value reverses");
-        assert_eq!(reversed.human_display(), None);
-        assert!(reversed.field().metadata().is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn an_identical_reverse_is_the_same_aggregate_and_an_unsupported_one_is_none() -> Result<()> {
-        let sum_v = AggregateExprBuilder::new(sum_udaf(), vec![column("v", 0)])
-            .schema(value_key_schema())
-            .alias("s")
-            .build()?;
-        assert!(sum_v.reverse_expr_preserving_name() == Some(sum_v.clone()));
-        assert!(build_with_order_by(false)?.reverse_expr_preserving_name().is_none());
-        Ok(())
-    }
-
-    #[test]
     fn aggregates_are_equal_only_with_same_name_field_function_and_arguments() -> Result<()> {
         let build = |fun: Rc<AggregateUDF>, arg: Rc<dyn PhysicalExpr>, name: &str| {
             AggregateExprBuilder::new(fun, vec![arg]).schema(value_key_schema()).alias(name).build()
@@ -1312,47 +1111,6 @@ mod tests {
             .build()?;
         assert!(sum_v.create_sliding_accumulator()?.supports_retract_batch());
         Ok(())
-    }
-
-    #[test]
-    fn new_expressions_must_match_the_arguments_and_the_order() -> Result<()> {
-        let expr = build_with_order_by(false)?;
-        assert!(expr.with_new_expressions(vec![], vec![column("k", 1)]).is_none());
-        assert!(expr.with_new_expressions(expr.expressions(), vec![]).is_none());
-
-        let swapped = expr
-            .with_new_expressions(vec![column("k", 1)], vec![column("v", 0)])
-            .expect("same lengths");
-        assert_eq!(
-            swapped.order_bys()[0].expr.downcast_ref::<Column>().map(Column::name),
-            Some("v")
-        );
-        assert_eq!(swapped.order_bys()[0].options, SortOptions::default());
-        assert!(!swapped.is_reversed());
-        Ok(())
-    }
-
-    #[test]
-    fn the_order_clause_of_a_name_turns_around() {
-        for (before, after) in [
-            ("f(a) ORDER BY [b DESC NULLS FIRST]", "f(a) ORDER BY [b ASC NULLS LAST]"),
-            ("f(a) ORDER BY [b ASC NULLS FIRST]", "f(a) ORDER BY [b DESC NULLS LAST]"),
-            ("f(a) ORDER BY [b DESC NULLS LAST]", "f(a) ORDER BY [b ASC NULLS FIRST]"),
-            ("f(a) ORDER BY [b ASC NULLS LAST]", "f(a) ORDER BY [b DESC NULLS FIRST]"),
-            ("f(a) ORDER BY [b]", "f(a) ORDER BY [b]"),
-            ("f(a) ORDER BY [b", "f(a) ORDER BY [b"),
-            ("f(a)", "f(a)"),
-        ] {
-            let mut name = before.to_string();
-            replace_order_by_clause(&mut name);
-            assert_eq!(name, after, "from {before}");
-        }
-
-        let mut name = "first_value(a)".to_string();
-        replace_fn_name_clause(&mut name, "first_value", "last_value");
-        assert_eq!(name, "last_value(a)");
-        replace_fn_name_clause(&mut name, "first_value", "other");
-        assert_eq!(name, "last_value(a)");
     }
 
     fn lower(expr: &Expr) -> Result<LoweredAggregate> {

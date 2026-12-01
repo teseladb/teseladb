@@ -10,14 +10,13 @@ use std::rc::Rc;
 use teseladb_columns::datatypes::{FieldRef, Schema, SchemaRef};
 use teseladb_sqlplan::common::Result;
 use teseladb_sqlplan::expr::{
-    LimitEffect, PartitionEvaluator, ReversedUDWF, WindowFrame, WindowFunctionDefinition, WindowUDF,
+    LimitEffect, PartitionEvaluator, WindowFrame, WindowFunctionDefinition, WindowUDF,
 };
 use teseladb_sqlplan::function_args::window::expr::ExpressionArgs;
 use teseladb_sqlplan::function_args::window::field::WindowUDFFieldArgs;
 use teseladb_sqlplan::function_args::window::partition::PartitionEvaluatorArgs;
 
 use crate::physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
-use crate::physical_expr::expressions::Column;
 use crate::physical_expr::window::{
     PlainAggregateWindowExpr, SlidingAggregateWindowExpr, StandardWindowExpr,
     StandardWindowFunctionExpr, WindowExpr,
@@ -165,30 +164,6 @@ impl StandardWindowFunctionExpr for WindowUDFExpr {
 
     fn name(&self) -> &str {
         &self.name
-    }
-
-    fn reverse_expr(&self) -> Option<Rc<dyn StandardWindowFunctionExpr>> {
-        match self.fun.reverse_expr() {
-            ReversedUDWF::Identical => Some(Rc::new(self.clone())),
-            ReversedUDWF::NotSupported => None,
-            ReversedUDWF::Reversed(fun) => Some(Rc::new(WindowUDFExpr {
-                fun,
-                args: self.args.clone(),
-                name: self.name.clone(),
-                input_fields: self.input_fields.clone(),
-                is_reversed: !self.is_reversed,
-                ignore_nulls: self.ignore_nulls,
-            })),
-        }
-    }
-
-    fn get_result_ordering(&self, schema: &SchemaRef) -> Option<PhysicalSortExpr> {
-        self.fun.sort_options().zip(schema.column_with_name(self.name())).map(
-            |(options, (idx, field))| {
-                let expr: Rc<dyn PhysicalExpr> = Rc::new(Column::new(field.name(), idx));
-                PhysicalSortExpr { expr, options }
-            },
-        )
     }
 
     fn limit_effect(&self) -> LimitEffect {

@@ -9,9 +9,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use crate::physical_expr::aggregate::AggregateFunctionExpr;
-use crate::physical_expr::window::aggregate::reverse_aggregate_window_expr;
 use crate::physical_expr::window::window_expr::{
-    AggregateWindowExpr, WindowEvalContext, WindowFn, filter_array,
+    AggregateWindowExpr, WindowEvalContext, filter_array,
 };
 use crate::physical_expr::window::{PartitionBatches, PartitionWindowAggStates, WindowExpr};
 use crate::physical_expr::{PhysicalExpr, expressions::PhysicalSortExpr};
@@ -51,11 +50,6 @@ impl SlidingAggregateWindowExpr {
             window_frame,
             filter,
         }
-    }
-
-    /// Get the [AggregateFunctionExpr] of this object.
-    pub fn get_aggregate_expr(&self) -> &AggregateFunctionExpr {
-        &self.aggregate
     }
 }
 
@@ -107,45 +101,8 @@ impl WindowExpr for SlidingAggregateWindowExpr {
         &self.window_frame
     }
 
-    fn get_reverse_expr(&self) -> Option<Rc<dyn WindowExpr>> {
-        reverse_aggregate_window_expr(
-            &self.aggregate,
-            &self.partition_by,
-            &self.order_by,
-            &self.window_frame,
-            self.filter.as_ref(),
-        )
-    }
-
     fn uses_bounded_memory(&self) -> bool {
         !self.window_frame.end_bound.is_unbounded()
-    }
-
-    fn with_new_expressions(
-        &self,
-        args: Vec<Rc<dyn PhysicalExpr>>,
-        partition_bys: Vec<Rc<dyn PhysicalExpr>>,
-        order_by_exprs: Vec<Rc<dyn PhysicalExpr>>,
-    ) -> Option<Rc<dyn WindowExpr>> {
-        debug_assert_eq!(self.order_by.len(), order_by_exprs.len());
-
-        let new_order_by = self
-            .order_by
-            .iter()
-            .zip(order_by_exprs)
-            .map(|(req, new_expr)| PhysicalSortExpr { expr: new_expr, options: req.options })
-            .collect();
-        Some(Rc::new(SlidingAggregateWindowExpr {
-            aggregate: self.aggregate.with_new_expressions(args, vec![]).map(Rc::new)?,
-            partition_by: partition_bys,
-            order_by: new_order_by,
-            window_frame: Rc::clone(&self.window_frame),
-            filter: self.filter.clone(),
-        }))
-    }
-
-    fn create_window_fn(&self) -> Result<WindowFn> {
-        Ok(WindowFn::Aggregate(self.get_accumulator()?))
     }
 }
 
