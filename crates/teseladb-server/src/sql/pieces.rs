@@ -119,4 +119,12 @@ mod tests {
         assert_eq!(spans(b"b", b"", &[b"q".to_vec()]), vec![span(b"b", b"q"), span(b"q", b"")]);
         assert_eq!(spans(b"b", b"m", &[]), vec![span(b"b", b"m")]);
     }
+
+    #[test]
+    fn a_span_without_a_published_view_is_one_piece() {
+        let pieces = super::pieces_of(None, b"a", b"m");
+        assert_eq!(pieces, vec![KeySpan { start: b"a".to_vec(), end: b"m".to_vec() }]);
+        let open = super::pieces_of(None, b"", b"");
+        assert_eq!(open, vec![KeySpan { start: Vec::new(), end: Vec::new() }]);
+    }
 }

@@ -224,4 +224,70 @@ mod tests {
         let without = stream_headers(&Document::new().with("ok", 1.0));
         assert!(!without.iter().any(|(k, _)| k == OPERATION_TIME));
     }
+
+    #[test]
+    fn only_a_post_to_the_sql_route_that_prefers_arrow_asks_for_the_stream() {
+        assert!(wants_columnar_stream(&post("{}", &[])));
+        let mut query = post("{}", &[]);
+        query.target = "/v1/sql?pretty=1".to_owned();
+        assert!(wants_columnar_stream(&query), "the query string is not the path");
+        let mut get = post("{}", &[]);
+        get.method = "GET".to_owned();
+        assert!(!wants_columnar_stream(&get));
+        let mut other = post("{}", &[]);
+        other.target = "/v1/sqlx".to_owned();
+        assert!(!wants_columnar_stream(&other));
+        let mut cursors = post("{}", &[]);
+        cursors.target = "/v1/cursors/1".to_owned();
+        assert!(!wants_columnar_stream(&cursors));
+    }
+
+    #[test]
+    fn a_json_or_missing_accept_keeps_the_json_answer() {
+        let mut json = Request::new("POST", "/v1/sql");
+        json.headers.push(("Accept".to_owned(), "application/json".to_owned()));
+        assert!(!wants_columnar_stream(&json));
+        let none = Request::new("POST", "/v1/sql");
+        assert!(!wants_columnar_stream(&none));
+    }
+
+    #[test]
+    fn the_arrow_command_drops_the_client_s_batch_size_and_asks_for_arrow_once() {
+        let command = Document::new()
+            .with("sql", "SELECT 1")
+            .with("batchSize", 500_i32)
+            .with(ARROW_FIELD, false)
+            .with("maxTimeMS", 10_i32);
+        let asked = as_arrow(&command);
+        assert_eq!(asked.get("sql"), Some(&Value::from("SELECT 1")));
+        assert_eq!(asked.get("maxTimeMS"), Some(&Value::Int32(10)));
+        assert_eq!(asked.get("batchSize"), Some(&Value::Int64(ARROW_FIRST_BATCH)));
+        assert_eq!(asked.get(ARROW_FIELD), Some(&Value::Boolean(true)));
+        let arrows = asked.iter().filter(|(k, _)| *k == ARROW_FIELD).count();
+        let sizes = asked.iter().filter(|(k, _)| *k == "batchSize").count();
+        assert_eq!((arrows, sizes), (1, 1), "each field once");
+    }
+
+    #[test]
+    fn a_body_that_does_not_decode_is_a_bad_value() {
+        let r = post("{not json", &[]);
+        let e = arrow_request(&r).expect_err("refused");
+        assert_eq!(e.code, teseladb_wire::error::BAD_VALUE);
+    }
+
+    #[test]
+    fn a_body_of_an_unknown_media_type_is_a_bad_value() {
+        let mut r = post(r#"{"sql":"SELECT 1"}"#, &[]);
+        r.headers.retain(|(k, _)| k != "Content-Type");
+        r.headers.push(("Content-Type".to_owned(), "text/csv".to_owned()));
+        let e = arrow_request(&r).expect_err("refused");
+        assert_eq!(e.code, teseladb_wire::error::BAD_VALUE);
+    }
+
+    #[test]
+    fn an_empty_body_is_the_route_s_missing_statement() {
+        let r = post("", &[]);
+        let e = arrow_request(&r).expect_err("no statement");
+        assert_eq!(e.code, teseladb_wire::error::FAILED_TO_PARSE);
+    }
 }
