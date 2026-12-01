@@ -2864,7 +2864,14 @@ impl<S: StateMachine> MultiRaftCore<S> {
         grp.raw.set_log_floor(grp.sm.log_floor());
         self.save_pending_snapshot_if_any(g);
         let grp = &self.groups[&g];
-        let index = grp.sm.applied_index();
+        // At the entry Raft applied, never past it: a state machine reopened over storage that
+        // already holds later entries (a range over an LSM flushed past the snapshot Raft restarts
+        // from) reports those as applied, and a snapshot there lets the log go of entries Raft
+        // has still to hand out. Raft then finds them compacted, hands out nothing more, and the
+        // group commits without applying (seed 574 of `range-docs`: Raft at 5, the range at 6,
+        // a snapshot at 6 by age, and the leader applied nothing for the five seconds after the
+        // heal). The state past the index goes with the snapshot as `snapshot_state_index` says.
+        let index = grp.sm.applied_index().min(grp.raw.applied());
         if grp.pending_snap.is_some() || index <= grp.snap_index || grp.loading || grp.own.is_some()
         {
             return false;
