@@ -52,6 +52,10 @@ fn main() {
                 "the_mcp_resource_metadata_is_public_and_named_by_the_challenge",
                 the_mcp_resource_metadata_is_public_and_named_by_the_challenge,
             ),
+            (
+                "guessed_keys_of_an_address_meet_the_limit_and_hear_a_bad_credentials_answer",
+                guessed_keys_of_an_address_meet_the_limit_and_hear_a_bad_credentials_answer,
+            ),
         ],
         &[("keys", |a| node_config(a.join.clone(), a.param("audit").map(std::path::Path::new)))],
     );
@@ -420,6 +424,58 @@ fn the_mcp_resource_metadata_is_public_and_named_by_the_challenge() {
     let challenge = r.header("www-authenticate").unwrap();
     let url = format!("https://{at}/.well-known/oauth-protected-resource/mcp");
     assert!(challenge.contains(&format!("resource_metadata=\"{url}\"")), "{challenge}");
+    assert!(node.stop().success());
+}
+
+/// 013 FR-038 on the HTTP port (security review R54): API keys guessed from one address meet the node's limit of
+/// failed attempts. A valid key's requests never count; each wrong key counts; once the address is past its limit,
+/// even the valid key gets the very `401` of a wrong one (same status, same challenge, same body), for REST
+/// (`/v1/sql` included) and `/mcp` alike, and nothing in it names the limit.
+#[cfg(target_os = "linux")]
+fn guessed_keys_of_an_address_meet_the_limit_and_hear_a_bad_credentials_answer() {
+    let node = start(Vec::new());
+    let at = node.http_addrs()[0];
+    let (code, out, err) = admin(&node, &["apikey", "create", "--user", "root", "--db", "admin"]);
+    assert_eq!(code, 0, "{err}");
+    let root = out.trim().to_owned();
+    let sql = r#"{"database":"admin","sql":"SELECT 1 AS one"}"#;
+    // A valid key, many times: never counted.
+    for _ in 0..(2 * teseladb_auth::throttle::MAX_FAILURES_PER_ADDRESS) {
+        let (st, d) = until("the key", || {
+            let r = call(at, &root, "GET", "/v1/databases", "");
+            (r.0 == 200).then_some(r)
+        });
+        assert_eq!(st, 200, "{d:?}");
+    }
+    let wrong_of = |n: u8| teseladb_auth::apikey::encode_key(&[n; 32]);
+    let bearer = |key: &str| format!("Bearer {key}");
+    let first_wrong = send(
+        at,
+        Request::new("GET", "/v1/databases").header("Authorization", &bearer(&wrong_of(1))),
+    );
+    assert_eq!(first_wrong.status, 401);
+    for n in 2..=teseladb_auth::throttle::MAX_FAILURES_PER_ADDRESS {
+        let guess = wrong_of(u8::try_from(n).unwrap_or(u8::MAX));
+        assert_eq!(call(at, &guess, "GET", "/v1/databases", "").0, 401);
+    }
+    // Past the limit: the valid key is refused as a wrong one, on REST, `/v1/sql` and `/mcp`.
+    let held =
+        send(at, Request::new("GET", "/v1/databases").header("Authorization", &bearer(&root)));
+    assert_eq!(held.status, first_wrong.status);
+    assert_eq!(held.header("www-authenticate"), first_wrong.header("www-authenticate"));
+    assert_eq!(held.body, first_wrong.body, "the body of a wrong credential, word for word");
+    let shown = String::from_utf8_lossy(&held.body).to_ascii_lowercase();
+    assert!(!shown.contains("attempt") && !shown.contains("try again"), "{shown}");
+    assert_eq!(call(at, &root, "POST", "/v1/sql", sql).0, 401);
+    let mcp = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    assert_eq!(call(at, &root, "POST", "/mcp", mcp).0, 401);
+    // A request without any credential guesses nothing: it gets the challenge without `invalid_token`.
+    let bare = send(at, Request::new("GET", "/v1/databases"));
+    assert_eq!(bare.status, 401);
+    assert!(
+        bare.header("www-authenticate").is_some_and(|c| !c.contains("invalid_token")),
+        "{bare:?}"
+    );
     assert!(node.stop().success());
 }
 

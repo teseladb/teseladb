@@ -155,6 +155,13 @@ impl Credential {
 /// API key or an OIDC access token, or else the client certificate as X.509 authentication (013
 /// FR-007). A request with no credential, or one that does not authenticate, gets `401` with
 /// `WWW-Authenticate`. The API key that logged in, if one did.
+///
+/// Every check of a presented credential is under the node's limit of failed attempts, the table the drivers' port,
+/// the BI port and Flight SQL share (013 FR-038, security review R54): an address past its failures gets, before its
+/// credential is checked, the very `401` of a credential that does not verify; a presented credential that does not
+/// verify counts for its address (an IPv6 address for its `/64`). A credential that verifies never counts, and a
+/// request without any guesses nothing and is neither refused by the limit nor counted. No user is counted: a key, a
+/// token or a certificate that does not verify names no user that exists.
 pub fn authenticate(
     exec: &mut NodeExecutor,
     request: &Request,
@@ -169,6 +176,42 @@ pub fn authenticate(
     if !auth {
         return Ok(None);
     }
+    let presented = presents_credential(request, who);
+    let address = teseladb_auth::throttle::address_of(&who.peer);
+    let now = crate::clock::wall_ms();
+    let table = exec.failed_logins();
+    let lock = || table.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if presented && lock().refuses(Some(&address), None, now) {
+        return Err(unauthenticated(true));
+    }
+    let checked = verify(exec, request, who);
+    if let Err(r) = &checked
+        && counts_as_failed(r.status, presented)
+    {
+        lock().failed(Some(&address), None, now);
+    }
+    checked
+}
+
+/// Whether the request presents a credential: an `Authorization` field or a client certificate.
+#[must_use]
+pub fn presents_credential(request: &Request, who: &Credential) -> bool {
+    header(request, "Authorization").is_some() || who.x509_user.is_some()
+}
+
+/// Whether a refused sign-in counts as a failed attempt of its address: a credential that was presented and did
+/// not verify (`401`). A request with no credential at all guesses nothing and is not counted.
+#[must_use]
+pub fn counts_as_failed(status: u16, presented: bool) -> bool {
+    status == 401 && presented
+}
+
+/// [`authenticate`]'s check of the credential of a node with credentials, without the limit.
+fn verify(
+    exec: &mut NodeExecutor,
+    request: &Request,
+    who: &Credential,
+) -> Result<Option<ApiKey>, Response> {
     if let Some(value) = header(request, "Authorization") {
         return match bearer::parse(value) {
             Ok(Bearer::ApiKey(key)) => {
