@@ -8,7 +8,7 @@ mod common;
 use std::net::SocketAddr;
 
 use common::{Client, READY, batch, config, docs, ok};
-use teseladb_bson::Document;
+use teseladb_bson::{Document, Value};
 use teseladb_io::engine::disk::DiskPlace;
 use teseladb_server::admin_http::{Method, request};
 use teseladb_server::node::{Node, NodeConfig};
@@ -67,23 +67,57 @@ fn statements_spread_over_the_cores_of_a_node_free_no_memory_another_shard_owns(
         let r = c.run(DB, Document::new().with("sql", sql).with("batchSize", 100_000));
         assert!(ok(&r), "{sql}: {r:?}");
     }
+    // The same commands in MQL, with the same answers' sizes, as the baseline: the counter is the node's, so it also
+    // counts what the node frees of no shard's memory whatever the command (a client's command and its answer, the
+    // node's own work meanwhile: its ticks, the ranges it still cuts and moves over its cores after the load). Only
+    // what SQL adds on top of that is the statements'.
+    let finds = [
+        Document::new().with("count", "events"),
+        Document::new().with("find", "events").with("batchSize", 100_000),
+        Document::new()
+            .with("find", "events")
+            .with("filter", Value::Document(field("v", Value::Document(field("$lt", 970)))))
+            .with("batchSize", 100_000),
+        Document::new()
+            .with("find", "events")
+            .with("filter", Value::Document(field("v", Value::Document(field("$gt", 100)))))
+            .with("sort", Value::Document(field("v", -1)))
+            .with("limit", 10),
+    ];
+    for find in &finds {
+        assert!(ok(&c.run(DB, find.clone())), "{find:?}");
+    }
+    let before = foreign_frees(&admin);
+    for _ in 0..ROUNDS {
+        for find in &finds {
+            assert!(ok(&c.run(DB, find.clone())), "{find:?}");
+        }
+    }
+    let baseline = foreign_frees(&admin) - before;
     let (fragments, _) = teseladb_server::sql_host::fragments_run();
     let before = foreign_frees(&admin);
-    for _ in 0..5 {
+    for _ in 0..ROUNDS {
         for sql in statements {
             let r = c.run(DB, Document::new().with("sql", sql).with("batchSize", 100_000));
             assert!(ok(&r), "{sql}: {r:?}");
             assert!(!batch(&r, "firstBatch").is_empty(), "{sql}");
         }
     }
-    let after = foreign_frees(&admin);
+    let with_sql = foreign_frees(&admin) - before;
     let (ran, cores) = teseladb_server::sql_host::fragments_run();
     assert!(ran > fragments, "no fragment ran");
     assert!(cores.count_ones() >= 2, "the fragments ran on the cores {cores:#b} only");
     assert!(
-        (after - before).abs() < f64::EPSILON,
-        "{} frees of memory another shard owns while SQL ran",
-        after - before
+        with_sql <= baseline,
+        "{with_sql} frees of memory no shard owns while SQL ran, against {baseline} for the same commands in MQL"
     );
     node.stop();
+}
+
+/// The rounds of the four statements, and of the four MQL commands of the baseline.
+const ROUNDS: usize = 5;
+
+/// A document of one field.
+fn field(name: &str, value: impl Into<Value>) -> Document {
+    Document::new().with(name, value)
 }
