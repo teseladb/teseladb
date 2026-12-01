@@ -18,7 +18,6 @@ mod no_op;
 mod not;
 mod similar_to_pattern;
 mod try_cast;
-mod unknown_column;
 
 pub use crate::physical_expr::PhysicalSortExpr;
 pub use crate::physical_expr::aggregate::stats::StatsType;
@@ -43,6 +42,5 @@ pub use teseladb_sqlfn::physical::expressions::{Column, col, with_new_schema};
 pub use teseladb_sqlfn::physical::expressions::{Literal, lit};
 pub use teseladb_sqlplan::expr::utils::format_state_name;
 pub use try_cast::{TryCastExpr, try_cast, try_cast_with_target_field};
-pub use unknown_column::UnKnownColumn;
 
 pub(crate) use teseladb_sqlfn::physical::expressions::cast_with_target_field;

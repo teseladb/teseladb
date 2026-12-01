@@ -12,8 +12,8 @@ use crate::physical_expr::expressions::{BinaryExpr, Column};
 use crate::physical_expr::{PhysicalExpr, PhysicalSortExpr};
 
 use teseladb_columns::datatypes::Schema;
+use teseladb_sqlplan::common::Result;
 use teseladb_sqlplan::common::tree_node::{Transformed, TransformedResult, TreeNode};
-use teseladb_sqlplan::common::{HashMap, Result};
 use teseladb_sqlplan::expr::Operator;
 
 /// Assume the predicate is in the form of CNF, split the predicate to a Vec of PhysicalExprs.
@@ -68,35 +68,6 @@ fn split_impl<'a>(
             exprs
         }
     }
-}
-
-/// This function maps back requirement after ProjectionExec
-/// to the Executor for its input.
-// Specifically, `ProjectionExec` changes index of `Column`s in the schema of its input executor.
-// This function changes requirement given according to ProjectionExec schema to the requirement
-// according to schema of input executor to the ProjectionExec.
-// For instance, Column{"a", 0} would turn to Column{"a", 1}. Please note that this function assumes that
-// name of the Column is unique. If we have a requirement such that Column{"a", 0}, Column{"a", 1}.
-// This function will produce incorrect result (It will only emit single Column as a result).
-pub fn map_columns_before_projection(
-    parent_required: &[Rc<dyn PhysicalExpr>],
-    proj_exprs: &[(Rc<dyn PhysicalExpr>, String)],
-) -> Vec<Rc<dyn PhysicalExpr>> {
-    if parent_required.is_empty() {
-        // No need to build mapping.
-        return vec![];
-    }
-    let column_mapping = proj_exprs
-        .iter()
-        .filter_map(|(expr, name)| {
-            expr.downcast_ref::<Column>().map(|column| (name.clone(), column.clone()))
-        })
-        .collect::<HashMap<_, _>>();
-    parent_required
-        .iter()
-        .filter_map(|r| r.downcast_ref::<Column>().and_then(|c| column_mapping.get(c.name())))
-        .map(|e| Rc::new(e.clone()) as _)
-        .collect()
 }
 
 /// This function returns all `Rc<dyn PhysicalExpr>`s inside the given
@@ -163,6 +134,19 @@ pub(crate) mod tests {
             vec![PhysicalSortExpr { expr: col("a", &schema)?, options: Default::default() }];
         assert!(convert_to_expr(&sort_expr)[0].eq(&sort_expr[0].expr));
         Ok(())
+    }
+
+    #[test]
+    fn the_conjunction_of_nothing_is_true_and_of_one_predicate_is_that_predicate() {
+        let empty = conjunction(Vec::<Rc<dyn PhysicalExpr>>::new());
+        assert!(empty.eq(&lit(true)));
+
+        let only: Rc<dyn PhysicalExpr> = Rc::new(Column::new("a", 0));
+        assert!(conjunction(vec![Rc::clone(&only)]).eq(&only));
+
+        let both = conjunction(vec![Rc::clone(&only), lit(false)]);
+        assert_eq!(split_conjunction(&both).len(), 2);
+        assert_eq!(split_disjunction(&both).len(), 1);
     }
 
     #[test]
