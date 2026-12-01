@@ -1188,6 +1188,61 @@ mod tests {
         assert!(err.to_string().contains("DataPage v2 header contains implausible values"));
     }
 
+    fn header(r#type: PageType, size: i32) -> PageHeader {
+        PageHeader {
+            r#type,
+            uncompressed_page_size: size,
+            compressed_page_size: size,
+            data_page_header: None,
+            index_page_header: None,
+            dictionary_page_header: None,
+            crc: None,
+            data_page_header_v2: None,
+        }
+    }
+
+    fn v2_levels(definition: i32, repetition: i32) -> DataPageHeaderV2 {
+        DataPageHeaderV2 {
+            num_nulls: 0,
+            num_rows: 1,
+            num_values: 1,
+            encoding: Encoding::PLAIN,
+            definition_levels_byte_length: definition,
+            repetition_levels_byte_length: repetition,
+            is_compressed: Some(true),
+            statistics: None,
+        }
+    }
+
+    /// A page whose header lacks the part of its type, or whose v2 level lengths are negative or past its
+    /// bytes, is refused with the reason; nothing is decompressed for it.
+    #[test]
+    fn a_page_header_without_its_parts_or_with_implausible_levels_is_refused() {
+        for (page_type, expected) in [
+            (PageType::DICTIONARY_PAGE, "Missing dictionary page header"),
+            (PageType::DATA_PAGE, "Missing V1 data page header"),
+            (PageType::DATA_PAGE_V2, "Missing V2 data page header"),
+        ] {
+            let err =
+                decode_page(header(page_type, 4), Bytes::from(vec![0u8; 4]), Type::INT32, None)
+                    .unwrap_err();
+            assert!(err.to_string().contains(expected), "{expected}: {err}");
+        }
+        for (definition, repetition) in [(-1, 0), (0, -1)] {
+            let mut page = header(PageType::DATA_PAGE_V2, 4);
+            page.data_page_header_v2 = Some(v2_levels(definition, repetition));
+            let err = decode_page(page, Bytes::from(vec![0u8; 4]), Type::INT32, None).unwrap_err();
+            assert!(err.to_string().contains("implausible values"), "{err}");
+        }
+        // Levels within the page's size but past the bytes it came with, for a compressed page.
+        let mut page = header(PageType::DATA_PAGE_V2, 8);
+        page.data_page_header_v2 = Some(v2_levels(6, 0));
+        let mut codec = create_codec(Compression::SNAPPY, &Default::default()).unwrap();
+        let err =
+            decode_page(page, Bytes::from(vec![0u8; 4]), Type::INT32, codec.as_mut()).unwrap_err();
+        assert!(err.to_string().contains("Invalid page header"), "{err}");
+    }
+
     #[test]
     fn test_decode_unsupported_page() {
         let mut page_header = PageHeader {
