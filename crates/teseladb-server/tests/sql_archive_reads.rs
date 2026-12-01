@@ -401,8 +401,17 @@ fn sql_over_released_windows_reads_what_the_mql_reads_read() {
     assert_eq!(int(none.get("n")), int(r.get("n")), "count with a filter no file meets");
     assert_eq!(int(none.get("n")), 1, "the document written again over a released one, v = 9000");
     let (read_after, _, _) = teseladb_server::sql_released::archive_row_groups();
-    assert_eq!(read_after, read_before, "no row group of a file read");
-    assert!(teseladb_server::sql_released::archive_files_pruned() > pruned_before);
+    let pruned_after = teseladb_server::sql_released::archive_files_pruned();
+    // On failure: the files the collection's manifest names, with their bounds, and how many the statement pruned.
+    let manifest = c.run("app", Document::new().with("collStats", "events"));
+    assert_eq!(
+        read_after,
+        read_before,
+        "no row group of a file read; files pruned {} (before {pruned_before}); the collection's archive {:?}",
+        pruned_after,
+        manifest.get("archive")
+    );
+    assert!(pruned_after > pruned_before);
     let r = c.run(
         "app",
         Document::new()
