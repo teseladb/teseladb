@@ -84,6 +84,71 @@ pub fn replica_node(
     candidates(pref, &replicas).into_iter().find(|n| !(secondary && e.leader_hint == Some(*n)))
 }
 
+/// Where a leaf fragment of a statement with a read preference that reads replicas was placed, and why not on a
+/// follower when it was not ([`placement_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplicaPlacement {
+    /// On this node's own replica, a follower of the range.
+    Local,
+    /// On a follower on another node.
+    Follower,
+    /// On the range's leader: the preference found no follower among the route's voters (a new replica is a
+    /// learner of the descriptor until its change settles).
+    NoFollower,
+    /// On this node, which the route names neither leader nor follower: the route has no leader hint, so this
+    /// node, as the nearest voter, was taken though it may lead the range.
+    NoLeaderHint,
+}
+
+impl ReplicaPlacement {
+    /// Every placement, in the order `serverStatus.sql.replicaPlacement` gives them.
+    pub const ALL: [ReplicaPlacement; 4] = [
+        ReplicaPlacement::Local,
+        ReplicaPlacement::Follower,
+        ReplicaPlacement::NoFollower,
+        ReplicaPlacement::NoLeaderHint,
+    ];
+
+    /// Its field in `serverStatus.sql.replicaPlacement`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            ReplicaPlacement::Local => "local",
+            ReplicaPlacement::Follower => "follower",
+            ReplicaPlacement::NoFollower => "noFollower",
+            ReplicaPlacement::NoLeaderHint => "noLeaderHint",
+        }
+    }
+}
+
+/// How the placement of a leaf on range `e` for a statement of this node `me` came out, `chosen` what
+/// [`replica_node`] gave.
+#[must_use]
+pub fn placement_of(e: &RouteEntry, me: NodeId, chosen: Option<NodeId>) -> ReplicaPlacement {
+    match chosen {
+        None => ReplicaPlacement::NoFollower,
+        Some(_) if e.leader_hint.is_none() => ReplicaPlacement::NoLeaderHint,
+        Some(node) if node == me => ReplicaPlacement::Local,
+        Some(_) => ReplicaPlacement::Follower,
+    }
+}
+
+static PLACEMENTS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Counts a leaf placed as `placed`.
+pub(crate) fn note_placement(placed: ReplicaPlacement) {
+    let i = ReplicaPlacement::ALL.iter().position(|p| *p == placed).unwrap_or(0);
+    PLACEMENTS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The leaves of statements with a read preference that reads replicas this node placed since it started, by
+/// placement, in the order of [`ReplicaPlacement::ALL`].
+#[must_use]
+pub fn placements() -> [u64; 4] {
+    std::array::from_fn(|i| PLACEMENTS[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// The node that runs the next attempt of a leaf fragment of a statement with `pref` on range `e`, whose attempt on
 /// `failed` ended or whose node was lost (025 T074b, FR-055): another replica the preference picks (its tag sets,
 /// this node `me` first), never `failed` nor a node of `gone`, and not the leader while such a replica is left. When
@@ -241,6 +306,28 @@ mod tests {
 
     fn pref(mode: Mode) -> ReadPreference {
         ReadPreference { mode, max_staleness_ms: None, tag_sets: Vec::new() }
+    }
+
+    #[test]
+    fn the_placement_of_a_leaf_on_replicas_says_where_it_went_and_why_not_on_a_follower() {
+        let tags = NodeTags::new();
+        let place = |e: &RouteEntry, me: u64| {
+            let chosen = replica_node(&pref(Mode::Secondary), e, NodeId(me), &tags);
+            placement_of(e, NodeId(me), chosen)
+        };
+        let e = entry(1);
+        // A follower takes its own replica; the leader sends it to a follower.
+        assert_eq!(place(&e, 2), ReplicaPlacement::Local);
+        assert_eq!(place(&e, 1), ReplicaPlacement::Follower);
+        // Only the leader is a voter of the route: no follower, the leaf goes to the leader.
+        let alone = RouteEntry { voters: vec![NodeId(1)], ..entry(1) };
+        assert_eq!(place(&alone, 2), ReplicaPlacement::NoFollower);
+        // No leader hint: every node, the leader too, takes its own replica as the nearest voter.
+        let unhinted = RouteEntry { leader_hint: None, ..entry(1) };
+        assert_eq!(place(&unhinted, 1), ReplicaPlacement::NoLeaderHint);
+        assert_eq!(place(&unhinted, 2), ReplicaPlacement::NoLeaderHint);
+        let names: Vec<&str> = ReplicaPlacement::ALL.iter().map(|p| p.name()).collect();
+        assert_eq!(names, ["local", "follower", "noFollower", "noLeaderHint"]);
     }
 
     #[test]

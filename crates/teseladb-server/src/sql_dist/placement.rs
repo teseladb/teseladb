@@ -169,7 +169,9 @@ fn ranges_of(
         let node = match (learner, prefer, &tags) {
             (Some(learner), _, _) => learner,
             (None, Some(pref), Some(tags)) => {
-                replica::replica_node(pref, &entry, me, tags).unwrap_or(leader)
+                let chosen = replica::replica_node(pref, &entry, me, tags);
+                replica::note_placement(replica::placement_of(&entry, me, chosen));
+                chosen.unwrap_or(leader)
             }
             _ => leader,
         };
