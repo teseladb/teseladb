@@ -30,6 +30,9 @@ struct Storage {
     flushed: BTreeMap<GroupId, u64>,
     wants: bool,
     freezes: u64,
+    /// Entries past the last one applied that the groups report as applied: a state machine
+    /// reopened over storage that already holds them.
+    ahead: u64,
 }
 
 impl Storage {
@@ -110,7 +113,7 @@ impl StateMachine for Stored {
     }
 
     fn applied_index(&self) -> u64 {
-        self.applied
+        self.applied + self.storage.borrow().ahead
     }
 }
 
@@ -287,6 +290,34 @@ fn the_core_names_the_snapshots_that_wait_for_a_flush() {
     c.flush_one();
     assert_eq!((c.snapshot_index(A), c.snapshot_index(B)), (a, b));
     assert_eq!(c.core.snapshots_awaiting_flush().count(), 0);
+}
+
+/// A state machine reopened over storage that holds entries past the snapshot Raft restarts from
+/// reports them as applied before Raft hands them out again. A snapshot taken now is at the entry
+/// Raft applied: one at the state machine's index would let the log go of entries Raft still has
+/// to hand out, and the group would commit without applying (seed 574 of the simulator's
+/// `range-docs`).
+#[test]
+fn a_snapshot_asked_for_is_at_the_entry_raft_applied_whatever_the_state_machine_reports() {
+    let mut c = Core::open(NEVER);
+    c.group(A, Vec::new());
+    let mut last = 0;
+    for _ in 0..3 {
+        last = c.write(A);
+    }
+    c.storage.borrow_mut().ahead = 2;
+    assert_eq!(c.core.state_machine(A).unwrap().applied_index(), last + 2);
+    assert!(c.core.snapshot_now(A), "a snapshot at the entry Raft applied");
+    assert_eq!(c.core.snapshots_awaiting_flush().collect::<Vec<_>>(), vec![(A, last)]);
+    c.storage.borrow_mut().ahead = 0;
+    c.storage.borrow_mut().freezes += 1;
+    let full = std::mem::take(&mut c.storage.borrow_mut().active);
+    c.storage.borrow_mut().frozen.push_back(full);
+    c.flush_one();
+    assert_eq!(c.snapshot_index(A), last);
+    // The log keeps every entry Raft has not handed out, and the group goes on applying.
+    let next = c.write(A);
+    assert_eq!(next, last + 1);
 }
 
 #[test]

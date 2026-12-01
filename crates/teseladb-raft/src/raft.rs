@@ -1554,6 +1554,13 @@ impl RawNode {
         }
     }
 
+    /// The last entry the state machine applied through Raft ([`RawNode::on_applied`], or the
+    /// snapshot it started from).
+    #[must_use]
+    pub fn applied(&self) -> u64 {
+        self.log.applied
+    }
+
     /// The caller applied up to `index`.
     pub fn on_applied(&mut self, index: u64) {
         self.log.applied = self.log.applied.max(index.min(self.log.handed_apply));
