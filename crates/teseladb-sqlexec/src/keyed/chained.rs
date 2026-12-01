@@ -106,16 +106,13 @@ impl Building {
 
     /// Its partitions also run the partial half of `aggregate`, whose states are `states`.
     fn partial_aggregate(&mut self, aggregate: &AggregateSpec, states: &SchemaRef) -> Option<()> {
-        // The aggregates name their columns as the plan does: those names must name them alone.
-        if self.reduced() || !names_unique(&aggregate.input_schema) || !names_unique(states) {
+        if self.reduced() || aggregate.input_schema.fields().len() != self.names.len() {
             return None;
         }
-        let same = aggregate.input_schema.fields().len() == self.names.len()
-            && aggregate.input_schema.fields().iter().zip(&self.names).all(|(f, n)| f.name() == n);
-        if !same {
-            return None;
-        }
-        let partial = partial_spec(aggregate, &aggregate.input_schema).ok()?;
+        // The aggregates name their columns by their place, under the names the partitions give them: a join of
+        // two tables with an `_id` each, grouped by both (TPC-H Q18's shape), names each one alone.
+        let renamed = named(aggregate.input_schema.fields().iter(), &self.names);
+        let partial = partial_spec(aggregate, &renamed).ok()?;
         let step =
             post_step(&self.cut.schema, &self.names, None, None, Some(partial), self.batch_rows)?;
         // The rows stay spread by a key that is a group: the groups come first in the states.
@@ -126,8 +123,8 @@ impl Building {
                 })
                 .collect()
         });
-        let names = states.fields().iter().map(|field| field.name().clone()).collect();
-        self.push(step, Rc::clone(states), names);
+        // The states go under unique names too (two groups may share a name), as `stage_operators` gives them.
+        self.push(step, Rc::clone(states), unique_names(states));
         Some(())
     }
 
@@ -252,7 +249,8 @@ impl Part {
     /// The names of the columns the receiving stage reads.
     fn names(&self) -> Vec<String> {
         match self {
-            Self::Leaf(leaf) => leaf.schema.fields().iter().map(|f| f.name().clone()).collect(),
+            // As `run::input_schema` names what the leaf's fragments send.
+            Self::Leaf(leaf) => unique_names(&leaf.schema),
             Self::Stage(stage) => stage.names.clone(),
         }
     }

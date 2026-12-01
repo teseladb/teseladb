@@ -297,12 +297,6 @@ pub fn unique_names(schema: &Schema) -> Vec<String> {
     unique(schema.fields().iter().map(|field| field.name().clone()))
 }
 
-/// Whether no two columns of `schema` share a name.
-fn names_unique(schema: &Schema) -> bool {
-    schema.fields().iter().map(|field| field.name()).collect::<BTreeSet<&String>>().len()
-        == schema.fields().len()
-}
-
 /// `fields` with `names`, their types and nullability kept.
 fn named<'a>(fields: impl Iterator<Item = &'a FieldRef>, names: &[String]) -> SchemaRef {
     Rc::new(Schema::new(
