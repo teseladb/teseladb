@@ -1543,10 +1543,10 @@ impl RangeView {
                     });
                     if !gone {
                         out.docs += 1;
-                        if let (Some(b), Some(f)) = (out.bounds.as_mut(), field) {
-                            if let Some(value) = doc.get(f) {
-                                b.add(&value);
-                            }
+                        if let (Some(b), Some(f)) = (out.bounds.as_mut(), field)
+                            && let Some(value) = doc.get(f)
+                        {
+                            b.add(&value);
                         }
                         out.keys.push((i.key.clone(), i.key.clone()));
                     }

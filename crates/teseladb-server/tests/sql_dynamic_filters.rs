@@ -488,7 +488,7 @@ fn an_empty_filter_document_has_no_bound_and_keeps_every_row() {
 }
 
 #[test]
-fn a_filter_on_a_column_the_batch_lacks_keeps_every_row() {
+fn a_filter_with_both_bounds_on_a_column_the_batch_lacks_keeps_every_row() {
     let filter = filter("absent", Some(Literal::Int64(3)), Some(Literal::Int64(4)));
     assert_eq!(ints(&filter.apply(&batch()).expect("applied")), (0..10).collect::<Vec<_>>());
 }

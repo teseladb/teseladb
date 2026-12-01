@@ -79,7 +79,7 @@ mod cases {
                     let started = Instant::now();
                     let version = Stored { bytes: 4, checksum: 0 };
                     let answer = reading.range(object, (0, 4), version, false).map(|b| b.len());
-                    drop(tx.send((answer.map_err(|e| e.code.code), started.elapsed())));
+                    tx.send((answer.map_err(|e| e.code.code), started.elapsed())).unwrap_or(());
                 }));
             })
         ));
@@ -87,7 +87,7 @@ mod cases {
         // Another statement's step on the same core while the store does not answer.
         let (other_tx, other) = mpsc::sync_channel(1);
         let asked = Instant::now();
-        assert!(wait::post(0, Box::new(move || drop(other_tx.send(Instant::now())))));
+        assert!(wait::post(0, Box::new(move || other_tx.send(Instant::now()).unwrap_or(()))));
         let ran = within(&other, "shard 0 while its engine thread waited for the store");
         assert!(
             ran.duration_since(asked) < SLOW / 2,

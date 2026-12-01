@@ -77,7 +77,7 @@ use crate::sql_fragments::{
     span_within,
 };
 
-use pieces::{documents_of, on_shard, piece_count, piece_reader, statistics_piece};
+use pieces::{on_shard, piece_count, piece_reader, statistics_piece};
 use reader::{mark_is_set, read_mark_at, table_of};
 
 /// How long the loop of a fragment parks at most while it waits for a frame: it looks at its deadline and at the

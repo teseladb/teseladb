@@ -81,10 +81,9 @@ use hub::{ends_by_first_opening, moved_partitions, replaced_fragments, retryable
 use placement::counts_rows;
 pub use placement::placement;
 use placement::{leaf_stage, node_u32};
+#[cfg(test)]
 use run::deadline_ms;
 pub use run::{counters_of, open, run, run_counted, stages};
-#[cfg(test)]
-use spread::nothing;
 use spread::this_core;
 
 /// How long the coordinator parks at most while its receivers wait: it looks at the statement's kill and deadline

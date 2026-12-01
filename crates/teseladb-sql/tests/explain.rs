@@ -141,6 +141,7 @@ fn counters(rows: u64) -> OperatorCounters {
         time_micros: 10,
         spilled_bytes: 0,
         blocks_pruned: 4,
+        files_pruned: 0,
     }
 }
 

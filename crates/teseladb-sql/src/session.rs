@@ -419,12 +419,13 @@ fn rename_in_select(select: &mut Select) {
             .unwrap_or_default();
         taken.push(renamed.clone());
         let alias = Ident::with_quote('"', renamed);
-        *item = match item {
+        let renamed_item = match &*item {
             SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) => {
                 SelectItem::ExprWithAlias { expr: expr.clone(), alias }
             }
             other => other.clone(),
         };
+        *item = renamed_item;
     }
 }
 

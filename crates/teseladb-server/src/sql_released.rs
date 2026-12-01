@@ -38,6 +38,10 @@ use crate::archive_reads::{ArchiveFiles, Stored};
 use crate::backend::ServerBackend;
 use crate::sql_host::from_command;
 
+/// What the local part answers from its column blocks: the batches that stand for its count and bounds, and the key
+/// spans its documents lie between.
+type LocalStatistics = (Vec<teseladb_columns::record_batch::RecordBatch>, Vec<(Vec<u8>, Vec<u8>)>);
+
 /// Row groups of released files the fragments of this node read, answered from their statistics and pruned, since
 /// the process started.
 static GROUPS_READ: AtomicU64 = AtomicU64::new(0);
@@ -392,7 +396,7 @@ impl ArchivePlan {
         span: &KeySpan,
         schema: &SchemaRef,
         batch_rows: usize,
-    ) -> Option<(Vec<teseladb_columns::record_batch::RecordBatch>, Vec<(Vec<u8>, Vec<u8>)>)> {
+    ) -> Option<LocalStatistics> {
         let read = backend.sql_read_mark()?;
         let (rule, hidden) = self.hidden(read);
         let keys = (span.start.as_slice(), span.end.as_slice());
@@ -1008,7 +1012,7 @@ mod tests {
         // Another statement's work on the same shard while the store does not answer.
         let (other_tx, other) = mpsc::sync_channel(1);
         let asked = Instant::now();
-        assert!(wait::post(0, Box::new(move || drop(other_tx.send(Instant::now())))));
+        assert!(wait::post(0, Box::new(move || other_tx.send(Instant::now()).unwrap_or(()))));
         let ran = other.recv_timeout(LIMIT).expect("the shard ran other work");
         assert!(
             ran.duration_since(asked) < DELAY / 2,

@@ -457,7 +457,8 @@ mod tests {
         let pki = shared_ring(&[9; 32], mode);
         let maker = Holder { node: NodeId(1), own: Some(&own), shared: Some(&pki) };
         let mut keys = ArchiveKeys::default();
-        apply(&mut keys, &new_key(&keys, &maker, &[3; 32]).expect("a key"));
+        let key = new_key(&keys, &maker, &[3; 32]).expect("a key");
+        apply(&mut keys, &key);
         let bare = Holder { node: NodeId(1), own: None, shared: None };
         let (rings, record) = take(&keys, &bare);
         assert!(rings.by_id.is_empty() && record.is_empty());

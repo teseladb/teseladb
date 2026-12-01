@@ -75,7 +75,7 @@ fn the_followed_addresses_and_users_are_bounded() {
     // Once the old windows ended, they make room.
     f.failed(Some("new"), None, WINDOW_MS);
     assert_eq!(f.followed(), 1);
-    assert!(MAX_ADDRESSES + MAX_USERS <= MAX_KEYS);
+    const { assert!(MAX_ADDRESSES + MAX_USERS <= MAX_KEYS) };
 }
 
 /// Security review R54: a client with many addresses (an IPv6 network) fills the addresses the table follows; the
