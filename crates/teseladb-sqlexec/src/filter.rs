@@ -212,5 +212,6 @@ mod tests {
         input.push(INPUT, batch(2));
         assert!(matches!(filter.step(&mut Budget::new(0), &mut input, &env), Step::Yield));
         assert_eq!((filter.inputs(), filter.name()), (1, "Filter"));
+        assert_eq!(filter.schema(), schema());
     }
 }
