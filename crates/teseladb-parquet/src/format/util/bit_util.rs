@@ -80,24 +80,11 @@ pub trait BitPacking {
     where
         Self: Sized;
 
-    /// Packs all complete `BATCH_SIZE` blocks in `input` into `output`.
+    /// Packs all complete `BATCH_SIZE` blocks in `input` into `output`. Every implementation packs its blocks
+    /// with the routine of its width, so there is no default.
     fn pack_batches(input: &[Self], output: &mut [u8], num_bits: usize)
     where
-        Self: Sized,
-    {
-        if num_bits == 0 {
-            return;
-        }
-        let block_bytes = num_bits * Self::BATCH_SIZE / 8;
-        let blocks = input.len() / Self::BATCH_SIZE;
-        assert!(output.len() >= blocks * block_bytes);
-        #[expect(clippy::chunks_exact_to_as_chunks)]
-        // Requires using an associated constant in const operations: generic_const_exprs
-        let input_chunks = input.chunks_exact(Self::BATCH_SIZE);
-        for (input, output) in input_chunks.zip(output.chunks_exact_mut(block_bytes)) {
-            Self::pack_batch(input, output, num_bits);
-        }
-    }
+        Self: Sized;
 }
 
 macro_rules! from_le_bytes {
@@ -1824,6 +1811,69 @@ mod tests {
             let v = reader.get_zigzag_vlq_int().expect("get_zigzag_vlq_int() should return OK");
             assert_eq!(v as i32, values[i], "[{}]: expected {} but got {}", i, values[i], v);
         });
+    }
+
+    #[test]
+    fn every_plain_type_is_read_from_its_little_endian_bytes() {
+        assert_eq!(f32::try_from_le_slice(&1.5f32.to_le_bytes()).unwrap(), 1.5);
+        assert_eq!(<f32 as FromBytes>::from_le_bytes(2.5f32.to_le_bytes()), 2.5);
+        assert_eq!(f64::try_from_le_slice(&1.5f64.to_le_bytes()).unwrap(), 1.5);
+        assert_eq!(<f64 as FromBytes>::from_le_bytes(2.5f64.to_le_bytes()), 2.5);
+        assert!(f64::try_from_le_slice(&[0; 4]).is_err(), "four bytes are no double");
+        assert!(bool::try_from_le_slice(&[1]).unwrap());
+        let words = [1u8, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0];
+        assert_eq!(<Int96 as FromBytes>::from_le_bytes(words).data(), &[1, 2, 3]);
+        assert_eq!(Int96::try_from_le_slice(&words).unwrap().data(), &[1, 2, 3]);
+        assert!(Int96::try_from_le_slice(&words[..11]).is_err());
+        assert_eq!(ByteArray::try_from_le_slice(b"ab").unwrap().data(), b"ab");
+        assert_eq!(<ByteArray as FromBytes>::from_le_bytes(b"cd".to_vec()).data(), b"cd");
+        assert_eq!(FixedLenByteArray::try_from_le_slice(b"ef").unwrap().data(), b"ef");
+        assert_eq!(<FixedLenByteArray as FromBytes>::from_le_bytes(b"gh".to_vec()).data(), b"gh");
+    }
+
+    /// Each width packs a batch and its blocks to the bits a reader gets back, the signed ones through their
+    /// unsigned twins and booleans one bit each.
+    #[test]
+    fn every_bit_packed_type_packs_a_batch_and_its_blocks_that_read_back() {
+        fn round<T: BitPacking + Copy + PartialEq + Debug>(values: &[T], num_bits: usize) {
+            let n = T::BATCH_SIZE;
+            let mut one = vec![0u8; num_bits * n / 8];
+            T::pack_batch(&values[..n], &mut one, num_bits);
+            let mut blocks = vec![0u8; num_bits * values.len() / 8];
+            T::pack_batches(values, &mut blocks, num_bits);
+            assert_eq!(&blocks[..one.len()], &one[..]);
+            let mut back = vec![T::from_u64(0); values.len()];
+            for (block, out) in blocks.chunks(one.len()).zip(back.chunks_mut(n)) {
+                T::unpack_batch(block, out, num_bits);
+            }
+            assert_eq!(back, values);
+        }
+        let small: Vec<u64> = (0..128).map(|i| i % 8).collect();
+        round(&small.iter().map(|v| *v as u8).collect::<Vec<_>>(), 3);
+        round(&small.iter().map(|v| *v as u16).collect::<Vec<_>>(), 3);
+        round(&small.iter().map(|v| *v as u32).collect::<Vec<_>>(), 3);
+        round(&small, 3);
+        round(&small.iter().map(|v| *v as i8).collect::<Vec<_>>(), 3);
+        round(&small.iter().map(|v| *v as i16).collect::<Vec<_>>(), 3);
+        round(&small.iter().map(|v| *v as i32).collect::<Vec<_>>(), 3);
+        round(&small.iter().map(|v| *v as i64).collect::<Vec<_>>(), 3);
+        round(&small.iter().map(|v| v % 2 == 1).collect::<Vec<_>>(), 1);
+        assert!(bool::from_u64(2) && !bool::from_u64(0));
+        assert_eq!(true.to_u64(), 1);
+    }
+
+    #[test]
+    fn the_byte_offset_of_a_writer_is_what_it_flushed() {
+        let mut writer = BitWriter::new(8);
+        assert_eq!(writer.byte_offset(), 0);
+        writer.put_aligned(7u16, 2);
+        assert_eq!(writer.byte_offset(), 2);
+    }
+
+    #[test]
+    fn counting_a_value_that_one_bit_cannot_hold_matches_nothing() {
+        let mut reader = BitReader::from(vec![0b1010_1010]);
+        assert_eq!(reader.skip_and_count(8, 1, 2u8), (0, 8));
     }
 
     #[test]
