@@ -523,6 +523,10 @@ impl ContentDefinedChunker {
 
     #[cfg(debug_assertions)]
     fn validate_chunks(&self, chunks: &[CdcChunk], num_levels: usize, total_values: usize) {
+        if num_levels == 0 && total_values == 0 {
+            assert!(chunks.is_empty(), "no levels make no chunk");
+            return;
+        }
         assert!(!chunks.is_empty(), "chunks must be non-empty");
 
         let first = &chunks[0];
