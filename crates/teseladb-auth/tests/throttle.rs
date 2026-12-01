@@ -2,8 +2,8 @@
 //! address, for a window, and with a bounded memory.
 
 use teseladb_auth::throttle::{
-    FailedLogins, MAX_FAILURES_PER_ADDRESS, MAX_FAILURES_PER_USER, MAX_KEYS, WINDOW_MS, address_of,
-    user_key,
+    FailedLogins, MAX_ADDRESSES, MAX_FAILURES_PER_ADDRESS, MAX_FAILURES_PER_USER, MAX_KEYS,
+    MAX_USERS, WINDOW_MS, address_of, user_key,
 };
 
 #[test]
@@ -65,16 +65,53 @@ fn failures_after_the_window_start_a_new_one() {
 #[test]
 fn the_followed_addresses_and_users_are_bounded() {
     let mut f = FailedLogins::new();
-    for i in 0..MAX_KEYS {
+    for i in 0..MAX_ADDRESSES {
         f.failed(Some(&format!("{i}")), None, 0);
     }
-    assert_eq!(f.followed(), MAX_KEYS);
+    assert_eq!(f.followed(), MAX_ADDRESSES);
     // Full and every window still open: a new address is not followed.
     f.failed(Some("new"), None, 1);
-    assert_eq!(f.followed(), MAX_KEYS);
+    assert_eq!(f.followed(), MAX_ADDRESSES);
     // Once the old windows ended, they make room.
     f.failed(Some("new"), None, WINDOW_MS);
     assert_eq!(f.followed(), 1);
+    assert!(MAX_ADDRESSES + MAX_USERS <= MAX_KEYS);
+}
+
+/// Security review R54: a client with many addresses (an IPv6 network) fills the addresses the table follows; the
+/// users keep their own room, so a user it then guesses from new addresses is still refused after its failures.
+#[test]
+fn a_flood_of_addresses_leaves_the_users_followed() {
+    let mut f = FailedLogins::new();
+    for i in 0..MAX_ADDRESSES {
+        f.failed(Some(&format!("10.{}.{}.{}", i >> 16, (i >> 8) & 0xff, i & 0xff)), None, 0);
+    }
+    let ana = user_key("ana", "admin");
+    for i in 0..MAX_FAILURES_PER_USER {
+        f.failed(Some(&format!("2001:db8:{i:x}::1")), Some(&ana), 1);
+    }
+    assert!(f.refuses(Some("2001:db8:ffff::1"), Some(&ana), 2), "the user is still followed");
+}
+
+/// Security review R54: the addresses of one IPv6 `/64` are one client's, and count together.
+#[test]
+fn the_addresses_of_one_ipv6_block_count_together() {
+    let mut f = FailedLogins::new();
+    for i in 0..MAX_FAILURES_PER_ADDRESS {
+        f.failed(Some(&format!("2001:db8:0:7:{i:x}::1")), None, 0);
+    }
+    assert!(f.refuses(Some("2001:db8::7:abcd:0:0:1"), None, 1), "the same /64");
+    assert!(
+        f.refuses(Some("2001:0db8:0000:0007::9%eth0"), None, 1),
+        "written in full, with a zone"
+    );
+    assert!(!f.refuses(Some("2001:db8:0:8::1"), None, 1), "another /64");
+    // An IPv4 address written as IPv6 is that IPv4 address.
+    for _ in 0..MAX_FAILURES_PER_ADDRESS {
+        f.failed(Some("::ffff:10.0.0.9"), None, 0);
+    }
+    assert!(f.refuses(Some("10.0.0.9"), None, 1));
+    assert!(!f.refuses(Some("10.0.0.8"), None, 1));
 }
 
 #[test]

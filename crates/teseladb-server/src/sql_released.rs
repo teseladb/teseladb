@@ -197,6 +197,7 @@ pub(crate) fn archive_plan(
             schema_version: 0,
             bytes,
             rows: Some(f.rows),
+            checksum: Some(f.checksum),
         });
     }
     if files.is_empty() && pruned == 0 {
@@ -622,10 +623,55 @@ impl Operator for ArchiveFetch {
 mod tests {
     use super::*;
 
+    fn span(start: &[u8], end: &[u8]) -> Span {
+        (start.to_vec(), end.to_vec())
+    }
+
+    /// `a` clipped to the range `[start, end)`.
+    fn within(a: &Span, start: &[u8], end: &[u8]) -> Option<Span> {
+        clip(a, (start, end))
+    }
+
+    #[test]
+    fn a_span_clipped_to_a_range_keeps_the_keys_both_hold() {
+        assert_eq!(within(&span(b"a", b"m"), b"c", b"z"), Some(span(b"c", b"m")));
+        assert_eq!(within(&span(b"d", b"f"), b"a", b"z"), Some(span(b"d", b"f")));
+    }
+
+    #[test]
+    fn open_ends_take_the_other_s_end_or_stay_open() {
+        assert_eq!(within(&span(b"a", b""), b"c", b""), Some(span(b"c", b"")));
+        assert_eq!(within(&span(b"a", b""), b"c", b"k"), Some(span(b"c", b"k")));
+        assert_eq!(within(&span(b"a", b"k"), b"c", b""), Some(span(b"c", b"k")));
+    }
+
+    #[test]
+    fn spans_that_share_no_key_or_only_touch_give_none() {
+        assert_eq!(within(&span(b"a", b"c"), b"d", b"z"), None);
+        assert_eq!(within(&span(b"a", b"c"), b"c", b"z"), None, "an end is not in its span");
+        assert_eq!(within(&span(b"x", b""), b"a", b"c"), None);
+    }
+
+    #[test]
+    fn a_key_is_inside_from_the_start_up_to_but_not_at_the_end() {
+        let s = span(b"c", b"f");
+        assert!(inside(&s, b"c"));
+        assert!(inside(&s, b"e\xff"));
+        assert!(!inside(&s, b"f"));
+        assert!(!inside(&s, b"b"));
+        let open = span(b"c", b"");
+        assert!(inside(&open, b"\xff\xff"), "an empty end is no end");
+        assert!(!inside(&open, b"a"));
+    }
+
     fn plan() -> ArchivePlan {
         let released = Released { field: "t".into(), bucketed: false, files: Vec::new() };
         ArchivePlan {
-            side: LocalSide { released, spans: Vec::new(), keys: Rc::new(RefCell::new(Vec::new())) },
+            side: LocalSide {
+                released,
+                spans: Vec::new(),
+                keys: Rc::new(RefCell::new(Vec::new())),
+            },
             files: Vec::new(),
             store: Arc::new(ArchiveFiles::new(crate::archive_job::ArchiveConfig::default())),
             stored: Vec::new(),

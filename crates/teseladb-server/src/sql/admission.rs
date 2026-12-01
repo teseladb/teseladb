@@ -226,4 +226,42 @@ mod tests {
         assert_eq!(q.release(1), vec![3]);
         assert!(!q.leave(3), "it had its place");
     }
+
+    #[test]
+    fn a_release_on_an_empty_queue_never_counts_below_zero() {
+        let mut q = Queue::default();
+        assert_eq!(q.release(1), Vec::<u64>::new());
+        assert_eq!((q.running(), q.waiting()), (0, 0));
+        assert!(q.arrive(1, 1), "the place is free");
+    }
+
+    #[test]
+    fn a_lower_limit_grants_nobody_until_the_running_fall_under_it() {
+        let mut q = Queue::default();
+        assert!(q.arrive(1, 3));
+        assert!(q.arrive(2, 3));
+        assert!(q.arrive(3, 3));
+        assert!(!q.arrive(4, 3));
+        // `sqlMaxConcurrentStatements` lowered to 1 while three run.
+        assert_eq!(q.release(1), Vec::<u64>::new());
+        assert_eq!(q.release(1), Vec::<u64>::new());
+        assert_eq!(q.release(1), vec![4]);
+    }
+
+    #[test]
+    fn a_statement_not_in_the_queue_does_not_leave_it() {
+        let mut q = Queue::default();
+        assert!(!q.leave(9));
+        assert_eq!(q.waiting(), 0);
+    }
+
+    #[test]
+    fn the_places_are_the_parameter_s_when_positive_else_at_least_one() {
+        let set = SqlParams { max_concurrent_statements: 5, ..SqlParams::default() };
+        assert_eq!(limit_of(&set), 5);
+        let unset = SqlParams { max_concurrent_statements: 0, ..SqlParams::default() };
+        assert!(limit_of(&unset) >= 1, "one per core, never none");
+        let negative = SqlParams { max_concurrent_statements: -3, ..SqlParams::default() };
+        assert_eq!(limit_of(&negative), limit_of(&unset), "a negative value is unset");
+    }
 }

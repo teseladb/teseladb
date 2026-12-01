@@ -549,4 +549,147 @@ mod tests {
         assert_eq!(env.memory.limit(), 1 << 20, "the account it was given");
         assert_eq!(env.seed(), 7);
     }
+
+    #[test]
+    fn a_statement_with_no_deadline_and_no_kill_may_step() {
+        let control = Control::new(None);
+        assert_eq!(control.deadline(), None);
+        assert!(control.check().is_ok());
+    }
+
+    #[test]
+    fn a_raised_killer_ends_the_statement_with_interrupted() {
+        let control = Control::new(None);
+        control.killer().store(true, Ordering::Release);
+        let error = control.check().expect_err("killed");
+        assert_eq!(
+            teseladb_sqlexec::error::code_of(&error),
+            Some(teseladb_sqlexec::error::INTERRUPTED)
+        );
+    }
+
+    #[test]
+    fn the_flag_given_to_with_killer_is_the_one_its_killer_raises() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let control = Control::with_killer(None, Arc::clone(&flag));
+        assert!(control.check().is_ok());
+        flag.store(true, Ordering::Release);
+        assert!(control.killer().load(Ordering::Acquire), "the same flag");
+        assert!(control.check().is_err());
+    }
+
+    #[test]
+    fn a_passed_deadline_ends_the_statement_with_max_time_ms_expired() {
+        let past = Instant::now();
+        let control = Control::new(Some(past));
+        assert_eq!(control.deadline(), Some(past));
+        let error = control.check().expect_err("past its deadline");
+        assert_eq!(
+            teseladb_sqlexec::error::code_of(&error),
+            Some(teseladb_sqlexec::error::MAX_TIME_MS_EXPIRED)
+        );
+    }
+
+    #[test]
+    fn a_kill_wins_over_a_passed_deadline() {
+        let control = Control::new(Some(Instant::now()));
+        control.killer().store(true, Ordering::Release);
+        let error = control.check().expect_err("killed");
+        assert_eq!(
+            teseladb_sqlexec::error::code_of(&error),
+            Some(teseladb_sqlexec::error::INTERRUPTED)
+        );
+    }
+
+    #[test]
+    fn a_far_deadline_lets_the_statement_step() {
+        let control = Control::new(Some(Instant::now() + Duration::from_secs(3_600)));
+        assert!(control.check().is_ok());
+    }
+
+    #[test]
+    fn the_step_budget_is_the_parameter_s_microseconds_in_units() {
+        let params = SqlParams { step_budget_micros: 200, ..SqlParams::default() };
+        let options = StepOptions::of(&params);
+        assert_eq!(options.budget, Duration::from_micros(200));
+        assert_eq!(options.units(), 200 * UNITS_PER_MICRO);
+    }
+
+    #[test]
+    fn a_negative_step_budget_becomes_one_microsecond() {
+        let params = SqlParams { step_budget_micros: -5, ..SqlParams::default() };
+        let options = StepOptions::of(&params);
+        assert_eq!(options.budget, Duration::from_micros(1));
+        assert_eq!(options.units(), UNITS_PER_MICRO);
+    }
+
+    #[test]
+    fn a_step_of_no_budget_still_has_one_unit_of_work() {
+        let options = StepOptions { budget: Duration::ZERO };
+        assert_eq!(options.units(), 1, "a step always makes progress");
+    }
+
+    #[test]
+    fn a_huge_step_budget_saturates_its_units() {
+        let options = StepOptions { budget: Duration::from_secs(u64::MAX) };
+        assert_eq!(options.units(), u64::MAX);
+    }
+
+    #[test]
+    fn the_batch_rows_are_the_parameter_s_or_the_default_of_the_node_s_kind() {
+        let unset = SqlParams { batch_rows: 0, ..SqlParams::default() };
+        assert_eq!(batch_rows(&unset, false), REACTOR_BATCH_ROWS);
+        assert_eq!(batch_rows(&unset, true), FOLD_BATCH_ROWS);
+        let negative = SqlParams { batch_rows: -1, ..SqlParams::default() };
+        assert_eq!(batch_rows(&negative, false), REACTOR_BATCH_ROWS, "a negative value is unset");
+        let set = SqlParams { batch_rows: 300, ..SqlParams::default() };
+        assert_eq!(batch_rows(&set, false), 300);
+        assert_eq!(batch_rows(&set, true), 300, "the parameter set by hand wins");
+    }
+
+    #[test]
+    fn a_statement_s_environment_takes_the_node_s_limits() {
+        let params =
+            SqlParams { statement_memory_bytes: 8_192, batch_rows: 256, ..SqlParams::default() };
+        let env = statement_env(1_000, 3, &params);
+        assert_eq!(env.operator_memory_limit, 8_192);
+        assert_eq!(env.batch_rows, 256);
+        assert_eq!(env.client_batch_rows, Some(256));
+        assert_eq!(env.seed(), 3);
+        assert_eq!(env.now_micros(), 1_000);
+    }
+
+    #[test]
+    fn a_negative_memory_limit_leaves_the_operators_unbounded() {
+        let params =
+            SqlParams { statement_memory_bytes: -1, batch_rows: 64, ..SqlParams::default() };
+        let env = statement_env(0, 0, &params);
+        assert_eq!(env.operator_memory_limit, usize::MAX);
+        let fragment = fragment_env(
+            teseladb_sqlexec::operator::FunctionEnv::new(
+                DateTime::from_timestamp_nanos(0),
+                0,
+                None,
+            ),
+            0,
+            &params,
+            MemoryAccount::new(1),
+        );
+        assert_eq!(fragment.operator_memory_limit, usize::MAX);
+        assert_eq!(fragment.batch_rows, 1, "a batch has at least one row");
+    }
+
+    #[test]
+    fn an_unset_batch_size_gives_the_client_no_batch_of_its_own() {
+        let params = SqlParams { batch_rows: 0, ..SqlParams::default() };
+        assert_eq!(statement_env(0, 0, &params).client_batch_rows, None);
+    }
+
+    #[test]
+    fn a_yield_point_outside_an_engine_thread_is_only_counted() {
+        let before = yield_points();
+        yield_point();
+        yield_point();
+        assert_eq!(yield_points(), before + 2);
+    }
 }

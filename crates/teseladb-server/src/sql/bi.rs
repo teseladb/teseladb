@@ -93,6 +93,9 @@ pub struct BiEngine {
     /// The user and authentication database the last start asked credentials for: what a failed authentication
     /// records.
     asked: Option<(String, String)>,
+    /// Whether the user of [`BiEngine::asked`] exists with SCRAM-SHA-256 credentials: only such a user's failures
+    /// count for it in the limit of failed password attempts, so that made-up names take no room there.
+    asked_exists: bool,
     /// The client's address (its IP, without the port), which the limit of failed password attempts follows.
     address: String,
     /// The session's `statement_timeout`, sent as the `maxTimeMS` of each statement; `None` without one. Read again
@@ -153,6 +156,7 @@ impl BiEngine {
             settings_given: false,
             pending: None,
             asked: None,
+            asked_exists: false,
             address,
             timeout_ms: None,
             reported: Vec::new(),
@@ -176,6 +180,12 @@ impl BiEngine {
     #[must_use]
     pub fn asked(&self) -> Option<&(String, String)> {
         self.asked.as_ref()
+    }
+
+    /// Whether the user the start asked for exists with SCRAM-SHA-256 credentials.
+    #[must_use]
+    pub fn asked_exists(&self) -> bool {
+        self.asked_exists
     }
 
     fn database(session: &SessionInfo) -> &str {
@@ -384,6 +394,8 @@ fn announced(sql: &str, columns: &[Column]) -> (Vec<BiColumn>, usize, usize) {
 impl Engine for BiEngine {
     fn credentials(&mut self, user: &str, auth_source: &str) -> Option<Credentials> {
         self.asked = Some((user.to_owned(), auth_source.to_owned()));
+        let credentials = self.exec.borrow_mut().scram_credentials(user, auth_source);
+        self.asked_exists = credentials.is_some();
         // An address or a user past its failed attempts gets the credentials of a user that does not exist: the
         // exchange goes on and fails with the same 28P01, right password or not, and tells nothing of the limit.
         let key = teseladb_auth::throttle::user_key(user, auth_source);
@@ -394,7 +406,7 @@ impl Engine for BiEngine {
         if refused {
             return None;
         }
-        self.exec.borrow_mut().scram_credentials(user, auth_source)
+        credentials
     }
 
     fn describe(
@@ -647,5 +659,98 @@ mod tests {
         {
             assert_eq!(shown_variable(list), None, "{list}");
         }
+    }
+
+    fn failure(code: i32, message: &str) -> Failure {
+        Failure { code, message: message.to_owned(), sql_state: None, labels: Vec::new() }
+    }
+
+    #[test]
+    fn a_statement_cut_by_its_client_says_so_and_lowers_the_flag() {
+        let cancel = AtomicBool::new(true);
+        let error = statement_error(&failure(50, "operation exceeded time limit"), &cancel, "x");
+        assert_eq!(error.code, sqlstate::QUERY_CANCELED);
+        assert_eq!(error.message, CANCELLED_BY_USER);
+        assert!(!cancel.load(Ordering::Relaxed), "the flag is lowered for the next statement");
+    }
+
+    #[test]
+    fn a_statement_cut_by_its_time_says_it_was_the_timeout() {
+        let cancel = AtomicBool::new(false);
+        let error = statement_error(&failure(50, "operation exceeded time limit"), &cancel, "x");
+        assert_eq!(error.code, sqlstate::QUERY_CANCELED);
+        assert_eq!(error.message, CANCELLED_BY_TIMEOUT);
+    }
+
+    #[test]
+    fn an_error_that_is_not_a_cut_keeps_its_own_state_and_leaves_the_flag() {
+        let cancel = AtomicBool::new(true);
+        let error = statement_error(
+            &failure(9, "Expected: an expression, found: FROM at Line: 1, Column: 8"),
+            &cancel,
+            "SELECT FROM t",
+        );
+        assert_eq!((error.code, error.position), (sqlstate::SYNTAX_ERROR, Some(8)));
+        assert!(cancel.load(Ordering::Relaxed), "a cancellation still pending is not taken");
+    }
+
+    #[test]
+    fn a_place_of_line_or_column_zero_or_past_the_line_is_no_place() {
+        assert_eq!(position_of("at Line: 0, Column: 1", "SELECT 1"), None);
+        assert_eq!(position_of("at Line: 1, Column: 0", "SELECT 1"), None);
+        // Just past the end of the line is a place (an unexpected end); further is not.
+        assert_eq!(position_of("at Line: 1, Column: 9", "SELECT 1"), Some(9));
+        assert_eq!(position_of("at Line: 1, Column: 10", "SELECT 1"), None);
+        assert_eq!(position_of("at Line: x, Column: 1", "SELECT 1"), None);
+        assert_eq!(position_of("at Line: 1, Column: ", "SELECT 1"), None);
+        assert_eq!(position_of("at Line: 1 Column: 2", "SELECT 1"), None);
+    }
+
+    #[test]
+    fn the_last_place_of_a_message_is_the_one_taken() {
+        let message = "near Line: 1, Column: 1: Expected x at Line: 1, Column: 3";
+        assert_eq!(position_of(message, "SELECT"), Some(3));
+    }
+
+    #[test]
+    fn the_tag_of_a_statement_is_its_first_word_upper_case() {
+        assert_eq!(first_word("  set  x = 1"), "SET");
+        assert_eq!(first_word("reset all"), "RESET");
+        assert_eq!(first_word(""), "");
+        assert_eq!(first_word("   "), "");
+    }
+
+    #[test]
+    fn an_empty_statement_or_a_discard_of_plans_change_what_they_say() {
+        assert_eq!(variables_change(""), VariablesChange::None);
+        assert_eq!(variables_change("DISCARD PLANS"), VariablesChange::Some);
+        assert_eq!(
+            variables_change("SET ALL = 1"),
+            VariablesChange::Some,
+            "only RESET and DISCARD"
+        );
+    }
+
+    #[test]
+    fn a_show_without_a_name_or_of_a_quoted_name_is_read_as_it_is_written() {
+        assert_eq!(shown_variable("SHOW"), None);
+        assert_eq!(shown_variable("SHOW \"search_path\"").as_deref(), Some("search_path"));
+        assert_eq!(shown_variable("show  all"), None);
+    }
+
+    #[test]
+    fn the_columns_of_any_other_answer_are_announced_as_they_are() {
+        let col = |name: &str| Column { name: name.to_owned(), type_text: "Utf8".to_owned() };
+        let rows = [col("a"), col("b")];
+        let (columns, skip, blank) = announced("SELECT a, b FROM t", &rows);
+        let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!((names, skip, blank), (vec!["a", "b"], 0, 0));
+        // A `SHOW` of a variable whose answer is not the session's `name` and `value` keeps its columns.
+        let (columns, skip, blank) = announced("SHOW DateStyle", &rows);
+        assert_eq!((columns.len(), skip, blank), (2, 0, 0));
+        let shown = [col("name"), col("value")];
+        assert!(is_name_and_value(&shown));
+        assert!(!is_name_and_value(&[col("value"), col("name")]));
+        assert!(!is_name_and_value(&shown[..1]));
     }
 }

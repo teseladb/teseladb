@@ -287,3 +287,103 @@ fn a_validator_property_that_may_be_null_takes_the_type_of_its_other_values()
     assert_eq!(field(&schema, "code"), None, "code with scope is read through _doc");
     Ok(())
 }
+
+fn decimal(text: &str) -> Value {
+    Value::Decimal128(text.parse::<teseladb_bson::Decimal128>().expect("a decimal"))
+}
+
+#[test]
+fn a_sampled_field_of_documents_and_scalars_or_of_arrays_and_scalars_has_no_column() {
+    let samples = vec![
+        doc(vec![
+            ("mixed_doc", Value::Document(doc(vec![("k", Value::Int32(1))]))),
+            ("mixed_list", Value::Array(vec![Value::Int32(1)])),
+            ("doc_and_list", Value::Document(doc(vec![("k", Value::Int32(1))]))),
+        ]),
+        doc(vec![
+            ("mixed_doc", Value::Int32(2)),
+            ("mixed_list", Value::String("x".into())),
+            ("doc_and_list", Value::Array(vec![Value::Int32(1)])),
+        ]),
+    ];
+    let schema = sample_schema(&samples);
+    assert_eq!(field(&schema, "mixed_doc"), None);
+    assert_eq!(field(&schema, "mixed_list"), None);
+    assert_eq!(field(&schema, "doc_and_list"), None);
+}
+
+#[test]
+fn a_sampled_field_with_a_value_of_no_column_type_has_no_column() {
+    let samples = vec![
+        doc(vec![("t", Value::Timestamp { time: 1, increment: 1 })]),
+        doc(vec![("t", Value::Int32(1))]),
+    ];
+    assert_eq!(field(&sample_schema(&samples), "t"), None);
+    let only = sample_schema(&[doc(vec![("r", Value::Timestamp { time: 1, increment: 1 })])]);
+    assert_eq!(field(&only, "r"), None);
+}
+
+#[test]
+fn an_array_of_nulls_or_with_no_elements_has_no_column_and_a_list_of_lists_nests() {
+    let samples = vec![doc(vec![
+        ("nulls", Value::Array(vec![Value::Null, Value::Undefined])),
+        ("empty", Value::Array(Vec::new())),
+        ("nested", Value::Array(vec![Value::Array(vec![Value::Double(1.5)])])),
+    ])];
+    let schema = sample_schema(&samples);
+    assert_eq!(field(&schema, "nulls"), None);
+    assert_eq!(field(&schema, "empty"), None);
+    let inner = DataType::new_list(DataType::Float64, true);
+    assert_eq!(
+        field(&schema, "nested").map(Field::data_type),
+        Some(&DataType::new_list(inner, true))
+    );
+}
+
+#[test]
+fn the_fields_of_a_sampled_subdocument_without_a_column_are_left_out_of_its_struct() {
+    let samples = vec![
+        doc(vec![(
+            "sub",
+            Value::Document(doc(vec![("a", Value::Int32(1)), ("b", Value::Boolean(true))])),
+        )]),
+        doc(vec![(
+            "sub",
+            Value::Document(doc(vec![("b", Value::String("x".into())), ("c", Value::Null)])),
+        )]),
+    ];
+    let schema = sample_schema(&samples);
+    assert_eq!(
+        field(&schema, "sub").map(Field::data_type),
+        Some(&DataType::Struct(Fields::from(vec![Field::new("a", DataType::Int64, true)]))),
+        "b mixes a flag and a text; c has no value"
+    );
+}
+
+#[test]
+fn a_sampled_decimal_is_a_text_alone_or_with_texts_a_double_with_numbers_and_nothing_with_flags() {
+    let field_of = |values: Vec<Value>| {
+        let samples: Vec<Document> = values.into_iter().map(|v| doc(vec![("d", v)])).collect();
+        field(&sample_schema(&samples), "d").map(|f| f.data_type().clone())
+    };
+    assert_eq!(field_of(vec![decimal("1.5")]), Some(DataType::Utf8));
+    assert_eq!(field_of(vec![decimal("1.5"), Value::Int64(2)]), Some(DataType::Float64));
+    assert_eq!(
+        field_of(vec![decimal("1.5"), Value::String("a".into()), Value::Int32(3)]),
+        Some(DataType::Utf8)
+    );
+    assert_eq!(field_of(vec![decimal("1.5"), Value::Boolean(true)]), None);
+}
+
+#[test]
+fn an_empty_sample_has_only_the_id_and_the_document() {
+    let table = sample_schema(&[]).table_schema();
+    let names: Vec<&str> = table.fields().iter().map(|f| f.name().as_str()).collect();
+    assert_eq!(names, vec![ID_COLUMN, DOC_COLUMN]);
+}
+
+#[test]
+fn dates_and_numbers_have_no_common_column() {
+    let samples = vec![doc(vec![("w", Value::DateTime(0))]), doc(vec![("w", Value::Int32(1))])];
+    assert_eq!(field(&sample_schema(&samples), "w"), None, "a date is no number nor a text");
+}

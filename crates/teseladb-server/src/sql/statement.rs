@@ -232,11 +232,8 @@ pub fn open(
         return Err(command_error(&e));
     }
     let options = StepOptions::of(&job.params);
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "a share is a small number of the parameter's range"
-    )]
-    let shares = job.params.shares as f32;
+    // On a node dedicated to reads the group meets no competition (FR-082), as for a statement run whole.
+    let shares = driver::group_shares(&job.params, driver::dedicated());
     let (seed, credit) =
         (job.seed, u64::try_from(job.params.exchange_credit_bytes).unwrap_or(1 << 20));
     // Both channels are made on this shard, where the statement's thread runs: their receivers stay here.

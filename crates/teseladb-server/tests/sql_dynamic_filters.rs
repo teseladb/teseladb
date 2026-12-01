@@ -424,3 +424,161 @@ fn a_filter_reaches_the_scan_under_a_partial_half_only_where_it_drops_whole_grou
     limited.scan.limit = Some(10);
     assert_eq!(bound.on_scan(&limited), None);
 }
+
+fn bytes_of(doc: teseladb_bson::Document) -> Vec<u8> {
+    doc.to_bytes().expect("a document")
+}
+
+#[test]
+fn bytes_and_typed_values_read_back_as_they_were_written() {
+    let written = DynamicFilter {
+        column: "b".into(),
+        low: Some(Literal::Binary(vec![0, 1, 2])),
+        high: Some(Literal::Typed { data_type: "Date32".into(), row: vec![9, 8, 7] }),
+        values: None,
+    };
+    let bytes = written.encode().expect("encoded");
+    assert_eq!(DynamicFilter::decode("b", &bytes).expect("decoded"), written);
+}
+
+#[test]
+fn a_filter_with_a_32_bit_integer_reads_as_a_64_bit_one() {
+    use teseladb_bson::{Document, Value};
+    let bytes = bytes_of(Document::new().with("lo", Value::Int32(5)));
+    let filter = DynamicFilter::decode("n", &bytes).expect("decoded");
+    assert_eq!(filter.low, Some(Literal::Int64(5)));
+    assert_eq!((filter.high, filter.values), (None, None));
+}
+
+#[test]
+fn a_filter_whose_list_is_not_an_array_is_refused() {
+    use teseladb_bson::{Document, Value};
+    let bytes = bytes_of(Document::new().with("in", Value::Int64(1)));
+    DynamicFilter::decode("n", &bytes).expect_err("a list that is no array");
+}
+
+#[test]
+fn a_filter_with_a_value_of_a_kind_no_literal_has_is_refused() {
+    use teseladb_bson::{Document, Value};
+    let date = bytes_of(Document::new().with("hi", Value::DateTime(0)));
+    DynamicFilter::decode("n", &date).expect_err("a date is no literal");
+    let listed = bytes_of(Document::new().with("in", vec![Value::Int64(1), Value::DateTime(0)]));
+    DynamicFilter::decode("n", &listed).expect_err("one bad value spoils the list");
+}
+
+#[test]
+fn a_typed_value_without_its_type_or_its_row_is_refused() {
+    use teseladb_bson::{Document, Value};
+    let no_row = Document::new().with("t", "Date32");
+    DynamicFilter::decode("n", &bytes_of(Document::new().with("lo", no_row))).expect_err("no row");
+    let no_type = Document::new().with("row", Value::Binary { subtype: 0, bytes: vec![1] });
+    DynamicFilter::decode("n", &bytes_of(Document::new().with("lo", no_type)))
+        .expect_err("no type");
+    let text_row = Document::new().with("t", "Date32").with("row", "x");
+    DynamicFilter::decode("n", &bytes_of(Document::new().with("lo", text_row)))
+        .expect_err("a row that is no bytes");
+}
+
+#[test]
+fn an_empty_filter_document_has_no_bound_and_keeps_every_row() {
+    let filter =
+        DynamicFilter::decode("n", &bytes_of(teseladb_bson::Document::new())).expect("decoded");
+    assert_eq!(filter, DynamicFilter { column: "n".into(), low: None, high: None, values: None });
+    assert_eq!(ints(&filter.apply(&batch()).expect("applied")), (0..10).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_filter_on_a_column_the_batch_lacks_keeps_every_row() {
+    let filter = filter("absent", Some(Literal::Int64(3)), Some(Literal::Int64(4)));
+    assert_eq!(ints(&filter.apply(&batch()).expect("applied")), (0..10).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_bound_of_another_kind_or_null_or_nan_is_left_out_and_keeps_its_rows() {
+    // A text bound on a number column: SQL would cast the key, so the bound keeps every row.
+    let text = filter("n", Some(Literal::Utf8("5".into())), Some(Literal::Int64(6)));
+    assert_eq!(ints(&text.apply(&batch()).expect("applied")), (0..=6).collect::<Vec<_>>());
+    let null = filter("n", Some(Literal::Null), None);
+    assert_eq!(ints(&null.apply(&batch()).expect("applied")).len(), 10);
+    let nan = filter("n", None, Some(Literal::Float64(f64::NAN)));
+    assert_eq!(ints(&nan.apply(&batch()).expect("applied")).len(), 10);
+}
+
+#[test]
+fn a_fractional_bound_on_an_integer_column_keeps_every_integer_it_keeps() {
+    let kept = filter("n", Some(Literal::Float64(2.0)), Some(Literal::Float64(4.9)));
+    assert_eq!(ints(&kept.apply(&batch()).expect("applied")), vec![2, 3, 4]);
+}
+
+#[test]
+fn a_list_with_a_value_that_does_not_cast_keeps_every_row() {
+    let listed = DynamicFilter {
+        column: "n".into(),
+        low: None,
+        high: None,
+        values: Some(vec![Literal::Int64(2), Literal::Utf8("x".into())]),
+    };
+    assert_eq!(ints(&listed.apply(&batch()).expect("applied")).len(), 10, "all or none");
+}
+
+#[test]
+fn a_filter_with_bounds_and_a_list_keeps_the_rows_inside_both() {
+    let both = DynamicFilter {
+        column: "n".into(),
+        low: Some(Literal::Int64(3)),
+        high: Some(Literal::Int64(8)),
+        values: Some(vec![Literal::Int64(1), Literal::Int64(4), Literal::Int64(8)]),
+    };
+    assert_eq!(ints(&both.apply(&batch()).expect("applied")), vec![4, 8]);
+}
+
+#[test]
+fn the_part_of_a_filter_that_is_not_bson_or_names_no_partition_is_none() {
+    use teseladb_bson::{Document, Value};
+    assert_eq!(DynamicFilter::part_of(&[1, 2, 3]), None);
+    let negative = bytes_of(Document::new().with("part", Value::Int64(-1)));
+    assert_eq!(DynamicFilter::part_of(&negative), None);
+    let text = bytes_of(Document::new().with("part", "3"));
+    assert_eq!(DynamicFilter::part_of(&text), None);
+    let small = bytes_of(Document::new().with("part", Value::Int32(4)));
+    assert_eq!(DynamicFilter::part_of(&small), Some(4));
+}
+
+#[test]
+fn the_union_of_bounds_that_do_not_compare_has_no_such_bound() {
+    let number = filter("k", Some(Literal::Int64(1)), Some(Literal::Int64(5)));
+    let text = filter("k", Some(Literal::Utf8("a".into())), Some(Literal::Utf8("z".into())));
+    let joined = number.union(&text);
+    assert_eq!((joined.low, joined.high, joined.values), (None, None, None));
+    // One side without a bound leaves the union without it.
+    let low_only = filter("k", Some(Literal::Int64(1)), None);
+    let joined = low_only.union(&number);
+    assert_eq!((joined.low, joined.high), (Some(Literal::Int64(1)), None));
+}
+
+#[test]
+fn the_union_of_lists_past_the_most_values_has_no_list() {
+    use teseladb_sqlexec::join::MOST_IN_VALUES;
+    let most = i64::try_from(MOST_IN_VALUES).expect("a small limit");
+    let list = |from: i64| DynamicFilter {
+        column: "k".into(),
+        low: None,
+        high: None,
+        values: Some((from..from + most).map(Literal::Int64).collect()),
+    };
+    let joined = list(0).union(&list(1));
+    assert_eq!(joined.values, None, "a list past the limit keeps every row");
+    let same = list(0).union(&list(0));
+    assert_eq!(same.values.map(|v| v.len()), Some(MOST_IN_VALUES), "a value is listed once");
+}
+
+#[test]
+fn a_filter_with_both_bounds_or_a_list_supersedes_nothing() {
+    let both = filter("n", Some(Literal::Int64(1)), Some(Literal::Int64(2)));
+    let high = filter("n", None, Some(Literal::Int64(3)));
+    assert!(!both.supersedes(&high));
+    assert!(!high.supersedes(&both));
+    let listed =
+        DynamicFilter { column: "n".into(), low: None, high: None, values: Some(Vec::new()) };
+    assert!(!listed.supersedes(&listed));
+}

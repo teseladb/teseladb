@@ -11,8 +11,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use teseladb_columns::account::{Charge, MemoryError};
 use teseladb_columns::datatypes::SchemaRef;
 use teseladb_sqlexec::budget::Budget;
+use teseladb_sqlexec::error;
 use teseladb_sqlexec::operator::{Inputs, Operator, StatementEnv, Step};
 
 use super::ArchiveScan;
@@ -20,13 +22,27 @@ use super::ArchiveScan;
 /// The keys a local side noted, shared with the [`ReleasedUnion`] that reads after it.
 pub type LocalKeys = Rc<RefCell<Vec<Vec<u8>>>>;
 
+/// What one noted key costs besides its bytes: the vector that holds them.
+const KEY_OVERHEAD: usize = std::mem::size_of::<Vec<u8>>();
+
 /// The local side of a read of a range, then its released files without the keys the local side gave.
+///
+/// The keys the local side notes are every local document's inside the files' keys (a released window's keys are
+/// its range's, so new documents of the range are noted too): they are held until the files are read, and charged
+/// to the statement's account as they grow, which ends the statement with 146 past its limit instead of letting a
+/// range of many local documents hold memory nothing counts (security review R54).
 #[derive(Debug)]
 pub struct ReleasedUnion {
     local: Box<dyn Operator>,
     keys: LocalKeys,
     archive: ArchiveScan,
     local_done: bool,
+    /// The keys noted so far that [`Self::held`] counts.
+    weighed: usize,
+    /// The bytes of the keys noted so far.
+    bytes: usize,
+    /// Their charge to the statement's account, given back when the union drops.
+    held: Charge,
 }
 
 impl ReleasedUnion {
@@ -34,7 +50,15 @@ impl ReleasedUnion {
     /// of `archive`, whose output must have `local`'s schema.
     #[must_use]
     pub fn new(local: Box<dyn Operator>, keys: LocalKeys, archive: ArchiveScan) -> Self {
-        Self { local, keys, archive, local_done: false }
+        Self {
+            local,
+            keys,
+            archive,
+            local_done: false,
+            weighed: 0,
+            bytes: 0,
+            held: Charge::default(),
+        }
     }
 
     /// What the scan of the files left out, answered and read so far.
@@ -42,12 +66,31 @@ impl ReleasedUnion {
     pub fn archive_stats(&self) -> super::ArchiveScanStats {
         self.archive.stats()
     }
+
+    /// Charges the keys noted since the last call to the statement's account; an error once it is past its limit.
+    fn charge_keys(&mut self, env: &StatementEnv) -> teseladb_sqlplan::common::Result<()> {
+        {
+            let keys = self.keys.borrow();
+            let new = keys.get(self.weighed..).unwrap_or_default();
+            self.bytes += new.iter().map(|key| key.capacity() + KEY_OVERHEAD).sum::<usize>();
+            self.weighed = keys.len();
+        }
+        self.held.hold(&env.memory, self.bytes);
+        if let Err(error @ MemoryError::StatementLimit { .. }) = env.memory.check() {
+            return Err(error::from_memory(&error));
+        }
+        Ok(())
+    }
 }
 
 impl Operator for ReleasedUnion {
     fn step(&mut self, budget: &mut Budget, input: &mut Inputs, env: &StatementEnv) -> Step {
         if !self.local_done {
-            match self.local.step(budget, input, env) {
+            let step = self.local.step(budget, input, env);
+            if let Err(error) = self.charge_keys(env) {
+                return Step::Failed(error);
+            }
+            match step {
                 Step::Done => {
                     let keys = std::mem::take(&mut *self.keys.borrow_mut());
                     self.archive.set_local_keys(keys);

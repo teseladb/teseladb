@@ -381,11 +381,13 @@ impl Session {
     /// address and the user in the limit of failed password attempts.
     fn failed(&mut self) {
         if let Some((user, db)) = self.engine.asked().cloned() {
-            let key = user_key(&user, &db);
+            // Only a user that exists counts for itself: a made-up name would take the room of the users followed
+            // (security review R54); the address counts either way.
+            let key = self.engine.asked_exists().then(|| user_key(&user, &db));
             let (address, now) = (self.engine.address().to_owned(), crate::clock::wall_ms());
             let exec = self.engine.executor().clone();
             let mut exec = exec.borrow_mut();
-            with_failed_logins(&exec, |f| f.failed(Some(&address), Some(&key), now));
+            with_failed_logins(&exec, |f| f.failed(Some(&address), key.as_deref(), now));
             // Run for the audit of the failed attempt it writes: with `proved` false it always answers
             // `AuthenticationFailed`, which the connection already sent the client.
             let _ = exec.login_proven(&user, &db, false);
@@ -565,4 +567,70 @@ async fn upgrade(
         s.conn.tls_established(binding);
     }
     streams(socket)
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    /// A key no other test of the process registers.
+    fn key(n: u64) -> CancelKey {
+        CancelKey::from_random(0x5ee0_0000_0000_0000 | n)
+    }
+
+    #[test]
+    fn a_cancellation_with_the_connection_s_key_raises_its_flag() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let _registered = Registered::new(key(1), &flag);
+        cancel(key(1));
+        assert!(flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_cancellation_with_another_key_raises_nothing() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let _registered = Registered::new(key(2), &flag);
+        cancel(key(3));
+        let half = key(2);
+        cancel(CancelKey { process_id: half.process_id, secret_key: half.secret_key ^ 1 });
+        assert!(!flag.load(Ordering::Relaxed), "a key right only in part is wrong");
+    }
+
+    #[test]
+    fn a_connection_that_ended_is_no_longer_cancelled() {
+        let flag = Arc::new(AtomicBool::new(false));
+        drop(Registered::new(key(4), &flag));
+        cancel(key(4));
+        assert!(!flag.load(Ordering::Relaxed));
+        let left = CANCELS.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(!left.iter().any(|(k, _)| *k == key(4)), "its place left with it");
+    }
+
+    #[test]
+    fn a_flag_already_dropped_is_passed_over_and_cleared_at_the_next_registration() {
+        let gone = Arc::new(AtomicBool::new(false));
+        let stale = Registered::new(key(5), &gone);
+        drop(gone);
+        cancel(key(5));
+        let flag = Arc::new(AtomicBool::new(false));
+        let _registered = Registered::new(key(6), &flag);
+        {
+            let all = CANCELS.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(!all.iter().any(|(k, _)| *k == key(5)), "a dead flag leaves the table");
+        }
+        drop(stale);
+        cancel(key(6));
+        assert!(flag.load(Ordering::Relaxed), "the others are still cancelled");
+    }
+
+    #[test]
+    fn two_connections_with_their_own_keys_are_cancelled_apart() {
+        let (a, b) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let _ra = Registered::new(key(7), &a);
+        let _rb = Registered::new(key(8), &b);
+        cancel(key(8));
+        assert!(!a.load(Ordering::Relaxed));
+        assert!(b.load(Ordering::Relaxed));
+    }
 }
