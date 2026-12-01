@@ -51,8 +51,8 @@ variants!(
     // (`sql_equivalence`).
     ("archive_local_rewrite_loses", "sql_equivalence", Default, 1000),
     // A read takes the archived files of windows released above its mark (025 T159): `sql-archive`
-    // reads between a file's writing and its `Release` and gets the window's documents twice
-    // (`sql_equivalence`).
+    // reads below a window's `Release` and gets the documents of the window written after its mark
+    // (`sql_equivalence`; those it sees locally win over the files' rows since lane SIM1).
     ("archive_read_before_release", "sql_equivalence", Default, 1000),
     // A rotation of the cluster's archive keys replaces them instead of adding one (025 FR-066, lane R5):
     // `sql-archive` seals each window with the current key on a drawn node, rotates and rebuilds nodes, and a read of
