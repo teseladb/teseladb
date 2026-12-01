@@ -557,6 +557,15 @@ pub fn status() -> Document {
         })
         // The keyed cuts this node's statements opened again after a node fell (FR-055), and the partitions a test
         // held before their end (`sql_stage::hold_feeding_partitions`).
+        // Where this node's statements with a read preference that reads replicas placed their leaves (T074b).
+        .with("replicaPlacement", {
+            let placed = super::replica::placements();
+            let mut d = Document::new();
+            for (p, n) in super::replica::ReplicaPlacement::ALL.iter().zip(placed) {
+                d.push(p.name(), count(n));
+            }
+            d
+        })
         .with("cutsReopened", count(crate::sql_dist::keyed_cuts_reopened()))
         .with("partitionsHeld", count(crate::sql_stage::feeding_partitions_held()))
         .with("spillBytes", count(spilled_by_operator().values().sum()))

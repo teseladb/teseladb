@@ -65,7 +65,7 @@ fn records_of(e: &RouteEntry) -> Option<(Vec<u8>, Vec<u8>)> {
 
 impl ServerBackend {
     /// Whether this node's replica of the range of `e` leads it.
-    fn leads(&self, e: &RouteEntry) -> bool {
+    pub(super) fn leads(&self, e: &RouteEntry) -> bool {
         let until = self.until();
         let msg = |tx| NodeMsg::Data(DataReq::Status(e.group), tx);
         matches!(

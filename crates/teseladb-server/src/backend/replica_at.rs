@@ -26,6 +26,15 @@ impl ServerBackend {
         self.read_pref.as_ref()
     }
 
+    /// Whether this node's replica of the range of `e` leads it, as the node knows locally (025 T074b): its core
+    /// publishes a view of the range, which only a leader does, or the core's Raft role for the range says so. What a
+    /// statement on replicas asks of a route without a leader hint before it takes this node's replica as a follower.
+    pub(crate) fn leads_locally(&self, e: &RouteEntry) -> bool {
+        let viewed =
+            self.h.views.get(usize::from(e.core)).is_some_and(|v| v.get(e.group).is_some());
+        viewed || self.leads(e)
+    }
+
     /// The tags of the cluster's nodes, which a read preference's tag sets match.
     pub(crate) fn node_tags(&self) -> std::sync::Arc<crate::routes::NodeTags> {
         self.h.routes.tags()

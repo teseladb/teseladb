@@ -723,6 +723,14 @@ fn a_write_does_not_see_a_released_document() {
 fn an_index_plan_over_a_released_window_takes_the_entries_of_its_files() {
     let (node, dir) = node("index");
     let mut c = Client::new(&node);
+    // A window of a collection with indexes is cleaned (its index entries deleted, then `ClearedIndexes`) once the
+    // range's GC threshold passed its `Release`: no read at a mark that still sees the local documents is left. The
+    // threshold is «now − teselaHistoryRetention», 24 hours by default: a second of history lets it pass within the
+    // test's wait, as a node with the default history cleans the window a day after its release.
+    let window = Document::new().with("seconds", 1);
+    let set = Document::new().with("teselaHistoryRetention", window);
+    let r = c.run("admin", Document::new().with("setClusterParameter", set));
+    assert!(ok(&r), "{r:?}");
     seed(&mut c, "events");
     let index = Document::new().with("key", Document::new().with("t", 1_i32)).with("name", "t_1");
     let r = c.run(
