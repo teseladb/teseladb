@@ -2,6 +2,9 @@
 //! nested loop of a full join without an equality.
 
 use super::*;
+use teseladb_sqlfn::aggregate::min_max::max;
+use teseladb_sqlplan::common::Column as LogicalColumn;
+use teseladb_sqlplan::expr::{LogicalPlanBuilder, col, lit, when};
 
 /// One side of a join with its keys as columns: the keys that are expressions are computed by a projection that
 /// adds them after the columns of the side.
@@ -158,7 +161,73 @@ impl Lowering<'_> {
         Ok(Side { plan, schema: side_schema, keys: key_columns, width })
     }
 
+    /// A mark join: each left row once, with a column that says whether a right row has its keys. It is the left join
+    /// of the left side with the distinct keys of the right side, each with a true mark; a left row no right row
+    /// matches gets false. Null-aware, for a `NOT IN` of one value, the mark is unknown (null) where SQL says so: no
+    /// match while the left key is null or the right keys hold a null, over a right side that has rows.
+    fn mark(&self, join: &Join, ctx: &PhysicalPlanningContext) -> Result<PhysicalPlan> {
+        if join.on.is_empty() || join.filter.is_some() || (join.null_aware && join.on.len() != 1) {
+            return Err(SqlError::NotImplemented(
+                "a mark join with a condition beside its equalities, or null-aware over several keys, has no \
+                 operator"
+                    .to_owned(),
+            ));
+        }
+        const SIDE: &str = "__mark_side";
+        const STATS: &str = "__mark_stats";
+        let key = |index: usize| format!("__mark_key_{index}");
+        let keys: Vec<Expr> = join
+            .on
+            .iter()
+            .enumerate()
+            .map(|(index, (_, right))| right.clone().alias(key(index)))
+            .collect();
+        let mut projected: Vec<Expr> = (0..keys.len()).map(|index| col(key(index))).collect();
+        projected.push(lit(true).alias("__mark"));
+        let right = LogicalPlanBuilder::from(join.right.as_ref().clone())
+            .aggregate(keys, Vec::<Expr>::new())?
+            .project(projected)?
+            .alias(SIDE)?
+            .build()?;
+        let left_keys: Vec<Expr> = join.on.iter().map(|(left, _)| left.clone()).collect();
+        let right_keys: Vec<Expr> = (0..join.on.len())
+            .map(|index| col(LogicalColumn::new(Some(SIDE), key(index))))
+            .collect();
+        let mut builder = LogicalPlanBuilder::from(join.left.as_ref().clone())
+            .join_with_expr_keys(right, LogicalJoinType::Left, (left_keys, right_keys), None)?;
+        let marked = col(LogicalColumn::new(Some(SIDE), "__mark")).is_true();
+        let mark = if join.null_aware {
+            let (left_key, right_key) = join.on[0].clone();
+            let stats = LogicalPlanBuilder::from(join.right.as_ref().clone())
+                .aggregate(
+                    Vec::<Expr>::new(),
+                    vec![
+                        max(right_key.is_null()).alias("__has_null"),
+                        max(lit(true)).alias("__any"),
+                    ],
+                )?
+                .alias(STATS)?
+                .build()?;
+            builder = builder.cross_join(stats)?;
+            let has_null = col(LogicalColumn::new(Some(STATS), "__has_null")).is_true();
+            let any = col(LogicalColumn::new(Some(STATS), "__any")).is_true();
+            when(marked, lit(true))
+                .when(any.and(left_key.is_null().or(has_null)), lit(ScalarValue::Boolean(None)))
+                .otherwise(lit(false))?
+        } else {
+            marked
+        };
+        let mark_name = join.schema.field(join.schema.fields().len() - 1).name().clone();
+        let mut output: Vec<Expr> = join.left.schema().columns().into_iter().map(col).collect();
+        output.push(mark.alias(mark_name));
+        let plan = builder.project(output)?.build()?;
+        self.lower(&plan, ctx)
+    }
+
     pub(super) fn join(&self, join: &Join, ctx: &PhysicalPlanningContext) -> Result<PhysicalPlan> {
+        if join.join_type == LogicalJoinType::LeftMark {
+            return self.mark(join, ctx);
+        }
         let (kind, swap) = join_kind(join.join_type)?;
         let left = self.lower(&join.left, ctx)?;
         let right = self.lower(&join.right, ctx)?;

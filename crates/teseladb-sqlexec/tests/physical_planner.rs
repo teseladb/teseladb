@@ -160,6 +160,25 @@ fn a_correlated_subquery_runs_as_the_join_the_optimizer_made_of_it() {
     assert_eq!(catalogue.rows(CORRELATED_SUBQUERY), vec![count.to_string()]);
 }
 
+#[test]
+fn an_in_or_a_not_in_beside_an_or_runs_as_a_mark_join_and_counts_as_the_oracle() {
+    let catalogue = Catalogue::operators();
+    let buyers: BTreeSet<i64> =
+        tables::events().iter().filter(|e| e.amount > 900.0).map(|e| e.user_id).collect();
+    let users = tables::users();
+    let with = users.iter().filter(|u| buyers.contains(&u.id) || u.score > 90.0).count();
+    let without = users.iter().filter(|u| !buyers.contains(&u.id) || u.score > 90.0).count();
+    let in_or = "SELECT count(*) FROM users WHERE _id IN (SELECT user_id FROM events WHERE amount > 900) \
+                 OR score > 90";
+    let not_in_or = "SELECT count(*) FROM users WHERE _id NOT IN (SELECT user_id FROM events WHERE amount > 900) \
+                     OR score > 90";
+    assert_eq!(catalogue.rows(in_or), vec![with.to_string()]);
+    assert_eq!(catalogue.rows(not_in_or), vec![without.to_string()]);
+    // The mark is the left join of the left side with the right side's distinct keys.
+    let plan = catalogue.physical(in_or).expect("planned");
+    assert!(operators(&plan).contains(&"HashJoin"), "{plan}");
+}
+
 fn by_order(a: &Event, b: &Event) -> std::cmp::Ordering {
     a.amount.total_cmp(&b.amount).then(a.ts.cmp(&b.ts)).then(a.id.cmp(&b.id))
 }
