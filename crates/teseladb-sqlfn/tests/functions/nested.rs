@@ -6,13 +6,15 @@ use std::rc::Rc;
 use teseladb_columns::array::{Array, ArrayRef, AsArray, Int64Array, ListArray};
 use teseladb_columns::buffer::{NullBuffer, OffsetBuffer};
 use teseladb_columns::datatypes::{DataType, Field, Int64Type, IntervalMonthDayNano};
+use teseladb_sqlfn::scalar::nested::concat::{ArrayConcat, array_concat_inner};
 use teseladb_sqlfn::scalar::nested::extract::{array_element_udf, array_slice_udf};
 use teseladb_sqlfn::scalar::nested::map::{map, map_udf};
 use teseladb_sqlfn::scalar::nested::position::{array_position_udf, array_positions_udf};
 use teseladb_sqlfn::scalar::nested::range::{gen_series_udf, range_udf};
+use teseladb_sqlfn::scalar::nested::set_ops::{array_intersect_udf, array_union_udf};
 use teseladb_sqlfn::scalar::nested::string::{array_to_string_udf, string_to_array_udf};
 use teseladb_sqlplan::common::{Result, ScalarValue};
-use teseladb_sqlplan::expr::ColumnarValue;
+use teseladb_sqlplan::expr::{ColumnarValue, ScalarUDFImpl};
 
 use crate::{TEXT_KINDS, assert_error, call, invoke, rows, scalar, texts};
 
@@ -431,4 +433,89 @@ fn array_slice_refuses_indexes_and_strides_past_the_offsets_of_a_list() {
     let found =
         call(&slice, vec![lists(), indexes(&[1]), indexes(&[2]), indexes(&[PAST_32_BITS])], 1);
     assert_error(found, "array_slice got invalid stride: 3000000000");
+}
+
+fn list_type(item: DataType) -> DataType {
+    DataType::new_list(item, true)
+}
+
+fn one_field_struct() -> DataType {
+    DataType::Struct(vec![Field::new("a", DataType::Utf8, true)].into())
+}
+
+#[test]
+fn array_concat_needs_an_argument_and_types_it_can_unify() -> Result<()> {
+    assert_error(array_concat_inner(&[]), "array_concat expects at least one argument");
+    let concat = ArrayConcat::new();
+    // A null argument takes the type of the result.
+    let numbers = list_type(DataType::Int64);
+    assert_eq!(
+        concat.coerce_types(&[DataType::Null, numbers.clone()])?,
+        vec![numbers.clone(), numbers.clone()]
+    );
+    let refused = [
+        vec![numbers.clone(), list_type(one_field_struct())],
+        vec![list_type(numbers.clone()), list_type(list_type(one_field_struct()))],
+    ];
+    for types in refused {
+        assert_error(concat.return_type(&types), "Failed to unify argument types of array_concat");
+    }
+    // A large list among lists of two levels makes every level large.
+    let mixed = [DataType::new_large_list(DataType::Int64, true), list_type(numbers)];
+    let found = concat.return_type(&mixed)?;
+    assert!(matches!(found, DataType::LargeList(_)), "{found}");
+    Ok(())
+}
+
+fn ints(values: &[i64]) -> Option<Vec<Option<i64>>> {
+    Some(values.iter().copied().map(Some).collect())
+}
+
+#[test]
+fn union_and_intersection_with_a_side_of_nulls_or_no_rows_are_the_distinct_other_side() -> Result<()>
+{
+    let null_items: ArrayRef = Rc::new(ListArray::new(
+        Rc::new(Field::new_list_field(DataType::Null, true)),
+        OffsetBuffer::new(vec![0_i32, 1].into()),
+        Rc::new(teseladb_columns::array::NullArray::new(1)),
+        None,
+    ));
+    let numbers = || int_lists(vec![ints(&[1, 1, 2])]);
+    let distinct = vec![Some(vec![int(1), int(2)])];
+    for function in [array_union_udf(), array_intersect_udf()] {
+        let found = call(&function, vec![column(Rc::clone(&null_items)), column(numbers())], 1)?;
+        assert_eq!(list_rows(&found), distinct, "{}", function.name());
+        let found = call(&function, vec![column(numbers()), column(Rc::clone(&null_items))], 1)?;
+        assert_eq!(list_rows(&found), distinct, "{}", function.name());
+        let found = call(&function, vec![column(int_lists(vec![])), column(int_lists(vec![]))], 0)?;
+        assert_eq!(found.len(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn intersection_probes_the_longer_side_and_union_reads_only_the_visible_values() -> Result<()> {
+    let found = call(
+        &array_intersect_udf(),
+        vec![column(int_lists(vec![ints(&[2])])), column(int_lists(vec![ints(&[1, 2, 3])]))],
+        1,
+    )?;
+    assert_eq!(list_rows(&found), vec![Some(vec![int(2)])]);
+
+    let sliced = int_lists(vec![ints(&[9]), ints(&[1, 2])]).slice(1, 1);
+    let found =
+        call(&array_union_udf(), vec![column(sliced), column(int_lists(vec![ints(&[2, 3])]))], 1)?;
+    assert_eq!(list_rows(&found), vec![Some(vec![int(1), int(2), int(3)])]);
+    Ok(())
+}
+
+#[test]
+fn union_refuses_a_list_with_a_large_list() {
+    let large: ArrayRef =
+        Rc::new(teseladb_columns::array::LargeListArray::from_iter_primitive::<Int64Type, _, _>(
+            vec![ints(&[1])],
+        ));
+    let found =
+        call(&array_union_udf(), vec![column(int_lists(vec![ints(&[1])])), column(large)], 1);
+    assert_error(found, "array_union does not support types");
 }
