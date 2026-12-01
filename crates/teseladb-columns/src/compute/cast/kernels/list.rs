@@ -85,10 +85,9 @@ fn cast_fixed_size_list_to_list_inner<OffsetSize: OffsetSizeTrait, const IS_LIST
     cast_options: &CastOptions,
 ) -> Result<ArrayRef, ArrowError> {
     let array = array.as_fixed_size_list();
-    let DataType::FixedSizeList(inner_field, size) = array.data_type() else { unreachable!() };
-    let array = if to != inner_field {
+    let array = if to != array.value_field() {
         // To transform inner type, can first cast to FSL with new inner type.
-        let fsl_to = DataType::FixedSizeList(to.clone(), *size);
+        let fsl_to = DataType::FixedSizeList(to.clone(), array.value_length());
         let array = cast_with_options(array, &fsl_to, cast_options)?;
         array.as_fixed_size_list().clone()
     } else {
@@ -122,6 +121,12 @@ pub(crate) fn cast_fixed_size_list_to_list_view<OffsetSize: OffsetSizeTrait>(
     cast_options: &CastOptions,
 ) -> Result<ArrayRef, ArrowError> {
     cast_fixed_size_list_to_list_inner::<OffsetSize, true>(array, to, cast_options)
+}
+
+/// The error of a failed copy of list values, reported as a cast error. A copy fails only when
+/// the copied values pass what their offsets can address.
+fn as_cast_error(error: ArrowError) -> ArrowError {
+    ArrowError::CastError(error.to_string())
 }
 
 /// Cast list to fixed size list array. If any inner list size does not match the
@@ -167,14 +172,10 @@ where
                 let copy_start = last_pos.unwrap_or(first_pos);
                 if copy_start != start_pos {
                     // Extend with valid slices
-                    mutable
-                        .try_extend(0, copy_start, start_pos)
-                        .map_err(|e| ArrowError::CastError(e.to_string()))?;
+                    mutable.try_extend(0, copy_start, start_pos).map_err(as_cast_error)?;
                 }
                 // Pad this slice with nulls
-                mutable
-                    .try_extend_nulls(size as _)
-                    .map_err(|e| ArrowError::CastError(e.to_string()))?;
+                mutable.try_extend_nulls(size as _).map_err(as_cast_error)?;
                 null_builder.set_bit(idx, false);
                 // Set last_pos to the end of this slice's values
                 last_pos = Some(end_pos)
@@ -192,9 +193,7 @@ where
             if mutable.len() != cap {
                 // Remaining slices were all correct length
                 let remaining = cap - mutable.len();
-                mutable
-                    .try_extend(0, last_pos, last_pos + remaining)
-                    .map_err(|e| ArrowError::CastError(e.to_string()))?;
+                mutable.try_extend(0, last_pos, last_pos + remaining).map_err(as_cast_error)?;
             }
             make_array(mutable.freeze())
         }
@@ -242,9 +241,7 @@ pub(crate) fn cast_list_view_to_fixed_size_list<O: OffsetSizeTrait>(
         if len != size as usize {
             // Nulls in FixedSizeListArray take up space and so we must pad the values
             if cast_options.safe || array.is_null(idx) {
-                mutable
-                    .try_extend_nulls(size as _)
-                    .map_err(|e| ArrowError::CastError(e.to_string()))?;
+                mutable.try_extend_nulls(size as _).map_err(as_cast_error)?;
                 null_builder.set_bit(idx, false);
             } else {
                 return Err(ArrowError::CastError(format!(
@@ -252,9 +249,7 @@ pub(crate) fn cast_list_view_to_fixed_size_list<O: OffsetSizeTrait>(
                 )));
             }
         } else {
-            mutable
-                .try_extend(0, offset, offset + len)
-                .map_err(|e| ArrowError::CastError(e.to_string()))?;
+            mutable.try_extend(0, offset, offset + len).map_err(as_cast_error)?;
         }
     }
 

@@ -10532,4 +10532,42 @@ mod tests {
             &Time32SecondArray::from(vec![1, 2, 0])
         );
     }
+
+    fn int_item() -> FieldRef {
+        Rc::new(Field::new_list_field(Int32, true))
+    }
+
+    #[test]
+    fn a_list_view_casts_only_the_values_its_rows_use() {
+        let view = ListViewArray::try_new(
+            int_item(),
+            vec![0].into(),
+            vec![2].into(),
+            Rc::new(Int32Array::from(vec![0, 1, 2, 3])),
+            None,
+        )
+        .unwrap();
+        let to = Rc::new(Field::new_list_field(Int64, true));
+        let cast_view = cast(&view, &ListView(to)).unwrap();
+        let cast_view = cast_view.as_list_view::<i32>();
+        assert_eq!(cast_view.values().len(), 2);
+        assert_eq!(cast_view.value(0).as_primitive::<Int64Type>(), &Int64Array::from(vec![0, 1]));
+    }
+
+    #[test]
+    fn a_list_view_of_empty_rows_casts_to_lists_of_no_items_keeping_its_nulls() {
+        let view = ListViewArray::try_new(
+            int_item(),
+            vec![0, 0].into(),
+            vec![0, 0].into(),
+            Rc::new(Int32Array::from(Vec::<i32>::new())),
+            Some(NullBuffer::from(vec![false, true])),
+        )
+        .unwrap();
+        let fixed = cast(&view, &FixedSizeList(int_item(), 0)).unwrap();
+        let fixed = fixed.as_fixed_size_list();
+        assert_eq!((fixed.len(), fixed.value_length()), (2, 0));
+        assert!(fixed.is_null(0));
+        assert!(fixed.is_valid(1));
+    }
 }
