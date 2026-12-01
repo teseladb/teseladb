@@ -296,9 +296,12 @@ fn flight_call(h2: &mut flight_client::H2, key: &str) -> i32 {
     .status
 }
 
-/// The body of the answer of the MCP tool `sql` of `SELECT 1` with `key`.
-fn sql_over_mcp(at: SocketAddr, key: &str) -> String {
-    let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sql","arguments":{"database":"app","sql":"SELECT 1 AS one"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#;
+/// The body of the answer of the MCP tool `sql` of `SELECT 1` with `key`, on the stateless connection of node `node`
+/// (the tool requires its `connectionId`).
+fn sql_over_mcp(at: SocketAddr, node: u64, key: &str) -> String {
+    let call = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"sql","arguments":{{"connectionId":"{node}.stateless","database":"app","sql":"SELECT 1 AS one"}},"_meta":{{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}}}}"#
+    );
     let req = Request::new("POST", "/mcp")
         .header("Authorization", &format!("Bearer {key}"))
         .header("Content-Type", "application/json")
@@ -400,7 +403,11 @@ fn a_statement_by_any_port_counts_in_the_tenants_commands_per_second() {
         "the BI port"
     );
     assert!(refused_in_burst(|| sql_over_http(http, &ann).1 == Some(RATE_LIMITED)), "POST /v1/sql");
-    assert!(refused_in_burst(|| sql_over_mcp(http, &ann).contains(OVER_THE_RATE)), "the MCP tool");
+    let id = node.node_id().0;
+    assert!(
+        refused_in_burst(|| sql_over_mcp(http, id, &ann).contains(OVER_THE_RATE)),
+        "the MCP tool"
+    );
     assert!(refused_in_burst(|| sql_over_flight(flight, &ann) == RESOURCE_EXHAUSTED), "Flight SQL");
     assert!(
         !refused_in_burst(|| sql_over_http(http, &svc).1 == Some(RATE_LIMITED)),
