@@ -211,6 +211,57 @@ fn a_partition_is_given_by_stretches_moving_each_group_state_once() {
 }
 
 #[test]
+fn an_aggregation_without_groups_keeps_one_partition_ignores_filters_of_another_count_and_skips_empty_batches()
+ {
+    let schema = numbers_schema();
+    let aggregates = vec![
+        aggregate(Kind::Sum, "n", &schema, "total"),
+        aggregate(Kind::Count, "n", &schema, "rows"),
+    ];
+    let filter: Rc<dyn PhysicalExpr> = teseladb_sqlexec::physical_expr::expressions::lit(false);
+    let op = HashAggregate::try_new(AggregateMode::Single, Vec::new(), aggregates, schema)
+        .expect("an aggregation")
+        .with_fanout(4)
+        // One filter for two aggregates: not theirs, so neither is filtered.
+        .with_filters(vec![Some(filter)]);
+    use teseladb_sqlexec::operator::Operator;
+    assert_eq!((op.name(), op.inputs(), op.schema().fields().len()), ("HashAggregate", 1, 2));
+    let mut batches = numbers(10, 1024);
+    let empty = batches[0].slice(0, 0);
+    batches.insert(0, empty);
+    let input = Node::leaf(Box::new(BatchSource::new(numbers_schema(), batches)));
+    let mut root = Node::new(Box::new(op), vec![input]);
+    let (out, _) = run_with(&env(), &mut root, Some(3));
+    assert_eq!((ints(&out, 0), ints(&out, 1)), (vec![Some(45)], vec![Some(10)]));
+    assert!(format!("{:?}", root.op()).contains("Partition"), "{:?}", root.op());
+}
+
+#[test]
+fn a_final_half_without_groups_over_no_states_gives_one_row() {
+    let schema = numbers_schema();
+    let aggregates = || {
+        vec![
+            aggregate(Kind::Sum, "n", &schema, "total"),
+            aggregate(Kind::Count, "n", &schema, "rows"),
+        ]
+    };
+    let partial =
+        HashAggregate::try_new(AggregateMode::Partial, Vec::new(), aggregates(), numbers_schema())
+            .expect("a partial half");
+    use teseladb_sqlexec::operator::Operator;
+    let states = partial.schema();
+    assert_eq!(partial.name(), "PartialAggregate");
+    let op =
+        HashAggregate::try_new(AggregateMode::Final, Vec::new(), aggregates(), Rc::clone(&states))
+            .expect("a final half");
+    assert_eq!(op.name(), "FinalAggregate");
+    let empty = Node::leaf(Box::new(BatchSource::new(states, Vec::new())));
+    let (out, _) = run_with(&env(), &mut Node::new(Box::new(op), vec![empty]), None);
+    assert_eq!(rows(&out), 1);
+    assert_eq!(ints(&out, 1), vec![Some(0)]);
+}
+
+#[test]
 fn an_aggregation_without_groups_over_no_rows_gives_one_row() {
     let schema = numbers_schema();
     let aggregates = vec![

@@ -434,14 +434,9 @@ impl HashAggregate {
         Ok(batch.columns()[first..first + count].to_vec())
     }
 
-    /// The keys and the states of every group of partition `part`, which is left empty.
+    /// The keys and the states of every group of partition `part`. Emitting everything resets the accumulators, as
+    /// their contract says, so the partition is left empty.
     fn take_states(&mut self, part: usize) -> Result<RecordBatch> {
-        self.take(part, false)
-    }
-
-    /// The keys of every group of partition `part` with its values or its states. Emitting everything resets the
-    /// accumulators, as their contract says, so the partition is left empty.
-    fn take(&mut self, part: usize, values: bool) -> Result<RecordBatch> {
         let keys = self.keys.as_ref().invariant("aggregation not started")?;
         let partition = &mut self.partitions[part];
         let rows = partition.groups.len();
@@ -452,15 +447,10 @@ impl HashAggregate {
             columns.clear();
         }
         for accumulator in &mut partition.accumulators {
-            if values {
-                columns.push(accumulator.evaluate(EmitTo::All)?);
-            } else {
-                columns.extend(accumulator.state(EmitTo::All)?);
-            }
+            columns.extend(accumulator.state(EmitTo::All)?);
         }
-        let schema = if values { self.schema.clone() } else { self.state_schema.clone() };
         Ok(RecordBatch::try_new_with_options(
-            schema,
+            self.state_schema.clone(),
             columns,
             &RecordBatchOptions::new().with_row_count(Some(rows)),
         )?)
