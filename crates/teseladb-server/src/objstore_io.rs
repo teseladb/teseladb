@@ -212,22 +212,38 @@ impl<L> IdlePool<L> {
     }
 }
 
+/// The idle connections of one shard. A connection's socket is registered with the shard's reactor, and dropping it
+/// unregisters it there; the pool lives in a thread-local, destroyed when the thread exits, which may be after the
+/// thread's reactor is gone (the order of thread-local destructors is not fixed). Then each connection is forgotten
+/// instead of dropped: with no reactor its socket cannot be unregistered, and the thread is ending.
+struct ShardLinks(IdlePool<teseladb_io::engine::link::Link>);
+
+impl Drop for ShardLinks {
+    fn drop(&mut self) {
+        if !teseladb::engine::core::reactor::engine_is_ready() {
+            for (_, link, _) in self.0.idle.drain(..) {
+                std::mem::forget(link);
+            }
+        }
+    }
+}
+
 thread_local! {
     /// The connections of this shard to the store's endpoints that answered their last request whole and may carry
     /// another (HTTP/1.1 keep-alive). A connection is a shard's: it is used again only on the shard that opened it.
-    static IDLE_LINKS: std::cell::RefCell<IdlePool<teseladb_io::engine::link::Link>> =
-        const { std::cell::RefCell::new(IdlePool::new()) };
+    static IDLE_LINKS: std::cell::RefCell<ShardLinks> =
+        const { std::cell::RefCell::new(ShardLinks(IdlePool::new())) };
 }
 
 /// An idle connection of this shard to `endpoint` ([`IdlePool::take`] at the clock now).
 fn take_idle(endpoint: &Endpoint) -> Option<teseladb_io::engine::link::Link> {
-    IDLE_LINKS.with(|idle| idle.borrow_mut().take(endpoint, Instant::now()))
+    IDLE_LINKS.with(|idle| idle.borrow_mut().0.take(endpoint, Instant::now()))
 }
 
 /// Keeps `link` to `endpoint` for the next request ([`IdlePool::keep`] at the clock now).
 fn keep_idle(endpoint: Endpoint, link: teseladb_io::engine::link::Link) {
     IDLE_LINKS.with(|idle| {
-        idle.borrow_mut().keep(endpoint, link, Instant::now());
+        idle.borrow_mut().0.keep(endpoint, link, Instant::now());
     });
 }
 
