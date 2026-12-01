@@ -186,13 +186,45 @@ mod tests {
             ArrowType::ListView(field)
         };
 
-        let mut list_view_array_reader =
-            ListViewArrayReader::<OffsetSize>::new(item_array_reader, data_type, 1, 1, false, None);
+        let mut list_view_array_reader = ListViewArrayReader::<OffsetSize>::new(
+            item_array_reader,
+            data_type.clone(),
+            1,
+            1,
+            false,
+            None,
+        );
 
         let actual = list_view_array_reader.next_batch(1024).unwrap();
         let actual = actual.as_any().downcast_ref::<GenericListViewArray<OffsetSize>>().unwrap();
 
-        assert_eq!(&expected, actual)
+        assert_eq!(&expected, actual);
+        // The levels a parent reads are those of the items, and the list view is defined at level 1.
+        assert_eq!(
+            list_view_array_reader.get_def_levels(),
+            Some(&[2, 1, 2, 0, 2, 2, 0, 0, 1, 2][..])
+        );
+        assert_eq!(
+            list_view_array_reader.get_rep_levels(),
+            Some(&[0, 1, 1, 0, 0, 1, 0, 0, 0, 1][..])
+        );
+        assert_eq!(list_view_array_reader.max_def_level(), 1);
+
+        // Skipping two records leaves the other four.
+        let item_array_reader = make_int32_page_reader(
+            &[1, 2, 3, 4, 1],
+            &[2, 1, 2, 0, 2, 2, 0, 0, 1, 2],
+            &[0, 1, 1, 0, 0, 1, 0, 0, 0, 1],
+            2,
+            1,
+            Some(1),
+        );
+        let mut skipping =
+            ListViewArrayReader::<OffsetSize>::new(item_array_reader, data_type, 1, 1, false, None);
+        assert_eq!(skipping.skip_records(2).unwrap(), 2);
+        let rest = skipping.next_batch(1024).unwrap();
+        let rest = rest.as_any().downcast_ref::<GenericListViewArray<OffsetSize>>().unwrap();
+        assert_eq!(rest, &expected.slice(2, 4));
     }
 
     fn test_list_view_array<OffsetSize: OffsetSizeTrait>() {
