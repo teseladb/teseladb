@@ -56,6 +56,16 @@ fn with_admin(join: Vec<String>) -> NodeConfig {
     NodeConfig { admin_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))), ..config(join) }
 }
 
+/// Node `id` as `teseladb admin --format json nodes` lists it once removed, without whitespace: neither voter,
+/// learner nor non-voting (025 FR-080), in state `removed`.
+#[cfg(target_os = "linux")]
+fn removed_entry(id: &str) -> String {
+    format!(
+        "{{\"_id\":{id},\"voter\":false,\"learner\":false,\
+         \"nonVoting\":false,\"state\":\"removed\"}}"
+    )
+}
+
 /// Runs `teseladb admin --node <at> <args>`: exit code, standard output and error.
 #[cfg(target_os = "linux")]
 fn admin(at: &str, args: &[&str]) -> (i32, String, String) {
@@ -278,8 +288,7 @@ fn a_drained_node_gives_its_replicas_away_and_closes_its_clients_port() {
     until("the list says node 3 is removed", || {
         let (code, out, _) = admin(&at, &["--format", "json", "nodes"]);
         let text: String = out.chars().filter(|c| !c.is_whitespace()).collect();
-        let removed =
-            format!("{{\"_id\":{id},\"voter\":false,\"learner\":false,\"state\":\"removed\"}}");
+        let removed = removed_entry(&id);
         (code == 0 && text.contains(&removed) && text.contains("\"state\":\"active\""))
             .then_some(())
     });
@@ -306,8 +315,7 @@ fn a_node_that_replaces_the_only_one_answers_alone_once_it_left() {
     until("node 1 is removed", || {
         let (code, out, _) = admin(&at, &["--format", "json", "nodes"]);
         let text: String = out.chars().filter(|c| !c.is_whitespace()).collect();
-        let removed =
-            format!("{{\"_id\":{one},\"voter\":false,\"learner\":false,\"state\":\"removed\"}}");
+        let removed = removed_entry(&one);
         (code == 0 && text.contains(&removed)).then_some(())
     });
     n1.stop();
@@ -431,11 +439,7 @@ fn group_0_keeps_answering_while_nodes_join_and_leave_one_at_a_time() {
     until("node 1 is removed", || {
         let (code, out, _) = admin(&at2, &["--format", "json", "nodes"]);
         let text: String = out.chars().filter(|c| !c.is_whitespace()).collect();
-        (code == 0
-            && text.contains(&format!(
-                "{{\"_id\":{id1},\"voter\":false,\"learner\":false,\"state\":\"removed\"}}"
-            )))
-        .then_some(())
+        (code == 0 && text.contains(&removed_entry(&id1))).then_some(())
     });
     answers(&at2, "after node 1 left");
     let n5 = teseladb_server::procs::start_self("admin", &[n2.peer_addr().to_string()], None, &[]);
