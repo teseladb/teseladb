@@ -534,4 +534,137 @@ fn a_fragment_s_filter_sends_the_comparisons_of_its_conjuncts_with_literals() {
     assert_eq!(fragment_prefilter(&schema, &other), None);
     let null = call("$=", vec![total(), ExprSpec::Literal(Literal::Null)]);
     assert_eq!(fragment_prefilter(&schema, &null), None);
+    // A conjunct that is no call, such as a column of booleans alone, sends nothing.
+    assert_eq!(fragment_prefilter(&schema, &ExprSpec::Column("paid".into())), None);
+}
+
+#[test]
+fn each_error_of_a_scan_says_what_went_wrong() {
+    assert_eq!(SourceError::WholeDocument.to_string(), "a column block has no whole document");
+    assert_eq!(
+        SourceError::NoColumn("a.b".into()).to_string(),
+        "a column block has no column for \"a.b\""
+    );
+    assert_eq!(SourceError::BadDocument.to_string(), "a stored document is not BSON");
+    assert_eq!(SourceError::Batch("why".into()).to_string(), "the rows do not make a batch: why");
+}
+
+#[test]
+fn a_value_missing_from_a_column_that_holds_no_null_fails_the_batch() {
+    let schema = Rc::new(teseladb_columns::datatypes::Schema::new(vec![Field::new(
+        "n",
+        DataType::Int64,
+        false,
+    )]));
+    let mut decoder = BatchDecoder::new(schema, None);
+    decoder.push_row(&Document::new().with("n", 1_i64).to_bytes().unwrap()).unwrap();
+    decoder.push_row(&Document::new().with("m", 2_i64).to_bytes().unwrap()).unwrap();
+    assert_eq!(decoder.rows(), 2);
+    assert!(matches!(decoder.finish(), Err(SourceError::Batch(_))));
+    assert_eq!(decoder.rows(), 0, "the decoder starts again empty");
+}
+
+#[test]
+fn an_element_that_does_not_fit_a_list_whose_elements_hold_no_null_fails_the_batch() {
+    let element = Field::new("item", DataType::Int64, false);
+    let schema = Rc::new(teseladb_columns::datatypes::Schema::new(vec![Field::new(
+        "tags",
+        DataType::List(Rc::new(element)),
+        true,
+    )]));
+    let mut decoder = BatchDecoder::new(schema, None);
+    let tags = Value::Array(vec![Value::Int64(1), Value::String("x".into())]);
+    decoder.push_row(&Document::new().with("tags", tags).to_bytes().unwrap()).unwrap();
+    assert_eq!(decoder.mismatches(), 0);
+    assert!(matches!(decoder.finish(), Err(SourceError::Batch(_))));
+    assert_eq!(decoder.mismatches(), 1, "the text among numbers did not fit");
+}
+
+#[test]
+fn a_block_of_columns_cannot_give_an_array() {
+    let schema = Rc::new(teseladb_columns::datatypes::Schema::new(vec![Field::new(
+        "tags",
+        DataType::new_list(DataType::Utf8, true),
+        true,
+    )]));
+    let payload = people_block(Pieces::NONE);
+    let view = ColumnsView::parse(&payload).unwrap();
+    let mut decoder = BatchDecoder::new(schema, None);
+    assert_eq!(decoder.push_columns(&view), Err(SourceError::NoColumn("tags".into())));
+    assert_eq!(decoder.rows(), 0);
+}
+
+#[test]
+fn a_source_tells_its_table_and_what_it_reads() {
+    let series = source(TableKind::TimeSeries { time_field: "at".into(), meta_field: None });
+    assert_eq!(series.table(), &TableName::new("shop", "orders"));
+    assert_eq!(series.kind(), &TableKind::TimeSeries { time_field: "at".into(), meta_field: None });
+    assert_eq!(series.table_type(), teseladb_sqlplan::expr::TableType::Base);
+}
+
+#[test]
+fn a_double_bound_above_zero_takes_both_zeros_and_one_below_a_number_is_strict() {
+    use teseladb_sql::source::bound_prefilter;
+    use teseladb_sqlplan::common::ScalarValue;
+    use teseladb_sqlplan::expr::Operator;
+
+    let source = source(TableKind::Collection);
+    let schema = source.schema();
+    let price = |ops: Document| Value::Document(Document::new().with("price", ops));
+    let nan = price(Document::new().with("$eq", f64::NAN));
+    let bytes = |d: Option<Document>| d.map(|d| d.to_bytes().unwrap());
+    let above_zero =
+        bound_prefilter(&schema, "price", Operator::Gt, &ScalarValue::Float64(Some(0.0)));
+    let want = Document::new()
+        .with("$or", vec![price(Document::new().with("$gte", 0.0_f64)), nan.clone()]);
+    assert_eq!(bytes(above_zero), bytes(Some(want)));
+    let below_two =
+        bound_prefilter(&schema, "price", Operator::Lt, &ScalarValue::Float64(Some(2.0)));
+    let want = Document::new().with("$or", vec![price(Document::new().with("$lt", 2.0_f64)), nan]);
+    assert_eq!(bytes(below_two), bytes(Some(want)));
+    // A bound of another type on a double column sends nothing.
+    assert_eq!(bound_prefilter(&schema, "price", Operator::Gt, &ScalarValue::Int64(Some(1))), None);
+}
+
+#[test]
+fn a_filter_on_a_column_the_table_lacks_reads_no_field_for_it() {
+    let source = source(TableKind::Collection);
+    let projection = index_of(&source, &["total"]);
+    let filter = col("missing").gt(lit(1_i64));
+    let request = scan_request(&source, Some(&projection), &[filter], None);
+    assert_eq!(request.fields, vec!["total".to_owned()]);
+    assert!(request.columns_serve);
+}
+
+#[test]
+fn a_subdocument_with_an_array_or_too_deep_is_read_from_the_documents() {
+    use teseladb_keys::columns::MAX_DEPTH;
+    let pieces = Pieces { nested: true, ..Pieces::NONE };
+    let with_list = Fields::from(vec![
+        Field::new("city", DataType::Utf8, true),
+        Field::new("tags", DataType::new_list(DataType::Utf8, true), true),
+    ]);
+    let mut deep = DataType::Int64;
+    for level in 0..=MAX_DEPTH {
+        deep = DataType::Struct(Fields::from(vec![Field::new(format!("l{level}"), deep, true)]));
+    }
+    let schema = SqlSchema::new(
+        vec![
+            Field::new("address", DataType::Struct(with_list), true),
+            Field::new("deep", deep, true),
+        ],
+        Source::Declared,
+    );
+    let source = CollectionSource::new(
+        TableName::new("crm", "people"),
+        Rc::new(schema.table_schema()),
+        TableKind::Collection,
+    )
+    .with_pieces(pieces);
+    for name in ["address", "deep"] {
+        let projection = index_of(&source, &[name]);
+        let request = scan_request(&source, Some(&projection), &[], None);
+        assert_eq!(request.fields, vec![name.to_owned()], "{name}");
+        assert!(!request.columns_serve, "{name}");
+    }
 }
