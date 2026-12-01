@@ -41,9 +41,9 @@ use teseladb_http::server::{Conn, Incoming, Settings};
 use teseladb_sqlwire::flight::service::{Answer, FlightService, FlightStream};
 
 use super::flight_auth::{
-    AUTH_DB, Fetching, Signer, Tokens, basic_credentials, count_connection, counts_as_failed,
-    handshake_refused, handshake_token, may_cancel, new_token, password_proves,
-    presents_credential, refused, throttle_applies, throttled_refusal, token_sign_in,
+    AUTH_DB, Fetching, Signer, Tokens, basic_credentials, count_connection, handshake_refused,
+    handshake_token, may_cancel, new_token, password_proves, refused, throttle_applies,
+    throttled_refusal, token_sign_in,
 };
 use super::flight_engine::NodeFlight;
 use super::ports::NO_DATABASE;
@@ -644,12 +644,8 @@ fn sign_in(
     if throttled {
         return Err(throttled_refusal());
     }
+    // The HTTP port's check, which counts a presented credential that does not verify for the address.
     let login = authenticate(exec, request, who, ctx.node.auth);
-    if let Err(r) = &login
-        && counts_as_failed(r.status, presents_credential(request, who))
-    {
-        super::listener::with_failed_logins(exec, |f| f.failed(Some(&address), None, now));
-    }
     let login = login.and_then(|key| tenant_switch(exec, Surface::Rest).map(|()| key));
     match login {
         Err(r) => Err(refused(r.status)),

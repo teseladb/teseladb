@@ -213,17 +213,6 @@ fn needs_count(counted: &BTreeSet<u32>, tenant: u32) -> bool {
     tenant != 0 && !counted.contains(&tenant)
 }
 
-/// Whether the call presents a credential: an `authorization` field or a client certificate.
-pub(super) fn presents_credential(request: &Request, who: &Credential) -> bool {
-    teseladb_rest::api::header(request, "authorization").is_some() || who.x509_user.is_some()
-}
-
-/// Whether a refused sign-in counts as a failed attempt of its address: a credential that was presented and did
-/// not verify (`401`). A call with no credential at all guesses nothing and is not counted.
-pub(super) fn counts_as_failed(status: u16, presented: bool) -> bool {
-    status == 401 && presented
-}
-
 /// Counts the connection among the connections of the tenant of each call's own credential, once per tenant
 /// (FR-079): a connection whose calls carry credentials of several tenants counts in each of them, so a second
 /// tenant's credential cannot ride a connection the first one paid for.
@@ -372,6 +361,7 @@ mod tests {
 
     #[test]
     fn only_a_presented_credential_that_does_not_verify_counts_as_a_failed_attempt() {
+        use crate::rest_executor::{counts_as_failed, presents_credential};
         assert!(counts_as_failed(401, true));
         assert!(!counts_as_failed(401, false), "no credential guesses nothing");
         assert!(
