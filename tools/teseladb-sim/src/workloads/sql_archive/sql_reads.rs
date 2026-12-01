@@ -7,9 +7,9 @@
 //!   Some reads filter on `n`: the files whose manifest bounds cannot meet the filter are pruned before any is opened
 //!   (`teseladb_sql::archive::prune`), and the scan prunes row groups and pages by the same filter;
 //! - `count(*)` and `min`/`max` of `n` from statistics: the local part as the range's blocks answer it (its count and
-//!   bounds, and the key spans of blocks of its documents), the files checked first against those spans
-//!   (`ArchiveScan::check_only`), then answered row group by row group from their statistics where whole; a read whose
-//!   files may hold a key of the local part goes the rows' way;
+//!   bounds), the files answered row group by row group from their statistics where whole and the local side gives
+//!   no key between the group's least and greatest key (`LocalProbe::holds_between`); a row group with a local key
+//!   inside is read, its rows of the keys the local side gives left out;
 //! - every byte range of a file is read through the node's footer cache (`teseladb_sql::archive::footers`), keyed by
 //!   the object's version its manifest entry names; an object written again under its name is another version;
 //! - faults in the middle of a statement: the store down (the read stops, worth a retry), the node lost (its process
@@ -21,7 +21,6 @@
 //! written over it) and `sql_footer_cache_ignores_version` (a footer kept of an object's old version served for its
 //! new one) fail it.
 
-use std::cell::Cell;
 use std::rc::Rc;
 
 use teseladb_bson::Document;
@@ -46,8 +45,6 @@ use crate::world::World;
 const ROWS: [usize; 2] = [0, 2];
 /// The column of `min`/`max`: `n`.
 const NUMBER: [usize; 1] = [2];
-/// The documents of a block of the local part, whose keys a span covers.
-const BLOCK_DOCS: usize = 4;
 /// The chance that a read of rows filters on `n`.
 const FILTER: f64 = 0.4;
 /// The chance that a window is released after the statement listed its files.
@@ -64,7 +61,7 @@ pub(super) struct SqlSeen {
     pub(super) checked: u64,
     /// Statements the store's outage or the loss of their node stopped.
     pub(super) retried: u64,
-    /// Statements answered from statistics, and those whose files might hold a local key, read as rows instead.
+    /// Statements answered from statistics, and those of them that read a row group with a local key inside.
     pub(super) statistics: u64,
     pub(super) blocked: u64,
     /// Row groups answered from their statistics.
@@ -314,8 +311,10 @@ impl SqlArchive {
         Ok(Some(pairs(&batches)?.into_iter().filter(|(_, n)| passes(filter, *n)).collect()))
     }
 
-    /// `count(*)` or `min`/`max` of `n` from statistics: the local part from its blocks, the files from their row
-    /// groups once no row group the read takes may hold a key of the local part; else the rows' way.
+    /// `count(*)` or `min`/`max` of `n` from statistics: the local part from its blocks, the files' row groups taken
+    /// whole from their statistics when the local side gives no key between their least and greatest key (one
+    /// question to the local side per row group); a row group with a local key inside is read, its rows of the keys
+    /// the local side gives left out.
     fn sql_statistics(
         &mut self,
         files: &[FileRead],
@@ -324,23 +323,7 @@ impl SqlArchive {
         statement: &mut Statement,
     ) -> Result<Option<Answer>, String> {
         let local = self.local_at(mark, scan);
-        // The key spans of the local part's blocks (`RangeView::visible_at`).
-        let spans: Vec<(Vec<u8>, Vec<u8>)> = local
-            .chunks(BLOCK_DOCS)
-            .filter_map(|block| Some((block.first()?.0.clone(), block.last()?.0.clone())))
-            .collect();
-        let blocked = Rc::new(Cell::new(false));
-        let mut check = ArchiveScan::new(files.to_vec(), table(), Some(&[]), None)
-            .with_local_spans(spans.clone())
-            .check_only(Rc::clone(&blocked));
-        if self.drive(&mut check, statement)?.is_none() {
-            return Ok(None);
-        }
-        if blocked.get() {
-            self.sql.blocked += 1;
-            let rows = self.sql_rows(files, (mark, scan), None, statement)?;
-            return Ok(rows.map(|rows| mode.answer_of(rows)));
-        }
+        let keys: Vec<Vec<u8>> = local.iter().map(|(key, _, _)| key.clone()).collect();
         let (columns, projection): (Vec<String>, &[usize]) = match mode {
             Mode::Count => (Vec::new(), &NUMBER[..0]),
             _ => (vec!["n".to_owned()], &NUMBER[..]),
@@ -349,8 +332,11 @@ impl SqlArchive {
         let answered = Rc::clone(&statistics.answered);
         let mut files_scan = ArchiveScan::new(files.to_vec(), table(), Some(projection), None)
             .with_statistics(statistics)
-            .with_local_spans(spans);
+            .with_local_probe(Box::new(SortedKeys::new(keys)));
         let Some(batches) = self.drive(&mut files_scan, statement)? else { return Ok(None) };
+        if files_scan.stats().row_groups_read > 0 {
+            self.sql.blocked += 1;
+        }
         self.sql.statistics += 1;
         self.sql.row_groups_answered += answered.borrow().len() as u64;
         Ok(Some(match mode {
@@ -479,7 +465,7 @@ mod tests {
         assert_eq!(archive.failed, None);
         let seen = archive.sql.clone();
         assert!(seen.checked > 100, "{seen:?}");
-        // Statistics answered row groups, and reads whose files might hold a local key went the rows' way.
+        // Statistics answered row groups, and row groups with a local key inside were read beside them.
         assert!(seen.statistics > 0 && seen.row_groups_answered > 0, "{seen:?}");
         assert!(seen.blocked > 0, "{seen:?}");
         // Files pruned by their bounds, windows released and nodes lost mid-statement, footers kept.

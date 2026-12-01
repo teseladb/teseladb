@@ -176,6 +176,17 @@ fn from_statistics(
     read: &FileRead,
     local: &[(i64, Vec<u8>)],
 ) -> (Answer, Vec<GroupAnswer>, usize) {
+    let local_keys: Vec<Vec<u8>> = local.iter().map(|(i, _)| key(*i)).collect();
+    from_statistics_at(store, read, local, local_keys)
+}
+
+/// [`from_statistics`] with the local documents at `local_keys`.
+fn from_statistics_at(
+    store: &HashMap<String, Vec<u8>>,
+    read: &FileRead,
+    local: &[(i64, Vec<u8>)],
+    local_keys: Vec<Vec<u8>>,
+) -> (Answer, Vec<GroupAnswer>, usize) {
     let mut builder = ColumnsBuilder::with_pieces(Pieces { bounds: true, ..Pieces::NONE });
     for (_, doc) in local {
         builder.add(RawDoc::from_bytes(doc).unwrap());
@@ -186,8 +197,8 @@ fn from_statistics(
     let (score_lo, score_hi) = min_max(&DataType::Float64, &view.bounds("score").unwrap())
         .expect("the local NaN is known");
 
-    // The keys the local part gives, which the scan leaves out of the files and never answers from statistics.
-    let local_keys: Vec<Vec<u8>> = local.iter().map(|(i, _)| key(*i)).collect();
+    // The keys the local part gives, which the scan leaves out of the files; a row group with one of them between
+    // its least and greatest key is read, not answered from its statistics.
     let statistics =
         |columns: Vec<String>| ArchiveStatistics { columns, ..ArchiveStatistics::default() };
 
@@ -322,6 +333,50 @@ fn a_row_group_with_a_key_the_local_part_holds_again_is_read() {
     assert_eq!(answered.len(), 5);
     assert_eq!(answer, scanned(&store, &read, &local));
     // Key 37 counted once, as the local document: 119 released, 11 local.
+    assert_eq!(answer.0, 130);
+}
+
+/// The keys of documents of a regular collection start with the bucket of their `_id`: the local documents' keys fall
+/// between the files' row groups and, now and then, inside one. Local key `n` here lies right after file key `at`.
+fn interleaved(at: &[i64]) -> Vec<Vec<u8>> {
+    at.iter().map(|&n| [key(n), b"z".to_vec()].concat()).collect()
+}
+
+#[test]
+fn local_keys_between_the_row_groups_leave_every_row_group_answered_from_its_statistics() {
+    let (_, bytes, rows) = archived();
+    let read = whole_read(&bytes, rows);
+    let store = store_of(bytes);
+    let local = local(&[]);
+    // Each local key lies after the last key of a row group and before the first of the next, across the file.
+    let keys = interleaved(&[19, 39, 59, 79, 99, 19, 39, 59, 79, 99]);
+    let keys: Vec<Vec<u8>> =
+        keys.iter().enumerate().map(|(i, k)| [k.clone(), vec![b'0' + i as u8]].concat()).collect();
+
+    let (answer, answered, read_groups) = from_statistics_at(&store, &read, &local, keys);
+
+    assert_eq!(answered.len(), 6, "every row group answered");
+    assert_eq!(read_groups, 0, "none read");
+    assert_eq!(answer, scanned(&store, &read, &local), "the same as the full read");
+}
+
+#[test]
+fn a_row_group_with_a_local_key_between_its_bounds_is_read_and_the_others_answered() {
+    let (_, bytes, rows) = archived();
+    let read = whole_read(&bytes, rows);
+    let store = store_of(bytes);
+    let local = local(&[]);
+    // One local key inside row group 2 (keys 40..=59), the others between row groups.
+    let keys = interleaved(&[19, 45, 59, 79, 99, 119, 19, 39, 79, 99]);
+    let keys: Vec<Vec<u8>> =
+        keys.iter().enumerate().map(|(i, k)| [k.clone(), vec![b'0' + i as u8]].concat()).collect();
+
+    let (answer, answered, read_groups) = from_statistics_at(&store, &read, &local, keys);
+
+    assert_eq!(read_groups, 1, "the row group with a local key inside is read");
+    assert!(answered.iter().all(|a| a.group != 2));
+    assert_eq!(answered.len(), 5);
+    assert_eq!(answer, scanned(&store, &read, &local), "the same as the full read");
     assert_eq!(answer.0, 130);
 }
 
