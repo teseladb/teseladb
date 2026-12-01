@@ -1222,6 +1222,59 @@ mod tests {
     use crate::schema::Field;
     use crate::test_rand::{SliceRandom, StdRng};
 
+    #[test]
+    fn nested_types_sort_to_indices_when_their_values_can_be_ranked() {
+        let int = Rc::new(Field::new_list_field(DataType::Int32, true));
+        let structure = Rc::new(Field::new_list_field(
+            DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into()),
+            true,
+        ));
+        let run_ends = Rc::new(Field::new("r", DataType::Int32, false));
+        let values = Rc::new(Field::new("v", DataType::Utf8, true));
+        for (data_type, sortable) in [
+            (DataType::List(Rc::clone(&int)), true),
+            (DataType::ListView(Rc::clone(&int)), true),
+            (DataType::LargeList(Rc::clone(&int)), true),
+            (DataType::LargeListView(Rc::clone(&int)), true),
+            (DataType::FixedSizeList(Rc::clone(&int), 2), true),
+            (DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)), true),
+            (DataType::RunEndEncoded(Rc::clone(&run_ends), Rc::clone(&values)), true),
+            (DataType::List(Rc::clone(&structure)), false),
+            (DataType::ListView(Rc::clone(&structure)), false),
+            (DataType::LargeList(Rc::clone(&structure)), false),
+            (DataType::LargeListView(Rc::clone(&structure)), false),
+            (DataType::FixedSizeList(Rc::clone(&structure), 2), false),
+            (
+                DataType::Dictionary(
+                    Box::new(DataType::Int8),
+                    Box::new(DataType::Struct(Default::default())),
+                ),
+                false,
+            ),
+            (
+                DataType::RunEndEncoded(
+                    run_ends,
+                    Rc::new(Field::new("v", DataType::Struct(Default::default()), true)),
+                ),
+                false,
+            ),
+        ] {
+            assert_eq!(can_sort_to_indices(&data_type), sortable, "{data_type}");
+        }
+    }
+
+    #[test]
+    fn sorting_nothing_or_up_to_nothing_gives_nothing() {
+        let array = Int32Array::from(vec![3, 1, 2]);
+        assert_eq!(sort_limit(&array, None, Some(0)).unwrap().len(), 0);
+        assert_eq!(sort_limit(&Int32Array::from(Vec::<i32>::new()), None, None).unwrap().len(), 0);
+        assert_eq!(sort_to_indices(&array, None, Some(0)).unwrap().len(), 0);
+        assert_eq!(
+            sort_to_indices(&Int32Array::from(Vec::<i32>::new()), None, None).unwrap().len(),
+            0
+        );
+    }
+
     fn create_decimal_array<T: DecimalType>(
         data: Vec<Option<usize>>,
         precision: u8,

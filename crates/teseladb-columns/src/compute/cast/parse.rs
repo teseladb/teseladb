@@ -1699,6 +1699,29 @@ mod tests {
     use crate::array::temporal_conversions::date32_to_datetime;
     use crate::buffer::i256;
 
+    #[test]
+    fn a_date_with_a_stray_separator_or_a_short_signed_year_is_not_a_date() {
+        for text in ["2024-01/15", "2024-01/5", "2024-1/15", "2024-1/5", "+12-01-01"] {
+            assert_eq!(Date32Type::parse(text), None, "{text}");
+        }
+        assert_eq!(Date32Type::parse("2024-1-15"), Date32Type::parse("2024-01-15"));
+        // A signed year of four digits or more, read by the parser of milliseconds too.
+        let day = 24 * 60 * 60 * 1000;
+        assert_eq!(Date64Type::parse("+2024-1-2"), Date64Type::parse("2024-01-02"));
+        assert_eq!(Date64Type::parse("+2024-1-2").map(|ms| ms % day), Some(0));
+        assert!(Date64Type::parse("-1000-1-2").is_some_and(|ms| ms < 0));
+    }
+
+    #[test]
+    fn a_formatted_date_of_milliseconds_takes_its_zone_when_the_format_has_one() {
+        let utc = Date64Type::parse_formatted("2024-01-02 03:04:05", "%Y-%m-%d %H:%M:%S").unwrap();
+        let ahead =
+            Date64Type::parse_formatted("2024-01-02 03:04:05 +0100", "%Y-%m-%d %H:%M:%S %z")
+                .unwrap();
+        assert_eq!(utc - ahead, 60 * 60 * 1000);
+        assert_eq!(Date64Type::parse_formatted("not a date", "%Y-%m-%d %H:%M:%S %z"), None);
+    }
+
     /// Parses `s` without a precision check, for probing the native range
     fn parse_native<T: DecimalType>(s: &str, scale: i8) -> Result<T::Native, DecimalParseError> {
         parse_decimal_native::<T>(s, scale).map(|(value, _)| value)
