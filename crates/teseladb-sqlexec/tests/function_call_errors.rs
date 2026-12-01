@@ -25,7 +25,10 @@ fn assert_refused(select: &str, message: &str) {
 fn clauses_of_other_dialects_inside_the_arguments_are_not_supported() {
     assert_refused("string_agg(s, ',' LIMIT 1)", "LIMIT not supported in function arguments: 1");
     assert_refused("string_agg(s, ',' HAVING MAX x)", "HAVING not supported in function arguments");
-    assert_refused("group_concat(s SEPARATOR ',')", "SEPARATOR not supported in function arguments");
+    assert_refused(
+        "group_concat(s SEPARATOR ',')",
+        "SEPARATOR not supported in function arguments",
+    );
 }
 
 #[test]
