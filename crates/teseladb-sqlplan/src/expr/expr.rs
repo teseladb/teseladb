@@ -2854,7 +2854,7 @@ impl Display for SchemaDisplay<'_> {
             Expr::Exists(Exists { negated: true, .. }) => write!(f, "NOT EXISTS"),
             Expr::Exists(Exists { negated: false, .. }) => write!(f, "EXISTS"),
             Expr::GroupingSet(GroupingSet::Cube(exprs)) => {
-                write!(f, "ROLLUP ({})", schema_name_from_exprs(exprs)?)
+                write!(f, "CUBE ({})", schema_name_from_exprs(exprs)?)
             }
             Expr::GroupingSet(GroupingSet::GroupingSets(lists_of_exprs)) => {
                 write!(f, "GROUPING SETS (")?;
@@ -4413,6 +4413,23 @@ mod normalize_eq_tests {
                 window(&|w| w.params.distinct = true),
             ],
         );
+    }
+
+    #[test]
+    fn a_cube_and_a_rollup_of_the_same_columns_are_different_columns_of_one_plan() -> Result<()> {
+        let (cube, rollup) = (cube(vec![col("a")]), rollup(vec![col("a")]));
+        assert_eq!(cube.schema_name().to_string(), "CUBE (a)");
+        assert_eq!(rollup.schema_name().to_string(), "ROLLUP (a)");
+        let schema =
+            teseladb_columns::datatypes::Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+        // Two columns of one projection must have different names: with one name, the plan is refused.
+        let plan = crate::expr::logical_plan::table_scan(Some("t"), &schema, None)?
+            .project(vec![cube, rollup])?
+            .build()?;
+        let names: Vec<_> = plan.schema().fields().iter().map(|f| f.name().clone()).collect();
+        assert_eq!(names.len(), 2);
+        assert_ne!(names[0], names[1]);
+        Ok(())
     }
 
     #[test]

@@ -1079,6 +1079,56 @@ mod tests {
     };
 
     use super::*;
+
+    fn valid(signature: TypeSignature, types: &[DataType]) -> Result<Vec<Vec<DataType>>> {
+        get_valid_types("f", &signature, types)
+    }
+
+    fn refused(signature: TypeSignature, types: &[DataType], reason: &str) {
+        let error = valid(signature, types).expect_err(reason);
+        assert!(error.to_string().contains(reason), "{error} does not say {reason:?}");
+    }
+
+    #[test]
+    fn string_signatures_take_one_common_string_type_and_nulls_as_text() -> Result<()> {
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+        assert_eq!(
+            valid(TypeSignature::String(2), &[DataType::Null, DataType::Utf8])?,
+            vec![vec![DataType::Utf8, DataType::Utf8]]
+        );
+        assert_eq!(
+            valid(TypeSignature::String(2), &[dictionary.clone(), DataType::Utf8])?,
+            vec![vec![DataType::Utf8, DataType::Utf8]]
+        );
+        assert_eq!(
+            valid(TypeSignature::String(2), &[DataType::Utf8, dictionary.clone()])?,
+            vec![vec![DataType::Utf8, DataType::Utf8]]
+        );
+        assert_eq!(
+            valid(TypeSignature::String(2), &[dictionary.clone(), dictionary])?,
+            vec![vec![DataType::Utf8, DataType::Utf8]]
+        );
+        refused(TypeSignature::String(2), &[DataType::Int32, DataType::Utf8], "expects String");
+        refused(TypeSignature::String(2), &[DataType::Utf8], "expects 2 arguments");
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_and_comparable_signatures_find_one_type_or_say_why_not() -> Result<()> {
+        assert_eq!(
+            valid(TypeSignature::Numeric(2), &[DataType::Null, DataType::Null])?,
+            vec![vec![DataType::Float64, DataType::Float64]]
+        );
+        assert_eq!(
+            valid(TypeSignature::Numeric(2), &[DataType::Int32, DataType::Int64])?,
+            vec![vec![DataType::Int64, DataType::Int64]]
+        );
+        refused(TypeSignature::Numeric(2), &[DataType::Int32, DataType::Utf8], "expects Numeric");
+        refused(TypeSignature::Numeric(1), &[DataType::Utf8], "expects Numeric");
+        let list = DataType::new_list(DataType::Int32, true);
+        refused(TypeSignature::Comparable(2), &[list, DataType::Int32], "is not comparable");
+        Ok(())
+    }
     use crate::common::types::{logical_binary, logical_int64, logical_string};
     use crate::expr_common::{
         columnar_value::ColumnarValue,
