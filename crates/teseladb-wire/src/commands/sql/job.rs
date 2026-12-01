@@ -144,8 +144,16 @@ pub fn open_job(job: SqlJob, runner: &mut dyn Runner) -> Result<Opened, CommandE
                 runner.optimize(plan, &config, job.now_micros).map_err(|e| command_error(&e))?;
             let database = job.database.as_str();
             let physical =
-                create_physical_plan(&plan, &|t: &TableReference| runner.ranges(t, database))
-                    .map_err(|e| command_error(&e))?;
+                create_physical_plan(&plan, &|t: &TableReference| runner.ranges(t, database));
+            // An `EXPLAIN` of a statement without a physical plan answers its logical plan and the error, as the
+            // original's does; the statement, `EXPLAIN ANALYZE` and the `explain` command fail with it.
+            let physical = match (physical, &explaining) {
+                (Ok(physical), _) => physical,
+                (Err(error), Some(Explaining::Rows { analyze: false, .. })) => {
+                    return Ok(Opened::Answer(unplanned(&plan, &error)));
+                }
+                (Err(error), _) => return Err(command_error(&error)),
+            };
             let rows = usize::try_from(job.params.batch_rows).ok().filter(|&r| r > 0);
             let rows = rows.unwrap_or(REACTOR_BATCH_ROWS);
             let mut scans = Scans {
@@ -294,6 +302,25 @@ enum Explaining {
     Document(bool),
 }
 
+/// The rows of an `EXPLAIN` whose statement has no physical plan: its logical plan and the error of the physical
+/// planning (`physical_plan_error`).
+fn unplanned(logical: &LogicalPlan, error: &SqlError) -> SqlAnswer {
+    explain_rows(vec![
+        ("logical_plan", logical.display_indent().to_string()),
+        ("physical_plan_error", error.to_string()),
+    ])
+}
+
+/// The answer of an `EXPLAIN`: a row `plan_type`, `plan` for each plan.
+fn explain_rows(rows: Vec<(&str, String)>) -> SqlAnswer {
+    let rows = rows
+        .into_iter()
+        .map(|(kind, plan)| Document::new().with("plan_type", kind).with("plan", plan))
+        .collect();
+    let columns = ["plan_type", "plan"].map(|name| (name.to_owned(), DataType::Utf8.to_string()));
+    SqlAnswer { columns: columns.to_vec(), rows, explained: None }
+}
+
 /// The plans of an explained statement: the optimized logical one and the physical one.
 struct Plans<'a> {
     logical: &'a LogicalPlan,
@@ -345,12 +372,7 @@ fn explained(
             vec![("logical_plan", logical.display_pg_json().to_string())]
         }
     };
-    let rows = rows
-        .into_iter()
-        .map(|(kind, plan)| Document::new().with("plan_type", kind).with("plan", plan))
-        .collect();
-    let columns = ["plan_type", "plan"].map(|name| (name.to_owned(), DataType::Utf8.to_string()));
-    Ok(SqlAnswer { columns: columns.to_vec(), rows, explained: None })
+    Ok(explain_rows(rows))
 }
 
 /// The schema of `table`: the one the catalog keeps, or the one a sample of its documents gives.

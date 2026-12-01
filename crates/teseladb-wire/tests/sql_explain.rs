@@ -167,10 +167,32 @@ fn the_explain_command_explains_a_statement_and_runs_it_for_its_execution_stats(
 }
 
 #[test]
+fn explain_of_a_statement_without_a_physical_plan_gives_its_logical_plan_and_the_error() {
+    let mut m = with_orders();
+    // An outer reference in a lateral subquery's projection is left correlated: it has no physical plan.
+    let rows = explained(
+        &mut m,
+        "EXPLAIN SELECT * FROM orders AS o, LATERAL (SELECT o.total + 1) AS t(b)",
+    );
+    let kinds: Vec<&str> = rows.iter().map(|(kind, _)| kind.as_str()).collect();
+    assert_eq!(kinds, ["logical_plan", "physical_plan_error"]);
+    assert!(rows[0].1.contains("Subquery"), "{}", rows[0].1);
+    assert!(rows[1].1.contains("OuterReferenceColumn"), "{}", rows[1].1);
+    // Without EXPLAIN the statement fails with the same error.
+    let r = m.run("shop", sql("SELECT * FROM orders AS o, LATERAL (SELECT o.total + 1) AS t(b)"));
+    assert_eq!(field(&r, "ok"), &Value::Double(0.0), "{r:?}");
+}
+
+#[test]
 fn explain_of_a_table_that_does_not_exist_answers_26() {
     let mut m = with_orders();
     let r = m.run("shop", sql("EXPLAIN SELECT * FROM missing"));
     assert_eq!(field(&r, "code"), &Value::Int32(26), "{r:?}");
+    // The text is the planner's, whichever step finds the table missing.
+    let text = "Error during planning: table 'shop.missing' not found";
+    assert_eq!(field(&r, "errmsg"), &Value::from(text), "{r:?}");
+    let r = m.run("shop", sql("SELECT * FROM missing"));
+    assert_eq!(field(&r, "errmsg"), &Value::from(text), "{r:?}");
     let cmd = doc(&[("explain", Value::Document(sql("SELECT * FROM missing")))]);
     let r = m.run("shop", cmd);
     assert_eq!(field(&r, "code"), &Value::Int32(26), "{r:?}");
