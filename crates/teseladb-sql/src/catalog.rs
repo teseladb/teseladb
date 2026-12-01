@@ -530,3 +530,71 @@ impl ContextProvider for StatementCatalog {
         self.functions.windows.keys().cloned().collect()
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use teseladb_columns::datatypes::TimeUnit;
+
+    use super::*;
+
+    #[test]
+    fn a_session_sees_the_functions_of_the_statement_and_of_the_node() {
+        let statement_function = crate::introspection::values::functions().remove(0);
+        let name = statement_function.name().to_owned();
+        let catalog = StatementCatalog::new("shop").with_function(statement_function);
+        let session = SessionCatalog::new(&catalog, Some("+02:00")).expect("a time zone");
+        assert_eq!(
+            session.options().execution.time_zone.as_ref().map(|zone| zone.as_str()),
+            Some("+02:00")
+        );
+        assert_eq!(catalog.config().execution.time_zone, None);
+        assert!(SessionCatalog::new(&catalog, Some("08:00")).is_err());
+        assert!(session.get_window_meta("row_number").is_some());
+        assert!(session.get_window_meta("no_such_window").is_none());
+        assert_eq!(session.get_variable_type(&["@x".to_owned()]), None);
+        assert!(session.udf_names().contains(&name));
+        assert!(session.udf_names().contains(&"abs".to_owned()));
+        assert!(session.higher_order_function_names().contains(&"array_transform".to_owned()));
+        assert!(session.udaf_names().contains(&"count".to_owned()));
+        assert!(session.udwf_names().contains(&"row_number".to_owned()));
+        assert!(session.get_function_meta(&format!("pg_catalog.{name}")).is_some());
+    }
+
+    #[test]
+    fn the_registry_of_the_optimizer_has_every_function_of_the_node() {
+        let registry = function_registry();
+        assert!(registry.udf("abs").is_ok());
+        assert!(registry.udaf("count").is_ok());
+        assert!(registry.udwf("row_number").is_ok());
+        assert!(registry.higher_order_function("array_transform").is_ok());
+        // One registry for each thread.
+        assert!(Rc::ptr_eq(&registry, &function_registry()));
+    }
+
+    #[test]
+    fn options_that_are_not_bson_or_a_validator_without_json_schema_give_no_schema() {
+        let error = validator_schema(&[1, 2, 3]).unwrap_err();
+        assert!(
+            matches!(error, SchemaError::BadValue(ref m) if m.contains("not BSON")),
+            "{error:?}"
+        );
+        let options =
+            Document::new().with("validator", Document::new().with("x", 1_i32)).to_bytes().unwrap();
+        assert!(validator_schema(&options).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_timestamp_in_another_zone_has_no_record() {
+        let zoned = DataType::Timestamp(TimeUnit::Millisecond, Some("+01:00".into()));
+        assert!(matches!(property_of(&zoned), Err(SchemaError::BadValue(_))));
+    }
+
+    #[test]
+    fn a_table_of_another_database_is_not_the_catalogues() {
+        let catalog = StatementCatalog::new("shop")
+            .with_table(TableName::new(PG_CATALOG_SCHEMA, "pg_class"), &Schema::empty());
+        assert!(catalog.is_catalogue_table(&TableName::new("shop", "pg_class")));
+        assert!(!catalog.is_catalogue_table(&TableName::new("other", "pg_class")));
+    }
+}
