@@ -178,6 +178,7 @@ fn make_time_inner<F: FnMut(i32)>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::scalar::datetime::make_time::MakeTimeFunc;
     use std::rc::Rc;

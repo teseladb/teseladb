@@ -337,6 +337,7 @@ fn max_resize_values(value_type: &DataType) -> usize {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::array_resize_inner;
     use std::rc::Rc;

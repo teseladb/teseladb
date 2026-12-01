@@ -458,6 +458,7 @@ fn order_nulls_first(modifier: &str) -> Result<bool> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::rc::Rc;
     use teseladb_columns::array::{Array, ArrayRef, Int32Array, ListArray, StringArray};

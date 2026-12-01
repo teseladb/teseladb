@@ -247,6 +247,7 @@ impl ValueState for BytesValueState {
 
 impl BytesValueState {
     #[cfg(test)]
+    #[cfg_attr(coverage, coverage(off))]
     /// For testing only: strictly calculate the sum of capacities of all vectors in `vals`.
     fn total_capacity_calculated(&self) -> usize {
         self.vals.iter().flatten().map(|v| v.capacity()).sum()
@@ -337,6 +338,7 @@ pub(crate) fn take_need(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use teseladb_columns::array::{

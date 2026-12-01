@@ -398,6 +398,7 @@ fn try_perfect_list_zip(args: &[ArrayRef], field_names: &[String]) -> Result<Opt
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use teseladb_columns::array::Int64Array;

@@ -406,6 +406,7 @@ where
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use teseladb_columns::buffer::i256;

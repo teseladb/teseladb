@@ -145,6 +145,7 @@ impl ScalarUDFImpl for LeastFunc {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use crate::scalar::core::least::LeastFunc;
     use teseladb_columns::datatypes::DataType;

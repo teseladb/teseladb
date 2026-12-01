@@ -842,6 +842,7 @@ fn round_decimal_or_zero<V: ArrowNativeTypeOp>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use std::rc::Rc;
 

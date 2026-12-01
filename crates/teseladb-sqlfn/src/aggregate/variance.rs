@@ -714,6 +714,7 @@ impl Accumulator for DistinctVarianceAccumulator {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::array::AsArray;
     use teseladb_columns::datatypes::UInt64Type;

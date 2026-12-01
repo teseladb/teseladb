@@ -618,6 +618,7 @@ fn build_map_array(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     #[test]

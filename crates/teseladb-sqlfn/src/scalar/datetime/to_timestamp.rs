@@ -835,6 +835,7 @@ fn to_timestamp_impl<T: ArrowTimestampType + ScalarType<i64>>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
 
     use teseladb_columns::array::types::Int64Type;

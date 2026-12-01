@@ -610,6 +610,7 @@ where
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::mem::size_of;
     use teseladb_columns::array::{GenericByteViewArray, StringViewArray};

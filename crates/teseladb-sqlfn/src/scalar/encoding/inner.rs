@@ -479,6 +479,7 @@ where
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::array::{ArrayBuilder, BinaryArray, BinaryViewBuilder};
     use teseladb_columns::buffer::OffsetBuffer;

@@ -384,6 +384,7 @@ impl GroupsAccumulator for StddevGroupsAccumulator {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::aggregate::common::utils::get_accum_scalar_values_as_arrays;

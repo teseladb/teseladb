@@ -603,6 +603,7 @@ fn general_remove_with_scalar<OffsetSize: OffsetSizeTrait>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::scalar::nested::remove::{ArrayRemove, ArrayRemoveAll, ArrayRemoveN};
     use std::ops::Deref;

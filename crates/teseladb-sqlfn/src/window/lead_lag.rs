@@ -682,6 +682,7 @@ impl PartitionEvaluator for WindowShiftEvaluator {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::physical::expressions::{Column, Literal};

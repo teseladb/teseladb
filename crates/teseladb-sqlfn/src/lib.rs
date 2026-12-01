@@ -5,6 +5,7 @@
 //! the seed and the zone of a statement come in its [`env::StatementEnv`] (025 FR-040). What a function shares is
 //! shared within the thread that runs the statement.
 #![forbid(unsafe_code)]
+#![cfg_attr(coverage, feature(coverage_attribute))]
 
 pub mod aggregate;
 /// Searches in slices of bytes.

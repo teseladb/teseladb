@@ -179,6 +179,7 @@ pub fn with_new_schema(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use super::Column;
     use teseladb_sqlplan::physical_common::physical_expr::PhysicalExpr;
