@@ -315,6 +315,53 @@ fn trunc_cuts_floats_and_decimals_to_their_places() -> Result<()> {
     Ok(())
 }
 
+fn float_of(value: ScalarValue) -> f64 {
+    match value {
+        ScalarValue::Float64(Some(v)) => v,
+        other => panic!("a double, not {other:?}"),
+    }
+}
+
+#[test]
+fn log_of_decimals_is_exact_for_whole_powers_of_a_whole_base() -> Result<()> {
+    let log = math::log();
+    let base = |b: f64| scalar(ScalarValue::Float64(Some(b)));
+    for (width, _) in WIDTHS {
+        let at = |value: i128, scale: i8| decimal(width, Some(value), 9, scale);
+        let of = |b: f64, value: ScalarValue| -> Result<f64> {
+            Ok(float_of(rows(&call(&log, vec![base(b), array(vec![value])], 1)?).remove(0)))
+        };
+        // 8 is 2³ exactly; 10 is not a power of 2 and takes the floating point path.
+        assert_eq!(of(2.0, at(8, 0))?, 3.0, "{width}");
+        assert_eq!(of(2.0, at(10, 0))?, 10_f64.log(2.0), "{width}");
+        // A base that is not whole, a value with a scale, a negative value and zero.
+        assert_eq!(of(2.5, at(8, 0))?, 8_f64.log(2.5), "{width}");
+        assert_eq!(of(2.0, at(800, 2))?, 8_f64.log(2.0), "{width}");
+        assert!(of(2.0, at(-8, 0))?.is_nan(), "{width}");
+        assert_eq!(of(2.0, at(0, 0))?, f64::NEG_INFINITY, "{width}");
+    }
+    // A 256-bit value past the 128-bit range is read as a double.
+    let huge = i256::from_i128(10_i128.pow(30)) * i256::from_i128(10_i128.pow(10));
+    let value = ScalarValue::Decimal256(Some(huge), 76, 0);
+    let found = float_of(rows(&call(&log, vec![base(10.0), array(vec![value])], 1)?).remove(0));
+    assert!((found - 40.0).abs() < 1e-9, "{found}");
+    Ok(())
+}
+
+#[test]
+fn log_without_a_base_is_in_base_ten_and_null_with_a_null() -> Result<()> {
+    let log = math::log();
+    let found = call(&log, vec![array(vec![ScalarValue::Float32(Some(100.0))])], 1)?;
+    assert_eq!(rows(&found), vec![ScalarValue::Float32(Some(100_f32.log(10.0)))]);
+    let found = call(&log, vec![array(vec![ScalarValue::Float64(Some(1000.0))])], 1)?;
+    assert_eq!(rows(&found), vec![ScalarValue::Float64(Some(1000_f64.log(10.0)))]);
+    let null = invoke(&log, vec![scalar(ScalarValue::Null)], 1)?;
+    let ColumnarValue::Scalar(null) = null else { panic!("a scalar") };
+    assert!(null.is_null());
+    assert!(call(&log, vec![array(vec![ScalarValue::Utf8(Some("x".to_string()))])], 1).is_err());
+    Ok(())
+}
+
 #[test]
 fn round_takes_floats_to_their_places() -> Result<()> {
     let round = math::round();
