@@ -263,4 +263,24 @@ mod tests {
         assert_eq!(&out, b"ab");
         assert_eq!(reader.remaining(), b"c");
     }
+
+    #[test]
+    fn bytes_compare_equal_to_an_array_reference_of_the_same_bytes() {
+        let bytes = Bytes::from(b"xyz");
+        assert!(bytes == &b"xyz"[..] && bytes == b"xyz");
+        assert!(bytes != &[0u8; 3]);
+        assert_eq!(bytes.slice((Bound::Excluded(0), Bound::Unbounded)).as_ref(), b"yz");
+    }
+
+    #[test]
+    #[should_panic(expected = "range 2..1 out of bounds of 3 bytes")]
+    fn a_range_that_ends_before_it_starts_is_refused() {
+        let _ = Bytes::from(b"xyz").slice(2..1);
+    }
+
+    #[test]
+    #[should_panic(expected = "range 0..4 out of bounds of 3 bytes")]
+    fn a_range_past_the_end_is_refused() {
+        let _ = Bytes::from(b"xyz").slice(..4);
+    }
 }
