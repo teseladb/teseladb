@@ -427,8 +427,17 @@ Parquet metadata and reader (`teseladb-parquet/tests/format_fuzz.rs`, `reader_fu
 (`teseladb-columns/tests/ipc_fuzz.rs`), the exchange and fragment specifications
 (`teseladb-sqlexec/tests/exchange_fuzz.rs`, `fragment_fuzz.rs`), the SQL frames (`teseladb-io/tests/sql_frames_fuzz.rs`),
 the BI syntax rewrites and session variables (`teseladb-sql/tests/syntax_fuzz.rs`, `vars_fuzz.rs`) and Flight's
-credentials (`teseladb-server/src/sql/flight_auth/fuzz.rs`). The gates run them briefly; `scripts/fuzz-sql-24h.sh`
-runs each for 24 hours, prints the seed of a failure (`TESELADB_FUZZ_SEED`) and lists its targets with `--list`.
+credentials (`teseladb-server/src/sql/flight_auth/fuzz.rs`), among the 31 targets of `scripts/fuzz-sql-24h.sh`. The
+nine written for the decoders changed on 1-12-2026 also bound what a decoder holds for each input
+(`teseladb_sqltest::peak_allocator!`): keyed stage specifications (`teseladb-sqlexec/tests/stage_spec_fuzz.rs`), the
+null-aware exchange's chunk marks (`exchange_marks_fuzz.rs`), `SqlEnd` counters (`counters_fuzz.rs`), dynamic filters
+(`teseladb-server/tests/sql_filters_fuzz.rs`), sealed objects of several chunks
+(`teseladb-parquet/tests/sealed_chunks_fuzz.rs`), the `teseladb.nans` footer record
+(`teseladb-sql/tests/archive_nans_fuzz.rs`), the archive store's answers on kept connections
+(`teseladb-server/tests/store_response_fuzz.rs`), IPv6 `/64` keys of the failed-login table
+(`teseladb-auth/tests/throttle_ipv6_fuzz.rs`) and Bind's result formats (`teseladb-sqlwire/tests/bind_formats_fuzz.rs`).
+The gates run them briefly; `scripts/fuzz-sql-24h.sh` runs each for 24 hours, prints the seed of a failure
+(`TESELADB_FUZZ_SEED`) and lists its targets with `--list`.
 
 The node-level tests are `teseladb-server/tests/sql_*.rs` (spread statements, fragments, retries, liveness, spill,
 dynamic filters, versions, ports) and `teseladb-wire/tests/sql_*.rs` and `archive_*.rs`. The reference comparison
