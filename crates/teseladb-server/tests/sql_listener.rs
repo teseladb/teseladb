@@ -77,6 +77,7 @@ fn node(pki: &Pki, mode: TlsMode, max: usize) -> Node {
     let cfg = NodeConfig { sql: Some(sql), client, admin_listen, ..base };
     let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     let mut c = Client::new(&node);
     let role = Document::new().with("role", "readWriteAnyDatabase").with("db", "admin");
     let create = Document::new()

@@ -190,6 +190,7 @@ fn keyed_stages_run_on_the_cores_of_the_ranges_and_give_the_rows_of_one_core() {
         Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
             .expect("a node");
     assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     load(&node);
     let mut c = Client::new(&node);
     let keyed = teseladb_server::sql_dist::keyed_stages();
@@ -264,6 +265,7 @@ fn keyed_stages_fed_by_keyed_stages_run_on_the_cores_and_only_the_top_rows_reach
         Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
             .expect("a node");
     assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     load(&node);
     load_orders(&node);
     let mut c = Client::new(&node);
@@ -334,6 +336,9 @@ fn a_node_that_runs_a_stage_falls_mid_statement_and_the_cut_opened_again_gives_t
             p
         })
         .collect();
+    // Every node recorded its versions: the SQL gates of the cluster are open on each.
+    common::wait_sql_ready(&first);
+    common::wait_sql_ready_all(&others);
     load(&first);
     load_orders(&first);
     // Every collection answers on the coordinator first, through statements without stages that feed others.
@@ -376,6 +381,7 @@ fn keyed_stages_hold_their_memory_within_the_limits_of_their_node() {
         Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
             .expect("a node");
     assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     load(&node);
     let mut c = Client::new(&node);
     let sql = "SELECT count(*) AS n FROM events AS a JOIN events AS b ON a._id = b._id";
@@ -400,6 +406,7 @@ fn the_partial_aggregation_runs_in_the_fragments_and_only_their_states_cross() {
         Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
             .expect("a node");
     assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     load(&node);
     let mut c = Client::new(&node);
     let (fragments, _) = teseladb_server::sql_host::fragments_run();
@@ -462,6 +469,7 @@ fn a_statement_over_a_collection_spread_over_four_cores_runs_on_them_and_gives_t
         Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
             .expect("a node");
     assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     load(&node);
     let (before, _) = teseladb_server::sql_host::fragments_run();
     let mut c = Client::new(&node);
@@ -488,6 +496,9 @@ fn a_statement_over_a_three_node_cluster_gives_the_same_rows_on_every_node() {
             p
         })
         .collect();
+    // Every node recorded its versions: the SQL gates of the cluster are open on each.
+    common::wait_sql_ready(&first);
+    common::wait_sql_ready_all(&others);
     load(&first);
     for node in std::iter::once(&first).chain(&others) {
         let mut c = Client::new(node);
@@ -522,6 +533,9 @@ fn a_secondary_statement_reads_the_followers_at_a_mark_the_leaders_closed() {
             p
         })
         .collect();
+    // Every node recorded its versions: the SQL gates of the cluster are open on each.
+    common::wait_sql_ready(&first);
+    common::wait_sql_ready_all(&others);
     load(&first);
     // The statement's mark trails the clock by the leaders' lag: the load is under it after the lag.
     let lag = Duration::from_millis(teseladb_server::sql::replica::REPLICA_LAG_MS + 500);
@@ -590,6 +604,7 @@ fn a_write_committed_after_the_statements_mark_is_seen_by_no_fragment() {
         Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
             .expect("a node");
     assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     load(&node);
     let port = node.client_port();
     teseladb_server::sql_host::hold_fragments();
@@ -623,6 +638,7 @@ fn a_read_at_a_mark_the_views_applied_is_served_by_them_with_the_rows_of_that_ma
         Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
             .expect("a node");
     assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     load(&node);
     let mut c = Client::new(&node);
     let insert = Document::new().with("insert", "events").with("documents", docs(ROWS..ROWS + 1));
@@ -664,6 +680,7 @@ fn a_statement_over_idle_ranges_reads_at_their_closed_mark_and_the_views_serve_i
         Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
             .expect("a node");
     assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     load(&node);
     let mut c = Client::new(&node);
     let insert = Document::new().with("insert", "events").with("documents", docs(ROWS..ROWS + 1));
@@ -757,6 +774,7 @@ fn explain_of_a_spread_statement_shows_its_leaf_fragments_by_range_and_node_and_
         Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
             .expect("a node");
     assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     load(&node);
     let mut c = Client::new(&node);
     let r = explain(&mut c, MANY_GROUPS, "queryPlanner");
@@ -809,6 +827,7 @@ fn explain_analyze_of_a_spread_statement_counts_its_stages_where_they_run_and_it
         Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
             .expect("a node");
     assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     load(&node);
     let mut c = Client::new(&node);
     let fragments_before = teseladb_server::sql_host::fragments_run().0;
@@ -892,6 +911,8 @@ fn three_loaded_nodes() -> Vec<teseladb_server::procs::NodeProc> {
         assert!(p.wait_ready(READY), "a node did not join");
         nodes.push(p);
     }
+    // Every node recorded its versions: the SQL gates of the cluster are open on each.
+    common::wait_sql_ready_all(&nodes);
     load(&nodes[0]);
     nodes
 }
@@ -976,6 +997,7 @@ fn a_time_series_gives_its_measurements_not_its_buckets() {
         Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
             .expect("a node");
     assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     let mut c = Client::new(&node);
     let create = Document::new()
         .with("create", "readings")

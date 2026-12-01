@@ -2003,6 +2003,29 @@ impl Node {
         }
     }
 
+    /// Whether the gates of the cluster this node's SQL needs are open (025 FR-056, `serverStatus.sql.ready` without
+    /// the node's switch): every node that is not removed recorded a protocol with the SQL frames and the chained
+    /// keyed stages. Right after this node or another starts or joins they stay shut until its versions record is
+    /// applied, on its first ticks with Group 0.
+    pub fn sql_gates_open(&self) -> bool {
+        self.routes.sql_frames() && self.routes.stage_chains()
+    }
+
+    /// Waits until [`Node::sql_gates_open`] (`false` if `timeout` passes first): what a caller that just started or
+    /// joined a node waits for before its first SQL statement.
+    pub fn wait_sql_ready(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.sql_gates_open() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            teseladb_io::engine::wait::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// The last failed write of the clock bound, while writing it keeps failing.
     pub fn clock_error(&self) -> Option<StorageError> {
         self.clock.error()

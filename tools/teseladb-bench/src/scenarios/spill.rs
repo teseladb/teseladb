@@ -149,6 +149,8 @@ fn measure(
     rows: u64,
 ) -> Result<(), String> {
     let mut c = Client::connect(addr)?;
+    // A node that just started answers 115 until its gates of the SQL open: outside the timing.
+    c.wait_sql_ready()?;
     load(&mut c, rows)?;
     mql(args, report, label, (&mut c, pid), rows)?;
     sql(args, report, (label, addr), (&mut c, pid), rows)

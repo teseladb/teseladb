@@ -123,6 +123,46 @@ pub fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+/// Whether a node that answered `serverStatus` with `status` runs SQL statements now (`sql.ready`, 025 FR-086).
+pub fn sql_ready_in(status: &Document) -> bool {
+    matches!(
+        status.get("sql"),
+        Some(Value::Document(sql)) if sql.get("ready") == Some(&Value::Boolean(true))
+    )
+}
+
+/// Waits until `c`'s node runs SQL statements: right after a node starts or joins, the gates of the SQL frames stay
+/// shut, and the `sql` command answers `CommandNotSupported`, until every node of the cluster recorded its versions
+/// on its first ticks with Group 0 (lane R56). It polls `serverStatus.sql.ready` for at most [`READY`] and panics
+/// with the last answer if the node never says it is ready.
+pub fn wait_sql_ready_with(c: &mut Client) {
+    let end = Instant::now() + READY;
+    loop {
+        let status = c.run("admin", Document::new().with("serverStatus", 1));
+        if sql_ready_in(&status) {
+            return;
+        }
+        assert!(
+            Instant::now() < end,
+            "the node's SQL was not ready within {READY:?} (serverStatus.sql.ready): {:?}",
+            status.get("sql").or_else(|| status.get("errmsg"))
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// [`wait_sql_ready_with`] on a connection of its own to `node`.
+pub fn wait_sql_ready(node: &impl ClientPort) {
+    wait_sql_ready_with(&mut Client::new(node));
+}
+
+/// [`wait_sql_ready`] on every node of a cluster: a statement may start on any of them.
+pub fn wait_sql_ready_all<N: ClientPort>(nodes: &[N]) {
+    for node in nodes {
+        wait_sql_ready(node);
+    }
+}
+
 /// A node's data directory under the system's temporary one, removed when the test ends.
 pub struct DataDir(pub std::path::PathBuf);
 

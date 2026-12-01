@@ -10,7 +10,7 @@ mod common;
 mod procs;
 
 #[cfg(target_os = "linux")]
-use common::{Client, READY, batch, config, docs};
+use common::{Client, READY, batch, config, docs, wait_sql_ready_with};
 #[cfg(target_os = "linux")]
 use teseladb_bson::{Document, Value};
 #[cfg(target_os = "linux")]
@@ -44,6 +44,7 @@ fn a_statement_reads_its_tables_by_the_names_it_gives_and_answers_a_cursor() {
     let node = Node::start(config(Vec::new()), DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
     let mut c = Client::new(&node);
+    wait_sql_ready_with(&mut c);
     let r = c.run("shop", Document::new().with("insert", "orders").with("documents", docs(0..5)));
     assert_eq!(r.get("n"), Some(&Value::Int32(5)), "{r:?}");
 

@@ -13,7 +13,10 @@ mod procs;
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
-use common::{Client, READY, batch, config, ok, until};
+use common::{
+    Client, READY, batch, config, ok, until, wait_sql_ready, wait_sql_ready_all,
+    wait_sql_ready_with,
+};
 #[cfg(target_os = "linux")]
 use teseladb_bson::{Document, Value};
 #[cfg(target_os = "linux")]
@@ -357,6 +360,7 @@ fn sql_over_released_windows_reads_what_the_mql_reads_read() {
     let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
     let mut c = Client::new(&node);
+    wait_sql_ready_with(&mut c);
     seed(&mut c);
     rule(&mut c);
     released(&mut c);
@@ -440,6 +444,9 @@ fn every_node_of_a_cluster_reads_the_released_windows_as_the_mql_reads_do() {
             p
         })
         .collect();
+    // Every node recorded its versions: the SQL gates of the cluster are open on each.
+    wait_sql_ready(&first);
+    wait_sql_ready_all(&others);
     let mut c = Client::new(&first);
     seed(&mut c);
     rule(&mut c);

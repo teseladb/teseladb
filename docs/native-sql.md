@@ -389,6 +389,15 @@ answers what the whole cluster reads:
 | Column pieces | Nested paths, dictionaries, wide blocks and per-field bounds in column blocks, each written only when every node reads it | `teseladb-keys/src/columns.rs` (`Pieces`); `node_versions::column_pieces_read`, `column_pieces` |
 | Archive flags | An archive rule waits until every node records `--archive-url`, since any replica may have to read an archived file; it is refused while some node encrypts at rest and some node runs without the cluster's PKI, since they could not share the archive key. Group 0's catalog entries of the archive need its newest format | `node_versions::ArchiveFlags`; `teseladb-meta/src/node_versions.rs` (`all_archive`, `archive_keys_unshared`, `all_read`) |
 
+Right after a start or a join. A node that recorded no versions yet counts as one that may run an older build, so the
+gates of protocols 8 and 9 stay shut from the moment a node starts or joins until its versions record is applied, on
+its first ticks with Group 0; meanwhile the `sql` command, and every port of the SQL that runs through it, answers
+`CommandNotSupported` (115). A node says whether its SQL runs statements now in `serverStatus.sql.ready`: true once
+both gates are open and `sqlEnabled` is on (`Backend::sql_ready`, `Node::sql_gates_open`). A client, a test or a
+script that starts or joins nodes polls that field on every node before its first statement instead of retrying on
+115: the server's tests do it with `common::wait_sql_ready` (or `Node::wait_sql_ready` on a secured node), the
+measuring and compatibility tools with `sql/bench/sql_ready.py` of the compatibility repository.
+
 The measured set. A piece also needs its measurement to let it in (FR-059): a node writes the pieces every node
 reads intersected with `MEASURED_PIECES`, which is empty at present, so no node writes any piece yet. A measurement run
 pins its own pieces with the environment variable `TESELADB_COLUMN_PIECES` (`teseladb-lsm/src/config.rs`). When a

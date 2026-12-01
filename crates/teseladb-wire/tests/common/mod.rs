@@ -294,6 +294,8 @@ pub struct Mem {
     pub audited: Vec<(teseladb_auth::audit::AuditType, Document)>,
     /// A node of the cluster runs a version without the SQL frames (025 FR-056).
     pub old_sql_node: bool,
+    /// The node reports the section `sql` of `serverStatus`, as a node of the server does (025 FR-086).
+    pub sql_section: bool,
     /// The places of the queue of SQL statements taken (025 FR-038).
     pub sql_places: usize,
     /// The flag of `killOp` each SQL statement the node ran came with (025 FR-025).
@@ -1138,6 +1140,10 @@ impl Backend for Mem {
 
     fn sql_frames(&mut self) -> bool {
         !self.old_sql_node
+    }
+
+    fn sql_status(&mut self) -> Option<Document> {
+        self.sql_section.then(|| Document::new().with("cursors", Value::Int64(0)))
     }
 
     fn sql_shares_changed(&mut self, params: &teseladb_wire::commands::server_params::SqlParams) {

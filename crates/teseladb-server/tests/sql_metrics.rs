@@ -71,6 +71,7 @@ fn the_steps_of_the_statements_show_as_a_histogram_of_each_shard_in_the_metrics(
     };
     let node = Node::start(cfg, DiskPlace::Memory, None).expect("a node");
     assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     let mut c = Client::new(&node);
     assert!(ok(
         &c.run(DB, Document::new().with("insert", "events").with("documents", docs(0..2000)))
@@ -159,6 +160,7 @@ fn the_exchange_between_cores_its_credit_waits_and_the_fragments_ended_show_in_t
     };
     let node = Node::start(cfg, DiskPlace::Memory, None).expect("a node");
     assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     let mut c = Client::new(&node);
     for from in (0..4000).step_by(250) {
         let insert =
@@ -239,6 +241,7 @@ fn the_values_that_do_not_fit_their_column_count_under_their_table_in_the_metric
         };
         let node = Node::start(cfg, DiskPlace::Memory, None).expect("a node");
         assert!(node.wait_ready(READY));
+        assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
         let mut c = Client::new(&node);
         // One document in ten holds a string where the schema says a 32-bit integer.
         let documents = teseladb_bson::Value::Array(
@@ -306,6 +309,7 @@ fn the_steps_over_budget_and_what_a_statement_spills_show_in_the_metrics_by_oper
     };
     let node = Node::start(cfg, DiskPlace::Memory, None).expect("a node");
     assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     let mut c = Client::new(&node);
     let insert = Document::new().with("insert", "heavy").with("documents", docs(0..2000));
     assert!(ok(&c.run(DB, insert)));

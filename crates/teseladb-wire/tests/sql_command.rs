@@ -348,6 +348,31 @@ fn a_statement_answers_115_while_a_node_lacks_the_sql_frames() {
     ok(&mut m, r#"{"sql":"SELECT n FROM orders"}"#);
 }
 
+/// Lane E2: `serverStatus.sql.ready` says whether the node runs statements now, so that a client that just started or
+/// joined a node waits for it instead of reading 115: false while a gate of the cluster is shut or the node's switch
+/// is off, true once both let statements run.
+#[test]
+fn server_status_says_when_the_sql_is_ready() {
+    let mut m = with_orders();
+    m.sql_section = true;
+    let ready = |m: &mut Mem| {
+        let r = m.run("admin", json(r#"{"serverStatus":1}"#));
+        match r.get("sql") {
+            Some(Value::Document(s)) => s.get("ready").cloned(),
+            other => panic!("no sql section: {other:?} in {r:?}"),
+        }
+    };
+    m.old_sql_node = true;
+    assert_eq!(ready(&mut m), Some(Value::Boolean(false)), "a gate is shut");
+    assert_eq!(code(&mut m, sql("SELECT n FROM orders")), 115);
+    m.old_sql_node = false;
+    assert_eq!(ready(&mut m), Some(Value::Boolean(true)), "every gate is open");
+    ok(&mut m, r#"{"sql":"SELECT n FROM orders"}"#);
+    let r = m.run("admin", json(r#"{"setParameter":1,"sqlEnabled":false}"#));
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    assert_eq!(ready(&mut m), Some(Value::Boolean(false)), "the node's switch is off");
+}
+
 #[test]
 fn show_functions_lists_the_functions_of_the_node_with_their_kind() {
     let mut m = with_orders();

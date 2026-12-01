@@ -57,6 +57,7 @@ fn loaded() -> Node {
         Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
             .expect("a node");
     assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     let mut c = Client::new(&node);
     for table in ["a", "b"] {
         let r = c.run(DB, Document::new().with("create", table));

@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-use common::{Client, READY, batch, config, docs, ok, until};
+use common::{Client, READY, batch, config, docs, ok, until, wait_sql_ready_all};
 #[cfg(target_os = "linux")]
 use teseladb_bson::{Document, Value};
 #[cfg(target_os = "linux")]
@@ -68,6 +68,8 @@ fn cluster() -> Vec<NodeProc> {
         assert!(p.wait_ready(READY), "a node did not join");
         nodes.push(p);
     }
+    // Every node recorded its versions: the SQL gates of the cluster are open on each.
+    wait_sql_ready_all(&nodes);
     let mut c = Client::new(&nodes[0]);
     assert!(ok(&c.run(DB, Document::new().with("create", "events"))));
     for from in (0..ROWS).step_by(500) {

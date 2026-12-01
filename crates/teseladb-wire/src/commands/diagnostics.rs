@@ -458,11 +458,14 @@ pub fn server_status<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Docume
             d.push(name, section);
         }
     }
-    // The node's native SQL (025 FR-086), on a node that runs it.
+    // The node's native SQL (025 FR-086), on a node that runs it, with whether it runs statements now: `ready` is false
+    // while the node's switch is off or a gate of the cluster is shut, as right after a node starts or joins.
     if shown(ctx.cmd, "sql")
         && let Some(sql) = ctx.backend.sql_status()
     {
-        d.push("sql", sql);
+        let enabled = lock(ctx.shared).params.sql.enabled;
+        let ready = enabled && ctx.backend.sql_ready();
+        d.push("sql", sql.with("ready", Value::Boolean(ready)));
     }
     // The cold tier's figures, on a node with an archive store (025 FR-086).
     if shown(ctx.cmd, ARCHIVE_SECTION)

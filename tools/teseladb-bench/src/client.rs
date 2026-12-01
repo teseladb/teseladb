@@ -294,6 +294,35 @@ impl Client {
         })?;
         check(&last)
     }
+
+    /// Waits until the node runs SQL statements, at most [`TIMEOUT`]: right after a node starts or joins, the `sql`
+    /// command answers `CommandNotSupported` until every node of the cluster recorded its versions (025 FR-056), and
+    /// the node says when that is over in `serverStatus.sql.ready`. A node without the field (a build before it) is
+    /// taken as ready. For the setup of a scenario, outside its timing.
+    pub fn wait_sql_ready(&mut self) -> Result<(), String> {
+        let mut last = None;
+        let ready = retry(TIMEOUT, RANGE_POLL, || {
+            let reply = self.command("admin", doc(vec![("serverStatus", Value::Int32(1))]))?;
+            let flag = sql_ready_of(&reply)?;
+            last = flag;
+            Ok(flag.unwrap_or(true).then_some(()))
+        })?;
+        ready.map(drop).ok_or(format!(
+            "the node's SQL was not ready within {TIMEOUT:?} (serverStatus.sql.ready: {last:?})"
+        ))
+    }
+}
+
+/// `serverStatus.sql.ready` of a reply, if the node gives it.
+fn sql_ready_of(reply: &[u8]) -> Result<Option<bool>, String> {
+    let doc = RawDoc::from_bytes(reply).map_err(debug)?;
+    let Some(RawValue::Document(sql)) = doc.get("sql") else {
+        return Ok(None);
+    };
+    Ok(match sql.get("ready") {
+        Some(RawValue::Boolean(b)) => Some(b),
+        _ => None,
+    })
 }
 
 /// Calls `done` every `every` until it holds, at most `timeout`: past it, an error saying that
@@ -407,6 +436,25 @@ mod tests {
             }
         });
         addr
+    }
+
+    /// Lane E2 (025 FR-056): the setup waits while `serverStatus.sql.ready` is false and goes on once it is true; a
+    /// node without the field is taken as ready.
+    #[test]
+    fn wait_sql_ready_polls_server_status_until_the_sql_is_ready() {
+        let status = |ready: Option<bool>| {
+            let sql = match ready {
+                Some(r) => Document::new().with("cursors", 0_i64).with("ready", r),
+                None => Document::new().with("cursors", 0_i64),
+            };
+            Document::new().with("sql", sql).with("ok", 1.0)
+        };
+        let addr = answering(vec![status(Some(false)), status(Some(false)), status(Some(true))]);
+        let mut c = Client::connect(addr).unwrap();
+        assert_eq!(c.wait_sql_ready(), Ok(()));
+        assert_eq!(sql_ready_of(&bytes(status(None))), Ok(None));
+        assert_eq!(sql_ready_of(&bytes(Document::new().with("ok", 1.0))), Ok(None));
+        assert_eq!(sql_ready_of(&bytes(status(Some(false)))), Ok(Some(false)));
     }
 
     #[test]
