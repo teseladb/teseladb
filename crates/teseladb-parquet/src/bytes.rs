@@ -267,15 +267,18 @@ mod tests {
     #[test]
     fn bytes_compare_equal_to_an_array_reference_of_the_same_bytes() {
         let bytes = Bytes::from(b"xyz");
-        assert!(bytes == &b"xyz"[..] && bytes == b"xyz");
-        assert!(bytes != &[0u8; 3]);
+        let same: &[u8] = b"xyz";
+        let zeros = [0u8; 3];
+        assert!(PartialEq::<&[u8]>::eq(&bytes, &same) && bytes == b"xyz");
+        assert!(PartialEq::<&[u8; 3]>::ne(&bytes, &&zeros));
         assert_eq!(bytes.slice((Bound::Excluded(0), Bound::Unbounded)).as_ref(), b"yz");
     }
 
     #[test]
     #[should_panic(expected = "range 2..1 out of bounds of 3 bytes")]
     fn a_range_that_ends_before_it_starts_is_refused() {
-        let _ = Bytes::from(b"xyz").slice(2..1);
+        let (start, end) = (2, 1);
+        let _ = Bytes::from(b"xyz").slice(start..end);
     }
 
     #[test]

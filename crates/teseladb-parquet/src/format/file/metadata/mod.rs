@@ -1931,12 +1931,12 @@ mod tests {
         column_index.append(false, vec![1u8], vec![2u8, 3u8], 4, None);
         let column_index = column_index.build().unwrap();
         {
-            let _ = match column_index {
-                ColumnIndexMetaData::BOOLEAN(_) => _,
+            match column_index {
+                ColumnIndexMetaData::BOOLEAN(_) => {}
                 _ => {
                     panic!("wrong type of column index")
                 }
-            };
+            }
         }
 
         page_index.put_column_index(column_index, 0, 0);

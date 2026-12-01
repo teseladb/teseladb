@@ -323,7 +323,10 @@ fn check_groups(call: &Call, parts: &[Vec<ArrayRef>], what: &str) -> Result<()> 
 }
 
 fn calls_of(function: &Rc<AggregateUDF>, kinds: &[DataType]) -> Vec<Call> {
-    kinds.iter().map(|kind| Call::new(Rc::clone(function), &[kind.clone()], &[])).collect()
+    kinds
+        .iter()
+        .map(|kind| Call::new(Rc::clone(function), std::slice::from_ref(kind), &[]))
+        .collect()
 }
 
 fn decimal() -> DataType {
@@ -486,7 +489,7 @@ fn values_kept_in_the_order_of_the_rows_agree() -> Result<()> {
         aggregate::array_agg::array_agg_udaf(),
     ] {
         for kind in [DataType::Int64, DataType::Utf8] {
-            check(&Call::new(Rc::clone(&function), &[kind.clone()], &[]))?;
+            check(&Call::new(Rc::clone(&function), std::slice::from_ref(&kind), &[]))?;
             check(&Call::new(Rc::clone(&function), &[kind], &[]).ignoring_nulls())?;
         }
     }

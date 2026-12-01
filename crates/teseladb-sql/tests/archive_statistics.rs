@@ -685,7 +685,7 @@ fn a_union_is_a_range_scan_of_the_local_schema_that_tells_what_its_files_read() 
 
     let env = StatementEnv::new(0, 0, teseladb_columns::account::MemoryAccount::new(usize::MAX));
     let mut inputs = Inputs::new(0);
-    let mut ids = Vec::new();
+    let mut ids: Vec<i64> = Vec::new();
     loop {
         let mut budget = teseladb_sqlexec::budget::Budget::new(1 << 20);
         match union.step(&mut budget, &mut inputs, &env) {
