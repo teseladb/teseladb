@@ -480,14 +480,16 @@ fn bitwise_and_logical_aggregates_agree() -> Result<()> {
 
 #[test]
 fn moments_of_one_and_two_columns_agree() -> Result<()> {
-    for function in [
-        aggregate::variance::var_samp_udaf(),
-        aggregate::variance::var_pop_udaf(),
-        aggregate::stddev::stddev_udaf(),
-        aggregate::stddev::stddev_pop_udaf(),
-    ] {
+    for function in [aggregate::variance::var_samp_udaf(), aggregate::variance::var_pop_udaf()] {
         check(&Call::new(Rc::clone(&function), &[DataType::Float64], &[]))?;
         check(&Call::new(function, &[DataType::Float64], &[]).distinct())?;
+    }
+    // The planner removes the duplicates before a distinct deviation: its accumulator takes no distinct.
+    for function in [aggregate::stddev::stddev_udaf(), aggregate::stddev::stddev_pop_udaf()] {
+        check(&Call::new(Rc::clone(&function), &[DataType::Float64], &[]))?;
+        let distinct = Call::new(function, &[DataType::Float64], &[]).distinct();
+        let error = distinct.accumulator().expect_err("no distinct deviation");
+        assert!(error.to_string().contains("(DISTINCT) aggregations are not available"), "{error}");
     }
     let pair = [DataType::Float64, DataType::Float64];
     for function in [

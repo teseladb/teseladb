@@ -7018,7 +7018,8 @@ mod tests {
             .build()?;
         assert_eq!(
             aggregate.head_output_expr()?.map(|expr| expr.schema_name().to_string()),
-            Some("count(t1.id)".to_string())
+            // The test aggregate of this crate is named in capitals.
+            Some("COUNT(t1.id)".to_string())
         );
 
         let join = LogicalPlanBuilder::from(id_scan("t1")?).cross_join(id_scan("t2")?)?.build()?;

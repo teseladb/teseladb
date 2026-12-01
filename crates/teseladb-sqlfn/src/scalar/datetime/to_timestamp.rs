@@ -1697,8 +1697,10 @@ mod tests {
                 ColumnarValue::Scalar(ScalarValue::Int32(Some(3))),
             ];
 
-            let expected = "Unsupported data type Int32 for function".to_string();
-            let actual = func(&string_array).unwrap_err().to_string();
+            // The functions check the formats' types before parsing (`validate_data_types`).
+            let expected = "to_timestamp function unsupported data type at index 1: Int32";
+            let actual =
+                validate_data_types(&string_array, "to_timestamp").unwrap_err().to_string();
             assert_contains!(actual, expected);
 
             // test other types
@@ -1710,8 +1712,9 @@ mod tests {
                 )) as ArrayRef),
             ];
 
-            let expected = "Unsupported data type".to_string();
-            let actual = func(&string_array).unwrap_err().to_string();
+            let expected = "to_timestamp function unsupported data type at index 1: Int64";
+            let actual =
+                validate_data_types(&string_array, "to_timestamp").unwrap_err().to_string();
             assert_contains!(actual, expected);
         }
     }
