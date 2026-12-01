@@ -643,7 +643,7 @@ impl From<MapArray> for ListArray {
 mod tests {
     use crate::array::builder::{Int32Builder, MapBuilder, StringBuilder};
     use crate::array::cast::AsArray;
-    use crate::array::types::UInt32Type;
+    use crate::array::types::{Int32Type, UInt32Type};
     use crate::array::{Int32Array, UInt32Array};
     use crate::schema::Fields;
 
@@ -982,6 +982,122 @@ mod tests {
             err.to_string(),
             "Invalid argument error: MapArray entries must contain two children, got 3"
         );
+    }
+
+    /// The entries field and five entries of two non-nullable integer columns.
+    fn five_entries() -> (FieldRef, StructArray) {
+        let fields = Fields::from(vec![
+            Field::new(Field::MAP_KEY_FIELD_DEFAULT_NAME, DataType::Int32, false),
+            Field::new(Field::MAP_VALUE_FIELD_DEFAULT_NAME, DataType::Int32, false),
+        ]);
+        let columns: Vec<ArrayRef> = vec![
+            Rc::new(Int32Array::from(vec![1, 2, 3, 4, 5])),
+            Rc::new(Int32Array::from(vec![10, 20, 30, 40, 50])),
+        ];
+        let entries = StructArray::new(fields.clone(), columns, None);
+        let field = Rc::new(Field::new(
+            Field::MAP_ENTRIES_FIELD_DEFAULT_NAME,
+            DataType::Struct(fields),
+            false,
+        ));
+        (field, entries)
+    }
+
+    #[test]
+    fn a_map_refuses_entries_that_may_be_null() {
+        let (field, entries) = five_entries();
+        let nullable = Rc::new(field.as_ref().clone().with_nullable(true));
+        let offsets = OffsetBuffer::from_lengths([2, 3]);
+        let error = MapArray::try_new(nullable, offsets, entries, None, false).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Invalid argument error: MapArray entries cannot contain nulls"
+        );
+    }
+
+    #[test]
+    fn a_map_answers_as_an_array_an_accessor_and_a_list() {
+        let (field, entries) = five_entries();
+        let offsets = OffsetBuffer::from_lengths([2, 0, 3]);
+        let nulls = NullBuffer::from(vec![true, false, true]);
+        // SAFETY: three maps over the five entries, three null bits, two columns with a
+        // non-nullable key, and the field has the entries' type.
+        let map =
+            unsafe { MapArray::new_unchecked(field.clone(), offsets, entries, Some(nulls), true) };
+        assert_eq!(map.entries_field(), &field);
+        assert!(map.ordered());
+        // SAFETY: index 2 is within the three maps.
+        let last = unsafe { ArrayAccessor::value_unchecked(&&map, 2) };
+        assert_eq!(last.column(1).as_primitive::<Int32Type>(), &Int32Array::from(vec![30, 40, 50]));
+        assert_eq!(ArrayAccessor::value(&&map, 0).len(), 2);
+        assert!(format!("{map:?}").starts_with("MapArray\n["));
+
+        let mut sized = map.clone();
+        sized.shrink_to_fit();
+        assert_eq!(sized, map);
+        assert!(map.get_buffer_memory_size() > 0);
+        assert!(map.get_array_memory_size() > map.get_buffer_memory_size());
+
+        let list = ListArray::from(map.clone());
+        assert_eq!((list.len(), list.null_count(), list.value_length(2)), (3, 1, 3));
+
+        let (parts_field, parts_offsets, parts_entries, parts_nulls, ordered) = map.into_parts();
+        assert_eq!(parts_field, field);
+        assert_eq!(&parts_offsets[..], &[0, 2, 2, 5]);
+        assert_eq!(
+            (parts_entries.len(), parts_nulls.map(|n| n.null_count()), ordered),
+            (5, Some(1), true)
+        );
+    }
+
+    #[test]
+    fn map_data_without_one_offset_buffer_and_one_struct_of_two_children_is_refused() {
+        let (field, entries) = five_entries();
+        let map_type = DataType::Map(field, false);
+        let offsets = Buffer::from_slice_ref([0i32, 5]);
+        let three_fields = StructArray::new(
+            Fields::from(vec![
+                Field::new("a", DataType::Int32, false),
+                Field::new("b", DataType::Int32, false),
+                Field::new("c", DataType::Int32, false),
+            ]),
+            vec![
+                Rc::new(Int32Array::from(vec![1])) as ArrayRef,
+                Rc::new(Int32Array::from(vec![2])),
+                Rc::new(Int32Array::from(vec![3])),
+            ],
+            None,
+        );
+        let cases = [
+            (
+                ArrayData::builder(map_type.clone()).len(1).add_child_data(entries.to_data()),
+                "a single buffer only",
+            ),
+            (
+                ArrayData::builder(map_type.clone()).len(1).add_buffer(offsets.clone()),
+                "a single child array",
+            ),
+            (
+                ArrayData::builder(map_type.clone())
+                    .len(1)
+                    .add_buffer(offsets.clone())
+                    .add_child_data(Int32Array::from(vec![1]).into_data()),
+                "a struct array child, found Int32",
+            ),
+            (
+                ArrayData::builder(map_type)
+                    .len(1)
+                    .add_buffer(offsets)
+                    .add_child_data(three_fields.into_data()),
+                "a struct array with 2 fields, have 3 fields",
+            ),
+        ];
+        for (builder, expected) in cases {
+            // SAFETY: the data is only checked by the conversion, which refuses it before reading it.
+            let data = unsafe { builder.build_unchecked() };
+            let error = MapArray::try_new_from_array_data(data).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     #[test]
