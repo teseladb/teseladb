@@ -38,11 +38,11 @@ impl Placement {
             .collect()
     }
 
-    /// Whether the fragments over table `table` (by its name, as a leaf stage gives it) read the files of the windows
-    /// its collection released beside their ranges (025 FR-064), which `EXPLAIN` shows.
+    /// Whether the fragments over table `table` (by its name, as a leaf stage gives it: `database.collection`) read the
+    /// files of the windows its collection released beside their ranges (025 FR-064), which `EXPLAIN` shows.
     #[must_use]
     pub fn archived(&self, table: &str) -> bool {
-        self.tables.iter().any(|(name, place)| place.archive && name.collection == table)
+        self.tables.values().any(|place| place.archive && place.collection == table)
     }
 
     /// The one mark the statement reads every range at.
