@@ -4,6 +4,7 @@
 
 use std::rc::Rc;
 
+use crate::error::Invariant;
 use crate::physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use crate::physical_expr::{HigherOrderFunctionExpr, ScalarFunctionExpr};
 use crate::physical_expr::{
@@ -26,7 +27,7 @@ use teseladb_sqlplan::expr::var_provider::is_system_variables;
 use teseladb_sqlplan::expr::{
     Between, BinaryExpr, Expr, ExprSchemable, Like, Operator, TryCast, binary_expr, lit,
 };
-use teseladb_sqlplan::{exec_err, internal_error, not_impl_err, plan_err, plan_error};
+use teseladb_sqlplan::{exec_err, not_impl_err, plan_err, plan_error};
 
 /// [PhysicalExpr] are the physical counterpart to [Expr] used in logical
 /// planning, and can be evaluated directly on a [RecordBatch]. They are
@@ -381,13 +382,10 @@ pub fn create_physical_expr(
                 .iter()
                 .map(|arg| match arg {
                     Expr::Lambda(lambda) => {
+                        // At least one list of parameters for each lambda: checked above.
                         let lambda_parameters = lambda_parameters
                             .next()
-                            .ok_or_else(|| {
-                                internal_error!(
-                                    "lambda_parameters len should have been checked above"
-                                )
-                            })?
+                            .invariant("the parameters of a lambda")?
                             .into_iter()
                             .zip(&lambda.params)
                             .map(|(field, name)| {

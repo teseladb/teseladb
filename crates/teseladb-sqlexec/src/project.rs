@@ -10,10 +10,11 @@ use teseladb_columns::array::{Array, ArrayRef, AsArray};
 use teseladb_columns::compute::select::coalesce::BatchCoalescer;
 use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef};
 use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
-use teseladb_sqlplan::common::{Result, SqlError};
+use teseladb_sqlplan::common::Result;
 
 use crate::budget::Budget;
 use crate::cut::{rows_bytes, rows_within};
+use crate::error::Invariant;
 use crate::error::{MAX_VALUE_BYTES, value_too_large};
 use crate::operator::{Batch, InputId, Inputs, Operator, StatementEnv, Step};
 use crate::physical_expr::PhysicalExpr;
@@ -111,8 +112,7 @@ impl Projection {
             columns,
             &RecordBatchOptions::new().with_row_count(Some(rows)),
         )?;
-        let coalescer =
-            self.coalescer.as_mut().ok_or_else(|| SqlError::Internal("no coalescer".into()))?;
+        let coalescer = self.coalescer.as_mut().invariant("no coalescer")?;
         coalescer.push_batch(out)?;
         Ok(true)
     }

@@ -292,7 +292,8 @@ fn pad_scalar_unicode<'a, S: PadSide, V: StringArrayType<'a> + Copy, T: OffsetSi
 /// lpad('hi', 5, 'xy') = 'xyxhi'
 /// rpad('hi', 5, 'xy') = 'hixyx'
 fn pad<S: PadSide, T: OffsetSizeTrait>(args: &[ArrayRef]) -> Result<ArrayRef> {
-    if args.len() <= 1 || args.len() > 3 {
+    // `invoke_pad` reads the second argument before it comes here, so there are at least two.
+    if args.len() > 3 {
         return exec_err!(
             "{} was called with {} arguments. It requires at least 2 and at most 3.",
             S::NAME,

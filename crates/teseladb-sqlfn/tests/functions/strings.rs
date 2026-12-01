@@ -259,6 +259,106 @@ fn case_conversion_handles_letters_beyond_ascii_and_dictionaries() -> Result<()>
     Ok(())
 }
 
+/// The texts of `rows`, whatever kind of text they are.
+fn plain(rows: Vec<ScalarValue>) -> Vec<Option<String>> {
+    rows.iter().map(|row| row.try_as_str().flatten().map(str::to_string)).collect()
+}
+
+#[test]
+fn overlay_places_a_text_over_characters_of_another() -> Result<()> {
+    let overlay = teseladb_sqlfn::scalar::core::overlay();
+    for kind in &TEXT_KINDS {
+        let strings = array(texts(
+            kind,
+            &[Some("Txxxxas"), Some("ñandú€x"), Some("abcdef"), None, Some("abc")],
+        ));
+        let placing = array(texts(kind, &[Some("hom"), Some("ab"), Some("X"), Some("q"), None]));
+        let from = ColumnarValue::Array(Rc::new(Int64Array::from(vec![2, 2, 3, 1, 1])));
+        let count = ColumnarValue::Array(Rc::new(Int64Array::from(vec![4, 3, -1, 1, 1])));
+        let found = call(&overlay, vec![strings, placing, from, count], 5)?;
+        let want = |v: &str| Some(v.to_string());
+        assert_eq!(
+            plain(rows(&found)),
+            vec![want("Thomas"), want("ñabú€x"), want("abXbcdef"), None, None],
+            "{kind}"
+        );
+        // Without a count, as many characters as the text placed.
+        let strings = array(texts(kind, &[Some("Txxxxas"), Some("ñandú")]));
+        let placing = array(texts(kind, &[Some("hom"), Some("éé")]));
+        let from = ColumnarValue::Array(Rc::new(Int64Array::from(vec![2, 1])));
+        let found = call(&overlay, vec![strings, placing, from], 2)?;
+        assert_eq!(plain(rows(&found)), vec![want("Thomxas"), want("éédú")], "{kind}");
+        // Positions start at one.
+        let found = call(
+            &overlay,
+            vec![
+                array(texts(kind, &[Some("abc")])),
+                array(texts(kind, &[Some("x")])),
+                ColumnarValue::Array(Rc::new(Int64Array::from(vec![0]))),
+            ],
+            1,
+        );
+        assert_error(found, "start position must be at least 1");
+    }
+    Ok(())
+}
+
+/// A case of the pads: string, length, fill, lpad, rpad.
+type PadCase =
+    (Option<&'static str>, i64, &'static str, Option<&'static str>, Option<&'static str>);
+
+#[test]
+fn pads_fill_or_cut_each_row_to_its_length() -> Result<()> {
+    let cases: [PadCase; 11] = [
+        (Some("hi"), 5, "xy", Some("xyxhi"), Some("hixyx")),
+        (Some("hello"), 3, "z", Some("hel"), Some("hel")),
+        (Some("ñu"), 4, "é", Some("ééñu"), Some("ñuéé")),
+        (Some("é"), 3, "", Some("é"), Some("é")),
+        (Some("ab"), 0, "x", Some(""), Some("")),
+        (None, 2, "x", None, None),
+        (Some("hi"), 4, "xyz", Some("xyhi"), Some("hixy")),
+        (Some("ab"), 5, "", Some("ab"), Some("ab")),
+        (Some("ñ"), 4, "éa", Some("éaéñ"), Some("ñéaé")),
+        (Some("ñandú"), 2, "x", Some("ña"), Some("ña")),
+        (Some("abc"), 3, "x", Some("abc"), Some("abc")),
+    ];
+    let lpad = unicode::lpad();
+    let rpad = unicode::rpad();
+    for kind in &TEXT_KINDS {
+        let strings: Vec<Option<&str>> = cases.iter().map(|case| case.0).collect();
+        let fills: Vec<Option<&str>> = cases.iter().map(|case| Some(case.2)).collect();
+        let lengths: Vec<i64> = cases.iter().map(|case| case.1).collect();
+        for (function, side) in [(&lpad, 3), (&rpad, 4)] {
+            let found = call(
+                function,
+                vec![
+                    array(texts(kind, &strings)),
+                    ColumnarValue::Array(Rc::new(Int64Array::from(lengths.clone()))),
+                    array(texts(kind, &fills)),
+                ],
+                cases.len(),
+            )?;
+            let expected: Vec<Option<String>> = cases
+                .iter()
+                .map(|case| if side == 3 { case.3 } else { case.4 }.map(str::to_string))
+                .collect();
+            assert_eq!(plain(rows(&found)), expected, "{} {kind}", function.name());
+        }
+        // A constant empty fill leaves a short text with letters beyond ASCII as it is.
+        let found = call(
+            &lpad,
+            vec![
+                array(texts(kind, &[Some("ñ")])),
+                scalar(int(5)),
+                scalar(texts(kind, &[Some("")]).remove(0)),
+            ],
+            1,
+        )?;
+        assert_eq!(plain(rows(&found)), vec![Some("ñ".to_string())], "{kind}");
+    }
+    Ok(())
+}
+
 fn some_bytes(value: &[u8]) -> Option<&[u8]> {
     Some(value)
 }
@@ -320,4 +420,16 @@ fn concat_joins_texts_and_bytes_skipping_nulls() -> Result<()> {
             .is_err()
     );
     Ok(())
+}
+
+#[test]
+fn a_pad_with_lengths_for_each_row_takes_at_most_three_arguments() {
+    let rpad = unicode::rpad();
+    let four = vec![
+        array(texts(&TEXT_KINDS[0], &[Some("a")])),
+        ColumnarValue::Array(Rc::new(Int64Array::from(vec![3]))),
+        scalar(text("x")),
+        scalar(text("y")),
+    ];
+    assert_error(call(&rpad, four, 1), "rpad was called with 4 arguments");
 }

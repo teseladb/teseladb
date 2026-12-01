@@ -588,6 +588,63 @@ mod tests {
     }
 
     #[test]
+    fn a_mask_chunk_of_no_rows_only_moves_to_the_next_selected_row() {
+        let mut cursor = MaskCursor {
+            mask: BooleanBuffer::from(vec![false, false, true, true]),
+            position: 0,
+            loaded_row_ranges: None,
+        };
+        let empty = cursor.next_mask_chunk(0).unwrap();
+        assert_eq!(
+            (empty.initial_skip, empty.chunk_rows, empty.selected_rows, empty.mask_start),
+            (2, 0, 0, 2)
+        );
+        assert_eq!(cursor.position, 2);
+
+        let rows = cursor.next_mask_chunk(2).unwrap();
+        assert_eq!(
+            (rows.initial_skip, rows.chunk_rows, rows.selected_rows, rows.mask_start),
+            (0, 2, 2, 2)
+        );
+        assert!(cursor.is_empty());
+    }
+
+    #[test]
+    fn a_loaded_mask_cursor_without_another_selected_row_is_an_error() {
+        // An untrimmed mask: the trailing skips have no selected row.
+        let mut cursor = MaskCursor {
+            mask: BooleanBuffer::from(vec![true, false, false]),
+            position: 0,
+            loaded_row_ranges: Some(Rc::new(LoadedRowRanges(std::iter::once(0..3).collect()))),
+        };
+        let chunk = cursor.next_chunk(4).unwrap();
+        assert_eq!((chunk.chunk_rows, chunk.selected_rows), (1, 1));
+        let err = cursor.next_chunk(4).unwrap_err().to_string();
+        assert!(
+            err.contains("Mask cursor reached the end without finding a selected row"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn mask_values_of_a_chunk_past_the_mask_are_an_error() {
+        let cursor =
+            MaskCursor { mask: BooleanBuffer::new_set(4), position: 0, loaded_row_ranges: None };
+        let inside = MaskChunk { initial_skip: 0, chunk_rows: 2, selected_rows: 2, mask_start: 2 };
+        assert_eq!(cursor.mask_values_for(&inside).unwrap(), BooleanArray::from(vec![true, true]));
+        let past = MaskChunk { initial_skip: 0, chunk_rows: 3, selected_rows: 3, mask_start: 2 };
+        let err = cursor.mask_values_for(&past).unwrap_err().to_string();
+        assert!(err.contains("MaskChunk exceeds mask length"), "{err}");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "Mask selections must not end with a skip")]
+    fn a_mask_cursor_refuses_a_mask_that_ends_with_a_skip() {
+        RowSelectionCursor::new_mask_from_buffer(BooleanBuffer::from(vec![true, false]), None);
+    }
+
+    #[test]
     fn test_next_mask_chunk_until_cursor_is_empty() {
         let RowSelectionCursor::Mask(mut cursor) = RowSelectionStrategy::Mask.build_cursor(
             RowSelection::from(vec![

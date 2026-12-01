@@ -281,6 +281,100 @@ fn a_specification_with_an_unknown_function_or_column_gives_an_error() {
 }
 
 #[test]
+fn a_malformed_specification_from_another_node_is_refused_with_what_is_wrong() {
+    use teseladb_columns::datatypes::{DataType, Field};
+    use teseladb_sqlexec::fragment::Literal;
+    use teseladb_sqlplan::common::SqlError;
+    let schema: SchemaRef = Rc::new(Schema::new(vec![
+        Field::new("n", DataType::Int64, false),
+        Field::new("b", DataType::Boolean, false),
+    ]));
+    let functions = node_functions();
+    let config = Rc::new(ConfigOptions::default());
+    let column = |name: &str| ExprSpec::Column(name.into());
+    let literal = ExprSpec::Literal;
+    let call = |name: &str, args: Vec<ExprSpec>| ExprSpec::Call { name: name.into(), args };
+    let cast = |target: Vec<ExprSpec>| {
+        let mut args = vec![column("n")];
+        args.extend(target);
+        call("$cast", args)
+    };
+    let cases = [
+        (
+            cast(vec![
+                column("n"),
+                literal(Literal::Boolean(true)),
+                literal(Literal::Utf8("x".into())),
+            ]),
+            "a type that is not a literal",
+        ),
+        (
+            cast(vec![
+                literal(Literal::Int64(1)),
+                literal(Literal::Boolean(true)),
+                literal(Literal::Utf8("x".into())),
+            ]),
+            "a cast with a target of other kinds",
+        ),
+        (call("$in", Vec::new()), "a list without its expression"),
+        (call("$case", Vec::new()), "a case without its form"),
+        (
+            call("$case", vec![literal(Literal::Utf8("1".into()))]),
+            "a case whose form is not a number",
+        ),
+        (call("$case", vec![column("n")]), "a form of a case that is not a literal"),
+        (
+            call("$case", vec![literal(Literal::Int64(1)), column("n"), column("b")]),
+            "a case with its arguments out of pairs",
+        ),
+        (call("$like", vec![column("n")]), "$like of 1 arguments"),
+        (call("$+", vec![column("n")]), "$+ of 1 arguments"),
+    ];
+    for (spec, message) in cases {
+        let error = physical_of(&spec, &schema, &functions, &config).expect_err(message);
+        assert!(
+            matches!(&error, SqlError::Plan(m) if m == &format!("an expression of a fragment with {message}")),
+            "{spec:?}: {error}"
+        );
+    }
+    let unknown = call("$no_such_operator", vec![column("n"), column("n")]);
+    let error = physical_of(&unknown, &schema, &functions, &config).expect_err("unknown operator");
+    assert_eq!(
+        teseladb_sqlexec::error::code_of(&error),
+        Some(teseladb_sqlexec::error::COMMAND_NOT_SUPPORTED),
+        "{error}"
+    );
+    // A case with its base, its pairs and its else lowers to the case the planner builds.
+    let full = call(
+        "$case",
+        vec![
+            literal(Literal::Int64(3)),
+            column("n"),
+            literal(Literal::Int64(1)),
+            literal(Literal::Int64(10)),
+            literal(Literal::Int64(0)),
+        ],
+    );
+    let expr = physical_of(&full, &schema, &functions, &config).expect("a case");
+    assert_eq!(spec_of(&expr, &schema).expect("its specification"), full);
+}
+
+#[test]
+fn the_functions_of_a_node_know_kinds_of_expression_aggregates_and_the_statement_s_own() {
+    let functions = node_functions();
+    assert!(functions.knows("$case"));
+    assert!(functions.knows("upper"));
+    assert!(functions.knows("sum") && functions.aggregate("sum").is_some());
+    assert!(!functions.knows("no_such_function"));
+    let upper = Rc::clone(functions.get("upper").expect("upper"));
+    // The statement's function takes the place of the node's of its name and its aliases.
+    let replaced = teseladb_sqlexec::fragment_expr::NodeFunctions::default()
+        .with_functions(vec![Rc::clone(&upper)]);
+    assert!(Rc::ptr_eq(replaced.get("upper").expect("upper"), &upper));
+    assert!(replaced.get("lower").is_none() && replaced.aggregate("sum").is_none());
+}
+
+#[test]
 fn a_typed_literal_whose_row_is_not_one_of_its_type_is_refused_without_a_fault() {
     use teseladb_sqlexec::fragment::Literal;
     use teseladb_sqlexec::fragment_expr::scalar_of;

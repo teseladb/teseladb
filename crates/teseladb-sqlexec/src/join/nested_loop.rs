@@ -18,6 +18,7 @@ use teseladb_sqlplan::common::{Result, SqlError};
 use super::JoinType;
 use crate::budget::Budget;
 use crate::error;
+use crate::error::Invariant;
 use crate::operator::{Batch, InputId, Inputs, Operator, StatementEnv, Step};
 use crate::physical_expr::PhysicalExpr;
 
@@ -90,8 +91,7 @@ impl NestedLoopJoin {
 
     /// Pairs the rows `[from, from + rows)` of `left` with every right row.
     fn pair(&mut self, left: &RecordBatch, from: usize, rows: usize) -> Result<()> {
-        let built =
-            self.built.as_ref().ok_or_else(|| SqlError::Internal("no right side".into()))?;
+        let built = self.built.as_ref().invariant("no right side")?;
         let right_rows = built.num_rows();
         let mut pairs: Vec<(u32, Option<u32>)> = Vec::new();
         if right_rows > 0 {
@@ -155,11 +155,7 @@ impl NestedLoopJoin {
                 left,
                 &UInt32Array::from_iter_values(pairs.iter().map(|(row, _)| *row)),
             )?;
-            return Ok(self
-                .out
-                .as_mut()
-                .ok_or_else(|| SqlError::Internal("no coalescer".into()))?
-                .push_batch(kept)?);
+            return Ok(self.out.as_mut().invariant("no coalescer")?.push_batch(kept)?);
         }
         let left_side = take_record_batch(
             left,
@@ -196,10 +192,7 @@ impl NestedLoopJoin {
             columns,
             &RecordBatchOptions::new().with_row_count(Some(pairs.len())),
         )?;
-        self.out
-            .as_mut()
-            .ok_or_else(|| SqlError::Internal("no coalescer".into()))?
-            .push_batch(out)?;
+        self.out.as_mut().invariant("no coalescer")?.push_batch(out)?;
         Ok(())
     }
 
@@ -295,5 +288,151 @@ impl Operator for NestedLoopJoin {
 
     fn name(&self) -> &'static str {
         "NestedLoopJoin"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use teseladb_columns::account::MemoryAccount;
+    use teseladb_columns::array::Int64Array;
+    use teseladb_columns::datatypes::DataType;
+
+    use super::*;
+    use crate::physical_expr::expressions::{Column, lit};
+
+    fn side(name: &str) -> SchemaRef {
+        Rc::new(Schema::new(vec![Field::new(name, DataType::Int64, false)]))
+    }
+
+    fn batch(name: &str, values: &[i64]) -> RecordBatch {
+        let column: ArrayRef = Rc::new(Int64Array::from(values.to_vec()));
+        RecordBatch::try_new(side(name), vec![column]).expect("a batch")
+    }
+
+    fn env() -> StatementEnv {
+        StatementEnv::new(0, 0, MemoryAccount::new(1 << 30))
+    }
+
+    /// Runs `join` over `left` and `right` with `units` for each step: its rows, as (left, right) pairs or left
+    /// values alone, and the steps that yielded.
+    fn run(
+        join: &mut NestedLoopJoin,
+        left: Vec<RecordBatch>,
+        right: Vec<RecordBatch>,
+        env: &StatementEnv,
+        units: u64,
+    ) -> Result<(Vec<Vec<Option<i64>>>, usize)> {
+        let mut inputs = Inputs::new(2);
+        for batch in right {
+            inputs.push(RIGHT, batch);
+        }
+        inputs.finish(RIGHT);
+        for batch in left {
+            inputs.push(LEFT, batch);
+        }
+        inputs.finish(LEFT);
+        let mut rows = Vec::new();
+        let mut yields = 0;
+        loop {
+            let mut budget = Budget::new(units);
+            match join.step(&mut budget, &mut inputs, env) {
+                Step::Output(out) => {
+                    for row in 0..out.num_rows() {
+                        let values = out
+                            .columns()
+                            .iter()
+                            .map(|column| {
+                                let column = column.as_any().downcast_ref::<Int64Array>()?;
+                                column.is_valid(row).then(|| column.value(row))
+                            })
+                            .collect();
+                        rows.push(values);
+                    }
+                }
+                Step::Yield => yields += 1,
+                Step::Done => return Ok((rows, yields)),
+                Step::Failed(error) => return Err(error),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_join_of_a_kind_it_does_not_run_is_not_implemented() {
+        for kind in [JoinType::Right, JoinType::Full] {
+            let error =
+                NestedLoopJoin::try_new(kind, side("a"), side("b"), None).expect_err("refused");
+            assert!(matches!(error, SqlError::NotImplemented(_)), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_left_join_keeps_its_unmatched_rows_over_any_budget_and_skips_empty_batches() -> Result<()>
+    {
+        // a < b over left [1, 2, 3] and right [2, 3].
+        let condition: Rc<dyn PhysicalExpr> = crate::physical_expr::expressions::binary(
+            Rc::new(Column::new("a", 0)),
+            teseladb_sqlplan::expr::Operator::Lt,
+            Rc::new(Column::new("b", 1)),
+            &Schema::new(vec![
+                Field::new("a", DataType::Int64, false),
+                Field::new("b", DataType::Int64, true),
+            ]),
+        )?;
+        let want = vec![
+            vec![Some(1), Some(2)],
+            vec![Some(1), Some(3)],
+            vec![Some(2), Some(3)],
+            vec![Some(3), None],
+        ];
+        for units in [1, 2, 1_000] {
+            let mut join = NestedLoopJoin::try_new(
+                JoinType::Left,
+                side("a"),
+                side("b"),
+                Some(Rc::clone(&condition)),
+            )?;
+            let left = vec![batch("a", &[]), batch("a", &[1, 2]), batch("a", &[3])];
+            let (rows, yields) = run(&mut join, left, vec![batch("b", &[2, 3])], &env(), units)?;
+            assert_eq!(rows, want, "{units} units");
+            // One unit pays for no left row of two pairs: the step yields before it pairs any.
+            assert!(units > 1 || yields > 0, "{units} units: {yields} yields");
+        }
+        assert_eq!(Operator::name(&join_of(JoinType::Left)), "NestedLoopJoin");
+        assert_eq!(Operator::inputs(&join_of(JoinType::Left)), 2);
+        assert_eq!(Operator::schema(&join_of(JoinType::Semi)), side("a"));
+        Ok(())
+    }
+
+    fn join_of(kind: JoinType) -> NestedLoopJoin {
+        NestedLoopJoin::try_new(kind, side("a"), side("b"), None).expect("a join")
+    }
+
+    #[test]
+    fn an_anti_join_over_an_empty_right_side_keeps_every_left_row() -> Result<()> {
+        let mut join = join_of(JoinType::Anti);
+        let (rows, _) = run(&mut join, vec![batch("a", &[4, 5])], Vec::new(), &env(), 1_000)?;
+        assert_eq!(rows, vec![vec![Some(4)], vec![Some(5)]]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_condition_that_gives_no_booleans_fails_the_join() {
+        let mut join =
+            NestedLoopJoin::try_new(JoinType::Inner, side("a"), side("b"), Some(lit(7_i64)))
+                .expect("a join");
+        let error = run(&mut join, vec![batch("a", &[1])], vec![batch("b", &[1])], &env(), 1_000)
+            .expect_err("no booleans");
+        assert!(matches!(&error, SqlError::Internal(m) if m.contains("no booleans")), "{error}");
+    }
+
+    #[test]
+    fn a_right_side_over_the_operator_s_memory_is_refused_with_its_code() {
+        let mut join = join_of(JoinType::Cross);
+        let env = env().with_operator_memory_limit(8);
+        let right = vec![batch("b", &(0..1_000).collect::<Vec<_>>())];
+        let error =
+            run(&mut join, vec![batch("a", &[1])], right, &env, 1_000).expect_err("too big");
+        assert_eq!(error::code_of(&error), Some(error::EXCEEDED_MEMORY_LIMIT), "{error}");
     }
 }

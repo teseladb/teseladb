@@ -22,11 +22,12 @@ use teseladb_columns::array::UInt32Array;
 use teseladb_columns::compute::take_record_batch;
 use teseladb_columns::record_batch::RecordBatch;
 use teseladb_hash::Keyed;
-use teseladb_sqlplan::common::{Result, SqlError};
+use teseladb_sqlplan::common::Result;
 
 use super::{BuildRef, FANOUT, HashJoin, JoinType, Phase};
 use crate::aggregate::{MAX_LEVEL, level_seed};
 use crate::budget::Budget;
+use crate::error::Invariant;
 use crate::operator::{Inputs, SpillFile, StatementEnv, Step};
 use crate::spill::{ReadStep, SpillReader};
 
@@ -259,9 +260,8 @@ impl HashJoin {
         budget: &mut Budget,
         input: &mut Inputs,
     ) -> Result<Option<Step>> {
-        let Some(reader) = joining.probe.as_mut() else {
-            return Err(SqlError::Internal("a pass of a hash join without its reader".into()));
-        };
+        // `step_stretch` steps a pass only once `start_pass` or the last pass set its reader.
+        let reader = joining.probe.as_mut().invariant("the reader of a pass of a hash join")?;
         // Half the budget: the other half pays for the rows its matches give.
         reader.set_max_rows(usize::try_from(budget.remaining() / 2).unwrap_or(usize::MAX));
         match reader.advance(&self.probe_codec, input.take_io())? {
@@ -297,9 +297,11 @@ impl HashJoin {
                     joining.tail = true;
                     let chunks = self.writer.chunks_of(joining.stretch.probe);
                     joining.probe = Some(SpillReader::new(joining.stretch.probe, chunks));
-                    if let Some(seen) = &mut self.chunk_probe {
-                        seen.restart();
-                    }
+                    // A chunked join that tracks its probe rows has their marks: the test above.
+                    self.chunk_probe
+                        .as_mut()
+                        .invariant("the marks of a chunked hash join")?
+                        .restart();
                 }
             }
         }
@@ -311,9 +313,9 @@ impl HashJoin {
     fn give_probe_rows_without_match(&mut self, batch: &RecordBatch) -> Result<()> {
         let probe_keys = self.probe_keys().to_vec();
         let (_, _, valid) = self.keys_of(batch, &probe_keys)?;
-        let Some(seen) = &self.chunk_probe else {
-            return Err(SqlError::Internal("a last pass of a hash join without its marks".into()));
-        };
+        // The last pass starts only when the join tracks its probe rows (`start_pass`, `step_pass`).
+        let seen =
+            self.chunk_probe.as_ref().invariant("the marks of the last pass of a hash join")?;
         let pairs: Vec<(u32, Option<BuildRef>)> = (0..batch.num_rows())
             .filter(|&row| {
                 let found = seen.found(row);
@@ -325,9 +327,10 @@ impl HashJoin {
             })
             .map(|row| (row as u32, None))
             .collect();
-        if let Some(seen) = &mut self.chunk_probe {
-            seen.advance(batch.num_rows());
-        }
+        self.chunk_probe
+            .as_mut()
+            .invariant("the marks of the last pass of a hash join")?
+            .advance(batch.num_rows());
         if !pairs.is_empty() {
             let out = self.output_batch(batch, &pairs)?;
             self.push_out(out)?;

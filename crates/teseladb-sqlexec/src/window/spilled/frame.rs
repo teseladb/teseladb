@@ -2,6 +2,7 @@
 //! `RANGE` offset, found by pointers that only move forward, and where the current peer group ends.
 
 use super::*;
+use crate::error::Invariant;
 
 impl Plan {
     /// The start of the frame of the `row`-th row, whose peer group starts at `group`; `None` while it depends on
@@ -14,7 +15,7 @@ impl Plan {
         arrived: u64,
         rows: u64,
     ) -> Result<Option<u64>> {
-        let group = || group.ok_or_else(|| SqlError::Internal("a window row without peers".into()));
+        let group = || group.invariant("a window row without peers");
         Ok(match start {
             Start::First => Some(0),
             Start::Back(back) => Some(row.saturating_sub(*back)),
@@ -55,10 +56,7 @@ impl Plan {
         rows: u64,
     ) -> Result<Option<u64>> {
         let options = self.options;
-        let order = self
-            .order
-            .as_ref()
-            .ok_or_else(|| SqlError::Internal("a RANGE frame without its order".into()))?;
+        let order = self.order.as_ref().invariant("a RANGE frame without its order")?;
         let value = order.value(row)?;
         let target = if value.is_null() {
             Some(value)

@@ -47,6 +47,48 @@ fn a_rows_frame_sums_the_rows_before_each_one() {
 }
 
 #[test]
+fn a_frame_between_two_preceding_or_two_following_rows_sums_them_and_one_whose_start_is_after_its_end_is_refused()
+ {
+    let catalogue = Catalogue::operators();
+    let mut before: Vec<String> = Vec::new();
+    let mut after: Vec<String> = Vec::new();
+    for (country, mut rows) in by_country() {
+        rows.sort_by_key(|e| e.id);
+        let sum = |from: usize, to: usize| -> String {
+            // The rows [from, to] of the partition, clipped to it; NULL when none is left.
+            let to = to.min(rows.len().saturating_sub(1));
+            if from > to || from >= rows.len() {
+                return "NULL".to_owned();
+            }
+            rows[from..=to].iter().map(|r| r.qty).sum::<i64>().to_string()
+        };
+        for (i, e) in rows.iter().enumerate() {
+            let back = if i >= 1 { sum(i.saturating_sub(3), i - 1) } else { "NULL".to_owned() };
+            before.push(format!("{country}|{}|{back}", e.id));
+            after.push(format!("{country}|{}|{}", e.id, sum(i + 1, i + 3)));
+        }
+    }
+    let frame = |bounds: &str| {
+        format!(
+            "SELECT country, _id, sum(qty) OVER (PARTITION BY country ORDER BY _id ROWS BETWEEN {bounds}) FROM events"
+        )
+    };
+    assert_eq!(sorted(catalogue.rows(&frame("3 PRECEDING AND 1 PRECEDING"))), sorted(before));
+    assert_eq!(sorted(catalogue.rows(&frame("1 FOLLOWING AND 3 FOLLOWING"))), sorted(after));
+    for bounds in [
+        "1 PRECEDING AND 3 PRECEDING",
+        "3 FOLLOWING AND 1 FOLLOWING",
+        "1 FOLLOWING AND 1 PRECEDING",
+        "1 FOLLOWING AND CURRENT ROW",
+        "CURRENT ROW AND 1 PRECEDING",
+    ] {
+        let sql = frame(bounds);
+        let error = catalogue.physical(&sql).expect_err("a start after the end");
+        assert!(error.to_string().contains("Invalid window frame"), "{bounds}: {error}");
+    }
+}
+
+#[test]
 fn a_range_frame_sums_the_rows_whose_order_value_is_near() {
     let catalogue = Catalogue::operators();
     let mut expected: Vec<String> = Vec::new();
@@ -283,6 +325,31 @@ fn no_window_function_of_the_node_holds_its_partition_past_the_memory_of_the_ope
     let (out, stats) = catalogue.run_in(sql, Some(97), &small).expect("no 146");
     assert!(stats.io_requests > 0, "the partition is spilled");
     assert_eq!(sorted(text_rows(&out)), sorted(text_rows(&expected)));
+}
+
+#[test]
+fn partitions_of_one_row_spilled_give_their_empty_frames_and_their_ranks_as_held() {
+    // An operator with no memory spills every partition, even of one row: a percent rank of zero, a frame that
+    // starts past the only row (the aggregate's empty value, NULL for a pick), and the last value of the row itself.
+    let catalogue = Catalogue::operators();
+    let none = env().with_operator_memory_limit(1);
+    let w = "OVER (PARTITION BY _id ORDER BY qty";
+    let sql = format!(
+        "SELECT _id, percent_rank() {w}), cume_dist() {w}), \
+         sum(qty) {w} ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING), \
+         count(qty) {w} ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING), \
+         first_value(qty) {w} ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING), \
+         last_value(qty) {w} ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) \
+         FROM events WHERE _id <= 40"
+    );
+    let (expected, _) = catalogue.run_in(&sql, None, &env()).expect("a run");
+    let (out, stats) = catalogue.run_in(&sql, Some(97), &none).expect("spilled");
+    assert!(stats.io_requests > 0, "the partitions are spilled");
+    assert_eq!(sorted(text_rows(&out)), sorted(text_rows(&expected)));
+    let qty: BTreeMap<i64, i64> = tables::events().iter().map(|e| (e.id, e.qty)).collect();
+    let one_row: Vec<String> =
+        (1..=40).map(|id| format!("{id}|0.0000|1.0000|NULL|0|NULL|{}", qty[&id])).collect();
+    assert_eq!(sorted(text_rows(&out)), sorted(one_row));
 }
 
 #[test]

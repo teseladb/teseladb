@@ -639,3 +639,53 @@ impl From<PageIndex> for PageIndexBuilder {
         Self::new_from(page_index)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::basic::Type as PhysicalType;
+    use crate::format::file::metadata::{ColumnIndexBuilder, OffsetIndexBuilder};
+
+    fn column_index() -> ColumnIndexMetaData {
+        let mut builder = ColumnIndexBuilder::new(PhysicalType::INT32);
+        builder.append(false, 1i32.to_le_bytes().to_vec(), 9i32.to_le_bytes().to_vec(), 0, None);
+        builder.build().unwrap()
+    }
+
+    fn offset_index() -> OffsetIndexMetaData {
+        let mut builder = OffsetIndexBuilder::new();
+        builder.append_row_count(5);
+        builder.append_offset_and_size(4, 20);
+        builder.build()
+    }
+
+    /// An index is put only where space was allocated for it, at a row group and a column that exist; a
+    /// built index without any entry has none, and one rebuilt from a page index keeps its entries.
+    #[test]
+    fn indexes_are_put_only_where_space_was_allocated() {
+        let mut empty = PageIndexBuilder::default();
+        empty.put_column_index(column_index(), 0, 0);
+        empty.put_offset_index(offset_index(), 0, 0);
+        let built = empty.build();
+        assert!(!built.has_column_indexes() && !built.has_offset_indexes());
+
+        let mut builder = PageIndexBuilder::default();
+        builder.allocate_column_indexes(1, 2);
+        builder.allocate_offset_indexes(1, 2);
+        builder.put_column_index(column_index(), 1, 0);
+        builder.put_column_index(column_index(), 0, 2);
+        builder.put_offset_index(offset_index(), 1, 0);
+        builder.put_offset_index(offset_index(), 0, 2);
+        let outside = builder.build();
+        assert!(!outside.has_column_indexes() && !outside.has_offset_indexes(), "past the space");
+
+        let mut builder = PageIndexBuilder::new(1, 2);
+        builder.put_column_index(column_index(), 0, 1);
+        builder.put_offset_index(offset_index(), 0, 0);
+        let index = builder.build();
+        assert!(index.column_index(0, 1).is_some() && index.column_index(0, 0).is_none());
+        assert!(index.offset_index(0, 0).is_some() && index.offset_index(0, 1).is_none());
+        let rebuilt = index.clone().into_builder().build();
+        assert_eq!(rebuilt, index);
+    }
+}

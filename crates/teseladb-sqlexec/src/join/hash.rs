@@ -28,6 +28,7 @@ use super::{BoundsSink, BoundsTracker, BuildSide, JoinType, drops_unmatched_prob
 use crate::budget::Budget;
 use crate::cut::{rows_bytes, rows_within};
 use crate::error;
+use crate::error::Invariant;
 use crate::operator::{Batch, InputId, Inputs, Operator, SpillFile, StatementEnv, Step};
 use crate::physical_expr::PhysicalExpr;
 use crate::spill::{SpillCodec, SpillWriter};
@@ -339,8 +340,7 @@ impl HashJoin {
         batch: &RecordBatch,
         columns: &[usize],
     ) -> Result<(Rows, Vec<u64>, Vec<bool>)> {
-        let keyed =
-            self.keyed.as_ref().ok_or_else(|| SqlError::Internal("join not started".into()))?;
+        let keyed = self.keyed.as_ref().invariant("join not started")?;
         if columns.is_empty() {
             // A join on no key, the cross join: every row has the same key, one null that matches.
             let rows = self
@@ -479,10 +479,7 @@ impl HashJoin {
                 Phase::Done => {
                     if !self.flushed {
                         self.flushed = true;
-                        let coalescer = self
-                            .out
-                            .as_mut()
-                            .ok_or_else(|| SqlError::Internal("no coalescer".into()))?;
+                        let coalescer = self.out.as_mut().invariant("no coalescer")?;
                         coalescer.finish_buffered_batch()?;
                         while let Some(batch) = coalescer.next_completed_batch() {
                             self.ready.push_back(batch);

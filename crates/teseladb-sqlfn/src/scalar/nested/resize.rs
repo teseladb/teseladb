@@ -350,6 +350,44 @@ mod tests {
     use teseladb_sqlplan::common::Result;
 
     #[test]
+    fn array_resize_takes_two_or_three_arguments() {
+        let list: ArrayRef =
+            Rc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![Some(vec![Some(1)])]));
+        let one = array_resize_inner(&[Rc::clone(&list)]).expect_err("one argument");
+        assert!(one.to_string().contains("array_resize needs two or three arguments"), "{one}");
+        let four =
+            array_resize_inner(&[Rc::clone(&list), Rc::clone(&list), Rc::clone(&list), list])
+                .expect_err("four arguments");
+        assert!(four.to_string().contains("array_resize needs two or three arguments"), "{four}");
+    }
+
+    #[test]
+    fn array_resize_fills_each_row_with_one_value_or_with_its_own() -> Result<()> {
+        let list: ArrayRef = Rc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+            Some(vec![Some(1)]),
+            Some(vec![Some(2)]),
+        ]));
+        let sizes: ArrayRef = Rc::new(Int64Array::from(vec![3, 3]));
+        let cases: [(Vec<Option<i64>>, [Option<i64>; 2]); 4] = [
+            // One value for every row, the same null for every row, a value per row, a value and a null.
+            (vec![Some(7), Some(7)], [Some(7), Some(7)]),
+            (vec![None, None], [None, None]),
+            (vec![Some(7), Some(8)], [Some(7), Some(8)]),
+            (vec![Some(7), None], [Some(7), None]),
+        ];
+        for (fills, [first, second]) in cases {
+            let fill: ArrayRef = Rc::new(Int64Array::from(fills));
+            let result = array_resize_inner(&[Rc::clone(&list), Rc::clone(&sizes), fill])?;
+            let expected = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+                Some(vec![Some(1), first, first]),
+                Some(vec![Some(2), second, second]),
+            ]);
+            assert_eq!(result.as_list::<i32>(), &expected, "{first:?} {second:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_array_resize_sliced_no_growth() -> Result<()> {
         fn check<O: OffsetSizeTrait>() -> Result<()> {
             let array = GenericListArray::<O>::from_iter_primitive::<Int32Type, _, _>(vec![

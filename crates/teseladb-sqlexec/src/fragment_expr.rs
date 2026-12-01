@@ -32,7 +32,7 @@ use teseladb_sqlplan::expr::type_coercion::functions::fields_with_udf;
 use teseladb_sqlplan::expr::{AggregateUDF, Operator, ScalarUDF};
 use teseladb_sqlplan::expr_common::signature::Volatility;
 
-use crate::error;
+use crate::error::{self, Invariant};
 use crate::fragment::{ExprSpec, Literal};
 use crate::physical_expr::expressions::{
     BinaryExpr, CaseExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr,
@@ -246,7 +246,7 @@ pub fn scalar_of(literal: &Literal) -> Result<ScalarValue> {
             converter.check_row(row)?;
             let parser = converter.parser();
             let columns: Vec<ArrayRef> = converter.convert_rows([parser.parse(row)])?;
-            let column = columns.first().ok_or_else(|| bad("a literal without its value"))?;
+            let column = columns.first().invariant("the column of a converter of one field")?;
             let value = ScalarValue::try_from_array(column, 0)?;
             // The rows decode a dictionary as its values: the literal is given back its dictionary, the type the
             // coordinator's planner gave it and the one the functions' signatures were checked with.

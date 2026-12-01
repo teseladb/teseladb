@@ -741,10 +741,9 @@ impl SelectedRows {
             let mut runs = Vec::new();
             let mut raw = 0;
             let mut selected = 0;
+            // A selection holds no selector of zero rows; one would only add
+            // a run that the next run starts at too, which counts the same.
             for selector in selection.iter() {
-                if selector.row_count == 0 {
-                    continue;
-                }
                 runs.push((raw, selected, !selector.skip));
                 raw += selector.row_count;
                 if !selector.skip {

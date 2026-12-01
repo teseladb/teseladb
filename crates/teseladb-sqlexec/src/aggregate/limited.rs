@@ -28,6 +28,7 @@ use teseladb_sqlplan::common::{Result, SqlError};
 
 use crate::budget::Budget;
 use crate::cut::{rows_bytes, rows_within};
+use crate::error::Invariant;
 use crate::operator::{Batch, InputId, Inputs, Operator, StatementEnv, Step};
 use crate::physical_expr::PhysicalExpr;
 
@@ -127,8 +128,7 @@ impl DistinctLimit {
             &RecordBatchOptions::new().with_row_count(Some(rows)),
         )?;
         let picked = take_record_batch(&keys, &UInt32Array::from(new_rows))?;
-        let coalescer =
-            self.coalescer.as_mut().ok_or_else(|| SqlError::Internal("no coalescer".into()))?;
+        let coalescer = self.coalescer.as_mut().invariant("no coalescer")?;
         coalescer.push_batch(picked)?;
         Ok(true)
     }

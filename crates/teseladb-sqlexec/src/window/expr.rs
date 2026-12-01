@@ -25,7 +25,6 @@ use crate::physical_expr::{PhysicalExpr, PhysicalSortExpr};
 
 /// The window expression of `fun` named `name` over `args`, by `order_by`, in `window_frame`. The operator splits
 /// the rows by the partition keys, so the expression takes none.
-#[expect(clippy::too_many_arguments, reason = "the parts of a window function, as SQL writes them")]
 pub fn create_window_expr(
     fun: &WindowFunctionDefinition,
     name: String,

@@ -5623,7 +5623,7 @@ mod tests {
         let arrays: [(ArrayRef, MakeScalar); 4] = [
             (
                 Rc::new(Decimal32Array::from(vec![Some(5), None]).with_precision_and_scale(9, 2)?),
-                Box::new(|v, p, s| ScalarValue::Decimal32(v, p, s)),
+                Box::new(ScalarValue::Decimal32),
             ),
             (
                 Rc::new(Decimal64Array::from(vec![Some(5), None]).with_precision_and_scale(9, 2)?),

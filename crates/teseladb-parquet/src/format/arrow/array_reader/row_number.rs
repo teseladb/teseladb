@@ -263,6 +263,16 @@ mod tests {
         assert_eq!(consume_row_numbers(&mut reader), vec![4, 5, 0, 1]);
     }
 
+    /// Row numbers are a column of their own, not nested in the schema: they have no levels.
+    #[test]
+    fn row_numbers_have_no_levels() {
+        let metadata = create_test_parquet_metadata(vec![(0, 2)]);
+        let mut reader = reader_for_all(&metadata);
+        assert_eq!(reader.read_records(2).unwrap(), 2);
+        assert!(reader.get_def_levels().is_none() && reader.get_rep_levels().is_none());
+        assert_eq!(consume_row_numbers(&mut reader), vec![0, 1]);
+    }
+
     #[test]
     fn test_range_splitting_across_batches() {
         // One row group with 10 rows

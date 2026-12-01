@@ -287,6 +287,41 @@ fn skewed_keys_are_split_level_after_level_and_the_heaviest_joined_in_chunks() {
 }
 
 #[test]
+fn build_rows_that_never_fit_are_split_to_the_last_level_and_joined_there_in_chunks() {
+    // Under a limit of one byte no build row ever fits. Null keys are dealt in turn among the stretches and never
+    // count as one key no split divides, so a stretch of them is split again at every level, even with one row, up
+    // to the last level, where its rows are joined in chunks.
+    let nulls: Vec<Option<i64>> = vec![None; 16];
+    let keyed: Vec<Option<i64>> =
+        (0..40_i64).map(|i| if i % 5 == 0 { None } else { Some(i) }).collect();
+    let none = env().with_operator_memory_limit(1);
+    let more = [
+        (JoinType::Left, BuildSide::Left, false),
+        (JoinType::Semi, BuildSide::Left, false),
+        (JoinType::Anti, BuildSide::Right, true),
+    ];
+    let cases = KINDS.iter().map(|&kind| (kind, BuildSide::Right, false)).chain(more);
+    for (kind, build, null_aware) in cases {
+        let (left, right) = match build {
+            BuildSide::Right => (&keyed, &nulls),
+            BuildSide::Left => (&nulls, &keyed),
+        };
+        let what = format!("{kind:?} building {build:?}, null aware {null_aware}");
+        let alone = matches!(kind, JoinType::Semi | JoinType::Anti);
+        for units in BUDGETS {
+            let (out, spilled) =
+                run(&none, &mut join(kind, left, right, build, null_aware), units, &what);
+            assert!(spilled, "{what}, {units:?} units: nothing was spilled");
+            assert_eq!(
+                pairs(&out, alone),
+                expected(kind, null_aware, left, right),
+                "{what}, {units:?} units"
+            );
+        }
+    }
+}
+
+#[test]
 fn both_sides_spilled_and_split_give_the_rows_of_a_run_without_a_limit() {
     let left: Vec<Option<i64>> =
         (0..20_000_i64).map(|i| if i % 11 == 0 { None } else { Some(i * 7 % 15_000) }).collect();

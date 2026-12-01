@@ -236,6 +236,8 @@ mod tests {
         // 2 rows + 3 rows + 1 row
         let num_read = reader.read_records(6).unwrap();
         assert_eq!(num_read, 6);
+        // The indexes are a column of their own, not nested in the schema: no levels.
+        assert!(reader.get_def_levels().is_none() && reader.get_rep_levels().is_none());
 
         let array = reader.consume_batch().unwrap();
         let indices = array.as_any().downcast_ref::<Int64Array>().unwrap();

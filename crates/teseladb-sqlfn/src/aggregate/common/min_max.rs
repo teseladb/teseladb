@@ -101,18 +101,6 @@ fn min_max_generic_scalar(lhs: &ScalarValue, rhs: &ScalarValue, ordering: Orderi
     }
 }
 
-fn min_max_interval_scalar(
-    lhs: &ScalarValue,
-    rhs: &ScalarValue,
-    ordering: Ordering,
-) -> Result<ScalarValue> {
-    match lhs.partial_cmp(rhs) {
-        Some(order) if order == ordering => Ok(rhs.clone()),
-        Some(_) => Ok(lhs.clone()),
-        None => internal_err!("Comparison error while computing interval min/max"),
-    }
-}
-
 fn min_max_dictionary_scalar(
     lhs: &ScalarValue,
     rhs: &ScalarValue,
@@ -149,11 +137,8 @@ fn min_max_dictionary_scalar(
 // Dictionary scalars participate by comparing their inner logical values.
 // When both inputs are dictionaries, matching key types are preserved in the
 // result; differing key types remain an unexpected invariant violation.
+// The callers pass `Ordering::Less` for max and `Ordering::Greater` for min, never `Equal`.
 fn min_max_scalar(lhs: &ScalarValue, rhs: &ScalarValue, ordering: Ordering) -> Result<ScalarValue> {
-    if ordering == Ordering::Equal {
-        unreachable!("min/max comparisons do not use equal ordering");
-    }
-
     if let Some(result) = min_max_dictionary_scalar(lhs, rhs, ordering)? {
         return Ok(result);
     }
@@ -323,7 +308,8 @@ fn min_max_scalar_same_variant(
         | (ScalarValue::IntervalMonthDayNano(_), ScalarValue::IntervalYearMonth(_))
         | (ScalarValue::IntervalDayTime(_), ScalarValue::IntervalYearMonth(_))
         | (ScalarValue::IntervalDayTime(_), ScalarValue::IntervalMonthDayNano(_)) => {
-            return min_max_interval_scalar(lhs, rhs, ordering);
+            // Intervals of different units have no order between them.
+            return internal_err!("Comparison error while computing interval min/max");
         }
         (ScalarValue::DurationSecond(lhs), ScalarValue::DurationSecond(rhs)) => {
             ScalarValue::DurationSecond(min_max_option(lhs.as_ref(), rhs.as_ref(), ordering))
@@ -838,6 +824,66 @@ mod tests {
         let error: SqlError = min_max_scalar(&dictionary, &scalar, Ordering::Less).unwrap_err();
 
         assert!(error.to_string().contains("logically incompatible scalar values"));
+        Ok(())
+    }
+
+    fn int_lists(values: Vec<Option<Vec<Option<i64>>>>) -> ArrayRef {
+        std::rc::Rc::new(teseladb_columns::array::ListArray::from_iter_primitive::<
+            teseladb_columns::datatypes::Int64Type,
+            _,
+            _,
+        >(values))
+    }
+
+    fn list(values: &[i64]) -> ScalarValue {
+        let values: Vec<ScalarValue> =
+            values.iter().map(|v| ScalarValue::Int64(Some(*v))).collect();
+        ScalarValue::List(ScalarValue::new_list(&values, &DataType::Int64, true))
+    }
+
+    #[test]
+    fn max_and_min_of_lists_keep_the_greatest_and_the_least_across_batches() -> Result<()> {
+        use teseladb_columns::array::Array;
+        let kind = int_lists(vec![]).data_type().clone();
+        let mut max = MaxAccumulator::try_new(&kind)?;
+        max.update_batch(&[int_lists(vec![
+            Some(vec![Some(1), Some(2)]),
+            Some(vec![Some(3)]),
+            None,
+        ])])?;
+        assert_eq!(max.evaluate()?, list(&[3]));
+        // A batch of nulls leaves it as it was.
+        max.update_batch(&[int_lists(vec![None])])?;
+        assert_eq!(max.evaluate()?, list(&[3]));
+        max.update_batch(&[int_lists(vec![Some(vec![Some(5)])])])?;
+        assert_eq!(max.evaluate()?, list(&[5]));
+        max.update_batch(&[int_lists(vec![Some(vec![Some(0)])])])?;
+        assert_eq!(max.evaluate()?, list(&[5]));
+
+        let mut min = MinAccumulator::try_new(&kind)?;
+        min.update_batch(&[int_lists(vec![Some(vec![Some(2)]), Some(vec![Some(1)])])])?;
+        assert_eq!(min.evaluate()?, list(&[1]));
+        assert!(min.size() > 0);
+        Ok(())
+    }
+
+    fn bytes<const N: usize>(rows: &[&[u8; N]]) -> ArrayRef {
+        std::rc::Rc::new(
+            FixedSizeBinaryArray::try_from_iter(rows.iter()).expect("bytes of one size"),
+        )
+    }
+
+    #[test]
+    fn max_and_min_of_fixed_size_binary_compare_the_bytes() -> Result<()> {
+        let kind = DataType::FixedSizeBinary(2);
+        let mut max = MaxAccumulator::try_new(&kind)?;
+        let mut min = MinAccumulator::try_new(&kind)?;
+        for batch in [bytes(&[b"ab", b"zz"]), bytes(&[b"mm"])] {
+            max.update_batch(&[std::rc::Rc::clone(&batch)])?;
+            min.update_batch(&[batch])?;
+        }
+        assert_eq!(max.evaluate()?, ScalarValue::FixedSizeBinary(2, Some(b"zz".to_vec())));
+        assert_eq!(min.evaluate()?, ScalarValue::FixedSizeBinary(2, Some(b"ab".to_vec())));
         Ok(())
     }
 }

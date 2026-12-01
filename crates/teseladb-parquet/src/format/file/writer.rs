@@ -927,6 +927,44 @@ mod tests {
     use crate::format::file::serialized_reader::ReadOptionsBuilder;
     use crate::format::file::statistics::{from_thrift_page_stats, page_stats_to_thrift};
 
+    /// A Geometry column's values have no sort order: its chunk has statistics without a minimum or a maximum,
+    /// and the node writes no geospatial statistics for it.
+    #[test]
+    fn a_geometry_column_has_no_minimum_maximum_or_geospatial_statistics() {
+        use crate::format::data_type::ByteArray;
+        let column = types::Type::primitive_type_builder("g", Type::BYTE_ARRAY)
+            .with_repetition(Repetition::REQUIRED)
+            .with_logical_type(Some(LogicalType::geometry(None)))
+            .build()
+            .unwrap();
+        let schema = Rc::new(
+            types::Type::group_type_builder("m")
+                .with_fields(vec![Rc::new(column)])
+                .build()
+                .unwrap(),
+        );
+        let mut out = Vec::new();
+        let mut writer = SerializedFileWriter::new(&mut out, schema, Default::default()).unwrap();
+        let mut row_group = writer.next_row_group().unwrap();
+        let mut column = row_group.next_column().unwrap().unwrap();
+        let point = |x: u8| {
+            let mut wkb = vec![1, 1, 0, 0, 0];
+            wkb.extend_from_slice(&f64::from(x).to_le_bytes());
+            wkb.extend_from_slice(&0f64.to_le_bytes());
+            ByteArray::from(wkb)
+        };
+        column.typed::<ByteArrayType>().write_batch(&[point(1), point(2)], None, None).unwrap();
+        column.close().unwrap();
+        row_group.close().unwrap();
+        writer.close().unwrap();
+        let reader = SerializedFileReader::new(Bytes::from(out)).unwrap();
+        let chunk = reader.metadata().row_group(0).column(0);
+        assert!(chunk.geo_statistics().is_none());
+        if let Some(stats) = chunk.statistics() {
+            assert!(stats.min_bytes_opt().is_none() && stats.max_bytes_opt().is_none());
+        }
+    }
+
     /// A tracked writer counts every byte handed to it, by single or vectored writes, and passes them through
     /// in order.
     #[test]
