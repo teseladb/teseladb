@@ -226,9 +226,15 @@ impl Lowering<'_> {
             }
             LogicalPlan::SubqueryAlias(alias) => self.lower(&alias.input, ctx),
             LogicalPlan::Unnest(unnest) => self.unnest(unnest, ctx),
-            LogicalPlan::Subquery(_) => Err(SqlError::NotImplemented(
-                "a correlated subquery the optimizer could not turn into a join".into(),
-            )),
+            // A subquery the optimizer left correlated has no operator. Its input is planned first, as the
+            // original plans the inputs of a node before the node, so an expression of it that has no physical
+            // form (an outer reference) is the error, and the same error as the original's.
+            LogicalPlan::Subquery(subquery) => {
+                self.lower(&subquery.subquery, ctx)?;
+                Err(SqlError::NotImplemented(
+                    "Physical plan does not support undecorrelated Subquery".into(),
+                ))
+            }
             LogicalPlan::RecursiveQuery(_) => {
                 Err(SqlError::NotImplemented("recursive queries have no operator".into()))
             }

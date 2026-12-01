@@ -3,7 +3,8 @@
 
 use super::*;
 use teseladb_sqlfn::aggregate::min_max::max;
-use teseladb_sqlplan::common::Column as LogicalColumn;
+use teseladb_sqlplan::common::{Column as LogicalColumn, JoinConstraint};
+use teseladb_sqlplan::expr::utils::{conjunction, disjunction};
 use teseladb_sqlplan::expr::{LogicalPlanBuilder, col, lit, when};
 
 /// One side of a join with its keys as columns: the keys that are expressions are computed by a projection that
@@ -62,6 +63,13 @@ fn join_schema(kind: JoinType, left: &Schema, right: &Schema) -> SchemaRef {
 /// The schema of a nested loop join of `left` and `right`: its right columns admit nulls in every kind.
 fn nested_schema(left: &Schema, right: &Schema) -> SchemaRef {
     join_schema(JoinType::Left, left, right)
+}
+
+/// `mark` named as the mark column of `join`, with its qualifier: a mark join over another keeps the other's mark
+/// under its own qualifier, so an unqualified name would make the two ambiguous.
+fn mark_column(join: &Join, mark: Expr) -> Expr {
+    let (qualifier, field) = join.schema.qualified_field(join.schema.fields().len() - 1);
+    mark.alias_qualified(qualifier.cloned(), field.name())
 }
 
 /// Whether an expression of `plan` or of its inputs gives other values each time it is read.
@@ -167,11 +175,7 @@ impl Lowering<'_> {
     /// match while the left key is null or the right keys hold a null, over a right side that has rows.
     fn mark(&self, join: &Join, ctx: &PhysicalPlanningContext) -> Result<PhysicalPlan> {
         if join.on.is_empty() || join.filter.is_some() || (join.null_aware && join.on.len() != 1) {
-            return Err(SqlError::NotImplemented(
-                "a mark join with a condition beside its equalities, or null-aware over several keys, has no \
-                 operator"
-                    .to_owned(),
-            ));
+            return self.mark_by_parts(join, ctx);
         }
         const SIDE: &str = "__mark_side";
         const STATS: &str = "__mark_stats";
@@ -217,10 +221,88 @@ impl Lowering<'_> {
         } else {
             marked
         };
-        let mark_name = join.schema.field(join.schema.fields().len() - 1).name().clone();
         let mut output: Vec<Expr> = join.left.schema().columns().into_iter().map(col).collect();
-        output.push(mark.alias(mark_name));
+        output.push(mark_column(join, mark));
         let plan = builder.project(output)?.build()?;
+        self.lower(&plan, ctx)
+    }
+
+    /// A mark join the left join with the right side's distinct keys cannot give: one with a condition beside its
+    /// equalities, or null-aware over several keys. It is the union of the left rows split by joins with the right
+    /// side: a semi join keeps the rows a right row matches, marked true, and an anti join the others, marked false.
+    /// Null-aware, the first `null_aware_value_keys` equalities compare the values of a `NOT IN` and the others are
+    /// the scope of the left row: among the rows without a match, those with a right row of their scope that the
+    /// condition admits, whose values no pair tells apart and where one of them is null, are marked unknown (null).
+    /// The left side is read once per part, so a side whose expressions give other values each time keeps no
+    /// operator.
+    fn mark_by_parts(&self, join: &Join, ctx: &PhysicalPlanningContext) -> Result<PhysicalPlan> {
+        if has_volatile(&join.left)? {
+            return Err(SqlError::NotImplemented(
+                "a mark join with a condition beside its equalities, or null-aware over several keys, over a side \
+                 whose expressions give other values each time it is read has no operator"
+                    .to_owned(),
+            ));
+        }
+        let part = |left: Rc<LogicalPlan>,
+                    on: Vec<(Expr, Expr)>,
+                    filter: Option<Expr>,
+                    kind: LogicalJoinType|
+         -> Result<LogicalPlan> {
+            Ok(LogicalPlan::Join(Join::try_new(
+                left,
+                Rc::clone(&join.right),
+                on,
+                filter,
+                kind,
+                JoinConstraint::On,
+                join.null_equality,
+                false,
+            )?))
+        };
+        let columns: Vec<Expr> = join.left.schema().columns().into_iter().map(col).collect();
+        let marked = |plan: LogicalPlan, mark: Expr| -> Result<LogicalPlan> {
+            let mut output = columns.clone();
+            output.push(mark_column(join, mark));
+            LogicalPlanBuilder::from(plan).project(output)?.build()
+        };
+        let (on, filter) = (join.on.clone(), join.filter.clone());
+        let matched = marked(
+            part(Rc::clone(&join.left), on.clone(), filter.clone(), LogicalJoinType::LeftSemi)?,
+            lit(true),
+        )?;
+        let unmatched =
+            part(Rc::clone(&join.left), on.clone(), filter.clone(), LogicalJoinType::LeftAnti)?;
+        let rest = if join.null_aware {
+            let values = join.null_aware_value_keys.max(1).min(on.len());
+            let (value_keys, scope) = on.split_at(values);
+            let undecided = value_keys
+                .iter()
+                .map(|(left, right)| left.clone().eq(right.clone()).is_not_false());
+            let has_null = disjunction(
+                value_keys
+                    .iter()
+                    .map(|(left, right)| left.clone().is_null().or(right.clone().is_null())),
+            );
+            let condition = conjunction(filter.into_iter().chain(undecided).chain(has_null));
+            let unmatched = Rc::new(unmatched);
+            let unknown = marked(
+                part(
+                    Rc::clone(&unmatched),
+                    scope.to_vec(),
+                    condition.clone(),
+                    LogicalJoinType::LeftSemi,
+                )?,
+                lit(ScalarValue::Boolean(None)),
+            )?;
+            let decided = marked(
+                part(unmatched, scope.to_vec(), condition, LogicalJoinType::LeftAnti)?,
+                lit(false),
+            )?;
+            LogicalPlanBuilder::from(unknown).union(decided)?.build()?
+        } else {
+            marked(unmatched, lit(false))?
+        };
+        let plan = LogicalPlanBuilder::from(matched).union(rest)?.build()?;
         self.lower(&plan, ctx)
     }
 
