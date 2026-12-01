@@ -1436,6 +1436,160 @@ impl RangeView {
         // at or below `at` (FR-031).
         (!self.lacks_resolution()).then_some(out)
     }
+
+    /// The documents of `[start, end)` a read at `at` sees that the cold tier does not stand for, from the column
+    /// blocks without reading their cells where it can (025 T240): the local documents, without those whose rule
+    /// field `rule` is a date of one of `hidden`'s windows inside its keys (the copies the files the read takes hold).
+    /// It gives how many there are, with `field` the bounds of its values among them, and the keys they lie between
+    /// (each block's from the key before it to its last), which the caller checks the files' keys against: a key the
+    /// local part and a file both hold is taken once, the local one.
+    ///
+    /// A block taken whole whose keys no window reaches counts all its documents and its bounds; one whose keys lie
+    /// inside every window that reaches them counts those whose date (its column of `rule`) is outside them, and its
+    /// bounds only when that is all of them; a document outside such blocks counts by its own date. `None` (the
+    /// caller reads the span) as for [`RangeView::bounds_at`], and for a block a window reaches only in part, or
+    /// without a column of `rule`, or one that hides some of its documents when `field`'s bounds are asked.
+    #[allow(clippy::too_many_arguments)]
+    pub fn visible_at(
+        &self,
+        cache: &mut ViewCache,
+        (start, end): (&[u8], &[u8]),
+        (rule, hidden): (&str, &[HiddenWindow]),
+        field: Option<&str>,
+        at: Hlc,
+        now: impl FnOnce() -> Nanos,
+        mut supply: impl FnMut(&BlockNeed) -> bool,
+    ) -> Option<Visible> {
+        let servable = self.start.as_slice() <= start
+            && start <= end
+            && (self.end.is_empty() || end <= self.end.as_slice());
+        if !servable || at > self.closed || at < self.gc_floor {
+            return None;
+        }
+        if self.lacks_resolution() || self.gone(now) {
+            return None;
+        }
+        // The rule's field as the column blocks name a path into subdocuments.
+        let steps: Vec<&str> = rule.split('.').collect();
+        let rule_column = teseladb_keys::columns::path_key(&steps);
+        let mut want = vec![rule_column.clone()];
+        if let Some(f) = field.filter(|f| *f != rule_column) {
+            want.push(f.to_owned());
+        }
+        let view = self.lsm.view_cached(cache);
+        let mut scan = view.scan(start, end, at).with_columns(Arc::from(want));
+        let mut out = Visible {
+            docs: 0,
+            bounds: field.map(|_| teseladb_keys::columns::Bounds::default()),
+            keys: Vec::new(),
+        };
+        let mut lower = start.to_vec();
+        loop {
+            match scan.next_columns(&self.lsm, None) {
+                SharedColumnStep::Columns(c) => {
+                    let block = c.view();
+                    let near: Vec<&HiddenWindow> =
+                        hidden.iter().filter(|w| w.reaches(&lower, &c.last)).collect();
+                    let gone = match near.is_empty() {
+                        true => 0,
+                        false => {
+                            if !near.iter().all(|w| w.holds(&lower) && w.holds(&c.last)) {
+                                return None;
+                            }
+                            block
+                                .cells(&rule_column)?
+                                .flatten()
+                                .filter(|v| match v {
+                                    teseladb_bson::RawValue::DateTime(d) => {
+                                        near.iter().any(|w| w.low <= *d && *d < w.high)
+                                    }
+                                    _ => false,
+                                })
+                                .count()
+                        }
+                    };
+                    let seen = c.docs.saturating_sub(gone);
+                    out.docs += seen as u64;
+                    if seen > 0 {
+                        if let (Some(b), Some(f)) = (out.bounds.as_mut(), field) {
+                            if gone > 0 {
+                                return None;
+                            }
+                            b.merge(&block.bounds(f)?);
+                        }
+                        out.keys.push((lower.clone(), c.last.clone()));
+                    }
+                    lower.clone_from(&c.last);
+                }
+                SharedColumnStep::Step(SharedStep::Item(i)) if i.kind == Kind::Intent => {
+                    return None;
+                }
+                SharedColumnStep::Step(SharedStep::Item(i)) => {
+                    let Some((t, v)) = split_value(&i.value) else { continue };
+                    if t != teseladb_lsm::DOCUMENT_VALUE {
+                        continue;
+                    }
+                    let doc = teseladb_keys::stored::raw(v).ok()?;
+                    let date = crate::archive::date_of(doc, rule);
+                    let gone = date.is_some_and(|d| {
+                        hidden.iter().any(|w| w.holds(&i.key) && w.low <= d && d < w.high)
+                    });
+                    if !gone {
+                        out.docs += 1;
+                        if let (Some(b), Some(f)) = (out.bounds.as_mut(), field) {
+                            if let Some(value) = doc.get(f) {
+                                b.add(&value);
+                            }
+                        }
+                        out.keys.push((i.key.clone(), i.key.clone()));
+                    }
+                    lower.clone_from(&i.key);
+                }
+                SharedColumnStep::Step(SharedStep::Done) => break,
+                SharedColumnStep::Step(SharedStep::Need(need)) if supply(&need) => {}
+                SharedColumnStep::Step(SharedStep::Need(_) | SharedStep::Failed(_)) => return None,
+            }
+        }
+        (!self.lacks_resolution()).then_some(out)
+    }
+}
+
+/// A window of documents of the cold tier a read takes from its files: the keys `[span.0, span.1)` (an empty end is
+/// no end) whose rule field is a date in `[low, high)` (025 T240, [`RangeView::visible_at`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenWindow {
+    /// The keys.
+    pub span: (Vec<u8>, Vec<u8>),
+    /// The first date of the window, in milliseconds.
+    pub low: i64,
+    /// The date past its last.
+    pub high: i64,
+}
+
+impl HiddenWindow {
+    /// Whether `key` is one of its keys.
+    #[must_use]
+    pub fn holds(&self, key: &[u8]) -> bool {
+        self.span.0.as_slice() <= key && (self.span.1.is_empty() || key < self.span.1.as_slice())
+    }
+
+    /// Whether one of its keys lies in `[lo, hi]`.
+    #[must_use]
+    pub fn reaches(&self, lo: &[u8], hi: &[u8]) -> bool {
+        self.span.0.as_slice() <= hi && (self.span.1.is_empty() || lo < self.span.1.as_slice())
+    }
+}
+
+/// What [`RangeView::visible_at`] gives: the documents a read sees locally, the bounds of a field among them, and
+/// the keys they lie between, each pair `[from, to]`, in key order.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Visible {
+    /// The documents.
+    pub docs: u64,
+    /// The bounds of the field asked, when one was.
+    pub bounds: Option<teseladb_keys::columns::Bounds>,
+    /// The keys they lie between.
+    pub keys: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// The keys of `docs` inside `span`, an empty end being past every key; an empty answer is `docs`'s start twice, so

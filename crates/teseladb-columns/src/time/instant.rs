@@ -38,16 +38,11 @@ impl<Tz: TimeZone> DateTime<Tz> {
         self.datetime
     }
 
-    /// The date and time of the instant in its zone.
-    ///
-    /// # Panics
-    ///
-    /// When the local date is out of the dates there are, which only the first and the last day can be.
+    /// The date and time of the instant in its zone. Next to the first and the last date the local date may be a
+    /// day past them, as the reference reads it: an instant there has a local time, never a panic.
     #[must_use]
     pub fn naive_local(&self) -> NaiveDateTime {
-        self.datetime
-            .shifted(self.offset.fix().local_minus_utc())
-            .expect("Local time out of range for `NaiveDateTime`")
+        self.datetime.overflowing_shifted(self.offset.fix().local_minus_utc())
     }
 
     /// The date of the instant in its zone.

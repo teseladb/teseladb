@@ -589,9 +589,12 @@ fn date_bin_impl(
         }
         ColumnarValue::Scalar(ScalarValue::IntervalDayTime(Some(v))) => {
             let (days, ms) = IntervalDayTimeType::to_parts(*v);
-            let nanos = (TimeDelta::try_days(days as i64).unwrap()
-                + TimeDelta::try_milliseconds(ms as i64).unwrap())
-            .num_nanoseconds();
+            // The checked forms where the original unwrapped and added: a stride past the durations there are is
+            // the same error as one past the nanoseconds of 64 bits.
+            let nanos = TimeDelta::try_days(days as i64)
+                .zip(TimeDelta::try_milliseconds(ms as i64))
+                .and_then(|(days, ms)| days.checked_add(&ms))
+                .and_then(|stride| stride.num_nanoseconds());
 
             match nanos {
                 Some(v) => Interval::Nanoseconds(v),
@@ -612,9 +615,9 @@ fn date_bin_impl(
                     Interval::Months(months as i64)
                 }
             } else {
-                let nanos = (TimeDelta::try_days(days as i64).unwrap()
-                    + Duration::nanoseconds(nanos))
-                .num_nanoseconds();
+                let nanos = TimeDelta::try_days(days as i64)
+                    .and_then(|days| days.checked_add(&Duration::nanoseconds(nanos)))
+                    .and_then(|stride| stride.num_nanoseconds());
                 match nanos {
                     Some(v) => Interval::Nanoseconds(v),
                     _ => return exec_err!("DATE_BIN stride argument is too large"),

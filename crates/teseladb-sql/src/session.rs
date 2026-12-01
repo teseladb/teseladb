@@ -12,8 +12,8 @@ use teseladb_bson::Value;
 use teseladb_columns::array::{RecordBatch, StringArray};
 use teseladb_columns::datatypes::{DataType, Field, Schema};
 use teseladb_sqlparse::ast::{
-    DiscardObject, Ident, Query, Reset, Select, SelectItem, Set, SetExpr, Statement, TableFactor,
-    TransactionMode,
+    DiscardObject, Expr, Ident, Query, Reset, Select, SelectItem, Set, SetExpr, Statement,
+    TableFactor, TransactionMode,
 };
 use teseladb_sqlplan::common::{Result as PlanResult, SqlError};
 use teseladb_sqlplan::expr::{LogicalPlan, ShowKind, Statement as PlanStatement};
@@ -333,11 +333,12 @@ fn plan_of(statement: &Analysed, catalog: &StatementCatalog) -> PlanResult<Logic
     crate::introspection::values::documents_as_text(plan)
 }
 
-/// `statement` with the names its outermost `SELECT` repeats in its aliases made unique as a result's columns are
-/// (`contracts/sql-command.md`): the second `n` is `n_2`, the third `n_3`. The result is the statement's own, so two
-/// columns may share a name there as the contract says; the original refuses `SELECT 1 AS n, 2 AS n`, because its
-/// projection and the schemas above it require unique names, and a subquery or a view still does. A name compares as
-/// the planner normalizes it: lower case unless it is quoted.
+/// `statement` with the names its outermost `SELECT` repeats, by alias or by the text of a column without one, made
+/// unique as a result's columns are (`contracts/sql-command.md`): the second `n` is `n_2`, the third `n_3`. The
+/// result is the statement's own, so two columns may share a name there as the contract says; the original refuses
+/// `SELECT 1 AS n, 2 AS n` and `SELECT NULL, NULL`, because its projection and the schemas above it require unique
+/// names, and a subquery or a view still does. A name compares as the planner normalizes it: lower case unless it is
+/// quoted.
 ///
 /// The same names wherever the statement's result is shown: under `EXPLAIN` and `EXPLAIN ANALYZE` (the explained
 /// statement), and through a `SELECT * FROM (statement) AS name` that only passes the rows on, which is how the BI
@@ -374,25 +375,70 @@ fn passed_through(select: &mut Select) -> Option<&mut Query> {
     }
 }
 
-/// [`unique_aliases`] of the result of `query`.
+/// [`unique_aliases`] of the result of `query`: of its `SELECT`, or of each `SELECT` of its set operation (`UNION`
+/// and the others take their names from the first, and each branch's projection needs its own names unique, as
+/// psql's `\d` lists publications with `SELECT pubname, NULL, NULL ... UNION ...`).
 fn rename_in_query(query: &mut Query) {
-    let SetExpr::Select(select) = query.body.as_mut() else { return };
-    if let Some(inner) = passed_through(select) {
-        rename_in_query(inner);
-        return;
+    rename_in_body(query.body.as_mut());
+}
+
+/// [`unique_aliases`] of the result of `body`.
+fn rename_in_body(body: &mut SetExpr) {
+    match body {
+        SetExpr::Select(select) => match passed_through(select) {
+            Some(inner) => rename_in_query(inner),
+            None => rename_in_select(select),
+        },
+        SetExpr::Query(query) => rename_in_query(query),
+        SetExpr::SetOperation { left, right, .. } => {
+            rename_in_body(left);
+            rename_in_body(right);
+        }
+        _ => {}
     }
+}
+
+/// The columns of `select` whose names repeat an earlier one's, named as the contract names a result's repeated
+/// columns: the second `n` is `n_2`, the third `n_3` (the next free number when a column already has that name). A
+/// column's name is its alias, or the text of its expression when it has none (`NULL`, `a`), compared as the
+/// planner normalizes a name: lower case unless quoted. A column given by a wildcard keeps the planner's refusal.
+fn rename_in_select(select: &mut Select) {
+    let names: Vec<Option<String>> = select.projection.iter().map(column_name).collect();
+    let mut taken: Vec<String> = names.iter().flatten().cloned().collect();
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-    for item in &mut select.projection {
-        let SelectItem::ExprWithAlias { alias, .. } = item else { continue };
-        let name = match alias.quote_style {
-            Some(_) => alias.value.clone(),
-            None => alias.value.to_lowercase(),
-        };
+    for (item, name) in select.projection.iter_mut().zip(names) {
+        let Some(name) = name else { continue };
         let n = seen.entry(name.clone()).or_insert(0);
         *n += 1;
-        if *n > 1 {
-            *alias = Ident::with_quote('"', format!("{name}_{n}"));
+        if *n == 1 {
+            continue;
         }
+        let renamed = (*n..)
+            .map(|k| format!("{name}_{k}"))
+            .find(|candidate| !taken.contains(candidate))
+            .unwrap_or_default();
+        taken.push(renamed.clone());
+        let alias = Ident::with_quote('"', renamed);
+        *item = match item {
+            SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) => {
+                SelectItem::ExprWithAlias { expr: expr.clone(), alias }
+            }
+            other => other.clone(),
+        };
+    }
+}
+
+/// The name the result gives `item`, as the planner normalizes it; `None` for a wildcard.
+fn column_name(item: &SelectItem) -> Option<String> {
+    let folded = |ident: &Ident| match ident.quote_style {
+        Some(_) => ident.value.clone(),
+        None => ident.value.to_lowercase(),
+    };
+    match item {
+        SelectItem::ExprWithAlias { alias, .. } => Some(folded(alias)),
+        SelectItem::UnnamedExpr(Expr::Identifier(ident)) => Some(folded(ident)),
+        SelectItem::UnnamedExpr(expr) => Some(expr.to_string()),
+        _ => None,
     }
 }
 

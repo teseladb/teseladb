@@ -176,7 +176,23 @@ impl NaiveDate {
         NaiveTime::from_hms_nano_opt(hour, minute, second, nano).map(|time| self.and_time(time))
     }
 
-    /// The date so many days away, when it is within the bounds.
+    /// The date a day after this one when `days` is positive, a day before when it is negative, this one when it is
+    /// zero, allowed one day past the first or the last date: the date of the local time of an instant on one of
+    /// them. Only [`NaiveDateTime`]'s local times make such a date; every other date is within the bounds.
+    pub(crate) const fn one_day_past_bounds(&self, days: i64) -> Self {
+        // The date of a local time is at most a day from the date of its instant: the sign of `days` is the step.
+        let step = if days < 0 {
+            -1
+        } else if days > 0 {
+            1
+        } else {
+            0
+        };
+        // The bounds are far from those of 32 bits, so a day more or less stays a day number.
+        Self { days: self.days + step }
+    }
+
+    /// The date so many days from this one, when it is within the bounds.
     pub(crate) fn moved(&self, days: i64) -> Option<Self> {
         let days = i32::try_from(days).ok()?;
         Self::from_epoch_days(self.days.checked_add(days)?)

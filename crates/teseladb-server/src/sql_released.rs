@@ -7,9 +7,10 @@
 //! included, whose rows were read at or below the statement's mark, so a statement reads what an MQL read of the
 //! collection at the same mark reads.
 //!
-//! A sealed object (encryption at rest, or the cluster's archive keys) is not read by ranges: a fragment whose read
-//! takes one, or on a node whose store seals, reads the range through the backend's union of the MQL reads instead
-//! (`ServerBackend::scan_matching`, which takes the files whole), as a fragment without `archive` does.
+//! Before any file is opened, the files whose manifest entry's least and greatest values rule out the fragment's
+//! filter and dynamic filters are left out (`EXPLAIN ANALYZE`: `pruned files`). A sealed object (encryption at rest,
+//! or the cluster's archive keys) is read by ranges as well: its seal opens chunk by chunk
+//! ([`ArchiveFiles::range`]). The footers, page indexes and Bloom filters read are kept node-wide.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -42,6 +43,22 @@ use crate::sql_host::from_command;
 static GROUPS_READ: AtomicU64 = AtomicU64::new(0);
 static GROUPS_ANSWERED: AtomicU64 = AtomicU64::new(0);
 static GROUPS_PRUNED: AtomicU64 = AtomicU64::new(0);
+static FILES_PRUNED: AtomicU64 = AtomicU64::new(0);
+static STATISTICS_LOCAL: AtomicU64 = AtomicU64::new(0);
+
+/// The pieces of SQL fragments over released windows whose local part this process answered from the blocks of
+/// its range (025 T240): the documents it sees locally without its hidden copies, beside the files' statistics.
+#[must_use]
+pub fn local_parts_from_blocks() -> u64 {
+    STATISTICS_LOCAL.load(Ordering::Relaxed)
+}
+
+/// The archived files the SQL fragments of this process left out by their manifest's bounds without opening them
+/// (025 FR-067).
+#[must_use]
+pub fn archive_files_pruned() -> u64 {
+    FILES_PRUNED.load(Ordering::Relaxed)
+}
 
 /// The row groups of released files the SQL fragments of this process read, answered from their statistics and
 /// left out by pruning (025 FR-067, T240).
@@ -100,23 +117,43 @@ impl LocalSide {
 }
 
 /// The files a fragment's piece reads beside its range, and the local side that goes with them.
+#[derive(Clone)]
 pub(crate) struct ArchivePlan {
     side: LocalSide,
     files: Vec<FileRead>,
     store: Arc<ArchiveFiles>,
+    /// The bytes of each file's object in the store, by its name: a sealed object is longer than its file.
+    stored: Vec<(String, u64)>,
+    /// The files the read takes that `prefilter` ruled out by their manifest's bounds, unopened.
+    pruned: u64,
+}
+
+/// The manifest of the collection of `spec`, from this node's catalogue.
+fn manifest_of(
+    backend: &mut ServerBackend,
+    spec: &FragmentSpec,
+) -> Option<teseladb_meta::archive::ArchiveState> {
+    use teseladb_wire::commands::Backend;
+    let (db, coll) = spec.scan.collection.split_once('.')?;
+    let ns = teseladb_meta::catalog::Namespace { db: db.to_owned(), coll: coll.to_owned() };
+    let entry = backend.collection(&ns).ok()??;
+    backend.archive_state(entry.id)
 }
 
 /// What a fragment of `spec` reading `span` with `backend`, at the mark `backend` reads at, takes from the files of
-/// its collection's released windows; `None` when it takes none, or when one of them is sealed (the backend's union
-/// then reads them, `ServerBackend::scan_matching`).
+/// its collection's released windows; `None` when it takes none. A file whose manifest entry's least and greatest
+/// values rule out `prefilter` (the fragment's filter and dynamic filters on the documents) is not opened (025
+/// FR-067, [`teseladb_sql::archive::prune`]). A sealed object is read by ranges too, chunk by chunk
+/// ([`ArchiveFiles::range`]).
 ///
 /// # Errors
 ///
-/// The collection's options do not read.
+/// The collection's options do not read; the store does not answer or a seal does not open.
 pub(crate) fn archive_plan(
     backend: &mut ServerBackend,
     spec: &FragmentSpec,
     span: &KeySpan,
+    prefilter: Option<&Document>,
 ) -> Result<Option<ArchivePlan>> {
     if !spec.archive {
         return Ok(None);
@@ -124,9 +161,16 @@ pub(crate) fn archive_plan(
     let Some(released) = backend.sql_released(&span.start).map_err(from_command)? else {
         return Ok(None);
     };
+    let Some(store) = backend.routes().archive_files() else { return Ok(None) };
+    let manifest = match prefilter {
+        Some(_) => manifest_of(backend, spec),
+        None => None,
+    };
     let read: Option<Hlc> = backend.sql_read_mark();
     let mut files: Vec<FileRead> = Vec::new();
+    let mut stored: Vec<(String, u64)> = Vec::new();
     let mut taken: Vec<(Span, (i64, i64))> = Vec::new();
+    let mut pruned = 0;
     for f in released.visible(read) {
         let Some(keys) = clip(&f.span, (&span.start, &span.end)) else { continue };
         // Two entries of one window (a job that ran twice) hold the same rows: the first is read.
@@ -134,29 +178,34 @@ pub(crate) fn archive_plan(
             continue;
         }
         taken.push((f.span.clone(), f.window));
+        let entry = manifest.as_ref().and_then(|m| m.entry_by_object(&f.object));
+        if let (Some(filter), Some(entry)) = (prefilter, entry) {
+            let bounds = teseladb_sql::archive::Bounds::from_entry(&entry.min, &entry.max);
+            if !teseladb_sql::archive::prune(filter, &bounds) {
+                pruned += 1;
+                continue;
+            }
+        }
+        let bytes = store.plain_len(&f.object, f.bytes).map_err(from_command)?;
+        stored.push((f.object.clone(), f.bytes));
         files.push(FileRead {
-            entry: 0,
+            entry: entry.map_or(0, |e| e.id),
             object: f.object.clone(),
             keys,
             window: f.window,
             file_mark: f.mark,
             schema_version: 0,
-            bytes: f.bytes,
+            bytes,
             rows: Some(f.rows),
             checksum: Some(f.checksum),
         });
     }
-    if files.is_empty() {
-        return Ok(None);
-    }
-    let Some(store) = backend.routes().archive_files() else { return Ok(None) };
-    let sealed = teseladb_sql::archive::job::SEALED_OBJECT_SUFFIX;
-    if store.seals() || files.iter().any(|f| f.object.ends_with(sealed)) {
+    if files.is_empty() && pruned == 0 {
         return Ok(None);
     }
     let spans = files.iter().map(|f| f.keys.clone()).collect();
     let side = LocalSide { released, spans, keys: Rc::new(RefCell::new(Vec::new())) };
-    Ok(Some(ArchivePlan { side, files, store }))
+    Ok(Some(ArchivePlan { side, files, store, stored, pruned }))
 }
 
 impl ArchivePlan {
@@ -199,7 +248,186 @@ impl ArchivePlan {
             archive = archive.with_statistics(statistics);
         }
         let union = ReleasedUnion::new(local, Rc::clone(&self.side.keys), archive);
-        Box::new(ArchiveFetch { union, inputs: Inputs::new(0), store: self.store, counted: false })
+        Box::new(ArchiveFetch {
+            union,
+            inputs: Inputs::new(0),
+            store: self.store,
+            stored: self.stored,
+            files_pruned: self.pruned,
+            counted: false,
+        })
+    }
+}
+
+impl ArchivePlan {
+    /// The windows the read's files stand for, as the local side hides them, and the rule's field they are by.
+    fn hidden(&self, read: Hlc) -> (String, Vec<teseladb_range::view::HiddenWindow>) {
+        let released = &self.side.released;
+        let rule = match released.bucketed {
+            true => format!("control.max.{}", released.field),
+            false => released.field.clone(),
+        };
+        let windows = released
+            .visible(Some(read))
+            .map(|f| teseladb_range::view::HiddenWindow {
+                span: f.span.clone(),
+                low: f.window.0,
+                high: f.window.1,
+            })
+            .collect();
+        (rule, windows)
+    }
+
+    /// The local part of a piece of a fragment that gives only a count, or only `min` and `max` of the columns of
+    /// `schema`, from the blocks of its range (025 T240, `RangeView::visible_at`): the batches that stand for it
+    /// under the fragment's partial aggregate (its rows without columns, or each column's least and greatest value),
+    /// and the spans its keys lie between. `None`: the local part is read.
+    pub(crate) fn local_statistics(
+        &self,
+        backend: &mut ServerBackend,
+        span: &KeySpan,
+        schema: &SchemaRef,
+    ) -> Option<(Vec<teseladb_columns::record_batch::RecordBatch>, Vec<(Vec<u8>, Vec<u8>)>)> {
+        let read = backend.sql_read_mark()?;
+        let (rule, hidden) = self.hidden(read);
+        let keys = (span.start.as_slice(), span.end.as_slice());
+        let ask = (rule.as_str(), hidden.as_slice());
+        if schema.fields().is_empty() {
+            let seen = backend.range_visible_at(keys, ask, None, read)?;
+            let options = teseladb_columns::record_batch::RecordBatchOptions::new()
+                .with_row_count(Some(usize::try_from(seen.docs).ok()?));
+            let batch = teseladb_columns::record_batch::RecordBatch::try_new_with_options(
+                Rc::clone(schema),
+                Vec::new(),
+                &options,
+            )
+            .ok()?;
+            return Some((vec![batch], seen.keys));
+        }
+        let mut columns: Vec<teseladb_columns::array::ArrayRef> = Vec::new();
+        let mut spans = None;
+        for field in schema.fields() {
+            let seen = backend.range_visible_at(keys, ask, Some(field.name()), read)?;
+            let (lo, hi) = teseladb_sql::source::bounds::min_max(field.data_type(), &seen.bounds?)?;
+            columns.push(teseladb_columns::compute::concat(&[&*lo, &*hi]).ok()?);
+            spans.get_or_insert(seen.keys);
+        }
+        let batch =
+            teseladb_columns::record_batch::RecordBatch::try_new(Rc::clone(schema), columns)
+                .ok()?;
+        Some((vec![batch], spans.unwrap_or_default()))
+    }
+
+    /// The piece answered from statistics on both sides (025 T240): the local part as `local` (from
+    /// [`ArchivePlan::local_statistics`], whose keys lie between `spans`), then the files with their row groups
+    /// taken whole answered from their statistics, once a check of their footers found no row group the read takes
+    /// that may hold a key of the local part; when one may, the piece is read by `fallback` instead (the plan's
+    /// [`ArchivePlan::union`]). The footers the check reads are kept by the node: the files' scan does not read them
+    /// again.
+    pub(crate) fn statistics_first(
+        self,
+        (local, spans): (Vec<teseladb_columns::record_batch::RecordBatch>, Vec<(Vec<u8>, Vec<u8>)>),
+        schema: &SchemaRef,
+        statistics: ArchiveStatistics,
+        fallback: Box<dyn Operator>,
+    ) -> Box<dyn Operator> {
+        let blocked = Rc::new(std::cell::Cell::new(false));
+        let nothing = || -> Box<dyn Operator> {
+            Box::new(teseladb_sqlexec::source::BatchSource::new(Rc::clone(schema), Vec::new()))
+        };
+        let check = ArchiveScan::new(self.files.clone(), Rc::clone(schema), None, None)
+            .with_local_spans(spans.clone())
+            .check_only(Rc::clone(&blocked));
+        let keys: LocalKeys = Rc::new(RefCell::new(Vec::new()));
+        let check = self.fetch(ReleasedUnion::new(nothing(), Rc::clone(&keys), check), 0);
+        let scan = ArchiveScan::new(self.files.clone(), Rc::clone(schema), None, None)
+            .with_statistics(statistics)
+            .with_local_spans(spans);
+        let source = teseladb_sqlexec::source::BatchSource::new(Rc::clone(schema), local);
+        let answered = self.fetch(ReleasedUnion::new(Box::new(source), keys, scan), self.pruned);
+        Box::new(StatisticsFirst {
+            check,
+            blocked,
+            answered: Some(answered),
+            fallback: Some(fallback),
+            running: None,
+        })
+    }
+
+    /// `union` with its files' reads answered from the plan's store.
+    fn fetch(&self, union: ReleasedUnion, files_pruned: u64) -> Box<dyn Operator> {
+        Box::new(ArchiveFetch {
+            union,
+            inputs: Inputs::new(0),
+            store: Arc::clone(&self.store),
+            stored: self.stored.clone(),
+            files_pruned,
+            counted: false,
+        })
+    }
+}
+
+/// [`ArchivePlan::statistics_first`]: a check of the files' footers, then the piece answered from statistics, or
+/// read when the check found a row group that may hold a local key.
+struct StatisticsFirst {
+    check: Box<dyn Operator>,
+    blocked: Rc<std::cell::Cell<bool>>,
+    answered: Option<Box<dyn Operator>>,
+    fallback: Option<Box<dyn Operator>>,
+    running: Option<Box<dyn Operator>>,
+}
+
+impl std::fmt::Debug for StatisticsFirst {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatisticsFirst")
+            .field("blocked", &self.blocked.get())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Operator for StatisticsFirst {
+    fn step(&mut self, budget: &mut Budget, input: &mut Inputs, env: &StatementEnv) -> Step {
+        if self.running.is_none() {
+            match self.check.step(budget, input, env) {
+                Step::Done => {
+                    self.running = match self.blocked.get() {
+                        true => self.fallback.take(),
+                        false => {
+                            STATISTICS_LOCAL.fetch_add(1, Ordering::Relaxed);
+                            self.answered.take()
+                        }
+                    };
+                    return Step::Yield;
+                }
+                // The check gives no row.
+                Step::Output(_) => return Step::Yield,
+                other => return other,
+            }
+        }
+        match self.running.as_mut() {
+            Some(running) => running.step(budget, input, env),
+            None => Step::Done,
+        }
+    }
+
+    fn schema(&self) -> SchemaRef {
+        self.check.schema()
+    }
+
+    fn inputs(&self) -> usize {
+        0
+    }
+
+    fn name(&self) -> &'static str {
+        "RangeScan"
+    }
+
+    fn blocks_pruned(&self) -> u64 {
+        self.running.as_ref().map_or(0, |r| r.blocks_pruned())
+    }
+
+    fn files_pruned(&self) -> u64 {
+        self.running.as_ref().map_or(0, |r| r.files_pruned())
     }
 }
 
@@ -304,6 +532,10 @@ struct ArchiveFetch {
     union: ReleasedUnion,
     inputs: Inputs,
     store: Arc<ArchiveFiles>,
+    /// The bytes of each object in the store, by name.
+    stored: Vec<(String, u64)>,
+    /// The files ruled out by their manifest's bounds before any was opened.
+    files_pruned: u64,
     /// Whether its row groups were added to [`archive_row_groups`].
     counted: bool,
 }
@@ -325,6 +557,7 @@ impl ArchiveFetch {
         GROUPS_ANSWERED.fetch_add(stats.row_groups_answered as u64, Ordering::Relaxed);
         let pruned = stats.row_groups_pruned + stats.row_groups_bloom;
         GROUPS_PRUNED.fetch_add(pruned as u64, Ordering::Relaxed);
+        FILES_PRUNED.fetch_add(self.files_pruned, Ordering::Relaxed);
     }
 }
 
@@ -333,8 +566,14 @@ impl Operator for ArchiveFetch {
         // Neither side has inputs; the files' reads are answered here, on this thread.
         loop {
             match self.union.step(budget, &mut self.inputs, env) {
-                Step::NeedIo(IoRequest::ArchiveRead { file, offset, len }) => {
-                    match self.store.range(&file, offset, len) {
+                Step::NeedIo(IoRequest::ArchiveRead { file, offset, len, metadata }) => {
+                    let stored = self.stored.iter().find(|(o, _)| **o == *file).map(|(_, n)| *n);
+                    let Some(stored) = stored else {
+                        return Step::Failed(teseladb_sqlexec::error::internal(format!(
+                            "a read of {file}, which the fragment does not take"
+                        )));
+                    };
+                    match self.store.range(&file, (offset, len, stored), metadata) {
                         Ok(bytes) => self.inputs.complete_io(IoResult::Bytes(bytes)),
                         Err(error) => return Step::Failed(from_command(error)),
                     }
@@ -365,5 +604,9 @@ impl Operator for ArchiveFetch {
 
     fn blocks_pruned(&self) -> u64 {
         self.union.blocks_pruned()
+    }
+
+    fn files_pruned(&self) -> u64 {
+        self.files_pruned
     }
 }

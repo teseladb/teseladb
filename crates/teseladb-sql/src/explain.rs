@@ -144,9 +144,14 @@ pub fn explain_text_with(
                 }
                 Some(counters) => {
                     let c = counters.of(stage.id, number);
+                    // The archived files ruled out without opening them, for a scan that has any (025 FR-067).
+                    let files = match c.files_pruned {
+                        0 => String::new(),
+                        n => format!(" pruned files={n}"),
+                    };
                     let _ = writeln!(
                         out,
-                        "  {operator}  [rows={} batches={} steps={} time={}us spilled={}B pruned blocks={}]",
+                        "  {operator}  [rows={} batches={} steps={} time={}us spilled={}B pruned blocks={}{files}]",
                         c.rows, c.batches, c.steps, c.time_micros, c.spilled_bytes, c.blocks_pruned
                     );
                 }
@@ -266,7 +271,8 @@ fn stage_document(
                     .with("steps", count(c.steps))
                     .with("timeMicros", count(c.time_micros))
                     .with("spilledBytes", count(c.spilled_bytes))
-                    .with("blocksPruned", count(c.blocks_pruned));
+                    .with("blocksPruned", count(c.blocks_pruned))
+                    .with("filesPruned", count(c.files_pruned));
             }
             Value::Document(op)
         })
