@@ -171,13 +171,10 @@ fn check_bounds<T: ArrowPrimitiveType>(
 where
     T::Native: Display,
 {
+    // Only integer indices reach here: when `len` passes their greatest value (u8::MAX < 512, say),
+    // every index is below it.
     let Some(len) = T::Native::from_usize(len) else {
-        return if T::DATA_TYPE.is_integer() {
-            // the biggest representable value for T::Native is lower than len, e.g: u8::MAX < 512, no need to check bounds
-            Ok(())
-        } else {
-            Err(ArrowError::ComputeError("Cast to usize failed".to_string()))
-        };
+        return Ok(());
     };
 
     // Null slots usually hold in-bounds values, so first check every value with a loop that
@@ -4218,5 +4215,115 @@ mod tests {
         assert_eq!(taken.num_rows(), 4);
 
         assert!(take_record_batch(&batch, &UInt32Array::from(vec![3])).is_err());
+    }
+
+    fn named(name: &'static str, column: impl Array + 'static) -> (&'static str, ArrayRef) {
+        (name, Rc::new(column))
+    }
+
+    /// Columns of 10 rows of each layout a batch take gathers, most with nulls.
+    fn ten_row_columns() -> Vec<(&'static str, ArrayRef)> {
+        let bool_nulls: BooleanArray =
+            (0..10).map(|i: i32| (i % 3 != 0).then_some(i % 2 == 0)).collect();
+        let bools = BooleanArray::from((0..10).map(|i: i32| i % 3 == 0).collect::<Vec<_>>());
+        let ints: Int32Array = (0..10).map(|i: i32| (i % 4 != 0).then_some(i)).collect();
+        let strings: StringArray =
+            (0..10).map(|i: i32| (i % 3 != 1).then(|| format!("s{i}"))).collect();
+        let views: StringViewArray = (0..10)
+            .map(|i: i32| (i % 3 != 1).then(|| format!("a string longer than twelve {i}")))
+            .collect();
+        let lists = ListArray::from_iter_primitive::<Int32Type, _, _>(
+            (0..10).map(|i: i32| (i % 3 != 2).then_some([Some(i), None])),
+        );
+        let list_views = GenericListViewArray::<i32>::from_iter_primitive::<Int32Type, _, _>(
+            (0..10).map(|i: i32| (i % 3 != 2).then_some([Some(i), Some(-i)])),
+        );
+        let fixed_lists = FixedSizeListArray::from_iter_primitive::<Int32Type, _, _>(
+            (0..10).map(|i: i32| (i % 4 != 3).then_some([Some(i), Some(i + 1)])),
+            2,
+        );
+        let fixed_binaries = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            (0..10u8).map(|i| (i % 2 == 0).then_some([i; 3])),
+            3,
+        )
+        .unwrap();
+        let dictionary: DictionaryArray<Int8Type> =
+            (0..10usize).map(|i| (i % 3 != 0).then_some(["x", "y"][i % 2])).collect();
+        vec![
+            named("bool_nulls", bool_nulls),
+            named("bool", bools),
+            named("int", ints),
+            named("string", strings),
+            named("view", views),
+            named("list", lists),
+            named("list_view", list_views),
+            named("fixed_list", fixed_lists),
+            named("fixed_binary", fixed_binaries),
+            named("dictionary", dictionary),
+        ]
+    }
+
+    #[test]
+    fn a_batch_take_gathers_every_layout_as_a_checked_take_does() {
+        let columns = ten_row_columns();
+        let batch = RecordBatch::try_from_iter_with_nullable(
+            columns.iter().map(|(name, column)| (*name, Rc::clone(column), true)),
+        )
+        .unwrap();
+        // Eleven indices fill one whole byte of bits and three more; one set has null indices.
+        let with_nulls = UInt32Array::from(vec![
+            Some(9),
+            None,
+            Some(0),
+            Some(3),
+            Some(3),
+            Some(8),
+            None,
+            Some(2),
+            Some(5),
+            Some(6),
+            Some(7),
+        ]);
+        let without_nulls = UInt32Array::from(vec![9, 1, 0, 3, 3, 8, 4, 2, 5, 6, 7]);
+        for indices in [&with_nulls, &without_nulls] {
+            let taken = take_record_batch(&batch, indices).unwrap();
+            assert_eq!(taken.num_rows(), indices.len());
+            for ((name, column), taken) in columns.iter().zip(taken.columns()) {
+                let checked = take(column.as_ref(), indices, None).unwrap();
+                assert_eq!(taken, &checked, "{name}");
+                taken.to_data().validate_full().unwrap();
+            }
+            // The definition: row i of the result is row indices[i] of the column, or null.
+            let ints = taken.column(2).as_primitive::<Int32Type>();
+            let source = columns[2].1.as_primitive::<Int32Type>();
+            for (row, index) in indices.iter().enumerate() {
+                let expected = index.and_then(|index| {
+                    let index = index as usize;
+                    source.is_valid(index).then(|| source.value(index))
+                });
+                assert_eq!(ints.is_valid(row).then(|| ints.value(row)), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn take_checks_no_bound_an_index_type_cannot_pass() {
+        // No u8 reaches the 300th row, so the bounds hold whatever the indices are.
+        let values = Int32Array::from_iter_values(0..300);
+        let indices = UInt8Array::from(vec![255, 0]);
+        let taken = take(&values, &indices, Some(TakeOptions { check_bounds: true })).unwrap();
+        assert_eq!(taken.as_primitive::<Int32Type>(), &Int32Array::from(vec![255, 0]));
+    }
+
+    #[test]
+    fn take_refuses_indices_that_are_not_integers() {
+        let values = Int32Array::from(vec![1, 2]);
+        let indices = Float32Array::from(vec![0.0]);
+        let error = take(&values, &indices, None).unwrap_err().to_string();
+        assert!(error.contains("Take only supported for integers, got Float32"), "{error}");
+
+        let batch = RecordBatch::try_from_iter([("a", Rc::new(values) as ArrayRef)]).unwrap();
+        let error = take_record_batch(&batch, &indices).unwrap_err().to_string();
+        assert!(error.contains("Take only supported for integers, got Float32"), "{error}");
     }
 }
