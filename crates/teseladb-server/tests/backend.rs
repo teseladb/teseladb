@@ -222,6 +222,39 @@ fn scans_return_rows() {
     let _ = b.now_ms();
 }
 
+/// A range that keeps refusing a key as outside it while the routing table names it unchanged (a request for a
+/// collection number the range holds no documents of) ends the request at the bound of its refusals, with the range
+/// and the collection number, long before the command's time.
+#[test]
+fn a_range_that_keeps_refusing_a_key_fails_the_request_fast_with_the_range_and_its_collection() {
+    use teseladb_server::backend::{OUT_OF_RANGE_MOST, OUT_OF_RANGE_WAIT};
+    let deadline = Duration::from_secs(30);
+    let refusing = || {
+        let most = usize::try_from(OUT_OF_RANGE_MOST).unwrap() + 10;
+        let refusals: VecDeque<_> = (0..most).map(|_| Err(RangeError::OutOfRange)).collect();
+        let h = cores(
+            Arc::new(Mutex::new(refusals)),
+            Arc::default(),
+            Arc::new(Mutex::new(vec![true, false].into())),
+        );
+        ServerBackend::new(h, 7).with_deadline(deadline)
+    };
+    // A data key of collection number 41 of tenant 7, in range 1.
+    let start = [1_u8, 0, 0, 0, 7, 0, 0, 0, 41, 0, 0, 0, 0];
+    let end = [1_u8, 0, 0, 0, 7, 0, 0, 0, 41, 0, 0, 0, 1];
+    let began = std::time::Instant::now();
+    let e = refusing().scan(&start, &end, 10, ReadConcern::Local).unwrap_err();
+    let took = began.elapsed();
+    assert!(took < OUT_OF_RANGE_WAIT + Duration::from_secs(2), "it waited {took:?}");
+    assert_eq!(e.code.code, 1, "{e:?}");
+    assert!(e.errmsg.contains("range 1 "), "{}", e.errmsg);
+    assert!(e.errmsg.contains("collection number 41"), "{}", e.errmsg);
+    // A count of the collection's documents in the range gives up as fast: the caller reads them instead.
+    let began = std::time::Instant::now();
+    assert_eq!(refusing().doc_tally((7, 41), (&start, &end)), Ok(None));
+    assert!(began.elapsed() < OUT_OF_RANGE_WAIT + Duration::from_secs(2));
+}
+
 #[test]
 fn the_catalog_is_read_and_changed_through_core_zero() {
     let entry =

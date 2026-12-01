@@ -12,6 +12,7 @@ mod intent_wait;
 mod linearizable;
 mod lookups;
 mod new_partitions;
+mod out_of_range;
 mod outside;
 mod pace;
 mod piece_queue;
@@ -94,6 +95,7 @@ use crate::data::{DataReply, DataReq};
 use crate::data_wire::{Ahead, RemoteReply, RemoteReq};
 use crate::logic::NodeMsg;
 use crate::routes::SharedRoutes;
+use out_of_range::{OutOfRangeRun, log_out_of_range};
 
 /// The reference server's identifier and message of a certificate rotation that finished (measured
 /// on 9.0.4).
@@ -107,6 +109,13 @@ pub const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
 pub const SELECTION_LIMIT: Duration = Duration::from_secs(15);
 /// Pause before trying a request again.
 const RETRY_PAUSE: Duration = Duration::from_millis(20);
+/// The most times a request goes again to one range that refuses its key as outside it (`OutOfRange`) while the
+/// routing table names that range at the same generation. A table behind a split or a move gets the new descriptors
+/// from Group 0 within a few ticks; a range that still refuses the key with the table unchanged refuses what was
+/// asked of it (a collection it holds no documents of), and waiting out the command's time would hide that.
+pub const OUT_OF_RANGE_MOST: u32 = 100;
+/// The longest a request waits for the table to change while one range at one generation refuses its key.
+pub const OUT_OF_RANGE_WAIT: Duration = Duration::from_secs(2);
 /// How often the wait for a core's compaction looks at the order's time limit (007 FR-018).
 const COMPACTION_LOOK: Duration = Duration::from_millis(50);
 /// Most documents a scan asks a core for at once.
@@ -814,14 +823,18 @@ impl ServerBackend {
         let mut group = None;
         // A read that met intents goes again at the mark it had, knowing their transactions.
         let mut pinned: Option<(Hlc, TxnView)> = None;
+        // The range and generation that refused the key as outside it, how often in a row, and since when.
+        let mut refused: Option<OutOfRangeRun> = None;
         loop {
             let mut sent = true;
             let mut answered = true;
             let mut plain_write = false;
+            let mut asked_of = None;
             let e = match self.h.routes.lookup(key) {
                 Some(entry) => {
                     let (g, core) = (entry.group, usize::from(entry.core));
                     group = Some(g);
+                    asked_of = Some((g, entry.generation));
                     let req = intent_wait::pin(build(&entry, deadline), pinned.as_ref());
                     let writes = matches!(req, RemoteReq::Write { .. } | RemoteReq::Txn { .. });
                     plain_write = matches!(req, RemoteReq::Write { .. });
@@ -909,6 +922,14 @@ impl ServerBackend {
                 }
                 _ => false,
             };
+            if let (RangeError::OutOfRange, Some(at)) = (&e, asked_of) {
+                let run = OutOfRangeRun::after(refused, at, Instant::now());
+                log_out_of_range(&run, key);
+                if run.exhausted(Instant::now()) {
+                    return Err(run.error(key));
+                }
+                refused = Some(run);
+            }
             if again {
                 count_retry(&e, paused, answered);
             }
