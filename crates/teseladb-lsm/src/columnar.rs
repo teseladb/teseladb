@@ -16,6 +16,9 @@ use crate::sst::reader::Table;
 /// gives it for its reader to pass over.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Columns {
+    /// A logical key at or below the block's first document, from its file's index alone: the
+    /// file's lowest key for its first block, the last key of the block before it for the others.
+    pub from: Vec<u8>,
     /// The logical key of the block's last document: a scan that stops after the batch goes on
     /// after it.
     pub last: Vec<u8>,
@@ -42,7 +45,12 @@ pub enum ColumnStep {
 
 /// The batch of data block `block` of `table` whose column block is `payload`.
 pub(crate) fn batch(table: &Table, block: usize, payload: Bytes, docs: usize) -> Columns {
-    Columns { last: entry::logical(table.last_key(block)).to_vec(), docs, payload }
+    Columns {
+        from: table.block_span(block).0.to_vec(),
+        last: entry::logical(table.last_key(block)).to_vec(),
+        docs,
+        payload,
+    }
 }
 
 /// The number of documents of column block `payload`, when it gives every field of `want`.

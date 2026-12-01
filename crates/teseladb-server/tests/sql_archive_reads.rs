@@ -396,7 +396,15 @@ fn sql_over_released_windows_reads_what_the_mql_reads_read() {
     assert!(text.contains("pruned files="), "{text}");
 
     // T240: once compacted into column blocks, the local part of a count is answered from them, without its copies
-    // of released documents, beside the files' row groups.
+    // of released documents, beside the files' row groups. `_id` 7, written again over a released document, lies
+    // among the files' keys: while it is local the check of the footers finds its row group and the piece is read.
+    // Deleted, its file row shows again (as the MQL reads show it) and no local key lies among the files' keys.
+    let delete = Document::new().with("q", Document::new().with("_id", 7)).with("limit", 1_i32);
+    let r = c.run(
+        "app",
+        Document::new().with("delete", "events").with("deletes", vec![Value::Document(delete)]),
+    );
+    assert!(ok(&r), "{r:?}");
     let compact = Document::new().with("compact", "events").with("force", true);
     assert!(ok(&c.run("app", compact)));
     let local_before = teseladb_server::sql_released::local_parts_from_blocks();

@@ -339,12 +339,14 @@ impl ArchivePlan {
             .with_local_spans(spans.clone())
             .check_only(Rc::clone(&blocked));
         let keys: LocalKeys = Rc::new(RefCell::new(Vec::new()));
-        let check = self.fetch(ReleasedUnion::new(nothing(), Rc::clone(&keys), check), 0);
+        // The check prunes the same row groups the piece then prunes again: only the piece's are counted.
+        let check = self.fetch(ReleasedUnion::new(nothing(), Rc::clone(&keys), check), None);
         let scan = ArchiveScan::new(self.files.clone(), Rc::clone(schema), None, None)
             .with_statistics(statistics)
             .with_local_spans(spans);
         let source = teseladb_sqlexec::source::BatchSource::new(Rc::clone(schema), local);
-        let answered = self.fetch(ReleasedUnion::new(Box::new(source), keys, scan), self.pruned);
+        let answered =
+            self.fetch(ReleasedUnion::new(Box::new(source), keys, scan), Some(self.pruned));
         Box::new(StatisticsFirst {
             check,
             blocked,
@@ -354,16 +356,21 @@ impl ArchivePlan {
         })
     }
 
-    /// `union` with its files' reads answered from the plan's store.
-    fn fetch(&self, union: ReleasedUnion, files_pruned: u64) -> Box<dyn Operator> {
-        Box::new(ArchiveFetch {
+    /// `union` with its files' reads answered from the plan's store; its row groups and `files_pruned` are added to
+    /// the process's counters ([`archive_row_groups`], [`archive_files_pruned`]), none when `files_pruned` is `None`.
+    fn fetch(&self, union: ReleasedUnion, files_pruned: Option<u64>) -> Box<dyn Operator> {
+        Box::new(self.archive_fetch(union, files_pruned))
+    }
+
+    fn archive_fetch(&self, union: ReleasedUnion, files_pruned: Option<u64>) -> ArchiveFetch {
+        ArchiveFetch {
             union,
             inputs: Inputs::new(0),
             store: Arc::clone(&self.store),
             stored: self.stored.clone(),
-            files_pruned,
-            counted: false,
-        })
+            files_pruned: files_pruned.unwrap_or(0),
+            counted: files_pruned.is_none(),
+        }
     }
 }
 
@@ -655,5 +662,42 @@ mod tests {
         let open = span(b"c", b"");
         assert!(inside(&open, b"\xff\xff"), "an empty end is no end");
         assert!(!inside(&open, b"a"));
+    }
+
+    fn plan() -> ArchivePlan {
+        let released = Released { field: "t".into(), bucketed: false, files: Vec::new() };
+        ArchivePlan {
+            side: LocalSide {
+                released,
+                spans: Vec::new(),
+                keys: Rc::new(RefCell::new(Vec::new())),
+            },
+            files: Vec::new(),
+            store: Arc::new(ArchiveFiles::new(crate::archive_job::ArchiveConfig::default())),
+            stored: Vec::new(),
+            pruned: 3,
+        }
+    }
+
+    fn union(schema: &SchemaRef) -> ReleasedUnion {
+        let local = teseladb_sqlexec::source::BatchSource::new(Rc::clone(schema), Vec::new());
+        let scan = ArchiveScan::new(Vec::new(), Rc::clone(schema), None, None);
+        ReleasedUnion::new(Box::new(local), Rc::new(RefCell::new(Vec::new())), scan)
+    }
+
+    /// The check of the footers that comes before a piece answered from statistics prunes the same row groups the
+    /// piece prunes again: only the piece adds its row groups and its files to the process's counters.
+    #[test]
+    fn the_check_of_the_footers_adds_nothing_to_the_counters_and_the_piece_adds_its_own() {
+        let plan = plan();
+        let schema: SchemaRef = Rc::new(teseladb_columns::datatypes::Schema::empty());
+
+        let check = plan.archive_fetch(union(&schema), None);
+        let piece = plan.archive_fetch(union(&schema), Some(plan.pruned));
+
+        assert!(check.counted, "the check is never counted");
+        assert_eq!(check.files_pruned, 0);
+        assert!(!piece.counted, "the piece is counted once it ends");
+        assert_eq!(piece.files_pruned, 3);
     }
 }
