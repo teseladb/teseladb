@@ -75,6 +75,10 @@ fn main() {
                 "waiting_commands_hold_up_only_their_connection_and_no_thread",
                 waiting_commands_hold_up_only_their_connection_and_no_thread,
             ),
+            (
+                "a_node_with_an_idle_connected_client_is_dropped_within_a_bound",
+                a_node_with_an_idle_connected_client_is_dropped_within_a_bound,
+            ),
         ],
         &[
             (CLIENTS, |a: &NodeArgs| common::config(a.join.clone())),
@@ -537,5 +541,47 @@ fn waiting_commands_hold_up_only_their_connection_and_no_thread() {
 }
 
 /// The tests run on Linux only (D-177): elsewhere the program does nothing.
+/// The longest a node of this process may take to stop with an idle client still connected.
+#[cfg(target_os = "linux")]
+const STOP_BOUND: Duration = Duration::from_secs(60);
+
+/// A node in this process, as the archive job's tests run theirs, dropped while a client that answered once stays
+/// connected and sends nothing: the stop closes the idle connection and never waits for the client to close it.
+#[cfg(target_os = "linux")]
+fn a_node_with_an_idle_connected_client_is_dropped_within_a_bound() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let node = Node::start(common::config(Vec::new()), DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(READY));
+    let mut c = connect_to(node.client_addrs()[0]);
+    send(&mut c, 1, 0, &hello());
+    assert!(recv(&mut c).is_some(), "the client is served before the stop");
+    let stopped = Arc::new(AtomicBool::new(false));
+    let watched = Arc::clone(&stopped);
+    // A stop that never ends fails the test with its name instead of holding the run.
+    let watchdog = std::thread::spawn(move || {
+        let end = Instant::now() + STOP_BOUND;
+        while !watched.load(Ordering::Acquire) {
+            if Instant::now() >= end {
+                println!(
+                    "test a_node_with_an_idle_connected_client_is_dropped_within_a_bound ... FAILED: \
+                     the node did not stop within {STOP_BOUND:?}"
+                );
+                std::process::exit(101);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+
+    let began = Instant::now();
+    drop(node);
+    stopped.store(true, Ordering::Release);
+
+    watchdog.join().unwrap();
+    assert!(began.elapsed() < STOP_BOUND, "stopped in {:?}", began.elapsed());
+    assert!(closed(&mut c), "the idle connection was closed by the node");
+}
+
 #[cfg(not(target_os = "linux"))]
 fn main() {}
