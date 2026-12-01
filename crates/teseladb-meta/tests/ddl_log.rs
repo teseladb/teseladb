@@ -7,7 +7,9 @@
 use teseladb_hlc::Hlc;
 use teseladb_meta::catalog::{CatalogCommand, Namespace};
 use teseladb_meta::command::{Group0Command, NodeAddrs};
-use teseladb_meta::ddl_log::{DdlChange, DdlLog, MAX_BYTES};
+use teseladb_meta::ddl_log::{
+    BelowHistory, DdlChange, DdlLog, MAX_BYTES, UNKNOWN_FLOOR, catalog_at,
+};
 use teseladb_meta::group0::{
     Group0Result, Group0Sm, SNAPSHOT_VERSION, SNAPSHOT_VERSION_WITHOUT_DDL,
 };
@@ -249,6 +251,24 @@ fn every_change_reads_back_and_the_snapshot_carries_them() {
     old.restore(&sm.encode_snapshot_as(SNAPSHOT_VERSION_WITHOUT_DDL)).unwrap();
     assert!(old.ddl.records.is_empty());
     assert_eq!(old.catalog, sm.catalog);
+    // Without the log its floor is unknown, not the beginning: no catalog at any mark, and a
+    // snapshot of the copy in that state keeps it.
+    assert!(old.ddl.floor_unknown());
+    let now = mark(sm.applied);
+    let unknown = Err(BelowHistory { floor: UNKNOWN_FLOOR });
+    assert_eq!(catalog_at(&old.catalog, &old.indexes, &old.ddl, now).map(|_| ()), unknown);
+    let mut again = Group0Sm::default();
+    again.restore(&old.snapshot()).unwrap();
+    assert!(again.ddl.floor_unknown());
+    assert!(again.security_log.floor_unknown());
+    // The first entry the copy applies sets the floor to its mark: the catalog of that mark on.
+    create(&mut old, ns("db", "late"), 9);
+    let first = mark(old.applied);
+    assert_eq!(old.ddl.floor, first);
+    assert!(catalog_at(&old.catalog, &old.indexes, &old.ddl, first).is_ok());
+    let below = Hlc { physical: first.physical - 1, logical: 0 };
+    let refused = catalog_at(&old.catalog, &old.indexes, &old.ddl, below).map(|_| ());
+    assert_eq!(refused, Err(BelowHistory { floor: first }));
 }
 
 #[test]
@@ -299,7 +319,6 @@ fn a_dropped_database_drops_its_views_without_a_drop() {
 #[test]
 fn the_catalog_at_a_mark_undoes_the_changes_above_it() {
     use teseladb_bson::Document;
-    use teseladb_meta::ddl_log::{BelowHistory, catalog_at};
     let spec = |name: &str| Document::new().with("name", name).to_bytes().unwrap();
     let mut sm = cluster();
     let kept = create(&mut sm, ns("db", "kept"), 1); // 2

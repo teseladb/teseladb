@@ -104,6 +104,36 @@ fn a_backup_at_a_mark_takes_the_users_and_roles_of_that_mark() {
     assert!(security_at(&old.security, &old.security_log, last).is_ok());
 }
 
+/// A snapshot that knew no mark (before the catalog log, version 16 and older) leaves the
+/// history's floor unknown, not at the beginning: every mark is refused until the first entry the
+/// copy applies, whose mark becomes the floor.
+#[test]
+fn a_snapshot_without_marks_refuses_every_mark_until_the_first_entry() {
+    use teseladb_meta::ddl_log::UNKNOWN_FLOOR;
+    use teseladb_meta::group0::SNAPSHOT_VERSION_WITHOUT_DDL;
+    let u = Principal::User;
+    let mut sm = cluster();
+    let first = Group0Command::Security(vec![put(u, "ann", Expect::Absent, "v1")]);
+    assert_eq!(run(&mut sm, &first), Group0Result::Ok);
+    let now = mark(sm.applied_index());
+    let mut old = Group0Sm::default();
+    old.restore(&sm.encode_snapshot_as(SNAPSHOT_VERSION_WITHOUT_DDL)).unwrap();
+    assert_eq!(old.ddl.applied_mark, None);
+    assert_eq!(*old.security_log, SecurityLog::starting_at(None));
+    assert!(old.security_log.floor_unknown());
+    let refused = security_at(&old.security, &old.security_log, now);
+    assert_eq!(refused, Err(SecurityAtError::BelowHistory { floor: UNKNOWN_FLOOR }));
+    // The first entry sets the floor; its mark on is answered, below it is refused.
+    let second = Group0Command::Security(vec![put(u, "bob", Expect::Absent, "b")]);
+    assert_eq!(run(&mut old, &second), Group0Result::Ok);
+    let floor = mark(old.applied_index());
+    assert_eq!(old.security_log.floor, floor);
+    let back = security_at(&old.security, &old.security_log, floor).unwrap();
+    assert_eq!(tags(&back, u), tags(&old.security, u));
+    let refused = security_at(&old.security, &old.security_log, now);
+    assert_eq!(refused, Err(SecurityAtError::BelowHistory { floor }));
+}
+
 #[test]
 fn a_restore_replaces_the_history_and_a_mark_before_it_is_refused() {
     let u = Principal::User;

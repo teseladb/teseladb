@@ -85,11 +85,18 @@ fn kind_code(k: Principal) -> u8 {
 impl SecurityLog {
     /// The log of a node that starts from a snapshot without it, whose last entry has mark
     /// `applied`: complete from that mark only. Without it (a snapshot of a format that did not
-    /// know its marks), Group 0 raises the floor to the mark of the first entry it applies.
+    /// know its marks) the floor is unknown ([`crate::ddl_log::UNKNOWN_FLOOR`]): every question
+    /// at a mark is refused until Group 0 sets the floor to the mark of the first entry it applies.
     #[must_use]
     pub fn starting_at(applied: Option<Hlc>) -> SecurityLog {
-        let floor = applied.unwrap_or(Hlc { physical: 0, logical: 0 });
+        let floor = applied.unwrap_or(crate::ddl_log::UNKNOWN_FLOOR);
         SecurityLog { floor, ..SecurityLog::default() }
+    }
+
+    /// Whether the floor is not known yet ([`crate::ddl_log::UNKNOWN_FLOOR`]).
+    #[must_use]
+    pub fn floor_unknown(&self) -> bool {
+        self.floor == crate::ddl_log::UNKNOWN_FLOOR
     }
 
     /// The bytes of the batches kept.
@@ -178,7 +185,7 @@ pub fn security_at(
     log: &SecurityLog,
     at: Hlc,
 ) -> Result<Security, SecurityAtError> {
-    if at < log.floor {
+    if log.floor_unknown() || at < log.floor {
         return Err(SecurityAtError::BelowHistory { floor: log.floor });
     }
     let mut s = security.clone();

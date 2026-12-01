@@ -123,6 +123,27 @@ impl Default for DdlLog {
     }
 }
 
+/// The floor of a history restored from a snapshot that knew no mark (a format before the log
+/// or before the marks of its entries): no mark reaches it, so every question of the history at
+/// a mark is refused as below the floor, and a change stream cannot resume, until the first entry
+/// the copy applies sets the floor to its mark. Written as any floor, so a snapshot of a copy in
+/// that state keeps it and a node of a version before it reads a floor no mark reaches.
+pub const UNKNOWN_FLOOR: Hlc = Hlc { physical: u64::MAX, logical: u32::MAX };
+
+impl DdlLog {
+    /// The log of a copy restored from a snapshot without it: nothing kept, floor unknown.
+    #[must_use]
+    pub fn unknown() -> DdlLog {
+        DdlLog { floor: UNKNOWN_FLOOR, ..DdlLog::default() }
+    }
+
+    /// Whether the floor is not known yet ([`UNKNOWN_FLOOR`]).
+    #[must_use]
+    pub fn floor_unknown(&self) -> bool {
+        self.floor == UNKNOWN_FLOOR
+    }
+}
+
 const CREATE: u8 = 1;
 const DROP: u8 = 2;
 const RENAME: u8 = 3;
@@ -350,14 +371,15 @@ pub struct BelowHistory {
 ///
 /// # Errors
 ///
-/// [`BelowHistory`] when the log dropped changes above `at`.
+/// [`BelowHistory`] when the log dropped changes above `at`, or its floor is not known yet
+/// ([`UNKNOWN_FLOOR`]).
 pub fn catalog_at(
     catalog: &Catalog,
     indexes: &Indexes,
     log: &DdlLog,
     at: Hlc,
 ) -> Result<(Catalog, Indexes), BelowHistory> {
-    if at < log.floor {
+    if log.floor_unknown() || at < log.floor {
         return Err(BelowHistory { floor: log.floor });
     }
     let mut c = catalog.clone();
