@@ -764,4 +764,98 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn try_casts_are_equal_with_the_same_source_type_and_explicit_metadata() -> Result<()> {
+        use std::hash::BuildHasher;
+        let hasher = teseladb_hash::Keyed::new(0);
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let with_meta = |value: &str| {
+            Rc::new(
+                Field::new("x", DataType::Int64, true)
+                    .with_metadata([("k".to_string(), value.to_string())]),
+            )
+        };
+
+        let plain = TryCastExpr::new(col("a", &schema)?, DataType::Int64);
+        assert!(plain == TryCastExpr::new(col("a", &schema)?, DataType::Int64));
+        assert_eq!(
+            hasher.hash_one(&plain),
+            hasher.hash_one(TryCastExpr::new(col("a", &schema)?, DataType::Int64))
+        );
+        assert!(plain != TryCastExpr::new(col("b", &schema)?, DataType::Int64));
+        assert!(plain != TryCastExpr::new(col("a", &schema)?, DataType::Utf8));
+
+        let one = TryCastExpr::new_with_target_field(col("a", &schema)?, with_meta("1"));
+        let again = TryCastExpr::new_with_target_field(col("a", &schema)?, with_meta("1"));
+        assert!(one == again);
+        assert_eq!(hasher.hash_one(&one), hasher.hash_one(&again));
+        assert!(one != TryCastExpr::new_with_target_field(col("a", &schema)?, with_meta("2")));
+        assert!(one != plain);
+        Ok(())
+    }
+
+    #[test]
+    fn new_children_keep_the_target_field() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let target = Rc::new(Field::new("x", DataType::Int64, true));
+        let cast =
+            Rc::new(TryCastExpr::new_with_target_field(col("a", &schema)?, Rc::clone(&target)));
+        let renewed = cast.with_new_children(vec![col("b", &schema)?])?;
+        let renewed = renewed.downcast_ref::<TryCastExpr>().expect("still a TRY_CAST");
+        assert_eq!(renewed.to_string(), "TRY_CAST(b@1 AS Int64)");
+        assert!(renewed.target_metadata().is_some());
+        assert_eq!(renewed.target_field(), &target);
+        Ok(())
+    }
+
+    #[test]
+    fn a_target_field_with_a_name_or_not_null_is_kept_even_for_the_same_type() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+        for target in
+            [Field::new("named", DataType::Int32, true), Field::new("", DataType::Int32, false)]
+        {
+            let cast = try_cast_with_target_field(col("a", &schema)?, &schema, &Rc::new(target))?;
+            assert!(cast.downcast_ref::<TryCastExpr>().is_some(), "{cast}");
+        }
+        let same = try_cast_with_target_field(
+            col("a", &schema)?,
+            &schema,
+            &DataType::Int32.into_nullable_field_ref(),
+        )?;
+        assert!(same.downcast_ref::<TryCastExpr>().is_none(), "{same}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_same_type_cast_of_an_extension_column_strips_the_extension() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, true)
+                .with_metadata([(EXTENSION_TYPE_NAME_KEY.to_string(), "ext".to_string())]),
+        ]);
+        let cast = try_cast_with_target_field(
+            col("a", &schema)?,
+            &schema,
+            &DataType::Int32.into_nullable_field_ref(),
+        )?;
+        assert!(cast.downcast_ref::<TryCastExpr>().is_some(), "{cast}");
+        assert!(cast.return_field(&schema)?.metadata().get(EXTENSION_TYPE_NAME_KEY).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_cast_between_types_that_cannot_convert_is_not_implemented() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("a", DataType::Boolean, true)]);
+        let target = DataType::Interval(teseladb_columns::datatypes::IntervalUnit::MonthDayNano)
+            .into_nullable_field_ref();
+        let err = try_cast_with_target_field(col("a", &schema)?, &schema, &target).unwrap_err();
+        assert!(err.to_string().contains("Unsupported TRY_CAST from Boolean to Interval"), "{err}");
+        Ok(())
+    }
 }

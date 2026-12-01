@@ -248,4 +248,58 @@ mod test {
 
         Ok(())
     }
+
+    fn two_texts_and_a_number() -> Schema {
+        Schema::new(vec![
+            Field::new("a", DataType::Utf8, false),
+            Field::new("b", DataType::Utf8, false),
+            Field::new("n", DataType::Int32, false),
+            Field::new(
+                "d",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                false,
+            ),
+        ])
+    }
+
+    #[test]
+    fn like_needs_the_same_type_or_a_dictionary_of_text() -> Result<()> {
+        let schema = two_texts_and_a_number();
+        let err = like(false, false, col("n", &schema)?, col("b", &schema)?, &schema).unwrap_err();
+        assert!(
+            err.to_string().contains("The type of Int32 AND Utf8 of like physical should be same"),
+            "{err}"
+        );
+        assert!(like(false, false, col("d", &schema)?, col("b", &schema)?, &schema).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn like_expressions_are_equal_in_every_part_and_keep_their_flags_with_new_children()
+    -> Result<()> {
+        use std::hash::BuildHasher;
+        let hasher = teseladb_hash::Keyed::new(0);
+        let schema = two_texts_and_a_number();
+        let (a, b) = (col("a", &schema)?, col("b", &schema)?);
+        let make = |negated,
+                    case_insensitive,
+                    expr: &Rc<dyn PhysicalExpr>,
+                    pattern: &Rc<dyn PhysicalExpr>| {
+            LikeExpr::new(negated, case_insensitive, Rc::clone(expr), Rc::clone(pattern))
+        };
+
+        let base = make(false, false, &a, &b);
+        assert!(base == make(false, false, &a, &b));
+        assert_eq!(hasher.hash_one(&base), hasher.hash_one(make(false, false, &a, &b)));
+        assert!(base != make(true, false, &a, &b));
+        assert!(base != make(false, true, &a, &b));
+        assert!(base != make(false, false, &b, &b));
+        assert!(base != make(false, false, &a, &a));
+
+        let flagged = Rc::new(make(true, true, &a, &b));
+        assert_eq!(flagged.children().len(), 2);
+        let swapped = flagged.with_new_children(vec![Rc::clone(&b), Rc::clone(&a)])?;
+        assert_eq!(swapped.to_string(), "b@1 NOT ILIKE a@0");
+        Ok(())
+    }
 }

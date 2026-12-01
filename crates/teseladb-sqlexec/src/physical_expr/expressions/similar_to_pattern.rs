@@ -217,6 +217,62 @@ mod tests {
     fn test_display_and_sql() -> Result<()> {
         let expr = SqlSimilarToPattern::new(lit("a%"));
         assert_eq!("sql_similar_to_regex(a%)", format!("{expr}"));
+        assert_eq!("sql_similar_to_regex(a%)", fmt_sql(&expr).to_string());
+        Ok(())
+    }
+
+    #[test]
+    fn large_and_view_pattern_columns_keep_their_type() -> Result<()> {
+        let large: ArrayRef = Rc::new(LargeStringArray::from(vec![Some("a_"), None]));
+        let view: ArrayRef = Rc::new(StringViewArray::from(vec![Some("a_"), None]));
+        for (values, expected) in [
+            (
+                large,
+                Rc::new(LargeStringArray::from(vec![Some(r"^(?:a(?s:.))$"), None])) as ArrayRef,
+            ),
+            (view, Rc::new(StringViewArray::from(vec![Some(r"^(?:a(?s:.))$"), None])) as ArrayRef),
+        ] {
+            let schema = Schema::new(vec![Field::new("p", values.data_type().clone(), true)]);
+            let expr = SqlSimilarToPattern::new(col("p", &schema)?);
+            let batch = RecordBatch::try_new(Rc::new(schema), vec![values])?;
+            let ColumnarValue::Array(translated) = expr.evaluate(&batch)? else {
+                panic!("a column of patterns gives a column");
+            };
+            assert_eq!(translated.as_ref(), expected.as_ref());
+        }
+
+        let numbers = Schema::new(vec![Field::new("n", DataType::Int32, true)]);
+        let expr = SqlSimilarToPattern::new(col("n", &numbers)?);
+        let batch = RecordBatch::try_new(
+            Rc::new(numbers),
+            vec![Rc::new(teseladb_columns::array::Int32Array::from(vec![1])) as ArrayRef],
+        )?;
+        let err = expr.evaluate(&batch).unwrap_err();
+        assert!(err.to_string().contains("SIMILAR TO pattern must be a string type, got Int32"));
+        Ok(())
+    }
+
+    #[test]
+    fn brackets_keep_their_metacharacters_and_backslashes_are_escaped() {
+        assert_eq!(sql_similar_to_regex("[.^$]%"), r"^(?:[.^$](?s:.*))$");
+        assert_eq!(sql_similar_to_regex(r"a\b^$"), r"^(?:a\\b\^\$)$");
+    }
+
+    #[test]
+    fn patterns_follow_their_expression() -> Result<()> {
+        use std::hash::BuildHasher;
+        let hasher = teseladb_hash::Keyed::new(0);
+        let schema = Schema::new(vec![Field::new("a", DataType::Utf8, true)]);
+        let pattern = SqlSimilarToPattern::new(lit("a%"));
+        assert!(pattern == SqlSimilarToPattern::new(lit("a%")));
+        assert!(pattern != SqlSimilarToPattern::new(lit("b%")));
+        assert_eq!(hasher.hash_one(&pattern), hasher.hash_one(SqlSimilarToPattern::new(lit("a%"))));
+        assert!(pattern.expr().eq(&lit("a%")));
+        assert_eq!(pattern.return_field(&schema)?.data_type(), &DataType::Utf8);
+        assert_eq!(pattern.children().len(), 1);
+
+        let renewed = Rc::new(pattern).with_new_children(vec![lit("b%")])?;
+        assert_eq!(renewed.to_string(), "sql_similar_to_regex(b%)");
         Ok(())
     }
 }
