@@ -384,6 +384,37 @@ fn row_groups_whose_bounds_hold_local_keys_they_do_not_hold_are_answered_through
     assert_eq!(answer.0, 130);
 }
 
+/// The pieces of one fragment cut its range by the range's blocks, which a file's row groups do not follow: a row
+/// group inside the fragment's span is answered whole by the piece that holds its least key and left out by the
+/// others. Before, each piece took only the groups inside its own keys, and a group across two pieces was read by
+/// both, its part each (a node answered none: `Group` refusals).
+#[test]
+fn a_row_group_across_two_pieces_of_a_fragment_is_answered_once_by_the_piece_of_its_least_key() {
+    let (_, bytes, rows) = archived();
+    let store = store_of(bytes.clone());
+    let whole = (b"k".to_vec(), b"l".to_vec());
+    // The cut lies inside row group 2 (keys 40..=59).
+    let pieces = [(b"k".to_vec(), key(45)), (key(45), b"l".to_vec())];
+    let mut answered = 0;
+    let mut counted = 0_u64;
+    for (start, end) in pieces {
+        let read = FileRead {
+            rows: Some(rows),
+            ..read_of("f", bytes.len(), (start.as_slice(), end.as_slice()))
+        };
+        let scan = ArchiveScan::new(vec![read], table(), Some(&[]), None)
+            .with_statistics(ArchiveStatistics::default())
+            .with_fragment_span(whole.clone());
+        let out = run(scan, &store);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        answered += out.stats.row_groups_answered;
+        counted += out.batches.iter().map(|b| b.num_rows() as u64).sum::<u64>();
+    }
+
+    assert_eq!(answered, 6, "every row group answered once");
+    assert_eq!(counted, rows, "every row counted once");
+}
+
 #[test]
 fn row_groups_a_read_takes_only_in_part_are_read() {
     let (_, bytes, rows) = archived();

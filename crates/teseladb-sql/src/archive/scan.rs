@@ -131,6 +131,8 @@ struct KeyCheck {
     local: Vec<Vec<u8>>,
     answer: GroupAnswer,
     batch: RecordBatch,
+    /// Whether this piece answers it ([`ArchiveScan::with_fragment_span`]).
+    owned: bool,
 }
 
 /// A value a row group must be able to hold, by the Bloom filter of a column.
@@ -195,6 +197,8 @@ pub struct ArchiveScan {
     /// ([`ArchiveScan::with_local_probe`]): their rows in the files are left out, since the read takes those keys
     /// from the local part.
     local: Option<Box<dyn LocalProbe>>,
+    /// The span of the fragment this scan reads a piece of ([`ArchiveScan::with_fragment_span`]).
+    fragment: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 impl ArchiveScan {
@@ -315,7 +319,56 @@ impl ArchiveScan {
         if rows.is_none() || rows != file.rows {
             return None;
         }
-        group_answer(metadata, schema, group, file, &statistics.columns, &statistics.rewritten)
+        // A piece of a fragment takes a row group whole when the fragment's span holds all its keys: the pieces cut
+        // the fragment's range by its blocks, and a file's row group spans the keys of several of them.
+        match &self.fragment {
+            Some(span) => {
+                // The file's rows all lie in its released span: inside the fragment's span is inside the read.
+                let whole = FileRead { keys: span.clone(), ..file.clone() };
+                group_answer(
+                    metadata,
+                    schema,
+                    group,
+                    &whole,
+                    &statistics.columns,
+                    &statistics.rewritten,
+                )
+            }
+            None => group_answer(
+                metadata,
+                schema,
+                group,
+                file,
+                &statistics.columns,
+                &statistics.rewritten,
+            ),
+        }
+    }
+
+    /// The scan of one piece of a fragment whose span is `span` (its range): a row group whose keys all lie in the
+    /// fragment's span is answered from its statistics by the piece that holds its least key, and left out by the
+    /// other pieces, which would otherwise each read the part of it inside their keys and none could take it whole.
+    /// Every piece decides alike, so a row group that cannot be answered is read, each piece its part.
+    #[must_use]
+    pub fn with_fragment_span(mut self, span: (Vec<u8>, Vec<u8>)) -> Self {
+        self.fragment = Some(span);
+        self
+    }
+
+    /// Whether this piece answers a row group whose keys lie between `keys`: it holds the group's least key, or the
+    /// scan is not one of a fragment's pieces.
+    fn owns(&self, keys: &Bounds) -> bool {
+        if self.fragment.is_none() {
+            return true;
+        }
+        let Some(file) = self.current.as_ref() else { return true };
+        match keys.min.get(KEY_COLUMN) {
+            Some(Value::Binary { bytes: least, .. }) => {
+                file.keys.0.as_slice() <= least.as_slice()
+                    && (file.keys.1.is_empty() || least.as_slice() < file.keys.1.as_slice())
+            }
+            _ => true,
+        }
     }
 
     /// Counts why a row group of a scan with statistics and no filter was read instead of answered.
@@ -361,6 +414,7 @@ impl ArchiveScan {
             statistics: None,
             answers: VecDeque::new(),
             local: None,
+            fragment: None,
         }
     }
 
@@ -453,9 +507,12 @@ impl ArchiveScan {
             if !(keys_meet && filter_meets) {
                 self.stats.row_groups_pruned += 1;
             } else if let Some((answer, batch)) = answer {
+                let owned = self.owns(&keys);
                 if !self.local_in_group(&keys)? {
-                    self.answer_group(answer, batch);
-                } else if let Some(check) = self.key_check(&metadata, &keys, (answer, batch))? {
+                    self.answer_group(answer, batch, owned);
+                } else if let Some(check) =
+                    self.key_check(&metadata, &keys, (answer, batch), owned)?
+                {
                     // Local keys lie between its least and greatest key: in a regular collection they always do
                     // (a key starts with the bucket of its `_id`). Its `_key` Bloom filter says whether it may
                     // hold one of them.
@@ -477,8 +534,13 @@ impl ArchiveScan {
         Ok(Phase::Bloom { metadata, groups, checks: checks.into() })
     }
 
-    /// The row group of `answer` answered from its statistics, standing as `batch`.
-    fn answer_group(&mut self, answer: GroupAnswer, batch: RecordBatch) {
+    /// The row group of `answer` answered from its statistics, standing as `batch` in the piece that `owned` it; the
+    /// other pieces of the fragment leave it out, since that piece answered all its rows.
+    fn answer_group(&mut self, answer: GroupAnswer, batch: RecordBatch, owned: bool) {
+        if !owned {
+            self.stats.row_groups_pruned += 1;
+            return;
+        }
         self.stats.row_groups_answered += 1;
         self.answers.push_back(batch);
         if let Some(statistics) = &self.statistics {
@@ -494,6 +556,7 @@ impl ArchiveScan {
         metadata: &ParquetMetaData,
         keys: &Bounds,
         (answer, batch): (GroupAnswer, RecordBatch),
+        owned: bool,
     ) -> Result<Option<KeyCheck>, teseladb_sqlplan::common::SqlError> {
         let (Some(Value::Binary { bytes: lo, .. }), Some(Value::Binary { bytes: hi, .. })) =
             (keys.min.get(KEY_COLUMN), keys.max.get(KEY_COLUMN))
@@ -505,7 +568,7 @@ impl ArchiveScan {
         };
         let Some(probe) = self.local.as_mut() else { return Ok(None) };
         let Some(local) = probe.keys_between(lo, hi, MOST_LOCAL_KEYS)? else { return Ok(None) };
-        Ok(Some(KeyCheck { range, local, answer, batch }))
+        Ok(Some(KeyCheck { range, local, answer, batch, owned }))
     }
 
     /// The decoder of the rows of the row groups left after the Bloom filters.
@@ -753,7 +816,7 @@ impl ArchiveScan {
                             self.stats.refused_local += 1;
                             groups.push(check.answer.group);
                         } else {
-                            self.answer_group(check.answer, check.batch);
+                            self.answer_group(check.answer, check.batch, check.owned);
                         }
                     }
                     match checks.front() {
