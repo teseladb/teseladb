@@ -32,16 +32,34 @@ pub struct RouteEntry {
     pub moved_ms: u64,
 }
 
+/// The voters of a range with `replicas` (its descriptor's, with their roles) in a cluster whose non-voting nodes are
+/// `non_voting` (025 FR-080): the replicas the descriptor holds as voters, without those on a non-voting node. Once a
+/// change of the range's replicas settles, Group 0's descriptor holds every replica as a voter, though a non-voting
+/// node's replica stays a learner in the range's configuration: it never leads, votes or takes a request a voter
+/// takes. Every list of a range's voters the router, the leaders and the retries use comes from here.
+pub fn route_voters(replicas: &[(NodeId, ReplicaRole)], non_voting: &[NodeId]) -> Vec<NodeId> {
+    replicas
+        .iter()
+        .filter(|(node, role)| *role == ReplicaRole::Voter && !non_voting.contains(node))
+        .map(|(node, _)| *node)
+        .collect()
+}
+
 impl RouteEntry {
-    /// The entry of a descriptor of Group 0.
+    /// The entry of a descriptor of Group 0 in a cluster without non-voting nodes.
     pub fn from_desc(d: &RangeDesc) -> RouteEntry {
-        let voters = d.replicas.iter().filter(|(_, r)| *r == ReplicaRole::Voter).map(|(n, _)| *n);
+        RouteEntry::from_desc_among(d, &[])
+    }
+
+    /// The entry of a descriptor of Group 0 in a cluster whose non-voting nodes are `non_voting`: its voters are
+    /// [`route_voters`]'.
+    pub fn from_desc_among(d: &RangeDesc, non_voting: &[NodeId]) -> RouteEntry {
         RouteEntry {
             group: d.group,
             start: d.start.clone(),
             end: d.end.clone(),
             core: d.core,
-            voters: voters.collect(),
+            voters: route_voters(&d.replicas, non_voting),
             generation: d.generation,
             replica_epoch: d.replica_epoch,
             leader_hint: d.leader_hint,
@@ -64,12 +82,25 @@ impl RouteEntry {
 pub struct RouteTable {
     by_start: BTreeMap<Vec<u8>, RouteEntry>,
     hints: BTreeMap<GroupId, RouteEntry>,
+    /// The cluster's non-voting nodes, whose replicas no entry lists among its voters (025 FR-080).
+    non_voting: Vec<NodeId>,
 }
 
 impl RouteTable {
     /// Rebuilds the table from a copy of Group 0, then applies the hints it does not have yet.
     pub fn refresh(&mut self, sm: &Group0Sm) {
+        self.set_non_voting(sm.permanent_learners());
         self.refresh_ranges(sm.ranges.values());
+    }
+
+    /// The cluster's non-voting nodes are `nodes`: no entry, now or rebuilt later, lists their replicas among its
+    /// voters ([`route_voters`]).
+    pub fn set_non_voting(&mut self, nodes: Vec<NodeId>) {
+        self.non_voting = nodes;
+        let non_voting = &self.non_voting;
+        for e in self.by_start.values_mut().chain(self.hints.values_mut()) {
+            e.voters.retain(|n| !non_voting.contains(n));
+        }
     }
 
     /// Rebuilds the table from Group 0's descriptors (a core without Group 0 receives them from
@@ -77,8 +108,11 @@ impl RouteTable {
     pub fn refresh_ranges<'a>(&mut self, ranges: impl IntoIterator<Item = &'a RangeDesc>) {
         let ranges: BTreeMap<GroupId, &RangeDesc> =
             ranges.into_iter().map(|d| (d.group, d)).collect();
-        self.by_start =
-            ranges.values().map(|d| (d.start.clone(), RouteEntry::from_desc(d))).collect();
+        let non_voting = &self.non_voting;
+        self.by_start = ranges
+            .values()
+            .map(|d| (d.start.clone(), RouteEntry::from_desc_among(d, non_voting)))
+            .collect();
         self.hints.retain(|g, h| ranges.get(g).is_none_or(|d| d.generation < h.generation));
         let hints: Vec<RouteEntry> = self.hints.values().cloned().collect();
         for h in hints {
@@ -88,7 +122,9 @@ impl RouteTable {
 
     /// Learns a range's current descriptor from its answer; an older generation than the one
     /// known is ignored.
-    pub fn learn(&mut self, e: RouteEntry) {
+    pub fn learn(&mut self, mut e: RouteEntry) {
+        // A range's answer names its voters as its descriptor does: a non-voting node's replica is none.
+        e.voters.retain(|n| !self.non_voting.contains(n));
         let known = self.by_start.values().find(|x| x.group == e.group);
         if known.is_some_and(|x| x.generation >= e.generation) {
             return;

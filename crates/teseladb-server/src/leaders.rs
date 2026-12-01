@@ -84,7 +84,9 @@ impl Leaders {
             .descs
             .iter()
             .map(|d| {
-                let hint = Hint { node: d.leader_hint, term: d.leader_term, voters: d.voters() };
+                // A non-voting node's replica is no voter to hand the leadership to (025 FR-080).
+                let voters = teseladb_router::table::route_voters(&d.replicas, &ranges.non_voting);
+                let hint = Hint { node: d.leader_hint, term: d.leader_term, voters };
                 (d.group, hint)
             })
             .collect();
@@ -165,5 +167,38 @@ mod tests {
         assert_eq!(decide(&req, (ME, 4), Some(asked_at), sent, late), Action::Nothing);
         // A request for itself: it publishes itself with its term.
         assert_eq!(decide(&hint(Some(ME), 0), (ME, 4), None, None, late), Action::Publish);
+    }
+
+    /// FR-080: a settled descriptor names a non-voting node's replica a voter; no leadership goes to it.
+    #[test]
+    fn a_request_for_a_non_voting_node_hands_nothing_over() {
+        use teseladb_meta::group0::{RangeDesc, ReplicaRole};
+        let non_voting = NodeId(4);
+        let desc = RangeDesc {
+            group: GroupId(1),
+            start: vec![1],
+            end: vec![2],
+            core: 0,
+            replicas: vec![
+                (ME, ReplicaRole::Voter),
+                (OTHER, ReplicaRole::Voter),
+                (non_voting, ReplicaRole::Voter),
+            ],
+            replica_epoch: 2,
+            generation: 1,
+            leader_hint: Some(non_voting),
+            leader_term: 0,
+            pending_split: None,
+            settling: false,
+            moved_ms: 0,
+        };
+        let ranges =
+            Ranges { descs: vec![desc], non_voting: vec![non_voting], ..Ranges::default() };
+        let mut leaders = Leaders::default();
+        leaders.set(&ranges);
+        let hint = leaders.hints.get(&GroupId(1)).cloned().expect("the range's hint");
+        assert_eq!(hint.voters, vec![ME, OTHER]);
+        let now = Nanos::from_secs(10);
+        assert_eq!(decide(&hint, (ME, 4), None, None, now), Action::Publish);
     }
 }

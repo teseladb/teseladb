@@ -84,6 +84,12 @@ impl Router {
         self.table.refresh(sm);
     }
 
+    /// The cluster's non-voting nodes are `nodes` ([`RouteTable::set_non_voting`]): no request goes to one as to a
+    /// range's voter.
+    pub fn set_non_voting(&mut self, nodes: Vec<NodeId>) {
+        self.table.set_non_voting(nodes);
+    }
+
     /// Rebuilds the table from Group 0's descriptors.
     pub fn refresh_ranges<'a>(&mut self, ranges: impl IntoIterator<Item = &'a RangeDesc>) {
         self.table.refresh_ranges(ranges);

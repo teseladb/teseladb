@@ -917,6 +917,7 @@ impl DataCore {
         // the exact counts at the end of a snapshot follow format 7 (007 FR-039).
         self.lsm.borrow_mut().set_newer_range_state(!ranges.older_range_state);
         self.lsm.borrow_mut().set_snapshot_counts(ranges.snapshot_counts);
+        self.router.set_non_voting(ranges.non_voting.clone());
         self.router.refresh_ranges(ranges.descs.iter());
         self.leaders.set(ranges);
         self.replicas.set(ranges);
