@@ -346,6 +346,57 @@ fn literal(c: char) -> Hir {
 mod tests {
     use super::*;
 
+    #[test]
+    fn patterns_of_every_shape_are_read_or_refused_with_their_reason() {
+        for pattern in [
+            "a*?",
+            "a{2}?",
+            "a{2,}",
+            "a{2,3}",
+            "(?P<name>a)",
+            "(?<n>a)",
+            "(?i)a",
+            "(?:a|b)",
+            "[]a]",
+            "[^]a]",
+            "[\\]]",
+            "[[:alpha:]]",
+            r"\p{L}",
+            r"\x41",
+            r"\d+",
+            r"\.",
+            r"\n",
+        ] {
+            assert!(parse(pattern).is_ok(), "{pattern} is a pattern");
+        }
+        for (pattern, reason) in [
+            ("a{,3}", "valid decimal"),
+            ("a{2,x}", "valid decimal"),
+            ("a{2", "valid decimal"),
+            ("(?", "unclosed group"),
+            ("(?i", "unclosed group"),
+            ("(a", "unclosed group"),
+            ("a)", "unopened group"),
+            ("[a", "unclosed character class"),
+            ("[\\", "incomplete escape"),
+            ("\\", "incomplete escape sequence"),
+            (r"\q", "unrecognized escape sequence"),
+            ("*a", "repetition operator missing expression"),
+        ] {
+            let error = parse(pattern).expect_err(pattern);
+            assert!(error.contains(reason), "{pattern}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_counted_repetition_multiplies_the_estimated_size_only_when_it_is_a_count() {
+        assert_eq!(estimated_size("ab", 2), 4);
+        assert_eq!(estimated_size("a{3}", 2), 24);
+        assert_eq!(estimated_size("a{2,5}", 1), 30);
+        assert_eq!(estimated_size("a{x}", 2), 8);
+        assert_eq!(estimated_size("a{3", 2), 6);
+    }
+
     fn lit(s: &str) -> Hir {
         Hir::new(HirKind::Literal(Literal(s.as_bytes().into())))
     }
