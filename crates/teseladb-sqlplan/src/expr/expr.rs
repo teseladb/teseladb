@@ -3069,7 +3069,7 @@ impl Display for SqlDisplay<'_> {
                 )
             }
             Expr::GroupingSet(GroupingSet::Cube(exprs)) => {
-                write!(f, "ROLLUP ({})", ExprListDisplay::comma_separated(exprs.as_slice()))
+                write!(f, "CUBE ({})", ExprListDisplay::comma_separated(exprs.as_slice()))
             }
             Expr::GroupingSet(GroupingSet::GroupingSets(lists_of_exprs)) => {
                 write!(f, "GROUPING SETS (")?;
@@ -4413,6 +4413,27 @@ mod normalize_eq_tests {
                 window(&|w| w.params.distinct = true),
             ],
         );
+    }
+
+    #[test]
+    fn the_human_display_writes_negations_escapes_operands_and_kinds() {
+        let shown = |expr: &Expr| expr.human_display().to_string();
+        let between = Between::new(Box::new(col("a")), true, Box::new(lit(1)), Box::new(lit(2)));
+        assert_eq!(shown(&Expr::Between(between)), "a NOT BETWEEN 1 AND 2");
+        let case = Case::new(
+            Some(Box::new(col("a"))),
+            vec![(Box::new(lit(1)), Box::new(lit(0)))],
+            Some(Box::new(lit(9))),
+        );
+        assert_eq!(shown(&Expr::Case(case)), "CASE a WHEN 1 THEN 0 ELSE 9 END");
+        let in_list = InList::new(Box::new(col("a")), vec![lit(1), lit(2)], true);
+        assert!(shown(&Expr::InList(in_list)).starts_with("a NOT IN "));
+        let like = Like::new(true, Box::new(col("a")), Box::new(col("p")), Some('!'), true);
+        assert_eq!(shown(&Expr::Like(like.clone())), "a NOT ILIKE p CHAR '!'");
+        assert_eq!(shown(&Expr::SimilarTo(like)), "a NOT SIMILAR TO p CHAR '!'");
+        assert_eq!(shown(&Expr::Unnest(Unnest::new_outer(col("a")))), "UNNEST_OUTER(a)");
+        assert!(shown(&cube(vec![col("a")])).starts_with("CUBE ("));
+        assert!(shown(&rollup(vec![col("a")])).starts_with("ROLLUP ("));
     }
 
     #[test]
