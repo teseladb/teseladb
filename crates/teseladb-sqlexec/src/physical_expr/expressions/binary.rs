@@ -6576,7 +6576,10 @@ mod tests {
         )?;
         let xor = BinaryExpr::new(col("a", &schema)?, Operator::BitwiseXor, lit(6i32));
         let found = xor.evaluate(&batch)?.into_array(3)?;
-        assert_eq!(found.as_primitive::<Int32Type>(), &Int32Array::from(vec![12 ^ 6, 5 ^ 6, -8 ^ 6]));
+        assert_eq!(
+            found.as_primitive::<Int32Type>(),
+            &Int32Array::from(vec![12 ^ 6, 5 ^ 6, -8 ^ 6])
+        );
         let shifted = BinaryExpr::new(col("a", &schema)?, Operator::BitwiseShiftRight, lit(2i32));
         let found = shifted.evaluate(&batch)?.into_array(3)?;
         assert_eq!(found.as_primitive::<Int32Type>(), &Int32Array::from(vec![3, 1, -2]));
