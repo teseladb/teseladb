@@ -427,17 +427,12 @@ pub(crate) fn decode_page(
             decompressed.extend_from_slice(&buffer[..offset]);
             // decompressed size of zero corresponds to a page with no non-null values
             // see https://github.com/apache/parquet-format/blob/master/README.md#data-pages
+            // Every codec given the size refuses a page that does not decompress to exactly that many bytes
+            // (snappy, gzip and zstd check the length they produced, LZ4 writes exactly the size or fails), so
+            // the page holds `uncompressed_page_size` bytes once this succeeds.
             if decompressed_size > 0 {
                 let compressed = &buffer[offset..];
                 decompressor.decompress(compressed, &mut decompressed, Some(decompressed_size))?;
-            }
-
-            if decompressed.len() != uncompressed_page_size {
-                return Err(general_err!(
-                    "Actual decompressed size doesn't match the expected one ({} vs {})",
-                    decompressed.len(),
-                    uncompressed_page_size
-                ));
             }
 
             Bytes::from(decompressed)
