@@ -234,12 +234,18 @@ impl Accumulator for TrivialNthValueAccumulator {
         if !states.is_empty() {
             // First entry in the state is the aggregation result.
             let n_required = self.n.unsigned_abs() as usize;
+            let from_start = self.n > 0;
             let array_agg_res = ScalarValue::convert_array_to_scalar_vec(&states[0])?;
             for v in array_agg_res.into_iter().flatten() {
                 self.values.extend(v.into_iter().map(ScalarValue::compacted));
-                if self.values.len() > n_required {
-                    // There is enough data collected, can stop merging:
+                if from_start && self.values.len() >= n_required {
+                    // The first `n` values are in: later states cannot change the answer.
                     break;
+                }
+                if !from_start && self.values.len() > n_required {
+                    // Counting from the end, only the last `n` values can be the answer.
+                    let surplus = self.values.len() - n_required;
+                    self.values.drain(0..surplus);
                 }
             }
         }
