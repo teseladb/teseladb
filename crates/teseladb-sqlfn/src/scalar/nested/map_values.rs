@@ -49,12 +49,6 @@ SELECT map_values(map([100, 5], [42, 43]));
     }
 }
 
-impl Default for MapValuesFunc {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl MapValuesFunc {
     pub fn new() -> Self {
         Self {

@@ -202,6 +202,37 @@ fn the_timestamp_functions_take_the_zone_of_the_default_options() {
 }
 
 #[test]
+fn functions_typed_by_their_fields_refuse_to_be_typed_by_types_alone() {
+    use scalar::nested::{concat, map_values, remove, replace};
+    for function in [
+        concat::array_append_udf(),
+        concat::array_prepend_udf(),
+        replace::array_replace_udf(),
+        replace::array_replace_n_udf(),
+        replace::array_replace_all_udf(),
+        remove::array_remove_udf(),
+        remove::array_remove_n_udf(),
+        remove::array_remove_all_udf(),
+        map_values::map_values_udf(),
+    ] {
+        let error = function.return_type(&[]).expect_err(function.name());
+        assert!(
+            error.to_string().contains("return_field_from_args should be used instead"),
+            "{}: {error}",
+            function.name()
+        );
+    }
+    // NVL2 gives the type of its second argument.
+    let nvl2 = scalar::core::nvl2();
+    let types = [
+        teseladb_columns::datatypes::DataType::Boolean,
+        teseladb_columns::datatypes::DataType::Int64,
+        teseladb_columns::datatypes::DataType::Int64,
+    ];
+    assert_eq!(nvl2.return_type(&types).ok(), Some(teseladb_columns::datatypes::DataType::Int64));
+}
+
+#[test]
 fn a_default_digest_is_empty_and_keeps_one_hundred_centroids() {
     let digest = TDigest::default();
     assert_eq!(digest.max_size(), DEFAULT_MAX_SIZE);

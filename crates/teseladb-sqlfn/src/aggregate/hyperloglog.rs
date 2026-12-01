@@ -32,15 +32,6 @@ where
 
 pub(crate) use teseladb_sqlplan::common::hash_utils::HLL_RANDOM_STATE as HLL_HASH_STATE;
 
-impl<T> Default for HyperLogLog<T>
-where
-    T: Hash + ?Sized,
-{
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl<T> HyperLogLog<T>
 where
     T: Hash + ?Sized,
