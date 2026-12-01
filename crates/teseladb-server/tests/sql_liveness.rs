@@ -150,8 +150,32 @@ fn spread_cursor_with(nodes: &[NodeProc], pref: Option<&Document>) -> (usize, us
         if let Some(found) = spread_round(nodes, pref) {
             return found;
         }
-        assert!(Instant::now() < end, "no node sent fragments to another node");
+        assert!(
+            Instant::now() < end,
+            "no node sent fragments to another node; where each node placed its leaves: {}",
+            placements(nodes)
+        );
     }
+}
+
+/// `serverStatus.sql.replicaPlacement` and `routes` of every node, to say why no leaf went to another node.
+#[cfg(target_os = "linux")]
+fn placements(nodes: &[NodeProc]) -> String {
+    let mut out = String::new();
+    for (i, node) in nodes.iter().enumerate() {
+        let r = Client::new(node).run("admin", Document::new().with("serverStatus", 1));
+        let placed = match r.get("sql") {
+            Some(Value::Document(sql)) => format!("{:?}", sql.get("replicaPlacement")),
+            other => format!("no sql: {other:?}"),
+        };
+        let routes: Vec<String> = node
+            .ranges()
+            .iter()
+            .map(|e| format!("range {} voters {:?} leader {:?}", e.group.0, e.voters, e.leader_hint))
+            .collect();
+        out.push_str(&format!("\nnode {i} ({:?}): {placed}; {routes:?}", node.node_id()));
+    }
+    out
 }
 
 /// One round of [`spread_cursor_with`]: each node as coordinator, for a few seconds each.
