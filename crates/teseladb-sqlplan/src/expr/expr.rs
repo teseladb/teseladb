@@ -1390,12 +1390,6 @@ pub struct Placeholder {
 }
 
 impl Placeholder {
-    /// Create a new Placeholder expression
-    #[deprecated(since = "51.0.0", note = "Use new_with_field instead")]
-    pub fn new(id: String, data_type: Option<DataType>) -> Self {
-        Self { id, field: data_type.map(|dt| Rc::new(Field::new("", dt, true))) }
-    }
-
     /// Create a new Placeholder expression from a Field
     pub fn new_with_field(id: String, field: Option<FieldRef>) -> Self {
         Self { id, field }
@@ -3075,7 +3069,7 @@ impl Display for SqlDisplay<'_> {
                 )
             }
             Expr::GroupingSet(GroupingSet::Cube(exprs)) => {
-                write!(f, "ROLLUP ({})", ExprListDisplay::comma_separated(exprs.as_slice()))
+                write!(f, "CUBE ({})", ExprListDisplay::comma_separated(exprs.as_slice()))
             }
             Expr::GroupingSet(GroupingSet::GroupingSets(lists_of_exprs)) => {
                 write!(f, "GROUPING SETS (")?;
@@ -4219,5 +4213,265 @@ mod test {
             let result = intersect_metadata_for_union(std::iter::empty::<&Metadata>());
             assert!(result.is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod normalize_eq_tests {
+    use super::*;
+    use crate::expr::expr_fn::{col, cube, grouping_set, rollup};
+    use crate::expr::function_stub::{count_udaf, max_udaf};
+    use crate::expr::lit;
+
+    /// Each pair differs from the first in one part only, the one the comparison must notice.
+    fn assert_each_differs(base: &Expr, variants: &[Expr]) {
+        assert!(base.normalize_eq(base), "{base} is not equal to itself");
+        for variant in variants {
+            assert!(!base.normalize_eq(variant), "{base} is equal to {variant}");
+        }
+    }
+
+    fn like(negated: bool, expr: &str, escape: Option<char>) -> Like {
+        Like::new(negated, Box::new(col(expr)), Box::new(lit("a%")), escape, false)
+    }
+
+    #[test]
+    fn aliases_likes_unnests_betweens_and_casts_compare_every_part() {
+        let alias =
+            |name: &str, relation: Option<&str>| Expr::Alias(Alias::new(col("a"), relation, name));
+        assert_each_differs(
+            &alias("x", Some("t")),
+            &[alias("y", Some("t")), alias("x", Some("u"))],
+        );
+        assert_each_differs(
+            &Expr::Like(like(false, "a", None)),
+            &[
+                Expr::Like(like(true, "a", None)),
+                Expr::Like(like(false, "a", Some('!'))),
+                Expr::Like(like(false, "b", None)),
+                Expr::SimilarTo(like(false, "a", None)),
+            ],
+        );
+        assert_each_differs(
+            &Expr::Unnest(Unnest::new(col("a"))),
+            &[Expr::Unnest(Unnest::new_outer(col("a"))), Expr::Unnest(Unnest::new(col("b")))],
+        );
+        let between = |negated, expr: &str, low, high| {
+            Expr::Between(Between::new(
+                Box::new(col(expr)),
+                negated,
+                Box::new(lit(low)),
+                Box::new(lit(high)),
+            ))
+        };
+        assert_each_differs(
+            &between(false, "a", 1, 2),
+            &[
+                between(true, "a", 1, 2),
+                between(false, "b", 1, 2),
+                between(false, "a", 0, 2),
+                between(false, "a", 1, 3),
+            ],
+        );
+        let cast = |data_type| Expr::Cast(Cast::new(Box::new(col("a")), data_type));
+        assert_each_differs(&cast(DataType::Int64), &[cast(DataType::Int32)]);
+    }
+
+    #[test]
+    fn aggregates_compare_function_modifiers_arguments_filter_and_order() {
+        let aggregate = |func: Rc<AggregateUDF>,
+                         args: Vec<Expr>,
+                         distinct: bool,
+                         filter: Option<Expr>,
+                         order: Vec<Sort>,
+                         nulls: Option<NullTreatment>| {
+            Expr::AggregateFunction(AggregateFunction::new_udf(
+                func,
+                args,
+                distinct,
+                filter.map(Box::new),
+                order,
+                nulls,
+            ))
+        };
+        let base = aggregate(
+            max_udaf(),
+            vec![col("a")],
+            false,
+            Some(col("f")),
+            vec![Sort::new(col("o"), true, false)],
+            None,
+        );
+        assert_each_differs(
+            &base,
+            &[
+                aggregate(count_udaf(), vec![col("a")], false, Some(col("f")), vec![], None),
+                aggregate(
+                    max_udaf(),
+                    vec![col("a")],
+                    true,
+                    Some(col("f")),
+                    vec![Sort::new(col("o"), true, false)],
+                    None,
+                ),
+                aggregate(
+                    max_udaf(),
+                    vec![col("a")],
+                    false,
+                    Some(col("f")),
+                    vec![Sort::new(col("o"), true, false)],
+                    Some(NullTreatment::IgnoreNulls),
+                ),
+                aggregate(
+                    max_udaf(),
+                    vec![col("a"), col("b")],
+                    false,
+                    Some(col("f")),
+                    vec![Sort::new(col("o"), true, false)],
+                    None,
+                ),
+                aggregate(
+                    max_udaf(),
+                    vec![col("b")],
+                    false,
+                    Some(col("f")),
+                    vec![Sort::new(col("o"), true, false)],
+                    None,
+                ),
+                aggregate(
+                    max_udaf(),
+                    vec![col("a")],
+                    false,
+                    None,
+                    vec![Sort::new(col("o"), true, false)],
+                    None,
+                ),
+                aggregate(
+                    max_udaf(),
+                    vec![col("a")],
+                    false,
+                    Some(col("g")),
+                    vec![Sort::new(col("o"), true, false)],
+                    None,
+                ),
+                aggregate(
+                    max_udaf(),
+                    vec![col("a")],
+                    false,
+                    Some(col("f")),
+                    vec![Sort::new(col("o"), false, false)],
+                    None,
+                ),
+                aggregate(
+                    max_udaf(),
+                    vec![col("a")],
+                    false,
+                    Some(col("f")),
+                    vec![Sort::new(col("o"), true, true)],
+                    None,
+                ),
+                aggregate(
+                    max_udaf(),
+                    vec![col("a")],
+                    false,
+                    Some(col("f")),
+                    vec![Sort::new(col("p"), true, false)],
+                    None,
+                ),
+                aggregate(max_udaf(), vec![col("a")], false, Some(col("f")), vec![], None),
+            ],
+        );
+    }
+
+    #[test]
+    fn window_functions_compare_every_parameter() {
+        let window = |change: &dyn Fn(&mut WindowFunction)| {
+            let mut function = WindowFunction::new(max_udaf(), vec![col("a")]);
+            function.params.partition_by = vec![col("p")];
+            function.params.order_by = vec![Sort::new(col("o"), true, false)];
+            function.params.filter = Some(Box::new(col("f")));
+            change(&mut function);
+            Expr::WindowFunction(Box::new(function))
+        };
+        assert_each_differs(
+            &window(&|_| {}),
+            &[
+                window(&|w| w.fun = WindowFunctionDefinition::AggregateUDF(count_udaf())),
+                window(&|w| w.params.window_frame = WindowFrame::new(Some(true))),
+                window(&|w| w.params.filter = None),
+                window(&|w| w.params.filter = Some(Box::new(col("g")))),
+                window(&|w| w.params.null_treatment = Some(NullTreatment::IgnoreNulls)),
+                window(&|w| w.params.args.push(col("b"))),
+                window(&|w| w.params.args = vec![col("b")]),
+                window(&|w| w.params.partition_by.push(col("q"))),
+                window(&|w| w.params.partition_by = vec![col("q")]),
+                window(&|w| w.params.order_by.clear()),
+                window(&|w| w.params.order_by = vec![Sort::new(col("o"), false, false)]),
+                window(&|w| w.params.order_by = vec![Sort::new(col("o"), true, true)]),
+                window(&|w| w.params.order_by = vec![Sort::new(col("r"), true, false)]),
+                window(&|w| w.params.distinct = true),
+            ],
+        );
+    }
+
+    #[test]
+    fn the_human_display_writes_negations_escapes_operands_and_kinds() {
+        let shown = |expr: &Expr| expr.human_display().to_string();
+        let between = Between::new(Box::new(col("a")), true, Box::new(lit(1)), Box::new(lit(2)));
+        assert_eq!(shown(&Expr::Between(between)), "a NOT BETWEEN 1 AND 2");
+        let case = Case::new(
+            Some(Box::new(col("a"))),
+            vec![(Box::new(lit(1)), Box::new(lit(0)))],
+            Some(Box::new(lit(9))),
+        );
+        assert_eq!(shown(&Expr::Case(case)), "CASE a WHEN 1 THEN 0 ELSE 9 END");
+        let in_list = InList::new(Box::new(col("a")), vec![lit(1), lit(2)], true);
+        assert!(shown(&Expr::InList(in_list)).starts_with("a NOT IN "));
+        let like = Like::new(true, Box::new(col("a")), Box::new(col("p")), Some('!'), true);
+        assert_eq!(shown(&Expr::Like(like.clone())), "a NOT ILIKE p CHAR '!'");
+        assert_eq!(shown(&Expr::SimilarTo(like)), "a NOT SIMILAR TO p CHAR '!'");
+        assert_eq!(shown(&Expr::Unnest(Unnest::new_outer(col("a")))), "UNNEST_OUTER(a)");
+        assert!(shown(&cube(vec![col("a")])).starts_with("CUBE ("));
+        assert!(shown(&rollup(vec![col("a")])).starts_with("ROLLUP ("));
+    }
+
+    #[test]
+    fn grouping_sets_and_cases_compare_their_lists_and_branches() {
+        assert_each_differs(
+            &rollup(vec![col("a"), col("b")]),
+            &[
+                rollup(vec![col("a")]),
+                rollup(vec![col("a"), col("c")]),
+                cube(vec![col("a"), col("b")]),
+            ],
+        );
+        assert_each_differs(&cube(vec![col("a")]), &[cube(vec![col("b")])]);
+        assert_each_differs(
+            &grouping_set(vec![vec![col("a")], vec![col("b")]]),
+            &[
+                grouping_set(vec![vec![col("a")]]),
+                grouping_set(vec![vec![col("a"), col("c")], vec![col("b")]]),
+                grouping_set(vec![vec![col("c")], vec![col("b")]]),
+            ],
+        );
+        let case = |expr: Option<&str>, when: i32, otherwise: Option<i32>| {
+            Expr::Case(Case::new(
+                expr.map(|name| Box::new(col(name))),
+                vec![(Box::new(lit(when)), Box::new(lit(0)))],
+                otherwise.map(|value| Box::new(lit(value))),
+            ))
+        };
+        assert_each_differs(
+            &case(Some("a"), 1, Some(9)),
+            &[
+                case(Some("a"), 2, Some(9)),
+                case(None, 1, Some(9)),
+                case(Some("b"), 1, Some(9)),
+                case(Some("a"), 1, None),
+                case(Some("a"), 1, Some(8)),
+                Expr::Case(Case::new(Some(Box::new(col("a"))), vec![], Some(Box::new(lit(9))))),
+            ],
+        );
     }
 }

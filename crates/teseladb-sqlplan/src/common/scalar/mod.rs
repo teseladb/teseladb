@@ -5615,6 +5615,115 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_decimal_scalar_equals_a_row_only_with_the_same_precision_scale_and_value() -> Result<()> {
+        use teseladb_columns::array::{
+            Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array,
+        };
+        type MakeScalar = Box<dyn Fn(Option<i32>, u8, i8) -> ScalarValue>;
+        let arrays: [(ArrayRef, MakeScalar); 4] = [
+            (
+                Rc::new(Decimal32Array::from(vec![Some(5), None]).with_precision_and_scale(9, 2)?),
+                Box::new(|v, p, s| ScalarValue::Decimal32(v, p, s)),
+            ),
+            (
+                Rc::new(Decimal64Array::from(vec![Some(5), None]).with_precision_and_scale(9, 2)?),
+                Box::new(|v, p, s| ScalarValue::Decimal64(v.map(i64::from), p, s)),
+            ),
+            (
+                Rc::new(Decimal128Array::from(vec![Some(5), None]).with_precision_and_scale(9, 2)?),
+                Box::new(|v, p, s| ScalarValue::Decimal128(v.map(i128::from), p, s)),
+            ),
+            (
+                Rc::new(
+                    Decimal256Array::from(vec![Some(i256::from_i128(5)), None])
+                        .with_precision_and_scale(9, 2)?,
+                ),
+                Box::new(|v, p, s| {
+                    ScalarValue::Decimal256(v.map(|v| i256::from_i128(v.into())), p, s)
+                }),
+            ),
+        ];
+        for (array, scalar) in &arrays {
+            assert!(scalar(Some(5), 9, 2).eq_array(array, 0)?);
+            assert!(!scalar(Some(5), 8, 2).eq_array(array, 0)?, "another precision");
+            assert!(!scalar(Some(5), 9, 3).eq_array(array, 0)?, "another scale");
+            assert!(!scalar(Some(6), 9, 2).eq_array(array, 0)?, "another value");
+            assert!(!scalar(Some(5), 9, 2).eq_array(array, 1)?, "a value against a null");
+            assert!(scalar(None, 9, 2).eq_array(array, 1)?, "a null against a null");
+            assert!(!scalar(None, 9, 2).eq_array(array, 0)?, "a null against a value");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scalars_compare_each_part_and_decimals_order_only_at_one_scale() {
+        type MakeDecimal = fn(Option<i32>, u8, i8) -> ScalarValue;
+        let decimals: [MakeDecimal; 4] = [
+            |v, p, s| ScalarValue::Decimal32(v, p, s),
+            |v, p, s| ScalarValue::Decimal64(v.map(i64::from), p, s),
+            |v, p, s| ScalarValue::Decimal128(v.map(i128::from), p, s),
+            |v, p, s| ScalarValue::Decimal256(v.map(|v| i256::from_i128(v.into())), p, s),
+        ];
+        for decimal in decimals {
+            let base = decimal(Some(5), 9, 2);
+            assert_eq!(base, decimal(Some(5), 9, 2));
+            assert_ne!(base, decimal(Some(6), 9, 2));
+            assert_ne!(base, decimal(Some(5), 8, 2));
+            assert_ne!(base, decimal(Some(5), 9, 3));
+            assert_eq!(base.partial_cmp(&decimal(Some(6), 7, 2)), Some(Ordering::Less));
+            assert_eq!(base.partial_cmp(&decimal(Some(5), 9, 3)), None);
+        }
+
+        let fields = UnionFields::try_new(
+            vec![0, 1],
+            vec![Field::new("a", DataType::Int32, true), Field::new("b", DataType::Utf8, true)],
+        )
+        .unwrap();
+        let other_fields = UnionFields::try_new(
+            vec![0, 1],
+            vec![Field::new("a", DataType::Int32, true), Field::new("c", DataType::Utf8, true)],
+        )
+        .unwrap();
+        let union = |value: i32, fields: &UnionFields, mode| {
+            ScalarValue::Union(
+                Some((0, Box::new(ScalarValue::Int32(Some(value))))),
+                fields.clone(),
+                mode,
+            )
+        };
+        let base = union(1, &fields, UnionMode::Sparse);
+        assert_eq!(base, union(1, &fields, UnionMode::Sparse));
+        assert_ne!(base, union(2, &fields, UnionMode::Sparse));
+        assert_ne!(base, union(1, &other_fields, UnionMode::Sparse));
+        assert_ne!(base, union(1, &fields, UnionMode::Dense));
+
+        let run_end = |run: DataType, value: i32| {
+            ScalarValue::RunEndEncoded(
+                Rc::new(Field::new("r", run, false)),
+                Rc::new(Field::new("v", DataType::Int32, true)),
+                Box::new(ScalarValue::Int32(Some(value))),
+            )
+        };
+        let base = run_end(DataType::Int32, 1);
+        assert_eq!(base, run_end(DataType::Int32, 1));
+        assert_ne!(base, run_end(DataType::Int64, 1));
+        assert_ne!(base, run_end(DataType::Int32, 2));
+
+        let list = |values: Vec<Option<i32>>| {
+            ScalarValue::List(Rc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+                Some(values),
+            ])))
+        };
+        let large =
+            ScalarValue::LargeList(Rc::new(
+                LargeListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(1)])]),
+            ));
+        assert_eq!(list(vec![Some(1)]), list(vec![Some(1)]));
+        assert_ne!(list(vec![Some(1)]), list(vec![Some(2)]));
+        assert_ne!(list(vec![Some(1)]), large);
+    }
+
+    #[test]
     fn each_timestamp_unit_makes_its_scalar_without_a_zone() {
         assert_eq!(
             TimestampSecondType::scalar(Some(1)),
