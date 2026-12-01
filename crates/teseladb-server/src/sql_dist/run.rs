@@ -235,14 +235,14 @@ fn open_in(
     })
 }
 
-/// How the fragments of a statement learn its end: done, or failed with `error`.
+/// How the fragments of a statement learn its end: done, or failed with `error`, with the text it was raised with.
 fn end_reason(error: Option<&SqlError>) -> SqlEndReason {
     match error {
         None => SqlEndReason::Done,
         Some(error) => SqlEndReason::Error {
             code: teseladb_sqlexec::error::code_of(error)
                 .unwrap_or(teseladb_sqlexec::error::INTERNAL_ERROR),
-            message: error.to_string(),
+            message: teseladb_sqlexec::error::message_of(error),
         },
     }
 }

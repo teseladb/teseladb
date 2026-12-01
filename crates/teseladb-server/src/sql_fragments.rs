@@ -370,14 +370,15 @@ pub fn statement_seed(statement: u128) -> u64 {
     (statement as u64) ^ ((statement >> 64) as u64)
 }
 
-/// The `SqlEnd` of `fragment` of `statement` for `error`.
+/// The `SqlEnd` of `fragment` of `statement` for `error`, with the text the error was raised with: a failure a stage
+/// received from a fragment below it and hands on is not wrapped once more.
 pub fn end_frame(statement: u128, fragment: u32, error: &SqlError) -> SqlFrame {
     let code = code_of(error).unwrap_or(coded::INTERNAL_ERROR);
     note_fragment_error(code, error);
     SqlFrame::End {
         statement,
         fragment: Some(fragment),
-        reason: SqlEndReason::Error { code, message: error.to_string() },
+        reason: SqlEndReason::Error { code, message: coded::message_of(error) },
         counters: Bytes::default(),
     }
 }
@@ -631,6 +632,21 @@ mod tests {
             panic!("not an end")
         };
         assert!(matches!(reason, SqlEndReason::Error { code: coded::INTERNAL_ERROR, .. }));
+    }
+
+    #[test]
+    fn a_stage_that_hands_on_a_failure_it_received_sends_the_text_the_failure_was_raised_with() {
+        let raised = SqlError::Plan("Tdigest max_size value must be a literal".into());
+        // What a stage holds after a fragment below it ended with that error.
+        let received = SqlError::External(Box::new(CodedError {
+            code: coded::INTERNAL_ERROR,
+            name: "InternalError",
+            message: raised.to_string(),
+            retryable: false,
+        }));
+        let SqlFrame::End { reason, .. } = end_frame(9, 2, &received) else { panic!("not an end") };
+        let SqlEndReason::Error { code, message } = reason else { panic!("not an error") };
+        assert_eq!((code, message), (coded::INTERNAL_ERROR, raised.to_string()));
     }
 
     #[test]

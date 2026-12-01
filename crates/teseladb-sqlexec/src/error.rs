@@ -156,6 +156,13 @@ pub fn code_of(error: &SqlError) -> Option<i32> {
     coded_of(error).map(|coded| coded.code)
 }
 
+/// The text `error` travels with to another node or to the client: the message of its coded error when it has one,
+/// so that an error handed on from fragment to stage to coordinator keeps the text it was raised with, and else its
+/// own text.
+pub fn message_of(error: &SqlError) -> String {
+    coded_of(error).map_or_else(|| error.to_string(), |coded| coded.message.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +229,23 @@ mod tests {
         // An Arrow error with no coded error inside has no code.
         let plain: SqlError = ArrowError::ComputeError("overflow".into()).into();
         assert_eq!(code_of(&plain), None);
+    }
+
+    #[test]
+    fn the_message_an_error_travels_with_is_its_coded_message_without_the_wrappers_text() {
+        let planning = SqlError::Plan("Tdigest max_size value must be a literal".into());
+        assert_eq!(message_of(&planning), planning.to_string());
+        // A fragment's failure that comes back coded and is handed on once more keeps the first text, not
+        // "External error: InternalError (1): …" around it.
+        let forwarded = SqlError::External(Box::new(CodedError {
+            code: INTERNAL_ERROR,
+            name: "InternalError",
+            message: planning.to_string(),
+            retryable: false,
+        }));
+        assert_eq!(message_of(&forwarded), planning.to_string());
+        let through: SqlError = ArrowError::from(internal("bad digit")).into();
+        assert_eq!(message_of(&through), "bad digit");
     }
 
     #[test]
