@@ -544,15 +544,28 @@ fn the_reads_of_a_released_window_take_its_files() {
 #[cfg(target_os = "linux")]
 fn released(c: &mut Client, coll: &str) -> Document {
     let delete = Document::new().with("q", Document::new().with("_id", 2)).with("limit", 1_i32);
-    until("the release of the collection's window", || {
+    let end = std::time::Instant::now() + READY;
+    loop {
         let r = c.run(
             "app",
             Document::new()
                 .with("delete", coll)
                 .with("deletes", vec![Value::Document(delete.clone())]),
         );
-        (write_error_code(&r) != Some(Value::Int32(20))).then_some(r)
-    })
+        if write_error_code(&r) != Some(Value::Int32(20)) {
+            return r;
+        }
+        if std::time::Instant::now() >= end {
+            // Why the window is still frozen to writes: what the job did (`corruptSkipped`, the windows released and
+            // their index entries cleared) and the collection's archive (its entries and their marks).
+            let job = teseladb_server::archive_metrics::document();
+            let stats = archive_stats(c, coll);
+            panic!(
+                "timed out waiting for the release of the collection's window: job {job:?}, archive {stats:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Waits until the archive of the time series `coll` holds rows and no pass adds more: its
