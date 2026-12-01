@@ -99,6 +99,20 @@ pub fn clean(
     Ok(done)
 }
 
+/// The document of a value a scan gave, read as every reader of stored documents reads it (003 FR-021,
+/// `teseladb_keys::stored`): its BSON, with or without the table of its fields after it. The scans of the archive's
+/// passes strip the table today; a value that still carries it (a scan that keeps the stored form) reads the same,
+/// where `RawDoc::from_bytes` would refuse it and the pass would count every document as corrupt.
+///
+/// # Errors
+///
+/// A value whose BSON does not hold.
+pub(crate) fn stored_document(
+    value: &[u8],
+) -> Result<teseladb_bson::RawDoc<'_>, teseladb_bson::BsonError> {
+    teseladb_keys::stored::raw(value)
+}
+
 /// Deletes the index entries of the documents of window `w` hidden at the GC threshold `gc`:
 /// how many documents and keys.
 fn clean_window(
@@ -121,7 +135,7 @@ fn clean_window(
         for (key, doc) in rows {
             // A stored document that does not read as one keeps its index entries: it is counted and logged, and
             // the pass goes on with the others.
-            let date = match teseladb_bson::RawDoc::from_bytes(&doc) {
+            let date = match stored_document(&doc) {
                 Ok(d) => teseladb_range::archive::date_of(d, &field),
                 Err(e) => {
                     crate::archive_metrics::corrupt_skipped(collection, &key, &e);
@@ -193,5 +207,36 @@ mod tests {
         assert!(due(a.frozen(), &(vec![2], vec![3]), ts(60)).is_empty(), "another collection");
         let cleaned = a.clear_indexes(&span, &span, FIRST, 100).unwrap();
         assert!(due(cleaned.frozen(), &span, ts(60)).is_empty(), "cleaned once");
+    }
+
+    /// The passes read a value as a reader of stored documents does: the value as a range stores it, with the table
+    /// of its fields numbered by the collection's dictionary (003 FR-021, FR-022), and as a scan gives it, the table
+    /// stripped, both give the document and its date; none is counted as corrupt.
+    #[test]
+    fn a_stored_value_with_its_numbered_table_reads_as_its_document() {
+        use teseladb_bson::{Document, Value};
+        // Enough fields for a table (`MIN_TABLE_FIELDS`).
+        let mut doc = Document::new().with("t", Value::DateTime(1_234));
+        for i in 0..10 {
+            doc.push(format!("f{i}").as_str(), i);
+        }
+        let bson = doc.to_bytes().unwrap();
+        let names: Vec<Vec<u8>> = doc.iter().map(|(k, _)| k.as_bytes().to_vec()).collect();
+        let numbers =
+            teseladb_keys::fields::FieldNumbers::from_names(7, names.iter().map(Vec::as_slice));
+        let stored = teseladb_keys::stored::encode_numbered(bson.clone(), &numbers, None);
+        assert!(stored.len() > bson.len(), "the value carries its table");
+        let before = crate::archive_metrics::document();
+
+        for value in [stored.clone(), teseladb_keys::stored::strip(stored)] {
+            let read = stored_document(&value).expect("a stored value reads as its document");
+            assert_eq!(teseladb_range::archive::date_of(read, "t"), Some(1_234));
+        }
+
+        assert_eq!(
+            before.get("corruptSkipped"),
+            crate::archive_metrics::document().get("corruptSkipped"),
+            "nothing counted as corrupt"
+        );
     }
 }

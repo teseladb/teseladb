@@ -113,7 +113,7 @@ impl ArchiveJob {
                 for (key, doc) in rows {
                     // A stored document that does not read as one is not archived: it is counted and logged, and
                     // the pass goes on with the others (before, the window's test dropped it without a trace).
-                    if let Err(e) = teseladb_bson::RawDoc::from_bytes(&doc) {
+                    if let Err(e) = crate::archive_cleanup::stored_document(&doc) {
                         crate::archive_metrics::corrupt_skipped(collection, &key, &e);
                         continue;
                     }
