@@ -19,20 +19,32 @@ const DB: &str = "frees";
 /// How long the node's ranges stay where they are, with no cut and no move between cores, before the count starts.
 const QUIET: Duration = Duration::from_secs(2);
 
-/// `teseladb_engine_memory_foreign_frees` of each shard in the node's `/metrics`, as (labels, count).
-fn foreign_frees(admin: &str) -> Vec<(String, f64)> {
+/// Per shard, from one read of the node's `/metrics`: `teseladb_engine_memory_foreign_frees` (frees of memory no shard
+/// owns) and `teseladb_engine_memory_system_allocations` (allocations a shard's pool could not serve, from libc).
+type Snapshot = (Vec<(String, f64)>, Vec<(String, f64)>);
+
+fn snapshot(admin: &str) -> Snapshot {
     let (status, body) = request(admin, Method::Get, "/metrics", b"").expect("the metrics");
     assert_eq!(status, 200);
     let text = String::from_utf8(body).expect("text");
+    (
+        shard_series(&text, "teseladb_engine_memory_foreign_frees"),
+        shard_series(&text, "teseladb_engine_memory_system_allocations"),
+    )
+}
+
+/// The series `metric` of each shard in the text `text` of `/metrics`, as (labels, count).
+fn shard_series(text: &str, metric: &str) -> Vec<(String, f64)> {
     let series: Vec<(String, f64)> = text
         .lines()
-        .filter_map(|line| line.strip_prefix("teseladb_engine_memory_foreign_frees"))
+        .filter_map(|line| line.strip_prefix(metric))
+        .filter(|rest| rest.starts_with('{'))
         .filter_map(|rest| {
             let (labels, count) = rest.rsplit_once(' ')?;
             Some((labels.to_owned(), count.parse().ok()?))
         })
         .collect();
-    assert!(!series.is_empty(), "no shard counts its foreign frees: {text}");
+    assert!(!series.is_empty(), "no shard counts {metric}: {text}");
     series
 }
 
@@ -111,26 +123,45 @@ fn statements_spread_over_the_cores_of_a_node_free_no_memory_another_shard_owns(
     wait_quiet();
     let (fragments, _) = teseladb_server::sql_host::fragments_run();
     let work_before = range_work();
-    let before = foreign_frees(&admin);
-    for _ in 0..5 {
-        for sql in statements {
+    // Each statement in its own window of five runs, so a free tells which statement made it; with the shards'
+    // allocations the engine's pool could not serve beside it (taken from libc on the shard itself, freed there: a
+    // foreign free without any thread off the shards).
+    // One read of `/metrics` between two windows, so each window holds the cost of one read, as the test always did.
+    let mut windows = Vec::new();
+    let mut seen = snapshot(&admin);
+    for sql in statements {
+        for _ in 0..5 {
             let r = c.run(DB, Document::new().with("sql", sql).with("batchSize", 100_000));
             assert!(ok(&r), "{sql}: {r:?}");
             assert!(!batch(&r, "firstBatch").is_empty(), "{sql}");
         }
+        let now = snapshot(&admin);
+        windows.push((sql, delta(&seen.0, &now.0), delta(&seen.1, &now.1)));
+        seen = now;
     }
-    let after = foreign_frees(&admin);
     let work_after = range_work();
     let (ran, cores) = teseladb_server::sql_host::fragments_run();
     assert!(ran > fragments, "no fragment ran");
     assert!(cores.count_ones() >= 2, "the fragments ran on the cores {cores:#b} only");
-    // On a failure, what each shard counted and whether ranges were cut or moved meanwhile: frees during a move are
-    // the move's, frees with the ranges still are the statements'.
+    let total: f64 = windows.iter().map(|(_, freed, _)| sum(freed)).sum();
+    // On a failure: for each statement, what each shard freed of no shard's memory and what each shard took from
+    // libc meanwhile; and whether ranges were cut or moved (frees during a move are the move's).
     assert!(
-        (sum(&after) - sum(&before)).abs() < f64::EPSILON,
-        "{} frees of memory no shard owns while SQL ran; by shard before {before:?} and after {after:?}; range work \
-         (moves begun and ended, split steps) before {work_before:?} and after {work_after:?}",
-        sum(&after) - sum(&before)
+        total.abs() < f64::EPSILON,
+        "{total} frees of memory no shard owns while SQL ran; by statement (frees by shard, libc allocations by \
+         shard): {windows:#?}; range work (moves begun and ended, split steps) before {work_before:?} and after \
+         {work_after:?}"
     );
     node.stop();
+}
+
+/// The per-shard change from `before` to `after`, the shards that changed only.
+fn delta(before: &[(String, f64)], after: &[(String, f64)]) -> Vec<(String, f64)> {
+    after
+        .iter()
+        .filter_map(|(labels, count)| {
+            let was = before.iter().find(|(l, _)| l == labels).map_or(0.0, |(_, c)| *c);
+            (count - was > f64::EPSILON).then(|| (labels.clone(), count - was))
+        })
+        .collect()
 }
