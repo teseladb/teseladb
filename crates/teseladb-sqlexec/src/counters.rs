@@ -10,8 +10,12 @@
 
 use crate::driver::OperatorStats;
 
-/// The version of the counters this node writes.
-pub const COUNTERS_VERSION: u8 = 1;
+/// The version of the counters this node writes: 2 adds the archived files each operator ruled out (025 FR-067)
+/// after the six counts of version 1, which this node still reads.
+pub const COUNTERS_VERSION: u8 = 2;
+
+/// The counters of version 1: six counts an operator, without the files ruled out.
+const COUNTERS_VERSION_SIX: u8 = 1;
 
 /// The most operators the counters of one fragment carry: a fragment runs a chain of five at most and a partition
 /// one; more is not counters this node wrote.
@@ -49,9 +53,15 @@ impl RemoteCounters {
         out.push(COUNTERS_VERSION);
         varint(&mut out, self.operators.len() as u64);
         for op in &self.operators {
-            for value in
-                [op.rows, op.batches, op.steps, op.time_micros, op.spilled_bytes, op.blocks_pruned]
-            {
+            for value in [
+                op.rows,
+                op.batches,
+                op.steps,
+                op.time_micros,
+                op.spilled_bytes,
+                op.blocks_pruned,
+                op.files_pruned,
+            ] {
                 varint(&mut out, value);
             }
         }
@@ -63,20 +73,23 @@ impl RemoteCounters {
     /// not this node's or when they do not read whole.
     pub fn decode(bytes: &[u8]) -> Option<RemoteCounters> {
         let (&version, mut rest) = bytes.split_first()?;
-        if version != COUNTERS_VERSION {
-            return None;
-        }
+        let counts = match version {
+            COUNTERS_VERSION => 7,
+            COUNTERS_VERSION_SIX => 6,
+            _ => return None,
+        };
         let operators = usize::try_from(read_varint(&mut rest)?).ok()?;
         if operators > MOST_OPERATORS {
             return None;
         }
         let mut out = RemoteCounters { operators: Vec::with_capacity(operators), memory_peak: 0 };
         for _ in 0..operators {
-            let mut values = [0_u64; 6];
-            for value in &mut values {
+            let mut values = [0_u64; 7];
+            for value in values.iter_mut().take(counts) {
                 *value = read_varint(&mut rest)?;
             }
-            let [rows, batches, steps, time_micros, spilled_bytes, blocks_pruned] = values;
+            let [rows, batches, steps, time_micros, spilled_bytes, blocks_pruned, files_pruned] =
+                values;
             out.operators.push(OperatorStats {
                 rows,
                 batches,
@@ -84,6 +97,7 @@ impl RemoteCounters {
                 time_micros,
                 spilled_bytes,
                 blocks_pruned,
+                files_pruned,
             });
         }
         out.memory_peak = read_varint(&mut rest)?;
@@ -132,6 +146,7 @@ mod tests {
                     time_micros: 1_234,
                     spilled_bytes: 0,
                     blocks_pruned: 2,
+                    files_pruned: 3,
                 },
                 OperatorStats {
                     rows: u64::MAX,
@@ -140,6 +155,7 @@ mod tests {
                     time_micros: 0,
                     spilled_bytes: 65_536,
                     blocks_pruned: 0,
+                    files_pruned: 0,
                 },
             ],
             memory_peak: 1 << 33,
@@ -152,6 +168,25 @@ mod tests {
         assert_eq!(RemoteCounters::decode(&counters.encode()), Some(counters));
         let none = RemoteCounters::default();
         assert_eq!(RemoteCounters::decode(&none.encode()), Some(none));
+    }
+
+    #[test]
+    fn counters_of_the_version_before_the_files_read_back_without_them() {
+        let mut counters = some();
+        for op in &mut counters.operators {
+            op.files_pruned = 0;
+        }
+        let mut six = vec![COUNTERS_VERSION_SIX];
+        varint(&mut six, counters.operators.len() as u64);
+        for op in &counters.operators {
+            for value in
+                [op.rows, op.batches, op.steps, op.time_micros, op.spilled_bytes, op.blocks_pruned]
+            {
+                varint(&mut six, value);
+            }
+        }
+        varint(&mut six, counters.memory_peak);
+        assert_eq!(RemoteCounters::decode(&six), Some(counters));
     }
 
     #[test]

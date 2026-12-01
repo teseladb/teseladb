@@ -71,6 +71,8 @@ pub enum IoRequest {
         offset: u64,
         /// How many bytes it has.
         len: u32,
+        /// Whether it is of the file's footer or page index, which a reader may keep: the files never change.
+        metadata: bool,
     },
 }
 
@@ -293,6 +295,13 @@ pub trait Operator: fmt::Debug {
     /// The blocks a reader of a table ruled out so far by their zone maps, which `EXPLAIN ANALYZE` shows; none for
     /// the other operators.
     fn blocks_pruned(&self) -> u64 {
+        0
+    }
+
+    /// The archived files a reader of a table with released windows ruled out so far without opening them, by the
+    /// least and greatest values its manifest keeps of each (025 FR-067), which `EXPLAIN ANALYZE` shows; none for
+    /// the other operators.
+    fn files_pruned(&self) -> u64 {
         0
     }
 }

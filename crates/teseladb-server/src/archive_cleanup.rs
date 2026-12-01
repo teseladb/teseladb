@@ -82,7 +82,7 @@ pub fn clean(
     let mut rules = rules_of(ns, coll, true, None, indexes)?;
     rules.unlogged = true;
     for w in windows {
-        let (documents, keys) = clean_window(backend, &rules, (&ra.archive, &w), ra.gc)?;
+        let (documents, keys) = clean_window(backend, &rules, (&ra.archive, &w), ra.gc, coll.id)?;
         let cmd = Command::ClearedIndexes {
             start: span.0.clone(),
             end: span.1.clone(),
@@ -106,6 +106,7 @@ fn clean_window(
     rules: &teseladb_wire::commands::mutation::Rules,
     (archive, w): (&teseladb_range::archive::Archive, &Released),
     gc: teseladb_hlc::Hlc,
+    collection: u32,
 ) -> Result<(u64, u64), CommandError> {
     let field = archive.cut_of(&w.span.0).map(|(f, _)| f.to_owned()).unwrap_or_default();
     let (mut documents, mut pending): (u64, Vec<Vec<u8>>) = (0, Vec::new());
@@ -118,9 +119,15 @@ fn clean_window(
         from = [last.as_slice(), &[0]].concat();
         let full = rows.len() == SCAN_BATCH;
         for (key, doc) in rows {
-            let date = teseladb_bson::RawDoc::from_bytes(&doc)
-                .ok()
-                .and_then(|d| teseladb_range::archive::date_of(d, &field));
+            // A stored document that does not read as one keeps its index entries: it is counted and logged, and
+            // the pass goes on with the others.
+            let date = match teseladb_bson::RawDoc::from_bytes(&doc) {
+                Ok(d) => teseladb_range::archive::date_of(d, &field),
+                Err(e) => {
+                    crate::archive_metrics::corrupt_skipped(collection, &key, &e);
+                    continue;
+                }
+            };
             if !date.is_some_and(|at| archive.hides(&key, at, gc)) {
                 continue;
             }

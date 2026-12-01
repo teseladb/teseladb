@@ -4964,6 +4964,27 @@ mod tests {
     }
 
     #[test]
+    fn a_local_time_on_the_first_or_last_day_given_a_zone_past_the_dates_is_null_or_an_error() {
+        use crate::time::NaiveDateTime;
+
+        let first = NaiveDateTime::MIN.and_utc().timestamp();
+        let last = NaiveDateTime::MAX.and_utc().timestamp();
+        let readings = TimestampSecondArray::from(vec![first, last]);
+        let options = CastOptions { safe: false, ..Default::default() };
+        // West of UTC the instant of the last local time is after the last date; east of it, the instant of the
+        // first local time is before the first date. Each is null when safe and an error otherwise, not a panic.
+        for (zone, out_of_range, in_range) in
+            [("-05:00", 1, 0), ("+05:00", 0, 1), ("America/New_York", 1, 0)]
+        {
+            let to = Timestamp(TimeUnit::Second, Some(zone.into()));
+            let cast_to = cast(&readings, &to).unwrap();
+            assert!(cast_to.is_null(out_of_range), "{zone}");
+            assert!(cast_to.is_valid(in_range), "{zone}");
+            assert!(cast_with_options(&readings, &to, &options).is_err(), "{zone}");
+        }
+    }
+
+    #[test]
     fn test_cast_timestamp_to_date32() {
         let array =
             TimestampMillisecondArray::from(vec![Some(864000000005), Some(1545696000001), None])

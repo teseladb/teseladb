@@ -433,7 +433,10 @@ fn resolve_local_offset(tz: &Tz, local: &NaiveDateTime) -> Option<FixedOffset> {
             // Property 1 is what makes the probe resolvable; property 2 is what
             // makes the answer correct. If the probe is still unresolvable, give
             // up and let the caller apply the usual error / null handling.
-            tz.offset_from_local_datetime(&(*local - TimeDelta::hours(24)))
+            //
+            // The probe is taken with the checked form: a reading on the first day there is has no day before it,
+            // and is given up as well (the original's `-` panicked there).
+            tz.offset_from_local_datetime(&local.checked_sub_signed(TimeDelta::try_hours(24)?)?)
                 .earliest()
                 .map(|offset| offset.fix())
         }
@@ -448,7 +451,9 @@ pub(crate) fn adjust_timestamp_to_timezone<T: ArrowTimestampType>(
     let adjust = |o| {
         let local = as_datetime::<T>(o)?;
         let offset = resolve_local_offset(to_tz, &local)?;
-        T::from_naive_datetime(local - offset, None)
+        // A local time on the first or the last day whose instant falls outside the dates there are is a value
+        // out of range (null, or the cast's error), never a panic as the original's `-` was.
+        T::from_naive_datetime(local.checked_sub_offset(offset)?, None)
     };
     let adjusted = if cast_options.safe {
         array.unary_opt::<_, Int64Type>(adjust)

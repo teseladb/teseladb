@@ -505,3 +505,33 @@ fn a_bound_of_a_dynamic_filter_is_the_query_filter_of_the_same_comparison() {
         None
     );
 }
+
+/// 025 FR-067: a fragment's filter rules out the archived files by the conjuncts it can send, each the query filter
+/// of its comparison; the others are left out, so it keeps more, never fewer.
+#[test]
+fn a_fragment_s_filter_sends_the_comparisons_of_its_conjuncts_with_literals() {
+    use teseladb_sql::source::{bound_prefilter, fragment_prefilter};
+    use teseladb_sqlexec::fragment::{ExprSpec, Literal};
+    use teseladb_sqlplan::common::ScalarValue;
+    use teseladb_sqlplan::expr::Operator;
+
+    let source = source(TableKind::Collection);
+    let schema = source.schema();
+    let call = |name: &str, args: Vec<ExprSpec>| ExprSpec::Call { name: name.into(), args };
+    let total = || ExprSpec::Column("total".into());
+    let three = || ExprSpec::Literal(Literal::Int64(3));
+    let ge = call("$>=", vec![total(), three()]);
+    let want = bound_prefilter(&schema, "total", Operator::GtEq, &ScalarValue::Int64(Some(3)));
+    assert_eq!(fragment_prefilter(&schema, &ge), want);
+    // The literal first: the comparison turned around.
+    let le = call("$<=", vec![three(), total()]);
+    assert_eq!(fragment_prefilter(&schema, &le), want);
+    // A conjunct it cannot send is left out; two it can are joined.
+    let other = call("$like", vec![ExprSpec::Column("country".into())]);
+    let both = call("$AND", vec![ge.clone(), call("$AND", vec![other.clone(), ge.clone()])]);
+    let joined = fragment_prefilter(&schema, &both).expect("two conjuncts");
+    assert!(matches!(joined.get("$and"), Some(Value::Array(parts)) if parts.len() == 2));
+    assert_eq!(fragment_prefilter(&schema, &other), None);
+    let null = call("$=", vec![total(), ExprSpec::Literal(Literal::Null)]);
+    assert_eq!(fragment_prefilter(&schema, &null), None);
+}

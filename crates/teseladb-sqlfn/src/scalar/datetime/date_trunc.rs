@@ -3,7 +3,6 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::num::NonZeroI64;
-use std::ops::{Add, Sub};
 use std::rc::Rc;
 use std::str::FromStr;
 
@@ -610,10 +609,12 @@ fn truncate_time_secs(value: i32, granularity: DatePart) -> i32 {
     }
 }
 
-fn _date_trunc_coarse<T>(granularity: DatePart, value: Option<T>) -> Result<Option<T>>
-where
-    T: Datelike + Timelike + Sub<Duration, Output = T> + Copy,
-{
+/// The local time `value` truncated to `granularity`; `None` when the truncated time is out of the dates there are
+/// (the week of the first date starts before it). The original took any type with `-`, which panics past the bounds.
+fn _date_trunc_coarse(
+    granularity: DatePart,
+    value: Option<NaiveDateTime>,
+) -> Result<Option<NaiveDateTime>> {
     let value = match granularity {
         DatePart::Millisecond => value,
         DatePart::Microsecond => value,
@@ -633,7 +634,9 @@ where
             .and_then(|d| d.with_second(0))
             .and_then(|d| d.with_minute(0))
             .and_then(|d| d.with_hour(0))
-            .map(|d| d - TimeDelta::try_seconds(60 * 60 * 24 * d.weekday() as i64).unwrap()),
+            .and_then(|d| {
+                d.checked_sub_signed(TimeDelta::try_seconds(60 * 60 * 24 * d.weekday() as i64)?)
+            }),
         DatePart::Month => value
             .and_then(|d| d.with_nanosecond(0))
             .and_then(|d| d.with_second(0))
@@ -968,7 +971,7 @@ fn timestamp_unit_scale(unit: TimeUnit) -> i64 {
 
 fn _date_trunc_coarse_with_tz(granularity: DatePart, value: DateTime<Tz>) -> Result<Option<i64>> {
     let local = value.naive_local();
-    let truncated = _date_trunc_coarse::<NaiveDateTime>(granularity, Some(local))?;
+    let truncated = _date_trunc_coarse(granularity, Some(local))?;
     let truncated = truncated.and_then(|truncated| {
         match truncated.and_local_timezone(value.timezone()) {
             LocalResult::None => {
@@ -977,11 +980,14 @@ fn _date_trunc_coarse_with_tz(granularity: DatePart, value: DateTime<Tz>) -> Res
                 // this can happen is with historic dates in the America/Sao_Paulo time zone.
                 // To account for this adjust the time by a few hours, convert to local time,
                 // and then adjust the time back.
+                // Shifted with the checked forms: a time next to the first or the last date has no time three
+                // hours away, and then it has no truncation either (the original panicked there).
+                let shift = TimeDelta::try_hours(3)?;
                 truncated
-                    .sub(TimeDelta::try_hours(3).unwrap())
+                    .checked_sub_signed(shift)?
                     .and_local_timezone(value.timezone())
-                    .single()
-                    .map(|v| v.add(TimeDelta::try_hours(3).unwrap()))
+                    .single()?
+                    .checked_add_signed(shift)
             }
             LocalResult::Single(datetime) => Some(datetime),
             LocalResult::Ambiguous(datetime1, datetime2) => {
@@ -2165,5 +2171,28 @@ mod tests {
                 panic!("unexpected column type");
             }
         }
+    }
+
+    #[test]
+    fn a_week_that_starts_before_the_first_date_has_no_truncation_and_no_panic() {
+        use teseladb_columns::time::{Datelike, NaiveDate, NaiveDateTime, Weekday};
+
+        // Each day of the first week of the dates there are: its week starts on the first date at the
+        // earliest, or the truncation is None (an error to the caller), never a panic.
+        for day in 0..7 {
+            let date = NaiveDate::MIN.checked_add_days(teseladb_columns::time::Days::new(day));
+            let at = date.and_then(|d| d.and_hms_opt(12, 0, 0)).expect("a time of the first week");
+            match super::_date_trunc_coarse(DatePart::Week, Some(at)).expect("a truncation") {
+                Some(monday) => {
+                    assert_eq!(monday.weekday(), Weekday::Mon);
+                    assert!(monday >= NaiveDateTime::MIN);
+                }
+                None => assert_ne!(at.weekday(), Weekday::Mon),
+            }
+        }
+        // The last date's week starts within the dates.
+        let last = NaiveDate::MAX.and_hms_opt(23, 59, 59).expect("the last time");
+        let monday = super::_date_trunc_coarse(DatePart::Week, Some(last)).expect("a truncation");
+        assert_eq!(monday.map(|m| m.weekday()), Some(Weekday::Mon));
     }
 }

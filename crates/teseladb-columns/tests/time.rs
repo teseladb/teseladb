@@ -1224,6 +1224,47 @@ mod durations_as_text {
     }
 }
 
+mod instants_at_the_bounds {
+    use teseladb_columns::time::{
+        Datelike, FixedOffset, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Timelike,
+    };
+
+    fn zone(hours: i32) -> FixedOffset {
+        FixedOffset::east_opt(hours * 3_600).expect("under a day")
+    }
+
+    #[test]
+    fn the_local_time_of_an_instant_on_the_first_or_last_date_is_read_a_day_past_them() {
+        // East of UTC the last instant's local time is on the day after the last date; west of it the first
+        // instant's is on the day before the first. Each is read, as the reference reads it, without a panic.
+        let last = zone(14).from_utc_datetime(&NaiveDateTime::MAX);
+        let local = last.naive_local();
+        assert!(local > NaiveDateTime::MAX);
+        assert_eq!((local.hour(), local.minute()), (13, 59));
+        assert_eq!(last.date_naive().year(), NaiveDate::MAX.year() + 1);
+        let first = zone(-14).from_utc_datetime(&NaiveDateTime::MIN);
+        let local = first.naive_local();
+        assert!(local < NaiveDateTime::MIN);
+        assert_eq!(local.hour(), 10);
+        assert_eq!(first.year(), NaiveDate::MIN.year() - 1);
+        // Their text is written too.
+        assert!(!format!("{last} {first:?}").is_empty());
+    }
+
+    #[test]
+    fn a_change_past_the_bounds_is_none_with_the_checked_forms() {
+        let day = TimeDelta::try_days(1).expect("a day");
+        assert_eq!(NaiveDateTime::MAX.checked_add_signed(day), None);
+        assert_eq!(NaiveDateTime::MIN.checked_sub_signed(day), None);
+        assert_eq!(NaiveDateTime::MAX.checked_sub_offset(zone(-1)), None);
+        assert_eq!(NaiveDateTime::MIN.checked_sub_offset(zone(1)), None);
+        let last = zone(5).from_utc_datetime(&NaiveDateTime::MAX);
+        assert_eq!(last.checked_add_signed(day), None);
+        let first = zone(-5).from_utc_datetime(&NaiveDateTime::MIN);
+        assert_eq!(first.checked_sub_signed(day), None);
+    }
+}
+
 mod local_times {
     use teseladb_columns::time::LocalResult;
 

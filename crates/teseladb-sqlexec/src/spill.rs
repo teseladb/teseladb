@@ -176,6 +176,8 @@ pub struct SpillReader {
     consumed: usize,
     max_rows: usize,
     deleted: bool,
+    /// Whether the file stays in the store once read ([`SpillReader::keeping`]).
+    keep: bool,
 }
 
 /// What a reader needs or gives.
@@ -185,7 +187,7 @@ pub enum ReadStep {
     Io(IoRequest),
     /// The rows of the chunk just read, if it completed any.
     Batch(Option<RecordBatch>),
-    /// The file was read and removed.
+    /// The file was read and removed, or read and kept by a [`SpillReader::keeping`].
     Done,
 }
 
@@ -201,7 +203,13 @@ impl SpillReader {
             consumed: 0,
             max_rows: usize::MAX,
             deleted: false,
+            keep: false,
         }
+    }
+
+    /// A reader of the `chunks` chunks of `file` that leaves the file in the store once read, for another pass.
+    pub fn keeping(file: SpillFile, chunks: u32) -> Self {
+        Self { keep: true, ..Self::new(file, chunks) }
     }
 
     /// Whether a request is out and the next call must take its result.
@@ -242,13 +250,19 @@ impl SpillReader {
         if let Some(batch) = self.decode(codec)? {
             return Ok(ReadStep::Batch(Some(batch)));
         }
-        self.waiting = true;
         if self.next < self.chunks {
+            self.waiting = true;
             return Ok(ReadStep::Io(IoRequest::SpillRead { file: self.file, chunk: self.next }));
         }
         if self.consumed < self.carry.len() {
             return Err(error::internal("a spill file ends in the middle of a row"));
         }
+        if self.keep {
+            // The file is read again later; its last reader removes it.
+            self.deleted = true;
+            return Ok(ReadStep::Done);
+        }
+        self.waiting = true;
         Ok(ReadStep::Io(IoRequest::SpillDelete { file: self.file }))
     }
 
@@ -344,6 +358,49 @@ mod tests {
         let back = teseladb_columns::compute::concat_batches(&schema, &out).expect("concat");
         assert_eq!(back, original);
         assert_eq!(store.open_files(), 0, "the file is removed once read");
+    }
+
+    /// Every row `reader` gives, reading through `store`.
+    fn read_all(
+        reader: &mut SpillReader,
+        codec: &SpillCodec,
+        store: &mut MemorySpillStore,
+    ) -> Vec<RecordBatch> {
+        let mut out = Vec::new();
+        let mut result = None;
+        loop {
+            match reader.advance(codec, result.take()).expect("reads") {
+                ReadStep::Io(request) => result = Some(store.execute(request)),
+                ReadStep::Batch(batch) => out.extend(batch),
+                ReadStep::Done => return out,
+            }
+        }
+    }
+
+    #[test]
+    fn a_keeping_reader_leaves_the_file_for_another_pass_and_the_last_reader_removes_it() {
+        let original = batch(5_000, "row ");
+        let codec = SpillCodec::try_new(original.schema()).expect("a codec");
+        let mut bytes = Vec::new();
+        codec.encode_into(&original, &mut bytes).expect("encodes");
+        let mut writer = SpillWriter::default();
+        writer.queue(SpillFile(9), bytes);
+        let mut store = MemorySpillStore::default();
+        let mut result = None;
+        while let Some(request) = writer.advance(result.take()).expect("writes") {
+            result = Some(store.execute(request));
+        }
+        let chunks = writer.chunks_of(SpillFile(9));
+        let schema = original.schema();
+        for _ in 0..2 {
+            let out = read_all(&mut SpillReader::keeping(SpillFile(9), chunks), &codec, &mut store);
+            let back = teseladb_columns::compute::concat_batches(&schema, &out).expect("concat");
+            assert_eq!(back, original);
+            assert_eq!(store.open_files(), 1, "a keeping reader leaves the file");
+        }
+        let out = read_all(&mut SpillReader::new(SpillFile(9), chunks), &codec, &mut store);
+        assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 5_000);
+        assert_eq!(store.open_files(), 0);
     }
 
     #[test]
