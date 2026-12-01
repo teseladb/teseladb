@@ -65,24 +65,6 @@ impl ScalarSubqueryExpr {
         &self.results
     }
 
-    #[deprecated(
-        since = "55.0.0",
-        note = "was only used for proto serialization, which no longer needs it; use `return_field` for type/nullability. It will be removed in 61.0.0 or 6 months after 55.0.0 is released, whichever is longer."
-    )]
-    /// The type of the value.
-    pub fn data_type(&self) -> &DataType {
-        self.field.data_type()
-    }
-
-    #[deprecated(
-        since = "55.0.0",
-        note = "was only used for proto serialization, which no longer needs it; use `return_field` for type/nullability. It will be removed in 61.0.0 or 6 months after 55.0.0 is released, whichever is longer."
-    )]
-    /// Whether the value can be null.
-    pub fn nullable(&self) -> bool {
-        self.field.is_nullable()
-    }
-
     /// Returns the index of this subquery in the shared results container.
     pub fn index(&self) -> SubqueryIndex {
         self.index
@@ -240,6 +222,40 @@ mod tests {
             field.metadata().get("ARROW:extension:name"),
             Some(&"example.extension".to_string())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_subquery_shows_its_value_once_it_ran_and_stays_itself_with_new_children() -> Result<()> {
+        use std::hash::BuildHasher;
+        let hasher = teseladb_hash::Keyed::new(0);
+        let results = ScalarSubqueryResults::new(1);
+        let expr = Rc::new(ScalarSubqueryExpr::new(
+            DataType::Int32,
+            true,
+            SubqueryIndex::new(0),
+            results.clone(),
+        ));
+        assert_eq!(expr.to_string(), "scalar_subquery(<pending>)");
+        assert_eq!(
+            teseladb_sqlplan::physical_common::physical_expr::fmt_sql(expr.as_ref()).to_string(),
+            "(scalar subquery)"
+        );
+
+        results.set(SubqueryIndex::new(0), ScalarValue::Int32(Some(7)))?;
+        assert_eq!(expr.to_string(), "scalar_subquery(7)");
+        assert_eq!(expr.results().get(expr.index()), Some(ScalarValue::Int32(Some(7))));
+        assert_eq!(expr.index(), SubqueryIndex::new(0));
+
+        let twin = ScalarSubqueryExpr::new(DataType::Int32, true, SubqueryIndex::new(0), results);
+        assert_eq!(hasher.hash_one(expr.as_ref()), hasher.hash_one(&twin));
+
+        let properties = expr.get_properties(&[])?;
+        assert_eq!(properties.sort_properties, SortProperties::Singleton);
+
+        let renewed = Rc::clone(&expr).with_new_children(vec![])?;
+        assert_eq!(renewed.to_string(), "scalar_subquery(7)");
+        assert!(renewed.children().is_empty());
         Ok(())
     }
 }
