@@ -125,6 +125,23 @@ pub fn fragments_run() -> (u64, u64) {
     (FRAGMENTS.load(Ordering::Relaxed), CORES.load(Ordering::Relaxed))
 }
 
+/// Leaf fragments this node ran for a coordinator on another node.
+static FROM_OTHER_NODES: AtomicU64 = AtomicU64::new(0);
+
+/// The leaf fragments this node ran since it started for a statement whose coordinator is another node
+/// (`serverStatus.sql.fragmentsFromOtherNodes`): what a leaf placed here from elsewhere leaves behind, however short it
+/// ran, where `serverStatus.sql.fragments` counts only those running when asked.
+pub fn fragments_from_other_nodes() -> u64 {
+    FROM_OTHER_NODES.load(Ordering::Relaxed)
+}
+
+/// Counts a leaf fragment this node `me` runs for `coordinator` when that is another node.
+fn note_leaf_from(coordinator: NodeId, me: NodeId) {
+    if coordinator != me {
+        FROM_OTHER_NODES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Leaf fragments and keyed-stage partitions running on this node now.
 static RUNNING: AtomicU64 = AtomicU64::new(0);
 
@@ -314,6 +331,7 @@ fn run(
     }
     let _running = Running::start();
     FRAGMENTS.fetch_add(1, Ordering::Relaxed);
+    note_leaf_from(coordinator, me);
     if let Some(core) = wait::this_shard().filter(|&core| core < 64) {
         CORES.fetch_or(1 << core, Ordering::Relaxed);
     }
@@ -516,6 +534,19 @@ mod tests {
     use teseladb_sqlexec::fragment::StatementSpec;
 
     use super::*;
+
+    #[test]
+    fn a_leaf_run_for_another_node_s_statement_is_counted_and_one_of_this_node_is_not() {
+        // The counter is the process's: other tests may add to it meanwhile, never take from it.
+        let before = fragments_from_other_nodes();
+        note_leaf_from(NodeId(2), NodeId(1));
+        let after = fragments_from_other_nodes();
+        assert!(after > before, "{before} -> {after}");
+        // Of this node's own statement: not counted. Other tests of this binary run no fragments for another node,
+        // so the counter stays where it was.
+        note_leaf_from(NodeId(1), NodeId(1));
+        assert_eq!(fragments_from_other_nodes(), after);
+    }
 
     #[test]
     fn a_piece_read_away_from_its_fragment_reads_the_replica_its_statement_reads() {

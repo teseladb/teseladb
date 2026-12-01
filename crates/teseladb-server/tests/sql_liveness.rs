@@ -168,9 +168,10 @@ fn placements(nodes: &[NodeProc]) -> String {
             // Where its statements placed their leaves, the leaves it ran for any coordinator and how many of them
             // ended with an error (a leaf placed here that ended at once never shows in `fragments`).
             Some(Value::Document(sql)) => format!(
-                "placed {:?}, ran {:?}, errors {:?}",
+                "placed {:?}, ran {:?} ({:?} for other nodes), errors {:?}",
                 sql.get("replicaPlacement"),
                 sql.get("fragmentsRun"),
+                sql.get("fragmentsFromOtherNodes"),
                 sql.get("fragmentErrors")
             ),
             other => format!("no sql: {other:?}"),
@@ -204,15 +205,22 @@ fn spread_round(
         if let Some(pref) = pref {
             command.push("$readPreference", Value::Document(pref.clone()));
         }
+        let from_others = |i: usize| {
+            sql_status(&mut Client::new(&nodes[i]), "fragmentsFromOtherNodes")
+        };
+        let before: Vec<i64> = (0..nodes.len()).map(from_others).collect();
         let r = c.run(DB, command);
         assert!(ok(&r), "{r:?}");
         let id = cursor_id(&r);
         assert_ne!(id, 0, "the result is larger than its first batch");
         let end = Instant::now() + Duration::from_secs(5);
         while Instant::now() < end {
-            let remote = (0..nodes.len())
-                .filter(|&i| i != coordinator)
-                .find(|&i| sql_status(&mut Client::new(&nodes[i]), "fragments") > 0);
+            // A leaf on a replica may read its part and end between two looks: under a replica preference, a node
+            // that ran a leaf for this coordinator since the statement began counts too (no other statement runs).
+            let ran_one = |i: usize| pref.is_some() && from_others(i) > before[i];
+            let remote = (0..nodes.len()).filter(|&i| i != coordinator).find(|&i| {
+                sql_status(&mut Client::new(&nodes[i]), "fragments") > 0 || ran_one(i)
+            });
             if let Some(remote) = remote {
                 return Some((coordinator, remote, c, id));
             }

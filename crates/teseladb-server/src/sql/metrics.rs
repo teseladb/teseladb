@@ -552,6 +552,7 @@ pub fn status() -> Document {
         // The leaf fragments this node ran since it started, and those of its fragments and partitions that ended
         // with an error, with the last error: a fragment that ended at once shows here, not in `fragments`.
         .with("fragmentsRun", count(crate::sql_host::fragments_run().0))
+        .with("fragmentsFromOtherNodes", count(crate::sql_host::fragments_from_other_nodes()))
         .with("fragmentErrors", {
             let (n, last) = crate::sql_fragments::fragment_errors();
             let d = Document::new().with("count", count(n));
