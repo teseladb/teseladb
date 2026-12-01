@@ -11,7 +11,7 @@ use sql::{Catalogue, env, sorted, tables, text_rows};
 use teseladb_columns::array::{RecordBatch, RecordBatchOptions};
 use teseladb_columns::datatypes::SchemaRef;
 use teseladb_sqlexec::driver::{Driver, Node};
-use teseladb_sqlexec::error::{COMMAND_NOT_SUPPORTED, code_of};
+use teseladb_sqlexec::error::{COMMAND_NOT_SUPPORTED, INTERNAL_ERROR, code_of};
 use teseladb_sqlexec::exchange::{ExchangeReceiver, ExchangeSender, Partitioning};
 use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, OutKind, OutSpec, PartialSpec};
 use teseladb_sqlexec::fragment_expr::node_functions;
@@ -324,6 +324,10 @@ impl LeafFactory for Spread<'_> {
             Some(moved) => cut.on_partitions(moved),
             None => cut.clone(),
         };
+        // Every stage of a cut runs on the same partitions, the cut itself last.
+        let stages = cut.stages();
+        assert!(stages.iter().all(|stage| stage.partitions == cut.partitions));
+        assert!(stages.last().is_some_and(|last| std::ptr::eq(*last, &cut)));
         let mut next = (0, 0);
         let (outputs, _) = self.run_stage(&cut, &mut next)?;
         let mut out = Vec::new();
@@ -889,6 +893,110 @@ fn a_stage_whose_rows_are_spread_by_the_keys_the_next_needs_sends_them_to_its_ow
         }
         assert!(spread.gathered <= rows_of(&catalogue, sql), "{sql}");
     }
+}
+
+#[test]
+fn joins_of_stages_already_spread_by_their_keys_keep_them_in_place_and_give_the_rows_of_one_core() {
+    // Each side of these joins is an aggregation by the join key, a stage whose rows are already spread by it: the
+    // join takes them where they are on one side or both, and hashes only the other.
+    let per_user_events = "(SELECT user_id AS k, count(*) AS c FROM events GROUP BY user_id)";
+    let per_user_pages = "(SELECT user_id AS k, sum(pages) AS p FROM sessions GROUP BY user_id)";
+    let statements = [
+        // Both sides spread by the key, in the same places.
+        format!(
+            "SELECT a.k, a.c, b.p FROM {per_user_events} AS a JOIN {per_user_pages} AS b ON a.k = b.k"
+        ),
+        // The left side spread by the key, the right a table.
+        format!(
+            "SELECT a.k, a.c, u.segment FROM {per_user_events} AS a JOIN users AS u ON u._id = a.k"
+        ),
+        // The right side spread by the key, the left a table.
+        format!("SELECT u.segment, a.c FROM users AS u JOIN {per_user_events} AS a ON a.k = u._id"),
+        // A right join keeps every row of its right side: its rows stay spread by the right keys.
+        format!(
+            "SELECT b.k, a.c, b.p FROM {per_user_events} AS a RIGHT JOIN {per_user_pages} AS b ON a.k = b.k"
+        ),
+        // A full join spreads its rows by nothing.
+        format!(
+            "SELECT a.k, b.k, a.c, b.p FROM {per_user_events} AS a FULL JOIN {per_user_pages} AS b ON a.k = b.k"
+        ),
+        // NOT IN whose probe side is already spread by its key.
+        format!(
+            "SELECT k FROM {per_user_events} AS a WHERE k NOT IN (SELECT user_id FROM sessions WHERE pages > 40)"
+        ),
+        // An aggregation by a key over a join of stages, which keeps the join's rows where they are.
+        format!(
+            "SELECT a.k, count(*) AS n FROM {per_user_events} AS a JOIN {per_user_pages} AS b ON a.k = b.k \
+             WHERE b.p > 10 GROUP BY a.k"
+        ),
+    ];
+    let catalogue = Catalogue::operators();
+    for partitions in layouts() {
+        for sql in &statements {
+            let one_core = sorted(catalogue.rows(sql));
+            assert!(!one_core.is_empty(), "{sql}: the statement gives rows");
+            let (rows, spread) = spread_rows(&catalogue, sql, partitions.clone());
+            assert_eq!(sorted(rows), one_core, "{sql}");
+            assert!(!spread.stages.is_empty(), "{sql}: nothing ran on the partitions");
+        }
+    }
+}
+
+#[test]
+fn a_join_condition_beside_the_keys_spreads_without_chains_unless_both_sides_name_a_column_alike() {
+    // A cluster whose nodes do not all read chained stages spreads a join of two leaves with a condition beside its
+    // keys when the condition's columns have one name each; with a name on both sides it stays at the coordinator.
+    let catalogue = Catalogue::operators();
+    let distinct_names = "SELECT s._id, e.qty FROM sessions AS s JOIN events AS e \
+                          ON e.session_id = s._id AND e.qty > s.pages / 10";
+    let shared_name = "SELECT u._id, s._id FROM users AS u JOIN sessions AS s \
+                       ON s.user_id = u._id AND s._id > u._id";
+    for (sql, spread_by_key) in [(distinct_names, true), (shared_name, false)] {
+        let (rows, plain) = spread_rows_with(&catalogue, sql, layouts()[0].clone(), (false, None));
+        assert_eq!(sorted(rows), sorted(catalogue.rows(sql)), "{sql}");
+        let joins =
+            plain.stages.iter().filter(|stage| matches!(stage.op, StageOp::HashJoin { .. }));
+        assert_eq!(joins.count() > 0, spread_by_key, "{sql}: {:?}", plain.stages);
+    }
+}
+
+#[test]
+fn a_stage_received_with_other_inputs_than_its_own_is_refused_with_its_code() {
+    let catalogue = Catalogue::operators();
+    let sql = "SELECT user_id, count(*) AS n FROM events GROUP BY user_id";
+    let (_, spread) = spread_rows(&catalogue, sql, layouts()[0].clone());
+    let stage = spread
+        .stages
+        .iter()
+        .find(|stage| matches!(stage.op, StageOp::FinalAggregate))
+        .expect("a final aggregation on the partitions")
+        .clone();
+    let functions = node_functions();
+    let config = Rc::new(ConfigOptions::default());
+
+    // Fewer batches than inputs: a broken invariant of the exchange.
+    let Err(error) = stage_operators(&stage, Vec::new(), &functions, &config) else {
+        panic!("a stage without its inputs");
+    };
+    assert_eq!(code_of(&error), Some(INTERNAL_ERROR), "{error}");
+
+    // A final aggregation with no input, or over an input that is not a partial aggregation.
+    let mut no_input = stage.clone();
+    no_input.inputs.clear();
+    let Err(error) = stage_operators(&no_input, Vec::new(), &functions, &config) else {
+        panic!("a final aggregation without an input");
+    };
+    assert!(error.to_string().contains("without a valid input"), "{error}");
+    let mut not_partial = stage.clone();
+    not_partial.inputs[0].source.spec_mut().partial = None;
+    let empty = Node::leaf(Box::new(BatchSource::new(
+        Rc::new(teseladb_columns::datatypes::Schema::empty()),
+        Vec::new(),
+    )));
+    let Err(error) = stage_operators(&not_partial, vec![empty], &functions, &config) else {
+        panic!("a final aggregation over rows");
+    };
+    assert!(error.to_string().contains("input of a final aggregation"), "{error}");
 }
 
 /// The rows `sql` gives on one core.

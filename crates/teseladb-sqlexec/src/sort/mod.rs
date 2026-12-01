@@ -24,6 +24,7 @@ use self::merge::{MergeStep, Merger, RunSource};
 use crate::budget::Budget;
 use crate::cut::{rows_bytes, rows_within};
 use crate::error;
+use crate::error::Invariant;
 use crate::operator::{
     Batch, InputId, Inputs, Operator, SPILL_CHUNK_BYTES, SpillFile, StatementEnv, Step,
 };
@@ -366,7 +367,7 @@ impl SortedMerge {
                 self.fetch,
             )));
         }
-        let merger = self.merger.as_mut().ok_or_else(|| SqlError::Internal("no merger".into()))?;
+        let merger = self.merger.as_mut().invariant("no merger")?;
         Ok(match merger.step(budget, input)? {
             MergeStep::Batch(batch) => Step::Output(batch),
             MergeStep::Io(_) => {

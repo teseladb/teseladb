@@ -7,6 +7,7 @@ use std::fmt::Debug;
 use std::ops::Range;
 use std::rc::Rc;
 
+use crate::error::Invariant;
 use crate::physical_expr::PhysicalExpr;
 
 use teseladb_columns::array::BooleanArray;
@@ -22,7 +23,7 @@ use teseladb_sqlplan::expr::window_state::{
 };
 use teseladb_sqlplan::expr::{Accumulator, PartitionEvaluator, WindowFrame, WindowFrameBound};
 use teseladb_sqlplan::physical_common::sort_expr::PhysicalSortExpr;
-use teseladb_sqlplan::{arrow_error, exec_err, exec_error};
+use teseladb_sqlplan::{arrow_error, exec_err};
 
 use teseladb_sqlplan::common::ordered::IndexMap;
 use teseladb_sqlplan::physical_common::utils::evaluate_expressions_to_arrays;
@@ -164,9 +165,8 @@ pub trait AggregateWindowExpr: WindowExpr {
                     },
                 );
             }
-            let window_state = window_agg_state
-                .get_mut(partition_row)
-                .ok_or_else(|| exec_error!("Cannot find state"))?;
+            let window_state =
+                window_agg_state.get_mut(partition_row).invariant("Cannot find state")?;
             let WindowFn::Aggregate(accumulator) = &mut window_state.window_fn else {
                 unreachable!()
             };

@@ -13,6 +13,7 @@ use teseladb_sqlplan::common::{Result, SqlError};
 
 use crate::budget::Budget;
 use crate::cut::{rows_bytes, rows_within};
+use crate::error::Invariant;
 use crate::operator::{Batch, InputId, Inputs, Operator, StatementEnv, Step};
 use crate::physical_expr::PhysicalExpr;
 
@@ -51,8 +52,7 @@ impl Filter {
         if from + rows < batch.num_rows() {
             self.pending = Some((batch, from + rows));
         }
-        let coalescer =
-            self.coalescer.as_mut().ok_or_else(|| SqlError::Internal("no coalescer".into()))?;
+        let coalescer = self.coalescer.as_mut().invariant("no coalescer")?;
         coalescer.push_batch_with_filter(slice, mask)?;
         Ok(true)
     }

@@ -18,6 +18,7 @@ use teseladb_sqlplan::common::{Result, SqlError};
 use super::JoinType;
 use crate::budget::Budget;
 use crate::error;
+use crate::error::Invariant;
 use crate::operator::{Batch, InputId, Inputs, Operator, StatementEnv, Step};
 use crate::physical_expr::PhysicalExpr;
 
@@ -90,8 +91,7 @@ impl NestedLoopJoin {
 
     /// Pairs the rows `[from, from + rows)` of `left` with every right row.
     fn pair(&mut self, left: &RecordBatch, from: usize, rows: usize) -> Result<()> {
-        let built =
-            self.built.as_ref().ok_or_else(|| SqlError::Internal("no right side".into()))?;
+        let built = self.built.as_ref().invariant("no right side")?;
         let right_rows = built.num_rows();
         let mut pairs: Vec<(u32, Option<u32>)> = Vec::new();
         if right_rows > 0 {
@@ -155,11 +155,7 @@ impl NestedLoopJoin {
                 left,
                 &UInt32Array::from_iter_values(pairs.iter().map(|(row, _)| *row)),
             )?;
-            return Ok(self
-                .out
-                .as_mut()
-                .ok_or_else(|| SqlError::Internal("no coalescer".into()))?
-                .push_batch(kept)?);
+            return Ok(self.out.as_mut().invariant("no coalescer")?.push_batch(kept)?);
         }
         let left_side = take_record_batch(
             left,
@@ -196,10 +192,7 @@ impl NestedLoopJoin {
             columns,
             &RecordBatchOptions::new().with_row_count(Some(pairs.len())),
         )?;
-        self.out
-            .as_mut()
-            .ok_or_else(|| SqlError::Internal("no coalescer".into()))?
-            .push_batch(out)?;
+        self.out.as_mut().invariant("no coalescer")?.push_batch(out)?;
         Ok(())
     }
 

@@ -2,6 +2,7 @@
 //! the levels each spilled partition is merged back through.
 
 use super::*;
+use crate::error::Invariant;
 
 impl HashAggregate {
     /// Gives the partitions in pressure to the temporary store or downstream; true when it wrote something.
@@ -185,10 +186,7 @@ impl HashAggregate {
                         }
                         continue;
                     }
-                    let codec = self
-                        .codec
-                        .as_ref()
-                        .ok_or_else(|| SqlError::Internal("no spill codec".into()))?;
+                    let codec = self.codec.as_ref().invariant("no spill codec")?;
                     // A chunk is decoded in the rows the step pays for, not whole.
                     reader.set_max_rows(usize::try_from(budget.remaining()).unwrap_or(usize::MAX));
                     match reader.advance(codec, input.take_io())? {
