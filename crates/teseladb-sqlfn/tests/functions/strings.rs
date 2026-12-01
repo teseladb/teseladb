@@ -258,3 +258,66 @@ fn case_conversion_handles_letters_beyond_ascii_and_dictionaries() -> Result<()>
     );
     Ok(())
 }
+
+fn some_bytes(value: &[u8]) -> Option<&[u8]> {
+    Some(value)
+}
+
+fn bytes_of(kind: &teseladb_columns::datatypes::DataType, value: Option<&[u8]>) -> ScalarValue {
+    use teseladb_columns::datatypes::DataType;
+    let value = value.map(<[u8]>::to_vec);
+    match kind {
+        DataType::Binary => ScalarValue::Binary(value),
+        DataType::LargeBinary => ScalarValue::LargeBinary(value),
+        _ => ScalarValue::BinaryView(value),
+    }
+}
+
+#[test]
+fn concat_joins_texts_and_bytes_skipping_nulls() -> Result<()> {
+    use teseladb_columns::datatypes::DataType;
+    let concat = string::concat();
+    // Values longer than a view holds inline.
+    let found = call(
+        &concat,
+        vec![
+            array(texts(&DataType::Utf8View, &[Some("abcdefgh"), None])),
+            array(texts(&DataType::Utf8View, &[Some("ijklmnop"), Some("x")])),
+        ],
+        2,
+    )?;
+    assert_eq!(rows(&found), texts(&DataType::Utf8View, &[Some("abcdefghijklmnop"), Some("x")]));
+    for kind in [DataType::Binary, DataType::LargeBinary, DataType::BinaryView] {
+        let with_null = array(vec![bytes_of(&kind, some_bytes(b"ab")), bytes_of(&kind, None)]);
+        let full =
+            array(vec![bytes_of(&kind, some_bytes(b"cd")), bytes_of(&kind, some_bytes(b"ef"))]);
+        let found = call(&concat, vec![with_null, full.clone()], 2)?;
+        assert_eq!(
+            rows(&found),
+            vec![bytes_of(&kind, some_bytes(b"abcd")), bytes_of(&kind, some_bytes(b"ef"))],
+            "{kind}"
+        );
+        let found = call(&concat, vec![full, scalar(bytes_of(&kind, some_bytes(b"!")))], 2)?;
+        assert_eq!(
+            rows(&found),
+            vec![bytes_of(&kind, some_bytes(b"cd!")), bytes_of(&kind, some_bytes(b"ef!"))],
+            "{kind}"
+        );
+        let found = crate::invoke(
+            &concat,
+            vec![
+                scalar(bytes_of(&kind, some_bytes(b"a"))),
+                scalar(bytes_of(&kind, some_bytes(b"b"))),
+            ],
+            1,
+        )?;
+        let ColumnarValue::Scalar(found) = found else { panic!("a scalar") };
+        assert_eq!(found, bytes_of(&kind, some_bytes(b"ab")), "{kind}");
+    }
+    // A number among texts is not a text.
+    assert!(
+        crate::invoke(&concat, vec![scalar(text("a")), scalar(ScalarValue::Int64(Some(5)))], 1)
+            .is_err()
+    );
+    Ok(())
+}

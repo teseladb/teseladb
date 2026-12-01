@@ -141,14 +141,6 @@ impl StageSource {
             Self::Leaf(spec) | Self::Stage(spec) => spec,
         }
     }
-
-    /// The leaf's specification, when a leaf feeds the input.
-    pub fn leaf(&self) -> Option<&FragmentSpec> {
-        match self {
-            Self::Leaf(spec) => Some(spec),
-            Self::Stage(_) => None,
-        }
-    }
 }
 
 /// An input of a keyed stage: the exchange that brings it and what its senders send.
@@ -350,5 +342,68 @@ pub fn resolve_stage_local(out: &OutSpec, partition: u32) -> OutKind {
     match out.kind {
         OutKind::Local(_) => OutKind::Local(partition),
         ref other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use teseladb_columns::datatypes::DataType;
+
+    use super::*;
+
+    fn names(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_name_met_again_takes_its_place_and_a_hash_while_it_is_taken() {
+        assert_eq!(unique(names(&["a", "b", "a"]).into_iter()), names(&["a", "b", "a#2"]));
+        // The second `a` would be `a#2`, which the column before it already is.
+        assert_eq!(unique(names(&["a", "a#2", "a"]).into_iter()), names(&["a", "a#2", "a#2#"]));
+    }
+
+    #[test]
+    fn a_key_travels_by_its_name_only_when_the_name_is_its_own() {
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("v", DataType::Int64, true),
+            Field::new("k", DataType::Int64, true),
+        ]);
+        assert_eq!(key_names(&schema, &[0, 1]), Some(names(&["k", "v"])));
+        // The second `k` is found at the first's place.
+        assert_eq!(key_names(&schema, &[2]), None);
+        assert_eq!(key_names(&schema, &[3]), None);
+    }
+
+    #[test]
+    fn a_local_exchange_of_a_fragment_off_the_partitions_hashes_its_keys_or_goes_to_the_first() {
+        let mut spec = FragmentSpec {
+            statement: StatementSpec::default(),
+            scan: FragmentScan {
+                collection: "db.t".to_owned(),
+                schema_version: 0,
+                start: Vec::new(),
+                end: Vec::new(),
+                columns: vec!["k".to_owned()],
+                types: Vec::new(),
+                limit: None,
+            },
+            filter: None,
+            project: Vec::new(),
+            partial: None,
+            archive: false,
+            out: OutSpec { kind: OutKind::Local(0), keys: Vec::new(), destinations: Vec::new() },
+            batch_rows: 8192,
+            client_batch_rows: None,
+            statistics: false,
+        };
+        let partitions = [(0, 0), (0, 1)];
+        assert_eq!(resolve_local(&spec, &partitions, (0, 1)), OutKind::Local(1));
+        assert_eq!(resolve_local(&spec, &partitions, (5, 5)), OutKind::Local(0));
+        spec.out.keys = vec![ExprSpec::Column("k".to_owned())];
+        assert_eq!(resolve_local(&spec, &partitions, (5, 5)), OutKind::Hash);
+        spec.out.kind = OutKind::Broadcast;
+        assert_eq!(resolve_local(&spec, &partitions, (0, 1)), OutKind::Broadcast);
+        assert_eq!(resolve_stage_local(&spec.out, 3), OutKind::Broadcast);
     }
 }

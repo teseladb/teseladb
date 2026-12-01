@@ -15,10 +15,11 @@ use teseladb_columns::compute::interleave_record_batch;
 use teseladb_columns::datatypes::SchemaRef;
 use teseladb_columns::record_batch::RecordBatch;
 use teseladb_columns::row::Rows;
-use teseladb_sqlplan::common::{Result, SqlError};
+use teseladb_sqlplan::common::Result;
 
 use super::keys::SortKeys;
 use crate::budget::Budget;
+use crate::error::Invariant;
 use crate::operator::{InputId, Inputs, IoRequest, IoResult};
 use crate::spill::{ReadStep, SpillCodec, SpillReader};
 
@@ -140,10 +141,7 @@ impl Merger {
                     None => return Ok(Some(MergeStep::Input(*id))),
                 },
                 RunSource::Disk(reader) => {
-                    let codec = self
-                        .codec
-                        .as_ref()
-                        .ok_or_else(|| SqlError::Internal("no spill codec".into()))?;
+                    let codec = self.codec.as_ref().invariant("no spill codec")?;
                     match reader.advance(codec, io.take())? {
                         ReadStep::Io(request) => return Ok(Some(MergeStep::Io(request))),
                         ReadStep::Batch(None) => return self.load(index, input, None),
@@ -296,8 +294,7 @@ impl Merger {
             }
             budget.charge(1, 0);
             let cursor = &mut self.cursors[winner];
-            let (batch, _, slot) =
-                cursor.current.as_ref().ok_or_else(|| SqlError::Internal("no batch".into()))?;
+            let (batch, _, slot) = cursor.current.as_ref().invariant("no batch")?;
             self.indices.push((*slot, cursor.position));
             cursor.position += 1;
             if cursor.position >= batch.num_rows() {

@@ -27,6 +27,7 @@ use teseladb_sqlplan::common::utils::memory::RecordBatchMemoryCounter;
 use crate::budget::Budget;
 use crate::cut::{rows_bytes, rows_within};
 use crate::error;
+use crate::error::Invariant;
 use crate::operator::{Batch, InputId, Inputs, Operator, StatementEnv, Step};
 use crate::physical_expr::PhysicalExpr;
 use crate::physical_expr::window::WindowExpr;
@@ -232,10 +233,8 @@ impl WindowOperator {
         env: &StatementEnv,
     ) -> Result<Option<Step>> {
         let Some(spill) = &mut self.spill else { return Ok(None) };
-        let codec = self
-            .codec
-            .as_ref()
-            .ok_or_else(|| error::internal("a spilled window partition without its codec"))?;
+        let codec =
+            self.codec.as_ref().invariant("a spilled window partition without its codec")?;
         let reader = spill
             .reader
             .get_or_insert_with(|| SpillReader::new(spill.file, self.writer.chunks_of(spill.file)));

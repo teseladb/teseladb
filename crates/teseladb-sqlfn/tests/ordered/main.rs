@@ -223,3 +223,82 @@ fn percentile_cont_of_untyped_nulls_is_null() -> Result<()> {
     assert!(!call.function.groups_accumulator_supported(call.args()?));
     Ok(())
 }
+
+/// The first or last value of `values` in each of two groups (rows alternate between them), ordered by the
+/// integers 5, 3, 9, 1, or in the order of the rows when the input comes ordered.
+fn first_last_by_group(
+    function: &AggregateUDF,
+    values: ArrayRef,
+    pre_ordered: bool,
+) -> Result<Vec<ScalarValue>> {
+    let function = if pre_ordered {
+        let ordered = Rc::clone(function.inner()).with_beneficial_ordering(true)?;
+        AggregateUDF::new_from_shared_impl(ordered.expect("an ordered form"))
+    } else {
+        AggregateUDF::new_from_shared_impl(Rc::clone(function.inner()))
+    };
+    let kind = values.data_type().clone();
+    let schema = Schema::new(vec![
+        Field::new("c0", kind.clone(), true),
+        Field::new("c1", DataType::Int64, true),
+    ]);
+    let fields: Vec<FieldRef> = vec![Rc::new(Field::new("c0", kind, true))];
+    let exprs: Vec<Rc<dyn PhysicalExpr>> = vec![Rc::new(Column::new("c0", 0))];
+    let order = vec![PhysicalSortExpr {
+        expr: Rc::new(Column::new("c1", 1)),
+        options: SortOptions::default(),
+    }];
+    fn args<'a>(
+        function: &'a AggregateUDF,
+        schema: &'a Schema,
+        fields: &'a [FieldRef],
+        exprs: &'a [Rc<dyn PhysicalExpr>],
+        order: &'a [PhysicalSortExpr],
+    ) -> Result<AccumulatorArgs<'a>> {
+        Ok(AccumulatorArgs {
+            return_field: function.return_field(fields)?,
+            schema,
+            ignore_nulls: false,
+            order_bys: order,
+            is_reversed: false,
+            name: function.name(),
+            is_distinct: false,
+            exprs,
+            expr_fields: fields,
+        })
+    }
+    assert!(
+        function.groups_accumulator_supported(args(&function, &schema, &fields, &exprs, &order)?)
+    );
+    let mut groups =
+        function.create_groups_accumulator(args(&function, &schema, &fields, &exprs, &order)?)?;
+    let ordering: ArrayRef = Rc::new(Int64Array::from(vec![5, 3, 9, 1]));
+    groups.update_batch(&[values, ordering], &[0, 1, 0, 1], None, 2)?;
+    assert!(groups.size() > 0);
+    let result = groups.evaluate(teseladb_sqlplan::expr::EmitTo::All)?;
+    (0..2).map(|row| ScalarValue::try_from_array(result.as_ref(), row)).collect()
+}
+
+#[test]
+fn first_and_last_values_of_groups_follow_their_ordering_or_the_rows() -> Result<()> {
+    let first = aggregate::first_last::first_value_udaf();
+    let last = aggregate::first_last::last_value_udaf();
+    let ints = || -> ArrayRef { Rc::new(Int64Array::from(vec![5, 3, 9, 1])) };
+    let texts = || -> ArrayRef {
+        Rc::new(teseladb_columns::array::StringArray::from(vec!["e", "c", "i", "a"]))
+    };
+    let int = |v: i64| ScalarValue::Int64(Some(v));
+    let text = |v: &str| ScalarValue::Utf8(Some(v.to_string()));
+    assert_eq!(first_last_by_group(&first, ints(), false)?, vec![int(5), int(1)]);
+    assert_eq!(first_last_by_group(&last, ints(), false)?, vec![int(9), int(3)]);
+    assert_eq!(first_last_by_group(&first, texts(), false)?, vec![text("e"), text("a")]);
+    assert_eq!(first_last_by_group(&last, texts(), false)?, vec![text("i"), text("c")]);
+    assert_eq!(first_last_by_group(&first, ints(), true)?, vec![int(5), int(3)]);
+    assert_eq!(first_last_by_group(&last, texts(), true)?, vec![text("i"), text("a")]);
+    let shown = aggregate::first_last::first_value(col("a"), vec![]).to_string();
+    assert!(shown.starts_with("first_value("), "{shown}");
+    let shown =
+        aggregate::first_last::last_value(col("a"), vec![col("b").sort(true, false)]).to_string();
+    assert!(shown.starts_with("last_value("), "{shown}");
+    Ok(())
+}

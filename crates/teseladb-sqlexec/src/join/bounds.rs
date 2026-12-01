@@ -15,6 +15,7 @@ use teseladb_columns::row::{OwnedRow, RowConverter, SortField};
 use teseladb_sqlplan::common::{Result, ScalarValue, SqlError};
 
 use super::{BuildSide, JoinType};
+use crate::error::Invariant;
 
 /// The most distinct values of a build key column that travel as a list besides its bounds: the original's
 /// `hash_join_inlist_pushdown_max_distinct_values`.
@@ -169,8 +170,7 @@ impl BoundsTracker {
             .map(|(column, name)| {
                 let value = |row: &OwnedRow| -> Result<ScalarValue> {
                     let arrays = column.converter.convert_rows([row.row()])?;
-                    let array =
-                        arrays.first().ok_or_else(|| SqlError::Internal("a key row".into()))?;
+                    let array = arrays.first().invariant("a key row")?;
                     ScalarValue::try_from_array(array, 0)
                 };
                 let values = match &column.values {

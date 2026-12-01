@@ -40,6 +40,7 @@ use teseladb_sqlplan::common::utils::compare_rows;
 use teseladb_sqlplan::common::{Result, ScalarValue, SqlError};
 use teseladb_sqlplan::expr::Accumulator;
 
+use crate::error::Invariant;
 use crate::physical_expr::PhysicalExpr;
 use crate::physical_expr::window::{
     AggregateWindowExpr, PlainAggregateWindowExpr, SlidingAggregateWindowExpr, WindowExpr,
@@ -157,8 +158,7 @@ struct Plan {
 
 impl Plan {
     fn try_new(expr: &Rc<dyn WindowExpr>, schema: &SchemaRef) -> Result<Self> {
-        let kind = kind_of(expr)
-            .ok_or_else(|| SqlError::Internal("a window function that cannot spill".into()))?;
+        let kind = kind_of(expr).invariant("a window function that cannot spill")?;
         let aggregate: Option<&dyn AggregateWindowExpr> =
             match expr.as_any().downcast_ref::<PlainAggregateWindowExpr>() {
                 Some(plain) => Some(plain),
@@ -228,13 +228,11 @@ impl Plan {
             .evaluate_args(batch)?
             .into_iter()
             .next()
-            .ok_or_else(|| SqlError::Internal("a window function without its value".into()))
+            .invariant("a window function without its value")
     }
 
     fn accumulator(&mut self) -> Result<&mut Box<dyn Accumulator>> {
-        self.accumulator
-            .as_mut()
-            .ok_or_else(|| SqlError::Internal("a window aggregate without its accumulator".into()))
+        self.accumulator.as_mut().invariant("a window aggregate without its accumulator")
     }
 
     /// First pass: the aggregates take every row of the partition, `last_value` its last row, and the ends of the
@@ -290,7 +288,7 @@ impl Plan {
                 .order_by_columns(batch)?
                 .into_iter()
                 .next()
-                .ok_or_else(|| SqlError::Internal("a RANGE frame without its order".into()))?;
+                .invariant("a RANGE frame without its order")?;
             order.push(column.values);
         }
         if self.picked.is_some() || self.picker.is_some() {
@@ -531,10 +529,7 @@ impl Queue {
         let mut pieces = Vec::new();
         let mut left = rows;
         while left > 0 {
-            let part = self
-                .parts
-                .pop_front()
-                .ok_or_else(|| SqlError::Internal("window values missing".into()))?;
+            let part = self.parts.pop_front().invariant("window values missing")?;
             if part.len() > left {
                 pieces.push(part.slice(0, left));
                 self.parts.push_front(part.slice(left, part.len() - left));
@@ -675,10 +670,7 @@ impl SpilledPartition {
         let mut pieces = Vec::new();
         let mut left = count;
         while left > 0 {
-            let batch = self
-                .waiting
-                .pop_front()
-                .ok_or_else(|| SqlError::Internal("window rows missing".into()))?;
+            let batch = self.waiting.pop_front().invariant("window rows missing")?;
             if batch.num_rows() > left {
                 pieces.push(batch.slice(0, left));
                 self.waiting.push_front(batch.slice(left, batch.num_rows() - left));

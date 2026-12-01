@@ -2,6 +2,7 @@
 //! build side without a match are given at the end for the outer kinds.
 
 use super::*;
+use crate::error::Invariant;
 
 impl HashJoin {
     pub(super) fn output_batch(
@@ -215,8 +216,7 @@ impl HashJoin {
     }
 
     pub(super) fn push_out(&mut self, batch: Batch) -> Result<()> {
-        let coalescer =
-            self.out.as_mut().ok_or_else(|| SqlError::Internal("no coalescer".into()))?;
+        let coalescer = self.out.as_mut().invariant("no coalescer")?;
         coalescer.push_batch(batch)?;
         while let Some(batch) = coalescer.next_completed_batch() {
             self.ready.push_back(batch);

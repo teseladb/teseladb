@@ -18,6 +18,7 @@ use teseladb_columns::datatypes::{Field, FieldRef, Schema, SchemaRef};
 use teseladb_sqlplan::common::{Result, SqlError};
 
 use crate::aggregate::AggregateMode;
+use crate::error::Invariant;
 use crate::join::BuildSide;
 use crate::physical_expr::PhysicalExpr;
 use crate::physical_expr::expressions::Column;
@@ -419,10 +420,8 @@ impl Cutter<'_> {
             OperatorSpec::ScalarSubqueries { .. } => {
                 // Each subquery is gathered at a coordinator stage that ends by filling its slot; the plan that
                 // reads the slots goes on.
-                let (main, subqueries) = plan
-                    .inputs
-                    .split_last()
-                    .ok_or_else(|| SqlError::Internal("scalar subqueries without a plan".into()))?;
+                let (main, subqueries) =
+                    plan.inputs.split_last().invariant("scalar subqueries without a plan")?;
                 for subquery in subqueries {
                     let part = self.cut(subquery)?;
                     self.gathered(part.stage, op.clone());
