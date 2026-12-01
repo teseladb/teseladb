@@ -347,6 +347,14 @@ impl TxnDriver {
             };
             let Some(c) = w.paused_core(node, self.core) else { continue };
             for g in [self.ranges.0, self.ranges.1] {
+                // A replica whose snapshot waits for its data keeps the state machine it had while
+                // its LSM is cleared and the snapshot's data ingested (data_ship): its counts are
+                // those of its old state, and say nothing of what the LSM holds until the snapshot
+                // is restored (seed 3 of `special-collections`: the isolated leader, back with
+                // its counts at entry 8, was compared with its range already cleared).
+                if c.awaited_snapshot(g).is_some() {
+                    continue;
+                }
                 let Some(NodeSm::Range(sm)) = c.state_machine(g) else { continue };
                 match doc_counts::check(g, sm, &lsm) {
                     Ok(Checked::Compared) => self.counts_compared += 1,
@@ -378,6 +386,16 @@ impl TxnDriver {
         let newest = Hlc { physical: u64::MAX, logical: u32::MAX };
         let below = Hlc { physical: u64::MAX, logical: u32::MAX - 1 };
         for node in 0..self.nodes {
+            let flushed = w.nodes[node as usize].cores[self.core as usize]
+                .lsm
+                .as_ref()
+                .and_then(|l| l.try_borrow().ok().map(|l| l.flushed_index(self.ranges.0)));
+            let state = w
+                .paused_core(node, self.core)
+                .map(|c| (c.awaited_snapshot(self.ranges.0).is_some(), c.status(self.ranges.0)));
+            let line =
+                format!("keys n{node} flushed {flushed:?} (awaited snapshot, status) {state:?}");
+            w.trace.note(now, &line);
             let Some(lsm) = w.nodes[node as usize].cores[self.core as usize].lsm.clone() else {
                 w.trace.note(now, &format!("keys n{node}: no LSM open"));
                 continue;
