@@ -111,12 +111,13 @@ con piezas de columnas fijadas en todos los nodos, bajar `featureCompatibilityVe
 sin ellas, espera a que las compactaciones las quiten.
 
 ```sh
-docker pull teseladb/teseladb@sha256:<resumen de la 0.2.2>
-UPGRADE_OLD_IMAGE=teseladb/teseladb@sha256:<resumen> TESELADB_LINUX_VOLUME=teseladb-linux-target-558572327 \
+docker pull teseladb/teseladb@sha256:59e6b38870d24deea73158c118533de28255373a07bc0535711eaef71c568e4e
+TESELADB_LINUX_VOLUME=teseladb-linux-target-558572327 \
   scripts/upgrade-check.sh                       # construye teseladb/teseladb:upgrade-local y corre la prueba
-UPGRADE_NEW_IMAGE=teseladb/teseladb:upgrade-local UPGRADE_OLD_IMAGE=… scripts/upgrade-check.sh --keep
+UPGRADE_NEW_IMAGE=teseladb/teseladb:upgrade-local scripts/upgrade-check.sh --keep
 ```
 
-No descarga nada: la imagen de la 0.2.2 va por su resumen y tiene que estar ya en el Docker local. Usa la red
+No descarga nada: la imagen de la 0.2.2 va fijada por su resumen en el script (`UPGRADE_OLD_IMAGE` la cambia, también
+por resumen) y tiene que estar ya en el Docker local. Usa la red
 `teseladb-upgrade` (172.30.23.0/24), los volúmenes `teseladb-upgrade-data-1..3` y los puertos 27331 a 27333 de
 127.0.0.1, y los quita al terminar salvo con `--keep`.
