@@ -1,5 +1,6 @@
 //! 025 FR-052 (T110): the bounds of a hash join's build side reach the leaf fragments that still read its probe side,
-//! which pass over the blocks whose zone maps fall outside them (`teseladb_sql_blocks_total{kind="pruned"}`) and drop
+//! which pass over the blocks whose zone maps fall outside them (`teseladb_sql_blocks_total{kind="pruned"}` where a
+//! view serves the part, `kind="core_pruned"` where the range's core reads it at the statement's mark) and drop
 //! the rows outside them as they read them; the join gives the rows it gives without them.
 //!
 //! The probe table is larger than the credit of its exchange (`sqlExchangeCreditBytes` at its least), so its
@@ -157,15 +158,22 @@ fn first(c: &mut Client, sql: &str) -> Value {
     batch(&r, "firstBatch").into_iter().next().unwrap_or_else(|| panic!("{sql}: no row"))
 }
 
-/// The blocks the node's statements ruled out by their zone maps, as `/metrics` gives them.
+/// The blocks the node's statements ruled out by their zone maps, as `/metrics` gives them: those a view passed over
+/// where the fragment read (`kind="pruned"`) and those a range's core passed over for the fragment's filter, reading
+/// a part at the statement's mark the view did not serve (`kind="core_pruned"`). Both are the probe side's fragments
+/// ruling out blocks (025 FR-052); which one reads a part depends on whether the view applied the mark yet.
 #[cfg(target_os = "linux")]
 fn pruned() -> u64 {
     let mut out = String::new();
     teseladb_server::sql::metrics::render(&mut out);
-    out.lines()
-        .find_map(|line| line.strip_prefix("teseladb_sql_blocks_total{kind=\"pruned\"} "))
-        .and_then(|n| n.trim().parse().ok())
-        .unwrap_or_else(|| panic!("no pruned blocks in {out}"))
+    let kind = |name: &str| {
+        let prefix = format!("teseladb_sql_blocks_total{{kind=\"{name}\"}} ");
+        out.lines()
+            .find_map(|line| line.strip_prefix(prefix.as_str()))
+            .and_then(|n| n.trim().parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("no {name} blocks in {out}"))
+    };
+    kind("pruned") + kind("core_pruned")
 }
 
 /// The join's answer, with every key of the build side matched once.
@@ -174,8 +182,8 @@ fn joined_sum() -> i64 {
     (FIRST..FIRST + BUILD).map(|k| k * 10).sum()
 }
 
-/// Runs the join until its probe fragments skipped blocks (the views serve a statement's mark once a statement asked
-/// them to close their marks), checking its answer each time; then the joins whose rows a filter must not change.
+/// Runs the join until its probe fragments skipped blocks, at a view or at a range's core ([`pruned`]), checking its
+/// answer each time; then the joins whose rows a filter must not change.
 #[cfg(target_os = "linux")]
 fn check_joins(c: &mut Client) {
     let sql = "SELECT count(*) AS n, sum(p.v) AS s FROM p JOIN b ON p.k = b.k";
