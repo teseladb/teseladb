@@ -284,34 +284,7 @@ where
     match &args[0] {
         ColumnarValue::Array(a) => match a.data_type() {
             DataType::Utf8View | DataType::LargeUtf8 | DataType::Utf8 => {
-                // validate the column types
-                for (pos, arg) in args.iter().enumerate() {
-                    match arg {
-                        ColumnarValue::Array(arg) => match arg.data_type() {
-                            DataType::Utf8View | DataType::LargeUtf8 | DataType::Utf8 => {
-                                // all good
-                            }
-                            other => {
-                                return exec_err!(
-                                    "Unsupported data type {other:?} for function {name}, arg # {pos}"
-                                );
-                            }
-                        },
-                        ColumnarValue::Scalar(arg) => {
-                            match arg.data_type() {
-                                DataType::Utf8View | DataType::LargeUtf8 | DataType::Utf8 => {
-                                    // all good
-                                }
-                                other => {
-                                    return exec_err!(
-                                        "Unsupported data type {other:?} for function {name}, arg # {pos}"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-
+                // Every caller checks with `validate_data_types` that the arguments after the first are texts.
                 let result = strings_to_primitive_function::<O, _, _>(args, op, op2, name)?;
                 Ok(ColumnarValue::Array(Rc::new(with_return_type(result, dt)?)))
             }
@@ -370,9 +343,8 @@ where
 /// argument and if not successful continues with first and third, first and fourth,
 /// etc until the result was successful or no more arguments are present.
 /// # Errors
-/// This function errors iff:
-/// * the number of arguments is not > 1 or
-/// * the function `op` errors for all input
+/// This function errors iff the function `op` errors for all input. Its only caller, `handle_multiple`, is called
+/// with two arguments or more.
 pub(crate) fn strings_to_primitive_function<O, F, F2>(
     args: &[ColumnarValue],
     op: F,
@@ -384,14 +356,6 @@ where
     F: Fn(&str, &str) -> Result<O::Native>,
     F2: Fn(O::Native) -> O::Native,
 {
-    if args.len() < 2 {
-        return exec_err!(
-            "{:?} args were supplied but {} takes 2 or more arguments",
-            args.len(),
-            name
-        );
-    }
-
     match &args[0] {
         ColumnarValue::Array(a) => match a.data_type() {
             DataType::Utf8View => {
@@ -417,7 +381,7 @@ where
                 )
             }
             other => exec_err!(
-                "Unsupported data type {other:?} for function substr,\
+                "Unsupported data type {other:?} for function {name},\
                     expected Utf8View, Utf8 or LargeUtf8."
             ),
         },

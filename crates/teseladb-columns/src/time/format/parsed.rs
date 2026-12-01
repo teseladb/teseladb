@@ -485,8 +485,8 @@ impl Parsed {
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{
-        Datelike, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset,
-        ParseError, Parsed, TimeZone, Timelike, Weekday,
+        FixedOffset, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset, ParseError, Parsed,
+        TimeZone, Timelike, Weekday,
     };
 
     const HOUR: i32 = 3_600;

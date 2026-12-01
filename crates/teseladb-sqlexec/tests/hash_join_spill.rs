@@ -308,7 +308,8 @@ fn build_rows_that_never_fit_are_split_to_the_last_level_and_joined_there_in_chu
         };
         let what = format!("{kind:?} building {build:?}, null aware {null_aware}");
         let alone = matches!(kind, JoinType::Semi | JoinType::Anti);
-        for units in BUDGETS {
+        // One unit a step yields between every read of the stretches being split and joined.
+        for units in [Some(1), Some(97), None] {
             let (out, spilled) =
                 run(&none, &mut join(kind, left, right, build, null_aware), units, &what);
             assert!(spilled, "{what}, {units:?} units: nothing was spilled");
