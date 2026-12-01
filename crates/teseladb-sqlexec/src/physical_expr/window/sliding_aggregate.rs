@@ -9,9 +9,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use crate::physical_expr::aggregate::AggregateFunctionExpr;
-use crate::physical_expr::window::window_expr::{
-    AggregateWindowExpr, WindowEvalContext, filter_array,
-};
+use crate::physical_expr::window::window_expr::{AggregateWindowExpr, filter_array};
 use crate::physical_expr::window::{PartitionBatches, PartitionWindowAggStates, WindowExpr};
 use crate::physical_expr::{PhysicalExpr, expressions::PhysicalSortExpr};
 
@@ -28,28 +26,20 @@ use teseladb_sqlplan::expr::{Accumulator, WindowFrame};
 #[derive(Debug)]
 pub struct SlidingAggregateWindowExpr {
     aggregate: Rc<AggregateFunctionExpr>,
-    partition_by: Vec<Rc<dyn PhysicalExpr>>,
     order_by: Vec<PhysicalSortExpr>,
     window_frame: Rc<WindowFrame>,
     filter: Option<Rc<dyn PhysicalExpr>>,
 }
 
 impl SlidingAggregateWindowExpr {
-    /// Create a new (sliding) aggregate window function expression.
+    /// Create a new (sliding) aggregate window function expression, over one partition at a time.
     pub fn new(
         aggregate: Rc<AggregateFunctionExpr>,
-        partition_by: &[Rc<dyn PhysicalExpr>],
         order_by: &[PhysicalSortExpr],
         window_frame: Rc<WindowFrame>,
         filter: Option<Rc<dyn PhysicalExpr>>,
     ) -> Self {
-        Self {
-            aggregate,
-            partition_by: partition_by.to_vec(),
-            order_by: order_by.to_vec(),
-            window_frame,
-            filter,
-        }
+        Self { aggregate, order_by: order_by.to_vec(), window_frame, filter }
     }
 }
 
@@ -84,13 +74,8 @@ impl WindowExpr for SlidingAggregateWindowExpr {
         &self,
         partition_batches: &PartitionBatches,
         window_agg_state: &mut PartitionWindowAggStates,
-        eval_ctx: &WindowEvalContext<'_>,
     ) -> Result<()> {
-        self.aggregate_evaluate_stateful(partition_batches, window_agg_state, eval_ctx)
-    }
-
-    fn partition_by(&self) -> &[Rc<dyn PhysicalExpr>] {
-        &self.partition_by
+        self.aggregate_evaluate_stateful(partition_batches, window_agg_state)
     }
 
     fn order_by(&self) -> &[PhysicalSortExpr] {
