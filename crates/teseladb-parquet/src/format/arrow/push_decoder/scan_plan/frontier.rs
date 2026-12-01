@@ -104,16 +104,19 @@ impl QueuedRowGroups {
         self.queue.global_selection_is_exhausted()
     }
 
-    /// Remove the front row group and return its local selection.
-    fn pop_front_selection(&mut self, row_count: usize) -> Option<RowSelection> {
-        if let Some(row_group_idx) = self.queue.front() {
-            match self.counts.get_mut(&row_group_idx) {
-                Some(1) => {
-                    self.counts.remove(&row_group_idx);
-                }
-                Some(count) => *count -= 1,
-                None => debug_assert!(false, "row group {row_group_idx} is queued but not counted"),
+    /// Remove the front row group, `row_group_idx` as [`Self::front`] gave
+    /// it, and return its local selection.
+    fn pop_front_selection(
+        &mut self,
+        row_group_idx: usize,
+        row_count: usize,
+    ) -> Option<RowSelection> {
+        match self.counts.get_mut(&row_group_idx) {
+            Some(1) => {
+                self.counts.remove(&row_group_idx);
             }
+            Some(count) => *count -= 1,
+            None => debug_assert!(false, "row group {row_group_idx} is queued but not counted"),
         }
         self.queue.pop_front_selection(row_count)
     }
@@ -345,7 +348,7 @@ impl RowGroupFrontier {
             }
 
             let row_count = self.parquet_metadata.row_group_num_rows(row_group_idx)?;
-            let selection = self.queued.pop_front_selection(row_count);
+            let selection = self.queued.pop_front_selection(row_group_idx, row_count);
             let (selection, selected_rows) = match selection {
                 Some(selection) => {
                     let selected_rows = selection.row_count();
@@ -395,7 +398,7 @@ mod tests {
         assert_eq!(all_row_groups.len(), 2);
         assert_eq!(all_row_groups.front(), Some(0));
         assert!(!all_row_groups.global_selection_is_exhausted());
-        assert!(all_row_groups.pop_front_selection(200).is_none());
+        assert!(all_row_groups.pop_front_selection(0, 200).is_none());
         assert_eq!(all_row_groups.front(), Some(1));
         all_row_groups.clear();
         assert_eq!(all_row_groups.len(), 0);
@@ -418,7 +421,7 @@ mod tests {
             global_plan(Some(vec![0, 1]), Some(global_selection)),
         )
         .unwrap();
-        let first = global.pop_front_selection(200).unwrap();
+        let first = global.pop_front_selection(0, 200).unwrap();
         assert_eq!(first.row_count(), 5);
         assert!(!global.global_selection_is_exhausted());
         assert!(matches!(
@@ -440,7 +443,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(local.front(), Some(1));
-        assert_eq!(local.pop_front_selection(200).unwrap().row_count(), 3);
+        assert_eq!(local.pop_front_selection(1, 200).unwrap().row_count(), 3);
         assert!(!local.global_selection_is_exhausted());
         assert!(matches!(
             local.into_plan(),

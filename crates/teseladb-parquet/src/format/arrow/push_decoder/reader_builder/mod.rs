@@ -342,19 +342,17 @@ impl RowGroupReaderBuilder {
     }
 
     /// Setup this reader to read the next row group
+    ///
+    /// The only caller, `RemainingRowGroups::try_next_reader`, calls it when
+    /// [`Self::has_active_row_group`] is false, so the state it replaces is
+    /// always `Finished`.
     pub(crate) fn next_row_group(
         &mut self,
         row_group_idx: usize,
         row_count: usize,
         selection: Option<RowSelection>,
         budget: RowBudget,
-    ) -> Result<(), ParquetError> {
-        let state = self.take_state()?;
-        if !matches!(state, RowGroupDecoderState::Finished) {
-            return Err(ParquetError::General(format!(
-                "Internal Error: next_row_group called while still reading a row group. Expected Finished state, got {state:?}"
-            )));
-        }
+    ) {
         let plan_builder = ReadPlanBuilder::new(self.batch_size)
             .with_selection(selection)
             .with_row_selection_policy(self.row_selection_policy);
@@ -362,7 +360,6 @@ impl RowGroupReaderBuilder {
         let row_group_info = RowGroupInfo { row_group_idx, row_count, plan_builder, budget };
 
         self.state = Some(RowGroupDecoderState::Start { row_group_info });
-        Ok(())
     }
 
     /// Try to build the next `ParquetRecordBatchReader` for the active row group.

@@ -184,8 +184,11 @@ impl RemainingRowGroups {
     /// queue reads it again. The reader of the row group holds its own
     /// copies of the bytes that it reads.
     fn release_row_group(&mut self, row_group_idx: Option<usize>) {
-        if let Some(row_group_idx) = row_group_idx
-            && !self.frontier.is_queued(row_group_idx)
+        // `row_group_idx` is the active row group's, which `try_next_reader`
+        // always has when it builds; only a row group that is not queued
+        // again is released.
+        if let Some(row_group_idx) =
+            row_group_idx.filter(|row_group_idx| !self.frontier.is_queued(*row_group_idx))
         {
             self.row_group_reader_builder.release_row_group(row_group_idx);
         }
@@ -212,7 +215,7 @@ impl RemainingRowGroups {
                             row_count,
                             selection,
                             budget,
-                        )?;
+                        );
                     }
                     None => return Ok(DecodeResult::Finished),
                 }

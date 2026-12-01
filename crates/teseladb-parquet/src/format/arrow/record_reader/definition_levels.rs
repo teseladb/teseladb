@@ -667,6 +667,51 @@ mod tests {
         assert_eq!(result, None);
     }
 
+    /// A decoder over `bytes`, read as RLE levels of bit width 1.
+    fn packed_decoder(bytes: &[u8]) -> PackedDecoder {
+        let mut decoder = PackedDecoder::new();
+        decoder.set_data(Encoding::RLE, Bytes::from(bytes.to_vec()));
+        decoder
+    }
+
+    #[test]
+    fn packed_decoder_reports_truncated_and_overlong_headers() {
+        let mut decoded = BooleanBufferBuilder::new(8);
+
+        // A run of 2 whose value byte is missing.
+        let err = packed_decoder(&[0x04]).read(&mut decoded, 2).unwrap_err().to_string();
+        assert!(err.contains("whilst decoding definition levels rle value"), "{err}");
+
+        // A header that continues past the end of the data.
+        let err = packed_decoder(&[0x80]).read(&mut decoded, 2).unwrap_err().to_string();
+        assert!(err.contains("whilst decoding definition levels rle header"), "{err}");
+
+        // A header longer than ten bytes.
+        let err = packed_decoder(&[0x80; 11]).read(&mut decoded, 2).unwrap_err().to_string();
+        assert!(err.contains("too many bytes for VLQ"), "{err}");
+        assert!(decoded.is_empty());
+    }
+
+    #[test]
+    fn packed_decoder_stops_at_the_end_of_its_data() {
+        // No data: nothing to consume, read or skip.
+        let mut empty = packed_decoder(&[]);
+        assert_eq!(empty.try_consume_all_valid(4).unwrap(), None);
+        let mut decoded = BooleanBufferBuilder::new(4);
+        assert_eq!(empty.read(&mut decoded, 4).unwrap(), 0);
+        assert_eq!(empty.skip(4).unwrap(), (0, 0));
+
+        // A run of 2 valid levels, then the data ends.
+        let mut valid = packed_decoder(&[0x04, 0x01]);
+        assert_eq!(valid.read(&mut decoded, 5).unwrap(), 2);
+        assert_eq!(decoded.len(), 2);
+        assert!(decoded.get_bit(0) && decoded.get_bit(1));
+
+        // A run of 2 null levels: skipping counts levels but no values.
+        let mut nulls = packed_decoder(&[0x04, 0x00]);
+        assert_eq!(nulls.skip(5).unwrap(), (0, 2));
+    }
+
     #[test]
     fn test_packed_decoder_invalid_run_len() {
         let mut writer = BitWriter::new(16);
