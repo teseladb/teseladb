@@ -62,8 +62,9 @@ fn budget() -> Budget {
     )
 }
 
-/// A statement of pieces and what the mapper must give for it.
-fn pieces(rng: &mut StdRng) -> (String, String) {
+/// A statement of pieces, what the mapper must give for it, and whether it holds a placeholder (a `?` piece of its
+/// own, not one inside a quote or a dollar quote, nor an escaped `??`).
+fn pieces(rng: &mut StdRng) -> (String, String, bool) {
     let numbers_already = rng.random_bool(0.1);
     let (mut text, mut expected) = (Vec::new(), Vec::new());
     let mut number = 0;
@@ -91,7 +92,7 @@ fn pieces(rng: &mut StdRng) -> (String, String) {
     let text = text.join(" ");
     let changes = text.split(' ').any(|piece| piece == "?" || piece == "??");
     let expected = if numbers_already || !changes { text.clone() } else { expected.join(" ") };
-    (text, expected)
+    (text, expected, number > 0)
 }
 
 fn random_text(rng: &mut StdRng) -> String {
@@ -107,11 +108,13 @@ fn a_statement_of_known_pieces_is_numbered_as_its_pieces_say() {
         CASES,
         || start.elapsed(),
         |rng: &mut StdRng| {
-            let (text, expected) = pieces(rng);
+            let (text, expected, placeholder) = pieces(rng);
             let out = numbered(&text);
             assert_eq!(out, expected, "{text:?}");
-            // With a placeholder, what it gives numbers its parameters: mapped again, it stays as it is.
-            if text.split(' ').any(|piece| piece == "?") {
+            // With a placeholder, what it gives numbers its parameters: mapped again, it stays as it is. Without one,
+            // an escaped `??` came out as a `?`, which a second mapping reads as a placeholder, as the drivers do: the
+            // escape holds for one pass.
+            if placeholder {
                 assert!(matches!(numbered(&out), Cow::Borrowed(_)), "{text:?} gave {out:?}");
             }
         },
@@ -171,8 +174,8 @@ fn damaged_statements_of_pieces_are_numbered_without_a_panic() {
         CASES,
         || start.elapsed(),
         |rng: &mut StdRng| {
-            let (a, _) = pieces(rng);
-            let (b, _) = pieces(rng);
+            let (a, _, _) = pieces(rng);
+            let (b, _, _) = pieces(rng);
             let damaged = fuzz::damage(rng, a.as_bytes(), 4, b.as_bytes());
             let text = String::from_utf8_lossy(&damaged);
             if let Cow::Borrowed(same) = numbered(&text) {
