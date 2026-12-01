@@ -97,6 +97,8 @@ fn start_with(max: Option<usize>) -> Node {
     };
     let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
+    // A secured node answers `serverStatus` to a signed-in client only: its own handle says when the SQL gates open.
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     node
 }
 

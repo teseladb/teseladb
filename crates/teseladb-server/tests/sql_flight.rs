@@ -12,7 +12,7 @@ mod flight_client;
 
 use std::net::SocketAddr;
 
-use common::{Client, READY, config, ok};
+use common::{Client, READY, config, ok, wait_sql_ready_with};
 use flight_client::{Answered, H2};
 use teseladb_bson::{Document, Value};
 use teseladb_columns::array::{Array, Int64Array, RecordBatch, StringArray};
@@ -39,6 +39,7 @@ fn node() -> Node {
     let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
     let mut c = Client::new(&node);
+    wait_sql_ready_with(&mut c);
     let docs: Vec<Value> = (0..5)
         .map(|i| {
             let country = if i % 2 == 0 { "ES" } else { "FR" };
@@ -421,6 +422,8 @@ fn secured_node() -> Node {
     let cfg = NodeConfig { flight: Some(flight), client, root_user: root, ..base };
     let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
+    // A secured node answers `serverStatus` to a signed-in client only: its own handle says when the SQL gates open.
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     node
 }
 

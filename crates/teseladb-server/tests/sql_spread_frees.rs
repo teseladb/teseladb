@@ -38,6 +38,7 @@ fn statements_spread_over_the_cores_of_a_node_free_no_memory_another_shard_owns(
     };
     let node = Node::start(cfg, DiskPlace::Memory, None).expect("a node");
     assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     let mut c = Client::new(&node);
     assert!(ok(&c.run(DB, Document::new().with("create", "events"))));
     for from in (0..4000).step_by(500) {

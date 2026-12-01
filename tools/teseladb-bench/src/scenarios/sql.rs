@@ -46,6 +46,8 @@ pub fn run_first(_args: &Args) -> Result<Report, String> {
 
     let target = Target::local(1, 2)?;
     let mut c = Client::connect(target.addr()?)?;
+    // A node that just started answers 115 until its gates of the SQL open: outside the timing.
+    c.wait_sql_ready()?;
     let rows: Vec<Value> = (0..1_000_i64)
         .map(|i| {
             Value::Document(doc(vec![

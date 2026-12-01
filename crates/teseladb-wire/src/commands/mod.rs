@@ -993,6 +993,13 @@ pub trait Backend {
     fn sql_frames(&mut self) -> bool {
         true
     }
+    /// Whether every gate of the cluster the node's SQL needs is open (025 FR-056, FR-086): the SQL frames and, on a
+    /// node of a cluster, the chained keyed stages. `serverStatus.sql.ready` shows it, so that a client that started or
+    /// joined a node waits for it instead of reading `CommandNotSupported`: the gates stay shut until every node
+    /// recorded its versions on its first ticks with Group 0. By default, [`Backend::sql_frames`].
+    fn sql_ready(&mut self) -> bool {
+        self.sql_frames()
+    }
     /// Proposes `schema` as the SQL schema of collection `collection`, which a statement found at version
     /// `expected_version` (025 FR-019), once: `request` is the same on every node for the same collection and
     /// version, so that statements on several nodes that compute it at once leave one record. It returns once this

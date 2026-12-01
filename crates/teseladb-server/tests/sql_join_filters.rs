@@ -83,6 +83,7 @@ fn loaded(dir: &DataDir, cores: usize, fold_threads: usize) -> (Node, Client) {
     let lock = lock_dir(&dir.0).expect("locks the directory");
     let node = Node::start(cfg, DiskPlace::Files(dir.0.clone()), Some(lock)).expect("a node");
     assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     let mut c = Client::new(&node);
     let credit = Document::new().with("setParameter", 1).with("sqlExchangeCreditBytes", CREDIT);
     let r = c.run("admin", credit);

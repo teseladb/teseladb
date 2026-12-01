@@ -22,7 +22,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
-use common::{Client, READY, batch, config, until};
+use common::{Client, READY, batch, config, until, wait_sql_ready_with};
 #[cfg(target_os = "linux")]
 use teseladb_bson::{Document, Value};
 #[cfg(target_os = "linux")]
@@ -85,6 +85,7 @@ fn a_statement_runs_as_its_cursor_is_read_and_ends_when_its_cursor_ends() {
     let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
     let mut c = Client::new(&node);
+    wait_sql_ready_with(&mut c);
     let r =
         c.run("admin", Document::new().with("setParameter", 1).with("sqlBatchRows", BATCH_ROWS));
     assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");

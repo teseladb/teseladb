@@ -1861,6 +1861,10 @@ impl Backend for TxnBackend<'_> {
         self.inner.sql_frames()
     }
 
+    fn sql_ready(&mut self) -> bool {
+        self.inner.sql_ready()
+    }
+
     /// The SQL schema of a collection is no change of the transaction, as the names of a
     /// dictionary of field names are not (025 FR-019): it goes to Group 0 as outside one.
     fn propose_sql_schema(

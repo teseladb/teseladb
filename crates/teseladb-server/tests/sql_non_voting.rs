@@ -14,7 +14,7 @@ mod procs;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-use common::{Client, READY, batch, docs, ok, until};
+use common::{Client, READY, batch, docs, ok, until, wait_sql_ready, wait_sql_ready_all};
 #[cfg(target_os = "linux")]
 use teseladb_bson::{Document, Value};
 #[cfg(target_os = "linux")]
@@ -126,6 +126,9 @@ fn a_non_voting_node_reads_its_learners_waits_for_after_cluster_time_and_sends_l
     }
     let nv = start_self("non_voting", &seed, None, &[]);
     assert!(nv.wait_ready(READY));
+    // Every node recorded its versions: the SQL gates of the cluster are open on each.
+    wait_sql_ready_all(&voters);
+    wait_sql_ready(&nv);
     let nv_id = nv.node_id();
     for from in (0..ROWS).step_by(500) {
         insert(&voters[0], docs(from..from + 500));

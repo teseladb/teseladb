@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{Client, READY, batch, docs, ok, until};
+use common::{Client, READY, batch, docs, ok, until, wait_sql_ready_with};
 use std::fs;
 use std::path::PathBuf;
 use teseladb_bson::{Document, Value};
@@ -57,6 +57,7 @@ fn min_and_max_of_a_compacted_collection_come_from_the_bounds_of_its_blocks_and_
     let node = Node::start(config, DiskPlace::Files(dir.0.clone()), Some(lock)).unwrap();
     assert!(node.wait_ready(READY));
     let mut c = Client::new(&node);
+    wait_sql_ready_with(&mut c);
     for at in (0..DOCS).step_by(500) {
         let insert = Document::new().with("insert", "c").with("documents", docs(at..at + 500));
         assert!(ok(&c.run("app", insert)));

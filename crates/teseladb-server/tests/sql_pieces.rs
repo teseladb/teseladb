@@ -83,6 +83,7 @@ fn loaded(
     let lock = lock_dir(&dir.0).expect("locks the directory");
     let node = Node::start(cfg, DiskPlace::Files(dir.0.clone()), Some(lock)).expect("a node");
     assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     let mut c = Client::new(&node);
     let r = c.run(DB, Document::new().with("create", COLL));
     assert!(ok(&r), "{r:?}");

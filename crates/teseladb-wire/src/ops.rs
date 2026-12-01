@@ -1239,6 +1239,10 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.inner.sql_frames()
     }
 
+    fn sql_ready(&mut self) -> bool {
+        self.inner.sql_ready()
+    }
+
     fn propose_sql_schema(
         &mut self,
         collection: u32,

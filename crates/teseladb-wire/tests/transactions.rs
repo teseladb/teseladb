@@ -382,6 +382,7 @@ fn a_statement_reaches_the_node_for_the_archive_and_the_sql_and_runs_no_sql_stat
         assert_eq!(b.archive_keys_unshared().as_deref(), Some("insecure"));
         assert_eq!(b.archive_rotate_key().unwrap(), 1, "the node's key, not the default refusal");
         assert!(!b.sql_frames(), "the node's answer, not the default");
+        assert!(!b.sql_ready(), "the node's answer, not the default");
         assert!(b.sql_place(&SqlParams::default()).unwrap().is_some(), "a place of the queue");
         b.sql_shares_changed(&SqlParams::default());
         let _ = (b.archive_bytes(0), b.sql_status(), b.archive_status());

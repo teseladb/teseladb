@@ -2818,6 +2818,10 @@ impl Backend for ServerBackend {
         self.h.routes.sql_frames()
     }
 
+    fn sql_ready(&mut self) -> bool {
+        self.h.routes.sql_frames() && self.h.routes.stage_chains()
+    }
+
     fn sql_status(&mut self) -> Option<teseladb_bson::Document> {
         Some(crate::sql::metrics::status())
     }
