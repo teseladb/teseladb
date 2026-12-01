@@ -4,6 +4,7 @@
 
 use super::answer::answer_of;
 use super::*;
+use teseladb_sql::catalog::TIME_ZONE_OPTION;
 
 /// Runs `job` with `runner`: analysed, planned over its tables, optimized, made physical and driven, in the thread
 /// that calls it.
@@ -96,18 +97,27 @@ pub fn open_job(job: SqlJob, runner: &mut dyn Runner) -> Result<Opened, CommandE
             .collect();
         return Ok(Opened::Batches { schema: Rc::new(Schema::new(fields)), batches: Vec::new() });
     }
-    let answer = match job.session {
+    // The statement's answer and the time zone of its session, which its optimization and its execution keep, so
+    // that a constant folded while planning and the same value computed while running are the same instant.
+    let (answer, time_zone) = match job.session {
         Some(lsid) => {
             let vars = start()?;
             SESSIONS.with(|s| {
                 let mut s = s.borrow_mut();
                 let session = s.get_or_start(SessionKey::Logical(lsid), || vars);
-                session.run(statement, &catalog, &job.parameters)
+                let answer = session.run(statement, &catalog, &job.parameters);
+                (answer, session.vars().time_zone().to_owned())
             })
         }
-        None => Session::new(start()?).run(statement, &catalog, &job.parameters),
-    }
-    .map_err(|e| command_error(&e))?;
+        None => {
+            let mut session = Session::new(start()?);
+            let answer = session.run(statement, &catalog, &job.parameters);
+            (answer, session.vars().time_zone().to_owned())
+        }
+    };
+    let answer = answer.map_err(|e| command_error(&e))?;
+    let mut config = catalog.config().clone();
+    config.set(TIME_ZONE_OPTION, &time_zone).map_err(|e| command_error(&e))?;
     let computed = |batch: Batch| Opened::Batches { schema: batch.schema(), batches: vec![batch] };
     let opened = match answer {
         Answer::Plan(LogicalPlan::Show(Show {
@@ -130,9 +140,8 @@ pub fn open_job(job: SqlJob, runner: &mut dyn Runner) -> Result<Opened, CommandE
                 ),
                 plan => (plan, job.explain.map(|ask| Explaining::Document(ask.analyze))),
             };
-            let plan = runner
-                .optimize(plan, catalog.config(), job.now_micros)
-                .map_err(|e| command_error(&e))?;
+            let plan =
+                runner.optimize(plan, &config, job.now_micros).map_err(|e| command_error(&e))?;
             let database = job.database.as_str();
             let physical =
                 create_physical_plan(&plan, &|t: &TableReference| runner.ranges(t, database))
@@ -152,7 +161,8 @@ pub fn open_job(job: SqlJob, runner: &mut dyn Runner) -> Result<Opened, CommandE
             let env = StatementEnv::new(job.now_micros, job.seed, runner.memory())
                 .with_batch_rows(rows)
                 .with_client_batch_rows(usize::try_from(job.params.batch_rows).ok())
-                .with_operator_memory_limit(limit);
+                .with_operator_memory_limit(limit)
+                .with_time_zone(&time_zone);
             let env = Rc::new(env);
             match explaining {
                 None => {
