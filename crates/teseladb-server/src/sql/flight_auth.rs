@@ -94,6 +94,19 @@ pub(super) fn handshake_refused() -> Status {
     Status::new(Code::Unauthenticated, "Authentication failed.")
 }
 
+/// Whether the limit of failed attempts of the call's address applies to a call other than `Handshake`: only to
+/// one whose credential is verified now, on a node with credentials. A call with a token of `Handshake` was signed in
+/// by a password checked under the limit; its address's failures since do not touch it (013 FR-038, lane D2).
+pub(super) fn throttle_applies(request: &Request, auth: bool) -> bool {
+    auth && handshake_token(request).is_none()
+}
+
+/// The answer of a call other than `Handshake` whose address is past its failed attempts: the answer of a credential
+/// that does not verify, word for word, so that it does not tell the limit (013 FR-038).
+pub(super) fn throttled_refusal() -> Status {
+    refused(401)
+}
+
 /// The token of `authorization: Bearer <token>` when it is one of `Handshake`'s ([`TOKEN_PREFIX`]).
 pub(super) fn handshake_token(request: &Request) -> Option<&str> {
     let value = teseladb_rest::api::header(request, "authorization")?;
@@ -297,6 +310,27 @@ mod tests {
         let refused = handshake_refused();
         assert_eq!(refused.code, Code::Unauthenticated);
         assert_eq!(refused.message, "Authentication failed.");
+    }
+
+    /// Lane D2, 013 FR-038: a call with a token of `Handshake` is not touched by its address's limit; any other call
+    /// of a throttled address gets the answer of a credential that does not verify, which never names the limit.
+    #[test]
+    fn a_handshake_token_passes_the_address_limit_and_a_throttled_call_says_nothing_of_it() {
+        let token = new_token(&[0x5a; 32]);
+        let with_token = with_authorization(&format!("Bearer {token}"));
+        assert!(!throttle_applies(&with_token, true), "a call with a token of the connection");
+        let api_key = with_authorization("Bearer tdb_apikey");
+        assert!(throttle_applies(&api_key, true), "an API key is verified now");
+        let basic = with_authorization("Basic YW5hOnB3");
+        assert!(throttle_applies(&basic, true));
+        assert!(throttle_applies(&Request::new("POST", "/"), true), "a call without credential");
+        assert!(!throttle_applies(&api_key, false), "a node without credentials has no limit");
+
+        let refusal = throttled_refusal();
+        assert_eq!(refusal, refused(401), "the answer of a credential that does not verify");
+        assert_eq!(refusal.code, Code::Unauthenticated);
+        let text = refusal.message.to_ascii_lowercase();
+        assert!(!text.contains("attempt") && !text.contains("try again"), "{text}");
     }
 
     /// A token signs in only on the connection that holds it, until it expires; a connection keeps a bounded number.

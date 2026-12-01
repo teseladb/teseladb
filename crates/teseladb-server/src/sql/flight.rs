@@ -43,7 +43,7 @@ use teseladb_sqlwire::flight::service::{Answer, FlightService, FlightStream};
 use super::flight_auth::{
     AUTH_DB, Fetching, Signer, Tokens, basic_credentials, count_connection, counts_as_failed,
     handshake_refused, handshake_token, may_cancel, new_token, password_proves,
-    presents_credential, refused, token_sign_in,
+    presents_credential, refused, throttle_applies, throttled_refusal, token_sign_in,
 };
 use super::flight_engine::NodeFlight;
 use super::ports::NO_DATABASE;
@@ -636,6 +636,14 @@ fn sign_in(
         return tenant_switch(exec, Surface::Rest).map_err(|r| refused(r.status));
     }
     let address = ctx.caller.peer.ip().to_string();
+    // An address past its failed attempts is refused before its credential is verified (FR-076), as a credential
+    // that does not verify is: the answer does not tell the limit (013 FR-038). A token of the connection's
+    // `Handshake` signed in above, whatever the address did since.
+    let throttled = throttle_applies(request, ctx.node.auth)
+        && super::listener::with_failed_logins(exec, |f| f.refuses(Some(&address), None, now));
+    if throttled {
+        return Err(throttled_refusal());
+    }
     let login = authenticate(exec, request, who, ctx.node.auth);
     if let Err(r) = &login
         && counts_as_failed(r.status, presents_credential(request, who))
@@ -741,17 +749,7 @@ fn answer(ctx: &Ctx, id: u32, request: &Request) -> Answered {
     }
     let mut exec = ctx.node.executor();
     let who = Credential::of(&ctx.caller);
-    // An address past its failed attempts is refused before its credential is verified (FR-076).
-    let address = ctx.caller.peer.ip().to_string();
     let now = crate::clock::wall_ms();
-    let throttled = ctx.node.auth
-        && super::listener::with_failed_logins(&exec, |f| f.refuses(Some(&address), None, now));
-    if throttled {
-        return Answered::Failed(Status::new(
-            Code::Unauthenticated,
-            "too many failed attempts from this address: try again later",
-        ));
-    }
     if let Err(status) = sign_in(ctx, &mut exec, request, &who, now) {
         return Answered::Failed(status);
     }
