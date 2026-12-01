@@ -4,7 +4,8 @@
 use super::cut::joined_named;
 use super::*;
 
-/// The schema of what `input` brings: what the senders of what feeds it send.
+/// The schema of what `input` brings: what the senders of what feeds it send, under unique names
+/// ([`unique_names`]), as the sending stage gives them and the cut names them.
 ///
 /// # Errors
 ///
@@ -16,7 +17,12 @@ pub fn input_schema(
 ) -> Result<SchemaRef> {
     let spec = input.source.spec();
     let empty = Node::leaf(Box::new(BatchSource::new(read_schema(spec)?, Vec::new())));
-    Ok(fragment_operators(spec, empty, functions, config)?.1)
+    let schema = fragment_operators(spec, empty, functions, config)?.1;
+    let names = unique_names(&schema);
+    if names.iter().zip(schema.fields()).all(|(name, field)| name == field.name()) {
+        return Ok(schema);
+    }
+    Ok(named(schema.fields().iter(), &names))
 }
 
 /// The final half of the aggregation whose partial half `source` runs.
@@ -184,14 +190,8 @@ pub fn stage_operators_with(
             )
         }
     };
-    let mut schema = op.schema();
-    let mut node = Node::new(op, inputs);
-    let names = unique_names(&schema);
-    if names.iter().zip(schema.fields()).any(|(name, field)| name != field.name()) {
-        let renamed = named(schema.fields().iter(), &names);
-        node = Node::new(Box::new(Renamed { schema: Rc::clone(&renamed) }), vec![node]);
-        schema = renamed;
-    }
+    let schema = op.schema();
+    let (mut node, mut schema) = with_unique_names(Node::new(op, inputs), schema);
     // The chain over what the operator gives, each step over the columns of the one below, as their names and types
     // say.
     for step in &spec.post {
@@ -207,5 +207,17 @@ pub fn stage_operators_with(
         }
         (node, schema) = chain_operators(step, node, schema, functions, config)?;
     }
-    Ok((node, schema))
+    // What the chain gives goes under unique names too: two groups of a partial aggregation may share a name, and the
+    // next stage's hash keys name its columns.
+    Ok(with_unique_names(node, schema))
+}
+
+/// `node`, which gives batches of `schema`, under unique names ([`unique_names`]): as it is when they are already.
+fn with_unique_names(node: Node, schema: SchemaRef) -> (Node, SchemaRef) {
+    let names = unique_names(&schema);
+    if names.iter().zip(schema.fields()).all(|(name, field)| name == field.name()) {
+        return (node, schema);
+    }
+    let renamed = named(schema.fields().iter(), &names);
+    (Node::new(Box::new(Renamed { schema: Rc::clone(&renamed) }), vec![node]), renamed)
 }

@@ -16,6 +16,9 @@ use teseladb_columns::datatypes::{Schema, SchemaRef};
 use teseladb_sqlplan::common::Result;
 
 use teseladb_sqlplan::common::SqlError;
+use teseladb_sqlplan::common::tree_node::{Transformed, TransformedResult, TreeNode};
+
+use crate::physical_expr::expressions::Column;
 
 use crate::driver::{Node, PlanStats};
 use crate::dynamic_targets::{
@@ -163,10 +166,28 @@ struct Chain<'a> {
     scan: &'a ScanSpec,
     /// The filters over the scan's columns, above its own.
     filters: Vec<&'a Rc<dyn PhysicalExpr>>,
-    /// The projection over the scan's columns.
-    project: Option<&'a [(Rc<dyn PhysicalExpr>, String)]>,
+    /// The projection over the scan's columns: a projection over another one names the scan's columns through it.
+    project: Option<Vec<(Rc<dyn PhysicalExpr>, String)>>,
     /// The schema the chain gives.
     schema: SchemaRef,
+}
+
+/// `expr`, over the columns `below` gives, as an expression over the columns `below` reads: each column it names
+/// becomes the expression of `below` that gives it. `None` when it names a column `below` does not give.
+fn through(
+    expr: &Rc<dyn PhysicalExpr>,
+    below: &[(Rc<dyn PhysicalExpr>, String)],
+) -> Option<Rc<dyn PhysicalExpr>> {
+    Rc::clone(expr)
+        .transform_up(|node| match node.downcast_ref::<Column>() {
+            Some(column) => match below.get(column.index()) {
+                Some((given, _)) => Ok(Transformed::yes(Rc::clone(given))),
+                None => Err(SqlError::Plan("a column a projection below does not give".into())),
+            },
+            None => Ok(Transformed::no(node)),
+        })
+        .data()
+        .ok()
 }
 
 fn chain(plan: &PhysicalPlan) -> Option<Chain<'_>> {
@@ -189,9 +210,15 @@ fn chain(plan: &PhysicalPlan) -> Option<Chain<'_>> {
         }
         OperatorSpec::Projection { exprs } => {
             let mut below = chain(plan.inputs.first()?)?;
-            if below.project.is_some() {
-                return None;
-            }
+            // A projection over another one (the planner puts the expressions a join's keys are under the join, over
+            // what the side gives) is one projection of the scan's columns: a fragment carries it whole.
+            let exprs = match below.project.take() {
+                None => exprs.clone(),
+                Some(lower) => exprs
+                    .iter()
+                    .map(|(expr, name)| Some((through(expr, &lower)?, name.clone())))
+                    .collect::<Option<Vec<_>>>()?,
+            };
             below.project = Some(exprs);
             below.schema = Rc::clone(&plan.schema);
             Some(below)
@@ -216,7 +243,7 @@ fn chain_spec(chain: &Chain<'_>, place: (&str, i64), batch_rows: u32) -> Option<
             None => more,
         });
     }
-    if let Some(exprs) = chain.project {
+    if let Some(exprs) = &chain.project {
         spec.project = exprs
             .iter()
             .map(|(expr, name)| Ok((name.clone(), spec_of(expr, schema)?)))
@@ -224,6 +251,15 @@ fn chain_spec(chain: &Chain<'_>, place: (&str, i64), batch_rows: u32) -> Option<
             .ok()?;
     }
     Some(spec)
+}
+
+/// `expr` as a fragment names it over `schema`: each column by the name of its place in `schema`. The plan's
+/// expressions name their columns as the plan does; over a schema whose names were made unique (the columns a keyed
+/// stage gives), the place decides.
+fn spec_at(expr: &Rc<dyn PhysicalExpr>, schema: &Schema) -> Result<ExprSpec> {
+    let named = Rc::new(schema.clone());
+    let placed = crate::physical_expr::expressions::with_new_schema(Rc::clone(expr), &named)?;
+    spec_of(&placed, schema)
 }
 
 fn order_specs(
@@ -234,7 +270,7 @@ fn order_specs(
         .iter()
         .map(|sort| {
             Ok(OrderSpec {
-                expr: spec_of(&sort.expr, schema)?,
+                expr: spec_at(&sort.expr, schema)?,
                 descending: sort.options.descending,
                 nulls_first: sort.options.nulls_first,
             })
@@ -256,13 +292,13 @@ pub(crate) fn aggregate_spec(
         args: aggregate
             .expressions()
             .iter()
-            .map(|arg| spec_of(arg, schema))
+            .map(|arg| spec_at(arg, schema))
             .collect::<Result<Vec<_>>>()?,
         name: aggregate.name().to_owned(),
         distinct: aggregate.is_distinct(),
         ignore_nulls: aggregate.ignore_nulls(),
         order: order_specs(aggregate.order_bys(), schema)?,
-        filter: filter.map(|filter| spec_of(filter, schema)).transpose()?,
+        filter: filter.map(|filter| spec_at(filter, schema)).transpose()?,
     })
 }
 
@@ -271,7 +307,7 @@ pub(crate) fn partial_spec(aggregate: &AggregateSpec, schema: &Schema) -> Result
     let group_by = aggregate
         .group_by
         .iter()
-        .map(|(expr, name)| Ok((name.clone(), spec_of(expr, schema)?)))
+        .map(|(expr, name)| Ok((name.clone(), spec_at(expr, schema)?)))
         .collect::<Result<Vec<_>>>()?;
     let aggregates = aggregate
         .aggregates
@@ -341,8 +377,11 @@ pub fn leaf_cut(plan: &PhysicalPlan, leaves: &dyn LeafFactory, batch_rows: u32) 
         }
         _ => return None,
     };
-    let operators =
-        fragment_operator_specs(chained.scan, &spec, (&chained.filters, chained.project, partial));
+    let operators = fragment_operator_specs(
+        chained.scan,
+        &spec,
+        (&chained.filters, chained.project.as_deref(), partial),
+    );
     Some(LeafCut { scan: chained.scan.clone(), spec, schema, above, operators })
 }
 
