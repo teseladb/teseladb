@@ -62,9 +62,8 @@ fn initial_response(payload: &[u8]) -> Result<(&str, &[u8]), SqlError> {
     let nul = payload.iter().position(|&b| b == 0).ok_or_else(bad)?;
     let mechanism = std::str::from_utf8(&payload[..nul]).map_err(|_| bad())?;
     let rest = &payload[nul + 1..];
-    let len_bytes: [u8; 4] = rest.get(..4).ok_or_else(bad)?.try_into().map_err(|_| bad())?;
-    let len = i32::from_be_bytes(len_bytes);
-    let data = &rest[4..];
+    let (len_bytes, data) = rest.split_first_chunk::<4>().ok_or_else(bad)?;
+    let len = i32::from_be_bytes(*len_bytes);
     if usize::try_from(len).ok() != Some(data.len()) {
         return Err(bad());
     }

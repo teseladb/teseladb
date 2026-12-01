@@ -66,6 +66,52 @@ fn quotes_dollar_tags_and_comments_that_never_end_keep_the_rest_in_one_statement
     assert_eq!(split("SELECT 1;  "), ["SELECT 1"], "a blank last statement is dropped");
 }
 
+/// An engine that does not say which reported parameters changed reports none: no `ParameterStatus` follows its
+/// statements.
+#[test]
+fn an_engine_reports_no_changed_parameters_by_default() {
+    use teseladb_sqlwire::engine::{Description, Engine, Outcome, SessionInfo};
+    use teseladb_sqlwire::types::Context;
+    struct Fixed;
+    impl Engine for Fixed {
+        fn credentials(
+            &mut self,
+            _user: &str,
+            _auth_source: &str,
+        ) -> Option<teseladb_auth::scram::Credentials> {
+            None
+        }
+        fn describe(
+            &mut self,
+            _session: &SessionInfo,
+            _sql: &str,
+            _param_types: &[u32],
+        ) -> Result<Description, SqlError> {
+            Ok(Description { param_types: Vec::new(), columns: None })
+        }
+        fn execute(
+            &mut self,
+            _session: &SessionInfo,
+            _sql: &str,
+            _params: &[Value],
+        ) -> Result<Outcome, SqlError> {
+            Ok(Outcome::Command("SET".into()))
+        }
+        fn context(&self, _session: &SessionInfo) -> Context {
+            Context::default()
+        }
+    }
+    assert!(Fixed.reported_changes().is_empty());
+}
+
+/// A slash that opens no comment is division, and inside a comment a lone slash or star neither nests nor closes
+/// it: the `;` there stays in the comment.
+#[test]
+fn a_lone_slash_or_star_neither_opens_nor_closes_a_comment() {
+    assert_eq!(split("SELECT 4 / 2; x"), ["SELECT 4 / 2", " x"]);
+    assert_eq!(split("SELECT 1 /* a / b * c; */ ; x"), ["SELECT 1 /* a / b * c; */ ", " x"]);
+}
+
 #[test]
 fn a_statement_of_symbols_alone_is_an_error_of_syntax_not_an_empty_one() {
     assert!(!is_blank(" $ "));

@@ -245,3 +245,22 @@ fn create_params(types: &[&TypeInfo]) -> Result<ArrayRef, Status> {
     .map_err(internal)?;
     Ok(Rc::new(list))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A number type is signed, searchable with any operator but `LIKE`, case blind, and its SQL data type is its
+    /// data type, with the size and radix it is given and no literal, parameters or scale.
+    #[test]
+    fn a_number_type_is_signed_and_searchable_with_its_size_and_radix() {
+        let t = number("INTEGER", INTEGER, 10, 10);
+        assert_eq!((t.name, t.data_type, t.sql_data_type), ("INTEGER", INTEGER, INTEGER));
+        assert_eq!((t.column_size, t.radix, t.unsigned), (Some(10), Some(10), Some(false)));
+        assert_eq!((t.searchable, t.case_sensitive), (SEARCHABLE_BASIC, false));
+        assert!(t.literal.is_none() && t.create_params.is_none() && t.scale.is_none());
+        assert!(t.subcode.is_none());
+        let double = number("DOUBLE", DOUBLE, 53, 2);
+        assert_eq!((double.column_size, double.radix), (Some(53), Some(2)));
+    }
+}

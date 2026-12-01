@@ -208,10 +208,8 @@ fn text(values: Vec<Option<String>>) -> ArrayRef {
     Rc::new(StringArray::from(values))
 }
 
-/// The batch of `command` with `columns`, of the command's [`schema`].
-fn rows(command: &Command, columns: Vec<ArrayRef>) -> Result<RecordBatch, Status> {
-    let schema = schema(command)
-        .ok_or_else(|| Status::new(Code::Unimplemented, "a command the node does not serve"))?;
+/// The batch of `columns` with the command's [`schema`] `schema`.
+fn rows(schema: Schema, columns: Vec<ArrayRef>) -> Result<RecordBatch, Status> {
     RecordBatch::try_new(Rc::new(schema), columns).map_err(internal)
 }
 
@@ -222,12 +220,16 @@ fn rows(command: &Command, columns: Vec<ArrayRef>) -> Result<RecordBatch, Status
 /// `INVALID_ARGUMENT` for a pattern past [`MAX_PATTERN`], `UNIMPLEMENTED` for a command that is not of the catalog.
 pub fn batch(command: &Command, engine: &mut dyn FlightEngine) -> Result<RecordBatch, Status> {
     check_patterns(command)?;
+    // A command of the catalog is one with a fixed schema; every other is not served.
+    let Some(schema) = schema(command) else {
+        return Err(Status::new(Code::Unimplemented, "a command the node does not serve"));
+    };
     let catalog = engine.catalog();
     let catalog_matches = |c: &Option<String>| c.as_deref().is_none_or(|c| c == catalog);
     match command {
-        Command::GetCatalogs => rows(command, vec![text(vec![Some(catalog.clone())])]),
+        Command::GetCatalogs => rows(schema, vec![text(vec![Some(catalog.clone())])]),
         Command::GetTableTypes => {
-            rows(command, vec![text(TABLE_TYPES.iter().map(|t| Some((*t).to_owned())).collect())])
+            rows(schema, vec![text(TABLE_TYPES.iter().map(|t| Some((*t).to_owned())).collect())])
         }
         Command::GetDbSchemas { catalog: c, pattern } => {
             let mut schemas: Vec<String> = if catalog_matches(c) {
@@ -241,16 +243,28 @@ pub fn batch(command: &Command, engine: &mut dyn FlightEngine) -> Result<RecordB
             };
             schemas.sort();
             rows(
-                command,
+                schema,
                 vec![
                     text(vec![Some(catalog.clone()); schemas.len()]),
                     text(schemas.into_iter().map(Some).collect()),
                 ],
             )
         }
-        Command::GetTables { catalog: c, include_schema, .. } => {
+        Command::GetTables {
+            catalog: c,
+            schema_pattern,
+            table_pattern,
+            table_types,
+            include_schema,
+        } => {
+            let wanted = Wanted {
+                schema_pattern: schema_pattern.as_deref(),
+                table_pattern: table_pattern.as_deref(),
+                table_types,
+                include_schema: *include_schema,
+            };
             let tables =
-                if catalog_matches(c) { listed_tables(command, engine) } else { Vec::new() };
+                if catalog_matches(c) { listed_tables(&wanted, engine) } else { Vec::new() };
             let mut columns = vec![
                 text(vec![Some(catalog.clone()); tables.len()]),
                 text(tables.iter().map(|t| Some(t.schema.clone())).collect()),
@@ -266,9 +280,9 @@ pub fn batch(command: &Command, engine: &mut dyn FlightEngine) -> Result<RecordB
                     schemas.iter().map(Vec::as_slice).collect::<Vec<_>>(),
                 )));
             }
-            rows(command, columns)
+            rows(schema, columns)
         }
-        Command::GetSqlInfo { info } => sql_info(command, info, engine),
+        Command::GetSqlInfo { info } => sql_info(schema, info, engine),
         Command::GetPrimaryKeys(table) => {
             let tables = if catalog_matches(&table.catalog) {
                 keyed_tables(table, engine)
@@ -277,7 +291,7 @@ pub fn batch(command: &Command, engine: &mut dyn FlightEngine) -> Result<RecordB
             };
             let n = tables.len();
             rows(
-                command,
+                schema,
                 vec![
                     text(vec![Some(catalog.clone()); n]),
                     text(tables.iter().map(|t| Some(t.schema.clone())).collect()),
@@ -289,31 +303,29 @@ pub fn batch(command: &Command, engine: &mut dyn FlightEngine) -> Result<RecordB
             )
         }
         Command::GetXdbcTypeInfo { data_type } => super::xdbc::batch(*data_type),
-        // The node declares no foreign keys: none references a table, and a table references none.
-        Command::GetExportedKeys(_)
-        | Command::GetImportedKeys(_)
-        | Command::GetCrossReference { .. } => {
-            let schema = schema(command).ok_or_else(|| internal("a schema of keys"))?;
-            Ok(RecordBatch::new_empty(Rc::new(schema)))
-        }
-        _ => Err(Status::new(Code::Unimplemented, "a command the node does not serve")),
+        // The keys commands (`GetExportedKeys`, `GetImportedKeys`, `GetCrossReference`), the only others with a
+        // schema: the node declares no foreign keys, so none references a table and a table references none.
+        _ => Ok(RecordBatch::new_empty(Rc::new(schema))),
     }
+}
+
+/// What `CommandGetTables` asks for.
+struct Wanted<'a> {
+    schema_pattern: Option<&'a str>,
+    table_pattern: Option<&'a str>,
+    table_types: &'a [String],
+    include_schema: bool,
 }
 
 /// The tables `CommandGetTables` keeps, sorted by schema and name: the engine is given the patterns and the kinds
 /// so that it describes only the tables listed, and only when their schema is asked for.
-fn listed_tables(command: &Command, engine: &mut dyn FlightEngine) -> Vec<TableEntry> {
-    let Command::GetTables { schema_pattern, table_pattern, table_types, include_schema, .. } =
-        command
-    else {
-        return Vec::new();
-    };
-    let schema_wanted = |s: &str| schema_pattern.as_deref().is_none_or(|p| like(p, s));
+fn listed_tables(wanted: &Wanted<'_>, engine: &mut dyn FlightEngine) -> Vec<TableEntry> {
+    let schema_wanted = |s: &str| wanted.schema_pattern.is_none_or(|p| like(p, s));
     let table_wanted = |t: &TableEntry| {
-        table_pattern.as_deref().is_none_or(|p| like(p, &t.name))
-            && (table_types.is_empty() || table_types.contains(&t.kind))
+        wanted.table_pattern.is_none_or(|p| like(p, &t.name))
+            && (wanted.table_types.is_empty() || wanted.table_types.contains(&t.kind))
     };
-    let mut tables = engine.tables(&schema_wanted, &table_wanted, *include_schema);
+    let mut tables = engine.tables(&schema_wanted, &table_wanted, wanted.include_schema);
     // The engine is asked to keep only these; what it gives is held to them all the same.
     tables.retain(|t| schema_wanted(t.schema.as_str()) && table_wanted(t));
     tables.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
@@ -323,7 +335,7 @@ fn listed_tables(command: &Command, engine: &mut dyn FlightEngine) -> Vec<TableE
 /// The rows of `CommandGetSqlInfo` for identifiers `info` (none is all): each value in the member of the dense union
 /// of its type.
 fn sql_info(
-    command: &Command,
+    schema: Schema,
     info: &[u32],
     engine: &mut dyn FlightEngine,
 ) -> Result<RecordBatch, Status> {
@@ -374,7 +386,7 @@ fn sql_info(
     )
     .map_err(internal)?;
     rows(
-        command,
+        schema,
         vec![
             Rc::new(UInt32Array::from(chosen.iter().map(|(id, _)| *id).collect::<Vec<_>>())),
             make_array(union.into()),
