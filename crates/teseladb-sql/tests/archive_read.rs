@@ -382,24 +382,3 @@ fn a_files_bloom_filter_on_its_keys_rules_out_a_key_it_does_not_hold() {
     let mut broken = |_: std::ops::Range<u64>| Err(ArchiveError::File("down".into()));
     assert!(teseladb_sql::archive::file::may_hold_key(len, &support::key(1), &mut broken).is_err());
 }
-
-#[test]
-fn plain_files_of_as_many_rows_with_values_of_the_same_widths_have_one_length() {
-    use teseladb_sql::archive::file::{FileLayout, write_file_plain};
-    let schema = support::table(true);
-    let layout = FileLayout { row_group_rows: 16, page_rows: 4 };
-    let plain = |ids: std::ops::Range<i64>| {
-        write_file_plain(&schema, &support::header(), support::rows(ids), layout).unwrap()
-    };
-    // Other ids, dates, totals and keys, each of the same width as the first file's.
-    let (first, second) = (plain(100..140), plain(500..540));
-
-    assert_eq!(first.bytes.len(), second.bytes.len());
-    assert_ne!(first.checksum, second.checksum);
-    // Each reads as any other file, against its own checksum.
-    assert_eq!(check_file(&first.bytes, first.checksum).unwrap(), first.rows);
-    assert_eq!(check_file(&second.bytes, second.checksum).unwrap(), second.rows);
-    // The compressed file of the same rows holds the same documents.
-    let compressed = support::written(&schema, 100..140, 16, 4);
-    assert_eq!(compressed.checksum, first.checksum, "the same documents");
-}

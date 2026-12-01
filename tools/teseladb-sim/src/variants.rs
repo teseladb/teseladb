@@ -268,9 +268,9 @@ variants!(
     // A sender loses the first batch of its second chunk (025 T115): the receiver of `sql-exchange`
     // sees a frame out of order.
     ("sql_exchange_loses_batch", "sql_equivalence", Default, 1000),
-    // A node's footer cache serves a range kept of an object's old version for its new one (025 FR-067, lane SIM1):
-    // `sql-archive` writes an object again under its name with the same length, and a SQL read on a node that kept
-    // its old footer finds a file that is not its manifest entry's (`sql_equivalence`).
+    // A node's footer cache keeps ranges by the object's name and place from its end, its version left out (025
+    // FR-067, lane SIM1): `sql-archive` writes an object again under its name, of any length, and a SQL read on a node
+    // that kept its old footer finds a file that is not its manifest entry's (`sql_equivalence`).
     ("sql_footer_cache_ignores_version", "sql_equivalence", Default, 1000),
     // The first fragment of a statement reads its range one tick after the statement's mark
     // (025 T083): `sql` runs the statement over a write the mark must hide, and `sql_equivalence`

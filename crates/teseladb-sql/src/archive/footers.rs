@@ -45,14 +45,18 @@ impl<V: Clone + Deref<Target = Vec<u8>>> FooterCache<V> {
     pub fn get(&mut self, key: &FooterKey) -> Option<V> {
         self.tick += 1;
         let tick = self.tick;
-        // Faulty variant (025 FR-067, lane SIM1): a range kept of another version of the object is taken for this one;
-        // the simulator's `sql-archive` workload writes an object again under its name and its SQL reads meet the old
-        // footer.
+        // Faulty variant (025 FR-067, lane SIM1): a range is kept by the object's name and its place from the object's
+        // end, its version left out, so a range kept of another version is taken for this one whatever their lengths
+        // (a footer is always read at the end); the simulator's `sql-archive` workload writes an object again under
+        // its name and its SQL reads meet the old footer.
         let found = if cfg!(teseladb_bug = "sql_footer_cache_ignores_version") {
-            let (object, _, offset, len) = key;
+            let (object, version, offset, len) = key;
+            let from_end = version.bytes.saturating_sub(*offset);
             self.ranges
                 .iter_mut()
-                .find(|((o, _, at, l), _)| o == object && at == offset && l == len)
+                .find(|((o, v, at, l), _)| {
+                    o == object && l == len && v.bytes.saturating_sub(*at) == from_end
+                })
                 .map(|(_, kept)| kept)
         } else {
             self.ranges.get_mut(key)
