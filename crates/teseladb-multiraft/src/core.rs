@@ -2728,6 +2728,27 @@ impl<S: StateMachine> MultiRaftCore<S> {
         self.cfg.core
     }
 
+    /// What the core holds of `g` that decides whether it applies its committed entries, in words
+    /// for a trace: stopped, loading or installing a snapshot, a snapshot parked or its own one
+    /// waiting for data, the commit cap, and Raft's handed and allowed indexes for application.
+    pub fn apply_state(&self, g: GroupId) -> Option<String> {
+        let grp = self.groups.get(&g)?;
+        let (handed, upto) = grp.raw.apply_progress();
+        Some(format!(
+            "stopped {} loading {} installing {} parked {:?} own {:?} own_stale {} commit_cap {:?} \
+             handed_apply {handed} apply_upto {upto} has_ready {} rollback_pending {}",
+            grp.stopped,
+            grp.loading,
+            grp.installing,
+            grp.parked.as_ref().map(|(s, _)| s.meta.index),
+            grp.own.as_ref().map(|(i, _)| *i),
+            grp.own_stale,
+            grp.commit_cap,
+            grp.raw.has_ready(),
+            self.rollback_pending(),
+        ))
+    }
+
     /// Raft status of a group.
     pub fn status(&self, g: GroupId) -> Option<Status> {
         self.groups.get(&g).map(|grp| grp.raw.status(&GroupStore::new(&self.store, g)))

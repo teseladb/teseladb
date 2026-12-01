@@ -468,6 +468,7 @@ impl RangeDocsWorkload {
             None => "no core".to_owned(),
             Some(c) => {
                 let status = c.status(G);
+                let apply = c.apply_state(G);
                 let awaited = c.awaited_snapshot(G).is_some();
                 let sm = match c.state_machine(G) {
                     Some(crate::node::NodeSm::Range(sm)) => format!(
@@ -479,7 +480,7 @@ impl RangeDocsWorkload {
                     Some(_) => "sm of another kind".to_owned(),
                     None => "no sm".to_owned(),
                 };
-                format!("status {status:?} awaited_snapshot {awaited} {sm}")
+                format!("status {status:?} apply {apply:?} awaited_snapshot {awaited} {sm}")
             }
         };
         format!(

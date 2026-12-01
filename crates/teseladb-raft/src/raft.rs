@@ -1587,6 +1587,13 @@ impl RawNode {
         self.role
     }
 
+    /// The last index handed out for application and the index it may go up to now, for a
+    /// diagnosis of a replica that commits and applies nothing.
+    #[must_use]
+    pub fn apply_progress(&self) -> (u64, u64) {
+        (self.log.handed_apply, self.apply_upto())
+    }
+
     /// Current configuration.
     #[must_use]
     pub fn conf(&self) -> &ConfState {
