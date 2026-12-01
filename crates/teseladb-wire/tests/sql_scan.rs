@@ -258,3 +258,74 @@ fn the_common_part_of_the_filter_goes_with_the_read() {
     let _ = Value::Null;
     let _ = Arc::new(0);
 }
+
+/// The zone map of a block in which no version holds any field.
+struct NoField;
+
+impl teseladb_keys::zone::Zones for NoField {
+    fn field(&self, _name: &str) -> teseladb_keys::zone::Bounds<'_> {
+        teseladb_keys::zone::Bounds::Absent
+    }
+}
+
+/// A reader of one row per part that asks, before each part, whether its block may hold a row of the scan's filter,
+/// and keeps the answers.
+struct Blocks {
+    parts: Vec<Part>,
+    kept: Rc<RefCell<Vec<bool>>>,
+    sent: Rc<RefCell<Vec<bool>>>,
+}
+
+impl TableRead for Blocks {
+    fn read(
+        &mut self,
+        ask: ReadAsk<'_>,
+        _keep: &mut Keep<'_>,
+        block: &dyn Fn(&dyn teseladb_keys::zone::Zones) -> bool,
+    ) -> Result<Part, CommandError> {
+        self.kept.borrow_mut().push(block(&NoField));
+        self.sent.borrow_mut().push(ask.sent.is_some());
+        Ok(if self.parts.is_empty() { Part::default() } else { self.parts.remove(0) })
+    }
+}
+
+/// 025 FR-052: a dynamic filter that comes while a piece is read narrows the scan from its next part on. The parts
+/// read before it took every block; the next ones go to the reader with the filter, and the blocks its zone maps rule
+/// out are counted as ruled out.
+#[test]
+fn a_filter_that_comes_during_the_scan_rules_out_the_blocks_it_reads_after() {
+    let parts: Vec<Part> = (0..3)
+        .map(|n| Part { pieces: vec![row(n)], examined: 1, next: Some([key(n), vec![0]].concat()) })
+        .collect();
+    let source = source();
+    let schema = source.schema();
+    let projection = vec![schema.index_of("total").unwrap()];
+    let request = scan_request(&source, Some(&projection), &[], None);
+    let (kept, sent) = (Rc::new(RefCell::new(Vec::new())), Rc::new(RefCell::new(Vec::new())));
+    let reader: Rc<RefCell<dyn TableRead>> = Rc::new(RefCell::new(Blocks {
+        parts,
+        kept: Rc::clone(&kept),
+        sent: Rc::clone(&sent),
+    }));
+    let spans = vec![(Vec::new(), vec![0xff])];
+    let mut scan =
+        TableScan::new(reader, schema, &projection, &request, spans, ReadConcern::Local, None)
+            .expect("a scan");
+    let env = StatementEnv::new(0, 0, teseladb_columns::account::MemoryAccount::new(usize::MAX));
+    let mut inputs = Inputs::new(0);
+    // A step of one row: the first part, read without a filter.
+    let first = scan.step(&mut Budget::new(1), &mut inputs, &env);
+    assert!(matches!(first, Step::Output(_)), "{first:?}");
+    assert_eq!((kept.borrow().clone(), sent.borrow().clone()), (vec![true], vec![false]));
+    // The filter comes: the build side's keys are 100 and above.
+    let bound = Document::new().with("total", Document::new().with("$gte", 100_i64));
+    scan.narrow(&bound, None).expect("a query filter");
+    let rest = run(&mut scan);
+    assert!(rest.iter().all(|b| b.num_rows() <= 2), "{rest:?}");
+    let kept = kept.borrow();
+    assert!(kept.len() >= 3 && kept[1..].iter().all(|k| !k), "the blocks after the filter: {kept:?}");
+    assert!(sent.borrow()[1..].iter().all(|s| *s), "the reads after the filter carry it");
+    assert!(scan.stats().blocks_pruned() >= 2);
+    // A query filter that does not parse leaves the scan as it was.
+    assert!(scan.narrow(&Document::new().with("total", Document::new().with("$nope", 1)), None).is_err());
+}

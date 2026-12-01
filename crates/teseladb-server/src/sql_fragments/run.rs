@@ -75,6 +75,7 @@ impl FragmentRun {
             announced: false,
             finished: false,
             filters: Vec::new(),
+            live: crate::sql_filters::SharedFilters::default(),
             store: Box::new(MemorySpillStore::default()),
             ended: None,
             away: BTreeMap::new(),
@@ -234,7 +235,9 @@ impl FragmentRun {
                 }
                 // A top-k's threshold that tightened replaces the one it sent before.
                 self.filters.retain(|older| !filter.supersedes(older));
-                self.filters.push(filter);
+                self.filters.push(filter.clone());
+                // The piece being read here takes it at its next step (025 FR-052).
+                self.live.borrow_mut().take(filter);
             }
             SqlFrame::End { .. } => self.record_end(Outcome::Cancelled),
             _ => {}
@@ -353,7 +356,7 @@ impl FragmentRun {
                 return Ok(Progress::Waiting);
             }
             let piece = &self.pieces[self.next_piece];
-            let planned = host.piece_plan(&self.spec, piece, self.mark, &self.filters)?;
+            let planned = host.piece_plan_live(&self.spec, piece, self.mark, &self.live)?;
             let (root, count) = PieceCount::start(planned, self.spec.statement.analyze);
             self.next_piece += 1;
             self.current = Some(Current { number, root, stepper: Stepper::new(), count });

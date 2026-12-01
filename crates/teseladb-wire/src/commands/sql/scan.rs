@@ -476,6 +476,24 @@ impl TableScan {
         TableScan { table: Some((database.to_owned(), collection.to_owned())), ..self }
     }
 
+    /// Reads what it has left under the query filter `prefilter` (from its next part on), in place of the one it had:
+    /// a dynamic filter that came while the scan was read (025 FR-052). The filter is evaluated on the stored documents
+    /// it still reads and rules out the blocks whose zone maps hold none of its documents; `prefilter` must keep every
+    /// row the statement keeps, as a dynamic filter's does.
+    ///
+    /// # Errors
+    ///
+    /// `BadValue` when `prefilter` does not parse as a query filter; the scan keeps the filter it had.
+    pub fn narrow(
+        &mut self,
+        prefilter: &teseladb_bson::Document,
+        fields: Option<Arc<FieldNumbers>>,
+    ) -> Result<(), CommandError> {
+        let start = self.spans.front().map(|(s, _)| s.clone()).unwrap_or_default();
+        self.filter = Some(StoredFilter::new(prefilter, &start, fields)?);
+        Ok(())
+    }
+
     /// What it did so far.
     pub fn stats(&self) -> Rc<ScanStats> {
         Rc::clone(&self.stats)

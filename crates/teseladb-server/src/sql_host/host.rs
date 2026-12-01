@@ -172,7 +172,29 @@ impl FragmentHost for NodeHost {
         PieceRead::of(mark, &spec.statement).apply(&mut backend);
         // The dynamic filters the fragment has now: one that came while an earlier piece was read tightens this one
         // (025 FR-052).
-        let reader = piece_reader(backend, spec, piece, filters, self.batch_rows(spec))?;
+        let reader = piece_reader(backend, spec, piece, (filters, None), self.batch_rows(spec))?;
+        Ok(fragment_operators(spec, Node::leaf(reader), &self.functions, &self.config)?.0)
+    }
+
+    fn piece_plan_live(
+        &mut self,
+        spec: &FragmentSpec,
+        piece: &KeySpan,
+        mark: Hlc,
+        live: &crate::sql_filters::SharedFilters,
+    ) -> Result<Node> {
+        PIECES_HERE.fetch_add(1, Ordering::Relaxed);
+        let tools = (&self.functions, &self.config);
+        if let Some((root, _)) = statistics_piece(&mut self.backend, spec, piece, mark, tools) {
+            return Ok(root);
+        }
+        let mut backend = self.backend.fresh();
+        PieceRead::of(mark, &spec.statement).apply(&mut backend);
+        // The dynamic filters the fragment has now, and those that come while the piece is read, which its scan takes
+        // at its next step (025 FR-052).
+        let filters = live.borrow().filters().to_vec();
+        let rows = self.batch_rows(spec);
+        let reader = piece_reader(backend, spec, piece, (filters.as_slice(), Some(live)), rows)?;
         Ok(fragment_operators(spec, Node::leaf(reader), &self.functions, &self.config)?.0)
     }
 

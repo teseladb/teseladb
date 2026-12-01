@@ -32,6 +32,8 @@ pub enum Step {
     PieceWithoutFilters,
     /// A piece planned with dynamic filters.
     PieceWithFilters,
+    /// A piece being read took a filter the fragment received after planning it.
+    FilterTakenByRunningPiece,
     /// A filter of a piece that is on no column of its scan (`DynamicFilter::on_scan` gave none).
     FilterNotOnScan,
     /// A filter on a scan column that gives no query filter (its bounds do not compare with the column's type).
@@ -63,6 +65,7 @@ impl Step {
         Step::PiecesLeftForFilter,
         Step::PieceWithoutFilters,
         Step::PieceWithFilters,
+        Step::FilterTakenByRunningPiece,
         Step::FilterNotOnScan,
         Step::NoPrefilter,
         Step::PrefilterOnScan,
@@ -74,7 +77,7 @@ impl Step {
 }
 
 /// How many steps [`Step`] has.
-const STEPS: usize = 19;
+pub const STEPS: usize = 20;
 
 static COUNTS: [AtomicU64; STEPS] = [const { AtomicU64::new(0) }; STEPS];
 

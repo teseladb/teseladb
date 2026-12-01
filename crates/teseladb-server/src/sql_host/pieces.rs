@@ -84,7 +84,8 @@ fn plan_away(
         return Ok((spec, root, schema, env));
     }
     // The dynamic filters known when the piece left its fragment (025 FR-052).
-    let reader = piece_reader(backend, &spec, &piece.span, &piece.filters, rows)?;
+    let filters = (piece.filters.as_slice(), None);
+    let reader = piece_reader(backend, &spec, &piece.span, filters, rows)?;
     let (root, schema) = fragment_operators(&spec, Node::leaf(reader), &functions, &config)?;
     Ok((spec, root, schema, env))
 }
@@ -94,12 +95,14 @@ fn plan_away(
 /// ([`DynamicFilter::on_scan`]) where it reads the documents, on their stored bytes, and passes over the blocks whose
 /// zone maps fall outside them, which count in `teseladb_sql_blocks_total{kind="pruned"}`; it drops the rows they
 /// rule out before the fragment's operators see them. A fragment that reads no column (a `count(*)`) reads the
-/// documents alone, as they come.
+/// documents alone, as they come. With `live`, the fragment's filters as they come (a piece read where its fragment
+/// runs): a filter that comes while the piece is read reaches its scan at its next step, which rules out the blocks
+/// left outside it.
 pub(super) fn piece_reader(
     mut backend: ServerBackend,
     spec: &FragmentSpec,
     span: &KeySpan,
-    filters: &[DynamicFilter],
+    (filters, live): (&[DynamicFilter], Option<&crate::sql_filters::SharedFilters>),
     rows: usize,
 ) -> Result<Box<dyn Operator>> {
     let schema = read_schema(spec)?;
@@ -131,8 +134,7 @@ pub(super) fn piece_reader(
     let early: Vec<DynamicFilter> = filters.iter().filter_map(|f| f.on_scan(spec)).collect();
     // Rows that stand for row groups or blocks answered from their statistics are no rows a dynamic filter may drop.
     let statistics = statistics.filter(|_| early.is_empty() && filters.is_empty());
-    let mut parts: Vec<Value> =
-        early.iter().filter_map(|f| f.prefilter(&schema)).map(Value::from).collect();
+    let prefilter = prefilter_of(&early, &schema);
     {
         use crate::sql_filter_trace::{Step, note};
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
@@ -141,22 +143,16 @@ pub(super) fn piece_reader(
             false => note(Step::PieceWithFilters, 1),
         }
         note(Step::FilterNotOnScan, count(filters.len() - early.len()));
-        note(Step::NoPrefilter, count(early.len() - parts.len()));
+        let unfiltered = early.iter().filter(|f| f.prefilter(&schema).is_none()).count();
+        note(Step::NoPrefilter, count(unfiltered));
     }
-    let prefilter = match parts.len() {
-        0 => None,
-        1 => match parts.pop() {
-            Some(Value::Document(doc)) => Some(doc),
-            _ => None,
-        },
-        _ => Some(Document::new().with("$and", parts)),
-    };
+    // The filters that come later reach the scan only where no row stands for a row group or blocks answered from
+    // their statistics: those are no rows a dynamic filter may drop.
+    let live = live.filter(|_| statistics.is_none());
     // The filter compares the stored fields by their numbers in the collection's dictionary (003 FR-022).
-    let fields = match &prefilter {
-        Some(_) => {
-            documents_of(&mut backend, spec).and_then(|((_, id), _)| backend.field_numbers(id))
-        }
-        None => None,
+    let fields = match prefilter.is_some() || live.is_some() {
+        true => documents_of(&mut backend, spec).and_then(|((_, id), _)| backend.field_numbers(id)),
+        false => None,
     };
     let mut request = ScanRequest {
         fields: schema.fields().iter().map(|field| field.name().clone()).collect(),
@@ -217,17 +213,106 @@ pub(super) fn piece_reader(
         Err(_) if request.prefilter.is_some() => {
             note(Step::PrefilterRefused, 1);
             request.prefilter = None;
-            open(&request, fields).map_err(from_command)?
+            open(&request, fields.clone()).map_err(from_command)?
         }
         Err(error) => return Err(from_command(error)),
     };
-    let scan: Box<dyn Operator> = Box::new(scan.of_table(&table.0, &table.1));
+    let table_scan = Rc::new(RefCell::new(scan.of_table(&table.0, &table.1)));
+    let scan: Box<dyn Operator> = Box::new(SharedTableScan(Rc::clone(&table_scan)));
     let scan = match (archive, local_statistics, statistics) {
         (Some(plan), Some(local), Some(stats)) => plan.statistics_first(local, &schema, stats),
         (Some(plan), _, statistics) => plan.union(scan, &schema, archive_prefilter, statistics),
         (None, _, _) => scan,
     };
-    Ok(Box::new(EarlyFiltered { scan, filters: early }))
+    let live = live.map(|shared| LivePiece {
+        seen: shared.borrow().generation(),
+        shared: Rc::clone(shared),
+        table: table_scan,
+        spec: spec.clone(),
+        schema: Rc::clone(&schema),
+        fields,
+    });
+    Ok(Box::new(EarlyFiltered { scan, filters: early, live }))
+}
+
+/// The query filter the dynamic filters `early`, those on the scan's columns, give the documents of a scan whose
+/// columns are `schema` ([`DynamicFilter::prefilter`]): their conditions joined by `$and`; `None` when none gives one.
+fn prefilter_of(early: &[DynamicFilter], schema: &SchemaRef) -> Option<Document> {
+    let mut parts: Vec<Value> =
+        early.iter().filter_map(|f| f.prefilter(schema)).map(Value::from).collect();
+    match parts.len() {
+        0 => None,
+        1 => match parts.pop() {
+            Some(Value::Document(doc)) => Some(doc),
+            _ => None,
+        },
+        _ => Some(Document::new().with("$and", parts)),
+    }
+}
+
+/// The scan of a piece read where its fragment runs, shared with the [`LivePiece`] that narrows it when a dynamic
+/// filter comes.
+#[derive(Debug)]
+struct SharedTableScan(Rc<RefCell<TableScan>>);
+
+impl Operator for SharedTableScan {
+    fn step(&mut self, budget: &mut Budget, input: &mut Inputs, env: &StatementEnv) -> Step {
+        self.0.borrow_mut().step(budget, input, env)
+    }
+
+    fn schema(&self) -> SchemaRef {
+        self.0.borrow().schema()
+    }
+
+    fn inputs(&self) -> usize {
+        0
+    }
+
+    fn name(&self) -> &'static str {
+        "TableScan"
+    }
+
+    fn blocks_pruned(&self) -> u64 {
+        self.0.borrow().blocks_pruned()
+    }
+}
+
+/// What a piece read where its fragment runs needs to take the fragment's filters that come while it is read (025
+/// FR-052): the shared set and how much of it the piece has, its scan, and what makes their query filter.
+#[derive(Debug)]
+pub(super) struct LivePiece {
+    shared: crate::sql_filters::SharedFilters,
+    seen: u64,
+    table: Rc<RefCell<TableScan>>,
+    spec: FragmentSpec,
+    schema: SchemaRef,
+    fields: Option<std::sync::Arc<teseladb_keys::fields::FieldNumbers>>,
+}
+
+impl LivePiece {
+    /// The filters on the scan's columns when the fragment took one since the piece last looked, after narrowing the
+    /// scan with their query filter; `None` when the set did not change. A filter only drops rows its join cannot
+    /// match, so the rows the scan no longer gives are rows the fragment would drop anyway.
+    fn take_new(&mut self) -> Option<Vec<DynamicFilter>> {
+        use crate::sql_filter_trace::{Step, note};
+        let shared = self.shared.borrow();
+        if shared.generation() == self.seen {
+            return None;
+        }
+        self.seen = shared.generation();
+        let early: Vec<DynamicFilter> =
+            shared.filters().iter().filter_map(|f| f.on_scan(&self.spec)).collect();
+        drop(shared);
+        note(Step::FilterTakenByRunningPiece, 1);
+        if let Some(prefilter) = prefilter_of(&early, &self.schema) {
+            match self.table.borrow_mut().narrow(&prefilter, self.fields.clone()) {
+                Ok(()) => note(Step::PrefilterOnScan, 1),
+                // The scan reads on without it: the fragment's filters drop the rows.
+                Err(_) => note(Step::PrefilterRefused, 1),
+            }
+        }
+        Some(early)
+    }
 }
 
 /// What the row groups of the released files a fragment of `spec` reads may give from their statistics (025 T240):
@@ -279,6 +364,10 @@ fn columns_serve(schema: &teseladb_columns::datatypes::Schema) -> bool {
 
 impl Operator for EarlyFiltered {
     fn step(&mut self, budget: &mut Budget, input: &mut Inputs, env: &StatementEnv) -> Step {
+        // A filter the fragment took since the last step: the scan reads what it has left under it.
+        if let Some(early) = self.live.as_mut().and_then(LivePiece::take_new) {
+            self.filters = early;
+        }
         match self.scan.step(budget, input, env) {
             Step::Output(batch) => {
                 match self.filters.iter().try_fold(batch, |batch, filter| filter.apply(&batch)) {

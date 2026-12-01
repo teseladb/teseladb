@@ -43,6 +43,39 @@ pub const TO_COORDINATOR: u32 = u32::MAX;
 /// The key of a filter's document that names the partition that sends it to its coordinator.
 const PART: &str = "part";
 
+/// The dynamic filters a fragment has now, shared with the pieces it plans: a piece that is being read when a filter
+/// comes takes it at its next step, so its scan rules out the blocks it has left (025 FR-052).
+#[derive(Debug, Default)]
+pub struct LiveFilters {
+    filters: Vec<DynamicFilter>,
+    /// Grows with every filter taken, so a piece sees that the set changed.
+    generation: u64,
+}
+
+/// [`LiveFilters`] shared by a fragment and the pieces it reads where it runs.
+pub type SharedFilters = std::rc::Rc<std::cell::RefCell<LiveFilters>>;
+
+impl LiveFilters {
+    /// Takes `filter`: a top-k's threshold that tightened replaces the one before ([`DynamicFilter::supersedes`]).
+    pub fn take(&mut self, filter: DynamicFilter) {
+        self.filters.retain(|older| !filter.supersedes(older));
+        self.filters.push(filter);
+        self.generation += 1;
+    }
+
+    /// The filters now.
+    #[must_use]
+    pub fn filters(&self) -> &[DynamicFilter] {
+        &self.filters
+    }
+
+    /// How many filters it took: a piece that saw this number has every filter of the set.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 /// A dynamic filter on one column.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DynamicFilter {

@@ -14,7 +14,7 @@ use teseladb_columns::record_batch::RecordBatch;
 use teseladb_io::peer::{KeySpan, SqlBatchBody, SqlDestination, SqlFragment, SqlFrame};
 use teseladb_keys::Hlc;
 use teseladb_server::sql_exchange::{batch_from_wire, credit_to_wire};
-use teseladb_server::sql_filters::DynamicFilter;
+use teseladb_server::sql_filters::{DynamicFilter, SharedFilters};
 use teseladb_server::sql_fragments::{
     AwayPiece, FragmentHost, FragmentRun, PieceOut, Progress, read_away,
 };
@@ -84,6 +84,36 @@ pub struct Host {
     pub queue: Option<Vec<AwayPiece>>,
     /// The pieces the queue still takes; past them it takes none, as a node whose reactors cannot be woken.
     pub queue_room: usize,
+    /// At each step of a piece read where its fragment runs, how many of the fragment's dynamic filters it saw.
+    pub live_steps: Rc<RefCell<Vec<usize>>>,
+}
+
+/// A piece read where its fragment runs that notes, at each step, how many of the fragment's filters it sees now: a
+/// filter that comes while it is read reaches it at its next step (025 FR-052).
+#[derive(Debug)]
+pub struct Watched {
+    inner: Box<dyn Operator>,
+    live: SharedFilters,
+    seen: Rc<RefCell<Vec<usize>>>,
+}
+
+impl Operator for Watched {
+    fn step(&mut self, budget: &mut Budget, input: &mut Inputs, env: &StatementEnv) -> Step {
+        self.seen.borrow_mut().push(self.live.borrow().filters().len());
+        self.inner.step(budget, input, env)
+    }
+
+    fn schema(&self) -> SchemaRef {
+        schema()
+    }
+
+    fn inputs(&self) -> usize {
+        0
+    }
+
+    fn name(&self) -> &'static str {
+        "watched piece"
+    }
 }
 
 /// A piece whose every batch is spilled as its values' bytes and read back before it is given.
@@ -152,6 +182,7 @@ impl Host {
             spill: false,
             queue: None,
             queue_room: usize::MAX,
+            live_steps: Rc::default(),
         }
     }
 
@@ -165,6 +196,30 @@ impl Host {
     /// The pieces waiting in the queue, taken from it in the order they came.
     pub fn take_queued(&mut self) -> Vec<AwayPiece> {
         self.queue.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// The operator that gives the numbers of `piece`, planned at `mark` with `filters`, which it records.
+    fn piece_source(
+        &mut self,
+        piece: &KeySpan,
+        mark: Hlc,
+        filters: &[DynamicFilter],
+    ) -> Box<dyn Operator> {
+        self.marks.borrow_mut().push(mark);
+        self.planned.borrow_mut().push(filters.to_vec());
+        let (start, end) = (number(&piece.start), number(&piece.end).min(self.rows));
+        let batches: Vec<RecordBatch> = (start..end)
+            .step_by(100)
+            .map(|from| {
+                let column: ArrayRef =
+                    Rc::new(Int64Array::from_iter_values(from..(from + 100).min(end)));
+                RecordBatch::try_new(schema(), vec![column]).expect("a batch")
+            })
+            .collect();
+        if self.spill {
+            return Box::new(SpilledPiece { batches: batches.into(), file: 0 });
+        }
+        Box::new(BatchSource::new(schema(), batches))
     }
 
     /// Reads `piece` as a fold thread or a free reactor would: its plan built away from its fragment, its batches
@@ -216,21 +271,24 @@ impl FragmentHost for Host {
         mark: Hlc,
         filters: &[DynamicFilter],
     ) -> Result<Node> {
-        self.marks.borrow_mut().push(mark);
-        self.planned.borrow_mut().push(filters.to_vec());
-        let (start, end) = (number(&piece.start), number(&piece.end).min(self.rows));
-        let batches: Vec<RecordBatch> = (start..end)
-            .step_by(100)
-            .map(|from| {
-                let column: ArrayRef =
-                    Rc::new(Int64Array::from_iter_values(from..(from + 100).min(end)));
-                RecordBatch::try_new(schema(), vec![column]).expect("a batch")
-            })
-            .collect();
-        if self.spill {
-            return Ok(Node::leaf(Box::new(SpilledPiece { batches: batches.into(), file: 0 })));
-        }
-        Ok(Node::leaf(Box::new(BatchSource::new(schema(), batches))))
+        Ok(Node::leaf(self.piece_source(piece, mark, filters)))
+    }
+
+    fn piece_plan_live(
+        &mut self,
+        _spec: &FragmentSpec,
+        piece: &KeySpan,
+        mark: Hlc,
+        live: &SharedFilters,
+    ) -> Result<Node> {
+        let filters = live.borrow().filters().to_vec();
+        let inner = self.piece_source(piece, mark, &filters);
+        let watched = Watched {
+            inner,
+            live: Rc::clone(live),
+            seen: Rc::clone(&self.live_steps),
+        };
+        Ok(Node::leaf(Box::new(watched)))
     }
 
     fn send_away(&mut self, piece: AwayPiece) -> std::result::Result<(), AwayPiece> {
