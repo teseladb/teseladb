@@ -588,10 +588,17 @@ impl ArchiveScan {
         &mut self,
         budget: &mut Budget,
         input: &mut Inputs,
+        batch_rows: usize,
     ) -> Result<Step, teseladb_sqlplan::common::SqlError> {
         loop {
-            // What stands for the row groups answered from their statistics goes first.
+            // What stands for the row groups answered from their statistics goes first, in batches of at most the
+            // statement's rows (FR-029): a count's stands for a whole row group, without columns.
             if let Some(batch) = self.answers.pop_front() {
+                let most = batch_rows.max(1);
+                if batch.num_rows() > most {
+                    self.answers.push_front(batch.slice(most, batch.num_rows() - most));
+                    return Ok(Step::Output(batch.slice(0, most)));
+                }
                 return Ok(Step::Output(batch));
             }
             match std::mem::replace(&mut self.phase, Phase::Done) {
@@ -690,8 +697,8 @@ impl ArchiveScan {
 }
 
 impl Operator for ArchiveScan {
-    fn step(&mut self, budget: &mut Budget, input: &mut Inputs, _env: &StatementEnv) -> Step {
-        match self.step_inner(budget, input) {
+    fn step(&mut self, budget: &mut Budget, input: &mut Inputs, env: &StatementEnv) -> Step {
+        match self.step_inner(budget, input, env.batch_rows) {
             Ok(step) => step,
             Err(e) => {
                 self.phase = Phase::Done;

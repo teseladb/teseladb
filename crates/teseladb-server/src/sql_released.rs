@@ -260,6 +260,27 @@ impl ArchivePlan {
     }
 }
 
+/// `rows` rows of `schema`, which has no column, in batches of at most `batch_rows` rows (at least one); none for no
+/// row. `None` when a batch does not make.
+fn rows_without_columns(
+    schema: &SchemaRef,
+    rows: usize,
+    batch_rows: usize,
+) -> Option<Vec<teseladb_columns::record_batch::RecordBatch>> {
+    let most = batch_rows.max(1);
+    let batch = |n: usize| {
+        let options =
+            teseladb_columns::record_batch::RecordBatchOptions::new().with_row_count(Some(n));
+        teseladb_columns::record_batch::RecordBatch::try_new_with_options(
+            Rc::clone(schema),
+            Vec::new(),
+            &options,
+        )
+        .ok()
+    };
+    (0..rows.div_ceil(most)).map(|i| batch(most.min(rows - i * most))).collect()
+}
+
 impl ArchivePlan {
     /// The windows the read's files stand for, as the local side hides them, and the rule's field they are by.
     fn hidden(&self, read: Hlc) -> (String, Vec<teseladb_range::view::HiddenWindow>) {
@@ -282,12 +303,14 @@ impl ArchivePlan {
     /// The local part of a piece of a fragment that gives only a count, or only `min` and `max` of the columns of
     /// `schema`, from the blocks of its range (025 T240, `RangeView::visible_at`): the batches that stand for it
     /// under the fragment's partial aggregate (its rows without columns, or each column's least and greatest value),
-    /// and the spans its keys lie between. `None`: the local part is read.
+    /// and the spans its keys lie between. The rows of a count come in batches of at most `batch_rows` rows, as
+    /// every batch of the statement (`sqlBatchRows`, FR-029). `None`: the local part is read.
     pub(crate) fn local_statistics(
         &self,
         backend: &mut ServerBackend,
         span: &KeySpan,
         schema: &SchemaRef,
+        batch_rows: usize,
     ) -> Option<(Vec<teseladb_columns::record_batch::RecordBatch>, Vec<(Vec<u8>, Vec<u8>)>)> {
         let read = backend.sql_read_mark()?;
         let (rule, hidden) = self.hidden(read);
@@ -295,15 +318,8 @@ impl ArchivePlan {
         let ask = (rule.as_str(), hidden.as_slice());
         if schema.fields().is_empty() {
             let seen = backend.range_visible_at(keys, ask, None, read)?;
-            let options = teseladb_columns::record_batch::RecordBatchOptions::new()
-                .with_row_count(Some(usize::try_from(seen.docs).ok()?));
-            let batch = teseladb_columns::record_batch::RecordBatch::try_new_with_options(
-                Rc::clone(schema),
-                Vec::new(),
-                &options,
-            )
-            .ok()?;
-            return Some((vec![batch], seen.keys));
+            let docs = usize::try_from(seen.docs).ok()?;
+            return Some((rows_without_columns(schema, docs, batch_rows)?, seen.keys));
         }
         let mut columns: Vec<teseladb_columns::array::ArrayRef> = Vec::new();
         let mut spans = None;
@@ -684,6 +700,19 @@ mod tests {
         let local = teseladb_sqlexec::source::BatchSource::new(Rc::clone(schema), Vec::new());
         let scan = ArchiveScan::new(Vec::new(), Rc::clone(schema), None, None);
         ReleasedUnion::new(Box::new(local), Rc::new(RefCell::new(Vec::new())), scan)
+    }
+
+    /// The rows that stand for a local count come in batches of at most the statement's rows (FR-029).
+    #[test]
+    fn the_rows_of_a_local_count_come_in_batches_of_at_most_the_statements_rows() {
+        let schema: SchemaRef = Rc::new(teseladb_columns::datatypes::Schema::empty());
+
+        let batches = rows_without_columns(&schema, 2_500, 1_024).expect("batches");
+
+        let sizes: Vec<usize> = batches.iter().map(|b| b.num_rows()).collect();
+        assert_eq!(sizes, vec![1_024, 1_024, 452]);
+        assert!(rows_without_columns(&schema, 0, 1_024).expect("none").is_empty());
+        assert_eq!(rows_without_columns(&schema, 3, 0).expect("batches").len(), 3);
     }
 
     /// The check of the footers that comes before a piece answered from statistics prunes the same row groups the
