@@ -1590,6 +1590,37 @@ pub(crate) mod tests {
     };
     use std::rc::Rc;
 
+    /// The thrift bytes of `stats`, read back as the statistics a footer gives.
+    fn geo_roundtrip(
+        stats: &crate::format::geospatial::statistics::GeospatialStatistics,
+    ) -> crate::format::geospatial::statistics::GeospatialStatistics {
+        use crate::format::parquet_thrift::ReadThrift;
+        let mut buf = Vec::new();
+        stats.write_thrift(&mut ThriftCompactOutputProtocol::new(&mut buf)).unwrap();
+        let mut prot = ThriftSliceInputProtocol::new(&buf);
+        let read = super::GeospatialStatistics::read_thrift(&mut prot).unwrap();
+        super::convert_geo_stats(read)
+    }
+
+    /// Geospatial statistics written to a footer read back as they were: a bounding box with or without its Z
+    /// and M ranges, and the geometry types, an empty list of them read as none.
+    #[test]
+    fn geospatial_statistics_round_trip_through_the_footer() {
+        use crate::format::geospatial::bounding_box::BoundingBox as Bbox;
+        use crate::format::geospatial::statistics::GeospatialStatistics as Geo;
+        let full = Bbox::new(0.0, 1.0, 2.0, 3.0).with_zrange(4.0, 5.0).with_mrange(6.0, 7.0);
+        for stats in [
+            Geo::new(Some(full), Some(vec![1, 3])),
+            Geo::new(Some(Bbox::new(-1.5, 1.5, -2.5, 2.5)), None),
+            Geo::new(None, Some(vec![2])),
+            Geo::new(None, None),
+        ] {
+            assert_eq!(geo_roundtrip(&stats), stats);
+        }
+        let empty_types = Geo::new(None, Some(Vec::new()));
+        assert_eq!(geo_roundtrip(&empty_types), Geo::new(None, None));
+    }
+
     // for testing. decode thrift encoded RowGroup
     pub(crate) fn read_row_group(
         buf: &[u8],

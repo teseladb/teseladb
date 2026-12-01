@@ -215,12 +215,8 @@ impl<W: Write> SerializedFileWriter<W> {
             ))
         })?;
 
-        // If encryption is enabled, the max is 32767
-
-        self.row_group_index = self
-            .row_group_index
-            .checked_add(1)
-            .ok_or_else(|| ParquetError::General("Row group index overflowed".to_string()))?;
+        // The index fits an i32 (checked above), so the next one cannot overflow a usize.
+        self.row_group_index += 1;
 
         let bloom_filter_position = self.properties().bloom_filter_position();
         let row_groups = &mut self.row_groups;
@@ -930,6 +926,23 @@ mod tests {
     use crate::format::file::properties::EnabledStatistics;
     use crate::format::file::serialized_reader::ReadOptionsBuilder;
     use crate::format::file::statistics::{from_thrift_page_stats, page_stats_to_thrift};
+
+    /// A tracked writer counts every byte handed to it, by single or vectored writes, and passes them through
+    /// in order.
+    #[test]
+    fn a_tracked_writer_counts_the_bytes_of_every_kind_of_write() {
+        let mut tracked = TrackedWrite::new(Vec::new());
+        assert_eq!(tracked.write(b"ab").unwrap(), 2);
+        let parts = [IoSlice::new(b"c"), IoSlice::new(b"de")];
+        let written = tracked.write_vectored(&parts).unwrap();
+        assert!((1..=3).contains(&written));
+        tracked.write_all(&b"cde"[written..]).unwrap();
+        assert_eq!(tracked.bytes_written(), 5);
+        tracked.flush().unwrap();
+        assert_eq!(tracked.inner().as_slice(), b"abcde");
+        tracked.inner_mut().push(b'!');
+        assert_eq!(tracked.into_inner().unwrap(), b"abcde!");
+    }
     use crate::format::file::{
         properties::{ReaderProperties, WriterProperties, WriterVersion},
         reader::{FileReader, SerializedFileReader, SerializedPageReader},
