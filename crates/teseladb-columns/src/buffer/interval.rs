@@ -563,4 +563,109 @@ mod tests {
         assert_eq!(-a, IntervalDayTime::new(-7, 9));
         assert_eq!(IntervalDayTime::MINUS_ONE.wrapping_neg(), IntervalDayTime::ONE);
     }
+
+    #[test]
+    fn a_month_day_nano_interval_says_which_later_field_overflows() {
+        type Interval = IntervalMonthDayNano;
+        let days = |value| Interval::new(0, value, 0);
+        let nanos = |value| Interval::new(0, 0, value);
+        let two = Interval::new(2, 2, 2);
+        for big in [days(i32::MAX), nanos(i64::MAX)] {
+            assert_eq!(big.checked_add(Interval::ONE), None, "{big:?}");
+            assert_eq!(big.checked_mul(two), None, "{big:?}");
+            assert_eq!(big.checked_pow(2), None, "{big:?}");
+        }
+        for small in [days(i32::MIN), nanos(i64::MIN)] {
+            assert_eq!(small.checked_sub(Interval::ONE), None, "{small:?}");
+            assert_eq!(small.checked_abs(), None, "{small:?}");
+            assert_eq!(small.checked_neg(), None, "{small:?}");
+        }
+        for zero_field in [Interval::new(1, 0, 1), Interval::new(1, 1, 0)] {
+            assert_eq!(Interval::ONE.checked_div(zero_field), None, "{zero_field:?}");
+            assert_eq!(Interval::ONE.checked_rem(zero_field), None, "{zero_field:?}");
+        }
+    }
+
+    #[test]
+    fn a_day_time_interval_says_when_its_milliseconds_overflow() {
+        let big = IntervalDayTime::new(0, i32::MAX);
+        let small = IntervalDayTime::new(0, i32::MIN);
+        assert_eq!(big.checked_add(IntervalDayTime::ONE), None);
+        assert_eq!(big.checked_mul(IntervalDayTime::new(2, 2)), None);
+        assert_eq!(big.checked_pow(2), None);
+        assert_eq!(small.checked_sub(IntervalDayTime::ONE), None);
+        assert_eq!(small.checked_abs(), None);
+        assert_eq!(small.checked_neg(), None);
+        assert_eq!(IntervalDayTime::ONE.checked_div(IntervalDayTime::new(1, 0)), None);
+        assert_eq!(IntervalDayTime::ONE.checked_rem(IntervalDayTime::new(1, 0)), None);
+    }
+
+    /// Each operator, on values and on references, and its assigning form, give what the checked method gives.
+    macro_rules! assert_operators {
+        ($a:expr, $b:expr, $($op:ident, $method:ident, $op_assign:ident, $assign:ident, $checked:ident);+) => {{
+            let (a, b) = ($a, $b);
+            $(
+                let expected = a.$checked(b).expect("no overflow");
+                assert_eq!(std::ops::$op::$method(a, b), expected);
+                assert_eq!(std::ops::$op::$method(&a, b), expected);
+                assert_eq!(std::ops::$op::$method(a, &b), expected);
+                assert_eq!(std::ops::$op::$method(&a, &b), expected);
+                let mut assigned = a;
+                std::ops::$op_assign::$assign(&mut assigned, b);
+                assert_eq!(assigned, expected);
+            )+
+        }};
+    }
+
+    #[test]
+    fn the_operators_of_intervals_compute_as_their_checked_methods() {
+        assert_operators!(
+            IntervalMonthDayNano::new(7, -9, 20),
+            IntervalMonthDayNano::new(2, 4, -6),
+            Add, add, AddAssign, add_assign, checked_add;
+            Sub, sub, SubAssign, sub_assign, checked_sub;
+            Mul, mul, MulAssign, mul_assign, checked_mul;
+            Div, div, DivAssign, div_assign, checked_div;
+            Rem, rem, RemAssign, rem_assign, checked_rem
+        );
+        assert_operators!(
+            IntervalDayTime::new(7, -9),
+            IntervalDayTime::new(2, 4),
+            Add, add, AddAssign, add_assign, checked_add;
+            Sub, sub, SubAssign, sub_assign, checked_sub;
+            Mul, mul, MulAssign, mul_assign, checked_mul;
+            Div, div, DivAssign, div_assign, checked_div;
+            Rem, rem, RemAssign, rem_assign, checked_rem
+        );
+    }
+
+    // The operators check for overflow where debug assertions are on, and wrap where they are off.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "IntervalMonthDayNano overflow")]
+    fn adding_past_the_greatest_month_day_nano_interval_panics() {
+        let _ = IntervalMonthDayNano::MAX + IntervalMonthDayNano::ONE;
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "IntervalDayTime overflow")]
+    fn assigning_a_product_past_the_greatest_day_time_interval_panics() {
+        let mut interval = IntervalDayTime::MAX;
+        interval *= IntervalDayTime::new(2, 2);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "IntervalMonthDayNano overflow")]
+    fn negating_the_least_month_day_nano_interval_panics() {
+        let _ = -IntervalMonthDayNano::MIN;
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "IntervalDayMillisecond overflow")]
+    fn negating_the_least_day_time_interval_panics() {
+        let _ = -IntervalDayTime::MIN;
+    }
 }
