@@ -1093,12 +1093,6 @@ impl EncodingPreservation {
         Self { preserve_dictionary: true }
     }
 
-    /// Preserve dictionary encoding and coerce only the dictionary values.
-    pub const fn with_dictionary(mut self) -> Self {
-        self.preserve_dictionary = true;
-        self
-    }
-
     /// Returns whether dictionary encoding should be preserved.
     pub const fn preserve_dictionary(self) -> bool {
         self.preserve_dictionary

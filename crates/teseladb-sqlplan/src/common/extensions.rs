@@ -94,13 +94,6 @@ impl Extensions {
         self.inner.get(&TypeId::of::<T>()).and_then(|a| a.downcast_ref::<T>())
     }
 
-    /// Get a cloned `Rc<T>` of the extension, if set.
-    pub fn get_arc<T: Any>(&self) -> Option<Rc<T>> {
-        self.inner
-            .get(&TypeId::of::<T>())
-            .map(|a| Rc::downcast::<T>(Rc::clone(a)).expect("TypeId matches T"))
-    }
-
     /// Returns true if an extension of type `T` is set.
     pub fn contains<T: Any>(&self) -> bool {
         self.inner.contains_key(&TypeId::of::<T>())

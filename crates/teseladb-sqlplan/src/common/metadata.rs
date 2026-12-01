@@ -39,16 +39,6 @@ impl ScalarAndMetadata {
     pub fn into_inner(self) -> (ScalarValue, Option<FieldMetadata>) {
         (self.value, self.metadata)
     }
-
-    /// Cast this values's storage type
-    ///
-    /// This operation assumes that if the underlying [ScalarValue] can be casted
-    /// to a given type that any extension type represented by the metadata is also
-    /// valid.
-    pub fn cast_storage_to(&self, target_type: &DataType) -> Result<Self, SqlError> {
-        let new_value = self.value().cast_to(target_type)?;
-        Ok(Self::new(new_value, self.metadata.clone()))
-    }
 }
 
 /// create a new ScalarAndMetadata from a ScalarValue without

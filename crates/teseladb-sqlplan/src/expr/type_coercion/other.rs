@@ -6,7 +6,7 @@ use crate::common::Result;
 use crate::common::error::{_plan_err as plan_err, _plan_error as plan_error};
 use teseladb_columns::datatypes::{DataType, Field};
 
-use super::binary::{comparison_coercion, type_union_coercion};
+use super::binary::type_union_coercion;
 
 /// Fold `coerce_fn` over `types`, starting from `initial_type`.
 fn fold_coerce(
@@ -39,63 +39,6 @@ pub fn coerce_union_type<'a>(fields: impl IntoIterator<Item = &'a Field>) -> Res
             )
         })
     })
-}
-
-/// Attempts to coerce the types of `list_types` to be comparable with the
-/// `expr_type` for IN list predicates.
-/// Returns the common data type for `expr_type` and `list_types`.
-///
-/// Uses comparison coercion because `x IN (a, b)` is semantically equivalent
-/// to `x = a OR x = b`.
-///
-/// # Deprecated
-///
-/// This no longer matches how the planner coerces `IN`: `=` reads a timezone-naive
-/// timestamp.execution.time_zone` when it is compared against a timezone-aware one, and this
-/// function cannot, because it has nowhere to take that setting from. Fold
-/// [`comparison_coercion_with_session_timezone`] over the values instead:
-///
-/// ```
-/// # use teseladb_columns::datatypes::DataType;
-/// # use teseladb_sqlplan::expr::type_coercion::binary::comparison_coercion_with_session_timezone;
-/// # let expr_type = DataType::Int32;
-/// # let list_types = [DataType::Int64];
-/// # let session_time_zone = Some("+08:00");
-/// let coerced = list_types.iter().try_fold(expr_type, |left, right| {
-///     comparison_coercion_with_session_timezone(&left, right, session_time_zone)
-/// });
-/// # assert_eq!(coerced, Some(DataType::Int64));
-/// ```
-///
-/// [`comparison_coercion_with_session_timezone`]: super::binary::comparison_coercion_with_session_timezone
-#[deprecated(
-    since = "56.0.0",
-    note = "Fold `comparison_coercion_with_session_timezone` over the values instead, so `IN` coerces exactly as `=` does"
-)]
-pub fn get_coerce_type_for_list(expr_type: &DataType, list_types: &[DataType]) -> Option<DataType> {
-    fold_coerce(expr_type, list_types, comparison_coercion)
-}
-
-/// Find a common coerceable type for `CASE expr WHEN val1 WHEN val2 ...`
-/// conditions. Returns the common type for `case_type` and all `when_types`.
-///
-/// Uses comparison coercion because `CASE expr WHEN val` is semantically
-/// equivalent to `expr = val`.
-///
-/// # Deprecated
-///
-/// Fold [`comparison_coercion_with_session_timezone`] over `when_types` instead.
-///
-/// [`comparison_coercion_with_session_timezone`]: super::binary::comparison_coercion_with_session_timezone
-#[deprecated(
-    since = "56.0.0",
-    note = "Fold `comparison_coercion_with_session_timezone` over the values instead, so `CASE expr WHEN` coerces exactly as `=` does"
-)]
-pub fn get_coerce_type_for_case_when(
-    when_types: &[DataType],
-    case_type: &DataType,
-) -> Option<DataType> {
-    fold_coerce(case_type, when_types, comparison_coercion)
 }
 
 /// Find a common coerceable type for CASE THEN/ELSE result expressions.

@@ -163,33 +163,6 @@ pub fn take_arrays(
     arrays.iter().map(|array| take(array.as_ref(), indices, options.clone())).collect()
 }
 
-/// For each [ArrayRef] in the [`Vec<ArrayRef>`], take elements by index and create a new
-/// [`Vec<ArrayRef>`] from those indices, without bounds checking.
-///
-/// # Safety
-///
-/// Caller must ensure all values in `indices` are valid indices into each array
-/// (i.e. `< array.len()`). Out-of-bounds indices will cause undefined behavior.
-///
-/// # Errors
-///
-/// Returns an error if an index value cannot be cast to `usize`.
-pub unsafe fn take_arrays_unchecked(
-    arrays: &[ArrayRef],
-    indices: &dyn Array,
-) -> Result<Vec<ArrayRef>, ArrowError> {
-    downcast_integer_array!(
-        indices => {
-            let indices = indices.to_indices();
-            arrays
-                .iter()
-                .map(|array| take_impl::<_, false>(array.as_ref(), &indices))
-                .collect()
-        },
-        d => Err(ArrowError::InvalidArgumentError(format!("Take only supported for integers, got {d:?}")))
-    )
-}
-
 /// Verifies that the non-null values of `indices` are all `< len`
 fn check_bounds<T: ArrowPrimitiveType>(
     len: usize,

@@ -239,15 +239,6 @@ impl WindowFrame {
         Ok(())
     }
 
-    /// Returns whether the window frame can accept multiple ORDER BY expressions.
-    pub fn can_accept_multi_orderby(&self) -> bool {
-        match self.units {
-            WindowFrameUnits::Rows => true,
-            WindowFrameUnits::Range => self.free_range(),
-            WindowFrameUnits::Groups => true,
-        }
-    }
-
     /// Returns whether the window frame is "free range"; i.e. its start/end
     /// bounds are UNBOUNDED or CURRENT ROW.
     ///

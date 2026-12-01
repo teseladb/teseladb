@@ -7,16 +7,13 @@
 use std::vec;
 
 use crate::assert_or_internal_err;
-use crate::common::error::{
-    _exec_err as exec_err, _exec_error as exec_error, _internal_err as internal_err,
-    _plan_err as plan_err,
-};
+use crate::common::error::{_internal_err as internal_err, _plan_err as plan_err};
 use crate::common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
 };
 use crate::common::{Column, DFSchemaRef, Diagnostic, HashMap, HashSet, Result, ScalarValue};
 use crate::expr::builder::get_struct_unnested_columns;
-use crate::expr::expr::{Alias, GroupingSet, Unnest, WindowFunction, WindowFunctionParams};
+use crate::expr::expr::{Alias, GroupingSet, Unnest};
 use crate::expr::utils::{expr_as_column_expr, find_column_exprs};
 use crate::expr::{ColumnUnnestList, Expr, ExprSchemable, LogicalPlan, SortExpr, col};
 use crate::expr_vec_fmt;
@@ -277,36 +274,6 @@ pub(crate) fn resolve_aliases_to_exprs(
         _ => Ok(Transformed::no(nested_expr)),
     })
     .data()
-}
-
-/// Given a slice of window expressions sharing the same sort key, find their common partition
-/// keys.
-pub fn window_expr_common_partition_keys(window_exprs: &[Expr]) -> Result<&[Expr]> {
-    let all_partition_keys = window_exprs
-        .iter()
-        .map(|expr| match expr {
-            Expr::WindowFunction(window_fun) => {
-                let WindowFunction { params: WindowFunctionParams { partition_by, .. }, .. } =
-                    window_fun.as_ref();
-                Ok(partition_by)
-            }
-            Expr::Alias(Alias { expr, .. }) => match expr.as_ref() {
-                Expr::WindowFunction(window_fun) => {
-                    let WindowFunction {
-                        params: WindowFunctionParams { partition_by, .. }, ..
-                    } = window_fun.as_ref();
-                    Ok(partition_by)
-                }
-                expr => exec_err!("Impossibly got non-window expr {expr:?}"),
-            },
-            expr => exec_err!("Impossibly got non-window expr {expr:?}"),
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let result = all_partition_keys
-        .iter()
-        .min_by_key(|s| s.len())
-        .ok_or_else(|| exec_error!("No window expressions found"))?;
-    Ok(result)
 }
 
 /// Returns a validated `DataType` for the specified precision and

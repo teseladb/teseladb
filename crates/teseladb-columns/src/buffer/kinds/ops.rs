@@ -232,15 +232,6 @@ pub fn buffer_bin_and_not(
     if result.offset() == 0 { result.into_inner() } else { result.sliced() }
 }
 
-/// Apply a bitwise not to one input and return the result as a Buffer.
-/// The input is treated as a bitmap, meaning that offset and length are specified in number of bits.
-///
-/// # See Also
-/// * [`BooleanBuffer::from_bitwise_unary_op`] for creating `BooleanBuffer`s directly
-pub fn buffer_unary_not(left: &Buffer, offset_in_bits: usize, len_in_bits: usize) -> Buffer {
-    BooleanBuffer::from_bitwise_unary_op(left, offset_in_bits, len_in_bits, |a| !a).into_inner()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -177,18 +177,7 @@ pub enum MetricType {
     Dev,
 }
 
-impl MetricType {
-    /// Returns the set of metric types that should be shown for this level.
-    ///
-    /// `Dev` is a superset of `Summary`: when the user selects
-    /// `analyze_level = 'dev'`, both `Summary` and `Dev` metrics are shown.
-    pub fn included_types(self) -> Vec<MetricType> {
-        match self {
-            MetricType::Summary => vec![MetricType::Summary],
-            MetricType::Dev => vec![MetricType::Summary, MetricType::Dev],
-        }
-    }
-}
+impl MetricType {}
 
 impl FromStr for MetricType {
     type Err = SqlError;

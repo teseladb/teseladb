@@ -460,12 +460,6 @@ impl ExprProperties {
         self
     }
 
-    /// Sets whether the expression maintains lexicographical ordering and returns the modified instance.
-    pub fn with_preserves_lex_ordering(mut self, preserves_lex_ordering: bool) -> Self {
-        self.preserves_lex_ordering = preserves_lex_ordering;
-        self
-    }
-
     /// Sets whether the expression is strictly order-preserving and returns
     /// the modified instance.
     pub fn with_strictly_order_preserving(mut self, strictly_order_preserving: bool) -> Self {
