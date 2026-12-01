@@ -238,6 +238,26 @@ fn a_correlated_subquery_over_common_table_expressions_of_projected_tables_is_de
 }
 
 #[test]
+fn a_dictionary_column_is_grouped_filtered_and_given_as_its_values() {
+    let catalogue = Catalogue::operators();
+    // The cast by a type's name takes its name from `teseladb_names` (D-170).
+    let cast = teseladb_names::SQL_FN_CAST_BY_TYPE_NAME;
+    let m = format!(
+        "(SELECT {cast}(c, 'Dictionary(Int32, Utf8)') AS t, f FROM \
+         (VALUES ('a', 1.0), ('b', 2.0), ('a', 3.0)) AS v(c, f)) AS m"
+    );
+    assert_eq!(
+        sorted(catalogue.rows(&format!("SELECT t, min(f), max(f) FROM {m} GROUP BY t"))),
+        vec!["a|1.0000|3.0000", "b|2.0000|2.0000"]
+    );
+    assert_eq!(catalogue.rows(&format!("SELECT count(*) FROM {m} WHERE t = 'a'")), vec!["2"]);
+    assert_eq!(sorted(catalogue.rows(&format!("SELECT DISTINCT t FROM {m}"))), vec!["a", "b"]);
+    // The groups an ordered limit keeps of a grouped max.
+    let top = format!("SELECT t, max(f) FROM {m} GROUP BY t ORDER BY max(f) DESC LIMIT 1");
+    assert_eq!(catalogue.rows(&top), vec!["a|3.0000"]);
+}
+
+#[test]
 fn two_mark_joins_one_over_the_other_each_keep_their_own_mark() {
     let catalogue = Catalogue::operators();
     let vals = "(SELECT * FROM (VALUES (1), (2), (NULL)) AS t(x))";

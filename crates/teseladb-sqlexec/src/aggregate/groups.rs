@@ -3,9 +3,10 @@
 //! (`GroupValuesRows`) over the node's table, which grows in stretches so no insertion rebuilds it whole.
 
 use teseladb_columns::array::ArrayRef;
+use teseladb_columns::compute::cast;
 use teseladb_columns::datatypes::DataType;
 use teseladb_columns::hash_table::HashTable;
-use teseladb_columns::row::{RowConverter, Rows, SortField};
+use teseladb_columns::row::{Row, RowConverter, Rows, SortField};
 use teseladb_hash::Keyed;
 use teseladb_sqlplan::common::Result;
 
@@ -14,6 +15,7 @@ use teseladb_sqlplan::common::Result;
 pub(crate) struct KeyRows {
     converter: RowConverter,
     keyed: Keyed,
+    types: Vec<DataType>,
 }
 
 impl KeyRows {
@@ -21,7 +23,25 @@ impl KeyRows {
     pub(crate) fn try_new(types: &[DataType], seed: u64) -> Result<Self> {
         let converter =
             RowConverter::new(types.iter().map(|t| SortField::new(t.clone())).collect())?;
-        Ok(Self { converter, keyed: Keyed::new(seed) })
+        Ok(Self { converter, keyed: Keyed::new(seed), types: types.to_vec() })
+    }
+
+    /// The key columns of `rows` with the keys' types. The row format keeps a dictionary's (or a run-end encoded
+    /// array's) values, so a key of such a type, also inside a list or a struct, comes back as its values and is
+    /// encoded again.
+    fn columns<'a>(&self, rows: impl IntoIterator<Item = Row<'a>>) -> Result<Vec<ArrayRef>> {
+        self.converter
+            .convert_rows(rows)?
+            .into_iter()
+            .zip(&self.types)
+            .map(|(column, data_type)| {
+                if column.data_type() == data_type {
+                    Ok(column)
+                } else {
+                    Ok(cast(column.as_ref(), data_type)?)
+                }
+            })
+            .collect()
     }
 
     /// The rows of `columns` and the hash of each.
@@ -39,7 +59,7 @@ impl KeyRows {
 
     /// The key columns of every group of `groups`, in the order of their numbers, leaving it empty.
     pub(crate) fn take_columns(&self, groups: &mut GroupTable) -> Result<Vec<ArrayRef>> {
-        let columns = self.converter.convert_rows(groups.values.iter())?;
+        let columns = self.columns(groups.values.iter())?;
         *groups = self.table();
         Ok(columns)
     }
@@ -51,7 +71,7 @@ impl KeyRows {
         from: usize,
         count: usize,
     ) -> Result<Vec<ArrayRef>> {
-        Ok(self.converter.convert_rows(groups.values.iter().skip(from).take(count))?)
+        self.columns(groups.values.iter().skip(from).take(count))
     }
 
     /// The bytes the converter holds.

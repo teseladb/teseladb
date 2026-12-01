@@ -316,6 +316,18 @@ impl TopKAggregate {
                     self.ranked.iter().map(|(value, _)| value_parser.parse(value)),
                 )?);
         }
+        // The row format gives a dictionary back as its values: such a column takes the schema's type again.
+        let columns = columns
+            .into_iter()
+            .zip(self.schema.fields().iter())
+            .map(|(column, field)| {
+                if column.data_type() == field.data_type() {
+                    Ok(column)
+                } else {
+                    Ok(teseladb_columns::compute::cast(column.as_ref(), field.data_type())?)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
         let batch = RecordBatch::try_new_with_options(
             self.schema.clone(),
             columns,
