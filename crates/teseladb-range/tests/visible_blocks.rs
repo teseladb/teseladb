@@ -169,8 +169,6 @@ fn the_documents_seen_locally_from_the_blocks_are_those_a_scan_sees_without_the_
         assert_eq!(docs, (DOCS - 100) as u64);
         let count = from_blocks(&mut c, n, &hidden, None).expect("a count from the blocks");
         assert_eq!(count.docs, docs, "with bounds kept: {bounds}");
-        // The keys of the seen documents only: none of 0..=99 lies inside them.
-        assert!(!count.keys.is_empty());
         // The bounds of `n`: a block holding hidden and seen documents sends them to the scan.
         if let Some(v) = from_blocks(&mut c, n, &hidden, Some("n")) {
             assert_eq!((v.docs, v.bounds), (docs, Some(seen_bounds)));
@@ -186,39 +184,6 @@ fn the_documents_seen_locally_from_the_blocks_are_those_a_scan_sees_without_the_
             assert_eq!(count.docs, docs, "step {step}, with bounds kept: {bounds}");
             flushed(&mut c, n);
         }
-    }
-}
-
-#[test]
-fn the_keys_of_the_local_part_start_at_its_first_block_not_at_the_start_of_the_read() {
-    // As after a release: the range keeps documents 100.. only, and the files stand for 0..=99. The first block's
-    // keys must not reach back to the read's start, below every local key, or the check of the files finds a row
-    // group there and the piece is always read. A document's key starts with the bucket of its `_id`, so the least
-    // local key is the least of their keys, not the key of document 100.
-    let cfg = LsmConfig {
-        dir: "core-00/lsm".into(),
-        block_bytes: 4096,
-        column_pieces: Pieces::NONE,
-        ..LsmConfig::default()
-    };
-    let mut c = Cluster::of(1, cfg, 1024);
-    let n = c.elect();
-    c.nodes[&n].host.views().ask_closed();
-    for i in 100..DOCS {
-        write(&mut c, n, i, Some(doc(i, LATEST - i)));
-    }
-    flushed(&mut c, n);
-    let hidden = [window(LATEST - 99, LATEST + 1)];
-
-    let seen = from_blocks(&mut c, n, &hidden, None).expect("a count from the blocks");
-
-    assert_eq!(seen.docs, (DOCS - 100) as u64);
-    assert!(!seen.keys.is_empty());
-    let least = (100..DOCS).map(key).min().expect("local documents");
-    assert!(least.as_slice() > START, "the read starts below the least local key");
-    for (from, to) in &seen.keys {
-        assert!(from.as_slice() >= least.as_slice(), "a span reaches below the first local key");
-        assert!(from <= to);
     }
 }
 

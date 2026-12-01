@@ -400,23 +400,22 @@ fn sql_over_released_windows_reads_what_the_mql_reads_read() {
     assert!(text.contains("pruned files="), "{text}");
 
     // T240: once compacted into column blocks, the local part of a count is answered from them, without its copies
-    // of released documents, beside the files' row groups. `_id` 7, written again over a released document, lies
-    // among the files' keys: while it is local the check of the footers finds its row group and the piece is read.
-    // Deleted, its file row shows again (as the MQL reads show it) and no local key lies among the files' keys.
-    let delete = Document::new().with("q", Document::new().with("_id", 7)).with("limit", 1_i32);
-    let r = c.run(
-        "app",
-        Document::new().with("delete", "events").with("deletes", vec![Value::Document(delete)]),
-    );
-    assert!(ok(&r), "{r:?}");
+    // of released documents, beside the files' row groups, in this regular collection whose keys start with the
+    // bucket of their `_id` (the local keys and the files' interleave). Each row group without a local key between
+    // its least and greatest key is answered from its statistics; the one holding `_id` 7, written again over a
+    // released document, is read without the file's row of 7. The answers stay the MQL reads'.
     let compact = Document::new().with("compact", "events").with("force", true);
     assert!(ok(&c.run("app", compact)));
     let local_before = teseladb_server::sql_released::local_parts_from_blocks();
+    let (read_before, answered_before, _) = teseladb_server::sql_released::archive_row_groups();
     sql_equals_mql(&mut c);
     assert!(
         teseladb_server::sql_released::local_parts_from_blocks() > local_before,
         "no local part answered from its blocks"
     );
+    let (read_after, answered_after, _) = teseladb_server::sql_released::archive_row_groups();
+    assert!(answered_after > answered_before, "no row group answered beside the blocks");
+    assert!(read_after > read_before, "the row group of `_id` 7 was not read");
 
     // EXPLAIN shows the archive part of the leaves.
     let r = c.run(
