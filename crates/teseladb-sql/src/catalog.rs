@@ -366,6 +366,94 @@ impl StatementCatalog {
     }
 }
 
+/// A [`StatementCatalog`] as one session plans over it: the planner's options carry the session's time zone (FR-077),
+/// and a function that reads the options, such as `now()`, whose type is a timestamp in that zone, is the one of
+/// these options, as the original's session registers its functions with its options.
+pub(crate) struct SessionCatalog<'a> {
+    catalog: &'a StatementCatalog,
+    options: ConfigOptions,
+}
+
+/// The planner's option of the session's time zone.
+const TIME_ZONE_OPTION: &str = "teseladb.execution.time_zone";
+
+impl<'a> SessionCatalog<'a> {
+    /// `catalog` planned in a session whose time zone is `time_zone`, or with the catalogue's own options without one.
+    ///
+    /// # Errors
+    ///
+    /// A time zone the planner's option does not take.
+    pub(crate) fn new(catalog: &'a StatementCatalog, time_zone: Option<&str>) -> PlanResult<Self> {
+        let mut options = catalog.options.clone();
+        if let Some(zone) = time_zone {
+            options.set(TIME_ZONE_OPTION, zone)?;
+        }
+        Ok(Self { catalog, options })
+    }
+}
+
+impl ContextProvider for SessionCatalog<'_> {
+    fn get_table_source(&self, name: TableReference) -> PlanResult<Rc<dyn TableSource>> {
+        self.catalog.get_table_source(name)
+    }
+
+    fn get_table_function_source(
+        &self,
+        name: &str,
+        args: Vec<teseladb_sqlplan::expr::Expr>,
+    ) -> PlanResult<Rc<dyn TableSource>> {
+        self.catalog.get_table_function_source(name, args)
+    }
+
+    fn get_expr_planners(&self) -> &[Rc<dyn ExprPlanner>] {
+        self.catalog.get_expr_planners()
+    }
+
+    fn get_function_meta(&self, name: &str) -> Option<Rc<ScalarUDF>> {
+        let function = self.catalog.get_function_meta(name)?;
+        Some(match function.inner().with_updated_config(&self.options) {
+            Some(updated) => Rc::new(updated),
+            None => function,
+        })
+    }
+
+    fn get_higher_order_meta(&self, name: &str) -> Option<Rc<HigherOrderUDF>> {
+        self.catalog.get_higher_order_meta(name)
+    }
+
+    fn get_aggregate_meta(&self, name: &str) -> Option<Rc<AggregateUDF>> {
+        self.catalog.get_aggregate_meta(name)
+    }
+
+    fn get_window_meta(&self, name: &str) -> Option<Rc<WindowUDF>> {
+        self.catalog.get_window_meta(name)
+    }
+
+    fn get_variable_type(&self, variable_names: &[String]) -> Option<DataType> {
+        self.catalog.get_variable_type(variable_names)
+    }
+
+    fn options(&self) -> &ConfigOptions {
+        &self.options
+    }
+
+    fn udf_names(&self) -> Vec<String> {
+        self.catalog.udf_names()
+    }
+
+    fn higher_order_function_names(&self) -> Vec<String> {
+        self.catalog.higher_order_function_names()
+    }
+
+    fn udaf_names(&self) -> Vec<String> {
+        self.catalog.udaf_names()
+    }
+
+    fn udwf_names(&self) -> Vec<String> {
+        self.catalog.udwf_names()
+    }
+}
+
 impl ContextProvider for StatementCatalog {
     fn get_table_source(&self, name: TableReference) -> PlanResult<Rc<dyn TableSource>> {
         let table = self.name_of(&name);

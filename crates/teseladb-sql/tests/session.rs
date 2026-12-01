@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use teseladb_bson::Value;
 use teseladb_columns::array::{Array, Int64Array, RecordBatch, StringArray};
-use teseladb_columns::datatypes::{DataType, Field, Schema};
+use teseladb_columns::datatypes::{DataType, Field, Schema, TimeUnit};
 use teseladb_sql::catalog::{StatementCatalog, TableName};
 use teseladb_sql::cursor::Cursor;
 use teseladb_sql::session::{Answer, Session};
@@ -104,6 +104,33 @@ fn a_column_without_alias_the_outer_select_repeats_takes_the_same_suffix_in_ever
     let inner =
         one(&mut session, "SELECT s.country FROM (SELECT country, country FROM orders) AS s");
     assert!(session.run(&inner, &catalog(), &[]).is_err());
+}
+
+#[test]
+fn now_is_a_timestamp_in_the_sessions_time_zone_and_a_timestamp_literal_has_none() {
+    let mut session = session();
+    let types = |session: &mut Session, sql: &str| -> Vec<DataType> {
+        let statement = one(session, sql);
+        let plan = plan_of(session.run(&statement, &catalog(), &[]).expect(sql));
+        plan.schema().fields().iter().map(|f| f.data_type().clone()).collect()
+    };
+    let sql = "SELECT now() AS t, TIMESTAMP '2026-12-01 10:00:00' AS l";
+    assert_eq!(
+        types(&mut session, sql),
+        [
+            DataType::Timestamp(TimeUnit::Nanosecond, Some(session.vars().time_zone().into())),
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+        ]
+    );
+    let set = one(&mut session, "SET TIME ZONE 'Europe/Madrid'");
+    session.run(&set, &catalog(), &[]).expect("set");
+    assert_eq!(
+        types(&mut session, sql),
+        [
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("Europe/Madrid".into())),
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+        ]
+    );
 }
 
 /// The names of the result of `sql` planned over `catalog`.
