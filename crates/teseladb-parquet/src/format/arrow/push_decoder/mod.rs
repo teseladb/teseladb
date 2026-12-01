@@ -2753,6 +2753,63 @@ mod test {
         expect_finished(decoder.try_next_reader());
     }
 
+    /// While the decoder waits for the bytes of a row group it has started,
+    /// it is not at a boundary: peeking reports no next row group and
+    /// `into_builder` is refused. Once the bytes arrive, the row group is
+    /// read in full.
+    #[test]
+    fn test_decoder_waiting_for_row_group_bytes_is_not_at_a_boundary() {
+        let mut decoder = ParquetPushDecoderBuilder::try_new_decoder(test_file_parquet_metadata())
+            .unwrap()
+            .with_row_groups(vec![0])
+            .build()
+            .unwrap();
+        let ranges = expect_needs_data(decoder.try_next_reader());
+        assert!(!decoder.is_at_row_group_boundary());
+        assert_eq!(decoder.peek_next_row_group().unwrap(), None);
+
+        push_ranges_to_decoder(&mut decoder, ranges);
+        let reader = expect_data(decoder.try_next_reader());
+        let batches: Vec<_> = reader.collect::<Result<_, _>>().unwrap();
+        let batch = concat_batches(&test_batch().schema(), &batches).unwrap();
+        assert_eq!(batch, test_batch().slice(0, 200));
+        expect_finished(decoder.try_next_reader());
+
+        let mut waiting = ParquetPushDecoderBuilder::try_new_decoder(test_file_parquet_metadata())
+            .unwrap()
+            .build()
+            .unwrap();
+        expect_needs_data(waiting.try_next_reader());
+        let err = waiting.into_builder().unwrap_err().to_string();
+        assert!(err.contains("into_builder called mid-row-group"), "unexpected error: {err}");
+    }
+
+    /// A rebuilt decoder that queues a row group the file does not have
+    /// keeps the bytes of the row groups it does read, and reports the
+    /// missing row group when it reaches it.
+    #[test]
+    fn test_into_builder_with_a_missing_row_group_keeps_bytes_of_the_others() {
+        let mut decoder = ParquetPushDecoderBuilder::try_new_decoder(test_file_parquet_metadata())
+            .unwrap()
+            .build()
+            .unwrap();
+        prefetch_test_file(&mut decoder);
+
+        let mut decoder =
+            decoder.into_builder().unwrap().with_row_groups(vec![1, 2]).build().unwrap();
+        assert_eq!(decoder.buffered_bytes(), test_file_row_group_bytes(1));
+
+        let reader = expect_data(decoder.try_next_reader());
+        let batches: Vec<_> = reader.collect::<Result<_, _>>().unwrap();
+        let batch = concat_batches(&test_batch().schema(), &batches).unwrap();
+        assert_eq!(batch, test_batch().slice(200, 200));
+        let err = decoder.try_next_reader().unwrap_err().to_string();
+        assert!(
+            err.contains("Row group index 2 out of bounds for file with 2 row groups"),
+            "unexpected error: {err}"
+        );
+    }
+
     /// A rebuilt decoder keeps the bytes of a column that only a predicate
     /// reads.
     #[test]

@@ -822,6 +822,31 @@ fn plan_is_lazy() {
 }
 
 #[test]
+fn planned_ranges_measure_their_bytes_and_compare_public_fields() {
+    let planned = |range: Range<u64>, row_group, column, kind, first_row| PlannedRange {
+        range,
+        row_group,
+        column,
+        kind,
+        first_row,
+        last_row: first_row + 10,
+    };
+    let page = planned(100..140, 1, 2, PageKind::Data, 0);
+    assert_eq!(page.len(), 40);
+    assert!(!page.is_empty());
+    let empty = planned(140..140, 1, 2, PageKind::Data, 0);
+    assert_eq!(empty.len(), 0);
+    assert!(empty.is_empty());
+
+    // Rows are not compared; every public field is.
+    assert_eq!(page, planned(100..140, 1, 2, PageKind::Data, 200));
+    assert_ne!(page, planned(100..141, 1, 2, PageKind::Data, 0));
+    assert_ne!(page, planned(100..140, 0, 2, PageKind::Data, 0));
+    assert_ne!(page, planned(100..140, 1, 0, PageKind::Data, 0));
+    assert_ne!(page, planned(100..140, 1, 2, PageKind::Dictionary, 0));
+}
+
+#[test]
 fn selected_rows_counts_selected_positions() {
     let selection = RowSelection::from(vec![
         RowSelector::skip(10),
