@@ -63,10 +63,20 @@ reanudación.
 
 ```
 scripts/sql-phase-close.sh phase2              # T092: cada cláusula del cierre de la fase 2, aprobada o no
-scripts/sql-phase-close.sh final               # T211 a T217
-scripts/sql-phase-close.sh all                 # los cinco cierres de fase y los siete finales
-scripts/sql-phase-close.sh T164 --left-out wide   # una pieza de FR-058 que empeora y se queda fuera
+scripts/sql-phase-close.sh final               # T211 a T214, T216 y T217
+scripts/sql-phase-close.sh development         # los cinco cierres de fase y los seis finales
+scripts/sql-phase-close.sh campaign            # los criterios de cierre de la campaña de rendimiento
+scripts/sql-phase-close.sh all                 # el desarrollo y la campaña
+scripts/sql-phase-close.sh T131 --left-out wide   # una pieza de FR-058 que empeora y se queda fuera
 ```
+
+Los cierres de `tasks.md` comprueban solo el desarrollo: mismas filas que el original, planes, semillas,
+sqllogictest, cobertura, Miri, la batería de los drivers, alcance, origen y trazabilidad. Las cláusulas de medida
+(la referencia, el tiempo frente a ella, la carga frente a su control, la escala, el volumen, los barridos de R12, el
+ciclo de compilar y probar y las series de la campaña citadas en `research.md`) son los criterios de cierre de la
+campaña (`teseladb-specs/docs/campanas/025-campana-rendimiento.md`): cada una sale con la tarea de la campaña cuya
+medida lee (T005, T042, T087, T088, T089, T118, T119, T121, T123, T127, T129, T131, T163 o T215) y dice de qué cierre
+viene.
 
 Lee los resultados que dejaron los trabajos largos y no lanza ninguno: las series de los corredores de
 `teseladb-compat` publicadas en `teseladb-runs` (`sql/reference`, `sql/series`, `sql/load`), las medidas de

@@ -1,12 +1,22 @@
 #!/usr/bin/env python3
 """The closures of the phases of the native SQL (025 T013, T044, T092, T124, T164) and of its final tasks (T211 to
-T217), each one command: it reads the results the long jobs left, runs none of them, checks every clause of the
-closure task and prints a table with each clause passed or failed and, for a failed one, the evidence missing.
+T214, T216, T217), and the closing criteria of its performance campaign, each one command: it reads the results the
+long jobs left, runs none of them, checks every clause and prints a table with each clause passed or failed and, for
+a failed one, the evidence missing.
 
     scripts/sql-phase-close.sh <closure>... [options]
 
-<closure> is a task (T013, T044, T092, T124, T164, T211 ... T217), a phase (phase0 ... phase4), `final` (T211 to
-T217) or `all`. Where the results are, each overridable (repeatable options replace their defaults):
+The closures of tasks.md check the development only (rows equal to the original, plans, seeds, sqllogictest,
+coverage, Miri, the drivers' battery, scope, origin, traceability). Their measurement clauses (the reference, time
+against it, the load against its control, scale, volume, the R12 sweeps, the compile-and-test cycle, the campaign's
+series in research.md) are the closing criteria of the campaign (teseladb-specs docs/campanas/
+025-campana-rendimiento.md): each runs under the campaign task whose measure it reads and names the closure it came
+from.
+
+<closure> is a closure of tasks.md (T013, T044, T092, T124, T164, T211 ... T214, T216, T217), a phase (phase0 ...
+phase4), `final` (T211 to T214, T216, T217), `development` (every closure of tasks.md), a campaign task (T005, T042,
+T087, T088, T089, T118, T119, T121, T123, T127, T129, T131, T163, T215), `campaign` (all of them) or `all`
+(development and campaign). Where the results are, each overridable (repeatable options replace their defaults):
 
   --runs DIR          teseladb-runs (TESELADB_RUNS, or beside this repository): sql/reference, sql/series and
                       sql/load, as sql_record.py of teseladb-runs publishes the runners' series
@@ -39,6 +49,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Callable, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I leaves the script's folder out
 
@@ -346,9 +357,9 @@ def check_volume(ev):
     return True, f"{result.get('series')}: data {result.get('ratio')} times the memory, peaks within it"
 
 
-def check_pieces(ev):
+def check_pieces(ev, pieces=PIECES):
     problems, notes = [], []
-    for task, piece in PIECES:
+    for task, piece in pieces:
         link = ev.load(task)
         if link is None:
             problems.append(f"no load series of {task} ({piece}): run sql/bench/runners/{task.lower()}.sh")
@@ -677,37 +688,32 @@ def check_traceability(ev):
 
 # --- the closures ---
 
-def clauses(ev):
-    """Each closure with its clauses: (closure, clause, check)."""
-    return [
+class Clause(NamedTuple):
+    """One clause: the task it closes, the closure of tasks.md it comes from (the same task for a development
+    clause; for a campaign clause, the closure that named it before the measures left the spec), its text and its
+    check."""
+    task: str
+    origin: str
+    text: str
+    check: Callable[[], tuple]
+
+
+def development_clauses(ev):
+    """The closures of tasks.md: what the development proves without a measurement campaign (rows equal to the
+    original, plans, seeds, sqllogictest, coverage, Miri, the battery, scope, inventory, origin, traceability)."""
+    rows = [
         ("T013", "scope fixed file by file (FR-002)", lambda: check_inventory(ev)),
-        ("T013", "reference published: 3 rounds, 1-8 cores (FR-016)", lambda: check_reference(ev)),
-        ("T013", "import-scope.md with the final figures", lambda: check_scope_figures(ev)),
+        ("T013", "import-scope.md with the final figures (FR-002)", lambda: check_scope_figures(ev)),
         ("T044", "every statement gives the original's plan (SC-002)", lambda: check_plans(ev)),
         ("T044", "check-deps, product names and lock clean (SC-001)", lambda: check_gates(ev)),
         ("T044", "coverage of the four crates (FR-013)", lambda: check_coverage(ev, PHASE1_CRATES)),
-        ("T044", "compile-and-test cycle under 10 min (SC-016)", lambda: check_cycle(ev)),
         ("T092", "same rows as the original, one core (FR-090)", lambda: check_differential(ev, "operators", 1)),
-        ("T092", "time equal or better with one core (FR-091)",
-         lambda: check_series_vs_reference(ev, rf"t087-{STAMP}", "sql/bench/runners/t087.sh", (1,), True)),
         ("T092", f"{PHASE_SEEDS} seeds of the SQL family (FR-088)", lambda: check_sim(ev, ("sql",), PHASE_SEEDS)),
-        ("T092", "the load with SQL not worse (SC-005)",
-         lambda: check_load(ev, "T089", "sql/bench/runners/t089.sh")),
-        ("T092", "R12: sqlStepBudgetMicros fixed by its sweep (SC-006)", lambda: check_budget(ev)),
-        ("T092", "R12: sqlShares fixed by its sweep", lambda: check_shares(ev)),
         ("T124", "the whole sqllogictest in scope (SC-003)", lambda: check_slt(ev)),
-        ("T124", "scale with cores and nodes (SC-007)", lambda: check_scale(ev)),
-        ("T124", "volume: four times the memory (SC-008)", lambda: check_volume(ev)),
         ("T124", f"{PHASE_SEEDS} seeds with the exchange (FR-088)",
          lambda: check_sim(ev, ("sql", "sql-exchange"), PHASE_SEEDS)),
-        ("T124", "the load with the join not worse (FR-100)",
-         lambda: check_load(ev, "T123", "sql/bench/runners/t123.sh")),
-        ("T124", "R12: sqlExchangeCreditBytes fixed by its sweep", lambda: check_credit(ev)),
-        ("T164", "dump and compaction not worse (SC-009)", lambda: check_pieces(ev)),
         ("T164", "the archive equals the cluster, real node (SC-010)", lambda: check_archive_rows(ev)),
         ("T164", f"{PHASE_SEEDS} seeds of the archive (SC-010)", lambda: check_sim(ev, ("sql-archive",), PHASE_SEEDS)),
-        ("T164", "the load with the archive's work not worse (FR-100)",
-         lambda: check_load(ev, "T163", "sql/bench/runners/t163.sh")),
         ("T211", "24 h of fuzzing per target (FR-092)", lambda: check_fuzz(ev)),
         ("T212", "coverage of the nine crates (FR-013)", lambda: check_coverage(ev, NINE_CRATES)),
         ("T212", "Miri clean on teseladb-columns (SC-014)", lambda: check_miri(ev)),
@@ -715,31 +721,68 @@ def clauses(ev):
          lambda: check_sim(ev, SQL_WORKLOADS, FINAL_SEEDS)),
         ("T213", "every faulty variant detected (SC-013)", lambda: check_mutants(ev)),
         ("T214", "the drivers' battery as before (SC-012)", lambda: check_battery(ev)),
-        ("T215", "the corpus against the reference, 1-8 cores (SC-004)", lambda: check_corpus(ev)),
-        ("T215", "the load with SQL against its control (SC-005)",
-         lambda: check_load(ev, "T089", "sql/bench/runners/t089.sh")),
-        ("T215", "the load with a non-voting node (FR-080)", lambda: check_non_voting(ev)),
-        ("T215", "the node at rest (SC-015)", lambda: check_idle(ev)),
         ("T216", "a later fix ported with its test (FR-017)", lambda: check_ported_fix(ev)),
         ("T216", "differential against the latest version annotated", lambda: check_parser_diff(ev)),
         ("T217", "docs/origen.md: versions and dates (FR-001)", lambda: check_origin(ev)),
-        ("T217", "research.md: results of the measures (FR-099)", lambda: check_research(ev)),
         ("T217", "traceability OK (FR-099)", lambda: check_traceability(ev)),
     ]
+    return [Clause(task, task, text, check) for task, text, check in rows]
 
 
+def campaign_clauses(ev):
+    """The closing criteria of the performance campaign (teseladb-specs docs/campanas/025-campana-rendimiento.md):
+    the measurement clauses the closures of tasks.md named until 1-12-2026, each under the campaign task whose
+    measure it reads and with the closure it came from."""
+    rows = [
+        ("T005", "T013", "reference published: 3 rounds, 1-8 cores (FR-016)", lambda: check_reference(ev)),
+        ("T042", "T044", "compile-and-test cycle under 10 min (SC-016)", lambda: check_cycle(ev)),
+        ("T087", "T092", "time equal or better with one core (FR-091)",
+         lambda: check_series_vs_reference(ev, rf"t087-{STAMP}", "sql/bench/runners/t087.sh", (1,), True)),
+        ("T088", "T092", "R12: sqlStepBudgetMicros fixed by its sweep (SC-006)", lambda: check_budget(ev)),
+        ("T088", "T092", "R12: sqlShares fixed by its sweep (FR-094)", lambda: check_shares(ev)),
+        ("T089", "T092", "the load with SQL not worse (SC-005)",
+         lambda: check_load(ev, "T089", "sql/bench/runners/t089.sh")),
+        ("T118", "T124", "scale with cores and nodes (SC-007)", lambda: check_scale(ev)),
+        ("T119", "T124", "volume: four times the memory (SC-008)", lambda: check_volume(ev)),
+        ("T121", "T124", "R12: sqlExchangeCreditBytes fixed by its sweep (FR-094)", lambda: check_credit(ev)),
+        ("T123", "T124", "the load with the join not worse (FR-100)",
+         lambda: check_load(ev, "T123", "sql/bench/runners/t123.sh")),
+    ] + [
+        (task, "T164", f"dump and compaction with {piece} not worse (SC-009)",
+         lambda piece_row=(task, piece): check_pieces(ev, (piece_row,)))
+        for task, piece in PIECES
+    ] + [
+        ("T163", "T164", "the load with the archive's work not worse (FR-100)",
+         lambda: check_load(ev, "T163", "sql/bench/runners/t163.sh")),
+        ("T215", "T215", "the corpus against the reference, 1-8 cores (SC-004)", lambda: check_corpus(ev)),
+        ("T215", "T215", "the load with SQL against its control (SC-005)",
+         lambda: check_load(ev, "T089", "sql/bench/runners/t089.sh")),
+        ("T215", "T215", "the load with a non-voting node (FR-080)", lambda: check_non_voting(ev)),
+        ("T215", "T215", "the node at rest (SC-015)", lambda: check_idle(ev)),
+        ("T215", "T217", "research.md: results of the measures (FR-099)", lambda: check_research(ev)),
+    ]
+    return [Clause(task, origin, text, check) for task, origin, text, check in rows]
+
+
+def clauses(ev):
+    """Every clause: the development closures first, then the campaign's closing criteria."""
+    return development_clauses(ev) + campaign_clauses(ev)
+
+
+DEVELOPMENT = ["T013", "T044", "T092", "T124", "T164", "T211", "T212", "T213", "T214", "T216", "T217"]
+CAMPAIGN = ["T005", "T042", "T087", "T088", "T089", "T118", "T119", "T121", "T123", "T127", "T129", "T131", "T163",
+            "T215"]
 ALIASES = {"phase0": ["T013"], "phase1": ["T044"], "phase2": ["T092"], "phase3": ["T124"], "phase4": ["T164"],
-           "final": [f"T21{i}" for i in range(1, 8)]}
-CLOSURES = ["T013", "T044", "T092", "T124", "T164"] + ALIASES["final"]
+           "final": ["T211", "T212", "T213", "T214", "T216", "T217"], "development": DEVELOPMENT,
+           "campaign": CAMPAIGN, "all": DEVELOPMENT + CAMPAIGN}
+CLOSURES = DEVELOPMENT + CAMPAIGN
 
 
 def selected(names):
-    """The closures named, in their order, or None when a name is unknown."""
+    """The tasks named, in their order, or None when a name is unknown."""
     wanted = set()
     for name in names:
-        if name == "all":
-            wanted.update(CLOSURES)
-        elif name in ALIASES:
+        if name in ALIASES:
             wanted.update(ALIASES[name])
         elif name in CLOSURES:
             wanted.add(name)
@@ -767,16 +810,17 @@ def main(argv=None):
     chosen = selected(args.closures)
     if chosen is None:
         parser.error(f"unknown closure in {' '.join(args.closures)}: {', '.join(CLOSURES)}, phase0-phase4, "
-                     "final or all")
+                     "final, development, campaign or all")
     bad_pieces = sorted(set(args.left_out) - {p for _, p in PIECES})
     if bad_pieces:
         parser.error(f"--left-out takes nested, dictionary or wide, not {', '.join(bad_pieces)}")
     ev = Evidence(args)
     rows = []
-    for closure, clause, check in clauses(ev):
-        if closure in chosen:
-            ok, detail = check()
-            rows.append((closure, "pass" if ok else "FAIL", clause, detail))
+    for clause in clauses(ev):
+        if clause.task in chosen:
+            ok, detail = clause.check()
+            text = clause.text if clause.origin == clause.task else f"{clause.text}, from {clause.origin}"
+            rows.append((clause.task, "pass" if ok else "FAIL", text, detail))
     width = max(len(r[2]) for r in rows)
     print(f"{'task':<5} {'result':<6} {'clause':<{width}} evidence")
     for closure, result, clause, detail in rows:

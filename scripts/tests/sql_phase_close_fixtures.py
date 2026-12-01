@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 BREAKS = ("reference-c8", "plan-differs", "coverage-low", "cycle-slow", "lock-third-party", "slow-operator",
           "sim-fail", "sim-short", "slt-failure", "scale", "piece-worse", "fuzz-short", "fuzz-missing",
           "miri-failed", "mutant-undetected", "battery-new-difference", "no-nonvoting", "parser-defect",
-          "traceability", "budget-steps", "options-starting", "credit-missing")
+          "traceability", "budget-steps", "options-starting", "credit-missing", "no-measures")
 NINE = ("teseladb-sqlparse", "teseladb-sqlplan", "teseladb-columns", "teseladb-sqlfn", "teseladb-sqlexec",
         "teseladb-parquet", "teseladb-objstore", "teseladb-sql", "teseladb-sqlwire")
 BROUGHT = NINE[:6]
@@ -107,6 +107,11 @@ def compat(d, broken):
     if broken("parser-defect"):
         parser_rows += "defect\tneither\tslt\tb.slt:2\tSELECT 2\terr\tok\tok\n"
     write(d / "parser-differential.tsv", parser_rows)
+    options = ["--compat", str(d / "compat"), "--plans", str(plans), "--slt", str(d / "slt.json"),
+               "--differential", str(d / "differential"), "--parser-diff", str(d / "parser-differential.tsv"),
+               "--measures", str(d / "measures")]
+    if broken("no-measures"):
+        return options
     write_json(d / f"measures/t119-{STAMP}/t119-volume.json",
                {"series": f"t119-{STAMP}", "ratio": 4.5, "four_times": True, "peaks_within_memory": True})
     steps = {f"b{b}": {"budget_micros": b, "p99_within_budget": True, "p999_within_twice": True}
@@ -116,13 +121,17 @@ def compat(d, broken):
     write_json(d / f"measures/t088-{STAMP}/t088b-{STAMP}.steps.json", steps)
     write_json(d / f"measures/t090-{STAMP}/t090-{STAMP}.json",
                {"labels": {}, "comparisons": [{"label": "node", "keeps_sc015": True}]})
-    return ["--compat", str(d / "compat"), "--plans", str(plans), "--slt", str(d / "slt.json"),
-            "--differential", str(d / "differential"), "--parser-diff", str(d / "parser-differential.tsv"),
-            "--measures", str(d / "measures")]
+    return options
 
 
 def runs(d, broken):
     sql = d / "runs/sql"
+    # The archive against the cluster (T164) reads the rows of t162's series, which the development needs.
+    write_json(sql / f"series/t162-{STAMP}-archive-sf1.json",
+               series(f"t162-{STAMP}-archive-sf1", [comparison("archived", "control", n, ("tpch_q1",))
+                                                    for n in CORES], entries=("reference", "control", "archived")))
+    if broken("no-measures"):
+        return ["--runs", str(d / "runs")]
     for group, scale in (("operators", "s1"), ("tpch", "sf1"), ("tpch", "sf10"), ("clickbench", "hits")):
         for n in CORES:
             if broken("reference-c8") and (group, n) == ("operators", 8):
@@ -145,10 +154,7 @@ def runs(d, broken):
     write_json(sql / f"series/t118-{STAMP}-node-n1.json", series(f"t118-{STAMP}-node-n1", [], {"node": one}))
     write_json(sql / f"series/t118-{STAMP}-node-n3.json",
                series(f"t118-{STAMP}-node-n3", [], {"node": {"2": {"sum_median_ms": 250.0}}}))
-    write_json(sql / f"series/t162-{STAMP}-archive-sf1.json",
-               series(f"t162-{STAMP}-archive-sf1", [comparison("archived", "control", n, ("tpch_q1",))
-                                                    for n in CORES], entries=("reference", "control", "archived")))
-    links = [("t089", "T089", ()), ("t123", "T123", ()), ("t163", "T163", ()), ("t127", "T127", ()),
+    links =[("t089", "T089", ()), ("t123", "T123", ()), ("t163", "T163", ()), ("t127", "T127", ()),
              ("t129", "T129", ("insert_one p99_ms",) if broken("piece-worse") else ()), ("t131", "T131", ())]
     for prefix, task, worse in links:
         write_json(sql / f"load/{prefix}-{STAMP}.json", load_link(f"{prefix}-{STAMP}", task, worse=worse))
@@ -207,7 +213,8 @@ def code_side(d, broken):
     write(d / "logs/mutants.log", mutants)
     write(d / "logs/traceability.log", "26 specifications, 900 requirements and criteria, 2000 tasks\n"
           + ("1 problems\n" if broken("traceability") else "OK\n"))
-    write(d / "cycle.txt", f"real {'700.10' if broken('cycle-slow') else '312.40'}\nuser 900.00\nsys 40.00\n")
+    if not broken("no-measures"):
+        write(d / "cycle.txt", f"real {'700.10' if broken('cycle-slow') else '312.40'}\nuser 900.00\nsys 40.00\n")
     before = "[python] crud-read: no differences\n[go] crud-read: no differences\n"
     after = before + ("[python] crud-read 2 /n: expected 1, got 2\n" if broken("battery-new-difference") else "")
     write(d / "battery-before.txt", before)
