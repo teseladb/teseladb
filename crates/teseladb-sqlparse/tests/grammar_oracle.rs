@@ -7,7 +7,8 @@
 //! syntax tree no longer has (read as a type of the user's, written with its name as typed), and the column list
 //! of `OPENJSON(..) WITH (..)`, which the node reads as table hints, and the hex, byte and raw string literals
 //! with their quote inside, which the node writes back with the quote doubled so the text reads as the same
-//! literal again (025 T216; the original writes the quote single and the text no longer parses as it was).
+//! literal again (025 T216; the original writes the quote single and the text no longer parses as it was), and the
+//! bitwise not, which the node writes apart from its operand as 0.64.0 of the original does (025 T216).
 //!
 //! In a text and in an answer, `{NL}`, `{CR}` and `{TAB}` stand for those characters.
 
