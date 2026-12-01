@@ -3467,6 +3467,7 @@ pub fn physical_name(expr: &Expr) -> Result<String> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use crate::expr::expr_fn::col;
     use crate::expr::function_stub::max_udaf;

@@ -16,7 +16,7 @@ use crate::expr::{
     AggregateUDF, Expr, GetFieldAccess, HigherOrderUDF, ScalarUDF, SortExpr, TableSource,
     WindowFrame, WindowFunctionDefinition, WindowUDF,
 };
-use teseladb_columns::datatypes::{DataType, Field, FieldRef, SchemaRef};
+use teseladb_columns::datatypes::{DataType, Field, FieldRef};
 use teseladb_sqlparse::ast::{Expr as SQLExpr, Ident, ObjectName, TableAlias, TableFactor};
 
 /// Provides the `SQL` query planner meta-data about tables and functions referenced in SQL
@@ -32,29 +32,6 @@ pub trait ContextProvider {
         _args: Vec<Expr>,
     ) -> Result<Rc<dyn TableSource>> {
         not_impl_err!("Table Functions are not supported")
-    }
-
-    /// Provides an intermediate table that is used to expose a recursive CTE
-    /// self-reference during planning and execution.
-    ///
-    /// CTE stands for "Common Table Expression"
-    ///
-    /// # Notes
-    /// We don't directly implement this in [`SqlToRel`] as implementing this function
-    /// often requires access to a table that contains
-    /// execution-related types that can't be a direct dependency
-    /// of the sql crate (for example [`CteWorkTable`]).
-    ///
-    /// The [`ContextProvider`] provides a way to "hide" this dependency.
-    /// The schema argument is the schema to expose for scans of the recursive
-    /// self-reference, which may be more conservative than the final recursive
-    /// query output schema.
-    fn create_cte_work_table(
-        &self,
-        _name: &str,
-        _schema: SchemaRef,
-    ) -> Result<Rc<dyn TableSource>> {
-        not_impl_err!("Recursive CTE is not implemented")
     }
 
     /// Return [`ExprPlanner`] extensions for planning expressions

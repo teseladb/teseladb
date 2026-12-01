@@ -1076,6 +1076,7 @@ fn handle_mutable_buffer_remainder_unary<F>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::hash_table::HashSet;
 

@@ -11,10 +11,10 @@ use teseladb_bson::{RawDoc, RawValue};
 use teseladb_columns::array::{
     ArrayRef, BinaryBuilder, BooleanArray, Decimal128Array, FixedSizeBinaryArray, Float64Array,
     Int64Array, ListArray, RecordBatch, RecordBatchOptions, StringBuilder, StructArray,
-    TimestampMillisecondArray, new_null_array,
+    TimestampMillisecondArray,
 };
 use teseladb_columns::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
-use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
+use teseladb_columns::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use teseladb_keys::columns::{ColumnsView, path_key};
 
 use super::leaf_paths;
@@ -58,14 +58,23 @@ enum Values {
     ObjectId(Vec<Option<[u8; 12]>>),
     /// Binaries, appended to one buffer.
     Binary(BinaryBuilder),
-    Decimal(Vec<Option<i128>>),
-    /// A subdocument: the values of each of its fields and whether each row holds one.
+    /// Decimals at the column's precision and scale.
+    Decimal {
+        values: Vec<Option<i128>>,
+        precision: u8,
+        scale: i8,
+    },
+    /// A subdocument: its fields, the values of each and whether each row holds one.
     Struct {
+        fields: Fields,
         children: Vec<Values>,
         valid: Vec<bool>,
     },
-    /// An array, kept as the bytes BSON stores it in until the batch is made.
-    List(Vec<Option<Vec<u8>>>),
+    /// An array of `element`s, kept as the bytes BSON stores it in until the batch is made.
+    List {
+        element: FieldRef,
+        arrays: Vec<Option<Vec<u8>>>,
+    },
     /// The whole document, its bytes appended to one buffer.
     Doc(BinaryBuilder),
 }
@@ -126,8 +135,7 @@ impl BatchDecoder {
                 docs.append_value(document);
                 continue;
             }
-            self.mismatches +=
-                push(values, field.data_type(), field_of(&doc, field.name())).mismatches;
+            self.mismatches += push(values, field_of(&doc, field.name())).mismatches;
         }
         self.rows += 1;
         Ok(())
@@ -183,7 +191,7 @@ fn push_cells<'a>(
     view: &ColumnsView<'_>,
     mismatches: &mut u64,
 ) -> Vec<bool> {
-    if let (Values::Struct { children, valid }, DataType::Struct(fields)) =
+    if let (Values::Struct { children, valid, .. }, DataType::Struct(fields)) =
         (&mut *values, field.data_type())
     {
         let mut some = vec![false; view.docs()];
@@ -199,7 +207,7 @@ fn push_cells<'a>(
     let cells = view.cells(&path_key(steps)).into_iter().flatten();
     cells
         .map(|cell| {
-            let pushed = push(values, field.data_type(), cell);
+            let pushed = push(values, cell);
             *mismatches += pushed.mismatches;
             pushed.some
         })
@@ -222,18 +230,21 @@ fn values_for(data_type: &DataType) -> Values {
         DataType::Timestamp(_, _) => Values::Timestamp(Vec::new()),
         DataType::FixedSizeBinary(_) => Values::ObjectId(Vec::new()),
         DataType::Binary => Values::Binary(BinaryBuilder::new()),
-        DataType::Decimal128(_, _) => Values::Decimal(Vec::new()),
+        DataType::Decimal128(precision, scale) => {
+            Values::Decimal { values: Vec::new(), precision: *precision, scale: *scale }
+        }
         DataType::Struct(fields) => Values::Struct {
+            fields: fields.clone(),
             children: fields.iter().map(|f| values_for(f.data_type())).collect(),
             valid: Vec::new(),
         },
-        DataType::List(_) => Values::List(Vec::new()),
+        DataType::List(element) => Values::List { element: Rc::clone(element), arrays: Vec::new() },
         _ => Values::Utf8(StringBuilder::new()),
     }
 }
 
 /// Adds a value to its column. A missing field and a null are NULL and fit.
-fn push(values: &mut Values, data_type: &DataType, value: Option<RawValue<'_>>) -> Pushed {
+fn push(values: &mut Values, value: Option<RawValue<'_>>) -> Pushed {
     let value = match value {
         None | Some(RawValue::Null | RawValue::Undefined) => None,
         Some(value) => Some(value),
@@ -241,8 +252,7 @@ fn push(values: &mut Values, data_type: &DataType, value: Option<RawValue<'_>>) 
     let present = value.is_some();
     match (values, value) {
         (Values::Doc(_), _) => Pushed::NULL,
-        (Values::Struct { children, valid }, value) => {
-            let DataType::Struct(fields) = data_type else { return Pushed::NULL };
+        (Values::Struct { fields, children, valid }, value) => {
             let doc = match value {
                 Some(RawValue::Document(doc)) => Some(doc),
                 _ => None,
@@ -250,21 +260,20 @@ fn push(values: &mut Values, data_type: &DataType, value: Option<RawValue<'_>>) 
             let mut pushed =
                 Pushed { mismatches: u64::from(present && doc.is_none()), some: false };
             for (child, field) in children.iter_mut().zip(fields.iter()) {
-                let one =
-                    push(child, field.data_type(), doc.and_then(|d| field_of(&d, field.name())));
+                let one = push(child, doc.and_then(|d| field_of(&d, field.name())));
                 pushed.mismatches += one.mismatches;
                 pushed.some |= one.some;
             }
             valid.push(pushed.some);
             pushed
         }
-        (Values::List(v), value) => {
+        (Values::List { arrays, .. }, value) => {
             let array = match value {
                 Some(RawValue::Array(array)) => Some(array.as_doc().as_bytes().to_vec()),
                 _ => None,
             };
             let pushed = Pushed::of(array.is_some(), present);
-            v.push(array);
+            arrays.push(array);
             pushed
         }
         (Values::Int64(v), value) => record(v, value.and_then(int64_of), present),
@@ -283,9 +292,8 @@ fn push(values: &mut Values, data_type: &DataType, value: Option<RawValue<'_>>) 
                 Pushed::of(false, present)
             }
         },
-        (Values::Decimal(v), value) => {
-            let DataType::Decimal128(_, scale) = data_type else { return Pushed::NULL };
-            record(v, value.and_then(|x| decimal_of(&x, *scale)), present)
+        (Values::Decimal { values, scale, .. }, value) => {
+            record(values, value.and_then(|x| decimal_of(&x, *scale)), present)
         }
     }
 }
@@ -429,20 +437,12 @@ fn array_of(
             Rc::new(array.map_err(batch)?)
         }
         Values::Binary(mut v) | Values::Doc(mut v) => Rc::new(v.finish()),
-        Values::Decimal(v) => {
-            let DataType::Decimal128(precision, scale) = data_type else {
-                return Err(SourceError::Batch(format!("{data_type} is not a decimal")));
-            };
-            Rc::new(
-                Decimal128Array::from(v)
-                    .with_precision_and_scale(*precision, *scale)
-                    .map_err(batch)?,
-            )
-        }
-        Values::Struct { children, valid } => {
-            let DataType::Struct(fields) = data_type else {
-                return Err(SourceError::Batch(format!("{data_type} is not a subdocument")));
-            };
+        Values::Decimal { values, precision, scale } => Rc::new(
+            Decimal128Array::from(values)
+                .with_precision_and_scale(precision, scale)
+                .map_err(batch)?,
+        ),
+        Values::Struct { fields, children, valid } => {
             let mut arrays = Vec::with_capacity(fields.len());
             for (child, field) in children.into_iter().zip(fields.iter()) {
                 arrays.push(array_of(field.data_type(), child, mismatches)?);
@@ -450,23 +450,20 @@ fn array_of(
             // The length is given: a subdocument whose fields have no column has no child to take it from.
             let len = valid.len();
             let nulls = Some(NullBuffer::from(valid));
-            let array = StructArray::try_new_with_length(fields.clone(), arrays, nulls, len)
-                .map_err(batch)?;
+            let array =
+                StructArray::try_new_with_length(fields, arrays, nulls, len).map_err(batch)?;
             Rc::new(array)
         }
-        Values::List(v) => list_array(data_type, &v, mismatches)?,
+        Values::List { element, arrays } => list_array(&element, &arrays, mismatches)?,
     })
 }
 
-/// The array of arrays (a `List`), each given as the document BSON stores it in.
+/// The array of arrays (a `List` of `element`s), each given as the document BSON stores it in.
 fn list_array(
-    data_type: &DataType,
+    element: &FieldRef,
     arrays: &[Option<Vec<u8>>],
     mismatches: &mut u64,
 ) -> Result<ArrayRef, SourceError> {
-    let DataType::List(element) = data_type else {
-        return Ok(new_null_array(data_type, arrays.len()));
-    };
     let mut values = values_for(element.data_type());
     let mut offsets = Vec::with_capacity(arrays.len() + 1);
     offsets.push(0_i32);
@@ -474,7 +471,7 @@ fn list_array(
     for bytes in arrays {
         let doc = bytes.as_deref().and_then(|b| RawDoc::from_bytes(b).ok());
         for (_, value) in doc.iter().flat_map(|d| d.iter()) {
-            *mismatches += push(&mut values, element.data_type(), Some(value)).mismatches;
+            *mismatches += push(&mut values, Some(value)).mismatches;
             count += 1;
         }
         offsets.push(count);
@@ -485,4 +482,24 @@ fn list_array(
     let array = ListArray::try_new(Rc::clone(element), offsets, child, Some(nulls))
         .map_err(|e| SourceError::Batch(e.to_string()))?;
     Ok(Rc::new(array))
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_decimal_text_is_scaled_or_refused_when_it_does_not_fit() {
+        assert_eq!(scaled("12.5", 2), Some(1250));
+        assert_eq!(scaled("-12.5", 1), Some(-125));
+        assert_eq!(scaled("+3E+2", 0), Some(300));
+        assert_eq!(scaled("1.25E-1", 3), Some(125));
+        // More places than the scale, no digits, a character that is not a digit, an exponent that is not one.
+        assert_eq!(scaled("1.25", 1), None);
+        assert_eq!(scaled(".", 2), None);
+        assert_eq!(scaled("", 2), None);
+        assert_eq!(scaled("NaN", 2), None);
+        assert_eq!(scaled("1Ex", 2), None);
+    }
 }

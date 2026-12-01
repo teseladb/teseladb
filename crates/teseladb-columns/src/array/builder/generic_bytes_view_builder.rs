@@ -357,9 +357,10 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
         // Deduplication if:
         // (1) deduplication is enabled.
         // (2) len > `MAX_INLINE_VIEW_LEN` and len <= `max_deduplication_len`
-        let can_deduplicate = self.string_tracker.is_some()
-            && self.max_deduplication_len.map(|max_length| length <= max_length).unwrap_or(true);
-        if can_deduplicate && let Some((mut ht, hasher)) = self.string_tracker.take() {
+        let can_deduplicate =
+            self.max_deduplication_len.map(|max_length| length <= max_length).unwrap_or(true);
+        let tracker = if can_deduplicate { self.string_tracker.take() } else { None };
+        if let Some((mut ht, hasher)) = tracker {
             let hash_val = hasher.bytes(v);
 
             let entry = ht.entry(hash_val, |idx| {
@@ -692,12 +693,90 @@ pub fn make_view(data: &[u8], block_id: u32, offset: u32) -> u128 {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use core::str;
 
     use crate::buffer::ArrowNativeType;
 
     use super::*;
+    use crate::array::BinaryViewArray;
+
+    #[test]
+    fn a_view_builder_reads_back_values_inline_in_a_block_and_in_progress() {
+        let mut builder = StringViewBuilder::with_capacity(4).with_fixed_block_size(32);
+        builder.append_value("short");
+        builder.append_value("a value of 23 bytes long");
+        // The second long value does not fit the block of 32 bytes: the first block is completed.
+        builder.append_value("another long value here");
+        assert_eq!(builder.get_value(0), b"short");
+        assert_eq!(builder.get_value(1), b"a value of 23 bytes long");
+        assert_eq!(builder.get_value(2), b"another long value here");
+        assert_eq!(builder.validity_slice(), None);
+        builder.append_null();
+        assert_eq!(builder.validity_slice(), Some(&[0b0111u8][..]));
+        assert!(builder.allocated_size() >= 64);
+        assert!(format!("{builder:?}").starts_with("StringViewBuilder"));
+        let cloned = builder.finish_cloned();
+        let finished = builder.finish();
+        assert_eq!(cloned, finished);
+        // Once finished, nothing is in progress: a cloned finish of the empty builder is empty.
+        assert_eq!(builder.finish_cloned().len(), 0);
+    }
+
+    #[test]
+    fn a_deduplicating_view_builder_keeps_one_copy_of_a_long_value_and_skips_too_long_ones() {
+        let mut builder = BinaryViewBuilder::new()
+            .with_deduplicate_strings()
+            .with_max_deduplication_len(16)
+            .with_fixed_block_size(64);
+        builder.append_value(b"fourteen bytes");
+        builder.append_value(b"fourteen bytes");
+        builder.append_value(b"more than sixteen bytes");
+        builder.append_value(b"more than sixteen bytes");
+        let mut copy = builder.finish_cloned();
+        let array = builder.finish();
+        assert_eq!(array, copy);
+        copy = BinaryViewArray::from(vec![
+            &b"fourteen bytes"[..],
+            b"fourteen bytes",
+            b"more than sixteen bytes",
+            b"more than sixteen bytes",
+        ]);
+        assert_eq!(array, copy);
+        // The repeated short value shares its bytes; the long ones are stored twice.
+        assert_eq!(array.data_buffers()[0].len(), 14 + 23 + 23);
+    }
+
+    #[test]
+    fn a_view_builder_works_behind_its_traits() {
+        fn fill_strings<B: StringLikeArrayBuilder>() -> ArrayRef {
+            let mut builder = B::with_capacity(2);
+            builder.append_value("x");
+            builder.append_null();
+            assert!(B::type_name().contains("Builder"));
+            ArrayBuilder::finish_cloned(&builder)
+        }
+        fn fill_binaries<B: BinaryLikeArrayBuilder>() -> ArrayRef {
+            let mut builder = B::with_capacity(2);
+            builder.append_value(b"x");
+            builder.append_null();
+            assert!(B::type_name().contains("Builder"));
+            ArrayBuilder::finish(&mut builder)
+        }
+        for array in [fill_strings::<StringViewBuilder>(), fill_binaries::<BinaryViewBuilder>()] {
+            assert_eq!((array.len(), array.null_count()), (2, 1));
+        }
+        let mut builder: Box<dyn ArrayBuilder> = Box::new(StringViewBuilder::new());
+        builder
+            .as_any_mut()
+            .downcast_mut::<StringViewBuilder>()
+            .expect("it is a string view builder")
+            .append_value("y");
+        assert!(builder.as_any().is::<StringViewBuilder>());
+        let concrete = builder.into_box_any().downcast::<StringViewBuilder>().expect("a builder");
+        assert_eq!(concrete.get_value(0), b"y");
+    }
 
     #[test]
     fn test_string_max_deduplication_len() {

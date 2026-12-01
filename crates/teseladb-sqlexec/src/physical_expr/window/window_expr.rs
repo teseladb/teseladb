@@ -23,7 +23,7 @@ use teseladb_sqlplan::expr::window_state::{
 };
 use teseladb_sqlplan::expr::{Accumulator, PartitionEvaluator, WindowFrame, WindowFrameBound};
 use teseladb_sqlplan::physical_common::sort_expr::PhysicalSortExpr;
-use teseladb_sqlplan::{arrow_error, exec_err, exec_error, internal_err};
+use teseladb_sqlplan::{arrow_error, exec_err, exec_error};
 
 use teseladb_sqlplan::common::ordered::IndexMap;
 use teseladb_sqlplan::physical_common::utils::evaluate_expressions_to_arrays;
@@ -61,11 +61,8 @@ pub trait WindowExpr: Debug {
     /// The field of the final result of this window function.
     fn field(&self) -> Result<FieldRef>;
 
-    /// Human readable name such as `"MIN(c2)"` or `"RANK()"`. The default
-    /// implementation returns placeholder text.
-    fn name(&self) -> &str {
-        "WindowExpr: default name"
-    }
+    /// Human readable name such as `"MIN(c2)"` or `"RANK()"`.
+    fn name(&self) -> &str;
 
     /// Expressions that are passed to the WindowAccumulator.
     /// Functions which take a single input argument, such as `sum`, return a single [`teseladb_sqlplan::expr::expr::Expr`],
@@ -88,12 +85,10 @@ pub trait WindowExpr: Debug {
     /// [`WindowEvalContext`].
     fn evaluate_stateful(
         &self,
-        _partition_batches: &PartitionBatches,
-        _window_agg_state: &mut PartitionWindowAggStates,
-        _eval_ctx: &WindowEvalContext<'_>,
-    ) -> Result<()> {
-        internal_err!("evaluate_stateful is not implemented for {}", self.name())
-    }
+        partition_batches: &PartitionBatches,
+        window_agg_state: &mut PartitionWindowAggStates,
+        eval_ctx: &WindowEvalContext<'_>,
+    ) -> Result<()>;
 
     /// Expressions that's from the window function's partition by clause, empty if absent
     fn partition_by(&self) -> &[Rc<dyn PhysicalExpr>];
@@ -112,47 +107,6 @@ pub trait WindowExpr: Debug {
     /// Return a flag indicating whether this [WindowExpr] can run with
     /// bounded memory.
     fn uses_bounded_memory(&self) -> bool;
-
-    /// Get the reverse expression of this [WindowExpr].
-    fn get_reverse_expr(&self) -> Option<Rc<dyn WindowExpr>>;
-
-    /// Creates a new instance of the window function evaluator.
-    ///
-    /// Returns `WindowFn::Builtin` for built-in window functions (e.g., ROW_NUMBER, RANK)
-    /// or `WindowFn::Aggregate` for aggregate window functions (e.g., SUM, AVG).
-    fn create_window_fn(&self) -> Result<WindowFn>;
-
-    /// Returns all expressions used in the [`WindowExpr`].
-    /// These expressions are (1) function arguments, (2) partition by expressions, (3) order by expressions.
-    fn all_expressions(&self) -> WindowPhysicalExpressions {
-        let args = self.expressions();
-        let partition_by_exprs = self.partition_by().to_vec();
-        let order_by_exprs =
-            self.order_by().iter().map(|sort_expr| Rc::clone(&sort_expr.expr)).collect();
-        WindowPhysicalExpressions { args, partition_by_exprs, order_by_exprs }
-    }
-
-    /// Rewrites [`WindowExpr`], with new expressions given. The argument should be consistent
-    /// with the return value of the [`WindowExpr::all_expressions`] method.
-    /// Returns `Some(Rc<dyn WindowExpr>)` if re-write is supported, otherwise returns `None`.
-    fn with_new_expressions(
-        &self,
-        _args: Vec<Rc<dyn PhysicalExpr>>,
-        _partition_bys: Vec<Rc<dyn PhysicalExpr>>,
-        _order_by_exprs: Vec<Rc<dyn PhysicalExpr>>,
-    ) -> Option<Rc<dyn WindowExpr>> {
-        None
-    }
-}
-
-/// Stores the physical expressions used inside the `WindowExpr`.
-pub struct WindowPhysicalExpressions {
-    /// Window function arguments
-    pub args: Vec<Rc<dyn PhysicalExpr>>,
-    /// PARTITION BY expressions
-    pub partition_by_exprs: Vec<Rc<dyn PhysicalExpr>>,
-    /// ORDER BY expressions
-    pub order_by_exprs: Vec<Rc<dyn PhysicalExpr>>,
 }
 
 /// Extension trait that adds common functionality to [`AggregateWindowExpr`]s
@@ -615,14 +569,6 @@ pub struct WindowEvalContext<'a> {
     /// decide whether pending window frames can be finalized before their
     /// partition receives more data.
     pub most_recent_row: Option<&'a RecordBatch>,
-}
-
-impl<'a> WindowEvalContext<'a> {
-    /// Sets the most recent input row (see [`Self::most_recent_row`]).
-    pub fn with_most_recent_row(mut self, batch: Option<&'a RecordBatch>) -> Self {
-        self.most_recent_row = batch;
-        self
-    }
 }
 
 #[derive(Debug)]

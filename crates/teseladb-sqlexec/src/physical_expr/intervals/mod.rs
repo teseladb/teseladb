@@ -9,5 +9,4 @@
 /// This is not a public API and is for internal use only; see [API policy] for details.
 #[doc(hidden)]
 pub mod cp_solver;
-pub mod test_utils;
 pub mod utils;

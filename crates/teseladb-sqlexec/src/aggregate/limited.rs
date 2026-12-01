@@ -374,3 +374,225 @@ impl Operator for TopKAggregate {
         "TopKAggregate"
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use teseladb_columns::account::MemoryAccount;
+    use teseladb_columns::array::Int64Array;
+    use teseladb_columns::datatypes::{DataType, Field};
+
+    use super::*;
+    use crate::physical_expr::expressions::Column;
+
+    fn env() -> StatementEnv {
+        StatementEnv::new(0, 0, MemoryAccount::new(usize::MAX)).with_batch_rows(2)
+    }
+
+    fn schema(names: &[&str]) -> SchemaRef {
+        Rc::new(Schema::new(
+            names.iter().map(|name| Field::new(*name, DataType::Int64, true)).collect::<Vec<_>>(),
+        ))
+    }
+
+    fn column(name: &str, index: usize) -> Rc<dyn PhysicalExpr> {
+        Rc::new(Column::new(name, index))
+    }
+
+    /// A batch of `columns`, one vector of values each, under the names `k`, `v`.
+    fn batch(columns: Vec<Vec<i64>>) -> RecordBatch {
+        let names = ["k", "v"];
+        let arrays: Vec<ArrayRef> = columns
+            .iter()
+            .map(|values| Rc::new(Int64Array::from(values.clone())) as ArrayRef)
+            .collect();
+        RecordBatch::try_new(schema(&names[..columns.len()]), arrays).expect("a batch")
+    }
+
+    fn values(batch: &RecordBatch, column: usize) -> Vec<i64> {
+        batch
+            .column(column)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("integers")
+            .values()
+            .to_vec()
+    }
+
+    /// Steps `op` over `batches` with steps of `units`, and gives the values of each column of its output.
+    fn run(op: &mut dyn Operator, batches: Vec<RecordBatch>, units: u64) -> Vec<Vec<i64>> {
+        let mut input = Inputs::new(1);
+        for batch in batches {
+            input.push(INPUT, batch);
+        }
+        input.finish(INPUT);
+        let width = op.schema().fields().len();
+        let mut out = vec![Vec::new(); width];
+        loop {
+            match op.step(&mut Budget::new(units), &mut input, &env()) {
+                Step::Output(batch) => {
+                    for (column, values_out) in out.iter_mut().enumerate() {
+                        values_out.extend(values(&batch, column));
+                    }
+                }
+                Step::Yield => {}
+                Step::Done => return out,
+                other => panic!("unexpected step {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_distinct_limit_needs_keys_that_fit_and_a_limit() {
+        let input = schema(&["k"]);
+        for (group_by, out, limit) in [
+            (vec![column("k", 0)], schema(&["k"]), 0),
+            (vec![], schema(&["k"]), 1),
+            (vec![column("k", 0)], schema(&["k", "v"]), 1),
+        ] {
+            let err = DistinctLimit::try_new(group_by, &input, out, limit).unwrap_err();
+            assert!(matches!(err, SqlError::Internal(ref m) if m.contains("has keys and a limit")));
+        }
+    }
+
+    #[test]
+    fn a_distinct_limit_gives_each_group_once_and_stops_at_the_limit() -> Result<()> {
+        for units in [1, u64::MAX] {
+            let mut op =
+                DistinctLimit::try_new(vec![column("k", 0)], &schema(&["k"]), schema(&["k"]), 3)?;
+            let out = run(
+                &mut op,
+                vec![
+                    batch(vec![vec![4, 4, 7]]),
+                    batch(vec![vec![]]),
+                    batch(vec![vec![7, 1, 9, 2]]),
+                    batch(vec![vec![5]]),
+                ],
+                units,
+            );
+            assert_eq!(out, vec![vec![4, 7, 1]], "steps of {units}");
+            assert_eq!((op.inputs(), op.name()), (1, "DistinctLimit"));
+            assert_eq!(op.schema(), schema(&["k"]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_distinct_limit_asks_for_input_and_yields_a_spent_budget() -> Result<()> {
+        let mut op =
+            DistinctLimit::try_new(vec![column("k", 0)], &schema(&["k"]), schema(&["k"]), 5)?;
+        let mut input = Inputs::new(1);
+        assert!(matches!(
+            op.step(&mut Budget::unlimited(), &mut input, &env()),
+            Step::NeedInput(_)
+        ));
+        input.push(INPUT, batch(vec![vec![1, 2]]));
+        assert!(matches!(op.step(&mut Budget::new(0), &mut input, &env()), Step::Yield));
+        input.finish(INPUT);
+        let mut rows = Vec::new();
+        loop {
+            match op.step(&mut Budget::unlimited(), &mut input, &env()) {
+                Step::Output(batch) => rows.extend(values(&batch, 0)),
+                Step::Done => break,
+                other => panic!("unexpected step {other:?}"),
+            }
+        }
+        assert_eq!(rows, vec![1, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_top_k_needs_a_limit_and_a_schema_of_its_key_and_value() {
+        let input = schema(&["k", "v"]);
+        let options = SortOptions::default();
+        let err = TopKAggregate::try_new(column("k", 0), None, options, &input, schema(&["k"]), 0)
+            .unwrap_err();
+        assert!(matches!(err, SqlError::Internal(ref m) if m.contains("has a key and a limit")));
+        let err = TopKAggregate::try_new(
+            column("k", 0),
+            Some(column("v", 1)),
+            options,
+            &input,
+            schema(&["k"]),
+            2,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SqlError::Internal(ref m) if m.contains("has a key and a limit")));
+    }
+
+    #[test]
+    fn a_top_k_of_keys_keeps_the_first_keys_in_order() -> Result<()> {
+        let options = SortOptions { descending: false, nulls_first: false };
+        for units in [1, u64::MAX] {
+            let mut op = TopKAggregate::try_new(
+                column("k", 0),
+                None,
+                options,
+                &schema(&["k"]),
+                schema(&["k"]),
+                2,
+            )?;
+            let out =
+                run(&mut op, vec![batch(vec![vec![5, 3, 9]]), batch(vec![vec![1, 3]])], units);
+            assert_eq!(out, vec![vec![1, 3]], "steps of {units}");
+            assert_eq!((op.inputs(), op.name()), (1, "TopKAggregate"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_top_k_of_maximums_keeps_the_groups_with_the_largest_values() -> Result<()> {
+        let options = SortOptions { descending: true, nulls_first: false };
+        let mut op = TopKAggregate::try_new(
+            column("k", 0),
+            Some(column("v", 1)),
+            options,
+            &schema(&["k", "v"]),
+            schema(&["k", "v"]),
+            2,
+        )?;
+        // 3 does not beat the worst kept; 1 improves; 2 does not; 4 beats 2, which leaves; 2 then cannot come back.
+        let out = run(
+            &mut op,
+            vec![
+                batch(vec![vec![1, 2, 3], vec![10, 20, 5]]),
+                batch(vec![vec![1, 2, 4], vec![30, 15, 25]]),
+                batch(vec![vec![2], vec![22]]),
+            ],
+            u64::MAX,
+        );
+        assert_eq!(out, vec![vec![1, 4], vec![30, 25]]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_top_k_over_no_rows_gives_nothing() -> Result<()> {
+        let mut op = TopKAggregate::try_new(
+            column("k", 0),
+            None,
+            SortOptions::default(),
+            &schema(&["k"]),
+            schema(&["k"]),
+            2,
+        )?;
+        let mut input = Inputs::new(1);
+        assert!(matches!(
+            op.step(&mut Budget::unlimited(), &mut input, &env()),
+            Step::NeedInput(_)
+        ));
+        input.push(INPUT, batch(vec![vec![]]));
+        input.push(INPUT, batch(vec![vec![8]]));
+        assert!(matches!(op.step(&mut Budget::new(0), &mut input, &env()), Step::Yield));
+        assert_eq!(run(&mut op, vec![], u64::MAX), vec![vec![8]]);
+
+        let mut empty = TopKAggregate::try_new(
+            column("k", 0),
+            None,
+            SortOptions::default(),
+            &schema(&["k"]),
+            schema(&["k"]),
+            2,
+        )?;
+        assert_eq!(run(&mut empty, vec![], u64::MAX), vec![Vec::<i64>::new()]);
+        Ok(())
+    }
+}

@@ -30,7 +30,6 @@ use crate::format::file::page_index::column_index::{
 use crate::format::file::page_index::offset_index::{OffsetIndexMetaData, PageLocation};
 use crate::format::file::statistics::{Statistics, ValueStatistics};
 use std::rc::Rc;
-use teseladb_columns::hash_table::HashMap;
 
 /// Trait for calculating the size of various containers
 pub trait HeapSize {
@@ -52,60 +51,10 @@ impl<T: HeapSize> HeapSize for Vec<T> {
     }
 }
 
-impl<K: HeapSize, V: HeapSize> HeapSize for HashMap<K, V> {
-    fn heap_size(&self) -> usize {
-        let capacity = self.capacity();
-        if capacity == 0 {
-            return 0;
-        }
-
-        // HashMap doesn't provide a way to get its heap size, so this is an approximation based on
-        // the behavior of hashbrown::HashMap as at version 0.16.0, and may become inaccurate
-        // if the implementation changes.
-        let key_val_size = std::mem::size_of::<(K, V)>();
-        // Overhead for the control tags group, which may be smaller depending on architecture
-        let group_size = 16;
-        // 1 byte of metadata stored per bucket.
-        let metadata_size = 1;
-
-        // Compute the number of buckets for the capacity. Based on hashbrown's capacity_to_buckets
-        let buckets = if capacity < 15 {
-            let min_cap = match key_val_size {
-                0..=1 => 14,
-                2..=3 => 7,
-                _ => 3,
-            };
-            let cap = min_cap.max(capacity);
-            if cap < 4 {
-                4
-            } else if cap < 8 {
-                8
-            } else {
-                16
-            }
-        } else {
-            (capacity.saturating_mul(8) / 7).next_power_of_two()
-        };
-
-        group_size
-            + (buckets * (key_val_size + metadata_size))
-            + self.keys().map(|k| k.heap_size()).sum::<usize>()
-            + self.values().map(|v| v.heap_size()).sum::<usize>()
-    }
-}
-
 impl<T: HeapSize> HeapSize for Rc<T> {
     fn heap_size(&self) -> usize {
         // Rc stores weak and strong counts on the heap alongside an instance of T
         2 * std::mem::size_of::<usize>() + std::mem::size_of::<T>() + self.as_ref().heap_size()
-    }
-}
-
-impl HeapSize for Rc<dyn HeapSize> {
-    fn heap_size(&self) -> usize {
-        2 * std::mem::size_of::<usize>()
-            + std::mem::size_of_val(self.as_ref())
-            + self.as_ref().heap_size()
     }
 }
 
@@ -331,5 +280,23 @@ impl HeapSize for PageLocation {
 impl HeapSize for ColumnOrder {
     fn heap_size(&self) -> usize {
         0 // no heap allocations in ColumnOrder
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Plain values hold nothing on the heap; a box holds its value and what that value holds, and a list of
+    /// sorting columns only its own capacity.
+    #[test]
+    fn plain_values_hold_nothing_and_a_box_holds_its_value() {
+        assert_eq!(Encoding::PLAIN.heap_size() + PageType::DATA_PAGE.heap_size(), 0);
+        assert_eq!(1.5f32.heap_size() + 2.5f64.heap_size(), 0);
+        let sorting = vec![SortingColumn { column_idx: 0, descending: true, nulls_first: false }];
+        assert_eq!(sorting[0].heap_size(), 0);
+        assert_eq!(sorting.heap_size(), sorting.capacity() * std::mem::size_of::<SortingColumn>());
+        let boxed = Box::new(String::with_capacity(10));
+        assert_eq!(boxed.heap_size(), std::mem::size_of::<String>() + boxed.capacity());
     }
 }

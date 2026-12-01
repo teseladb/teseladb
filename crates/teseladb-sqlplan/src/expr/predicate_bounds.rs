@@ -203,6 +203,7 @@ impl PredicateBoundsEvaluator<'_> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::common::{DFSchema, Result, ScalarValue};
     use crate::expr::expr::ScalarFunction;

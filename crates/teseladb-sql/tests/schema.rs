@@ -387,3 +387,32 @@ fn dates_and_numbers_have_no_common_column() {
     let samples = vec![doc(vec![("w", Value::DateTime(0))]), doc(vec![("w", Value::Int32(1))])];
     assert_eq!(field(&sample_schema(&samples), "w"), None, "a date is no number nor a text");
 }
+
+#[test]
+fn each_source_has_the_name_sql_get_schema_answers() {
+    let names: Vec<&str> =
+        [Source::Declared, Source::Validator, Source::Sampled].map(Source::name).to_vec();
+    assert_eq!(names, vec!["declared", "validator", "sampled"]);
+}
+
+#[test]
+fn a_schema_without_properties_has_no_columns() {
+    let schema = SqlSchema::from_json_schema(
+        &doc(vec![("bsonType", Value::String("object".into()))]),
+        Source::Declared,
+    )
+    .unwrap();
+    assert!(schema.columns.is_empty());
+}
+
+#[test]
+fn properties_that_are_not_documents_are_refused_with_bad_value() {
+    let not_a_document = doc(vec![("properties", Value::Int32(1))]);
+    let error = SqlSchema::from_json_schema(&not_a_document, Source::Declared).unwrap_err();
+    assert_eq!(error, SchemaError::BadValue("properties is not a document".to_owned()));
+    assert_eq!(error.to_string(), "properties is not a document");
+    let property_not_a_document = json_schema(vec![("total", Value::Int32(1))]);
+    let error =
+        SqlSchema::from_json_schema(&property_not_a_document, Source::Validator).unwrap_err();
+    assert_eq!(error.to_string(), "the property total is not a document");
+}

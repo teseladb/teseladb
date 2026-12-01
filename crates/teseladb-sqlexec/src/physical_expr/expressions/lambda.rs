@@ -265,7 +265,8 @@ fn all_unique(params: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::physical_expr::expressions::{Column, LambdaVariable, NoOp, lambda::lambda};
+    use crate::physical_expr::PhysicalExpr;
+    use crate::physical_expr::expressions::{Column, LambdaVariable, lambda::lambda, lit};
     use std::rc::Rc;
     use teseladb_columns::{
         array::RecordBatch,
@@ -276,14 +277,44 @@ mod tests {
 
     #[test]
     fn test_lambda_evaluate() {
-        let lambda = lambda(["a"], Rc::new(NoOp::new())).unwrap();
+        let lambda = lambda(["a"], lit(true)).unwrap();
         let batch = RecordBatch::new_empty(Rc::new(Schema::empty()));
         assert!(lambda.evaluate(&batch).is_err());
     }
 
     #[test]
     fn test_lambda_duplicate_name() {
-        assert!(lambda(["a", "a"], Rc::new(NoOp::new())).is_err());
+        assert!(lambda(["a", "a"], lit(true)).is_err());
+        assert!(lambda(["a", "b", "a"], lit(true)).is_err());
+        assert!(lambda(["a", "b", "c"], lit(true)).is_ok());
+    }
+
+    #[test]
+    fn lambdas_are_equal_with_the_same_parameters_and_body() {
+        use std::hash::BuildHasher;
+        let hasher = teseladb_hash::Keyed::new(0);
+
+        let lambda_of = |params: &[&str], body: Rc<dyn PhysicalExpr>| {
+            LambdaExpr::try_new(params.iter().map(|p| p.to_string()).collect(), body).unwrap()
+        };
+        let one = lambda_of(&["a"], lit(1i32));
+        assert!(one == lambda_of(&["a"], lit(1i32)));
+        assert_eq!(hasher.hash_one(&one), hasher.hash_one(lambda_of(&["a"], lit(1i32))));
+        assert!(one != lambda_of(&["b"], lit(1i32)));
+        assert!(one != lambda_of(&["a"], lit(2i32)));
+        assert_eq!(
+            teseladb_sqlplan::physical_common::physical_expr::fmt_sql(&one).to_string(),
+            "(a) -> 1"
+        );
+    }
+
+    #[test]
+    fn a_lambda_takes_exactly_one_new_body() {
+        let lambda = lambda(["a"], lit(1i32)).unwrap();
+        let err = Rc::clone(&lambda).with_new_children(vec![lit(1i32), lit(2i32)]).unwrap_err();
+        assert!(err.to_string().contains("LambdaExpr expects exactly 1 child, got 2"), "{err}");
+        let renewed = lambda.with_new_children(vec![lit(2i32)]).unwrap();
+        assert_eq!(renewed.to_string(), "(a) -> 2");
     }
 
     /// A two-parameter lambda whose body only references the second
@@ -305,7 +336,7 @@ mod tests {
     /// A body that references neither declared parameter reports no used params.
     #[test]
     fn test_used_params_all_unused() {
-        let body = Rc::new(NoOp::new());
+        let body = lit(true);
 
         let lambda = LambdaExpr::try_new(vec!["k".to_string(), "v".to_string()], body).unwrap();
 

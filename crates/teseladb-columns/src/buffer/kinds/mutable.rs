@@ -54,6 +54,13 @@ impl std::fmt::Display for MutableBufferError {
 
 impl std::error::Error for MutableBufferError {}
 
+/// A buffer that cannot grow is a memory error of the kernel that grew it.
+impl From<MutableBufferError> for crate::schema::ArrowError {
+    fn from(error: MutableBufferError) -> Self {
+        Self::MemoryError(error.to_string())
+    }
+}
+
 /// A [`MutableBuffer`] is a wrapper over memory regions, used to build
 /// [`Buffer`]s out of items or slices of items.
 ///
@@ -1262,8 +1269,22 @@ impl<T: ArrowNativeType> std::iter::FromIterator<T> for MutableBuffer {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_buffer_that_cannot_grow_is_a_memory_error_of_the_kernel() {
+        let mut buffer = MutableBuffer::new(0);
+        buffer.push(1u8);
+        let error = buffer.try_extend_zeros(usize::MAX).unwrap_err();
+        assert_eq!(error, MutableBufferError::LengthOverflow);
+        let error = crate::schema::ArrowError::from(error);
+        assert!(
+            matches!(&error, crate::schema::ArrowError::MemoryError(text) if text == "buffer length overflow"),
+            "{error:?}"
+        );
+    }
 
     #[test]
     fn test_mutable_new() {

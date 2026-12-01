@@ -20,7 +20,6 @@
 //! [`ColumnIndex`]: https://github.com/apache/parquet-format/blob/master/PageIndex.md
 
 use crate::format::{
-    data_type::{ByteArray, FixedLenByteArray},
     errors::{ParquetError, Result},
     parquet_thrift::{
         ElementType, FieldType, ThriftCompactOutputProtocol, WriteThrift, WriteThriftField,
@@ -652,57 +651,6 @@ impl ColumnIndexMetaData {
     }
 }
 
-/// Provides iterators over min and max values of a [`ColumnIndexMetaData`]
-pub trait ColumnIndexIterators {
-    /// Can be one of `bool`, `i32`, `i64`, `Int96`, `f32`, `f64`, [`ByteArray`],
-    /// or [`FixedLenByteArray`]
-    type Item;
-
-    /// Return iterator over the min values for the index
-    fn min_values_iter(colidx: &ColumnIndexMetaData) -> impl Iterator<Item = Option<Self::Item>>;
-
-    /// Return iterator over the max values for the index
-    fn max_values_iter(colidx: &ColumnIndexMetaData) -> impl Iterator<Item = Option<Self::Item>>;
-}
-
-macro_rules! column_index_iters {
-    ($item: ident, $variant: ident, $conv:expr) => {
-        impl ColumnIndexIterators for $item {
-            type Item = $item;
-
-            fn min_values_iter(
-                colidx: &ColumnIndexMetaData,
-            ) -> impl Iterator<Item = Option<Self::Item>> {
-                if let ColumnIndexMetaData::$variant(index) = colidx {
-                    index.min_values_iter().map($conv)
-                } else {
-                    panic!(concat!("Wrong type for ", stringify!($item), " iterator"))
-                }
-            }
-
-            fn max_values_iter(
-                colidx: &ColumnIndexMetaData,
-            ) -> impl Iterator<Item = Option<Self::Item>> {
-                if let ColumnIndexMetaData::$variant(index) = colidx {
-                    index.max_values_iter().map($conv)
-                } else {
-                    panic!(concat!("Wrong type for ", stringify!($item), " iterator"))
-                }
-            }
-        }
-    };
-}
-
-column_index_iters!(bool, BOOLEAN, |v| v.copied());
-column_index_iters!(i32, INT32, |v| v.copied());
-column_index_iters!(i64, INT64, |v| v.copied());
-column_index_iters!(Int96, INT96, |v| v.copied());
-column_index_iters!(f32, FLOAT, |v| v.copied());
-column_index_iters!(f64, DOUBLE, |v| v.copied());
-column_index_iters!(ByteArray, BYTE_ARRAY, |v| v.map(|v| ByteArray::from(v.to_owned())));
-column_index_iters!(FixedLenByteArray, FIXED_LEN_BYTE_ARRAY, |v| v
-    .map(|v| FixedLenByteArray::from(v.to_owned())));
-
 impl WriteThrift for ColumnIndexMetaData {
     const ELEMENT_TYPE: ElementType = ElementType::Struct;
 
@@ -747,6 +695,96 @@ mod tests {
         assert_eq!(column_index.null_count(0), Some(0));
         assert_eq!(column_index.repetition_level_histogram(0).unwrap(), &[1, 2]);
         assert_eq!(column_index.definition_level_histogram(0).unwrap(), &[1, 2, 3]);
+    }
+
+    /// The index of a column of any type answers, page by page, its nulls, NaNs, level histograms and whether
+    /// the page is all nulls.
+    #[test]
+    fn the_index_of_a_column_answers_each_page_by_its_counts_and_histograms() {
+        let index = ColumnIndexMetaData::DOUBLE(PrimitiveColumnIndex {
+            column_index: ColumnIndex {
+                null_pages: vec![false, true],
+                boundary_order: BoundaryOrder::UNORDERED,
+                null_counts: Some(vec![0, 4]),
+                nan_counts: Some(vec![2, 0]),
+                repetition_level_histograms: Some(vec![1, 2, 3, 4]),
+                definition_level_histograms: Some(vec![5, 6, 7, 8]),
+            },
+            min_values: vec![1.0, 0.0],
+            max_values: vec![9.0, 0.0],
+        });
+        assert_eq!(index.num_pages(), 2);
+        assert_eq!((index.null_count(1), index.nan_count(0)), (Some(4), Some(2)));
+        assert_eq!(index.repetition_level_histogram(1), Some(&[3i64, 4][..]));
+        assert_eq!(index.definition_level_histogram(0), Some(&[5i64, 6][..]));
+        assert!(!index.is_null_page(0) && index.is_null_page(1));
+        let doubles = match &index {
+            ColumnIndexMetaData::DOUBLE(doubles) => doubles,
+            _ => {
+                unreachable!()
+            }
+        };
+        assert_eq!(doubles.max_values(), &[9.0, 0.0]);
+    }
+
+    /// A column index whose maxima, null counts or level histograms do not fit its pages is refused, for numbers
+    /// and byte arrays alike; histograms of an index without pages are not checked.
+    #[test]
+    fn a_column_index_whose_parts_do_not_fit_its_pages_is_refused() {
+        type Parts = (Option<Vec<i64>>, Option<Vec<i64>>, Option<Vec<i64>>, usize, &'static str);
+        let value: &[u8] = &[1, 0, 0, 0];
+        let cases: [Parts; 4] = [
+            (None, None, None, 1, "length mismatch"),
+            (Some(vec![0]), None, None, 2, "null_counts length mismatch"),
+            (None, Some(vec![1, 2, 3]), None, 2, "Invalid repetition_level_histograms"),
+            (None, None, Some(vec![1, 2, 3]), 2, "Invalid definition_level_histograms"),
+        ];
+        for (null_counts, rep, def, maxima, expected) in cases {
+            let numbers = PrimitiveColumnIndex::<i32>::try_new(
+                vec![false, false],
+                BoundaryOrder::UNORDERED,
+                null_counts.clone(),
+                None,
+                rep.clone(),
+                def.clone(),
+                vec![value, value],
+                vec![value; maxima],
+            );
+            assert!(numbers.unwrap_err().to_string().contains(expected), "{expected}");
+            let bytes = ByteArrayColumnIndex::try_new(
+                vec![false, false],
+                BoundaryOrder::UNORDERED,
+                null_counts,
+                None,
+                rep,
+                def,
+                vec![value, value],
+                vec![value; maxima],
+            );
+            assert!(bytes.unwrap_err().to_string().contains(expected), "{expected}");
+        }
+        let empty = PrimitiveColumnIndex::<i32>::try_new(
+            vec![],
+            BoundaryOrder::UNORDERED,
+            None,
+            None,
+            Some(vec![1]),
+            Some(vec![1]),
+            vec![],
+            vec![],
+        );
+        assert_eq!(empty.unwrap().num_pages(), 0);
+        let empty = ByteArrayColumnIndex::try_new(
+            vec![],
+            BoundaryOrder::UNORDERED,
+            None,
+            None,
+            Some(vec![1]),
+            Some(vec![1]),
+            vec![],
+            vec![],
+        );
+        assert_eq!(empty.unwrap().num_pages(), 0);
     }
 
     #[test]

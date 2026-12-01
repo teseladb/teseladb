@@ -16,18 +16,15 @@
 // under the License.
 
 use crate::bytes::Bytes;
-use crate::format::arrow::ProjectionMask;
 use crate::format::errors::{ParquetError, Result};
 use crate::format::file::FOOTER_SIZE;
 use crate::format::file::metadata::dictionary::decode_dictionary_page;
 use crate::format::file::metadata::page_index::{PageIndex, PageIndexProvider};
 use crate::format::file::metadata::parser::decode_metadata;
-use crate::format::file::metadata::thrift::parquet_schema_from_bytes;
 use crate::format::file::metadata::{
     FooterTail, ParquetMetaData, ParquetMetaDataOptions, ParquetMetaDataPushDecoder,
 };
 use crate::format::file::reader::ChunkReader;
-use crate::format::schema::types::SchemaDescriptor;
 use std::collections::BTreeSet;
 use std::iter::FusedIterator;
 use std::rc::Rc;
@@ -76,7 +73,6 @@ pub struct ParquetMetaDataReader {
     offset_index: PageIndexPolicy,
     column_index_mask: ColumnChunkMask,
     offset_index_mask: ColumnChunkMask,
-    prefetch_hint: Option<usize>,
     metadata_options: Option<Rc<ParquetMetaDataOptions>>,
     // Size of the serialized thrift metadata plus the 8 byte footer. Only set if
     // `self.parse_metadata` is called.
@@ -112,7 +108,7 @@ impl From<bool> for PageIndexPolicy {
 /// A cheaply cloneable struct to specify column chunks for which metadata is required.
 ///
 /// Column chunks are identified by row group index and leaf column index (the index of the
-/// column in [`SchemaDescriptor::columns`], not the index of a root or Arrow field). This struct
+/// column in [`SchemaDescriptor::columns`](crate::format::schema::types::SchemaDescriptor::columns), not the index of a root or Arrow field). This struct
 /// allows for specifying vertical slices of column chunk data (via [`Self::columns`]),
 /// horizontal slices (via [`Self::row_groups`]), or the intersection of the two
 /// (via [`Self::row_groups_and_columns`]).
@@ -221,11 +217,6 @@ impl ColumnChunkMask {
     pub fn is_none(&self) -> bool {
         self.row_groups.as_ref().is_some_and(|i| i.is_empty())
             || self.columns.as_ref().is_some_and(|i| i.is_empty())
-    }
-
-    /// Creates a mask selecting the leaf columns in an Arrow projection.
-    pub fn from_projection(projection: &ProjectionMask, schema: &SchemaDescriptor) -> Self {
-        Self::columns((0..schema.num_columns()).filter(|&i| projection.leaf_included(i)))
     }
 
     /// Returns an iterator over the row group indices selected by this mask. If the mask is `all`
@@ -352,22 +343,6 @@ impl ParquetMetaDataReader {
     /// Sets the [`ParquetMetaDataOptions`] to use when decoding
     pub fn with_metadata_options(mut self, options: Option<ParquetMetaDataOptions>) -> Self {
         self.metadata_options = options.map(Rc::new);
-        self
-    }
-
-    /// Provide a hint as to the number of bytes needed to fully parse the [`ParquetMetaData`].
-    /// Only used for the asynchronous [`Self::try_load()`] method.
-    ///
-    /// By default, the reader will first fetch the last 8 bytes of the input file to obtain the
-    /// size of the footer metadata. A second fetch will be performed to obtain the needed bytes.
-    /// After parsing the footer metadata, a third fetch will be performed to obtain the bytes
-    /// needed to decode the page index structures, if they have been requested. To avoid
-    /// unnecessary fetches, `prefetch` can be set to an estimate of the number of bytes needed
-    /// to fully decode the [`ParquetMetaData`], which can reduce the number of fetch requests and
-    /// reduce latency. Setting `prefetch` too small will not trigger an error, but will result
-    /// in extra fetches being performed.
-    pub fn with_prefetch_hint(mut self, prefetch: Option<usize>) -> Self {
-        self.prefetch_hint = prefetch;
         self
     }
 
@@ -801,23 +776,6 @@ impl ParquetMetaDataReader {
     /// [Parquet Spec]: https://github.com/apache/parquet-format#metadata
     pub fn decode_metadata(buf: &[u8]) -> Result<ParquetMetaData> {
         decode_metadata(buf, None)
-    }
-
-    /// Decodes [`ParquetMetaData`] from the provided bytes.
-    ///
-    /// Like [`Self::decode_metadata`] but this also accepts
-    /// metadata parsing options.
-    pub fn decode_metadata_with_options(
-        buf: &[u8],
-        options: Option<&ParquetMetaDataOptions>,
-    ) -> Result<ParquetMetaData> {
-        decode_metadata(buf, options)
-    }
-
-    /// Decodes the schema from the Parquet footer in `buf`. Returned as
-    /// a [`SchemaDescriptor`].
-    pub fn decode_schema(buf: &[u8]) -> Result<Rc<SchemaDescriptor>> {
-        Ok(Rc::new(parquet_schema_from_bytes(buf)?))
     }
 }
 

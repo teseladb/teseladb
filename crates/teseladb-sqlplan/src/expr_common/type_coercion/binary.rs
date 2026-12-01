@@ -93,12 +93,6 @@ impl<'a> BinaryTypeCoercer<'a> {
         self.lhs_spans = spans;
     }
 
-    /// Sets the spans information for the operator of the binary expression, so
-    /// better diagnostics can be provided in case of errors.
-    pub fn set_op_spans(&mut self, spans: Spans) {
-        self.op_spans = spans;
-    }
-
     /// Sets the spans information for the right side of the binary expression,
     /// so better diagnostics can be provided in case of errors.
     pub fn set_rhs_spans(&mut self, spans: Spans) {

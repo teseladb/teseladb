@@ -806,7 +806,7 @@ impl<'a> MutableArrayData<'a> {
         self.data.len += len;
         let bit_len = bit_util::ceil(self.data.len, 8);
         let nulls = self.data.null_buffer();
-        nulls.try_resize(bit_len, 0).map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+        nulls.try_resize(bit_len, 0).map_err(ArrowError::from)?;
         self.data.null_count += len;
         Ok(())
     }

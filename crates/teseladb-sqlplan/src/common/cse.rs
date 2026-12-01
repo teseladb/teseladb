@@ -667,6 +667,7 @@ where
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use crate::common::HashSet;
     use crate::common::Result;

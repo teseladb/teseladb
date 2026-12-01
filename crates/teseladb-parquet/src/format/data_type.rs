@@ -1175,13 +1175,6 @@ pub trait DataType: 'static {
     where
         Self: Sized;
 
-    /// Returns a reference to the underlying [`ColumnWriterImpl`] for the given [`ColumnWriter`].
-    fn get_column_writer_ref<'a, 'b: 'a>(
-        column_writer: &'b ColumnWriter<'a>,
-    ) -> Option<&'b ColumnWriterImpl<'a, Self>>
-    where
-        Self: Sized;
-
     /// Returns a mutable reference to the underlying [`ColumnWriterImpl`] for the given
     fn get_column_writer_mut<'a, 'b: 'a>(
         column_writer: &'a mut ColumnWriter<'b>,
@@ -1213,15 +1206,6 @@ macro_rules! make_type {
             fn get_column_writer(
                 column_writer: ColumnWriter<'_>,
             ) -> Option<ColumnWriterImpl<'_, Self>> {
-                match column_writer {
-                    ColumnWriter::$writer_ident(w) => Some(w),
-                    _ => None,
-                }
-            }
-
-            fn get_column_writer_ref<'a, 'b: 'a>(
-                column_writer: &'a ColumnWriter<'b>,
-            ) -> Option<&'a ColumnWriterImpl<'b, Self>> {
                 match column_writer {
                     ColumnWriter::$writer_ident(w) => Some(w),
                     _ => None,
@@ -1355,5 +1339,107 @@ mod tests {
         assert!(byte_arr1 > byte_arr4);
         assert_eq!(byte_arr1, byte_arr11);
         assert!(byte_arr5 > byte_arr1);
+    }
+
+    #[test]
+    fn a_byte_array_prints_as_text_when_it_is_utf8_and_as_bytes_otherwise() {
+        assert_eq!(format!("{:?}", ByteArray::from("año")), "ByteArray { data: \"año\" }");
+        let binary = format!("{:?}", ByteArray::from(vec![0xff, 0xfe]));
+        assert!(binary.starts_with("ByteArray { data: Some("), "{binary}");
+        assert!(ByteArray::new().as_utf8().is_err(), "no data is no text");
+        assert!(ByteArray::from(vec![0xff]).as_utf8().is_err());
+        assert!(ByteArray::from(vec![]).is_empty());
+        assert!(!ByteArray::from("a").is_empty());
+        assert_eq!(ByteArray::from("abc").as_ref(), b"abc");
+    }
+
+    #[test]
+    fn fixed_and_variable_byte_arrays_compare_by_their_bytes() {
+        let fixed = FixedLenByteArray::from(vec![1, 2]);
+        let variable = ByteArray::from(vec![1, 2]);
+        assert!(fixed == variable && variable == fixed);
+        let larger = ByteArray::from(vec![1, 3]);
+        assert_eq!(fixed.partial_cmp(&larger), Some(Ordering::Less));
+        assert_eq!(larger.partial_cmp(&fixed), Some(Ordering::Greater));
+        assert_eq!(fixed.to_string(), "[1, 2]");
+        assert_eq!(ByteArray::from(fixed.clone()), variable);
+        assert_eq!(fixed.as_ref(), &[1, 2]);
+    }
+
+    #[test]
+    fn values_convert_to_integers_only_when_their_type_is_one() {
+        use private::ParquetValueType;
+        assert_eq!(true.as_i64().unwrap(), 1);
+        assert_eq!(7i32.as_u64().unwrap(), 7);
+        assert!(1.5f32.as_i64().is_err());
+        assert!(Int96::from(vec![1, 2, 3]).as_i64().is_err());
+        let err = ByteArray::from("x").as_u64().unwrap_err().to_string();
+        assert!(err.contains("cannot be converted to u64"), "{err}");
+    }
+
+    #[test]
+    fn each_value_type_is_reached_through_any_as_itself() {
+        use private::ParquetValueType;
+        fn round<T: ParquetValueType + 'static>(mut value: T) {
+            assert!(value.as_any().downcast_ref::<T>().is_some());
+            assert!(value.as_mut_any().downcast_mut::<T>().is_some());
+        }
+        round(true);
+        round(1i32);
+        round(1i64);
+        round(1f32);
+        round(1f64);
+        round(Int96::from(vec![1, 2, 3]));
+        round(ByteArray::from("a"));
+        round(FixedLenByteArray::from(vec![1]));
+    }
+
+    #[test]
+    fn an_int96_holds_nothing_on_the_heap_and_a_fixed_array_its_bytes() {
+        use crate::format::file::metadata::HeapSize;
+        assert_eq!(Int96::from(vec![1, 2, 3]).heap_size(), 0);
+        assert_eq!(FixedLenByteArray::from(vec![1, 2, 3]).heap_size(), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "only byte arrays are set from bytes")]
+    fn a_number_is_not_set_from_bytes() {
+        use private::ParquetValueType;
+        let mut n = 0i32;
+        n.set_from_bytes(Bytes::from(vec![1u8, 0, 0, 0]));
+    }
+
+    #[test]
+    #[should_panic(expected = "not a fixed-width number")]
+    fn a_boolean_slice_is_not_a_slice_of_bytes() {
+        let _ = bool::slice_as_bytes(&[true]);
+    }
+
+    #[test]
+    #[should_panic(expected = "not a fixed-width number")]
+    fn a_byte_array_slice_is_not_a_mutable_slice_of_bytes() {
+        let _ = ByteArray::slice_as_bytes_mut(&mut [ByteArray::from("a")]);
+    }
+
+    /// Plain data shorter than the values it claims ends in an end-of-file error, never a read past its end.
+    #[test]
+    fn plain_values_cut_short_are_refused_on_decode_and_on_skip() {
+        use crate::format::encodings::decoding::{Decoder, PlainDecoder};
+        let mut int96 = PlainDecoder::<Int96Type>::new(0);
+        int96.set_data(Bytes::from(vec![0u8; 12]), 2).unwrap();
+        assert!(int96.get(&mut [Int96::new(), Int96::new()]).is_err());
+        let mut int96 = PlainDecoder::<Int96Type>::new(0);
+        int96.set_data(Bytes::from(vec![0u8; 12]), 2).unwrap();
+        assert!(int96.skip(2).is_err());
+        let mut bytes = PlainDecoder::<ByteArrayType>::new(0);
+        bytes.set_data(Bytes::from(vec![5u8, 0, 0, 0, b'a']), 1).unwrap();
+        assert!(bytes.get(&mut [ByteArray::new()]).is_err());
+        let mut fixed = PlainDecoder::<FixedLenByteArrayType>::new(4);
+        fixed.set_data(Bytes::from(vec![1u8, 2, 3, 4, 5]), 2).unwrap();
+        let mut two = [FixedLenByteArray::default(), FixedLenByteArray::default()];
+        assert!(fixed.get(&mut two).is_err());
+        let mut fixed = PlainDecoder::<FixedLenByteArrayType>::new(4);
+        fixed.set_data(Bytes::from(vec![1u8, 2, 3, 4, 5]), 2).unwrap();
+        assert!(fixed.skip(2).is_err());
     }
 }

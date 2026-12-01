@@ -169,3 +169,22 @@ pub fn register(
 pub fn schema_of(rows: &RecordBatch) -> Schema {
     rows.schema().as_ref().clone()
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_that_are_not_bson_or_name_no_view_are_a_collection() {
+        assert_eq!(kind_of(&[1, 2, 3]), RelationKind::Table);
+        let capped = Document::new().with("capped", true).to_bytes().unwrap();
+        assert_eq!(kind_of(&capped), RelationKind::Table);
+        let view = Document::new().with("viewOn", "orders").to_bytes().unwrap();
+        let RelationKind::View { definition } = kind_of(&view) else {
+            panic!("a view expected");
+        };
+        assert!(definition.contains("\"viewOn\""), "{definition}");
+        assert!(definition.contains("\"pipeline\""), "{definition}");
+    }
+}

@@ -658,8 +658,11 @@ mod tests {
                 let result = pack_fixed_values(&key_type, &values);
                 if unique > capacity {
                     let error = result.unwrap_err();
-                    let ParquetError::External(source) = &error else {
-                        panic!("expected an Arrow dictionary overflow error, got {error}");
+                    let source = match &error {
+                        ParquetError::External(source) => source,
+                        _ => {
+                            panic!("expected an Arrow dictionary overflow error, got {error}");
+                        }
                     };
                     assert!(
                         matches!(

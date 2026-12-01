@@ -171,14 +171,16 @@ pub fn propagate_comparison(
                     Ok(Some((left_child.clone(), right_child.clone())))
                 }
             }
-            Operator::Gt => satisfy_greater(right_child, left_child, false),
-            Operator::GtEq => satisfy_greater(right_child, left_child, true),
-            Operator::Lt => {
-                satisfy_greater(left_child, right_child, false).map(|t| t.map(reverse_tuple))
+            // `satisfy_greater` gives its two intervals back in the order it takes them: the comparisons that
+            // pass the right child first turn the pair around, so the left child always comes first.
+            Operator::Gt => {
+                satisfy_greater(right_child, left_child, false).map(|t| t.map(reverse_tuple))
             }
-            Operator::LtEq => {
-                satisfy_greater(left_child, right_child, true).map(|t| t.map(reverse_tuple))
+            Operator::GtEq => {
+                satisfy_greater(right_child, left_child, true).map(|t| t.map(reverse_tuple))
             }
+            Operator::Lt => satisfy_greater(left_child, right_child, false),
+            Operator::LtEq => satisfy_greater(left_child, right_child, true),
             _ => internal_err!("The operator must be a comparison operator to propagate intervals"),
         }
     } else {
@@ -275,4 +277,142 @@ fn propagate_time_interval_at_right(
 
 fn reverse_tuple<T, U>((first, second): (T, U)) -> (U, T) {
     (second, first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use teseladb_columns::array::types::{IntervalDayTime, IntervalMonthDayNano};
+
+    fn nanos(value: i64) -> ScalarValue {
+        ScalarValue::TimestampNanosecond(Some(value), None)
+    }
+
+    fn millis(value: i64) -> ScalarValue {
+        ScalarValue::TimestampMillisecond(Some(value), None)
+    }
+
+    #[test]
+    fn a_timestamp_plus_a_day_narrows_the_timestamp_and_keeps_the_interval() -> Result<()> {
+        let one_day = ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano {
+            months: 0,
+            days: 1,
+            nanoseconds: 321,
+        }));
+        let parent =
+            Interval::try_new(nanos(1_602_756_672_000_000_321), nanos(1_602_843_072_000_000_321))?;
+        let timestamp =
+            Interval::try_new(nanos(1_602_324_672_000_000_000), nanos(1_603_188_672_000_000_000))?;
+        let interval = Interval::try_new(one_day.clone(), one_day.clone())?;
+
+        assert_eq!(
+            propagate_arithmetic(&Operator::Plus, &parent, &timestamp, &interval)?,
+            Some((
+                Interval::try_new(
+                    nanos(1_602_670_272_000_000_000),
+                    nanos(1_602_756_672_000_000_000)
+                )?,
+                Interval::try_new(one_day.clone(), one_day)?,
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_interval_plus_a_timestamp_narrows_both() -> Result<()> {
+        let days = |milliseconds| {
+            ScalarValue::IntervalDayTime(Some(IntervalDayTime { days: 0, milliseconds }))
+        };
+        let parent = Interval::try_new(millis(1_602_756_672_000), millis(1_602_843_072_000))?;
+        let timestamp = Interval::try_new(millis(1_602_324_672_000), millis(1_603_188_672_000))?;
+        let interval = Interval::try_new(days(172_800_000), days(864_000_000))?;
+
+        assert_eq!(
+            propagate_arithmetic(&Operator::Plus, &parent, &interval, &timestamp)?,
+            Some((
+                Interval::try_new(days(172_800_000), days(518_400_000))?,
+                Interval::try_new(millis(1_602_324_672_000), millis(1_602_670_272_000))?,
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_interval_with_months_beside_a_timestamp_is_kept_as_it_is() -> Result<()> {
+        let month = ScalarValue::new_interval_mdn(1, 0, 0);
+        let interval = Interval::try_new(month.clone(), month)?;
+        let timestamp = Interval::make_unbounded(&nanos(0).data_type())?;
+        let parent = Interval::try_new(nanos(0), nanos(1_000))?;
+
+        let (left, right) = propagate_arithmetic(&Operator::Plus, &parent, &interval, &timestamp)?
+            .expect("a month leaves room");
+        assert_eq!(left, interval);
+        assert_eq!(right.data_type(), timestamp.data_type());
+
+        let (left, right) = propagate_arithmetic(&Operator::Plus, &parent, &timestamp, &interval)?
+            .expect("a month leaves room");
+        assert_eq!(left.data_type(), timestamp.data_type());
+        assert_eq!(right, interval);
+        Ok(())
+    }
+
+    /// A certainly false comparison narrows the children as its negation does, and gives the left child first.
+    #[test]
+    fn a_false_comparison_narrows_like_its_negation_with_the_left_child_first() -> Result<()> {
+        let left = Interval::make(Some(0_i64), Some(10_i64))?;
+        let right = Interval::make(Some(5_i64), Some(5_i64))?;
+        for (op, narrowed_left) in [
+            // NOT (l > r) is l <= r
+            (Operator::Gt, Interval::make(Some(0_i64), Some(5_i64))?),
+            // NOT (l >= r) is l < r
+            (Operator::GtEq, Interval::make(Some(0_i64), Some(4_i64))?),
+            // NOT (l < r) is l >= r
+            (Operator::Lt, Interval::make(Some(5_i64), Some(10_i64))?),
+            // NOT (l <= r) is l > r
+            (Operator::LtEq, Interval::make(Some(6_i64), Some(10_i64))?),
+        ] {
+            assert_eq!(
+                propagate_comparison(&op, &Interval::FALSE, &left, &right)?,
+                Some((narrowed_left, right.clone())),
+                "NOT {op}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_false_comparison_of_equal_points_is_infeasible_and_of_others_keeps_them() -> Result<()> {
+        let zero = Interval::make(Some(0_i64), Some(0_i64))?;
+        let one = Interval::make(Some(1_i64), Some(1_i64))?;
+        assert_eq!(propagate_comparison(&Operator::Eq, &Interval::FALSE, &zero, &zero)?, None);
+        assert_eq!(
+            propagate_comparison(&Operator::Eq, &Interval::FALSE, &zero, &one)?,
+            Some((zero.clone(), one.clone()))
+        );
+        let negative_zero =
+            Interval::try_new(ScalarValue::Float64(Some(-0.0)), ScalarValue::Float64(Some(-0.0)))?;
+        let positive_zero =
+            Interval::try_new(ScalarValue::Float64(Some(0.0)), ScalarValue::Float64(Some(0.0)))?;
+        assert_eq!(
+            propagate_comparison(&Operator::Eq, &Interval::FALSE, &negative_zero, &positive_zero)?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_non_comparison_operator_cannot_propagate_a_certain_result() -> Result<()> {
+        let left = Interval::make(Some(0_i64), Some(10_i64))?;
+        for parent in [Interval::TRUE, Interval::FALSE] {
+            let err = propagate_comparison(&Operator::Plus, &parent, &left, &left)
+                .expect_err("plus is no comparison");
+            assert!(err.to_string().contains("must be a comparison operator"), "{err}");
+        }
+        assert_eq!(
+            propagate_comparison(&Operator::Plus, &Interval::TRUE_OR_FALSE, &left, &left)?,
+            Some((left.clone(), left))
+        );
+        Ok(())
+    }
 }

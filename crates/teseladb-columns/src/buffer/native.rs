@@ -347,6 +347,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn floats_and_intervals_are_never_indexes() {
+        assert_eq!((f32::from_usize(3), 1.5f32.to_usize(), 1.5f32.to_isize()), (None, None, None));
+        assert_eq!(2.5f32.to_i64(), None);
+        assert_eq!((2.9f64.as_usize(), f64::usize_as(4)), (2, 4.0));
+        assert_eq!((f64::from_usize(3), 1.5f64.to_i64()), (None, None));
+        let nano = IntervalMonthDayNano::new(1, 2, 3);
+        assert_eq!(IntervalMonthDayNano::from_usize(1), None);
+        assert_eq!((nano.to_usize(), nano.to_isize(), nano.to_i64()), (None, None, None));
+        assert_eq!(
+            IntervalMonthDayNano::usize_as(nano.as_usize()),
+            IntervalMonthDayNano::new(1, 2, 0)
+        );
+        let millis = IntervalDayTime::new(4, 5);
+        assert_eq!(IntervalDayTime::from_usize(1), None);
+        assert_eq!((millis.to_usize(), millis.to_isize(), millis.to_i64()), (None, None, None));
+        assert_eq!(IntervalDayTime::usize_as(millis.as_usize()), millis);
+        assert_eq!(i256::from_i128(-1).to_i64(), Some(-1));
+        assert_eq!(i256::MAX.to_i64(), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "native types of different layouts")]
+    fn a_slice_is_not_cast_to_a_native_type_of_another_size() {
+        let _ = cast_native_slice::<i32, i64>(&[1]);
+    }
+
+    #[test]
+    #[should_panic(expected = "native types of different layouts")]
+    fn a_slice_is_not_cast_to_a_native_type_of_another_alignment() {
+        let _ = cast_native_slice::<IntervalDayTime, i64>(&[IntervalDayTime::new(1, 2)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "native types of different layouts")]
+    fn a_writable_slice_is_not_cast_to_a_native_type_of_another_size() {
+        let _ = cast_native_slice_mut::<i32, i64>(&mut [1]);
+    }
+
+    #[test]
+    #[should_panic(expected = "native types of different layouts")]
+    fn a_writable_slice_is_not_cast_to_a_native_type_of_another_alignment() {
+        let _ = cast_native_slice_mut::<IntervalDayTime, i64>(&mut [IntervalDayTime::new(1, 2)]);
+    }
+
+    #[test]
     fn writable_bytes_and_casts_see_the_same_values() {
         let mut values = [1i32, -1, 0x0102_0304];
         values.to_byte_slice_mut()[0] = 2;

@@ -129,9 +129,6 @@ impl FixedSizeBinaryArray {
         nulls: Option<NullBuffer>,
         len: usize,
     ) -> Self {
-        if false {
-            return Self::try_new_with_len(value_length, values, nulls, len).unwrap();
-        }
         Self {
             data_type: DataType::FixedSizeBinary(value_length),
             value_data: values,
@@ -460,7 +457,7 @@ impl FixedSizeBinaryArray {
                     if let Some(capacity) = iter_size_hint.checked_mul(len) {
                         buffer
                             .try_reserve(capacity)
-                            .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+                            .map_err(ArrowError::from)?;
                     }
                     let prepend_zeros = slice.len().checked_mul(prepend).ok_or_else(|| {
                         ArrowError::InvalidArgumentError(format!(
@@ -470,16 +467,16 @@ impl FixedSizeBinaryArray {
                     })?;
                     buffer
                         .try_extend_zeros(prepend_zeros)
-                        .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+                        .map_err(ArrowError::from)?;
                 }
                 bit_util::set_bit(null_buf.as_slice_mut(), len);
                 buffer
                     .try_extend_from_slice(slice)
-                    .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+                    .map_err(ArrowError::from)?;
             } else if let Some(size) = value_size {
                 buffer
                     .try_extend_zeros(size)
-                    .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+                    .map_err(ArrowError::from)?;
             } else {
                 prepend += 1;
             }
@@ -641,15 +638,11 @@ impl FixedSizeBinaryArray {
                 let len = slice.len();
                 value_size = Some(len);
                 if let Some(capacity) = iter_size_hint.checked_mul(len) {
-                    buffer
-                        .try_reserve(capacity)
-                        .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+                    buffer.try_reserve(capacity).map_err(ArrowError::from)?;
                 }
             }
 
-            buffer
-                .try_extend_from_slice(slice)
-                .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+            buffer.try_extend_from_slice(slice).map_err(ArrowError::from)?;
 
             len += 1;
 
@@ -898,6 +891,56 @@ mod tests {
     use super::*;
     use crate::array::RecordBatch;
     use crate::schema::{Field, Schema};
+
+    #[test]
+    fn a_fixed_size_binary_array_comes_apart_and_back_from_its_parts() {
+        let nulls = NullBuffer::from(vec![true, false]);
+        // SAFETY: two values of three bytes, and two null bits.
+        let array = unsafe {
+            FixedSizeBinaryArray::new_unchecked(3, Buffer::from(&b"abcdef"[..]), Some(nulls), 2)
+        };
+        assert_eq!((array.len(), array.value(0), array.is_null(1)), (2, &b"abc"[..], true));
+        let mut sized = array.clone();
+        sized.shrink_to_fit();
+        assert_eq!(sized, array);
+        assert!(array.get_buffer_memory_size() >= 6);
+        assert!(array.get_array_memory_size() > array.get_buffer_memory_size());
+        let (length, values, nulls) = array.into_parts();
+        assert_eq!(
+            (length, values.as_slice(), nulls.map(|n| n.null_count())),
+            (3, &b"abcdef"[..], Some(1))
+        );
+    }
+
+    #[test]
+    fn a_fixed_size_binary_array_refuses_inputs_without_values_or_of_mixed_sizes() {
+        let empty: Vec<&[u8]> = vec![];
+        assert!(FixedSizeBinaryArray::try_from_iter(empty.into_iter()).is_err());
+        #[expect(deprecated, reason = "the older constructor that guesses the size of the values")]
+        let none = FixedSizeBinaryArray::try_from_sparse_iter(std::iter::empty::<Option<&[u8]>>());
+        assert!(none.is_err());
+        let mixed = vec![Some(&b"ab"[..]), Some(&b"abc"[..])];
+        let error =
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(mixed.into_iter(), 2).unwrap_err();
+        assert!(error.to_string().contains("Nested array size mismatch"), "{error}");
+        let negative = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            std::iter::empty::<Option<&[u8]>>(),
+            -1,
+        );
+        assert!(negative.unwrap_err().to_string().contains("cannot be negative"));
+        let pairs = FixedSizeBinaryArray::try_from(vec![Some(b"xy"), None, Some(b"zw")]).unwrap();
+        assert_eq!((pairs.value_length(), pairs.null_count(), pairs.value(2)), (2, 1, &b"zw"[..]));
+    }
+
+    #[test]
+    #[should_panic(expected = "Expected data type to be FixedSizeBinary")]
+    fn array_data_of_another_type_is_not_a_fixed_size_binary_array() {
+        let builder =
+            ArrayData::builder(DataType::Binary).len(0).add_buffer(Buffer::from(&b""[..]));
+        // SAFETY: the data is never read as binary; the conversion refuses its type first.
+        let data = unsafe { builder.build_unchecked() };
+        let _ = FixedSizeBinaryArray::from(data);
+    }
 
     #[test]
     fn test_fixed_size_binary_array() {

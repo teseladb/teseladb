@@ -703,31 +703,6 @@ fn read_row_group(
     Ok(row_group)
 }
 
-/// Create a [`SchemaDescriptor`] from thrift input. The input buffer must contain a complete
-/// Parquet footer.
-pub(crate) fn parquet_schema_from_bytes(buf: &[u8]) -> Result<SchemaDescriptor> {
-    let mut prot = ThriftSliceInputProtocol::new(buf);
-
-    let mut last_field_id = 0i16;
-    loop {
-        let field_ident = prot.read_field_begin(last_field_id)?;
-        if field_ident.field_type == FieldType::Stop {
-            break;
-        }
-        match field_ident.id {
-            2 => {
-                // read schema and convert to SchemaDescriptor for use when reading row groups
-                let val = read_thrift_vec::<SchemaElement, ThriftSliceInputProtocol>(&mut prot)?;
-                let val = parquet_schema_from_array(val)?;
-                return Ok(SchemaDescriptor::new(val));
-            }
-            _ => prot.skip(field_ident.field_type)?,
-        }
-        last_field_id = field_ident.id;
-    }
-    Err(general_err!("Input does not contain a schema"))
-}
-
 /// Create [`ParquetMetaData`] from thrift input. Note that this only decodes the file metadata in
 /// the Parquet footer. Page indexes will need to be added later.
 pub(crate) fn parquet_metadata_from_bytes(

@@ -957,8 +957,11 @@ mod tests {
         let row_group_writer = writer.next_row_group().unwrap();
         let res = row_group_writer.close();
         assert!(res.is_err());
-        if let Err(err) = res {
-            assert_eq!(format!("{err}"), "Parquet error: Column length mismatch: 1 != 0");
+        match res {
+            Err(err) => {
+                assert_eq!(format!("{err}"), "Parquet error: Column length mismatch: 1 != 0");
+            }
+            Ok(_) => panic!("expected an error"),
         }
     }
 
@@ -1444,10 +1447,13 @@ mod tests {
     /// Helper function to compress a slice
     fn compress_helper(compressor: Option<&mut Box<dyn Codec>>, data: &[u8]) -> Vec<u8> {
         let mut output_buf = vec![];
-        if let Some(cmpr) = compressor {
-            cmpr.compress(data, &mut output_buf).unwrap();
-        } else {
-            output_buf.extend_from_slice(data);
+        match compressor {
+            Some(cmpr) => {
+                cmpr.compress(data, &mut output_buf).unwrap();
+            }
+            _ => {
+                output_buf.extend_from_slice(data);
+            }
         }
         output_buf
     }

@@ -238,4 +238,87 @@ mod tests {
         }
         assert_eq!(collected.weight(3, 0), 4_000);
     }
+
+    #[test]
+    fn every_string_and_binary_layout_is_weighed_by_its_bytes_and_offsets() {
+        use teseladb_columns::array::{
+            BinaryArray, BinaryViewArray, LargeBinaryArray, LargeStringArray, StringViewArray,
+        };
+        // A value of 2 bytes and one of 15, longer than a view holds inline.
+        let short = "ab";
+        let long = "cdefghijklmnopq";
+        let cases: [(ArrayRef, usize, usize); 6] = [
+            (Rc::new(StringArray::from(vec![short, long])), 17 + 2 * 4, 15 + 4),
+            (Rc::new(LargeStringArray::from(vec![short, long])), 17 + 2 * 8, 15 + 8),
+            (
+                Rc::new(BinaryArray::from(vec![short.as_bytes(), long.as_bytes()])),
+                17 + 2 * 4,
+                15 + 4,
+            ),
+            (
+                Rc::new(LargeBinaryArray::from(vec![short.as_bytes(), long.as_bytes()])),
+                17 + 2 * 8,
+                15 + 8,
+            ),
+            (Rc::new(StringViewArray::from(vec![short, long])), 16 + 16 + 15, 15 + 16),
+            (
+                Rc::new(BinaryViewArray::from(vec![short.as_bytes(), long.as_bytes()])),
+                16 + 16 + 15,
+                15 + 16,
+            ),
+        ];
+        for (array, bytes, widest) in cases {
+            assert_eq!(value_bytes(array.as_ref()), bytes, "{}", array.data_type());
+            assert_eq!(widest_value(array.as_ref()), widest, "{}", array.data_type());
+        }
+    }
+
+    #[test]
+    fn nested_and_other_layouts_are_weighed_by_their_values() {
+        use teseladb_columns::array::{
+            BooleanArray, DictionaryArray, FixedSizeListArray, LargeListArray, NullArray,
+        };
+        use teseladb_columns::datatypes::Int32Type;
+
+        let large_lists: ArrayRef =
+            Rc::new(LargeListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+                Some(vec![Some(1), Some(2)]),
+                Some(vec![Some(3)]),
+            ]));
+        // Two offsets of 8 bytes and three values of 8 bytes.
+        assert_eq!(value_bytes(large_lists.as_ref()), 2 * 8 + 3 * 8);
+
+        let fixed_lists: ArrayRef =
+            Rc::new(FixedSizeListArray::from_iter_primitive::<Int64Type, _, _>(
+                vec![Some(vec![Some(1), Some(2)]), Some(vec![Some(3), Some(4)])],
+                2,
+            ));
+        assert_eq!(value_bytes(fixed_lists.as_ref()), 4 * 8);
+
+        assert_eq!(value_bytes(&NullArray::new(3)), 0);
+        assert_eq!(value_bytes(&BooleanArray::from(vec![true, false, true])), 3);
+
+        let dictionary: DictionaryArray<Int32Type> = vec!["x", "y", "x"].into_iter().collect();
+        assert_eq!(value_bytes(&dictionary), 3 * super::OTHER_VALUE_BYTES);
+        assert_eq!(widest_value(&dictionary), 0);
+    }
+
+    #[test]
+    fn a_state_is_weighed_by_its_most_variable_field() {
+        use teseladb_columns::datatypes::{DataType, Field};
+        let field = |data_type: DataType| Rc::new(Field::new("s", data_type, true));
+        let list = DataType::List(Rc::new(Field::new("item", DataType::Int64, true)));
+        assert_eq!(
+            super::state_weight(&[field(DataType::Int64), field(DataType::Utf8)]),
+            StateWeight::Scalar
+        );
+        assert_eq!(super::state_weight(&[field(DataType::Utf8), field(list)]), StateWeight::Nested);
+        assert_eq!(super::state_weight(&[field(DataType::Int64)]), StateWeight::Fixed);
+
+        let mut taken = TakenBytes::default();
+        taken.take_in(StateWeight::Fixed, &[strings()]);
+        let numbers: ArrayRef = Rc::new(Int64Array::from_iter_values(0..4));
+        taken.take_in(StateWeight::Scalar, &[numbers]);
+        assert_eq!(taken, TakenBytes::default());
+    }
 }

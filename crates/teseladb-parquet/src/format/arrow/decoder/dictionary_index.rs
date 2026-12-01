@@ -132,8 +132,11 @@ mod tests {
 
     #[test]
     fn test_dict_index_decoder_empty_data() {
-        let Err(err) = DictIndexDecoder::new(Bytes::new(), 0, None) else {
-            panic!("expected error");
+        let err = match DictIndexDecoder::new(Bytes::new(), 0, None) {
+            Err(err) => err,
+            _ => {
+                panic!("expected error");
+            }
         };
         assert_eq!(err.to_string(), "Parquet error: dictionary index page is empty");
     }
@@ -141,8 +144,11 @@ mod tests {
     #[test]
     fn test_dict_index_decoder_invalid_bit_width() {
         let data = Bytes::from_static(&[33, 0, 0, 0]);
-        let Err(err) = DictIndexDecoder::new(data, 1, None) else {
-            panic!("expected error");
+        let err = match DictIndexDecoder::new(data, 1, None) {
+            Err(err) => err,
+            _ => {
+                panic!("expected error");
+            }
         };
         assert_eq!(
             err.to_string(),

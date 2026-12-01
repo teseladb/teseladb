@@ -478,6 +478,73 @@ mod tests {
 
     use crate::format::util::test_common::rand_gen::random_bytes;
 
+    #[test]
+    fn a_level_out_of_its_codecs_range_is_refused_and_a_valid_one_kept() {
+        assert_eq!(GzipLevel::try_new(9).unwrap().compression_level(), 9);
+        assert_eq!(BrotliLevel::try_new(11).unwrap().compression_level(), 11);
+        assert_eq!(ZstdLevel::try_new(-5).unwrap().compression_level(), -5);
+        let err = GzipLevel::try_new(10).unwrap_err().to_string();
+        assert!(err.contains("valid compression range 0..=9 exceeded"), "{err}");
+        assert!(BrotliLevel::try_new(12).is_err());
+        assert!(ZstdLevel::try_new(23).is_err());
+    }
+
+    /// A gzip page whose bytes are damaged, or that ends inside its member, is an error and leaves the output as
+    /// it was.
+    #[test]
+    fn a_damaged_or_cut_gzip_page_is_refused_without_output() {
+        let mut codec = GZipCodec::new(GzipLevel::default());
+        let data = b"the same words, the same words, the same words".to_vec();
+        let mut compressed = Vec::new();
+        codec.compress(&data, &mut compressed).unwrap();
+        let mut out = b"kept".to_vec();
+        let cut = &compressed[..compressed.len() - 4];
+        assert!(codec.decompress(cut, &mut out, Some(data.len())).is_err());
+        assert_eq!(out, b"kept");
+        let mut damaged = compressed.clone();
+        damaged[0] ^= 0xff;
+        assert!(codec.decompress(&damaged, &mut out, Some(data.len())).is_err());
+        assert_eq!(out, b"kept");
+    }
+
+    /// LZ4 pages are read only with the length their header gives; a Hadoop frame that names more bytes than it
+    /// has, more output than the page holds, or leaves bytes after it is refused, falling back to a raw block
+    /// only when the options ask for it.
+    #[test]
+    fn lz4_pages_need_their_length_and_whole_hadoop_frames() {
+        let data = b"abcabcabcabcabcabcabcabc".to_vec();
+        let mut raw = LZ4RawCodec::new();
+        assert!(raw.decompress(&[0], &mut Vec::new(), None).is_err());
+        let mut hadoop = LZ4HadoopCodec::new(false);
+        assert!(hadoop.decompress(&[0], &mut Vec::new(), None).is_err());
+
+        let mut framed = Vec::new();
+        hadoop.compress(&data, &mut framed).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(hadoop.decompress(&framed, &mut out, Some(data.len())).unwrap(), data.len());
+        assert_eq!(out, data);
+
+        let short = &framed[..framed.len() - 1];
+        assert!(hadoop.decompress(short, &mut Vec::new(), Some(data.len())).is_err());
+        let mut more = Vec::new();
+        assert!(hadoop.decompress(&framed, &mut more, Some(data.len() - 1)).is_err());
+        assert!(more.is_empty(), "nothing is kept of a refused page");
+        let mut trailing = framed.clone();
+        trailing.extend_from_slice(&[1, 2, 3]);
+        assert!(hadoop.decompress(&trailing, &mut Vec::new(), Some(data.len())).is_err());
+        let err = hadoop.decompress(&framed, &mut Vec::new(), Some(data.len() + 5)).unwrap_err();
+        assert!(err.to_string().contains("not the expected one"), "{err}");
+
+        // A raw block read by the Hadoop codec: refused, or read as raw when backward compatible.
+        let mut block = Vec::new();
+        raw.compress(&data, &mut block).unwrap();
+        assert!(hadoop.decompress(&block, &mut Vec::new(), Some(data.len())).is_err());
+        let mut compatible = LZ4HadoopCodec::new(true);
+        let mut out = Vec::new();
+        assert_eq!(compatible.decompress(&block, &mut out, Some(data.len())).unwrap(), data.len());
+        assert_eq!(out, data);
+    }
+
     fn test_roundtrip(c: CodecType, data: &[u8], uncompress_size: Option<usize>) {
         let codec_options =
             CodecOptionsBuilder::default().set_backward_compatible_lz4(false).build();

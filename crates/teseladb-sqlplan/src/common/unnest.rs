@@ -143,12 +143,6 @@ impl UnnestOptions {
         !matches!(self.null_handling, NullHandling::Drop)
     }
 
-    /// Returns true if empty input lists should produce a single
-    /// output row containing `NULL`.
-    pub fn expand_empty_as_null(&self) -> bool {
-        matches!(self.null_handling, NullHandling::PreserveAndExpandEmpty)
-    }
-
     /// Set the recursions for the unnest operation
     pub fn with_recursions(mut self, recursion: RecursionUnnestOption) -> Self {
         self.recursions.push(recursion);

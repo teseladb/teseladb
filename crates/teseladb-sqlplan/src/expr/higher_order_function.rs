@@ -1338,6 +1338,7 @@ fn all_unique(params: &[String]) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use std::hash::DefaultHasher;
@@ -1514,6 +1515,68 @@ mod tests {
         fn invoke_with_args(&self, _args: HigherOrderFunctionArgs) -> Result<ColumnarValue> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn an_aliased_function_answers_as_the_function_it_names_with_more_names() -> Result<()> {
+        let reduce = HigherOrderUDF::from(MockArrayReduce {
+            signature: HigherOrderSignature::new(
+                HigherOrderTypeSignature::Any(4),
+                Volatility::Immutable,
+            ),
+        });
+        let aliased = reduce.clone().with_aliases(["reduce", "fold"]);
+        assert_eq!(aliased.name(), "array_reduce");
+        assert_eq!(aliased.aliases(), ["reduce".to_string(), "fold".to_string()]);
+        assert_eq!(aliased.signature(), reduce.signature());
+        assert!(aliased.inner().as_ref().dyn_eq(aliased.inner().as_ref()));
+        assert_eq!(aliased.schema_name(&[col("a")])?, reduce.schema_name(&[col("a")])?);
+        assert!(!aliased.clear_null_values() && !aliased.short_circuits());
+        assert_eq!(aliased.conditional_arguments(&[col("a")]), None);
+        assert!(aliased.coerce_value_types(&[DataType::Int32]).is_err());
+        assert_eq!(aliased.coerce_values_for_lambdas(&[])?, None);
+        assert!(aliased.documentation().is_none());
+
+        let list = Rc::new(Field::new("l", DataType::new_list(DataType::Int32, true), true));
+        let initial = Rc::new(Field::new("i", DataType::Int64, true));
+        let fields = [
+            ValueOrLambda::Value(Rc::clone(&list)),
+            ValueOrLambda::Value(Rc::clone(&initial)),
+            ValueOrLambda::Lambda(None),
+            ValueOrLambda::Lambda(None),
+        ];
+        assert!(matches!(
+            aliased.lambda_parameters(0, &fields)?,
+            LambdaParametersProgress::Partial(_)
+        ));
+        let finish = Rc::new(Field::new("f", DataType::Int64, true));
+        let arg_fields = [
+            ValueOrLambda::Value(list),
+            ValueOrLambda::Value(initial),
+            ValueOrLambda::Lambda(Rc::clone(&finish)),
+            ValueOrLambda::Lambda(Rc::clone(&finish)),
+        ];
+        let args = HigherOrderReturnFieldArgs { arg_fields: &arg_fields, scalar_arguments: &[] };
+        assert_eq!(aliased.return_field_from_args(args)?, finish);
+
+        // Two functions of the same name and signature that differ otherwise do not order.
+        let (one, other) = (test_func("foo", "a"), test_func("foo", "b"));
+        let (one, other): (&dyn HigherOrderUDFImpl, &dyn HigherOrderUDFImpl) =
+            (one.inner().as_ref(), other.inner().as_ref());
+        assert_eq!(one.partial_cmp(other), None);
+        assert_eq!(one.partial_cmp(one), Some(Ordering::Equal));
+        let later = test_func("other", "a");
+        assert_eq!(one.partial_cmp(later.inner().as_ref()), Some(Ordering::Less));
+        assert!(one != other);
+        Ok(())
+    }
+
+    #[test]
+    fn a_lambda_variable_outside_any_lambda_is_not_resolved() {
+        let mut vars = Default::default();
+        let error = resolve_lambda_variables(lambda_var("x"), &DFSchema::empty(), &mut vars)
+            .expect_err("x is not a parameter of any lambda");
+        assert!(error.to_string().contains("missing field of lambda variable x"), "{error}");
     }
 
     #[test]

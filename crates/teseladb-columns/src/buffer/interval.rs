@@ -487,3 +487,80 @@ derive_arith!(IntervalDayTime, Sub, SubAssign, sub, sub_assign, wrapping_sub, ch
 derive_arith!(IntervalDayTime, Mul, MulAssign, mul, mul_assign, wrapping_mul, checked_mul);
 derive_arith!(IntervalDayTime, Div, DivAssign, div, div_assign, wrapping_div, checked_div);
 derive_arith!(IntervalDayTime, Rem, RemAssign, rem, rem_assign, wrapping_rem, checked_rem);
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::{IntervalDayTime, IntervalMonthDayNano};
+
+    #[test]
+    fn a_month_day_nano_interval_computes_field_by_field_and_says_when_a_field_overflows() {
+        let a = IntervalMonthDayNano::new(7, -9, 20);
+        let b = IntervalMonthDayNano::new(2, 4, -6);
+        let max = IntervalMonthDayNano::MAX;
+        let min = IntervalMonthDayNano::MIN;
+        assert_eq!(a.wrapping_abs(), IntervalMonthDayNano::new(7, 9, 20));
+        assert_eq!(a.checked_abs(), Some(IntervalMonthDayNano::new(7, 9, 20)));
+        assert_eq!(min.checked_abs(), None);
+        assert_eq!(min.wrapping_abs(), min);
+        assert_eq!(a.wrapping_neg(), IntervalMonthDayNano::new(-7, 9, -20));
+        assert_eq!(a.checked_neg(), Some(IntervalMonthDayNano::new(-7, 9, -20)));
+        assert_eq!(min.checked_neg(), None);
+        assert_eq!(a.wrapping_add(b), IntervalMonthDayNano::new(9, -5, 14));
+        assert_eq!(a.checked_add(b), Some(IntervalMonthDayNano::new(9, -5, 14)));
+        assert_eq!(max.checked_add(IntervalMonthDayNano::ONE), None);
+        assert_eq!(max.wrapping_add(IntervalMonthDayNano::ONE), min);
+        assert_eq!(a.wrapping_sub(b), IntervalMonthDayNano::new(5, -13, 26));
+        assert_eq!(a.checked_sub(b), Some(IntervalMonthDayNano::new(5, -13, 26)));
+        assert_eq!(min.checked_sub(IntervalMonthDayNano::ONE), None);
+        assert_eq!(a.wrapping_mul(b), IntervalMonthDayNano::new(14, -36, -120));
+        assert_eq!(a.checked_mul(b), Some(IntervalMonthDayNano::new(14, -36, -120)));
+        assert_eq!(max.checked_mul(b), None);
+        assert_eq!(a.wrapping_div(b), IntervalMonthDayNano::new(3, -2, -3));
+        assert_eq!(a.checked_div(b), Some(IntervalMonthDayNano::new(3, -2, -3)));
+        assert_eq!(a.checked_div(IntervalMonthDayNano::ZERO), None);
+        assert_eq!(a.wrapping_rem(b), IntervalMonthDayNano::new(1, -1, 2));
+        assert_eq!(a.checked_rem(b), Some(IntervalMonthDayNano::new(1, -1, 2)));
+        assert_eq!(a.checked_rem(IntervalMonthDayNano::ZERO), None);
+        assert_eq!(b.wrapping_pow(2), IntervalMonthDayNano::new(4, 16, 36));
+        assert_eq!(b.checked_pow(3), Some(IntervalMonthDayNano::new(8, 64, -216)));
+        assert_eq!(max.checked_pow(2), None);
+        assert_eq!(-a, IntervalMonthDayNano::new(-7, 9, -20));
+        assert_eq!(IntervalMonthDayNano::MINUS_ONE.wrapping_neg(), IntervalMonthDayNano::ONE);
+    }
+
+    #[test]
+    fn a_day_time_interval_computes_field_by_field_and_says_when_a_field_overflows() {
+        let a = IntervalDayTime::new(7, -9);
+        let b = IntervalDayTime::new(2, 4);
+        let max = IntervalDayTime::MAX;
+        let min = IntervalDayTime::MIN;
+        assert_eq!(a.wrapping_abs(), IntervalDayTime::new(7, 9));
+        assert_eq!(a.checked_abs(), Some(IntervalDayTime::new(7, 9)));
+        assert_eq!(min.checked_abs(), None);
+        assert_eq!(a.wrapping_neg(), IntervalDayTime::new(-7, 9));
+        assert_eq!(a.checked_neg(), Some(IntervalDayTime::new(-7, 9)));
+        assert_eq!(min.checked_neg(), None);
+        assert_eq!(a.wrapping_add(b), IntervalDayTime::new(9, -5));
+        assert_eq!(a.checked_add(b), Some(IntervalDayTime::new(9, -5)));
+        assert_eq!(max.checked_add(IntervalDayTime::ONE), None);
+        assert_eq!(max.wrapping_add(IntervalDayTime::ONE), min);
+        assert_eq!(a.wrapping_sub(b), IntervalDayTime::new(5, -13));
+        assert_eq!(a.checked_sub(b), Some(IntervalDayTime::new(5, -13)));
+        assert_eq!(min.checked_sub(IntervalDayTime::ONE), None);
+        assert_eq!(a.wrapping_mul(b), IntervalDayTime::new(14, -36));
+        assert_eq!(a.checked_mul(b), Some(IntervalDayTime::new(14, -36)));
+        assert_eq!(max.checked_mul(b), None);
+        assert_eq!(a.wrapping_div(b), IntervalDayTime::new(3, -2));
+        assert_eq!(a.checked_div(b), Some(IntervalDayTime::new(3, -2)));
+        assert_eq!(a.checked_div(IntervalDayTime::ZERO), None);
+        assert_eq!(a.wrapping_rem(b), IntervalDayTime::new(1, -1));
+        assert_eq!(a.checked_rem(b), Some(IntervalDayTime::new(1, -1)));
+        assert_eq!(a.checked_rem(IntervalDayTime::ZERO), None);
+        assert_eq!(b.wrapping_pow(2), IntervalDayTime::new(4, 16));
+        assert_eq!(b.checked_pow(3), Some(IntervalDayTime::new(8, 64)));
+        assert_eq!(max.checked_pow(2), None);
+        assert_eq!(-a, IntervalDayTime::new(-7, 9));
+        assert_eq!(IntervalDayTime::MINUS_ONE.wrapping_neg(), IntervalDayTime::ONE);
+    }
+}

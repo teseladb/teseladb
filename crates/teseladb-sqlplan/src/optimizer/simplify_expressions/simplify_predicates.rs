@@ -472,6 +472,7 @@ fn extract_column_from_expr(expr: &Expr) -> Option<Column> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::expr::{cast, col, lit};

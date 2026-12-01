@@ -920,6 +920,7 @@ pub fn is_projection_unnecessary(input: &LogicalPlan, proj_exprs: &[Expr]) -> Re
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::common::HashMap;
     use std::cmp::Ordering;

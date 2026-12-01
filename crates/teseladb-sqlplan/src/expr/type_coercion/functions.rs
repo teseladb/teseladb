@@ -954,21 +954,6 @@ fn maybe_data_types_without_coercion(
     Some(new_type)
 }
 
-/// Return true if a value of type `type_from` can be coerced
-/// (losslessly converted) into a value of `type_to`
-///
-/// See the module level documentation for more detail on coercion.
-#[deprecated(since = "53.0.0", note = "Unused internal function")]
-pub fn can_coerce_from(type_into: &DataType, type_from: &DataType) -> bool {
-    if type_into == type_from {
-        return true;
-    }
-    if let Some(coerced) = coerced_from(type_into, type_from) {
-        return coerced == *type_into;
-    }
-    false
-}
-
 /// Find the coerced type for the given `type_into` and `type_from`.
 /// Returns `None` if coercion is not possible.
 ///
@@ -1086,6 +1071,7 @@ fn coerced_from<'a>(type_into: &'a DataType, type_from: &'a DataType) -> Option<
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::expr::{
         HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature,

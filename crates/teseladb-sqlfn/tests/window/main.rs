@@ -319,7 +319,7 @@ fn ntile_refuses_a_bucket_count_that_is_not_positive() {
     for literal in
         [ScalarValue::Int64(None), ScalarValue::Int64(Some(0)), ScalarValue::Int64(Some(-2))]
     {
-        assert!(evaluator(&ntile, None, &[literal.clone()]).is_err(), "{literal:?}");
+        assert!(evaluator(&ntile, None, std::slice::from_ref(&literal)).is_err(), "{literal:?}");
     }
     assert!(evaluator(&ntile, None, &[]).is_err());
 }
@@ -388,7 +388,10 @@ fn values_of_a_frame_ignoring_nulls_skip_the_null_rows() -> Result<()> {
     assert_eq!(skipping.evaluate(&values(), &(3..4))?, ScalarValue::Int64(Some(30)));
     // A last frame without a valid row keeps the frame from its first valid row on.
     let mut waiting = evaluator_with(&first, DataType::Int64, &[], false, true)?;
-    assert_eq!(ints(&waiting.evaluate_ranges(&values(), &[1..2])?), vec![None]);
+    assert_eq!(
+        ints(&waiting.evaluate_ranges(&values(), std::slice::from_ref(&(1..2)))?),
+        vec![None]
+    );
     let mut frame = state(1..2, Rc::new(Int64Array::from(vec![None::<i64>])));
     waiting.memoize(&mut frame)?;
     assert_eq!(frame.window_frame_range, 2..2);

@@ -70,7 +70,7 @@ pub fn extend_nulls(mutable: &mut _MutableArrayData, len: usize) -> Result<(), A
                 .data
                 .buffer1
                 .try_extend_from_slice(new_value.to_byte_slice())
-                .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+                .map_err(ArrowError::from)?;
         }};
     }
 
@@ -249,6 +249,7 @@ pub fn build_extend(array: &ArrayData) -> Extend<'_> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::buffer::Buffer;

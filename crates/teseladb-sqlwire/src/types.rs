@@ -765,7 +765,8 @@ fn numeric_from_binary(bytes: &[u8]) -> Result<Value, SqlError> {
         let b = bytes.get(at..at + 2).ok_or_else(|| bad("numeric"))?;
         Ok(i16::from_be_bytes([b[0], b[1]]))
     };
-    let ndigits = usize::try_from(word(0)?).map_err(|_| bad("numeric"))?;
+    let ndigits_word = word(0)?;
+    let ndigits = usize::try_from(ndigits_word).map_err(|_| bad("numeric"))?;
     let weight = i32::from(word(2)?);
     let sign =
         u16::from_be_bytes(fixed::<2>(bytes.get(4..6).ok_or_else(|| bad("numeric"))?, "numeric")?);
@@ -778,7 +779,8 @@ fn numeric_from_binary(bytes: &[u8]) -> Result<Value, SqlError> {
     }
     // value = sum(d_i * 10000^(weight - i)); unscaled = value * 10^scale.
     let mut unscaled: i128 = 0;
-    let exponent_of_last = weight - i32::try_from(ndigits).map_err(|_| bad("numeric"))? + 1;
+    // The count of digits is a 16-bit word, so it always fits the exponent's 32 bits.
+    let exponent_of_last = weight - i32::from(ndigits_word) + 1;
     for i in 0..ndigits {
         let d = word(8 + 2 * i)?;
         if !(0..10_000).contains(&d) {

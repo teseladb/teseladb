@@ -267,24 +267,28 @@ pub(super) fn tables(visible: &Visible, vars: &Vars) -> Vec<CatalogTable> {
             ));
             // The index's own column, as the protocol lists one for each column of an index: the ODBC driver's
             // primary keys join the table's columns to it by `indkey[n - 1]`.
-            if let Ok(field) = relation.schema.field_with_name(ID_COLUMN) {
-                let pg = pg_types::of(field.data_type());
-                let collation = if pg.category == "S" { DEFAULT_COLLATION_OID } else { 0 };
-                attributes.push(vec![
-                    numbered.index_oid().into(),
-                    ID_COLUMN.into(),
-                    i64::from(pg.oid).into(),
-                    1_i64.into(),
-                    false.into(),
-                    false.into(),
-                    false.into(),
-                    Cell::Int(-1),
-                    collation.into(),
-                    "".into(),
-                    "".into(),
-                    i64::from(pg.len).into(),
-                ]);
-            }
+            // A keyed relation has `_id` ([`numbered`]).
+            let pg = pg_types::of(
+                relation
+                    .schema
+                    .field_with_name(ID_COLUMN)
+                    .map_or(&crate::schema::DEFAULT_ID_TYPE, |field| field.data_type()),
+            );
+            let collation = if pg.category == "S" { DEFAULT_COLLATION_OID } else { 0 };
+            attributes.push(vec![
+                numbered.index_oid().into(),
+                ID_COLUMN.into(),
+                i64::from(pg.oid).into(),
+                1_i64.into(),
+                false.into(),
+                false.into(),
+                false.into(),
+                Cell::Int(-1),
+                collation.into(),
+                "".into(),
+                "".into(),
+                i64::from(pg.len).into(),
+            ]);
             indexes.push(vec![
                 numbered.index_oid().into(),
                 numbered.oid.into(),

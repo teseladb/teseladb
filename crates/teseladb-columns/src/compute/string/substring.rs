@@ -404,11 +404,7 @@ where
             let end = end.as_usize();
             &data[start..end]
         })
-        .try_for_each(|slice| {
-            new_values
-                .try_extend_from_slice(slice)
-                .map_err(|e| ArrowError::MemoryError(e.to_string()))
-        })?;
+        .try_for_each(|slice| new_values.try_extend_from_slice(slice).map_err(ArrowError::from))?;
 
     let offsets = OffsetBuffer::new(new_offsets.into());
     let values = new_values.into();
@@ -450,9 +446,7 @@ fn fixed_size_binary_substring(
             (offset + new_start, offset + new_start + new_len)
         })
         .try_for_each(|(start, end)| {
-            new_values
-                .try_extend_from_slice(&data[start..end])
-                .map_err(|e| ArrowError::MemoryError(e.to_string()))
+            new_values.try_extend_from_slice(&data[start..end]).map_err(ArrowError::from)
         })?;
 
     let mut nulls = array

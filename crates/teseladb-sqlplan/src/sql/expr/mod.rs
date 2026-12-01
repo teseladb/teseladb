@@ -308,20 +308,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         Ok(PlannerResult::Original(binary_expr))
     }
 
-    /// Generate a relational expression from a SQL expression that may carry an alias.
-    pub fn sql_to_expr_with_alias(
-        &self,
-        sql: SQLExprWithAlias,
-        schema: &DFSchema,
-        planner_context: &mut PlannerContext,
-    ) -> Result<Expr> {
-        let mut expr = self.sql_expr_to_logical_expr_with_alias(sql, schema, planner_context)?;
-        expr = self.rewrite_partial_qualifier(expr, schema);
-        self.validate_schema_satisfies_exprs(schema, &[expr.clone()])?;
-        let (expr, _) = expr.infer_placeholder_types(schema)?;
-        Ok(expr)
-    }
-
     /// Generate a relational expression from a SQL expression
     pub fn sql_to_expr(
         &self,
@@ -1483,6 +1469,7 @@ fn plan_all_op(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::rc::Rc;
 
