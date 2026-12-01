@@ -618,4 +618,119 @@ mod tests {
         assert_eq!(dense_acc.evaluate().unwrap(), ScalarValue::Int64(Some(3)));
         assert_eq!(sparse_acc.evaluate().unwrap(), ScalarValue::Int64(Some(3)));
     }
+
+    use teseladb_columns::array::{
+        Float64Array, Int8Array, Int16Array, ListArray, UInt8Array, UInt16Array,
+    };
+    use teseladb_columns::datatypes::{Field, Float64Type};
+    use teseladb_sqlplan::common::Result;
+
+    /// The partial state of `accumulator` as the arrays the exchange carries.
+    fn state_arrays(accumulator: &mut dyn Accumulator) -> Result<Vec<ArrayRef>> {
+        accumulator.state()?.iter().map(ScalarValue::to_array).collect()
+    }
+
+    /// A list column of one null row, as a state that carries nothing.
+    fn null_state(item: DataType) -> ArrayRef {
+        Rc::new(ListArray::new_null(Rc::new(Field::new_list_field(item, true)), 1))
+    }
+
+    /// Feeds `input` to an accumulator made by `make`, checks the count, then merges its state (and a null state
+    /// and no state at all) into another one, which must count the same.
+    fn counts_and_merges(
+        make: impl Fn() -> Box<dyn Accumulator>,
+        input: ArrayRef,
+        expected: i64,
+    ) -> Result<()> {
+        let item = input.data_type().clone();
+        let mut accumulator = make();
+        accumulator.update_batch(&[])?;
+        assert_eq!(accumulator.evaluate()?, ScalarValue::Int64(Some(0)));
+        accumulator.update_batch(&[input])?;
+        assert_eq!(accumulator.evaluate()?, ScalarValue::Int64(Some(expected)));
+        assert!(accumulator.size() >= size_of_val(&expected));
+
+        let mut merged = make();
+        merged.merge_batch(&[])?;
+        merged.merge_batch(&[null_state(item)])?;
+        assert_eq!(merged.evaluate()?, ScalarValue::Int64(Some(0)));
+        merged.merge_batch(&state_arrays(accumulator.as_mut())?)?;
+        assert_eq!(merged.evaluate()?, ScalarValue::Int64(Some(expected)));
+        // A state that comes back merges to the same set.
+        let mut again = make();
+        again.merge_batch(&state_arrays(merged.as_mut())?)?;
+        assert_eq!(again.evaluate()?, ScalarValue::Int64(Some(expected)));
+        Ok(())
+    }
+
+    #[test]
+    fn the_small_integer_accumulators_count_each_value_once_and_merge_their_sets() -> Result<()> {
+        counts_and_merges(
+            || Box::new(BoolArray256DistinctCountAccumulator::default()),
+            Rc::new(UInt8Array::from(vec![Some(0), Some(255), None, Some(7), Some(255)])),
+            3,
+        )?;
+        counts_and_merges(
+            || Box::new(BoolArray256DistinctCountAccumulatorI8::default()),
+            Rc::new(Int8Array::from(vec![Some(-128), Some(127), None, Some(-1), Some(0), Some(-1)])),
+            4,
+        )?;
+        counts_and_merges(
+            || Box::new(Bitmap65536DistinctCountAccumulator::default()),
+            Rc::new(UInt16Array::from(vec![Some(0), Some(65_535), Some(64), None, Some(64)])),
+            3,
+        )?;
+        counts_and_merges(
+            || Box::new(Bitmap65536DistinctCountAccumulatorI16::default()),
+            Rc::new(Int16Array::from(vec![Some(-32_768), Some(32_767), Some(-1), None, Some(-1)])),
+            3,
+        )
+    }
+
+    #[test]
+    fn the_float_and_primitive_accumulators_merge_their_sets() -> Result<()> {
+        counts_and_merges(
+            || Box::new(FloatDistinctCountAccumulator::<Float64Type>::default()),
+            Rc::new(Float64Array::from(vec![Some(1.5), None, Some(1.5), Some(-0.0), Some(2.0)])),
+            3,
+        )?;
+        counts_and_merges(
+            || Box::new(PrimitiveDistinctCountAccumulator::<Int64Type>::new(&DataType::Int64)),
+            Rc::new(Int64Array::from(vec![Some(9), None, Some(9), Some(-9)])),
+            2,
+        )
+    }
+
+    #[test]
+    fn the_boolean_accumulator_counts_at_most_two_values() -> Result<()> {
+        let make = || -> Box<dyn Accumulator> { Box::new(BooleanDistinctCountAccumulator::default()) };
+        counts_and_merges(make, Rc::new(BooleanArray::from(vec![Some(true), None, Some(true)])), 1)?;
+        counts_and_merges(make, Rc::new(BooleanArray::from(vec![Some(false), Some(false)])), 1)?;
+        counts_and_merges(make, Rc::new(BooleanArray::from(vec![Some(false), Some(true)])), 2)?;
+
+        // Once both values are seen, further batches and states change nothing.
+        let mut both = make();
+        both.update_batch(&[Rc::new(BooleanArray::from(vec![true, false]))])?;
+        both.update_batch(&[Rc::new(BooleanArray::from(vec![true]))])?;
+        let state = state_arrays(both.as_mut())?;
+        both.merge_batch(&state)?;
+        assert_eq!(both.evaluate()?, ScalarValue::Int64(Some(2)));
+
+        // A state of several rows stops looking once both values have been seen.
+        let mut only_false = make();
+        only_false.update_batch(&[Rc::new(BooleanArray::from(vec![false]))])?;
+        let mut only_true = make();
+        only_true.update_batch(&[Rc::new(BooleanArray::from(vec![true]))])?;
+        let rows = [
+            state_arrays(only_false.as_mut())?.remove(0),
+            state_arrays(only_true.as_mut())?.remove(0),
+            null_state(DataType::Boolean),
+        ];
+        let refs: Vec<&dyn Array> = rows.iter().map(|row| row.as_ref()).collect();
+        let lists = teseladb_columns::compute::concat(&refs).expect("lists of one type");
+        let mut merged = make();
+        merged.merge_batch(&[lists])?;
+        assert_eq!(merged.evaluate()?, ScalarValue::Int64(Some(2)));
+        Ok(())
+    }
 }

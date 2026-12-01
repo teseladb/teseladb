@@ -14,7 +14,8 @@ use teseladb_sqlfn::scalar::datetime::to_timestamp::{
 };
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result, ScalarValue};
-use teseladb_sqlplan::expr::{Accumulator, ScalarUDFImpl};
+// The functions of arrays that take a lambda are higher order functions; the rest are scalar ones.
+use teseladb_sqlplan::expr::{Accumulator, HigherOrderUDFImpl, ScalarUDFImpl};
 
 /// Asserts that the default of `$kind` is what its constructor makes, and that it has a name.
 macro_rules! same_as_new {
