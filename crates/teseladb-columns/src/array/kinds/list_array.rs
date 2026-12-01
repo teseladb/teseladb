@@ -281,9 +281,6 @@ impl<OffsetSize: OffsetSizeTrait> GenericListArray<OffsetSize> {
         values: ArrayRef,
         nulls: Option<NullBuffer>,
     ) -> Self {
-        if false {
-            return Self::new(field, offsets, values, nulls);
-        }
         Self {
             data_type: Self::DATA_TYPE_CONSTRUCTOR(field),
             nulls,

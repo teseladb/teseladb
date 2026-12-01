@@ -884,6 +884,128 @@ impl ExprFunctionExt for Expr {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::common::error::_not_impl_err as not_impl_err;
+    use teseladb_columns::datatypes::Schema;
+
+    fn no_accumulator() -> AccumulatorFactoryFunction {
+        Rc::new(|_| not_impl_err!("no accumulator"))
+    }
+
+    fn no_evaluator() -> PartitionEvaluatorFactory {
+        Rc::new(|| not_impl_err!("no evaluator"))
+    }
+
+    #[test]
+    fn a_simple_aggregate_hands_out_its_parts_and_its_accumulator_factory() {
+        let state = vec![Rc::new(Field::new("0", DataType::Int64, true))];
+        let udaf = SimpleAggregateUDF::new_with_signature(
+            "total",
+            Signature::exact(vec![DataType::Int64], Volatility::Immutable),
+            DataType::Int64,
+            no_accumulator(),
+            state.clone(),
+        );
+        assert!(format!("{udaf:?}").starts_with("SimpleAggregateUDF { name: \"total\""));
+        assert_eq!(udaf.return_type(&[]).ok(), Some(DataType::Int64));
+        let field = Rc::new(Field::new("total", DataType::Int64, true));
+        let fields = [Rc::clone(&field)];
+        let args = StateFieldsArgs {
+            name: "total",
+            input_fields: &fields,
+            return_field: Rc::clone(&field),
+            ordering_fields: &[],
+            is_distinct: false,
+        };
+        assert_eq!(udaf.state_fields(args).ok(), Some(state));
+        let schema = Schema::empty();
+        let args = AccumulatorArgs {
+            return_field: field,
+            schema: &schema,
+            ignore_nulls: false,
+            order_bys: &[],
+            is_reversed: false,
+            name: "total",
+            is_distinct: false,
+            exprs: &[],
+            expr_fields: &[],
+        };
+        assert!(udaf.accumulator(args).is_err());
+    }
+
+    #[test]
+    fn a_simple_window_function_names_its_field_and_asks_its_factory_for_an_evaluator() {
+        let udwf = create_udwf(
+            "rank_of",
+            DataType::Int32,
+            Rc::new(DataType::UInt64),
+            Volatility::Immutable,
+            no_evaluator(),
+        );
+        let inner = SimpleWindowUDF::new(
+            "rank_of",
+            DataType::Int32,
+            DataType::UInt64,
+            Volatility::Immutable,
+            no_evaluator(),
+        );
+        assert!(format!("{inner:?}").starts_with("WindowUDF { name: \"rank_of\""));
+        assert_eq!((inner.name(), inner.signature()), (udwf.name(), udwf.signature()));
+        let field = inner.field(WindowUDFFieldArgs::new(&[], "r")).expect("a field");
+        assert_eq!((field.name().as_str(), field.data_type()), ("r", &DataType::UInt64));
+        assert!(
+            inner.partition_evaluator(PartitionEvaluatorArgs::new(&[], &[], false, false)).is_err()
+        );
+        assert!(matches!(inner.limit_effect(&[]), LimitEffect::Unknown));
+
+        // The builder takes a frame, a partition and nulls for a window function only.
+        let window = udwf.call(vec![col("a")]);
+        let built = window
+            .clone()
+            .partition_by(vec![col("b")])
+            .window_frame(WindowFrame::new(None))
+            .null_treatment(NullTreatment::IgnoreNulls)
+            .distinct()
+            .partition_by(vec![col("c")])
+            .build()
+            .expect("a window function");
+        let Expr::WindowFunction(function) = built else { panic!("not a window function") };
+        assert_eq!(function.params.partition_by, vec![col("c")]);
+        assert_eq!(function.params.null_treatment, Some(NullTreatment::IgnoreNulls));
+        assert!(function.params.distinct);
+        assert!(window.clone().window_frame(WindowFrame::new(None)).build().is_ok());
+        assert!(window.null_treatment(None::<NullTreatment>).build().is_ok());
+    }
+
+    #[test]
+    fn the_function_builder_refuses_what_is_not_an_aggregate_or_a_window_function() {
+        for builder in [
+            col("a").order_by(vec![]),
+            col("a").distinct(),
+            col("a").null_treatment(NullTreatment::RespectNulls),
+            col("a").partition_by(vec![]),
+            col("a").window_frame(WindowFrame::new(None)),
+        ] {
+            assert!(builder.build().unwrap_err().to_string().contains("ExprFunctionExt"));
+        }
+    }
+
+    #[test]
+    fn interval_literals_and_qualified_wildcards_read_their_text() {
+        assert!(matches!(
+            interval_year_month_lit("1 year 2 months"),
+            Expr::Literal(ScalarValue::IntervalYearMonth(Some(14)), None)
+        ));
+        assert!(matches!(
+            interval_datetime_lit("2 days"),
+            Expr::Literal(ScalarValue::IntervalDayTime(Some(_)), None)
+        ));
+        assert!(matches!(
+            interval_month_day_nano_lit("not an interval"),
+            Expr::Literal(ScalarValue::IntervalMonthDayNano(None), None)
+        ));
+        let wildcard = qualified_wildcard_with_options("t", WildcardOptions::default());
+        assert_eq!(wildcard.to_string(), "t.*");
+    }
 
     #[test]
     fn filter_is_null_and_is_not_null() {

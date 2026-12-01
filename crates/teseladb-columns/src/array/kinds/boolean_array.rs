@@ -95,9 +95,6 @@ impl BooleanArray {
     /// # Safety
     /// - `values.len() == nulls.len()` if `nulls` is `Some`
     pub unsafe fn new_unchecked(values: BooleanBuffer, nulls: Option<NullBuffer>) -> Self {
-        if false {
-            return Self::new(values, nulls);
-        }
         Self { values, nulls }
     }
 

@@ -236,10 +236,6 @@ impl<OffsetSize: OffsetSizeTrait> GenericListViewArray<OffsetSize> {
         values: ArrayRef,
         nulls: Option<NullBuffer>,
     ) -> Self {
-        if false {
-            return Self::new(field, offsets, sizes, values, nulls);
-        }
-
         Self {
             data_type: Self::DATA_TYPE_CONSTRUCTOR(field),
             nulls,
@@ -674,10 +670,91 @@ mod tests {
 
     use crate::array::builder::{FixedSizeListBuilder, Int32Builder};
     use crate::array::cast::AsArray;
+    use crate::array::kinds::ListLikeArray;
     use crate::array::types::Int32Type;
     use crate::array::{Int8Array, Int8DictionaryArray, Int32Array, Int64Array, StringArray};
 
     use super::*;
+
+    fn two_views_with_a_null() -> ListViewArray {
+        let field = Rc::new(Field::new_list_field(DataType::Int32, true));
+        let values = Int32Array::from(vec![1, 2, 3]);
+        ListViewArray::new(
+            field,
+            ScalarBuffer::from(vec![0i32, 1]),
+            ScalarBuffer::from(vec![2i32, 0]),
+            Rc::new(values),
+            Some(NullBuffer::from(vec![true, false])),
+        )
+    }
+
+    #[test]
+    fn a_list_view_answers_as_an_array_and_as_an_accessor() {
+        let array = two_views_with_a_null();
+        let accessor = &array;
+        assert_eq!(ArrayAccessor::value(&accessor, 0).len(), 2);
+        // SAFETY: the index is within the array.
+        assert_eq!(unsafe { ArrayAccessor::value_unchecked(&accessor, 1) }.len(), 0);
+        assert_eq!(Array::slice(&array, 1, 1).len(), 1);
+        assert_eq!((Array::is_empty(&array), Array::offset(&array)), (false, 0));
+        assert_eq!(array.logical_null_count(), 1);
+        assert!(array.get_buffer_memory_size() > 0);
+        assert!(array.get_array_memory_size() > array.get_buffer_memory_size());
+        assert_eq!(<ListViewArray as ListLikeArray>::element_range(&array, 0), 0..2);
+        assert_eq!(<ListViewArray as ListLikeArray>::values(&array).len(), 3);
+        assert!(format!("{array:?}").starts_with("ListViewArray\n["));
+        let mut shrunk = array.clone();
+        shrunk.shrink_to_fit();
+        assert_eq!(shrunk, array);
+        assert_eq!(ListViewArray::from(array.to_data()), array);
+        let (field, offsets, sizes, values, nulls) = array.clone().into_parts();
+        assert_eq!(field.data_type(), &DataType::Int32);
+        assert_eq!((offsets.len(), sizes.len(), values.len()), (2, 2, 3));
+        assert_eq!(nulls.map(|n| n.null_count()), Some(1));
+        assert_eq!(ListViewArray::from(array.clone().into_data()), array);
+    }
+
+    #[test]
+    fn a_list_view_refuses_sizes_that_do_not_match_or_overflow() {
+        let field = Rc::new(Field::new_list_field(DataType::Int32, true));
+        let values: ArrayRef = Rc::new(Int32Array::from(vec![1]));
+        let unequal = ListViewArray::try_new(
+            field.clone(),
+            ScalarBuffer::from(vec![0i32]),
+            ScalarBuffer::from(vec![1i32, 0]),
+            values.clone(),
+            None,
+        );
+        assert!(unequal.unwrap_err().to_string().contains("must be equal"));
+        let overflow = LargeListViewArray::try_new(
+            field,
+            ScalarBuffer::from(vec![-1i64]),
+            ScalarBuffer::from(vec![-1i64]),
+            values,
+            None,
+        );
+        assert!(overflow.unwrap_err().to_string().contains("Overflow in offset + size"));
+    }
+
+    #[test]
+    #[should_panic(expected = "should contain a single child array")]
+    fn array_data_with_two_children_is_not_a_list_view() {
+        let data = two_views_with_a_null().into_data();
+        let child = data.child_data()[0].clone();
+        let builder = data.into_builder().child_data(vec![child.clone(), child]);
+        // SAFETY: the data is never read as a list view; the conversion refuses it first.
+        let _ = ListViewArray::from(unsafe { builder.build_unchecked() });
+    }
+
+    #[test]
+    #[should_panic(expected = "does not correspond to the List's datatype")]
+    fn array_data_whose_child_has_another_type_is_not_a_list_view() {
+        let data = two_views_with_a_null().into_data();
+        let child = StringArray::from(vec!["a", "b", "c"]).into_data();
+        let builder = data.into_builder().child_data(vec![child]);
+        // SAFETY: the data is never read as a list view; the conversion refuses it first.
+        let _ = ListViewArray::from(unsafe { builder.build_unchecked() });
+    }
 
     #[test]
     fn test_empty_list_view_array() {

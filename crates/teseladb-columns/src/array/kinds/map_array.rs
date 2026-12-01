@@ -182,9 +182,6 @@ impl MapArray {
         nulls: Option<NullBuffer>,
         ordered: bool,
     ) -> Self {
-        if false {
-            return Self::new(field, offsets, entries, nulls, ordered);
-        }
         Self { data_type: DataType::Map(field, ordered), nulls, entries, value_offsets: offsets }
     }
 

@@ -8,12 +8,14 @@ use teseladb_columns::array::{ArrayRef, AsArray, BooleanArray, Int32Array, Recor
 use teseladb_columns::compute::SortOptions;
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Int32Type, Schema};
 use teseladb_sqlplan::common::Result;
+use teseladb_sqlplan::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use teseladb_sqlplan::doc::{DocSection, Documentation};
 use teseladb_sqlplan::expr_common::columnar_value::ColumnarValue;
 use teseladb_sqlplan::function_args::aggregate::order::AggregateOrderSensitivity;
 use teseladb_sqlplan::function_args::window::field::WindowUDFFieldArgs;
 use teseladb_sqlplan::physical_common::physical_expr::{PhysicalExpr, fmt_sql};
 use teseladb_sqlplan::physical_common::sort_expr::{LexOrdering, PhysicalSortExpr};
+use teseladb_sqlplan::physical_common::tree_node::ExprContext;
 use teseladb_sqlplan::physical_common::utils::scatter;
 
 /// A column by its place: the least a physical expression can be.
@@ -53,6 +55,73 @@ impl PhysicalExpr for Place {
     fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "c{}", self.0)
     }
+}
+
+/// One child passed through: the least an expression with something under it can be.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Wrap(Rc<dyn PhysicalExpr>);
+
+impl fmt::Display for Wrap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "wrap({})", self.0)
+    }
+}
+
+impl PhysicalExpr for Wrap {
+    fn data_type(&self, schema: &Schema) -> Result<DataType> {
+        self.0.data_type(schema)
+    }
+
+    fn nullable(&self, schema: &Schema) -> Result<bool> {
+        self.0.nullable(schema)
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        self.0.evaluate(batch)
+    }
+
+    fn children(&self) -> Vec<&Rc<dyn PhysicalExpr>> {
+        vec![&self.0]
+    }
+
+    fn with_new_children(
+        self: Rc<Self>,
+        children: Vec<Rc<dyn PhysicalExpr>>,
+    ) -> Result<Rc<dyn PhysicalExpr>> {
+        Ok(Rc::new(Wrap(Rc::clone(&children[0]))))
+    }
+
+    fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "wrap")
+    }
+}
+
+#[test]
+fn a_context_of_expressions_carries_data_and_rebuilds_its_expression_from_its_children()
+-> Result<()> {
+    let expr: Rc<dyn PhysicalExpr> = Rc::new(Wrap(Rc::new(Place(0))));
+    let context = ExprContext::<u8>::new_default(Rc::clone(&expr));
+    assert_eq!((context.children.len(), context.data), (1, 0));
+    assert!(context.to_string().starts_with("expr: "), "{context}");
+    // The leaf becomes the second column, and the parent is rebuilt over it.
+    let rewritten = context
+        .transform_up(|node| {
+            if node.children.is_empty() {
+                Ok(Transformed::yes(ExprContext::new(Rc::new(Place(1)), node.data + 1, vec![])))
+            } else {
+                Ok(Transformed::no(node))
+            }
+        })?
+        .data;
+    assert_eq!(rewritten.expr.to_string(), "wrap(#1)");
+    assert_eq!(rewritten.children[0].data, 1);
+    let mut nodes = 0;
+    rewritten.apply(|_| {
+        nodes += 1;
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(nodes, 2);
+    Ok(())
 }
 
 fn batch() -> RecordBatch {
