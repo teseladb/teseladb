@@ -1938,6 +1938,41 @@ mod tests {
         statistics::Statistics,
     };
 
+    /// A list view of list views reads back as it was written: the inner lists' repetition levels stay under
+    /// the outer list's.
+    #[test]
+    fn a_list_view_of_list_views_round_trips() {
+        use teseladb_columns::buffer::ScalarBuffer;
+        let item = Rc::new(Field::new_list_field(DataType::Int32, false));
+        let inner = ListViewArray::new(
+            item.clone(),
+            ScalarBuffer::from(vec![0, 2, 3]),
+            ScalarBuffer::from(vec![2, 1, 0]),
+            Rc::new(Int32Array::from(vec![1, 2, 3])),
+            None,
+        );
+        let inner_field = Rc::new(Field::new_list_field(DataType::ListView(item), false));
+        let outer = ListViewArray::new(
+            inner_field.clone(),
+            ScalarBuffer::from(vec![0, 2]),
+            ScalarBuffer::from(vec![2, 1]),
+            Rc::new(inner),
+            None,
+        );
+        let schema =
+            Rc::new(Schema::new(vec![Field::new("v", DataType::ListView(inner_field), false)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Rc::new(outer) as ArrayRef]).unwrap();
+        let mut out = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut out, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let read: Vec<RecordBatch> = ParquetRecordBatchReader::try_new(Bytes::from(out), 16)
+            .unwrap()
+            .map(|b| b.unwrap())
+            .collect();
+        assert_eq!(read, [batch]);
+    }
+
     /// The writer, driven as a [`RecordBatchWriter`], flushes a row group on demand, takes metadata after its
     /// rows and bytes written through it between row groups, and the file reads back whole with the metadata;
     /// the bytes it has handed to its sink are there once it syncs.
