@@ -173,8 +173,100 @@ pub fn web_identity_query(role: &str, token: &str) -> String {
     )
 }
 
+/// The most idle connections a shard keeps to one endpoint of the store.
+pub const MOST_IDLE_LINKS: usize = 4;
+/// How long a shard keeps an idle connection: below the idle limit of the usual object stores, which close a
+/// connection quiet for about 20 s.
+pub const IDLE_LINK: Duration = Duration::from_secs(15);
+
+/// The endpoint of a connection: its host, port and whether it runs under TLS.
+type Endpoint = (String, u16, bool);
+
+thread_local! {
+    /// The connections of this shard to the store's endpoints that answered their last request whole and may carry
+    /// another (HTTP/1.1 keep-alive), with when they went idle. A connection is a shard's: it is used again only on
+    /// the shard that opened it.
+    static IDLE_LINKS: std::cell::RefCell<Vec<(Endpoint, teseladb_io::engine::link::Link, Instant)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// An idle connection of this shard to `endpoint`, the newest; those idle past [`IDLE_LINK`] are dropped first.
+fn take_idle(endpoint: &Endpoint) -> Option<teseladb_io::engine::link::Link> {
+    IDLE_LINKS.with(|idle| {
+        let mut idle = idle.borrow_mut();
+        let now = Instant::now();
+        idle.retain(|(_, _, at)| now.duration_since(*at) < IDLE_LINK);
+        let at = idle.iter().rposition(|(e, _, _)| e == endpoint)?;
+        Some(idle.swap_remove(at).1)
+    })
+}
+
+/// Keeps `link` to `endpoint` for the next request, unless this shard already keeps [`MOST_IDLE_LINKS`] to it.
+fn keep_idle(endpoint: Endpoint, link: teseladb_io::engine::link::Link) {
+    IDLE_LINKS.with(|idle| {
+        let mut idle = idle.borrow_mut();
+        if idle.iter().filter(|(e, _, _)| *e == endpoint).count() < MOST_IDLE_LINKS {
+            idle.push((endpoint, link, Instant::now()));
+        }
+    });
+}
+
+/// Whether the request `bytes` may be sent again when a kept connection failed under it: a `GET` or a `HEAD`,
+/// which change nothing in the store. Any other request goes on a new connection.
+fn idempotent(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"GET ") || bytes.starts_with(b"HEAD ")
+}
+
+/// Whether the response says the server closes the connection after it (`Connection: close`).
+fn closes(r: &Response) -> bool {
+    r.header("connection")
+        .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")))
+}
+
+/// Sends `bytes` on `link` and reads the whole answer, of at most `max_body` bytes (`head`: an answer to a `HEAD`);
+/// with whether the connection may carry another request: the answer ended by its framing, nothing came past it,
+/// and the server did not say it closes.
+async fn ask(
+    link: &mut teseladb_io::engine::link::Link,
+    bytes: &[u8],
+    (head, max_body): (bool, usize),
+) -> Result<(Response, bool), String> {
+    use crate::outbound::text;
+    link.send(bytes).await.map_err(|e| text(&e))?;
+    let limits = Limits { max_body, ..Limits::default() };
+    let mut reader =
+        if head { ResponseReader::for_head(limits) } else { ResponseReader::new(limits) };
+    loop {
+        let data = link.recv().await.map_err(|e| text(&e))?;
+        if data.empty() {
+            // Ended by the close of the connection: nothing more goes on it.
+            return Ok((reader.finish().map_err(crate::error_debug)?, false));
+        }
+        if let Some(r) = reader.feed(data.as_slice()).map_err(crate::error_debug)? {
+            let keep = reader.leftover() == 0 && !closes(&r);
+            return Ok((r, keep));
+        }
+    }
+}
+
+/// Keeps `link` for the next request when it may carry one, else closes it.
+async fn settle(endpoint: Endpoint, link: teseladb_io::engine::link::Link, keep: bool) {
+    if keep {
+        keep_idle(endpoint, link);
+    } else {
+        link.close().await;
+    }
+}
+
 /// Sends `bytes` to `url` on an engine connection, under TLS with `tls` for `https`, and reads
 /// the whole answer, of at most `max_body` bytes (`head`: an answer to a `HEAD`, without body).
+///
+/// Connections are kept alive (security review R54, after the stores' pool): a `GET` or a `HEAD` goes on an idle
+/// connection of this shard to the same endpoint when there is one, and a connection whose answer ended whole is
+/// kept for the next request, up to [`MOST_IDLE_LINKS`] per endpoint and for [`IDLE_LINK`]. A connection that
+/// failed, ended its answer by closing, or whose server said `Connection: close` is not kept. A kept connection that
+/// fails under a `GET` or a `HEAD` (the server closed it meanwhile) is left, and the request goes once more on a new
+/// one; any other request always dials a new connection, so it is never sent twice.
 fn exchange(
     url: &Url,
     bytes: Vec<u8>,
@@ -187,32 +279,30 @@ fn exchange(
         Scheme::Https => Some(tls.ok_or_else(|| Transport::Tls("no TLS client".into()))?),
         Scheme::Http => None,
     };
+    let endpoint: Endpoint = (host.clone(), port, tls.is_some());
     let done = crate::outbound::call(move || {
         crate::outbound::future(async move {
             use crate::outbound::text;
             use teseladb_io::engine::connect::TlsClient;
             use teseladb_io::engine::link::Link;
 
+            if idempotent(&bytes)
+                && let Some(mut link) = take_idle(&endpoint)
+            {
+                // A failure on a kept connection drops it; the request goes once more, on a new one.
+                if let Ok((answer, keep)) = ask(&mut link, &bytes, (head, max_body)).await {
+                    settle(endpoint, link, keep).await;
+                    return Ok(answer);
+                }
+            }
             let tls = tls.map(|config| TlsClient {
                 config,
                 server_name: Some(host.clone()),
                 resume: None,
             });
             let mut link = Link::dial(&host, port, tls, timeout).await.map_err(|e| text(&e))?;
-            link.send(&bytes).await.map_err(|e| text(&e))?;
-            let limits = Limits { max_body, ..Limits::default() };
-            let mut reader =
-                if head { ResponseReader::for_head(limits) } else { ResponseReader::new(limits) };
-            let answer = loop {
-                let data = link.recv().await.map_err(|e| text(&e))?;
-                if data.empty() {
-                    break reader.finish().map_err(crate::error_debug)?;
-                }
-                if let Some(r) = reader.feed(data.as_slice()).map_err(crate::error_debug)? {
-                    break r;
-                }
-            };
-            link.close().await;
+            let (answer, keep) = ask(&mut link, &bytes, (head, max_body)).await?;
+            settle(endpoint, link, keep).await;
             Ok(answer)
         })
     });
@@ -783,6 +873,100 @@ mod tests {
         assert!(seen[1].contains("Credential=AKIDEXAMPLE/"), "{}", seen[1]);
         assert!(!seen.iter().any(|s| s.contains("wJalrXUtnFEMI")), "the secret never travels");
         assert!(seen[2].to_ascii_lowercase().contains("range: bytes=0-2"), "{}", seen[2]);
+    }
+
+    /// A server that answers every request with `answer`, closing each connection after `per_connection` requests
+    /// (silently, unless `answer` says `Connection: close`); the connections it accepted so far.
+    fn keep_alive_server(
+        answer: Vec<u8>,
+        per_connection: usize,
+    ) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&accepted);
+        std::thread::spawn(move || {
+            for stream in l.incoming() {
+                let Ok(mut s) = stream else { return };
+                counted.fetch_add(1, Ordering::SeqCst);
+                let answer = answer.clone();
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut chunk = vec![0; 1 << 16];
+                    let mut served = 0;
+                    while served < per_connection {
+                        let Ok(n) = s.read(&mut chunk) else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        // One request at a time, without a body: its head ends it.
+                        while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            buf.drain(..end + 4);
+                            if s.write_all(&answer).is_err() {
+                                return;
+                            }
+                            served += 1;
+                        }
+                    }
+                });
+            }
+        });
+        (port, accepted)
+    }
+
+    fn accepted(count: &std::sync::atomic::AtomicUsize) -> usize {
+        count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Security review R54: the ranged reads of a pooled store go on one connection kept alive, not one each.
+    #[test]
+    fn ranged_reads_reuse_one_kept_connection() {
+        let _engine = crate::outbound::test_engine::scoped();
+        let read = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\n\r\nabc".to_vec();
+        let (port, count) = keep_alive_server(read, usize::MAX);
+        let mut store = bucket(port);
+        for _ in 0..5 {
+            let get = Op::Get { key: "a".into(), range: Some((0, 3)) };
+            assert_eq!(store.run(get).unwrap(), Reply::Bytes(b"abc".to_vec()));
+        }
+        assert_eq!(accepted(&count), 1, "five reads on one connection");
+    }
+
+    /// A server that says `Connection: close` after each answer gets a new connection for each request, and no
+    /// request fails for it.
+    #[test]
+    fn a_server_that_closes_after_each_answer_gets_a_connection_per_request() {
+        let _engine = crate::outbound::test_engine::scoped();
+        let read =
+            b"HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc"
+                .to_vec();
+        let (port, count) = keep_alive_server(read, 1);
+        let mut store = bucket(port);
+        for _ in 0..3 {
+            let get = Op::Get { key: "a".into(), range: Some((0, 3)) };
+            assert_eq!(store.run(get).unwrap(), Reply::Bytes(b"abc".to_vec()));
+        }
+        assert_eq!(accepted(&count), 3);
+    }
+
+    /// A kept connection the server closed meanwhile (stale) fails under the next `GET`, which goes once more on a
+    /// new connection and reads; a `PUT` never goes on a kept connection, so it is never sent twice.
+    #[test]
+    fn a_get_on_a_stale_kept_connection_goes_again_on_a_new_one() {
+        let _engine = crate::outbound::test_engine::scoped();
+        let read = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\n\r\nabc".to_vec();
+        // Each connection answers once and closes without a word: the client keeps it, stale.
+        let (port, count) = keep_alive_server(read, 1);
+        let mut store = bucket(port);
+        let get = || Op::Get { key: "a".into(), range: Some((0, 3)) };
+        assert_eq!(store.run(get()).unwrap(), Reply::Bytes(b"abc".to_vec()));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(store.run(get()).unwrap(), Reply::Bytes(b"abc".to_vec()));
+        assert_eq!(accepted(&count), 2, "the stale connection was left for a new one");
+        assert!(idempotent(b"GET /bkt/a HTTP/1.1\r\n") && idempotent(b"HEAD /bkt/a HTTP/1.1\r\n"));
+        assert!(!idempotent(b"PUT /bkt/a HTTP/1.1\r\n") && !idempotent(b"POST /x HTTP/1.1\r\n"));
     }
 
     #[test]
