@@ -796,11 +796,12 @@ fn selectors_below_run_limit(
 }
 
 /// Appends a selector while maintaining the normalized selector invariants.
+///
+/// Its only caller, [`selectors_below_run_limit`], never passes a selector of
+/// zero rows: a skip goes in only when a slice starts after the last end, a
+/// slice of a filter is never empty, and the trailing skip only when rows
+/// remain.
 fn append_normalized_selector(selectors: &mut Vec<RowSelector>, selector: RowSelector) {
-    if selector.row_count == 0 {
-        return;
-    }
-
     match selectors.last_mut() {
         Some(last) if last.skip == selector.skip => {
             last.row_count = last.row_count.checked_add(selector.row_count).unwrap()
@@ -843,11 +844,8 @@ impl FromIterator<RowSelector> for RowSelection {
             selectors.push(x);
         }
 
+        // `filtered` has dropped the selectors of zero rows.
         for s in filtered {
-            if s.row_count == 0 {
-                continue;
-            }
-
             // Combine consecutive selectors
             let last = selectors.last_mut().unwrap();
             if last.skip == s.skip {
@@ -1332,6 +1330,36 @@ mod tests {
         ]);
         assert_eq!(mask, equal);
         assert_eq!(equal, mask);
+    }
+
+    #[test]
+    fn debug_shows_selectors_or_the_mask_length() {
+        let selectors = RowSelection::from(vec![RowSelector::skip(2), RowSelector::select(3)]);
+        assert_eq!(
+            format!("{selectors:?}"),
+            "RowSelection { selectors: [RowSelector { row_count: 2, skip: true }, \
+             RowSelector { row_count: 3, skip: false }] }"
+        );
+        let mask =
+            RowSelection::from_boolean_buffer(BooleanBuffer::from(vec![true, false, true, true]));
+        assert_eq!(format!("{mask:?}"), "RowSelection { mask_len: 4, .. }");
+    }
+
+    #[test]
+    fn auto_strategy_does_not_count_selectors_of_zero_rows_as_runs() {
+        // 10 rows with threshold 5 need 3 runs for a mask.
+        let with_empty = RowSelection::from_selectors(vec![
+            RowSelector::skip(0),
+            RowSelector::select(5),
+            RowSelector::skip(5),
+        ]);
+        assert_eq!(with_empty.auto_selection_strategy(5), RowSelectionStrategy::Selectors);
+        let three_runs = RowSelection::from(vec![
+            RowSelector::select(4),
+            RowSelector::skip(1),
+            RowSelector::select(5),
+        ]);
+        assert_eq!(three_runs.auto_selection_strategy(5), RowSelectionStrategy::Mask);
     }
 
     #[test]

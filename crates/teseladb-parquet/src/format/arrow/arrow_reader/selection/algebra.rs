@@ -592,6 +592,27 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "selection exceeds the number of selected rows")]
+    fn mask_and_then_a_longer_last_selector_panics() {
+        let mask = RowSelection::from_boolean_buffer(BooleanBuffer::from(vec![true, false, true]));
+        mask.and_then(&RowSelection::from(vec![RowSelector::select(3)]));
+    }
+
+    #[test]
+    #[should_panic(expected = "selection exceeds the number of selected rows")]
+    fn mask_and_then_selectors_past_the_selected_rows_panics() {
+        let mask = RowSelection::from_boolean_buffer(BooleanBuffer::from(vec![true, false, true]));
+        mask.and_then(&RowSelection::from(vec![RowSelector::select(2), RowSelector::skip(1)]));
+    }
+
+    #[test]
+    #[should_panic(expected = "selection contains less than the number of selected rows")]
+    fn mask_and_then_fewer_selectors_than_selected_rows_panics() {
+        let mask = RowSelection::from_boolean_buffer(BooleanBuffer::from(vec![true, false, true]));
+        mask.and_then(&RowSelection::from(vec![RowSelector::select(1)]));
+    }
+
+    #[test]
     fn test_intersect_row_selection_and_combine() {
         // a size equal b size
         let a = vec![RowSelector::select(5), RowSelector::skip(4), RowSelector::select(1)];
