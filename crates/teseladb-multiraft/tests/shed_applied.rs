@@ -22,6 +22,9 @@ const NEVER: u64 = 1 << 40;
 struct Counted {
     applied: u64,
     keeps: bool,
+    /// Entries past the last one applied that it reports as applied: a state machine reopened
+    /// over storage that already holds them.
+    ahead: u64,
 }
 
 impl StateMachine for Counted {
@@ -47,7 +50,7 @@ impl StateMachine for Counted {
     }
 
     fn applied_index(&self) -> u64 {
-        self.applied
+        self.applied + self.ahead
     }
 
     fn sheds_applied(&self) -> bool {
@@ -69,12 +72,22 @@ impl Core {
 
     /// [`Core::open`], with a group whose state machine keeps its entries if `keeps`.
     fn open_with(shed_applied: bool, learners: Vec<NodeId>, keeps: bool) -> Core {
+        Core::open_sm(shed_applied, learners, Counted { applied: 0, keeps, ahead: 0 })
+    }
+
+    /// [`Core::open`] of a group alone whose state machine reports `ahead` entries more than
+    /// it applied.
+    fn open_ahead(ahead: u64) -> Core {
+        Core::open_sm(true, Vec::new(), Counted { applied: 0, keeps: false, ahead })
+    }
+
+    fn open_sm(shed_applied: bool, learners: Vec<NodeId>, sm: Counted) -> Core {
         let mut disk = MemDisk::new();
         let (store, _) = CoreStore::recover(&StorageConfig::default(), 0, &mut disk).unwrap();
         let cfg = CoreConfig { snapshot_entries: NEVER, shed_applied, ..CoreConfig::new(ME, 0) };
         let mut core = MultiRaftCore::new(cfg, store, 7);
         let desc = GroupDesc { group: A, voters: vec![ME], learners };
-        core.create_group(desc, Counted { applied: 0, keeps }).unwrap();
+        core.create_group(desc, sm).unwrap();
         let mut c = Core { core, disk, now: Nanos::ZERO };
         c.tick();
         c
@@ -142,6 +155,37 @@ fn a_group_that_keeps_its_entries_holds_them_though_it_is_alone() {
     let log = c.core.store().group(A).unwrap();
     assert_eq!((log.last_index(), log.shed_index()), (last, 0));
     assert!(c.held() >= 20 * WRITE as u64, "{} bytes of entries in memory", c.held());
+}
+
+/// Proposes two entries to a group whose state machine reports `ahead` more than it applied,
+/// the second written to the log before the first is applied, then runs the core for a while;
+/// the index of the first.
+fn two_in_flight(c: &mut Core) -> u64 {
+    let before = c.write();
+    assert!(c.core.propose(A, &[7; WRITE], c.now).is_ok(), "the leader takes the first");
+    let op = c.core.poll_io(c.now).expect("the first entry goes to disk");
+    assert!(c.core.propose(A, &[8; WRITE], c.now).is_ok(), "the leader takes the second");
+    let done = c.disk.execute(op);
+    c.core.on_io_done(done, c.now);
+    for _ in 0..50 {
+        c.tick();
+    }
+    before + 1
+}
+
+/// Committed entries the log no longer has, never handed out for application, stop the group
+/// with the reason instead of leaving it committing without applying. Here the log shed the
+/// data of the second of two entries in flight while the first was applied, because the state
+/// machine reported entries past it as applied.
+#[test]
+fn a_group_whose_log_lost_entries_it_never_applied_stops() {
+    let mut c = Core::open_ahead(2);
+    let first = two_in_flight(&mut c);
+    assert_eq!(c.applied(), first, "the second entry was never applied");
+    let stops = c.core.take_stops();
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert_eq!(stops[0].0, A);
+    assert!(stops[0].1.contains("gone from the log"), "{}", stops[0].1);
 }
 
 #[test]

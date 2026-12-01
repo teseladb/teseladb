@@ -10,7 +10,7 @@ use crate::config::RaftConfig;
 use crate::log::{LogGap, LogStore, RaftLog};
 use crate::message::{Entry, EntryKind, HardState, Message, MessageType, Snapshot};
 use crate::progress::{Progress, ProgressState};
-use crate::ready::{ReadState, Ready, SoftState, Status};
+use crate::ready::{ApplyGap, ReadState, Ready, SoftState, Status};
 
 /// Role of a node in the group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1473,13 +1473,20 @@ impl RawNode {
         let truncate_from = self.log.truncate_from.take();
         let entries_to_persist = self.log.take_unpersisted();
         let mut committed = Vec::new();
+        let mut apply_gap = None;
         let upto = self.apply_upto();
         if self.log.handed_apply < upto {
-            committed = self
-                .log
-                .entries(store, self.log.handed_apply + 1, upto + 1, 16 << 20)
-                .unwrap_or_default();
-            // What `apply_upto` covers is in the store or in the unstable part.
+            let from = self.log.handed_apply + 1;
+            // What `apply_upto` covers is in the store or in the unstable part: a store that
+            // no longer has it (a snapshot saved past the entries not handed out yet) would
+            // leave the group committing without applying, so the caller is told instead.
+            committed = match self.log.entries(store, from, upto + 1, 16 << 20) {
+                Ok(entries) => entries,
+                Err(gap) => {
+                    apply_gap = Some(ApplyGap { from, upto, gap });
+                    Vec::new()
+                }
+            };
             self.log.handed_apply = committed.last().map_or(self.log.handed_apply, |e| e.index);
             for e in &committed {
                 if e.kind == EntryKind::ConfChange {
@@ -1502,6 +1509,7 @@ impl RawNode {
             messages,
             messages_after_persist,
             committed,
+            apply_gap,
             read_states: core::mem::take(&mut self.read_states),
             soft_state,
         }
