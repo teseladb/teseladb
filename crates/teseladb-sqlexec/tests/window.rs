@@ -286,6 +286,31 @@ fn no_window_function_of_the_node_holds_its_partition_past_the_memory_of_the_ope
 }
 
 #[test]
+fn partitions_of_one_row_spilled_give_their_empty_frames_and_their_ranks_as_held() {
+    // An operator with no memory spills every partition, even of one row: a percent rank of zero, a frame that
+    // starts past the only row (the aggregate's empty value, NULL for a pick), and the last value of the row itself.
+    let catalogue = Catalogue::operators();
+    let none = env().with_operator_memory_limit(1);
+    let w = "OVER (PARTITION BY _id ORDER BY qty";
+    let sql = format!(
+        "SELECT _id, percent_rank() {w}), cume_dist() {w}), \
+         sum(qty) {w} ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING), \
+         count(qty) {w} ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING), \
+         first_value(qty) {w} ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING), \
+         last_value(qty) {w} ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) \
+         FROM events WHERE _id <= 40"
+    );
+    let (expected, _) = catalogue.run_in(&sql, None, &env()).expect("a run");
+    let (out, stats) = catalogue.run_in(&sql, Some(97), &none).expect("spilled");
+    assert!(stats.io_requests > 0, "the partitions are spilled");
+    assert_eq!(sorted(text_rows(&out)), sorted(text_rows(&expected)));
+    let qty: BTreeMap<i64, i64> = tables::events().iter().map(|e| (e.id, e.qty)).collect();
+    let one_row: Vec<String> =
+        (1..=40).map(|id| format!("{id}|0.0000|1.0000|NULL|0|NULL|{}", qty[&id])).collect();
+    assert_eq!(sorted(text_rows(&out)), sorted(one_row));
+}
+
+#[test]
 fn nth_value_counted_far_from_the_end_ends_with_146_at_the_statement_limit_instead_of_growing() {
     // `nth_value(x, -n)` keeps the last `n` values of a spilled partition: with `n` past its rows, every value, some
     // 1.8 MB of long strings here. What a picker keeps counts in the statement's account, which ends it with 146.

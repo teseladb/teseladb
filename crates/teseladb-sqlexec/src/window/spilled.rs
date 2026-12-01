@@ -346,8 +346,8 @@ impl Plan {
         if to <= self.retracted {
             return Ok(());
         }
-        let rows = usize::try_from(to - self.retracted)
-            .map_err(|_| SqlError::Internal("a window frame start out of range".into()))?;
+        let rows =
+            usize::try_from(to - self.retracted).ok().invariant("a window frame start in range")?;
         let (args, mask) = self.held.take(rows);
         let args = filtered(&args, mask.as_ref())?;
         self.accumulator()?.retract_batch(&args)?;
@@ -370,13 +370,10 @@ impl Plan {
 
     /// The value of the `row`-th row, the next not answered; `None` while it depends on rows not read back yet.
     fn value_of(&mut self, row: u64, arrived: u64, rows: u64) -> Result<Option<ScalarValue>> {
-        let group =
-            match &self.peers {
-                Some(_) => Some(*self.starts.front().ok_or_else(|| {
-                    SqlError::Internal("a window row without its peer group".into())
-                })?),
-                None => None,
-            };
+        let group = match &self.peers {
+            Some(_) => Some(*self.starts.front().invariant("a window row without its peer group")?),
+            None => None,
+        };
         if let Some(group) = group {
             while self.known.front().is_some_and(|&known| known < group) {
                 self.known.pop_front();
@@ -416,12 +413,16 @@ impl Plan {
                 Some(start) if start >= rows => Some(self.null.clone()),
                 Some(start) => match pick {
                     Pick::FromEnd(_) | Pick::ValidAt(_) | Pick::ValidFromEnd(_) | Pick::Never => {
-                        let picker = self.picker.as_mut().ok_or_else(|| {
-                            SqlError::Internal("a window function without its picker".into())
-                        })?;
+                        let picker = self
+                            .picker
+                            .as_mut()
+                            .invariant("a window function without its picker")?;
                         picker.value(start, arrived, rows)?
                     }
-                    Pick::Last => Some(self.last_row.clone().unwrap_or_else(|| self.null.clone())),
+                    // Every partition has a row, which the first pass kept.
+                    Pick::Last => Some(
+                        self.last_row.clone().invariant("the last row of a window partition")?,
+                    ),
                     Pick::At(after) => {
                         let at = start.saturating_add(*after);
                         if at >= rows {
@@ -429,9 +430,10 @@ impl Plan {
                         } else if at >= arrived {
                             None
                         } else {
-                            let picked = self.picked.as_ref().ok_or_else(|| {
-                                SqlError::Internal("a window function without its values".into())
-                            })?;
+                            let picked = self
+                                .picked
+                                .as_ref()
+                                .invariant("a window function without its values")?;
                             Some(picked.value(at)?)
                         }
                     }
@@ -465,7 +467,8 @@ impl Plan {
                     return Ok(None);
                 }
                 let count = usize::try_from(arrived - from)
-                    .map_err(|_| SqlError::Internal("too many window rows in a stretch".into()))?;
+                    .ok()
+                    .invariant("the window rows of a stretch in range")?;
                 let values: ArrayRef = if let Kind::Ntile(buckets) = self.kind {
                     Rc::new(UInt64Array::from_iter_values(
                         (from..arrived).map(|row| ntile_of(row, rows, buckets)),
