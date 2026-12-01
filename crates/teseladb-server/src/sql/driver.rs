@@ -649,11 +649,8 @@ mod tests {
 
     #[test]
     fn a_statement_s_environment_takes_the_node_s_limits() {
-        let params = SqlParams {
-            statement_memory_bytes: 8_192,
-            batch_rows: 256,
-            ..SqlParams::default()
-        };
+        let params =
+            SqlParams { statement_memory_bytes: 8_192, batch_rows: 256, ..SqlParams::default() };
         let env = statement_env(1_000, 3, &params);
         assert_eq!(env.operator_memory_limit, 8_192);
         assert_eq!(env.batch_rows, 256);
@@ -669,7 +666,11 @@ mod tests {
         let env = statement_env(0, 0, &params);
         assert_eq!(env.operator_memory_limit, usize::MAX);
         let fragment = fragment_env(
-            teseladb_sqlexec::operator::FunctionEnv::new(DateTime::from_timestamp_nanos(0), 0, None),
+            teseladb_sqlexec::operator::FunctionEnv::new(
+                DateTime::from_timestamp_nanos(0),
+                0,
+                None,
+            ),
             0,
             &params,
             MemoryAccount::new(1),

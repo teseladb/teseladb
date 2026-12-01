@@ -712,7 +712,11 @@ mod tests {
     fn an_empty_statement_or_a_discard_of_plans_change_what_they_say() {
         assert_eq!(variables_change(""), VariablesChange::None);
         assert_eq!(variables_change("DISCARD PLANS"), VariablesChange::Some);
-        assert_eq!(variables_change("SET ALL = 1"), VariablesChange::Some, "only RESET and DISCARD");
+        assert_eq!(
+            variables_change("SET ALL = 1"),
+            VariablesChange::Some,
+            "only RESET and DISCARD"
+        );
     }
 
     #[test]

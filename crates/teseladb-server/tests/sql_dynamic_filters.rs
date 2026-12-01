@@ -470,8 +470,7 @@ fn a_filter_with_a_value_of_a_kind_no_literal_has_is_refused() {
 fn a_typed_value_without_its_type_or_its_row_is_refused() {
     use teseladb_bson::{Document, Value};
     let no_row = Document::new().with("t", "Date32");
-    DynamicFilter::decode("n", &bytes_of(Document::new().with("lo", no_row)))
-        .expect_err("no row");
+    DynamicFilter::decode("n", &bytes_of(Document::new().with("lo", no_row))).expect_err("no row");
     let no_type = Document::new().with("row", Value::Binary { subtype: 0, bytes: vec![1] });
     DynamicFilter::decode("n", &bytes_of(Document::new().with("lo", no_type)))
         .expect_err("no type");
