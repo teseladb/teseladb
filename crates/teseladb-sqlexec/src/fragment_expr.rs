@@ -247,7 +247,15 @@ pub fn scalar_of(literal: &Literal) -> Result<ScalarValue> {
             let parser = converter.parser();
             let columns: Vec<ArrayRef> = converter.convert_rows([parser.parse(row)])?;
             let column = columns.first().ok_or_else(|| bad("a literal without its value"))?;
-            ScalarValue::try_from_array(column, 0)?
+            let value = ScalarValue::try_from_array(column, 0)?;
+            // The rows decode a dictionary as its values: the literal is given back its dictionary, the type the
+            // coordinator's planner gave it and the one the functions' signatures were checked with.
+            match data_type {
+                DataType::Dictionary(key, _) if value.data_type() != data_type => {
+                    ScalarValue::Dictionary(key, Box::new(value))
+                }
+                _ => value,
+            }
         }
     })
 }
