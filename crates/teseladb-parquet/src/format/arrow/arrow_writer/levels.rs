@@ -70,8 +70,8 @@ fn expand_typed_ree<R: RunEndIndexType>(run_array: &RunArray<R>) -> Result<Array
     let values = run_array.values();
     let len = run_array.len();
     let indices: Int32Array = (0..len).map(|i| run_ends.get_physical_index(i) as i32).collect();
-    take(values.as_ref(), &indices, None)
-        .map_err(|e| arrow_err!("Failed to expand REE array: {}", e))
+    // Each index is a physical index of the run array, so it is within its values.
+    Ok(take(values.as_ref(), &indices, None)?)
 }
 
 /// Performs a depth-first scan of the children of `array`, constructing [`ArrayLevels`]
@@ -1407,6 +1407,52 @@ mod tests {
             validation_error: None,
         };
         assert_eq!(&levels[0], &expected_levels);
+    }
+
+    /// A list view with a value, a null, an empty entry and another value is written with the levels of the
+    /// list it shows: the null at definition 0, the empty entry at 1 and the values at 2.
+    #[test]
+    fn a_list_view_with_nulls_and_empty_entries_has_the_levels_of_its_list() {
+        let item = Rc::new(Field::new_list_field(DataType::Int32, false));
+        let values = Int32Array::from(vec![1, 2, 3]);
+        let list = ListViewArray::new(
+            item.clone(),
+            ScalarBuffer::from(vec![0, 2, 2, 2]),
+            ScalarBuffer::from(vec![2, 0, 0, 1]),
+            Rc::new(values.clone()),
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        );
+        let field = Field::new("list", DataType::ListView(item), true);
+        let array: ArrayRef = Rc::new(list);
+        let levels = calculate_array_levels(&array, &field).unwrap();
+        let expected = ArrayLevels {
+            def_levels: LevelData::Materialized(vec![2, 2, 0, 1, 2]),
+            rep_levels: LevelData::Materialized(vec![0, 1, 0, 0, 0]),
+            non_null_indices: vec![0, 1, 2],
+            max_def_level: 2,
+            max_rep_level: 1,
+            array: Rc::new(values),
+            logical_nulls: None,
+            validation_error: None,
+        };
+        assert_eq!(levels, [expected]);
+    }
+
+    /// A list of no rows writes no level and no value.
+    #[test]
+    fn an_empty_list_writes_nothing() {
+        let item = Rc::new(Field::new_list_field(DataType::Int32, false));
+        let list = ListArray::new(
+            item.clone(),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0])),
+            Rc::new(Int32Array::from(Vec::<i32>::new())),
+            None,
+        );
+        let field = Field::new("list", DataType::List(item), false);
+        let array: ArrayRef = Rc::new(list);
+        let levels = calculate_array_levels(&array, &field).unwrap();
+        assert_eq!(levels.len(), 1);
+        assert!(levels[0].non_null_indices().is_empty());
     }
 
     #[test]
