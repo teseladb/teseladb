@@ -44,10 +44,106 @@ impl From<teseladb_mql::MqlError> for Error {
     }
 }
 
+/// The long names of the Unicode general categories (UAX #44, PropertyValueAliases) with their short ones. The
+/// engine knows only the short names; the original's functions take both, as `\p{Letter}` or `\p{L}`.
+const CATEGORY_NAMES: [(&str, &str); 39] = [
+    ("other", "C"),
+    ("control", "Cc"),
+    ("format", "Cf"),
+    ("unassigned", "Cn"),
+    ("privateuse", "Co"),
+    ("surrogate", "Cs"),
+    ("letter", "L"),
+    ("casedletter", "LC"),
+    ("lowercaseletter", "Ll"),
+    ("modifierletter", "Lm"),
+    ("otherletter", "Lo"),
+    ("titlecaseletter", "Lt"),
+    ("uppercaseletter", "Lu"),
+    ("mark", "M"),
+    ("combiningmark", "M"),
+    ("spacingmark", "Mc"),
+    ("enclosingmark", "Me"),
+    ("nonspacingmark", "Mn"),
+    ("number", "N"),
+    ("decimalnumber", "Nd"),
+    ("letternumber", "Nl"),
+    ("othernumber", "No"),
+    ("punctuation", "P"),
+    ("connectorpunctuation", "Pc"),
+    ("dashpunctuation", "Pd"),
+    ("closepunctuation", "Pe"),
+    ("finalpunctuation", "Pf"),
+    ("initialpunctuation", "Pi"),
+    ("otherpunctuation", "Po"),
+    ("openpunctuation", "Ps"),
+    ("symbol", "S"),
+    ("currencysymbol", "Sc"),
+    ("modifiersymbol", "Sk"),
+    ("mathsymbol", "Sm"),
+    ("othersymbol", "So"),
+    ("separator", "Z"),
+    ("lineseparator", "Zl"),
+    ("paragraphseparator", "Zp"),
+    ("spaceseparator", "Zs"),
+];
+
+/// The short name of the general category whose long name is `name`, matched loosely (case, spaces, `-` and `_`
+/// ignored, UAX #44 LM3).
+fn short_category_name(name: &str) -> Option<&'static str> {
+    let loose: String = name
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '_'))
+        .flat_map(char::to_lowercase)
+        .collect();
+    CATEGORY_NAMES.iter().find(|(long, _)| *long == loose).map(|(_, short)| *short)
+}
+
+/// `pattern` with each `\p{…}` or `\P{…}` that names a general category by its long name written with its short
+/// name, which is the one the engine reads. An escaped backslash is passed over, so `\\p{Letter}` stays as it is.
+fn short_category_names(pattern: &str) -> Cow<'_, str> {
+    if !pattern.contains("\\p{") && !pattern.contains("\\P{") {
+        return Cow::Borrowed(pattern);
+    }
+    let mut out = String::with_capacity(pattern.len());
+    let mut rest = pattern;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let escape = &rest[at..];
+        let braced = escape.get(1..3).filter(|s| *s == "p{" || *s == "P{");
+        let replaced = braced.and_then(|letter| {
+            let body = &escape[3..];
+            let close = body.find('}')?;
+            let (negated, name) = match body[..close].strip_prefix('^') {
+                Some(name) => ("^", name),
+                None => ("", &body[..close]),
+            };
+            let short = short_category_name(name)?;
+            Some((format!("\\{}{{{negated}{short}}}", &letter[..1]), 3 + close + 1))
+        });
+        match replaced {
+            Some((text, length)) => {
+                out.push_str(&text);
+                rest = &escape[length..];
+            }
+            None => {
+                // The backslash and the character it escapes, whole.
+                let length = escape[1..].chars().next().map_or(1, |c| 1 + c.len_utf8());
+                out.push_str(&escape[..length]);
+                rest = &escape[length..];
+            }
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
 /// A compiled regular expression. Copies share the compiled program.
 #[derive(Debug, Clone)]
 pub struct Regex {
     engine: Rc<Engine>,
+    /// The pattern as it was written, before its general categories took their short names.
+    pattern: Rc<str>,
     /// The byte ranges of the last search, reused from search to search.
     slots: Rc<RefCell<Vec<Option<(usize, usize)>>>>,
 }
@@ -157,13 +253,17 @@ impl Regex {
     /// `s` (`.` matches a line break), `x` (blanks and comments in the pattern are ignored) and `u` (UTF mode,
     /// always on).
     pub fn with_flags(pattern: &str, flags: &str) -> Result<Self, Error> {
-        let engine = Engine::new(pattern, flags)?;
-        Ok(Self { engine: Rc::new(engine), slots: Rc::new(RefCell::new(Vec::new())) })
+        let engine = Engine::new(&short_category_names(pattern), flags)?;
+        Ok(Self {
+            engine: Rc::new(engine),
+            pattern: Rc::from(pattern),
+            slots: Rc::new(RefCell::new(Vec::new())),
+        })
     }
 
-    /// The pattern.
+    /// The pattern, as it was written.
     pub fn as_str(&self) -> &str {
-        self.engine.pattern()
+        &self.pattern
     }
 
     /// The number of groups, the whole match among them.
