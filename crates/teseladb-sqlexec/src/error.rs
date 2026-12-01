@@ -3,6 +3,7 @@
 use std::fmt;
 
 use teseladb_columns::account::MemoryError;
+use teseladb_columns::error::ArrowError;
 use teseladb_sqlplan::common::SqlError;
 
 /// `ExceededMemoryLimit`: an operator over its limit that cannot spill, or a statement over the node's limit.
@@ -128,12 +129,26 @@ pub fn retryable(message: impl fmt::Display) -> SqlError {
 /// The coded error inside `error`, if it has one.
 pub fn coded_of(error: &SqlError) -> Option<&CodedError> {
     match error {
-        SqlError::External(inner) => inner.downcast_ref::<CodedError>(),
+        SqlError::External(inner) => coded_in(inner.as_ref()),
+        // An operator that passes an error through the columns' errors wraps it as their external error, and it comes
+        // back as one: the code and the text are still the coded error's.
+        SqlError::ArrowError(inner, _) => match inner.as_ref() {
+            ArrowError::ExternalError(source) => coded_in(source.as_ref()),
+            _ => None,
+        },
         SqlError::Context(_, inner) => coded_of(inner),
         SqlError::Diagnostic(_, inner) => coded_of(inner),
         SqlError::Shared(inner) => coded_of(inner),
         _ => None,
     }
+}
+
+/// The coded error an error carries as its source: itself, or one inside an SQL error it carries.
+fn coded_in<'a>(source: &'a (dyn std::error::Error + 'static)) -> Option<&'a CodedError> {
+    if let Some(coded) = source.downcast_ref::<CodedError>() {
+        return Some(coded);
+    }
+    source.downcast_ref::<SqlError>().and_then(coded_of)
 }
 
 /// The code of `error`, if it has one.
@@ -191,6 +206,22 @@ mod tests {
         let other = SqlError::External(Box::new(std::io::Error::other("disk")));
         assert_eq!(code_of(&other), None);
         assert_eq!(code_of(&SqlError::Internal("x".into())), None);
+    }
+
+    #[test]
+    fn a_coded_error_passed_through_the_columns_errors_keeps_its_code_and_text() {
+        let coded = internal("Arrow error: Parser error: bad digit");
+        // An operator hands it to the columns' errors, which give it back as an SQL error.
+        let through: SqlError = ArrowError::from(coded).into();
+        let found = coded_of(&through).expect("still coded");
+        assert_eq!(found.code, INTERNAL_ERROR);
+        assert_eq!(found.message, "Arrow error: Parser error: bad digit");
+        // Wrapped once more as an external SQL error, it is found too.
+        let twice = SqlError::External(Box::new(through));
+        assert_eq!(code_of(&twice), Some(INTERNAL_ERROR));
+        // An Arrow error with no coded error inside has no code.
+        let plain: SqlError = ArrowError::ComputeError("overflow".into()).into();
+        assert_eq!(code_of(&plain), None);
     }
 
     #[test]
