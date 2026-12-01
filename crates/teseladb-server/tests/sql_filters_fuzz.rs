@@ -19,11 +19,13 @@ use teseladb_sqlexec::join::MOST_IN_VALUES;
 use teseladb_sqltest::fuzz::{self, Budget, assert_bounded};
 use teseladb_sqltest::rand::StdRng;
 
-teseladb_sqltest::peak_allocator!();
-
+// The server installs the engine's global allocator, so this crate cannot count allocations with
+// `peak_allocator!`: the bound is on what the decoded filter holds.
 const CASES: u64 = if cfg!(miri) { 50 } else { 10_000 };
+/// A literal of the node's BSON takes 2 bytes at least (its type and an empty name) and a `Literal` of some 48 bytes
+/// once read, with its payload.
 const PER_BYTE: usize = 64;
-const SLACK: usize = 64 << 10;
+const SLACK: usize = 4 << 10;
 const COLUMNS: [&str; 4] = ["k", "s", "d", "missing"];
 
 fn budget() -> Budget {
@@ -91,14 +93,33 @@ fn filter(rng: &mut StdRng) -> DynamicFilter {
     }
 }
 
+/// The bytes a literal holds: itself and its payload.
+fn literal_bytes(literal: &Literal) -> usize {
+    std::mem::size_of::<Literal>()
+        + match literal {
+            Literal::Utf8(text) => text.len(),
+            Literal::Binary(bytes) => bytes.len(),
+            Literal::Typed { data_type, row } => data_type.len() + row.len(),
+            _ => 0,
+        }
+}
+
+/// The bytes a filter holds besides its column's name.
+fn held(filter: &DynamicFilter) -> usize {
+    let bounds =
+        [&filter.low, &filter.high].into_iter().flatten().map(literal_bytes).sum::<usize>();
+    let values = filter.values.iter().flatten().map(literal_bytes).sum::<usize>();
+    bounds + values
+}
+
 /// Decodes `bytes` for `column` within the bound; a filter that decodes reads back the same and applies or fails.
 fn decode(column: &str, bytes: &[u8]) {
-    let (decoded, peak) = peak_bytes(|| DynamicFilter::decode(column, bytes));
-    assert_bounded(peak, bytes.len(), PER_BYTE, SLACK, "a dynamic filter");
+    let decoded = DynamicFilter::decode(column, bytes);
     let _ = DynamicFilter::part_of(bytes);
     let Ok(filter) = decoded else {
         return;
     };
+    assert_bounded(held(&filter), bytes.len(), PER_BYTE, SLACK, "a dynamic filter");
     assert!(filter.values.as_ref().is_none_or(|v| v.len() <= MOST_IN_VALUES));
     let again = filter.encode().expect("a filter the node read writes again");
     let back = DynamicFilter::decode(column, &again).expect("a filter the node wrote");

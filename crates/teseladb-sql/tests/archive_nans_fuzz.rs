@@ -104,8 +104,11 @@ fn value(array: &ArrayRef) -> Option<f64> {
     (!a.is_null(0)).then(|| a.value(0))
 }
 
+/// What a row group answers: its least and greatest value (each `None` when NULL), or `None` when it does not answer.
+type Answer = Option<(Option<f64>, Option<f64>)>;
+
 /// The answer of each row group, with what reading them held.
-fn answers(bytes: &[u8]) -> Option<Vec<Option<(Option<f64>, Option<f64>)>>> {
+fn answers(bytes: &[u8]) -> Option<Vec<Answer>> {
     let reader = ParquetRecordBatchReaderBuilder::try_new(teseladb_parquet::bytes::Bytes::from(
         bytes.to_vec(),
     ))

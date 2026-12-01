@@ -15,8 +15,8 @@ use teseladb_http::http1::{Limits, Response, ResponseReader};
 use teseladb_sqltest::fuzz::{self, Budget, assert_bounded};
 use teseladb_sqltest::rand::StdRng;
 
-teseladb_sqltest::peak_allocator!();
-
+// The server installs the engine's global allocator, so this crate cannot count allocations with
+// `peak_allocator!`: the bound is on what the answer the reader gives holds, at most the bytes it was fed.
 const CASES: u64 = if cfg!(miri) { 50 } else { 20_000 };
 const LIMITS: Limits = Limits { max_head: 4096, max_body: 1 << 16 };
 
@@ -114,12 +114,21 @@ fn reader(head: bool) -> ResponseReader {
     if head { ResponseReader::for_head(LIMITS) } else { ResponseReader::new(LIMITS) }
 }
 
+/// The bytes of text an answer holds: its reason, its fields' names and values, and its body, each read from the
+/// bytes fed.
+fn held(response: &Response) -> usize {
+    response.reason.len()
+        + response.headers.iter().map(|(name, value)| name.len() + value.len()).sum::<usize>()
+        + response.body.len()
+}
+
 /// Cuts `bytes` in pieces of random sizes.
 fn pieces(rng: &mut StdRng, bytes: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut rest = bytes;
     while !rest.is_empty() {
-        let size = rng.random_range(1..=rest.len().min(*fuzz::pick(rng, &[1usize, 7, 64, 4096])));
+        let most = *fuzz::pick(rng, &[1usize, 7, 64, 4096]);
+        let size = rng.random_range(1..=rest.len().min(most));
         out.push(rest[..size].to_vec());
         rest = &rest[size..];
     }
@@ -175,26 +184,33 @@ fn damaged_answers_give_an_answer_wait_or_fail_within_the_bytes_fed() {
             let bytes = fuzz::damage(rng, &a.bytes, 6, &b.bytes);
             let mut reader = reader(a.head);
             let mut fed = 0usize;
-            let (_, peak) = peak_bytes(|| {
-                for piece in pieces(rng, &bytes) {
-                    fed += piece.len();
-                    match reader.feed(&piece) {
-                        Ok(Some(response)) => {
-                            assert!(reader.leftover() <= fed);
-                            assert!(response.body.len() <= LIMITS.max_body);
-                            return;
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            // A failed reader keeps failing.
-                            assert_eq!(reader.feed(b"more"), Err(error));
-                            return;
-                        }
+            for piece in pieces(rng, &bytes) {
+                fed += piece.len();
+                match reader.feed(&piece) {
+                    Ok(Some(response)) => {
+                        assert!(reader.leftover() <= fed);
+                        assert!(response.body.len() <= LIMITS.max_body);
+                        assert_bounded(
+                            held(&response),
+                            fed,
+                            1,
+                            0,
+                            "an answer of the archive store",
+                        );
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        // A failed reader keeps failing.
+                        assert_eq!(reader.feed(b"more"), Err(error));
+                        return;
                     }
                 }
-                let _ = reader.finish();
-            });
-            assert_bounded(peak, fed, 4, 64 << 10, "an answer of the archive store");
+            }
+            if let Ok(response) = reader.finish() {
+                assert!(response.body.len() <= LIMITS.max_body);
+                assert_bounded(held(&response), fed, 1, 0, "an answer ended by its close");
+            }
         },
     );
 }
