@@ -113,3 +113,17 @@ impl Operator for RangeReader {
         "RangeScan"
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mark_of_zero_is_no_mark_and_any_other_is_one() {
+        assert!(!mark_is_set(Hlc { physical: 0, logical: 0 }));
+        assert!(mark_is_set(Hlc { physical: 0, logical: 1 }));
+        assert!(mark_is_set(Hlc { physical: 1, logical: 0 }));
+        assert!(read_mark_at(Hlc { physical: 0, logical: 1 }).is_some(), "a logical tick alone");
+    }
+}

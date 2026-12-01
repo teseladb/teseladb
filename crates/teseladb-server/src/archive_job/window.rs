@@ -220,3 +220,23 @@ fn table_schema(
         table.fields().iter().map(|f| f.as_ref().clone().with_nullable(true)).collect();
     Ok((Rc::new(teseladb_columns::datatypes::Schema::new(fields)), version))
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::date_of;
+
+    #[test]
+    fn a_document_that_does_not_read_or_has_no_date_sorts_first() {
+        assert_eq!(date_of(&[1, 2, 3], "at", false), i64::MIN);
+        let no_date = teseladb_bson::Document::new().with("x", 1).to_bytes().expect("a document");
+        assert_eq!(date_of(&no_date, "at", false), i64::MIN);
+    }
+
+    #[test]
+    fn a_document_s_date_orders_it() {
+        let at = teseladb_bson::Value::DateTime(1_700_000_000_000);
+        let doc = teseladb_bson::Document::new().with("at", at).to_bytes().expect("a document");
+        assert_eq!(date_of(&doc, "at", false), 1_700_000_000_000);
+    }
+}

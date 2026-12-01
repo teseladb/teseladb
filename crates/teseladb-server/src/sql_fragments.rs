@@ -516,3 +516,129 @@ pub struct Coordination {
     failed: Option<CodedError>,
     retries: u64,
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use teseladb_columns::datatypes::{DataType, Field, Schema};
+
+    use super::*;
+
+    fn out(kind: OutKind, keys: Vec<ExprSpec>) -> OutSpec {
+        OutSpec { kind, keys, destinations: Vec::new() }
+    }
+
+    fn schema() -> SchemaRef {
+        Rc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+        ]))
+    }
+
+    #[test]
+    fn a_failed_piece_keeps_its_code_or_is_an_internal_error() {
+        let coded_failure = coded::exceeded_memory_limit("over");
+        match piece_failed(3, &coded_failure) {
+            PieceOut::Failed { piece, error } => {
+                assert_eq!((piece, error.code), (3, coded::EXCEEDED_MEMORY_LIMIT));
+            }
+            _ => panic!("not a failure"),
+        }
+        match piece_failed(4, &SqlError::Plan("no column".into())) {
+            PieceOut::Failed { piece, error } => {
+                assert_eq!(
+                    (piece, error.code, error.name),
+                    (4, coded::INTERNAL_ERROR, "InternalError")
+                );
+                assert!(!error.retryable);
+                assert!(error.message.contains("no column"), "{}", error.message);
+            }
+            _ => panic!("not a failure"),
+        }
+    }
+
+    #[test]
+    fn every_sender_of_a_statement_takes_the_same_seed_from_both_halves_of_its_number() {
+        assert_eq!(statement_seed(0), 0);
+        assert_eq!(statement_seed(5), 5);
+        assert_eq!(statement_seed(5_u128 << 64), 5);
+        assert_eq!(statement_seed((5_u128 << 64) | 5), 0, "the halves cancel");
+        assert_eq!(statement_seed(u128::MAX), 0);
+    }
+
+    #[test]
+    fn the_end_of_a_failed_fragment_carries_its_code_or_internal_error() {
+        let SqlFrame::End { fragment, reason, .. } = end_frame(9, 2, &coded::interrupted("killed"))
+        else {
+            panic!("not an end")
+        };
+        assert_eq!(fragment, Some(2));
+        assert!(matches!(reason, SqlEndReason::Error { code: coded::INTERRUPTED, .. }));
+        let SqlFrame::End { reason, .. } = end_frame(9, 2, &SqlError::Plan("x".into())) else {
+            panic!("not an end")
+        };
+        assert!(matches!(reason, SqlEndReason::Error { code: coded::INTERNAL_ERROR, .. }));
+    }
+
+    #[test]
+    fn the_next_tick_of_the_last_logical_mark_moves_to_the_next_physical_one() {
+        let mark = Hlc { physical: 7, logical: 3 };
+        assert_eq!(next_tick(mark), Hlc { physical: 7, logical: 4 });
+        let last = Hlc { physical: u64::MAX, logical: u32::MAX };
+        assert_eq!(next_tick(last), Hlc { physical: u64::MAX, logical: 0 }, "it saturates");
+    }
+
+    #[test]
+    fn each_kind_of_output_spreads_its_rows_as_its_name_says() {
+        assert_eq!(
+            partitioning_of(&out(OutKind::Gather, Vec::new()), &schema()).ok(),
+            Some(Partitioning::Gather)
+        );
+        assert_eq!(
+            partitioning_of(&out(OutKind::Broadcast, Vec::new()), &schema()).ok(),
+            Some(Partitioning::Broadcast)
+        );
+        assert_eq!(
+            partitioning_of(&out(OutKind::Local(2), Vec::new()), &schema()).ok(),
+            Some(Partitioning::To { partition: 2 })
+        );
+        let keys = vec![ExprSpec::Column("b".into()), ExprSpec::Column("a".into())];
+        assert_eq!(
+            partitioning_of(&out(OutKind::Hash, keys.clone()), &schema()).ok(),
+            Some(Partitioning::Hash { keys: vec![1, 0] })
+        );
+        assert_eq!(
+            partitioning_of(&out(OutKind::HashNullAware, keys), &schema()).ok(),
+            Some(Partitioning::HashNullAware { keys: vec![1, 0] })
+        );
+    }
+
+    #[test]
+    fn a_hash_key_that_is_no_column_of_the_batches_is_refused() {
+        let missing = out(OutKind::Hash, vec![ExprSpec::Column("z".into())]);
+        assert!(partitioning_of(&missing, &schema()).is_err());
+        let computed = out(
+            OutKind::Hash,
+            vec![ExprSpec::Literal(teseladb_sqlexec::fragment::Literal::Int64(1))],
+        );
+        let error = partitioning_of(&computed, &schema()).expect_err("not a column");
+        assert_eq!(code_of(&error), Some(coded::COMMAND_NOT_SUPPORTED));
+    }
+
+    #[test]
+    fn the_errors_of_fragments_take_the_names_of_their_codes() {
+        let name = |code: i32, retryable: bool| {
+            coordination::coded_error(code, "m".into(), retryable).name
+        };
+        assert_eq!(name(coded::MAX_TIME_MS_EXPIRED, false), "MaxTimeMSExpired");
+        assert_eq!(name(coded::INTERRUPTED, false), "Interrupted");
+        assert_eq!(name(coded::EXCEEDED_MEMORY_LIMIT, false), "ExceededMemoryLimit");
+        assert_eq!(name(coded::COMMAND_NOT_SUPPORTED, false), "CommandNotSupported");
+        assert_eq!(name(coded::OUT_OF_DISK_SPACE, false), "OutOfDiskSpace");
+        assert_eq!(name(13, false), "Unauthorized");
+        assert_eq!(name(239, false), "SnapshotTooOld");
+        assert_eq!(name(10107, true), "RetryableError");
+        assert_eq!(name(10107, false), "InternalError");
+        assert!(coordination::coded_error(6, "m".into(), true).retryable);
+    }
+}

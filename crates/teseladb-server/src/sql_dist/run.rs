@@ -355,3 +355,37 @@ impl Drop for SpreadRun {
         self.end(SqlEndReason::Cancelled);
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_statement_that_ended_well_tells_its_fragments_done() {
+        assert!(matches!(end_reason(None), SqlEndReason::Done));
+    }
+
+    #[test]
+    fn a_failed_statement_tells_its_fragments_its_code_and_message() {
+        let killed = teseladb_sqlexec::error::interrupted("killed by the client");
+        match end_reason(Some(&killed)) {
+            SqlEndReason::Error { code, message } => {
+                assert_eq!(code, teseladb_sqlexec::error::INTERRUPTED);
+                assert!(message.contains("killed by the client"), "{message}");
+            }
+            other => panic!("not an error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_failure_without_a_code_ends_the_fragments_with_internal_error() {
+        let plain = SqlError::Plan("no such column".into());
+        match end_reason(Some(&plain)) {
+            SqlEndReason::Error { code, .. } => {
+                assert_eq!(code, teseladb_sqlexec::error::INTERNAL_ERROR);
+            }
+            other => panic!("not an error: {other:?}"),
+        }
+    }
+}
