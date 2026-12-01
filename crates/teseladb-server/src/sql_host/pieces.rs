@@ -421,15 +421,27 @@ pub(super) fn statistics_piece(
         .or_else(|| bounded_piece(backend, spec, piece, mark, tools))
 }
 
-/// `out` in the memory of the fragment's shard: rows a fold thread read were reserved off the shards, and a batch is
-/// freed where it was reserved (FR-036), so the fragment sends a copy and the thread's bytes are freed here, at once.
+/// `out` in the memory of the fragment's shard: what a fold thread read was reserved off the shards, and memory is
+/// freed where it was reserved (FR-036, D-181), so the fragment keeps a copy made here and the thread's own goes back
+/// off the shards to be freed there. Before, the copy was made here and the original freed here too: a free of memory
+/// no shard owns on every piece read away (`teseladb_engine_memory_foreign_frees`).
 pub(super) fn on_shard(out: PieceOut) -> PieceOut {
-    match out {
-        PieceOut::Rows { piece, partition, bytes } => {
-            PieceOut::Rows { piece, partition, bytes: bytes.as_slice().to_vec() }
-        }
-        other => other,
-    }
+    copied_here(out, |original| wait::spawn_off_shard(move || drop(original)))
+}
+
+/// A copy of `out` made by the caller, its original handed to `release`, which frees it where it was reserved.
+fn copied_here(out: PieceOut, release: impl FnOnce(PieceOut)) -> PieceOut {
+    let here = match &out {
+        // A copy of the bytes alone: a clone may keep the original's capacity.
+        PieceOut::Rows { piece, partition, bytes } => PieceOut::Rows {
+            piece: *piece,
+            partition: *partition,
+            bytes: bytes.as_slice().to_vec(),
+        },
+        other => other.clone(),
+    };
+    release(out);
+    here
 }
 
 #[cfg(test)]
@@ -480,8 +492,32 @@ mod tests {
     #[test]
     fn a_piece_s_rows_come_to_the_shard_unchanged_and_other_outputs_pass_as_they_are() {
         let rows = PieceOut::Rows { piece: 2, partition: 1, bytes: vec![1, 2, 3] };
-        assert_eq!(on_shard(rows.clone()), rows);
+        assert_eq!(copied_here(rows.clone(), drop), rows);
         let done = PieceOut::Done { piece: 2, counters: Vec::new() };
-        assert_eq!(on_shard(done.clone()), done);
+        assert_eq!(copied_here(done.clone(), drop), done);
+    }
+
+    /// FR-036, D-181: what a fold thread read off the shards is never freed on the fragment's shard. The fragment keeps
+    /// bytes of its own, and the thread's original, untouched, goes to the release that frees it off the shards.
+    #[test]
+    fn a_piece_read_away_is_copied_here_and_its_original_goes_back_whole_to_be_freed_off_the_shards()
+     {
+        let bytes = vec![7_u8; 64];
+        let address = bytes.as_ptr();
+        let rows = PieceOut::Rows { piece: 3, partition: 0, bytes };
+        let mut released = None;
+        let here = copied_here(rows, |original| released = Some(original));
+        let Some(PieceOut::Rows { bytes: original, .. }) = released else {
+            panic!("the original was not released: {released:?}")
+        };
+        assert_eq!(original.as_ptr(), address, "the original goes back as it was reserved");
+        let PieceOut::Rows { bytes: kept, .. } = here else { panic!("rows") };
+        assert_eq!(kept, original);
+        assert_ne!(kept.as_ptr(), address, "the fragment keeps bytes of its own");
+        // Its end and its error go back too: a fold thread reserved their counters and messages.
+        let done = PieceOut::Done { piece: 3, counters: Vec::new() };
+        let mut back = 0;
+        assert_eq!(copied_here(done.clone(), |_| back += 1), done);
+        assert_eq!(back, 1);
     }
 }
