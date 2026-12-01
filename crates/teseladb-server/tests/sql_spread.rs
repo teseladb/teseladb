@@ -722,22 +722,44 @@ fn a_statement_over_idle_ranges_reads_at_their_closed_mark_and_the_views_serve_i
     let sql =
         Document::new().with("sql", "SELECT count(*) AS n FROM events").with("batchSize", 100_000);
     let want = vec![Value::Document(Document::new().with("n", Value::Int64(i64::from(ROWS) + 1)))];
+    // What the views served at a statement's mark: parts of its scans, and counts of whole ranges (a count(*) at the
+    // closed mark is answered from each view's counts, `RangeView::count_at`, without reading a document).
+    let served = || {
+        teseladb_server::backend::view_reads_at_mark()
+            + teseladb_server::backend::ranges_counted_at_mark()
+    };
+    let end = Instant::now() + READY;
+    loop {
+        let (marks, before) = (teseladb_server::sql::mark::closed_marks_taken(), served());
+        let r = c.run(DB, sql.clone());
+        assert!(ok(&r), "{r:?}");
+        assert_eq!(batch(&r, "firstBatch"), want, "the last answered write is seen");
+        // The views close above what they applied once the ranges are idle: until then the clock and the cores.
+        if teseladb_server::sql::mark::closed_marks_taken() > marks && served() > before {
+            break;
+        }
+        assert!(Instant::now() < end, "no statement read at the closed mark through the views");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // A statement that reads a column: its parts at the closed mark are read from the views' blocks.
+    let sum = Document::new().with("sql", "SELECT sum(v) AS s FROM events").with("batchSize", 100_000);
+    let rows = i64::from(ROWS);
+    let want = vec![Value::Document(Document::new().with("s", Value::Int64(10 * rows * (rows + 1) / 2)))];
     let end = Instant::now() + READY;
     loop {
         let (marks, reads) = (
             teseladb_server::sql::mark::closed_marks_taken(),
             teseladb_server::backend::view_reads_at_mark(),
         );
-        let r = c.run(DB, sql.clone());
+        let r = c.run(DB, sum.clone());
         assert!(ok(&r), "{r:?}");
-        assert_eq!(batch(&r, "firstBatch"), want, "the last answered write is seen");
-        // The views close above what they applied once the ranges are idle: until then the clock and the cores.
+        assert_eq!(batch(&r, "firstBatch"), want, "the sum of every written value");
         if teseladb_server::sql::mark::closed_marks_taken() > marks
             && teseladb_server::backend::view_reads_at_mark() > reads
         {
             break;
         }
-        assert!(Instant::now() < end, "no statement read at the closed mark through the views");
+        assert!(Instant::now() < end, "no column read at the closed mark through the views");
         std::thread::sleep(Duration::from_millis(50));
     }
     node.stop();
