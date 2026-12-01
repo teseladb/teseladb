@@ -6,27 +6,68 @@
 mod common;
 
 use std::net::SocketAddr;
+use std::time::{Duration, Instant};
 
 use common::{Client, READY, batch, config, docs, ok};
-use teseladb_bson::{Document, Value};
+use teseladb_bson::Document;
 use teseladb_io::engine::disk::DiskPlace;
 use teseladb_server::admin_http::{Method, request};
 use teseladb_server::node::{Node, NodeConfig};
 
 const DB: &str = "frees";
 
-/// The sum over the shards of `teseladb_engine_memory_foreign_frees` in the node's `/metrics`.
-fn foreign_frees(admin: &str) -> f64 {
+/// How long the node's ranges stay where they are, with no cut and no move between cores, before the count starts.
+const QUIET: Duration = Duration::from_secs(2);
+
+/// `teseladb_engine_memory_foreign_frees` of each shard in the node's `/metrics`, as (labels, count).
+fn foreign_frees(admin: &str) -> Vec<(String, f64)> {
     let (status, body) = request(admin, Method::Get, "/metrics", b"").expect("the metrics");
     assert_eq!(status, 200);
     let text = String::from_utf8(body).expect("text");
-    let series: Vec<f64> = text
+    let series: Vec<(String, f64)> = text
         .lines()
-        .filter(|line| line.starts_with("teseladb_engine_memory_foreign_frees{"))
-        .filter_map(|line| line.rsplit(' ').next()?.parse().ok())
+        .filter_map(|line| line.strip_prefix("teseladb_engine_memory_foreign_frees"))
+        .filter_map(|rest| {
+            let (labels, count) = rest.rsplit_once(' ')?;
+            Some((labels.to_owned(), count.parse().ok()?))
+        })
         .collect();
     assert!(!series.is_empty(), "no shard counts its foreign frees: {text}");
-    series.iter().sum()
+    series
+}
+
+/// The sum of `series`.
+fn sum(series: &[(String, f64)]) -> f64 {
+    series.iter().map(|(_, count)| count).sum()
+}
+
+/// What the node did to its ranges since it started: steps of core changes begun and ended, steps of splits.
+fn range_work() -> ((u64, u64), u64) {
+    (teseladb_server::relocations::range_moves(), teseladb_server::ranges::split_steps())
+}
+
+/// Waits until no range of the node is being cut or moved between its cores: every core change that began ended, and
+/// nothing changed for [`QUIET`]. The node cuts a collection's ranges by partition and moves them over its cores a
+/// moment after its load; their exports and imports are the node's own work, not the statements'.
+fn wait_quiet() {
+    let deadline = Instant::now() + READY;
+    let mut seen = range_work();
+    let mut since = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let now = range_work();
+        let ((begun, ended), _) = now;
+        if now != seen || begun != ended {
+            seen = now;
+            since = Instant::now();
+        } else if since.elapsed() >= QUIET {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the node's ranges never stayed still for {QUIET:?}: moves (begun, ended) and split steps {now:?}"
+        );
+    }
 }
 
 #[test]
@@ -62,62 +103,34 @@ fn statements_spread_over_the_cores_of_a_node_free_no_memory_another_shard_owns(
         "SELECT count(*) AS n FROM events AS a JOIN events AS b ON a._id = b._id",
         "SELECT _id FROM events WHERE v > 100 ORDER BY v DESC LIMIT 10",
     ];
-    // A first round warms the node's pools; the count is taken around the next ones.
+    // A first round warms the node's pools; the count is taken around the next ones, once the ranges stay still.
     for sql in statements {
         let r = c.run(DB, Document::new().with("sql", sql).with("batchSize", 100_000));
         assert!(ok(&r), "{sql}: {r:?}");
     }
-    // The same commands in MQL, with the same answers' sizes, as the baseline: the counter is the node's, so it also
-    // counts what the node frees of no shard's memory whatever the command (a client's command and its answer, the
-    // node's own work meanwhile: its ticks, the ranges it still cuts and moves over its cores after the load). Only
-    // what SQL adds on top of that is the statements'.
-    let finds = [
-        Document::new().with("count", "events"),
-        Document::new().with("find", "events").with("batchSize", 100_000),
-        Document::new()
-            .with("find", "events")
-            .with("filter", Value::Document(field("v", Value::Document(field("$lt", 970)))))
-            .with("batchSize", 100_000),
-        Document::new()
-            .with("find", "events")
-            .with("filter", Value::Document(field("v", Value::Document(field("$gt", 100)))))
-            .with("sort", Value::Document(field("v", -1)))
-            .with("limit", 10),
-    ];
-    for find in &finds {
-        assert!(ok(&c.run(DB, find.clone())), "{find:?}");
-    }
-    let before = foreign_frees(&admin);
-    for _ in 0..ROUNDS {
-        for find in &finds {
-            assert!(ok(&c.run(DB, find.clone())), "{find:?}");
-        }
-    }
-    let baseline = foreign_frees(&admin) - before;
+    wait_quiet();
     let (fragments, _) = teseladb_server::sql_host::fragments_run();
+    let work_before = range_work();
     let before = foreign_frees(&admin);
-    for _ in 0..ROUNDS {
+    for _ in 0..5 {
         for sql in statements {
             let r = c.run(DB, Document::new().with("sql", sql).with("batchSize", 100_000));
             assert!(ok(&r), "{sql}: {r:?}");
             assert!(!batch(&r, "firstBatch").is_empty(), "{sql}");
         }
     }
-    let with_sql = foreign_frees(&admin) - before;
+    let after = foreign_frees(&admin);
+    let work_after = range_work();
     let (ran, cores) = teseladb_server::sql_host::fragments_run();
     assert!(ran > fragments, "no fragment ran");
     assert!(cores.count_ones() >= 2, "the fragments ran on the cores {cores:#b} only");
+    // On a failure, what each shard counted and whether ranges were cut or moved meanwhile: frees during a move are
+    // the move's, frees with the ranges still are the statements'.
     assert!(
-        with_sql <= baseline,
-        "{with_sql} frees of memory no shard owns while SQL ran, against {baseline} for the same commands in MQL"
+        (sum(&after) - sum(&before)).abs() < f64::EPSILON,
+        "{} frees of memory no shard owns while SQL ran; by shard before {before:?} and after {after:?}; range work \
+         (moves begun and ended, split steps) before {work_before:?} and after {work_after:?}",
+        sum(&after) - sum(&before)
     );
     node.stop();
-}
-
-/// The rounds of the four statements, and of the four MQL commands of the baseline.
-const ROUNDS: usize = 5;
-
-/// A document of one field.
-fn field(name: &str, value: impl Into<Value>) -> Document {
-    Document::new().with(name, value)
 }

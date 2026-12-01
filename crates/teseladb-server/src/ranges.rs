@@ -289,8 +289,18 @@ impl SplitRule {
     }
 }
 
+/// The steps of splits of this node's ranges (asked, waiting, done, dropped) since the node started.
+static SPLIT_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The steps of splits of the ranges of this node since it started: a test waits until it stays still, that is,
+/// until no range of the node is being cut.
+pub fn split_steps() -> u64 {
+    SPLIT_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A line of the node's log about a split of range `g` at `at`.
 fn tell_split(msg: &str, g: GroupId, at: &[u8], attr: &str) {
+    SPLIT_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let key: String = at.iter().map(|b| format!("{b:02x}")).collect();
     crate::log::defer_at(
         crate::log::Level::Info,
