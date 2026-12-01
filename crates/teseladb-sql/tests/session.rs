@@ -329,3 +329,48 @@ fn show_tables_and_explain_are_plans_the_node_runs() {
     assert!(matches!(run(&mut session, "SHOW TABLES"), Answer::Plan(_)));
     assert!(matches!(run(&mut session, "EXPLAIN SELECT total FROM orders"), Answer::Plan(_)));
 }
+
+#[test]
+fn a_cursor_over_empty_batches_only_is_exhausted_from_its_start() {
+    let schema = numbers(0, 0).schema();
+    let mut cursor = Cursor::new(7, Rc::clone(&schema), vec![numbers(0, 0), numbers(3, 3)]);
+    assert_eq!(cursor.id(), 7);
+    assert_eq!(cursor.schema(), &schema);
+    assert!(cursor.is_exhausted());
+    assert!(cursor.next_rows(10).is_empty());
+}
+
+#[test]
+fn a_cursor_takes_no_empty_batch_pushed_later_and_keeps_the_others_in_order() {
+    let schema = numbers(0, 0).schema();
+    let mut cursor = Cursor::new(1, schema, Vec::new());
+    cursor.push(numbers(0, 0));
+    assert!(cursor.is_exhausted(), "an empty batch adds nothing");
+    cursor.push(numbers(0, 2));
+    cursor.push(numbers(2, 4));
+    assert!(!cursor.is_exhausted());
+    assert_eq!(values(&cursor.next_rows(3)), vec![0, 1, 2]);
+    assert_eq!(values(&cursor.next_rows(3)), vec![3]);
+    assert!(cursor.is_exhausted());
+}
+
+#[test]
+fn asking_a_cursor_for_no_rows_gives_none_and_keeps_them_all() {
+    let schema = numbers(0, 0).schema();
+    let mut cursor = Cursor::new(1, schema, vec![numbers(0, 3)]);
+    assert!(cursor.next_rows(0).is_empty());
+    assert!(!cursor.is_exhausted());
+    assert_eq!(values(&cursor.next_rows(usize::MAX)), vec![0, 1, 2]);
+}
+
+#[test]
+fn a_piece_that_ends_where_a_batch_ends_gives_the_batch_whole() {
+    let schema = numbers(0, 0).schema();
+    let mut cursor = Cursor::new(1, schema, vec![numbers(0, 2), numbers(2, 5)]);
+    let first = cursor.next_rows(2);
+    assert_eq!(first.len(), 1, "one batch, not cut");
+    assert_eq!(first[0].num_rows(), 2);
+    let rest = cursor.next_rows(1);
+    assert_eq!(values(&rest), vec![2]);
+    assert_eq!(values(&cursor.next_rows(5)), vec![3, 4]);
+}

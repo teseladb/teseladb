@@ -111,3 +111,106 @@ impl Operator for Filter {
         "Filter"
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use teseladb_columns::account::MemoryAccount;
+    use teseladb_columns::array::{ArrayRef, Int64Array};
+    use teseladb_columns::datatypes::{DataType, Field, Schema};
+    use teseladb_columns::record_batch::RecordBatch;
+    use teseladb_sqlplan::common::ScalarValue;
+
+    use super::*;
+    use crate::physical_expr::expressions::{Column, Literal};
+
+    fn schema() -> SchemaRef {
+        Rc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]))
+    }
+
+    fn batch(rows: i64) -> RecordBatch {
+        let values: ArrayRef = Rc::new(Int64Array::from_iter_values(0..rows));
+        RecordBatch::try_new(schema(), vec![values]).expect("a batch")
+    }
+
+    fn literal(value: Option<bool>) -> Rc<dyn PhysicalExpr> {
+        Rc::new(Literal::new(ScalarValue::Boolean(value)))
+    }
+
+    /// Steps `filter` over `batches` with steps of `units`, yields included, and gives the rows of each batch out.
+    fn run(
+        filter: &mut Filter,
+        batches: Vec<RecordBatch>,
+        units: u64,
+        env: &StatementEnv,
+    ) -> Vec<usize> {
+        let mut input = Inputs::new(1);
+        for b in batches {
+            input.push(INPUT, b);
+        }
+        input.finish(INPUT);
+        let mut out = Vec::new();
+        loop {
+            match filter.step(&mut Budget::new(units), &mut input, env) {
+                Step::Output(b) => out.push(b.num_rows()),
+                Step::Yield => {}
+                Step::Done => return out,
+                other => panic!("unexpected step {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_rows_that_pass_come_in_batches_of_the_statement_s_rows() {
+        let env = StatementEnv::new(0, 0, MemoryAccount::new(usize::MAX)).with_batch_rows(4);
+        let mut filter = Filter::new(literal(Some(true)), schema());
+        assert_eq!(
+            run(&mut filter, vec![batch(6), batch(0), batch(4)], u64::MAX, &env),
+            vec![4, 4, 2]
+        );
+    }
+
+    #[test]
+    fn a_step_of_one_unit_still_moves_and_gives_every_row() {
+        let env = StatementEnv::new(0, 0, MemoryAccount::new(usize::MAX)).with_batch_rows(3);
+        let mut filter = Filter::new(literal(Some(true)), schema());
+        let out = run(&mut filter, vec![batch(7)], 1, &env);
+        assert_eq!(out.iter().sum::<usize>(), 7);
+    }
+
+    #[test]
+    fn a_null_predicate_is_not_true_and_keeps_no_row() {
+        let env = StatementEnv::new(0, 0, MemoryAccount::new(usize::MAX));
+        let mut filter = Filter::new(literal(None), schema());
+        assert_eq!(run(&mut filter, vec![batch(5)], u64::MAX, &env), Vec::<usize>::new());
+        let mut filter = Filter::new(literal(Some(false)), schema());
+        assert_eq!(run(&mut filter, vec![batch(5)], u64::MAX, &env), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_predicate_that_gives_no_booleans_fails_the_statement() {
+        let env = StatementEnv::new(0, 0, MemoryAccount::new(usize::MAX));
+        let mut filter = Filter::new(Rc::new(Column::new("n", 0)), schema());
+        let mut input = Inputs::new(1);
+        input.push(INPUT, batch(3));
+        match filter.step(&mut Budget::unlimited(), &mut input, &env) {
+            Step::Failed(SqlError::Internal(message)) => {
+                assert!(message.contains("Int64"), "{message}")
+            }
+            other => panic!("not failed: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_open_input_is_asked_for_a_batch_and_a_spent_budget_yields() {
+        let env = StatementEnv::new(0, 0, MemoryAccount::new(usize::MAX));
+        let mut filter = Filter::new(literal(Some(true)), schema());
+        let mut input = Inputs::new(1);
+        assert!(matches!(
+            filter.step(&mut Budget::unlimited(), &mut input, &env),
+            Step::NeedInput(_)
+        ));
+        input.push(INPUT, batch(2));
+        assert!(matches!(filter.step(&mut Budget::new(0), &mut input, &env), Step::Yield));
+        assert_eq!((filter.inputs(), filter.name()), (1, "Filter"));
+    }
+}

@@ -421,6 +421,77 @@ mod tests {
         assert!(matches!(sealing(None, false, false, false), Sealing::Clear));
     }
 
+    #[test]
+    fn a_cluster_that_used_every_key_id_makes_no_new_key() {
+        let own = crate::at_rest::ring(&[1; 32], CipherMode::Gcm);
+        let h = Holder { node: NodeId(1), own: Some(&own), shared: None };
+        let full = ArchiveKeys { current: u16::MAX, ..ArchiveKeys::default() };
+        let refused = new_key(&full, &h, &[2; 32]).expect_err("no id left");
+        assert!(refused.contains("every archive key id"), "{refused}");
+    }
+
+    #[test]
+    fn a_key_made_without_a_pki_has_an_empty_shared_form_that_no_other_node_opens() {
+        let mode = CipherMode::Gcm;
+        let own = crate::at_rest::ring(&[1; 32], mode);
+        let h = Holder { node: NodeId(1), own: Some(&own), shared: None };
+        let mut keys = ArchiveKeys::default();
+        let cmd = new_key(&keys, &h, &[3; 32]).expect("a key");
+        let Group0Command::ArchiveKey { key_id, shared, .. } = &cmd else { panic!("{cmd:?}") };
+        assert_eq!((*key_id, shared.as_deref()), (1, Some(&[][..])));
+        apply(&mut keys, &cmd);
+        // Its maker opens it with its own wrapping.
+        assert_eq!(take(&keys, &h).0.current.map(|(id, _)| id), Some(1));
+        // Another node, even with a PKI, finds no shared form to open.
+        let pki = shared_ring(&[9; 32], mode);
+        let other_own = crate::at_rest::ring(&[2; 32], mode);
+        let other = Holder { node: NodeId(2), own: Some(&other_own), shared: Some(&pki) };
+        let (rings, record) = take(&keys, &other);
+        assert!(rings.by_id.is_empty() && rings.current.is_none() && record.is_empty());
+    }
+
+    #[test]
+    fn a_node_with_no_ring_takes_no_key() {
+        let mode = CipherMode::Gcm;
+        let own = crate::at_rest::ring(&[1; 32], mode);
+        let pki = shared_ring(&[9; 32], mode);
+        let maker = Holder { node: NodeId(1), own: Some(&own), shared: Some(&pki) };
+        let mut keys = ArchiveKeys::default();
+        apply(&mut keys, &new_key(&keys, &maker, &[3; 32]).expect("a key"));
+        let bare = Holder { node: NodeId(1), own: None, shared: None };
+        let (rings, record) = take(&keys, &bare);
+        assert!(rings.by_id.is_empty() && record.is_empty());
+    }
+
+    #[test]
+    fn the_shared_ring_depends_only_on_the_cluster_s_master_key() {
+        let mode = CipherMode::Gcm;
+        let a = shared_ring(&[9; 32], mode);
+        let again = shared_ring(&[9; 32], mode);
+        let other = shared_ring(&[8; 32], mode);
+        let key = [5_u8; 32];
+        let wrapped = a.0.wrap_key(&key).expect("wrapped");
+        assert_eq!(again.0.unwrap_key(&wrapped).expect("the same ring"), key);
+        assert!(other.0.unwrap_key(&wrapped).is_err(), "another cluster's ring");
+    }
+
+    #[test]
+    fn a_key_cell_is_equal_only_to_itself_and_shows_ids_only() {
+        let cell = KeyCell::default();
+        assert_eq!(cell, cell.clone(), "a clone shares the rings");
+        assert_ne!(cell, KeyCell::default());
+        assert!(cell.current().is_none());
+        assert!(cell.ring(1).is_none());
+        let ring = crate::at_rest::ring(&[4; 32], CipherMode::Gcm);
+        let mut by_id = BTreeMap::new();
+        by_id.insert(1, ring.clone());
+        by_id.insert(2, ring.clone());
+        cell.set(Rings { current: Some((2, ring)), by_id });
+        assert_eq!(cell.current().map(|(id, _)| id), Some(2));
+        assert!(cell.ring(1).is_some() && cell.ring(3).is_none());
+        assert_eq!(format!("{cell:?}"), "Rings { current: Some(2), ids: [1, 2] }");
+    }
+
     fn seal(ring: &Encryption, id: u16, name: &str, plain: &[u8]) -> Vec<u8> {
         crate::at_rest::seal_object_keyed(ring, id, name, plain).unwrap()
     }
