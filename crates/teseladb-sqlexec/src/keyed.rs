@@ -346,6 +346,7 @@ pub fn resolve_stage_local(out: &OutSpec, partition: u32) -> OutKind {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::datatypes::DataType;
 

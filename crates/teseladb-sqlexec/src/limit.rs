@@ -73,6 +73,7 @@ impl Operator for Limit {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::rc::Rc;
 

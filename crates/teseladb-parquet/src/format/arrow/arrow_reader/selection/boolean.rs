@@ -324,6 +324,7 @@ pub(super) fn boolean_mask_from_selectors(selectors: &[RowSelector]) -> BooleanB
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::format::arrow::arrow_reader::selection::{RowSelection, RowSelectionInner};

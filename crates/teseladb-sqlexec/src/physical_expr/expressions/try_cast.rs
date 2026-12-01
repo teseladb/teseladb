@@ -256,6 +256,7 @@ pub fn try_cast_with_target_field(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::physical_expr::expressions::col;

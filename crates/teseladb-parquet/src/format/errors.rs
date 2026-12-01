@@ -178,6 +178,7 @@ impl From<ParquetError> for ArrowError {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

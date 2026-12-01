@@ -133,6 +133,7 @@ fn read_varint(bytes: &mut &[u8]) -> Option<u64> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

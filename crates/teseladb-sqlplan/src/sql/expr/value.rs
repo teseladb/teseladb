@@ -369,6 +369,7 @@ fn parse_decimal(unsigned_number: &str, negative: bool) -> Result<Expr> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

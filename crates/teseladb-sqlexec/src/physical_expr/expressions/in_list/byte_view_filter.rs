@@ -102,6 +102,7 @@ pub(super) fn instantiate_byte_view_filter(in_array: &ArrayRef) -> Result<Option
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use teseladb_columns::array::{BinaryViewArray, StringViewArray};

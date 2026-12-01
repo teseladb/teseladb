@@ -120,6 +120,7 @@ impl SortProperties {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod sort_properties_test {
     use super::{SortOptions, SortProperties};
 

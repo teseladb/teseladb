@@ -212,6 +212,7 @@ pub(super) fn decode_delta_length(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::format::basic::Encoding;

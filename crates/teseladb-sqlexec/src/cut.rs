@@ -83,6 +83,7 @@ pub fn rows_within(batch: &RecordBatch, from: usize, budget: &Budget) -> usize {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::rc::Rc;
 

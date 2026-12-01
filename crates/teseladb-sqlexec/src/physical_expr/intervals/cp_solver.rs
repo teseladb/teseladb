@@ -280,6 +280,7 @@ fn reverse_tuple<T, U>((first, second): (T, U)) -> (U, T) {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

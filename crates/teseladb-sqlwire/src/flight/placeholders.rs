@@ -176,6 +176,7 @@ pub fn numbered(text: &str) -> Cow<'_, str> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

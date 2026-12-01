@@ -152,6 +152,7 @@ impl IntoFields for Vec<Field> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

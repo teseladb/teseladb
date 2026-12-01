@@ -507,6 +507,7 @@ pub fn logical2physical(expr: &Expr, schema: &Schema) -> Rc<dyn PhysicalExpr> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::array::{ArrayRef, BooleanArray, RecordBatch, StringArray};
     use teseladb_columns::datatypes::{DataType, Field, Metadata};

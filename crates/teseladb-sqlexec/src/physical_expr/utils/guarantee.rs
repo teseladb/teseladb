@@ -567,6 +567,7 @@ fn find_common_columns<'a>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
 
     use super::*;

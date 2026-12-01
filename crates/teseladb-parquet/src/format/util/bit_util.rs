@@ -1218,6 +1218,7 @@ impl From<Vec<u8>> for BitReader {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

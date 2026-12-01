@@ -90,6 +90,7 @@ trait PointerType {}
 impl<T> PointerType for Rc<T> where T: ?Sized {}
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use std::hash::DefaultHasher;

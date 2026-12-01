@@ -81,6 +81,7 @@ pub fn create_physical_sort_exprs(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

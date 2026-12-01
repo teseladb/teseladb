@@ -2023,6 +2023,7 @@ fn increment(mut data: Vec<u8>) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::format::{
         file::{properties::DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH, writer::SerializedFileWriter},

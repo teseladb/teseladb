@@ -1074,6 +1074,7 @@ fn all_unique(params: &[LambdaFunctionParameter]) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod lambda_tests {
     use super::all_unique;
     use teseladb_sqlparse::ast::{Ident, LambdaFunctionParameter};

@@ -1717,4 +1717,5 @@ impl ParquetRecordBatchReader {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub(crate) mod tests;

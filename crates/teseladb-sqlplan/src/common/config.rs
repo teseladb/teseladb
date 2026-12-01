@@ -636,6 +636,7 @@ pub trait Visit {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::common::config::ConfigField;
     use teseladb_sqltest::assert_contains;

@@ -1270,6 +1270,7 @@ macro_rules! ensure_phys_ty {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

@@ -247,6 +247,7 @@ fn create_params(types: &[&TypeInfo]) -> Result<ArrayRef, Status> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

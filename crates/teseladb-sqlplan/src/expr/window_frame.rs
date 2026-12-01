@@ -445,6 +445,7 @@ impl From<ast::WindowFrameUnits> for WindowFrameUnits {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

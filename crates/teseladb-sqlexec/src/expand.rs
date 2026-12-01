@@ -182,6 +182,7 @@ impl Operator for Expand {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{grouping_id, set_numbers};
 

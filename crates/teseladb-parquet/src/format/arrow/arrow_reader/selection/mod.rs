@@ -905,6 +905,7 @@ impl FromIterator<RowSelection> for RowSelection {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use teseladb_sqltest::rand::StdRng;

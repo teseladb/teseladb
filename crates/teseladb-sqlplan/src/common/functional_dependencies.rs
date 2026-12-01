@@ -662,6 +662,7 @@ fn add_offset_to_vec<T: Copy + std::ops::Add<Output = T>>(in_data: &[T], offset:
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

@@ -144,6 +144,7 @@ pub(crate) fn balanced<T>(mut operands: Vec<T>, mut join: impl FnMut(T, T) -> T)
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

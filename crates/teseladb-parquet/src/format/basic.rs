@@ -1369,6 +1369,7 @@ impl str::FromStr for LogicalType {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 #[expect(deprecated)] // allow BIT_PACKED encoding for the whole test module
 mod tests {
     use super::*;

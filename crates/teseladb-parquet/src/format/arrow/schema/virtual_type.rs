@@ -131,6 +131,7 @@ pub fn is_virtual_column(field: &Field) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::schema::{
         ArrowError, DataType, Field,

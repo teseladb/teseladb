@@ -155,6 +155,7 @@ fn read_page_location<'a, R: ThriftCompactInputProtocol<'a>>(prot: &mut R) -> Re
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::format::parquet_thrift::tests::test_roundtrip;

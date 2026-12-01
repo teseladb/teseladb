@@ -303,6 +303,7 @@ impl From<ResolvedTableReference> for TableReference {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

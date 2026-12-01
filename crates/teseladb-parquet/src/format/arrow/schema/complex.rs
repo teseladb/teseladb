@@ -787,6 +787,7 @@ pub fn convert_type(parquet_type: &TypePtr) -> Result<ParquetField> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::format::arrow::schema::complex::convert_schema;
     use crate::format::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};

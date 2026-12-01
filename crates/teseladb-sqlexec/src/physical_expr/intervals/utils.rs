@@ -102,6 +102,7 @@ fn interval_dt_to_duration_ms(dt: &IntervalDayTime) -> Result<i64> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

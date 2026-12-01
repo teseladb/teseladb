@@ -206,6 +206,7 @@ impl<'a> Iterator for Iter<'a> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

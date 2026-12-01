@@ -264,6 +264,7 @@ fn coerce(expr: Expr, schema: &DFSchema) -> Result<Expr> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::common::Spans;

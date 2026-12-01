@@ -115,6 +115,7 @@ fn is_cheap_node(expr: &Expr) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::expr::{col, lit};

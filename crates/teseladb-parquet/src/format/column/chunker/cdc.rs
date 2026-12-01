@@ -565,6 +565,7 @@ impl ContentDefinedChunker {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::format::basic::Type as PhysicalType;
@@ -728,6 +729,7 @@ mod tests {
 /// Integration tests that exercise CDC through the Arrow writer/reader roundtrip.
 /// Ported from the C++ test suite in `chunker_internal_test.cc`.
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod arrow_tests {
     use std::borrow::Borrow;
     use std::cmp::Ordering;

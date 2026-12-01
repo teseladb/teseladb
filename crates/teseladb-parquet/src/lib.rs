@@ -4,6 +4,7 @@
 //!
 //! What a file shares is shared within one thread: a file is read or written by the thread that holds it.
 #![forbid(unsafe_code)]
+#![cfg_attr(coverage, feature(coverage_attribute))]
 
 pub mod base64;
 pub mod bytes;

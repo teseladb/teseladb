@@ -200,6 +200,7 @@ pub fn fan_out(targets: Vec<(usize, Target)>) -> BoundsSink {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::cell::RefCell;
 

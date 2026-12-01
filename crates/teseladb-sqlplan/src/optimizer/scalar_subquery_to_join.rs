@@ -390,6 +390,7 @@ fn build_join(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::ops::Add;
 
