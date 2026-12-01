@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-use common::{Client, READY, batch, config, docs, ok, until, wait_sql_ready_all};
+use common::{Client, READY, batch, config, ok, until, wait_sql_ready_all};
 #[cfg(target_os = "linux")]
 use teseladb_bson::{Document, Value};
 #[cfg(target_os = "linux")]
@@ -26,10 +26,15 @@ use teseladb_server::procs::{NodeProc, start_self};
 const DB: &str = "alive";
 #[cfg(target_os = "linux")]
 const ROWS: i32 = 6000;
-/// The credit of each sender of the coordinator's exchanges: far less than a fragment's rows, so the fragments wait
-/// for it while the cursor is not read.
+/// The credit of each sender of the coordinator's exchanges: the least a node takes, one frame of the exchange. The
+/// coordinator takes frames, and gives their credit back, only while its statement runs a step, so a fragment whose
+/// rows pass it waits while the cursor is not read.
 #[cfg(target_os = "linux")]
-const CREDIT: i64 = 4096;
+const CREDIT: i64 = teseladb_wire::commands::server_params::SQL_EXCHANGE_CREDIT_LEAST;
+/// The bytes of the `pad` field of each document: `ROWS` rows of it are 24 MiB, many times the credit of each
+/// fragment however the ranges split them.
+#[cfg(target_os = "linux")]
+const PAD: usize = 4 << 10;
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -74,11 +79,22 @@ fn cluster() -> Vec<NodeProc> {
     assert!(ok(&c.run(DB, Document::new().with("create", "events"))));
     for from in (0..ROWS).step_by(500) {
         let insert =
-            Document::new().with("insert", "events").with("documents", docs(from..from + 500));
+            Document::new().with("insert", "events").with("documents", padded(from..from + 500));
         let r = c.run(DB, insert);
         assert!(ok(&r), "{r:?}");
     }
     nodes
+}
+
+/// The documents `range`, each with `_id` and a `pad` of [`PAD`] bytes.
+#[cfg(target_os = "linux")]
+fn padded(range: std::ops::Range<i32>) -> Value {
+    let pad = "p".repeat(PAD);
+    Value::Array(
+        range
+            .map(|i| Value::Document(Document::new().with("_id", i).with("pad", pad.as_str())))
+            .collect(),
+    )
 }
 
 /// `serverStatus.sql.<field>` of the node `c` talks to.
@@ -132,7 +148,7 @@ fn spread_cursor_with(nodes: &[NodeProc], pref: Option<&Document>) -> (usize, us
             assert!(ok(&r), "{name}: {r:?}");
         }
         let mut command =
-            Document::new().with("sql", "SELECT _id FROM events").with("batchSize", 1);
+            Document::new().with("sql", "SELECT _id, pad FROM events").with("batchSize", 1);
         if let Some(pref) = pref {
             command.push("$readPreference", Value::Document(pref.clone()));
         }
