@@ -303,10 +303,13 @@ fn overlay_places_a_text_over_characters_of_another() -> Result<()> {
     Ok(())
 }
 
+/// A case of the pads: string, length, fill, lpad, rpad.
+type PadCase =
+    (Option<&'static str>, i64, &'static str, Option<&'static str>, Option<&'static str>);
+
 #[test]
 fn pads_fill_or_cut_each_row_to_its_length() -> Result<()> {
-    // string, length, fill, lpad, rpad
-    let cases: [(Option<&str>, i64, &str, Option<&str>, Option<&str>); 11] = [
+    let cases: [PadCase; 11] = [
         (Some("hi"), 5, "xy", Some("xyxhi"), Some("hixyx")),
         (Some("hello"), 3, "z", Some("hel"), Some("hel")),
         (Some("ñu"), 4, "é", Some("ééñu"), Some("ñuéé")),

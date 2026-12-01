@@ -627,31 +627,24 @@ where
     T::Item: Copy + Ord + AsRef<[u8]>,
     I: ExactSizeIterator<Item = usize> + Clone,
 {
-    if encoder.statistics_enabled != EnabledStatistics::None {
-        if !encoder.geospatial
-            && let Some((min, max)) = compute_min_max(values, indices.clone(), encoder.is_decimal)
+    if encoder.statistics_enabled != EnabledStatistics::None
+        && !encoder.geospatial
+        && let Some((min, max)) = compute_min_max(values, indices.clone(), encoder.is_decimal)
+    {
+        // Compare before copying: `write_gather` runs once per
+        // mini-batch, and a byte-budgeted mini-batch of large values can
+        // hold a single value, so an unconditional copy here would
+        // duplicate every value once for `min` and once for `max`.
+        let min = min.as_ref();
+        if encoder.min_value.as_ref().is_none_or(|m| is_greater(encoder.is_decimal, m.data(), min))
         {
-            // Compare before copying: `write_gather` runs once per
-            // mini-batch, and a byte-budgeted mini-batch of large values can
-            // hold a single value, so an unconditional copy here would
-            // duplicate every value once for `min` and once for `max`.
-            let min = min.as_ref();
-            if encoder
-                .min_value
-                .as_ref()
-                .is_none_or(|m| is_greater(encoder.is_decimal, m.data(), min))
-            {
-                encoder.min_value = Some(min.to_vec().into());
-            }
+            encoder.min_value = Some(min.to_vec().into());
+        }
 
-            let max = max.as_ref();
-            if encoder
-                .max_value
-                .as_ref()
-                .is_none_or(|m| is_greater(encoder.is_decimal, max, m.data()))
-            {
-                encoder.max_value = Some(max.to_vec().into());
-            }
+        let max = max.as_ref();
+        if encoder.max_value.as_ref().is_none_or(|m| is_greater(encoder.is_decimal, max, m.data()))
+        {
+            encoder.max_value = Some(max.to_vec().into());
         }
     }
 
