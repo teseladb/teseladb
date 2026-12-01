@@ -92,4 +92,24 @@ mod tests {
         watch.watch(a);
         assert!(!watch.is_alive(a), "watching again keeps the first count");
     }
+
+    #[test]
+    fn a_watch_from_an_earlier_count_answers_the_losses_since_that_count() {
+        // Node numbers no other test of the process loses.
+        let (c, d) = (NodeId(900_011), NodeId(900_012));
+        let seen = losses(c);
+        assert_eq!(seen, 0, "never lost yet");
+        lost(c);
+        let mut watch = Watch::default();
+        // Its frame came before the loss: the loss is the statement's.
+        watch.watch_from(c, seen);
+        assert!(!watch.is_alive(c));
+        // A node watched already keeps its first count.
+        watch.watch_from(c, losses(c));
+        assert_eq!(watch.take_lost(), vec![c]);
+        watch.watch_from(d, losses(d));
+        assert!(watch.is_alive(d));
+        assert!(watch.take_lost().is_empty());
+        assert_eq!(losses(c), 1);
+    }
 }

@@ -34,7 +34,7 @@ use teseladb_wire::commands::sql::scan::{Part, ReadAsk, SqlPiece, TableRead};
 use teseladb_wire::commands::{Keep, SCAN_BATCH};
 use teseladb_wire::error::CommandError;
 
-use crate::archive_reads::ArchiveFiles;
+use crate::archive_reads::{ArchiveFiles, Stored};
 use crate::backend::ServerBackend;
 use crate::sql_host::from_command;
 
@@ -185,8 +185,8 @@ pub(crate) struct ArchivePlan {
     side: LocalSide,
     files: Vec<FileRead>,
     store: Arc<ArchiveFiles>,
-    /// The bytes of each file's object in the store, by its name: a sealed object is longer than its file.
-    stored: Vec<(String, u64)>,
+    /// Each file's object in the store, by its name: its bytes (a sealed object is longer than its file) and checksum.
+    stored: Vec<(String, Stored)>,
     /// The files the read takes that `prefilter` ruled out by their manifest's bounds, unopened.
     pruned: u64,
     /// The backend of its local side once [`ArchivePlan::local_read`] or [`ArchivePlan::local_count`] made it: the
@@ -234,7 +234,7 @@ pub(crate) fn archive_plan(
     };
     let read: Option<Hlc> = backend.sql_read_mark();
     let mut files: Vec<FileRead> = Vec::new();
-    let mut stored: Vec<(String, u64)> = Vec::new();
+    let mut stored: Vec<(String, Stored)> = Vec::new();
     let mut taken: Vec<(Span, (i64, i64))> = Vec::new();
     let mut pruned = 0;
     for f in released.visible(read) {
@@ -252,8 +252,9 @@ pub(crate) fn archive_plan(
                 continue;
             }
         }
-        let bytes = store.plain_len(&f.object, f.bytes).map_err(from_command)?;
-        stored.push((f.object.clone(), f.bytes));
+        let version = Stored::of(f);
+        let bytes = store.plain_len(&f.object, version).map_err(from_command)?;
+        stored.push((f.object.clone(), version));
         files.push(FileRead {
             entry: entry.map_or(0, |e| e.id),
             object: f.object.clone(),
@@ -418,12 +419,13 @@ impl ArchivePlan {
         let check = ArchiveScan::new(self.files.clone(), Rc::clone(schema), None, None)
             .with_local_spans(spans.clone())
             .check_only(Rc::clone(&blocked));
-        let check = self.fetch(ReleasedUnion::new(nothing(), check), 0);
+        // The check prunes the same row groups the piece then prunes again: only the piece's are counted.
+        let check = self.fetch(ReleasedUnion::new(nothing(), check), None);
         let scan = ArchiveScan::new(self.files.clone(), Rc::clone(schema), None, None)
             .with_statistics(statistics)
             .with_local_spans(spans);
         let source = teseladb_sqlexec::source::BatchSource::new(Rc::clone(schema), local);
-        let answered = self.fetch(ReleasedUnion::new(Box::new(source), scan), self.pruned);
+        let answered = self.fetch(ReleasedUnion::new(Box::new(source), scan), Some(self.pruned));
         Box::new(StatisticsFirst {
             check,
             blocked,
@@ -433,16 +435,21 @@ impl ArchivePlan {
         })
     }
 
-    /// `union` with its files' reads answered from the plan's store.
-    fn fetch(&self, union: ReleasedUnion, files_pruned: u64) -> Box<dyn Operator> {
-        Box::new(ArchiveFetch {
+    /// `union` with its files' reads answered from the plan's store; its row groups and `files_pruned` are added to
+    /// the process's counters ([`archive_row_groups`], [`archive_files_pruned`]), none when `files_pruned` is `None`.
+    fn fetch(&self, union: ReleasedUnion, files_pruned: Option<u64>) -> Box<dyn Operator> {
+        Box::new(self.archive_fetch(union, files_pruned))
+    }
+
+    fn archive_fetch(&self, union: ReleasedUnion, files_pruned: Option<u64>) -> ArchiveFetch {
+        ArchiveFetch {
             union,
             inputs: Inputs::new(0),
             store: Arc::clone(&self.store),
             stored: self.stored.clone(),
-            files_pruned,
-            counted: false,
-        })
+            files_pruned: files_pruned.unwrap_or(0),
+            counted: files_pruned.is_none(),
+        }
     }
 }
 
@@ -639,8 +646,8 @@ struct ArchiveFetch {
     union: ReleasedUnion,
     inputs: Inputs,
     store: Arc<ArchiveFiles>,
-    /// The bytes of each object in the store, by name.
-    stored: Vec<(String, u64)>,
+    /// Each object in the store, by name: its bytes and checksum.
+    stored: Vec<(String, Stored)>,
     /// The files ruled out by their manifest's bounds before any was opened.
     files_pruned: u64,
     /// Whether its row groups were added to [`archive_row_groups`].
@@ -680,7 +687,7 @@ impl Operator for ArchiveFetch {
                             "a read of {file}, which the fragment does not take"
                         )));
                     };
-                    match self.store.range(&file, (offset, len, stored), metadata) {
+                    match self.store.range(&file, (offset, len), stored, metadata) {
                         Ok(bytes) => self.inputs.complete_io(IoResult::Bytes(bytes)),
                         Err(error) => return Step::Failed(from_command(error)),
                     }
@@ -715,5 +722,74 @@ impl Operator for ArchiveFetch {
 
     fn files_pruned(&self) -> u64 {
         self.files_pruned
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    fn span(start: &[u8], end: &[u8]) -> Span {
+        (start.to_vec(), end.to_vec())
+    }
+
+    /// `a` clipped to the range `[start, end)`.
+    fn within(a: &Span, start: &[u8], end: &[u8]) -> Option<Span> {
+        clip(a, (start, end))
+    }
+
+    #[test]
+    fn a_span_clipped_to_a_range_keeps_the_keys_both_hold() {
+        assert_eq!(within(&span(b"a", b"m"), b"c", b"z"), Some(span(b"c", b"m")));
+        assert_eq!(within(&span(b"d", b"f"), b"a", b"z"), Some(span(b"d", b"f")));
+    }
+
+    #[test]
+    fn open_ends_take_the_other_s_end_or_stay_open() {
+        assert_eq!(within(&span(b"a", b""), b"c", b""), Some(span(b"c", b"")));
+        assert_eq!(within(&span(b"a", b""), b"c", b"k"), Some(span(b"c", b"k")));
+        assert_eq!(within(&span(b"a", b"k"), b"c", b""), Some(span(b"c", b"k")));
+    }
+
+    #[test]
+    fn spans_that_share_no_key_or_only_touch_give_none() {
+        assert_eq!(within(&span(b"a", b"c"), b"d", b"z"), None);
+        assert_eq!(within(&span(b"a", b"c"), b"c", b"z"), None, "an end is not in its span");
+        assert_eq!(within(&span(b"x", b""), b"a", b"c"), None);
+    }
+
+    fn plan() -> ArchivePlan {
+        let released = Released { field: "t".into(), bucketed: false, files: Vec::new() };
+        ArchivePlan {
+            side: LocalSide { released },
+            files: Vec::new(),
+            store: Arc::new(ArchiveFiles::new(crate::archive_job::ArchiveConfig::default())),
+            stored: Vec::new(),
+            pruned: 3,
+            backend: None,
+        }
+    }
+
+    fn union(schema: &SchemaRef) -> ReleasedUnion {
+        let local = teseladb_sqlexec::source::BatchSource::new(Rc::clone(schema), Vec::new());
+        let scan = ArchiveScan::new(Vec::new(), Rc::clone(schema), None, None);
+        ReleasedUnion::new(Box::new(local), scan)
+    }
+
+    /// The check of the footers that comes before a piece answered from statistics prunes the same row groups the
+    /// piece prunes again: only the piece adds its row groups and its files to the process's counters.
+    #[test]
+    fn the_check_of_the_footers_adds_nothing_to_the_counters_and_the_piece_adds_its_own() {
+        let plan = plan();
+        let schema: SchemaRef = Rc::new(teseladb_columns::datatypes::Schema::empty());
+
+        let check = plan.archive_fetch(union(&schema), None);
+        let piece = plan.archive_fetch(union(&schema), Some(plan.pruned));
+
+        assert!(check.counted, "the check is never counted");
+        assert_eq!(check.files_pruned, 0);
+        assert!(!piece.counted, "the piece is counted once it ends");
+        assert_eq!(piece.files_pruned, 3);
     }
 }

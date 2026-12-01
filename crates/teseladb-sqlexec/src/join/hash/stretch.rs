@@ -8,14 +8,15 @@
 //! rows, are written again into 16 stretches by the hash of the next level's seed, up to [`MAX_LEVEL`] levels. Rows
 //! whose key matches nothing are dealt in turn, since no lookup needs them in their hash's stretch.
 //!
-//! A stretch that a split could not divide (every build row went to one stretch: their keys share one hash, as the rows
-//! of one key do) or that reached the last level is joined in chunks: as many build rows as fit, then a pass over all
+//! A stretch that a split could not divide (every build row whose key may match went to one stretch: their keys share
+//! one hash, as the rows of one key do) or that reached the last level is joined in chunks: as many build rows as fit, then a pass over all
 //! of its probe rows, again for each chunk. Each build row is in one chunk, so what a build row gives (the outer join
 //! that keeps it, a semi or anti join that builds its left side) is given after its chunk's pass. What a probe row
 //! gives by whether it found a match (a semi or anti join that probes with its left rows, an outer join that keeps the
 //! probe rows) is decided across the chunks: each pass marks the rows that found one, and a last pass over the probe
 //! rows gives those that found none. So no input ends in `ExceededMemoryLimit` while the temporary store takes the
-//! files. The mark is one bit per probe row of the stretch, outside the operator's limit.
+//! files. The mark is one bit per probe row of the stretch, outside the operator's limit and charged to the statement
+//! with the join's other memory outside its buffers.
 
 use teseladb_columns::array::UInt32Array;
 use teseladb_columns::compute::take_record_batch;
@@ -67,6 +68,8 @@ pub(super) struct Splitting {
     parts: Vec<Stretch>,
     build_rows: [u64; FANOUT],
     probe_rows: [u64; FANOUT],
+    /// The build rows whose key may match, by stretch: whether the split divided them.
+    keyed_rows: [u64; FANOUT],
     /// The rows so far whose key matches nothing, dealt in turn among the stretches.
     unmatchable: usize,
 }
@@ -109,6 +112,11 @@ impl ChunkProbe {
     /// A new pass starts at the first probe row.
     fn restart(&mut self) {
         self.base = 0;
+    }
+
+    /// The bytes the marks hold, which the join charges to the statement.
+    pub(super) fn bytes(&self) -> usize {
+        self.found.capacity() * std::mem::size_of::<u64>()
     }
 }
 
@@ -342,6 +350,7 @@ impl HashJoin {
             parts,
             build_rows: [0; FANOUT],
             probe_rows: [0; FANOUT],
+            keyed_rows: [0; FANOUT],
             unmatchable: 0,
         });
         for batch in &held.batches {
@@ -397,7 +406,11 @@ impl HashJoin {
         let mut by_part: Vec<Vec<u32>> = vec![Vec::new(); FANOUT];
         for (row, hash) in hashes.iter().enumerate() {
             let index = if valid[row] {
-                Self::partition(*hash)
+                let index = Self::partition(*hash);
+                if building {
+                    splitting.keyed_rows[index] += 1;
+                }
+                index
             } else {
                 let index = splitting.unmatchable % FANOUT;
                 splitting.unmatchable += 1;
@@ -428,18 +441,20 @@ impl HashJoin {
         Ok(())
     }
 
-    /// Queues the stretches a split wrote, before the others, in their order. When every build row went to one
-    /// stretch, splitting again would write them again: that stretch is joined in chunks.
+    /// Queues the stretches a split wrote, before the others, in their order. When every build row whose key may
+    /// match went to one stretch, splitting again would write them again: that stretch is joined in chunks. The rows
+    /// whose key matches nothing are dealt in turn and land beside them too, so they do not count: counted, they
+    /// would have the heavy rows written again at each level until too few of them were left to reach that stretch.
     fn queue_split(&mut self, splitting: &Splitting) {
-        let total: u64 = splitting.build_rows.iter().sum();
-        let undivided = total > 0 && splitting.build_rows.contains(&total);
+        let total: u64 = splitting.keyed_rows.iter().sum();
+        let undivided = total > 0 && splitting.keyed_rows.contains(&total);
         for index in (0..FANOUT).rev() {
             if splitting.build_rows[index] == 0 && splitting.probe_rows[index] == 0 {
                 // Neither file was written.
                 continue;
             }
             let mut stretch = splitting.parts[index];
-            stretch.chunked = undivided && splitting.build_rows[index] == total;
+            stretch.chunked = undivided && splitting.keyed_rows[index] == total;
             self.stretches.push_front(stretch);
         }
     }

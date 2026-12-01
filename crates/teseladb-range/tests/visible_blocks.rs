@@ -190,6 +190,37 @@ fn the_documents_seen_locally_from_the_blocks_are_those_a_scan_sees_without_the_
 }
 
 #[test]
+fn the_keys_of_the_local_part_start_at_its_first_block_not_at_the_start_of_the_read() {
+    // As after a release: the range keeps documents 100.. only, and the files stand for 0..=99, whose keys lie
+    // below them. The first block's keys must not reach back over the files' keys to the read's start, or the check
+    // of the files finds a row group there and the piece is always read.
+    let cfg = LsmConfig {
+        dir: "core-00/lsm".into(),
+        block_bytes: 4096,
+        column_pieces: Pieces::NONE,
+        ..LsmConfig::default()
+    };
+    let mut c = Cluster::of(1, cfg, 1024);
+    let n = c.elect();
+    c.nodes[&n].host.views().ask_closed();
+    for i in 100..DOCS {
+        write(&mut c, n, i, Some(doc(i, LATEST - i)));
+    }
+    flushed(&mut c, n);
+    let hidden = [window(LATEST - 99, LATEST + 1)];
+
+    let seen = from_blocks(&mut c, n, &hidden, None).expect("a count from the blocks");
+
+    assert_eq!(seen.docs, (DOCS - 100) as u64);
+    assert!(!seen.keys.is_empty());
+    let least = key(100);
+    for (from, to) in &seen.keys {
+        assert!(from.as_slice() >= least.as_slice(), "a span reaches below the first local key");
+        assert!(from <= to);
+    }
+}
+
+#[test]
 fn a_window_that_reaches_a_block_in_part_or_a_mark_past_the_closed_one_sends_the_read_to_the_scan()
 {
     let (mut c, n) = written(true);

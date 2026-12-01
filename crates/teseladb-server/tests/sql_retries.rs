@@ -280,6 +280,168 @@ fn only_the_end_of_the_attempt_that_runs_now_counts_as_its_fragments_end() {
     assert!(!coordination.is_current_end(OLD_LEADER, 9), "a fragment it never opened");
 }
 
+fn end(fragment: u32, reason: SqlEndReason) -> SqlFrame {
+    SqlFrame::End {
+        statement: STATEMENT,
+        fragment: Some(fragment),
+        reason,
+        counters: Bytes::default(),
+    }
+}
+
+fn pieces_frame(sender: u32, attempt: u8, keys: &[&[u8]]) -> SqlFrame {
+    use teseladb_io::peer::{KeySpan, SqlBatch, SqlBatchBody};
+    let spans = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let number = u32::try_from(i).expect("few pieces");
+            (number, KeySpan { start: key.to_vec(), end: Vec::new() })
+        })
+        .collect();
+    SqlFrame::Batch(SqlBatch {
+        statement: STATEMENT,
+        exchange: 0,
+        sender,
+        partition: 0,
+        attempt,
+        piece: 0,
+        seq: 0,
+        last_of_piece: false,
+        last_of_sender: false,
+        body: SqlBatchBody::Pieces(spans),
+    })
+}
+
+#[test]
+fn only_the_node_of_the_current_attempt_tells_the_pieces_and_only_once() {
+    let mut coordination = Coordination::new(STATEMENT);
+    coordination.open(OLD_LEADER, frame(&spec(OutKind::Gather, 1), 0));
+    // Another node, or another attempt, says nothing of the pieces.
+    assert!(coordination.on_frame(NEW_LEADER, &pieces_frame(0, 1, &[b"x"]), &|_| None).is_empty());
+    assert!(coordination.on_frame(OLD_LEADER, &pieces_frame(0, 2, &[b"y"]), &|_| None).is_empty());
+    coordination.on_frame(OLD_LEADER, &pieces_frame(0, 1, &[b"a", b"m"]), &|_| None);
+    // A second list does not replace the first.
+    coordination.on_frame(OLD_LEADER, &pieces_frame(0, 1, &[b"z"]), &|_| None);
+    let retry = coordination.leader_moved(0, NEW_LEADER);
+    let starts: Vec<Vec<u8>> =
+        opened(&retry, NEW_LEADER).pieces.into_iter().map(|piece| piece.start).collect();
+    assert_eq!(starts, vec![b"a".to_vec(), b"m".to_vec()]);
+}
+
+#[test]
+fn a_cancelled_end_of_the_current_attempt_changes_nothing() {
+    let mut coordination = Coordination::new(STATEMENT);
+    coordination.open(OLD_LEADER, frame(&spec(OutKind::Gather, 1), 0));
+    assert!(
+        coordination.on_frame(OLD_LEADER, &end(0, SqlEndReason::Cancelled), &|_| None).is_empty()
+    );
+    assert_eq!(coordination.verdict(), Verdict::Running);
+    assert!(
+        coordination.is_current_end(OLD_LEADER, 0),
+        "it still runs as far as the coordinator knows"
+    );
+}
+
+#[test]
+fn the_end_of_a_fragment_it_never_opened_or_from_another_node_is_ignored() {
+    let mut coordination = Coordination::new(STATEMENT);
+    coordination.open(OLD_LEADER, frame(&spec(OutKind::Gather, 1), 0));
+    assert!(coordination.on_frame(OLD_LEADER, &end(5, SqlEndReason::Done), &|_| None).is_empty());
+    assert!(coordination.on_frame(NEW_LEADER, &end(0, SqlEndReason::Done), &|_| None).is_empty());
+    assert_eq!(coordination.verdict(), Verdict::Running);
+    coordination.on_frame(OLD_LEADER, &end(0, SqlEndReason::Done), &|_| None);
+    assert_eq!(coordination.verdict(), Verdict::Done);
+}
+
+#[test]
+fn a_leader_that_did_not_move_or_a_fragment_that_ended_retries_nothing() {
+    let mut coordination = Coordination::new(STATEMENT);
+    coordination.open(OLD_LEADER, frame(&spec(OutKind::Gather, 1), 0));
+    assert!(coordination.leader_moved(0, OLD_LEADER).is_empty(), "the same node");
+    assert!(coordination.leader_moved(7, NEW_LEADER).is_empty(), "no such fragment");
+    coordination.on_frame(OLD_LEADER, &end(0, SqlEndReason::Done), &|_| None);
+    assert!(coordination.leader_moved(0, NEW_LEADER).is_empty(), "it ended");
+    assert!(
+        coordination.node_down(OLD_LEADER, &|_| Some(NEW_LEADER)).is_empty(),
+        "nothing runs there"
+    );
+    assert_eq!(coordination.retries(), 0);
+}
+
+#[test]
+fn a_fallen_node_whose_range_has_no_other_leader_ends_the_statement_with_a_retryable_error() {
+    let mut coordination = Coordination::new(STATEMENT);
+    coordination.open(OLD_LEADER, frame(&spec(OutKind::Gather, 1), 0));
+    // The routing table still names the fallen node.
+    assert!(coordination.node_down(OLD_LEADER, &|_| Some(OLD_LEADER)).is_empty());
+    let Verdict::Failed(error) = coordination.verdict() else { panic!("failed") };
+    assert!(error.retryable);
+    let mut unknown = Coordination::new(STATEMENT);
+    unknown.open(OLD_LEADER, frame(&spec(OutKind::Gather, 1), 0));
+    assert!(unknown.node_down(OLD_LEADER, &|_| None).is_empty());
+    assert!(matches!(unknown.verdict(), Verdict::Failed(_)));
+}
+
+#[test]
+fn a_partition_s_error_ends_the_statement_retryable_or_not_by_its_code() {
+    let mut partition = frame(&spec(OutKind::Gather, 1), 0);
+    partition.fragment = 1;
+    let mut coordination = Coordination::new(STATEMENT);
+    coordination.open_stage(NodeId(5), partition.clone());
+    let moved = SqlEndReason::Error { code: 10107, message: "not the leader".into() };
+    // From another node it counts for nothing.
+    assert!(coordination.on_frame(NodeId(6), &end(1, moved.clone()), &|_| None).is_empty());
+    assert_eq!(coordination.verdict(), Verdict::Running);
+    assert!(coordination.on_frame(NodeId(5), &end(1, moved), &|_| Some(NodeId(6))).is_empty());
+    let Verdict::Failed(error) = coordination.verdict() else { panic!("failed") };
+    assert_eq!((error.code, error.retryable, error.name), (10107, true, "RetryableError"));
+    // A partition's error is never retried alone, and the end of its node after it changes nothing.
+    assert!(coordination.stages_on(NodeId(5)).is_empty(), "it ended");
+
+    let mut refused = Coordination::new(STATEMENT);
+    refused.open_stage(NodeId(5), partition);
+    let denied = SqlEndReason::Error { code: 13, message: "not authorized".into() };
+    refused.on_frame(NodeId(5), &end(1, denied), &|_| None);
+    let Verdict::Failed(error) = refused.verdict() else { panic!("failed") };
+    assert_eq!((error.code, error.retryable, error.name), (13, false, "Unauthorized"));
+}
+
+#[test]
+fn a_partition_that_ended_well_lets_the_statement_end() {
+    let mut partition = frame(&spec(OutKind::Gather, 1), 0);
+    partition.fragment = 1;
+    let mut coordination = Coordination::new(STATEMENT);
+    coordination.open_stage(NodeId(5), partition);
+    assert_eq!(coordination.verdict(), Verdict::Running);
+    coordination.on_frame(NodeId(5), &end(1, SqlEndReason::Done), &|_| None);
+    assert_eq!(coordination.verdict(), Verdict::Done);
+    // A second end of it, an error this time, changes nothing.
+    let late = SqlEndReason::Error { code: 146, message: "late".into() };
+    coordination.on_frame(NodeId(5), &end(1, late), &|_| None);
+    assert_eq!(coordination.verdict(), Verdict::Done);
+}
+
+#[test]
+fn the_kill_of_a_statement_reaches_every_node_once_and_keeps_its_first_failure() {
+    let mut coordination = Coordination::new(STATEMENT);
+    coordination.open(OLD_LEADER, frame(&spec(OutKind::Gather, 1), 0));
+    coordination.leader_moved(0, NEW_LEADER);
+    let failure = SqlEndReason::Error { code: 146, message: "over the limit".into() };
+    coordination.on_frame(NEW_LEADER, &end(0, failure), &|_| None);
+    let ends = coordination.kill(SqlEndReason::Cancelled);
+    let mut nodes: Vec<NodeId> = ends.iter().map(|(node, _)| *node).collect();
+    nodes.sort_unstable();
+    nodes.dedup();
+    assert_eq!(nodes.len(), ends.len(), "each node once");
+    assert!(
+        nodes.contains(&OLD_LEADER) && nodes.contains(&NEW_LEADER),
+        "the replaced attempt's node too"
+    );
+    let Verdict::Failed(error) = coordination.verdict() else { panic!("failed") };
+    assert_eq!(error.code, 146, "the first failure stays");
+}
+
 #[test]
 fn the_fall_of_a_node_that_runs_a_stage_other_than_a_leaf_ends_the_statement() {
     let mut coordination = Coordination::new(STATEMENT);

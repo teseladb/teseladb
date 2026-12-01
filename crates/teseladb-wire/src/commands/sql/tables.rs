@@ -1,0 +1,204 @@
+//! The tables of a statement of the `sql` command: who may read or list them (FR-024, FR-072), each table resolved
+//! with its catalogue entry, its schema and where its rows come from, and the schema of a collection without a record
+//! proposed from its validator or a sample of its documents (FR-019).
+
+use super::*;
+
+/// Whether a user with `privileges` may read table `name` (`find`, FR-024); every table without authorization.
+pub(super) fn may_find(privileges: Option<&[Privilege]>, name: &TableName) -> bool {
+    let target = Target::collection(&name.database, &name.collection);
+    privileges.is_none_or(|p| authz::allows(p, &target, ActionType::Find))
+}
+
+/// Whether a user with `privileges` can list collection `collection` of `database` (FR-024, FR-072): with
+/// `listCollections` on the database or any privilege on the collection, as `listCollections` with
+/// `authorizedCollections` shows it; every collection without authorization.
+pub fn can_list(privileges: Option<&[Privilege]>, database: &str, collection: &str) -> bool {
+    privileges.is_none_or(|p| {
+        authz::allows(p, &Target::database(database), ActionType::ListCollections)
+            || p.iter().any(|x| x.resource.covers(&Target::collection(database, collection)))
+    })
+}
+
+/// What the command's user can list of the cluster's catalogue, for the tables of the introspection and `SHOW`.
+pub(super) fn visible_of<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    privileges: Option<&[Privilege]>,
+) -> Result<Visible, CommandError> {
+    let mut catalog = teseladb_meta::catalog::Catalog::default();
+    for (namespace, entry) in ctx.backend.collections()? {
+        if namespace.coll.starts_with("system.") {
+            continue;
+        }
+        if let Some(schema) = ctx.backend.sql_schema(entry.id) {
+            catalog.sql_schemas.insert(entry.id, schema);
+        }
+        catalog.collections.insert(namespace, entry);
+    }
+    let user = ctx.backend.authenticated_user().map(|u| u.user).unwrap_or_default();
+    visible(&catalog, &user, ctx.db, |db, coll| can_list(privileges, db, coll))
+        .map_err(|e| CommandError::new(BAD_VALUE, e.to_string()))
+}
+
+/// The table `name` of a statement: its catalogue entry, its kept schema or a sample of its documents, and where its
+/// rows come from. With `snapshot`, the backend gives no reader of its own and the documents are read now.
+pub(super) fn table_of_statement<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    name: TableName,
+    sample: usize,
+    concern: ReadConcern,
+    snapshot: Option<&mut scan::Snapshot>,
+) -> Result<SqlTable, CommandError> {
+    let ns = Namespace { db: name.database.clone(), coll: name.collection.clone() };
+    let Some(entry) = ctx.backend.collection(&ns)? else {
+        return Err(CommandError::new(
+            NAMESPACE_NOT_FOUND,
+            format!("table '{}' not found", name.namespace()),
+        ));
+    };
+    // The windows a range released are read from the archive's files (FR-063), which this node cannot read yet:
+    // the statement is refused instead of answering without them.
+    if ctx.backend.archive_state(entry.id).is_some_and(|s| s.entries.values().any(|e| e.released)) {
+        return Err(CommandError::new(
+            COMMAND_NOT_SUPPORTED,
+            format!(
+                "table '{}' has released windows, which the sql command does not read yet",
+                name.namespace()
+            ),
+        ));
+    }
+    let schema = ctx.backend.sql_schema(entry.id);
+    let kept = schema.as_ref().is_some_and(|e| e.schema.is_some());
+    if super::super::query::reads_measurements(&entry, ctx.cmd)? {
+        pin_statement_mark(ctx.backend);
+        let mut documents = Vec::new();
+        super::super::query::for_each_doc(
+            ctx.backend,
+            (&entry, ctx.cmd),
+            &Document::new(),
+            None,
+            None,
+            concern,
+            |_, bytes| {
+                documents.push(bytes.to_vec());
+                Ok(true)
+            },
+        )?;
+        let sample: Vec<Vec<u8>> =
+            if kept { Vec::new() } else { documents.iter().take(sample).cloned().collect() };
+        let schema = if kept { schema } else { record_schema(ctx, &entry, schema, &sample)? };
+        let data = TableData::Documents(documents);
+        return Ok(SqlTable { name, collection: entry.id, schema, sample, data });
+    }
+    let (start, end) = super::super::query::documents_of(&entry);
+    let sample: Vec<Vec<u8>> = match kept {
+        true => Vec::new(),
+        false => ctx
+            .backend
+            .scan(&start, &end, sample, concern)?
+            .into_iter()
+            .map(|(_, stored)| teseladb_keys::stored::strip(stored))
+            .collect(),
+    };
+    let schema = if kept { schema } else { record_schema(ctx, &entry, schema, &sample)? };
+    let spans = super::super::partition_spans(ctx.backend, &start, &end)
+        .unwrap_or_else(|| vec![(start, end)]);
+    if let Some(snapshot) = snapshot {
+        snapshot.read_from(ctx.backend, &spans, concern)?;
+    }
+    let fields = ctx.backend.field_numbers(entry.id);
+    let data = TableData::Spans { spans, fields };
+    Ok(SqlTable { name, collection: entry.id, schema, sample, data })
+}
+
+/// Fixes the statement's mark before the command reads the measurements of a time series (FR-023): the clock now,
+/// exactly there, when the read concern gives none. The measurements are read here, before the statement runs; with
+/// the mark fixed, they and the ranges of its other tables, which its fragments read later, are at the same mark (the
+/// node takes the command's read mark as the statement's).
+fn pin_statement_mark<B: Backend + ?Sized>(backend: &mut B) {
+    if backend.read_mark().is_some() {
+        return;
+    }
+    let at = backend.cluster_mark();
+    backend.set_read_mark(Some(teseladb_txn::causal::ReadMark {
+        at,
+        learned: false,
+        uncertain_to: None,
+    }));
+}
+
+/// The schema of a collection that has no record (FR-019): that of its validator's `$jsonSchema`, or a sample of its
+/// documents, proposed once as its record with a request every node makes the same; then the record the catalogue
+/// applied, which may be another statement's. A backend that keeps none gives the one computed here.
+pub(crate) fn record_schema<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    entry: &teseladb_meta::catalog::CollectionEntry,
+    found: Option<SqlSchemaEntry>,
+    sample: &[Vec<u8>],
+) -> Result<Option<SqlSchemaEntry>, CommandError> {
+    let bad = |e: teseladb_sql::schema::SchemaError| CommandError::new(BAD_VALUE, e.to_string());
+    let computed = match teseladb_sql::catalog::validator_schema(&entry.options).map_err(bad)? {
+        Some(schema) => schema,
+        None => {
+            let docs = sample
+                .iter()
+                .map(|bytes| Document::from_stored(bytes.clone()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| {
+                    CommandError::new(BAD_VALUE, format!("a stored document is not BSON: {e:?}"))
+                })?;
+            let sampled_at = Some(ctx.backend.wall_ms());
+            teseladb_sql::schema::SqlSchema { sampled_at, ..sample_schema(&docs) }
+        }
+    };
+    let record = teseladb_sql::catalog::record_of(&computed).map_err(bad)?;
+    let expected_version = found.as_ref().map_or(0, |e| e.version);
+    let request = schema_request(entry.id, expected_version);
+    ctx.backend.propose_sql_schema(entry.id, expected_version, Some(record.clone()), request)?;
+    let applied = ctx.backend.sql_schema(entry.id).filter(|e| e.schema.is_some());
+    Ok(applied.or(Some(SqlSchemaEntry { version: expected_version + 1, schema: Some(record) })))
+}
+
+/// At most `n` documents of collection `entry` as BSON, the measurements of a time series unpacked: what a schema is
+/// sampled from (FR-019).
+pub(crate) fn sample_of<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    entry: &teseladb_meta::catalog::CollectionEntry,
+    n: usize,
+    concern: ReadConcern,
+) -> Result<Vec<Vec<u8>>, CommandError> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if super::super::query::reads_measurements(entry, ctx.cmd)? {
+        let mut documents = Vec::new();
+        super::super::query::for_each_doc(
+            ctx.backend,
+            (entry, ctx.cmd),
+            &Document::new(),
+            None,
+            None,
+            concern,
+            |_, bytes| {
+                documents.push(bytes.to_vec());
+                Ok(documents.len() < n)
+            },
+        )?;
+        return Ok(documents);
+    }
+    let (start, end) = super::super::query::documents_of(entry);
+    Ok(ctx
+        .backend
+        .scan(&start, &end, n, concern)?
+        .into_iter()
+        .map(|(_, stored)| teseladb_keys::stored::strip(stored))
+        .collect())
+}
+
+/// The request of the proposal of a schema record for collection `collection` at `expected_version`
+/// ([`teseladb_sql::catalog::proposal_id`]): the first eight bytes of its digest, the same on every node.
+pub fn schema_request(collection: u32, expected_version: u64) -> u64 {
+    let id = teseladb_sql::catalog::proposal_id(&collection.to_string(), expected_version);
+    let digest = id.rsplit('-').next().unwrap_or_default();
+    u64::from_str_radix(digest, 16).unwrap_or_default()
+}

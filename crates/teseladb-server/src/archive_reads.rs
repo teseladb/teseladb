@@ -43,8 +43,8 @@ struct Kept {
 /// Bumped by [`forget`]: rows kept in an older generation are read again.
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Drops the rows every node of the process kept: the next read of a file goes to the store again (after
-/// objects were deleted, and in the tests that take the store away).
+/// Drops the rows, the footers and the opened seals every node of the process kept: the next read of a file goes
+/// to the store again (after objects were deleted, and in the tests that take the store away).
 pub fn forget() {
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
@@ -72,19 +72,43 @@ pub const FOOTER_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// The most objects whose seal the node keeps opened ([`ArchiveFiles::range`]); past it they are opened again.
 const MOST_OPENED: usize = 4096;
 
-/// The byte ranges of files' footers and page indexes the node read, by object, offset and length, least recently
-/// used first out.
+/// An object of the store as its manifest entry names it: its bytes in the store and the checksum of its documents.
+/// An object written again under the same name (a store restored, a job that ran twice) has another checksum or
+/// length, so nothing kept of the old one is taken for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Stored {
+    /// The object's bytes in the store: a sealed object is longer than its file.
+    pub bytes: u64,
+    /// The checksum of its documents, as the manifest has it.
+    pub checksum: u64,
+}
+
+impl Stored {
+    /// The object of `file`, a manifest's released entry.
+    #[must_use]
+    pub fn of(file: &ReleasedFile) -> Stored {
+        Stored { bytes: file.bytes, checksum: file.checksum }
+    }
+}
+
+/// The key of a kept range: the object, which of its versions, where the range starts and its length.
+type FooterKey = (String, Stored, u64, u32);
+
+/// The byte ranges of files' footers and page indexes the node read, by object and version, offset and length,
+/// least recently used first out.
 #[derive(Default)]
 struct Footers {
-    ranges: HashMap<(String, u64, u32), (Arc<Vec<u8>>, u64)>,
+    ranges: HashMap<FooterKey, (Arc<Vec<u8>>, u64)>,
     bytes: usize,
     tick: u64,
     hits: u64,
     misses: u64,
+    /// The [`GENERATION`] they were kept in.
+    generation: u64,
 }
 
 impl Footers {
-    fn get(&mut self, key: &(String, u64, u32)) -> Option<Arc<Vec<u8>>> {
+    fn get(&mut self, key: &FooterKey) -> Option<Arc<Vec<u8>>> {
         self.tick += 1;
         let tick = self.tick;
         match self.ranges.get_mut(key) {
@@ -100,7 +124,7 @@ impl Footers {
         }
     }
 
-    fn put(&mut self, key: (String, u64, u32), bytes: Arc<Vec<u8>>) {
+    fn put(&mut self, key: FooterKey, bytes: Arc<Vec<u8>>) {
         if bytes.len() > FOOTER_CACHE_BYTES {
             return;
         }
@@ -124,6 +148,14 @@ impl Footers {
 
 /// The seal of an object as the node opened it: `None` for an object in clear.
 type Seal = Option<Arc<teseladb_parquet::crypt::Opened>>;
+
+/// The seals the node opened, by object and version.
+#[derive(Default)]
+struct Seals {
+    opened: HashMap<(String, Stored), Seal>,
+    /// The [`GENERATION`] they were opened in.
+    generation: u64,
+}
 
 /// The most opened stores the node keeps between two operations: one per operation running at once, up to this.
 pub const MOST_IDLE_STORES: usize = 8;
@@ -152,7 +184,7 @@ pub struct ArchiveFiles {
     config: ArchiveConfig,
     kept: Mutex<Kept>,
     footers: Mutex<Footers>,
-    seals: Mutex<HashMap<String, Seal>>,
+    seals: Mutex<Seals>,
     /// Opened stores between two operations, at most [`MOST_IDLE_STORES`].
     idle: Mutex<Vec<ArchiveStore>>,
     /// The stores opened since the node started.
@@ -167,14 +199,26 @@ fn lock(m: &Mutex<Kept>) -> std::sync::MutexGuard<'_, Kept> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The kept footers of `m`, emptied when [`forget`] was called since they were kept.
 fn lock_footers(m: &Mutex<Footers>) -> std::sync::MutexGuard<'_, Footers> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    let mut f = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = GENERATION.load(std::sync::atomic::Ordering::Acquire);
+    if f.generation != now {
+        // The counters of hits and misses go on: `serverStatus` shows them since the process started.
+        let (hits, misses) = (f.hits, f.misses);
+        *f = Footers { generation: now, hits, misses, ..Footers::default() };
+    }
+    f
 }
 
-fn lock_seals(
-    m: &Mutex<HashMap<String, Seal>>,
-) -> std::sync::MutexGuard<'_, HashMap<String, Seal>> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+/// The opened seals of `m`, emptied when [`forget`] was called since they were opened.
+fn lock_seals(m: &Mutex<Seals>) -> std::sync::MutexGuard<'_, Seals> {
+    let mut s = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = GENERATION.load(std::sync::atomic::Ordering::Acquire);
+    if s.generation != now {
+        *s = Seals { generation: now, ..Seals::default() };
+    }
+    s
 }
 
 impl std::fmt::Debug for ArchiveFiles {
@@ -192,7 +236,7 @@ impl ArchiveFiles {
             config,
             kept: Mutex::new(Kept::default()),
             footers: Mutex::new(Footers::default()),
-            seals: Mutex::new(HashMap::new()),
+            seals: Mutex::new(Seals::default()),
             idle: Mutex::new(Vec::new()),
             opened: AtomicU64::new(0),
         }
@@ -352,11 +396,13 @@ impl ArchiveFiles {
     ///
     /// As [`ArchiveFiles::rows`]: a key this node has not taken yet is [`unreachable_store`] (retryable), a seal
     /// that does not open [`damaged_file`].
-    fn seal(&self, object: &str, stored: u64) -> Result<Seal, CommandError> {
+    fn seal(&self, object: &str, version: Stored) -> Result<Seal, CommandError> {
         use teseladb_parquet::crypt::{HEADER_LEN, Opened, edges, key_id};
-        if let Some(seal) = lock_seals(&self.seals).get(object) {
+        let name = (object.to_owned(), version);
+        if let Some(seal) = lock_seals(&self.seals).opened.get(&name) {
             return Ok(seal.clone());
         }
+        let stored = version.bytes;
         let seal = match edges(stored) {
             // Shorter than a header and a tail: not sealed.
             Err(_) => None,
@@ -383,28 +429,28 @@ impl ArchiveFiles {
             }
         };
         let mut seals = lock_seals(&self.seals);
-        if seals.len() >= MOST_OPENED {
-            seals.clear();
+        if seals.opened.len() >= MOST_OPENED {
+            seals.opened.clear();
         }
-        seals.insert(object.to_owned(), seal.clone());
+        seals.opened.insert(name, seal.clone());
         Ok(seal)
     }
 
-    /// The bytes of the plain file of object `object`, `stored` bytes in the store: the file a SQL scan reads by
+    /// The bytes of the plain file of object `object`, of `version` in the store: the file a SQL scan reads by
     /// ranges ([`ArchiveFiles::range`]).
     ///
     /// # Errors
     ///
     /// As [`ArchiveFiles::range`].
-    pub fn plain_len(&self, object: &str, stored: u64) -> Result<u64, CommandError> {
-        Ok(self.seal(object, stored)?.map_or(stored, |s| s.plain_len()))
+    pub fn plain_len(&self, object: &str, version: Stored) -> Result<u64, CommandError> {
+        Ok(self.seal(object, version)?.map_or(version.bytes, |s| s.plain_len()))
     }
 
-    /// `len` bytes of the plain file of object `object` (`stored` bytes in the store) from byte `offset`: what a SQL
+    /// `len` bytes of the plain file of object `object` (of `version` in the store) from byte `offset`: what a SQL
     /// fragment's scan of the file asks for, its footer, page index, Bloom filters and column chunks (025 FR-067).
     /// A sealed object's range is read from the chunks it touches and authenticated. The ranges of a footer and a
-    /// page index (`metadata`) are kept node-wide, least recently used out past [`FOOTER_CACHE_BYTES`]: the
-    /// objects never change.
+    /// page index (`metadata`) are kept node-wide by object and version, least recently used out past
+    /// [`FOOTER_CACHE_BYTES`], until [`forget`]: an object written again under its name is another version.
     ///
     /// # Errors
     ///
@@ -413,15 +459,16 @@ impl ArchiveFiles {
     pub fn range(
         &self,
         object: &str,
-        (offset, len, stored): (u64, u32, u64),
+        (offset, len): (u64, u32),
+        version: Stored,
         metadata: bool,
     ) -> Result<Vec<u8>, CommandError> {
-        let key = (object.to_owned(), offset, len);
+        let key = (object.to_owned(), version, offset, len);
         if metadata && let Some(bytes) = lock_footers(&self.footers).get(&key) {
             return Ok(bytes.as_ref().clone());
         }
         let end = offset.saturating_add(u64::from(len));
-        let bytes = match self.seal(object, stored)? {
+        let bytes = match self.seal(object, version)? {
             None => self.stored_range(object, offset, end)?,
             Some(seal) => {
                 let sealed = seal.encrypted_range(offset..end);
@@ -563,10 +610,10 @@ mod tests {
             .run(Op::Put { key: "c/1/pooled.parquet".into(), body: written.bytes.clone() })
             .unwrap();
         let files = ArchiveFiles::new(ArchiveConfig { url, ..ArchiveConfig::default() });
-        let stored = written.bytes.len() as u64;
+        let stored = Stored::of(&released("c/1/pooled.parquet", &written));
 
         for offset in 0..10_u64 {
-            let bytes = files.range("c/1/pooled.parquet", (offset, 4, stored), false).unwrap();
+            let bytes = files.range("c/1/pooled.parquet", (offset, 4), stored, false).unwrap();
             assert_eq!(bytes.len(), 4);
         }
         crate::archive_reads::forget();
@@ -630,19 +677,19 @@ mod tests {
         let config =
             ArchiveConfig { url: url.clone(), encryption: Some(ring), ..ArchiveConfig::default() };
         let files = ArchiveFiles::new(config);
-        let stored = sealed.len() as u64;
+        let stored = Stored { bytes: sealed.len() as u64, checksum: 11 };
 
         assert_eq!(files.plain_len(name, stored).unwrap(), plain.len() as u64);
         let edge = chunk as u64 - 10;
         for (offset, len) in [(0_u64, 100_u32), (edge, 20), (plain.len() as u64 - 8, 8)] {
-            let got = files.range(name, (offset, len, stored), false).unwrap();
+            let got = files.range(name, (offset, len), stored, false).unwrap();
             let from = usize::try_from(offset).unwrap();
             assert_eq!(got, plain[from..from + len as usize], "{offset}+{len}");
         }
         // A footer's range: read once from the store, then kept.
-        let tail = (plain.len() as u64 - 64, 64_u32, stored);
-        let first = files.range(name, tail, true).unwrap();
-        let again = files.range(name, tail, true).unwrap();
+        let tail = (plain.len() as u64 - 64, 64_u32);
+        let first = files.range(name, tail, stored, true).unwrap();
+        let again = files.range(name, tail, stored, true).unwrap();
         assert_eq!(first, again);
         let cache = files.footer_cache_document();
         assert_eq!(cache.get("hits"), Some(&teseladb_bson::Value::Int64(1)), "{cache:?}");
@@ -654,16 +701,65 @@ mod tests {
         changed[at] ^= 1;
         let other = "c/1/t.parquet.sealed";
         store.run(Op::Put { key: other.into(), body: changed }).unwrap();
-        let e = files.range(other, (chunk as u64, 100, stored), false);
+        let e = files.range(other, (chunk as u64, 100), stored, false);
         assert!(e.is_err_and(|e| e.code.code == 347));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An object written again under its name, as its manifest entry names it (another checksum), never takes the
+    /// footer kept of the one before; [`forget`] drops the footers and the opened seals with the rows.
+    #[test]
+    fn a_footer_kept_is_of_one_version_of_its_object_and_forget_drops_it() {
+        let dir = std::env::temp_dir()
+            .join(format!("teseladb-archive-reads-versions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let url = format!("file://{}", dir.display());
+        let mut store = ArchiveStore::open(&url, false, false).unwrap();
+        let name = "c/1/v.parquet";
+        let put = |store: &mut ArchiveStore, body: Vec<u8>| {
+            store.run(Op::Put { key: name.into(), body }).unwrap();
+        };
+        put(&mut store, vec![1; 256]);
+        let files = ArchiveFiles::new(ArchiveConfig { url, ..ArchiveConfig::default() });
+        let old = Stored { bytes: 256, checksum: 1 };
+        assert_eq!(files.range(name, (192, 64), old, true).unwrap(), vec![1; 64]);
+
+        // Written again: same name and length, another checksum.
+        put(&mut store, vec![2; 256]);
+        let new = Stored { bytes: 256, checksum: 2 };
+        assert_eq!(
+            files.range(name, (192, 64), new, true).unwrap(),
+            vec![2; 64],
+            "another version"
+        );
+
+        forget();
+        assert_eq!(files.range(name, (192, 64), old, true).unwrap(), vec![2; 64], "read again");
+        assert!(lock_seals(&files.seals).opened.len() <= 1, "the seals opened before were dropped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forget_empties_the_footers_and_the_seals_but_keeps_their_counters() {
+        let footers = Mutex::new(Footers::default());
+        let seals = Mutex::new(Seals::default());
+        let key = (String::from("o"), Stored { bytes: 1, checksum: 1 }, 0_u64, 1_u32);
+        lock_footers(&footers).put(key.clone(), Arc::new(vec![1]));
+        lock_seals(&seals).opened.insert((String::from("o"), key.1), None);
+
+        forget();
+
+        let mut f = lock_footers(&footers);
+        assert!(f.get(&key).is_none());
+        assert_eq!(f.misses, 1, "the counters go on across a forget");
+        assert!(lock_seals(&seals).opened.is_empty());
     }
 
     #[test]
     fn the_footers_kept_go_least_recently_used_first_past_their_bytes() {
         let mut footers = Footers::default();
         let third = FOOTER_CACHE_BYTES / 3 + 1;
-        let key = |n: u64| (format!("o{n}"), n, 1_u32);
+        let key = |n: u64| (format!("o{n}"), Stored { bytes: n, checksum: n }, n, 1_u32);
         footers.put(key(1), Arc::new(vec![1; third]));
         footers.put(key(2), Arc::new(vec![2; third]));
         // The first is used again: the second is the least recently used.

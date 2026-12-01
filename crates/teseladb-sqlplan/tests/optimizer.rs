@@ -196,6 +196,29 @@ fn constants_are_folded_with_the_physical_expressions_the_node_gives() -> Result
 }
 
 #[test]
+fn a_thread_without_physical_expressions_evaluates_nothing_and_says_why() {
+    use teseladb_sqlplan::optimizer::evaluator::{can_evaluate, create_physical_expr};
+    // A thread of its own, which no other test gave a creator.
+    std::thread::spawn(|| {
+        assert!(!can_evaluate());
+        let expr = teseladb_sqlplan::expr::lit(1_i64);
+        let schema = teseladb_sqlplan::common::DFSchema::empty();
+        let props = teseladb_sqlplan::expr::execution_props::ExecutionProps::new();
+        let context =
+            teseladb_sqlplan::expr::physical_planning_context::PhysicalPlanningContext::default();
+        let refused = create_physical_expr(&expr, &schema, &props, &context);
+        assert!(refused.is_err());
+        // Giving one returns the one it had, none here, and the thread can evaluate from then on.
+        assert!(set_physical_expr_creator(Some(sums)).is_none());
+        assert!(can_evaluate());
+        assert!(set_physical_expr_creator(None).is_some());
+        assert!(!can_evaluate());
+    })
+    .join()
+    .expect("the case");
+}
+
+#[test]
 fn a_plan_too_tall_to_optimize_is_refused_before_the_rules_walk_it() {
     let tables: String =
         (1..2_000).map(|n| format!(" JOIN orders AS t{n} ON t0.id = t{n}.id")).collect();

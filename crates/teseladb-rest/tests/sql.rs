@@ -504,3 +504,71 @@ fn json_and_wildcards_keep_the_json_reply_and_other_routes_never_stream() {
     assert!(sql_arrow(&req, &mut f).is_none());
     assert_eq!(handle(&req, &mut f).status, 406, "only the SQL route answers in Arrow");
 }
+
+#[test]
+fn a_whole_double_or_a_64_bit_batch_size_and_zero_are_counts() {
+    use teseladb_rest::sql::command;
+    for size in [Value::Double(2.0), Value::Int64(3), Value::Int32(0)] {
+        let body = Document::new().with("sql", "SELECT 1").with("batchSize", size.clone());
+        let (_, built) = command(&body).expect("a count");
+        assert_eq!(built.get("batchSize"), Some(&size));
+    }
+    for size in [Value::Double(-1.0), Value::Double(f64::INFINITY), Value::Double(f64::NAN)] {
+        let body = Document::new().with("sql", "SELECT 1").with("batchSize", size);
+        let refused = command(&body).expect_err("no count");
+        assert_eq!(refused.code, teseladb_wire::error::BAD_VALUE);
+    }
+    let text = Document::new().with("sql", "SELECT 1").with("batchSize", "2");
+    assert_eq!(command(&text).expect_err("a text").code, teseladb_wire::error::BAD_VALUE);
+}
+
+#[test]
+fn the_command_of_a_body_starts_with_its_statement_and_passes_max_time_as_it_is() {
+    use teseladb_rest::sql::command;
+    let body = Document::new().with("maxTimeMS", "soon").with("sql", "SELECT 1");
+    let (db, built) = command(&body).expect("built");
+    assert_eq!(db, "admin");
+    assert_eq!(built.iter().next().map(|(k, _)| k), Some("sql"), "sql first");
+    // The command, not the route, checks maxTimeMS as it does from a driver.
+    assert_eq!(built.get("maxTimeMS"), Some(&Value::from("soon")));
+}
+
+#[test]
+fn a_reply_without_a_cursor_answers_no_rows_and_a_null_cursor() {
+    use teseladb_rest::sql::{first_answer, next_answer};
+    let reply = Document::new().with("ok", 1.0);
+    let first = first_answer(&reply);
+    assert_eq!(first.get("columns"), Some(&Value::Array(Vec::new())));
+    assert_eq!(first.get("rows"), Some(&Value::Array(Vec::new())));
+    assert_eq!(first.get("cursor"), Some(&Value::Null));
+    let next = next_answer(&reply);
+    assert_eq!(next.get("rows"), Some(&Value::Array(Vec::new())));
+    assert_eq!(next.get("cursor"), Some(&Value::Null));
+}
+
+#[test]
+fn a_cursor_id_of_32_bits_is_followed_and_a_row_that_is_no_document_is_kept() {
+    use teseladb_rest::sql::next_answer;
+    let cursor = Document::new()
+        .with("id", Value::Int32(5))
+        .with("nextBatch", vec![Value::Document(Document::new().with("a", 1)), Value::Int32(9)]);
+    let answer = next_answer(&Document::new().with("cursor", cursor));
+    assert!(matches!(answer.get("cursor"), Some(Value::String(_))), "{answer:?}");
+    assert_eq!(
+        answer.get("rows"),
+        Some(&Value::Array(vec![Value::Array(vec![Value::Int32(1)]), Value::Int32(9)]))
+    );
+    let text_id = Document::new().with("id", "5").with("nextBatch", Vec::<Value>::new());
+    let answer = next_answer(&Document::new().with("cursor", text_id));
+    assert_eq!(answer.get("cursor"), Some(&Value::Null), "an id that is no number is no cursor");
+}
+
+#[test]
+fn an_arrow_reply_of_no_batches_is_the_schema_and_the_marker() {
+    use teseladb_rest::sql::ArrowPieces;
+    let mut pieces = ArrowPieces::new(&schema(), Box::new(std::iter::empty())).expect("a schema");
+    let body: Vec<u8> = pieces.by_ref().flatten().collect();
+    assert_eq!(read_stream(&body), (true, Vec::new(), true));
+    assert!(pieces.failure().is_none());
+    assert!(pieces.next().is_none(), "nothing after the marker");
+}

@@ -902,6 +902,7 @@ own	crates/teseladb-parquet/src/writer.rs
 own	crates/teseladb-sqlexec/src/aggregate/groups.rs
 own	crates/teseladb-sqlexec/src/aggregate/limited.rs
 own	crates/teseladb-sqlexec/src/aggregate/mod.rs
+own	crates/teseladb-sqlexec/src/aggregate/spilled.rs
 own	crates/teseladb-sqlexec/src/aggregate/weigh.rs
 own	crates/teseladb-sqlexec/src/attempt_node.rs
 own	crates/teseladb-sqlexec/src/budget.rs
@@ -921,10 +922,16 @@ own	crates/teseladb-sqlexec/src/fragment_mark.rs
 own	crates/teseladb-sqlexec/src/fragment_plan.rs
 own	crates/teseladb-sqlexec/src/join/bounds.rs
 own	crates/teseladb-sqlexec/src/join/hash.rs
+own	crates/teseladb-sqlexec/src/join/hash/build.rs
+own	crates/teseladb-sqlexec/src/join/hash/probe.rs
 own	crates/teseladb-sqlexec/src/join/hash/stretch.rs
 own	crates/teseladb-sqlexec/src/join/mod.rs
 own	crates/teseladb-sqlexec/src/join/nested_loop.rs
 own	crates/teseladb-sqlexec/src/keyed.rs
+own	crates/teseladb-sqlexec/src/keyed/chained.rs
+own	crates/teseladb-sqlexec/src/keyed/cut.rs
+own	crates/teseladb-sqlexec/src/keyed/run.rs
+own	crates/teseladb-sqlexec/src/keyed/spec.rs
 own	crates/teseladb-sqlexec/src/leaf.rs
 own	crates/teseladb-sqlexec/src/lib.rs
 own	crates/teseladb-sqlexec/src/limit.rs
@@ -932,6 +939,8 @@ own	crates/teseladb-sqlexec/src/memory.rs
 own	crates/teseladb-sqlexec/src/operator.rs
 own	crates/teseladb-sqlexec/src/physical_planner/instantiate.rs
 own	crates/teseladb-sqlexec/src/physical_planner/lower.rs
+own	crates/teseladb-sqlexec/src/physical_planner/lower/join.rs
+own	crates/teseladb-sqlexec/src/physical_planner/lower/limits.rs
 own	crates/teseladb-sqlexec/src/physical_planner/mod.rs
 own	crates/teseladb-sqlexec/src/project.rs
 own	crates/teseladb-sqlexec/src/remote_end.rs
@@ -953,6 +962,7 @@ own	crates/teseladb-sqlexec/src/window/mod.rs
 own	crates/teseladb-sqlexec/src/window/operator.rs
 own	crates/teseladb-sqlexec/src/window/pick.rs
 own	crates/teseladb-sqlexec/src/window/spilled.rs
+own	crates/teseladb-sqlexec/src/window/spilled/frame.rs
 own	crates/teseladb-sqlexec/src/window/stream.rs
 own	crates/teseladb-sqlfn/src/aggregate/common/mod.rs
 own	crates/teseladb-sqlfn/src/aggregate/lane_sum.rs

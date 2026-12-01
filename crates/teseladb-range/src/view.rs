@@ -1441,8 +1441,9 @@ impl RangeView {
     /// blocks without reading their cells where it can (025 T240): the local documents, without those whose rule
     /// field `rule` is a date of one of `hidden`'s windows inside its keys (the copies the files the read takes hold).
     /// It gives how many there are, with `field` the bounds of its values among them, and the keys they lie between
-    /// (each block's from the key before it to its last), which the caller checks the files' keys against: a key the
-    /// local part and a file both hold is taken once, the local one.
+    /// (each block's from the key before it, or the least key its file's index gives when that is greater, to its
+    /// last), which the caller checks the files' keys against: a key the local part and a file both hold is taken
+    /// once, the local one.
     ///
     /// A block taken whole whose keys no window reaches counts all its documents and its bounds; one whose keys lie
     /// inside every window that reaches them counts those whose date (its column of `rule`) is outside them, and its
@@ -1488,12 +1489,18 @@ impl RangeView {
             match scan.next_columns(&self.lsm, None) {
                 SharedColumnStep::Columns(c) => {
                     let block = c.view();
+                    // The block's keys lie in `[first, c.last]`: the key before it in the read, or
+                    // the least key its file's index gives, whichever is greater. Without the
+                    // file's, the first block of a read would reach back to the read's start, over
+                    // the keys of the files below the local documents, and the check of the files
+                    // would always find a row group there.
+                    let first = if c.from > lower { c.from.clone() } else { lower.clone() };
                     let near: Vec<&HiddenWindow> =
-                        hidden.iter().filter(|w| w.reaches(&lower, &c.last)).collect();
+                        hidden.iter().filter(|w| w.reaches(&first, &c.last)).collect();
                     let gone = match near.is_empty() {
                         true => 0,
                         false => {
-                            if !near.iter().all(|w| w.holds(&lower) && w.holds(&c.last)) {
+                            if !near.iter().all(|w| w.holds(&first) && w.holds(&c.last)) {
                                 return None;
                             }
                             block
@@ -1517,7 +1524,7 @@ impl RangeView {
                             }
                             b.merge(&block.bounds(f)?);
                         }
-                        out.keys.push((lower.clone(), c.last.clone()));
+                        out.keys.push((first, c.last.clone()));
                     }
                     lower.clone_from(&c.last);
                 }

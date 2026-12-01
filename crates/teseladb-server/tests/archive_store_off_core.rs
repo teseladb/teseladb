@@ -17,7 +17,7 @@ mod cases {
     use teseladb::engine::core::thread::async_ as in_thread;
     use teseladb_io::engine::{EngineConfig, NodeEngine, wait};
     use teseladb_server::archive_job::ArchiveConfig;
-    use teseladb_server::archive_reads::ArchiveFiles;
+    use teseladb_server::archive_reads::{ArchiveFiles, Stored};
 
     /// How long a case may take before it is taken for stuck.
     const LIMIT: Duration = Duration::from_secs(10);
@@ -76,7 +76,8 @@ mod cases {
                 run_in_background(in_thread(move || {
                     assert!(wait::in_engine_thread());
                     let started = Instant::now();
-                    let answer = reading.range(object, (0, 4, 4), false).map(|b| b.len());
+                    let version = Stored { bytes: 4, checksum: 0 };
+                    let answer = reading.range(object, (0, 4), version, false).map(|b| b.len());
                     drop(tx.send((answer.map_err(|e| e.code.code), started.elapsed())));
                 }));
             })
