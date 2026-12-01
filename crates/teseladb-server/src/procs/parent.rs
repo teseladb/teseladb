@@ -124,7 +124,26 @@ pub fn spawn_self_with_env(
         message: format!("the path of this program: {e}"),
         log: String::new(),
     })?;
-    NodeProc::spawn_with_env(&me, &a.to_args(), Some(&log_path(recipe)), env)
+    let args = a.to_args();
+    let mut tries = 1;
+    loop {
+        match NodeProc::spawn_with_env(&me, &args, Some(&log_path(recipe)), env) {
+            Err(e) if busy_port(&e) && tries < BUSY_PORT_TRIES => tries += 1,
+            started => return started,
+        }
+    }
+}
+
+/// How many times [`spawn_self`] starts a node process whose port was taken meanwhile.
+pub const BUSY_PORT_TRIES: u32 = 5;
+
+/// Whether a node process did not start because a port its recipe chose was in use: a recipe that takes a free port
+/// by binding port 0 and letting it go (to announce the port it then listens on) races the other processes of a
+/// parallel run, and the next start of the recipe chooses another one. Without its own `--ports` argument the
+/// process chose them; a restart, which keeps its ports, never retries.
+#[must_use]
+pub fn busy_port(e: &StartError) -> bool {
+    e.kind == format!("io:{:?}", io::ErrorKind::AddrInUse)
 }
 
 /// [`spawn_self`], which has to start.
@@ -552,6 +571,26 @@ impl Drop for NodeProc {
         self.terminate();
         if let Some(l) = &self.log {
             let _ = fs::remove_file(l);
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_port_in_use_starts_a_recipe_again() {
+        let error = |kind: &str| StartError {
+            kind: kind.to_owned(),
+            message: String::new(),
+            log: String::new(),
+        };
+        assert!(busy_port(&error("io:AddrInUse")));
+        assert_eq!(error_kind("AddrInUse"), io::ErrorKind::AddrInUse, "the kind a node reports");
+        for other in ["io:AddrNotAvailable", "locked", "config", "join", "exit"] {
+            assert!(!busy_port(&error(other)), "{other}");
         }
     }
 }
