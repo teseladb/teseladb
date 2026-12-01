@@ -298,7 +298,7 @@ fn flight_call(h2: &mut flight_client::H2, key: &str) -> i32 {
 
 /// The body of the answer of the MCP tool `sql` of `SELECT 1` with `key`.
 fn sql_over_mcp(at: SocketAddr, key: &str) -> String {
-    let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sql","arguments":{"database":"app","query":"SELECT 1 AS one"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#;
+    let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sql","arguments":{"database":"app","sql":"SELECT 1 AS one"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#;
     let req = Request::new("POST", "/mcp")
         .header("Authorization", &format!("Bearer {key}"))
         .header("Content-Type", "application/json")
