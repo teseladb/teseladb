@@ -319,19 +319,6 @@ impl FixedSizeBinaryArray {
         }
     }
 
-    /// Returns the offset for the element at index `i`.
-    ///
-    /// Note this doesn't do any bound checking, for performance reason.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the computed byte offset exceeds `i32::MAX`.
-    #[deprecated(since = "59.0.0", note = "Use i * value_size() instead")]
-    #[inline]
-    pub fn value_offset(&self, i: usize) -> i32 {
-        self.value_length() * i as i32
-    }
-
     /// Returns the length for an element.
     ///
     /// All elements have the same length as the array is a fixed size.
@@ -941,6 +928,85 @@ mod tests {
         // SAFETY: the data is never read as binary; the conversion refuses its type first.
         let data = unsafe { builder.build_unchecked() };
         let _ = FixedSizeBinaryArray::from(data);
+    }
+
+    #[test]
+    fn a_fixed_size_binary_scalar_holds_one_value_of_its_length() {
+        let scalar = FixedSizeBinaryArray::new_scalar(b"abc");
+        let array = scalar.into_inner();
+        assert_eq!(array.data_type(), &DataType::FixedSizeBinary(3));
+        assert_eq!((array.len(), array.value(0), array.null_count()), (1, &b"abc"[..], 0));
+    }
+
+    #[test]
+    fn the_values_of_a_fixed_size_binary_array_read_by_every_accessor() {
+        let array = FixedSizeBinaryArray::try_from(vec![b"ab", b"cd", b"ef"]).unwrap();
+        assert_eq!((array.value_size(), array.value_data()), (2, &b"abcdef"[..]));
+        // SAFETY: 1 and 2 are within the three values.
+        let unchecked =
+            unsafe { (array.value_unchecked(1), ArrayAccessor::value_unchecked(&&array, 2)) };
+        assert_eq!(unchecked, (&b"cd"[..], &b"ef"[..]));
+        assert_eq!(ArrayAccessor::value(&&array, 0), &b"ab"[..]);
+        let read: Vec<_> = IntoIterator::into_iter(&array).collect();
+        assert_eq!(read, [Some(&b"ab"[..]), Some(&b"cd"[..]), Some(&b"ef"[..])]);
+        assert_eq!(array.logical_null_count(), 0);
+        assert_eq!(Array::offset(&array.slice(1, 2)), 0);
+    }
+
+    #[test]
+    fn the_older_sparse_constructor_guesses_the_size_from_the_first_value() {
+        #[expect(deprecated, reason = "the older constructor that guesses the size of the values")]
+        let leading_nulls = FixedSizeBinaryArray::try_from_sparse_iter(
+            [None, None, Some(&b"ab"[..]), None].into_iter(),
+        )
+        .unwrap();
+        assert_eq!(leading_nulls.value_length(), 2);
+        assert_eq!(leading_nulls.value_data(), &b"\0\0\0\0ab\0\0"[..]);
+        let read: Vec<_> = leading_nulls.iter().collect();
+        assert_eq!(read, [None, None, Some(&b"ab"[..]), None]);
+
+        #[expect(deprecated, reason = "the older constructor that guesses the size of the values")]
+        let mixed = FixedSizeBinaryArray::try_from_sparse_iter(
+            [Some(&b"ab"[..]), None, Some(&b"abc"[..])].into_iter(),
+        );
+        let error = mixed.unwrap_err().to_string();
+        assert!(
+            error.contains("Nested array size mismatch: one is 2, and the other is 3"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_dense_constructor_refuses_values_of_mixed_sizes() {
+        let error = FixedSizeBinaryArray::try_from_iter([&b"ab"[..], &b"abc"[..]].into_iter())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Nested array size mismatch: one is 2, and the other is 3"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_fixed_size_binary_array_of_zero_width_takes_its_length_from_its_nulls() {
+        let nulls = NullBuffer::from(vec![true, false, true]);
+        let array =
+            FixedSizeBinaryArray::try_new(0, Buffer::from(Vec::<u8>::new()), Some(nulls)).unwrap();
+        assert_eq!((array.len(), array.null_count()), (3, 1));
+        let without_nulls =
+            FixedSizeBinaryArray::try_new(0, Buffer::from(Vec::<u8>::new()), None).unwrap();
+        assert_eq!(without_nulls.len(), 0);
+
+        let short_nulls = NullBuffer::from(vec![true]);
+        let error = FixedSizeBinaryArray::try_new(2, Buffer::from(&b"abcd"[..]), Some(short_nulls))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "Incorrect length of null buffer for FixedSizeBinaryArray, expected 2 got 1"
+            ),
+            "{error}"
+        );
     }
 
     #[test]
