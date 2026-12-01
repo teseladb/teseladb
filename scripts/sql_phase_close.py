@@ -57,7 +57,9 @@ PHASE_SEEDS, FINAL_SEEDS = 200, 5000
 # archive and the permanent learners; and the faulty variants it has to catch.
 SQL_WORKLOADS = ("sql", "sql-exchange", "sql-archive", "non-voting")
 SQL_VARIANTS = ("sql_fragment_other_mark", "sql_exchange_loses_batch", "sql_receiver_ignores_credit",
-                "sql_chunk_applied_twice", "archive_read_before_release", "learner_counts")
+                "sql_chunk_applied_twice", "archive_read_before_release", "learner_counts",
+                "archive_local_rewrite_loses", "sql_footer_cache_ignores_version", "sql_chunk_unmatched_bit_lost",
+                "sql_chunk_end_skipped", "sql_gate_counts_unrecorded_nodes", "sql_open_bottom_up")
 CORES = (1, 2, 4, 8)
 REFERENCE_SETS = (("operators", "s1"), ("tpch", "sf1"), ("tpch", "sf10"), ("clickbench", "hits"))
 PIECES = (("T127", "nested"), ("T129", "dictionary"), ("T131", "wide"))
