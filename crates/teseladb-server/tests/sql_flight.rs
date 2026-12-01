@@ -461,6 +461,41 @@ fn handshake_with_a_user_and_password_answers_a_token_of_the_connection() {
     node.stop();
 }
 
+/// Lane D2, 013 FR-038: once the client's address is past its failed attempts, a call with the token its
+/// connection's `Handshake` gave still signs in (the limit only holds credentials checked now), and a call whose
+/// credential would be checked gets the answer of a credential that does not verify, which never names the limit.
+#[test]
+fn a_throttled_address_keeps_its_token_and_hears_nothing_of_the_limit() {
+    use teseladb_sqlwire::flight::messages::Handshake;
+    let node = secured_node();
+    let mut h2 = H2::connect(node.flight_addrs()[0]);
+    let hello = Handshake { protocol_version: 0, payload: Vec::new() }.encode();
+    let hellos = std::slice::from_ref(&hello);
+    let shaken = h2.call("Handshake", hellos, &[("authorization", &basic("root", "root-pw-31"))]);
+    assert_eq!(shaken.status, 0, "{shaken:?}");
+    let bearer = shaken.header("authorization").expect("a token in the metadata").to_owned();
+    // The address fails its limit: wrong passwords of a user that does not exist count for the address alone.
+    let limit = teseladb_auth::throttle::MAX_FAILURES_PER_ADDRESS;
+    for _ in 0..limit {
+        let wrong = h2.call("Handshake", hellos, &[("authorization", &basic("nobody", "guess"))]);
+        assert_eq!(wrong.status, Code::Unauthenticated as i32, "{wrong:?}");
+    }
+    // A wrong API key now: refused as any credential that does not verify, nothing of the limit.
+    let guessed = info(&mut h2, &Command::GetCatalogs, &[("authorization", "Bearer tdb_guess")]);
+    assert_eq!(guessed.status, Code::Unauthenticated as i32, "{guessed:?}");
+    let text = guessed.message.to_ascii_lowercase();
+    assert!(!text.contains("attempt") && !text.contains("try again"), "{text}");
+    // So is a right password at `Handshake`: the limit refuses it as a wrong one.
+    let held = h2.call("Handshake", hellos, &[("authorization", &basic("root", "root-pw-31"))]);
+    assert_eq!(held.status, Code::Unauthenticated as i32, "{held:?}");
+    assert_eq!(held.message, "Authentication failed.");
+    // The token of the connection still signs its calls in.
+    let signed = [("authorization", bearer.as_str())];
+    let (_, catalogs) = info_and_fetch(&mut h2, &Command::GetCatalogs, &signed);
+    assert_eq!(catalogs[0].num_rows(), 1);
+    node.stop();
+}
+
 #[test]
 fn writes_errors_and_the_handshake_get_their_states() {
     let node = node();
