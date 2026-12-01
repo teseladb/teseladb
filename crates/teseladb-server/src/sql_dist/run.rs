@@ -179,6 +179,7 @@ fn open_in(
         ends: BTreeMap::new(),
         filters: BTreeMap::new(),
         keyed_bounds: Vec::new(),
+        held: held::HeldCredits::default(),
         learners: placement.learners.clone(),
         aliases: BTreeMap::new(),
     }));

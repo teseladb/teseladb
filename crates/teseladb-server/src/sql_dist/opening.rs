@@ -123,10 +123,12 @@ impl Hub {
             self.peers.watch(node);
             self.starts.insert(id, range.start.clone());
             self.send(node, wire);
+            // The first credit from each partition; held when the fragment reads a join's probe side whose bounds have
+            // not gone yet (025 FR-052).
             for partition in 0..outputs.len() {
                 let grant = CreditFrame { exchange, sender: id, attempt: 1, bytes: opener.bytes() };
                 let partition = u32::try_from(partition).unwrap_or(u32::MAX);
-                self.send(node, credit_to_wire(self.statement, partition, grant));
+                self.grant(id, node, credit_to_wire(self.statement, partition, grant));
             }
         }
         Ok(())
@@ -211,9 +213,14 @@ impl Hub {
             if let (Some(KeyedInput::Leaf(_)), Some(input)) =
                 (cut.inputs.get(probe), stage.inputs.get(probe))
             {
+                let probe = input.first_sender..input.first_sender + input.senders;
+                // Its probe side's fragments open with no credit and read once the bounds went to them: a partition
+                // gives a sender its bytes back as soon as it holds them, so without this they would read everything
+                // before the build side was whole, and the bounds would rule out no block.
+                self.hold_credit(probe.clone());
                 self.keyed_bounds.push(KeyedBounds {
                     partitions: (first_partition..first_partition + partitions).collect(),
-                    probe: input.first_sender..input.first_sender + input.senders,
+                    probe,
                     heard: BTreeMap::new(),
                 });
             }

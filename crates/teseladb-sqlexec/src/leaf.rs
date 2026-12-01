@@ -153,6 +153,14 @@ pub trait LeafFactory: ScanFactory {
         None
     }
 
+    /// [`LeafFactory::last_gather_filters`] for a hash join, which reads its probe side only once its build side is
+    /// whole and then calls the sink once: the factory may hold the probe side's fragments back until that call, so
+    /// that what they still read is read with the bounds (025 FR-052). By default the same as
+    /// [`LeafFactory::last_gather_filters`].
+    fn last_join_filters(&mut self) -> Option<BoundsSink> {
+        self.last_gather_filters()
+    }
+
     /// Where an operator above the keyed stage the last [`LeafFactory::gather_keyed`] opened sends a dynamic filter
     /// for the fragments of the stage's input `input` (the threshold of a top-k by a column that comes from it), on
     /// the column of what they send the bounds name (025 FR-052). `None` (the default): they get none.
@@ -621,14 +629,17 @@ fn spread_join(
     for ((index, input), wants) in plan.inputs.iter().enumerate().zip(&below) {
         // The leaf `spread` gathers for this input, if any: no keyed stage is tried first and its cut has nothing
         // above it, so the join reads the fragments' rows themselves, with the column names they send.
+        // A join without keys sends no bounds (`HashJoin::with_build_bounds` drops the sink): its probe side is not
+        // held for them.
         let gathered = index == probe
+            && !join.left_keys.is_empty()
             && keyed_cut(input, &*leaves, batch_rows).is_none()
             && leaf_cut(input, &*leaves, batch_rows).is_some_and(|cut| cut.above.is_none());
         let (child, reached) = spread_wanting(input, leaves, batch_rows, counting, wants)?;
         children.push(child);
         targets.extend(reached);
         if gathered {
-            sink = leaves.last_gather_filters();
+            sink = leaves.last_join_filters();
         }
     }
     let Some(sink) = sink else {

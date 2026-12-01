@@ -69,6 +69,28 @@ impl Hub {
         }
     }
 
+    /// Sends the credit frame `frame` that grants `sender` bytes to `node`, unless the sender is a fragment of a join's
+    /// probe side whose bounds did not go yet: then it waits for them ([`Hub::bounds_went`]).
+    pub(super) fn grant(&mut self, sender: u32, node: NodeId, frame: SqlFrame) {
+        if let Some((node, frame)) = self.held.grant(sender, (node, frame)) {
+            self.send(node, frame);
+        }
+    }
+
+    /// The fragments `fragments` of a join's probe side read on their first credit and get no more until the join's
+    /// bounds went to them (025 FR-052).
+    pub(super) fn hold_credit(&mut self, fragments: std::ops::Range<u32>) {
+        self.held.hold(fragments);
+    }
+
+    /// The bounds of a join went to the fragments `fragments` of its probe side, or the join had none to send: the
+    /// credit they were owed goes after the filters, so the pieces they read from now on are planned with them.
+    pub(super) fn bounds_went(&mut self, fragments: std::ops::Range<u32>) {
+        for (node, frame) in self.held.release(fragments) {
+            self.send(node, frame);
+        }
+    }
+
     pub(super) fn filter_frame(&self, fragment: u32, column: &str, filter: Bytes) -> SqlFrame {
         SqlFrame::Filter { statement: self.statement, fragment, column: column.to_owned(), filter }
     }
@@ -93,7 +115,8 @@ impl Hub {
             return;
         }
         let (joined, probe) = (joined.clone(), join.probe.clone());
-        self.send_filter(probe, &joined);
+        self.send_filter(probe.clone(), &joined);
+        self.bounds_went(probe);
     }
 
     pub(super) fn fail(&mut self, error: SqlError) {
@@ -105,9 +128,11 @@ impl Hub {
     /// The credits receiver `exchange` gives back, to their senders.
     pub(super) fn credits(&mut self, exchange: u32) {
         let Some(receiver) = self.receivers.get_mut(&exchange) else { return };
-        for credit in receiver.credits() {
+        let credits = receiver.credits();
+        for credit in credits {
             if let Some(&node) = self.senders.get(&credit.sender) {
-                sql_exchange::send(self.me, node, credit_to_wire(self.statement, 0, credit));
+                let sender = credit.sender;
+                self.grant(sender, node, credit_to_wire(self.statement, 0, credit));
             }
         }
     }
@@ -123,20 +148,21 @@ impl Hub {
                 let next =
                     self.receivers.get_mut(&exchange).map(|receiver| receiver.next_attempt(id));
                 self.send(to, frame);
+                // The dynamic filters the earlier attempts had (025 FR-052), before any credit.
+                for (column, filter) in self.filters.get(&id).cloned().unwrap_or_default() {
+                    self.send(to, self.filter_frame(id, &column, filter));
+                }
+                // Its credit, held as the earlier attempts' while its join's bounds did not go.
                 if let Some(credit) = next {
-                    self.send(to, credit_to_wire(self.statement, 0, credit));
+                    self.grant(id, to, credit_to_wire(self.statement, 0, credit));
                 }
                 // A fragment that feeds a keyed stage: each partition's first credit of the new attempt.
                 if let Some(&partitions) = self.keyed.get(&exchange) {
                     for partition in 0..partitions {
                         let grant =
                             CreditFrame { exchange, sender: id, attempt, bytes: self.credit };
-                        self.send(to, credit_to_wire(self.statement, partition, grant));
+                        self.grant(id, to, credit_to_wire(self.statement, partition, grant));
                     }
-                }
-                // The dynamic filters the earlier attempts had (025 FR-052).
-                for (column, filter) in self.filters.get(&id).cloned().unwrap_or_default() {
-                    self.send(to, self.filter_frame(id, &column, filter));
                 }
                 continue;
             }
