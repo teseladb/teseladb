@@ -438,9 +438,6 @@ impl HigherOrderFunction {
     /// using the arguments of this invocation. This expression lambda
     /// variables must be already resolved either by coming from the
     /// default sql planner or by calling [Expr::resolve_lambda_variables]
-    /// or [LogicalPlan::resolve_lambda_variables]
-    ///
-    /// [LogicalPlan::resolve_lambda_variables]: crate::expr::LogicalPlan::resolve_lambda_variables
     pub fn lambda_parameters(&self, schema: &dyn ExprSchema) -> Result<Vec<Vec<FieldRef>>> {
         let args = self
             .args
@@ -482,9 +479,9 @@ impl PartialEq for HigherOrderFunction {
 /// which is used to implement [`ExprSchemable`], for example. It is an option only to make
 /// easier for `expr_api` users to construct lambda variables, but any expression
 /// tree or [`LogicalPlan`] containing unresolved variables must be resolved before
-/// usage with either [`Expr::resolve_lambda_variables`] or
-/// [`LogicalPlan::resolve_lambda_variables`]. The default SQL planner produces
-/// already resolved variables and no further resolving is required.
+/// usage with [`Expr::resolve_lambda_variables`] on each of its expressions. The
+/// default SQL planner produces already resolved variables and no further
+/// resolving is required.
 ///
 /// After resolving, if any argument from the lambda function which this
 /// variables originates from have it's field changed (type, nullability,
@@ -492,7 +489,6 @@ impl PartialEq for HigherOrderFunction {
 /// resolved again.
 ///
 /// [`LogicalPlan`]: crate::expr::LogicalPlan
-/// [`LogicalPlan::resolve_lambda_variables`]: crate::expr::LogicalPlan::resolve_lambda_variables
 #[derive(Clone, PartialEq, PartialOrd, Eq, Debug, Hash)]
 pub struct LambdaVariable {
     /// The name of the variable.
@@ -506,10 +502,8 @@ pub struct LambdaVariable {
 impl LambdaVariable {
     /// Create a lambda variable from a name and an optional field.
     /// If the field is none, the expression tree or LogicalPlan which
-    /// owns this variable must be resolved before usage with either
-    /// [`Expr::resolve_lambda_variables`] or [`LogicalPlan::resolve_lambda_variables`].
-    ///
-    /// [`LogicalPlan::resolve_lambda_variables`]: crate::expr::LogicalPlan::resolve_lambda_variables
+    /// owns this variable must be resolved before usage with
+    /// [`Expr::resolve_lambda_variables`].
     pub fn new(name: String, field: Option<FieldRef>) -> Self {
         Self { name, field, spans: Spans::new() }
     }
