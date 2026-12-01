@@ -506,28 +506,24 @@ where
         view
     }
 
-    /// Append a value to our buffers and return the view pointing to it
+    /// Append a value of more than twelve bytes to our buffers and return the view pointing to it; shorter values
+    /// live inside their views and go through [`Self::append_inline_view`].
     fn append_value(&mut self, value: &[u8]) -> u128 {
         let len = value.len();
-        let view = if len <= 12 {
-            make_view(value, 0, 0)
-        } else {
-            // Ensure buffer is big enough
-            if self.in_progress.len() + len > BYTE_VIEW_MAX_BLOCK_SIZE {
-                let flushed = std::mem::replace(
-                    &mut self.in_progress,
-                    Vec::with_capacity(BYTE_VIEW_MAX_BLOCK_SIZE),
-                );
-                self.completed.push(Buffer::from_vec(flushed));
-            }
+        // Ensure buffer is big enough
+        if self.in_progress.len() + len > BYTE_VIEW_MAX_BLOCK_SIZE {
+            let flushed = std::mem::replace(
+                &mut self.in_progress,
+                Vec::with_capacity(BYTE_VIEW_MAX_BLOCK_SIZE),
+            );
+            self.completed.push(Buffer::from_vec(flushed));
+        }
 
-            let buffer_index = self.completed.len() as u32;
-            let offset = self.in_progress.len() as u32;
-            self.in_progress.extend_from_slice(value);
+        let buffer_index = self.completed.len() as u32;
+        let offset = self.in_progress.len() as u32;
+        self.in_progress.extend_from_slice(value);
 
-            make_view(value, buffer_index, offset)
-        };
-
+        let view = make_view(value, buffer_index, offset);
         self.views.push(view);
         view
     }
@@ -1034,5 +1030,61 @@ mod tests {
         test_map.insert(&input); // put it in twice
         let expected_output: ArrayRef = Rc::new(StringViewArray::from(input));
         assert_eq!(&test_map.into_array(), &expected_output);
+    }
+
+    fn texts(values: Vec<Option<String>>) -> ArrayRef {
+        Rc::new(StringViewArray::from(values))
+    }
+
+    #[test]
+    fn a_set_taken_leaves_an_empty_set_and_a_null_alone_is_not_empty() {
+        let mut set = ArrowBytesViewSet::new(OutputType::Utf8View);
+        assert!(set.is_empty());
+        set.insert(&texts(vec![Some("x".to_string())]));
+        let taken = set.take();
+        assert!(set.is_empty());
+        assert!(!taken.is_empty());
+        assert_eq!(taken.len(), 1);
+
+        let mut only_null = ArrowBytesViewSet::new(OutputType::Utf8View);
+        only_null.insert(&texts(vec![None]));
+        assert!(!only_null.is_empty());
+    }
+
+    #[test]
+    fn keys_come_from_the_views_the_buffers_filled_and_the_buffer_in_progress() -> Result<()> {
+        let mut map = ArrowBytesViewMap::<()>::new(OutputType::Utf8View);
+        // Two values of 1.5 MiB do not fit one block: the first goes to a completed buffer.
+        let first = "x".repeat(1_500_000);
+        let values = vec![
+            Some(first.clone()),
+            Some("y".repeat(1_500_000)),
+            Some("short".to_string()),
+            None,
+            Some("a value longer than twelve bytes".to_string()),
+        ];
+        map.insert_if_new(&texts(values.clone()), |_| (), |_| ());
+        // The same values again are found, wherever their bytes are.
+        map.insert_if_new(&texts(values.clone()), |_| (), |_| ());
+        assert_eq!(map.len(), 5);
+
+        let keys = map.keys([4, 3, 2, 1, 0, 0])?;
+        let mut expected: Vec<Option<String>> = values.into_iter().rev().collect();
+        expected.push(Some(first));
+        assert_eq!(&keys, &texts(expected));
+
+        let error = map.keys([9]).expect_err("an index past the keys");
+        assert!(error.to_string().contains("Key index 9 is out of bounds for 5 keys"), "{error}");
+        assert!(format!("{map:?}").contains("ArrowBytesMap"));
+        Ok(())
+    }
+
+    #[test]
+    fn many_distinct_values_are_each_found_once() {
+        let values: Vec<Option<String>> = (0..4096).map(|n| Some(format!("v{n}"))).collect();
+        let mut set = ArrowBytesViewSet::new(OutputType::Utf8View);
+        set.insert(&texts(values.clone()));
+        set.insert(&texts(values));
+        assert_eq!(set.len(), 4096);
     }
 }

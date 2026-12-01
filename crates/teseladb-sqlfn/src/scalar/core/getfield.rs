@@ -169,9 +169,8 @@ fn get_field_udf() -> Rc<ScalarUDF> {
 /// optimizer's contract for immutable expressions: a simplification may drop
 /// sub-expressions whose value is not observed.
 fn simplify_get_field_over_struct_constructor(args: &[Expr]) -> Option<Expr> {
-    let [base, field_name, rest @ ..] = args else {
-        return None;
-    };
+    // `simplify` passes the base and at least one field name.
+    let (base, field_name, rest) = (&args[0], &args[1], &args[2..]);
 
     // The accessed field name must be a non-empty string literal.
     let Expr::Literal(field_name, _) = field_name else {
@@ -1112,5 +1111,137 @@ mod tests {
         // A plain column base is not a struct constructor.
         let args = vec![col("s"), lit_str("a")];
         assert_not_simplified(args);
+    }
+
+    #[test]
+    fn simplify_leaves_a_call_with_one_argument_or_an_odd_named_struct_alone() {
+        assert_not_simplified(vec![col("s")]);
+        let odd = scalar_fn(ScalarUDF::new_from_impl(NamedStructFunc::new()), vec![lit_str("a")]);
+        assert_not_simplified(vec![odd, lit_str("a")]);
+    }
+
+    fn field_of(fields: &[FieldRef], names: &[Option<&ScalarValue>]) -> Result<FieldRef> {
+        GetFieldFunc::new()
+            .return_field_from_args(ReturnFieldArgs { arg_fields: fields, scalar_arguments: names })
+    }
+
+    fn error_of<T: std::fmt::Debug>(result: Result<T>) -> String {
+        result.expect_err("an error").to_string()
+    }
+
+    fn struct_of(fields: Vec<Field>) -> DataType {
+        DataType::Struct(fields.into())
+    }
+
+    #[test]
+    fn the_field_of_a_call_refuses_what_it_cannot_look_into() {
+        let name = ScalarValue::Utf8(Some("a".to_string()));
+        let number = ScalarValue::Int64(Some(1));
+        let missing = ScalarValue::Utf8(Some("z".to_string()));
+
+        let base =
+            Rc::new(Field::new("s", struct_of(vec![Field::new("a", DataType::Int32, true)]), true));
+        let message = error_of(field_of(&[Rc::clone(&base)], &[None]));
+        assert!(message.contains("get_field requires at least 2 arguments, got 1"), "{message}");
+        let message =
+            error_of(field_of(&[Rc::clone(&base), Rc::clone(&base)], &[None, Some(&number)]));
+        assert!(message.contains("Field name must be a non-empty string"), "{message}");
+
+        let three = struct_of(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("v", DataType::Int32, true),
+            Field::new("w", DataType::Int32, true),
+        ]);
+        let map = Rc::new(Field::new(
+            "m",
+            DataType::Map(Rc::new(Field::new("entries", three, false)), false),
+            true,
+        ));
+        let message = error_of(field_of(&[Rc::clone(&map), map], &[None, Some(&name)]));
+        assert!(
+            message.contains("Map fields must contain a Struct with exactly 2 fields"),
+            "{message}"
+        );
+
+        let texts = Rc::new(Field::new(
+            "d",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            true,
+        ));
+        let message = error_of(field_of(&[Rc::clone(&texts), texts], &[None, Some(&name)]));
+        assert!(message.contains("is not Struct, Map, or Null"), "{message}");
+
+        let structs = Rc::new(Field::new(
+            "d",
+            DataType::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(struct_of(vec![Field::new("a", DataType::Int32, false)])),
+            ),
+            true,
+        ));
+        let pair = [Rc::clone(&structs), Rc::clone(&structs)];
+        let message = error_of(field_of(&pair, &[None, Some(&number)]));
+        assert!(message.contains("Field name must be a non-empty string"), "{message}");
+        let message = error_of(field_of(&pair, &[None, Some(&missing)]));
+        assert!(message.contains("Field z not found in struct"), "{message}");
+        let found = field_of(&pair, &[None, Some(&name)]).expect("the field of the dictionary");
+        assert_eq!(
+            found.data_type(),
+            &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int32))
+        );
+        assert!(found.is_nullable());
+    }
+
+    fn invoke_get_field(args: Vec<ColumnarValue>) -> Result<ColumnarValue> {
+        let arg_fields =
+            args.iter().map(|arg| Rc::new(Field::new("x", arg.data_type(), true))).collect();
+        GetFieldFunc::new().invoke_with_args(ScalarFunctionArgs {
+            args,
+            arg_fields,
+            number_rows: 1,
+            return_field: Rc::new(Field::new("f", DataType::Null, true)),
+            config_options: Rc::new(teseladb_sqlplan::common::config::ConfigOptions::default()),
+        })
+    }
+
+    #[test]
+    fn get_field_gives_null_for_a_null_base_or_a_null_field_and_needs_two_arguments() -> Result<()>
+    {
+        let name = || ColumnarValue::Scalar(ScalarValue::Utf8(Some("n".to_string())));
+        let message = error_of(invoke_get_field(vec![name()]));
+        assert!(message.contains("get_field requires at least 2 arguments, got 1"), "{message}");
+
+        let null = invoke_get_field(vec![ColumnarValue::Scalar(ScalarValue::Null), name()])?;
+        assert!(matches!(null, ColumnarValue::Scalar(ScalarValue::Null)));
+
+        let with_null_field = StructArray::new(
+            vec![Field::new("n", DataType::Null, true)].into(),
+            vec![Rc::new(teseladb_columns::array::NullArray::new(1)) as ArrayRef],
+            None,
+        );
+        let found = invoke_get_field(vec![ColumnarValue::Array(Rc::new(with_null_field)), name()])?;
+        assert!(matches!(found, ColumnarValue::Scalar(ScalarValue::Null)));
+        Ok(())
+    }
+
+    #[test]
+    fn get_field_of_a_dictionary_of_structs_refuses_a_field_it_does_not_have() -> Result<()> {
+        use teseladb_columns::array::{DictionaryArray, UInt32Array};
+        use teseladb_columns::datatypes::UInt32Type;
+
+        let values = Rc::new(StructArray::new(
+            vec![Field::new("a", DataType::Int32, true)].into(),
+            vec![Rc::new(Int32Array::from(vec![1])) as ArrayRef],
+            None,
+        )) as ArrayRef;
+        let dictionary =
+            DictionaryArray::<UInt32Type>::try_new(UInt32Array::from(vec![0]), values)?;
+        let found = extract_single_field(
+            ColumnarValue::Array(Rc::new(dictionary)),
+            ScalarValue::Utf8(Some("z".to_string())),
+        );
+        let message = error_of(found);
+        assert!(message.contains("Field z not found in dictionary struct"), "{message}");
+        Ok(())
     }
 }

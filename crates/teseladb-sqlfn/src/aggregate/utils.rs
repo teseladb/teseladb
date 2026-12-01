@@ -241,3 +241,86 @@ impl PercentileParam {
         })
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::physical::expressions::{CastExpr, Column, Literal};
+
+    fn from_column(is_desc: bool) -> Result<PercentileParam> {
+        let column: Rc<dyn PhysicalExpr> = Rc::new(Column::new("p", 0));
+        PercentileParam::try_new(&column, "percentile_cont", is_desc)
+    }
+
+    fn floats(values: Vec<f64>) -> ArrayRef {
+        Rc::new(Float64Array::from(values))
+    }
+
+    fn assert_error<T: std::fmt::Debug>(result: Result<T>, text: &str) {
+        let message = result.expect_err(text).to_string();
+        assert!(message.contains(text), "{message} does not say {text}");
+    }
+
+    #[test]
+    fn a_percentile_neither_constant_nor_read_from_a_column_is_refused() {
+        let text: Rc<dyn PhysicalExpr> =
+            Rc::new(Literal::new(ScalarValue::Utf8(Some("half".to_string()))));
+        let failing: Rc<dyn PhysicalExpr> = Rc::new(CastExpr::new(text, DataType::Float64, None));
+        assert_error(
+            PercentileParam::try_new(&failing, "percentile_cont", false),
+            "PercentileParam must be a scalar value or reference a column",
+        );
+    }
+
+    #[test]
+    fn a_percentile_read_from_a_column_is_resolved_by_its_first_rows() -> Result<()> {
+        let mut param = from_column(false)?;
+        assert!(param.is_col_ref());
+        let quarters: ArrayRef = Rc::new(Float32Array::from(vec![0.25_f32, 0.25]));
+        param.resolve(&quarters)?;
+        assert_eq!(param.get()?, 0.25);
+        // The same value again is accepted, another one is not.
+        param.resolve(&floats(vec![0.25]))?;
+        assert_error(param.resolve(&floats(vec![0.5])), "found differing values 0.5 and 0.25");
+        Ok(())
+    }
+
+    #[test]
+    fn a_percentile_read_from_a_column_must_be_one_number_between_zero_and_one() -> Result<()> {
+        assert_error(from_column(false)?.resolve(&floats(vec![f64::NAN])), "NaN is invalid");
+        assert_error(from_column(false)?.resolve(&floats(vec![0.5, f64::NAN])), "NaN is invalid");
+        assert_error(
+            from_column(false)?.resolve(&floats(vec![0.1, 0.2])),
+            "found differing values 0.1 and 0.2",
+        );
+        assert_error(
+            from_column(false)?.resolve(&floats(vec![1.5])),
+            "must be between 0.0 and 1.0 inclusive",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_descending_order_takes_the_percentile_from_the_other_end() -> Result<()> {
+        let mut param = from_column(true)?;
+        param.resolve(&floats(vec![0.25]))?;
+        assert_eq!(param.effective_percentile()?, 0.75);
+        Ok(())
+    }
+
+    #[test]
+    fn the_percentile_of_a_group_is_one_value_in_range() -> Result<()> {
+        let param = from_column(false)?;
+        assert_eq!(param.resolve_group_value(Some(0.5), 0.5)?, 0.5);
+        assert_error(
+            param.resolve_group_value(Some(0.5), 0.6),
+            "found differing values 0.5 and 0.6",
+        );
+        assert_error(param.resolve_group_value(None, 2.0), "must be between 0.0 and 1.0 inclusive");
+        assert_eq!(param.resolve_group_value(None, 0.3)?, 0.3);
+        assert_eq!(param.get_group_value(Some(0.3))?, 0.3);
+        assert_error(param.get_group_value(None), "could not be determined");
+        Ok(())
+    }
+}
