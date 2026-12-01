@@ -1104,6 +1104,14 @@ mod tests {
                  ORDER BY __sort1, x"
             )
         );
+        // Its limit stays on the sorted query.
+        assert_eq!(
+            normalized("SELECT a AS x FROM t ORDER BY (SELECT 1) LIMIT 5"),
+            written(
+                "SELECT x FROM (SELECT a AS x, (SELECT 1) AS __sort1 FROM t) AS __sorted \
+                 ORDER BY __sort1 LIMIT 5"
+            )
+        );
         let union = "SELECT a FROM t UNION SELECT b FROM u ORDER BY (SELECT 1)";
         assert_eq!(normalized(union), written(union));
     }

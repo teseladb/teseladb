@@ -174,16 +174,19 @@ pub fn in_window(doc: &[u8], field: &str, window: (i64, i64)) -> bool {
 
 /// The date at the dotted path `field` of `doc`.
 fn date_at(doc: &[u8], field: &str) -> Option<i64> {
+    let (path, last) = match field.rsplit_once('.') {
+        Some((path, last)) => (Some(path), last),
+        None => (None, field),
+    };
     let mut doc = RawDoc::from_bytes(doc).ok()?;
-    let mut steps = field.split('.').peekable();
-    while let Some(step) = steps.next() {
-        match (doc.get(step)?, steps.peek()) {
-            (RawValue::DateTime(at), None) => return Some(at),
-            (RawValue::Document(inner), Some(_)) => doc = inner,
-            _ => return None,
-        }
+    for step in path.into_iter().flat_map(|path| path.split('.')) {
+        let RawValue::Document(inner) = doc.get(step)? else { return None };
+        doc = inner;
     }
-    None
+    match doc.get(last)? {
+        RawValue::DateTime(at) => Some(at),
+        _ => None,
+    }
 }
 
 /// Whether a bucket of a time series goes into the files of `window`: its last measurement's `time_field`, as the

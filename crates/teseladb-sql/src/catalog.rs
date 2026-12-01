@@ -585,6 +585,17 @@ mod tests {
     }
 
     #[test]
+    fn a_schema_record_that_is_not_bson_is_refused() {
+        let record = SqlSchemaRecord {
+            source: SqlSchemaSource::Declared,
+            json_schema: vec![1, 2, 3],
+            sampled_at: None,
+        };
+        let error = schema_of(&record, 1).unwrap_err();
+        assert_eq!(error, SchemaError::BadValue("the schema record is not BSON".to_owned()));
+    }
+
+    #[test]
     fn a_timestamp_in_another_zone_has_no_record() {
         let zoned = DataType::Timestamp(TimeUnit::Millisecond, Some("+01:00".into()));
         assert!(matches!(property_of(&zoned), Err(SchemaError::BadValue(_))));
