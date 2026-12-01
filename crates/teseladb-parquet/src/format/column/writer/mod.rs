@@ -1647,10 +1647,6 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
                 .set_definition_level_histogram(
                     self.column_metrics.definition_level_histogram.take(),
                 );
-
-            if let Some(geo_stats) = self.encoder.flush_geospatial_statistics() {
-                builder = builder.set_geo_statistics(geo_stats);
-            }
         }
 
         let metadata = builder.build()?;
@@ -2065,6 +2061,15 @@ mod tests {
             }
             Ok(_) => panic!("expected an error"),
         }
+    }
+
+    /// A batch of a repeated column starts a record: a first repetition level that is not 0 is refused.
+    #[test]
+    fn a_repeated_batch_that_does_not_start_a_record_is_refused() {
+        let page_writer = get_test_page_writer();
+        let mut writer = get_test_column_writer::<Int32Type>(page_writer, 1, 1, Default::default());
+        let err = writer.write_batch(&[1, 2], Some(&[1, 1]), Some(&[1, 0])).unwrap_err();
+        assert!(err.to_string().contains("must start at a record boundary"), "{err}");
     }
 
     #[test]
@@ -4061,6 +4066,9 @@ mod tests {
         // equal values of different lengths are not greater in either direction
         assert!(!compare_greater_byte_array_decimals(&[255u8, 128u8,], &[128u8,],),);
         assert!(!compare_greater_byte_array_decimals(&[128u8,], &[255u8, 128u8,],),);
+        // Negative values whose longer one has more magnitude: -512 < -128.
+        assert!(!compare_greater_byte_array_decimals(&[254u8, 0u8,], &[128u8,],),);
+        assert!(compare_greater_byte_array_decimals(&[128u8,], &[254u8, 0u8,],),);
     }
 
     #[test]

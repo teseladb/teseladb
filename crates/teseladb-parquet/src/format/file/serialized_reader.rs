@@ -2857,6 +2857,28 @@ mod tests {
         crate::format::column::reader::ColumnReaderImpl::<Int32Type>::new(descr, Box::new(pages))
     }
 
+    /// A column chunk whose metadata gives it fewer bytes than its first page header, or than that page's body,
+    /// is refused as an invalid page header instead of being read past its end.
+    #[test]
+    fn a_page_longer_than_the_bytes_its_chunk_declares_is_refused() {
+        let (bytes, body) = dict_column_file();
+        let reader = SerializedFileReader::new(bytes.clone()).unwrap();
+        let col_meta = reader.metadata().row_group(0).column(0).clone();
+        let header_len = body.start - col_meta.dictionary_page_offset().unwrap() as usize;
+        for declared in [2, header_len + 1] {
+            let damaged = col_meta
+                .clone()
+                .into_builder()
+                .set_total_compressed_size(declared as i64)
+                .build()
+                .unwrap();
+            let mut pages =
+                SerializedPageReader::new(Rc::new(bytes.clone()), &damaged, 5, None).unwrap();
+            let err = pages.get_next_page().unwrap_err().to_string();
+            assert!(err.contains("Invalid page header"), "{declared}: {err}");
+        }
+    }
+
     /// Skipping the whole chunk never decompresses the dictionary: with the
     /// dictionary body corrupted so that any decompression errors, the skip
     /// still succeeds. Reverting the lazy branch in

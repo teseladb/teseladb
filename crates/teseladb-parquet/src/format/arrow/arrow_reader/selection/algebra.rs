@@ -513,6 +513,32 @@ mod tests {
     use teseladb_columns::array::BooleanArray;
     use teseladb_sqltest::rand::StdRng;
 
+    /// The rows a selection keeps, one flag per row.
+    fn kept(selection: &RowSelection) -> Vec<bool> {
+        selection.iter().flat_map(|s| std::iter::repeat_n(!s.skip, s.row_count)).collect()
+    }
+
+    /// Unions and intersections step over empty selectors on either side and split runs of every kind
+    /// where the other side's run ends first.
+    #[test]
+    fn unions_and_intersections_split_runs_wherever_the_other_side_ends() {
+        let union = union_row_selections(
+            &[RowSelector::select(1), RowSelector::skip(3)],
+            &[RowSelector::skip(0), RowSelector::skip(2), RowSelector::select(2)],
+        );
+        assert_eq!(kept(&union), [true, false, true, true]);
+        let union = union_row_selections(
+            &[RowSelector::select(1), RowSelector::select(2)],
+            &[RowSelector::select(3)],
+        );
+        assert_eq!(kept(&union), [true, true, true]);
+        let intersection = intersect_row_selections(
+            &[RowSelector::select(3)],
+            &[RowSelector::skip(0), RowSelector::select(3)],
+        );
+        assert_eq!(kept(&intersection), [true, true, true]);
+    }
+
     #[test]
     fn test_and() {
         let mut a = RowSelection::from(vec![
