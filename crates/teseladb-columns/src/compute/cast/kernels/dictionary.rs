@@ -206,15 +206,8 @@ fn finish_keys_only<K2: ArrowDictionaryKeyType>(
     cast_keys: ArrayRef,
     values: ArrayRef,
 ) -> Result<ArrayRef, ArrowError> {
-    let new_keys = cast_keys
-        .as_any()
-        .downcast_ref::<PrimitiveArray<K2>>()
-        .ok_or_else(|| {
-            ArrowError::ComputeError(
-                "Internal Error: cast keys did not downcast to target key type".to_string(),
-            )
-        })?
-        .clone();
+    // The keys were cast to the type of `K2`, so they are an array of it.
+    let new_keys = cast_keys.as_primitive::<K2>().clone();
     // SAFETY: caller rejects overflowing keys, so every non-null key stays in bounds of `values`.
     Ok(Rc::new(unsafe { DictionaryArray::<K2>::new_unchecked(new_keys, values) }))
 }
@@ -286,16 +279,9 @@ fn binary_dict_to_string_view<K: ArrowDictionaryKeyType, O: OffsetSizeTrait>(
             for key in keys {
                 match key {
                     Some(v) => {
-                        let idx = v.to_usize().ok_or_else(|| {
-                            ArrowError::ComputeError("Invalid dictionary index".to_string())
-                        })?;
-                        let is_valid = *valid.get(idx).ok_or_else(|| {
-                            ArrowError::InvalidArgumentError(format!(
-                                "Dictionary key {idx} out of bounds for dictionary values of length {}",
-                                valid.len()
-                            ))
-                        })?;
-                        if is_valid {
+                        // A key of a valid dictionary is a position of its values.
+                        let idx = v.as_usize();
+                        if valid[idx] {
                             // Safety:
                             // (1) `idx` and `idx + 1` are in bounds, checked above
                             // (2) offsets are monotonically increasing, so end >= offset
@@ -332,9 +318,8 @@ fn view_from_dict_values<K: ArrowDictionaryKeyType, V: ByteArrayType, T: ByteVie
     for i in keys {
         match i {
             Some(v) => {
-                let idx = v.to_usize().ok_or_else(|| {
-                    ArrowError::ComputeError("Invalid dictionary index".to_string())
-                })?;
+                // A key of a valid dictionary is a position of its values.
+                let idx = v.as_usize();
 
                 if values_have_nulls && values.is_null(idx) {
                     builder.append_null();

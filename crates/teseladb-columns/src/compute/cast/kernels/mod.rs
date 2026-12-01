@@ -10533,6 +10533,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_few_keys_of_binary_values_cast_to_strings_with_null_and_invalid_values_as_nulls() {
+        // Fewer than half as many keys as values: the cast reads the values in place.
+        let values = BinaryArray::from(vec![
+            Some(&b"ok"[..]),
+            None,
+            Some(&b"\xff"[..]),
+            Some(&b"a"[..]),
+            Some(&b"b"[..]),
+            Some(&b"c"[..]),
+            Some(&b"d"[..]),
+            Some(&b"e"[..]),
+        ]);
+        let keys = Int8Array::from(vec![Some(0), Some(1), Some(2)]);
+        let dictionary = DictionaryArray::try_new(keys, Rc::new(values)).unwrap();
+        let strings = cast(&dictionary, &Utf8View).unwrap();
+        let expected = StringViewArray::from(vec![Some("ok"), None, None]);
+        assert_eq!(strings.as_string_view(), &expected);
+
+        let strict = CastOptions { safe: false, ..Default::default() };
+        assert!(cast_with_options(&dictionary, &Utf8View, &strict).is_err());
+    }
+
     fn int_item() -> FieldRef {
         Rc::new(Field::new_list_field(Int32, true))
     }
