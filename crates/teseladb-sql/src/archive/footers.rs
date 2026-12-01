@@ -49,7 +49,8 @@ impl<V: Clone + Deref<Target = Vec<u8>>> FooterCache<V> {
         // end, its version left out, so a range kept of another version is taken for this one whatever their lengths
         // (a footer is always read at the end); the simulator's `sql-archive` workload writes an object again under
         // its name and its SQL reads meet the old footer.
-        let found = if cfg!(teseladb_bug = "sql_footer_cache_ignores_version") {
+        #[cfg(teseladb_bug = "sql_footer_cache_ignores_version")]
+        let found = {
             let (object, version, offset, len) = key;
             let from_end = version.bytes.saturating_sub(*offset);
             self.ranges
@@ -58,9 +59,9 @@ impl<V: Clone + Deref<Target = Vec<u8>>> FooterCache<V> {
                     o == object && l == len && v.bytes.saturating_sub(*at) == from_end
                 })
                 .map(|(_, kept)| kept)
-        } else {
-            self.ranges.get_mut(key)
         };
+        #[cfg(not(teseladb_bug = "sql_footer_cache_ignores_version"))]
+        let found = self.ranges.get_mut(key);
         match found {
             Some((bytes, used)) => {
                 *used = tick;
