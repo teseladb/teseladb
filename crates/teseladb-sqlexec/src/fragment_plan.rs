@@ -22,7 +22,7 @@ use teseladb_sqlplan::physical_common::sort_expr::PhysicalSortExpr;
 
 use crate::aggregate::{AggregateMode, HashAggregate, TopKAggregate};
 use crate::driver::Node;
-use crate::error;
+use crate::error::{self, Invariant};
 use crate::filter::Filter;
 use crate::fragment::{
     AggregateSpec, ExprSpec, FragmentSpec, OrderSpec, OutKind, OutSpec, PartialSpec, PartialTop,
@@ -155,15 +155,16 @@ pub fn leaf_spec(
             }
         }
     }
-    let exchange =
-        plan.exchanges.iter().find(|exchange| exchange.from == stage.id).ok_or_else(|| {
-            SqlError::Internal(format!("the leaf stage {} sends nowhere", stage.id))
-        })?;
+    let exchange = plan
+        .exchanges
+        .iter()
+        .find(|exchange| exchange.from == stage.id)
+        .invariant("the exchange a leaf stage sends to")?;
     let to = plan
         .stages
         .iter()
         .find(|s| s.id == exchange.to)
-        .ok_or_else(|| SqlError::Internal(format!("no stage {}", exchange.to)))?;
+        .invariant("the stage an exchange sends to")?;
     spec.out.destinations = match &to.kind {
         StageKind::Partitioned { partitions } => partitions.clone(),
         _ => vec![(0, 0)],

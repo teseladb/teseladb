@@ -309,6 +309,22 @@ fn a_threshold_on_a_column_a_keyed_stages_chain_moved_reaches_no_fragment() {
 }
 
 #[test]
+fn a_factory_that_gives_partitions_but_opens_no_keyed_stage_refuses_the_statement_as_not_supported()
+{
+    let catalogue = Catalogue::operators();
+    let sql = "SELECT sum(amount) AS s, user_id FROM events GROUP BY user_id";
+    let plan = catalogue.physical(sql).expect("planned");
+    let error = instantiate_spread(&plan, &mut Chained { catalogue: &catalogue }, 512)
+        .expect_err("no keyed stage opened");
+    assert_eq!(
+        teseladb_sqlexec::error::code_of(&error),
+        Some(teseladb_sqlexec::error::COMMAND_NOT_SUPPORTED),
+        "{error}"
+    );
+    assert!(error.to_string().contains("keyed stages are not opened here"), "{error}");
+}
+
+#[test]
 fn a_top_k_over_an_aggregation_by_its_key_gives_the_rows_of_one_core() {
     let catalogue = Catalogue::operators();
     for sql in [
