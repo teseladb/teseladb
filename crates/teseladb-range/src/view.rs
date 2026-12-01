@@ -1440,10 +1440,7 @@ impl RangeView {
     /// The documents of `[start, end)` a read at `at` sees that the cold tier does not stand for, from the column
     /// blocks without reading their cells where it can (025 T240): the local documents, without those whose rule
     /// field `rule` is a date of one of `hidden`'s windows inside its keys (the copies the files the read takes hold).
-    /// It gives how many there are, with `field` the bounds of its values among them, and the keys they lie between
-    /// (each block's from the key before it, or the least key its file's index gives when that is greater, to its
-    /// last), which the caller checks the files' keys against: a key the local part and a file both hold is taken
-    /// once, the local one.
+    /// It gives how many there are, and with `field` the bounds of its values among them.
     ///
     /// A block taken whole whose keys no window reaches counts all its documents and its bounds; one whose keys lie
     /// inside every window that reaches them counts those whose date (its column of `rule`) is outside them, and its
@@ -1479,28 +1476,19 @@ impl RangeView {
         }
         let view = self.lsm.view_cached(cache);
         let mut scan = view.scan(start, end, at).with_columns(Arc::from(want));
-        let mut out = Visible {
-            docs: 0,
-            bounds: field.map(|_| teseladb_keys::columns::Bounds::default()),
-            keys: Vec::new(),
-        };
+        let mut out =
+            Visible { docs: 0, bounds: field.map(|_| teseladb_keys::columns::Bounds::default()) };
         let mut lower = start.to_vec();
         loop {
             match scan.next_columns(&self.lsm, None) {
                 SharedColumnStep::Columns(c) => {
                     let block = c.view();
-                    // The block's keys lie in `[first, c.last]`: the key before it in the read, or
-                    // the least key its file's index gives, whichever is greater. Without the
-                    // file's, the first block of a read would reach back to the read's start, over
-                    // the keys of the files below the local documents, and the check of the files
-                    // would always find a row group there.
-                    let first = if c.from > lower { c.from.clone() } else { lower.clone() };
                     let near: Vec<&HiddenWindow> =
-                        hidden.iter().filter(|w| w.reaches(&first, &c.last)).collect();
+                        hidden.iter().filter(|w| w.reaches(&lower, &c.last)).collect();
                     let gone = match near.is_empty() {
                         true => 0,
                         false => {
-                            if !near.iter().all(|w| w.holds(&first) && w.holds(&c.last)) {
+                            if !near.iter().all(|w| w.holds(&lower) && w.holds(&c.last)) {
                                 return None;
                             }
                             block
@@ -1524,7 +1512,6 @@ impl RangeView {
                             }
                             b.merge(&block.bounds(f)?);
                         }
-                        out.keys.push((first, c.last.clone()));
                     }
                     lower.clone_from(&c.last);
                 }
@@ -1548,7 +1535,6 @@ impl RangeView {
                         {
                             b.add(&value);
                         }
-                        out.keys.push((i.key.clone(), i.key.clone()));
                     }
                     lower.clone_from(&i.key);
                 }
@@ -1587,16 +1573,13 @@ impl HiddenWindow {
     }
 }
 
-/// What [`RangeView::visible_at`] gives: the documents a read sees locally, the bounds of a field among them, and
-/// the keys they lie between, each pair `[from, to]`, in key order.
+/// What [`RangeView::visible_at`] gives: the documents a read sees locally and the bounds of a field among them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Visible {
     /// The documents.
     pub docs: u64,
     /// The bounds of the field asked, when one was.
     pub bounds: Option<teseladb_keys::columns::Bounds>,
-    /// The keys they lie between.
-    pub keys: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// The keys of `docs` inside `span`, an empty end being past every key; an empty answer is `docs`'s start twice, so
