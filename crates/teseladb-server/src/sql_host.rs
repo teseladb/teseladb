@@ -135,6 +135,37 @@ pub fn fragments_from_other_nodes() -> u64 {
     FROM_OTHER_NODES.load(Ordering::Relaxed)
 }
 
+/// How long a leaf fragment on this node's replica for another node's coordinator waits before it sends its end, once
+/// it gave every batch, in milliseconds: 0 (none) unless a test sets it ([`hold_replica_leaves`]).
+static HOLD_REPLICA_MS: AtomicU64 = AtomicU64::new(0);
+/// The leaves [`hold_replica_leaves`] held since the node started.
+static HELD_REPLICA_LEAVES: AtomicU64 = AtomicU64::new(0);
+
+/// Test seam, as `sql_stage::hold_feeding_partitions`: every leaf fragment this node runs on its replica (a statement
+/// with a read preference that reads replicas, T074b) for a coordinator on another node waits `hold` once it gave
+/// every batch before it sends its end. A test that loses this node meanwhile loses a leaf that has not ended, which
+/// its coordinator runs again on another replica at the statement's mark (FR-055), however short the leaf's read.
+/// `Duration::ZERO` lets them end at once again.
+pub fn hold_replica_leaves(hold: Duration) {
+    HOLD_REPLICA_MS.store(u64::try_from(hold.as_millis()).unwrap_or(u64::MAX), Ordering::Relaxed);
+}
+
+/// The leaves [`hold_replica_leaves`] held since the node started.
+pub fn replica_leaves_held() -> u64 {
+    HELD_REPLICA_LEAVES.load(Ordering::Relaxed)
+}
+
+/// How long a leaf that ends now waits before its end goes out ([`hold_replica_leaves`]): of a statement on replicas
+/// (`replica`), for a coordinator on another node; `None`, at once.
+/// `replica` is asked only while a test holds leaves.
+fn replica_hold(
+    replica: impl FnOnce() -> Option<bool>,
+    (coordinator, me): (NodeId, NodeId),
+) -> Option<Duration> {
+    let ms = HOLD_REPLICA_MS.load(Ordering::Relaxed);
+    (ms > 0 && coordinator != me && replica().is_some()).then(|| Duration::from_millis(ms))
+}
+
 /// Counts a leaf fragment this node `me` runs for `coordinator` when that is another node.
 fn note_leaf_from(coordinator: NodeId, me: NodeId) {
     if coordinator != me {
@@ -348,6 +379,9 @@ fn run(
     };
     let mut host = NodeHost::new(handle, Some(inbox.piece_post()), node);
     host.peers.watch_from(coordinator, seen);
+    // A test that loses this node in the middle of a statement on replicas holds the leaf's end (test seam).
+    let replica = || FragmentSpec::decode(&frame.spec).ok().and_then(|spec| spec.statement.replica);
+    let hold = replica_hold(replica, (coordinator, me));
     let mut run = match FragmentRun::open(coordinator, frame, &mut host) {
         Ok(run) => run.with_spill(Box::new(store)),
         Err(error) => {
@@ -360,10 +394,16 @@ fn run(
     loop {
         let mut out = Vec::new();
         let progress = run.step(&mut host, &env, units, &mut out);
+        let ended = matches!(progress, Progress::Ended(_));
+        if ended && let Some(hold) = hold {
+            // Its last frames and its end wait: the leaf is still running if its node is lost meanwhile.
+            HELD_REPLICA_LEAVES.fetch_add(1, Ordering::Relaxed);
+            wait::sleep(hold);
+        }
         for (to, frame) in out {
             sql_exchange::send(me, to, frame);
         }
-        if let Progress::Ended(_) = progress {
+        if ended {
             return;
         }
         let mut heard = false;
@@ -546,6 +586,21 @@ mod tests {
         // so the counter stays where it was.
         note_leaf_from(NodeId(1), NodeId(1));
         assert_eq!(fragments_from_other_nodes(), after);
+    }
+
+    #[test]
+    fn only_a_replica_leaf_for_another_node_waits_and_only_while_a_test_holds_them() {
+        let (other, here) = ((NodeId(2), NodeId(1)), (NodeId(1), NodeId(1)));
+        // Nothing held: the leaf's spec is not even read.
+        assert_eq!(replica_hold(|| panic!("not asked"), other), None);
+        hold_replica_leaves(Duration::from_millis(250));
+        let wait = Some(Duration::from_millis(250));
+        assert_eq!(replica_hold(|| Some(false), other), wait, "secondary");
+        assert_eq!(replica_hold(|| Some(true), other), wait, "secondaryPreferred or nearest");
+        assert_eq!(replica_hold(|| None, other), None, "on the leaders");
+        assert_eq!(replica_hold(|| Some(false), here), None, "this node's own statement");
+        hold_replica_leaves(Duration::ZERO);
+        assert_eq!(replica_hold(|| Some(false), other), None);
     }
 
     #[test]
