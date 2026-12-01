@@ -302,11 +302,9 @@ fn parameter_value(column: &dyn Array, row: usize) -> Result<Value, Status> {
             .map_or_else(|_| Value::Binary(bytes.to_vec()), Value::ObjectId));
     }
     if let Some(a) = any.downcast_ref::<Decimal128Array>() {
-        let DataType::Decimal128(_, scale) = column.data_type() else {
-            return Err(invalid("a decimal parameter without its scale"));
-        };
-        let scale =
-            u8::try_from(*scale).map_err(|_| invalid("a decimal parameter of negative scale"))?;
+        // A decimal array always carries its scale in its type.
+        let scale = u8::try_from(a.scale())
+            .map_err(|_| invalid("a decimal parameter of negative scale"))?;
         return Ok(Value::Decimal { unscaled: a.value(row), scale });
     }
     if let Some(a) = any.downcast_ref::<Date32Array>() {
@@ -453,24 +451,15 @@ impl FlightService {
             Command::StatementUpdate { .. } | Command::PreparedStatementUpdate { .. } => {
                 return Err(read_only());
             }
-            Command::GetCatalogs
-            | Command::GetDbSchemas { .. }
-            | Command::GetTables { .. }
-            | Command::GetTableTypes
-            | Command::GetSqlInfo { .. }
-            | Command::GetPrimaryKeys(_)
-            | Command::GetExportedKeys(_)
-            | Command::GetImportedKeys(_)
-            | Command::GetCrossReference { .. }
-            | Command::GetXdbcTypeInfo { .. } => {
-                // The schema is fixed: nothing is listed until the ticket's `DoGet`.
+            // A command of the catalog has a fixed schema: nothing is listed until the ticket's `DoGet`. Any other
+            // command (one of an action, a ticket's, an unknown one) is not served as a flight.
+            _ => {
                 check_patterns(&command)?;
                 let schema = catalog::schema(&command).ok_or_else(|| {
                     Status::new(Code::Unimplemented, "a command the node does not serve")
                 })?;
                 (Rc::new(schema), command.clone())
             }
-            _ => return Err(Status::new(Code::Unimplemented, "a command the node does not serve")),
         };
         Ok(FlightInfo {
             schema: schema_bytes(&schema)?,

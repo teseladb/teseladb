@@ -41,6 +41,8 @@ struct Engine {
     ran_with: Vec<Vec<Value>>,
     /// The tables whose columns were described.
     described: Vec<String>,
+    /// Whether its listing of tables ignores the filters it is given, and has one more `orders` in `sales`.
+    careless: bool,
 }
 
 impl FlightEngine for Engine {
@@ -81,6 +83,19 @@ impl FlightEngine for Engine {
             ("shop", "order_view", "VIEW"),
             ("sales", "leads", "TABLE"),
         ];
+        if self.careless {
+            let extra = [("sales", "orders", "TABLE")];
+            return all
+                .iter()
+                .chain(extra.iter())
+                .map(|(db, name, kind)| TableEntry {
+                    schema: (*db).into(),
+                    name: (*name).into(),
+                    kind: (*kind).into(),
+                    columns: rows_schema(),
+                })
+                .collect();
+        }
         let mut out = Vec::new();
         for (db, name, kind) in all {
             if !schema(db) {
@@ -328,6 +343,97 @@ fn a_collection_is_keyed_by_its_id_and_no_foreign_key_is_declared() {
         assert_eq!(schema.fields.len(), 13);
         assert_eq!(got.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
     }
+}
+
+/// The fields a message leaves out are left out of its bytes and read back as absent, and a field a reader does not
+/// know (number 9 here, a varint) is skipped wherever it comes, as protocol buffers ask.
+#[test]
+fn absent_fields_round_trip_and_unknown_fields_are_skipped() {
+    use teseladb_sqlwire::flight::messages::{
+        CancelFlightInfoRequest, PollInfo, cancel_result, decode_cancel_result, decode_put_result,
+        put_result,
+    };
+    const UNKNOWN: [u8; 2] = [0x48, 0x01];
+    let bare = FlightInfo { total_records: 3, ..FlightInfo::default() };
+    assert_eq!(FlightInfo::decode(&bare.encode()), Ok(bare.clone()));
+    let polled = PollInfo {
+        info: bare.clone(),
+        flight_descriptor: Some(FlightDescriptor { kind: 2, cmd: b"c".to_vec(), path: vec![] }),
+        progress: None,
+    };
+    assert_eq!(PollInfo::decode(&polled.encode()), Ok(polled.clone()));
+    let with_unknown = |bytes: Vec<u8>| [UNKNOWN.to_vec(), bytes].concat();
+    let request = CancelFlightInfoRequest { info: bare };
+    assert_eq!(CancelFlightInfoRequest::decode(&with_unknown(request.encode())), Ok(request));
+    assert_eq!(decode_cancel_result(&with_unknown(cancel_result(2))), Ok(2));
+    assert_eq!(decode_put_result(&with_unknown(put_result(b"p7"))), Ok(Some(b"p7".to_vec())));
+    let inner = [UNKNOWN.to_vec(), vec![0x0a, 2], b"p8".to_vec()].concat();
+    let outer = [vec![0x0a, u8::try_from(inner.len()).expect("short")], inner].concat();
+    assert_eq!(decode_put_result(&outer), Ok(Some(b"p8".to_vec())));
+    assert_eq!(decode_put_result(&UNKNOWN), Ok(None), "no metadata, no handle");
+}
+
+/// What the engine lists is held to the command's patterns, kinds and names all the same, and the tables keyed by
+/// `_id` come sorted by schema; a catalog that is not the node's has no keys.
+#[test]
+fn the_tables_an_engine_lists_are_held_to_the_command_whatever_it_gives() {
+    use teseladb_sqlwire::flight::messages::TableRef;
+    let mut service = FlightService::default();
+    let mut engine = Engine { careless: true, ..Engine::default() };
+    let tables = Command::GetTables {
+        catalog: None,
+        schema_pattern: Some("shop".into()),
+        table_pattern: Some("ord%".into()),
+        table_types: vec!["TABLE".into()],
+        include_schema: false,
+    };
+    let info = info_of(&mut service, &mut engine, &tables).expect("tables");
+    let (_, got) = fetch(&mut service, &mut engine, &info);
+    let names = got[0].column(2).as_any().downcast_ref::<StringArray>().expect("text");
+    assert_eq!((names.len(), names.value(0)), (1, "orders"));
+    let keys = |catalog: Option<&str>, db_schema: Option<&str>| {
+        Command::GetPrimaryKeys(TableRef {
+            catalog: catalog.map(str::to_owned),
+            db_schema: db_schema.map(str::to_owned),
+            table: "orders".into(),
+        })
+    };
+    let info = info_of(&mut service, &mut engine, &keys(None, None)).expect("keys");
+    let (_, got) = fetch(&mut service, &mut engine, &info);
+    let schemas = got[0].column(1).as_any().downcast_ref::<StringArray>().expect("text");
+    let listed: Vec<&str> = (0..schemas.len()).map(|i| schemas.value(i)).collect();
+    assert_eq!(listed, ["sales", "shop"]);
+    let info =
+        info_of(&mut service, &mut engine, &keys(Some("teseladb"), Some("shop"))).expect("k");
+    assert_eq!(fetch(&mut service, &mut engine, &info).1[0].num_rows(), 1);
+    let info = info_of(&mut service, &mut engine, &keys(Some("another"), None)).expect("keys");
+    assert_eq!(fetch(&mut service, &mut engine, &info).1[0].num_rows(), 0);
+}
+
+/// A command that is not of the catalog (an action's body, a ticket of a query, one unknown) is not served as a
+/// flight nor as a ticket: `UNIMPLEMENTED`.
+#[test]
+fn a_command_that_is_not_of_the_catalog_is_not_served_as_a_flight_or_a_ticket() {
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    for command in [
+        Command::CreatePreparedStatementRequest { query: "SELECT 1".into() },
+        Command::ClosePreparedStatementRequest { handle: b"p1".to_vec() },
+        Command::Other("CommandStatementSubstraitPlan".into()),
+    ] {
+        let refused = info_of(&mut service, &mut engine, &command).expect_err("not a flight");
+        assert_eq!(refused.code, Code::Unimplemented, "{command:?}");
+        let ticket = Ticket { ticket: command.to_any() }.encode();
+        let refused = service.call("DoGet", &[ticket], &mut engine).err();
+        assert_eq!(refused.map(|s| s.code), Some(Code::Unimplemented), "{command:?}");
+    }
+    let write =
+        Ticket { ticket: Command::StatementUpdate { query: "DELETE FROM t".into() }.to_any() };
+    let refused = service.call("DoGet", &[write.encode()], &mut engine).err();
+    assert_eq!(refused.map(|s| s.code), Some(Code::Unimplemented));
+    let not_text =
+        Ticket { ticket: Command::TicketStatementQuery { handle: vec![0xff, 0xfe] }.to_any() };
+    let refused = service.call("DoGet", &[not_text.encode()], &mut engine).err();
+    assert_eq!(refused.map(|s| s.code), Some(Code::InvalidArgument));
 }
 
 #[test]
@@ -854,6 +960,149 @@ fn do_put_refuses_parameters_that_do_not_fit_their_statement() {
     assert_eq!(code(&mut service, &mut engine, past), Some(Code::InvalidArgument));
 }
 
+/// Binds one value of `column`'s type to a prepared statement of one parameter and gives what the statement ran
+/// with, or the status `DoPut` refused it with.
+fn bound_as(column: teseladb_columns::array::ArrayRef, ty: DataType) -> Result<Value, Code> {
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let (handle, _) = prepare(&mut service, &mut engine, "SELECT n FROM t WHERE n = $1");
+    let schema = Rc::new(Schema::new(vec![Field::new("a", ty, true)]));
+    let values = RecordBatch::try_new(schema, vec![column]).expect("a batch");
+    service.call("DoPut", &put_messages(&handle, &values), &mut engine).map_err(|s| s.code)?;
+    let info = info_of(&mut service, &mut engine, &Command::PreparedStatementQuery { handle })
+        .expect("planned");
+    fetch(&mut service, &mut engine, &info);
+    Ok(engine.ran_with.last().expect("ran").first().expect("one parameter").clone())
+}
+
+/// 025 FR-076: `DoPut` takes each parameter with the type it comes with: floats as Float64, booleans, every kind of
+/// text and bytes, twelve fixed bytes as an ObjectId (others as bytes), decimals with their scale, days, and instants
+/// of every unit as microseconds.
+#[test]
+fn do_put_takes_each_parameter_type_as_the_node_value_it_is() {
+    use teseladb_columns::array::{
+        BinaryArray, BooleanArray, Date32Array, Date64Array, Decimal128Array, FixedSizeBinaryArray,
+        Float32Array, Float64Array, LargeBinaryArray, LargeStringArray, StringViewArray,
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray, UInt32Array,
+    };
+    use teseladb_columns::schema::TimeUnit;
+    let ts = |unit| DataType::Timestamp(unit, None);
+    let cases: Vec<(teseladb_columns::array::ArrayRef, DataType, Value)> = vec![
+        (Rc::new(UInt32Array::from(vec![7u32])), DataType::UInt32, Value::Int64(7)),
+        (Rc::new(Float32Array::from(vec![1.5f32])), DataType::Float32, Value::Float64(1.5)),
+        (Rc::new(Float64Array::from(vec![2.25])), DataType::Float64, Value::Float64(2.25)),
+        (Rc::new(BooleanArray::from(vec![true])), DataType::Boolean, Value::Bool(true)),
+        (
+            Rc::new(LargeStringArray::from(vec!["año"])),
+            DataType::LargeUtf8,
+            Value::Utf8("año".into()),
+        ),
+        (
+            Rc::new(StringViewArray::from(vec!["a text longer than twelve bytes"])),
+            DataType::Utf8View,
+            Value::Utf8("a text longer than twelve bytes".into()),
+        ),
+        (
+            Rc::new(BinaryArray::from(vec![&[1u8, 2][..]])),
+            DataType::Binary,
+            Value::Binary(vec![1, 2]),
+        ),
+        (
+            Rc::new(LargeBinaryArray::from(vec![&[3u8][..]])),
+            DataType::LargeBinary,
+            Value::Binary(vec![3]),
+        ),
+        (
+            Rc::new(
+                FixedSizeBinaryArray::try_from_iter(vec![[0xabu8; 12]].into_iter())
+                    .expect("twelve bytes"),
+            ),
+            DataType::FixedSizeBinary(12),
+            Value::ObjectId([0xab; 12]),
+        ),
+        (
+            Rc::new(
+                FixedSizeBinaryArray::try_from_iter(vec![[1u8, 2, 3, 4]].into_iter())
+                    .expect("four bytes"),
+            ),
+            DataType::FixedSizeBinary(4),
+            Value::Binary(vec![1, 2, 3, 4]),
+        ),
+        (
+            Rc::new(
+                Decimal128Array::from(vec![12_345i128])
+                    .with_precision_and_scale(10, 2)
+                    .expect("a decimal"),
+            ),
+            DataType::Decimal128(10, 2),
+            Value::Decimal { unscaled: 12_345, scale: 2 },
+        ),
+        (Rc::new(Date32Array::from(vec![20_000])), DataType::Date32, Value::Date(20_000)),
+        (
+            Rc::new(Date64Array::from(vec![86_400_000i64])),
+            DataType::Date64,
+            Value::Timestamp(86_400_000_000),
+        ),
+        (
+            Rc::new(TimestampSecondArray::from(vec![2i64])),
+            ts(TimeUnit::Second),
+            Value::Timestamp(2_000_000),
+        ),
+        (
+            Rc::new(TimestampMillisecondArray::from(vec![3i64])),
+            ts(TimeUnit::Millisecond),
+            Value::Timestamp(3_000),
+        ),
+        (
+            Rc::new(TimestampMicrosecondArray::from(vec![4i64])),
+            ts(TimeUnit::Microsecond),
+            Value::Timestamp(4),
+        ),
+        (
+            Rc::new(TimestampNanosecondArray::from(vec![-1_500i64])),
+            ts(TimeUnit::Nanosecond),
+            Value::Timestamp(-2),
+        ),
+    ];
+    for (column, ty, expected) in cases {
+        assert_eq!(bound_as(column, ty.clone()), Ok(expected), "{ty:?}");
+    }
+    let negative_scale = Decimal128Array::from(vec![5i128])
+        .with_precision_and_scale(10, -2)
+        .expect("a decimal of negative scale");
+    assert_eq!(
+        bound_as(Rc::new(negative_scale), DataType::Decimal128(10, -2)),
+        Err(Code::InvalidArgument)
+    );
+    let duration = teseladb_columns::array::DurationSecondArray::from(vec![1i64]);
+    assert_eq!(
+        bound_as(Rc::new(duration), DataType::Duration(TimeUnit::Second)),
+        Err(Code::InvalidArgument),
+        "a type the node does not take as a parameter"
+    );
+}
+
+/// The metadata of a parameter message is a 32-bit length: one past it is refused before reading, and a stream with
+/// no end message is refused as cut short.
+#[test]
+fn do_put_refuses_a_metadata_past_its_length_or_a_stream_with_no_batch() {
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let (handle, _) = prepare(&mut service, &mut engine, "SELECT n FROM t WHERE n = $1");
+    let only_descriptor = FlightData {
+        descriptor: Some(FlightDescriptor::of_command(&Command::PreparedStatementQuery {
+            handle: handle.clone(),
+        })),
+        ..FlightData::default()
+    };
+    // No messages at all: the stream ends at once, so nothing is bound and the handle is answered.
+    let answer = service.call("DoPut", &[only_descriptor.encode()], &mut engine).expect("unbound");
+    assert_eq!(messages(answer).len(), 1);
+    let mut garbage = only_descriptor.clone();
+    garbage.data_header = vec![0xff; 16];
+    let refused = service.call("DoPut", &[garbage.encode()], &mut engine).err();
+    assert_eq!(refused.map(|s| s.code), Some(Code::InvalidArgument));
+}
+
 fn create(service: &mut FlightService, engine: &mut Engine, query: String) -> Result<(), Status> {
     let create = Action {
         kind: ACTION_CREATE_PREPARED.into(),
@@ -882,6 +1131,36 @@ fn prepared_statements_hold_a_bounded_amount_of_text() {
     }
     let refused = create(&mut service, &mut engine, big).expect_err("past them");
     assert_eq!(refused.code, Code::ResourceExhausted);
+}
+
+/// The values `DoPut` binds count against the bytes the prepared statements of a connection hold: a parameter that
+/// would pass them is refused with `RESOURCE_EXHAUSTED` and the statement keeps what it had.
+#[test]
+fn bound_parameters_count_against_the_bytes_the_prepared_statements_hold() {
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let big = format!("SELECT {}", "1".repeat(4 << 20));
+    for _ in 0..MAX_PREPARED_BYTES / big.len() {
+        create(&mut service, &mut engine, big.clone()).expect("under the bytes");
+    }
+    let (handle, _) = prepare(&mut service, &mut engine, "SELECT n FROM t WHERE n = $1");
+    let text = |s: String| {
+        RecordBatch::try_new(
+            Rc::new(Schema::new(vec![Field::new("a", DataType::Utf8, true)])),
+            vec![Rc::new(StringArray::from(vec![s]))],
+        )
+        .expect("a batch")
+    };
+    service
+        .call("DoPut", &put_messages(&handle, &text("small".into())), &mut engine)
+        .expect("a small value fits");
+    let refused = service
+        .call("DoPut", &put_messages(&handle, &text("x".repeat(8 << 20))), &mut engine)
+        .err();
+    assert_eq!(refused.map(|s| s.code), Some(Code::ResourceExhausted));
+    let info = info_of(&mut service, &mut engine, &Command::PreparedStatementQuery { handle })
+        .expect("planned");
+    fetch(&mut service, &mut engine, &info);
+    assert_eq!(engine.ran_with.last(), Some(&vec![Value::Utf8("small".into())]));
 }
 
 #[test]
