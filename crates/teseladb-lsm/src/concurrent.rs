@@ -448,6 +448,12 @@ impl SharedView {
         self.version.cuts(start, end, pieces)
     }
 
+    /// [`SharedView::cuts`], cutting at every block of the widest file when it has fewer blocks in the interval than
+    /// `pieces` (025 FR-045): what a SQL fragment's pieces are cut at.
+    pub fn cuts_at_most(&self, start: &[u8], end: &[u8], pieces: usize) -> Vec<Vec<u8>> {
+        self.version.cuts_at_most(start, end, pieces)
+    }
+
     /// The bytes of the data blocks of the files that may hold a key of `[start, end)` (025
     /// FR-045): what cuts a SQL fragment's range into pieces of at most so many bytes.
     #[must_use]

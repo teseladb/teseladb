@@ -1273,6 +1273,17 @@ impl RangeView {
         }
     }
 
+    /// [`RangeView::cuts`] for the pieces of a SQL fragment (025 FR-045): when the file with the most blocks in the
+    /// span has fewer of them than `pieces`, the span is cut at each of its blocks instead of not at all.
+    #[must_use]
+    pub fn cuts_at_most(&self, from: &[u8], stop: &[u8], pieces: usize) -> Vec<Vec<u8>> {
+        let held = holds_span((self.start.as_slice(), self.end.as_slice()), (from, stop));
+        match held {
+            true => self.lsm.view().cuts_at_most(from, stop, pieces),
+            false => Vec::new(),
+        }
+    }
+
     /// The bytes of the data blocks of `[from, stop)`, a span of the range's keys, in the LSM
     /// version its core published last (025 FR-045); 0 for a span the range does not hold.
     #[must_use]
