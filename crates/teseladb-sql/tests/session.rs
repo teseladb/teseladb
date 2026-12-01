@@ -93,8 +93,10 @@ fn a_column_without_alias_the_outer_select_repeats_takes_the_same_suffix_in_ever
         ),
         ["country", "NULL", "NULL_2"]
     );
+    // A statement over collections keeps the case of its names (FR-018): `Total` would be another column, which
+    // `orders` lacks. The second `total` takes the next free suffix past the alias `total_2`.
     assert_eq!(
-        names(&mut session, "SELECT total, Total, total AS total_2 FROM orders"),
+        names(&mut session, "SELECT total, total, total AS total_2 FROM orders"),
         ["total", "total_3", "total_2"]
     );
     // Inside a subquery a repeated column is refused as the original refuses it.

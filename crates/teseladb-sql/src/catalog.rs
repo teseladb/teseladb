@@ -338,6 +338,28 @@ impl StatementCatalog {
         self.tables.contains_key(&TableName::new(self.database.as_str(), table))
     }
 
+    /// Whether `name` (a name written without schema carries the session's database, as [`Analysed::tables`]
+    /// gives it) is a table of the protocol's catalogue for this statement: one under `pg_catalog` or
+    /// `information_schema`, or the catalogue's table of that name when the session's database has no collection of
+    /// it.
+    ///
+    /// [`Analysed::tables`]: crate::statement::Analysed::tables
+    pub fn is_catalogue_table(&self, name: &TableName) -> bool {
+        if crate::introspection::is_catalog_schema(&name.database) {
+            return true;
+        }
+        name.database == self.database
+            && !self.tables.contains_key(name)
+            && self
+                .tables
+                .contains_key(&TableName::new(PG_CATALOG_SCHEMA, name.collection.as_str()))
+    }
+
+    /// The session's database: the one of a name written without one.
+    pub fn database(&self) -> &str {
+        &self.database
+    }
+
     fn name_of(&self, reference: &TableReference) -> TableName {
         let database = reference.schema().unwrap_or(&self.database);
         TableName::new(database, reference.table())

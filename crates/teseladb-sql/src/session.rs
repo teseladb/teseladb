@@ -16,8 +16,9 @@ use teseladb_sqlparse::ast::{
     TableFactor, TransactionMode,
 };
 use teseladb_sqlplan::common::{Result as PlanResult, SqlError};
+use teseladb_sqlplan::expr::planner::ContextProvider;
 use teseladb_sqlplan::expr::{LogicalPlan, ShowKind, Statement as PlanStatement};
-use teseladb_sqlplan::sql::planner::SqlToRel;
+use teseladb_sqlplan::sql::planner::{ParserOptions, SqlToRel};
 use teseladb_sqlplan::sql::scope::StatementKind;
 
 use crate::catalog::StatementCatalog;
@@ -326,9 +327,17 @@ pub fn parameter_types(
 /// A name of the catalogue written without schema is first the session database's collection of that name, as
 /// `catalog` resolves it, so the statement's rewrites take it as that collection's.
 fn plan_of(statement: &Analysed, catalog: &StatementCatalog) -> PlanResult<LogicalPlan> {
+    // A statement that reads only the protocol's catalogue folds its unquoted names to lower case, as the protocol
+    // does: its tools write `TABLE_NAME AS ...` in a subquery and read it back as `result.table_name` (Metabase's
+    // primary keys). A statement over collections keeps the case of its names (FR-018).
+    let tables = statement.tables(catalog.database())?;
+    let folds = !tables.is_empty() && tables.iter().all(|table| catalog.is_catalogue_table(table));
+    let options =
+        ParserOptions::from(&catalog.options().sql_parser).with_enable_ident_normalization(folds);
     let statement =
         statement.statement_over(&|table| catalog.shadows_catalogue(table)).into_owned();
-    let plan = SqlToRel::new(catalog).sql_statement_to_plan(unique_aliases(statement))?;
+    let plan = SqlToRel::new_with_options(catalog, options)
+        .sql_statement_to_plan(unique_aliases(statement))?;
     // A cast to text of a document or a list, which the cast kernel cannot do, is written as JSON text.
     crate::introspection::values::documents_as_text(plan)
 }
