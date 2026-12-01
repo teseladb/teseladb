@@ -200,6 +200,22 @@ fn clip(a: &Span, b: &Span) -> Option<Span> {
     (end.is_empty() || start < end).then_some((start, end))
 }
 
+/// The keys of the documents of each partition of `coll` (003 FR-012, D-186), in order: a
+/// collection spread over partitions keeps its documents under one collection number per
+/// partition, each its own interval and range, so a job that looked at the first number alone
+/// archived and released none of the others'.
+fn partition_documents(coll: &CollectionEntry) -> Result<Vec<Span>, StepError> {
+    use teseladb_keys::{DOCUMENTS, KeyBuilder};
+    let parts =
+        coll.partitions().map_err(|e| internal(format!("collection {}: {e:?}", coll.id)))?;
+    let span = |n: u32| {
+        let start = KeyBuilder::index_prefix(coll.tenant, n, DOCUMENTS).as_bytes().to_vec();
+        let end = KeyBuilder::index_prefix(coll.tenant, n, DOCUMENTS + 1).as_bytes().to_vec();
+        (start, end)
+    };
+    Ok(parts.numbers().map(span).collect())
+}
+
 /// One document read for a window, with its date.
 struct Read {
     key: Vec<u8>,
@@ -481,8 +497,8 @@ impl ArchiveJob {
         Ok(())
     }
 
-    /// The steps of every range of `coll` this node owns, then the cleanup of the index entries
-    /// of the windows they released (`archive_cleanup`).
+    /// The steps of every range of `coll` this node owns, in each of its partitions, then the
+    /// cleanup of the index entries of the windows they released (`archive_cleanup`).
     fn collection(
         &mut self,
         backend: &mut ServerBackend,
@@ -491,7 +507,21 @@ impl ArchiveJob {
         now_ms: i64,
         report: &mut PassReport,
     ) -> Result<(), StepError> {
-        let docs = teseladb_wire::commands::query::documents_of(coll);
+        for docs in partition_documents(coll)? {
+            self.documents(backend, (ns, coll, rule), docs, (cluster, now_ms), report)?;
+        }
+        Ok(())
+    }
+
+    /// The steps of every range of the documents `docs` of one partition of `coll` this node owns.
+    fn documents(
+        &mut self,
+        backend: &mut ServerBackend,
+        (ns, coll, rule): (&Namespace, &CollectionEntry, &ArchiveRule),
+        docs: Span,
+        (cluster, now_ms): (&str, i64),
+        report: &mut PassReport,
+    ) -> Result<(), StepError> {
         let me = backend.node_id();
         let mut key = docs.0.clone();
         loop {
@@ -777,6 +807,35 @@ mod tests {
         assert_eq!(clip(&(vec![0], vec![5]), &open), Some((vec![1], vec![5])));
         assert_eq!(clip(&(vec![0], vec![1]), &(vec![1], vec![2])), None, "they only touch");
         assert_eq!(clip(&(vec![3], vec![3]), &(vec![0], vec![])), None, "an empty span");
+    }
+
+    fn collection(id: u32, options: teseladb_bson::Document) -> CollectionEntry {
+        CollectionEntry {
+            id,
+            uuid: [0; 16],
+            options: options.to_bytes().expect("options"),
+            created_index: 0,
+            tenant: 0,
+        }
+    }
+
+    #[test]
+    fn the_job_looks_at_the_documents_of_every_partition_of_a_collection() {
+        use teseladb_meta::catalog::PARTITIONS;
+        let spread = collection(7, teseladb_bson::Document::new().with(PARTITIONS, 3_i32));
+        let spans = partition_documents(&spread).expect("spans");
+        let first = teseladb_wire::commands::query::documents_of(&spread);
+        assert_eq!(spans.len(), 3, "one span for each partition");
+        assert_eq!(spans[0], first, "the first is the collection number's own");
+        for (n, span) in (7_u32..).zip(&spans) {
+            let alone = collection(n, teseladb_bson::Document::new());
+            assert_eq!(span, &teseladb_wire::commands::query::documents_of(&alone), "{n}");
+        }
+        let single = collection(9, teseladb_bson::Document::new());
+        let spans = partition_documents(&single).expect("spans");
+        assert_eq!(spans, vec![teseladb_wire::commands::query::documents_of(&single)]);
+        let bad = collection(9, teseladb_bson::Document::new().with(PARTITIONS, 0_i32));
+        assert!(partition_documents(&bad).is_err(), "a partition count outside 1 to 64");
     }
 
     #[test]
