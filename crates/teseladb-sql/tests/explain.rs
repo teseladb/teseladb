@@ -118,6 +118,27 @@ fn a_count_whose_coordinator_lets_no_range_answer_from_its_counts_shows_no_stati
     assert!(array(&doc, "stages").iter().all(|stage| document(stage).get("statistics").is_none()));
 }
 
+#[test]
+fn a_plan_run_whole_on_one_shard_is_one_coordinator_stage_with_every_operator() {
+    use teseladb_sql::explain::{local_counters, local_stages};
+    let logical = logical();
+    let ranges = |_: &TableReference| vec![RangeInfo { id: 1, node: 0, rows: 10 }];
+    let plan = create_physical_plan(&logical, &ranges).expect("a physical plan");
+    let staged = local_stages(&plan);
+    assert!(staged.exchanges.is_empty());
+    assert_eq!(staged.stages.len(), 1);
+    let stage = &staged.stages[0];
+    assert_eq!((stage.id, &stage.kind), (0, &StageKind::Coordinator));
+    let names: Vec<&str> = stage.operators.iter().map(OperatorSpec::name).collect();
+    let expected: Vec<&str> = plan.operators().into_iter().map(OperatorSpec::name).collect();
+    assert_eq!(names, expected);
+    assert!(stage.operators.iter().any(is_filter));
+    // A plan that ran nothing counts nothing.
+    let counters = local_counters(&teseladb_sqlexec::driver::PlanStats::default());
+    assert_eq!(counters, AnalyzeCounters::default());
+    assert_eq!(counters.get(0, 0), None);
+}
+
 fn is_filter(operator: &OperatorSpec) -> bool {
     operator.name() == "Filter"
 }
