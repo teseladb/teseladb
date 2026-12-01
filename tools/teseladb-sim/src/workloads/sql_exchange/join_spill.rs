@@ -184,7 +184,7 @@ fn keys(w: &mut World, rows: u64, heavy: Option<i64>) -> Vec<Option<i64>> {
             match heavy {
                 Some(key) if draw < heavy_share => Some(key),
                 _ if draw >= 100 - null_share => None,
-                _ if draw % 3 == 0 => Some(w.rng.range(0, 4) as i64),
+                _ if draw.is_multiple_of(3) => Some(w.rng.range(0, 4) as i64),
                 _ => Some(w.rng.range(0, spread) as i64 + 10),
             }
         })
