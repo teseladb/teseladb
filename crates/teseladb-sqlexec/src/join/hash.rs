@@ -5,10 +5,9 @@
 //! without a match. The wrapper is the node's: both sides are split into stretches of the hash (16 partitions); a step
 //! reads the rows its budget pays for; when the build side does not fit, its largest partitions go to the temporary
 //! store, the probe rows of those partitions follow them there, and each spilled partition is joined alone at the end.
+//! A spilled partition that does not fit when it comes back is split again with another seed, up to eight levels, and
+//! one that a split cannot divide is joined in chunks of its build rows (FR-034, module `stretch`).
 //! Keys are compared as bytes in the row format; a null key never matches. A cross join is a join on no key.
-
-mod build;
-mod probe;
 
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -30,7 +29,13 @@ use crate::cut::{rows_bytes, rows_within};
 use crate::error;
 use crate::operator::{Batch, InputId, Inputs, Operator, SpillFile, StatementEnv, Step};
 use crate::physical_expr::PhysicalExpr;
-use crate::spill::{ReadStep, SpillCodec, SpillReader, SpillWriter};
+use crate::spill::{SpillCodec, SpillWriter};
+
+mod build;
+mod probe;
+mod stretch;
+
+use stretch::{ChunkProbe, Joining, Splitting, Stretch};
 
 const FANOUT: usize = 16;
 const NONE: u32 = u32::MAX;
@@ -59,12 +64,12 @@ enum Phase {
     Probe,
     /// Gives the build rows without a match of the partitions in memory.
     Unmatched(usize),
-    /// Joins the spilled partition `part`: reads its build rows, then its probe rows.
-    Spilled {
-        part: usize,
-        reader: SpillReader,
-        building: bool,
-    },
+    /// Starts joining the next spilled stretch, or ends.
+    NextStretch,
+    /// Joins a spilled stretch: reads its build rows, all or a chunk, then a pass over its probe rows.
+    Joining(Box<Joining>),
+    /// Splits a spilled stretch that does not fit into stretches of the next level.
+    Splitting(Box<Splitting>),
     Done,
 }
 
@@ -106,6 +111,11 @@ pub struct HashJoin {
     build_has_null: bool,
     /// The build rows so far whose key matches nothing, dealt in turn among the partitions.
     unmatchable: usize,
+    /// The spilled stretches still to join, the next first.
+    stretches: VecDeque<Stretch>,
+    /// Which probe rows of a stretch joined in chunks found a match in an earlier chunk, when the join gives probe
+    /// rows by whether they found one.
+    chunk_probe: Option<ChunkProbe>,
     /// A probe batch whose walk stopped inside the chain of a row, the partition it probes (all, when `None`) and
     /// where it resumes.
     resume: Option<(RecordBatch, Option<usize>, Resume)>,
@@ -178,6 +188,8 @@ impl HashJoin {
             build_rows: 0,
             build_has_null: false,
             unmatchable: 0,
+            stretches: VecDeque::new(),
+            chunk_probe: None,
             resume: None,
             bounds: None,
             kind,
@@ -439,7 +451,8 @@ impl HashJoin {
                 Phase::Unmatched(index) => {
                     let index = *index;
                     if index >= FANOUT {
-                        self.phase = self.next_spilled(0);
+                        self.queue_spilled_partitions();
+                        self.phase = Phase::NextStretch;
                         continue;
                     }
                     if self.parts[index].probe_file.is_none() {
@@ -448,64 +461,9 @@ impl HashJoin {
                     }
                     self.phase = Phase::Unmatched(index + 1);
                 }
-                Phase::Spilled { part, reader, building } => {
-                    let (index, is_build) = (*part, *building);
-                    if budget.is_exhausted() {
-                        return Ok(Step::Yield);
-                    }
-                    let codec = if is_build { &self.build_codec } else { &self.probe_codec };
-                    // A chunk comes back in the rows the step pays for: all of the budget when building, half of it
-                    // when probing, the other half paying for the rows its matches give.
-                    let share = if is_build { budget.remaining() } else { budget.remaining() / 2 };
-                    reader.set_max_rows(usize::try_from(share).unwrap_or(usize::MAX));
-                    match reader.advance(codec, input.take_io())? {
-                        ReadStep::Io(request) => return Ok(Step::NeedIo(request)),
-                        ReadStep::Batch(None) => {}
-                        ReadStep::Batch(Some(batch)) => {
-                            budget.charge(batch.num_rows(), 0);
-                            if is_build {
-                                let (keys, hashes, valid) =
-                                    self.keys_of(&batch, self.build_keys())?;
-                                let rows: Vec<(usize, u64, bool)> = (0..batch.num_rows())
-                                    .map(|row| (row, hashes[row], valid[row]))
-                                    .collect();
-                                self.insert_gathered(index, batch, &keys, &rows, env.batch_rows)?;
-                                if self.held() > env.operator_memory_limit {
-                                    return Err(error::exceeded_memory_limit(format!(
-                                        "a spilled stretch of a hash join holds {} bytes when joined, over the \
-                                         limit of {} bytes ({} rows, {} batches)",
-                                        self.held(),
-                                        env.operator_memory_limit,
-                                        self.parts[index].rows.len(),
-                                        self.parts[index].batches.len()
-                                    )));
-                                }
-                            } else if let Some(at) =
-                                self.probe(&batch, Some(index), budget, None)?
-                            {
-                                self.resume = Some((batch, Some(index), at));
-                            }
-                        }
-                        ReadStep::Done => {
-                            if is_build {
-                                self.finish_gathered(index)?;
-                                let file =
-                                    self.parts[index].probe_file.unwrap_or(SpillFile(u64::MAX));
-                                let chunks = self.writer.chunks_of(file);
-                                self.phase = Phase::Spilled {
-                                    part: index,
-                                    reader: SpillReader::new(file, chunks),
-                                    building: false,
-                                };
-                            } else {
-                                self.unmatched(index)?;
-                                self.take_part(index);
-                                self.phase = self.next_spilled(index + 1);
-                            }
-                        }
-                    }
-                    if budget.is_exhausted() {
-                        return Ok(Step::Yield);
+                Phase::NextStretch | Phase::Joining(_) | Phase::Splitting(_) => {
+                    if let Some(step) = self.step_stretch(budget, input, env)? {
+                        return Ok(step);
                     }
                 }
                 Phase::Done => {
@@ -527,19 +485,15 @@ impl HashJoin {
         }
     }
 
-    /// The phase that joins the first spilled partition from `from`, or the end.
-    fn next_spilled(&mut self, from: usize) -> Phase {
-        for index in from..FANOUT {
-            if let Some(file) = self.parts[index].build_file.take() {
-                let chunks = self.writer.chunks_of(file);
-                return Phase::Spilled {
-                    part: index,
-                    reader: SpillReader::new(file, chunks),
-                    building: true,
-                };
+    /// The partitions of the inputs that went to the temporary store, queued as stretches of level 0 in their order.
+    fn queue_spilled_partitions(&mut self) {
+        for index in 0..FANOUT {
+            if let Some(build) = self.parts[index].build_file.take() {
+                // A partition that got no probe row has a file never written: removing it removes nothing.
+                let probe = self.parts[index].probe_file.take().unwrap_or(SpillFile(u64::MAX));
+                self.stretches.push_back(Stretch { build, probe, level: 0, chunked: false });
             }
         }
-        Phase::Done
     }
 }
 

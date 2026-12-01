@@ -4,7 +4,7 @@
 use super::*;
 
 impl HashJoin {
-    fn output_batch(
+    pub(super) fn output_batch(
         &self,
         probe: &RecordBatch,
         pairs: &[(u32, Option<BuildRef>)],
@@ -106,7 +106,8 @@ impl HashJoin {
         let mut spilled: Vec<Vec<u32>> = vec![Vec::new(); FANOUT];
         let mut stop: Option<(usize, u32)> = None;
         for row in first..batch.num_rows() {
-            let index = Self::partition(hashes[row]);
+            // A spilled stretch is joined in one partition; its rows were put together by the hash of their level.
+            let index = only.unwrap_or_else(|| Self::partition(hashes[row]));
             let resumed = resumed_entry.take();
             if resumed.is_none() && only.is_none() && self.parts[index].probe_file.is_some() {
                 spilled[index].push(row as u32);
@@ -171,12 +172,20 @@ impl HashJoin {
                 resume = Some(Resume { row: stopped, entry, found });
                 break;
             }
-            let give_alone = match self.kind {
+            // In a stretch joined in chunks, whether a probe row found a match in an earlier chunk.
+            let earlier = match &mut self.chunk_probe {
+                Some(seen) if !marks_build => Some(seen.mark(row as usize, found)),
+                _ => None,
+            };
+            let give_alone = match (self.kind, earlier) {
                 // The build rows of a join that builds its left side are given at the end.
-                JoinType::Semi | JoinType::Anti if marks_build => false,
-                JoinType::Semi => found,
-                JoinType::Anti => self.anti_keeps(found, valid[row as usize]),
-                _ => !found && self.probe_outer(),
+                (JoinType::Semi | JoinType::Anti, _) if marks_build => false,
+                // Across chunks, a semi join gives a row at its first match; the rows without one come in the tail.
+                (JoinType::Semi, Some(earlier)) => found && !earlier,
+                (_, Some(_)) => false,
+                (JoinType::Semi, None) => found,
+                (JoinType::Anti, None) => self.anti_keeps(found, valid[row as usize]),
+                (_, None) => !found && self.probe_outer(),
             };
             if give_alone {
                 pairs.push((row, None));
@@ -196,10 +205,16 @@ impl HashJoin {
             let out = self.output_batch(batch, &pairs)?;
             self.push_out(out)?;
         }
+        if resume.is_none()
+            && let Some(seen) = &mut self.chunk_probe
+        {
+            // The batch was probed whole: the next one's rows come after its rows.
+            seen.advance(batch.num_rows());
+        }
         Ok(resume)
     }
 
-    fn push_out(&mut self, batch: Batch) -> Result<()> {
+    pub(super) fn push_out(&mut self, batch: Batch) -> Result<()> {
         let coalescer =
             self.out.as_mut().ok_or_else(|| SqlError::Internal("no coalescer".into()))?;
         coalescer.push_batch(batch)?;

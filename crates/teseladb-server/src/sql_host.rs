@@ -542,18 +542,31 @@ fn piece_reader(
 ) -> Result<Box<dyn Operator>> {
     let schema = read_schema(spec)?;
     let table = table_of(spec);
-    // A range whose collection released windows: its local side, then the files the read takes (025 FR-064).
-    let archive = crate::sql_released::archive_plan(&mut backend, spec, span)?;
-    let statistics = archive_statistics_of(spec, &schema, backend.sql_read_mark().is_some());
+    let statistics = archive_statistics_of(spec, &schema, backend.sql_read_mark().is_some())
+        .filter(|_| filters.is_empty());
     if schema.fields().is_empty() {
-        if let Some(plan) = archive {
-            let local = Box::new(plan.local_count(backend, Rc::clone(&schema), span, rows));
-            return Ok(plan.union(local, &schema, None, statistics));
+        // A range whose collection released windows: its local side, then the files the read takes (025 FR-064).
+        // No column is read, so no filter rules out a file.
+        if let Some(plan) = crate::sql_released::archive_plan(&mut backend, spec, span, None)? {
+            // A count: the local part from the blocks of the range when they can give it (025 T240).
+            let local = statistics
+                .as_ref()
+                .and_then(|_| plan.local_statistics(&mut backend, span, &schema));
+            let read = Box::new(plan.local_count(backend, Rc::clone(&schema), span, rows));
+            return Ok(match (local, statistics) {
+                (Some(local), Some(stats)) => {
+                    let fallback = plan.clone().union(read, &schema, None, Some(stats.clone()));
+                    plan.statistics_first(local, &schema, stats, fallback)
+                }
+                (_, statistics) => plan.union(read, &schema, None, statistics),
+            });
         }
         let (next, end) = (Some(span.start.clone()), span.end.clone());
         return Ok(Box::new(RangeReader { backend, schema, next, end, rows, table }));
     }
     let early: Vec<DynamicFilter> = filters.iter().filter_map(|f| f.on_scan(spec)).collect();
+    // Rows that stand for row groups or blocks answered from their statistics are no rows a dynamic filter may drop.
+    let statistics = statistics.filter(|_| early.is_empty() && filters.is_empty());
     let mut parts: Vec<Value> =
         early.iter().filter_map(|f| f.prefilter(&schema)).map(Value::from).collect();
     let prefilter = match parts.len() {
@@ -581,8 +594,25 @@ fn piece_reader(
         pipeline: None,
         unpack: None,
     };
-    // The files are pruned by the same filter (025 FR-067); the rows it lets through are filtered again below.
-    let archive_prefilter = request.prefilter.clone();
+    // The files are pruned by the same filter and by the fragment's own (025 FR-067), before any is opened; the rows
+    // it lets through are filtered again below and by the fragment's operators.
+    let archive_prefilter = {
+        let own =
+            spec.filter.as_ref().and_then(|f| teseladb_sql::source::fragment_prefilter(&schema, f));
+        match (request.prefilter.clone(), own) {
+            (Some(a), Some(b)) => {
+                Some(Document::new().with("$and", vec![Value::from(a), Value::from(b)]))
+            }
+            (a, b) => a.or(b),
+        }
+    };
+    let archive =
+        crate::sql_released::archive_plan(&mut backend, spec, span, archive_prefilter.as_ref())?;
+    // `min` and `max` without a filter: the local part from the blocks of the range when they can give them.
+    let local_statistics = match (&archive, &statistics, &archive_prefilter) {
+        (Some(plan), Some(_), None) => plan.local_statistics(&mut backend, span, &schema),
+        _ => None,
+    };
     let reader: Rc<RefCell<dyn TableRead>> = match &archive {
         Some(plan) => Rc::new(RefCell::new(plan.local_read(backend))),
         None => Rc::new(RefCell::new(BackendRead(backend))),
@@ -611,9 +641,13 @@ fn piece_reader(
         Err(error) => return Err(from_command(error)),
     };
     let scan: Box<dyn Operator> = Box::new(scan.of_table(&table.0, &table.1));
-    let scan = match archive {
-        Some(plan) => plan.union(scan, &schema, archive_prefilter, statistics),
-        None => scan,
+    let scan = match (archive, local_statistics, statistics) {
+        (Some(plan), Some(local), Some(stats)) => {
+            let fallback = plan.clone().union(scan, &schema, None, Some(stats.clone()));
+            plan.statistics_first(local, &schema, stats, fallback)
+        }
+        (Some(plan), _, statistics) => plan.union(scan, &schema, archive_prefilter, statistics),
+        (None, _, _) => scan,
     };
     Ok(Box::new(EarlyFiltered { scan, filters: early }))
 }
@@ -687,6 +721,10 @@ impl Operator for EarlyFiltered {
 
     fn blocks_pruned(&self) -> u64 {
         self.scan.blocks_pruned()
+    }
+
+    fn files_pruned(&self) -> u64 {
+        self.scan.files_pruned()
     }
 }
 

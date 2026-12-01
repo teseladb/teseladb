@@ -369,6 +369,43 @@ fn sql_over_released_windows_reads_what_the_mql_reads_read() {
     // `count(*)`, `min` and `max` take the row groups no local key reaches from their statistics.
     assert!(answered_after > answered_before, "no row group answered from its statistics");
 
+    // FR-067: a filter no file's manifest bounds can meet opens no file; the answer is still the MQL read's (the
+    // local documents only), and EXPLAIN ANALYZE counts the files left out.
+    let (read_before, _, _) = teseladb_server::sql_released::archive_row_groups();
+    let pruned_before = teseladb_server::sql_released::archive_files_pruned();
+    let none = sql(&mut c, "SELECT count(*) AS n FROM events WHERE v >= 5000").remove(0);
+    let r = c.run(
+        "app",
+        Document::new()
+            .with("count", "events")
+            .with("query", Document::new().with("v", Document::new().with("$gte", 5000_i32))),
+    );
+    assert_eq!(int(none.get("n")), int(r.get("n")), "count with a filter no file meets");
+    assert_eq!(int(none.get("n")), 1, "the document written again over a released one, v = 9000");
+    let (read_after, _, _) = teseladb_server::sql_released::archive_row_groups();
+    assert_eq!(read_after, read_before, "no row group of a file read");
+    assert!(teseladb_server::sql_released::archive_files_pruned() > pruned_before);
+    let r = c.run(
+        "app",
+        Document::new()
+            .with("sql", "EXPLAIN ANALYZE SELECT count(*) FROM events WHERE v >= 5000")
+            .with("batchSize", 100),
+    );
+    assert!(ok(&r), "{r:?}");
+    let text = format!("{:?}", batch(&r, "firstBatch"));
+    assert!(text.contains("pruned files="), "{text}");
+
+    // T240: once compacted into column blocks, the local part of a count is answered from them, without its copies
+    // of released documents, beside the files' row groups.
+    let compact = Document::new().with("compact", "events").with("force", true);
+    assert!(ok(&c.run("app", compact)));
+    let local_before = teseladb_server::sql_released::local_parts_from_blocks();
+    sql_equals_mql(&mut c);
+    assert!(
+        teseladb_server::sql_released::local_parts_from_blocks() > local_before,
+        "no local part answered from its blocks"
+    );
+
     // EXPLAIN shows the archive part of the leaves.
     let r = c.run(
         "app",

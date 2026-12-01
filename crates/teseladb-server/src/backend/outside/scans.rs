@@ -132,6 +132,39 @@ impl ServerBackend {
         view.bounds_at(&mut caches[core], (start, end), field, at, now, supply)
     }
 
+    /// The documents of `[start, end)` of collection number `collection` at `at` that a SQL statement sees locally
+    /// beside the files of the cold tier, and with `field` the bounds of its values among them, from the column
+    /// blocks of the view of the range of `start` this node leads (025 T240,
+    /// [`teseladb_range::view::RangeView::visible_at`]): without those whose rule field `rule` is a date of a
+    /// window of `hidden`. `None` when the view cannot give them (the caller reads the span).
+    pub(crate) fn range_visible_at(
+        &mut self,
+        (start, end): (&[u8], &[u8]),
+        (rule, hidden): (&str, &[teseladb_range::view::HiddenWindow]),
+        field: Option<&str>,
+        at: Hlc,
+    ) -> Option<teseladb_range::view::Visible> {
+        let entry = self.h.routes.lookup(start)?;
+        let core = usize::from(entry.core);
+        let view = unviewed(self.h.views.get(core).and_then(|v| v.get(entry.group)))?;
+        if self.outside.caches.len() <= core {
+            self.outside.caches.resize_with(core + 1, ViewCache::default);
+        }
+        let origin = self.h.origin;
+        let now = || {
+            let since = Instant::now().saturating_duration_since(origin);
+            Nanos(u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
+        };
+        let dir = self.h.data_dir.clone();
+        let Outside { caches, files, .. } = &mut self.outside;
+        let supply = |need: &BlockNeed| {
+            let Some(dir) = dir.as_deref() else { return false };
+            wait::yield_if_asked();
+            block(files, dir, need).is_some_and(|b| view.lsm().supply(need, &b).is_ok())
+        };
+        view.visible_at(&mut caches[core], (start, end), (rule, hidden), field, at, now, supply)
+    }
+
     /// As [`ServerBackend::scan_outside`] in key order, over at most `examine` documents of the
     /// part of the span in the range of `start`, of which only those `keep` accepts are copied
     /// (010 FR-027), passing over the blocks `prune` rules out (004 FR-039); with where the scan

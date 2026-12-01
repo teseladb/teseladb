@@ -54,6 +54,14 @@ impl NaiveDateTime {
         Some(Self { date: self.date.moved(days)?, time })
     }
 
+    /// The date and time so many seconds away, less than a day either way, its date allowed one day past the first
+    /// or the last date: the local time of an instant on the first or the last date, which the reference reads the
+    /// same way instead of failing.
+    pub(crate) fn overflowing_shifted(&self, seconds: i32) -> Self {
+        let (time, days) = self.time.shifted(seconds);
+        Self { date: self.date.one_day_past_bounds(days), time }
+    }
+
     /// The date and time an offset later, when the date is within its bounds: the local time of a time of UTC.
     #[must_use]
     pub fn checked_add_offset(&self, offset: super::FixedOffset) -> Option<Self> {

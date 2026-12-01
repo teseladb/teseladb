@@ -7,7 +7,7 @@ use std::rc::Rc;
 use common::*;
 use teseladb_columns::array::{Array, ArrayRef, Int64Array};
 use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef};
-use teseladb_columns::record_batch::RecordBatch;
+use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
 use teseladb_sqlexec::driver::Node;
 use teseladb_sqlexec::join::{JoinType, NestedLoopJoin};
 use teseladb_sqlexec::physical_expr::PhysicalExpr;
@@ -128,6 +128,32 @@ fn a_right_side_given_as_slices_of_one_batch_weighs_that_batch_once() {
     let env = env().with_operator_memory_limit(16 << 10);
     let (out, _) = run_with(&env, &mut Node::new(Box::new(op), vec![left, right]), Some(97));
     assert_eq!(out.iter().map(|batch| batch.num_rows()).sum::<usize>(), 3_000);
+}
+
+#[test]
+fn a_cross_join_with_a_right_side_without_columns_gives_a_left_row_per_right_row() {
+    // A right side read only for its rows (none of its columns is read above the join) has batches without
+    // columns, given by their row count: each left row comes once per right row.
+    let right_schema: SchemaRef = Rc::new(Schema::empty());
+    let rows = |count: usize| {
+        RecordBatch::try_new_with_options(
+            right_schema.clone(),
+            Vec::new(),
+            &RecordBatchOptions::new().with_row_count(Some(count)),
+        )
+        .expect("a batch without columns")
+    };
+    for kind in [JoinType::Cross, JoinType::Inner, JoinType::Left] {
+        let (left_schema, left) = side("a", vec![1, 2, 3], 37);
+        let right =
+            Node::leaf(Box::new(BatchSource::new(right_schema.clone(), vec![rows(2), rows(1)])));
+        let op =
+            NestedLoopJoin::try_new(kind, left_schema, right_schema.clone(), None).expect("a join");
+        let (out, _) = run_with(&env(), &mut Node::new(Box::new(op), vec![left, right]), None);
+        let mut values = ints(&out, 0);
+        values.sort();
+        assert_eq!(values, [1_i64, 1, 1, 2, 2, 2, 3, 3, 3].map(Some), "{kind:?}");
+    }
 }
 
 #[test]

@@ -17,6 +17,7 @@ use teseladb_columns::array::{
     ListArray, RecordBatch, StringArray, StructArray, TimestampMillisecondArray,
 };
 use teseladb_columns::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
+use teseladb_columns::record_batch::RecordBatchOptions;
 use teseladb_columns::util::display::{ArrayFormatter, FormatOptions};
 use teseladb_meta::catalog::{Catalog, CatalogCommand, Namespace};
 use teseladb_sql::catalog::{StatementCatalog, TableName, record_of};
@@ -532,7 +533,12 @@ impl ScanFactory for TracedScans<'_> {
             Some(columns) => columns.iter().map(|&c| Rc::clone(batch.column(c))).collect(),
             None => batch.columns().to_vec(),
         };
-        let batch = RecordBatch::try_new(Rc::clone(&spec.schema), columns)?;
+        // A table read only for its rows projects no column: the batch keeps its row count, as the node's scans do.
+        let batch = RecordBatch::try_new_with_options(
+            Rc::clone(&spec.schema),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+        )?;
         Ok(Box::new(BatchSource::new(Rc::clone(&spec.schema), vec![batch])))
     }
 }

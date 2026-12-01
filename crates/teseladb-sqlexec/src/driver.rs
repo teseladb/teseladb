@@ -100,6 +100,8 @@ pub struct OperatorStats {
     pub spilled_bytes: u64,
     /// Blocks its scan ruled out by their zone maps.
     pub blocks_pruned: u64,
+    /// Archived files its scan ruled out by their manifest's bounds without opening them (025 FR-067).
+    pub files_pruned: u64,
 }
 
 impl OperatorStats {
@@ -113,6 +115,7 @@ impl OperatorStats {
             time_micros: self.time_micros + other.time_micros,
             spilled_bytes: self.spilled_bytes + other.spilled_bytes,
             blocks_pruned: self.blocks_pruned + other.blocks_pruned,
+            files_pruned: self.files_pruned + other.files_pruned,
         }
     }
 }
@@ -359,9 +362,11 @@ impl Stepper {
         };
         if let Some(probe) = &node.probe {
             let pruned = node.op.blocks_pruned();
+            let files = node.op.files_pruned();
             probe.stats.update(probe.operator, |stats| {
                 stats.steps += 1;
                 stats.blocks_pruned = stats.blocks_pruned.max(pruned);
+                stats.files_pruned = stats.files_pruned.max(files);
                 match &step {
                     Step::Output(batch) if probe.top => {
                         stats.batches += 1;
