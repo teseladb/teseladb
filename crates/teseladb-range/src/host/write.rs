@@ -452,7 +452,10 @@ impl RangeHost {
         // leader the old ones of the keys the write changes or deletes. A range without cuts
         // looks at nothing more, and a process where no range ever had a cut does not even look up
         // the range's state (one load, MQLR row 12).
-        let archive = match crate::archive::in_use() {
+        // A purge of a dropped collection sees and deletes every document, released copies and documents below the
+        // cut alike (`Mutation::purges`).
+        let purges = matches!(&m.work, Work::Mutation(mutation) if mutation.purges());
+        let archive = match crate::archive::in_use() && !purges {
             true => core
                 .state_machine(m.g)
                 .and_then(RangeState::shared_archive)

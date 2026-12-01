@@ -107,6 +107,14 @@ pub trait Mutation {
     fn reads(&self, _outcome: &Outcome) -> Vec<Vec<u8>> {
         Vec::new()
     }
+
+    /// Whether the write removes the documents of a collection that is gone from the catalog (a drop's purge):
+    /// the collection's release cut and released windows do not apply to it (025 FR-065, FR-068). Without this a
+    /// purge never saw the local copies of released documents (hidden from writes) and found them again at every
+    /// scan, and a document below the cut refused the drop.
+    fn purges(&self) -> bool {
+        false
+    }
 }
 
 /// A mutation the layer above refused.

@@ -427,8 +427,10 @@ fn a_release_freezes_the_writes_below_the_cut_and_releases_what_it_wrote() {
         Document::new().with("insert", "events").with("documents", vec![Value::Document(old)]),
     );
     assert_eq!(write_error_code(&r), Some(Value::Int32(20)), "{r:?}");
-    // Two parts of one unordered insert, refused alike, count in the series of refused writes as single writes do
-    // (`teseladb_archive_frozen_writes_total`, FR-086).
+    // One unordered insert of two documents below the cut counts in the series of refused writes as a single write
+    // does (`teseladb_archive_frozen_writes_total`, FR-086). The collection has one partition, so the insert is one
+    // write of its range (a write per partition goes through `write_all`, which counts each refused part): it
+    // counts once.
     let counted = teseladb_server::archive_metrics::frozen_writes_total();
     let olds: Vec<Value> = [53, 54]
         .into_iter()
@@ -442,7 +444,7 @@ fn a_release_freezes_the_writes_below_the_cut_and_releases_what_it_wrote() {
     );
     assert_eq!(write_error_code(&r), Some(Value::Int32(20)), "{r:?}");
     assert!(
-        teseladb_server::archive_metrics::frozen_writes_total() >= counted + 2,
+        teseladb_server::archive_metrics::frozen_writes_total() > counted,
         "the refused parts of a batch were not counted"
     );
     // Above the cut, and without the field: written as usual.
