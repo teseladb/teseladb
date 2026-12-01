@@ -21,7 +21,7 @@
 //!   range does not hide (`Archive::hides`) and the rows of the files the read takes (`files_to_read`), filtered by
 //!   each file's keys, a key the local side gives taken from there. It must give each document visible at the mark
 //!   once, with its version at the mark: the rows the cluster gave (SC-010), checked by `sql_equivalence`;
-//! - a SQL read of the same (lane SIM1, [`sql_reads`]): see there.
+//! - a SQL read of the same (lane SIM1, module `sql_reads`): see there.
 //!
 //! The faulty variant `archive_read_before_release` reads the files of windows released above the mark too: a read
 //! between a file's writing and its `Release` gets the window's documents twice.

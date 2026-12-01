@@ -71,7 +71,7 @@
 //!   partitions that fell before any row reached the coordinator: its partitions move in turn to those left
 //!   (`keyed::opening::moved_partitions`), with stage-to-stage exchanges, and nothing more runs on it. Variant
 //!   `sql_open_bottom_up`.
-//! - a share of hash joins under tiny limits ([`join_spill`]).
+//! - a share of hash joins under tiny limits (module `join_spill`).
 
 mod join_spill;
 
