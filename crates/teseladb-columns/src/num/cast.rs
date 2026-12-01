@@ -54,13 +54,9 @@ pub trait ToPrimitive {
     fn to_f32(&self) -> Option<f32> {
         self.to_f64().and_then(|value| value.to_f32())
     }
-    /// The value as the `f64` nearest to it.
-    fn to_f64(&self) -> Option<f64> {
-        match self.to_i64() {
-            Some(value) => value.to_f64(),
-            None => self.to_u64().and_then(|value| value.to_f64()),
-        }
-    }
+    /// The value as the `f64` nearest to it. Every number gives its own: going through 64 bits would
+    /// lose what does not fit them.
+    fn to_f64(&self) -> Option<f64>;
 }
 
 /// A number made from another when the value of that one fits this type.
@@ -334,5 +330,16 @@ mod tests {
     fn every_type_has_its_zero() {
         assert!(<i128 as Zero>::zero().is_zero() && <f32 as Zero>::zero().is_zero());
         assert!(!1_u8.is_zero() && !f64::MIN_POSITIVE.is_zero() && (-0.0_f64).is_zero());
+        assert!(<i256 as Zero>::zero().is_zero());
+        assert!(!i256::from_i128(-1).is_zero());
+    }
+
+    #[test]
+    fn a_whole_number_of_256_bits_reaches_the_widths_of_the_platform_and_of_128_bits() {
+        let five = i256::from_i128(5);
+        assert_eq!(ToPrimitive::to_isize(&five), Some(5));
+        assert_eq!(ToPrimitive::to_usize(&five), Some(5));
+        assert_eq!(ToPrimitive::to_u128(&five), Some(5));
+        assert_eq!(ToPrimitive::to_usize(&i256::from_i128(-5)), None);
     }
 }
