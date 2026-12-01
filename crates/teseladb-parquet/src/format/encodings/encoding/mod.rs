@@ -968,6 +968,44 @@ mod tests {
 
     const TEST_SET_SIZE: usize = 1024;
 
+    /// Each encoder made by default encodes what it is given in its encoding, holds at least the bytes it
+    /// buffered, and its data reads back through the decoder of that encoding.
+    #[test]
+    fn each_default_encoder_counts_its_memory_and_its_data_reads_back() {
+        use crate::format::data_type::{BoolType, ByteArray, ByteArrayType, Int64Type};
+        fn check<T: DataType>(mut encoder: impl Encoder<T>, values: &[T::T], encoding: Encoding)
+        where
+            T::T: PartialEq + std::fmt::Debug,
+        {
+            assert_eq!(encoder.encoding(), encoding);
+            encoder.put(values).unwrap();
+            assert!(encoder.estimated_memory_size() > 0, "{encoding:?}");
+            let data = encoder.flush_buffer().unwrap();
+            let mut decoder = create_test_decoder::<T>(0, encoding);
+            decoder.set_data(data, values.len()).unwrap();
+            let mut back = vec![T::T::default(); values.len()];
+            assert_eq!(decoder.get(&mut back).unwrap(), values.len());
+            assert_eq!(back, values);
+        }
+        let numbers: Vec<i64> = (0..300).map(|i| i * 7 - 50).collect();
+        check::<Int64Type>(PlainEncoder::default(), &numbers, Encoding::PLAIN);
+        check::<Int64Type>(DeltaBitPackEncoder::default(), &numbers, Encoding::DELTA_BINARY_PACKED);
+        let flags: Vec<bool> = (0..100).map(|i| i % 3 == 0).collect();
+        check::<BoolType>(RleValueEncoder::default(), &flags, Encoding::RLE);
+        let texts: Vec<ByteArray> =
+            (0..50).map(|i| ByteArray::from(format!("name-{i}").as_str())).collect();
+        check::<ByteArrayType>(
+            DeltaLengthByteArrayEncoder::default(),
+            &texts,
+            Encoding::DELTA_LENGTH_BYTE_ARRAY,
+        );
+        check::<ByteArrayType>(
+            DeltaByteArrayEncoder::default(),
+            &texts,
+            Encoding::DELTA_BYTE_ARRAY,
+        );
+    }
+
     #[test]
     fn test_delta_binary_packed_encoder_options() {
         let options = DeltaBinaryPackedEncoderOptions::try_new(256, 4).unwrap();
