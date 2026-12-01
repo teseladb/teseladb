@@ -358,6 +358,7 @@ fn repeat_count(count_array: &Int64Array, idx: usize) -> Option<usize> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{array_repeat_inner, general_list_repeat, general_repeat};
     use std::rc::Rc;

@@ -2133,6 +2133,7 @@ impl NullableInterval {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::expr_common::{
         interval_arithmetic::{

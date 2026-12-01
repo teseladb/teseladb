@@ -705,6 +705,7 @@ fn array_replace_n_inner(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{ArrayReplaceN, array_replace_n_inner};
     use std::rc::Rc;

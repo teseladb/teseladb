@@ -684,6 +684,7 @@ pub type BinaryDictionaryBuilder<K> = GenericByteDictionaryBuilder<K, GenericBin
 pub type LargeBinaryDictionaryBuilder<K> = GenericByteDictionaryBuilder<K, GenericBinaryType<i64>>;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

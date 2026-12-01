@@ -117,6 +117,7 @@ fn octet_length_scalar(value: &ScalarValue) -> ScalarValue {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::rc::Rc;
 

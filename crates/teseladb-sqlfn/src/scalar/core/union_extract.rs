@@ -159,6 +159,7 @@ fn find_field<'a>(fields: &'a UnionFields, name: &str) -> Result<(i8, &'a FieldR
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::rc::Rc;
     use teseladb_columns::datatypes::{DataType, Field, UnionFields, UnionMode};

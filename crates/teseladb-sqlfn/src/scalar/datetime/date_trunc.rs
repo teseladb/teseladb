@@ -1264,6 +1264,7 @@ fn general_date_trunc(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::rc::Rc;
 

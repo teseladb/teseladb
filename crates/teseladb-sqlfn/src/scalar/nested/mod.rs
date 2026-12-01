@@ -229,6 +229,7 @@ pub fn register_all(registry: &mut dyn FunctionRegistry) -> Result<()> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::scalar::nested::{all_default_higher_order_functions, all_default_nested_functions};
     use teseladb_sqlplan::common::HashSet;

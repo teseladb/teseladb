@@ -46,6 +46,7 @@ pub mod spans;
 pub mod stats;
 /// What the tests of the plan share: batches as text and arrays from literals. Test code, kept under `tests/`.
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 #[path = "../../tests/support/test_util.rs"]
 pub mod test_util;
 pub mod tree_node;

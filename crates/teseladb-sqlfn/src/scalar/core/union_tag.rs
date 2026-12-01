@@ -130,6 +130,7 @@ impl ScalarUDFImpl for UnionTagFunc {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::UnionTagFunc;
     use std::rc::Rc;

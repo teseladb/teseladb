@@ -66,6 +66,7 @@ pub mod statistics {
 /// What the unit tests of the plan share: stubs of aggregate functions. Test code, kept under `tests/`, where the
 /// integration tests take it too.
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 #[path = "../../tests/support/function_stub.rs"]
 #[expect(missing_docs, reason = "test stubs, compiled only into the unit tests")]
 pub mod function_stub;
@@ -123,11 +124,6 @@ pub use udaf::{
     StatisticsArgs, UdafDisplayNameBuilder, UdafHumanDisplayBuilder, UdafSchemaNameBuilder,
     UdafWindowFunctionDisplayNameBuilder, UdafWindowFunctionSchemaNameBuilder,
     udaf_default_return_field,
-};
-#[expect(deprecated)]
-pub use udaf::{
-    udaf_default_display_name, udaf_default_human_display, udaf_default_schema_name,
-    udaf_default_window_function_display_name, udaf_default_window_function_schema_name,
 };
 pub use udf::{ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, StructFieldMapping};
 pub use udwf::{LimitEffect, ReversedUDWF, WindowUDF, WindowUDFImpl};

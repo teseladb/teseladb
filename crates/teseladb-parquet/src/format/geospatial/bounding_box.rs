@@ -90,18 +90,6 @@ impl BoundingBox {
         Self { x_range: (xmin, xmax), y_range: (ymin, ymax), z_range: None, m_range: None }
     }
 
-    /// Updates the bounding box with specified X-coordinate range.
-    pub fn with_xrange(mut self, xmin: f64, xmax: f64) -> Self {
-        self.x_range = (xmin, xmax);
-        self
-    }
-
-    /// Updates the bounding box with specified Y-coordinate range.
-    pub fn with_yrange(mut self, ymin: f64, ymax: f64) -> Self {
-        self.y_range = (ymin, ymax);
-        self
-    }
-
     /// Creates a new bounding box with the specified Z-coordinate range.
     pub fn with_zrange(mut self, zmin: f64, zmax: f64) -> Self {
         self.z_range = Some((zmin, zmax));

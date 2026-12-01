@@ -274,41 +274,37 @@ impl Connection {
         max_rows: i32,
         engine: &mut dyn Engine,
     ) -> Result<Option<Paused>, SqlError> {
-        if matches!(portal.state, PortalState::Bound(_)) {
-            let PortalState::Bound(values) =
-                std::mem::replace(&mut portal.state, PortalState::Done)
-            else {
-                unreachable!("the state was just matched as bound");
-            };
-            let kind = classify(&portal.sql);
-            if kind == Kind::Empty {
-                self.send(&Backend::EmptyQueryResponse);
-                return Ok(None);
-            }
-            if let Some(tag) = answer_itself(self, &kind, engine)? {
-                self.send(&Backend::CommandComplete(tag));
-                return Ok(None);
-            }
-            match self.run(&portal.sql, &values, engine)? {
-                Outcome::Command(tag) => {
+        let (mut rows, mut sent) = match std::mem::replace(&mut portal.state, PortalState::Done) {
+            PortalState::Bound(values) => {
+                let kind = classify(&portal.sql);
+                if kind == Kind::Empty {
+                    self.send(&Backend::EmptyQueryResponse);
+                    return Ok(None);
+                }
+                if let Some(tag) = answer_itself(self, &kind, engine)? {
                     self.send(&Backend::CommandComplete(tag));
                     return Ok(None);
                 }
-                Outcome::Rows { columns, rows } => {
-                    check_columns(&columns)?;
-                    // A statement whose columns were not known at Bind is checked once they are.
-                    check_result_formats(&portal.formats, columns.len())?;
-                    portal.columns = Some(columns);
-                    portal.state = PortalState::Running(rows, 0);
+                match self.run(&portal.sql, &values, engine)? {
+                    Outcome::Command(tag) => {
+                        self.send(&Backend::CommandComplete(tag));
+                        return Ok(None);
+                    }
+                    Outcome::Rows { columns, rows } => {
+                        check_columns(&columns)?;
+                        // A statement whose columns were not known at Bind is checked once they are.
+                        check_result_formats(&portal.formats, columns.len())?;
+                        portal.columns = Some(columns);
+                        (rows, 0)
+                    }
                 }
             }
-        }
-        let PortalState::Running(mut rows, mut sent) =
-            std::mem::replace(&mut portal.state, PortalState::Done)
-        else {
-            // A portal that already ended completes again with no rows.
-            self.send(&Backend::CommandComplete("SELECT 0".to_owned()));
-            return Ok(None);
+            PortalState::Running(rows, sent) => (rows, sent),
+            PortalState::Done => {
+                // A portal that already ended completes again with no rows.
+                self.send(&Backend::CommandComplete("SELECT 0".to_owned()));
+                return Ok(None);
+            }
         };
         let columns = portal.columns.clone().unwrap_or_default();
         let ctx = self.context(engine);

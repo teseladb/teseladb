@@ -804,28 +804,6 @@ where
     .expect("no way to return error during recursion");
 }
 
-/// Recursively inspect an [`Expr`] and all its children.
-pub fn inspect_expr_pre<F, E>(expr: &Expr, mut f: F) -> Result<(), E>
-where
-    F: FnMut(&Expr) -> Result<(), E>,
-{
-    let mut err = Ok(());
-    expr.apply(|expr| {
-        if let Err(e) = f(expr) {
-            // Save the error for later (it may not be a SqlError)
-            err = Err(e);
-            Ok(TreeNodeRecursion::Stop)
-        } else {
-            // keep going
-            Ok(TreeNodeRecursion::Continue)
-        }
-    })
-    // The closure always returns OK, so this will always too
-    .expect("no way to return error during recursion");
-
-    err
-}
-
 /// Returns the element field at the given list unnesting depth.
 pub(crate) fn get_unnested_list_field(data_type: &DataType, depth: usize) -> Result<&Field> {
     match data_type {
@@ -1277,13 +1255,6 @@ fn split_binary_owned_impl(expr: Expr, operator: Operator, mut exprs: Vec<Expr>)
     }
 }
 
-/// Splits an binary operator tree [`Expr`] such as `A <OP> B <OP> C` => `[A, B, C]`
-///
-/// See [`split_binary_owned`] for more details and an example.
-pub fn split_binary(expr: &Expr, op: Operator) -> Vec<&Expr> {
-    split_binary_impl(expr, op, vec![])
-}
-
 fn split_binary_impl<'a>(
     expr: &'a Expr,
     operator: Operator,
@@ -1348,30 +1319,6 @@ pub fn disjunction(filters: impl IntoIterator<Item = Expr>) -> Option<Expr> {
     filters.into_iter().reduce(Expr::or)
 }
 
-/// Returns a new [LogicalPlan] that filters the output of  `plan` with a
-/// [LogicalPlan::Filter] with all `predicates` ANDed.
-///
-/// # Example
-/// Before:
-/// ```text
-/// plan
-/// ```
-///
-/// After:
-/// ```text
-/// Filter(predicate)
-///   plan
-/// ```
-pub fn add_filter(plan: LogicalPlan, predicates: &[&Expr]) -> Result<LogicalPlan> {
-    // reduce filters to a single filter with an AND
-    let predicate = predicates
-        .iter()
-        .skip(1)
-        .fold(predicates[0].clone(), |acc, predicate| and(acc, (*predicate).to_owned()));
-
-    Ok(LogicalPlan::Filter(Filter::try_new(predicate, Rc::new(plan))?))
-}
-
 /// Looks for correlating expressions: for example, a binary expression with one field from the subquery, and
 /// one not in the subquery (closed upon from outer scope)
 ///
@@ -1402,23 +1349,6 @@ pub fn find_join_exprs(exprs: Vec<&Expr>) -> Result<(Vec<Expr>, Vec<Expr>)> {
     }
 
     Ok((joins, others))
-}
-
-/// Returns the first (and only) element in a slice, or an error
-///
-/// # Arguments
-///
-/// * `slice` - The slice to extract from
-///
-/// # Return value
-///
-/// The first element, or an error
-pub fn only_or_err<T>(slice: &[T]) -> Result<&T> {
-    match slice {
-        [it] => Ok(it),
-        [] => plan_err!("No items found!"),
-        _ => plan_err!("More than one item found!"),
-    }
 }
 
 /// merge inputs schema into a single schema.
@@ -1469,36 +1399,6 @@ pub fn collect_subquery_cols(
 
         Result::<_>::Ok(cols)
     })
-}
-
-/// Determine the subquery-side expressions a join filter compares,
-/// stopping at the first subquery-referencing sub-expression rather than
-/// descending to the bare columns inside of it.
-///
-/// `t1.a = t2.b` yields `t2.b`, matching [`collect_subquery_cols`]. But
-/// `t1.a = CAST(t2.b AS INT)` yields `CAST(t2.b AS INT)` whole, not `t2.b`.
-/// The two differ whenever the correlated predicate wraps the subquery's
-/// column in an expression, in which case we need to evaluate the full
-/// expression before grouping, so that two column values which compare
-/// equal after the wrapping expression end up in the same group.
-pub fn collect_subquery_join_exprs(
-    exprs: &[Expr],
-    subquery_schema: &DFSchema,
-) -> Result<Vec<Expr>> {
-    let mut result: Vec<Expr> = vec![];
-    for expr in exprs {
-        expr.apply(|e| {
-            if e.column_refs().into_iter().all(|col| subquery_schema.has_column(col))
-                && !e.column_refs().is_empty()
-                && !result.contains(e)
-            {
-                result.push(e.clone());
-                return Ok(TreeNodeRecursion::Jump);
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-    }
-    Ok(result)
 }
 
 #[cfg(test)]

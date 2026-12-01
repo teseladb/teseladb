@@ -1056,6 +1056,7 @@ pub fn has_one_of_more_common_fields(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::common::format::DEFAULT_CAST_OPTIONS;
@@ -3056,6 +3057,7 @@ pub fn adapt_batch_to_schema(batch: RecordBatch, target_schema: &SchemaRef) -> R
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod adapt_schema_tests {
     use super::*;
     use teseladb_columns::array::{Int32Array, StringArray};

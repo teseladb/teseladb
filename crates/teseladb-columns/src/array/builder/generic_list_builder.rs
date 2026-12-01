@@ -181,11 +181,6 @@ where
         &mut self.values_builder
     }
 
-    /// Returns the child array builder as an immutable reference
-    pub fn values_ref(&self) -> &T {
-        &self.values_builder
-    }
-
     /// Finish the current variable-length list array slot
     ///
     /// # Panics

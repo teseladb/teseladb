@@ -156,18 +156,6 @@ pub fn pretty_format_columns_with_options(
     create_column(col_name, results, options)
 }
 
-/// Prints a visual representation of record batches to stdout
-pub fn print_batches(results: &[RecordBatch]) -> Result<(), ArrowError> {
-    println!("{}", pretty_format_batches(results)?);
-    Ok(())
-}
-
-/// Prints a visual representation of a list of column to stdout
-pub fn print_columns(col_name: &str, results: &[ArrayRef]) -> Result<(), ArrowError> {
-    println!("{}", pretty_format_columns(col_name, results)?);
-    Ok(())
-}
-
 /// Convert a series of record batches into a table
 fn create_table(
     schema_opt: Option<SchemaRef>,

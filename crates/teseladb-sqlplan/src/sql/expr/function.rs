@@ -1015,29 +1015,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         Ok((exprs, names))
     }
 
-    #[expect(dead_code)]
-    fn extract_and_prepend_within_group_args(
-        &self,
-        within_group: Vec<OrderByExpr>,
-        mut args: Vec<Expr>,
-        mut arg_names: Vec<Option<ArgumentName>>,
-        schema: &DFSchema,
-        planner_context: &mut PlannerContext,
-    ) -> Result<WithinGroupExtraction> {
-        let within_group =
-            self.order_by_to_sort_expr(within_group, schema, planner_context, false, None)?;
-
-        if !within_group.is_empty() {
-            let within_group_count = within_group.len();
-            arg_names = std::iter::repeat_n(None, within_group_count).chain(arg_names).collect();
-
-            args =
-                within_group.iter().map(|sort| sort.expr.clone()).chain(args).collect::<Vec<_>>();
-        }
-
-        Ok((within_group, args, arg_names))
-    }
-
     pub(crate) fn check_unnest_arg(arg: &Expr, schema: &DFSchema) -> Result<()> {
         // Check argument type, array types are supported
         match arg.get_type(schema)? {

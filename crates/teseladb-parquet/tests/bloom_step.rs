@@ -137,6 +137,70 @@ fn a_damaged_filter_is_refused() {
     assert!(result.is_err());
 }
 
+/// A copy of `file` whose footer names `offset` and `length` as the Bloom filter of the first column of the first
+/// row group: the pages are the same bytes, the footer is written again after them.
+fn with_filter_at(file: &Bytes, offset: Option<i64>, length: Option<i32>) -> Bytes {
+    use std::io::Write;
+    use teseladb_parquet::format::file::metadata::ParquetMetaDataWriter;
+    use teseladb_parquet::format::file::writer::TrackedWrite;
+    let mut reader = opened(file);
+    let metadata = serve(&mut reader, file, &mut Vec::new(), |r| r.metadata()).unwrap();
+    let mut builder = (*metadata).clone().into_builder();
+    let mut groups = builder.take_row_groups();
+    let mut group = groups[0].clone().into_builder();
+    let mut columns = group.take_columns();
+    columns[0] = columns[0]
+        .clone()
+        .into_builder()
+        .set_bloom_filter_offset(offset)
+        .set_bloom_filter_length(length)
+        .build()
+        .unwrap();
+    groups[0] = group.set_column_metadata(columns).build().unwrap();
+    let damaged = builder.set_row_groups(groups).set_page_index(None).build();
+
+    let len = file.len();
+    let footer = u32::from_le_bytes(file[len - 8..len - 4].try_into().unwrap()) as usize;
+    let mut out = Vec::new();
+    {
+        let mut sink = TrackedWrite::new(&mut out);
+        sink.write_all(&file[..len - 8 - footer]).unwrap();
+        ParquetMetaDataWriter::new_with_tracked(sink, &damaged).finish().unwrap();
+    }
+    Bytes::from(out)
+}
+
+/// The footer carries no checksum: a filter it names at a negative offset or length, larger than the format's
+/// largest filter, or past the file's end is an error of the file, never a read outside it.
+#[test]
+fn a_footer_that_names_a_filter_outside_the_file_is_refused() {
+    let file = test_file();
+    let cases = [
+        (Some(-1), Some(32), "offset"),
+        (Some(4), Some(-1), "length"),
+        (Some(4), Some(i32::MAX), "over the format's"),
+        (Some(file.len() as i64 - 4), Some(64), "past the end"),
+    ];
+    for (offset, length, expected) in cases {
+        let damaged = with_filter_at(&file, offset, length);
+        let mut reader = opened(&damaged);
+        let mut asked = Vec::new();
+        let err = serve(&mut reader, &damaged, &mut asked, |r| r.may_contain(0, 0, &1i64))
+            .expect_err(expected);
+        assert!(err.to_string().contains(expected), "{expected}: {err}");
+        assert!(asked.is_empty(), "nothing is read for a filter outside the file");
+    }
+    // The same footer written again with the filter where it was reads as the original.
+    let chunk = {
+        let mut reader = opened(&file);
+        let metadata = serve(&mut reader, &file, &mut Vec::new(), |r| r.metadata()).unwrap();
+        metadata.row_group(0).column(0).clone()
+    };
+    let same = with_filter_at(&file, chunk.bloom_filter_offset(), chunk.bloom_filter_length());
+    let mut reader = opened(&same);
+    assert!(serve(&mut reader, &same, &mut Vec::new(), |r| r.may_contain(0, 0, &1i64)).unwrap());
+}
+
 #[test]
 fn the_filter_step_needs_the_metadata_and_a_column_of_the_file() {
     let file = test_file();

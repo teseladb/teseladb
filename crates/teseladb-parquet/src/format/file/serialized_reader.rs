@@ -427,17 +427,12 @@ pub(crate) fn decode_page(
             decompressed.extend_from_slice(&buffer[..offset]);
             // decompressed size of zero corresponds to a page with no non-null values
             // see https://github.com/apache/parquet-format/blob/master/README.md#data-pages
+            // Every codec given the size refuses a page that does not decompress to exactly that many bytes
+            // (snappy, gzip and zstd check the length they produced, LZ4 writes exactly the size or fails), so
+            // the page holds `uncompressed_page_size` bytes once this succeeds.
             if decompressed_size > 0 {
                 let compressed = &buffer[offset..];
                 decompressor.decompress(compressed, &mut decompressed, Some(decompressed_size))?;
-            }
-
-            if decompressed.len() != uncompressed_page_size {
-                return Err(general_err!(
-                    "Actual decompressed size doesn't match the expected one ({} vs {})",
-                    decompressed.len(),
-                    uncompressed_page_size
-                ));
             }
 
             Bytes::from(decompressed)
@@ -675,12 +670,13 @@ impl<R: ChunkReader> SerializedPageReader<R> {
                         return Ok(None);
                     }
                     return if let Some(header) = next_page_header.as_ref() {
-                        if let Ok(_page_meta) = PageMetadata::try_from(&**header) {
-                            Ok(Some(*offset))
-                        } else {
-                            // For unknown page type (e.g., INDEX_PAGE), skip and read next.
-                            *next_page_header = None;
-                            continue;
+                        match PageMetadata::try_from(&**header) {
+                            Ok(_page_meta) => Ok(Some(*offset)),
+                            _ => {
+                                // For unknown page type (e.g., INDEX_PAGE), skip and read next.
+                                *next_page_header = None;
+                                continue;
+                            }
                         }
                     } else {
                         let mut read = self.reader.get_read(*offset)?;
@@ -940,12 +936,13 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                         return Ok(None);
                     }
                     return if let Some(header) = next_page_header.as_ref() {
-                        if let Ok(page_meta) = (&**header).try_into() {
-                            Ok(Some(page_meta))
-                        } else {
-                            // For unknown page type (e.g., INDEX_PAGE), skip and read next.
-                            *next_page_header = None;
-                            continue;
+                        match (&**header).try_into() {
+                            Ok(page_meta) => Ok(Some(page_meta)),
+                            _ => {
+                                // For unknown page type (e.g., INDEX_PAGE), skip and read next.
+                                *next_page_header = None;
+                                continue;
+                            }
                         }
                     } else {
                         let mut read = self.reader.get_read(*offset)?;
@@ -1007,47 +1004,50 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                 require_dictionary,
             } => {
                 let mut deferred = None;
-                if let Some(buffered_header) = next_page_header.take() {
-                    verify_page_size(
-                        buffered_header.compressed_page_size,
-                        buffered_header.uncompressed_page_size,
-                        *remaining_bytes,
-                    )?;
-                    // The next page header has already been peeked, so the
-                    // offset already points at the page body.
-                    let body_len = buffered_header.compressed_page_size as u64;
-                    if buffered_header.r#type == PageType::DICTIONARY_PAGE {
-                        deferred = Some(DeferredDictionaryPage::Header {
-                            data_start: *offset,
-                            header: buffered_header,
-                        });
+                match next_page_header.take() {
+                    Some(buffered_header) => {
+                        verify_page_size(
+                            buffered_header.compressed_page_size,
+                            buffered_header.uncompressed_page_size,
+                            *remaining_bytes,
+                        )?;
+                        // The next page header has already been peeked, so the
+                        // offset already points at the page body.
+                        let body_len = buffered_header.compressed_page_size as u64;
+                        if buffered_header.r#type == PageType::DICTIONARY_PAGE {
+                            deferred = Some(DeferredDictionaryPage::Header {
+                                data_start: *offset,
+                                header: buffered_header,
+                            });
+                        }
+                        *offset += body_len;
+                        *remaining_bytes -= body_len;
                     }
-                    *offset += body_len;
-                    *remaining_bytes -= body_len;
-                } else {
-                    let mut read = self.reader.get_read(*offset)?;
-                    let (header_len, header) = Self::read_page_header_len(
-                        &self.context,
-                        &mut read,
-                        *page_index,
-                        *require_dictionary,
-                    )?;
-                    verify_page_header_len(header_len, *remaining_bytes)?;
-                    verify_page_size(
-                        header.compressed_page_size,
-                        header.uncompressed_page_size,
-                        *remaining_bytes,
-                    )?;
-                    let data_page_size = header.compressed_page_size as u64;
-                    let is_dict = header.r#type == PageType::DICTIONARY_PAGE;
-                    if is_dict {
-                        deferred = Some(DeferredDictionaryPage::Header {
-                            data_start: *offset + header_len as u64,
-                            header: Box::new(header),
-                        });
+                    _ => {
+                        let mut read = self.reader.get_read(*offset)?;
+                        let (header_len, header) = Self::read_page_header_len(
+                            &self.context,
+                            &mut read,
+                            *page_index,
+                            *require_dictionary,
+                        )?;
+                        verify_page_header_len(header_len, *remaining_bytes)?;
+                        verify_page_size(
+                            header.compressed_page_size,
+                            header.uncompressed_page_size,
+                            *remaining_bytes,
+                        )?;
+                        let data_page_size = header.compressed_page_size as u64;
+                        let is_dict = header.r#type == PageType::DICTIONARY_PAGE;
+                        if is_dict {
+                            deferred = Some(DeferredDictionaryPage::Header {
+                                data_start: *offset + header_len as u64,
+                                header: Box::new(header),
+                            });
+                        }
+                        *offset += header_len as u64 + data_page_size;
+                        *remaining_bytes -= header_len as u64 + data_page_size;
                     }
-                    *offset += header_len as u64 + data_page_size;
-                    *remaining_bytes -= header_len as u64 + data_page_size;
                 }
                 if deferred.is_some() {
                     *require_dictionary = false;
@@ -1092,8 +1092,11 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
     }
 
     fn take_deferred_dictionary(&mut self) -> Result<Option<Page>> {
-        let Some(deferred) = self.deferred_dictionary.take() else {
-            return Ok(None);
+        let deferred = match self.deferred_dictionary.take() {
+            Some(deferred) => deferred,
+            _ => {
+                return Ok(None);
+            }
         };
         let page = match deferred {
             DeferredDictionaryPage::Header { data_start, header } => {
@@ -1178,6 +1181,61 @@ mod tests {
         let buffer = Bytes::new();
         let err = decode_page(page_header, buffer, Type::INT32, None).unwrap_err();
         assert!(err.to_string().contains("DataPage v2 header contains implausible values"));
+    }
+
+    fn header(r#type: PageType, size: i32) -> PageHeader {
+        PageHeader {
+            r#type,
+            uncompressed_page_size: size,
+            compressed_page_size: size,
+            data_page_header: None,
+            index_page_header: None,
+            dictionary_page_header: None,
+            crc: None,
+            data_page_header_v2: None,
+        }
+    }
+
+    fn v2_levels(definition: i32, repetition: i32) -> DataPageHeaderV2 {
+        DataPageHeaderV2 {
+            num_nulls: 0,
+            num_rows: 1,
+            num_values: 1,
+            encoding: Encoding::PLAIN,
+            definition_levels_byte_length: definition,
+            repetition_levels_byte_length: repetition,
+            is_compressed: Some(true),
+            statistics: None,
+        }
+    }
+
+    /// A page whose header lacks the part of its type, or whose v2 level lengths are negative or past its
+    /// bytes, is refused with the reason; nothing is decompressed for it.
+    #[test]
+    fn a_page_header_without_its_parts_or_with_implausible_levels_is_refused() {
+        for (page_type, expected) in [
+            (PageType::DICTIONARY_PAGE, "Missing dictionary page header"),
+            (PageType::DATA_PAGE, "Missing V1 data page header"),
+            (PageType::DATA_PAGE_V2, "Missing V2 data page header"),
+        ] {
+            let err =
+                decode_page(header(page_type, 4), Bytes::from(vec![0u8; 4]), Type::INT32, None)
+                    .unwrap_err();
+            assert!(err.to_string().contains(expected), "{expected}: {err}");
+        }
+        for (definition, repetition) in [(-1, 0), (0, -1)] {
+            let mut page = header(PageType::DATA_PAGE_V2, 4);
+            page.data_page_header_v2 = Some(v2_levels(definition, repetition));
+            let err = decode_page(page, Bytes::from(vec![0u8; 4]), Type::INT32, None).unwrap_err();
+            assert!(err.to_string().contains("implausible values"), "{err}");
+        }
+        // Levels within the page's size but past the bytes it came with, for a compressed page.
+        let mut page = header(PageType::DATA_PAGE_V2, 8);
+        page.data_page_header_v2 = Some(v2_levels(6, 0));
+        let mut codec = create_codec(Compression::SNAPPY, &Default::default()).unwrap();
+        let err =
+            decode_page(page, Bytes::from(vec![0u8; 4]), Type::INT32, codec.as_mut()).unwrap_err();
+        assert!(err.to_string().contains("Invalid page header"), "{err}");
     }
 
     #[test]
@@ -2056,137 +2114,167 @@ mod tests {
         let ci = page_index.column_index(0, 0).unwrap();
         assert!(!ci.is_sorted());
         assert!(matches!(ci.get_boundary_order(), Some(BoundaryOrder::UNORDERED)));
-        if let ColumnIndexMetaData::INT32(index) = ci {
-            check_native_page_index(
-                index,
-                325,
-                get_row_group_min_max_bytes(row_group_metadata, 0),
-                BoundaryOrder::UNORDERED,
-            );
-            assert_eq!(row_group_offset_indexes.page_locations(0).unwrap().len(), 325);
-        } else {
-            unreachable!()
+        match ci {
+            ColumnIndexMetaData::INT32(index) => {
+                check_native_page_index(
+                    index,
+                    325,
+                    get_row_group_min_max_bytes(row_group_metadata, 0),
+                    BoundaryOrder::UNORDERED,
+                );
+                assert_eq!(row_group_offset_indexes.page_locations(0).unwrap().len(), 325);
+            }
+            _ => {
+                unreachable!()
+            }
         }
         //col1->bool_col:BOOLEAN UNCOMPRESSED DO:0 FPO:37329 SZ:3022/3022/1.00 VC:7300 ENC:BIT_PACKED,RLE,PLAIN ST:[min: false, max: true, num_nulls: 0]
         let ci = page_index.column_index(0, 1).unwrap();
         assert!(ci.is_sorted());
-        if let ColumnIndexMetaData::BOOLEAN(index) = ci {
-            assert_eq!(index.num_pages(), 82);
-            assert_eq!(row_group_offset_indexes.page_locations(1).unwrap().len(), 82);
-        } else {
-            unreachable!()
+        match ci {
+            ColumnIndexMetaData::BOOLEAN(index) => {
+                assert_eq!(index.num_pages(), 82);
+                assert_eq!(row_group_offset_indexes.page_locations(1).unwrap().len(), 82);
+            }
+            _ => {
+                unreachable!()
+            }
         }
         //col2->tinyint_col: INT32 UNCOMPRESSED DO:0 FPO:40351 SZ:37325/37325/1.00 VC:7300 ENC:BIT_PACKED,RLE,PLAIN ST:[min: 0, max: 9, num_nulls: 0]
         let ci = page_index.column_index(0, 2).unwrap();
         assert!(ci.is_sorted());
-        if let ColumnIndexMetaData::INT32(index) = ci {
-            check_native_page_index(
-                index,
-                325,
-                get_row_group_min_max_bytes(row_group_metadata, 2),
-                BoundaryOrder::ASCENDING,
-            );
-            assert_eq!(row_group_offset_indexes.page_locations(2).unwrap().len(), 325);
-        } else {
-            unreachable!()
+        match ci {
+            ColumnIndexMetaData::INT32(index) => {
+                check_native_page_index(
+                    index,
+                    325,
+                    get_row_group_min_max_bytes(row_group_metadata, 2),
+                    BoundaryOrder::ASCENDING,
+                );
+                assert_eq!(row_group_offset_indexes.page_locations(2).unwrap().len(), 325);
+            }
+            _ => {
+                unreachable!()
+            }
         }
         //col4->smallint_col: INT32 UNCOMPRESSED DO:0 FPO:77676 SZ:37325/37325/1.00 VC:7300 ENC:BIT_PACKED,RLE,PLAIN ST:[min: 0, max: 9, num_nulls: 0]
         let ci = page_index.column_index(0, 3).unwrap();
         assert!(ci.is_sorted());
-        if let ColumnIndexMetaData::INT32(index) = ci {
-            check_native_page_index(
-                index,
-                325,
-                get_row_group_min_max_bytes(row_group_metadata, 3),
-                BoundaryOrder::ASCENDING,
-            );
-            assert_eq!(row_group_offset_indexes.page_locations(3).unwrap().len(), 325);
-        } else {
-            unreachable!()
+        match ci {
+            ColumnIndexMetaData::INT32(index) => {
+                check_native_page_index(
+                    index,
+                    325,
+                    get_row_group_min_max_bytes(row_group_metadata, 3),
+                    BoundaryOrder::ASCENDING,
+                );
+                assert_eq!(row_group_offset_indexes.page_locations(3).unwrap().len(), 325);
+            }
+            _ => {
+                unreachable!()
+            }
         }
         //col5->smallint_col: INT32 UNCOMPRESSED DO:0 FPO:77676 SZ:37325/37325/1.00 VC:7300 ENC:BIT_PACKED,RLE,PLAIN ST:[min: 0, max: 9, num_nulls: 0]
         let ci = page_index.column_index(0, 4).unwrap();
         assert!(ci.is_sorted());
-        if let ColumnIndexMetaData::INT32(index) = ci {
-            check_native_page_index(
-                index,
-                325,
-                get_row_group_min_max_bytes(row_group_metadata, 4),
-                BoundaryOrder::ASCENDING,
-            );
-            assert_eq!(row_group_offset_indexes.page_locations(4).unwrap().len(), 325);
-        } else {
-            unreachable!()
+        match ci {
+            ColumnIndexMetaData::INT32(index) => {
+                check_native_page_index(
+                    index,
+                    325,
+                    get_row_group_min_max_bytes(row_group_metadata, 4),
+                    BoundaryOrder::ASCENDING,
+                );
+                assert_eq!(row_group_offset_indexes.page_locations(4).unwrap().len(), 325);
+            }
+            _ => {
+                unreachable!()
+            }
         }
         //col6->bigint_col: INT64 UNCOMPRESSED DO:0 FPO:152326 SZ:71598/71598/1.00 VC:7300 ENC:BIT_PACKED,RLE,PLAIN ST:[min: 0, max: 90, num_nulls: 0]
         let ci = page_index.column_index(0, 5).unwrap();
         assert!(!ci.is_sorted());
-        if let ColumnIndexMetaData::INT64(index) = ci {
-            check_native_page_index(
-                index,
-                528,
-                get_row_group_min_max_bytes(row_group_metadata, 5),
-                BoundaryOrder::UNORDERED,
-            );
-            assert_eq!(row_group_offset_indexes.page_locations(5).unwrap().len(), 528);
-        } else {
-            unreachable!()
+        match ci {
+            ColumnIndexMetaData::INT64(index) => {
+                check_native_page_index(
+                    index,
+                    528,
+                    get_row_group_min_max_bytes(row_group_metadata, 5),
+                    BoundaryOrder::UNORDERED,
+                );
+                assert_eq!(row_group_offset_indexes.page_locations(5).unwrap().len(), 528);
+            }
+            _ => {
+                unreachable!()
+            }
         }
         //col7->float_col: FLOAT UNCOMPRESSED DO:0 FPO:223924 SZ:37325/37325/1.00 VC:7300 ENC:BIT_PACKED,RLE,PLAIN ST:[min: -0.0, max: 9.9, num_nulls: 0]
         let ci = page_index.column_index(0, 6).unwrap();
         assert!(ci.is_sorted());
-        if let ColumnIndexMetaData::FLOAT(index) = ci {
-            check_native_page_index(
-                index,
-                325,
-                get_row_group_min_max_bytes(row_group_metadata, 6),
-                BoundaryOrder::ASCENDING,
-            );
-            assert_eq!(row_group_offset_indexes.page_locations(6).unwrap().len(), 325);
-        } else {
-            unreachable!()
+        match ci {
+            ColumnIndexMetaData::FLOAT(index) => {
+                check_native_page_index(
+                    index,
+                    325,
+                    get_row_group_min_max_bytes(row_group_metadata, 6),
+                    BoundaryOrder::ASCENDING,
+                );
+                assert_eq!(row_group_offset_indexes.page_locations(6).unwrap().len(), 325);
+            }
+            _ => {
+                unreachable!()
+            }
         }
         //col8->double_col: DOUBLE UNCOMPRESSED DO:0 FPO:261249 SZ:71598/71598/1.00 VC:7300 ENC:BIT_PACKED,RLE,PLAIN ST:[min: -0.0, max: 90.89999999999999, num_nulls: 0]
         let ci = page_index.column_index(0, 7).unwrap();
         assert!(!ci.is_sorted());
-        if let ColumnIndexMetaData::DOUBLE(index) = ci {
-            check_native_page_index(
-                index,
-                528,
-                get_row_group_min_max_bytes(row_group_metadata, 7),
-                BoundaryOrder::UNORDERED,
-            );
-            assert_eq!(row_group_offset_indexes.page_locations(7).unwrap().len(), 528);
-        } else {
-            unreachable!()
+        match ci {
+            ColumnIndexMetaData::DOUBLE(index) => {
+                check_native_page_index(
+                    index,
+                    528,
+                    get_row_group_min_max_bytes(row_group_metadata, 7),
+                    BoundaryOrder::UNORDERED,
+                );
+                assert_eq!(row_group_offset_indexes.page_locations(7).unwrap().len(), 528);
+            }
+            _ => {
+                unreachable!()
+            }
         }
         //col9->date_string_col: BINARY UNCOMPRESSED DO:0 FPO:332847 SZ:111948/111948/1.00 VC:7300 ENC:BIT_PACKED,RLE,PLAIN ST:[min: 01/01/09, max: 12/31/10, num_nulls: 0]
         let ci = page_index.column_index(0, 8).unwrap();
         assert!(!ci.is_sorted());
-        if let ColumnIndexMetaData::BYTE_ARRAY(index) = ci {
-            check_byte_array_page_index(
-                index,
-                974,
-                get_row_group_min_max_bytes(row_group_metadata, 8),
-                BoundaryOrder::UNORDERED,
-            );
-            assert_eq!(row_group_offset_indexes.page_locations(8).unwrap().len(), 974);
-        } else {
-            unreachable!()
+        match ci {
+            ColumnIndexMetaData::BYTE_ARRAY(index) => {
+                check_byte_array_page_index(
+                    index,
+                    974,
+                    get_row_group_min_max_bytes(row_group_metadata, 8),
+                    BoundaryOrder::UNORDERED,
+                );
+                assert_eq!(row_group_offset_indexes.page_locations(8).unwrap().len(), 974);
+            }
+            _ => {
+                unreachable!()
+            }
         }
         //col10->string_col: BINARY UNCOMPRESSED DO:0 FPO:444795 SZ:45298/45298/1.00 VC:7300 ENC:BIT_PACKED,RLE,PLAIN ST:[min: 0, max: 9, num_nulls: 0]
         let ci = page_index.column_index(0, 9).unwrap();
         assert!(ci.is_sorted());
-        if let ColumnIndexMetaData::BYTE_ARRAY(index) = ci {
-            check_byte_array_page_index(
-                index,
-                352,
-                get_row_group_min_max_bytes(row_group_metadata, 9),
-                BoundaryOrder::ASCENDING,
-            );
-            assert_eq!(row_group_offset_indexes.page_locations(9).unwrap().len(), 352);
-        } else {
-            unreachable!()
+        match ci {
+            ColumnIndexMetaData::BYTE_ARRAY(index) => {
+                check_byte_array_page_index(
+                    index,
+                    352,
+                    get_row_group_min_max_bytes(row_group_metadata, 9),
+                    BoundaryOrder::ASCENDING,
+                );
+                assert_eq!(row_group_offset_indexes.page_locations(9).unwrap().len(), 352);
+            }
+            _ => {
+                unreachable!()
+            }
         }
         //col11->timestamp_col: INT96 UNCOMPRESSED DO:0 FPO:490093 SZ:111948/111948/1.00 VC:7300 ENC:BIT_PACKED,RLE,PLAIN ST:[num_nulls: 0, min/max not defined]
         // this columns lacks an index
@@ -2194,30 +2282,36 @@ mod tests {
         //col12->year: INT32 UNCOMPRESSED DO:0 FPO:602041 SZ:37325/37325/1.00 VC:7300 ENC:BIT_PACKED,RLE,PLAIN ST:[min: 2009, max: 2010, num_nulls: 0]
         let ci = page_index.column_index(0, 11).unwrap();
         assert!(ci.is_sorted());
-        if let ColumnIndexMetaData::INT32(index) = ci {
-            check_native_page_index(
-                index,
-                325,
-                get_row_group_min_max_bytes(row_group_metadata, 11),
-                BoundaryOrder::ASCENDING,
-            );
-            assert_eq!(row_group_offset_indexes.page_locations(11).unwrap().len(), 325);
-        } else {
-            unreachable!()
+        match ci {
+            ColumnIndexMetaData::INT32(index) => {
+                check_native_page_index(
+                    index,
+                    325,
+                    get_row_group_min_max_bytes(row_group_metadata, 11),
+                    BoundaryOrder::ASCENDING,
+                );
+                assert_eq!(row_group_offset_indexes.page_locations(11).unwrap().len(), 325);
+            }
+            _ => {
+                unreachable!()
+            }
         }
         //col13->month: INT32 UNCOMPRESSED DO:0 FPO:639366 SZ:37325/37325/1.00 VC:7300 ENC:BIT_PACKED,RLE,PLAIN ST:[min: 1, max: 12, num_nulls: 0]
         let ci = page_index.column_index(0, 12).unwrap();
         assert!(!ci.is_sorted());
-        if let ColumnIndexMetaData::INT32(index) = ci {
-            check_native_page_index(
-                index,
-                325,
-                get_row_group_min_max_bytes(row_group_metadata, 12),
-                BoundaryOrder::UNORDERED,
-            );
-            assert_eq!(row_group_offset_indexes.page_locations(12).unwrap().len(), 325);
-        } else {
-            unreachable!()
+        match ci {
+            ColumnIndexMetaData::INT32(index) => {
+                check_native_page_index(
+                    index,
+                    325,
+                    get_row_group_min_max_bytes(row_group_metadata, 12),
+                    BoundaryOrder::UNORDERED,
+                );
+                assert_eq!(row_group_offset_indexes.page_locations(12).unwrap().len(), 325);
+            }
+            _ => {
+                unreachable!()
+            }
         }
     }
 

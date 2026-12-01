@@ -180,6 +180,7 @@ fn make_date_inner<F: FnMut(i32)>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use teseladb_columns::array::Int32Array;

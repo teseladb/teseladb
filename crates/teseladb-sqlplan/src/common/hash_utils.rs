@@ -1318,6 +1318,7 @@ where
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::hash::{BuildHasherDefault, Hasher};
     use std::rc::Rc;

@@ -286,6 +286,7 @@ fn push_down_join(mut join: Join, limit: usize) -> Transformed<Join> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use std::cmp::Ordering;
     use std::fmt::{Debug, Formatter};

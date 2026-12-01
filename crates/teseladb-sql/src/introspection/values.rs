@@ -11,11 +11,10 @@
 use std::fmt::Write as _;
 use std::rc::Rc;
 
-use teseladb_columns::array::{
-    Array, ArrayRef, BooleanArray, FixedSizeListArray, Int64Array, LargeListArray, ListArray,
-    MapArray, StringArray, StructArray,
-};
-use teseladb_columns::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+use teseladb_columns::array::cast::AsArray;
+use teseladb_columns::array::types::Int64Type;
+use teseladb_columns::array::{Array, ArrayRef, Int64Array, ListArray, StringArray, StructArray};
+use teseladb_columns::buffer::{NullBuffer, OffsetBuffer};
 use teseladb_columns::compute::cast::cast;
 use teseladb_columns::datatypes::{DataType, Field, Fields};
 use teseladb_columns::util::display::{ArrayFormatter, FormatOptions};
@@ -162,12 +161,10 @@ fn write_json(out: &mut String, array: &dyn Array, row: usize) {
         out.push_str("null");
         return;
     }
+    // The type of an array names the array it is, so each downcast below holds.
     match array.data_type() {
         DataType::Struct(_) => {
-            let Some(fields) = array.as_any().downcast_ref::<StructArray>() else {
-                out.push_str("null");
-                return;
-            };
+            let fields = array.as_struct();
             out.push('{');
             for (at, (field, column)) in fields.fields().iter().zip(fields.columns()).enumerate() {
                 if at > 0 {
@@ -179,33 +176,14 @@ fn write_json(out: &mut String, array: &dyn Array, row: usize) {
             }
             out.push('}');
         }
-        DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _) => {
-            let values = if let Some(lists) = array.as_any().downcast_ref::<ListArray>() {
-                lists.value(row)
-            } else if let Some(lists) = array.as_any().downcast_ref::<LargeListArray>() {
-                lists.value(row)
-            } else if let Some(lists) = array.as_any().downcast_ref::<FixedSizeListArray>() {
-                lists.value(row)
-            } else {
-                out.push_str("null");
-                return;
-            };
-            out.push('[');
-            for at in 0..values.len() {
-                if at > 0 {
-                    out.push_str(", ");
-                }
-                write_json(out, values.as_ref(), at);
-            }
-            out.push(']');
+        DataType::List(_) => write_elements(out, array.as_list::<i32>().value(row).as_ref()),
+        DataType::LargeList(_) => write_elements(out, array.as_list::<i64>().value(row).as_ref()),
+        DataType::FixedSizeList(_, _) => {
+            write_elements(out, array.as_fixed_size_list().value(row).as_ref());
         }
         // A map is an object whose names are its keys as text.
         DataType::Map(_, _) => {
-            let Some(maps) = array.as_any().downcast_ref::<MapArray>() else {
-                out.push_str("null");
-                return;
-            };
-            let entries = maps.value(row);
+            let entries = array.as_map().value(row);
             let (keys, values) = (entries.column(0), entries.column(1));
             out.push('{');
             for at in 0..entries.len() {
@@ -219,12 +197,23 @@ fn write_json(out: &mut String, array: &dyn Array, row: usize) {
             out.push('}');
         }
         DataType::Boolean => {
-            let value = array.as_any().downcast_ref::<BooleanArray>().is_some_and(|b| b.value(row));
-            out.push_str(if value { "true" } else { "false" });
+            out.push_str(if array.as_boolean().value(row) { "true" } else { "false" });
         }
         data_type if data_type.is_numeric() => out.push_str(&formatted(array, row)),
         _ => write_string(out, &text_at(array, row).unwrap_or_default()),
     }
+}
+
+/// The elements of one list written as a JSON array into `out`.
+fn write_elements(out: &mut String, values: &dyn Array) {
+    out.push('[');
+    for at in 0..values.len() {
+        if at > 0 {
+            out.push_str(", ");
+        }
+        write_json(out, values, at);
+    }
+    out.push(']');
 }
 
 /// The text of a value that is not a document: the text itself, or what the cast to text writes.
@@ -410,28 +399,28 @@ impl ScalarUDFImpl for PgExpandArray {
             return Err(SqlError::Plan("pg_expandarray takes one list".into()));
         };
         let lists = input.as_any().downcast_ref::<ListArray>();
-        let (mut xs, mut ns, mut offsets) = (Vec::new(), Vec::new(), vec![0_i32]);
+        let (mut xs, mut ns, mut lengths) = (Vec::new(), Vec::new(), Vec::new());
         let mut valid = Vec::with_capacity(input.len());
         for row in 0..input.len() {
             let values = match lists {
                 Some(lists) if !lists.is_null(row) => Some(lists.value(row)),
                 _ => None,
             };
+            let mut length = 0;
             if let Some(values) = &values {
+                // A cast to Int64 gives an Int64 array.
                 let elements = cast(values.as_ref(), &DataType::Int64)?;
-                let elements = elements.as_any().downcast_ref::<Int64Array>().ok_or_else(|| {
-                    SqlError::Plan("pg_expandarray takes a list of numbers".into())
-                })?;
-                for (at, element) in elements.iter().enumerate() {
+                for (at, element) in elements.as_primitive::<Int64Type>().iter().enumerate() {
                     xs.push(element);
                     ns.push(i64::try_from(at + 1).unwrap_or(i64::MAX));
                 }
+                length = elements.len();
             }
             valid.push(values.is_some());
-            let end = i32::try_from(xs.len())
-                .map_err(|_| SqlError::Plan("pg_expandarray: a list too long".into()))?;
-            offsets.push(end);
+            lengths.push(length);
         }
+        // The elements come from the input's own list, whose offsets are `i32`: their count fits.
+        let offsets = OffsetBuffer::<i32>::from_lengths(lengths);
         let elements = StructArray::try_new(
             Self::element_fields(),
             vec![
@@ -442,7 +431,7 @@ impl ScalarUDFImpl for PgExpandArray {
         )?;
         let out = ListArray::try_new(
             Self::element_field(),
-            OffsetBuffer::new(ScalarBuffer::from(offsets)),
+            offsets,
             Rc::new(elements),
             Some(NullBuffer::from(valid)),
         )?;
@@ -451,8 +440,207 @@ impl ScalarUDFImpl for PgExpandArray {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
+    use teseladb_columns::array::{BooleanArray, FixedSizeListArray, LargeListArray, MapArray};
+    use teseladb_columns::datatypes::Schema;
+    use teseladb_sqlplan::common::config::ConfigOptions;
+    use teseladb_sqlplan::expr::col;
+
+    /// `function` called with `args` over as many rows as the first array has, or one.
+    fn call(function: &dyn ScalarUDFImpl, args: Vec<ColumnarValue>) -> PlanResult<ColumnarValue> {
+        let number_rows = args
+            .iter()
+            .find_map(|arg| match arg {
+                ColumnarValue::Array(array) => Some(array.len()),
+                ColumnarValue::Scalar(_) => None,
+            })
+            .unwrap_or(1);
+        function.invoke_with_args(ScalarFunctionArgs {
+            args,
+            arg_fields: Vec::new(),
+            number_rows,
+            return_field: Rc::new(Field::new("out", DataType::Utf8, true)),
+            config_options: Rc::new(ConfigOptions::default()),
+        })
+    }
+
+    fn texts(value: ColumnarValue) -> Vec<Option<String>> {
+        let ColumnarValue::Array(array) = value else {
+            panic!("an array expected");
+        };
+        array.as_string::<i32>().iter().map(|text| text.map(str::to_owned)).collect()
+    }
+
+    fn document(fields: Vec<(&str, ArrayRef)>) -> ArrayRef {
+        let (names, columns): (Vec<_>, Vec<_>) = fields
+            .into_iter()
+            .map(|(name, column)| (Field::new(name, column.data_type().clone(), true), column))
+            .unzip();
+        Rc::new(StructArray::try_new(Fields::from(names), columns, None).unwrap())
+    }
+
+    #[test]
+    fn booleans_lists_and_fixed_size_lists_are_written_as_json() {
+        let flags: ArrayRef = Rc::new(BooleanArray::from(vec![true, false]));
+        let list: ArrayRef = Rc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+            Some(vec![Some(1), Some(2)]),
+            Some(vec![]),
+        ]));
+        let fixed: ArrayRef = Rc::new(FixedSizeListArray::from_iter_primitive::<Int64Type, _, _>(
+            vec![Some(vec![Some(3), None]), Some(vec![Some(4), Some(5)])],
+            2,
+        ));
+        let row = document(vec![("ok", flags), ("list", list), ("pair", fixed)]);
+        let mut text = String::new();
+        write_json(&mut text, row.as_ref(), 0);
+        assert_eq!(text, r#"{"ok": true, "list": [1, 2], "pair": [3, null]}"#);
+        let mut text = String::new();
+        write_json(&mut text, row.as_ref(), 1);
+        assert_eq!(text, r#"{"ok": false, "list": [], "pair": [4, 5]}"#);
+    }
+
+    #[test]
+    fn a_control_character_is_written_as_a_unicode_escape() {
+        let mut text = String::new();
+        write_string(&mut text, "a\u{1}\"\\\n\r\tb");
+        assert_eq!(text, r#""a\u0001\"\\\n\r\tb""#);
+    }
+
+    #[test]
+    fn pg_text_writes_documents_as_json_and_casts_other_values_to_text() {
+        let function = PgText::new();
+        let numbers: ArrayRef = Rc::new(Int64Array::from(vec![Some(7), None]));
+        assert_eq!(
+            texts(call(&function, vec![ColumnarValue::Array(numbers)]).unwrap()),
+            vec![Some("7".to_owned()), None]
+        );
+        let words: ArrayRef = Rc::new(StringArray::from(vec!["x"]));
+        assert_eq!(
+            texts(call(&function, vec![ColumnarValue::Array(words)]).unwrap()),
+            vec![Some("x".to_owned())]
+        );
+        let doc = document(vec![("n", Rc::new(Int64Array::from(vec![1])) as ArrayRef)]);
+        assert_eq!(
+            texts(call(&function, vec![ColumnarValue::Array(doc)]).unwrap()),
+            vec![Some(r#"{"n": 1}"#.to_owned())]
+        );
+        // Every argument a scalar: the answer is one.
+        let answer =
+            call(&function, vec![ColumnarValue::Scalar(ScalarValue::Int64(Some(5)))]).unwrap();
+        assert!(
+            matches!(answer, ColumnarValue::Scalar(ScalarValue::Utf8(Some(ref t))) if t == "5"),
+            "{answer:?}"
+        );
+        let error = call(&function, Vec::new()).unwrap_err();
+        assert!(error.to_string().contains("pg_text takes one argument"), "{error}");
+    }
+
+    #[test]
+    fn json_path_text_follows_a_path_of_names_or_one_name() {
+        let function = JsonPathText::new();
+        let cities: ArrayRef =
+            Rc::new(StringArray::from(vec!["Madrid", "Lugo", "Vigo", "Ourense"]));
+        let inner = document(vec![("city", cities)]);
+        let doc: ArrayRef = Rc::new(
+            StructArray::try_new(
+                Fields::from(vec![Field::new("address", inner.data_type().clone(), true)]),
+                vec![inner],
+                Some(NullBuffer::from(vec![true, true, true, false])),
+            )
+            .unwrap(),
+        );
+        // A list of names, a path with a NULL name, a NULL path, and a NULL document.
+        let paths: ArrayRef = Rc::new({
+            let names = StringArray::from(vec![Some("address"), Some("city"), None]);
+            ListArray::try_new(
+                Rc::new(Field::new("item", DataType::Utf8, true)),
+                OffsetBuffer::<i32>::from_lengths([2, 1, 0, 0]),
+                Rc::new(names),
+                Some(NullBuffer::from(vec![true, true, false, true])),
+            )
+            .unwrap()
+        });
+        let out = call(
+            &function,
+            vec![ColumnarValue::Array(Rc::clone(&doc)), ColumnarValue::Array(paths)],
+        )
+        .unwrap();
+        assert_eq!(texts(out), vec![Some("Madrid".to_owned()), None, None, None]);
+        // One name as text gives the subdocument as JSON; a NULL document gives NULL.
+        let out = call(
+            &function,
+            vec![
+                ColumnarValue::Array(doc),
+                ColumnarValue::Scalar(ScalarValue::Utf8(Some("address".into()))),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            texts(out),
+            vec![
+                Some(r#"{"city": "Madrid"}"#.to_owned()),
+                Some(r#"{"city": "Lugo"}"#.to_owned()),
+                Some(r#"{"city": "Vigo"}"#.to_owned()),
+                None
+            ]
+        );
+        let error =
+            call(&function, vec![ColumnarValue::Scalar(ScalarValue::Utf8(None))]).unwrap_err();
+        assert!(error.to_string().contains("takes a document and a path"), "{error}");
+    }
+
+    #[test]
+    fn pg_expandarray_numbers_each_element_and_keeps_null_lists_null() {
+        let function = PgExpandArray::new();
+        let lists: ArrayRef = Rc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+            Some(vec![Some(10), Some(20)]),
+            None,
+        ]));
+        let ColumnarValue::Array(out) = call(&function, vec![ColumnarValue::Array(lists)]).unwrap()
+        else {
+            panic!("an array expected");
+        };
+        let out = out.as_list::<i32>();
+        assert!(out.is_valid(0) && out.is_null(1));
+        let pairs = out.value(0);
+        let pairs = pairs.as_struct();
+        assert_eq!(pairs.column(0).as_primitive::<Int64Type>().values(), &[10, 20]);
+        assert_eq!(pairs.column(1).as_primitive::<Int64Type>().values(), &[1, 2]);
+        // What is not a list has no elements.
+        let numbers: ArrayRef = Rc::new(Int64Array::from(vec![1]));
+        let ColumnarValue::Array(out) =
+            call(&function, vec![ColumnarValue::Array(numbers)]).unwrap()
+        else {
+            panic!("an array expected");
+        };
+        assert!(out.is_null(0));
+        let error = call(&function, Vec::new()).unwrap_err();
+        assert!(error.to_string().contains("pg_expandarray takes one list"), "{error}");
+    }
+
+    #[test]
+    fn a_document_cast_to_another_text_type_is_pg_text_cast_again() {
+        let fields = Fields::from(vec![Field::new("n", DataType::Int64, true)]);
+        let schema =
+            DFSchema::try_from(Schema::new(vec![Field::new("d", DataType::Struct(fields), true)]))
+                .unwrap();
+        let pg_text = Rc::new(ScalarUDF::new_from_impl(PgText::new()));
+        let cast_to = |data_type| Expr::Cast(Cast::new(Box::new(col("d")), data_type));
+        let out = document_cast(cast_to(DataType::LargeUtf8), &schema, &pg_text).unwrap();
+        assert!(out.transformed);
+        let Expr::Cast(Cast { expr, field }) = out.data else {
+            panic!("a cast expected");
+        };
+        assert_eq!(field.data_type(), &DataType::LargeUtf8);
+        assert!(matches!(*expr, Expr::ScalarFunction(ref f) if f.name() == "pg_text"));
+        let out = document_cast(cast_to(DataType::Utf8), &schema, &pg_text).unwrap();
+        assert!(matches!(out.data, Expr::ScalarFunction(_)));
+        // A cast to another type stays.
+        let out = document_cast(cast_to(DataType::Int64), &schema, &pg_text).unwrap();
+        assert!(!out.transformed);
+    }
 
     #[test]
     fn a_map_is_written_as_a_json_object_and_a_large_list_as_an_array() {

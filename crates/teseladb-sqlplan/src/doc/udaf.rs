@@ -7,11 +7,6 @@
 pub mod aggregate_doc_sections {
     use crate::doc::DocSection;
 
-    /// Every section of the aggregates, in the order they are shown.
-    pub fn doc_sections() -> Vec<DocSection> {
-        vec![DOC_SECTION_GENERAL, DOC_SECTION_STATISTICAL, DOC_SECTION_APPROXIMATE]
-    }
-
     /// The section of the general functions.
     pub const DOC_SECTION_GENERAL: DocSection =
         DocSection { include: true, label: "General Functions", description: None };

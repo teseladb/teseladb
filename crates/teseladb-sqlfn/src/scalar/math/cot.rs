@@ -138,6 +138,7 @@ fn compute_cot64(x: f64) -> f64 {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use std::rc::Rc;
 

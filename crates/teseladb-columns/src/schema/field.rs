@@ -932,6 +932,7 @@ impl std::fmt::Display for Field {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use super::*;
     use crate::hash_table::HashMap;

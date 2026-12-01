@@ -158,6 +158,19 @@ fn a_node_that_requires_tls_refuses_a_start_in_clear() {
     assert_eq!(h.last_step, Step::Close);
 }
 
+/// A node that requires TLS takes a start once the TLS handshake ended: the authentication is offered.
+#[test]
+fn a_node_that_requires_tls_takes_a_start_over_tls() {
+    let mut config = support::config();
+    config.tls_required = true;
+    let mut h = Harness::new(FakeEngine::with_user(USER, "admin"));
+    h.conn = teseladb_sqlwire::connection::Connection::new(config, 0);
+    h.conn.tls_established(b"certificate hash".to_vec());
+    let offered = mechanisms(&h.startup(&[("user", USER)]));
+    assert!(offered.iter().any(|m| m == "SCRAM-SHA-256"), "{offered:?}");
+    assert_eq!(h.last_step, Step::Continue);
+}
+
 #[test]
 fn a_start_without_user_and_a_mechanism_not_offered_are_refused() {
     let mut h = Harness::new(FakeEngine::default());

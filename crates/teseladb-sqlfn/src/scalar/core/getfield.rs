@@ -498,6 +498,7 @@ impl ScalarUDFImpl for GetFieldFunc {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use teseladb_columns::array::{

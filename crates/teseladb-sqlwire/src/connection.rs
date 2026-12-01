@@ -276,8 +276,8 @@ impl Connection {
         let mut used = 0;
         let step = loop {
             let was_ready = self.is_ready();
-            if self.paused.is_some() {
-                self.go_on(engine);
+            if let Some(paused) = self.paused.take() {
+                self.go_on(paused, engine);
                 if self.paused.is_some() {
                     // The output is full again: the next call, once it was sent, goes on.
                     break Step::Continue;
@@ -377,8 +377,25 @@ impl Connection {
     }
 
     fn message(&mut self, message: Frontend, engine: &mut dyn Engine) -> Step {
-        if let Phase::Authenticating { .. } = self.phase {
-            return self.authenticate(message, engine);
+        if let Phase::Authenticating { params, sasl } = &mut self.phase {
+            let Frontend::Password(payload) = message else {
+                return self.fatal(&SqlError::fatal(
+                    sqlstate::PROTOCOL_VIOLATION,
+                    "expected a SASL response",
+                ));
+            };
+            let credentials = engine.credentials(&params.user, &params.auth_source);
+            return match sasl.step(&payload, &params.user, credentials) {
+                Err(e) => self.fatal(&e),
+                Ok(SaslStep::Continue(data)) => {
+                    self.send(&Backend::AuthenticationSaslContinue(data));
+                    Step::Continue
+                }
+                Ok(SaslStep::Done(data)) => {
+                    let params = params.clone();
+                    self.authenticated(*params, data)
+                }
+            };
         }
         match message {
             Frontend::Terminate => {
@@ -402,42 +419,24 @@ impl Connection {
         }
     }
 
-    fn authenticate(&mut self, message: Frontend, engine: &mut dyn Engine) -> Step {
-        let Frontend::Password(payload) = message else {
-            return self
-                .fatal(&SqlError::fatal(sqlstate::PROTOCOL_VIOLATION, "expected a SASL response"));
-        };
-        let Phase::Authenticating { params, sasl } = &mut self.phase else {
-            return Step::Close;
-        };
-        let credentials = engine.credentials(&params.user, &params.auth_source);
-        match sasl.step(&payload, &params.user, credentials) {
-            Err(e) => self.fatal(&e),
-            Ok(SaslStep::Continue(data)) => {
-                self.send(&Backend::AuthenticationSaslContinue(data));
-                Step::Continue
-            }
-            Ok(SaslStep::Done(data)) => {
-                let params = params.clone();
-                self.send(&Backend::AuthenticationSaslFinal(data));
-                self.send(&Backend::AuthenticationOk);
-                for status in
-                    params.parameter_status(&self.config.node_version, &self.config.time_zone)
-                {
-                    self.send(&status);
-                }
-                self.send(&self.config.cancel_key.backend_key_data());
-                self.send(&Backend::ReadyForQuery(TxStatus::Idle));
-                self.session = Some(SessionInfo {
-                    user: params.user,
-                    auth_source: params.auth_source,
-                    database: params.database,
-                    settings: params.settings,
-                });
-                self.phase = Phase::Ready;
-                Step::Continue
-            }
+    /// The end of a SASL exchange that proved the password: the final message, the session's parameters and its
+    /// cancel key, then the session is ready.
+    fn authenticated(&mut self, params: StartupParams, data: Vec<u8>) -> Step {
+        self.send(&Backend::AuthenticationSaslFinal(data));
+        self.send(&Backend::AuthenticationOk);
+        for status in params.parameter_status(&self.config.node_version, &self.config.time_zone) {
+            self.send(&status);
         }
+        self.send(&self.config.cancel_key.backend_key_data());
+        self.send(&Backend::ReadyForQuery(TxStatus::Idle));
+        self.session = Some(SessionInfo {
+            user: params.user,
+            auth_source: params.auth_source,
+            database: params.database,
+            settings: params.settings,
+        });
+        self.phase = Phase::Ready;
+        Step::Continue
     }
 
     /// Sends rows of a running result until it ends, `this_time` reaches `max_rows` (0 is no limit) or the output
@@ -484,10 +483,7 @@ impl Connection {
     }
 
     /// Goes on with the paused result once its output was sent: more rows, then what follows it.
-    fn go_on(&mut self, engine: &mut dyn Engine) {
-        let Some(mut paused) = self.paused.take() else {
-            return;
-        };
+    fn go_on(&mut self, mut paused: Paused, engine: &mut dyn Engine) {
         let ctx = self.context(engine);
         let max_rows = match &paused.then {
             Then::Simple(_) => 0,

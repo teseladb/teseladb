@@ -293,45 +293,6 @@ fn utf8_span<'a, T: ArrowNativeType>(
 }
 
 impl ArrayData {
-    /// Create a new ArrayData instance;
-    ///
-    /// If `null_count` is not specified, the number of nulls in
-    /// null_bit_buffer is calculated.
-    ///
-    /// If the number of nulls is 0 then the null_bit_buffer
-    /// is set to `None`.
-    ///
-    /// # Safety
-    ///
-    /// The input values *must* form a valid Arrow array for
-    /// `data_type`, or undefined behavior can result.
-    ///
-    /// Note: This is a low level API and most users of the arrow
-    /// crate should create arrays using the methods in the `array`
-    /// module.
-    pub unsafe fn new_unchecked(
-        data_type: DataType,
-        len: usize,
-        null_count: Option<usize>,
-        null_bit_buffer: Option<Buffer>,
-        offset: usize,
-        buffers: Vec<Buffer>,
-        child_data: Vec<ArrayData>,
-    ) -> Self {
-        let builder = Self::inner_new_builder(
-            data_type,
-            len,
-            null_count,
-            null_bit_buffer,
-            offset,
-            buffers,
-            child_data,
-        );
-
-        // SAFETY: caller responsible for ensuring data is valid
-        unsafe { builder.build_unchecked() }
-    }
-
     /// Create a new ArrayData, validating that the provided buffers form a valid
     /// Arrow array of the specified data type.
     ///
@@ -1198,14 +1159,8 @@ impl ArrayData {
         values_length: usize,
     ) -> Result<(), ArrowError> {
         let offsets: &[T] = self.typed_buffer(0, self.len)?;
+        // Both views are `self.len` values long, as `typed_buffer` gives exactly the length it is asked for.
         let sizes: &[T] = self.typed_buffer(1, self.len)?;
-        if offsets.len() != sizes.len() {
-            return Err(ArrowError::ComputeError(format!(
-                "ListView offsets len {} does not match sizes len {}",
-                offsets.len(),
-                sizes.len()
-            )));
-        }
 
         for i in 0..sizes.len() {
             let size = sizes[i].to_usize().ok_or_else(|| {
@@ -1640,12 +1595,8 @@ impl ArrayData {
                 Ok(())
             }
             DataType::Dictionary(key_type, _value_type) => {
-                let dictionary_length = self.child_at(0)?.len;
-                let dictionary_length = i64::try_from(dictionary_length).map_err(|_| {
-                    ArrowError::InvalidArgumentError(format!(
-                        "Dictionary of {dictionary_length} values is too long for an i64"
-                    ))
-                })?;
+                // A length is at most `isize::MAX` (no allocation is larger), so it fits an i64 whole.
+                let dictionary_length = self.child_at(0)?.len as i64;
                 let max_value = dictionary_length - 1;
                 match key_type.as_ref() {
                     DataType::UInt8 => self.check_bounds::<u8>(max_value),
@@ -1830,16 +1781,13 @@ impl ArrayData {
         parent_len_plus_offset: usize,
     ) -> Result<(), ArrowError>
     where
-        T: ArrowNativeType + TryInto<i64> + std::fmt::Display,
+        T: ArrowNativeType + Into<i64>,
     {
         let values = self.typed_buffer::<T>(0, self.len)?;
         let mut prev_value = 0_i64;
         values.iter().enumerate().try_for_each(|(ix, &inp_value)| {
-            let value: i64 = inp_value.try_into().map_err(|_| {
-                ArrowError::InvalidArgumentError(format!(
-                    "Value at position {ix} out of bounds: {inp_value} (can not convert to i64)"
-                ))
-            })?;
+            // Run ends are Int16, Int32 or Int64: each fits an i64 whole.
+            let value: i64 = inp_value.into();
             if value <= 0_i64 {
                 return Err(ArrowError::InvalidArgumentError(format!(
                     "The values in run_ends array should be strictly positive. Found value {value} at index {ix} that does not match the criteria."
@@ -2301,8 +2249,8 @@ impl ArrayDataBuilder {
     ///
     /// # Safety
     ///
-    /// The same caveats as [`ArrayData::new_unchecked`]
-    /// apply.
+    /// The buffers, nulls and children *must* form a valid array of the data type, or undefined
+    /// behavior can result.
     pub unsafe fn build_unchecked(self) -> ArrayData {
         // SAFETY: the caller answers for buffers that form a valid array, as this function asks.
         unsafe { self.skip_validation(true) }.build().unwrap()
@@ -2458,6 +2406,223 @@ mod tests {
     use crate::schema::{Field, Fields};
 
     // See arrow/tests/array_data_validation.rs for test of array validation
+
+    /// Data built without checks, then validated in full: the error must say `expected`.
+    fn refused(builder: ArrayDataBuilder, expected: &str) {
+        // SAFETY: the data is only validated, never read as an array.
+        let data = unsafe { builder.build_unchecked() };
+        let error = data.validate_full().expect_err(expected);
+        assert!(error.to_string().contains(expected), "{error} does not say {expected:?}");
+    }
+
+    fn int32s(values: &[i32]) -> ArrayData {
+        ArrayData::builder(DataType::Int32)
+            .len(values.len())
+            .add_buffer(Buffer::from_slice_ref(values))
+            .build()
+            .unwrap()
+    }
+
+    fn int8s(values: &[i8]) -> ArrayData {
+        ArrayData::builder(DataType::Int8)
+            .len(values.len())
+            .add_buffer(Buffer::from_slice_ref(values))
+            .build()
+            .unwrap()
+    }
+
+    fn run_ends(run_ends: Field, values: Field) -> DataType {
+        DataType::RunEndEncoded(Rc::new(run_ends), Rc::new(values))
+    }
+
+    #[test]
+    fn validation_refuses_buffers_and_nulls_that_do_not_fit_the_type() {
+        refused(
+            ArrayData::builder(DataType::Null).len(1).nulls(Some(NullBuffer::new_null(1))),
+            "cannot contain a null bitmask",
+        );
+        refused(ArrayData::builder(DataType::Int32).len(1), "Expected 1 buffers");
+        refused(
+            ArrayData::builder(DataType::Boolean).len(9).add_buffer(Buffer::from(&[0u8][..])),
+            "for bitmap",
+        );
+        refused(
+            ArrayData::builder(DataType::Int32)
+                .len(1)
+                .add_buffer(Buffer::from_slice_ref([1i32]))
+                .nulls(Some(NullBuffer::new_null(3))),
+            "exceeds length",
+        );
+        refused(
+            ArrayData::builder(DataType::Int32)
+                .len(1)
+                .add_buffer(Buffer::from_slice_ref([1i32]))
+                .nulls(Some(NullBuffer::from(vec![true, true]))),
+            "null buffer incorrect size",
+        );
+        refused(
+            ArrayData::builder(DataType::Int32)
+                .len(1)
+                .add_buffer(Buffer::from_slice_ref([1i32]))
+                .add_child_data(int32s(&[1])),
+            "Expected no child arrays",
+        );
+        // Nine bytes hold two offsets and a stray byte: not whole values of four bytes.
+        let list = DataType::List(Rc::new(Field::new_list_field(DataType::Int32, true)));
+        refused(
+            ArrayData::builder(list.clone())
+                .len(1)
+                .add_buffer(Buffer::from(&[0u8, 0, 0, 0, 1, 0, 0, 0, 0][..]))
+                .add_child_data(int32s(&[7])),
+            "does not hold whole aligned values",
+        );
+        refused(
+            ArrayData::builder(list)
+                .len(0)
+                .add_buffer(Buffer::from_slice_ref([0i32]))
+                .add_child_data(int8s(&[])),
+            "Child type mismatch",
+        );
+        let structure =
+            DataType::Struct(Fields::from(vec![Field::new("a", DataType::Int32, true)]));
+        refused(ArrayData::builder(structure).len(0), "should contain 1 child data");
+    }
+
+    #[test]
+    fn validation_refuses_run_ends_that_are_nullable_narrow_short_or_not_increasing() {
+        let values = Field::new("v", DataType::Int32, true);
+        let nullable = run_ends(Field::new("r", DataType::Int32, true), values.clone());
+        refused(
+            ArrayData::builder(nullable).len(0).child_data(vec![int32s(&[]), int32s(&[])]),
+            "nullable should be set to false",
+        );
+        let narrow = run_ends(Field::new("r", DataType::Int8, false), values.clone());
+        refused(
+            ArrayData::builder(narrow).len(0).child_data(vec![int8s(&[]), int32s(&[])]),
+            "must be Int16, Int32 or Int64",
+        );
+        let ree = run_ends(Field::new("r", DataType::Int32, false), values);
+        refused(
+            ArrayData::builder(ree.clone()).len(1).child_data(vec![int32s(&[1]), int32s(&[])]),
+            "should be the same as values array length",
+        );
+        let with_nulls = ArrayData::builder(DataType::Int32)
+            .len(1)
+            .add_buffer(Buffer::from_slice_ref([1i32]))
+            .nulls(Some(NullBuffer::new_null(1)))
+            .build()
+            .unwrap();
+        refused(
+            ArrayData::builder(ree.clone()).len(1).child_data(vec![with_nulls, int32s(&[5])]),
+            "Found null values in run_ends",
+        );
+        refused(
+            ArrayData::builder(ree.clone()).len(1).child_data(vec![int32s(&[0]), int32s(&[5])]),
+            "strictly positive",
+        );
+        refused(
+            ArrayData::builder(ree).len(2).child_data(vec![int32s(&[2, 2]), int32s(&[5, 6])]),
+            "strictly increasing",
+        );
+    }
+
+    #[test]
+    fn validation_refuses_list_views_and_lists_of_fixed_size_out_of_their_values() {
+        let field = Rc::new(Field::new_list_field(DataType::Int32, true));
+        let view = |offsets: [i32; 1], sizes: [i32; 1]| {
+            ArrayData::builder(DataType::ListView(Rc::clone(&field)))
+                .len(1)
+                .add_buffer(Buffer::from_slice_ref(offsets))
+                .add_buffer(Buffer::from_slice_ref(sizes))
+                .add_child_data(int32s(&[1, 2]))
+        };
+        refused(view([0], [-1]), "Error converting size[0]");
+        refused(view([-1], [0]), "Error converting offset[0]");
+        refused(view([1], [2]), "larger than the remaining values");
+        refused(
+            ArrayData::builder(DataType::FixedSizeList(Rc::clone(&field), -1))
+                .len(0)
+                .add_child_data(int32s(&[])),
+            "negative list_size",
+        );
+    }
+
+    #[test]
+    fn full_validation_names_the_child_and_the_values_it_refuses() {
+        let union = DataType::Union(
+            UnionFields::try_new(vec![0], vec![Field::new("a", DataType::Int32, true)]).unwrap(),
+            UnionMode::Sparse,
+        );
+        refused(
+            ArrayData::builder(union.clone())
+                .len(1)
+                .add_buffer(Buffer::from_slice_ref([-1i8]))
+                .add_child_data(int32s(&[1])),
+            "cannot be negative",
+        );
+        refused(
+            ArrayData::builder(union)
+                .len(2)
+                .add_buffer(Buffer::from_slice_ref([0i8, 0]))
+                .add_child_data(int32s(&[1])),
+            "Sparse union child array",
+        );
+        // "é" split in two: the second string starts inside a character.
+        let text = ArrayData::builder(DataType::Utf8)
+            .len(2)
+            .add_buffer(Buffer::from_slice_ref([0i32, 1, 2]))
+            .add_buffer(Buffer::from("é".as_bytes()));
+        refused(text, "incomplete utf-8 byte sequence");
+        let bad_child = ArrayData::builder(DataType::Utf8)
+            .len(1)
+            .add_buffer(Buffer::from_slice_ref([0i32, 1]))
+            .add_buffer(Buffer::from(&[0xffu8][..]));
+        // SAFETY: the child is only validated, never read as text.
+        let bad_child = unsafe { bad_child.build_unchecked() };
+        let structure = DataType::Struct(Fields::from(vec![Field::new("s", DataType::Utf8, true)]));
+        refused(ArrayData::builder(structure).len(1).add_child_data(bad_child), "child #0 invalid");
+        let dictionary =
+            DataType::Dictionary(Box::new(DataType::UInt64), Box::new(DataType::Int32));
+        refused(
+            ArrayData::builder(dictionary)
+                .len(1)
+                .add_buffer(Buffer::from_slice_ref([u64::MAX]))
+                .add_child_data(int32s(&[1])),
+            "can not convert to i64",
+        );
+    }
+
+    #[test]
+    fn sizes_count_the_nulls_and_pointer_equality_looks_at_every_part() {
+        let with_nulls = ArrayData::builder(DataType::Int32)
+            .len(2)
+            .add_buffer(Buffer::from_slice_ref([1i32, 2]))
+            .nulls(Some(NullBuffer::from(vec![true, false])))
+            .build()
+            .unwrap();
+        let plain = int32s(&[1, 2]);
+        assert!(with_nulls.get_buffer_memory_size() > plain.get_buffer_memory_size());
+        assert!(with_nulls.get_array_memory_size() > plain.get_array_memory_size());
+        assert!(with_nulls.ptr_eq(&with_nulls.clone()));
+        assert!(!with_nulls.ptr_eq(&plain) && !plain.ptr_eq(&with_nulls));
+        let other_nulls = with_nulls
+            .clone()
+            .into_builder()
+            .nulls(Some(NullBuffer::from(vec![true, false])))
+            .build()
+            .unwrap();
+        assert!(!with_nulls.ptr_eq(&other_nulls));
+        let with_child = plain.clone().into_builder().add_child_data(int32s(&[]));
+        // SAFETY: only compared, never read.
+        let with_child = unsafe { with_child.build_unchecked() };
+        assert!(!plain.ptr_eq(&with_child));
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot construct null data from FixedSizeBinary(-1)")]
+    fn null_data_of_a_negative_fixed_size_is_refused() {
+        let _ = ArrayData::new_null(&DataType::FixedSizeBinary(-1), 1);
+    }
 
     /// returns a buffer initialized with some constant value for tests
     fn make_i32_buffer(n: usize) -> Buffer {

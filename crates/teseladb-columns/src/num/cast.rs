@@ -257,6 +257,7 @@ impl Zero for crate::buffer::i256 {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{AsPrimitive, NumCast, ToPrimitive, Zero, cast};
     use crate::buffer::i256;

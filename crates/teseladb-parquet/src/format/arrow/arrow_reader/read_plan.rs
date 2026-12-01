@@ -543,8 +543,11 @@ mod tests {
             ])))
             .with_row_selection_policy(RowSelectionPolicy::Mask)
             .build();
-        let RowSelectionCursor::Mask(cursor) = plan.row_selection_cursor_mut() else {
-            panic!("expected a Mask cursor");
+        let cursor = match plan.row_selection_cursor_mut() {
+            RowSelectionCursor::Mask(cursor) => cursor,
+            _ => {
+                panic!("expected a Mask cursor");
+            }
         };
 
         let chunk = cursor.next_chunk(8).unwrap();
@@ -562,8 +565,11 @@ mod tests {
             .with_selection(Some(selection))
             .with_row_selection_policy(RowSelectionPolicy::Selectors)
             .build();
-        let RowSelectionCursor::Selectors(cursor) = plan.row_selection_cursor_mut() else {
-            panic!("expected a Selectors cursor");
+        let cursor = match plan.row_selection_cursor_mut() {
+            RowSelectionCursor::Selectors(cursor) => cursor,
+            _ => {
+                panic!("expected a Selectors cursor");
+            }
         };
 
         assert_eq!(cursor.next_selector(), RowSelector::select(1));
@@ -597,8 +603,11 @@ mod tests {
             .with_row_selection_policy(RowSelectionPolicy::Mask)
             .with_loaded_row_ranges(Some(loaded))
             .build();
-        let RowSelectionCursor::Mask(cursor) = plan.row_selection_cursor_mut() else {
-            panic!("expected a Mask cursor");
+        let cursor = match plan.row_selection_cursor_mut() {
+            RowSelectionCursor::Mask(cursor) => cursor,
+            _ => {
+                panic!("expected a Mask cursor");
+            }
         };
 
         // The first chunk stops at its final selected row instead of carrying

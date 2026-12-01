@@ -257,3 +257,22 @@ fn decimals_are_read_with_a_sign_a_point_or_neither() {
     assert_eq!(parse_decimal(&format!("0.{}", "0".repeat(256))), None, "a scale over 255");
     assert_eq!(text_param("+7", oid::NUMERIC), Ok(Value::Decimal { unscaled: 7, scale: 0 }));
 }
+
+/// A binary numeric cut before its sign, or whose digits scaled by their weight pass what a decimal holds, is refused
+/// with SQLSTATE 22023 rather than wrapped; a second past 60 is refused too.
+#[test]
+fn a_binary_numeric_cut_before_its_sign_or_past_the_decimal_is_refused() {
+    assert_eq!(binary_param(&[0, 0, 0, 0], oid::NUMERIC), Err("22023"), "no sign word");
+    assert_eq!(binary_param(&[0, 0, 0, 0, 0], oid::NUMERIC), Err("22023"), "half a sign word");
+    // 9999 at weight 9 is 9999 * 10^36, past the 128 bits of a decimal although 10^36 itself fits.
+    let past = [0, 1, 0, 9, 0, 0, 0, 0, 0x27, 0x0f];
+    assert_eq!(binary_param(&past, oid::NUMERIC), Err("22023"));
+    // 9999 at weight 8 still fits.
+    let fits = [0, 1, 0, 8, 0, 0, 0, 0, 0x27, 0x0f];
+    assert_eq!(
+        binary_param(&fits, oid::NUMERIC),
+        Ok(Value::Decimal { unscaled: 9_999 * 10i128.pow(32), scale: 0 })
+    );
+    assert_eq!(parse_timestamp("2026-01-01 00:00:61", UTC), None);
+    assert_eq!(parse_timestamp("2026-01-01 00:00:60", UTC), Some(NEW_YEAR_2026 + 60_000_000));
+}

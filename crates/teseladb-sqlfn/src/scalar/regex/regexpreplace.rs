@@ -737,6 +737,7 @@ fn specialize_regexp_replace<T: OffsetSizeTrait>(args: &[ColumnarValue]) -> Resu
     }
 }
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::array::*;
 

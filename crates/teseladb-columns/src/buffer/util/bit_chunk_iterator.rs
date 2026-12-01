@@ -290,16 +290,6 @@ impl<'a> BitChunks<'a> {
         }
     }
 
-    /// Return the number of `u64` that are needed to represent all bits
-    /// (including remainder).
-    ///
-    /// This is equal to `chunk_len + 1` if there is a remainder,
-    /// otherwise it is equal to `chunk_len`.
-    #[inline]
-    pub fn num_u64s(&self) -> usize {
-        if self.remainder_len == 0 { self.chunk_len } else { self.chunk_len + 1 }
-    }
-
     /// Return the number of *bytes* that are needed to represent all bits
     /// (including remainder).
     #[inline]

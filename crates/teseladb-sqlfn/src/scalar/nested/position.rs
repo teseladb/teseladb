@@ -573,6 +573,7 @@ fn array_positions_scalar<O: OffsetSizeTrait>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use teseladb_columns::array::AsArray;

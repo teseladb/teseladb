@@ -534,38 +534,6 @@ impl LogicalPlanBuilder {
         Self::table_scan(table_scan)
     }
 
-    /// Convert a table provider into a builder with a TableScan
-    #[deprecated(since = "56.0.0", note = "Use table_scan([`TableScan`]) instead")]
-    pub fn scan_with_filters(
-        table_name: impl Into<TableReference>,
-        table_source: Rc<dyn TableSource>,
-        projection: Option<Vec<usize>>,
-        filters: Vec<Expr>,
-    ) -> Result<Self> {
-        let table_scan = TableScanBuilder::new(table_name, table_source)
-            .with_projection(projection)
-            .with_filters(filters)
-            .build()?;
-        Self::table_scan(table_scan)
-    }
-
-    /// Convert a table provider into a builder with a TableScan with filter and fetch
-    #[deprecated(since = "56.0.0", note = "Use table_scan([`TableScan`]) instead")]
-    pub fn scan_with_filters_fetch(
-        table_name: impl Into<TableReference>,
-        table_source: Rc<dyn TableSource>,
-        projection: Option<Vec<usize>>,
-        filters: Vec<Expr>,
-        fetch: Option<usize>,
-    ) -> Result<Self> {
-        let table_scan = TableScanBuilder::new(table_name, table_source)
-            .with_projection(projection)
-            .with_filters(filters)
-            .with_fetch(fetch)
-            .build()?;
-        Self::table_scan(table_scan)
-    }
-
     /// Convert a [`TableScan`] into a builder
     pub fn table_scan(table_scan: TableScan) -> Result<Self> {
         // Inline TableScan
@@ -2257,6 +2225,7 @@ pub fn unnest_with_options(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::vec;
 
@@ -2271,6 +2240,126 @@ mod tests {
     };
     use crate::expr::function_stub::sum;
     use teseladb_sqltest::assert_snapshot;
+
+    #[test]
+    fn a_recursive_term_is_coerced_only_where_no_value_is_lost() {
+        let decimal = |precision, scale| DataType::Decimal128(precision, scale);
+        let cases = [
+            (DataType::Int32, DataType::Int32, true),
+            (DataType::Null, DataType::Int64, true),
+            (DataType::Int8, DataType::Int64, true),
+            (DataType::Date32, DataType::Date64, true),
+            (DataType::Utf8, DataType::Int32, false),
+            (DataType::Int32, DataType::Utf8, false),
+            (DataType::Float32, DataType::Float64, true),
+            (DataType::Float64, DataType::Float32, false),
+            (DataType::Int64, DataType::Float64, false),
+            (decimal(10, 2), DataType::Float64, false),
+            (DataType::Float32, decimal(10, 2), false),
+            (DataType::Int32, decimal(12, 2), true),
+            (DataType::Int32, decimal(10, 2), false),
+            (decimal(10, 4), decimal(10, 2), false),
+            (decimal(8, 2), decimal(10, 2), true),
+        ];
+        for (from, into, expected) in cases {
+            assert_eq!(recursive_type_can_be_coerced(&from, &into), expected, "{from} into {into}");
+        }
+    }
+
+    #[test]
+    fn a_recursive_query_needs_terms_of_the_same_width_and_types_that_fit() -> Result<()> {
+        let one = Schema::new(vec![Field::new("a", DataType::Int64, false)]);
+        let two = Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]);
+        let text = Schema::new(vec![Field::new("a", DataType::Utf8, false)]);
+        let error = table_scan(Some("s"), &one, None)?
+            .to_recursive_query("r".to_string(), table_scan(Some("t"), &two, None)?.build()?, false)
+            .expect_err("two columns against one");
+        assert!(error.to_string().contains("same number of columns"), "{error}");
+        let error = table_scan(Some("s"), &one, None)?
+            .to_recursive_query("r".to_string(), table_scan(Some("t"), &text, None)?.build()?, true)
+            .expect_err("text into a number");
+        assert!(error.to_string().contains("Recursive CTE 'r' column 1"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn joins_refuse_keys_that_do_not_pair_or_belong_and_conditions_that_are_missing() -> Result<()>
+    {
+        let left_schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let right_schema = Schema::new(vec![Field::new("b", DataType::Int32, false)]);
+        let left = || table_scan(Some("t1"), &left_schema, None);
+        let right = || table_scan(Some("t2"), &right_schema, None)?.build();
+        let error = left()?
+            .join_detailed(
+                right()?,
+                JoinType::Inner,
+                (vec!["a", "a"], vec!["b"]),
+                None,
+                NullEquality::NullEqualsNothing,
+            )
+            .expect_err("two keys against one");
+        assert!(error.to_string().contains("not the same length"), "{error}");
+        // A key of the right input named first is swapped to its side.
+        let swapped = left()?
+            .join_detailed(
+                right()?,
+                JoinType::Inner,
+                (vec!["b"], vec!["a"]),
+                None,
+                NullEquality::NullEqualsNothing,
+            )?
+            .build()?;
+        let LogicalPlan::Join(join) = swapped else { panic!("not a join") };
+        assert_eq!(join.on, vec![(col("t1.a"), col("t2.b"))]);
+        let no_keys: (Vec<&str>, Vec<&str>) = (vec![], vec![]);
+        let error = left()?
+            .join_detailed(right()?, JoinType::Left, no_keys, None, NullEquality::NullEqualsNothing)
+            .expect_err("an outer join needs a condition");
+        assert!(error.to_string().contains("join condition should not be empty"), "{error}");
+        let error = left()?
+            .join_with_expr_keys(right()?, JoinType::Inner, (vec![lit(1)], vec![lit(1)]), None)
+            .expect_err("literals belong to no input");
+        assert!(error.to_string().contains("join key should belong to one input"), "{error}");
+        let error = left()?
+            .join_with_expr_keys(
+                right()?,
+                JoinType::Inner,
+                (vec![col("a"), col("a")], vec![col("b")]),
+                None,
+            )
+            .expect_err("two keys against one");
+        assert!(error.to_string().contains("not the same length"), "{error}");
+        let error =
+            left()?.join_using(right()?, JoinType::Inner, vec![]).expect_err("no keys at all");
+        assert!(error.to_string().contains("filters should not be None"), "{error}");
+        let error = left()?
+            .asof_join_on(right()?, None, col("t1.a").gt_eq(lit(1)))
+            .expect_err("the right operand names no column");
+        assert!(error.to_string().contains("right operand only the right input"), "{error}");
+        let error = left()?
+            .asof_join_on(right()?, None, col("t1.a").gt_eq(col("t1.a")))
+            .expect_err("the right operand names the left input");
+        assert!(error.to_string().contains("right operand only the right input"), "{error}");
+        let error = LogicalPlanBuilder::intersect(
+            left()?.build()?,
+            table_scan(
+                Some("t3"),
+                &Schema::new(vec![
+                    Field::new("x", DataType::Int32, false),
+                    Field::new("y", DataType::Int32, false),
+                ]),
+                None,
+            )?
+            .build()?,
+            false,
+        )
+        .expect_err("one column against two");
+        assert!(error.to_string().contains("same number of columns"), "{error}");
+        Ok(())
+    }
 
     #[test]
     fn plan_builder_simple() -> Result<()> {

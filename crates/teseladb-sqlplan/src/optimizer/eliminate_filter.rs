@@ -242,6 +242,7 @@ fn simplified(predicate: FilterPredicate, transformed: bool) -> SimplifiedFilter
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::ops::Not;
     use std::rc::Rc;

@@ -221,6 +221,25 @@ pub fn indicators(
     Ok(Indicators { rounds_per_sec: f64::from(rounds) / secs, worst_ms: worst.as_secs_f64() * 1e3 })
 }
 
+/// The ranks (0 the fastest) at which the nodes of a step fall below `ratio` of the baseline's
+/// node of the same rank. A node that leads the ranges answers about twice the rounds of one that
+/// forwards to the leader, and leaders move whenever a node restarts: the cluster is compared
+/// rank by rank, not node by node.
+pub fn slower_ranks(now: &[Indicators], baseline: &[Indicators], ratio: f64) -> Vec<usize> {
+    let by_speed = |v: &[Indicators]| {
+        let mut s: Vec<Indicators> = v.to_vec();
+        s.sort_by(|a, b| b.rounds_per_sec.total_cmp(&a.rounds_per_sec));
+        s
+    };
+    let (now, baseline) = (by_speed(now), by_speed(baseline));
+    now.iter()
+        .zip(&baseline)
+        .enumerate()
+        .filter(|(_, (n, b))| !keeps_up(**n, **b, ratio))
+        .map(|(rank, _)| rank)
+        .collect()
+}
+
 /// Whether `now` keeps up with `baseline`: at least `ratio` of its rounds per second.
 pub fn keeps_up(now: Indicators, baseline: Indicators, ratio: f64) -> bool {
     now.rounds_per_sec >= baseline.rounds_per_sec * ratio
@@ -247,6 +266,18 @@ mod tests {
         assert!(already_written(DUPLICATE_KEY, true));
         assert!(!already_written(DUPLICATE_KEY, false));
         assert!(!already_written(91, true));
+    }
+
+    #[test]
+    fn the_cluster_keeps_up_rank_by_rank_wherever_the_leaders_moved() {
+        let i = |r| Indicators { rounds_per_sec: r, worst_ms: 10.0 };
+        let base = [i(63.2), i(34.4), i(37.4)];
+        // The leader moved from node 1 to node 2: the same cluster, other nodes fast.
+        assert_eq!(slower_ranks(&[i(31.9), i(63.3), i(37.0)], &base, 0.5), Vec::<usize>::new());
+        // Every node at half its rank's speed or less.
+        assert_eq!(slower_ranks(&[i(28.3), i(17.0), i(15.0)], &base, 0.5), vec![0, 1, 2]);
+        // Only the fastest node fell.
+        assert_eq!(slower_ranks(&[i(30.0), i(30.0), i(30.0)], &base, 0.5), vec![0]);
     }
 
     #[test]

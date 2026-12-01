@@ -196,11 +196,6 @@ impl StructBuilder {
         &self.field_builders
     }
 
-    /// Returns a mutable reference to field builders
-    pub fn field_builders_mut(&mut self) -> &mut [Box<dyn ArrayBuilder>] {
-        &mut self.field_builders
-    }
-
     /// Returns the number of fields for the struct this builder is building.
     pub fn num_fields(&self) -> usize {
         self.field_builders.len()
@@ -325,6 +320,7 @@ impl StructBuilder {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::any::type_name;
 

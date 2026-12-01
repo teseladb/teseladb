@@ -203,10 +203,6 @@ impl RowFilter {
     pub fn predicates(&self) -> &Vec<Box<dyn ArrowPredicate>> {
         &self.predicates
     }
-    /// Returns the inner predicates, consuming self
-    pub fn into_predicates(self) -> Vec<Box<dyn ArrowPredicate>> {
-        self.predicates
-    }
 
     /// Fuse consecutive predicates on the same single top-level, non-repeated leaf.
     /// This avoids repeated decoding or predicate-cache replay of that column.

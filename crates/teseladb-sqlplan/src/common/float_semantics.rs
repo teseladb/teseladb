@@ -170,6 +170,7 @@ pub fn has_float_leaf(data_type: &DataType) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::common::{Result, ScalarValue};

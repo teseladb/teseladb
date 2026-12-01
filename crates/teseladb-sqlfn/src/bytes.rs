@@ -115,3 +115,37 @@ pub mod memmem {
         Finder::new(needle).find(haystack)
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::memmem::{Finder, FinderRev, find};
+    use super::{memchr, memchr_iter, memrchr_iter};
+
+    #[test]
+    fn a_needle_is_found_where_it_is_and_nowhere_else() {
+        let haystack = b"a::b::c";
+        assert_eq!(find(haystack, b"::"), Some(1));
+        assert_eq!(find(haystack, b":x"), None);
+        assert_eq!(find(b"ab", b"abc"), None, "a needle longer than the haystack");
+        assert_eq!(find(haystack, b""), Some(0), "the empty needle is at the start");
+        let finder = Finder::new(b"::");
+        assert_eq!(finder.needle(), b"::");
+        assert_eq!(finder.find_iter(haystack).collect::<Vec<_>>(), vec![1, 4]);
+        assert_eq!(Finder::new(b"").find_iter(b"ab").collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(memchr(b'b', haystack), Some(3));
+        assert_eq!(memchr_iter(b':', haystack).collect::<Vec<_>>(), vec![1, 2, 4, 5]);
+        assert_eq!(memrchr_iter(b':', haystack).collect::<Vec<_>>(), vec![5, 4, 2, 1]);
+    }
+
+    #[test]
+    fn a_needle_is_found_from_the_end() {
+        let haystack = b"a::b::c";
+        let finder = FinderRev::new(b"::");
+        assert_eq!(finder.needle(), b"::");
+        assert_eq!(finder.rfind(haystack), Some(4));
+        assert_eq!(finder.rfind(b":"), None, "a needle longer than the haystack");
+        assert_eq!(finder.rfind_iter(haystack).collect::<Vec<_>>(), vec![4, 1]);
+        assert_eq!(FinderRev::new(b"").rfind_iter(b"ab").collect::<Vec<_>>(), vec![2, 1, 0]);
+    }
+}

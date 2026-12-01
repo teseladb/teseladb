@@ -395,6 +395,7 @@ fn check_mixed_out_refer_in_window(window: &Window) -> Result<()> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use std::cmp::Ordering;
     use std::rc::Rc;

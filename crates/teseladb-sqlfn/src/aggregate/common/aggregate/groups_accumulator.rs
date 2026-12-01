@@ -773,6 +773,7 @@ pub(crate) fn slice_and_maybe_filter(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::rc::Rc;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

@@ -486,12 +486,6 @@ impl SingleRowListArrayBuilder {
         self
     }
 
-    /// sets the field name for the resulting array
-    pub fn with_field_name(mut self, field_name: Option<String>) -> Self {
-        self.field_name = field_name;
-        self
-    }
-
     /// Copies field name, nullability, and metadata from the specified field
     pub fn with_field(mut self, field: &Field) -> Self {
         self.field_name = Some(field.name().to_owned());
@@ -1019,14 +1013,6 @@ pub fn usize_to_wire<T: TryFrom<usize>>(value: usize, context: &str, field: &str
     })
 }
 
-/// Returns the number of threads a plan counts on when nothing says otherwise: one.
-///
-/// A statement is planned and run by the thread that received it. When a statement is spread over more, the
-/// node says over how many, from the shards it has (025 FR-027): nothing here asks the system.
-pub fn get_available_parallelism() -> usize {
-    1
-}
-
 /// Converts a collection of function arguments into a fixed-size array of length N
 /// producing a reasonable error message in case of unexpected number of arguments.
 ///
@@ -1259,23 +1245,7 @@ fn fsl_values_row_number(list_size: i32, array_len: usize) -> Result<Int32Array>
     Ok(PrimitiveArray::new(rows_number.into(), None))
 }
 
-/// Replace `-0.0` with `+0.0` in any `Float16`, `Float32`, or `Float64` array.
-#[deprecated(
-    since = "56.0.0",
-    note = "use `crate::common::float_semantics::normalize_floats` instead"
-)]
-pub fn normalize_float_zero(array: &ArrayRef) -> ArrayRef {
-    crate::common::float_semantics::normalize_floats(array)
-}
-
 pub use crate::common::float_semantics::has_float_leaf;
-
-/// Replace `-0.0` with `+0.0` in `Float16`, `Float32`, or `Float64` scalar
-/// values.
-#[deprecated(since = "56.0.0", note = "use `ScalarValue::normalize` instead")]
-pub fn normalize_float_zero_scalar(scalar: ScalarValue) -> ScalarValue {
-    scalar.normalize()
-}
 
 /// Apply a struct's nulls to one of its fields.
 ///
@@ -1318,6 +1288,7 @@ pub fn apply_parent_nulls(col: &ArrayRef, parent_nulls: Option<&NullBuffer>) -> 
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::common::HashMap;
     use std::rc::Rc;

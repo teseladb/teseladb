@@ -1529,6 +1529,7 @@ fn coerce_multi_column_in_subquery(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
 
     use std::rc::Rc;

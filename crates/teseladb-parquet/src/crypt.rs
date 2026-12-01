@@ -342,9 +342,10 @@ impl Opened {
         let mut at = 0usize;
         for index in first..=last {
             let sealed = self.layout.sealed_of(index) as usize;
-            let (ciphertext, trailer) = bytes[at..at + sealed].split_at(sealed - TRAILER_LEN);
-            let trailer: &[u8; TRAILER_LEN] =
-                trailer.try_into().map_err(|_| crypt_err("a chunk without its trailer"))?;
+            // A sealed chunk is its ciphertext and then a trailer (`sealed_of` adds it), so it always ends in one.
+            let (ciphertext, trailer) = bytes[at..at + sealed]
+                .split_last_chunk::<TRAILER_LEN>()
+                .expect("a sealed chunk ends in its trailer");
             let is_last = index + 1 == self.layout.chunks();
             let aad = aad(&self.id, index, is_last.then_some(self.layout.plain_len));
             let opened = self.key.open(&aad, ciphertext, trailer).map_err(crypt_err)?;

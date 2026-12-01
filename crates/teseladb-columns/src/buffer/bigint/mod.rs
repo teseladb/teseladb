@@ -24,6 +24,7 @@ use std::str::FromStr;
 
 mod div;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub(crate) mod oracle;
 
 /// The bits of an [`i256`].
@@ -1082,6 +1083,7 @@ impl Not for i256 {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::oracle::BigInt;
     use super::*;
