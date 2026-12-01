@@ -143,4 +143,41 @@ mod tests {
         assert_eq!(code_of(&error), Some(EXCEEDED_MEMORY_LIMIT));
         assert!(error.to_string().contains("ExceededMemoryLimit (146)"), "{error}");
     }
+
+    #[test]
+    fn the_ends_of_a_statement_by_its_time_its_kill_and_a_corrupt_archive_carry_their_codes() {
+        assert_eq!(code_of(&max_time_expired("late")), Some(MAX_TIME_MS_EXPIRED));
+        assert_eq!(code_of(&interrupted("killed")), Some(INTERRUPTED));
+        assert_eq!(code_of(&data_corruption("crc")), Some(DATA_CORRUPTION_DETECTED));
+        let retry = retryable("again");
+        let coded = coded_of(&retry).expect("coded");
+        assert_eq!((coded.code, coded.name), (INTERNAL_ERROR, "RetryableError"));
+        assert!(!coded_of(&internal("gap")).expect("coded").retryable);
+    }
+
+    #[test]
+    fn a_coded_error_reads_as_its_name_its_code_and_its_message() {
+        let coded = CodedError {
+            code: OUT_OF_DISK_SPACE,
+            name: "OutOfDiskSpace",
+            message: "full".into(),
+            retryable: false,
+        };
+        assert_eq!(coded.to_string(), "OutOfDiskSpace (14031): full");
+    }
+
+    #[test]
+    fn an_error_of_another_crate_has_no_code() {
+        let other = SqlError::External(Box::new(std::io::Error::other("disk")));
+        assert_eq!(code_of(&other), None);
+        assert_eq!(code_of(&SqlError::Internal("x".into())), None);
+    }
+
+    #[test]
+    fn a_value_too_large_names_its_bytes_and_the_limit() {
+        let error = value_too_large(MAX_VALUE_BYTES + 7);
+        let text = error.to_string();
+        assert!(text.contains(&(MAX_VALUE_BYTES + 7).to_string()), "{text}");
+        assert!(text.contains(&MAX_VALUE_BYTES.to_string()), "{text}");
+    }
 }

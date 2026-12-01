@@ -390,4 +390,142 @@ mod tests {
         let error = writer.advance(Some(store.execute(request))).expect_err("the disk is full");
         assert_eq!(error::code_of(&error), Some(error::OUT_OF_DISK_SPACE));
     }
+
+    fn encoded(original: &RecordBatch) -> (SpillCodec, Vec<u8>) {
+        let codec = SpillCodec::try_new(original.schema()).expect("a codec");
+        let mut bytes = Vec::new();
+        codec.encode_into(original, &mut bytes).expect("encodes");
+        (codec, bytes)
+    }
+
+    #[test]
+    fn an_empty_batch_writes_no_bytes_and_nothing_is_queued() {
+        let (codec, bytes) = encoded(&batch(0, "x"));
+        assert!(bytes.is_empty());
+        assert_eq!(codec.schema().fields().len(), 2);
+        let mut writer = SpillWriter::default();
+        writer.queue(SpillFile(1), bytes);
+        assert!(!writer.is_busy());
+        assert_eq!(writer.bytes(), 0);
+        assert_eq!(writer.advance(None).expect("nothing to do"), None);
+        assert_eq!(writer.chunks_of(SpillFile(1)), 0);
+    }
+
+    #[test]
+    fn a_writer_is_busy_while_a_chunk_waits_or_its_write_is_out() {
+        let mut writer = SpillWriter::default();
+        writer.queue(SpillFile(2), vec![7; 10]);
+        assert!(writer.is_busy());
+        assert_eq!(writer.bytes(), 10);
+        let request = writer.advance(None).expect("a request").expect("a write");
+        assert!(writer.is_busy(), "its write is out");
+        assert!(matches!(request, IoRequest::SpillWrite { file: SpillFile(2), .. }));
+        let written = IoResult::Written { file: SpillFile(2), chunk: 0 };
+        assert_eq!(writer.advance(Some(written)).expect("written"), None);
+        assert!(!writer.is_busy());
+        assert_eq!(writer.chunks_of(SpillFile(2)), 1);
+        assert_eq!(writer.chunks_of(SpillFile(9)), 0, "a file never written has no chunk");
+    }
+
+    #[test]
+    fn the_chunks_of_each_file_are_counted_apart() {
+        let mut writer = SpillWriter::default();
+        writer.queue(SpillFile(1), vec![1; SPILL_CHUNK_BYTES + 1]);
+        writer.queue(SpillFile(2), vec![2; 3]);
+        assert_eq!(writer.bytes(), (SPILL_CHUNK_BYTES + 4) as u64);
+        let mut store = MemorySpillStore::default();
+        let mut result = None;
+        while let Some(request) = writer.advance(result.take()).expect("writes") {
+            result = Some(store.execute(request));
+        }
+        assert_eq!((writer.chunks_of(SpillFile(1)), writer.chunks_of(SpillFile(2))), (2, 1));
+    }
+
+    #[test]
+    fn a_write_out_without_its_result_or_with_another_is_an_internal_error() {
+        let mut writer = SpillWriter::default();
+        writer.queue(SpillFile(0), vec![1; 4]);
+        writer.advance(None).expect("a request");
+        assert!(matches!(writer.advance(None), Err(SqlError::Internal(_))));
+        let mut writer = SpillWriter::default();
+        writer.queue(SpillFile(0), vec![1; 4]);
+        writer.advance(None).expect("a request");
+        let failed = IoResult::Failed { code: 5, message: "the device failed".into() };
+        let error = writer.advance(Some(failed)).expect_err("a failed write");
+        assert_eq!(error::code_of(&error), Some(error::INTERNAL_ERROR));
+    }
+
+    #[test]
+    fn a_disk_answer_of_another_kind_is_an_internal_error_without_a_code() {
+        let error = io_failure(IoResult::Deleted);
+        assert!(matches!(error, SqlError::Internal(_)), "{error}");
+        assert_eq!(error::code_of(&error), None);
+        let full =
+            io_failure(IoResult::Failed { code: error::OUT_OF_DISK_SPACE, message: "x".into() });
+        assert_eq!(error::code_of(&full), Some(error::OUT_OF_DISK_SPACE));
+    }
+
+    #[test]
+    fn a_read_out_without_its_result_or_with_a_failure_ends_the_statement() {
+        let (codec, _) = encoded(&batch(1, "x"));
+        let mut reader = SpillReader::new(SpillFile(4), 1);
+        assert!(!reader.is_waiting());
+        assert!(matches!(
+            reader.advance(&codec, None),
+            Ok(ReadStep::Io(IoRequest::SpillRead { .. }))
+        ));
+        assert!(reader.is_waiting());
+        assert!(matches!(reader.advance(&codec, None), Err(SqlError::Internal(_))));
+        let mut reader = SpillReader::new(SpillFile(4), 1);
+        reader.advance(&codec, None).expect("a read");
+        let full = IoResult::Failed { code: error::OUT_OF_DISK_SPACE, message: "full".into() };
+        let error = reader.advance(&codec, Some(full)).expect_err("failed");
+        assert_eq!(error::code_of(&error), Some(error::OUT_OF_DISK_SPACE));
+    }
+
+    #[test]
+    fn a_file_that_ends_in_the_middle_of_a_row_is_an_internal_error() {
+        let (codec, bytes) = encoded(&batch(2, "row"));
+        let cut = bytes[..bytes.len() - 1].to_vec();
+        let mut reader = SpillReader::new(SpillFile(5), 1);
+        assert!(matches!(reader.advance(&codec, None), Ok(ReadStep::Io(_))));
+        let first = reader.advance(&codec, Some(IoResult::Bytes(cut))).expect("the whole row");
+        assert!(matches!(first, ReadStep::Batch(Some(ref b)) if b.num_rows() == 1));
+        let error = reader.advance(&codec, None).expect_err("the last row is cut");
+        assert_eq!(error::code_of(&error), Some(error::INTERNAL_ERROR));
+    }
+
+    #[test]
+    fn a_reader_of_no_chunks_removes_its_file_and_stays_done() {
+        let (codec, _) = encoded(&batch(1, "x"));
+        let mut reader = SpillReader::new(SpillFile(6), 0);
+        let step = reader.advance(&codec, None).expect("a delete");
+        assert!(matches!(step, ReadStep::Io(IoRequest::SpillDelete { file: SpillFile(6) })));
+        assert!(matches!(reader.advance(&codec, Some(IoResult::Deleted)), Ok(ReadStep::Done)));
+        assert!(matches!(reader.advance(&codec, None), Ok(ReadStep::Done)), "still done");
+    }
+
+    #[test]
+    fn a_reader_asked_for_no_rows_still_gives_one_at_a_time() {
+        let (out, _) = round_trip_by(&batch(5, "x"), 0);
+        assert_eq!(out.len(), 5);
+        assert!(out.iter().all(|b| b.num_rows() == 1));
+    }
+
+    #[test]
+    fn rows_from_another_node_are_checked_whole() {
+        let (codec, bytes) = encoded(&batch(3, "row"));
+        codec.check_rows(&bytes).expect("whole rows");
+        codec.check_rows(&[]).expect("no rows");
+        let short_head = &bytes[..2];
+        assert_eq!(
+            error::code_of(&codec.check_rows(short_head).expect_err("a cut length")),
+            Some(1)
+        );
+        let short_row = &bytes[..bytes.len() - 1];
+        assert!(codec.check_rows(short_row).is_err(), "a length past the bytes");
+        let mut garbage = 3_u32.to_le_bytes().to_vec();
+        garbage.extend_from_slice(&[0xff, 0xff, 0xff]);
+        assert!(codec.check_rows(&garbage).is_err(), "a row that is not one");
+    }
 }

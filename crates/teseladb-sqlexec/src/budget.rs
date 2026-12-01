@@ -102,4 +102,39 @@ mod tests {
         budget.charge(usize::MAX / 2, usize::MAX / 2);
         assert!(!budget.is_exhausted());
     }
+
+    #[test]
+    fn fewer_bytes_than_a_block_cost_nothing_beyond_their_row() {
+        assert_eq!(Budget::cost(0, BYTES_PER_UNIT - 1), 0);
+        assert_eq!(Budget::cost(2, BYTES_PER_UNIT * 2 - 1), 3);
+    }
+
+    #[test]
+    fn a_step_past_its_budget_has_nothing_left_and_stays_exhausted() {
+        let mut budget = Budget::new(3);
+        budget.charge(10, BYTES_PER_UNIT);
+        assert_eq!(budget.spent(), 11);
+        assert_eq!(budget.remaining(), 0, "never below zero");
+        assert!(budget.is_exhausted());
+        assert_eq!((budget.rows(), budget.bytes()), (10, BYTES_PER_UNIT as u64));
+    }
+
+    #[test]
+    fn a_budget_of_no_units_is_exhausted_before_its_first_row() {
+        let budget = Budget::new(0);
+        assert!(budget.is_exhausted());
+        assert_eq!(budget.remaining(), 0);
+    }
+
+    #[test]
+    fn the_spent_units_saturate_instead_of_wrapping() {
+        let mut budget = Budget::new(5);
+        budget.charge_units(u64::MAX);
+        budget.charge_units(1);
+        assert_eq!(budget.spent(), u64::MAX);
+        assert!(budget.is_exhausted());
+        let mut unlimited = Budget::unlimited();
+        unlimited.charge_units(u64::MAX);
+        assert!(unlimited.is_exhausted(), "an unlimited budget is spent by its whole range");
+    }
 }
