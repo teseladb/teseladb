@@ -57,6 +57,37 @@ fn range(start: &str, end: &str, replicas: &[u64]) -> Group0Command {
     }
 }
 
+/// A replica restored from a snapshot whose state runs past the snapshot's index is handed the
+/// entries up to that state again: they only leave `applied` where it is and act on nothing,
+/// and the first entry past the state applies as usual.
+#[test]
+fn entries_at_or_below_a_restored_state_are_not_applied_again() {
+    let mut sm = cluster(2);
+    assert!(matches!(run(&mut sm, range("a", "m", &[1, 2])), Group0Result::Range(_)));
+    let at = sm.applied_index();
+    let mut back = Group0Sm::default();
+    back.restore(&sm.snapshot()).unwrap();
+    assert_eq!(back.applied_index(), at);
+    let before = back.clone();
+    let ctx = |index: u64| ApplyCtx {
+        group: GroupId(0),
+        index,
+        term: 1,
+        ts: teseladb_hlc::Hlc { physical: 9_000 + index, logical: 0 },
+    };
+    // Applied again, each would create a range or move the cluster's time.
+    let tick = Group0Command::ClusterTick { cluster_time_ms: 9_999 };
+    for index in [at - 1, at] {
+        for cmd in [range("m", "z", &[1, 2]), tick.clone()] {
+            let again = back.apply(&cmd.encode(), &ctx(index)).unwrap();
+            assert_eq!(again, Group0Result::Ok);
+            assert_eq!(back, before, "entry {index} acted again");
+        }
+    }
+    assert!(matches!(run(&mut back, range("m", "z", &[1, 2])), Group0Result::Range(_)));
+    assert_eq!(back.applied_index(), at + 1);
+}
+
 #[test]
 fn nothing_before_bootstrap_and_bootstrap_once() {
     let mut sm = Group0Sm::default();

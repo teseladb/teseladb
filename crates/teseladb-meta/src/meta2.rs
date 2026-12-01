@@ -775,6 +775,12 @@ impl StateMachine for Meta2Sm {
     type Output = Group0Result;
 
     fn apply(&mut self, payload: &[u8], ctx: &ApplyCtx) -> Result<Group0Result, ApplyError> {
+        // An entry at or below the state it holds (a restored snapshot whose state runs past
+        // the snapshot's index, which Raft hands those entries out again from) is in that
+        // state already: applied again, an order would act twice.
+        if ctx.index <= self.applied {
+            return Ok(Group0Result::Ok);
+        }
         let cmd = Meta2Command::decode(payload).map_err(|e| ApplyError(format!("{e:?}")))?;
         self.applied = ctx.index;
         self.time_ms = self.time_ms.max(ctx.ts.physical);
