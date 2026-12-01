@@ -323,7 +323,7 @@ impl Run {
         self.check("every node writes column pieces (pinned)", Expect::Sql)?;
         self.write_many(Node(1), "cols", 3 * 4096)?;
         for node in nodes() {
-            Client::connect(addr(node), READY)?.ok(DB, Document::new().with("compact", "cols"))?;
+            Client::connect(addr(node), READY)?.ok(DB, compact("cols"))?;
         }
         let down = || {
             Document::new()
@@ -365,6 +365,12 @@ enum Expect {
     NoSql,
     /// The statement's rows.
     Sql,
+}
+
+/// `compact` of `coll` on a node, forced: a node that leads ranges refuses it otherwise (code 20),
+/// and here every node has to rewrite its files.
+fn compact(coll: &str) -> Document {
+    Document::new().with("compact", coll).with("force", true)
 }
 
 /// The code the `sql` command is refused with, while some node runs 0.2.2, by a node that runs
@@ -433,6 +439,13 @@ mod tests {
         assert_eq!(refusal_of("0.2.2"), COMMAND_NOT_FOUND);
         assert_eq!(refusal_of("0.3.0"), COMMAND_NOT_SUPPORTED);
         assert_eq!(refusal_of("0.3.0+pieces"), COMMAND_NOT_SUPPORTED);
+    }
+
+    #[test]
+    fn the_compaction_is_forced_on_every_node_leaders_included() {
+        let c = compact("cols");
+        assert_eq!(c.get("compact"), Some(&Value::from("cols")));
+        assert_eq!(c.get("force"), Some(&Value::Boolean(true)));
     }
 
     #[test]
