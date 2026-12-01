@@ -811,6 +811,36 @@ fn a_replica_takes_no_order_until_it_applies_the_seed_entry() {
     assert_eq!(r, Meta2Sm { applied: r.applied, time_ms: r.time_ms, ..before });
 }
 
+/// A replica restored from a snapshot whose state runs past the snapshot's index is handed the
+/// entries up to that state again: they only leave `applied` where it is and act on nothing,
+/// and the first entry past the state applies as usual.
+#[test]
+fn entries_at_or_below_a_restored_state_are_not_applied_again() {
+    let (_, _, high) = seeded();
+    let mut r = Meta2Sm::new(high.group);
+    assert_eq!(run2(&mut r, Meta2Sm::seed_command(&high)), Group0Result::Ok);
+    let hint = |node, term| Group0Command::SetLeaderHint {
+        group: GroupId(3),
+        node: NodeId(node),
+        term,
+    };
+    assert_eq!(run2(&mut r, d(hint(1, 2))), Group0Result::Ok);
+    let at = r.applied_index();
+    let mut back = Meta2Sm::new(high.group);
+    back.restore(&r.snapshot()).unwrap();
+    assert_eq!(back.applied_index(), at);
+    let before = back.clone();
+    for index in [at - 1, at] {
+        // A later term: applied again, it would move the range's leader term.
+        let again = back.apply(&d(hint(1, 3)).encode(), &ctx(index)).unwrap();
+        assert_eq!(again, Group0Result::Ok);
+        assert_eq!(back, before, "entry {index} acted again");
+    }
+    assert_eq!(run2(&mut back, d(hint(1, 3))), Group0Result::Ok);
+    assert_eq!(back.applied_index(), at + 1);
+    assert_ne!(back, before, "the entry past the state applies");
+}
+
 #[test]
 fn any_copy_of_group0_builds_the_same_meta2_range_until_it_drops_its_interval() {
     let (mut sm, m1, _) = handed_off();

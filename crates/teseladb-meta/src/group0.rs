@@ -1264,6 +1264,13 @@ impl StateMachine for Group0Sm {
     type Output = Group0Result;
 
     fn apply(&mut self, payload: &[u8], ctx: &ApplyCtx) -> Result<Group0Result, ApplyError> {
+        // An entry at or below the state it holds (a restored snapshot whose state runs past
+        // the snapshot's index, which Raft hands those entries out again from) is in that
+        // state already: applied again, a command would act twice (a node or range created
+        // twice, an identifier given out twice).
+        if ctx.index <= self.applied {
+            return Ok(Group0Result::Ok);
+        }
         let cmd = Group0Command::decode(payload).map_err(|e| ApplyError(format!("{e:?}")))?;
         self.applied = ctx.index;
         // The first mark this copy sees after a snapshot that did not know its marks: the
