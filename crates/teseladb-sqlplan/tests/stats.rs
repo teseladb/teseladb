@@ -71,3 +71,51 @@ fn a_field_a_range_does_not_know_is_unknown_for_the_table() {
     // A column no range has statistics for is unknown too.
     assert_eq!(stats.column_statistics[2].distinct_count, Precision::Absent);
 }
+
+#[test]
+fn a_figure_one_range_lacks_is_unknown_while_the_others_stay() {
+    let partial = FieldStatistics {
+        distinct: None,
+        nulls: Some(2),
+        min: None,
+        max: Some(ScalarValue::from("Zamora")),
+    };
+    let stats = table_statistics(
+        &schema(),
+        &[range(100, Some(city(10, 5, "Bilbao", "Madrid"))), range(50, Some(partial))],
+    );
+    let city = &stats.column_statistics[1];
+    assert_eq!(city.null_count, Precision::Inexact(7));
+    assert_eq!(city.min_value, Precision::Absent, "one range has no least value");
+    assert_eq!(city.max_value, Precision::Inexact(ScalarValue::from("Zamora")));
+    assert_eq!(city.distinct_count, Precision::Absent);
+}
+
+#[test]
+fn bounds_that_do_not_compare_give_no_bound() {
+    let numbers = FieldStatistics {
+        distinct: Some(1),
+        nulls: Some(0),
+        min: Some(ScalarValue::Int64(Some(1))),
+        max: Some(ScalarValue::Int64(Some(9))),
+    };
+    let stats = table_statistics(
+        &schema(),
+        &[range(10, Some(city(1, 0, "A", "B"))), range(10, Some(numbers))],
+    );
+    let city = &stats.column_statistics[1];
+    assert_eq!(city.min_value, Precision::Absent);
+    assert_eq!(city.max_value, Precision::Absent);
+    assert_eq!(city.null_count, Precision::Inexact(0));
+}
+
+#[test]
+fn one_range_gives_its_own_figures_as_estimates() {
+    let stats = table_statistics(&schema(), &[range(7, Some(city(3, 1, "Leon", "Soria")))]);
+    let city = &stats.column_statistics[1];
+    assert_eq!(stats.num_rows, Precision::Inexact(7));
+    assert_eq!(city.distinct_count, Precision::Inexact(3));
+    assert_eq!(city.null_count, Precision::Inexact(1));
+    assert_eq!(city.min_value, Precision::Inexact(ScalarValue::from("Leon")));
+    assert_eq!(city.sum_value, Precision::Absent);
+}
