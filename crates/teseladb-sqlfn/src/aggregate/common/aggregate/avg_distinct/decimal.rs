@@ -137,6 +137,7 @@ where
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     #![expect(
         clippy::large_digit_groups,

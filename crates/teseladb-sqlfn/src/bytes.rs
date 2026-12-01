@@ -117,6 +117,7 @@ pub mod memmem {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::memmem::{Finder, FinderRev, find};
     use super::{memchr, memchr_iter, memrchr_iter};

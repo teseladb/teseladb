@@ -100,6 +100,7 @@ impl ScalarUDFImpl for VersionFunc {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use super::*;
     use std::rc::Rc;

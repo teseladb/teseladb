@@ -338,6 +338,7 @@ where
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::scalar::unicode::find_in_set::FindInSetFunc;
     use crate::scalar::utils::test::test_function;

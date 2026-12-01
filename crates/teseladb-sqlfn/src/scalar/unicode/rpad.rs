@@ -74,6 +74,7 @@ impl ScalarUDFImpl for RPadFunc {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::array::{Array, StringArray};
     use teseladb_columns::datatypes::DataType::Utf8;

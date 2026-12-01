@@ -184,6 +184,7 @@ impl ScalarUDFImpl for ToHexFunc {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::array::{
         Int8Array, Int16Array, Int32Array, Int64Array, StringArray, UInt8Array, UInt16Array,

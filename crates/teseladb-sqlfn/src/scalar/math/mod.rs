@@ -249,6 +249,7 @@ make_math_unary_udf!(
 make_udf_function!(trunc::TruncFunc, trunc);
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod strict_tests {
     use super::*;
     use std::rc::Rc;
@@ -438,6 +439,7 @@ pub fn functions() -> Vec<Rc<ScalarUDF>> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::datatypes::DataType;
     use teseladb_sqlplan::common::ScalarValue;

@@ -295,6 +295,7 @@ macro_rules! izip {
 pub(crate) use izip;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{Either, Itertools};
 

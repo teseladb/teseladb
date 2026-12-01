@@ -127,6 +127,7 @@ fn datetime_to_time_nanos<Tz: TimeZone>(dt: &teseladb_columns::time::DateTime<Tz
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use std::rc::Rc;

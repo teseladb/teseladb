@@ -249,6 +249,7 @@ where
 
 /// These tests check cardinality estimates.
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{HyperLogLog, NUM_REGISTERS};
 

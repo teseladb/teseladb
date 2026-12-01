@@ -163,6 +163,7 @@ fn contains(args: &[ColumnarValue]) -> Result<ColumnarValue> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use super::ContainsFunc;
     use crate::scalar::expr_fn::contains;

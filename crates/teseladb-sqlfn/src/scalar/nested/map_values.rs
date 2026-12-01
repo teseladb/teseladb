@@ -123,6 +123,7 @@ fn get_map_values_field_as_list_field(map_type: &DataType) -> Result<FieldRef> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::scalar::nested::map_values::MapValuesFunc;
     use std::rc::Rc;

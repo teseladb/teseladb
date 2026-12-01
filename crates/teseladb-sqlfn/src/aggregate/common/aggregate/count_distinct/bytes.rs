@@ -142,6 +142,7 @@ impl Accumulator for BytesViewDistinctCountAccumulator {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::aggregate::common::binary_map::INITIAL_MAP_CAPACITY;

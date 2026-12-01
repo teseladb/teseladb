@@ -691,6 +691,7 @@ fn is_sorted(values: &[f64]) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

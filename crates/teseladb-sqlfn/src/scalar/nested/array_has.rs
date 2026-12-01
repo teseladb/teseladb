@@ -1140,6 +1140,7 @@ fn general_array_has_all_and_any_kernel(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::rc::Rc;
 

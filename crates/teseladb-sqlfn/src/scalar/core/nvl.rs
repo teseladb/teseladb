@@ -153,6 +153,7 @@ impl ScalarUDFImpl for NVLFunc {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::datatypes::DataType;
 

@@ -273,6 +273,7 @@ impl Signed for teseladb_columns::buffer::i256 {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{Float, Signed};
     use teseladb_columns::buffer::i256;

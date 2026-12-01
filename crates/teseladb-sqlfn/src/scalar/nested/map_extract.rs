@@ -160,6 +160,7 @@ fn map_extract_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use teseladb_columns::array::{Float64Array, Int32Array, NullArray, StructArray};

@@ -175,6 +175,7 @@ impl ScalarUDFImpl for ToDateFunc {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::ToDateFunc;
     use std::rc::Rc;
