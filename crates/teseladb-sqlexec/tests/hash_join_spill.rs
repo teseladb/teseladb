@@ -190,6 +190,39 @@ fn a_heavy_key_on_either_side_is_joined_in_chunks_without_passing_the_limit() {
     assert_joins_under_the_limit("heavy key", &left, &right);
 }
 
+/// The bytes the join of `left` and `right`, building its right side under the limit [`LIMIT`], writes to the
+/// temporary store.
+fn spilled_bytes(left: &[Option<i64>], right: &[Option<i64>]) -> u64 {
+    let tight = env().with_operator_memory_limit(LIMIT);
+    let mut node = join(JoinType::Inner, left, right, BuildSide::Right, false);
+    let mut driver = Driver::new(&tight, Budget::unlimited);
+    driver.run(&mut node).expect("the join runs");
+    assert_eq!(driver.store.open_files(), 0, "a file was left");
+    driver.store.written_bytes
+}
+
+#[test]
+fn null_keys_dealt_among_the_stretches_do_not_keep_a_heavy_key_from_its_chunks() {
+    // 10,000 build rows of key 7, which no split divides. The null keys dealt in turn among the stretches of each
+    // split land beside them too: counted as divided, the heavy rows would be written again at every level until the
+    // nulls run out, instead of being joined in chunks after the first split.
+    let left: Vec<Option<i64>> =
+        (0..500).map(|i| Some(if i % 5 == 0 { 7 } else { i + 100 })).collect();
+    let heavy: Vec<Option<i64>> = std::iter::repeat_n(Some(7), 10_000).collect();
+    let with_nulls: Vec<Option<i64>> =
+        heavy.iter().copied().chain(std::iter::repeat_n(None, 400)).collect();
+
+    let alone = spilled_bytes(&left, &heavy);
+    let beside_nulls = spilled_bytes(&left, &with_nulls);
+
+    // The nulls add about 4 % of rows; each level written again would add the heavy rows once more.
+    assert!(
+        beside_nulls * 4 < alone * 5,
+        "{beside_nulls} bytes spilled with 400 null keys against {alone} without them"
+    );
+    assert_joins_under_the_limit("heavy key beside null keys", &left, &with_nulls);
+}
+
 #[test]
 fn skewed_keys_are_split_level_after_level_and_the_heaviest_joined_in_chunks() {
     // Half the left rows have one of three keys, about 2,000 rows each, more than the limit holds; the rest spread.
