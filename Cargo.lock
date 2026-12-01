@@ -522,6 +522,7 @@ dependencies = [
  "teseladb-columns",
  "teseladb-hash",
  "teseladb-mql",
+ "teseladb-names",
  "teseladb-sqlfn",
  "teseladb-sqlparse",
  "teseladb-sqlplan",
