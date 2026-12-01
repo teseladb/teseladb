@@ -1322,6 +1322,70 @@ pub(crate) mod tests {
         TestTreeNode::new(vec![node_i], "j".to_string())
     }
 
+    #[test]
+    fn containers_of_nodes_visit_and_rewrite_each_of_their_elements() -> Result<()> {
+        use crate::common::tree_node::TransformedResult;
+        let leaf = TestTreeNode::new_leaf;
+        let mut seen = vec![];
+        let shared = Rc::new(vec![leaf(1), leaf(2)]);
+        shared.apply_elements(|n| {
+            seen.push(n.data);
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        let three = (leaf(3), leaf(4), leaf(5));
+        three.apply_elements(|n| {
+            seen.push(n.data);
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        let four = (leaf(6), leaf(7), leaf(8), leaf(9));
+        four.apply_elements(|n| {
+            seen.push(n.data);
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(seen, (1..=9).collect::<Vec<_>>());
+
+        let map: HashMap<&str, TestTreeNode<i32>> =
+            [("a", leaf(10)), ("b", leaf(20))].into_iter().collect();
+        let mut total = 0;
+        map.apply_elements(|n| {
+            total += n.data;
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(total, 30);
+        let doubled = map.clone().map_elements(|n| Ok(Transformed::yes(leaf(n.data * 2))))?;
+        assert!(doubled.transformed);
+        assert_eq!((doubled.data["a"].data, doubled.data["b"].data), (20, 40));
+        // Stopping at the first element leaves the other as it was.
+        let stopped = map.map_elements(|n| Ok(Transformed::complete(leaf(n.data + 1))))?;
+        assert_eq!(stopped.tnr, TreeNodeRecursion::Stop);
+        let sum: i32 = stopped.data.values().map(|n| n.data).sum();
+        assert_eq!(sum, 31);
+
+        let result: Result<Transformed<i32>> = Ok(Transformed::complete(1));
+        assert!(result.transformed()?);
+        let result: Result<Transformed<i32>> = Ok(Transformed::no(1));
+        assert_eq!(result.tnr()?, TreeNodeRecursion::Continue);
+        Ok(())
+    }
+
+    #[test]
+    fn a_visitor_that_only_looks_on_the_way_up_goes_down_through_every_node() -> Result<()> {
+        struct Ups(Vec<String>);
+        impl<'n> TreeNodeVisitor<'n> for Ups {
+            type Node = TestTreeNode<String>;
+            fn f_up(&mut self, node: &'n Self::Node) -> Result<TreeNodeRecursion> {
+                self.0.push(node.data.clone());
+                Ok(TreeNodeRecursion::Continue)
+            }
+        }
+        let mut ups = Ups(vec![]);
+        test_tree().visit(&mut ups)?;
+        assert_eq!(ups.0.first().map(String::as_str), Some("b"));
+        assert_eq!(ups.0.last().map(String::as_str), Some("j"));
+        assert_eq!(ups.0.len(), 10);
+        Ok(())
+    }
+
     // Continue on all nodes
     // Expected visits in a combined traversal
     fn all_visits() -> Vec<String> {

@@ -73,7 +73,7 @@ use teseladb_columns::compute::kernels::numeric::{
 use teseladb_columns::datatypes::{
     ArrowDictionaryKeyType, ArrowNativeType, ArrowTimestampType, DataType, Date32Type, Date64Type,
     Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, DecimalType, Field, FieldRef,
-    Float32Type, Int8Type, Int16Type, Int32Type, Int64Type, IntervalDayTime, IntervalDayTimeType,
+    Int8Type, Int16Type, Int32Type, Int64Type, IntervalDayTime, IntervalDayTimeType,
     IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, IntervalYearMonthType,
     MAX_DECIMAL32_FOR_EACH_PRECISION, MAX_DECIMAL64_FOR_EACH_PRECISION,
     MAX_DECIMAL128_FOR_EACH_PRECISION, MAX_DECIMAL256_FOR_EACH_PRECISION,
@@ -5584,12 +5584,6 @@ pub trait ScalarType<T: ArrowNativeType> {
     fn scalar(r: Option<T>) -> ScalarValue;
 }
 
-impl ScalarType<f32> for Float32Type {
-    fn scalar(r: Option<f32>) -> ScalarValue {
-        ScalarValue::Float32(r)
-    }
-}
-
 impl ScalarType<i64> for TimestampSecondType {
     fn scalar(r: Option<i64>) -> ScalarValue {
         ScalarValue::TimestampSecond(r, None)
@@ -5614,17 +5608,31 @@ impl ScalarType<i64> for TimestampNanosecondType {
     }
 }
 
-impl ScalarType<i32> for Date32Type {
-    fn scalar(r: Option<i32>) -> ScalarValue {
-        ScalarValue::Date32(r)
-    }
-}
-
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn each_timestamp_unit_makes_its_scalar_without_a_zone() {
+        assert_eq!(
+            TimestampSecondType::scalar(Some(1)),
+            ScalarValue::TimestampSecond(Some(1), None)
+        );
+        assert_eq!(
+            TimestampMillisecondType::scalar(Some(2)),
+            ScalarValue::TimestampMillisecond(Some(2), None)
+        );
+        assert_eq!(
+            TimestampMicrosecondType::scalar(None),
+            ScalarValue::TimestampMicrosecond(None, None)
+        );
+        assert_eq!(
+            TimestampNanosecondType::scalar(Some(4)),
+            ScalarValue::TimestampNanosecond(Some(4), None)
+        );
+    }
     use crate::common::cast::{
         as_large_list_view_array, as_list_array, as_map_array, as_struct_array,
     };

@@ -340,3 +340,118 @@ impl<T: UserDefinedLogicalNodeCore> UserDefinedLogicalNode for T {
 fn get_all_columns_from_schema(schema: &DFSchema) -> HashSet<String> {
     schema.fields().iter().map(|f| f.name().clone()).collect()
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+    use teseladb_columns::datatypes::{DataType, Field, Schema};
+
+    /// A node with only what the core trait asks for: everything else is its defaults.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct Mark {
+        schema: DFSchemaRef,
+        mark: u8,
+    }
+
+    impl PartialOrd for Mark {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            self.mark.partial_cmp(&other.mark)
+        }
+    }
+
+    impl UserDefinedLogicalNodeCore for Mark {
+        fn name(&self) -> &str {
+            "Mark"
+        }
+
+        fn inputs(&self) -> Vec<&LogicalPlan> {
+            vec![]
+        }
+
+        fn schema(&self) -> &DFSchemaRef {
+            &self.schema
+        }
+
+        fn expressions(&self) -> Vec<Expr> {
+            vec![]
+        }
+
+        fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "Mark: {}", self.mark)
+        }
+
+        fn with_exprs_and_inputs(
+            &self,
+            _exprs: Vec<Expr>,
+            _inputs: Vec<LogicalPlan>,
+        ) -> Result<Self> {
+            Ok(Self { schema: Rc::clone(&self.schema), mark: self.mark + 1 })
+        }
+    }
+
+    fn mark(mark: u8) -> Rc<dyn UserDefinedLogicalNode> {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+        let schema = Rc::new(DFSchema::try_from(schema).expect("one field"));
+        Rc::new(Mark { schema, mark })
+    }
+
+    #[test]
+    fn a_node_of_the_core_trait_is_a_whole_user_defined_node_with_safe_defaults() -> Result<()> {
+        let node = mark(1);
+        assert_eq!(node.name(), "Mark");
+        assert!(node.inputs().is_empty() && node.expressions().is_empty());
+        assert_eq!(node.schema().fields().len(), 1);
+        node.check_invariants(InvariantLevel::Executable)?;
+        assert!(node.prevent_predicate_push_down_columns().contains("a"));
+        assert_eq!(node.necessary_children_exprs(&[0]), None);
+        assert!(!node.supports_limit_pushdown());
+        let next = node.with_exprs_and_inputs(vec![], vec![])?;
+        assert!(next.as_any().downcast_ref::<Mark>().is_some_and(|m| m.mark == 2));
+        assert!(*node == *mark(1) && *node != *next);
+        assert_eq!(node.partial_cmp(&next), Some(Ordering::Less));
+        let other: Rc<dyn UserDefinedLogicalNode> = Rc::new(Other);
+        assert!(*node != *other && node.dyn_ord(other.as_ref()).is_none());
+        let hash = |n: &Rc<dyn UserDefinedLogicalNode>| {
+            let mut hasher = std::hash::DefaultHasher::new();
+            n.as_ref().hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(hash(&node), hash(&mark(1)));
+        Ok(())
+    }
+
+    /// Another kind of node, never equal to a [`Mark`].
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Hash)]
+    struct Other;
+
+    impl UserDefinedLogicalNodeCore for Other {
+        fn name(&self) -> &str {
+            "Other"
+        }
+
+        fn inputs(&self) -> Vec<&LogicalPlan> {
+            vec![]
+        }
+
+        fn schema(&self) -> &DFSchemaRef {
+            DFSchema::empty_ref()
+        }
+
+        fn expressions(&self) -> Vec<Expr> {
+            vec![]
+        }
+
+        fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "Other")
+        }
+
+        fn with_exprs_and_inputs(
+            &self,
+            _exprs: Vec<Expr>,
+            _inputs: Vec<LogicalPlan>,
+        ) -> Result<Self> {
+            Ok(Self)
+        }
+    }
+}
