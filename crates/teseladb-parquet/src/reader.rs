@@ -101,8 +101,9 @@ impl Reader {
     ///
     /// When a buffer's length is not its range's.
     pub fn push(&mut self, ranges: Vec<Range<u64>>, data: Vec<Bytes>) -> Result<()> {
+        // The decoder is dropped when the metadata is decoded: while it is there, the footer is what is pushed.
         match &mut self.decoder {
-            Some(decoder) if self.metadata.is_none() => decoder.push_ranges(ranges, data),
+            Some(decoder) => decoder.push_ranges(ranges, data),
             _ => self.chunks.push_ranges(ranges, data),
         }
     }

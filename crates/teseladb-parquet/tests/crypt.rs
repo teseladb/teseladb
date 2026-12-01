@@ -71,6 +71,11 @@ fn an_objects_header_names_the_archive_key_that_sealed_it() {
     let opened = open(&ring, b"o", &object).unwrap();
     assert_eq!(read(&opened, &object, 0..10), plain(10));
     assert!(teseladb_parquet::crypt::key_id(&plain(HEADER_LEN)).is_err());
+    // A header cut short, or of another version, names no key.
+    assert!(teseladb_parquet::crypt::key_id(&object[..HEADER_LEN - 1]).is_err());
+    let mut other_version = object[..HEADER_LEN].to_vec();
+    other_version[4] = other_version[4].wrapping_add(1);
+    assert!(teseladb_parquet::crypt::key_id(&other_version).is_err());
 }
 
 #[test]
