@@ -308,9 +308,43 @@ pub(super) fn piece_count(
     {
         return None;
     }
-    let (coll, (start, end)) = documents_of(backend, spec)?;
+    let (coll, docs) = documents_of(backend, spec)?;
+    let (coll, (start, end)) = partition_documents(backend, (coll, docs), &piece.start);
     let span = (piece.start.as_slice(), piece.end.as_slice());
     backend.range_count_at(coll, (span, (start.as_slice(), end.as_slice())), mark)
+}
+
+/// Bytes of `01 · tenant` before a data key's collection number.
+const NUMBER_AT: usize = 5;
+
+/// The collection number of data key `key`; `None` for a key outside the data.
+fn number_of_key(key: &[u8]) -> Option<u32> {
+    if key.first() != Some(&teseladb_keys::space::DATA) {
+        return None;
+    }
+    let bytes: [u8; 4] = key.get(NUMBER_AT..NUMBER_AT + 4)?.try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
+}
+
+/// The collection (tenant and number) and the document keys a piece that starts at `start` counts: those of the
+/// collection's first number `first` as the catalogue gives them, or, for a collection spread over partitions (003
+/// FR-012, D-186) and a piece of another partition, that partition's number and documents. A range keeps the count of
+/// each partition's documents under the partition's own number, so the first number's would count none of them.
+fn partition_documents(
+    backend: &mut ServerBackend,
+    first: ((u32, u32), (Vec<u8>, Vec<u8>)),
+    start: &[u8],
+) -> ((u32, u32), (Vec<u8>, Vec<u8>)) {
+    let ((tenant, number), _) = first;
+    let partition = number_of_key(start).filter(|&n| {
+        n != number && backend.partitions_at(tenant, number).is_some_and(|p| p.contains(n))
+    });
+    let Some(partition) = partition else { return first };
+    let prefix = |index: u32| {
+        teseladb_keys::KeyBuilder::index_prefix(tenant, partition, index).as_bytes().to_vec()
+    };
+    let documents = teseladb_keys::DOCUMENTS;
+    ((tenant, partition), (prefix(documents), prefix(documents + 1)))
 }
 
 /// The operators of `piece` answered from the count of its range ([`piece_count`]): one batch of the states of the
@@ -426,6 +460,22 @@ mod tests {
             true,
         )]);
         assert!(!columns_serve(&sub));
+    }
+
+    #[test]
+    fn a_data_key_carries_the_number_of_its_partition() {
+        let partitions = teseladb_keys::partition::Partitions::new(40, 4);
+        let key = |number: u32| {
+            teseladb_keys::KeyBuilder::index_prefix(7, number, teseladb_keys::DOCUMENTS)
+                .as_bytes()
+                .to_vec()
+        };
+        for number in partitions.numbers() {
+            assert_eq!(number_of_key(&key(number)), Some(number));
+        }
+        assert_eq!(number_of_key(&[]), None, "no key");
+        assert_eq!(number_of_key(&[teseladb_keys::space::DATA, 0, 0]), None, "a short key");
+        assert_eq!(number_of_key(&[0, 0, 0, 0, 7, 0, 0, 0, 40]), None, "a key outside the data");
     }
 
     #[test]
