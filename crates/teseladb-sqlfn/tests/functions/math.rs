@@ -124,6 +124,46 @@ fn round_refuses_an_integer_that_leaves_its_type() {
 }
 
 #[test]
+fn iszero_tells_zero_from_the_rest_for_every_kind_of_number() -> Result<()> {
+    let iszero = math::iszero();
+    let mut kinds: Vec<DataType> = INTEGERS.to_vec();
+    kinds.extend([DataType::Float32, DataType::Float64]);
+    let mut values: Vec<(ScalarValue, ScalarValue, ScalarValue)> = kinds
+        .iter()
+        .map(|kind| {
+            (as_type(0, kind), as_type(7, kind), ScalarValue::try_from(kind).expect("a null"))
+        })
+        .collect();
+    for (width, _) in WIDTHS {
+        values.push((
+            decimal(width, Some(0), 9, 2),
+            decimal(width, Some(700), 9, 2),
+            decimal(width, None, 9, 2),
+        ));
+    }
+    for (zero, seven, null) in values {
+        let what = format!("{:?}", zero.data_type());
+        let column =
+            call(&iszero, vec![array(vec![zero.clone(), seven.clone(), null.clone()])], 3)?;
+        assert_eq!(
+            rows(&column),
+            vec![
+                ScalarValue::Boolean(Some(true)),
+                ScalarValue::Boolean(Some(false)),
+                ScalarValue::Boolean(None)
+            ],
+            "{what}"
+        );
+        for (value, expected) in [(zero, Some(true)), (seven, Some(false)), (null, None)] {
+            let one = invoke(&iszero, vec![scalar(value)], 1)?;
+            let ColumnarValue::Scalar(one) = one else { panic!("a scalar") };
+            assert_eq!(one, ScalarValue::Boolean(expected), "{what}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn round_takes_floats_to_their_places() -> Result<()> {
     let round = math::round();
     assert_eq!(round_scalar(ScalarValue::Float32(Some(1.25)), 1)?, ScalarValue::Float32(Some(1.3)));
