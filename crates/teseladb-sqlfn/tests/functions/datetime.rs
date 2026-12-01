@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use teseladb_columns::compute::SortOptions;
-use teseladb_columns::datatypes::DataType;
+use teseladb_columns::datatypes::{DataType, IntervalMonthDayNano};
 use teseladb_columns::time::{TimeZone, Utc};
 use teseladb_sqlfn::scalar::datetime;
 use teseladb_sqlfn::scalar::datetime::to_timestamp::{
@@ -174,6 +174,51 @@ fn date_trunc_takes_its_granularity_as_any_text_and_refuses_the_rest() -> Result
         1,
     )?;
     assert_eq!(scalar_result(null_value), ScalarValue::TimestampSecond(None, None));
+    Ok(())
+}
+
+#[test]
+fn date_bin_puts_times_of_day_into_quarter_hours() -> Result<()> {
+    let bin = datetime::date_bin();
+    let quarter = scalar(ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(
+        0,
+        0,
+        900_000_000_000,
+    ))));
+    // 03:25:45.123456789 falls into the quarter that starts at 03:15.
+    let cases = [
+        (ScalarValue::Time32Second(Some(12_345)), ScalarValue::Time32Second(Some(11_700))),
+        (
+            ScalarValue::Time32Millisecond(Some(12_345_123)),
+            ScalarValue::Time32Millisecond(Some(11_700_000)),
+        ),
+        (
+            ScalarValue::Time64Microsecond(Some(12_345_123_456)),
+            ScalarValue::Time64Microsecond(Some(11_700_000_000)),
+        ),
+        (
+            ScalarValue::Time64Nanosecond(Some(12_345_123_456_789)),
+            ScalarValue::Time64Nanosecond(Some(11_700_000_000_000)),
+        ),
+    ];
+    for (value, expected) in cases {
+        let one = invoke(&bin, vec![quarter.clone(), scalar(value.clone())], 1)?;
+        assert_eq!(scalar_result(one), expected, "{value:?}");
+        let column = call(&bin, vec![quarter.clone(), array(vec![value.clone()])], 1)?;
+        assert_eq!(rows(&column), vec![expected], "{value:?}");
+    }
+    let func = datetime::date_bin::DateBinFunc::new();
+    let order = SortProperties::Ordered(SortOptions::default());
+    let constant = ExprProperties::new_unknown().with_order(SortProperties::Singleton);
+    let ordered = ExprProperties::new_unknown().with_order(order);
+    assert_eq!(
+        func.output_ordering(&[constant.clone(), ordered.clone(), constant.clone()])?,
+        order
+    );
+    assert_eq!(
+        func.output_ordering(&[constant, ordered.clone(), ExprProperties::new_unknown()])?,
+        SortProperties::Unordered
+    );
     Ok(())
 }
 
