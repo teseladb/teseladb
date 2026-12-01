@@ -90,6 +90,114 @@ pub fn run(
     done
 }
 
+/// Fails when a decoder held more than `per_byte` bytes for each byte of its `input` bytes, plus `slack`, at once:
+/// what [`crate::peak_allocator!`] measured as `peak`. A decoder that reserves what a count or a length of its input says,
+/// before the bytes that hold them arrived, fails here.
+///
+/// # Panics
+///
+/// When `peak` passes the bound, naming `what` was decoded.
+pub fn assert_bounded(peak: usize, input: usize, per_byte: usize, slack: usize, what: &str) {
+    let most = input.saturating_mul(per_byte).saturating_add(slack);
+    assert!(
+        peak <= most,
+        "{what}: {peak} bytes held at once for {input} bytes of input (at most {most})"
+    );
+}
+
+/// Declares, in the test crate that calls it, a global allocator that counts the bytes each thread holds, and the
+/// function `peak_bytes(f)`, which gives what `f` gives and the most bytes the thread held at once while `f` ran,
+/// beyond those it held before: the fuzzing targets bound with it what a decoder allocates
+/// ([`assert_bounded`]). Bytes freed on another thread than the one that took them are not counted back there.
+#[macro_export]
+macro_rules! peak_allocator {
+    () => {
+        /// The counting allocator of the fuzzing targets (`teseladb_sqltest::peak_allocator!`).
+        #[allow(unsafe_code, reason = "a global allocator implements the unsafe trait GlobalAlloc")]
+        mod peak_allocator {
+            use std::alloc::{GlobalAlloc, Layout, System};
+            use std::cell::Cell;
+
+            std::thread_local! {
+                static LIVE: Cell<usize> = const { Cell::new(0) };
+                static PEAK: Cell<usize> = const { Cell::new(0) };
+            }
+
+            fn grow(bytes: usize) {
+                let _ = LIVE.try_with(|live| {
+                    let now = live.get().saturating_add(bytes);
+                    live.set(now);
+                    let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
+                });
+            }
+
+            fn shrink(bytes: usize) {
+                let _ = LIVE.try_with(|live| live.set(live.get().saturating_sub(bytes)));
+            }
+
+            /// The system's allocator, counting.
+            pub struct Counting;
+
+            // SAFETY: every call forwards to the system allocator with the arguments it received and returns what
+            // the system gave; the counters are thread-locals with a constant initializer and no destructor, read
+            // through `try_with`, so counting never allocates nor fails.
+            unsafe impl GlobalAlloc for Counting {
+                unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                    // SAFETY: forwarded as received.
+                    let ptr = unsafe { System.alloc(layout) };
+                    if !ptr.is_null() {
+                        grow(layout.size());
+                    }
+                    ptr
+                }
+
+                unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                    // SAFETY: forwarded as received.
+                    let ptr = unsafe { System.alloc_zeroed(layout) };
+                    if !ptr.is_null() {
+                        grow(layout.size());
+                    }
+                    ptr
+                }
+
+                unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                    // SAFETY: forwarded as received.
+                    unsafe { System.dealloc(ptr, layout) };
+                    shrink(layout.size());
+                }
+
+                unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                    // SAFETY: forwarded as received.
+                    let moved = unsafe { System.realloc(ptr, layout, new_size) };
+                    if !moved.is_null() {
+                        shrink(layout.size());
+                        grow(new_size);
+                    }
+                    moved
+                }
+            }
+
+            #[global_allocator]
+            static COUNTING: Counting = Counting;
+
+            /// What `f` gives, and the most bytes this thread held at once while it ran, beyond those it held before.
+            pub fn peak_bytes<R>(f: impl FnOnce() -> R) -> (R, usize) {
+                let base = LIVE.with(Cell::get);
+                PEAK.with(|peak| peak.set(base));
+                let out = f();
+                let peak = PEAK.with(Cell::get);
+                (out, peak.saturating_sub(base))
+            }
+        }
+
+        #[allow(
+            unused_imports,
+            reason = "a target may bound what it decodes in a helper of its own"
+        )]
+        use peak_allocator::peak_bytes;
+    };
+}
+
 /// One of `items`, each as likely as another.
 ///
 /// # Panics
