@@ -78,6 +78,8 @@ pub struct ArchiveConfig {
     pub shared: Option<teseladb_crypto::at_rest::Encryption>,
     /// The archive keys this node took, shared by its job (which refreshes them) and its reads.
     pub keys: crate::archive_keys::KeyCell,
+    /// How the files are cut into row groups and pages: the archive's defaults, smaller in tests.
+    pub layout: FileLayout,
 }
 
 impl Default for ArchiveConfig {
@@ -90,6 +92,7 @@ impl Default for ArchiveConfig {
             encryption: None,
             shared: None,
             keys: crate::archive_keys::KeyCell::default(),
+            layout: FileLayout::default(),
         }
     }
 }
@@ -141,6 +144,8 @@ pub struct ArchiveJob {
     seen: BTreeMap<String, i64>,
     /// When the job first saw each dropped or purged manifest (a tombstone), by collection.
     dropped_seen: BTreeMap<u32, i64>,
+    /// How its files are cut into row groups and pages.
+    layout: FileLayout,
     /// What all passes did.
     pub total: PassReport,
 }
@@ -240,6 +245,7 @@ impl ArchiveJob {
             keys: crate::archive_keys::KeyCell::default(),
             seen: BTreeMap::new(),
             dropped_seen: BTreeMap::new(),
+            layout: FileLayout::default(),
             total: PassReport::default(),
         }
     }
@@ -263,6 +269,7 @@ impl ArchiveJob {
             url: cfg.url.clone(),
             shared: cfg.shared.clone(),
             keys: cfg.keys.clone(),
+            layout: cfg.layout,
             ..job
         })
     }

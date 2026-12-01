@@ -359,6 +359,9 @@ fn sql_over_released_windows_reads_what_the_mql_reads_read() {
         c.archive = Some(ArchiveConfig {
             url: format!("file://{}", store.0.display()),
             every: Duration::from_millis(100),
+            // Row groups of 50 rows: the file of the 300 released documents has six, of which only the one of
+            // `_id` 7, once written again, holds a local key (T240).
+            layout: teseladb_sql::archive::file::FileLayout { row_group_rows: 50, page_rows: 10 },
             ..ArchiveConfig::default()
         });
     }
@@ -457,7 +460,11 @@ fn sql_over_released_windows_reads_what_the_mql_reads_read() {
         teseladb_server::sql_released::statistics_refused()
     );
     let (read_after, answered_after, _) = teseladb_server::sql_released::archive_row_groups();
-    assert!(answered_after > answered_before, "no row group answered beside the blocks");
+    assert!(
+        answered_after > answered_before,
+        "no row group answered beside the blocks; statistics refused by reason: {:?}",
+        teseladb_server::sql_released::statistics_refused()
+    );
     assert!(read_after > read_before, "the row group of `_id` 7 was not read");
 
     // EXPLAIN shows the archive part of the leaves.
