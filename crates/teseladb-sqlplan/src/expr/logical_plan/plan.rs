@@ -3004,16 +3004,6 @@ impl TableScanBuilder {
         self
     }
 
-    /// Set the statistics requests for the scan. See
-    /// [`TableScan::statistics_requests`].
-    pub fn with_statistics_requests(
-        mut self,
-        statistics_requests: BTreeSet<StatisticsRequest>,
-    ) -> Self {
-        self.statistics_requests = Box::new(statistics_requests);
-        self
-    }
-
     /// Build the [`TableScan`], deriving its `projected_schema` from the
     /// source schema and projection.
     pub fn build(self) -> Result<TableScan> {

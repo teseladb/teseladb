@@ -28,7 +28,6 @@ use crate::buffer::i256;
 use crate::compute::arith::arity::*;
 use crate::schema::*;
 use std::cmp::min;
-use std::rc::Rc;
 
 /// Returns the precision and scale of the result of a multiplication of two decimal types,
 /// and the divisor for fixed point multiplication.
@@ -49,40 +48,6 @@ fn get_fixed_point_info(
     let divisor = i256::from_i128(10).pow_wrapping((product_scale - required_scale) as u32);
 
     Ok((precision, product_scale, divisor))
-}
-
-/// Perform `left * right` operation on two decimal arrays. If either left or right value is
-/// null then the result is also null.
-///
-/// This performs decimal multiplication which allows precision loss if an exact representation
-/// is not possible for the result, according to the required scale. In the case, the result
-/// will be rounded to the required scale.
-///
-/// If the required scale is greater than the product scale, an error is returned.
-///
-/// This doesn't detect overflow. Once overflowing, the result will wrap around.
-///
-/// It is implemented for compatibility with precision loss `multiply` function provided by
-/// other data processing engines. For multiplication with precision loss detection, use
-/// `multiply_dyn` or `multiply_dyn_checked` instead.
-pub fn multiply_fixed_point_dyn(
-    left: &dyn Array,
-    right: &dyn Array,
-    required_scale: i8,
-) -> Result<ArrayRef, ArrowError> {
-    match (left.data_type(), right.data_type()) {
-        (DataType::Decimal128(_, _), DataType::Decimal128(_, _)) => {
-            let left = left.as_any().downcast_ref::<Decimal128Array>().unwrap();
-            let right = right.as_any().downcast_ref::<Decimal128Array>().unwrap();
-
-            multiply_fixed_point(left, right, required_scale).map(|a| Rc::new(a) as ArrayRef)
-        }
-        (_, _) => Err(ArrowError::CastError(format!(
-            "Unsupported data type {}, {}",
-            left.data_type(),
-            right.data_type()
-        ))),
-    }
 }
 
 /// Perform `left * right` operation on two decimal arrays. If either left or right value is

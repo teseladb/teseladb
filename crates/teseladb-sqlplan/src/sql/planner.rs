@@ -92,30 +92,6 @@ impl ParserOptions {
         self.enable_ident_normalization = value;
         self
     }
-
-    /// Sets the `support_varchar_with_length` option.
-    pub fn with_support_varchar_with_length(mut self, value: bool) -> Self {
-        self.support_varchar_with_length = value;
-        self
-    }
-
-    /// Sets the `map_string_types_to_utf8view` option.
-    pub fn with_map_string_types_to_utf8view(mut self, value: bool) -> Self {
-        self.map_string_types_to_utf8view = value;
-        self
-    }
-
-    /// Sets the `collect_spans` option.
-    pub fn with_collect_spans(mut self, value: bool) -> Self {
-        self.collect_spans = value;
-        self
-    }
-
-    /// Sets the `default_null_ordering` option.
-    pub fn with_default_null_ordering(mut self, value: NullOrdering) -> Self {
-        self.default_null_ordering = value;
-        self
-    }
 }
 
 impl Default for ParserOptions {
@@ -269,15 +245,6 @@ impl PlannerContext {
         }
     }
 
-    /// Update the PlannerContext with provided prepare_param_data_types
-    pub fn with_prepare_param_data_types(
-        mut self,
-        prepare_param_data_types: Vec<Option<FieldRef>>,
-    ) -> Self {
-        self.prepare_param_data_types = prepare_param_data_types.into();
-        self
-    }
-
     /// Return the stack of outer relations' schemas, the outer most
     /// relation are at the first entry
     pub fn outer_queries_schemas(&self) -> &[DFSchemaRef] {
@@ -306,20 +273,9 @@ impl PlannerContext {
         self.outer_queries_schemas_stack.push(schema);
     }
 
-    /// The schema of the adjacent outer relation
-    pub fn latest_outer_query_schema(&self) -> Option<&DFSchemaRef> {
-        self.outer_queries_schemas_stack.last()
-    }
-
     /// Remove the schema of the adjacent outer relation
     pub fn pop_outer_query_schema(&mut self) -> Option<DFSchemaRef> {
         self.outer_queries_schemas_stack.pop()
-    }
-
-    /// Sets the schema of the table a statement creates, returning the previous value.
-    pub fn set_table_schema(&mut self, mut schema: Option<DFSchemaRef>) -> Option<DFSchemaRef> {
-        std::mem::swap(&mut self.create_table_schema, &mut schema);
-        schema
     }
 
     /// The schema of the table a statement creates.
@@ -894,31 +850,4 @@ pub(crate) fn idents_to_table_reference(
             taker.len()
         ),
     }
-}
-
-/// Construct a WHERE qualifier suitable for e.g. information_schema filtering
-/// from the provided object identifiers (catalog, schema and table names).
-pub fn object_name_to_qualifier(
-    sql_table_name: &ObjectName,
-    enable_normalization: bool,
-) -> Result<String> {
-    let columns = vec!["table_name", "table_schema", "table_catalog"].into_iter();
-    let normalizer = IdentNormalizer::new(enable_normalization);
-    sql_table_name
-        .0
-        .iter()
-        .rev()
-        .zip(columns)
-        .map(|(object_name_part, column_name)| {
-            object_name_part
-                .as_ident()
-                .map(|ident| {
-                    format!(r#"{} = '{}'"#, column_name, normalizer.normalize(ident.clone()))
-                })
-                .ok_or_else(|| {
-                    plan_error!("Expected identifier, but found: {:?}", object_name_part)
-                })
-        })
-        .collect::<Result<Vec<_>>>()
-        .map(|parts| parts.join(" AND "))
 }

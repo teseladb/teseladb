@@ -66,12 +66,7 @@ pub enum ArrowError {
     OffsetOverflowError(usize),
 }
 
-impl ArrowError {
-    /// Wraps an external error in an `ArrowError`.
-    pub fn from_external_error(error: Box<dyn Error>) -> Self {
-        Self::ExternalError(error)
-    }
-}
+impl ArrowError {}
 
 impl From<std::io::Error> for ArrowError {
     fn from(error: std::io::Error) -> Self {
