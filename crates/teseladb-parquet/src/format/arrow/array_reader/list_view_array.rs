@@ -17,7 +17,6 @@
 
 use crate::format::arrow::array_reader::{ArrayReader, ListArrayReader};
 use crate::format::errors::Result;
-use std::any::Any;
 use std::rc::Rc;
 use teseladb_columns::array::cast::AsArray;
 use teseladb_columns::array::{
@@ -63,10 +62,6 @@ impl<OffsetSize: OffsetSizeTrait> ListViewArrayReader<OffsetSize> {
 }
 
 impl<OffsetSize: OffsetSizeTrait> ArrayReader for ListViewArrayReader<OffsetSize> {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     /// Returns data type.
     /// This must be a ListView.
     fn get_data_type(&self) -> &ArrowType {

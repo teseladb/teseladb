@@ -18,7 +18,6 @@
 use crate::format::arrow::array_reader::ArrayReader;
 use crate::format::errors::{ParquetError, Result};
 use crate::format::file::metadata::{ParquetMetaData, RowGroupMetaData};
-use std::any::Any;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
@@ -138,10 +137,6 @@ impl ArrayReader for RowNumberReader {
             remaining -= (range.end - range.start) as usize;
         }
         Ok(num_records - remaining)
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn get_data_type(&self) -> &DataType {

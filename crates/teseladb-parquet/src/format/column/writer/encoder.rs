@@ -128,12 +128,10 @@ pub trait ColumnValueEncoder {
     /// `indices` rather than a contiguous range. Returns the number of
     /// `indices` that fit, not the maximum index value.
     fn count_values_within_byte_budget_gather(
-        _values: &Self::Values,
-        _indices: &[usize],
-        _byte_budget: usize,
-    ) -> Option<usize> {
-        None
-    }
+        values: &Self::Values,
+        indices: &[usize],
+        byte_budget: usize,
+    ) -> Option<usize>;
 
     /// Returns the number of buffered values
     fn num_values(&self) -> usize;
@@ -152,15 +150,13 @@ pub trait ColumnValueEncoder {
     /// Per encoding:
     /// * `DELTA_BYTE_ARRAY`: true. Each value is stored as the length of the
     ///   prefix it shares with its predecessor plus the remaining suffix.
-    /// * Everything else: false, the default. `PLAIN` and
+    /// * Everything else: false. `PLAIN` and
     ///   `DELTA_LENGTH_BYTE_ARRAY` store a value at the same cost wherever it
     ///   lands, and a dictionary outlives the pages that index into it, so no
     ///   page boundary makes a value more expensive.
     ///
     /// [`GenericColumnWriter::should_add_data_page`]: crate::format::column::writer::GenericColumnWriter::should_add_data_page
-    fn compresses_against_previous_value(&self) -> bool {
-        false
-    }
+    fn compresses_against_previous_value(&self) -> bool;
 
     /// Returns the estimated total memory usage of the encoder
     fn estimated_memory_size(&self) -> usize;

@@ -29,7 +29,6 @@ use crate::format::data_type::Int32Type;
 use crate::format::encodings::decoding::{Decoder, DeltaBitPackDecoder};
 use crate::format::errors::{ParquetError, Result};
 use crate::format::schema::types::ColumnDescPtr;
-use std::any::Any;
 use std::rc::Rc;
 use teseladb_columns::array::{
     Array, ArrayRef, BinaryArray, Decimal128Array, Decimal256Array, OffsetSizeTrait,
@@ -100,10 +99,6 @@ impl<I: OffsetSizeTrait> ByteArrayReader<I> {
 }
 
 impl<I: OffsetSizeTrait> ArrayReader for ByteArrayReader<I> {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn get_data_type(&self) -> &ArrowType {
         &self.data_type
     }

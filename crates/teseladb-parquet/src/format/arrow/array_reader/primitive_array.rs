@@ -23,7 +23,6 @@ use crate::format::column::page::PageIterator;
 use crate::format::data_type::{DataType, Int96};
 use crate::format::errors::Result;
 use crate::format::schema::types::ColumnDescPtr;
-use std::any::Any;
 use std::rc::Rc;
 use teseladb_columns::array::{
     Array, ArrayRef, BooleanArray, Date64Array, Decimal64Array, Decimal128Array, Decimal256Array,
@@ -144,10 +143,6 @@ where
     T::T: Copy + Default,
     Vec<T::T>: IntoBuffer,
 {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     /// Returns data type of primitive array.
     fn get_data_type(&self) -> &ArrowType {
         &self.data_type
