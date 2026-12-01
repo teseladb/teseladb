@@ -43,7 +43,10 @@ impl ServerBackend {
         }
         // The choice is the simulator's too (`teseladb_sqlexec::statement_mark`).
         let mark = teseladb_sqlexec::statement_mark::linearizable_statement_mark(clock, leaders);
+        // The clock takes the mark with its own node number, which in the same millisecond and sequence sorts below
+        // the leader's: the backend keeps the mark as a commit's (`committed`), so its cluster time is never below it.
         self.observe_mark(mark);
+        self.committed = self.committed.max(mark);
         Ok(mark)
     }
 }
