@@ -224,6 +224,14 @@ impl FragmentRun {
             }
             SqlFrame::Filter { column, filter, .. } => {
                 let filter = DynamicFilter::decode(column, filter)?;
+                {
+                    use crate::sql_filter_trace::{Step, note};
+                    note(Step::FilterReceived, 1);
+                    let planned = u64::try_from(self.next_piece).unwrap_or(u64::MAX);
+                    let left = self.pieces.len().saturating_sub(self.next_piece);
+                    note(Step::PiecesPlannedBeforeFilter, planned);
+                    note(Step::PiecesLeftForFilter, u64::try_from(left).unwrap_or(u64::MAX));
+                }
                 // A top-k's threshold that tightened replaces the one it sent before.
                 self.filters.retain(|older| !filter.supersedes(older));
                 self.filters.push(filter);

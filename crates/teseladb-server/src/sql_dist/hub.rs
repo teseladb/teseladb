@@ -54,8 +54,10 @@ impl Hub {
         for fragment in fragments {
             // A fragment that ended has nothing left to read.
             if self.ends.contains_key(&fragment) {
+                crate::sql_filter_trace::note(crate::sql_filter_trace::Step::FragmentEndedFirst, 1);
                 continue;
             }
+            crate::sql_filter_trace::note(crate::sql_filter_trace::Step::FilterSent, 1);
             let kept = self.filters.entry(fragment).or_default();
             // A top-k's threshold that tightened replaces, for a later attempt, the one sent before.
             kept.retain(|(column, older)| {
@@ -115,6 +117,7 @@ impl Hub {
             return;
         }
         let (joined, probe) = (joined.clone(), join.probe.clone());
+        crate::sql_filter_trace::note(crate::sql_filter_trace::Step::PartitionBoundsJoined, 1);
         self.send_filter(probe.clone(), &joined);
         self.bounds_went(probe);
     }

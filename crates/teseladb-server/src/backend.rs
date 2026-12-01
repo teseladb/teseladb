@@ -1809,11 +1809,15 @@ impl Backend for ServerBackend {
         {
             let began = Instant::now();
             let ask = (concern, Some(at));
+            use crate::sql_filter_trace::{Step, note};
             if let Some(found) =
                 self.scan_matching_outside((start, end), examine, ask, (keep, block))
             {
                 stage_since(Stage::ScanOutside, began);
                 VIEW_READS_AT_MARK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if sent.is_some() {
+                    note(Step::PartByView, 1);
+                }
                 return Ok(found);
             }
             // The view declined: the range's leader reads the part at the mark on its core, with
@@ -1823,7 +1827,11 @@ impl Backend for ServerBackend {
                     self.scan_matching_sent((start, end), examine, (concern, Some(at)), filter)
             {
                 CORE_READS_AT_MARK_PRUNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                note(Step::PartByCore, 1);
                 return Ok(found);
+            }
+            if sent.is_some() {
+                note(Step::PartByPlainScan, 1);
             }
         }
         let outside = self.read_mark.is_none() && primary;

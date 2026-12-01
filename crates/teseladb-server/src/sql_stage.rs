@@ -328,9 +328,12 @@ fn statement_env(
 fn bounds_to_coordinator(me: NodeId, coordinator: NodeId, frame: &SqlFragment) -> BoundsSink {
     let (statement, part) = (frame.statement, frame.fragment);
     BoundsSink(Rc::new(move |bounds: &[KeyBounds]| {
+        use crate::sql_filter_trace::{Step, note};
+        note(Step::BoundsProduced, 1);
         for key in bounds {
             // Nothing travels for this column: the widest filter, which keeps every row.
             let filter = crate::sql_filters::DynamicFilter::of_bounds(key).unwrap_or_else(|| {
+                note(Step::BoundsUntravelled, 1);
                 crate::sql_filters::DynamicFilter {
                     column: key.column.clone(),
                     low: None,
@@ -346,6 +349,7 @@ fn bounds_to_coordinator(me: NodeId, coordinator: NodeId, frame: &SqlFragment) -
                 filter: bytes,
             };
             sql_exchange::send(me, coordinator, frame);
+            note(Step::PartitionBoundsSent, 1);
         }
     }))
 }

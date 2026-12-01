@@ -102,6 +102,7 @@ pub mod spill;
 pub mod sql;
 pub mod sql_dist;
 pub mod sql_exchange;
+pub mod sql_filter_trace;
 pub mod sql_filters;
 pub mod sql_fragments;
 pub mod sql_host;
