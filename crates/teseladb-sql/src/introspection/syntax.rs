@@ -1054,6 +1054,124 @@ mod tests {
     }
 
     #[test]
+    fn an_array_of_a_subquery_with_any_other_clause_is_left_as_written() {
+        for sql in [
+            "SELECT array(SELECT /*+ hint */ a FROM t)",
+            "SELECT array(SELECT TOP 1 a FROM t)",
+            "SELECT array(SELECT a INTO x FROM t)",
+            "SELECT array(SELECT a FROM t LATERAL VIEW explode(b) v AS c)",
+            "SELECT array(SELECT a FROM t PREWHERE a > 1)",
+            "SELECT array(SELECT a FROM t CONNECT BY a = b)",
+            "SELECT array(SELECT a FROM t CLUSTER BY a)",
+            "SELECT array(SELECT a FROM t DISTRIBUTE BY a)",
+            "SELECT array(SELECT a FROM t SORT BY a)",
+            "SELECT array(SELECT a FROM t WINDOW w AS (ORDER BY a))",
+            "SELECT array(SELECT a FROM t FOR UPDATE)",
+            "SELECT array(SELECT a FROM t FOR BROWSE)",
+            "SELECT array(SELECT a FROM t SETTINGS max_threads = 1)",
+            "SELECT array(SELECT a FROM t FORMAT JSON)",
+            // A set operation, or more than one column.
+            "SELECT array(SELECT a FROM t UNION SELECT b FROM u)",
+            "SELECT array(SELECT a, b FROM t)",
+        ] {
+            assert_eq!(normalized(sql), written(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_constant_set_with_a_join_is_computed_once_and_one_with_order_or_limit_is_left() {
+        let joined = normalized(
+            "SELECT 1 FROM t WHERE CASE WHEN x IN (SELECT s FROM (SELECT 1 AS s) AS a \
+             JOIN (SELECT 2 AS z) AS b ON true) THEN true END",
+        );
+        assert!(joined.contains("array_has"), "{joined}");
+        for sql in [
+            "SELECT 1 FROM t WHERE CASE WHEN x IN (SELECT s FROM (SELECT 1 AS s) AS a ORDER BY s) THEN true END",
+            "SELECT 1 FROM t WHERE CASE WHEN x IN (SELECT s FROM (SELECT 1 AS s) AS a LIMIT 1) THEN true END",
+            "SELECT 1 FROM t WHERE CASE WHEN x IN (SELECT s FROM (SELECT 1 AS s) AS a \
+             FETCH FIRST 1 ROWS ONLY) THEN true END",
+        ] {
+            assert_eq!(normalized(sql), written(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_sort_by_a_subquery_and_a_named_column_or_over_a_union() {
+        assert_eq!(
+            normalized("SELECT a AS x FROM t ORDER BY (SELECT 1), x"),
+            written(
+                "SELECT x FROM (SELECT a AS x, (SELECT 1) AS __sort1 FROM t) AS __sorted \
+                 ORDER BY __sort1, x"
+            )
+        );
+        let union = "SELECT a FROM t UNION SELECT b FROM u ORDER BY (SELECT 1)";
+        assert_eq!(normalized(union), written(union));
+    }
+
+    #[test]
+    fn over_an_empty_catalogue_table_a_window_is_no_aggregate_and_an_ordered_set_one_is() {
+        assert_eq!(
+            normalized("SELECT (SELECT 1), count(*) OVER () FROM pg_catalog.pg_policy p"),
+            written("SELECT CAST(NULL AS TEXT), count(*) OVER () FROM pg_catalog.pg_policy p")
+        );
+        for sql in [
+            "SELECT (SELECT 1), percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FROM pg_catalog.pg_policy p",
+            "SELECT (SELECT 1) FROM pg_catalog.pg_policy p HAVING true",
+        ] {
+            assert_eq!(normalized(sql), written(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_function_joined_in_from_is_a_derived_table() {
+        assert_eq!(
+            normalized("SELECT 1 FROM t JOIN generate_series(1, 2) AS g ON true"),
+            written(
+                "SELECT 1 FROM t JOIN (SELECT unnest(generate_series(1, 2)) AS value) AS g ON true"
+            )
+        );
+    }
+
+    #[test]
+    fn what_spells_no_boolean_or_list_beside_a_catalogue_column_stays_as_written() {
+        for sql in [
+            // Beside a boolean column: another column and a boolean already.
+            "SELECT 1 FROM pg_index i WHERE i.indisprimary = i.indisunique",
+            "SELECT 1 FROM pg_index i WHERE i.indisprimary = true",
+            // Beside a list column: a number.
+            "SELECT 1 FROM pg_catalog.pg_constraint WHERE conkey = 5",
+            // A function over a subquery other than `array`.
+            "SELECT exists_in(SELECT 1)",
+            // `format` without arguments, or whose text is not a literal text.
+            "SELECT format()",
+            "SELECT format(1, a) FROM t",
+        ] {
+            assert_eq!(normalized(sql), written(sql), "{sql}");
+        }
+        // An empty written list is the empty list.
+        assert_eq!(
+            normalized("SELECT 1 FROM pg_catalog.pg_constraint WHERE conkey = '{}'"),
+            written("SELECT 1 FROM pg_catalog.pg_constraint WHERE conkey = make_array()")
+        );
+        // An empty template gives the empty text.
+        assert_eq!(normalized("SELECT format('')"), written("SELECT ('')"));
+    }
+
+    #[test]
+    fn a_cast_to_a_list_of_texts_of_an_empty_written_list_or_a_number_and_an_unqualified_type() {
+        assert_eq!(normalized("SELECT '{}'::text[]"), written("SELECT make_array()"));
+        assert_eq!(normalized("SELECT 5::text[]"), written("SELECT 5"));
+        // A quoted name of the protocol's types without its schema is a type of that name, which the planner plans
+        // or refuses; under `pg_catalog` it is the protocol's.
+        let unqualified = "SELECT a::\"int4\" FROM t";
+        assert_eq!(normalized(unqualified), written(unqualified));
+        assert_eq!(
+            normalized("SELECT a::pg_catalog.int4 FROM t"),
+            written("SELECT CAST(a AS INT) FROM t")
+        );
+    }
+
+    #[test]
     fn the_other_forms_become_the_nodes_functions() {
         assert_eq!(
             normalized("SELECT address #>> ARRAY['city'], CAST(address AS TEXT) FROM orders"),
