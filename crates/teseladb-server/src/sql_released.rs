@@ -336,6 +336,7 @@ impl ArchivePlan {
             stored: self.stored,
             files_pruned: self.pruned,
             counted: false,
+            pending: None,
         })
     }
 }
@@ -449,6 +450,7 @@ impl ArchivePlan {
             stored: self.stored.clone(),
             files_pruned: files_pruned.unwrap_or(0),
             counted: files_pruned.is_none(),
+            pending: None,
         }
     }
 }
@@ -652,6 +654,19 @@ struct ArchiveFetch {
     files_pruned: u64,
     /// Whether its row groups were added to [`archive_row_groups`].
     counted: bool,
+    /// A read handed off by a task of a shard that is not an engine thread (it cannot park): the fragment yields
+    /// until it resolves on the shard, which runs its other work meanwhile.
+    pending: Option<teseladb::engine::core::future::Future<ReadAnswer>>,
+}
+
+/// What a read of the store handed off gives.
+type ReadAnswer = std::result::Result<Vec<u8>, CommandError>;
+
+/// Whether the caller is a task of a shard that is not an engine thread: it cannot park while the store answers, so
+/// it hands the read off and polls for it between its steps.
+fn on_shard_task() -> bool {
+    use teseladb_io::engine::wait;
+    wait::this_shard().is_some() && !wait::in_engine_thread()
 }
 
 impl std::fmt::Debug for ArchiveFetch {
@@ -677,7 +692,22 @@ impl ArchiveFetch {
 
 impl Operator for ArchiveFetch {
     fn step(&mut self, budget: &mut Budget, _input: &mut Inputs, env: &StatementEnv) -> Step {
-        // Neither side has inputs; the files' reads are answered here, on this thread.
+        // A read handed off: its answer once it came, else the shard's other work goes first.
+        if let Some(pending) = self.pending.take() {
+            if !pending.available() {
+                self.pending = Some(pending);
+                return Step::Yield;
+            }
+            match pending.get() {
+                Ok(Ok(bytes)) => self.inputs.complete_io(IoResult::Bytes(bytes)),
+                Ok(Err(error)) => return Step::Failed(from_command(error)),
+                Err(e) => {
+                    let failed = format!("a read of the archive handed off failed: {e:?}");
+                    return Step::Failed(teseladb_sqlexec::error::internal(failed));
+                }
+            }
+        }
+        // Neither side has inputs; the files' reads are answered here.
         loop {
             match self.union.step(budget, &mut self.inputs, env) {
                 Step::NeedIo(IoRequest::ArchiveRead { file, offset, len, metadata }) => {
@@ -687,6 +717,16 @@ impl Operator for ArchiveFetch {
                             "a read of {file}, which the fragment does not take"
                         )));
                     };
+                    // A task of a shard cannot park: the read goes to a thread that is not a shard and resolves on
+                    // this shard, and the step yields until it did (security review R54).
+                    if on_shard_task() {
+                        let (store, file) = (Arc::clone(&self.store), file.to_string());
+                        self.pending = Some(teseladb_io::engine::blocking::offload(move || {
+                            store.range(&file, (offset, len), stored, metadata)
+                        }));
+                        return Step::Yield;
+                    }
+                    // An engine thread parks in the read, which runs off the core; a thread that is not a shard reads.
                     match self.store.range(&file, (offset, len), stored, metadata) {
                         Ok(bytes) => self.inputs.complete_io(IoResult::Bytes(bytes)),
                         Err(error) => return Step::Failed(from_command(error)),
