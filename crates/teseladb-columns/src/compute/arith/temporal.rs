@@ -2399,4 +2399,41 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_duration_of_every_unit_counts_its_whole_weeks_days_hours_and_minutes() {
+        // Two weeks, one day, three hours and four minutes, in seconds.
+        let seconds: i64 = 2 * 7 * 86_400 + 86_400 + 3 * 3_600 + 4 * 60;
+        let inputs: [ArrayRef; 4] = [
+            Rc::new(DurationSecondArray::from(vec![seconds])),
+            Rc::new(DurationMillisecondArray::from(vec![seconds * 1_000])),
+            Rc::new(DurationMicrosecondArray::from(vec![seconds * 1_000_000])),
+            Rc::new(DurationNanosecondArray::from(vec![seconds * 1_000_000_000])),
+        ];
+        let parts = [
+            (DatePart::Week, 2),
+            (DatePart::Day, 15),
+            (DatePart::Hour, 15 * 24 + 3),
+            (DatePart::Minute, (15 * 24 + 3) * 60 + 4),
+        ];
+        for input in &inputs {
+            for (part, expected) in parts {
+                let actual = date_part(input.as_ref(), part).unwrap();
+                assert_eq!(
+                    actual.as_primitive::<Int32Type>().value(0),
+                    expected,
+                    "{part} of {}",
+                    input.data_type()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_year_of_a_millisecond_timestamp_without_a_zone() {
+        // 2000-03-01T00:00:00 UTC.
+        let input = TimestampMillisecondArray::from(vec![951_868_800_000]);
+        let actual = date_part(&input, DatePart::Year).unwrap();
+        assert_eq!(actual.as_primitive::<Int32Type>().value(0), 2000);
+    }
 }
