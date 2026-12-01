@@ -204,8 +204,14 @@ fn is_function_table(factor: &TableFactor) -> bool {
     }
 }
 
-/// The rewrites of the `SELECT`s of `query`'s body (each branch of a set operation), then of its `ORDER BY`.
+/// The rewrites of the `SELECT`s of `query`'s common table expressions and body (each branch of a set operation, each
+/// derived table in their `FROM`), then of its `ORDER BY`.
 pub(super) fn rewrite_query(query: &mut Query, reads: &CatalogueReads) {
+    if let Some(with) = &mut query.with {
+        for table in &mut with.cte_tables {
+            rewrite_query(&mut table.query, reads);
+        }
+    }
     rewrite_body(&mut query.body, reads);
     if let Some(sorted) = sorted_by_subquery(query) {
         *query = sorted;
@@ -304,18 +310,34 @@ fn rewrite_select(select: &mut Select, reads: &CatalogueReads) {
     }
     let mut bare_series = Vec::new();
     for item in &mut select.from {
-        if let Some((derived, bare)) = derived_of(&item.relation) {
-            item.relation = derived;
-            bare_series.extend(bare);
-        }
-        for join in &mut item.joins {
-            if let Some((derived, bare)) = derived_of(&join.relation) {
-                join.relation = derived;
-                bare_series.extend(bare);
-            }
-        }
+        rewrite_from(item, reads, &mut bare_series);
     }
     value_of_bare_alias(select, &bare_series);
+}
+
+/// The relations of one item of `FROM` with their functions as derived tables, at any depth: a derived table's
+/// query, and the relations of a join written between parentheses, are rewritten too. The aliases of the series
+/// written `AS t` alone at this level go to `bare_series`.
+fn rewrite_from(item: &mut TableWithJoins, reads: &CatalogueReads, bare_series: &mut Vec<Ident>) {
+    rewrite_factor(&mut item.relation, reads, bare_series);
+    for join in &mut item.joins {
+        rewrite_factor(&mut join.relation, reads, bare_series);
+    }
+}
+
+fn rewrite_factor(factor: &mut TableFactor, reads: &CatalogueReads, bare_series: &mut Vec<Ident>) {
+    if let Some((derived, bare)) = derived_of(factor) {
+        *factor = derived;
+        bare_series.extend(bare);
+        return;
+    }
+    match factor {
+        TableFactor::Derived { subquery, .. } => rewrite_query(subquery, reads),
+        TableFactor::NestedJoin { table_with_joins, .. } => {
+            rewrite_from(table_with_joins, reads, bare_series)
+        }
+        _ => {}
+    }
 }
 
 /// The protocol's set-returning functions (a row per element) that the node has no list form of to unnest.

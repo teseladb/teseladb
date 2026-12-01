@@ -19,7 +19,8 @@
 //!   `json_path_text(document, path)`; a text such as `'t'` compared with `=` or `<>` to a boolean column of the
 //!   catalogue is the boolean it spells;
 //! - a function in `FROM` is a derived table: `generate_series(a, b) AS i` gives a row per number, any other
-//!   function one row with its value, under the alias;
+//!   function one row with its value, under the alias, at any depth of the statement (a derived table, a common
+//!   table expression, a join between parentheses);
 //! - a statement over a table of the catalogue the node never has rows in ([`super::pg_catalog::ALWAYS_EMPTY`]),
 //!   written under `pg_catalog` or alone when the session's database has no collection of that name, has no rows:
 //!   the subqueries it would compute per row become NULL (text), and so does a scalar subquery over one,
@@ -917,6 +918,48 @@ mod tests {
             normalized("SELECT i FROM orders, generate_series(1, 3) AS i"),
             written("SELECT i FROM orders, (SELECT unnest(generate_series(1, 3)) AS value) AS i")
         );
+    }
+
+    #[test]
+    fn a_series_in_from_is_a_derived_table_at_any_depth() {
+        // In a derived table, as `CREATE TABLE ... AS SELECT ... FROM generate_series(...)` is read.
+        assert_eq!(
+            normalized("SELECT * FROM (SELECT v AS i FROM generate_series(0, 3) AS t(v))"),
+            written(
+                "SELECT * FROM (SELECT v AS i FROM \
+                 (SELECT unnest(generate_series(0, 3)) AS v) AS t)"
+            )
+        );
+        // In a common table expression, and in a derived table under it.
+        assert_eq!(
+            normalized(
+                "WITH s AS (SELECT value FROM range(1, 4)) \
+                 SELECT * FROM (SELECT value FROM generate_series(1, 2)), s"
+            ),
+            written(
+                "WITH s AS (SELECT value FROM (SELECT unnest(range(1, 4)) AS value) AS range) \
+                 SELECT * FROM (SELECT value FROM \
+                 (SELECT unnest(generate_series(1, 2)) AS value) AS generate_series), s"
+            )
+        );
+        // In a join between parentheses and in each branch of a set operation.
+        assert_eq!(
+            normalized(
+                "SELECT 1 FROM (t JOIN range(2) AS r ON true) \
+                 UNION ALL SELECT 2 FROM (SELECT value FROM range(1))"
+            ),
+            written(
+                "SELECT 1 FROM (t JOIN (SELECT unnest(range(2)) AS value) AS r ON true) \
+                 UNION ALL SELECT 2 FROM (SELECT value FROM \
+                 (SELECT unnest(range(1)) AS value) AS range)"
+            )
+        );
+        // A series nested this way is no table of the statement.
+        let analysed = crate::statement::Analysed::parse_all(
+            "SELECT * FROM (SELECT value FROM generate_series(1, 100))",
+        )
+        .unwrap();
+        assert_eq!(analysed[0].tables("shop").unwrap(), Vec::new());
     }
 
     #[test]
