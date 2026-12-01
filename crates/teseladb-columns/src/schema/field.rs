@@ -1448,4 +1448,58 @@ mod test {
             .expect("Union should merge with Null");
         assert!(matches!(field.data_type(), DataType::Union(_, _)));
     }
+
+    fn ordered_dictionary(name: &str) -> Field {
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+        Field::new(name, dictionary, true).with_dict_is_ordered(true)
+    }
+
+    #[test]
+    fn a_field_shows_its_ordering_and_metadata_and_counts_them_in_its_size() {
+        let mut field = ordered_dictionary("d");
+        let bare_size = field.size();
+        field.metadata_mut().insert("k".to_owned(), "v".to_owned());
+        assert_eq!(field.metadata().get("k").map(String::as_str), Some("v"));
+        assert!(field.size() > bare_size);
+        let shown = format!("{field:?}");
+        assert!(shown.contains("dict_is_ordered: true"), "{shown}");
+        assert!(shown.contains("metadata"), "{shown}");
+        assert_eq!(AsRef::<Field>::as_ref(&field), &field);
+    }
+
+    #[test]
+    fn the_extension_metadata_of_a_field_is_its_metadata_under_the_extension_key() {
+        let field = Field::new("e", DataType::Null, true)
+            .with_metadata([(EXTENSION_TYPE_METADATA_KEY, "serialized")]);
+        assert_eq!(field.extension_type_metadata(), Some("serialized"));
+        assert_eq!(Field::new("e", DataType::Null, true).extension_type_metadata(), None);
+    }
+
+    #[test]
+    fn fields_that_disagree_on_ordering_or_metadata_do_not_merge_or_contain_each_other() {
+        let mut ordered = ordered_dictionary("d");
+        let unordered = Field::new("d", ordered.data_type().clone(), true);
+        let error = ordered.try_merge(&unordered).unwrap_err().to_string();
+        assert!(error.contains("dict_is_ordered = false does not match true"), "{error}");
+        assert!(!ordered.contains(&unordered));
+
+        let mut tagged = Field::new("m", DataType::Int32, true).with_metadata([("k", "a")]);
+        let retagged = Field::new("m", DataType::Int32, true).with_metadata([("k", "b")]);
+        let error = tagged.try_merge(&retagged).unwrap_err().to_string();
+        assert!(error.contains("conflicting metadata data value for key k"), "{error}");
+        assert!(!tagged.contains(&retagged));
+        assert!(!Field::new("m", DataType::Int32, true).contains(&retagged));
+    }
+
+    #[test]
+    fn the_fields_of_a_union_include_its_children() {
+        let union = Field::new_union(
+            "u",
+            [0_i8, 1],
+            [Field::new("a", DataType::Int32, true), Field::new("b", DataType::Utf8, true)],
+            UnionMode::Sparse,
+        );
+        let names: Vec<_> = union.fields().iter().map(|field| field.name().as_str()).collect();
+        assert_eq!(names, ["u", "a", "b"]);
+    }
 }
