@@ -761,7 +761,7 @@ fn a_limit_over_windows_keeps_the_rows_their_functions_read_past_it_or_every_row
         // A limit under a projection over the windows.
         (
             format!(
-                "SELECT t + 1 FROM (SELECT EventTime AS t, sum(UserID) OVER (ORDER BY EventTime {frame}) AS s \
+                "SELECT t, s + 1 FROM (SELECT EventTime AS t, sum(UserID) OVER (ORDER BY EventTime {frame}) AS s \
                  FROM hits) AS w LIMIT 5"
             ),
             Some(5),
