@@ -261,10 +261,6 @@ impl ContextProvider for MockContextProvider {
         &self.state.config_options
     }
 
-    fn create_cte_work_table(&self, _name: &str, schema: SchemaRef) -> Result<Rc<dyn TableSource>> {
-        Ok(Rc::new(EmptyTable::new(schema)))
-    }
-
     fn udf_names(&self) -> Vec<String> {
         self.state.scalar_functions.keys().cloned().collect()
     }

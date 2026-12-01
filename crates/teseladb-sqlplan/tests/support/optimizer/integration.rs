@@ -732,10 +732,6 @@ impl ContextProvider for MyContextProvider {
         None
     }
 
-    fn create_cte_work_table(&self, _name: &str, schema: SchemaRef) -> Result<Rc<dyn TableSource>> {
-        Ok(Rc::new(MyTableSource { schema }))
-    }
-
     fn options(&self) -> &ConfigOptions {
         &self.options
     }
