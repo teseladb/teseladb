@@ -17,6 +17,11 @@ use crate::world::{Event, World};
 
 const GROUPS_PER_CORE: u64 = 3;
 
+/// The time after the heal a core gets to acknowledge something again before the run judges it:
+/// a node the plan crashed just before the heal comes back up to a second later, and a full disk
+/// is retried every second (as `lsm`'s).
+const SETTLE: Nanos = Nanos::from_millis(4_000);
+
 enum PendingOp {
     Group(GroupId),
     Entries(GroupId, Vec<(u64, Bytes)>, Option<HardState>),
@@ -217,8 +222,11 @@ impl Workload for StorageWorkload {
         self.heal_at = Some(w.now());
     }
 
-    fn finish(&mut self, _w: &mut World) -> Result<(), Violation> {
-        let Some(heal) = self.heal_at else { return Ok(()) };
+    fn finish(&mut self, w: &mut World) -> Result<(), Violation> {
+        // A run that the step limit ended within `SETTLE` of the heal did not give a core the
+        // time to come back (a node crashed just before the heal is still down): there is
+        // nothing to judge.
+        let Some(heal) = self.heal_at.filter(|h| w.now() >= *h + SETTLE) else { return Ok(()) };
         for (i, cl) in self.clients.iter().enumerate() {
             if cl.last_confirm < heal {
                 let (node, core) = self.place(i as u32);
@@ -244,7 +252,25 @@ mod tests {
         let mut wl = StorageWorkload::new(1, 1);
         wl.finish(&mut w).expect("no fault window");
         wl.heal_at = Some(Nanos::from_millis(5));
+        // A run that ended right after the heal is not judged.
+        wl.finish(&mut w).expect("no time after the heal to judge");
+        w.schedule(Nanos::from_millis(5) + SETTLE, Event::CheckPoint);
+        w.pop();
         let v = wl.finish(&mut w).expect_err("nothing acknowledged");
         assert_eq!(v.detail, "n0 c0: nothing acknowledged after healing the faults");
+    }
+
+    /// Seed 10 of `storage` with heavy faults (2-12-2026): a node crashed 0.48 s before the heal
+    /// for 0.64 s, and the step limit ended the run 0.1 s after the heal, with the node still
+    /// down. The core could not acknowledge anything in that time: the run says nothing about
+    /// its liveness.
+    #[test]
+    fn a_core_down_when_the_step_limit_ends_the_run_right_after_the_heal_is_not_judged() {
+        let mut w = World::new(1, 1, 1, false);
+        let mut wl = StorageWorkload::new(1, 1);
+        wl.heal_at = Some(Nanos::from_millis(15_000));
+        w.schedule(Nanos::from_millis(15_106), Event::CheckPoint);
+        w.pop();
+        wl.finish(&mut w).expect("106 ms after the heal there is nothing to judge");
     }
 }
