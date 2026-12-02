@@ -1168,3 +1168,31 @@ fn an_empty_list_cast_to_a_list_type_has_that_type() {
     );
     assert_eq!(catalogue.rows("SELECT [1,2,3]::int[], [['1']]::int[][]"), vec!["[1, 2, 3]|[[1]]"]);
 }
+
+#[test]
+fn a_scalar_subquery_written_twice_runs_once_and_one_of_two_columns_is_refused() {
+    use teseladb_sqlexec::physical_planner::create_physical_plan_without_ranges;
+    use teseladb_sqlplan::common::Spans;
+    use teseladb_sqlplan::expr::logical_plan::Subquery;
+    use teseladb_sqlplan::expr::{Expr, LogicalPlanBuilder};
+    let catalogue = Catalogue::operators();
+    let max = tables::events().iter().map(|e| e.qty).max().expect("events");
+    let sql = "SELECT (SELECT max(qty) FROM events) AS a, (SELECT max(qty) FROM events) + 1 AS b";
+    assert_eq!(catalogue.rows(sql), vec![format!("{max}|{}", max + 1)]);
+
+    // The optimizer refuses a scalar subquery of two columns; a plan handed to the physical planner without it is
+    // refused there too.
+    let pair = catalogue.optimized("SELECT _id, qty FROM events LIMIT 1").expect("a plan");
+    let subquery = Expr::ScalarSubquery(Subquery {
+        subquery: std::rc::Rc::new(pair),
+        outer_ref_columns: Vec::new(),
+        spans: Spans::new(),
+    });
+    let outer = catalogue.optimized("SELECT 1").expect("a plan");
+    let plan = LogicalPlanBuilder::from(outer)
+        .project(vec![subquery])
+        .and_then(LogicalPlanBuilder::build)
+        .expect("a projection");
+    let error = create_physical_plan_without_ranges(&plan).expect_err("refused");
+    assert!(error.to_string().contains("a scalar subquery gives one column, not 2"), "{error}");
+}

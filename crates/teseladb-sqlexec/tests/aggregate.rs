@@ -120,6 +120,32 @@ fn a_partial_aggregation_over_its_limit_emits_early_and_the_final_half_still_mer
 }
 
 #[test]
+fn a_partial_aggregation_of_a_few_groups_past_its_limit_gives_the_states_of_its_groups_at_every_batch()
+ {
+    // Seven groups among sixteen partitions, over a limit of one byte: every batch gives the states of the groups it
+    // holds, and the partitions without groups give nothing.
+    let mut partial = grouped(AggregateMode::Partial, "k", source(20_000));
+    let schema = partial.op().schema();
+    let (states, _) = run_with(&env().with_operator_memory_limit(1), &mut partial, Some(97));
+    let batches = 20_000_usize.div_ceil(1024);
+    assert_eq!(rows(&states), 7 * batches, "seven states per batch read");
+    let states = Node::leaf(Box::new(BatchSource::new(schema, states)));
+    let (out, _) = run_with(&env(), &mut grouped(AggregateMode::Final, "k", states), Some(97));
+    assert_eq!(groups_of(&out), oracle(20_000, |n| n % 7));
+}
+
+#[test]
+fn a_spilled_file_whose_rows_end_on_a_weighing_mark_is_merged_whole() {
+    // Batches of one row: every row merged back is a mark where the merge is weighed, the last one too, so the end of
+    // the file adds no weighing of its own.
+    let env = env().with_operator_memory_limit(16 << 10).with_batch_rows(1);
+    let (out, stats) =
+        run_with(&env, &mut grouped(AggregateMode::Single, "n", source(4_000)), Some(97));
+    assert!(stats.io_requests > 0, "the groups are spilled");
+    assert_eq!(groups_of(&out), oracle(4_000, |n| n));
+}
+
+#[test]
 fn a_spilled_partition_that_does_not_fit_when_merged_is_split_again_with_a_new_seed() {
     // A sixteenth of 200,000 groups is over 256 KiB: each spilled partition is split again on its way back.
     let env = env().with_operator_memory_limit(256 << 10);
