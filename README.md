@@ -447,7 +447,7 @@ how to propose a change.
 TeselaDB is source-available under the [Business Source License 1.1](LICENSE). Outside production you can change the
 code and redistribute it without limits. Production use is free, commercial use included, while your nodes add up to
 64 GB of RAM and 16 vCPUs or less and your organization's revenue in its last fiscal year was under EUR 1,000,000.
-Production use past those limits needs a commercial license from VIUZI ESP S.L. Offering TeselaDB to third parties as a
+Production use past those limits needs a commercial license. Offering TeselaDB to third parties as a
 database service always needs one, whatever your size. Four years after each version is published, that version also
 becomes available under the Apache License, Version 2.0. [COMMERCIAL.md](COMMERCIAL.md) explains the terms in plain
 words.
