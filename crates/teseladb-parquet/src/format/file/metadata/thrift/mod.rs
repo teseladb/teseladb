@@ -1591,6 +1591,47 @@ pub(crate) mod tests {
     };
     use std::rc::Rc;
 
+    /// A page header read without its statistics from compact thrift `bytes`, or its error's text.
+    fn page_header(bytes: &[u8]) -> std::result::Result<PageHeader, String> {
+        PageHeader::read_thrift_without_stats(&mut ThriftSliceInputProtocol::new(bytes))
+            .map_err(|e| e.to_string())
+    }
+
+    /// A header of a version 2 data page that stops before each of its required fields is refused by that field,
+    /// as is a page header without its compressed size; an index page header is read as an empty one.
+    #[test]
+    fn page_headers_without_a_required_field_are_refused_by_its_name() {
+        // Fields of the outer header: type (DATA_PAGE_V2), uncompressed and compressed sizes; each an i32 (5) one
+        // field after the last, its value a zigzag varint.
+        let outer = [0x15, 0x06, 0x15, 0x14, 0x15, 0x14];
+        let missing = page_header(&[0x15, 0x06, 0x15, 0x14, 0x00]).expect_err("no compressed size");
+        assert!(missing.contains("compressed_page_size is missing"), "{missing}");
+        let names = [
+            "num_values",
+            "num_nulls",
+            "num_rows",
+            "encoding",
+            "definition_levels_byte_length",
+            "repetition_levels_byte_length",
+        ];
+        for (present, name) in names.iter().enumerate() {
+            // Field 8, a struct (12), five fields after the compressed size; then `present` i32 fields of 0.
+            let mut bytes = outer.to_vec();
+            bytes.push(0x5C);
+            for _ in 0..present {
+                bytes.extend([0x15, 0x00]);
+            }
+            bytes.extend([0x00, 0x00]);
+            let error = page_header(&bytes).expect_err(name);
+            assert!(error.contains(&format!("{name} is missing")), "{error}");
+        }
+        // Field 6, an empty index page header, three fields after the compressed size.
+        let mut index = outer.to_vec();
+        index.extend([0x3C, 0x00, 0x00]);
+        let header = page_header(&index).expect("an index page header");
+        assert!(header.index_page_header.is_some());
+    }
+
     /// The thrift bytes of `stats`, read back as the statistics a footer gives.
     fn geo_roundtrip(
         stats: &crate::format::geospatial::statistics::GeospatialStatistics,

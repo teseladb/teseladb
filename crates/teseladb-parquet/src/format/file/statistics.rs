@@ -752,6 +752,46 @@ mod tests {
         from_thrift_page_stats(Type::INT32, Some(thrift_stats)).unwrap();
     }
 
+    fn page_stats(
+        min: Option<Vec<u8>>,
+        max: Option<Vec<u8>>,
+        nan_count: Option<i64>,
+    ) -> PageStatistics {
+        PageStatistics {
+            max: None,
+            min: None,
+            null_count: None,
+            distinct_count: None,
+            max_value: max,
+            min_value: min,
+            is_max_value_exact: None,
+            is_min_value_exact: None,
+            nan_count,
+        }
+    }
+
+    #[test]
+    fn statistics_of_too_few_bytes_or_a_negative_nan_count_are_refused() {
+        let refused = |physical: Type, stats: PageStatistics, text: &str| {
+            let error = from_thrift_page_stats(physical, Some(stats)).expect_err(text).to_string();
+            assert!(error.contains(text), "{error}");
+        };
+        refused(Type::DOUBLE, page_stats(None, None, Some(-1)), "NaN count is negative");
+        refused(Type::INT64, page_stats(Some(vec![1]), None, None), "min statistic");
+        refused(Type::INT64, page_stats(None, Some(vec![1]), None), "max statistic");
+        refused(Type::INT96, page_stats(Some(vec![0; 13]), None, None), "Int96 min");
+        refused(Type::INT96, page_stats(Some(vec![0; 12]), Some(vec![0; 13]), None), "Int96 max");
+        // INT96 bounds of twelve bytes, or a lower bound alone, are read.
+        let both = from_thrift_page_stats(
+            Type::INT96,
+            Some(page_stats(Some(vec![0; 12]), Some(vec![1; 12]), None)),
+        );
+        assert!(both.expect("statistics").is_some());
+        let lower =
+            from_thrift_page_stats(Type::INT96, Some(page_stats(Some(vec![0; 12]), None, None)));
+        assert!(lower.expect("statistics").is_some());
+    }
+
     #[test]
     fn test_statistics_thrift_none() {
         assert_eq!(from_thrift_page_stats(Type::INT32, None).unwrap(), None);
