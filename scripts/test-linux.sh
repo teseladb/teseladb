@@ -5,7 +5,7 @@
 # engine are Linux only (D-177), and io_uring above all runs here. The tests are built and run
 # inside a container for `<arch>-unknown-linux-gnu`, the target of the release binaries (023 R10):
 # the engine is tested and measured with glibc. The image (`TESELADB_LINUX_IMAGE`, by default
-# `teseladb-linux-test:1.98.0`) has the pinned Rust toolchain, glibc and the libraries the engine's
+# `teseladb-linux-test:1.98.0-sccache0.20.1`) has the pinned Rust toolchain, glibc and the libraries the engine's
 # battery links, and the default one is built from `scripts/docker/linux-test.Dockerfile` when the
 # engine does not have it; the build goes to the volume `TESELADB_LINUX_VOLUME` (default
 # `teseladb-linux-target`) under `TESELADB_LINUX_TARGET_DIR`, and the crates come from the host's
@@ -69,7 +69,7 @@ case $(uname -m) in
   arm64 | aarch64) TARGET=aarch64-unknown-linux-gnu ;;
   *) TARGET=x86_64-unknown-linux-gnu ;;
 esac
-IMAGE=${TESELADB_LINUX_IMAGE:-teseladb-linux-test:1.98.0}
+IMAGE=${TESELADB_LINUX_IMAGE:-teseladb-linux-test:1.98.0-sccache0.20.1}
 # The default image is built from its Dockerfile when the Docker engine does not have it: a
 # cleanup of the engine's images took it away and nothing in the repository made it again
 # (27-11-2026). An image given by the caller is the caller's to provide.
@@ -123,7 +123,8 @@ docker run --rm -i --privileged --dns 127.0.0.1 ${cpuset[@]+"${cpuset[@]}"} \
   --tmpfs /full:rw,size=1m --ulimit memlock=-1 -e TESELADB_FULL_DIR=/full \
   ${passed_env[@]+"${passed_env[@]}"} -e MODE="$mode" -e FREE_GIB="$FREE_GIB" -e TEST_FILTER="$filter" \
   -e CARGO_HOME=/cargo-home -e CARGO_TARGET_DIR="$TARGET_DIR" -e TARGET="$TARGET" \
-  -e CARGO_PROFILE_DEV_DEBUG="$TEST_DEBUG" \
+  -e CARGO_PROFILE_DEV_DEBUG="$TEST_DEBUG" -e RUSTC_WRAPPER=sccache -e CARGO_INCREMENTAL=0 -e SCCACHE_DIR=/target/sccache \
+  -e SCCACHE_BASEDIRS="$PWD" -e SCCACHE_CACHE_SIZE="${TESELADB_LINUX_SCCACHE_SIZE:-30G}" \
   -v "$REGISTRY:/cargo-home/registry" -v "$VOLUME:/target" -v "$PWD:$PWD" -w "$PWD" "$IMAGE" \
   bash -s -- "${args[@]}" <<'SH'
 set -uo pipefail
