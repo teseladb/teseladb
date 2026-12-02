@@ -497,3 +497,57 @@ fn the_bounds_a_join_sends_of_its_build_side_never_drop_a_probe_row_that_matches
         }
     }
 }
+
+#[test]
+fn a_build_side_goes_whole_to_every_partition_only_for_joins_that_never_give_its_rows() {
+    use teseladb_sqlexec::join::broadcasts_build;
+    let small = (1_000, 10_000);
+    assert!(broadcasts_build(JoinType::Inner, BuildSide::Right, small, false));
+    assert!(broadcasts_build(JoinType::Left, BuildSide::Right, small, false));
+    assert!(!broadcasts_build(JoinType::Cross, BuildSide::Right, small, false), "a cross join");
+    assert!(
+        !broadcasts_build(JoinType::Full, BuildSide::Right, small, false),
+        "its unmatched rows"
+    );
+    assert!(!broadcasts_build(JoinType::Semi, BuildSide::Left, small, false), "its matched rows");
+    assert!(!broadcasts_build(JoinType::Anti, BuildSide::Right, small, true), "NOT IN");
+    assert!(!broadcasts_build(JoinType::Inner, BuildSide::Right, (0, 0), false), "no statistics");
+    assert!(
+        !broadcasts_build(JoinType::Inner, BuildSide::Right, (1 << 20, 10), false),
+        "too many rows"
+    );
+    assert!(
+        !broadcasts_build(JoinType::Inner, BuildSide::Right, (10, 1 << 30), false),
+        "too many bytes"
+    );
+}
+
+#[test]
+fn bounds_need_a_name_for_each_key_and_a_join_that_keeps_its_unmatched_probe_rows_sends_none() {
+    use std::cell::Cell;
+
+    use teseladb_sqlexec::join::{BoundsSink, BoundsTracker};
+    let error = BoundsTracker::try_new(vec!["a".to_owned()], &[DataType::Int64, DataType::Int64])
+        .expect_err("two keys, one name");
+    assert!(error.to_string().contains("without their names"), "{error}");
+    let sent = Rc::new(Cell::new(0));
+    let counted = Rc::clone(&sent);
+    let sink = BoundsSink(Rc::new(move |bounds| counted.set(counted.get() + bounds.len())));
+    assert_eq!(format!("{sink:?}"), "BoundsSink");
+    // A full join gives its unmatched probe rows: no bound may drop them.
+    let op = HashJoin::try_new(
+        JoinType::Full,
+        side_schema("l"),
+        side_schema("r"),
+        vec![0],
+        vec![0],
+        BuildSide::Right,
+    )
+    .expect("a join")
+    .with_build_bounds(Some(sink))
+    .expect("no bounds tracked");
+    let (left, right) = (side("l", &[Some(1), Some(2)], 2), side("r", &[Some(2)], 1));
+    let (out, _) = run_with(&env(), &mut Node::new(Box::new(op), vec![left, right]), Some(97));
+    assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    assert_eq!(sent.get(), 0);
+}

@@ -54,7 +54,8 @@ fn catalogue() -> Catalogue {
 }
 
 /// Statements over the wide rows, one or more operators each.
-const STATEMENTS: [&str; 27] = [
+const STATEMENTS: [&str; 28] = [
+    "SELECT w.k, n.k FROM wide AS w JOIN narrow AS n ON w.g = n.g AND w.v > n.k",
     "SELECT k, s FROM wide OFFSET 50",
     "SELECT k, sum(v) FILTER (WHERE v > 10) OVER (PARTITION BY g), count(*) FILTER (WHERE v > 20) OVER () FROM wide",
     "SELECT k, first_value(v) OVER (PARTITION BY g ORDER BY k ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING), \

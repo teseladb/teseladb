@@ -1009,6 +1009,14 @@ mod test {
         );
     }
 
+    #[test]
+    fn a_guarantee_shows_its_sorted_literals_and_one_made_void_stays_void() {
+        assert_eq!(in_guarantee("b", [3, 1, 2]).to_string(), "b in (1, 2, 3)");
+        assert_eq!(not_in_guarantee("a", ["y", "x"]).to_string(), "a not in (x, y)");
+        // `b = 1 AND b = 2` leaves no value; a third equality cannot bring one back.
+        test_analyze(col("b").eq(lit(1)).and(col("b").eq(lit(2))).and(col("b").eq(lit(1))), vec![]);
+    }
+
     /// Tests that analyzing expr results in the expected guarantees
     fn test_analyze(expr: Expr, expected: Vec<LiteralGuarantee>) {
         println!("Begin analyze of {expr}");
