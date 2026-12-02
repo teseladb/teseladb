@@ -16,17 +16,21 @@
 use super::Lsm;
 use crate::compaction::{self, CompactJob};
 
-/// A clearing for an ingestion whose reset is installed.
+/// Clearings for an ingestion whose resets are installed, which take their steps together: those
+/// whose resets are installed before the first step joins in one, and level 0 is written again
+/// once for all of them.
 #[derive(Debug)]
 pub(super) struct Clearing {
-    id: u64,
+    ids: Vec<u64>,
     intervals: Vec<(Vec<u8>, Vec<u8>)>,
-    /// The flush mark of its tombstones ([`Lsm::flush_mark`]).
+    /// The flush mark of their tombstones ([`Lsm::flush_mark`]).
     needs: u64,
-    /// The level and the interval of its next step; level 0 is one step for all its intervals.
+    /// The level and the interval of the next step; level 0 is one step for all the intervals.
     level: usize,
     interval: usize,
-    /// Its step of level 0 started: the clearing ends once it is installed.
+    /// A step started: no other clearing joins.
+    started: bool,
+    /// The step of level 0 started: the clearings end once it is installed.
     last: bool,
 }
 
@@ -41,11 +45,27 @@ pub(super) enum Step {
 }
 
 impl Lsm {
-    /// Starts clearing `id` of `intervals`, whose tombstones went into the memtable frozen last.
+    /// Starts clearing `id` of `intervals`, whose tombstones went into the memtable frozen last:
+    /// with the clearings that have taken no step yet, if any.
     pub(super) fn start_clearing(&mut self, id: u64, intervals: Vec<(Vec<u8>, Vec<u8>)>) {
-        let level = self.version.levels.len() - 1;
         let needs = self.frozen;
-        self.clears.push(Clearing { id, intervals, needs, level, interval: 0, last: false });
+        if let Some(c) = self.clears.iter_mut().find(|c| !c.started) {
+            c.ids.push(id);
+            c.intervals.extend(intervals);
+            c.needs = c.needs.max(needs);
+            return;
+        }
+        let level = self.version.levels.len() - 1;
+        let (started, last) = (false, false);
+        let c = Clearing { ids: vec![id], intervals, needs, level, interval: 0, started, last };
+        self.clears.push(c);
+    }
+
+    /// Whether the next request is a clearing, which goes before the steps of the clearings
+    /// that wait: its reset is one manifest edit, and then it joins them.
+    pub(super) fn clear_next(&mut self) -> bool {
+        self.ingestion_next();
+        matches!(self.requests.front(), Some(super::Request::Clear { compact: true, .. }))
     }
 
     /// Whether a clearing's tombstones are in a file, so that its steps run.
@@ -61,7 +81,7 @@ impl Lsm {
                 Some(step) => return step,
                 None => {
                     let c = self.clears.remove(i);
-                    self.done.cleared.push(c.id);
+                    self.done.cleared.extend(c.ids);
                 }
             }
         }
@@ -75,6 +95,7 @@ impl Lsm {
         if c.last {
             return None;
         }
+        c.started = true;
         let plan = loop {
             if c.level == 0 {
                 break None;

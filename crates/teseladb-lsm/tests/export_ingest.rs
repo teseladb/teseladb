@@ -913,6 +913,49 @@ fn a_clearing_rewrites_only_the_files_over_its_intervals() {
     assert_eq!(reads(&mut lsm, &mut disk, b"a", b"n"), 6100);
 }
 
+/// Clearings asked for together share their steps: the files of level 0 that reach into any of
+/// their intervals are written again once for all of them. Ranges that come back to a core one
+/// after another each cleared on its own, and each wrote level 0 again (lane STOR2: 98 to 127
+/// clearings in a run of `tables_made_in_a_row`, the ingestions behind them waiting up to 40 s).
+#[test]
+fn clearings_asked_together_rewrite_level_zero_once() {
+    let cfg = LsmConfig { compaction_bytes_per_sec: 1 << 40, codec: Codec::None, ..small() };
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&cfg, &mut disk);
+    let interval = |g: u64| (format!("r{g:02}-").into_bytes(), format!("r{g:02}.").into_bytes());
+    // Eleven ranges side by side, twice over, in two files of level 0 that span them all.
+    for round in 0..2u64 {
+        for g in 1..=11u64 {
+            for i in 0..200u64 {
+                let k = format!("r{g:02}-{i:04}");
+                lsm.put(
+                    GroupId(g),
+                    round * 200 + i + 1,
+                    k.as_bytes(),
+                    ts(10 + round, 0),
+                    &[b'v'; 100],
+                )
+                .unwrap();
+            }
+        }
+        lsm.flush();
+        lsm.run_io(&mut disk, Nanos::ZERO);
+    }
+    let before = written(&lsm);
+    let one = lsm.clear_range(GroupId(1), vec![interval(1)]);
+    assert_eq!(lsm.run_io(&mut disk, Nanos::ZERO).cleared, vec![one]);
+    let alone = written(&lsm) - before;
+    let before = written(&lsm);
+    let ids: Vec<u64> = (2..=11).map(|g| lsm.clear_range(GroupId(g), vec![interval(g)])).collect();
+    let mut cleared = lsm.run_io(&mut disk, Nanos::ZERO).cleared;
+    cleared.sort_unstable();
+    assert_eq!(cleared, ids);
+    let together = written(&lsm) - before;
+    assert!(together < 3 * alone, "ten clearings wrote {together} bytes, one {alone}");
+    let v = lsm.view();
+    assert_eq!(scan(&mut lsm, &mut disk, &v, b"r", b"s", ts(99, 0)).len(), 0);
+}
+
 /// A clearing before an ingestion ends while exports of other ranges keep coming: the files it
 /// rewrites are few, and it goes before them, while a compaction of everything ran only once no
 /// request was queued, and an export set it aside (lane STOR: an ingestion over data the core

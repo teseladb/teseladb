@@ -38,7 +38,13 @@ impl Lsm {
             return Some(Job::Delete(Script::delete(&self.cfg, &numbers)));
         }
         // The steps of a clearing whose tombstones reached a file go first: an ingestion waits for
-        // it, and each rewrites only the few files over its intervals.
+        // it, and each rewrites only the few files over its intervals. A clearing asked for
+        // meanwhile goes before them, to join those that have taken no step yet.
+        if self.clear_next()
+            && let Some(job) = self.take_request()
+        {
+            return Some(job);
+        }
         match self.clearing_step() {
             Step::Job(job) => return Some(Job::Compact(job)),
             Step::Wait => return None,
