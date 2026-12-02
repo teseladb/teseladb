@@ -1052,33 +1052,33 @@ fn check_short_circuit(lhs: &ColumnarValue, op: &Operator) -> ShortCircuitStrate
 
     match lhs {
         ColumnarValue::Array(array) => {
-            // Check Boolean arrays directly.
-            if let Ok(bool_array) = as_boolean_array(array) {
-                // NULLs still need the RHS.
-                if bool_array.null_count() > 0 {
-                    return ShortCircuitStrategy::None;
-                }
+            // Check Boolean arrays directly: the type was checked above.
+            let bool_array =
+                as_boolean_array(array).expect("a Boolean value is a Boolean array");
+            // NULLs still need the RHS.
+            if bool_array.null_count() > 0 {
+                return ShortCircuitStrategy::None;
+            }
 
-                let len = bool_array.len();
-                if len == 0 {
-                    return ShortCircuitStrategy::None;
-                }
+            let len = bool_array.len();
+            if len == 0 {
+                return ShortCircuitStrategy::None;
+            }
 
-                let true_count = bool_array.values().count_set_bits();
-                if true_count == len {
-                    return ShortCircuitStrategy::ReturnLeft;
-                }
+            let true_count = bool_array.values().count_set_bits();
+            if true_count == len {
+                return ShortCircuitStrategy::ReturnLeft;
+            }
 
-                if true_count == 0 {
-                    return ShortCircuitStrategy::ReturnRight;
-                }
+            if true_count == 0 {
+                return ShortCircuitStrategy::ReturnRight;
+            }
 
-                let false_count = len - true_count;
-                if false_count as f32 / len as f32 <= PRE_SELECTION_THRESHOLD {
-                    // Only false rows need the RHS; the LHS has no NULLs here.
-                    let mask = BooleanArray::new(!bool_array.values(), None);
-                    return ShortCircuitStrategy::PreSelection { mask, fill_value: true };
-                }
+            let false_count = len - true_count;
+            if false_count as f32 / len as f32 <= PRE_SELECTION_THRESHOLD {
+                // Only false rows need the RHS; the LHS has no NULLs here.
+                let mask = BooleanArray::new(!bool_array.values(), None);
+                return ShortCircuitStrategy::PreSelection { mask, fill_value: true };
             }
         }
         ColumnarValue::Scalar(scalar) => {
@@ -6151,6 +6151,68 @@ mod tests {
             assert_eq!(&dictionary_result, &utf8_result);
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn a_regex_against_a_pattern_answers_alike_over_every_string_layout_and_their_dictionaries()
+    -> Result<()> {
+        let values = vec![Some("abc"), None, Some("ABC"), Some("def")];
+        let utf8 = Rc::new(StringArray::from(values.clone())) as ArrayRef;
+        let keys = UInt32Array::from(vec![Some(0), None, Some(1), Some(2), Some(3)]);
+        let pattern = ScalarValue::Utf8(Some("^abc$".to_string()));
+        let evaluate = |array: &ArrayRef, op: Operator| -> Result<ArrayRef> {
+            let schema = Rc::new(Schema::new(vec![Field::new("a", array.data_type().clone(), true)]));
+            let expr = binary(col("a", &schema)?, op, lit(pattern.clone()), &schema)?;
+            let batch = RecordBatch::try_new(schema, vec![Rc::clone(array)])?;
+            expr.evaluate(&batch)?.into_array(batch.num_rows())
+        };
+        for layout in [DataType::Utf8View, DataType::LargeUtf8] {
+            let plain = cast(&utf8, &layout)?;
+            let dictionary =
+                Rc::new(DictionaryArray::try_new(keys.clone(), Rc::clone(&plain))?) as ArrayRef;
+            let rows = Rc::new(StringArray::from(vec![
+                Some("abc"),
+                None,
+                None,
+                Some("ABC"),
+                Some("def"),
+            ])) as ArrayRef;
+            for op in [
+                Operator::RegexMatch,
+                Operator::RegexIMatch,
+                Operator::RegexNotMatch,
+                Operator::RegexNotIMatch,
+            ] {
+                assert_eq!(&evaluate(&plain, op)?, &evaluate(&utf8, op)?, "{layout} {op}");
+                assert_eq!(&evaluate(&dictionary, op)?, &evaluate(&rows, op)?, "{layout} {op}");
+            }
+        }
+        // A pattern that does not compile is refused whatever the layout.
+        let bad = ScalarValue::Utf8(Some("(".to_string()));
+        for layout in [DataType::Utf8View, DataType::LargeUtf8] {
+            let array = cast(&utf8, &layout)?;
+            let schema = Rc::new(Schema::new(vec![Field::new("a", layout.clone(), true)]));
+            let expr = binary(col("a", &schema)?, Operator::RegexIMatch, lit(bad.clone()), &schema)?;
+            let batch = RecordBatch::try_new(schema, vec![array])?;
+            assert!(expr.evaluate(&batch).is_err(), "{layout}");
+        }
+        // And so is a column of patterns with one that does not compile, with or without the flag.
+        let schema = Rc::new(Schema::new(vec![
+            Field::new("a", DataType::Utf8, true),
+            Field::new("b", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Rc::clone(&schema),
+            vec![
+                Rc::new(StringArray::from(vec!["abc", "x"])) as ArrayRef,
+                Rc::new(StringArray::from(vec!["a", "("])) as ArrayRef,
+            ],
+        )?;
+        for op in [Operator::RegexIMatch, Operator::RegexMatch] {
+            let expr = binary(col("a", &schema)?, op, col("b", &schema)?, &schema)?;
+            assert!(expr.evaluate(&batch).is_err(), "{op}");
+        }
         Ok(())
     }
 
