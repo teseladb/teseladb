@@ -1470,6 +1470,24 @@ mod tests {
     // TODO: add tests for v2 types
 
     #[test]
+    fn a_column_path_grows_shows_its_parts_and_comes_from_texts() {
+        let mut path = ColumnPath::from("a");
+        path.append(vec!["b".to_string()]);
+        assert_eq!(path.parts(), ["a", "b"]);
+        assert_eq!(path.as_ref(), ["a", "b"]);
+        assert_eq!(path.to_string(), "\"a.b\"");
+        assert_eq!(ColumnPath::from(vec!["a".to_string(), "b".to_string()]), path);
+    }
+
+    #[test]
+    fn a_descriptor_names_and_shares_its_root() {
+        let root = Rc::new(parse_message_type("message m { required int32 a; }").unwrap());
+        let descriptor = SchemaDescriptor::new(Rc::clone(&root));
+        assert_eq!(descriptor.name(), "m");
+        assert!(Rc::ptr_eq(&descriptor.root_schema_ptr(), &root));
+    }
+
+    #[test]
     fn test_primitive_type() {
         let mut result = Type::primitive_type_builder("foo", PhysicalType::INT32)
             .with_logical_type(Some(LogicalType::integer(32, true)))

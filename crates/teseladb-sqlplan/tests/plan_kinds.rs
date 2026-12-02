@@ -506,3 +506,11 @@ fn a_statement_is_named_and_written_by_its_kind() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn the_grouping_id_is_the_smallest_integer_that_holds_its_bits() {
+    assert_eq!(Aggregate::grouping_id_type(3, 0), DataType::UInt8);
+    assert_eq!(Aggregate::grouping_id_type(12, 1), DataType::UInt16);
+    assert_eq!(Aggregate::grouping_id_type(17, 0), DataType::UInt32);
+    assert_eq!(Aggregate::grouping_id_type(30, 4), DataType::UInt64);
+}

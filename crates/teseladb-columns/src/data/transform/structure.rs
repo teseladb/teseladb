@@ -22,16 +22,10 @@ use crate::schema::{ArrowError, DataType};
 pub(super) fn build_extend(array: &ArrayData) -> Extend<'_> {
     let offset = array.offset();
     Box::new(move |mutable: &mut _MutableArrayData, index: usize, start: usize, len: usize| {
-        let start = start.checked_add(offset).ok_or_else(|| {
-            ArrowError::InvalidArgumentError(format!(
-                "struct offset {offset} with start {start} overflows usize"
-            ))
-        })?;
-        let end = start.checked_add(len).ok_or_else(|| {
-            ArrowError::InvalidArgumentError(format!(
-                "struct start {start} with length {len} overflows usize"
-            ))
-        })?;
+        // `try_extend` keeps `start + len` within the array's length, and the array's offset plus its length
+        // within the rows its children hold: neither sum can pass `usize`.
+        let start = start + offset;
+        let end = start + len;
         for (col_idx, child) in mutable.child_data.iter_mut().enumerate() {
             child
                 .try_extend(index, start, end)

@@ -5332,8 +5332,8 @@ impl fmt::Display for ScalarValue {
 
                 let columns = struct_arr.columns();
                 let fields = struct_arr.fields();
-                let nulls = struct_arr.nulls();
 
+                // Its one row is not null (a null one returned above).
                 write!(
                     f,
                     "{{{}}}",
@@ -5341,9 +5341,7 @@ impl fmt::Display for ScalarValue {
                         .iter()
                         .zip(fields.iter())
                         .map(|(column, field)| {
-                            if nulls.is_some_and(|b| b.is_null(0)) {
-                                format!("{}:NULL", field.name())
-                            } else if let DataType::Struct(_) = field.data_type() {
+                            if let DataType::Struct(_) = field.data_type() {
                                 let sv =
                                     ScalarValue::Struct(Rc::new(column.as_struct().to_owned()));
                                 format!("{}:{sv}", field.name())

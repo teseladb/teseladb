@@ -1439,6 +1439,35 @@ mod tests {
     }
 
     #[test]
+    fn both_rules_leave_the_plan_as_it_is_when_leaf_pushdown_is_off() -> Result<()> {
+        let table_scan = test_table_scan_with_struct()?;
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .filter(leaf_udf(col("user"), "status").eq(lit("active")))?
+            .build()?;
+        let mut options = crate::common::config::ConfigOptions::default();
+        options.optimizer.enable_leaf_expression_pushdown = false;
+        let ctx = OptimizerContext::new_with_config_options(Rc::new(options));
+        let rules: [Rc<dyn OptimizerRule>; 2] =
+            [Rc::new(ExtractLeafExpressions::new()), Rc::new(PushDownLeafProjections::new())];
+        for rule in rules {
+            let out = rule.rewrite(plan.clone(), &ctx)?;
+            assert!(!out.transformed, "{} changed the plan", rule.name());
+            assert_eq!(out.data, plan);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_plan_without_inputs_has_nothing_to_extract() -> Result<()> {
+        let table_scan = test_table_scan_with_struct()?;
+        let out =
+            ExtractLeafExpressions::new().rewrite(table_scan.clone(), &OptimizerContext::new())?;
+        assert!(!out.transformed);
+        assert_eq!(out.data, table_scan);
+        Ok(())
+    }
+
+    #[test]
     fn test_extract_from_filter() -> Result<()> {
         let table_scan = test_table_scan_with_struct()?;
         let plan = LogicalPlanBuilder::from(table_scan.clone())

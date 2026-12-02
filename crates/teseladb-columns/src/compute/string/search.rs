@@ -629,6 +629,17 @@ mod tests {
     }
 
     #[test]
+    fn the_table_of_commonness_ranks_spaces_and_small_letters_over_capitals_and_controls() {
+        // The table is computed while compiling; computed again here it is the same.
+        let table = super::commonness();
+        assert_eq!(table, super::COMMON);
+        assert_eq!(table[usize::from(b' ')], 255);
+        assert!(table[usize::from(b'e')] > table[usize::from(b'E')]);
+        assert!(table[usize::from(b'7')] > table[usize::from(b'#')]);
+        assert!(table[0xa0] > table[0xe0] && table[0xe0] > table[0x01]);
+    }
+
+    #[test]
     fn a_needle_is_found_where_it_first_is() {
         assert_eq!(find(b"la tesela de teselas", b"tesela"), Some(3));
         assert_eq!(find(b"la tesela de teselas", b"teselas"), Some(13));

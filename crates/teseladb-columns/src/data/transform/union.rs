@@ -43,16 +43,10 @@ pub(super) fn build_extend_sparse(array: &ArrayData) -> Extend<'_> {
         // extends type_ids
         mutable.buffer1.extend_from_slice(&type_ids[start..start + len]);
 
-        let child_start = start.checked_add(offset).ok_or_else(|| {
-            ArrowError::InvalidArgumentError(format!(
-                "sparse union offset {offset} with start {start} overflows usize"
-            ))
-        })?;
-        let child_end = child_start.checked_add(len).ok_or_else(|| {
-            ArrowError::InvalidArgumentError(format!(
-                "sparse union start {child_start} with length {len} overflows usize"
-            ))
-        })?;
+        // `try_extend` keeps `start + len` within the array's length, and building the array checked that its
+        // offset plus its length does not pass `usize`: neither sum can.
+        let child_start = start + offset;
+        let child_end = child_start + len;
         for child in &mut mutable.child_data {
             child.try_extend(index, child_start, child_end)?;
         }

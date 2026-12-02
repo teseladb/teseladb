@@ -171,6 +171,47 @@ fn a_physical_expression_lists_snapshots_and_rebuilds() {
     assert_eq!(sql, "a ASC NULLS LAST");
 }
 
+#[test]
+fn sort_expressions_of_other_columns_differ_and_hash_apart() {
+    use std::collections::HashSet;
+    let (a, b) = (PhysicalSortExpr::new(column("a"), ASC), PhysicalSortExpr::new(column("b"), ASC));
+    assert_ne!(a, b);
+    assert!(!a.satisfy_expr(&b, &schema()));
+    let set: HashSet<_> = [a.clone(), a.clone(), b.clone()].into_iter().collect();
+    assert_eq!(set.len(), 2);
+    let ra = PhysicalSortRequirement::new(column("a"), Some(ASC));
+    let rb = PhysicalSortRequirement::new(column("b"), Some(ASC));
+    assert_ne!(ra, rb);
+    assert!(!ra.compatible(&rb));
+
+    // A literal sorts as a column of its value on every row.
+    let batch = RecordBatch::try_new(
+        Rc::new(schema()),
+        vec![Rc::new(Int64Array::from(vec![1, 2])), Rc::new(Int64Array::from(vec![3, 4]))],
+    )
+    .expect("a batch");
+    let constant = PhysicalSortExpr::new(lit(ScalarValue::Int64(Some(7))), ASC);
+    assert_eq!(constant.evaluate_to_sort_column(&batch).expect("a column").values.len(), 2);
+
+    let ordering = LexOrdering::new([a.clone(), b.clone()]).expect("two keys");
+    let mut kept = ordering.clone();
+    assert!(!kept.truncate(2) && !kept.truncate(0));
+    let longer =
+        LexOrdering::new([a.reverse(), b.reverse(), PhysicalSortExpr::new(lit(1i64), ASC)])
+            .expect("three keys");
+    assert!(!ordering.is_reverse(&longer));
+    let other_keys = LexOrdering::new([b.reverse()]).expect("one key");
+    assert!(!ordering.is_reverse(&other_keys));
+
+    let requirement = LexRequirement::new([ra.clone()]).expect("a requirement");
+    assert!(OrderingRequirements::new_alternatives(Vec::new(), true).is_none());
+    let mut soft =
+        OrderingRequirements::new_alternatives([requirement.clone()], true).expect("one");
+    assert_eq!(soft.len(), 1);
+    soft[0] = LexRequirement::new([rb]).expect("another");
+    assert_ne!(soft.first(), &requirement);
+}
+
 /// The SQL text of a sort expression.
 struct SqlText<'a>(&'a PhysicalSortExpr);
 

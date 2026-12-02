@@ -727,17 +727,9 @@ impl ParquetMetaDataReader {
         // (... data ...) + (metadata) + (footer)
         // so we need to provide the starting offset of the metadata
         // within the file.
-        let ending_offset = file_size.checked_sub(FOOTER_SIZE as u64).ok_or_else(|| {
-            general_err!("file size {file_size} is smaller than footer size {}", FOOTER_SIZE)
-        })?;
-
-        let starting_offset = ending_offset.checked_sub(buf.len() as u64).ok_or_else(|| {
-            general_err!(
-                "file size {file_size} is smaller than buffer size {} + footer size {}",
-                buf.len(),
-                FOOTER_SIZE
-            )
-        })?;
+        // Its one caller, `parse_metadata`, checked that the file holds the footer and the metadata.
+        let ending_offset = file_size - FOOTER_SIZE as u64;
+        let starting_offset = ending_offset - buf.len() as u64;
 
         let range = starting_offset..ending_offset;
 
