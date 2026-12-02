@@ -1,14 +1,14 @@
 //! A `primaryPreferred` read of a range tries the range's real leader first (007 FR-013): it goes as the read of
-//! `primary`, to the leader the route names or the one the last refusal named, and goes to the followers, at their
-//! closed marks, only when no leader can be reached. A range just split has no leader in the routing table until
-//! its leader publishes itself: the read went to the nearest follower then, at a mark up to seconds old, and missed
-//! the writes confirmed with `w: majority` just before it (025 T080, scenario `dump-restore-indexes`).
+//! `primary`, with the command's read concern, to the leader the route names or the one the last refusal named, and
+//! goes to the followers, at their closed marks, only when no leader can be reached. A range just split has no leader
+//! in the routing table until its leader publishes itself: the read went to the nearest follower then, at a mark up to
+//! seconds old, and missed the writes confirmed with `w: majority` just before it (025 T080, scenario
+//! `dump-restore-indexes`).
 //!
 //! No request between nodes changes: the attempt on the leader is the scan of `primary` and the reads on the
 //! followers are the scan with a preference, which nodes of 0.2.2 read too.
 
 use teseladb_range::host::RangeError;
-use teseladb_range::read::ReadConcern;
 use teseladb_router::read_pref::{Mode, ReadPreference};
 use teseladb_router::table::RouteEntry;
 use teseladb_types::NodeId;
@@ -22,6 +22,8 @@ const LEADER_TRIES: u32 = 3;
 /// Where the next attempt of a `primaryPreferred` read goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LeaderFirst {
+    /// The read has `primaryPreferred`.
+    preferred: bool,
     /// The read still tries the leader.
     on: bool,
     /// Refusals of the leader's attempts so far.
@@ -37,30 +39,33 @@ impl LeaderFirst {
     /// The state of a read with `pref`: it tries the leader first under `primaryPreferred` alone.
     #[must_use]
     pub(crate) fn new(pref: Option<&ReadPreference>) -> LeaderFirst {
-        LeaderFirst {
-            on: pref.is_some_and(|p| p.mode == Mode::PrimaryPreferred),
-            misses: 0,
-            named: None,
-            skip_route: false,
-        }
+        let preferred = pref.is_some_and(|p| p.mode == Mode::PrimaryPreferred);
+        LeaderFirst { preferred, on: preferred, misses: 0, named: None, skip_route: false }
     }
 
-    /// The request for range `e` of `req`, as built for the read, and whether it goes to the leader. While the read
-    /// tries the leader, a scan with a preference at no mark goes as the leader's scan (at `majority`, as a leader
-    /// served it before): to the leader the last refusal named, else the one the route names, else through this
-    /// node's core, which sends it to the leader its replica knows. Any other request goes as built.
+    /// The request for range `e` of `req`, as built for the read, and whether it goes to the leader. Under
+    /// `primaryPreferred` a scan goes, while the read tries the leader, to the leader the last refusal named, else the
+    /// one the route names, else through this node's core, which sends it to the leader its replica knows; once no
+    /// leader is reachable, as `followers` makes it of the scan, the scan with the preference on the followers. Any
+    /// other request goes as built.
     #[must_use]
-    pub(crate) fn route(&self, e: &RouteEntry, req: RemoteReq) -> (DataReq, bool) {
+    pub(crate) fn route(
+        &self,
+        e: &RouteEntry,
+        req: RemoteReq,
+        followers: impl FnOnce(RemoteReq) -> RemoteReq,
+    ) -> (DataReq, bool) {
         match req {
-            RemoteReq::FollowerScan { start, end, limit, backward, at: None, .. } if self.on => {
-                let concern = ReadConcern::Majority;
-                let scan = RemoteReq::Scan { start, end, limit, concern, backward };
+            scan @ RemoteReq::Scan { .. } if self.preferred && self.on => {
                 let route = e.leader_hint.filter(|_| !self.skip_route);
                 let request = match self.named.or(route) {
                     Some(leader) => DataReq::At(leader, e.group, scan),
                     None => DataReq::Remote(e.group, scan),
                 };
                 (request, true)
+            }
+            scan @ RemoteReq::Scan { .. } if self.preferred => {
+                (DataReq::Remote(e.group, followers(scan)), false)
             }
             other => (DataReq::Remote(e.group, other), false),
         }
@@ -104,6 +109,7 @@ impl LeaderFirst {
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
+    use teseladb_range::read::ReadConcern;
     use teseladb_types::GroupId;
 
     use super::*;
@@ -138,20 +144,29 @@ mod tests {
         }
     }
 
+    /// The scan of `primary`, with the command's read concern.
     fn leader_scan() -> RemoteReq {
         RemoteReq::Scan {
             start: vec![1],
             end: vec![9],
             limit: 10,
-            concern: ReadConcern::Majority,
+            concern: ReadConcern::Local,
             backward: false,
         }
     }
 
+    fn on_followers(_: RemoteReq) -> RemoteReq {
+        follower_scan()
+    }
+
+    fn unused(_: RemoteReq) -> RemoteReq {
+        panic!("the read goes to a leader")
+    }
+
     #[test]
-    fn a_primary_preferred_read_goes_to_the_leader_the_route_names_as_the_leader_s_scan() {
+    fn a_primary_preferred_read_goes_to_the_leader_the_route_names_as_the_scan_of_primary() {
         let first = LeaderFirst::new(Some(&pref("primaryPreferred")));
-        let (request, leader) = first.route(&entry(Some(3)), follower_scan());
+        let (request, leader) = first.route(&entry(Some(3)), leader_scan(), unused);
         assert!(leader);
         assert_eq!(request, DataReq::At(NodeId(3), GroupId(7), leader_scan()));
     }
@@ -159,7 +174,7 @@ mod tests {
     #[test]
     fn a_range_without_a_known_leader_is_read_through_this_node_s_core_not_on_a_follower() {
         let first = LeaderFirst::new(Some(&pref("primaryPreferred")));
-        let (request, leader) = first.route(&entry(None), follower_scan());
+        let (request, leader) = first.route(&entry(None), leader_scan(), unused);
         assert!(leader);
         assert_eq!(request, DataReq::Remote(GroupId(7), leader_scan()));
     }
@@ -169,7 +184,7 @@ mod tests {
         let mut first = LeaderFirst::new(Some(&pref("primaryPreferred")));
         assert!(first.after(&RangeError::NotLeader { hint: NodeId(0) }, false));
         assert!(!first.tries_leader());
-        let (request, leader) = first.route(&entry(None), follower_scan());
+        let (request, leader) = first.route(&entry(None), leader_scan(), on_followers);
         assert!(!leader);
         assert_eq!(request, DataReq::Remote(GroupId(7), follower_scan()));
     }
@@ -178,7 +193,7 @@ mod tests {
     fn a_refusal_that_names_a_leader_sends_the_next_attempt_to_it() {
         let mut first = LeaderFirst::new(Some(&pref("primaryPreferred")));
         assert!(first.after(&RangeError::NotLeader { hint: NodeId(2) }, true));
-        let (request, _) = first.route(&entry(Some(3)), follower_scan());
+        let (request, _) = first.route(&entry(Some(3)), leader_scan(), unused);
         assert_eq!(request, DataReq::At(NodeId(2), GroupId(7), leader_scan()));
         // The same leader named again goes after the pause of any refusal.
         assert!(!first.after(&RangeError::NotLeader { hint: NodeId(2) }, true));
@@ -193,7 +208,7 @@ mod tests {
         let mut first = LeaderFirst::new(Some(&pref("primaryPreferred")));
         assert!(!first.after(&RangeError::NotLeader { hint: NodeId(0) }, true));
         assert!(first.tries_leader());
-        let (request, _) = first.route(&entry(Some(3)), follower_scan());
+        let (request, _) = first.route(&entry(Some(3)), leader_scan(), unused);
         assert_eq!(request, DataReq::Remote(GroupId(7), leader_scan()));
     }
 
@@ -204,37 +219,24 @@ mod tests {
         assert!(first.tries_leader());
         for mode in ["primary", "secondary", "secondaryPreferred", "nearest"] {
             let other = LeaderFirst::new(Some(&pref(mode)));
-            let (request, leader) = other.route(&entry(Some(3)), follower_scan());
+            let (request, leader) = other.route(&entry(Some(3)), follower_scan(), unused);
             assert!(!leader, "{mode}");
             assert_eq!(request, DataReq::Remote(GroupId(7), follower_scan()), "{mode}");
+            let (request, _) = other.route(&entry(Some(3)), leader_scan(), unused);
+            assert_eq!(request, DataReq::Remote(GroupId(7), leader_scan()), "{mode}");
         }
         let none = LeaderFirst::new(None);
-        assert_eq!(
-            none.route(&entry(Some(3)), leader_scan()).0,
-            DataReq::Remote(GroupId(7), leader_scan())
-        );
+        let (request, leader) = none.route(&entry(Some(3)), leader_scan(), unused);
+        assert!(!leader);
+        assert_eq!(request, DataReq::Remote(GroupId(7), leader_scan()));
     }
 
     #[test]
-    fn a_scan_at_a_statement_s_mark_is_left_as_built() {
+    fn a_read_that_is_not_a_scan_is_left_as_built() {
         let first = LeaderFirst::new(Some(&pref("primaryPreferred")));
-        let at = teseladb_hlc::Hlc { physical: 5, logical: 0 };
-        let scan = match follower_scan() {
-            RemoteReq::FollowerScan {
-                start, end, limit, max_stale_ms, nodes, backward, ..
-            } => RemoteReq::FollowerScan {
-                start,
-                end,
-                limit,
-                max_stale_ms,
-                nodes,
-                backward,
-                at: Some(at),
-            },
-            other => other,
-        };
-        let (request, leader) = first.route(&entry(Some(3)), scan.clone());
+        let read = RemoteReq::Read { key: vec![1], at: None };
+        let (request, leader) = first.route(&entry(Some(3)), read.clone(), unused);
         assert!(!leader);
-        assert_eq!(request, DataReq::Remote(GroupId(7), scan));
+        assert_eq!(request, DataReq::Remote(GroupId(7), read));
     }
 }

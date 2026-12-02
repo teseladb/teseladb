@@ -84,15 +84,29 @@ fn a_primary_preferred_read_after_a_majority_write_and_a_split_finds_the_write()
         .with("shardCollection", "app.c")
         .with("key", Document::new().with("_id", 1));
     assert!(ok(&c.run("admin", shard)));
+    // A unique index: each insert reads its entries first, with the preference the driver sends on every command.
+    let index = Document::new()
+        .with("key", Document::new().with("v", 1))
+        .with("name", "v_1")
+        .with("unique", true);
+    let create = Document::new()
+        .with("createIndexes", "c")
+        .with("indexes", Value::Array(vec![Value::Document(index)]))
+        .with("$readPreference", primary_preferred());
+    assert!(ok(&c.run("app", create)));
     let mut missed = Vec::new();
     for i in 0..ROUNDS {
         let doc = Document::new().with("_id", i).with("v", i * 10);
         let insert = Document::new()
             .with("insert", "c")
             .with("documents", Value::Array(vec![Value::Document(doc)]))
-            .with("writeConcern", majority.clone());
+            .with("writeConcern", majority.clone())
+            .with("$readPreference", primary_preferred());
+        let began = std::time::Instant::now();
         let r = c.run("app", insert);
         assert!(ok(&r), "{r:?}");
+        assert!(r.get("writeErrors").is_none(), "{r:?}");
+        assert!(began.elapsed() < Duration::from_secs(5), "insert {i} took {:?}", began.elapsed());
         let split =
             Document::new().with("split", "app.c").with("middle", Document::new().with("_id", i));
         until("the split", || ok(&c.run("admin", split.clone())).then_some(()));
