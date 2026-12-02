@@ -67,6 +67,10 @@ pub struct Fetch {
     pub file: u32,
     /// Where in the file.
     pub offset: u64,
+    /// The replica that asks reads the last entry the export holds, which the bundle's last file
+    /// then states (007 FR-039, `teseladb_range::snapshot::trailer_at`). One byte more, sent only
+    /// once every node reads range format 8: a node of 0.2.2 refuses a request with it.
+    pub stated: bool,
 }
 
 /// A forwarded request.
@@ -121,6 +125,9 @@ impl Request {
             Request::Fetch(f) => {
                 let mut e = Encoder::new();
                 e.u8(FETCH).u64(f.group.0).u64(f.index).u32(f.file).u64(f.offset);
+                if f.stated {
+                    e.u8(1);
+                }
                 e.finish()
             }
             Request::Data(b) => [&[DATA][..], b].concat(),
@@ -180,13 +187,16 @@ impl Request {
         match d.u8()? {
             GROUP0 => Group0Command::decode(&b[1..]).map(Request::Group0),
             FETCH => {
-                let f = Fetch {
-                    group: GroupId(d.u64()?),
-                    index: d.u64()?,
-                    file: d.u32()?,
-                    offset: d.u64()?,
+                let (group, index, file, offset) =
+                    (GroupId(d.u64()?), d.u64()?, d.u32()?, d.u64()?);
+                // The request of a node of 0.2.2 ends here.
+                let stated = match d.remaining() {
+                    0 => false,
+                    _ if d.u8()? == 1 => true,
+                    _ => return Err(DecodeError::InvalidValue { offset: 29 }),
                 };
                 d.finish()?;
+                let f = Fetch { group, index, file, offset, stated };
                 Ok(Request::Fetch(f))
             }
             DATA => Ok(Request::Data(b[1..].to_vec())),
@@ -301,7 +311,14 @@ mod tests {
     fn requests_and_answers_read_back() {
         let reqs = [
             Request::Group0(Group0Command::NodeBoot { node: NodeId(3), boot_epoch: 2 }),
-            Request::Fetch(Fetch { group: GroupId(1), index: 9, file: 2, offset: 1 << 20 }),
+            Request::Fetch(Fetch {
+                group: GroupId(1),
+                index: 9,
+                file: 2,
+                offset: 1 << 20,
+                stated: false,
+            }),
+            Request::Fetch(Fetch { group: GroupId(1), index: 9, file: 0, offset: 0, stated: true }),
             Request::Data(vec![1, 2]),
             Request::Catalog(vec![3]),
             Request::KillSessions(KillScope::All),
@@ -351,8 +368,16 @@ mod tests {
         assert!(Request::decode(&[]).is_err());
         assert!(Request::decode(&[7]).is_err());
         assert!(Request::decode(&[FETCH, 1]).is_err());
-        let mut long =
-            Request::Fetch(Fetch { group: GroupId(1), index: 1, file: 0, offset: 0 }).encode();
+        let fetch = |stated| Fetch { group: GroupId(1), index: 1, file: 0, offset: 0, stated };
+        // A fetch that does not ask for the stated entry is the 0.2.2 request, byte for byte: 29
+        // bytes, which a node of 0.2.2 reads.
+        assert_eq!(Request::Fetch(fetch(false)).encode().len(), 29);
+        let mut stated = Request::Fetch(fetch(true)).encode();
+        assert_eq!(stated.len(), 30);
+        // A flag that is not 1, or bytes after it.
+        *stated.last_mut().expect("the flag") = 0;
+        assert!(Request::decode(&stated).is_err());
+        let mut long = Request::Fetch(fetch(true)).encode();
         long.push(0);
         assert!(Request::decode(&long).is_err());
         assert!(Request::decode(&[GROUP0, 0xff, 0xff]).is_err());

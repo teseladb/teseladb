@@ -125,23 +125,38 @@ pub struct Bundle {
     pub ssts: Vec<Vec<u8>>,
     /// Segment files of the search indexes, each as the search layer encoded it.
     pub segments: Vec<Vec<u8>>,
+    /// The last entry of the range whose versions the SST files hold, as the replica that
+    /// exported them states it (007 FR-039): at or past the snapshot's index, and the flushed
+    /// index the replica that waits ingests them with. `None` from a sender of 0.2.2, or for a
+    /// replica that did not ask for it: the snapshot's index stands for it.
+    pub index: Option<u64>,
 }
 
 /// The files [`split`] sends for `b`: the SST files, the segment files and a last file with
-/// [`BUNDLE_MAGIC`] and the number of each.
+/// [`BUNDLE_MAGIC`], the number of each and, when it has one, the index the SST files reach.
 pub fn bundle(b: &Bundle) -> Vec<Vec<u8>> {
     let mut files = b.ssts.clone();
     files.extend(b.segments.iter().cloned());
-    files.push(trailer(b.ssts.len(), b.segments.len()));
+    files.push(trailer_at(b.ssts.len(), b.segments.len(), b.index));
     files
 }
 
 /// The last file of a bundle of `ssts` SST files and `segments` segment files, for a sender
 /// that reads the SST files from its disk piece by piece instead of holding them.
 pub fn trailer(ssts: usize, segments: usize) -> Vec<u8> {
+    trailer_at(ssts, segments, None)
+}
+
+/// [`trailer`] that states the last entry the SST files hold (007 FR-039). Without it, the file
+/// is the one a node of 0.2.2 reads; with it, eight bytes more that only a replica that asked
+/// for them gets ([`unbundle`]), since a node of 0.2.2 refuses them.
+pub fn trailer_at(ssts: usize, segments: usize, index: Option<u64>) -> Vec<u8> {
     let mut last = BUNDLE_MAGIC.to_vec();
     last.extend_from_slice(&(ssts as u32).to_le_bytes());
     last.extend_from_slice(&(segments as u32).to_le_bytes());
+    if let Some(index) = index {
+        last.extend_from_slice(&index.to_le_bytes());
+    }
     last
 }
 
@@ -149,14 +164,22 @@ pub fn trailer(ssts: usize, segments: usize) -> Vec<u8> {
 pub fn unbundle(mut files: Vec<Vec<u8>>) -> Option<Bundle> {
     let last = files.pop()?;
     let rest = last.strip_prefix(BUNDLE_MAGIC.as_slice())?;
-    let &[a, b, c, d, e, f, g, h] = rest else { return None };
+    let (counts, index) = match rest.len() {
+        8 => (rest, None),
+        16 => {
+            let (counts, index) = rest.split_at(8);
+            (counts, Some(u64::from_le_bytes(index.try_into().ok()?)))
+        }
+        _ => return None,
+    };
+    let &[a, b, c, d, e, f, g, h] = counts else { return None };
     let ssts = u32::from_le_bytes([a, b, c, d]) as usize;
     let segments = u32::from_le_bytes([e, f, g, h]) as usize;
     if ssts.checked_add(segments)? != files.len() {
         return None;
     }
     let segments = files.split_off(ssts);
-    Some(Bundle { ssts: files, segments })
+    Some(Bundle { ssts: files, segments, index })
 }
 
 /// Why a chunk was refused.

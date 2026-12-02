@@ -1057,6 +1057,7 @@ impl World {
                     let d = l.take_completions();
                     c.lsm_done.flushed.extend(d.flushed);
                     c.lsm_done.exported.extend(d.exported);
+                    c.lsm_done.exported_flushed.extend(d.exported_flushed);
                     c.lsm_done.ingested.extend(d.ingested);
                     c.lsm_done.cleared.extend(d.cleared);
                     c.lsm_inflight = op.is_some();
@@ -1130,6 +1131,7 @@ impl World {
             let d = c.lsm.as_ref().expect("its LSM is open").borrow_mut().on_io_done(done, local);
             c.lsm_done.flushed.extend(d.flushed);
             c.lsm_done.exported.extend(d.exported);
+            c.lsm_done.exported_flushed.extend(d.exported_flushed);
             c.lsm_done.ingested.extend(d.ingested);
             c.lsm_done.cleared.extend(d.cleared);
             self.pump(node, core);

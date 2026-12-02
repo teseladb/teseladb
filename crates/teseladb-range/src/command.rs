@@ -53,9 +53,15 @@ pub const KIND_FENCE: u16 = 16;
 /// that number their new documents ([`FORMAT_LOCAL_IDS`]), 5 [`KIND_WRITE_SIZED`],
 /// [`KIND_RESOLVE_INTENTS_SIZED`] and [`KIND_ADJUST_SIZED`], 6 [`KIND_FREEZE`], [`KIND_RELEASE`]
 /// and [`KIND_MERGE_ARCHIVE`], 7 no command but the snapshots that carry exact counts
-/// ([`FORMAT_SNAPSHOT_COUNTS`]). A node records it in Group 0 (FR-027), and a leader writes a
-/// command of a format only once every node that is not removed records it.
-pub const FORMAT: u8 = 7;
+/// ([`FORMAT_SNAPSHOT_COUNTS`]), 8 no command but the data of a snapshot that states the last
+/// entry it holds ([`FORMAT_STATED_INDEX`]). A node records it in Group 0 (FR-027), and a leader
+/// writes a command of a format only once every node that is not removed records it.
+pub const FORMAT: u8 = 8;
+/// The format from which a node asks the replica that serves a snapshot's data for the last entry
+/// the data holds, states it when asked, and ingests the data with that entry as the range's
+/// flushed index (007 FR-039): a replica asks only once every node that is not removed records
+/// it, since a node of an earlier one refuses the request.
+pub const FORMAT_STATED_INDEX: u8 = 8;
 /// The format from which a node reads the section of a range's snapshot that carries its exact
 /// counts with the intents not resolved yet (007 FR-039): a replica writes it only once every
 /// node that is not removed records this format (`Lsm::set_snapshot_counts`), since a

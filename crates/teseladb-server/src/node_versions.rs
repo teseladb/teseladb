@@ -189,6 +189,18 @@ pub fn snapshot_counts(sm: &Group0Sm) -> bool {
         .all(|v| version_of(v, RANGE) >= teseladb_range::command::FORMAT_SNAPSHOT_COUNTS)
 }
 
+/// Whether every node that is not removed reads the requests for a range snapshot's data that ask
+/// for the last entry the data holds, and states it in the data it serves (007 FR-039): a node of
+/// an earlier binary refuses such a request, and a replica of 0.2.2 a bundle whose last file
+/// states it. A node that recorded nothing yet runs this binary.
+pub fn stated_index(sm: &Group0Sm) -> bool {
+    sm.nodes
+        .values()
+        .filter(|n| n.state != NodeState::Removed)
+        .filter_map(|n| sm.settings.get(&key(n.id)))
+        .all(|v| version_of(v, RANGE) >= teseladb_range::command::FORMAT_STATED_INDEX)
+}
+
 /// The pieces of the column blocks whose measure let them in (025 FR-059): a node writes no other,
 /// whatever its cluster reads. None until the measurement campaign lets one in, which changes this
 /// set; a measurement run pins its own pieces with [`teseladb_lsm::COLUMN_PIECES_ENV`].
@@ -576,6 +588,28 @@ mod tests {
         sm.settings.insert(key(NodeId(1)), ours());
         sm.settings.insert(key(NodeId(2)), format_6);
         assert!(snapshot_counts(&sm), "a removed node does not count");
+    }
+
+    #[test]
+    fn a_snapshots_data_states_its_entry_only_once_every_node_reads_it() {
+        use NodeState::{Active, Removed};
+        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        assert!(stated_index(&sm), "nodes that recorded nothing run this binary");
+        sm.settings.insert(key(NodeId(1)), ours());
+        sm.settings.insert(key(NodeId(2)), ours());
+        assert!(stated_index(&sm));
+        // A node of 0.2.2 (range format 5) or of format 7 refuses the request that asks for it.
+        for format in [teseladb_range::command::FORMAT_SIZED, 7] {
+            let older =
+                Document::new().with(FCV, "9.0").with(RANGE, i64::from(format)).to_bytes().unwrap();
+            sm.settings.insert(key(NodeId(2)), older.clone());
+            assert!(!stated_index(&sm), "format {format}");
+            assert_eq!(snapshot_counts(&sm), format >= 7, "format {format}");
+            let mut gone = with_nodes(&[(1, Active, None), (2, Removed, None)]);
+            gone.settings.insert(key(NodeId(1)), ours());
+            gone.settings.insert(key(NodeId(2)), older);
+            assert!(stated_index(&gone), "a removed node does not count");
+        }
     }
 
     #[test]
