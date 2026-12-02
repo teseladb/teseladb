@@ -730,6 +730,80 @@ fn semi_anti_outer_and_mixed_joins_and_aggregations_over_them_give_the_rows_of_o
 }
 
 #[test]
+fn halves_of_aggregations_and_joins_whose_keys_do_not_pair_by_type_stay_at_the_coordinator() {
+    use teseladb_sqlexec::aggregate::AggregateMode;
+    use teseladb_sqlexec::keyed::keyed_cut;
+    use teseladb_sqlexec::physical_planner::{OperatorSpec, PhysicalPlan};
+
+    fn first_mut<'a>(
+        plan: &'a mut PhysicalPlan,
+        wanted: &dyn Fn(&OperatorSpec) -> bool,
+    ) -> Option<&'a mut PhysicalPlan> {
+        if wanted(&plan.op) {
+            return Some(plan);
+        }
+        plan.inputs.iter_mut().find_map(|input| first_mut(input, wanted))
+    }
+    let catalogue = Catalogue::operators();
+    let cut_of = |plan: &PhysicalPlan, chains: bool| {
+        let spread = Spread {
+            catalogue: &catalogue,
+            parts: 4,
+            partitions: layouts()[0].clone(),
+            stages: Vec::new(),
+            busy: Vec::new(),
+            gathered: 0,
+            chains,
+            moved: None,
+        };
+        keyed_cut(plan, &spread, 512).is_some()
+    };
+    let is_aggregate = |op: &OperatorSpec| matches!(op, OperatorSpec::Aggregate(_));
+    let is_join = |op: &OperatorSpec| matches!(op, OperatorSpec::HashJoin(_));
+    for chains in [true, false] {
+        // The partial half of an aggregation is the fragments', not a keyed stage's.
+        let mut grouped = catalogue
+            .physical("SELECT user_id, count(*) FROM events GROUP BY user_id")
+            .expect("planned");
+        let aggregate = first_mut(&mut grouped, &is_aggregate).expect("an aggregation");
+        assert!(cut_of(aggregate, chains), "chains {chains}: the whole aggregation spreads");
+        if let OperatorSpec::Aggregate(spec) = &mut aggregate.op {
+            spec.mode = AggregateMode::Partial;
+        }
+        assert!(!cut_of(aggregate, chains), "chains {chains}: a partial half");
+
+        let sql =
+            "SELECT e._id, s.pages FROM events AS e JOIN sessions AS s ON e.session_id = s._id";
+        let mut joined = catalogue.physical(sql).expect("planned");
+        let join = first_mut(&mut joined, &is_join).expect("a join");
+        assert!(cut_of(join, chains), "chains {chains}: the join spreads");
+        // Keys of two types: the session key against a column of text.
+        let mut mixed = join.clone();
+        let text =
+            mixed.inputs[0].schema.fields().iter().position(|field| {
+                field.data_type() == &teseladb_columns::datatypes::DataType::Utf8
+            });
+        if let (OperatorSpec::HashJoin(spec), Some(text)) = (&mut mixed.op, text) {
+            spec.left_keys[0] = text;
+            assert!(!cut_of(&mixed, chains), "chains {chains}: keys of two types");
+        }
+        // A left key without its right key.
+        let mut uneven = join.clone();
+        if let OperatorSpec::HashJoin(spec) = &mut uneven.op {
+            spec.left_keys.push(0);
+        }
+        assert!(!cut_of(&uneven, chains), "chains {chains}: keys that do not pair");
+        // No keys at all.
+        let mut keyless = join.clone();
+        if let OperatorSpec::HashJoin(spec) = &mut keyless.op {
+            spec.left_keys.clear();
+            spec.right_keys.clear();
+        }
+        assert!(!cut_of(&keyless, chains), "chains {chains}: a join without keys");
+    }
+}
+
+#[test]
 fn a_join_stage_whose_keys_name_no_column_or_columns_of_two_types_is_refused_without_a_fault() {
     // Before, a key number past the columns of its side reached `HashJoin::try_new`, which indexed the schema with it:
     // a panic on the node that runs the partition.

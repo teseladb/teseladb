@@ -14,7 +14,7 @@ use teseladb_sqlexec::stage::RangeInfo;
 /// Rows in the table.
 const ROWS: i64 = 60;
 
-/// The table `wide` (`k`, `g`, `v` with nulls, `s` of 4 KiB) in batches of 20 rows with empty batches between them,
+/// The table `wide` (`k`, `g`, `v` with nulls, `s` of 4 KiB in every fifth row) in batches of 20 rows with empty batches between them,
 /// and the table `narrow` (`k`, `g`) of 12 rows.
 fn catalogue() -> Catalogue {
     let schema = Rc::new(Schema::new(vec![
@@ -29,8 +29,11 @@ fn catalogue() -> Catalogue {
         let v: ArrayRef = Rc::new(Int64Array::from_iter(
             range.clone().map(|i| (i % 3 != 0).then_some(i * 7 % 50)),
         ));
-        let s: ArrayRef =
-            Rc::new(StringArray::from_iter_values(range.map(|i| format!("{:04}", i).repeat(1024))));
+        // Every fifth row is 4 KiB wide, the others a few bytes: a step pays for narrow rows and then stops before a
+        // wide one.
+        let s: ArrayRef = Rc::new(StringArray::from_iter_values(
+            range.map(|i| format!("{:04}", i).repeat(if i % 5 == 2 { 1024 } else { 1 })),
+        ));
         RecordBatch::try_new(Rc::clone(&schema), vec![k, g, v, s]).expect("a batch")
     };
     let empty = RecordBatch::new_empty(Rc::clone(&schema));
@@ -54,7 +57,16 @@ fn catalogue() -> Catalogue {
 }
 
 /// Statements over the wide rows, one or more operators each.
-const STATEMENTS: [&str; 28] = [
+const STATEMENTS: [&str; 37] = [
+    "SELECT DISTINCT g, s FROM wide LIMIT 3",
+    "SELECT g, max(s) AS m FROM wide GROUP BY g ORDER BY m DESC LIMIT 2",
+    "SELECT s, unnest(make_array(k, v)) FROM wide",
+    "SELECT g, s, count(*) FROM wide GROUP BY ROLLUP (g, s)",
+    "SELECT k, s, sum(v) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM wide",
+    "SELECT k, s, sum(v) OVER (PARTITION BY g ORDER BY k ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM wide",
+    "SELECT k, s FROM wide WHERE v > 10",
+    "SELECT s, k FROM wide ORDER BY k LIMIT 7",
+    "SELECT g, s, count(*) FROM wide GROUP BY g, s",
     "SELECT w.k, n.k FROM wide AS w JOIN narrow AS n ON w.g = n.g AND w.v > n.k",
     "SELECT k, s FROM wide OFFSET 50",
     "SELECT k, sum(v) FILTER (WHERE v > 10) OVER (PARTITION BY g), count(*) FILTER (WHERE v > 20) OVER () FROM wide",
@@ -95,7 +107,7 @@ fn every_operator_gives_the_same_rows_when_a_step_pays_for_one_wide_row_at_most(
         let (whole, _) = catalogue.run_with(sql, None).unwrap_or_else(|e| panic!("{sql}: {e}"));
         let whole = sorted(text_rows(&whole));
         assert!(!whole.is_empty(), "{sql}");
-        for units in [1, 3] {
+        for units in [1, 3, 13] {
             let (out, stats) = catalogue
                 .run_with(sql, Some(units))
                 .unwrap_or_else(|e| panic!("{sql} {units}: {e}"));

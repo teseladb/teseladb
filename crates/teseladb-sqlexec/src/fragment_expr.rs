@@ -538,3 +538,21 @@ pub fn physical_of(
         }
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use teseladb_columns::datatypes::Metadata;
+
+    use super::*;
+
+    #[test]
+    fn a_value_travels_only_with_a_type_whose_name_reads_back_as_the_same_type() {
+        assert_eq!(type_name(&DataType::Utf8).expect("a name"), "Utf8");
+        // The name of a type does not carry the metadata of its fields.
+        let tagged = Field::new("i", DataType::Int32, true)
+            .with_metadata([("tag".to_owned(), "x".to_owned())].into_iter().collect::<Metadata>());
+        let error = type_name(&DataType::List(Rc::new(tagged))).expect_err("no name");
+        assert!(error.to_string().contains("a value of type"), "{error}");
+    }
+}

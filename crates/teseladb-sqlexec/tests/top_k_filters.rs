@@ -300,6 +300,33 @@ fn keyed_stages_take_a_threshold_by_their_group_key_or_join_side_but_not_from_an
     let right = keyed_targets(&cut, &[Want { tag: 2, column: last }]);
     assert_eq!((left.len(), right.len()), (1, 1), "{left:?} {right:?}");
     assert_ne!(left[0].0, right[0].0, "each side's own leaf");
+    // A join over another keyed stage: that side's fragments are the stage's, which take no filter.
+    let cut = cut_of(
+        "SELECT * FROM (SELECT user_id, count(*) AS n FROM events GROUP BY user_id) AS g \
+         JOIN sessions AS s ON g.user_id = s.user_id",
+    );
+    if cut.stage.post.is_empty() {
+        assert!(keyed_targets(&cut, &[Want { tag: 4, column: 0 }]).is_empty());
+    }
+}
+
+#[test]
+fn a_bounded_aggregation_passes_no_threshold_down() {
+    use teseladb_sqlexec::dynamic_targets::wants_of_inputs;
+    use teseladb_sqlexec::physical_planner::{OperatorSpec, PhysicalPlan};
+    fn bounded(plan: &PhysicalPlan) -> Option<&PhysicalPlan> {
+        if matches!(&plan.op, OperatorSpec::Aggregate(spec) if spec.limit.is_some()) {
+            return Some(plan);
+        }
+        plan.inputs.iter().find_map(bounded)
+    }
+    let catalogue = Catalogue::operators();
+    let sql =
+        "SELECT user_id, max(amount) AS m FROM events GROUP BY user_id ORDER BY m DESC LIMIT 3";
+    let plan = catalogue.physical(sql).expect("planned");
+    let aggregate = bounded(&plan).expect("a top-k aggregation");
+    // Its groups are the best ones, not those of a key range: a bound on the key would drop some.
+    assert_eq!(wants_of_inputs(aggregate, &[Want { tag: 0, column: 0 }]), vec![Vec::new()]);
 }
 
 #[test]

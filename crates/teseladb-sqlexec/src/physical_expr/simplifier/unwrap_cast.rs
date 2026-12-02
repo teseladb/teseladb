@@ -751,6 +751,26 @@ mod tests {
     }
 
     #[test]
+    fn a_cast_beside_a_literal_stays_under_an_operator_that_is_no_comparison_or_past_its_type() {
+        let schema = Schema::new(vec![Field::new("small_int", DataType::Int8, false)]);
+        let cast = || -> Rc<dyn PhysicalExpr> {
+            Rc::new(CastExpr::new(col("small_int", &schema).unwrap(), DataType::Int64, None))
+        };
+        for op in [Operator::Plus, Operator::Multiply, Operator::BitwiseAnd, Operator::Modulo] {
+            for expr in [
+                Rc::new(BinaryExpr::new(cast(), op, lit(3i64))),
+                Rc::new(BinaryExpr::new(lit(3i64), op, cast())),
+            ] {
+                let result = unwrap_cast_in_comparison(expr, &schema).unwrap();
+                assert!(!result.transformed, "{op}");
+            }
+        }
+        // A literal on the left past the range of the column's type.
+        let past = Rc::new(BinaryExpr::new(lit(1000i64), Operator::Lt, cast()));
+        assert!(!unwrap_cast_in_comparison(past, &schema).unwrap().transformed);
+    }
+
+    #[test]
     fn test_cast_that_cannot_be_unwrapped_overflow() {
         // Test case where the literal value would overflow the target type
         let schema = Schema::new(vec![Field::new("small_int", DataType::Int8, false)]);

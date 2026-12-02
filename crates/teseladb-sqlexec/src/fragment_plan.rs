@@ -423,3 +423,23 @@ pub(crate) fn aggregation_of(
         limit: None,
     })
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fragment_reads_only_columns_whose_type_name_reads_back_as_the_same_type() {
+        assert_eq!(type_name(&DataType::Int64).expect("a name"), "Int64");
+        // The name of a type does not carry the metadata of its fields.
+        let tagged = Field::new("i", DataType::Int32, true).with_metadata(
+            [("tag".to_owned(), "x".to_owned())]
+                .into_iter()
+                .collect::<teseladb_columns::datatypes::Metadata>(),
+        );
+        let error =
+            type_name(&DataType::Struct(vec![Rc::new(tagged)].into())).expect_err("no name");
+        assert!(error.to_string().contains("cannot read a column of type"), "{error}");
+    }
+}

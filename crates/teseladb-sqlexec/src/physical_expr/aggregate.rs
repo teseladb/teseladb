@@ -1098,6 +1098,21 @@ mod tests {
         assert!(sum_v != build(sum_udaf(), column("v", 0), "other")?);
         assert!(sum_v != build(count_udaf(), column("v", 0), "s")?);
         assert!(sum_v != build(sum_udaf(), column("k", 1), "s")?);
+        // The same name and field, another function.
+        let least = build(teseladb_sqlfn::aggregate::min_max::min_udaf(), column("v", 0), "m")?;
+        assert!(
+            least != build(teseladb_sqlfn::aggregate::min_max::max_udaf(), column("v", 0), "m")?
+        );
+        // The same function, name and field over another number of arguments.
+        let one = AggregateExprBuilder::new(count_udaf(), vec![column("v", 0)])
+            .schema(value_key_schema())
+            .alias("c")
+            .build()?;
+        let two = AggregateExprBuilder::new(count_udaf(), vec![column("v", 0), column("k", 1)])
+            .schema(value_key_schema())
+            .alias("c")
+            .build()?;
+        assert!(one != two);
         Ok(())
     }
 
