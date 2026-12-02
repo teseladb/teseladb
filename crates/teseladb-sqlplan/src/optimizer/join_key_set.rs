@@ -140,6 +140,15 @@ mod test {
     use crate::optimizer::join_key_set::JoinKeySet;
 
     #[test]
+    fn a_pair_stands_for_a_key_only_when_both_sides_are_the_same() {
+        use super::{Equivalent, ExprPair};
+        let key = (col("a"), col("b"));
+        assert!(ExprPair::new(&col("a"), &col("b")).equivalent(&key));
+        assert!(!ExprPair::new(&col("c"), &col("b")).equivalent(&key));
+        assert!(!ExprPair::new(&col("a"), &col("c")).equivalent(&key));
+    }
+
+    #[test]
     fn test_insert() {
         let mut set = JoinKeySet::new();
         // new sets should be empty

@@ -233,6 +233,13 @@ mod tests {
     }
 
     #[test]
+    fn the_tables_built_at_run_time_are_the_tables_built_at_compile_time() {
+        assert_eq!(build_lookup(LOWER_DIGITS), LOOKUP_LOWER);
+        assert_eq!(build_lookup(UPPER_DIGITS), LOOKUP_UPPER);
+        assert_eq!(build_lookup(LOWER_DIGITS)[0xa5], *b"a5");
+    }
+
+    #[test]
     fn encode_u64_zero() {
         assert_eq!(hex_u64(0, HexCase::Lower), "0");
         assert_eq!(hex_u64(0, HexCase::Upper), "0");

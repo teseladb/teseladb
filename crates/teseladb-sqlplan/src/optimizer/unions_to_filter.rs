@@ -611,6 +611,30 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_without_a_distinct_is_left_as_it_is() -> Result<()> {
+        let scan = test_table_scan_with_name("t")?;
+        let left = LogicalPlanBuilder::from(scan.clone()).filter(col("a").eq(lit(1)))?.build()?;
+        let right = LogicalPlanBuilder::from(scan).filter(col("a").eq(lit(2)))?.build()?;
+        assert_not_rewritten(LogicalPlanBuilder::from(left).union(right)?.build()?);
+        Ok(())
+    }
+
+    #[test]
+    fn branches_over_one_source_with_other_projections_are_kept_apart() -> Result<()> {
+        let scan = test_table_scan_with_name("t")?;
+        let left = LogicalPlanBuilder::from(scan.clone())
+            .filter(col("a").eq(lit(1)))?
+            .project(vec![col("a")])?
+            .build()?;
+        let right = LogicalPlanBuilder::from(scan)
+            .filter(col("a").eq(lit(2)))?
+            .project(vec![col("b").alias("a")])?
+            .build()?;
+        assert_not_rewritten(LogicalPlanBuilder::from(left).union_distinct(right)?.build()?);
+        Ok(())
+    }
+
+    #[test]
     fn keep_union_distinct_different_sources() -> Result<()> {
         let left = LogicalPlanBuilder::from(test_table_scan_with_name("t1")?)
             .filter(col("a").eq(lit(1)))?
