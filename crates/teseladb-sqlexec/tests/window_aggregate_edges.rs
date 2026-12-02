@@ -152,3 +152,27 @@ fn array_agg_ignoring_nulls_of_a_column_without_nulls_keeps_every_value() {
         ["NULL"]
     );
 }
+
+#[test]
+fn bool_and_and_or_keep_their_value_over_batches_without_valid_values() {
+    assert_eq!(
+        Catalogue::operators().rows(
+            "SELECT bool_and(CASE WHEN _id > 1500 THEN qty > 0 END), \
+             bool_or(CASE WHEN _id > 1500 THEN qty > 100 END), \
+             bool_and(CASE WHEN _id < 10 THEN qty > 0 END) FROM events"
+        ),
+        ["true|false|true"]
+    );
+}
+
+#[test]
+fn lag_and_lead_ignoring_nulls_from_a_null_first_row() {
+    let rows = "(VALUES (1, NULL), (2, 5), (3, NULL), (4, 7)) AS t(o, x)";
+    assert_eq!(
+        Catalogue::new().rows(&format!(
+            "SELECT lag(x) IGNORE NULLS OVER (ORDER BY o), lead(x) IGNORE NULLS OVER (ORDER BY o) \
+             FROM {rows} ORDER BY o"
+        )),
+        ["NULL|5", "NULL|7", "5|7", "5|NULL"]
+    );
+}
