@@ -627,3 +627,143 @@ mod tests {
         assert_eq!(&written.slice(6, 1), &read[2]);
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod edge_tests {
+    use super::*;
+    use crate::format::arrow::array_reader::test_util::{EmptyPageIterator, encode_byte_array};
+    use crate::format::basic::Encoding;
+    use crate::format::column::reader::decoder::ColumnValueDecoder;
+    use crate::format::data_type::{ByteArray, FixedLenByteArray, FixedLenByteArrayType};
+    use crate::format::schema::types::{ColumnDescriptor, ColumnPath, Type as SchemaType};
+    use crate::format::util::InMemoryPageIterator;
+    use crate::format::util::test_common::page_util::{DataPageBuilder, DataPageBuilderImpl};
+    use teseladb_columns::array::{Array, Decimal32Array, Decimal64Array};
+
+    fn flba_column(length: i32, max_def_level: i16) -> ColumnDescPtr {
+        let t = SchemaType::primitive_type_builder("c", Type::FIXED_LEN_BYTE_ARRAY)
+            .with_length(length)
+            .build()
+            .unwrap();
+        Rc::new(ColumnDescriptor::new(Rc::new(t), max_def_level, 0, ColumnPath::new(vec![])))
+    }
+
+    fn reader_error(length: i32, arrow_type: ArrowType) -> String {
+        match make_fixed_len_byte_array_reader(
+            Box::<EmptyPageIterator>::default(),
+            flba_column(length, 0),
+            Some(arrow_type),
+            8,
+            None,
+        ) {
+            Ok(_) => panic!("a reader of {length} bytes was made"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn decimals_wider_than_their_type_are_refused() {
+        assert!(reader_error(5, ArrowType::Decimal32(9, 0)).contains("decimal 32 type too large"));
+        assert!(reader_error(9, ArrowType::Decimal64(18, 0)).contains("decimal 64 type too large"));
+        assert!(
+            reader_error(17, ArrowType::Decimal128(38, 0)).contains("decimal 128 type too large")
+        );
+        assert!(
+            reader_error(33, ArrowType::Decimal256(76, 0)).contains("decimal 256 type too large")
+        );
+        assert!(
+            reader_error(11, ArrowType::Interval(IntervalUnit::DayTime))
+                .contains("interval type must consist of 12 bytes")
+        );
+    }
+
+    fn read_decimals(length: i32, arrow_type: ArrowType, values: &[Vec<u8>]) -> ArrayRef {
+        let desc = flba_column(length, 1);
+        let values: Vec<FixedLenByteArray> = values.iter().cloned().map(Into::into).collect();
+        let mut pb = DataPageBuilderImpl::new(desc.clone(), values.len() as u32 + 1, true);
+        let mut def_levels = vec![1; values.len()];
+        def_levels.push(0);
+        pb.add_def_levels(1, &def_levels);
+        pb.add_values::<FixedLenByteArrayType>(Encoding::PLAIN, &values);
+        let pages = InMemoryPageIterator::new(vec![vec![pb.consume()]]);
+        let mut reader =
+            make_fixed_len_byte_array_reader(Box::new(pages), desc, Some(arrow_type), 8, None)
+                .unwrap();
+        assert_eq!(reader.max_def_level(), 1);
+        reader.next_batch(8).unwrap()
+    }
+
+    #[test]
+    fn narrow_decimals_are_sign_extended() {
+        let a =
+            read_decimals(3, ArrowType::Decimal32(6, 1), &[vec![0xff, 0xff, 0xfe], vec![0, 1, 0]]);
+        let a = a.as_any().downcast_ref::<Decimal32Array>().unwrap();
+        assert_eq!(a.value(0), -2);
+        assert_eq!(a.value(1), 256);
+        assert!(a.is_null(2));
+
+        let b =
+            read_decimals(6, ArrowType::Decimal64(14, 2), &[vec![0xff; 6], vec![0, 0, 0, 0, 1, 0]]);
+        let b = b.as_any().downcast_ref::<Decimal64Array>().unwrap();
+        assert_eq!(b.value(0), -1);
+        assert_eq!(b.value(1), 256);
+        assert!(b.is_null(2));
+    }
+
+    #[test]
+    fn padding_nulls_checks_the_buffer_length() {
+        let mut buffer = FixedLenByteArrayBuffer {
+            buffer: vec![1, 2, 3],
+            byte_length: Some(2),
+            values_capacity: None,
+        };
+        let err = buffer.pad_nulls(0, 1, 2, &[0b11]).unwrap_err();
+        assert!(err.to_string().contains("inconsistent buffer length"), "{err}");
+    }
+
+    #[test]
+    fn values_of_no_bytes_are_counted_without_reading() {
+        let mut decoder = ValueDecoder { byte_length: 0, dict_page: None, decoder: None };
+        let mut out = FixedLenByteArrayBuffer::default();
+        assert_eq!(decoder.read(&mut out, 5).unwrap(), 5);
+        assert_eq!(decoder.skip_values(4).unwrap(), 4);
+        assert!(out.buffer.is_empty());
+    }
+
+    #[test]
+    fn a_buffer_that_already_holds_bytes_keeps_them() {
+        let mut decoder = ValueDecoder::new(&flba_column(2, 0));
+        decoder.set_data(Encoding::PLAIN, Bytes::from(vec![1, 2, 3, 4]), 2, None).unwrap();
+        let mut out = FixedLenByteArrayBuffer {
+            buffer: vec![9, 9],
+            byte_length: None,
+            values_capacity: Some(4),
+        };
+        assert_eq!(decoder.read(&mut out, 2).unwrap(), 2);
+        assert_eq!(out.buffer, vec![9, 9, 1, 2, 3, 4]);
+        assert_eq!(out.values_capacity, Some(4));
+    }
+
+    #[test]
+    fn a_dictionary_in_an_unsupported_encoding_is_refused() {
+        let mut decoder = ValueDecoder::new(&flba_column(2, 0));
+        let err = decoder
+            .set_dict(Bytes::from(vec![1, 2]), 1, Encoding::DELTA_BINARY_PACKED, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("Unsupported encoding type for dictionary"), "{err}");
+    }
+
+    #[test]
+    fn a_delta_value_of_the_wrong_width_is_refused() {
+        let data = encode_byte_array(
+            Encoding::DELTA_BYTE_ARRAY,
+            &[ByteArray::from(vec![1u8, 2]), ByteArray::from(vec![3u8, 4, 5])],
+        );
+        let mut decoder = ValueDecoder::new(&flba_column(2, 0));
+        decoder.set_data(Encoding::DELTA_BYTE_ARRAY, data, 2, None).unwrap();
+        let mut out = FixedLenByteArrayBuffer::default();
+        let err = decoder.read(&mut out, 2).unwrap_err();
+        assert!(err.to_string().contains("incorrect length, got 3 expected 2"), "{err}");
+    }
+}

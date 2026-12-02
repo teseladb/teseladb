@@ -512,13 +512,8 @@ impl Visitor {
         list_type: &TypePtr,
         context: VisitorContext,
     ) -> Result<Option<ParquetField>> {
-        if list_type.is_primitive() {
-            return Err(arrow_err!(
-                "{:?} is a list type and can't be processed as primitive.",
-                list_type
-            ));
-        }
-
+        // Both callers pass a group: `dispatch` sends primitives to `visit_primitive`, and `visit_map` passes its
+        // own group.
         let fields = list_type.get_fields();
         if fields.len() != 1 {
             return Err(arrow_err!("list type must have a single child, found {}", fields.len()));
@@ -1857,5 +1852,126 @@ message schema {
                 true,
             )]),
         )
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod edge_tests {
+    use super::{convert_schema, convert_virtual_field};
+    use crate::format::arrow::ProjectionMask;
+    use crate::format::arrow::schema::virtual_type::RowNumber;
+    use crate::format::schema::parser::parse_message_type;
+    use crate::format::schema::types::SchemaDescriptor;
+    use std::rc::Rc;
+    use teseladb_columns::schema::{DataType, Field, Fields};
+
+    fn convert_err(message_type: &str, hint: Option<&Fields>) -> String {
+        let schema = SchemaDescriptor::new(Rc::new(parse_message_type(message_type).unwrap()));
+        convert_schema(&schema, ProjectionMask::all(), hint).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_map_with_two_children_is_refused() {
+        let err = convert_err(
+            "message s { optional group m (MAP) {
+                repeated group key_value { required int32 key; optional int32 value; }
+                repeated group other { required int32 key; optional int32 value; }
+            } }",
+            None,
+        );
+        assert!(err.contains("exactly one key_value child, found 2"), "{err}");
+    }
+
+    #[test]
+    fn a_map_whose_child_is_not_repeated_is_refused() {
+        let err = convert_err(
+            "message s { optional group m (MAP) {
+                required group key_value { required int32 key; optional int32 value; }
+            } }",
+            None,
+        );
+        assert!(err.contains("Child of map field must be repeated"), "{err}");
+    }
+
+    #[test]
+    fn a_map_entry_with_three_children_is_refused() {
+        let err = convert_err(
+            "message s { optional group m (MAP) {
+                repeated group key_value { required int32 key; optional int32 value; optional int32 x; }
+            } }",
+            None,
+        );
+        assert!(err.contains("must have two children, found 3"), "{err}");
+    }
+
+    #[test]
+    fn a_map_with_repeated_values_is_refused() {
+        let err = convert_err(
+            "message s { optional group m (MAP) {
+                repeated group key_value { required int32 key; repeated int32 value; }
+            } }",
+            None,
+        );
+        assert!(err.contains("Map values cannot be repeated"), "{err}");
+    }
+
+    #[test]
+    fn a_map_hint_whose_entries_are_not_two_is_refused() {
+        let entries = Field::new_struct(
+            "key_value",
+            vec![
+                Field::new("key", DataType::Int32, false),
+                Field::new("value", DataType::Int32, true),
+                Field::new("x", DataType::Int32, true),
+            ],
+            false,
+        );
+        let hint =
+            Fields::from(vec![Field::new("m", DataType::Map(Rc::new(entries), false), true)]);
+        let err = convert_err(
+            "message s { optional group m (MAP) {
+                repeated group key_value { required int32 key; optional int32 value; }
+            } }",
+            Some(&hint),
+        );
+        assert!(err.contains("struct with two children, got 3"), "{err}");
+    }
+
+    #[test]
+    fn a_list_with_two_children_is_refused() {
+        let err = convert_err(
+            "message s { optional group l (LIST) {
+                repeated group list { optional int32 element; }
+                repeated group other { optional int32 element; }
+            } }",
+            None,
+        );
+        assert!(err.contains("list type must have a single child, found 2"), "{err}");
+    }
+
+    #[test]
+    fn a_list_whose_child_is_not_repeated_is_refused() {
+        let err = convert_err(
+            "message s { optional group l (LIST) { optional group list { optional int32 element; } } }",
+            None,
+        );
+        assert!(err.contains("List child must be repeated"), "{err}");
+    }
+
+    #[test]
+    fn a_virtual_field_needs_an_extension_type() {
+        let err = convert_virtual_field(&Field::new("v", DataType::Int64, false), 0, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must have an extension type"), "{err}");
+    }
+
+    #[test]
+    fn a_nullable_virtual_field_takes_one_more_definition_level() {
+        let field = Field::new("v", DataType::Int64, true).with_extension_type(RowNumber);
+        let converted = convert_virtual_field(&field, 0, 2).unwrap();
+        assert_eq!(converted.def_level, 3);
+        assert!(converted.nullable);
     }
 }

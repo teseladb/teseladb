@@ -151,6 +151,8 @@ mod tests {
         assert!(RowNumber.supports_data_type(&DataType::Int32).is_err());
         assert!(RowGroupIndex::try_new(&DataType::Int64, "").is_ok());
         assert!(RowNumber::validate(&DataType::Utf8, "").is_err());
+        assert!(RowGroupIndex::validate(&DataType::Int64, "").is_ok());
+        assert!(RowGroupIndex::validate(&DataType::Utf8, "").is_err());
     }
 
     #[test]

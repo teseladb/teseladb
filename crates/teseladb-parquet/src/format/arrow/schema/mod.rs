@@ -37,9 +37,8 @@ pub mod virtual_type;
 use super::PARQUET_FIELD_ID_META_KEY;
 use crate::format::arrow::ProjectionMask;
 use crate::format::arrow::schema::extension::{
-    has_extension_type, logical_type_for_binary, logical_type_for_binary_view,
-    logical_type_for_fixed_size_binary, logical_type_for_string, logical_type_for_struct,
-    try_add_extension_type,
+    logical_type_for_binary, logical_type_for_binary_view, logical_type_for_fixed_size_binary,
+    logical_type_for_string, logical_type_for_struct, try_add_extension_type,
 };
 pub(crate) use complex::{ParquetField, ParquetFieldType, VirtualColumnType};
 
@@ -222,6 +221,7 @@ pub fn parquet_to_arrow_field_levels_with_virtual(
 
 /// Try to convert Arrow schema metadata into a schema
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 fn get_arrow_schema_from_metadata(encoded_meta: &str) -> Result<Schema> {
     stored_arrow_schema(encoded_meta)?.ok_or_else(|| {
         arrow_err!(
@@ -593,22 +593,13 @@ pub fn parquet_to_arrow_field(parquet_column: &ColumnDescriptor) -> Result<Field
     let parquet_type = parquet_column.self_type();
     let basic_info = parquet_type.get_basic_info();
 
-    let mut hash_map_size = 0;
-    if basic_info.has_id() {
-        hash_map_size += 1;
-    }
-    if has_extension_type(parquet_type) {
-        hash_map_size += 1;
-    }
-    if hash_map_size == 0 {
+    // The field id is the only metadata a column carries: no logical type is read into an extension type.
+    if !basic_info.has_id() {
         return Ok(ret);
     }
-    ret.set_metadata(<HashMap<_, _>>::with_capacity_and_hasher(hash_map_size, Default::default()));
-    if basic_info.has_id() {
-        ret.metadata_mut()
-            .insert(PARQUET_FIELD_ID_META_KEY.to_string(), basic_info.id().to_string());
-    }
-    try_add_extension_type(ret, parquet_column.self_type())
+    ret.set_metadata(<HashMap<_, _>>::with_capacity_and_hasher(1, Default::default()));
+    ret.metadata_mut().insert(PARQUET_FIELD_ID_META_KEY.to_string(), basic_info.id().to_string());
+    try_add_extension_type(ret, parquet_type)
 }
 
 pub fn decimal_length_from_precision(precision: u8) -> usize {
@@ -2662,5 +2653,91 @@ mod tests {
         let schemas =
             stored.iter().filter(|kv| kv.key == crate::format::arrow::ARROW_SCHEMA_META_KEY);
         assert_eq!(schemas.count(), 1, "the second schema replaces the first");
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod edge_tests {
+    use super::*;
+    use teseladb_columns::datatypes::{DataType, Field, TimeUnit};
+
+    #[test]
+    fn a_map_whose_entries_are_not_two_is_refused() {
+        let entries = Field::new_struct(
+            "entries",
+            vec![
+                Field::new("key", DataType::Int32, false),
+                Field::new("value", DataType::Int32, true),
+                Field::new("x", DataType::Int32, true),
+            ],
+            false,
+        );
+        let err = validate_map_key_type(&DataType::Map(Rc::new(entries), false)).unwrap_err();
+        assert!(err.to_string().contains("must contain two fields"), "{err}");
+    }
+
+    #[test]
+    fn a_map_without_struct_entries_is_not_converted() {
+        let field = Field::new(
+            "m",
+            DataType::Map(Rc::new(Field::new("entries", DataType::Int32, false)), false),
+            true,
+        );
+        let err = arrow_to_parquet_type(&field, false).unwrap_err();
+        assert!(err.to_string().contains("should contain a struct field child"), "{err}");
+    }
+
+    #[test]
+    fn metadata_with_no_values_is_none() {
+        let kv = vec![KeyValue { key: "k".to_string(), value: None }];
+        assert!(parse_key_value_metadata(Some(&kv)).is_none());
+        assert!(parse_key_value_metadata(None).is_none());
+    }
+
+    #[test]
+    fn an_empty_zone_keeps_timestamps_local() {
+        let field =
+            Field::new("t", DataType::Timestamp(TimeUnit::Millisecond, Some("".into())), true);
+        let ty = arrow_to_parquet_type(&field, false).unwrap();
+        match ty.get_basic_info().logical_type_ref() {
+            Some(LogicalType::Timestamp(t)) => assert!(!t.is_adjusted_to_u_t_c),
+            other => panic!("unexpected logical type {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_decimal_of_precision_zero_is_refused() {
+        let field = Field::new("d", DataType::Decimal32(0, 0), true);
+        assert!(arrow_to_parquet_type(&field, false).is_err());
+    }
+
+    #[test]
+    fn a_list_element_already_named_element_is_kept_when_coercing() {
+        let element = Field::new("element", DataType::Int32, true);
+        let field = Field::new("l", DataType::List(Rc::new(element)), true);
+        let ty = arrow_to_parquet_type(&field, true).unwrap();
+        assert_eq!(ty.get_fields()[0].get_fields()[0].name(), "element");
+    }
+
+    #[test]
+    fn a_schema_the_exchange_format_cannot_write_is_not_stored() {
+        let field = Field::new(
+            "d",
+            DataType::Dictionary(Box::new(DataType::Utf8), Box::new(DataType::Utf8)),
+            true,
+        );
+        let mut props = WriterProperties::builder().build();
+        add_encoded_arrow_schema_to_metadata(&Schema::new(vec![field]), &mut props);
+        assert!(props.key_value_metadata.is_none());
+    }
+
+    #[test]
+    fn a_schema_stored_without_its_frame_is_read() {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+        let framed = crate::base64::decode(&encode_arrow_schema(&schema).unwrap()).unwrap();
+        let unframed = crate::base64::encode(&framed[8..]);
+        let stored = stored_arrow_schema(&unframed).unwrap().unwrap();
+        assert_eq!(stored.fields(), schema.fields());
     }
 }

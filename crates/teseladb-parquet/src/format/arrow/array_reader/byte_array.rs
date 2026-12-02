@@ -725,3 +725,93 @@ mod tests {
         assert_eq!(decoder.max_remaining_values, 1);
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod edge_tests {
+    use super::*;
+    use crate::format::arrow::array_reader::test_util::{encode_dictionary, utf8_column};
+    use crate::format::data_type::{ByteArray, ByteArrayType};
+    use crate::format::encodings::encoding::{DeltaBitPackEncoder, Encoder};
+    use crate::format::schema::types::{ColumnDescriptor, ColumnPath, Type as SchemaType};
+    use crate::format::util::InMemoryPageIterator;
+    use crate::format::util::test_common::page_util::{DataPageBuilder, DataPageBuilderImpl};
+    use teseladb_columns::array::Array;
+
+    fn delta_lengths(lengths: &[i32]) -> Bytes {
+        let mut encoder = DeltaBitPackEncoder::<Int32Type>::new();
+        encoder.put(lengths).unwrap();
+        encoder.flush_buffer().unwrap()
+    }
+
+    #[test]
+    fn a_decoder_without_data_refuses_to_read_or_skip() {
+        let mut decoder = ByteArrayColumnValueDecoder::<i32>::new(&utf8_column());
+        let mut out = OffsetBuffer::<i32>::with_capacity(0);
+        assert!(decoder.read(&mut out, 1).unwrap_err().to_string().contains("no decoder set"));
+        assert!(decoder.skip_values(1).unwrap_err().to_string().contains("no decoder set"));
+        let err = decoder
+            .set_dict(Bytes::from(vec![]), 0, Encoding::DELTA_BINARY_PACKED, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("Unsupported encoding type for dictionary"), "{err}");
+    }
+
+    #[test]
+    fn dictionary_indices_need_a_dictionary() {
+        let (_, indices) = encode_dictionary(&[ByteArray::from("a"), ByteArray::from("b")]);
+        let mut decoder =
+            ByteArrayDecoder::new(Encoding::RLE_DICTIONARY, indices, 2, Some(2), false).unwrap();
+        let mut out = OffsetBuffer::<i32>::with_capacity(0);
+        let err = decoder.read(&mut out, 2, None).unwrap_err();
+        assert!(err.to_string().contains("missing dictionary page"), "{err}");
+        let err = decoder.skip::<i32>(2, None).unwrap_err();
+        assert!(err.to_string().contains("missing dictionary page"), "{err}");
+    }
+
+    #[test]
+    fn truncated_plain_values_end_in_eof() {
+        let mut out = OffsetBuffer::<i32>::with_capacity(0);
+        let mut d = ByteArrayDecoderPlain::new(Bytes::from(vec![5, 0, 0]), 1, None, false);
+        assert!(matches!(d.read(&mut out, 1), Err(ParquetError::EOF(_))));
+        let mut d = ByteArrayDecoderPlain::new(Bytes::from(vec![5, 0, 0, 0, b'a']), 1, None, false);
+        assert!(matches!(d.read(&mut out, 1), Err(ParquetError::EOF(_))));
+        let mut d = ByteArrayDecoderPlain::new(Bytes::from(vec![1, 0]), 1, None, false);
+        assert!(matches!(d.skip(1), Err(ParquetError::EOF(_))));
+    }
+
+    #[test]
+    fn delta_lengths_must_be_positive_and_present() {
+        let err = ByteArrayDecoderDeltaLength::new(delta_lengths(&[-1]), false).err().unwrap();
+        assert!(err.to_string().contains("negative delta length"), "{err}");
+        let err = ByteArrayDecoderDeltaLength::new(delta_lengths(&[5]), false).err().unwrap();
+        assert!(err.to_string().contains("Insufficient delta length"), "{err}");
+    }
+
+    #[test]
+    fn binary_decimals_of_256_bits_are_sign_extended() {
+        let t = SchemaType::primitive_type_builder("d", crate::format::basic::Type::BYTE_ARRAY)
+            .build()
+            .unwrap();
+        let desc = Rc::new(ColumnDescriptor::new(Rc::new(t), 1, 0, ColumnPath::new(vec![])));
+        let mut pb = DataPageBuilderImpl::new(desc.clone(), 3, true);
+        pb.add_def_levels(1, &[1, 0, 1]);
+        pb.add_values::<ByteArrayType>(
+            Encoding::PLAIN,
+            &[ByteArray::from(vec![0xffu8, 0xfe]), ByteArray::from(vec![1u8, 0])],
+        );
+        let pages = InMemoryPageIterator::new(vec![vec![pb.consume()]]);
+        let mut reader = make_byte_array_reader(
+            Box::new(pages),
+            desc,
+            Some(ArrowType::Decimal256(40, 0)),
+            8,
+            None,
+        )
+        .unwrap();
+        let array = reader.next_batch(8).unwrap();
+        let array = array.as_any().downcast_ref::<Decimal256Array>().unwrap();
+        assert_eq!(array.value(0), i256::from_i128(-2));
+        assert!(array.is_null(1));
+        assert_eq!(array.value(2), i256::from_i128(256));
+    }
+}

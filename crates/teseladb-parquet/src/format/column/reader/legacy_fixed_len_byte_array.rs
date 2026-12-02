@@ -440,3 +440,48 @@ mod tests {
         assert!(normalize(Bytes::new(), usize::MAX).is_err());
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod edge_tests {
+    use super::*;
+    use crate::format::encodings::encoding::{DeltaBitPackEncoder, Encoder};
+
+    fn page(encoding: Encoding, data: Bytes) -> PreparedFixedLenByteArrayPage {
+        PreparedFixedLenByteArrayPage { encoding, data, validate_count: false }
+    }
+
+    fn prefixed() -> Bytes {
+        // One value of two bytes behind its BYTE_ARRAY length prefix.
+        Bytes::from(vec![2, 0, 0, 0, 7, 8])
+    }
+
+    #[test]
+    fn plain_pages_without_levels_or_width_are_left_alone() {
+        let mut p = page(Encoding::PLAIN, prefixed());
+        assert!(!prepare_v1_page(&mut p, 0, 2, &|| panic!("not counted")).unwrap());
+        let mut p = page(Encoding::PLAIN, prefixed());
+        assert!(!prepare_v1_page(&mut p, 1, 0, &|| panic!("not counted")).unwrap());
+        assert_eq!(p.data, prefixed());
+    }
+
+    fn delta_lengths(lengths: &[i32]) -> Bytes {
+        let mut encoder = DeltaBitPackEncoder::<Int32Type>::new();
+        encoder.put(lengths).unwrap();
+        encoder.flush_buffer().unwrap()
+    }
+
+    #[test]
+    fn delta_length_pages_without_levels_or_width_are_counted() {
+        let mut p = page(Encoding::DELTA_LENGTH_BYTE_ARRAY, delta_lengths(&[]));
+        assert!(prepare_v1_page(&mut p, 0, 2, &|| Ok(0)).unwrap());
+        assert_eq!(p.encoding, Encoding::PLAIN);
+        assert!(p.data.is_empty());
+        assert!(!p.validate_count);
+
+        let mut p = page(Encoding::DELTA_LENGTH_BYTE_ARRAY, delta_lengths(&[]));
+        assert!(prepare_v1_page(&mut p, 3, 0, &|| Ok(0)).unwrap());
+        assert_eq!(p.encoding, Encoding::PLAIN);
+        assert!(!p.validate_count);
+    }
+}

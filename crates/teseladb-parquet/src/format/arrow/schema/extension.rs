@@ -49,15 +49,6 @@ pub(crate) fn try_add_extension_type(
     Ok(arrow_field)
 }
 
-/// Returns true if [`try_add_extension_type`] would add an extension type
-/// to the specified Parquet field.
-///
-/// This is used to preallocate the metadata hashmap size
-pub(crate) fn has_extension_type(parquet_type: &Type) -> bool {
-    let _ = parquet_type;
-    false
-}
-
 pub(crate) fn logical_type_for_struct(_field: &Field) -> Option<LogicalType> {
     None
 }
