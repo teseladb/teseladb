@@ -115,53 +115,59 @@ impl Cluster {
 
     pub fn settle(&mut self) {
         for _ in 0..100_000 {
-            let mut moved = false;
-            let mut queue = VecDeque::new();
-            let now = self.now;
-            let walls: BTreeMap<NodeId, u64> =
-                self.nodes.keys().map(|&n| (n, self.wall_of(n))).collect();
-            for (&n, node) in &mut self.nodes {
-                let wall = walls[&n];
-                // The rollback files are written at once and are durable.
-                node.rolled.extend(node.core.take_rolled_back());
-                node.core.rollback_durable();
-                if !self.slow.contains(&n) {
-                    while let Some(op) = node.core.poll_io(now) {
-                        let d = node.disk.execute(op);
-                        node.core.on_io_done(d, now);
-                        moved = true;
-                    }
-                    node.host.lsm().borrow_mut().run_io(&mut node.disk, now);
-                }
-                let a = node.core.drain_actions();
-                for (op, r) in a.done {
-                    moved |= node.host.on_done(&mut node.core, op, r);
-                }
-                moved |= node.host.poll(&mut node.core, now, wall);
-                // A block a request asked for in this round is read in the next one, and its
-                // return wakes the request, as the embedder's completion does.
-                if !self.slow.contains(&n) {
-                    let lsm = node.host.lsm().borrow();
-                    moved |= !lsm.block_reads_back(lsm.block_reads_asked());
-                }
-                let replies = node.host.take_replies();
-                moved |= !replies.is_empty();
-                node.replies.extend(replies);
-                for (to, f) in a.send {
-                    queue.push_back((n, to, f));
-                    moved = true;
-                }
-            }
-            while let Some((from, to, f)) = queue.pop_front() {
-                if !self.cut.contains(&(from, to)) {
-                    self.nodes.get_mut(&to).unwrap().core.on_peer_message(from, f, now);
-                }
-            }
-            if !moved {
+            if !self.round() {
                 return;
             }
         }
         panic!("the cluster never settles");
+    }
+
+    /// One round of [`Cluster::settle`]: each node runs its disk, its core's results and its
+    /// host once, then the messages of the round are delivered. Whether anything moved.
+    pub fn round(&mut self) -> bool {
+        let mut moved = false;
+        let mut queue = VecDeque::new();
+        let now = self.now;
+        let walls: BTreeMap<NodeId, u64> =
+            self.nodes.keys().map(|&n| (n, self.wall_of(n))).collect();
+        for (&n, node) in &mut self.nodes {
+            let wall = walls[&n];
+            // The rollback files are written at once and are durable.
+            node.rolled.extend(node.core.take_rolled_back());
+            node.core.rollback_durable();
+            if !self.slow.contains(&n) {
+                while let Some(op) = node.core.poll_io(now) {
+                    let d = node.disk.execute(op);
+                    node.core.on_io_done(d, now);
+                    moved = true;
+                }
+                node.host.lsm().borrow_mut().run_io(&mut node.disk, now);
+            }
+            let a = node.core.drain_actions();
+            for (op, r) in a.done {
+                moved |= node.host.on_done(&mut node.core, op, r);
+            }
+            moved |= node.host.poll(&mut node.core, now, wall);
+            // A block a request asked for in this round is read in the next one, and its
+            // return wakes the request, as the embedder's completion does.
+            if !self.slow.contains(&n) {
+                let lsm = node.host.lsm().borrow();
+                moved |= !lsm.block_reads_back(lsm.block_reads_asked());
+            }
+            let replies = node.host.take_replies();
+            moved |= !replies.is_empty();
+            node.replies.extend(replies);
+            for (to, f) in a.send {
+                queue.push_back((n, to, f));
+                moved = true;
+            }
+        }
+        while let Some((from, to, f)) = queue.pop_front() {
+            if !self.cut.contains(&(from, to)) {
+                self.nodes.get_mut(&to).unwrap().core.on_peer_message(from, f, now);
+            }
+        }
+        moved
     }
 
     pub fn ticks(&mut self, n: u32) {

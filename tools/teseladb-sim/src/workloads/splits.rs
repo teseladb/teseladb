@@ -48,6 +48,7 @@ const PROFILE: Profile = Profile {
     max_ranges: 8,
     cuts: &[1, 2],
     adverse: false,
+    refreeze: false,
 };
 /// The `changestream` workload: the same space and cuts, with merges (014 T003).
 const STREAMS: Profile = Profile { name: "changestream", merges: true, ..PROFILE };

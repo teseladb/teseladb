@@ -238,6 +238,10 @@ pub enum RangeOutput {
     /// A `Freeze` whose cut does not rise, or a `Release` that is not the next window below the
     /// cut (025 FR-065): nothing changed.
     ArchiveRefused,
+    /// A command that writes the range's data or its transactions' records, applied after the
+    /// range's `MergeFreeze` (007 FR-009): nothing of it was written, on every replica alike, and
+    /// the range goes on. Its proposer gets `OutOfRange` and asks again where the keys went.
+    MergeFrozen,
 }
 
 /// What the host of a core reads from the state machine of each of its ranges.
@@ -1653,6 +1657,10 @@ impl StateMachine for RangeSm {
         let touches_records = touches_records(&cmd);
         let out = match cmd {
             Command::Noop => RangeOutput::Applied { ts: ctx.ts },
+            // A write that reached the log after the freeze is refused, the same on every
+            // replica (007 FR-009): applying nothing of it keeps the frozen state the left range
+            // takes. As an error it stopped the group on every replica, at every restart again.
+            ref c if self.frozen != 0 && writes_under_freeze(c) => RangeOutput::MergeFrozen,
             Command::Write { puts, deletes, .. }
                 if puts.iter().map(|p| &p.key).chain(&deletes).any(|k| self.fenced(k)) =>
             {
@@ -1986,6 +1994,37 @@ impl StateMachine for RangeSm {
         // The state the snapshot holds is the one at its `applied`, past its index when it was
         // taken while the log replayed what the LSM had flushed; its last write may be there.
         self.decode_snapshot(snap).map_or(index, |s| s.applied.max(s.last_write).max(index))
+    }
+}
+
+/// Whether `cmd` writes the range's documents or its transactions' records, which a range frozen
+/// for a merge refuses (007 FR-009): the frozen state is what the left range takes. The range's
+/// own state (its GC threshold, closed mark, checksum, counts, fences and cold tier) and the
+/// merge's own commands go on.
+fn writes_under_freeze(cmd: &Command) -> bool {
+    match cmd {
+        // Faulty variant (007 T017): a range frozen for a merge goes on taking writes.
+        Command::Write { .. } => cfg!(not(teseladb_bug = "merge_without_freeze")),
+        Command::PutIntents { .. }
+        | Command::EndTxn { .. }
+        | Command::PushTxn { .. }
+        | Command::ForgetRecord { .. }
+        | Command::ResolveIntents { .. } => true,
+        Command::Noop
+        | Command::SetGcThreshold { .. }
+        | Command::SetClosedTs { .. }
+        | Command::ComputeChecksum { .. }
+        | Command::PurgeDedup { .. }
+        | Command::Relocate { .. }
+        | Command::Split { .. }
+        | Command::SplitGenesis { .. }
+        | Command::MergeFreeze { .. }
+        | Command::Merge { .. }
+        | Command::Fence { .. }
+        | Command::Freeze { .. }
+        | Command::Release { .. }
+        | Command::ClearedIndexes { .. }
+        | Command::AdjustCounts { .. } => false,
     }
 }
 

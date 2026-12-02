@@ -38,7 +38,7 @@ pub struct Registry {
 
 impl Registry {
     /// The workloads of 001 (`storage`, `testkv`), 004 (`lsm`, `lsm-ingest`), 005 (`range-docs`), 007
-    /// (`multirange`, `splits`, `split-merge`, `follower-reads`, `outside-reads`, `relocate`, `meta2`), 008 (`txn-append`), 009 (`indexes`), 013 (`authz-fence`) and 015 (`special-collections`), in the order `--workload all` runs them, and no
+    /// (`multirange`, `splits`, `split-merge`, `follower-reads`, `outside-reads`, `relocate`, `meta2`, `merge-refreeze`), 008 (`txn-append`), 009 (`indexes`), 013 (`authz-fence`) and 015 (`special-collections`), in the order `--workload all` runs them, and no
     /// extra checkers: the generic ones live in the workloads and the world.
     pub fn builtin() -> Registry {
         let mut r = Registry::default();
@@ -72,6 +72,8 @@ impl Registry {
         r.register_workload("authz-fence", AuthzFence::boxed).expect("a new name");
         r.register_workload("tenants", Tenants::boxed).expect("a new name");
         r.register_workload("non-voting", KvWorkload::non_voting).expect("a new name");
+        r.register_workload("merge-refreeze", MultiRangeWorkload::merge_refreeze)
+            .expect("a new name");
         r
     }
 

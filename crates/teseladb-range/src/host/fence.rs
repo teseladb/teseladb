@@ -48,11 +48,13 @@ impl FenceOutcome for crate::sm::RangeOutput {
     }
 }
 
-/// The refusal of a write that `out` says: by a fence (018), or by a collection's release cut
-/// (025 FR-065), which every replica checks on the new documents.
+/// The refusal of a write that `out` says: by a fence (018), by a collection's release cut
+/// (025 FR-065), which every replica checks on the new documents, or by a merge's freeze applied
+/// first (007 FR-009), after which the keys are asked for again where they went.
 pub(crate) fn refusal<O: FenceOutcome>(out: &O) -> Option<RangeError> {
     match out.range_output() {
         Some(crate::sm::RangeOutput::Fenced) => Some(RangeError::Fenced),
+        Some(crate::sm::RangeOutput::MergeFrozen) => Some(RangeError::OutOfRange),
         Some(crate::sm::RangeOutput::Frozen) => {
             Some(RangeError::Mutation(crate::archive::frozen_refusal()))
         }

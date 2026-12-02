@@ -122,6 +122,10 @@ pub(crate) struct Profile {
     /// A split and a merge of other ranges run at the same time, while the faults come
     /// (`split-merge`, 007 T036): the adverse cases of the third audit pass.
     pub adverse: bool,
+    /// Each merge is given up at once, and the next merge of the same two ranges starts as soon
+    /// as the right range's thaw is proposed, so that its freeze follows the thaw in the log
+    /// (`merge-refreeze`): range 15 of the dev cluster (02-12-2026).
+    pub refreeze: bool,
 }
 
 /// The profile of `multirange`.
@@ -132,6 +136,7 @@ const MULTIRANGE: Profile = Profile {
     max_ranges: MAX_RANGES,
     cuts: &[1],
     adverse: false,
+    refreeze: false,
 };
 
 /// The profile of `split-merge`: `multirange` with a split and a merge at once.
@@ -142,7 +147,16 @@ const SPLIT_MERGE: Profile = Profile {
     max_ranges: MAX_RANGES,
     cuts: &[1],
     adverse: true,
+    refreeze: false,
 };
+
+/// The profile of `merge-refreeze`: `multirange` whose merges are given up and asked for again
+/// while the thaw is on its way.
+const MERGE_REFREEZE: Profile = Profile { name: "merge-refreeze", refreeze: true, ..MULTIRANGE };
+
+/// The checker of the ranges that stopped because an entry wrote while they were frozen for a
+/// merge: their group took nothing more on any replica, at every restart again.
+pub(crate) const RANGE_STOPPED: &str = "range_stopped";
 
 /// A range's first key and the first key past it.
 type Bounds = (Vec<u8>, Vec<u8>);
@@ -178,6 +192,8 @@ struct Merge {
     right: GroupId,
     id: u64,
     since: Nanos,
+    /// Asked for again as the thaw of the one given up before was proposed (`merge-refreeze`).
+    again: bool,
 }
 
 /// The `multirange` workload.
@@ -229,6 +245,8 @@ pub struct MultiRangeWorkload {
     settled: BTreeMap<GroupId, u64>,
     /// The first time a replica past that index had other bounds than Group 0 records.
     bounds_violation: Option<Violation>,
+    /// The first range that stopped on an entry written while it was frozen for a merge.
+    stopped_violation: Option<Violation>,
 }
 
 impl MultiRangeWorkload {
@@ -274,6 +292,27 @@ impl MultiRangeWorkload {
             foreign: Vec::new(),
             settled: BTreeMap::new(),
             bounds_violation: None,
+            stopped_violation: None,
+        }
+    }
+
+    /// The `merge-refreeze` workload over `nodes` nodes of `cores` cores.
+    pub fn merge_refreeze(nodes: u32, cores: u16) -> Box<dyn Workload> {
+        Box::new(MultiRangeWorkload::new(nodes, cores, MERGE_REFREEZE))
+    }
+
+    /// Notes the first range group of any node that stopped on an entry written while it was
+    /// frozen for a merge (007 FR-009): such an entry stops it again at every restart.
+    fn check_stops(&mut self, w: &mut World) {
+        let core = self.core();
+        for n in 0..self.nodes {
+            let Some(c) = w.paused_core(n, core) else { continue };
+            for (g, why) in c.take_stops() {
+                if self.stopped_violation.is_none() && why.contains("frozen for merge") {
+                    let detail = format!("range {} stopped on node {n}: {why}", g.0);
+                    self.stopped_violation = Some(Violation::safety(RANGE_STOPPED, detail));
+                }
+            }
         }
     }
 
@@ -713,7 +752,7 @@ impl MultiRangeWorkload {
         };
         let (left, right) = (by_start[i - 1].1, by_start[i].1);
         self.next_merge += 1;
-        self.merge = Some(Merge { left, right, id: self.next_merge, since: now });
+        self.merge = Some(Merge { left, right, id: self.next_merge, since: now, again: false });
     }
 
     /// The lowest applied index of the replicas of `g` where `done` holds, if any.
@@ -783,8 +822,18 @@ impl MultiRangeWorkload {
                 let h = self.hosts.get_mut(&r).expect("hosted");
                 // A leader's core answered `leader`: it is not frozen.
                 let c = w.cluster_core(r, core).expect("a leader's core");
-                h.thaw(c, m.right, local);
+                let thawing = h.thaw(c, m.right, local);
                 self.pump(w, r);
+                // Group 0 records the next merge of the pair before the thaw is applied, and the
+                // right range's leader is asked at once to freeze it again: its next poll
+                // proposes the freeze behind the thaw.
+                if thawing && self.profile.refreeze && !m.again {
+                    self.next_merge += 1;
+                    self.merge = Some(Merge { id: self.next_merge, since: now, again: true, ..m });
+                    self.done.2 += 1;
+                    let h = self.hosts.get_mut(&r).expect("hosted");
+                    h.freeze(m.right, self.next_merge);
+                }
             }
             return;
         }
@@ -820,7 +869,10 @@ impl MultiRangeWorkload {
             }
         }
         let Some(l) = self.hosted_leader(w, m.left) else { return };
-        if ready == self.nodes {
+        // The first try of a pair in `merge-refreeze` is given up once the right range is frozen
+        // everywhere, so that it thaws and the next try freezes it again right behind the thaw.
+        let first_try = self.profile.refreeze && !m.again;
+        if ready == self.nodes && !first_try {
             let source = self.sm(w, l, m.right).map(|r| MergeSource {
                 right: m.right,
                 merge: m.id,
@@ -835,7 +887,7 @@ impl MultiRangeWorkload {
                 self.hosts.get_mut(&l).expect("hosted").absorb(m.left, source);
                 self.pump(w, l);
             }
-        } else if now.saturating_since(m.since) >= GIVE_UP {
+        } else if ready == self.nodes || now.saturating_since(m.since) >= GIVE_UP {
             let local = w.local(l);
             let h = self.hosts.get_mut(&l).expect("hosted");
             let c = w.cluster_core(l, core).expect("a leader's core");
@@ -1302,6 +1354,7 @@ impl Workload for MultiRangeWorkload {
         for (node, core, op, r) in std::mem::take(&mut w.events) {
             self.on_done(w, node, core, op, r);
         }
+        self.check_stops(w);
         for node in 0..self.nodes {
             if w.nodes[node as usize].alive {
                 self.open_ranges(w, node);
@@ -1361,7 +1414,11 @@ impl Workload for MultiRangeWorkload {
         Some(&self.history)
     }
 
-    fn finish(&mut self, _w: &mut World) -> Result<(), Violation> {
+    fn finish(&mut self, w: &mut World) -> Result<(), Violation> {
+        self.check_stops(w);
+        if let Some(v) = self.stopped_violation.take() {
+            return Err(v);
+        }
         if let Some(v) = self.bounds_violation.take() {
             return Err(v);
         }
@@ -1456,7 +1513,7 @@ mod tests {
         let core = wl.core();
         let (left, right) = neighbours(&wl);
         wl.next_merge += 1;
-        let m = Merge { left, right, id: wl.next_merge, since: w.now() };
+        let m = Merge { left, right, id: wl.next_merge, since: w.now(), again: false };
         wl.merge = Some(m);
         let hosts = std::mem::take(&mut wl.hosts);
         wl.merge_step(&mut w);
@@ -1491,7 +1548,7 @@ mod tests {
         let core = wl.core();
         let (left, right) = neighbours(&wl);
         wl.next_merge += 1;
-        let m = Merge { left, right, id: wl.next_merge, since: Nanos::ZERO };
+        let m = Merge { left, right, id: wl.next_merge, since: Nanos::ZERO, again: false };
         wl.merge = Some(m);
         // Node 2 cannot flush: the merge is never ready.
         let lsm = w.nodes[2].cores[core as usize].lsm.take();

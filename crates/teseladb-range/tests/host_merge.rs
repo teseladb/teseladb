@@ -190,6 +190,48 @@ fn a_merge_given_up_leaves_both_ranges_and_the_right_one_thaws() {
     mutated_ts(c.reply(r, w));
 }
 
+/// The right range's leader thaws it after a merge given up and is asked at once to freeze it for
+/// the next merge, so the new `MergeFreeze` follows the thaw in the log. The range still frozen
+/// for the old merge is not frozen for the new one: until its leader applied the new freeze, a
+/// write waits. Admitted once the thaw was applied, it went into the log after the freeze, and
+/// every replica that applied it stopped (the `EndTxn` entries after `MergeFreeze` 461175 in
+/// range 15 of the dev cluster, 02-12-2026).
+#[test]
+fn a_freeze_that_follows_a_thaw_holds_the_writes_until_it_is_applied() {
+    let (mut c, _, r, _) = neighbours();
+    freeze(&mut c, r);
+    let now = c.now;
+    let node = c.nodes.get_mut(&r).unwrap();
+    assert!(node.host.thaw(&mut node.core, RIGHT, now));
+    assert!(node.host.freeze(RIGHT, MERGE + 1));
+    // Round by round, until the leader applied the thaw and not yet the new freeze.
+    let thawed = |c: &Cluster| c.nodes[&r].core.state_machine(RIGHT).unwrap().frozen_for();
+    for _ in 0..100 {
+        if thawed(&c).is_none() {
+            break;
+        }
+        c.round();
+    }
+    assert_eq!(thawed(&c), None, "the leader applied the thaw alone");
+    // The leader alone, with the thaw applied: a write arrives and is not proposed.
+    c.isolate(r);
+    c.round();
+    let before = c.nodes[&r].core.last_index(RIGHT);
+    let w = write_on(&mut c, r, RIGHT, b"\x01t", 5, 30);
+    for _ in 0..5 {
+        c.round();
+    }
+    assert_eq!(c.nodes[&r].core.last_index(RIGHT), before, "the write waits for the freeze");
+    c.cut.clear();
+    until(&mut c, |c| {
+        c.nodes
+            .values()
+            .all(|n| n.core.state_machine(RIGHT).unwrap().frozen_for() == Some(MERGE + 1))
+    });
+    c.follow();
+    assert_eq!(c.reply(r, w), Some(Err(RangeError::OutOfRange)));
+}
+
 #[test]
 fn a_table_that_cannot_be_read_drops_the_absorption_until_it_is_asked_again() {
     let (mut c, l, r, _) = neighbours();

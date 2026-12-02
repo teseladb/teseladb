@@ -44,9 +44,11 @@ pub(crate) enum MergeJob {
     Idle,
     /// Writes wait; the leader waits for their latches to go before proposing `MergeFreeze`.
     Draining { merge: u64 },
-    /// `MergeFreeze` is proposed: writes keep waiting until the range applies it, or a write
-    /// proposed meanwhile would land after it in the log.
-    Freezing,
+    /// `MergeFreeze` is proposed at index `at`: writes keep waiting until the range applied it,
+    /// or a write proposed meanwhile would land after it in the log. Not until the range is
+    /// frozen: it may still be for an older merge, with a thaw before `at` that is not applied
+    /// yet, and once the thaw is the writes would go in after the freeze.
+    Freezing { at: u64 },
     /// Reading the right range's idempotence table before proposing `Merge`.
     Scanning { source: MergeSource, scan: Box<RecordScan> },
 }
@@ -54,7 +56,7 @@ pub(crate) enum MergeJob {
 impl MergeJob {
     /// Whether the writes of the range wait.
     pub(crate) fn gates(&self) -> bool {
-        matches!(self, MergeJob::Draining { .. } | MergeJob::Freezing)
+        matches!(self, MergeJob::Draining { .. } | MergeJob::Freezing { .. })
     }
 }
 
@@ -132,10 +134,10 @@ impl RangeHost {
     ) -> bool {
         let lsm = self.lsm.clone();
         let led = self.ranges.get_mut(&g).and_then(|r| {
-            let (start, end, frozen) = (r.start.clone(), r.end.clone(), r.frozen);
-            r.leader.as_mut().filter(|l| l.caught_up(core, g)).map(|l| (start, end, frozen, l))
+            let (start, end) = (r.start.clone(), r.end.clone());
+            r.leader.as_mut().filter(|l| l.caught_up(core, g)).map(|l| (start, end, l))
         });
-        let Some((start, end, frozen, l)) = led else { return false };
+        let Some((start, end, l)) = led else { return false };
         let newest = Hlc { physical: u64::MAX, logical: u32::MAX };
         match &mut l.merge {
             MergeJob::Idle => false,
@@ -147,12 +149,14 @@ impl RangeHost {
                 // A proposal refused (full queue, a handover) drops the job: the embedder asks
                 // again.
                 let proposed = propose(core, g, &cmd, now);
-                l.merge = if proposed { MergeJob::Freezing } else { MergeJob::Idle };
+                // A proposal taken is the last entry of the leader's log.
+                let at = core.last_index(g).filter(|_| proposed);
+                l.merge = at.map_or(MergeJob::Idle, |at| MergeJob::Freezing { at });
                 true
             }
             // Over once the range applied it (and with the leadership, by a new `Leader`).
-            MergeJob::Freezing => {
-                if !frozen {
+            MergeJob::Freezing { at } => {
+                if core.status(g).is_none_or(|st| st.applied < *at) {
                     return false;
                 }
                 l.merge = MergeJob::Idle;
