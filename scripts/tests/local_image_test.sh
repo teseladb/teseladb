@@ -67,7 +67,7 @@ fi
 check "the build on the hot volume with the version" 0 "test-linux --needed volume=hot version=0.3.0-dev.0" \
   TESELADB_LINUX_VOLUME=hot
 check "the binary read from the volume" 0 \
-  "docker run --rm -v hot:/target teseladb-linux-test:1.98.0 cat /target/test-linux/" TESELADB_LINUX_VOLUME=hot
+  "docker run --rm -v hot:/target teseladb-linux-test:1.98.0-sccache0.20.1 cat /target/test-linux/" TESELADB_LINUX_VOLUME=hot
 check "the release Dockerfile over the test image's base" 0 \
   "--build-arg BASE=ubuntu:24.04 -f docker/release.Dockerfile -t teseladb/teseladb:sql-local" TESELADB_LINUX_VOLUME=hot
 check "a tag given" 0 "-t teseladb/teseladb:other" TESELADB_LINUX_VOLUME=hot -- teseladb/teseladb:other
