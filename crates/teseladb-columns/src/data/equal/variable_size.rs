@@ -76,21 +76,18 @@ pub(super) fn variable_sized_equal<T: ArrowNativeType + Integer>(
             let lhs_pos = lhs_start + i;
             let rhs_pos = rhs_start + i;
 
-            // the null bits can still be `None`, indicating that the value is valid.
-            let lhs_is_null = lhs.nulls().is_some_and(|v| v.is_null(lhs_pos));
-            let rhs_is_null = rhs.nulls().is_some_and(|v| v.is_null(rhs_pos));
-
-            lhs_is_null
-                || (lhs_is_null == rhs_is_null)
-                    && offset_value_equal(
-                        lhs_values,
-                        rhs_values,
-                        lhs_offsets,
-                        rhs_offsets,
-                        lhs_pos,
-                        rhs_pos,
-                        1,
-                    )
+            // The null masks of the two ranges are equal (`equal_range` and `equal` compare
+            // them first), and the left one holds nulls here.
+            lhs.nulls().is_some_and(|v| v.is_null(lhs_pos))
+                || offset_value_equal(
+                    lhs_values,
+                    rhs_values,
+                    lhs_offsets,
+                    rhs_offsets,
+                    lhs_pos,
+                    rhs_pos,
+                    1,
+                )
         })
     }
 }

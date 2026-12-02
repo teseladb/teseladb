@@ -22,12 +22,9 @@ use crate::num::Integer;
 use super::equal_range;
 
 pub(super) fn lengths_equal<T: ArrowNativeType + Integer>(lhs: &[T], rhs: &[T]) -> bool {
-    // invariant from `base_equal`
+    // invariant from `base_equal`; both callers pass at least one offset (`list_equal` returns
+    // before for an empty range, `variable_sized_equal` passes `len + 1` offsets)
     debug_assert_eq!(lhs.len(), rhs.len());
-
-    if lhs.is_empty() {
-        return true;
-    }
 
     if lhs[0] == T::zero() && rhs[0] == T::zero() {
         return lhs == rhs;
@@ -87,14 +84,9 @@ pub(super) fn list_equal<T: ArrowNativeType + Integer>(
     let lhs_values = &lhs.child_data()[0];
     let rhs_values = &rhs.child_data()[0];
 
-    let lhs_null_count = count_nulls(lhs.nulls(), lhs_start, len);
-    let rhs_null_count = count_nulls(rhs.nulls(), rhs_start, len);
-
-    if lhs_null_count != rhs_null_count {
-        return false;
-    }
-
-    if lhs_null_count == 0 && rhs_null_count == 0 {
+    // The null masks of the two ranges are equal (`equal_range` and `equal` compare them first),
+    // so the left one alone says which slots are null on both sides.
+    if count_nulls(lhs.nulls(), lhs_start, len) == 0 {
         lhs_child_length == rhs_child_length
             && lengths_equal(
                 &lhs_offsets[lhs_start..lhs_start + len],
@@ -110,20 +102,13 @@ pub(super) fn list_equal<T: ArrowNativeType + Integer>(
     } else {
         // get a ref of the parent null buffer bytes, to use in testing for nullness
         let lhs_nulls = lhs.nulls().unwrap();
-        let rhs_nulls = rhs.nulls().unwrap();
 
         // with nulls, we need to compare item by item whenever it is not null
-        // TODO: Could potentially compare runs of not NULL values
         (0..len).all(|i| {
             let lhs_pos = lhs_start + i;
             let rhs_pos = rhs_start + i;
 
             let lhs_is_null = lhs_nulls.is_null(lhs_pos);
-            let rhs_is_null = rhs_nulls.is_null(rhs_pos);
-
-            if lhs_is_null != rhs_is_null {
-                return false;
-            }
 
             let lhs_offset_start = lhs_offsets[lhs_pos].to_usize().unwrap();
             let lhs_offset_end = lhs_offsets[lhs_pos + 1].to_usize().unwrap();
