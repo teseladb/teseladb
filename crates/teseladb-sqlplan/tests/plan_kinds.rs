@@ -468,6 +468,21 @@ fn nodes_whose_schema_does_not_match_their_parts_are_refused() -> Result<()> {
 }
 
 #[test]
+fn each_kind_of_plan_is_walked_unchanged_through_its_children_and_expressions() -> Result<()> {
+    use teseladb_sqlplan::common::tree_node::{Transformed, TreeNode};
+    for (name, plan) in plans()? {
+        let children = plan.clone().map_children(|child| Ok(Transformed::no(child)))?;
+        assert!(!children.transformed, "{name}");
+        assert_eq!(children.data, plan, "{name}");
+        let expressions = plan.clone().map_expressions(|expr| Ok(Transformed::no(expr)))?;
+        assert_eq!(expressions.data, plan, "{name}");
+        let walked = plan.clone().transform_with_subqueries(|node| Ok(Transformed::no(node)))?;
+        assert_eq!(walked.data, plan, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_statement_is_named_and_written_by_its_kind() -> Result<()> {
     let texts: Vec<(String, String)> = plans()?
         .into_iter()
