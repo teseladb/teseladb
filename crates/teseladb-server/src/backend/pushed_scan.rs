@@ -183,7 +183,7 @@ impl ServerBackend {
         };
         let (tx, answer) = teseladb_io::engine::answer::channel();
         let msg = NodeMsg::Data(DataReq::Remote(e.group, req), tx);
-        self.cores.get(usize::from(e.core))?.send(CoreInput::App(msg)).ok()?;
+        self.cores.get(usize::from(e.core))?.send(CoreInput::App(self.to_core(msg))).ok()?;
         SENT.fetch_add(1, Ordering::Relaxed);
         Some(InFlight { start: start.to_vec(), stop, answer })
     }
