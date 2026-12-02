@@ -449,8 +449,13 @@ impl TxnDriver {
         let lsm =
             n.cores[self.core as usize].lsm.clone().expect("a core with a range opens its LSM");
         let mut host = RangeHost::new(lsm, n.hlc.clone());
-        // Half the nodes write the counted format (007 FR-039), as during an upgrade.
-        host.set_counted_writes(node.is_multiple_of(2));
+        // Half the nodes write the counted format (007 FR-039), as during an upgrade: plain writes
+        // and commits of transactions both. A counted commit that resolves one transaction's
+        // intents while another's stay keeps the counts exact with intents unresolved, which the
+        // counts' key has to carry (`doc_counts`).
+        let counted = node.is_multiple_of(2);
+        host.set_counted_writes(counted);
+        host.set_counted_resolutions(counted);
         host.add_range(self.ranges.0, START.to_vec(), self.cut.to_vec());
         host.add_range(self.ranges.1, self.cut.to_vec(), END.to_vec());
         self.hosts.insert(node, host);
