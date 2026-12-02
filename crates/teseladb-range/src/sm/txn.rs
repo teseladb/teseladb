@@ -43,10 +43,18 @@ impl RangeSm {
         intents: i64,
         ctx: &ApplyCtx,
     ) -> Result<(), ApplyError> {
+        // An entry the LSM held when the range opened is in the intents, the counts and the live
+        // bytes it opened with (`held_mark`): it changes none of them again.
+        let held = ctx.ts <= self.held_mark;
+        let live = live.filter(|_| !held);
         // The intents change in place (no copy of the counts) and their own eight-byte key goes
         // with the entry; once per entry, whatever its number of keys.
         let intents_writes = match intents {
             0 => Vec::new(),
+            _ if held => {
+                self.intents_at = ctx.index;
+                Vec::new()
+            }
             delta => self.change_intents(delta, ctx.index),
         };
         let (mark_key, mark) = (last_mark_key(self.range), encode_hlc(ctx.ts));
@@ -60,7 +68,15 @@ impl RangeSm {
                 && crate::doc_count::document_of(v.key).is_some()
         });
         let counts = match docs {
+            // Kept for a recount at an earlier entry, as every counted change.
+            Some(delta) if held => {
+                if !delta.is_empty() {
+                    self.remember(ctx.index, delta.to_vec());
+                }
+                None
+            }
             Some(delta) => self.counts_change_write(ctx.index, delta),
+            None if held => None,
             None => documents.then(|| self.counts_dirty_write(ctx.index)).flatten(),
         };
         if let Some((key, value)) = &counts {

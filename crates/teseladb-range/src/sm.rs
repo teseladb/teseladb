@@ -401,6 +401,14 @@ pub struct RangeSm {
     /// number and writes the eight bytes of local key [`INTENTS`] instead of copying and writing
     /// the counts; the counts' local key and a snapshot carry it whenever they are written.
     intents: u64,
+    /// The mark of the newest entry whose versions the LSM held when the range opened (its last
+    /// mark's local key; after a snapshot, the snapshot's mark). The data of a snapshot comes from
+    /// a replica that may have applied entries past the snapshot's index (it exports its newest
+    /// versions), so the LSM may hold, with the range's local keys, entries past its flushed
+    /// index: an entry the log replays at or below this mark already counted its documents, its
+    /// intents and its live bytes in the local keys the range opened with, and changes none of
+    /// them again (007 FR-039). Entries' marks only go up, so no other entry is below it.
+    held_mark: Hlc,
     /// The next local identifier of a new document (009 FR-023): past every one a write gave.
     next_local: u32,
     /// The cold tier's cuts and released windows (025 FR-065), shared with the leader's
@@ -709,6 +717,7 @@ impl RangeSm {
             recent_from: applied,
             intents_at: 0,
             intents,
+            held_mark: s.mark,
             fences: s.fences,
             next_local: s.next_local,
             archive: Arc::new(s.archive),
@@ -986,14 +995,18 @@ impl RangeSm {
         if let Some((key, result)) = &dedup_entry {
             writes.push(EntryWrite { key, kind: Kind::Put, value: result });
         }
+        // An entry the LSM held when the range opened is in the live bytes and the counts it
+        // opened with (`held_mark`).
+        let held = ctx.ts <= self.held_mark;
         // The counter never goes below zero: a delta the leader got wrong cannot wrap it.
-        let live = self.live.saturating_add_signed(live_delta);
+        let live = if held { self.live } else { self.live.saturating_add_signed(live_delta) };
         let (live_key, live_value) = (live_key(self.range), live.to_be_bytes());
         writes.push(EntryWrite { key: &live_key, kind: Kind::Put, value: &live_value });
         // The live documents of each collection go in the same entry (007 FR-039): with the
         // change the leader computed, or estimated from here when a write of documents lacks it.
         let mut counts = Counts::clone(&self.counts);
         match docs {
+            _ if held => {}
             Some(delta) => counts.apply(delta, ctx.index),
             None if doc_count::touches_documents(all_puts, deletes) => counts.dirty(ctx.index),
             None => {}
@@ -1039,6 +1052,10 @@ impl RangeSm {
         (counts, sizes): KeptCounts<'_>,
         ctx: &ApplyCtx,
     ) -> Result<(), ApplyError> {
+        // An entry the LSM held when the range opened set the counts it opened with.
+        if ctx.ts <= self.held_mark {
+            return Ok(());
+        }
         // Exact counts take only bytes, and only when those are what is estimated.
         let wanted = !self.counts.exact() || (sizes.is_some() && !self.counts.sized());
         if !wanted || self.counts.dirty_at > base || base < self.recent_from {
@@ -1197,6 +1214,20 @@ impl RangeSm {
             Lookup::Hit(f) => Some(Some(f.ts)),
             Lookup::NotFound => Some(None),
             Lookup::Miss(_) | Lookup::Failed(_) => None,
+        }
+    }
+
+    /// The mark of the newest entry whose versions the LSM holds (the last mark's local key):
+    /// above [`StateMachine::applied_mark`] while the replica has not applied every entry its LSM
+    /// holds, as after a snapshot whose data a replica past its index exported. `None` without
+    /// the key, or while a block of it is being read.
+    pub fn stored_mark(&self) -> Option<Hlc> {
+        let key = last_mark_key(self.range);
+        let view = self.lsm.borrow().view();
+        let found = view.get(&mut self.lsm.borrow_mut(), &key, NEWEST);
+        match found {
+            Lookup::Hit(f) => decode_hlc(&f.value),
+            Lookup::NotFound | Lookup::Miss(_) | Lookup::Failed(_) => None,
         }
     }
 
@@ -1879,6 +1910,9 @@ impl StateMachine for RangeSm {
         let counts = counts.map(|c| Counts { intents: 0, ..c });
         self.counts = Arc::new(counts.unwrap_or_else(|| Counts::unknown(applied)));
         self.intents_at = 0;
+        // The counts and intents come from the snapshot, at its index: every entry after it
+        // changes them, whatever versions its data holds.
+        self.held_mark = mark;
         // The data of a snapshot may hold multikey marks no entry this replica applied wrote
         // (010 FR-037).
         self.multikey.fetch_max(applied, std::sync::atomic::Ordering::SeqCst);
