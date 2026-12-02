@@ -1,0 +1,84 @@
+//! CASE in each of its shapes (025 T043, T212): a CASE needs a WHEN; a base that is null for every row gives the
+//! ELSE, or null without one; a CASE rebuilt from children of its own count keeps its shape and refuses another
+//! count; and it is written as SQL with or without its base and ELSE — as the original's CASE answers.
+
+use std::rc::Rc;
+
+use teseladb_columns::array::{Array, ArrayRef, Int32Array, RecordBatch, StringArray};
+use teseladb_columns::datatypes::{DataType, Field, Schema};
+use teseladb_sqlexec::physical_expr::PhysicalExpr;
+use teseladb_sqlexec::physical_expr::expressions::{case, col, lit};
+use teseladb_sqlplan::common::{Result, ScalarValue};
+use teseladb_sqlplan::physical_common::physical_expr::fmt_sql;
+
+fn batch(values: Vec<Option<i32>>) -> RecordBatch {
+    let schema = Rc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+    RecordBatch::try_new(schema, vec![Rc::new(Int32Array::from(values)) as ArrayRef])
+        .expect("a batch")
+}
+
+fn texts(expr: &Rc<dyn PhysicalExpr>, batch: &RecordBatch) -> Result<Vec<Option<String>>> {
+    let array = expr.evaluate(batch)?.into_array(batch.num_rows())?;
+    let array = array.as_any().downcast_ref::<StringArray>().expect("texts");
+    Ok(array.iter().map(|v| v.map(str::to_string)).collect())
+}
+
+fn text(s: &str) -> Rc<dyn PhysicalExpr> {
+    lit(ScalarValue::Utf8(Some(s.into())))
+}
+
+#[test]
+fn a_case_without_a_when_is_refused() {
+    assert!(case(None, vec![], Some(text("x"))).is_err());
+}
+
+#[test]
+fn a_base_null_on_every_row_gives_the_else_or_null() -> Result<()> {
+    let rows = batch(vec![None, None, None]);
+    let schema = rows.schema();
+    let column = col("a", &schema)?;
+    let when = vec![(lit(ScalarValue::Int32(Some(1))), text("one"))];
+    let with_else = case(Some(Rc::clone(&column)), when.clone(), Some(text("other")))?;
+    assert_eq!(texts(&with_else, &rows)?, vec![Some("other".to_string()); 3]);
+    let without_else = case(Some(Rc::clone(&column)), when.clone(), None)?;
+    assert_eq!(texts(&without_else, &rows)?, vec![None; 3]);
+    // Some rows null, some matching: the null rows take the ELSE.
+    let mixed = batch(vec![Some(1), None, Some(2)]);
+    assert_eq!(
+        texts(&with_else, &mixed)?,
+        vec![Some("one".into()), Some("other".into()), Some("other".into())]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_case_rebuilt_keeps_its_shape_and_is_written_as_sql() -> Result<()> {
+    let rows = batch(vec![Some(1), Some(2), None]);
+    let schema = rows.schema();
+    let column = col("a", &schema)?;
+    let one = lit(ScalarValue::Int32(Some(1)));
+    let shapes = [
+        case(Some(Rc::clone(&column)), vec![(Rc::clone(&one), text("one"))], None)?,
+        case(
+            None,
+            vec![(
+                Rc::new(teseladb_sqlexec::physical_expr::expressions::IsNullExpr::new(Rc::clone(
+                    &column,
+                ))) as Rc<dyn PhysicalExpr>,
+                text("null"),
+            )],
+            None,
+        )?,
+        case(Some(Rc::clone(&column)), vec![(Rc::clone(&one), text("one"))], Some(text("x")))?,
+    ];
+    for shape in shapes {
+        let children: Vec<Rc<dyn PhysicalExpr>> = shape.children().into_iter().cloned().collect();
+        let rebuilt = Rc::clone(&shape).with_new_children(children.clone())?;
+        assert_eq!(texts(&rebuilt, &rows)?, texts(&shape, &rows)?);
+        assert!(Rc::clone(&shape).with_new_children(children[1..].to_vec()).is_err());
+        let sql = fmt_sql(shape.as_ref()).to_string();
+        assert!(sql.starts_with("CASE "), "{sql}");
+        assert!(sql.ends_with("END"), "{sql}");
+    }
+    Ok(())
+}

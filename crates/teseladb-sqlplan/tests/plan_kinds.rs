@@ -5,13 +5,16 @@
 use std::rc::Rc;
 
 use teseladb_columns::datatypes::{DataType, Field, Schema};
-use teseladb_sqlplan::common::{Result, ScalarValue, Spans, SplitPoint, TableReference};
+use teseladb_sqlplan::common::{
+    Result, ScalarValue, Spans, SplitPoint, TableReference, UnnestOptions,
+};
 use teseladb_sqlplan::expr::information_schema::ColumnsDetail;
+use teseladb_sqlplan::expr::logical_plan::{Aggregate, Filter, Union, Unnest, Window};
 use teseladb_sqlplan::expr::{
     Deallocate, Execute, Expr, JoinType, LogicalPlan, LogicalPlanBuilder, MaterializedCte,
     MaterializedCteId, MaterializedCtePlan, MaterializedCteScan, Partitioning, RangePartitioning,
     ResetVariable, SetVariable, Statement, Subquery, TransactionAccessMode, TransactionConclusion,
-    TransactionEnd, TransactionIsolationLevel, TransactionStart, col, lit, table_scan,
+    TransactionEnd, TransactionIsolationLevel, TransactionStart, col, lit, placeholder, table_scan,
 };
 
 fn two_ints() -> Schema {
@@ -360,6 +363,121 @@ fn the_first_output_expression_comes_from_the_node_that_makes_the_columns() -> R
         ) {
             assert_eq!(first(plan)?, None, "{name}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn only_a_limit_skips_and_only_a_limit_a_sort_or_a_scan_fetches() -> Result<()> {
+    for (name, plan) in plans()? {
+        let expected = match name {
+            "Limit" => (Some(2), Some(3)),
+            "Sort" => (None, Some(2)),
+            _ => (None, None),
+        };
+        assert_eq!((plan.skip()?, plan.fetch()?), expected, "{name}");
+        // Every node answers its bounds; a recursive query, a subquery and an ASOF join know no greatest count.
+        let _ = plan.min_rows();
+        if matches!(plan, LogicalPlan::RecursiveQuery(_) | LogicalPlan::Subquery(_))
+            || name == "AsOf Join"
+        {
+            assert_eq!(plan.max_rows(), None, "{name}");
+        }
+    }
+    // A skip or fetch that is not a literal is not known until it is bound.
+    let bound_later =
+        scan("t")?.limit_by_expr(Some(placeholder("$1")), Some(placeholder("$2")))?.build()?;
+    assert_eq!((bound_later.skip()?, bound_later.fetch()?), (None, None));
+    assert_eq!(bound_later.max_rows(), None);
+    let negative = scan("t")?.limit_by_expr(Some(lit(-1_i64)), None)?.build()?;
+    assert!(negative.skip().is_err());
+    Ok(())
+}
+
+#[test]
+fn a_node_that_passes_its_rows_through_gives_its_input_first_expression() -> Result<()> {
+    for (name, plan) in plans()? {
+        let first = plan.head_output_expr()?;
+        match (name, &plan) {
+            ("Filter" | "Sort" | "Limit" | "DistinctAll", _) => {
+                assert_eq!(first, Some(col("t.a")), "{name}");
+            }
+            (_, LogicalPlan::Subquery(_)) => assert_eq!(first, None, "{name}"),
+            _ => {}
+        }
+        if let LogicalPlan::Distinct(distinct) = &plan {
+            assert_eq!(distinct.input().schema().fields().len(), 2, "{name}");
+            assert_eq!(plan.partial_cmp(&plan.clone()), Some(std::cmp::Ordering::Equal));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_node_rebuilt_from_the_wrong_number_of_inputs_or_expressions_is_refused() -> Result<()> {
+    for (name, plan) in plans()? {
+        let inputs: Vec<LogicalPlan> = plan.inputs().into_iter().cloned().collect();
+        match inputs.len() {
+            // A union takes any number of inputs.
+            _ if matches!(plan, LogicalPlan::Union(_)) => {}
+            0 => {}
+            1 => assert!(plan.with_new_exprs(plan.expressions(), vec![]).is_err(), "{name}"),
+            _ => {
+                let one = vec![inputs[0].clone()];
+                assert!(plan.with_new_exprs(plan.expressions(), one).is_err(), "{name}");
+            }
+        }
+        let expressions = plan.expressions();
+        if matches!(plan, LogicalPlan::Limit(_) | LogicalPlan::AsOfJoin(_)) {
+            let fewer = expressions[1..].to_vec();
+            assert!(plan.with_new_exprs(fewer, inputs.clone()).is_err(), "{name}");
+        }
+        if matches!(plan, LogicalPlan::Filter(_)) {
+            let two = vec![lit(true), lit(true)];
+            assert!(plan.with_new_exprs(two, inputs.clone()).is_err(), "{name}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nodes_whose_schema_does_not_match_their_parts_are_refused() -> Result<()> {
+    let t = Rc::new(scan("t")?.build()?);
+    let schema = Rc::clone(t.schema());
+    // A window or an aggregate whose schema lacks the columns it makes.
+    assert!(Window::try_new_with_schema(vec![lit(1)], Rc::clone(&t), Rc::clone(&schema)).is_err());
+    assert!(Aggregate::try_new(Rc::clone(&t), vec![], vec![]).is_err());
+    assert!(
+        Aggregate::try_new_with_schema(Rc::clone(&t), vec![col("a")], vec![], Rc::clone(&schema))
+            .is_err()
+    );
+    // A union of inputs with different numbers of columns.
+    let one_column = Rc::new(scan("u")?.project(vec![col("a")])?.build()?);
+    assert!(Union::try_new(vec![Rc::clone(&t), one_column]).is_err());
+    // An unnest of nothing.
+    assert!(Unnest::try_new(Rc::clone(&t), vec![], UnnestOptions::default()).is_err());
+    // A filter takes a dictionary of booleans as its predicate.
+    let dict = Schema::new(vec![Field::new(
+        "d",
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Boolean)),
+        true,
+    )]);
+    let input = Rc::new(table_scan(Some("d"), &dict, None)?.build()?);
+    assert!(Filter::try_new(col("d"), input).is_ok());
+    Ok(())
+}
+
+#[test]
+fn each_kind_of_plan_is_walked_unchanged_through_its_children_and_expressions() -> Result<()> {
+    use teseladb_sqlplan::common::tree_node::{Transformed, TreeNode};
+    for (name, plan) in plans()? {
+        let children = plan.clone().map_children(|child| Ok(Transformed::no(child)))?;
+        assert!(!children.transformed, "{name}");
+        assert_eq!(children.data, plan, "{name}");
+        let expressions = plan.clone().map_expressions(|expr| Ok(Transformed::no(expr)))?;
+        assert_eq!(expressions.data, plan, "{name}");
+        let walked = plan.clone().transform_with_subqueries(|node| Ok(Transformed::no(node)))?;
+        assert_eq!(walked.data, plan, "{name}");
     }
     Ok(())
 }

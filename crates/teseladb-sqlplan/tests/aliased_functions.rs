@@ -246,6 +246,90 @@ fn an_aliased_aggregate_answers_as_its_function() -> Result<()> {
     Ok(())
 }
 
+/// An aggregate that implements only what it must, and is sensitive to the order of its rows.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Plain(teseladb_sqlplan::expr::Signature);
+
+impl teseladb_sqlplan::expr::AggregateUDFImpl for Plain {
+    fn name(&self) -> &str {
+        "plain"
+    }
+
+    fn signature(&self) -> &teseladb_sqlplan::expr::Signature {
+        &self.0
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Int64)
+    }
+
+    fn accumulator(
+        &self,
+        _acc_args: AccumulatorArgs,
+    ) -> Result<Box<dyn teseladb_sqlplan::expr::Accumulator>> {
+        teseladb_sqlplan::common::error::_exec_err!("no accumulator")
+    }
+
+    fn order_sensitivity(&self) -> teseladb_sqlplan::expr::utils::AggregateOrderSensitivity {
+        teseladb_sqlplan::expr::utils::AggregateOrderSensitivity::Beneficial
+    }
+}
+
+#[test]
+fn an_aggregate_that_overrides_nothing_answers_with_the_defaults() -> Result<()> {
+    use teseladb_sqlplan::expr::{AggregateUDFImpl, Operator, SetMonotonicity, Volatility};
+    let plain = Plain(teseladb_sqlplan::expr::Signature::any(1, Volatility::Immutable));
+    let schema = Schema::new(vec![Field::new("a", DataType::Int64, true)]);
+    let exprs = [physical_col("a", &schema)?];
+    let statistics = Statistics::new_unknown(&schema);
+    let statistics_args = StatisticsArgs {
+        statistics: &statistics,
+        return_type: &DataType::Int64,
+        is_distinct: false,
+        exprs: &exprs,
+    };
+    assert_eq!(plain.value_from_stats(&statistics_args), None);
+    assert!(plain.documentation().is_none());
+    assert_eq!(plain.set_monotonicity(&DataType::Int64), SetMonotonicity::NotMonotonic);
+    let udf = AggregateUDF::new_from_impl(Plain(plain.0.clone()));
+    let call = udf.call(vec![col("a")]);
+    let teseladb_sqlplan::expr::Expr::AggregateFunction(function) = &call else {
+        panic!("an aggregate call")
+    };
+    assert_eq!(
+        plain.simplify_expr_op_literal(function, &col("a"), Operator::Gt, &lit(1), true)?,
+        None
+    );
+    // An aggregate that benefits from an ordering must say how to take one.
+    let refused = Rc::new(Plain(plain.0.clone())).with_beneficial_ordering(true);
+    assert!(refused.is_err());
+
+    // An alias of an aggregate with an ordering of its own keeps its aliases when reordered.
+    let first = aggregate_named("first_value").as_ref().clone().with_aliases(["earliest"]);
+    let reordered = first.clone().with_beneficial_ordering(true)?.expect("an ordered form");
+    assert!(reordered.aliases().contains(&"earliest".to_string()));
+    let sum = aggregate_named("sum").as_ref().clone().with_aliases(["total"]);
+    let total = sum.call(vec![col("a")]);
+    let teseladb_sqlplan::expr::Expr::AggregateFunction(total) = &total else {
+        panic!("an aggregate call")
+    };
+    let simplified =
+        sum.inner().simplify_expr_op_literal(total, &col("a"), Operator::Plus, &lit(1), true)?;
+    let unaliased = aggregate_named("sum");
+    let plain_sum = unaliased.inner().simplify_expr_op_literal(
+        total,
+        &col("a"),
+        Operator::Plus,
+        &lit(1),
+        true,
+    )?;
+    assert_eq!(simplified.is_some(), plain_sum.is_some());
+    #[expect(deprecated, reason = "an alias passes the older question of nullability on")]
+    let nullable = (sum.inner().is_nullable(), unaliased.inner().is_nullable());
+    assert_eq!(nullable.0, nullable.1);
+    Ok(())
+}
+
 #[test]
 fn an_aliased_window_function_answers_as_its_function() -> Result<()> {
     let row_number = window_named("row_number");

@@ -1393,7 +1393,9 @@ impl LastValueAccumulator {
                 }
                 return Ok(None);
             } else {
-                return Ok((!value.is_empty()).then_some(value.len() - 1));
+                // A batch of no rows has no last row: `checked_sub` gives none instead of
+                // computing `0 - 1` before the emptiness is looked at.
+                return Ok(value.len().checked_sub(1));
             }
         }
 
