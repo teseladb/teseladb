@@ -441,5 +441,11 @@ mod tests {
         let error =
             type_name(&DataType::Struct(vec![Rc::new(tagged)].into())).expect_err("no name");
         assert!(error.to_string().contains("cannot read a column of type"), "{error}");
+        // A name that reads back, but as another type: the quote in a field's name comes back escaped.
+        let quoted =
+            DataType::Struct(vec![Rc::new(Field::new("a\"b", DataType::Int64, true))].into());
+        assert!(DataType::from_str(&quoted.to_string()).is_ok_and(|back| back != quoted));
+        let error = type_name(&quoted).expect_err("no name");
+        assert!(error.to_string().contains("cannot read a column of type"), "{error}");
     }
 }

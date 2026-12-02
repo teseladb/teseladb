@@ -258,13 +258,13 @@ impl WindowOperator {
                 Ok(None)
             }
             ReadStep::Done => {
-                if !spill.partition.is_read() {
-                    return Err(error::internal("a spilled window partition came back short"));
+                if spill.partition.unanswered_rows() > 0 {
+                    return Err(error::internal(
+                        "a spilled window partition came back short or without values",
+                    ));
                 }
-                let out = spill.partition.finish()?;
                 self.spill = None;
                 self.charge_picks(env)?;
-                self.emit(out, env)?;
                 self.flush()?;
                 Ok(None)
             }
