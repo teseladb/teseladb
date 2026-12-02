@@ -91,9 +91,12 @@ impl Lsm {
             // takes seconds at its pace. No operation of the compaction is in flight here, so
             // it is set aside as it is. The export reads the current version, which still has
             // the compaction's inputs, and writes files of its own. Not when that compaction goes
-            // first (`Lsm::compaction_first`): exports one after another never let it end.
-            let compacting = matches!(&self.bg_job, Some(Job::Compact(c)) if !c.is_export());
-            let pressed = self.compaction_first();
+            // first (`Lsm::compaction_first`): exports one after another never let it end. Nor a
+            // step of a clearing, nor while one waits for the compaction set aside: an ingestion
+            // waits for the clearing, and the range it brings serves nothing meanwhile.
+            let compacting =
+                matches!(&self.bg_job, Some(Job::Compact(c)) if !c.is_export() && !c.is_clearing());
+            let pressed = self.compaction_first() || self.clearing_ready();
             if compacting && !pressed && self.parked.is_none() && self.export_waits() {
                 self.parked = self.bg_job.take();
             }
@@ -116,8 +119,8 @@ impl Lsm {
                 Job::Ingest(j) => j.next(&mut self.manifest, self.next_file, &self.version),
                 Job::Compact(c) => {
                     // An export is not held back, nor a compaction asked for; a compaction for
-                    // an ingestion spends its own.
-                    let budget = match (c.is_export(), c.is_for_ingest()) {
+                    // an ingestion, or a clearing's step before one, spends its own.
+                    let budget = match (c.is_export(), c.is_for_ingest() || c.is_clearing()) {
                         (true, _) => None,
                         (false, true) => Some(&mut self.ingest_budget),
                         (false, false) if asked => None,

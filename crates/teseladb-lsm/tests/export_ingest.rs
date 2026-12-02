@@ -842,6 +842,110 @@ fn clearing_a_range_also_removes_its_whole_files_before_compacting() {
     assert_eq!(scan(&mut lsm, &mut disk, &v, b"a", b"b", ts(99, 0)).len(), 200);
 }
 
+/// The bytes of the files `lsm` wrote into every level since it opened.
+fn written(lsm: &Lsm) -> u64 {
+    lsm.metrics().level_written_total.iter().sum()
+}
+
+/// A clearing before an ingestion rewrites only the files that still hold keys of its intervals
+/// beside others', each in its level, after dropping those that hold nothing else: what the
+/// core's other ranges hold elsewhere is not read nor written. Before, every clearing compacted
+/// every file of the core into the last level (lane STOR2: a range that came back to a core
+/// rewrote the core's other ranges, and its ingestion waited for that).
+#[test]
+fn a_clearing_rewrites_only_the_files_over_its_intervals() {
+    let cfg = LsmConfig { compaction_bytes_per_sec: 1 << 40, codec: Codec::None, ..small() };
+    let other = GroupId(2);
+    let intervals = vec![(b"k".to_vec(), b"l".to_vec())];
+    let (mut disk, mut a_disk) = (MemDisk::new(), MemDisk::new());
+    let mut lsm = open(&cfg, &mut disk);
+    let mut index = 0;
+    let mut put = |lsm: &mut Lsm, g: GroupId, k: &[u8], t: u64, v: &[u8]| {
+        index += 1;
+        lsm.put(g, index, k, ts(t, 0), v).unwrap();
+    };
+    // `other` holds most of the data, on both sides of G's `[k, l)`, all in the last level.
+    for side in ["a", "m"] {
+        for i in 0..3000u64 {
+            put(&mut lsm, other, format!("{side}{i:05}").as_bytes(), 5, &[b'o'; 200]);
+        }
+    }
+    for i in 0..200u64 {
+        put(&mut lsm, G, &key(i), 10, &[b'v'; 200]);
+    }
+    lsm.compact_all();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    // Newer writes of both ranges in level 0.
+    for i in 0..20u64 {
+        put(&mut lsm, G, &key(i), 20, b"newer");
+        put(&mut lsm, other, format!("z{i:05}").as_bytes(), 20, b"z");
+    }
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    let before = lsm.metrics();
+    assert!(before.level_files[0] >= 1 && before.files > 10, "{before:?}");
+    let total: u64 = before.level_bytes.iter().sum();
+    let written_before = written(&lsm);
+    let id = lsm.clear_range(G, intervals.clone());
+    assert_eq!(lsm.run_io(&mut disk, Nanos::ZERO).cleared, vec![id]);
+    let rewritten = written(&lsm) - written_before;
+    assert!(rewritten * 4 < total, "{rewritten} bytes rewritten of {total}");
+    let reads = |lsm: &mut Lsm, disk: &mut MemDisk, from: &[u8], to: &[u8]| {
+        let v = lsm.view();
+        scan(lsm, disk, &v, from, to, ts(99, 0)).len()
+    };
+    assert_eq!(reads(&mut lsm, &mut disk, b"k", b"l"), 0, "the range's keys are gone");
+    for (from, to, n) in [(b"a", b"b", 3000), (b"m", b"n", 3000), (b"z", b"{", 20)] {
+        assert_eq!(reads(&mut lsm, &mut disk, from, to), n, "{:?}", from);
+    }
+    // Its snapshot goes in, and reads the same after a restart.
+    let mut a = open(&cfg, &mut a_disk);
+    for i in 0..100u64 {
+        a.put(G, i + 1, &key(i), ts(50, 0), b"back").unwrap();
+    }
+    let files = export(&mut a, &mut a_disk, b"k", b"l", ts(99, 0));
+    let files = send(&files, &mut a_disk, &mut disk);
+    let id = lsm.ingest_range(files, intervals, (G, 100));
+    assert_eq!(lsm.run_io(&mut disk, Nanos::ZERO).ingested, vec![(id, Ok(()))]);
+    drop(lsm);
+    let mut lsm = open(&cfg, &mut disk);
+    assert_eq!(reads(&mut lsm, &mut disk, b"k", b"l"), 100);
+    assert_eq!(reads(&mut lsm, &mut disk, b"a", b"n"), 6100);
+}
+
+/// A clearing before an ingestion ends while exports of other ranges keep coming: the files it
+/// rewrites are few, and it goes before them, while a compaction of everything ran only once no
+/// request was queued, and an export set it aside (lane STOR: an ingestion over data the core
+/// still held waited up to 227 s while the core's ranges were cut and moved).
+#[test]
+fn a_clearing_ends_while_exports_keep_coming() {
+    let cfg = LsmConfig { compaction_bytes_per_sec: 1 << 40, codec: Codec::None, ..small() };
+    let mut disk = MemDisk::new();
+    let mut lsm = two_ranges(&cfg, &mut disk);
+    let id = lsm.clear_range(G, vec![(b"k".to_vec(), b"l".to_vec())]);
+    let mut ended = None;
+    for i in 0..5_000u64 {
+        let k = format!("x{i:06}");
+        lsm.put(GroupId(100 + i), 1, k.as_bytes(), ts(40, 0), b"v").unwrap();
+        let end = format!("{k}z");
+        lsm.export(k.as_bytes(), end.as_bytes(), ts(50, 0), format!("e-{i}").into());
+        let polled = lsm.poll_io_step(Nanos::ZERO);
+        let mut cleared = lsm.take_completions().cleared;
+        if let teseladb_lsm::Polled::Op(op) = polled {
+            cleared.extend(lsm.on_io_done(disk.execute(op), Nanos::ZERO).cleared);
+        }
+        if cleared.contains(&id) {
+            ended = Some(i);
+            break;
+        }
+    }
+    // Each step is one disk operation: 114 with the steps of the clearing, 1,124 before them.
+    assert!(ended.is_some_and(|i| i < 200), "the clearing ended at step {ended:?}");
+    let v = lsm.view();
+    assert_eq!(scan(&mut lsm, &mut disk, &v, b"k", b"l", ts(99, 0)).len(), 0);
+    assert_eq!(scan(&mut lsm, &mut disk, &v, b"a", b"b", ts(99, 0)).len(), 200);
+}
+
 #[test]
 fn a_range_that_comes_back_after_a_drop_is_seen_whole_at_the_newest_mark() {
     // A clearing's tombstones lie at the newest mark (`CLEARED`), so a read at that mark, as the

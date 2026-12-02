@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use teseladb_types::Nanos;
 
+use super::clearing::Step;
 use super::{Job, Lsm};
 use crate::compaction::{self, CompactJob};
 use crate::config::Codec;
@@ -36,20 +37,21 @@ impl Lsm {
             }
             return Some(Job::Delete(Script::delete(&self.cfg, &numbers)));
         }
+        // The steps of a clearing whose tombstones reached a file go first: an ingestion waits for
+        // it, and each rewrites only the few files over its intervals.
+        match self.clearing_step() {
+            Step::Job(job) => return Some(Job::Compact(job)),
+            Step::Wait => return None,
+            Step::Nothing => {}
+        }
         let first = self.compaction_first() && !self.ingestion_next();
         if !first && let Some(job) = self.take_request() {
             return Some(job);
         }
-        // Clearings whose tombstones reached a file: one compaction of everything removes them.
-        // Each waits for the memtable its tombstones went to, not for those frozen after it.
+        // The compactions asked for run once the memtables frozen for them are in files, not
+        // those frozen after them.
         let flushed = self.flushed;
         let ready = |(_, needs): &mut (u64, u64)| *needs <= flushed;
-        let cleared: Vec<u64> = self.clears.extract_if(.., ready).map(|(id, _)| id).collect();
-        if !cleared.is_empty() {
-            self.compact_all = true;
-            self.clears_compacting.extend(cleared);
-        }
-        // So do the compactions asked for once the memtables frozen for them are in files.
         let asked: Vec<u64> = self.manual.extract_if(.., ready).map(|(id, _)| id).collect();
         if !asked.is_empty() {
             self.compact_all = true;
@@ -76,8 +78,7 @@ impl Lsm {
             return Some(Job::Compact(Box::new(self.compaction(plan))));
         }
         self.full_running = false;
-        // Nothing to compact: the clearings and the compactions asked for are done.
-        self.done.cleared.extend(std::mem::take(&mut self.clears_compacting));
+        // Nothing to compact: the compactions asked for are done.
         self.done.compacted.extend(std::mem::take(&mut self.manual_compacting));
         // Nothing could be compacted now: the requests go on.
         if first && let Some(job) = self.take_request() {
@@ -246,19 +247,20 @@ impl Lsm {
                 self.apply_files(added, &[], &edit);
                 self.done.ingested.push((id, Ok(())));
             }
-            // The index is down on disk: now the data goes, with tombstones that a GC threshold
-            // above them lets the compaction remove together with what they cover.
+            // The index is down on disk: now the data goes. Tombstones mark the clearing on disk
+            // until its steps rewrite the files over its intervals without them; a drop leaves
+            // them to hide the rest until ordinary compactions collect it.
             Outcome::Reset { id, range, intervals, edit, removed, compact } => {
                 self.apply_files(Vec::new(), &removed, &edit);
                 for (start, end) in &intervals {
                     self.insert_tombstone(range, start, end);
                 }
-                self.clearing.extend(intervals);
+                self.clearing.extend(intervals.iter().cloned());
                 self.refresh_gc();
                 self.freeze();
                 if compact {
-                    // The compaction waits until the tombstones are in a file.
-                    self.clears.push((id, self.frozen));
+                    // Its steps wait until the tombstones are in a file.
+                    self.start_clearing(id, intervals);
                 } else {
                     self.done.cleared.push(id);
                 }
@@ -275,7 +277,6 @@ impl Lsm {
                 if let Some(w) = dict_written {
                     self.dict_written = w;
                 }
-                self.done.cleared.extend(std::mem::take(&mut self.clears_compacting));
                 self.counters.compactions += 1;
                 if self.full_running && !ingest {
                     self.full_running = false;

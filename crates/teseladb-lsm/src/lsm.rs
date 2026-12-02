@@ -5,6 +5,7 @@
 //! them. A full disk keeps the write that failed and retries it every second, and meanwhile the
 //! core is read-only (FR-015); any other I/O error stops the core.
 
+mod clearing;
 mod io;
 mod requests;
 
@@ -282,10 +283,9 @@ pub struct Lsm {
     /// compaction started: what it could not collect then lay between the two, so the next one
     /// waits for the threshold to pass half of that span (see `space_amplified`).
     full_ts: Option<(Option<teseladb_keys::Hlc>, teseladb_keys::Hlc)>,
-    /// Clearings whose tombstones wait for their flush, with the flush mark they wait for.
-    clears: Vec<(u64, u64)>,
-    /// Clearings whose compaction is running.
-    clears_compacting: Vec<u64>,
+    /// Clearings for an ingestion whose reset is installed: their tombstones wait for their flush,
+    /// then the files that still hold keys of their intervals are written again without them.
+    clears: Vec<clearing::Clearing>,
     /// Compactions asked by [`Lsm::compact_now`] whose memtables wait for their flush, with the flush mark they
     /// wait for.
     manual: Vec<(u64, u64)>,
@@ -411,7 +411,6 @@ impl Lsm {
             full_running: false,
             full_ts: None,
             clears: Vec::new(),
-            clears_compacting: Vec::new(),
             manual: Vec::new(),
             manual_compacting: Vec::new(),
             frozen: 0,

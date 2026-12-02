@@ -19,13 +19,14 @@ pub type RangeThreshold = (Vec<(Vec<u8>, Vec<u8>)>, Hlc);
 
 impl Lsm {
     /// Empties `intervals` of `range` so that its snapshot can be ingested (005 FR-012): once
-    /// the writes applied before it are flushed, an edit takes the range's flushed index back to 0; then
-    /// tombstones cover the intervals, their GC threshold goes above them and every file is
-    /// compacted, which removes the data and the tombstones. The identifier comes back in
-    /// [`Completions::cleared`](super::Completions::cleared) once that compaction ends, and then
-    /// [`Lsm::ingest_range`] finds the intervals empty. Nothing may be written to the range meanwhile.
-    /// The files whose keys all fall inside the intervals leave in the edit that lowers the
-    /// index, unread (FR-032).
+    /// the writes applied before it are flushed, an edit takes the range's flushed index back to 0
+    /// and drops the files whose keys all fall inside the intervals, unread (FR-032); then
+    /// tombstones mark the intervals and, once they are in a file, the files that still hold keys
+    /// of the intervals beside others are written again without them, each in its level
+    /// (`clearing.rs`). The identifier comes back in
+    /// [`Completions::cleared`](super::Completions::cleared) once the last of them is written,
+    /// and then [`Lsm::ingest_range`] finds the intervals empty. Nothing may be written to the
+    /// range meanwhile.
     pub fn clear_range(&mut self, range: GroupId, intervals: Vec<(Vec<u8>, Vec<u8>)>) -> u64 {
         self.clear(range, intervals, true)
     }
