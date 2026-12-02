@@ -166,7 +166,7 @@ fn each_kind_of_plan_is_written_as_json_a_graph_and_a_tree() -> Result<()> {
         assert!(json.contains(&format!("\"{name}")), "{name}: {json}");
         let graph = plan.display_graphviz().to_string();
         assert!(
-            graph.starts_with("\n// Begin DataFusion GraphViz Plan") || graph.contains("digraph"),
+            graph.starts_with("\n// Begin GraphViz Plan") && graph.contains("digraph"),
             "{graph}"
         );
         let tree = plan.display_indent_schema().to_string();
