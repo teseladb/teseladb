@@ -536,8 +536,9 @@ impl Relocations {
                 match self.out.remove(&g) {
                     Some(Out::Retiring { intervals }) => {
                         // Nothing here waits for the intervals to be empty: the whole files go,
-                        // the rest is collected as compactions reach it (004 FR-032).
-                        lsm.borrow_mut().drop_range(g, intervals);
+                        // the rest is collected as compactions reach it (004 FR-032). Past the
+                        // keys a collection may hold there is nothing to drop.
+                        lsm.borrow_mut().drop_range(g, replicas.held_of(intervals));
                         replicas.release(g);
                     }
                     Some(other) => {
