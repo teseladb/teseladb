@@ -25,7 +25,9 @@ use crate::common::{
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema};
 
 use crate::common::ordered::IndexSet;
-use teseladb_sqlparse::ast::{ExceptSelectItem, ExcludeSelectItem, Ident, ObjectName};
+use teseladb_sqlparse::ast::{
+    ExceptSelectItem, ExcludeSelectItem, Ident, ObjectName, ObjectNamePart,
+};
 
 pub use crate::function_args::aggregate::order::AggregateOrderSensitivity;
 
@@ -313,10 +315,8 @@ fn get_excluded_columns(
             if name.0.len() != 1 {
                 return plan_err!("EXCLUDE with multi-part identifiers is not supported: {name}");
             }
-            let part = &name.0[0];
-            let Some(ident) = part.as_ident() else {
-                return plan_err!("EXCLUDE with non-identifier name part is not supported: {part}");
-            };
+            // A name part is always an identifier (the parser keeps no other kind).
+            let ObjectNamePart::Identifier(ident) = &name.0[0];
             Ok(ident.clone())
         };
         exclude_owned = match exclude {
@@ -2099,6 +2099,143 @@ mod tests {
             assert_eq!(find(&other, &right)?, None);
             assert_eq!(find(&(left.clone() + right.clone()), &right)?, None);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_grouping_set_must_be_the_only_group_expression() {
+        let group = vec![grouping_set(vec![vec![col("a")]]), col("b")];
+        let only = "GroupingSet must be the only expression";
+        assert!(grouping_set_expr_count(&group).unwrap_err().to_string().contains(only));
+        assert!(grouping_set_to_exprlist(&group).unwrap_err().to_string().contains(only));
+    }
+
+    #[test]
+    fn grouping_sets_past_their_limits_are_refused() {
+        let items = vec![0u8; 64];
+        assert!(powerset(&items).unwrap_err().to_string().contains("less than 64"));
+
+        let many_sets = Expr::GroupingSet(GroupingSet::GroupingSets(vec![vec![]; 4097]));
+        let error = enumerate_grouping_sets(vec![col("a"), many_sets]).unwrap_err();
+        assert!(error.to_string().contains("maximum limit 4096, found 4097"), "{error}");
+
+        let wide = |name: &str, n: usize| {
+            Expr::GroupingSet(GroupingSet::GroupingSets(vec![vec![col(name); n]]))
+        };
+        let error =
+            enumerate_grouping_sets(vec![wide("a", 40_000), wide("b", 30_000)]).unwrap_err();
+        assert!(error.to_string().contains("maximum limit 65535, found 70000"), "{error}");
+    }
+
+    #[test]
+    fn exclude_takes_one_part_names_and_a_qualified_wildcard_a_known_qualifier() -> Result<()> {
+        let fields =
+            vec![Field::new("a", DataType::Int32, false), Field::new("b", DataType::Int32, false)];
+        let schema = DFSchema::try_from_qualified_schema("t", &Schema::new(fields))?;
+        let t = TableReference::bare("t");
+        let name = |parts: &[&str]| {
+            ObjectName(parts.iter().map(|p| ObjectNamePart::Identifier(Ident::new(*p))).collect())
+        };
+        let exclude = |item| WildcardOptions { exclude: Some(item), ..Default::default() };
+
+        let two_parts = exclude(ExcludeSelectItem::Single(name(&["t", "a"])));
+        let error = expand_qualified_wildcard(&t, &schema, Some(&two_parts)).unwrap_err();
+        assert!(error.to_string().contains("multi-part identifiers"), "{error}");
+
+        let one = exclude(ExcludeSelectItem::Multiple(vec![name(&["a"])]));
+        assert_eq!(expand_qualified_wildcard(&t, &schema, Some(&one))?, vec![col("t.b")]);
+        assert_eq!(expand_qualified_wildcard(&t, &schema, None)?, vec![col("t.a"), col("t.b")]);
+
+        let error =
+            expand_qualified_wildcard(&TableReference::bare("u"), &schema, None).unwrap_err();
+        assert!(error.to_string().contains("Invalid qualifier u"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_partition_key_named_twice_is_sorted_on_once() -> Result<()> {
+        let keys = generate_sort_key(&[col("a"), col("a")], &[col("a").sort(true, false)])?;
+        assert_eq!(keys, vec![(col("a").sort(true, false), true)]);
+        let keys = generate_sort_key(&[col("b"), col("b")], &[])?;
+        assert_eq!(keys, vec![(col("b").sort(true, false), true)]);
+        Ok(())
+    }
+
+    #[test]
+    fn only_window_functions_are_grouped_by_their_sort_keys() {
+        let error = group_window_expr_by_sort_keys(vec![col("a")]).unwrap_err();
+        assert!(error.to_string().contains("Impossibly got non-window expr"), "{error}");
+    }
+
+    #[test]
+    fn unnesting_reaches_a_list_element_or_says_the_type_is_not_a_list() -> Result<()> {
+        let list = DataType::new_large_list(DataType::new_list(DataType::Int8, true), true);
+        assert_eq!(get_unnested_list_field(&list, 2)?.data_type(), &DataType::Int8);
+        let error = get_unnested_list_field(&list, 3).unwrap_err();
+        assert!(error.to_string().contains("trying to unnest on invalid data type Int8"));
+        Ok(())
+    }
+
+    #[test]
+    fn hashable_types_are_the_ones_hash_joins_compare() {
+        let dictionary = |k: DataType, v: DataType| DataType::Dictionary(Box::new(k), Box::new(v));
+        for hashable in [
+            DataType::Int8,
+            DataType::Int16,
+            DataType::UInt8,
+            DataType::UInt16,
+            DataType::Decimal32(5, 2),
+            DataType::Decimal64(10, 2),
+            DataType::LargeUtf8,
+            DataType::Time32(teseladb_columns::datatypes::TimeUnit::Second),
+            DataType::Duration(teseladb_columns::datatypes::TimeUnit::Second),
+            DataType::Interval(teseladb_columns::datatypes::IntervalUnit::DayTime),
+            DataType::new_large_list(DataType::Int32, true),
+            DataType::new_fixed_size_list(DataType::Int32, 2, true),
+            dictionary(DataType::Int8, DataType::Utf8),
+        ] {
+            assert!(can_hash(&hashable), "{hashable}");
+        }
+        assert!(!can_hash(&dictionary(DataType::Utf8, DataType::Utf8)));
+        let view = DataType::ListView(Rc::new(Field::new_list_field(DataType::Int8, true)));
+        assert!(!can_hash(&dictionary(DataType::Int8, view)));
+    }
+
+    #[test]
+    fn conjunctions_are_split_through_aliases() {
+        let expr = col("a").eq(lit(1)).and(col("b").eq(lit(2)).alias("x"));
+        assert_eq!(
+            iter_conjunction(&expr).cloned().collect::<Vec<_>>(),
+            vec![col("a").eq(lit(1)), col("b").eq(lit(2))]
+        );
+        assert_eq!(
+            iter_conjunction_owned(expr).collect::<Vec<_>>(),
+            vec![col("a").eq(lit(1)), col("b").eq(lit(2))]
+        );
+    }
+
+    #[test]
+    #[expect(deprecated, reason = "the helper stays public as brought; its behaviour is checked")]
+    fn join_expressions_take_correlated_predicates_without_their_outer_marks() -> Result<()> {
+        let outer = crate::expr::out_ref_col(DataType::Int32, "t.a");
+        let correlated = col("t.a").eq(outer.clone());
+        let self_equality = outer.clone().eq(outer);
+        let local = col("t.b").gt(lit(2));
+        assert_eq!(
+            find_join_exprs(vec![&correlated, &self_equality, &local])?,
+            (vec![col("t.a").eq(col("t.a"))], vec![local])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn indexes_skip_columns_the_schema_does_not_have() -> Result<()> {
+        let schema = Rc::new(DFSchema::try_from_qualified_schema(
+            "t",
+            &Schema::new(vec![Field::new("a", DataType::Int32, false)]),
+        )?);
+        let expr = col("t.a") + col("t.z") + lit(1);
+        assert_eq!(find_column_indexes_referenced_by_expr(&expr, &schema), vec![0, usize::MAX]);
         Ok(())
     }
 }
