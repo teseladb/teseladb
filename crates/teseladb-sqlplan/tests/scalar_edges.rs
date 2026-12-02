@@ -489,3 +489,52 @@ fn the_rarer_kinds_print_as_the_original_prints_them() {
     let empty_struct = ScalarValue::try_from(&DataType::Struct(Fields::empty())).expect("a null");
     assert!(empty_struct.is_null());
 }
+
+#[test]
+fn days_widen_to_microseconds_and_more_temporal_kinds_give_plain_numbers() {
+    assert_eq!(
+        date_to_timestamp_multiplier(&DataType::Date32, &ts(TimeUnit::Microsecond)),
+        Some(86_400_000_000)
+    );
+    assert_eq!(i32::try_from(ScalarValue::Time32Second(Some(3))).expect("s"), 3);
+    for value in [
+        ScalarValue::Date64(Some(5)),
+        ScalarValue::Time64Microsecond(Some(5)),
+        ScalarValue::TimestampNanosecond(Some(5), None),
+        ScalarValue::TimestampMicrosecond(Some(5), None),
+        ScalarValue::TimestampMillisecond(Some(5), None),
+    ] {
+        assert_eq!(i64::try_from(value.clone()).expect("a number"), 5, "{value:?}");
+    }
+}
+
+#[test]
+fn a_run_end_value_weighs_compacts_and_prints_as_its_value() {
+    let mut runs = run_end(DataType::Int32, ScalarValue::Int64(Some(4)));
+    assert!(runs.size() > ScalarValue::Int64(Some(4)).size());
+    runs.compact();
+    assert_eq!(runs, run_end(DataType::Int32, ScalarValue::Int64(Some(4))));
+    assert_eq!(runs.to_string(), "4");
+    let mut empty = union("b", None);
+    empty.compact();
+    assert_eq!(empty, union("b", None));
+}
+
+#[test]
+fn decimals_of_another_precision_or_scale_make_no_array() {
+    let pairs = [
+        (ScalarValue::Decimal32(Some(1), 5, 2), ScalarValue::Decimal32(Some(1), 6, 2)),
+        (ScalarValue::Decimal64(Some(1), 10, 2), ScalarValue::Decimal64(Some(1), 10, 3)),
+        (
+            ScalarValue::Decimal256(Some(i256::from_i128(1)), 40, 2),
+            ScalarValue::Decimal256(Some(i256::from_i128(1)), 40, 3),
+        ),
+        (
+            ScalarValue::Decimal256(Some(i256::from_i128(1)), 40, 2),
+            ScalarValue::Decimal256(Some(i256::from_i128(1)), 41, 2),
+        ),
+    ];
+    for (first, second) in pairs {
+        assert!(ScalarValue::iter_to_array([first.clone(), second]).is_err(), "{first:?}");
+    }
+}
