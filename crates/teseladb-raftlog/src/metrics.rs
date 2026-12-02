@@ -15,6 +15,8 @@ pub struct StorageMetrics {
     pub batched_requests: u64,
     /// Sync latency (ns, from `WriteAt` to a completed `Sync`).
     pub sync_latency: Histogram,
+    /// Tails of groups that held the oldest WAL segment, written again so that it could go.
+    pub carried_tails: u64,
 }
 
 impl StorageMetrics {

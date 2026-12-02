@@ -13,6 +13,10 @@ pub const RECORD_MAGIC: u16 = 0x5752;
 pub const RECORD_HEADER: usize = 32;
 /// Record flag: encrypted payload (specification 013).
 pub const FLAG_ENCRYPTED: u8 = 1;
+/// Record flag of a `GROUP_CHECKPOINT` that carries its group's tail: the group's records before
+/// it say nothing the checkpoint and the `ENTRIES` that follows it in its batch (none when the
+/// tail is empty) do not, every entry above its snapshot.
+pub const FLAG_CARRY: u8 = 2;
 /// `BATCH` flag: first batch after a recovery.
 pub const BATCH_RESUMED: u8 = 1;
 /// Most bytes of a record's body: its lengths are `u32`, and 4 KiB stay for the header of the

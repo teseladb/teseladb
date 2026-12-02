@@ -296,6 +296,63 @@ fn idle_group_state_survives_wal_release() {
     assert_eq!(s2.hard_state(idle).expect("hard_state succeeds").vote, 3);
 }
 
+/// Production, dev shared cluster, 28-11-2026: one range of a node wrote no more entries after a
+/// few that went past its snapshot (entries of leaders whose terms never committed them), so it
+/// never took another snapshot. Its entries in the oldest WAL segment held that segment and every
+/// one after it: the WAL grew to 795 segments while every other range had its snapshots. The WAL
+/// writes such a group's small tail again in its active segment, and the old segments go.
+#[test]
+fn a_quiet_group_with_entries_past_its_snapshot_does_not_hold_the_wal() {
+    // 1 MiB WAL segments, filled by the bytes written in clear.
+    let cfg = StorageConfig { compress_wal: false, ..small_cfg() };
+    let mut disk = MemDisk::new();
+    let mut s = recover(&cfg, &mut disk);
+    let mut now = Nanos::ZERO;
+    let (busy, quiet, stale) = (GroupId(1), GroupId(2), GroupId(3));
+    for g in [busy, quiet, stale] {
+        s.create_group(g, Bytes::new(), Durability::Strict).expect("create_group succeeds");
+    }
+    // The quiet group: three entries, a snapshot of the first, and nothing more.
+    let entries: Vec<LogEntry> = (1..=3).map(|i| e(i, 100)).collect();
+    s.append_raft(quiet, &entries, None, Durability::Strict).expect("append_raft succeeds");
+    s.save_snapshot(quiet, snap(1), Bytes::new()).expect("save_snapshot succeeds");
+    // The stale group: five entries of term 1 whose last three a later leader replaced by one of
+    // term 2; the segment still says it holds index 5 of the group.
+    let old: Vec<LogEntry> = (1..=5).map(|i| e(i, 100)).collect();
+    s.append_raft(stale, &old, None, Durability::Strict).expect("append_raft succeeds");
+    let new = LogEntry { term: 2, ..e(3, 50) };
+    s.append_raft(stale, &[new], None, Durability::Strict).expect("append_raft succeeds");
+    settle(&mut s, &mut disk, &mut now);
+    let mut most = 0;
+    // 7 MiB of entries of the busy group, with a snapshot every 120 KiB.
+    for round in 1..=600u64 {
+        s.append_raft(busy, &[e(round, 12_000)], None, Durability::Strict)
+            .expect("append_raft succeeds");
+        if round % 10 == 0 {
+            s.save_snapshot(busy, snap(round), Bytes::from("x")).expect("save_snapshot succeeds");
+        }
+        settle(&mut s, &mut disk, &mut now);
+        most = most.max(wal_segments(&mut disk));
+    }
+    let held = wal_segments(&mut disk);
+    assert!(most <= 4, "the WAL reached {most} segments (now {held}, {:?})", s.wal_disk_bytes());
+    // Each time the WAL filled a few segments the two tails went again: a few hundred bytes.
+    let carried = s.metrics().carried_tails;
+    assert!((2..=2 * 8).contains(&carried), "{carried} tails written again");
+    // After a restart each group has what it had.
+    let s = recover(&cfg, &mut disk);
+    let q = s.group(quiet).expect("the quiet group");
+    assert_eq!((q.snapshot_index, q.last_index(), q.last_truncate), (1, 3, 0));
+    let got = s.entries(quiet, 2, 4, u64::MAX).expect("entries succeeds");
+    assert_eq!(
+        got.iter().map(|x| x.data.clone()).collect::<Vec<_>>(),
+        [e(2, 100).data, e(3, 100).data]
+    );
+    let st = s.group(stale).expect("the stale group");
+    assert_eq!((st.last_index(), st.term(3), st.last_truncate), (3, Some(2), 3));
+    assert_eq!(s.group(busy).expect("the busy group").last_index(), 600);
+}
+
 #[test]
 fn release_floor_holds_back_the_wal() {
     // The segments fill by the bytes written in clear.

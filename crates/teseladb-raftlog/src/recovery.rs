@@ -13,7 +13,7 @@ use crate::core_store::CoreStore;
 use crate::disk::{Disk, FileId, IoDone, IoErrno, IoOp};
 use crate::error::StorageError;
 use crate::format::meta::NodeMeta;
-use crate::format::wal::{BATCH_RESUMED, WalPayload, WalRecord};
+use crate::format::wal::{BATCH_RESUMED, FLAG_CARRY, WalPayload, WalRecord};
 use crate::format::{BLOCK, FileHeader, FileKind, FormatError};
 use crate::group_log::{GroupLog, HardState, LogEntry, SnapshotMeta};
 use crate::paths;
@@ -662,6 +662,16 @@ impl<'a> Replay<'a> {
                 self.orphans.remove(&g);
                 self.groups.insert(g, GroupLog::new(g, conf.clone()));
             }
+            // A carried tail: the checkpoint and the entries after it are the whole group. What
+            // came before says nothing more, and may miss entries of segments released once the
+            // carry was durable, so the group starts again from it.
+            WalPayload::Checkpoint { conf, .. } if r.flags & FLAG_CARRY != 0 => {
+                self.early.remove(&g);
+                self.orphans.remove(&g);
+                self.broken.remove(&g);
+                self.groups.insert(g, GroupLog::new(g, conf.clone()));
+                self.apply(&r);
+            }
             WalPayload::Checkpoint { .. } if !self.groups.contains_key(&g) => {
                 self.orphans.remove(&g);
                 self.apply(&r);
@@ -896,6 +906,27 @@ mod tests {
         // Its base released: the old entries wait for the checkpoint and the carry follows them.
         let groups = replay_all(&records[1..], &BTreeMap::new()).expect("a valid WAL");
         assert_eq!(groups[&GroupId(4)].last_index(), 3);
+    }
+
+    /// Crash simulation, seed 37: a plain checkpoint, then entries of segments whose earlier
+    /// entries went because a later carry was durable, then the carry. The group starts again
+    /// from the carry instead of failing on the gap.
+    #[test]
+    fn a_carried_tail_is_the_whole_group_whatever_came_before() {
+        let carry = WalRecord { flags: FLAG_CARRY, ..rec(3, checkpoint(55)) };
+        let records = vec![
+            rec(3, checkpoint(55)),
+            rec(3, entries(79)),
+            carry.clone(),
+            rec(3, WalPayload::Entries { first_index: 56, entries: vec![one(); 30] }),
+        ];
+        let groups = replay_all(&records, &BTreeMap::new()).expect("a valid WAL");
+        assert_eq!((groups[&GroupId(3)].first_index(), groups[&GroupId(3)].last_index()), (56, 85));
+        // Without the carry the gap is corruption.
+        assert!(replay_all(&records[..2], &BTreeMap::new()).is_err());
+        // An empty tail: the checkpoint alone.
+        let groups = replay_all(&[rec(3, entries(2)), carry], &BTreeMap::new()).expect("valid");
+        assert_eq!(groups[&GroupId(3)].last_index(), 55);
     }
 
     #[test]
