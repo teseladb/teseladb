@@ -405,15 +405,14 @@ fn array_concat_with_return_type(args: &[ArrayRef], return_type: &DataType) -> R
         return exec_err!("array_concat expects at least one argument");
     }
 
-    let mut all_null = true;
-    for arg in args {
-        if arg.data_type() == &DataType::Null {
-            continue;
-        }
-        if arg.null_count() < arg.len() {
-            all_null = false;
-        }
-    }
+    // The batch answers NULL rows only when every row would be NULL on its own. A list of fewer
+    // dimensions than the result is wrapped row by row (align_array_dimensions), and a wrapped
+    // NULL is a list holding a null element, so such an argument makes every row a list.
+    let result_ndims = list_ndims(return_type);
+    let all_null = args
+        .iter()
+        .filter(|arg| arg.data_type() != &DataType::Null)
+        .all(|arg| arg.null_count() == arg.len() && list_ndims(arg.data_type()) == result_ndims);
 
     if all_null {
         Ok(teseladb_columns::array::make_array(ArrayData::new_null(return_type, args[0].len())))
@@ -648,6 +647,39 @@ mod tests {
         crate::scalar::nested::utils::tests::check_sliced_list_behavior(|input| {
             array_concat_inner(&[Rc::clone(input), Rc::clone(input)])
         })
+    }
+
+    /// A null list of fewer dimensions than the result is wrapped as a list holding one null
+    /// element, so `array_concat(<2-D NULL>, <1-D NULL>)` is `[NULL]` whatever the other rows of
+    /// the batch are: a batch made only of such rows must not answer NULL (025 FR-007, the rows
+    /// of a statement do not depend on how the scan cuts them into batches).
+    #[test]
+    fn test_concat_all_null_batch_with_lower_dimension_is_wrapped() -> Result<()> {
+        let one_d = DataType::new_list(DataType::Int64, true);
+        let two_d = DataType::new_list(one_d.clone(), true);
+        let result = array_concat_inner(&[
+            teseladb_columns::array::new_null_array(&two_d, 1),
+            teseladb_columns::array::new_null_array(&one_d, 1),
+        ])?;
+        assert_eq!(result.data_type(), &two_d);
+        assert!(!result.is_null(0), "the wrapped 1-D NULL makes the row a list");
+        let list = as_generic_list_array::<i32>(&result)?;
+        let row = list.value(0);
+        assert_eq!(row.len(), 1);
+        assert!(row.is_null(0));
+        Ok(())
+    }
+
+    /// Lists of the same dimensions, all null in the batch, still give NULL.
+    #[test]
+    fn test_concat_all_null_batch_same_dimension_is_null() -> Result<()> {
+        let one_d = DataType::new_list(DataType::Int64, true);
+        let result = array_concat_inner(&[
+            teseladb_columns::array::new_null_array(&one_d, 2),
+            teseladb_columns::array::new_null_array(&one_d, 2),
+        ])?;
+        assert_eq!(result.null_count(), 2);
+        Ok(())
     }
 
     #[test]
