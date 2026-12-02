@@ -305,52 +305,11 @@ fn value_of_key(key: u64) -> f64 {
     f64::from_bits(if key & SIGN == 0 { !key } else { key & !SIGN })
 }
 
-/// Below this many keys a comparison sort is quicker than the radix sort's eight counts per key.
-const RADIX_SORT_FROM: usize = 512;
-
-/// Sorts `keys` ascending: a least-significant-digit radix sort by bytes, which skips a byte every key shares (the
-/// high bytes of values of one magnitude), so that a run costs a few linear passes where a comparison sort of 8,192
-/// values takes about 13 comparisons each.
-fn sort_keys(keys: &mut [u64]) {
-    if keys.len() < RADIX_SORT_FROM {
-        keys.sort_unstable();
-        return;
-    }
-    let mut counts = [[0_usize; 256]; 8];
-    for &key in keys.iter() {
-        for (byte, count) in counts.iter_mut().enumerate() {
-            count[(key >> (8 * byte)) as usize & 0xFF] += 1;
-        }
-    }
-    let mut other = vec![0_u64; keys.len()];
-    let mut sorted_in_keys = true;
-    for (byte, count) in counts.iter().enumerate() {
-        if count.contains(&keys.len()) {
-            continue;
-        }
-        let mut next = [0_usize; 256];
-        let mut start = 0;
-        for (slot, &many) in next.iter_mut().zip(count) {
-            *slot = start;
-            start += many;
-        }
-        let (from, to): (&[u64], &mut [u64]) =
-            if sorted_in_keys { (&*keys, &mut other[..]) } else { (&other[..], &mut *keys) };
-        for &key in from {
-            let digit = (key >> (8 * byte)) as usize & 0xFF;
-            to[next[digit]] = key;
-            next[digit] += 1;
-        }
-        sorted_in_keys = !sorted_in_keys;
-    }
-    if !sorted_in_keys {
-        keys.copy_from_slice(&other);
-    }
-}
-
-/// The values of `keys` in ascending order (`f64::total_cmp`), sorting `keys`.
+/// The values of `keys` in ascending order (`f64::total_cmp`), sorting `keys`. Integers sort quicker than doubles
+/// compared with `total_cmp`, which turns both operands of every comparison into such a key: a run of 8,192 keys
+/// sorts in less time than eight batches of 1,024 doubles.
 fn sorted_values(keys: &mut [u64]) -> Vec<f64> {
-    sort_keys(keys);
+    keys.sort_unstable();
     keys.iter().map(|&key| value_of_key(key)).collect()
 }
 
@@ -618,8 +577,8 @@ mod tests {
             state ^= state << 17;
             state
         };
-        // Below and above the size where the radix sort starts; one magnitude (shared high bytes) and any bits.
-        for len in [3, super::RADIX_SORT_FROM - 1, super::RADIX_SORT_FROM, 9_000] {
+        // Short and long runs; values of one magnitude and values of any bits.
+        for len in [3, 1_000, 9_000] {
             for narrow in [false, true] {
                 let values: Vec<f64> = (0..len)
                     .map(|i| match i % 7 {
