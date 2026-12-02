@@ -9,6 +9,7 @@ use teseladb_columns::record_batch::RecordBatch;
 use teseladb_columns::row::{RowConverter, SortField};
 use teseladb_hash::Keyed;
 use teseladb_sqlplan::common::Result;
+use teseladb_sqlplan::common::float_semantics::normalize_floats;
 
 use super::{BatchFrame, END_OF_SENDER, Partitioning};
 use crate::spill::SpillCodec;
@@ -172,8 +173,9 @@ impl ExchangeSender {
         else {
             return Ok(vec![0; batch.num_rows()]);
         };
+        // A float key is normalized (`-0.0` is `0.0`): the two zeros SQL holds equal go to one partition.
         let columns: Vec<ArrayRef> =
-            keys.iter().map(|&column| batch.column(column).clone()).collect();
+            keys.iter().map(|&column| normalize_floats(batch.column(column))).collect();
         let rows = converter.convert_columns(&columns)?;
         let count = self.outlets.len() as u64;
         Ok(rows.iter().map(|row| (self.keyed.bytes(row.data()) % count) as usize).collect())

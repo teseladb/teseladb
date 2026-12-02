@@ -346,14 +346,27 @@ impl HashAggregate {
                 .sum::<usize>()
     }
 
-    /// The arguments of aggregate `index` over `batch`: its expressions, or its state columns in the final half.
-    fn arguments(&self, index: usize, batch: &RecordBatch) -> Result<Vec<ArrayRef>> {
+    /// The arguments of aggregate `index` over `batch`: its expressions, or its state columns in the final half. With
+    /// a `FILTER` (`mask`), the expressions are evaluated only on the rows it admits, as the original evaluates them,
+    /// so a row the filter rejects cannot fail them (`SUM(10 / v) FILTER (WHERE v <> 0)`); the other rows are NULL,
+    /// which the accumulator does not read since it takes the same mask.
+    fn arguments(
+        &self,
+        index: usize,
+        batch: &RecordBatch,
+        mask: Option<&ArrayRef>,
+    ) -> Result<Vec<ArrayRef>> {
         match self.mode {
             // The input of the final half is the output of the partial half: the keys, then the states.
             AggregateMode::Final => self.state_arguments(index, batch),
             _ => inputs_of(&self.aggregates[index])
                 .iter()
-                .map(|expr| expr.evaluate(batch)?.into_array(batch.num_rows()))
+                .map(|expr| match mask {
+                    Some(mask) => expr
+                        .evaluate_selection(batch, mask.as_boolean())?
+                        .into_array(batch.num_rows()),
+                    None => expr.evaluate(batch)?.into_array(batch.num_rows()),
+                })
                 .collect(),
         }
     }
@@ -375,17 +388,17 @@ impl HashAggregate {
         let mut hashes = std::mem::take(&mut self.hashes);
         let keys = self.keys.as_ref().invariant("aggregation not started")?;
         let key_rows = keys.rows(&key_columns, &mut hashes)?;
+        let masks =
+            if merge { vec![None; self.aggregates.len()] } else { self.filter_masks(batch)? };
         let arguments = (0..self.aggregates.len())
             .map(|index| {
                 if merge {
                     self.state_arguments(index, batch)
                 } else {
-                    self.arguments(index, batch)
+                    self.arguments(index, batch, masks[index].as_ref())
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        let masks =
-            if merge { vec![None; self.aggregates.len()] } else { self.filter_masks(batch)? };
         let mut which: Vec<Vec<usize>> = vec![Vec::new(); self.fanout];
         for (row, hash) in hashes.iter().enumerate() {
             which[partition_of(*hash, self.fanout)].push(row);

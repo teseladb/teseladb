@@ -24,6 +24,7 @@ use teseladb_columns::datatypes::{Schema, SchemaRef};
 use teseladb_columns::hash_table::{HashMap, HashSet};
 use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
 use teseladb_columns::row::{RowConverter, SortField};
+use teseladb_sqlplan::common::float_semantics::normalize_floats;
 use teseladb_sqlplan::common::{Result, SqlError};
 
 use crate::budget::Budget;
@@ -102,7 +103,9 @@ impl DistinctLimit {
         if from + rows < batch.num_rows() {
             self.pending = Some((batch, from + rows));
         }
-        let keys = evaluate(&self.group_by, &slice)?;
+        // A float key is normalized (`-0.0` is `0.0`), as the groups of the unlimited aggregation are.
+        let keys: Vec<ArrayRef> =
+            evaluate(&self.group_by, &slice)?.iter().map(normalize_floats).collect();
         let converted = self.converter.convert_columns(&keys)?;
         let mut new_rows: Vec<u32> = Vec::new();
         for row in 0..rows {

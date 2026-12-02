@@ -21,6 +21,7 @@ use teseladb_columns::hash_table::HashTable;
 use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
 use teseladb_columns::row::{RowConverter, Rows, SortField};
 use teseladb_hash::Keyed;
+use teseladb_sqlplan::common::float_semantics::normalize_floats;
 use teseladb_sqlplan::common::utils::memory::RecordBatchMemoryTracker;
 use teseladb_sqlplan::common::{Result, SqlError};
 
@@ -349,8 +350,10 @@ impl HashJoin {
             let hashes = rows.iter().map(|row| keyed.bytes(row.data())).collect();
             return Ok((rows, hashes, vec![true; batch.num_rows()]));
         }
+        // A float key is normalized (`-0.0` is `0.0`) so that the two zeros SQL holds equal match, as the original's
+        // hash join normalizes its keys; the rows it gives keep their own values.
         let arrays: Vec<ArrayRef> =
-            columns.iter().map(|&column| batch.column(column).clone()).collect();
+            columns.iter().map(|&column| normalize_floats(batch.column(column))).collect();
         let rows = self.converter.convert_columns(&arrays)?;
         let hashes = rows.iter().map(|row| keyed.bytes(row.data())).collect();
         // A null key matches nothing, unless nulls are equal: the row format then compares them as equal bytes. The

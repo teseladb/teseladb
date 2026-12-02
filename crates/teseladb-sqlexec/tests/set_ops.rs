@@ -22,6 +22,49 @@ fn union_intersect_and_except_compare_nulls_as_equal() {
 }
 
 #[test]
+fn positive_and_negative_zero_are_one_value_for_distinct_grouping_set_operations_and_joins() {
+    let catalogue = Catalogue::operators();
+    let zeros = "SELECT 0.0 AS a UNION ALL SELECT -0.0 UNION ALL SELECT 0.0";
+    assert_eq!(
+        catalogue.rows(&format!("SELECT count(*) FROM (SELECT DISTINCT a FROM ({zeros})) AS d")),
+        vec!["1"]
+    );
+    assert_eq!(catalogue.rows(&format!("SELECT COUNT(DISTINCT a) FROM ({zeros}) AS z")), vec!["1"]);
+    assert_eq!(
+        catalogue.rows(&format!("SELECT 1.0 / a > 0, count(*) FROM ({zeros}) AS z GROUP BY a")),
+        vec!["true|3"]
+    );
+    assert_eq!(
+        catalogue.rows("SELECT count(*) FROM (SELECT 0.0 AS a UNION SELECT -0.0) AS u"),
+        vec!["1"]
+    );
+    assert_eq!(
+        catalogue.rows("SELECT count(*) FROM (SELECT 0.0 AS a INTERSECT SELECT -0.0) AS i"),
+        vec!["1"]
+    );
+    assert_eq!(
+        catalogue.rows("SELECT count(*) FROM (SELECT 0.0 AS a EXCEPT SELECT -0.0) AS e"),
+        vec!["0"]
+    );
+    let join =
+        "SELECT count(*) FROM (SELECT 0.0 AS a) t1 JOIN (SELECT -0.0 AS b) t2 ON t1.a = t2.b";
+    assert_eq!(catalogue.rows(join), vec!["1"]);
+}
+
+#[test]
+fn an_aggregate_filter_selects_its_rows_before_its_arguments_are_evaluated() {
+    let catalogue = Catalogue::operators();
+    let rows = "SELECT * FROM (VALUES (1, 0), (2, 2), (3, 0), (4, 5)) AS t(g, v)";
+    let grouped = format!(
+        "SELECT g, SUM(10 / v) FILTER (WHERE v <> 0), COUNT(*) FILTER (WHERE v <> 0) FROM ({rows}) AS r \
+         GROUP BY g ORDER BY g"
+    );
+    assert_eq!(catalogue.rows(&grouped), vec!["1|NULL|0", "2|5|1", "3|NULL|0", "4|2|1"]);
+    let single = format!("SELECT SUM(10 / v) FILTER (WHERE v <> 0) FROM ({rows}) AS r");
+    assert_eq!(catalogue.rows(&single), vec!["7"]);
+}
+
+#[test]
 fn distinct_ctes_and_subqueries_in_from_give_the_rows_of_the_oracle() {
     let catalogue = Catalogue::operators();
     let countries: BTreeSet<&str> = tables::users().iter().map(|u| u.country).collect();
