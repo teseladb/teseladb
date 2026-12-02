@@ -245,10 +245,8 @@ fn extract_from_plan(
         return Ok(Transformed::no(plan));
     }
 
+    // Each of those nodes has one input or two.
     let inputs = plan.inputs();
-    if inputs.is_empty() {
-        return Ok(Transformed::no(plan));
-    }
 
     // Fast pre-check: skip all allocations if no extractable expressions exist
     let node_exprs = plan.expressions();
@@ -414,11 +412,12 @@ fn remap_pairs_and_columns(
         .iter()
         .map(|(expr, alias)| Ok((replace_cols_by_name(expr.clone(), &replace_map)?, alias.clone())))
         .collect::<Result<_>>()?;
+    // Every value of the map is a column, so a column is remapped to a column, or kept.
     let remapped_columns: IndexSet<Column> = columns
         .iter()
-        .filter_map(|col| {
-            let rewritten = replace_cols_by_name(Expr::Column(col.clone()), &replace_map).ok()?;
-            if let Expr::Column(c) = rewritten { Some(c) } else { Some(col.clone()) }
+        .map(|col| match replace_map.get(&col.flat_name()) {
+            Some(Expr::Column(to)) => to.clone(),
+            _ => col.clone(),
         })
         .collect();
     Ok(ExtractionTarget { pairs: remapped_pairs, columns: remapped_columns })
@@ -630,10 +629,10 @@ fn build_extraction_projection_impl(
 
         // Add new extracted expressions, resolving column refs through the projection
         for (expr, alias) in extracted_exprs {
-            let resolved = replace_cols_by_name(expr.clone().alias(alias), &replace_map)?;
-            let resolved_inner =
-                if let Expr::Alias(a) = &resolved { a.expr.as_ref() } else { &resolved };
-            if let Some(existing_alias) = existing_extractions.get(resolved_inner) {
+            let resolved_inner = replace_cols_by_name(expr.clone(), &replace_map)?;
+            let existing_alias = existing_extractions.get(&resolved_inner);
+            let resolved = resolved_inner.alias(alias);
+            if let Some(existing_alias) = existing_alias {
                 // Same expression already extracted under a different alias —
                 // add the expression with the new alias so both names are
                 // available in the output. We can't reference the existing alias

@@ -282,6 +282,17 @@ mod tests {
     }
 
     #[test]
+    fn scans_of_one_cte_with_other_schemas_are_not_comparable() {
+        let id = MaterializedCteId::next();
+        let a = MaterializedCteScan::new(id, "c", schema(DataType::Int32));
+        assert_eq!(a.partial_cmp(&a.clone()), Some(Ordering::Equal));
+        let b = MaterializedCteScan::new(id, "c", schema(DataType::Utf8));
+        assert_eq!(a.partial_cmp(&b), None);
+        let c = MaterializedCteScan::new(id, "d", schema(DataType::Utf8));
+        assert_eq!(a.partial_cmp(&c), Some(Ordering::Less));
+    }
+
+    #[test]
     fn try_new_checks_the_schema_of_the_scans() -> Result<()> {
         let id = MaterializedCteId::next();
         let cte = MaterializedCte::try_new(

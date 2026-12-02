@@ -3684,6 +3684,8 @@ impl ScalarValue {
         })
     }
 
+    /// The decimal at `index`, which is not null: [`ScalarValue::try_from_array`], the only caller, answers a
+    /// null before it asks for the value.
     fn get_decimal_value_from_array(
         array: &dyn Array,
         index: usize,
@@ -3692,40 +3694,20 @@ impl ScalarValue {
     ) -> Result<ScalarValue> {
         match array.data_type() {
             DataType::Decimal32(_, _) => {
-                let array = as_decimal32_array(array)?;
-                if array.is_null(index) {
-                    Ok(ScalarValue::Decimal32(None, precision, scale))
-                } else {
-                    let value = array.value(index);
-                    Ok(ScalarValue::Decimal32(Some(value), precision, scale))
-                }
+                let value = as_decimal32_array(array)?.value(index);
+                Ok(ScalarValue::Decimal32(Some(value), precision, scale))
             }
             DataType::Decimal64(_, _) => {
-                let array = as_decimal64_array(array)?;
-                if array.is_null(index) {
-                    Ok(ScalarValue::Decimal64(None, precision, scale))
-                } else {
-                    let value = array.value(index);
-                    Ok(ScalarValue::Decimal64(Some(value), precision, scale))
-                }
+                let value = as_decimal64_array(array)?.value(index);
+                Ok(ScalarValue::Decimal64(Some(value), precision, scale))
             }
             DataType::Decimal128(_, _) => {
-                let array = as_decimal128_array(array)?;
-                if array.is_null(index) {
-                    Ok(ScalarValue::Decimal128(None, precision, scale))
-                } else {
-                    let value = array.value(index);
-                    Ok(ScalarValue::Decimal128(Some(value), precision, scale))
-                }
+                let value = as_decimal128_array(array)?.value(index);
+                Ok(ScalarValue::Decimal128(Some(value), precision, scale))
             }
             DataType::Decimal256(_, _) => {
-                let array = as_decimal256_array(array)?;
-                if array.is_null(index) {
-                    Ok(ScalarValue::Decimal256(None, precision, scale))
-                } else {
-                    let value = array.value(index);
-                    Ok(ScalarValue::Decimal256(Some(value), precision, scale))
-                }
+                let value = as_decimal256_array(array)?.value(index);
+                Ok(ScalarValue::Decimal256(Some(value), precision, scale))
             }
             other => {
                 unreachable!("Invalid type isn't decimal: {other:?}")

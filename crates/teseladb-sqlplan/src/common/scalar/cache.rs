@@ -62,10 +62,13 @@ impl<K: ArrowDictionaryKeyType> KeyArrayCache<K> {
 
     /// Create a new key array with the specified number of rows and null status
     fn create_key_array(&self, num_rows: usize, is_null: bool) -> PrimitiveArray<K> {
-        let key_array: PrimitiveArray<K> =
-            repeat_n(if is_null { None } else { Some(K::default_value()) }, num_rows).collect();
-        key_array
+        key_array(num_rows, is_null)
     }
+}
+
+/// A key array of `num_rows` keys, all null or all the first key.
+fn key_array<K: ArrowDictionaryKeyType>(num_rows: usize, is_null: bool) -> PrimitiveArray<K> {
+    repeat_n(if is_null { None } else { Some(K::default_value()) }, num_rows).collect()
 }
 
 /// Cache for null arrays to avoid repeated allocations
@@ -177,13 +180,8 @@ pub(crate) fn get_or_create_cached_key_array<K: ArrowDictionaryKeyType>(
                 let array_data = array.to_data();
                 PrimitiveArray::<K>::from(array_data)
             }
-            _ => {
-                // Fallback for unsupported types - create array directly without caching
-                let key_array: PrimitiveArray<K> =
-                    repeat_n(if is_null { None } else { Some(K::default_value()) }, num_rows)
-                        .collect();
-                key_array
-            }
+            // Fallback for unsupported types - create array directly without caching
+            _ => key_array(num_rows, is_null),
         }
     })
 }

@@ -499,4 +499,25 @@ mod tests {
         // "b"'s parameters are not grafted onto it.
         assert_eq!(result.inner().get(EXTENSION_TYPE_METADATA_KEY), None);
     }
+
+    #[test]
+    fn the_extension_parameters_of_the_first_field_travel_with_its_name() {
+        let a = Field::new("a", DataType::Binary, true).with_metadata([
+            (EXTENSION_TYPE_NAME_KEY.to_string(), "ext.type".to_string()),
+            (EXTENSION_TYPE_METADATA_KEY.to_string(), "{\"param\": 1}".to_string()),
+        ]);
+        let result = coerced_fields_metadata([&a]).unwrap();
+        assert_eq!(
+            result.inner().get(EXTENSION_TYPE_METADATA_KEY).map(String::as_str),
+            Some("{\"param\": 1}")
+        );
+    }
+
+    #[test]
+    fn extending_with_empty_metadata_keeps_what_there_was() {
+        let mut metadata = FieldMetadata::new(BTreeMap::from([("k".to_string(), "v".to_string())]));
+        metadata.extend(FieldMetadata::new_empty());
+        assert_eq!(metadata.len(), 1);
+        assert_eq!(metadata.inner().get("k").map(String::as_str), Some("v"));
+    }
 }

@@ -513,6 +513,26 @@ mod tests {
         assert!(IndexMap::<u8, u8>::with_capacity(8).is_empty());
     }
 
+    /// A key whose every value has the same hash, so that all of them share one place in the table.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Colliding(u8);
+
+    impl Hash for Colliding {
+        fn hash<H: Hasher>(&self, _state: &mut H) {}
+    }
+
+    #[test]
+    fn keys_of_one_hash_are_found_and_taken_out_one_by_one() {
+        let mut map: IndexMap<Colliding, u8> = (0..3).map(|key| (Colliding(key), key)).collect();
+        assert!((0..3).all(|key| map.get(&Colliding(key)) == Some(&key)));
+        assert_eq!(map.swap_remove(&Colliding(0)), Some(0), "two keys keep the hash");
+        assert_eq!((map.get(&Colliding(1)), map.get(&Colliding(2))), (Some(&1), Some(&2)));
+        assert_eq!(map.swap_remove(&Colliding(1)), Some(1), "one key keeps the hash");
+        assert_eq!(map.get(&Colliding(2)), Some(&2));
+        assert_eq!(map.swap_remove(&Colliding(2)), Some(2));
+        assert!(map.is_empty() && map.get(&Colliding(2)).is_none());
+    }
+
     #[test]
     fn a_set_keeps_each_value_once_and_in_its_order() {
         let mut set = IndexSet::new();

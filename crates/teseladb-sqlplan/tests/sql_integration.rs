@@ -5026,6 +5026,52 @@ fn test_reserved_column_name() {
     );
 }
 
+/// Rarer forms the grammar reads and the planner refuses by their name, or plans (025 T043). A form the grammar does
+/// not read is a failure here too, so that each case reaches the planner.
+#[test]
+fn rarer_forms_are_planned_or_refused_by_their_name() {
+    let cases = [
+        (
+            "SELECT age FROM person GROUP BY ROLLUP ((age, id))",
+            "Tuple expressions are not supported for Rollup",
+        ),
+        (
+            "SELECT age FROM person GROUP BY CUBE ((age, id))",
+            "Tuple expressions not are supported for Cube",
+        ),
+        ("SELECT * FROM person JOIN orders USING (person.id)", "Expected single identifier"),
+        ("SELECT CAST(age AS INTERVAL DAY) FROM person", "Unsupported SQL type"),
+        ("SHOW COLUMNS IN TABLE person FROM 'x'", "SHOW COLUMNS LIMIT FROM not supported"),
+        ("SELECT age FROM person LIMIT ALL", ""),
+        ("SELECT +INTERVAL '1' DAY", ""),
+        ("SELECT +birth_date FROM person", ""),
+    ];
+    let mut wrong = Vec::new();
+    for (sql, wanted) in cases {
+        if let Err(error) = parse(sql) {
+            wrong.push(format!("{sql} => not read: {error}"));
+            continue;
+        }
+        match logical_plan(sql) {
+            Err(error) if !wanted.is_empty() && error.to_string().contains(wanted) => {}
+            Ok(_) if wanted.is_empty() => {}
+            other => wrong.push(format!("{sql} => {other:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// EXPLAIN ANALYZE in the nested JSON form takes no statistics, and plans without them.
+#[test]
+fn explain_analyze_as_nested_json_refuses_statistics() {
+    let sql = "EXPLAIN (ANALYZE, FORMAT pgjson) SELECT id FROM person";
+    assert!(logical_plan(sql).is_ok(), "{:?}", logical_plan(sql));
+    let mut options = teseladb_sqlplan::common::config::ConfigOptions::new();
+    options.explain.show_statistics = true;
+    let refused = logical_plan_with_config(sql, options).expect_err("statistics are not shown");
+    assert_contains!(refused.to_string(), "does not support show_statistics");
+}
+
 #[test]
 fn test_reserved_column_name_boundary() {
     let sql = "SELECT 1 AS user__common_expr_1";

@@ -468,28 +468,26 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
                     }
                 }
             }
-            .map_err(|err: SqlError| match &err {
-                SqlError::SchemaError(inner, _)
-                    if matches!(inner.as_ref(), SchemaError::FieldNotFound { .. }) =>
-                {
-                    let SchemaError::FieldNotFound { field, valid_fields } = inner.as_ref() else {
-                        unreachable!()
-                    };
-                    let mut diagnostic = if let Some(relation) = &col.relation {
-                        Diagnostic::new_error(
-                            format!("column '{}' not found in '{}'", col.name, relation),
-                            col.spans().first(),
-                        )
-                    } else {
-                        Diagnostic::new_error(
-                            format!("column '{}' not found", col.name),
-                            col.spans().first(),
-                        )
-                    };
-                    add_possible_columns_to_diag(&mut diagnostic, field, valid_fields);
-                    err.with_diagnostic(diagnostic)
-                }
-                _ => err,
+            .map_err(|err: SqlError| {
+                let SqlError::SchemaError(inner, _) = &err else {
+                    return err;
+                };
+                let SchemaError::FieldNotFound { field, valid_fields } = inner.as_ref() else {
+                    return err;
+                };
+                let mut diagnostic = if let Some(relation) = &col.relation {
+                    Diagnostic::new_error(
+                        format!("column '{}' not found in '{}'", col.name, relation),
+                        col.spans().first(),
+                    )
+                } else {
+                    Diagnostic::new_error(
+                        format!("column '{}' not found", col.name),
+                        col.spans().first(),
+                    )
+                };
+                add_possible_columns_to_diag(&mut diagnostic, field, valid_fields);
+                err.with_diagnostic(diagnostic)
             }),
             _ => internal_err!("Not a column"),
         })

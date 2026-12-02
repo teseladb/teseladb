@@ -215,8 +215,7 @@ pub(super) fn push_topk_through_join(
         LogicalPlan::Sort(s) if !deep_exprs_volatile => Some(s),
         _ => None,
     };
-    let same_exprs_sort =
-        inner_sort.filter(|child_sort| sort_exprs_equal(&child_sort.expr, &deep_resolved_exprs));
+    let same_exprs_sort = inner_sort.filter(|child_sort| child_sort.expr == deep_resolved_exprs);
 
     let new_preserved_child = if let Some(child_sort) = same_exprs_sort {
         let child_fetch_tighter = match child_sort.fetch {
@@ -318,16 +317,6 @@ fn resolve_sort_exprs_through_projection(
     replace_columns_in_sort_exprs(sort_exprs, &replace_map)
 }
 
-/// Compare two slices of `SortExpr` for structural equality.
-fn sort_exprs_equal(a: &[SortExpr], b: &[SortExpr]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b.iter()).all(|(left, right)| {
-            left.asc == right.asc
-                && left.nulls_first == right.nulls_first
-                && left.expr == right.expr
-        })
-}
-
 /// Resolve sort expressions through a `SubqueryAlias` by replacing the
 /// alias qualifier with the input schema's qualifier.
 fn resolve_sort_exprs_through_subquery_alias(
@@ -356,7 +345,8 @@ fn rebuild_with_tightened_sort(
     new_fetch: usize,
 ) -> Result<Rc<LogicalPlan>> {
     match root {
-        LogicalPlan::Sort(s) if sort_exprs_equal(&s.expr, target_exprs) => {
+        // Two sorts are the same when their expressions, directions and null orders are.
+        LogicalPlan::Sort(s) if s.expr == target_exprs => {
             Ok(Rc::new(LogicalPlan::Sort(SortPlan {
                 expr: s.expr.clone(),
                 input: Rc::clone(&s.input),

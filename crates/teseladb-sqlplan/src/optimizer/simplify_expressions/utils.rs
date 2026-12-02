@@ -338,4 +338,35 @@ mod tests {
         assert!(is_one(&lit(ScalarValue::Decimal256(Some(i256::from(100)), 9, 2))));
         assert!(!is_one(&lit(ScalarValue::Decimal256(Some(i256::from(100)), 9, -1))));
     }
+
+    #[test]
+    fn a_text_literal_is_not_zero() {
+        assert!(!is_zero(&lit("0")));
+        assert!(!is_zero(&crate::expr::col("a")));
+    }
+
+    #[test]
+    fn bounds_reduce_to_an_equality_only_over_the_same_sides() {
+        use super::can_reduce_to_equal_statement;
+        use crate::expr::col;
+        let a_ge_1 = col("a").gt_eq(lit(1));
+        assert!(can_reduce_to_equal_statement(&a_ge_1, &col("a").lt_eq(lit(1))));
+        assert!(!can_reduce_to_equal_statement(&a_ge_1, &col("b").lt_eq(lit(1))));
+        assert!(!can_reduce_to_equal_statement(&a_ge_1, &col("a").lt_eq(lit(2))));
+    }
+
+    #[test]
+    fn literals_with_other_metadata_differ() {
+        use super::is_eq_and_ne_with_different_literal;
+        use crate::common::metadata::FieldMetadata;
+        use crate::expr::{Expr, col};
+        let tagged = FieldMetadata::new(std::collections::BTreeMap::from([(
+            "k".to_string(),
+            "v".to_string(),
+        )]));
+        let one = col("a").eq(lit(1));
+        let tagged_one = col("a").not_eq(Expr::Literal(ScalarValue::Int32(Some(1)), Some(tagged)));
+        assert!(is_eq_and_ne_with_different_literal(&one, &tagged_one));
+        assert!(!is_eq_and_ne_with_different_literal(&one, &col("a").not_eq(lit(1))));
+    }
 }

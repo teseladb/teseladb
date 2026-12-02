@@ -365,10 +365,9 @@ impl From<ParserError> for SqlError {
 impl From<GenericError> for SqlError {
     fn from(err: GenericError) -> Self {
         // If the error is already a SqlError, not wrapping it.
-        if err.is::<SqlError>() {
-            if let Ok(e) = err.downcast::<SqlError>() { *e } else { unreachable!() }
-        } else {
-            SqlError::External(err)
+        match err.downcast::<SqlError>() {
+            Ok(e) => *e,
+            Err(err) => SqlError::External(err),
         }
     }
 }
@@ -1461,5 +1460,36 @@ mod test {
         assert_eq!(errs[0].strip_backtrace(), "Error during planning: a");
         assert_eq!(errs[1].strip_backtrace(), "Error during planning: b");
         assert_eq!(errs[2].strip_backtrace(), "Error during planning: c");
+    }
+
+    #[test]
+    fn a_shared_error_is_shared_once_however_often_it_is_shared() {
+        let inner = Rc::new(SqlError::Plan("p".to_string()));
+        let once = SqlError::from(&inner);
+        let SqlError::Shared(ref first) = once else { panic!("shared: {once:?}") };
+        assert!(Rc::ptr_eq(first, &inner));
+        let twice = SqlError::from(&Rc::new(once));
+        let SqlError::Shared(ref second) = twice else { panic!("shared: {twice:?}") };
+        assert!(Rc::ptr_eq(second, &inner), "the shared error is not wrapped again");
+    }
+
+    #[test]
+    fn an_empty_name_suggests_no_field() {
+        let message = SchemaError::FieldNotFound {
+            field: Box::new(Column::new_unqualified("")),
+            valid_fields: vec![Column::new_unqualified("")],
+        }
+        .to_string();
+        assert!(!message.contains("Did you mean"), "{message}");
+    }
+
+    #[test]
+    fn the_diagnostic_of_an_error_is_found_under_its_context() {
+        let plain = SqlError::Plan("p".to_string());
+        assert!(plain.diagnostic().is_none());
+        let diagnosed = SqlError::Plan("p".to_string())
+            .with_diagnostic(Diagnostic::new_error("look here", None))
+            .context("while planning");
+        assert_eq!(diagnosed.diagnostic().map(|d| d.message.as_str()), Some("look here"));
     }
 }
