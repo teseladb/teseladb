@@ -136,6 +136,39 @@ fn signed_years_abbreviated_names_and_unfinished_specifiers_are_read_as_the_orig
 }
 
 #[test]
+fn a_sign_before_a_field_that_takes_none_is_refused() {
+    let read = |text: &str| NaiveDate::parse_from_str(text, "%Y-%m-%d");
+    assert_eq!(read("2024--3-01"), Err(ParseError::Invalid));
+    assert_eq!(read("2024-+3-01"), Err(ParseError::Invalid));
+}
+
+#[test]
+fn rfc_3339_refuses_a_tens_digit_that_is_not_a_digit() {
+    assert_eq!(
+        DateTime::parse_from_rfc3339("x970-01-01T00:00:00Z").err(),
+        Some(ParseError::Invalid)
+    );
+}
+
+#[test]
+fn booleans_aligned_to_bytes_differ_in_their_first_whole_byte() {
+    let all = BooleanArray::from(vec![true; 9]);
+    let mut first_false = vec![true; 9];
+    first_false[0] = false;
+    assert_ne!(all.to_data(), BooleanArray::from(first_false).to_data());
+    assert_eq!(all.to_data(), BooleanArray::from(vec![true; 9]).to_data());
+}
+
+#[test]
+fn no_batches_or_no_columns_draw_an_empty_table() {
+    use teseladb_columns::compute::cast::pretty::{pretty_format_batches, pretty_format_columns};
+    let batches = pretty_format_batches(&[]).expect("no batches").to_string();
+    let columns = pretty_format_columns("a", &[]).expect("no columns").to_string();
+    assert_eq!(batches, columns);
+    assert!(!batches.contains('a'), "{batches}");
+}
+
+#[test]
 fn sort_options_are_written_as_sql_orders() {
     let written: Vec<String> =
         [SortOptions::default().asc().nulls_last(), SortOptions::default().desc().nulls_first()]
