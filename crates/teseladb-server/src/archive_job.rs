@@ -197,6 +197,25 @@ fn clip(a: &Span, b: &Span) -> Option<Span> {
     (end.is_empty() || start < end).then_some((start, end))
 }
 
+/// The ranges of `table` (this node's routing table, in key order) that hold keys of `docs` and
+/// that this node leads (`leads`, which asks the replica on its own core), each with the keys of
+/// `docs` it holds. Nothing is asked of a range this node does not lead: a replica of it here
+/// that applies nothing (it waits for a snapshot) answers no request, and asked through it, the
+/// range's state took the request's whole deadline and failed the pass (025 drivers' battery,
+/// 2-12-2026). Its leader's node archives it.
+fn led_in(
+    table: &[RouteEntry],
+    docs: &Span,
+    mut leads: impl FnMut(&RouteEntry) -> bool,
+) -> Vec<(RouteEntry, Span)> {
+    table
+        .iter()
+        .filter_map(|r| Some((r, clip(&(r.start.clone(), r.end.clone()), docs)?)))
+        .filter(|(r, _)| leads(r))
+        .map(|(r, span)| (r.clone(), span))
+        .collect()
+}
+
 /// The keys of the documents of each partition of `coll` (003 FR-012, D-186), in order: a
 /// collection spread over partitions keeps its documents under one collection number per
 /// partition, each its own interval and range, so a job that looked at the first number alone
@@ -509,7 +528,9 @@ impl ArchiveJob {
         Ok(())
     }
 
-    /// The steps of every range of the documents `docs` of one partition of `coll` this node owns.
+    /// The steps of every range of the documents `docs` of one partition of `coll` this node
+    /// leads, picked from its routing table ([`led_in`]); each one's span is then the keys of
+    /// `docs` the range holds as its leader applied its bounds.
     fn documents(
         &mut self,
         backend: &mut ServerBackend,
@@ -518,31 +539,17 @@ impl ArchiveJob {
         (cluster, now_ms): (&str, i64),
         report: &mut PassReport,
     ) -> Result<(), StepError> {
-        let mut key = docs.0.clone();
-        loop {
-            let ra = backend.range_archive(&key)?;
-            let range_end = ra.end.clone();
-            let span = clip(&(ra.start.clone(), ra.end.clone()), &docs);
-            if let Some(span) = span
-                && backend.leads(&ra.route)
-            {
-                self.range(
-                    backend,
-                    (coll, rule),
-                    (&ra.route, span.clone()),
-                    (cluster, now_ms),
-                    report,
-                )?;
-                if rule.release {
-                    let cleaned = crate::archive_cleanup::clean(backend, (ns, coll), &span)?;
-                    report.cleaned += cleaned.windows;
-                }
+        let table = backend.routes().entries();
+        for (route, routed) in led_in(&table, &docs, |r| backend.leads(r)) {
+            let ra = backend.range_archive(&routed.0)?;
+            let Some(span) = clip(&(ra.start.clone(), ra.end.clone()), &docs) else { continue };
+            self.range(backend, (coll, rule), (&route, span.clone()), (cluster, now_ms), report)?;
+            if rule.release {
+                let cleaned = crate::archive_cleanup::clean(backend, (ns, coll), &span)?;
+                report.cleaned += cleaned.windows;
             }
-            if range_end.is_empty() || range_end >= docs.1 {
-                return Ok(());
-            }
-            key = range_end;
         }
+        Ok(())
     }
 
     /// The steps of one range, until nothing is left to do.
@@ -784,6 +791,52 @@ mod tests {
         assert_eq!(clip(&(vec![0], vec![5]), &open), Some((vec![1], vec![5])));
         assert_eq!(clip(&(vec![0], vec![1]), &(vec![1], vec![2])), None, "they only touch");
         assert_eq!(clip(&(vec![3], vec![3]), &(vec![0], vec![])), None, "an empty span");
+    }
+
+    fn route(g: u64, start: &[u8], end: &[u8]) -> RouteEntry {
+        RouteEntry {
+            group: teseladb_types::GroupId(g),
+            start: start.to_vec(),
+            end: end.to_vec(),
+            core: 0,
+            voters: Vec::new(),
+            generation: 1,
+            replica_epoch: 1,
+            leader_hint: None,
+            moved_ms: 0,
+        }
+    }
+
+    /// 025 drivers' battery (2-12-2026): a node held a replica of range 34 that applied nothing,
+    /// whose leader was on another node. The job asked every range of each partition for its
+    /// archive state before looking whether this node led it, the request through that replica
+    /// waited 30 s, and every pass of the node ended in `NetworkTimeout`. It now picks the
+    /// ranges it leads from its routing table and the local state of its replicas, and asks only
+    /// those.
+    #[test]
+    fn a_pass_asks_only_the_ranges_this_node_leads_and_a_stuck_follower_is_never_asked() {
+        let docs = (vec![1, 0], vec![1, 9]);
+        let table = vec![
+            route(1, &[0], &[1, 2]),
+            route(34, &[1, 2], &[1, 5]),
+            route(7, &[1, 5], &[1, 8]),
+            route(8, &[1, 8], &[]),
+            route(9, &[2], &[]),
+        ];
+        let mut looked = Vec::new();
+        let led = led_in(&table, &docs, |r| {
+            looked.push(r.group.0);
+            r.group.0 != 34
+        });
+        let groups: Vec<u64> = led.iter().map(|(r, _)| r.group.0).collect();
+        assert_eq!(groups, [1, 7, 8], "the stuck follower of 34 is left to its leader's node");
+        assert_eq!(looked, [1, 34, 7, 8], "a range outside the documents is not looked at");
+        let spans: Vec<Span> = led.into_iter().map(|(_, s)| s).collect();
+        assert_eq!(
+            spans,
+            [(vec![1, 0], vec![1, 2]), (vec![1, 5], vec![1, 8]), (vec![1, 8], vec![1, 9])],
+            "each span is clipped to the documents"
+        );
     }
 
     fn collection(id: u32, options: teseladb_bson::Document) -> CollectionEntry {
