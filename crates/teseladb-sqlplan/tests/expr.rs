@@ -128,3 +128,120 @@ fn an_expression_is_built_from_columns_and_values_and_reads_as_text() {
     assert!(matches!(lit(true), Expr::Literal(..)) && matches!(col("a"), Expr::Column(_)));
     assert_eq!(col("a").sort(false, true).to_string(), "a DESC NULLS FIRST");
 }
+
+#[test]
+fn an_expression_reads_as_sql_with_its_parentheses_and_its_optional_words() {
+    use teseladb_sqlplan::expr::{binary_expr, col, lit, when};
+
+    let sum = col("a") + col("b");
+    assert_eq!((sum.clone() * col("c")).to_string(), "(a + b) * c");
+    assert_eq!(col("a").between(lit(1), lit(2)).human_display().to_string(), "a BETWEEN 1 AND 2");
+    assert_eq!(
+        col("a").not_between(lit(1), lit(2)).human_display().to_string(),
+        "a NOT BETWEEN 1 AND 2"
+    );
+    let case = when(col("a").gt(lit(1)), lit("big")).end().expect("a CASE");
+    assert_eq!(case.human_display().to_string(), "CASE WHEN a > 1 THEN big END");
+    assert_eq!(
+        col("a").in_list(vec![lit(1), lit(2)], false).human_display().to_string(),
+        "a IN 1, 2"
+    );
+    let arrow = binary_expr(col("a"), Operator::AtArrow, col("b"));
+    // An operator that binds tighter needs no parentheses.
+    assert_eq!(binary_expr(arrow, Operator::Eq, lit(true)).to_string(), "a @> b = Boolean(true)");
+}
+
+#[test]
+fn a_column_of_dates_casts_to_timestamps_when_its_bounds_fit_and_a_column_of_another_length_is_refused()
+ {
+    use teseladb_columns::array::{Array, Date32Array};
+    use teseladb_columns::datatypes::TimeUnit;
+    let nanos = DataType::Timestamp(TimeUnit::Nanosecond, None);
+    let days =
+        ColumnarValue::Array(Rc::new(Date32Array::from(vec![Some(1), None, Some(3)])) as ArrayRef);
+    let cast = days.cast_to(&nanos, None).expect("dates fit");
+    assert_eq!(cast.data_type(), nanos);
+    let nulls = ColumnarValue::Array(Rc::new(Date32Array::from(vec![None, None])) as ArrayRef);
+    assert_eq!(nulls.cast_to(&nanos, None).expect("nulls fit").data_type(), nanos);
+    let far = ColumnarValue::Array(Rc::new(Date32Array::from(vec![i32::MAX])) as ArrayRef);
+    assert!(far.cast_to(&nanos, None).is_err(), "past the nanoseconds of a timestamp");
+    let ints = ColumnarValue::Array(Rc::new(Int32Array::from(vec![1, 2])) as ArrayRef);
+    assert!(ints.to_array_of_size(3).is_err());
+    assert_eq!(ints.to_array_of_size(2).expect("two rows").len(), 2);
+    assert!(format!("{ints}").contains('1'));
+}
+
+#[test]
+fn aliases_order_by_their_expression_then_their_table_then_their_name() {
+    use std::cmp::Ordering;
+    use teseladb_sqlplan::expr::expr::Alias;
+    use teseladb_sqlplan::expr::{Expr, col};
+
+    let alias = |table: &str, name: &str| Expr::Alias(Alias::new(col("a"), Some(table), name));
+    assert_eq!(alias("t1", "x").partial_cmp(&alias("t2", "x")), Some(Ordering::Less));
+    assert_eq!(alias("t1", "x").partial_cmp(&alias("t1", "y")), Some(Ordering::Less));
+    assert_eq!(alias("t1", "x").partial_cmp(&alias("t1", "x")), Some(Ordering::Equal));
+}
+
+/// A function that keeps the order of its arguments and may skip the ones after the first.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Ordered {
+    signature: Signature,
+}
+
+impl teseladb_sqlplan::expr::ScalarUDFImpl for Ordered {
+    fn name(&self) -> &str {
+        "ordered"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> teseladb_sqlplan::common::Result<DataType> {
+        Ok(DataType::Int32)
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: teseladb_sqlplan::expr::ScalarFunctionArgs,
+    ) -> teseladb_sqlplan::common::Result<ColumnarValue> {
+        Ok(args.args[0].clone())
+    }
+
+    fn preserves_lex_ordering(
+        &self,
+        _inputs: &[teseladb_sqlplan::expr_common::sort_properties::ExprProperties],
+    ) -> teseladb_sqlplan::common::Result<bool> {
+        Ok(true)
+    }
+
+    fn short_circuits(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_function_that_keeps_the_order_of_its_arguments_gives_their_common_order() {
+    use teseladb_columns::compute::SortOptions;
+    use teseladb_sqlplan::expr::{ScalarUDF, col};
+    use teseladb_sqlplan::expr_common::sort_properties::{ExprProperties, SortProperties};
+    let udf =
+        ScalarUDF::new_from_impl(Ordered { signature: Signature::any(2, Volatility::Immutable) });
+    let ascending = SortProperties::Ordered(SortOptions::default());
+    let with = |order| ExprProperties::new_unknown().with_order(order);
+    assert_eq!(udf.output_ordering(&[]).expect("an order"), SortProperties::Singleton);
+    assert_eq!(
+        udf.output_ordering(&[with(ascending), with(ascending)]).expect("an order"),
+        ascending
+    );
+    assert_eq!(
+        udf.output_ordering(&[with(ascending), with(SortProperties::Unordered)]).expect("an order"),
+        SortProperties::Unordered
+    );
+    // A function that short-circuits may not evaluate any of its arguments.
+    let args = [col("a"), col("b")];
+    let (eager, lazy) = udf.conditional_arguments(&args).expect("conditional");
+    assert!(eager.is_empty());
+    assert_eq!(lazy.len(), 2);
+}

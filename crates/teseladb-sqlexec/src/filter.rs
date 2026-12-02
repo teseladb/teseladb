@@ -35,9 +35,9 @@ impl Filter {
         Self { predicate, schema, coalescer: None, pending: None, flushed: false }
     }
 
-    /// Filters the rows the budget pays for; false when it pays for none and the step must yield.
-    fn filter_rows(&mut self, budget: &mut Budget) -> Result<bool> {
-        let Some((batch, from)) = self.pending.take() else { return Ok(true) };
+    /// Filters the rows of `batch` from `from` the budget pays for; false when it pays for none and the step
+    /// must yield.
+    fn filter_rows(&mut self, budget: &mut Budget, batch: Batch, from: usize) -> Result<bool> {
         let rows = rows_within(&batch, from, budget);
         if rows == 0 {
             self.pending = Some((batch, from));
@@ -69,10 +69,11 @@ impl Operator for Filter {
             {
                 return Step::Output(batch);
             }
-            if self.pending.is_none() {
-                match input.take(INPUT) {
+            let (batch, from) = match self.pending.take() {
+                Some(pending) => pending,
+                None => match input.take(INPUT) {
                     Some(batch) if batch.num_rows() == 0 => continue,
-                    Some(batch) => self.pending = Some((batch, 0)),
+                    Some(batch) => (batch, 0),
                     None if input.is_finished(INPUT) => {
                         if self.flushed {
                             return Step::Done;
@@ -86,12 +87,13 @@ impl Operator for Filter {
                         continue;
                     }
                     None => return Step::NeedInput(INPUT),
-                }
-            }
+                },
+            };
             if budget.is_exhausted() {
+                self.pending = Some((batch, from));
                 return Step::Yield;
             }
-            match self.filter_rows(budget) {
+            match self.filter_rows(budget, batch, from) {
                 Ok(true) => {}
                 Ok(false) => return Step::Yield,
                 Err(error) => return Step::Failed(error),

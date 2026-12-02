@@ -134,4 +134,119 @@ fn an_insert_takes_columns_that_cast_to_the_table() {
     let shorter = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
     let error = table.logically_equivalent_names_and_types(&shorter).expect_err("lengths differ");
     assert!(error.to_string().contains("same schema length"), "{error}");
+    // A column of a type that neither equals nor casts to the table's is refused.
+    let structured = Schema::new(vec![
+        Field::new(
+            "a",
+            DataType::Struct(Fields::from(vec![Field::new("x", DataType::Int32, true)])),
+            false,
+        ),
+        Field::new("b", DataType::Utf8, true),
+    ]);
+    assert!(table.logically_equivalent_names_and_types(&structured).is_err());
+    let renamed_plain = Schema::new(vec![
+        Field::new("q", DataType::Int32, false),
+        Field::new("b", DataType::Utf8, true),
+    ]);
+    assert!(!table.equivalent_names_and_types(&renamed_plain));
+}
+
+fn item(data_type: DataType) -> Rc<Field> {
+    Rc::new(Field::new_list_field(data_type, true))
+}
+
+#[test]
+fn the_tree_of_a_schema_names_every_kind_of_column() -> Result<()> {
+    let entries = |data_type| Rc::new(Field::new("entries", data_type, false));
+    let kinds = vec![
+        DataType::Int8,
+        DataType::Int16,
+        DataType::UInt8,
+        DataType::UInt16,
+        DataType::UInt32,
+        DataType::UInt64,
+        DataType::Float32,
+        DataType::Timestamp(teseladb_columns::datatypes::TimeUnit::Second, None),
+        DataType::Interval(teseladb_columns::datatypes::IntervalUnit::DayTime),
+        DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+        DataType::LargeList(item(DataType::Int32)),
+        DataType::Map(entries(DataType::Int32), false),
+        DataType::Binary,
+    ];
+    let fields: Vec<Field> = kinds
+        .iter()
+        .enumerate()
+        .map(|(i, t)| Field::new(format!("c{i}"), t.clone(), true))
+        .collect();
+    let tree = DFSchema::try_from(Schema::new(fields))?.tree_string().to_string();
+    for wanted in [
+        "c0: int8",
+        "c1: int16",
+        "c2: uint8",
+        "c3: uint16",
+        "c4: uint32",
+        "c5: uint64",
+        "c6: float32",
+        "c7: timestamp",
+        "c8: interval",
+        "c9: utf8",
+        "c10: large list",
+        "c11: map",
+        "c12: binary",
+    ] {
+        assert!(tree.contains(wanted), "{wanted} in\n{tree}");
+    }
+    assert!(!tree.ends_with('\n'));
+    Ok(())
+}
+
+#[test]
+fn types_are_equal_logically_or_semantically_through_their_layouts() {
+    let run_ends = DataType::RunEndEncoded(
+        Rc::new(Field::new("run_ends", DataType::Int32, false)),
+        Rc::new(Field::new("values", DataType::Utf8, true)),
+    );
+    assert!(DFSchema::datatype_is_logically_equal(&run_ends, &DataType::Utf8));
+    assert!(DFSchema::datatype_is_logically_equal(&DataType::Utf8, &run_ends));
+    assert!(DFSchema::datatype_is_logically_equal(&DataType::Utf8View, &DataType::Utf8));
+    let renamed_item = |data_type: DataType| Rc::new(Field::new("element", data_type, true));
+    for (one, other) in [
+        (
+            DataType::LargeList(item(DataType::Int32)),
+            DataType::LargeList(renamed_item(DataType::Int32)),
+        ),
+        (
+            DataType::LargeListView(item(DataType::Int32)),
+            DataType::LargeListView(renamed_item(DataType::Int32)),
+        ),
+        (
+            DataType::FixedSizeList(item(DataType::Int32), 2),
+            DataType::FixedSizeList(renamed_item(DataType::Int32), 2),
+        ),
+    ] {
+        assert!(DFSchema::datatype_is_logically_equal(&one, &other), "{one}");
+        assert!(DFSchema::datatype_is_semantically_equal(&one, &other), "{one}");
+    }
+}
+
+#[test]
+fn a_field_is_found_by_its_table_and_functional_dependencies_must_fit_the_columns() -> Result<()> {
+    use teseladb_sqlplan::common::{Constraint, Constraints, FunctionalDependencies};
+    let schema = qualified()?;
+    let table = TableReference::bare("t");
+    assert_eq!(schema.field_with_name(Some(&table), "a")?.name(), "a");
+    let beyond = FunctionalDependencies::new_from_constraints(
+        Some(&Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![5])])),
+        6,
+    );
+    assert!(schema.with_functional_dependencies(beyond).is_err());
+    let renamed = DFSchema::try_from_qualified_schema(
+        "t",
+        &Schema::new(vec![
+            Field::new("z", DataType::Int32, false),
+            Field::new("b", DataType::Utf8, true),
+        ]),
+    )?;
+    assert!(qualified()?.has_equivalent_names_and_types(&renamed).is_err());
+    Ok(())
 }

@@ -5,7 +5,7 @@
 use teseladb_columns::datatypes::DataType;
 use teseladb_sqlplan::common::{Result, ScalarValue};
 use teseladb_sqlplan::expr_common::interval_arithmetic::{
-    Interval, NullableInterval, cardinality_ratio,
+    Interval, NullableInterval, cardinality_ratio, satisfy_greater,
 };
 
 fn ints(lower: i64, upper: i64) -> Interval {
@@ -75,4 +75,53 @@ fn an_interval_that_may_hold_null_says_so() {
     assert_eq!(null.to_string(), "NullableInterval: {NULL}");
     assert_eq!(maybe.to_string(), "NullableInterval: [1, 2] U {NULL}");
     assert_eq!(not_null.to_string(), "NullableInterval: [1, 2]");
+}
+
+fn open_above(lower: i64) -> Interval {
+    Interval::make::<i64>(Some(lower), None).expect("an open end")
+}
+
+fn open_below(upper: i64) -> Interval {
+    Interval::make::<i64>(None, Some(upper)).expect("an open start")
+}
+
+#[test]
+fn an_open_interval_may_or_may_not_be_greater() -> Result<()> {
+    assert_eq!(open_above(1).gt_eq(ints(5, 6))?, Interval::TRUE_OR_FALSE);
+    assert_eq!(ints(1, 2).gt_eq(open_below(6))?, Interval::TRUE_OR_FALSE);
+    assert_eq!(ints(1, 2).gt_eq(ints(5, 6))?, Interval::FALSE);
+    Ok(())
+}
+
+#[test]
+fn a_greater_than_that_cannot_hold_narrows_to_nothing_or_to_one_point() -> Result<()> {
+    assert_eq!(satisfy_greater(&ints(1, 5), &ints(5, 9), true)?, None);
+    assert_eq!(satisfy_greater(&ints(1, 3), &ints(5, 9), false)?, None);
+    assert_eq!(satisfy_greater(&ints(1, 5), &ints(5, 9), false)?, Some((ints(5, 5), ints(5, 5))));
+    Ok(())
+}
+
+#[test]
+fn products_and_quotients_of_open_intervals_around_zero_have_no_bounds() -> Result<()> {
+    let around_zero = ints(-1, 2);
+    for open in [open_below(3), open_above(-3)] {
+        let product = around_zero.mul(&open)?;
+        assert!(product.lower().is_null() && product.upper().is_null(), "{product}");
+    }
+    let unsigned = Interval::make(Some(10_u64), Some(20_u64))?;
+    let divisor = Interval::make::<u64>(Some(1), None)?;
+    let quotient = unsigned.div(&divisor)?;
+    assert_eq!(quotient.data_type(), DataType::UInt64);
+    Ok(())
+}
+
+#[test]
+fn an_interval_without_bounds_has_no_single_value() {
+    let unbounded = Interval::make_unbounded(&DataType::Int64).expect("unbounded");
+    assert_eq!(NullableInterval::MaybeNull { values: unbounded.clone() }.single_value(), None);
+    assert_eq!(NullableInterval::NotNull { values: unbounded }.single_value(), None);
+    assert_eq!(
+        NullableInterval::NotNull { values: ints(4, 4) }.single_value(),
+        Some(ScalarValue::Int64(Some(4)))
+    );
 }

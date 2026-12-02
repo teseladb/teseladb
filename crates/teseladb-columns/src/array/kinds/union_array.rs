@@ -436,9 +436,7 @@ impl UnionArray {
 
     /// Computes the logical nulls for a sparse union, optimized for when there's a lot of fields fully null
     fn mask_sparse_skip_fully_null(&self, mut nulls: Vec<(i8, NullBuffer)>) -> BooleanBuffer {
-        let DataType::Union(fields, _) = self.data_type() else {
-            unreachable!("Union array's data type is not a union!")
-        };
+        let fields = self.fields();
 
         let type_ids = fields.iter().map(|(id, _)| id).collect::<HashSet<_>>();
         let with_nulls = nulls.iter().map(|(id, _)| *id).collect::<HashSet<_>>();
@@ -676,14 +674,15 @@ impl From<ArrayData> for UnionArray {
 impl From<UnionArray> for ArrayData {
     fn from(array: UnionArray) -> Self {
         let len = array.len();
-        let DataType::Union(f, _) = &array.data_type else { unreachable!() };
+        let child: Vec<ArrayData> = array
+            .fields()
+            .iter()
+            .map(|(i, _)| array.fields[i as usize].as_ref().unwrap().to_data())
+            .collect();
         let buffers = match array.offsets {
             Some(o) => vec![array.type_ids.into_inner(), o.into_inner()],
             None => vec![array.type_ids.into_inner()],
         };
-
-        let child =
-            f.iter().map(|(i, _)| array.fields[i as usize].as_ref().unwrap().to_data()).collect();
 
         let builder =
             ArrayDataBuilder::new(array.data_type).len(len).buffers(buffers).child_data(child);
@@ -743,7 +742,7 @@ unsafe impl Array for UnionArray {
     }
 
     fn logical_nulls(&self) -> Option<NullBuffer> {
-        let DataType::Union(fields, _) = self.data_type() else { unreachable!() };
+        let fields = UnionArray::fields(self);
 
         if fields.len() <= 1 {
             return self.fields.iter().enumerate().find_map(|(type_id, field_opt)| {
@@ -887,9 +886,7 @@ impl std::fmt::Debug for UnionArray {
             writeln!(f, "{offsets:?}")?;
         }
 
-        let DataType::Union(fields, _) = self.data_type() else { unreachable!() };
-
-        for (type_id, field) in fields.iter() {
+        for (type_id, field) in self.fields().iter() {
             let child = self.child(type_id);
             writeln!(f, "-- child {}: \"{}\" ({:?})", type_id, field.name(), field.data_type())?;
             std::fmt::Debug::fmt(child, f)?;
@@ -950,6 +947,66 @@ mod tests {
     use crate::array::{Int8Array, RecordBatch};
     use crate::buffer::Buffer;
     use crate::schema::{Field, Schema};
+
+    /// A sparse union of 150 rows over children with no nulls, some nulls and only nulls.
+    fn mixed_sparse() -> UnionArray {
+        const ROWS: usize = 150;
+        let child = |null: &dyn Fn(usize) -> bool| -> ArrayRef {
+            Rc::new(Int32Array::from(
+                (0..ROWS).map(|r| (!null(r)).then_some(r as i32)).collect::<Vec<_>>(),
+            ))
+        };
+        let fields = UnionFields::try_new(
+            vec![0, 1, 2, 3],
+            (0..4).map(|i| Field::new(format!("c{i}"), DataType::Int32, true)).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let type_ids: Vec<i8> = (0..ROWS).map(|r| (r % 4) as i8).collect();
+        UnionArray::try_new(
+            fields,
+            ScalarBuffer::from(type_ids),
+            None,
+            vec![
+                child(&|_| false),
+                child(&|r| r % 3 == 0),
+                child(&|_| true),
+                child(&|r| r % 7 == 2),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn every_way_of_masking_a_sparse_union_gives_the_nulls_gathering_gives() {
+        // The strategies other than gathering are chosen only on some processors; each is checked here.
+        let union = mixed_sparse();
+        let gathered = union.gather_nulls(union.fields_logical_nulls());
+        assert_eq!(union.mask_sparse_skip_without_nulls(union.fields_logical_nulls()), gathered);
+        assert_eq!(union.mask_sparse_skip_fully_null(union.fields_logical_nulls()), gathered);
+        let all_with_nulls = UnionArray::try_new(
+            union.fields().clone(),
+            union.type_ids().clone(),
+            None,
+            (0..4)
+                .map(|i| {
+                    let values: Vec<Option<i32>> =
+                        (0..150).map(|r: i32| (r % (i + 2) != 0).then_some(r)).collect();
+                    Rc::new(Int32Array::from(values)) as ArrayRef
+                })
+                .collect(),
+        )
+        .unwrap();
+        assert_eq!(
+            all_with_nulls
+                .mask_sparse_all_with_nulls_skip_one(all_with_nulls.fields_logical_nulls()),
+            all_with_nulls.gather_nulls(all_with_nulls.fields_logical_nulls())
+        );
+        let sliced = union.slice(64, 64);
+        assert_eq!(
+            sliced.mask_sparse_skip_fully_null(sliced.fields_logical_nulls()),
+            sliced.gather_nulls(sliced.fields_logical_nulls())
+        );
+    }
 
     #[test]
     fn test_dense_i32() {

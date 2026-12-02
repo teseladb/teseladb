@@ -1236,11 +1236,9 @@ impl<'a> DisplayIndexState<'a> for &'a StructArray {
     type State = Vec<FieldDisplay<'a>>;
 
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-        let DataType::Struct(fields) = (*self).data_type() else { unreachable!() };
-
         self.columns()
             .iter()
-            .zip(fields)
+            .zip((*self).fields())
             .map(|(a, f)| {
                 let format = make_array_formatter(a.as_ref(), options, Some(f))?;
                 Ok((f.name().as_str(), format))
@@ -1298,7 +1296,8 @@ impl<'a> DisplayIndexState<'a> for &'a UnionArray {
     type State = (Vec<Option<FieldDisplay<'a>>>, UnionMode);
 
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-        let DataType::Union(fields, mode) = (*self).data_type() else { unreachable!() };
+        let fields = (*self).fields();
+        let mode = if (*self).is_dense() { UnionMode::Dense } else { UnionMode::Sparse };
 
         let max_id = fields.iter().map(|(id, _)| id).max().unwrap_or_default() as usize;
         let mut out: Vec<Option<FieldDisplay>> = (0..max_id + 1).map(|_| None).collect();
@@ -1306,7 +1305,7 @@ impl<'a> DisplayIndexState<'a> for &'a UnionArray {
             let formatter = make_array_formatter(self.child(i).as_ref(), options, Some(field))?;
             out[i as usize] = Some((field.name().as_str(), formatter))
         }
-        Ok((out, *mode))
+        Ok((out, mode))
     }
 
     fn write(&self, s: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {

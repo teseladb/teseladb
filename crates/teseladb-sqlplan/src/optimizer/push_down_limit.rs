@@ -56,7 +56,10 @@ impl OptimizerRule for PushDownLimit {
     ) -> Result<Transformed<LogicalPlan>> {
         match plan {
             LogicalPlan::Limit(limit) => rewrite_limit(limit),
-            LogicalPlan::Sort(s) if s.fetch.is_some() => push_topk_through_join(s),
+            LogicalPlan::Sort(s) => match s.fetch {
+                Some(fetch) => push_topk_through_join(s, fetch),
+                None => Ok(Transformed::no(LogicalPlan::Sort(s))),
+            },
             other => Ok(Transformed::no(other)),
         }
     }
@@ -150,10 +153,10 @@ fn rewrite_limit(mut limit: Limit) -> Result<Transformed<LogicalPlan>> {
         LogicalPlan::Sort(mut sort) => {
             let new_fetch = {
                 let sort_fetch = skip + fetch;
-                Some(sort.fetch.map(|f| f.min(sort_fetch)).unwrap_or(sort_fetch))
+                sort.fetch.map(|f| f.min(sort_fetch)).unwrap_or(sort_fetch)
             };
-            let fetch_changed = new_fetch != sort.fetch;
-            sort.fetch = new_fetch;
+            let fetch_changed = Some(new_fetch) != sort.fetch;
+            sort.fetch = Some(new_fetch);
             if skip > 0 {
                 if fetch_changed {
                     limit.input = Rc::new(LogicalPlan::Sort(sort));
@@ -167,7 +170,7 @@ fn rewrite_limit(mut limit: Limit) -> Result<Transformed<LogicalPlan>> {
                 // replaces the Limit as the visited node and its own visit is
                 // skipped, so apply the TopK pushdown here. The plan changed
                 // (the Limit is gone) even if the TopK does not move.
-                let mut result = push_topk_through_join(sort)?;
+                let mut result = push_topk_through_join(sort, new_fetch)?;
                 result.transformed = true;
                 Ok(result)
             }

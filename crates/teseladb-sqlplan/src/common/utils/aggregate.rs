@@ -109,4 +109,20 @@ mod tests {
 
         assert_eq!(lhs, Precision::Inexact(ScalarValue::Int32(Some(15))));
     }
+
+    #[test]
+    fn values_of_other_types_are_added_by_the_array_kernel() -> Result<()> {
+        let mut lhs = ScalarValue::Date32(Some(10));
+        scalar_add(&mut lhs, &ScalarValue::new_interval_ym(0, 1))?;
+        assert_eq!(lhs, ScalarValue::Date32(Some(41)));
+        let date = ScalarValue::Date32(Some(10));
+        let day = ScalarValue::new_interval_dt(1, 0);
+        assert_eq!(date.add(&day)?, ScalarValue::Date32(Some(11)));
+        assert_eq!(date.add_checked(&day)?, ScalarValue::Date32(Some(11)));
+        assert_eq!(
+            ScalarValue::Int32(Some(i32::MAX)).add(ScalarValue::Int32(Some(1)))?,
+            ScalarValue::Int32(Some(i32::MIN))
+        );
+        Ok(())
+    }
 }

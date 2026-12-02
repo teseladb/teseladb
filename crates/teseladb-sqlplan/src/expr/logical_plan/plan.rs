@@ -3126,7 +3126,7 @@ impl Union {
     /// inserting casts. Otherwise, input types must match exactly.
     ///
     /// If `by_name` is `true`, input schemas need not be the same width. That is,
-    /// the constructed schema follows `UNION BY NAME` semantics.
+    /// the constructed schema follows `UNION BY NAME` semantics, whose types are always loose.
     fn derive_schema_from_inputs(
         inputs: &[Rc<LogicalPlan>],
         loose_types: bool,
@@ -3137,16 +3137,13 @@ impl Union {
         }
 
         if by_name {
-            Self::derive_schema_from_inputs_by_name(inputs, loose_types)
+            Self::derive_schema_from_inputs_by_name(inputs)
         } else {
             Self::derive_schema_from_inputs_by_position(inputs, loose_types)
         }
     }
 
-    fn derive_schema_from_inputs_by_name(
-        inputs: &[Rc<LogicalPlan>],
-        loose_types: bool,
-    ) -> Result<DFSchemaRef> {
+    fn derive_schema_from_inputs_by_name(inputs: &[Rc<LogicalPlan>]) -> Result<DFSchemaRef> {
         let mut cols: Vec<(&str, Vec<Option<&Field>>)> = Vec::new();
         for (input_index, input) in inputs.iter().enumerate() {
             for field in input.schema().fields() {
@@ -3172,22 +3169,17 @@ impl Union {
                     .next()
                     .expect("column has at least one input field")
                     .data_type();
-                let data_type = if loose_types {
+                // A union by name always infers loose types.
+                let data_type =
                     coerce_union_type(fields.iter().map(|field| field.unwrap_or(&null_field)))
-                        .unwrap_or_else(|_| first_type.clone())
-                } else {
-                    if fields.iter().flatten().any(|field| field.data_type() != first_type) {
-                        return plan_err!("Found different types for field {name}");
-                    }
-                    first_type.clone()
-                };
+                        .unwrap_or_else(|_| first_type.clone());
                 let nullable =
                     fields.iter().any(|field| field.is_none_or(|field| field.is_nullable()));
                 let metadata =
                     merge_metadata_for_union(fields.iter().flatten().map(|field| field.metadata()));
-                Ok((None, Rc::new(Field::new(name, data_type, nullable).with_metadata(metadata))))
+                (None, Rc::new(Field::new(name, data_type, nullable).with_metadata(metadata)))
             })
-            .collect::<Result<Vec<(Option<TableReference>, _)>>>()?;
+            .collect::<Vec<(Option<TableReference>, _)>>();
 
         let union_schema_metadata =
             merge_metadata_for_union(inputs.iter().map(|input| input.schema().metadata()));

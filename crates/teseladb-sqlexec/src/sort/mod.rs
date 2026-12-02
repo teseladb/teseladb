@@ -138,9 +138,15 @@ impl ExternalSort {
         ))
     }
 
-    /// Sorts the rows the budget pays for into a run; false when it pays for none and the step must yield.
-    fn sort_slice(&mut self, budget: &mut Budget, env: &StatementEnv) -> Result<bool> {
-        let Some((batch, from)) = self.pending.take() else { return Ok(true) };
+    /// Sorts the rows of `batch` from `from` the budget pays for into a run; false when it pays for none and
+    /// the step must yield.
+    fn sort_slice(
+        &mut self,
+        budget: &mut Budget,
+        env: &StatementEnv,
+        batch: Batch,
+        from: usize,
+    ) -> Result<bool> {
         // Sorting a row costs its pass and one more unit for its place: the slice takes half the budget's rows.
         if rows_within(&batch, from, budget) < 2 && budget.spent() > 0 {
             self.pending = Some((batch, from));
@@ -236,21 +242,23 @@ impl ExternalSort {
             }
             match &mut self.phase {
                 Phase::Reading => {
-                    if self.pending.is_none() {
-                        match input.take(INPUT) {
+                    let (batch, from) = match self.pending.take() {
+                        Some(pending) => pending,
+                        None => match input.take(INPUT) {
                             Some(batch) if batch.num_rows() == 0 => continue,
-                            Some(batch) => self.pending = Some((batch, 0)),
+                            Some(batch) => (batch, 0),
                             None if input.is_finished(INPUT) => {
                                 self.finish(env);
                                 continue;
                             }
                             None => return Ok(Step::NeedInput(INPUT)),
-                        }
-                    }
+                        },
+                    };
                     if budget.is_exhausted() {
+                        self.pending = Some((batch, from));
                         return Ok(Step::Yield);
                     }
-                    if !self.sort_slice(budget, env)? {
+                    if !self.sort_slice(budget, env, batch, from)? {
                         return Ok(Step::Yield);
                     }
                 }
@@ -433,8 +441,8 @@ mod tests {
 
         // The batch sorted in the runs small budgets pay for.
         sort.pending = Some((batch, 0));
-        while sort.pending.is_some() {
-            sort.sort_slice(&mut Budget::new(200), &env)?;
+        while let Some((batch, from)) = sort.pending.take() {
+            sort.sort_slice(&mut Budget::new(200), &env, batch, from)?;
         }
 
         assert!(sort.runs.len() > 1, "{} runs", sort.runs.len());

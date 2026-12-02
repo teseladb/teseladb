@@ -240,3 +240,45 @@ impl FieldExt for Rc<Field> {
         self
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn item() -> Field {
+        Field::new(Field::LIST_FIELD_DEFAULT_NAME, DataType::Int32, true)
+    }
+
+    #[test]
+    fn a_field_is_renamed_retyped_and_listed_only_where_it_changes() {
+        let field = Field::new("a", DataType::Int32, false);
+        assert_eq!(field.clone().renamed("a"), field);
+        assert_eq!(field.clone().renamed("b").name(), "b");
+        assert_eq!(field.clone().retyped(DataType::Int64).data_type(), &DataType::Int64);
+        assert_eq!(item().into_list_item(), item());
+        assert_eq!(field.clone().into_list_item().name(), Field::LIST_FIELD_DEFAULT_NAME);
+        assert_eq!(item().into_list().data_type(), &DataType::List(Rc::new(item())));
+        assert_eq!(
+            item().into_fixed_size_list(2).data_type(),
+            &DataType::FixedSizeList(Rc::new(item()), 2)
+        );
+        let metadata = FieldMetadata::new(BTreeMap::from([("k".to_string(), "v".to_string())]));
+        assert_eq!(field.clone().with_field_metadata_opt(None), field);
+        assert_eq!(field.with_field_metadata_opt(Some(&metadata)).metadata().len(), 1);
+    }
+
+    #[test]
+    fn a_shared_field_is_copied_only_where_it_changes() {
+        let field: FieldRef = Rc::new(Field::new("a", DataType::Int32, false));
+        assert!(Rc::ptr_eq(&Rc::clone(&field).retyped(DataType::Int32), &field));
+        assert_eq!(Rc::clone(&field).retyped(DataType::Int64).data_type(), &DataType::Int64);
+        let shared_item: FieldRef = Rc::new(item());
+        assert!(Rc::ptr_eq(&Rc::clone(&shared_item).into_list_item(), &shared_item));
+        assert_eq!(Rc::clone(&field).into_list_item().name(), Field::LIST_FIELD_DEFAULT_NAME);
+        let metadata = FieldMetadata::new(BTreeMap::from([("k".to_string(), "v".to_string())]));
+        assert!(Rc::ptr_eq(&Rc::clone(&field).with_field_metadata_opt(None), &field));
+        assert_eq!(field.with_field_metadata_opt(Some(&metadata)).metadata().len(), 1);
+    }
+}

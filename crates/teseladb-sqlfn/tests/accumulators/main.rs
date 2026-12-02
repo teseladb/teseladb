@@ -650,6 +650,37 @@ fn a_correlation_of_nans_is_nan_and_of_one_nan_column_or_a_constant_is_null() ->
 }
 
 #[test]
+fn a_correlation_with_nans_or_nulls_on_its_second_side_answers_as_on_its_first() -> Result<()> {
+    let corr = aggregate::correlation::corr_udaf();
+    let call = Call::new(Rc::clone(&corr), &[DataType::Float64, DataType::Float64], &[]);
+    let floats = |values: Vec<Option<f64>>| -> ArrayRef {
+        Rc::new(teseladb_columns::array::Float64Array::from(values))
+    };
+    let nan = floats(vec![Some(f64::NAN), Some(f64::NAN)]);
+    let rising = floats(vec![Some(1.0), Some(2.0)]);
+    assert_eq!(call.value_of(&[Rc::clone(&rising), Rc::clone(&nan)])?, ScalarValue::Float64(None));
+    let first = floats(vec![Some(2.0), Some(5.0), Some(6.0)]);
+    let holes = floats(vec![Some(1.0), None, Some(3.0)]);
+    assert_eq!(
+        call.value_of(&[Rc::clone(&first), Rc::clone(&holes)])?,
+        ScalarValue::Float64(Some(1.0))
+    );
+    // A window takes rows back out: with a null on the second side, that row was never in.
+    let mut accumulator = corr.accumulator(call.args()?)?;
+    accumulator.update_batch(&[Rc::clone(&first), Rc::clone(&holes)])?;
+    accumulator.retract_batch(&[floats(vec![Some(5.0)]), floats(vec![None])])?;
+    assert_eq!(accumulator.evaluate()?, ScalarValue::Float64(Some(1.0)));
+    // The accumulator of groups gives a null where one side alone is NaN.
+    for pair in [[Rc::clone(&nan), Rc::clone(&rising)], [rising, nan]] {
+        let mut groups = corr.create_groups_accumulator(call.args()?)?;
+        groups.update_batch(&pair, &[0, 0], None, 1)?;
+        let value = ScalarValue::try_from_array(groups.evaluate(EmitTo::All)?.as_ref(), 0)?;
+        assert_eq!(value, ScalarValue::Float64(None));
+    }
+    Ok(())
+}
+
+#[test]
 fn array_agg_takes_empty_states_and_retractions_of_nothing() -> Result<()> {
     use teseladb_columns::array::ListArray;
     use teseladb_columns::datatypes::Int64Type;

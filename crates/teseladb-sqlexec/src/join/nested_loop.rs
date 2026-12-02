@@ -232,10 +232,11 @@ impl NestedLoopJoin {
                     None => return Ok(Step::NeedInput(RIGHT)),
                 }
             }
-            if self.pending.is_none() {
-                match input.take(LEFT) {
+            let (batch, from) = match self.pending.take() {
+                Some(pending) => pending,
+                None => match input.take(LEFT) {
                     Some(batch) if batch.num_rows() == 0 => continue,
-                    Some(batch) => self.pending = Some((batch, 0)),
+                    Some(batch) => (batch, 0),
                     None if input.is_finished(LEFT) => {
                         if self.flushed {
                             return Ok(Step::Done);
@@ -247,12 +248,12 @@ impl NestedLoopJoin {
                         continue;
                     }
                     None => return Ok(Step::NeedInput(LEFT)),
-                }
-            }
+                },
+            };
             if budget.is_exhausted() {
+                self.pending = Some((batch, from));
                 return Ok(Step::Yield);
             }
-            let Some((batch, from)) = self.pending.take() else { continue };
             // Each left row costs one unit for each pair it makes.
             let per_row = self.built.as_ref().map_or(1, |built| built.num_rows().max(1)) as u64;
             let affordable = (budget.remaining() / per_row) as usize;

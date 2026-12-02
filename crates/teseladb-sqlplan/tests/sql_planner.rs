@@ -441,3 +441,90 @@ fn show_and_set_become_their_plans_or_are_refused_by_their_form() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[test]
+fn clauses_written_twice_or_unknown_inside_a_call_are_refused_by_their_name() {
+    for (sql, wanted) in [
+        (
+            "SELECT f(id ORDER BY id) WITHIN GROUP (ORDER BY id) FROM orders",
+            "cannot be used together",
+        ),
+        ("SELECT f(id ORDER BY id ORDER BY total) FROM orders", "Duplicated ORDER BY"),
+    ] {
+        if Parser::parse_sql(&Dialect, sql).is_err() {
+            continue;
+        }
+        let refused = planned(sql).expect_err(sql);
+        assert!(refused.text.contains(wanted), "{sql}: {}", refused.text);
+    }
+}
+
+#[test]
+fn with_spans_collected_columns_qualified_or_not_are_planned_alike() {
+    let sql = "SELECT o.id, o.total, city, address.zip FROM orders AS o \
+               WHERE EXISTS (SELECT 1 FROM orders AS i WHERE i.id = o.id)";
+    let work = std::thread::Builder::new().stack_size(STACK_BYTES).spawn(move || {
+        let mut catalogue = Catalogue::new();
+        catalogue.options.sql_parser.collect_spans = true;
+        SqlToRel::new(&catalogue)
+            .sql_statement_to_plan(statement(sql))
+            .map(|plan| plan.display_indent().to_string())
+            .map_err(|error| error.to_string())
+    });
+    let planned = work.expect("a thread").join().expect("no overflow");
+    // The spans do not change the plan.
+    assert_eq!(planned, planned_text(sql));
+}
+
+fn planned_text(sql: &str) -> std::result::Result<String, String> {
+    planned(sql).map_err(|refusal| refusal.text)
+}
+
+#[test]
+fn slices_without_a_bound_and_paths_the_planner_cannot_read_are_refused() {
+    for (sql, wanted) in [
+        ("SELECT id[:2] FROM orders", "requires a lower bound"),
+        ("SELECT id[1:] FROM orders", "requires an upper bound"),
+        ("SELECT address:city FROM orders", ""),
+        ("SELECT id:x FROM orders", "not a path of fields"),
+        ("SELECT id FROM orders WHERE id + ANY (SELECT id FROM orders)", "Unsupported AnyOp"),
+        ("SELECT id FROM orders WHERE id + ALL (SELECT id FROM orders)", "Unsupported AllOp"),
+    ] {
+        if Parser::parse_sql(&Dialect, sql).is_err() {
+            continue;
+        }
+        match planned(sql) {
+            Err(refusal) => assert!(refusal.text.contains(wanted), "{sql}: {}", refusal.text),
+            Ok(plan) => assert!(wanted.is_empty(), "{sql} planned: {plan}"),
+        }
+    }
+}
+
+#[test]
+fn subqueries_of_set_operations_or_with_aliases_are_planned() {
+    for sql in [
+        "SELECT id FROM orders WHERE id IN (SELECT 1 UNION SELECT 2)",
+        "SELECT (SELECT 1 UNION ALL SELECT 2) FROM orders",
+        "SELECT (SELECT o2.id AS x FROM orders o2 LIMIT 1) FROM orders",
+        "SELECT id FROM orders WHERE id IN (SELECT o2.id AS x FROM orders o2)",
+    ] {
+        let plan = planned(sql).unwrap_or_else(|refusal| panic!("{sql}: {}", refusal.text));
+        assert!(plan.contains("Subquery"), "{sql}: {plan}");
+    }
+}
+
+#[test]
+fn a_variable_of_several_parts_without_a_type_is_refused() {
+    let refused = planned("SELECT @shop.size FROM orders").expect_err("no type for the variable");
+    assert!(refused.text.contains("has no type information"), "{}", refused.text);
+}
+
+#[test]
+fn a_field_of_an_outer_column_inside_a_subquery_is_not_reached_yet() {
+    let refused = planned(
+        "SELECT id FROM orders o WHERE EXISTS (SELECT 1 FROM \"Orders\" c WHERE c.id = o.address.city)",
+    )
+    .expect_err("a nested outer reference");
+    assert_eq!(refused.kind, Kind::NotImplemented, "{}", refused.text);
+    assert!(refused.text.contains("OuterReferenceColumn"), "{}", refused.text);
+}

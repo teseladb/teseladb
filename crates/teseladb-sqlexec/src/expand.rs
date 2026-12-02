@@ -134,18 +134,19 @@ impl Expand {
             if let Some(batch) = self.ready.pop_front() {
                 return Ok(Step::Output(batch));
             }
-            if self.pending.is_none() {
-                match input.take(INPUT) {
+            let (batch, set, from) = match self.pending.take() {
+                Some(pending) => pending,
+                None => match input.take(INPUT) {
                     Some(batch) if batch.num_rows() == 0 => continue,
-                    Some(batch) => self.pending = Some((batch, 0, 0)),
+                    Some(batch) => (batch, 0, 0),
                     None if input.is_finished(INPUT) => return Ok(Step::Done),
                     None => return Ok(Step::NeedInput(INPUT)),
-                }
-            }
+                },
+            };
             if budget.is_exhausted() {
+                self.pending = Some((batch, set, from));
                 return Ok(Step::Yield);
             }
-            let Some((batch, set, from)) = self.pending.take() else { continue };
             let rows = rows_within(&batch, from, budget);
             if rows == 0 {
                 self.pending = Some((batch, set, from));

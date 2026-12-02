@@ -85,6 +85,88 @@ pub fn texts(kind: &DataType, values: &[Option<&str>]) -> Vec<ScalarValue> {
 /// The three kinds of text.
 pub const TEXT_KINDS: [DataType; 3] = [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View];
 
+#[test]
+fn arrow_metadata_gives_the_metadata_of_its_argument_whole_or_by_key() -> Result<()> {
+    use std::collections::BTreeMap;
+    let function = teseladb_sqlfn::scalar::core::arrow_metadata();
+    let field = Rc::new(
+        Field::new("a0", DataType::Int32, true)
+            .with_metadata(BTreeMap::from([("unit".to_string(), "m".to_string())])),
+    );
+    let run = |args: Vec<ColumnarValue>| -> Result<ColumnarValue> {
+        let mut arg_fields = vec![Rc::clone(&field)];
+        let mut scalars: Vec<Option<&ScalarValue>> = vec![None];
+        if let Some(ColumnarValue::Scalar(key)) = args.get(1) {
+            arg_fields.push(Rc::new(Field::new("a1", DataType::Utf8, true)));
+            scalars.push(Some(key));
+        }
+        let return_field = function.return_field_from_args(ReturnFieldArgs {
+            arg_fields: &arg_fields,
+            scalar_arguments: &scalars,
+        })?;
+        function.invoke_with_args(ScalarFunctionArgs {
+            args: args.clone(),
+            arg_fields,
+            number_rows: 1,
+            return_field,
+            config_options: Rc::new(ConfigOptions::default()),
+        })
+    };
+    let value = scalar(ScalarValue::Int32(Some(1)));
+    let by_key = run(vec![value.clone(), scalar(ScalarValue::Utf8(Some("unit".into())))])?;
+    assert!(matches!(by_key, ColumnarValue::Scalar(ScalarValue::Utf8(Some(ref v))) if v == "m"));
+    let missing = run(vec![value.clone(), scalar(ScalarValue::Utf8(Some("other".into())))])?;
+    assert!(matches!(missing, ColumnarValue::Scalar(ScalarValue::Utf8(None))));
+    let whole = run(vec![value])?;
+    assert!(matches!(whole, ColumnarValue::Scalar(ScalarValue::Map(_))));
+    Ok(())
+}
+
+#[test]
+fn union_extract_takes_the_values_of_one_member_and_refuses_what_is_not_a_union_or_a_name()
+-> Result<()> {
+    use teseladb_columns::array::{Int32Array, StringArray, UnionArray};
+    use teseladb_columns::buffer::ScalarBuffer;
+    use teseladb_columns::datatypes::UnionFields;
+    let function = teseladb_sqlfn::scalar::core::union_extract();
+    let fields = UnionFields::try_new(
+        vec![0, 1],
+        vec![Field::new("i", DataType::Int32, true), Field::new("s", DataType::Utf8, true)],
+    )
+    .expect("fields");
+    let union: ArrayRef = Rc::new(
+        UnionArray::try_new(
+            fields,
+            ScalarBuffer::from(vec![0i8, 1, 0]),
+            None,
+            vec![
+                Rc::new(Int32Array::from(vec![Some(1), None, Some(3)])) as ArrayRef,
+                Rc::new(StringArray::from(vec![None, Some("b"), None])) as ArrayRef,
+            ],
+        )
+        .expect("a union"),
+    );
+    let name = |n: &str| scalar(ScalarValue::Utf8(Some(n.to_string())));
+    let ints = call(&function, vec![ColumnarValue::Array(Rc::clone(&union)), name("i")], 3)?;
+    assert_eq!(
+        rows(&ints),
+        vec![ScalarValue::Int32(Some(1)), ScalarValue::Int32(None), ScalarValue::Int32(Some(3))]
+    );
+    assert_error(
+        invoke(&function, vec![ColumnarValue::Array(Rc::clone(&union))], 3),
+        "expects 2 arguments",
+    );
+    assert_error(
+        invoke(&function, vec![scalar(ScalarValue::Int32(Some(1))), name("i")], 1),
+        "must be a union",
+    );
+    assert_error(
+        invoke(&function, vec![ColumnarValue::Array(union), scalar(ScalarValue::Utf8(None))], 3),
+        "non-null string literal",
+    );
+    Ok(())
+}
+
 /// Asserts that `result` failed with a message that contains `text`.
 pub fn assert_error<T: std::fmt::Debug>(result: Result<T>, text: &str) {
     let error = result.expect_err(text);

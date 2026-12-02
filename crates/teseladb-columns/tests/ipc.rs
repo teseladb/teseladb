@@ -197,6 +197,109 @@ fn a_slice_of_a_longer_batch_is_written_with_only_its_rows() {
     assert!(body(&whole.slice(0, 17)).len() * 5 < body(&whole).len());
 }
 
+/// Columns of the rarer types, of four rows: wide offsets, fixed lists, nulls only, byte views and unions.
+fn the_rarer_types() -> RecordBatch {
+    use teseladb_columns::array::{
+        BinaryViewArray, FixedSizeListArray, LargeBinaryArray, LargeListArray, LargeStringArray,
+        NullArray, UnionArray,
+    };
+    use teseladb_columns::buffer::ScalarBuffer;
+    use teseladb_columns::datatypes::{Int32Type, UnionFields};
+    let long = "a text longer than twelve bytes";
+    let lists = vec![Some(vec![Some(1), Some(2)]), None, Some(vec![]), Some(vec![Some(4)])];
+    let fixed = vec![
+        Some(vec![Some(1), Some(2)]),
+        None,
+        Some(vec![Some(3), None]),
+        Some(vec![Some(5), Some(6)]),
+    ];
+    let fields = || {
+        UnionFields::try_new(
+            vec![0, 1],
+            vec![Field::new("i", DataType::Int32, true), Field::new("s", DataType::Utf8, true)],
+        )
+        .unwrap()
+    };
+    let sparse = UnionArray::try_new(
+        fields(),
+        ScalarBuffer::from(vec![0i8, 1, 0, 1]),
+        None,
+        vec![
+            Rc::new(teseladb_columns::array::Int32Array::from(vec![Some(1), None, Some(3), None]))
+                as ArrayRef,
+            Rc::new(StringArray::from(vec![None, Some("b"), None, Some("d")])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    let dense = UnionArray::try_new(
+        fields(),
+        ScalarBuffer::from(vec![0i8, 1, 0, 1]),
+        Some(ScalarBuffer::from(vec![0i32, 0, 1, 1])),
+        vec![
+            Rc::new(teseladb_columns::array::Int32Array::from(vec![1, 3])) as ArrayRef,
+            Rc::new(StringArray::from(vec!["b", "d"])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    batch_of(vec![
+        ("large", Rc::new(LargeStringArray::from(vec![Some("a"), None, Some(long), Some("d")]))),
+        (
+            "large_bytes",
+            Rc::new(LargeBinaryArray::from(vec![&b"a"[..], b"", long.as_bytes(), b"d"])),
+        ),
+        ("large_list", Rc::new(LargeListArray::from_iter_primitive::<Int32Type, _, _>(lists))),
+        ("fixed", Rc::new(FixedSizeListArray::from_iter_primitive::<Int32Type, _, _>(fixed, 2))),
+        ("nothing", Rc::new(NullArray::new(4))),
+        (
+            "bytes_view",
+            Rc::new(BinaryViewArray::from_iter(vec![
+                Some(long.as_bytes()),
+                Some(&b"b"[..]),
+                None,
+                Some(long.as_bytes()),
+            ])),
+        ),
+        ("sparse", Rc::new(sparse)),
+        ("dense", Rc::new(dense)),
+    ])
+}
+
+#[test]
+fn every_rarer_type_and_every_slice_of_it_is_read_as_it_is_written() {
+    let whole = the_rarer_types();
+    let (_, batches) = read(&write(std::slice::from_ref(&whole)));
+    assert_eq!(batches, std::slice::from_ref(&whole));
+    for (start, rows) in [(0, 2), (1, 2), (2, 2), (1, 3)] {
+        let slice = whole.slice(start, rows);
+        let (_, batches) = read(&write(std::slice::from_ref(&slice)));
+        assert_eq!(batches, [slice], "rows {start}..+{rows}");
+    }
+}
+
+#[test]
+fn a_finished_stream_takes_no_batch_and_ends_once() {
+    let batch = batch_of(vec![("n", Rc::new(Int64Array::from(vec![1, 2])))]);
+    let mut out = Vec::new();
+    let mut writer = StreamWriter::try_new(batch.schema(), &mut out).unwrap();
+    writer.finish(&mut out);
+    let ended = out.len();
+    writer.finish(&mut out);
+    assert_eq!(out.len(), ended, "the marker is written once");
+    assert!(writer.write(&batch, &mut out).is_err());
+}
+
+#[test]
+fn a_run_or_a_list_view_column_is_not_written() {
+    use teseladb_columns::array::{ListViewArray, RunArray};
+    use teseladb_columns::datatypes::Int32Type;
+    let runs: RunArray<Int32Type> = vec!["a", "a", "b"].into_iter().collect();
+    let views = ListViewArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(1)])]);
+    for column in [Rc::new(runs) as ArrayRef, Rc::new(views) as ArrayRef] {
+        let batch = batch_of(vec![("c", Rc::clone(&column))]);
+        assert!(batch_messages(&batch).is_err(), "{}", column.data_type());
+    }
+}
+
 #[test]
 fn a_slice_of_the_types_from_the_first_row_is_read_back_as_it_was() {
     let whole = the_types();

@@ -5,15 +5,17 @@
 use std::rc::Rc;
 
 use teseladb_columns::array::{
-    Array, ArrayRef, DictionaryArray, Int32Array, RecordBatch, StringArray, UnionArray,
+    Array, ArrayRef, DictionaryArray, Int32Array, Int64Array, ListArray, ListViewArray,
+    RecordBatch, StringArray, UnionArray,
 };
-use teseladb_columns::buffer::ScalarBuffer;
+use teseladb_columns::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use teseladb_columns::compute::CastOptions;
 use teseladb_columns::datatypes::{
     DataType, Field, Fields, Int8Type, Schema, UnionFields, UnionMode,
 };
 use teseladb_sqlplan::common::nested_struct::{
-    adapt_batch_to_schema, cast_column, validate_data_type_compatibility,
+    adapt_batch_to_schema, cast_column, requires_nested_struct_cast,
+    validate_data_type_compatibility,
 };
 
 fn field(name: &str, data_type: DataType, nullable: bool) -> Field {
@@ -137,5 +139,120 @@ fn a_batch_of_another_width_is_not_adapted() {
         field("b", DataType::Int32, true),
     ]));
     assert!(adapt_batch_to_schema(batch.clone(), &wider).is_err());
-    assert_eq!(adapt_batch_to_schema(batch, &schema).expect("the same").num_columns(), 1);
+    assert_eq!(adapt_batch_to_schema(batch.clone(), &schema).expect("the same").num_columns(), 1);
+    // An equal schema that is another copy is the same schema.
+    let copy = Rc::new(Schema::new(vec![field("a", DataType::Int32, true)]));
+    assert_eq!(adapt_batch_to_schema(batch, &copy).expect("an equal schema").num_columns(), 1);
+}
+
+fn ints(values: &[i32]) -> ArrayRef {
+    Rc::new(Int32Array::from(values.to_vec()))
+}
+
+fn item(data_type: DataType) -> Rc<Field> {
+    Rc::new(Field::new_list_field(data_type, true))
+}
+
+fn longs_of(array: &ArrayRef) -> Vec<Option<i64>> {
+    array.as_any().downcast_ref::<Int64Array>().expect("longs").iter().collect()
+}
+
+#[test]
+fn a_list_that_ends_before_its_values_is_cast_with_only_the_values_it_reaches() {
+    let list: ArrayRef = Rc::new(ListArray::new(
+        item(DataType::Int32),
+        OffsetBuffer::new(ScalarBuffer::from(vec![0, 1, 2])),
+        ints(&[1, 2, 3]),
+        None,
+    ));
+    let cast = cast_column(&list, &DataType::List(item(DataType::Int64)), &CastOptions::default())
+        .expect("a cast");
+    let cast = cast.as_any().downcast_ref::<ListArray>().expect("a list");
+    assert_eq!(cast.len(), 2);
+    assert_eq!(longs_of(cast.values()), vec![Some(1), Some(2)]);
+}
+
+fn list_view(
+    offsets: Vec<i32>,
+    sizes: Vec<i32>,
+    values: &[i32],
+    nulls: Option<Vec<bool>>,
+) -> ArrayRef {
+    Rc::new(ListViewArray::new(
+        item(DataType::Int32),
+        ScalarBuffer::from(offsets),
+        ScalarBuffer::from(sizes),
+        ints(values),
+        nulls.map(NullBuffer::from),
+    ))
+}
+
+fn cast_view(view: &ArrayRef) -> ListViewArray {
+    let cast =
+        cast_column(view, &DataType::ListView(item(DataType::Int64)), &CastOptions::default())
+            .expect("a cast");
+    cast.as_any().downcast_ref::<ListViewArray>().expect("a list view").clone()
+}
+
+#[test]
+fn list_views_keep_their_values_when_every_value_is_reached() {
+    // Dense rows, with a null and an empty row between them.
+    let dense = list_view(
+        vec![0, 0, 2, 2],
+        vec![2, 0, 0, 1],
+        &[1, 2, 3],
+        Some(vec![true, true, false, true]),
+    );
+    let cast = cast_view(&dense);
+    assert_eq!(longs_of(cast.values()), vec![Some(1), Some(2), Some(3)]);
+    assert_eq!(cast.value_offsets(), &[0, 0, 2, 2]);
+    // Rows out of order whose ranges together cover every value.
+    let reversed = list_view(vec![2, 0], vec![1, 2], &[1, 2, 3], None);
+    let cast = cast_view(&reversed);
+    assert_eq!(longs_of(cast.values()), vec![Some(1), Some(2), Some(3)]);
+    assert_eq!(cast.value_offsets(), &[2, 0]);
+}
+
+#[test]
+fn list_views_drop_the_values_no_valid_row_reaches() {
+    let sparse =
+        list_view(vec![0, 1, 3], vec![1, 1, 1], &[1, 2, 3, 4], Some(vec![true, false, true]));
+    let cast = cast_view(&sparse);
+    assert_eq!(longs_of(cast.values()), vec![Some(1), Some(4)]);
+    assert_eq!(cast.value_offsets(), &[0, 0, 1]);
+    assert_eq!(cast.value_sizes(), &[1, 0, 1]);
+    assert!(cast.is_null(1));
+}
+
+#[test]
+fn map_entries_of_another_shape_need_no_struct_cast() {
+    let three = field(
+        "entries",
+        structure(vec![
+            field("key", DataType::Utf8, false),
+            field("value", DataType::Int32, true),
+            field("extra", DataType::Int32, true),
+        ]),
+        false,
+    );
+    let flat = field("entries", DataType::Int32, false);
+    let normal = map_of(DataType::Utf8, structure(vec![field("v", DataType::Int32, true)]));
+    for entries in [three, flat] {
+        let odd = DataType::Map(Rc::new(entries), false);
+        assert!(!requires_nested_struct_cast(&odd, &normal), "{odd}");
+        assert!(!requires_nested_struct_cast(&normal, &odd), "{odd}");
+    }
+    // Fixed-size lists of other sizes are cast as they are.
+    let fixed = |size| {
+        DataType::FixedSizeList(item(structure(vec![field("x", DataType::Int32, true)])), size)
+    };
+    assert!(!requires_nested_struct_cast(&fixed(2), &fixed(3)));
+    assert!(requires_nested_struct_cast(&fixed(2), &fixed(2)));
+}
+
+#[test]
+fn a_required_map_key_field_may_become_nullable() {
+    let key =
+        |nullable| map_of(structure(vec![field("a", DataType::Int32, nullable)]), DataType::Int32);
+    assert_eq!(check(&key(false), &key(true)), Ok(()));
 }

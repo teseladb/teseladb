@@ -119,3 +119,47 @@ fn a_null_in_a_comparison_gives_a_null_and_not_false() {
     let out = out.as_any().downcast_ref::<BooleanArray>().expect("booleans");
     assert_eq!(out.iter().collect::<Vec<_>>(), vec![Some(false), None, Some(true)]);
 }
+
+#[test]
+#[expect(deprecated, reason = "the statistics of expressions are the original's deprecated ones")]
+fn the_statistics_of_an_operation_without_a_rule_of_its_own_are_only_summaries() {
+    use teseladb_columns::datatypes::{DataType, Field};
+    use teseladb_sqlplan::common::ScalarValue;
+    use teseladb_sqlplan::expr_common::interval_arithmetic::Interval;
+    use teseladb_sqlplan::expr_common::statistics::Distribution;
+
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Float64, true),
+        Field::new("b", DataType::Float64, true),
+        Field::new("i", DataType::Int64, true),
+        Field::new("j", DataType::Int64, true),
+    ]);
+    let float = |v: f64| ScalarValue::Float64(Some(v));
+    let gaussian = Distribution::new_gaussian(float(1.0), float(2.0)).expect("a gaussian");
+    let product = binary(
+        col("a", &schema).expect("a"),
+        Operator::Multiply,
+        col("b", &schema).expect("b"),
+        &schema,
+    )
+    .expect("a * b");
+    // The product of two gaussians is not a gaussian: only its moments remain.
+    let statistics = product.evaluate_statistics(&[&gaussian, &gaussian]).expect("statistics");
+    assert!(matches!(statistics, Distribution::Generic(_)), "{statistics:?}");
+    let ints = |lower: i64, upper: i64| {
+        Distribution::new_uniform(
+            Interval::try_new(ScalarValue::Int64(Some(lower)), ScalarValue::Int64(Some(upper)))
+                .expect("an interval"),
+        )
+        .expect("a uniform")
+    };
+    let bits = binary(
+        col("i", &schema).expect("i"),
+        Operator::BitwiseAnd,
+        col("j", &schema).expect("j"),
+        &schema,
+    )
+    .expect("i & j");
+    let statistics = bits.evaluate_statistics(&[&ints(1, 4), &ints(2, 8)]);
+    assert!(matches!(statistics, Ok(Distribution::Generic(_)) | Err(_)), "{statistics:?}");
+}

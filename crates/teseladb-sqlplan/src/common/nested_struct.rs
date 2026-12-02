@@ -520,11 +520,12 @@ fn cast_map_column(
         .map_err(|error| error.context("While casting Map keys"))?;
     let cast_values = cast_column(source_map.values(), target_value.data_type(), cast_options)
         .map_err(|error| error.context("While casting Map values"))?;
-    let Struct(target_fields) = target_entries.data_type() else {
-        unreachable!("validated Map entries must be Struct")
-    };
-    let cast_entries =
-        StructArray::try_new(target_fields.clone(), vec![cast_keys, cast_values], None)?;
+    // The validated entries are a struct of exactly these two fields.
+    let target_fields = teseladb_columns::datatypes::Fields::from(vec![
+        Rc::clone(target_key),
+        Rc::clone(target_value),
+    ]);
+    let cast_entries = StructArray::try_new(target_fields, vec![cast_keys, cast_values], None)?;
 
     Ok(Rc::new(MapArray::try_new(
         Rc::clone(target_entries),
@@ -844,19 +845,21 @@ fn validate_map_entries_field(entries: &Field) -> Result<(&FieldRef, &FieldRef)>
         return _plan_err!("Map entries field must be non-nullable");
     }
 
-    let Struct(fields) = entries.data_type() else {
-        return _plan_err!("Map entries field must be a struct");
-    };
-    if fields.len() != 2 {
-        return _plan_err!(
-            "Map entries struct must contain exactly two fields, found {}",
-            fields.len()
-        );
-    }
-    if fields[0].is_nullable() {
+    // Both callers come here only when `requires_nested_struct_cast` holds, which needs entries of two fields.
+    let (key, value) = map_entry_fields(entries)
+        .expect("a Map that needs a nested struct cast has entries of two fields");
+    if key.is_nullable() {
         return _plan_err!("Map key field must be non-nullable");
     }
-    Ok((&fields[0], &fields[1]))
+    Ok((key, value))
+}
+
+/// The key and value fields of a Map's entries, when they are a struct of two fields.
+fn map_entry_fields(entries: &Field) -> Option<(&FieldRef, &FieldRef)> {
+    match entries.data_type() {
+        Struct(fields) if fields.len() == 2 => Some((&fields[0], &fields[1])),
+        _ => None,
+    }
 }
 
 /// Validates that `source_type` can be cast to `target_type`, recursively
@@ -1027,19 +1030,13 @@ fn map_entries_require_nested_struct_cast(
     source_entries: &FieldRef,
     target_entries: &FieldRef,
 ) -> bool {
-    let (Struct(source_fields), Struct(target_fields)) =
-        (source_entries.data_type(), target_entries.data_type())
+    let (Some((source_key, source_value)), Some((target_key, target_value))) =
+        (map_entry_fields(source_entries), map_entry_fields(target_entries))
     else {
         return false;
     };
-
-    source_fields.len() == 2
-        && target_fields.len() == 2
-        && (requires_nested_struct_cast(source_fields[0].data_type(), target_fields[0].data_type())
-            || requires_nested_struct_cast(
-                source_fields[1].data_type(),
-                target_fields[1].data_type(),
-            ))
+    requires_nested_struct_cast(source_key.data_type(), target_key.data_type())
+        || requires_nested_struct_cast(source_value.data_type(), target_value.data_type())
 }
 
 /// Check if two field lists have at least one common field by name.

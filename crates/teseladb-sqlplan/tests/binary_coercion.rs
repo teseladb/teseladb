@@ -9,9 +9,15 @@ use teseladb_columns::array::new_empty_array;
 use teseladb_columns::compute::kernels::numeric::{
     add_wrapping, div, mul_wrapping, rem, sub_wrapping,
 };
-use teseladb_columns::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
+use teseladb_columns::datatypes::{
+    DataType, Field, Fields, IntervalUnit, TimeUnit, UnionFields, UnionMode,
+};
 use teseladb_sqlplan::expr::Operator;
-use teseladb_sqlplan::expr_common::type_coercion::binary::BinaryTypeCoercer;
+use teseladb_sqlplan::expr_common::type_coercion::binary::{
+    BinaryTypeCoercer, binary_numeric_coercion, binary_to_string_coercion, comparison_coercion,
+    comparison_coercion_with_session_timezone, decimal_coercion, like_coercion, regex_coercion,
+    string_coercion, try_type_union_resolution, type_union_coercion, type_union_resolution,
+};
 
 const OPERATORS: [Operator; 43] = [
     Operator::Eq,
@@ -89,6 +95,125 @@ fn types() -> Vec<DataType> {
         DataType::List(Rc::new(Field::new_list_field(DataType::Int32, true))),
         DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
     ]
+}
+
+/// The rarer types: narrow integers, more decimals and times, encoded values, nested values and unions.
+fn rarer_types() -> Vec<DataType> {
+    let item = |t: DataType| Rc::new(Field::new_list_field(t, true));
+    let run_ends = |t: DataType| {
+        DataType::RunEndEncoded(
+            Rc::new(Field::new("run_ends", DataType::Int32, false)),
+            Rc::new(Field::new("values", t, true)),
+        )
+    };
+    let entries = |key: DataType| {
+        Rc::new(Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                Field::new("key", key, false),
+                Field::new("value", DataType::Int32, true),
+            ])),
+            false,
+        ))
+    };
+    let mut all = types();
+    all.extend([
+        DataType::UInt8,
+        DataType::Int16,
+        DataType::UInt32,
+        DataType::Decimal64(12, 2),
+        DataType::Decimal128(38, 10),
+        DataType::Time32(TimeUnit::Millisecond),
+        DataType::Time64(TimeUnit::Microsecond),
+        DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        DataType::Duration(TimeUnit::Second),
+        DataType::Interval(IntervalUnit::DayTime),
+        DataType::FixedSizeBinary(4),
+        DataType::LargeBinary,
+        DataType::BinaryView,
+        DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int64)),
+        DataType::Dictionary(Box::new(DataType::Int16), Box::new(DataType::Float64)),
+        DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::LargeUtf8)),
+        run_ends(DataType::Int64),
+        run_ends(DataType::Utf8),
+        DataType::LargeList(item(DataType::Int64)),
+        DataType::FixedSizeList(item(DataType::Int32), 2),
+        DataType::FixedSizeList(item(DataType::Int64), 3),
+        DataType::ListView(item(DataType::Int32)),
+        DataType::Struct(Fields::from(vec![Field::new("a", DataType::Int32, true)])),
+        DataType::Struct(Fields::from(vec![Field::new("b", DataType::Int64, true)])),
+        DataType::Map(entries(DataType::Utf8), false),
+        DataType::Map(entries(DataType::LargeUtf8), false),
+        DataType::Union(
+            UnionFields::try_new(vec![0], vec![Field::new("u", DataType::Int32, true)])
+                .expect("union fields"),
+            UnionMode::Sparse,
+        ),
+    ]);
+    all
+}
+
+#[test]
+fn every_coercion_over_every_pair_of_the_rarer_types_answers_without_failing() {
+    let all = rarer_types();
+    let mut typed = 0;
+    for lhs in &all {
+        for rhs in &all {
+            for op in OPERATORS {
+                let coercer = BinaryTypeCoercer::new(lhs, &op, rhs);
+                if coercer.get_result_type().is_ok() && coercer.get_input_types().is_ok() {
+                    typed += 1;
+                }
+            }
+            let pair = [lhs.clone(), rhs.clone()];
+            let answers = [
+                comparison_coercion(lhs, rhs),
+                comparison_coercion_with_session_timezone(lhs, rhs, Some("+01:00")),
+                type_union_coercion(lhs, rhs),
+                binary_numeric_coercion(lhs, rhs),
+                decimal_coercion(lhs, rhs),
+                like_coercion(lhs, rhs),
+                regex_coercion(lhs, rhs),
+                string_coercion(lhs, rhs),
+                binary_to_string_coercion(lhs, rhs),
+                type_union_resolution(&pair),
+            ];
+            // Every coercion of a type with itself, where there is one, keeps a type of the same kind.
+            if lhs == rhs
+                && let Some(common) = &answers[0]
+            {
+                assert_eq!(std::mem::discriminant(common), std::mem::discriminant(lhs), "{lhs}");
+            }
+            let _ = try_type_union_resolution(&pair);
+        }
+    }
+    assert!(typed > 3000, "{typed} expressions typed");
+}
+
+#[test]
+fn narrow_integers_and_encoded_numbers_take_the_narrowest_common_type() {
+    let int8 = DataType::Int8;
+    let uint8 = DataType::UInt8;
+    assert_eq!(result(&int8, Operator::Plus, &int8), Ok(int8.clone()));
+    assert_eq!(result(&uint8, Operator::Plus, &uint8), Ok(uint8.clone()));
+    assert_eq!(result(&DataType::Null, Operator::Plus, &int8), Ok(int8.clone()));
+    assert_eq!(result(&DataType::Int16, Operator::BitwiseAnd, &uint8), Ok(DataType::Int16));
+    assert_eq!(result(&uint8, Operator::BitwiseOr, &DataType::Null), Ok(uint8.clone()));
+    let float_dict = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Float64));
+    assert!(result(&float_dict, Operator::BitwiseAnd, &float_dict).is_err());
+    let long_dict = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int64));
+    assert_eq!(result(&DataType::Int32, Operator::Plus, &long_dict), Ok(DataType::Int64));
+    let decimal = DataType::Decimal128(10, 2);
+    assert_eq!(result(&DataType::Null, Operator::Plus, &decimal), Ok(DataType::Decimal128(11, 2)));
+    assert_eq!(result(&decimal, Operator::Plus, &DataType::Null), Ok(DataType::Decimal128(11, 2)));
+    assert!(result(&DataType::Decimal64(12, 2), Operator::Plus, &DataType::Int32).is_ok());
+    let union = DataType::Union(
+        UnionFields::try_new(vec![0], vec![Field::new("u", DataType::Int32, true)])
+            .expect("union fields"),
+        UnionMode::Sparse,
+    );
+    assert_eq!(comparison_coercion(&union, &DataType::Int64), Some(DataType::Int64));
+    assert_eq!(comparison_coercion(&DataType::Int64, &union), Some(DataType::Int64));
 }
 
 fn kernel(op: Operator, lhs: &DataType, rhs: &DataType) -> Option<DataType> {

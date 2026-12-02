@@ -845,10 +845,8 @@ impl DFSchema {
             );
         }
 
-        // Remove the trailing newline
-        if result.ends_with('\n') {
-            result.pop();
-        }
+        // Remove the trailing newline: "root" and every field end their line.
+        result.pop();
 
         result
     }
