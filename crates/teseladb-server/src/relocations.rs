@@ -116,8 +116,10 @@ pub struct Handover {
     pub group: GroupId,
     /// The core that hands it over.
     pub from: u16,
-    /// Its Raft state, its state and the entries past it.
-    pub imp: GroupImport,
+    /// Its Raft state, its state and the entries past it; `None` for a range born from a cut
+    /// that never started on that core (007 FR-040): its files hold all of it, and the
+    /// target core starts it from them as its parent's core would have.
+    pub imp: Option<GroupImport>,
     /// Its local keys and data intervals.
     pub intervals: Intervals,
     /// The SST files of those intervals the export wrote, when the cores do not share a file
@@ -233,6 +235,13 @@ pub struct Relocations {
     link: bool,
     /// When this core next looks for replicas whose move is over ([`OVER_EVERY`]).
     over_at: Nanos,
+    /// The ranges of `out` born here from a cut for another core, which never started here
+    /// (007 FR-040), with their target core and intervals: their files go without a
+    /// group.
+    born: BTreeMap<GroupId, (u16, Intervals)>,
+    /// Those that their target core took, with their intervals: this core drops them once
+    /// Group 0 has the range on that core, when the target core's copy is in its log.
+    born_sent: BTreeMap<GroupId, Intervals>,
 }
 
 /// The removals of the names of `linked` files, of their history files and of their value files
@@ -284,6 +293,8 @@ impl Relocations {
             resend_at: BTreeMap::new(),
             link: false,
             over_at: Nanos::ZERO,
+            born: BTreeMap::new(),
+            born_sent: BTreeMap::new(),
         }
     }
 
@@ -388,6 +399,22 @@ impl Relocations {
         );
     }
 
+    /// [`Relocations::told`] of an export, with the requests its LSM had queued when it was
+    /// asked (exports, ingestions, clearings): the log tells how long each export waited and
+    /// behind what (lane STOR3).
+    fn told_queued(&self, msg: &str, g: GroupId, other: u16, (e, i, c): (usize, usize, usize)) {
+        count_move(msg);
+        let core = self.core;
+        let attr = format!(
+            "{{\"range\":{},\"core\":{core},\"other\":{other},\"queued\":[{e},{i},{c}]}}",
+            g.0
+        );
+        crate::log::defer_at(
+            crate::log::Level::Info,
+            crate::log::Pending { id: 0, msg: msg.to_owned(), attr },
+        );
+    }
+
     fn file_id(&mut self) -> FileId {
         let id = FileId(FILE_BASE + self.next_file % FILE_SPAN);
         self.next_file = self.next_file.wrapping_add(1);
@@ -444,13 +471,16 @@ impl Relocations {
         // over (`relocate::step` gives `Hand`).
         for (g, target, intervals, at) in halted {
             let dir = self.name("out", g);
+            let queued = lsm.borrow().queued();
             let jobs = intervals
                 .iter()
                 .map(|(start, end)| self.export(lsm, (start, end), NEWEST, &dir))
                 .collect();
             self.out.insert(g, Out::Exporting { target, jobs, files: Vec::new(), at });
-            self.told("a range leaves this core: exporting it", g, target);
+            self.told_queued("a range leaves this core: exporting it", g, target, queued);
         }
+        self.export_born(replicas, lsm);
+        self.drop_born(replicas, lsm);
         self.export_ahead(core, replicas, lsm);
         self.cut(core, replicas, now);
         self.send_read(core, host, replicas);
@@ -488,13 +518,64 @@ impl Relocations {
             // Up to the mark of its last entry: what later entries write of the range's own
             // state is above it, and the new core writes it as it applies them.
             let (dir, mark) = (self.name("out", g), base.mark);
+            let queued = lsm.borrow().queued();
             let jobs = intervals
                 .iter()
                 .map(|(start, end)| self.export(lsm, (start, end), mark, &dir))
                 .collect();
             self.out.insert(g, Out::Exporting { target, jobs, files: Vec::new(), at: base.index });
             self.ahead.insert(g, Ahead { base, intervals });
-            self.told("a range leaves this core: exporting it while it runs", g, target);
+            let msg = "a range leaves this core: exporting it while it runs";
+            self.told_queued(msg, g, target, queued);
+        }
+    }
+
+    /// The ranges born here from a cut that Group 0 moves to another core before they started
+    /// (007 FR-040): their two intervals, as the cut left them in this core's LSM, are
+    /// exported once and go to that core without a group, which starts the range from them.
+    /// Nothing writes them meanwhile: the parent no longer holds the keys, and the range never
+    /// runs here.
+    fn export_born(&mut self, replicas: &mut Replicas, lsm: &RefCell<Lsm>) {
+        // An export or a read of their files that failed goes again.
+        let again: Vec<(GroupId, u16, Intervals)> = self
+            .born
+            .iter()
+            .filter(|(g, _)| !self.out.contains_key(g))
+            .map(|(g, (target, intervals))| (*g, *target, intervals.clone()))
+            .collect();
+        for (g, target, intervals) in replicas.take_born_away().into_iter().chain(again) {
+            if self.out.contains_key(&g) {
+                continue;
+            }
+            let dir = self.name("out", g);
+            let queued = lsm.borrow().queued();
+            let jobs = intervals
+                .iter()
+                .map(|(start, end)| self.export(lsm, (start, end), NEWEST, &dir))
+                .collect();
+            self.out.insert(g, Out::Exporting { target, jobs, files: Vec::new(), at: 0 });
+            self.born.insert(g, (target, intervals));
+            self.told_queued("a range leaves this core: exporting it", g, target, queued);
+        }
+    }
+
+    /// Drops what this core holds of the ranges born here for another core, once Group 0 has
+    /// each on its target core: the target core's leader applied its `Relocate` then, so its
+    /// copy is in that core's log, and a restart of the node finds it there.
+    fn drop_born(&mut self, replicas: &Replicas, lsm: &RefCell<Lsm>) {
+        let core = self.core;
+        let placed = |g: &GroupId| match replicas.placed(*g) {
+            Some((c, moving)) => (c != core && !moving).then_some(true),
+            // Gone from Group 0: nothing here is dropped, compactions and clearings find it.
+            None => Some(false),
+        };
+        let done: Vec<(GroupId, bool)> =
+            self.born_sent.keys().filter_map(|g| placed(g).map(|drop| (*g, drop))).collect();
+        for (g, drop) in done {
+            let Some(intervals) = self.born_sent.remove(&g) else { continue };
+            if drop {
+                lsm.borrow_mut().drop_range(g, replicas.held_of(intervals));
+            }
         }
     }
 
@@ -630,6 +711,11 @@ impl Relocations {
                 Some(Out::Read { target, at, .. }) => (*target, *at),
                 _ => continue,
             };
+            // Born here for another core: its files are all of it, with no group to close.
+            if self.born.contains_key(&g) {
+                self.hand_born(g);
+                continue;
+            }
             if let Some(a) = self.ahead.get(&g) {
                 // Exported while it ran: it goes once it stopped at its cut, with the entries
                 // applied since. A range whose bounds or target moved meanwhile, or whose log
@@ -702,7 +788,18 @@ impl Relocations {
             return;
         };
         self.told("a range leaves this core: handed over", g, target);
-        let h = Handover { group: g, from: self.core, imp, intervals, files, linked };
+        let h = Handover { group: g, from: self.core, imp: Some(imp), intervals, files, linked };
+        self.msgs.push((target, RelocateMsg::Handover(Box::new(h))));
+    }
+
+    /// Hands range `g`, born here for another core, with the files read of it: its local keys
+    /// and its data as the cut left them (007 FR-040).
+    fn hand_born(&mut self, g: GroupId) {
+        let Some((_, intervals)) = self.born.get(&g).cloned() else { return };
+        let Some(Out::Read { target, files, linked, .. }) = self.out.remove(&g) else { return };
+        self.out.insert(g, Out::Sent { intervals: intervals.clone() });
+        self.told("a range leaves this core: handed over", g, target);
+        let h = Handover { group: g, from: self.core, imp: None, intervals, files, linked };
         self.msgs.push((target, RelocateMsg::Handover(Box::new(h))));
     }
 
@@ -779,10 +876,26 @@ impl Relocations {
     ) {
         match msg {
             RelocateMsg::Handover(h) => self.handover(core, lsm, h),
-            RelocateMsg::Imported { group } => {
-                if let Some(Out::Sent { intervals }) = self.out.remove(&group) {
+            RelocateMsg::Imported { group } => match self.out.remove(&group) {
+                // Born here for that core: nothing of it runs here, and what this core holds of
+                // it goes once Group 0 has it there.
+                Some(Out::Sent { intervals }) if self.born.remove(&group).is_some() => {
+                    self.told("a range leaves this core: taken", group, self.core);
+                    self.born_sent.insert(group, intervals);
+                }
+                Some(Out::Sent { intervals }) => {
                     self.out.insert(group, Out::Imported { intervals });
                     self.retire(core, replicas);
+                }
+                Some(other) => {
+                    self.out.insert(group, other);
+                }
+                None => {}
+            },
+            RelocateMsg::Failed { group } if self.born.contains_key(&group) => {
+                // Its files go again, from a new export.
+                if matches!(self.out.get(&group), Some(Out::Sent { .. })) {
+                    self.out.remove(&group);
                 }
             }
             RelocateMsg::Failed { group } => match self.out.remove(&group) {
@@ -870,7 +983,8 @@ impl Relocations {
     }
 
     fn ingest(&mut self, lsm: &RefCell<Lsm>, h: Box<Handover>, refs: Vec<FileRef>) {
-        let (g, index) = (h.group, h.imp.index);
+        // A range born from a cut has applied nothing of its own log yet.
+        let (g, index) = (h.group, h.imp.as_ref().map_or(0, |i| i.index));
         let job = lsm.borrow_mut().ingest_range(refs.clone(), h.intervals.clone(), (g, index));
         self.inbound.insert(g, In::Ingesting { h, refs, job });
     }
@@ -894,6 +1008,7 @@ impl Relocations {
             return Ok(());
         }
         let (target, all) = (*target, std::mem::take(files));
+        self.told("a range leaves this core: exported", g, target);
         // The files linked whole are not read: their names go to the target core (FR-033).
         // Where the cores share a file system the files the export wrote go the same way: the
         // target core ingests them where they are, without this core reading them whole into
@@ -937,9 +1052,18 @@ impl Relocations {
             self.ops.extend(unlink(&refs).map(|op| (op, Tag::Cleanup)));
         }
         match r {
+            // A range born from a cut on that core (007 FR-040): its files are all of
+            // it. The node's hosting lists it here, and `Replicas::open` starts it from them as
+            // its parent's core would have, a range born from that parent.
+            Ok(()) if h.imp.is_none() => {
+                self.told("a range arrived on this core: imported", g, h.from);
+                self.hosting.add(g, self.core);
+                self.msgs.push((h.from, RelocateMsg::Imported { group: g }));
+            }
             Ok(()) => {
                 let from = h.from;
-                match core.import_group(g, h.imp) {
+                let Some(imp) = h.imp else { return Ok(()) };
+                match core.import_group(g, imp) {
                     Ok(()) => {
                         self.inbound.insert(g, In::Importing { from });
                     }
@@ -1238,6 +1362,26 @@ mod tests {
         fn set(&mut self, relocations: &BTreeMap<GroupId, (u16, u64)>) {
             for c in &mut self.cores {
                 c.set(relocations);
+            }
+        }
+
+        /// Group 0's ranges as `ranges` has them, on both cores.
+        fn set_ranges(&mut self, ranges: &Ranges) {
+            for c in &mut self.cores {
+                c.r.set(ranges);
+                c.rel.set_intents(&ranges.relocations);
+                c.host.set_moving(c.rel.leaving());
+            }
+        }
+
+        /// A turn in which the leaders also carry out their duties ([`Replicas::lead`]), with
+        /// their Group 0 commands kept with the others.
+        fn lead_turn(&mut self) {
+            self.turn(&mut [Fault::None; 2]);
+            for c in &mut self.cores {
+                let lsm = c.lsm.clone();
+                let cmds = c.r.lead(&mut c.core, &mut c.host, &lsm.borrow(), self.now);
+                c.group0.extend(cmds);
             }
         }
 
@@ -1625,7 +1769,7 @@ mod tests {
         let h = Handover {
             group: G,
             from: 1,
-            imp,
+            imp: Some(imp),
             intervals: Vec::new(),
             files: Vec::new(),
             linked: Vec::new(),
@@ -1648,7 +1792,7 @@ mod tests {
         Box::new(Handover {
             group: g,
             from: 0,
-            imp,
+            imp: Some(imp),
             intervals: vec![(vec![1], vec![4])],
             files,
             linked: Vec::new(),
@@ -2023,6 +2167,134 @@ mod tests {
             matches!(c.rel.out.get(&G), Some(Out::Exporting { at, .. }) if *at == applied),
             "exported again, at the state it goes with"
         );
+    }
+
+    /// 007 FR-040: the new half of a cut that Group 0 records for another core (its move
+    /// recorded with the split's completion) never starts on its parent's core. That core
+    /// exports the half's local keys and data from the files of the cut, once, and the target
+    /// core starts it from them; the parent's core drops them once Group 0 has the half there.
+    /// Started on the parent's core and then moved, every new collection's partitions were cut
+    /// and exported from one core, two moves each, and the writes of a range between its
+    /// hand-over and its import were refused (`tables_made_in_a_row`, lanes STOR and STOR2).
+    /// The range born from the cut of `G` at `[3]` in the tests of FR-040.
+    const HALF: GroupId = GroupId(2);
+    /// A key of `HALF`.
+    const UPPER: &[u8] = &[3, b'x'];
+
+    /// Group 0's descriptors of `G` and `HALF` once the cut is completed, `HALF` on `core`.
+    fn cut_descs(core: u16) -> Vec<RangeDesc> {
+        let mut left = desc();
+        left.end = vec![3];
+        left.generation = 2;
+        let mut half = desc();
+        half.group = HALF;
+        half.start = vec![3];
+        half.core = core;
+        vec![left, half]
+    }
+
+    /// A node whose range `G`, with `UPPER` past `[3]`, applied the cut Group 0 recorded at
+    /// `[3]` into `HALF`, and Group 0's completion of it, with `HALF`'s move to core 1.
+    fn cut_for_core_one() -> Node {
+        let mut n = Node::new();
+        let value = [7u8; 64];
+        let w = [EntryWrite { key: UPPER, kind: Kind::Put, value: &value }];
+        let ts = Hlc { physical: 2, logical: 0 };
+        n.cores[0].lsm.borrow_mut().write_entry(GroupId(90), 2, ts, &w).unwrap();
+        let mut parent = desc();
+        parent.pending_split = Some(vec![3]);
+        let splits = BTreeMap::from([(G, HALF)]);
+        n.set_ranges(&Ranges { descs: vec![parent], splits, ..Ranges::default() });
+        let cut = |n: &Node| {
+            n.cores[0].group0.iter().any(|c| matches!(c, Group0Command::CompleteSplit { .. }))
+        };
+        for _ in 0..3_000 {
+            if cut(&n) {
+                break;
+            }
+            n.lead_turn();
+        }
+        assert!(cut(&n), "the leader cuts");
+        n.set_born_move();
+        n
+    }
+
+    impl Node {
+        /// Group 0 completed the cut of `G` with `HALF`'s move to core 1.
+        fn set_born_move(&mut self) {
+            let relocations = BTreeMap::from([(HALF, (1, 9))]);
+            self.set_ranges(&Ranges { descs: cut_descs(0), relocations, ..Ranges::default() });
+        }
+
+        /// Runs until core 1 leads `HALF` and asks to complete its move; `HALF` never runs on
+        /// core 0 meanwhile.
+        fn born_on_one(&mut self) {
+            let completes = Group0Command::CompleteRelocate { group: HALF, core: 1 };
+            for _ in 0..3_000 {
+                let c0 = &self.cores[0];
+                assert!(c0.core.store().group(HALF).is_none(), "it never starts on core 0");
+                let c1 = &self.cores[1];
+                let done = c1.r.is_open(HALF)
+                    && c1.core.status(HALF).is_some_and(|s| s.role == Role::Leader)
+                    && c1.group0.contains(&completes);
+                if done {
+                    return;
+                }
+                self.lead_turn();
+            }
+            panic!("core 1 never led the half");
+        }
+    }
+
+    #[test]
+    fn a_half_born_for_another_core_starts_there_from_the_files_of_its_cut_exported_once() {
+        let mut n = cut_for_core_one();
+        n.born_on_one();
+        assert_eq!(n.handed, [1, 0], "its files were handed over once");
+        assert!(n.cores[1].holds(UPPER), "with its data");
+        assert!(n.cores[0].holds(UPPER), "kept on core 0 until Group 0 has the half on core 1");
+        // Group 0 has it on core 1: core 0 drops what it held of it.
+        n.set_ranges(&Ranges { descs: cut_descs(1), ..Ranges::default() });
+        for _ in 0..50 {
+            n.lead_turn();
+        }
+        assert!(!n.cores[0].holds(UPPER), "dropped on core 0");
+        assert!(n.cores[1].holds(UPPER));
+        assert_eq!(n.handed, [1, 0]);
+    }
+
+    /// A node that stops while core 1 ingests the half's files, before it started the half,
+    /// finds the half again on core 0, never started: core 0 hands its files over once more,
+    /// and core 1 clears whatever it ingested before and takes them (007 FR-040).
+    #[test]
+    fn a_half_born_for_another_core_is_handed_over_again_after_a_restart() {
+        let mut n = cut_for_core_one();
+        let ingesting =
+            |n: &Node| matches!(n.cores[1].rel.inbound.get(&HALF), Some(In::Ingesting { .. }));
+        for _ in 0..3_000 {
+            if ingesting(&n) {
+                break;
+            }
+            n.lead_turn();
+        }
+        assert!(ingesting(&n), "core 1 ingests the files");
+        let disks = n.cores.map(|c| {
+            c.lsm.borrow_mut().flush();
+            let Core { mut disk, lsm, .. } = c;
+            for _ in 0..20 {
+                let _ = lsm.borrow_mut().run_io(&mut disk, Nanos::ZERO);
+            }
+            disk
+        });
+        let hosting = Hosting::default();
+        let [d0, d1] = disks;
+        let cores = [Core::start(0, d0, &hosting), Core::start(1, d1, &hosting)];
+        let mut n = Node { cores, hosting, now: Nanos::ZERO, hold_back: false, handed: [0; 2] };
+        assert!(n.hosting.single(HALF).is_none(), "no core started it");
+        n.set_born_move();
+        n.born_on_one();
+        assert_eq!(n.handed, [1, 0], "core 0 handed it over again");
+        assert!(n.cores[1].holds(UPPER));
     }
 
     #[test]

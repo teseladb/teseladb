@@ -13,7 +13,7 @@ use crate::group0::{
     Group0Sm, SNAPSHOT_VERSION, SNAPSHOT_VERSION_WITHOUT_ARCHIVE,
     SNAPSHOT_VERSION_WITHOUT_ARCHIVE_KEYS, SNAPSHOT_VERSION_WITHOUT_DB_MARKS,
     SNAPSHOT_VERSION_WITHOUT_DROPPED_AT, SNAPSHOT_VERSION_WITHOUT_NODE_VOTING,
-    SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS,
+    SNAPSHOT_VERSION_WITHOUT_SPLIT_CORES, SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS,
 };
 use crate::tenants::TenantLimits;
 
@@ -139,6 +139,8 @@ pub fn all_read_entry(sm: &Group0Sm, cmd: &Group0Command) -> bool {
         // Kind 34 came with format 25, kind 35 with format 26.
         Group0Command::SetNodeVoting { .. } => all_run(sm, SNAPSHOT_VERSION_WITHOUT_ARCHIVE_KEYS),
         Group0Command::ArchiveKey { .. } => all_run(sm, SNAPSHOT_VERSION_WITHOUT_DROPPED_AT),
+        // Kind 36 came with format 28 (007 FR-040).
+        Group0Command::SplitRangeTo { .. } => all_run(sm, SNAPSHOT_VERSION),
         // The limits' last byte was a `bool`: the archive and SQL switches give it values a node
         // of the version before refuses.
         Group0Command::SetTenantLimits { limits, .. } if switched(limits) => {
@@ -171,9 +173,9 @@ pub fn restore_format(catalog: &Catalog, security: Option<&RestoredSecurity>) ->
         // format's nodes decode a restore that carries them.
         // So do the cluster parameters, after them.
         (_, Some(s)) if !catalog.fields.is_empty() || !s.parameters.is_empty() => {
-            Some(SNAPSHOT_VERSION)
+            Some(SNAPSHOT_VERSION_WITHOUT_SPLIT_CORES)
         }
-        (_, Some(s)) if !s.archive_keys.is_empty() => Some(SNAPSHOT_VERSION),
+        (_, Some(s)) if !s.archive_keys.is_empty() => Some(SNAPSHOT_VERSION_WITHOUT_SPLIT_CORES),
         _ if !catalog.sql_schemas.is_empty() => Some(SNAPSHOT_VERSION_WITHOUT_NODE_VOTING),
         (true, _) => Some(SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS),
         _ if tenants_switched => Some(SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS),

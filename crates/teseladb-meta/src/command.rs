@@ -57,6 +57,8 @@ pub mod kind {
     pub const SET_NODE_VOTING: u16 = 34;
     /// [`super::Group0Command::ArchiveKey`].
     pub const ARCHIVE_KEY: u16 = 35;
+    /// [`super::Group0Command::SplitRangeTo`].
+    pub const SPLIT_RANGE_TO: u16 = 36;
     /// [`super::Group0Command::Catalog`].
     pub const CATALOG: u16 = 40;
     /// [`super::Group0Command::Indexes`].
@@ -283,6 +285,18 @@ pub enum Group0Command {
         group: GroupId,
         /// First key of the new range.
         at: Vec<u8>,
+    },
+    /// [`Group0Command::SplitRange`] whose new range is born on core `core` of every node (007
+    /// FR-040): `CompleteSplit` records its move to that core in the same entry, and each
+    /// node takes it there from the files of the cut, without starting it on the parent's core.
+    /// Kind 36 came with Group 0's format 28: proposed only once every node reads it.
+    SplitRangeTo {
+        /// Range.
+        group: GroupId,
+        /// First key of the new range.
+        at: Vec<u8>,
+        /// The core the new range is born on.
+        core: u16,
     },
     /// The split is cut at `at_index` of the range: Group 0 creates the new range `[at, end)`.
     CompleteSplit {
@@ -511,6 +525,7 @@ impl Group0Command {
             Group0Command::ReplicasSettled { .. } => kind::REPLICAS_SETTLED,
             Group0Command::SetLeaderHint { .. } => kind::SET_LEADER_HINT,
             Group0Command::SplitRange { .. } => kind::SPLIT_RANGE,
+            Group0Command::SplitRangeTo { .. } => kind::SPLIT_RANGE_TO,
             Group0Command::CompleteSplit { .. } => kind::COMPLETE_SPLIT,
             Group0Command::MergeRanges { .. } => kind::MERGE_RANGES,
             Group0Command::CompleteMerge { .. } => kind::COMPLETE_MERGE,
@@ -595,6 +610,9 @@ impl Group0Command {
             }
             Group0Command::SplitRange { group, at } => {
                 e.u64(group.0).bytes(at);
+            }
+            Group0Command::SplitRangeTo { group, at, core } => {
+                e.u64(group.0).bytes(at).u16(*core);
             }
             Group0Command::CompleteSplit { group, at, at_index } => {
                 e.u64(group.0).bytes(at).u64(*at_index);
@@ -731,6 +749,11 @@ impl Group0Command {
             kind::SPLIT_RANGE => {
                 Group0Command::SplitRange { group: GroupId(d.u64()?), at: d.bytes()?.to_vec() }
             }
+            kind::SPLIT_RANGE_TO => Group0Command::SplitRangeTo {
+                group: GroupId(d.u64()?),
+                at: d.bytes()?.to_vec(),
+                core: d.u16()?,
+            },
             kind::COMPLETE_SPLIT => Group0Command::CompleteSplit {
                 group: GroupId(d.u64()?),
                 at: d.bytes()?.to_vec(),

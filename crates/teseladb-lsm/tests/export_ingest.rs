@@ -175,6 +175,41 @@ fn an_ingestion_waits_for_a_request_over_its_keys_queued_before_it() {
 /// before them once it slows the writers (lane STOR: each export waits for the flush of what was written before
 /// it, one more file of level 0 each; with requests always queued no compaction ran, level 0 reached 350 files,
 /// writes were refused as overloaded and every export read hundreds of files).
+/// An export does not wait while the compaction of a pressed level 0 waits for its pace: that compaction goes
+/// before the exports while it has budget to spend, and sets aside for them while it has none (lane STOR3: with
+/// the new half of every partition cut exported from the files of its cut, the exports of a core stopped for 34
+/// to 63 s at a time behind such a compaction, and the half served nothing until its export ended).
+#[test]
+fn an_export_does_not_wait_for_a_pressed_compaction_out_of_budget() {
+    // Next to nothing a second, and time stands still: the compaction spends its first budget and waits.
+    let cfg = LsmConfig { compaction_bytes_per_sec: 1, ..small() };
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&cfg, &mut disk);
+    let mut index = 0;
+    while lsm.metrics().level_files[0] < cfg.l0_slow + 2 {
+        for i in 0..64u64 {
+            index += 1;
+            let v = vec![(i % 251) as u8; 512];
+            lsm.put(GroupId(10 + i), index, &key(index), ts(10, 0), &v).unwrap();
+        }
+        lsm.flush();
+        for _ in 0..200 {
+            step(&mut lsm, &mut disk);
+        }
+    }
+    index += 1;
+    lsm.put(G, index, b"x1", ts(10, 0), b"value").unwrap();
+    let asked = lsm.export(b"x", b"y", ts(20, 0), "pressed".into());
+    let mut ended = None;
+    for i in 0..2_000u32 {
+        if step(&mut lsm, &mut disk).contains(&asked) {
+            ended = Some(i);
+            break;
+        }
+    }
+    assert!(ended.is_some(), "the export never ended");
+}
+
 #[test]
 fn level_zero_is_compacted_while_exports_keep_coming() {
     let cfg = LsmConfig { compaction_bytes_per_sec: 1 << 40, ..small() };
