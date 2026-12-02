@@ -12,6 +12,10 @@ use crate::compaction::{CompactJob, JOB_TOKEN};
 use crate::error::LsmError;
 use crate::jobs::{FlushJob, Next};
 
+/// The disk operations the background job takes between two flushes while memtables wait for
+/// theirs: a flush lets the job go on, and the job lets the flushes go on.
+pub(crate) const BG_TURN_OPS: u32 = 8;
+
 /// What [`Lsm::poll_io_step`] gives.
 #[derive(Debug)]
 pub enum Polled {
@@ -71,6 +75,16 @@ impl Lsm {
                     self.flush_job = None;
                     self.step_ran.install = true;
                     self.install(*o);
+                    // Another memtable waits: the background job (the one in progress, or the
+                    // next) takes up to [`BG_TURN_OPS`] disk operations before the next flush
+                    // starts. Each flush started as soon as the last one ended, and with
+                    // memtables frozen faster than flushed (the node's relief for its log, every
+                    // export and drop) no job took a step for minutes: an export stood still for
+                    // 90 s and level 0 reached 534 files (lane STOR4).
+                    if self.version.memtables.len() >= 2 {
+                        self.bg_turn = BG_TURN_OPS;
+                        return Polled::More;
+                    }
                 }
             }
         }
@@ -107,14 +121,18 @@ impl Lsm {
             // A compaction that goes first still gives way to an export while it waits for its
             // pace: it spends its budget whenever it has some, and the export takes none of it
             // (lane STOR3: exports stopped 34 to 63 s behind a pressed compaction at its pace).
+            // Nor a compaction that goes first, unless an export was passed over enough
+            // ([`EXPORT_PASSES`](super::EXPORT_PASSES)): no export waits for good.
             let pressed = (self.compaction_first() && !self.paced_out(self.bg_job.as_ref()))
                 || self.clearing_ready();
+            let pressed = pressed && !self.export_due();
             if compacting && !pressed && self.parked.is_none() && self.export_waits() {
                 self.parked = self.bg_job.take();
             }
             if self.bg_job.is_none() {
                 let parked_paced = self.paced_out(self.parked.as_ref());
                 let pressed = (self.compaction_first() && !parked_paced) || self.clearing_ready();
+                let pressed = pressed && !self.export_due();
                 let job = match self.parked.is_some() {
                     // Only exports run ahead of it: another compaction, an ingestion or a
                     // clearing would change the files it reads or the levels it writes to.
@@ -123,6 +141,7 @@ impl Lsm {
                     false => self.schedule(),
                 };
                 let Some(job) = job else { return Polled::Idle };
+                self.count_pass(&job);
                 self.bg_job = Some(job);
             }
             // The compactions the embedder asked for run now, and so does the one they wait
@@ -161,6 +180,9 @@ impl Lsm {
                     }
                 }
             };
+            if matches!(next, Next::Op(_)) {
+                self.count_job_op();
+            }
             self.step_ran.job = self.bg_job.as_ref().map(|job| match job {
                 Job::Delete(_) => "delete",
                 Job::Rotate(_) => "rotate",
@@ -181,8 +203,38 @@ impl Lsm {
                     self.bg_job = None;
                     self.step_ran.install = true;
                     self.install(*o);
+                    // Its turn after a flush is over: the next flush goes before another job.
+                    if std::mem::take(&mut self.bg_turn) > 0 {
+                        return Polled::More;
+                    }
                 }
             }
+        }
+    }
+
+    /// Counts a disk operation of the background job for the request it serves ([`RequestTimes`](super::RequestTimes)):
+    /// an export, an ingestion or the compaction that makes room for it count for the request that started last, the
+    /// steps of the clearings and their resets for the clearings that take them.
+    fn count_job_op(&mut self) {
+        let clearing = match &self.bg_job {
+            Some(Job::Compact(c)) if c.is_clearing() => true,
+            Some(Job::Reset(_)) => true,
+            Some(Job::Compact(c)) if c.is_export() || c.is_for_ingest() => false,
+            Some(Job::Ingest(_)) => false,
+            _ => return,
+        };
+        if !clearing {
+            if let Some(r) = self.running.last_mut() {
+                r.ops = r.ops.saturating_add(1);
+            }
+            return;
+        }
+        let ids: Vec<u64> = match &self.bg_job {
+            Some(Job::Reset(_)) => self.running.last().map(|r| r.id).into_iter().collect(),
+            _ => self.stepping_ids(),
+        };
+        for r in self.running.iter_mut().filter(|r| ids.contains(&r.id)) {
+            r.ops = r.ops.saturating_add(1);
         }
     }
 
@@ -223,12 +275,14 @@ impl Lsm {
     /// As [`Lsm::poll_io`], with at most one step of background work (FR-030): a core asks once
     /// a turn and serves its requests between two steps.
     pub fn poll_io_step(&mut self, now: Nanos) -> Polled {
+        self.clock = now;
         self.step_ran = StepRan {
             bury: !self.graveyard.is_empty() || !self.tearing.is_empty(),
             ..StepRan::default()
         };
         self.bury();
         if let Some(op) = self.reader.pop_op() {
+            self.counters.ops_by_slot[0] += 1;
             return Polled::Op(op);
         }
         if self.reader.failure.is_some() || self.inflight.is_some() {
@@ -247,6 +301,29 @@ impl Lsm {
         self.held = self.hold && self.pressure() == Pressure::Normal;
         if self.held {
             return Polled::Idle;
+        }
+        // The background job has its turn between two flushes; one that waits (for its budget)
+        // gives it back.
+        // A new job starts in that turn only when one is asked for or level 0 slows the writers:
+        // an ordinary compaction waits for the memtables, as before.
+        if self.bg_turn > 0 {
+            let waits = self.bg_job.is_some()
+                || self.compaction_first()
+                || self.clearing_ready()
+                || self.front_ready() == Some(true);
+            if !waits {
+                self.bg_turn = 0;
+            }
+        }
+        if self.bg_turn > 0 {
+            match self.poll_background() {
+                Polled::Op(op) => {
+                    self.bg_turn = self.bg_turn.saturating_sub(1);
+                    return self.hand_out(Slot::Background, op);
+                }
+                Polled::More => return Polled::More,
+                Polled::Idle => self.bg_turn = 0,
+            }
         }
         match self.poll_flush() {
             Polled::Op(op) => return self.hand_out(Slot::Flush, op),
@@ -275,6 +352,11 @@ impl Lsm {
 
     /// Notes operation `op` of `slot` as the one in flight and gives it.
     fn hand_out(&mut self, slot: Slot, op: IoOp) -> Polled {
+        let i = match slot {
+            Slot::Flush => 1,
+            Slot::Background => 2,
+        };
+        self.counters.ops_by_slot[i] += 1;
         self.inflight = Some((slot, op.clone()));
         Polled::Op(op)
     }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use teseladb_keys::Hlc;
 use teseladb_types::GroupId;
 
-use super::{CLEARED, Job, Lsm, Request};
+use super::{CLEARED, EXPORT_PASSES, Job, Lsm, Request, Running, Stamps};
 use crate::compaction::{CompactJob, ExportSpec};
 use crate::gc::GcTable;
 use crate::ingest::{FileRef, IngestJob};
@@ -42,9 +42,65 @@ impl Lsm {
     fn clear(&mut self, range: GroupId, intervals: Vec<(Vec<u8>, Vec<u8>)>, compact: bool) -> u64 {
         let id = self.next_request;
         self.next_request += 1;
-        let needs = self.flush_mark();
-        self.requests.push_back(Request::Clear { id, range, intervals, compact, needs });
+        let needs = self.mark_for(&intervals, CLEARED, Some(range));
+        let stamps = self.stamps();
+        self.requests.push_back(Request::Clear { id, range, intervals, compact, needs, stamps });
         id
+    }
+
+    /// The flush mark a request over `intervals` waits for: that of the newest memtable, frozen or
+    /// active, that holds a version of their keys at or below `ts`, a range tombstone over them at
+    /// or below `ts`, or an entry of `range`; 0 when none does, and the request needs no flush.
+    /// Waiting for every memtable that held writes when it was asked for ([`Lsm::flush_mark`]),
+    /// each export and each drop of the ranges that changed core waited for a flush of the
+    /// other ranges' writes: almost half the disk operations of a core went to those flushes
+    /// (lane STOR4, `tables_made_in_a_row`).
+    fn mark_for(&self, intervals: &[(Vec<u8>, Vec<u8>)], ts: Hlc, range: Option<GroupId>) -> u64 {
+        let holds = |m: &crate::memtable::Memtable, (start, end): &(Vec<u8>, Vec<u8>)| {
+            let keys = match end.is_empty() {
+                true => m.seek(&crate::entry::first_version(start)).is_some(),
+                false => m.holds_in(start, end),
+            };
+            let tombstones = m.tombstones().any(|t| {
+                t.ts <= ts
+                    && (end.is_empty() || t.start.as_slice() < end.as_slice())
+                    && (t.end.is_empty() || start.as_slice() < t.end.as_slice())
+            });
+            (keys && m.may_hold_at(ts)) || tombstones
+        };
+        let newest = self.version.memtables.iter().position(|m| {
+            range.is_some_and(|r| m.applied_of(r).is_some())
+                || intervals.iter().any(|i| holds(m, i))
+        });
+        match newest {
+            None => 0,
+            // The active memtable is the next to freeze; the frozen ones go from the newest.
+            Some(0) => self.frozen + 1,
+            Some(j) => self.frozen + 1 - j as u64,
+        }
+    }
+
+    /// The stamps of a request asked for now.
+    fn stamps(&self) -> Stamps {
+        Stamps { asked: self.clock, front: None }
+    }
+
+    /// Notes that request `id` starts now, with the files it reads.
+    fn start_running(&mut self, id: u64, stamps: Stamps, inputs: usize) {
+        if self.running.iter().any(|r| r.id == id) {
+            return;
+        }
+        let inputs = u32::try_from(inputs).unwrap_or(u32::MAX);
+        let started = self.clock;
+        self.running.push(Running { id, stamps, started, ops: 0, inputs });
+    }
+
+    /// Notes that request `id` ended now: its times go with the completions.
+    pub(super) fn end_running(&mut self, id: u64) {
+        if let Some(i) = self.running.iter().position(|r| r.id == id) {
+            let r = self.running.remove(i);
+            self.done.times.push(r.ended(self.clock));
+        }
     }
 
     /// Sets the GC threshold of each range, replacing every one handed before; compactions apply
@@ -179,9 +235,16 @@ impl Lsm {
         let id = self.next_request;
         self.next_request += 1;
         let (start, end) = (start.to_vec(), end.to_vec());
+        // An export of a range's interval reports the range's flushed index (`export_for`): it
+        // waits for every memtable that held writes when it was asked for. The others only for
+        // those that hold something of their interval.
+        let needs = match range {
+            Some(_) => self.flush_mark(),
+            None => self.mark_for(&[(start.clone(), end.clone())], ts, None),
+        };
         let spec = ExportSpec { id, start, end, ts, dir, link, range };
-        let needs = self.flush_mark();
-        self.requests.push_back(Request::Export { spec, needs });
+        let stamps = self.stamps();
+        self.requests.push_back(Request::Export { spec, needs, stamps });
         id
     }
 
@@ -213,8 +276,29 @@ impl Lsm {
     ) -> u64 {
         let id = self.next_request;
         self.next_request += 1;
-        self.requests.push_back(Request::Ingest { id, files, intervals, flushed, room: false });
+        let stamps = self.stamps();
+        self.requests.push_back(Request::Ingest {
+            id,
+            files,
+            intervals,
+            flushed,
+            room: false,
+            stamps,
+        });
         id
+    }
+
+    /// Whether an ingestion into `intervals` would be refused (`IngestOverlap`) for what the memtables and the
+    /// files' metadata tell without a read: a version in a memtable, or a range tombstone (the one a drop leaves,
+    /// [`Lsm::drop_range`]) in a memtable or a file. Whoever ingests then asks for a [`Lsm::clear_range`] first
+    /// (lane STOR4: half of the ranges that came to a core were refused once after waiting their turn, then
+    /// cleared, then ingested). Data under no tombstone is only found by the ingestion's reads.
+    #[must_use]
+    pub fn ingest_refused(&self, intervals: &[(Vec<u8>, Vec<u8>)]) -> bool {
+        let mut reads = std::collections::VecDeque::new();
+        intervals
+            .iter()
+            .any(|(start, end)| !crate::ingest::quick_check(&self.version, start, end, &mut reads))
     }
 
     /// The requests queued and not started: exports, ingestions and clearings. The node's log
@@ -235,6 +319,9 @@ impl Lsm {
     /// for one after another then wait for one flush between them, not one each.
     pub(super) fn front_ready(&mut self) -> Option<bool> {
         self.exports_last();
+        let clock = self.clock;
+        let stamps = self.requests.front_mut()?.stamps_mut();
+        stamps.front.get_or_insert(clock);
         let needs = match self.requests.front()? {
             Request::Export { needs, .. } | Request::Clear { needs, .. } => *needs,
             Request::Ingest { .. } => return Some(true),
@@ -250,11 +337,51 @@ impl Lsm {
     /// export shares no key with them: the ranges of a node are disjoint and none changes its bounds while it
     /// changes core; an export whose range changed meanwhile is given up by whoever asked for it.
     fn exports_last(&mut self) {
+        // Unless the first export was passed over enough: then it goes first (no export waits for good).
+        if self.export_due() {
+            let first = self.requests.iter().position(|r| matches!(r, Request::Export { .. }));
+            if let Some(i) = first.filter(|i| *i > 0)
+                && let Some(r) = self.requests.remove(i)
+            {
+                self.requests.push_front(r);
+            }
+            return;
+        }
         let urgent = self.requests.iter().position(|r| !matches!(r, Request::Export { .. }));
         if let Some(i) = urgent.filter(|i| *i > 0)
             && let Some(r) = self.requests.remove(i)
         {
             self.requests.push_front(r);
+        }
+    }
+
+    /// Whether the first export of the queue may start: the writes applied before it was asked for are in files
+    /// (the memtable that holds the last of them is frozen here if it is still the active one).
+    pub(super) fn export_ready(&mut self) -> bool {
+        let needs = self.requests.iter().find_map(|r| match r {
+            Request::Export { needs, .. } => Some(*needs),
+            Request::Ingest { .. } | Request::Clear { .. } => None,
+        });
+        needs.is_some_and(|needs| self.flushed_up_to(needs))
+    }
+
+    /// Whether the first export of the queue, ready to start, was passed over by [`EXPORT_PASSES`] jobs: it goes
+    /// before the ingestions, the clearings and the compactions that go ahead of the exports.
+    pub(super) fn export_due(&mut self) -> bool {
+        self.export_passed >= EXPORT_PASSES && self.export_ready()
+    }
+
+    /// Counts `job`, which starts now, as passing over the first export of the queue if that one is ready, or
+    /// starts the count again if it is an export.
+    pub(super) fn count_pass(&mut self, job: &Job) {
+        match job {
+            Job::Compact(c) if c.is_export() => self.export_passed = 0,
+            Job::Compact(_) | Job::Ingest(_) | Job::Reset(_) => {
+                if self.export_ready() {
+                    self.export_passed = self.export_passed.saturating_add(1);
+                }
+            }
+            Job::Delete(_) | Job::Rotate(_) => {}
         }
     }
 
@@ -271,7 +398,7 @@ impl Lsm {
             return None;
         }
         match self.requests.pop_front().expect("checked") {
-            Request::Export { spec, .. } => {
+            Request::Export { spec, stamps, .. } => {
                 // The files hold the range's entries up to its flushed index, and the memtables
                 // not flushed yet (the active one and those frozen after the export's flush mark)
                 // none of those.
@@ -291,9 +418,11 @@ impl Lsm {
                     })
                     .collect();
                 let (links, inputs) = crate::compaction::split_links(inputs, &spec);
+                self.start_running(spec.id, stamps, inputs.len() + links.len());
                 Some(Job::Compact(Box::new(CompactJob::export(&self.cfg, inputs, links, spec))))
             }
-            Request::Ingest { id, files, intervals, flushed, room: false } => {
+            Request::Ingest { id, files, intervals, flushed, room: false, stamps } => {
+                self.start_running(id, stamps, files.len());
                 let room = crate::compaction::room_for_ingest(&self.version, &intervals);
                 self.requests.push_front(Request::Ingest {
                     id,
@@ -301,13 +430,14 @@ impl Lsm {
                     intervals,
                     flushed,
                     room: true,
+                    stamps,
                 });
                 match room {
                     Some(plan) => Some(Job::Compact(Box::new(self.compaction(plan).for_ingest()))),
                     None => self.take_request(),
                 }
             }
-            Request::Ingest { id, files, intervals, flushed, room: true } => {
+            Request::Ingest { id, files, intervals, flushed, room: true, .. } => {
                 self.ingesting.insert(id, intervals.clone());
                 let job = IngestJob::new(
                     &self.cfg,
@@ -320,9 +450,10 @@ impl Lsm {
                 );
                 Some(Job::Ingest(Box::new(job)))
             }
-            Request::Clear { id, range, intervals, compact, .. } => {
+            Request::Clear { id, range, intervals, compact, stamps, .. } => {
                 let next = self.next_file;
                 let inside = self.files_inside(&intervals);
+                self.start_running(id, stamps, 0);
                 let script = Script::reset(
                     &mut self.manifest,
                     (id, range, intervals),
