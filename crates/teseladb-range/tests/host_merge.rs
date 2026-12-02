@@ -259,3 +259,37 @@ fn a_table_that_cannot_be_read_drops_the_absorption_until_it_is_asked_again() {
     // The job ended: the embedder may ask again.
     assert!(c.nodes.get_mut(&l).unwrap().host.absorb(G, source));
 }
+
+/// The left range's leader gives a merge up while its absorption still reads the right range's
+/// table: the absorption is dropped and the merge ends. A table that cannot be read fails every
+/// absorption, and the leader, which asked again after each, never ended the merge, with the right
+/// range frozen meanwhile (lane MERGE, 02-12-2026).
+#[test]
+fn a_merge_is_given_up_while_its_absorption_reads_the_right_range() {
+    let (mut c, l, r, _) = neighbours();
+    freeze(&mut c, r);
+    let sm = c.nodes[&l].core.state_machine(RIGHT).unwrap();
+    let source = MergeSource {
+        right: RIGHT,
+        merge: MERGE,
+        end: END.to_vec(),
+        gc: sm.gc_threshold(),
+        mark: sm.last_mark(),
+        live: sm.live_bytes(),
+        fences: vec![],
+        archive: teseladb_range::archive::Archive::default(),
+    };
+    let now = c.now;
+    let node = c.nodes.get_mut(&l).unwrap();
+    assert!(node.host.absorb(G, source));
+    // No poll in between: the absorption has read nothing yet.
+    assert!(node.host.give_up(&mut node.core, G, (RIGHT, MERGE), now));
+    until(&mut c, |c| {
+        c.nodes.values().all(|n| n.core.state_machine(G).unwrap().abandoned() == MERGE)
+    });
+    c.follow();
+    for node in c.nodes.values() {
+        let sm = node.core.state_machine(G).unwrap();
+        assert_eq!((sm.end(), sm.absorbed()), (Some(AT), None));
+    }
+}
