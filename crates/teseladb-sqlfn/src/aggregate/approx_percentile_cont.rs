@@ -8,7 +8,6 @@ use std::rc::Rc;
 
 use crate::aggregate::common::tdigest::{DEFAULT_MAX_SIZE, TDigest};
 use teseladb_columns::array::Array;
-use teseladb_columns::compute::{filter, is_not_null};
 use teseladb_columns::datatypes::FieldRef;
 use teseladb_columns::{
     array::{ArrayRef, Float32Array, Float64Array},
@@ -284,10 +283,19 @@ impl AggregateUDFImpl for ApproxPercentileCont {
     }
 }
 
+/// How many values go into the digest at once: the rows of one batch of the original (its default batch size). The
+/// original merges each batch it reads into the digest, so its estimate depends on where its batches end; the
+/// accumulator keeps the values it receives and merges them by whole runs of this many, whatever batches, fragments
+/// and partial states carried them, so that a group of up to this many values gets the estimate the original gives
+/// when it reads them in one batch (025 FR-007, FR-012).
+pub(crate) const VALUES_PER_MERGE: usize = 8_192;
+
 /// Approx percentile accumulator.
 #[derive(Debug)]
 pub struct ApproxPercentileAccumulator {
     digest: TDigest,
+    /// The values received and not merged into `digest` yet, fewer than [`VALUES_PER_MERGE`].
+    pending: Vec<f64>,
     percentile: PercentileParam,
     return_type: DataType,
 }
@@ -295,7 +303,7 @@ pub struct ApproxPercentileAccumulator {
 impl ApproxPercentileAccumulator {
     /// Makes it with its signature.
     pub fn new(percentile: PercentileParam, return_type: DataType) -> Self {
-        Self { digest: TDigest::new(DEFAULT_MAX_SIZE), percentile, return_type }
+        Self::new_with_max_size(percentile, return_type, DEFAULT_MAX_SIZE)
     }
 
     pub(crate) fn new_with_max_size(
@@ -303,7 +311,7 @@ impl ApproxPercentileAccumulator {
         return_type: DataType,
         max_size: usize,
     ) -> Self {
-        Self { digest: TDigest::new(max_size), percentile, return_type }
+        Self { digest: TDigest::new(max_size), pending: Vec::new(), percentile, return_type }
     }
 
     /// Callers must only invoke this when a percentile argument actually
@@ -321,6 +329,52 @@ impl ApproxPercentileAccumulator {
     pub(crate) fn merge_digests(&mut self, digests: &[TDigest]) {
         let digests = digests.iter().chain(std::iter::once(&self.digest));
         self.digest = TDigest::merge_digests(digests)
+    }
+
+    /// Merges the pending values into the digest, sorted, as the original merges the values of one batch.
+    fn merge_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        self.pending.sort_unstable_by(f64::total_cmp);
+        self.digest = self.digest.merge_sorted_f64(&self.pending);
+        self.pending.clear();
+    }
+
+    /// Merges each whole run of pending values, in the order they came, and keeps the rest pending.
+    fn merge_full_run(&mut self) {
+        while self.pending.len() >= VALUES_PER_MERGE {
+            let run = &mut self.pending[..VALUES_PER_MERGE];
+            run.sort_unstable_by(f64::total_cmp);
+            self.digest = self.digest.merge_sorted_f64(run);
+            self.pending.drain(..VALUES_PER_MERGE);
+        }
+    }
+
+    /// Adds the values of `values`, without its nulls, to the pending ones.
+    fn keep_values(&mut self, values: &ArrayRef) -> Result<()> {
+        let valid = |row: &usize| values.is_valid(*row);
+        match values.data_type() {
+            DataType::Float64 => {
+                let array = downcast_value!(values, Float64Array);
+                if values.null_count() == 0 {
+                    self.pending.extend_from_slice(array.values());
+                } else {
+                    self.pending.extend((0..array.len()).filter(valid).map(|row| array.value(row)));
+                }
+            }
+            DataType::Float32 => {
+                let array = downcast_value!(values, Float32Array);
+                let value = |row: usize| f64::from(array.value(row));
+                self.pending.extend((0..array.len()).filter(valid).map(value));
+            }
+            e => {
+                return internal_err!(
+                    "APPROX_PERCENTILE_CONT is not expected to receive the type {e:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
     // pub(crate) for approx_percentile_cont_with_weight
@@ -345,7 +399,16 @@ impl ApproxPercentileAccumulator {
 
 impl Accumulator for ApproxPercentileAccumulator {
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        let mut state: Vec<ScalarValue> = self.digest.to_scalar_state().into_iter().collect();
+        // Values not merged into anything go as the values themselves (centroids of weight one), so that the final
+        // stage merges them with the other states' values as if they had come in one batch.
+        let mut state: Vec<ScalarValue> = if self.digest.count() == 0.0 && !self.pending.is_empty()
+        {
+            self.pending.sort_unstable_by(f64::total_cmp);
+            TDigest::of_values(self.digest.max_size(), &self.pending).to_scalar_state()
+        } else {
+            self.merge_pending();
+            self.digest.to_scalar_state()
+        };
         state.push(ScalarValue::Float64(self.percentile.get().ok()));
         Ok(state)
     }
@@ -354,19 +417,13 @@ impl Accumulator for ApproxPercentileAccumulator {
         if values.len() > 1 {
             self.resolve_percentile(&values[1])?;
         }
-
-        // Remove any nulls before computing the percentile
-        let mut values = Rc::clone(&values[0]);
-        if values.null_count() > 0 {
-            values = filter(&values, &is_not_null(&values)?)?;
-        }
-        let sorted_values = &teseladb_columns::compute::sort(&values, None)?;
-        let sorted_values = ApproxPercentileAccumulator::convert_to_float(sorted_values)?;
-        self.digest = self.digest.merge_sorted_f64(&sorted_values);
+        self.keep_values(&values[0])?;
+        self.merge_full_run();
         Ok(())
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
+        self.merge_pending();
         if self.digest.count() == 0.0 {
             return ScalarValue::try_from(self.return_type.clone());
         }
@@ -401,21 +458,35 @@ impl Accumulator for ApproxPercentileAccumulator {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        self.merge_digests(&states);
-
+        // A state of values (centroids of weight one) adds its values to the pending ones; the others are digests.
+        let (values, digests): (Vec<TDigest>, Vec<TDigest>) =
+            states.into_iter().partition(TDigest::holds_values);
+        for state in &values {
+            self.pending.extend(state.centroids().iter().map(|centroid| centroid.mean()));
+        }
+        if !digests.is_empty() {
+            self.merge_digests(&digests);
+        }
+        self.merge_full_run();
         Ok(())
     }
 
     fn size(&self) -> usize {
         size_of_val(self) + self.digest.size() - size_of_val(&self.digest) + self.return_type.size()
             - size_of_val(&self.return_type)
+            + self.pending.capacity() * size_of::<f64>()
     }
 }
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
+    use std::rc::Rc;
+
+    use teseladb_columns::array::{ArrayRef, Float64Array};
     use teseladb_columns::datatypes::DataType;
+    use teseladb_sqlplan::common::ScalarValue;
+    use teseladb_sqlplan::expr::Accumulator;
 
     use crate::aggregate::common::tdigest::TDigest;
 
@@ -432,6 +503,87 @@ mod tests {
             DataType::Float64,
             100,
         )
+    }
+
+    fn floats(values: impl IntoIterator<Item = f64>) -> ArrayRef {
+        Rc::new(Float64Array::from_iter_values(values))
+    }
+
+    fn evaluated(accumulator: &mut ApproxPercentileAccumulator) -> f64 {
+        match accumulator.evaluate().expect("evaluate") {
+            ScalarValue::Float64(Some(value)) => value,
+            other => panic!("not a double: {other:?}"),
+        }
+    }
+
+    /// The states of `partials` as the final stage receives them: one row per partial state.
+    fn states_of(partials: &mut [ApproxPercentileAccumulator]) -> Vec<ArrayRef> {
+        let states: Vec<Vec<ScalarValue>> =
+            partials.iter_mut().map(|p| p.state().expect("state")).collect();
+        (0..states[0].len())
+            .map(|field| {
+                ScalarValue::iter_to_array(states.iter().map(|state| state[field].clone()))
+                    .expect("state column")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_percentile_of_few_values_does_not_depend_on_how_batches_and_partial_states_split_them() {
+        // One batch of the hundred values, as the original reads a collection of a hundred rows.
+        let mut whole = make_accumulator();
+        whole.update_batch(&[floats((1..=100).rev().map(f64::from))]).expect("update");
+        let alone = TDigest::new(100).merge_unsorted_f64((1..=100).map(f64::from).collect());
+        assert_eq!(evaluated(&mut whole), alone.estimate_quantile(0.5));
+
+        // Batches of ten spread over four partial states, as a read over several fragments gives them.
+        let mut partials: Vec<_> = (0..4).map(|_| make_accumulator()).collect();
+        for (index, start) in (1..=100).step_by(10).enumerate() {
+            let batch = floats((start..start + 10).map(f64::from));
+            partials[index % 4].update_batch(&[batch]).expect("update");
+        }
+        let mut last = make_accumulator();
+        last.merge_batch(&states_of(&mut partials)).expect("merge");
+        assert_eq!(evaluated(&mut last), evaluated(&mut whole));
+    }
+
+    #[test]
+    fn values_past_one_merge_are_merged_by_whole_runs_as_the_original_merges_its_batches() {
+        let run = super::VALUES_PER_MERGE;
+        let values: Vec<f64> = (0..3 * run).map(|v| ((v * 7919) % (3 * run)) as f64).collect();
+        let mut accumulator = make_accumulator();
+        for chunk in values.chunks(1_000) {
+            accumulator.update_batch(&[floats(chunk.iter().copied())]).expect("update");
+        }
+        let expected = values
+            .chunks(run)
+            .fold(TDigest::new(100), |digest, chunk| digest.merge_unsorted_f64(chunk.to_vec()));
+        assert_eq!(evaluated(&mut accumulator), expected.estimate_quantile(0.5));
+        assert_eq!(accumulator.digest.count(), values.len() as f64);
+    }
+
+    #[test]
+    fn a_state_that_carries_merged_centroids_is_merged_as_a_digest() {
+        let run = super::VALUES_PER_MERGE;
+        let mut big = make_accumulator();
+        big.update_batch(&[floats((0..run).map(|v| v as f64))]).expect("update");
+        let mut small = make_accumulator();
+        small.update_batch(&[floats([0.5, 1.5])]).expect("update");
+        let mut last = make_accumulator();
+        last.merge_batch(&states_of(&mut [big, small, make_accumulator()])).expect("merge");
+        assert_eq!(last.digest.count() + last.pending.len() as f64, run as f64 + 2.0);
+        let median = evaluated(&mut last);
+        assert!((median - run as f64 / 2.0).abs() < run as f64 * 0.01, "{median}");
+    }
+
+    #[test]
+    fn nulls_are_left_out_and_the_size_counts_the_values_kept() {
+        let mut accumulator = make_accumulator();
+        let before = accumulator.size();
+        let with_nulls: ArrayRef = Rc::new(Float64Array::from(vec![Some(3.0), None, Some(1.0)]));
+        accumulator.update_batch(&[with_nulls]).expect("update");
+        assert!(accumulator.size() >= before + 2 * size_of::<f64>());
+        assert_eq!(evaluated(&mut accumulator), 2.0);
     }
 
     #[test]
