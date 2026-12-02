@@ -6,7 +6,8 @@ mod support;
 
 use teseladb_parquet::format::arrow::arrow_reader::metrics::ArrowReaderMetrics;
 use teseladb_parquet::format::arrow::arrow_reader::{
-    ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
+    ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection, RowSelectionPolicy,
+    RowSelector,
 };
 use teseladb_parquet::format::file::metadata::{
     ColumnChunkMask, PageIndexPolicy, ParquetMetaDataReader,
@@ -57,4 +58,56 @@ fn a_column_written_without_a_bloom_filter_has_none() {
     let bytes = support::open_file(support::get_test_path("alltypes_plain.parquet"));
     let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).expect("a builder");
     assert!(builder.get_row_group_column_bloom_filter(0, 0).expect("no error").is_none());
+}
+
+/// The outcome of each batch of a reader of `selectors` with `policy`: its rows, or its error.
+fn batches_of(
+    selectors: Vec<RowSelector>,
+    policy: RowSelectionPolicy,
+) -> Vec<Result<usize, String>> {
+    ParquetRecordBatchReaderBuilder::try_new(test_file())
+        .expect("a builder")
+        .with_row_selection(RowSelection::from(selectors))
+        .with_row_selection_policy(policy)
+        .with_batch_size(4096)
+        .build()
+        .expect("a reader")
+        .map(|batch| batch.map(|b| b.num_rows()).map_err(|e| e.to_string()))
+        .collect()
+}
+
+fn error_at(batches: &[Result<usize, String>], at: usize) -> &str {
+    batches[at].as_ref().expect_err("an error")
+}
+
+#[test]
+fn a_selection_past_the_end_of_the_file_fails_where_the_rows_run_out() {
+    let skip_past =
+        || vec![RowSelector::select(10), RowSelector::skip(4000), RowSelector::select(5)];
+    let selectors = batches_of(skip_past(), RowSelectionPolicy::Selectors);
+    assert!(error_at(&selectors, 0).contains("failed to skip rows, expected 4000, got 2990"));
+    assert_eq!(selectors[1], Ok(10));
+    let mask = batches_of(skip_past(), RowSelectionPolicy::Mask);
+    assert!(error_at(&mask, 0).contains("insufficient rows read from array reader"));
+    assert_eq!(mask.len(), 1);
+
+    let select_past = || vec![RowSelector::select(3500)];
+    assert_eq!(batches_of(select_past(), RowSelectionPolicy::Selectors), vec![Ok(3000)]);
+    let mask = batches_of(select_past(), RowSelectionPolicy::Mask);
+    assert_eq!(mask[0], Ok(3000));
+    assert!(error_at(&mask, 1).contains("reached end of column while expecting 500 rows"));
+
+    let mask =
+        batches_of(vec![RowSelector::skip(4000), RowSelector::select(5)], RowSelectionPolicy::Mask);
+    assert!(
+        error_at(&mask, 0).contains("failed to skip rows, expected 4000, got 3000"),
+        "{mask:?}"
+    );
+
+    // Default options read no page index.
+    let metadata = ParquetMetaDataReader::new()
+        .with_arrow_reader_options(Some(&ArrowReaderOptions::new()))
+        .parse_and_finish(&test_file())
+        .expect("metadata");
+    assert!(metadata.page_index().is_none());
 }

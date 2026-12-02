@@ -1043,6 +1043,8 @@ pub(crate) enum LevelData {
 
 // Compare logical level contents rather than physical representation, so a
 // uniform run compares equal to the equivalent materialized buffer.
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 impl PartialEq for LevelData {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -1060,6 +1062,7 @@ impl PartialEq for LevelData {
     }
 }
 
+#[cfg(test)]
 impl Eq for LevelData {}
 
 impl LevelData {
@@ -1120,13 +1123,12 @@ impl LevelData {
         }
     }
 
+    /// Appends `iter` to levels that exist (the one caller has checked that they are not [`Self::Absent`]).
     fn extend_from_iter<I>(&mut self, iter: I)
     where
         I: IntoIterator<Item = i16>,
     {
-        if let Some(values) = self.materialize_mut() {
-            values.extend(iter);
-        }
+        self.materialize_mut().expect("definition levels present").extend(iter);
     }
 
     /// Convert a uniform run into a materialized buffer if needed, then return
@@ -1177,6 +1179,8 @@ pub(crate) struct ArrayLevels {
     validation_error: Option<String>,
 }
 
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 impl PartialEq for ArrayLevels {
     fn eq(&self, other: &Self) -> bool {
         self.def_levels == other.def_levels
@@ -1188,6 +1192,7 @@ impl PartialEq for ArrayLevels {
             && self.logical_nulls.as_ref() == other.logical_nulls.as_ref()
     }
 }
+#[cfg(test)]
 impl Eq for ArrayLevels {}
 
 impl ArrayLevels {

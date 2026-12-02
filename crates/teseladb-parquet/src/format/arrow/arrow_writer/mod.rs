@@ -248,12 +248,9 @@ impl<W: Write> ArrowWriter<W> {
         let schema = if let Some(parquet_schema) = options.schema_descr {
             parquet_schema.clone()
         } else {
-            let mut converter = ArrowSchemaConverter::new().with_coerce_types(props.coerce_types());
-            if let Some(schema_root) = &options.schema_root {
-                converter = converter.schema_root(schema_root);
-            }
-
-            converter.convert(&columns_schema)?
+            ArrowSchemaConverter::new()
+                .with_coerce_types(props.coerce_types())
+                .convert(&columns_schema)?
         };
 
         if !options.skip_arrow_metadata {
@@ -547,7 +544,6 @@ impl<W: Write> RecordBatchWriter for ArrowWriter<W> {
 pub struct ArrowWriterOptions {
     properties: WriterProperties,
     skip_arrow_metadata: bool,
-    schema_root: Option<String>,
     schema_descr: Option<SchemaDescriptor>,
     page_store_factory: Option<Rc<dyn PageStoreFactory>>,
 }
@@ -4899,5 +4895,140 @@ mod tests {
         assert_eq!(direct, (-1, 1), "incorrect direct Parquet stats");
         assert_eq!(fixed, (-1, 1), "incorrect Arrow FixedSizeBinaryArray stats");
         assert_eq!(binary, (-1, 1), "incorrect Arrow BinaryArray stats");
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod edge_tests {
+    use super::*;
+    use crate::bytes::Bytes;
+    use crate::format::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use crate::format::file::reader::{FileReader, SerializedFileReader};
+    use crate::format::schema::parser::parse_message_type;
+    use teseladb_columns::array::{
+        Array, BooleanArray, Decimal32Array, Decimal64Array, NullArray, StringArray,
+    };
+    use teseladb_columns::datatypes::{DataType, Field, Schema};
+
+    fn batch_of(name: &str, array: ArrayRef) -> RecordBatch {
+        RecordBatch::try_from_iter([(name, array)]).unwrap()
+    }
+
+    #[test]
+    fn a_batch_of_another_schema_is_refused_through_the_batch_writer_trait() {
+        let schema = Rc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let mut writer = ArrowWriter::try_new(Vec::new(), schema, None).unwrap();
+        let other = batch_of("b", Rc::new(StringArray::from(vec!["x"])));
+        assert!(RecordBatchWriter::write(&mut writer, &other).is_err());
+    }
+
+    #[test]
+    fn narrow_decimals_are_written_to_a_given_fixed_width_schema() {
+        let parquet = parse_message_type(
+            "message m {
+                REQUIRED FIXED_LEN_BYTE_ARRAY (4) d32 (DECIMAL(9, 2));
+                REQUIRED FIXED_LEN_BYTE_ARRAY (8) d64 (DECIMAL(18, 2));
+            }",
+        )
+        .unwrap();
+        let d32: ArrayRef =
+            Rc::new(Decimal32Array::from(vec![-5, 1234]).with_precision_and_scale(9, 2).unwrap());
+        let d64: ArrayRef = Rc::new(
+            Decimal64Array::from(vec![-7, 123_456_789_012])
+                .with_precision_and_scale(18, 2)
+                .unwrap(),
+        );
+        let batch = RecordBatch::try_from_iter([("d32", d32), ("d64", d64)]).unwrap();
+        let options = ArrowWriterOptions::new()
+            .with_parquet_schema(SchemaDescriptor::new(Rc::new(parquet)))
+            .with_skip_arrow_metadata(true);
+        let mut buffer = Vec::new();
+        let mut writer =
+            ArrowWriter::try_new_with_options(&mut buffer, batch.schema(), options).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let reader = SerializedFileReader::new(Bytes::from(buffer.clone())).unwrap();
+        let schema = reader.metadata().file_metadata().schema_descr();
+        assert_eq!(schema.column(0).type_length(), 4);
+        assert_eq!(schema.column(1).type_length(), 8);
+        let read: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(buffer))
+            .unwrap()
+            .build()
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        let column = |i: usize| -> Vec<String> {
+            let c = read[0].column(i);
+            (0..c.len())
+                .map(|r| teseladb_columns::util::display::array_value_to_string(c, r).unwrap())
+                .collect()
+        };
+        assert_eq!(column(0), vec!["-0.05", "12.34"]);
+        assert_eq!(column(1), vec!["-0.07", "1234567890.12"]);
+    }
+
+    #[test]
+    fn column_writers_and_their_chunks_describe_themselves() {
+        let batch = batch_of("a", Rc::new(Int32Array::from(vec![1, 2])));
+        let writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+        let (_file_writer, factory) = writer.into_serialized_writer().unwrap();
+        let mut writers = factory.create_column_writers(0).unwrap();
+        assert!(format!("{:?}", writers[0]).starts_with("ArrowColumnWriter"));
+        let field = batch.schema().field(0).clone();
+        for leaf in compute_leaves(&field, batch.column(0)).unwrap() {
+            writers[0].write(&leaf).unwrap();
+        }
+        let chunk = writers.remove(0).close().unwrap();
+        assert!(format!("{chunk:?}").starts_with("ArrowColumnChunk"));
+    }
+
+    #[test]
+    fn distinct_values_of_a_column_of_nulls_are_not_counted() {
+        let props =
+            WriterProperties::builder().set_write_row_group_number_distinct_values(true).build();
+        let schema = Rc::new(Schema::new(vec![Field::new("n", DataType::Null, true)]));
+        let batch = RecordBatch::try_new(schema, vec![Rc::new(NullArray::new(3))]).unwrap();
+        let mut buffer = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buffer, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let metadata = writer.close().unwrap();
+        assert_eq!(
+            metadata.row_group(0).column(0).statistics().and_then(|s| s.distinct_count_opt()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_long_column_mostly_of_nulls_reads_back() {
+        let values: Vec<Option<i32>> = (0..300).map(|i| (i % 5 == 0).then_some(i)).collect();
+        let array: ArrayRef = Rc::new(Int32Array::from(values));
+        let schema = Rc::new(Schema::new(vec![Field::new("v", DataType::Int32, true)]));
+        let batch = RecordBatch::try_new(schema, vec![array]).unwrap();
+        let mut buffer = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buffer, batch.schema(), None).unwrap();
+        writer.write(&batch.slice(10, 200)).unwrap();
+        writer.close().unwrap();
+        let read: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(buffer))
+            .unwrap()
+            .build()
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(read[0], batch.slice(10, 200));
+    }
+
+    #[test]
+    fn rows_smaller_than_a_byte_do_not_split_a_row_group() {
+        let props = WriterProperties::builder().set_max_row_group_bytes(Some(1 << 20)).build();
+        let batch = batch_of("b", Rc::new(BooleanArray::from(vec![true; 100])));
+        let mut buffer = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buffer, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.write(&batch).unwrap();
+        let metadata = writer.close().unwrap();
+        assert_eq!(metadata.num_row_groups(), 1);
+        assert_eq!(metadata.row_group(0).num_rows(), 200);
     }
 }
