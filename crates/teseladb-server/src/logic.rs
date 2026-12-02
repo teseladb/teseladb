@@ -159,6 +159,10 @@ pub enum NodeMsg {
     Drain(NodeId, bool, Sender<Option<Result<Group0Command, DrainError>>>),
     /// A request of the node's handle for a data range (on the range's core).
     Data(DataReq, DataSender),
+    /// A [`NodeMsg::Data`] of a SQL statement that already runs, a read of one of its fragments: the core serves it
+    /// whatever its queue wait (012 FR-029), as the statement was admitted and spent CPU already; refusing its reads
+    /// for the queue it fills itself failed the whole statement once their retries reached its deadline.
+    AdmittedData(DataReq, DataSender),
     /// A request for a range of this core that node `.0` forwarded as its request `.1`, put in
     /// the core's own mailbox when its frame was read, so the frames of Raft and of heartbeats read
     /// with it go first and it takes its service class like the node's own (012 FR-030).
@@ -2245,6 +2249,25 @@ fn remote_class(req: &RemoteReq) -> ServiceClass {
     }
 }
 
+/// The service class of a request of the node's handle for a range (012 FR-030).
+fn data_class(req: &DataReq) -> ServiceClass {
+    match req {
+        DataReq::Remote(_, req) | DataReq::At(_, _, req) => remote_class(req),
+        // The span of the document keys of an index scan (a fold with a cap, 010 FR-034) is
+        // the work of the batches of keys that scan would send, which run with the document
+        // operations: in the background's queue the aggregation waited for the slowest of
+        // its cores (002 run n2: 5.9 ms an aggregation, the parts' wait with a p90 of 1 ms).
+        DataReq::Folds(_, _, Fold(_, Some(_))) => ServiceClass::Foreground,
+        // The same span, with its entries read by the core first.
+        DataReq::FoldsByIndex(..) => ServiceClass::Foreground,
+        // An aggregation's part reads a whole range's part: behind the document operations.
+        DataReq::Partial(..) | DataReq::Folds(..) | DataReq::FoldsNext(_) => {
+            ServiceClass::Background
+        }
+        _ => ServiceClass::Foreground,
+    }
+}
+
 impl CoreLogic for NodeLogic {
     type Msg = NodeMsg;
 
@@ -2419,26 +2442,16 @@ impl CoreLogic for NodeLogic {
 
     fn service_class(&self, msg: &NodeMsg) -> ServiceClass {
         match msg {
-            NodeMsg::Data(DataReq::Remote(_, req) | DataReq::At(_, _, req), _)
-            | NodeMsg::Forwarded(_, _, req) => remote_class(req),
-            // The span of the document keys of an index scan (a fold with a cap, 010 FR-034) is
-            // the work of the batches of keys that scan would send, which run with the document
-            // operations: in the background's queue the aggregation waited for the slowest of
-            // its cores (002 run n2: 5.9 ms an aggregation, the parts' wait with a p90 of 1 ms).
-            NodeMsg::Data(DataReq::Folds(_, _, Fold(_, Some(_))), _) => ServiceClass::Foreground,
-            // The same span, with its entries read by the core first.
-            NodeMsg::Data(DataReq::FoldsByIndex(..), _) => ServiceClass::Foreground,
-            // An aggregation's part reads a whole range's part: behind the document operations.
-            NodeMsg::Data(DataReq::Partial(..) | DataReq::Folds(..) | DataReq::FoldsNext(_), _) => {
-                ServiceClass::Background
-            }
+            NodeMsg::Data(req, _) | NodeMsg::AdmittedData(req, _) => data_class(req),
+            NodeMsg::Forwarded(_, _, req) => remote_class(req),
             _ => ServiceClass::Foreground,
         }
     }
 
     fn refuse_overloaded(&mut self, msg: NodeMsg) -> Option<NodeMsg> {
         // 012 FR-029: the clients' requests are refused while the core's queue wait stays high;
-        // the node's own status, cut and size questions still run.
+        // the node's own status, cut and size questions still run, and so do the reads of a SQL
+        // statement already running (`AdmittedData`).
         match msg {
             NodeMsg::Data(
                 DataReq::Put { .. }
@@ -2477,7 +2490,7 @@ impl CoreLogic for NodeLogic {
                 });
                 let _ = reply.send(cmd);
             }
-            NodeMsg::Data(req, reply) => match &mut self.data {
+            NodeMsg::Data(req, reply) | NodeMsg::AdmittedData(req, reply) => match &mut self.data {
                 Some(data) => {
                     let began = Instant::now();
                     data.request(&mut self.core, req, reply, (now, self.wall_ms));
@@ -4374,6 +4387,14 @@ mod tests {
         let (tx, _rx) = channel();
         let status = NodeMsg::Data(DataReq::Status(teseladb_types::GroupId(1)), tx);
         assert!(l.refuse_overloaded(status).is_some());
+        // A read of a SQL statement already running is served whatever the queue wait: refusing
+        // it for the queue the statement fills itself failed the statement with 262.
+        let (tx, rx) = channel();
+        let read = NodeMsg::AdmittedData(DataReq::Get { key: vec![1] }, tx);
+        let read = l.refuse_overloaded(read).expect("an admitted read goes on");
+        assert!(rx.try_recv().is_err(), "nothing refused it");
+        l.on_message(read, now);
+        assert_ne!(rx.try_recv().unwrap(), Err(RangeError::Overloaded));
         l.on_message(NodeMsg::Peers(BTreeMap::from([(NodeId(1), addr(1))])), now);
         assert_eq!(l.peer_addr(NodeId(1)), Some(addr(1)));
     }

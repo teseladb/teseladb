@@ -173,6 +173,10 @@ name = "work_on_leaders"
 harness = false
 
 [[test]]
+name = "primary_preferred_reads"
+harness = false
+
+[[test]]
 name = "write_block"
 harness = false
 

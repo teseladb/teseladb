@@ -89,7 +89,7 @@ impl ServerBackend {
         let req = scan_req(prefer, &entry, span, (concern, s.backward));
         let (tx, rx) = mpsc::channel();
         let msg = NodeMsg::Data(DataReq::Remote(entry.group, req), tx);
-        self.cores.get(usize::from(entry.core))?.send(CoreInput::App(msg)).ok()?;
+        self.cores.get(usize::from(entry.core))?.send(CoreInput::App(self.to_core(msg))).ok()?;
         Some(rx)
     }
 
@@ -140,7 +140,10 @@ impl ServerBackend {
             let span = crate::routes::count_span(self.h.routes.spanned_counts(), &entry);
             let req = RemoteReq::DocCount { tenant, collection, span };
             let msg = NodeMsg::Data(DataReq::Remote(entry.group, req), tx);
-            self.cores.get(usize::from(entry.core))?.send(CoreInput::App(msg)).ok()?;
+            self.cores
+                .get(usize::from(entry.core))?
+                .send(CoreInput::App(self.to_core(msg)))
+                .ok()?;
             waiting.push(rx);
             if entry.end.is_empty() || entry.end.as_slice() >= end {
                 break;

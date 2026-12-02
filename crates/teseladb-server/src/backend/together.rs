@@ -48,7 +48,10 @@ impl ServerBackend {
                 };
                 let (tx, rx) = mpsc::channel();
                 let msg = NodeMsg::Data(DataReq::Remote(entry.group, req), tx);
-                self.cores.get(usize::from(entry.core))?.send(CoreInput::App(msg)).ok()?;
+                self.cores
+                    .get(usize::from(entry.core))?
+                    .send(CoreInput::App(self.to_core(msg)))
+                    .ok()?;
                 Some(rx)
             })
             .collect();

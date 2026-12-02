@@ -9,6 +9,7 @@ mod across;
 pub mod archive;
 mod barrier;
 mod intent_wait;
+mod leader_first;
 mod linearizable;
 mod lookups;
 mod new_partitions;
@@ -629,6 +630,28 @@ impl ServerBackend {
         }
     }
 
+    /// `msg` as this backend sends it to a core: a request for a range of a fragment of a SQL statement (a backend
+    /// that reads at its statement's mark through the views, [`ServerBackend::set_view_reads_at_mark`]) goes as
+    /// [`NodeMsg::AdmittedData`], which the core never refuses for its queue wait (012 FR-029).
+    fn to_core(&self, msg: NodeMsg) -> NodeMsg {
+        match msg {
+            NodeMsg::Data(req, reply) if self.view_at_mark => NodeMsg::AdmittedData(req, reply),
+            other => other,
+        }
+    }
+
+    /// The scan `scan` of range `e` on the followers the command's read preference picks, once a `primaryPreferred`
+    /// read finds no leader (007 FR-013); any other request as it is.
+    fn on_followers(&self, e: &RouteEntry, scan: RemoteReq) -> RemoteReq {
+        match (scan, self.read_pref.as_ref()) {
+            (RemoteReq::Scan { start, end, limit, backward, .. }, Some(pref)) => {
+                let tags = self.h.routes.tags();
+                follower_scan_req((pref, self.h.node, &tags), e, (start, end, limit), backward)
+            }
+            (other, _) => other,
+        }
+    }
+
     fn ask<T: Send + 'static>(
         &self,
         core: usize,
@@ -636,7 +659,7 @@ impl ServerBackend {
         until: Instant,
     ) -> Option<T> {
         let (tx, rx): (mpsc::Sender<T>, Receiver<T>) = mpsc::channel();
-        self.cores.get(core)?.send(CoreInput::App(msg(tx))).ok()?;
+        self.cores.get(core)?.send(CoreInput::App(self.to_core(msg(tx)))).ok()?;
         // On a shard the command's engine thread parks until the answer comes back as one
         // message (023 FR-018); the shard runs its other connections meanwhile.
         rx.recv_deadline(until).ok()
@@ -825,11 +848,14 @@ impl ServerBackend {
         let mut pinned: Option<(Hlc, TxnView)> = None;
         // The range and generation that refused the key as outside it, how often in a row, and since when.
         let mut refused: Option<OutOfRangeRun> = None;
+        // A `primaryPreferred` read tries the range's leader first (007 FR-013).
+        let mut leader_first = leader_first::LeaderFirst::new(self.read_pref.as_ref());
         loop {
             let mut sent = true;
             let mut answered = true;
             let mut plain_write = false;
             let mut asked_of = None;
+            let mut on_leader = None;
             let e = match self.h.routes.lookup(key) {
                 Some(entry) => {
                     let (g, core) = (entry.group, usize::from(entry.core));
@@ -838,9 +864,11 @@ impl ServerBackend {
                     let req = intent_wait::pin(build(&entry, deadline), pinned.as_ref());
                     let writes = matches!(req, RemoteReq::Write { .. } | RemoteReq::Txn { .. });
                     plain_write = matches!(req, RemoteReq::Write { .. });
+                    let (request, leader) =
+                        leader_first.route(&entry, req, |scan| self.on_followers(&entry, scan));
+                    on_leader = leader.then_some(matches!(request, DataReq::At(..)));
                     let asked = Instant::now();
-                    let answer =
-                        self.ask(core, |tx| NodeMsg::Data(DataReq::Remote(g, req), tx), until);
+                    let answer = self.ask(core, |tx| NodeMsg::Data(request, tx), until);
                     if plain_write {
                         let took = u64::try_from(asked.elapsed().as_nanos()).unwrap_or(u64::MAX);
                         teseladb_stages::record(teseladb_stages::Stage::WriteAsk, took);
@@ -933,6 +961,8 @@ impl ServerBackend {
             if again {
                 count_retry(&e, paused, answered);
             }
+            // The leader's attempt refused: a leader it named, or the followers once none is reachable, go at once.
+            let at_once = on_leader.is_some_and(|at| leader_first.after(&e, at));
             // Past the deadline while it waited for an intent's owner, it timed out.
             let e = match e {
                 RangeError::IntentConflict(_) | RangeError::KeyLocked if plain_write => {
@@ -959,7 +989,7 @@ impl ServerBackend {
                 let ctx = RangeContext { retryable_write: retryable, max_time_expired };
                 return Err(from_range(&e, ctx));
             }
-            if !paused {
+            if !paused && !at_once {
                 wait::sleep(RETRY_PAUSE);
             }
         }
@@ -3324,10 +3354,26 @@ pub(crate) fn scan_req(
     (start, end, limit): (Vec<u8>, Vec<u8>, u32),
     (concern, backward): (ReadConcern, bool),
 ) -> RemoteReq {
-    let Some(pref) = pref.as_ref().filter(|p| p.mode != Mode::Primary) else {
+    // `primaryPreferred` reads the leader first, as `primary` (007 FR-013): `ServerBackend::data` sends it to the
+    // followers ([`follower_scan_req`]) only once no leader is reachable.
+    let Some(pref) =
+        pref.as_ref().filter(|p| !matches!(p.mode, Mode::Primary | Mode::PrimaryPreferred))
+    else {
         return RemoteReq::Scan { start, end, limit, concern, backward };
     };
-    let replicas = linearizable::replicas_of(e, *me, tags);
+    follower_scan_req((pref, *me, tags), e, (start, end, limit), backward)
+}
+
+/// The scan of `[start, end)` of at most `limit` documents in range `e`, from its last key down if `backward`, on the
+/// candidates `pref` picks among its replicas (seen from node `me` with the nodes' tags), each at its closed mark or
+/// as the leader (007 FR-013).
+pub(crate) fn follower_scan_req(
+    (pref, me, tags): (&ReadPreference, NodeId, &crate::routes::NodeTags),
+    e: &RouteEntry,
+    (start, end, limit): (Vec<u8>, Vec<u8>, u32),
+    backward: bool,
+) -> RemoteReq {
+    let replicas = linearizable::replicas_of(e, me, tags);
     // Each candidate goes with whether the leader may serve the read, should it turn out to lead
     // the range: `secondary` never reads the primary, whatever the router knows of the leader.
     let leader_ok = pref.mode != Mode::Secondary;

@@ -253,7 +253,7 @@ impl ServerBackend {
             filter: filter.map(<[u8]>::to_vec),
         };
         let (tx, rx) = mpsc::channel();
-        let msg = NodeMsg::Data(DataReq::Remote(group, req), tx);
+        let msg = self.to_core(NodeMsg::Data(DataReq::Remote(group, req), tx));
         let sent =
             self.cores.get(usize::from(core)).is_some_and(|c| c.send(CoreInput::App(msg)).is_ok());
         if !sent {

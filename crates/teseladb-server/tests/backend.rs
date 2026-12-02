@@ -317,8 +317,13 @@ fn forwarded_catalog_answers_wait_for_this_copy() {
     ops.poll(10, 0);
     assert_eq!(rx.try_recv(), Ok(CatalogAnswer::Done(None)));
     // A refused proposal, a local one, another node's and one that is not this module's.
+    // A leader that refuses it for now gives no answer: the sender goes and the change goes again
+    // after a pause (said as "no leader", it ended with `NotWritablePrimary`, lane LOAD).
     let (tx, rx) = teseladb_io::engine::answer::channel();
     ops.local(Err(OpError::Overloaded), false, tx);
+    assert!(rx.try_recv().is_err(), "no answer");
+    let (tx, rx) = teseladb_io::engine::answer::channel();
+    ops.local(Err(OpError::NotLeader { hint: NodeId(0) }), false, tx);
     assert_eq!(rx.try_recv(), Ok(CatalogAnswer::Unavailable));
     let (tx, rx) = teseladb_io::engine::answer::channel();
     ops.local(Ok(OpId(2)), false, tx);
