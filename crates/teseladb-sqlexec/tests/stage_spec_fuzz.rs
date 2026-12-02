@@ -322,6 +322,77 @@ fn every_stage_of_the_corpus_reads_back_as_written() {
     assert!(not_in().chained() && chained().chained());
 }
 
+/// `stage` written, changed by `edit`, and read back.
+fn edited(
+    stage: &StageSpec,
+    edit: impl FnOnce(&mut teseladb_bson::Document),
+) -> teseladb_sqlplan::common::Result<StageSpec> {
+    let mut doc = stage.to_document();
+    edit(&mut doc);
+    StageSpec::decode(&doc.to_bytes().expect("a document"))
+}
+
+/// The join of a stage's document.
+fn op_of(doc: &mut teseladb_bson::Document) -> &mut teseladb_bson::Document {
+    use teseladb_bson::Value;
+    let Some(Value::Document(stage)) = doc.get_mut("stage") else { panic!("a stage") };
+    let Some(Value::Document(op)) = stage.get_mut("op") else { panic!("its operation") };
+    op
+}
+
+#[test]
+fn a_stage_reads_back_only_the_joins_columns_and_chains_its_version_carries() {
+    use teseladb_bson::Value;
+    let refused = |result: teseladb_sqlplan::common::Result<StageSpec>, what: &str| {
+        let error = result.expect_err(what);
+        assert!(error.to_string().contains(what), "{error} does not say {what}");
+    };
+    // A cross join has no name of its own: it travels as an inner join.
+    let mut cross = not_in();
+    cross.op = join(JoinType::Cross, BuildSide::Right, false, None);
+    let back = StageSpec::decode(&cross.encode().expect("encodes")).expect("decodes");
+    assert!(matches!(back.op, StageOp::HashJoin { kind: JoinType::Inner, .. }), "{back:?}");
+    // Key columns written as 32-bit integers read back; any other value, other counts, sides or kinds do not.
+    let narrow = edited(&not_in(), |doc| {
+        op_of(doc).insert("leftKeys", Value::Array(vec![Value::Int32(0)]));
+    })
+    .expect("32-bit key columns");
+    assert!(matches!(narrow.op, StageOp::HashJoin { ref left_keys, .. } if left_keys == &[0]));
+    refused(
+        edited(&not_in(), |doc| {
+            op_of(doc).insert("leftKeys", Value::Array(vec![Value::String("k".into())]));
+        }),
+        "leftKeys",
+    );
+    refused(
+        edited(&not_in(), |doc| {
+            op_of(doc).insert("rightKeys", Value::Array(vec![Value::Int64(0), Value::Int64(1)]));
+        }),
+        "keys of a join",
+    );
+    refused(edited(&not_in(), |doc| drop(op_of(doc).insert("build", "middle"))), "build side");
+    refused(edited(&not_in(), |doc| drop(op_of(doc).insert("join", "sideways"))), "kind of join");
+    // A chain under the first version, and a chain with a limit before its last step.
+    refused(
+        edited(&chained(), |doc| drop(doc.insert("v", Value::Int32(1)))),
+        "version 1 with a chain",
+    );
+    let mut limited = chained();
+    limited.post[0].scan.limit = Some(1);
+    refused(StageSpec::decode(&limited.encode().expect("encodes")), "chain of a keyed stage");
+}
+
+#[test]
+fn every_input_of_a_stage_takes_the_statement_and_the_rows_the_client_asks_for() {
+    let mut stage = chained();
+    let statement = StatementSpec { now_micros: 5, seed: 9, ..StatementSpec::default() };
+    stage.set_statement(&statement, Some(100));
+    assert_eq!(stage.statement(), statement);
+    for input in &stage.inputs {
+        assert_eq!(input.source.spec().client_batch_rows, Some(100));
+    }
+}
+
 #[test]
 fn a_column_type_nested_deeper_than_any_column_is_refused_where_the_stage_is_built() {
     // Before, the type's name was parsed by recursion without a bound: a peer's specification with a type a hundred
