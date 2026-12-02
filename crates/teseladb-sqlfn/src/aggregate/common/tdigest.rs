@@ -18,9 +18,11 @@
 
 use std::cmp::Ordering;
 use std::mem::{size_of, size_of_val};
-use teseladb_columns::datatypes::DataType;
+use std::rc::Rc;
+use teseladb_columns::array::Float64Array;
 use teseladb_columns::datatypes::Float64Type;
 use teseladb_sqlplan::common::cast::as_primitive_array;
+use teseladb_sqlplan::common::utils::SingleRowListArrayBuilder;
 use teseladb_sqlplan::common::{ScalarValue, SqlError};
 use teseladb_sqlplan::exec_err;
 
@@ -165,6 +167,26 @@ impl TDigest {
     /// Size in bytes including `Self`.
     pub fn size(&self) -> usize {
         size_of_val(self) + (size_of::<Centroid>() * self.centroids.capacity())
+    }
+
+    /// A digest that keeps each of `sorted_values` as a centroid of weight one, merged with nothing: the values
+    /// themselves, in the form of a digest's state.
+    pub fn of_values(max_size: usize, sorted_values: &[f64]) -> TDigest {
+        let mut digest = TDigest::new(max_size);
+        let (Some(&min), Some(&max)) = (sorted_values.first(), sorted_values.last()) else {
+            return digest;
+        };
+        digest.centroids = sorted_values.iter().map(|&value| Centroid::new(value, 1.0)).collect();
+        digest.sum = sorted_values.iter().sum();
+        digest.count = sorted_values.len() as f64;
+        (digest.min, digest.max) = (min, max);
+        digest
+    }
+
+    /// Whether the digest holds values and every centroid of it is one value (weight one), so that its centroids are
+    /// the values themselves. Weights are whole counts, so this is a count equal to the number of centroids.
+    pub fn holds_values(&self) -> bool {
+        !self.centroids.is_empty() && (self.count - self.centroids.len() as f64).abs() < 0.5
     }
 }
 
@@ -562,15 +584,11 @@ impl TDigest {
     /// consuming the output of this method and returning an unpacked
     /// [`TDigest`].
     pub fn to_scalar_state(&self) -> Vec<ScalarValue> {
-        // Gather up all the centroids
-        let centroids: Vec<ScalarValue> = self
-            .centroids
-            .iter()
-            .flat_map(|c| [c.mean(), c.weight()])
-            .map(|v| ScalarValue::Float64(Some(v)))
-            .collect();
-
-        let arr = ScalarValue::new_list_nullable(&centroids, &DataType::Float64);
+        // Gather up all the centroids, written straight into one array (the list the original builds from a scalar
+        // per number, with the same values, field and nulls).
+        let centroids = Float64Array::from_iter_values(
+            self.centroids.iter().flat_map(|c| [c.mean(), c.weight()]),
+        );
 
         vec![
             ScalarValue::UInt64(Some(self.max_size as u64)),
@@ -578,7 +596,7 @@ impl TDigest {
             ScalarValue::Float64(Some(self.count)),
             ScalarValue::Float64(Some(self.max)),
             ScalarValue::Float64(Some(self.min)),
-            ScalarValue::List(arr),
+            SingleRowListArrayBuilder::new(Rc::new(centroids)).build_list_scalar(),
         ]
     }
 
@@ -694,6 +712,7 @@ fn is_sorted(values: &[f64]) -> bool {
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
+    use teseladb_columns::datatypes::DataType;
 
     // A macro to assert the specified `quantile` estimated by `t` is within the
     // allowable relative error bound.
@@ -737,6 +756,26 @@ mod tests {
         let back = TDigest::from_scalar_state(&state);
         assert_eq!(back.count(), nan.count());
         assert!(back.min().is_nan() || back.min().is_infinite());
+    }
+
+    #[test]
+    fn a_digest_of_values_keeps_each_value_and_a_merged_digest_does_not_hold_values() {
+        let values = TDigest::of_values(100, &[1.0, 2.0, 4.0]);
+        assert!(values.holds_values());
+        assert_eq!(
+            (values.count(), values.sum(), values.min(), values.max()),
+            (3.0, 7.0, 1.0, 4.0)
+        );
+        let means: Vec<f64> = values.centroids().iter().map(Centroid::mean).collect();
+        assert_eq!(means, [1.0, 2.0, 4.0]);
+        let back = TDigest::from_scalar_state(&values.to_scalar_state());
+        assert!(back.holds_values());
+
+        let nothing = TDigest::of_values(100, &[]);
+        assert!(!nothing.holds_values());
+        assert_eq!(nothing.count(), 0.0);
+        let merged = TDigest::new(10).merge_unsorted_f64((0..1_000).map(f64::from).collect());
+        assert!(!merged.holds_values());
     }
 
     #[test]

@@ -281,13 +281,11 @@ fn scalar_value(scalar: ScalarValue) -> Result<Value, CommandError> {
         },
         ScalarValue::Float32(Some(v)) => Value::Double(v.into()),
         ScalarValue::Float64(Some(v)) => Value::Double(v),
-        ScalarValue::Decimal128(Some(v), _, scale) => {
-            Decimal128::from_parts(v < 0, v.unsigned_abs(), -i32::from(scale))
-                .map(Value::Decimal128)
-                .ok_or_else(|| {
-                    CommandError::new(BAD_VALUE, "a decimal out of the range of Decimal128")
-                })?
-        }
+        // A decimal of 32 or 64 bits is a decimal as one of 128 bits is, with fewer digits: it goes as a decimal128
+        // with its scale too (as text it would not read back into a decimal column).
+        ScalarValue::Decimal32(Some(v), _, scale) => decimal_value(i128::from(v), scale)?,
+        ScalarValue::Decimal64(Some(v), _, scale) => decimal_value(i128::from(v), scale)?,
+        ScalarValue::Decimal128(Some(v), _, scale) => decimal_value(v, scale)?,
         ScalarValue::Utf8(Some(s))
         | ScalarValue::LargeUtf8(Some(s))
         | ScalarValue::Utf8View(Some(s)) => Value::String(s),
@@ -334,6 +332,13 @@ fn scalar_value(scalar: ScalarValue) -> Result<Value, CommandError> {
         other if other.is_null() => Value::Null,
         other => Value::String(other.to_string()),
     })
+}
+
+/// The decimal128 of the unscaled `value` of a decimal of scale `scale`; `BadValue` out of its range.
+fn decimal_value(value: i128, scale: i8) -> Result<Value, CommandError> {
+    Decimal128::from_parts(value < 0, value.unsigned_abs(), -i32::from(scale))
+        .map(Value::Decimal128)
+        .ok_or_else(|| CommandError::new(BAD_VALUE, "a decimal out of the range of Decimal128"))
 }
 
 /// The error of the command for `error`, with the code of `contracts/sql-command.md`.
@@ -402,6 +407,19 @@ mod tests {
         assert_eq!(largest, Value::Decimal128(whole));
         let within = scalar_value(ScalarValue::UInt64(Some(42))).expect("value");
         assert_eq!(within, Value::Int64(42));
+    }
+
+    #[test]
+    fn a_decimal_of_32_or_64_bits_goes_as_a_decimal128_with_its_scale_as_one_of_128_bits_does() {
+        let expected = Value::Decimal128(Decimal128::from_parts(true, 150, -2).expect("decimal"));
+        let narrow = scalar_value(ScalarValue::Decimal32(Some(-150), 9, 2)).expect("value");
+        let wide = scalar_value(ScalarValue::Decimal64(Some(-150), 18, 2)).expect("value");
+        let widest = scalar_value(ScalarValue::Decimal128(Some(-150), 38, 2)).expect("value");
+        assert_eq!((narrow, wide), (expected.clone(), expected.clone()));
+        assert_eq!(widest, expected);
+        let negative_scale = scalar_value(ScalarValue::Decimal64(Some(7), 18, -3)).expect("value");
+        let thousands = Decimal128::from_parts(false, 7, 3).expect("decimal");
+        assert_eq!(negative_scale, Value::Decimal128(thousands));
     }
 
     #[test]

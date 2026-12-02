@@ -8,7 +8,6 @@ use std::rc::Rc;
 
 use crate::aggregate::common::tdigest::{DEFAULT_MAX_SIZE, TDigest};
 use teseladb_columns::array::Array;
-use teseladb_columns::compute::{filter, is_not_null};
 use teseladb_columns::datatypes::FieldRef;
 use teseladb_columns::{
     array::{ArrayRef, Float32Array, Float64Array},
@@ -284,10 +283,43 @@ impl AggregateUDFImpl for ApproxPercentileCont {
     }
 }
 
+/// How many values go into the digest at once: the rows of one batch of the original (its default batch size). The
+/// original merges each batch it reads into the digest, so its estimate depends on where its batches end; the
+/// accumulator keeps the values it receives and merges them by whole runs of this many, whatever batches, fragments
+/// and partial states carried them, so that a group of up to this many values gets the estimate the original gives
+/// when it reads them in one batch (025 FR-007, FR-012).
+pub(crate) const VALUES_PER_MERGE: usize = 8_192;
+
+/// The sign bit of a double and of its order key.
+const SIGN: u64 = 1 << 63;
+
+/// The key of `value` whose order as an integer is the order of `f64::total_cmp`: the sign bit set for a positive
+/// value, every bit flipped for a negative one.
+fn order_key(value: f64) -> u64 {
+    let bits = value.to_bits();
+    if bits & SIGN == 0 { bits | SIGN } else { !bits }
+}
+
+/// The value whose key is `key` ([`order_key`]).
+fn value_of_key(key: u64) -> f64 {
+    f64::from_bits(if key & SIGN == 0 { !key } else { key & !SIGN })
+}
+
+/// The values of `keys` in ascending order (`f64::total_cmp`), sorting `keys`. Integers sort quicker than doubles
+/// compared with `total_cmp`, which turns both operands of every comparison into such a key: a run of 8,192 keys
+/// sorts in less time than eight batches of 1,024 doubles.
+fn sorted_values(keys: &mut [u64]) -> Vec<f64> {
+    keys.sort_unstable();
+    keys.iter().map(|&key| value_of_key(key)).collect()
+}
+
 /// Approx percentile accumulator.
 #[derive(Debug)]
 pub struct ApproxPercentileAccumulator {
     digest: TDigest,
+    /// The values received and not merged into `digest` yet, fewer than [`VALUES_PER_MERGE`], as their order keys
+    /// ([`order_key`]), which sort quicker than the doubles.
+    pending: Vec<u64>,
     percentile: PercentileParam,
     return_type: DataType,
 }
@@ -295,7 +327,7 @@ pub struct ApproxPercentileAccumulator {
 impl ApproxPercentileAccumulator {
     /// Makes it with its signature.
     pub fn new(percentile: PercentileParam, return_type: DataType) -> Self {
-        Self { digest: TDigest::new(DEFAULT_MAX_SIZE), percentile, return_type }
+        Self::new_with_max_size(percentile, return_type, DEFAULT_MAX_SIZE)
     }
 
     pub(crate) fn new_with_max_size(
@@ -303,7 +335,7 @@ impl ApproxPercentileAccumulator {
         return_type: DataType,
         max_size: usize,
     ) -> Self {
-        Self { digest: TDigest::new(max_size), percentile, return_type }
+        Self { digest: TDigest::new(max_size), pending: Vec::new(), percentile, return_type }
     }
 
     /// Callers must only invoke this when a percentile argument actually
@@ -321,6 +353,51 @@ impl ApproxPercentileAccumulator {
     pub(crate) fn merge_digests(&mut self, digests: &[TDigest]) {
         let digests = digests.iter().chain(std::iter::once(&self.digest));
         self.digest = TDigest::merge_digests(digests)
+    }
+
+    /// Merges the pending values into the digest, sorted, as the original merges the values of one batch.
+    fn merge_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        self.digest = self.digest.merge_sorted_f64(&sorted_values(&mut self.pending));
+        self.pending.clear();
+    }
+
+    /// Merges each whole run of pending values, in the order they came, and keeps the rest pending.
+    fn merge_full_run(&mut self) {
+        while self.pending.len() >= VALUES_PER_MERGE {
+            let run = sorted_values(&mut self.pending[..VALUES_PER_MERGE]);
+            self.digest = self.digest.merge_sorted_f64(&run);
+            self.pending.drain(..VALUES_PER_MERGE);
+        }
+    }
+
+    /// Adds the values of `values`, without its nulls, to the pending ones.
+    fn keep_values(&mut self, values: &ArrayRef) -> Result<()> {
+        let valid = |row: &usize| values.is_valid(*row);
+        match values.data_type() {
+            DataType::Float64 => {
+                let array = downcast_value!(values, Float64Array);
+                if values.null_count() == 0 {
+                    self.pending.extend(array.values().iter().map(|&value| order_key(value)));
+                } else {
+                    let key = |row: usize| order_key(array.value(row));
+                    self.pending.extend((0..array.len()).filter(valid).map(key));
+                }
+            }
+            DataType::Float32 => {
+                let array = downcast_value!(values, Float32Array);
+                let key = |row: usize| order_key(f64::from(array.value(row)));
+                self.pending.extend((0..array.len()).filter(valid).map(key));
+            }
+            e => {
+                return internal_err!(
+                    "APPROX_PERCENTILE_CONT is not expected to receive the type {e:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
     // pub(crate) for approx_percentile_cont_with_weight
@@ -345,7 +422,16 @@ impl ApproxPercentileAccumulator {
 
 impl Accumulator for ApproxPercentileAccumulator {
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        let mut state: Vec<ScalarValue> = self.digest.to_scalar_state().into_iter().collect();
+        // Values not merged into anything go as the values themselves (centroids of weight one), so that the final
+        // stage merges them with the other states' values as if they had come in one batch.
+        let mut state: Vec<ScalarValue> = if self.digest.count() == 0.0 && !self.pending.is_empty()
+        {
+            let values = sorted_values(&mut self.pending);
+            TDigest::of_values(self.digest.max_size(), &values).to_scalar_state()
+        } else {
+            self.merge_pending();
+            self.digest.to_scalar_state()
+        };
         state.push(ScalarValue::Float64(self.percentile.get().ok()));
         Ok(state)
     }
@@ -354,19 +440,13 @@ impl Accumulator for ApproxPercentileAccumulator {
         if values.len() > 1 {
             self.resolve_percentile(&values[1])?;
         }
-
-        // Remove any nulls before computing the percentile
-        let mut values = Rc::clone(&values[0]);
-        if values.null_count() > 0 {
-            values = filter(&values, &is_not_null(&values)?)?;
-        }
-        let sorted_values = &teseladb_columns::compute::sort(&values, None)?;
-        let sorted_values = ApproxPercentileAccumulator::convert_to_float(sorted_values)?;
-        self.digest = self.digest.merge_sorted_f64(&sorted_values);
+        self.keep_values(&values[0])?;
+        self.merge_full_run();
         Ok(())
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
+        self.merge_pending();
         if self.digest.count() == 0.0 {
             return ScalarValue::try_from(self.return_type.clone());
         }
@@ -401,21 +481,36 @@ impl Accumulator for ApproxPercentileAccumulator {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        self.merge_digests(&states);
-
+        // A state of values (centroids of weight one) adds its values to the pending ones; the others are digests.
+        let (values, digests): (Vec<TDigest>, Vec<TDigest>) =
+            states.into_iter().partition(TDigest::holds_values);
+        for state in &values {
+            self.pending
+                .extend(state.centroids().iter().map(|centroid| order_key(centroid.mean())));
+        }
+        if !digests.is_empty() {
+            self.merge_digests(&digests);
+        }
+        self.merge_full_run();
         Ok(())
     }
 
     fn size(&self) -> usize {
         size_of_val(self) + self.digest.size() - size_of_val(&self.digest) + self.return_type.size()
             - size_of_val(&self.return_type)
+            + self.pending.capacity() * size_of::<u64>()
     }
 }
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
+    use std::rc::Rc;
+
+    use teseladb_columns::array::{ArrayRef, Float64Array};
     use teseladb_columns::datatypes::DataType;
+    use teseladb_sqlplan::common::ScalarValue;
+    use teseladb_sqlplan::expr::Accumulator;
 
     use crate::aggregate::common::tdigest::TDigest;
 
@@ -432,6 +527,132 @@ mod tests {
             DataType::Float64,
             100,
         )
+    }
+
+    fn floats(values: impl IntoIterator<Item = f64>) -> ArrayRef {
+        Rc::new(Float64Array::from_iter_values(values))
+    }
+
+    fn evaluated(accumulator: &mut ApproxPercentileAccumulator) -> f64 {
+        match accumulator.evaluate().expect("evaluate") {
+            ScalarValue::Float64(Some(value)) => value,
+            other => panic!("not a double: {other:?}"),
+        }
+    }
+
+    /// The states of `partials` as the final stage receives them: one row per partial state.
+    fn states_of(partials: &mut [ApproxPercentileAccumulator]) -> Vec<ArrayRef> {
+        let states: Vec<Vec<ScalarValue>> =
+            partials.iter_mut().map(|p| p.state().expect("state")).collect();
+        (0..states[0].len())
+            .map(|field| {
+                ScalarValue::iter_to_array(states.iter().map(|state| state[field].clone()))
+                    .expect("state column")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn values_sorted_by_their_keys_come_in_the_order_of_total_cmp_with_their_bits() {
+        let specials = [
+            f64::NAN,
+            -f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -0.0,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            f64::from_bits(1 | (1 << 63)),
+            f64::MAX,
+            f64::MIN,
+            1.5,
+            -1.5,
+        ];
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        // Short and long runs; values of one magnitude and values of any bits.
+        for len in [3, 1_000, 9_000] {
+            for narrow in [false, true] {
+                let values: Vec<f64> = (0..len)
+                    .map(|i| match i % 7 {
+                        0 => specials[(next() % specials.len() as u64) as usize],
+                        _ if narrow => 1_000.0 + (next() % 1_000) as f64 / 7.0,
+                        _ => f64::from_bits(next()),
+                    })
+                    .collect();
+                let mut expected = values.clone();
+                expected.sort_by(f64::total_cmp);
+                let mut keys: Vec<u64> = values.iter().map(|&v| super::order_key(v)).collect();
+                let sorted = super::sorted_values(&mut keys);
+                let bits = |all: &[f64]| all.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&sorted), bits(&expected), "{len} values, narrow {narrow}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_percentile_of_few_values_does_not_depend_on_how_batches_and_partial_states_split_them() {
+        // One batch of the hundred values, as the original reads a collection of a hundred rows.
+        let mut whole = make_accumulator();
+        whole.update_batch(&[floats((1..=100).rev().map(f64::from))]).expect("update");
+        let alone = TDigest::new(100).merge_unsorted_f64((1..=100).map(f64::from).collect());
+        assert_eq!(evaluated(&mut whole), alone.estimate_quantile(0.5));
+
+        // Batches of ten spread over four partial states, as a read over several fragments gives them.
+        let mut partials: Vec<_> = (0..4).map(|_| make_accumulator()).collect();
+        for (index, start) in (1..=100).step_by(10).enumerate() {
+            let batch = floats((start..start + 10).map(f64::from));
+            partials[index % 4].update_batch(&[batch]).expect("update");
+        }
+        let mut last = make_accumulator();
+        last.merge_batch(&states_of(&mut partials)).expect("merge");
+        assert_eq!(evaluated(&mut last), evaluated(&mut whole));
+    }
+
+    #[test]
+    fn values_past_one_merge_are_merged_by_whole_runs_as_the_original_merges_its_batches() {
+        let run = super::VALUES_PER_MERGE;
+        let values: Vec<f64> = (0..3 * run).map(|v| ((v * 7919) % (3 * run)) as f64).collect();
+        let mut accumulator = make_accumulator();
+        for chunk in values.chunks(1_000) {
+            accumulator.update_batch(&[floats(chunk.iter().copied())]).expect("update");
+        }
+        let expected = values
+            .chunks(run)
+            .fold(TDigest::new(100), |digest, chunk| digest.merge_unsorted_f64(chunk.to_vec()));
+        assert_eq!(evaluated(&mut accumulator), expected.estimate_quantile(0.5));
+        assert_eq!(accumulator.digest.count(), values.len() as f64);
+    }
+
+    #[test]
+    fn a_state_that_carries_merged_centroids_is_merged_as_a_digest() {
+        let run = super::VALUES_PER_MERGE;
+        let mut big = make_accumulator();
+        big.update_batch(&[floats((0..run).map(|v| v as f64))]).expect("update");
+        let mut small = make_accumulator();
+        small.update_batch(&[floats([0.5, 1.5])]).expect("update");
+        let mut last = make_accumulator();
+        last.merge_batch(&states_of(&mut [big, small, make_accumulator()])).expect("merge");
+        assert_eq!(last.digest.count() + last.pending.len() as f64, run as f64 + 2.0);
+        let median = evaluated(&mut last);
+        assert!((median - run as f64 / 2.0).abs() < run as f64 * 0.01, "{median}");
+    }
+
+    #[test]
+    fn nulls_are_left_out_and_the_size_counts_the_values_kept() {
+        let mut accumulator = make_accumulator();
+        let before = accumulator.size();
+        let with_nulls: ArrayRef = Rc::new(Float64Array::from(vec![Some(3.0), None, Some(1.0)]));
+        accumulator.update_batch(&[with_nulls]).expect("update");
+        assert!(accumulator.size() >= before + 2 * size_of::<f64>());
+        assert_eq!(evaluated(&mut accumulator), 2.0);
     }
 
     #[test]
