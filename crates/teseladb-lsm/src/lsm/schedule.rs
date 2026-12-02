@@ -36,7 +36,8 @@ impl Lsm {
             }
             return Some(Job::Delete(Script::delete(&self.cfg, &numbers)));
         }
-        if let Some(job) = self.take_request() {
+        let first = self.compaction_first();
+        if !first && let Some(job) = self.take_request() {
             return Some(job);
         }
         // Clearings whose tombstones reached a file: one compaction of everything removes them.
@@ -78,6 +79,10 @@ impl Lsm {
         // Nothing to compact: the clearings and the compactions asked for are done.
         self.done.cleared.extend(std::mem::take(&mut self.clears_compacting));
         self.done.compacted.extend(std::mem::take(&mut self.manual_compacting));
+        // Nothing could be compacted now: the requests go on.
+        if first && let Some(job) = self.take_request() {
+            return Some(job);
+        }
         if let Some(plan) = compaction::collect_values(&self.version) {
             return Some(Job::Compact(Box::new(self.compaction(plan))));
         }
@@ -94,6 +99,16 @@ impl Lsm {
             )));
         }
         None
+    }
+
+    /// Whether a compaction goes before the queued exports, ingestions and clearings, and an export does not set
+    /// it aside: level 0 has as many files as slow the writers down ([`LsmConfig::l0_slow`](crate::LsmConfig)).
+    /// Each request adds to level 0 (the flush it waits for, the files it ingests) and an export reads every file
+    /// of level 0 over its interval: with requests always queued (ranges changing core every second) no compaction
+    /// ran, level 0 reached 350 files, writes were refused as overloaded and each export read hundreds of files
+    /// (lane STOR).
+    pub(super) fn compaction_first(&self) -> bool {
+        self.version.levels[0].len() >= self.cfg.l0_slow
     }
 
     /// Frees part of the flushed memtables nothing reads any more: those of the graveyard that

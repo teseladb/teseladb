@@ -106,6 +106,97 @@ fn an_export_ends_while_writes_and_other_exports_keep_coming() {
     assert!(ended.is_some_and(|i| i < 100), "the first export ended at step {ended:?}");
 }
 
+/// An ingestion goes ahead of the exports queued before it, which touch none of its keys: the range it brings
+/// serves nothing until it is in, while a range being exported goes on serving (lane STOR: behind a core's queued
+/// exports, the ranges handed to it waited up to 54 s without serving).
+#[test]
+fn an_ingestion_goes_ahead_of_the_exports_queued_before_it() {
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&small(), &mut disk);
+    let exports: Vec<u64> = (0..30u64)
+        .map(|i| {
+            lsm.put(GroupId(10 + i), i + 1, format!("a{i:03}").as_bytes(), ts(10, 0), b"v")
+                .unwrap();
+            let (start, end) = (format!("a{i:03}"), format!("a{i:03}z"));
+            lsm.export(start.as_bytes(), end.as_bytes(), ts(20, 0), format!("e-{i}").into())
+        })
+        .collect();
+    let ingest = lsm.ingest(Vec::new(), b"x", b"y");
+    let mut exported = 0;
+    for _ in 0..100_000 {
+        let polled = lsm.poll_io_step(Nanos::ZERO);
+        let mut done = lsm.take_completions();
+        if let teseladb_lsm::Polled::Op(op) = polled {
+            let c = lsm.on_io_done(disk.execute(op), Nanos::ZERO);
+            done.exported.extend(c.exported);
+            done.ingested.extend(c.ingested);
+        }
+        exported += done.exported.iter().filter(|(id, _)| exports.contains(id)).count();
+        if done.ingested.iter().any(|(id, r)| *id == ingest && r.is_ok()) {
+            break;
+        }
+    }
+    assert!(exported < 2, "{exported} exports ended before the ingestion");
+}
+
+/// An ingestion never goes ahead of a request queued before it over its keys: a range that left the core and came
+/// back is dropped first and ingested then, not the other way round.
+#[test]
+fn an_ingestion_waits_for_a_request_over_its_keys_queued_before_it() {
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&small(), &mut disk);
+    for i in 0..30u64 {
+        lsm.put(GroupId(10 + i), i + 1, format!("a{i:03}").as_bytes(), ts(10, 0), b"v").unwrap();
+        let (start, end) = (format!("a{i:03}"), format!("a{i:03}z"));
+        lsm.export(start.as_bytes(), end.as_bytes(), ts(20, 0), format!("e-{i}").into());
+    }
+    lsm.put(G, 100, b"x5", ts(10, 0), b"v").unwrap();
+    let dropped = lsm.drop_range(G, vec![(b"x".to_vec(), b"y".to_vec())]);
+    let ingest = lsm.ingest(Vec::new(), b"x", b"y");
+    let mut order = Vec::new();
+    for _ in 0..100_000 {
+        let polled = lsm.poll_io_step(Nanos::ZERO);
+        let mut done = lsm.take_completions();
+        if let teseladb_lsm::Polled::Op(op) = polled {
+            let c = lsm.on_io_done(disk.execute(op), Nanos::ZERO);
+            done.cleared.extend(c.cleared);
+            done.ingested.extend(c.ingested);
+        }
+        order.extend(done.cleared.into_iter().filter(|id| *id == dropped));
+        order.extend(done.ingested.into_iter().map(|(id, _)| id).filter(|id| *id == ingest));
+        if order.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(order, [dropped, ingest]);
+}
+
+/// Level 0 stays below the limit where writes are refused while exports are always queued: its compaction goes
+/// before them once it slows the writers (lane STOR: each export waits for the flush of what was written before
+/// it, one more file of level 0 each; with requests always queued no compaction ran, level 0 reached 350 files,
+/// writes were refused as overloaded and every export read hundreds of files).
+#[test]
+fn level_zero_is_compacted_while_exports_keep_coming() {
+    let cfg = LsmConfig { compaction_bytes_per_sec: 1 << 40, ..small() };
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&cfg, &mut disk);
+    let (mut most, mut asked, mut ended) = (0, 0u32, 0u32);
+    for i in 0..20_000u64 {
+        // A write, then an export of the interval it wrote to, whenever fewer than four wait.
+        lsm.put(GroupId(10 + i), i + 1, format!("k{i:06}").as_bytes(), ts(10, 0), b"value")
+            .unwrap();
+        if asked - ended < 4 {
+            let (start, end) = (format!("k{i:06}"), format!("k{i:06}z"));
+            lsm.export(start.as_bytes(), end.as_bytes(), ts(20, 0), format!("e-{i}").into());
+            asked += 1;
+        }
+        ended += u32::try_from(step(&mut lsm, &mut disk).len()).unwrap();
+        most = most.max(lsm.metrics().level_files[0]);
+    }
+    assert!(ended > 100, "{ended} exports ended");
+    assert!(most < cfg.l0_reject, "level 0 reached {most} files ({ended} exports ended)");
+}
+
 #[test]
 fn an_exported_interval_reads_the_same_after_ingestion() {
     let cfg = LsmConfig {

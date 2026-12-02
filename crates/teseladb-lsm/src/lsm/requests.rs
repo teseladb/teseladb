@@ -193,11 +193,28 @@ impl Lsm {
     /// memtable that holds the last of those writes is frozen here if it is still the active one: requests asked
     /// for one after another then wait for one flush between them, not one each.
     pub(super) fn front_ready(&mut self) -> Option<bool> {
+        self.exports_last();
         let needs = match self.requests.front()? {
             Request::Export { needs, .. } | Request::Clear { needs, .. } => *needs,
             Request::Ingest { .. } => return Some(true),
         };
         Some(self.flushed_up_to(needs))
+    }
+
+    /// Moves the first ingestion or clearing of the queue to its head, ahead of the exports asked for before it:
+    /// the range an ingestion brings serves nothing until it is in, and an ingestion waits for the clearings asked
+    /// for before it (a range that left the core and comes back is dropped first), while a range being exported
+    /// goes on serving. Behind every export of its core, a range handed to it waited up to 227 s without serving
+    /// while ranges changed core one after another (lane STOR). The ingestions and clearings keep their order. An
+    /// export shares no key with them: the ranges of a node are disjoint and none changes its bounds while it
+    /// changes core; an export whose range changed meanwhile is given up by whoever asked for it.
+    fn exports_last(&mut self) {
+        let urgent = self.requests.iter().position(|r| !matches!(r, Request::Export { .. }));
+        if let Some(i) = urgent.filter(|i| *i > 0)
+            && let Some(r) = self.requests.remove(i)
+        {
+            self.requests.push_front(r);
+        }
     }
 
     /// The next export or ingestion, when it can start.
