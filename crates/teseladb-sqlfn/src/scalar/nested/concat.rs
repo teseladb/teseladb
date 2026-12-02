@@ -405,23 +405,20 @@ fn array_concat_with_return_type(args: &[ArrayRef], return_type: &DataType) -> R
         return exec_err!("array_concat expects at least one argument");
     }
 
-    let mut all_null = true;
-    for arg in args {
-        if arg.data_type() == &DataType::Null {
-            continue;
-        }
-        if arg.null_count() < arg.len() {
-            all_null = false;
-        }
-    }
+    // A row is NULL when all its arguments are NULL (concat_internal reads that per row, before
+    // the dimensions are aligned); a batch where every argument is NULL is that case for each row.
+    let all_null = args
+        .iter()
+        .filter(|arg| arg.data_type() != &DataType::Null)
+        .all(|arg| arg.null_count() == arg.len());
 
     if all_null {
         Ok(teseladb_columns::array::make_array(ArrayData::new_null(return_type, args[0].len())))
     } else {
         let field = list_inner_field("array_concat", return_type)?;
         match return_type {
-            DataType::List(_) => concat_internal::<i32>(args, Some(&field)),
-            DataType::LargeList(_) => concat_internal::<i64>(args, Some(&field)),
+            DataType::List(_) => concat_internal::<i32>(args, Some(&field), RowNulls::Inputs),
+            DataType::LargeList(_) => concat_internal::<i64>(args, Some(&field), RowNulls::Inputs),
             arg_type => exec_err!("array_concat does not support type {arg_type}"),
         }
     }
@@ -442,6 +439,28 @@ fn append_prepend_return_type(
     }
 }
 
+/// Which arrays say that a row of [`concat_internal`]'s output is NULL.
+#[derive(Clone, Copy)]
+enum RowNulls {
+    /// The arguments as given: `array_concat` answers NULL for a row whose arguments are all
+    /// NULL, also when one of them has fewer dimensions than the result, whatever the other rows
+    /// of the batch are (025 FR-007).
+    Inputs,
+    /// The arguments once their dimensions are aligned, where a wrapped NULL is a list holding a
+    /// null element: `array_append` and `array_prepend` of a nested element.
+    Aligned,
+}
+
+/// The null buffer of a row-wise concatenation: a row is NULL only if it is NULL in every
+/// array, the OR of their validity bits. An array without a null buffer makes every row valid.
+fn row_nulls_of<'a>(nulls: impl Iterator<Item = Option<&'a NullBuffer>>) -> Option<NullBuffer> {
+    nulls
+        .map(|n| n.map(|n| n.inner().clone()))
+        .reduce(|a, b| Some(&a? | &b?))
+        .flatten()
+        .map(NullBuffer::new)
+}
+
 /// Concatenates the list arrays in `args` row-wise.
 ///
 /// `field` is the list field the output must carry. `array_concat` passes the
@@ -450,7 +469,9 @@ fn append_prepend_return_type(
 fn concat_internal<O: OffsetSizeTrait>(
     args: &[ArrayRef],
     field: Option<&FieldRef>,
+    row_nulls: RowNulls,
 ) -> Result<ArrayRef> {
+    let input_nulls = row_nulls_of(args.iter().map(|arg| arg.nulls()));
     let args = align_array_dimensions::<O>(args.to_vec())?;
 
     let list_arrays =
@@ -473,18 +494,16 @@ fn concat_internal<O: OffsetSizeTrait>(
     let mut offsets: Vec<O> = Vec::with_capacity(row_count + 1);
     offsets.push(O::zero());
 
-    // Compute the output null buffer: a row is null only if null in ALL input
-    // arrays. This is the bitwise OR of validity bits (valid if valid in ANY
-    // input). If any array has no null buffer (all valid), no output row can be
-    // null.
-    let nulls = list_arrays.iter().filter_map(|la| la.nulls()).collect::<Vec<_>>();
-    let valid = if nulls.len() == list_arrays.len() {
-        nulls.iter().map(|n| n.inner().clone()).reduce(|a, b| &a | &b).map(NullBuffer::new)
-    } else {
-        None
+    let valid = match row_nulls {
+        RowNulls::Inputs => input_nulls,
+        RowNulls::Aligned => row_nulls_of(list_arrays.iter().map(|la| la.nulls())),
     };
 
     for row_idx in 0..row_count {
+        if valid.as_ref().is_some_and(|nulls| nulls.is_null(row_idx)) {
+            offsets.push(O::usize_as(mutable.len()));
+            continue;
+        }
         for (arr_idx, list_array) in list_arrays.iter().enumerate() {
             if list_array.is_null(row_idx) {
                 continue;
@@ -558,7 +577,9 @@ where
     let field = list_inner_field(name, return_type)?;
 
     let res = match list_array.value_type() {
-        DataType::List(_) | DataType::LargeList(_) => concat_internal::<O>(args, Some(&field))?,
+        DataType::List(_) | DataType::LargeList(_) => {
+            concat_internal::<O>(args, Some(&field), RowNulls::Aligned)?
+        }
         _ => {
             return generic_append_and_prepend::<O>(list_array, element_array, field, is_append);
         }
@@ -648,6 +669,70 @@ mod tests {
         crate::scalar::nested::utils::tests::check_sliced_list_behavior(|input| {
             array_concat_inner(&[Rc::clone(input), Rc::clone(input)])
         })
+    }
+
+    /// `array_concat(<2-D NULL>, <1-D NULL>)` is NULL: a row whose arguments are all NULL is
+    /// NULL, even when one of them has fewer dimensions than the result.
+    #[test]
+    fn test_concat_all_null_batch_with_lower_dimension_is_null() -> Result<()> {
+        let one_d = DataType::new_list(DataType::Int64, true);
+        let two_d = DataType::new_list(one_d.clone(), true);
+        let result = array_concat_inner(&[
+            teseladb_columns::array::new_null_array(&two_d, 1),
+            teseladb_columns::array::new_null_array(&one_d, 1),
+        ])?;
+        assert_eq!(result.data_type(), &two_d);
+        assert!(result.is_null(0));
+        Ok(())
+    }
+
+    /// The same row is NULL in a batch with other rows: its value does not depend on how the
+    /// scan cuts the rows into batches (025 FR-007). A NULL argument of fewer dimensions only
+    /// adds nothing to a row that another argument makes a list.
+    #[test]
+    fn test_concat_all_null_row_with_lower_dimension_is_null_in_any_batch() -> Result<()> {
+        use teseladb_columns::array::ListArray;
+        use teseladb_columns::datatypes::Int64Type;
+
+        let one_d =
+            ListArray::from_iter_primitive::<Int64Type, _, _>(vec![Some(vec![Some(1)]), None]);
+        let one_d_type = one_d.data_type().clone();
+        // [[[1]], NULL] as List(List(Int64)).
+        let two_d: ArrayRef = Rc::new(GenericListArray::<i32>::try_new(
+            Rc::new(Field::new_list_field(one_d_type.clone(), true)),
+            OffsetBuffer::new(vec![0, 1, 1].into()),
+            Rc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![Some(vec![Some(1)])])),
+            Some(NullBuffer::from(vec![true, false])),
+        )?);
+        // [NULL, NULL] and [[2], NULL] as List(Int64).
+        let partly_null: ArrayRef =
+            Rc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+                Some(vec![Some(2)]),
+                None,
+            ]));
+        let one_d_nulls = teseladb_columns::array::new_null_array(&one_d_type, 2);
+        let result = array_concat_inner(&[Rc::clone(&two_d), Rc::clone(&partly_null)])?;
+        let list = as_generic_list_array::<i32>(&result)?;
+        assert!(!list.is_null(0));
+        assert_eq!(list.value(0).len(), 2, "[[1], [2]]");
+        assert!(list.is_null(1), "both arguments NULL in row 1");
+        let result = array_concat_inner(&[two_d, one_d_nulls])?;
+        let list = as_generic_list_array::<i32>(&result)?;
+        assert_eq!(list.value(0).len(), 2, "[[1], NULL]");
+        assert!(list.is_null(1), "both arguments NULL in row 1");
+        Ok(())
+    }
+
+    /// Lists of the same dimensions, all null in the batch, still give NULL.
+    #[test]
+    fn test_concat_all_null_batch_same_dimension_is_null() -> Result<()> {
+        let one_d = DataType::new_list(DataType::Int64, true);
+        let result = array_concat_inner(&[
+            teseladb_columns::array::new_null_array(&one_d, 2),
+            teseladb_columns::array::new_null_array(&one_d, 2),
+        ])?;
+        assert_eq!(result.null_count(), 2);
+        Ok(())
     }
 
     #[test]

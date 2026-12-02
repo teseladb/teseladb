@@ -372,9 +372,11 @@ fn vectored_iter<'a, T: StringArrayType<'a> + 'a>(
     a_v: &'a dyn AnyDictionaryArray,
 ) -> impl Iterator<Item = Option<&'a str>> + 'a {
     let nulls = a_v.nulls();
-    let keys = a_v.normalized_keys();
+    // A dictionary without values has every row null, and its keys point nowhere.
+    let no_values = a_v.values().is_empty();
+    let keys = if no_values { vec![0; a_v.keys().len()] } else { a_v.normalized_keys() };
     keys.into_iter().enumerate().map(move |(idx, key)| {
-        if nulls.is_some_and(|n| n.is_null(idx)) || a.is_null(key) {
+        if no_values || nulls.is_some_and(|n| n.is_null(idx)) || a.is_null(key) {
             return None;
         }
         Some(a.value(key))
@@ -2415,5 +2417,36 @@ mod tests {
     enum DatumType {
         Array,
         Scalar,
+    }
+
+    /// A dictionary whose rows are all null may hold no values at all (a batch of a column that
+    /// is null in every row it read): comparing it with another column answers null for each
+    /// row instead of panicking on its empty values.
+    #[test]
+    fn like_of_an_all_null_dictionary_without_values_is_null() {
+        let empty: DictionaryArray<Int8Type> = DictionaryArray::new(
+            Int8Array::from(vec![None, None]),
+            std::rc::Rc::new(StringArray::from(Vec::<&str>::new())),
+        );
+        let empty_binary: DictionaryArray<Int8Type> = DictionaryArray::new(
+            Int8Array::from(vec![None, None]),
+            std::rc::Rc::new(BinaryArray::from(Vec::<&[u8]>::new())),
+        );
+        let other = StringArray::from(vec!["a%", "b"]);
+        let other_dict: DictionaryArray<Int8Type> = vec!["a%", "b"].into_iter().collect();
+        for result in [
+            like(&empty, &other),
+            like(&other, &empty),
+            like(&empty, &other_dict),
+            like(&other_dict, &empty),
+            contains(&empty, &other),
+            like(&empty, &Scalar::new(StringArray::from(vec!["a%"]))),
+            like(&Scalar::new(StringArray::from(vec!["a"])), &empty),
+            contains(&empty_binary, &BinaryArray::from(vec![b"a".as_ref(), b"b".as_ref()])),
+        ] {
+            let result = result.expect("the kernel answers");
+            assert_eq!(result.len(), 2);
+            assert_eq!(result.null_count(), 2);
+        }
     }
 }
