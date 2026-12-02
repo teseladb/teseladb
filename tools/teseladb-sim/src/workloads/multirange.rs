@@ -18,7 +18,7 @@
 //! linearizability checkers.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -75,6 +75,11 @@ const DOC_TYPE: u8 = 1;
 const HAD_TAG: u8 = 1;
 /// The checker of the ranges' bounds against Group 0's table (A007-3-1).
 pub(crate) const RANGE_BOUNDS: &str = "range_bounds";
+/// The checker of the replicas opened with nothing of their range (005 FR-015, D-067): one applies
+/// no entry before a snapshot brought it the range's data. A range born from a split has in its
+/// log nothing of what its parent's cut left it, so entries applied over what the node kept from
+/// an older life of the range rebuild it without the writes its parent took before the cut.
+pub(crate) const RANGE_WITHOUT_DATA: &str = "range_without_data";
 
 pub(crate) fn doc(k: u64) -> Vec<u8> {
     vec![1, (k * 16 + 8) as u8]
@@ -217,6 +222,11 @@ pub struct MultiRangeWorkload {
     settled: BTreeMap<GroupId, u64>,
     /// The first time a replica past that index had other bounds than Group 0 records.
     bounds_violation: Option<Violation>,
+    /// The replicas `(node, range)` opened with nothing of their range, until a snapshot or a
+    /// reopening gives them its data ([`RANGE_WITHOUT_DATA`]).
+    opened_empty: BTreeSet<(u32, GroupId)>,
+    /// The first replica that applied an entry with nothing of its range.
+    empty_violation: Option<Violation>,
 }
 
 impl MultiRangeWorkload {
@@ -262,6 +272,36 @@ impl MultiRangeWorkload {
             foreign: Vec::new(),
             settled: BTreeMap::new(),
             bounds_violation: None,
+            opened_empty: BTreeSet::new(),
+            empty_violation: None,
+        }
+    }
+
+    /// Notes the first replica opened with nothing of its range that applied an entry before a
+    /// snapshot or an ingest brought it the range's data ([`RANGE_WITHOUT_DATA`]). One that got
+    /// the data, or is gone, is no longer followed.
+    fn check_empty(&mut self, w: &mut World) {
+        let followed: Vec<(u32, GroupId)> = self.opened_empty.iter().copied().collect();
+        for (node, g) in followed {
+            if !w.nodes[node as usize].alive {
+                continue;
+            }
+            let Some((applied, floor)) =
+                self.sm(w, node, g).map(|sm| (sm.applied_index(), sm.log_floor()))
+            else {
+                self.opened_empty.remove(&(node, g));
+                continue;
+            };
+            if floor > 0 {
+                self.opened_empty.remove(&(node, g));
+            } else if applied > 0 && self.empty_violation.is_none() {
+                let detail = format!(
+                    "range {} on node {node} opened with nothing of its range and applied entry \
+                     {applied} before any snapshot brought it the range's data",
+                    g.0
+                );
+                self.empty_violation = Some(Violation::safety(RANGE_WITHOUT_DATA, detail));
+            }
         }
     }
 
@@ -388,12 +428,18 @@ impl MultiRangeWorkload {
             sm.expect_snapshot();
             let (s, e) = (sm.bounds().0.to_vec(), sm.bounds().1.to_vec());
             let born = sm.born();
+            let empty = StateMachine::needs_snapshot(&sm);
             let voters: Vec<NodeId> = (1..=u64::from(self.nodes)).map(NodeId).collect();
             let desc = GroupDesc { group: g, voters, learners: vec![] };
             // Not frozen: a core thaws only as time passes.
             let c = w.cluster_core(node, core).expect("checked above");
             if c.create_group(desc, NodeSm::Range(sm)).is_err() {
                 return;
+            }
+            if empty {
+                self.opened_empty.insert((node, g));
+            } else {
+                self.opened_empty.remove(&(node, g));
             }
             let host = self.hosts.get_mut(&node).expect("checked above");
             match born {
@@ -1315,6 +1361,7 @@ impl Workload for MultiRangeWorkload {
             }
         }
         self.transfer(w);
+        self.check_empty(w);
     }
 
     fn on_crash(&mut self, w: &mut World, node: u32) {
@@ -1330,6 +1377,8 @@ impl Workload for MultiRangeWorkload {
             rec.ended = Some(now);
         }
         self.hosts.remove(&node);
+        // Its replicas open again at the restart, each as its state then says.
+        self.opened_empty.retain(|(n, _)| *n != node);
         // The server's idle flush starts again with the node: one done before the crash does not
         // count for the memtable the restart refills.
         self.idle.remove(&node);
@@ -1367,6 +1416,9 @@ impl Workload for MultiRangeWorkload {
     }
 
     fn finish(&mut self, _w: &mut World) -> Result<(), Violation> {
+        if let Some(v) = self.empty_violation.take() {
+            return Err(v);
+        }
         if let Some(v) = self.bounds_violation.take() {
             return Err(v);
         }
