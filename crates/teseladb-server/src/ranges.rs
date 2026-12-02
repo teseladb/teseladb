@@ -46,6 +46,16 @@ pub const SIZE_CHECK_EVERY: Nanos = Nanos::from_secs(1);
 /// `SplitRange`, `CompleteSplit`): Group 0 refuses a repeated one, and a lost one goes again.
 const RESEND_EVERY: Nanos = Nanos::from_millis(500);
 
+/// How long the core of a new range's descriptor waits before it creates the range with nothing
+/// of its own, while the range it was cut from runs on another core of the node, whose replica
+/// takes it with the keys its cut writes ([`Replicas::open`]). A replica of the parent that
+/// installed a snapshot past the cut never takes it.
+pub const PARENT_CORE_WAIT: Nanos = Nanos::from_secs(10);
+
+/// How often a core looks for the ranges its replicas cut that Group 0 gives another core
+/// ([`Replicas::open`]): it walks every descriptor, so not at every turn of the core.
+const TAKE_EVERY: Nanos = Nanos::from_millis(100);
+
 /// A range this core leads, as its duties need it.
 struct Led {
     desc: RangeDesc,
@@ -354,6 +364,13 @@ pub struct Replicas {
     told: BTreeMap<GroupId, Vec<u8>>,
     /// What the catalog holds of the data space, which tells the vacant ranges.
     occupied: Occupied,
+    /// The time of the last [`Replicas::lead`].
+    now: Nanos,
+    /// Since when each range waits for another core of the node to take it
+    /// ([`PARENT_CORE_WAIT`]).
+    parent_wait: BTreeMap<GroupId, Nanos>,
+    /// When this core next looks for the ranges its replicas cut ([`TAKE_EVERY`]).
+    take_at: Nanos,
 }
 
 /// The rule that asked for a split (FR-005, FR-006, FR-009), as the node's log says it.
@@ -445,6 +462,9 @@ impl Replicas {
             chunks: (BTreeMap::new(), None),
             told: BTreeMap::new(),
             occupied: Occupied::default(),
+            now: Nanos::ZERO,
+            parent_wait: BTreeMap::new(),
+            take_at: Nanos::ZERO,
         }
     }
 
@@ -515,6 +535,11 @@ impl Replicas {
     /// Group 0's descriptors of the ranges this node holds on this core.
     pub fn descs(&self) -> impl Iterator<Item = &RangeDesc> {
         self.descs.values()
+    }
+
+    /// Group 0's descriptor of range `g`, if this node holds it on this core.
+    pub fn desc(&self, g: GroupId) -> Option<&RangeDesc> {
+        self.descs.get(&g)
     }
 
     /// The range of this core that starts at `key`.
@@ -614,6 +639,13 @@ impl Replicas {
         lsm: &Rc<RefCell<Lsm>>,
     ) {
         self.refresh();
+        // Looked at every `TAKE_EVERY`: the core of the descriptor waits `PARENT_CORE_WAIT`.
+        if self.now >= self.take_at {
+            self.take_at = self.now + TAKE_EVERY;
+            if self.take_cut_here(core, lsm) {
+                self.refresh();
+            }
+        }
         let mut waiting: Vec<&RangeDesc> = self
             .descs
             .values()
@@ -629,7 +661,7 @@ impl Replicas {
             if others && core.store().group(d.group).is_none() {
                 continue;
             }
-            if self.parent_uncut(core, &opened, &d.start) {
+            if self.parent_uncut(core, &opened, &d.start) || self.parent_away(core, &opened, d) {
                 break;
             }
             let sm = RangeSm::try_open(d.group, d.start.clone(), d.end.clone(), lsm.clone());
@@ -641,6 +673,25 @@ impl Replicas {
             // A copy imported here starts once no other core holds the range.
             if others && sm.relocated().is_some_and(|(t, _)| t == self.core) {
                 continue;
+            }
+            // Taken from the core that cut it while Group 0 gives it another one, it stops at
+            // its `Relocate` and is handed over: that move is over, and no other one waits for
+            // its replica to go on applying while it is exported.
+            if d.core != self.core && !self.moving_to.contains_key(&d.group) {
+                sm.set_lingers(false);
+            }
+            // With nothing of the range here, while the range it was cut from runs on another
+            // core of the node: that core takes it with the keys its cut writes (025 drivers'
+            // battery, 2-12-2026). Only once it did not for `PARENT_CORE_WAIT` (its replica of
+            // the parent installed a snapshot past the cut) is it created here with nothing.
+            let empty = core.store().group(d.group).is_none()
+                && sm.applied_index() == 0
+                && !sm.from_split();
+            if empty && self.parent_elsewhere(d) {
+                let since = *self.parent_wait.entry(d.group).or_insert(self.now);
+                if self.now.saturating_since(since) < PARENT_CORE_WAIT {
+                    continue;
+                }
             }
             // A replica opened with nothing of its range gets it as a snapshot: the range's log
             // lacks what a split left in its parent's LSM, and what its compaction dropped
@@ -679,6 +730,65 @@ impl Replicas {
             opened.push(d.group);
         }
         self.open.extend(opened);
+        if !self.parent_wait.is_empty() {
+            let (open, descs) = (&self.open, &self.descs);
+            self.parent_wait.retain(|g, _| !open.contains(g) && descs.contains_key(g));
+        }
+    }
+
+    /// Takes the ranges this core's replicas cut, or are about to cut, that Group 0 gives
+    /// another core and no core of the node holds: the keys the cut writes are in this core's
+    /// LSM, and the core of the descriptor, with nothing of them, would wait for a snapshot that
+    /// its leader never sends (D-067). Once open here, such a range stops at its `Relocate` and
+    /// is handed over to the core of its descriptor (007 FR-011). Whether one was taken.
+    fn take_cut_here(&mut self, core: &MultiRaftCore<CoreSm>, lsm: &Rc<RefCell<Lsm>>) -> bool {
+        let mine: Vec<(&[u8], &[u8])> = self
+            .open
+            .iter()
+            .filter_map(|g| core.state_machine(*g).and_then(CoreSm::range))
+            .map(RangeSm::bounds)
+            .collect();
+        let (me, here, hosting) = (self.me, self.core, &self.hosting.0);
+        let taken: Vec<GroupId> = self
+            .all
+            .iter()
+            .filter(|d| d.core != here && d.nodes().contains(&me))
+            .filter(|d| !hosting.holds(d.group, here) && !hosting.others(d.group, here))
+            .filter(|d| !self.retired.contains(&d.group) && !self.held.contains(&d.group))
+            .filter(|d| core.store().group(d.group).is_none())
+            // A range of this core holds its first key (its cut is still to apply here), or ends
+            // where it starts (it applied a cut there).
+            .filter(|d| {
+                let start = d.start.as_slice();
+                mine.iter()
+                    .any(|(s, e)| *e == start || (*s < start && (e.is_empty() || start < *e)))
+            })
+            .filter(|d| {
+                let start = d.start.as_slice();
+                let uncut = mine.iter().any(|(s, e)| *s < start && (e.is_empty() || start < *e));
+                uncut
+                    || RangeSm::try_open(d.group, d.start.clone(), d.end.clone(), lsm.clone())
+                        .is_ok_and(|sm| sm.is_some_and(|sm| sm.from_split()))
+            })
+            .map(|d| d.group)
+            .collect();
+        for g in &taken {
+            hosting.add(*g, here);
+        }
+        !taken.is_empty()
+    }
+
+    /// Whether the range that ends where `d` starts, which `d` may have been cut from, runs on
+    /// another core of this node, or is to open on one.
+    fn parent_elsewhere(&self, d: &RangeDesc) -> bool {
+        let (me, here, hosting) = (self.me, self.core, &self.hosting.0);
+        self.all.iter().any(|l| {
+            !l.end.is_empty()
+                && l.end == d.start
+                && l.nodes().contains(&me)
+                && (hosting.others(l.group, here)
+                    || (!hosting.holds(l.group, here) && l.core != here))
+        })
     }
 
     /// Whether a range of this core, open before or in this pass (`opened`), still holds `start`:
@@ -697,6 +807,26 @@ impl Replicas {
         })
     }
 
+    /// Whether the range that ends where `d` starts, the one `d` was cut from, belongs on this
+    /// core and has not opened here yet, while `d` has nothing of its own in this core's log:
+    /// the range moves here from another core of the node, and applies the cut here once it
+    /// opens. Created before, `d` had nothing of the range and waited for a snapshot its leader
+    /// never sends (D-067), and the node's requests to it went unanswered (025 drivers' battery,
+    /// 2-12-2026). A range held for a rebuild or retired is not waited for.
+    fn parent_away(&self, core: &MultiRaftCore<CoreSm>, opened: &[GroupId], d: &RangeDesc) -> bool {
+        if core.store().group(d.group).is_some() {
+            return false;
+        }
+        self.descs.values().any(|l| {
+            !l.end.is_empty()
+                && l.end == d.start
+                && !self.open.contains(&l.group)
+                && !opened.contains(&l.group)
+                && !self.held.contains(&l.group)
+                && !self.retired.contains(&l.group)
+        })
+    }
+
     /// The duties of this core's leaders: each range's configuration brought to Group 0's
     /// replicas, the splits Group 0 recorded carried out and completed, and the ranges that grew
     /// past the split size measured. The Group 0 commands for core 0.
@@ -707,6 +837,7 @@ impl Replicas {
         lsm: &Lsm,
         now: Nanos,
     ) -> Vec<Group0Command> {
+        self.now = now;
         let mut out = Vec::new();
         for done in host.take_splits() {
             let at_index = core.status(done.g).map_or(0, |s| s.applied);
@@ -2063,6 +2194,145 @@ mod tests {
         let new = o.core.state_machine(born).and_then(CoreSm::range).expect("opened");
         assert!(new.from_split(), "with the local keys its parent's cut wrote");
         assert_eq!(new.doc_counts(), None, "its documents are counted again, not taken for none");
+    }
+
+    /// 025 drivers' battery (2-12-2026): a node moved a range to another of its cores while the
+    /// range's leader on another node cut it. Group 0 gave the new range the core the range moved
+    /// to, and that core created its replica before the moved range opened there: with nothing
+    /// of its own, it waited for a snapshot that never came (applied index 0), and every request
+    /// of that node to the new range, and to the ranges later cut from it, went unanswered until
+    /// its deadline (the archive job's `NetworkTimeout` every pass, the clients' finds and
+    /// counts). The new range waits until the range it was cut from opens on the core.
+    #[test]
+    fn a_range_cut_from_one_that_moves_to_this_core_waits_until_that_one_opens_here() {
+        let mut o = One::new();
+        let hosting = Hosting::default();
+        o.r.set_hosting(hosting.clone());
+        // Another core of the node still holds the range that moves here.
+        hosting.add(G, 1);
+        let born = GroupId(7);
+        o.set(vec![desc(1, &[1], &[2]), desc(born.0, &[2], &[4])], &[]);
+        let lsm = o.lsm.clone();
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        assert!(!o.r.is_open(G), "the range that moves is not here yet");
+        assert!(!o.r.is_open(born), "the new range waits for the range it was cut from");
+        assert!(o.core.state_machine(born).is_none(), "no replica of it was created");
+        // The range arrives: the other core no longer holds it.
+        hosting.remove(G, 1);
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        assert!(o.r.is_open(G));
+        for _ in 0..200 {
+            if o.r.is_open(born) {
+                break;
+            }
+            o.run(1);
+            o.r.open(&mut o.core, &mut o.host, &lsm);
+        }
+        assert!(o.r.is_open(born), "it opens once the range it was cut from is open here");
+    }
+
+    /// 025 drivers' battery, run `arc2b` (2-12-2026): tdb1 ran range 28 on core 9 while its leader
+    /// on tdb3 cut range 34 from it, and the new range moved to core 10 at once (FR-040). The
+    /// leader completed the move in Group 0 as soon as it ran on core 10; tdb1's replica of 28 had
+    /// not applied the cut yet, so core 9 never opened 34 and core 10 created it with nothing,
+    /// waiting for a snapshot (applied index 0): every request of tdb1 to range 34 waited 30 s.
+    /// The core of the descriptor does not create such a replica while the range it was cut from
+    /// runs on another core of the node, which takes it with the keys its cut writes.
+    #[test]
+    fn a_range_cut_on_another_core_of_the_node_is_not_created_empty_on_its_descriptors_core() {
+        let mut o = One::new();
+        o.r = Replicas::new(ME, 1, 4 << 10);
+        let hosting = Hosting::default();
+        o.r.set_hosting(hosting.clone());
+        // Core 0 runs the range the new one was cut from; Group 0 moved the new one to core 1.
+        hosting.add(G, 0);
+        let born = GroupId(7);
+        let mut moved = desc(born.0, &[2], &[4]);
+        moved.core = 1;
+        o.set(vec![desc(1, &[1], &[2]), moved], &[]);
+        let lsm = o.lsm.clone();
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        assert!(!o.r.is_open(born), "core 0 may still cut it and take it");
+        assert!(o.core.state_machine(born).is_none(), "no empty replica of it was created");
+        // Core 0 took it: the hand-over brings it here later.
+        hosting.add(born, 0);
+        o.now = o.now + PARENT_CORE_WAIT + Nanos::from_secs(1);
+        o.lead();
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        assert!(o.core.state_machine(born).is_none(), "another core holds it");
+        // A core whose replica of the parent never cut it (it installed a snapshot past the cut)
+        // takes nothing: once the wait is over the replica is created with nothing.
+        hosting.remove(born, 0);
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        assert!(o.r.is_open(born), "created after {PARENT_CORE_WAIT:?} with nothing of its own");
+        let sm = o.core.state_machine(born).and_then(CoreSm::range).expect("created");
+        assert!(sm.needs_snapshot(), "it waits for its leader's snapshot");
+    }
+
+    /// The other half of the case above: the core whose replica of the parent applies the cut
+    /// takes the new range, though Group 0 already gave it another core, and opens it with the
+    /// keys the cut wrote; once it applies its `Relocate` it stops and is handed over, since no
+    /// move of it is in progress any more.
+    #[test]
+    fn the_core_that_cut_a_range_takes_it_when_no_core_of_the_node_holds_it() {
+        let mut o = One::new();
+        let hosting = Hosting::default();
+        o.r.set_hosting(hosting.clone());
+        o.set(vec![desc(1, &[1], &[4])], &[]);
+        let lsm = o.lsm.clone();
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        o.run(20);
+        let mut pending = desc(1, &[1], &[4]);
+        pending.pending_split = Some(vec![2]);
+        o.set(vec![pending], &[(1, 7)]);
+        let mut cut = false;
+        for _ in 0..50 {
+            cut = o.lead().iter().any(|c| matches!(c, Group0Command::CompleteSplit { .. }));
+            if cut {
+                break;
+            }
+            o.run(20);
+        }
+        assert!(cut, "the cut is applied");
+        // Group 0 completed the split and the move of the new range to core 1 of every node.
+        let mut parent = desc(1, &[1], &[2]);
+        parent.generation = 2;
+        let born = GroupId(7);
+        let mut moved = desc(born.0, &[2], &[4]);
+        moved.core = 1;
+        o.set(vec![parent, moved], &[]);
+        for _ in 0..200 {
+            if o.r.is_open(born) {
+                break;
+            }
+            o.run(1);
+            o.r.open(&mut o.core, &mut o.host, &lsm);
+        }
+        assert!(o.r.is_open(born), "the core that cut it takes it");
+        assert!(hosting.holds(born, 0), "and tells the other cores");
+        let sm = o.core.state_machine(born).and_then(CoreSm::range).expect("opened");
+        assert!(sm.from_split(), "with the keys the cut wrote");
+        assert!(!sm.needs_snapshot());
+        // The `Relocate` of the move Group 0 completed: it stops here, to be handed over.
+        let relocate = teseladb_range::command::Command::Relocate { core: 1, intent: 1 }.encode();
+        let zero = teseladb_hlc::Hlc { physical: 0, logical: 0 };
+        let mut halted = false;
+        for _ in 0..300 {
+            o.run(1);
+            let leads = o.core.status(born).is_some_and(|s| s.role == Role::Leader);
+            if leads {
+                let payload = relocate.clone();
+                let _ = o
+                    .core
+                    .propose_at(born, zero, o.now, |_| Ok::<_, std::convert::Infallible>(payload));
+            }
+            halted =
+                o.core.state_machine(born).and_then(CoreSm::range).is_some_and(RangeSm::halted);
+            if halted {
+                break;
+            }
+        }
+        assert!(halted, "it does not go on applying for a move that is over");
     }
 
     /// A version of `key` with `size` bytes of value.

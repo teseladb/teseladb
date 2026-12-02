@@ -3,6 +3,7 @@
 //! command line that calls them ([`parse`], [`run`]). Answers are relaxed Extended JSON; `/metrics`
 //! is Prometheus' text format and `/healthz` has no body.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write;
 use std::sync::Arc;
@@ -538,6 +539,23 @@ impl NodeAdmin {
         }
     }
 
+    /// Every replica of a data range on this node's cores, by range, with the core it is on: each
+    /// core is asked once, so a replica on another core than its descriptor's shows too.
+    fn replicas(&self) -> BTreeMap<GroupId, Vec<(usize, crate::data::DataStatus)>> {
+        let mut out: BTreeMap<GroupId, Vec<(usize, crate::data::DataStatus)>> = BTreeMap::new();
+        for core in 0..self.handle.senders.len() {
+            let Some(Ok(DataReply::Replicas(all))) =
+                self.ask(core, |tx| NodeMsg::Data(DataReq::Replicas, tx))
+            else {
+                continue;
+            };
+            for (g, s) in all {
+                out.entry(g).or_default().push((core, s));
+            }
+        }
+        out
+    }
+
     /// Where a split by size would cut this node's replica of range `g`.
     fn cut(&self, g: GroupId) -> Option<Vec<u8>> {
         let core = usize::from(self.handle.routes.entry(g)?.core);
@@ -1062,6 +1080,86 @@ fn node_value(n: NodeId) -> Value {
     Value::Int64(i64::try_from(n.0).unwrap_or(i64::MAX))
 }
 
+/// A Raft role as `admin ranges` names it.
+fn role_name(role: Option<teseladb_raft::Role>) -> &'static str {
+    use teseladb_raft::Role;
+    match role {
+        Some(Role::Leader) => "leader",
+        Some(Role::Follower) => "follower",
+        Some(Role::PreCandidate) => "pre-candidate",
+        Some(Role::Candidate) => "candidate",
+        Some(Role::Learner) => "learner",
+        None => "none",
+    }
+}
+
+/// A replica of a range on core `core` of this node, as `admin ranges` gives it (007 contract
+/// `admin-cli.md`).
+fn replica_value(core: usize, s: &crate::data::DataStatus) -> Value {
+    let int = |n: u64| Value::Int64(i64::try_from(n).unwrap_or(i64::MAX));
+    Value::Document(
+        Document::new()
+            .with("core", int(core as u64))
+            .with("role", role_name(s.role))
+            .with("leader", node_value(s.leader))
+            .with("term", int(s.term))
+            .with("applied", int(s.applied))
+            .with("commit", int(s.commit))
+            .with("lastIndex", int(s.last_index))
+            .with("snapshotIndex", int(s.snapshot_index))
+            .with("awaitingSnapshot", Value::Boolean(s.awaiting_snapshot))
+            .with("waitingData", Value::Boolean(s.waiting_data))
+            .with("open", Value::Boolean(s.open))
+            .with("moving", s.moving.map_or(Value::Null, |m| Value::String(m.to_owned())))
+            .with("lingering", Value::Boolean(s.lingering))
+            .with("wantedIndex", s.wanted.map_or(Value::Null, int)),
+    )
+}
+
+/// The text of the replicas of a range in `admin ranges`: one `replica core …` part each.
+fn replicas_text(r: &Document) -> String {
+    let Some(Value::Array(replicas)) = r.get("replicas") else { return String::new() };
+    let mut out = String::new();
+    for x in replicas {
+        let Value::Document(x) = x else { continue };
+        let num = |k: &str| match x.get(k) {
+            Some(Value::Int64(n)) => n.to_string(),
+            Some(Value::Int32(n)) => n.to_string(),
+            Some(Value::Double(n)) => n.to_string(),
+            _ => "?".to_owned(),
+        };
+        let role = match x.get("role") {
+            Some(Value::String(s)) => s.as_str(),
+            _ => "?",
+        };
+        let _ = write!(
+            out,
+            "\treplica core {} {role} applied {}/{} snapshot {}",
+            num("core"),
+            num("applied"),
+            num("commit"),
+            num("snapshotIndex")
+        );
+        let flags = [
+            ("awaitingSnapshot", "awaiting-snapshot"),
+            ("waitingData", "waiting-data"),
+            ("lingering", "lingering"),
+        ];
+        for (flag, word) in flags {
+            if x.get(flag) == Some(&Value::Boolean(true)) {
+                let _ = write!(out, " {word}");
+            }
+        }
+        if let Some(Value::String(step)) = x.get("moving") {
+            let _ = write!(out, " moving {step}");
+        }
+        if x.get("wantedIndex").is_some_and(|v| *v != Value::Null) {
+            let _ = write!(out, " wants {}", num("wantedIndex"));
+        }
+    }
+    out
+}
+
 /// The syncs of the node's Raft log. The disk's own syncs are the engine's (`fsyncs` of its
 /// reactor, 023 FR-042).
 fn log_metrics(out: &mut String, log_syncs: u64, thread_cpu_nanos: u64) {
@@ -1394,6 +1492,7 @@ impl AdminBackend for NodeAdmin {
                 Some((start, end))
             }
         };
+        let mut replicas = self.replicas();
         let ranges: Vec<Value> = self
             .handle
             .routes
@@ -1402,6 +1501,8 @@ impl AdminBackend for NodeAdmin {
             .filter(|e| interval.as_ref().is_none_or(|(s, en)| overlaps((&e.start, &e.end), s, en)))
             .map(|e| {
                 let voters = e.voters.iter().map(|n| node_value(*n)).collect();
+                let here = replicas.remove(&e.group).unwrap_or_default();
+                let here = here.iter().map(|(core, s)| replica_value(*core, s)).collect();
                 Value::Document(
                     Document::new()
                         .with("_id", Value::Int64(i64::try_from(e.group.0).unwrap_or(i64::MAX)))
@@ -1409,7 +1510,8 @@ impl AdminBackend for NodeAdmin {
                         .with("end", hex(&e.end))
                         .with("core", i32::from(e.core))
                         .with("voters", Value::Array(voters))
-                        .with("leaderHint", e.leader_hint.map_or(Value::Null, node_value)),
+                        .with("leaderHint", e.leader_hint.map_or(Value::Null, node_value))
+                        .with("replicas", Value::Array(here)),
                 )
             })
             .collect();
@@ -2116,12 +2218,13 @@ fn text(action: &AdminAction, doc: Option<&Document>, raw: &[u8]) -> String {
             for r in list("ranges") {
                 let _ = writeln!(
                     out,
-                    "{}\t[{}, {})\tcore {}\tvoters {}",
+                    "{}\t[{}, {})\tcore {}\tvoters {}{}",
                     show(r.get("_id")),
                     show(r.get("start")),
                     show(r.get("end")),
                     show(r.get("core")),
-                    show(r.get("voters"))
+                    show(r.get("voters")),
+                    replicas_text(r)
                 );
             }
         }
@@ -2871,6 +2974,44 @@ mod tests {
         let line = text(&AdminAction::Ranges { collection: None }, Some(&ranges), b"");
         assert!(line.starts_with("4\t[") && line.contains("core 1"), "{line}");
         assert_eq!(text(&AdminAction::Ranges { collection: None }, None, b""), "");
+        // Each replica of the node shows its role, applied and commit index and snapshot state,
+        // also one on another core than the descriptor's (025 drivers' battery, 2-12-2026).
+        let stuck = crate::data::DataStatus {
+            role: Some(teseladb_raft::Role::Follower),
+            commit: 12,
+            awaiting_snapshot: true,
+            waiting_data: true,
+            wanted: Some(0),
+            ..crate::data::DataStatus::default()
+        };
+        let led = crate::data::DataStatus {
+            role: Some(teseladb_raft::Role::Leader),
+            applied: 9,
+            commit: 9,
+            snapshot_index: 4,
+            moving: Some("read-running"),
+            lingering: true,
+            ..crate::data::DataStatus::default()
+        };
+        let range = Document::new().with("_id", 34i64).with("core", 10i64).with(
+            "replicas",
+            Value::Array(vec![replica_value(10, &stuck), replica_value(9, &led)]),
+        );
+        let ranges = Document::new().with("ranges", Value::Array(vec![Value::Document(range)]));
+        let line = text(&AdminAction::Ranges { collection: None }, Some(&ranges), b"");
+        assert!(
+            line.contains(
+                "\treplica core 10 follower applied 0/12 snapshot 0 awaiting-snapshot waiting-data \
+                 wants 0\t"
+            ),
+            "{line}"
+        );
+        assert!(
+            line.ends_with(
+                "\treplica core 9 leader applied 9/9 snapshot 4 lingering moving read-running\n"
+            ),
+            "{line}"
+        );
         let ttl = Duration::from_secs(60);
         let token = Document::new().with("token", "abc");
         assert_eq!(text(&AdminAction::TokenCreate { ttl }, Some(&token), b""), "abc\n");
