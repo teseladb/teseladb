@@ -229,10 +229,11 @@ impl Unnest {
             if let Some(batch) = self.ready.pop_front() {
                 return Ok(Step::Output(batch));
             }
-            if self.pending.is_none() {
-                match input.take(INPUT) {
+            let (batch, from) = match self.pending.take() {
+                Some(pending) => pending,
+                None => match input.take(INPUT) {
                     Some(batch) if batch.num_rows() == 0 => continue,
-                    Some(batch) => self.pending = Some((batch, 0)),
+                    Some(batch) => (batch, 0),
                     None if input.is_finished(INPUT) => {
                         // The last rows the coalescer held go out before the end.
                         if let Some(mut coalescer) = self.coalescer.take() {
@@ -245,16 +246,21 @@ impl Unnest {
                         return Ok(Step::Done);
                     }
                     None => return Ok(Step::NeedInput(INPUT)),
-                }
-            }
+                },
+            };
             if budget.is_exhausted() {
+                self.pending = Some((batch, from));
                 return Ok(Step::Yield);
             }
-            let Some((batch, from)) = self.pending.take() else { continue };
-            if (from == 0 && self.within == 0) || self.spans.is_none() {
-                self.spans = Some(Rc::new(self.lengths(&batch)?));
-            }
-            let Some(spans) = self.spans.clone() else { continue };
+            // The spans of a batch are computed when it starts, and kept while its rows go out.
+            let spans = match &self.spans {
+                Some(spans) if !(from == 0 && self.within == 0) => Rc::clone(spans),
+                _ => {
+                    let spans = Rc::new(self.lengths(&batch)?);
+                    self.spans = Some(Rc::clone(&spans));
+                    spans
+                }
+            };
             let (lengths, spans) = spans.as_ref();
             // The output rows the budget pays for, and at least one when the step spent nothing: a row whose list
             // is longer than the budget goes out over several steps, from the element where the last one stopped.

@@ -196,10 +196,6 @@ impl Accumulator for CorrelationAccumulator {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        let covar = self.covar.evaluate()?;
-        let stddev1 = self.stddev1.evaluate()?;
-        let stddev2 = self.stddev2.evaluate()?;
-
         // First check if we have NaN values by examining the internal state
         // This handles the case where both inputs are NaN even with count=1
         let mean1 = self.covar.get_mean1();
@@ -214,18 +210,17 @@ impl Accumulator for CorrelationAccumulator {
             return Ok(ScalarValue::Float64(None));
         }
 
-        if let ScalarValue::Float64(Some(c)) = covar
-            && let ScalarValue::Float64(Some(s1)) = stddev1
-            && let ScalarValue::Float64(Some(s2)) = stddev2
-        {
-            if s1 == 0_f64 || s2 == 0_f64 {
-                return Ok(ScalarValue::Float64(None));
-            } else {
-                return Ok(ScalarValue::Float64(Some(c / s1 / s2)));
-            }
+        // With two values or more, the population covariance and deviations are those of the
+        // moments, as the accumulators' own `evaluate` gives them.
+        let count = n as f64;
+        let c = self.covar.get_algo_const() / count;
+        let s1 = (self.stddev1.get_m2() / count).sqrt();
+        let s2 = (self.stddev2.get_m2() / count).sqrt();
+        if s1 == 0_f64 || s2 == 0_f64 {
+            Ok(ScalarValue::Float64(None))
+        } else {
+            Ok(ScalarValue::Float64(Some(c / s1 / s2)))
         }
-
-        Ok(ScalarValue::Float64(None))
     }
 
     fn size(&self) -> usize {

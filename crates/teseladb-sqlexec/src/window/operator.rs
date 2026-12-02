@@ -368,10 +368,11 @@ impl WindowOperator {
             if self.finished {
                 return Ok(Step::Done);
             }
-            if self.pending.is_none() {
-                match input.take(INPUT) {
+            let (batch, from) = match self.pending.take() {
+                Some(pending) => pending,
+                None => match input.take(INPUT) {
                     Some(batch) if batch.num_rows() == 0 => continue,
-                    Some(batch) => self.pending = Some((batch, 0)),
+                    Some(batch) => (batch, 0),
                     None if input.is_finished(INPUT) => {
                         self.end_stream(env)?;
                         if let Some(mut coalescer) = self.coalescer.take() {
@@ -384,12 +385,12 @@ impl WindowOperator {
                         continue;
                     }
                     None => return Ok(Step::NeedInput(INPUT)),
-                }
-            }
+                },
+            };
             if budget.is_exhausted() {
+                self.pending = Some((batch, from));
                 return Ok(Step::Yield);
             }
-            let Some((batch, from)) = self.pending.take() else { continue };
             let rows = rows_within(&batch, from, budget);
             if rows == 0 {
                 self.pending = Some((batch, from));
@@ -458,10 +459,11 @@ impl WindowOperator {
                 self.close(budget, env)?;
                 continue;
             }
-            if self.pending.is_none() {
-                match input.take(INPUT) {
+            let (batch, from) = match self.pending.take() {
+                Some(pending) => pending,
+                None => match input.take(INPUT) {
                     Some(batch) if batch.num_rows() == 0 => continue,
-                    Some(batch) => self.pending = Some((batch, 0)),
+                    Some(batch) => (batch, 0),
                     None if input.is_finished(INPUT) => {
                         if budget.spent() > 0 {
                             return Ok(Step::Yield);
@@ -471,12 +473,12 @@ impl WindowOperator {
                         continue;
                     }
                     None => return Ok(Step::NeedInput(INPUT)),
-                }
-            }
+                },
+            };
             if budget.is_exhausted() {
+                self.pending = Some((batch, from));
                 return Ok(Step::Yield);
             }
-            let Some((batch, from)) = self.pending.take() else { continue };
             let rows = rows_within(&batch, from, budget);
             if rows == 0 {
                 self.pending = Some((batch, from));

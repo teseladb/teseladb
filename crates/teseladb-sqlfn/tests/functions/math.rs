@@ -548,6 +548,17 @@ fn round_takes_decimal_columns_of_every_width_to_their_places() -> Result<()> {
         assert_eq!(rows(&constant), vec![at(Some(1_235), 9, 2)], "{width}");
         let carried = call(&round, vec![array(vec![at(Some(99), max, 0)]), places(-1)], 1)?;
         assert_eq!(rows(&carried), vec![at(Some(100), max, 0)], "{width}");
+        // At the largest precision, places in a column keep the type, and positive places keep an integer.
+        let widest = call(
+            &round,
+            vec![array(vec![at(Some(12_345), max, 3)]), array(vec![ScalarValue::Int32(Some(2))])],
+            1,
+        )?;
+        assert_eq!(rows(&widest), vec![at(Some(12_350), max, 3)], "{width}");
+        let kept = call(&round, vec![array(vec![at(Some(15), max, 0)]), places(1)], 1)?;
+        assert_eq!(rows(&kept), vec![at(Some(15), max, 0)], "{width}");
+        // A fraction at the largest precision rounds to tens without growing.
+        assert!(round_scalar(at(Some(12_345), max, 2), -1).is_ok(), "{width}");
     }
     for (width, max) in &WIDTHS[..3] {
         let nines = 10_i128.pow(u32::from(*max)) - 1;

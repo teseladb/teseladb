@@ -181,8 +181,8 @@ impl std::fmt::Display for BinaryExpr {
             precedence: u8,
         ) -> std::fmt::Result {
             if let Some(child) = expr.downcast_ref::<BinaryExpr>() {
-                let p = child.op.precedence();
-                if p == 0 || p < precedence {
+                // Every operator has a precedence above zero.
+                if child.op.precedence() < precedence {
                     write!(f, "({child})")?;
                 } else {
                     write!(f, "{child}")?;
@@ -858,8 +858,8 @@ impl PhysicalExpr for BinaryExpr {
             precedence: u8,
         ) -> std::fmt::Result {
             if let Some(child) = expr.downcast_ref::<BinaryExpr>() {
-                let p = child.op.precedence();
-                if p == 0 || p < precedence {
+                // Every operator has a precedence above zero.
+                if child.op.precedence() < precedence {
                     write!(f, "(")?;
                     child.fmt_sql(f)?;
                     write!(f, ")")
