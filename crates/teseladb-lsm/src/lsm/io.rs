@@ -76,10 +76,12 @@ impl Lsm {
         }
     }
 
-    /// Whether an export is the next request and may start: every frozen memtable is in a file.
-    fn export_waits(&self) -> bool {
-        matches!(self.requests.front(), Some(Request::Export(_)))
-            && self.version.memtables.len() == 1
+    /// Whether an export is the next request and may start: the writes applied before it are in files
+    /// ([`Lsm::front_ready`], which freezes the memtable that holds the last of them if it is still the active
+    /// one, so that its flush runs beside the compaction).
+    fn export_waits(&mut self) -> bool {
+        matches!(self.requests.front(), Some(Request::Export { .. }))
+            && self.front_ready() == Some(true)
     }
 
     fn poll_background(&mut self) -> Polled {

@@ -40,14 +40,19 @@ impl Lsm {
             return Some(job);
         }
         // Clearings whose tombstones reached a file: one compaction of everything removes them.
-        if !self.clears.is_empty() && self.version.memtables.len() == 1 {
+        // Each waits for the memtable its tombstones went to, not for those frozen after it.
+        let flushed = self.flushed;
+        let ready = |(_, needs): &mut (u64, u64)| *needs <= flushed;
+        let cleared: Vec<u64> = self.clears.extract_if(.., ready).map(|(id, _)| id).collect();
+        if !cleared.is_empty() {
             self.compact_all = true;
-            self.clears_compacting.append(&mut self.clears);
+            self.clears_compacting.extend(cleared);
         }
         // So do the compactions asked for once the memtables frozen for them are in files.
-        if !self.manual.is_empty() && self.version.memtables.len() == 1 {
+        let asked: Vec<u64> = self.manual.extract_if(.., ready).map(|(id, _)| id).collect();
+        if !asked.is_empty() {
             self.compact_all = true;
-            self.manual_compacting.append(&mut self.manual);
+            self.manual_compacting.extend(asked);
         }
         if !self.compact_all && !self.full_running && self.space_amplified() {
             self.compact_all = true;
@@ -198,6 +203,7 @@ impl Lsm {
                 let mut v = self.version.clone_shallow();
                 if let Some(flushed) = v.memtables.pop() {
                     self.graveyard.push(flushed);
+                    self.flushed += 1;
                 }
                 if let Some(t) = table {
                     self.adopt(0, &t);
@@ -237,7 +243,7 @@ impl Lsm {
                 self.freeze();
                 if compact {
                     // The compaction waits until the tombstones are in a file.
-                    self.clears.push(id);
+                    self.clears.push((id, self.frozen));
                 } else {
                     self.done.cleared.push(id);
                 }

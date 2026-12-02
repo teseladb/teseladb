@@ -19,7 +19,7 @@ pub type RangeThreshold = (Vec<(Vec<u8>, Vec<u8>)>, Hlc);
 
 impl Lsm {
     /// Empties `intervals` of `range` so that its snapshot can be ingested (005 FR-012): once
-    /// every frozen memtable is flushed, an edit takes the range's flushed index back to 0; then
+    /// the writes applied before it are flushed, an edit takes the range's flushed index back to 0; then
     /// tombstones cover the intervals, their GC threshold goes above them and every file is
     /// compacted, which removes the data and the tombstones. The identifier comes back in
     /// [`Completions::cleared`](super::Completions::cleared) once that compaction ends, and then
@@ -39,10 +39,10 @@ impl Lsm {
     }
 
     fn clear(&mut self, range: GroupId, intervals: Vec<(Vec<u8>, Vec<u8>)>, compact: bool) -> u64 {
-        self.freeze();
         let id = self.next_request;
         self.next_request += 1;
-        self.requests.push_back(Request::Clear { id, range, intervals, compact });
+        let needs = self.flush_mark();
+        self.requests.push_back(Request::Clear { id, range, intervals, compact, needs });
         id
     }
 
@@ -113,12 +113,12 @@ impl Lsm {
         self.freeze();
         let id = self.next_request;
         self.next_request += 1;
-        self.manual.push(id);
+        self.manual.push((id, self.frozen));
         id
     }
 
     /// Exports every version of `[start, end)` up to `ts` as SST files in `dir` (FR-009). The
-    /// memtable is flushed first; the files come in
+    /// memtables that hold the writes applied before it are flushed first; the files come in
     /// [`Completions::exported`](super::Completions::exported) with the returned identifier. Writes up to `ts` must all be applied before.
     pub fn export(&mut self, start: &[u8], end: &[u8], ts: Hlc, dir: std::path::PathBuf) -> u64 {
         self.push_export(start, end, ts, dir, false)
@@ -147,11 +147,11 @@ impl Lsm {
         dir: std::path::PathBuf,
         link: bool,
     ) -> u64 {
-        self.freeze();
         let id = self.next_request;
         self.next_request += 1;
         let spec = ExportSpec { id, start: start.to_vec(), end: end.to_vec(), ts, dir, link };
-        self.requests.push_back(Request::Export(spec));
+        let needs = self.flush_mark();
+        self.requests.push_back(Request::Export { spec, needs });
         id
     }
 
@@ -187,20 +187,26 @@ impl Lsm {
         id
     }
 
+    /// Whether the first request may start (`None`: there is none). An export waits for the writes applied before
+    /// it was asked for to be in files, which may still be in a frozen memtable when a rotation that held flushes
+    /// back has just ended; a clearing waits too: no entry of the range may raise its index after the reset. The
+    /// memtable that holds the last of those writes is frozen here if it is still the active one: requests asked
+    /// for one after another then wait for one flush between them, not one each.
+    pub(super) fn front_ready(&mut self) -> Option<bool> {
+        let needs = match self.requests.front()? {
+            Request::Export { needs, .. } | Request::Clear { needs, .. } => *needs,
+            Request::Ingest { .. } => return Some(true),
+        };
+        Some(self.flushed_up_to(needs))
+    }
+
     /// The next export or ingestion, when it can start.
     pub(super) fn take_request(&mut self) -> Option<Job> {
-        // An export waits for every frozen memtable, which may still be there when a rotation that
-        // held flushes back has just ended.
-        let ready = match self.requests.front()? {
-            // A clearing waits too: no entry of the range may raise its index after the reset.
-            Request::Export(_) | Request::Clear { .. } => self.version.memtables.len() == 1,
-            Request::Ingest { .. } => true,
-        };
-        if !ready {
+        if !self.front_ready()? {
             return None;
         }
         match self.requests.pop_front().expect("checked") {
-            Request::Export(spec) => {
+            Request::Export { spec, .. } => {
                 let inputs: Vec<(u8, Arc<Table>)> = self
                     .version
                     .levels
@@ -242,7 +248,7 @@ impl Lsm {
                 );
                 Some(Job::Ingest(Box::new(job)))
             }
-            Request::Clear { id, range, intervals, compact } => {
+            Request::Clear { id, range, intervals, compact, .. } => {
                 let next = self.next_file;
                 let inside = self.files_inside(&intervals);
                 let script = Script::reset(
