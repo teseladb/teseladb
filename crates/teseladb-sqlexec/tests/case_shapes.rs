@@ -52,6 +52,35 @@ fn a_base_null_on_every_row_gives_the_else_or_null() -> Result<()> {
 }
 
 #[test]
+fn a_case_on_a_value_compared_with_a_column_that_holds_nulls_takes_the_next_branch_there()
+-> Result<()> {
+    let schema = Rc::new(Schema::new(vec![
+        Field::new("a", DataType::Int32, true),
+        Field::new("b", DataType::Int32, true),
+    ]));
+    let rows = RecordBatch::try_new(
+        Rc::clone(&schema),
+        vec![
+            Rc::new(Int32Array::from(vec![Some(1), Some(2), Some(3), None])) as ArrayRef,
+            Rc::new(Int32Array::from(vec![Some(1), None, Some(4), Some(1)])) as ArrayRef,
+        ],
+    )?;
+    let (a, b) = (col("a", &schema)?, col("b", &schema)?);
+    let with_else = case(Some(Rc::clone(&a)), vec![(Rc::clone(&b), text("eq"))], Some(text("ne")))?;
+    assert_eq!(
+        texts(&with_else, &rows)?,
+        vec![Some("eq".into()), Some("ne".into()), Some("ne".into()), Some("ne".into())]
+    );
+    let two_whens = case(
+        Some(a),
+        vec![(b, text("x")), (lit(ScalarValue::Int32(Some(3))), text("three"))],
+        None,
+    )?;
+    assert_eq!(texts(&two_whens, &rows)?, vec![Some("x".into()), None, Some("three".into()), None]);
+    Ok(())
+}
+
+#[test]
 fn a_case_rebuilt_keeps_its_shape_and_is_written_as_sql() -> Result<()> {
     let rows = batch(vec![Some(1), Some(2), None]);
     let schema = rows.schema();

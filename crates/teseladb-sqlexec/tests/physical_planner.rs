@@ -951,6 +951,42 @@ fn a_limit_over_windows_keeps_the_rows_their_functions_read_past_it_or_every_row
     }
 }
 
+#[test]
+fn frames_of_two_preceding_or_two_following_bounds_read_the_rows_between_them() {
+    let catalogue = hits_catalogue();
+    let mut rows: Vec<(i64, String, i64, i64)> = (0..HITS).map(hit).collect();
+    rows.sort_by_key(|row| row.2);
+    let sum = |from: usize, to: usize| -> String {
+        if from >= to {
+            "NULL".to_owned()
+        } else {
+            rows[from..to].iter().map(|row| row.3).sum::<i64>().to_string()
+        }
+    };
+    type Expected<'a> = Box<dyn Fn(usize) -> String + 'a>;
+    let cases: [(&str, Expected); 3] = [
+        ("UNBOUNDED PRECEDING AND 1 PRECEDING", Box::new(|i| sum(0, i))),
+        ("3 PRECEDING AND 1 PRECEDING", Box::new(|i| sum(i.saturating_sub(3), i))),
+        ("1 FOLLOWING AND UNBOUNDED FOLLOWING", Box::new(|i| sum(i + 1, rows.len()))),
+    ];
+    for (frame, expected) in cases {
+        let sql = format!(
+            "SELECT EventTime, sum(ResolutionWidth) OVER (ORDER BY EventTime ROWS BETWEEN {frame}) FROM hits \
+             ORDER BY EventTime LIMIT 6"
+        );
+        let wanted: Vec<String> =
+            (0..6).map(|i| format!("{}|{}", rows[i].2, expected(i))).collect();
+        assert_eq!(catalogue.rows(&sql), wanted, "{sql}");
+    }
+    // A frame whose start comes after its end is refused.
+    for frame in ["1 PRECEDING AND 3 PRECEDING", "3 FOLLOWING AND 1 FOLLOWING"] {
+        let sql = format!(
+            "SELECT sum(ResolutionWidth) OVER (ORDER BY EventTime ROWS BETWEEN {frame}) FROM hits"
+        );
+        assert!(catalogue.physical(&sql).is_err(), "{sql}");
+    }
+}
+
 /// The rows of `plan` over the tables of `catalogue`, as text.
 fn plan_rows(catalogue: &Catalogue, plan: &PhysicalPlan) -> Vec<String> {
     use teseladb_sqlexec::driver::Driver;

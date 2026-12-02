@@ -43,4 +43,14 @@ fn a_time_past_the_calendar_prints_an_error_or_fails_without_displayed_errors() 
     let formatter = ArrayFormatter::try_new(&far, &strict).expect("a formatter");
     let error = formatter.value(0).try_to_string().expect_err("no date that far");
     assert!(error.to_string().contains("Failed to convert"), "{error}");
+    // Written through `Display`, the error is the formatter's error.
+    let mut out = String::new();
+    assert!(std::fmt::Write::write_fmt(&mut out, format_args!("{}", formatter.value(0))).is_err());
+}
+
+#[test]
+fn a_struct_without_fields_prints_as_empty_braces() {
+    let empty = teseladb_columns::array::StructArray::new_empty_fields(2, None);
+    let formatter = ArrayFormatter::try_new(&empty, &FormatOptions::new()).expect("a formatter");
+    assert_eq!(formatter.value(1).to_string(), "{}");
 }

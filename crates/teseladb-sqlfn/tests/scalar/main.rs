@@ -224,6 +224,26 @@ fn base64_and_hex_go_and_come_back_and_refuse_text_that_is_not_theirs() -> Resul
 }
 
 #[test]
+fn malformed_base64_and_hex_are_refused_and_uppercase_hex_is_read() -> Result<()> {
+    let decode = scalar::encoding::decode();
+    let one = |value: &[u8]| ColumnarValue::Scalar(ScalarValue::Binary(Some(value.to_vec())));
+    for (value, format) in [
+        (&b"Zg==="[..], "base64pad"),
+        (b"Zg=", "base64pad"),
+        (b"Z", "base64"),
+        (b"Zm9v*A", "base64"),
+        (b"abc", "hex"),
+        (b"zz", "hex"),
+    ] {
+        let error = call(&decode, vec![one(value), text(format)], 1);
+        assert!(error.is_err(), "{format}: {:?}", String::from_utf8_lossy(value));
+    }
+    let upper = call(&decode, vec![one(b"ABCDEF"), text("hex")], 1)?;
+    assert_eq!(upper.as_binary::<i32>().value(0), [0xAB, 0xCD, 0xEF]);
+    Ok(())
+}
+
+#[test]
 fn regular_expressions_run_on_the_nodes_engine() -> Result<()> {
     let like = scalar::regex::regexp_like();
     let result = call(&like, vec![texts(&["Abc", "xyz"]), text("^a"), text("i")], 2)?;
