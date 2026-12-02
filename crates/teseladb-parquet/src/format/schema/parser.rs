@@ -210,7 +210,7 @@ impl Parser<'_> {
             .and_then(|v| v.to_uppercase().parse::<Repetition>())?;
 
         match self.tokenizer.next() {
-            Some(group) if group.to_uppercase() == "GROUP" => self.add_group_type(Some(repetition)),
+            Some(group) if group.to_uppercase() == "GROUP" => self.add_group_type(repetition),
             Some(type_string) => {
                 let physical_type = type_string.to_uppercase().parse::<PhysicalType>()?;
                 self.add_primitive_type(repetition, physical_type)
@@ -219,7 +219,7 @@ impl Parser<'_> {
         }
     }
 
-    fn add_group_type(&mut self, repetition: Option<Repetition>) -> Result<Type> {
+    fn add_group_type(&mut self, repetition: Repetition) -> Result<Type> {
         // Parse name of the group type
         let name =
             self.tokenizer.next().ok_or_else(|| general_err!("Expected name, found None"))?;
@@ -256,15 +256,13 @@ impl Parser<'_> {
             None
         };
 
-        let mut builder = Type::group_type_builder(name)
+        Type::group_type_builder(name)
             .with_logical_type(logical_type)
             .with_converted_type(converted_type)
             .with_fields(self.parse_child_types()?)
-            .with_id(id);
-        if let Some(rep) = repetition {
-            builder = builder.with_repetition(rep);
-        }
-        builder.build()
+            .with_id(id)
+            .with_repetition(repetition)
+            .build()
     }
 
     fn add_primitive_type(
@@ -425,33 +423,9 @@ impl Parser<'_> {
                     }
                     _ => {}
                 }
-            } else if converted == ConvertedType::DECIMAL {
-                if self.tokenizer.next() == Some("(") {
-                    // Parse precision
-                    precision = parse_i32(
-                        self.tokenizer.next(),
-                        "Expected precision, found None",
-                        "Failed to parse precision for DECIMAL type",
-                    )?;
-
-                    // Parse scale
-                    scale = if self.tokenizer.next() == Some(",") {
-                        parse_i32(
-                            self.tokenizer.next(),
-                            "Expected scale, found None",
-                            "Failed to parse scale for DECIMAL type",
-                        )?
-                    } else {
-                        // Scale is not provided, set it to 0.
-                        self.tokenizer.backtrack();
-                        0
-                    };
-
-                    assert_token(self.tokenizer.next(), ")")?;
-                } else {
-                    self.tokenizer.backtrack();
-                }
             }
+            // A converted DECIMAL without a logical type cannot come here: "DECIMAL" always parses as the
+            // logical type (handled above), and only a word that is no logical type is read as a converted one.
 
             assert_token(self.tokenizer.next(), ")")?;
             (logical, converted, precision, scale)
@@ -669,6 +643,33 @@ mod tests {
             }
         ";
         parse(schema).unwrap();
+    }
+
+    #[test]
+    fn annotations_cut_short_or_of_the_wrong_kind_are_refused() {
+        let field = |declaration: &str| parse(&format!("message root {{ {declaration}; }}"));
+        for declaration in [
+            "required fixed_len_byte_array(x) f",
+            "optional int32 f (TIME)",
+            "optional int32 f (TIME(MILLIS))",
+            "optional int32 f (TIME(YOCTOS,true))",
+            "optional int32 f (TIME(MILLIS,maybe))",
+            "optional int64 f (TIMESTAMP(MILLIS))",
+            "optional int32 f (INTEGER)",
+            "optional int32 f (INTEGER(8))",
+            "optional int32 f (INTEGER(8,maybe))",
+        ] {
+            assert!(field(declaration).is_err(), "{declaration}");
+        }
+        assert_eq!(
+            field("optional int32 f (INTEGER(7,true))").unwrap_err().to_string(),
+            "Parquet error: Incorrect bit width 7 for INT32"
+        );
+        assert_eq!(
+            field("optional boolean f (INTEGER(8,true))").unwrap_err().to_string(),
+            "Parquet error: Logical type Integer cannot be used with physical type BOOLEAN"
+        );
+        assert!(parse("message root { optional").is_err());
     }
 
     #[test]
