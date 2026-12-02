@@ -166,6 +166,35 @@ fn metadata_and_structs_refuse_a_wrong_count_or_a_key_that_is_not_a_text() {
 }
 
 #[test]
+fn chr_refuses_codes_that_are_not_characters_also_next_to_null_rows() {
+    for code in [-1, 55_296] {
+        let codes = ColumnarValue::Array(Rc::new(Int64Array::from(vec![None, Some(code)])));
+        let result =
+            call_returning(&teseladb_sqlfn::scalar::string::chr(), vec![codes], DataType::Utf8);
+        assert_error(result, &format!("invalid Unicode scalar value: {code}"));
+    }
+}
+
+#[test]
+fn greatest_finds_no_common_type_for_a_boolean_and_a_date() {
+    let types = [DataType::Boolean, DataType::Date32];
+    assert_error(teseladb_sqlfn::scalar::core::greatest().coerce_types(&types), "common type");
+}
+
+#[test]
+fn regexp_match_of_a_large_text_by_a_text_pattern_takes_the_general_path_and_refuses_it() {
+    let values = ColumnarValue::Array(text_array(&DataType::LargeUtf8, &[Some("abc")]));
+    let pattern = scalar(ScalarValue::Utf8(Some("b".into())));
+    let item = Rc::new(Field::new_list_field(DataType::LargeUtf8, true));
+    let result = call_returning(
+        &teseladb_sqlfn::scalar::regex::regexp_match(),
+        vec![values, pattern],
+        DataType::List(item),
+    );
+    assert_error(result, "both array and pattern");
+}
+
+#[test]
 fn text_functions_refuse_numbers_that_no_text_type_takes() {
     use teseladb_sqlfn::scalar::string;
     let numbers = || ColumnarValue::Array(Rc::new(Int64Array::from(vec![1])));
