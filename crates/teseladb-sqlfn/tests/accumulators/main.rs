@@ -678,6 +678,63 @@ fn array_agg_takes_empty_states_and_retractions_of_nothing() -> Result<()> {
 }
 
 #[test]
+fn percentiles_take_digest_sizes_of_any_integer_and_decimals_of_every_width() -> Result<()> {
+    use teseladb_sqlplan::expr::{Expr, col, lit};
+    let approx = aggregate::approx_percentile_cont::approx_percentile_cont_udaf();
+    for size in [
+        ScalarValue::UInt8(Some(100)),
+        ScalarValue::UInt16(Some(100)),
+        ScalarValue::UInt64(Some(100)),
+        ScalarValue::Int32(Some(100)),
+        ScalarValue::Int16(Some(100)),
+    ] {
+        check(&Call::new(
+            Rc::clone(&approx),
+            &[DataType::Float64],
+            &[ScalarValue::Float64(Some(0.5)), size],
+        ))?;
+    }
+    for size in
+        [ScalarValue::Int32(Some(-1)), ScalarValue::Int16(Some(0)), ScalarValue::Int8(Some(-3))]
+    {
+        let call = Call::new(
+            Rc::clone(&approx),
+            &[DataType::Float64],
+            &[ScalarValue::Float64(Some(0.5)), size],
+        );
+        assert!(call.accumulator().is_err());
+    }
+    let inner = approx.inner();
+    let four = [DataType::Float64, DataType::Float64, DataType::Int64, DataType::Int64];
+    assert!(inner.return_type(&four).is_err());
+    assert!(inner.return_type(&[DataType::Utf8, DataType::Float64]).is_err());
+    let mut accumulator =
+        Call::new(Rc::clone(&approx), &[DataType::Float64], &[ScalarValue::Float64(Some(0.5))])
+            .accumulator()?;
+    accumulator.merge_batch(&[])?;
+    let expr = aggregate::approx_percentile_cont::approx_percentile_cont(
+        col("a").sort(true, false),
+        lit(0.5),
+        Some(lit(100)),
+    );
+    assert!(matches!(expr, Expr::AggregateFunction(_)));
+    let expr = aggregate::approx_percentile_cont::approx_percentile_cont(
+        col("a").sort(true, false),
+        lit(0.5),
+        None,
+    );
+    assert!(matches!(expr, Expr::AggregateFunction(_)));
+
+    let exact = aggregate::percentile_cont::percentile_cont_udaf();
+    for kind in [DataType::Decimal32(7, 2), DataType::Decimal256(40, 2)] {
+        check(&Call::new(Rc::clone(&exact), &[kind], &[ScalarValue::Float64(Some(0.25))]))?;
+    }
+    let expr = aggregate::percentile_cont::percentile_cont(col("a").sort(true, false), lit(0.5));
+    assert!(matches!(expr, Expr::AggregateFunction(_)));
+    Ok(())
+}
+
+#[test]
 fn sum_rewrites_only_a_plus_of_a_typed_literal() -> Result<()> {
     use teseladb_sqlplan::expr::{Expr, Operator, col, lit};
     let sum = aggregate::sum::sum_udaf();

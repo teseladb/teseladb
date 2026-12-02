@@ -423,6 +423,24 @@ fn concat_joins_texts_and_bytes_skipping_nulls() -> Result<()> {
 }
 
 #[test]
+fn concat_over_a_column_skips_null_constants_of_any_kind() -> Result<()> {
+    use teseladb_columns::datatypes::DataType;
+    let concat = string::concat();
+    let column = array(texts(&DataType::Utf8, &[Some("a"), Some("b")]));
+    for null in [ScalarValue::Utf8(None), ScalarValue::Null] {
+        let found = call(&concat, vec![column.clone(), scalar(null)], 2)?;
+        assert_eq!(rows(&found), texts(&DataType::Utf8, &[Some("a"), Some("b")]));
+    }
+    let large = array(texts(&DataType::LargeUtf8, &[Some("x"), None]));
+    let found = call(&concat, vec![large, scalar(ScalarValue::LargeUtf8(Some("!".into())))], 2)?;
+    assert_eq!(rows(&found), texts(&DataType::LargeUtf8, &[Some("x!"), Some("!")]));
+    let bytes = array(vec![ScalarValue::Binary(Some(b"c".to_vec()))]);
+    let found = call(&concat, vec![bytes, scalar(ScalarValue::Binary(None))], 1)?;
+    assert_eq!(rows(&found), vec![ScalarValue::Binary(Some(b"c".to_vec()))]);
+    Ok(())
+}
+
+#[test]
 fn replace_reads_bytes_as_text_and_a_null_constant_gives_null_rows() -> Result<()> {
     let replace = string::replace();
     // Bytes and text pair to text at each step: bytes, text, then bytes again.
