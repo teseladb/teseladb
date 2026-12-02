@@ -340,6 +340,8 @@ fn spilled_partitions_read_back_in_batches_of_a_few_rows_give_the_rows_of_a_run_
         "SELECT _id, cume_dist() OVER (ORDER BY qty / 5), percent_rank() OVER (ORDER BY qty / 5), \
          sum(qty) OVER (ORDER BY qty / 5 RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM events",
         "SELECT _id, cume_dist() OVER (ORDER BY (qty + 3) / 5) FROM events",
+        // Without an order every row of the partition is a peer of every other.
+        "SELECT _id, cume_dist() OVER (), percent_rank() OVER (PARTITION BY country) FROM events",
         "SELECT _id, count(*) OVER (ORDER BY qty GROUPS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING), \
          ntile(7) OVER (ORDER BY _id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), \
          sum(qty) OVER (ORDER BY _id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), \

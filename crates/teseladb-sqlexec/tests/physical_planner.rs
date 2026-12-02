@@ -1196,3 +1196,32 @@ fn a_scalar_subquery_written_twice_runs_once_and_one_of_two_columns_is_refused()
     let error = create_physical_plan_without_ranges(&plan).expect_err("refused");
     assert!(error.to_string().contains("a scalar subquery gives one column, not 2"), "{error}");
 }
+
+#[test]
+fn a_full_join_without_equality_over_a_volatile_side_keeps_one_join_with_the_same_rows() {
+    // A side with a volatile expression is read once: the full join stays one join with no key, and gives the rows
+    // of the same join over a side without it.
+    let catalogue = Catalogue::operators();
+    let join = |side: &str| {
+        format!(
+            "SELECT u._id, s._id FROM (SELECT _id FROM users WHERE _id < 40) AS u \
+             FULL JOIN (SELECT _id, {side} AS r FROM sessions WHERE _id < 60) AS s ON u._id * 2 < s.r"
+        )
+    };
+    let volatile = join("_id + 0 * random()");
+    let plain = join("_id + 0.0");
+    assert_eq!(sorted(catalogue.rows(&volatile)), sorted(catalogue.rows(&plain)));
+    let plan = catalogue.physical(&volatile).expect("a plan");
+    assert!(!has(&plan, "NestedLoopJoin"), "{plan}");
+    let plan = catalogue.physical(&plain).expect("a plan");
+    assert!(has(&plan, "NestedLoopJoin"), "{plan}");
+}
+
+#[test]
+fn a_mark_join_by_parts_over_a_volatile_left_side_is_refused() {
+    let catalogue = Catalogue::operators();
+    let sql = "SELECT u._id FROM (SELECT _id, random() AS r FROM users) AS u \
+               WHERE u._id IN (SELECT user_id FROM events AS e WHERE e.qty > u.r) OR u.r > 2";
+    let error = catalogue.physical(sql).expect_err("refused");
+    assert!(error.to_string().contains("has no operator"), "{error}");
+}

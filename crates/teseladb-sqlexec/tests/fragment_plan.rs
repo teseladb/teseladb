@@ -719,3 +719,16 @@ fn a_partial_top_from_another_node_whose_aggregate_has_a_filter_or_two_states_ke
         assert_eq!(groups_of(&spec), vec![countries], "{spec:?}");
     }
 }
+
+#[test]
+fn a_filter_over_a_projection_of_a_scan_is_not_a_fragment_s() {
+    // The filter on a volatile column stays over the projection that computes it: a fragment filters the scan's
+    // columns only, and the volatile projection does not travel either, so the fragments read the scan and the
+    // coordinator runs the rest.
+    let catalogue = Catalogue::operators();
+    let sql = "SELECT _id FROM (SELECT _id, qty + random() AS r FROM events) AS t WHERE r > 0";
+    let (rows, leaves) = spread_rows(&catalogue, sql, 2);
+    assert_eq!(sorted(rows), sorted(catalogue.rows("SELECT _id FROM events")));
+    let spec = leaves.cuts.first().expect("a leaf");
+    assert!(spec.filter.is_none() && spec.project.is_empty(), "{spec:?}");
+}
