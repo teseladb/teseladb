@@ -754,6 +754,34 @@ mod tests {
 
     const MAX_WIDTH: usize = 32;
 
+    /// Encodes `indices` with bit width 4 and decodes them against a dictionary of two values.
+    fn decode_with_two_values(indices: &[u64]) -> Result<Vec<i32>> {
+        let mut encoder = RleEncoder::new(4, 256);
+        for &index in indices {
+            encoder.put(index);
+        }
+        let mut decoder = RleDecoder::new(4);
+        decoder.set_data(Bytes::from(encoder.consume()))?;
+        let mut buffer = vec![0; indices.len()];
+        decoder.get_batch_with_dict(&[10, 20], &mut buffer, indices.len())?;
+        Ok(buffer)
+    }
+
+    #[test]
+    fn an_index_past_the_dictionary_is_refused_in_runs_chunks_and_remainders() {
+        // A run of one index, a bit-packed chunk of sixteen and a bit-packed remainder.
+        let run = [5_u64; 20];
+        let chunk: Vec<u64> = (0..16).map(|i| i % 3).collect();
+        let remainder = [0_u64, 1, 7, 0, 1, 0, 1, 1];
+        for indices in [&run[..], &chunk[..], &remainder[..]] {
+            let error = decode_with_two_values(indices).expect_err("an index past the dictionary");
+            assert!(error.to_string().contains("dictionary index out of bounds"), "{error}");
+        }
+        let fine: Vec<u64> = (0..24).map(|i| i % 2).collect();
+        let values = decode_with_two_values(&fine).expect("indices in the dictionary");
+        assert_eq!(values[..4], [10, 20, 10, 20]);
+    }
+
     #[test]
     fn test_rle_decode_int32() {
         // Test data: 0-7 with bit width 3
