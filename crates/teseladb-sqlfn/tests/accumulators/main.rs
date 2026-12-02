@@ -620,6 +620,64 @@ fn a_distinct_count_of_nulls_is_zero_and_a_null_state_is_refused() -> Result<()>
 }
 
 #[test]
+fn a_correlation_of_nans_is_nan_and_of_one_nan_column_or_a_constant_is_null() -> Result<()> {
+    let corr = aggregate::correlation::corr_udaf();
+    let call = Call::new(Rc::clone(&corr), &[DataType::Float64, DataType::Float64], &[]);
+    let floats = |values: Vec<Option<f64>>| -> ArrayRef {
+        Rc::new(teseladb_columns::array::Float64Array::from(values))
+    };
+    let nan = floats(vec![Some(f64::NAN), Some(f64::NAN)]);
+    let rising = floats(vec![Some(1.0), Some(2.0)]);
+    let flat = floats(vec![Some(3.0), Some(3.0)]);
+    let is_nan = |value: ScalarValue| matches!(value, ScalarValue::Float64(Some(v)) if v.is_nan());
+    assert!(is_nan(call.value_of(&[Rc::clone(&nan), Rc::clone(&nan)])?));
+    assert_eq!(call.value_of(&[Rc::clone(&nan), Rc::clone(&rising)])?, ScalarValue::Float64(None));
+    assert_eq!(call.value_of(&[Rc::clone(&flat), Rc::clone(&rising)])?, ScalarValue::Float64(None));
+    // A row with a null on either side is left out.
+    let holes = floats(vec![Some(1.0), None, Some(3.0)]);
+    let other = floats(vec![Some(2.0), Some(5.0), Some(6.0)]);
+    assert_eq!(call.value_of(&[holes, other])?, ScalarValue::Float64(Some(1.0)));
+
+    // The accumulator of groups answers the same.
+    let mut groups = corr.create_groups_accumulator(call.args()?)?;
+    groups.update_batch(&[Rc::clone(&nan), Rc::clone(&nan)], &[0, 0], None, 1)?;
+    assert!(is_nan(ScalarValue::try_from_array(groups.evaluate(EmitTo::All)?.as_ref(), 0)?));
+    let mut groups = corr.create_groups_accumulator(call.args()?)?;
+    groups.update_batch(&[flat, rising], &[0, 0], None, 1)?;
+    let value = ScalarValue::try_from_array(groups.evaluate(EmitTo::All)?.as_ref(), 0)?;
+    assert_eq!(value, ScalarValue::Float64(None));
+    Ok(())
+}
+
+#[test]
+fn array_agg_takes_empty_states_and_retractions_of_nothing() -> Result<()> {
+    use teseladb_columns::array::ListArray;
+    use teseladb_columns::datatypes::Int64Type;
+    let array_agg = aggregate::array_agg::array_agg_udaf();
+    // An ordering that helps it gives the same function, taking its input in order.
+    let ordered = Rc::clone(array_agg.inner()).with_beneficial_ordering(true)?;
+    assert_eq!(ordered.expect("the function takes an ordering").name(), "array_agg");
+
+    let call = Call::new(Rc::clone(&array_agg), &[DataType::Int64], &[]);
+    let mut plain = call.accumulator()?;
+    plain.retract_batch(&[])?;
+    let empty_lists: ArrayRef =
+        Rc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![Some(
+            Vec::<Option<i64>>::new(),
+        )]));
+    plain.merge_batch(&[empty_lists])?;
+    assert!(plain.evaluate()?.is_null());
+
+    let distinct = Call::new(array_agg, &[DataType::Int64], &[]).distinct();
+    let mut accumulator = distinct.accumulator()?;
+    accumulator.retract_batch(&[])?;
+    let nothing: ArrayRef = Rc::new(Int64Array::from(Vec::<i64>::new()));
+    accumulator.retract_batch(&[nothing])?;
+    assert!(accumulator.evaluate()?.is_null());
+    Ok(())
+}
+
+#[test]
 fn sum_rewrites_only_a_plus_of_a_typed_literal() -> Result<()> {
     use teseladb_sqlplan::expr::{Expr, Operator, col, lit};
     let sum = aggregate::sum::sum_udaf();
