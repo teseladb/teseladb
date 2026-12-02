@@ -1089,6 +1089,19 @@ mod patterns {
     }
 
     #[test]
+    fn fields_that_fix_a_date_must_agree_with_every_other_field_read() {
+        let read = NaiveDate::parse_from_str;
+        assert_eq!(read("2024-02-29 2024", "%Y-%m-%d %G"), Ok(leap_day()));
+        // An ISO year, a month or a century that another field contradicts.
+        assert_eq!(read("2024-02-29 2020", "%Y-%m-%d %G"), Err(ParseError::Impossible));
+        assert_eq!(read("2024 08 Thu 05", "%Y %U %a %m"), Err(ParseError::Impossible));
+        assert_eq!(read("2024 09 4 2020", "%Y %W %w %G"), Err(ParseError::Impossible));
+        assert_eq!(read("19 2024-02-29", "%C %Y-%m-%d"), Err(ParseError::Impossible));
+        // A week past the last of its ISO year.
+        assert!(read("2024 54 1", "%G %V %u").is_err());
+    }
+
+    #[test]
     fn a_time_and_a_date_with_a_time_are_read_by_their_patterns() {
         let time = |hour, minute, second, nano| {
             NaiveTime::from_hms_nano_opt(hour, minute, second, nano).ok_or(ParseError::Invalid)
