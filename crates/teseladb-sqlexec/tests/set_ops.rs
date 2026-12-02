@@ -65,6 +65,30 @@ fn an_aggregate_filter_selects_its_rows_before_its_arguments_are_evaluated() {
 }
 
 #[test]
+fn an_aggregation_without_groups_checks_its_percentile_batch_by_batch_as_the_original() {
+    let catalogue = Catalogue::operators();
+    let error = |sql: &str| catalogue.run_with(sql, None).expect_err("an error").to_string();
+    let differing = "SELECT percentile_cont(x, m) FROM (VALUES (10, 0.1), (20, 0.5), (30, 0.9), (40, 0.5)) AS t(x, m)";
+    assert!(
+        error(differing).contains("found differing values 0.1 and 0.9"),
+        "{}",
+        error(differing)
+    );
+    let nan = "SELECT percentile_cont(x, m) FROM (VALUES (10, 'NaN'::FLOAT), (20, 'NaN'::FLOAT)) AS t(x, m)";
+    assert!(
+        error(nan).contains(
+            "Execution error: Percentile value must be between 0.0 and 1.0 inclusive, NaN"
+        ),
+        "{}",
+        error(nan)
+    );
+    // The aggregates of one group still give their values, with a FILTER too.
+    let sums =
+        "SELECT sum(x), count(*) FILTER (WHERE x > 15), avg(x) FROM (VALUES (10), (20)) AS t(x)";
+    assert_eq!(catalogue.rows(sums), vec!["30|1|15.0000"]);
+}
+
+#[test]
 fn distinct_ctes_and_subqueries_in_from_give_the_rows_of_the_oracle() {
     let catalogue = Catalogue::operators();
     let countries: BTreeSet<&str> = tables::users().iter().map(|u| u.country).collect();

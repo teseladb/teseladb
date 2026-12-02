@@ -17,6 +17,7 @@
 
 mod groups;
 mod limited;
+mod single;
 mod spilled;
 pub(crate) mod weigh;
 
@@ -295,7 +296,7 @@ impl HashAggregate {
             accumulators: self
                 .aggregates
                 .iter()
-                .map(|aggregate| groups_accumulator(aggregate))
+                .map(|aggregate| groups_accumulator(aggregate, self.group_by.is_empty()))
                 .collect::<Result<Vec<_>>>()?,
             spilled: None,
             taken: TakenBytes::default(),
@@ -599,9 +600,16 @@ impl HashAggregate {
     }
 }
 
-/// The accumulator by groups of `aggregate`: its own when the function has one, and otherwise one accumulator of a
-/// group for each group, through the adapter, as the original does.
-fn groups_accumulator(aggregate: &Rc<AggregateFunctionExpr>) -> Result<Box<dyn GroupsAccumulator>> {
+/// The accumulator by groups of `aggregate`: in an aggregation without groups (`single`), the function's accumulator
+/// of one group, as the original runs such an aggregation; otherwise its own by groups when the function has one, and
+/// one accumulator of a group for each group, through the adapter, as the original does.
+fn groups_accumulator(
+    aggregate: &Rc<AggregateFunctionExpr>,
+    single: bool,
+) -> Result<Box<dyn GroupsAccumulator>> {
+    if single {
+        return Ok(Box::new(single::SingleGroup::try_new(aggregate)?));
+    }
     if aggregate.groups_accumulator_supported() {
         return aggregate.create_groups_accumulator();
     }
