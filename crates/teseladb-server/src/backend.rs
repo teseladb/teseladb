@@ -962,7 +962,7 @@ impl ServerBackend {
                 count_retry(&e, paused, answered);
             }
             // The leader's attempt refused: a leader it named, or the followers once none is reachable, go at once.
-            let at_once = on_leader.is_some_and(|at| leader_first.after(&e, at));
+            let at_once = on_leader.is_some_and(|at| leader_first.after(&e, at, Instant::now()));
             // Past the deadline while it waited for an intent's owner, it timed out.
             let e = match e {
                 RangeError::IntentConflict(_) | RangeError::KeyLocked if plain_write => {
