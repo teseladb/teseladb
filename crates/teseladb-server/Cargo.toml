@@ -229,6 +229,11 @@ harness = false
 name = "sql_spread"
 harness = false
 
+# Its own `main`: the port of the BI tools on every node of a cluster of three, a node per process (D4).
+[[test]]
+name = "sql_bi_cluster"
+harness = false
+
 # Its own `main`: statements whose coordinator or fragment node is killed, a node per process (D4).
 [[test]]
 name = "sql_liveness"
