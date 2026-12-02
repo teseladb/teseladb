@@ -423,6 +423,28 @@ fn concat_joins_texts_and_bytes_skipping_nulls() -> Result<()> {
 }
 
 #[test]
+fn coalesce_over_columns_takes_each_row_s_first_value() -> Result<()> {
+    let coalesce = teseladb_sqlfn::scalar::core::coalesce();
+    let column =
+        |values: Vec<Option<i64>>| array(values.into_iter().map(ScalarValue::Int64).collect());
+    let found = call(
+        &coalesce,
+        vec![
+            column(vec![None, Some(2), None]),
+            scalar(ScalarValue::Int64(None)),
+            column(vec![Some(5), Some(6), None]),
+            scalar(int(9)),
+        ],
+        3,
+    )?;
+    assert_eq!(rows(&found), vec![int(5), int(2), int(9)]);
+    // A column with no null answers every row: what follows is not read.
+    let found = call(&coalesce, vec![column(vec![Some(1)]), column(vec![Some(7)])], 1)?;
+    assert_eq!(rows(&found), vec![int(1)]);
+    Ok(())
+}
+
+#[test]
 fn concat_over_a_column_skips_null_constants_of_any_kind() -> Result<()> {
     use teseladb_columns::datatypes::DataType;
     let concat = string::concat();
