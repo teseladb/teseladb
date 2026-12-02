@@ -344,8 +344,9 @@ pub type DataSender = Sender<Result<DataReply, RangeError>>;
 enum Client {
     /// The node's handle; with the range and the request, to forward it to the leader once.
     Local(DataSender, Option<(GroupId, RemoteReq)>),
-    /// Another node's forwarded request.
-    Remote(NodeId, u64),
+    /// Another node's forwarded request; with the core of this node that received it, when that
+    /// is another core (007 FR-011): the answer goes back through it.
+    Remote(NodeId, u64, Option<u16>),
     /// The handle's scan for an aggregation's program (010 FR-034), of at most `.2` documents;
     /// with `.3`, a [`DataReq::Folds`] the core goes on with to the end of its span.
     Partial(DataSender, Fold, usize, Option<Box<Folding>>),
@@ -358,6 +359,18 @@ enum Client {
     Worked(Box<Client>, crate::pushed::Work, usize),
     /// The read of key `.1` of lookup `.0` (010 FR-027).
     Looked(u64, usize),
+}
+
+/// Where a request another node forwarded goes ([`DataCore::remote_target`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum RemoteTarget {
+    /// This core runs its range.
+    Here(GroupId, RemoteReq),
+    /// Core `.0` of the node runs its range: the request goes there, and its answer comes back
+    /// through the core it reached (007 FR-011).
+    Core(u16, GroupId, RemoteReq),
+    /// It was answered at once: no core of the node runs its range, or it does not decode.
+    Answered,
 }
 
 /// A kind of read a core serves, for [`core_reads`].
@@ -671,6 +684,9 @@ pub struct DataCore {
     next_lookup: u64,
     /// Requests forwarded to a range's leader: who waits, the range and the node asked.
     forwarded: BTreeMap<OpId, (DataSender, GroupId, NodeId)>,
+    /// Answers to requests of other nodes that another core of this node received and this core
+    /// served, with that core, which sends them on its connection (007 FR-011).
+    relayed: Vec<(u16, (NodeId, u64), Bytes)>,
     /// Scans with a read preference forwarded to a candidate, with the request whose next
     /// candidate a refusal tries (007 FR-013).
     follower_forwards: BTreeMap<OpId, (DataSender, GroupId, RemoteReq)>,
@@ -727,7 +743,14 @@ pub struct DataCore {
     folds_due: Vec<u64>,
     /// The number of the next of them.
     next_fold: u64,
+    /// When the core next writes the state of its LSM's background work to the log, while ranges
+    /// change core ([`PROBE_EVERY`]).
+    probe_at: Nanos,
 }
+
+/// How often a core writes the state of its LSM's background work to the log while it has
+/// exports, ingestions or clearings queued or running (lane STOR4): the log tells what held them.
+const PROBE_EVERY: Nanos = Nanos::from_secs(5);
 
 impl DataCore {
     /// The data ranges of core `core` of node `me` over `lsm`; the node's `clock` gives the marks
@@ -748,6 +771,7 @@ impl DataCore {
             lookups: BTreeMap::new(),
             next_lookup: 0,
             forwarded: BTreeMap::new(),
+            relayed: Vec::new(),
             follower_forwards: BTreeMap::new(),
             wall_ms: 0,
             router: Router::new(ROUTER_ATTEMPTS),
@@ -773,6 +797,7 @@ impl DataCore {
             folds: BTreeMap::new(),
             folds_due: Vec::new(),
             next_fold: 0,
+            probe_at: Nanos::ZERO,
         }
     }
 
@@ -1558,31 +1583,45 @@ impl DataCore {
         (now, wall_ms): (Nanos, u64),
     ) {
         self.wall_ms = wall_ms;
-        if let Some(target) = self.remote_target(core, from, body) {
-            self.run_remote(core, from, target, (now, wall_ms));
+        match self.remote_target(core, from, body) {
+            RemoteTarget::Here(g, r) => self.run_remote(core, from, (g, r), (now, wall_ms)),
+            // Without the node's other cores at hand: refused as when no core runs it.
+            RemoteTarget::Core(_, g, _) => {
+                let refused = Err(self.not_here(g));
+                core.answer_forward(from.0, from.1, Bytes::from_vec(encode_reply(&refused)));
+            }
+            RemoteTarget::Answered => {}
         }
     }
 
-    /// The range and request of a request `from` forwarded (012 FR-030), when this core hosts the
-    /// range; otherwise it is answered here at once, with the leader this core knows or as out of
-    /// range, and `None` comes back.
+    /// Where a request `from` forwarded goes (012 FR-030): this core when it hosts the range,
+    /// the other core of the node that runs it when exactly one does (007 FR-011: a request reaches
+    /// the core of the asker's number, and while a range moves its replicas may run on different
+    /// cores of different nodes); otherwise it is answered here at once, with the leader this core
+    /// knows or as out of range.
     pub fn remote_target(
         &self,
         core: &mut MultiRaftCore<CoreSm>,
         from: (NodeId, u64),
         body: &[u8],
-    ) -> Option<(GroupId, RemoteReq)> {
+    ) -> RemoteTarget {
         let refused = match decode_for(body) {
-            Ok((g, r)) if self.host_has(g) => return Some((g, r)),
-            Ok((g, _)) => {
-                let hint = self.router.route_group(g).map_or(NodeId(0), |t| t.node);
-                let hint = if hint == self.me { NodeId(0) } else { hint };
-                RangeError::NotLeader { hint }
-            }
+            Ok((g, r)) if self.host_has(g) => return RemoteTarget::Here(g, r),
+            Ok((g, r)) => match self.holder(g) {
+                Some(c) => return RemoteTarget::Core(c, g, r),
+                None => self.not_here(g),
+            },
             Err(_) => RangeError::OutOfRange,
         };
         core.answer_forward(from.0, from.1, Bytes::from_vec(encode_reply(&Err(refused))));
-        None
+        RemoteTarget::Answered
+    }
+
+    /// The refusal of a request for range `g` that no core of this node serves: the leader the
+    /// router knows, unless that is this node.
+    fn not_here(&self, g: GroupId) -> RangeError {
+        let hint = self.router.route_group(g).map_or(NodeId(0), |t| t.node);
+        RangeError::NotLeader { hint: if hint == self.me { NodeId(0) } else { hint } }
     }
 
     /// Runs request `(g, r)` that node `from.0` forwarded as its request `from.1`.
@@ -1594,13 +1633,33 @@ impl DataCore {
         (now, wall_ms): (Nanos, u64),
     ) {
         self.wall_ms = wall_ms;
-        self.run(core, (g, r), Client::Remote(from.0, from.1), (now, wall_ms));
+        self.run(core, (g, r), Client::Remote(from.0, from.1, None), (now, wall_ms));
+    }
+
+    /// [`DataCore::run_remote`] for a request that core `via` of the node received without
+    /// running its range: the answer goes back through it ([`DataCore::take_relayed`]).
+    pub fn run_relayed(
+        &mut self,
+        core: &mut MultiRaftCore<CoreSm>,
+        from: (NodeId, u64),
+        (g, r): (GroupId, RemoteReq),
+        via: u16,
+        (now, wall_ms): (Nanos, u64),
+    ) {
+        self.wall_ms = wall_ms;
+        self.run(core, (g, r), Client::Remote(from.0, from.1, Some(via)), (now, wall_ms));
     }
 
     /// Answers request `from.1` that node `from.0` forwarded with `Overloaded` (012 FR-029).
     pub fn refuse_remote(core: &mut MultiRaftCore<CoreSm>, from: (NodeId, u64)) {
         let body = encode_reply(&Err(RangeError::Overloaded));
         core.answer_forward(from.0, from.1, Bytes::from_vec(body));
+    }
+
+    /// The answer `Overloaded` (012 FR-029) to a request another core received, for that core to
+    /// send.
+    pub fn overloaded_answer() -> Bytes {
+        Bytes::from_vec(encode_reply(&Err(RangeError::Overloaded)))
     }
 
     fn status(&self, core: &MultiRaftCore<CoreSm>, g: GroupId) -> DataStatus {
@@ -1969,9 +2028,12 @@ impl DataCore {
                     self.looked(core, id, now);
                 }
             }
-            Client::Remote(node, req) => {
+            Client::Remote(node, req, None) => {
                 let body = encode_reply(&r);
                 core.answer_forward(node, req, Bytes::from_vec(body));
+            }
+            Client::Remote(node, req, Some(via)) => {
+                self.relayed.push((via, (node, req), Bytes::from_vec(encode_reply(&r))));
             }
         }
     }
@@ -2338,9 +2400,12 @@ impl DataCore {
         self.transfers.on_fetch_for(core, &mut lsm.borrow_mut(), from, f, via, now);
     }
 
-    /// The answers to requests another core of the node received, with that core.
+    /// The answers to requests another core of the node received, with that core: pieces of
+    /// exports and requests for ranges.
     pub fn take_relayed(&mut self) -> Vec<(u16, (NodeId, u64), Bytes)> {
-        self.transfers.take_relayed()
+        let mut out = self.transfers.take_relayed();
+        out.append(&mut self.relayed);
+        out
     }
 
     /// Whether the runtime sends the pieces of exported files itself (012 FR-026).
@@ -2371,6 +2436,7 @@ impl DataCore {
         };
         let stepped = began.elapsed();
         self.lsm_done(core, done, now);
+        self.probe(now);
         // A stretch that held the core long says what it ran.
         let stretch = (began.elapsed(), stepped);
         if let Some(line) = crate::lsm_stretch::line(core.core_index(), stretch.0, stretch.1, ran) {
@@ -2426,6 +2492,29 @@ impl DataCore {
         }
     }
 
+    /// Writes the state of the LSM's background work to the log every [`PROBE_EVERY`] while it
+    /// has requests queued or a job running.
+    fn probe(&mut self, now: Nanos) {
+        if now < self.probe_at {
+            return;
+        }
+        self.probe_at = now + PROBE_EVERY;
+        let lsm = self.lsm.borrow();
+        if lsm.queued() == (0, 0, 0) && !lsm.has_frozen() {
+            return;
+        }
+        let state = lsm.probe();
+        let core = self.replicas.core();
+        crate::log::defer_at(
+            crate::log::Level::Info,
+            crate::log::Pending {
+                id: 0,
+                msg: "the background work of a core's storage".to_owned(),
+                attr: format!("{{\"core\":{core},\"state\":{state}}}"),
+            },
+        );
+    }
+
     /// Writes the failure of the core's LSM to the log the first time it appears: from then on
     /// the core reads and flushes nothing, and its ranges answer that they are unavailable.
     fn tell_failure(&mut self) {
@@ -2450,6 +2539,9 @@ impl DataCore {
 
     fn lsm_done(&mut self, core: &mut MultiRaftCore<CoreSm>, c: Completions, now: Nanos) {
         let lsm = self.lsm.clone();
+        // How long the core changes' exports, ingestions and clearings waited and ran, for the
+        // log lines of their steps.
+        self.relocations.note_times(&c.times);
         // Only the snapshot transfers export with a range (`Lsm::export_for`); before the files
         // of the same exports.
         for (id, flushed) in c.exported_flushed {
@@ -2778,6 +2870,45 @@ mod tests {
         assert!(core.state_machine(G).is_some());
         hosting.add(G, 3);
         assert_eq!(d.fetch_holder(&core, G), None);
+    }
+
+    /// A request another node forwards reaches the core of the asker's number. When the node runs
+    /// the range on another core (dump-restore-indexes of the battery, 025 T080: range 17 moved
+    /// from core 11 to core 1 on two nodes and not on the third, whose requests reached core 11
+    /// for minutes), that core serves it and its answer goes back through the core it reached,
+    /// whose connection the asker waits on.
+    #[test]
+    fn a_request_forwarded_to_a_core_without_the_range_goes_to_the_core_that_runs_it() {
+        let (mut core, d) = setup(&[1]);
+        let hosting = Hosting::default();
+        let mut d = d.with_relocations("relocate".into(), hosting.clone(), false);
+        d.poll(&mut core, (Nanos::ZERO, 0));
+        let other = GroupId(G.0 + 7);
+        let from = (NodeId(2), 41);
+        let body = crate::data_wire::encode_for(other, &scan());
+        // No core of the node runs it: refused here at once.
+        assert_eq!(d.remote_target(&mut core, from, &body), RemoteTarget::Answered);
+        // Core 3 runs it: it goes there.
+        hosting.add(other, 3);
+        let to_core = RemoteTarget::Core(3, other, scan());
+        assert_eq!(d.remote_target(&mut core, from, &body), to_core);
+        // While two cores hold it (a move under way), the core it reached answers as before.
+        hosting.add(other, 4);
+        assert_eq!(d.remote_target(&mut core, from, &body), RemoteTarget::Answered);
+        // A range this core runs is served here.
+        hosting.add(G, 3);
+        let here = crate::data_wire::encode_for(G, &RemoteReq::Live);
+        assert_eq!(d.remote_target(&mut core, from, &here), RemoteTarget::Here(G, RemoteReq::Live));
+        // The core that runs it hands its answer to the core the request reached (5), not to its
+        // own connection, which would reach a core of the asker that never asked.
+        let _ = core.drain_actions();
+        d.run_relayed(&mut core, from, (G, RemoteReq::Live), 5, (Nanos::ZERO, 0));
+        let relayed = d.take_relayed();
+        assert_eq!(relayed.len(), 1, "{relayed:?}");
+        let (via, to, answer) = &relayed[0];
+        assert_eq!((*via, *to), (5, from));
+        assert!(matches!(decode_reply(answer), Ok(Ok(RemoteReply::Live { .. }))), "{answer:?}");
+        assert!(core.drain_actions().send.is_empty(), "nothing on this core's connection");
     }
 
     #[test]

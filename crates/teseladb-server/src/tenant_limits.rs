@@ -389,47 +389,52 @@ pub fn tenant_end(tenant: u32) -> Vec<u8> {
     }
 }
 
-/// The data `tenant` uses in the cluster (FR-031): the live bytes of each range inside its key
-/// interval, as its state machine keeps them, the stored bytes of the part of a range that
-/// holds other data too, and the bytes of its archive objects (025 FR-079).
-pub fn storage_of<B: teseladb_wire::commands::Backend + ?Sized>(
-    b: &mut B,
+/// The data `tenant` uses in the cluster now (FR-031): the live bytes of each range inside its
+/// key interval, as its state machine keeps them, the stored bytes of the part of a range that
+/// holds other data too, read key by key, and the bytes of its archive objects (025 FR-079).
+pub fn storage_of<S: crate::tenant_reading::UsageSource + ?Sized>(
+    source: &mut S,
     tenant: u32,
 ) -> Result<u64, teseladb_wire::error::CommandError> {
-    let start = tenant_start(tenant);
-    let end = tenant_end(tenant);
-    let mut total = 0u64;
-    for e in b.route_entries()? {
-        // An empty end is no end.
-        let range_end = if e.end.is_empty() { None } else { Some(e.end.as_slice()) };
-        if range_end.is_some_and(|re| re <= start.as_slice())
-            || e.start.as_slice() >= end.as_slice()
-        {
-            continue;
-        }
-        let contained = e.start >= start && range_end.is_some_and(|re| re <= end.as_slice());
-        total += if contained {
-            b.range_live_bytes(&e)?
-        } else {
-            let from = e.start.clone().max(start.clone());
-            let to = range_end.map_or(end.clone(), |re| re.min(end.as_slice()).to_vec());
-            b.stored_bytes(&from, &to)?
-        };
-    }
-    // The tenant's archive objects count too (025 FR-079): they are its data in the cold tier.
-    Ok(total.saturating_add(b.archive_bytes(tenant)))
+    let mut memo = crate::tenant_reading::ReadingMemo::default();
+    let now = std::time::Instant::now();
+    Ok(memo.read(source, tenant, (true, None), now)?.bytes())
 }
 
-/// Reads again the data each tenant uses and gives every tenant a new margin on this node. A
-/// tenant whose read fails (no leader for a range) keeps its last value.
-pub fn read_usage(backend: &mut crate::backend::ServerBackend, epoch: u64) {
-    let tenants: Vec<u32> = backend.routes().tenants().keys().copied().collect();
+/// Reads again the data each tenant uses and gives every tenant a new margin on this node, with
+/// what `memo` kept of the last readings ([`crate::tenant_reading`]). A tenant whose read fails
+/// (no leader for a range) keeps its last value; a tenant without a storage quota read too
+/// recently keeps it too, and stays out of the reading, which only admits the writes of tenants
+/// with a quota.
+pub fn read_usage(
+    backend: &mut crate::backend::ServerBackend,
+    epoch: u64,
+    memo: &mut crate::tenant_reading::ReadingMemo,
+) {
+    use crate::tenant_reading::Reading;
+    let states = backend.routes().tenants();
+    let tenants: Vec<(u32, bool)> =
+        states.iter().map(|(t, s)| (*t, s.limits.storage_bytes > 0)).collect();
+    memo.keep_only(&states.keys().copied().collect::<std::collections::BTreeSet<u32>>());
+    let mut by_tenant: BTreeMap<u32, Vec<teseladb_meta::catalog::CollectionEntry>> =
+        BTreeMap::new();
+    let catalog = teseladb_wire::commands::Backend::collections(backend).ok();
+    for (_, c) in catalog.iter().flatten() {
+        by_tenant.entry(c.tenant).or_default().push(c.clone());
+    }
     let mut usage = (*backend.routes().usage()).clone();
     let mut reading = NodeReading { epoch, ..NodeReading::default() };
-    for t in tenants {
-        if let Ok(bytes) = storage_of(backend, t) {
-            usage.insert(t, bytes);
-            reading.used.insert(t, bytes);
+    for (t, capped) in tenants {
+        let cols = catalog.as_ref().map(|_| by_tenant.get(&t).map_or(&[][..], Vec::as_slice));
+        match memo.read(backend, t, (capped, cols), std::time::Instant::now()) {
+            Ok(Reading::Now(bytes)) => {
+                usage.insert(t, bytes);
+                reading.used.insert(t, bytes);
+            }
+            Ok(Reading::Kept(bytes)) => {
+                usage.insert(t, bytes);
+            }
+            Err(_) => {}
         }
         teseladb_wire::commands::Backend::end_operation(backend);
     }
@@ -455,10 +460,11 @@ pub fn run_reader(
 ) {
     backend.routes().limiter().start_counting(crate::clock::wall_ms());
     let mut done = None;
+    let mut memo = crate::tenant_reading::ReadingMemo::default();
     while !stop.stopped() {
         let (epoch, wait) = reading_due(crate::clock::wall_ms());
         if done != Some(epoch) {
-            read_usage(&mut backend, epoch);
+            read_usage(&mut backend, epoch, &mut memo);
             done = Some(epoch);
             continue;
         }

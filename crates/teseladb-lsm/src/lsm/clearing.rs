@@ -25,9 +25,10 @@ pub(super) struct Clearing {
     intervals: Vec<(Vec<u8>, Vec<u8>)>,
     /// The flush mark of their tombstones ([`Lsm::flush_mark`]).
     needs: u64,
-    /// The level and the interval of the next step; level 0 is one step for all the intervals.
+    /// The level of the next step, and the last key the steps of that level took; level 0 is one
+    /// step for all the intervals.
     level: usize,
-    interval: usize,
+    after: Option<Vec<u8>>,
     /// A step started: no other clearing joins.
     started: bool,
     /// The step of level 0 started: the clearings end once it is installed.
@@ -48,7 +49,7 @@ impl Lsm {
     /// Starts clearing `id` of `intervals`, whose tombstones went into the memtable frozen last:
     /// with the clearings that have taken no step yet, if any.
     pub(super) fn start_clearing(&mut self, id: u64, intervals: Vec<(Vec<u8>, Vec<u8>)>) {
-        let needs = self.frozen;
+        let needs = self.flush_mark();
         if let Some(c) = self.clears.iter_mut().find(|c| !c.started) {
             c.ids.push(id);
             c.intervals.extend(intervals);
@@ -57,7 +58,7 @@ impl Lsm {
         }
         let level = self.version.levels.len() - 1;
         let (started, last) = (false, false);
-        let c = Clearing { ids: vec![id], intervals, needs, level, interval: 0, started, last };
+        let c = Clearing { ids: vec![id], intervals, needs, level, after: None, started, last };
         self.clears.push(c);
     }
 
@@ -68,6 +69,38 @@ impl Lsm {
         matches!(self.requests.front(), Some(super::Request::Clear { compact: true, .. }))
     }
 
+    /// Whether the next request is an ingestion that shares no key with a clearing under way: it goes before the
+    /// clearings' steps. It adds files at a level the clearings may have passed, but none with their keys, so
+    /// they find nothing of their intervals left there; the range it brings serves nothing until it is in, while
+    /// a clearing's own ingestion waits for it whatever goes between (lane STOR4: ingestions waited up to 11 s
+    /// behind the steps of clearings for other ranges).
+    pub(super) fn ingestion_apart(&mut self) -> bool {
+        if !self.ingestion_next() {
+            return false;
+        }
+        let Some(super::Request::Ingest { intervals, room, .. }) = self.requests.front() else {
+            return false;
+        };
+        // One that first compacts the last level to make room waits: that compaction may rewrite files with keys
+        // of a clearing.
+        if !room && crate::compaction::room_for_ingest(&self.version, intervals).is_some() {
+            return false;
+        }
+        let touch = |(s, e): &(Vec<u8>, Vec<u8>), (cs, ce): &(Vec<u8>, Vec<u8>)| {
+            (ce.is_empty() || s < ce) && (e.is_empty() || cs < e)
+        };
+        !self
+            .clears
+            .iter()
+            .any(|c| intervals.iter().any(|i| c.intervals.iter().any(|ci| touch(i, ci))))
+    }
+
+    /// The clearings that take the next step: the first whose tombstones are in a file.
+    pub(super) fn stepping_ids(&self) -> Vec<u64> {
+        let first = self.clears.iter().find(|c| c.needs <= self.flushed);
+        first.map(|c| c.ids.clone()).unwrap_or_default()
+    }
+
     /// Whether a clearing's tombstones are in a file, so that its steps run.
     pub(super) fn clearing_ready(&self) -> bool {
         self.clears.iter().any(|c| c.needs <= self.flushed)
@@ -76,11 +109,19 @@ impl Lsm {
     /// The next step of the first clearing whose tombstones are in a file; the clearings left
     /// with no step end.
     pub(super) fn clearing_step(&mut self) -> Step {
+        // Their tombstones may still be in the active memtable: it is frozen now, once for all
+        // the clearings asked together, so that its flush starts.
+        if let Some(needs) = self.clears.iter().map(|c| c.needs).min() {
+            self.flushed_up_to(needs);
+        }
         while let Some(i) = self.clears.iter().position(|c| c.needs <= self.flushed) {
             match self.step_of(i) {
                 Some(step) => return step,
                 None => {
                     let c = self.clears.remove(i);
+                    for id in &c.ids {
+                        self.end_running(*id);
+                    }
                     self.done.cleared.extend(c.ids);
                 }
             }
@@ -100,17 +141,14 @@ impl Lsm {
             if c.level == 0 {
                 break None;
             }
-            match c.intervals.get(c.interval) {
-                Some(interval) => {
-                    let plan = compaction::clearing_in_level(&v, c.level, interval, &c.intervals);
-                    c.interval += 1;
-                    if plan.is_some() {
-                        break plan;
-                    }
+            match compaction::clearing_in_level(&v, c.level, &c.intervals, c.after.as_deref()) {
+                Some((plan, last)) => {
+                    c.after = Some(last);
+                    break Some(plan);
                 }
                 None => {
                     c.level -= 1;
-                    c.interval = 0;
+                    c.after = None;
                 }
             }
         };

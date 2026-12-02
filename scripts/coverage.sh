@@ -38,7 +38,7 @@ LINUX_CRATES=(teseladb-engine teseladb-sys teseladb-io teseladb-server teseladb-
 # The engine's package: its test binaries run once per reactor backend.
 ENGINE=teseladb
 ENGINE_BACKENDS=${TESELADB_COV_ENGINE_BACKENDS:-io_uring linux-aio epoll}
-LINUX_IMAGE=${TESELADB_LINUX_IMAGE:-teseladb-linux-test:1.98.0}
+LINUX_IMAGE=${TESELADB_LINUX_IMAGE:-teseladb-linux-test:1.98.0-sccache0.20.1}
 LINUX_VOLUME=${TESELADB_LINUX_VOLUME:-teseladb-linux-target}
 # The engine's reactors run linux-aio with many contexts (as its own coverage runs set it).
 AIO_MAX_NR=1048576
@@ -69,7 +69,9 @@ if [[ ${TESELADB_COV_LINUX:-0} == 1 && ${TESELADB_COV_INSIDE:-0} != 1 ]]; then
     -e TESELADB_COV_MIN="${TESELADB_COV_MIN:-}" -e TESELADB_COV_TOOLCHAIN="$TOOLCHAIN" \
     -e TESELADB_COV_ENGINE_BACKENDS="$ENGINE_BACKENDS" -e TESELADB_COV_OUT="$out" \
     -e TESELADB_COV_BUILD=/target/coverage-linux-build -e RUSTUP_HOME=/target/cov-rustup \
-    -e CARGO_HOME=/cargo-home -v "$registry:/cargo-home/registry" -v "$LINUX_VOLUME:/target" \
+    -e CARGO_HOME=/cargo-home -e RUSTC_WRAPPER=sccache -e CARGO_INCREMENTAL=0 -e SCCACHE_DIR=/target/sccache \
+    -e SCCACHE_BASEDIRS="$PWD" -e SCCACHE_CACHE_SIZE="${TESELADB_LINUX_SCCACHE_SIZE:-30G}" \
+    -v "$registry:/cargo-home/registry" -v "$LINUX_VOLUME:/target" \
     -v "$PWD:$PWD" -w "$PWD" "$LINUX_IMAGE" bash scripts/coverage.sh "${args[@]}"
 fi
 

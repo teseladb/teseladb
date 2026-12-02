@@ -107,7 +107,8 @@ impl StateMachine for Cutter {
     }
 
     fn needs_snapshot(&self) -> bool {
-        self.needs.get()
+        // As a range's: one that applied an entry has its log.
+        self.needs.get() && self.applied == 0
     }
 
     fn applied_index(&self) -> u64 {
@@ -141,14 +142,19 @@ impl Cluster {
 
     /// The cluster with the replicas of `waiting` opened for a snapshot they have not received.
     fn waiting(snapshot_entries: u64, waiting: &[NodeId]) -> Cluster {
+        Cluster::of(3, snapshot_entries, waiting)
+    }
+
+    /// `size` voters, the replicas of `waiting` opened for a snapshot they have not received.
+    fn of(size: u64, snapshot_entries: u64, waiting: &[NodeId]) -> Cluster {
         let mut c = Cluster {
             nodes: BTreeMap::new(),
             now: Nanos::ZERO,
             cut: BTreeSet::new(),
             chunks: Vec::new(),
         };
-        let voters: Vec<NodeId> = (1..=3).map(NodeId).collect();
-        for i in 1..=3 {
+        let voters: Vec<NodeId> = (1..=size).map(NodeId).collect();
+        for i in 1..=size {
             let mut disk = MemDisk::new();
             let (store, _) = CoreStore::recover(&StorageConfig::default(), 0, &mut disk).unwrap();
             let cfg = CoreConfig {
@@ -457,6 +463,77 @@ fn a_replica_that_needs_a_snapshot_takes_no_entries_until_it_has_one() {
     c.propose(l, CUT);
     c.ticks(20);
     assert_eq!(c.applied(f), c.applied(l));
+}
+
+#[test]
+fn a_replica_reopened_over_its_log_without_its_data_applies_nothing_of_that_log() {
+    // A range born from a split whose replica applied the cut and some of the new range's entries
+    // only in its memtable, then crashed: the parent comes back from a snapshot past the cut, so
+    // the new range opens with nothing of its own and waits for a snapshot, while its log still
+    // holds the entries it had committed. Applied over the data the node kept from before the
+    // cut, they rebuilt the range without the writes the parent took before it (seeds 1847 and
+    // 4518 of `merge-restart`, 007 FR-012): the replica applies nothing until a snapshot is in.
+    let mut c = Cluster::new(1_000);
+    let l = c.elect();
+    let f = *c.nodes.keys().find(|&&n| n != l).unwrap();
+    for i in 0..AWAY_ENTRIES {
+        c.propose(l, &[i]);
+    }
+    c.ticks(3);
+    assert_eq!(c.applied(f), c.applied(l), "the follower applied the entries");
+    let node = c.nodes.get_mut(&f).unwrap();
+    node.core.close_group(G).unwrap();
+    let needs = Rc::new(Cell::new(true));
+    let sm = Cutter { needs: needs.clone(), ..Cutter::default() };
+    let voters: Vec<NodeId> = (1..=3).map(NodeId).collect();
+    node.core.create_group(GroupDesc { group: G, voters, learners: vec![] }, sm).unwrap();
+    c.cut.insert(f);
+    c.ticks(5);
+    let entries = |c: &Cluster, n: NodeId| c.nodes[&n].core.state_machine(G).unwrap().entries;
+    assert_eq!(entries(&c, f), 0, "nothing of its own log applied");
+    assert_eq!(c.applied(f), 0);
+    // Back with the others, it is caught up by the leader's snapshot.
+    c.cut.clear();
+    c.ticks(20);
+    assert!(!needs.get(), "a snapshot was installed");
+    assert_eq!(entries(&c, f), entries(&c, l));
+    assert_eq!(c.applied(f), c.applied(l));
+}
+
+#[test]
+fn a_sole_replica_reopened_over_its_log_without_its_data_applies_that_log() {
+    // A range with one voter (a node alone, or a range held by one replica) restarted before its
+    // memtable was flushed: it opens with nothing in its LSM and, with a log but no snapshot of
+    // it, the server opens it waiting for a snapshot. No other replica can send one, and no other
+    // replica can have given its parent a snapshot past a cut either: its log is its whole
+    // history, and it applies it as 0.2.2 did, instead of waiting for ever. A restart, not a
+    // close: alone, the group's log lets go of the data of what it applied (012 FR-043), which
+    // only the disk keeps for a restart.
+    let mut c = Cluster::of(1, 1_000, &[]);
+    let l = c.elect();
+    for i in 0..AWAY_ENTRIES {
+        c.propose(l, &[i]);
+    }
+    c.ticks(3);
+    let before = c.applied(l);
+    let node = c.nodes.get_mut(&l).unwrap();
+    let (store, _) = CoreStore::recover(&StorageConfig::default(), 0, &mut node.disk).unwrap();
+    let cfg = CoreConfig { snapshot_entries: 1_000, instance: 1_001, ..CoreConfig::new(l, 0) };
+    node.core = MultiRaftCore::new(cfg, store, l.0 + 100);
+    let needs = Rc::new(Cell::new(true));
+    let sm = Cutter { needs: needs.clone(), ..Cutter::default() };
+    let desc = GroupDesc { group: G, voters: vec![l], learners: vec![] };
+    node.core.create_group(desc, sm).unwrap();
+    c.ticks(5);
+    let again = c.applied(l);
+    assert!(again >= before, "its own log applied again: {again} of {before}");
+    let entries = c.nodes[&l].core.state_machine(G).unwrap().entries;
+    assert!(entries >= u64::from(AWAY_ENTRIES), "{entries} entries applied");
+    assert!(!c.nodes[&l].core.state_machine(G).unwrap().needs_snapshot());
+    // It goes on taking writes.
+    c.propose(l, b"after");
+    c.ticks(3);
+    assert_eq!(c.applied(l), again + 1);
 }
 
 #[test]

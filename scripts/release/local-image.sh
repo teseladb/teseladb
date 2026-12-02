@@ -24,7 +24,7 @@ VOLUME=${TESELADB_LINUX_VOLUME:-}
 export TESELADB_RELEASE_VERSION=${TESELADB_RELEASE_VERSION:-0.3.0-dev.0}
 VERSION=$TESELADB_RELEASE_VERSION
 TEST_LINUX=${LOCAL_IMAGE_TEST_LINUX:-scripts/test-linux.sh}
-LINUX_IMAGE=${TESELADB_LINUX_IMAGE:-teseladb-linux-test:1.98.0}
+LINUX_IMAGE=${TESELADB_LINUX_IMAGE:-teseladb-linux-test:1.98.0-sccache0.20.1}
 TARGET_DIR=${TESELADB_LINUX_TARGET_DIR:-/target/test-linux}
 MIN_FREE_GIB=${LOCAL_IMAGE_MIN_FREE_GIB:-40}
 MAX_DOCKER_USE=${LOCAL_IMAGE_MAX_DOCKER_USE:-75}
@@ -80,5 +80,5 @@ DOCKER_BUILDKIT=0 docker build --platform "linux/$ARCH" --build-arg "BASE=$BASE"
 rm -rf "$STAGE"
 
 reported=$(docker run --rm "$TAG" --version)
-[[ $reported == "teseladb $VERSION" ]] || fail "$TAG reports «$reported», not «teseladb $VERSION»"
+[[ $reported == "teseladb $VERSION" ]] || fail "$TAG reports «${reported}», not «teseladb ${VERSION}»"
 step "done: $TAG runs teseladb $VERSION"

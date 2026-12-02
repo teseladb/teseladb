@@ -28,7 +28,8 @@ impl Bi {
         Bi { s, buf: Vec::new() }
     }
 
-    fn send(&mut self, messages: &[Frontend]) {
+    /// Sends `messages` without reading the answer.
+    pub fn send(&mut self, messages: &[Frontend]) {
         let mut out = Vec::new();
         for m in messages {
             m.write(&mut out);
@@ -37,7 +38,7 @@ impl Bi {
     }
 
     /// The next message of the node; `None` once it closed.
-    fn next(&mut self) -> Option<Backend> {
+    pub fn next(&mut self) -> Option<Backend> {
         loop {
             if let Ok(Some((m, used))) = read_backend(&self.buf) {
                 self.buf.drain(..used);
@@ -53,7 +54,7 @@ impl Bi {
     }
 
     /// The messages up to `ReadyForQuery`, a fatal error or the close.
-    fn until_ready(&mut self) -> Vec<Backend> {
+    pub fn until_ready(&mut self) -> Vec<Backend> {
         let mut all = Vec::new();
         while let Some(m) = self.next() {
             let end = matches!(m, Backend::ReadyForQuery(_)) || fatal(&m);

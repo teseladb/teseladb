@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use teseladb_hlc::Hlc;
-use teseladb_lsm::{FileRef, Lsm, LsmError};
+use teseladb_lsm::{FileRef, Lsm, LsmError, RequestTimes};
 use teseladb_meta::command::Group0Command;
 use teseladb_multiraft::{Durable, ExportBase, GroupImport, MultiRaftCore, OpError, StateMachine};
 use teseladb_raft::Role;
@@ -242,6 +242,34 @@ pub struct Relocations {
     /// Those that their target core took, with their intervals: this core drops them once
     /// Group 0 has the range on that core, when the target core's copy is in its log.
     born_sent: BTreeMap<GroupId, Intervals>,
+    /// How long the LSM's requests that ended waited and ran, by identifier, until the step
+    /// they belong to tells them (lane STOR4).
+    times: BTreeMap<u64, RequestTimes>,
+    /// The times of the exports of each range of `out` that ended so far.
+    export_times: BTreeMap<GroupId, Vec<RequestTimes>>,
+    /// Ranges Group 0 moves to this core whose keys this core's LSM still holds something of
+    /// (a drop's tombstone, an earlier copy): the clearing asked for them before their hand-over
+    /// comes, by range: the clearing while it runs, `None` once it ended
+    /// ([`Relocations::clear_ahead`]).
+    clearing_ahead: BTreeMap<GroupId, Option<u64>>,
+}
+
+/// The times of `jobs` in a log attribute: per job, milliseconds queued behind other requests,
+/// waiting at the head of the queue (its flush, the job in progress), running, and its disk
+/// operations and input files.
+fn times_attr(jobs: &[RequestTimes]) -> String {
+    let one = |t: &RequestTimes| {
+        format!(
+            "[{},{},{},{},{}]",
+            t.queued.as_millis(),
+            t.waited.as_millis(),
+            t.ran.as_millis(),
+            t.ops,
+            t.inputs
+        )
+    };
+    let all: Vec<String> = jobs.iter().map(one).collect();
+    format!("[{}]", all.join(","))
 }
 
 /// The removals of the names of `linked` files, of their history files and of their value files
@@ -295,7 +323,40 @@ impl Relocations {
             over_at: Nanos::ZERO,
             born: BTreeMap::new(),
             born_sent: BTreeMap::new(),
+            times: BTreeMap::new(),
+            export_times: BTreeMap::new(),
+            clearing_ahead: BTreeMap::new(),
         }
+    }
+
+    /// Keeps the times of the LSM's requests that ended, for the steps that tell them; those of
+    /// requests that are not this module's go once a few thousand are kept.
+    pub fn note_times(&mut self, times: &[RequestTimes]) {
+        const KEPT: usize = 4096;
+        self.times.extend(times.iter().map(|t| (t.id, *t)));
+        while self.times.len() > KEPT {
+            self.times.pop_first();
+        }
+    }
+
+    /// The times of request `id`, taken.
+    fn times_of(&mut self, id: u64) -> Vec<RequestTimes> {
+        self.times.remove(&id).into_iter().collect()
+    }
+
+    /// [`Relocations::told`] with the times of the LSM's jobs of the step.
+    fn told_times(&self, msg: &str, g: GroupId, other: u16, jobs: &[RequestTimes]) {
+        count_move(msg);
+        let attr = format!(
+            "{{\"range\":{},\"core\":{},\"other\":{other},\"jobs\":{}}}",
+            g.0,
+            self.core,
+            times_attr(jobs)
+        );
+        crate::log::defer_at(
+            crate::log::Level::Info,
+            crate::log::Pending { id: 0, msg: msg.to_owned(), attr },
+        );
     }
 
     /// The core changes hand over whole files as hard links: the node's cores share one file
@@ -323,6 +384,7 @@ impl Relocations {
 
     /// Lets go of what this core has of the hand-over of `g`: the names it linked go.
     fn drop_out(&mut self, g: GroupId) {
+        self.export_times.remove(&g);
         let linked = match self.out.remove(&g) {
             Some(Out::Reading { linked, .. } | Out::Read { linked, .. }) => linked,
             _ => return,
@@ -479,6 +541,7 @@ impl Relocations {
             self.out.insert(g, Out::Exporting { target, jobs, files: Vec::new(), at });
             self.told_queued("a range leaves this core: exporting it", g, target, queued);
         }
+        self.clear_ahead(core, replicas, lsm);
         self.export_born(replicas, lsm);
         self.drop_born(replicas, lsm);
         self.export_ahead(core, replicas, lsm);
@@ -556,6 +619,52 @@ impl Relocations {
             self.out.insert(g, Out::Exporting { target, jobs, files: Vec::new(), at: 0 });
             self.born.insert(g, (target, intervals));
             self.told_queued("a range leaves this core: exporting it", g, target, queued);
+        }
+    }
+
+    /// Clears, before their hand-over comes, the keys of the ranges Group 0 moves to this core
+    /// that its LSM would refuse to ingest ([`Lsm::ingest_refused`]): the tombstone a drop left
+    /// when an earlier range with those keys left this core, or what a copy of the range left.
+    /// The clearing runs while the old core exports the range, which goes on serving there; it
+    /// ran once the hand-over came, after an ingestion refused, while the range served nothing
+    /// (lane STOR4: for half of the ranges that came to a core, up to 11 s). Only for a range
+    /// that has nothing on this core: no copy running, imported or arriving, and no range of this
+    /// core holding any of its keys; nothing else writes them before its files are ingested.
+    fn clear_ahead(
+        &mut self,
+        core: &MultiRaftCore<CoreSm>,
+        replicas: &Replicas,
+        lsm: &RefCell<Lsm>,
+    ) {
+        let here = self.core;
+        // A move that ended, or that Group 0 gave up, needs nothing more.
+        let (intents, inbound) = (&self.intents, &self.inbound);
+        self.clearing_ahead
+            .retain(|g, job| job.is_some() || intents.contains_key(g) || inbound.contains_key(g));
+        let coming: Vec<GroupId> = self
+            .intents
+            .iter()
+            .filter(|(g, (target, _))| *target == here && !self.clearing_ahead.contains_key(g))
+            .map(|(g, _)| *g)
+            .filter(|g| !self.inbound.contains_key(g) && !self.hosting.holds(*g, here))
+            .filter(|g| core.status(*g).is_none() && core.store().group(*g).is_none())
+            .collect();
+        // Each move is looked at once: what a drop leaves after that, the hand-over finds when it
+        // comes (`Relocations::written`). Looked at again on every step, the checks of a core's
+        // incoming moves took its turns (lane STOR4).
+        for g in coming {
+            let Some(d) = replicas.any_desc(g) else { continue };
+            if d.core == here || replicas.holds_keys_in(&d.start, &d.end) {
+                self.clearing_ahead.insert(g, None);
+                continue;
+            }
+            let intervals = teseladb_range::gc::intervals(g, &d.start, &d.end).to_vec();
+            if lsm.borrow().flushed_index(g) == 0 && !lsm.borrow().ingest_refused(&intervals) {
+                self.clearing_ahead.insert(g, None);
+                continue;
+            }
+            let job = lsm.borrow_mut().clear_range(g, intervals);
+            self.clearing_ahead.insert(g, Some(job));
         }
     }
 
@@ -974,7 +1083,17 @@ impl Relocations {
         // The linked files go with the written ones, and are removed with them after the
         // ingestion, which renames them into the LSM's directory.
         refs.extend(h.linked.iter().cloned());
-        if lsm.borrow().flushed_index(g) > 0 {
+        // The clearing asked before it came is waited for; what the LSM would refuse is cleared
+        // first, rather than after an ingestion refused (`IngestOverlap`).
+        if let Some(Some(job)) = self.clearing_ahead.remove(&g) {
+            self.inbound.insert(g, In::Clearing { h, refs, job });
+            return;
+        }
+        let refused = {
+            let lsm = lsm.borrow();
+            lsm.flushed_index(g) > 0 || lsm.ingest_refused(&h.intervals)
+        };
+        if refused {
             let job = lsm.borrow_mut().clear_range(g, h.intervals.clone());
             self.inbound.insert(g, In::Clearing { h, refs, job });
         } else {
@@ -1004,11 +1123,19 @@ impl Relocations {
         let Some((g, target, jobs, files, at)) = found else { return Err(written) };
         jobs.retain(|j| *j != id);
         files.extend(written);
-        if !jobs.is_empty() {
+        let left = !jobs.is_empty();
+        let target = *target;
+        let all = match left {
+            true => Vec::new(),
+            false => std::mem::take(files),
+        };
+        let took = self.times_of(id);
+        self.export_times.entry(g).or_default().extend(took);
+        if left {
             return Ok(());
         }
-        let (target, all) = (*target, std::mem::take(files));
-        self.told("a range leaves this core: exported", g, target);
+        let took = self.export_times.remove(&g).unwrap_or_default();
+        self.told_times("a range leaves this core: exported", g, target, &took);
         // The files linked whole are not read: their names go to the target core (FR-033).
         // Where the cores share a file system the files the export wrote go the same way: the
         // target core ingests them where they are, without this core reading them whole into
@@ -1047,6 +1174,8 @@ impl Relocations {
         else {
             return Err(r);
         };
+        let took = self.times_of(id);
+        self.told_times("a range arrives on this core: ingested", g, h.from, &took);
         // The files are kept for the ingestion that follows a clearing.
         if r != Err(LsmError::IngestOverlap) {
             self.ops.extend(unlink(&refs).map(|op| (op, Tag::Cleanup)));
@@ -1082,11 +1211,20 @@ impl Relocations {
 
     /// An LSM clearing finished; `false` if it is not one of this module's.
     pub fn on_cleared(&mut self, lsm: &RefCell<Lsm>, id: u64) -> bool {
+        let ahead = self.clearing_ahead.iter().find(|(_, job)| **job == Some(id)).map(|(g, _)| *g);
+        if let Some(g) = ahead {
+            let took = self.times_of(id);
+            self.told_times("a range is coming to this core: cleared ahead", g, self.core, &took);
+            self.clearing_ahead.insert(g, None);
+            return true;
+        }
         let mine = |_: &GroupId, i: &mut In| matches!(i, In::Clearing { job, .. } if *job == id);
-        let Some((_, In::Clearing { h, refs, .. })) = self.inbound.extract_if(.., mine).next()
+        let Some((g, In::Clearing { h, refs, .. })) = self.inbound.extract_if(.., mine).next()
         else {
             return false;
         };
+        let took = self.times_of(id);
+        self.told_times("a range arrives on this core: cleared", g, h.from, &took);
         self.ingest(lsm, h, refs);
         true
     }
@@ -2126,6 +2264,34 @@ mod tests {
         let mut faults = [Fault::None; 2];
         n.run_until(|n| n.cores[1].lsm.borrow().flushed_index(G) > 0, &mut faults);
         n.relocate(&mut faults);
+    }
+
+    /// The target core clears what a drop left over a range's keys as soon as Group 0 moves the
+    /// range to it, while the old core exports the range, which goes on serving there (lane
+    /// STOR4: half of the ranges that came to a core were refused by the ingestion once the
+    /// hand-over came, then cleared, then ingested, serving nothing for up to 11 s meanwhile).
+    #[test]
+    fn the_target_core_clears_what_a_drop_left_of_the_range_before_its_hand_over_comes() {
+        let mut n = Node::new();
+        // An earlier range with the same keys left core 1: its drop left a tombstone there.
+        n.cores[1].lsm.borrow_mut().drop_range(GroupId(91), vec![(vec![1], vec![4])]);
+        for _ in 0..5 {
+            n.turn(&mut [Fault::None; 2]);
+        }
+        assert!(n.cores[1].lsm.borrow().ingest_refused(&[(vec![1], vec![4])]));
+        n.set(&BTreeMap::from([(G, (1, 7))]));
+        n.run_until(
+            |n| n.cores[1].rel.clearing_ahead.contains_key(&G) || n.handed[0] > 0,
+            &mut [Fault::None; 2],
+        );
+        assert_eq!(n.handed[0], 0, "core 1 asked for the clearing once the hand-over came");
+        let completes = Group0Command::CompleteRelocate { group: G, core: 1 };
+        n.run_until(
+            |n| n.leads(1) && n.cores[1].group0.contains(&completes),
+            &mut [Fault::None; 2],
+        );
+        n.cores[1].lsm.borrow_mut().flush();
+        assert!(n.cores[1].has_key(), "with its data");
     }
 
     #[test]

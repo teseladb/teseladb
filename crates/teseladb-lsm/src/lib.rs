@@ -136,8 +136,8 @@ pub use error::LsmError;
 pub use gc::{GcTable, ReleasedDrop};
 pub use ingest::FileRef;
 pub use lsm::{
-    Commit, Completions, EntryWrite, Lsm, MIN_CORE_CACHE, Polled, Pressure, SHARED_CACHE_PERCENT,
-    SPACE_AMP, SPACE_FLOOR, StepRan, VersionWrite, cache_split,
+    Commit, Completions, EntryWrite, Lsm, MIN_CORE_CACHE, Polled, Pressure, RequestTimes,
+    SHARED_CACHE_PERCENT, SPACE_AMP, SPACE_FLOOR, StepRan, VersionWrite, cache_split,
 };
 pub use memtable::frozen_alive_bytes;
 pub use metrics::{FileSpace, LsmMetrics, SpaceUse};

@@ -848,6 +848,21 @@ impl Replicas {
         std::mem::take(&mut self.fresh_away)
     }
 
+    /// Group 0's descriptor of range `g`, on whichever core of whichever node.
+    pub fn any_desc(&self, g: GroupId) -> Option<&RangeDesc> {
+        self.all.iter().find(|d| d.group == g)
+    }
+
+    /// Whether a range this node holds on this core has keys in `[start, end)` (an empty `end`: up to the end
+    /// of the keys).
+    pub fn holds_keys_in(&self, start: &[u8], end: &[u8]) -> bool {
+        self.descs.values().any(|d| {
+            let before_end = end.is_empty() || d.start.as_slice() < end;
+            let after_start = d.end.is_empty() || start < d.end.as_slice();
+            before_end && after_start
+        })
+    }
+
     /// The core Group 0's descriptor of range `g` names, and whether Group 0 records a move of it.
     pub fn placed(&self, g: GroupId) -> Option<(u16, bool)> {
         let d = self.all.iter().find(|d| d.group == g)?;
@@ -2273,6 +2288,61 @@ mod tests {
         }
         assert!(o.core.state_machine(right).is_none() && o.core.store().group(right).is_none());
         assert!(!o.r.is_open(right));
+    }
+
+    /// A merge whose right range is frozen with its data on disk everywhere, but whose absorption
+    /// never lands, ends all the same: the left leader gives it up within a bound, Group 0 aborts
+    /// it and the right range thaws (007 FR-009). Once every node had answered ready the leader
+    /// only asked for the absorption again, every half second and for good, with the right range
+    /// frozen meanwhile: here because the right range's idempotence table cannot be read.
+    #[test]
+    fn a_merge_ready_everywhere_whose_absorption_never_lands_ends_and_the_right_range_thaws() {
+        use crate::merges::{MERGE_ABSORB_LIMIT, Merges};
+        let mut o = One::new();
+        let right = GroupId(2);
+        o.set(vec![desc(1, &[1], &[2]), desc(2, &[2], &[4])], &[]);
+        let lsm = o.lsm.clone();
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        o.run(50);
+        // A key in the right range's idempotence space that is not a record.
+        let (bad, _) = teseladb_range::sm::dedup_interval(right);
+        let w = teseladb_lsm::EntryWrite { key: &bad, kind: teseladb_lsm::Kind::Put, value: b"x" };
+        let ts = teseladb_hlc::Hlc { physical: 1, logical: 0 };
+        o.lsm.borrow_mut().write_entry(GroupId(1000), 1, ts, &[w]).unwrap();
+        o.r.merges.insert(G, (right, 5));
+        let mut m = Merges::new(ME, 16 << 20, Nanos::from_secs(600));
+        let left = |o: &One| {
+            let sm = o.core.state_machine(G).and_then(CoreSm::range);
+            sm.map_or((None, 0), |sm| (sm.absorbed(), sm.abandoned()))
+        };
+        let mut asked = Vec::new();
+        let ticks = (MERGE_ABSORB_LIMIT.0 / 10_000_000) as u32 * 2;
+        for _ in 0..ticks {
+            let lsm = o.lsm.clone();
+            asked.extend(m.step(&mut o.core, &mut o.host, &mut o.r, &lsm, o.now));
+            o.run(1);
+            if left(&o).1 >= 5 {
+                break;
+            }
+        }
+        assert_eq!(left(&o), (None, 5), "given up, not absorbed");
+        let lsm = o.lsm.clone();
+        asked.extend(m.step(&mut o.core, &mut o.host, &mut o.r, &lsm, o.now));
+        assert!(asked.contains(&Group0Command::AbortMerge { left: G, right }), "{asked:?}");
+        // Group 0 aborted it: the right range thaws.
+        o.r.merges.clear();
+        let frozen = |o: &One| {
+            o.core.state_machine(right).and_then(CoreSm::range).and_then(RangeSm::frozen_for)
+        };
+        for _ in 0..300 {
+            if frozen(&o).is_none() {
+                break;
+            }
+            let lsm = o.lsm.clone();
+            m.step(&mut o.core, &mut o.host, &mut o.r, &lsm, o.now);
+            o.run(1);
+        }
+        assert_eq!(frozen(&o), None);
     }
 
     /// After a restart, a range born from a split opens only once its parent has applied the cut

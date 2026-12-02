@@ -266,23 +266,33 @@ fn reaches(t: &Table, (start, end): &(Vec<u8>, Vec<u8>)) -> bool {
     t.props.lo.as_slice() < end.as_slice() && start.as_slice() <= t.props.hi.as_slice()
 }
 
-/// The compaction a clearing for an ingestion (005 FR-012) runs in `level`, below level 0, for
-/// one of its `intervals`: the files of the level whose keys reach into it, which the drop of the
-/// files whose keys all fall inside left (FR-032), written again in the same level without the
-/// keys of the intervals. The files of a level that reach into one interval follow each other, so
-/// what it writes overlaps no other file of the level. `None`: no file of the level reaches into it.
+/// The next compaction a clearing for an ingestion (005 FR-012) runs in `level`, below level 0,
+/// with the last key it takes: the first run of neighbouring files of the level, past `after`,
+/// whose keys each reach into one of its `intervals`, which the drop of the files whose keys all
+/// fall inside left (FR-032), written again in the same level without the keys of the intervals.
+/// The files of a level are in key order and what a run's compaction writes stays within the
+/// run's keys, so it overlaps no other file of the level, and the next step starts past it: each
+/// file of the level is written once. One compaction per interval wrote a file again for every
+/// interval its span still reached once its keys were gone, and clearings asked together over
+/// many ranges rewrote the same files once per range (lane STOR4: up to 2,000 disk operations a
+/// clearing). `None`: no file of the level past `after` reaches into them.
 pub(crate) fn clearing_in_level(
     v: &Version,
     level: usize,
-    interval: &(Vec<u8>, Vec<u8>),
     intervals: &[(Vec<u8>, Vec<u8>)],
-) -> Option<Plan> {
-    let inputs: Vec<(u8, Arc<Table>)> = v.levels[level]
+    after: Option<&[u8]>,
+) -> Option<(Plan, Vec<u8>)> {
+    let files = &v.levels[level];
+    let past = |t: &Arc<Table>| after.is_none_or(|a| t.props.lo.as_slice() > a);
+    let reaching = |t: &Arc<Table>| intervals.iter().any(|i| reaches(t, i));
+    let first = files.iter().position(|t| past(t) && reaching(t))?;
+    let run: Vec<(u8, Arc<Table>)> = files[first..]
         .iter()
-        .filter(|t| reaches(t, interval))
+        .take_while(|t| reaching(t))
         .map(|t| (level as u8, t.clone()))
         .collect();
-    (!inputs.is_empty()).then(|| Plan { clears: intervals.to_vec(), ..plan(v, inputs, level) })
+    let last = run.last().map(|(_, t)| t.props.hi.clone()).unwrap_or_default();
+    Some((Plan { clears: intervals.to_vec(), ..plan(v, run, level) }, last))
 }
 
 /// The compaction a clearing runs in level 0, after the deeper levels: the files of level 0 from

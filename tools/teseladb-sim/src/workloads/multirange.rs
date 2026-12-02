@@ -18,7 +18,7 @@
 //! linearizability checkers.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -126,6 +126,10 @@ pub(crate) struct Profile {
     /// as the right range's thaw is proposed, so that its freeze follows the thaw in the log
     /// (`merge-refreeze`): range 15 of the dev cluster (02-12-2026).
     pub refreeze: bool,
+    /// Once the right range of a merge is frozen everywhere, the node of the left range's leader
+    /// crashes and comes back: the merge loses its left leader and its coordinator, which starts
+    /// over on the next one (`merge-restart`, lane MERGE).
+    pub restart_left: bool,
 }
 
 /// The profile of `multirange`.
@@ -137,6 +141,7 @@ const MULTIRANGE: Profile = Profile {
     cuts: &[1],
     adverse: false,
     refreeze: false,
+    restart_left: false,
 };
 
 /// The profile of `split-merge`: `multirange` with a split and a merge at once.
@@ -148,15 +153,42 @@ const SPLIT_MERGE: Profile = Profile {
     cuts: &[1],
     adverse: true,
     refreeze: false,
+    restart_left: false,
 };
 
 /// The profile of `merge-refreeze`: `multirange` whose merges are given up and asked for again
 /// while the thaw is on its way.
 const MERGE_REFREEZE: Profile = Profile { name: "merge-refreeze", refreeze: true, ..MULTIRANGE };
 
+/// The profile of `merge-restart`: `multirange` whose merges lose their left leader and their
+/// coordinator once the right range is frozen everywhere.
+const MERGE_RESTART: Profile = Profile { name: "merge-restart", restart_left: true, ..MULTIRANGE };
+
 /// The checker of the ranges that stopped because an entry wrote while they were frozen for a
 /// merge: their group took nothing more on any replica, at every restart again.
 pub(crate) const RANGE_STOPPED: &str = "range_stopped";
+
+/// The checker of the merges that do not end (007 FR-009): one still in progress, its right
+/// range frozen, after [`MERGE_BOUND`] with every node up, no core frozen and the same leader of
+/// the left range all along.
+pub(crate) const MERGE_UNENDED: &str = "merge_unended";
+
+/// The checker of the replicas opened with nothing of their range (005 FR-015, D-067): one applies
+/// no entry before a snapshot brought it the range's data. A range born from a split has in its
+/// log nothing of what its parent's cut left it, so entries applied over what the node kept from
+/// an older life of the range rebuild it without the writes its parent took before the cut
+/// (seeds 1847 and 4518 of `merge-restart`).
+pub(crate) const RANGE_WITHOUT_DATA: &str = "range_without_data";
+
+/// How long a merge may last with every node up and the same leader of its left range.
+const MERGE_BOUND: Nanos = Nanos::from_secs(30);
+
+/// How long the left range's leader asks for the absorption of a right range ready everywhere
+/// before it gives the merge up all the same, as the server does (`MERGE_ABSORB_LIMIT`).
+const ABSORB_LIMIT: Nanos = Nanos::from_secs(6);
+
+/// How long the node of the left range's leader stays down in `merge-restart`, in ms.
+const RESTART_DOWN: (u64, u64) = (200, 2_000);
 
 /// A range's first key and the first key past it.
 type Bounds = (Vec<u8>, Vec<u8>);
@@ -194,6 +226,8 @@ struct Merge {
     since: Nanos,
     /// Asked for again as the thaw of the one given up before was proposed (`merge-refreeze`).
     again: bool,
+    /// Its left leader's node crashed once the right range was frozen (`merge-restart`).
+    restarted: bool,
 }
 
 /// The `multirange` workload.
@@ -247,6 +281,18 @@ pub struct MultiRangeWorkload {
     bounds_violation: Option<Violation>,
     /// The first range that stopped on an entry written while it was frozen for a merge.
     stopped_violation: Option<Violation>,
+    /// The leader `(node, term)` of the merge's left range and since when it has led with every
+    /// node up and no core frozen ([`MERGE_UNENDED`]).
+    led: Option<((u32, u64), Nanos)>,
+    /// The first merge that did not end in time.
+    unended_violation: Option<Violation>,
+    /// Left leaders crashed in the middle of their merge (`merge-restart`).
+    pub restarts: u64,
+    /// The replicas `(node, range)` opened with nothing of their range, until a snapshot or a
+    /// reopening gives them its data ([`RANGE_WITHOUT_DATA`]).
+    opened_empty: BTreeSet<(u32, GroupId)>,
+    /// The first replica that applied an entry with nothing of its range.
+    empty_violation: Option<Violation>,
 }
 
 impl MultiRangeWorkload {
@@ -293,12 +339,75 @@ impl MultiRangeWorkload {
             settled: BTreeMap::new(),
             bounds_violation: None,
             stopped_violation: None,
+            led: None,
+            unended_violation: None,
+            restarts: 0,
+            opened_empty: BTreeSet::new(),
+            empty_violation: None,
         }
     }
 
     /// The `merge-refreeze` workload over `nodes` nodes of `cores` cores.
     pub fn merge_refreeze(nodes: u32, cores: u16) -> Box<dyn Workload> {
         Box::new(MultiRangeWorkload::new(nodes, cores, MERGE_REFREEZE))
+    }
+
+    /// The `merge-restart` workload over `nodes` nodes of `cores` cores.
+    pub fn merge_restart(nodes: u32, cores: u16) -> Box<dyn Workload> {
+        Box::new(MultiRangeWorkload::new(nodes, cores, MERGE_RESTART))
+    }
+
+    /// Notes merge `m` when it has lasted [`MERGE_BOUND`] with every node up, no core frozen and
+    /// the same leader of its left range (007 FR-009): its left range's log decides it within a
+    /// bound, and then the right range thaws or goes.
+    fn check_unended(&mut self, w: &mut World, m: Merge) {
+        let core = self.core();
+        let now = w.now();
+        let steady = (0..self.nodes)
+            .all(|n| w.nodes[n as usize].alive && !w.nodes[n as usize].lost && !w.frozen(n, core));
+        // Looked at without driving any core, so that the check changes nothing of the run.
+        let leader = (0..self.nodes)
+            .filter_map(|n| {
+                let st = w.paused_core(n, core)?.status(m.left)?;
+                (st.role == teseladb_raft::Role::Leader).then_some((st.hard_state.term, n))
+            })
+            .max()
+            .map(|(term, n)| (n, term));
+        self.led = match (steady, leader, self.led) {
+            (true, Some(l), Some((was, since))) if was == l => Some((l, since)),
+            (true, Some(l), _) => Some((l, now)),
+            _ => None,
+        };
+        let Some((_, since)) = self.led else { return };
+        let from = since.max(m.since);
+        if self.unended_violation.is_none() && now.saturating_since(from) >= MERGE_BOUND {
+            let detail = format!(
+                "merge {} of range {} into {} still in progress {} ms after its left leader \
+                 took over with every node up",
+                m.id,
+                m.right.0,
+                m.left.0,
+                now.saturating_since(from).0 / 1_000_000
+            );
+            self.unended_violation = Some(Violation::liveness(MERGE_UNENDED, detail));
+        }
+    }
+
+    /// Crashes the node of the left range's leader of merge `m` once its right range is frozen
+    /// everywhere (`merge-restart`): the merge loses its left leader and its coordinator, whose
+    /// wait starts over. Only before the faults heal.
+    fn restart_left(&mut self, w: &mut World, m: Merge) -> bool {
+        if !self.profile.restart_left || m.restarted || self.heal_at.is_some() {
+            return false;
+        }
+        let Some(l) = self.hosted_leader(w, m.left) else { return false };
+        self.on_crash(w, l);
+        w.crash_node(l);
+        let at = w.now() + Nanos::from_millis(w.rng.range(RESTART_DOWN.0, RESTART_DOWN.1));
+        w.schedule(at, Event::Restart { node: l });
+        self.merge = Some(Merge { since: w.now(), restarted: true, ..m });
+        self.restarts += 1;
+        true
     }
 
     /// Notes the first range group of any node that stopped on an entry written while it was
@@ -312,6 +421,34 @@ impl MultiRangeWorkload {
                     let detail = format!("range {} stopped on node {n}: {why}", g.0);
                     self.stopped_violation = Some(Violation::safety(RANGE_STOPPED, detail));
                 }
+            }
+        }
+    }
+
+    /// Notes the first replica opened with nothing of its range that applied an entry before a
+    /// snapshot or an ingest brought it the range's data ([`RANGE_WITHOUT_DATA`]). One that got
+    /// the data, or is gone, is no longer followed.
+    fn check_empty(&mut self, w: &mut World) {
+        let followed: Vec<(u32, GroupId)> = self.opened_empty.iter().copied().collect();
+        for (node, g) in followed {
+            if !w.nodes[node as usize].alive {
+                continue;
+            }
+            let Some((applied, floor)) =
+                self.sm(w, node, g).map(|sm| (sm.applied_index(), sm.log_floor()))
+            else {
+                self.opened_empty.remove(&(node, g));
+                continue;
+            };
+            if floor > 0 {
+                self.opened_empty.remove(&(node, g));
+            } else if applied > 0 && self.empty_violation.is_none() {
+                let detail = format!(
+                    "range {} on node {node} opened with nothing of its range and applied entry \
+                     {applied} before any snapshot brought it the range's data",
+                    g.0
+                );
+                self.empty_violation = Some(Violation::safety(RANGE_WITHOUT_DATA, detail));
             }
         }
     }
@@ -439,12 +576,18 @@ impl MultiRangeWorkload {
             sm.expect_snapshot();
             let (s, e) = (sm.bounds().0.to_vec(), sm.bounds().1.to_vec());
             let born = sm.born();
+            let empty = StateMachine::needs_snapshot(&sm);
             let voters: Vec<NodeId> = (1..=u64::from(self.nodes)).map(NodeId).collect();
             let desc = GroupDesc { group: g, voters, learners: vec![] };
             // Not frozen: a core thaws only as time passes.
             let c = w.cluster_core(node, core).expect("checked above");
             if c.create_group(desc, NodeSm::Range(sm)).is_err() {
                 return;
+            }
+            if empty {
+                self.opened_empty.insert((node, g));
+            } else {
+                self.opened_empty.remove(&(node, g));
             }
             let host = self.hosts.get_mut(&node).expect("checked above");
             match born {
@@ -761,7 +904,8 @@ impl MultiRangeWorkload {
         };
         let (left, right) = (by_start[i - 1].1, by_start[i].1);
         self.next_merge += 1;
-        self.merge = Some(Merge { left, right, id: self.next_merge, since: now, again: false });
+        let id = self.next_merge;
+        self.merge = Some(Merge { left, right, id, since: now, again: false, restarted: false });
     }
 
     /// The lowest applied index of the replicas of `g` where `done` holds, if any.
@@ -803,6 +947,7 @@ impl MultiRangeWorkload {
 
     fn merge_step(&mut self, w: &mut World) {
         let Some(m) = self.merge else { return };
+        self.check_unended(w, m);
         let core = self.core();
         let absorbed = self.first_index(w, m.left, |sm| sm.absorbed() == Some((m.right, m.id)));
         if let Some(index) = absorbed {
@@ -877,11 +1022,16 @@ impl MultiRangeWorkload {
                 w.pump(n, core);
             }
         }
+        if ready == self.nodes && self.restart_left(w, m) {
+            return;
+        }
         let Some(l) = self.hosted_leader(w, m.left) else { return };
         // The first try of a pair in `merge-refreeze` is given up once the right range is frozen
         // everywhere, so that it thaws and the next try freezes it again right behind the thaw.
         let first_try = self.profile.refreeze && !m.again;
-        if ready == self.nodes && !first_try {
+        // An absorption that has not landed in time is given up all the same, as the server does.
+        let in_time = now.saturating_since(m.since) < ABSORB_LIMIT;
+        if ready == self.nodes && !first_try && in_time {
             let source = self.sm(w, l, m.right).map(|r| MergeSource {
                 right: m.right,
                 merge: m.id,
@@ -1359,6 +1509,7 @@ impl Workload for MultiRangeWorkload {
             }
         }
         self.transfer(w);
+        self.check_empty(w);
     }
 
     fn on_crash(&mut self, w: &mut World, node: u32) {
@@ -1374,6 +1525,8 @@ impl Workload for MultiRangeWorkload {
             rec.ended = Some(now);
         }
         self.hosts.remove(&node);
+        // Its replicas open again at the restart, each as its state then says.
+        self.opened_empty.retain(|(n, _)| *n != node);
         // The server's idle flush starts again with the node: one done before the crash does not
         // count for the memtable the restart refills.
         self.idle.forget(node);
@@ -1415,7 +1568,13 @@ impl Workload for MultiRangeWorkload {
         if let Some(v) = self.stopped_violation.take() {
             return Err(v);
         }
+        if let Some(v) = self.empty_violation.take() {
+            return Err(v);
+        }
         if let Some(v) = self.bounds_violation.take() {
+            return Err(v);
+        }
+        if let Some(v) = self.unended_violation.take() {
             return Err(v);
         }
         liveness::check(&self.history, self.heal_at, liveness::WINDOW)?;
@@ -1448,9 +1607,29 @@ mod tests {
         let mut wl = MultiRangeWorkload::new(3, 2, SPLIT_MERGE);
         let mut w = World::with_clocks(3, 3, 2, false, true, wl.clocks());
         wl.start(&mut w);
-        crate::drive_until(&mut w, &mut wl, Nanos::from_secs(30), |_| false);
+        // Until the first overlap: how soon one comes depends on the run's draws, which every
+        // change of the ranges' timing moves (on branch 025-int-next2, none in the first 30 s).
+        for secs in 1..=120 {
+            crate::drive_until(&mut w, &mut wl, Nanos::from_secs(secs), |_| false);
+            if wl.overlaps > 0 {
+                break;
+            }
+        }
         assert!(wl.overlaps > 0, "no split and merge at once in {:?}", wl.done);
         assert!(wl.done.0 > 0 && wl.done.1 > 0, "{:?}", wl.done);
+    }
+
+    /// `merge-restart`: the left leader's node crashes in the middle of merges, and every merge
+    /// still ends, completed or given up, within the bound once a left leader leads again.
+    #[test]
+    fn merge_restart_loses_the_left_leader_mid_merge_and_every_merge_ends() {
+        let mut wl = MultiRangeWorkload::new(3, 2, MERGE_RESTART);
+        let mut w = World::with_clocks(3, 3, 2, false, true, wl.clocks());
+        wl.start(&mut w);
+        crate::drive_until(&mut w, &mut wl, Nanos::from_secs(60), |_| false);
+        assert!(wl.restarts > 0, "no left leader crashed in {:?}", wl.done);
+        assert!(wl.done.1 + wl.done.2 > 0, "no merge ended: {:?}", wl.done);
+        assert!(wl.unended_violation.is_none(), "{:?}", wl.unended_violation);
     }
 
     /// [`world`] driven until Group 0 has two ranges or more and no split or merge goes on.
@@ -1509,7 +1688,8 @@ mod tests {
         let core = wl.core();
         let (left, right) = neighbours(&wl);
         wl.next_merge += 1;
-        let m = Merge { left, right, id: wl.next_merge, since: w.now(), again: false };
+        let (id, since) = (wl.next_merge, w.now());
+        let m = Merge { left, right, id, since, again: false, restarted: false };
         wl.merge = Some(m);
         let hosts = std::mem::take(&mut wl.hosts);
         wl.merge_step(&mut w);
@@ -1544,7 +1724,8 @@ mod tests {
         let core = wl.core();
         let (left, right) = neighbours(&wl);
         wl.next_merge += 1;
-        let m = Merge { left, right, id: wl.next_merge, since: Nanos::ZERO, again: false };
+        let id = wl.next_merge;
+        let m = Merge { left, right, id, since: Nanos::ZERO, again: false, restarted: false };
         wl.merge = Some(m);
         // Node 2 cannot flush: the merge is never ready.
         let lsm = w.nodes[2].cores[core as usize].lsm.take();

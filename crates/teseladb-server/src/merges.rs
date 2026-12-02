@@ -10,7 +10,9 @@
 //!    range is frozen for the merge with its data on disk ([`Request::MergeProbe`]); once every
 //!    node, itself included, says yes, it proposes `Merge` with the right range's frozen state,
 //!    read from its own node. The data does not move: both replicas of a node share its LSM. If
-//!    that does not happen within [`MERGE_GIVE_UP`], it gives the merge up in its log instead.
+//!    that does not happen within [`MERGE_GIVE_UP`], or the absorption has not landed within
+//!    [`MERGE_ABSORB_LIMIT`], it gives the merge up in its log instead, and asks for no merge
+//!    again before [`MERGE_RETRY`] (doubled after each merge given up in a row).
 //! 4. The left range's log decides: once it applied `Merge` its leader completes the merge in
 //!    Group 0 (`CompleteMerge`), and once it gave it up it aborts it (`AbortMerge`), after which
 //!    the right range's leader thaws it.
@@ -48,6 +50,18 @@ pub const MERGE_COLD: Nanos = Nanos::from_secs(600);
 /// its data on disk before it gives the merge up.
 pub const MERGE_GIVE_UP: Nanos = Nanos::from_secs(30);
 
+/// How long the left range's leader asks for the absorption of a right range that is ready
+/// everywhere before it gives the merge up all the same: an absorption that never lands (a table
+/// that cannot be read) must not keep the right range frozen.
+pub const MERGE_ABSORB_LIMIT: Nanos = Nanos::from_secs(60);
+
+/// How long the left range's leader waits after a merge it gave up before it asks Group 0 for
+/// one again; each further merge given up in a row doubles it, up to [`MERGE_RETRY_MAX`].
+pub const MERGE_RETRY: Nanos = Nanos::from_secs(60);
+
+/// The longest pause between a merge given up and the next one of the same left range.
+pub const MERGE_RETRY_MAX: Nanos = Nanos::from_secs(3_600);
+
 /// Pause between two sends of the same command, proposal or probe.
 const RESEND_EVERY: Nanos = Nanos::from_millis(500);
 
@@ -59,6 +73,17 @@ struct Pending {
     merge: u64,
     since: Nanos,
     ready: BTreeSet<NodeId>,
+}
+
+/// The pause a left range keeps after the merges it gave up in a row.
+#[derive(Clone, Copy)]
+struct Backoff {
+    /// The last merge given up.
+    merge: u64,
+    /// No new merge is asked for before then.
+    until: Nanos,
+    /// The pause it took.
+    pause: Nanos,
 }
 
 /// The kinds of things that go again after a pause, by range.
@@ -89,6 +114,8 @@ pub struct Merges {
     resend_at: BTreeMap<(GroupId, Act), Nanos>,
     /// When each left range may probe each node again.
     probe_at: BTreeMap<(GroupId, NodeId), Nanos>,
+    /// The left ranges that gave their last merges up: no new one before the pause ends.
+    backoff: BTreeMap<GroupId, Backoff>,
     /// `config.settings` turned automatic merges off.
     off: bool,
 }
@@ -146,6 +173,7 @@ impl Merges {
             pending: BTreeMap::new(),
             resend_at: BTreeMap::new(),
             probe_at: BTreeMap::new(),
+            backoff: BTreeMap::new(),
             off: false,
         }
     }
@@ -162,6 +190,20 @@ impl Merges {
         }
         self.resend_at.insert((g, act), now + RESEND_EVERY);
         true
+    }
+
+    /// Left range `g` gave merge `merge` up at `now`: it asks for no merge before a pause, the
+    /// double of the one before when the last merge it gave up was another one. Freezing the right
+    /// range writes nothing that counts as a write, so the pair stays cold and small, and without
+    /// the pause a right range that cannot freeze took an intent, an abort and a give-up every
+    /// half minute for good.
+    fn note_given_up(&mut self, g: GroupId, merge: u64, now: Nanos) {
+        let pause = match self.backoff.get(&g) {
+            Some(b) if b.merge == merge => return,
+            Some(b) => Nanos(b.pause.0.saturating_mul(2).min(MERGE_RETRY_MAX.0)),
+            None => MERGE_RETRY,
+        };
+        self.backoff.insert(g, Backoff { merge, until: now + pause, pause });
     }
 
     /// Moves the merges: the replicas absorbed elsewhere retired, the frozen ones flushed, and the
@@ -184,6 +226,8 @@ impl Merges {
             .cloned()
             .collect();
         self.pending.retain(|g, _| led.iter().any(|d| d.group == *g));
+        // A pause outlives a change of leader here, not the range on this core.
+        self.backoff.retain(|g, _| replicas.desc(*g).is_some());
         let mut out = Vec::new();
         for d in &led {
             self.right_side(core, host, replicas, d, now);
@@ -234,12 +278,14 @@ impl Merges {
             return;
         };
         if absorbed == Some((right, merge)) {
+            self.backoff.remove(&g);
             if self.may(g, Act::End, now) {
                 out.push(Group0Command::CompleteMerge { left: g, right });
             }
             return;
         }
         if abandoned >= merge {
+            self.note_given_up(g, merge, now);
             if self.may(g, Act::End, now) {
                 out.push(Group0Command::AbortMerge { left: g, right });
             }
@@ -266,13 +312,18 @@ impl Merges {
             fences: r.fences().to_vec(),
             archive: r.archive().clone(),
         });
-        if let Some(source) = source {
-            if self.may(g, Act::Absorb, now) {
-                host.absorb(g, source);
-            }
-        } else if now.saturating_since(since) >= MERGE_GIVE_UP {
+        // Not ready in time, or ready but not absorbed in time: the merge ends given up, and the
+        // right range thaws. Asking for the absorption again without a bound kept a right range
+        // frozen for good when it never landed.
+        let waited = now.saturating_since(since);
+        let limit = if source.is_some() { MERGE_ABSORB_LIMIT } else { MERGE_GIVE_UP };
+        if waited >= limit {
             if self.may(g, Act::GiveUp, now) {
                 host.give_up(core, g, (right, merge), now);
+            }
+        } else if let Some(source) = source {
+            if self.may(g, Act::Absorb, now) {
+                host.absorb(g, source);
             }
         } else {
             for n in waiting.into_iter().filter(|n| *n != self.me) {
@@ -298,7 +349,7 @@ impl Merges {
         now: Nanos,
         out: &mut Vec<Group0Command>,
     ) {
-        if self.off {
+        if self.off || self.backoff.get(&d.group).is_some_and(|b| now < b.until) {
             return;
         }
         let Some(right) = replicas.starting_at(&d.end).filter(|_| !d.end.is_empty()) else {
@@ -548,7 +599,7 @@ mod tests {
         use teseladb_range::sm::RangeSm;
         use teseladb_types::{GroupId, Nanos, NodeId};
 
-        use super::super::{Merges, READY};
+        use super::super::{MERGE_RETRY, Merges, READY};
         use crate::coresm::CoreSm;
         use crate::ranges::{Ranges, Replicas};
 
@@ -698,6 +749,61 @@ mod tests {
             let mut m = Merges::new(ME, 1 << 20, Nanos::ZERO);
             m.retire(&mut core, &mut host, &mut r, &lsm);
             assert!(!r.is_open(GroupId(2)), "retired");
+        }
+
+        /// A merge the left range gave up is not asked for again at once: freezing the right
+        /// range writes nothing either range counts as a write, so both stayed cold and small, and
+        /// the left leader asked again as soon as Group 0 aborted it. With a right range that
+        /// cannot be frozen (range 15 of the dev cluster, stopped) the pair went on like that for
+        /// days, an intent and an abort in Group 0 and a give-up in the left range's log every
+        /// half minute (merge 704256 on 28-11-2026, 725726 on 02-12-2026).
+        #[test]
+        fn a_merge_given_up_is_asked_for_again_only_after_a_pause_that_grows() {
+            let (mut core, mut host, mut r, lsm, mut ranges) = opened(|_| {});
+            // The left range gave merges 3 and 4 up in its log.
+            core.remove_group(GroupId(1)).unwrap();
+            let mut disk = MemDisk::new();
+            let mut left =
+                RangeSm::open(GroupId(1), vec![1], vec![2], lsm.clone(), &mut disk).unwrap();
+            let zero = Hlc { physical: 0, logical: 0 };
+            let ctx = ApplyCtx { group: GroupId(1), index: 1, term: 1, ts: zero };
+            let give_up = Command::Merge { right: GroupId(2), merge: 4, absorb: None };
+            left.apply(&give_up.encode(), &ctx).unwrap();
+            assert_eq!(left.abandoned(), 4);
+            let g = GroupDesc { group: GroupId(1), voters: vec![ME], learners: Vec::new() };
+            core.create_group(g, CoreSm::Range(left)).unwrap();
+            let d = ranges.descs[0].clone();
+            let mut m = Merges::new(ME, 1 << 20, Nanos::ZERO);
+            let t0 = Nanos::from_secs(100);
+            m.track(&core, &r, t0);
+            // Group 0 records merge `merge`, the left leader sees it given up and asks Group 0 to
+            // abort it, and Group 0 does.
+            let mut abort =
+                |m: &mut Merges, core: &mut MultiRaftCore<CoreSm>, r: &mut Replicas, merge, at| {
+                    ranges.merges.insert(GroupId(1), (GroupId(2), merge));
+                    r.set(&ranges);
+                    let mut out = Vec::new();
+                    m.left_side(core, &mut host, r, (&d, &lsm.borrow()), at, &mut out);
+                    let aborted = Group0Command::AbortMerge { left: GroupId(1), right: GroupId(2) };
+                    assert_eq!(out, vec![aborted]);
+                    ranges.merges.clear();
+                    r.set(&ranges);
+                };
+            let asks = |m: &mut Merges, core: &MultiRaftCore<CoreSm>, r: &Replicas, at| {
+                let mut out = Vec::new();
+                m.intent(core, r, &d, at, &mut out);
+                !out.is_empty()
+            };
+            abort(&mut m, &mut core, &mut r, 3, t0);
+            let second = Nanos::from_secs(1);
+            assert!(!asks(&mut m, &core, &r, t0 + second), "asked again at once");
+            assert!(!asks(&mut m, &core, &r, t0 + MERGE_RETRY - second));
+            assert!(asks(&mut m, &core, &r, t0 + MERGE_RETRY), "the pause is over");
+            // Given up a second time in a row: the pause doubles.
+            let t1 = t0 + MERGE_RETRY + second;
+            abort(&mut m, &mut core, &mut r, 4, t1);
+            assert!(!asks(&mut m, &core, &r, t1 + MERGE_RETRY));
+            assert!(asks(&mut m, &core, &r, t1 + MERGE_RETRY + MERGE_RETRY));
         }
 
         #[test]
