@@ -236,15 +236,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             // (e.g. "foo.bar") for function names yet
             object_name.to_string()
         } else {
-            match object_name.0[0].as_ident() {
-                Some(ident) => crate::sql::utils::normalize_ident(ident.clone()),
-                None => {
-                    return plan_err!(
-                        "Expected an identifier in function name, but found {:?}",
-                        object_name.0[0]
-                    );
-                }
-            }
+            crate::sql::utils::normalize_ident(object_name.0[0].as_ident().clone())
         };
 
         // handle make_map and map functions
@@ -667,21 +659,15 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         }
 
         if function_without_parentheses {
-            let maybe_ids = object_name
-                .0
-                .iter()
-                .map(|part| part.as_ident().cloned().ok_or(()))
-                .collect::<Result<Vec<_>, ()>>();
-            if let Ok(ids) = maybe_ids {
-                if ids.len() == 1 {
-                    return self.sql_identifier_to_expr(
-                        ids.into_iter().next().unwrap(),
-                        schema,
-                        planner_context,
-                    );
-                } else {
-                    return self.sql_compound_identifier_to_expr(ids, schema, planner_context);
-                }
+            let ids = object_name.0.iter().map(|part| part.as_ident().clone()).collect::<Vec<_>>();
+            if ids.len() == 1 {
+                return self.sql_identifier_to_expr(
+                    ids.into_iter().next().unwrap(),
+                    schema,
+                    planner_context,
+                );
+            } else {
+                return self.sql_compound_identifier_to_expr(ids, schema, planner_context);
             }
         }
 

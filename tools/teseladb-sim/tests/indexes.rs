@@ -35,6 +35,17 @@ fn every_entry_a_document_can_have_is_read_by_a_check() {
     assert!(keys.iter().all(|k| k.as_slice() >= &[0x01, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 1][..]));
 }
 
+/// Seed 45: a replica installed a snapshot of entry 192 whose data the leader exported at entry
+/// 199, with a document entry 198 committed; its exact counts of entry 192 were compared with a
+/// scan of that data (`doc_counts`). The counts were right; the LSM held entries the replica had
+/// not applied, and the counts it would have opened with after a restart there counted those
+/// entries twice when the log replayed them.
+#[test]
+fn a_snapshot_whose_data_is_past_its_index_keeps_the_counts_right() {
+    let r = run_workload(&cfg(), 45, Indexes::boxed(3, 2));
+    assert_eq!(r.verdict, Verdict::Pass, "indexes seed 45");
+}
+
 /// Seed 883 of the `heavy` plan: a node restarted from its own snapshot, 38 entries behind its
 /// LSM, wrote again the intent of a transaction that had deleted a TTL index entry and stopped
 /// before the resolution came again. Once it led the range, the intent hid the deletion and a

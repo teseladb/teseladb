@@ -45,6 +45,25 @@ fn positions(values: &[Option<u64>]) -> Vec<ScalarValue> {
 }
 
 #[test]
+fn replacing_with_values_for_each_row_replaces_the_first_some_or_all() -> Result<()> {
+    use teseladb_sqlfn::scalar::nested::replace::{
+        array_replace_all_udf, array_replace_n_udf, array_replace_udf,
+    };
+    let lists = || column(int_lists(vec![ints(&[1, 2, 1]), ints(&[3, 1]), None]));
+    let from = || column(Rc::new(Int64Array::from(vec![1, 3, 9])));
+    let to = || column(Rc::new(Int64Array::from(vec![7, 8, 9])));
+    let list = |values: &[i64]| Some(values.iter().map(|v| int(*v)).collect::<Vec<_>>());
+    let first = call(&array_replace_udf(), vec![lists(), from(), to()], 3)?;
+    assert_eq!(list_rows(&first), vec![list(&[7, 2, 1]), list(&[8, 1]), None]);
+    let max = column(Rc::new(Int64Array::from(vec![2, 1, 1])));
+    let some = call(&array_replace_n_udf(), vec![lists(), from(), to(), max], 3)?;
+    assert_eq!(list_rows(&some), vec![list(&[7, 2, 7]), list(&[8, 1]), None]);
+    let all = call(&array_replace_all_udf(), vec![lists(), from(), to()], 3)?;
+    assert_eq!(list_rows(&all), vec![list(&[7, 2, 7]), list(&[8, 1]), None]);
+    Ok(())
+}
+
+#[test]
 fn string_to_array_with_constant_arguments_splits_by_nothing_or_by_each_character() -> Result<()> {
     let split = string_to_array_udf();
     for kind in &TEXT_KINDS {

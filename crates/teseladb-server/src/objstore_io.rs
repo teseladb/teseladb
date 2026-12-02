@@ -598,6 +598,15 @@ fn no_credentials(why: &str) -> ObjError {
     }
 }
 
+/// A number for a store of a `file://` folder that no other store of the folder takes, on this
+/// node or another that shares it: the names of its temporary files and uploads carry it. The
+/// keys of a new [`RandomState`](std::collections::hash_map::RandomState) differ per call and per
+/// process, so two stores draw the same number with a chance of one in 2^64.
+fn folder_writer() -> u64 {
+    use std::hash::BuildHasher;
+    std::collections::hash_map::RandomState::new().hash_one(0_u8)
+}
+
 /// The cold tier's store of the node.
 #[derive(Debug)]
 pub enum ArchiveStore {
@@ -625,7 +634,9 @@ impl ArchiveStore {
     /// The URL's error, or no certificate authorities on the system for an `https` endpoint.
     pub fn open(url: &str, insecure: bool, fips: bool) -> Result<ArchiveStore, String> {
         match parse_archive_url(url, insecure).map_err(|e| e.to_string())? {
-            ArchiveUrl::File { root } => Ok(ArchiveStore::Folder(LocalStore::new(&root))),
+            ArchiveUrl::File { root } => {
+                Ok(ArchiveStore::Folder(LocalStore::for_writer(&root, folder_writer())))
+            }
             ArchiveUrl::S3(loc) => {
                 let tls = match loc.tls() {
                     true => Some(Arc::new(client_config(crate::https::system_trust()?, fips))),
@@ -1095,6 +1106,24 @@ mod tests {
         let e = store.run(Op::Get { key: "../x".into(), range: None }).unwrap_err();
         assert!(matches!(e, ObjError::Config { .. }), "{e:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Drivers' battery, 1-12-2026: the nodes of a cluster share the folder of a `file://`
+    /// archive, and stores that counted their temporary files alike moved each other's bytes into
+    /// their objects. Two stores of one folder, as two nodes (or two stores of one node) open it,
+    /// write under names of their own.
+    #[test]
+    fn two_stores_of_one_folder_write_their_files_under_different_names() {
+        let open = || match ArchiveStore::open("file:///archive", false, false).unwrap() {
+            ArchiveStore::Folder(store) => store,
+            ArchiveStore::Bucket { .. } => panic!("a folder"),
+        };
+        let put = Op::Put { key: "c/1/a.parquet".into(), body: vec![1] };
+        let temp = |mut store: LocalStore| match store.action(&put) {
+            Ok(FileAction::Write { temp, .. }) => temp,
+            other => panic!("{other:?}"),
+        };
+        assert_ne!(temp(open()), temp(open()));
     }
 
     #[test]

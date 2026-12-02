@@ -834,3 +834,20 @@ fn an_entry_of_intents_writes_their_number_once_and_not_the_counts() {
     let r = r.restart();
     assert_eq!(r.sm.unresolved_intents(), Some(0));
 }
+
+/// 007 FR-039: the mark of the entry that last wrote the intents' own key, which says from when a
+/// counts' key no longer carries the range's present number of intents.
+#[test]
+fn the_intents_key_mark_is_that_of_the_last_entry_that_changed_their_number() {
+    let (a, b) = (doc_key(4, b"a"), doc_key(4, b"b"));
+    let mut r = Replica::new();
+    assert_eq!(r.sm.stored_intents_mark(), Some(None), "a new range never wrote it");
+    r.apply(1, ts(10), &counted(&a, 1)).unwrap();
+    assert_eq!(r.sm.stored_intents_mark(), Some(None), "a counted write does not write it");
+    r.apply(2, ts(20), &put_intents(&[&b], None)).unwrap();
+    assert_eq!(r.sm.stored_intents_mark(), Some(Some(ts(20))));
+    r.apply(3, ts(30), &counted(&a, 0)).unwrap();
+    assert_eq!(r.sm.stored_intents_mark(), Some(Some(ts(20))), "no intent changed at 3");
+    r.apply(4, ts(40), &resolve(&[&b], ts(20), 1)).unwrap();
+    assert_eq!(r.sm.stored_intents_mark(), Some(Some(ts(40))));
+}

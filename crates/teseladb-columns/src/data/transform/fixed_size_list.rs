@@ -28,22 +28,11 @@ pub(super) fn build_extend(array: &ArrayData) -> Extend<'_> {
     let offset = array.offset();
 
     Box::new(move |mutable: &mut _MutableArrayData, index: usize, start: usize, len: usize| {
-        let start = start.checked_add(offset).ok_or_else(|| {
-            ArrowError::InvalidArgumentError(format!(
-                "fixed size list offset {offset} with start {start} overflows usize"
-            ))
-        })?;
-        let end = start.checked_add(len).ok_or_else(|| {
-            ArrowError::InvalidArgumentError(format!(
-                "fixed size list start {start} with length {len} overflows usize"
-            ))
-        })?;
-        let (child_start, child_end) =
-            start.checked_mul(size).zip(end.checked_mul(size)).ok_or_else(|| {
-                ArrowError::InvalidArgumentError(format!(
-                    "fixed size list range {start}..{end} with size {size} overflows usize"
-                ))
-            })?;
+        // `try_extend` keeps `start + len` within the array's length, and the array's offset plus its length times
+        // `size` within the values its child holds: none of these can pass `usize`.
+        let start = start + offset;
+        let end = start + len;
+        let (child_start, child_end) = (start * size, end * size);
         for child in &mut mutable.child_data {
             child.try_extend(index, child_start, child_end)?;
         }

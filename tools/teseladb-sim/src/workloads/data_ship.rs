@@ -28,12 +28,35 @@ type Bounds = (Vec<u8>, Vec<u8>);
 
 /// A snapshot's data on its way to a replica.
 enum Transfer {
-    /// A replica that has the data (`source`) exports the range's two intervals into `dir`.
-    Exporting { source: u32, exports: Vec<u64>, files: Vec<FileRef>, dir: String },
-    /// The replica ingests them.
-    Ingesting { id: u64, files: Vec<FileRef> },
+    /// A replica that has the data (`source`) exports the range's two intervals into `dir`; the
+    /// entry each export reached as it took its files (007 FR-039) is in `reached`.
+    Exporting {
+        source: u32,
+        exports: Vec<u64>,
+        files: Vec<FileRef>,
+        dir: String,
+        reached: Vec<u64>,
+    },
+    /// The replica ingests them with `at` as the range's flushed index.
+    Ingesting { id: u64, files: Vec<FileRef>, at: u64 },
     /// The replica held old data of the range: it empties it first.
-    Clearing { id: u64, files: Vec<FileRef> },
+    Clearing { id: u64, files: Vec<FileRef>, at: u64 },
+}
+
+/// Takes from `started` (a source's `Completions::exported_flushed`) the range's flushed index
+/// export `id` took its files at: the last entry it holds (007 FR-039).
+pub(crate) fn take_reached(started: &mut Vec<(u64, u64)>, id: u64) -> Option<u64> {
+    let at = started.iter().position(|(e, _)| *e == id)?;
+    Some(started.remove(at).1)
+}
+
+/// The flushed index the data of a snapshot at `index` is ingested with, as the server's
+/// transfers do (007 FR-039): the entry both exports of its intervals reached, never below
+/// `index`. `None` when they reached different entries (a memtable flushed between them) or one
+/// did not say: the replica asks again.
+pub(crate) fn one_cut(reached: &[u64], index: u64) -> Option<u64> {
+    let (first, rest) = reached.split_first()?;
+    rest.iter().all(|r| r == first).then_some((*first).max(index))
 }
 
 /// The snapshots on their way, on core `core` of every node.
@@ -153,9 +176,10 @@ impl Shipper {
         self.attempt += 1;
         let dir = format!("ship-n{node}-g{}-{index}-{}", g.0, self.attempt);
         let newest = teseladb_hlc::Hlc { physical: u64::MAX, logical: u32::MAX };
-        let local = lsm.borrow_mut().export(&local_start, &local_end, newest, dir.clone().into());
-        let data = lsm.borrow_mut().export(&start, &end, newest, dir.clone().into());
-        let t = Transfer::Exporting { source, exports: vec![local, data], files: vec![], dir };
+        let export =
+            |s: &[u8], e: &[u8]| lsm.borrow_mut().export_for(g, (s, e), newest, dir.clone().into());
+        let exports = vec![export(&local_start, &local_end), export(&start, &end)];
+        let t = Transfer::Exporting { source, exports, files: vec![], dir, reached: vec![] };
         self.transfers.insert((node, g), (index, (start, end), t));
         w.pump(source, from);
     }
@@ -166,36 +190,42 @@ impl Shipper {
         let (index, bounds, t) = self.transfers.remove(&(node, g)).expect("a transfer");
         let intervals = vec![local_interval(g), bounds.clone()];
         let next = match t {
-            Transfer::Exporting { source, mut exports, mut files, dir } => {
+            Transfer::Exporting { source, mut exports, mut files, dir, mut reached } => {
                 if !w.nodes[source as usize].alive {
                     self.waiting.insert((node, g), index);
                     return;
                 }
                 let su = self.at(source) as usize;
-                let done = &mut w.nodes[source as usize].cores[su].lsm_done.exported;
-                for (id, f) in std::mem::take(done) {
+                let done = &mut w.nodes[source as usize].cores[su].lsm_done;
+                for (id, f) in std::mem::take(&mut done.exported) {
                     if let Some(i) = exports.iter().position(|&e| e == id) {
                         exports.remove(i);
                         files.extend(f);
+                        reached.extend(take_reached(&mut done.exported_flushed, id));
                     } else {
-                        done.push((id, f));
+                        done.exported.push((id, f));
                     }
                 }
                 if !exports.is_empty() {
-                    Some(Transfer::Exporting { source, exports, files, dir })
+                    Some(Transfer::Exporting { source, exports, files, dir, reached })
+                } else if let Some(at) = one_cut(&reached, index) {
+                    self.write(w, (node, g, index, at), (source, files, dir), intervals)
                 } else {
-                    self.write(w, (node, g, index), (source, files, dir), intervals)
+                    // The two intervals reached different entries: the replica asks again.
+                    remove_tree(&mut w.nodes[source as usize].cores[su].disk, &dir);
+                    self.waiting.insert((node, g), index);
+                    None
                 }
             }
             // A frozen core takes the ingested data when it thaws.
-            Transfer::Ingesting { id, files } if w.frozen(node, core) => {
-                Some(Transfer::Ingesting { id, files })
+            Transfer::Ingesting { id, files, at } if w.frozen(node, core) => {
+                Some(Transfer::Ingesting { id, files, at })
             }
-            Transfer::Ingesting { id, files } => {
+            Transfer::Ingesting { id, files, at } => {
                 let done = &mut w.nodes[node as usize].cores[cu].lsm_done.ingested;
                 let mine = done.iter().position(|(i, _)| *i == id).map(|i| done.remove(i).1);
                 match mine {
-                    None => Some(Transfer::Ingesting { id, files }),
+                    None => Some(Transfer::Ingesting { id, files, at }),
                     Some(Ok(())) => {
                         let now = w.local(node);
                         if let Some(c) = w.cluster_core(node, core)
@@ -210,7 +240,7 @@ impl Shipper {
                         let lsm = w.nodes[node as usize].cores[cu].lsm.clone().expect("open");
                         let id = lsm.borrow_mut().clear_range(g, intervals);
                         w.pump(node, core);
-                        Some(Transfer::Clearing { id, files })
+                        Some(Transfer::Clearing { id, files, at })
                     }
                     Some(Err(_)) => {
                         self.waiting.insert((node, g), index);
@@ -218,17 +248,16 @@ impl Shipper {
                     }
                 }
             }
-            Transfer::Clearing { id, files } => {
+            Transfer::Clearing { id, files, at } => {
                 let done = &mut w.nodes[node as usize].cores[cu].lsm_done.cleared;
                 match done.iter().position(|i| *i == id) {
-                    None => Some(Transfer::Clearing { id, files }),
+                    None => Some(Transfer::Clearing { id, files, at }),
                     Some(i) => {
                         done.remove(i);
                         let lsm = w.nodes[node as usize].cores[cu].lsm.clone().expect("open");
-                        let id =
-                            lsm.borrow_mut().ingest_range(files.clone(), intervals, (g, index));
+                        let id = lsm.borrow_mut().ingest_range(files.clone(), intervals, (g, at));
                         w.pump(node, core);
-                        Some(Transfer::Ingesting { id, files })
+                        Some(Transfer::Ingesting { id, files, at })
                     }
                 }
             }
@@ -239,12 +268,13 @@ impl Shipper {
     }
 
     /// The files `source` exported, read from its disk and written whole on the waiting
-    /// replica's, then ingested. A write that fails (a full disk) leaves a damaged file: as the
-    /// server does, the files go and the replica asks again.
+    /// replica's, then ingested with `at`, the last entry they hold, as the range's flushed index
+    /// (007 FR-039). A write that fails (a full disk) leaves a damaged file: as the server does,
+    /// the files go and the replica asks again.
     fn write(
         &mut self,
         w: &mut World,
-        (node, g, index): (u32, GroupId, u64),
+        (node, g, index, at): (u32, GroupId, u64, u64),
         (source, files, dir): (u32, Vec<FileRef>, String),
         intervals: Vec<Bounds>,
     ) -> Option<Transfer> {
@@ -270,9 +300,9 @@ impl Shipper {
             return None;
         }
         let lsm = c.lsm.clone().expect("open");
-        let id = lsm.borrow_mut().ingest_range(refs.clone(), intervals, (g, index));
+        let id = lsm.borrow_mut().ingest_range(refs.clone(), intervals, (g, at));
         w.pump(node, self.at(node));
-        Some(Transfer::Ingesting { id, files: refs })
+        Some(Transfer::Ingesting { id, files: refs, at })
     }
 }
 
@@ -307,7 +337,7 @@ mod tests {
     }
 
     fn ingesting(id: u64) -> (u64, Bounds, Transfer) {
-        (5, (vec![1], vec![4]), Transfer::Ingesting { id, files: Vec::new() })
+        (5, (vec![1], vec![4]), Transfer::Ingesting { id, files: Vec::new(), at: 5 })
     }
 
     /// The core of the ranges of `Bank` on two cores.
@@ -346,6 +376,21 @@ mod tests {
     fn crash(w: &mut World, wl: &mut dyn Workload, node: u32) {
         wl.on_crash(w, node);
         w.crash_node(node);
+    }
+
+    /// 007 FR-039: a snapshot's data is ingested at the entry both exports of its intervals
+    /// reached, never below the snapshot's index; two different entries mean a flush between
+    /// them, and the replica asks again.
+    #[test]
+    fn the_data_is_ingested_at_the_one_entry_both_exports_reached() {
+        let mut started = vec![(7, 40), (8, 40), (9, 3)];
+        assert_eq!(take_reached(&mut started, 8), Some(40));
+        assert_eq!(take_reached(&mut started, 8), None);
+        assert_eq!(started, vec![(7, 40), (9, 3)]);
+        assert_eq!(one_cut(&[40, 40], 25), Some(40));
+        assert_eq!(one_cut(&[3, 3], 25), Some(25), "never below the snapshot's index");
+        assert_eq!(one_cut(&[40, 41], 25), None);
+        assert_eq!(one_cut(&[], 25), None);
     }
 
     #[test]
@@ -463,7 +508,13 @@ mod tests {
     fn an_export_whose_source_died_is_asked_for_again() {
         let mut w = world();
         let mut s = Shipper::new(0);
-        let t = Transfer::Exporting { source: 1, exports: vec![1], files: vec![], dir: "d".into() };
+        let t = Transfer::Exporting {
+            source: 1,
+            exports: vec![1],
+            files: vec![],
+            dir: "d".into(),
+            reached: vec![],
+        };
         s.transfers.insert((0, G), (5, (vec![1], vec![4]), t));
         w.nodes[1].alive = false;
         s.transfer_step(&mut w, (0, G));

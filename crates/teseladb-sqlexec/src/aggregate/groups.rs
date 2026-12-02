@@ -9,6 +9,7 @@ use teseladb_columns::hash_table::HashTable;
 use teseladb_columns::row::{Row, RowConverter, Rows, SortField};
 use teseladb_hash::Keyed;
 use teseladb_sqlplan::common::Result;
+use teseladb_sqlplan::common::float_semantics::normalize_floats;
 
 /// The key rows of the batches of an aggregation, their hashes, and the converter every partition shares.
 #[derive(Debug)]
@@ -44,9 +45,11 @@ impl KeyRows {
             .collect()
     }
 
-    /// The rows of `columns` and the hash of each.
+    /// The rows of `columns` and the hash of each. A float key is normalized first (`-0.0` is `0.0`), so that the two
+    /// zeros SQL holds equal fall into one group, as the original's grouping by rows does; the group keeps `0.0`.
     pub(crate) fn rows(&self, columns: &[ArrayRef], hashes: &mut Vec<u64>) -> Result<Rows> {
-        let rows = self.converter.convert_columns(columns)?;
+        let columns: Vec<ArrayRef> = columns.iter().map(normalize_floats).collect();
+        let rows = self.converter.convert_columns(&columns)?;
         hashes.clear();
         hashes.extend(rows.iter().map(|row| self.keyed.bytes(row.data())));
         Ok(rows)
@@ -122,5 +125,47 @@ impl GroupTable {
             };
             out.push(group);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use teseladb_columns::array::{Array, AsArray, Float64Array, ListArray};
+    use teseladb_columns::datatypes::Float64Type;
+
+    use super::*;
+
+    fn groups_of(columns: &[ArrayRef]) -> (Vec<usize>, Vec<ArrayRef>) {
+        let types: Vec<DataType> = columns.iter().map(|c| c.data_type().clone()).collect();
+        let keys = KeyRows::try_new(&types, 7).expect("keys");
+        let mut hashes = Vec::new();
+        let rows = keys.rows(columns, &mut hashes).expect("rows");
+        let mut table = keys.table();
+        let mut out = Vec::new();
+        let all: Vec<usize> = (0..columns[0].len()).collect();
+        table.intern(&rows, &all, &hashes, &mut out);
+        let taken = keys.take_columns(&mut table).expect("columns");
+        (out, taken)
+    }
+
+    #[test]
+    fn positive_and_negative_zero_fall_into_one_group_kept_as_positive_zero() {
+        let zeros: ArrayRef = Rc::new(Float64Array::from(vec![0.0, -0.0, 0.0, 1.0]));
+        let (groups, keys) = groups_of(&[zeros]);
+        assert_eq!(groups, vec![0, 0, 0, 1]);
+        let first = keys[0].as_primitive::<Float64Type>().value(0);
+        assert!(first == 0.0 && first.is_sign_positive());
+    }
+
+    #[test]
+    fn lists_that_differ_only_in_the_sign_of_a_zero_fall_into_one_group() {
+        let lists: ArrayRef = Rc::new(ListArray::from_iter_primitive::<Float64Type, _, _>(vec![
+            Some(vec![Some(0.0)]),
+            Some(vec![Some(-0.0)]),
+        ]));
+        let (groups, _) = groups_of(&[lists]);
+        assert_eq!(groups, vec![0, 0]);
     }
 }

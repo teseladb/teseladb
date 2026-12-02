@@ -112,6 +112,64 @@ fn a_row_group_is_answered_whole_only_inside_the_read_and_without_a_key_held_aga
     );
 }
 
+/// A file of one row group with a `_key` column of `keys` (none when `keys` is `None`) and a text column `name` of
+/// `names`, whose statistics the writer cuts to two bytes.
+fn own_file(keys: Option<Vec<Option<&[u8]>>>, names: Vec<Option<&str>>) -> Vec<u8> {
+    use std::rc::Rc;
+    use teseladb_columns::array::{BinaryArray, RecordBatch};
+    use teseladb_columns::datatypes::{DataType, Field, Schema};
+    use teseladb_parquet::format::arrow::ArrowWriter;
+    use teseladb_parquet::format::file::properties::WriterProperties;
+
+    let mut fields = Vec::new();
+    let mut columns: Vec<ArrayRef> = Vec::new();
+    if let Some(keys) = keys {
+        fields.push(Field::new("_key", DataType::Binary, true));
+        columns.push(Rc::new(BinaryArray::from(keys)));
+    }
+    fields.push(Field::new("name", DataType::Utf8, true));
+    columns.push(Rc::new(StringArray::from(names)));
+    let batch = RecordBatch::try_new(Rc::new(Schema::new(fields)), columns).unwrap();
+    let props = WriterProperties::builder().set_statistics_truncate_length(Some(2)).build();
+    let mut bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    bytes
+}
+
+/// What the steps of [`group_answer`] say of the only row group of `bytes`, read whole, asking for `name`.
+fn answered(bytes: &[u8]) -> (bool, Option<teseladb_sql::archive::bounds::Unanswered>) {
+    use archive_support::read_of;
+    use teseladb_sql::archive::bounds::{group_answer, group_unanswered};
+
+    let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes.to_vec())).unwrap();
+    let (metadata, schema) = (builder.metadata(), builder.schema());
+    let read = read_of("o", bytes.len(), (b"", b""));
+    let columns = ["name".to_owned()];
+    (
+        group_answer(metadata, schema, 0, &read, &columns, &[]).is_some(),
+        group_unanswered(metadata, schema, 0, &read, &columns, &[]),
+    )
+}
+
+#[test]
+fn cut_text_bounds_and_keys_null_or_missing_send_the_row_group_to_be_read() {
+    use teseladb_sql::archive::bounds::Unanswered;
+
+    let long = vec![Some("alpha-long"), Some("omega-long")];
+    let keys = |k: Vec<Option<&'static [u8]>>| own_file(Some(k), long.clone());
+    // The writer cut the text bounds: they are no longer exact.
+    let cut = keys(vec![Some(b"a"), Some(b"b")]);
+    let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(cut.clone())).unwrap();
+    assert!(row_group_min_max(builder.metadata(), builder.schema(), 0, "name").is_none());
+    assert_eq!(answered(&cut), (false, Some(Unanswered::Inexact)));
+    // A null key, keys that are all null, and no key column at all.
+    assert_eq!(answered(&keys(vec![Some(b"a"), None])), (false, Some(Unanswered::Keys)));
+    assert_eq!(answered(&keys(vec![None, None])), (false, Some(Unanswered::KeyStatistics)));
+    assert_eq!(answered(&own_file(None, long.clone())), (false, Some(Unanswered::KeyStatistics)));
+}
+
 #[test]
 fn the_states_of_an_answer_without_a_column_its_aggregates_name_are_refused() {
     use teseladb_sql::archive::bounds::{GroupAnswer, group_states};

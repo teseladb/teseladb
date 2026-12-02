@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sql::tables::{self, Event};
 use sql::{Catalogue, sorted, text, text_rows};
-use teseladb_sqlexec::physical_planner::{OperatorSpec, PhysicalPlan};
+use teseladb_sqlexec::physical_planner::{OperatorSpec, PhysicalPlan, TOP_K_MAX_ROWS};
 use teseladb_sqlexec::stage::{Cluster, ExchangeKind, StageKind, cut, explain};
 use teseladb_sqlplan::common::ScalarValue;
 
@@ -859,6 +859,36 @@ fn a_top_k_that_is_not_one_group_s_min_or_max_leaves_the_aggregation_unbounded()
     let whole = "SELECT UserID, max(EventTime) AS t FROM hits GROUP BY UserID ORDER BY t DESC";
     let all = catalogue.rows(whole);
     assert_eq!(catalogue.rows(bounded), all[..10].to_vec());
+}
+
+#[test]
+fn bounds_reach_an_aggregation_through_projections_and_stop_past_the_top_k_rows() {
+    use teseladb_sqlexec::physical_planner::AggregateLimit;
+    let catalogue = hits_catalogue();
+    // A DISTINCT under a projection is still bounded by the limit above it.
+    let sql = "SELECT p FROM (SELECT DISTINCT SearchPhrase AS p FROM hits) LIMIT 4";
+    let plan = catalogue.physical(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let limits: Vec<_> = aggregates(&plan).iter().map(|spec| spec.limit).collect();
+    assert_eq!(limits, vec![Some(AggregateLimit::Distinct(4))], "{plan}");
+    assert_eq!(catalogue.rows(sql).len(), 4);
+    // A top-k of a grouped maximum read through a projection that reorders the columns.
+    let sql = "SELECT t, UserID FROM (SELECT UserID, max(EventTime) AS t FROM hits GROUP BY UserID) \
+               ORDER BY t DESC LIMIT 4";
+    let plan = catalogue.physical(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    assert_eq!(catalogue.rows(sql).len(), 4, "{plan}");
+    // More rows than a top-k keeps leave the aggregation unbounded.
+    let many = TOP_K_MAX_ROWS + 1;
+    let sql = format!(
+        "SELECT UserID, max(EventTime) AS t FROM hits GROUP BY UserID ORDER BY t DESC LIMIT {many}"
+    );
+    let plan = catalogue.physical(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    assert!(aggregates(&plan).iter().all(|spec| spec.limit.is_none()), "{plan}");
+    assert_eq!(catalogue.rows(&sql).len(), 700);
+    // A limit over a projection of a window keeps the rows the frame reads past it.
+    let sql = "SELECT s + 1 FROM (SELECT sum(ResolutionWidth) OVER (ORDER BY EventTime \
+               ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING) AS s FROM hits) LIMIT 5";
+    let plan = catalogue.physical(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    assert_eq!(catalogue.rows(sql).len(), 5, "{plan}");
 }
 
 #[test]

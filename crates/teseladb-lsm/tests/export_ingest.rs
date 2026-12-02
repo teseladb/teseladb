@@ -968,6 +968,46 @@ fn an_export_of_part_of_the_keys_passes_over_the_deltas_outside_it() {
     }
 }
 
+/// The data of a range's snapshot says which entry it reaches (007 FR-039): an export of one of
+/// its intervals reports the range's flushed index when it takes its files, which holds the
+/// entries the range wrote after asking for it if a memtable that holds them froze meanwhile.
+#[test]
+fn an_export_of_a_range_reports_the_last_entry_its_files_hold() {
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&small(), &mut disk);
+    let entry = |lsm: &mut Lsm, i: u64| {
+        let k = key(i);
+        let w = [teseladb_lsm::EntryWrite { key: &k, kind: Kind::Put, value: b"v" }];
+        lsm.write_entry(G, i, ts(i, 0), &w).unwrap();
+    };
+    for i in 1..=3 {
+        entry(&mut lsm, i);
+    }
+    let (start, end) = (key(0), key(100));
+    let id = lsm.export_for(G, (&start, &end), ts(u64::MAX, u32::MAX), "export".into());
+    // Entry 4 is written and its memtable frozen before the export takes its files: they hold it.
+    entry(&mut lsm, 4);
+    lsm.flush();
+    let done = lsm.run_io(&mut disk, Nanos::ZERO);
+    assert_eq!(done.exported_flushed, vec![(id, 4)]);
+    let (got, files) = done.exported.into_iter().next().expect("the export finished");
+    assert_eq!(got, id);
+    let mut other = MemDisk::new();
+    let sent = send(&files, &mut disk, &mut other);
+    let mut b = open(&small(), &mut other);
+    ingest(&mut b, &mut other, sent, &key(0), &key(100)).unwrap();
+    let vb = b.view();
+    let rows = scan(&mut b, &mut other, &vb, &key(0), &key(100), ts(u64::MAX, 0));
+    assert_eq!(
+        rows.iter().map(|r| r.0.clone()).collect::<Vec<_>>(),
+        (1..=4).map(key).collect::<Vec<_>>()
+    );
+    // An export of no range reports nothing.
+    lsm.export(&key(0), &key(100), ts(9, 0), "plain".into());
+    let done = lsm.run_io(&mut disk, Nanos::ZERO);
+    assert!(done.exported_flushed.is_empty());
+}
+
 #[test]
 fn a_file_ref_names_each_of_its_files_once() {
     let p = |s: &str| std::path::PathBuf::from(s);

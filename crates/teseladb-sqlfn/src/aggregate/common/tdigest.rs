@@ -725,6 +725,29 @@ mod tests {
     }
 
     #[test]
+    fn digests_of_nothing_merge_to_nothing_and_a_lone_nan_stays_nan() {
+        let empty = TDigest::merge_digests(&[TDigest::new(10), TDigest::new(10)]);
+        let default = TDigest::default();
+        assert_eq!((empty.count(), empty.max_size()), (0.0, default.max_size()));
+        assert!(empty.centroids().is_empty());
+
+        let nan = TDigest::new(10).merge_unsorted_f64(vec![f64::NAN]);
+        assert!(nan.estimate_quantile(0.5).is_nan());
+        let state = nan.to_scalar_state();
+        let back = TDigest::from_scalar_state(&state);
+        assert_eq!(back.count(), nan.count());
+        assert!(back.min().is_nan() || back.min().is_infinite());
+    }
+
+    #[test]
+    fn a_low_quantile_of_few_centroids_lies_between_the_first_two() {
+        let digest = TDigest::new(100).merge_sorted_f64(&[1.0, 2.0, 3.0]);
+        assert_eq!(digest.centroids().len(), 3);
+        let low = digest.estimate_quantile(0.1);
+        assert!((1.0..=2.0).contains(&low), "{low}");
+    }
+
+    #[test]
     fn test_int64_uniform() {
         let values = (1i64..=1000).map(|v| v as f64).collect();
 

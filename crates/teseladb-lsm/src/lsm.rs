@@ -91,6 +91,10 @@ pub struct Completions {
     pub flushed: Vec<(GroupId, u64)>,
     /// Finished exports: their identifier and the files written.
     pub exported: Vec<(u64, Vec<FileRef>)>,
+    /// Exports of a range's interval ([`Lsm::export_for`]) that started: their identifier and the
+    /// range's flushed index when they took their files, the last entry whose versions they hold
+    /// (007 FR-039). It comes before or with the export's files.
+    pub exported_flushed: Vec<(u64, u64)>,
     /// Finished ingestions: their identifier and the result.
     pub ingested: Vec<(u64, Result<(), LsmError>)>,
     /// Ranges cleared by [`Lsm::clear_range`]: their identifier.
@@ -106,6 +110,7 @@ impl Completions {
     fn extend(&mut self, other: Completions) {
         self.flushed.extend(other.flushed);
         self.exported.extend(other.exported);
+        self.exported_flushed.extend(other.exported_flushed);
         self.ingested.extend(other.ingested);
         self.cleared.extend(other.cleared);
         self.compacted.extend(other.compacted);

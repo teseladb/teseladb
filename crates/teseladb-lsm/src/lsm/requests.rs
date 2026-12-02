@@ -121,7 +121,35 @@ impl Lsm {
     /// memtables that hold the writes applied before it are flushed first; the files come in
     /// [`Completions::exported`](super::Completions::exported) with the returned identifier. Writes up to `ts` must all be applied before.
     pub fn export(&mut self, start: &[u8], end: &[u8], ts: Hlc, dir: std::path::PathBuf) -> u64 {
-        self.push_export(start, end, ts, dir, false)
+        self.push_export(start, end, ts, dir, (false, None))
+    }
+
+    /// As [`Lsm::export`], for an interval of range `range` (its local keys or its data, 005
+    /// FR-012): when it takes its files, the export reports the range's flushed index in
+    /// [`Completions::exported_flushed`](super::Completions::exported_flushed). Its files hold the
+    /// versions of the range's entries up to that index and of none after it (only the memtables
+    /// not flushed yet stay out, and they hold no entry at or below it), which may be past the index
+    /// the range had applied when it asked: a memtable that froze while the export waited is
+    /// flushed first (007 FR-039).
+    pub fn export_for(
+        &mut self,
+        range: GroupId,
+        (start, end): (&[u8], &[u8]),
+        ts: Hlc,
+        dir: std::path::PathBuf,
+    ) -> u64 {
+        self.push_export(start, end, ts, dir, (false, Some(range)))
+    }
+
+    /// [`Lsm::export_for`] with the files that go whole linked, as [`Lsm::export_linked`].
+    pub fn export_linked_for(
+        &mut self,
+        range: GroupId,
+        (start, end): (&[u8], &[u8]),
+        ts: Hlc,
+        dir: std::path::PathBuf,
+    ) -> u64 {
+        self.push_export(start, end, ts, dir, (true, Some(range)))
     }
 
     /// As [`Lsm::export`], for another core of the node, whose LSM is on the same file system
@@ -136,7 +164,7 @@ impl Lsm {
         ts: Hlc,
         dir: std::path::PathBuf,
     ) -> u64 {
-        self.push_export(start, end, ts, dir, true)
+        self.push_export(start, end, ts, dir, (true, None))
     }
 
     fn push_export(
@@ -145,11 +173,12 @@ impl Lsm {
         end: &[u8],
         ts: Hlc,
         dir: std::path::PathBuf,
-        link: bool,
+        (link, range): (bool, Option<GroupId>),
     ) -> u64 {
         let id = self.next_request;
         self.next_request += 1;
-        let spec = ExportSpec { id, start: start.to_vec(), end: end.to_vec(), ts, dir, link };
+        let (start, end) = (start.to_vec(), end.to_vec());
+        let spec = ExportSpec { id, start, end, ts, dir, link, range };
         let needs = self.flush_mark();
         self.requests.push_back(Request::Export { spec, needs });
         id
@@ -231,6 +260,13 @@ impl Lsm {
         }
         match self.requests.pop_front().expect("checked") {
             Request::Export { spec, .. } => {
+                // The files hold the range's entries up to its flushed index, and the memtables
+                // not flushed yet (the active one and those frozen after the export's flush mark)
+                // none of those.
+                if let Some(range) = spec.range {
+                    let flushed = self.flushed_index(range);
+                    self.done.exported_flushed.push((spec.id, flushed));
+                }
                 let inputs: Vec<(u8, Arc<Table>)> = self
                     .version
                     .levels

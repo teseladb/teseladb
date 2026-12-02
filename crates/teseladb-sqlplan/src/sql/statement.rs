@@ -33,13 +33,7 @@ fn object_name_to_string(object_name: &ObjectName) -> String {
     object_name
         .0
         .iter()
-        .map(|object_name_part| {
-            object_name_part
-                .as_ident()
-                // TODO: It might be better to return an error
-                // than to silently use a default value.
-                .map_or_else(String::new, ident_to_string)
-        })
+        .map(|object_name_part| ident_to_string(object_name_part.as_ident()))
         .collect::<Vec<String>>()
         .join(".")
 }

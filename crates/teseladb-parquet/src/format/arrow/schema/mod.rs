@@ -2603,4 +2603,64 @@ mod tests {
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("is not a virtual column"));
     }
+
+    #[test]
+    fn virtual_columns_alone_make_a_root_of_their_own() {
+        use crate::format::arrow::schema::virtual_type::RowNumber;
+        let message_type = "message test_schema { REQUIRED INT32 id; }";
+        let descriptor = SchemaDescriptor::new(Rc::new(parse_message_type(message_type).unwrap()));
+        let row_number = Rc::new(
+            Field::new("row_number", DataType::Int64, false).with_extension_type(RowNumber),
+        );
+        let levels = parquet_to_arrow_field_levels_with_virtual(
+            &descriptor,
+            ProjectionMask::none(1),
+            None,
+            &[row_number],
+        )
+        .unwrap();
+        assert_eq!(levels.fields.len(), 1);
+        assert_eq!(levels.fields[0].name(), "row_number");
+        assert!(levels.levels.is_some());
+    }
+
+    #[test]
+    fn a_converter_made_by_default_names_its_root_as_told() {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+        let descriptor =
+            ArrowSchemaConverter::default().schema_root("top").convert(&schema).unwrap();
+        assert_eq!(descriptor.root_schema().name(), "top");
+        assert_eq!(descriptor.num_columns(), 1);
+    }
+
+    #[test]
+    fn a_column_with_an_id_keeps_it_in_its_metadata() {
+        let message_type = "message test_schema { REQUIRED INT32 id = 7; }";
+        let descriptor = SchemaDescriptor::new(Rc::new(parse_message_type(message_type).unwrap()));
+        let field = parquet_to_arrow_field(&descriptor.column(0)).unwrap();
+        assert_eq!(field.metadata().get(PARQUET_FIELD_ID_META_KEY).map(String::as_str), Some("7"));
+    }
+
+    #[test]
+    fn the_stored_schema_is_replaced_and_lists_of_runs_are_stored_as_their_values() {
+        let runs = DataType::RunEndEncoded(
+            Rc::new(Field::new("run_ends", DataType::Int32, false)),
+            Rc::new(Field::new("values", DataType::Int64, true)),
+        );
+        let item = Field::new_list_field(runs, true);
+        let schema = Schema::new(vec![
+            Field::new("l", DataType::List(Rc::new(item.clone())), true),
+            Field::new("ll", DataType::LargeList(Rc::new(item.clone())), true),
+            Field::new("f", DataType::FixedSizeList(Rc::new(item.clone()), 2), true),
+            Field::new("v", DataType::ListView(Rc::new(item.clone())), true),
+            Field::new("lv", DataType::LargeListView(Rc::new(item)), true),
+        ]);
+        let mut props = WriterProperties::builder().build();
+        add_encoded_arrow_schema_to_metadata(&schema, &mut props);
+        add_encoded_arrow_schema_to_metadata(&schema, &mut props);
+        let stored = props.key_value_metadata.as_ref().expect("metadata");
+        let schemas =
+            stored.iter().filter(|kv| kv.key == crate::format::arrow::ARROW_SCHEMA_META_KEY);
+        assert_eq!(schemas.count(), 1, "the second schema replaces the first");
+    }
 }

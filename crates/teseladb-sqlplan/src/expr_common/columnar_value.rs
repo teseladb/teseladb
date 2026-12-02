@@ -5,7 +5,6 @@
 //! [`ColumnarValue`] represents the result of evaluating an expression.
 
 use crate::common::error::_internal_err as internal_err;
-use crate::common::error::_internal_error as internal_error;
 use crate::common::{
     Result, ScalarValue,
     format::DEFAULT_CAST_OPTIONS,
@@ -16,12 +15,12 @@ use crate::common::{
 use std::fmt;
 use std::rc::Rc;
 use teseladb_columns::{
-    array::{
-        Array, ArrayRef, Date32Array, Date64Array, TimestampMicrosecondArray,
-        TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
-    },
+    array::{Array, ArrayRef, AsArray},
     compute::{CastOptions, kernels, max, min},
-    datatypes::{DataType, TimeUnit},
+    datatypes::{
+        DataType, Date32Type, Date64Type, TimeUnit, TimestampMicrosecondType,
+        TimestampMillisecondType, TimestampSecondType,
+    },
     util::pretty::pretty_format_columns,
 };
 
@@ -316,58 +315,29 @@ fn ensure_temporal_array_timestamp_bounds(array: &ArrayRef, cast_type: &DataType
         return Ok(());
     };
 
-    if multiplier <= 1 {
-        return Ok(());
-    }
-
+    // A multiplier is given only for a date or a timestamp widened to a finer unit, so it is at least a thousand
+    // and the source is a date or a timestamp coarser than nanoseconds; the array is of that type, so each
+    // downcast below holds.
     // Use compute kernels to find min/max instead of iterating all elements
     let (min_val, max_val): (Option<i64>, Option<i64>) = match &source_type {
         DataType::Date32 => {
-            let arr = array.as_any().downcast_ref::<Date32Array>().ok_or_else(|| {
-                internal_error!("Expected Date32Array but found {}", array.data_type())
-            })?;
+            let arr = array.as_primitive::<Date32Type>();
             (min(arr).map(|v| v as i64), max(arr).map(|v| v as i64))
         }
         DataType::Date64 => {
-            let arr = array.as_any().downcast_ref::<Date64Array>().ok_or_else(|| {
-                internal_error!("Expected Date64Array but found {}", array.data_type())
-            })?;
+            let arr = array.as_primitive::<Date64Type>();
             (min(arr), max(arr))
         }
         DataType::Timestamp(TimeUnit::Second, _) => {
-            let arr = array.as_any().downcast_ref::<TimestampSecondArray>().ok_or_else(|| {
-                internal_error!("Expected TimestampSecondArray but found {}", array.data_type())
-            })?;
+            let arr = array.as_primitive::<TimestampSecondType>();
             (min(arr), max(arr))
         }
         DataType::Timestamp(TimeUnit::Millisecond, _) => {
-            let arr =
-                array.as_any().downcast_ref::<TimestampMillisecondArray>().ok_or_else(|| {
-                    internal_error!(
-                        "Expected TimestampMillisecondArray but found {}",
-                        array.data_type()
-                    )
-                })?;
+            let arr = array.as_primitive::<TimestampMillisecondType>();
             (min(arr), max(arr))
         }
         DataType::Timestamp(TimeUnit::Microsecond, _) => {
-            let arr =
-                array.as_any().downcast_ref::<TimestampMicrosecondArray>().ok_or_else(|| {
-                    internal_error!(
-                        "Expected TimestampMicrosecondArray but found {}",
-                        array.data_type()
-                    )
-                })?;
-            (min(arr), max(arr))
-        }
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-            let arr =
-                array.as_any().downcast_ref::<TimestampNanosecondArray>().ok_or_else(|| {
-                    internal_error!(
-                        "Expected TimestampNanosecondArray but found {}",
-                        array.data_type()
-                    )
-                })?;
+            let arr = array.as_primitive::<TimestampMicrosecondType>();
             (min(arr), max(arr))
         }
         _ => return Ok(()), // Not a temporal type that needs checking.
@@ -413,7 +383,9 @@ impl fmt::Display for ColumnarValue {
 mod tests {
     use super::*;
     use teseladb_columns::{
-        array::{Date64Array, Int32Array, StructArray},
+        array::{
+            Date64Array, Int32Array, StructArray, TimestampNanosecondArray, TimestampSecondArray,
+        },
         datatypes::{Field, Fields, TimeUnit},
     };
 

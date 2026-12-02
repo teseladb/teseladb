@@ -7,7 +7,7 @@ use teseladb_columns::array::{Array, ArrayRef, BooleanArray, Int64Array};
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema};
 use teseladb_sqlexec::physical_expr::PhysicalExpr;
 use teseladb_sqlexec::physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
-use teseladb_sqlplan::common::{Result, SqlError};
+use teseladb_sqlplan::common::{Result, ScalarValue, SqlError};
 use teseladb_sqlplan::expr::function::{AccumulatorArgs, StateFieldsArgs};
 use teseladb_sqlplan::expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, EmitTo, GroupsAccumulator, Signature, Volatility,
@@ -56,7 +56,7 @@ impl AggregateUDFImpl for TestAggregate {
     }
 
     fn accumulator(&self, _acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        Err(SqlError::NotImplemented("the test aggregates only accumulate by groups".into()))
+        Ok(Box::new(TestOne { groups: TestGroups { kind: self.kind, values: Vec::new() } }))
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
@@ -169,6 +169,45 @@ impl GroupsAccumulator for TestGroups {
 
     fn size(&self) -> usize {
         self.values.capacity() * std::mem::size_of::<Option<i64>>()
+    }
+}
+
+/// The accumulator of one group of a test aggregate (an aggregation without groups): the state of one group.
+#[derive(Debug)]
+struct TestOne {
+    groups: TestGroups,
+}
+
+impl TestOne {
+    fn value(&self) -> ScalarValue {
+        ScalarValue::Int64(self.groups.values.first().copied().flatten().or(
+            match self.groups.kind {
+                Kind::Sum => None,
+                Kind::Count => Some(0),
+            },
+        ))
+    }
+}
+
+impl Accumulator for TestOne {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        self.groups.add(values, &vec![0; values[0].len()], None, 1, false)
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        Ok(self.value())
+    }
+
+    fn size(&self) -> usize {
+        self.groups.size()
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        Ok(vec![self.value()])
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        self.groups.add(states, &vec![0; states[0].len()], None, 1, true)
     }
 }
 

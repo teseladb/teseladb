@@ -175,6 +175,27 @@ fn a_buffer_reads_the_first_values_of_a_vector_another_owner_keeps() {
 }
 
 #[test]
+fn an_empty_buffer_gives_its_memory_back_and_bits_of_an_unsized_iterator_are_packed() {
+    let mut buffer = MutableBuffer::with_capacity(256);
+    assert!(buffer.capacity() >= 256);
+    buffer.shrink_to_fit();
+    assert_eq!(buffer.capacity(), 0);
+    buffer.shrink_to_fit();
+    assert_eq!(buffer.capacity(), 0);
+    // An iterator that does not say how long it is: its bits still land in order.
+    let mut n = 0_usize;
+    let bits = std::iter::from_fn(|| {
+        n += 1;
+        (n <= 100).then_some(n.is_multiple_of(3))
+    });
+    let packed: MutableBuffer = bits.collect();
+    let packed: Buffer = packed.into();
+    let flags = BooleanBuffer::new(packed, 0, 100);
+    assert_eq!(flags.count_set_bits(), 33);
+    assert!(flags.value(2) && !flags.value(0) && flags.value(98));
+}
+
+#[test]
 #[should_panic(expected = "the vector holds 2 values and 3 were asked for")]
 fn a_buffer_does_not_read_past_the_vector_it_shares() {
     use std::rc::Rc;

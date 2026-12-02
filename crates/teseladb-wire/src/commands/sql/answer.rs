@@ -206,18 +206,38 @@ fn value_at(array: &dyn Array, row: usize) -> Result<Value, CommandError> {
         return Ok(Value::Null);
     }
     match array.data_type() {
-        DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _) => {
+        // A list view is a list (`contracts/sql-command.md`: List goes as an array), whatever its layout.
+        DataType::List(_)
+        | DataType::LargeList(_)
+        | DataType::FixedSizeList(_, _)
+        | DataType::ListView(_)
+        | DataType::LargeListView(_) => {
             let scalar = ScalarValue::try_from_array(array, row).map_err(|e| command_error(&e))?;
             let values = match scalar {
                 ScalarValue::List(list) => list.value(0),
                 ScalarValue::LargeList(list) => list.value(0),
                 ScalarValue::FixedSizeList(list) => list.value(0),
+                ScalarValue::ListView(list) => list.value(0),
+                ScalarValue::LargeListView(list) => list.value(0),
                 _ => return Ok(Value::Null),
             };
             (0..values.len())
                 .map(|i| value_at(values.as_ref(), i))
                 .collect::<Result<_, _>>()
                 .map(Value::Array)
+        }
+        // A map is a subdocument of its entries, each key written as its text, in the order the map keeps them.
+        DataType::Map(_, _) => {
+            let entries = array.as_map().value(row);
+            let (keys, values) = (entries.column(0), entries.column(1));
+            let mut document = Document::new();
+            for entry in 0..entries.len() {
+                let key = ScalarValue::try_from_array(keys.as_ref(), entry)
+                    .map_err(|e| command_error(&e))?
+                    .to_string();
+                document.push(key.as_str(), value_at(values.as_ref(), entry)?);
+            }
+            Ok(Value::Document(document))
         }
         DataType::Struct(fields) => {
             let s = array.as_struct();
@@ -240,6 +260,9 @@ fn scalar_value(scalar: ScalarValue) -> Result<Value, CommandError> {
         TimeUnit::Nanosecond => v.div_euclid(1_000_000),
     };
     Ok(match scalar {
+        // A dictionary's value goes as the value it holds, by that value's type: a binary as binData, not as the text
+        // of its bytes.
+        ScalarValue::Dictionary(_, value) => return scalar_value(*value),
         ScalarValue::Boolean(Some(b)) => Value::Boolean(b),
         ScalarValue::Int8(Some(v)) => Value::Int64(v.into()),
         ScalarValue::Int16(Some(v)) => Value::Int64(v.into()),
@@ -248,9 +271,13 @@ fn scalar_value(scalar: ScalarValue) -> Result<Value, CommandError> {
         ScalarValue::UInt8(Some(v)) => Value::Int64(v.into()),
         ScalarValue::UInt16(Some(v)) => Value::Int64(v.into()),
         ScalarValue::UInt32(Some(v)) => Value::Int64(v.into()),
+        // A UInt64 above int64's largest goes whole as a decimal128 of scale 0: as a double it would lose its last
+        // digits (18446744073709551615 would read 18446744073709552000).
         ScalarValue::UInt64(Some(v)) => match i64::try_from(v) {
             Ok(v) => Value::Int64(v),
-            Err(_) => Value::Double(v as f64),
+            Err(_) => Decimal128::from_parts(false, u128::from(v), 0)
+                .map(Value::Decimal128)
+                .ok_or_else(|| CommandError::new(BAD_VALUE, "a UInt64 out of Decimal128"))?,
         },
         ScalarValue::Float32(Some(v)) => Value::Double(v.into()),
         ScalarValue::Float64(Some(v)) => Value::Double(v),
@@ -362,4 +389,68 @@ fn is_type_mismatch(message: &str) -> bool {
         "No function matches the given name and argument types",
     ];
     TYPE_ERRORS.iter().any(|prefix| message.contains(prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_uint64_above_int64_goes_whole_as_a_decimal128_and_one_within_as_an_int64() {
+        let largest = scalar_value(ScalarValue::UInt64(Some(u64::MAX))).expect("value");
+        let whole = Decimal128::from_parts(false, u128::from(u64::MAX), 0).expect("decimal");
+        assert_eq!(largest, Value::Decimal128(whole));
+        let within = scalar_value(ScalarValue::UInt64(Some(42))).expect("value");
+        assert_eq!(within, Value::Int64(42));
+    }
+
+    #[test]
+    fn a_list_view_goes_as_an_array_as_a_list_does() {
+        use teseladb_columns::array::{LargeListViewArray, ListViewArray};
+        use teseladb_columns::datatypes::Int64Type;
+
+        let rows = vec![Some(vec![Some(1), Some(2)]), None];
+        let view = ListViewArray::from_iter_primitive::<Int64Type, _, _>(rows.clone());
+        let large = LargeListViewArray::from_iter_primitive::<Int64Type, _, _>(rows);
+        let expected = Value::Array(vec![Value::Int64(1), Value::Int64(2)]);
+        assert_eq!(value_at(&view, 0).expect("value"), expected);
+        assert_eq!(value_at(&large, 0).expect("value"), expected);
+        assert_eq!(value_at(&view, 1).expect("value"), Value::Null);
+    }
+
+    #[test]
+    fn a_dictionary_value_goes_as_the_value_it_holds() {
+        use teseladb_columns::datatypes::DataType;
+
+        let binary = ScalarValue::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(ScalarValue::Binary(Some(vec![0x61]))),
+        );
+        assert_eq!(
+            scalar_value(binary).expect("value"),
+            Value::Binary { subtype: 0, bytes: vec![0x61] }
+        );
+        let number = ScalarValue::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(ScalarValue::Int32(Some(7))),
+        );
+        assert_eq!(scalar_value(number).expect("value"), Value::Int64(7));
+    }
+
+    #[test]
+    fn a_map_goes_as_a_subdocument_of_its_entries_in_their_order() {
+        use teseladb_columns::array::{Int64Builder, MapBuilder, StringBuilder};
+
+        let mut builder = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new());
+        builder.keys().append_value("b");
+        builder.values().append_value(2);
+        builder.keys().append_value("a");
+        builder.values().append_value(1);
+        builder.append(true).expect("entry");
+        builder.append(true).expect("empty entry");
+        let map = builder.finish();
+        let first = Document::new().with("b", 2_i64).with("a", 1_i64);
+        assert_eq!(value_at(&map, 0).expect("value"), Value::Document(first));
+        assert_eq!(value_at(&map, 1).expect("value"), Value::Document(Document::new()));
+    }
 }

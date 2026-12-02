@@ -64,8 +64,10 @@ fn records_of(e: &RouteEntry) -> Option<(Vec<u8>, Vec<u8>)> {
 }
 
 impl ServerBackend {
-    /// Whether this node's replica of the range of `e` leads it.
-    pub(super) fn leads(&self, e: &RouteEntry) -> bool {
+    /// Whether this node's replica of the range of `e` leads it: one node at a time, which the
+    /// jobs that a range needs run once in the cluster take (the reaper of transactions, the
+    /// archive job).
+    pub(crate) fn leads(&self, e: &RouteEntry) -> bool {
         let until = self.until();
         let msg = |tx| NodeMsg::Data(DataReq::Status(e.group), tx);
         matches!(

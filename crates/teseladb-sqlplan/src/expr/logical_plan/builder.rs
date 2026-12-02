@@ -2649,6 +2649,60 @@ mod tests {
     }
 
     #[test]
+    fn join_keys_named_by_the_other_table_are_put_on_its_side() -> Result<()> {
+        let right = test_table_scan_with_name("t2")?;
+        let on = |l: &str, r: &str| -> Result<Vec<(Expr, Expr)>> {
+            let plan = LogicalPlanBuilder::from(test_table_scan_with_name("t1")?)
+                .join_detailed(
+                    right.clone(),
+                    JoinType::Inner,
+                    (vec![Column::from(l)], vec![Column::from(r)]),
+                    None,
+                    NullEquality::NullEqualsNothing,
+                )?
+                .build()?;
+            match plan {
+                LogicalPlan::Join(join) => Ok(join.on),
+                other => panic!("not a join: {other}"),
+            }
+        };
+        assert_eq!(on("t2.b", "a")?, vec![(col("t1.a"), col("t2.b"))]);
+        assert_eq!(on("a", "t1.b")?, vec![(col("t1.b"), col("t2.a"))]);
+        // A key of a table on neither side keeps its name: the left one stays left, the right one right.
+        assert_eq!(on("t3.a", "a")?, vec![(col("t3.a"), col("t2.a"))]);
+        assert_eq!(on("a", "t3.b")?, vec![(col("t1.a"), col("t3.b"))]);
+        assert_eq!(on("t3.a", "t3.b")?, vec![(col("t3.a"), col("t3.b"))]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_recursive_term_takes_decimals_that_hold_its_numbers_and_no_floats_from_decimals() {
+        use DataType::*;
+        let can = recursive_type_can_be_coerced;
+        assert!(!can(&Decimal128(10, 2), &Float64));
+        assert!(can(&Int8, &Decimal128(5, 0)));
+        assert!(!can(&Int16, &Decimal128(4, 0)));
+        assert!(can(&UInt16, &Decimal128(5, 0)));
+        assert!(can(&Int64, &Decimal128(20, 0)));
+        assert!(can(&UInt64, &Decimal128(20, 0)));
+        assert!(!can(&UInt64, &Decimal128(19, 0)));
+        assert!(can(&Decimal32(5, 2), &Decimal64(10, 2)));
+        assert!(!can(&Decimal64(10, 4), &Decimal128(12, 2)));
+        assert!(!can(&Float32, &Decimal128(10, 2)));
+    }
+
+    #[test]
+    fn a_join_using_columns_that_cannot_be_hashed_is_refused() -> Result<()> {
+        let views = DataType::ListView(Rc::new(Field::new_list_field(DataType::Int32, true)));
+        let schema = Schema::new(vec![Field::new("v", views, true)]);
+        let left = table_scan(Some("t1"), &schema, None)?;
+        let right = table_scan(Some("t2"), &schema, None)?.build()?;
+        let joined = left.join_using(right, JoinType::Inner, vec![Column::from_name("v")]);
+        assert!(joined.is_err());
+        Ok(())
+    }
+
+    #[test]
     fn plan_builder_intersect_different_num_columns_error() -> Result<()> {
         let plan1 = table_scan(TableReference::none(), &employee_schema(), Some(vec![3]))?;
         let plan2 = table_scan(TableReference::none(), &employee_schema(), Some(vec![3, 4]))?;

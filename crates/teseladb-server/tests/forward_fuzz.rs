@@ -101,7 +101,8 @@ fn replies() -> Vec<Result<RemoteReply, RangeError>> {
 fn forwards() -> Vec<Request> {
     let data = encode_for(GroupId(4), &RemoteReq::RestoreIngest { files: 1 });
     vec![
-        Request::Fetch(Fetch { group: GroupId(4), index: 77, file: 1, offset: 512 }),
+        Request::Fetch(Fetch { group: GroupId(4), index: 77, file: 1, offset: 512, stated: false }),
+        Request::Fetch(Fetch { group: GroupId(4), index: 77, file: 0, offset: 0, stated: true }),
         Request::Data(data),
         Request::Catalog(vec![3, 0, 1]),
         Request::Rebuild(GroupId(9)),

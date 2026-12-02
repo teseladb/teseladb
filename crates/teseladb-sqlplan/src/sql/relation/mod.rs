@@ -136,7 +136,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let (plan, alias) = match relation {
             TableFactor::Table { name, alias, args, .. } => {
                 if let Some(func_args) = args {
-                    let tbl_func_name = name.0.first().unwrap().as_ident().unwrap().to_string();
+                    let tbl_func_name = name.0.first().unwrap().as_ident().to_string();
                     let args = func_args
                         .args
                         .into_iter()

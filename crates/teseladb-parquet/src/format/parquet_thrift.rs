@@ -1197,6 +1197,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_stream_reads_doubles_but_lends_no_bytes_and_knows_no_remainder() {
+        let double = 2.5_f64.to_le_bytes();
+        let mut protocol = ThriftReadInputProtocol::new(double.as_slice());
+        assert_eq!(protocol.remaining_bytes(), None);
+        assert_eq!(protocol.read_double().unwrap(), 2.5);
+        let mut protocol = ThriftReadInputProtocol::new([1u8, b'a'].as_slice());
+        assert!(matches!(protocol.read_bytes(), Err(ThriftProtocolError::IO(_))));
+    }
+
+    #[test]
+    fn ordered_doubles_order_totally_and_bytes_write_as_a_binary_field() {
+        let (low, high) = (OrderedF64::from(-0.0), OrderedF64::from(0.0));
+        assert!(low < high);
+        assert_eq!(OrderedF64::from(f64::NAN).cmp(&OrderedF64::from(f64::NAN)), Ordering::Equal);
+        assert_eq!(f64::from(high), 0.0);
+
+        let mut buf = Vec::<u8>::new();
+        {
+            let mut writer = ThriftCompactOutputProtocol::new(&mut buf);
+            let bytes: &[u8] = b"xyz";
+            assert_eq!(bytes.write_thrift_field(&mut writer, 1, 0).unwrap(), 1);
+        }
+        let mut protocol = ThriftSliceInputProtocol::new(&buf);
+        let field = protocol.read_field_begin(0).unwrap();
+        assert_eq!((field.field_type, field.id), (FieldType::Binary, 1));
+        assert_eq!(protocol.read_bytes().unwrap(), b"xyz");
+    }
+
+    #[test]
     fn test_enum_roundtrip() {
         test_roundtrip(Type::BOOLEAN);
         test_roundtrip(Type::INT32);

@@ -1597,6 +1597,25 @@ mod tests {
     }
 
     #[test]
+    fn a_histogram_reads_by_level_weighs_its_values_and_gives_them_back() {
+        let histogram = LevelHistogram::from(vec![4, 0, 2]);
+        assert_eq!((histogram.get(2), histogram.get(3)), (Some(2), None));
+        assert!(!histogram.is_empty());
+        assert!(LevelHistogram::from(Vec::new()).is_empty());
+        assert!(histogram.heap_size() >= 3 * size_of::<i64>());
+        assert_eq!(Vec::<i64>::from(histogram), vec![4, 0, 2]);
+        let builder = OffsetIndexBuilder::default();
+        assert!(builder.build().page_locations().is_empty());
+    }
+
+    #[test]
+    fn a_row_group_shares_its_schema() {
+        let schema_descr = get_test_schema_descr();
+        let row_group = RowGroupMetaData::builder(Rc::clone(&schema_descr)).build_unchecked();
+        assert!(Rc::ptr_eq(&row_group.schema_descr_ptr(), &schema_descr));
+    }
+
+    #[test]
     fn test_row_group_metadata_thrift_conversion() {
         let schema_descr = get_test_schema_descr();
 

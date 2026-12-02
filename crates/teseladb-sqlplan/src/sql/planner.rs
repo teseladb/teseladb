@@ -771,14 +771,7 @@ pub fn object_name_to_table_reference(
 ) -> Result<TableReference> {
     // Use destructure to make it clear no fields on ObjectName are ignored
     let ObjectName(object_name_parts) = object_name;
-    let idents = object_name_parts
-        .into_iter()
-        .map(|object_name_part| {
-            object_name_part.as_ident().cloned().ok_or_else(|| {
-                plan_error!("Expected identifier, but found: {:?}", object_name_part)
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let idents = object_name_parts.iter().map(|part| part.as_ident().clone()).collect();
     idents_to_table_reference(idents, enable_normalization)
 }
 

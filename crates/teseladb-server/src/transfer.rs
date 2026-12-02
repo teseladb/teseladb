@@ -34,7 +34,7 @@ use teseladb_lsm::{FileRef, Lsm, LsmError};
 use teseladb_multiraft::{Done, MultiRaftCore, OpError, OpId};
 use teseladb_raftlog::{Disk, FileId, IoDone, IoErrno, IoOp};
 use teseladb_range::sm::RangeSm;
-use teseladb_range::snapshot::{Assembler, CHUNK_BYTES, Chunk, trailer, unbundle, write_ops};
+use teseladb_range::snapshot::{Assembler, CHUNK_BYTES, Chunk, trailer_at, unbundle, write_ops};
 use teseladb_types::{Bytes, GroupId, Nanos, NodeId};
 
 use teseladb_io::file_send::{FileSend, MAX_FILE_SEND};
@@ -117,6 +117,9 @@ struct Sink {
     end: Vec<u8>,
     /// The segment files that came with the SST files, for the node once these are ingested.
     segments: Vec<Vec<u8>>,
+    /// The last entry the SST files hold, as their source stated it (007 FR-039); `None` from a
+    /// source that did not.
+    reach: Option<u64>,
     state: SinkState,
 }
 
@@ -139,6 +142,12 @@ struct Source {
     tail: Vec<Vec<u8>>,
     /// Last request.
     touched: Nanos,
+    /// The replica that asked reads the last entry the export holds (007 FR-039): the bundle's
+    /// last file states it.
+    stated: bool,
+    /// The range's flushed index each export of an interval started at
+    /// ([`Transfers::on_export_started`]).
+    reached: Vec<u64>,
 }
 
 /// The snapshot transfers of a core.
@@ -171,6 +180,9 @@ pub struct Transfers {
     file_sends: bool,
     /// Answers whose piece the runtime reads and sends.
     files_out: Vec<(NodeId, FileSend)>,
+    /// Every node reads range format 8: a replica that waits asks its source for the last entry
+    /// the export holds (007 FR-039). Off while a node of 0.2.2 may be the source.
+    stated: bool,
 }
 
 fn not_ready() -> Bytes {
@@ -200,7 +212,15 @@ impl Transfers {
             segments: None,
             file_sends: false,
             files_out: Vec::new(),
+            stated: false,
         }
+    }
+
+    /// Whether every node reads range format 8 (007 FR-039): the replicas that wait then ask
+    /// their sources for the last entry the data holds, and ingest it with that entry as the
+    /// range's flushed index.
+    pub fn set_stated(&mut self, on: bool) {
+        self.stated = on;
     }
 
     /// Whether the runtime sends the pieces of exported files itself (012 FR-026).
@@ -288,7 +308,8 @@ impl Transfers {
         }
         let serial = self.serial();
         let state = SinkState::Idle(now);
-        self.sink = Some(Sink { serial, group, index, end, segments: Vec::new(), state });
+        let segments = Vec::new();
+        self.sink = Some(Sink { serial, group, index, end, segments, reach: None, state });
     }
 
     /// Forgets the snapshots the core no longer waits for (a newer one replaced one, and its
@@ -339,7 +360,8 @@ impl Transfers {
         {
             let serial = self.serial();
             let state = SinkState::Idle(at);
-            self.sink = Some(Sink { serial, group, index, end, segments: Vec::new(), state });
+            let segments = Vec::new();
+            self.sink = Some(Sink { serial, group, index, end, segments, reach: None, state });
         }
         let Some(sink) = &self.sink else { return };
         let SinkState::Idle(at) = sink.state else { return };
@@ -368,7 +390,8 @@ impl Transfers {
             return;
         };
         self.turn = self.turn.wrapping_add(1);
-        let op = fetch(core, Fetch { group, index, file: 0, offset: 0 }, from, now);
+        let first = Fetch { group, index, file: 0, offset: 0, stated: self.stated };
+        let op = fetch(core, first, from, now);
         let asm = Assembler::new(group, index);
         sink.state = SinkState::Fetching { from, op, next: (0, 0), asm };
     }
@@ -382,6 +405,7 @@ impl Transfers {
         r: &Result<Done<crate::coresm::CoreOutput>, OpError>,
         now: Nanos,
     ) -> bool {
+        let stated = self.stated;
         let Some(sink) = &mut self.sink else { return false };
         let (group, index) = (sink.group, sink.index);
         let SinkState::Fetching { from, op: waiting, next, asm } = &mut sink.state else {
@@ -415,12 +439,13 @@ impl Transfers {
         match asm.add(chunk) {
             Ok(None) => {
                 *next = after;
-                let f = Fetch { group, index, file: after.0, offset: after.1 };
+                let f = Fetch { group, index, file: after.0, offset: after.1, stated };
                 *waiting = fetch(core, f, *from, now);
             }
             Ok(Some(files)) => match unbundle(files) {
                 Some(b) => {
                     sink.segments = b.segments;
+                    sink.reach = b.index;
                     self.write(core, lsm, &b.ssts);
                 }
                 None => sink.state = SinkState::Idle(now + FETCH_RETRY),
@@ -450,11 +475,16 @@ impl Transfers {
         sink.state = SinkState::Writing { refs, left, failed: false };
     }
 
-    /// Ingests the files of the sink's snapshot with its index as the range's flushed index.
+    /// Ingests the files of the sink's snapshot with the last entry they hold as the range's
+    /// flushed index, as their source stated it (007 FR-039): data and index agree, and the range
+    /// applies the entries in between from the snapshot's state without writing them again, or
+    /// skips them if it opens again first. A source of 0.2.2 states nothing, and its data takes
+    /// the snapshot's index.
     fn ingest(&mut self, core: &MultiRaftCore<CoreSm>, lsm: &mut Lsm, refs: Vec<FileRef>) {
         let sink = self.sink.as_mut().expect("a sink that ingests");
         let intervals = intervals(core, sink.group, &sink.end);
-        let id = lsm.ingest_range(refs.clone(), intervals, (sink.group, sink.index));
+        let flushed = sink.reach.map_or(sink.index, |r| r.max(sink.index));
+        let id = lsm.ingest_range(refs.clone(), intervals, (sink.group, flushed));
         sink.state = SinkState::Ingesting { id, refs };
     }
 
@@ -495,14 +525,24 @@ impl Transfers {
         if !self.sources.contains_key(&key) {
             if (f.file, f.offset) == (0, 0) && applied >= f.index {
                 let dir = self.name("export");
+                // Each export reports the range's flushed index when it takes its files: the last
+                // entry it holds, which may be past the snapshot's index (007 FR-039).
                 let pending = intervals
                     .iter()
-                    .map(|(start, end)| lsm.export(start, end, NEWEST, dir.clone()))
+                    .map(|(start, end)| lsm.export_for(f.group, (start, end), NEWEST, dir.clone()))
                     .collect();
                 let state = SourceState::Exporting { pending, files: Vec::new() };
                 let serial = self.serial();
                 let tail = self.segments.as_ref().map_or_else(Vec::new, |s| s.ship(&intervals));
-                let source = Source { serial, group: f.group, state, tail, touched: now };
+                let source = Source {
+                    serial,
+                    group: f.group,
+                    state,
+                    tail,
+                    touched: now,
+                    stated: f.stated,
+                    reached: Vec::new(),
+                };
                 self.sources.insert(key, source);
             }
             core.answer_forward(from, req, not_ready());
@@ -607,6 +647,17 @@ impl Transfers {
         }
     }
 
+    /// The LSM's export `id` took its files with the range's flushed index at `flushed`
+    /// (`Completions::exported_flushed`): the last entry it holds (007 FR-039).
+    pub fn on_export_started(&mut self, id: u64, flushed: u64) {
+        let source = self.sources.values_mut().find(
+            |s| matches!(&s.state, SourceState::Exporting { pending, .. } if pending.contains(&id)),
+        );
+        if let Some(s) = source {
+            s.reached.push(flushed);
+        }
+    }
+
     /// The LSM finished export `id` with these files. Those of an export whose source went
     /// while the LSM wrote them are removed: nothing would read or remove them later, and a
     /// node whose exports went that way one after the other kept every one of them (a node of
@@ -630,8 +681,21 @@ impl Transfers {
         }
         let Some((key, files)) = finished else { return };
         let source = self.sources.get_mut(&key).expect("found above");
+        // The two intervals' exports took their files at the same entry, or a memtable flushed
+        // between them: the data would hold the local keys of one entry and the documents of
+        // another. It goes, and the replica that asks starts it again.
+        let reached = match source.reached.split_first() {
+            Some((first, rest)) if rest.iter().all(|r| r == first) => Some(*first),
+            _ => None,
+        };
+        if source.stated && reached.is_none() {
+            self.cleanup(&[], &files);
+            self.sources.remove(&key);
+            return;
+        }
         let segments = source.tail.len();
-        source.tail.push(trailer(files.len(), segments));
+        let index = if source.stated { reached } else { None };
+        source.tail.push(trailer_at(files.len(), segments, index));
         let serial = source.serial;
         // The files are opened to be read piece by piece; an empty range has none.
         let ids: Vec<(FileId, FileRef)> = files.into_iter().map(|f| (self.file_id(), f)).collect();
@@ -909,7 +973,7 @@ mod tests {
     use teseladb_meta::bootstrap::{DATA_END, DATA_RANGE, DATA_START};
     use teseladb_multiraft::{ApplyCtx, CoreConfig, GroupDesc, PeerFrame, StateMachine};
     use teseladb_raftlog::{CoreStore, MemDisk, StorageConfig};
-    use teseladb_range::command::Command;
+    use teseladb_range::command::{Command, Put};
     use teseladb_range::sm::RangeSm;
 
     use super::*;
@@ -953,6 +1017,38 @@ mod tests {
 
     /// [`side`] whose range then applied a `Split` at `at` as entry `docs + 1`.
     fn side_cut(me: u64, docs: u32, at: Option<Vec<u8>>) -> Side {
+        side_with(me, docs, |sm| {
+            let Some(at) = at else { return };
+            let split =
+                Command::Split { at, new_range: GroupId(G.0 + 1), records: vec![], right_live: 0 };
+            let ts = Hlc { physical: u64::from(docs) + 1, logical: 0 };
+            let ctx = ApplyCtx { group: G, index: u64::from(docs) + 1, term: 1, ts };
+            sm.apply(&split.encode(), &ctx).unwrap();
+        })
+    }
+
+    /// [`side`] whose range applied entries `docs + 1..=past` after opening, as writes of one
+    /// document each, left in the memtable: its snapshot floor stays at `docs`.
+    fn side_past(me: u64, docs: u32, past: u32) -> Side {
+        side_with(me, docs, |sm| {
+            for i in docs + 1..=past {
+                let put = Put { key: key(i), value_type: 3, value: vec![7u8; VALUE] };
+                let write = Command::Write {
+                    puts: vec![put],
+                    deletes: vec![],
+                    dedup: None,
+                    live_delta: 0,
+                    docs: None,
+                };
+                let ts = Hlc { physical: u64::from(i), logical: 0 };
+                let ctx = ApplyCtx { group: G, index: u64::from(i), term: 1, ts };
+                sm.apply(&write.encode(), &ctx).unwrap();
+            }
+        })
+    }
+
+    /// [`side`] whose range then goes through `then` before its core takes it.
+    fn side_with(me: u64, docs: u32, then: impl FnOnce(&mut RangeSm)) -> Side {
         let mut disk = MemDisk::new();
         let cfg = LsmConfig {
             memtable_bytes: 4 << 20,
@@ -974,13 +1070,7 @@ mod tests {
         let mut sm =
             RangeSm::open(G, DATA_START.to_vec(), DATA_END.to_vec(), lsm.clone(), &mut disk)
                 .unwrap();
-        if let Some(at) = at {
-            let split =
-                Command::Split { at, new_range: GroupId(G.0 + 1), records: vec![], right_live: 0 };
-            let ts = Hlc { physical: u64::from(docs) + 1, logical: 0 };
-            let ctx = ApplyCtx { group: G, index: u64::from(docs) + 1, term: 1, ts };
-            sm.apply(&split.encode(), &ctx).unwrap();
-        }
+        then(&mut sm);
         let (store, _) = CoreStore::recover(&StorageConfig::default(), 0, &mut disk).unwrap();
         let mut core = MultiRaftCore::new(CoreConfig::new(NodeId(me), 0), store, me);
         // Two voters and no ticks: nobody campaigns, so nothing is applied over the seeded state.
@@ -1027,6 +1117,9 @@ mod tests {
 
         fn lsm_done(&mut self, c: teseladb_lsm::Completions, now: Nanos) {
             let lsm = self.lsm.clone();
+            for (id, flushed) in c.exported_flushed {
+                self.t.on_export_started(id, flushed);
+            }
             for (id, files) in c.exported {
                 self.t.on_exported(id, files);
             }
@@ -1205,6 +1298,57 @@ mod tests {
         assert!(dst.left_dirs().is_empty(), "{:?}", dst.left_dirs());
     }
 
+    /// A replica that waits for a snapshot whose source has applied past its index gets the data
+    /// with the last entry it holds, and ingests it with that entry as the range's flushed index
+    /// (007 FR-039): data and index agree. While some node is of 0.2.2 it asks without, gets the
+    /// 0.2.2 bundle and ingests the data at the snapshot's index, as before.
+    #[test]
+    fn the_data_of_a_snapshot_is_ingested_at_the_entry_its_source_says_it_reaches() {
+        for stated in [true, false] {
+            // Flushed up to 20 (its snapshot floor), then entries 21 to 40 in the memtable.
+            let mut src = side_past(1, 20, 40);
+            let mut dst = side(2, 0);
+            dst.t.set_stated(stated);
+            transfer(&mut src, &mut dst, 25, 20);
+            assert_eq!(dst.ready, [G], "stated {stated}");
+            let flushed = dst.lsm.borrow().flushed_index(G);
+            assert_eq!(flushed, if stated { 40 } else { 25 }, "stated {stated}");
+            assert!(dst.has(&key(40)), "the data is the source's newest");
+            assert_eq!(src.t.exports(), 0);
+            assert!(src.left_dirs().is_empty() && dst.left_dirs().is_empty());
+        }
+    }
+
+    /// The two exports of a stated snapshot took their files at different entries (a memtable
+    /// flushed between them): the export goes, and the replica that asks gets a new one whose
+    /// data is one cut.
+    #[test]
+    fn an_export_whose_intervals_reach_different_entries_is_started_again() {
+        let mut src = side(1, 10);
+        let lsm = src.lsm.clone();
+        let f = Fetch { group: G, index: 10, file: 0, offset: 0, stated: true };
+        src.t.on_fetch(
+            &mut src.core,
+            &mut lsm.borrow_mut(),
+            (NodeId(2), 1),
+            f.clone(),
+            Nanos::ZERO,
+        );
+        assert_eq!(src.t.exports(), 1);
+        let pending = match &src.t.sources.values().next().expect("one").state {
+            SourceState::Exporting { pending, .. } => pending.clone(),
+            _ => panic!("exporting"),
+        };
+        src.t.on_export_started(pending[0], 10);
+        src.t.on_export_started(pending[1], 11);
+        src.t.on_exported(pending[0], Vec::new());
+        src.t.on_exported(pending[1], Vec::new());
+        assert_eq!(src.t.exports(), 0, "the export went");
+        // The next first piece starts it again.
+        src.t.on_fetch(&mut src.core, &mut lsm.borrow_mut(), (NodeId(2), 2), f, Nanos::ZERO);
+        assert_eq!(src.t.exports(), 1);
+    }
+
     /// Intervals of a range.
     type Intervals = Vec<(Vec<u8>, Vec<u8>)>;
 
@@ -1254,7 +1398,7 @@ mod tests {
         with_segs(&mut src, &theirs);
         let lsm = src.lsm.clone();
         for file in [0, 0, 9] {
-            let f = Fetch { group: G, index: 3, file, offset: 0 };
+            let f = Fetch { group: G, index: 3, file, offset: 0, stated: false };
             src.t.on_fetch(&mut src.core, &mut lsm.borrow_mut(), (NodeId(2), 7), f, Nanos::ZERO);
             src.io(Nanos::ZERO);
         }
@@ -1329,7 +1473,7 @@ mod tests {
             CoreStore::recover(&StorageConfig::default(), 0, &mut MemDisk::new()).unwrap();
         let mut bare: MultiRaftCore<CoreSm> =
             MultiRaftCore::new(CoreConfig::new(NodeId(3), 0), store, 3);
-        let f = Fetch { group: G, index: 1, file: 0, offset: 0 };
+        let f = Fetch { group: G, index: 1, file: 0, offset: 0, stated: false };
         let mut t = Transfers::new(NodeId(3), PathBuf::from("t"), 3);
         t.on_fetch(&mut bare, &mut src.lsm.borrow_mut(), (NodeId(2), 9), f.clone(), Nanos::ZERO);
         let sent = bare.drain_actions().send;
@@ -1401,7 +1545,7 @@ mod tests {
         src.core.create_group(desc, CoreSm::Range(sm)).unwrap();
         src.io(Nanos::ZERO);
         let answer = |src: &mut Side, group: GroupId, file: u32| {
-            let f = Fetch { group, index: 1500, file, offset: 0 };
+            let f = Fetch { group, index: 1500, file, offset: 0, stated: false };
             let lsm = src.lsm.clone();
             src.t.on_fetch(&mut src.core, &mut lsm.borrow_mut(), (NodeId(2), 7), f, Nanos::ZERO);
             src.io(Nanos::ZERO);
@@ -1587,7 +1731,7 @@ mod tests {
     fn a_piece_read_after_its_export_went_is_not_ready() {
         let mut src = side(1, 30);
         let lsm = src.lsm.clone();
-        let first = Fetch { group: G, index: 30, file: 0, offset: 0 };
+        let first = Fetch { group: G, index: 30, file: 0, offset: 0, stated: false };
         src.t.on_fetch(
             &mut src.core,
             &mut lsm.borrow_mut(),
@@ -1625,7 +1769,7 @@ mod tests {
     fn opens_of_an_export_that_went_are_ignored() {
         let mut src = side(1, 30);
         let lsm = src.lsm.clone();
-        let first = Fetch { group: G, index: 30, file: 0, offset: 0 };
+        let first = Fetch { group: G, index: 30, file: 0, offset: 0, stated: false };
         src.t.on_fetch(
             &mut src.core,
             &mut lsm.borrow_mut(),
@@ -1718,7 +1862,7 @@ mod tests {
         // Two replicas ask the same source at once: two exports, each ended on its own.
         let lsm = src.lsm.clone();
         for from in [2, 3] {
-            let f = Fetch { group: G, index: 30, file: 0, offset: 0 };
+            let f = Fetch { group: G, index: 30, file: 0, offset: 0, stated: false };
             src.t.on_fetch(
                 &mut src.core,
                 &mut lsm.borrow_mut(),
@@ -1733,7 +1877,7 @@ mod tests {
         assert_eq!(src.t.exports(), 2);
         assert!(src.t.sources.values().all(|s| matches!(s.state, SourceState::Ready(_))));
         // A piece other than the first, of an export that does not exist, starts nothing.
-        let f = Fetch { group: G, index: 30, file: 1, offset: 0 };
+        let f = Fetch { group: G, index: 30, file: 1, offset: 0, stated: false };
         src.t.on_fetch(
             &mut src.core,
             &mut lsm.borrow_mut(),
@@ -1753,7 +1897,7 @@ mod tests {
         exchange(&mut src, &mut dst, Nanos::ZERO);
         assert_eq!(src.t.exports(), 1);
         // A piece that is not there is not ready.
-        let f = Fetch { group: G, index: 30, file: 9, offset: 0 };
+        let f = Fetch { group: G, index: 30, file: 9, offset: 0, stated: false };
         let lsm = src.lsm.clone();
         src.t.on_fetch(
             &mut src.core,
@@ -1782,7 +1926,7 @@ mod tests {
         let mut src = side(1, 30);
         let lsm = src.lsm.clone();
         // The first request starts the export; the LSM has not run yet.
-        let f = Fetch { group: G, index: 30, file: 0, offset: 0 };
+        let f = Fetch { group: G, index: 30, file: 0, offset: 0, stated: false };
         src.t.on_fetch(&mut src.core, &mut lsm.borrow_mut(), (NodeId(2), 1), f, Nanos::ZERO);
         assert_eq!(src.t.exports(), 1);
         // Nobody asks again: the export goes.

@@ -565,6 +565,21 @@ mod tests {
         assert_eq!(cpage.num_values(), 10);
         assert_eq!(cpage.encoding(), Encoding::PLAIN);
         assert_eq!(cpage.data(), &[0, 1, 2]);
+        assert_eq!(cpage.memory_usage(), 3);
+        assert!(!cpage.compressed_page().is_dictionary_page());
+    }
+
+    #[test]
+    fn a_dictionary_page_is_one_and_a_write_spec_starts_empty() {
+        let dict_page = Page::DictionaryPage {
+            buf: Bytes::from(vec![0, 1, 2]),
+            num_values: 3,
+            encoding: Encoding::PLAIN,
+            is_sorted: false,
+        };
+        assert!(dict_page.is_dictionary_page() && !dict_page.is_data_page());
+        let spec = PageWriteSpec::default();
+        assert_eq!((spec.num_values, spec.offset, spec.bytes_written), (0, 0, 0));
     }
 
     #[test]
