@@ -230,3 +230,71 @@ fn arrays_zip_pads_lists_of_other_lengths_and_null_rows() {
         ["[{1: 1, 2: 3}, {1: 2, 2: }]", "[{1: , 2: 4}]"]
     );
 }
+
+#[test]
+fn distances_with_nulls_or_zeros_on_their_second_side_are_null() {
+    assert_eq!(
+        rows(
+            "SELECT cosine_distance(a, b), inner_product(a, b), array_distance(a, b) \
+             FROM (VALUES ([1.0, 2.0], [1.0, NULL])) AS t(a, b)"
+        ),
+        ["NULL|NULL|NULL"]
+    );
+    assert_eq!(rows("SELECT cosine_distance([1.0, 2.0], [0.0, 0.0])"), ["NULL"]);
+    assert_eq!(
+        rows("SELECT range(a, b, c) FROM (VALUES (1, NULL, 1), (1, 2, NULL)) AS t(a, b, c)"),
+        ["NULL", "NULL"]
+    );
+}
+
+#[test]
+fn greatest_and_least_of_rows_with_nulls_or_of_lists_compare_row_by_row() {
+    assert_eq!(
+        rows("SELECT greatest(a, b), least(a, b) FROM (VALUES (1, NULL), (3, 2)) AS t(a, b)"),
+        ["1|1", "3|2"]
+    );
+    assert_eq!(
+        rows("SELECT greatest(a, b), least(a, b) FROM (VALUES ([1, 2], [1, 3])) AS t(a, b)"),
+        ["[1, 3]|[1, 2]"]
+    );
+}
+
+#[test]
+fn casts_to_the_type_a_value_already_has_keep_it() {
+    assert_eq!(
+        rows("SELECT cast_to_type(x, 0), try_cast_to_type(x, 0) FROM (VALUES (5)) AS t(x)"),
+        ["5|5"]
+    );
+}
+
+#[test]
+fn concat_joins_adjacent_literals_and_dictionaries_take_their_values_path() {
+    assert_eq!(rows("SELECT concat('a', x, 'b', 'c') FROM (VALUES ('x')) AS t(x)"), ["axbc"]);
+    assert_eq!(
+        rows(
+            "SELECT substr({cast}(s, 'Dictionary(Int32, Utf8)'), p), \
+             regexp_replace({cast}(s, 'Dictionary(Int32, Utf8)'), 'b', 'z') \
+             FROM (VALUES ('abc', 2), ('abd', 1)) AS t(s, p)"
+        ),
+        ["bc|azc", "abd|azd"]
+    );
+}
+
+#[test]
+fn regexp_count_over_one_row_of_columns_broadcasts_every_argument() {
+    assert_eq!(
+        Catalogue::operators().rows(
+            "SELECT regexp_count(country, country, qty * 0 + 1, CASE WHEN qty > 0 THEN 'i' END) \
+             FROM events WHERE _id = 1"
+        ),
+        ["1"]
+    );
+}
+
+#[test]
+fn bool_and_of_a_false_batch_stays_false() {
+    assert_eq!(
+        Catalogue::operators().rows("SELECT bool_and(qty > 1), bool_or(qty > 8) FROM events"),
+        ["false|true"]
+    );
+}

@@ -16,6 +16,7 @@ mod joined;
 mod math;
 mod nested;
 mod positions;
+mod refusals;
 mod regex;
 mod strings;
 
@@ -164,6 +165,35 @@ fn union_extract_takes_the_values_of_one_member_and_refuses_what_is_not_a_union_
         invoke(&function, vec![ColumnarValue::Array(union), scalar(ScalarValue::Utf8(None))], 3),
         "non-null string literal",
     );
+    Ok(())
+}
+
+#[test]
+fn union_tag_names_the_member_each_row_holds() -> Result<()> {
+    use teseladb_columns::array::{Int32Array, StringArray, UnionArray};
+    use teseladb_columns::buffer::ScalarBuffer;
+    use teseladb_columns::datatypes::UnionFields;
+    let fields = UnionFields::try_new(
+        vec![3, 7],
+        vec![Field::new("i", DataType::Int32, true), Field::new("s", DataType::Utf8, true)],
+    )
+    .expect("fields");
+    let union: ArrayRef = Rc::new(
+        UnionArray::try_new(
+            fields,
+            ScalarBuffer::from(vec![3i8, 7]),
+            None,
+            vec![
+                Rc::new(Int32Array::from(vec![Some(1), None])) as ArrayRef,
+                Rc::new(StringArray::from(vec![None, Some("b")])) as ArrayRef,
+            ],
+        )
+        .expect("a union"),
+    );
+    let tags =
+        call(&teseladb_sqlfn::scalar::core::union_tag(), vec![ColumnarValue::Array(union)], 2)?;
+    let tags = teseladb_columns::compute::cast(tags.as_ref(), &DataType::Utf8)?;
+    assert_eq!(rows(&tags), vec![ScalarValue::from("i"), ScalarValue::from("s")]);
     Ok(())
 }
 
