@@ -173,7 +173,8 @@ impl<T: ArrowNativeTypeOp> NumericAccumulator<T> for MaxAccumulator<T> {
 fn reduce_accumulators<T: ArrowNativeTypeOp, A: NumericAccumulator<T>, const LANES: usize>(
     mut acc: [A; LANES],
 ) -> A {
-    assert!(LANES > 0 && LANES.is_power_of_two());
+    // Checked when the function is built for its lane count, as a compile error.
+    const { assert!(LANES > 0 && LANES.is_power_of_two()) };
     let mut len = LANES;
 
     // attempt at tree reduction, unfortunately llvm does not fully recognize this pattern,
@@ -248,7 +249,8 @@ fn aggregate_nullable_lanes<T: ArrowNativeTypeOp, A: NumericAccumulator<T>, cons
     values: &[T],
     validity: &NullBuffer,
 ) -> T {
-    assert!(LANES > 0 && 64 % LANES == 0);
+    // Checked when the function is built for its lane count, as a compile error.
+    const { assert!(LANES > 0 && 64 % LANES == 0) };
     assert_eq!(values.len(), validity.len());
 
     // aggregating into multiple independent accumulators allows the compiler to use vector registers

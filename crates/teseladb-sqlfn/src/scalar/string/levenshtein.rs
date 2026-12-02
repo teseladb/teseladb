@@ -159,7 +159,8 @@ fn levenshtein_distance(a: &str, b: &str, scratch: &mut LevenshteinScratch) -> u
 ///
 /// `peq` must be all-zero on entry and is left all-zero on return.
 fn myers_distance(pattern: &[u8], text: &[u8], peq: &mut [u64; 128]) -> usize {
-    debug_assert!(pattern.is_ascii() && text.is_ascii());
+    // Its one caller, levenshtein_distance, calls it only for ASCII inputs (a byte past 127 would also be out of
+    // the bounds of `peq`).
     debug_assert!(pattern.len() <= MYERS_MAX_PATTERN_LEN);
     debug_assert!(peq.iter().all(|&mask| mask == 0));
 

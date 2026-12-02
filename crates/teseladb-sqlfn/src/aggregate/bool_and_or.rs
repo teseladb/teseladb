@@ -26,22 +26,11 @@ use teseladb_sqlplan::{downcast_value, not_impl_err};
 
 use crate::aggregate::common::aggregate::groups_accumulator::bool_op::BooleanGroupsAccumulator;
 
-// returns the new value after bool_and/bool_or with the new values, taking nullability into account
-macro_rules! typed_bool_and_or_batch {
-    ($VALUES:expr, $ARRAYTYPE:ident, $SCALAR:ident, $OP:ident) => {{
-        let array = downcast_value!($VALUES, $ARRAYTYPE);
-        let delta = $OP(array);
-        Ok(ScalarValue::$SCALAR(delta))
-    }};
-}
-
-// bool_and/bool_or the array and returns a ScalarValue of its corresponding type.
+// bool_and/bool_or of the array, `None` when it has no valid value; any type other than a boolean is refused.
 macro_rules! bool_and_or_batch {
     ($VALUES:expr, $OP:ident) => {{
         match $VALUES.data_type() {
-            DataType::Boolean => {
-                typed_bool_and_or_batch!($VALUES, BooleanArray, Boolean, $OP)
-            }
+            DataType::Boolean => Ok($OP(downcast_value!($VALUES, BooleanArray))),
             e => {
                 return internal_err!("Bool and/Bool or is not expected to receive the type {e:?}");
             }
@@ -49,13 +38,13 @@ macro_rules! bool_and_or_batch {
     }};
 }
 
-/// dynamically-typed bool_and(array) -> ScalarValue
-fn bool_and_batch(values: &ArrayRef) -> Result<ScalarValue> {
+/// The AND of the valid values of an array of booleans, `None` when it has none.
+fn bool_and_batch(values: &ArrayRef) -> Result<Option<bool>> {
     bool_and_or_batch!(values, compute_bool_and)
 }
 
-/// dynamically-typed bool_or(array) -> ScalarValue
-fn bool_or_batch(values: &ArrayRef) -> Result<ScalarValue> {
+/// The OR of the valid values of an array of booleans, `None` when it has none.
+fn bool_or_batch(values: &ArrayRef) -> Result<Option<bool>> {
     bool_and_or_batch!(values, compute_bool_or)
 }
 
@@ -184,12 +173,10 @@ struct BoolAndAccumulator {
 impl Accumulator for BoolAndAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let values = &values[0];
-        self.acc = match (self.acc, bool_and_batch(values)?) {
-            (None, ScalarValue::Boolean(v)) => v,
-            (Some(v), ScalarValue::Boolean(None)) => Some(v),
-            (Some(a), ScalarValue::Boolean(Some(b))) => Some(a && b),
-            _ => unreachable!(),
-        };
+        // A batch with no valid value leaves the accumulated value as it is.
+        if let Some(b) = bool_and_batch(values)? {
+            self.acc = Some(self.acc.is_none_or(|a| a) && b);
+        }
         Ok(())
     }
 
@@ -319,12 +306,10 @@ struct BoolOrAccumulator {
 impl Accumulator for BoolOrAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let values = &values[0];
-        self.acc = match (self.acc, bool_or_batch(values)?) {
-            (None, ScalarValue::Boolean(v)) => v,
-            (Some(v), ScalarValue::Boolean(None)) => Some(v),
-            (Some(a), ScalarValue::Boolean(Some(b))) => Some(a || b),
-            _ => unreachable!(),
-        };
+        // A batch with no valid value leaves the accumulated value as it is.
+        if let Some(b) = bool_or_batch(values)? {
+            self.acc = Some(self.acc.is_some_and(|a| a) || b);
+        }
         Ok(())
     }
 

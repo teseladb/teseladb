@@ -71,7 +71,7 @@ fn parse_granularity(value: &str) -> Result<DatePart> {
 
 trait DateTruncGranularityExt {
     fn is_fine_granularity(&self) -> bool;
-    fn is_fine_granularity_utc(&self) -> bool;
+    fn is_uniform_in_utc(&self) -> bool;
     fn valid_for_time(&self) -> bool;
     fn has_variable_width_in_tz(&self) -> bool;
 }
@@ -86,10 +86,10 @@ impl DateTruncGranularityExt for DatePart {
         )
     }
 
-    /// Returns true if this granularity can be handled with simple arithmetic in UTC
-    /// (hour and day in addition to fine granularities)
-    fn is_fine_granularity_utc(&self) -> bool {
-        self.is_fine_granularity() || matches!(self, DatePart::Hour | DatePart::Day)
+    /// Returns true if this coarser granularity can also be handled with simple arithmetic in
+    /// UTC (hour and day, which have one length there); the fine ones always can
+    fn is_uniform_in_utc(&self) -> bool {
+        matches!(self, DatePart::Hour | DatePart::Day)
     }
 
     /// Returns true if this granularity is valid for Time types
@@ -1170,7 +1170,7 @@ fn general_date_trunc_array_fine_granularity<T: ArrowTimestampType>(
 /// For modern timezones, it's correct to truncate "minute" in this way. In UTC, "hour" and "day"
 /// have uniform durations and can be truncated with simple arithmetic
 fn truncates_in_input_unit(granularity: DatePart, tz: Option<&Tz>) -> bool {
-    granularity.is_fine_granularity() || (tz.is_none() && granularity.is_fine_granularity_utc())
+    granularity.is_fine_granularity() || (tz.is_none() && granularity.is_uniform_in_utc())
 }
 
 /// The length of `granularity` in `tu`, or `None` when `granularity` is no

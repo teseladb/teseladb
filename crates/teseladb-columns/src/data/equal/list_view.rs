@@ -37,12 +37,9 @@ pub(super) fn list_view_equal<T: ArrowNativeType + Integer>(
     let lhs_data = &lhs.child_data()[0];
     let rhs_data = &rhs.child_data()[0];
 
+    // The null masks of the two ranges are equal (`equal_range` and `equal` compare them first),
+    // so the left one alone says which slots are null on both sides.
     let lhs_null_count = count_nulls(lhs.nulls(), lhs_start, len);
-    let rhs_null_count = count_nulls(rhs.nulls(), rhs_start, len);
-
-    if lhs_null_count != rhs_null_count {
-        return false;
-    }
 
     // All four slices are `len` long
     let lhs_range_sizes = &lhs_sizes[lhs_start..lhs_start + len];
@@ -71,7 +68,6 @@ pub(super) fn list_view_equal<T: ArrowNativeType + Integer>(
     } else {
         // Need to integrate validity check in the inner loop.
         let lhs_nulls = lhs.nulls().unwrap().slice(lhs_start, len);
-        let rhs_nulls = rhs.nulls().unwrap().slice(rhs_start, len);
 
         // Check values for equality, with null checking
         for (index, ((&lhs_offset, &rhs_offset), (&lhs_size, &rhs_size))) in lhs_range_offsets
@@ -80,15 +76,8 @@ pub(super) fn list_view_equal<T: ArrowNativeType + Integer>(
             .zip(lhs_range_sizes.iter().zip(rhs_range_sizes))
             .enumerate()
         {
-            let lhs_is_null = lhs_nulls.is_null(index);
-            let rhs_is_null = rhs_nulls.is_null(index);
-
-            if lhs_is_null != rhs_is_null {
-                return false;
-            }
-
             // Null rows are equal whatever their sizes and values
-            if lhs_is_null {
+            if lhs_nulls.is_null(index) {
                 continue;
             }
 

@@ -41,46 +41,35 @@ pub(super) fn fixed_binary_equal(
     } else {
         let selectivity_frac = lhs.null_count() as f64 / lhs.len() as f64;
 
-        // get a ref of the null buffer bytes, to use in testing for nullness
+        // The null masks of the two ranges are equal (`equal_range` and `equal` compare them
+        // first), so the left mask alone says which slots and runs hold values on both sides.
         let lhs_nulls = lhs.nulls().unwrap();
-        let rhs_nulls = rhs.nulls().unwrap();
 
         if selectivity_frac >= NULL_SLICES_SELECTIVITY_THRESHOLD {
             // with nulls, we need to compare item by item whenever it is not null
             (0..len).all(|i| {
                 let lhs_pos = lhs_start + i;
-                let rhs_pos = rhs_start + i;
-
-                let lhs_is_null = lhs_nulls.is_null(lhs_pos);
-                let rhs_is_null = rhs_nulls.is_null(rhs_pos);
-
-                lhs_is_null
-                    || (lhs_is_null == rhs_is_null)
-                        && equal_len(
-                            lhs_values,
-                            rhs_values,
-                            lhs_pos * size,
-                            rhs_pos * size,
-                            size, // 1 * size since we are comparing a single entry
-                        )
-            })
-        } else {
-            let lhs_slices_iter =
-                BitSliceIterator::new(lhs_nulls.validity(), lhs_start + lhs_nulls.offset(), len);
-            let rhs_slices_iter =
-                BitSliceIterator::new(rhs_nulls.validity(), rhs_start + rhs_nulls.offset(), len);
-
-            lhs_slices_iter.zip(rhs_slices_iter).all(|((l_start, l_end), (r_start, r_end))| {
-                l_start == r_start
-                    && l_end == r_end
-                    && equal_len(
+                lhs_nulls.is_null(lhs_pos)
+                    || equal_len(
                         lhs_values,
                         rhs_values,
-                        (lhs_start + l_start) * size,
-                        (rhs_start + r_start) * size,
-                        (l_end - l_start) * size,
+                        lhs_pos * size,
+                        (rhs_start + i) * size,
+                        size, // 1 * size since we are comparing a single entry
                     )
             })
+        } else {
+            BitSliceIterator::new(lhs_nulls.validity(), lhs_start + lhs_nulls.offset(), len).all(
+                |(start, end)| {
+                    equal_len(
+                        lhs_values,
+                        rhs_values,
+                        (lhs_start + start) * size,
+                        (rhs_start + start) * size,
+                        (end - start) * size,
+                    )
+                },
+            )
         }
     }
 }
