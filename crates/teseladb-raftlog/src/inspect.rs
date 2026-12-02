@@ -202,9 +202,7 @@ fn inspect_core(disk: &mut dyn Disk, core: u16, verify: bool) -> CoreReport {
             return r;
         }
     };
-    for w in &rec.wal_records {
-        *r.wal_records.entry(w.payload.kind()).or_default() += 1;
-    }
+    r.wal_records = rec.record_kinds;
     r.groups = store.groups.len() as u64;
     if verify {
         verify_files(disk, &mut r);

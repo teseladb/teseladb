@@ -1253,6 +1253,56 @@ fn a_write_looks_at_the_extents_it_overlaps_and_at_no_other() {
     check(&mut again, &mut disk, &model);
 }
 
+/// A disk that counts the reads at an offset it is asked for.
+struct Counting {
+    disk: MemDisk,
+    reads: usize,
+}
+
+impl Disk for Counting {
+    fn list(&mut self, dir: &Path) -> Result<Vec<PathBuf>, IoErrno> {
+        self.disk.list(dir)
+    }
+
+    fn read_all(&mut self, path: &Path) -> Result<Vec<u8>, IoErrno> {
+        self.disk.read_all(path)
+    }
+
+    fn execute(&mut self, op: IoOp) -> IoDone {
+        if matches!(op, IoOp::ReadAt { .. }) {
+            self.reads += 1;
+        }
+        self.disk.execute(op)
+    }
+}
+
+/// A core reads its WAL segments from the log when it recovers, and every batch of a segment is
+/// an extent of its own, its data in some record of the log and its padding in a `FILL`. The
+/// segment is read in a few long reads of the bytes that lie together, not one per extent
+/// (production, dev shared cluster, 2-12-2026: a node read 795 segments of 2,000 batches each,
+/// some 1.6 million reads of a few hundred bytes, and took half an hour to recover).
+#[test]
+fn a_segment_reads_back_in_a_few_reads_not_one_per_batch() {
+    const BATCHES: u64 = 2_000;
+    let mut disk = Counting { disk: MemDisk::new(), reads: 0 };
+    let mut s = LogState::recover(&mut disk, 64 << 20).unwrap();
+    s.create(0, 1, 0);
+    let mut want = Vec::new();
+    for k in 0..BATCHES {
+        let b = batch(&varied(300 + (k % 7) as usize));
+        s.write(0, 1, k * 4096, &b);
+        want.extend_from_slice(&b);
+        if k % 50 == 49 {
+            s.sync(0, sync_op(k));
+            s.flush(&mut disk);
+        }
+    }
+    let mut s = LogState::recover(&mut disk, 64 << 20).unwrap();
+    disk.reads = 0;
+    assert_eq!(s.read(&mut disk, 0, 1).unwrap(), want);
+    assert!(disk.reads <= 4, "{} reads for {BATCHES} batches", disk.reads);
+}
+
 /// Bytes the operations of `job` write.
 fn job_bytes(job: &SpareJob) -> usize {
     job.ops

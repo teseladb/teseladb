@@ -13,7 +13,7 @@ use crate::core_store::CoreStore;
 use crate::disk::{Disk, FileId, IoDone, IoErrno, IoOp};
 use crate::error::StorageError;
 use crate::format::meta::NodeMeta;
-use crate::format::wal::{BATCH_RESUMED, WalPayload, WalRecord};
+use crate::format::wal::{BATCH_RESUMED, FLAG_CARRY, WalPayload, WalRecord};
 use crate::format::{BLOCK, FileHeader, FileKind, FormatError};
 use crate::group_log::{GroupLog, HardState, LogEntry, SnapshotMeta};
 use crate::paths;
@@ -42,8 +42,9 @@ pub struct RecoveredGroup {
 pub struct Recovered {
     /// Groups found in the WAL.
     pub groups: Vec<RecoveredGroup>,
-    /// WAL records of complete batches, in order.
-    pub wal_records: Vec<WalRecord>,
+    /// How many records of each kind the complete batches of the WAL hold. Recovery replays the
+    /// records as it reads each segment and keeps none of them.
+    pub record_kinds: BTreeMap<u8, u64>,
     /// Last complete batch.
     pub last_batch: u64,
 }
@@ -387,7 +388,42 @@ impl CoreStore {
         let mut b = Builder { store: CoreStore::empty(cfg.clone(), core, 1), disk };
         let mut rec = Recovered::default();
 
-        // --- WAL ---
+        // --- latest snapshot of each group, read before the WAL: the WAL replays above it, and
+        // WAL release may have deleted entries that only that snapshot covers, newer than the
+        // group's last base ---
+        let ring = cfg.encryption.as_ref().map(teseladb_crypto::at_rest::Encryption::ring);
+        let mut by_group: BTreeMap<GroupId, Vec<(u64, PathBuf)>> = BTreeMap::new();
+        for p in b.disk.list(&paths::snap_dir(core)).unwrap_or_default() {
+            match paths::classify_snap(&p) {
+                Some(paths::SnapFileName::Group(g, i)) => {
+                    by_group.entry(g).or_default().push((i, p));
+                }
+                Some(paths::SnapFileName::Tmp) => exec(b.disk, IoOp::Remove { path: p })?,
+                _ => {}
+            }
+        }
+        // Each group's newest snapshot file: its index, path, length, and its term and
+        // configuration when it is valid (its data is not kept).
+        let mut latest: BTreeMap<GroupId, LatestSnapshot> = BTreeMap::new();
+        let mut snap_floor: BTreeMap<GroupId, (u64, u64)> = BTreeMap::new();
+        for (g, files) in &mut by_group {
+            files.sort();
+            let (index, path) = files.last().cloned().expect("at least one");
+            let data = b.read(&path)?;
+            // A damaged or foreign one covers nothing (and if the group exists, recovery fails below).
+            let valid = crate::format::snapshot::GroupSnapshot::decode_with(&data, ring)
+                .ok()
+                .filter(|(_, snap)| (snap.group == *g) && (snap.index == index))
+                .map(|(_, snap)| (snap.term, snap.conf));
+            if let Some((term, _)) = &valid {
+                snap_floor.insert(*g, (index, *term));
+            }
+            latest.insert(*g, LatestSnapshot { index, path, len: data.len() as u64, valid });
+        }
+
+        // --- WAL: the records of the complete batches are replayed in order, segment by
+        // segment, as they are read ---
+        let mut replay = Replay::new(&snap_floor);
         let wal_dir = paths::wal_dir(core);
         let mut wal_files: Vec<(u64, PathBuf)> = Vec::new();
         for p in b.disk.list(&wal_dir).unwrap_or_default() {
@@ -468,8 +504,7 @@ impl CoreStore {
             let key = segment_key(&data, path, cfg.encryption.as_ref())?;
             for (bseq, start, region) in walk.batches {
                 let opener = key.as_ref().map(|k| (k, *seq, bseq));
-                let recs = region_records(&region, path, start, opener)?;
-                for r in &recs {
+                for r in region_records(&region, path, start, opener)? {
                     match &r.payload {
                         WalPayload::Entries { first_index, entries } => {
                             // An empty `ENTRIES` is never written; if there were one, it would not raise the maximum.
@@ -482,8 +517,9 @@ impl CoreStore {
                         }
                         _ => {}
                     }
+                    *rec.record_kinds.entry(r.payload.kind()).or_default() += 1;
+                    replay.push(r);
                 }
-                rec.wal_records.extend(recs);
                 prev = Some(bseq);
             }
             let file = b.open(path)?;
@@ -512,37 +548,9 @@ impl CoreStore {
         b.store.wal.resumed = prev > 0 || max_seen > 0;
         b.store.wal.force_new = true;
 
-        // --- latest snapshot of each group (before replaying: WAL release may have deleted
-        // entries that only that snapshot covers, newer than the group's last base) ---
-        let ring = cfg.encryption.as_ref().map(teseladb_crypto::at_rest::Encryption::ring);
-        let mut by_group: BTreeMap<GroupId, Vec<(u64, PathBuf)>> = BTreeMap::new();
-        for p in b.disk.list(&paths::snap_dir(core)).unwrap_or_default() {
-            match paths::classify_snap(&p) {
-                Some(paths::SnapFileName::Group(g, i)) => {
-                    by_group.entry(g).or_default().push((i, p));
-                }
-                Some(paths::SnapFileName::Tmp) => exec(b.disk, IoOp::Remove { path: p })?,
-                _ => {}
-            }
-        }
-        let mut latest: BTreeMap<GroupId, (u64, PathBuf, Vec<u8>)> = BTreeMap::new();
-        let mut snap_floor: BTreeMap<GroupId, (u64, u64)> = BTreeMap::new();
-        for (g, files) in &mut by_group {
-            files.sort();
-            let (index, path) = files.last().cloned().expect("at least one");
-            let data = b.read(&path)?;
-            // A damaged or foreign one covers nothing (and if the group exists, recovery fails below).
-            let valid = crate::format::snapshot::GroupSnapshot::decode_with(&data, ring)
-                .ok()
-                .filter(|(_, snap)| (snap.group == *g) && (snap.index == index));
-            if let Some((_, snap)) = valid {
-                snap_floor.insert(*g, (snap.index, snap.term));
-            }
-            latest.insert(*g, (index, path, data));
-        }
-
-        // --- groups: the records of the complete batches are replayed in order ---
-        let mut groups = replay_all(&rec.wal_records, &snap_floor)
+        // --- groups: what the replay left ---
+        let mut groups = replay
+            .finish()
             .map_err(|_| StorageError::Corrupt { file: wal_dir.clone(), offset: 0 })?;
         // --- group snapshots: the newest of each group has to be valid ---
         for (g, files) in by_group {
@@ -553,19 +561,16 @@ impl CoreStore {
                 }
                 continue;
             };
-            let (index, path, data) = latest.remove(&g).expect("read before");
-            let (_, snap) = crate::format::snapshot::GroupSnapshot::decode_with(&data, ring)
-                .ok()
-                .filter(|(_, s)| s.group == g && s.index == index)
-                .ok_or_else(|| corrupt(&path, 0))?;
-            if snap.index > log.snapshot_index {
-                log.compact(snap.index, snap.term);
+            let newest = latest.remove(&g).expect("read before");
+            let (term, conf) = newest.valid.ok_or_else(|| corrupt(&newest.path, 0))?;
+            if newest.index > log.snapshot_index {
+                log.compact(newest.index, term);
             }
-            log.conf = snap.conf.clone();
+            log.conf = conf;
             let mut kept = Vec::new();
             for (i, p) in files {
-                let len = if i == index { data.len() as u64 } else { b.read(&p)?.len() as u64 };
-                let term = if i == index { snap.term } else { 0 };
+                let len = if i == newest.index { newest.len } else { b.read(&p)?.len() as u64 };
+                let term = if i == newest.index { term } else { 0 };
                 kept.push(crate::core_store::SnapFile { index: i, term, path: p, len });
             }
             b.store.snap_files.insert(g, kept);
@@ -596,62 +601,153 @@ impl CoreStore {
     }
 }
 
-/// Replays the retained WAL records. The first retained segment may hold records of a group older
-/// than its first base (`GROUP_CREATE` or `GROUP_CHECKPOINT`): their entries and truncations are
-/// applied right after that base (entries covered by its snapshot are dropped); their partial state
-/// (`HARD_STATE`, `SNAPSHOT_MARK`) is already inside the checkpoint.
+/// The newest snapshot file of a group, as recovery read it before the WAL.
+struct LatestSnapshot {
+    index: u64,
+    path: PathBuf,
+    len: u64,
+    /// Its term and configuration, when the file is whole and of this group at this index.
+    valid: Option<(u64, Bytes)>,
+}
+
+/// Replays the retained WAL records one at a time, in order, as recovery reads them: it keeps the
+/// groups' logs and nothing else of the WAL (production, 28-11-2026: keeping every record until
+/// the last segment was read took more than the node's memory with 6.6 GB of WAL).
+///
+/// The first retained segment may hold records of a group older than its first base
+/// (`GROUP_CREATE` or `GROUP_CHECKPOINT`): their entries and truncations wait, and are applied
+/// right after that base when it is a checkpoint (entries covered by its snapshot are dropped);
+/// their partial state (`HARD_STATE`, `SNAPSHOT_MARK`) is already inside the checkpoint. A record
+/// of a life of its group that ends in a `GROUP_DELETE` describes nothing that survives: the
+/// deletion removed the group's snapshots, and once it was durable the segments with the group's
+/// base or entries could go, so what is left of that life may have gaps. Such records are only
+/// known as such once the deletion is read, so a record that does not follow its group (a gap, a
+/// group that does not exist) is an error only if no deletion of its group comes after it.
+struct Replay<'a> {
+    /// The newest durable snapshot of each group: index and term.
+    snaps: &'a BTreeMap<GroupId, (u64, u64)>,
+    groups: BTreeMap<GroupId, GroupLog>,
+    /// Entries and truncations of groups that do not exist yet, waiting for their base.
+    early: BTreeMap<GroupId, Vec<WalRecord>>,
+    /// Groups with records before any base, not deleted since.
+    orphans: BTreeSet<GroupId>,
+    /// Groups with a record that did not follow their log, not deleted since.
+    broken: BTreeSet<GroupId>,
+}
+
+impl<'a> Replay<'a> {
+    fn new(snaps: &'a BTreeMap<GroupId, (u64, u64)>) -> Replay<'a> {
+        Replay {
+            snaps,
+            groups: BTreeMap::new(),
+            early: BTreeMap::new(),
+            orphans: BTreeSet::new(),
+            broken: BTreeSet::new(),
+        }
+    }
+
+    /// The next record of the WAL.
+    fn push(&mut self, r: WalRecord) {
+        let g = r.group;
+        match &r.payload {
+            WalPayload::GroupDelete => {
+                self.early.remove(&g);
+                self.orphans.remove(&g);
+                self.broken.remove(&g);
+                self.groups.remove(&g);
+            }
+            WalPayload::GroupCreate { conf } => {
+                // What came before its base is not part of this life.
+                self.early.remove(&g);
+                self.orphans.remove(&g);
+                self.groups.insert(g, GroupLog::new(g, conf.clone()));
+            }
+            // A carried tail: the checkpoint and the entries after it are the whole group. What
+            // came before says nothing more, and may miss entries of segments released once the
+            // carry was durable, so the group starts again from it.
+            WalPayload::Checkpoint { conf, .. } if r.flags & FLAG_CARRY != 0 => {
+                self.early.remove(&g);
+                self.orphans.remove(&g);
+                self.broken.remove(&g);
+                self.groups.insert(g, GroupLog::new(g, conf.clone()));
+                self.apply(&r);
+            }
+            WalPayload::Checkpoint { .. } if !self.groups.contains_key(&g) => {
+                self.orphans.remove(&g);
+                self.apply(&r);
+                for p in self.early.remove(&g).unwrap_or_default() {
+                    self.apply(&p);
+                }
+            }
+            _ if self.broken.contains(&g) => {}
+            _ if !self.groups.contains_key(&g) => {
+                self.orphans.insert(g);
+                self.keep_early(r);
+            }
+            _ => self.apply(&r),
+        }
+    }
+
+    /// Keeps an entry or a truncation of a group that does not exist yet for its base, without
+    /// the entries its newest durable snapshot covers.
+    fn keep_early(&mut self, r: WalRecord) {
+        let WalRecord { group, batch_seq, flags, payload } = r;
+        let payload = match payload {
+            WalPayload::Entries { first_index, entries } => {
+                let covered = self.snaps.get(&group).map_or(0, |&(index, _)| index);
+                // Entries `first_index..=covered` are in the snapshot.
+                let drop = if covered >= first_index { covered - first_index + 1 } else { 0 };
+                let drop = usize::try_from(drop).unwrap_or(usize::MAX).min(entries.len());
+                if drop == entries.len() {
+                    return;
+                }
+                let entries = entries.into_iter().skip(drop).collect();
+                WalPayload::Entries { first_index: first_index + drop as u64, entries }
+            }
+            truncate @ WalPayload::Truncate { .. } => truncate,
+            _ => return,
+        };
+        self.early.entry(group).or_default().push(WalRecord { group, batch_seq, flags, payload });
+    }
+
+    /// Applies a record to its group. Entries its newest durable snapshot covers go at once.
+    fn apply(&mut self, r: &WalRecord) {
+        let g = r.group;
+        if replay(&mut self.groups, r, self.snaps).is_err() {
+            self.broken.insert(g);
+            return;
+        }
+        if matches!(r.payload, WalPayload::Entries { .. })
+            && let Some(&(index, term)) = self.snaps.get(&g)
+            && let Some(log) = self.groups.get_mut(&g)
+            && index > log.snapshot_index
+            && log.last_index() >= index
+        {
+            log.compact(index, term);
+        }
+    }
+
+    /// The groups, or an error if a record did not follow its group and no deletion excused it.
+    fn finish(self) -> Result<BTreeMap<GroupId, GroupLog>, &'static str> {
+        if self.orphans.is_empty() && self.broken.is_empty() {
+            Ok(self.groups)
+        } else {
+            Err("records that do not follow their group")
+        }
+    }
+}
+
+/// Replays `records` in order ([`Replay`]).
+#[cfg(test)]
 fn replay_all(
     records: &[WalRecord],
     snaps: &BTreeMap<GroupId, (u64, u64)>,
 ) -> Result<BTreeMap<GroupId, GroupLog>, &'static str> {
-    let mut first_base: BTreeMap<GroupId, usize> = BTreeMap::new();
-    for (i, r) in records.iter().enumerate() {
-        if matches!(r.payload, WalPayload::GroupCreate { .. } | WalPayload::Checkpoint { .. }) {
-            first_base.entry(r.group).or_insert(i);
-        }
+    let mut replay = Replay::new(snaps);
+    for r in records {
+        replay.push(r.clone());
     }
-    // A record of a life of its group that ends in a `GroupDelete` (no `GroupCreate` between
-    // them) describes nothing that survives: the deletion removed the group's snapshots, and once
-    // it was durable the segments with the group's base or entries could go, so what is left of
-    // that life may have gaps. Only the deletion itself is replayed.
-    let mut ends_deleted = vec![false; records.len()];
-    let mut next_is_delete: BTreeMap<GroupId, bool> = BTreeMap::new();
-    for (i, r) in records.iter().enumerate().rev() {
-        ends_deleted[i] = next_is_delete.get(&r.group) == Some(&true);
-        match r.payload {
-            WalPayload::GroupDelete => {
-                next_is_delete.insert(r.group, true);
-            }
-            WalPayload::GroupCreate { .. } => {
-                next_is_delete.insert(r.group, false);
-            }
-            _ => {}
-        }
-    }
-    let mut groups: BTreeMap<GroupId, GroupLog> = BTreeMap::new();
-    let mut early: BTreeMap<GroupId, Vec<&WalRecord>> = BTreeMap::new();
-    for (i, r) in records.iter().enumerate() {
-        let g = r.group;
-        if ends_deleted[i] && !matches!(r.payload, WalPayload::GroupDelete) {
-            continue;
-        }
-        let before_base = first_base.get(&g).is_some_and(|&b| i < b) && !groups.contains_key(&g);
-        if before_base {
-            early.entry(g).or_default().push(r);
-            continue;
-        }
-        replay(&mut groups, r, snaps)?;
-        if first_base.get(&g) == Some(&i)
-            && let (Some(pending), WalPayload::Checkpoint { .. }) = (early.remove(&g), &r.payload)
-        {
-            for p in pending {
-                if matches!(p.payload, WalPayload::Entries { .. } | WalPayload::Truncate { .. }) {
-                    replay(&mut groups, p, snaps)?;
-                }
-            }
-        }
-    }
-    Ok(groups)
+    replay.finish()
 }
 
 /// Applies a WAL record to the in-memory logs. Error if the record is inconsistent with the state
@@ -708,7 +804,14 @@ fn replay(
             }
             // Entries already covered by a newer snapshot: the extra ones are dropped.
             let skip = new.iter().take_while(|e| e.index <= log.snapshot_index).count();
-            log.append(&new[skip..])?;
+            // Entries the log already has with the same term are the same entries: a group whose
+            // tail was carried forward to let the old segments go writes it again
+            // ([`CoreStore`]'s release). A live overwrite always writes its `TRUNCATE` first.
+            let same = new[skip..]
+                .iter()
+                .take_while(|e| e.index <= log.last_index() && log.term(e.index) == Some(e.term))
+                .count();
+            log.append(&new[skip + same..])?;
         }
         WalPayload::HardState { term, vote, commit } => {
             let log = groups.get_mut(&g).ok_or("nonexistent group")?;
@@ -762,5 +865,95 @@ mod tests {
         // Nor does a deletion earlier in the WAL excuse records after it.
         let after = vec![rec(9, WalPayload::GroupDelete), rec(9, entries(1))];
         assert!(replay_all(&after, &BTreeMap::new()).is_err());
+        // A gap in a life that a later deletion ends is excused; without the deletion it is not.
+        let gap = vec![rec(5, WalPayload::GroupCreate { conf: Bytes::new() }), rec(5, entries(3))];
+        assert!(replay_all(&gap, &BTreeMap::new()).is_err());
+        let mut deleted = gap.clone();
+        deleted.push(rec(5, WalPayload::GroupDelete));
+        assert!(replay_all(&deleted, &BTreeMap::new()).expect("excused").is_empty());
+        // A new life does not excuse it.
+        let mut again = gap;
+        again.push(rec(5, WalPayload::GroupCreate { conf: Bytes::new() }));
+        assert!(replay_all(&again, &BTreeMap::new()).is_err());
+    }
+
+    fn checkpoint(snapshot_index: u64) -> WalPayload {
+        WalPayload::Checkpoint {
+            term: 1,
+            vote: 0,
+            commit: 0,
+            snapshot_index,
+            snapshot_term: 1,
+            last_truncate: 0,
+            conf: Bytes::new(),
+        }
+    }
+
+    #[test]
+    fn a_tail_carried_forward_replays_as_the_same_entries() {
+        let records = vec![
+            rec(4, WalPayload::GroupCreate { conf: Bytes::new() }),
+            rec(4, entries(1)),
+            rec(4, entries(2)),
+            // The carried tail: a checkpoint and the same entries again.
+            rec(4, checkpoint(0)),
+            rec(4, WalPayload::Entries { first_index: 1, entries: vec![one(), one()] }),
+            rec(4, entries(3)),
+        ];
+        let groups = replay_all(&records, &BTreeMap::new()).expect("a valid WAL");
+        let log = &groups[&GroupId(4)];
+        assert_eq!((log.last_index(), log.last_truncate), (3, 0));
+        // Its base released: the old entries wait for the checkpoint and the carry follows them.
+        let groups = replay_all(&records[1..], &BTreeMap::new()).expect("a valid WAL");
+        assert_eq!(groups[&GroupId(4)].last_index(), 3);
+    }
+
+    /// Crash simulation, seed 37: a plain checkpoint, then entries of segments whose earlier
+    /// entries went because a later carry was durable, then the carry. The group starts again
+    /// from the carry instead of failing on the gap.
+    #[test]
+    fn a_carried_tail_is_the_whole_group_whatever_came_before() {
+        let carry = WalRecord { flags: FLAG_CARRY, ..rec(3, checkpoint(55)) };
+        let records = vec![
+            rec(3, checkpoint(55)),
+            rec(3, entries(79)),
+            carry.clone(),
+            rec(3, WalPayload::Entries { first_index: 56, entries: vec![one(); 30] }),
+        ];
+        let groups = replay_all(&records, &BTreeMap::new()).expect("a valid WAL");
+        assert_eq!((groups[&GroupId(3)].first_index(), groups[&GroupId(3)].last_index()), (56, 85));
+        // Without the carry the gap is corruption.
+        assert!(replay_all(&records[..2], &BTreeMap::new()).is_err());
+        // An empty tail: the checkpoint alone.
+        let groups = replay_all(&[rec(3, entries(2)), carry], &BTreeMap::new()).expect("valid");
+        assert_eq!(groups[&GroupId(3)].last_index(), 55);
+    }
+
+    #[test]
+    fn entries_a_durable_snapshot_covers_go_as_they_are_replayed() {
+        let snaps = BTreeMap::from([(GroupId(6), (2, 1))]);
+        // Waiting for the base, and after it.
+        let records = vec![
+            rec(6, entries(1)),
+            rec(6, entries(2)),
+            rec(6, entries(3)),
+            rec(6, checkpoint(0)),
+            rec(6, entries(4)),
+        ];
+        let groups = replay_all(&records, &snaps).expect("a valid WAL");
+        let log = &groups[&GroupId(6)];
+        assert_eq!((log.snapshot_index, log.first_index(), log.last_index()), (2, 3, 4));
+        let records = vec![
+            rec(6, WalPayload::GroupCreate { conf: Bytes::new() }),
+            rec(6, entries(1)),
+            rec(6, entries(2)),
+            rec(6, entries(3)),
+        ];
+        let groups = replay_all(&records, &snaps).expect("a valid WAL");
+        assert_eq!((groups[&GroupId(6)].snapshot_index, groups[&GroupId(6)].last_index()), (2, 3));
+    }
+
+    fn one() -> WalEntry {
+        WalEntry { term: 1, kind: EntryKind::Normal, data: Bytes::from_vec(vec![1]) }
     }
 }

@@ -30,7 +30,7 @@ use teseladb_types::{Bytes, Durability, Nanos};
 use crate::config::StorageConfig;
 use crate::disk::{FileId, IoDone, IoErrno, IoOp};
 use crate::error::StorageError;
-use crate::format::wal::{WalEntry, WalPayload, WalRecord, record_len};
+use crate::format::wal::{FLAG_CARRY, WalEntry, WalPayload, WalRecord, record_len};
 use crate::group_log::{GroupLog, HardState, LogEntry, LogGap, SnapshotMeta};
 use crate::metrics::StorageMetrics;
 use crate::release::{ReleaseFloors, ReleaseProvider};
@@ -80,6 +80,8 @@ struct OpenBatch {
     bytes: u64,
     strict: bool,
     opened_at: Option<Nanos>,
+    /// Groups whose tail this batch writes again ([`CoreStore`]'s release).
+    carries: Vec<GroupId>,
 }
 
 impl OpenBatch {
@@ -117,6 +119,14 @@ pub(crate) struct SnapFile {
 /// Snapshots kept per group.
 pub const SNAPSHOTS_KEPT: usize = 2;
 
+/// The WAL writes again the tail of a group that holds its oldest segment once it has this many
+/// segments besides the one made ahead (the oldest, one more and the active one).
+pub const CARRY_AFTER_SEGMENTS: usize = 3;
+
+/// A group's tail is written again only if its entries take at most this share of a segment: a
+/// larger tail is a busy group's, which its next snapshot covers.
+pub const CARRY_SHARE: u64 = 16;
+
 /// State of an operation within a phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpState {
@@ -149,6 +159,8 @@ struct InFlight {
     /// It only writes the WAL in its current segment and syncs it: it may go out while the
     /// batches before it wait for their syncs.
     appends_only: bool,
+    /// Groups whose tail it writes again, with the segment it writes it in.
+    carries: Vec<(GroupId, u64)>,
 }
 
 impl InFlight {
@@ -192,6 +204,12 @@ pub struct CoreStore {
     floors: ReleaseFloors,
     /// Groups with a `GROUP_CHECKPOINT` already requested so that a segment can be released.
     checkpoint_pending: std::collections::BTreeSet<GroupId>,
+    /// Per group, the WAL segment where its whole tail was written again, durable: the segments
+    /// before it hold nothing the group still needs.
+    carried: BTreeMap<GroupId, u64>,
+    /// The oldest and the active segment when the holders of the oldest were last looked at: a
+    /// tail is written again at most once per pair.
+    carry_checked: Option<(u64, u64)>,
     /// Maintenance operations (delete old WAL segments and snapshots), in the order asked.
     chores: VecDeque<Chore>,
     /// The last batch that is durable, with every batch before it.
@@ -245,6 +263,8 @@ impl CoreStore {
             snap_pending: HashMap::new(),
             floors: ReleaseFloors::default(),
             checkpoint_pending: std::collections::BTreeSet::new(),
+            carried: BTreeMap::new(),
+            carry_checked: None,
             chores: VecDeque::new(),
             durable_seq: first_batch.max(1) - 1,
             metrics: StorageMetrics::default(),
@@ -387,6 +407,15 @@ impl CoreStore {
         }
         self.snap_pending.remove(&g);
         self.checkpoint_pending.remove(&g);
+        self.carried.remove(&g);
+        // A tail on its way belongs to this life: a new group with the same id has its own.
+        self.open.carries.retain(|c| *c != g);
+        for b in &mut self.queued {
+            b.carries.retain(|c| *c != g);
+        }
+        for f in &mut self.inflight {
+            f.carries.retain(|(c, _)| *c != g);
+        }
         self.floors.forget(g);
         for f in self.snap_files.remove(&g).unwrap_or_default() {
             self.push_maintenance(IoOp::Remove { path: f.path });
@@ -591,6 +620,9 @@ impl CoreStore {
             self.wal.push(r);
         }
         let wal = self.wal.close_batch(seq, &mut alloc, now_ms);
+        let written_in = *self.wal.segments.keys().next_back().expect("active segment");
+        let carries: Vec<(GroupId, u64)> =
+            batch.carries.into_iter().map(|g| (g, written_in)).collect();
         if let Some(spare) = wal.spare_created {
             self.chores.push_back(Chore {
                 after: seq,
@@ -636,6 +668,7 @@ impl CoreStore {
             started_at: now,
             opened_at: batch.opened_at.or(Some(now)),
             appends_only,
+            carries,
         });
         true
     }
@@ -754,6 +787,13 @@ impl CoreStore {
         for t in f.tickets {
             self.ready.tickets.push((t, Ok(())));
         }
+        for (g, segment) in f.carries {
+            // A group deleted meanwhile has nothing to carry.
+            if self.groups.contains_key(&g) {
+                let from = self.carried.entry(g).or_insert(0);
+                *from = (*from).max(segment);
+            }
+        }
         self.maybe_release_wal();
     }
 
@@ -793,21 +833,13 @@ impl CoreStore {
         let active = *self.wal.segments.keys().next_back().expect("active segment");
         let mut release = Vec::new();
         let mut checkpoints = Vec::new();
+        let mut blocked = None;
         for (&seq, seg) in &self.wal.segments {
             if seq == active {
                 break;
             }
-            let covered = seg.groups.iter().all(|(g, &max)| match self.groups.get(g) {
-                None => true,
-                Some(log) => {
-                    let floor = self.floors.floor(*g);
-                    // Faulty variant: releases what the LSM has not flushed.
-                    #[cfg(teseladb_bug = "release_log_before_flush")]
-                    let floor: Option<u64> = floor.and(None);
-                    max <= log.snapshot_index.min(floor.unwrap_or(u64::MAX))
-                }
-            });
-            if !covered {
+            if !seg.groups.iter().all(|(g, &max)| self.covers(*g, seq, max)) {
+                blocked = Some(seq);
                 break;
             }
             let holders: Vec<GroupId> =
@@ -846,11 +878,106 @@ impl CoreStore {
             self.push_maintenance(IoOp::Remove { path: crate::paths::wal_segment(self.core, seq) });
             self.push_maintenance(IoOp::SyncDir { path: crate::paths::wal_dir(self.core) });
         }
+        // A carry from the oldest segment on says nothing any more.
+        let oldest = *self.wal.segments.keys().next().expect("active segment");
+        self.carried.retain(|_, from| *from > oldest);
+        if let Some(seq) = blocked {
+            self.carry_holders(seq, active);
+        }
         // A checkpoint stops being pending once the group's base is already in the active segment
         // (or the group no longer exists).
         let segments = &self.wal.segments;
         self.checkpoint_pending
             .retain(|g| segments.iter().any(|(s, seg)| *s != active && seg.bases.contains(g)));
+    }
+
+    /// Whether segment `seq` holds nothing group `g` still needs, its entries there reaching
+    /// `max`: the group is gone, its tail was written again in a later segment, or its snapshot
+    /// and the floor of its providers cover them.
+    fn covers(&self, g: GroupId, seq: u64, max: u64) -> bool {
+        let Some(log) = self.groups.get(&g) else {
+            return true;
+        };
+        if self.carried.get(&g).is_some_and(|&from| from > seq) {
+            return true;
+        }
+        let floor = self.floors.floor(g);
+        // Faulty variant: releases what the LSM has not flushed.
+        #[cfg(teseladb_bug = "release_log_before_flush")]
+        let floor: Option<u64> = floor.and(None);
+        max <= log.snapshot_index.min(floor.unwrap_or(u64::MAX))
+    }
+
+    /// Writes again in the open batch, with a checkpoint, the tail of each group that holds the
+    /// oldest segment `seq` when that tail is small, every entry above its snapshot with its data
+    /// (production, dev shared cluster, 28-11-2026: a range with six entries past its snapshot,
+    /// of leaders whose terms never committed them, wrote nothing more and so never took another
+    /// snapshot; its entries in the oldest segment held the WAL until it had 795 segments and the
+    /// node could not recover within its memory). Once that batch is durable the older segments
+    /// hold nothing of the group. A large tail is a busy group's, which its next snapshot covers.
+    /// Looked at once per pair of oldest and active segment, so a tail goes again at most once
+    /// per segment the WAL fills.
+    fn carry_holders(&mut self, seq: u64, active: u64) {
+        if self.wal.segments.len() < CARRY_AFTER_SEGMENTS
+            || self.carry_checked == Some((seq, active))
+        {
+            return;
+        }
+        self.carry_checked = Some((seq, active));
+        let Some(seg) = self.wal.segments.get(&seq) else {
+            return;
+        };
+        let holders: Vec<GroupId> = seg
+            .groups
+            .iter()
+            .filter(|(g, max)| !self.covers(**g, seq, **max))
+            .map(|(g, _)| *g)
+            .collect();
+        let most = self.cfg.wal_segment_size / CARRY_SHARE;
+        for g in holders {
+            let Some(log) = self.groups.get(&g) else { continue };
+            // Entries whose data went live only in the WAL until a snapshot covers them.
+            if log.shed_index() > 0 {
+                continue;
+            }
+            let (first, end) = (log.first_index(), log.last_index() + 1);
+            let Ok(tail) = log.entries(first, end, most) else { continue };
+            let bytes: u64 = tail.iter().map(|e| e.data.len() as u64).sum();
+            if tail.len() as u64 != end - first || bytes > most {
+                continue;
+            }
+            let entries: Vec<WalEntry> = tail
+                .iter()
+                .map(|e| WalEntry { term: e.term, kind: e.kind, data: e.data.clone() })
+                .collect();
+            let checkpoint = WalPayload::Checkpoint {
+                term: log.hard.term,
+                vote: log.hard.vote,
+                commit: log.hard.commit,
+                snapshot_index: log.snapshot_index,
+                snapshot_term: log.snapshot_term,
+                last_truncate: log.last_truncate,
+                conf: log.conf.clone(),
+            };
+            // The checkpoint and its entries go in one batch: recovery takes the tail from them.
+            let tail =
+                (!entries.is_empty()).then(|| WalPayload::Entries { first_index: first, entries });
+            let room = record_len(checkpoint.body_len())
+                + tail.as_ref().map_or(0, |t| record_len(t.body_len()));
+            self.ensure_room(room as u64);
+            self.open.bytes += room as u64;
+            let seq = self.open.seq;
+            let carry =
+                WalRecord { group: g, batch_seq: seq, flags: FLAG_CARRY, payload: checkpoint };
+            self.open.wal.push(carry);
+            if let Some(payload) = tail {
+                self.open.wal.push(WalRecord { group: g, batch_seq: seq, flags: 0, payload });
+            }
+            self.checkpoint_pending.insert(g);
+            self.open.carries.push(g);
+            self.open.opened_at.get_or_insert(self.now);
+            self.metrics.carried_tails += 1;
+        }
     }
 
     /// Sets the highest index of group `g` that `provider` no longer needs, or `None` when it
@@ -917,6 +1044,10 @@ impl CoreStore {
             .iter()
             .filter_map(|(g, &max)| {
                 let log = self.groups.get(g)?;
+                // Its tail was written again in a later segment: it holds nothing here.
+                if self.carried.get(g).is_some_and(|&from| from > oldest.seq) {
+                    return None;
+                }
                 let behind_snapshot = max > log.snapshot_index;
                 let behind_floor = self.floors.floor(*g).is_some_and(|f| max > f);
                 (behind_snapshot || behind_floor).then_some(WalHolder {

@@ -34,7 +34,9 @@ pub fn run_until_crash_traced(
     let mut s = CoreStore::recover(&cfg, 0, disk).expect("recovery without corruption").0;
     let mut now = Nanos::ZERO;
     let mut in_flight_entries: InFlight = HashMap::new();
-    for g in 0..GROUPS {
+    // Groups `0..GROUPS` take snapshots; group `GROUPS` writes now and then and never does, so
+    // its few entries hold the oldest segments until the WAL writes them again.
+    for g in 0..=GROUPS {
         if s.group(GroupId(g)).is_none() {
             s.create_group(GroupId(g), Bytes::new(), Durability::Strict)
                 .expect("create_group succeeds");
@@ -45,7 +47,7 @@ pub fn run_until_crash_traced(
     loop {
         // Queue some work.
         if rng.chance(0.8) {
-            let g = rng.range(0, GROUPS);
+            let g = if rng.chance(0.02) { GROUPS } else { rng.range(0, GROUPS) };
             let first = s.group(GroupId(g)).expect("group succeeds").last_index() + 1;
             let n = rng.range(1, 4);
             let new: Vec<LogEntry> = (0..n)

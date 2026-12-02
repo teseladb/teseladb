@@ -653,16 +653,41 @@ impl LogState {
         let w = self.wals.get(&(core, wal)).ok_or(IoErrno::NotFound)?;
         let len = usize::try_from(w.len).map_err(|_| IoErrno::Io)?;
         let mut out = vec![0u8; len];
-        let parts: Vec<(u64, Extent)> = w.extents.iter().map(|(s, e)| (*s, *e)).collect();
-        for (s, e) in parts {
-            let at = usize::try_from(s).map_err(|_| IoErrno::Io)?;
+        // Where each extent with data is in the log: (file, position, offset in the segment,
+        // bytes). The padding of each batch is a `FILL`, written here at once.
+        let mut pieces: Vec<(u64, u64, usize, usize)> = Vec::with_capacity(w.extents.len() / 2);
+        for (s, e) in &w.extents {
+            let at = usize::try_from(*s).map_err(|_| IoErrno::Io)?;
             let end = usize::try_from(e.end).map_err(|_| IoErrno::Io)?;
-            if let Some(b) = e.fill {
-                out[at..end].fill(b);
-                continue;
+            match e.fill {
+                Some(b) => out[at..end].fill(b),
+                None => pieces.push((e.file, e.pos, at, end - at)),
             }
-            let data = self.read_at(disk, e.file, e.pos, e.end - s)?;
-            out[at..at + data.len()].copy_from_slice(&data);
+        }
+        // The extents of consecutive batches lie together in the records that wrote them: one
+        // read takes those within [`COPY_GAP`] of each other, up to [`COPY_READ`] bytes, as a
+        // copy forward does. One read per extent made a segment of 2,000 batches cost 2,000
+        // reads, and a node with 795 segments half an hour to recover (2-12-2026).
+        pieces.sort_unstable();
+        let mut i = 0;
+        while i < pieces.len() {
+            let (file, start, ..) = pieces[i];
+            let mut end = start + pieces[i].3 as u64;
+            let mut j = i + 1;
+            while let Some(&(f, pos, _, n)) = pieces.get(j) {
+                let to = pos + n as u64;
+                if f != file || pos > end + COPY_GAP || to.max(end) - start > COPY_READ {
+                    break;
+                }
+                end = end.max(to);
+                j += 1;
+            }
+            let data = self.read_at(disk, file, start, end - start)?;
+            for &(_, pos, at, n) in &pieces[i..j] {
+                let from = usize::try_from(pos - start).map_err(|_| IoErrno::Io)?;
+                out[at..at + n].copy_from_slice(&data[from..from + n]);
+            }
+            i = j;
         }
         Ok(out)
     }
