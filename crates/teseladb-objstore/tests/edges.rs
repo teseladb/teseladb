@@ -302,6 +302,39 @@ fn each_operation_of_the_folder_store_is_its_file_action() {
     );
 }
 
+/// Drivers' battery, 1-12-2026: three nodes wrote to one shared folder, each counting its
+/// temporary files from 1, so two of them wrote `tmp-1` at once and one renamed the other's bytes
+/// into its object (a checksum of the other node's file) while the other's rename found nothing.
+#[test]
+fn writers_of_one_folder_never_share_a_temporary_file_or_an_upload() {
+    let put = Op::Put { key: "k".into(), body: vec![1] };
+    let create = Op::CreateUpload { key: "k".into() };
+    let temp_of = |store: &mut LocalStore| match store.action(&put) {
+        Ok(FileAction::Write { temp, .. }) => temp,
+        other => panic!("{other:?}"),
+    };
+    let upload_of = |store: &mut LocalStore| match store.action(&create) {
+        Ok(FileAction::Answer(Reply::Upload { upload_id })) => upload_id,
+        other => panic!("{other:?}"),
+    };
+    let (mut a, mut b) =
+        (LocalStore::for_writer("/archive", 1), LocalStore::for_writer("/archive", 2));
+    assert_ne!(temp_of(&mut a), temp_of(&mut b));
+    let (ua, ub) = (upload_of(&mut a), upload_of(&mut b));
+    assert_ne!(ua, ub);
+    // An upload's identifier stays digits, which the store asks of the uploads it started.
+    for id in [&ua, &ub] {
+        assert!(id.bytes().all(|c| c.is_ascii_digit()), "{id}");
+        let abort = Op::AbortUpload { key: "k".into(), upload_id: id.clone() };
+        assert!(matches!(a.action(&abort), Ok(FileAction::RemoveAll { .. })), "{id}");
+    }
+    // Writer 1's second name is not writer 11's first: the writer's number has a fixed width.
+    let mut eleven = LocalStore::for_writer("/archive", 11);
+    let mut one = LocalStore::for_writer("/archive", 1);
+    let _ = temp_of(&mut one);
+    assert_ne!(temp_of(&mut one), temp_of(&mut eleven));
+}
+
 #[test]
 fn the_folder_store_reads_each_result_and_refuses_one_that_does_not_answer() {
     let store = LocalStore::new("/archive");

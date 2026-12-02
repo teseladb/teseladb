@@ -91,6 +91,11 @@ pub enum FileResult {
 #[derive(Clone, Debug)]
 pub struct LocalStore {
     root: String,
+    /// The number of this writer of the folder, which its temporary files and uploads carry:
+    /// several nodes (and several stores of one node) write to one shared folder, and two that
+    /// counted from 1 alike wrote the same `tmp-1` and moved each other's bytes into their
+    /// objects. `None`: the names carry the count alone (a store with one writer).
+    writer: Option<u64>,
     /// The next number of an upload or of a temporary file.
     next: u64,
 }
@@ -108,7 +113,25 @@ impl LocalStore {
     /// The store on folder `root`, an absolute path.
     #[must_use]
     pub fn new(root: &str) -> LocalStore {
-        LocalStore { root: root.trim_end_matches('/').to_owned(), next: 0 }
+        LocalStore { root: root.trim_end_matches('/').to_owned(), writer: None, next: 0 }
+    }
+
+    /// The store on folder `root` for writer `writer`, a number no other writer of the folder
+    /// uses: its temporary files and uploads are named after it, so writers that share the
+    /// folder never take each other's.
+    #[must_use]
+    pub fn for_writer(root: &str, writer: u64) -> LocalStore {
+        LocalStore { writer: Some(writer), ..LocalStore::new(root) }
+    }
+
+    /// The next number of an upload or a temporary file, with the writer's number before it.
+    fn next_name(&mut self) -> String {
+        self.next += 1;
+        match self.writer {
+            // Digits only, as an upload's identifier is: the writer's number has a fixed width.
+            Some(w) => format!("{w:020}{}", self.next),
+            None => self.next.to_string(),
+        }
     }
 
     /// Its folder: a store whose folder is not there does not answer (an object missing from a
@@ -131,8 +154,8 @@ impl LocalStore {
     }
 
     fn temp(&mut self) -> String {
-        self.next += 1;
-        format!("{}/{WORK}/tmp-{}", self.root, self.next)
+        let name = self.next_name();
+        format!("{}/{WORK}/tmp-{name}", self.root)
     }
 
     fn upload_dir(&self, upload_id: &str) -> Result<String, ObjError> {
@@ -161,8 +184,7 @@ impl LocalStore {
             Op::Delete { key } => FileAction::Remove { path: self.path(key)? },
             Op::CreateUpload { key } => {
                 self.path(key)?;
-                self.next += 1;
-                FileAction::Answer(Reply::Upload { upload_id: self.next.to_string() })
+                FileAction::Answer(Reply::Upload { upload_id: self.next_name() })
             }
             Op::UploadPart { key, upload_id, part, body } => {
                 self.path(key)?;

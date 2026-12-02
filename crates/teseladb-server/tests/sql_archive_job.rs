@@ -45,6 +45,10 @@ fn main() {
                 "a_released_time_series_freezes_and_hides_its_buckets_by_their_last_measurement",
                 a_released_time_series_freezes_and_hides_its_buckets_by_their_last_measurement,
             ),
+            (
+                "a_release_archives_and_releases_the_documents_of_every_partition",
+                a_release_archives_and_releases_the_documents_of_every_partition,
+            ),
             ("a_write_does_not_see_a_released_document", a_write_does_not_see_a_released_document),
             (
                 "an_index_plan_over_a_released_window_takes_the_entries_of_its_files",
@@ -235,7 +239,12 @@ fn node(name: &str) -> (Node, std::path::PathBuf) {
 /// administration port.
 #[cfg(target_os = "linux")]
 fn node_on(dir: &std::path::Path, admin: bool) -> Node {
-    let mut cfg: NodeConfig = config(Vec::new());
+    node_with(dir, admin, config(Vec::new()))
+}
+
+/// [`node_on`] from `cfg`.
+#[cfg(target_os = "linux")]
+fn node_with(dir: &std::path::Path, admin: bool, mut cfg: NodeConfig) -> Node {
     if admin {
         cfg.admin_listen = Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
     }
@@ -532,6 +541,50 @@ fn the_reads_of_a_released_window_take_its_files() {
     forget(&dir);
     let r = c.run("app", Document::new().with("find", "events"));
     assert_eq!(code(&r), Some(Value::Int32(347)), "{r:?}");
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 025 FR-061, FR-065 on a node of four cores, whose new collections are spread over four
+/// partitions (003 FR-012, D-186), each with its own collection number and range: the job archives
+/// and releases the documents of every partition, not only those under the collection's first
+/// number (drivers' battery `archive-release`, 1-12-2026: on the three-node cluster the job froze
+/// and read the first partition alone, wrote a file of no rows and released nothing).
+#[cfg(target_os = "linux")]
+fn a_release_archives_and_releases_the_documents_of_every_partition() {
+    let dir = std::env::temp_dir().join(format!("teseladb-archive-parts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let node = node_with(&dir, false, NodeConfig { cores: Some(4), ..config(Vec::new()) });
+    let mut c = Client::new(&node);
+    // Created by `create`, as the battery does: a collection an insert creates is not spread.
+    let r = c.run("app", Document::new().with("create", "events"));
+    assert!(ok(&r), "{r:?}");
+    seed(&mut c, "events");
+    rule(&mut c, "events", true);
+    archived(&mut c, "events", 5);
+    let r = released(&mut c, "events");
+    assert_eq!(count(&r, "n"), 0, "{r:?}");
+    // Each dated document is refused as a new one below the cut, whatever its partition, and read
+    // from the files with the local ones.
+    for id in 0..5 {
+        let r = c.run(
+            "app",
+            Document::new().with("delete", "events").with(
+                "deletes",
+                vec![Value::Document(
+                    Document::new().with("q", Document::new().with("_id", id)).with("limit", 1_i32),
+                )],
+            ),
+        );
+        assert_eq!(write_error_code(&r), None, "{id}: {r:?}");
+        assert_eq!(count(&r, "n"), 0, "the released document {id} is not seen by a write: {r:?}");
+    }
+    assert_eq!(found(&mut c, Document::new().with("find", "events")), 7);
+    let dated = Document::new()
+        .with("t", Document::new().with("$lt", Value::DateTime(JAN_2020 + 31 * DAY)));
+    let filter = Document::new().with("find", "events").with("filter", dated);
+    assert_eq!(found(&mut c, filter), 5);
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);
 }
