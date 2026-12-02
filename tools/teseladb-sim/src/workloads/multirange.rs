@@ -667,6 +667,15 @@ impl MultiRangeWorkload {
                 // the merge is given up.
                 self.start_merge(w, now);
             }
+        } else if self.profile.adverse
+            && self.split.is_none()
+            && self.merge.is_some()
+            && self.table.len() < self.profile.max_ranges
+        {
+            // A merge that runs alone gets a split of another range at once: a merge takes 300 to
+            // 400 ms without faults, less than the wait for the next resize (200 ms to 1.2 s), and
+            // a split drawn only then rarely overlapped it (007 T036).
+            self.start_split(w);
         }
         if self.split.is_some() && self.merge.is_some() && !self.overlapping {
             self.overlaps += 1;
