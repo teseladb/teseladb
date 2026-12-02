@@ -61,6 +61,49 @@ fn types_are_equal_only_with_runs_of_the_same_nulls_and_unions_of_the_same_mode_
     assert!(!union(UnionMode::Sparse, 2).equals_datatype(&union(UnionMode::Sparse, 3)));
 }
 
+/// A map type of keys `key`, values nullable as told, keys with `metadata`, sorted as told.
+fn map_of(key: DataType, nullable: bool, metadata: bool, sorted: bool) -> DataType {
+    let mut key = Field::new("key", key, false);
+    if metadata {
+        key = key.with_metadata([("k".to_string(), "v".to_string())]);
+    }
+    let entries = Fields::from(vec![key, Field::new("value", DataType::Int32, nullable)]);
+    DataType::Map(Rc::new(Field::new("entries", DataType::Struct(entries), false)), sorted)
+}
+
+#[test]
+fn data_of_maps_and_unions_is_equal_only_with_the_same_entries_and_mode() {
+    use teseladb_columns::data::ArrayData;
+    let empty = |data_type: &DataType| ArrayData::new_null(data_type, 0);
+    let plain = map_of(DataType::Utf8, true, false, false);
+    assert_eq!(empty(&plain), empty(&plain));
+    for other in [
+        map_of(DataType::LargeUtf8, true, false, false),
+        map_of(DataType::Utf8, false, false, false),
+        map_of(DataType::Utf8, true, true, false),
+        map_of(DataType::Utf8, true, false, true),
+    ] {
+        assert_ne!(empty(&plain), empty(&other), "{other}");
+    }
+    assert_ne!(empty(&union(UnionMode::Sparse, 2)), empty(&union(UnionMode::Dense, 2)));
+}
+
+#[test]
+fn a_decimal_precision_past_the_widest_of_its_width_is_refused() {
+    use teseladb_columns::buffer::i256;
+    use teseladb_columns::data::decimal::*;
+    let error = validate_decimal32_precision(1, 10, 0).expect_err("past 9");
+    assert!(error.to_string().contains("Max precision of a Decimal32 is 9"), "{error}");
+    assert!(validate_decimal64_precision(1, 19, 0).is_err());
+    assert!(validate_decimal_precision(1, 39, 0).is_err());
+    assert!(validate_decimal256_precision(i256::from_i128(1), 77, 0).is_err());
+    assert!(!is_validate_decimal32_precision(1, 10));
+    assert!(!is_validate_decimal64_precision(1, 19));
+    assert!(!is_validate_decimal_precision(1, 39));
+    assert!(!is_validate_decimal256_precision(i256::from_i128(1), 77));
+    assert!(is_validate_decimal32_precision(99, 2));
+}
+
 #[test]
 fn a_nested_type_weighs_more_than_its_own_shape() {
     let shape = std::mem::size_of::<DataType>();
