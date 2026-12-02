@@ -1591,6 +1591,108 @@ mod tests {
         assert_eq!(unknown.variance()?, ScalarValue::Float64(None));
         Ok(())
     }
+
+    #[test]
+    fn an_exponential_with_a_positive_tail_lies_above_its_offset() -> Result<()> {
+        let exponential = Distribution::new_exponential(float(2.0), float(1.0), true)?;
+        assert_eq!(
+            exponential.range()?,
+            Interval::try_new(float(1.0), ScalarValue::Float64(None))?
+        );
+        let gaussian = Distribution::new_gaussian(float(0.0), float(1.0))?;
+        assert_eq!(gaussian.range()?, Interval::make_unbounded(&DataType::Float64)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_uniform_without_bounds_has_no_mean_and_no_variance() -> Result<()> {
+        let uniform = Distribution::new_uniform(Interval::make_unbounded(&DataType::Float64)?)?;
+        assert_eq!(uniform.mean()?, ScalarValue::Float64(None));
+        assert_eq!(uniform.variance()?, ScalarValue::Float64(None));
+        Ok(())
+    }
+
+    #[test]
+    fn a_certain_bernoulli_decides_a_combination_with_an_unknown_one() -> Result<()> {
+        let bernoulli = |p| match Distribution::new_bernoulli(p) {
+            Ok(Distribution::Bernoulli(bernoulli)) => bernoulli,
+            other => panic!("not a bernoulli distribution: {other:?}"),
+        };
+        let unknown = bernoulli(ScalarValue::Float64(None));
+        let never = bernoulli(float(0.0));
+        let always = bernoulli(float(1.0));
+        assert_eq!(combine_bernoullis(&Operator::And, &never, &unknown)?, never);
+        assert_eq!(combine_bernoullis(&Operator::And, &unknown, &never)?, never);
+        assert_eq!(combine_bernoullis(&Operator::Or, &always, &unknown)?, always);
+        assert_eq!(combine_bernoullis(&Operator::Or, &unknown, &always)?, always);
+        let half = bernoulli(float(0.5));
+        assert!(combine_bernoullis(&Operator::And, &half, &unknown)?.p_value().is_null());
+        assert!(combine_bernoullis(&Operator::Or, &unknown, &half)?.p_value().is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn comparisons_of_uniforms_give_the_probability_their_ranges_allow() -> Result<()> {
+        let int = |lower: i64, upper: i64| {
+            Distribution::new_uniform(
+                Interval::try_new(ScalarValue::Int64(Some(lower)), ScalarValue::Int64(Some(upper)))
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let p = |d: Distribution| d.mean().unwrap();
+        // Disjoint ranges: never equal, always different.
+        assert_eq!(
+            p(create_bernoulli_from_comparison(&Operator::Eq, &int(1, 2), &int(5, 6))?),
+            float(0.0)
+        );
+        assert_eq!(
+            p(create_bernoulli_from_comparison(&Operator::NotEq, &int(1, 2), &int(5, 6))?),
+            float(1.0)
+        );
+        // Overlapping ranges: 2 shared values of 4 * 4 pairs.
+        let ne = p(create_bernoulli_from_comparison(&Operator::NotEq, &int(1, 4), &int(3, 6))?);
+        assert_eq!(ne, float(1.0 - 2.0 / 16.0));
+        // An order decided by the ranges alone.
+        assert_eq!(
+            p(create_bernoulli_from_comparison(&Operator::Lt, &int(1, 2), &int(5, 6))?),
+            float(1.0)
+        );
+        assert_eq!(
+            p(create_bernoulli_from_comparison(&Operator::Gt, &int(1, 2), &int(5, 6))?),
+            float(0.0)
+        );
+        assert_eq!(
+            p(create_bernoulli_from_comparison(&Operator::LtEq, &int(1, 2), &int(5, 6))?),
+            float(1.0)
+        );
+        // Ranges without a count of values give no probability.
+        let open = Distribution::new_uniform(Interval::try_new(
+            ScalarValue::Int64(Some(1)),
+            ScalarValue::Int64(None),
+        )?)?;
+        assert!(p(create_bernoulli_from_comparison(&Operator::Eq, &open, &int(3, 6))?).is_null());
+        // Gaussians and other operators fall back to their ranges.
+        let gaussian = Distribution::new_gaussian(float(0.0), float(1.0))?;
+        assert!(
+            p(create_bernoulli_from_comparison(&Operator::Eq, &gaussian, &gaussian)?).is_null()
+        );
+        let error =
+            create_bernoulli_from_comparison(&Operator::Plus, &int(1, 2), &int(5, 6)).unwrap_err();
+        assert!(error.to_string().contains("comparison operator"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn other_operators_leave_the_moments_of_a_result_unknown() -> Result<()> {
+        let uniform = Distribution::new_uniform(Interval::try_new(float(0.0), float(2.0))?)?;
+        let gaussian = Distribution::new_gaussian(float(0.0), float(1.0))?;
+        assert!(compute_mean(&Operator::Modulo, &uniform, &uniform)?.is_null());
+        assert!(compute_median(&Operator::Multiply, &gaussian, &gaussian)?.is_null());
+        assert!(compute_median(&Operator::Multiply, &uniform, &uniform)?.is_null());
+        assert!(compute_variance(&Operator::Modulo, &uniform, &uniform)?.is_null());
+        Ok(())
+    }
 }
 
 use std::rc::Rc;

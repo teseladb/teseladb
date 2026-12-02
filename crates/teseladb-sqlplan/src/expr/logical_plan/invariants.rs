@@ -162,28 +162,21 @@ pub fn check_subquery_expr(
         }
         // Correlated scalar subquery must be aggregated to return at most one row
         if !subquery.outer_ref_columns.is_empty() {
-            match strip_inner_query(inner_plan) {
-                LogicalPlan::Aggregate(agg) => {
-                    check_aggregation_in_scalar_subquery(inner_plan, agg)
-                }
-                LogicalPlan::Filter(Filter { input, .. })
-                    if matches!(input.as_ref(), LogicalPlan::Aggregate(_)) =>
-                {
-                    if let LogicalPlan::Aggregate(agg) = input.as_ref() {
-                        check_aggregation_in_scalar_subquery(inner_plan, agg)
-                    } else {
-                        Ok(())
-                    }
-                }
-                _ => {
-                    if inner_plan.max_rows().is_some_and(|max_row| max_row <= 1) {
-                        Ok(())
-                    } else {
-                        plan_err!(
-                            "Correlated scalar subquery must be aggregated to return at most one row"
-                        )
-                    }
-                }
+            // The aggregation of the subquery, at its top or under its top filter.
+            let aggregate = match strip_inner_query(inner_plan) {
+                LogicalPlan::Aggregate(agg) => Some(agg),
+                LogicalPlan::Filter(Filter { input, .. }) => match input.as_ref() {
+                    LogicalPlan::Aggregate(agg) => Some(agg),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match aggregate {
+                Some(agg) => check_aggregation_in_scalar_subquery(inner_plan, agg),
+                None if inner_plan.max_rows().is_some_and(|max_row| max_row <= 1) => Ok(()),
+                None => plan_err!(
+                    "Correlated scalar subquery must be aggregated to return at most one row"
+                ),
             }?;
             match outer_plan {
                 LogicalPlan::Projection(_) | LogicalPlan::Filter(_) => Ok(()),

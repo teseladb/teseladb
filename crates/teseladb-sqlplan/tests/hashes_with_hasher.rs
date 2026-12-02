@@ -16,7 +16,9 @@ use teseladb_columns::array::{
 };
 use teseladb_columns::buffer::{NullBuffer, ScalarBuffer};
 use teseladb_columns::datatypes::{DataType, Field, UnionFields};
-use teseladb_sqlplan::common::hash_utils::{create_hashes_with_hasher, with_hashes_with_hasher};
+use teseladb_sqlplan::common::hash_utils::{
+    RandomState, create_hashes, create_hashes_with_hasher, with_hashes, with_hashes_with_hasher,
+};
 
 type Fixed = BuildHasherDefault<DefaultHasher>;
 
@@ -171,4 +173,71 @@ fn a_call_with_no_column_or_from_inside_another_is_refused() {
     })
     .expect_err("a call inside another");
     assert!(error.to_string().contains("cannot be called reentrantly"), "{error}");
+}
+
+/// The hashes of `arrays` with the node's keyed state.
+fn keyed(arrays: &[ArrayRef]) -> Vec<u64> {
+    let mut buffer = vec![0; arrays[0].len()];
+    create_hashes(arrays, &RandomState::with_seed(0), &mut buffer).expect("hashed");
+    buffer
+}
+
+/// Columns whose rows 0 and 2 are equal and row 1 differs, as `columns`, of the rarer layouts: dictionaries whose
+/// values hold a null (with and without null keys) and a union of rows of mixed kinds.
+fn rarer_columns() -> Vec<ArrayRef> {
+    let values: ArrayRef = Rc::new(StringArray::from(vec![Some("a"), Some("b"), None]));
+    let keys_with_nulls =
+        teseladb_columns::array::Int8Array::from(vec![Some(0), Some(1), Some(0), None, Some(2)]);
+    let keys = teseladb_columns::array::Int8Array::from(vec![0, 1, 0, 2, 2]);
+    let union_fields = UnionFields::try_new(
+        vec![0, 1],
+        vec![Field::new("i", DataType::Int32, true), Field::new("s", DataType::Utf8, true)],
+    )
+    .expect("union fields");
+    let mixed = UnionArray::try_new(
+        union_fields,
+        ScalarBuffer::from(vec![0i8, 1, 0, 1, 0]),
+        None,
+        vec![
+            Rc::new(Int32Array::from(vec![Some(5), None, Some(5), None, Some(6)])) as ArrayRef,
+            Rc::new(StringArray::from(vec![None, Some("x"), None, Some("y"), None])) as ArrayRef,
+        ],
+    )
+    .expect("a union");
+    vec![
+        Rc::new(
+            DictionaryArray::<Int8Type>::try_new(keys_with_nulls, Rc::clone(&values))
+                .expect("a dictionary"),
+        ),
+        Rc::new(DictionaryArray::<Int8Type>::try_new(keys, values).expect("a dictionary")),
+        Rc::new(mixed),
+    ]
+}
+
+#[test]
+fn the_keyed_state_hashes_equal_rows_alike_for_every_kind_of_column() {
+    let mut all = columns();
+    all.extend(rarer_columns());
+    for column in all {
+        let rows = column.len();
+        let alone = keyed(std::slice::from_ref(&column));
+        assert_eq!(alone[0], alone[2], "{}", column.data_type());
+        assert_ne!(alone[0], alone[1], "{}", column.data_type());
+        let same: ArrayRef = Rc::new(Int32Array::from(vec![7; rows]));
+        let after = keyed(&[same, Rc::clone(&column)]);
+        assert_eq!(after[0], after[2], "{}", column.data_type());
+        assert_ne!(after[0], after[1], "{}", column.data_type());
+        let given =
+            with_hashes([&column], &RandomState::with_seed(0), |h| Ok(h.to_vec())).expect("hashed");
+        assert_eq!(given, alone, "{}", column.data_type());
+    }
+    // An empty column hashes nothing, and a buffer grown past its bound is given back smaller.
+    let empty: ArrayRef = Rc::new(Int32Array::from(Vec::<i32>::new()));
+    let mut none: Vec<u64> = vec![];
+    assert!(
+        create_hashes([&empty], &RandomState::with_seed(0), &mut none).expect("hashed").is_empty()
+    );
+    let large: ArrayRef = Rc::new(Int32Array::from((0..600_000).collect::<Vec<i32>>()));
+    let count = with_hashes([&large], &RandomState::with_seed(0), |h| Ok(h.len())).expect("hashed");
+    assert_eq!(count, 600_000);
 }

@@ -441,3 +441,19 @@ fn show_and_set_become_their_plans_or_are_refused_by_their_form() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[test]
+fn a_variable_of_several_parts_without_a_type_is_refused() {
+    let refused = planned("SELECT @shop.size FROM orders").expect_err("no type for the variable");
+    assert!(refused.text.contains("has no type information"), "{}", refused.text);
+}
+
+#[test]
+fn a_field_of_an_outer_column_inside_a_subquery_is_not_reached_yet() {
+    let refused = planned(
+        "SELECT id FROM orders o WHERE EXISTS (SELECT 1 FROM \"Orders\" c WHERE c.id = o.address.city)",
+    )
+    .expect_err("a nested outer reference");
+    assert_eq!(refused.kind, Kind::NotImplemented, "{}", refused.text);
+    assert!(refused.text.contains("OuterReferenceColumn"), "{}", refused.text);
+}

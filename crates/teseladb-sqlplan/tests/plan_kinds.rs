@@ -508,6 +508,98 @@ fn a_statement_is_named_and_written_by_its_kind() -> Result<()> {
 }
 
 #[test]
+fn an_inner_join_with_a_condition_may_give_no_rows() -> Result<()> {
+    let six = || six_rows().and_then(LogicalPlanBuilder::build);
+    let filtered = LogicalPlanBuilder::from(six()?)
+        .join_on(LogicalPlanBuilder::empty(true).build()?, JoinType::Inner, vec![lit(true)])?
+        .build()?;
+    assert_eq!(filtered.min_rows(), 0);
+    let keyed = scan("l")?
+        .join(scan("r")?.build()?, JoinType::Inner, (vec!["l.a"], vec!["r.a"]), None)?
+        .build()?;
+    assert_eq!(keyed.min_rows(), 0);
+    Ok(())
+}
+
+#[test]
+fn distinct_on_needs_its_expressions_at_the_start_of_the_order() -> Result<()> {
+    let refused = scan("t")?
+        .distinct_on(
+            vec![col("a"), col("b")],
+            vec![col("a")],
+            Some(vec![col("a").sort(true, false)]),
+        )
+        .expect_err("more ON expressions than sort expressions");
+    assert!(refused.to_string().contains("must match initial ORDER BY"), "{refused}");
+    Ok(())
+}
+
+fn volatile() -> Expr {
+    use teseladb_sqlplan::expr::create_udf;
+    use teseladb_sqlplan::expr_common::columnar_value::ColumnarValue;
+    use teseladb_sqlplan::expr_common::signature::Volatility;
+    let udf = create_udf(
+        "roll",
+        vec![],
+        DataType::Int32,
+        Volatility::Volatile,
+        Rc::new(|_: &[ColumnarValue]| Ok(ColumnarValue::Scalar(ScalarValue::Int32(Some(4))))),
+    );
+    udf.call(vec![])
+}
+
+#[test]
+fn an_asof_join_refuses_volatile_sides_and_keys_it_cannot_hash() -> Result<()> {
+    let asof = |on: Option<Expr>, matching: Expr| {
+        scan("l")?.asof_join_on(scan("r")?.build()?, on, matching).map(|_| ())
+    };
+    let message = |r: Result<()>| r.expect_err("refused").to_string();
+    let deterministic = col("l.b").gt_eq(col("r.b"));
+    assert!(
+        message(asof(None, (col("l.b") + volatile()).gt_eq(col("r.b"))))
+            .contains("MATCH_CONDITION must be deterministic")
+    );
+    assert!(
+        message(asof(None, col("l.b").gt_eq(col("r.b") + volatile())))
+            .contains("MATCH_CONDITION must be deterministic")
+    );
+    assert!(
+        message(asof(Some((col("l.a") + volatile()).eq(col("r.a"))), deterministic.clone()))
+            .contains("equality expressions must be deterministic")
+    );
+    assert!(
+        message(asof(Some(col("l.a").eq(col("r.a") + volatile())), deterministic.clone()))
+            .contains("equality expressions must be deterministic")
+    );
+    let views = Schema::new(vec![
+        Field::new("b", DataType::Int32, true),
+        Field::new(
+            "v",
+            DataType::ListView(Rc::new(Field::new_list_field(DataType::Int32, true))),
+            true,
+        ),
+    ]);
+    let unhashable = table_scan(Some("l"), &views, None)?.asof_join_on(
+        table_scan(Some("r"), &views, None)?.build()?,
+        Some(col("l.v").eq(col("r.v"))),
+        deterministic,
+    );
+    assert!(message(unhashable.map(|_| ())).contains("unsupported hash type"));
+    Ok(())
+}
+
+#[test]
+fn a_union_by_name_takes_the_common_type_of_its_columns() -> Result<()> {
+    let wide = Schema::new(vec![Field::new("a", DataType::Int64, false)]);
+    let union = scan("t")?.union_by_name(table_scan(Some("u"), &wide, None)?.build()?)?.build()?;
+    let a = union.schema().field_with_unqualified_name("a")?;
+    assert_eq!(a.data_type(), &DataType::Int64);
+    // A column only one side has is nullable.
+    assert!(union.schema().field_with_unqualified_name("b")?.is_nullable());
+    Ok(())
+}
+
+#[test]
 fn the_grouping_id_is_the_smallest_integer_that_holds_its_bits() {
     assert_eq!(Aggregate::grouping_id_type(3, 0), DataType::UInt8);
     assert_eq!(Aggregate::grouping_id_type(12, 1), DataType::UInt16);

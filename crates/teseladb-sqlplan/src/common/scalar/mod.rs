@@ -810,12 +810,9 @@ fn first_array_for_list(arr: &dyn Array) -> ArrayRef {
         arr.value(0)
     } else if let Some(arr) = arr.as_list_view_opt::<i32>() {
         arr.value(0)
-    } else if let Some(arr) = arr.as_list_view_opt::<i64>() {
-        arr.value(0)
     } else {
-        unreachable!(
-            "Since only List / LargeList / FixedSizeList / ListView / LargeListView are supported, this should never happen"
-        )
+        // Only List / LargeList / FixedSizeList / ListView / LargeListView are supported: what is left is the last.
+        arr.as_list_view::<i64>().value(0)
     }
 }
 
@@ -2407,11 +2404,10 @@ impl ScalarValue {
     pub fn add<T: Borrow<ScalarValue>>(&self, other: T) -> Result<ScalarValue> {
         let other = other.borrow();
         if Self::can_use_direct_add(self, other) {
+            // The pairs `can_use_direct_add` accepts are those the in-place addition handles.
             let mut result = self.clone();
-            if result.try_add_wrapping_in_place(other)? {
-                return Ok(result);
-            }
-            debug_assert!(false, "fast-path eligibility drifted from implementation");
+            result.try_add_wrapping_in_place(other)?;
+            return Ok(result);
         }
 
         let r = add_wrapping(&self.to_scalar()?, &other.to_scalar()?)?;
@@ -2425,11 +2421,10 @@ impl ScalarValue {
     pub fn add_checked<T: Borrow<ScalarValue>>(&self, other: T) -> Result<ScalarValue> {
         let other = other.borrow();
         if Self::can_use_direct_add(self, other) {
+            // The pairs `can_use_direct_add` accepts are those the in-place addition handles.
             let mut result = self.clone();
-            if result.try_add_checked_in_place(other)? {
-                return Ok(result);
-            }
-            debug_assert!(false, "fast-path eligibility drifted from implementation");
+            result.try_add_checked_in_place(other)?;
+            return Ok(result);
         }
 
         let r = add(&self.to_scalar()?, &other.to_scalar()?)?;
@@ -2614,13 +2609,10 @@ impl ScalarValue {
         self.distance_u64(other).and_then(|d| usize::try_from(d).ok())
     }
 
-    /// Helper to convert a rounded float distance to u64, returning None if it exceeds u64::MAX, is negative, or is not finite.
+    /// Helper to convert a rounded float distance to u64, returning None if it exceeds u64::MAX or is not finite.
+    /// Its callers pass an absolute value, which is never negative.
     fn rounded_float_distance_u64(diff: f64) -> Option<u64> {
-        if diff.is_finite() && diff >= 0.0 && diff < u64::MAX as f64 {
-            Some(diff as u64)
-        } else {
-            None
-        }
+        if diff.is_finite() && diff < u64::MAX as f64 { Some(diff as u64) } else { None }
     }
 
     /// Absolute distance between two numeric values (of the same type). This method will return

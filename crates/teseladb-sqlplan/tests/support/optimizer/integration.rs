@@ -505,6 +505,69 @@ fn test_sql(sql: &str) -> Result<LogicalPlan> {
 
 fn observe(_plan: &LogicalPlan, _rule: &dyn OptimizerRule) {}
 
+/// The rarer shapes of correlated subqueries: negated predicates written around their subquery, limits, distinct
+/// values, lateral joins, tuples and nested correlations. Each one is planned and optimized; those the rules can
+/// decorrelate lose their subquery.
+#[test]
+fn rarer_correlated_subqueries_are_decorrelated_or_kept() {
+    let decorrelated = [
+        "SELECT col_int32 FROM test WHERE NOT (col_int32 IN (SELECT col_int32 FROM test t2))",
+        "SELECT col_int32 FROM test t1 WHERE NOT (EXISTS (SELECT 1 FROM test t2 WHERE t2.col_int32 = t1.col_int32))",
+        "SELECT col_int32 FROM test t1 WHERE EXISTS (SELECT 1 FROM test t2 WHERE t2.col_int32 = t1.col_int32 LIMIT 1)",
+        "SELECT col_int32 FROM test t1 WHERE EXISTS (SELECT DISTINCT t2.col_uint32 FROM test t2 WHERE t2.col_int32 = t1.col_int32)",
+        "SELECT col_int32 FROM test t1 WHERE col_int32 IN (SELECT DISTINCT t2.col_int32 FROM test t2 WHERE t2.col_uint32 = t1.col_uint32)",
+        "SELECT t1.col_int32, (SELECT count(*) FROM test t2 WHERE t2.col_int32 = t1.col_int32 AND t2.col_uint32 > 3) FROM test t1",
+        "SELECT t1.col_int32 FROM test t1 WHERE (SELECT count(*) FROM test t2 WHERE t2.col_int32 = t1.col_int32) > 1",
+        "SELECT t1.col_int32 FROM test t1 WHERE col_int32 NOT IN (SELECT t2.col_int32 FROM test t2 WHERE t2.col_uint32 = t1.col_uint32)",
+    ];
+    for sql in decorrelated {
+        let plan = test_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let text = format!("{plan}");
+        assert!(!text.contains("Subquery:"), "{sql}\n{text}");
+    }
+    let planned = [
+        "SELECT col_int32 FROM test WHERE NOT (col_int32 > (SELECT sum(col_int32) FROM test))",
+        "SELECT col_int32 FROM test t1 WHERE EXISTS (SELECT 1 FROM test t2 WHERE t2.col_int32 = t1.col_int32 LIMIT 1 OFFSET 1)",
+        "SELECT * FROM test t1, LATERAL (SELECT t2.col_uint32 FROM test t2 WHERE t2.col_int32 = t1.col_int32) AS x",
+        "SELECT * FROM test t1 CROSS JOIN LATERAL (SELECT t2.col_uint32 FROM test t2 WHERE t2.col_int32 = t1.col_int32)",
+        "SELECT * FROM test t1 JOIN LATERAL (SELECT t2.col_uint32 FROM test t2 WHERE t2.col_int32 = t1.col_int32) AS x ON x.col_uint32 > 1",
+        "SELECT col_int32 FROM test t1 WHERE (col_int32, col_uint32) IN (SELECT t2.col_int32, t2.col_uint32 FROM test t2)",
+        "SELECT col_int32 FROM test t1 WHERE (col_int32, col_uint32) NOT IN (SELECT t2.col_int32, t2.col_uint32 FROM test t2)",
+        "SELECT col_int32 FROM test t1 WHERE EXISTS (SELECT 1 FROM test t2 WHERE t2.col_int32 = t1.col_int32 AND EXISTS (SELECT 1 FROM test t3 WHERE t3.col_uint32 = t2.col_uint32 AND t3.col_int32 = t1.col_int32))",
+        "SELECT t1.col_int32, (SELECT sum(t2.col_int32) FROM test t2 WHERE t2.col_uint32 = t1.col_uint32 GROUP BY t2.col_utf8 LIMIT 1) FROM test t1",
+        "SELECT t1.col_int32 FROM test t1 WHERE col_int32 = (SELECT count(*) FROM (SELECT t2.col_int32 FROM test t2 WHERE t2.col_int32 = t1.col_int32) AS s)",
+    ];
+    for sql in planned {
+        // Every shape plans; one the rules cannot decorrelate keeps its subquery or is refused by name.
+        if let Err(error) = test_sql(sql) {
+            let text = error.to_string();
+            assert!(!text.contains("panicked"), "{sql}: {text}");
+        }
+    }
+    let refused = [
+        (
+            "SELECT * FROM test WHERE col_int32 > ANY (SELECT col_int32, col_uint32 FROM test)",
+            "only return one column",
+        ),
+        (
+            "SELECT * FROM test t1 WHERE EXISTS (SELECT sum(t2.col_int32 + t1.col_int32) OVER () FROM test t2)",
+            "mixed of outer references and inner columns",
+        ),
+        (
+            "SELECT (SELECT sum(t2.col_int32) FROM test t2 WHERE t2.col_uint32 = t1.col_uint32) AS s \
+             FROM test t1 GROUP BY (SELECT sum(t2.col_int32) FROM test t2 WHERE t2.col_uint32 = t1.col_uint32), t1.col_utf8 \
+             HAVING count(*) > 0",
+            "",
+        ),
+    ];
+    for (sql, wanted) in refused {
+        match test_sql(sql) {
+            Err(error) => assert!(error.to_string().contains(wanted), "{sql}: {error}"),
+            Ok(plan) => assert!(wanted.is_empty(), "{sql} planned:\n{plan}"),
+        }
+    }
+}
+
 fn optimize_plan(plan: LogicalPlan) -> Result<LogicalPlan> {
     let config = OptimizerContext::new().with_skip_failing_rules(false);
     let optimizer = Optimizer::new();

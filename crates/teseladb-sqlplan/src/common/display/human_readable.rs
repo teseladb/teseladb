@@ -124,4 +124,15 @@ mod tests {
         assert_eq!(human_readable_duration(1_234_567_890), "1.23s");
         assert_eq!(human_readable_duration(42_000_000_000), "42.00s");
     }
+
+    #[test]
+    fn a_size_takes_the_largest_unit_it_holds_twice() {
+        use units::*;
+        assert_eq!(human_readable_size(0), "0.0 B");
+        assert_eq!(human_readable_size(2047), "2047.0 B");
+        assert_eq!(human_readable_size(2 * KB as usize), "2.0 KB");
+        assert_eq!(human_readable_size(3 * MB as usize), "3.0 MB");
+        assert_eq!(human_readable_size(5 * GB as usize / 2), "2.5 GB");
+        assert_eq!(human_readable_size(2 * TB as usize), "2.0 TB");
+    }
 }

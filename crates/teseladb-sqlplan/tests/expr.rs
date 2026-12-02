@@ -128,3 +128,37 @@ fn an_expression_is_built_from_columns_and_values_and_reads_as_text() {
     assert!(matches!(lit(true), Expr::Literal(..)) && matches!(col("a"), Expr::Column(_)));
     assert_eq!(col("a").sort(false, true).to_string(), "a DESC NULLS FIRST");
 }
+
+#[test]
+fn an_expression_reads_as_sql_with_its_parentheses_and_its_optional_words() {
+    use teseladb_sqlplan::expr::{binary_expr, col, lit, when};
+
+    let sum = col("a") + col("b");
+    assert_eq!((sum.clone() * col("c")).to_string(), "(a + b) * c");
+    assert_eq!(col("a").between(lit(1), lit(2)).human_display().to_string(), "a BETWEEN 1 AND 2");
+    assert_eq!(
+        col("a").not_between(lit(1), lit(2)).human_display().to_string(),
+        "a NOT BETWEEN 1 AND 2"
+    );
+    let case = when(col("a").gt(lit(1)), lit("big")).end().expect("a CASE");
+    assert_eq!(case.human_display().to_string(), "CASE WHEN a > 1 THEN big END");
+    assert_eq!(
+        col("a").in_list(vec![lit(1), lit(2)], false).human_display().to_string(),
+        "a IN 1, 2"
+    );
+    let arrow = binary_expr(col("a"), Operator::AtArrow, col("b"));
+    // An operator that binds tighter needs no parentheses.
+    assert_eq!(binary_expr(arrow, Operator::Eq, lit(true)).to_string(), "a @> b = Boolean(true)");
+}
+
+#[test]
+fn aliases_order_by_their_expression_then_their_table_then_their_name() {
+    use std::cmp::Ordering;
+    use teseladb_sqlplan::expr::expr::Alias;
+    use teseladb_sqlplan::expr::{Expr, col};
+
+    let alias = |table: &str, name: &str| Expr::Alias(Alias::new(col("a"), Some(table), name));
+    assert_eq!(alias("t1", "x").partial_cmp(&alias("t2", "x")), Some(Ordering::Less));
+    assert_eq!(alias("t1", "x").partial_cmp(&alias("t1", "y")), Some(Ordering::Less));
+    assert_eq!(alias("t1", "x").partial_cmp(&alias("t1", "x")), Some(Ordering::Equal));
+}

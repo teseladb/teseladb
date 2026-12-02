@@ -538,3 +538,54 @@ fn decimals_of_another_precision_or_scale_make_no_array() {
         assert!(ScalarValue::iter_to_array([first.clone(), second]).is_err(), "{first:?}");
     }
 }
+
+#[test]
+fn decimals_of_another_scale_or_precision_of_the_narrow_kinds_make_no_array() {
+    let pairs = [
+        (ScalarValue::Decimal32(Some(1), 5, 2), ScalarValue::Decimal32(Some(1), 5, 3)),
+        (ScalarValue::Decimal64(Some(1), 10, 2), ScalarValue::Decimal64(Some(1), 11, 2)),
+    ];
+    for (first, second) in pairs {
+        assert!(ScalarValue::iter_to_array([first.clone(), second]).is_err(), "{first:?}");
+    }
+}
+
+#[test]
+fn a_float_distance_past_the_widest_count_is_none() {
+    let far = ScalarValue::Float64(Some(1e30));
+    assert_eq!(far.distance_u64(&ScalarValue::Float64(Some(0.0))), None);
+    let near = ScalarValue::Float32(Some(2.4));
+    assert_eq!(near.distance_u64(&ScalarValue::Float32(Some(0.0))), Some(2));
+}
+
+#[test]
+fn maps_of_other_row_counts_and_runs_of_other_value_fields_differ() {
+    assert_ne!(map_of(1), map_of(2));
+    let int = ScalarValue::Int32(Some(1));
+    let nullable = run_end(DataType::Int32, int.clone());
+    let required = ScalarValue::RunEndEncoded(
+        Rc::new(Field::new("run_ends", DataType::Int32, false)),
+        Rc::new(Field::new("values", DataType::Int32, false)),
+        Box::new(int),
+    );
+    assert_ne!(nullable, required);
+    assert_eq!(nullable.partial_cmp(&required), None);
+}
+
+#[test]
+fn null_values_come_back_from_their_arrays_as_nulls_of_their_kind() {
+    let nulls = [
+        ScalarValue::Decimal32(None, 5, 2),
+        ScalarValue::Decimal64(None, 10, 2),
+        ScalarValue::Decimal128(None, 20, 2),
+        ScalarValue::Decimal256(None, 40, 2),
+        ScalarValue::FixedSizeBinary(3, None),
+        ScalarValue::Dictionary(Box::new(DataType::Int8), Box::new(ScalarValue::Int32(None))),
+    ];
+    for null in nulls {
+        let array = null.to_array().expect("an array of one null");
+        let back = ScalarValue::try_from_array(&array, 0).expect("the value");
+        assert_eq!(back, null);
+        assert!(back.is_null(), "{back:?}");
+    }
+}

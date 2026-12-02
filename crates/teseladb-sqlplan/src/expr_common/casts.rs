@@ -174,19 +174,26 @@ pub fn is_timestamp_precision_narrowing_cast(
     timestamp_unit_scale(source_unit) > timestamp_unit_scale(target_unit)
 }
 
-/// Returns the source and target types of a timestamp cast, each unwrapped from
-/// at most one `Dictionary` level.
+/// The unit and timezone of a timestamp type.
+type TimestampKind<'a> = (&'a TimeUnit, &'a Option<Rc<str>>);
+
+/// Returns the unit and timezone of the source and target types of a timestamp
+/// cast, each unwrapped from at most one `Dictionary` level.
 fn timestamp_cast_types<'a>(
     source_type: &'a DataType,
     target_type: &'a DataType,
-) -> Option<(&'a DataType, &'a DataType)> {
+) -> Option<(TimestampKind<'a>, TimestampKind<'a>)> {
     let unwrap = |data_type: &'a DataType| match data_type {
         DataType::Dictionary(_, value_type) => value_type.as_ref(),
         data_type => data_type,
     };
-    let (source, target) = (unwrap(source_type), unwrap(target_type));
-    (matches!(source, DataType::Timestamp(_, _)) && matches!(target, DataType::Timestamp(_, _)))
-        .then_some((source, target))
+    match (unwrap(source_type), unwrap(target_type)) {
+        (
+            DataType::Timestamp(source_unit, source_tz),
+            DataType::Timestamp(target_unit, target_tz),
+        ) => Some(((source_unit, source_tz), (target_unit, target_tz))),
+        _ => None,
+    }
 }
 
 /// Returns `true` when casting `source_type` to `target_type` is exact and
@@ -252,17 +259,9 @@ fn is_exact_cast_safe(source_type: &DataType, target_type: &DataType) -> bool {
         // String width casts among Utf8 / LargeUtf8 / Utf8View.
         return true;
     }
-    if matches!((src, tgt), (DataType::FixedSizeBinary(_), DataType::Binary)) {
-        // FixedSizeBinary(n) → Binary is always widening.
-        return true;
-    }
-    if matches!(
-        (src, tgt),
-        (DataType::FixedSizeBinary(n1), DataType::FixedSizeBinary(n2)) if n1 == n2
-    ) {
-        return true;
-    }
-    false
+    // FixedSizeBinary(n) → Binary is always widening; a FixedSizeBinary of the same size is the
+    // identity above.
+    matches!((src, tgt), (DataType::FixedSizeBinary(_), DataType::Binary))
 }
 
 /// Returns `true` for integer types (signed and unsigned, excluding Date and
@@ -374,17 +373,11 @@ fn exact_preimage_int_to_str_eq_like(
 /// source-unit comparison returns a Boolean.
 fn timestamp_preimage(
     source_type: &DataType,
-    source: &DataType,
-    target: &DataType,
+    (source_unit, source_tz): TimestampKind<'_>,
+    (target_unit, target_tz): TimestampKind<'_>,
     op: Operator,
     lit_value: &ScalarValue,
 ) -> Option<CastPredicatePreimage> {
-    let (DataType::Timestamp(source_unit, source_tz), DataType::Timestamp(target_unit, target_tz)) =
-        (source, target)
-    else {
-        return None;
-    };
-
     // Arrow reads a naive value as local wall-clock time in the target timezone
     // and shifts it to UTC (`adjust_timestamp_to_timezone`), which this unit
     // arithmetic does not model, so the cast is kept.
@@ -398,16 +391,16 @@ fn timestamp_preimage(
         ScalarValue::Dictionary(_, inner) => inner.as_ref(),
         literal => literal,
     };
-    if literal.data_type() != *target {
+    let (literal_unit, literal_tz, literal_value) = match literal {
+        ScalarValue::TimestampSecond(value, tz) => (TimeUnit::Second, tz, value),
+        ScalarValue::TimestampMillisecond(value, tz) => (TimeUnit::Millisecond, tz, value),
+        ScalarValue::TimestampMicrosecond(value, tz) => (TimeUnit::Microsecond, tz, value),
+        ScalarValue::TimestampNanosecond(value, tz) => (TimeUnit::Nanosecond, tz, value),
+        _ => return None,
+    };
+    if literal_unit != *target_unit || literal_tz != target_tz {
         return None;
     }
-    let (ScalarValue::TimestampSecond(literal_value, _)
-    | ScalarValue::TimestampMillisecond(literal_value, _)
-    | ScalarValue::TimestampMicrosecond(literal_value, _)
-    | ScalarValue::TimestampNanosecond(literal_value, _)) = literal
-    else {
-        return None;
-    };
 
     let bound = |value| {
         let scalar = timestamp_scalar(source_unit, source_tz.clone(), value);

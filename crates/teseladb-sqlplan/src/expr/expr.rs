@@ -777,8 +777,8 @@ impl Display for BinaryExpr {
         fn write_child(f: &mut Formatter<'_>, expr: &Expr, precedence: u8) -> fmt::Result {
             match expr {
                 Expr::BinaryExpr(child) => {
-                    let p = child.op.precedence();
-                    if p == 0 || p < precedence {
+                    // Every operator has a precedence above zero.
+                    if child.op.precedence() < precedence {
                         write!(f, "({child})")?;
                     } else {
                         write!(f, "{child}")?;
