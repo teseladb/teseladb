@@ -1186,6 +1186,20 @@ impl RangeSm {
         }
     }
 
+    /// The mark of the entry that last wrote the intents' own local key (007 FR-039): `Some(None)`
+    /// if the range never wrote it, `None` while a block of it is being read. A counts' key
+    /// written at or after it carries the range's present number of intents.
+    pub fn stored_intents_mark(&self) -> Option<Option<Hlc>> {
+        let key = local_key(self.range, INTENTS);
+        let view = self.lsm.borrow().view();
+        let found = view.get(&mut self.lsm.borrow_mut(), &key, NEWEST);
+        match found {
+            Lookup::Hit(f) => Some(Some(f.ts)),
+            Lookup::NotFound => Some(None),
+            Lookup::Miss(_) | Lookup::Failed(_) => None,
+        }
+    }
+
     /// The intents of transactions on documents of the range not resolved yet, while the counts
     /// are exact (007 FR-039); `None` while they are estimated.
     pub fn unresolved_intents(&self) -> Option<u64> {
