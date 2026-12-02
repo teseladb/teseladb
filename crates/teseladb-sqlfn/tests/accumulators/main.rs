@@ -569,6 +569,94 @@ fn counts_agree_with_and_without_distinct_for_every_kind_of_value() -> Result<()
 }
 
 #[test]
+fn counts_of_two_columns_skip_the_rows_where_either_is_null() -> Result<()> {
+    let count = aggregate::count::count_udaf();
+    let pair = Call::new(Rc::clone(&count), &[DataType::Int64, DataType::Int64], &[]);
+    check(&pair)?;
+    let full: ArrayRef = Rc::new(Int64Array::from(vec![1, 2, 3]));
+    let holes: ArrayRef = Rc::new(Int64Array::from(vec![Some(1), None, Some(3)]));
+    for (columns, expected) in [
+        (vec![Rc::clone(&full), Rc::clone(&full)], 3),
+        (vec![Rc::clone(&holes), Rc::clone(&full)], 2),
+        (vec![Rc::clone(&full), Rc::clone(&holes)], 2),
+    ] {
+        assert_eq!(pair.value_of(&columns)?, ScalarValue::Int64(Some(expected)));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_state_of_each_row_of_a_count_follows_the_filter_and_its_nulls() -> Result<()> {
+    let count = aggregate::count::count_udaf();
+    let call = Call::new(Rc::clone(&count), &[DataType::Int64], &[]);
+    let groups = count.create_groups_accumulator(call.args()?)?;
+    let filter = BooleanArray::from(vec![Some(true), None, Some(false), Some(true)]);
+    let full: ArrayRef = Rc::new(Int64Array::from(vec![1, 2, 3, 4]));
+    let holes: ArrayRef = Rc::new(Int64Array::from(vec![Some(1), Some(2), Some(3), None]));
+    for (values, expected) in [(full, vec![1, 0, 0, 1]), (holes, vec![1, 0, 0, 0])] {
+        let state = groups.convert_to_state(&[values], Some(&filter))?;
+        let expected: ArrayRef = Rc::new(Int64Array::from(expected));
+        assert_eq!(&state[0], &expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_distinct_count_of_nulls_is_zero_and_a_null_state_is_refused() -> Result<()> {
+    let count = aggregate::count::count_udaf();
+    let call = Call::new(Rc::clone(&count), &[DataType::Null], &[]).distinct();
+    let mut accumulator = call.accumulator()?;
+    accumulator.update_batch(&[])?;
+    accumulator.update_batch(&[Rc::new(teseladb_columns::array::NullArray::new(3))])?;
+    accumulator.merge_batch(&[])?;
+    assert_eq!(accumulator.evaluate()?, ScalarValue::Int64(Some(0)));
+    let null_state: ArrayRef = Rc::new(teseladb_columns::array::ListArray::new_null(
+        Rc::new(Field::new_list_field(DataType::Null, true)),
+        1,
+    ));
+    let error = accumulator.merge_batch(&[null_state]).unwrap_err();
+    assert!(error.to_string().contains("should always be non null"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn sum_rewrites_only_a_plus_of_a_typed_literal() -> Result<()> {
+    use teseladb_sqlplan::expr::{Expr, Operator, col, lit};
+    let sum = aggregate::sum::sum_udaf();
+    let Expr::AggregateFunction(function) = aggregate::sum::sum_distinct(col("a")) else {
+        panic!("an aggregate function")
+    };
+    assert!(function.params.distinct);
+    let a = col("a");
+    assert_eq!(sum.simplify_expr_op_literal(&function, &a, Operator::Minus, &lit(1), true)?, None);
+    let null = lit(ScalarValue::Null);
+    assert_eq!(sum.simplify_expr_op_literal(&function, &a, Operator::Plus, &null, true)?, None);
+    let error =
+        sum.simplify_expr_op_literal(&function, &a, Operator::Plus, &col("b"), true).unwrap_err();
+    assert!(error.to_string().contains("got a non literal argument"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn sum_accumulators_say_their_type() -> Result<()> {
+    let sum = aggregate::sum::sum_udaf();
+    let call = Call::new(Rc::clone(&sum), &[DataType::Int64], &[]);
+    assert_eq!(format!("{:?}", call.accumulator()?), "SumAccumulator(Int64)");
+    let sliding = sum.create_sliding_accumulator(call.args()?)?;
+    assert_eq!(format!("{sliding:?}"), "SlidingSumAccumulator(Int64)");
+    Ok(())
+}
+
+#[test]
+fn count_expressions_name_what_they_count() {
+    use teseladb_sqlplan::expr::{Expr, col};
+    let distinct = aggregate::count::count_distinct(col("a"));
+    assert_eq!(distinct.schema_name().to_string(), "count(DISTINCT a)");
+    assert_eq!(aggregate::count::count_all().schema_name().to_string(), "count(*)");
+    assert!(matches!(aggregate::count::count_all_window(), Expr::WindowFunction(_)));
+}
+
+#[test]
 fn bitwise_and_logical_aggregates_agree() -> Result<()> {
     let integers = [DataType::Int64, DataType::Int32, DataType::UInt8, DataType::UInt64];
     for function in [
@@ -901,6 +989,30 @@ fn approximate_distinct_counts_agree_for_every_kind_of_value() -> Result<()> {
         DataType::LargeBinary,
         DataType::BinaryView,
         DataType::Boolean,
+    ];
+    for call in calls_of(&approx, &kinds) {
+        check(&call)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn approximate_distinct_counts_agree_for_temporal_decimal_and_dictionary_kinds() -> Result<()> {
+    let approx = aggregate::approx_distinct::approx_distinct_udaf();
+    let kinds = [
+        DataType::Time32(TimeUnit::Millisecond),
+        DataType::Time64(TimeUnit::Microsecond),
+        DataType::Timestamp(TimeUnit::Second, None),
+        DataType::Timestamp(TimeUnit::Microsecond, None),
+        DataType::Duration(TimeUnit::Millisecond),
+        DataType::Duration(TimeUnit::Microsecond),
+        DataType::Duration(TimeUnit::Nanosecond),
+        DataType::Decimal32(7, 2),
+        DataType::Decimal64(12, 2),
+        decimal(),
+        DataType::Decimal256(40, 2),
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+        DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int64)),
     ];
     for call in calls_of(&approx, &kinds) {
         check(&call)?;

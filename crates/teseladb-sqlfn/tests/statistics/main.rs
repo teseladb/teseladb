@@ -106,6 +106,50 @@ fn count_answers_from_the_rows_the_nulls_and_the_distinct_values() {
     let no_nulls = statistics(Precision::Exact(10), ColumnStatistics::default());
     assert_eq!(from_stats(&count, &no_nulls, &exprs, false, &int), None);
     assert_eq!(from_stats(&count, &known, &[column(), column()], false, &int), None);
+    // An expression over the column is neither: its nulls are not in the statistics.
+    let computed: Rc<dyn PhysicalExpr> = Rc::new(
+        teseladb_sqlfn::physical::expressions::CastExpr::new(column(), DataType::Utf8, None),
+    );
+    assert_eq!(from_stats(&count, &known, &[computed], false, &int), None);
+}
+
+#[test]
+fn sum_answers_from_an_exact_sum_of_its_column_or_of_its_widening_cast() {
+    use teseladb_sqlfn::physical::expressions::CastExpr;
+    let sum = aggregate::sum::sum_udaf();
+    let int = DataType::Int64;
+    let summed = |value: ScalarValue| {
+        statistics(
+            Precision::Exact(3),
+            ColumnStatistics { sum_value: Precision::Exact(value), ..Default::default() },
+        )
+    };
+    let exact = summed(ScalarValue::Int64(Some(12)));
+    let exprs = [column()];
+    assert_eq!(from_stats(&sum, &exact, &exprs, false, &int), Some(ScalarValue::Int64(Some(12))));
+    // Distinct sums, two arguments, a null sum and expressions other than a cast of a column: no answer.
+    assert_eq!(from_stats(&sum, &exact, &exprs, true, &int), None);
+    assert_eq!(from_stats(&sum, &exact, &[column(), column()], false, &int), None);
+    assert_eq!(from_stats(&sum, &summed(ScalarValue::Int64(None)), &exprs, false, &int), None);
+    let literal: Rc<dyn PhysicalExpr> = Rc::new(Literal::new(ScalarValue::Int64(Some(1))));
+    assert_eq!(from_stats(&sum, &exact, &[literal], false, &int), None);
+
+    // A cast of the column answers only when the cast, the sum and the statistics share a type.
+    let cast =
+        |to: DataType| -> Rc<dyn PhysicalExpr> { Rc::new(CastExpr::new(column(), to, None)) };
+    assert_eq!(
+        from_stats(&sum, &exact, &[cast(DataType::Int64)], false, &int),
+        Some(ScalarValue::Int64(Some(12)))
+    );
+    assert_eq!(from_stats(&sum, &exact, &[cast(DataType::Float64)], false, &int), None);
+    let float = DataType::Float64;
+    assert_eq!(from_stats(&sum, &exact, &[cast(DataType::Float64)], false, &float), None);
+    let of_cast_literal: Rc<dyn PhysicalExpr> = Rc::new(CastExpr::new(
+        Rc::new(Literal::new(ScalarValue::Int64(Some(1)))),
+        DataType::Int64,
+        None,
+    ));
+    assert_eq!(from_stats(&sum, &exact, &[of_cast_literal], false, &int), None);
 }
 
 #[test]
