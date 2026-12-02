@@ -25,9 +25,7 @@ use crate::common::{
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema};
 
 use crate::common::ordered::IndexSet;
-use teseladb_sqlparse::ast::{
-    ExceptSelectItem, ExcludeSelectItem, Ident, ObjectName, ObjectNamePart,
-};
+use teseladb_sqlparse::ast::{ExceptSelectItem, ExcludeSelectItem, Ident, ObjectName};
 
 pub use crate::function_args::aggregate::order::AggregateOrderSensitivity;
 
@@ -316,8 +314,7 @@ fn get_excluded_columns(
                 return plan_err!("EXCLUDE with multi-part identifiers is not supported: {name}");
             }
             // A name part is always an identifier (the parser keeps no other kind).
-            let ObjectNamePart::Identifier(ident) = &name.0[0];
-            Ok(ident.clone())
+            Ok(name.0[0].as_ident().clone())
         };
         exclude_owned = match exclude {
             ExcludeSelectItem::Single(name) => vec![object_name_to_ident(name)?],
@@ -2129,6 +2126,7 @@ mod tests {
 
     #[test]
     fn exclude_takes_one_part_names_and_a_qualified_wildcard_a_known_qualifier() -> Result<()> {
+        use teseladb_sqlparse::ast::ObjectNamePart;
         let fields =
             vec![Field::new("a", DataType::Int32, false), Field::new("b", DataType::Int32, false)];
         let schema = DFSchema::try_from_qualified_schema("t", &Schema::new(fields))?;

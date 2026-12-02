@@ -3,9 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::common::HashSet;
-use crate::common::error::{
-    _not_impl_err as not_impl_err, _plan_err as plan_err, _plan_error as plan_error,
-};
+use crate::common::error::{_not_impl_err as not_impl_err, _plan_err as plan_err};
 use crate::common::{Column, HashMap, Result};
 use crate::expr::{JoinType, LogicalPlan, LogicalPlanBuilder};
 use crate::sql::expr::reject_window_functions;
@@ -121,17 +119,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                             );
                         }
                         let id = object_names.swap_remove(0);
-                        id.as_ident()
-                            .ok_or_else(|| {
-                                plan_error!(
-                                    "Expected identifier in ASOF USING clause"
-                                )
-                            })
-                            .map(|ident| {
-                                Column::from_name(
-                                    self.ident_normalizer.normalize(ident.clone()),
-                                )
-                            })
+                        Ok(Column::from_name(self.ident_normalizer.normalize(id.as_ident().clone())))
                     })
                     .collect::<Result<Vec<_>>>()?;
                 LogicalPlanBuilder::from(left)
@@ -183,13 +171,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                             )
                         } else {
                             let id = object_names.swap_remove(0);
-                            id.as_ident()
-                                .ok_or_else(|| {
-                                    plan_error!(
-                                        "Expected identifier in USING clause"
-                                    )
-                                })
-                                .map(|ident| Column::from_name(self.ident_normalizer.normalize(ident.clone())))
+                            Ok(Column::from_name(
+                                self.ident_normalizer.normalize(id.as_ident().clone()),
+                            ))
                         }
                     })
                     .collect::<Result<Vec<_>>>()?;

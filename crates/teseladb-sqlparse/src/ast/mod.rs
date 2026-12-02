@@ -337,10 +337,10 @@ pub enum ObjectNamePart {
 }
 
 impl ObjectNamePart {
-    /// Return the identifier if this is an `Identifier` variant.
-    pub fn as_ident(&self) -> Option<&Ident> {
+    /// The identifier of the part: every part is an identifier (the parser keeps no other kind).
+    pub fn as_ident(&self) -> &Ident {
         match self {
-            ObjectNamePart::Identifier(ident) => Some(ident),
+            ObjectNamePart::Identifier(ident) => ident,
         }
     }
 }
