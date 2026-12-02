@@ -1,7 +1,9 @@
 //! `doc_counts` (007 FR-039, MQLR row 13): a replica's counts of live documents, while they say
 //! they stand for the documents (exact, no intent of a transaction unresolved on a document of the
 //! range), are what a scan of the range at its newest versions finds, the scan the leader's
-//! recount runs (`DocScan`): the same documents of each collection, and no intent on a document.
+//! recount runs (`DocScan`): the same documents of each collection, and no intent on a document;
+//! compared only while the LSM holds no entry the replica has not applied (after a restart, or a
+//! snapshot whose data a replica past its index exported, it holds later ones).
 //! And the counts' local key, when written at or after the last entry that changed the number of
 //! intents, carries the intents the range has unresolved: the short layout of the key (no intents
 //! word, row 13) only without any. A node that reads the key without the intents' own key (one
@@ -70,6 +72,12 @@ pub fn check(g: GroupId, sm: &RangeSm, lsm: &RefCell<Lsm>) -> Result<Checked, St
         ));
     }
     let Some(docs) = sm.doc_counts() else { return Ok(Checked::Skipped) };
+    // Nor while the LSM holds entries the replica has not applied with its flushed index at the
+    // replica's: a snapshot's data that a replica past the snapshot's index exported (seed 45 of
+    // `indexes`). The scan would read documents the counts have not reached yet.
+    if sm.stored_mark().is_none_or(|stored| stored > sm.applied_mark()) {
+        return Ok(Checked::Skipped);
+    }
     let (start, end) = sm.bounds();
     let mut scan = DocScan::new(lsm, start, end);
     for _ in 0..MAX_STEPS {
@@ -183,5 +191,30 @@ mod tests {
         let version = VersionWrite { key: &key, ts: ts(50), kind: Kind::Put, value: &short };
         lsm.borrow_mut().write_versions(G, 5, &[version]).expect("written");
         check(G, &sm, &lsm).expect("a key above the replica's mark is not compared");
+    }
+
+    /// The data of a snapshot comes from a replica that may have applied entries past its index:
+    /// the LSM then holds versions of entries the replica has not applied, with its flushed
+    /// index at the snapshot's (seed 45 of `indexes`: counts of entry 192, data of entry 198).
+    /// Its counts say nothing of them until it applies them: no comparison.
+    #[test]
+    fn a_replica_whose_lsm_holds_entries_it_has_not_applied_is_not_compared() {
+        let mut disk = MemDisk::new();
+        let cfg = LsmConfig { dir: "core-00/lsm".into(), ..LsmConfig::default() };
+        let lsm = Rc::new(RefCell::new(Lsm::recover(&cfg, &mut disk).expect("lsm").0));
+        let (start, end) = (b"\x01a".to_vec(), b"\x01z".to_vec());
+        let mut sm = RangeSm::open(G, start, end, lsm.clone(), &mut disk).expect("open");
+        apply(&mut sm, 1, ts(10), &counted(&doc_key(b"a")));
+        assert_eq!(check(G, &sm, &lsm), Ok(super::Checked::Compared));
+        // What entry 2 wrote on the replica that exported the data: a document and its mark.
+        let (doc, mark) = (doc_key(b"b"), teseladb_range::sm::last_mark_key(G));
+        let mark_value = [20u64.to_be_bytes().as_slice(), &0u32.to_be_bytes()].concat();
+        let versions = [
+            VersionWrite { key: &doc, ts: ts(20), kind: Kind::Put, value: &[DOCUMENT_VALUE, 9] },
+            VersionWrite { key: &mark, ts: ts(20), kind: Kind::Put, value: &mark_value },
+        ];
+        lsm.borrow_mut().write_versions(G, 1, &versions).expect("written");
+        assert_eq!(sm.stored_mark(), Some(ts(20)));
+        assert_eq!(check(G, &sm, &lsm), Ok(super::Checked::Skipped));
     }
 }

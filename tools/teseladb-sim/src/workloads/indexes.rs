@@ -445,9 +445,15 @@ fn expired_when_deleted(done: &Finished, now_ms: i64) -> Result<(), Violation> {
     Ok(())
 }
 
-/// The value type stored at `key`: a document or an index entry.
+/// The value type stored at `key`: a document, the change meta of one (014, a version that only
+/// serves the history, as the node's evaluation writes it) or an index entry.
 fn value_type_of(key: &[u8]) -> u8 {
     match KeyParts::of(key) {
+        Ok(KeyParts::Data { index: 0, .. })
+            if teseladb_keys::space::meta_document(key, false).is_some() =>
+        {
+            teseladb_range::HISTORY_VALUE
+        }
         Ok(KeyParts::Data { index: 0, .. }) => DOCUMENT,
         _ => INDEX_ENTRY,
     }
@@ -537,6 +543,23 @@ mod tests {
         assert!(s.finish().is_err());
         let v = s.finish().expect_err("no write committed");
         assert!(v.detail.contains("0 writes and 3 checks"), "{}", v.detail);
+    }
+
+    /// A write's change meta is a version that only serves the history, as the node's evaluation
+    /// writes it: no live document for the counts (007 FR-039). The workload took the type from
+    /// the key alone and stored every meta as a document (seed 45 counted four of them).
+    #[test]
+    fn a_change_meta_is_stored_as_history_and_a_document_as_a_document() {
+        for id in 0..DOCS {
+            let doc = doc_key(id);
+            let meta = teseladb_changestream::meta::meta_key(&doc, 0);
+            assert_eq!(value_type_of(&doc), DOCUMENT, "document {id}");
+            assert_eq!(value_type_of(&meta), teseladb_range::HISTORY_VALUE, "meta of {id}");
+        }
+        assert_eq!(
+            value_type_of(KeyBuilder::index_prefix(0, COLLECTION, 1).as_bytes()),
+            INDEX_ENTRY
+        );
     }
 
     #[test]
