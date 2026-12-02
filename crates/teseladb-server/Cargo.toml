@@ -195,6 +195,11 @@ harness = false
 name = "drops_free_ranges"
 harness = false
 
+# Its own `main`: collections made and filled one after another in one database answer in bounded time (D4).
+[[test]]
+name = "tables_made_in_a_row"
+harness = false
+
 # Its own `main`: the cursor of the `sql` command reading its statement as it is asked, on a running node (D4).
 [[test]]
 name = "sql_cancel"

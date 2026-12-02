@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use teseladb_types::Nanos;
 
+use super::clearing::Step;
 use super::{Job, Lsm};
 use crate::compaction::{self, CompactJob};
 use crate::config::Codec;
@@ -36,18 +37,31 @@ impl Lsm {
             }
             return Some(Job::Delete(Script::delete(&self.cfg, &numbers)));
         }
-        if let Some(job) = self.take_request() {
+        // The steps of a clearing whose tombstones reached a file go first: an ingestion waits for
+        // it, and each rewrites only the few files over its intervals. A clearing asked for
+        // meanwhile goes before them, to join those that have taken no step yet.
+        if self.clear_next()
+            && let Some(job) = self.take_request()
+        {
             return Some(job);
         }
-        // Clearings whose tombstones reached a file: one compaction of everything removes them.
-        if !self.clears.is_empty() && self.version.memtables.len() == 1 {
-            self.compact_all = true;
-            self.clears_compacting.append(&mut self.clears);
+        match self.clearing_step() {
+            Step::Job(job) => return Some(Job::Compact(job)),
+            Step::Wait => return None,
+            Step::Nothing => {}
         }
-        // So do the compactions asked for once the memtables frozen for them are in files.
-        if !self.manual.is_empty() && self.version.memtables.len() == 1 {
+        let first = self.compaction_first() && !self.ingestion_next();
+        if !first && let Some(job) = self.take_request() {
+            return Some(job);
+        }
+        // The compactions asked for run once the memtables frozen for them are in files, not
+        // those frozen after them.
+        let flushed = self.flushed;
+        let ready = |(_, needs): &mut (u64, u64)| *needs <= flushed;
+        let asked: Vec<u64> = self.manual.extract_if(.., ready).map(|(id, _)| id).collect();
+        if !asked.is_empty() {
             self.compact_all = true;
-            self.manual_compacting.append(&mut self.manual);
+            self.manual_compacting.extend(asked);
         }
         if !self.compact_all && !self.full_running && self.space_amplified() {
             self.compact_all = true;
@@ -70,9 +84,12 @@ impl Lsm {
             return Some(Job::Compact(Box::new(self.compaction(plan))));
         }
         self.full_running = false;
-        // Nothing to compact: the clearings and the compactions asked for are done.
-        self.done.cleared.extend(std::mem::take(&mut self.clears_compacting));
+        // Nothing to compact: the compactions asked for are done.
         self.done.compacted.extend(std::mem::take(&mut self.manual_compacting));
+        // Nothing could be compacted now: the requests go on.
+        if first && let Some(job) = self.take_request() {
+            return Some(job);
+        }
         if let Some(plan) = compaction::collect_values(&self.version) {
             return Some(Job::Compact(Box::new(self.compaction(plan))));
         }
@@ -89,6 +106,16 @@ impl Lsm {
             )));
         }
         None
+    }
+
+    /// Whether a compaction goes before the queued exports, ingestions and clearings, and an export does not set
+    /// it aside: level 0 has as many files as slow the writers down ([`LsmConfig::l0_slow`](crate::LsmConfig)).
+    /// Each request adds to level 0 (the flush it waits for, the files it ingests) and an export reads every file
+    /// of level 0 over its interval: with requests always queued (ranges changing core every second) no compaction
+    /// ran, level 0 reached 350 files, writes were refused as overloaded and each export read hundreds of files
+    /// (lane STOR).
+    pub(super) fn compaction_first(&self) -> bool {
+        self.version.levels[0].len() >= self.cfg.l0_slow
     }
 
     /// Frees part of the flushed memtables nothing reads any more: those of the graveyard that
@@ -198,6 +225,7 @@ impl Lsm {
                 let mut v = self.version.clone_shallow();
                 if let Some(flushed) = v.memtables.pop() {
                     self.graveyard.push(flushed);
+                    self.flushed += 1;
                 }
                 if let Some(t) = table {
                     self.adopt(0, &t);
@@ -225,19 +253,20 @@ impl Lsm {
                 self.apply_files(added, &[], &edit);
                 self.done.ingested.push((id, Ok(())));
             }
-            // The index is down on disk: now the data goes, with tombstones that a GC threshold
-            // above them lets the compaction remove together with what they cover.
+            // The index is down on disk: now the data goes. Tombstones mark the clearing on disk
+            // until its steps rewrite the files over its intervals without them; a drop leaves
+            // them to hide the rest until ordinary compactions collect it.
             Outcome::Reset { id, range, intervals, edit, removed, compact } => {
                 self.apply_files(Vec::new(), &removed, &edit);
                 for (start, end) in &intervals {
                     self.insert_tombstone(range, start, end);
                 }
-                self.clearing.extend(intervals);
+                self.clearing.extend(intervals.iter().cloned());
                 self.refresh_gc();
                 self.freeze();
                 if compact {
-                    // The compaction waits until the tombstones are in a file.
-                    self.clears.push(id);
+                    // Its steps wait until the tombstones are in a file.
+                    self.start_clearing(id, intervals);
                 } else {
                     self.done.cleared.push(id);
                 }
@@ -254,7 +283,6 @@ impl Lsm {
                 if let Some(w) = dict_written {
                     self.dict_written = w;
                 }
-                self.done.cleared.extend(std::mem::take(&mut self.clears_compacting));
                 self.counters.compactions += 1;
                 if self.full_running && !ingest {
                     self.full_running = false;

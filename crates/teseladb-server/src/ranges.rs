@@ -58,6 +58,8 @@ struct Led {
     /// Whether its state machine applied the split Group 0 recorded for it, by the cut into the
     /// split's new range (A007-3-1).
     cut: bool,
+    /// Whether it changes core: asked for, or recorded by Group 0 and not ended.
+    moving: bool,
 }
 
 /// Group 0's ranges as core 0 hands them to the cores.
@@ -177,6 +179,30 @@ impl Occupied {
         // any tenant the range spans.
         let most = u32::from(teseladb_keys::partition::MAX_PARTITIONS);
         !self.dropped.iter().any(|d| t0 != t1 || (*d <= n1 && d.saturating_add(most) > n0))
+    }
+
+    /// Where the keys of `[start, end)` that a collection of the catalog may hold end: the end
+    /// of the last collection whose keys reach into it, or `start` if none does. `end` when that
+    /// cannot be told: `start` is not a key of the data space, or a dropped collection not purged
+    /// yet may be anywhere. A range whose interval reaches past the newest collection (an empty
+    /// `end`) holds nothing past it.
+    pub fn data_end(&self, start: &[u8], end: &[u8]) -> Vec<u8> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        if collection_of(start).is_none() || !self.dropped.is_empty() {
+            return end.to_vec();
+        }
+        let upper = match end.is_empty() {
+            true => Unbounded,
+            false => Excluded(end),
+        };
+        let last = self.spans.range::<[u8], _>((Unbounded, upper)).next_back();
+        match last {
+            Some((_, e)) if e.as_slice() > start => match end.is_empty() || e.as_slice() < end {
+                true => e.clone(),
+                false => end.to_vec(),
+            },
+            _ => start.to_vec(),
+        }
     }
 }
 
@@ -501,6 +527,23 @@ impl Replicas {
         self.occupied.vacant(&d.start, &d.end)
     }
 
+    /// The intervals of a range that left this core, each cut where the keys a collection of the
+    /// catalog may hold end ([`Occupied::data_end`]), and those left empty out: what this core
+    /// drops of the range. The range of the keys after the newest collection, which moves with
+    /// every collection made, otherwise left a tombstone over every collection made later on each
+    /// core it passed through, and each partition of those that came to one of them was refused
+    /// by the ingestion and cleared first (lane STOR2: 127 of 295 ingestions).
+    pub fn held_of(&self, intervals: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<(Vec<u8>, Vec<u8>)> {
+        intervals
+            .into_iter()
+            .map(|(start, end)| {
+                let held = self.occupied.data_end(&start, &end);
+                (start, held)
+            })
+            .filter(|(start, end)| end.is_empty() || start < end)
+            .collect()
+    }
+
     /// The range that ends where `d` starts, on whichever core of the node, with the core it runs on
     /// or Group 0 moves it to.
     pub fn left_neighbour(&self, d: &RangeDesc) -> Option<(&RangeDesc, u16)> {
@@ -512,7 +555,6 @@ impl Replicas {
     pub fn moving(&self, g: GroupId) -> bool {
         self.moving_to.contains_key(&g)
     }
-
     /// The replicas open on this core.
     pub fn open_groups(&self) -> impl Iterator<Item = GroupId> + '_ {
         self.open.iter().copied()
@@ -701,7 +743,9 @@ impl Replicas {
                 let cut = (d.pending_split.as_ref())
                     .zip(self.splits.get(&d.group))
                     .is_some_and(|(at, new_range)| sm.applied_split(at, *new_range));
-                Some(Led { desc: d.clone(), st, bounds, applied, live, cut })
+                let moving = self.moving_to.contains_key(&d.group)
+                    || self.asked_moves.contains_key(&d.group);
+                Some(Led { desc: d.clone(), st, bounds, applied, live, cut, moving })
             })
             .collect();
         for l in led {
@@ -824,14 +868,20 @@ impl Replicas {
                     let at_index = l.applied;
                     out.push(Group0Command::CompleteSplit { group: g, at: at.clone(), at_index });
                 }
+            } else if l.moving {
+                // A range that changes core cuts once it is on its new core: from the start of a
+                // cut no write past it takes its latches, and the cut waited for the move while
+                // the writes waited for the cut (aggregate.slt: an insert gave up after 30 s on a
+                // range whose export sat queued 40 s, lane STOR2).
             } else if let Some(new_range) = self.splits.get(&g) {
                 // `false` while a split is in progress: it goes on by itself.
                 host.split(g, at, *new_range);
             }
             return;
         }
-        // A range whose bounds Group 0 does not have yet (a cut not completed) is not measured.
-        if desc.settling || *end != desc.end {
+        // A range whose bounds Group 0 does not have yet (a cut not completed) is not measured, nor
+        // one that changes core: it asks on its new core.
+        if desc.settling || *end != desc.end || l.moving {
             return;
         }
         // Each partition of a collection spread over partitions gets a range of its own on the
@@ -1325,6 +1375,87 @@ mod tests {
             asked.contains(&Group0Command::RelocateRange { group: GroupId(2), core: 2 }),
             "{asked:?}"
         );
+    }
+
+    #[test]
+    fn a_core_drops_of_a_range_that_left_only_the_keys_a_collection_may_hold() {
+        // The range of the keys after the newest collection moves with every collection made
+        // (D-186). Its drop covered every key after it on each core it passed through, and each
+        // partition made later that came to one of those cores was refused by the ingestion and
+        // cleared first (lane STOR2: 127 of 295 ingestions of `tables_made_in_a_row`).
+        use teseladb_keys::KeyBuilder;
+        use teseladb_keys::partition::Partitions;
+        let edge = |n: u32| KeyBuilder::collection_start(0, n).as_bytes().to_vec();
+        let spread = [(0, Partitions::new(10, 2)), (0, Partitions::single(20))];
+        let occupied = Occupied::of(spread.into_iter(), &BTreeSet::new());
+        let mut r = Replicas::new(ME, 0, 1 << 30);
+        r.set(&Ranges { occupied, ..Ranges::default() });
+        let local =
+            (vec![teseladb_keys::space::DATA - 1, 7], vec![teseladb_keys::space::DATA - 1, 8]);
+        let after = |start: Vec<u8>| r.held_of(vec![local.clone(), (start, Vec::new())]);
+        // Open to the end: up to the end of the newest collection.
+        assert_eq!(after(edge(11)), vec![local.clone(), (edge(11), edge(21))]);
+        // Past it: nothing of the data.
+        assert_eq!(after(edge(21)), vec![local.clone()]);
+        // A closed interval whose end comes first keeps it; one with no collection goes.
+        let closed = r.held_of(vec![(edge(5), edge(11)), (edge(13), edge(19))]);
+        assert_eq!(closed, vec![(edge(5), edge(11))]);
+        // A dropped collection not purged yet may be anywhere: everything goes as asked.
+        let occupied = Occupied::of(std::iter::empty(), &BTreeSet::from([30]));
+        r.set(&Ranges { occupied, ..Ranges::default() });
+        assert_eq!(r.held_of(vec![(edge(21), Vec::new())]), vec![(edge(21), Vec::new())]);
+    }
+
+    #[test]
+    fn a_range_that_changes_core_neither_asks_for_a_cut_nor_carries_one_out() {
+        // From the start of a cut no write past it takes its latches. A range that changed core
+        // while it cut held its writes for the whole move: an insert of aggregate.slt gave up
+        // after 30 s on a range whose export sat queued for 40 s (lane STOR2). It cuts on its
+        // new core.
+        use teseladb_keys::KeyBuilder;
+        use teseladb_keys::partition::Partitions;
+        let edge = |n: u32| KeyBuilder::collection_start(0, n).as_bytes().to_vec();
+        let edges = partition_edges([(0, Partitions::new(10, 4))].into_iter());
+        let mut o = One::new();
+        let descs = vec![desc(1, &[1], &[4])];
+        let mut relocations = BTreeMap::new();
+        relocations.insert(G, (2u16, 1u64));
+        let moving = Ranges {
+            descs: descs.clone(),
+            partition_edges: edges.clone(),
+            relocations,
+            ..Ranges::default()
+        };
+        o.r.set(&moving);
+        let lsm = o.lsm.clone();
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        for _ in 0..100 {
+            o.run(20);
+            let asked = o.lead();
+            let cuts = |a: &Group0Command| matches!(a, Group0Command::SplitRange { .. });
+            assert!(!asked.iter().any(cuts), "{asked:?}");
+            o.lsm.borrow_mut().flush();
+        }
+        // A cut Group 0 recorded waits too: its writes go on.
+        let mut pending = desc(1, &[1], &[4]);
+        pending.pending_split = Some(edge(12));
+        let ranges =
+            Ranges { descs: vec![pending], splits: BTreeMap::from([(G, GroupId(9))]), ..moving };
+        o.r.set(&ranges);
+        o.lead();
+        assert_eq!(o.host.split_phase(G), None);
+        // Once the move ended, it asks.
+        o.r.set(&Ranges { descs, partition_edges: edges, ..Ranges::default() });
+        let mut asked = Vec::new();
+        for _ in 0..200 {
+            o.run(20);
+            asked = o.lead();
+            if !asked.is_empty() {
+                break;
+            }
+            o.lsm.borrow_mut().flush();
+        }
+        assert_eq!(asked, vec![Group0Command::SplitRange { group: G, at: edge(12) }]);
     }
 
     #[test]

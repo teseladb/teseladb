@@ -5,6 +5,7 @@
 //! them. A full disk keeps the write that failed and retries it every second, and meanwhile the
 //! core is read-only (FR-015); any other I/O error stops the core.
 
+mod clearing;
 mod io;
 mod requests;
 
@@ -177,10 +178,15 @@ enum Job {
     Reset(Script),
 }
 
-/// An export or an ingestion waiting for its turn.
+/// An export or an ingestion waiting for its turn. An export and a clearing wait for the memtables that held
+/// writes when they were asked for to be flushed ([`Lsm::flush_mark`]), not for those frozen after them.
 #[derive(Debug)]
 enum Request {
-    Export(ExportSpec),
+    Export {
+        spec: ExportSpec,
+        /// The flush mark it waits for.
+        needs: u64,
+    },
     Ingest {
         id: u64,
         files: Vec<FileRef>,
@@ -195,6 +201,8 @@ enum Request {
         intervals: Vec<(Vec<u8>, Vec<u8>)>,
         /// Whether the intervals must be empty when it ends (an ingest follows).
         compact: bool,
+        /// The flush mark it waits for.
+        needs: u64,
     },
 }
 
@@ -275,12 +283,16 @@ pub struct Lsm {
     /// compaction started: what it could not collect then lay between the two, so the next one
     /// waits for the threshold to pass half of that span (see `space_amplified`).
     full_ts: Option<(Option<teseladb_keys::Hlc>, teseladb_keys::Hlc)>,
-    /// Clearings whose tombstones wait for their flush.
-    clears: Vec<u64>,
-    /// Clearings whose compaction is running.
-    clears_compacting: Vec<u64>,
-    /// Compactions asked by [`Lsm::compact_now`] whose memtables wait for their flush.
-    manual: Vec<u64>,
+    /// Clearings for an ingestion whose reset is installed: their tombstones wait for their flush,
+    /// then the files that still hold keys of their intervals are written again without them.
+    clears: Vec<clearing::Clearing>,
+    /// Compactions asked by [`Lsm::compact_now`] whose memtables wait for their flush, with the flush mark they
+    /// wait for.
+    manual: Vec<(u64, u64)>,
+    /// The memtables frozen since the LSM opened, and those of them flushed: the flushes go oldest first, so
+    /// the memtable frozen `n`-th is in a file once `flushed >= n` ([`Lsm::flush_mark`]).
+    frozen: u64,
+    flushed: u64,
     /// Compactions asked by [`Lsm::compact_now`] that run.
     manual_compacting: Vec<u64>,
     budget: i64,
@@ -399,9 +411,10 @@ impl Lsm {
             full_running: false,
             full_ts: None,
             clears: Vec::new(),
-            clears_compacting: Vec::new(),
             manual: Vec::new(),
             manual_compacting: Vec::new(),
+            frozen: 0,
+            flushed: 0,
             budget: i64::try_from(cfg.compaction_bytes_per_sec).unwrap_or(i64::MAX),
             ingest_budget: i64::try_from(cfg.ingest_compaction_bytes_per_sec).unwrap_or(i64::MAX),
             budget_at: None,
@@ -451,7 +464,28 @@ impl Lsm {
         let mut v = self.version.clone_shallow();
         v.memtables.insert(0, Arc::new(Memtable::default()));
         self.version = Arc::new(v);
+        self.frozen += 1;
         true
+    }
+
+    /// The flush mark of the writes applied so far: the number of the memtable that holds the last of them among
+    /// those frozen since the LSM opened, counting the active one as the next if it holds anything. Once
+    /// [`Lsm::flushed_up_to`] that mark, every write applied before is in a file, whatever was frozen since. An
+    /// export or a clearing waits for its own mark: waiting for no memtable to be left unflushed, one asked for
+    /// while others kept freezing the memtable (each export and clearing froze it) never started, and the
+    /// requests behind it waited too (lane STOR: up to 78 s while ranges changed core and served nothing).
+    fn flush_mark(&self) -> u64 {
+        let active = &self.version.memtables[0];
+        self.frozen + u64::from(!(active.is_empty() && active.applied().is_empty()))
+    }
+
+    /// Whether every memtable up to flush mark `mark` is in a file; the active one is frozen if it is among them,
+    /// so that its flush starts.
+    fn flushed_up_to(&mut self, mark: u64) -> bool {
+        if self.frozen < mark {
+            self.freeze();
+        }
+        self.flushed >= mark
     }
 
     /// Bytes in the memtables, frozen ones included, and those of the active one alone.

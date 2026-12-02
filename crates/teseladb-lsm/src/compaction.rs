@@ -70,9 +70,18 @@ pub(crate) struct Plan {
     /// not 0: a key none of them may hold, whose newest version is a deletion, goes whole to
     /// the history file (FR-031). `None` keeps every such deletion in the file.
     pub(crate) below: Option<Vec<Arc<Table>>>,
+    /// The intervals of a clearing for an ingestion (005 FR-012) whose keys it leaves out, with
+    /// the pieces of range tombstones over them: it rewrites the files that hold them beside
+    /// other keys ([`clearing_in_level`], [`clearing_of_level_zero`]).
+    pub(crate) clears: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl Plan {
+    /// Whether `key` falls in one of the intervals the compaction clears.
+    fn clears_key(&self, key: &[u8]) -> bool {
+        self.clears.iter().any(|(start, end)| start.as_slice() <= key && key < end.as_slice())
+    }
+
     /// Whether nothing below the output holds `key`, so that its deletion may leave the file.
     fn nothing_below(&self, key: &[u8]) -> bool {
         // A file's filter answers for its own versions; a chain it sent whole to its history
@@ -108,6 +117,7 @@ fn plan(v: &Version, inputs: Vec<(u8, Arc<Table>)>, output_level: usize) -> Plan
         reserved: None,
         collect: Vec::new(),
         below,
+        clears: Vec::new(),
     }
 }
 
@@ -249,6 +259,44 @@ pub(crate) fn room_for_ingest(v: &Version, intervals: &[(Vec<u8>, Vec<u8>)]) -> 
     cuts.sort();
     cuts.dedup();
     Some(Plan { cuts, ..plan(v, inputs, last) })
+}
+
+/// Whether the keys of `t` reach into `[start, end)`.
+fn reaches(t: &Table, (start, end): &(Vec<u8>, Vec<u8>)) -> bool {
+    t.props.lo.as_slice() < end.as_slice() && start.as_slice() <= t.props.hi.as_slice()
+}
+
+/// The compaction a clearing for an ingestion (005 FR-012) runs in `level`, below level 0, for
+/// one of its `intervals`: the files of the level whose keys reach into it, which the drop of the
+/// files whose keys all fall inside left (FR-032), written again in the same level without the
+/// keys of the intervals. The files of a level that reach into one interval follow each other, so
+/// what it writes overlaps no other file of the level. `None`: no file of the level reaches into it.
+pub(crate) fn clearing_in_level(
+    v: &Version,
+    level: usize,
+    interval: &(Vec<u8>, Vec<u8>),
+    intervals: &[(Vec<u8>, Vec<u8>)],
+) -> Option<Plan> {
+    let inputs: Vec<(u8, Arc<Table>)> = v.levels[level]
+        .iter()
+        .filter(|t| reaches(t, interval))
+        .map(|t| (level as u8, t.clone()))
+        .collect();
+    (!inputs.is_empty()).then(|| Plan { clears: intervals.to_vec(), ..plan(v, inputs, level) })
+}
+
+/// The compaction a clearing runs in level 0, after the deeper levels: the files of level 0 from
+/// the newest to the oldest one whose keys reach into one of `intervals`, joined in one file of
+/// level 0 without the keys of the intervals, as a tier (FR-036): it goes where those files were,
+/// below every newer flush. `None`: no file of level 0 reaches into them.
+pub(crate) fn clearing_of_level_zero(
+    v: &Version,
+    intervals: &[(Vec<u8>, Vec<u8>)],
+) -> Option<Plan> {
+    let l0 = &v.levels[0];
+    let oldest = l0.iter().rposition(|t| intervals.iter().any(|i| reaches(t, i)))?;
+    let inputs = l0[..=oldest].iter().map(|t| (0, t.clone())).collect();
+    Some(Plan { clears: intervals.to_vec(), ..plan(v, inputs, 0) })
 }
 
 /// An export: every version of `[start, end)` up to `ts`, into files of `dir` (FR-009).
@@ -555,11 +603,17 @@ impl CompactJob {
     pub(crate) fn new(cfg: &LsmConfig, plan: Plan, gc: GcTable) -> CompactJob {
         let hiding: Vec<RangeTombstone> =
             plan.inputs.iter().flat_map(|(_, t)| t.props.tombstones.iter().cloned()).collect();
-        let surviving = hiding
+        let surviving: Vec<RangeTombstone> = hiding
             .iter()
             .filter(|t| !gc::drop_tombstone(t, &gc, plan.bottommost))
             .cloned()
             .collect();
+        // A clearing leaves no piece of a tombstone over its intervals: the ingestion that follows
+        // refuses an interval a tombstone covers.
+        let surviving = match plan.clears.is_empty() {
+            true => surviving,
+            false => range_tombstone::outside(&surviving, &plan.clears),
+        };
         // Each input with its history file after it (FR-031), in order of precedence.
         let plan_reserved = plan.reserved.is_some();
         let lanes = plan
@@ -633,6 +687,11 @@ impl CompactJob {
         self.for_ingest
     }
 
+    /// Whether it rewrites files for a clearing before an ingestion ([`clearing_in_level`]).
+    pub(crate) fn is_clearing(&self) -> bool {
+        !self.plan.clears.is_empty()
+    }
+
     /// Whether `key`, the next one written, is past a cut that the keys before it were not.
     fn passes_cut(&mut self, key: &[u8]) -> bool {
         let before = self.passed_cuts;
@@ -679,6 +738,7 @@ impl CompactJob {
             reserved: None,
             collect: Vec::new(),
             below: None,
+            clears: Vec::new(),
         };
         let mut job = CompactJob::new(cfg, plan, GcTable::default());
         for lane in &mut job.lanes {
@@ -878,6 +938,8 @@ impl CompactJob {
                 .iter()
                 .map(|c| c.kind != Kind::Retract || (!self.links.is_empty() && !c.shadowed))
                 .collect(),
+            // A key of a clearing's interval goes with every version (005 FR-012).
+            None if self.plan.clears_key(&key) => vec![false; cands.len()],
             None => {
                 let mut keep = gc::keep(
                     &key,
@@ -1383,6 +1445,7 @@ mod released_tests {
             reserved: None,
             collect: Vec::new(),
             below: None,
+            clears: Vec::new(),
         }
     }
 

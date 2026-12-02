@@ -76,10 +76,12 @@ impl Lsm {
         }
     }
 
-    /// Whether an export is the next request and may start: every frozen memtable is in a file.
-    fn export_waits(&self) -> bool {
-        matches!(self.requests.front(), Some(Request::Export(_)))
-            && self.version.memtables.len() == 1
+    /// Whether an export is the next request and may start: the writes applied before it are in files
+    /// ([`Lsm::front_ready`], which freezes the memtable that holds the last of them if it is still the active
+    /// one, so that its flush runs beside the compaction).
+    fn export_waits(&mut self) -> bool {
+        matches!(self.requests.front(), Some(Request::Export { .. }))
+            && self.front_ready() == Some(true)
     }
 
     fn poll_background(&mut self) -> Polled {
@@ -88,16 +90,21 @@ impl Lsm {
             // for it serves nothing meanwhile (a range that changes core), and a compaction
             // takes seconds at its pace. No operation of the compaction is in flight here, so
             // it is set aside as it is. The export reads the current version, which still has
-            // the compaction's inputs, and writes files of its own.
-            let compacting = matches!(&self.bg_job, Some(Job::Compact(c)) if !c.is_export());
-            if compacting && self.parked.is_none() && self.export_waits() {
+            // the compaction's inputs, and writes files of its own. Not when that compaction goes
+            // first (`Lsm::compaction_first`): exports one after another never let it end. Nor a
+            // step of a clearing, nor while one waits for the compaction set aside: an ingestion
+            // waits for the clearing, and the range it brings serves nothing meanwhile.
+            let compacting =
+                matches!(&self.bg_job, Some(Job::Compact(c)) if !c.is_export() && !c.is_clearing());
+            let pressed = self.compaction_first() || self.clearing_ready();
+            if compacting && !pressed && self.parked.is_none() && self.export_waits() {
                 self.parked = self.bg_job.take();
             }
             if self.bg_job.is_none() {
                 let job = match self.parked.is_some() {
                     // Only exports run ahead of it: another compaction, an ingestion or a
                     // clearing would change the files it reads or the levels it writes to.
-                    true if self.export_waits() => self.take_request(),
+                    true if !pressed && self.export_waits() => self.take_request(),
                     true => self.parked.take(),
                     false => self.schedule(),
                 };
@@ -112,8 +119,8 @@ impl Lsm {
                 Job::Ingest(j) => j.next(&mut self.manifest, self.next_file, &self.version),
                 Job::Compact(c) => {
                     // An export is not held back, nor a compaction asked for; a compaction for
-                    // an ingestion spends its own.
-                    let budget = match (c.is_export(), c.is_for_ingest()) {
+                    // an ingestion, or a clearing's step before one, spends its own.
+                    let budget = match (c.is_export(), c.is_for_ingest() || c.is_clearing()) {
                         (true, _) => None,
                         (false, true) => Some(&mut self.ingest_budget),
                         (false, false) if asked => None,
