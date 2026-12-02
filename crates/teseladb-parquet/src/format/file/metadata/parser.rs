@@ -136,14 +136,7 @@ pub(crate) fn parse_page_index(
 
     if column_index_policy != PageIndexPolicy::Skip {
         builder.allocate_column_indexes(num_row_groups, num_columns);
-        parse_column_index(
-            metadata,
-            column_index_policy,
-            column_index_mask,
-            &mut builder,
-            bytes,
-            start_offset,
-        )?;
+        parse_column_index(metadata, column_index_mask, &mut builder, bytes, start_offset)?;
     }
     if offset_index_policy != PageIndexPolicy::Skip {
         builder.allocate_offset_indexes(num_row_groups, num_columns);
@@ -165,17 +158,15 @@ pub(crate) fn parse_page_index(
     }
 }
 
+/// Parses the column indexes of `mask`; its one caller skips it when the column index policy is
+/// [`PageIndexPolicy::Skip`].
 fn parse_column_index(
     metadata: &ParquetMetaData,
-    column_index_policy: PageIndexPolicy,
     mask: &ColumnChunkMask,
     page_index_builder: &mut PageIndexBuilder,
     bytes: &Bytes,
     start_offset: u64,
 ) -> Result<()> {
-    if column_index_policy == PageIndexPolicy::Skip {
-        return Ok(());
-    }
     for rg_idx in mask.row_group_indices(metadata.num_row_groups()) {
         let rg = metadata.row_group(rg_idx);
         for col_idx in mask.column_indices(rg.num_columns()) {
@@ -192,6 +183,8 @@ fn parse_column_index(
     Ok(())
 }
 
+/// Parses the offset indexes of `mask`; its one caller skips it when the policy is
+/// [`PageIndexPolicy::Skip`].
 fn parse_offset_index(
     metadata: &ParquetMetaData,
     offset_index_policy: PageIndexPolicy,
@@ -200,9 +193,6 @@ fn parse_offset_index(
     bytes: &Bytes,
     start_offset: u64,
 ) -> Result<()> {
-    if offset_index_policy == PageIndexPolicy::Skip {
-        return Ok(());
-    }
     for rg_idx in mask.row_group_indices(metadata.num_row_groups()) {
         let rg = metadata.row_group(rg_idx);
         for col_idx in mask.column_indices(rg.num_columns()) {

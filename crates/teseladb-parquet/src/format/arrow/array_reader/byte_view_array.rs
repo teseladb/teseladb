@@ -772,3 +772,124 @@ mod tests {
         assert_eq!(view_buffer.buffers.len(), 1);
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod edge_tests {
+    use super::*;
+    use crate::format::arrow::array_reader::test_util::{
+        encode_byte_array, encode_dictionary, utf8_column,
+    };
+    use crate::format::column::reader::decoder::ColumnValueDecoder;
+    use crate::format::data_type::ByteArray;
+    use crate::format::encodings::encoding::{DeltaBitPackEncoder, Encoder};
+    use crate::format::util::InMemoryPageIterator;
+    use crate::format::util::test_common::page_util::{DataPageBuilder, DataPageBuilderImpl};
+
+    fn strings(values: &[&str]) -> Vec<ByteArray> {
+        values.iter().map(|s| ByteArray::from(*s)).collect()
+    }
+
+    fn delta_lengths(lengths: &[i32]) -> Bytes {
+        let mut encoder = DeltaBitPackEncoder::<Int32Type>::new();
+        encoder.put(lengths).unwrap();
+        encoder.flush_buffer().unwrap()
+    }
+
+    #[test]
+    fn a_decoder_without_data_refuses_to_read_or_skip() {
+        let mut decoder = ByteViewArrayColumnValueDecoder::new(&utf8_column());
+        let mut out = ViewBuffer::default();
+        assert!(decoder.read(&mut out, 1).unwrap_err().to_string().contains("no decoder set"));
+        assert!(decoder.skip_values(1).unwrap_err().to_string().contains("no decoder set"));
+        let err = decoder
+            .set_dict(Bytes::from(vec![]), 0, Encoding::DELTA_BINARY_PACKED, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("Unsupported encoding type for dictionary"), "{err}");
+    }
+
+    #[test]
+    fn dictionary_indices_need_a_dictionary() {
+        let (_, indices) = encode_dictionary(&strings(&["a", "b"]));
+        let mut decoder =
+            ByteViewArrayDecoder::new(Encoding::RLE_DICTIONARY, indices, 2, Some(2), false)
+                .unwrap();
+        let mut out = ViewBuffer::default();
+        let err = decoder.read(&mut out, 2, None).unwrap_err();
+        assert!(err.to_string().contains("dictionary required"), "{err}");
+        let err = decoder.skip(2, None).unwrap_err();
+        assert!(err.to_string().contains("dictionary required"), "{err}");
+    }
+
+    #[test]
+    fn truncated_plain_values_end_in_eof() {
+        let mut out = ViewBuffer::default();
+        let mut d = ByteViewArrayDecoderPlain::new(Bytes::from(vec![5, 0, 0]), 1, None, false);
+        assert!(matches!(d.read(&mut out, 1), Err(ParquetError::EOF(_))));
+        let mut d =
+            ByteViewArrayDecoderPlain::new(Bytes::from(vec![5, 0, 0, 0, b'a']), 1, None, false);
+        assert!(matches!(d.read(&mut out, 1), Err(ParquetError::EOF(_))));
+        let mut d = ByteViewArrayDecoderPlain::new(Bytes::from(vec![1, 0]), 1, None, false);
+        assert!(matches!(d.skip(1), Err(ParquetError::EOF(_))));
+    }
+
+    #[test]
+    fn skipping_stops_at_the_end_of_the_page() {
+        let data = encode_byte_array(Encoding::PLAIN, &strings(&["a"]));
+        let mut d = ByteViewArrayDecoderPlain::new(data, 3, None, false);
+        assert_eq!(d.skip(3).unwrap(), 1);
+    }
+
+    fn dictionary_of(values: &[&str]) -> ViewBuffer {
+        let mut decoder = ByteViewArrayColumnValueDecoder::new(&utf8_column());
+        let data = encode_byte_array(Encoding::PLAIN, &strings(values));
+        decoder.set_dict(data, values.len() as u32, Encoding::PLAIN, false).unwrap();
+        decoder.dict.take().unwrap()
+    }
+
+    #[test]
+    fn dictionary_reads_of_nothing_or_from_nothing_give_nothing() {
+        let (_, indices) = encode_dictionary(&strings(&["a", "b"]));
+        let mut d = ByteViewArrayDecoderDictionary::new(indices, 2, Some(2)).unwrap();
+        let mut out = ViewBuffer::default();
+        assert_eq!(d.read(&mut out, &dictionary_of(&["a"]), 0).unwrap(), 0);
+        assert_eq!(d.skip(&ViewBuffer::default(), 2).unwrap(), 0);
+    }
+
+    #[test]
+    fn keys_past_the_dictionary_are_refused() {
+        let (_, indices) = encode_dictionary(&strings(&["a", "b", "c"]));
+        let dict = dictionary_of(&["a"]);
+
+        let mut d = ByteViewArrayDecoderDictionary::new(indices.clone(), 3, Some(3)).unwrap();
+        let mut out = ViewBuffer::default();
+        let err = d.read(&mut out, &dict, 3).unwrap_err();
+        assert!(err.to_string().contains("invalid key=1 for dictionary"), "{err}");
+
+        // With another block before the dictionary's, the views are moved to their block.
+        let mut d = ByteViewArrayDecoderDictionary::new(indices, 3, Some(3)).unwrap();
+        let mut out = ViewBuffer::default();
+        out.append_block(Buffer::from(vec![1u8]));
+        let err = d.read(&mut out, &dict, 3).unwrap_err();
+        assert!(err.to_string().contains("invalid key=1 for dictionary"), "{err}");
+    }
+
+    #[test]
+    fn delta_lengths_must_be_positive_and_present() {
+        let err = ByteViewArrayDecoderDeltaLength::new(delta_lengths(&[-1]), false).err().unwrap();
+        assert!(err.to_string().contains("negative delta length"), "{err}");
+        let err = ByteViewArrayDecoderDeltaLength::new(delta_lengths(&[5]), false).err().unwrap();
+        assert!(err.to_string().contains("Insufficient delta length"), "{err}");
+    }
+
+    #[test]
+    fn a_view_reader_reports_its_definition_level() {
+        let desc = utf8_column();
+        let mut pb = DataPageBuilderImpl::new(desc.clone(), 1, true);
+        pb.add_def_levels(1, &[1]);
+        pb.add_values::<crate::format::data_type::ByteArrayType>(Encoding::PLAIN, &strings(&["x"]));
+        let pages = InMemoryPageIterator::new(vec![vec![pb.consume()]]);
+        let reader = make_byte_view_array_reader(Box::new(pages), desc, None, 4, None).unwrap();
+        assert_eq!(reader.max_def_level(), 1);
+    }
+}

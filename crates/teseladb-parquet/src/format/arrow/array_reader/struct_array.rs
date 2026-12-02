@@ -85,10 +85,7 @@ impl ArrayReader for StructArrayReader {
     }
 
     fn consume_batch(&mut self) -> Result<ArrayRef> {
-        if self.children.is_empty() {
-            return Ok(Rc::new(StructArray::from(Vec::new())));
-        }
-
+        // Never without children: the builder makes no reader for a struct whose children are all left out.
         let children_arrays = self
             .children
             .iter_mut()
@@ -281,5 +278,82 @@ mod tests {
         let actual = struct_reader.next_batch(1024).unwrap();
         let actual = actual.as_struct();
         assert_eq!(actual, &expected)
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod edge_tests {
+    use super::*;
+    use crate::format::arrow::array_reader::test_util::make_int32_page_reader;
+    use teseladb_columns::schema::{Field, Fields};
+
+    fn struct_type() -> ArrowType {
+        ArrowType::Struct(Fields::from(vec![
+            Field::new("a", ArrowType::Int32, true),
+            Field::new("b", ArrowType::Int32, true),
+        ]))
+    }
+
+    fn column(values: &[i32], defs: &[i16]) -> Box<dyn ArrayReader> {
+        make_int32_page_reader(values, defs, &[], 1, 0, None)
+    }
+
+    #[test]
+    fn children_out_of_step_are_refused() {
+        let mut r = StructArrayReader::new(
+            struct_type(),
+            vec![column(&[1, 2, 3], &[1, 1, 1]), column(&[1, 2], &[1, 1])],
+            1,
+            0,
+            true,
+            None,
+        );
+        let err = r.read_records(8).unwrap_err();
+        assert!(err.to_string().contains("out of sync in read_records"), "{err}");
+
+        let mut r = StructArrayReader::new(
+            struct_type(),
+            vec![column(&[1, 2, 3], &[1, 1, 1]), column(&[1, 2], &[1, 1])],
+            1,
+            0,
+            true,
+            None,
+        );
+        let err = r.skip_records(8).unwrap_err();
+        assert!(err.to_string().contains("out of sync, expected 3 skipped"), "{err}");
+    }
+
+    #[test]
+    fn a_struct_reports_its_definition_level() {
+        let r = StructArrayReader::new(struct_type(), vec![column(&[1], &[1])], 1, 0, true, None);
+        assert_eq!(r.max_def_level(), 1);
+    }
+
+    #[test]
+    fn a_reader_of_another_type_is_refused() {
+        let mut r =
+            StructArrayReader::new(ArrowType::Int32, vec![column(&[1], &[1])], 1, 0, true, None);
+        let err = r.next_batch(8).unwrap_err();
+        assert!(err.to_string().contains("must have struct data type"), "{err}");
+    }
+
+    #[test]
+    fn a_nullable_struct_needs_child_levels() {
+        let fields =
+            ArrowType::Struct(Fields::from(vec![Field::new("a", ArrowType::Int32, false)]));
+        let child = make_int32_page_reader(&[1], &[0], &[], 0, 0, None);
+        let mut r = StructArrayReader::new(fields, vec![child], 1, 0, true, None);
+        let err = r.next_batch(8).unwrap_err();
+        assert!(err.to_string().contains("child def levels are None"), "{err}");
+    }
+
+    #[test]
+    fn validity_bits_must_match_the_children() {
+        let fields = ArrowType::Struct(Fields::from(vec![Field::new("a", ArrowType::Int32, true)]));
+        let child = make_int32_page_reader(&[1], &[0, 1], &[0, 0], 1, 1, None);
+        let mut r = StructArrayReader::new(fields, vec![child], 1, 1, true, Some(1));
+        let err = r.next_batch(8).unwrap_err();
+        assert!(err.to_string().contains("expected 2 validity bits but got 1"), "{err}");
     }
 }

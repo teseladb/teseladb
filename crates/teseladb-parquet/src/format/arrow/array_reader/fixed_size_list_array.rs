@@ -604,3 +604,68 @@ mod tests {
         assert_eq!(col, &expected);
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod edge_tests {
+    use super::*;
+    use crate::format::arrow::array_reader::test_util::make_int32_page_reader;
+    use teseladb_columns::schema::Field;
+
+    fn reader(item: Box<dyn ArrayReader>, size: usize) -> FixedSizeListArrayReader {
+        let data_type = ArrowType::FixedSizeList(
+            Rc::new(Field::new_list_field(ArrowType::Int32, true)),
+            size as i32,
+        );
+        FixedSizeListArrayReader::new(item, size, data_type, 1, 1, true, None)
+    }
+
+    fn error_of(values: &[i32], defs: &[i16], reps: &[i16], max_rep: i16, size: usize) -> String {
+        let item = make_int32_page_reader(values, defs, reps, 1, max_rep, Some(1));
+        reader(item, size).next_batch(16).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn nothing_read_gives_an_empty_list() {
+        let item = make_int32_page_reader(&[1, 2], &[1, 1], &[0, 1], 1, 1, Some(1));
+        let mut r = reader(item, 2);
+        assert_eq!(r.max_def_level(), 1);
+        assert_eq!(r.skip_records(1).unwrap(), 1);
+        assert_eq!(r.next_batch(16).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_child_without_levels_is_refused() {
+        let item = make_int32_page_reader(&[1, 2], &[0, 0], &[], 0, 0, None);
+        let err = reader(item, 2).next_batch(16).unwrap_err();
+        assert!(err.to_string().contains("def levels are None"), "{err}");
+    }
+
+    #[test]
+    fn a_short_last_row_is_misaligned() {
+        let err = error_of(&[1], &[1], &[0], 1, 2);
+        assert!(err.contains("misaligned row with length 1"), "{err}");
+    }
+
+    #[test]
+    fn a_nested_repetition_inside_a_null_list_is_refused() {
+        let err = error_of(&[1, 2], &[1, 1, 0], &[0, 1, 2], 2, 2);
+        assert!(err.contains("repetition level too large"), "{err}");
+    }
+
+    #[test]
+    fn a_repetition_after_a_row_without_items_counts_nothing() {
+        let item = make_int32_page_reader(&[], &[0, 0], &[0, 1], 1, 1, Some(1));
+        let array = reader(item, 2).next_batch(16).unwrap();
+        // A definition level of 0 is one below the list's own: the list is there and its items are padded nulls.
+        assert_eq!(array.len(), 1);
+        assert!(!array.is_null(0));
+    }
+
+    #[test]
+    fn a_child_padded_for_null_lists_does_not_match() {
+        let item = make_int32_page_reader(&[1, 2], &[0, 1, 1], &[0, 0, 1], 1, 1, None);
+        let err = reader(item, 2).next_batch(16).unwrap_err();
+        assert!(err.to_string().contains("expected 2 entries but got 3"), "{err}");
+    }
+}

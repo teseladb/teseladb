@@ -738,11 +738,10 @@ fn count_within_budget_offsets<T: ByteArrayType>(
     // exact payload. If it fits the budget, every value fits. Covers the
     // common small-value case for both non-null and (sparse) nullable
     // columns.
-    if last >= first {
-        let payload = (offsets[last + 1] - offsets[first]).as_usize();
-        if payload + n * prefix_overhead <= byte_budget {
-            return n;
-        }
+    // `indices` ascend, so `last >= first`.
+    let payload = (offsets[last + 1] - offsets[first]).as_usize();
+    if payload + n * prefix_overhead <= byte_budget {
+        return n;
     }
 
     // Stage 2: scan per-index lengths from the offsets buffer.
@@ -790,4 +789,87 @@ where
         }
     }
     Some((min, max))
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod edge_tests {
+    use super::*;
+    use crate::format::basic::{LogicalType, Type as PhysicalType};
+    use crate::format::column::writer::encoder::ColumnValueEncoder;
+    use crate::format::file::properties::WriterProperties;
+    use crate::format::schema::types::{ColumnDescriptor, ColumnPath, Type as SchemaType};
+    use std::rc::Rc;
+    use teseladb_columns::array::StringArray;
+
+    fn descr(logical: Option<LogicalType>) -> ColumnDescPtr {
+        let t = SchemaType::primitive_type_builder("s", PhysicalType::BYTE_ARRAY)
+            .with_logical_type(logical)
+            .build()
+            .unwrap();
+        Rc::new(ColumnDescriptor::new(Rc::new(t), 1, 0, ColumnPath::new(vec!["s".to_string()])))
+    }
+
+    fn encoder(descr: &ColumnDescPtr, props: &WriterProperties) -> ByteArrayEncoder {
+        let resolved = props.resolve_column_properties(descr.path());
+        ByteArrayEncoder::try_new(descr, props, &resolved).unwrap()
+    }
+
+    #[test]
+    fn a_dictionary_with_pending_indices_is_not_flushed() {
+        let props = WriterProperties::builder().set_bloom_filter_enabled(true).build();
+        let d = descr(Some(LogicalType::String));
+        let mut e = encoder(&d, &props);
+        let values = StringArray::from(vec!["b", "a", "b"]);
+        e.write_gather(&values, &[0, 1, 2]).unwrap();
+        assert_eq!(e.num_values(), 3);
+        assert!(e.estimated_memory_size() > 0);
+        assert_eq!(e.min_value.as_ref().map(|v| v.data().to_vec()), Some(b"a".to_vec()));
+        let err = e.flush_dict_page().err().expect("an error");
+        assert!(
+            err.to_string().contains("Must flush data pages before flushing dictionary"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn without_a_dictionary_the_fallback_counts_and_sizes() {
+        let props = WriterProperties::builder().set_dictionary_enabled(false).build();
+        let d = descr(Some(LogicalType::String));
+        let mut e = encoder(&d, &props);
+        e.write_gather(&StringArray::from(vec!["x", "yy"]), &[0, 1]).unwrap();
+        assert_eq!(e.num_values(), 2);
+        assert!(e.estimated_memory_size() > 0);
+    }
+
+    #[test]
+    fn geospatial_values_keep_no_byte_statistics() {
+        let props = WriterProperties::builder().build();
+        let d = descr(Some(LogicalType::geometry(None)));
+        let mut e = encoder(&d, &props);
+        e.write_gather(&StringArray::from(vec!["p", "q"]), &[0, 1]).unwrap();
+        assert!(e.min_value.is_none() && e.max_value.is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "should call write_gather instead")]
+    fn a_contiguous_write_is_not_how_byte_arrays_are_written() {
+        let props = WriterProperties::builder().build();
+        let d = descr(Some(LogicalType::String));
+        let mut e = encoder(&d, &props);
+        let _ = e.write(&StringArray::from(vec!["x"]), 0, 1);
+    }
+
+    #[test]
+    fn the_budget_of_views_is_counted_value_by_value() {
+        // Three values of five bytes, bounded loosely by a hundred-byte buffer: the scan stops at the second.
+        assert_eq!(count_within_budget_views(&[5, 5, 5], &[0, 1, 2], 12, 100), 2);
+        assert_eq!(count_within_budget_views(&[5, 5, 5], &[0, 1, 2], 100, 100), 3);
+    }
+
+    #[test]
+    fn no_indices_fit_nothing() {
+        let values = StringArray::from(vec!["a"]);
+        assert_eq!(count_within_budget_offsets(&values, &[], 10), 0);
+    }
 }

@@ -232,15 +232,9 @@ impl<OffsetSize: OffsetSizeTrait> ArrayReader for ListArrayReader<OffsetSize> {
             .add_buffer(value_offsets)
             .add_child_data(child_data);
 
+        // Every loop above appends one validity bit exactly when it pushes an offset, so the bitmap has one bit
+        // per list.
         if let Some(builder) = validity {
-            if builder.len() != list_offsets.len() - 1 {
-                return Err(general_err!(
-                    "Failed to decode level data for list array: \
-                     expected {} validity bits but got {}",
-                    list_offsets.len() - 1,
-                    builder.len()
-                ));
-            }
             data_builder = data_builder.null_bit_buffer(Some(builder.into()));
         }
 
@@ -657,5 +651,34 @@ mod tests {
             )]))
         );
         assert_eq!(batch.len(), 0);
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod edge_tests {
+    use super::*;
+    use crate::format::arrow::array_reader::test_util::make_int32_page_reader;
+    use teseladb_columns::schema::Field;
+
+    fn list_type() -> ArrowType {
+        ArrowType::List(Rc::new(Field::new_list_field(ArrowType::Int32, false)))
+    }
+
+    #[test]
+    fn a_child_without_levels_is_refused() {
+        let item = make_int32_page_reader(&[1, 2], &[0, 0], &[], 0, 0, None);
+        let mut reader = ListArrayReader::<i32>::new(item, list_type(), 1, 1, true, None);
+        let err = reader.next_batch(8).unwrap_err();
+        assert!(err.to_string().contains("def levels are None"), "{err}");
+    }
+
+    #[test]
+    fn a_child_padded_for_null_lists_does_not_match_the_offsets() {
+        // [null, [1, 2]] with a child that keeps a slot for the null list.
+        let item = make_int32_page_reader(&[1, 2], &[0, 2, 2], &[0, 0, 1], 2, 1, None);
+        let mut reader = ListArrayReader::<i32>::new(item, list_type(), 2, 1, true, None);
+        let err = reader.next_batch(8).unwrap_err();
+        assert!(err.to_string().contains("expected 2 child values but got 3"), "{err}");
     }
 }

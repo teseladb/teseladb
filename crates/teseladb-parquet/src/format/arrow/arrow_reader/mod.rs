@@ -1404,10 +1404,6 @@ impl<T: ChunkReader + 'static> RowGroups for ReaderRowGroups<T> {
     fn row_groups(&self) -> Box<dyn Iterator<Item = &RowGroupMetaData> + '_> {
         Box::new(self.row_groups.iter().map(move |i| self.metadata.row_group(*i)))
     }
-
-    fn metadata(&self) -> &ParquetMetaData {
-        self.metadata.as_ref()
-    }
 }
 
 struct ReaderPageIterator<T: ChunkReader> {

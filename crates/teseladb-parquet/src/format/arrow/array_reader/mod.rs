@@ -26,7 +26,6 @@ use crate::format::arrow::record_reader::GenericRecordReader;
 use crate::format::arrow::record_reader::buffer::ValuesBuffer;
 use crate::format::column::page::PageIterator;
 use crate::format::column::reader::decoder::ColumnValueDecoder;
-use crate::format::file::metadata::ParquetMetaData;
 use crate::format::file::reader::{FilePageIterator, FileReader};
 
 mod builder;
@@ -157,13 +156,8 @@ pub trait RowGroups {
     /// across all row groups in this collection.
     fn column_chunks(&self, i: usize) -> Result<Box<dyn PageIterator>>;
 
-    /// Returns an iterator over the row groups in this collection
-    ///
-    /// Note this may not include all row groups in [`Self::metadata`].
+    /// Returns an iterator over the row groups in this collection, which may be fewer than the file's.
     fn row_groups(&self) -> Box<dyn Iterator<Item = &RowGroupMetaData> + '_>;
-
-    /// Returns the parquet metadata
-    fn metadata(&self) -> &ParquetMetaData;
 }
 
 impl RowGroups for Rc<dyn FileReader> {
@@ -178,10 +172,6 @@ impl RowGroups for Rc<dyn FileReader> {
 
     fn row_groups(&self) -> Box<dyn Iterator<Item = &RowGroupMetaData> + '_> {
         Box::new(FileReader::metadata(self.as_ref()).row_groups().iter())
-    }
-
-    fn metadata(&self) -> &ParquetMetaData {
-        FileReader::metadata(self.as_ref())
     }
 }
 

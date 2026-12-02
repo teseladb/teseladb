@@ -135,6 +135,8 @@ fn run_test(reader: Reader) {
     // Step 4: Install the custom provider into metadata
     let metadata_builder = metadata.clone().into_builder().set_page_index(Some(provider.clone()));
     let metadata_with_custom_index = Rc::new(metadata_builder.build());
+    // The size of an index of another kind is not known: the metadata counts only its own parts.
+    assert_eq!(metadata_with_custom_index.memory_size(), metadata.memory_size());
 
     // Step 5: Create ArrowReaderMetadata with the custom page index
     let arrow_metadata = ArrowReaderMetadata::try_new(
