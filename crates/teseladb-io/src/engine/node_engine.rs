@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -82,6 +82,18 @@ static PROCESS: Mutex<Process> =
     Mutex::new(Process { running: false, gate: None, client: None, busy: 0 });
 /// Signalled when the turn, the gate, the client engine or its leases change.
 static CHANGED: Condvar = Condvar::new();
+
+/// Whether the engine that is the process's `alien` default has its queues: from its first task
+/// until its application returns. Its instance is the default from the moment the application is
+/// made, before its reactors give it queues, and `alien::run_on` aborts the process on an instance
+/// without them; a thread that is not a shard posts only while this holds ([`queues_ready`]).
+static QUEUES_READY: AtomicBool = AtomicBool::new(false);
+
+/// Whether a thread that is not a shard may queue a closure on the process's default `alien`
+/// instance: an engine runs and has run its first task.
+pub(crate) fn queues_ready() -> bool {
+    QUEUES_READY.load(Ordering::Acquire)
+}
 
 fn process() -> std::sync::MutexGuard<'static, Process> {
     PROCESS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -280,6 +292,8 @@ impl NodeEngine {
             };
             let mut app = AppTemplate::new(config);
             let code = app.run(args, move || {
+                // The first task: the reactors run and the `alien` queues are in.
+                QUEUES_READY.store(true, Ordering::Release);
                 let wake = Rc::new(Wake::default());
                 EXIT.with(|e| *e.borrow_mut() = Some(wake.clone()));
                 // SIGINT and SIGTERM through shard 0's reactor (023 FR-031).
@@ -289,6 +303,8 @@ impl NodeEngine {
                     Ok(())
                 })
             });
+            // The reactors ended: nothing is queued on their instance any more.
+            QUEUES_READY.store(false, Ordering::Release);
             drop(app);
             // The next engine of the process registers its own instance.
             alien::internal::DEFAULT_INSTANCE.store(std::ptr::null_mut(), Ordering::Release);
@@ -618,5 +634,28 @@ impl NodeEngine {
 impl Drop for NodeEngine {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::engine::wait;
+
+    #[test]
+    fn a_post_while_an_engine_starts_and_has_no_queues_yet_is_not_sent() {
+        // In the process's turn: no engine runs meanwhile, and none starts.
+        let turn = Turn::take().expect("the process's turn");
+        // An engine between its start and its reactors: its instance is the process's default
+        // already, without the queues an alien thread posts into (a unit test's message posted
+        // while another test's engine started aborted the whole test binary).
+        // Kept for the rest of the process, as an engine's would be while a post may read it.
+        let starting: &'static mut alien::Instance = Box::leak(Box::default());
+        alien::internal::DEFAULT_INSTANCE.store(starting, Ordering::Release);
+        let posted = wait::post(0, Box::new(|| {}));
+        alien::internal::DEFAULT_INSTANCE.store(std::ptr::null_mut(), Ordering::Release);
+        drop(turn);
+        assert!(!posted, "a post into an instance without queues");
     }
 }

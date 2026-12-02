@@ -349,6 +349,10 @@ mod tests {
 
     #[test]
     fn an_encrypted_file_starts_with_its_header_and_seals_each_message() {
+        // In its turn: no engine runs in the process meanwhile, so each message is in the file
+        // once it is pushed (crate::outlet); posted to another test's engine as it started, it
+        // aborted the test binary.
+        let _turn = crate::outbound::test_engine::exclusive();
         let dir = std::env::temp_dir().join(format!("teseladb-audit-enc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -410,6 +414,8 @@ mod tests {
 
     #[test]
     fn each_destination_takes_the_messages_its_filter_lets_through() {
+        // In its turn, as the test above.
+        let _turn = crate::outbound::test_engine::exclusive();
         let dir = std::env::temp_dir().join(format!("teseladb-audit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

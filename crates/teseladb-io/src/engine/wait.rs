@@ -225,7 +225,11 @@ mod rt {
             drop(Smp::submit_to(shard, f));
             return true;
         }
-        if alien::internal::default_instance().is_null() {
+        // An engine that starts is the process's default before its reactors give it queues:
+        // nothing can be queued on it yet (`alien::run_on` would abort the process).
+        if alien::internal::default_instance().is_null()
+            || !super::super::node_engine::queues_ready()
+        {
             return false;
         }
         #[allow(deprecated)]

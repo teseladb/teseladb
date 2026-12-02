@@ -44,7 +44,7 @@ use crate::authz_lease::{AuthGate, AuthLeaseDriver};
 use crate::catalog_ops::{CatalogAnswer, CatalogOps, CatalogReq, CatalogSender};
 use crate::clustertime_keys::KeyDriver;
 use crate::coresm::{CoreOutput, CoreSm, Group0Holder};
-use crate::data::{DataCore, DataReq, DataSender, Fold, IoOwner};
+use crate::data::{DataCore, DataReq, DataSender, Fold, IoOwner, RemoteTarget};
 use crate::data_wire::RemoteReq;
 use crate::forward::{Fetch, FetchReply, GATE_BEHIND, GATE_HELD, Request};
 use crate::frames::{from_wire, to_wire};
@@ -167,6 +167,10 @@ pub enum NodeMsg {
     /// the core's own mailbox when its frame was read, so the frames of Raft and of heartbeats read
     /// with it go first and it takes its service class like the node's own (012 FR-030).
     Forwarded((NodeId, u64), GroupId, RemoteReq),
+    /// A [`NodeMsg::Forwarded`] that core `.3` of the node received for a range this core runs
+    /// (007 FR-011: the range moved between cores): the answer goes back through that core
+    /// ([`NodeMsg::FetchAnswer`]), whose connection the asker waits on.
+    Relayed((NodeId, u64), GroupId, RemoteReq, u16),
     /// The mailboxes of the node's cores, in core order (sent once at start).
     Cores(Vec<CoreSender<NodeMsg>>),
     /// Group 0's ranges, from core 0 to the other cores.
@@ -1974,8 +1978,29 @@ impl NodeLogic {
                     }
                     (Ok(Request::Data(body)), Some(data)) => {
                         let from = (f.from, f.req);
-                        let own = self.cores.get(usize::from(self.core.core_index()));
-                        match (data.remote_target(&mut self.core, from, &body), own) {
+                        let via = self.core.core_index();
+                        let own = self.cores.get(usize::from(via));
+                        let target = match data.remote_target(&mut self.core, from, &body) {
+                            RemoteTarget::Answered => None,
+                            RemoteTarget::Here(g, r) => Some((g, r)),
+                            // A range another core of the node runs: that core serves it, and
+                            // its answer comes back to go on this core's connection (007
+                            // FR-011). One whose mailbox is full or closed refuses it as
+                            // overloaded, and the asker tries again.
+                            RemoteTarget::Core(c, g, r) => {
+                                let msg = CoreInput::App(NodeMsg::Relayed(from, g, r, via));
+                                let sent = match self.cores.get(usize::from(c)) {
+                                    Some(tx) => tx.send(msg).is_ok(),
+                                    None => false,
+                                };
+                                if !sent {
+                                    let body = DataCore::overloaded_answer();
+                                    self.core.answer_forward(from.0, from.1, body);
+                                }
+                                None
+                            }
+                        };
+                        match (target, own) {
                             (None, _) => {}
                             // Into the core's own mailbox (012 FR-030).
                             (Some((g, r)), Some(tx)) => {
@@ -2443,7 +2468,7 @@ impl CoreLogic for NodeLogic {
     fn service_class(&self, msg: &NodeMsg) -> ServiceClass {
         match msg {
             NodeMsg::Data(req, _) | NodeMsg::AdmittedData(req, _) => data_class(req),
-            NodeMsg::Forwarded(_, _, req) => remote_class(req),
+            NodeMsg::Forwarded(_, _, req) | NodeMsg::Relayed(_, _, req, _) => remote_class(req),
             _ => ServiceClass::Foreground,
         }
     }
@@ -2469,6 +2494,10 @@ impl CoreLogic for NodeLogic {
             NodeMsg::Forwarded(from, _, _) => {
                 DataCore::refuse_remote(&mut self.core, from);
                 self.pump();
+                None
+            }
+            NodeMsg::Relayed(from, _, _, via) => {
+                self.relay_answer(via, from, DataCore::overloaded_answer());
                 None
             }
             other => Some(other),
@@ -2507,6 +2536,14 @@ impl CoreLogic for NodeLogic {
                     took(Stage::CoreRequest, began);
                 }
                 None => DataCore::refuse_remote(&mut self.core, from),
+            },
+            NodeMsg::Relayed(from, g, r, via) => match &mut self.data {
+                Some(data) => {
+                    let began = Instant::now();
+                    data.run_relayed(&mut self.core, from, (g, r), via, (now, self.wall_ms));
+                    took(Stage::CoreRequest, began);
+                }
+                None => self.relay_answer(via, from, DataCore::overloaded_answer()),
             },
             NodeMsg::Cores(cores) => {
                 crate::sql_exchange::set_cores(&cores);

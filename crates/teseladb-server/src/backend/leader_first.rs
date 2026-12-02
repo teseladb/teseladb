@@ -3,10 +3,13 @@
 //! goes to the followers, at their closed marks, only when no leader can be reached. A range just split has no leader
 //! in the routing table until its leader publishes itself: the read went to the nearest follower then, at a mark up to
 //! seconds old, and missed the writes confirmed with `w: majority` just before it (025 T080, scenario
-//! `dump-restore-indexes`).
+//! `dump-restore-indexes`). A range whose replicas know no leader is electing one, a range just cut among them: the
+//! read asks for its leader again for up to [`ELECTION_WAIT`] before the followers read it.
 //!
 //! No request between nodes changes: the attempt on the leader is the scan of `primary` and the reads on the
 //! followers are the scan with a preference, which nodes of 0.2.2 read too.
+
+use std::time::{Duration, Instant};
 
 use teseladb_range::host::RangeError;
 use teseladb_router::read_pref::{Mode, ReadPreference};
@@ -18,6 +21,10 @@ use crate::data_wire::RemoteReq;
 
 /// Refusals naming another leader after which the read goes to the followers: the leader keeps moving.
 const LEADER_TRIES: u32 = 3;
+
+/// How long a read waits for a range whose replicas know no leader to elect one before the followers read it: a few
+/// election timeouts of a range (150 to 300 ms, `teseladb_raft::RaftConfig`) with their pre-votes.
+pub(crate) const ELECTION_WAIT: Duration = Duration::from_secs(1);
 
 /// Where the next attempt of a `primaryPreferred` read goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +40,8 @@ pub(crate) struct LeaderFirst {
     /// The route's leader did not hold the range (its hint is stale): the next attempt goes to whatever leader this
     /// node's core knows.
     skip_route: bool,
+    /// When this node's core first answered that no replica knew a leader: the range elects one meanwhile.
+    leaderless: Option<Instant>,
 }
 
 impl LeaderFirst {
@@ -40,7 +49,14 @@ impl LeaderFirst {
     #[must_use]
     pub(crate) fn new(pref: Option<&ReadPreference>) -> LeaderFirst {
         let preferred = pref.is_some_and(|p| p.mode == Mode::PrimaryPreferred);
-        LeaderFirst { preferred, on: preferred, misses: 0, named: None, skip_route: false }
+        LeaderFirst {
+            preferred,
+            on: preferred,
+            misses: 0,
+            named: None,
+            skip_route: false,
+            leaderless: None,
+        }
     }
 
     /// The request for range `e` of `req`, as built for the read, and whether it goes to the leader. Under
@@ -71,9 +87,9 @@ impl LeaderFirst {
         }
     }
 
-    /// The attempt on the leader, sent `at` a named node or not, was refused with `refused`: whether the next attempt
-    /// goes at once (a leader was named, or the read now goes to the followers).
-    pub(crate) fn after(&mut self, refused: &RangeError, at: bool) -> bool {
+    /// The attempt on the leader, sent `at` a named node or not, was refused with `refused` at `now`: whether the next
+    /// attempt goes at once (a leader was named, or the read now goes to the followers).
+    pub(crate) fn after(&mut self, refused: &RangeError, at: bool, now: Instant) -> bool {
         let before = (self.on, self.named);
         match refused {
             RangeError::NotLeader { hint } if hint.0 != 0 => {
@@ -87,8 +103,16 @@ impl LeaderFirst {
                 self.named = None;
                 self.skip_route = true;
             }
-            // This node's core forwarded it and no replica knew a leader, or no answer came: no leader is reachable.
-            RangeError::NotLeader { .. } | RangeError::Timeout | RangeError::Unavailable => {
+            // This node's core forwarded it and no replica knew a leader: the range elects one (a range just cut, a
+            // leader that stepped down), and the read asks again until ELECTION_WAIT passed since the first such answer.
+            RangeError::NotLeader { .. } => {
+                let since = *self.leaderless.get_or_insert(now);
+                if now.saturating_duration_since(since) >= ELECTION_WAIT {
+                    self.on = false;
+                }
+            }
+            // No answer came: no leader is reachable.
+            RangeError::Timeout | RangeError::Unavailable => {
                 self.on = false;
             }
             _ => {}
@@ -182,31 +206,56 @@ mod tests {
     #[test]
     fn the_followers_read_only_once_no_leader_is_reachable() {
         let mut first = LeaderFirst::new(Some(&pref("primaryPreferred")));
-        assert!(first.after(&RangeError::NotLeader { hint: NodeId(0) }, false));
+        let t0 = Instant::now();
+        // No answer in time: no leader is reachable.
+        assert!(first.after(&RangeError::Timeout, false, t0));
         assert!(!first.tries_leader());
         let (request, leader) = first.route(&entry(None), leader_scan(), on_followers);
         assert!(!leader);
         assert_eq!(request, DataReq::Remote(GroupId(7), follower_scan()));
     }
 
+    /// A range just cut has no leader until its replicas elect one, a fraction of a second: the read waits for it
+    /// rather than reading a follower's closed mark, up to seconds old (dump-restore-indexes of the battery, 025
+    /// T080: a find right after a `w: majority` insert of a restored collection read range 6, cut 0.6 s before, on a
+    /// follower and missed one of its two documents).
+    #[test]
+    fn a_range_whose_replicas_know_no_leader_yet_waits_for_its_election() {
+        let mut first = LeaderFirst::new(Some(&pref("primaryPreferred")));
+        let t0 = Instant::now();
+        let none = RangeError::NotLeader { hint: NodeId(0) };
+        // This node's core forwarded it and no replica knew a leader: the next attempt asks again after a pause.
+        assert!(!first.after(&none, false, t0));
+        assert!(first.tries_leader());
+        assert!(!first.after(&none, false, t0 + ELECTION_WAIT / 2));
+        assert!(first.tries_leader());
+        let (request, leader) = first.route(&entry(None), leader_scan(), unused);
+        assert!(leader);
+        assert_eq!(request, DataReq::Remote(GroupId(7), leader_scan()));
+        // No leader after the wait: the followers read it.
+        assert!(first.after(&none, false, t0 + ELECTION_WAIT));
+        assert!(!first.tries_leader());
+    }
+
     #[test]
     fn a_refusal_that_names_a_leader_sends_the_next_attempt_to_it() {
         let mut first = LeaderFirst::new(Some(&pref("primaryPreferred")));
-        assert!(first.after(&RangeError::NotLeader { hint: NodeId(2) }, true));
+        let now = Instant::now();
+        assert!(first.after(&RangeError::NotLeader { hint: NodeId(2) }, true, now));
         let (request, _) = first.route(&entry(Some(3)), leader_scan(), unused);
         assert_eq!(request, DataReq::At(NodeId(2), GroupId(7), leader_scan()));
         // The same leader named again goes after the pause of any refusal.
-        assert!(!first.after(&RangeError::NotLeader { hint: NodeId(2) }, true));
+        assert!(!first.after(&RangeError::NotLeader { hint: NodeId(2) }, true, now));
         assert!(first.tries_leader());
         // A leader that keeps moving: after three refusals the followers read it.
-        assert!(first.after(&RangeError::NotLeader { hint: NodeId(3) }, true));
+        assert!(first.after(&RangeError::NotLeader { hint: NodeId(3) }, true, now));
         assert!(!first.tries_leader());
     }
 
     #[test]
     fn a_stale_route_hint_is_dropped_for_this_node_s_core() {
         let mut first = LeaderFirst::new(Some(&pref("primaryPreferred")));
-        assert!(!first.after(&RangeError::NotLeader { hint: NodeId(0) }, true));
+        assert!(!first.after(&RangeError::NotLeader { hint: NodeId(0) }, true, Instant::now()));
         assert!(first.tries_leader());
         let (request, _) = first.route(&entry(Some(3)), leader_scan(), unused);
         assert_eq!(request, DataReq::Remote(GroupId(7), leader_scan()));
@@ -215,7 +264,7 @@ mod tests {
     #[test]
     fn other_refusals_and_other_preferences_leave_the_read_as_built() {
         let mut first = LeaderFirst::new(Some(&pref("primaryPreferred")));
-        assert!(!first.after(&RangeError::Overloaded, false));
+        assert!(!first.after(&RangeError::Overloaded, false, Instant::now()));
         assert!(first.tries_leader());
         for mode in ["primary", "secondary", "secondaryPreferred", "nearest"] {
             let other = LeaderFirst::new(Some(&pref(mode)));
