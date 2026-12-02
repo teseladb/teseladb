@@ -36,3 +36,37 @@ fn metadata_rebuilt_from_its_builder_is_equal_and_without_its_parts_is_not() {
     assert_eq!(column.index_page_offset(), None);
     assert!(with_index.memory_size() > without_index.memory_size());
 }
+
+#[test]
+fn a_reader_knows_the_size_of_the_footer_it_read_and_needs_metadata_for_page_indexes() {
+    let bytes = test_file();
+    let mut reader = ParquetMetaDataReader::new();
+    assert_eq!(reader.metadata_size(), None);
+    reader.try_parse(&bytes).expect("metadata");
+    let size = reader.metadata_size().expect("a footer read");
+    assert!(size > 8 && size < bytes.len(), "{size}");
+    // Without metadata there are no page indexes to read.
+    let error = ParquetMetaDataReader::new().read_page_index_and_finish(&bytes).unwrap_err();
+    assert!(error.to_string().contains("without ParquetMetaData"), "{error}");
+}
+
+#[test]
+fn only_byte_array_columns_have_their_dictionary_read() {
+    let bytes = test_file();
+    let metadata = ParquetMetaDataReader::new().parse_and_finish(&bytes).expect("metadata");
+    // The key is an integer column.
+    let read = ParquetMetaDataReader::read_column_dictionary(&bytes, &metadata, 0, 0);
+    assert!(read.expect("no error").is_none());
+}
+
+#[test]
+fn a_mask_with_an_empty_axis_selects_nothing_and_indexes_past_its_bounds_are_out() {
+    use teseladb_parquet::format::file::metadata::ColumnChunkMask;
+    assert!(ColumnChunkMask::none().is_none());
+    assert!(ColumnChunkMask::columns([]).is_none());
+    assert!(ColumnChunkMask::row_groups([]).is_none());
+    assert!(!ColumnChunkMask::all().is_none());
+    assert!(!ColumnChunkMask::columns([1]).is_none());
+    let huge = usize::try_from(u32::MAX).expect("a 64-bit target") + 1;
+    assert!(!ColumnChunkMask::all().includes_row_group(huge, usize::MAX));
+}
