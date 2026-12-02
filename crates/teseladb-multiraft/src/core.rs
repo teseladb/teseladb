@@ -1484,7 +1484,18 @@ impl<S: StateMachine> MultiRaftCore<S> {
         // A replica whose snapshot waits for its data takes nothing but a newer snapshot: an
         // entry appended past the parked one would leave the log behind it with a gap if a newer
         // snapshot replaces it, and the replica cannot answer anything until its data is here.
+        // It still asks whoever leads now for its newest snapshot, once per round: a leader that
+        // took the role after it parked never sent it anything and, with no answer, would probe
+        // it forever without sending a snapshot (007 FR-012: archive-release run arc3f, a replica
+        // parked at index 6 for six minutes while its leader was at snapshot 130). The leader's
+        // snapshot is the parked one or newer; a newer one replaces it (`try_install`).
         if grp.parked.is_some() && m.ty != MessageType::SnapshotReq {
+            let from_leader = matches!(m.ty, MessageType::AppendReq | MessageType::Heartbeat);
+            if from_leader && self.now >= grp.refused_at + NEEDS_SNAPSHOT_EVERY {
+                grp.refused_at = self.now;
+                let ask = PeerFrame::SnapshotAck { group: g, index: 0, offset: 0, ok: false };
+                self.frames.push((m.from, ask));
+            }
             return;
         }
         grp.sync_awaiting();
