@@ -506,7 +506,9 @@ fn a_sole_replica_reopened_over_its_log_without_its_data_applies_that_log() {
     // memtable was flushed: it opens with nothing in its LSM and, with a log but no snapshot of
     // it, the server opens it waiting for a snapshot. No other replica can send one, and no other
     // replica can have given its parent a snapshot past a cut either: its log is its whole
-    // history, and it applies it as 0.2.2 did, instead of waiting for ever.
+    // history, and it applies it as 0.2.2 did, instead of waiting for ever. A restart, not a
+    // close: alone, the group's log lets go of the data of what it applied (012 FR-043), which
+    // only the disk keeps for a restart.
     let mut c = Cluster::of(1, 1_000, &[]);
     let l = c.elect();
     for i in 0..AWAY_ENTRIES {
@@ -515,7 +517,9 @@ fn a_sole_replica_reopened_over_its_log_without_its_data_applies_that_log() {
     c.ticks(3);
     let before = c.applied(l);
     let node = c.nodes.get_mut(&l).unwrap();
-    node.core.close_group(G).unwrap();
+    let (store, _) = CoreStore::recover(&StorageConfig::default(), 0, &mut node.disk).unwrap();
+    let cfg = CoreConfig { snapshot_entries: 1_000, instance: 1_001, ..CoreConfig::new(l, 0) };
+    node.core = MultiRaftCore::new(cfg, store, l.0 + 100);
     let needs = Rc::new(Cell::new(true));
     let sm = Cutter { needs: needs.clone(), ..Cutter::default() };
     let desc = GroupDesc { group: G, voters: vec![l], learners: vec![] };
