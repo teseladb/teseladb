@@ -290,12 +290,77 @@ impl AggregateUDFImpl for ApproxPercentileCont {
 /// when it reads them in one batch (025 FR-007, FR-012).
 pub(crate) const VALUES_PER_MERGE: usize = 8_192;
 
+/// The sign bit of a double and of its order key.
+const SIGN: u64 = 1 << 63;
+
+/// The key of `value` whose order as an integer is the order of `f64::total_cmp`: the sign bit set for a positive
+/// value, every bit flipped for a negative one.
+fn order_key(value: f64) -> u64 {
+    let bits = value.to_bits();
+    if bits & SIGN == 0 { bits | SIGN } else { !bits }
+}
+
+/// The value whose key is `key` ([`order_key`]).
+fn value_of_key(key: u64) -> f64 {
+    f64::from_bits(if key & SIGN == 0 { !key } else { key & !SIGN })
+}
+
+/// Below this many keys a comparison sort is quicker than the radix sort's eight counts per key.
+const RADIX_SORT_FROM: usize = 512;
+
+/// Sorts `keys` ascending: a least-significant-digit radix sort by bytes, which skips a byte every key shares (the
+/// high bytes of values of one magnitude), so that a run costs a few linear passes where a comparison sort of 8,192
+/// values takes about 13 comparisons each.
+fn sort_keys(keys: &mut [u64]) {
+    if keys.len() < RADIX_SORT_FROM {
+        keys.sort_unstable();
+        return;
+    }
+    let mut counts = [[0_usize; 256]; 8];
+    for &key in keys.iter() {
+        for (byte, count) in counts.iter_mut().enumerate() {
+            count[(key >> (8 * byte)) as usize & 0xFF] += 1;
+        }
+    }
+    let mut other = vec![0_u64; keys.len()];
+    let mut sorted_in_keys = true;
+    for (byte, count) in counts.iter().enumerate() {
+        if count.contains(&keys.len()) {
+            continue;
+        }
+        let mut next = [0_usize; 256];
+        let mut start = 0;
+        for (slot, &many) in next.iter_mut().zip(count) {
+            *slot = start;
+            start += many;
+        }
+        let (from, to): (&[u64], &mut [u64]) =
+            if sorted_in_keys { (&*keys, &mut other[..]) } else { (&other[..], &mut *keys) };
+        for &key in from {
+            let digit = (key >> (8 * byte)) as usize & 0xFF;
+            to[next[digit]] = key;
+            next[digit] += 1;
+        }
+        sorted_in_keys = !sorted_in_keys;
+    }
+    if !sorted_in_keys {
+        keys.copy_from_slice(&other);
+    }
+}
+
+/// The values of `keys` in ascending order (`f64::total_cmp`), sorting `keys`.
+fn sorted_values(keys: &mut [u64]) -> Vec<f64> {
+    sort_keys(keys);
+    keys.iter().map(|&key| value_of_key(key)).collect()
+}
+
 /// Approx percentile accumulator.
 #[derive(Debug)]
 pub struct ApproxPercentileAccumulator {
     digest: TDigest,
-    /// The values received and not merged into `digest` yet, fewer than [`VALUES_PER_MERGE`].
-    pending: Vec<f64>,
+    /// The values received and not merged into `digest` yet, fewer than [`VALUES_PER_MERGE`], as their order keys
+    /// ([`order_key`]), which sort quicker than the doubles.
+    pending: Vec<u64>,
     percentile: PercentileParam,
     return_type: DataType,
 }
@@ -336,17 +401,15 @@ impl ApproxPercentileAccumulator {
         if self.pending.is_empty() {
             return;
         }
-        self.pending.sort_unstable_by(f64::total_cmp);
-        self.digest = self.digest.merge_sorted_f64(&self.pending);
+        self.digest = self.digest.merge_sorted_f64(&sorted_values(&mut self.pending));
         self.pending.clear();
     }
 
     /// Merges each whole run of pending values, in the order they came, and keeps the rest pending.
     fn merge_full_run(&mut self) {
         while self.pending.len() >= VALUES_PER_MERGE {
-            let run = &mut self.pending[..VALUES_PER_MERGE];
-            run.sort_unstable_by(f64::total_cmp);
-            self.digest = self.digest.merge_sorted_f64(run);
+            let run = sorted_values(&mut self.pending[..VALUES_PER_MERGE]);
+            self.digest = self.digest.merge_sorted_f64(&run);
             self.pending.drain(..VALUES_PER_MERGE);
         }
     }
@@ -358,15 +421,16 @@ impl ApproxPercentileAccumulator {
             DataType::Float64 => {
                 let array = downcast_value!(values, Float64Array);
                 if values.null_count() == 0 {
-                    self.pending.extend_from_slice(array.values());
+                    self.pending.extend(array.values().iter().map(|&value| order_key(value)));
                 } else {
-                    self.pending.extend((0..array.len()).filter(valid).map(|row| array.value(row)));
+                    let key = |row: usize| order_key(array.value(row));
+                    self.pending.extend((0..array.len()).filter(valid).map(key));
                 }
             }
             DataType::Float32 => {
                 let array = downcast_value!(values, Float32Array);
-                let value = |row: usize| f64::from(array.value(row));
-                self.pending.extend((0..array.len()).filter(valid).map(value));
+                let key = |row: usize| order_key(f64::from(array.value(row)));
+                self.pending.extend((0..array.len()).filter(valid).map(key));
             }
             e => {
                 return internal_err!(
@@ -403,8 +467,8 @@ impl Accumulator for ApproxPercentileAccumulator {
         // stage merges them with the other states' values as if they had come in one batch.
         let mut state: Vec<ScalarValue> = if self.digest.count() == 0.0 && !self.pending.is_empty()
         {
-            self.pending.sort_unstable_by(f64::total_cmp);
-            TDigest::of_values(self.digest.max_size(), &self.pending).to_scalar_state()
+            let values = sorted_values(&mut self.pending);
+            TDigest::of_values(self.digest.max_size(), &values).to_scalar_state()
         } else {
             self.merge_pending();
             self.digest.to_scalar_state()
@@ -462,7 +526,8 @@ impl Accumulator for ApproxPercentileAccumulator {
         let (values, digests): (Vec<TDigest>, Vec<TDigest>) =
             states.into_iter().partition(TDigest::holds_values);
         for state in &values {
-            self.pending.extend(state.centroids().iter().map(|centroid| centroid.mean()));
+            self.pending
+                .extend(state.centroids().iter().map(|centroid| order_key(centroid.mean())));
         }
         if !digests.is_empty() {
             self.merge_digests(&digests);
@@ -474,7 +539,7 @@ impl Accumulator for ApproxPercentileAccumulator {
     fn size(&self) -> usize {
         size_of_val(self) + self.digest.size() - size_of_val(&self.digest) + self.return_type.size()
             - size_of_val(&self.return_type)
-            + self.pending.capacity() * size_of::<f64>()
+            + self.pending.capacity() * size_of::<u64>()
     }
 }
 
@@ -526,6 +591,51 @@ mod tests {
                     .expect("state column")
             })
             .collect()
+    }
+
+    #[test]
+    fn values_sorted_by_their_keys_come_in_the_order_of_total_cmp_with_their_bits() {
+        let specials = [
+            f64::NAN,
+            -f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -0.0,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            f64::from_bits(1 | (1 << 63)),
+            f64::MAX,
+            f64::MIN,
+            1.5,
+            -1.5,
+        ];
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        // Below and above the size where the radix sort starts; one magnitude (shared high bytes) and any bits.
+        for len in [3, super::RADIX_SORT_FROM - 1, super::RADIX_SORT_FROM, 9_000] {
+            for narrow in [false, true] {
+                let values: Vec<f64> = (0..len)
+                    .map(|i| match i % 7 {
+                        0 => specials[(next() % specials.len() as u64) as usize],
+                        _ if narrow => 1_000.0 + (next() % 1_000) as f64 / 7.0,
+                        _ => f64::from_bits(next()),
+                    })
+                    .collect();
+                let mut expected = values.clone();
+                expected.sort_by(f64::total_cmp);
+                let mut keys: Vec<u64> = values.iter().map(|&v| super::order_key(v)).collect();
+                let sorted = super::sorted_values(&mut keys);
+                let bits = |all: &[f64]| all.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&sorted), bits(&expected), "{len} values, narrow {narrow}");
+            }
+        }
     }
 
     #[test]

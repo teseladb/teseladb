@@ -18,9 +18,11 @@
 
 use std::cmp::Ordering;
 use std::mem::{size_of, size_of_val};
-use teseladb_columns::datatypes::DataType;
+use std::rc::Rc;
+use teseladb_columns::array::Float64Array;
 use teseladb_columns::datatypes::Float64Type;
 use teseladb_sqlplan::common::cast::as_primitive_array;
+use teseladb_sqlplan::common::utils::SingleRowListArrayBuilder;
 use teseladb_sqlplan::common::{ScalarValue, SqlError};
 use teseladb_sqlplan::exec_err;
 
@@ -582,15 +584,11 @@ impl TDigest {
     /// consuming the output of this method and returning an unpacked
     /// [`TDigest`].
     pub fn to_scalar_state(&self) -> Vec<ScalarValue> {
-        // Gather up all the centroids
-        let centroids: Vec<ScalarValue> = self
-            .centroids
-            .iter()
-            .flat_map(|c| [c.mean(), c.weight()])
-            .map(|v| ScalarValue::Float64(Some(v)))
-            .collect();
-
-        let arr = ScalarValue::new_list_nullable(&centroids, &DataType::Float64);
+        // Gather up all the centroids, written straight into one array (the list the original builds from a scalar
+        // per number, with the same values, field and nulls).
+        let centroids = Float64Array::from_iter_values(
+            self.centroids.iter().flat_map(|c| [c.mean(), c.weight()]),
+        );
 
         vec![
             ScalarValue::UInt64(Some(self.max_size as u64)),
@@ -598,7 +596,7 @@ impl TDigest {
             ScalarValue::Float64(Some(self.count)),
             ScalarValue::Float64(Some(self.max)),
             ScalarValue::Float64(Some(self.min)),
-            ScalarValue::List(arr),
+            SingleRowListArrayBuilder::new(Rc::new(centroids)).build_list_scalar(),
         ]
     }
 
@@ -714,6 +712,7 @@ fn is_sorted(values: &[f64]) -> bool {
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
+    use teseladb_columns::datatypes::DataType;
 
     // A macro to assert the specified `quantile` estimated by `t` is within the
     // allowable relative error bound.
