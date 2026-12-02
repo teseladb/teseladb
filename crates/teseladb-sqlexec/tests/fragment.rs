@@ -217,6 +217,7 @@ fn batch_rows_past_what_sql_batch_rows_takes_refuse_the_specification() {
         (0, None),
         (1024, Some(MAX_BATCH_ROWS + 1)),
         (1024, Some(u32::MAX)),
+        (1024, Some(0)),
     ] {
         let mut spec = sample(None);
         spec.batch_rows = rows;

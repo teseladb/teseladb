@@ -185,7 +185,28 @@ impl Operator for Expand {
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
-    use super::{grouping_id, set_numbers};
+    use std::rc::Rc;
+
+    use teseladb_columns::datatypes::{DataType, Field, Schema};
+
+    use super::{Expand, grouping_id, set_numbers};
+    use crate::physical_expr::PhysicalExpr;
+    use crate::physical_expr::expressions::Column;
+
+    #[test]
+    fn a_set_that_does_not_name_every_key_is_refused() {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int64, true)]);
+        let keys = vec![(Rc::new(Column::new("a", 0)) as Rc<dyn PhysicalExpr>, "a".to_owned())];
+        let Err(error) =
+            Expand::try_new(keys, vec![vec![false, true]], DataType::UInt64, "id", &schema)
+        else {
+            panic!("refused");
+        };
+        assert_eq!(
+            error.to_string(),
+            "Error during planning: a grouping set names a key the grouping does not have"
+        );
+    }
 
     #[test]
     fn the_number_of_a_set_has_the_first_key_as_its_highest_bit() {

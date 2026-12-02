@@ -64,10 +64,8 @@ fn push_order(shape: &Shape, steps: &mut Vec<OpenStep>) {
     let partitions = OpenStep::Partitions { first: shape.first_partition, count: shape.partitions };
     // Faulty variant (025 FR-043, lane SIM1): a stage opens after the stages and leaves that send to it, whose first
     // frames then reach its node before it listens; the simulator's `sql-exchange` workload finds them held there.
-    let bottom_up = cfg!(teseladb_bug = "sql_open_bottom_up");
-    if !bottom_up {
-        steps.push(partitions);
-    }
+    #[cfg(not(teseladb_bug = "sql_open_bottom_up"))]
+    steps.push(partitions);
     for (exchange, feed) in &shape.inputs {
         match feed {
             Feed::Stage(below) => push_order(below, steps),
@@ -76,9 +74,8 @@ fn push_order(shape: &Shape, steps: &mut Vec<OpenStep>) {
             }
         }
     }
-    if bottom_up {
-        steps.push(partitions);
-    }
+    #[cfg(teseladb_bug = "sql_open_bottom_up")]
+    steps.push(partitions);
 }
 
 /// `partitions` with each one on a node `gone` says moved to a partition left, in turn: as many partitions as before,

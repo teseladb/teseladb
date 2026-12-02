@@ -111,3 +111,20 @@ fn a_case_rebuilt_keeps_its_shape_and_is_written_as_sql() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_case_of_one_when_and_an_else_expression_over_one_column_takes_each_row_from_its_branch()
+-> Result<()> {
+    // One plain column: the rows of each branch are filtered without the optimized filter of several columns.
+    use teseladb_sqlexec::physical_expr::expressions::{cast, is_null};
+    let rows = batch(vec![Some(1), None, Some(3), None]);
+    let schema = rows.schema();
+    let column = col("a", &schema)?;
+    let else_text = cast(Rc::clone(&column), &schema, DataType::Utf8)?;
+    let expr = case(None, vec![(is_null(column)?, text("none"))], Some(else_text))?;
+    assert_eq!(
+        texts(&expr, &rows)?,
+        vec![Some("1".to_string()), Some("none".into()), Some("3".into()), Some("none".into())]
+    );
+    Ok(())
+}
