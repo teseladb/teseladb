@@ -1111,7 +1111,8 @@ fn replica_value(core: usize, s: &crate::data::DataStatus) -> Value {
             .with("waitingData", Value::Boolean(s.waiting_data))
             .with("open", Value::Boolean(s.open))
             .with("moving", s.moving.map_or(Value::Null, |m| Value::String(m.to_owned())))
-            .with("lingering", Value::Boolean(s.lingering)),
+            .with("lingering", Value::Boolean(s.lingering))
+            .with("wantedIndex", s.wanted.map_or(Value::Null, int)),
     )
 }
 
@@ -1151,6 +1152,9 @@ fn replicas_text(r: &Document) -> String {
         }
         if let Some(Value::String(step)) = x.get("moving") {
             let _ = write!(out, " moving {step}");
+        }
+        if x.get("wantedIndex").is_some_and(|v| *v != Value::Null) {
+            let _ = write!(out, " wants {}", num("wantedIndex"));
         }
     }
     out
@@ -2976,6 +2980,8 @@ mod tests {
             role: Some(teseladb_raft::Role::Follower),
             commit: 12,
             awaiting_snapshot: true,
+            waiting_data: true,
+            wanted: Some(0),
             ..crate::data::DataStatus::default()
         };
         let led = crate::data::DataStatus {
@@ -2994,7 +3000,10 @@ mod tests {
         let ranges = Document::new().with("ranges", Value::Array(vec![Value::Document(range)]));
         let line = text(&AdminAction::Ranges { collection: None }, Some(&ranges), b"");
         assert!(
-            line.contains("\treplica core 10 follower applied 0/12 snapshot 0 awaiting-snapshot\t"),
+            line.contains(
+                "\treplica core 10 follower applied 0/12 snapshot 0 awaiting-snapshot waiting-data \
+                 wants 0\t"
+            ),
             "{line}"
         );
         assert!(

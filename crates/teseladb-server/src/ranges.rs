@@ -511,6 +511,11 @@ impl Replicas {
         self.descs.values()
     }
 
+    /// Group 0's descriptor of range `g`, if this node holds it on this core.
+    pub fn desc(&self, g: GroupId) -> Option<&RangeDesc> {
+        self.descs.get(&g)
+    }
+
     /// The range of this core that starts at `key`.
     pub fn starting_at(&self, key: &[u8]) -> Option<&RangeDesc> {
         self.by_start.get(key).and_then(|g| self.descs.get(g))

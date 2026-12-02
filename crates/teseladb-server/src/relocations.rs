@@ -51,6 +51,9 @@ use crate::ranges::Replicas;
 
 /// Pause between two sends of the same proposal or Group 0 command.
 pub const RESEND_EVERY: Nanos = Nanos::from_millis(500);
+/// How often a core looks for the replicas whose move is over in Group 0 and that still go on
+/// applying on it ([`Relocations::cut_over`]): it walks the core's replicas.
+const OVER_EVERY: Nanos = Nanos::from_millis(100);
 /// The steps of a range's move away from a core, as [`Relocations::stage`] names them.
 pub const STAGES: [&str; 9] = [
     "exporting",
@@ -228,6 +231,8 @@ pub struct Relocations {
     /// The node's cores share one file system: a range that leaves hands over its whole files
     /// as hard links (004 FR-033, D-167).
     link: bool,
+    /// When this core next looks for replicas whose move is over ([`OVER_EVERY`]).
+    over_at: Nanos,
 }
 
 /// The removals of the names of `linked` files, of their history files and of their value files
@@ -278,6 +283,7 @@ impl Relocations {
             next_name: 0,
             resend_at: BTreeMap::new(),
             link: false,
+            over_at: Nanos::ZERO,
         }
     }
 
@@ -446,7 +452,7 @@ impl Relocations {
             self.told("a range leaves this core: exporting it", g, target);
         }
         self.export_ahead(core, replicas, lsm);
-        self.cut(core, replicas);
+        self.cut(core, replicas, now);
         self.send_read(core, host, replicas);
         self.retire(core, replicas);
         self.lead(core, replicas, now);
@@ -509,14 +515,37 @@ impl Relocations {
         !leads && self.exported(g)
     }
 
-    /// The cut of the replicas that do not lead.
-    fn cut(&self, core: &MultiRaftCore<CoreSm>, replicas: &Replicas) {
+    /// The cut of the replicas that do not lead, and of every replica whose move is over.
+    fn cut(&mut self, core: &MultiRaftCore<CoreSm>, replicas: &Replicas, now: Nanos) {
         for (g, moved) in &self.intents {
             let leads = core.status(*g).is_some_and(|s| s.role == Role::Leader);
             if !replicas.is_open(*g) || !self.stops_alone(*g, leads) {
                 continue;
             }
             if let Some(sm) = range_sm(core, *g).filter(|sm| goes_on(sm, *moved)) {
+                sm.cut();
+            }
+        }
+        if now >= self.over_at {
+            self.over_at = now + OVER_EVERY;
+            self.cut_over(core, replicas);
+        }
+    }
+
+    /// Cuts each replica of this core that goes on applying after a `Relocate` whose move is
+    /// over in Group 0: no move of it is recorded and its descriptor names the `Relocate`'s
+    /// core. Its cut came from Group 0's intent or from a repeat of `Relocate` its leader
+    /// proposes, and a replica that applied the `Relocate` after its leader completed the move
+    /// has neither: it went on applying on its old core for good (025 drivers' battery,
+    /// 2-12-2026). Stopped, it is handed over as it is.
+    fn cut_over(&self, core: &MultiRaftCore<CoreSm>, replicas: &Replicas) {
+        for g in replicas.open_groups() {
+            let Some(sm) = range_sm(core, g) else { continue };
+            let Some((target, _)) = sm.relocated() else { continue };
+            if target == self.core || sm.halted() || replicas.moving(g) {
+                continue;
+            }
+            if replicas.desc(g).is_some_and(|d| d.core == target) {
                 sm.cut();
             }
         }
@@ -1308,6 +1337,33 @@ mod tests {
         }
     }
 
+    /// 025 drivers' battery, runs arc3b and arc3d (2-12-2026): a replica applied the `Relocate`
+    /// of a move that its leader, on another node, had already completed in Group 0. Nothing
+    /// cut it any more (the cut of a replica that goes on applying followed Group 0's intents,
+    /// which no longer had the move, and its leader had proposed no cut in its log): it kept
+    /// applying on its old core for minutes, "a range leaves this core: exporting it while it
+    /// runs" with no hand-over, and the node's requests to the range timed out meanwhile. A
+    /// replica whose move is over in Group 0 stops at once and is handed over.
+    #[test]
+    fn a_replica_of_a_move_group_0_completed_stops_and_is_handed_over() {
+        let mut n = Node::new();
+        // Group 0 completed the move to core 1: its descriptor names core 1, no intent is left.
+        let mut moved = desc();
+        moved.core = 1;
+        for c in &mut n.cores {
+            c.r.set(&Ranges { descs: vec![moved.clone()], ..Ranges::default() });
+            c.rel.set_intents(&BTreeMap::new());
+        }
+        let now = n.now;
+        let payload = Command::Relocate { core: 1, intent: 9 }.encode();
+        let build = |_| Ok::<_, std::convert::Infallible>(payload);
+        n.cores[0].core.propose_at(G, Hlc { physical: 0, logical: 0 }, now, build).unwrap();
+        n.run_until(|n| n.leads(1), &mut [Fault::None; 2]);
+        assert!(!n.cores[0].r.is_open(G), "the old core no longer runs it");
+        n.cores[1].lsm.borrow_mut().flush();
+        assert!(n.cores[1].has_key(), "with its data");
+    }
+
     #[test]
     fn a_range_moves_to_another_core_of_the_node() {
         let mut n = Node::new();
@@ -1647,11 +1703,13 @@ mod tests {
         assert!(!c.rel.stops_alone(G, false), "its files are not read yet");
         let read = |n: &Node| matches!(n.cores[0].rel.out.get(&G), Some(Out::Read { .. }));
         n.run_until(read, &mut [Fault::None; 2]);
-        let c = &n.cores[0];
+        let now = n.now;
+        let c = &mut n.cores[0];
         assert!(c.rel.stops_alone(G, false));
         assert!(!c.rel.stops_alone(G, true), "a leader's cut goes through its log");
-        // The leader this replica is goes on: its own cut is not due yet.
-        c.rel.cut(&c.core, &c.r);
+        // The leader this replica is goes on: its own cut is not due yet, and its move is not
+        // over in Group 0.
+        c.rel.cut(&c.core, &c.r, now);
         let sm = range_sm(&c.core, G).expect("the range");
         assert!(goes_on(sm, (1, 7)));
         sm.cut();

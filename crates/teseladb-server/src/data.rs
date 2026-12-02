@@ -286,6 +286,9 @@ pub struct DataStatus {
     pub moving: Option<&'static str>,
     /// It goes on applying after a `Relocate` to another core, until its cut.
     pub lingering: bool,
+    /// The index of the snapshot whose data it waits for (0: the range as its split left it),
+    /// if it waits for one.
+    pub wanted: Option<u64>,
     /// The range's flushed index in the LSM: after a restart the log replays from the next one.
     pub flushed: u64,
     /// A snapshot of the range waits for its data.
@@ -1620,6 +1623,7 @@ impl DataCore {
             awaiting_snapshot: core.state_machine(g).is_some_and(StateMachine::needs_snapshot),
             open: self.replicas.is_open(g),
             moving: self.relocations.stage(g),
+            wanted: self.transfers.wanted_index(g),
             lingering: sm.is_some_and(|s| {
                 s.relocated().is_some_and(|(to, _)| to != self.replicas.core()) && !s.halted()
             }),

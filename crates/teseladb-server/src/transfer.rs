@@ -248,6 +248,15 @@ impl Transfers {
         self.sink.as_ref().is_some_and(|s| s.group == group) || self.queued.contains_key(&group)
     }
 
+    /// The index of the snapshot of range `group` whose data this core waits for (0: the range
+    /// as its split left it), if it waits for one.
+    pub fn wanted_index(&self, group: GroupId) -> Option<u64> {
+        match &self.sink {
+            Some(s) if s.group == group => Some(s.index),
+            _ => self.queued.get(&group).map(|(index, ..)| *index),
+        }
+    }
+
     /// The range whose snapshot is being received.
     pub fn sink_group(&self) -> Option<GroupId> {
         self.sink.as_ref().map(|s| s.group)

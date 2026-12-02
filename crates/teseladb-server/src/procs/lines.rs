@@ -260,7 +260,7 @@ pub(super) fn parse_range(s: &str) -> Option<RangeDesc> {
 pub(super) fn status_text(s: &DataStatus) -> String {
     format!(
         "ok role={} leader={} term={} voters={} learners={} applied={} commit={} last_index={} \
-         snapshot_index={} awaiting_snapshot={} open={} moving={} lingering={} flushed={} \
+         snapshot_index={} awaiting_snapshot={} open={} moving={} lingering={} wanted={} flushed={} \
          waiting_data={} ingested={} exports={} start={} end={} rebuilt={} rebuilding={}",
         role_text(s.role),
         s.leader.0,
@@ -275,6 +275,7 @@ pub(super) fn status_text(s: &DataStatus) -> String {
         u8::from(s.open),
         s.moving.unwrap_or("-"),
         u8::from(s.lingering),
+        opt_text(s.wanted),
         s.flushed,
         u8::from(s.waiting_data),
         s.ingested,
@@ -306,6 +307,7 @@ pub(super) fn parse_status(line: &str) -> Option<DataStatus> {
             name => Some(*crate::relocations::STAGES.iter().find(|s| **s == name)?),
         },
         lingering: *f.get("lingering")? == "1",
+        wanted: parse_opt_u64(f.get("wanted")?)?,
         flushed: n("flushed")?,
         waiting_data: *f.get("waiting_data")? == "1",
         ingested: n("ingested")?,
@@ -401,6 +403,7 @@ mod tests {
             open: true,
             moving: Some("read-running"),
             lingering: true,
+            wanted: Some(0),
             flushed: 8,
             waiting_data: true,
             ingested: 1,
