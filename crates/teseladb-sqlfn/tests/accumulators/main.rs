@@ -735,6 +735,59 @@ fn percentiles_take_digest_sizes_of_any_integer_and_decimals_of_every_width() ->
 }
 
 #[test]
+fn a_weighted_percentile_checks_its_types_and_leaves_out_rows_with_a_null_on_either_side()
+-> Result<()> {
+    use teseladb_sqlplan::expr::{Expr, col, lit};
+    let weighted =
+        aggregate::approx_percentile_cont_with_weight::approx_percentile_cont_with_weight_udaf();
+    let inner = weighted.inner();
+    let f64s = DataType::Float64;
+    for (types, ok) in [
+        (vec![DataType::Utf8, f64s.clone(), f64s.clone()], false),
+        (vec![f64s.clone(), DataType::Utf8, f64s.clone()], false),
+        (vec![f64s.clone(), f64s.clone(), DataType::Float32], false),
+        (vec![f64s.clone(), f64s.clone(), f64s.clone(), DataType::Utf8], false),
+        (vec![f64s.clone(), f64s.clone(), f64s.clone(), DataType::Int64], true),
+    ] {
+        assert_eq!(inner.return_type(&types).is_ok(), ok, "{types:?}");
+    }
+    let with_size = Call::new(
+        Rc::clone(&weighted),
+        &[DataType::Float64, DataType::Float64],
+        &[ScalarValue::Float64(Some(0.5)), ScalarValue::Int64(Some(100))],
+    );
+    assert!(with_size.accumulator().is_ok());
+    assert_eq!(with_size.state_fields()?.len(), 7);
+
+    let call = Call::new(
+        Rc::clone(&weighted),
+        &[DataType::Float64, DataType::Float64],
+        &[ScalarValue::Float64(Some(0.5))],
+    );
+    let floats = |values: Vec<Option<f64>>| -> ArrayRef {
+        Rc::new(teseladb_columns::array::Float64Array::from(values))
+    };
+    let half = floats(vec![Some(0.5); 3]);
+    for (values, weights) in [
+        (floats(vec![Some(1.0), Some(2.0), Some(9.0)]), floats(vec![Some(1.0), None, Some(1.0)])),
+        (floats(vec![Some(1.0), None, Some(9.0)]), floats(vec![Some(1.0), Some(1.0), Some(1.0)])),
+    ] {
+        let mut accumulator = call.accumulator()?;
+        accumulator.update_batch(&[values, weights, Rc::clone(&half)])?;
+        let ScalarValue::Float64(Some(median)) = accumulator.evaluate()? else { panic!("a float") };
+        assert!((1.0..=9.0).contains(&median), "{median}");
+    }
+    let sort = || col("a").sort(true, false);
+    use aggregate::approx_percentile_cont_with_weight::approx_percentile_cont_with_weight as build;
+    assert!(matches!(
+        build(sort(), col("w"), lit(0.5), Some(lit(100))),
+        Expr::AggregateFunction(_)
+    ));
+    assert!(matches!(build(sort(), col("w"), lit(0.5), None), Expr::AggregateFunction(_)));
+    Ok(())
+}
+
+#[test]
 fn sum_rewrites_only_a_plus_of_a_typed_literal() -> Result<()> {
     use teseladb_sqlplan::expr::{Expr, Operator, col, lit};
     let sum = aggregate::sum::sum_udaf();
