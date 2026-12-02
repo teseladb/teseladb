@@ -508,6 +508,36 @@ fn a_statement_is_named_and_written_by_its_kind() -> Result<()> {
 }
 
 #[test]
+fn the_json_of_a_scan_names_its_filters_fetch_and_skip_and_a_limit_without_bounds_names_none()
+-> Result<()> {
+    use teseladb_sqlplan::expr::logical_plan::builder::table_scan_with_filter_and_fetch_and_skip;
+    let scan = table_scan_with_filter_and_fetch_and_skip(
+        Some("t"),
+        &two_ints(),
+        None,
+        vec![col("a").gt(lit(1))],
+        Some(5),
+        Some(2),
+    )?
+    .build()?;
+    let json = scan.display_pg_json().to_string();
+    // The plain source takes the whole filter.
+    for wanted in ["Full Filters", "\"Fetch\"", "\"Skip\""] {
+        assert!(json.contains(wanted), "{wanted} in {json}");
+    }
+    let unbounded = scan_limit_json()?;
+    assert!(!unbounded.contains("Fetch") && !unbounded.contains("Skip"), "{unbounded}");
+    Ok(())
+}
+
+fn scan_limit_json() -> Result<String> {
+    use teseladb_sqlplan::expr::logical_plan::Limit;
+    let limit =
+        LogicalPlan::Limit(Limit { skip: None, fetch: None, input: Rc::new(scan("t")?.build()?) });
+    Ok(limit.display_pg_json().to_string())
+}
+
+#[test]
 fn an_inner_join_with_a_condition_may_give_no_rows() -> Result<()> {
     let six = || six_rows().and_then(LogicalPlanBuilder::build);
     let filtered = LogicalPlanBuilder::from(six()?)

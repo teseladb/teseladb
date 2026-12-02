@@ -217,3 +217,28 @@ fn rows_compare_column_by_column_with_nulls_where_the_options_put_them() {
     assert_eq!(cmp(&[null, one], &[null, two], &[asc_last, asc_last]), Ordering::Less);
     assert_eq!(cmp(&[one], &[one], &[asc_last]), Ordering::Equal);
 }
+
+#[test]
+fn small_helpers_answer_their_edge_cases_as_the_original() {
+    use teseladb_sqlplan::common::utils::strsim::normalized_levenshtein;
+    use teseladb_sqlplan::common::utils::{
+        combine_limit, evaluate_partition_ranges, quote_identifier,
+    };
+    assert_eq!(evaluate_partition_ranges(4, &[]).expect("ranges"), vec![0..4]);
+    assert_eq!(quote_identifier(""), "");
+    assert_eq!(quote_identifier("a_b"), "a_b");
+    assert_eq!(quote_identifier("1a"), "\"1a\"");
+    assert!((normalized_levenshtein("", "") - 1.0).abs() < f64::EPSILON);
+    assert!(normalized_levenshtein("ab", "").abs() < f64::EPSILON);
+    assert!(normalized_levenshtein("", "ab").abs() < f64::EPSILON);
+    assert_eq!(combine_limit(2, None, 1, None), (3, None));
+    assert_eq!(combine_limit(2, None, 1, Some(5)), (3, Some(3)));
+    // A list whose null buffer marks no null keeps its values.
+    let list: ArrayRef = Rc::new(ListArray::new(
+        Rc::new(Field::new_list_field(DataType::Int32, true)),
+        OffsetBuffer::new(vec![0, 1, 2].into()),
+        Rc::new(Int32Array::from(vec![1, 2])),
+        Some(NullBuffer::new_valid(2)),
+    ));
+    assert_eq!(remove_list_null_values(&list).expect("values").len(), 2);
+}

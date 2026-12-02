@@ -3,7 +3,7 @@
 
 use teseladb_sqlplan::common::HashMap;
 
-use teseladb_sqlplan::common::config::{ConfigEntry, ConfigOptions};
+use teseladb_sqlplan::common::config::{ConfigEntry, ConfigField, ConfigOptions};
 
 fn values(entries: &[ConfigEntry]) -> Vec<(String, Option<String>)> {
     entries.iter().map(|e| (e.key.clone(), e.value.clone())).collect()
@@ -73,4 +73,21 @@ fn an_unknown_session_key_is_a_configuration_error() {
         .find(|e| e.value.as_deref().is_some_and(|v| v.parse::<u64>().is_ok()));
     let key = some_number.expect("a numeric option").key;
     assert!(options.set(&key, "not a number").is_err(), "{key}");
+    assert!(options.set("other.execution.batch_size", "1").is_err());
+}
+
+#[test]
+fn a_reset_needs_the_namespace_a_section_and_a_field() {
+    let mut options = ConfigOptions::new();
+    for key in ["nonamespace", "other.execution.x", "teseladb.execution", "teseladb.nosection.x"] {
+        assert!(options.reset(key).is_err(), "{key}");
+    }
+    // Each section puts its own options back to their defaults.
+    let defaults = ConfigOptions::new().entries();
+    for entry in &defaults {
+        if options.reset(&entry.key).is_ok() {
+            let now = options.entries().into_iter().find(|e| e.key == entry.key).expect("the key");
+            assert_eq!(now.value, entry.value, "{}", entry.key);
+        }
+    }
 }

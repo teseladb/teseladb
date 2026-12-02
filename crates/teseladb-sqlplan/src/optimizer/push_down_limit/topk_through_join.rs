@@ -65,15 +65,14 @@ fn peel_transparent_layer<'a>(
 
 /// Top-level pushdown for `Sort(fetch) → ... → Join` patterns. The caller
 /// (`PushDownLimit::rewrite`) has already matched `LogicalPlan::Sort(sort)`
-/// with `sort.fetch.is_some()`; taking `Sort` by value here (rather than
+/// with `sort.fetch == Some(fetch)`, and passes that fetch; taking `Sort` by value here (rather than
 /// re-wrapping it into a `LogicalPlan` just to immediately unwrap it) means
 /// early exits can hand `sort` straight back via `LogicalPlan::Sort(sort)`
 /// without cloning.
-pub(super) fn push_topk_through_join(sort: SortPlan) -> Result<Transformed<LogicalPlan>> {
-    let Some(fetch) = sort.fetch else {
-        return Ok(Transformed::no(LogicalPlan::Sort(sort)));
-    };
-
+pub(super) fn push_topk_through_join(
+    sort: SortPlan,
+    fetch: usize,
+) -> Result<Transformed<LogicalPlan>> {
     // Don't push if any sort expression is non-deterministic (e.g.
     // `random()`). Duplicating such expressions would produce different
     // values at each evaluation point, potentially changing results.

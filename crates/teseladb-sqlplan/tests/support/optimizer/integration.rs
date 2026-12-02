@@ -505,6 +505,74 @@ fn test_sql(sql: &str) -> Result<LogicalPlan> {
 
 fn observe(_plan: &LogicalPlan, _rule: &dyn OptimizerRule) {}
 
+/// Regular expressions the simplifier can read become LIKE or IN; the others stay as they are written.
+#[test]
+fn regular_expressions_are_simplified_where_they_are_literal_enough() {
+    for pattern in [
+        "^(a|b)$",
+        "^(ab|cd|ef)$",
+        "^abc$",
+        "^abc",
+        "abc$",
+        "abc",
+        "^a.*b$",
+        "a\\tb",
+        "a\\nb",
+        "a\\rb\\fc\\vd\\a",
+        "^(a|b.*)$",
+        "x{2,3}",
+        "(?i)abc",
+        "",
+    ] {
+        for op in ["~", "!~", "~*", "!~*"] {
+            let sql = format!("SELECT col_int32 FROM test WHERE col_utf8 {op} '{pattern}'");
+            let plan = test_sql(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert!(format!("{plan}").contains("TableScan"), "{sql}");
+        }
+    }
+}
+
+/// A filter goes below a repartition, as the original pushes it.
+#[test]
+fn a_filter_goes_below_repartitions() -> Result<()> {
+    use crate::expr::{Partitioning, col, lit, table_scan};
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, true),
+    ]);
+    let repartitioned = table_scan(Some("t"), &schema, None)?
+        .repartition(Partitioning::RoundRobinBatch(4))?
+        .filter(col("a").gt(lit(1)))?
+        .build()?;
+    let text = format!("{}", optimize_plan(repartitioned)?.display_indent());
+    assert!(text.starts_with("Repartition"), "{text}");
+    // Without the session's functions a DISTINCT ON cannot become an aggregation.
+    let distinct = table_scan(Some("t"), &schema, None)?
+        .distinct_on(vec![col("a")], vec![col("a"), col("b")], None)?
+        .filter(col("a").gt(lit(1)))?
+        .build()?;
+    let error = optimize_plan(distinct).expect_err("no functions").to_string();
+    assert!(error.contains("DISTINCT ON needs the functions"), "{error}");
+    Ok(())
+}
+
+/// Comparisons with a subquery's set between numbers and texts are refused; frame offsets too wide for the order
+/// column take the widest type of its family.
+#[test]
+fn set_comparisons_and_window_frames_are_coerced_as_the_original_does() {
+    for sql in [
+        "SELECT * FROM test WHERE col_int32 > ANY (SELECT col_utf8 FROM test)",
+        "SELECT * FROM test WHERE col_utf8 = ANY (SELECT col_int32 FROM test)",
+    ] {
+        let error = test_sql(sql).expect_err(sql).to_string();
+        assert!(error.contains("in SetComparison"), "{sql}: {error}");
+    }
+    let wide = "SELECT sum(col_int32) OVER (ORDER BY col_int32 RANGE BETWEEN 5000000000 PRECEDING AND CURRENT ROW) FROM test";
+    test_sql(wide).unwrap_or_else(|e| panic!("{wide}: {e}"));
+    let text = "SELECT sum(col_int32) OVER (ORDER BY col_utf8 RANGE BETWEEN 5 PRECEDING AND CURRENT ROW) FROM test";
+    assert!(test_sql(text).is_err(), "{text}");
+}
+
 /// The rarer shapes of correlated subqueries: negated predicates written around their subquery, limits, distinct
 /// values, lateral joins, tuples and nested correlations. Each one is planned and optimized; those the rules can
 /// decorrelate lose their subquery.

@@ -176,3 +176,51 @@ fn a_type_says_whether_it_is_a_date_and_names_non_null_items() {
     let native_map = NativeType::from(DataType::Map(Rc::new(entries), false));
     assert!(native_map.to_string().contains("non-null"), "{native_map}");
 }
+
+#[test]
+fn every_kind_casts_every_origin_to_its_own_shape_or_refuses_it() {
+    let union = |count: usize| {
+        let ids: Vec<i8> = (0..count).map(|i| i as i8).collect();
+        let fields: Vec<Field> =
+            (0..count).map(|i| Field::new(format!("u{i}"), DataType::Int32, true)).collect();
+        DataType::Union(UnionFields::try_new(ids, fields).expect("fields"), UnionMode::Sparse)
+    };
+    let types = vec![
+        DataType::Null,
+        DataType::Boolean,
+        DataType::Int32,
+        DataType::Float64,
+        DataType::Decimal128(10, 2),
+        DataType::Date32,
+        DataType::Timestamp(TimeUnit::Second, None),
+        DataType::Utf8,
+        DataType::LargeUtf8,
+        DataType::Utf8View,
+        DataType::Binary,
+        DataType::LargeBinary,
+        DataType::BinaryView,
+        DataType::FixedSizeBinary(4),
+        DataType::List(item(DataType::Int32, true)),
+        DataType::FixedSizeList(item(DataType::Int32, false), 2),
+        DataType::Struct(Fields::from(vec![Field::new("x", DataType::Int32, true)])),
+        map(DataType::Int32),
+        union(1),
+        union(2),
+    ];
+    let mut cast = 0;
+    for target in &types {
+        let native = NativeType::from(target.clone());
+        assert!(!native.to_string().is_empty());
+        for origin in &types {
+            if let Ok(result) = native.default_cast_for(origin) {
+                cast += 1;
+                assert_eq!(
+                    NativeType::from(result.clone()),
+                    native,
+                    "{origin} as {native}: {result}"
+                );
+            }
+        }
+    }
+    assert!(cast > types.len(), "{cast} casts");
+}
