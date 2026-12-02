@@ -256,6 +256,8 @@ pub struct Cursor {
     batch: i64,
     /// The `maxTimeMS` of the next `getMore`: the time the statement has left, when it has a limit.
     max_time_ms: Option<u64>,
+    /// The logical session the cursor was opened in (`lsid`), which its `getMore` and `killCursors` name.
+    lsid: Option<Document>,
 }
 
 /// The cursor's id and batch of `reply` (`firstBatch` or `nextBatch`).
@@ -289,14 +291,20 @@ fn columns_of(reply: &Document) -> Vec<Column> {
         .collect()
 }
 
-/// Runs `command` (made with [`command`]) on database `db` with `exec`'s user.
+/// Runs `command` (made with [`command`]) on database `db` with `exec`'s user. A command run in a logical session
+/// opens its cursor in that session, and the cursor's `getMore` and `killCursors` carry it: without it the node
+/// refuses them (the cursor belongs to a session the request does not name).
 ///
 /// # Errors
 ///
 /// The command's failure.
 pub fn start(exec: &mut dyn Executor, db: &str, command: Document) -> Result<Started, Failure> {
+    let lsid = match command.get("lsid") {
+        Some(Value::Document(lsid)) => Some(lsid.clone()),
+        _ => None,
+    };
     let reply = exec.run(db, command);
-    started(db, &reply)
+    started(db, &reply).map(|s| Started { cursor: s.cursor.in_session(lsid), ..s })
 }
 
 /// What the reply of the `sql` command on database `db` gave.
@@ -323,6 +331,21 @@ impl Cursor {
             buffered: batch.into(),
             batch: NEXT_BATCH,
             max_time_ms: None,
+            lsid: None,
+        }
+    }
+
+    /// The cursor, opened in logical session `lsid` (`None`: in none).
+    #[must_use]
+    pub fn in_session(self, lsid: Option<Document>) -> Cursor {
+        Cursor { lsid, ..self }
+    }
+
+    /// `request` naming the cursor's logical session, if it has one.
+    fn named(&self, request: Document) -> Document {
+        match &self.lsid {
+            Some(lsid) => request.with("lsid", lsid.clone()),
+            None => request,
         }
     }
 
@@ -404,7 +427,7 @@ impl Cursor {
         if let Some(ms) = self.max_time_ms {
             get_more.push("maxTimeMS", i64::try_from(ms.max(1)).unwrap_or(i64::MAX));
         }
-        let reply = exec.run(&self.db, get_more);
+        let reply = exec.run(&self.db, self.named(get_more));
         if let Some(f) = Failure::of(&reply) {
             self.id = 0;
             return Err(f);
@@ -423,7 +446,7 @@ impl Cursor {
                 .with("killCursors", CURSOR_COLLECTION)
                 .with("cursors", Value::Array(vec![Value::Int64(self.id)]));
             // A cursor the kill did not end ends at the cursors' idle timeout; the log says why it stayed.
-            let reply = exec.run(&self.db, kill);
+            let reply = exec.run(&self.db, self.named(kill));
             if !is_ok(&reply) {
                 let why = match reply.get("errmsg") {
                     Some(Value::String(m)) => m.clone(),
@@ -731,6 +754,93 @@ mod tests {
         assert_eq!(lsid.get("id"), Some(&Value::Binary { subtype: 4, bytes: vec![7; 16] }));
         let bare = command("SHOW ALL", Vec::new(), None, None);
         assert_eq!(bare.len(), 1);
+    }
+
+    /// An executor that answers each command with the next of its replies and keeps what it was asked.
+    struct Scripted {
+        replies: VecDeque<Document>,
+        asked: Vec<Document>,
+    }
+
+    impl Executor for Scripted {
+        fn run(&mut self, _db: &str, command: Document) -> Document {
+            self.asked.push(command);
+            self.replies.pop_front().unwrap_or_else(|| Document::new().with("ok", 1.0))
+        }
+        fn node(&self) -> u64 {
+            1
+        }
+        fn cursor_ns(&mut self, _id: i64) -> Option<String> {
+            None
+        }
+        fn object_id(&mut self) -> [u8; 12] {
+            [0; 12]
+        }
+        fn forward(
+            &mut self,
+            _node: u64,
+            _request: &teseladb_http::http1::Request,
+        ) -> Option<teseladb_http::server::Response> {
+            None
+        }
+        fn random(&mut self, out: &mut [u8]) {
+            out.fill(0);
+        }
+        fn now_ms(&self) -> u64 {
+            0
+        }
+        fn principal(&self) -> String {
+            String::new()
+        }
+        fn run_internal(&mut self, db: &str, command: Document) -> Document {
+            self.run(db, command)
+        }
+    }
+
+    /// The reply of the `sql` command or of a `getMore`: cursor `id` with `rows` under `field`.
+    fn cursor_reply(field: &str, id: i64, rows: Vec<Value>) -> Document {
+        let cursor = Document::new().with("id", id).with(field, Value::Array(rows));
+        Document::new().with("cursor", cursor).with("ok", 1.0)
+    }
+
+    /// A statement run in the connection's logical session opens its cursor there: its `getMore` and its
+    /// `killCursors` name that session, or the node refuses them (a user's cursor of a session read without one).
+    #[test]
+    fn the_cursor_of_a_statement_run_in_a_session_reads_and_ends_in_that_session() {
+        let row = || Value::Document(Document::new().with("a", 1));
+        let mut exec = Scripted {
+            replies: VecDeque::from([
+                cursor_reply("firstBatch", 7, vec![row()]),
+                cursor_reply("nextBatch", 7, vec![row()]),
+            ]),
+            asked: Vec::new(),
+        };
+        let mut started =
+            start(&mut exec, "shop", command("SELECT a FROM t", Vec::new(), None, Some([9; 16])))
+                .unwrap();
+        assert!(started.cursor.next_row(&mut exec).is_some_and(|r| r.is_ok()));
+        assert!(started.cursor.next_row(&mut exec).is_some_and(|r| r.is_ok()), "{:?}", exec.asked);
+        started.cursor.close(&mut exec);
+        let session = Document::new().with("id", Value::Binary { subtype: 4, bytes: vec![9; 16] });
+        let lsid_of = |d: &Document| d.get("lsid").cloned();
+        assert_eq!(exec.asked.len(), 3, "{:?}", exec.asked);
+        assert!(exec.asked[1].get("getMore").is_some(), "{:?}", exec.asked[1]);
+        assert!(exec.asked[2].get("killCursors").is_some(), "{:?}", exec.asked[2]);
+        for asked in &exec.asked {
+            assert_eq!(lsid_of(asked), Some(Value::Document(session.clone())), "{asked:?}");
+        }
+        // A statement run in no session reads its cursor in none.
+        let mut exec = Scripted {
+            replies: VecDeque::from([
+                cursor_reply("firstBatch", 8, Vec::new()),
+                cursor_reply("nextBatch", 0, vec![row()]),
+            ]),
+            asked: Vec::new(),
+        };
+        let mut started =
+            start(&mut exec, "shop", command("SELECT a FROM t", Vec::new(), None, None)).unwrap();
+        assert!(started.cursor.next_row(&mut exec).is_some_and(|r| r.is_ok()));
+        assert!(exec.asked.iter().all(|d| d.get("lsid").is_none()), "{:?}", exec.asked);
     }
 
     #[test]
