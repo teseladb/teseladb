@@ -130,9 +130,11 @@ fn vectored_iter<'a, T: BinaryArrayType<'a> + 'a>(
     a_v: &'a dyn AnyDictionaryArray,
 ) -> impl Iterator<Item = Option<&'a [u8]>> + 'a {
     let nulls = a_v.nulls();
-    let keys = a_v.normalized_keys();
+    // A dictionary without values has every row null, and its keys point nowhere.
+    let no_values = a_v.values().is_empty();
+    let keys = if no_values { vec![0; a_v.keys().len()] } else { a_v.normalized_keys() };
     keys.into_iter().enumerate().map(move |(idx, key)| {
-        if nulls.is_some_and(|n| n.is_null(idx)) || a.is_null(key) {
+        if no_values || nulls.is_some_and(|n| n.is_null(idx)) || a.is_null(key) {
             return None;
         }
         Some(a.value(key))
