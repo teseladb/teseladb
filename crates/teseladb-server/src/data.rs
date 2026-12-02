@@ -98,6 +98,9 @@ pub enum DataReq {
     },
     /// The state of this node's replica of a range.
     Status(GroupId),
+    /// The state of every replica of a data range this core has, open or not (007
+    /// `admin ranges`): a replica on another core than its descriptor's shows too.
+    Replicas,
     /// Where a split by size would cut this node's replica of a range: the middle key of its
     /// data. Asked apart from [`DataReq::Status`] because measuring walks the range's memtable,
     /// which periodic status checks did on the core of the data range several times a second
@@ -268,6 +271,21 @@ pub struct DataStatus {
     pub learners: Vec<NodeId>,
     /// Index the range applied.
     pub applied: u64,
+    /// The commit index this replica knows.
+    pub commit: u64,
+    /// The last index of its log.
+    pub last_index: u64,
+    /// The index of its last snapshot (0: its log starts at its first entry).
+    pub snapshot_index: u64,
+    /// It was opened with nothing of its range and takes no entry until a snapshot is installed.
+    pub awaiting_snapshot: bool,
+    /// This core opened it ([`crate::ranges::Replicas::is_open`]).
+    pub open: bool,
+    /// The step of its move away from this core (007 FR-011), if it is leaving
+    /// ([`crate::relocations::Relocations::stage`]).
+    pub moving: Option<&'static str>,
+    /// It goes on applying after a `Relocate` to another core, until its cut.
+    pub lingering: bool,
     /// The range's flushed index in the LSM: after a restart the log replays from the next one.
     pub flushed: u64,
     /// A snapshot of the range waits for its data.
@@ -293,6 +311,8 @@ pub enum DataReply {
     Get(Option<Vec<u8>>),
     /// The replica's state.
     Status(DataStatus),
+    /// The answer to a [`DataReq::Replicas`], by range.
+    Replicas(Vec<(GroupId, DataStatus)>),
     /// The answer to a [`DataReq::Cut`] (`None`: no replica, or no data to cut).
     Cut(Option<Vec<u8>>),
     /// The answer to a [`DataReq::Remote`].
@@ -978,6 +998,16 @@ impl DataCore {
                 let _ = reply.send(Ok(DataReply::Status(self.status(core, g))));
                 return;
             }
+            DataReq::Replicas => {
+                let all = core
+                    .group_ids()
+                    .into_iter()
+                    .filter(|g| core.state_machine(*g).and_then(CoreSm::range).is_some())
+                    .map(|g| (g, self.status(core, g)))
+                    .collect();
+                let _ = reply.send(Ok(DataReply::Replicas(all)));
+                return;
+            }
             DataReq::Lsm => {
                 let latch_waits = self
                     .replicas
@@ -1584,6 +1614,15 @@ impl DataCore {
             voters: conf.map(|c| c.voters.clone()).unwrap_or_default(),
             learners: conf.map(|c| c.learners.clone()).unwrap_or_default(),
             applied: core.state_machine(g).map_or(0, StateMachine::applied_index),
+            commit: st.as_ref().map_or(0, |s| s.hard_state.commit),
+            last_index: st.as_ref().map_or(0, |s| s.last_index),
+            snapshot_index: core.snapshot_index(g).unwrap_or(0),
+            awaiting_snapshot: core.state_machine(g).is_some_and(StateMachine::needs_snapshot),
+            open: self.replicas.is_open(g),
+            moving: self.relocations.stage(g),
+            lingering: sm.is_some_and(|s| {
+                s.relocated().is_some_and(|(to, _)| to != self.replicas.core()) && !s.halted()
+            }),
             flushed: self.lsm.borrow().flushed_index(g),
             waiting_data: self.transfers.waiting_for(g),
             ingested: self.transfers.ingested(),

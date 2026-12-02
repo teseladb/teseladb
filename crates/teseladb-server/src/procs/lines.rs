@@ -259,7 +259,8 @@ pub(super) fn parse_range(s: &str) -> Option<RangeDesc> {
 
 pub(super) fn status_text(s: &DataStatus) -> String {
     format!(
-        "ok role={} leader={} term={} voters={} learners={} applied={} flushed={} \
+        "ok role={} leader={} term={} voters={} learners={} applied={} commit={} last_index={} \
+         snapshot_index={} awaiting_snapshot={} open={} moving={} lingering={} flushed={} \
          waiting_data={} ingested={} exports={} start={} end={} rebuilt={} rebuilding={}",
         role_text(s.role),
         s.leader.0,
@@ -267,6 +268,13 @@ pub(super) fn status_text(s: &DataStatus) -> String {
         ids_text(&s.voters),
         ids_text(&s.learners),
         s.applied,
+        s.commit,
+        s.last_index,
+        s.snapshot_index,
+        u8::from(s.awaiting_snapshot),
+        u8::from(s.open),
+        s.moving.unwrap_or("-"),
+        u8::from(s.lingering),
         s.flushed,
         u8::from(s.waiting_data),
         s.ingested,
@@ -288,6 +296,16 @@ pub(super) fn parse_status(line: &str) -> Option<DataStatus> {
         voters: parse_ids(f.get("voters")?)?,
         learners: parse_ids(f.get("learners")?)?,
         applied: n("applied")?,
+        commit: n("commit")?,
+        last_index: n("last_index")?,
+        snapshot_index: n("snapshot_index")?,
+        awaiting_snapshot: *f.get("awaiting_snapshot")? == "1",
+        open: *f.get("open")? == "1",
+        moving: match *f.get("moving")? {
+            "-" => None,
+            name => Some(*crate::relocations::STAGES.iter().find(|s| **s == name)?),
+        },
+        lingering: *f.get("lingering")? == "1",
         flushed: n("flushed")?,
         waiting_data: *f.get("waiting_data")? == "1",
         ingested: n("ingested")?,
@@ -376,6 +394,13 @@ mod tests {
             voters: vec![NodeId(2)],
             learners: Vec::new(),
             applied: 10,
+            commit: 12,
+            last_index: 13,
+            snapshot_index: 5,
+            awaiting_snapshot: true,
+            open: true,
+            moving: Some("read-running"),
+            lingering: true,
             flushed: 8,
             waiting_data: true,
             ingested: 1,

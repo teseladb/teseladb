@@ -2045,7 +2045,7 @@ impl Node {
             | DataReq::Partial(g, ..)
             | DataReq::Folds(g, ..)
             | DataReq::FoldsByIndex(g, ..) => Some(*g),
-            DataReq::Lsm | DataReq::FoldsNext(_) => None,
+            DataReq::Lsm | DataReq::Replicas | DataReq::FoldsNext(_) => None,
         };
         let (tx, rx) = teseladb_io::engine::answer::channel();
         let core = usize::from(self.core_of(g.unwrap_or(DATA_RANGE)));

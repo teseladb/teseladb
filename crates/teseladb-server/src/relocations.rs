@@ -51,6 +51,18 @@ use crate::ranges::Replicas;
 
 /// Pause between two sends of the same proposal or Group 0 command.
 pub const RESEND_EVERY: Nanos = Nanos::from_millis(500);
+/// The steps of a range's move away from a core, as [`Relocations::stage`] names them.
+pub const STAGES: [&str; 9] = [
+    "exporting",
+    "exporting-running",
+    "reading",
+    "reading-running",
+    "read",
+    "read-running",
+    "sent",
+    "imported",
+    "retiring",
+];
 /// File identifiers of this module on the core's disk thread: past the transfers' and below the
 /// LSM's (from `0x8000_0000`).
 const FILE_BASE: u32 = 0x7fff_0000;
@@ -332,6 +344,22 @@ impl Relocations {
     /// not this one.
     pub fn holder(&self, g: GroupId) -> Option<u16> {
         self.hosting.single(g).filter(|c| *c != self.core)
+    }
+
+    /// The step of the move of range `g` away from this core, as `admin ranges` names it
+    /// (`None`: it is not leaving): `exporting`, `reading`, `read`, `sent`, `imported` or
+    /// `retiring`, with `-running` while its replica goes on applying (an export taken ahead).
+    pub fn stage(&self, g: GroupId) -> Option<&'static str> {
+        let running = usize::from(self.ahead.contains_key(&g));
+        let i = match self.out.get(&g)? {
+            Out::Exporting { .. } => running,
+            Out::Reading { .. } => 2 + running,
+            Out::Read { .. } => 4 + running,
+            Out::Sent { .. } => 6,
+            Out::Imported { .. } => 7,
+            Out::Retiring { .. } => 8,
+        };
+        STAGES.get(i).copied()
     }
 
     /// Group 0 commands for core 0.
