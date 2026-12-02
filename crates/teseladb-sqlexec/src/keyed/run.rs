@@ -203,7 +203,16 @@ pub fn stage_operators_with(
                 .zip(schema.fields())
                 .all(|(a, b)| a.name() == b.name() && a.data_type() == b.data_type());
         if !same {
-            return Err(bad("step of a keyed stage's chain over other columns"));
+            let columns = |schema: &SchemaRef| -> String {
+                let each =
+                    schema.fields().iter().map(|f| format!("{}: {}", f.name(), f.data_type()));
+                each.collect::<Vec<_>>().join(", ")
+            };
+            return Err(bad(&format!(
+                "step of a keyed stage's chain over other columns (it reads {}; it is given {})",
+                columns(&named),
+                columns(&schema)
+            )));
         }
         (node, schema) = chain_operators(step, node, schema, functions, config)?;
     }

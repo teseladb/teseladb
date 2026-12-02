@@ -284,6 +284,34 @@ fn metadata_own_cast_options_and_unknown_kinds_are_refused_and_a_similar_pattern
 }
 
 #[test]
+fn a_function_of_another_node_takes_the_statements_zone_as_the_coordinator_planned_it() {
+    // The original's clickbench.slt: the coordinator plans `to_timestamp_seconds` in the session's zone, so its
+    // timestamps carry that zone; a partition that lowers the same call has to give the same type, or the chain of a
+    // keyed stage planned over the coordinator's types does not match what the partition gives.
+    use teseladb_columns::datatypes::{DataType, Field, TimeUnit};
+    let schema: SchemaRef = Rc::new(Schema::new(vec![Field::new("t", DataType::Int64, false)]));
+    let functions = node_functions();
+    let mut zoned = ConfigOptions::default();
+    zoned.execution.time_zone = Some("UTC".parse().expect("a zone"));
+    let call = ExprSpec::Call {
+        name: "to_timestamp_seconds".into(),
+        args: vec![ExprSpec::Column("t".into())],
+    };
+    let expr = physical_of(&call, &schema, &functions, &Rc::new(zoned)).expect("lowered");
+    assert_eq!(
+        expr.data_type(&schema).expect("a type"),
+        DataType::Timestamp(TimeUnit::Second, Some("UTC".into()))
+    );
+    // Without a zone, none.
+    let plain = Rc::new(ConfigOptions::default());
+    let expr = physical_of(&call, &schema, &functions, &plain).expect("lowered");
+    assert_eq!(
+        expr.data_type(&schema).expect("a type"),
+        DataType::Timestamp(TimeUnit::Second, None)
+    );
+}
+
+#[test]
 fn a_specification_with_an_unknown_function_or_column_gives_an_error() {
     let schema: SchemaRef = Rc::new(Schema::new(vec![teseladb_columns::datatypes::Field::new(
         "n",

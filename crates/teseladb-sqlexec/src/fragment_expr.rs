@@ -455,10 +455,15 @@ pub fn physical_of(
         let function = functions.get(name).ok_or_else(|| {
             error::not_supported(format!("the function {name} of a fragment is not known here"))
         })?;
+        // In the statement's configuration, as the coordinator's catalogue gave it to the planner: a function whose
+        // type depends on the zone (`to_timestamp_seconds`) gives here the type the plan has.
+        let function = match function.inner().with_updated_config(config) {
+            Some(configured) => Rc::new(configured),
+            None => Rc::clone(function),
+        };
         let args = each(args)?;
-        exact_arguments(function, &args, schema)?;
-        let expr =
-            ScalarFunctionExpr::try_new(Rc::clone(function), args, schema, Rc::clone(config))?;
+        exact_arguments(&function, &args, schema)?;
+        let expr = ScalarFunctionExpr::try_new(function, args, schema, Rc::clone(config))?;
         return Ok(Rc::new(expr));
     }
     let one = |count: usize| -> Result<Rc<dyn PhysicalExpr>> {
