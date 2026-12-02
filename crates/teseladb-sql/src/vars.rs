@@ -175,11 +175,12 @@ impl Vars {
         }
     }
 
-    /// Every variable with its value, by name: those with an effect always, the others once set.
+    /// Every variable with its value, by name: those with an effect and the protocol's settings always, the others
+    /// once set. It lists what `get` answers, as the protocol's `SHOW ALL` does (025 contracts/bi-wire.md).
     pub fn all(&self) -> Vec<(&str, &str)> {
         let mut all: BTreeMap<&str, &str> =
             self.values.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
-        for (name, default) in WITH_EFFECT {
+        for (name, default) in WITH_EFFECT.iter().chain(PROTOCOL_SETTINGS.iter()) {
             all.entry(name).or_insert(default);
         }
         all.into_iter().collect()
