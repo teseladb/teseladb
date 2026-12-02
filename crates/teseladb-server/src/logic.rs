@@ -4097,8 +4097,20 @@ mod tests {
         assert!(gave_up(&mut c));
         c.run_until(|c| thawed(c) || ranges(c) == 1);
         assert_eq!(ranges(&mut c), 2);
-        // Back, node 3 confirms the next intent and the ranges merge.
+        // Back, node 3 confirms the next intent, which the left leader asks for only once the
+        // pause after a merge given up is over, and the ranges merge.
         c.cut.clear();
+        let pause = (crate::merges::MERGE_RETRY.0 / TICK.0) as usize;
+        for _ in 0..pause / 2 {
+            c.step();
+        }
+        assert_eq!(ranges(&mut c), 2, "asked again before the pause ended");
+        for _ in 0..pause {
+            if ranges(&mut c) == 1 {
+                break;
+            }
+            c.step();
+        }
         c.run_until(|c| ranges(c) == 1);
         c.run_until(|c| (1..=3).all(|id| c.logic(id).core.state_machine(right).is_none()));
     }
