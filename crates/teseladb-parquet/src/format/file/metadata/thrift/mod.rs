@@ -338,40 +338,28 @@ const COL_META_TOTAL_UNCOMP_SZ: u16 = 1 << 6;
 const COL_META_TOTAL_COMP_SZ: u16 = 1 << 7;
 const COL_META_DATA_PAGE_OFFSET: u16 = 1 << 9;
 
-// a mask where all required fields' bits are set
-const COL_META_ALL_REQUIRED: u16 = COL_META_TYPE
-    | COL_META_ENCODINGS
-    | COL_META_CODEC
-    | COL_META_NUM_VALUES
-    | COL_META_TOTAL_UNCOMP_SZ
-    | COL_META_TOTAL_COMP_SZ
-    | COL_META_DATA_PAGE_OFFSET;
-
 // check mask to see if all required fields are set. return an appropriate error if
 // any are missing.
 fn validate_column_metadata(mask: u16) -> Result<()> {
-    if mask != COL_META_ALL_REQUIRED {
-        if mask & COL_META_ENCODINGS == 0 {
-            return Err(general_err!("Required field encodings is missing"));
-        }
-
-        if mask & COL_META_CODEC == 0 {
-            return Err(general_err!("Required field codec is missing"));
-        }
-        if mask & COL_META_NUM_VALUES == 0 {
-            return Err(general_err!("Required field num_values is missing"));
-        }
-        if mask & COL_META_TOTAL_UNCOMP_SZ == 0 {
-            return Err(general_err!("Required field total_uncompressed_size is missing"));
-        }
-        if mask & COL_META_TOTAL_COMP_SZ == 0 {
-            return Err(general_err!("Required field total_compressed_size is missing"));
-        }
-        if mask & COL_META_DATA_PAGE_OFFSET == 0 {
-            return Err(general_err!("Required field data_page_offset is missing"));
-        }
+    if mask & COL_META_ENCODINGS == 0 {
+        return Err(general_err!("Required field encodings is missing"));
     }
-
+    if mask & COL_META_CODEC == 0 {
+        return Err(general_err!("Required field codec is missing"));
+    }
+    if mask & COL_META_NUM_VALUES == 0 {
+        return Err(general_err!("Required field num_values is missing"));
+    }
+    if mask & COL_META_TOTAL_UNCOMP_SZ == 0 {
+        return Err(general_err!("Required field total_uncompressed_size is missing"));
+    }
+    if mask & COL_META_TOTAL_COMP_SZ == 0 {
+        return Err(general_err!("Required field total_compressed_size is missing"));
+    }
+    if mask & COL_META_DATA_PAGE_OFFSET == 0 {
+        return Err(general_err!("Required field data_page_offset is missing"));
+    }
+    // The type is taken from the schema, so a chunk that does not repeat it is read.
     Ok(())
 }
 
@@ -625,7 +613,6 @@ fn read_row_group(
     const RG_COLUMNS: u8 = 1 << 1;
     const RG_TOT_BYTE_SIZE: u8 = 1 << 2;
     const RG_NUM_ROWS: u8 = 1 << 3;
-    const RG_ALL_REQUIRED: u8 = RG_COLUMNS | RG_TOT_BYTE_SIZE | RG_NUM_ROWS;
 
     let mut mask = 0u8;
 
@@ -688,16 +675,14 @@ fn read_row_group(
         last_field_id = field_ident.id;
     }
 
-    if mask != RG_ALL_REQUIRED {
-        if mask & RG_COLUMNS == 0 {
-            return Err(general_err!("Required field columns is missing"));
-        }
-        if mask & RG_TOT_BYTE_SIZE == 0 {
-            return Err(general_err!("Required field total_byte_size is missing"));
-        }
-        if mask & RG_NUM_ROWS == 0 {
-            return Err(general_err!("Required field num_rows is missing"));
-        }
+    if mask & RG_COLUMNS == 0 {
+        return Err(general_err!("Required field columns is missing"));
+    }
+    if mask & RG_TOT_BYTE_SIZE == 0 {
+        return Err(general_err!("Required field total_byte_size is missing"));
+    }
+    if mask & RG_NUM_ROWS == 0 {
+        return Err(general_err!("Required field num_rows is missing"));
     }
 
     Ok(row_group)
@@ -1194,10 +1179,6 @@ impl PageHeader {
 /////////////////////////////////////////////////
 // helper functions for writing file meta data
 
-fn should_write_column_stats(_column_chunk: &ColumnChunkMetaData) -> bool {
-    true
-}
-
 // serialize the bits of the column chunk needed for a thrift ColumnMetaData
 // struct ColumnMetaData {
 //   1: required Type type
@@ -1247,48 +1228,47 @@ pub(super) fn serialize_column_meta_data<W: Write>(
         last_field_id = dictionary_page_offset.write_thrift_field(w, 11, last_field_id)?;
     }
 
-    if should_write_column_stats(column_chunk) {
-        // PageStatistics is the same as thrift Statistics, but writable
-        let stats = page_stats_to_thrift(column_chunk.statistics());
-        if let Some(stats) = stats {
-            last_field_id = stats.write_thrift_field(w, 12, last_field_id)?;
-        }
-        if let Some(page_encoding_stats) = column_chunk.page_encoding_stats() {
-            last_field_id = page_encoding_stats.write_thrift_field(w, 13, last_field_id)?;
-        }
-        if let Some(bloom_filter_offset) = column_chunk.bloom_filter_offset {
-            last_field_id = bloom_filter_offset.write_thrift_field(w, 14, last_field_id)?;
-        }
-        if let Some(bloom_filter_length) = column_chunk.bloom_filter_length {
-            last_field_id = bloom_filter_length.write_thrift_field(w, 15, last_field_id)?;
-        }
+    // The statistics of every column chunk are written.
+    // PageStatistics is the same as thrift Statistics, but writable
+    let stats = page_stats_to_thrift(column_chunk.statistics());
+    if let Some(stats) = stats {
+        last_field_id = stats.write_thrift_field(w, 12, last_field_id)?;
+    }
+    if let Some(page_encoding_stats) = column_chunk.page_encoding_stats() {
+        last_field_id = page_encoding_stats.write_thrift_field(w, 13, last_field_id)?;
+    }
+    if let Some(bloom_filter_offset) = column_chunk.bloom_filter_offset {
+        last_field_id = bloom_filter_offset.write_thrift_field(w, 14, last_field_id)?;
+    }
+    if let Some(bloom_filter_length) = column_chunk.bloom_filter_length {
+        last_field_id = bloom_filter_length.write_thrift_field(w, 15, last_field_id)?;
+    }
 
-        // SizeStatistics
-        let size_stats = if column_chunk.unencoded_byte_array_data_bytes.is_some()
-            || column_chunk.repetition_level_histogram.is_some()
-            || column_chunk.definition_level_histogram.is_some()
-        {
-            let repetition_level_histogram =
-                column_chunk.repetition_level_histogram().map(|hist| hist.clone().into_inner());
+    // SizeStatistics
+    let size_stats = if column_chunk.unencoded_byte_array_data_bytes.is_some()
+        || column_chunk.repetition_level_histogram.is_some()
+        || column_chunk.definition_level_histogram.is_some()
+    {
+        let repetition_level_histogram =
+            column_chunk.repetition_level_histogram().map(|hist| hist.clone().into_inner());
 
-            let definition_level_histogram =
-                column_chunk.definition_level_histogram().map(|hist| hist.clone().into_inner());
+        let definition_level_histogram =
+            column_chunk.definition_level_histogram().map(|hist| hist.clone().into_inner());
 
-            Some(SizeStatistics {
-                unencoded_byte_array_data_bytes: column_chunk.unencoded_byte_array_data_bytes,
-                repetition_level_histogram,
-                definition_level_histogram,
-            })
-        } else {
-            None
-        };
-        if let Some(size_stats) = size_stats {
-            last_field_id = size_stats.write_thrift_field(w, 16, last_field_id)?;
-        }
+        Some(SizeStatistics {
+            unencoded_byte_array_data_bytes: column_chunk.unencoded_byte_array_data_bytes,
+            repetition_level_histogram,
+            definition_level_histogram,
+        })
+    } else {
+        None
+    };
+    if let Some(size_stats) = size_stats {
+        last_field_id = size_stats.write_thrift_field(w, 16, last_field_id)?;
+    }
 
-        if let Some(geo_stats) = column_chunk.geo_statistics() {
-            geo_stats.write_thrift_field(w, 17, last_field_id)?;
-        }
+    if let Some(geo_stats) = column_chunk.geo_statistics() {
+        geo_stats.write_thrift_field(w, 17, last_field_id)?;
     }
 
     w.write_struct_end()
@@ -2015,5 +1995,94 @@ pub(crate) mod tests {
             err.contains("exceeds remaining input length"),
             "expected a remaining-input bound error, got: {err}"
         );
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod edge_tests {
+    use super::*;
+    use crate::format::basic::SortOrder;
+    use crate::format::file::metadata::FileMetaData;
+    use crate::format::geospatial::statistics::GeospatialStatistics as Geo;
+    use crate::format::parquet_thrift::{ThriftCompactOutputProtocol, WriteThrift};
+    use crate::format::schema::parser::parse_message_type;
+    use crate::format::schema::types::SchemaDescriptor;
+
+    fn schema() -> Rc<SchemaDescriptor> {
+        let t = parse_message_type("message m { required int32 a; required int32 b; }").unwrap();
+        Rc::new(SchemaDescriptor::new(Rc::new(t)))
+    }
+
+    fn footer(column_orders: Option<Vec<ColumnOrder>>) -> Vec<u8> {
+        let file_metadata = FileMetaData::new(2, 0, None, None, schema(), column_orders);
+        let row_groups = Vec::new();
+        let meta = FileMeta {
+            file_metadata: &file_metadata,
+            row_groups: &row_groups,
+            write_path_in_schema: true,
+        };
+        let mut buf = Vec::new();
+        meta.write_thrift(&mut ThriftCompactOutputProtocol::new(&mut buf)).unwrap();
+        buf
+    }
+
+    #[test]
+    fn a_footer_without_column_orders_reads_back_without_them() {
+        let read = parquet_metadata_from_bytes(&footer(None), None).unwrap();
+        assert!(read.file_metadata().column_orders().is_none());
+    }
+
+    #[test]
+    fn column_orders_must_cover_every_column() {
+        let one = vec![ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED)];
+        let err = parquet_metadata_from_bytes(&footer(Some(one)), None).unwrap_err();
+        assert!(err.to_string().contains("Column order length mismatch"), "{err}");
+    }
+
+    #[test]
+    fn a_schema_whose_root_is_a_leaf_is_not_written() {
+        let leaf = schema().column(0).self_type_ptr();
+        let mut buf = Vec::new();
+        let err = write_schema(&leaf, &mut ThriftCompactOutputProtocol::new(&mut buf)).unwrap_err();
+        assert!(err.to_string().contains("Root schema must be Group type"), "{err}");
+    }
+
+    #[test]
+    fn an_index_page_offset_and_geospatial_statistics_are_written() {
+        let descr = schema().column(0);
+        let chunk = ColumnChunkMetaData::builder(descr.clone())
+            .set_data_page_offset(4)
+            .set_index_page_offset(Some(100))
+            .set_geo_statistics(Box::new(Geo::new(None, Some(vec![1]))))
+            .build()
+            .unwrap();
+        let mut buf = Vec::new();
+        chunk.write_thrift(&mut ThriftCompactOutputProtocol::new(&mut buf)).unwrap();
+        let read = super::tests::read_column_chunk(&buf, descr).unwrap();
+        assert_eq!(read.index_page_offset(), Some(100));
+        assert_eq!(read.geo_statistics(), Some(&Geo::new(None, Some(vec![1]))));
+    }
+
+    #[test]
+    fn an_ordinal_past_sixteen_bits_is_not_written() {
+        let row_group = RowGroupMetaData::builder(schema())
+            .set_num_rows(0)
+            .set_column_metadata(
+                schema()
+                    .columns()
+                    .iter()
+                    .map(|c| ColumnChunkMetaData::builder(c.clone()).build().unwrap())
+                    .collect(),
+            )
+            .set_ordinal(40_000)
+            .build()
+            .unwrap();
+        let mut buf = Vec::new();
+        let mut writer = ThriftCompactOutputProtocol::new(&mut buf);
+        writer.set_write_row_group_ordinal(true);
+        row_group.write_thrift(&mut writer).unwrap();
+        let read = super::tests::read_row_group(&buf, schema()).unwrap();
+        assert_eq!(read.ordinal(), None);
     }
 }

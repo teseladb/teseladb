@@ -222,3 +222,68 @@ mod tests {
         assert!(visitor.list_visited);
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod edge_tests {
+    use super::TypeVisitor;
+    use crate::format::errors::Result;
+    use crate::format::schema::parser::parse_message_type;
+    use crate::format::schema::types::TypePtr;
+    use std::rc::Rc;
+
+    /// Answers the name of the item a list is visited with.
+    struct ItemName;
+
+    impl TypeVisitor<String, ()> for ItemName {
+        fn visit_primitive(&mut self, t: TypePtr, _: ()) -> Result<String> {
+            Ok(t.name().to_string())
+        }
+
+        fn visit_struct(&mut self, t: TypePtr, _: ()) -> Result<String> {
+            Ok(t.name().to_string())
+        }
+
+        fn visit_map(&mut self, t: TypePtr, _: ()) -> Result<String> {
+            Ok(t.name().to_string())
+        }
+
+        fn visit_list_with_item(&mut self, _list: TypePtr, item: TypePtr, _: ()) -> Result<String> {
+            Ok(item.name().to_string())
+        }
+    }
+
+    fn item_of(list: &str) -> std::result::Result<String, String> {
+        let root = Rc::new(parse_message_type(&format!("message m {{ {list} }}")).unwrap());
+        ItemName.dispatch(root.get_fields()[0].clone(), ()).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn list_items_follow_the_backward_compatibility_rules() {
+        assert_eq!(
+            item_of("optional group l (LIST) { repeated int32 element; }"),
+            Ok("element".into())
+        );
+        let err = item_of("optional group l (LIST) { optional int32 element; }").unwrap_err();
+        assert!(err.contains("Primitive element type of list must be repeated"), "{err}");
+        assert_eq!(
+            item_of("optional group l (LIST) { repeated group array { required int32 x; } }"),
+            Ok("array".into())
+        );
+        assert_eq!(
+            item_of("optional group l (LIST) { repeated group l_tuple { required int32 x; } }"),
+            Ok("l_tuple".into())
+        );
+        assert_eq!(
+            item_of(
+                "optional group l (LIST) { repeated group list { required int32 a; required int32 b; } }"
+            ),
+            Ok("list".into())
+        );
+        let err = item_of(
+            "optional group l (LIST) { repeated group a { required int32 x; } repeated group b { required int32 y; } }",
+        )
+        .unwrap_err();
+        assert!(err.contains("can only contain one field"), "{err}");
+    }
+}

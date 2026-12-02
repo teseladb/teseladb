@@ -2686,3 +2686,43 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod edge_tests {
+    use super::*;
+
+    #[test]
+    fn no_truncate_length_means_no_limit() {
+        let props = WriterProperties::builder().set_column_index_truncate_length(None).build();
+        assert_eq!(props.column_index_truncate_length(), None);
+    }
+
+    #[test]
+    fn enabling_bloom_filters_twice_keeps_the_first_settings() {
+        let path = ColumnPath::new(vec!["c".to_string()]);
+        let props = WriterProperties::builder()
+            .set_bloom_filter_fpp(0.01)
+            .set_bloom_filter_enabled(true)
+            .build();
+        assert_eq!(props.bloom_filter_properties(&path).map(|p| p.fpp), Some(0.01));
+        let props = WriterProperties::builder()
+            .set_bloom_filter_enabled(false)
+            .set_bloom_filter_enabled(false)
+            .build();
+        assert!(props.bloom_filter_properties(&path).is_none());
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_false_positive_probability_of_one_is_refused() {
+        let _ = WriterProperties::builder().set_bloom_filter_fpp(1.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "must be a positive finite number")]
+    fn an_infinite_compression_ratio_threshold_is_refused() {
+        let _ =
+            WriterProperties::builder().set_data_page_v2_compression_ratio_threshold(f64::INFINITY);
+    }
+}

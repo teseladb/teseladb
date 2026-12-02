@@ -694,6 +694,22 @@ mod tests {
     }
 
     #[test]
+    fn test_decode_column_index_alone_after_metadata() {
+        let metadata = test_metadata_without_page_index();
+        let mut decoder =
+            ParquetMetaDataPushDecoder::try_new_with_metadata(test_file_len(), metadata)
+                .unwrap()
+                .with_column_index_policy(PageIndexPolicy::Required)
+                .with_offset_index_policy(PageIndexPolicy::Skip);
+        let ranges = expect_needs_data(decoder.try_decode_page_index());
+        push_ranges_to_metadata_decoder(&mut decoder, ranges);
+        let (_, page_index) = expect_data(decoder.try_decode_page_index());
+        let page_index = page_index.unwrap();
+        assert!(page_index.column_index(0, 0).is_some());
+        assert!(page_index.offset_index(0, 0).is_none());
+    }
+
+    #[test]
     fn test_page_index_decoder_no_indexes_requested() {
         let metadata = test_metadata_without_page_index();
         let mut decoder =

@@ -2074,3 +2074,37 @@ mod tests {
         assert!(page_index.offset_index(0, 1).is_some());
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod edge_tests {
+    use super::*;
+    use crate::format::schema::parser::parse_message_type;
+
+    fn metadata_of(message: &str) -> ParquetMetaData {
+        let schema = Rc::new(SchemaDescriptor::new(Rc::new(parse_message_type(message).unwrap())));
+        ParquetMetaData::new(FileMetaData::new(2, 0, None, None, schema, None), Vec::new())
+    }
+
+    #[test]
+    fn metadata_of_other_files_differ() {
+        let a = metadata_of("message m { required int32 a; }");
+        let b = metadata_of("message m { required int64 b; }");
+        assert!(a != b);
+        assert!(a == metadata_of("message m { required int32 a; }"));
+    }
+
+    #[test]
+    fn floating_point_indexes_without_nan_counts_have_none() {
+        for column_type in [Type::DOUBLE, Type::FIXED_LEN_BYTE_ARRAY] {
+            // An index of no pages has no NaN counts to give.
+            assert!(ColumnIndexBuilder::new(column_type).build().is_ok(), "{column_type:?}");
+        }
+        let mut builder = ColumnIndexBuilder::new(Type::DOUBLE);
+        builder.append(false, 1f64.to_le_bytes().to_vec(), 2f64.to_le_bytes().to_vec(), 0, None);
+        let ColumnIndexMetaData::DOUBLE(index) = builder.build().unwrap() else {
+            panic!("a column index of doubles")
+        };
+        assert_eq!(index.nan_count(0), None);
+    }
+}
