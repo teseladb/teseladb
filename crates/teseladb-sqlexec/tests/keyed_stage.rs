@@ -695,6 +695,41 @@ fn what_cannot_be_spread_by_key_stays_at_the_coordinator_with_the_same_rows() {
 }
 
 #[test]
+fn semi_anti_outer_and_mixed_joins_and_aggregations_over_them_give_the_rows_of_one_core() {
+    // Shapes the keyed cut takes or leaves: semi and anti joins (EXISTS, NOT EXISTS, NOT IN), a right join, joins of
+    // an aggregation with a leaf and of two aggregations, keys of two types, two keys, a limit under an aggregation,
+    // a distinct count and a HAVING; with and without chained stages, the same rows as one core.
+    let catalogue = Catalogue::operators();
+    let statements = [
+        "SELECT u._id FROM users AS u WHERE EXISTS (SELECT 1 FROM events AS e WHERE e.user_id = u._id AND e.qty > 7)",
+        "SELECT u._id FROM users AS u WHERE NOT EXISTS (SELECT 1 FROM events AS e WHERE e.user_id = u._id AND e.qty > 3)",
+        "SELECT u._id FROM users AS u WHERE u._id NOT IN (SELECT user_id FROM events WHERE qty > 8)",
+        "SELECT e.country, u.country FROM events AS e RIGHT JOIN users AS u ON e.user_id = u._id WHERE u.score > 50",
+        "SELECT g.user_id, g.n, u.segment FROM (SELECT user_id, count(*) AS n FROM events GROUP BY user_id) AS g \
+         JOIN users AS u ON g.user_id = u._id",
+        "SELECT a.user_id FROM (SELECT DISTINCT user_id FROM events) AS a \
+         JOIN (SELECT DISTINCT user_id FROM sessions) AS b ON a.user_id = b.user_id",
+        "SELECT e.qty, count(*) FROM events AS e JOIN users AS u ON e.qty = u.score GROUP BY e.qty",
+        "SELECT s.user_id, count(*) FROM sessions AS s JOIN events AS e ON s._id = e.session_id \
+         AND s.user_id = e.user_id GROUP BY s.user_id",
+        "SELECT country, count(*) FROM (SELECT * FROM events LIMIT 500) AS l GROUP BY country",
+        "SELECT count(DISTINCT user_id), count(*) FROM events",
+        "SELECT country, sum(amount) FROM events GROUP BY country HAVING sum(amount) > 10",
+        "SELECT e.user_id, count(*) FROM events AS e JOIN users AS u ON e.user_id = u._id GROUP BY e.user_id \
+         ORDER BY e.user_id LIMIT 7",
+    ];
+    for partitions in layouts() {
+        for chains in [true, false] {
+            for sql in statements {
+                let (rows, _) =
+                    spread_rows_with(&catalogue, sql, partitions.clone(), (chains, None));
+                assert_eq!(sorted(rows), sorted(catalogue.rows(sql)), "{sql} (chains {chains})");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_join_stage_whose_keys_name_no_column_or_columns_of_two_types_is_refused_without_a_fault() {
     // Before, a key number past the columns of its side reached `HashJoin::try_new`, which indexed the schema with it:
     // a panic on the node that runs the partition.

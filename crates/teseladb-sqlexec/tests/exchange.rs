@@ -520,6 +520,48 @@ fn rows_encoded_by_another_sender_of_the_exchange_go_out_as_the_rows_of_a_pushed
     }
 }
 
+#[test]
+fn rows_for_a_partition_the_sender_does_not_have_or_without_bytes_are_dropped() {
+    let mut sender = sender(0, Partitioning::Hash { keys: vec![1] }, 2);
+    let encoder = ExchangeSender::try_new(
+        0,
+        0,
+        0,
+        Partitioning::Hash { keys: vec![1] },
+        2,
+        numbers_schema(),
+        42,
+    )
+    .expect("an encoder");
+    for partition in 0..2 {
+        sender.grant(partition, CREDIT);
+    }
+    let batch = numbers(100, 100).remove(0);
+    let (_, bytes) = encoder.encode(&batch).expect("encoded").into_iter().next().expect("rows");
+    sender.push_rows(0, 2, bytes);
+    sender.push_rows(0, 0, Vec::new());
+    assert_eq!(sender.waiting_frames(), 0);
+    assert!(sender.next_frame().is_none(), "nothing was queued");
+}
+
+#[test]
+fn a_frame_over_the_credit_left_but_within_the_whole_credit_waits_for_credit_back() {
+    let schema = texts(&[]).schema();
+    let mut sender = texts_sender(30_000);
+    let mut receiver = ExchangeReceiver::try_new(7, 1, 20_000, schema).expect("a receiver");
+    sender.grant(0, receiver.initial_credit());
+    sender.push(0, &texts(&[5_000])).expect("pushed");
+    sender.push(0, &texts(&[18_000])).expect("pushed");
+    let (_, first) = sender.next_frame().expect("the first row fits its credit");
+    assert!(sender.next_frame().is_none(), "the second fits the whole credit, not what is left");
+    receiver.receive(first).expect("received");
+    for credit in receiver.credits() {
+        sender.grant(0, credit.bytes.into());
+    }
+    let (_, second) = sender.next_frame().expect("the credit is back");
+    receiver.receive(second).expect("within the credit");
+}
+
 /// The first frame a sender of `attempt` sends with a credit far above the receiver's.
 fn frame_of_attempt(attempt: u8) -> BatchFrame {
     let mut sender =

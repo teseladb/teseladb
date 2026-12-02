@@ -407,8 +407,16 @@ mod tests {
         assert!(from_statistics(&spec));
         let mut distinct = aggregate("min", vec![column("total")]);
         distinct.distinct = true;
+        let mut ordered = aggregate("max", vec![column("total")]);
+        ordered.order =
+            vec![OrderSpec { expr: column("user"), descending: false, nulls_first: false }];
+        let mut filtered = aggregate("max", vec![column("total")]);
+        filtered.filter = Some(column("user"));
+        assert_eq!(bounds_only(&straight(Vec::new())), None, "no aggregate");
         for not_a_bound in [
             distinct,
+            ordered,
+            filtered,
             aggregate("min", vec![ExprSpec::Literal(Literal::Int64(1))]),
             aggregate("avg", vec![column("total")]),
         ] {
@@ -457,7 +465,80 @@ mod tests {
             let err = bound_states(&schema, wrong).unwrap_err();
             assert!(matches!(err, SqlError::Internal(ref m) if m.contains("not the states")));
         }
+        // No state at all is no bound either.
+        let err = bound_states(&Rc::new(Schema::empty()), Vec::new()).unwrap_err();
+        assert!(matches!(err, SqlError::Internal(ref m) if m.contains("not the states")));
         Ok(())
+    }
+
+    #[test]
+    fn a_leaf_answers_from_statistics_only_over_a_bare_scan_without_groups() {
+        use teseladb_columns::array::RecordBatch;
+
+        use crate::memory::MemoryCatalogue;
+        use crate::physical_planner::PhysicalPlan;
+        use crate::stage::RangeInfo;
+
+        let schema: SchemaRef = Rc::new(Schema::new(vec![Field::new("n", DataType::Int64, true)]));
+        let batch = RecordBatch::try_new(
+            Rc::clone(&schema),
+            vec![Rc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef],
+        )
+        .expect("a batch");
+        let catalogue = MemoryCatalogue::new().with_table(
+            "t",
+            schema,
+            vec![batch],
+            vec![RangeInfo { id: 1, node: 0, rows: 3 }],
+        );
+        // The scan and the aggregation of `sql`, as a leaf stage holds them.
+        let leaf = |sql: &str| -> Vec<OperatorSpec> {
+            fn walk(plan: &PhysicalPlan, out: &mut Vec<OperatorSpec>) {
+                if matches!(plan.op, OperatorSpec::Scan(_) | OperatorSpec::Aggregate(_)) {
+                    out.push(plan.op.clone());
+                }
+                for input in &plan.inputs {
+                    walk(input, out);
+                }
+            }
+            let plan = catalogue.physical(sql).expect("a plan");
+            let mut out = Vec::new();
+            walk(&plan, &mut out);
+            out.reverse();
+            out
+        };
+        let counts = leaf("SELECT count(*) FROM t");
+        assert_eq!(counts.len(), 2, "{counts:?}");
+        assert_eq!(leaf_statistics(&counts).map(|(kind, _)| kind), Some("count"));
+        let bounds = leaf("SELECT min(n), max(n) FROM t");
+        assert_eq!(leaf_statistics(&bounds).map(|(kind, _)| kind), Some("bounds"));
+        // A filter of the scan, a limit of its rows, groups or no aggregate: no statistics.
+        let with = |change: &dyn Fn(&mut Vec<OperatorSpec>)| {
+            let mut ops = counts.clone();
+            change(&mut ops);
+            leaf_statistics(&ops)
+        };
+        assert_eq!(
+            with(&|ops| if let OperatorSpec::Scan(scan) = &mut ops[0] {
+                scan.filters.push(crate::physical_expr::expressions::lit(true));
+            }),
+            None
+        );
+        assert_eq!(
+            with(&|ops| if let OperatorSpec::Scan(scan) = &mut ops[0] {
+                scan.fetch = Some(1);
+            }),
+            None
+        );
+        let key = leaf("SELECT n, count(*) FROM t GROUP BY n");
+        assert_eq!(leaf_statistics(&key), None);
+        assert_eq!(
+            with(&|ops| if let OperatorSpec::Aggregate(aggregate) = &mut ops[1] {
+                aggregate.aggregates.clear();
+                aggregate.filters.clear();
+            }),
+            None
+        );
     }
 
     #[test]

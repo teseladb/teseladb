@@ -31,7 +31,9 @@ pub fn replica_statement_mark<M: Ord + Copy>(given: Option<M>, after: Option<M>,
         return given;
     }
     match after {
-        Some(after) if !cfg!(teseladb_bug = "sql_replica_mark_below_after") => after.max(closed),
+        // The faulty variant's build reads at `closed` below the client's `afterClusterTime`.
+        #[cfg(not(teseladb_bug = "sql_replica_mark_below_after"))]
+        Some(after) => after.max(closed),
         _ => closed,
     }
 }

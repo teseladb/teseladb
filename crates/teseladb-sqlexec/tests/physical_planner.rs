@@ -547,6 +547,34 @@ fn the_stages_are_cut_from_the_physical_plan() {
     }
 }
 
+#[test]
+fn limits_windows_and_unions_are_cut_where_their_rows_meet() {
+    let catalogue = Catalogue::operators();
+    for (sql, expected) in [
+        // A limit over a scan keeps its rows in each fragment too, then once more at the coordinator.
+        ("SELECT _id FROM events LIMIT 5 OFFSET 2", 2),
+        ("SELECT _id FROM events OFFSET 2990", 1),
+        // A top-k is a sort that keeps its rows; a limit over the coordinator's aggregation runs there.
+        ("SELECT _id FROM events ORDER BY amount, _id LIMIT 5", 0),
+        ("SELECT country, count(*) FROM events GROUP BY country LIMIT 2", 1),
+        // A window over the whole input merges the sorted fragments at the coordinator.
+        ("SELECT _id, row_number() OVER (ORDER BY _id) FROM events", 0),
+        ("SELECT _id, count(*) OVER () FROM events", 0),
+        ("SELECT _id FROM events UNION ALL SELECT _id FROM users LIMIT 3", 1),
+    ] {
+        let plan = catalogue.physical(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let staged = cut(&plan, &cluster()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let limits = staged
+            .stages
+            .iter()
+            .flat_map(|stage| &stage.operators)
+            .filter(|op| matches!(op, OperatorSpec::Limit { .. }))
+            .count();
+        assert!(limits >= expected, "{sql}: {limits} limits\n{}", explain(&staged));
+        assert!(!staged.stages.is_empty(), "{sql}");
+    }
+}
+
 /// TPC-H query 4 over text dates of the same width, which compare as the dates do.
 const TPCH_Q4: &str = "SELECT o_orderpriority, count(*) AS order_count FROM orders \
     WHERE o_orderdate >= '1993-07-01' AND o_orderdate < '1993-10-01' \

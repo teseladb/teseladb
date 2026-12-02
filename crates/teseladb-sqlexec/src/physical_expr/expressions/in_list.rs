@@ -3517,4 +3517,85 @@ mod tests {
         assert!(expr != make("a", [1, 2], true)?);
         Ok(())
     }
+
+    #[test]
+    fn lists_of_columns_compare_row_by_row_and_show_themselves_without_a_set() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+            Field::new("n", DataType::Null, true),
+        ]);
+        let batch = RecordBatch::try_new(
+            Rc::new(schema.clone()),
+            vec![
+                Rc::new(Int64Array::from(vec![Some(1), Some(2), None])) as ArrayRef,
+                Rc::new(Int64Array::from(vec![Some(1), Some(3), Some(4)])) as ArrayRef,
+                Rc::new(NullArray::new(3)) as ArrayRef,
+            ],
+        )?;
+        let not_in = InListExpr::try_new(
+            col("a", &schema)?,
+            vec![col("b", &schema)?, lit(7i64)],
+            true,
+            &schema,
+        )?;
+        assert_eq!(not_in.to_string(), "a@0 NOT IN ([b@1, 7])");
+        let result = not_in.evaluate(&batch)?.into_array(batch.num_rows())?;
+        assert_eq!(
+            as_boolean_array(&result),
+            &BooleanArray::from(vec![Some(false), Some(true), None])
+        );
+        // Untyped NULLs against a column of them: every comparison is NULL.
+        let nulls =
+            InListExpr::try_new(col("n", &schema)?, vec![col("n", &schema)?], false, &schema)?;
+        let result = nulls.evaluate(&batch)?.into_array(batch.num_rows())?;
+        assert_eq!(result.null_count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_list_with_a_volatile_item_is_not_a_set_of_constants() -> Result<()> {
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct Draw {
+            signature: teseladb_sqlplan::expr::Signature,
+        }
+        impl teseladb_sqlplan::expr::ScalarUDFImpl for Draw {
+            fn name(&self) -> &str {
+                "draw"
+            }
+            fn signature(&self) -> &teseladb_sqlplan::expr::Signature {
+                &self.signature
+            }
+            fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+                Ok(DataType::Int64)
+            }
+            fn invoke_with_args(
+                &self,
+                args: teseladb_sqlplan::expr::ScalarFunctionArgs,
+            ) -> Result<ColumnarValue> {
+                Ok(ColumnarValue::Array(Rc::new(Int64Array::from(vec![2; args.number_rows]))))
+            }
+        }
+        let schema = Schema::new(vec![Field::new("a", DataType::Int64, true)]);
+        let draw: Rc<dyn PhysicalExpr> =
+            Rc::new(crate::physical_expr::ScalarFunctionExpr::try_new(
+                Rc::new(teseladb_sqlplan::expr::ScalarUDF::new_from_impl(Draw {
+                    signature: teseladb_sqlplan::expr::Signature::nullary(
+                        teseladb_sqlplan::expr::Volatility::Volatile,
+                    ),
+                })),
+                vec![],
+                &schema,
+                Rc::new(teseladb_sqlplan::common::config::ConfigOptions::default()),
+            )?);
+        let expr = InListExpr::try_new(col("a", &schema)?, vec![lit(1i64), draw], false, &schema)?;
+        assert!(expr.static_filter.is_none());
+        let batch = RecordBatch::try_new(
+            Rc::new(schema),
+            vec![Rc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef],
+        )?;
+        let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+        assert_eq!(as_boolean_array(&result), &BooleanArray::from(vec![true, true, false]));
+        Ok(())
+    }
 }

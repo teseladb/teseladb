@@ -403,6 +403,44 @@ mod tests {
     }
 
     #[test]
+    fn a_false_equality_of_children_that_are_not_both_one_point_keeps_them() -> Result<()> {
+        let point = Interval::make(Some(3_i64), Some(3_i64))?;
+        let range = Interval::make(Some(0_i64), Some(10_i64))?;
+        let unbounded = Interval::make_unbounded(&ScalarValue::Int64(Some(0)).data_type())?;
+        for (left, right) in
+            [(&unbounded, &point), (&point, &unbounded), (&range, &point), (&point, &range)]
+        {
+            assert_eq!(
+                propagate_comparison(&Operator::Eq, &Interval::FALSE, left, right)?,
+                Some((left.clone(), right.clone())),
+                "{left} = {right}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_timestamp_plus_an_interval_of_time_only_narrows_both_through_durations() -> Result<()> {
+        let hours = |n: i64| ScalarValue::new_interval_mdn(0, 0, n * 3_600_000_000_000);
+        let parent =
+            Interval::try_new(nanos(10 * 3_600_000_000_000), nanos(12 * 3_600_000_000_000))?;
+        let timestamp = Interval::try_new(nanos(0), nanos(20 * 3_600_000_000_000))?;
+        let interval = Interval::try_new(hours(1), hours(5))?;
+        let (left, right) = propagate_arithmetic(&Operator::Plus, &parent, &timestamp, &interval)?
+            .expect("room left");
+        assert_eq!(
+            left,
+            Interval::try_new(nanos(5 * 3_600_000_000_000), nanos(11 * 3_600_000_000_000))?
+        );
+        assert_eq!(right, interval);
+        // No timestamp can reach the parent: infeasible.
+        let far =
+            Interval::try_new(nanos(100 * 3_600_000_000_000), nanos(101 * 3_600_000_000_000))?;
+        assert_eq!(propagate_arithmetic(&Operator::Plus, &far, &timestamp, &interval)?, None);
+        Ok(())
+    }
+
+    #[test]
     fn a_non_comparison_operator_cannot_propagate_a_certain_result() -> Result<()> {
         let left = Interval::make(Some(0_i64), Some(10_i64))?;
         for parent in [Interval::TRUE, Interval::FALSE] {

@@ -347,15 +347,12 @@ impl Stepper {
             let _entered = env.memory.enter();
             node.op.step(budget, &mut node.inputs, env)
         };
+        // Faulty variant (025 FR-039, EXPLAIN ANALYZE): a counted operator gives its batches without their last row;
+        // the counters must never change the rows, and the simulator's `sql-exchange` workload, which counts some
+        // statements, catches it. Only the build of that variant has it.
+        #[cfg(teseladb_bug = "sql_analyze_changes_rows")]
         let step = match step {
-            // Faulty variant (025 FR-039, EXPLAIN ANALYZE): a counted operator gives its batches without their last
-            // row; the counters must never change the rows, and the simulator's `sql-exchange` workload, which
-            // counts some statements, catches it.
-            Step::Output(batch)
-                if cfg!(teseladb_bug = "sql_analyze_changes_rows")
-                    && node.probe.is_some()
-                    && batch.num_rows() > 1 =>
-            {
+            Step::Output(batch) if node.probe.is_some() && batch.num_rows() > 1 => {
                 Step::Output(batch.slice(0, batch.num_rows() - 1))
             }
             step => step,

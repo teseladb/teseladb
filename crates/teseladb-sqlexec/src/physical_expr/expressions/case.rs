@@ -3326,6 +3326,33 @@ mod tests {
     }
 
     #[test]
+    fn a_lookup_table_over_a_dictionary_of_other_values_is_refused() -> Result<()> {
+        use teseladb_columns::datatypes::Int8Type;
+        let values: ArrayRef = Rc::new(Int64Array::from(vec![1, 2]));
+        let keys = Int8Array::from(vec![0, 1, 0]);
+        let dictionary: ArrayRef = Rc::new(DictionaryArray::<Int8Type>::try_new(keys, values)?);
+        let schema =
+            Rc::new(Schema::new(vec![Field::new("a", dictionary.data_type().clone(), true)]));
+        let batch = RecordBatch::try_new(Rc::clone(&schema), vec![dictionary])?;
+        // Boolean and Int32 WHEN values over a dictionary of Int64 values.
+        let booleans = CaseExpr::try_new(
+            Some(col("a", &schema)?),
+            vec![(lit(true), lit("x")), (lit(false), lit("y"))],
+            None,
+        )?;
+        assert!(matches!(booleans.eval_method, EvalMethod::WithExprScalarLookupTable(_)));
+        assert!(booleans.evaluate(&batch).is_err());
+        let integers = CaseExpr::try_new(
+            Some(col("a", &schema)?),
+            vec![(lit(1i32), lit("x")), (lit(2i32), lit("y"))],
+            None,
+        )?;
+        assert!(matches!(integers.eval_method, EvalMethod::WithExprScalarLookupTable(_)));
+        assert!(integers.evaluate(&batch).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn literals_of_mixed_types_are_not_looked_up_in_a_table() -> Result<()> {
         let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
         let a = || col("a", &schema);

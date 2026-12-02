@@ -121,10 +121,10 @@ pub fn stage_operators_with(
             inputs.len()
         )));
     }
-    let inputs = if cfg!(teseladb_bug = "sql_chained_stage_loses_partition") && spec.partition == 0
-    {
-        // Faulty variant (lane STG): partition 0 of a stage fed by another stage drops what that stage sent it; the
-        // simulator's `sql-exchange` workload catches the rows its chained statements miss.
+    // Faulty variant (lane STG), only in the build of that variant: partition 0 of a stage fed by another stage drops
+    // what that stage sent it; the simulator's `sql-exchange` workload catches the rows its chained statements miss.
+    #[cfg(teseladb_bug = "sql_chained_stage_loses_partition")]
+    let inputs: Vec<Node> = if spec.partition == 0 {
         inputs
             .into_iter()
             .zip(&spec.inputs)

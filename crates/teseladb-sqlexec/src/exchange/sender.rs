@@ -23,14 +23,12 @@ struct Outlet {
     seq: BTreeMap<u32, u32>,
 }
 
-impl Outlet {
-    /// Whether `frame` may go now: it fits the credit, or it is one row larger than the whole credit and the
-    /// outlet holds all of it (nothing in flight), as the receiver accepts it.
-    fn may_send(&self, frame: &BatchFrame) -> bool {
-        let len = frame.bytes.len() as u64;
-        len <= self.credit
-            || (len > self.whole && self.credit >= self.whole && is_one_row(&frame.bytes))
-    }
+/// Whether `frame` may go now from an outlet of `credit` whose whole grant is `whole`: it fits the credit, or it is
+/// one row larger than the whole credit and the outlet holds all of it (nothing in flight), as the receiver accepts
+/// it.
+fn may_send(credit: u64, whole: u64, frame: &BatchFrame) -> bool {
+    let len = frame.bytes.len() as u64;
+    len <= credit || (len > whole && credit >= whole && is_one_row(&frame.bytes))
 }
 
 /// Whether `bytes` (rows in the row format, each after its length in four bytes) hold exactly one row.
@@ -59,9 +57,8 @@ fn cut_rows(bytes: Vec<u8>, max: usize) -> Vec<Vec<u8>> {
         }
         at = end;
     }
-    if start < bytes.len() {
-        runs.push(bytes[start..].to_vec());
-    }
+    // The bytes are longer than `max` and a run ends only before a row: the last rows are always left.
+    runs.push(bytes[start..].to_vec());
     runs
 }
 
@@ -288,9 +285,11 @@ impl ExchangeSender {
             if !self.outlets[partition].seq.contains_key(&chunk) {
                 continue;
             }
-            if cfg!(teseladb_bug = "sql_chunk_end_skipped") && partition + 1 == self.outlets.len() {
-                // Faulty variant (025 FR-046, lane SIM1): the last partition never gets the mark of a chunk it got
-                // rows of; the simulator's `sql-exchange` workload finds its receiver short of those rows.
+            // Faulty variant (025 FR-046, lane SIM1), only in the build of that variant: the last partition never gets
+            // the mark of a chunk it got rows of; the simulator's `sql-exchange` workload finds its receiver short of
+            // those rows.
+            #[cfg(teseladb_bug = "sql_chunk_end_skipped")]
+            if partition + 1 == self.outlets.len() {
                 self.outlets[partition].seq.remove(&chunk);
                 continue;
             }
@@ -313,13 +312,13 @@ impl ExchangeSender {
         for turn in 0..count {
             let partition = (self.next + turn) % count;
             let outlet = &mut self.outlets[partition];
-            let fits = outlet.queue.front().is_some_and(|frame| outlet.may_send(frame));
-            if fits && let Some(frame) = outlet.queue.pop_front() {
+            let (credit, whole) = (outlet.credit, outlet.whole);
+            if let Some(frame) = outlet.queue.pop_front_if(|frame| may_send(credit, whole, frame)) {
                 outlet.credit -= (frame.bytes.len() as u64).min(outlet.credit);
-                let lost = frame.chunk == 1 && frame.seq == 0 && !frame.bytes.is_empty();
-                if cfg!(teseladb_bug = "sql_exchange_loses_batch") && lost {
-                    // Faulty variant (025 T115): the first batch of the second chunk never leaves; the simulator's
-                    // `sql-exchange` workload catches it.
+                // Faulty variant (025 T115), only in the build of that variant: the first batch of the second chunk
+                // never leaves; the simulator's `sql-exchange` workload catches it.
+                #[cfg(teseladb_bug = "sql_exchange_loses_batch")]
+                if frame.chunk == 1 && frame.seq == 0 && !frame.bytes.is_empty() {
                     continue;
                 }
                 self.next = (partition + 1) % count;

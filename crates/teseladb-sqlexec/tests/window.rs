@@ -427,6 +427,11 @@ fn frames_the_second_pass_cannot_follow_are_refused_when_planned() {
     ] {
         assert!(catalogue.physical(sql).is_err(), "{sql}");
     }
+    // Nor can a frame end before the start of the partition or start after its end.
+    for bounds in ["3 PRECEDING AND UNBOUNDED PRECEDING", "UNBOUNDED FOLLOWING AND 3 FOLLOWING"] {
+        let sql = format!("SELECT sum(qty) OVER (ORDER BY _id ROWS BETWEEN {bounds}) FROM events");
+        assert!(catalogue.physical(&sql).is_err(), "{sql}");
+    }
 }
 
 #[test]

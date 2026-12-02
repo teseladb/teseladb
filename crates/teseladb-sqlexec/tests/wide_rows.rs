@@ -54,7 +54,15 @@ fn catalogue() -> Catalogue {
 }
 
 /// Statements over the wide rows, one or more operators each.
-const STATEMENTS: [&str; 22] = [
+const STATEMENTS: [&str; 27] = [
+    "SELECT k, s FROM wide OFFSET 50",
+    "SELECT k, sum(v) FILTER (WHERE v > 10) OVER (PARTITION BY g), count(*) FILTER (WHERE v > 20) OVER () FROM wide",
+    "SELECT k, first_value(v) OVER (PARTITION BY g ORDER BY k ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING), \
+     last_value(v) OVER (PARTITION BY g ORDER BY k ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), \
+     nth_value(v, 2) OVER (ORDER BY k ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) FROM wide",
+    "SELECT k, lead(v, 2) OVER (PARTITION BY g ORDER BY k), row_number() OVER (PARTITION BY g ORDER BY k), \
+     dense_rank() OVER (ORDER BY g) FROM wide",
+    "SELECT (SELECT max(k) FROM narrow) AS a, (SELECT max(k) FROM narrow) AS b, k FROM wide WHERE k < 3",
     "SELECT unnest(named_struct('a', k, 'b', v)), g FROM wide",
     "SELECT g, unnest(make_array(k, v)), unnest(named_struct('a', k, 'b', s)) FROM wide",
     "SELECT k, length(s) FROM wide WHERE v > 10",

@@ -647,6 +647,66 @@ mod tests {
     }
 
     #[test]
+    fn constants_of_other_shapes_fold_and_what_is_not_constant_stays() {
+        use crate::physical_expr::expressions::IsNullExpr;
+
+        let schema = test_schema();
+        let simplifier = PhysicalExprSimplifier::new(&schema);
+        // An expression of literals that is neither a function nor a binary one folds.
+        let is_null: Rc<dyn PhysicalExpr> = Rc::new(IsNullExpr::new(lit(1i32)));
+        let folded = simplifier.simplify(is_null).unwrap();
+        assert_eq!(as_literal(&folded).value(), &ScalarValue::Boolean(Some(false)));
+        // A regex against a NULL pattern folds to NULL; against a column it stays.
+        let null_pattern: Rc<dyn PhysicalExpr> = Rc::new(BinaryExpr::new(
+            lit("abc"),
+            Operator::RegexMatch,
+            lit(ScalarValue::Utf8(None)),
+        ));
+        let folded = simplifier.simplify(null_pattern).unwrap();
+        assert!(as_literal(&folded).value().is_null(), "{folded}");
+        let column_pattern: Rc<dyn PhysicalExpr> =
+            Rc::new(BinaryExpr::new(lit("abc"), Operator::RegexMatch, col("c3", &schema).unwrap()));
+        let kept = simplifier.simplify(Rc::clone(&column_pattern)).unwrap();
+        assert_eq!(&kept, &column_pattern);
+        // NOT of a NULL boolean is left to the evaluation, which gives NULL.
+        let not_null: Rc<dyn PhysicalExpr> = Rc::new(NotExpr::new(lit(ScalarValue::Boolean(None))));
+        let folded = simplifier.simplify(not_null).unwrap();
+        assert!(folded.downcast_ref::<Literal>().is_none_or(|l| l.value().is_null()), "{folded}");
+        // A volatile function is never folded.
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct Draw {
+            signature: Signature,
+        }
+        impl ScalarUDFImpl for Draw {
+            fn name(&self) -> &str {
+                "draw"
+            }
+            fn signature(&self) -> &Signature {
+                &self.signature
+            }
+            fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+                Ok(DataType::Int64)
+            }
+            fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+                Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(4))))
+            }
+        }
+        let draw = Rc::new(
+            ScalarFunctionExpr::try_new(
+                Rc::new(ScalarUDF::new_from_impl(Draw {
+                    signature: Signature::exact(vec![DataType::Int64], Volatility::Volatile),
+                })),
+                vec![lit(1i64)],
+                &schema,
+                Rc::new(ConfigOptions::default()),
+            )
+            .unwrap(),
+        ) as Rc<dyn PhysicalExpr>;
+        let kept = simplifier.simplify(Rc::clone(&draw)).unwrap();
+        assert_eq!(&kept, &draw);
+    }
+
+    #[test]
     fn test_constant_regex_respects_planning_budget() {
         let schema = Schema::empty();
         let simplifier = PhysicalExprSimplifier::new(&schema);

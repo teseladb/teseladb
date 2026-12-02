@@ -256,6 +256,53 @@ fn a_top_k_over_a_join_sends_its_threshold_to_the_side_its_first_key_comes_from(
 }
 
 #[test]
+fn a_top_k_over_operators_the_coordinator_runs_gives_the_rows_of_one_core() {
+    // The threshold goes down through an aggregation by the key and a join to its side, and stops at a computed
+    // column, a bounded aggregation or constant rows; the rows are those of one core either way.
+    let catalogue = Catalogue::operators();
+    for sql in [
+        "SELECT u.segment, count(*) FROM events AS e JOIN users AS u ON e.user_id = u._id \
+         GROUP BY u.segment ORDER BY u.segment LIMIT 2",
+        "SELECT u.segment, max(e.amount) AS m FROM events AS e JOIN users AS u ON e.user_id = u._id \
+         GROUP BY u.segment ORDER BY m DESC LIMIT 2",
+        "SELECT e.amount * 2 AS d, u.segment FROM events AS e JOIN users AS u ON e.user_id = u._id \
+         ORDER BY d LIMIT 3",
+        "SELECT column1 FROM (VALUES (3), (1), (2)) AS v ORDER BY column1 LIMIT 2",
+        // More rows than a top-k keeps: a sort, which sends no threshold.
+        "SELECT _id, amount FROM events ORDER BY amount, _id LIMIT 100000",
+    ] {
+        for delay in [0, 1] {
+            let (rows, _, _) = spread(&catalogue, sql, delay);
+            assert_eq!(sorted(rows), sorted(catalogue.rows(sql)), "{sql}, after {delay} batches");
+        }
+    }
+}
+
+#[test]
+fn keyed_stages_take_a_threshold_by_their_group_key_or_join_side_but_not_from_another_stage() {
+    let catalogue = Catalogue::operators();
+    let cut_of = |sql: &str| {
+        let plan = catalogue.physical(sql).expect("planned");
+        keyed_cut(&plan, &Chained { catalogue: &catalogue }, 512).expect("a keyed cut")
+    };
+    // The final aggregation by its key: the key names a column of the leaf.
+    let cut = cut_of("SELECT user_id, sum(amount) FROM events GROUP BY user_id");
+    let targets = keyed_targets(&cut, &[Want { tag: 3, column: 0 }]);
+    assert_eq!(targets.len(), 1, "{targets:?}");
+    assert_eq!(targets[0].1, 3);
+    // A column past the groups names nothing.
+    assert!(keyed_targets(&cut, &[Want { tag: 3, column: 9 }]).is_empty());
+    // A join: each side's column goes to its own leaf.
+    let cut = cut_of("SELECT * FROM events AS e JOIN sessions AS s ON e.session_id = s._id");
+    assert!(cut.stage.post.is_empty(), "nothing runs after the join");
+    let left = keyed_targets(&cut, &[Want { tag: 1, column: 0 }]);
+    let last = cut.schema.fields().len() - 1;
+    let right = keyed_targets(&cut, &[Want { tag: 2, column: last }]);
+    assert_eq!((left.len(), right.len()), (1, 1), "{left:?} {right:?}");
+    assert_ne!(left[0].0, right[0].0, "each side's own leaf");
+}
+
+#[test]
 fn a_top_k_whose_first_key_puts_nulls_first_sends_nothing() {
     let catalogue = Catalogue::operators();
     let sql = "SELECT _id, amount FROM events ORDER BY amount NULLS FIRST LIMIT 5";

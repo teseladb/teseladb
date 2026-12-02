@@ -7,9 +7,12 @@
 
 /// The mark fragment `index` of a statement taken at `statement` reads at; `next` gives the mark one tick later.
 pub fn fragment_read_mark<M>(statement: M, index: usize, next: impl FnOnce(M) -> M) -> M {
-    if cfg!(teseladb_bug = "sql_fragment_other_mark") && index == 0 {
+    #[cfg(teseladb_bug = "sql_fragment_other_mark")]
+    if index == 0 {
         return next(statement);
     }
+    #[cfg(not(teseladb_bug = "sql_fragment_other_mark"))]
+    let _ = (index, next);
     statement
 }
 
