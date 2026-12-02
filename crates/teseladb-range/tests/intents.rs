@@ -589,12 +589,46 @@ fn entries_that_break_the_rules_stop_the_group() {
         docs: None,
     };
     assert!(r.apply(1, 10, &aborted_with_commit).unwrap_err().contains("do not match"));
-    // A frozen range writes nothing.
+}
+
+/// A transaction's command that reached the log after the range's `MergeFreeze` (007 FR-009) is
+/// refused on every replica alike: nothing of it is written, the replica goes on applying and
+/// its proposer learns the keys are no longer the range's. Such an entry stopped the range on
+/// every replica that applied it (the `EndTxn` entries 1340919 and 1340920 of range 15 of the dev
+/// cluster, 02-12-2026), and with it every leader elected afterwards.
+#[test]
+fn a_frozen_range_refuses_the_transaction_commands_that_reach_it_and_goes_on() {
+    let mut r = Replica::new();
     r.apply(1, 10, &Command::MergeFreeze { merge: 4 }).unwrap();
-    let c = intents_of(T1, &[(b"\x01a", put(b"v"), None)]);
-    assert!(r.apply(2, 11, &c).unwrap_err().contains("frozen"));
+    let resolve = Command::ResolveIntents {
+        txn: T1,
+        status: TxnStatus::Aborted,
+        commit_ts: ts(1),
+        resolutions: vec![Resolution { key: b"\x01a".to_vec(), intent_ts: ts(1), commit: None }],
+        live_delta: 0,
+        docs: None,
+    };
+    let refused = [
+        intents_of(T1, &[(b"\x01a", put(b"v"), None)]),
+        Command::EndTxn { record: record(T1, TxnStatus::Pending) },
+        Command::PushTxn { record: record(T2, TxnStatus::Aborted) },
+        Command::ForgetRecord { txn: T1 },
+        resolve,
+    ];
+    for (k, c) in refused.iter().enumerate() {
+        let index = 2 + k as u64;
+        let ctx = ApplyCtx { group: G, index, term: 1, ts: ts(11 + k as u64) };
+        let out = r.sm.apply(&c.encode(), &ctx).map_err(|e| e.0);
+        assert_eq!(out, Ok(teseladb_range::sm::RangeOutput::MergeFrozen), "{c:?}");
+        assert_eq!(r.sm.applied_index(), index);
+    }
+    assert_eq!(r.get(b"\x01a", 99), None, "no intent written");
+    assert_eq!(r.get(&record_key(T1), 99), None, "no record written");
+    // Thawed, the range takes them again.
+    r.apply(10, 30, &Command::MergeFreeze { merge: 0 }).unwrap();
     let rec = Command::EndTxn { record: record(T1, TxnStatus::Pending) };
-    assert!(r.apply(2, 11, &rec).unwrap_err().contains("frozen"));
+    r.apply(11, 31, &rec).unwrap();
+    assert!(r.get(&record_key(T1), 99).is_some());
 }
 
 #[test]

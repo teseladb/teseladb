@@ -148,8 +148,14 @@ fn a_frozen_range_writes_nothing_until_it_thaws() {
     assert_eq!(r.frozen_for(), Some(MERGE));
     // A snapshot from before the freeze never leaves: every replica takes one past it.
     assert_eq!(r.snapshot_floor(), 3);
+    // A write that reached the log after the freeze is refused, the same on every replica: the
+    // range writes nothing of it and goes on applying (it stopped, and with it the group, on
+    // every replica that applied it: range 15 of the dev cluster, 02-12-2026).
     let refused = apply(&mut r, R, 4, ts(40), &write(b"\x01r", 3, 3, 1));
-    assert!(refused.unwrap_err().contains("frozen"));
+    assert_eq!(refused, Ok(RangeOutput::MergeFrozen));
+    assert_eq!(r.applied_index(), 4);
+    assert_eq!(core.get(b"\x01r", ts(99)), None, "nothing of it was written");
+    assert_eq!(core.records(R).len(), 1, "nor its idempotence record");
     // The GC threshold still rises: it writes no data.
     apply(&mut r, R, 5, ts(41), &Command::SetGcThreshold { ts: ts(13) }).unwrap();
     // The freeze survives a restart, and thawing lets writes in again.
