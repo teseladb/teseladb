@@ -262,6 +262,9 @@ pub(crate) struct ExportSpec {
     /// The export goes to another core of the node, on the same file system: the files it can
     /// hand over whole go as hard links (FR-033).
     pub(crate) link: bool,
+    /// The range whose flushed index the export reports when it takes its files
+    /// ([`Completions::exported_flushed`](crate::Completions::exported_flushed)), if any.
+    pub(crate) range: Option<teseladb_types::GroupId>,
 }
 
 /// A file an export links whole, with its precedence group (FR-033).

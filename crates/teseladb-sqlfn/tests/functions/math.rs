@@ -236,6 +236,41 @@ fn gcd_of_decimals_of_every_width_keeps_their_scale() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn logarithms_and_roots_keep_order_only_over_inputs_of_their_domain() -> Result<()> {
+    use teseladb_sqlplan::expr::interval_arithmetic::Interval;
+    let order = SortProperties::Ordered(SortOptions::default());
+    let over = |low: f64| -> Result<ExprProperties> {
+        Ok(ExprProperties::new_unknown().with_order(order).with_range(Interval::try_new(
+            ScalarValue::Float64(Some(low)),
+            ScalarValue::Float64(Some(10.0)),
+        )?))
+    };
+    for function in [math::log2(), math::log10(), math::sqrt()] {
+        let name = function.name().to_string();
+        assert_eq!(function.inner().output_ordering(&[over(1.0)?])?, order, "{name}");
+        assert!(function.inner().output_ordering(&[over(-1.0)?]).is_err(), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn lcm_of_decimals_of_every_width_keeps_their_scale() -> Result<()> {
+    let lcm = math::lcm();
+    for (width, _) in WIDTHS {
+        let at = |value: Option<i128>| decimal(width, value, 9, 2);
+        let left = array(vec![at(Some(1_200)), at(Some(-1_800)), at(None)]);
+        let right = array(vec![at(Some(1_800)), at(Some(1_200)), at(Some(5))]);
+        let found = call(&lcm, vec![left, right], 3)?;
+        assert_eq!(rows(&found), vec![at(Some(3_600)), at(Some(3_600)), at(None)], "{width}");
+        let other = array(vec![decimal(width, Some(1), 9, 3)]);
+        assert!(call(&lcm, vec![array(vec![at(Some(1))]), other], 1).is_err(), "{width}");
+    }
+    let func = math::lcm::LcmFunc::new();
+    assert!(func.coerce_types(&[DataType::Decimal128(10, 2), DataType::Utf8]).is_err());
+    Ok(())
+}
+
 fn one_scalar(result: ColumnarValue) -> ScalarValue {
     match result {
         ColumnarValue::Scalar(value) => value,

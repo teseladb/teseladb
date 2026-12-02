@@ -118,6 +118,10 @@ pub struct Ranges {
     /// Every node reads the range snapshots that carry their exact counts (007 FR-039): range
     /// format 7. False by default, as in a cluster whose versions were not read yet.
     pub snapshot_counts: bool,
+    /// Every node reads the requests for a range snapshot's data that ask for the last entry it
+    /// holds, and states it in the data it serves (007 FR-039): range format 8. False by default,
+    /// as in a cluster whose versions were not read yet.
+    pub stated_index: bool,
     /// The non-voting nodes that are not removed (025 FR-080): their replicas are no voters of any range, whatever
     /// role a settled descriptor gives them ([`teseladb_router::table::route_voters`]).
     pub non_voting: Vec<NodeId>,
@@ -261,6 +265,7 @@ impl Ranges {
             column_pieces: crate::node_versions::column_pieces(sm),
             older_range_state: !crate::node_versions::newer_range_state(sm),
             snapshot_counts: crate::node_versions::snapshot_counts(sm),
+            stated_index: crate::node_versions::stated_index(sm),
             non_voting: sm.permanent_learners(),
             occupied: Occupied::of(
                 sm.catalog.collections.values().map(|c| {

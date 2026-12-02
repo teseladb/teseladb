@@ -83,6 +83,25 @@ fn a_projection_computes_each_row_of_a_batch_of_either_size() {
 }
 
 #[test]
+fn not_similar_to_without_case_keeps_the_rows_that_do_not_match() {
+    use teseladb_columns::array::StringArray;
+    use teseladb_columns::datatypes::{DataType, Field};
+    use teseladb_sqlexec::physical_expr::expressions::similar_to;
+    let schema = Schema::new(vec![Field::new("s", DataType::Utf8, true)]);
+    let batch = teseladb_columns::record_batch::RecordBatch::try_new(
+        Rc::new(schema.clone()),
+        vec![Rc::new(StringArray::from(vec![Some("abc"), Some("xyz"), None]))],
+    )
+    .expect("a batch");
+    let pattern = lit(teseladb_sqlplan::common::ScalarValue::Utf8(Some("A%".to_string())));
+    let not_similar =
+        similar_to(true, true, col("s", &schema).expect("s"), pattern).expect("NOT SIMILAR TO");
+    let out = not_similar.evaluate(&batch).expect("evaluates").into_array(3).expect("an array");
+    let out = out.as_any().downcast_ref::<BooleanArray>().expect("booleans");
+    assert_eq!(out.iter().collect::<Vec<_>>(), vec![Some(false), Some(true), None]);
+}
+
+#[test]
 fn a_null_in_a_comparison_gives_a_null_and_not_false() {
     let schema = Schema::new(vec![teseladb_columns::datatypes::Field::new(
         "x",

@@ -917,6 +917,8 @@ impl DataCore {
         // the exact counts at the end of a snapshot follow format 7 (007 FR-039).
         self.lsm.borrow_mut().set_newer_range_state(!ranges.older_range_state);
         self.lsm.borrow_mut().set_snapshot_counts(ranges.snapshot_counts);
+        // A snapshot's data says the last entry it holds once every node reads format 8.
+        self.transfers.set_stated(ranges.stated_index);
         self.router.set_non_voting(ranges.non_voting.clone());
         self.router.refresh_ranges(ranges.descs.iter());
         self.leaders.set(ranges);
@@ -2386,6 +2388,11 @@ impl DataCore {
 
     fn lsm_done(&mut self, core: &mut MultiRaftCore<CoreSm>, c: Completions, now: Nanos) {
         let lsm = self.lsm.clone();
+        // Only the snapshot transfers export with a range (`Lsm::export_for`); before the files
+        // of the same exports.
+        for (id, flushed) in c.exported_flushed {
+            self.transfers.on_export_started(id, flushed);
+        }
         for (id, files) in c.exported {
             let Err(files) = self.relocations.on_exported(id, files) else { continue };
             if let Err(files) = self.backups.on_exported(id, files) {

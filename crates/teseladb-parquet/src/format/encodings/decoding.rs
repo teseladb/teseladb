@@ -2307,6 +2307,90 @@ mod tests {
         (v as u32).to_ne_bytes()
     }
 
+    /// The error a delta bit-packed decoder of 32-bit integers gives for `data`, at its header or at its first
+    /// block.
+    fn delta_error(data: &[u8]) -> String {
+        let mut decoder = DeltaBitPackDecoder::<Int32Type>::default();
+        match decoder.set_data(Bytes::from(data.to_vec()), 0) {
+            Err(e) => e.to_string(),
+            Ok(()) => {
+                let mut buffer = [0_i32; 8];
+                decoder.get(&mut buffer).expect_err("a bad block").to_string()
+            }
+        }
+    }
+
+    #[test]
+    fn a_delta_header_cut_short_or_out_of_range_names_what_it_lacks() {
+        // block size 128, 4 mini blocks, 5 values, first value 0, written one field at a time.
+        let cases: [(&[u8], &str); 9] = [
+            (&[], "block_size"),
+            (&[0x80, 0x01], "mini_blocks_per_block"),
+            (&[0x80, 0x01, 0x04], "values_left"),
+            (&[0x80, 0x01, 0x04, 0x05], "first_value"),
+            (
+                &[0x80, 0x01, 0x04, 0x05, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F],
+                "first value too large",
+            ),
+            (&[0x64, 0x04, 0x05, 0x00], "multiple of 128"),
+            (&[0x80, 0x01, 0x03, 0x05, 0x00], "multiple of 'mini_blocks_per_block'"),
+            // A block with no minimum delta, and one whose minimum delta does not fit the type.
+            (&[0x80, 0x01, 0x04, 0x05, 0x00], "min_delta"),
+            (&[0x80, 0x01, 0x04, 0x05, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F], "too large"),
+        ];
+        for (data, expected) in cases {
+            let error = delta_error(data);
+            assert!(error.contains(expected), "{data:?}: {error}");
+        }
+        // A block whose mini block widths are cut short.
+        let error = delta_error(&[0x80, 0x01, 0x04, 0x05, 0x00, 0x00, 0x01]);
+        assert!(error.contains("mini block"), "{error}");
+    }
+
+    #[test]
+    fn the_value_decoders_made_by_default_start_empty_and_name_their_encoding() {
+        let dict = DictDecoder::<Int32Type>::default();
+        assert_eq!((dict.values_left(), dict.encoding()), (0, Encoding::RLE_DICTIONARY));
+        let mut dict = DictDecoder::<Int32Type>::default();
+        assert!(dict.set_data(Bytes::new(), 1).is_err(), "no bit width");
+        assert!(
+            dict.set_data(Bytes::from(vec![99_u8]), 1).is_err(),
+            "a bit width past the maximum"
+        );
+        let rle = RleValueDecoder::<BoolType>::default();
+        assert_eq!(rle.values_left(), 0);
+        let delta = DeltaBitPackDecoder::<Int64Type>::default();
+        assert_eq!(delta.encoding(), Encoding::DELTA_BINARY_PACKED);
+        let lengths = DeltaLengthByteArrayDecoder::<ByteArrayType>::default();
+        assert_eq!(lengths.encoding(), Encoding::DELTA_LENGTH_BYTE_ARRAY);
+        let prefixes = DeltaByteArrayDecoder::<ByteArrayType>::default();
+        assert_eq!(prefixes.values_left(), 0);
+    }
+
+    #[test]
+    fn delta_lengths_decode_skip_and_refuse_values_that_are_no_bytes() {
+        let data: Vec<ByteArray> = ["ab", "cde", "f"].iter().map(|s| ByteArray::from(*s)).collect();
+        let col_descr = create_test_col_desc_ptr(-1, Type::BYTE_ARRAY);
+        let mut encoder =
+            get_encoder::<ByteArrayType>(Encoding::DELTA_LENGTH_BYTE_ARRAY, &col_descr)
+                .expect("an encoder");
+        encoder.put(&data).expect("encoded");
+        let bytes = encoder.flush_buffer().expect("flushed");
+        let mut decoder = DeltaLengthByteArrayDecoder::<ByteArrayType>::new();
+        decoder.set_data(bytes, data.len()).expect("set");
+        assert_eq!(decoder.values_left(), 3);
+        assert_eq!(decoder.skip(1).expect("skipped"), 1);
+        let mut rest = vec![ByteArray::default(); 2];
+        assert_eq!(decoder.get(&mut rest).expect("read"), 2);
+        assert_eq!(rest, data[1..]);
+        assert_eq!(decoder.values_left(), 0);
+
+        let mut ints = DeltaLengthByteArrayDecoder::<Int32Type>::new();
+        assert!(ints.set_data(Bytes::new(), 0).is_err());
+        assert!(ints.get(&mut [0_i32; 1]).is_err());
+        assert!(ints.skip(1).is_err());
+    }
+
     /// A util trait to convert slices of different types to byte arrays
     trait ToByteArray<T: DataType> {
         fn to_byte_array(data: &[T::T]) -> Vec<u8>;

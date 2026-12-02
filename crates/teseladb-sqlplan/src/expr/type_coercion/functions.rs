@@ -3,7 +3,6 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use super::binary::binary_numeric_coercion;
-use crate::common::error::_internal_error as internal_error;
 use crate::common::error::{
     _exec_err as exec_err, _internal_err as internal_err, _plan_err as plan_err,
 };
@@ -146,51 +145,7 @@ pub fn value_fields_with_higher_order_udf<L: Clone>(
     func: &HigherOrderUDF,
 ) -> Result<Vec<ValueOrLambda<FieldRef, L>>> {
     match func.signature().type_signature {
-        HigherOrderTypeSignature::UserDefined => {
-            let arg_types = current_fields
-                .iter()
-                .filter_map(|p| match p {
-                    ValueOrLambda::Value(field) => Some(field.data_type().clone()),
-                    ValueOrLambda::Lambda(_) => None,
-                })
-                .collect::<Vec<_>>();
-
-            let coerced_types = func.coerce_value_types(&arg_types)?;
-
-            if coerced_types.len() != arg_types.len() {
-                return plan_err!(
-                    "{} coerce_value_types should have returned {} items but returned {}",
-                    func.name(),
-                    arg_types.len(),
-                    coerced_types.len()
-                );
-            }
-
-            // coerced_types has been partitioned from current_fields
-            // and refers only to values and not to lambdas, so instead
-            // of zipping them, we iterate over current_fields and only
-            // consume from coerced_types when a given argument is a value
-            // to reconstruct the arguments list with the correct order
-            // this supports any value and lambda positioning including
-            // multiple lambdas interleaved with values
-            let mut coerced_types = coerced_types.into_iter();
-
-            current_fields
-                .iter()
-                .map(|current_field| match current_field {
-                    ValueOrLambda::Value(field) => {
-                        let data_type = coerced_types.next().ok_or_else(|| {
-                            internal_error!("coerced_types len should have been checked above")
-                        })?;
-
-                        Ok(ValueOrLambda::Value(Rc::new(
-                            field.as_ref().clone().with_data_type(data_type),
-                        )))
-                    }
-                    ValueOrLambda::Lambda(lambda) => Ok(ValueOrLambda::Lambda(lambda.clone())),
-                })
-                .collect()
-        }
+        HigherOrderTypeSignature::UserDefined => with_coerced_value_types(current_fields, func),
         HigherOrderTypeSignature::VariadicAny => Ok(current_fields.to_vec()),
         HigherOrderTypeSignature::Any(number) => {
             if current_fields.len() != number {
@@ -232,44 +187,50 @@ pub fn value_fields_with_higher_order_udf<L: Clone>(
                 }
             }
 
-            let arg_types = current_fields
-                .iter()
-                .filter_map(|p| match p {
-                    ValueOrLambda::Value(field) => Some(field.data_type().clone()),
-                    ValueOrLambda::Lambda(_) => None,
-                })
-                .collect::<Vec<_>>();
-
-            let coerced_types = func.coerce_value_types(&arg_types)?;
-
-            if coerced_types.len() != arg_types.len() {
-                return plan_err!(
-                    "{} coerce_value_types should have returned {} items but returned {}",
-                    func.name(),
-                    arg_types.len(),
-                    coerced_types.len()
-                );
-            }
-
-            let mut coerced_types = coerced_types.into_iter();
-
-            current_fields
-                .iter()
-                .map(|current_field| match current_field {
-                    ValueOrLambda::Value(field) => {
-                        let data_type = coerced_types.next().ok_or_else(|| {
-                            internal_error!("coerced_types len should have been checked above")
-                        })?;
-
-                        Ok(ValueOrLambda::Value(Rc::new(
-                            field.as_ref().clone().with_data_type(data_type),
-                        )))
-                    }
-                    ValueOrLambda::Lambda(lambda) => Ok(ValueOrLambda::Lambda(lambda.clone())),
-                })
-                .collect()
+            with_coerced_value_types(current_fields, func)
         }
     }
+}
+
+/// The arguments with each value field given the type `func.coerce_value_types` returns for it, in
+/// order; lambdas are kept. Fails if the function returns another count than there are values.
+fn with_coerced_value_types<L: Clone>(
+    current_fields: &[ValueOrLambda<FieldRef, L>],
+    func: &HigherOrderUDF,
+) -> Result<Vec<ValueOrLambda<FieldRef, L>>> {
+    let arg_types = current_fields
+        .iter()
+        .filter_map(|p| match p {
+            ValueOrLambda::Value(field) => Some(field.data_type().clone()),
+            ValueOrLambda::Lambda(_) => None,
+        })
+        .collect::<Vec<_>>();
+    let coerced_types = func.coerce_value_types(&arg_types)?;
+
+    if coerced_types.len() != arg_types.len() {
+        return plan_err!(
+            "{} coerce_value_types should have returned {} items but returned {}",
+            func.name(),
+            arg_types.len(),
+            coerced_types.len()
+        );
+    }
+
+    // The types refer only to the values, so instead of zipping them with the arguments, each
+    // value takes the next one in order: this keeps any positioning of values and lambdas. There
+    // is one type per value (checked above), so a value always finds its type.
+    let mut coerced_types = coerced_types.into_iter();
+    Ok(current_fields
+        .iter()
+        .map(|current_field| match current_field {
+            ValueOrLambda::Value(field) => {
+                ValueOrLambda::Value(Rc::new(field.as_ref().clone().with_data_type(
+                    coerced_types.next().expect("one coerced type per value, counted above"),
+                )))
+            }
+            ValueOrLambda::Lambda(lambda) => ValueOrLambda::Lambda(lambda.clone()),
+        })
+        .collect())
 }
 
 /// Performs type coercion for higher order function arguments,
@@ -299,8 +260,6 @@ pub fn value_fields_with_higher_order_udf_and_lambdas(
         .collect::<Vec<_>>();
 
     if let Some(new_value_types) = func.coerce_values_for_lambdas(&new_types)? {
-        let mut new_value_types = new_value_types.into_iter();
-
         let value_types_count =
             new_types.iter().filter(|e| matches!(e, ValueOrLambda::Value(_))).count();
 
@@ -312,18 +271,14 @@ pub fn value_fields_with_higher_order_udf_and_lambdas(
             );
         }
 
-        for new_field in &mut new_fields {
-            match new_field {
-                ValueOrLambda::Value(value) => {
-                    let coerce_to = new_value_types.next().ok_or_else(|| {
-                        internal_error!("new_value_types len should have been checked above")
-                    })?;
-
-                    if value.data_type() != &coerce_to {
-                        Rc::make_mut(value).set_data_type(coerce_to);
-                    }
-                }
-                ValueOrLambda::Lambda(_) => {}
+        // One type per value (checked above): the zip pairs each value with its own.
+        let values = new_fields.iter_mut().filter_map(|field| match field {
+            ValueOrLambda::Value(value) => Some(value),
+            ValueOrLambda::Lambda(_) => None,
+        });
+        for (value, coerce_to) in values.zip(new_value_types) {
+            if value.data_type() != &coerce_to {
+                Rc::make_mut(value).set_data_type(coerce_to);
             }
         }
     }
@@ -1065,7 +1020,9 @@ fn coerced_from<'a>(type_into: &'a DataType, type_from: &'a DataType) -> Option<
         // counterpart of the (Null, _) arm above. Without this, untyped
         // placeholders ($1, $foo) inside function calls fail signature matching
         // because their Null type doesn't match any Exact(...) variant.
-        (_, Null) if can_cast_types(type_from, type_into) => Some(type_into.clone()),
+        // A null casts to every type (`can_cast_types(Null, _)` is always true), so the
+        // arm needs no condition.
+        (_, Null) => Some(type_into.clone()),
         _ => None,
     }
 }
@@ -1128,6 +1085,110 @@ mod tests {
         let list = DataType::new_list(DataType::Int32, true);
         refused(TypeSignature::Comparable(2), &[list, DataType::Int32], "is not comparable");
         Ok(())
+    }
+
+    #[test]
+    fn a_single_dictionary_string_is_taken_as_its_value_type() -> Result<()> {
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+        assert_eq!(valid(TypeSignature::String(1), &[dictionary])?, vec![vec![DataType::Utf8]]);
+        Ok(())
+    }
+
+    #[test]
+    fn signatures_that_need_arguments_refuse_calls_without_them() -> Result<()> {
+        refused(TypeSignature::Uniform(0, vec![DataType::Int32]), &[], "at least one argument");
+        refused(TypeSignature::VariadicAny, &[], "expected at least one argument but received 0");
+        refused(TypeSignature::Any(1), &[], "expected at least one argument but received 0");
+        refused(
+            TypeSignature::Nullary,
+            &[DataType::Int32],
+            "expected zero argument but received 1",
+        );
+        assert_eq!(valid(TypeSignature::Nullary, &[])?, vec![Vec::<DataType>::new()]);
+        let error = valid(TypeSignature::UserDefined, &[DataType::Int32]).unwrap_err();
+        assert_contains!(error.to_string(), "should be handled by function-specific coerce_types");
+        Ok(())
+    }
+
+    #[test]
+    fn a_recursive_array_signature_takes_one_list_as_a_plain_list() -> Result<()> {
+        let signature = TypeSignature::ArraySignature(ArrayFunctionSignature::RecursiveArray);
+        let list = DataType::new_list(DataType::Int32, true);
+        assert_eq!(
+            valid(signature.clone(), std::slice::from_ref(&list))?,
+            vec![vec![list.clone()]]
+        );
+        let fixed = DataType::new_fixed_size_list(DataType::Int32, 2, true);
+        assert_eq!(valid(signature.clone(), &[fixed])?, vec![vec![list.clone()]]);
+        assert_eq!(valid(signature.clone(), &[DataType::Int32])?, vec![Vec::<DataType>::new()]);
+        assert_eq!(valid(signature, &[list.clone(), list])?, vec![Vec::<DataType>::new()]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_signature_that_once_took_no_arguments_says_how_to_take_none() {
+        let udf = MockUdf(Signature::new(TypeSignature::Any(0), Volatility::Immutable));
+        let error = fields_with_udf(&[], &udf).unwrap_err();
+        assert_contains!(error.to_string(), "Use TypeSignature::Nullary for zero arguments");
+    }
+
+    struct CoercingUdf(Signature, Vec<DataType>);
+
+    impl CoercingUdf {
+        fn to(types: Vec<DataType>) -> Self {
+            Self(Signature::user_defined(Volatility::Immutable), types)
+        }
+    }
+
+    impl UDFCoercionExt for CoercingUdf {
+        fn name(&self) -> &str {
+            "coercing"
+        }
+        fn signature(&self) -> &Signature {
+            &self.0
+        }
+        fn coerce_types(&self, _arg_types: &[DataType]) -> Result<Vec<DataType>> {
+            Ok(self.1.clone())
+        }
+    }
+
+    #[test]
+    fn user_defined_types_out_of_reach_of_a_cast_or_of_another_count_fail_the_call() {
+        let fields = vec![Rc::new(Field::new("a", DataType::Int32, true))];
+        let row = DataType::Struct(vec![Field::new("x", DataType::Int32, true)].into());
+        let error = fields_with_udf(&fields, &CoercingUdf::to(vec![row])).unwrap_err();
+        assert_contains!(error.to_string(), "Failed to coerce arguments");
+        let two = CoercingUdf::to(vec![DataType::Int64, DataType::Int64]);
+        let error = fields_with_udf(&fields, &two).unwrap_err();
+        assert_contains!(error.to_string(), "Failed to coerce arguments");
+        let coerced = fields_with_udf(&fields, &CoercingUdf::to(vec![DataType::Int64])).unwrap();
+        assert_eq!(coerced[0].data_type(), &DataType::Int64);
+    }
+
+    #[test]
+    fn coercion_from_encoded_and_nested_types_follows_their_values() {
+        let dictionary = |v: DataType| DataType::Dictionary(Box::new(DataType::Int8), Box::new(v));
+        let runs = |v: DataType| {
+            DataType::RunEndEncoded(
+                Rc::new(Field::new("run_ends", DataType::Int32, false)),
+                Rc::new(Field::new("values", v, true)),
+            )
+        };
+        assert_eq!(coerced_from(&DataType::Int8, &dictionary(DataType::Utf8)), None);
+        assert_eq!(
+            coerced_from(&dictionary(DataType::Int64), &DataType::Int32),
+            Some(dictionary(DataType::Int64))
+        );
+        assert_eq!(coerced_from(&DataType::Int8, &runs(DataType::Utf8)), None);
+        assert_eq!(coerced_from(&DataType::Null, &DataType::Null), Some(DataType::Null));
+        assert_eq!(coerced_from(&DataType::Null, &DataType::Int32), None);
+        let list = DataType::new_list(DataType::Int32, true);
+        let nested = DataType::new_list(list.clone(), true);
+        assert_eq!(coerced_from(&list, &nested), None);
+        let wildcard =
+            DataType::new_fixed_size_list(DataType::Int32, FIXED_SIZE_LIST_WILDCARD, true);
+        let texts = DataType::new_fixed_size_list(DataType::Utf8, 2, true);
+        assert_eq!(coerced_from(&wildcard, &texts), None);
     }
     use crate::common::types::{logical_binary, logical_int64, logical_string};
     use crate::expr_common::{

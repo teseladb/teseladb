@@ -219,6 +219,53 @@ mod tests {
     }
 
     #[test]
+    fn every_filter_counts_the_nulls_of_its_list_and_finds_its_values() -> Result<()> {
+        use teseladb_columns::array::{Array, FixedSizeBinaryArray, Int64Array, StringViewArray};
+        use teseladb_columns::compute::cast;
+
+        // Long lists: past the branchless filters, into the bitmaps and the hash sets.
+        let long = Int64Array::from((0..100).map(Some).chain([None]).collect::<Vec<_>>());
+        let needles = Int64Array::from(vec![Some(7), Some(200)]);
+        for data_type in [DataType::Int8, DataType::Int16, DataType::Int32, DataType::Int64] {
+            let haystack = cast(&long, &data_type)?;
+            let filter = instantiate_static_filter(haystack, &data_type)?;
+            assert_eq!(filter.null_count(), 1, "{data_type}");
+            let found = filter.contains(cast(&needles, &data_type)?.as_ref(), false)?;
+            assert_eq!(found, BooleanArray::from(vec![Some(true), None]), "{data_type}");
+        }
+
+        let views: ArrayRef = Rc::new(StringViewArray::from(vec![Some("a"), None]));
+        let filter = instantiate_static_filter(Rc::clone(&views), &DataType::Utf8View)?;
+        assert_eq!(filter.null_count(), 1);
+        assert_eq!(
+            filter.contains(views.slice(0, 1).as_ref(), false)?,
+            BooleanArray::from(vec![true])
+        );
+
+        let words: ArrayRef = Rc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            vec![Some(b"abcd".as_slice()), None].into_iter(),
+            4,
+        )?);
+        let filter = instantiate_static_filter(Rc::clone(&words), words.data_type())?;
+        assert_eq!(filter.null_count(), 1);
+        assert_eq!(
+            filter.contains(words.slice(0, 1).as_ref(), false)?,
+            BooleanArray::from(vec![true])
+        );
+
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int32));
+        let haystack: ArrayRef = Rc::new(Int32Array::from(vec![Some(1), None]));
+        let filter = instantiate_static_filter(haystack, &dictionary)?;
+        assert_eq!(filter.null_count(), 1);
+        let needle = DictionaryArray::try_new(
+            Int8Array::from(vec![0, 0]),
+            Rc::new(Int32Array::from(vec![1])) as ArrayRef,
+        )?;
+        assert_eq!(filter.contains(&needle, false)?, BooleanArray::from(vec![true, true]));
+        Ok(())
+    }
+
+    #[test]
     fn byte_view_routing_requires_same_physical_type() {
         let dict_view =
             DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8View));

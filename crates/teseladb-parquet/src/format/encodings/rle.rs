@@ -256,12 +256,6 @@ impl RleEncoder {
     }
 
     #[inline]
-    #[expect(unused)]
-    pub fn buffer(&self) -> &[u8] {
-        self.bit_writer.buffer()
-    }
-
-    #[inline]
     pub fn len(&self) -> usize {
         // Include the eventual size of the pending bit-packed run, so size estimates
         // do not lag behind by up to a full run
@@ -270,11 +264,6 @@ impl RleEncoder {
             n => 1 + bit_util::ceil(n * self.bit_width as usize, u8::BITS as usize),
         };
         self.bit_writer.bytes_written() + pending_bytes
-    }
-
-    #[expect(unused)]
-    pub fn is_empty(&self) -> bool {
-        self.bit_writer.bytes_written() == 0
     }
 
     #[inline]
@@ -400,6 +389,9 @@ impl RleEncoder {
 /// Size, in number of `i32s` of buffer to use for RLE batch reading
 const RLE_DECODER_INDEX_BUFFER_SIZE: usize = 1024;
 
+/// A run is left only after `reload` began it, and `reload` needs the bit reader to do so.
+const RUN_WITHOUT_READER: &str = "a run is left only after a reload, which needs the bit reader";
+
 /// A RLE/Bit-Packing hybrid decoder.
 pub struct RleDecoder {
     // Number of bits used to encode the value. Must be between [0, 64].
@@ -466,18 +458,15 @@ impl RleDecoder {
             }
         }
 
+        // A run is left only after a reload, which needs the bit reader and sets the run's value.
         let value = if self.rle_left > 0 {
-            let current_value =
-                self.current_value.ok_or_else(|| general_err!("current_value should be Some"))?;
+            let current_value = self.current_value.expect("set by the reload that began the run");
             let rle_value = T::from_u64(current_value);
             self.rle_left -= 1;
             rle_value
         } else {
             // self.bit_packed_left > 0
-            let bit_reader = self
-                .bit_reader
-                .as_mut()
-                .ok_or_else(|| general_err!("bit_reader should be Some"))?;
+            let bit_reader = self.bit_reader.as_mut().expect(RUN_WITHOUT_READER);
             let bit_packed_value = bit_reader
                 .get_value(self.bit_width as usize)
                 .ok_or_else(|| eof_err!("Not enough data for 'bit_packed_value'"))?;
@@ -503,10 +492,7 @@ impl RleDecoder {
             } else if self.bit_packed_left > 0 {
                 let mut num_values =
                     cmp::min(buffer.len() - values_read, self.bit_packed_left as usize);
-                let bit_reader = self
-                    .bit_reader
-                    .as_mut()
-                    .ok_or_else(|| ParquetError::General("bit_reader should be set".into()))?;
+                let bit_reader = self.bit_reader.as_mut().expect(RUN_WITHOUT_READER);
 
                 num_values = bit_reader.get_batch::<T>(
                     &mut buffer[values_read..values_read + num_values],
@@ -538,10 +524,7 @@ impl RleDecoder {
             } else if self.bit_packed_left > 0 {
                 let mut num_values =
                     cmp::min(num_values - values_skipped, self.bit_packed_left as usize);
-                let bit_reader = self
-                    .bit_reader
-                    .as_mut()
-                    .ok_or_else(|| general_err!("bit_reader should be set"))?;
+                let bit_reader = self.bit_reader.as_mut().expect(RUN_WITHOUT_READER);
 
                 num_values = bit_reader.skip(num_values, self.bit_width as usize);
                 if num_values == 0 {
@@ -579,10 +562,7 @@ impl RleDecoder {
                 skipped += count;
             } else if self.bit_packed_left > 0 {
                 let count = (num_values - skipped).min(self.bit_packed_left as usize);
-                let reader = self
-                    .bit_reader
-                    .as_mut()
-                    .ok_or_else(|| general_err!("bit_reader should be set"))?;
+                let reader = self.bit_reader.as_mut().expect(RUN_WITHOUT_READER);
                 let (matches, read) = reader.skip_and_count(count, self.bit_width as usize, value);
                 matching += matches;
                 if read == 0 {
@@ -634,10 +614,7 @@ impl RleDecoder {
                 self.rle_left -= num_values as u32;
                 values_read += num_values;
             } else if self.bit_packed_left > 0 {
-                let bit_reader = self
-                    .bit_reader
-                    .as_mut()
-                    .ok_or_else(|| general_err!("bit_reader should be set"))?;
+                let bit_reader = self.bit_reader.as_mut().expect(RUN_WITHOUT_READER);
 
                 loop {
                     let to_read = index_buf
@@ -753,6 +730,47 @@ mod tests {
     use teseladb_sqltest::rand::{StdRng, rng};
 
     const MAX_WIDTH: usize = 32;
+
+    /// Encodes `indices` with bit width 4 and decodes them against a dictionary of two values.
+    fn decode_with_two_values(indices: &[u64]) -> Result<Vec<i32>> {
+        let mut encoder = RleEncoder::new(4, 256);
+        for &index in indices {
+            encoder.put(index);
+        }
+        let mut decoder = RleDecoder::new(4);
+        decoder.set_data(Bytes::from(encoder.consume()))?;
+        let mut buffer = vec![0; indices.len()];
+        decoder.get_batch_with_dict(&[10, 20], &mut buffer, indices.len())?;
+        Ok(buffer)
+    }
+
+    #[test]
+    fn a_decoder_without_data_reads_nothing_and_a_packed_run_cut_short_says_so() {
+        let mut empty = RleDecoder::new(1);
+        let mut buffer = [0_i32; 4];
+        let error = empty.get_batch(&mut buffer).expect_err("no data was set");
+        assert!(error.to_string().contains("bit_reader should be set"), "{error}");
+        // A bit-packed run of eight values of one bit, and no byte of them.
+        let mut cut = RleDecoder::new(1);
+        cut.set_data(Bytes::from(vec![0x03_u8])).expect("the header");
+        let error = cut.get::<i32>().expect_err("no values");
+        assert!(error.to_string().contains("Not enough data for 'bit_packed_value'"), "{error}");
+    }
+
+    #[test]
+    fn an_index_past_the_dictionary_is_refused_in_runs_chunks_and_remainders() {
+        // A run of one index, a bit-packed chunk of sixteen and a bit-packed remainder.
+        let run = [5_u64; 20];
+        let chunk: Vec<u64> = (0..16).map(|i| i % 3).collect();
+        let remainder = [0_u64, 1, 7, 0, 1, 0, 1, 1];
+        for indices in [&run[..], &chunk[..], &remainder[..]] {
+            let error = decode_with_two_values(indices).expect_err("an index past the dictionary");
+            assert!(error.to_string().contains("dictionary index out of bounds"), "{error}");
+        }
+        let fine: Vec<u64> = (0..24).map(|i| i % 2).collect();
+        let values = decode_with_two_values(&fine).expect("indices in the dictionary");
+        assert_eq!(values[..4], [10, 20, 10, 20]);
+    }
 
     #[test]
     fn test_rle_decode_int32() {

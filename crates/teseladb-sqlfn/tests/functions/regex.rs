@@ -7,7 +7,7 @@ use teseladb_columns::datatypes::{DataType, Int64Type};
 use teseladb_sqlfn::scalar::regex;
 use teseladb_sqlfn::scalar::regex::regexpcount::regexp_count_func;
 use teseladb_sqlplan::common::{Result, ScalarValue};
-use teseladb_sqlplan::expr::ScalarUDFImpl;
+use teseladb_sqlplan::expr::{ColumnarValue, ScalarUDFImpl};
 
 use crate::{TEXT_KINDS, array, scalar, texts};
 
@@ -154,6 +154,53 @@ fn regexp_match_refuses_the_global_flag() {
         let flags = array(texts(kind, &[Some("g")]));
         assert!(crate::call(&matcher, vec![values, pattern, flags], 1).is_err(), "{kind}");
     }
+}
+
+fn flags_of(values: &ArrayRef) -> Vec<Option<bool>> {
+    values.as_boolean().iter().collect()
+}
+
+#[test]
+fn regexp_like_matches_values_and_patterns_of_any_two_kinds_of_text() -> Result<()> {
+    use teseladb_sqlfn::scalar::regex::regexplike::regexp_like;
+    for value_kind in &TEXT_KINDS {
+        for pattern_kind in &TEXT_KINDS {
+            let values = strings(value_kind, &[Some("abc"), Some("xyz"), None]);
+            let patterns = strings(pattern_kind, &[Some("^a"), Some("^a"), Some("^a")]);
+            let what = format!("{value_kind} {pattern_kind}");
+            assert_eq!(
+                flags_of(&regexp_like(&[values, patterns])?),
+                [Some(true), Some(false), None],
+                "{what}"
+            );
+        }
+    }
+    let values = strings(&DataType::Utf8, &[Some("abc")]);
+    let bad = strings(&DataType::LargeUtf8, &[Some("(")]);
+    crate::assert_error(regexp_like(&[Rc::clone(&values), bad]), "missing closing parenthesis");
+    crate::assert_error(regexp_like(&[Rc::clone(&values)]), "called with 1 arguments");
+    let numbers = starts(&[Some(1)]);
+    crate::assert_error(regexp_like(&[numbers, values]), "Unsupported data type");
+    Ok(())
+}
+
+#[test]
+fn regexp_like_over_constants_and_columns_takes_nulls_empty_patterns_and_refuses_numbers() {
+    let like = regex::regexp_like();
+    let one = |values: Vec<ColumnarValue>| crate::call(&like, values, 1);
+    // A null pattern over a column gives nulls; an empty pattern matches anything.
+    let column = array(texts(&DataType::Utf8, &[Some("abc")]));
+    let none = scalar(ScalarValue::Utf8(None));
+    assert_eq!(flags_of(&one(vec![column.clone(), none]).expect("nulls")), [None]);
+    let empty = scalar(text(""));
+    assert_eq!(flags_of(&one(vec![scalar(text("abc")), empty]).expect("a match")), [Some(true)]);
+    // Numbers are not texts, as a pattern or as a column of values.
+    let number = scalar(ScalarValue::Int64(Some(1)));
+    crate::assert_error(one(vec![scalar(text("1")), number]), "Unsupported data type");
+    let numbers = ColumnarValue::Array(starts(&[Some(1)]));
+    crate::assert_error(one(vec![numbers, scalar(text("1"))]), "Unsupported data type");
+    let null_type = like.return_type(&[DataType::Null, DataType::Utf8]).expect("a type");
+    assert_eq!(null_type, DataType::Null);
 }
 
 fn text(value: &str) -> ScalarValue {

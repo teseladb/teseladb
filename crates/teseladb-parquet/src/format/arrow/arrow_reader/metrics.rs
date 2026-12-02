@@ -118,3 +118,26 @@ impl ArrowReaderMetricsInner {
         Self { records_read_from_inner: Cell::new(0), records_read_from_cache: Cell::new(0) }
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::ArrowReaderMetrics;
+
+    #[test]
+    fn enabled_metrics_count_the_records_read_and_disabled_ones_say_nothing() {
+        let enabled = ArrowReaderMetrics::enabled();
+        let shared = enabled.clone();
+        shared.increment_inner_reads(3);
+        shared.increment_inner_reads(4);
+        shared.increment_cache_reads(5);
+        assert_eq!(enabled.records_read_from_inner(), Some(7));
+        assert_eq!(enabled.records_read_from_cache(), Some(5));
+
+        let disabled = ArrowReaderMetrics::disabled();
+        disabled.increment_inner_reads(3);
+        disabled.increment_cache_reads(3);
+        assert_eq!(disabled.records_read_from_inner(), None);
+        assert_eq!(disabled.records_read_from_cache(), None);
+    }
+}

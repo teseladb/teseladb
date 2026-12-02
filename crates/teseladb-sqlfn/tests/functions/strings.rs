@@ -423,6 +423,84 @@ fn concat_joins_texts_and_bytes_skipping_nulls() -> Result<()> {
 }
 
 #[test]
+fn coalesce_over_columns_takes_each_row_s_first_value() -> Result<()> {
+    let coalesce = teseladb_sqlfn::scalar::core::coalesce();
+    let column =
+        |values: Vec<Option<i64>>| array(values.into_iter().map(ScalarValue::Int64).collect());
+    let found = call(
+        &coalesce,
+        vec![
+            column(vec![None, Some(2), None]),
+            scalar(ScalarValue::Int64(None)),
+            column(vec![Some(5), Some(6), None]),
+            scalar(int(9)),
+        ],
+        3,
+    )?;
+    assert_eq!(rows(&found), vec![int(5), int(2), int(9)]);
+    // A column with no null answers every row: what follows is not read.
+    let found = call(&coalesce, vec![column(vec![Some(1)]), column(vec![Some(7)])], 1)?;
+    assert_eq!(rows(&found), vec![int(1)]);
+    Ok(())
+}
+
+#[test]
+fn greatest_and_least_over_columns_take_each_row_s_extreme_and_pass_over_nulls() -> Result<()> {
+    let column =
+        |values: Vec<Option<i64>>| array(values.into_iter().map(ScalarValue::Int64).collect());
+    let greatest = teseladb_sqlfn::scalar::core::greatest();
+    let least = teseladb_sqlfn::scalar::core::least();
+    let with_null = || column(vec![Some(1), Some(5), None]);
+    let full = || column(vec![Some(3), Some(2), Some(4)]);
+    let found = call(&greatest, vec![with_null(), full()], 3)?;
+    assert_eq!(rows(&found), vec![int(3), int(5), int(4)]);
+    let found = call(&least, vec![with_null(), full()], 3)?;
+    assert_eq!(rows(&found), vec![int(1), int(2), int(4)]);
+    let other = || column(vec![Some(0), Some(9), Some(4)]);
+    assert_eq!(rows(&call(&greatest, vec![full(), other()], 3)?), vec![int(3), int(9), int(4)]);
+    assert_eq!(rows(&call(&least, vec![full(), other()], 3)?), vec![int(0), int(2), int(4)]);
+    Ok(())
+}
+
+#[test]
+fn concat_ws_of_bytes_skips_null_values_and_a_null_separator_gives_null() -> Result<()> {
+    use teseladb_columns::datatypes::DataType;
+    let concat_ws = string::concat_ws();
+    let bytes = |value: Option<&[u8]>| scalar(ScalarValue::Binary(value.map(<[u8]>::to_vec)));
+    let one = |args| match crate::invoke(&concat_ws, args, 1) {
+        Ok(ColumnarValue::Scalar(value)) => value,
+        other => panic!("a scalar: {other:?}"),
+    };
+    let joined = one(vec![bytes(Some(b",")), bytes(Some(b"a")), bytes(None), bytes(Some(b"b"))]);
+    assert_eq!(joined, ScalarValue::Binary(Some(b"a,b".to_vec())));
+    assert!(one(vec![bytes(None), bytes(Some(b"a"))]).is_null());
+    // Over a column, a null constant among the values is left out.
+    let column = array(texts(&DataType::Utf8, &[Some("x"), Some("y")]));
+    let found =
+        call(&concat_ws, vec![scalar(text(",")), column, scalar(ScalarValue::Utf8(None))], 2)?;
+    assert_eq!(rows(&found), texts(&DataType::Utf8, &[Some("x"), Some("y")]));
+    Ok(())
+}
+
+#[test]
+fn concat_over_a_column_skips_null_constants_of_any_kind() -> Result<()> {
+    use teseladb_columns::datatypes::DataType;
+    let concat = string::concat();
+    let column = array(texts(&DataType::Utf8, &[Some("a"), Some("b")]));
+    for null in [ScalarValue::Utf8(None), ScalarValue::Null] {
+        let found = call(&concat, vec![column.clone(), scalar(null)], 2)?;
+        assert_eq!(rows(&found), texts(&DataType::Utf8, &[Some("a"), Some("b")]));
+    }
+    let large = array(texts(&DataType::LargeUtf8, &[Some("x"), None]));
+    let found = call(&concat, vec![large, scalar(ScalarValue::LargeUtf8(Some("!".into())))], 2)?;
+    assert_eq!(rows(&found), texts(&DataType::LargeUtf8, &[Some("x!"), Some("!")]));
+    let bytes = array(vec![ScalarValue::Binary(Some(b"c".to_vec()))]);
+    let found = call(&concat, vec![bytes, scalar(ScalarValue::Binary(None))], 1)?;
+    assert_eq!(rows(&found), vec![ScalarValue::Binary(Some(b"c".to_vec()))]);
+    Ok(())
+}
+
+#[test]
 fn replace_reads_bytes_as_text_and_a_null_constant_gives_null_rows() -> Result<()> {
     let replace = string::replace();
     // Bytes and text pair to text at each step: bytes, text, then bytes again.

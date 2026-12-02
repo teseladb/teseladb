@@ -11,8 +11,8 @@ use std::rc::Rc;
 use crate::expr_common::operator::Operator;
 
 use crate::common::error::{
-    _exec_err as exec_err, _internal_err as internal_err, _not_impl_err as not_impl_err,
-    _plan_err as plan_err, _plan_error as plan_error,
+    _exec_err as exec_err, _not_impl_err as not_impl_err, _plan_err as plan_err,
+    _plan_error as plan_error,
 };
 use crate::common::iter::Itertools;
 use crate::common::{Diagnostic, Result, Span, Spans};
@@ -596,14 +596,10 @@ pub fn type_union_resolution(data_types: &[DataType]) -> Option<DataType> {
         return None;
     }
 
-    // If all the data_types is the same return first one
+    // If all the data_types is the same return first one (all of them null among them: the
+    // check that followed for that case could never be reached, and is gone).
     if data_types.iter().all(|t| t == &data_types[0]) {
         return Some(data_types[0].clone());
-    }
-
-    // If all the data_types are null, return string
-    if data_types.iter().all(|t| t == &DataType::Null) {
-        return Some(DataType::Utf8View);
     }
 
     // Ignore Nulls, if any data_type category is not the same, return None
@@ -753,69 +749,59 @@ pub fn try_type_union_resolution(data_types: &[DataType]) -> Result<Vec<DataType
 // Since field name is the key of the struct, so it shouldn't be updated to the common column name like "c0" or "c1"
 /// The types of some structs brought to one, field by field, when their fields have the same names.
 pub fn try_type_union_resolution_with_struct(data_types: &[DataType]) -> Result<Vec<DataType>> {
-    let mut keys_string: Option<String> = None;
+    // Every type a struct, all with the same keys in the same order.
+    let mut structs: Vec<&Fields> = Vec::with_capacity(data_types.len());
     for data_type in data_types {
-        if let DataType::Struct(fields) = data_type {
-            let keys = fields.iter().map(|f| f.name()).join(",");
-            if let Some(ref k) = keys_string {
-                if *k != keys {
-                    return exec_err!(
-                        "Expect same keys for struct type but got mismatched pair {} and {}",
-                        *k,
-                        keys
-                    );
-                }
-            } else {
-                keys_string = Some(keys);
-            }
-        } else {
+        let DataType::Struct(fields) = data_type else {
             return exec_err!("Expect to get struct but got {data_type}");
+        };
+        // The names one by one: joined, a name with a comma could pass for two.
+        if let Some(first) = structs.first()
+            && !first.iter().map(|f| f.name()).eq(fields.iter().map(|f| f.name()))
+        {
+            return exec_err!(
+                "Expect same keys for struct type but got mismatched pair {} and {}",
+                first.iter().map(|f| f.name()).join(","),
+                fields.iter().map(|f| f.name()).join(",")
+            );
         }
+        structs.push(fields);
     }
 
-    let mut struct_types: Vec<DataType> = if let DataType::Struct(fields) = &data_types[0] {
-        fields.iter().map(|f| f.data_type().to_owned()).collect()
-    } else {
-        return internal_err!(
-            "Struct type is checked is the previous function, so this should be unreachable"
-        );
+    // No types are no structs (025 T212: before, an empty list indexed past its end).
+    let Some((first, rest)) = structs.split_first() else {
+        return exec_err!("Expect to get struct but got no type");
     };
-
-    for data_type in data_types.iter().skip(1) {
-        if let DataType::Struct(fields) = data_type {
-            // The order of field is verified above
-            for (lhs_type, rhs_type) in
-                struct_types.iter_mut().zip(fields.iter().map(|f| f.data_type()))
-            {
-                if let Some(coerced_type) = type_union_resolution_coercion(lhs_type, rhs_type) {
-                    *lhs_type = coerced_type;
-                } else {
-                    return exec_err!(
-                        "Fail to find the coerced type for {} and {}",
-                        lhs_type,
-                        rhs_type
-                    );
-                }
+    let mut struct_types: Vec<DataType> = first.iter().map(|f| f.data_type().to_owned()).collect();
+    for fields in rest {
+        for (lhs_type, rhs_type) in
+            struct_types.iter_mut().zip(fields.iter().map(|f| f.data_type()))
+        {
+            if let Some(coerced_type) = type_union_resolution_coercion(lhs_type, rhs_type) {
+                *lhs_type = coerced_type;
+            } else {
+                return exec_err!(
+                    "Fail to find the coerced type for {} and {}",
+                    lhs_type,
+                    rhs_type
+                );
             }
-        } else {
-            return exec_err!("Expect to get struct but got {data_type}");
         }
     }
 
-    let mut final_struct_types = Vec::with_capacity(data_types.len());
-    for s in data_types {
-        let mut new_fields = Vec::with_capacity(struct_types.len());
-        if let DataType::Struct(fields) = s {
-            for (i, f) in fields.iter().enumerate() {
-                let field =
-                    Rc::unwrap_or_clone(Rc::clone(f)).with_data_type(struct_types[i].to_owned());
-                new_fields.push(Rc::new(field));
-            }
-        }
-        final_struct_types.push(DataType::Struct(new_fields.into()))
-    }
-
-    Ok(final_struct_types)
+    Ok(structs
+        .iter()
+        .map(|fields| {
+            let new_fields = fields
+                .iter()
+                .zip(&struct_types)
+                .map(|(f, data_type)| {
+                    Rc::new(Rc::unwrap_or_clone(Rc::clone(f)).with_data_type(data_type.to_owned()))
+                })
+                .collect::<Vec<_>>();
+            DataType::Struct(new_fields.into())
+        })
+        .collect())
 }
 
 /// Coerce `lhs_type` and `rhs_type` to a common type for type unification

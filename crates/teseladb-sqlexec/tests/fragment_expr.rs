@@ -249,6 +249,41 @@ fn an_expression_a_fragment_cannot_carry_is_refused_as_not_supported() {
 }
 
 #[test]
+fn metadata_own_cast_options_and_unknown_kinds_are_refused_and_a_similar_pattern_travels() {
+    use std::collections::BTreeMap;
+    use teseladb_columns::compute::CastOptions;
+    use teseladb_columns::datatypes::{DataType, Field};
+    use teseladb_sqlexec::physical_expr::expressions::{
+        CastExpr, LambdaVariable, Literal, SqlSimilarToPattern, col,
+    };
+    use teseladb_sqlplan::common::metadata::FieldMetadata;
+
+    let schema = Schema::new(vec![Field::new("s", DataType::Utf8, true)]);
+    let s = col("s", &schema).expect("s");
+    let not_supported = |expr: Rc<dyn PhysicalExpr>| {
+        spec_of(&expr, &schema).is_err_and(|e| {
+            teseladb_sqlexec::error::code_of(&e)
+                == Some(teseladb_sqlexec::error::COMMAND_NOT_SUPPORTED)
+        })
+    };
+    let metadata = FieldMetadata::new(BTreeMap::from([("k".to_string(), "v".to_string())]));
+    let marked = Literal::new_with_metadata(ScalarValue::Int64(Some(1)), Some(metadata));
+    assert!(not_supported(Rc::new(marked)));
+    let strict = CastOptions { safe: false, ..Default::default() };
+    assert!(not_supported(Rc::new(CastExpr::new(Rc::clone(&s), DataType::Int64, Some(strict)))));
+    let target = Rc::new(
+        Field::new("t", DataType::Int64, true).with_metadata([("k".to_string(), "v".to_string())]),
+    );
+    assert!(not_supported(Rc::new(CastExpr::new_with_target_field(Rc::clone(&s), target, None))));
+    let variable = Field::new("x", DataType::Int64, true);
+    assert!(not_supported(Rc::new(LambdaVariable::new(0, Rc::new(variable)))));
+
+    let similar: Rc<dyn PhysicalExpr> = Rc::new(SqlSimilarToPattern::new(s));
+    let spec = spec_of(&similar, &schema).expect("a pattern over a column travels");
+    assert!(matches!(spec, ExprSpec::Call { ref name, .. } if name == "$similar"), "{spec:?}");
+}
+
+#[test]
 fn a_specification_with_an_unknown_function_or_column_gives_an_error() {
     let schema: SchemaRef = Rc::new(Schema::new(vec![teseladb_columns::datatypes::Field::new(
         "n",

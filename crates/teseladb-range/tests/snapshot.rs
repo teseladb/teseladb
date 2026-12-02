@@ -10,7 +10,9 @@ use teseladb_hlc::Hlc;
 use teseladb_lsm::{Completions, Lookup, Lsm, LsmConfig};
 use teseladb_multiraft::{ApplyCtx, StateMachine};
 use teseladb_raftlog::{Disk, FileId, MemDisk};
-use teseladb_range::command::{Command, DedupRecord, Put};
+use teseladb_range::command::{Command, DedupRecord, IntentPut, Put};
+use teseladb_range::doc_count::{Change, DOCUMENT_VALUE};
+use teseladb_range::intents::{IntentOp, TxnId, record_key};
 use teseladb_range::sm::{RangeSm, dedup_key, parse_record_value};
 use teseladb_range::snapshot::{Assembler, CHUNK_BYTES, Chunk, SnapshotError, split, write_ops};
 use teseladb_types::{GroupId, Nanos, Rng};
@@ -166,6 +168,217 @@ fn a_64_mb_range_travels_in_chunks_and_the_replica_catches_up() {
     assert_eq!(b.sm.applied_index(), index + 1);
 }
 
+/// A tenant whose documents fall inside `[START, END)`.
+const TENANT: u32 = 0x6100_0000;
+
+fn doc_key(pk: &[u8]) -> Vec<u8> {
+    teseladb_keys::space::KeyBuilder::document_of_pk(TENANT, 4, pk).as_bytes().to_vec()
+}
+
+/// A write of one more document of collection `(TENANT, 4)` that says so, and 10 live bytes.
+fn counted(pk: &[u8]) -> Command {
+    Command::Write {
+        puts: vec![Put { key: doc_key(pk), value_type: DOCUMENT_VALUE, value: vec![9] }],
+        deletes: vec![],
+        dedup: None,
+        live_delta: 10,
+        docs: Some(vec![((TENANT, 4), Change::docs(1))]),
+    }
+}
+
+/// An intent of a transaction on a document.
+fn intent(pk: &[u8]) -> Command {
+    let txn = TxnId(41);
+    let op = IntentOp::Put { value_type: DOCUMENT_VALUE, value: vec![7] };
+    let intents = vec![IntentPut { key: doc_key(pk), op, replaces: None }];
+    Command::PutIntents { txn, record_key: record_key(txn), intents }
+}
+
+fn apply(sm: &mut RangeSm, index: u64, c: &Command) {
+    let ctx = ApplyCtx { group: G, index, term: 1, ts: ts(index) };
+    sm.apply(&c.encode(), &ctx).unwrap();
+}
+
+/// The range's local keys and data on `from`, exported at the newest versions as the replicas
+/// serve a snapshot's data, ingested on `to` with `index` as its flushed index.
+fn ship(from: &mut Replica, to: &mut Replica, index: u64) {
+    let mut bytes = Vec::new();
+    for (start, end) in from.sm.intervals() {
+        from.lsm.borrow_mut().export(&start, &end, NEWEST, "export".into());
+        let (_, files) = from.run_io().exported.into_iter().next().expect("exported");
+        for f in files {
+            bytes.push(from.disk.read_all(&f.path).unwrap());
+        }
+    }
+    let (ops, files) = write_ops(&bytes, Path::new("incoming"), FileId(5000));
+    for op in ops {
+        to.disk.execute(op);
+    }
+    let intervals = to.sm.intervals();
+    let id = to.lsm.borrow_mut().ingest_range(files, intervals, (G, index));
+    assert_eq!(to.run_io().ingested, vec![(id, Ok(()))]);
+}
+
+/// The replica that serves a snapshot's data exports it at the newest versions: when it has
+/// applied entries past the snapshot's index, the replica that ingests it holds their versions,
+/// the range's local keys among them, with the snapshot's index as its flushed index. Restarted
+/// before it applies those entries, it opens with the local keys they wrote and the log replays
+/// them: their documents, intents and live bytes are already counted, and count once (007
+/// FR-039; seed 45 of the simulator's `indexes` met such data ahead of its replica).
+#[test]
+fn a_replica_restarted_over_data_past_its_snapshot_counts_the_replayed_entries_once() {
+    let mut a = Replica::new();
+    let mut b = Replica::new();
+    for r in [&a, &b] {
+        r.lsm.borrow_mut().set_newer_range_state(true);
+        r.lsm.borrow_mut().set_snapshot_counts(true);
+    }
+    let entries = [counted(b"a"), counted(b"b"), counted(b"c"), intent(b"d")];
+    apply(&mut a.sm, 1, &entries[0]);
+    apply(&mut a.sm, 2, &entries[1]);
+    let (snap, index) = (a.sm.snapshot(), a.sm.applied_index());
+    apply(&mut a.sm, 3, &entries[2]);
+    apply(&mut a.sm, 4, &entries[3]);
+    assert!(a.sm.counts().exact());
+    assert_eq!(a.sm.counts().docs.get(&(TENANT, 4)), Some(&3));
+    ship(&mut a, &mut b, index);
+    b.sm.restore(&snap).unwrap();
+    assert_eq!(b.sm.counts().docs.get(&(TENANT, 4)), Some(&2), "the snapshot's counts");
+    // Restarted before it applies entries 3 and 4, then the log replays them.
+    let lsm = b.lsm.clone();
+    b.sm = RangeSm::open(G, START.to_vec(), END.to_vec(), lsm, &mut b.disk).unwrap();
+    assert_eq!(b.sm.applied_index(), index);
+    apply(&mut b.sm, 3, &entries[2]);
+    apply(&mut b.sm, 4, &entries[3]);
+    assert_eq!(b.sm.counts(), a.sm.counts());
+    assert_eq!(b.sm.unresolved_intents(), Some(1));
+    assert_eq!(b.sm.live_bytes(), a.sm.live_bytes());
+    // The entries after them count as on every replica.
+    let next = counted(b"e");
+    apply(&mut a.sm, 5, &next);
+    apply(&mut b.sm, 5, &next);
+    assert_eq!(b.sm.counts(), a.sm.counts());
+    assert_eq!(b.sm.live_bytes(), a.sm.live_bytes());
+}
+
+/// The range's local keys and data on `from`, exported as the replicas serve a snapshot's data
+/// (007 FR-039): each interval's export reports the last entry its files hold, both the same,
+/// and `to` ingests them with that entry as its flushed index, never one below the snapshot's
+/// `index`. Returns that entry.
+fn ship_stated(from: &mut Replica, to: &mut Replica, index: u64) -> u64 {
+    let ids: Vec<u64> = from
+        .sm
+        .intervals()
+        .iter()
+        .map(|(s, e)| {
+            from.lsm.borrow_mut().export_for(G, (s.as_slice(), e.as_slice()), NEWEST, "out".into())
+        })
+        .collect();
+    let done = from.run_io();
+    let reached: Vec<u64> = ids
+        .iter()
+        .map(|id| done.exported_flushed.iter().find(|(e, _)| e == id).expect("started").1)
+        .collect();
+    assert!(reached.windows(2).all(|w| w[0] == w[1]), "one cut: {reached:?}");
+    let mut bytes = Vec::new();
+    for id in &ids {
+        let files = &done.exported.iter().find(|(e, _)| e == id).expect("exported").1;
+        for f in files {
+            bytes.push(from.disk.read_all(&f.path).unwrap());
+        }
+    }
+    let (ops, files) = write_ops(&bytes, Path::new("incoming"), FileId(5000));
+    for op in ops {
+        to.disk.execute(op);
+    }
+    let stated = reached[0].max(index);
+    let intervals = to.sm.intervals();
+    let id = to.lsm.borrow_mut().ingest_range(files, intervals, (G, stated));
+    assert_eq!(to.run_io().ingested, vec![(id, Ok(()))]);
+    stated
+}
+
+/// What `read` gives once the blocks it needs are in memory (`None` while one is read).
+fn settled<T>(r: &mut Replica, read: impl Fn(&RangeSm) -> Option<T>) -> Option<T> {
+    for _ in 0..MAX_ROUNDS {
+        if let Some(v) = read(&r.sm) {
+            return Some(v);
+        }
+        r.run_io();
+    }
+    None
+}
+
+/// What a replica derives from its entries, as a replica that has applied the same ones has it.
+fn same_state(b: &mut Replica, a: &mut Replica, keys: &[Vec<u8>]) {
+    assert_eq!(b.sm.applied_index(), a.sm.applied_index());
+    assert_eq!(b.sm.counts(), a.sm.counts());
+    assert_eq!(b.sm.unresolved_intents(), a.sm.unresolved_intents());
+    assert_eq!(b.sm.live_bytes(), a.sm.live_bytes());
+    assert_eq!(b.sm.last_mark(), a.sm.last_mark());
+    assert_eq!(settled(b, RangeSm::stored_mark), settled(a, RangeSm::stored_mark));
+    assert_eq!(settled(b, RangeSm::stored_counts), settled(a, RangeSm::stored_counts));
+    for k in keys {
+        for at in [ts(1), ts(2), ts(3), ts(4), ts(5), NEWEST] {
+            assert_eq!(b.get(k, at), a.get(k, at), "{k:?} at {at:?}");
+        }
+    }
+}
+
+/// The replica that serves a snapshot's data states the last entry its export holds, past the
+/// snapshot's index when it has applied more, and the replica that waits ingests the data with
+/// that entry as the range's flushed index (007 FR-039): data and index agree. Restored, it
+/// applies the entries in between from the snapshot's state without writing their versions
+/// again; restarted before them, it opens at the entry its data reaches and skips them. Either
+/// way its counts, intents, live bytes, last mark and versions are the leader's, then and after
+/// a restart.
+#[test]
+fn a_snapshots_data_past_its_index_is_ingested_at_the_entry_it_reaches() {
+    for restart in [false, true] {
+        let mut a = Replica::new();
+        let mut b = Replica::new();
+        for r in [&a, &b] {
+            r.lsm.borrow_mut().set_newer_range_state(true);
+            r.lsm.borrow_mut().set_snapshot_counts(true);
+        }
+        let entries = [counted(b"a"), counted(b"b"), counted(b"c"), intent(b"d"), counted(b"e")];
+        let keys: Vec<Vec<u8>> =
+            [b"a", b"b", b"c", b"d", b"e"].iter().map(|k| doc_key(*k)).collect();
+        apply(&mut a.sm, 1, &entries[0]);
+        apply(&mut a.sm, 2, &entries[1]);
+        let (snap, index) = (a.sm.snapshot(), a.sm.applied_index());
+        apply(&mut a.sm, 3, &entries[2]);
+        apply(&mut a.sm, 4, &entries[3]);
+        let stated = ship_stated(&mut a, &mut b, index);
+        assert_eq!((index, stated), (2, 4), "the data reaches entry 4");
+        assert_eq!(b.lsm.borrow().flushed_index(G), 4);
+        b.sm.restore(&snap).unwrap();
+        assert_eq!(b.sm.applied_index(), index);
+        if restart {
+            let lsm = b.lsm.clone();
+            b.sm = RangeSm::open(G, START.to_vec(), END.to_vec(), lsm, &mut b.disk).unwrap();
+            // It opens at the entry its data reaches, with that entry's state.
+            same_state(&mut b, &mut a, &keys);
+        }
+        apply(&mut b.sm, 3, &entries[2]);
+        apply(&mut b.sm, 4, &entries[3]);
+        same_state(&mut b, &mut a, &keys);
+        apply(&mut a.sm, 5, &entries[4]);
+        apply(&mut b.sm, 5, &entries[4]);
+        same_state(&mut b, &mut a, &keys);
+        // Restarted, both open with the same state.
+        for r in [&mut a, &mut b] {
+            r.run_io();
+            r.lsm.borrow_mut().flush();
+            r.run_io();
+            let lsm = r.lsm.clone();
+            r.sm = RangeSm::open(G, START.to_vec(), END.to_vec(), lsm, &mut r.disk).unwrap();
+        }
+        same_state(&mut b, &mut a, &keys);
+        assert_eq!(b.sm.counts().docs.get(&(TENANT, 4)), Some(&4), "restart {restart}");
+    }
+}
+
 #[test]
 fn chunks_out_of_order_or_of_another_snapshot_are_refused() {
     let files = vec![vec![1u8; CHUNK_BYTES + 10], vec![2u8; 5], vec![]];
@@ -243,6 +456,7 @@ fn segment_files_travel_with_the_sst_files() {
     let b = Bundle {
         ssts: vec![vec![1, 2, 3], Vec::new(), big.clone()],
         segments: vec![big, vec![4], Vec::new()],
+        index: None,
     };
     let mut asm = Assembler::new(G, 4);
     let mut whole = None;
@@ -257,10 +471,29 @@ fn segment_files_travel_with_the_sst_files() {
     // Files that are not a bundle are refused.
     assert_eq!(unbundle(Vec::new()), None);
     assert_eq!(unbundle(vec![vec![1, 2, 3]]), None);
-    let mut short = bundle(&Bundle { ssts: vec![vec![1]], segments: vec![] });
+    let mut short = bundle(&Bundle { ssts: vec![vec![1]], segments: vec![], index: None });
     short.remove(0);
     assert_eq!(unbundle(short), None);
     let mut cut = bundle(&Bundle::default());
     cut[0].pop();
     assert_eq!(unbundle(cut), None);
+}
+
+/// The last file of a bundle states the last entry its SST files hold when the replica that
+/// waits asked for it (007 FR-039); without it, it is the file a node of 0.2.2 sends and reads.
+#[test]
+fn a_bundle_states_the_entry_its_files_reach_only_when_asked() {
+    use teseladb_range::snapshot::{Bundle, bundle, trailer, trailer_at, unbundle};
+    assert_eq!(trailer_at(2, 1, None), trailer(2, 1));
+    assert_eq!(trailer(2, 1).len(), 16, "the 0.2.2 layout");
+    let stated = Bundle { ssts: vec![vec![1], vec![2]], segments: vec![vec![3]], index: Some(41) };
+    let files = bundle(&stated);
+    assert_eq!(files.last(), Some(&trailer_at(2, 1, Some(41))));
+    assert_eq!(unbundle(files), Some(stated));
+    // A last file with a cut index, or more bytes after it, is no bundle.
+    for bad in
+        [trailer_at(0, 0, Some(7))[..20].to_vec(), [trailer_at(0, 0, Some(7)), vec![0]].concat()]
+    {
+        assert_eq!(unbundle(vec![bad]), None);
+    }
 }

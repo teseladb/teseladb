@@ -348,6 +348,36 @@ fn a_plan_taller_than_the_tree_of_a_statement_may_be_is_an_error_of_depth()
     Ok(())
 }
 
+/// The rarer forms of SHOW and SET the grammar reads are refused by the planner by their form.
+#[test]
+fn rarer_forms_of_show_and_set_are_refused() {
+    let forms = [
+        ("SHOW TABLES HISTORY", Kind::NotImplemented),
+        ("SHOW EXTERNAL TABLES", Kind::NotImplemented),
+        ("SHOW TABLES LIMIT 1", Kind::NotImplemented),
+        ("SHOW TABLES LIMIT 1 FROM 'x'", Kind::NotImplemented),
+        ("SHOW COLUMNS FROM orders LIMIT 1", Kind::NotImplemented),
+        ("SHOW COLUMNS FROM orders LIMIT 1 FROM 'x'", Kind::NotImplemented),
+        ("SHOW COLUMNS FROM orders STARTS WITH 'i'", Kind::NotImplemented),
+        ("SHOW TABLES STARTS WITH 'o'", Kind::NotImplemented),
+        ("SHOW COLUMNS IN TABLE orders", Kind::NotImplemented),
+        ("SHOW COLUMNS", Kind::Plan),
+        ("SET HIVEVAR:x = 1", Kind::NotImplemented),
+    ];
+    let mut wrong = Vec::new();
+    for (sql, kind) in forms {
+        if let Err(error) = Parser::parse_sql(&Dialect, sql) {
+            wrong.push(format!("{sql} => not read: {error}"));
+            continue;
+        }
+        match planned(sql) {
+            Err(refusal) if refusal.kind == kind => {}
+            other => wrong.push(format!("{sql} => {other:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// SHOW and SET: each form the planner takes becomes its plan, each other form is refused by its name.
 #[test]
 fn show_and_set_become_their_plans_or_are_refused_by_their_form() {

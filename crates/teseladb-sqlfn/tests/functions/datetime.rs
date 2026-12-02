@@ -21,6 +21,43 @@ fn text(value: &str) -> ScalarValue {
     ScalarValue::Utf8(Some(value.to_string()))
 }
 
+#[test]
+fn to_time_reads_a_column_of_every_kind_of_text_with_the_formats_given() -> Result<()> {
+    let to_time = datetime::to_time();
+    let nanos = |h: i64, m: i64, s: i64| {
+        ScalarValue::Time64Nanosecond(Some(((h * 60 + m) * 60 + s) * 1_000_000_000))
+    };
+    for kind in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+        let values: Vec<ScalarValue> = [Some("10.20.30"), None]
+            .iter()
+            .map(|v| ScalarValue::Utf8(v.map(str::to_string)).cast_to(&kind).expect("a text"))
+            .collect();
+        let formats = [
+            scalar(ScalarValue::Utf8View(None)),
+            scalar(ScalarValue::LargeUtf8(Some("%H.%M.%S".into()))),
+        ];
+        let mut args = vec![array(values)];
+        args.extend(formats);
+        let result = call(&to_time, args, 2)?;
+        assert_eq!(
+            rows(&result),
+            vec![nanos(10, 20, 30), ScalarValue::Time64Nanosecond(None)],
+            "{kind}"
+        );
+    }
+    assert_error(invoke(&to_time, vec![], 1), "requires 1 or more arguments");
+    assert_error(invoke(&to_time, vec![scalar(ScalarValue::Int64(Some(1)))], 1), "to_time");
+    assert_error(
+        invoke(&to_time, vec![scalar(text("10:20:30")), scalar(ScalarValue::Int64(Some(1)))], 1),
+        "to_time",
+    );
+    assert_error(
+        invoke(&to_time, vec![scalar(text("10:20:30")), array(vec![text("%H:%M:%S")])], 1),
+        "to_time",
+    );
+    Ok(())
+}
+
 fn scalar_result(value: ColumnarValue) -> ScalarValue {
     match value {
         ColumnarValue::Scalar(value) => value,
@@ -330,4 +367,33 @@ fn to_timestamp_refuses_texts_past_nanoseconds_and_formats_it_cannot_read() {
         invoke(&to_timestamp, vec![scalar(text("2020-01-01")), array(vec![text("%Y-%m-%d")])], 1),
         "Unsupported data type",
     );
+}
+
+#[test]
+fn to_unixtime_keeps_the_order_of_integers_and_takes_formats_only_after_text() -> Result<()> {
+    use teseladb_sqlfn::scalar::datetime::to_unixtime::ToUnixtimeFunc;
+    let func = ToUnixtimeFunc::new();
+    let order = SortProperties::Ordered(SortOptions::default());
+    let integers = ExprProperties::new_unknown()
+        .with_range(Interval::make_unbounded(&DataType::Int64)?)
+        .with_order(order)
+        .with_strictly_order_preserving(true);
+    let floats =
+        ExprProperties::new_unknown().with_range(Interval::make_unbounded(&DataType::Float64)?);
+    assert_eq!(func.output_ordering(std::slice::from_ref(&integers))?, order);
+    assert!(func.strictly_order_preserving(std::slice::from_ref(&integers))?);
+    assert_eq!(func.output_ordering(std::slice::from_ref(&floats))?, SortProperties::Unordered);
+    assert!(!func.preserves_lex_ordering(&[integers.clone(), integers.clone()])?);
+    assert!(!func.strictly_order_preserving(&[integers.clone(), integers])?);
+
+    let to_unixtime = datetime::to_unixtime();
+    assert_error(
+        invoke(&to_unixtime, vec![scalar(ScalarValue::Int64(Some(1))), scalar(text("%Y"))], 1),
+        "only accepts format arguments with string input",
+    );
+    assert_error(
+        invoke(&to_unixtime, vec![scalar(ScalarValue::Boolean(Some(true)))], 1),
+        "Unsupported data type Boolean for function to_unixtime",
+    );
+    Ok(())
 }

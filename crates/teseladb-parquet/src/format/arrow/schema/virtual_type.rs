@@ -141,6 +141,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn virtual_columns_take_int64_and_empty_metadata_only() {
+        assert_eq!(RowGroupIndex.metadata(), &"");
+        assert_eq!(RowNumber.metadata(), &"");
+        assert!(RowGroupIndex::deserialize_metadata(Some("")).is_ok());
+        assert!(RowGroupIndex::deserialize_metadata(None).is_err());
+        assert!(RowNumber::deserialize_metadata(Some("x")).is_err());
+        assert!(RowGroupIndex.supports_data_type(&DataType::Utf8).is_err());
+        assert!(RowNumber.supports_data_type(&DataType::Int32).is_err());
+        assert!(RowGroupIndex::try_new(&DataType::Int64, "").is_ok());
+        assert!(RowNumber::validate(&DataType::Utf8, "").is_err());
+    }
+
+    #[test]
     fn row_number_valid() -> Result<(), ArrowError> {
         let mut field = Field::new("", DataType::Int64, false);
         field.try_with_extension_type(RowNumber)?;
