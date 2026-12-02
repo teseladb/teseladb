@@ -26,7 +26,10 @@ use crate::security::{Principal, Security, SecurityError};
 use crate::tenants::Tenants;
 
 /// Version of the snapshot format (20: when each range was last split or moved, 018 FR-017).
-pub const SNAPSHOT_VERSION: u8 = 27;
+pub const SNAPSHOT_VERSION: u8 = 28;
+/// The snapshot before the target cores of splits (02-12-2026, 007 FR-040), still read and
+/// written while some node runs it: no split names one, and `SplitRangeTo` (kind 36) is refused.
+pub const SNAPSHOT_VERSION_WITHOUT_SPLIT_CORES: u8 = 27;
 /// The snapshot before the tombstones' times of 025 (30-11-2026, FR-068), still read and written
 /// while some node runs it: a dropped manifest's `dropped_at_ms` is not known (0).
 pub const SNAPSHOT_VERSION_WITHOUT_DROPPED_AT: u8 = 26;
@@ -283,6 +286,9 @@ pub struct Group0Sm {
     pub range_index: RangeIndex,
     /// The number each recorded split gives its new range, by the range being split (007).
     pub split_ids: BTreeMap<GroupId, GroupId>,
+    /// The core each split recorded by `SplitRangeTo` gives its new range (007 FR-040), by
+    /// the range being split: `CompleteSplit` records the new range's move there.
+    pub split_cores: BTreeMap<GroupId, u16>,
     /// The merges recorded and not completed nor aborted (007 FR-009), by the range that absorbs:
     /// the range absorbed and the index of the intent, which names the merge in the ranges' logs.
     pub merges: BTreeMap<GroupId, (GroupId, u64)>,
@@ -550,6 +556,7 @@ impl Group0Sm {
             | Group0Command::ReplicasSettled { group, .. }
             | Group0Command::SetLeaderHint { group, .. }
             | Group0Command::SplitRange { group, .. }
+            | Group0Command::SplitRangeTo { group, .. }
             | Group0Command::CompleteSplit { group, .. }
             | Group0Command::RelocateRange { group, .. }
             | Group0Command::CompleteRelocate { group, .. } => by_group(group),
@@ -605,6 +612,7 @@ impl Group0Sm {
         for (g, r) in gone {
             self.range_index.remove(&r.start);
             self.split_ids.remove(&g);
+            self.split_cores.remove(&g);
             self.merges.remove(&g);
             self.relocations.remove(&g);
         }
@@ -776,8 +784,19 @@ impl Group0Sm {
                 let capped = self.capped_collections();
                 self.table().0.split(*group, at, &capped).map(Group0Result::Range)
             }
+            // A node of format 27 does not decode it (007 FR-027): its proposer asks first.
+            Group0Command::SplitRangeTo { .. }
+                if !crate::node_versions::all_run(self, SNAPSHOT_VERSION) =>
+            {
+                Err(Group0Error::NotEveryNodeRunsIt)
+            }
+            Group0Command::SplitRangeTo { group, at, core } => {
+                let capped = self.capped_collections();
+                let (mut t, nodes) = self.table();
+                t.split_to(*group, at, *core, (&capped, nodes)).map(Group0Result::Range)
+            }
             Group0Command::CompleteSplit { group, at, .. } => {
-                self.table().0.complete_split(*group, at).map(Group0Result::Range)
+                self.table().0.complete_split(index, *group, at).map(Group0Result::Range)
             }
             Group0Command::MergeRanges { left, right } => {
                 let capped = self.capped_collections();
@@ -1054,6 +1073,12 @@ impl Group0Sm {
             // written before it ends without it.
             self.security_log.encode(&mut e);
         }
+        if version > SNAPSHOT_VERSION_WITHOUT_SPLIT_CORES {
+            e.var(self.split_cores.len() as u64);
+            for (g, core) in &self.split_cores {
+                e.u64(g.0).u16(*core);
+            }
+        }
         e.finish()
     }
 
@@ -1169,9 +1194,21 @@ impl Group0Sm {
         // Without the history of the users and roles, it is complete from this snapshot on only:
         // a backup at an earlier mark is refused rather than given the users of now.
         sm.security_log = Box::new(match d.remaining() {
-            0 => crate::security_log::SecurityLog::starting_at(sm.ddl.applied_mark),
+            0 if version <= SNAPSHOT_VERSION_WITHOUT_SPLIT_CORES => {
+                crate::security_log::SecurityLog::starting_at(sm.ddl.applied_mark)
+            }
             _ => crate::security_log::SecurityLog::decode(&mut d)?,
         });
+        if version > SNAPSHOT_VERSION_WITHOUT_SPLIT_CORES {
+            let at = d.position();
+            let n = usize::try_from(d.var()?)
+                .ok()
+                .filter(|&n| n <= d.remaining() / 10)
+                .ok_or(DecodeError::InvalidValue { offset: at })?;
+            for _ in 0..n {
+                sm.split_cores.insert(GroupId(d.u64()?), d.u16()?);
+            }
+        }
         d.finish()?;
         Ok(sm)
     }

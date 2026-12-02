@@ -113,6 +113,9 @@ pub(crate) struct DescTable<'a> {
     pub index: &'a mut RangeIndex,
     /// The number each recorded split gives its new range, by the range being split.
     pub split_ids: &'a mut BTreeMap<GroupId, GroupId>,
+    /// The core each recorded split's new range is born on (`SplitRangeTo`, 007 FR-040), by the
+    /// range being split; `None` for a holder that does not keep them (a Meta2 range).
+    pub split_cores: Option<&'a mut BTreeMap<GroupId, u16>>,
     /// The merges in progress, by the range that absorbs.
     pub merges: &'a mut BTreeMap<GroupId, (GroupId, u64)>,
     /// The core changes in progress, by range.
@@ -340,14 +343,52 @@ impl DescTable<'_> {
         Ok(new)
     }
 
-    /// The split of `g` at `at` as recorded: the new range takes `[at, end)`.
-    pub fn complete_split(&mut self, g: GroupId, at: &[u8]) -> Result<GroupId, Group0Error> {
+    /// `SplitRangeTo` (007 FR-040): [`DescTable::split`] whose new range is born on core
+    /// `core` of every node. A core the range's nodes do not all have is refused with `BadCore`
+    /// and nothing is recorded; the range's own core, or a holder that keeps no target cores (a
+    /// Meta2 range), records a plain split.
+    pub fn split_to(
+        &mut self,
+        g: GroupId,
+        at: &[u8],
+        core: u16,
+        (capped, facts): (&BTreeSet<(u32, u32)>, &dyn NodeFacts),
+    ) -> Result<GroupId, Group0Error> {
+        let r = self.ranges.get(&g).ok_or(Group0Error::NoSuchGroup)?;
+        let cores = r.nodes().iter().map(|n| facts.cores(*n).unwrap_or(0)).min();
+        if cores.is_none_or(|c| core >= c.max(1)) {
+            return Err(Group0Error::BadCore);
+        }
+        let own = r.core;
+        let new = self.split(g, at, capped)?;
+        if let Some(targets) = self.split_cores.as_deref_mut()
+            && core != own
+        {
+            targets.insert(g, core);
+        }
+        Ok(new)
+    }
+
+    /// The split of `g` at `at` as recorded: the new range takes `[at, end)`. A split recorded
+    /// with a target core (`SplitRangeTo`) records in the same entry, `index`, the new range's
+    /// move to that core: the range starts there, from the files of the cut (007 FR-040).
+    pub fn complete_split(
+        &mut self,
+        index: u64,
+        g: GroupId,
+        at: &[u8],
+    ) -> Result<GroupId, Group0Error> {
         let id = self.split_ids.get(&g).copied();
         let now_ms = self.now_ms;
         let r = self.range_mut(g)?;
         let Some(id) = id.filter(|_| r.pending_split.as_deref() == Some(at)) else {
             return Err(Group0Error::BadSplit);
         };
+        let target = self.split_cores.as_deref_mut().and_then(|t| t.remove(&g));
+        if let Some(core) = target {
+            self.relocations.insert(id, (core, index));
+        }
+        let r = self.range_mut(g)?;
         let kind = ChangeKind::Split { at: at.to_vec(), other: id };
         let change = change_of(r, now_ms, kind);
         let mut new = r.clone();
@@ -509,6 +550,7 @@ impl Group0Sm {
             ranges: &mut self.ranges,
             index: &mut self.range_index,
             split_ids: &mut self.split_ids,
+            split_cores: Some(&mut self.split_cores),
             merges: &mut self.merges,
             relocations: &mut self.relocations,
             ids: Ids::Group0(&mut self.last_group),

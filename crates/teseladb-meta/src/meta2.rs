@@ -532,6 +532,7 @@ impl Meta2Sm {
             ranges: &mut self.ranges,
             index: &mut self.range_index,
             split_ids: &mut self.split_ids,
+            split_cores: None,
             merges: &mut self.merges,
             relocations: &mut self.relocations,
             ids: Ids::Block { owner: self.group, last: &mut self.last_id },
@@ -634,7 +635,7 @@ impl Meta2Sm {
                 t.split(*group, at, capped).map(Some)
             }
             Group0Command::CompleteSplit { group, at, .. } => {
-                self.table().0.complete_split(*group, at).map(Some)
+                self.table().0.complete_split(index, *group, at).map(Some)
             }
             Group0Command::RelocateRange { group, core } => {
                 let (mut t, nodes, _) = self.table();
