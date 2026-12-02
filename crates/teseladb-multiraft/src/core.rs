@@ -190,6 +190,11 @@ struct Group<S> {
     own: Option<(u64, Bytes)>,
     /// No replica will serve the data of `own`: it asks the leader for its snapshot.
     own_stale: bool,
+    /// Opened over a log it had before (a restart, or a group closed and opened again) with a
+    /// state machine that needs a snapshot: the entries of that log start from data this replica
+    /// no longer has (a range born from a split whose cut it lost), so it applies none of them
+    /// until a snapshot is installed, and meanwhile votes, appends and commits (005 FR-015).
+    log_without_data: bool,
     /// Highest HLC mark of the group's entries.
     last_mark: Hlc,
     /// The last entry this core applied that carries a mark, and its mark: what
@@ -244,7 +249,7 @@ impl<S: StateMachine> Group<S> {
     }
 
     fn sync_awaiting(&mut self) {
-        let on = self.own.is_some();
+        let on = self.own.is_some() || (self.log_without_data && self.sm.needs_snapshot());
         self.raw.set_awaiting_snapshot(on);
     }
 }
@@ -593,7 +598,8 @@ impl<S: StateMachine> MultiRaftCore<S> {
         if self.groups.contains_key(&g) {
             return Err(OpError::GroupExists);
         }
-        if self.store.group(g).is_none() {
+        let recovered = self.store.group(g).is_some();
+        if !recovered {
             let mut conf = ConfState::voters(&desc.voters);
             conf.learners = desc.learners.clone();
             conf.learners.sort_unstable();
@@ -606,7 +612,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
                 .map_err(|_| OpError::Unavailable)?;
             self.waits.insert(t, Wait::Nothing);
         }
-        self.open_group(g, sm);
+        self.open_group(g, sm, recovered);
         Ok(())
     }
 
@@ -636,7 +642,9 @@ impl<S: StateMachine> MultiRaftCore<S> {
         RaftConfig { id: self.cfg.node_id, ..self.cfg.raft.clone() }
     }
 
-    fn open_group(&mut self, g: GroupId, sm: S) {
+    /// Opens group `g` of the store with `sm`; `recovered` when its log was there before (a
+    /// restart, or a group closed and opened again), not created for it now.
+    fn open_group(&mut self, g: GroupId, sm: S, recovered: bool) {
         let log = self.store.group(g).expect("a group of the store");
         // The store checks the CRC of what it reads: an unreadable configuration is our own bug.
         let conf = decode_conf(&log.conf).expect("group configuration");
@@ -650,6 +658,10 @@ impl<S: StateMachine> MultiRaftCore<S> {
         if single {
             raw.campaign_now(&view, &mut self.rng);
         }
+        // A log of its own under a state machine with nothing of the range: the founder of a group
+        // applies its first entries from a log created now, never from one it had before.
+        let log_without_data = recovered && sm.needs_snapshot();
+        raw.set_awaiting_snapshot(log_without_data);
         let loading = snap_index > 0;
         if loading {
             let (_, token) = self.store.load_snapshot(g).expect("a group with a snapshot index");
@@ -669,6 +681,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
             refused_at: Nanos::ZERO,
             own: None,
             own_stale: false,
+            log_without_data,
             last_mark: Hlc { physical: 0, logical: 0 },
             marked: None,
             lease_mark: None,
@@ -1503,6 +1516,17 @@ impl<S: StateMachine> MultiRaftCore<S> {
         // leader's snapshot, and the entries are still taken, so that the group commits.
         if grp.own_stale
             && m.ty == MessageType::AppendReq
+            && self.now >= grp.refused_at + NEEDS_SNAPSHOT_EVERY
+        {
+            grp.refused_at = self.now;
+            let ask = PeerFrame::SnapshotAck { group: g, index: 0, offset: 0, ok: false };
+            self.frames.push((m.from, ask));
+        }
+        // A replica over a log it had before may match the leader's log already: the leader then
+        // sends it heartbeats only, and each one asks for the snapshot as an entry would.
+        let asks_on_heartbeat = m.ty == MessageType::Heartbeat && grp.log_without_data;
+        if grp.sm.needs_snapshot()
+            && asks_on_heartbeat
             && self.now >= grp.refused_at + NEEDS_SNAPSHOT_EVERY
         {
             grp.refused_at = self.now;
