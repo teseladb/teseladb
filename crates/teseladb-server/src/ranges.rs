@@ -32,6 +32,10 @@ use crate::replicas::{Step, next_step_with, successor_with};
 use std::cell::RefCell;
 use std::rc::Rc;
 
+/// Exports queued on a core's LSM below which a range born there for another core goes there
+/// as the files of its cut (007 FR-040); from there on it starts here and moves while it serves.
+const BORN_EXPORTS: usize = 2;
+
 /// Live bytes of a range at which its leader asks Group 0 to split it (FR-005, D-068).
 pub const SPLIT_BYTES: u64 = 64 << 20;
 
@@ -124,6 +128,11 @@ pub struct Ranges {
     /// holds, and states it in the data it serves (007 FR-039): range format 8. False by default,
     /// as in a cluster whose versions were not read yet.
     pub stated_index: bool,
+    /// Every node reads Group 0's format 28, whose `SplitRangeTo` names the core a split's new
+    /// half is born on (007 FR-040), and Group 0 still holds the descriptors (a Meta2
+    /// range records plain splits). False by default, as in a cluster whose versions were not
+    /// read yet: the leader cuts and then moves the half.
+    pub split_cores: bool,
     /// The non-voting nodes that are not removed (025 FR-080): their replicas are no voters of any range, whatever
     /// role a settled descriptor gives them ([`teseladb_router::table::route_voters`]).
     pub non_voting: Vec<NodeId>,
@@ -292,6 +301,7 @@ impl Ranges {
             older_range_state: !crate::node_versions::newer_range_state(sm),
             snapshot_counts: crate::node_versions::snapshot_counts(sm),
             stated_index: crate::node_versions::stated_index(sm),
+            split_cores: crate::node_versions::split_cores(sm),
             non_voting: sm.permanent_learners(),
             occupied: Occupied::of(
                 sm.catalog.collections.values().map(|c| {
@@ -354,7 +364,19 @@ pub struct Replicas {
     told: BTreeMap<GroupId, Vec<u8>>,
     /// What the catalog holds of the data space, which tells the vacant ranges.
     occupied: Occupied,
+    /// A split may name the core its new half is born on ([`Ranges::split_cores`]).
+    split_to: bool,
+    /// The ranges born here from a cut that Group 0 moves to another core before they started
+    /// (007 FR-040): they never start here, and their files go to that core.
+    born_away: BTreeSet<GroupId>,
+    /// Those of `born_away` found since [`Replicas::take_born_away`]: the range, its target core
+    /// and its intervals.
+    fresh_away: Vec<BornAway>,
 }
+
+/// A range born on a core for another one (007 FR-040): the range, its target core and its
+/// intervals (local keys and data).
+pub type BornAway = (GroupId, u16, Vec<(Vec<u8>, Vec<u8>)>);
 
 /// The rule that asked for a split (FR-005, FR-006, FR-009), as the node's log says it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -445,6 +467,9 @@ impl Replicas {
             chunks: (BTreeMap::new(), None),
             told: BTreeMap::new(),
             occupied: Occupied::default(),
+            split_to: false,
+            born_away: BTreeSet::new(),
+            fresh_away: Vec::new(),
         }
     }
 
@@ -495,6 +520,10 @@ impl Replicas {
         self.partition_edges.clone_from(&ranges.partition_edges);
         self.chunks = (ranges.chunk_bytes.clone(), ranges.chunk_size);
         self.occupied.clone_from(&ranges.occupied);
+        self.split_to = ranges.split_cores;
+        // A range found born for another core is that core's until Group 0 completes its move.
+        let moving = &self.moving_to;
+        self.born_away.retain(|g| moving.contains_key(g));
         let ids = ranges.descs.iter().map(|d| d.group).chain(ranges.meta2_groups.iter().copied());
         self.known = (ids.collect(), ranges.last_group, ranges.last_ids.clone());
     }
@@ -618,10 +647,11 @@ impl Replicas {
             .descs
             .values()
             .filter(|d| !self.open.contains(&d.group) && !self.held.contains(&d.group))
-            .filter(|d| !self.retired.contains(&d.group))
+            .filter(|d| !self.retired.contains(&d.group) && !self.born_away.contains(&d.group))
             .collect();
         waiting.sort_by(|a, b| a.start.cmp(&b.start));
         let mut opened = Vec::new();
+        let mut away = Vec::new();
         for d in waiting {
             // Another core of the node holds the range (it moves between cores, 007 FR-011): no
             // replica of it is created here.
@@ -634,6 +664,22 @@ impl Replicas {
             }
             let sm = RangeSm::try_open(d.group, d.start.clone(), d.end.clone(), lsm.clone());
             let Ok(Some(mut sm)) = sm else { break };
+            // Born here from a cut and moved by Group 0 to another core before it started (a
+            // split that named that core, 007 FR-040): it starts there, from the files of
+            // the cut, and never here.
+            // Only while its export starts at once: a half born elsewhere serves nothing until its
+            // files are in, and a core's exports run about one a second. Behind a queue of them
+            // (240 collections made in 3 s queued up to 392) it waited up to 135 s; it starts
+            // here then and moves while it serves, as Group 0's move says.
+            let exports = lsm.borrow().queued().0 + away.len();
+            let target = self.moving_to.get(&d.group).copied().filter(|t| *t != self.core);
+            if let Some(target) = target.filter(|_| exports < BORN_EXPORTS)
+                && sm.born().is_some()
+                && core.store().group(d.group).is_none()
+            {
+                away.push((d.group, target, sm.intervals()));
+                continue;
+            }
             sm.set_core(self.core);
             // A replica whose range moves to another core goes on applying here while its files
             // are exported, until its cut (007 FR-011, H-059 of the native tests).
@@ -679,6 +725,21 @@ impl Replicas {
             opened.push(d.group);
         }
         self.open.extend(opened);
+        self.born_away.extend(away.iter().map(|(g, _, _)| *g));
+        self.fresh_away.extend(away);
+    }
+
+    /// The ranges born here from a cut that Group 0 moves to another core before they started,
+    /// found since the last call: each with its target core and its intervals, whose files that
+    /// core takes (007 FR-040).
+    pub fn take_born_away(&mut self) -> Vec<BornAway> {
+        std::mem::take(&mut self.fresh_away)
+    }
+
+    /// The core Group 0's descriptor of range `g` names, and whether Group 0 records a move of it.
+    pub fn placed(&self, g: GroupId) -> Option<(u16, bool)> {
+        let d = self.all.iter().find(|d| d.group == g)?;
+        Some((d.core, self.moving_to.contains_key(&g)))
     }
 
     /// Whether a range of this core, open before or in this pass (`opened`), still holds `start`:
@@ -890,7 +951,8 @@ impl Replicas {
         if let Some(at) = partition_cut(start, end, &self.partition_edges) {
             if self.may_send(g, now) {
                 self.cuts.insert(g, at.clone());
-                self.ask_split(g, at, SplitRule::Partition, l.live, out);
+                let target = self.half_core(&at);
+                self.ask_split(g, (at, target), SplitRule::Partition, l.live, out);
             }
             return;
         }
@@ -899,7 +961,9 @@ impl Replicas {
         }
         // A capped collection gets a range of its own first (FR-009).
         if let Some(at) = capped_cut(start, end, &self.capped) {
-            self.ask_split(g, at, SplitRule::Capped, l.live, out);
+            // Its half stays here, as before: a capped collection's range does not move.
+            let own = self.core;
+            self.ask_split(g, (at, own), SplitRule::Capped, l.live, out);
             return;
         }
         let split_bytes = split_size(start, &self.chunks, self.split_bytes);
@@ -933,25 +997,45 @@ impl Replicas {
         // Measured once a second: a request Group 0 has not applied yet goes again then.
         if let Some(at) = at {
             self.cuts.insert(g, at.clone());
-            self.ask_split(g, at, rule, l.live, out);
+            // A half cut by size or load holds data and serves it: it starts here and moves
+            // while it runs ([`Replicas::spread_halves`]). Born elsewhere, its keys would serve
+            // nothing until its files were exported and ingested.
+            let own = self.core;
+            self.ask_split(g, (at, own), rule, l.live, out);
         }
     }
 
-    /// Asks Group 0 to split range `g` at `at`, and says so in the node's log once per cut.
+    /// The core the new half of a cut at partition edge `at` goes to (FR-040): its partition's.
+    fn half_core(&self, at: &[u8]) -> u16 {
+        match self.partition_edges.get(at) {
+            Some(place) => partition_core(*place, self.cores),
+            None => self.core,
+        }
+    }
+
+    /// Asks Group 0 to split range `g` at `at`, and says so in the node's log once per cut. Once
+    /// every node reads it ([`Ranges::split_cores`]), a half that goes to another core than this
+    /// one is born there (`SplitRangeTo`, 007 FR-040): this core exports the files of the
+    /// cut once, rather than starting the half, exporting it while it runs and handing it over.
     fn ask_split(
         &mut self,
         g: GroupId,
-        at: Vec<u8>,
+        (at, target): (Vec<u8>, u16),
         rule: SplitRule,
         live: u64,
         out: &mut Vec<Group0Command>,
     ) {
+        let elsewhere = self.split_to && self.cores > 1 && target != self.core;
         if self.told.get(&g) != Some(&at) {
-            let attr = format!(",\"rule\":\"{}\",\"liveBytes\":{live}", rule.name());
+            let core = if elsewhere { format!(",\"core\":{target}") } else { String::new() };
+            let attr = format!(",\"rule\":\"{}\",\"liveBytes\":{live}{core}", rule.name());
             tell_split("a range asks to be cut", g, &at, &attr);
             self.told.insert(g, at.clone());
         }
-        out.push(Group0Command::SplitRange { group: g, at });
+        out.push(match elsewhere {
+            true => Group0Command::SplitRangeTo { group: g, at, core: target },
+            false => Group0Command::SplitRange { group: g, at },
+        });
     }
 
     /// The node's cores, among which the new half of a split moves (FR-040).
@@ -985,7 +1069,9 @@ impl Replicas {
                 Some(place) => partition_core(place, self.cores),
                 None => self.least_loaded_core(),
             };
-            if self.cores > 1 && target != now_on {
+            // A half born for its core (`SplitRangeTo`) has its move recorded with the split.
+            let moving = self.moving_to.contains_key(&half);
+            if self.cores > 1 && target != now_on && !moving {
                 self.note_asked_move(half, target);
                 out.push(Group0Command::RelocateRange { group: half, core: target });
             }
@@ -1375,6 +1461,71 @@ mod tests {
             asked.contains(&Group0Command::RelocateRange { group: GroupId(2), core: 2 }),
             "{asked:?}"
         );
+    }
+
+    #[test]
+    fn once_every_node_reads_it_a_cut_names_the_core_its_new_half_is_born_on() {
+        // 007 FR-040: the new half of a partition cut is born on its partition's core;
+        // while a node of the version before is in the cluster (`split_cores` false) the leader
+        // asks the plain cut and moves the half once Group 0 has it (the test above).
+        use teseladb_keys::KeyBuilder;
+        use teseladb_keys::partition::Partitions;
+        let edge = |n: u32| KeyBuilder::collection_start(0, n).as_bytes().to_vec();
+        let edges = partition_edges([(0, Partitions::new(10, 4))].into_iter());
+        let mut o = One::new();
+        o.r.set_cores(4);
+        let descs = vec![desc(1, &[1], &[4])];
+        let ranges = Ranges {
+            descs,
+            partition_edges: edges.clone(),
+            split_cores: true,
+            ..Ranges::default()
+        };
+        o.r.set(&ranges);
+        let lsm = o.lsm.clone();
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        let mut asked = Vec::new();
+        for _ in 0..200 {
+            o.run(20);
+            asked = o.lead();
+            if !asked.is_empty() {
+                break;
+            }
+            o.lsm.borrow_mut().flush();
+        }
+        let to = Group0Command::SplitRangeTo { group: G, at: edge(12), core: 2 };
+        assert_eq!(asked, vec![to]);
+        // Group 0 completes it with the half's move recorded: nobody asks for another one.
+        let ranges = Ranges {
+            descs: vec![desc(1, &[1], &edge(12)), desc(2, &edge(12), &[4])],
+            relocations: BTreeMap::from([(GroupId(2), (2, 9))]),
+            partition_edges: edges.clone(),
+            split_cores: true,
+            ..Ranges::default()
+        };
+        o.r.set(&ranges);
+        let asked = o.lead();
+        let moves = |a: &Group0Command| matches!(a, Group0Command::RelocateRange { .. });
+        assert!(!asked.iter().any(moves), "{asked:?}");
+        // A cut whose half stays on this core, core 0, is a plain one: the fifth partition of a
+        // collection goes round again to core 0 of four.
+        let mut o = One::new();
+        o.r.set_cores(4);
+        let five = partition_edges([(0, Partitions::new(10, 5))].into_iter());
+        let descs = vec![desc(1, &edge(13), &[4])];
+        o.r.set(&Ranges { descs, partition_edges: five, split_cores: true, ..Ranges::default() });
+        let lsm = o.lsm.clone();
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        let mut asked = Vec::new();
+        for _ in 0..200 {
+            o.run(20);
+            asked = o.lead();
+            if !asked.is_empty() {
+                break;
+            }
+            o.lsm.borrow_mut().flush();
+        }
+        assert_eq!(asked, vec![Group0Command::SplitRange { group: G, at: edge(14) }]);
     }
 
     #[test]

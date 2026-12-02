@@ -201,6 +201,21 @@ pub fn stated_index(sm: &Group0Sm) -> bool {
         .all(|v| version_of(v, RANGE) >= teseladb_range::command::FORMAT_STATED_INDEX)
 }
 
+/// Whether a range's leader may ask for a split that names the core its new half is born on
+/// (`SplitRangeTo`, 007 FR-040): every node that is not removed reads Group 0's format 28,
+/// which brought the entry (FR-027; a node of the version before stops applying Group 0 at an
+/// entry it does not decode), and Group 0 still holds the descriptors (a Meta2 range takes plain
+/// splits only). Until then the leader cuts and then moves the half, as before. A node that
+/// recorded nothing yet runs this binary.
+pub fn split_cores(sm: &Group0Sm) -> bool {
+    let to = teseladb_meta::command::Group0Command::SplitRangeTo {
+        group: teseladb_types::GroupId(0),
+        at: Vec::new(),
+        core: 0,
+    };
+    sm.meta1.is_none() && teseladb_meta::node_versions::all_read_entry(sm, &to)
+}
+
 /// The pieces of the column blocks whose measure let them in (025 FR-059): a node writes no other,
 /// whatever its cluster reads. None until the measurement campaign lets one in, which changes this
 /// set; a measurement run pins its own pieces with [`teseladb_lsm::COLUMN_PIECES_ENV`].
@@ -610,6 +625,34 @@ mod tests {
             gone.settings.insert(key(NodeId(2)), older);
             assert!(stated_index(&gone), "a removed node does not count");
         }
+    }
+
+    /// 007 FR-040: a cut names the core of its new half only once every node that is not
+    /// removed reads Group 0's format 28, and while Group 0 holds the descriptors; otherwise the
+    /// leader cuts and then moves the half.
+    #[test]
+    fn a_cut_names_the_core_of_its_new_half_only_once_every_node_reads_format_28() {
+        use NodeState::{Active, Removed};
+        use teseladb_meta::group0::SNAPSHOT_VERSION_WITHOUT_SPLIT_CORES;
+        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None), (3, Removed, None)]);
+        assert!(split_cores(&sm), "nodes that recorded nothing run this binary");
+        let format_27 = Document::new()
+            .with(FCV, "9.0")
+            .with(FORMAT, i64::from(SNAPSHOT_VERSION_WITHOUT_SPLIT_CORES))
+            .to_bytes()
+            .unwrap();
+        sm.settings.insert(key(NodeId(1)), ours());
+        sm.settings.insert(key(NodeId(2)), format_27.clone());
+        sm.settings.insert(key(NodeId(3)), format_27.clone());
+        assert!(!split_cores(&sm), "node 2 reads format 27");
+        sm.settings.insert(key(NodeId(2)), ours());
+        assert!(split_cores(&sm), "a removed node does not count");
+        sm.meta1 = Some(teseladb_meta::meta2::Meta1 {
+            ranges: Vec::new(),
+            facts: teseladb_meta::meta2::Meta2Cluster::default(),
+            seeded: std::collections::BTreeSet::new(),
+        });
+        assert!(!split_cores(&sm), "a Meta2 range takes plain splits");
     }
 
     #[test]
