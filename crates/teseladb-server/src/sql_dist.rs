@@ -572,10 +572,10 @@ mod tests {
             ("t", table("db.t", vec![range(1, 1, 0, b"a")], true)),
             ("u", table("db.u", vec![range(2, 1, 0, b"b")], false)),
         ]);
-        let archived_name = TableName::resolve(&["t"], "db").expect("a name").collection;
-        let plain_name = TableName::resolve(&["u"], "db").expect("a name").collection;
-        assert!(place.archived(&archived_name));
-        assert!(!place.archived(&plain_name));
+        // A leaf stage names its table by its namespace, `database.collection` (975c36ddb).
+        assert!(place.archived("db.t"));
+        assert!(!place.archived("db.u"));
+        assert!(!place.archived("t"), "the bare name is not the table's namespace");
         assert!(!place.archived("nothing"));
     }
 
