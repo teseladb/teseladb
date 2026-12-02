@@ -673,6 +673,25 @@ mod tests {
     }
 
     #[test]
+    fn a_message_cut_short_anywhere_is_refused() {
+        for cut in [
+            "",
+            "message",
+            "message m",
+            "message m { required group",
+            "message m { required group g (",
+            "message m { required group g (LIST",
+            "message m { required int32",
+            "message m { required int32 a (",
+            "message m { required fixed_len_byte_array(",
+        ] {
+            assert!(parse(cut).is_err(), "{cut:?}");
+        }
+        // As the original reads it, a message whose fields end with the text has no fields.
+        assert!(parse("message m {").is_ok_and(|m| m.get_fields().is_empty()));
+    }
+
+    #[test]
     fn test_parse_message_type_temporal() {
         // Invalid timestamp syntax
         let schema = "

@@ -60,6 +60,29 @@ fn only_byte_array_columns_have_their_dictionary_read() {
 }
 
 #[test]
+fn metadata_options_carry_a_schema_and_skip_the_statistics_they_are_told_to() {
+    use std::rc::Rc;
+    use teseladb_parquet::format::file::metadata::{
+        ParquetMetaDataOptions, ParquetStatisticsPolicy,
+    };
+    use teseladb_parquet::format::schema::parser::parse_message_type;
+    use teseladb_parquet::format::schema::types::SchemaDescriptor;
+
+    let schema = Rc::new(SchemaDescriptor::new(Rc::new(
+        parse_message_type("message m { required int32 a; required int32 b; }").expect("a schema"),
+    )));
+    let options = ParquetMetaDataOptions::new()
+        .with_schema(Rc::clone(&schema))
+        .with_encoding_stats_policy(ParquetStatisticsPolicy::SkipAll)
+        .with_column_stats_policy(ParquetStatisticsPolicy::skip_except(&[1]))
+        .with_size_stats_policy(ParquetStatisticsPolicy::SkipAll);
+    assert!(options.schema().is_some_and(|s| Rc::ptr_eq(s, &schema)));
+    assert!(options.skip_encoding_stats(0));
+    assert!(options.skip_column_stats(0) && !options.skip_column_stats(1));
+    assert!(options.skip_size_stats(1));
+}
+
+#[test]
 fn a_mask_with_an_empty_axis_selects_nothing_and_indexes_past_its_bounds_are_out() {
     use teseladb_parquet::format::file::metadata::ColumnChunkMask;
     assert!(ColumnChunkMask::none().is_none());
