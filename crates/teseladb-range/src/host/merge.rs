@@ -112,7 +112,11 @@ impl RangeHost {
     }
 
     /// The leader of range `g` gives merge `merge` of `right` up; `false` if it does not lead
-    /// `g`, has not applied the entries of earlier terms or the core refused the proposal.
+    /// `g`, has not applied the entries of earlier terms or the core refused the proposal. An
+    /// absorption still reading the right range's table is dropped: a table that cannot be read,
+    /// or a scan that never ends, would otherwise keep the merge from ending. Giving up after an
+    /// absorption was proposed is safe: the left range's log applies whichever comes first and
+    /// the other changes nothing.
     pub fn give_up<S: StateMachine>(
         &mut self,
         core: &mut MultiRaftCore<S>,
@@ -120,8 +124,16 @@ impl RangeHost {
         (right, merge): (GroupId, u64),
         now: Nanos,
     ) -> bool {
-        let ready = self.idle_merge_leader(g).is_some_and(|l| l.caught_up(core, g));
-        ready && propose(core, g, &Command::Merge { right, merge, absorb: None }, now)
+        let Some(l) = self.ranges.get_mut(&g).and_then(|r| r.leader.as_mut()) else {
+            return false;
+        };
+        if !l.caught_up(core, g) || l.merge.gates() {
+            return false;
+        }
+        if matches!(l.merge, MergeJob::Scanning { .. }) {
+            l.merge = MergeJob::Idle;
+        }
+        propose(core, g, &Command::Merge { right, merge, absorb: None }, now)
     }
 
     /// Moves the merge job of range `g` if this host leads it and its range applied the entries
