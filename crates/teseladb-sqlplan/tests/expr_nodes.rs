@@ -9,11 +9,14 @@ use teseladb_columns::datatypes::{DataType, Field, FieldRef};
 use teseladb_sqlfn::aggregate::count::count_udaf;
 use teseladb_sqlfn::window::row_number::row_number_udwf;
 use teseladb_sqlplan::common::metadata::ScalarAndMetadata;
-use teseladb_sqlplan::common::{Column, Result, ScalarValue};
-use teseladb_sqlplan::expr::expr::{Alias, ExprListDisplay, Unnest, physical_name};
+use teseladb_sqlplan::common::{Column, Result, ScalarValue, Spans};
+use teseladb_sqlplan::expr::expr::{
+    Alias, ExprListDisplay, Like, SetComparison, SetQuantifier, Unnest, physical_name,
+};
 use teseladb_sqlplan::expr::{
-    Expr, LogicalPlan, LogicalPlanBuilder, SortExpr, Subquery, WindowFunctionDefinition, cast, col,
-    exists, in_list, lit, placeholder, scalar_subquery, try_cast, when,
+    Expr, LogicalPlan, LogicalPlanBuilder, Operator, SortExpr, Subquery, WindowFunctionDefinition,
+    cast, col, cube, exists, grouping_set, in_list, in_subquery, lambda, lambda_var, lit,
+    out_ref_col, placeholder, rollup, scalar_subquery, try_cast, when,
 };
 
 fn one_row() -> Result<Rc<LogicalPlan>> {
@@ -52,6 +55,115 @@ fn every_kind_of_expression_says_its_name() -> Result<()> {
     for (expr, name) in cases {
         assert_eq!(expr.variant_name(), name, "{expr}");
     }
+    Ok(())
+}
+
+fn subquery() -> Result<Subquery> {
+    Ok(Subquery { subquery: one_row()?, outer_ref_columns: vec![], spans: Spans::new() })
+}
+
+/// The expressions of the kinds rules seldom meet, each with the name its kind says.
+fn rarer_kinds() -> Result<Vec<(Expr, &'static str)>> {
+    let a = || Box::new(col("a"));
+    let field = Rc::new(Field::new("v", DataType::Int32, true));
+    Ok(vec![
+        (count_udaf().call(vec![col("a")]), "AggregateFunction"),
+        (out_ref_col(DataType::Int32, "t.a"), "Outer"),
+        (grouping_set(vec![vec![col("a")], vec![col("a"), col("b")]]), "GroupingSet"),
+        (in_subquery(col("a"), one_row()?), "InSubquery"),
+        (
+            Expr::SetComparison(SetComparison::new(
+                a(),
+                subquery()?,
+                Operator::Gt,
+                SetQuantifier::All,
+            )),
+            "SetComparison",
+        ),
+        (Expr::SimilarTo(Like::new(true, a(), Box::new(lit("x")), Some('!'), false)), "RLike"),
+        (Expr::ScalarVariable(field, vec!["@v".into()]), "ScalarVariable"),
+        (row_number_udwf().call(vec![]), "WindowFunction"),
+        (lambda(["x"], lambda_var("x")), "Lambda"),
+        (lambda_var("x"), "LambdaVariable"),
+    ])
+}
+
+#[test]
+fn the_rarer_kinds_of_expression_say_their_names_and_hash_like_their_equals() -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for (expr, name) in rarer_kinds()? {
+        assert_eq!(expr.variant_name(), name, "{expr}");
+        assert!(seen.insert(expr.clone()), "{name}");
+        assert!(!seen.insert(expr.clone()), "{name}: equal values hash alike");
+        assert!(!expr.schema_name().to_string().is_empty(), "{name}");
+        assert!(!expr.human_display().to_string().is_empty(), "{name}");
+    }
+    let unnest = Expr::Unnest(Unnest::new_outer(col("l")));
+    assert!(seen.insert(unnest.clone()));
+    assert!(!seen.insert(unnest));
+    Ok(())
+}
+
+#[test]
+fn an_expression_is_shown_as_sql_by_its_kind() -> Result<()> {
+    let a = || Box::new(col("a"));
+    let cases: Vec<(Expr, &str)> = vec![
+        (Expr::IsNull(a()), "a IS NULL"),
+        (Expr::IsNotNull(a()), "a IS NOT NULL"),
+        (Expr::IsUnknown(a()), "a IS UNKNOWN"),
+        (Expr::IsNotUnknown(a()), "a IS NOT UNKNOWN"),
+        (Expr::IsTrue(a()), "a IS TRUE"),
+        (Expr::IsFalse(a()), "a IS FALSE"),
+        (Expr::IsNotTrue(a()), "a IS NOT TRUE"),
+        (Expr::IsNotFalse(a()), "a IS NOT FALSE"),
+        (Expr::Negative(a()), "(- a)"),
+        (Expr::Not(a()), "NOT a"),
+        (col("a").not_between(lit(1), lit(2)), "a NOT BETWEEN 1 AND 2"),
+        (when(col("a"), lit(1)).otherwise(lit(2))?, "CASE WHEN a THEN 1 ELSE 2 END"),
+        (in_list(col("a"), vec![lit(1), lit(2)], true), "a NOT IN 1, 2"),
+        (grouping_set(vec![vec![col("a")], vec![col("a"), col("b")]]), "GROUPING SETS ((a)(a, b))"),
+        (cube(vec![col("a"), col("b")]), "CUBE (a, b)"),
+        (rollup(vec![col("a")]), "ROLLUP (a)"),
+        (
+            Expr::Like(Like::new(true, a(), Box::new(lit("x%")), Some('!'), true)),
+            "a NOT ILIKE x% CHAR '!'",
+        ),
+        (Expr::Like(Like::new(false, a(), Box::new(lit("x%")), None, false)), "a LIKE x%"),
+        (
+            Expr::SimilarTo(Like::new(true, a(), Box::new(lit("x")), Some('!'), false)),
+            "a NOT SIMILAR TO x CHAR '!'",
+        ),
+        (Expr::SimilarTo(Like::new(false, a(), Box::new(lit("x")), None, false)), "a SIMILAR TO x"),
+        (Expr::Unnest(Unnest::new_outer(col("l"))), "UNNEST_OUTER(l)"),
+        (Expr::Unnest(Unnest::new(col("l"))), "UNNEST(l)"),
+        (lambda(["x", "y"], lambda_var("x")), "(x, y) -> x"),
+    ];
+    for (expr, text) in cases {
+        assert_eq!(expr.human_display().to_string(), text, "{expr:?}");
+    }
+    // The schema name of a pattern match keeps its escape character.
+    let escaped = Expr::Like(Like::new(false, a(), Box::new(lit("x")), Some('!'), false));
+    assert!(escaped.schema_name().to_string().contains("CHAR '!'"));
+    let similar = Expr::SimilarTo(Like::new(false, a(), Box::new(lit("x")), Some('!'), false));
+    assert!(similar.schema_name().to_string().contains("CHAR '!'"));
+    Ok(())
+}
+
+#[test]
+fn a_join_column_is_a_column_or_a_cast_of_one() {
+    assert_eq!(col("a").get_as_join_column(), Some(&Column::new_unqualified("a")));
+    let casted = cast(col("a"), DataType::Int64);
+    assert_eq!(casted.get_as_join_column(), Some(&Column::new_unqualified("a")));
+    assert_eq!(cast(lit(1), DataType::Int64).get_as_join_column(), None);
+    assert_eq!(lit(1).get_as_join_column(), None);
+}
+
+#[test]
+fn an_alias_is_kept_only_when_the_name_changed() -> Result<()> {
+    let same = col("a").alias_if_changed("a".into())?;
+    assert_eq!(same, col("a"));
+    let changed = (col("a") + lit(1)).alias_if_changed("a".into())?;
+    assert_eq!(changed.variant_name(), "Alias");
     Ok(())
 }
 
