@@ -3,6 +3,7 @@
 
 mod join;
 mod limits;
+mod orderings;
 
 use std::rc::Rc;
 
@@ -594,6 +595,7 @@ impl Lowering<'_> {
             }
             exprs => (exprs.to_vec(), None),
         };
+        let plain_grouping = grouping_sets.is_none();
         let mut group_by = keys
             .iter()
             .zip(out.fields())
@@ -646,6 +648,12 @@ impl Lowering<'_> {
             aggregates.push(lowered.aggregate);
             filters.push(lowered.filter);
         }
+        let keys: Vec<Rc<dyn PhysicalExpr>> =
+            group_by.iter().map(|(expr, _)| Rc::clone(expr)).collect();
+        orderings::refuse_conflicting_orders(
+            &aggregates,
+            plain_grouping.then_some(keys.as_slice()),
+        )?;
         if let Some(marker) = marker {
             // The rows that only open the groups of the empty sets reach no aggregate.
             let real: Rc<dyn PhysicalExpr> =

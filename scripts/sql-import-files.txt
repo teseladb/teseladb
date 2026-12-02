@@ -897,6 +897,7 @@ own	crates/teseladb-parquet/src/writer.rs
 own	crates/teseladb-sqlexec/src/aggregate/groups.rs
 own	crates/teseladb-sqlexec/src/aggregate/limited.rs
 own	crates/teseladb-sqlexec/src/aggregate/mod.rs
+own	crates/teseladb-sqlexec/src/aggregate/single.rs
 own	crates/teseladb-sqlexec/src/aggregate/spilled.rs
 own	crates/teseladb-sqlexec/src/aggregate/weigh.rs
 own	crates/teseladb-sqlexec/src/attempt_node.rs
@@ -938,6 +939,7 @@ own	crates/teseladb-sqlexec/src/physical_planner/instantiate.rs
 own	crates/teseladb-sqlexec/src/physical_planner/lower.rs
 own	crates/teseladb-sqlexec/src/physical_planner/lower/join.rs
 own	crates/teseladb-sqlexec/src/physical_planner/lower/limits.rs
+own	crates/teseladb-sqlexec/src/physical_planner/lower/orderings.rs
 own	crates/teseladb-sqlexec/src/physical_planner/mod.rs
 own	crates/teseladb-sqlexec/src/project.rs
 own	crates/teseladb-sqlexec/src/remote_end.rs

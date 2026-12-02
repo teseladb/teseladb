@@ -92,3 +92,32 @@ fn nth_value_and_string_agg_follow_their_order() {
     let sql = format!("SELECT g, string_agg(s, ',' ORDER BY o DESC) FROM {words} GROUP BY g");
     assert_eq!(sorted(rows(&sql)), ["1|b,a", "2|c"]);
 }
+
+#[test]
+fn aggregates_that_need_orders_no_single_order_gives_are_refused_as_the_original_refuses_them() {
+    // nth_value needs its order: one ordering of the input must serve every such aggregate, read forwards or
+    // backwards. By `o` and by `v` no single ordering serves both, and the original refuses the statement.
+    let sql = format!(
+        "SELECT g, nth_value(v, 2 ORDER BY o ASC), nth_value(v, 1 ORDER BY v ASC) FROM {ROWS} GROUP BY g"
+    );
+    let error = Catalogue::new().run_with(&sql, None).map(|_| ()).expect_err("conflicting orders");
+    assert_eq!(
+        error.to_string(),
+        "This feature is not implemented: Conflicting ordering requirements in aggregate functions is not supported"
+    );
+}
+
+#[test]
+fn aggregates_whose_orders_are_one_ordering_read_forwards_or_backwards_run() {
+    // `o ASC` and `o DESC` are one ordering read both ways, and an order of a group key is no order inside its group.
+    let sql = format!(
+        "SELECT g, nth_value(v, 2 ORDER BY o ASC), nth_value(o, 1 ORDER BY o DESC), \
+         nth_value(v, 1 ORDER BY g, o) FROM {ROWS} GROUP BY g"
+    );
+    assert_eq!(sorted(rows(&sql)), ["1|30|3|NULL", "2|20|4|40"]);
+    // An aggregate that only runs faster in order (array_agg) does not conflict with one that needs its order.
+    let sql = format!(
+        "SELECT g, array_agg(v ORDER BY v DESC), nth_value(o, 1 ORDER BY o) FROM {ROWS} GROUP BY g"
+    );
+    assert_eq!(sorted(rows(&sql)), ["1|[, 30, 10]|1", "2|[, 40, 20]|1"]);
+}

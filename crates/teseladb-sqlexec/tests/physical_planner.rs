@@ -1091,3 +1091,16 @@ fn an_empty_relation_of_one_row_gives_one_row_of_nulls_of_its_columns() {
     assert_eq!(plan.rows, 0);
     assert!(plan_rows(&catalogue, &plan).is_empty());
 }
+
+#[test]
+fn an_empty_list_cast_to_a_list_type_has_that_type() {
+    // The original's array_reverse.slt: `[]::text[]` is a list of texts, as `['a']::text[]` is.
+    let catalogue = Catalogue::new();
+    assert_eq!(
+        catalogue.rows(
+            "SELECT arrow_typeof([]::text[]), arrow_typeof(['a']::text[]), arrow_typeof(CAST([] AS INT[])) AS i"
+        ),
+        vec!["List(Utf8View)|List(Utf8View)|List(Int32)"]
+    );
+    assert_eq!(catalogue.rows("SELECT [1,2,3]::int[], [['1']]::int[][]"), vec!["[1, 2, 3]|[[1]]"]);
+}

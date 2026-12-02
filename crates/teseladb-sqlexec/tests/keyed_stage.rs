@@ -636,6 +636,22 @@ fn a_chain_of_a_keyed_stage_over_other_columns_or_that_reduces_before_its_end_is
 }
 
 #[test]
+fn a_final_aggregation_ordered_by_a_function_of_its_own_alias_runs_on_the_partitions() {
+    // The original's clickbench.slt (query 42 of the extended set): the groups are a function of a column, and the
+    // order a function of the group's alias, so the chain after the final half of the aggregation computes it.
+    let catalogue = Catalogue::operators();
+    let sql = "SELECT DATE_TRUNC('minute', to_timestamp_seconds(ts)) AS M, COUNT(*) AS PageViews FROM events \
+               WHERE qty > 1 AND user_id >= 0 GROUP BY DATE_TRUNC('minute', to_timestamp_seconds(ts)) \
+               ORDER BY DATE_TRUNC('minute', M) LIMIT 10 OFFSET 3";
+    let expected = catalogue.rows(sql);
+    assert_eq!(expected.len(), 10, "{expected:?}");
+    for partitions in layouts() {
+        let (rows, _) = spread_rows(&catalogue, sql, partitions);
+        assert_eq!(rows, expected, "{sql}");
+    }
+}
+
+#[test]
 fn a_local_exchange_resolves_to_the_partition_on_the_fragments_own_core() {
     let catalogue = Catalogue::operators();
     let sql = "SELECT user_id, count(*) FROM events GROUP BY user_id";
