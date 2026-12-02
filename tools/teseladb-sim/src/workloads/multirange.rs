@@ -391,7 +391,8 @@ impl MultiRangeWorkload {
         w.crash_node(l);
         let at = w.now() + Nanos::from_millis(w.rng.range(RESTART_DOWN.0, RESTART_DOWN.1));
         w.schedule(at, Event::Restart { node: l });
-        self.merge = Some(Merge { since: w.now(), restarted: true, ..m });        self.restarts += 1;
+        self.merge = Some(Merge { since: w.now(), restarted: true, ..m });
+        self.restarts += 1;
         true
     }
 
@@ -658,7 +659,8 @@ impl MultiRangeWorkload {
         self.started[client as usize] += 1;
         let id = self.started[client as usize];
         let read = w.rng.chance(0.4);
-        let tag = format!("c{client}-{id}");        let rec = OpRecord {
+        let tag = format!("c{client}-{id}");
+        let rec = OpRecord {
             client,
             op_id: id,
             kind: if read { OpKind::Read } else { OpKind::Write },
@@ -846,7 +848,8 @@ impl MultiRangeWorkload {
         let (left, right) = (by_start[i - 1].1, by_start[i].1);
         self.next_merge += 1;
         let id = self.next_merge;
-        self.merge = Some(Merge { left, right, id, since: now, again: false, restarted: false });    }
+        self.merge = Some(Merge { left, right, id, since: now, again: false, restarted: false });
+    }
 
     /// The lowest applied index of the replicas of `g` where `done` holds, if any.
     fn first_index(
@@ -890,7 +893,8 @@ impl MultiRangeWorkload {
         self.check_unended(w, m);
         let core = self.core();
         let absorbed = self.first_index(w, m.left, |sm| sm.absorbed() == Some((m.right, m.id)));
-        if let Some(index) = absorbed {            let (cut, end) = self.table.remove(&m.right).unwrap_or_default();
+        if let Some(index) = absorbed {
+            let (cut, end) = self.table.remove(&m.right).unwrap_or_default();
             self.undone.push(cut);
             self.table.entry(m.left).and_modify(|b| b.1 = end);
             self.settled.remove(&m.right);
@@ -905,7 +909,8 @@ impl MultiRangeWorkload {
             // The right range thaws; then the merge is over.
             let frozen = (0..self.nodes)
                 .any(|n| self.sm(w, n, m.right).is_some_and(|sm| sm.frozen_for().is_some()));
-            if !frozen {                self.merge = None;
+            if !frozen {
+                self.merge = None;
                 self.done.2 += 1;
                 return;
             }
@@ -1213,7 +1218,8 @@ impl MultiRangeWorkload {
                         return;
                     }
                     let lsm = c.lsm.clone().expect("open");
-                    let id = lsm.borrow_mut().ingest_range(refs.clone(), intervals, (g, at));                    w.pump(node, core);
+                    let id = lsm.borrow_mut().ingest_range(refs.clone(), intervals, (g, at));
+                    w.pump(node, core);
                     Some(Transfer::Ingesting { id, files: refs, at })
                 } else {
                     // The two intervals reached different entries: the replica asks again.
@@ -1250,7 +1256,8 @@ impl MultiRangeWorkload {
                     }
                     Some(Err(LsmError::IngestOverlap)) => {
                         let lsm = w.nodes[node as usize].cores[cu].lsm.clone().expect("open");
-                        let id = lsm.borrow_mut().clear_range(g, intervals);                        w.pump(node, core);
+                        let id = lsm.borrow_mut().clear_range(g, intervals);
+                        w.pump(node, core);
                         Some(Transfer::Clearing { id, files, at })
                     }
                     Some(Err(_)) => {
