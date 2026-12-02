@@ -10,7 +10,9 @@ use teseladb_hlc::Hlc;
 use teseladb_lsm::{Completions, Lookup, Lsm, LsmConfig};
 use teseladb_multiraft::{ApplyCtx, StateMachine};
 use teseladb_raftlog::{Disk, FileId, MemDisk};
-use teseladb_range::command::{Command, DedupRecord, Put};
+use teseladb_range::command::{Command, DedupRecord, IntentPut, Put};
+use teseladb_range::doc_count::{Change, DOCUMENT_VALUE};
+use teseladb_range::intents::{IntentOp, TxnId, record_key};
 use teseladb_range::sm::{RangeSm, dedup_key, parse_record_value};
 use teseladb_range::snapshot::{Assembler, CHUNK_BYTES, Chunk, SnapshotError, split, write_ops};
 use teseladb_types::{GroupId, Nanos, Rng};
@@ -164,6 +166,99 @@ fn a_64_mb_range_travels_in_chunks_and_the_replica_catches_up() {
     b.write(index + 1, &doc(1), value, None);
     assert_eq!(b.get(&doc(1), NEWEST), a.get(&doc(1), NEWEST));
     assert_eq!(b.sm.applied_index(), index + 1);
+}
+
+/// A tenant whose documents fall inside `[START, END)`.
+const TENANT: u32 = 0x6100_0000;
+
+fn doc_key(pk: &[u8]) -> Vec<u8> {
+    teseladb_keys::space::KeyBuilder::document_of_pk(TENANT, 4, pk).as_bytes().to_vec()
+}
+
+/// A write of one more document of collection `(TENANT, 4)` that says so, and 10 live bytes.
+fn counted(pk: &[u8]) -> Command {
+    Command::Write {
+        puts: vec![Put { key: doc_key(pk), value_type: DOCUMENT_VALUE, value: vec![9] }],
+        deletes: vec![],
+        dedup: None,
+        live_delta: 10,
+        docs: Some(vec![((TENANT, 4), Change::docs(1))]),
+    }
+}
+
+/// An intent of a transaction on a document.
+fn intent(pk: &[u8]) -> Command {
+    let txn = TxnId(41);
+    let op = IntentOp::Put { value_type: DOCUMENT_VALUE, value: vec![7] };
+    let intents = vec![IntentPut { key: doc_key(pk), op, replaces: None }];
+    Command::PutIntents { txn, record_key: record_key(txn), intents }
+}
+
+fn apply(sm: &mut RangeSm, index: u64, c: &Command) {
+    let ctx = ApplyCtx { group: G, index, term: 1, ts: ts(index) };
+    sm.apply(&c.encode(), &ctx).unwrap();
+}
+
+/// The range's local keys and data on `from`, exported at the newest versions as the replicas
+/// serve a snapshot's data, ingested on `to` with `index` as its flushed index.
+fn ship(from: &mut Replica, to: &mut Replica, index: u64) {
+    let mut bytes = Vec::new();
+    for (start, end) in from.sm.intervals() {
+        from.lsm.borrow_mut().export(&start, &end, NEWEST, "export".into());
+        let (_, files) = from.run_io().exported.into_iter().next().expect("exported");
+        for f in files {
+            bytes.push(from.disk.read_all(&f.path).unwrap());
+        }
+    }
+    let (ops, files) = write_ops(&bytes, Path::new("incoming"), FileId(5000));
+    for op in ops {
+        to.disk.execute(op);
+    }
+    let intervals = to.sm.intervals();
+    let id = to.lsm.borrow_mut().ingest_range(files, intervals, (G, index));
+    assert_eq!(to.run_io().ingested, vec![(id, Ok(()))]);
+}
+
+/// The replica that serves a snapshot's data exports it at the newest versions: when it has
+/// applied entries past the snapshot's index, the replica that ingests it holds their versions,
+/// the range's local keys among them, with the snapshot's index as its flushed index. Restarted
+/// before it applies those entries, it opens with the local keys they wrote and the log replays
+/// them: their documents, intents and live bytes are already counted, and count once (007
+/// FR-039; seed 45 of the simulator's `indexes` met such data ahead of its replica).
+#[test]
+fn a_replica_restarted_over_data_past_its_snapshot_counts_the_replayed_entries_once() {
+    let mut a = Replica::new();
+    let mut b = Replica::new();
+    for r in [&a, &b] {
+        r.lsm.borrow_mut().set_newer_range_state(true);
+        r.lsm.borrow_mut().set_snapshot_counts(true);
+    }
+    let entries = [counted(b"a"), counted(b"b"), counted(b"c"), intent(b"d")];
+    apply(&mut a.sm, 1, &entries[0]);
+    apply(&mut a.sm, 2, &entries[1]);
+    let (snap, index) = (a.sm.snapshot(), a.sm.applied_index());
+    apply(&mut a.sm, 3, &entries[2]);
+    apply(&mut a.sm, 4, &entries[3]);
+    assert!(a.sm.counts().exact());
+    assert_eq!(a.sm.counts().docs.get(&(TENANT, 4)), Some(&3));
+    ship(&mut a, &mut b, index);
+    b.sm.restore(&snap).unwrap();
+    assert_eq!(b.sm.counts().docs.get(&(TENANT, 4)), Some(&2), "the snapshot's counts");
+    // Restarted before it applies entries 3 and 4, then the log replays them.
+    let lsm = b.lsm.clone();
+    b.sm = RangeSm::open(G, START.to_vec(), END.to_vec(), lsm, &mut b.disk).unwrap();
+    assert_eq!(b.sm.applied_index(), index);
+    apply(&mut b.sm, 3, &entries[2]);
+    apply(&mut b.sm, 4, &entries[3]);
+    assert_eq!(b.sm.counts(), a.sm.counts());
+    assert_eq!(b.sm.unresolved_intents(), Some(1));
+    assert_eq!(b.sm.live_bytes(), a.sm.live_bytes());
+    // The entries after them count as on every replica.
+    let next = counted(b"e");
+    apply(&mut a.sm, 5, &next);
+    apply(&mut b.sm, 5, &next);
+    assert_eq!(b.sm.counts(), a.sm.counts());
+    assert_eq!(b.sm.live_bytes(), a.sm.live_bytes());
 }
 
 #[test]
