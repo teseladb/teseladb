@@ -131,6 +131,36 @@ fn each_kind_of_join_gives_what_the_oracle_gives_and_nulls_never_match() {
 }
 
 #[test]
+fn keys_of_the_null_type_match_nothing() {
+    // A column of the Null type has no validity buffer: its values are null all the same.
+    let schema = |prefix: &str| -> SchemaRef {
+        Rc::new(Schema::new(vec![
+            Field::new(format!("{prefix}k"), DataType::Null, true),
+            Field::new(format!("{prefix}v"), DataType::Utf8, false),
+        ]))
+    };
+    let side = |prefix: &str| {
+        let k: ArrayRef = Rc::new(teseladb_columns::array::NullArray::new(2));
+        let v: ArrayRef =
+            Rc::new(StringArray::from_iter_values([format!("{prefix}0"), format!("{prefix}1")]));
+        let batch = RecordBatch::try_new(schema(prefix), vec![k, v]).expect("a batch");
+        Node::leaf(Box::new(BatchSource::new(schema(prefix), vec![batch])))
+    };
+    for (kind, expected) in [
+        (JoinType::Inner, Vec::<String>::new()),
+        (JoinType::Left, vec!["l0|-".to_owned(), "l1|-".to_owned()]),
+    ] {
+        let op =
+            HashJoin::try_new(kind, schema("l"), schema("r"), vec![0], vec![0], BuildSide::Right)
+                .expect("a join");
+        let mut root = Node::new(Box::new(op), vec![side("l"), side("r")]);
+        let env = env();
+        let batches = Driver::with_units(&env, 97).run(&mut root).expect("rows");
+        assert_eq!(pairs(&batches, 4), expected, "{kind:?}");
+    }
+}
+
+#[test]
 fn a_cross_join_gives_every_pair() {
     let left = keys(30, 10, false);
     let right = keys(20, 10, false);

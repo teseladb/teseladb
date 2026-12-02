@@ -179,6 +179,128 @@ fn an_in_or_a_not_in_beside_an_or_runs_as_a_mark_join_and_counts_as_the_oracle()
     assert!(operators(&plan).contains(&"HashJoin"), "{plan}");
 }
 
+#[test]
+fn a_mark_join_with_a_condition_beside_its_equalities_or_null_aware_over_several_keys_decides_each_row_as_sql_says()
+ {
+    let catalogue = Catalogue::operators();
+    let outer = "(VALUES (1, 1, 'a'), (3, 1, 'b'), (1, 2, 'c'), (NULL, 1, 'd'), (5, 3, 'e'), (2, 1, 'f'), \
+                 (NULL, 2, 'g'), (7, NULL, 'z')) AS o(id, grp, v)";
+    let inner = "(VALUES (2, 1), (NULL, 1), (1, 2)) AS i(id, grp)";
+    let query = |condition: &str| {
+        sorted(catalogue.rows(&format!("SELECT v FROM {outer} WHERE {condition} OR v = 'none'")))
+    };
+    // Null-aware over two keys: the value and the correlated scope. A null value, or a null among the values of
+    // the same scope, leaves the mark unknown; an empty scope makes NOT IN true.
+    let correlated = format!("id NOT IN (SELECT i.id FROM {inner} WHERE i.grp = o.grp)");
+    assert_eq!(query(&format!("({correlated}) IS NULL")), vec!["a", "b", "d", "g"]);
+    assert_eq!(query(&format!("({correlated}) IS TRUE")), vec!["e", "z"]);
+    assert_eq!(query(&format!("({correlated}) IS FALSE")), vec!["c", "f"]);
+    // A correlation that is not an equality stays beside the equality of the value, and only the rows it admits
+    // decide the mark.
+    let beside = format!("id IN (SELECT i.id FROM {inner} WHERE i.grp > o.grp)");
+    assert_eq!(query(&beside), vec!["a"]);
+    let not_beside = format!("id NOT IN (SELECT i.id FROM {inner} WHERE i.grp >= o.grp)");
+    assert_eq!(query(&format!("({not_beside}) IS NULL")), vec!["b", "d", "g"]);
+    assert_eq!(query(&format!("({not_beside}) IS TRUE")), vec!["e", "z"]);
+    // The same NOT IN alone in the filter is a null-aware anti join, which keeps the rows whose NOT IN is true.
+    let anti = |condition: &str| {
+        sorted(catalogue.rows(&format!("SELECT v FROM {outer} WHERE {condition}")))
+    };
+    assert_eq!(anti(&correlated), vec!["e", "z"]);
+    assert_eq!(anti(&not_beside), vec!["e", "z"]);
+    let tuple =
+        "(id, grp) NOT IN (SELECT i.id, i.grp FROM (VALUES (1, 1), (2, NULL)) AS i(id, grp))";
+    // A tuple is unknown only when no pair of its values tells it apart from a row and one of them is null: (1, 1)
+    // matches a, (NULL, 1) is unknown against (1, 1), and (2, 1) and (NULL, 2) against (2, NULL).
+    assert_eq!(anti(tuple), vec!["b", "c", "e", "z"]);
+}
+
+#[test]
+fn a_correlated_subquery_over_common_table_expressions_of_projected_tables_is_decorrelated() {
+    let catalogue = Catalogue::operators();
+    let direct = catalogue.rows(CORRELATED_SUBQUERY);
+    let over_ctes = "WITH u AS (SELECT _id, score FROM users), e AS (SELECT user_id, amount FROM events) \
+                     SELECT count(*) FROM u WHERE u.score > (SELECT avg(e.amount) FROM e WHERE e.user_id = u._id)";
+    assert_eq!(catalogue.rows(over_ctes), direct);
+    let exists = "WITH u AS (SELECT _id, score FROM users), e AS (SELECT user_id, amount FROM events) \
+                  SELECT count(*) FROM u WHERE EXISTS (SELECT 1 FROM e WHERE e.user_id = u._id AND e.amount > 900)";
+    let plain = "SELECT count(*) FROM users AS u WHERE EXISTS \
+                 (SELECT 1 FROM events AS e WHERE e.user_id = u._id AND e.amount > 900)";
+    assert_eq!(catalogue.rows(exists), catalogue.rows(plain));
+    // Columns cast to themselves, and a correlation that is not an equality, which stays correlated.
+    let cast = "WITH u AS (SELECT CAST(\"_id\" AS BIGINT) AS \"_id\" FROM \"users\"), \
+                e AS (SELECT CAST(\"user_id\" AS BIGINT) AS \"user_id\", CAST(\"amount\" AS DOUBLE) AS \"amount\" \
+                FROM \"events\") SELECT _id, (SELECT sum(amount) FROM e WHERE e.user_id < u._id) AS s FROM u";
+    let error = catalogue
+        .physical(cast)
+        .expect_err("a correlation that is not an equality stays correlated");
+    assert!(error.to_string().contains("Physical plan does not support"), "{error}");
+}
+
+#[test]
+fn a_dictionary_column_is_grouped_filtered_and_given_as_its_values() {
+    let catalogue = Catalogue::operators();
+    // The cast by a type's name takes its name from `teseladb_names` (D-170).
+    let cast = teseladb_names::SQL_FN_CAST_BY_TYPE_NAME;
+    let m = format!(
+        "(SELECT {cast}(c, 'Dictionary(Int32, Utf8)') AS t, f FROM \
+         (VALUES ('a', 1.0), ('b', 2.0), ('a', 3.0)) AS v(c, f)) AS m"
+    );
+    assert_eq!(
+        sorted(catalogue.rows(&format!("SELECT t, min(f), max(f) FROM {m} GROUP BY t"))),
+        vec!["a|1.0000|3.0000", "b|2.0000|2.0000"]
+    );
+    assert_eq!(catalogue.rows(&format!("SELECT count(*) FROM {m} WHERE t = 'a'")), vec!["2"]);
+    assert_eq!(sorted(catalogue.rows(&format!("SELECT DISTINCT t FROM {m}"))), vec!["a", "b"]);
+    // The groups an ordered limit keeps of a grouped max.
+    let top = format!("SELECT t, max(f) FROM {m} GROUP BY t ORDER BY max(f) DESC LIMIT 1");
+    assert_eq!(catalogue.rows(&top), vec!["a|3.0000"]);
+}
+
+#[test]
+fn the_empty_grouping_set_gives_its_row_even_without_input_rows() {
+    let catalogue = Catalogue::operators();
+    let t = "(VALUES (1), (2), (2)) AS t(x)";
+    let empty = |grouping: &str| {
+        sorted(catalogue.rows(&format!(
+            "SELECT sum(x), count(*), count(x) FROM {t} WHERE x > 5 GROUP BY {grouping}"
+        )))
+    };
+    assert_eq!(empty("GROUPING SETS (())"), vec!["NULL|0|0"]);
+    assert_eq!(empty("ROLLUP(x)"), vec!["NULL|0|0"]);
+    assert_eq!(empty("GROUPING SETS ((x), (), ())"), vec!["NULL|0|0", "NULL|0|0"]);
+    assert_eq!(empty("GROUPING SETS ((x))"), Vec::<String>::new());
+    // With rows, the empty set's row counts them all, and no other row is added.
+    let rollup = format!("SELECT x, count(*), sum(x) FROM {t} GROUP BY ROLLUP(x)");
+    assert_eq!(sorted(catalogue.rows(&rollup)), vec!["1|1|1", "2|2|4", "NULL|3|5"]);
+}
+
+#[test]
+fn two_mark_joins_one_over_the_other_each_keep_their_own_mark() {
+    let catalogue = Catalogue::operators();
+    let vals = "(SELECT * FROM (VALUES (1), (2), (NULL)) AS t(x))";
+    let sql = format!(
+        "SELECT 1 IN (SELECT x FROM {vals} AS a) AS found, 3 IN (SELECT x FROM {vals} AS b) AS unknown, \
+         3 NOT IN (SELECT x FROM {vals} AS c) AS not_unknown"
+    );
+    assert_eq!(catalogue.rows(&sql), vec!["true|NULL|NULL"]);
+}
+
+#[test]
+fn a_subquery_the_optimizer_left_correlated_fails_on_the_first_expression_its_inputs_cannot_plan() {
+    let catalogue = Catalogue::operators();
+    // The outer reference in the lateral subquery's projection is planned before the subquery itself.
+    let error = catalogue
+        .physical("SELECT * FROM (VALUES (42), (84)) AS t(a), LATERAL (SELECT t.a + 1) AS t2(b)")
+        .expect_err("an outer reference in a projection is not decorrelated");
+    assert!(
+        error
+            .to_string()
+            .contains("Physical plan does not support logical expression OuterReferenceColumn"),
+        "{error}"
+    );
+}
+
 fn by_order(a: &Event, b: &Event) -> std::cmp::Ordering {
     a.amount.total_cmp(&b.amount).then(a.ts.cmp(&b.ts)).then(a.id.cmp(&b.id))
 }

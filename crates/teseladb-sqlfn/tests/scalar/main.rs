@@ -287,6 +287,35 @@ fn a_replacement_takes_the_groups_of_each_match_as_the_search_found_them() {
 }
 
 #[test]
+fn a_general_category_is_named_by_its_long_name_as_well_as_by_its_short_one() {
+    use teseladb_sqlfn::scalar::kernels::engine::Regex;
+    let cases = [
+        // pattern, text, whether it matches
+        (r"^[\p{Letter}-]+$", "Düsseldorf-Nord", true),
+        (r"^[\p{Letter}-]+$", "Düsseldorf 2", false),
+        (r"^\p{Uppercase_Letter}", "Москва", true),
+        (r"^\p{uppercase letter}", "москва", false),
+        (r"^\P{Decimal_Number}+$", "abc", true),
+        (r"^\p{^Number}+$", "abc", true),
+        (r"\p{Currency_Symbol}", "5 €", true),
+        (r"^\p{Arabic}+$", "إسرائيل", true),
+        (r"^\p{L}+$", "ñu", true),
+        // An escaped backslash before `p` is a backslash, not a property.
+        (r"\\p{Letter}", r"\p{Letter}", true),
+    ];
+    for (pattern, text, expected) in cases {
+        let regex = Regex::new(pattern).expect("a pattern that compiles");
+        assert_eq!(
+            regex.is_match(text).expect("a search that ends"),
+            expected,
+            "{pattern} on {text}"
+        );
+        assert_eq!(regex.as_str(), pattern, "the pattern is the one written");
+    }
+    assert!(Regex::new(r"\p{Not_A_Category}").is_err(), "an unknown property");
+}
+
+#[test]
 fn a_named_zone_at_the_end_of_a_timestamp_is_read_from_the_zone_database() -> Result<()> {
     let to_timestamp = scalar::datetime::to_timestamp_seconds(&ConfigOptions::default());
     let result = call(

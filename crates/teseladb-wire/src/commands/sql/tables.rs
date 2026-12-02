@@ -51,9 +51,11 @@ pub(super) fn table_of_statement<B: Backend + ?Sized>(
 ) -> Result<SqlTable, CommandError> {
     let ns = Namespace { db: name.database.clone(), coll: name.collection.clone() };
     let Some(entry) = ctx.backend.collection(&ns)? else {
+        // The planner's text for a table it does not find, so the statement's error is the same whichever step
+        // finds the table missing.
         return Err(CommandError::new(
             NAMESPACE_NOT_FOUND,
-            format!("table '{}' not found", name.namespace()),
+            SqlError::Plan(format!("table '{}' not found", name.namespace())).to_string(),
         ));
     };
     // A collection with released windows is read like any other: the fragments over its ranges read the files the

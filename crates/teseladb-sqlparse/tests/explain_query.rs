@@ -35,6 +35,18 @@ fn a_query_in_parentheses_after_explain_is_the_statement_explained() {
 }
 
 #[test]
+fn explain_takes_the_indent_format_of_the_original_s_reader() {
+    // The original's reader takes `FORMAT INDENT`, the plan as indented text, beside TREE and GRAPHVIZ.
+    let statement =
+        Parser::parse_sql(&Dialect, "EXPLAIN FORMAT INDENT SELECT 1").expect("parsed").remove(0);
+    assert_eq!(statement.to_string(), "EXPLAIN FORMAT INDENT SELECT 1");
+    let statement =
+        Parser::parse_sql(&Dialect, "explain format indent select 1").expect("parsed").remove(0);
+    assert_eq!(statement.to_string(), "EXPLAIN FORMAT INDENT SELECT 1");
+    assert!(Parser::parse_sql(&Dialect, "EXPLAIN FORMAT SIDEWAYS SELECT 1").is_err());
+}
+
+#[test]
 fn options_in_parentheses_after_explain_stay_options() {
     let (options, statement) = explained("EXPLAIN (ANALYZE, VERBOSE true) SELECT 1");
     assert_eq!(options, Some(2));

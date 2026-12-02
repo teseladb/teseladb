@@ -69,6 +69,29 @@ fn list_spans(column: &dyn Array) -> Result<ListSpans> {
                 .collect();
             (Rc::clone(list.values()), spans)
         }
+        // A list view keeps the start and the length of each list.
+        DataType::ListView(_) => {
+            let list = column.as_list_view::<i32>();
+            let (offsets, sizes) = (list.value_offsets(), list.value_sizes());
+            let spans = (0..list.len())
+                .map(|row| {
+                    let start = offsets[row] as usize;
+                    span(list.is_valid(row), start, start + sizes[row] as usize)
+                })
+                .collect();
+            (Rc::clone(list.values()), spans)
+        }
+        DataType::LargeListView(_) => {
+            let list = column.as_list_view::<i64>();
+            let (offsets, sizes) = (list.value_offsets(), list.value_sizes());
+            let spans = (0..list.len())
+                .map(|row| {
+                    let start = offsets[row] as usize;
+                    span(list.is_valid(row), start, start + sizes[row] as usize)
+                })
+                .collect();
+            (Rc::clone(list.values()), spans)
+        }
         DataType::Null => (
             Rc::clone(&teseladb_columns::array::new_null_array(&DataType::Null, 0)),
             vec![None; column.len()],
@@ -293,9 +316,11 @@ impl Unnest {
 /// The field of the elements of a list field, nullable: a shorter list of a row is padded with nulls.
 fn element_field(field: &Field) -> Result<Field> {
     let element = match field.data_type() {
-        DataType::List(inner) | DataType::LargeList(inner) | DataType::FixedSizeList(inner, _) => {
-            inner.as_ref().clone()
-        }
+        DataType::List(inner)
+        | DataType::LargeList(inner)
+        | DataType::FixedSizeList(inner, _)
+        | DataType::ListView(inner)
+        | DataType::LargeListView(inner) => inner.as_ref().clone(),
         DataType::Null => Field::new(field.name(), DataType::Null, true),
         other => return Err(SqlError::Internal(format!("UNNEST of a column of type {other}"))),
     };
@@ -431,7 +456,8 @@ impl Operator for Unnest {
 mod tests {
     use teseladb_columns::account::MemoryAccount;
     use teseladb_columns::array::{
-        FixedSizeListArray, Int64Array, LargeListArray, StringArray, StructArray,
+        FixedSizeListArray, Int64Array, LargeListArray, LargeListViewArray, ListViewArray,
+        StringArray, StructArray,
     };
     use teseladb_columns::buffer::NullBuffer;
     use teseladb_columns::datatypes::{Fields, Int64Type};
@@ -503,6 +529,29 @@ mod tests {
         .expect("a batch");
         let unnest = Unnest::new(vec![0], Vec::new(), false, false, element_schema("f"));
         assert_eq!(rows(unnest, batch), vec!["4", "5", "6", "NULL"]);
+    }
+
+    #[test]
+    fn list_views_give_a_row_per_element() {
+        let view: ArrayRef = Rc::new(ListViewArray::from_iter_primitive::<Int64Type, _, _>(vec![
+            Some(vec![Some(1), Some(2)]),
+            None,
+            Some(vec![Some(3)]),
+        ]));
+        let large: ArrayRef =
+            Rc::new(LargeListViewArray::from_iter_primitive::<Int64Type, _, _>(vec![
+                Some(vec![Some(4)]),
+                Some(vec![]),
+                Some(vec![Some(5), None]),
+            ]));
+        for (column, expected) in [(view, vec!["1", "2", "3"]), (large, vec!["4", "5", "NULL"])] {
+            let field = Field::new("v", column.data_type().clone(), true);
+            assert_eq!(element_field(&field).expect("an element").data_type(), &DataType::Int64);
+            let batch = RecordBatch::try_new(Rc::new(Schema::new(vec![field])), vec![column])
+                .expect("a batch");
+            let unnest = Unnest::new(vec![0], Vec::new(), false, false, element_schema("v"));
+            assert_eq!(rows(unnest, batch), expected);
+        }
     }
 
     #[test]

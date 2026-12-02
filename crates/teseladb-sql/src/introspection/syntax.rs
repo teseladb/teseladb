@@ -118,6 +118,41 @@ fn catalogue_names(statement: &Statement) -> Vec<(String, String, bool)> {
     tables.0
 }
 
+/// Whether `statement` reads a table that is not one of the catalogue's: one under another schema than
+/// `pg_catalog` and `information_schema`, or written alone with a name the catalogue's tables do not have (theirs
+/// start with `pg_`).
+fn reads_other_tables(statement: &Statement) -> bool {
+    struct Other(bool);
+    impl Visitor for Other {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            let catalogue = |name: &ObjectName| {
+                let parts: Vec<String> = name
+                    .0
+                    .iter()
+                    .map(|ObjectNamePart::Identifier(ident)| ident.value.to_ascii_lowercase())
+                    .collect();
+                match parts.as_slice() {
+                    [table] => table.starts_with("pg_"),
+                    [schema, _] => schema == PG_CATALOG || schema == INFORMATION_SCHEMA,
+                    _ => false,
+                }
+            };
+            // A function in `FROM` (`generate_series(1, 3) AS i`) reads no table.
+            if let TableFactor::Table { name, args: None, .. } = factor
+                && !catalogue(name)
+            {
+                self.0 = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut other = Other(false);
+    let _ = statement.visit(&mut other);
+    other.0
+}
+
 /// The tables written without schema in `statement` whose columns a rewrite reads as the catalogue's (`pg_index`,
 /// the tables of [`LIST_COLUMNS`] and those with a boolean column) or that a rewrite takes as having no rows
 /// ([`ALWAYS_EMPTY`]): if the session database has a collection of one of those names, the statement is normalized
@@ -152,6 +187,8 @@ struct CatalogueReads {
     tables: Vec<(String, String)>,
     /// The names written without schema that are the session database's own collections, not the catalogue's.
     shadowed: Vec<String>,
+    /// Whether the statement reads a table that is not the catalogue's: a collection.
+    reads_collection: bool,
 }
 
 impl CatalogueReads {
@@ -167,7 +204,8 @@ impl CatalogueReads {
                 tables.push((table, qualifier));
             }
         }
-        Self { tables, shadowed: collections }
+        let reads_collection = !collections.is_empty() || reads_other_tables(statement);
+        Self { tables, shadowed: collections, reads_collection }
     }
 
     /// Whether `table`, written without schema, is the session database's own collection.
@@ -245,7 +283,7 @@ fn rewrite(expr: &Expr, reads: &CatalogueReads) -> Option<Expr> {
         Expr::Function(function) => {
             let name = last_part(&function.name)?;
             match &function.args {
-                FunctionArguments::None => session_word(&name),
+                FunctionArguments::None => session_word(&name, reads),
                 FunctionArguments::List(list) => call(&function.name, &name, &list.args),
                 FunctionArguments::Subquery(query) if name == "array" => array_of(query),
                 FunctionArguments::Subquery(_) => None,
@@ -319,10 +357,11 @@ fn composite_fields(root: &Expr, chain: &[AccessExpr]) -> Option<Expr> {
     changed.then(|| Expr::CompoundFieldAccess { root: Box::new(root.clone()), access_chain })
 }
 
-/// `user` and `current_catalog`, written without parentheses.
-fn session_word(word: &str) -> Option<Expr> {
+/// `user` and `current_catalog`, written without parentheses. In a statement over a collection `user` is left as
+/// it is, which the planner reads as the collection's field `user`, as the original does.
+fn session_word(word: &str, reads: &CatalogueReads) -> Option<Expr> {
     match word.to_ascii_lowercase().as_str() {
-        "user" => parsed("current_user"),
+        "user" if !reads.reads_collection => parsed("current_user"),
         "current_catalog" => parsed("current_database()"),
         _ => None,
     }
@@ -714,6 +753,18 @@ mod tests {
         let sql = "SELECT o.user[1], o.current_catalog[1] FROM orders o";
         assert_eq!(normalized(sql), written(sql));
         assert_eq!(normalized("SELECT user"), written("SELECT current_user"));
+        assert_eq!(
+            normalized("SELECT user FROM pg_catalog.pg_class"),
+            written("SELECT current_user FROM pg_catalog.pg_class")
+        );
+    }
+
+    #[test]
+    fn user_alone_in_a_statement_over_a_collection_is_the_collections_field() {
+        // As the planner reads a word without parentheses that names no function: the column of that name.
+        for sql in ["SELECT user FROM t_with_user", "SELECT * FROM t WHERE user = 'foo'"] {
+            assert_eq!(normalized(sql), written(sql), "{sql}");
+        }
     }
 
     #[test]

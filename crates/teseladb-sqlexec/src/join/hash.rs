@@ -353,9 +353,13 @@ impl HashJoin {
             columns.iter().map(|&column| batch.column(column).clone()).collect();
         let rows = self.converter.convert_columns(&arrays)?;
         let hashes = rows.iter().map(|row| keyed.bytes(row.data())).collect();
-        // A null key matches nothing, unless nulls are equal: the row format then compares them as equal bytes.
+        // A null key matches nothing, unless nulls are equal: the row format then compares them as equal bytes. The
+        // nulls are the logical ones: a column of the Null type has no validity buffer and is null all the same.
+        let nulls: Vec<_> = arrays.iter().map(|array| array.logical_nulls()).collect();
         let valid = (0..batch.num_rows())
-            .map(|row| self.null_equal || arrays.iter().all(|array| array.is_valid(row)))
+            .map(|row| {
+                self.null_equal || nulls.iter().all(|n| n.as_ref().is_none_or(|n| n.is_valid(row)))
+            })
             .collect();
         Ok((rows, hashes, valid))
     }

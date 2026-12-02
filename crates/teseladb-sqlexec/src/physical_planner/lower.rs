@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use teseladb_columns::array::{ArrayRef, RecordBatch};
 use teseladb_columns::compute::cast;
-use teseladb_columns::datatypes::{Field, FieldRef, Schema, SchemaRef};
+use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use teseladb_columns::record_batch::RecordBatchOptions;
 use teseladb_sqlplan::common::tree_node::{TreeNode, TreeNodeRecursion};
 use teseladb_sqlplan::common::{
@@ -23,7 +23,7 @@ use teseladb_sqlplan::expr::physical_planning_context::{
 use teseladb_sqlplan::expr::utils::generate_sort_key;
 use teseladb_sqlplan::expr::{
     Aggregate, EmptyRelation, Expr, FetchType, Filter, Join, Limit, LimitEffect, LogicalPlan,
-    Projection, SkipType, Sort, Subquery, TableScan, Unnest, Values, Window, WindowFrame,
+    Operator, Projection, SkipType, Sort, Subquery, TableScan, Unnest, Values, Window, WindowFrame,
     WindowFrameBound, WindowFrameUnits,
 };
 
@@ -36,7 +36,7 @@ use crate::aggregate::AggregateMode;
 use crate::join::{BuildSide, JoinType, broadcasts_build, choose_build_side};
 use crate::operator::Batch;
 use crate::physical_expr::aggregate::LoweredAggregateBuilder;
-use crate::physical_expr::expressions::{Column, Literal};
+use crate::physical_expr::expressions::{BinaryExpr, Column, Literal, NotExpr};
 use crate::physical_expr::window::{
     PlainAggregateWindowExpr, SlidingAggregateWindowExpr, StandardWindowExpr, WindowExpr,
 };
@@ -59,6 +59,70 @@ pub fn create_physical_plan(plan: &LogicalPlan, ranges: Ranges<'_>) -> Result<Ph
 struct Lowering<'a> {
     ranges: Ranges<'a>,
     props: ExecutionProps,
+}
+
+/// The column that tells the rows opening the groups of the empty grouping sets from the input's rows.
+const EMPTY_SET_ROW: &str = "__empty_set_row";
+
+/// The expanded rows of an aggregation by grouping sets (`expanded`, the set's number last) with, after them, one
+/// row per empty set in `numbers`: nulls and that set's number. The empty set's group then exists without input rows,
+/// as SQL wants it (one row, with the aggregates of no rows); a last column, true on those rows, keeps them out of
+/// the aggregates. The input is read once.
+fn with_empty_set_rows(expanded: PhysicalPlan, numbers: &[u64]) -> Result<PhysicalPlan> {
+    let id = expanded.schema.fields().len() - 1;
+    let mut fields: Vec<FieldRef> = expanded
+        .schema
+        .fields()
+        .iter()
+        .map(|field| Rc::new(Field::new(field.name(), field.data_type().clone(), true)))
+        .collect();
+    fields.push(Rc::new(Field::new(EMPTY_SET_ROW, DataType::Boolean, false)));
+    let schema = Rc::new(Schema::new(fields));
+    let mut exprs: Vec<(Rc<dyn PhysicalExpr>, String)> = expanded
+        .schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            let column: Rc<dyn PhysicalExpr> = Rc::new(Column::new(field.name(), index));
+            (column, field.name().clone())
+        })
+        .collect();
+    exprs
+        .push((Rc::new(Literal::new(ScalarValue::Boolean(Some(false)))), EMPTY_SET_ROW.to_owned()));
+    let rows = expanded.rows;
+    let input = node(OperatorSpec::Projection { exprs }, vec![expanded], Rc::clone(&schema), rows);
+    let count = numbers.len();
+    let columns = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            if index == id {
+                let ids = numbers
+                    .iter()
+                    .map(|&number| ScalarValue::UInt64(Some(number)).cast_to(field.data_type()))
+                    .collect::<Result<Vec<_>>>()?;
+                ScalarValue::iter_to_array(ids)
+            } else if index == id + 1 {
+                ScalarValue::Boolean(Some(true)).to_array_of_size(count)
+            } else {
+                Ok(teseladb_columns::array::new_null_array(field.data_type(), count))
+            }
+        })
+        .collect::<Result<Vec<ArrayRef>>>()?;
+    let batch = RecordBatch::try_new_with_options(
+        Rc::clone(&schema),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(count)),
+    )?;
+    let opening = node(
+        OperatorSpec::Values { schema: Rc::clone(&schema), batches: vec![batch] },
+        Vec::new(),
+        Rc::clone(&schema),
+        count as u64,
+    );
+    Ok(node(OperatorSpec::Union, vec![input, opening], schema, rows.saturating_add(count as u64)))
 }
 
 /// The uncorrelated scalar subqueries in the expressions of `plan`, without going into the subqueries.
@@ -226,9 +290,15 @@ impl Lowering<'_> {
             }
             LogicalPlan::SubqueryAlias(alias) => self.lower(&alias.input, ctx),
             LogicalPlan::Unnest(unnest) => self.unnest(unnest, ctx),
-            LogicalPlan::Subquery(_) => Err(SqlError::NotImplemented(
-                "a correlated subquery the optimizer could not turn into a join".into(),
-            )),
+            // A subquery the optimizer left correlated has no operator. Its input is planned first, as the
+            // original plans the inputs of a node before the node, so an expression of it that has no physical
+            // form (an outer reference) is the error, and the same error as the original's.
+            LogicalPlan::Subquery(subquery) => {
+                self.lower(&subquery.subquery, ctx)?;
+                Err(SqlError::NotImplemented(
+                    "Physical plan does not support undecorrelated Subquery".into(),
+                ))
+            }
             LogicalPlan::RecursiveQuery(_) => {
                 Err(SqlError::NotImplemented("recursive queries have no operator".into()))
             }
@@ -530,7 +600,15 @@ impl Lowering<'_> {
             .map(|(expr, field)| Ok((self.expr(expr, in_df, ctx)?, field.name().clone())))
             .collect::<Result<Vec<_>>>()?;
         let mut input = input;
+        let mut marker = None;
         if let Some(sets) = grouping_sets {
+            // The numbers of the empty sets, whose group exists even without input rows.
+            let empty_sets: Vec<u64> = sets
+                .iter()
+                .zip(crate::expand::set_numbers(&sets)?)
+                .filter(|(set, _)| set.iter().all(|&left_out| left_out))
+                .map(|(_, number)| number)
+                .collect();
             // The rows go out once per set with its keys and its number, and the aggregation groups by those.
             let width = input.schema.fields().len();
             let id = out.field(group_by.len());
@@ -547,6 +625,10 @@ impl Lowering<'_> {
             fields.push(Rc::new(Field::new(id.name(), id.data_type().clone(), false)));
             let rows = input.rows;
             input = node(op, vec![input], Rc::new(Schema::new(fields)), rows);
+            if !empty_sets.is_empty() {
+                input = with_empty_set_rows(input, &empty_sets)?;
+                marker = Some(input.schema.fields().len() - 1);
+            }
             group_by = (0..=group_by.len())
                 .map(|key| {
                     let name = input.schema.field(width + key).name().clone();
@@ -563,6 +645,23 @@ impl Lowering<'_> {
                     .build()?;
             aggregates.push(lowered.aggregate);
             filters.push(lowered.filter);
+        }
+        if let Some(marker) = marker {
+            // The rows that only open the groups of the empty sets reach no aggregate.
+            let real: Rc<dyn PhysicalExpr> =
+                Rc::new(NotExpr::new(Rc::new(Column::new(EMPTY_SET_ROW, marker))));
+            filters = filters
+                .into_iter()
+                .map(|filter| {
+                    Some(match filter {
+                        Some(filter) => {
+                            Rc::new(BinaryExpr::new(filter, Operator::And, Rc::clone(&real)))
+                                as Rc<dyn PhysicalExpr>
+                        }
+                        None => Rc::clone(&real),
+                    })
+                })
+                .collect();
         }
         let mut fields = expr_fields(&group_by, &input.schema)?;
         fields.extend(aggregates.iter().map(|aggregate| aggregate.field()));
