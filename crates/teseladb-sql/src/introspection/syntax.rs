@@ -514,32 +514,34 @@ fn cast(inner: &Expr, data_type: &SqlType) -> Option<Expr> {
 }
 
 /// A cast to a list type. A text that writes a list (`'{1,2}'::int[]`) is that list, its elements cast as the type
-/// says; any other value keeps a cast whose elements are numbers, dates or booleans (the cast converts them), and
-/// drops one to a list of texts or of the catalogue's types, as its value already is that list.
+/// says, or kept as texts for a list of texts. Any other value keeps its cast to a list of SQL's types, texts too (the
+/// cast gives the list that type, `[]::text[]` a list of texts and not of nulls), and drops one to a list of the
+/// catalogue's own types (`name[]`, `regclass[]`), which the planner does not know and whose values already are
+/// lists of texts.
 fn array_cast(inner: &Expr, element: &ArrayElemTypeDef, data_type: &SqlType) -> Option<Expr> {
     let (ArrayElemTypeDef::AngleBracket(element)
     | ArrayElemTypeDef::SquareBracket(element, _)
     | ArrayElemTypeDef::Qualified(element, _)) = element;
-    let texts = matches!(
-        element.as_ref(),
-        SqlType::Text
-            | SqlType::TinyText
-            | SqlType::MediumText
-            | SqlType::LongText
-            | SqlType::String(_)
-            | SqlType::Char(_)
-            | SqlType::Character(_)
-            | SqlType::CharVarying(_)
-            | SqlType::CharacterVarying(_)
-            | SqlType::Varchar(_)
-            | SqlType::Nvarchar(_)
-            | SqlType::Custom(..)
-            | SqlType::Regclass
-    );
+    let catalogue = matches!(element.as_ref(), SqlType::Custom(..) | SqlType::Regclass);
+    let texts = catalogue
+        || matches!(
+            element.as_ref(),
+            SqlType::Text
+                | SqlType::TinyText
+                | SqlType::MediumText
+                | SqlType::LongText
+                | SqlType::String(_)
+                | SqlType::Char(_)
+                | SqlType::Character(_)
+                | SqlType::CharVarying(_)
+                | SqlType::CharacterVarying(_)
+                | SqlType::Varchar(_)
+                | SqlType::Nvarchar(_)
+        );
     if let Some(list) = list_literal_of_texts(inner) {
         return if texts { parsed(&list) } else { parsed(&format!("CAST({list} AS {data_type})")) };
     }
-    texts.then(|| inner.clone())
+    catalogue.then(|| inner.clone())
 }
 
 /// A text that writes a list in the protocol's form (`'{1,2}'`) as the list of its elements as texts.
@@ -884,9 +886,20 @@ mod tests {
     }
 
     #[test]
-    fn an_array_cast_is_dropped_and_user_is_the_sessions_user() {
-        assert_eq!(normalized("SELECT array[$1]::text[]"), written("SELECT ARRAY[$1]"));
+    fn an_array_cast_to_the_catalogues_types_is_dropped_and_user_is_the_sessions_user() {
+        assert_eq!(normalized("SELECT array[$1]::name[]"), written("SELECT ARRAY[$1]"));
+        assert_eq!(normalized("SELECT a::regclass[] FROM t"), written("SELECT a FROM t"));
         assert_eq!(normalized("SELECT user"), written("SELECT current_user"));
+    }
+
+    #[test]
+    fn a_cast_to_a_list_of_texts_stays_so_the_list_has_that_type() {
+        // The original's array_reverse.slt: `[]::text[]` is a list of texts; without its cast it is a list of nulls.
+        for kept in
+            ["SELECT []::text[]", "SELECT array[$1]::text[]", "SELECT CAST(a AS VARCHAR[]) FROM t"]
+        {
+            assert_eq!(normalized(kept), written(kept));
+        }
     }
 
     #[test]
@@ -1285,7 +1298,7 @@ mod tests {
     #[test]
     fn a_cast_to_a_list_of_texts_of_an_empty_written_list_or_a_number_and_an_unqualified_type() {
         assert_eq!(normalized("SELECT '{}'::text[]"), written("SELECT make_array()"));
-        assert_eq!(normalized("SELECT 5::text[]"), written("SELECT 5"));
+        assert_eq!(normalized("SELECT 5::text[]"), written("SELECT 5::text[]"));
         // A quoted name of the protocol's types without its schema is a type of that name, which the planner plans
         // or refuses; under `pg_catalog` it is the protocol's.
         let unqualified = "SELECT a::\"int4\" FROM t";
