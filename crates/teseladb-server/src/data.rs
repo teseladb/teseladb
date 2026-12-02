@@ -701,8 +701,6 @@ pub struct DataCore {
     flushes_asked: [u64; 6],
     /// Since when each replica has waited for a snapshot with none on its way.
     unserved: BTreeMap<GroupId, Nanos>,
-    /// Since when each replica has waited for a snapshot no replica serves.
-    stale: BTreeMap<GroupId, Nanos>,
     /// The core changes of this core's ranges (007 FR-011).
     relocations: Relocations,
     /// Backups and restores of the ranges this core leads (007 FR-021).
@@ -763,7 +761,6 @@ impl DataCore {
             idle: IdleFlush::default(),
             flushes_asked: [0; 6],
             unserved: BTreeMap::new(),
-            stale: BTreeMap::new(),
             relocations: Relocations::new(core, PathBuf::from("relocate"), Hosting::default()),
             backups: Backups::new(PathBuf::from("backup"), 0),
             backup_clients: BTreeMap::new(),
@@ -2073,20 +2070,13 @@ impl DataCore {
         }
         self.backups.tick(now);
         self.fetch_unserved(core, now);
-        self.stale.retain(|g, _| core.awaited_snapshot(*g).is_some());
+        // The replica keeps the snapshot as its own without its data, votes and appends meanwhile,
+        // and asks the leader for a newer one with each round of entries until one comes (007
+        // FR-012). It cannot open again from its log instead: its snapshot is on disk and the log
+        // below it is gone, so a reopened group restores the same snapshot (the fallback that
+        // tried it was never reached: `close_group` refuses a group with its own snapshot).
         for g in self.transfers.take_stale() {
             core.reject_awaited(g);
-            // The replica keeps the snapshot as its own without its data, votes and appends
-            // meanwhile, and asks the leader for a newer one with each round of entries. If none
-            // comes, it opens again from its log after a while: no replica will ever serve the
-            // one it waits for.
-            let since = *self.stale.entry(g).or_insert(now);
-            if now.saturating_since(since) >= UNSERVED_FETCH && core.close_group(g).is_ok() {
-                self.stale.remove(&g);
-                self.host.remove_range(g);
-                self.replicas.hold(g);
-                self.replicas.release(g);
-            }
         }
     }
 
@@ -2322,6 +2312,35 @@ impl DataCore {
     ) {
         let lsm = self.lsm.clone();
         self.transfers.on_fetch(core, &mut lsm.borrow_mut(), from, f, now);
+    }
+
+    /// The other core of the node that serves a request for a piece of range `g`'s export that
+    /// reached this core, which does not run the range (007 FR-011: a request reaches the core of
+    /// the asker's number, and while a range moves its replicas may run on different cores of
+    /// different nodes).
+    pub fn fetch_holder(&self, core: &MultiRaftCore<CoreSm>, g: GroupId) -> Option<u16> {
+        if core.state_machine(g).is_some() {
+            return None;
+        }
+        self.holder(g)
+    }
+
+    /// [`DataCore::on_fetch`] for a request that core `via` of the node received: the answers go
+    /// back through it ([`DataCore::take_relayed`]).
+    pub fn on_fetch_for(
+        &mut self,
+        core: &mut MultiRaftCore<CoreSm>,
+        from: (NodeId, u64),
+        (f, via): (Fetch, u16),
+        now: Nanos,
+    ) {
+        let lsm = self.lsm.clone();
+        self.transfers.on_fetch_for(core, &mut lsm.borrow_mut(), from, f, via, now);
+    }
+
+    /// The answers to requests another core of the node received, with that core.
+    pub fn take_relayed(&mut self) -> Vec<(u16, (NodeId, u64), Bytes)> {
+        self.transfers.take_relayed()
     }
 
     /// Whether the runtime sends the pieces of exported files itself (012 FR-026).
@@ -2739,6 +2758,28 @@ mod tests {
         assert_eq!(asked, vec![NodeId(9)]);
     }
 
+    /// A request for a piece of a range's export reaches the core of the asker's number; when the
+    /// node runs the range on another core (archive-release run arc4a: range 25 on core 1 of one
+    /// node and on core 2 of the others), that core serves it.
+    #[test]
+    fn a_piece_asked_of_a_core_without_the_range_goes_to_the_core_that_runs_it() {
+        let (mut core, d) = setup(&[1]);
+        let hosting = Hosting::default();
+        let mut d = d.with_relocations("relocate".into(), hosting.clone(), false);
+        d.poll(&mut core, (Nanos::ZERO, 0));
+        let other = GroupId(G.0 + 7);
+        assert_eq!(d.fetch_holder(&core, other), None, "no core runs it");
+        hosting.add(other, 3);
+        assert_eq!(d.fetch_holder(&core, other), Some(3));
+        // While two cores hold it (a move under way), the core it reached answers as before.
+        hosting.add(other, 4);
+        assert_eq!(d.fetch_holder(&core, other), None);
+        // A range this core runs is served here.
+        assert!(core.state_machine(G).is_some());
+        hosting.add(G, 3);
+        assert_eq!(d.fetch_holder(&core, G), None);
+    }
+
     #[test]
     fn a_replica_no_snapshot_reaches_asks_for_its_range_and_the_stale_answers_are_rejected() {
         let (mut core, mut d, _disk) = setup_disk(&[1, 2]);
@@ -2753,11 +2794,11 @@ mod tests {
         // The other replica applied a split since: no replica serves it.
         answer_forward(&mut core, &mut d, &FetchReply::Stale.encode(), t1);
         d.poll(&mut core, (t1, 0));
-        assert!(core.state_machine(G).is_some(), "not closed before UNSERVED_FETCH");
-        assert_eq!(d.stale.get(&G), Some(&t1), "rejected since now");
-        // The core does not wait for that snapshot: the rejection is forgotten.
+        // The replica stays open and goes on waiting for a snapshot: nothing was parked, so
+        // nothing is rejected, and it asks again later.
         d.poll(&mut core, (t1 + FETCH_RETRY, 0));
-        assert!(d.stale.is_empty());
+        assert!(core.state_machine(G).is_some_and(StateMachine::needs_snapshot));
+        assert!(core.awaited_snapshot(G).is_none());
     }
 
     #[test]

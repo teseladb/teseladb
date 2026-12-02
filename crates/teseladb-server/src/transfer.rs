@@ -89,10 +89,29 @@ enum Tag {
     Write(u64),
     /// Opening an exported file of the export of `key` with this serial.
     Open(ExportKey, u64),
-    /// Reading a piece of export `key` (`serial`) for request `req` of `from`.
-    Read { from: NodeId, req: u64, key: ExportKey, serial: u64, file: u32, offset: u64 },
+    /// Reading a piece of export `key` (`serial`) for request `req` of `from`, answered as `reply`
+    /// says.
+    Read {
+        from: NodeId,
+        req: u64,
+        reply: Reply,
+        key: ExportKey,
+        serial: u64,
+        file: u32,
+        offset: u64,
+    },
     /// Closing or removing what is no longer needed.
     Cleanup,
+}
+
+/// How a request for a piece is answered: by this core, on its connection to the node that asked,
+/// or through core `.0` of the node, which received it without holding the range (007 FR-011:
+/// a request reaches the core of the asker's number, and the replicas of a range may run on
+/// different cores of different nodes while one moves).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reply {
+    Direct,
+    Via(u16),
 }
 
 enum SinkState {
@@ -183,6 +202,9 @@ pub struct Transfers {
     /// Every node reads range format 8: a replica that waits asks its source for the last entry
     /// the export holds (007 FR-039). Off while a node of 0.2.2 may be the source.
     stated: bool,
+    /// Answers to requests another core of the node received: `(that core, (asker, request),
+    /// answer)`, for that core to send.
+    relayed: Vec<(u16, (NodeId, u64), Bytes)>,
 }
 
 fn not_ready() -> Bytes {
@@ -213,6 +235,7 @@ impl Transfers {
             file_sends: false,
             files_out: Vec::new(),
             stated: false,
+            relayed: Vec::new(),
         }
     }
 
@@ -502,10 +525,56 @@ impl Transfers {
         &mut self,
         core: &mut MultiRaftCore<CoreSm>,
         lsm: &mut Lsm,
-        (from, req): (NodeId, u64),
+        from: (NodeId, u64),
         f: Fetch,
         now: Nanos,
     ) {
+        self.serve(core, lsm, (from, Reply::Direct), f, now);
+    }
+
+    /// [`Transfers::on_fetch`] for a request that core `via` of the node received without
+    /// holding the range: the answers go back through that core ([`Transfers::take_relayed`]),
+    /// which sends them on the connection the request came by.
+    pub fn on_fetch_for(
+        &mut self,
+        core: &mut MultiRaftCore<CoreSm>,
+        lsm: &mut Lsm,
+        from: (NodeId, u64),
+        f: Fetch,
+        via: u16,
+        now: Nanos,
+    ) {
+        self.serve(core, lsm, (from, Reply::Via(via)), f, now);
+    }
+
+    /// The answers to requests other cores of the node received, since the last call, with the
+    /// core each goes back through: `(core, (asker, request), answer)`.
+    pub fn take_relayed(&mut self) -> Vec<(u16, (NodeId, u64), Bytes)> {
+        std::mem::take(&mut self.relayed)
+    }
+
+    /// Answers request `req` of `from` with `body`, as `reply` says.
+    fn answer(
+        &mut self,
+        core: &mut MultiRaftCore<CoreSm>,
+        ((from, req), reply): ((NodeId, u64), Reply),
+        body: Bytes,
+    ) {
+        match reply {
+            Reply::Direct => core.answer_forward(from, req, body),
+            Reply::Via(via) => self.relayed.push((via, (from, req), body)),
+        }
+    }
+
+    fn serve(
+        &mut self,
+        core: &mut MultiRaftCore<CoreSm>,
+        lsm: &mut Lsm,
+        asker: ((NodeId, u64), Reply),
+        f: Fetch,
+        now: Nanos,
+    ) {
+        let ((from, req), reply) = asker;
         let key = (from, f.group, f.index);
         // A replica that waits for a snapshot has nothing of its range to give.
         let applied = core.state_machine(f.group).and_then(CoreSm::range).filter(|sm| {
@@ -517,7 +586,7 @@ impl Transfers {
             (sm.applied_index(), sm.snapshot_floor(), sm.intervals())
         });
         let Some((applied, floor, intervals)) = applied else {
-            core.answer_forward(from, req, not_ready());
+            self.answer(core, asker, not_ready());
             return;
         };
         // A snapshot from before the range's last split is never served (D-067): the export is
@@ -526,7 +595,7 @@ impl Transfers {
         // Index 0 is a range as its split left it (a replica that never applied its parent's
         // cut, 007): only one that applied nothing of its own log has it.
         if f.index < floor || (f.index == 0 && applied > 0) {
-            core.answer_forward(from, req, Bytes::from_vec(FetchReply::Stale.encode()));
+            self.answer(core, asker, Bytes::from_vec(FetchReply::Stale.encode()));
             return;
         }
         // A request for the first piece with no export yet, or after an earlier one ended,
@@ -554,20 +623,20 @@ impl Transfers {
                 };
                 self.sources.insert(key, source);
             }
-            core.answer_forward(from, req, not_ready());
+            self.answer(core, asker, not_ready());
             return;
         }
         let source = self.sources.get_mut(&key).expect("checked above");
         source.touched = now;
         let SourceState::Ready(files) = &source.state else {
-            core.answer_forward(from, req, not_ready());
+            self.answer(core, asker, not_ready());
             return;
         };
         let Some((id, r)) = files.get(f.file as usize) else {
             // A file of the tail, from memory.
             let at = f.file as usize - files.len();
             let Some(whole) = source.tail.get(at) else {
-                core.answer_forward(from, req, not_ready());
+                self.answer(core, asker, not_ready());
                 return;
             };
             let start = (f.offset as usize).min(whole.len());
@@ -584,14 +653,15 @@ impl Transfers {
                 size,
                 data,
             };
-            core.answer_forward(from, req, Bytes::from_vec(FetchReply::Chunk(c).encode()));
+            self.answer(core, asker, Bytes::from_vec(FetchReply::Chunk(c).encode()));
             if last {
                 self.drop_source(key);
             }
             return;
         };
         let len = r.size.saturating_sub(f.offset).min(CHUNK_BYTES as u64) as u32;
-        if self.file_sends && len > 0 && len <= MAX_FILE_SEND {
+        // The runtime sends a piece on this core's connection: only for a request that came by it.
+        if self.file_sends && reply == Reply::Direct && len > 0 && len <= MAX_FILE_SEND {
             let c = Chunk {
                 range: f.group,
                 index: f.index,
@@ -613,8 +683,8 @@ impl Transfers {
             self.files_out.push((from, send));
             return;
         }
-        let tag =
-            Tag::Read { from, req, key, serial: source.serial, file: f.file, offset: f.offset };
+        let (serial, file, offset) = (source.serial, f.file, f.offset);
+        let tag = Tag::Read { from, req, reply, key, serial, file, offset };
         let op = IoOp::ReadAt { file: *id, offset: f.offset, len, token: req };
         self.ops.push_back((op, tag));
     }
@@ -806,12 +876,12 @@ impl Transfers {
             Tag::Cleanup => {}
             Tag::Write(serial) => self.written(core, lsm, serial, ok, now),
             Tag::Open(key, serial) => self.opened(key, serial, ok),
-            Tag::Read { from, req, key, serial, file, offset } => {
+            Tag::Read { from, req, reply, key, serial, file, offset } => {
                 let data = match done {
                     IoDone::Read { data: Ok(d), .. } => Some(d.to_vec()),
                     _ => None,
                 };
-                self.read(core, (from, req), (key, serial), (file, offset), data);
+                self.read(core, ((from, req), reply), (key, serial), (file, offset), data);
             }
         }
     }
@@ -867,7 +937,7 @@ impl Transfers {
     fn read(
         &mut self,
         core: &mut MultiRaftCore<CoreSm>,
-        (from, req): (NodeId, u64),
+        asker: ((NodeId, u64), Reply),
         (key, serial): (ExportKey, u64),
         (file, offset): (u32, u64),
         data: Option<Vec<u8>>,
@@ -883,7 +953,7 @@ impl Transfers {
                 (group, files, tail, data)
             }
             _ => {
-                core.answer_forward(from, req, not_ready());
+                self.answer(core, asker, not_ready());
                 return;
             }
         };
@@ -899,7 +969,7 @@ impl Transfers {
             size,
             data,
         };
-        core.answer_forward(from, req, Bytes::from_vec(FetchReply::Chunk(c).encode()));
+        self.answer(core, asker, Bytes::from_vec(FetchReply::Chunk(c).encode()));
     }
 }
 
@@ -1012,6 +1082,10 @@ mod tests {
         fail_ingest: bool,
         /// Directories of the files created under the transfer directory, and those removed.
         dirs: (BTreeSet<PathBuf>, BTreeSet<PathBuf>),
+        /// The requests of other nodes reach this core through core `relay` of its node, which
+        /// does not hold the range (its runner's core changed, 007 FR-011): this core answers
+        /// them through that one.
+        relay: Option<u16>,
     }
 
     fn key(i: u32) -> Vec<u8> {
@@ -1095,6 +1169,7 @@ mod tests {
             fault: Fault::None,
             fail_ingest: false,
             dirs: (BTreeSet::new(), BTreeSet::new()),
+            relay: None,
         };
         s.io(Nanos::ZERO);
         s
@@ -1210,12 +1285,31 @@ mod tests {
             moved = true;
             let Ok(Request::Fetch(fetch)) = Request::decode(&f.body) else { panic!("a fetch") };
             let lsm = from.lsm.clone();
-            from.t.on_fetch(&mut from.core, &mut lsm.borrow_mut(), (f.from, f.req), fetch, now);
+            let asker = (f.from, f.req);
+            match from.relay {
+                None => from.t.on_fetch(&mut from.core, &mut lsm.borrow_mut(), asker, fetch, now),
+                Some(via) => {
+                    let mut lsm = lsm.borrow_mut();
+                    from.t.on_fetch_for(&mut from.core, &mut lsm, asker, fetch, via, now);
+                }
+            }
+        }
+        // What the core a request came through does with the answers relayed to it: it sends them
+        // on its own connection, as answers to the requests it received.
+        for (via, (_, req), body) in from.t.take_relayed() {
+            moved = true;
+            assert_eq!(Some(via), from.relay, "relayed through the core it came through");
+            let hlc = Some(from.core.answer_clock());
+            to.core.on_peer_message(me, PeerFrame::ForwardResp { req, hlc, body }, now);
         }
         // What a runtime that sends files does (012 FR-026): it reads the piece and sends it
         // behind its head, or the fallback when the read fails.
         let mut sends = Vec::new();
         from.t.take_file_sends(&mut sends);
+        assert!(
+            from.relay.is_none() || sends.is_empty(),
+            "a piece of a relayed request went on this core's connection, to a core that never asked"
+        );
         for (_, send) in sends {
             moved = true;
             let read =
@@ -1240,6 +1334,11 @@ mod tests {
             );
         }
         for (_, frame) in acts.send {
+            // An answer this core sends on its own connection reaches a core of the asker that
+            // never asked: lost.
+            if from.relay.is_some() && matches!(frame, PeerFrame::ForwardResp { .. }) {
+                continue;
+            }
             // Only forwards and their answers matter here, not the range's own Raft.
             if matches!(frame, PeerFrame::Forward { .. } | PeerFrame::ForwardResp { .. }) {
                 moved = true;
@@ -1305,6 +1404,30 @@ mod tests {
         assert_eq!(src.t.exports(), 0);
         assert!(src.left_dirs().is_empty(), "{:?}", src.left_dirs());
         assert!(dst.left_dirs().is_empty(), "{:?}", dst.left_dirs());
+    }
+
+    /// A node runs the range on another core than the one the asking replica's requests reach
+    /// (archive-release run arc4a: range 25 on core 1 of one node and core 2 of the others; every
+    /// request for its data reached core 1 of the others, which answered "not ready" for good).
+    /// The core that holds it serves the pieces, and its answers go back through the core the
+    /// requests came through, read here even where the runtime sends files: the runtime of this
+    /// core would send them on its own connection, whose answers the asker does not wait for.
+    #[test]
+    fn a_snapshot_asked_of_another_core_of_the_node_is_served_by_the_core_that_holds_it() {
+        let mut src = side(1, 1500);
+        src.t.set_file_sends(true);
+        src.relay = Some(2);
+        let mut dst = side(2, 0);
+        transfer(&mut src, &mut dst, 1500, 20);
+        assert_eq!(dst.ready, [G]);
+        assert!(dst.has(&key(1)) && dst.has(&key(1500)));
+        assert_eq!(src.t.exports(), 0);
+        // A core that holds the range answers "not ready" through the other core too.
+        let mut behind = side(1, 5);
+        behind.relay = Some(4);
+        let mut dst = side(2, 0);
+        transfer(&mut behind, &mut dst, 50, 3);
+        assert!(dst.ready.is_empty() && dst.t.waiting());
     }
 
     /// A replica that waits for a snapshot whose source has applied past its index gets the data
