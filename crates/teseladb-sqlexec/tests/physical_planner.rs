@@ -1246,3 +1246,25 @@ fn the_text_of_a_plan_names_null_safe_keys_join_conditions_and_the_limit_of_a_so
         "{staged}"
     );
 }
+
+#[test]
+fn an_order_inside_max_is_dropped_and_the_top_k_bounds_it_as_without() {
+    // `max` does not depend on the order of its values: its ORDER BY is dropped when it is built, as the original
+    // drops it, so the top-k above the aggregation bounds it as it bounds a plain `max`.
+    let catalogue = Catalogue::operators();
+    let query = |aggregate: &str| {
+        format!(
+            "SELECT country, {aggregate} AS m FROM events GROUP BY country ORDER BY m DESC LIMIT 2"
+        )
+    };
+    let text = |sql: &str| catalogue.physical(sql).expect("a plan").to_string();
+    let maxima = |sql: &str| -> Vec<String> {
+        let rows = catalogue.rows(sql);
+        rows.iter().map(|row| row.rsplit('|').next().unwrap_or_default().to_owned()).collect()
+    };
+    let bounded = query("max(qty)");
+    for ordered in [query("max(qty ORDER BY _id)"), query("max(qty ORDER BY _id DESC)")] {
+        assert!(text(&ordered).contains(" top 2 DESC"), "{}", text(&ordered));
+        assert_eq!(maxima(&ordered), maxima(&bounded));
+    }
+}

@@ -63,18 +63,15 @@ pub(super) fn topk_aggregation(plan: &mut PhysicalPlan, exprs: &[PhysicalSortExp
         [aggregate] => {
             let arguments = aggregate.expressions();
             let [argument] = arguments.as_slice() else { return };
+            // A `min` or a `max` has no order of its own (an order-insensitive aggregate drops it when it is built), so
+            // its partial half keeps the value as its state: the default state, one field of its type.
             let fits = aggregate.get_minmax_desc().is_some_and(|(field, descending)| {
                 descending == sort.options.descending
                     && argument
                         .data_type(&spec.input_schema)
                         .is_ok_and(|data_type| &data_type == field.data_type())
-            }) && aggregate.order_bys().is_empty()
-                // The partial half keeps the value as its state: one field of the same type.
-                && aggregate.state_fields().is_ok_and(|fields| {
-                    matches!(fields.as_slice(), [state] if state.data_type() == aggregate.field().data_type())
-                })
-                && !(sort.options.nulls_first
-                    && argument.nullable(&spec.input_schema).unwrap_or(true));
+            }) && !(sort.options.nulls_first
+                && argument.nullable(&spec.input_schema).unwrap_or(true));
             index == 1 && fits
         }
         _ => false,
