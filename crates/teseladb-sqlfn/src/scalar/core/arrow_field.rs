@@ -56,7 +56,12 @@ impl ArrowFieldFunc {
     }
 
     fn return_struct_type() -> DataType {
-        DataType::Struct(Fields::from(vec![
+        DataType::Struct(Self::return_fields())
+    }
+
+    /// The fields of the struct it returns: name, data type, nullability and metadata.
+    fn return_fields() -> Fields {
+        Fields::from(vec![
             Field::new("name", DataType::Utf8, false),
             Field::new("data_type", DataType::Utf8, false),
             Field::new("nullable", DataType::Boolean, false),
@@ -75,7 +80,7 @@ impl ArrowFieldFunc {
                 ),
                 false,
             ),
-        ]))
+        ])
     }
 }
 
@@ -93,7 +98,6 @@ impl ScalarUDFImpl for ArrowFieldFunc {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let return_type = args.return_type().clone();
         let [field] = take_function_args(self.name(), args.arg_fields)?;
 
         // Build the name array
@@ -126,11 +130,9 @@ impl ScalarUDFImpl for ArrowFieldFunc {
 
         let metadata_array = Rc::new(map_builder.finish()) as Rc<dyn Array>;
 
-        // Build the struct
-        let DataType::Struct(fields) = return_type else { unreachable!() };
-
+        // Build the struct, of the type its return type names
         let struct_array = StructArray::new(
-            fields,
+            Self::return_fields(),
             vec![name_array, data_type_array, nullable_array, metadata_array],
             None,
         );

@@ -229,9 +229,14 @@ fn show_gives_what_the_protocol_reports_before_any_set() {
     assert_eq!(show(&mut session, "application_name"), "a tool");
     run(&mut session, "RESET application_name").unwrap();
     assert_eq!(show(&mut session, "application_name"), "");
-    // `SHOW ALL` still lists the variables of the session, not the protocol's fixed values.
+    // `SHOW ALL` lists every setting a `SHOW <name>` answers, the protocol's fixed values too, as the protocol does
+    // (025 contracts/bi-wire.md): a connector reads `standard_conforming_strings` from it.
     let Ok(Answer::Rows(all)) = run(&mut session, "SHOW ALL") else { panic!("rows") };
-    assert_eq!(all.num_rows(), 2, "statement_timeout and timezone");
+    let names = all.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+    let names: Vec<&str> = (0..all.num_rows()).map(|i| names.value(i)).collect();
+    for name in ["statement_timeout", "timezone", "standard_conforming_strings", "server_version"] {
+        assert!(names.contains(&name), "{name} missing from SHOW ALL: {names:?}");
+    }
 }
 
 fn rows(from: i64, to: i64) -> RecordBatch {

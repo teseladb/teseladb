@@ -61,7 +61,8 @@ impl ExprPlanner for NestedFunctionPlanner {
                 return Ok(PlannerResult::Planned(array_concat(vec![left, right])));
             } else if left_list_ndims > right_list_ndims {
                 return Ok(PlannerResult::Planned(array_append(left, right)));
-            } else if left_list_ndims < right_list_ndims {
+            } else {
+                // left_list_ndims < right_list_ndims
                 return Ok(PlannerResult::Planned(array_prepend(left, right)));
             }
         } else if matches!(op, BinaryOperator::AtArrow | BinaryOperator::ArrowAt) {

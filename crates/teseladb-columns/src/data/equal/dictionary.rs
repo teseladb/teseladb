@@ -49,25 +49,21 @@ pub(super) fn dictionary_equal<T: ArrowNativeType>(
             )
         })
     } else {
-        // get a ref of the null buffer bytes, to use in testing for nullness
+        // The null masks of the two ranges are equal (`equal_range` and `equal` compare them
+        // first), so the left one alone says which slots are null on both sides.
         let lhs_nulls = lhs.nulls().unwrap();
-        let rhs_nulls = rhs.nulls().unwrap();
         (0..len).all(|i| {
             let lhs_pos = lhs_start + i;
             let rhs_pos = rhs_start + i;
 
-            let lhs_is_null = lhs_nulls.is_null(lhs_pos);
-            let rhs_is_null = rhs_nulls.is_null(rhs_pos);
-
-            lhs_is_null
-                || (lhs_is_null == rhs_is_null)
-                    && equal_range(
-                        lhs_values,
-                        rhs_values,
-                        lhs_keys[lhs_pos].to_usize().unwrap(),
-                        rhs_keys[rhs_pos].to_usize().unwrap(),
-                        1,
-                    )
+            lhs_nulls.is_null(lhs_pos)
+                || equal_range(
+                    lhs_values,
+                    rhs_values,
+                    lhs_keys[lhs_pos].to_usize().unwrap(),
+                    rhs_keys[rhs_pos].to_usize().unwrap(),
+                    1,
+                )
         })
     }
 }

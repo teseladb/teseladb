@@ -69,8 +69,7 @@ if [[ ${TESELADB_COV_LINUX:-0} == 1 && ${TESELADB_COV_INSIDE:-0} != 1 ]]; then
     -e TESELADB_COV_MIN="${TESELADB_COV_MIN:-}" -e TESELADB_COV_TOOLCHAIN="$TOOLCHAIN" \
     -e TESELADB_COV_ENGINE_BACKENDS="$ENGINE_BACKENDS" -e TESELADB_COV_OUT="$out" \
     -e TESELADB_COV_BUILD=/target/coverage-linux-build -e RUSTUP_HOME=/target/cov-rustup \
-    -e CARGO_HOME=/cargo-home -e RUSTC_WRAPPER=sccache -e CARGO_INCREMENTAL=0 -e SCCACHE_DIR=/target/sccache \
-    -e SCCACHE_BASEDIRS="$PWD" -e SCCACHE_CACHE_SIZE="${TESELADB_LINUX_SCCACHE_SIZE:-30G}" \
+    -e CARGO_HOME=/cargo-home -e CARGO_INCREMENTAL=0 \
     -v "$registry:/cargo-home/registry" -v "$LINUX_VOLUME:/target" \
     -v "$PWD:$PWD" -w "$PWD" "$LINUX_IMAGE" bash scripts/coverage.sh "${args[@]}"
 fi
@@ -115,6 +114,12 @@ for c in "${crates[@]}"; do
   pkgs+=(-p "$(awk -F'"' '/^name = / { print $2; exit }' "$manifest")")
 done
 
+# The only build that does not go through sccache (owner's rule of 02-12-2026, its one exception): an instrumented
+# object carries the paths of the sources it was built from, and sccache shares objects between worktrees by
+# stripping their roots, so a hit from another worktree maps its counters to that worktree's files and the report
+# counts them wrong (objstore read 54 % instead of 99 %). An empty RUSTC_WRAPPER overrides the wrapper of
+# .cargo/config.toml.
+export RUSTC_WRAPPER="" CARGO_BUILD_RUSTC_WRAPPER=""
 # `coverage(off)` is only used in test modules: outside them the feature stays unused.
 export RUSTFLAGS="-C instrument-coverage -Z coverage-options=branch --cfg coverage -A unused_features"
 PROF=$(cd "$OUT/prof" && pwd)

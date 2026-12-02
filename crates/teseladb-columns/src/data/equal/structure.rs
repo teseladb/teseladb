@@ -48,22 +48,14 @@ pub(super) fn struct_equal(
     if !contains_nulls(lhs.nulls(), lhs_start, len) {
         equal_child_values(lhs, rhs, lhs_start, rhs_start, len)
     } else {
-        // get a ref of the null buffer bytes, to use in testing for nullness
+        // The null masks of the two ranges are equal (`equal_range` and `equal` compare them
+        // first), so the left one alone says which slots are null on both sides.
         let lhs_nulls = lhs.nulls().unwrap();
-        let rhs_nulls = rhs.nulls().unwrap();
         // with nulls, we need to compare item by item whenever it is not null
         (0..len).all(|i| {
             let lhs_pos = lhs_start + i;
             let rhs_pos = rhs_start + i;
-            // if both struct and child had no null buffers,
-            let lhs_is_null = lhs_nulls.is_null(lhs_pos);
-            let rhs_is_null = rhs_nulls.is_null(rhs_pos);
-
-            if lhs_is_null != rhs_is_null {
-                return false;
-            }
-
-            lhs_is_null || equal_child_values(lhs, rhs, lhs_pos, rhs_pos, 1)
+            lhs_nulls.is_null(lhs_pos) || equal_child_values(lhs, rhs, lhs_pos, rhs_pos, 1)
         })
     }
 }

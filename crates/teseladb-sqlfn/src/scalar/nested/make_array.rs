@@ -206,7 +206,8 @@ pub fn array_array<O: OffsetSizeTrait>(
     let num_rows = args[0].len();
     for row_idx in 0..num_rows {
         for (arr_idx, arg) in args.iter().enumerate() {
-            if !arg.as_any().is::<NullArray>() && !arg.is_null(row_idx) && arg.is_valid(row_idx) {
+            // `is_valid` is `!is_null` for every array, so one test of the row is enough.
+            if !arg.as_any().is::<NullArray>() && !arg.is_null(row_idx) {
                 mutable.try_extend(arr_idx, row_idx, row_idx + 1)?;
             } else {
                 mutable.try_extend_nulls(1)?;

@@ -81,7 +81,7 @@ impl ScalarUDFImpl for UnionTagFunc {
 
                 let keys = Int8Array::try_new(union_array.type_ids().clone(), None)?;
 
-                let DataType::Union(fields, _) = union_array.data_type() else { unreachable!() };
+                let fields = union_array.fields();
 
                 // Union fields type IDs only constraints are being unique and in the 0..128 range:
                 // They may not start at 0, be sequential, or even contiguous.

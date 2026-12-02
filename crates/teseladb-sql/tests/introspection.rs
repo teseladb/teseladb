@@ -192,7 +192,19 @@ fn only_the_databases_of_the_users_tenant_the_user_and_the_sessions_variables() 
     assert!(!namespaces.iter().any(|n| n == "rivals" || n == "shop_admin"), "{namespaces:?}");
     assert_eq!(texts(&table(&tables, "pg_catalog", "pg_roles"), "rolname"), vec!["ana"]);
     let settings = table(&tables, "pg_catalog", "pg_settings");
-    assert_eq!(texts(&settings, "name"), vec!["application_name", "statement_timeout", "timezone"]);
+    // Every setting `SHOW` answers, the protocol's fixed ones too, as the protocol's view lists them; the session's own
+    // value of `application_name` comes first.
+    let names = texts(&settings, "name");
+    for name in [
+        "application_name",
+        "statement_timeout",
+        "timezone",
+        "standard_conforming_strings",
+        "server_version",
+    ] {
+        assert!(names.iter().any(|n| n == name), "{name} missing from pg_settings: {names:?}");
+    }
+    assert_eq!(names[0], "application_name");
     assert_eq!(texts(&settings, "setting")[0], "a BI tool");
     let tables_of_everyone = visible(&cluster(), "root", "shop", |_, _| true).unwrap();
     assert_eq!(tables_of_everyone.databases.len(), 3, "the filter is the only thing that hides");

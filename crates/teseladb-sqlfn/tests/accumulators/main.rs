@@ -1262,3 +1262,31 @@ fn a_sample_covariance_of_no_pairs_is_null_also_after_retracting_the_last_one() 
     assert_eq!(sliding.evaluate()?, ScalarValue::Float64(None));
     Ok(())
 }
+
+#[test]
+fn medians_and_bitwise_aggregates_of_a_null_typed_column_are_null() -> Result<()> {
+    let nulls: ArrayRef = Rc::new(teseladb_columns::array::NullArray::new(2));
+    for function in [
+        aggregate::approx_median::approx_median_udaf(),
+        aggregate::bit_and_or_xor::bit_and_udaf(),
+        aggregate::bit_and_or_xor::bit_xor_udaf(),
+    ] {
+        let call = Call::new(function, &[DataType::Null], &[]);
+        let what = call.what();
+        assert_eq!(call.state_fields()?.len(), 1, "{what}");
+        assert!(!call.function.groups_accumulator_supported(call.args()?), "{what}");
+        assert!(call.value_of(&[Rc::clone(&nulls)])?.is_null(), "{what}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_distinct_bitwise_xor_takes_no_columns_and_no_states_as_nothing() -> Result<()> {
+    let call =
+        Call::new(aggregate::bit_and_or_xor::bit_xor_udaf(), &[DataType::Int64], &[]).distinct();
+    let mut accumulator = call.accumulator()?;
+    accumulator.update_batch(&[])?;
+    accumulator.merge_batch(&[])?;
+    assert_eq!(accumulator.evaluate()?, ScalarValue::Int64(None));
+    Ok(())
+}

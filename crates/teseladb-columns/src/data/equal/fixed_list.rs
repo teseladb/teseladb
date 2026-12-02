@@ -46,26 +46,22 @@ pub(super) fn fixed_list_equal(
             size * len,
         )
     } else {
-        // get a ref of the null buffer bytes, to use in testing for nullness
+        // The null masks of the two ranges are equal (`equal_range` and `equal` compare them
+        // first), so the left one alone says which slots are null on both sides.
         let lhs_nulls = lhs.nulls().unwrap();
-        let rhs_nulls = rhs.nulls().unwrap();
         // with nulls, we need to compare item by item whenever it is not null
         (0..len).all(|i| {
             let lhs_pos = lhs_start + i;
             let rhs_pos = rhs_start + i;
 
-            let lhs_is_null = lhs_nulls.is_null(lhs_pos);
-            let rhs_is_null = rhs_nulls.is_null(rhs_pos);
-
-            lhs_is_null
-                || (lhs_is_null == rhs_is_null)
-                    && equal_range(
-                        lhs_values,
-                        rhs_values,
-                        (lhs_pos + lhs.offset()) * size,
-                        (rhs_pos + rhs.offset()) * size,
-                        size, // 1 * size since we are comparing a single entry
-                    )
+            lhs_nulls.is_null(lhs_pos)
+                || equal_range(
+                    lhs_values,
+                    rhs_values,
+                    (lhs_pos + lhs.offset()) * size,
+                    (rhs_pos + rhs.offset()) * size,
+                    size, // 1 * size since we are comparing a single entry
+                )
         })
     }
 }

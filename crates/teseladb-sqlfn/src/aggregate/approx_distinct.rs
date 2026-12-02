@@ -31,9 +31,9 @@ use teseladb_columns::datatypes::{
     TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
     TimestampSecondType, UInt32Type, UInt64Type,
 };
+use teseladb_sqlplan::common::Result;
 use teseladb_sqlplan::common::ScalarValue;
 use teseladb_sqlplan::common::hash_utils::create_hashes;
-use teseladb_sqlplan::common::{Result, SqlError};
 use teseladb_sqlplan::expr::DistinctHandling;
 use teseladb_sqlplan::expr::function::{AccumulatorArgs, StateFieldsArgs};
 use teseladb_sqlplan::expr::utils::{AggregateOrderSensitivity, format_state_name};
@@ -54,27 +54,6 @@ impl<T: Hash + ?Sized> From<&HyperLogLog<T>> for ScalarValue {
     fn from(v: &HyperLogLog<T>) -> ScalarValue {
         let values = v.as_ref().to_vec();
         ScalarValue::Binary(Some(values))
-    }
-}
-
-impl<T: Hash + ?Sized> TryFrom<&[u8]> for HyperLogLog<T> {
-    type Error = SqlError;
-    fn try_from(v: &[u8]) -> Result<HyperLogLog<T>> {
-        let arr: [u8; 16384] = v
-            .try_into()
-            .map_err(|_| internal_error!("Impossibly got invalid binary array from states"))?;
-        Ok(HyperLogLog::<T>::new_with_registers(arr))
-    }
-}
-
-impl<T: Hash + ?Sized> TryFrom<&ScalarValue> for HyperLogLog<T> {
-    type Error = SqlError;
-    fn try_from(v: &ScalarValue) -> Result<HyperLogLog<T>> {
-        if let ScalarValue::Binary(Some(slice)) = v {
-            slice.as_slice().try_into()
-        } else {
-            internal_err!("Impossibly got invalid scalar value while converting to HyperLogLog")
-        }
     }
 }
 
@@ -319,34 +298,29 @@ impl GroupHll {
             GroupHll::Sparse(v) => {
                 let cap_before = v.capacity();
                 v.push(hash);
-                if v.len() >= 2 * SPARSE_LIMIT {
-                    return self.compact_or_promote(cap_before);
+                if v.len() >= 2 * SPARSE_LIMIT
+                    && let Some(dense) = Self::compact_or_promote(v)
+                {
+                    *self = GroupHll::Dense(dense);
+                    // cap_before is the capacity already reflected in allocated_bytes.
+                    // Any reallocation caused by the triggering push was never counted and
+                    // is also freed here, so the two cancel out.
+                    return (NUM_REGISTERS as isize) - ((cap_before * size_of::<u64>()) as isize);
                 }
+                // Account for any Vec growth caused by the triggering push.
+                // sort/dedup do not reallocate, so v.capacity() is the post-push capacity.
                 ((v.capacity() - cap_before) * size_of::<u64>()) as isize
             }
         }
     }
 
     /// Deduplicate the sparse hash list and, if it still exceeds
-    /// [`SPARSE_LIMIT`] distinct values, promote it to a dense sketch.
+    /// [`SPARSE_LIMIT`] distinct values, give the dense sketch it becomes.
     #[cold]
-    fn compact_or_promote(&mut self, cap_before: usize) -> isize {
-        let GroupHll::Sparse(v) = self else {
-            return 0;
-        };
+    fn compact_or_promote(v: &mut Vec<u64>) -> Option<Box<HyperLogLog<u8>>> {
         v.sort_unstable();
         v.dedup();
-        if v.len() > SPARSE_LIMIT {
-            // cap_before is the capacity already reflected in allocated_bytes.
-            // Any reallocation caused by the triggering push was never counted and
-            // is also freed here, so the two cancel out.
-            *self = GroupHll::Dense(Box::new(fold_sparse_to_hll(v)));
-            (NUM_REGISTERS as isize) - ((cap_before * size_of::<u64>()) as isize)
-        } else {
-            // Account for any Vec growth caused by the triggering push.
-            // sort/dedup do not reallocate, so v.capacity() is the post-push capacity.
-            ((v.capacity() - cap_before) * size_of::<u64>()) as isize
-        }
+        (v.len() > SPARSE_LIMIT).then(|| Box::new(fold_sparse_to_hll(v)))
     }
 
     /// Merge a serialized state (see [`SerializedHll`]) into this sketch.
