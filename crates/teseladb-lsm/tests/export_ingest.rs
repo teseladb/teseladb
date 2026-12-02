@@ -210,6 +210,150 @@ fn an_export_does_not_wait_for_a_pressed_compaction_out_of_budget() {
     assert!(ended.is_some(), "the export never ended");
 }
 
+/// An export is never passed over for good: ingestions and clearings go ahead of the exports, but one asked while
+/// ingestions keep coming one after another ends in a bounded number of steps (lane STOR4: core 1 of an
+/// aggregate.slt node began 87 exports in 10 s and ended 12 of them, then none in the 100 s left, while the
+/// ranges the other cores handed to it were ingested one after another; its ranges served nothing meanwhile).
+#[test]
+fn an_export_ends_while_ingestions_keep_coming() {
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&small(), &mut disk);
+    lsm.put(G, 1, b"a0", ts(10, 0), b"value").unwrap();
+    let asked = lsm.export(b"a", b"b", ts(20, 0), "starved".into());
+    let mut ingesting: Vec<u64> = Vec::new();
+    let mut ended = None;
+    for i in 0..20_000u32 {
+        // Two ingestions always asked: a new one as soon as one ended, as the ranges other cores hand over.
+        while ingesting.len() < 2 {
+            let start = format!("x{i:06}-{}", ingesting.len());
+            let end = format!("{start}z");
+            ingesting.push(lsm.ingest(Vec::new(), start.as_bytes(), end.as_bytes()));
+        }
+        let polled = lsm.poll_io_step(Nanos::ZERO);
+        let mut done = lsm.take_completions();
+        if let teseladb_lsm::Polled::Op(op) = polled {
+            let c = lsm.on_io_done(disk.execute(op), Nanos::ZERO);
+            done.exported.extend(c.exported);
+            done.ingested.extend(c.ingested);
+        }
+        ingesting.retain(|id| !done.ingested.iter().any(|(ended, _)| ended == id));
+        if done.exported.iter().any(|(id, _)| *id == asked) {
+            ended = Some(i);
+            break;
+        }
+    }
+    assert!(ended.is_some_and(|i| i < 200), "the export ended at step {ended:?}");
+}
+
+/// Many ranges of a core exported at once, each its local keys and its data, as when many collections are made at
+/// once and their partitions move to their cores: they share one flush and each takes a handful of disk operations
+/// (lane STOR4 measured them on a node: 14 operations and 50 ms each, waiting at the head of the queue for its
+/// flush 0 ms in the median; what held them up to 254 s was the jobs that went ahead of them).
+#[test]
+fn many_exports_asked_at_once_take_a_few_disk_operations_each() {
+    const RANGES: u64 = 120;
+    let cfg = LsmConfig { compaction_bytes_per_sec: 1 << 40, ..small() };
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&cfg, &mut disk);
+    let local = |i: u64| (format!("L{i:04}"), format!("L{i:04}z"));
+    let data = |i: u64| (format!("D{i:04}"), format!("D{i:04}z"));
+    // Each range writes its local key and five documents, a few ranges per memtable: their keys end up spread
+    // over the files of level 0.
+    let mut index = 0;
+    for i in 0..RANGES {
+        index += 1;
+        lsm.put(GroupId(10 + i), index, local(i).0.as_bytes(), ts(10, 0), b"state").unwrap();
+        for d in 0..5 {
+            index += 1;
+            let k = format!("{}-{d}", data(i).0);
+            lsm.put(GroupId(10 + i), index, k.as_bytes(), ts(10, 0), &[7u8; 100]).unwrap();
+        }
+        if i % 20 == 19 {
+            lsm.flush();
+            lsm.run_io(&mut disk, Nanos::ZERO);
+        }
+    }
+    let files = lsm.metrics().level_files[0];
+    let mut asked = Vec::new();
+    for i in 0..RANGES {
+        for (start, end) in [local(i), data(i)] {
+            let dir = format!("out-{start}").into();
+            asked.push(lsm.export(start.as_bytes(), end.as_bytes(), ts(20, 0), dir));
+        }
+    }
+    let mut ops = 0u64;
+    let mut ended = 0;
+    while ended < asked.len() && ops < 1_000_000 {
+        let polled = lsm.poll_io_step(Nanos::ZERO);
+        let mut done = lsm.take_completions().exported;
+        if let teseladb_lsm::Polled::Op(op) = polled {
+            ops += 1;
+            done.extend(lsm.on_io_done(disk.execute(op), Nanos::ZERO).exported);
+        }
+        ended += done.iter().filter(|(id, _)| asked.contains(id)).count();
+    }
+    assert_eq!(ended, asked.len(), "{ended} of {} exports ended", asked.len());
+    // Ten each: the reads of its blocks, and the creation, write, sync and closing of its file, with the sync of its
+    // directory.
+    let each = ops as f64 / asked.len() as f64;
+    assert!(each <= 12.0, "{each:.1} disk operations an export ({files} files of level 0)");
+    // Each export holds its keys and only them.
+    let v = lsm.view();
+    assert_eq!(scan(&mut lsm, &mut disk, &v, b"D", b"E", ts(99, 0)).len() as u64, RANGES * 5);
+}
+
+/// An export waits only for the memtables that hold something of its interval: one whose keys are all in files
+/// starts at once and flushes none of the other ranges' writes (lane STOR4: each export of a range that changed core,
+/// and each drop of one that left, froze the memtable and waited for its flush; almost half the disk operations of a
+/// core went to those flushes).
+#[test]
+fn an_export_of_keys_no_memtable_holds_flushes_nothing() {
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&small(), &mut disk);
+    lsm.put(G, 1, b"a0", ts(10, 0), b"value").unwrap();
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    // Another range writes on: its versions are in the active memtable.
+    lsm.put(GroupId(2), 1, b"x0", ts(11, 0), b"other").unwrap();
+    let asked = lsm.export(b"a", b"b", ts(20, 0), "files-only".into());
+    let done = lsm.run_io(&mut disk, Nanos::ZERO);
+    assert!(done.exported.iter().any(|(id, _)| *id == asked), "the export ended");
+    assert!(lsm.memtables_bytes().1 > 0, "the other range's writes stay in the active memtable");
+    assert!(!lsm.has_frozen());
+    // An export of keys the memtable holds still waits for their flush, and has them.
+    let held = lsm.export(b"x", b"y", ts(20, 0), "held".into());
+    let done = lsm.run_io(&mut disk, Nanos::ZERO);
+    let files = done.exported.into_iter().find(|(id, _)| *id == held).expect("ended").1;
+    assert!(!files.is_empty(), "the flushed version travels");
+    assert_eq!(lsm.memtables_bytes().1, 0, "the memtable that held it was flushed");
+}
+
+/// The background jobs go on while memtables are frozen faster than they are flushed: an export ends in a bounded
+/// number of steps whatever flushes keep coming (lane STOR4: each flush started as soon as the last one ended, the
+/// node froze the memtable for its log over and over, and on one core an export stood still for 90 s, an ingestion
+/// for 210 s, and level 0 reached 534 files).
+#[test]
+fn an_export_ends_while_memtables_keep_freezing() {
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&small(), &mut disk);
+    lsm.put(G, 1, b"a0", ts(10, 0), b"value").unwrap();
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    let asked = lsm.export(b"a", b"b", ts(20, 0), "frozen-out".into());
+    let mut ended = None;
+    for i in 0..5_000u64 {
+        // Another range writes and its memtable is frozen every step, as the node's relief for its log does.
+        let k = format!("x{i:06}");
+        lsm.put(GroupId(10 + i), 1, k.as_bytes(), ts(11, 0), &[1u8; 200]).unwrap();
+        lsm.flush();
+        if step(&mut lsm, &mut disk).contains(&asked) {
+            ended = Some(i);
+            break;
+        }
+    }
+    assert!(ended.is_some_and(|i| i < 200), "the export ended at step {ended:?}");
+}
+
 #[test]
 fn level_zero_is_compacted_while_exports_keep_coming() {
     let cfg = LsmConfig { compaction_bytes_per_sec: 1 << 40, ..small() };
@@ -820,8 +964,16 @@ fn two_ranges(cfg: &LsmConfig, disk: &mut MemDisk) -> Lsm {
         lsm.put(other, i + 1, format!("a{i:04}").as_bytes(), ts(5, 0), &[b'a'; 200]).unwrap();
         lsm.put(other, i + 1, format!("m{i:04}").as_bytes(), ts(5, 0), &[b'm'; 200]).unwrap();
     }
-    lsm.compact_all();
-    lsm.run_io(disk, Nanos::ZERO);
+    // Every file below level 0: the flushes and the compactions of level 0 that run between them
+    // leave files of level 0 that a compaction of everything started before them did not take.
+    for _ in 0..4 {
+        lsm.compact_all();
+        lsm.run_io(disk, Nanos::ZERO);
+        if lsm.metrics().level_files[0] == 0 {
+            break;
+        }
+    }
+    assert_eq!(lsm.metrics().level_files[0], 0);
     lsm
 }
 
@@ -991,6 +1143,51 @@ fn clearings_asked_together_rewrite_level_zero_once() {
     assert_eq!(scan(&mut lsm, &mut disk, &v, b"r", b"s", ts(99, 0)).len(), 0);
 }
 
+/// Clearings asked together write each file of a level below 0 again once, however many of their
+/// intervals its keys reach (lane STOR4: with the clearings asked as soon as Group 0 moved ranges to
+/// a core, they joined by the tens, a level's files were written again once per interval, and a
+/// clearing took up to 2,000 disk operations and 48 s).
+#[test]
+fn clearings_asked_together_rewrite_each_file_of_a_level_once() {
+    let cfg = LsmConfig { compaction_bytes_per_sec: 1 << 40, codec: Codec::None, ..small() };
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&cfg, &mut disk);
+    let interval = |g: u64| (format!("r{g:02}-").into_bytes(), format!("r{g:02}.").into_bytes());
+    // Thirty ranges side by side, each a few keys: every file of level 1 holds keys of several.
+    for g in 1..=30u64 {
+        for i in 0..40u64 {
+            let k = format!("r{g:02}-{i:04}");
+            lsm.put(GroupId(g), i + 1, k.as_bytes(), ts(10, 0), &[b'v'; 100]).unwrap();
+        }
+    }
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    lsm.compact_all();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    assert_eq!(lsm.metrics().level_files[0], 0, "everything is below level 0");
+    let files: usize = lsm.metrics().level_files.iter().sum();
+    assert!(files > 1, "{files} files");
+    // The bytes of the files below level 0 now: one pass over them writes at most that.
+    let held: u64 = lsm.metrics().level_bytes.iter().sum();
+    let per_level = lsm.metrics().level_written_total;
+    // Every other range is cleared: each file keeps the keys of the ranges between them.
+    let ids: Vec<u64> =
+        (1..=15).map(|g| lsm.clear_range(GroupId(2 * g), vec![interval(2 * g)])).collect();
+    let mut cleared = Vec::new();
+    for _ in 0..100 {
+        cleared.extend(lsm.run_io(&mut disk, Nanos::ZERO).cleared);
+    }
+    cleared.sort_unstable();
+    assert_eq!(cleared, ids);
+    // In the last level, where every file is: level 0 and 1 take the flushes of the clearings'
+    // tombstones, a file each.
+    let last = per_level.len() - 1;
+    let together = lsm.metrics().level_written_total[last] - per_level[last];
+    assert!(together <= held, "fifteen clearings wrote {together} bytes, the files hold {held}");
+    let v = lsm.view();
+    assert_eq!(scan(&mut lsm, &mut disk, &v, b"r", b"s", ts(99, 0)).len(), 15 * 40);
+}
+
 /// A clearing before an ingestion ends while exports of other ranges keep coming: the files it
 /// rewrites are few, and it goes before them, while a compaction of everything ran only once no
 /// request was queued, and an export set it aside (lane STOR: an ingestion over data the core
@@ -1022,6 +1219,65 @@ fn a_clearing_ends_while_exports_keep_coming() {
     let v = lsm.view();
     assert_eq!(scan(&mut lsm, &mut disk, &v, b"k", b"l", ts(99, 0)).len(), 0);
     assert_eq!(scan(&mut lsm, &mut disk, &v, b"a", b"b", ts(99, 0)).len(), 200);
+}
+
+/// What a drop leaves over a range's keys is told without a read: an ingestion there would be refused until a
+/// clearing empties them, and whoever ingests asks for that clearing first.
+#[test]
+fn an_ingestion_over_what_a_drop_left_is_told_refused_until_a_clearing() {
+    let cfg = LsmConfig { compaction_bytes_per_sec: 1 << 40, codec: Codec::None, ..small() };
+    let mut disk = MemDisk::new();
+    let mut lsm = two_ranges(&cfg, &mut disk);
+    let keys = vec![(b"k".to_vec(), b"l".to_vec())];
+    let elsewhere = [(b"x".to_vec(), b"y".to_vec())];
+    assert!(!lsm.ingest_refused(&elsewhere), "no copy of those keys was ever here");
+    lsm.drop_range(G, keys.clone());
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    assert!(lsm.ingest_refused(&keys), "the drop's tombstone is in the memtable");
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    assert!(lsm.ingest_refused(&keys), "and then in a file");
+    assert!(!lsm.ingest_refused(&elsewhere));
+    let id = lsm.clear_range(G, keys.clone());
+    let mut cleared = false;
+    for _ in 0..100 {
+        cleared |= lsm.run_io(&mut disk, Nanos::ZERO).cleared.contains(&id);
+    }
+    assert!(cleared, "the clearing ended");
+    assert!(!lsm.ingest_refused(&keys), "nothing is left of the keys once cleared");
+    assert_eq!(ingest(&mut lsm, &mut disk, Vec::new(), b"k", b"l"), Ok(()));
+}
+
+/// An ingestion of other keys goes before the steps of a clearing under way: the range it brings serves nothing
+/// until it is in (lane STOR4: ingestions waited up to 11 s behind the steps of clearings for other ranges).
+#[test]
+fn an_ingestion_of_other_keys_does_not_wait_for_a_clearing_under_way() {
+    let cfg = LsmConfig { compaction_bytes_per_sec: 1 << 40, codec: Codec::None, ..small() };
+    let mut disk = MemDisk::new();
+    let mut lsm = two_ranges(&cfg, &mut disk);
+    let cleared = lsm.clear_range(G, vec![(b"k".to_vec(), b"l".to_vec())]);
+    // The clearing's reset goes first, then its steps wait for the flush of its tombstones.
+    let mut order = Vec::new();
+    let mut ingested = None;
+    for _ in 0..10_000 {
+        if ingested.is_none() && lsm.queued() == (0, 0, 0) {
+            ingested = Some(lsm.ingest(Vec::new(), b"x", b"y"));
+        }
+        let polled = lsm.poll_io_step(Nanos::ZERO);
+        let mut done = lsm.take_completions();
+        if let teseladb_lsm::Polled::Op(op) = polled {
+            let c = lsm.on_io_done(disk.execute(op), Nanos::ZERO);
+            done.cleared.extend(c.cleared);
+            done.ingested.extend(c.ingested);
+        }
+        order.extend(done.cleared.into_iter().filter(|id| *id == cleared));
+        order
+            .extend(done.ingested.into_iter().map(|(id, _)| id).filter(|id| Some(*id) == ingested));
+        if order.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(order, [ingested.expect("asked"), cleared], "the order in which they ended");
 }
 
 #[test]

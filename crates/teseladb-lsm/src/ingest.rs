@@ -127,7 +127,12 @@ pub(crate) struct IngestJob {
 
 /// Whether the memtables and files of `v` hold nothing in `[start, end)` that can be told without
 /// reading; the files that need one block read go in `checks`.
-fn quick_check(v: &Version, start: &[u8], end: &[u8], checks: &mut VecDeque<Arc<Table>>) -> bool {
+pub(crate) fn quick_check(
+    v: &Version,
+    start: &[u8],
+    end: &[u8],
+    checks: &mut VecDeque<Arc<Table>>,
+) -> bool {
     let first = entry::first_version(start);
     for m in &v.memtables {
         let has_key = m.seek(&first).is_some_and(|(_, k, _)| entry::logical(k) < end);

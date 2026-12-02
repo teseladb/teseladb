@@ -105,10 +105,64 @@ pub struct Completions {
     /// The keys each compaction that ended rewrote (010 FR-029): the lowest and the highest
     /// logical key (both included) of the files it wrote. A flush writes no such span.
     pub rewritten: Vec<(Vec<u8>, Vec<u8>)>,
+    /// How long each export, ingestion and clearing that ended waited and ran (lane STOR4): the
+    /// node's log tells them with the steps of a core change.
+    pub times: Vec<RequestTimes>,
+}
+
+/// How long a request (an export, an ingestion or a clearing) waited and ran, from the clock of
+/// [`Lsm::poll_io_step`], one turn of its core at most behind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RequestTimes {
+    /// The request's identifier.
+    pub id: u64,
+    /// From the request to the head of the queue: the requests ahead of it.
+    pub queued: Nanos,
+    /// From the head of the queue to its start: the flush it waits for and the job in progress.
+    pub waited: Nanos,
+    /// From its start to its end.
+    pub ran: Nanos,
+    /// The disk operations it ran.
+    pub ops: u32,
+    /// The files it read.
+    pub inputs: u32,
+}
+
+/// When a request was asked for and when it first reached the head of the queue.
+#[derive(Clone, Copy, Debug)]
+struct Stamps {
+    asked: Nanos,
+    front: Option<Nanos>,
+}
+
+/// The request whose job runs: its stamps, when it started and its operations so far.
+#[derive(Clone, Copy, Debug)]
+struct Running {
+    id: u64,
+    stamps: Stamps,
+    started: Nanos,
+    ops: u32,
+    inputs: u32,
+}
+
+impl Running {
+    /// Its times, ended `now`.
+    fn ended(&self, now: Nanos) -> RequestTimes {
+        let front = self.stamps.front.unwrap_or(self.started);
+        RequestTimes {
+            id: self.id,
+            queued: front - self.stamps.asked,
+            waited: self.started - front,
+            ran: now - self.started,
+            ops: self.ops,
+            inputs: self.inputs,
+        }
+    }
 }
 
 impl Completions {
     fn extend(&mut self, other: Completions) {
+        self.times.extend(other.times);
         self.flushed.extend(other.flushed);
         self.exported.extend(other.exported);
         self.exported_flushed.extend(other.exported_flushed);
@@ -145,6 +199,9 @@ pub(crate) struct Counters {
     /// Compactions that made room for an ingestion, and the bytes they read and wrote (FR-024).
     pub(crate) ingest_compactions: u64,
     pub(crate) ingest_compaction_bytes: u64,
+    /// Disk operations handed out: block reads for clients, flushes, background jobs
+    /// ([`Lsm::probe`]).
+    pub(crate) ops_by_slot: [u64; 3],
 }
 
 impl Counters {
@@ -186,6 +243,7 @@ enum Request {
         spec: ExportSpec,
         /// The flush mark it waits for.
         needs: u64,
+        stamps: Stamps,
     },
     Ingest {
         id: u64,
@@ -194,6 +252,7 @@ enum Request {
         flushed: Option<(GroupId, u64)>,
         /// The compaction that makes room for it already ran, or was not needed.
         room: bool,
+        stamps: Stamps,
     },
     Clear {
         id: u64,
@@ -203,8 +262,26 @@ enum Request {
         compact: bool,
         /// The flush mark it waits for.
         needs: u64,
+        stamps: Stamps,
     },
 }
+
+impl Request {
+    fn stamps_mut(&mut self) -> &mut Stamps {
+        match self {
+            Request::Export { stamps, .. }
+            | Request::Ingest { stamps, .. }
+            | Request::Clear { stamps, .. } => stamps,
+        }
+    }
+}
+
+/// The jobs (ingestions, clearings and their steps, compactions) that may start ahead of an export
+/// ready to start before it goes first: ingestions and clearings go ahead of the exports, and a
+/// pressed level 0's compaction too, but while they kept coming one after another an export
+/// waited for good (lane STOR4: a core began 87 exports in 10 s, ended 12 and then none in 100
+/// s, while ranges handed to it were ingested one after another).
+pub(crate) const EXPORT_PASSES: u32 = 2;
 
 /// How many times the live data the files may take before every file is compacted
 /// ([`Lsm::set_live_bytes`]).
@@ -301,6 +378,16 @@ pub struct Lsm {
     budget_at: Option<Nanos>,
     requests: std::collections::VecDeque<Request>,
     next_request: u64,
+    /// The clock of the last [`Lsm::poll_io_step`]: the requests' times ([`RequestTimes`]).
+    clock: Nanos,
+    /// The jobs that started ahead of the first export of the queue since it was ready to start
+    /// ([`EXPORT_PASSES`]).
+    export_passed: u32,
+    /// The disk operations the background job may still take before the next flush starts: a
+    /// flush ended while another memtable waited (`io::BG_TURN_OPS`).
+    bg_turn: u32,
+    /// The request whose job runs, or whose clearing takes its steps, with its times so far.
+    running: Vec<Running>,
     pub(crate) obsolete: Vec<Arc<Table>>,
     /// Memtables that left the version after their flush, kept until no view holds them, so
     /// that the last one to go never frees one whole on the shard that drops it.
@@ -420,6 +507,10 @@ impl Lsm {
             budget_at: None,
             requests: std::collections::VecDeque::new(),
             next_request: 1,
+            clock: Nanos::ZERO,
+            export_passed: 0,
+            bg_turn: 0,
+            running: Vec::new(),
             obsolete: Vec::new(),
             graveyard: Vec::new(),
             tearing: Vec::new(),
@@ -727,6 +818,45 @@ impl Lsm {
     /// memtables.
     pub fn write_debt(&self) -> u64 {
         (self.version.levels[0].len() + self.version.memtables.len() - 1) as u64
+    }
+
+    /// The state of its background work, for a log line a core writes now and then (lane
+    /// STOR4): the requests queued (exports, ingestions, clearings), the job in progress and the
+    /// one set aside, whether a flush or a disk operation is in flight or held, the files of
+    /// level 0, the frozen memtables, the clearings taking their steps, and the disk operations
+    /// handed out so far by kind (block reads for clients, flushes, background jobs).
+    #[must_use]
+    pub fn probe(&self) -> String {
+        let (e, i, c) = self.queued();
+        let kind = |job: Option<&Job>| match job {
+            None => "none",
+            Some(Job::Delete(_)) => "delete",
+            Some(Job::Rotate(_)) => "rotate",
+            Some(Job::Reset(_)) => "reset",
+            Some(Job::Ingest(_)) => "ingest",
+            Some(Job::Compact(c)) if c.is_export() => "export",
+            Some(Job::Compact(c)) if c.is_clearing() => "clearing",
+            Some(Job::Compact(c)) if c.is_for_ingest() => "room",
+            Some(Job::Compact(_)) => "compact",
+        };
+        let inflight = match &self.inflight {
+            None => "none",
+            Some((Slot::Flush, _)) => "flush",
+            Some((Slot::Background, _)) => "background",
+        };
+        let [reads, flushes, jobs] = self.counters.ops_by_slot;
+        format!(
+            "{{\"queued\":[{e},{i},{c}],\"job\":\"{}\",\"parked\":\"{}\",\"flushing\":{},\"inflight\":\"{inflight}\",\
+             \"held\":{},\"l0\":{},\"frozen\":{},\"clears\":{},\"passed\":{},\"ops\":[{reads},{flushes},{jobs}]}}",
+            kind(self.bg_job.as_ref()),
+            kind(self.parked.as_ref()),
+            self.flush_job.is_some(),
+            self.held,
+            self.version.levels[0].len(),
+            self.version.memtables.len() - 1,
+            self.clears.len(),
+            self.export_passed,
+        )
     }
 
     /// What a read that just missed blocks waits for: [`Lsm::block_reads_back`] tells when the

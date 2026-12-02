@@ -848,6 +848,21 @@ impl Replicas {
         std::mem::take(&mut self.fresh_away)
     }
 
+    /// Group 0's descriptor of range `g`, on whichever core of whichever node.
+    pub fn any_desc(&self, g: GroupId) -> Option<&RangeDesc> {
+        self.all.iter().find(|d| d.group == g)
+    }
+
+    /// Whether a range this node holds on this core has keys in `[start, end)` (an empty `end`: up to the end
+    /// of the keys).
+    pub fn holds_keys_in(&self, start: &[u8], end: &[u8]) -> bool {
+        self.descs.values().any(|d| {
+            let before_end = end.is_empty() || d.start.as_slice() < end;
+            let after_start = d.end.is_empty() || start < d.end.as_slice();
+            before_end && after_start
+        })
+    }
+
     /// The core Group 0's descriptor of range `g` names, and whether Group 0 records a move of it.
     pub fn placed(&self, g: GroupId) -> Option<(u16, bool)> {
         let d = self.all.iter().find(|d| d.group == g)?;

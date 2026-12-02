@@ -37,10 +37,16 @@ impl Lsm {
             }
             return Some(Job::Delete(Script::delete(&self.cfg, &numbers)));
         }
+        // An export passed over enough goes before everything that goes ahead of the exports.
+        if self.export_due()
+            && let Some(job) = self.take_request()
+        {
+            return Some(job);
+        }
         // The steps of a clearing whose tombstones reached a file go first: an ingestion waits for
         // it, and each rewrites only the few files over its intervals. A clearing asked for
         // meanwhile goes before them, to join those that have taken no step yet.
-        if self.clear_next()
+        if (self.clear_next() || self.ingestion_apart())
             && let Some(job) = self.take_request()
         {
             return Some(job);
@@ -237,13 +243,18 @@ impl Lsm {
             }
             Outcome::Rotated { manifest } => self.manifest = manifest,
             Outcome::Deleted => {}
-            Outcome::Exported { id, files } => self.done.exported.push((id, files)),
+            Outcome::Exported { id, files } => {
+                self.end_running(id);
+                self.done.exported.push((id, files));
+            }
             Outcome::Ingested { id, result: Err(e) } => {
+                self.end_running(id);
                 self.ingesting.remove(&id);
                 self.done.ingested.push((id, Err(e)));
             }
             // The cleared intervals it fills take the thresholds handed for them.
             Outcome::Ingested { id, result: Ok((added, edit)) } => {
+                self.end_running(id);
                 let filled = self.ingesting.remove(&id).unwrap_or_default();
                 self.clearing = std::mem::take(&mut self.clearing)
                     .iter()
@@ -263,11 +274,17 @@ impl Lsm {
                 }
                 self.clearing.extend(intervals.iter().cloned());
                 self.refresh_gc();
-                self.freeze();
+                // A clearing's memtable is frozen when its steps are next (`Lsm::clearing_step`):
+                // clearings asked together share one flush, where each froze it and left a file
+                // of level 0. A drop's tombstones go to disk now, for a restart.
+                if !compact {
+                    self.freeze();
+                }
                 if compact {
                     // Its steps wait until the tombstones are in a file.
                     self.start_clearing(id, intervals);
                 } else {
+                    self.end_running(id);
                     self.done.cleared.push(id);
                 }
             }
