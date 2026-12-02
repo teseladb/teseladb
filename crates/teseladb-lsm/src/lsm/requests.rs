@@ -217,6 +217,17 @@ impl Lsm {
         id
     }
 
+    /// The requests queued and not started: exports, ingestions and clearings. The node's log
+    /// says them with each export a core change asks for, so that the wait of each job behind
+    /// the others can be read from it (lane STOR3).
+    pub fn queued(&self) -> (usize, usize, usize) {
+        self.requests.iter().fold((0, 0, 0), |(e, i, c), r| match r {
+            Request::Export { .. } => (e + 1, i, c),
+            Request::Ingest { .. } => (e, i + 1, c),
+            Request::Clear { .. } => (e, i, c + 1),
+        })
+    }
+
     /// Whether the first request may start (`None`: there is none). An export waits for the writes applied before
     /// it was asked for to be in files, which may still be in a frozen memtable when a rotation that held flushes
     /// back has just ended; a clearing waits too: no entry of the range may raise its index after the reset. The

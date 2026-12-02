@@ -84,6 +84,14 @@ impl Lsm {
             && self.front_ready() == Some(true)
     }
 
+    /// Whether `job` is a compaction paced by the background budget that has none left now: it
+    /// waits for its pace, and an export may run meanwhile.
+    fn paced_out(&self, job: Option<&Job>) -> bool {
+        let asked = !self.manual.is_empty() || !self.manual_compacting.is_empty();
+        matches!(job, Some(Job::Compact(c))
+            if !c.is_export() && !c.is_for_ingest() && !c.is_clearing() && !asked && self.budget <= 0)
+    }
+
     fn poll_background(&mut self) -> Polled {
         loop {
             // An export does not wait for the compaction in progress (FR-028): whoever asked
@@ -96,11 +104,17 @@ impl Lsm {
             // waits for the clearing, and the range it brings serves nothing meanwhile.
             let compacting =
                 matches!(&self.bg_job, Some(Job::Compact(c)) if !c.is_export() && !c.is_clearing());
-            let pressed = self.compaction_first() || self.clearing_ready();
+            // A compaction that goes first still gives way to an export while it waits for its
+            // pace: it spends its budget whenever it has some, and the export takes none of it
+            // (lane STOR3: exports stopped 34 to 63 s behind a pressed compaction at its pace).
+            let pressed = (self.compaction_first() && !self.paced_out(self.bg_job.as_ref()))
+                || self.clearing_ready();
             if compacting && !pressed && self.parked.is_none() && self.export_waits() {
                 self.parked = self.bg_job.take();
             }
             if self.bg_job.is_none() {
+                let parked_paced = self.paced_out(self.parked.as_ref());
+                let pressed = (self.compaction_first() && !parked_paced) || self.clearing_ready();
                 let job = match self.parked.is_some() {
                     // Only exports run ahead of it: another compaction, an ingestion or a
                     // clearing would change the files it reads or the levels it writes to.
