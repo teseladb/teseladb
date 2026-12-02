@@ -727,7 +727,14 @@ pub struct DataCore {
     folds_due: Vec<u64>,
     /// The number of the next of them.
     next_fold: u64,
+    /// When the core next writes the state of its LSM's background work to the log, while ranges
+    /// change core ([`PROBE_EVERY`]).
+    probe_at: Nanos,
 }
+
+/// How often a core writes the state of its LSM's background work to the log while it has
+/// exports, ingestions or clearings queued or running (lane STOR4): the log tells what held them.
+const PROBE_EVERY: Nanos = Nanos::from_secs(5);
 
 impl DataCore {
     /// The data ranges of core `core` of node `me` over `lsm`; the node's `clock` gives the marks
@@ -773,6 +780,7 @@ impl DataCore {
             folds: BTreeMap::new(),
             folds_due: Vec::new(),
             next_fold: 0,
+            probe_at: Nanos::ZERO,
         }
     }
 
@@ -2371,6 +2379,7 @@ impl DataCore {
         };
         let stepped = began.elapsed();
         self.lsm_done(core, done, now);
+        self.probe(now);
         // A stretch that held the core long says what it ran.
         let stretch = (began.elapsed(), stepped);
         if let Some(line) = crate::lsm_stretch::line(core.core_index(), stretch.0, stretch.1, ran) {
@@ -2426,6 +2435,29 @@ impl DataCore {
         }
     }
 
+    /// Writes the state of the LSM's background work to the log every [`PROBE_EVERY`] while it
+    /// has requests queued or a job running.
+    fn probe(&mut self, now: Nanos) {
+        if now < self.probe_at {
+            return;
+        }
+        self.probe_at = now + PROBE_EVERY;
+        let lsm = self.lsm.borrow();
+        if lsm.queued() == (0, 0, 0) && !lsm.has_frozen() {
+            return;
+        }
+        let state = lsm.probe();
+        let core = self.replicas.core();
+        crate::log::defer_at(
+            crate::log::Level::Info,
+            crate::log::Pending {
+                id: 0,
+                msg: "the background work of a core's storage".to_owned(),
+                attr: format!("{{\"core\":{core},\"state\":{state}}}"),
+            },
+        );
+    }
+
     /// Writes the failure of the core's LSM to the log the first time it appears: from then on
     /// the core reads and flushes nothing, and its ranges answer that they are unavailable.
     fn tell_failure(&mut self) {
@@ -2450,6 +2482,9 @@ impl DataCore {
 
     fn lsm_done(&mut self, core: &mut MultiRaftCore<CoreSm>, c: Completions, now: Nanos) {
         let lsm = self.lsm.clone();
+        // How long the core changes' exports, ingestions and clearings waited and ran, for the
+        // log lines of their steps.
+        self.relocations.note_times(&c.times);
         // Only the snapshot transfers export with a range (`Lsm::export_for`); before the files
         // of the same exports.
         for (id, flushed) in c.exported_flushed {
