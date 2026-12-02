@@ -217,6 +217,13 @@ impl Lsm {
         }
     }
 
+    /// Whether the next request is an ingestion ([`Lsm::exports_last`] puts it first): it goes even before a
+    /// compaction of level 0, since the range it brings serves nothing until it is in.
+    pub(super) fn ingestion_next(&mut self) -> bool {
+        self.exports_last();
+        matches!(self.requests.front(), Some(Request::Ingest { .. }))
+    }
+
     /// The next export or ingestion, when it can start.
     pub(super) fn take_request(&mut self) -> Option<Job> {
         if !self.front_ready()? {

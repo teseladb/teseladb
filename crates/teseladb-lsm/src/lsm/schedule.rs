@@ -36,7 +36,7 @@ impl Lsm {
             }
             return Some(Job::Delete(Script::delete(&self.cfg, &numbers)));
         }
-        let first = self.compaction_first();
+        let first = self.compaction_first() && !self.ingestion_next();
         if !first && let Some(job) = self.take_request() {
             return Some(job);
         }
