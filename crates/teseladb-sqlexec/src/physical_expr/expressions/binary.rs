@@ -1053,8 +1053,7 @@ fn check_short_circuit(lhs: &ColumnarValue, op: &Operator) -> ShortCircuitStrate
     match lhs {
         ColumnarValue::Array(array) => {
             // Check Boolean arrays directly: the type was checked above.
-            let bool_array =
-                as_boolean_array(array).expect("a Boolean value is a Boolean array");
+            let bool_array = as_boolean_array(array).expect("a Boolean value is a Boolean array");
             // NULLs still need the RHS.
             if bool_array.null_count() > 0 {
                 return ShortCircuitStrategy::None;
@@ -5645,12 +5644,72 @@ mod tests {
         )
         .with_fail_on_overflow(true);
         assert!(!is_cheap_and_infallible(&(Rc::new(checked_plus) as _), &schema));
+        // Wrapping arithmetic over something that is not a number is not known to be infallible.
+        let text_plus = BinaryExpr::new(
+            logical2physical(&s, &schema),
+            Operator::Plus,
+            logical2physical(&a, &schema),
+        );
+        assert!(!is_cheap_and_infallible(&(Rc::new(text_plus) as _), &schema));
         assert!(!is_cheap(&cast(a.clone(), DataType::Int8).lt(expr_lit(5i8))));
         assert!(!is_cheap(&cast(s.clone(), DataType::Int32).gt(a.clone())));
         assert!(!is_cheap(&(expr_lit(10) / a.clone()).gt(expr_lit(1))));
         assert!(!is_cheap(&a.in_list(vec![expr_lit(10) / b.clone()], false)));
         assert!(!is_cheap(&s.clone().like(expr_lit("x%"))));
         assert!(!is_cheap(&binary_expr(s, Operator::RegexMatch, expr_lit("x"))));
+    }
+
+    #[test]
+    fn an_or_of_values_that_are_not_boolean_is_refused_when_evaluated() -> Result<()> {
+        let schema = Rc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Rc::clone(&schema),
+            vec![
+                Rc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+                Rc::new(Int32Array::from(vec![3, 4])) as ArrayRef,
+            ],
+        )?;
+        let or = BinaryExpr::new(col("a", &schema)?, Operator::Or, col("b", &schema)?);
+        let error = or.evaluate(&batch).unwrap_err();
+        assert_contains!(error.to_string(), "Cannot infer common argument type");
+        // Untyped NULLs pass the check of the types and are refused by the kernel.
+        let schema = Rc::new(Schema::new(vec![
+            Field::new("a", DataType::Null, true),
+            Field::new("b", DataType::Null, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Rc::clone(&schema),
+            vec![Rc::new(NullArray::new(2)) as ArrayRef, Rc::new(NullArray::new(2)) as ArrayRef],
+        )?;
+        let or = BinaryExpr::new(col("a", &schema)?, Operator::Or, col("b", &schema)?);
+        let error = or.evaluate(&batch).unwrap_err();
+        assert_contains!(error.to_string(), "Cannot evaluate binary expression");
+        Ok(())
+    }
+
+    #[test]
+    fn an_unsigned_subtraction_may_underflow_unless_its_smallest_left_is_at_least_its_largest_right()
+    -> Result<()> {
+        let range = |lo: Option<u32>, hi: Option<u32>| {
+            Interval::try_new(ScalarValue::UInt32(lo), ScalarValue::UInt32(hi))
+        };
+        let ten = range(Some(0), Some(10))?;
+        let high = range(Some(20), Some(30))?;
+        let unbounded = Interval::make_unbounded(&DataType::UInt32)?;
+        let minus = Operator::Minus;
+        // An unbounded right side reaches past any left value.
+        assert!(unsigned_subtraction_may_underflow(minus, &high, &unbounded, &ten));
+        assert!(unsigned_subtraction_may_underflow(minus, &unbounded, &ten, &ten));
+        assert!(unsigned_subtraction_may_underflow(minus, &ten, &ten, &ten));
+        assert!(!unsigned_subtraction_may_underflow(minus, &high, &ten, &ten));
+        // Other operators and signed results never underflow this way.
+        assert!(!unsigned_subtraction_may_underflow(Operator::Plus, &ten, &high, &ten));
+        let signed = Interval::try_new(ScalarValue::Int32(Some(0)), ScalarValue::Int32(Some(1)))?;
+        assert!(!unsigned_subtraction_may_underflow(minus, &signed, &signed, &signed));
+        Ok(())
     }
 
     #[test]
@@ -6162,7 +6221,8 @@ mod tests {
         let keys = UInt32Array::from(vec![Some(0), None, Some(1), Some(2), Some(3)]);
         let pattern = ScalarValue::Utf8(Some("^abc$".to_string()));
         let evaluate = |array: &ArrayRef, op: Operator| -> Result<ArrayRef> {
-            let schema = Rc::new(Schema::new(vec![Field::new("a", array.data_type().clone(), true)]));
+            let schema =
+                Rc::new(Schema::new(vec![Field::new("a", array.data_type().clone(), true)]));
             let expr = binary(col("a", &schema)?, op, lit(pattern.clone()), &schema)?;
             let batch = RecordBatch::try_new(schema, vec![Rc::clone(array)])?;
             expr.evaluate(&batch)?.into_array(batch.num_rows())
@@ -6171,13 +6231,9 @@ mod tests {
             let plain = cast(&utf8, &layout)?;
             let dictionary =
                 Rc::new(DictionaryArray::try_new(keys.clone(), Rc::clone(&plain))?) as ArrayRef;
-            let rows = Rc::new(StringArray::from(vec![
-                Some("abc"),
-                None,
-                None,
-                Some("ABC"),
-                Some("def"),
-            ])) as ArrayRef;
+            let rows =
+                Rc::new(StringArray::from(vec![Some("abc"), None, None, Some("ABC"), Some("def")]))
+                    as ArrayRef;
             for op in [
                 Operator::RegexMatch,
                 Operator::RegexIMatch,
@@ -6193,7 +6249,8 @@ mod tests {
         for layout in [DataType::Utf8View, DataType::LargeUtf8] {
             let array = cast(&utf8, &layout)?;
             let schema = Rc::new(Schema::new(vec![Field::new("a", layout.clone(), true)]));
-            let expr = binary(col("a", &schema)?, Operator::RegexIMatch, lit(bad.clone()), &schema)?;
+            let expr =
+                binary(col("a", &schema)?, Operator::RegexIMatch, lit(bad.clone()), &schema)?;
             let batch = RecordBatch::try_new(schema, vec![array])?;
             assert!(expr.evaluate(&batch).is_err(), "{layout}");
         }

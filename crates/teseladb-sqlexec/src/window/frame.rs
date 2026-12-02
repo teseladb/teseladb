@@ -116,13 +116,12 @@ impl Kind {
     }
 }
 
-/// Where the frame of `expr`, which ends at the end of the partition, starts; `None` when the frame ends elsewhere
-/// or its start is not one of those the second pass follows.
+/// Where the frame of `expr` starts; `None` when its start is not one of those the second pass follows.
+///
+/// Its frame ends at the end of the partition: `kind_of` asks only for an aggregate or a pick that does not use
+/// bounded memory, and those use it exactly when their frame ends `UNBOUNDED FOLLOWING`.
 fn start_of(expr: &Rc<dyn WindowExpr>) -> Option<Start> {
     let frame = expr.get_window_frame();
-    if !matches!(&frame.end_bound, WindowFrameBound::Following(end) if end.is_null()) {
-        return None;
-    }
     let single_order = expr.order_by().len() == 1;
     match (&frame.units, &frame.start_bound) {
         (_, WindowFrameBound::Preceding(rows)) if rows.is_null() => Some(Start::First),

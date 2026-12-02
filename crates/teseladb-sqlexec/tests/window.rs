@@ -381,6 +381,54 @@ fn partitions_of_one_row_spilled_give_their_empty_frames_and_their_ranks_as_held
     assert_eq!(sorted(text_rows(&out)), sorted(one_row));
 }
 
+/// `RANGE` frames to the end of the partition whose start is an offset from an order value that is unsigned and
+/// smaller than the offset, NULL, or so near the edge of its type that moving it by the offset overflows, ascending
+/// and descending, before and after the current row.
+const RANGE_EDGES: [&str; 6] = [
+    "SELECT _id, sum(qty) OVER (ORDER BY CAST(qty AS BIGINT UNSIGNED) RANGE BETWEEN 5 PRECEDING AND UNBOUNDED FOLLOWING) FROM events",
+    "SELECT _id, count(qty) OVER (ORDER BY CASE WHEN qty > 3 THEN ts END RANGE BETWEEN 1000 PRECEDING AND UNBOUNDED FOLLOWING), first_value(_id) OVER (ORDER BY CASE WHEN qty > 3 THEN ts END, _id ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING) FROM events",
+    "SELECT _id, sum(qty) OVER (ORDER BY 9223372036854775790 + qty RANGE BETWEEN 100 FOLLOWING AND UNBOUNDED FOLLOWING) FROM events",
+    "SELECT _id, sum(qty) OVER (ORDER BY 9223372036854775790 + qty DESC RANGE BETWEEN 100 PRECEDING AND UNBOUNDED FOLLOWING) FROM events",
+    "SELECT _id, sum(qty) OVER (ORDER BY -9223372036854775790 - qty RANGE BETWEEN 100 PRECEDING AND UNBOUNDED FOLLOWING) FROM events",
+    "SELECT _id, sum(qty) OVER (ORDER BY -9223372036854775790 - qty DESC RANGE BETWEEN 100 FOLLOWING AND UNBOUNDED FOLLOWING) FROM events",
+];
+
+#[test]
+fn range_starts_at_the_edges_of_their_types_are_spilled_with_the_rows_held_partitions_give() {
+    let catalogue = Catalogue::operators();
+    let tiny = env().with_operator_memory_limit(1024).with_batch_rows(7);
+    for sql in RANGE_EDGES {
+        let held = catalogue.run_in(sql, None, &env());
+        for units in [Some(13), None] {
+            let spilled = catalogue.run_in(sql, units, &tiny);
+            match (&held, spilled) {
+                (Ok((expected, _)), Ok((out, stats))) => {
+                    assert!(stats.io_requests > 0, "{sql}: the partitions are spilled");
+                    assert_eq!(
+                        sorted(text_rows(&out)),
+                        sorted(text_rows(expected)),
+                        "{sql} {units:?}"
+                    );
+                }
+                (held, spilled) => panic!("{sql} {units:?}: held {held:?}, spilled {spilled:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn frames_the_second_pass_cannot_follow_are_refused_when_planned() {
+    // A frame cannot start at the end of the partition, and a RANGE offset needs one order key: the two-pass
+    // evaluation of a spilled partition never meets either.
+    let catalogue = Catalogue::operators();
+    for sql in [
+        "SELECT sum(qty) OVER (ORDER BY _id ROWS BETWEEN UNBOUNDED FOLLOWING AND UNBOUNDED FOLLOWING) FROM events",
+        "SELECT sum(qty) OVER (ORDER BY ts, _id RANGE BETWEEN 10 FOLLOWING AND UNBOUNDED FOLLOWING) FROM events",
+    ] {
+        assert!(catalogue.physical(sql).is_err(), "{sql}");
+    }
+}
+
 #[test]
 fn nth_value_counted_far_from_the_end_ends_with_146_at_the_statement_limit_instead_of_growing() {
     // `nth_value(x, -n)` keeps the last `n` values of a spilled partition: with `n` past its rows, every value, some

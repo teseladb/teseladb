@@ -1,11 +1,14 @@
 //! A limit's rows carried down the plan it reads: under the projections, into a `DISTINCT` aggregation, into a
 //! sort's top-k aggregation, and past the windows that need only rows before the limit.
+//!
+//! These run on the plan the lowering just built, where a projection and a window always read one input (`node`
+//! with `vec![input]`), so each steps to that input.
 
 use super::*;
 
 /// The first node under the projections from `plan`, which keep its rows.
 fn under_projections(mut plan: &mut PhysicalPlan) -> &mut PhysicalPlan {
-    while matches!(plan.op, OperatorSpec::Projection { .. }) && plan.inputs.len() == 1 {
+    while matches!(plan.op, OperatorSpec::Projection { .. }) {
         plan = &mut plan.inputs[0];
     }
     plan
@@ -45,9 +48,6 @@ pub(super) fn topk_aggregation(plan: &mut PhysicalPlan, exprs: &[PhysicalSortExp
             return;
         };
         index = source.index();
-        if plan.inputs.len() != 1 {
-            return;
-        }
         plan = &mut plan.inputs[0];
     }
     let OperatorSpec::Aggregate(spec) = &mut plan.op else { return };
@@ -142,9 +142,140 @@ pub(super) fn limit_past_windows(plan: &mut PhysicalPlan, rows: usize) {
             }
             _ => return,
         }
-        if plan.inputs.len() != 1 {
-            return;
-        }
         plan = &mut plan.inputs[0];
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use teseladb_columns::array::{ArrayRef, Int64Array};
+    use teseladb_columns::compute::SortOptions;
+    use teseladb_columns::datatypes::{DataType, Field, Schema};
+    use teseladb_columns::record_batch::RecordBatch;
+
+    use super::*;
+    use crate::memory::MemoryCatalogue;
+    use crate::stage::RangeInfo;
+
+    fn catalogue() -> MemoryCatalogue {
+        let schema = Rc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, true),
+        ]));
+        let k: ArrayRef = Rc::new(Int64Array::from_iter_values((0..40).map(|i| i % 7)));
+        let v: ArrayRef =
+            Rc::new(Int64Array::from_iter((0..40).map(|i| (i % 5 != 0).then_some(i))));
+        let batch = RecordBatch::try_new(Rc::clone(&schema), vec![k, v]).expect("a batch");
+        MemoryCatalogue::new().with_table(
+            "t",
+            schema,
+            vec![batch],
+            vec![RangeInfo { id: 1, node: 0, rows: 40 }],
+        )
+    }
+
+    /// The plan of `sql` and the first aggregation in it.
+    fn plan_of(sql: &str) -> PhysicalPlan {
+        catalogue().physical(sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
+    }
+
+    fn aggregate(plan: &mut PhysicalPlan) -> &mut PhysicalPlan {
+        if matches!(plan.op, OperatorSpec::Aggregate(_)) {
+            return plan;
+        }
+        aggregate(plan.inputs.first_mut().expect("an aggregation below"))
+    }
+
+    fn spec(plan: &mut PhysicalPlan) -> &mut AggregateSpec {
+        match &mut aggregate(plan).op {
+            OperatorSpec::Aggregate(spec) => spec,
+            _ => unreachable!("an aggregation"),
+        }
+    }
+
+    #[test]
+    fn a_distinct_limit_bounds_only_a_single_aggregation_of_groups_without_aggregates_or_bound() {
+        let groups = || plan_of("SELECT DISTINCT k FROM t");
+        let mut plan = groups();
+        limited_distinct(&mut plan, 3);
+        assert_eq!(spec(&mut plan).limit, Some(AggregateLimit::Distinct(3)));
+        // No rows, a partial half or a bound already there leave it as it is.
+        let mut none = groups();
+        limited_distinct(&mut none, 0);
+        assert_eq!(spec(&mut none).limit, None);
+        let mut partial = groups();
+        spec(&mut partial).mode = AggregateMode::Partial;
+        limited_distinct(&mut partial, 3);
+        assert_eq!(spec(&mut partial).limit, None);
+        let mut bounded = groups();
+        spec(&mut bounded).limit = Some(AggregateLimit::Distinct(9));
+        limited_distinct(&mut bounded, 3);
+        assert_eq!(spec(&mut bounded).limit, Some(AggregateLimit::Distinct(9)));
+        // Neither aggregates nor groups: a single row, not bounded by groups.
+        let mut no_groups = groups();
+        spec(&mut no_groups).group_by.clear();
+        limited_distinct(&mut no_groups, 3);
+        assert_eq!(spec(&mut no_groups).limit, None);
+        // With an aggregate.
+        let mut counted = plan_of("SELECT k, count(*) FROM t GROUP BY k");
+        limited_distinct(&mut counted, 3);
+        assert_eq!(spec(&mut counted).limit, None);
+    }
+
+    #[test]
+    fn a_top_k_bounds_only_a_single_unbounded_aggregation_of_one_min_or_max() {
+        let sort = |index: usize, descending: bool| PhysicalSortExpr {
+            expr: Rc::new(Column::new("m", index)),
+            options: SortOptions { descending, nulls_first: false },
+        };
+        let maximum = || plan_of("SELECT k, max(v) FROM t GROUP BY k");
+        let bounded = |plan: &mut PhysicalPlan| spec(plan).limit.is_some();
+
+        let mut plan = maximum();
+        topk_aggregation(aggregate(&mut plan), &[sort(1, true)], 3);
+        assert!(bounded(&mut plan));
+        // No rows, or more than a top-k keeps.
+        for limit in [0, TOP_K_MAX_ROWS + 1] {
+            let mut plan = maximum();
+            topk_aggregation(aggregate(&mut plan), &[sort(1, true)], limit);
+            assert!(!bounded(&mut plan), "{limit}");
+        }
+        // A partial half, or a bound already there.
+        let mut partial = maximum();
+        spec(&mut partial).mode = AggregateMode::Partial;
+        topk_aggregation(aggregate(&mut partial), &[sort(1, true)], 3);
+        assert!(!bounded(&mut partial));
+        let mut twice = maximum();
+        spec(&mut twice).limit = Some(AggregateLimit::Distinct(9));
+        topk_aggregation(aggregate(&mut twice), &[sort(1, true)], 3);
+        assert_eq!(spec(&mut twice).limit, Some(AggregateLimit::Distinct(9)));
+        // An aggregate of two arguments.
+        let mut two = plan_of("SELECT k, corr(v, k) FROM t GROUP BY k");
+        topk_aggregation(aggregate(&mut two), &[sort(1, true)], 3);
+        assert!(!bounded(&mut two));
+        // The order within a group means nothing to a maximum: it is dropped, and the top-k applies.
+        let mut ordered = plan_of("SELECT k, max(v ORDER BY k) FROM t GROUP BY k");
+        topk_aggregation(aggregate(&mut ordered), &[sort(1, true)], 3);
+        assert!(bounded(&mut ordered));
+        // NULLS FIRST over a value that may be null.
+        let mut nulls_first = maximum();
+        let first = PhysicalSortExpr {
+            expr: Rc::new(Column::new("m", 1)),
+            options: SortOptions { descending: true, nulls_first: true },
+        };
+        topk_aggregation(aggregate(&mut nulls_first), &[first], 3);
+        assert!(!bounded(&mut nulls_first));
+    }
+
+    #[test]
+    fn a_limit_past_windows_reaches_no_sort_through_another_operator() {
+        // A limit over a filter of a window does not bound the sort under it.
+        let sql = "SELECT * FROM (SELECT k, sum(v) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s \
+                   FROM t) WHERE s > 3";
+        let mut plan = plan_of(sql);
+        let before = plan.to_string();
+        limit_past_windows(&mut plan, 2);
+        assert_eq!(plan.to_string(), before);
     }
 }

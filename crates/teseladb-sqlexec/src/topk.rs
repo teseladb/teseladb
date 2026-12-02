@@ -20,6 +20,7 @@ use teseladb_sqlplan::physical_common::sort_expr::PhysicalSortExpr;
 use crate::budget::Budget;
 use crate::cut::{rows_bytes, rows_within};
 use crate::error;
+use crate::error::Invariant;
 use crate::join::{BoundsSink, KeyBounds};
 use crate::operator::{Batch, InputId, Inputs, Operator, StatementEnv, Step};
 use crate::sort::keys::SortKeys;
@@ -97,14 +98,15 @@ impl TopK {
     fn send_threshold(&mut self) -> Result<()> {
         let Self { threshold, heap, batches, k, schema, .. } = self;
         let Some(threshold) = threshold else { return Ok(()) };
-        if heap.len() < *k {
-            return Ok(());
-        }
-        let Some(top) = heap.peek() else { return Ok(()) };
+        // Only a full heap has a worst row that bounds the rows to come.
+        let full = heap.len() >= *k;
+        let Some(top) = heap.peek().filter(|_| full) else { return Ok(()) };
         if threshold.sent == Some(top.seq) {
             return Ok(());
         }
-        let Some((batch, _)) = batches.get(&top.batch) else { return Ok(()) };
+        // `insert` adds the batch of every row it pushes before it sends the threshold.
+        let (batch, _) =
+            batches.get(&top.batch).invariant("the batch of the worst row of a top-k")?;
         let value = ScalarValue::try_from_array(batch.column(threshold.column), top.row)?;
         threshold.sent = Some(top.seq);
         if value.is_null() {
@@ -349,6 +351,75 @@ mod tests {
 
         assert!(whole.held() > 8_000);
         assert_eq!(sliced.held(), whole.held());
+    }
+
+    /// The rows of `batches` a top-k of `k` by `n` gives with steps of `units` units, and the bounds it sent.
+    fn top_of(
+        schema: &SchemaRef,
+        batches: Vec<RecordBatch>,
+        k: usize,
+        units: u64,
+    ) -> (Vec<Option<i64>>, Vec<KeyBounds>) {
+        use std::cell::RefCell;
+
+        use teseladb_columns::account::MemoryAccount;
+        use teseladb_columns::array::Array;
+
+        use crate::driver::{Driver, Node};
+        use crate::source::BatchSource;
+
+        let sent: Rc<RefCell<Vec<KeyBounds>>> = Rc::default();
+        let into = Rc::clone(&sent);
+        let sink = BoundsSink(Rc::new(move |bounds: &[KeyBounds]| {
+            into.borrow_mut().extend_from_slice(bounds);
+        }));
+        let order = vec![PhysicalSortExpr {
+            expr: col("n", schema).expect("n"),
+            options: SortOptions { descending: false, nulls_first: false },
+        }];
+        let top = TopK::try_new(order, Rc::clone(schema), k)
+            .expect("a top-k")
+            .with_threshold(0, false, sink);
+        let source = Node::leaf(Box::new(BatchSource::new(Rc::clone(schema), batches)));
+        let mut root = Node::new(Box::new(top), vec![source]);
+        let env = StatementEnv::new(0, 7, MemoryAccount::new(1 << 30));
+        let out = Driver::with_units(&env, units).run(&mut root).expect("rows");
+        let given = out
+            .iter()
+            .flat_map(|b| {
+                let n = b.column(0).as_any().downcast_ref::<Int64Array>().expect("ints");
+                (0..n.len()).map(|i| n.is_valid(i).then(|| n.value(i))).collect::<Vec<_>>()
+            })
+            .collect();
+        let sent = sent.borrow().clone();
+        (given, sent)
+    }
+
+    #[test]
+    fn a_heap_not_yet_full_or_whose_worst_row_is_null_sends_no_bound() {
+        let schema = Rc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, true),
+            Field::new("s", DataType::Utf8, true),
+        ]));
+        let batch = |values: Vec<Option<i64>>| {
+            let s: ArrayRef = Rc::new(StringArray::from_iter_values(
+                values.iter().map(|v| format!("{v:?}").repeat(512)),
+            ));
+            let n: ArrayRef = Rc::new(Int64Array::from(values));
+            RecordBatch::try_new(Rc::clone(&schema), vec![n, s]).expect("a batch")
+        };
+        // Fewer rows than k: the heap is never full.
+        let (given, sent) = top_of(&schema, vec![batch(vec![Some(3), Some(1), Some(2)])], 10, 97);
+        assert_eq!(given, vec![Some(1), Some(2), Some(3)]);
+        assert!(sent.is_empty(), "{sent:?}");
+        // Two values and nulls for a heap of four: its worst row is null, which bounds nothing.
+        let rows = vec![None, Some(5), None, None, Some(4), None];
+        let (given, sent) = top_of(&schema, vec![batch(rows.clone())], 4, 97);
+        assert_eq!(given, vec![Some(4), Some(5), None, None]);
+        assert!(sent.is_empty(), "{sent:?}");
+        // Rows wider than a step of three units: one row a step, with the same rows.
+        let (narrow, _) = top_of(&schema, vec![batch(rows.clone()), batch(rows)], 4, 3);
+        assert_eq!(narrow, vec![Some(4), Some(4), Some(5), Some(5)]);
     }
 
     /// 025 FR-052: once the heap is full, each better row that replaces the worst sends the worst row's first key as

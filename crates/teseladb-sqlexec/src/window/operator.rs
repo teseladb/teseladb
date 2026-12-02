@@ -554,6 +554,106 @@ mod tests {
         assert!(sliced.spill.is_none());
     }
 
+    /// A sum over `frame`, ordered by `n`, over rows of `schema`.
+    fn sum_over(
+        schema: &SchemaRef,
+        frame: teseladb_sqlplan::expr::WindowFrame,
+    ) -> Rc<dyn crate::physical_expr::window::WindowExpr> {
+        use teseladb_sqlfn::aggregate::sum::sum_udaf;
+        use teseladb_sqlplan::expr::WindowFunctionDefinition;
+
+        use crate::physical_expr::PhysicalSortExpr;
+        use crate::physical_expr::expressions::Column;
+        use crate::window::expr::create_window_expr;
+
+        let order = [PhysicalSortExpr::new_default(Rc::new(Column::new("n", 0)))];
+        let value: Rc<dyn PhysicalExpr> = Rc::new(Column::new("n", 0));
+        create_window_expr(
+            &WindowFunctionDefinition::AggregateUDF(sum_udaf()),
+            "total".to_owned(),
+            &[value],
+            &order,
+            Rc::new(frame),
+            Rc::clone(schema),
+            false,
+            false,
+            None,
+        )
+        .expect("a window expression")
+    }
+
+    /// The rows the operator of `expr` gives over `batches` with steps of `units` units.
+    fn run(
+        expr: &Rc<dyn crate::physical_expr::window::WindowExpr>,
+        schema: &SchemaRef,
+        batches: Vec<RecordBatch>,
+        units: u64,
+    ) -> Vec<String> {
+        use crate::driver::{Driver, Node};
+        use crate::source::BatchSource;
+
+        let operator =
+            WindowOperator::try_new(vec![Rc::clone(expr)], Vec::new(), Rc::clone(schema))
+                .expect("an operator");
+        let source = Node::leaf(Box::new(BatchSource::new(Rc::clone(schema), batches)));
+        let mut root = Node::new(Box::new(operator), vec![source]);
+        let env = StatementEnv::new(1_700_000_000_000_000, 42, MemoryAccount::new(1 << 34));
+        let out = Driver::with_units(&env, units).run(&mut root).expect("rows");
+        let mut rows = Vec::new();
+        for batch in &out {
+            let n = batch.column(0).as_any().downcast_ref::<Int64Array>().expect("n");
+            let total = batch.column(2);
+            for row in 0..batch.num_rows() {
+                let value = teseladb_sqlplan::common::ScalarValue::try_from_array(total, row)
+                    .expect("a value");
+                rows.push(format!("{}|{value}", n.value(row)));
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn empty_batches_and_rows_wider_than_a_step_give_the_rows_of_one_whole_step() {
+        use teseladb_sqlplan::common::ScalarValue;
+        use teseladb_sqlplan::expr::{WindowFrame, WindowFrameBound, WindowFrameUnits};
+
+        // Rows of 4 KiB each: a step of a few units pays for one at most.
+        let schema = Rc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("s", DataType::Utf8, false),
+        ]));
+        let rows = |range: std::ops::Range<i64>| {
+            let n: ArrayRef = Rc::new(Int64Array::from_iter_values(range.clone()));
+            let s: ArrayRef =
+                Rc::new(StringArray::from_iter_values(range.map(|v| v.to_string().repeat(4096))));
+            RecordBatch::try_new(Rc::clone(&schema), vec![n, s]).expect("a batch")
+        };
+        let empty = RecordBatch::new_empty(Rc::clone(&schema));
+        let batches = vec![empty.clone(), rows(0..20), empty.clone(), rows(20..40), empty.clone()];
+        // A bounded frame is streamed; a frame to the end of the partition is held.
+        let bounded = WindowFrame::new_bounds(
+            WindowFrameUnits::Rows,
+            WindowFrameBound::Preceding(ScalarValue::UInt64(Some(1))),
+            WindowFrameBound::CurrentRow,
+        );
+        let to_the_end = WindowFrame::new_bounds(
+            WindowFrameUnits::Rows,
+            WindowFrameBound::Preceding(ScalarValue::UInt64(Some(1))),
+            WindowFrameBound::Following(ScalarValue::UInt64(None)),
+        );
+        for frame in [bounded, to_the_end] {
+            let expr = sum_over(&schema, frame);
+            let whole = run(&expr, &schema, batches.clone(), u64::MAX / 4);
+            assert_eq!(whole.len(), 40);
+            for units in [1, 3, 97] {
+                assert_eq!(run(&expr, &schema, batches.clone(), units), whole, "{units}");
+            }
+            // An input of empty batches only gives no rows.
+            assert!(run(&expr, &schema, vec![empty.clone(), empty.clone()], 97).is_empty());
+            assert!(run(&expr, &schema, Vec::new(), 97).is_empty());
+        }
+    }
+
     #[test]
     fn a_partition_over_the_limit_that_cannot_be_spilled_ends_with_146() {
         use teseladb_sqlfn::aggregate::sum::sum_udaf;

@@ -38,7 +38,9 @@ use teseladb_sqlplan::physical_common::utils::scatter;
 
 pub(super) type WhenThen = (Rc<dyn PhysicalExpr>, Rc<dyn PhysicalExpr>);
 
-#[derive(Debug, Hash, PartialEq, Eq)]
+/// How a CASE is evaluated, derived from its body: a [`CaseExpr`] is hashed and compared by its body alone, so the
+/// method needs neither.
+#[derive(Debug)]
 enum EvalMethod {
     /// CASE WHEN condition THEN result
     ///      [WHEN ...]
@@ -77,30 +79,6 @@ enum EvalMethod {
     /// See [`LiteralLookupTable`] for more details
     WithExprScalarLookupTable(LiteralLookupTable),
 }
-
-/// Implementing hash so we can use `derive` on [`EvalMethod`].
-///
-/// not implementing actual [`Hash`] as it is not dyn compatible so we cannot implement it for
-/// `dyn` [`literal_lookup_table::WhenLiteralIndexMap`].
-///
-/// So implementing empty hash is still valid as the data is derived from `PhysicalExpr` s which are already hashed
-impl Hash for LiteralLookupTable {
-    fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
-}
-
-/// Implementing Equal so we can use `derive` on [`EvalMethod`].
-///
-/// not implementing actual [`PartialEq`] as it is not dyn compatible so we cannot implement it for
-/// `dyn` [`literal_lookup_table::WhenLiteralIndexMap`].
-///
-/// So we always return true as the data is derived from `PhysicalExpr` s which are already compared
-impl PartialEq for LiteralLookupTable {
-    fn eq(&self, _other: &Self) -> bool {
-        true
-    }
-}
-
-impl Eq for LiteralLookupTable {}
 
 /// The body of a CASE expression which consists of an optional base expression, the "when/then"
 /// branches and an optional "else" branch.
@@ -236,7 +214,7 @@ impl CaseBody {
 ///
 /// When `supports_projection` is false, evaluation uses the original body and full batch because
 /// the expression may depend on input columns that are not visible in its children.
-#[derive(Debug, Hash, PartialEq, Eq)]
+#[derive(Debug)]
 struct ProjectedCaseBody {
     projection: Vec<usize>,
     body: CaseBody,
@@ -2350,7 +2328,7 @@ mod tests {
         let predicate =
             Rc::new(BinaryExpr::new(make_col("c1", 0), Operator::LtEq, make_lit_i32(250)));
         let expr = CaseExpr::try_new(None, vec![(predicate, make_col("c2", 1))], None)?;
-        assert_eq!(expr.eval_method, EvalMethod::InfallibleExprOrNull);
+        assert!(matches!(expr.eval_method, EvalMethod::InfallibleExprOrNull));
         match expr.evaluate(&batch)? {
             ColumnarValue::Array(array) => {
                 assert_eq!(1000, array.len());
@@ -3325,6 +3303,66 @@ mod tests {
         assert!(multiple_arrays(&DataType::Union(union.clone(), UnionMode::Sparse)));
         assert!(!multiple_arrays(&DataType::Union(union, UnionMode::Dense)));
         assert!(!multiple_arrays(&DataType::Int32));
+        let no_fields: Vec<teseladb_columns::datatypes::FieldRef> = Vec::new();
+        assert!(!multiple_arrays(&DataType::Struct(no_fields.into())));
+    }
+
+    #[test]
+    fn a_when_that_matches_every_row_gives_its_then_column_whole() -> Result<()> {
+        let batch = case_test_batch1()?;
+        let schema = batch.schema();
+        // `CASE WHEN true THEN b WHEN false THEN c END`: two branches, the first true on every row, so its column is
+        // the whole result.
+        let b = col("b", &schema)?;
+        let expr = CaseExpr::try_new(
+            None,
+            vec![(lit(true), Rc::clone(&b)), (lit(false), col("c", &schema)?)],
+            None,
+        )?;
+        assert!(matches!(expr.eval_method, EvalMethod::NoExpression(_)));
+        let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+        assert_eq!(&result, batch.column(1));
+        Ok(())
+    }
+
+    #[test]
+    fn literals_of_mixed_types_are_not_looked_up_in_a_table() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+        let a = || col("a", &schema);
+        let cases = [
+            // WHEN values of two types.
+            (vec![(lit(1i32), lit("one")), (lit(2i64), lit("two"))], None),
+            // THEN values of two types.
+            (vec![(lit(1i32), lit("one")), (lit(2i32), lit(2i32))], None),
+            // An ELSE of another type than the THEN values.
+            (vec![(lit(1i32), lit("one")), (lit(2i32), lit("two"))], Some(lit(3i32))),
+        ];
+        for (when_then, else_expr) in cases {
+            let expr = CaseExpr::try_new(Some(a()?), when_then, else_expr)?;
+            assert!(matches!(expr.eval_method, EvalMethod::WithExpression(_)), "{expr}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_when_that_is_not_boolean_is_refused_when_evaluated() -> Result<()> {
+        let batch = case_test_batch1()?;
+        let schema = batch.schema();
+        let a = col("a", &schema)?;
+        // Two branches: the general method.
+        let general = CaseExpr::try_new(
+            None,
+            vec![(Rc::clone(&a), lit(1i32)), (Rc::clone(&a), col("b", &schema)?)],
+            None,
+        )?;
+        let error = general.evaluate(&batch).unwrap_err();
+        assert!(error.to_string().contains("did not return a BooleanArray"), "{error}");
+        // One branch of literals: the method of two scalars.
+        let scalars = CaseExpr::try_new(None, vec![(a, lit(1i32))], Some(lit(2i32)))?;
+        assert!(matches!(scalars.eval_method, EvalMethod::ScalarOrScalar));
+        let error = scalars.evaluate(&batch).unwrap_err();
+        assert!(error.to_string().contains("did not return a BooleanArray"), "{error}");
+        Ok(())
     }
 
     #[test]
