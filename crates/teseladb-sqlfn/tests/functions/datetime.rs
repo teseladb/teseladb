@@ -368,3 +368,32 @@ fn to_timestamp_refuses_texts_past_nanoseconds_and_formats_it_cannot_read() {
         "Unsupported data type",
     );
 }
+
+#[test]
+fn to_unixtime_keeps_the_order_of_integers_and_takes_formats_only_after_text() -> Result<()> {
+    use teseladb_sqlfn::scalar::datetime::to_unixtime::ToUnixtimeFunc;
+    let func = ToUnixtimeFunc::new();
+    let order = SortProperties::Ordered(SortOptions::default());
+    let integers = ExprProperties::new_unknown()
+        .with_range(Interval::make_unbounded(&DataType::Int64)?)
+        .with_order(order)
+        .with_strictly_order_preserving(true);
+    let floats =
+        ExprProperties::new_unknown().with_range(Interval::make_unbounded(&DataType::Float64)?);
+    assert_eq!(func.output_ordering(std::slice::from_ref(&integers))?, order);
+    assert!(func.strictly_order_preserving(std::slice::from_ref(&integers))?);
+    assert_eq!(func.output_ordering(std::slice::from_ref(&floats))?, SortProperties::Unordered);
+    assert!(!func.preserves_lex_ordering(&[integers.clone(), integers.clone()])?);
+    assert!(!func.strictly_order_preserving(&[integers.clone(), integers])?);
+
+    let to_unixtime = datetime::to_unixtime();
+    assert_error(
+        invoke(&to_unixtime, vec![scalar(ScalarValue::Int64(Some(1))), scalar(text("%Y"))], 1),
+        "only accepts format arguments with string input",
+    );
+    assert_error(
+        invoke(&to_unixtime, vec![scalar(ScalarValue::Boolean(Some(true)))], 1),
+        "Unsupported data type Boolean for function to_unixtime",
+    );
+    Ok(())
+}
