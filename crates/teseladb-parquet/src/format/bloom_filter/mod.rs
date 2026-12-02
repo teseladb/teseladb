@@ -726,13 +726,9 @@ impl Sbbf {
             )));
         }
 
+        // The check above makes the bitset the rest of `bytes` exactly: the range is in bounds.
         let start = header_len as usize;
-        let end = (header_len + bitset_length) as usize;
-        let bitset = bytes
-            .get(start..end)
-            .ok_or_else(|| ParquetError::General("Bloom filter bitset is invalid".to_string()))?;
-
-        Ok(Self::new(bitset))
+        Ok(Self::new(&bytes[start..]))
     }
 }
 
@@ -752,6 +748,40 @@ mod tests {
     #[test]
     fn test_hash_bytes() {
         assert_eq!(hash_as_bytes(""), 17241709254077376921);
+    }
+
+    /// A writer that takes nothing.
+    struct Refusing;
+
+    impl Write for Refusing {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("full"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_filter_says_what_it_could_not_write_and_refuses_a_negative_length() {
+        let filter = Sbbf::new_with_num_of_bytes(32);
+        let error = filter.write(Refusing).unwrap_err();
+        assert!(error.to_string().contains("Could not write bloom filter header"), "{error}");
+        let error = filter.write_bitset(Refusing).unwrap_err();
+        assert!(error.to_string().contains("Could not write bloom filter bit set"), "{error}");
+        assert!(filter.estimated_memory_size() >= 32);
+
+        let mut bytes = Vec::new();
+        let header = BloomFilterHeader { num_bytes: -1, ..filter.header() };
+        header.write_thrift(&mut ThriftCompactOutputProtocol::new(&mut bytes)).unwrap();
+        let error = Sbbf::from_bytes(&bytes).unwrap_err();
+        assert!(error.to_string().contains("Bloom filter length is invalid"), "{error}");
+    }
+
+    #[test]
+    fn blocks_join_bit_by_bit() {
+        let joined = Block([1, 0, 0, 0, 0, 0, 0, 2]) | Block([4, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(joined.0, [5, 0, 0, 0, 0, 0, 0, 3]);
     }
 
     #[test]
