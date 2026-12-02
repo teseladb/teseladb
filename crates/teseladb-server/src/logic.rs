@@ -46,7 +46,7 @@ use crate::clustertime_keys::KeyDriver;
 use crate::coresm::{CoreOutput, CoreSm, Group0Holder};
 use crate::data::{DataCore, DataReq, DataSender, Fold, IoOwner};
 use crate::data_wire::RemoteReq;
-use crate::forward::{GATE_BEHIND, GATE_HELD, Request};
+use crate::forward::{Fetch, FetchReply, GATE_BEHIND, GATE_HELD, Request};
 use crate::frames::{from_wire, to_wire};
 use crate::liveness::{LivenessDriver, NodeRoles, SharedLoads, core_load};
 use crate::node::FOUNDER;
@@ -200,6 +200,13 @@ pub enum NodeMsg {
     /// A frame another core of the node received for a range this core runs (007 FR-011: the
     /// range moved between cores), with the node that sent it.
     Stray(NodeId, PeerFrame),
+    /// A request of node `.0.0` (its number `.0.1`) for a piece of the export of a range this
+    /// core runs, which core `.2` of the node received without running it (007 FR-011): the
+    /// answers go back through that core ([`NodeMsg::FetchAnswer`]).
+    FetchFor((NodeId, u64), Fetch, u16),
+    /// The answer to request `.0.1` of node `.0.0` that this core received and another core of
+    /// the node served: this core sends it on its connection.
+    FetchAnswer((NodeId, u64), Bytes),
     /// A client worker served reads of this range of this core on its own thread (005 FR-028).
     OutsideReads(GroupId),
     /// A frame of the native SQL for node `.0` (025 FR-046): the core writes it on its connection.
@@ -1274,6 +1281,23 @@ impl NodeLogic {
         }
     }
 
+    /// The answers this core gave to requests for pieces that other cores of the node received go
+    /// back to those cores, which send them (007 FR-011).
+    fn forward_fetch_answers(&mut self) {
+        let Some(data) = &mut self.data else { return };
+        for (via, from, body) in data.take_relayed() {
+            self.relay_answer(via, from, body);
+        }
+    }
+
+    /// Hands answer `body` to request `from` to core `via`, which received it; a core that is
+    /// stopping or whose mailbox is full drops it, as the network may, and the asker asks again.
+    fn relay_answer(&self, via: u16, from: (NodeId, u64), body: Bytes) {
+        if let Some(tx) = self.cores.get(usize::from(via)) {
+            let _ = tx.send(CoreInput::App(NodeMsg::FetchAnswer(from, body)));
+        }
+    }
+
     /// The frames this core received for ranges another core of the node runs go to that core;
     /// a core that is stopping or whose mailbox is full drops them, as the network may.
     fn forward_strays(&mut self) {
@@ -1345,6 +1369,7 @@ impl NodeLogic {
         self.send_folds_due();
         self.forward_group0();
         self.forward_relocations();
+        self.forward_fetch_answers();
         let applied = self.group0().map_or(0, |sm| sm.applied);
         // Before any change of the catalog is answered, the workers can read it (H-017), and its
         // indexes, which they pin without a message (009 FR-021).
@@ -1917,8 +1942,26 @@ impl NodeLogic {
             for f in actions.forwarded {
                 match (Request::decode(&f.body), &mut self.data) {
                     // The range's core answers once it has the piece.
+                    // A range another core of the node runs: that core serves it, and its answers
+                    // come back to go on this core's connection (007 FR-011). One whose mailbox
+                    // is full or closed answers "not ready", and the replica asks again.
                     (Ok(Request::Fetch(fetch)), Some(data)) => {
-                        data.on_fetch(&mut self.core, (f.from, f.req), fetch, self.now);
+                        let from = (f.from, f.req);
+                        let to = data.fetch_holder(&self.core, fetch.group);
+                        let tx = to.and_then(|c| self.cores.get(usize::from(c)));
+                        match tx {
+                            Some(tx) => {
+                                let via = self.core.core_index();
+                                if tx
+                                    .send(CoreInput::App(NodeMsg::FetchFor(from, fetch, via)))
+                                    .is_err()
+                                {
+                                    let body = Bytes::from_vec(FetchReply::NotReady.encode());
+                                    self.core.answer_forward(from.0, from.1, body);
+                                }
+                            }
+                            None => data.on_fetch(&mut self.core, from, fetch, self.now),
+                        }
                     }
                     // An empty answer ends the sender's wait.
                     (Ok(Request::Group0(cmd)), _) => {
@@ -2499,6 +2542,13 @@ impl CoreLogic for NodeLogic {
                 }
             }
             NodeMsg::Stray(from, frame) => self.core.on_stray(from, frame, now),
+            NodeMsg::FetchFor(from, fetch, via) => match &mut self.data {
+                Some(data) => data.on_fetch_for(&mut self.core, from, (fetch, via), now),
+                None => {
+                    self.relay_answer(via, from, Bytes::from_vec(FetchReply::NotReady.encode()))
+                }
+            },
+            NodeMsg::FetchAnswer((to, req), body) => self.core.answer_forward(to, req, body),
             NodeMsg::OutsideReads(g) => {
                 if let Some(data) = &mut self.data {
                     data.read_outside(g, now);

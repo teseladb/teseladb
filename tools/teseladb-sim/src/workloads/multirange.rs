@@ -1001,26 +1001,13 @@ impl MultiRangeWorkload {
             });
             if stale_everywhere || covers {
                 // The replica keeps the snapshot as its own without its data, votes and appends
-                // meanwhile, and asks the leader for a newer one with each round of entries. If
-                // none comes and no replica will ever serve the one it waits for, it opens again
-                // from its log after a while, as the server does.
+                // meanwhile, and asks the leader for a newer one with each round of entries, as
+                // the server does, until one comes.
                 let now = w.now();
-                let since = self.stale.get(&(node, g)).copied();
-                let reopen = stale_everywhere
-                    && since.is_some_and(|t| now.saturating_since(t) >= UNSERVED_FETCH);
                 // Not frozen: it gave the bounds above.
                 let c = w.cluster_core(node, core).expect("its core");
-                if since.is_none() {
+                if !self.stale.contains_key(&(node, g)) {
                     c.reject_awaited(g);
-                }
-                if reopen && c.close_group(g).is_ok() {
-                    self.stale.remove(&(node, g));
-                    if let Some(h) = self.hosts.get_mut(&node) {
-                        h.remove_range(g);
-                    }
-                    self.open_ranges(w, node);
-                    w.settle(node, core);
-                    continue;
                 }
                 self.stale.entry((node, g)).or_insert(now);
                 w.settle(node, core);

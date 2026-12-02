@@ -233,6 +233,32 @@ fn a_leader_sends_its_snapshot_to_a_follower_that_asks_for_it() {
 }
 
 #[test]
+fn a_follower_that_asks_again_gets_a_newer_snapshot_than_the_one_on_its_way() {
+    let (mut net, l, f) = caught_up(57, true);
+    let first = request(&mut net, l, f);
+    let index =
+        |sent: &[Message]| sent.iter().find(|m| m.ty == MessageType::SnapshotReq).map(|m| m.index);
+    let old = index(&first).expect("the first snapshot goes");
+    // The follower parks it waiting for its data, which may never come; meanwhile the leader
+    // applies more and compacts past it.
+    for i in 0..3u8 {
+        net.propose(l, &[i]).expect("propose succeeds");
+    }
+    net.ticks(5);
+    let node = net.nodes.get_mut(&l).expect("get_mut succeeds");
+    let applied = node.applied.last().expect("last succeeds").index;
+    let term = node.store.term(applied).expect("term succeeds");
+    let conf = node.raw.conf().clone();
+    node.store.compact(SnapshotMeta { index: applied, term, conf });
+    assert!(applied > old);
+    // Asked again, the leader does not wait for the older transfer: the newer snapshot goes.
+    let sent = request(&mut net, l, f);
+    assert_eq!(index(&sent), Some(applied), "{sent:?}");
+    // And that one, on its way, answers the next request.
+    assert!(request(&mut net, l, f).is_empty());
+}
+
+#[test]
 fn a_leader_without_a_snapshot_probes_the_follower_that_asks_for_one() {
     let (mut net, l, f) = caught_up(53, false);
     let sent = request(&mut net, l, f);

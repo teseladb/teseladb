@@ -359,6 +359,47 @@ fn a_newer_snapshot_replaces_one_whose_data_never_comes() {
 }
 
 #[test]
+fn a_parked_replica_asks_a_new_leader_for_its_snapshot() {
+    // The follower parks the snapshot of a leader that then hands its role on: the new leader
+    // never sent it anything, and a parked replica dropped its entries and heartbeats without an
+    // answer, so the new leader kept probing a replica that never answered and never sent its
+    // newer snapshot (range 21 of archive-release run arc3f: parked at index 6 for six minutes,
+    // hearing no leader, while its leader was at snapshot 130).
+    let mut c = Cluster::new(3);
+    let l = c.elect();
+    let f = *c.nodes.keys().find(|&&n| n != l).unwrap();
+    let next = *c.nodes.keys().find(|&&n| n != l && n != f).unwrap();
+    c.cut.insert(f);
+    for i in 0..AWAY_ENTRIES {
+        c.propose(l, &[i]);
+    }
+    c.ticks(5);
+    c.nodes[&f].missing.set(true);
+    c.cut.clear();
+    c.ticks(5);
+    let first = c.nodes[&f].data.last().expect("the follower parks the snapshot").1;
+    assert!(c.nodes.get_mut(&l).unwrap().core.transfer_leader(G, next));
+    c.ticks(50);
+    let leads = |c: &Cluster, n: NodeId| c.nodes[&n].core.status(G).unwrap().role == Role::Leader;
+    assert!(leads(&c, next), "the role moved");
+    // The new leader's log moves past the parked snapshot and is compacted.
+    c.propose(next, CUT);
+    for i in 0..AWAY_ENTRIES {
+        c.propose(next, &[i]);
+    }
+    c.ticks(100);
+    let floor = c.nodes[&next].core.state_machine(G).unwrap().snapshot_floor();
+    assert!(floor > first);
+    let (g, newer) = *c.nodes[&f].data.last().unwrap();
+    assert!(g == G && newer >= floor, "still parked at {first}: {newer} < {floor}");
+    c.nodes[&f].missing.set(false);
+    let now = c.now;
+    c.nodes.get_mut(&f).unwrap().core.snapshot_data_ready(G, now);
+    c.ticks(20);
+    assert_eq!(c.applied(f), c.applied(next), "the follower caught up");
+}
+
+#[test]
 fn a_follower_told_its_snapshot_is_stale_gets_a_newer_one_at_once() {
     let mut c = Cluster::new(3);
     let l = c.elect();
@@ -372,19 +413,19 @@ fn a_follower_told_its_snapshot_is_stale_gets_a_newer_one_at_once() {
     c.cut.clear();
     c.ticks(5);
     let first = c.nodes[&f].data.last().expect("the follower parks it").1;
-    c.propose(l, CUT);
-    for i in 0..AWAY_ENTRIES {
-        c.propose(l, &[i]);
-    }
-    let floor = c.nodes[&l].core.state_machine(G).unwrap().snapshot_floor();
     // Nothing to reject on a group it does not have, or one that waits for nothing.
     let other = *c.nodes.keys().find(|&&n| n != l && n != f).unwrap();
     c.nodes.get_mut(&f).unwrap().core.reject_awaited(GroupId(99));
     c.nodes.get_mut(&other).unwrap().core.reject_awaited(G);
     c.ticks(1);
     assert_eq!(c.nodes[&f].data.last().unwrap().1, first);
-    // Well before the leader would give the transfer up, the follower's rejection brings the
-    // newer snapshot.
+    c.propose(l, CUT);
+    for i in 0..AWAY_ENTRIES {
+        c.propose(l, &[i]);
+    }
+    let floor = c.nodes[&l].core.state_machine(G).unwrap().snapshot_floor();
+    // Well before the leader would give the transfer up, the follower's rejection (or its ask
+    // with the leader's next round) brings the newer snapshot.
     c.nodes.get_mut(&f).unwrap().core.reject_awaited(G);
     c.ticks(5);
     let newer = c.nodes[&f].data.last().unwrap().1;

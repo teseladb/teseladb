@@ -287,12 +287,16 @@ impl RawNode {
     }
 
     /// `peer` waits for a snapshot and cannot use its log (its state machine lacks the data of the
-    /// log's start): the newest snapshot goes to it, however much of the log it has. A transfer on
-    /// its way already answers it. Without a snapshot, probing starts again as after a failed
-    /// transfer.
+    /// log's start): the newest snapshot goes to it, however much of the log it has. A transfer of
+    /// the newest one on its way already answers it; one of an older snapshot does not, since the
+    /// follower may be waiting for that one's data and never answer it. Without a snapshot,
+    /// probing starts again as after a failed transfer.
     pub fn request_snapshot(&mut self, peer: NodeId, store: &dyn LogStore) {
-        let in_flight =
-            self.prs.get(&peer).is_some_and(|p| matches!(p.state, ProgressState::Snapshot(_)));
+        let newest = store.snapshot_index();
+        let in_flight = self
+            .prs
+            .get(&peer)
+            .is_some_and(|p| matches!(p.state, ProgressState::Snapshot(i) if i >= newest));
         if self.role != Role::Leader || in_flight {
             return;
         }
