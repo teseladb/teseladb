@@ -237,6 +237,24 @@ fn gcd_of_decimals_of_every_width_keeps_their_scale() -> Result<()> {
 }
 
 #[test]
+fn logarithms_and_roots_keep_order_only_over_inputs_of_their_domain() -> Result<()> {
+    use teseladb_sqlplan::expr::interval_arithmetic::Interval;
+    let order = SortProperties::Ordered(SortOptions::default());
+    let over = |low: f64| -> Result<ExprProperties> {
+        Ok(ExprProperties::new_unknown().with_order(order).with_range(Interval::try_new(
+            ScalarValue::Float64(Some(low)),
+            ScalarValue::Float64(Some(10.0)),
+        )?))
+    };
+    for function in [math::log2(), math::log10(), math::sqrt()] {
+        let name = function.name().to_string();
+        assert_eq!(function.inner().output_ordering(&[over(1.0)?])?, order, "{name}");
+        assert!(function.inner().output_ordering(&[over(-1.0)?]).is_err(), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
 fn lcm_of_decimals_of_every_width_keeps_their_scale() -> Result<()> {
     let lcm = math::lcm();
     for (width, _) in WIDTHS {
