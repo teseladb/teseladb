@@ -198,6 +198,9 @@ fn unnest_of_unnest_takes_apart_lists_of_lists_level_by_level() {
     let both =
         "SELECT unnest(unnest(l)) AS a, unnest(l) AS b FROM (VALUES ([[1, 2], [3]])) AS t(l)";
     assert_eq!(catalogue.rows(both), vec!["1|[1, 2]", "2|[3]", "3|[1, 2]", "NULL|[3]"]);
+    // A struct beside a list of lists is taken apart after the last level, in its place among the columns.
+    let with_struct = "SELECT k, unnest(named_struct('a', k * 10, 'b', 'x')), unnest(unnest(l)) FROM (VALUES (1, [[1, 2], [3]]), (2, [[4]])) AS t(k, l)";
+    assert_eq!(catalogue.rows(with_struct), vec!["1|10|x|1", "1|10|x|2", "1|10|x|3", "2|20|x|4"]);
     let (expected, _) = catalogue.run_with(sql, None).expect("a run");
     for units in [1u64, 7] {
         let (out, stats) = catalogue.run_with(sql, Some(units)).expect("a run");

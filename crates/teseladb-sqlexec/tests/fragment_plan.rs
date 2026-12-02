@@ -614,3 +614,121 @@ fn a_partial_top_of_no_groups_keeps_every_group_of_its_range() {
         assert_eq!(every, countries);
     }
 }
+
+#[test]
+fn a_leaf_stage_joins_the_filters_before_its_projection_and_refuses_what_comes_after_it() {
+    use teseladb_sqlexec::fragment::ExprSpec;
+    use teseladb_sqlexec::physical_expr::expressions::lit;
+    use teseladb_sqlplan::common::SqlError;
+    let catalogue = Catalogue::operators();
+    let plan = catalogue.physical(STATEMENT).expect("planned");
+    let (staged, leaf) = leaf_of(&plan, vec![4, 4]);
+    let stage = &staged.stages[leaf];
+    let names: Vec<&str> = stage.operators.iter().map(OperatorSpec::name).collect();
+    assert_eq!(names, ["Scan", "Projection"], "{stage:?}");
+    let filter = || OperatorSpec::Filter { predicate: lit(true) };
+    let refused = |operators: Vec<OperatorSpec>| {
+        let mut other = stage.clone();
+        other.operators = operators;
+        leaf_spec(&staged, &other, "db.events", 1, 512).expect_err("refused")
+    };
+
+    // A filter between the scan and the projection is carried with the scan's own, which it joins.
+    let mut before = stage.clone();
+    before.operators.insert(1, filter());
+    let spec = leaf_spec(&staged, &before, "db.events", 1, 512).expect("a fragment");
+    assert!(
+        matches!(&spec.filter, Some(ExprSpec::Call { name, args }) if name == "$AND" && args.len() == 2),
+        "{spec:?}"
+    );
+    let mut rows = Vec::new();
+    for range in ranges_of(&spec, 2) {
+        rows.extend(text_rows(&run_fragment(&spec, range)));
+    }
+    assert_eq!(sorted(rows), sorted(catalogue.rows(STATEMENT)));
+
+    // A filter or a second projection over the projection is not the fragment's.
+    let scan = stage.operators[0].clone();
+    let projection = stage.operators[1].clone();
+    for operators in [
+        vec![scan.clone(), projection.clone(), filter()],
+        vec![scan.clone(), projection.clone(), projection.clone()],
+    ] {
+        let error = refused(operators);
+        assert_eq!(code_of(&error), Some(COMMAND_NOT_SUPPORTED), "{error}");
+    }
+    // A leaf stage starts by its scan.
+    let error = refused(vec![projection]);
+    assert!(
+        matches!(&error, SqlError::Internal(m) if m.ends_with("does not start by a scan")),
+        "{error}"
+    );
+
+    // A scan whose filter cannot travel is not a fragment's.
+    let plan = catalogue.physical("SELECT _id FROM events WHERE random() < 2").expect("planned");
+    let (staged, leaf) = leaf_of(&plan, vec![4, 4]);
+    let error = leaf_spec(&staged, &staged.stages[leaf], "db.events", 1, 512).expect_err("refused");
+    assert_eq!(code_of(&error), Some(COMMAND_NOT_SUPPORTED), "{error}");
+}
+
+#[test]
+fn a_partial_top_from_another_node_whose_aggregate_has_a_filter_or_two_states_keeps_every_group() {
+    // The coordinator bounds only a single `min` or `max` without a filter; a specification that comes with a
+    // filter or with an aggregate of two states gets the unbounded partial half, which gives the same rows.
+    use teseladb_sqlexec::fragment::ExprSpec;
+    let catalogue = Catalogue::operators();
+    let sql = "SELECT country, max(qty) AS m FROM events GROUP BY country ORDER BY m DESC LIMIT 2";
+    let (_, leaves) = spread_rows(&catalogue, sql, 2);
+    let bounded = leaves.cuts[0].clone();
+    let (_, filtered) = spread_rows(
+        &catalogue,
+        "SELECT country, max(qty) FILTER (WHERE qty < 9) FROM events GROUP BY country",
+        2,
+    );
+    let Some(PartialSpec::Aggregate { aggregates, top: None, .. }) = &filtered.cuts[0].partial
+    else {
+        panic!("an unbounded partial aggregation: {:?}", filtered.cuts[0])
+    };
+    let filter: ExprSpec = aggregates[0].filter.clone().expect("a filter");
+    let (_, averaged) =
+        spread_rows(&catalogue, "SELECT country, avg(qty) FROM events GROUP BY country", 2);
+    let Some(PartialSpec::Aggregate { aggregates, .. }) = &averaged.cuts[0].partial else {
+        panic!("a partial aggregation: {:?}", averaged.cuts[0])
+    };
+    let average = aggregates[0].clone();
+    let countries = catalogue.rows("SELECT DISTINCT country FROM events").len();
+    let with = |change: &dyn Fn(&mut teseladb_sqlexec::fragment::AggregateSpec)| {
+        let mut spec = bounded.clone();
+        let Some(PartialSpec::Aggregate { aggregates, top: Some(_), .. }) = &mut spec.partial
+        else {
+            panic!("a bounded partial aggregation: {bounded:?}")
+        };
+        change(&mut aggregates[0]);
+        spec
+    };
+    let groups_of = |spec: &FragmentSpec| -> Vec<usize> {
+        ranges_of(spec, 1)
+            .into_iter()
+            .map(|range| run_fragment(spec, range).iter().map(RecordBatch::num_rows).sum())
+            .collect()
+    };
+    assert!(groups_of(&bounded).iter().all(|&groups| groups <= 2));
+    let with_filter = with(&|aggregate| aggregate.filter = Some(filter.clone()));
+    let averaged = with(&|aggregate| *aggregate = average.clone());
+    for spec in [with_filter, averaged] {
+        assert_eq!(groups_of(&spec), vec![countries], "{spec:?}");
+    }
+}
+
+#[test]
+fn a_filter_over_a_projection_of_a_scan_is_not_a_fragment_s() {
+    // The filter on a volatile column stays over the projection that computes it: a fragment filters the scan's
+    // columns only, and the volatile projection does not travel either, so the fragments read the scan and the
+    // coordinator runs the rest.
+    let catalogue = Catalogue::operators();
+    let sql = "SELECT _id FROM (SELECT _id, qty + random() AS r FROM events) AS t WHERE r > 0";
+    let (rows, leaves) = spread_rows(&catalogue, sql, 2);
+    assert_eq!(sorted(rows), sorted(catalogue.rows("SELECT _id FROM events")));
+    let spec = leaves.cuts.first().expect("a leaf");
+    assert!(spec.filter.is_none() && spec.project.is_empty(), "{spec:?}");
+}

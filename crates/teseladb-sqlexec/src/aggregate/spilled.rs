@@ -47,19 +47,21 @@ impl HashAggregate {
         // The accumulators gave their states, which are buffers now: what they held is given back to the statement
         // before the states are encoded, not at the next rows read.
         self.outside.hold(&env.memory, self.held());
-        if self.codec.is_none() {
-            self.codec = Some(SpillCodec::try_new(self.state_schema.clone())?);
-        }
-        let file = *self.partitions[part].spilled.get_or_insert_with(|| env.new_spill_file());
+        let codec = match &mut self.codec {
+            Some(codec) => codec,
+            None => self.codec.insert(SpillCodec::try_new(self.state_schema.clone())?),
+        };
         let mut bytes = Vec::new();
-        if let Some(codec) = &self.codec {
-            codec.encode_into(&states, &mut bytes)?;
-        }
+        codec.encode_into(&states, &mut bytes)?;
+        let file = *self.partitions[part].spilled.get_or_insert_with(|| env.new_spill_file());
         self.writer.queue(file, bytes);
         Ok(())
     }
 
     /// The step once the input ended: spill what remains of a spilled partition, merge it back, give it.
+    ///
+    /// The early states of the partial half (`next` = `usize::MAX`) are never its phase: the step gives them and
+    /// reads again before it finishes, and nothing here gives states early.
     pub(super) fn finish(
         &mut self,
         budget: &mut Budget,
@@ -83,11 +85,6 @@ impl HashAggregate {
                 Phase::Emitting { next, given, ready } => {
                     if let Some(batch) = ready.pop_front() {
                         return Ok(Step::Output(batch));
-                    }
-                    if *next == usize::MAX {
-                        // Early states of the partial half: the input goes on.
-                        self.phase = Phase::Reading;
-                        return Ok(Step::Yield);
                     }
                     let position = *next;
                     let Some(&part) = self.order.get(position) else {
@@ -210,13 +207,19 @@ impl HashAggregate {
     /// Ends a level: what a written partition gathered since joins its file and the file waits in the queue; the
     /// partitions in memory are given first and free their memory, and each written one is merged after, alone.
     fn close_level(&mut self, env: &StatementEnv) -> Result<()> {
-        let (spilled, kept): (Vec<usize>, Vec<usize>) =
-            (0..self.fanout).partition(|&part| self.partitions[part].spilled.is_some());
-        for part in spilled {
-            self.spill(part, env)?;
-            if let Some(file) = self.partitions[part].spilled.take() {
-                self.queue.push_back((file, self.level));
+        let mut spilled = Vec::new();
+        let mut kept = Vec::new();
+        for part in 0..self.fanout {
+            match self.partitions[part].spilled {
+                Some(file) => spilled.push((part, file)),
+                None => kept.push(part),
             }
+        }
+        for (part, file) in spilled {
+            // The rest of the partition joins the file it was written to.
+            self.spill(part, env)?;
+            self.partitions[part].spilled = None;
+            self.queue.push_back((file, self.level));
         }
         self.order = kept;
         self.phase = Phase::Emitting { next: 0, given: 0, ready: VecDeque::new() };

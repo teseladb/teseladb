@@ -62,6 +62,11 @@ fn arguments(
     Ok((args, mask))
 }
 
+/// The value argument of `expr` over `batch`.
+fn value_arg(expr: &Rc<dyn WindowExpr>, batch: &RecordBatch) -> Result<ArrayRef> {
+    expr.evaluate_args(batch)?.into_iter().next().invariant("a window function without its value")
+}
+
 /// `args` without the rows `mask` rules out.
 fn filtered(args: &[ArrayRef], mask: Option<&ArrayRef>) -> Result<Vec<ArrayRef>> {
     let Some(mask) = mask else { return Ok(args.to_vec()) };
@@ -224,11 +229,7 @@ impl Plan {
 
     /// The value argument of the expression over `batch`.
     fn value_arg(&self, batch: &RecordBatch) -> Result<ArrayRef> {
-        self.expr
-            .evaluate_args(batch)?
-            .into_iter()
-            .next()
-            .invariant("a window function without its value")
+        value_arg(&self.expr, batch)
     }
 
     fn accumulator(&mut self) -> Result<&mut Box<dyn Accumulator>> {
@@ -236,7 +237,7 @@ impl Plan {
     }
 
     /// First pass: the aggregates take every row of the partition, `last_value` its last row, and the ends of the
-    /// large peer groups are noted.
+    /// large peer groups are noted. `batch` has rows: the operator neither holds nor writes an empty one.
     fn first(&mut self, batch: &RecordBatch) -> Result<()> {
         match self.kind {
             Kind::Whole | Kind::Sliding(_) => {
@@ -245,20 +246,14 @@ impl Plan {
                 self.accumulator()?.update_batch(&args)?;
             }
             Kind::Pick(_, Pick::Last) => {
-                let args = self.expr.evaluate_args(batch)?;
-                if let Some(arg) = args.first()
-                    && !arg.is_empty()
-                {
-                    self.last_row = Some(ScalarValue::try_from_array(arg.as_ref(), arg.len() - 1)?);
-                }
+                let arg = self.value_arg(batch)?;
+                let last = arg.len().checked_sub(1).invariant("a window batch without rows")?;
+                self.last_row = Some(ScalarValue::try_from_array(arg.as_ref(), last)?);
             }
             _ => {}
         }
-        if self.picker.is_some() {
-            let arg = self.value_arg(batch)?;
-            if let Some(picker) = &mut self.picker {
-                picker.first(&arg)?;
-            }
+        if let Some(picker) = &mut self.picker {
+            picker.first(&value_arg(&self.expr, batch)?)?;
         }
         let starts = match &mut self.first_peers {
             Some(peers) => Some(peers.starts(&self.expr, batch, self.first_rows)?),
@@ -319,6 +314,9 @@ impl Plan {
     /// A peer group starting at `start` was read: if the first pass noted it large, its end (and the ends of the
     /// large groups right after it) are known starts; if it is the last group of the partition, the end of the
     /// partition is, so a last group of any size is not read to its end first.
+    ///
+    /// No large group starts before `start`: the starts come in their order, and each large group was taken out when
+    /// its start was read back or reached as the end of the large group before it.
     fn chain_large_ends(&mut self, start: u64) {
         let mut start = start;
         loop {
@@ -326,9 +324,6 @@ impl Plan {
                 // After the first pass `first_group` is the start of the last group and `first_rows` the rows.
                 self.known.push_back(self.first_rows);
                 return;
-            }
-            while self.large.front().is_some_and(|&(large, _)| large < start) {
-                self.large.pop_front();
             }
             match self.large.front() {
                 Some(&(large, end)) if large == start => {
@@ -457,15 +452,13 @@ impl Plan {
         Ok(value)
     }
 
-    /// Second pass: the values of the rows it can answer, after `arrived` rows of the `rows` of the partition.
+    /// Second pass: the values of the rows it can answer, after `arrived` rows of the `rows` of the partition. It is
+    /// called once per batch read back, which has rows, so `arrived` is past the rows answered before.
     fn answer(&mut self, arrived: u64, rows: u64) -> Result<Option<ArrayRef>> {
         let from = self.answered;
         match self.kind {
             Kind::Streamed => Ok(None),
             Kind::Whole | Kind::Ntile(_) => {
-                if arrived <= from {
-                    return Ok(None);
-                }
                 let count = usize::try_from(arrived - from)
                     .ok()
                     .invariant("the window rows of a stretch in range")?;
@@ -520,11 +513,11 @@ struct Queue {
 }
 
 impl Queue {
+    /// Queues `values`, which are never empty: a plan answers at least one row or nothing, and the stream gives
+    /// rows or nothing.
     fn push(&mut self, values: ArrayRef) {
         self.len += values.len();
-        if !values.is_empty() {
-            self.parts.push_back(values);
-        }
+        self.parts.push_back(values);
     }
 
     /// The first `rows` values, taken out.
@@ -623,14 +616,11 @@ impl SpilledPartition {
         self.plans.iter().filter_map(|plan| plan.picker.as_ref()).map(Picker::scalar_bytes).sum()
     }
 
-    /// The units of the budget one row costs, on average over the first pass.
+    /// The units of the budget one row costs, on average over the first pass; one before any row.
     pub(crate) fn units_per_row(&self) -> u64 {
-        if self.rows == 0 {
-            return 1;
-        }
         let rows = usize::try_from(self.rows).unwrap_or(usize::MAX);
         let bytes = usize::try_from(self.bytes).unwrap_or(usize::MAX);
-        crate::budget::Budget::cost(rows, bytes).div_ceil(self.rows).max(1)
+        crate::budget::Budget::cost(rows, bytes).div_ceil(self.rows.max(1)).max(1)
     }
 
     /// Second pass: `batch` holds the next rows read back; gives the rows whose values are all known, with them.
@@ -693,20 +683,11 @@ impl SpilledPartition {
         Ok(Some(RecordBatch::try_new_with_options(Rc::clone(&self.schema), columns, &options)?))
     }
 
-    /// Whether the second pass read every row of the partition.
-    pub(crate) fn is_read(&self) -> bool {
-        self.arrived >= self.rows
-    }
-
-    /// The rows still waiting once every row was read back: none, if the passes agree.
-    pub(crate) fn finish(&mut self) -> Result<Option<RecordBatch>> {
-        let out = self.ready()?;
-        if self.waiting_rows > 0 {
-            return Err(SqlError::Internal(
-                "rows of a spilled window partition without values".into(),
-            ));
-        }
-        Ok(out)
+    /// The rows of the partition not given yet with their values: those not read back and those read back still
+    /// waiting. None once the file is read, if the passes agree: each batch read back gives the rows whose values are
+    /// all known, and after the last one every value is.
+    pub(crate) fn unanswered_rows(&self) -> u64 {
+        self.rows.saturating_sub(self.arrived) + self.waiting_rows as u64
     }
 }
 

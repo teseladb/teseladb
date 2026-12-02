@@ -262,15 +262,15 @@ impl Unnest {
                 }
             };
             let (lengths, spans) = spans.as_ref();
-            // The output rows the budget pays for, and at least one when the step spent nothing: a row whose list
-            // is longer than the budget goes out over several steps, from the element where the last one stopped.
+            // The output rows the budget pays for: a row whose list is longer than the budget goes out over several
+            // steps, from the element where the last one stopped. The step is not exhausted, so it pays for at least
+            // one unit, and `from` is a row of the batch: the first turn takes an element or an empty row.
             let mut pieces = Vec::new();
             let (mut row, mut within) = (from, self.within);
             let mut out = 0u64;
             let mut units = 0u64;
             while row < batch.num_rows() {
                 let can = budget.remaining().saturating_sub(units);
-                let can = if can == 0 && units == 0 && budget.spent() == 0 { 1 } else { can };
                 if can == 0 {
                     break;
                 }
@@ -291,10 +291,6 @@ impl Unnest {
                     row += 1;
                     within = 0;
                 }
-            }
-            if units == 0 {
-                self.pending = Some((batch, from));
-                return Ok(Step::Yield);
             }
             budget.charge(usize::try_from(out).unwrap_or(usize::MAX), 0);
             budget.charge_units(units - out);
@@ -535,6 +531,36 @@ mod tests {
         .expect("a batch");
         let unnest = Unnest::new(vec![0], Vec::new(), false, false, element_schema("f"));
         assert_eq!(rows(unnest, batch), vec!["4", "5", "6", "NULL"]);
+    }
+
+    #[test]
+    fn an_empty_batch_gives_nothing_and_each_batch_its_own_rows() {
+        let list = |values: Vec<Option<Vec<Option<i64>>>>| -> ArrayRef {
+            Rc::new(LargeListArray::from_iter_primitive::<Int64Type, _, _>(values))
+        };
+        let first = list(vec![Some(vec![Some(1), Some(2), Some(3)])]);
+        let schema = Rc::new(Schema::new(vec![Field::new("l", first.data_type().clone(), true)]));
+        let batch = |column: ArrayRef| {
+            RecordBatch::try_new(Rc::clone(&schema), vec![column]).expect("a batch")
+        };
+        let batches = vec![
+            RecordBatch::new_empty(Rc::clone(&schema)),
+            batch(first),
+            batch(list(vec![Some(vec![Some(4)]), Some(vec![Some(5), Some(6)])])),
+        ];
+        let source = Node::leaf(Box::new(BatchSource::new(Rc::clone(&schema), batches)));
+        let unnest = Unnest::new(vec![0], Vec::new(), false, false, element_schema("l"));
+        let mut root = Node::new(Box::new(unnest), vec![source]);
+        let env = StatementEnv::new(0, 0, MemoryAccount::new(1 << 30));
+        let out = Driver::with_units(&env, 100).run(&mut root).expect("rows");
+        let values: Vec<i64> = out
+            .iter()
+            .flat_map(|batch| {
+                let ints = batch.column(0).as_any().downcast_ref::<Int64Array>().expect("ints");
+                ints.values().to_vec()
+            })
+            .collect();
+        assert_eq!(values, vec![1, 2, 3, 4, 5, 6]);
     }
 
     #[test]

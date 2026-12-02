@@ -1098,6 +1098,28 @@ mod test {
             LiteralGuarantee::analyze(&make_expr(Rc::clone(&strings), None, false)),
             vec![in_guarantee("a", ["foo", "bar"]), in_guarantee("b", [1, 2, 3])]
         );
+        // An empty list guarantees nothing of the fields.
+        let empty = make_expr(Rc::clone(&strings), None, false);
+        let empty = empty.downcast_ref::<InListExpr>().expect("an in list");
+        let fields = empty.list()[0].data_type(&Schema::empty()).ok();
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Utf8, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let Some(DataType::Struct(fields)) = fields else { panic!("a struct literal") };
+        let values = Rc::new(StructArray::new(
+            fields,
+            vec![
+                Rc::new(StringArray::from(Vec::<&str>::new())) as ArrayRef,
+                Rc::new(Int32Array::from(Vec::<i32>::new())),
+            ],
+            None,
+        ));
+        let empty = Rc::new(
+            InListExpr::try_new_from_array(Rc::clone(empty.expr()), values, false, &schema)
+                .unwrap(),
+        ) as Rc<dyn PhysicalExpr>;
+        assert!(LiteralGuarantee::analyze(&empty).is_empty());
         assert!(LiteralGuarantee::analyze(&make_expr(Rc::clone(&strings), None, true)).is_empty());
         assert!(
             LiteralGuarantee::analyze(&make_expr(

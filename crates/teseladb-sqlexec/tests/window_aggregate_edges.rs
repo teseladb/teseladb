@@ -176,3 +176,18 @@ fn lag_and_lead_ignoring_nulls_from_a_null_first_row() {
         ["NULL|5", "NULL|7", "5|7", "5|NULL"]
     );
 }
+
+#[test]
+fn running_sums_leave_out_filtered_rows_and_give_peers_the_sum_up_to_their_last_peer() {
+    // The default frame runs from the start of the partition to the last peer of the row.
+    assert_eq!(
+        column("sum(x) FILTER (WHERE o <> 3) OVER (ORDER BY o)"),
+        ["1", "1", "1", "1", "1", "7"]
+    );
+    // Ordered by o / 2 the peers are {1}, {2, 3}, {4, 5} and {6}.
+    assert_eq!(column("sum(x) OVER (ORDER BY o / 2)"), ["1", "4", "4", "4", "4", "10"]);
+    assert_eq!(
+        column("count(x) FILTER (WHERE x > 1) OVER (ORDER BY o / 2)"),
+        ["0", "1", "1", "1", "1", "2"]
+    );
+}

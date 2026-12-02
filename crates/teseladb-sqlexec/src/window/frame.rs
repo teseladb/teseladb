@@ -119,13 +119,13 @@ impl Kind {
 /// Where the frame of `expr` starts; `None` when its start is not one of those the second pass follows.
 ///
 /// Its frame ends at the end of the partition: `kind_of` asks only for an aggregate or a pick that does not use
-/// bounded memory, and those use it exactly when their frame ends `UNBOUNDED FOLLOWING`.
+/// bounded memory, and those use it exactly when their frame ends `UNBOUNDED FOLLOWING`. It never starts
+/// `UNBOUNDED FOLLOWING`: the SQL planner refuses that start, and the reverse of a frame it takes is another.
 fn start_of(expr: &Rc<dyn WindowExpr>) -> Option<Start> {
     let frame = expr.get_window_frame();
     let single_order = expr.order_by().len() == 1;
     match (&frame.units, &frame.start_bound) {
         (_, WindowFrameBound::Preceding(rows)) if rows.is_null() => Some(Start::First),
-        (_, WindowFrameBound::Following(rows)) if rows.is_null() => None,
         (WindowFrameUnits::Rows, WindowFrameBound::Preceding(rows)) => {
             rows_of(rows).map(Start::Back)
         }
@@ -319,11 +319,10 @@ pub(super) struct Tail {
 }
 
 impl Tail {
-    /// The values of the next rows of the partition.
+    /// The values of the next rows of the partition: a batch of a pass, which has rows, or the values of a batch that
+    /// are not NULL, when there are some.
     pub(super) fn push(&mut self, values: ArrayRef) {
-        if !values.is_empty() {
-            self.pieces.push_back(values);
-        }
+        self.pieces.push_back(values);
         self.trim();
     }
 

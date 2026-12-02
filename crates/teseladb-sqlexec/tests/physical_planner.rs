@@ -1168,3 +1168,103 @@ fn an_empty_list_cast_to_a_list_type_has_that_type() {
     );
     assert_eq!(catalogue.rows("SELECT [1,2,3]::int[], [['1']]::int[][]"), vec!["[1, 2, 3]|[[1]]"]);
 }
+
+#[test]
+fn a_scalar_subquery_written_twice_runs_once_and_one_of_two_columns_is_refused() {
+    use teseladb_sqlexec::physical_planner::create_physical_plan_without_ranges;
+    use teseladb_sqlplan::common::Spans;
+    use teseladb_sqlplan::expr::logical_plan::Subquery;
+    use teseladb_sqlplan::expr::{Expr, LogicalPlanBuilder};
+    let catalogue = Catalogue::operators();
+    let max = tables::events().iter().map(|e| e.qty).max().expect("events");
+    let sql = "SELECT (SELECT max(qty) FROM events) AS a, (SELECT max(qty) FROM events) + 1 AS b";
+    assert_eq!(catalogue.rows(sql), vec![format!("{max}|{}", max + 1)]);
+
+    // The optimizer refuses a scalar subquery of two columns; a plan handed to the physical planner without it is
+    // refused there too.
+    let pair = catalogue.optimized("SELECT _id, qty FROM events LIMIT 1").expect("a plan");
+    let subquery = Expr::ScalarSubquery(Subquery {
+        subquery: std::rc::Rc::new(pair),
+        outer_ref_columns: Vec::new(),
+        spans: Spans::new(),
+    });
+    let outer = catalogue.optimized("SELECT 1").expect("a plan");
+    let plan = LogicalPlanBuilder::from(outer)
+        .project(vec![subquery])
+        .and_then(LogicalPlanBuilder::build)
+        .expect("a projection");
+    let error = create_physical_plan_without_ranges(&plan).expect_err("refused");
+    assert!(error.to_string().contains("a scalar subquery gives one column, not 2"), "{error}");
+}
+
+#[test]
+fn a_full_join_without_equality_over_a_volatile_side_keeps_one_join_with_the_same_rows() {
+    // A side with a volatile expression is read once: the full join stays one join with no key, and gives the rows
+    // of the same join over a side without it.
+    let catalogue = Catalogue::operators();
+    let join = |side: &str| {
+        format!(
+            "SELECT u._id, s._id FROM (SELECT _id FROM users WHERE _id < 40) AS u \
+             FULL JOIN (SELECT _id, {side} AS r FROM sessions WHERE _id < 60) AS s ON u._id * 2 < s.r"
+        )
+    };
+    let volatile = join("_id + 0 * random()");
+    let plain = join("_id + 0.0");
+    assert_eq!(sorted(catalogue.rows(&volatile)), sorted(catalogue.rows(&plain)));
+    let plan = catalogue.physical(&volatile).expect("a plan");
+    assert!(!has(&plan, "NestedLoopJoin"), "{plan}");
+    let plan = catalogue.physical(&plain).expect("a plan");
+    assert!(has(&plan, "NestedLoopJoin"), "{plan}");
+}
+
+#[test]
+fn a_mark_join_by_parts_over_a_volatile_left_side_is_refused() {
+    let catalogue = Catalogue::operators();
+    let sql = "SELECT u._id FROM (SELECT _id, random() AS r FROM users) AS u \
+               WHERE u._id IN (SELECT user_id FROM events AS e WHERE e.qty > u.r) OR u.r > 2";
+    let error = catalogue.physical(sql).expect_err("refused");
+    assert!(error.to_string().contains("has no operator"), "{error}");
+}
+
+#[test]
+fn the_text_of_a_plan_names_null_safe_keys_join_conditions_and_the_limit_of_a_sorted_merge() {
+    let catalogue = Catalogue::operators();
+    let text = |sql: &str| catalogue.physical(sql).expect("a plan").to_string();
+    // INTERSECT matches nulls as equal.
+    let intersect = text("SELECT user_id FROM events INTERSECT SELECT _id FROM users");
+    assert!(intersect.contains("null-safe"), "{intersect}");
+    let joined = text(
+        "SELECT e._id FROM events AS e JOIN sessions AS s ON e.session_id = s._id AND e.qty > s.pages",
+    );
+    assert!(joined.contains(" if "), "{joined}");
+    // The coordinator merges the fragments' sorted rows and keeps the first ones.
+    let plan =
+        catalogue.physical("SELECT _id FROM events ORDER BY amount, _id LIMIT 5").expect("a plan");
+    let staged = explain(&cut(&plan, &cluster()).expect("stages"));
+    assert!(
+        staged.lines().any(|line| line.contains("SortedMerge(") && line.contains(" limit 5)")),
+        "{staged}"
+    );
+}
+
+#[test]
+fn an_order_inside_max_is_dropped_and_the_top_k_bounds_it_as_without() {
+    // `max` does not depend on the order of its values: its ORDER BY is dropped when it is built, as the original
+    // drops it, so the top-k above the aggregation bounds it as it bounds a plain `max`.
+    let catalogue = Catalogue::operators();
+    let query = |aggregate: &str| {
+        format!(
+            "SELECT country, {aggregate} AS m FROM events GROUP BY country ORDER BY m DESC LIMIT 2"
+        )
+    };
+    let text = |sql: &str| catalogue.physical(sql).expect("a plan").to_string();
+    let maxima = |sql: &str| -> Vec<String> {
+        let rows = catalogue.rows(sql);
+        rows.iter().map(|row| row.rsplit('|').next().unwrap_or_default().to_owned()).collect()
+    };
+    let bounded = query("max(qty)");
+    for ordered in [query("max(qty ORDER BY _id)"), query("max(qty ORDER BY _id DESC)")] {
+        assert!(text(&ordered).contains(" top 2 DESC"), "{}", text(&ordered));
+        assert_eq!(maxima(&ordered), maxima(&bounded));
+    }
+}

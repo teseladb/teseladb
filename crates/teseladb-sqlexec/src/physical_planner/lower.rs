@@ -146,16 +146,20 @@ fn collect_scalar_subqueries(plan: &LogicalPlan) -> Result<Vec<Subquery>> {
 }
 
 /// Whether the start of a frame is not after its end, as the original checks it.
+///
+/// The SQL planner already refuses a frame that starts at `UNBOUNDED FOLLOWING` and one that starts `PRECEDING` and
+/// ends at `UNBOUNDED PRECEDING` (`WindowFrame::try_from`), so the end of two `PRECEDING` bounds and the start of two
+/// `FOLLOWING` bounds are never unbounded here.
 fn is_window_frame_bound_valid(window_frame: &WindowFrame) -> bool {
     match (&window_frame.start_bound, &window_frame.end_bound) {
         (WindowFrameBound::Following(_), WindowFrameBound::Preceding(_))
         | (WindowFrameBound::Following(_), WindowFrameBound::CurrentRow)
         | (WindowFrameBound::CurrentRow, WindowFrameBound::Preceding(_)) => false,
         (WindowFrameBound::Preceding(lhs), WindowFrameBound::Preceding(rhs)) => {
-            !rhs.is_null() && (lhs.is_null() || (lhs >= rhs))
+            lhs.is_null() || lhs >= rhs
         }
         (WindowFrameBound::Following(lhs), WindowFrameBound::Following(rhs)) => {
-            !lhs.is_null() && (rhs.is_null() || (lhs <= rhs))
+            rhs.is_null() || lhs <= rhs
         }
         _ => true,
     }

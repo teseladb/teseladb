@@ -549,6 +549,31 @@ mod tests {
     }
 
     #[test]
+    fn two_calls_are_equal_with_the_same_configuration_and_differ_by_their_return_field() {
+        let udf = Rc::new(HigherOrderUDF::new_from_impl(MockHigherOrderUDF {
+            signature: HigherOrderSignature::variadic_any(Volatility::Immutable),
+        }));
+        let args = vec![Rc::new(Column::new("a", 0)) as Rc<dyn PhysicalExpr>];
+        let config_options = Rc::new(ConfigOptions::new());
+        let call = |nullable: bool, config: &Rc<ConfigOptions>| {
+            let schema = Schema::new(vec![Field::new("a", DataType::Int32, nullable)]);
+            HigherOrderFunctionExpr::try_new_with_schema(
+                Rc::clone(&udf),
+                args.clone(),
+                &schema,
+                Rc::clone(config),
+            )
+            .unwrap()
+        };
+        // The same configuration, shared: equal without comparing its entries.
+        assert!(call(true, &config_options) == call(true, &config_options));
+        // Equal entries in another configuration.
+        assert!(call(true, &config_options) == call(true, &Rc::new(ConfigOptions::new())));
+        // A field that may be null is another return field.
+        assert!(call(true, &config_options) != call(false, &config_options));
+    }
+
+    #[test]
     fn test_higher_order_function_volatile_node() {
         // Create a volatile UDF
         let volatile_udf = Rc::new(HigherOrderUDF::new_from_impl(MockHigherOrderUDF {

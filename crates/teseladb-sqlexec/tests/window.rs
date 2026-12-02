@@ -331,15 +331,21 @@ fn no_window_function_of_the_node_holds_its_partition_past_the_memory_of_the_ope
 fn spilled_partitions_read_back_in_batches_of_a_few_rows_give_the_rows_of_a_run_without_a_limit() {
     // One kilobyte of operator memory and batches of seven rows: every partition spills, comes back in many small
     // batches, and its values wait in queues sliced across them. Two peer groups of over a thousand rows (qty / 5)
-    // follow each other, so the end of one large group leads to the end of the next.
+    // follow each other, so the end of one large group leads to the end of the next; (qty + 3) / 5 has a small group
+    // (qty 1) before a large one (2 to 6) that is not the last. `lead` by 20 rows streams beside the spilled
+    // functions and has no value for rows read back a few at a time until 20 more come.
     let catalogue = Catalogue::operators();
     let tiny = env().with_operator_memory_limit(1024).with_batch_rows(7);
     let statements = [
         "SELECT _id, cume_dist() OVER (ORDER BY qty / 5), percent_rank() OVER (ORDER BY qty / 5), \
          sum(qty) OVER (ORDER BY qty / 5 RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM events",
+        "SELECT _id, cume_dist() OVER (ORDER BY (qty + 3) / 5) FROM events",
+        // Without an order every row of the partition is a peer of every other.
+        "SELECT _id, cume_dist() OVER (), percent_rank() OVER (PARTITION BY country) FROM events",
         "SELECT _id, count(*) OVER (ORDER BY qty GROUPS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING), \
          ntile(7) OVER (ORDER BY _id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), \
-         sum(qty) OVER (ORDER BY _id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM events",
+         sum(qty) OVER (ORDER BY _id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), \
+         lead(_id, 20) OVER (ORDER BY _id) FROM events",
         "SELECT _id, first_value(_id) OVER (ORDER BY qty RANGE BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING), \
          nth_value(_id, 3) OVER (ORDER BY _id ROWS BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING), \
          last_value(_id) OVER (PARTITION BY country ORDER BY _id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) \
