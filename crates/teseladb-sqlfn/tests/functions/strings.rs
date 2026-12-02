@@ -463,6 +463,26 @@ fn greatest_and_least_over_columns_take_each_row_s_extreme_and_pass_over_nulls()
 }
 
 #[test]
+fn concat_ws_of_bytes_skips_null_values_and_a_null_separator_gives_null() -> Result<()> {
+    use teseladb_columns::datatypes::DataType;
+    let concat_ws = string::concat_ws();
+    let bytes = |value: Option<&[u8]>| scalar(ScalarValue::Binary(value.map(<[u8]>::to_vec)));
+    let one = |args| match crate::invoke(&concat_ws, args, 1) {
+        Ok(ColumnarValue::Scalar(value)) => value,
+        other => panic!("a scalar: {other:?}"),
+    };
+    let joined = one(vec![bytes(Some(b",")), bytes(Some(b"a")), bytes(None), bytes(Some(b"b"))]);
+    assert_eq!(joined, ScalarValue::Binary(Some(b"a,b".to_vec())));
+    assert!(one(vec![bytes(None), bytes(Some(b"a"))]).is_null());
+    // Over a column, a null constant among the values is left out.
+    let column = array(texts(&DataType::Utf8, &[Some("x"), Some("y")]));
+    let found =
+        call(&concat_ws, vec![scalar(text(",")), column, scalar(ScalarValue::Utf8(None))], 2)?;
+    assert_eq!(rows(&found), texts(&DataType::Utf8, &[Some("x"), Some("y")]));
+    Ok(())
+}
+
+#[test]
 fn concat_over_a_column_skips_null_constants_of_any_kind() -> Result<()> {
     use teseladb_columns::datatypes::DataType;
     let concat = string::concat();
