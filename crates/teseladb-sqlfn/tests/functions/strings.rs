@@ -445,6 +445,24 @@ fn coalesce_over_columns_takes_each_row_s_first_value() -> Result<()> {
 }
 
 #[test]
+fn greatest_and_least_over_columns_take_each_row_s_extreme_and_pass_over_nulls() -> Result<()> {
+    let column =
+        |values: Vec<Option<i64>>| array(values.into_iter().map(ScalarValue::Int64).collect());
+    let greatest = teseladb_sqlfn::scalar::core::greatest();
+    let least = teseladb_sqlfn::scalar::core::least();
+    let with_null = || column(vec![Some(1), Some(5), None]);
+    let full = || column(vec![Some(3), Some(2), Some(4)]);
+    let found = call(&greatest, vec![with_null(), full()], 3)?;
+    assert_eq!(rows(&found), vec![int(3), int(5), int(4)]);
+    let found = call(&least, vec![with_null(), full()], 3)?;
+    assert_eq!(rows(&found), vec![int(1), int(2), int(4)]);
+    let other = || column(vec![Some(0), Some(9), Some(4)]);
+    assert_eq!(rows(&call(&greatest, vec![full(), other()], 3)?), vec![int(3), int(9), int(4)]);
+    assert_eq!(rows(&call(&least, vec![full(), other()], 3)?), vec![int(0), int(2), int(4)]);
+    Ok(())
+}
+
+#[test]
 fn concat_over_a_column_skips_null_constants_of_any_kind() -> Result<()> {
     use teseladb_columns::datatypes::DataType;
     let concat = string::concat();
