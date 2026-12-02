@@ -113,7 +113,8 @@ fn names_are_unique_and_the_builtin_workloads_are_there() {
             "zones",
             "authz-fence",
             "tenants",
-            "non-voting"
+            "non-voting",
+            "merge-refreeze"
         ]
     );
     assert!(reg.register_workload("testkv", kv_copy).unwrap_err().contains("already registered"));
