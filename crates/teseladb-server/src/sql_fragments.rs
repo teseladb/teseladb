@@ -562,6 +562,21 @@ mod tests {
 
     use super::*;
 
+    /// A fragment that ended with a code of the reference's table keeps that code's name in the statement's error:
+    /// a leaf refused by its overloaded range ended the operators' `op_window` at scale 1 on one core with code 262
+    /// and `codeName` `InternalError` (025 T084, run of 02-12-2026), where 262 is `ExceededTimeLimit`.
+    #[test]
+    fn a_fragment_s_code_keeps_its_own_name_in_the_statement_s_error() {
+        let overloaded = coordination::coded_error(262, "the range is overloaded".into(), false);
+        assert_eq!((overloaded.code, overloaded.name), (262, "ExceededTimeLimit"));
+        let timeout =
+            coordination::coded_error(89, "the range did not answer in time".into(), false);
+        assert_eq!(timeout.name, "NetworkTimeout");
+        assert_eq!(coordination::coded_error(424_242, "x".into(), false).name, "InternalError");
+        assert_eq!(coordination::coded_error(10107, "x".into(), true).name, "RetryableError");
+        assert_eq!(coordination::coded_error(239, "x".into(), false).name, "SnapshotTooOld");
+    }
+
     #[test]
     fn a_fragment_that_ends_with_an_error_is_counted_with_its_code_and_message() {
         let (before, _) = fragment_errors();
@@ -707,7 +722,9 @@ mod tests {
         assert_eq!(name(13, false), "Unauthorized");
         assert_eq!(name(239, false), "SnapshotTooOld");
         assert_eq!(name(10107, true), "RetryableError");
-        assert_eq!(name(10107, false), "InternalError");
+        // Not retried, a known code keeps its own name: a code with another name is no reply of the reference.
+        assert_eq!(name(10107, false), "NotWritablePrimary");
+        assert_eq!(name(424_242, false), "InternalError");
         assert!(coordination::coded_error(6, "m".into(), true).retryable);
     }
 }
