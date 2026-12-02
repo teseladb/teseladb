@@ -57,6 +57,7 @@ use crate::checkers::{Violation, durability, linearizable, liveness};
 use crate::history::{CAS_MISMATCH, History, OpKind, OpRecord, OpResult};
 use crate::node::{NodeOutput, SmKind};
 use crate::workloads::Workload;
+use crate::workloads::data_ship::{one_cut, take_reached};
 use crate::workloads::idle_flush::IdleFlusher;
 use crate::world::{Event, World};
 
@@ -255,12 +256,26 @@ impl Mutation for DocChange {
 
 /// A snapshot on its way to a replica that fell behind the log.
 enum Transfer {
-    /// A replica that has the data (`leader`) exports the range's two intervals into `dir`.
-    Exporting { leader: u32, exports: Vec<u64>, files: Vec<FileRef>, dir: String },
-    /// The replica ingests them.
-    Ingesting { id: u64, files: Vec<FileRef> },
+    /// A replica that has the data (`leader`) exports the range's two intervals into `dir`; the
+    /// entry each export reached as it took its files (007 FR-039) is in `reached`.
+    Exporting {
+        leader: u32,
+        exports: Vec<u64>,
+        files: Vec<FileRef>,
+        dir: String,
+        reached: Vec<u64>,
+    },
+    /// The replica ingests them with `at` as the range's flushed index.
+    Ingesting { id: u64, files: Vec<FileRef>, at: u64 },
     /// The replica held old data of the range: it empties it first (`Lsm::clear_range`).
-    Clearing { id: u64, files: Vec<FileRef> },
+    Clearing { id: u64, files: Vec<FileRef>, at: u64 },
+}
+
+impl Transfer {
+    /// The export of `exports` by `leader` into `dir`, no entry reached yet.
+    fn exporting(leader: u32, exports: Vec<u64>, dir: String) -> Transfer {
+        Transfer::Exporting { leader, exports, files: vec![], dir, reached: vec![] }
+    }
 }
 
 /// The `range-docs` workload.
@@ -1323,11 +1338,12 @@ impl RangeDocsWorkload {
             // A directory per attempt: an earlier export to the same replica may still be there.
             self.attempt += 1;
             let dir = format!("export-n{node}-{index}-{}", self.attempt);
-            let local =
-                lsm.borrow_mut().export(&local_start, &local_end, NEWEST, dir.clone().into());
-            let data = lsm.borrow_mut().export(START, END, NEWEST, dir.clone().into());
-            let exports = vec![local, data];
-            let t = Transfer::Exporting { leader, exports, files: vec![], dir };
+            // Each reports the last entry its files hold (007 FR-039).
+            let export = |s: &[u8], e: &[u8]| {
+                lsm.borrow_mut().export_for(G, (s, e), NEWEST, dir.clone().into())
+            };
+            let exports = vec![export(&local_start, &local_end), export(START, END)];
+            let t = Transfer::exporting(leader, exports, dir);
             self.transfers.insert(node, (index, t));
             w.pump(leader, self.core);
         }
@@ -1362,19 +1378,21 @@ impl RangeDocsWorkload {
         let core = self.core as usize;
         let (index, t) = self.transfers.remove(&node).expect("a transfer");
         let next = match t {
-            Transfer::Exporting { leader, mut exports, mut files, dir } => {
-                let done = &mut w.nodes[leader as usize].cores[core].lsm_done.exported;
-                for (id, f) in std::mem::take(done) {
+            Transfer::Exporting { leader, mut exports, mut files, dir, mut reached } => {
+                let done = &mut w.nodes[leader as usize].cores[core].lsm_done;
+                for (id, f) in std::mem::take(&mut done.exported) {
                     if let Some(i) = exports.iter().position(|&e| e == id) {
                         exports.remove(i);
                         files.extend(f);
+                        reached.extend(take_reached(&mut done.exported_flushed, id));
                     } else {
-                        done.push((id, f));
+                        done.exported.push((id, f));
                     }
                 }
+                let at = one_cut(&reached, index);
                 if !exports.is_empty() {
-                    Some(Transfer::Exporting { leader, exports, files, dir })
-                } else {
+                    Some(Transfer::Exporting { leader, exports, files, dir, reached })
+                } else if let Some(at) = at {
                     // Over the wire in chunks, written on the replica and ingested.
                     let disk = &mut w.nodes[leader as usize].cores[core].disk;
                     let bytes: Vec<Vec<u8>> = files
@@ -1398,23 +1416,30 @@ impl RangeDocsWorkload {
                     }
                     let lsm = c.lsm.clone().expect("open");
                     let intervals = vec![local_interval(G), (START.to_vec(), END.to_vec())];
-                    let id = lsm.borrow_mut().ingest_range(refs.clone(), intervals, (G, index));
+                    let id = lsm.borrow_mut().ingest_range(refs.clone(), intervals, (G, at));
                     w.pump(node, self.core);
-                    Some(Transfer::Ingesting { id, files: refs })
+                    Some(Transfer::Ingesting { id, files: refs, at })
+                } else {
+                    // The two intervals reached different entries: the replica asks again.
+                    remove_tree(&mut w.nodes[leader as usize].cores[core].disk, &dir);
+                    self.waiting.insert(node, index);
+                    None
                 }
             }
             // A frozen core takes the ingested data when it thaws.
-            Transfer::Ingesting { id, files } if w.frozen(node, self.core) => {
-                Some(Transfer::Ingesting { id, files })
+            Transfer::Ingesting { id, files, at } if w.frozen(node, self.core) => {
+                Some(Transfer::Ingesting { id, files, at })
             }
-            Transfer::Ingesting { id, files } => {
+            Transfer::Ingesting { id, files, at } => {
                 let done = &mut w.nodes[node as usize].cores[core].lsm_done.ingested;
                 let mine = done.iter().position(|(i, _)| *i == id).map(|i| done.remove(i).1);
                 match mine {
-                    None => Some(Transfer::Ingesting { id, files }),
+                    None => Some(Transfer::Ingesting { id, files, at }),
                     Some(Ok(())) => {
-                        let at = w.now();
-                        w.trace.note(at, &format!("n{node} ingested the snapshot at {index}"));
+                        let when = w.now();
+                        let text =
+                            format!("n{node} ingested the snapshot at {index}, data at {at}");
+                        w.trace.note(when, &text);
                         // A transfer ends with its replica's crash: the core is there.
                         let now = w.local(node);
                         let c = w.cluster_core(node, self.core).expect("powered on, not frozen");
@@ -1424,13 +1449,13 @@ impl RangeDocsWorkload {
                     }
                     // Old data of the range is still here: it goes first.
                     Some(Err(LsmError::IngestOverlap)) => {
-                        let at = w.now();
-                        w.trace.note(at, &format!("n{node} clears old data before {index}"));
+                        let now = w.now();
+                        w.trace.note(now, &format!("n{node} clears old data before {index}"));
                         let lsm = w.nodes[node as usize].cores[core].lsm.clone().expect("open");
                         let intervals = vec![local_interval(G), (START.to_vec(), END.to_vec())];
                         let id = lsm.borrow_mut().clear_range(G, intervals);
                         w.pump(node, self.core);
-                        Some(Transfer::Clearing { id, files })
+                        Some(Transfer::Clearing { id, files, at })
                     }
                     // A full disk refused it (a stopped LSM restarts the node): it starts over.
                     Some(Err(e)) => {
@@ -1441,18 +1466,17 @@ impl RangeDocsWorkload {
                     }
                 }
             }
-            Transfer::Clearing { id, files } => {
+            Transfer::Clearing { id, files, at } => {
                 let done = &mut w.nodes[node as usize].cores[core].lsm_done.cleared;
                 match done.iter().position(|i| *i == id) {
-                    None => Some(Transfer::Clearing { id, files }),
+                    None => Some(Transfer::Clearing { id, files, at }),
                     Some(i) => {
                         done.remove(i);
                         let lsm = w.nodes[node as usize].cores[core].lsm.clone().expect("open");
                         let intervals = vec![local_interval(G), (START.to_vec(), END.to_vec())];
-                        let id =
-                            lsm.borrow_mut().ingest_range(files.clone(), intervals, (G, index));
+                        let id = lsm.borrow_mut().ingest_range(files.clone(), intervals, (G, at));
                         w.pump(node, self.core);
-                        Some(Transfer::Ingesting { id, files })
+                        Some(Transfer::Ingesting { id, files, at })
                     }
                 }
             }
@@ -1831,14 +1855,10 @@ mod tests {
     #[test]
     fn a_crashed_source_s_exports_are_asked_for_again_and_removed_once_it_is_back() {
         let (mut w, mut wl) = world(1);
-        let exporting = |leader| Transfer::Exporting {
-            leader,
-            exports: vec![u64::MAX],
-            files: vec![],
-            dir: format!("export-test-{leader}"),
-        };
+        let exporting =
+            |leader| Transfer::exporting(leader, vec![u64::MAX], format!("export-test-{leader}"));
         wl.transfers.insert(1, (5, exporting(0)));
-        wl.transfers.insert(2, (5, Transfer::Ingesting { id: u64::MAX, files: vec![] }));
+        wl.transfers.insert(2, (5, Transfer::Ingesting { id: u64::MAX, files: vec![], at: 5 }));
         wl.on_crash(&mut w, 0);
         w.crash_node(0);
         assert_eq!(wl.waiting.get(&1), Some(&5));
@@ -1856,20 +1876,10 @@ mod tests {
         wl.follower_reads = Some(BTreeMap::from([((2, 7), (reader, 1)), ((1, 7), (other, 1))]));
         assert!(wl.busy(reader));
         // An export for node 2 its source 0 still writes, and an abandoned one of each source.
-        let exporting = Transfer::Exporting {
-            leader: 0,
-            exports: vec![u64::MAX],
-            files: vec![],
-            dir: "export-test-2".into(),
-        };
+        let exporting = Transfer::exporting(0, vec![u64::MAX], "export-test-2".into());
         wl.transfers.insert(2, (5, exporting));
         // Node 0 waits for an export of node 1, which goes on until node 1 crashes.
-        let from_1 = Transfer::Exporting {
-            leader: 1,
-            exports: vec![u64::MAX],
-            files: vec![],
-            dir: "export-test-0".into(),
-        };
+        let from_1 = Transfer::exporting(1, vec![u64::MAX], "export-test-0".into());
         wl.transfers.insert(0, (6, from_1));
         wl.abandoned.push((1, vec![u64::MAX], "export-test-1".into()));
         wl.on_crash(&mut w, 2);
@@ -1908,19 +1918,14 @@ mod tests {
         let (mut w, mut wl) = world(1);
         let core = wl.core;
         // Another export's result stays where it is.
-        let exporting = Transfer::Exporting {
-            leader: 0,
-            exports: vec![u64::MAX],
-            files: vec![],
-            dir: "export-test".into(),
-        };
+        let exporting = Transfer::exporting(0, vec![u64::MAX], "export-test".into());
         wl.transfers.insert(2, (5, exporting));
         w.nodes[0].cores[core as usize].lsm_done.exported.push((7, vec![]));
         wl.transfer_step(&mut w, 2);
         assert!(matches!(wl.transfers.get(&2), Some((5, Transfer::Exporting { .. }))));
         assert_eq!(w.nodes[0].cores[core as usize].lsm_done.exported.len(), 1);
         // A frozen core takes its ingestion when it thaws.
-        wl.transfers.insert(2, (5, Transfer::Ingesting { id: 3, files: vec![] }));
+        wl.transfers.insert(2, (5, Transfer::Ingesting { id: 3, files: vec![], at: 5 }));
         w.nodes[2].cores[core as usize].frozen_until = w.now() + Nanos::from_secs(1);
         wl.transfer_step(&mut w, 2);
         assert!(matches!(wl.transfers.get(&2), Some((5, Transfer::Ingesting { id: 3, .. }))));
@@ -1928,7 +1933,7 @@ mod tests {
         wl.transfers.remove(&2);
         // A replica that waits while every other one is busy or behind keeps waiting; waits of
         // another range, of another core or of a replica already served are left.
-        wl.transfers.insert(1, (5, Transfer::Ingesting { id: 4, files: vec![] }));
+        wl.transfers.insert(1, (5, Transfer::Ingesting { id: 4, files: vec![], at: 5 }));
         w.snapshot_waits = vec![
             (2, core, G, u64::MAX),
             (2, core, GroupId(G.0 + 1), 1),
