@@ -193,7 +193,8 @@ struct Group<S> {
     /// Opened over a log it had before (a restart, or a group closed and opened again) with a
     /// state machine that needs a snapshot: the entries of that log start from data this replica
     /// no longer has (a range born from a split whose cut it lost), so it applies none of them
-    /// until a snapshot is installed, and meanwhile votes, appends and commits (005 FR-015).
+    /// until a snapshot is installed, and meanwhile votes, appends and commits (005 FR-015). Never
+    /// set for a sole voter, whose log is the range's whole history.
     log_without_data: bool,
     /// Highest HLC mark of the group's entries.
     last_mark: Hlc,
@@ -659,8 +660,10 @@ impl<S: StateMachine> MultiRaftCore<S> {
             raw.campaign_now(&view, &mut self.rng);
         }
         // A log of its own under a state machine with nothing of the range: the founder of a group
-        // applies its first entries from a log created now, never from one it had before.
-        let log_without_data = recovered && sm.needs_snapshot();
+        // applies its first entries from a log created now, never from one it had before. A sole
+        // voter is not held back: no other replica can send it a snapshot, nor have given one past
+        // a cut to its parent, so its log is the range's whole history and it applies it.
+        let log_without_data = recovered && !single && sm.needs_snapshot();
         raw.set_awaiting_snapshot(log_without_data);
         let loading = snap_index > 0;
         if loading {
