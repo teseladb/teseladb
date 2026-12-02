@@ -1225,3 +1225,24 @@ fn a_mark_join_by_parts_over_a_volatile_left_side_is_refused() {
     let error = catalogue.physical(sql).expect_err("refused");
     assert!(error.to_string().contains("has no operator"), "{error}");
 }
+
+#[test]
+fn the_text_of_a_plan_names_null_safe_keys_join_conditions_and_the_limit_of_a_sorted_merge() {
+    let catalogue = Catalogue::operators();
+    let text = |sql: &str| catalogue.physical(sql).expect("a plan").to_string();
+    // INTERSECT matches nulls as equal.
+    let intersect = text("SELECT user_id FROM events INTERSECT SELECT _id FROM users");
+    assert!(intersect.contains("null-safe"), "{intersect}");
+    let joined = text(
+        "SELECT e._id FROM events AS e JOIN sessions AS s ON e.session_id = s._id AND e.qty > s.pages",
+    );
+    assert!(joined.contains(" if "), "{joined}");
+    // The coordinator merges the fragments' sorted rows and keeps the first ones.
+    let plan =
+        catalogue.physical("SELECT _id FROM events ORDER BY amount, _id LIMIT 5").expect("a plan");
+    let staged = explain(&cut(&plan, &cluster()).expect("stages"));
+    assert!(
+        staged.lines().any(|line| line.contains("SortedMerge(") && line.contains(" limit 5)")),
+        "{staged}"
+    );
+}
