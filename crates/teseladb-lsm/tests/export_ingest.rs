@@ -63,6 +63,49 @@ fn ingest(
     result
 }
 
+/// One step of background work of `lsm` on `disk`, as a core takes it once a turn: the exports that ended in it.
+fn step(lsm: &mut Lsm, disk: &mut MemDisk) -> Vec<u64> {
+    let polled = lsm.poll_io_step(Nanos::ZERO);
+    let mut ended: Vec<u64> =
+        lsm.take_completions().exported.into_iter().map(|(id, _)| id).collect();
+    if let teseladb_lsm::Polled::Op(op) = polled {
+        let done = disk.execute(op);
+        ended.extend(lsm.on_io_done(done, Nanos::ZERO).exported.into_iter().map(|(id, _)| id));
+    }
+    ended
+}
+
+/// An export waits only for the memtables that held writes when it was asked for, not for those frozen after it
+/// (lane STOR: with a range changing core every second, each new export and clearing froze the memtable again,
+/// the export at the head of the queue waited for no memtable to be left unflushed, and the exports and the
+/// ingestions behind it waited up to 78 s while their ranges served nothing).
+#[test]
+fn an_export_ends_while_writes_and_other_exports_keep_coming() {
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&small(), &mut disk);
+    let mut index = 0;
+    let mut put = |lsm: &mut Lsm, g: GroupId, k: &[u8]| {
+        index += 1;
+        lsm.put(g, index, k, ts(10, 0), b"value").unwrap();
+    };
+    put(&mut lsm, G, b"a0");
+    let first = lsm.export(b"a", b"b", ts(20, 0), "first".into());
+    // A write of another range and the export of yet another range every step: as many as a core asks for while
+    // the collections made one after another are cut into ranges and moved to their cores.
+    let mut ended = None;
+    for i in 0..2_000u32 {
+        let other = GroupId(10 + u64::from(i));
+        put(&mut lsm, other, format!("c{i:06}").as_bytes());
+        let (start, end) = (format!("d{i:06}"), format!("d{i:06}z"));
+        lsm.export(start.as_bytes(), end.as_bytes(), ts(20, 0), format!("other-{i}").into());
+        if step(&mut lsm, &mut disk).contains(&first) {
+            ended = Some(i);
+            break;
+        }
+    }
+    assert!(ended.is_some_and(|i| i < 100), "the first export ended at step {ended:?}");
+}
+
 #[test]
 fn an_exported_interval_reads_the_same_after_ingestion() {
     let cfg = LsmConfig {
