@@ -26,12 +26,32 @@ use teseladb_server::procs::{NodeProc, start_self};
 #[cfg(target_os = "linux")]
 fn main() {
     procs::main(
-        &[(
-            "a_primary_preferred_read_after_a_majority_write_and_a_split_finds_the_write",
-            a_primary_preferred_read_after_a_majority_write_and_a_split_finds_the_write,
-        )],
-        &[("node", |a| config(a.join.clone()))],
+        &[
+            (
+                "a_primary_preferred_read_after_a_majority_write_and_a_split_finds_the_write",
+                a_primary_preferred_read_after_a_majority_write_and_a_split_finds_the_write,
+            ),
+            (
+                "a_new_collection_with_an_archive_rule_reads_every_document_written_before",
+                a_new_collection_with_an_archive_rule_reads_every_document_written_before,
+            ),
+        ],
+        &[("node", |a| config(a.join.clone())), ("archived", archived_config)],
     );
+}
+
+/// A node of [`config`] with the cold tier's store at the folder `store=` names, which the three nodes share.
+#[cfg(target_os = "linux")]
+fn archived_config(a: &teseladb_server::procs::NodeArgs) -> teseladb_server::node::NodeConfig {
+    let store = a.param("store").expect("store=");
+    let mut cfg = config(a.join.clone());
+    if let Some(c) = cfg.client.as_mut() {
+        c.archive = Some(teseladb_server::archive_job::ArchiveConfig {
+            url: format!("file://{store}"),
+            ..teseladb_server::archive_job::ArchiveConfig::default()
+        });
+    }
+    cfg
 }
 
 /// Rounds of write, split and read.
@@ -41,12 +61,18 @@ const ROUNDS: i32 = 20;
 /// Three node processes of [`config`], the first one the seed.
 #[cfg(target_os = "linux")]
 fn cluster() -> Vec<NodeProc> {
-    let first = start_self("node", &[], None, &[]);
+    cluster_of("node", &[])
+}
+
+/// Three node processes of `role` with `params`, the first one the seed.
+#[cfg(target_os = "linux")]
+fn cluster_of(role: &str, params: &[&str]) -> Vec<NodeProc> {
+    let first = start_self(role, &[], None, params);
     assert!(first.wait_ready(READY));
     let seed = vec![first.peer_addr().to_string()];
     let mut nodes = vec![first];
     for _ in 0..2 {
-        nodes.push(start_self("node", &seed, None, &[]));
+        nodes.push(start_self(role, &seed, None, params));
     }
     for n in &nodes {
         assert!(n.wait_ready(READY));
@@ -124,6 +150,65 @@ fn a_primary_preferred_read_after_a_majority_write_and_a_split_finds_the_write()
     for n in nodes {
         n.stop();
     }
+}
+
+/// Collections made, written and read in a row.
+#[cfg(target_os = "linux")]
+const COLLECTIONS: i32 = 8;
+
+/// A collection with an archive rule on a date field (025), as the battery's `dump-restore-indexes` makes and restores
+/// it: two documents a year apart written with `w: majority`, then read at once with `primaryPreferred`. The battery's
+/// read found only the first one.
+#[cfg(target_os = "linux")]
+fn a_new_collection_with_an_archive_rule_reads_every_document_written_before() {
+    let store = std::env::temp_dir().join(format!("teseladb-pp-archive-{}", std::process::id()));
+    std::fs::create_dir_all(&store).unwrap();
+    let at = format!("store={}", store.display());
+    let nodes = cluster_of("archived", &[&at]);
+    let client = follower(&nodes);
+    let mut c = Client::new(client);
+    let mut short = Vec::new();
+    for n in 0..COLLECTIONS {
+        let name = format!("w{n}");
+        let rule = Document::new()
+            .with("field", "at")
+            .with("afterSeconds", 315_360_000_i64)
+            .with("release", false);
+        let create = Document::new()
+            .with("create", name.as_str())
+            .with("archive", rule)
+            .with("$readPreference", primary_preferred());
+        // Every node says it has the store once its first archive pass ran.
+        until("the rule", || ok(&c.run("app", create.clone())).then_some(()));
+        let year = |y: i64| Value::DateTime((y - 1970) * 365 * 24 * 3600 * 1000);
+        let docs = vec![
+            Value::Document(Document::new().with("_id", 1).with("at", year(2027))),
+            Value::Document(Document::new().with("_id", 2).with("at", year(2028))),
+        ];
+        let insert = Document::new()
+            .with("insert", name.as_str())
+            .with("documents", Value::Array(docs))
+            .with("writeConcern", Document::new().with("w", "majority"))
+            .with("$readPreference", primary_preferred());
+        let r = c.run("app", insert);
+        assert!(ok(&r) && r.get("writeErrors").is_none(), "{r:?}");
+        let find = Document::new()
+            .with("find", name.as_str())
+            .with("filter", Document::new())
+            .with("sort", Document::new().with("_id", 1))
+            .with("$readPreference", primary_preferred());
+        let r = c.run("app", find);
+        assert!(ok(&r), "{r:?}");
+        let found = batch(&r, "firstBatch").len();
+        if found != 2 {
+            short.push((n, found));
+        }
+    }
+    assert!(short.is_empty(), "collections read short (number, documents): {short:?}");
+    for n in nodes {
+        n.stop();
+    }
+    std::fs::remove_dir_all(&store).unwrap();
 }
 
 /// The tests run on Linux only (D-177): elsewhere the program does nothing.
