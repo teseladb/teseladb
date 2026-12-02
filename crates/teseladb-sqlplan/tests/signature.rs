@@ -605,3 +605,34 @@ fn an_exact_coercion_allows_no_other_type_and_an_implicit_one_names_its_sources(
     assert_ne!(hash(&kept), hash(&implicit));
     assert_ne!(Coercion::new_exact(TypeSignatureClass::Float), implicit);
 }
+
+#[test]
+fn an_aggregate_takes_the_number_of_arguments_its_form_allows() {
+    use teseladb_sqlplan::expr_common::type_coercion::aggregates::check_arg_count;
+    let fields = |count: usize| -> Vec<Rc<Field>> {
+        (0..count).map(|i| Rc::new(Field::new(format!("a{i}"), DataType::Int32, true))).collect()
+    };
+    let refused = |signature: TypeSignature, count: usize, text: &str| {
+        let error = check_arg_count("f", &fields(count), &signature).expect_err(text).to_string();
+        assert!(error.contains(text), "{error}");
+    };
+    refused(TypeSignature::Any(2), 1, "expects 2 arguments");
+    refused(TypeSignature::Exact(vec![DataType::Int32]), 2, "expects 1 arguments");
+    refused(
+        TypeSignature::OneOf(vec![TypeSignature::Any(1), TypeSignature::Any(3)]),
+        2,
+        "does not accept 2",
+    );
+    refused(TypeSignature::VariadicAny, 0, "at least one argument");
+    refused(TypeSignature::Nullary, 0, "do not support");
+    assert!(check_arg_count("f", &fields(5), &TypeSignature::UserDefined).is_ok());
+    assert!(check_arg_count("f", &fields(2), &TypeSignature::Any(2)).is_ok());
+    assert!(
+        check_arg_count(
+            "f",
+            &fields(3),
+            &TypeSignature::OneOf(vec![TypeSignature::Any(1), TypeSignature::Any(3)])
+        )
+        .is_ok()
+    );
+}

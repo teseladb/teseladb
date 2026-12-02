@@ -32,6 +32,16 @@ const ASC: SortOptions = SortOptions { descending: false, nulls_first: false };
 const DESC: SortOptions = SortOptions { descending: true, nulls_first: true };
 
 #[test]
+fn sorts_of_one_expression_in_other_directions_differ_and_an_empty_list_prints_as_brackets() {
+    assert_ne!(PhysicalSortExpr::new(column("a"), ASC), PhysicalSortExpr::new(column("a"), DESC));
+    assert_ne!(
+        PhysicalSortRequirement::new(column("a"), Some(ASC)),
+        PhysicalSortRequirement::new(column("a"), Some(DESC))
+    );
+    assert_eq!(format_physical_sort_requirement_list(&[]).to_string(), "[]");
+}
+
+#[test]
 fn a_sort_expression_turns_and_says_what_it_satisfies() {
     let a = PhysicalSortExpr::new(column("a"), ASC);
     assert_eq!(a.to_string(), "a@0 ASC NULLS LAST");

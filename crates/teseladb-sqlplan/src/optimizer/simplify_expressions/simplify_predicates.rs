@@ -420,34 +420,25 @@ fn find_most_restrictive_predicate(
     let mut best_value: Option<&ScalarValue> = None;
 
     for (idx, pred) in predicates.iter().enumerate() {
-        if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = pred {
-            // Extract the literal value based on which side has it
-            let scalar_value = match (right.as_literal(), left.as_literal()) {
-                (Some(scalar), _) => Some(scalar),
-                (_, Some(scalar)) => Some(scalar),
-                _ => None,
+        // The predicates are normalized: the literal is the right operand.
+        let (op, scalar) = op_and_literal(pred)?;
+        if let Some(current_best) = best_value {
+            let comparison = scalar.try_cmp(current_best)?;
+            let is_better = if find_greater {
+                comparison == Ordering::Greater
+                    || (comparison == Ordering::Equal && op == Operator::Gt)
+            } else {
+                comparison == Ordering::Less
+                    || (comparison == Ordering::Equal && op == Operator::Lt)
             };
 
-            if let Some(scalar) = scalar_value {
-                if let Some(current_best) = best_value {
-                    let comparison = scalar.try_cmp(current_best)?;
-                    let is_better = if find_greater {
-                        comparison == Ordering::Greater
-                            || (comparison == Ordering::Equal && op == &Operator::Gt)
-                    } else {
-                        comparison == Ordering::Less
-                            || (comparison == Ordering::Equal && op == &Operator::Lt)
-                    };
-
-                    if is_better {
-                        best_value = Some(scalar);
-                        most_restrictive_idx = idx;
-                    }
-                } else {
-                    best_value = Some(scalar);
-                    most_restrictive_idx = idx;
-                }
+            if is_better {
+                best_value = Some(scalar);
+                most_restrictive_idx = idx;
             }
+        } else {
+            best_value = Some(scalar);
+            most_restrictive_idx = idx;
         }
     }
 

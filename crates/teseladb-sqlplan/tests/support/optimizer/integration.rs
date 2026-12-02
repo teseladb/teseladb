@@ -594,6 +594,9 @@ fn rarer_correlated_subqueries_are_decorrelated_or_kept() {
         assert!(!text.contains("Subquery:"), "{sql}\n{text}");
     }
     let planned = [
+        "SELECT col_int32 FROM test t1 WHERE col_int32 IN (SELECT t2.col_int32 FROM test t2 WHERE t2.col_uint32 > t1.col_uint32) OR col_uint32 = 1",
+        "SELECT col_int32 FROM test t1 WHERE col_int32 NOT IN (SELECT t2.col_int32 FROM test t2 WHERE t2.col_uint32 > t1.col_uint32) OR col_uint32 = 1",
+        "SELECT col_int32 FROM test t1 WHERE col_int32 + 1 IN (SELECT t2.col_int32 FROM test t2) OR col_uint32 = 1",
         "SELECT col_int32 FROM test WHERE NOT (col_int32 > (SELECT sum(col_int32) FROM test))",
         "SELECT col_int32 FROM test t1 WHERE EXISTS (SELECT 1 FROM test t2 WHERE t2.col_int32 = t1.col_int32 LIMIT 1 OFFSET 1)",
         "SELECT * FROM test t1, LATERAL (SELECT t2.col_uint32 FROM test t2 WHERE t2.col_int32 = t1.col_int32) AS x",
