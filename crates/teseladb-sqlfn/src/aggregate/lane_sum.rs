@@ -34,11 +34,21 @@ impl<N: ArrowNativeTypeOp> LaneSum<N> {
         &mut self,
         array: &PrimitiveArray<T>,
     ) {
-        if array.null_count() == 0 {
+        let Some(nulls) = array.nulls().filter(|nulls| nulls.null_count() > 0) else {
             self.add_values(array.values());
-        } else {
-            array.iter().flatten().for_each(|value| self.add(value));
+            return;
+        };
+        // The values that are not null, 64 at a time by their validity word, packed in order and added as a dense
+        // run: the same lanes as one by one, without a lane index per value.
+        let mut packed = [N::ZERO; 64];
+        let words = nulls.inner().bit_chunks();
+        let (chunks, rest) = array.values().as_chunks::<64>();
+        for (chunk, valid) in chunks.iter().zip(words.iter()) {
+            let kept = pack(chunk, valid, &mut packed);
+            self.add_values(&packed[..kept]);
         }
+        let kept = pack(rest, words.remainder_bits(), &mut packed);
+        self.add_values(&packed[..kept]);
     }
 
     /// Adds one value.
@@ -80,6 +90,17 @@ impl<N: ArrowNativeTypeOp> LaneSum<N> {
             lanes[0]
         })
     }
+}
+
+/// Copies into `packed`, in order, the values of `values` (at most 64) whose bit is set in `valid`, and gives how
+/// many: each value is written, and the next place moves only past a valid one.
+fn pack<N: Copy>(values: &[N], valid: u64, packed: &mut [N; 64]) -> usize {
+    let mut kept = 0;
+    for (at, &value) in values.iter().enumerate() {
+        packed[kept] = value;
+        kept += ((valid >> at) & 1) as usize;
+    }
+    kept
 }
 
 #[cfg(test)]
@@ -125,6 +146,29 @@ mod tests {
         for cuts in [vec![1], vec![3, 4, 5, 13], (11..900).step_by(11).collect::<Vec<_>>()] {
             let cut = sum_in_batches(&dense, &cuts).expect("a sum");
             assert_eq!(cut.to_bits(), whole.to_bits(), "cut at {cuts:?}");
+        }
+    }
+
+    #[test]
+    fn values_with_nulls_go_to_the_lanes_one_by_one_would_give_them_also_in_a_slice() {
+        // Lengths around the 64 values of a validity word, and slices that start inside a word.
+        let values: Vec<Option<f64>> = values().into_iter().cycle().take(1_300).collect();
+        for (from, len) in
+            [(0, 1_300), (0, 64), (0, 63), (0, 130), (3, 64), (17, 1_000), (63, 2), (65, 129)]
+        {
+            let array = Float64Array::from(values.clone()).slice(from, len);
+            let mut packed = LaneSum::<f64>::default();
+            packed.add(1.5); // a lane already started
+            packed.add_array::<Float64Type>(&array);
+            let mut one_by_one = LaneSum::<f64>::default();
+            one_by_one.add(1.5);
+            values[from..from + len].iter().flatten().for_each(|&value| one_by_one.add(value));
+            assert_eq!(
+                packed.total().map(f64::to_bits),
+                one_by_one.total().map(f64::to_bits),
+                "from {from}, {len} values"
+            );
+            assert_eq!(packed.next, one_by_one.next);
         }
     }
 

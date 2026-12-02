@@ -264,7 +264,8 @@ fn aggregate_nullable_lanes<T: ArrowNativeTypeOp, A: NumericAccumulator<T>, cons
         // chunk further based on the number of vector lanes
         chunk.as_chunks::<LANES>().0.iter().for_each(|chunk| {
             aggregate_nullable_chunk(&mut acc, chunk, validity);
-            validity >>= LANES;
+            // 64 lanes (bytes in 64-byte vectors) take the whole word at once: no bits are left to shift in.
+            validity = validity.checked_shr(LANES as u32).unwrap_or(0);
         });
     });
 
@@ -274,7 +275,7 @@ fn aggregate_nullable_lanes<T: ArrowNativeTypeOp, A: NumericAccumulator<T>, cons
         let (remainder_chunks, remainder) = remainder.as_chunks::<LANES>();
         remainder_chunks.iter().for_each(|chunk| {
             aggregate_nullable_chunk(&mut acc, chunk, validity);
-            validity >>= LANES;
+            validity = validity.checked_shr(LANES as u32).unwrap_or(0);
         });
 
         if !remainder.is_empty() {
@@ -296,6 +297,10 @@ const PREFERRED_VECTOR_SIZE: usize =
         64
     } else if cfg!(all(target_arch = "x86_64", target_feature = "avx")) {
         32
+    } else if cfg!(target_arch = "aarch64") {
+        // Four of NEON's 32 registers of 16 bytes per accumulator set: enough independent lanes to hide the latency
+        // of a comparison or an addition, where 16 bytes (two doubles) left the loop waiting on its own results.
+        64
     } else {
         16
     };
