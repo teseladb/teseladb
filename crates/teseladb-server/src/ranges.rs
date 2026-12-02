@@ -582,7 +582,7 @@ impl Replicas {
             if others && core.store().group(d.group).is_none() {
                 continue;
             }
-            if self.parent_uncut(core, &opened, &d.start) {
+            if self.parent_uncut(core, &opened, &d.start) || self.parent_away(core, &opened, d) {
                 break;
             }
             let sm = RangeSm::try_open(d.group, d.start.clone(), d.end.clone(), lsm.clone());
@@ -647,6 +647,26 @@ impl Replicas {
             let (s, e) = sm.bounds();
             let moved = self.descs.get(g).is_some_and(|d| d.generation > 1);
             s < start && (start < e || (start == e && moved && !sm.end_applied()))
+        })
+    }
+
+    /// Whether the range that ends where `d` starts, the one `d` was cut from, belongs on this
+    /// core and has not opened here yet, while `d` has nothing of its own in this core's log:
+    /// the range moves here from another core of the node, and applies the cut here once it
+    /// opens. Created before, `d` had nothing of the range and waited for a snapshot its leader
+    /// never sends (D-067), and the node's requests to it went unanswered (025 drivers' battery,
+    /// 2-12-2026). A range held for a rebuild or retired is not waited for.
+    fn parent_away(&self, core: &MultiRaftCore<CoreSm>, opened: &[GroupId], d: &RangeDesc) -> bool {
+        if core.store().group(d.group).is_some() {
+            return false;
+        }
+        self.descs.values().any(|l| {
+            !l.end.is_empty()
+                && l.end == d.start
+                && !self.open.contains(&l.group)
+                && !opened.contains(&l.group)
+                && !self.held.contains(&l.group)
+                && !self.retired.contains(&l.group)
         })
     }
 
@@ -1927,6 +1947,41 @@ mod tests {
         let new = o.core.state_machine(born).and_then(CoreSm::range).expect("opened");
         assert!(new.from_split(), "with the local keys its parent's cut wrote");
         assert_eq!(new.doc_counts(), None, "its documents are counted again, not taken for none");
+    }
+
+    /// 025 drivers' battery (2-12-2026): a node moved a range to another of its cores while the
+    /// range's leader on another node cut it. Group 0 gave the new range the core the range moved
+    /// to, and that core created its replica before the moved range opened there: with nothing
+    /// of its own, it waited for a snapshot that never came (applied index 0), and every request
+    /// of that node to the new range, and to the ranges later cut from it, went unanswered until
+    /// its deadline (the archive job's `NetworkTimeout` every pass, the clients' finds and
+    /// counts). The new range waits until the range it was cut from opens on the core.
+    #[test]
+    fn a_range_cut_from_one_that_moves_to_this_core_waits_until_that_one_opens_here() {
+        let mut o = One::new();
+        let hosting = Hosting::default();
+        o.r.set_hosting(hosting.clone());
+        // Another core of the node still holds the range that moves here.
+        hosting.add(G, 1);
+        let born = GroupId(7);
+        o.set(vec![desc(1, &[1], &[2]), desc(born.0, &[2], &[4])], &[]);
+        let lsm = o.lsm.clone();
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        assert!(!o.r.is_open(G), "the range that moves is not here yet");
+        assert!(!o.r.is_open(born), "the new range waits for the range it was cut from");
+        assert!(o.core.state_machine(born).is_none(), "no replica of it was created");
+        // The range arrives: the other core no longer holds it.
+        hosting.remove(G, 1);
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        assert!(o.r.is_open(G));
+        for _ in 0..200 {
+            if o.r.is_open(born) {
+                break;
+            }
+            o.run(1);
+            o.r.open(&mut o.core, &mut o.host, &lsm);
+        }
+        assert!(o.r.is_open(born), "it opens once the range it was cut from is open here");
     }
 
     /// A version of `key` with `size` bytes of value.
