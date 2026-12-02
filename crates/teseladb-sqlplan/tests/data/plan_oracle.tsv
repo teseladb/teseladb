@@ -8156,7 +8156,7 @@ drop	t1
 drop	t2
 table	foo	-	x	Int32	true	y	Int32	true
 query	explain select * from values (1)	OK	Explain\n  Values: (Int64(1))
-query	explain format indent select * from values (1)	OWN-ERR	SQL error: ParserError("Expected: fileformat, found: indent at Line: 1, Column: 16")	the node reads EXPLAIN with its analyser's grammar: no FORMAT indent or pgjson words, and a nested EXPLAIN is refused when it is read
+query	explain format indent select * from values (1)	OK	Explain\n  Values: (Int64(1))
 query	explain format tree select * from values (1)	OK	Explain\n  Values: (Int64(1))
 query	explain format TrEE select * from values (1)	OK	Explain\n  Values: (Int64(1))
 query	explain format 'tree' select * from values (1)	OWN-ERR	SQL error: ParserError("Expected: fileformat, found: 'tree' at Line: 1, Column: 16")	the node reads EXPLAIN with its analyser's grammar: no FORMAT indent or pgjson words, and a nested EXPLAIN is refused when it is read
@@ -12427,10 +12427,10 @@ query	select * from t where (i & 3) = 1	OK	Filter: CAST(t.i AS Int64) & Int64(3)
 drop	t
 table	partsupp	-	ps_partkey	Int64	true	ps_suppkey	Int64	true	ps_availqty	Int32	true	ps_supplycost	Decimal128(15, 2)	true	ps_comment	Utf8View	true
 table	t	-	x	Int32	true
-query	EXPLAIN FORMAT INDENT SELECT x > NULL FROM t	OWN-ERR	SQL error: ParserError("Expected: fileformat, found: INDENT at Line: 1, Column: 16")	the node reads EXPLAIN with its analyser's grammar: no FORMAT indent or pgjson words, and a nested EXPLAIN is refused when it is read
-query	EXPLAIN FORMAT INDENT SELECT * FROM t WHERE x > NULL	OWN-ERR	SQL error: ParserError("Expected: fileformat, found: INDENT at Line: 1, Column: 16")	the node reads EXPLAIN with its analyser's grammar: no FORMAT indent or pgjson words, and a nested EXPLAIN is refused when it is read
-query	EXPLAIN FORMAT INDENT SELECT * FROM t WHERE x < 5 AND (10 * NULL < x)	OWN-ERR	SQL error: ParserError("Expected: fileformat, found: INDENT at Line: 1, Column: 16")	the node reads EXPLAIN with its analyser's grammar: no FORMAT indent or pgjson words, and a nested EXPLAIN is refused when it is read
-query	EXPLAIN FORMAT INDENT SELECT * FROM t WHERE x < 5 OR (10 * NULL < x)	OWN-ERR	SQL error: ParserError("Expected: fileformat, found: INDENT at Line: 1, Column: 16")	the node reads EXPLAIN with its analyser's grammar: no FORMAT indent or pgjson words, and a nested EXPLAIN is refused when it is read
+query	EXPLAIN FORMAT INDENT SELECT x > NULL FROM t	OK	Explain\n  Projection: Boolean(NULL) AS t.x > NULL\n    TableScan: t projection=[]
+query	EXPLAIN FORMAT INDENT SELECT * FROM t WHERE x > NULL	OK	Explain\n  EmptyRelation: rows=0
+query	EXPLAIN FORMAT INDENT SELECT * FROM t WHERE x < 5 AND (10 * NULL < x)	OK	Explain\n  EmptyRelation: rows=0
+query	EXPLAIN FORMAT INDENT SELECT * FROM t WHERE x < 5 OR (10 * NULL < x)	OK	Explain\n  Filter: t.x < Int32(5)\n    TableScan: t projection=[x]
 query	SELECT * FROM t WHERE x / 0 > 1 AND (10 * NULL < x)	OK	Filter: CAST(t.x AS Int64) / Int64(0) > Int64(1) AND Boolean(NULL)\n  TableScan: t projection=[x]
 query	SELECT * FROM t WHERE (10 * NULL < x) AND x / 0 > 1	OK	Filter: Boolean(NULL) AND CAST(t.x AS Int64) / Int64(0) > Int64(1)\n  TableScan: t projection=[x]
 drop	t
