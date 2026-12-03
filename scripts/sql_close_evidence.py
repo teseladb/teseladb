@@ -92,6 +92,8 @@ class Evidence:
         self.cycle = Path(args.cycle) if args.cycle else self.evidence / "cycle.txt"
         self.battery_before = Path(args.battery_before) if args.battery_before else self.evidence / "battery-before.txt"
         self.battery_after = Path(args.battery_after) if args.battery_after else self.evidence / "battery-after.txt"
+        self.battery_reruns = (Path(args.battery_reruns) if args.battery_reruns
+                               else self.evidence / "battery-reruns")
         self.left_out = set(args.left_out)
         self._logs_text = None
         self._sim = None

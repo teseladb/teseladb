@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent.parent
 BREAKS = ("reference-c8", "plan-differs", "coverage-low", "cycle-slow", "lock-third-party", "slow-operator",
           "sim-fail", "sim-short", "slt-failure", "scale", "piece-worse", "fuzz-short", "fuzz-missing",
-          "miri-failed", "mutant-undetected", "battery-new-difference", "no-nonvoting", "parser-defect",
+          "miri-failed", "mutant-undetected", "battery-new-difference", "battery-rerun-new", "no-nonvoting", "parser-defect",
           "traceability", "budget-steps", "options-starting", "credit-missing", "no-measures")
 NINE = ("teseladb-sqlparse", "teseladb-sqlplan", "teseladb-columns", "teseladb-sqlfn", "teseladb-sqlexec",
         "teseladb-parquet", "teseladb-objstore", "teseladb-sql", "teseladb-sqlwire")
@@ -222,14 +222,22 @@ def code_side(d, broken):
     # A difference both batteries have, whose value is one each run makes anew (an ObjectId): the same difference.
     common = "[python] crud-read: no differences\n[go] crud-read: no differences\n"
     before = common + '[go] crud-write step 1 _id: teseladb: {"$oid":"aa"}, mongodb: missing\n'
-    after = common + '[go] crud-write step 1 _id: teseladb: {"$oid":"bb"}, mongodb: missing\n' + (
+    # A difference of the timing: the long run with 025 has it, and the scenario's reruns with each build tell whether
+    # it is new (only reruns of the build with 025 have it) or of the moment the long run hit.
+    timing = "[mongosh] search-timing step 0 code: teseladb: missing, mongodb: 8\n"
+    after = common + '[go] crud-write step 1 _id: teseladb: {"$oid":"bb"}, mongodb: missing\n' + timing + (
         "[python] crud-read step 2 n: teseladb: 2, mongodb: 1\n" if broken("battery-new-difference") else "")
     write(d / "battery-before.txt", before)
     write(d / "battery-after.txt", after)
+    for n in (1, 2):
+        write(d / f"battery-reruns/before-{n}-search-timing.txt", "[mongosh] search-timing: no differences\n")
+        write(d / f"battery-reruns/after-{n}-search-timing.txt",
+              timing if broken("battery-rerun-new") else "[mongosh] search-timing: no differences\n")
     return ["--sim", str(sim), "--fuzz", str(fuzz), "--coverage", str(d / "coverage/report.txt"),
             "--log", str(d / "logs/gates.log"), "--log", str(d / "logs/mutants.log"),
             "--log", str(d / "logs/traceability.log"), "--cycle", str(d / "cycle.txt"),
             "--battery-before", str(d / "battery-before.txt"), "--battery-after", str(d / "battery-after.txt"),
+            "--battery-reruns", str(d / "battery-reruns"),
             "--evidence", str(d / "logs"), "--final-run", str(d / "no-final-run")]
 
 

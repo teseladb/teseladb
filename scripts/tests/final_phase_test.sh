@@ -239,6 +239,7 @@ fuzz-missing|T211|teseladb-io/sql_frames_fuzz: no log
 miri-failed|T212|failed: bigint
 mutant-undetected|T213|NOT DETECTED learner_counts
 battery-new-difference|T214|crud-read step 2 n
+battery-rerun-new|T214|search-timing step 0 code
 no-nonvoting|T215|non-voting node
 parser-defect|T216|1 defect
 traceability|T217|check-traceability.sh

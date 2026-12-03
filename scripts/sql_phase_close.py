@@ -38,6 +38,7 @@ T087, T088, T089, T118, T119, T121, T123, T127, T129, T131, T163, T215), `campai
   --log FILE          logs whose lines say what passed (<evidence>/*.log, the final run's ci.log and mutants.log)
   --cycle FILE        the compile-and-test cycle as `time -p` prints it (<evidence>/cycle.txt)
   --battery-before FILE, --battery-after FILE   report.txt of tests/compat/run.sh before 025 and now
+  --battery-reruns DIR  reruns of single scenarios, <before|after>-<n>-<scenario>.txt (<evidence>/battery-reruns)
   --code DIR          the code checkout whose history holds the ported fixes (this repository)
   --left-out PIECE    a piece of the column blocks (nested, dictionary, wide) that stays out (FR-059)
 
@@ -589,12 +590,35 @@ def check_battery(ev):
     pairs_before, bad_before = battery(before)
     pairs_after, bad_after = battery(after)
     lost = sorted(pairs_before - pairs_after)
-    new = sorted(bad_after - bad_before)
+    new, by_reruns = rerun_verdict(ev.battery_reruns, sorted(bad_after - bad_before))
     if not pairs_after or lost or new:
         parts = ([f"{len(lost)} scenarios not run now, first {lost[0]}"] if lost else []) + (
             [f"{len(new)} new differences, first: {new[0]}"] if new else []) or ["the report names no scenario"]
         return False, "; ".join(parts)
-    return True, f"{len(pairs_after)} scenario runs, no difference that was not there before"
+    reruns = f"; {by_reruns} of the moment, as the reruns of their scenarios show" if by_reruns else ""
+    return True, f"{len(pairs_after)} scenario runs, no difference that was not there before{reruns}"
+
+
+def rerun_verdict(folder, new):
+    """The differences of `new` that stay new once the reruns in `folder` are read, and how many the reruns cleared.
+    `<before|after>-<n>-<scenario>.txt` is the report of the n-th rerun of one scenario with the build before 025 or
+    with 025. A difference of a scenario with reruns of both builds is new only when a rerun with 025 has it and no
+    rerun before 025 does; the long run alone cannot tell it from a moment the run hit, such as a reference whose
+    search index was not ready yet."""
+    reruns = {}
+    for path in sorted(folder.glob("*-*-*.txt")) if folder.is_dir() else []:
+        match = re.match(r"^(before|after)-\d+-(.+)\.txt$", path.name)
+        if match:
+            side, scenario = match.groups()
+            reruns.setdefault(scenario, {}).setdefault(side, set()).update(battery(read_text(path) or "")[1])
+    kept = []
+    for line in new:
+        scenario = re.match(r"^\[[^\]]+\] (\S+)", line).group(1)
+        sides = reruns.get(scenario, {})
+        if "before" in sides and "after" in sides and (line not in sides["after"] or line in sides["before"]):
+            continue
+        kept.append(line)
+    return kept, len(new) - len(kept)
 
 
 def check_corpus(ev):
@@ -822,7 +846,7 @@ def main(argv=None):
     parser = Parser(prog="sql-phase-close.sh", description=__doc__.splitlines()[0])
     parser.add_argument("closures", nargs="+")
     for name in ("runs", "compat", "specs", "measures", "slt", "differential", "plans", "parser-diff", "final-run",
-                 "evidence", "cycle", "battery-before", "battery-after", "code"):
+                 "evidence", "cycle", "battery-before", "battery-after", "battery-reruns", "code"):
         parser.add_argument(f"--{name}")
     for name in ("sim", "fuzz", "coverage", "log", "left-out"):
         parser.add_argument(f"--{name}", action="append", default=[])
