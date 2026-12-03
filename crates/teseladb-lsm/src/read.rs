@@ -1766,17 +1766,26 @@ impl Scan {
         let read = self.read;
         let ask = columnar::Ask { read, end: &self.end, tombstones: &self.tombstones };
         let mut choose = |table: &Table, i: usize, target: Option<&[u8]>| {
-            if let Some(prune) = prune {
-                let asleep = |j| asleep.contains(&Some(at + 1 + j));
-                if skippable(table, i, prune, older, (asleep, read)) {
-                    *skipped = skipped.saturating_add(1);
-                    return Choice::Skip;
-                }
+            let passes = |k: usize| {
+                prune.is_some_and(|prune| {
+                    let asleep = |j| asleep.contains(&Some(at + 1 + j));
+                    skippable(table, k, prune, older, (asleep, read))
+                })
+            };
+            if passes(i) {
+                *skipped = skipped.saturating_add(1);
+                return Choice::Skip;
+            }
+            if want.is_none() {
+                return Choice::Read;
             }
             let others = || newer.iter().zip(held_newer).chain(older.iter().zip(held_older));
-            match want.is_some() && columnar::takes(table, i, target, &ask, others()) {
-                true => Choice::Columns,
-                false => Choice::Read,
+            match columnar::takes_from(table, i, target, &ask, others) {
+                0 => Choice::Read,
+                // A block of the run the scan passes over unread ends the batch before it.
+                blocks => {
+                    Choice::Columns(1 + (i + 1..i + blocks).take_while(|k| !passes(*k)).count())
+                }
             }
         };
         let fits = |payload: &Bytes| want.and_then(|w| columnar::fits(payload, w));
@@ -1901,10 +1910,14 @@ impl Scan {
                     }
                 }
                 let cursors = self.cursors.as_mut().expect("opened");
-                let (table, block, payload, docs) =
-                    cursors[i].take_columns().expect("a cursor at a column block");
+                let taken = cursors[i].take_columns().expect("a cursor at a column block");
                 self.moved = true;
-                return ColumnStep::Columns(columnar::batch(&table, block, payload, docs));
+                return ColumnStep::Columns(columnar::batch(
+                    &taken.table,
+                    taken.blocks,
+                    taken.payload,
+                    taken.rows,
+                ));
             }
             // The first cursor's entry: its number, its mark and whether it is of the key being
             // decided (`None`: no key is).

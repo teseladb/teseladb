@@ -45,9 +45,11 @@ use std::collections::{HashMap, HashSet};
 use teseladb_bson::{RawDoc, RawValue};
 
 mod bounds;
+mod run;
 mod view;
 
 pub use bounds::Bounds;
+pub use run::{RUN_DOCS, Run};
 pub use view::{Cells, ColumnsView, FixedCells, TextCells};
 
 /// Top-level names a block keeps columns for: those its documents bring first.
@@ -78,6 +80,9 @@ const WIDE: u8 = 4;
 const DICT: u8 = 8;
 /// The bounds of the fields after the paths: a flag of a block and the bit of [`Pieces::bits`].
 const BOUNDS: u8 = 16;
+/// Not a flag of a block: the bit of [`Pieces::bits`] for runs, which a file marks in the
+/// directory of its column blocks.
+const RUNS: u8 = 32;
 
 const WITHOUT: u8 = 0;
 const WITH: u8 = 1;
@@ -100,17 +105,22 @@ pub struct Pieces {
     /// The [`Bounds`] of each field with a column, by the type of its values (025, `min` and
     /// `max` from the blocks). Not one of FR-058's: [`Pieces::ALL`] leaves it out.
     pub bounds: bool,
+    /// The column blocks of the data blocks that follow one another in a file, joined into runs
+    /// ([`Run`], 010 FR-033). A block is written as without it; what changes is the file, which
+    /// keeps one column block for each run. Not one of FR-058's: [`Pieces::ALL`] leaves it out.
+    pub runs: bool,
 }
 
 impl Pieces {
     /// None of the pieces: blocks as they were written before them.
     pub const NONE: Pieces =
-        Pieces { nested: false, dictionary: false, wide: false, bounds: false };
+        Pieces { nested: false, dictionary: false, wide: false, bounds: false, runs: false };
     /// Every piece of 025 FR-058.
-    pub const ALL: Pieces = Pieces { nested: true, dictionary: true, wide: true, bounds: false };
+    pub const ALL: Pieces = Pieces { nested: true, dictionary: true, wide: true, ..Pieces::NONE };
     /// Every piece this binary reads: what a node records in Group 0 as the pieces it reads
     /// (FR-056), and the most a writer of the cluster may use once every node records them.
-    pub const READ: Pieces = Pieces { nested: true, dictionary: true, wide: true, bounds: true };
+    pub const READ: Pieces =
+        Pieces { nested: true, dictionary: true, wide: true, bounds: true, runs: true };
 
     /// The pieces on in both `self` and `other`.
     #[must_use]
@@ -120,26 +130,30 @@ impl Pieces {
             dictionary: self.dictionary && other.dictionary,
             wide: self.wide && other.wide,
             bounds: self.bounds && other.bounds,
+            runs: self.runs && other.runs,
         }
     }
 
-    /// One bit for each piece on: 2 nested paths, 4 wide blocks, 8 dictionaries, 16 bounds.
+    /// One bit for each piece on: 2 nested paths, 4 wide blocks, 8 dictionaries, 16 bounds,
+    /// 32 runs.
     #[must_use]
     pub fn bits(self) -> u8 {
         (u8::from(self.nested) * NESTED)
             | (u8::from(self.wide) * WIDE)
             | (u8::from(self.dictionary) * DICT)
             | (u8::from(self.bounds) * BOUNDS)
+            | (u8::from(self.runs) * RUNS)
     }
 
     /// The pieces of [`Pieces::bits`] `bits`; `None` when a bit is no piece's.
     #[must_use]
     pub fn from_bits(bits: u8) -> Option<Pieces> {
-        (bits & !(NESTED | WIDE | DICT | BOUNDS) == 0).then_some(Pieces {
+        (bits & !(NESTED | WIDE | DICT | BOUNDS | RUNS) == 0).then_some(Pieces {
             nested: bits & NESTED != 0,
             dictionary: bits & DICT != 0,
             wide: bits & WIDE != 0,
             bounds: bits & BOUNDS != 0,
+            runs: bits & RUNS != 0,
         })
     }
 
@@ -157,6 +171,7 @@ impl Pieces {
             dictionary: self.dictionary || other.dictionary,
             wide: self.wide || other.wide,
             bounds: self.bounds || other.bounds,
+            runs: self.runs || other.runs,
         }
     }
 }
@@ -492,6 +507,12 @@ impl ColumnsBuilder {
         self.spoiled
     }
 
+    /// The documents that went in.
+    #[must_use]
+    pub fn docs(&self) -> usize {
+        self.docs
+    }
+
     /// The block's payload; `None` when it has no columns.
     #[must_use]
     pub fn finish(self) -> Option<Vec<u8>> {
@@ -510,6 +531,8 @@ impl ColumnsBuilder {
             wide: self.names.len() > MAX_NAMES,
             dictionary: false,
             bounds: self.pieces.bounds,
+            // A file's, not a block's: whoever joins the blocks marks it.
+            runs: false,
         };
         let mut out = Vec::new();
         put_varint(&mut out, self.docs as u64);

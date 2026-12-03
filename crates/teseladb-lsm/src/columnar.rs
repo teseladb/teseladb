@@ -1,6 +1,11 @@
 //! A scan in key order that hands over whole data blocks as their column blocks (010 FR-033): a
 //! block of documents of one version whose versions the read sees all, and that no other source
 //! can change, is the same as its column block's documents in key order.
+//!
+//! In a file with runs ([`teseladb_keys::columns::Run`]) one column block holds the documents of
+//! the data blocks of a run. The scan still decides data block by data block, and hands over at
+//! once the documents of those it takes one after the other: the whole run when nothing stands
+//! in its way, which one look at the run's span says.
 
 use teseladb_keys::Hlc;
 use teseladb_keys::columns::ColumnsView;
@@ -11,23 +16,28 @@ use crate::entry::{self, RangeTombstone};
 use crate::read::Step;
 use crate::sst::reader::Table;
 
-/// The documents of one data block, as its column block. A version of the block that only
-/// serves the history (014) is no document and the batch leaves it out, where a scan of the rows
-/// gives it for its reader to pass over.
+/// The documents of one data block, or of several that follow one another in a run, as their
+/// column block. A version of a block that only serves the history (014) is no document and the
+/// batch leaves it out, where a scan of the rows gives it for its reader to pass over.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Columns {
-    /// The logical key of the block's last document: a scan that stops after the batch goes on
+    /// The logical key of the batch's last document: a scan that stops after the batch goes on
     /// after it.
     pub last: Vec<u8>,
-    /// Documents of the block.
+    /// Documents of the batch.
     pub docs: usize,
     payload: Bytes,
+    /// The documents of the column block the batch is: all of them, or those of the data blocks
+    /// the scan took of a run.
+    rows: std::ops::Range<usize>,
 }
 
 impl Columns {
-    /// The batch's columns.
+    /// The batch's columns: those of its documents alone.
     pub fn view(&self) -> ColumnsView<'_> {
-        ColumnsView::checked(&self.payload).expect("a column block checked when it was read")
+        ColumnsView::checked(&self.payload)
+            .expect("a column block checked when it was read")
+            .rows(self.rows.clone())
     }
 }
 
@@ -40,9 +50,16 @@ pub enum ColumnStep {
     Columns(Columns),
 }
 
-/// The batch of data block `block` of `table` whose column block is `payload`.
-pub(crate) fn batch(table: &Table, block: usize, payload: Bytes, docs: usize) -> Columns {
-    Columns { last: entry::logical(table.last_key(block)).to_vec(), docs, payload }
+/// The batch of data blocks `blocks` of `table`, which follow one another, whose documents are
+/// documents `rows` of column block `payload`.
+pub(crate) fn batch(
+    table: &Table,
+    blocks: std::ops::Range<usize>,
+    payload: Bytes,
+    rows: std::ops::Range<usize>,
+) -> Columns {
+    let last = entry::logical(table.last_key(blocks.end - 1)).to_vec();
+    Columns { last, docs: rows.len(), payload, rows }
 }
 
 /// The number of documents of column block `payload`, when it gives every field of `want`.
@@ -85,49 +102,92 @@ impl Held {
     }
 }
 
-/// Whether a scan takes data block `i` of `table` as its column block, the cursor seeking
-/// `target` into it or, without one, coming to its first entry: the block has a column block,
-/// the read sees each of its versions, it starts where the cursor goes on and ends below
-/// `ask.end`, no range tombstone touches it and no source of `others` may hold one of its keys,
-/// by where its cursor stands and by what the scan knows it holds.
-pub(crate) fn takes<'c>(
+/// What a scan decides of data blocks `first` to `last` of `table`, which follow one another
+/// with their columns in one column block, the cursor seeking `target` into the first or,
+/// without one, coming to its first entry. It takes them when the read sees each of their
+/// versions, they start where the cursor goes on and end below `ask.end`, no range tombstone
+/// touches them and no source of `others` may hold one of their keys, by where its cursor stands
+/// and by what the scan knows it holds.
+fn choice<'c>(
+    table: &Table,
+    (first, last): (usize, usize),
+    target: Option<&[u8]>,
+    ask: &Ask<'_>,
+    mut others: impl Iterator<Item = (&'c Cursor, &'c Held)>,
+) -> ColumnChoice {
+    if table.column_entry(first).is_none() {
+        return ColumnChoice::NoColumns;
+    }
+    let seen = |k| table.column_entry(k).is_some_and(|e| e.max_ts <= ask.read);
+    // The batch's last key comes from the index: a short one is not the last block's last
+    // document.
+    if !(first..=last).all(seen) || !table.exact_last(last) {
+        return ColumnChoice::NotSeenWhole;
+    }
+    let (lo, _) = table.block_span(first);
+    let (_, hi) = table.block_span(last);
+    let from_start = match (target, first) {
+        (None, _) => true,
+        (Some(t), 0) => entry::compare(t, &entry::first_version(lo)).is_le(),
+        // The block's keys come after `lo`, the last of the block before it.
+        (Some(t), _) => entry::compare(t, &entry::after_all_versions(lo)).is_le(),
+    };
+    if !from_start || hi >= ask.end {
+        return ColumnChoice::Edge;
+    }
+    if ask.tombstones.iter().any(|t| t.start.as_slice() <= hi && t.end.as_slice() > lo) {
+        return ColumnChoice::Tombstone;
+    }
+    match others.find(|(c, held)| held.reaches(hi) && c.may_give(lo, hi, table)) {
+        Some((Cursor::Mem(_), _)) => ColumnChoice::Memtable,
+        Some(_) => ColumnChoice::OtherFile,
+        None => ColumnChoice::Taken,
+    }
+}
+
+/// Counts `blocks` data blocks decided as `choice`.
+fn count(choice: ColumnChoice, blocks: usize) {
+    CHOICES[choice as usize].fetch_add(blocks as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many data blocks of `table` from `i` on a scan takes at once as their columns, the
+/// cursor seeking `target` into block `i` or, without one, coming to its first entry: none when
+/// it does not take block `i` ([`choice`]); otherwise block `i` and the blocks that follow it in
+/// its run, as far as it takes each. The rest of the run is decided at once when nothing stands
+/// in its way, which is what a table at rest gives: one answer for some eighty data blocks.
+/// `others` gives the scan's other sources each time it is asked.
+pub(crate) fn takes_from<'c, I>(
     table: &Table,
     i: usize,
     target: Option<&[u8]>,
     ask: &Ask<'_>,
-    mut others: impl Iterator<Item = (&'c Cursor, &'c Held)>,
-) -> bool {
-    let choice = (|| {
-        let Some(e) = table.column_entry(i) else { return ColumnChoice::NoColumns };
-        // The batch's last key comes from the index: a short one is not the block's last
-        // document.
-        if e.max_ts > ask.read || !table.exact_last(i) {
-            return ColumnChoice::NotSeenWhole;
+    others: impl Fn() -> I,
+) -> usize
+where
+    I: Iterator<Item = (&'c Cursor, &'c Held)>,
+{
+    let run = table.column_run(i);
+    let whole = run.len() > 1
+        && choice(table, (i, run.end - 1), target, ask, others()) == ColumnChoice::Taken;
+    if whole {
+        count(ColumnChoice::Taken, run.len());
+        return run.len();
+    }
+    // Block by block: `i` itself, also when it has no columns, for its choice to be counted.
+    let mut taken = 0;
+    for k in i..run.end.max(i + 1) {
+        let target = if k == i { target } else { None };
+        let decided = choice(table, (k, k), target, ask, others());
+        count(decided, 1);
+        if decided != ColumnChoice::Taken {
+            break;
         }
-        let (lo, hi) = table.block_span(i);
-        let from_start = match (target, i) {
-            (None, _) => true,
-            (Some(t), 0) => entry::compare(t, &entry::first_version(lo)).is_le(),
-            // The block's keys come after `lo`, the last of the block before it.
-            (Some(t), _) => entry::compare(t, &entry::after_all_versions(lo)).is_le(),
-        };
-        if !from_start || hi >= ask.end {
-            return ColumnChoice::Edge;
-        }
-        if ask.tombstones.iter().any(|t| t.start.as_slice() <= hi && t.end.as_slice() > lo) {
-            return ColumnChoice::Tombstone;
-        }
-        match others.find(|(c, held)| held.reaches(hi) && c.may_give(lo, hi, table)) {
-            Some((Cursor::Mem(_), _)) => ColumnChoice::Memtable,
-            Some(_) => ColumnChoice::OtherFile,
-            None => ColumnChoice::Taken,
-        }
-    })();
-    CHOICES[choice as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    choice == ColumnChoice::Taken
+        taken += 1;
+    }
+    taken
 }
 
-/// What a scan that asks for columns decided at a data block ([`takes`]).
+/// What a scan that asks for columns decided at a data block ([`takes_from`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColumnChoice {
     /// Its column block was taken.

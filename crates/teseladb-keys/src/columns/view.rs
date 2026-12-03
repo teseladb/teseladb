@@ -32,7 +32,11 @@ struct Named<'a> {
 /// A column block, read.
 #[derive(Clone, Debug)]
 pub struct ColumnsView<'a> {
+    /// The documents of the block.
     docs: usize,
+    /// The documents the view gives, from the first to one past the last: all of the block's, or those of
+    /// [`ColumnsView::rows`].
+    rows: (usize, usize),
     all_names: bool,
     fields: Vec<Named<'a>>,
     paths: Vec<Named<'a>>,
@@ -71,6 +75,8 @@ pub struct Cells<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct FixedCells<'a> {
     present: &'a [u8],
+    /// The document of the block the first one of the view is.
+    first: usize,
     docs: usize,
     kind: u8,
     width: usize,
@@ -88,16 +94,17 @@ impl<'a> FixedCells<'a> {
         self.kind
     }
 
-    /// The documents of the block.
+    /// The documents of the view.
     #[must_use]
     pub fn docs(&self) -> usize {
         self.docs
     }
 
-    /// Whether document `row` holds a value.
+    /// Whether document `row` of the view holds a value.
     #[must_use]
     pub fn holds(&self, row: usize) -> bool {
-        self.present[row / 8] & (1 << (row % 8)) != 0
+        let at = self.first + row;
+        self.present[at / 8] & (1 << (at % 8)) != 0
     }
 
     /// How many documents hold a value: all of them when it is [`FixedCells::docs`], and then the values of
@@ -120,6 +127,8 @@ impl<'a> FixedCells<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct TextCells<'a> {
     present: &'a [u8],
+    /// The document of the block the first one of the view is.
+    first: usize,
     docs: usize,
     /// The elements, one after another.
     elements: &'a [u8],
@@ -129,16 +138,17 @@ pub struct TextCells<'a> {
 const TEXT_HEAD: usize = ELEMENT_HEAD + 4;
 
 impl<'a> TextCells<'a> {
-    /// The documents of the block.
+    /// The documents of the view.
     #[must_use]
     pub fn docs(&self) -> usize {
         self.docs
     }
 
-    /// Whether document `row` holds a value.
+    /// Whether document `row` of the view holds a value.
     #[must_use]
     pub fn holds(&self, row: usize) -> bool {
-        self.present[row / 8] & (1 << (row % 8)) != 0
+        let at = self.first + row;
+        self.present[at / 8] & (1 << (at % 8)) != 0
     }
 
     /// The bytes of each text present, in the order of their documents.
@@ -292,7 +302,8 @@ impl<'a> ColumnsView<'a> {
         if at != b.len() {
             return Err(BadColumns);
         }
-        Ok(ColumnsView { docs, all_names: flags & ALL_NAMES != 0, fields, paths, bounds })
+        let all_names = flags & ALL_NAMES != 0;
+        Ok(ColumnsView { docs, rows: (0, docs), all_names, fields, paths, bounds })
     }
 
     /// The documents of block `b`, checked when it was read, when it gives the values of every name of `want`: what
@@ -366,7 +377,8 @@ impl<'a> ColumnsView<'a> {
     #[must_use]
     pub fn bounds(&self, name: &str) -> Option<Bounds> {
         let kept = self.bounds.as_ref()?;
-        if name.contains(PATH_SEPARATOR) {
+        // The bounds are those of every document of the block: of some of them alone, nothing is known.
+        if name.contains(PATH_SEPARATOR) || self.rows != (0, self.docs) {
             return None;
         }
         match self.fields.iter().position(|f| f.name == name) {
@@ -375,10 +387,21 @@ impl<'a> ColumnsView<'a> {
         }
     }
 
-    /// Documents of the block.
+    /// Documents of the view: those of the block, or those [`ColumnsView::rows`] left.
     #[must_use]
     pub fn docs(&self) -> usize {
-        self.docs
+        self.rows.1 - self.rows.0
+    }
+
+    /// The view of documents `rows` of the block alone, in their order: what a scan reads of a run of column
+    /// blocks ([`super::Run`]) when it takes some of its data blocks and not others (010 FR-033). Every column
+    /// gives the values of those documents and [`ColumnsView::docs`] counts them. Their bounds are not known:
+    /// the block keeps those of all its documents. Rows past the block's last document are left out.
+    #[must_use]
+    pub fn rows(mut self, rows: std::ops::Range<usize>) -> ColumnsView<'a> {
+        let end = rows.end.min(self.docs);
+        self.rows = (rows.start.min(end), end);
+        self
     }
 
     /// The pieces of 025 FR-058 the block uses.
@@ -389,6 +412,7 @@ impl<'a> ColumnsView<'a> {
             wide: self.fields.len() > MAX_NAMES,
             dictionary: self.fields.iter().any(|f| matches!(f.column, Column::Dict { .. })),
             bounds: self.bounds.is_some(),
+            runs: false,
         }
     }
 
@@ -401,7 +425,8 @@ impl<'a> ColumnsView<'a> {
     /// know it is missing from every document.
     #[must_use]
     pub fn cells(&self, name: &str) -> Option<Cells<'a>> {
-        let missing = Cells { present: None, values: None, codes: None, row: 0, docs: self.docs };
+        let (row, docs) = self.rows;
+        let missing = Cells { present: None, values: None, codes: None, row, docs };
         // A top-level field first, as the reader before the pieces looked it up: no name of a
         // document holds the separator, so a nested path never matches one, and the asked name is
         // looked at for it only when no field has it.
@@ -434,12 +459,19 @@ impl<'a> ColumnsView<'a> {
         let whole = elements.len().is_multiple_of(stride)
             && elements.len() / stride == held(present)
             && elements.chunks_exact(stride).all(|e| e[0] == kind && e[1] == 0);
-        whole.then_some(FixedCells {
+        if !whole {
+            return None;
+        }
+        // The values of the documents of the view: those the documents before them hold come first.
+        let (first, end) = self.rows;
+        let (before, through) = (held_before(present, first), held_before(present, end));
+        Some(FixedCells {
             present,
-            docs: self.docs,
+            first,
+            docs: end - first,
             kind,
             width: stride - ELEMENT_HEAD,
-            elements,
+            elements: &elements[before * stride..through * stride],
         })
     }
 
@@ -455,23 +487,47 @@ impl<'a> ColumnsView<'a> {
         let bytes = values.as_bytes();
         // A document: its length in four bytes, its elements and a closing zero.
         let elements = bytes.get(4..bytes.len().checked_sub(1)?)?;
+        // The texts of the documents of the view: those the documents before them hold come first, and where
+        // each starts is known only by walking them.
+        let (first, end) = self.rows;
+        let (before, through) = (held_before(present, first), held_before(present, end));
+        let (mut from, mut to) = (None, None);
         let mut left = elements;
         let mut texts = 0;
-        while !left.is_empty() {
+        loop {
+            let at = elements.len() - left.len();
+            if texts == before {
+                from = Some(at);
+            }
+            if texts == through {
+                to = Some(at);
+            }
+            if left.is_empty() {
+                break;
+            }
             left = text_element(left)?.1;
             texts += 1;
         }
-        (texts == held(present)).then_some(TextCells { present, docs: self.docs, elements })
+        if texts != held(present) {
+            return None;
+        }
+        Some(TextCells { present, first, docs: end - first, elements: &elements[from?..to?] })
     }
 
     /// The cells of `column`, from `missing`'s.
     fn cells_of(column: &Column<'a>, missing: Cells<'a>) -> Option<Cells<'a>> {
         match column {
             Column::Plain { present, values } => {
-                Some(Cells { present: Some(present), values: Some(values.iter()), ..missing })
+                let mut values = values.iter();
+                // The values of the documents before the view's first are passed over.
+                if let Some(last) = held_before(present, missing.row).checked_sub(1) {
+                    values.nth(last);
+                }
+                Some(Cells { present: Some(present), values: Some(values), ..missing })
             }
             Column::Dict { present, entries, width, codes } => {
-                let codes = Codes { entries: entries.clone(), width: *width, codes, at: 0 };
+                let at = held_before(present, missing.row) * *width;
+                let codes = Codes { entries: entries.clone(), width: *width, codes, at };
                 Some(Cells { present: Some(present), codes: Some(codes), ..missing })
             }
             Column::Without => None,
@@ -530,6 +586,16 @@ fn name<'a>(b: &'a [u8], at: &mut usize) -> Result<&'a str, BadColumns> {
 /// The documents present bits a column holds.
 fn held(present: &[u8]) -> usize {
     present.iter().map(|x| x.count_ones() as usize).sum()
+}
+
+/// How many of the first `rows` documents of a column hold a value, by its present bits.
+fn held_before(present: &[u8], rows: usize) -> usize {
+    let whole = rows / 8;
+    let rest = match rows % 8 {
+        0 => 0,
+        bits => (present[whole] & ((1_u8 << bits) - 1)).count_ones() as usize,
+    };
+    held(&present[..whole]) + rest
 }
 
 /// A column's present bits, checked: no bit is set past the last document.
