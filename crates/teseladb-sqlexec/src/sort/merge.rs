@@ -91,7 +91,11 @@ pub struct Merger {
     built: bool,
     /// The cursor that waits for a disk operation or an input, if any.
     waiting: Option<usize>,
-    slots: Vec<RecordBatch>,
+    /// The batches the rows of `indices` are in: the current batch of each cursor at the cursor's own place, and
+    /// after them the batches a cursor left with rows still to give.
+    slots: Vec<Option<RecordBatch>>,
+    /// A batch without rows, in the place of a cursor without a batch when a batch is put together.
+    empty: RecordBatch,
     indices: Vec<(usize, usize)>,
     batch_rows: usize,
     fetch: Option<usize>,
@@ -117,6 +121,8 @@ impl Merger {
             .map(|source| Cursor { source, current: None, position: 0, done: false })
             .collect::<Vec<_>>();
         let tree = vec![usize::MAX; cursors.len()];
+        let slots = vec![None; cursors.len()];
+        let empty = RecordBatch::new_empty(Rc::clone(&schema));
         Self {
             keys,
             codec,
@@ -126,7 +132,8 @@ impl Merger {
             tree,
             built: false,
             waiting: None,
-            slots: Vec::new(),
+            slots,
+            empty,
             indices: Vec::new(),
             batch_rows: batch_rows.max(1),
             fetch,
@@ -182,9 +189,22 @@ impl Merger {
             match next {
                 Some((batch, _)) if batch.num_rows() == 0 => continue,
                 Some((batch, rows)) => {
-                    self.slots.push(batch.clone());
+                    // The batch the cursor leaves may have rows waiting in `indices`: it goes after the cursors'
+                    // places, and those rows follow it there.
+                    if let Some(left) = self.slots[index].replace(batch.clone()) {
+                        let to = self.slots.len();
+                        let mut waiting = false;
+                        for (slot, _) in self.indices.iter_mut().filter(|(slot, _)| *slot == index)
+                        {
+                            *slot = to;
+                            waiting = true;
+                        }
+                        if waiting {
+                            self.slots.push(Some(left));
+                        }
+                    }
                     self.heads[index] = Some(head(rows.row(0).data()));
-                    cursor.current = Some((batch, rows, self.slots.len() - 1));
+                    cursor.current = Some((batch, rows, index));
                     cursor.position = 0;
                 }
                 None => {
@@ -253,20 +273,19 @@ impl Merger {
         self.tree[0] = winner;
     }
 
-    /// The rows taken so far as a batch, keeping the slots of the batches the cursors still read.
+    /// The rows taken so far as a batch. The current batch of each cursor stays in its place, so giving a batch
+    /// copies none of them: the batches the cursors left go, and so does that of a cursor that ended.
     fn flush(&mut self) -> Result<RecordBatch> {
-        let batches: Vec<&RecordBatch> = self.slots.iter().collect();
+        let batches: Vec<&RecordBatch> =
+            self.slots.iter().map(|slot| slot.as_ref().unwrap_or(&self.empty)).collect();
         let out = interleave_record_batch(&batches, &self.indices)?;
         self.indices.clear();
-        // Only the current batches stay; their slots are renumbered.
-        let mut slots = Vec::new();
-        for cursor in &mut self.cursors {
-            if let Some((batch, _, slot)) = &mut cursor.current {
-                slots.push(batch.clone());
-                *slot = slots.len() - 1;
+        self.slots.truncate(self.cursors.len());
+        for (slot, cursor) in self.slots.iter_mut().zip(&self.cursors) {
+            if cursor.current.is_none() {
+                *slot = None;
             }
         }
-        self.slots = slots;
         Ok(out)
     }
 
