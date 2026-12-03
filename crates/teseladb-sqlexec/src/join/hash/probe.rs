@@ -223,6 +223,74 @@ impl HashJoin {
         Ok(resume)
     }
 
+    /// With the build side whole: when its tables do not fit the cache, the probe rows are kept by partition as
+    /// they come and joined a partition after another once the probe side ends, each against a table that stays
+    /// in the cache while its rows are joined.
+    pub(super) fn start_deferring(&mut self, env: &StatementEnv) {
+        let tables: usize = self.parts.iter().map(|part| part.table.allocated_bytes()).sum();
+        if tables < DEFER_FROM_BYTES {
+            return;
+        }
+        let schema = match self.build {
+            BuildSide::Left => &self.right_schema,
+            BuildSide::Right => &self.left_schema,
+        };
+        self.deferred = (0..FANOUT)
+            .map(|_| Deferred {
+                gathered: BatchCoalescer::new(schema.clone(), env.batch_rows),
+                whole: Vec::new(),
+            })
+            .collect();
+    }
+
+    /// Keeps the probe rows of `batch` for their partitions; those of a spilled partition go to its file, as when
+    /// a batch is probed as it comes. Past the operator's limit the rows kept are joined now and the rest of the
+    /// probe side is probed as it comes.
+    pub(super) fn defer(&mut self, batch: &RecordBatch, env: &StatementEnv) -> Result<()> {
+        let probe_keys = self.probe_keys().to_vec();
+        let (_, hashes, _) = self.keys_of(batch, &probe_keys)?;
+        let mut rows: Vec<Vec<u32>> = vec![Vec::new(); FANOUT];
+        for (row, hash) in hashes.iter().enumerate() {
+            rows[Self::partition(*hash)].push(row as u32);
+        }
+        for (index, rows) in rows.into_iter().enumerate() {
+            if rows.is_empty() {
+                continue;
+            }
+            let slice = take_record_batch(batch, &UInt32Array::from(rows))?;
+            if let Some(file) = self.parts[index].probe_file {
+                let mut bytes = Vec::new();
+                self.probe_codec.encode_into(&slice, &mut bytes)?;
+                self.writer.gather(file, &bytes);
+                continue;
+            }
+            self.deferred_bytes += slice.get_array_memory_size();
+            kept_for_later(slice.num_rows());
+            let kept = &mut self.deferred[index];
+            kept.gathered.push_batch(slice)?;
+            while let Some(whole) = kept.gathered.next_completed_batch() {
+                kept.whole.push(whole);
+            }
+        }
+        if self.held().saturating_add(self.deferred_bytes) > env.operator_memory_limit {
+            self.join_deferred()?;
+        }
+        Ok(())
+    }
+
+    /// Queues the probe rows kept to be joined, the batches of a partition one after another, and keeps no more.
+    pub(super) fn join_deferred(&mut self) -> Result<()> {
+        for (index, mut kept) in std::mem::take(&mut self.deferred).into_iter().enumerate() {
+            kept.gathered.finish_buffered_batch()?;
+            while let Some(whole) = kept.gathered.next_completed_batch() {
+                kept.whole.push(whole);
+            }
+            self.to_probe.extend(kept.whole.into_iter().map(|batch| (batch, index, 0)));
+        }
+        self.deferred_bytes = 0;
+        Ok(())
+    }
+
     pub(super) fn push_out(&mut self, batch: Batch) -> Result<()> {
         let coalescer = self.out.as_mut().invariant("no coalescer")?;
         coalescer.push_batch(batch)?;

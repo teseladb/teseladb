@@ -227,6 +227,28 @@ pub struct HashJoin {
     resume: Option<(RecordBatch, Option<usize>, Resume)>,
     /// Where the bounds of the build side's keys go once it is whole, and what it gathered of them (025 FR-052).
     bounds: Option<(BoundsSink, BoundsTracker)>,
+    /// The probe rows of each partition in memory, kept while the probe side comes when the tables of the build
+    /// side do not fit the cache ([`HashJoin::defer`]); empty when each batch is probed as it comes.
+    deferred: Vec<Deferred>,
+    /// The bytes of the probe rows kept so.
+    deferred_bytes: usize,
+    /// The probe rows kept that are joined now, a partition after another: each batch, its partition and the row it
+    /// goes on from.
+    to_probe: VecDeque<(RecordBatch, usize, usize)>,
+}
+
+/// The tables of a build side, in bytes, from which its probe rows are joined a partition after another. A probe
+/// row goes to a place of its own in the table of its partition: with a build side of a million rows the tables
+/// of the sixteen partitions are 36 MiB, every probe row misses the cache, and the join took 45 ns a probe row;
+/// joined stretch by stretch through the temporary store, each stretch against a table that stays in the cache,
+/// it took 32 (example `join_floor`).
+const DEFER_FROM_BYTES: usize = 4 << 20;
+
+/// The probe rows of one partition kept until they are joined: gathered into whole batches.
+#[derive(Debug)]
+struct Deferred {
+    gathered: BatchCoalescer,
+    whole: Vec<RecordBatch>,
 }
 
 fn nullable(schema: &Schema, nullable: bool) -> Vec<FieldRef> {
@@ -301,6 +323,9 @@ impl HashJoin {
             chunk_probe: None,
             outside: Charge::default(),
             resume: None,
+            deferred: Vec::new(),
+            deferred_bytes: 0,
+            to_probe: VecDeque::new(),
             bounds: None,
             kind,
             build,
@@ -511,6 +536,27 @@ impl HashJoin {
                 }
                 continue;
             }
+            if let Some((batch, index, from)) = self.to_probe.pop_front() {
+                // The probe rows kept for a partition, joined with it as the rows of the probe side are: half the
+                // budget pays for the rows and half for what their matches give.
+                let rows = match budget.spent() {
+                    0 => rows_within(&batch, from, &Budget::new((budget.remaining() / 2).max(1))),
+                    _ => 0,
+                };
+                if rows == 0 {
+                    self.to_probe.push_front((batch, index, from));
+                    return Ok(Step::Yield);
+                }
+                budget.charge(rows, rows_bytes(&batch, from, from + rows));
+                let slice = batch.slice(from, rows);
+                if from + rows < batch.num_rows() {
+                    self.to_probe.push_front((batch, index, from + rows));
+                }
+                if let Some(at) = self.probe(&slice, Some(index), budget, None)? {
+                    self.resume = Some((slice, Some(index), at));
+                }
+                continue;
+            }
             match &mut self.phase {
                 Phase::Build | Phase::Probe => {
                     let building = matches!(self.phase, Phase::Build);
@@ -527,6 +573,9 @@ impl HashJoin {
                                     // the side's bounds go to the probe side's leaves.
                                     self.gather_build()?;
                                     self.send_bounds()?;
+                                    self.start_deferring(env);
+                                } else {
+                                    self.join_deferred()?;
                                 }
                                 continue;
                             }
@@ -564,6 +613,8 @@ impl HashJoin {
                         if self.pending.is_none() {
                             self.relieve_statement(env)?;
                         }
+                    } else if !self.deferred.is_empty() {
+                        self.defer(&slice, env)?;
                     } else if let Some(at) = self.probe(&slice, None, budget, None)? {
                         self.resume = Some((slice, None, at));
                     }
@@ -621,6 +672,21 @@ impl HashJoin {
 thread_local! {
     /// The places of a partition, other than its table, this thread's joins went to ([`touched`]).
     static PLACES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The probe rows this thread's joins kept by partition before they joined them ([`kept_for_later`]).
+    static KEPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, the probe rows a join keeps for their partitions until the probe side ends.
+#[inline]
+fn kept_for_later(rows: usize) {
+    #[cfg(test)]
+    KEPT.with(|kept| kept.set(kept.get() + rows as u64));
+    #[cfg(not(test))]
+    let _ = rows;
 }
 
 /// Counts, in the tests, that a join went to a place of a partition other than its table: a key kept, the next
@@ -718,9 +784,94 @@ impl HashJoin {
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
+    use teseladb_columns::account::MemoryAccount;
     use teseladb_columns::array::{AsArray, Int64Array, StringViewArray};
+    use teseladb_columns::datatypes::Int64Type;
 
     use super::*;
+    use crate::driver::{Driver, Node};
+    use crate::source::BatchSource;
+
+    /// `SELECT * FROM probe JOIN build USING (k)` with `built` build rows, each key once, and probe rows whose
+    /// keys go past them: what the join gives of each pair's four columns, sorted, and the probe rows it kept by
+    /// partition until the probe side ended.
+    fn joined(built: i64, probed: i64) -> (Vec<[i64; 4]>, u64) {
+        let schema = Rc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let side = |rows: i64, key: fn(i64, i64) -> i64, spread: i64| {
+            let batches = (0..rows)
+                .step_by(4_096)
+                .map(|start| {
+                    let range = start..(start + 4_096).min(rows);
+                    let keys: ArrayRef = Rc::new(Int64Array::from_iter_values(
+                        range.clone().map(|n| key(n, spread)),
+                    ));
+                    let values: ArrayRef =
+                        Rc::new(Int64Array::from_iter_values(range.map(|n| n * 3)));
+                    RecordBatch::try_new(Rc::clone(&schema), vec![keys, values]).expect("a batch")
+                })
+                .collect();
+            Node::leaf(Box::new(BatchSource::new(Rc::clone(&schema), batches)))
+        };
+        let join = HashJoin::try_new(
+            JoinType::Inner,
+            Rc::clone(&schema),
+            Rc::clone(&schema),
+            vec![0],
+            vec![0],
+            BuildSide::Right,
+        )
+        .expect("a join");
+        // A probe row in three has no build row: its key is past them.
+        let probe = side(probed, |n, spread| (n * 7_919) % spread, built + built / 2);
+        let build = side(built, |n, _| n, 0);
+        let mut root = Node::new(Box::new(join), vec![probe, build]);
+        let env = StatementEnv::new(0, 42, MemoryAccount::new(usize::MAX));
+        KEPT.with(|kept| kept.set(0));
+        let out = Driver::with_units(&env, 4_096).run(&mut root).expect("the run ends");
+        let mut rows: Vec<[i64; 4]> = out
+            .iter()
+            .flat_map(|batch| {
+                let column =
+                    |at: usize| batch.column(at).as_primitive::<Int64Type>().values().to_vec();
+                let (a, b, c, d) = (column(0), column(1), column(2), column(3));
+                (0..batch.num_rows())
+                    .map(move |row| [a[row], b[row], c[row], d[row]])
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        rows.sort_unstable();
+        (rows, KEPT.with(std::cell::Cell::get))
+    }
+
+    /// A probe row goes to a place of its own in the table of its partition. When the tables of the build side do
+    /// not fit the cache every probe row misses it: with a million build rows the join took 45 ns a probe row,
+    /// and 32 joined stretch by stretch through the temporary store, each stretch against a table that stays in
+    /// the cache (example `join_floor`). Such a join keeps its probe rows by partition and joins them a partition
+    /// after another; a build side of a few rows is probed as the rows come.
+    #[test]
+    fn the_probe_rows_of_a_build_side_larger_than_the_cache_are_joined_by_partition() {
+        const PROBED: i64 = 60_000;
+        let pairs = |built: i64| -> Vec<[i64; 4]> {
+            let mut rows: Vec<[i64; 4]> = (0..PROBED)
+                .map(|n| ((n * 7_919) % (built + built / 2), n * 3))
+                .filter(|(key, _)| *key < built)
+                .map(|(key, value)| [key, value, key, key * 3])
+                .collect();
+            rows.sort_unstable();
+            rows
+        };
+        // 200,000 build rows: tables of some 7 MiB.
+        let (rows, kept) = joined(200_000, PROBED);
+        assert_eq!(rows, pairs(200_000));
+        assert_eq!(kept, PROBED as u64, "probe rows kept by partition");
+        // 2,000 build rows are in the cache: every batch is probed as it comes.
+        let (rows, kept) = joined(2_000, PROBED);
+        assert_eq!(rows, pairs(2_000));
+        assert_eq!(kept, 0, "probe rows kept by partition");
+    }
 
     #[test]
     fn the_parts_of_a_build_batch_count_the_view_data_they_share_once() -> Result<()> {
