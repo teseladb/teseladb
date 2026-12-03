@@ -193,9 +193,10 @@ pub fn leaf_batch_rows(asked: u32, own: &SqlParams, dedicated: bool) -> usize {
 /// limits of the node's parameters.
 #[must_use]
 pub fn statement_env(now_micros: i64, seed: u64, params: &SqlParams) -> StatementEnv {
-    let limit = usize::try_from(params.statement_memory_bytes).unwrap_or(usize::MAX);
+    let memory = MemoryAccount::new(usize::MAX);
+    let limit = params.operator_memory_limit(&memory);
     let rows = batch_rows(params, dedicated());
-    StatementEnv::new(now_micros, seed, MemoryAccount::new(usize::MAX))
+    StatementEnv::new(now_micros, seed, memory)
         .with_batch_rows(rows)
         .with_client_batch_rows(usize::try_from(params.batch_rows).ok())
         .with_operator_memory_limit(limit)
@@ -211,7 +212,7 @@ pub fn fragment_env(
     params: &SqlParams,
     memory: MemoryAccount,
 ) -> StatementEnv {
-    let limit = usize::try_from(params.statement_memory_bytes).unwrap_or(usize::MAX);
+    let limit = params.operator_memory_limit(&memory);
     StatementEnv::with_functions(functions, memory)
         .with_batch_rows(rows)
         .with_operator_memory_limit(limit)

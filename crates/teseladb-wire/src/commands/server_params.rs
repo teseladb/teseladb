@@ -85,10 +85,14 @@ pub const QUERY_STATS_SAMPLE_RATE_DEFAULT: f64 = 0.01;
 pub const SQL_ENABLED: &str = "sqlEnabled";
 /// `sqlMaxConcurrentStatements`: statements running at once on the node; 0 is one for each core (025 FR-094).
 pub const SQL_MAX_CONCURRENT_STATEMENTS: &str = "sqlMaxConcurrentStatements";
-/// `sqlStatementMemoryLimitBytes`: the memory of one operator; past it the operator writes to disk.
+/// `sqlStatementMemoryLimitBytes`: the memory of one operator; past it the operator writes to disk. 0 is what the
+/// node's memory gives ([`SqlParams::operator_memory_limit`]).
 pub const SQL_STATEMENT_MEMORY_LIMIT_BYTES: &str = "sqlStatementMemoryLimitBytes";
-/// Its default: 100 MiB.
-pub const SQL_STATEMENT_MEMORY_DEFAULT: i64 = 100 << 20;
+/// Its default: 0, by the node's memory.
+pub const SQL_STATEMENT_MEMORY_DEFAULT: i64 = 0;
+/// The operators of a shard that may each hold their whole limit before the shard's part of the memory for the SQL
+/// is full, when the limit follows the node's memory.
+pub const SQL_OPERATORS_OF_A_PART: usize = 4;
 /// `sqlBatchRows`: rows of a batch; 0 is 8,192.
 pub const SQL_BATCH_ROWS: &str = "sqlBatchRows";
 /// The most rows a batch may be given.
@@ -242,6 +246,33 @@ pub struct SqlParams {
     pub shares: i64,
     /// `sqlSchemaSampleSize`.
     pub schema_sample_size: i64,
+}
+
+impl SqlParams {
+    /// What an operator of a statement whose account is `memory` may hold before it spills (025 FR-034):
+    /// `sqlStatementMemoryLimitBytes`, or, when that is 0, a quarter of the part of its shard's memory the account
+    /// belongs to and never under 100 MiB. A fixed 100 MiB made a node with gigabytes to spare write to disk the
+    /// groups of a `DISTINCT` of ten million rows, the build side of a join of five million and the rows of a sort
+    /// (025 campaign, profiled pass `u1-all`: the spill and its merge were 31 % of the CPU of the first). An account
+    /// outside any part, or in one without a ceiling, as on a node that does not know its memory, keeps 100 MiB.
+    #[must_use]
+    pub fn operator_memory_limit(
+        &self,
+        memory: &teseladb_columns::account::MemoryAccount,
+    ) -> usize {
+        use teseladb_sqlexec::operator::OPERATOR_MEMORY_LIMIT;
+        match usize::try_from(self.statement_memory_bytes) {
+            Ok(0) => memory
+                .share()
+                .map(teseladb_columns::account::SqlShare::ceiling)
+                .filter(|&ceiling| ceiling != usize::MAX)
+                .map_or(OPERATOR_MEMORY_LIMIT, |ceiling| {
+                    (ceiling / SQL_OPERATORS_OF_A_PART).max(OPERATOR_MEMORY_LIMIT)
+                }),
+            Ok(bytes) => bytes,
+            Err(_) => usize::MAX,
+        }
+    }
 }
 
 impl Default for SqlParams {
@@ -640,7 +671,6 @@ fn check(
     };
     let least = match name {
         TRANSACTION_LIFETIME_LIMIT_SECONDS
-        | SQL_STATEMENT_MEMORY_LIMIT_BYTES
         | SQL_STEP_BUDGET_MICROS
         | SQL_SHARES
         | SQL_SCHEMA_SAMPLE_SIZE => 1,
@@ -648,6 +678,7 @@ fn check(
         QUERY_STATS_RATE_LIMIT => -1,
         MAX_CONCURRENT_MULTI_DOCUMENT_TRANSACTIONS
         | SQL_MAX_CONCURRENT_STATEMENTS
+        | SQL_STATEMENT_MEMORY_LIMIT_BYTES
         | SQL_BATCH_ROWS => 0,
         _ => i64::MIN,
     };

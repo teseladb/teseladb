@@ -330,9 +330,9 @@ impl FragmentNode {
     /// node's `sqlStatementMemoryLimitBytes` for each operator (FR-034, FR-038).
     #[must_use]
     pub fn bound(&self, env: StatementEnv) -> StatementEnv {
-        let limit = usize::try_from(self.params.statement_memory_bytes).unwrap_or(usize::MAX);
-        let mut env = env.with_operator_memory_limit(limit);
-        env.memory = crate::sql::memory::account(self.node.per_operation, self.node.share_ceiling);
+        let memory = crate::sql::memory::account(self.node.per_operation, self.node.share_ceiling);
+        let mut env = env.with_operator_memory_limit(self.params.operator_memory_limit(&memory));
+        env.memory = memory;
         env
     }
 }

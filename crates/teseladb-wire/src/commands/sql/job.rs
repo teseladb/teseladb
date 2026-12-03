@@ -165,8 +165,9 @@ pub fn open_job(job: SqlJob, runner: &mut dyn Runner) -> Result<Opened, CommandE
                 concern: job.concern,
                 catalogue: &catalogue,
             };
-            let limit = usize::try_from(job.params.statement_memory_bytes).unwrap_or(usize::MAX);
-            let env = StatementEnv::new(job.now_micros, job.seed, runner.memory())
+            let memory = runner.memory();
+            let limit = job.params.operator_memory_limit(&memory);
+            let env = StatementEnv::new(job.now_micros, job.seed, memory)
                 .with_batch_rows(rows)
                 .with_client_batch_rows(usize::try_from(job.params.batch_rows).ok())
                 .with_operator_memory_limit(limit)
