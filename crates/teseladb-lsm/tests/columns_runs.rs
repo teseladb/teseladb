@@ -272,3 +272,28 @@ fn a_run_larger_than_the_cache_is_read_all_the_same() {
         assert_eq!(batches(&pieces).len(), 2, "{pieces:?}");
     }
 }
+
+/// The runs of a file whose columns of one type are plain buffers (the piece `typed`) read as the same rows, whole,
+/// in part and around a newer write.
+#[test]
+fn runs_of_plain_buffers_read_the_same_rows() {
+    const KEYS: u64 = 9_000;
+    let (start, end) = span();
+    let mut disk = MemDisk::new();
+    let mut lsm = open_with(ColumnPieces { typed: true, ..runs() }, &mut disk);
+    write(&mut lsm, &mut disk, KEYS);
+    let all = rows(&mut lsm, &mut disk, &start, &end);
+
+    let pieces = scan(&mut lsm, &mut disk, &start, &end);
+    assert_eq!((batches(&pieces).len(), single(&pieces)), (2, 0), "{pieces:?}");
+    let pieces = scan(&mut lsm, &mut disk, &all[1_000].0, &all[8_500].0);
+    assert_eq!(batches(&pieces).iter().sum::<usize>() + single(&pieces), 7_500);
+    assert!(batches(&pieces).len() <= 2, "{pieces:?}");
+
+    let stored = RawDoc::from_bytes(&all[4_000].1[1..]).unwrap();
+    let Some(RawValue::Int64(n)) = stored.get("n") else { panic!("a document of the collection") };
+    lsm.put(G, KEYS + 1, &all[4_000].0, ts(20, 0), &doc(n as u64, 1)).unwrap();
+    let pieces = scan(&mut lsm, &mut disk, &start, &end);
+    assert_eq!(batches(&pieces).iter().sum::<usize>() + single(&pieces), KEYS as usize);
+    assert!((1..200).contains(&single(&pieces)), "one data block as rows: {pieces:?}");
+}

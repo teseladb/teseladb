@@ -6,9 +6,9 @@ use std::rc::Rc;
 use teseladb_bson::{RawDoc, RawIter, RawValue, types};
 
 use super::{
-    ALL_NAMES, BOUNDS, BadColumns, Bounds, DICTIONARY, MAX_DEPTH, MAX_DICT_BYTES, MAX_DICT_ENTRIES,
-    MAX_NAMES, MAX_NAMES_WIDE, MAX_PATHS, NESTED, PATH_SEPARATOR, Pieces, WIDE, WITH, WITHOUT,
-    get_varint, take,
+    ALL_NAMES, BOUNDS, BadColumns, Bounds, DICTIONARY, FIXED, MAX_DEPTH, MAX_DICT_BYTES,
+    MAX_DICT_ENTRIES, MAX_NAMES, MAX_NAMES_WIDE, MAX_PATHS, NESTED, PATH_SEPARATOR, Pieces, TEXTS,
+    WIDE, WITH, WITHOUT, fixed_width, get_varint, take,
 };
 
 /// What a block keeps of one field or path.
@@ -20,6 +20,26 @@ enum Column<'a> {
     Plain { present: &'a [u8], values: RawDoc<'a> },
     /// The distinct strings and the number of the entry of each value present, in order.
     Dict { present: &'a [u8], entries: Rc<[&'a str]>, width: usize, codes: &'a [u8] },
+    /// The values present, all of BSON type `kind`, `width` little-endian bytes each, one after another.
+    Fixed { present: &'a [u8], kind: u8, width: usize, values: &'a [u8] },
+    /// The texts present with nothing between them, and where each ends as a little-endian `u32`.
+    Texts { present: &'a [u8], ends: &'a [u8], bytes: &'a [u8] },
+}
+
+/// The little-endian `u32` that `bytes` starts with, as a count of bytes.
+fn end_at(bytes: &[u8]) -> usize {
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize
+}
+
+/// The value of BSON type `kind` of the little-endian bytes `bytes`, one of the types of fixed width.
+fn fixed_value<'a>(kind: u8, bytes: &[u8]) -> Option<RawValue<'a>> {
+    Some(match kind {
+        types::DOUBLE => RawValue::Double(f64::from_le_bytes(bytes.try_into().ok()?)),
+        types::INT64 => RawValue::Int64(i64::from_le_bytes(bytes.try_into().ok()?)),
+        types::DATE_TIME => RawValue::DateTime(i64::from_le_bytes(bytes.try_into().ok()?)),
+        types::INT32 => RawValue::Int32(i32::from_le_bytes(bytes.try_into().ok()?)),
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -65,13 +85,18 @@ pub struct Cells<'a> {
     present: Option<&'a [u8]>,
     values: Option<RawIter<'a>>,
     codes: Option<Codes<'a>>,
+    /// The values left of a column of plain buffers of one fixed width: their type, their width and their bytes.
+    fixed: Option<(u8, usize, &'a [u8])>,
+    /// The texts left of a column of plain buffers: the ends left, where the next text starts and the texts.
+    texts: Option<(&'a [u8], usize, &'a [u8])>,
     row: usize,
     docs: usize,
 }
 
-/// The values of a plain column that are all of one type of fixed width (a double, a 64-bit or 32-bit integer, a
-/// date), as the block keeps them: each element is its type, an empty name and the value's bytes, so the values sit
-/// at a fixed stride and are read without the element reader. [`ColumnsView::fixed`] gives it.
+/// The values of a column that are all of one type of fixed width (a double, a 64-bit or 32-bit integer, a date),
+/// as the block keeps them: as plain buffers, the bytes of each value one after another, or as the elements of a
+/// BSON document, each its type, an empty name and the value's bytes. Either way the values sit at a fixed stride
+/// and are read without the element reader. [`ColumnsView::fixed`] gives it.
 #[derive(Clone, Copy, Debug)]
 pub struct FixedCells<'a> {
     present: &'a [u8],
@@ -80,7 +105,9 @@ pub struct FixedCells<'a> {
     docs: usize,
     kind: u8,
     width: usize,
-    /// The elements, one after another.
+    /// The bytes before each value: an element's type and name, or none in plain buffers.
+    head: usize,
+    /// The values, one after another, each after its `head` bytes.
     elements: &'a [u8],
 }
 
@@ -111,18 +138,27 @@ impl<'a> FixedCells<'a> {
     /// [`FixedCells::values`] are those of the documents one by one.
     #[must_use]
     pub fn held(&self) -> usize {
-        self.elements.len() / (ELEMENT_HEAD + self.width)
+        self.elements.len() / (self.head + self.width)
     }
 
     /// The little-endian bytes of each value present, in the order of their documents.
     pub fn values(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
-        self.elements.chunks_exact(ELEMENT_HEAD + self.width).map(|e| &e[ELEMENT_HEAD..])
+        let head = self.head;
+        self.elements.chunks_exact(head + self.width).map(move |e| &e[head..])
+    }
+
+    /// The little-endian bytes of the values present, one after another with nothing between them, when the block
+    /// keeps them so: an array takes them as they are.
+    #[must_use]
+    pub fn buffer(&self) -> Option<&'a [u8]> {
+        (self.head == 0).then_some(self.elements)
     }
 }
 
-/// The values of a plain column that are all texts, as the block keeps them: each element is its type, an empty name,
-/// the length of the text with its closing zero, the text and that zero. They are walked by their lengths, without
-/// the element reader, and given as bytes: whoever gathers them checks the text of the whole column at once.
+/// The values of a column that are all texts, as the block keeps them. As the elements of a BSON document, each is
+/// its type, an empty name, the length of the text with its closing zero, the text and that zero: they are walked by
+/// their lengths, without the element reader. As plain buffers they are the texts one after another and where each
+/// ends. Either way they are given as bytes: whoever gathers them checks the text of the whole column at once.
 /// [`ColumnsView::texts`] gives it.
 #[derive(Clone, Copy, Debug)]
 pub struct TextCells<'a> {
@@ -130,8 +166,16 @@ pub struct TextCells<'a> {
     /// The document of the block the first one of the view is.
     first: usize,
     docs: usize,
+    kept: Texts<'a>,
+}
+
+/// How a block keeps the texts of a column.
+#[derive(Clone, Copy, Debug)]
+enum Texts<'a> {
     /// The elements, one after another.
-    elements: &'a [u8],
+    Elements(&'a [u8]),
+    /// Where each text ends in `bytes`, a little-endian `u32` each, the first one starting at `start`.
+    Ends { ends: &'a [u8], start: usize, bytes: &'a [u8] },
 }
 
 /// The bytes of a text's element before the text: its type, its empty name and its length.
@@ -153,12 +197,32 @@ impl<'a> TextCells<'a> {
 
     /// The bytes of each text present, in the order of their documents.
     pub fn values(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
-        let mut left = self.elements;
-        std::iter::from_fn(move || {
-            let (text, rest) = text_element(left)?;
-            left = rest;
-            Some(text)
+        let mut kept = self.kept;
+        std::iter::from_fn(move || match &mut kept {
+            Texts::Elements(left) => {
+                let (text, rest) = text_element(left)?;
+                *left = rest;
+                Some(text)
+            }
+            Texts::Ends { ends, start, bytes } => {
+                let end = end_at(ends.get(..4)?);
+                let text = bytes.get(*start..end)?;
+                *ends = &ends[4..];
+                *start = end;
+                Some(text)
+            }
         })
+    }
+
+    /// The texts present as plain buffers, when the block keeps them so: where each ends in the bytes, a
+    /// little-endian `u32` each, where the first one starts, and the bytes. An array of texts takes the bytes
+    /// between the start and the last end, and its offsets are the ends less the start.
+    #[must_use]
+    pub fn buffers(&self) -> Option<(&'a [u8], usize, &'a [u8])> {
+        match self.kept {
+            Texts::Elements(_) => None,
+            Texts::Ends { ends, start, bytes } => Some((ends, start, bytes)),
+        }
     }
 }
 
@@ -176,15 +240,6 @@ fn text_element(elements: &[u8]) -> Option<(&[u8], &[u8])> {
     (*zero == 0).then_some((text, &elements[end..]))
 }
 
-/// The width of a value of BSON type `kind`, for the types whose values all take the same bytes.
-fn fixed_width(kind: u8) -> Option<usize> {
-    match kind {
-        types::DOUBLE | types::INT64 | types::DATE_TIME => Some(8),
-        types::INT32 => Some(4),
-        _ => None,
-    }
-}
-
 impl<'a> Iterator for Cells<'a> {
     type Item = Option<RawValue<'a>>;
 
@@ -200,6 +255,19 @@ impl<'a> Iterator for Cells<'a> {
         }
         if let Some(values) = &mut self.values {
             return Some(values.next().map(|(_, v)| v));
+        }
+        if let Some((kind, width, values)) = &mut self.fixed {
+            let (value, rest) = values.split_at_checked(*width)?;
+            *values = rest;
+            return Some(fixed_value(*kind, value));
+        }
+        if let Some((ends, start, bytes)) = &mut self.texts {
+            let end = end_at(ends.get(..4)?);
+            let text = bytes.get(*start..end)?;
+            *ends = &ends[4..];
+            *start = end;
+            // The texts were checked when the block was read, each end between two characters.
+            return Some(std::str::from_utf8(text).ok().map(RawValue::String));
         }
         let Some(Codes { entries, width, codes, at }) = &mut self.codes else {
             return Some(None);
@@ -287,6 +355,8 @@ impl<'a> ColumnsView<'a> {
                 WITHOUT => Column::Without,
                 WITH => plain(b, &mut at, docs, bitmap, values)?,
                 DICTIONARY => dict(b, &mut at, docs, bitmap, values)?,
+                FIXED => fixed(b, &mut at, docs, bitmap, values)?,
+                TEXTS => texts(b, &mut at, docs, bitmap, values)?,
                 _ => return Err(BadColumns),
             };
             fields.push(Named { name: name.into(), column });
@@ -362,6 +432,20 @@ impl<'a> ColumnsView<'a> {
                     let width = usize::from(*take(b, &mut at, 1).ok()?.first()?);
                     take(b, &mut at, held.checked_mul(width)?).ok()?;
                 }
+                FIXED => {
+                    take(b, &mut at, bitmap).ok()?;
+                    let width = fixed_width(*take(b, &mut at, 1).ok()?.first()?)?;
+                    let held = usize::try_from(get_varint(b, &mut at).ok()?).ok()?;
+                    take(b, &mut at, held.checked_mul(width)?).ok()?;
+                }
+                TEXTS => {
+                    take(b, &mut at, bitmap).ok()?;
+                    let held = usize::try_from(get_varint(b, &mut at).ok()?).ok()?;
+                    let ends = take(b, &mut at, held.checked_mul(4)?).ok()?;
+                    // The texts end where the last one does.
+                    let bytes = ends.rchunks_exact(4).next().map_or(0, end_at);
+                    take(b, &mut at, bytes).ok()?;
+                }
                 _ => return None,
             }
             found |= asked;
@@ -419,6 +503,10 @@ impl<'a> ColumnsView<'a> {
             dictionary: self.fields.iter().any(|f| matches!(f.column, Column::Dict { .. })),
             bounds: self.bounds.is_some(),
             runs: false,
+            typed: self
+                .fields
+                .iter()
+                .any(|f| matches!(f.column, Column::Fixed { .. } | Column::Texts { .. })),
         }
     }
 
@@ -432,7 +520,8 @@ impl<'a> ColumnsView<'a> {
     #[must_use]
     pub fn cells(&self, name: &str) -> Option<Cells<'a>> {
         let (row, docs) = self.rows;
-        let missing = Cells { present: None, values: None, codes: None, row, docs };
+        let missing =
+            Cells { present: None, values: None, codes: None, fixed: None, texts: None, row, docs };
         // A top-level field first, as the reader before the pieces looked it up: no name of a
         // document holds the separator, so a nested path never matches one, and the asked name is
         // looked at for it only when no field has it.
@@ -454,8 +543,23 @@ impl<'a> ColumnsView<'a> {
     /// [`ColumnsView::cells`] gives one by one.
     #[must_use]
     pub fn fixed(&self, name: &str) -> Option<FixedCells<'a>> {
-        let Column::Plain { present, values } = Self::find(&self.fields, name)? else {
-            return None;
+        let (first, end) = self.rows;
+        let (present, values) = match Self::find(&self.fields, name)? {
+            Column::Fixed { present, kind, width, values } => {
+                // Plain buffers: the values of the documents of the view, after those of the documents before.
+                let (before, through) = (held_before(present, first), held_before(present, end));
+                return Some(FixedCells {
+                    present,
+                    first,
+                    docs: end - first,
+                    kind: *kind,
+                    width: *width,
+                    head: 0,
+                    elements: values.get(before * width..through * width)?,
+                });
+            }
+            Column::Plain { present, values } => (present, values),
+            _ => return None,
         };
         let bytes = values.as_bytes();
         // A document: its length in four bytes, its elements and a closing zero.
@@ -469,7 +573,6 @@ impl<'a> ColumnsView<'a> {
             return None;
         }
         // The values of the documents of the view: those the documents before them hold come first.
-        let (first, end) = self.rows;
         let (before, through) = (held_before(present, first), held_before(present, end));
         Some(FixedCells {
             present,
@@ -477,6 +580,7 @@ impl<'a> ColumnsView<'a> {
             docs: end - first,
             kind,
             width: stride - ELEMENT_HEAD,
+            head: ELEMENT_HEAD,
             elements: &elements[before * stride..through * stride],
         })
     }
@@ -487,15 +591,27 @@ impl<'a> ColumnsView<'a> {
     /// [`ColumnsView::cells`] gives one by one.
     #[must_use]
     pub fn texts(&self, name: &str) -> Option<TextCells<'a>> {
-        let Column::Plain { present, values } = Self::find(&self.fields, name)? else {
-            return None;
+        let (first, end) = self.rows;
+        let (present, values) = match Self::find(&self.fields, name)? {
+            Column::Texts { present, ends, bytes } => {
+                // Plain buffers: the texts of the documents of the view start where those before them end.
+                let (before, through) = (held_before(present, first), held_before(present, end));
+                let start = match before {
+                    0 => 0,
+                    _ => end_at(ends.get((before - 1) * 4..)?),
+                };
+                let ends = ends.get(before * 4..through * 4)?;
+                let kept = Texts::Ends { ends, start, bytes };
+                return Some(TextCells { present, first, docs: end - first, kept });
+            }
+            Column::Plain { present, values } => (present, values),
+            _ => return None,
         };
         let bytes = values.as_bytes();
         // A document: its length in four bytes, its elements and a closing zero.
         let elements = bytes.get(4..bytes.len().checked_sub(1)?)?;
         // The texts of the documents of the view: those the documents before them hold come first, and where
         // each starts is known only by walking them.
-        let (first, end) = self.rows;
         let (before, through) = (held_before(present, first), held_before(present, end));
         let (mut from, mut to) = (None, None);
         let mut left = elements;
@@ -517,7 +633,8 @@ impl<'a> ColumnsView<'a> {
         if texts != held(present) {
             return None;
         }
-        Some(TextCells { present, first, docs: end - first, elements: &elements[from?..to?] })
+        let kept = Texts::Elements(&elements[from?..to?]);
+        Some(TextCells { present, first, docs: end - first, kept })
     }
 
     /// The cells of `column`, from `missing`'s.
@@ -535,6 +652,23 @@ impl<'a> ColumnsView<'a> {
                 let at = held_before(present, missing.row) * *width;
                 let codes = Codes { entries: entries.clone(), width: *width, codes, at };
                 Some(Cells { present: Some(present), codes: Some(codes), ..missing })
+            }
+            Column::Fixed { present, kind, width, values } => {
+                let values = values.get(held_before(present, missing.row) * width..)?;
+                Some(Cells {
+                    present: Some(present),
+                    fixed: Some((*kind, *width, values)),
+                    ..missing
+                })
+            }
+            Column::Texts { present, ends, bytes } => {
+                let before = held_before(present, missing.row);
+                let start = match before {
+                    0 => 0,
+                    _ => end_at(ends.get((before - 1) * 4..)?),
+                };
+                let texts = Some((ends.get(before * 4..)?, start, *bytes));
+                Some(Cells { present: Some(present), texts, ..missing })
             }
             Column::Without => None,
         }
@@ -658,6 +792,55 @@ fn plain<'a>(
         return Err(BadColumns);
     }
     Ok(Column::Plain { present, values })
+}
+
+/// A column of plain buffers of values of one fixed width, checked: a type of fixed width and a value for each bit
+/// set.
+fn fixed<'a>(
+    b: &'a [u8],
+    at: &mut usize,
+    docs: usize,
+    bitmap: usize,
+    how: Values,
+) -> Result<Column<'a>, BadColumns> {
+    let present = present(b, at, docs, bitmap)?;
+    let kind = *take(b, at, 1)?.first().ok_or(BadColumns)?;
+    let width = fixed_width(kind).ok_or(BadColumns)?;
+    let count = usize::try_from(get_varint(b, at)?).map_err(|_| BadColumns)?;
+    let values = take(b, at, count.checked_mul(width).ok_or(BadColumns)?)?;
+    if how == Values::Check && count != held(present) {
+        return Err(BadColumns);
+    }
+    Ok(Column::Fixed { present, kind, width, values })
+}
+
+/// A column of plain buffers of texts, checked: an end for each bit set, none before the one before it, the last
+/// one at the end of the texts, which are UTF-8, and each between two characters.
+fn texts<'a>(
+    b: &'a [u8],
+    at: &mut usize,
+    docs: usize,
+    bitmap: usize,
+    how: Values,
+) -> Result<Column<'a>, BadColumns> {
+    let present = present(b, at, docs, bitmap)?;
+    let count = usize::try_from(get_varint(b, at)?).map_err(|_| BadColumns)?;
+    let ends = take(b, at, count.checked_mul(4).ok_or(BadColumns)?)?;
+    let bytes = take(b, at, ends.rchunks_exact(4).next().map_or(0, end_at))?;
+    if how == Values::Check {
+        let text = std::str::from_utf8(bytes).map_err(|_| BadColumns)?;
+        let mut before = 0;
+        for end in ends.as_chunks::<4>().0.iter().map(|end| u32::from_le_bytes(*end) as usize) {
+            if end < before || !text.is_char_boundary(end) {
+                return Err(BadColumns);
+            }
+            before = end;
+        }
+        if count != held(present) {
+            return Err(BadColumns);
+        }
+    }
+    Ok(Column::Texts { present, ends, bytes })
 }
 
 /// A dictionary column, checked: its strings within their bounds, and a code of 1, 2 or 4 bytes

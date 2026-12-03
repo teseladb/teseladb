@@ -16,8 +16,8 @@
 //! kept. A block with a dictionary does not join: its codes number the strings of its own block.
 
 use super::{
-    ALL_NAMES, BOUNDS, BadColumns, Bounds, DICTIONARY, MAX_NAMES, MAX_NAMES_WIDE, NESTED, WIDE,
-    WITH, WITHOUT, get_varint, put_varint, take,
+    ALL_NAMES, BOUNDS, BadColumns, Bounds, DICTIONARY, FIXED, MAX_NAMES, MAX_NAMES_WIDE, NESTED,
+    TEXTS, WIDE, WITH, WITHOUT, fixed_width, get_varint, put_varint, take,
 };
 
 /// The documents from which a run takes no more blocks. Past a few thousand rows a block, what a scan pays for
@@ -25,12 +25,26 @@ use super::{
 /// 8,192 rows, 0.43 ns at 1,024), and a run is read whole from the disk and kept whole in the cache.
 pub const RUN_DOCS: usize = 8192;
 
-/// The present bits and the elements of a column, as a block keeps them.
+/// How a block keeps the values of a column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    /// The elements of a BSON document, each with an empty name.
+    Elements,
+    /// Plain buffers of values of this BSON type, of one fixed width.
+    Fixed(u8),
+    /// Plain buffers of texts: where each ends, and the texts.
+    Texts,
+}
+
+/// The present bits and the values of a column, as a block keeps them.
 struct Column<'a> {
+    shape: Shape,
     present: &'a [u8],
-    /// The values present, each with an empty name: what the values' document holds between its length and its
-    /// closing zero.
-    elements: &'a [u8],
+    /// The elements of the values' document, between its length and its closing zero; the values of a fixed
+    /// width one after another; or where each text ends, a little-endian `u32` each.
+    values: &'a [u8],
+    /// The texts, with nothing between them, of a column that keeps where each ends.
+    texts: &'a [u8],
 }
 
 /// A field or a nested path of a block.
@@ -59,7 +73,32 @@ fn column<'a>(b: &'a [u8], at: &mut usize, bitmap: usize) -> Result<Column<'a>, 
     let values = take(b, at, length)?;
     // A document: its length in four bytes, its elements and a closing zero.
     let elements = values.get(4..length.checked_sub(1).ok_or(BadColumns)?).ok_or(BadColumns)?;
-    Ok(Column { present, elements })
+    Ok(Column { shape: Shape::Elements, present, values: elements, texts: &[] })
+}
+
+/// A column of plain buffers of values of one fixed width.
+fn fixed<'a>(b: &'a [u8], at: &mut usize, bitmap: usize) -> Result<Column<'a>, BadColumns> {
+    let present = take(b, at, bitmap)?;
+    let kind = *take(b, at, 1)?.first().ok_or(BadColumns)?;
+    let width = fixed_width(kind).ok_or(BadColumns)?;
+    let held = usize::try_from(get_varint(b, at)?).map_err(|_| BadColumns)?;
+    let values = take(b, at, held.checked_mul(width).ok_or(BadColumns)?)?;
+    Ok(Column { shape: Shape::Fixed(kind), present, values, texts: &[] })
+}
+
+/// The little-endian `u32` of four bytes.
+fn end_of(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+/// A column of plain buffers of texts.
+fn texts<'a>(b: &'a [u8], at: &mut usize, bitmap: usize) -> Result<Column<'a>, BadColumns> {
+    let present = take(b, at, bitmap)?;
+    let held = usize::try_from(get_varint(b, at)?).map_err(|_| BadColumns)?;
+    let ends = take(b, at, held.checked_mul(4).ok_or(BadColumns)?)?;
+    // The texts end where the last one does.
+    let texts = take(b, at, ends.rchunks_exact(4).next().map_or(0, end_of) as usize)?;
+    Ok(Column { shape: Shape::Texts, present, values: ends, texts })
 }
 
 /// A length-prefixed name, passed over.
@@ -87,6 +126,8 @@ fn sections(b: &[u8]) -> Result<Sections<'_>, BadColumns> {
         let column = match *take(b, &mut at, 1)?.first().ok_or(BadColumns)? {
             WITHOUT => None,
             WITH => Some(column(b, &mut at, bitmap)?),
+            FIXED => Some(fixed(b, &mut at, bitmap)?),
+            TEXTS => Some(texts(b, &mut at, bitmap)?),
             DICTIONARY => return Err(BadColumns),
             _ => return Err(BadColumns),
         };
@@ -122,30 +163,77 @@ fn sections(b: &[u8]) -> Result<Sections<'_>, BadColumns> {
 #[derive(Debug)]
 struct Grown {
     head: Vec<u8>,
-    /// The present bits and the elements of its column.
-    column: Option<(Vec<u8>, Vec<u8>)>,
+    column: Option<Kept>,
     /// The bounds of a field, while those of each of its blocks are known.
     bounds: Option<Bounds>,
 }
 
+/// The column of a field or a path of a run: what [`Column`] is of a block.
+#[derive(Debug)]
+struct Kept {
+    shape: Shape,
+    present: Vec<u8>,
+    values: Vec<u8>,
+    texts: Vec<u8>,
+}
+
+impl Kept {
+    /// The column `column` of a block.
+    fn of(column: &Column<'_>) -> Kept {
+        Kept {
+            shape: column.shape,
+            present: column.present.to_vec(),
+            values: column.values.to_vec(),
+            texts: column.texts.to_vec(),
+        }
+    }
+
+    /// A column as `column` of `docs` documents that hold no value.
+    fn empty(column: &Column<'_>, docs: usize) -> Kept {
+        let present = vec![0; docs.div_ceil(8)];
+        Kept { shape: column.shape, present, values: Vec::new(), texts: Vec::new() }
+    }
+
+    /// Puts `column`, of `more` documents, after this one's `docs`.
+    fn append(&mut self, docs: usize, column: &Column<'_>, more: usize) {
+        append_bits(&mut self.present, docs, column.present, more);
+        match self.shape {
+            Shape::Elements | Shape::Fixed(_) => self.values.extend_from_slice(column.values),
+            Shape::Texts => {
+                // Each text of the block ends past the texts the run already holds.
+                let before = self.texts.len() as u32;
+                for end in column.values.as_chunks::<4>().0 {
+                    let end = before + u32::from_le_bytes(*end);
+                    self.values.extend_from_slice(&end.to_le_bytes());
+                }
+                self.texts.extend_from_slice(column.texts);
+            }
+        }
+    }
+}
+
 impl Grown {
     fn of(part: &Part<'_>) -> Grown {
-        let column = part.column.as_ref().map(|c| (c.present.to_vec(), c.elements.to_vec()));
+        let column = part.column.as_ref().map(Kept::of);
         Grown { head: part.head.to_vec(), column, bounds: part.bounds.clone() }
     }
 
     /// The field `part` as a run that held `docs` documents before its block takes it in: none of them holds it.
     fn new_in(part: &Part<'_>, docs: usize) -> Grown {
-        let column = part.column.as_ref().map(|_| (vec![0; docs.div_ceil(8)], Vec::new()));
+        let column = part.column.as_ref().map(|c| Kept::empty(c, docs));
         // The documents before held no value, so the bounds of the field are those of this block.
         Grown { head: part.head.to_vec(), column, bounds: None }
     }
 
+    /// How its column keeps its values; `None` without a column.
+    fn shape(&self) -> Option<Shape> {
+        self.column.as_ref().map(|kept| kept.shape)
+    }
+
     /// Puts the column of `part`, of `more` documents, after this one's, of `docs`, with the bounds of both.
     fn append(&mut self, docs: usize, part: &Part<'_>, more: usize, first: bool) {
-        if let (Some((present, elements)), Some(c)) = (&mut self.column, &part.column) {
-            append_bits(present, docs, c.present, more);
-            elements.extend_from_slice(c.elements);
+        if let (Some(kept), Some(c)) = (&mut self.column, &part.column) {
+            kept.append(docs, c, more);
         }
         match (&mut self.bounds, &part.bounds) {
             // The field's first values in the run: its bounds are this block's.
@@ -158,8 +246,8 @@ impl Grown {
 
     /// Takes in `more` documents of a block that does not name the field: none of them holds it.
     fn skip(&mut self, docs: usize, more: usize) {
-        if let Some((present, _)) = &mut self.column {
-            present.resize((docs + more).div_ceil(8), 0);
+        if let Some(kept) = &mut self.column {
+            kept.present.resize((docs + more).div_ceil(8), 0);
         }
     }
 }
@@ -216,8 +304,10 @@ impl Joined {
         }
         let mut names = self.fields.len();
         for part in &next.fields {
+            let shape = part.column.as_ref().map(|c| c.shape);
             match self.fields.iter().find(|field| field.head == part.head) {
-                Some(field) if field.column.is_some() != part.column.is_some() => return false,
+                // With a column in both, kept the same way, or in neither.
+                Some(field) if field.shape() != shape => return false,
                 Some(_) => {}
                 // A field the run does not name: with a column, the documents before it hold no value of it.
                 None if part.column.is_some() => names += 1,
@@ -260,13 +350,39 @@ impl Joined {
     }
 }
 
-/// Writes a column's present bits, of `bitmap` bytes, and its values.
-fn put_column(out: &mut Vec<u8>, (present, elements): &(Vec<u8>, Vec<u8>), bitmap: usize) {
-    out.extend_from_slice(present);
-    out.resize(out.len() + bitmap.saturating_sub(present.len()), 0);
-    out.extend_from_slice(&((4 + elements.len() + 1) as u32).to_le_bytes());
-    out.extend_from_slice(elements);
-    out.push(0);
+/// Writes a column's present bits, of `bitmap` bytes, and its values; with its tag before them when `tagged`, as a
+/// field's column goes and a path's does not.
+fn put_column(out: &mut Vec<u8>, kept: &Kept, bitmap: usize, tagged: bool) {
+    let present = |out: &mut Vec<u8>| {
+        out.extend_from_slice(&kept.present);
+        out.resize(out.len() + bitmap.saturating_sub(kept.present.len()), 0);
+    };
+    match kept.shape {
+        Shape::Elements => {
+            if tagged {
+                out.push(WITH);
+            }
+            present(out);
+            out.extend_from_slice(&((4 + kept.values.len() + 1) as u32).to_le_bytes());
+            out.extend_from_slice(&kept.values);
+            out.push(0);
+        }
+        Shape::Fixed(kind) => {
+            out.push(FIXED);
+            present(out);
+            out.push(kind);
+            let width = fixed_width(kind).unwrap_or(1);
+            put_varint(out, (kept.values.len() / width) as u64);
+            out.extend_from_slice(&kept.values);
+        }
+        Shape::Texts => {
+            out.push(TEXTS);
+            present(out);
+            put_varint(out, (kept.values.len() / 4) as u64);
+            out.extend_from_slice(&kept.values);
+            out.extend_from_slice(&kept.texts);
+        }
+    }
 }
 
 /// Joins the column blocks of data blocks that follow one another, in their order.
@@ -359,10 +475,7 @@ impl Run {
             out.extend_from_slice(&field.head);
             match &field.column {
                 None => out.push(WITHOUT),
-                Some(column) => {
-                    out.push(WITH);
-                    put_column(&mut out, column, bitmap);
-                }
+                Some(column) => put_column(&mut out, column, bitmap, true),
             }
         }
         if joined.flags & NESTED != 0 {
@@ -370,7 +483,7 @@ impl Run {
             for path in &joined.paths {
                 out.extend_from_slice(&path.head);
                 if let Some(column) = &path.column {
-                    put_column(&mut out, column, bitmap);
+                    put_column(&mut out, column, bitmap, false);
                 }
             }
         }
@@ -417,6 +530,9 @@ mod tests {
     fn events(range: std::ops::Range<i64>) -> Vec<Document> {
         range.map(event).collect()
     }
+
+    /// The fields of an event.
+    const FIELDS: [&str; 3] = ["n", "country", "amount"];
 
     /// What each cell of field `name` reads as.
     fn cells(payload: &[u8], name: &str) -> Vec<Option<String>> {
@@ -685,6 +801,136 @@ mod tests {
         let expected: Vec<Option<String>> =
             (4..10_i64).map(|n| (n % 3 != 0).then(|| long(n % 5))).collect();
         assert_eq!(cells, expected);
+    }
+
+    fn typed() -> Pieces {
+        Pieces { typed: true, ..Pieces::NONE }
+    }
+
+    /// The reason of the plain buffers: a column of numbers of one width or of texts reads as the values its
+    /// documents hold, whole and in part, and gives its bytes as an array takes them.
+    #[test]
+    fn plain_buffers_read_as_the_values_they_hold() {
+        let docs = events(0..29);
+        let (kept, plain) = (block(typed(), &docs), block(Pieces::NONE, &docs));
+        let view = ColumnsView::parse(&kept).expect("a block");
+        assert!(view.pieces().typed);
+        assert!(!ColumnsView::parse(&plain).expect("a block").pieces().typed);
+        assert!(kept.len() < plain.len(), "no type nor name before each value");
+        assert_eq!(ColumnsView::serves(&kept, &["n", "country", "amount"]), Some(29));
+        assert_eq!(ColumnsView::checked(&kept).expect("checked").docs(), 29);
+        for name in FIELDS {
+            assert_eq!(cells(&kept, name), cells(&plain, name), "{name}");
+        }
+
+        // The numbers, one after another: eight bytes each, of the documents that hold one.
+        let numbers = view.fixed("n").expect("integers");
+        let buffer = numbers.buffer().expect("plain buffers");
+        assert_eq!(buffer.len(), 29 * 8);
+        assert_eq!(numbers.values().count(), 29);
+        let amounts = view.fixed("amount").expect("doubles");
+        assert_eq!(amounts.buffer().expect("plain buffers").len(), amounts.held() * 8);
+        assert!(amounts.held() < 29);
+        // The texts, and where each ends.
+        let texts = view.texts("country").expect("texts");
+        let (ends, start, bytes) = texts.buffers().expect("plain buffers");
+        assert_eq!((ends.len(), start, bytes.len()), (29 * 4, 0, 29 * 2));
+        let countries: Vec<&[u8]> = texts.values().collect();
+        assert_eq!(countries[..3], [b"ES".as_slice(), b"FR", b"PT"]);
+
+        // In part, as a scan takes some data blocks of a run.
+        let whole = ColumnsView::parse(&plain).expect("a block");
+        for rows in [0..29, 7..20, 20..29, 3..3, 5..22] {
+            let (part, expected) =
+                (view.clone().rows(rows.clone()), whole.clone().rows(rows.clone()));
+            for name in FIELDS {
+                let got: Vec<_> = part.cells(name).expect("a column").collect();
+                let want: Vec<_> = expected.cells(name).expect("a column").collect();
+                assert_eq!(got, want, "{name} of {rows:?}");
+            }
+            let fixed = |v: &ColumnsView<'_>| -> Vec<Vec<u8>> {
+                v.fixed("amount").expect("doubles").values().map(<[u8]>::to_vec).collect()
+            };
+            assert_eq!(fixed(&part), fixed(&expected), "{rows:?}");
+            let texts = |v: &ColumnsView<'_>| -> Vec<Vec<u8>> {
+                v.texts("country").expect("texts").values().map(<[u8]>::to_vec).collect()
+            };
+            assert_eq!(texts(&part), texts(&expected), "{rows:?}");
+            let (ends, start, _) =
+                part.texts("country").expect("texts").buffers().expect("buffers");
+            assert_eq!((ends.len(), start), (rows.len() * 4, rows.start * 2), "{rows:?}");
+        }
+    }
+
+    /// A field of several types, with a null or with a text too long for a column is kept as it was.
+    #[test]
+    fn only_a_column_of_one_type_is_kept_as_plain_buffers() {
+        let mixed: Vec<Document> = (0..6_i64)
+            .map(|n| {
+                let doc = Document::new().with("same", n);
+                let doc = if n == 3 { doc.with("mixed", n as f64) } else { doc.with("mixed", n) };
+                if n == 4 { doc.with("flag", true) } else { doc.with("flag", false) }
+            })
+            .collect();
+        let payload = block(typed(), &mixed);
+        let view = ColumnsView::parse(&payload).expect("a block");
+        assert!(view.fixed("same").expect("integers").buffer().is_some());
+        assert!(view.fixed("mixed").is_none(), "an integer among doubles");
+        // A boolean has no column of plain buffers: its cells read as before.
+        assert!(view.fixed("flag").is_none());
+        let flags: Vec<_> = view.cells("flag").expect("a column").collect();
+        assert_eq!(flags[4], Some(RawValue::Boolean(true)));
+        let plain = block(Pieces::NONE, &mixed);
+        for name in ["same", "mixed", "flag"] {
+            assert_eq!(cells(&payload, name), cells(&plain, name), "{name}");
+        }
+    }
+
+    /// Runs join plain buffers as they join the elements of a document, and a field kept one way in a block and
+    /// another in the next does not join.
+    #[test]
+    fn a_run_joins_plain_buffers() {
+        let cuts = [0..7, 7..20, 20..29];
+        let blocks: Vec<(Vec<u8>, usize)> = cuts
+            .iter()
+            .map(|cut| (block(typed(), &events(cut.clone())), cut.clone().count()))
+            .collect();
+
+        let run = joined(&blocks);
+
+        assert_eq!(
+            run,
+            block(typed(), &events(0..29)),
+            "the block a builder gives for the documents"
+        );
+        let mut run = Run::new();
+        assert!(run.push(&blocks[0].0, 7));
+        assert!(!run.push(&block(Pieces::NONE, &events(7..20)), 13), "kept another way");
+        assert!(run.push(&blocks[1].0, 13));
+    }
+
+    /// A block whose plain buffers do not hold what its bits say, or whose texts are cut inside a character or end
+    /// before the one before, does not read.
+    #[test]
+    fn damaged_plain_buffers_do_not_read() {
+        let docs: Vec<Document> = ["añil", "ES", "ñu"]
+            .iter()
+            .map(|s| Document::new().with("s", *s).with("n", 7_i64))
+            .collect();
+        let good = block(typed(), &docs);
+        assert!(ColumnsView::parse(&good).is_ok());
+        // The ends of the three texts: 5, 7 and 10.
+        let at = good.windows(4).position(|w| w == 5_u32.to_le_bytes()).expect("the first end");
+        let mut inside = good.clone();
+        inside[at] = 2;
+        assert!(ColumnsView::parse(&inside).is_err(), "an end inside a character");
+        let mut back = good.clone();
+        back[at + 4] = 4;
+        assert!(ColumnsView::parse(&back).is_err(), "an end before the one before it");
+        let mut short = good.clone();
+        short.truncate(good.len() - 1);
+        assert!(ColumnsView::parse(&short).is_err(), "a value missing");
+        assert_eq!(ColumnsView::serves(&short, &["s", "n"]), None);
     }
 
     /// The bounds of a run are those of its blocks together, and its nested paths go on as its fields do.

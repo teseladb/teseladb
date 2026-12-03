@@ -7,6 +7,8 @@
 //! field     := name(bytes) · 0                                  no column
 //!            | name(bytes) · 1 · present(⌈docs/8⌉ bytes) · values(BSON document)
 //!            | name(bytes) · 2 · present · entries(varint) · entry(bytes)* · width(u8) · code*
+//!            | name(bytes) · 3 · present · kind(u8) · held(varint) · value*        of the kind's width each
+//!            | name(bytes) · 4 · present · held(varint) · end(u32)* · text bytes   each end past its text
 //! extension := paths(varint) · path*                            with flag bit 1
 //! path      := steps(varint) · name(bytes)* · present · values(BSON document)
 //! bounds    := field_bounds*  (one for each field, in its order) with flag bit 4
@@ -36,13 +38,21 @@
 //!   bytes (1, 2 or 4, little-endian).
 //! - Wide blocks, flag bit 2: the block counted its top-level names up to [`MAX_NAMES_WIDE`].
 //!
+//! Plain buffers, tags 3 and 4 ([`Pieces::typed`], 010 FR-033): a field whose values present are all of one type of
+//! fixed width (a double, a 64-bit or 32-bit integer, a date) keeps their little-endian bytes one after another,
+//! without the type and the empty name BSON writes before each, and one whose values are all texts that fit a
+//! column keeps where each text ends, as a little-endian `u32` counted from the first, and then the texts with
+//! nothing between them. A reader builds an array from them without walking a value: reading a double and a text of
+//! each row cost 4.5 ns as BSON values and 0.8 ns as buffers, two numbers 1.1 and 0.2 ns (025 campaign,
+//! `scan_floor`). `held` is the count of values present. A field of several types, or with a null, stays as it was.
+//!
 //! A path the block keeps no column for is missing from every document when a step before its
 //! last is: a top-level field missing from all of them (flag bit 0) or whose values all have a
 //! column, or a path with a column. Otherwise nothing is known of it.
 
 use std::collections::{HashMap, HashSet};
 
-use teseladb_bson::{RawDoc, RawValue};
+use teseladb_bson::{RawDoc, RawValue, types};
 
 mod bounds;
 mod run;
@@ -84,9 +94,24 @@ const BOUNDS: u8 = 16;
 /// directory of its column blocks. Bit 32 is the long texts' (`sst-format.md` of 004).
 const RUNS: u8 = 64;
 
+/// Not a flag of a block: the bit of [`Pieces::bits`] for plain buffers, which a block marks by the tag of their
+/// fields.
+const TYPED: u8 = 128;
+
 const WITHOUT: u8 = 0;
 const WITH: u8 = 1;
 const DICTIONARY: u8 = 2;
+const FIXED: u8 = 3;
+const TEXTS: u8 = 4;
+
+/// The width of a value of BSON type `kind`, for the types whose values all take the same bytes.
+fn fixed_width(kind: u8) -> Option<usize> {
+    match kind {
+        types::DOUBLE | types::INT64 | types::DATE_TIME => Some(8),
+        types::INT32 => Some(4),
+        _ => None,
+    }
+}
 
 /// Bytes that do not read as a column block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,18 +134,33 @@ pub struct Pieces {
     /// ([`Run`], 010 FR-033). A block is written as without it; what changes is the file, which
     /// keeps one column block for each run. Not one of FR-058's: [`Pieces::ALL`] leaves it out.
     pub runs: bool,
+    /// The values of a field that are all of one fixed width, or all texts, as plain buffers (010 FR-033). Not one
+    /// of FR-058's: [`Pieces::ALL`] leaves it out.
+    pub typed: bool,
 }
 
 impl Pieces {
     /// None of the pieces: blocks as they were written before them.
-    pub const NONE: Pieces =
-        Pieces { nested: false, dictionary: false, wide: false, bounds: false, runs: false };
+    pub const NONE: Pieces = Pieces {
+        nested: false,
+        dictionary: false,
+        wide: false,
+        bounds: false,
+        runs: false,
+        typed: false,
+    };
     /// Every piece of 025 FR-058.
     pub const ALL: Pieces = Pieces { nested: true, dictionary: true, wide: true, ..Pieces::NONE };
     /// Every piece this binary reads: what a node records in Group 0 as the pieces it reads
     /// (FR-056), and the most a writer of the cluster may use once every node records them.
-    pub const READ: Pieces =
-        Pieces { nested: true, dictionary: true, wide: true, bounds: true, runs: true };
+    pub const READ: Pieces = Pieces {
+        nested: true,
+        dictionary: true,
+        wide: true,
+        bounds: true,
+        runs: true,
+        typed: true,
+    };
 
     /// The pieces on in both `self` and `other`.
     #[must_use]
@@ -131,11 +171,12 @@ impl Pieces {
             wide: self.wide && other.wide,
             bounds: self.bounds && other.bounds,
             runs: self.runs && other.runs,
+            typed: self.typed && other.typed,
         }
     }
 
     /// One bit for each piece on: 2 nested paths, 4 wide blocks, 8 dictionaries, 16 bounds,
-    /// 64 runs.
+    /// 64 runs, 128 plain buffers.
     #[must_use]
     pub fn bits(self) -> u8 {
         (u8::from(self.nested) * NESTED)
@@ -143,17 +184,19 @@ impl Pieces {
             | (u8::from(self.dictionary) * DICT)
             | (u8::from(self.bounds) * BOUNDS)
             | (u8::from(self.runs) * RUNS)
+            | (u8::from(self.typed) * TYPED)
     }
 
     /// The pieces of [`Pieces::bits`] `bits`; `None` when a bit is no piece's.
     #[must_use]
     pub fn from_bits(bits: u8) -> Option<Pieces> {
-        (bits & !(NESTED | WIDE | DICT | BOUNDS | RUNS) == 0).then_some(Pieces {
+        (bits & !(NESTED | WIDE | DICT | BOUNDS | RUNS | TYPED) == 0).then_some(Pieces {
             nested: bits & NESTED != 0,
             dictionary: bits & DICT != 0,
             wide: bits & WIDE != 0,
             bounds: bits & BOUNDS != 0,
             runs: bits & RUNS != 0,
+            typed: bits & TYPED != 0,
         })
     }
 
@@ -172,6 +215,7 @@ impl Pieces {
             wide: self.wide || other.wide,
             bounds: self.bounds || other.bounds,
             runs: self.runs || other.runs,
+            typed: self.typed || other.typed,
         }
     }
 }
@@ -207,6 +251,9 @@ struct Building {
     text: bool,
     /// A value is a string longer than [`MAX_CELL`] bytes, which only a dictionary keeps.
     long: bool,
+    /// The BSON type of its first value, and whether every value since is of it too.
+    kind: Option<u8>,
+    one_kind: bool,
     present: Vec<u8>,
     /// The elements of the values present, each with an empty name.
     values: Vec<u8>,
@@ -214,7 +261,15 @@ struct Building {
 
 impl Building {
     fn new() -> Building {
-        Building { usable: true, text: true, long: false, present: Vec::new(), values: Vec::new() }
+        Building {
+            usable: true,
+            text: true,
+            long: false,
+            kind: None,
+            one_kind: true,
+            present: Vec::new(),
+            values: Vec::new(),
+        }
     }
 
     fn drop_column(&mut self) {
@@ -226,9 +281,16 @@ impl Building {
             self.present.resize(row / 8 + 1, 0);
         }
         self.present[row / 8] |= 1 << (row % 8);
-        self.values.push(value.element_type());
+        let kind = value.element_type();
+        self.one_kind &= *self.kind.get_or_insert(kind) == kind;
+        self.values.push(kind);
         self.values.push(0);
         self.values.extend_from_slice(bytes);
+    }
+
+    /// The type of its values when they are all of one, for the plain buffers.
+    fn typed(&self) -> Option<u8> {
+        self.kind.filter(|_| self.usable && self.one_kind && !self.long)
     }
 }
 
@@ -533,6 +595,7 @@ impl ColumnsBuilder {
             bounds: self.pieces.bounds,
             // A file's, not a block's: whoever joins the blocks marks it.
             runs: false,
+            typed: false,
         };
         let mut out = Vec::new();
         put_varint(&mut out, self.docs as u64);
@@ -563,8 +626,12 @@ impl ColumnsBuilder {
                 bounds.push(None);
                 continue;
             }
-            out.push(WITH);
             bounds.push(kept);
+            if self.pieces.typed && put_buffers(&mut out, &mut f, bitmap) {
+                used.typed = true;
+                continue;
+            }
+            out.push(WITH);
             put_column(&mut out, f, bitmap);
         }
         if used.nested {
@@ -599,6 +666,54 @@ impl ColumnsBuilder {
 fn values_bounds(values: &[u8]) -> Option<Bounds> {
     let framed = [&((values.len() + 5) as u32).to_le_bytes()[..], values, &[0]].concat();
     RawDoc::from_stored(&framed).ok().map(Bounds::of)
+}
+
+/// Writes the column of `f` as plain buffers when its values are all of one fixed width (tag 3) or all texts (tag
+/// 4); whether it did.
+fn put_buffers(out: &mut Vec<u8>, f: &mut Building, bitmap: usize) -> bool {
+    let Some(kind) = f.typed() else { return false };
+    // An element is its type, an empty name and its value.
+    const HEAD: usize = 2;
+    if let Some(width) = fixed_width(kind) {
+        f.present.resize(bitmap, 0);
+        let held = f.values.len() / (HEAD + width);
+        out.push(FIXED);
+        out.extend_from_slice(&f.present);
+        out.push(kind);
+        put_varint(out, held as u64);
+        for element in f.values.chunks_exact(HEAD + width) {
+            out.extend_from_slice(&element[HEAD..]);
+        }
+        return true;
+    }
+    if kind != types::STRING {
+        return false;
+    }
+    // A text's element: its length with its closing zero in four bytes, the text and that zero.
+    let mut ends: Vec<u8> = Vec::new();
+    let mut texts: Vec<u8> = Vec::new();
+    let mut left = f.values.as_slice();
+    while let Some(length) = left.get(HEAD..HEAD + 4) {
+        let length = u32::from_le_bytes([length[0], length[1], length[2], length[3]]) as usize;
+        let Some(text) = length.checked_sub(1).and_then(|n| left.get(HEAD + 4..HEAD + 4 + n))
+        else {
+            return false;
+        };
+        texts.extend_from_slice(text);
+        let Ok(end) = u32::try_from(texts.len()) else { return false };
+        ends.extend_from_slice(&end.to_le_bytes());
+        left = &left[HEAD + 4 + length..];
+    }
+    if !left.is_empty() {
+        return false;
+    }
+    f.present.resize(bitmap, 0);
+    out.push(TEXTS);
+    out.extend_from_slice(&f.present);
+    put_varint(out, (ends.len() / 4) as u64);
+    out.extend_from_slice(&ends);
+    out.extend_from_slice(&texts);
+    true
 }
 
 /// Writes a column's present bits and values.

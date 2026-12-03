@@ -185,8 +185,8 @@ pub const MEMTABLE_ENV: &str = "TESELADB_MEMTABLE_MIB";
 
 /// The environment variable that turns column pieces of 025 FR-058 on for a measurement run
 /// (025 FR-059): their names, `nested`, `dictionary` and `wide`, `bounds` for the bounds of each
-/// field (`min` and `max` from the blocks) and `runs` for the runs of column blocks (010
-/// FR-033), separated by commas. Not an option of the node: in a cluster the node turns them on
+/// field (`min` and `max` from the blocks), `runs` for the runs of column blocks and `typed` for
+/// the plain buffers of a column of one type (010 FR-033), separated by commas. Not an option of the node: in a cluster the node turns them on
 /// by its version (FR-056).
 pub const COLUMN_PIECES_ENV: &str = "TESELADB_COLUMN_PIECES";
 
@@ -250,6 +250,7 @@ impl LsmConfig {
                 "wide" => pieces.wide = true,
                 "bounds" => pieces.bounds = true,
                 "runs" => pieces.runs = true,
+                "typed" => pieces.typed = true,
                 _ => return self,
             }
         }
@@ -309,6 +310,7 @@ mod tests {
         assert_eq!(from(Some(" wide , dictionary ")), Pieces { nested: false, ..Pieces::ALL });
         assert_eq!(from(Some("bounds")), Pieces { bounds: true, ..Pieces::NONE });
         assert_eq!(from(Some("runs,bounds")), Pieces { bounds: true, runs: true, ..Pieces::NONE });
+        assert_eq!(from(Some("runs,typed")), Pieces { typed: true, runs: true, ..Pieces::NONE });
         // Named pieces pin the setting: the cluster's versions do not change them.
         let pinned =
             |env| super::LsmConfig::default().with_column_pieces_from(env).column_pieces_pinned;
