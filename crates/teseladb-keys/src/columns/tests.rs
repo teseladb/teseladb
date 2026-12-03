@@ -144,6 +144,50 @@ fn a_column_of_one_fixed_width_type_gives_its_values_at_a_stride() {
     }
 }
 
+/// A plain column whose values are all texts gives them by their lengths, as bytes, without reading each element
+/// (025 campaign, pass c2-fixed: reading each text as an element and checking its UTF-8 row by row took 40 % of a
+/// scan's CPU). A column with a value that is not a text gives none, and its cells are read one by one as before.
+#[test]
+fn a_column_of_texts_gives_them_by_their_lengths() {
+    let names = ["ES", "", "ñandú", "日本", "a text somewhat longer than the others, with spaces"];
+    let docs: Vec<Document> = (0..29_usize)
+        .map(|n| {
+            let d = Document::new().with("n", n as i64).with("country", names[n % names.len()]);
+            let d = if n % 3 == 0 { d } else { d.with("device", format!("device-{n}")) };
+            d.with("mixed", if n % 2 == 0 { Value::from("text") } else { Value::Int64(n as i64) })
+        })
+        .collect();
+    let payload = built(&docs).expect("a block");
+    let view = ColumnsView::checked(&payload).expect("a block that reads");
+    for name in ["country", "device"] {
+        let texts = view.texts(name).unwrap_or_else(|| panic!("{name} is a column of texts"));
+        assert_eq!(texts.docs(), 29, "{name}");
+        let mut values = texts.values();
+        let by_length: Vec<Option<Vec<u8>>> =
+            (0..29).map(|row| texts.holds(row).then(|| values.next().unwrap().to_vec())).collect();
+        assert!(values.next().is_none(), "{name} has no value left");
+        let by_cell: Vec<Option<Vec<u8>>> = view
+            .cells(name)
+            .unwrap()
+            .map(|cell| {
+                cell.map(|v| match v {
+                    RawValue::String(text) => text.as_bytes().to_vec(),
+                    other => panic!("{other:?}"),
+                })
+            })
+            .collect();
+        assert_eq!(by_length, by_cell, "{name}");
+    }
+    assert_eq!(
+        view.texts("device").unwrap().values().count(),
+        19,
+        "a third of the rows hold no device"
+    );
+    for name in ["mixed", "n", "absent"] {
+        assert!(view.texts(name).is_none(), "{name} is not a column of texts");
+    }
+}
+
 #[test]
 fn a_block_with_names_past_those_it_counts_knows_nothing_of_the_others() {
     let mut d = Document::new();

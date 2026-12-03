@@ -106,6 +106,59 @@ impl<'a> FixedCells<'a> {
     }
 }
 
+/// The values of a plain column that are all texts, as the block keeps them: each element is its type, an empty name,
+/// the length of the text with its closing zero, the text and that zero. They are walked by their lengths, without
+/// the element reader, and given as bytes: whoever gathers them checks the text of the whole column at once.
+/// [`ColumnsView::texts`] gives it.
+#[derive(Clone, Copy, Debug)]
+pub struct TextCells<'a> {
+    present: &'a [u8],
+    docs: usize,
+    /// The elements, one after another.
+    elements: &'a [u8],
+}
+
+/// The bytes of a text's element before the text: its type, its empty name and its length.
+const TEXT_HEAD: usize = ELEMENT_HEAD + 4;
+
+impl<'a> TextCells<'a> {
+    /// The documents of the block.
+    #[must_use]
+    pub fn docs(&self) -> usize {
+        self.docs
+    }
+
+    /// Whether document `row` holds a value.
+    #[must_use]
+    pub fn holds(&self, row: usize) -> bool {
+        self.present[row / 8] & (1 << (row % 8)) != 0
+    }
+
+    /// The bytes of each text present, in the order of their documents.
+    pub fn values(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+        let mut left = self.elements;
+        std::iter::from_fn(move || {
+            let (text, rest) = text_element(left)?;
+            left = rest;
+            Some(text)
+        })
+    }
+}
+
+/// The text of the element `elements` starts with, and the elements after it; `None` when what it starts with is
+/// not the whole element of a text with an empty name.
+fn text_element(elements: &[u8]) -> Option<(&[u8], &[u8])> {
+    let head = elements.get(..TEXT_HEAD)?;
+    if head[0] != types::STRING || head[1] != 0 {
+        return None;
+    }
+    // The length counts the closing zero.
+    let length = usize::try_from(i32::from_le_bytes(head[ELEMENT_HEAD..].try_into().ok()?)).ok()?;
+    let end = TEXT_HEAD.checked_add(length)?;
+    let (zero, text) = elements.get(TEXT_HEAD..end)?.split_last()?;
+    (*zero == 0).then_some((text, &elements[end..]))
+}
+
 /// The width of a value of BSON type `kind`, for the types whose values all take the same bytes.
 fn fixed_width(kind: u8) -> Option<usize> {
     match kind {
@@ -312,6 +365,27 @@ impl<'a> ColumnsView<'a> {
             width: stride - ELEMENT_HEAD,
             elements,
         })
+    }
+
+    /// The values of top-level field `name` as bytes walked by their lengths, when the block keeps them in a plain
+    /// column and they are all texts: one walk over the lengths says so, and no element is read. `None` for any other
+    /// column (a value that is not a text, a dictionary, a nested path, a field without column), whose values
+    /// [`ColumnsView::cells`] gives one by one.
+    #[must_use]
+    pub fn texts(&self, name: &str) -> Option<TextCells<'a>> {
+        let Column::Plain { present, values } = Self::find(&self.fields, name)? else {
+            return None;
+        };
+        let bytes = values.as_bytes();
+        // A document: its length in four bytes, its elements and a closing zero.
+        let elements = bytes.get(4..bytes.len().checked_sub(1)?)?;
+        let mut left = elements;
+        let mut texts = 0;
+        while !left.is_empty() {
+            left = text_element(left)?.1;
+            texts += 1;
+        }
+        (texts == held(present)).then_some(TextCells { present, docs: self.docs, elements })
     }
 
     /// The cells of `column`, from `missing`'s.

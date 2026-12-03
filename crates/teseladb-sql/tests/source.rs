@@ -137,6 +137,51 @@ fn a_blocks_numbers_and_dates_are_the_documents_whichever_way_their_column_is_re
     }
 }
 
+/// The texts of a block come out the same whether their column is copied by its lengths (every value a text, 025
+/// campaign cycle 3) or read cell by cell (a number among them, which a column of text takes as its digits), and the
+/// same as the documents give: empty texts, texts of several bytes a letter and rows without a value.
+#[test]
+fn a_blocks_texts_are_the_documents_whichever_way_their_column_is_read() {
+    let source = source(TableKind::Collection);
+    let projection = index_of(&source, &["country", "total"]);
+    let rows = |shape: fn(i64) -> Document| -> Vec<Vec<u8>> {
+        (0..41).map(|n| shape(n).to_bytes().unwrap()).collect()
+    };
+    let shapes: [(&str, fn(i64) -> Document); 4] = [
+        ("every value a text", doc),
+        ("empty texts and letters of several bytes", |n| {
+            doc(n).with("country", ["", "ñandú", "日本", "ES"][n as usize % 4])
+        }),
+        ("rows without a value", |n| {
+            let d = Document::new().with("_id", Value::ObjectId([n as u8; 12])).with("total", n);
+            if n % 3 == 0 { d } else { d.with("country", format!("c{n}")) }
+        }),
+        ("a number among the texts", |n| {
+            doc(n).with("country", if n % 2 == 0 { Value::from("ES") } else { Value::Int64(n) })
+        }),
+    ];
+    for (what, shape) in shapes {
+        let docs = rows(shape);
+        let mut builder = ColumnsBuilder::default();
+        for bytes in &docs {
+            builder.add(RawDoc::from_bytes(bytes).unwrap());
+        }
+        let payload = builder.finish().expect("a column block");
+        let view = ColumnsView::checked(&payload).unwrap();
+        let mut by_columns = BatchDecoder::new(source.schema(), Some(&projection));
+        by_columns.push_columns(&view).unwrap();
+        let mut by_rows = BatchDecoder::new(source.schema(), Some(&projection));
+        for bytes in &docs {
+            by_rows.push_stored_row(bytes).unwrap();
+        }
+        assert_eq!(by_columns.mismatches(), by_rows.mismatches(), "{what}");
+        let (by_columns, by_rows) = (by_columns.finish().unwrap(), by_rows.finish().unwrap());
+        assert_eq!(by_columns, by_rows, "{what}");
+        let countries = by_columns.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(countries.len(), 41, "{what}");
+    }
+}
+
 fn decoder_mismatches(source: &CollectionSource, view: &ColumnsView<'_>) -> u64 {
     let mut decoder = BatchDecoder::new(source.schema(), None);
     let _ = decoder.push_columns(view);

@@ -10,12 +10,12 @@ use std::rc::Rc;
 use teseladb_bson::{RawDoc, RawValue, types};
 use teseladb_columns::array::{
     ArrayRef, BinaryBuilder, BooleanArray, Decimal128Array, FixedSizeBinaryArray, Float64Array,
-    Int64Array, ListArray, RecordBatch, RecordBatchOptions, StringBuilder, StructArray,
+    Int64Array, ListArray, RecordBatch, RecordBatchOptions, StringArray, StructArray,
     TimestampMillisecondArray,
 };
 use teseladb_columns::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
-use teseladb_keys::columns::{ColumnsView, FixedCells, path_key};
+use teseladb_keys::columns::{ColumnsView, FixedCells, TextCells, path_key};
 
 use super::leaf_paths;
 use crate::schema::DOC_COLUMN;
@@ -52,7 +52,8 @@ enum Values {
     Int64(Vec<Option<i64>>),
     Float64(Vec<Option<f64>>),
     /// Texts, appended to one buffer.
-    Utf8(StringBuilder),
+    /// The bytes of each text, one after another: their UTF-8 is checked once, when they become an array.
+    Utf8(BinaryBuilder),
     Boolean(Vec<Option<bool>>),
     Timestamp(Vec<Option<i64>>),
     ObjectId(Vec<Option<[u8; 12]>>),
@@ -233,6 +234,12 @@ fn push_cells<'a>(
     if let Some(some) = view.fixed(&key).and_then(|fixed| push_fixed(values, &fixed)) {
         return some;
     }
+    // A column of texts is copied by its lengths, without reading each text as an element.
+    if matches!(values, Values::Utf8(_))
+        && let Some(some) = view.texts(&key).and_then(|texts| push_texts(values, &texts))
+    {
+        return some;
+    }
     let cells = view.cells(&key).into_iter().flatten();
     cells
         .map(|cell| {
@@ -290,6 +297,27 @@ fn push_fixed(values: &mut Values, fixed: &FixedCells<'_>) -> Option<Vec<bool>> 
     })
 }
 
+/// Adds a block's column of texts to a column of text: the bytes of each text copied one after another, as the
+/// block keeps them. For each document, whether it gave a value. `None` when the column is not of text.
+fn push_texts(values: &mut Values, texts: &TextCells<'_>) -> Option<Vec<bool>> {
+    let Values::Utf8(out) = values else { return None };
+    let mut held = texts.values();
+    Some(
+        (0..texts.docs())
+            .map(|row| match texts.holds(row).then(|| held.next()).flatten() {
+                Some(text) => {
+                    out.append_value(text);
+                    true
+                }
+                None => {
+                    out.append_null();
+                    false
+                }
+            })
+            .collect(),
+    )
+}
+
 /// The values of a top-level column.
 fn column_values(field: &FieldRef) -> Values {
     if field.name() == DOC_COLUMN {
@@ -315,7 +343,7 @@ fn values_for(data_type: &DataType) -> Values {
             valid: Vec::new(),
         },
         DataType::List(element) => Values::List { element: Rc::clone(element), arrays: Vec::new() },
-        _ => Values::Utf8(StringBuilder::new()),
+        _ => Values::Utf8(BinaryBuilder::new()),
     }
 }
 
@@ -388,7 +416,7 @@ fn record<T>(values: &mut Vec<Option<T>>, converted: Option<T>, present: bool) -
 }
 
 /// Appends a text, or the text of a number, to a text column.
-fn push_text(texts: &mut StringBuilder, value: Option<RawValue<'_>>) -> Pushed {
+fn push_text(texts: &mut BinaryBuilder, value: Option<RawValue<'_>>) -> Pushed {
     match value {
         Some(RawValue::String(v)) => texts.append_value(v),
         Some(RawValue::Int32(v)) => texts.append_value(v.to_string()),
@@ -495,7 +523,8 @@ fn array_of(
     Ok(match values {
         Values::Int64(v) => Rc::new(Int64Array::from(v)),
         Values::Float64(v) => Rc::new(Float64Array::from(v)),
-        Values::Utf8(mut v) => Rc::new(v.finish()),
+        // The texts came as bytes, a block's without a check each: all of them are checked here, at once.
+        Values::Utf8(mut v) => Rc::new(StringArray::try_from_binary(v.finish()).map_err(batch)?),
         Values::Boolean(v) => Rc::new(BooleanArray::from(v)),
         Values::Timestamp(v) => {
             let array = TimestampMillisecondArray::from(v);
