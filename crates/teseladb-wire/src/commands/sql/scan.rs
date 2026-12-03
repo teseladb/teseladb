@@ -574,8 +574,9 @@ impl TableScan {
                 let view = block.view();
                 // The conditions of the filter the block's cells answer: when they leave few of its documents,
                 // only those become rows. With more, the whole block goes to its arrays at once and the plan's
-                // filter rules them out there.
-                let kept = match self.cells.is_empty() {
+                // filter rules them out there. So does a block with a column read only by walking it, where
+                // finding the few would cost more than the arrays of all.
+                let kept = match self.cells.is_empty() || !self.decoder.reads_at_place(&view) {
                     true => None,
                     false => self.cells.select(&view, &mut self.keep),
                 };

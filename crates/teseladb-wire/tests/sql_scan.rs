@@ -10,7 +10,7 @@ use std::sync::Arc;
 use teseladb_bson::{Document, RawDoc, Value};
 use teseladb_columns::array::{Array, Int64Array, StringArray};
 use teseladb_columns::datatypes::{DataType, Field, Fields};
-use teseladb_keys::columns::{ColumnsBuilder, ColumnsView};
+use teseladb_keys::columns::{ColumnsBuilder, ColumnsView, Pieces};
 use teseladb_range::read::ReadConcern;
 use teseladb_sql::catalog::TableName;
 use teseladb_sql::schema::{Source, SqlSchema};
@@ -66,7 +66,16 @@ impl ColumnBlock for Block {
 }
 
 fn block(from: i64, to: i64) -> SqlPiece {
-    let mut builder = ColumnsBuilder::default();
+    block_with(Pieces::default(), from, to)
+}
+
+/// A column block that keeps its numbers and its texts as plain buffers, each value read at its place.
+fn plain_block(from: i64, to: i64) -> SqlPiece {
+    block_with(Pieces { typed: true, ..Pieces::NONE }, from, to)
+}
+
+fn block_with(pieces: Pieces, from: i64, to: i64) -> SqlPiece {
+    let mut builder = ColumnsBuilder::with_pieces(pieces);
     for n in from..to {
         let bytes = doc(n).to_bytes().unwrap();
         builder.add(RawDoc::from_bytes(&bytes).unwrap());
@@ -195,8 +204,10 @@ fn a_column_block_becomes_a_batch_without_a_document_decoded_and_only_the_statem
 /// they leave many of goes to its arrays whole, and the plan's filter rules the others out there.
 #[test]
 fn a_column_block_gives_only_the_documents_the_filters_conditions_keep() {
-    let blocks =
-        || vec![Part { pieces: vec![block(0, 100), block(100, 200)], examined: 200, next: None }];
+    let blocks = || {
+        let pieces = vec![plain_block(0, 100), plain_block(100, 200)];
+        vec![Part { pieces, examined: 200, next: None }]
+    };
     let totals = |scan: &mut TableScan| -> Vec<i64> {
         run(scan)
             .iter()
@@ -224,6 +235,15 @@ fn a_column_block_gives_only_the_documents_the_filters_conditions_keep() {
     let other = [col("total").not_eq(lit(150_i64))];
     let (mut scan, _) = scan_of(blocks(), &["total", "country"], &other, None, None);
     assert_eq!(totals(&mut scan).len(), 200);
+    // Texts kept as the elements of a document are found only by walking them all, which costs more than their
+    // arrays: such a block comes whole, unless the statement reads none of its texts.
+    let walked =
+        || vec![Part { pieces: vec![block(0, 100), block(100, 200)], examined: 200, next: None }];
+    let (mut scan, _) = scan_of(walked(), &["total", "country"], &one, None, None);
+    assert_eq!(totals(&mut scan), (0..200).collect::<Vec<_>>());
+    let number = [col("total").eq(lit(150_i64))];
+    let (mut scan, _) = scan_of(walked(), &["total"], &number, None, None);
+    assert_eq!(totals(&mut scan), vec![150]);
 }
 
 #[test]

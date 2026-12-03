@@ -9,6 +9,13 @@
 //! its bytes, and no answer but NULL for a document without a value, which the filter does not keep. A condition
 //! that cannot be asked so (another operator, a column of several types in the block, a subdocument) is left to the
 //! plan, which applies the whole filter to what the scan gives in any case.
+//!
+//! Asking must cost less than the arrays it saves, and the example `scan_floor` measures both. A number is read at
+//! its stride however the block keeps it, in a loop of its own for each way of comparing: 2.0 ns a row asked
+//! against 1.2 ns for the arrays of a block kept as plain buffers. A text kept as an element of a document is
+//! found only by walking the texts before it, 20.6 ns a row against 5.3 ns for the arrays of the whole block: a
+//! scan asks the filter only of a block whose columns are all read at their place
+//! ([`super::BatchDecoder::reads_at_place`]).
 
 use std::cmp::Ordering;
 
@@ -48,6 +55,28 @@ impl Asked {
             Asked::LessOrEqual => found != Ordering::Greater,
             Asked::Greater => found == Ordering::Greater,
             Asked::GreaterOrEqual => found != Ordering::Less,
+        }
+    }
+
+    /// Rules out in `keep` the documents of `fixed` whose value, which `order` compares with the literal, does not
+    /// pass. Each way of comparing gets a loop of its own, with no choice inside it for every value.
+    fn rule_out(
+        self,
+        fixed: &FixedCells<'_>,
+        keep: &mut [bool],
+        order: impl Fn(&[u8]) -> Option<Ordering>,
+    ) {
+        use Ordering::{Equal, Greater, Less};
+        match self {
+            Asked::Equal => ask_fixed(fixed, keep, |value| order(value) == Some(Equal)),
+            Asked::Less => ask_fixed(fixed, keep, |value| order(value) == Some(Less)),
+            Asked::LessOrEqual => {
+                ask_fixed(fixed, keep, |value| matches!(order(value), Some(Less | Equal)));
+            }
+            Asked::Greater => ask_fixed(fixed, keep, |value| order(value) == Some(Greater)),
+            Asked::GreaterOrEqual => {
+                ask_fixed(fixed, keep, |value| matches!(order(value), Some(Greater | Equal)));
+            }
         }
     }
 }
@@ -126,9 +155,16 @@ fn int_of(bytes: &[u8]) -> Option<i64> {
 
 /// Rules out in `keep` the documents of a column of one fixed width whose value does not pass, and those without
 /// a value: NULL to SQL, which no comparison keeps. A column every document holds is read one value after another,
-/// without a look at which documents hold one.
+/// without a look at which documents hold one, and eight bytes at a time from the plain buffer of a column of that
+/// width.
 fn ask_fixed(fixed: &FixedCells<'_>, keep: &mut [bool], passes: impl Fn(&[u8]) -> bool) {
     if fixed.held() == keep.len() {
+        if let Some(buffer) = fixed.buffer().filter(|buffer| buffer.len() == 8 * keep.len()) {
+            for (kept, value) in keep.iter_mut().zip(buffer.as_chunks::<8>().0) {
+                *kept &= passes(value);
+            }
+            return;
+        }
         for (kept, value) in keep.iter_mut().zip(fixed.values()) {
             *kept &= passes(value);
         }
@@ -175,25 +211,22 @@ impl Condition {
                 if !matches!(fixed.kind(), types::INT64 | types::INT32) {
                     return false;
                 }
-                let passes = |bytes: &[u8]| {
-                    int_of(bytes).is_some_and(|value| self.asked.passes(value.cmp(literal)))
-                };
-                ask_fixed(&fixed, keep, passes);
+                self.asked.rule_out(&fixed, keep, |bytes| Some(int_of(bytes)?.cmp(literal)));
                 true
             }
             Literal::Double(literal) => {
                 let Some(fixed) = view.fixed(&self.column) else { return false };
-                // The double the decoder puts in the array: the value itself, or the integer as a double.
-                let read: fn(&[u8]) -> Option<f64> = match fixed.kind() {
-                    types::DOUBLE => |b| Some(f64::from_le_bytes(b.try_into().ok()?)),
-                    types::INT64 | types::INT32 => |b| int_of(b).map(|v| v as f64),
+                // SQL compares doubles by their total order, and the double is the one the decoder puts in the
+                // array: the value itself, or the integer as a double.
+                match fixed.kind() {
+                    types::DOUBLE => self.asked.rule_out(&fixed, keep, |bytes| {
+                        Some(f64::from_le_bytes(bytes.try_into().ok()?).total_cmp(literal))
+                    }),
+                    types::INT64 | types::INT32 => self.asked.rule_out(&fixed, keep, |bytes| {
+                        Some((int_of(bytes)? as f64).total_cmp(literal))
+                    }),
                     _ => return false,
-                };
-                // SQL compares doubles by their total order.
-                let passes = |bytes: &[u8]| {
-                    read(bytes).is_some_and(|value| self.asked.passes(value.total_cmp(literal)))
-                };
-                ask_fixed(&fixed, keep, passes);
+                }
                 true
             }
         }

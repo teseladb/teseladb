@@ -620,6 +620,13 @@ impl<'a> ColumnsView<'a> {
         })
     }
 
+    /// Whether the block keeps the texts of top-level field `name` as plain buffers, each read at the place of its
+    /// document: the answer without the walk [`ColumnsView::texts`] makes over texts kept another way.
+    #[must_use]
+    pub fn places_texts(&self, name: &str) -> bool {
+        matches!(Self::find(&self.fields, name), Some(Column::Texts { .. }))
+    }
+
     /// The values of top-level field `name` as bytes walked by their lengths, when the block keeps them in a plain
     /// column and they are all texts: one walk over the lengths says so, and no element is read. `None` for any other
     /// column (a value that is not a text, a dictionary, a nested path, a field without column), whose values

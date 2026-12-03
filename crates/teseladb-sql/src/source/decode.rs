@@ -247,6 +247,29 @@ impl BatchDecoder {
         Ok(())
     }
 
+    /// Whether every column the decoder fills is read in `view` at the place of each document, without a walk
+    /// over the values before it: numbers of one fixed width, and texts kept as plain buffers. Of such a block
+    /// [`BatchDecoder::push_columns_where`] costs what the documents kept cost; of another it walks a whole column
+    /// for one value, which costs more than the arrays of the whole block (`scan_floor`: 20.6 ns a row against
+    /// 5.3 ns), and a scan gives it whole.
+    #[must_use]
+    pub fn reads_at_place(&self, view: &ColumnsView<'_>) -> bool {
+        let text = |field: &FieldRef| matches!(field.data_type(), DataType::Utf8);
+        let columns = || {
+            let keys =
+                self.paths.iter().map(|paths| paths.as_ref().and_then(|paths| paths.first()));
+            self.schema.fields().iter().zip(keys)
+        };
+        // The texts first: how the block keeps them is known without a look at them, and whether the numbers of
+        // a column are all of one width takes a look at each.
+        columns()
+            .filter(|(field, _)| text(field))
+            .all(|(_, key)| key.is_some_and(|key| view.places_texts(key)))
+            && columns()
+                .filter(|(field, _)| !text(field))
+                .all(|(_, key)| key.is_some_and(|key| view.fixed(key).is_some()))
+    }
+
     /// Adds the documents of a column block that `keep` marks, in their order, cell by cell: what a scan gives of a
     /// block when the statement's filter, asked of its cells, ruled most of its documents out
     /// ([`super::CellFilter`]). With a column of subdocuments it adds every document, as

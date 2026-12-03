@@ -83,6 +83,24 @@ fn plain_buffers_of_several_blocks_go_on_in_one_batch() {
     assert_eq!(got, twice(&plain));
 }
 
+/// A value is read at the place of its document when it is a number of one width, however the block keeps it, or
+/// a text kept as plain buffers. A text kept as an element of a document is found only by walking those before it.
+#[test]
+fn the_columns_of_a_block_are_read_at_their_place_when_none_must_be_walked() {
+    let typed = block(Pieces { typed: true, ..Pieces::NONE });
+    let plain = block(Pieces::NONE);
+    let view = |payload| ColumnsView::parse(payload).expect("a block");
+    let decoder = BatchDecoder::new(schema(), None);
+    assert!(decoder.reads_at_place(&view(&typed)));
+    assert!(!decoder.reads_at_place(&view(&plain)), "its texts are elements");
+    let numbers = Rc::new(Schema::new(vec![
+        Field::new("total", DataType::Int64, true),
+        Field::new("at", DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())), true),
+    ]));
+    let decoder = BatchDecoder::new(numbers, None);
+    assert!(decoder.reads_at_place(&view(&plain)), "numbers sit at a fixed stride");
+}
+
 /// The documents that the conditions of a filter kept become rows and the others none: the arrays are those of
 /// the whole block with the other rows filtered out.
 #[test]

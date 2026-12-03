@@ -15,7 +15,9 @@ use teseladb_columns::array::{Float64Array, Int64Array, StringArray};
 use teseladb_columns::buffer::{Buffer, OffsetBuffer, ScalarBuffer};
 use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef};
 use teseladb_keys::columns::{ColumnsBuilder, ColumnsView, Pieces};
-use teseladb_sql::source::BatchDecoder;
+use teseladb_sql::source::{BatchDecoder, CellFilter};
+use teseladb_sqlplan::common::ScalarValue;
+use teseladb_sqlplan::expr::Operator;
 
 /// The rows of a batch the decoder gives.
 const BATCH_ROWS: usize = 8192;
@@ -123,6 +125,39 @@ fn read_blocks(blocks: &[Vec<u8>], schema: &SchemaRef, want: &[&str]) -> usize {
     rows + black_box(decoder.finish().expect("a batch")).num_rows()
 }
 
+/// What a scan does with each block when the statement's filter is asked of its cells: the documents `filter`
+/// keeps are marked, and those of a block it leaves few of become rows one by one; a block with a column that
+/// must be walked goes to its arrays whole. The rows read and the rows that became rows.
+fn filter_blocks(
+    blocks: &[Vec<u8>],
+    schema: &SchemaRef,
+    want: &[&str],
+    filter: &CellFilter,
+) -> (usize, usize) {
+    let mut decoder = BatchDecoder::new(Rc::clone(schema), None);
+    let mut keep = Vec::new();
+    let (mut rows, mut kept) = (0, 0);
+    for block in blocks {
+        rows += ColumnsView::serves(block, want).expect("a block that serves the columns");
+        let view = ColumnsView::checked(block).expect("a block that reads");
+        // As a scan does: the filter is asked only of a block whose columns are all read at their place.
+        let asked =
+            decoder.reads_at_place(&view).then(|| filter.select(&view, &mut keep)).flatten();
+        match asked {
+            Some(some) if some * 64 <= view.docs() => {
+                decoder.push_columns_where(&view, &keep).expect("columns for every field");
+                kept += some;
+            }
+            _ => {
+                decoder.push_columns(&view).expect("columns for every field");
+                kept += view.docs();
+            }
+        }
+    }
+    black_box(decoder.finish().expect("a batch"));
+    (rows, kept)
+}
+
 /// Only what a scan asks of each block before it decodes it: whether it serves the columns, and its opening.
 fn ask_blocks(blocks: &[Vec<u8>], want: &[&str]) -> usize {
     let mut rows = 0;
@@ -161,6 +196,24 @@ fn main() {
         say("   amount (a double) and country (a text)", nanos, read);
         let (nanos, read) = fastest(|| read_blocks(&built, &two_numbers, &["user_id", "amount"]));
         say("   user_id (an integer) and amount (a double)", nanos, read);
+        // amount > 990 AND country = 'ES', asked of the cells: one row in twenty thousand passes.
+        let mut filter = CellFilter::default();
+        filter.push(&numbers_and_text, "amount", Operator::Gt, &ScalarValue::Float64(Some(990.0)));
+        filter.push(
+            &numbers_and_text,
+            "country",
+            Operator::Eq,
+            &ScalarValue::Utf8(Some("ES".into())),
+        );
+        let mut passed = 0;
+        let (nanos, read) = fastest(|| {
+            let (rows, kept) =
+                filter_blocks(&built, &numbers_and_text, &["amount", "country"], &filter);
+            passed = kept;
+            rows
+        });
+        say("   amount > 990 and country = 'ES' asked of the cells", nanos, read);
+        println!("      {passed} rows of {read} became rows");
     }
     // The same values as plain buffers, a column after another: what a stretch of them costs to hand over.
     let amounts: Vec<f64> = (0..rows as u64).map(amount).collect();
