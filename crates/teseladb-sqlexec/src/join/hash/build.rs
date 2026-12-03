@@ -42,7 +42,8 @@ impl HashJoin {
             if let Some(file) = self.parts[index].build_file {
                 let mut bytes = Vec::new();
                 self.build_codec.encode_into(&slice, &mut bytes)?;
-                self.writer.queue(file, bytes);
+                // A few rows of each batch: gathered into whole chunks of the partition's file.
+                self.writer.gather(file, &bytes);
                 continue;
             }
             let keys_of_part: Vec<(usize, u64, bool)> = rows

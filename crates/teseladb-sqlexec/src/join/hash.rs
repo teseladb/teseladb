@@ -499,7 +499,10 @@ impl HashJoin {
     }
 
     /// The partitions of the inputs that went to the temporary store, queued as stretches of level 0 in their order.
+    /// What was gathered for their files and did not fill a chunk goes to be written: the steps' loop finishes the
+    /// writes before the first stretch is read.
     fn queue_spilled_partitions(&mut self) {
+        self.writer.flush();
         for index in 0..FANOUT {
             if let Some(build) = self.parts[index].build_file.take() {
                 // A partition that got no probe row has a file never written: removing it removes nothing.
@@ -549,11 +552,14 @@ impl Operator for HashJoin {
 
 impl HashJoin {
     /// The bytes the join holds outside the buffers of its batches: the key rows, tables and links of the partitions
-    /// in memory, and the bits of the probe rows of a stretch joined in chunks.
+    /// in memory, the bits of the probe rows of a stretch joined in chunks, and the rows gathered for the files of
+    /// the spilled partitions that do not fill a chunk yet.
     fn outside_bytes(&self) -> usize {
         // `held` weighs each build row's place, link and mark at 16 bytes.
         let parts = self.held().saturating_sub(self.buffers.memory_usage());
-        parts + self.chunk_probe.as_ref().map_or(0, ChunkProbe::bytes)
+        parts
+            + self.chunk_probe.as_ref().map_or(0, ChunkProbe::bytes)
+            + self.writer.gathered_bytes()
     }
 
     /// Charges the statement with what the join holds outside the buffers now (FR-034): the buffers are charged as
@@ -573,6 +579,12 @@ impl HashJoin {
         loop {
             self.hold_outside(env);
             let Err(pressure) = env.memory.check() else { return Ok(()) };
+            // What waits gathered for the spilled partitions' files goes out first: writing it gives its memory back
+            // without sending another partition to the store.
+            if self.writer.gathered_bytes() > 0 {
+                self.writer.flush();
+                continue;
+            }
             if self.spill_largest(env)? {
                 continue;
             }

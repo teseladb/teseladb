@@ -197,7 +197,7 @@ impl HashJoin {
                 let slice = take_record_batch(batch, &UInt32Array::from(rows))?;
                 let mut bytes = Vec::new();
                 self.probe_codec.encode_into(&slice, &mut bytes)?;
-                self.writer.queue(file, bytes);
+                self.writer.gather(file, &bytes);
             }
         }
         // The matches walked: at most what the budget paid for, the rest of a chain waits for the next step.
