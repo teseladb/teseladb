@@ -97,6 +97,9 @@ impl HashJoin {
         // already marked was marked whole by an earlier probe row, so it is not walked again.
         let first_only = semi_like && !marks_build && self.filter.is_none();
         let skip_marked = marks_build && self.filter.is_none();
+        // Which build rows found a match is read by the kinds that give them, or the others, at the end; an inner
+        // join reads it nowhere and does not write it, a place of its own in memory for each match.
+        let marks = marks_build || self.build_outer();
         let cap = budget.remaining().max(1) as usize;
         let (first, mut resumed_entry, mut carried) = match from {
             Some(Resume { row, entry, found }) => (row, Some(entry), found),
@@ -116,15 +119,16 @@ impl HashJoin {
             }
             probed.push(row as u32);
             let part = &self.parts[index];
-            let mut entry = match (resumed, &part.keys) {
-                (Some(entry), _) => entry,
+            // The head of the row's chain and, when the table knows it, that the chain is that row alone: its next
+            // one is then not read.
+            let (mut entry, alone) = match (resumed, &part.keys) {
+                (Some(entry), _) => (entry, false),
                 (None, Some(stored)) if valid[row] => part
                     .table
-                    .find(hashes[row], |&head| stored_row_eq(stored, head, &keys, row))
-                    .copied()
-                    .filter(|&head| !(skip_marked && part.matched[head as usize]))
-                    .unwrap_or(NONE),
-                _ => NONE,
+                    .head(hashes[row], stored, &keys, row)
+                    .filter(|&(head, _)| !(skip_marked && part.matched[head as usize]))
+                    .unwrap_or((NONE, false)),
+                _ => (NONE, false),
             };
             while entry != NONE {
                 if candidates.len() >= cap {
@@ -132,9 +136,10 @@ impl HashJoin {
                     break;
                 }
                 candidates.push((row as u32, index, entry));
-                if first_only {
+                if first_only || alone {
                     break;
                 }
+                touched();
                 entry = part.next[entry as usize];
             }
             if stop.is_some() {
@@ -158,9 +163,12 @@ impl HashJoin {
                 if admitted[next] {
                     found = true;
                     let part = &mut self.parts[index];
-                    part.matched[entry as usize] = true;
+                    if marks {
+                        touched();
+                        part.matched[entry as usize] = true;
+                    }
                     if !semi_like {
-                        let (batch, at) = part.rows[entry as usize];
+                        let (batch, at) = part.place(entry);
                         pairs.push((row, Some((index, batch, at))));
                     }
                 }

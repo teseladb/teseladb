@@ -162,6 +162,11 @@ impl HashJoin {
     ) {
         let converter = &self.converter;
         let part = &mut self.parts[index];
+        // A partition without rows takes the table its keys ask for: with them beside their chains when they are
+        // short and of one length.
+        if let (true, Some(bytes)) = (part.rows.is_empty(), self.inline) {
+            part.table = Table::Inline { table: HashTable::new(), bytes };
+        }
         let stored = part.keys.get_or_insert_with(|| converter.empty_rows(0, 0));
         for (position, &(row, hash, valid)) in rows.iter().enumerate() {
             let entry = part.rows.len() as u32;
@@ -173,14 +178,7 @@ impl HashJoin {
                 continue;
             }
             // The chain of the key: the new row goes first and points to the previous head.
-            let head =
-                match part.table.find_mut(hash, |&head| stored_row_eq(stored, head, keys, row)) {
-                    Some(head) => std::mem::replace(head, entry),
-                    None => {
-                        part.table.insert(hash, entry);
-                        NONE
-                    }
-                };
+            let head = part.table.link(hash, entry, stored, keys, row);
             part.next.push(head);
         }
         part.held += rows.len() * 16;
