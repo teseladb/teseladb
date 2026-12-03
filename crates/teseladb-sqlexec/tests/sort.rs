@@ -142,6 +142,25 @@ fn a_sort_over_its_limit_writes_sorted_runs_and_merges_them() {
     assert_eq!(ints(&out, 0), expected(200_000));
 }
 
+/// Every sorted batch is a run of its own until they are merged, and the last merge reads every run at once. A
+/// sort that may hold all the memory it asks for still merges its batches into a run every so many bytes: merging
+/// the 1,221 batches of ten million rows at once took 4.0 s, and 2.4 s in runs of 100 MiB.
+#[test]
+fn a_sort_with_all_the_memory_still_merges_its_batches_into_runs() {
+    let env = env().with_operator_memory_limit(usize::MAX);
+    let schema = numbers_schema();
+    let sort = ExternalSort::try_new(by_k_then_n_desc(&schema), schema.clone())
+        .expect("a sort")
+        .with_run_bytes(256 << 10);
+    let source = BatchSource::new(schema, scrambled(100_000, 1024));
+    let mut root = Node::new(Box::new(sort), vec![Node::leaf(Box::new(source))]);
+    let mut driver = Driver::with_units(&env, 4_096);
+    let out = driver.run(&mut root).expect("the run ends");
+    assert!(driver.store.written_bytes > 0, "its batches were merged all at once");
+    assert_eq!(driver.store.open_files(), 0, "the runs are removed once merged");
+    assert_eq!(ints(&out, 0), expected(100_000));
+}
+
 #[test]
 fn the_merge_resumes_where_a_step_stopped_and_gives_the_same_batches() {
     let env = env().with_operator_memory_limit(256 << 10);

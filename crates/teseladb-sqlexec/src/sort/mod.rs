@@ -34,6 +34,12 @@ const INPUT: InputId = InputId(0);
 /// The most runs one merge reads at once.
 pub const MAX_FAN_IN: usize = 64;
 
+/// The bytes of sorted batches a sort holds before it merges them into one run, when its limit would let it hold
+/// more. Every batch is a run of its own until then, and the last merge reads every run at once: with all the
+/// memory a sort of ten million rows asked for, it merged 1,221 batches at once and took 4.0 s where it took 2.4
+/// merging them 100 MiB at a time into runs (025 campaign, chain `t3e-operators`).
+pub const RUN_BYTES: usize = 100 * 1024 * 1024;
+
 /// Where the sort goes once a spill ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum After {
@@ -75,6 +81,8 @@ pub struct ExternalSort {
     writer: SpillWriter,
     pending: Option<(Batch, usize)>,
     phase: Phase,
+    /// The bytes of sorted batches it merges into one run ([`RUN_BYTES`]).
+    run_bytes: usize,
 }
 
 impl ExternalSort {
@@ -97,12 +105,19 @@ impl ExternalSort {
             writer: SpillWriter::default(),
             pending: None,
             phase: Phase::Reading,
+            run_bytes: RUN_BYTES,
         })
     }
 
     /// The same sort, giving only its first `fetch` rows.
     pub fn with_fetch(mut self, fetch: Option<usize>) -> Self {
         self.fetch = fetch;
+        self
+    }
+
+    /// The same sort, merging its sorted batches into a run every `bytes` of them, and not every [`RUN_BYTES`].
+    pub fn with_run_bytes(mut self, bytes: usize) -> Self {
+        self.run_bytes = bytes.max(1);
         self
     }
 
@@ -170,7 +185,8 @@ impl ExternalSort {
                 return Err(error::from_memory(&error));
             }
             Err(_) => true,
-            Ok(()) => self.held() > env.operator_memory_limit,
+            // Past its limit, or with a run's worth of sorted batches: they are merged into one run.
+            Ok(()) => self.held() > env.operator_memory_limit.min(self.run_bytes),
         };
         if pressure && self.runs.len() > 1 {
             let sources = self.memory_runs();
