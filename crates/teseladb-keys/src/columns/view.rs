@@ -100,6 +100,13 @@ impl<'a> FixedCells<'a> {
         self.present[row / 8] & (1 << (row % 8)) != 0
     }
 
+    /// How many documents hold a value: all of them when it is [`FixedCells::docs`], and then the values of
+    /// [`FixedCells::values`] are those of the documents one by one.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.elements.len() / (ELEMENT_HEAD + self.width)
+    }
+
     /// The little-endian bytes of each value present, in the order of their documents.
     pub fn values(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
         self.elements.chunks_exact(ELEMENT_HEAD + self.width).map(|e| &e[ELEMENT_HEAD..])
