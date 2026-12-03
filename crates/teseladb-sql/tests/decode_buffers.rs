@@ -82,3 +82,23 @@ fn plain_buffers_of_several_blocks_go_on_in_one_batch() {
     assert_eq!(got.num_rows(), 120);
     assert_eq!(got, twice(&plain));
 }
+
+/// The documents that the conditions of a filter kept become rows and the others none: the arrays are those of
+/// the whole block with the other rows filtered out.
+#[test]
+fn the_documents_kept_decode_to_the_rows_of_the_whole_block_filtered() {
+    for pieces in [Pieces::NONE, Pieces { typed: true, ..Pieces::NONE }] {
+        let payload = block(pieces);
+        let keep: Vec<bool> = (0..DOCS).map(|n| n % 7 == 3).collect();
+        let view = ColumnsView::parse(&payload).expect("a block");
+        let mut decoder = BatchDecoder::new(schema(), None);
+        decoder.push_columns_where(&view, &keep).expect("the block gives every column");
+        let got = decoder.finish().expect("a batch");
+
+        let whole = decoded(&payload, 0..DOCS as usize);
+        let mask = teseladb_columns::array::BooleanArray::from(keep.clone());
+        let want = teseladb_columns::compute::filter_record_batch(&whole, &mask).expect("filtered");
+        assert_eq!(got.num_rows(), keep.iter().filter(|kept| **kept).count());
+        assert_eq!(got, want);
+    }
+}

@@ -1,0 +1,342 @@
+//! The conditions of a statement's filter asked of the cells of a column block, before its columns become arrays
+//! (025 FR-030).
+//!
+//! A scan gave every document of a column block to the statement, whose filter then ruled most of them out: a
+//! filter that keeps five rows of a hundred thousand still paid for the arrays of all of them. A condition that
+//! compares a column with a literal can be asked of the column's cells where the block is read, and the documents it
+//! rules out never become rows. The answer is the one SQL gives for the value the decoder would put in the array: a
+//! double by the total order of doubles, an integer of the column's block read as the double it becomes, a text by
+//! its bytes, and no answer but NULL for a document without a value, which the filter does not keep. A condition
+//! that cannot be asked so (another operator, a column of several types in the block, a subdocument) is left to the
+//! plan, which applies the whole filter to what the scan gives in any case.
+
+use std::cmp::Ordering;
+
+use teseladb_bson::types;
+use teseladb_columns::datatypes::{DataType, Schema};
+use teseladb_keys::columns::{ColumnsView, FixedCells};
+use teseladb_sqlplan::common::ScalarValue;
+use teseladb_sqlplan::expr::Operator;
+
+/// How a cell must compare with the literal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    Equal,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+}
+
+impl Asked {
+    fn of(op: Operator) -> Option<Asked> {
+        Some(match op {
+            Operator::Eq => Asked::Equal,
+            Operator::Lt => Asked::Less,
+            Operator::LtEq => Asked::LessOrEqual,
+            Operator::Gt => Asked::Greater,
+            Operator::GtEq => Asked::GreaterOrEqual,
+            _ => return None,
+        })
+    }
+
+    /// Whether a cell that compares as `found` with the literal passes.
+    fn passes(self, found: Ordering) -> bool {
+        match self {
+            Asked::Equal => found == Ordering::Equal,
+            Asked::Less => found == Ordering::Less,
+            Asked::LessOrEqual => found != Ordering::Greater,
+            Asked::Greater => found == Ordering::Greater,
+            Asked::GreaterOrEqual => found != Ordering::Less,
+        }
+    }
+}
+
+/// The literal of a condition, of the type of its column.
+#[derive(Debug, Clone, PartialEq)]
+enum Literal {
+    Int(i64),
+    Double(f64),
+    Text(Vec<u8>),
+}
+
+/// A column compared with a literal.
+#[derive(Debug, Clone, PartialEq)]
+struct Condition {
+    column: String,
+    asked: Asked,
+    literal: Literal,
+}
+
+/// The conditions of a filter that are asked of the cells of each column block a scan reads; every one must hold.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CellFilter {
+    conditions: Vec<Condition>,
+}
+
+impl CellFilter {
+    /// Whether it asks nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.conditions.is_empty()
+    }
+
+    /// Takes in the conjunct `column op literal` of a filter over `schema`, when it can be asked of cells: a
+    /// comparison, but for `<>`, of a top-level column of integers, doubles or text with a literal of its type.
+    /// Anything else is left out, and with it the filter rules out fewer documents, never more.
+    pub fn push(&mut self, schema: &Schema, column: &str, op: Operator, literal: &ScalarValue) {
+        let Some(asked) = Asked::of(op) else { return };
+        let Ok(field) = schema.field_with_name(column) else { return };
+        let literal = match (field.data_type(), literal) {
+            (DataType::Int64, ScalarValue::Int64(Some(v))) => Literal::Int(*v),
+            (DataType::Float64, ScalarValue::Float64(Some(v))) => Literal::Double(*v),
+            (DataType::Utf8, ScalarValue::Utf8(Some(v))) => Literal::Text(v.as_bytes().to_vec()),
+            _ => return,
+        };
+        self.conditions.push(Condition { column: column.to_owned(), asked, literal });
+    }
+
+    /// Marks in `keep`, one mark for each document of `view`, those no condition rules out, and gives how many
+    /// they are; `None` when no condition could be asked of the block's columns, and then `keep` says nothing.
+    pub fn select(&self, view: &ColumnsView<'_>, keep: &mut Vec<bool>) -> Option<usize> {
+        keep.clear();
+        keep.resize(view.docs(), true);
+        let mut asked = false;
+        // The conditions on numbers first: they are read at a fixed stride, and a text is then compared only for
+        // the documents they left.
+        let texts = |condition: &&Condition| matches!(condition.literal, Literal::Text(_));
+        for condition in self.conditions.iter().filter(|c| !texts(c)) {
+            asked |= condition.ask(view, keep);
+        }
+        for condition in self.conditions.iter().filter(texts) {
+            asked |= condition.ask(view, keep);
+        }
+        asked.then(|| keep.iter().filter(|kept| **kept).count())
+    }
+}
+
+/// The little-endian integer of a cell of four or eight bytes.
+fn int_of(bytes: &[u8]) -> Option<i64> {
+    match bytes.len() {
+        8 => Some(i64::from_le_bytes(bytes.try_into().ok()?)),
+        4 => Some(i64::from(i32::from_le_bytes(bytes.try_into().ok()?))),
+        _ => None,
+    }
+}
+
+/// Rules out in `keep` the documents of a column of one fixed width whose value does not pass, and those without
+/// a value: NULL to SQL, which no comparison keeps. A column every document holds is read one value after another,
+/// without a look at which documents hold one.
+fn ask_fixed(fixed: &FixedCells<'_>, keep: &mut [bool], passes: impl Fn(&[u8]) -> bool) {
+    if fixed.held() == keep.len() {
+        for (kept, value) in keep.iter_mut().zip(fixed.values()) {
+            *kept &= passes(value);
+        }
+        return;
+    }
+    let mut values = fixed.values();
+    for (row, kept) in keep.iter_mut().enumerate() {
+        let found = fixed.holds(row).then(|| values.next()).flatten();
+        *kept &= found.is_some_and(&passes);
+    }
+}
+
+impl Condition {
+    /// Rules out in `keep` the documents of `view` whose cell does not pass; false when the block does not keep
+    /// the column in a way the condition can be asked of.
+    fn ask(&self, view: &ColumnsView<'_>, keep: &mut [bool]) -> bool {
+        match &self.literal {
+            Literal::Text(literal) => {
+                let Some(texts) = view.texts(&self.column) else { return false };
+                if texts.buffers().is_some() {
+                    // Kept as plain buffers: the text of a document is read at its place, and only for the
+                    // documents the conditions before left.
+                    for (row, kept) in keep.iter_mut().enumerate() {
+                        if *kept {
+                            let found = texts.cell(row);
+                            *kept = found.is_some_and(|text| {
+                                self.asked.passes(text.cmp(literal.as_slice()))
+                            });
+                        }
+                    }
+                    return true;
+                }
+                let mut values = texts.values();
+                for (row, kept) in keep.iter_mut().enumerate() {
+                    // A document without a value is NULL to SQL, which no comparison keeps.
+                    let found = texts.holds(row).then(|| values.next()).flatten();
+                    *kept &=
+                        found.is_some_and(|text| self.asked.passes(text.cmp(literal.as_slice())));
+                }
+                true
+            }
+            Literal::Int(literal) => {
+                let Some(fixed) = view.fixed(&self.column) else { return false };
+                if !matches!(fixed.kind(), types::INT64 | types::INT32) {
+                    return false;
+                }
+                let passes = |bytes: &[u8]| {
+                    int_of(bytes).is_some_and(|value| self.asked.passes(value.cmp(literal)))
+                };
+                ask_fixed(&fixed, keep, passes);
+                true
+            }
+            Literal::Double(literal) => {
+                let Some(fixed) = view.fixed(&self.column) else { return false };
+                // The double the decoder puts in the array: the value itself, or the integer as a double.
+                let read: fn(&[u8]) -> Option<f64> = match fixed.kind() {
+                    types::DOUBLE => |b| Some(f64::from_le_bytes(b.try_into().ok()?)),
+                    types::INT64 | types::INT32 => |b| int_of(b).map(|v| v as f64),
+                    _ => return false,
+                };
+                // SQL compares doubles by their total order.
+                let passes = |bytes: &[u8]| {
+                    read(bytes).is_some_and(|value| self.asked.passes(value.total_cmp(literal)))
+                };
+                ask_fixed(&fixed, keep, passes);
+                true
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use teseladb_bson::{Document, RawDoc};
+    use teseladb_columns::datatypes::Field;
+    use teseladb_keys::columns::{ColumnsBuilder, Pieces};
+
+    use super::*;
+
+    fn schema() -> Schema {
+        Schema::new(vec![
+            Field::new("n", DataType::Int64, true),
+            Field::new("amount", DataType::Float64, true),
+            Field::new("country", DataType::Utf8, true),
+        ])
+    }
+
+    /// Event `n`: its number, a country of three and, but for one in four, half its number as its amount.
+    fn event(n: i64) -> Document {
+        let doc = Document::new().with("n", n).with("country", ["ES", "FR", "PT"][n as usize % 3]);
+        if n % 4 == 0 { doc } else { doc.with("amount", n as f64 / 2.0) }
+    }
+
+    fn block(pieces: Pieces, docs: &[Document]) -> Vec<u8> {
+        let mut builder = ColumnsBuilder::with_pieces(pieces);
+        for doc in docs {
+            let bytes = doc.to_bytes().expect("a document");
+            builder.add(RawDoc::from_bytes(&bytes).expect("a document"));
+        }
+        builder.finish().expect("a block with columns")
+    }
+
+    fn filter(conditions: &[(&str, Operator, ScalarValue)]) -> CellFilter {
+        let mut filter = CellFilter::default();
+        for (column, op, literal) in conditions {
+            filter.push(&schema(), column, *op, literal);
+        }
+        filter
+    }
+
+    /// The numbers of the events of `payload` the filter keeps.
+    fn kept(
+        filter: &CellFilter,
+        payload: &[u8],
+        rows: std::ops::Range<usize>,
+    ) -> Option<Vec<usize>> {
+        let view = ColumnsView::parse(payload).expect("a block").rows(rows.clone());
+        let mut keep = Vec::new();
+        let count = filter.select(&view, &mut keep)?;
+        let rows: Vec<usize> =
+            rows.zip(&keep).filter(|(_, kept)| **kept).map(|(row, _)| row).collect();
+        assert_eq!(rows.len(), count);
+        Some(rows)
+    }
+
+    /// The reason of the filter: the documents a condition rules out are known from the cells, in a block kept as
+    /// the elements of a document as in one kept as plain buffers, whole or in the part of a run a scan took.
+    #[test]
+    fn the_conditions_rule_out_the_documents_sql_would() {
+        let docs: Vec<Document> = (0..40).map(event).collect();
+        let double = |v| ScalarValue::Float64(Some(v));
+        let text = |v: &str| ScalarValue::Utf8(Some(v.to_owned()));
+        for pieces in [Pieces::NONE, Pieces { typed: true, ..Pieces::NONE }] {
+            let payload = block(pieces, &docs);
+            // An amount over 15, of the documents that hold one: n over 30 and not a multiple of four.
+            let over = filter(&[("amount", Operator::Gt, double(15.0))]);
+            assert_eq!(kept(&over, &payload, 0..40), Some(vec![31, 33, 34, 35, 37, 38, 39]));
+            // And from Spain: n a multiple of three.
+            let both = filter(&[
+                ("amount", Operator::Gt, double(15.0)),
+                ("country", Operator::Eq, text("ES")),
+            ]);
+            assert_eq!(kept(&both, &payload, 0..40), Some(vec![33, 39]));
+            assert_eq!(kept(&both, &payload, 34..40), Some(vec![39]), "a part of a run");
+            assert_eq!(kept(&both, &payload, 10..20), Some(vec![]));
+            let ints = filter(&[
+                ("n", Operator::GtEq, ScalarValue::Int64(Some(5))),
+                ("n", Operator::Lt, ScalarValue::Int64(Some(8))),
+                ("country", Operator::LtEq, text("FR")),
+            ]);
+            assert_eq!(kept(&ints, &payload, 0..40), Some(vec![6, 7]));
+        }
+    }
+
+    /// SQL reads an integer of a column of doubles as the double it becomes, and compares doubles by their total
+    /// order: a NaN above every number.
+    #[test]
+    fn a_double_is_compared_as_sql_compares_it() {
+        let docs = vec![
+            Document::new().with("amount", 2.5),
+            Document::new().with("amount", f64::NAN),
+            Document::new().with("amount", -0.0),
+            Document::new().with("amount", 0.0),
+        ];
+        let payload = block(Pieces::NONE, &docs);
+        let double = |v| ScalarValue::Float64(Some(v));
+        let over = filter(&[("amount", Operator::Gt, double(1.0))]);
+        assert_eq!(kept(&over, &payload, 0..4), Some(vec![0, 1]), "a NaN is above every number");
+        let zero = filter(&[("amount", Operator::GtEq, double(0.0))]);
+        assert_eq!(kept(&zero, &payload, 0..4), Some(vec![0, 1, 3]), "-0 is below 0");
+        // Integers in a column of doubles.
+        let ints: Vec<Document> = (0..6_i64).map(|n| Document::new().with("amount", n)).collect();
+        let payload = block(Pieces::NONE, &ints);
+        assert_eq!(kept(&over, &payload, 0..6), Some(vec![2, 3, 4, 5]));
+    }
+
+    /// What cannot be asked of the cells is left to the plan: the filter then says nothing of the block.
+    #[test]
+    fn a_condition_that_cannot_be_asked_of_the_cells_rules_nothing_out() {
+        let docs: Vec<Document> = (0..8).map(event).collect();
+        let payload = block(Pieces::NONE, &docs);
+        // `<>`, a literal of another type than its column, a NULL and a column the schema does not have.
+        let left_out = filter(&[
+            ("n", Operator::NotEq, ScalarValue::Int64(Some(3))),
+            ("n", Operator::Gt, ScalarValue::Float64(Some(3.0))),
+            ("amount", Operator::Gt, ScalarValue::Float64(None)),
+            ("other", Operator::Gt, ScalarValue::Int64(Some(3))),
+        ]);
+        assert!(left_out.is_empty());
+        assert_eq!(kept(&left_out, &payload, 0..8), None);
+        // A column of several types in the block, and one the block does not keep.
+        let mixed: Vec<Document> = (0..4_i64)
+            .map(|n| {
+                let doc = Document::new().with("country", "ES");
+                if n == 2 { doc.with("n", "two") } else { doc.with("n", n) }
+            })
+            .collect();
+        let payload = block(Pieces::NONE, &mixed);
+        let on_n = filter(&[("n", Operator::Gt, ScalarValue::Int64(Some(1)))]);
+        assert_eq!(kept(&on_n, &payload, 0..4), None);
+        let on_amount = filter(&[("amount", Operator::Gt, ScalarValue::Float64(Some(1.0)))]);
+        assert_eq!(kept(&on_amount, &payload, 0..4), None);
+        // One condition that can be asked and one that cannot: the first still rules out.
+        let both = filter(&[
+            ("n", Operator::Gt, ScalarValue::Int64(Some(1))),
+            ("country", Operator::Eq, ScalarValue::Utf8(Some("ES".to_owned()))),
+        ]);
+        assert_eq!(kept(&both, &payload, 0..4), Some(vec![0, 1, 2, 3]));
+    }
+}

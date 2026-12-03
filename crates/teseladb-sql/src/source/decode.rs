@@ -247,6 +247,63 @@ impl BatchDecoder {
         Ok(())
     }
 
+    /// Adds the documents of a column block that `keep` marks, in their order, cell by cell: what a scan gives of a
+    /// block when the statement's filter, asked of its cells, ruled most of its documents out
+    /// ([`super::CellFilter`]). With a column of subdocuments it adds every document, as
+    /// [`BatchDecoder::push_columns`] does: the plan's filter rules the others out.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BatchDecoder::push_columns`].
+    pub fn push_columns_where(
+        &mut self,
+        view: &ColumnsView<'_>,
+        keep: &[bool],
+    ) -> Result<(), SourceError> {
+        let nested = |field: &FieldRef| matches!(field.data_type(), DataType::Struct(_));
+        if self.schema.fields().iter().any(nested) {
+            return self.push_columns(view);
+        }
+        // Every column is checked before any is added, so a refused block leaves the decoder as it was.
+        let mut keys = Vec::with_capacity(self.paths.len());
+        for (field, paths) in self.schema.fields().iter().zip(&self.paths) {
+            let Some(key) = paths.as_ref().and_then(|paths| paths.first()) else {
+                return Err(match field.name() == DOC_COLUMN {
+                    true => SourceError::WholeDocument,
+                    false => SourceError::NoColumn(field.name().clone()),
+                });
+            };
+            if view.cells(key).is_none() {
+                return Err(SourceError::NoColumn(key.replace('\0', ".")));
+            }
+            keys.push(key);
+        }
+        let kept = || keep.iter().enumerate().filter(|(_, kept)| **kept).map(|(row, _)| row);
+        for (values, key) in self.columns.iter_mut().zip(keys) {
+            // Each value kept is read at its place, without a look at the others, where the block keeps the
+            // column so; a column kept another way is walked whole.
+            if let Some(fixed) = view.fixed(key) {
+                for row in kept() {
+                    self.mismatches += push(values, fixed.cell(row)).mismatches;
+                }
+                continue;
+            }
+            if let Some(texts) = view.texts(key).filter(|texts| texts.buffers().is_some()) {
+                for row in kept() {
+                    let text = texts.cell(row).and_then(|text| std::str::from_utf8(text).ok());
+                    self.mismatches += push(values, text.map(RawValue::String)).mismatches;
+                }
+                continue;
+            }
+            let cells = view.cells(key).into_iter().flatten();
+            for (cell, _) in cells.zip(keep).filter(|(_, kept)| **kept) {
+                self.mismatches += push(values, cell).mismatches;
+            }
+        }
+        self.rows += kept().count();
+        Ok(())
+    }
+
     /// The batch of the rows gathered; the decoder starts again empty.
     pub fn finish(&mut self) -> Result<RecordBatch, SourceError> {
         let fields: Vec<FieldRef> = self.schema.fields().iter().cloned().collect();

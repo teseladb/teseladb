@@ -190,6 +190,42 @@ fn a_column_block_becomes_a_batch_without_a_document_decoded_and_only_the_statem
     assert_eq!(asked[0].want, Some(vec!["total".to_owned(), "country".to_owned()]));
 }
 
+/// The conditions of the statement's filter that compare a column with a literal are asked of the cells of each
+/// column block. A block they leave no document of gives no row, and one they leave few of gives those alone; one
+/// they leave many of goes to its arrays whole, and the plan's filter rules the others out there.
+#[test]
+fn a_column_block_gives_only_the_documents_the_filters_conditions_keep() {
+    let blocks =
+        || vec![Part { pieces: vec![block(0, 100), block(100, 200)], examined: 200, next: None }];
+    let totals = |scan: &mut TableScan| -> Vec<i64> {
+        run(scan)
+            .iter()
+            .flat_map(|batch| {
+                let totals = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                totals.iter().flatten().collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    // One document of two hundred: the first block gives no row and the second gives that one.
+    let one = [col("total").eq(lit(150_i64)), col("country").eq(lit("ES"))];
+    let (mut scan, _) = scan_of(blocks(), &["total", "country"], &one, None, None);
+    assert_eq!(totals(&mut scan), vec![150]);
+    assert_eq!(scan.stats().documents_decoded(), 0);
+    assert_eq!(scan.stats().column_blocks(), 2);
+    // None at all: an odd total is from France.
+    let none = [col("total").eq(lit(151_i64)), col("country").eq(lit("ES"))];
+    let (mut scan, _) = scan_of(blocks(), &["total", "country"], &none, None, None);
+    assert_eq!(totals(&mut scan), Vec::<i64>::new());
+    // Half of them: every document of the blocks comes, for the plan's filter to choose.
+    let half = [col("country").eq(lit("ES"))];
+    let (mut scan, _) = scan_of(blocks(), &["total", "country"], &half, None, None);
+    assert_eq!(totals(&mut scan), (0..200).collect::<Vec<_>>());
+    // A condition the cells cannot answer rules nothing out.
+    let other = [col("total").not_eq(lit(150_i64))];
+    let (mut scan, _) = scan_of(blocks(), &["total", "country"], &other, None, None);
+    assert_eq!(totals(&mut scan).len(), 200);
+}
+
 #[test]
 fn the_documents_of_a_part_are_decoded_one_by_one_beside_its_column_blocks() {
     let (mut scan, _) = scan_of(
