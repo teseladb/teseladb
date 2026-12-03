@@ -1,4 +1,4 @@
-use teseladb_bson::{Document, Value};
+use teseladb_bson::{Document, RawValue, Value, types};
 
 use super::*;
 
@@ -89,6 +89,59 @@ fn a_block_checked_at_its_read_opens_again_with_the_same_values_and_only_its_fra
     damaged[n_values] = 0x7E;
     assert!(ColumnsView::parse(&damaged).is_err());
     assert!(ColumnsView::checked(&damaged).is_ok());
+}
+
+/// A plain column whose values are all of one type of fixed width gives them at a fixed stride, without reading each
+/// element (025 campaign, cycle 2: the cells' iterator and the element reader took half of a scan's CPU). A column of
+/// several types, of texts or of another width gives none, and its cells are read one by one as before.
+#[test]
+fn a_column_of_one_fixed_width_type_gives_its_values_at_a_stride() {
+    let docs: Vec<Document> = (0..23_i64)
+        .map(|n| {
+            let d = Document::new().with("n", n).with("when", Value::DateTime(1_000 + n));
+            let d = if n % 4 == 0 { d } else { d.with("amount", n as f64 * 0.5) };
+            let d = d.with("small", Value::Int32(n as i32)).with("name", format!("u{n}"));
+            d.with("mixed", if n % 2 == 0 { Value::Int64(n) } else { Value::Double(n as f64) })
+        })
+        .collect();
+    let payload = built(&docs).expect("a block");
+    let view = ColumnsView::checked(&payload).expect("a block that reads");
+    for (name, kind, width) in [
+        ("n", types::INT64, 8),
+        ("when", types::DATE_TIME, 8),
+        ("amount", types::DOUBLE, 8),
+        ("small", types::INT32, 4),
+    ] {
+        let fixed = view.fixed(name).unwrap_or_else(|| panic!("{name} is of one fixed width"));
+        assert_eq!((fixed.kind(), fixed.docs()), (kind, 23), "{name}");
+        // The same values, in the same rows, as the cells give.
+        let mut values = fixed.values();
+        let by_stride: Vec<Option<Vec<u8>>> =
+            (0..23).map(|row| fixed.holds(row).then(|| values.next().unwrap().to_vec())).collect();
+        assert!(values.next().is_none(), "{name} has no value left");
+        let by_cell: Vec<Option<Vec<u8>>> = view
+            .cells(name)
+            .unwrap()
+            .map(|cell| {
+                cell.map(|v| match v {
+                    RawValue::Int64(x) | RawValue::DateTime(x) => x.to_le_bytes().to_vec(),
+                    RawValue::Double(x) => x.to_le_bytes().to_vec(),
+                    RawValue::Int32(x) => x.to_le_bytes().to_vec(),
+                    other => panic!("{other:?}"),
+                })
+            })
+            .collect();
+        assert_eq!(by_stride, by_cell, "{name}");
+        assert!(by_stride.iter().flatten().all(|v| v.len() == width), "{name}");
+    }
+    assert_eq!(
+        view.fixed("amount").unwrap().values().count(),
+        17,
+        "a quarter of the rows hold no amount"
+    );
+    for name in ["mixed", "name", "absent"] {
+        assert!(view.fixed(name).is_none(), "{name} is not of one fixed width");
+    }
 }
 
 #[test]

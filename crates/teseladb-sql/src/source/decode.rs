@@ -7,7 +7,7 @@
 use std::fmt;
 use std::rc::Rc;
 
-use teseladb_bson::{RawDoc, RawValue};
+use teseladb_bson::{RawDoc, RawValue, types};
 use teseladb_columns::array::{
     ArrayRef, BinaryBuilder, BooleanArray, Decimal128Array, FixedSizeBinaryArray, Float64Array,
     Int64Array, ListArray, RecordBatch, RecordBatchOptions, StringBuilder, StructArray,
@@ -15,7 +15,7 @@ use teseladb_columns::array::{
 };
 use teseladb_columns::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
-use teseladb_keys::columns::{ColumnsView, path_key};
+use teseladb_keys::columns::{ColumnsView, FixedCells, path_key};
 
 use super::leaf_paths;
 use crate::schema::DOC_COLUMN;
@@ -228,7 +228,12 @@ fn push_cells<'a>(
         valid.extend_from_slice(&some);
         return some;
     }
-    let cells = view.cells(&path_key(steps)).into_iter().flatten();
+    let key = path_key(steps);
+    // A column of one fixed-width type is read at its stride, without reading each element.
+    if let Some(some) = view.fixed(&key).and_then(|fixed| push_fixed(values, &fixed)) {
+        return some;
+    }
+    let cells = view.cells(&key).into_iter().flatten();
     cells
         .map(|cell| {
             let pushed = push(values, cell);
@@ -236,6 +241,53 @@ fn push_cells<'a>(
             pushed.some
         })
         .collect()
+}
+
+/// Adds a block's column of one fixed-width type to `values`, when its type is one the column takes as it is (a
+/// double, an integer, a date; an integer into a double as [`float64_of`] converts it): each value comes from its
+/// bytes, at the column's stride. For each document, whether it gave a value. `None` when the column's values need
+/// the conversion of [`push`], which then reads them one by one.
+fn push_fixed(values: &mut Values, fixed: &FixedCells<'_>) -> Option<Vec<bool>> {
+    fn eight(bytes: &[u8]) -> [u8; 8] {
+        bytes.try_into().expect("a value of eight bytes")
+    }
+    fn four(bytes: &[u8]) -> [u8; 4] {
+        bytes.try_into().expect("a value of four bytes")
+    }
+    fn fill<T>(
+        out: &mut Vec<Option<T>>,
+        fixed: &FixedCells<'_>,
+        read: impl Fn(&[u8]) -> T,
+    ) -> Vec<bool> {
+        let docs = fixed.docs();
+        let mut held = fixed.values();
+        out.reserve(docs);
+        (0..docs)
+            .map(|row| {
+                let value = fixed.holds(row).then(|| held.next().map(&read)).flatten();
+                let some = value.is_some();
+                out.push(value);
+                some
+            })
+            .collect()
+    }
+    Some(match (values, fixed.kind()) {
+        (Values::Float64(v), types::DOUBLE) => fill(v, fixed, |b| f64::from_le_bytes(eight(b))),
+        (Values::Float64(v), types::INT64) => {
+            fill(v, fixed, |b| i64::from_le_bytes(eight(b)) as f64)
+        }
+        (Values::Float64(v), types::INT32) => {
+            fill(v, fixed, |b| f64::from(i32::from_le_bytes(four(b))))
+        }
+        (Values::Int64(v), types::INT64) => fill(v, fixed, |b| i64::from_le_bytes(eight(b))),
+        (Values::Int64(v), types::INT32) => {
+            fill(v, fixed, |b| i64::from(i32::from_le_bytes(four(b))))
+        }
+        (Values::Timestamp(v), types::DATE_TIME) => {
+            fill(v, fixed, |b| i64::from_le_bytes(eight(b)))
+        }
+        _ => return None,
+    })
 }
 
 /// The values of a top-level column.

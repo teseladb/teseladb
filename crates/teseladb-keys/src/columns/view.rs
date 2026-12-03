@@ -65,6 +65,56 @@ pub struct Cells<'a> {
     docs: usize,
 }
 
+/// The values of a plain column that are all of one type of fixed width (a double, a 64-bit or 32-bit integer, a
+/// date), as the block keeps them: each element is its type, an empty name and the value's bytes, so the values sit
+/// at a fixed stride and are read without the element reader. [`ColumnsView::fixed`] gives it.
+#[derive(Clone, Copy, Debug)]
+pub struct FixedCells<'a> {
+    present: &'a [u8],
+    docs: usize,
+    kind: u8,
+    width: usize,
+    /// The elements, one after another.
+    elements: &'a [u8],
+}
+
+/// The bytes of an element before its value: its type and its empty name.
+const ELEMENT_HEAD: usize = 2;
+
+impl<'a> FixedCells<'a> {
+    /// The BSON type of every value.
+    #[must_use]
+    pub fn kind(&self) -> u8 {
+        self.kind
+    }
+
+    /// The documents of the block.
+    #[must_use]
+    pub fn docs(&self) -> usize {
+        self.docs
+    }
+
+    /// Whether document `row` holds a value.
+    #[must_use]
+    pub fn holds(&self, row: usize) -> bool {
+        self.present[row / 8] & (1 << (row % 8)) != 0
+    }
+
+    /// The little-endian bytes of each value present, in the order of their documents.
+    pub fn values(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+        self.elements.chunks_exact(ELEMENT_HEAD + self.width).map(|e| &e[ELEMENT_HEAD..])
+    }
+}
+
+/// The width of a value of BSON type `kind`, for the types whose values all take the same bytes.
+fn fixed_width(kind: u8) -> Option<usize> {
+    match kind {
+        types::DOUBLE | types::INT64 | types::DATE_TIME => Some(8),
+        types::INT32 => Some(4),
+        _ => None,
+    }
+}
+
 impl<'a> Iterator for Cells<'a> {
     type Item = Option<RawValue<'a>>;
 
@@ -236,6 +286,32 @@ impl<'a> ColumnsView<'a> {
             Some(column) => Self::cells_of(column, missing),
             None => self.path_missing(name).then_some(missing),
         }
+    }
+
+    /// The values of top-level field `name` at a fixed stride, when the block keeps them in a plain column and they
+    /// are all of one type of fixed width: one look at the type of each element, and no element is read. `None` for
+    /// any other column (several types, texts, a dictionary, a nested path, a field without column), whose values
+    /// [`ColumnsView::cells`] gives one by one.
+    #[must_use]
+    pub fn fixed(&self, name: &str) -> Option<FixedCells<'a>> {
+        let Column::Plain { present, values } = Self::find(&self.fields, name)? else {
+            return None;
+        };
+        let bytes = values.as_bytes();
+        // A document: its length in four bytes, its elements and a closing zero.
+        let elements = bytes.get(4..bytes.len().checked_sub(1)?)?;
+        let kind = *elements.first()?;
+        let stride = ELEMENT_HEAD + fixed_width(kind)?;
+        let whole = elements.len().is_multiple_of(stride)
+            && elements.len() / stride == held(present)
+            && elements.chunks_exact(stride).all(|e| e[0] == kind && e[1] == 0);
+        whole.then_some(FixedCells {
+            present,
+            docs: self.docs,
+            kind,
+            width: stride - ELEMENT_HEAD,
+            elements,
+        })
     }
 
     /// The cells of `column`, from `missing`'s.

@@ -91,6 +91,52 @@ fn a_block_of_columns_becomes_arrays_without_reading_its_documents() {
     assert_eq!(decoder_mismatches(&source, &view), 0);
 }
 
+/// The numbers and dates of a block come out the same whether its columns are read at their stride (every value of
+/// one fixed-width type, 025 campaign cycle 2) or cell by cell (several types in a column), and the same as the
+/// documents give: with rows that hold no value, a 32-bit integer in a 64-bit column and an integer in a double one.
+#[test]
+fn a_blocks_numbers_and_dates_are_the_documents_whichever_way_their_column_is_read() {
+    let source = source(TableKind::Collection);
+    let projection = index_of(&source, &["total", "price", "at"]);
+    let rows = |shape: fn(i64) -> Document| -> Vec<Vec<u8>> {
+        (0..37).map(|n| shape(n).to_bytes().unwrap()).collect()
+    };
+    let shapes: [(&str, fn(i64) -> Document); 4] = [
+        ("every value of its column's type", doc),
+        ("rows without a value", |n| {
+            let d = Document::new().with("_id", Value::ObjectId([n as u8; 12]));
+            let d = if n % 3 == 0 { d } else { d.with("total", n) };
+            let d = if n % 5 == 0 { d } else { d.with("price", n as f64 * 1.25) };
+            if n % 7 == 0 { d } else { d.with("at", Value::DateTime(9_000 + n)) }
+        }),
+        ("a narrower integer and an integer for a double", |n| {
+            doc(n).with("total", Value::Int32(n as i32)).with("price", Value::Int64(n * 3))
+        }),
+        ("several types in a column", |n| {
+            let d = doc(n)
+                .with("total", if n % 2 == 0 { Value::Int64(n) } else { Value::Int32(n as i32) });
+            d.with("price", if n % 2 == 0 { Value::Double(n as f64) } else { Value::from("many") })
+        }),
+    ];
+    for (what, shape) in shapes {
+        let docs = rows(shape);
+        let mut builder = ColumnsBuilder::default();
+        for bytes in &docs {
+            builder.add(RawDoc::from_bytes(bytes).unwrap());
+        }
+        let payload = builder.finish().expect("a column block");
+        let view = ColumnsView::checked(&payload).unwrap();
+        let mut by_columns = BatchDecoder::new(source.schema(), Some(&projection));
+        by_columns.push_columns(&view).unwrap();
+        let mut by_rows = BatchDecoder::new(source.schema(), Some(&projection));
+        for bytes in &docs {
+            by_rows.push_stored_row(bytes).unwrap();
+        }
+        assert_eq!(by_columns.mismatches(), by_rows.mismatches(), "{what}");
+        assert_eq!(by_columns.finish().unwrap(), by_rows.finish().unwrap(), "{what}");
+    }
+}
+
 fn decoder_mismatches(source: &CollectionSource, view: &ColumnsView<'_>) -> u64 {
     let mut decoder = BatchDecoder::new(source.schema(), None);
     let _ = decoder.push_columns(view);
