@@ -9,9 +9,10 @@ use std::rc::Rc;
 
 use teseladb_columns::array::{Array, ArrayRef, BooleanArray, UInt32Array, new_null_array};
 use teseladb_columns::compute::select::coalesce::BatchCoalescer;
-use teseladb_columns::compute::{concat_batches, interleave_record_batch, take_record_batch};
+use teseladb_columns::compute::{concat_batches, interleave_record_batch, take, take_record_batch};
 use teseladb_columns::datatypes::{Field, FieldRef, Schema, SchemaRef};
 use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
+use teseladb_sqlplan::common::tree_node::{Transformed, TreeNode};
 use teseladb_sqlplan::common::utils::memory::RecordBatchMemoryCounter;
 use teseladb_sqlplan::common::{Result, SqlError};
 
@@ -21,6 +22,7 @@ use crate::error;
 use crate::error::Invariant;
 use crate::operator::{Batch, InputId, Inputs, Operator, StatementEnv, Step};
 use crate::physical_expr::PhysicalExpr;
+use crate::physical_expr::expressions::Column;
 
 const LEFT: InputId = InputId(0);
 const RIGHT: InputId = InputId(1);
@@ -30,10 +32,13 @@ const RIGHT: InputId = InputId(1);
 pub struct NestedLoopJoin {
     kind: JoinType,
     right_schema: SchemaRef,
-    /// The left columns and the right ones, which the condition reads.
-    pair_schema: SchemaRef,
     schema: SchemaRef,
     filter: Option<Rc<dyn PhysicalExpr>>,
+    /// Which columns of the pairs the condition reads: only those are gathered for every pair.
+    read: Vec<bool>,
+    /// The columns of the pairs, the left ones then the right ones, as the condition is given them: each may be
+    /// null, as the ones it does not read are.
+    candidate_schema: SchemaRef,
     right: Vec<RecordBatch>,
     /// The bytes of the buffers the right batches keep, each buffer once: batches of one input (the slices of a
     /// batch an operator gives in steps) share their buffers.
@@ -42,6 +47,43 @@ pub struct NestedLoopJoin {
     pending: Option<(Batch, usize)>,
     out: Option<BatchCoalescer>,
     flushed: bool,
+}
+
+/// Which of the `columns` columns of the pairs the condition `filter` reads.
+fn read_by(filter: &Rc<dyn PhysicalExpr>, columns: usize) -> Result<Vec<bool>> {
+    let mut read = vec![false; columns];
+    Rc::clone(filter).transform_down(|expr| {
+        if let Some(slot) =
+            expr.downcast_ref::<Column>().and_then(|column| read.get_mut(column.index()))
+        {
+            *slot = true;
+        }
+        Ok(Transformed::no(expr))
+    })?;
+    Ok(read)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The values this thread's joins gathered for pairs whose condition was not decided yet ([`gathered`]).
+    static GATHERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The columns of `side` for the pairs of rows `index`: those the condition reads (`read`) with the values of
+/// their rows, the others without any value, which nobody reads before the condition decides.
+fn gathered(side: &RecordBatch, index: &UInt32Array, read: &[bool]) -> Result<Vec<ArrayRef>> {
+    side.columns()
+        .iter()
+        .zip(read)
+        .map(|(column, read)| {
+            if !*read {
+                return Ok(new_null_array(column.data_type(), index.len()));
+            }
+            #[cfg(test)]
+            GATHERED.with(|values| values.set(values.get() + index.len() as u64));
+            Ok(take(column.as_ref(), index, None)?)
+        })
+        .collect()
 }
 
 impl NestedLoopJoin {
@@ -68,6 +110,17 @@ impl NestedLoopJoin {
                 .map(|field| Rc::new(Field::new(field.name(), field.data_type().clone(), true))),
         );
         let pair_schema = Rc::new(Schema::new(fields));
+        let read = match &filter {
+            Some(filter) => read_by(filter, pair_schema.fields().len())?,
+            None => Vec::new(),
+        };
+        let candidate_schema = Rc::new(Schema::new(
+            pair_schema
+                .fields()
+                .iter()
+                .map(|field| Field::new(field.name(), field.data_type().clone(), true))
+                .collect::<Vec<_>>(),
+        ));
         // A semi or an anti join gives the left rows alone.
         let schema = if matches!(kind, JoinType::Semi | JoinType::Anti) {
             Rc::clone(&left)
@@ -77,9 +130,10 @@ impl NestedLoopJoin {
         Ok(Self {
             kind,
             right_schema: right,
-            pair_schema,
             schema,
             filter,
+            read,
+            candidate_schema,
             right: Vec::new(),
             right_held: RecordBatchMemoryCounter::new(),
             built: None,
@@ -102,11 +156,14 @@ impl NestedLoopJoin {
                 UInt32Array::from_iter_values((0..rows).flat_map(|_| 0..right_rows as u32));
             let mask = match &self.filter {
                 Some(filter) => {
-                    let mut columns = take_record_batch(left, &left_index)?.columns().to_vec();
-                    columns
-                        .extend(take_record_batch(built, &right_index)?.columns().iter().cloned());
+                    // Only the columns the condition reads are gathered for every pair. The others, the texts
+                    // of a side among them, are gathered below for the pairs it admits: with a right side of
+                    // ten rows that is a tenth of the copies when every left row finds one match.
+                    let (left_read, right_read) = self.read.split_at(left.num_columns());
+                    let mut columns = gathered(left, &left_index, left_read)?;
+                    columns.extend(gathered(built, &right_index, right_read)?);
                     let candidates = RecordBatch::try_new_with_options(
-                        self.pair_schema.clone(),
+                        self.candidate_schema.clone(),
                         columns,
                         &RecordBatchOptions::new().with_row_count(Some(left_index.len())),
                     )?;
@@ -357,6 +414,89 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    /// The condition of a join decides every pair of its rows, and was given for each every column of both sides:
+    /// the texts of a row copied once for each row of the other side, most of them for pairs the condition then
+    /// refused (`take` of texts, a quarter of the CPU of a join of a million rows with ten: 025 campaign, profiled
+    /// pass t2-all). Only the columns the condition reads are gathered for every pair.
+    #[test]
+    fn only_the_columns_the_condition_reads_are_gathered_for_every_pair() -> Result<()> {
+        use teseladb_columns::array::StringArray;
+        use teseladb_sqlplan::expr::Operator;
+
+        use crate::physical_expr::expressions::binary;
+
+        let left_schema = Rc::new(Schema::new(vec![
+            Field::new("score", DataType::Int64, false),
+            Field::new("tag", DataType::Utf8, false),
+        ]));
+        let right_schema = Rc::new(Schema::new(vec![
+            Field::new("lo", DataType::Int64, false),
+            Field::new("hi", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+        let scores: ArrayRef = Rc::new(Int64Array::from_iter_values(0..100));
+        let tags: ArrayRef =
+            Rc::new(StringArray::from_iter_values((0..100).map(|n| format!("t{n}"))));
+        let left =
+            RecordBatch::try_new(Rc::clone(&left_schema), vec![scores, tags]).expect("a batch");
+        let lows: ArrayRef = Rc::new(Int64Array::from_iter_values((0..10).map(|n| n * 10)));
+        let highs: ArrayRef = Rc::new(Int64Array::from_iter_values((0..10).map(|n| n * 10 + 10)));
+        let names: ArrayRef =
+            Rc::new(StringArray::from_iter_values((0..10).map(|n| format!("g{n}"))));
+        let right = RecordBatch::try_new(Rc::clone(&right_schema), vec![lows, highs, names])
+            .expect("a batch");
+        // score >= lo AND score < hi, over the columns of the pairs: score, tag, lo, hi, name.
+        let pairs = Schema::new(
+            left_schema
+                .fields()
+                .iter()
+                .chain(right_schema.fields().iter())
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        let column =
+            |name: &str, index| -> Rc<dyn PhysicalExpr> { Rc::new(Column::new(name, index)) };
+        let from = binary(column("score", 0), Operator::GtEq, column("lo", 2), &pairs)?;
+        let under = binary(column("score", 0), Operator::Lt, column("hi", 3), &pairs)?;
+        let condition = binary(from, Operator::And, under, &pairs)?;
+        let mut join =
+            NestedLoopJoin::try_new(JoinType::Inner, left_schema, right_schema, Some(condition))?;
+        let mut inputs = Inputs::new(2);
+        inputs.push(RIGHT, right);
+        inputs.finish(RIGHT);
+        inputs.push(LEFT, left);
+        inputs.finish(LEFT);
+
+        GATHERED.with(|values| values.set(0));
+        let env = env();
+        let mut out = Vec::new();
+        loop {
+            match join.step(&mut Budget::unlimited(), &mut inputs, &env) {
+                Step::Output(batch) => out.push(batch),
+                Step::Done => break,
+                Step::Yield => {}
+                other => panic!("{other:?}"),
+            }
+        }
+
+        // A thousand pairs, three columns read of five.
+        assert_eq!(GATHERED.with(std::cell::Cell::get), 3_000);
+        // Every score in its segment, with the texts of both rows.
+        let rows: usize = out.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 100);
+        for batch in &out {
+            let scores = batch.column(0).as_any().downcast_ref::<Int64Array>().expect("scores");
+            let tags = batch.column(1).as_any().downcast_ref::<StringArray>().expect("tags");
+            let names = batch.column(4).as_any().downcast_ref::<StringArray>().expect("names");
+            for row in 0..batch.num_rows() {
+                let score = scores.value(row);
+                assert_eq!(tags.value(row), format!("t{score}"));
+                assert_eq!(names.value(row), format!("g{}", score / 10));
+            }
+        }
+        Ok(())
     }
 
     #[test]
