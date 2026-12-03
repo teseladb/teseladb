@@ -680,6 +680,34 @@ thread_local! {
     static KEPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The build rows this thread's joins gave by walking the batches of every partition ([`gathered_from_many`]).
+    static FROM_MANY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, the build rows of an output gathered from the batches of every partition.
+#[inline]
+fn gathered_from_many(rows: usize) {
+    #[cfg(test)]
+    FROM_MANY.with(|many| many.set(many.get() + rows as u64));
+    #[cfg(not(test))]
+    let _ = rows;
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The matches this thread's joins walked one by one, a probe row and a build row each ([`walked`]).
+    static WALKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, a match walked on its own: listed as a candidate, then as a pair, then gathered.
+#[inline]
+fn walked() {
+    #[cfg(test)]
+    WALKED.with(|walked| walked.set(walked.get() + 1));
+}
+
 /// Counts, in the tests, the probe rows a join keeps for their partitions until the probe side ends.
 #[inline]
 fn kept_for_later(rows: usize) {
@@ -864,13 +892,25 @@ mod tests {
             rows
         };
         // 200,000 build rows: tables of some 7 MiB.
+        FROM_MANY.with(|many| many.set(0));
+        WALKED.with(|walked| walked.set(0));
         let (rows, kept) = joined(200_000, PROBED);
         assert_eq!(rows, pairs(200_000));
         assert_eq!(kept, PROBED as u64, "probe rows kept by partition");
-        // 2,000 build rows are in the cache: every batch is probed as it comes.
+        // Each key of the build side is of one row: the table says the build row of every probe row of a
+        // partition, and no match is walked on its own.
+        assert_eq!(WALKED.with(|walked| walked.replace(0)), 0, "matches walked one by one");
+        // The rows of a partition find their build rows in its one batch: they are taken from it.
+        assert_eq!(
+            FROM_MANY.with(|many| many.replace(0)),
+            0,
+            "build rows gathered from every batch"
+        );
+        // 2,000 build rows are in the cache: every batch is probed as it comes, its rows in every partition.
         let (rows, kept) = joined(2_000, PROBED);
         assert_eq!(rows, pairs(2_000));
         assert_eq!(kept, 0, "probe rows kept by partition");
+        assert!(FROM_MANY.with(std::cell::Cell::get) > 0);
     }
 
     #[test]

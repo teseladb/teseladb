@@ -1,6 +1,8 @@
 //! The probe side of the hash join: each row looks up its key, the pairs become output batches, and the rows of the
 //! build side without a match are given at the end for the outer kinds.
 
+use teseladb_columns::compute::take;
+
 use super::*;
 use crate::error::Invariant;
 
@@ -10,8 +12,17 @@ impl HashJoin {
         probe: &RecordBatch,
         pairs: &[(u32, Option<BuildRef>)],
     ) -> Result<Batch> {
-        let probe_rows = UInt32Array::from(pairs.iter().map(|(row, _)| *row).collect::<Vec<_>>());
-        let probe_side = take_record_batch(probe, &probe_rows)?;
+        // Every probe row once and in its order, as when each finds the one build row of its key: the batch is
+        // given as it is, with no copy of its rows.
+        let whole = pairs.len() == probe.num_rows()
+            && pairs.iter().enumerate().all(|(at, (row, _))| *row as usize == at);
+        let probe_side = match whole {
+            true => probe.clone(),
+            false => {
+                let rows = UInt32Array::from(pairs.iter().map(|(row, _)| *row).collect::<Vec<_>>());
+                take_record_batch(probe, &rows)?
+            }
+        };
         if matches!(self.kind, JoinType::Semi | JoinType::Anti) {
             return Ok(RecordBatch::try_new_with_options(
                 self.schema.clone(),
@@ -90,6 +101,14 @@ impl HashJoin {
     ) -> Result<Option<Resume>> {
         let probe_keys = self.probe_keys().to_vec();
         let (keys, hashes, valid) = self.keys_of(batch, &probe_keys)?;
+        if let (Some(index), true) = (only, from.is_none())
+            && self.kind == JoinType::Inner
+            && self.filter.is_none()
+            && self.chunk_probe.is_none()
+            && self.probe_unique(batch, index, (&keys, &hashes, &valid), budget)?
+        {
+            return Ok(None);
+        }
         let semi_like = matches!(self.kind, JoinType::Semi | JoinType::Anti);
         let marks_build = self.marks_build();
         // A semi or anti join without a condition that probes with its left rows needs one match of a row, not all of
@@ -135,6 +154,7 @@ impl HashJoin {
                     stop = Some((row, entry));
                     break;
                 }
+                walked();
                 candidates.push((row as u32, index, entry));
                 if first_only || alone {
                     break;
@@ -291,6 +311,62 @@ impl HashJoin {
         Ok(())
     }
 
+    /// The probe of an inner join without a condition against one partition whose build rows are in one batch and
+    /// whose table keeps each key beside its chain, when every chain the batch finds is of one row, as the keys of
+    /// the table a foreign key names are. The table alone says the build row of each probe row: the pairs are the
+    /// rows that found one, in their order, the probe batch is given as it is when all did, and the build columns
+    /// are taken from the partition's batch. `false`, with nothing done, when it is not such a probe: a chain of
+    /// several rows, a table that keeps its keys apart, or a budget that does not pay for the batch. Walked row by
+    /// row and pair by pair, such a probe took 8.4 ns a probe row to find its pairs, 2.4 to list them and 5.3 to
+    /// give them, of the 28.8 of the join (example `join_floor`).
+    fn probe_unique(
+        &mut self,
+        batch: &RecordBatch,
+        index: usize,
+        (keys, hashes, valid): (&Rows, &[u64], &[bool]),
+        budget: &mut Budget,
+    ) -> Result<bool> {
+        let part = &self.parts[index];
+        let (Table::Inline { table, bytes }, [build]) = (&part.table, part.batches.as_slice())
+        else {
+            return Ok(false);
+        };
+        let rows = batch.num_rows();
+        if rows as u64 > budget.remaining().max(1) {
+            return Ok(false);
+        }
+        let mut found: Vec<u32> = Vec::with_capacity(rows);
+        let mut entries: Vec<u32> = Vec::with_capacity(rows);
+        for row in (0..rows).filter(|&row| valid[row]) {
+            let key = inline_key(keys.row(row).data(), *bytes);
+            if let Some(slot) = table.find(hashes[row], |slot| slot.key == key) {
+                if !slot.alone {
+                    return Ok(false);
+                }
+                found.push(row as u32);
+                entries.push(slot.head);
+            }
+        }
+        budget.charge_units(entries.len() as u64);
+        if entries.is_empty() {
+            return Ok(true);
+        }
+        let pairs = entries.len();
+        let probe_side = match pairs == rows {
+            true => batch.columns().to_vec(),
+            false => take_record_batch(batch, &UInt32Array::from(found))?.columns().to_vec(),
+        };
+        let entries = UInt32Array::from(entries);
+        let build_side = build
+            .columns()
+            .iter()
+            .map(|column| Ok(take(column.as_ref(), &entries, None)?))
+            .collect::<Result<Vec<_>>>()?;
+        let out = self.assemble(&self.schema, probe_side, build_side, pairs)?;
+        self.push_out(out)?;
+        Ok(true)
+    }
+
     pub(super) fn push_out(&mut self, batch: Batch) -> Result<()> {
         let coalescer = self.out.as_mut().invariant("no coalescer")?;
         coalescer.push_batch(batch)?;
@@ -356,6 +432,21 @@ fn build_columns(
     parts: &[Part],
     refs: impl Iterator<Item = Option<BuildRef>>,
 ) -> Result<Vec<ArrayRef>> {
+    let refs: Vec<Option<BuildRef>> = refs.collect();
+    // Every row from one batch, as when a partition is joined on its own and keeps its build rows in one: its
+    // columns are taken from that batch, with no walk over the batches of every partition.
+    let one = refs.first().copied().flatten().filter(|&(part, batch, _)| {
+        refs.iter().all(|build| matches!(build, Some((p, b, _)) if (*p, *b) == (part, batch)))
+    });
+    if let Some((part, batch, _)) = one {
+        let rows = UInt32Array::from_iter_values(refs.iter().flatten().map(|&(_, _, row)| row));
+        let batch = &parts[part].batches[batch as usize];
+        return (0..schema.fields().len())
+            .map(|column| Ok(take(batch.column(column).as_ref(), &rows, None)?))
+            .collect();
+    }
+    gathered_from_many(refs.len());
+    let refs = refs.into_iter();
     // Where the batches of each partition start among those of all of them. One more source, of a single null row,
     // stands for the missing build rows.
     let mut offsets = Vec::with_capacity(parts.len());
