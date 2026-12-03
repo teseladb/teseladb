@@ -112,6 +112,30 @@ impl<T: ByteArrayType> GenericByteBuilder<T> {
         self.offsets_builder.push(self.next_offset());
     }
 
+    /// Appends the values that follow one another in `bytes` from `start` on, each ending where `ends` says: a
+    /// little-endian `u32` for each value, counted from the start of `bytes`, none before the one before it. The
+    /// bytes are copied once and each offset is an end moved to its place, without a look at any value: what a
+    /// column kept as plain buffers gives (TeselaDB, 010 FR-033).
+    ///
+    /// # Panics
+    ///
+    /// Panics for the same reasons as [`Self::append_value`], and when `ends` is not a whole number of ends or one
+    /// is before `start` or past `bytes`.
+    pub fn append_values_ending(&mut self, bytes: &[u8], ends: &[u8], start: usize) {
+        let (ends, rest) = ends.as_chunks::<4>();
+        assert!(rest.is_empty(), "an end is four bytes");
+        let Some(last) = ends.last() else { return };
+        let before = self.value_builder.len();
+        self.value_builder.extend_from_slice(&bytes[start..u32::from_le_bytes(*last) as usize]);
+        // The last offset is the greatest: it fits when the bytes do.
+        let _ = self.next_offset();
+        self.offsets_builder
+            .extend(ends.iter().map(|end| {
+                T::Offset::usize_as(before + u32::from_le_bytes(*end) as usize - start)
+            }));
+        self.null_buffer_builder.append_n_non_nulls(ends.len());
+    }
+
     /// Appends a value of type `T` into the builder `n` times.
     ///
     /// See [`Self::append_value`] for more panic information.

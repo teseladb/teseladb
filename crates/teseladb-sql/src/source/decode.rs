@@ -376,6 +376,16 @@ fn push_fixed(values: &mut Values, fixed: &FixedCells<'_>, some: &mut Option<&mu
 /// block keeps them. False when the column is not of text.
 fn push_texts(values: &mut Values, texts: &TextCells<'_>, some: &mut Option<&mut [bool]>) -> bool {
     let Values::Utf8(out) = values else { return false };
+    // Plain buffers of a column every document holds: its bytes and its ends go to the array as they are.
+    if let Some((ends, start, bytes)) = texts.buffers()
+        && ends.len() == texts.docs() * 4
+    {
+        out.append_values_ending(bytes, ends, start);
+        if let Some(some) = some {
+            some[..texts.docs()].fill(true);
+        }
+        return true;
+    }
     let mut held = texts.values();
     for row in 0..texts.docs() {
         match texts.holds(row).then(|| held.next()).flatten() {
