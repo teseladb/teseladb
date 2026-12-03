@@ -219,8 +219,11 @@ def code_side(d, broken):
           + ("1 problems\n" if broken("traceability") else "OK\n"))
     if not broken("no-measures"):
         write(d / "cycle.txt", f"real {'700.10' if broken('cycle-slow') else '312.40'}\nuser 900.00\nsys 40.00\n")
-    before = "[python] crud-read: no differences\n[go] crud-read: no differences\n"
-    after = before + ("[python] crud-read 2 /n: expected 1, got 2\n" if broken("battery-new-difference") else "")
+    # A difference both batteries have, whose value is one each run makes anew (an ObjectId): the same difference.
+    common = "[python] crud-read: no differences\n[go] crud-read: no differences\n"
+    before = common + '[go] crud-write step 1 _id: teseladb: {"$oid":"aa"}, mongodb: missing\n'
+    after = common + '[go] crud-write step 1 _id: teseladb: {"$oid":"bb"}, mongodb: missing\n' + (
+        "[python] crud-read step 2 n: teseladb: 2, mongodb: 1\n" if broken("battery-new-difference") else "")
     write(d / "battery-before.txt", before)
     write(d / "battery-after.txt", after)
     return ["--sim", str(sim), "--fuzz", str(fuzz), "--coverage", str(d / "coverage/report.txt"),

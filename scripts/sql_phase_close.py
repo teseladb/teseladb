@@ -566,14 +566,16 @@ def check_mutants(ev):
 
 
 def battery(text):
-    """The client and scenario pairs a battery's report names, and its lines that are not a pass."""
+    """The client and scenario pairs a battery's report names, and the differences that are not a pass, each one by
+    its client, scenario, step and field: the values are left out, because a value a run makes anew (an ObjectId, a
+    host name, an index's id) would make the same difference look new in every run."""
     pairs, bad = set(), set()
     for line in text.splitlines():
         match = re.match(r"^\[([^\]]+)\] (\S+?):? ", line + " ")
         if match:
             pairs.add(match.groups())
             if not line.endswith(": no differences") and "(accepted: " not in line:
-                bad.add(line)
+                bad.add(line.split(": teseladb: ", 1)[0])
         elif " the runner failed against " in line or "malformed requires" in line:
             bad.add(line)
     return pairs, bad
