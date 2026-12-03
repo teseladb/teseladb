@@ -112,6 +112,24 @@ impl<'a> ColumnsView<'a> {
     ///
     /// [`BadColumns`] for bytes [`super::ColumnsBuilder::finish`] did not write.
     pub fn parse(b: &'a [u8]) -> Result<ColumnsView<'a>, BadColumns> {
+        ColumnsView::open(b, Values::Check)
+    }
+
+    /// Opens again the payload of a column block that [`ColumnsView::parse`] already read, such as a block of the
+    /// storage, checked when it came from the disk and kept since under its checksum: its frame is read as `parse`
+    /// reads it, and the values of its columns are neither validated nor walked a second time. Every scan opens a
+    /// block twice (to see whether it gives its fields, then to read them), and validating and counting its values
+    /// each time took 65 % of a scan's CPU (025 campaign, cycle 1). Values that are not what `parse` accepts may
+    /// panic when read, so any other payload goes through `parse`.
+    ///
+    /// # Errors
+    ///
+    /// [`BadColumns`] when the frame does not hold.
+    pub fn checked(b: &'a [u8]) -> Result<ColumnsView<'a>, BadColumns> {
+        ColumnsView::open(b, Values::Checked)
+    }
+
+    fn open(b: &'a [u8], values: Values) -> Result<ColumnsView<'a>, BadColumns> {
         let mut at = 0;
         let docs = usize::try_from(get_varint(b, &mut at)?).map_err(|_| BadColumns)?;
         let flags = *take(b, &mut at, 1)?.first().ok_or(BadColumns)?;
@@ -142,13 +160,16 @@ impl<'a> ColumnsView<'a> {
             }
             let column = match *take(b, &mut at, 1)?.first().ok_or(BadColumns)? {
                 WITHOUT => Column::Without,
-                WITH => plain(b, &mut at, docs, bitmap)?,
+                WITH => plain(b, &mut at, docs, bitmap, values)?,
                 DICTIONARY => dict(b, &mut at, docs, bitmap)?,
                 _ => return Err(BadColumns),
             };
             fields.push(Named { name: name.into(), column });
         }
-        let paths = if flags & NESTED != 0 { paths(b, &mut at, docs, bitmap)? } else { Vec::new() };
+        let paths = match flags & NESTED != 0 {
+            true => paths(b, &mut at, docs, bitmap, values)?,
+            false => Vec::new(),
+        };
         let bounds = match flags & BOUNDS != 0 {
             true => Some(field_bounds(b, &mut at, &fields)?),
             false => None,
@@ -300,6 +321,15 @@ fn present<'a>(
     Ok(present)
 }
 
+/// What opening a block does with the values of its plain columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Values {
+    /// Validates them and counts them against the bits: a payload read for the first time.
+    Check,
+    /// Takes them as they are: [`ColumnsView::parse`] read this payload before.
+    Checked,
+}
+
 /// A column of present bits and a BSON document of a value with an empty name for each bit set,
 /// none a document or an array.
 fn plain<'a>(
@@ -307,11 +337,17 @@ fn plain<'a>(
     at: &mut usize,
     docs: usize,
     bitmap: usize,
+    how: Values,
 ) -> Result<Column<'a>, BadColumns> {
     let present = present(b, at, docs, bitmap)?;
     let len = u32::from_le_bytes(
         b.get(*at..*at + 4).ok_or(BadColumns)?.try_into().map_err(|_| BadColumns)?,
     ) as usize;
+    if how == Values::Checked {
+        // Checked when the block was read: only the document's frame, as a stored document's.
+        let values = RawDoc::from_stored(take(b, at, len)?).map_err(|_| BadColumns)?;
+        return Ok(Column::Plain { present, values });
+    }
     let values = RawDoc::from_bytes(take(b, at, len)?).map_err(|_| BadColumns)?;
     let mut seen = 0;
     for (name, value) in values.iter() {
@@ -364,6 +400,7 @@ fn paths<'a>(
     at: &mut usize,
     docs: usize,
     bitmap: usize,
+    values: Values,
 ) -> Result<Vec<Named<'a>>, BadColumns> {
     let n = usize::try_from(get_varint(b, at)?).map_err(|_| BadColumns)?;
     if n == 0 || n > MAX_PATHS {
@@ -389,7 +426,7 @@ fn paths<'a>(
         if out.iter().any(|p| p.name == key.as_str()) {
             return Err(BadColumns);
         }
-        let column = plain(b, at, docs, bitmap)?;
+        let column = plain(b, at, docs, bitmap, values)?;
         out.push(Named { name: key.into(), column });
     }
     Ok(out)

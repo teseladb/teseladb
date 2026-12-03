@@ -127,18 +127,42 @@ impl BatchDecoder {
         self.rows
     }
 
-    /// Adds a stored document, read against the schema.
+    /// Adds a document, validated whole first and then read against the schema: the way of any document the node did
+    /// not store itself (an archive's file, a row another node sent).
+    ///
+    /// # Errors
+    ///
+    /// [`SourceError::BadDocument`] for bytes that are not a document.
     pub fn push_row(&mut self, document: &[u8]) -> Result<(), SourceError> {
         let doc = RawDoc::from_bytes(document).map_err(|_| SourceError::BadDocument)?;
+        self.push_doc(&doc, document);
+        Ok(())
+    }
+
+    /// Adds a document the node stored itself (the BSON of a stored value: validated when it was written and kept
+    /// since under the storage's checksums), read against the schema with only its frame checked, as
+    /// [`RawDoc::from_stored`] does. The walk that validates every field before any is read took over 80 % of a
+    /// scan's CPU (025 campaign, cycle 1: `read::element`, `from_utf8` of each field name and `read::cstring`).
+    /// Bytes that are not BSON may panic when read, so any other document goes through [`BatchDecoder::push_row`].
+    ///
+    /// # Errors
+    ///
+    /// [`SourceError::BadDocument`] when the frame does not hold.
+    pub fn push_stored_row(&mut self, document: &[u8]) -> Result<(), SourceError> {
+        let doc = RawDoc::from_stored(document).map_err(|_| SourceError::BadDocument)?;
+        self.push_doc(&doc, document);
+        Ok(())
+    }
+
+    fn push_doc(&mut self, doc: &RawDoc<'_>, document: &[u8]) {
         for (field, values) in self.schema.fields().iter().zip(self.columns.iter_mut()) {
             if let Values::Doc(docs) = values {
                 docs.append_value(document);
                 continue;
             }
-            self.mismatches += push(values, field_of(&doc, field.name())).mismatches;
+            self.mismatches += push(values, field_of(doc, field.name())).mismatches;
         }
         self.rows += 1;
-        Ok(())
     }
 
     /// Adds the documents of a column block, cell by cell, without reading the documents. A subdocument comes from

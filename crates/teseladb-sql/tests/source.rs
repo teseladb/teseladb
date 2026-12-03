@@ -146,6 +146,38 @@ fn a_document_is_read_against_the_schema_and_a_value_that_does_not_fit_is_null()
     assert_eq!(decoder.mismatches(), 1);
 }
 
+/// A document the node stored is read by its frame alone (025 FR-030): the same columns as the validated way give,
+/// without the walk that checks every field first; a frame that does not hold is still refused.
+#[test]
+fn a_stored_document_gives_the_same_columns_without_being_validated_first() {
+    let source = source(TableKind::Collection);
+    let rows: Vec<Vec<u8>> = (1..=3).map(|n| doc(n).to_bytes().unwrap()).collect();
+    let mut validated = BatchDecoder::new(source.schema(), None);
+    let mut stored = BatchDecoder::new(source.schema(), None);
+    for row in &rows {
+        validated.push_row(row).unwrap();
+        stored.push_stored_row(row).unwrap();
+    }
+    assert_eq!(stored.rows(), 3);
+    assert_eq!(stored.finish().unwrap(), validated.finish().unwrap());
+    // A length that is not that of the bytes, and bytes that do not end in 00.
+    let mut short = rows[0].clone();
+    short.truncate(short.len() - 1);
+    let mut open = rows[0].clone();
+    *open.last_mut().unwrap() = 1;
+    for bad in [&short, &open, &Vec::new()] {
+        let mut decoder = BatchDecoder::new(source.schema(), None);
+        assert!(matches!(decoder.push_stored_row(bad), Err(SourceError::BadDocument)));
+        assert_eq!(decoder.rows(), 0);
+    }
+    // The validated way still walks the document: a field name that is not UTF-8 is refused there.
+    let mut bad_name = Document::new().with("ab", 1_i64).to_bytes().unwrap();
+    let at = bad_name.iter().position(|b| *b == b'a').unwrap();
+    bad_name[at] = 0xFF;
+    let mut decoder = BatchDecoder::new(source.schema(), None);
+    assert!(matches!(decoder.push_row(&bad_name), Err(SourceError::BadDocument)));
+}
+
 #[test]
 fn subdocuments_arrays_decimals_and_binaries_take_their_types() {
     let address = Fields::from(vec![Field::new("city", DataType::Utf8, true)]);

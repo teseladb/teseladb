@@ -57,6 +57,40 @@ fn a_block_gives_back_each_documents_values_in_order() {
     assert_eq!(view.pieces(), Pieces::NONE);
 }
 
+/// A block checked when it was read from the disk opens again for each scan without its values being validated or
+/// walked a second time (025 campaign, cycle 1: both took 65 % of a scan's CPU), and gives the same values. Its
+/// frame is still checked: bytes cut short are refused.
+#[test]
+fn a_block_checked_at_its_read_opens_again_with_the_same_values_and_only_its_frame_checked() {
+    let docs: Vec<Document> = (0..40_i64)
+        .map(|n| {
+            let d = Document::new().with("n", n).with("amount", n as f64 * 1.5);
+            let d = d.with("country", if n % 3 == 0 { "ES" } else { "FR" });
+            if n % 5 == 0 { d } else { d.with("note", format!("row {n}")) }
+        })
+        .collect();
+    let payload = built(&docs).expect("a block");
+    let checked = ColumnsView::parse(&payload).expect("a block that reads");
+    let again = ColumnsView::checked(&payload).expect("the same block");
+    assert_eq!(again.docs(), checked.docs());
+    for name in ["n", "amount", "country", "note", "absent"] {
+        assert_eq!(values(&again, name), values(&checked, name), "column {name}");
+        assert_eq!(again.bounds(name), checked.bounds(name), "bounds of {name}");
+    }
+    assert!(again.has_all(&["n".to_owned(), "amount".to_owned()]));
+    for cut in [0, 1, payload.len() / 2, payload.len() - 1] {
+        assert!(ColumnsView::checked(&payload[..cut]).is_err(), "cut at {cut}");
+    }
+    // What `parse` refuses in a value, it alone looks at: the same damage opens again unseen, which is why only a
+    // block that passed `parse` goes through `checked`.
+    let n_values =
+        payload.windows(2).position(|w| w == [0x12, 0x00]).expect("an int64 value of column n");
+    let mut damaged = payload.clone();
+    damaged[n_values] = 0x7E;
+    assert!(ColumnsView::parse(&damaged).is_err());
+    assert!(ColumnsView::checked(&damaged).is_ok());
+}
+
 #[test]
 fn a_block_with_names_past_those_it_counts_knows_nothing_of_the_others() {
     let mut d = Document::new();
