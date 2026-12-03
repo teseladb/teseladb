@@ -235,7 +235,11 @@ impl HashAggregate {
                 Rc::new(Schema::new(fields))
             }
         };
-        let fanout = if group_by.is_empty() { 1 } else { DEFAULT_FANOUT };
+        // The partitions are what the final half writes to the temporary store one at a time. The partial half
+        // gives all its states early instead, so it keeps its groups together: split among partitions, each of its
+        // batches was taken apart by the hash of its keys and the values of every aggregate copied for each one.
+        let together = group_by.is_empty() || mode == AggregateMode::Partial;
+        let fanout = if together { 1 } else { DEFAULT_FANOUT };
         let filters = vec![None; aggregates.len()];
         Ok(Self {
             mode,
