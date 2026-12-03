@@ -27,7 +27,7 @@ pub struct Columns {
 impl Columns {
     /// The batch's columns.
     pub fn view(&self) -> ColumnsView<'_> {
-        ColumnsView::parse(&self.payload).expect("a column block checked when it was read")
+        ColumnsView::checked(&self.payload).expect("a column block checked when it was read")
     }
 }
 
@@ -47,7 +47,8 @@ pub(crate) fn batch(table: &Table, block: usize, payload: Bytes, docs: usize) ->
 
 /// The number of documents of column block `payload`, when it gives every field of `want`.
 pub(crate) fn fits(payload: &Bytes, want: &[String]) -> Option<usize> {
-    let view = ColumnsView::parse(payload).ok()?;
+    // The reader checked the block when it read it from its file (`Table::columns`).
+    let view = ColumnsView::checked(payload).ok()?;
     view.has_all(want).then(|| view.docs())
 }
 
