@@ -21,8 +21,7 @@ use teseladb_columns::datatypes::{Field, Schema};
 use teseladb_columns::ipc::{StreamItem, StreamReader, batch_messages, schema_message};
 use teseladb_columns::record_batch::RecordBatch;
 use teseladb_columns::row::{RowConverter, SortField};
-use teseladb_sqlexec::operator::{IoResult, SpillFile};
-use teseladb_sqlexec::spill::{ReadStep, SpillCodec, SpillReader};
+use teseladb_sqlexec::spill::SpillCodec;
 
 const ROWS: usize = 8192;
 const BATCHES: usize = 245;
@@ -77,14 +76,9 @@ fn fastest(mut pass: impl FnMut()) -> f64 {
     best
 }
 
-/// The batch of the rows of `bytes`, as the receiver of an exchange builds it.
+/// The batch of the units of `bytes`, as the receiver of an exchange builds it.
 fn decoded(codec: &SpillCodec, bytes: &[u8]) -> RecordBatch {
-    let mut reader = SpillReader::new(SpillFile(0), 1);
-    let _ = reader.advance(codec, None).expect("a request");
-    match reader.advance(codec, Some(IoResult::Bytes(bytes.to_vec()))).expect("rows") {
-        ReadStep::Batch(Some(batch)) => batch,
-        _ => panic!("a frame holds whole rows"),
-    }
+    codec.decode_frame(bytes).expect("whole units").expect("a frame with rows")
 }
 
 /// The rows of `batch` in the row format, each after its length.

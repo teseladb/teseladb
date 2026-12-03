@@ -288,47 +288,60 @@ impl StreamReader {
 
     /// The next item, or `None` while it has not arrived whole.
     pub fn next_item(&mut self) -> Result<Option<StreamItem>, ArrowError> {
+        let input = std::mem::take(&mut self.input);
+        let read = self.read(&input);
+        self.input = input;
+        let (item, used) = read?;
+        self.input.drain(..used);
+        Ok(item)
+    }
+
+    /// The next item of the whole messages at the start of `bytes`, read where they are, and how many of the bytes
+    /// were read: the messages of dictionaries the reader took in, and the one that gave the item. `None` when no
+    /// whole message that gives an item is there. The bytes are not kept: whoever holds whole messages, as a frame
+    /// of an exchange does, reads them without handing them over first.
+    pub fn read(&mut self, bytes: &[u8]) -> Result<(Option<StreamItem>, usize), ArrowError> {
+        let mut used = 0;
         loop {
             if self.ended {
-                return Ok(Some(StreamItem::End));
+                return Ok((Some(StreamItem::End), used));
             }
-            if self.input.len() < 8 {
-                return Ok(None);
+            let rest = &bytes[used..];
+            if rest.len() < 8 {
+                return Ok((None, used));
             }
-            let word = |at: usize| {
-                u32::from_le_bytes(self.input[at..at + 4].try_into().expect("four bytes"))
-            };
+            let word =
+                |at: usize| u32::from_le_bytes(rest[at..at + 4].try_into().expect("four bytes"));
             if word(0) != CONTINUATION {
                 return Err(damaged("a message without its marker"));
             }
             let meta_len = usize::try_from(word(4)).map_err(|_| damaged("a length"))?;
             if meta_len == 0 {
-                self.input.drain(..8);
                 self.ended = true;
-                return Ok(Some(StreamItem::End));
+                return Ok((Some(StreamItem::End), used + 8));
             }
             if meta_len > self.max_message || !meta_len.is_multiple_of(ALIGNMENT) {
                 return Err(damaged("a metadata length"));
             }
-            if self.input.len() < 8 + meta_len {
-                return Ok(None);
+            if rest.len() < 8 + meta_len {
+                return Ok((None, used));
             }
-            let (header, body_len) = read_message(&self.input[8..8 + meta_len])?;
+            let (header, body_len) = read_message(&rest[8..8 + meta_len])?;
             let body_len = size(body_len, "a body length")?;
             if body_len > self.max_message - meta_len {
                 return Err(damaged("a body over the limit"));
             }
             let total = 8 + meta_len + body_len;
-            if self.input.len() < total {
-                return Ok(None);
+            if rest.len() < total {
+                return Ok((None, used));
             }
             // The body in memory aligned as the columns' buffers are, so that its buffers are taken without copying.
             let mut aligned = MutableBuffer::with_capacity(body_len);
-            aligned.extend_from_slice(&self.input[8 + meta_len..total]);
+            aligned.extend_from_slice(&rest[8 + meta_len..total]);
             let body = Buffer::from(aligned);
-            self.input.drain(..total);
+            used += total;
             if let Some(item) = self.take(header, &body)? {
-                return Ok(Some(item));
+                return Ok((Some(item), used));
             }
         }
     }

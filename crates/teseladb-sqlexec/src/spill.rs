@@ -215,12 +215,12 @@ impl SpillCodec {
         let Some(reader) = reader else {
             return Err(error::internal("a codec without the reader of its units"));
         };
-        reader.push(unit);
-        // The dictionaries of the batch come before it: the reader keeps them and gives the batch.
-        let Some(StreamItem::Batch(batch)) = reader.next_item()? else {
+        // The dictionaries of the batch come before it: the reader takes them in and gives the batch, read where
+        // the unit is.
+        let (Some(StreamItem::Batch(batch)), used) = reader.read(unit)? else {
             return Err(malformed());
         };
-        if reader.pending() != 0 {
+        if used != unit.len() {
             return Err(malformed());
         }
         // With the codec's own schema, the one the operators after the exchange or the spill were planned with.
@@ -230,6 +230,41 @@ impl SpillCodec {
             batch.columns().to_vec(),
             &options,
         )?)
+    }
+
+    /// The rows of `bytes`, the whole units of a frame of an exchange, as one batch; `None` for no rows. The units
+    /// are read where they are: a frame is not copied to be read.
+    ///
+    /// # Errors
+    ///
+    /// Bytes that are not whole units, or a unit that is not one.
+    pub fn decode_frame(&self, bytes: &[u8]) -> Result<Option<RecordBatch>> {
+        if matches!(self.layout, Layout::Rows(_)) {
+            // A frame holds whole rows: the reader of one chunk gives them all.
+            let mut reader = SpillReader::new(SpillFile(0), 1);
+            let _ = reader.advance(self, None)?;
+            return match reader.advance(self, Some(IoResult::Bytes(bytes.to_vec())))? {
+                ReadStep::Batch(batch) => Ok(batch),
+                _ => Err(malformed()),
+            };
+        }
+        let mut reader = None;
+        let mut batches = Vec::new();
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let (len, tail) = unit_head(rest).ok_or_else(malformed)?;
+            let (unit, tail) = tail.split_at_checked(len).ok_or_else(malformed)?;
+            let batch = self.decode_unit(&mut reader, unit)?;
+            if batch.num_rows() > 0 {
+                batches.push(batch);
+            }
+            rest = tail;
+        }
+        Ok(match batches.len() {
+            0 => None,
+            1 => batches.pop(),
+            _ => Some(concat_batches(&self.schema, &batches)?),
+        })
     }
 
     /// The batch of `rows`, each the bytes of one row.

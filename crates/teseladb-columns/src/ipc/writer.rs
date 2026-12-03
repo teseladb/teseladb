@@ -3,6 +3,7 @@
 use super::format::{self, BatchMeta, header};
 use super::{ALIGNMENT, CONTINUATION, END_OF_STREAM, flatbuf};
 use crate::array::{Array, BinaryViewArray, RecordBatch, StringViewArray};
+use crate::buffer::Buffer;
 use crate::data::ArrayData;
 use crate::data::transform::MutableArrayData;
 use crate::error::ArrowError;
@@ -103,8 +104,12 @@ impl Body {
         let sliced = data.offset() != 0
             || data.nulls().is_some_and(|n| n.inner().offset() != 0)
             || holds_more_than_its_rows(data);
+        if sliced && self.flat_slice(data) {
+            return Ok(());
+        }
         let copy;
         let data = if sliced {
+            copied_slice(data.len());
             let mut builder = MutableArrayData::new(vec![data], true, data.len());
             builder.try_extend(0, 0, data.len())?;
             copy = builder.freeze();
@@ -121,6 +126,49 @@ impl Body {
             return self.tight_array(&compact);
         }
         self.tight_array(data)
+    }
+
+    /// A slice of a column of numbers, texts or binary values, written from where it starts: its rows of each
+    /// buffer, and the offsets of its values counted from the first, with no copy of the slice made first.
+    /// Whether it was such a column. The rows an operator gives of a batch at a step are a slice of it, and
+    /// copying one before writing it took 4.2 ns a row with a text, against 0.6 for a whole batch (example
+    /// `exchange_floor`).
+    fn flat_slice(&mut self, data: &ArrayData) -> bool {
+        let (offset, len) = (data.offset(), data.len());
+        let width = match data.data_type() {
+            DataType::Utf8 | DataType::Binary => None,
+            DataType::Boolean | DataType::Dictionary(..) => return false,
+            other => match other.primitive_width() {
+                Some(width) if data.buffers().len() == 1 && data.child_data().is_empty() => {
+                    Some(width)
+                }
+                _ => return false,
+            },
+        };
+        let nulls = data.nulls().filter(|nulls| nulls.null_count() > 0);
+        let count = |value: usize| i64::try_from(value).expect("a count fits 64 bits");
+        self.meta.nodes.push((count(len), count(nulls.map_or(0, |nulls| nulls.null_count()))));
+        match nulls {
+            Some(nulls) => {
+                let bits = nulls.inner().sliced();
+                self.buffer(&bits.as_slice()[..len.div_ceil(8).min(bits.len())]);
+            }
+            None => self.buffer(&[]),
+        }
+        match width {
+            Some(width) => {
+                self.buffer(&data.buffers()[0].as_slice()[offset * width..(offset + len) * width]);
+            }
+            None => {
+                let offsets = &data.buffers()[0].typed_data::<i32>()[offset..=offset + len];
+                let (first, last) = (offsets[0], offsets[len]);
+                let rebased: Vec<i32> = offsets.iter().map(|at| at - first).collect();
+                self.buffer(Buffer::from_vec(rebased).as_slice());
+                let (first, last) = (first.max(0) as usize, last.max(0) as usize);
+                self.buffer(&data.buffers()[1].as_slice()[first..last]);
+            }
+        }
+        true
     }
 
     /// An array with offset zero whose buffers and children hold only its rows.
@@ -183,6 +231,21 @@ impl Body {
         self.meta.length = i64::try_from(length).expect("a length fits 64 bits");
         (self.meta, self.bytes)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The rows of the slices this thread's writers copied before they wrote them ([`copied_slice`]).
+    static COPIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, the rows of a slice copied before it is written.
+#[inline]
+fn copied_slice(rows: usize) {
+    #[cfg(test)]
+    COPIED.with(|copied| copied.set(copied.get() + rows as u64));
+    #[cfg(not(test))]
+    let _ = rows;
 }
 
 /// Whether an array with offset zero keeps more than its rows: a slice that starts at its parent's first row has
@@ -296,5 +359,82 @@ impl StreamWriter {
             out.extend_from_slice(&END_OF_STREAM);
             self.finished = true;
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::array::{
+        ArrayRef, BinaryArray, Float64Array, Int64Array, ListArray, StringArray,
+        TimestampMillisecondArray,
+    };
+    use crate::datatypes::Int32Type;
+    use crate::ipc::{StreamItem, StreamReader};
+    use crate::schema::Field;
+
+    fn batch(columns: Vec<(&str, ArrayRef)>) -> RecordBatch {
+        let fields: Vec<Field> = columns
+            .iter()
+            .map(|(name, a)| Field::new(*name, a.data_type().clone(), true))
+            .collect();
+        let arrays = columns.into_iter().map(|(_, array)| array).collect();
+        RecordBatch::try_new(Rc::new(Schema::new(fields)), arrays).expect("a batch")
+    }
+
+    fn back(batch: &RecordBatch) -> RecordBatch {
+        let mut bytes = Vec::new();
+        schema_message(&batch.schema()).expect("a schema").encapsulate(&mut bytes);
+        for message in batch_messages(batch).expect("messages") {
+            message.encapsulate(&mut bytes);
+        }
+        let mut reader = StreamReader::default();
+        reader.push(&bytes);
+        assert!(matches!(reader.next_item(), Ok(Some(StreamItem::Schema(_)))));
+        match reader.next_item().expect("a stream") {
+            Some(StreamItem::Batch(batch)) => batch,
+            _ => panic!("the messages hold a batch"),
+        }
+    }
+
+    /// The rows an operator gives of a batch at a step are a slice of it. A slice of numbers, texts and binary
+    /// values is written from where it starts, with no copy made of it first; one of another kind of column, a
+    /// list here, is copied as before.
+    #[test]
+    fn a_slice_of_numbers_and_texts_is_written_without_a_copy_of_it() {
+        let rows = 1_000_i64;
+        let flat = batch(vec![
+            ("n", Rc::new(Int64Array::from_iter((0..rows).map(|n| (n % 7 != 0).then_some(n))))),
+            ("f", Rc::new(Float64Array::from_iter_values((0..rows).map(|n| n as f64 / 4.0)))),
+            ("at", Rc::new(TimestampMillisecondArray::from_iter_values(0..rows))),
+            (
+                "s",
+                Rc::new(StringArray::from_iter(
+                    (0..rows).map(|n| (n % 5 != 0).then(|| format!("text {n}"))),
+                )),
+            ),
+            (
+                "b",
+                Rc::new(BinaryArray::from_iter_values(
+                    (0..rows).map(|n| vec![n as u8; (n % 9) as usize]),
+                )),
+            ),
+        ]);
+        for (from, count) in [(1, 999), (333, 200), (0, 10), (990, 10), (500, 0)] {
+            let slice = flat.slice(from, count);
+            COPIED.with(|copied| copied.set(0));
+            assert_eq!(back(&slice), slice, "rows {from}..+{count}");
+            assert_eq!(COPIED.with(std::cell::Cell::get), 0, "rows {from}..+{count} copied first");
+        }
+        let lists = ListArray::from_iter_primitive::<Int32Type, _, _>(
+            (0..rows as i32).map(|n| Some(vec![Some(n), Some(n + 1)])),
+        );
+        let nested = batch(vec![("l", Rc::new(lists))]);
+        let slice = nested.slice(10, 20);
+        assert_eq!(back(&slice), slice);
+        assert_eq!(COPIED.with(std::cell::Cell::get), 20, "the rows of a slice of lists");
     }
 }

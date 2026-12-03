@@ -9,8 +9,7 @@ use teseladb_sqlplan::common::Result;
 use super::sender::is_one_row;
 use super::{BatchFrame, CreditFrame, END_OF_SENDER, MAX_ATTEMPTS};
 use crate::error;
-use crate::operator::IoResult;
-use crate::spill::{ReadStep, SpillCodec, SpillReader};
+use crate::spill::SpillCodec;
 
 /// The chunks one sender may open with a frame without rows that does not also close it (a frame of a chunk whose
 /// first rows come next, which no sender of this exchange writes: its marks close the chunks they open). Such frames
@@ -96,15 +95,10 @@ impl ExchangeReceiver {
         if bytes.is_empty() {
             return Ok(None);
         }
-        // The bytes come from another node: each row is checked before the row decoders, which take it as theirs.
+        // The bytes come from another node: each unit is whole, and a row of the row format is checked before the
+        // row decoders, which take it as theirs. A unit of columns is checked as it is read, where it is.
         self.codec.check_rows(bytes)?;
-        let mut reader = SpillReader::new(crate::operator::SpillFile(0), 1);
-        // A frame holds whole rows: the reader of one chunk gives them all.
-        let _ = reader.advance(&self.codec, None)?;
-        match reader.advance(&self.codec, Some(IoResult::Bytes(bytes.to_vec())))? {
-            ReadStep::Batch(batch) => Ok(batch),
-            _ => Err(error::internal("a frame of an exchange does not hold whole rows")),
-        }
+        self.codec.decode_frame(bytes)
     }
 
     /// Takes a frame.
