@@ -18,6 +18,8 @@ use teseladb_columns::compute::select::coalesce::BatchCoalescer;
 use teseladb_columns::compute::{concat_batches, interleave, take_record_batch};
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use teseladb_columns::hash_table::HashTable;
+
+use crate::aggregate::groups::{INLINE_BYTES, inline_key, inline_length};
 use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
 use teseladb_columns::row::{RowConverter, Rows, SortField};
 use teseladb_hash::Keyed;
@@ -43,13 +45,108 @@ use stretch::{ChunkProbe, Joining, Splitting, Stretch};
 const FANOUT: usize = 16;
 const NONE: u32 = u32::MAX;
 
+/// A key of at most [`INLINE_BYTES`] bytes, filled with zeros, beside the head of the chain of its build rows and
+/// whether the chain has that row alone.
+#[derive(Debug, Clone, Copy)]
+struct Slot {
+    key: [u8; INLINE_BYTES],
+    head: u32,
+    alone: bool,
+}
+
+/// The table of a partition, from the hash of a key to the head of the chain of its build rows.
+///
+/// A probe row that found its key went to five places of the partition, each a miss of the cache with a build side
+/// of a million rows: the table, the key kept (its offsets and its bytes), the next row of the chain, the mark of
+/// the match and where the row is. `HashJoin::probe` itself was a third of the CPU of a join of ten million rows
+/// with a million, 61 ns a probe row (025 campaign, profiled pass t2-all). A short key of one length stays in the
+/// table with what the probe needs to know of its chain.
+#[derive(Debug)]
+enum Table {
+    /// The head of each chain, whose key is read from the keys kept to tell it from a row's.
+    Kept(HashTable<u32>),
+    /// Each key, of `bytes` bytes every one, beside its chain.
+    Inline { table: HashTable<Slot>, bytes: usize },
+}
+
+impl Default for Table {
+    fn default() -> Table {
+        Table::Kept(HashTable::new())
+    }
+}
+
+impl Part {
+    /// Where build row `entry` is: its batch and its place in it. The rows of a partition of one batch are in it
+    /// in the order they came, so the row is where its number says and the list of places is not read.
+    fn place(&self, entry: u32) -> (u32, u32) {
+        if self.batches.len() == 1 {
+            debug_assert_eq!(self.rows[entry as usize], (0, entry));
+            return (0, entry);
+        }
+        touched();
+        self.rows[entry as usize]
+    }
+}
+
+impl Table {
+    fn allocated_bytes(&self) -> usize {
+        match self {
+            Table::Kept(table) => table.allocated_bytes(),
+            Table::Inline { table, .. } => table.allocated_bytes(),
+        }
+    }
+
+    /// The head of the chain of the key `row` of `keys`, and whether the chain is known to have that row alone.
+    /// `stored` are the keys of the partition's build rows.
+    fn head(&self, hash: u64, stored: &Rows, keys: &Rows, row: usize) -> Option<(u32, bool)> {
+        match self {
+            Table::Kept(table) => table
+                .find(hash, |&head| stored_row_eq(stored, head, keys, row))
+                .map(|&head| (head, false)),
+            Table::Inline { table, bytes } => {
+                let key = inline_key(keys.row(row).data(), *bytes);
+                table.find(hash, |slot| slot.key == key).map(|slot| (slot.head, slot.alone))
+            }
+        }
+    }
+
+    /// Puts build row `entry`, whose key is `row` of `keys`, at the head of the chain of its key; the head it had,
+    /// or [`NONE`].
+    fn link(&mut self, hash: u64, entry: u32, stored: &Rows, keys: &Rows, row: usize) -> u32 {
+        match self {
+            Table::Kept(table) => {
+                match table.find_mut(hash, |&head| stored_row_eq(stored, head, keys, row)) {
+                    Some(head) => std::mem::replace(head, entry),
+                    None => {
+                        table.insert(hash, entry);
+                        NONE
+                    }
+                }
+            }
+            Table::Inline { table, bytes } => {
+                let key = inline_key(keys.row(row).data(), *bytes);
+                match table.find_mut(hash, |slot| slot.key == key) {
+                    Some(slot) => {
+                        slot.alone = false;
+                        std::mem::replace(&mut slot.head, entry)
+                    }
+                    None => {
+                        table.insert(hash, Slot { key, head: entry, alone: true });
+                        NONE
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The rows of the build side of one partition, its table and which rows found a match.
 #[derive(Debug, Default)]
 struct Part {
     batches: Vec<RecordBatch>,
     rows: Vec<(u32, u32)>,
     keys: Option<Rows>,
-    table: HashTable<u32>,
+    table: Table,
     next: Vec<u32>,
     matched: Vec<bool>,
     /// The bytes of its rows and of their links, which choose the partition to spill; what the operator holds is
@@ -87,6 +184,9 @@ pub struct HashJoin {
     right_schema: SchemaRef,
     schema: SchemaRef,
     converter: RowConverter,
+    /// The length of every key in the converter's rows, when they all have one short enough for the table to keep
+    /// ([`Table::Inline`]).
+    inline: Option<usize>,
     keyed: Option<Keyed>,
     parts: Vec<Part>,
     /// The buffers the batches of the partitions in memory keep, each counted once for the whole operator: the
@@ -186,6 +286,9 @@ impl HashJoin {
         };
         let mut pair_fields = nullable(&left, true);
         pair_fields.extend(nullable(&right, true));
+        let key_types: Vec<DataType> =
+            left_keys.iter().map(|&column| left.field(column).data_type().clone()).collect();
+        let converter = RowConverter::new(fields)?;
         Ok(Self {
             filter: None,
             pair_schema: Rc::new(Schema::new(pair_fields)),
@@ -206,7 +309,8 @@ impl HashJoin {
             left_schema: left,
             right_schema: right,
             schema,
-            converter: RowConverter::new(fields)?,
+            inline: inline_length(&converter, &key_types)?,
+            converter,
             keyed: None,
             parts: (0..FANOUT).map(|_| Part::default()).collect(),
             buffers: RecordBatchMemoryTracker::new(),
@@ -513,8 +617,23 @@ impl HashJoin {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The places of a partition, other than its table, this thread's joins went to ([`touched`]).
+    static PLACES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, that a join went to a place of a partition other than its table: a key kept, the next
+/// row of a chain, the mark of a match or where a row is. Each is a place of its own in memory.
+#[inline]
+fn touched() {
+    #[cfg(test)]
+    PLACES.with(|places| places.set(places.get() + 1));
+}
+
 /// Whether the stored key `entry` of a partition equals the key `row` of `keys`.
 fn stored_row_eq(stored: &Rows, entry: u32, keys: &Rows, row: usize) -> bool {
+    touched();
     stored.row(entry as usize).data() == keys.row(row).data()
 }
 
@@ -714,6 +833,68 @@ mod tests {
             join.take_part(index);
         }
         assert_eq!(join.buffers.memory_usage(), 0);
+        Ok(())
+    }
+
+    /// A probe row of an inner join whose key is short and of one length finds its match in the table alone: the
+    /// key is there, with the head of its chain and that the chain is that row alone, the join marks no match
+    /// nobody reads, and a row of a partition of one batch is where its number says. Each of those was a place of
+    /// its own in memory for every probe row: 61 ns a row of a join of ten million rows with a million (025
+    /// campaign, profiled pass t2-all).
+    #[test]
+    fn a_probe_of_short_keys_goes_to_the_table_alone() -> Result<()> {
+        use teseladb_columns::datatypes::Int64Type;
+
+        const BUILD: i64 = 3_000;
+        const FOUND: i64 = 2_000;
+        let schema = Rc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let rows = |keys: Vec<i64>| {
+            let values: ArrayRef =
+                Rc::new(Int64Array::from_iter_values(keys.iter().map(|k| k * 10)));
+            let keys: ArrayRef = Rc::new(Int64Array::from(keys));
+            RecordBatch::try_new(Rc::clone(&schema), vec![keys, values]).expect("a batch")
+        };
+        let mut join = HashJoin::try_new(
+            JoinType::Inner,
+            Rc::clone(&schema),
+            Rc::clone(&schema),
+            vec![0],
+            vec![0],
+            BuildSide::Right,
+        )?;
+        join.keyed = Some(Keyed::new(42));
+        for first in (0..BUILD).step_by(7) {
+            join.add_build(&rows((first..(first + 7).min(BUILD)).collect()))?;
+        }
+        join.gather_build()?;
+        join.out = Some(BatchCoalescer::new(Rc::clone(&join.schema), 8192));
+        // Two thousand rows with a match and a hundred without.
+        let probe = rows((0..FOUND).chain(BUILD + 50..BUILD + 150).collect());
+
+        PLACES.with(|places| places.set(0));
+        let resume = join.probe(&probe, None, &mut Budget::unlimited(), None)?;
+
+        assert!(resume.is_none());
+        assert_eq!(PLACES.with(std::cell::Cell::get), 0, "places read beyond the tables");
+        // The pairs are those of the keys: each probe row with the build row of its key.
+        let coalescer = join.out.as_mut().expect("the output");
+        coalescer.finish_buffered_batch()?;
+        let mut pairs = 0;
+        while let Some(batch) = coalescer.next_completed_batch().or_else(|| join.ready.pop_front())
+        {
+            let left = batch.column(0).as_primitive::<Int64Type>();
+            let right = batch.column(2).as_primitive::<Int64Type>();
+            let built = batch.column(3).as_primitive::<Int64Type>();
+            for row in 0..batch.num_rows() {
+                assert_eq!(left.value(row), right.value(row));
+                assert_eq!(built.value(row), left.value(row) * 10);
+            }
+            pairs += batch.num_rows();
+        }
+        assert_eq!(pairs, FOUND as usize);
         Ok(())
     }
 

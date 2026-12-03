@@ -11,8 +11,9 @@ use teseladb_hash::Keyed;
 use teseladb_sqlplan::common::Result;
 use teseladb_sqlplan::common::float_semantics::normalize_floats;
 
-/// The most bytes of a key the table of groups keeps beside the number of its group.
-const INLINE_BYTES: usize = 16;
+/// The most bytes of a key the table of groups keeps beside the number of its group, and the table of a hash join
+/// beside the head of its chain.
+pub(crate) const INLINE_BYTES: usize = 16;
 
 /// The bytes a key of `data_type` takes in the row format when every key of the type takes the same: a mark of
 /// whether it is null, then its value.
@@ -21,6 +22,26 @@ fn fixed_bytes(data_type: &DataType) -> Option<usize> {
         DataType::Boolean => Some(2),
         other => other.primitive_width().map(|width| 1 + width),
     }
+}
+
+/// The length of every key of `types` in the rows of `converter`, when they all have one of at most
+/// [`INLINE_BYTES`]: the length the types say, held only if the converter gives it to a key of nulls. A type whose
+/// rows the converter writes another way keeps its keys where they were.
+pub(crate) fn inline_length(converter: &RowConverter, types: &[DataType]) -> Result<Option<usize>> {
+    let said: Option<usize> = types.iter().map(fixed_bytes).sum();
+    let Some(bytes) = said.filter(|bytes| (1..=INLINE_BYTES).contains(bytes)) else {
+        return Ok(None);
+    };
+    let nulls: Vec<ArrayRef> = types.iter().map(|t| new_null_array(t, 1)).collect();
+    let rows = converter.convert_columns(&nulls)?;
+    Ok((rows.row(0).data().len() == bytes).then_some(bytes))
+}
+
+/// The key `key`, of `bytes` bytes, filled with zeros to [`INLINE_BYTES`].
+pub(crate) fn inline_key(key: &[u8], bytes: usize) -> [u8; INLINE_BYTES] {
+    let mut inline = [0_u8; INLINE_BYTES];
+    inline[..bytes].copy_from_slice(&key[..bytes]);
+    inline
 }
 
 /// The key rows of the batches of an aggregation, their hashes, and the converter every partition shares.
@@ -38,17 +59,7 @@ impl KeyRows {
     pub(crate) fn try_new(types: &[DataType], seed: u64) -> Result<Self> {
         let converter =
             RowConverter::new(types.iter().map(|t| SortField::new(t.clone())).collect())?;
-        // The length the types say, held only if the converter gives it to a key of nulls: a type whose rows the
-        // converter writes another way keeps its keys where they were.
-        let said: Option<usize> = types.iter().map(fixed_bytes).sum();
-        let inline = match said.filter(|bytes| (1..=INLINE_BYTES).contains(bytes)) {
-            Some(bytes) => {
-                let nulls: Vec<ArrayRef> = types.iter().map(|t| new_null_array(t, 1)).collect();
-                let rows = converter.convert_columns(&nulls)?;
-                (rows.row(0).data().len() == bytes).then_some(bytes)
-            }
-            None => None,
-        };
+        let inline = inline_length(&converter, types)?;
         Ok(Self { converter, keyed: Keyed::new(seed), types: types.to_vec(), inline })
     }
 
@@ -197,8 +208,7 @@ impl GroupTable {
                 for &row in which {
                     let key = rows.row(row);
                     let hash = hashes[row];
-                    let mut inline = [0_u8; INLINE_BYTES];
-                    inline[..*bytes].copy_from_slice(&key.data()[..*bytes]);
+                    let inline = inline_key(key.data(), *bytes);
                     let group = match table.find(hash, |kept| kept.key == inline) {
                         Some(kept) => kept.group as usize,
                         None => {

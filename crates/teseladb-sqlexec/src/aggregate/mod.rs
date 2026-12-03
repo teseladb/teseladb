@@ -17,7 +17,7 @@
 //! - the result comes out partition by partition in batches of `batch_rows` rows: the accumulators of a partition
 //!   give all their groups once, and each step gives the stretch of them its budget pays for.
 
-mod groups;
+pub(crate) mod groups;
 mod limited;
 mod single;
 mod spilled;
