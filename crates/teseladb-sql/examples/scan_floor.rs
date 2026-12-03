@@ -13,6 +13,8 @@ use std::time::Instant;
 use teseladb_bson::{Document, RawDoc, Value};
 use teseladb_columns::array::{Float64Array, Int64Array, StringArray};
 use teseladb_columns::buffer::{Buffer, OffsetBuffer, ScalarBuffer};
+use teseladb_columns::compute::filter_record_batch;
+use teseladb_columns::compute::ord::cmp::gt;
 use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef};
 use teseladb_keys::columns::{ColumnsBuilder, ColumnsView, Pieces};
 use teseladb_sql::source::{BatchDecoder, CellFilter};
@@ -126,13 +128,13 @@ fn read_blocks(blocks: &[Vec<u8>], schema: &SchemaRef, want: &[&str]) -> usize {
 }
 
 /// What a scan does with each block when the statement's filter is asked of its cells: the documents `filter`
-/// keeps are marked, and those of a block it leaves few of become rows one by one; a block with a column that
-/// must be walked goes to its arrays whole. The rows read and the rows that became rows.
+/// keeps are marked, and those of a block it leaves at most one in `most` of become rows one by one; a block with a
+/// column that must be walked goes to its arrays whole. The rows read and the rows that became rows.
 fn filter_blocks(
     blocks: &[Vec<u8>],
     schema: &SchemaRef,
     want: &[&str],
-    filter: &CellFilter,
+    (filter, most): (&CellFilter, usize),
 ) -> (usize, usize) {
     let mut decoder = BatchDecoder::new(Rc::clone(schema), None);
     let mut keep = Vec::new();
@@ -144,7 +146,7 @@ fn filter_blocks(
         let asked =
             decoder.reads_at_place(&view).then(|| filter.select(&view, &mut keep)).flatten();
         match asked {
-            Some(some) if some * 64 <= view.docs() => {
+            Some(some) if some * most <= view.docs() => {
                 decoder.push_columns_where(&view, &keep).expect("columns for every field");
                 kept += some;
             }
@@ -156,6 +158,23 @@ fn filter_blocks(
     }
     black_box(decoder.finish().expect("a batch"));
     (rows, kept)
+}
+
+/// The other way of a filter on `amount`: every block to its arrays whole, a batch a block, and then what the
+/// plan's filter does at the least with each, the comparison over the column and the rows it keeps of every column.
+fn whole_then_filtered(blocks: &[Vec<u8>], schema: &SchemaRef, want: &[&str], over: f64) -> usize {
+    let mut decoder = BatchDecoder::new(Rc::clone(schema), None);
+    let bound = Float64Array::new_scalar(over);
+    let mut rows = 0;
+    for block in blocks {
+        rows += ColumnsView::serves(block, want).expect("a block that serves the columns");
+        let view = ColumnsView::checked(block).expect("a block that reads");
+        decoder.push_columns(&view).expect("columns for every field");
+        let batch = decoder.finish().expect("a batch");
+        let keep = gt(batch.column(0), &bound).expect("a comparison of doubles");
+        black_box(filter_record_batch(&batch, &keep).expect("the rows kept"));
+    }
+    rows
 }
 
 /// Only what a scan asks of each block before it decodes it: whether it serves the columns, and its opening.
@@ -208,12 +227,29 @@ fn main() {
         let mut passed = 0;
         let (nanos, read) = fastest(|| {
             let (rows, kept) =
-                filter_blocks(&built, &numbers_and_text, &["amount", "country"], &filter);
+                filter_blocks(&built, &numbers_and_text, &["amount", "country"], (&filter, 64));
             passed = kept;
             rows
         });
         say("   amount > 990 and country = 'ES' asked of the cells", nanos, read);
         println!("      {passed} rows of {read} became rows");
+        // How many rows a filter keeps decides the cheaper way: only the rows kept, each value read at its place,
+        // or the whole block to its arrays and the plan's filter over them. An amount is below 1,000.
+        for share in [2, 4, 8, 16, 64] {
+            let over = 1_000.0 - 1_000.0 / f64::from(share);
+            let mut one = CellFilter::default();
+            one.push(&numbers_and_text, "amount", Operator::Gt, &ScalarValue::Float64(Some(over)));
+            let want = ["amount", "country"];
+            let (kept, read) =
+                fastest(|| filter_blocks(&built, &numbers_and_text, &want, (&one, 1)).0);
+            let (whole, _) =
+                fastest(|| whole_then_filtered(&built, &numbers_and_text, &want, over));
+            let (kept, whole) = (kept / read as f64, whole / read as f64);
+            println!(
+                "      one row in {share:2} kept: only those rows {kept:6.2}, the whole block and its filter \
+                 {whole:6.2} ns a row"
+            );
+        }
     }
     // The same values as plain buffers, a column after another: what a stretch of them costs to hand over.
     let amounts: Vec<f64> = (0..rows as u64).map(amount).collect();
