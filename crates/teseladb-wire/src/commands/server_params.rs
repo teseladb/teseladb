@@ -89,7 +89,7 @@ pub const SQL_MAX_CONCURRENT_STATEMENTS: &str = "sqlMaxConcurrentStatements";
 pub const SQL_STATEMENT_MEMORY_LIMIT_BYTES: &str = "sqlStatementMemoryLimitBytes";
 /// Its default: 100 MiB.
 pub const SQL_STATEMENT_MEMORY_DEFAULT: i64 = 100 << 20;
-/// `sqlBatchRows`: rows of a batch; 0 is 1,024 on a reactor and 8,192 off it.
+/// `sqlBatchRows`: rows of a batch; 0 is 8,192.
 pub const SQL_BATCH_ROWS: &str = "sqlBatchRows";
 /// The most rows a batch may be given.
 pub const SQL_BATCH_ROWS_MOST: i64 = 1 << 16;
@@ -232,7 +232,7 @@ pub struct SqlParams {
     pub max_concurrent_statements: i64,
     /// `sqlStatementMemoryLimitBytes`.
     pub statement_memory_bytes: i64,
-    /// `sqlBatchRows`; 0 is 1,024 on a reactor and 8,192 off it.
+    /// `sqlBatchRows`; 0 is 8,192.
     pub batch_rows: i64,
     /// `sqlExchangeCreditBytes`.
     pub exchange_credit_bytes: i64,

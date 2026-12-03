@@ -145,7 +145,7 @@ pub fn dedicated() -> bool {
     DEDICATED.load(Ordering::Relaxed)
 }
 
-/// The rows of a statement's batches (FR-029): `sqlBatchRows` when set, else 1,024 on a reactor and 8,192 on a node
+/// The rows of a statement's batches (FR-029): `sqlBatchRows` when set, else 8,192, on a reactor as on a node
 /// dedicated to reads.
 #[must_use]
 pub fn batch_rows(params: &SqlParams, dedicated: bool) -> usize {
@@ -639,6 +639,15 @@ mod tests {
         let set = SqlParams { batch_rows: 300, ..SqlParams::default() };
         assert_eq!(batch_rows(&set, false), 300);
         assert_eq!(batch_rows(&set, true), 300, "the parameter set by hand wins");
+    }
+
+    /// A scan gives the documents of a run of column blocks as one batch (010 FR-033): the batches of the
+    /// operators after it hold as many rows, so none of them cuts what the scan gave to put it together again.
+    #[test]
+    fn a_batch_holds_the_rows_of_a_run_of_column_blocks() {
+        let unset = SqlParams { batch_rows: 0, ..SqlParams::default() };
+        assert!(batch_rows(&unset, false) >= teseladb_keys::columns::RUN_DOCS);
+        assert!(batch_rows(&unset, true) >= teseladb_keys::columns::RUN_DOCS);
     }
 
     #[test]

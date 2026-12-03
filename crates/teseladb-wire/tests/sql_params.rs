@@ -21,11 +21,7 @@ fn every_sql_parameter_has_its_default() {
     let mut m = Mem::new();
     assert_eq!(get(&mut m, "sqlEnabled"), Value::Boolean(true));
     assert_eq!(get(&mut m, "sqlStatementMemoryLimitBytes"), Value::Int64(104_857_600));
-    assert_eq!(
-        get(&mut m, "sqlBatchRows"),
-        Value::Int32(0),
-        "0: 1,024 on a reactor and 8,192 off it"
-    );
+    assert_eq!(get(&mut m, "sqlBatchRows"), Value::Int32(0), "0: 8,192");
     assert_eq!(get(&mut m, "sqlExchangeCreditBytes"), Value::Int64(4_194_304));
     assert_eq!(get(&mut m, "sqlStepBudgetMicros"), Value::Int32(200));
     assert_eq!(get(&mut m, "sqlShares"), Value::Int32(100));
