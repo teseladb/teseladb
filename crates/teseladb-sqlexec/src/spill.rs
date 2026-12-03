@@ -103,10 +103,17 @@ impl SpillCodec {
     }
 }
 
+/// The bytes of a file a writer gathers before it writes them as a chunk ([`SpillWriter::gather`]): large enough that
+/// a file of hundreds of megabytes is written in hundreds of requests, small enough that an operator with tens of
+/// files open holds a few megabytes waiting.
+pub const GATHER_BYTES: usize = SPILL_CHUNK_BYTES / 4;
+
 /// Bytes waiting to be written, cut into chunks of at most [`SPILL_CHUNK_BYTES`].
 #[derive(Debug, Default)]
 pub struct SpillWriter {
     chunks: VecDeque<(SpillFile, Vec<u8>)>,
+    /// What was gathered for each file and does not fill a chunk yet, in the order the files came.
+    gathered: Vec<(SpillFile, Vec<u8>)>,
     written: Vec<(SpillFile, u32)>,
     waiting: bool,
     bytes: u64,
@@ -126,6 +133,45 @@ impl SpillWriter {
         for piece in bytes.chunks(SPILL_CHUNK_BYTES) {
             self.chunks.push_back((file, piece.to_vec()));
         }
+    }
+
+    /// Queues `bytes` to append to `file` after what was gathered for it before: a chunk of [`GATHER_BYTES`] goes to be
+    /// written when it is full, and the rest waits for more bytes or for [`SpillWriter::flush`]. An operator that
+    /// writes many small pieces to several files (a hash join's partitions: a few rows of each batch to each) writes
+    /// whole chunks so, and not a request a piece. The chunks of a file keep the order of its pieces; a file is
+    /// read back only after the flush.
+    pub fn gather(&mut self, file: SpillFile, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.bytes += bytes.len() as u64;
+        let at = match self.gathered.iter().position(|(held, _)| *held == file) {
+            Some(at) => at,
+            None => {
+                self.gathered.push((file, Vec::new()));
+                self.gathered.len() - 1
+            }
+        };
+        let held = &mut self.gathered[at].1;
+        held.extend_from_slice(bytes);
+        while held.len() >= GATHER_BYTES {
+            let rest = held.split_off(GATHER_BYTES);
+            self.chunks.push_back((file, std::mem::replace(held, rest)));
+        }
+    }
+
+    /// Queues what was gathered for each file and does not fill a chunk, so that every byte gathered is written.
+    pub fn flush(&mut self) {
+        for (file, rest) in self.gathered.drain(..) {
+            if !rest.is_empty() {
+                self.chunks.push_back((file, rest));
+            }
+        }
+    }
+
+    /// The bytes gathered that wait for their chunk to fill, which the operator holds in memory.
+    pub fn gathered_bytes(&self) -> usize {
+        self.gathered.iter().map(|(_, held)| held.len()).sum()
     }
 
     /// Whether chunks wait to be written, or a write waits for its result.
@@ -529,6 +575,57 @@ mod tests {
         assert!(!writer.is_busy());
         assert_eq!(writer.chunks_of(SpillFile(2)), 1);
         assert_eq!(writer.chunks_of(SpillFile(9)), 0, "a file never written has no chunk");
+    }
+
+    /// A hash join that spills writes a few rows of each batch to each of its partitions' files. Queued a piece at a
+    /// time, a join of ten million rows with five million made 620,000 requests of 1.3 KB and waited for each (025
+    /// campaign, profiled pass j1-one-core); gathered, the pieces of a file go out in whole chunks.
+    #[test]
+    fn small_pieces_gathered_for_a_file_are_written_in_whole_chunks_in_their_order() {
+        const PIECE: usize = 1_300;
+        const PIECES: usize = 1_000;
+        let files = [SpillFile(1), SpillFile(2), SpillFile(3)];
+        let piece = |file: SpillFile, n: usize| vec![(file.0 as u8) ^ (n % 251) as u8; PIECE];
+        let mut writer = SpillWriter::default();
+        let mut store = MemorySpillStore::default();
+        let mut requests = 0;
+        let mut drain = |writer: &mut SpillWriter, store: &mut MemorySpillStore| {
+            let mut result = None;
+            while let Some(request) = writer.advance(result.take()).expect("writes") {
+                requests += 1;
+                result = Some(store.execute(request));
+            }
+        };
+        for n in 0..PIECES {
+            for file in files {
+                writer.gather(file, &piece(file, n));
+            }
+            drain(&mut writer, &mut store);
+        }
+        assert_eq!(writer.bytes(), (files.len() * PIECES * PIECE) as u64);
+        // What does not fill a chunk waits, without a request, for more bytes or for the flush.
+        assert!(!writer.is_busy());
+        assert!(
+            writer.gathered_bytes() > 0 && writer.gathered_bytes() < files.len() * GATHER_BYTES
+        );
+        writer.flush();
+        assert_eq!(writer.gathered_bytes(), 0);
+        drain(&mut writer, &mut store);
+        let whole = PIECES * PIECE / GATHER_BYTES;
+        assert_eq!(requests, files.len() * (whole + 1), "whole chunks and the rest of each file");
+        for file in files {
+            assert_eq!(writer.chunks_of(file) as usize, whole + 1);
+            let mut back = Vec::new();
+            for chunk in 0..writer.chunks_of(file) {
+                match store.execute(IoRequest::SpillRead { file, chunk }) {
+                    IoResult::Bytes(bytes) => back.extend_from_slice(&bytes),
+                    other => panic!("{other:?}"),
+                }
+            }
+            let written: Vec<u8> = (0..PIECES).flat_map(|n| piece(file, n)).collect();
+            assert!(back == written, "the bytes of {file:?} in the order they were gathered");
+        }
+        assert!(store.largest_chunk <= GATHER_BYTES);
     }
 
     #[test]

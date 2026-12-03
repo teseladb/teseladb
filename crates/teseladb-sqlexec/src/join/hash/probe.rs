@@ -197,7 +197,7 @@ impl HashJoin {
                 let slice = take_record_batch(batch, &UInt32Array::from(rows))?;
                 let mut bytes = Vec::new();
                 self.probe_codec.encode_into(&slice, &mut bytes)?;
-                self.writer.queue(file, bytes);
+                self.writer.gather(file, &bytes);
             }
         }
         // The matches walked: at most what the budget paid for, the rest of a chain waits for the next step.
@@ -280,35 +280,36 @@ fn build_columns(
     parts: &[Part],
     refs: impl Iterator<Item = Option<BuildRef>>,
 ) -> Result<Vec<ArrayRef>> {
-    // One more source, of a single null row, stands for the missing build rows; its schema admits the nulls.
-    let fields: Vec<FieldRef> = nullable(schema, true);
-    let null_schema = Rc::new(Schema::new(fields));
-    // A build side without columns keeps its rows by their count.
-    let null_row = RecordBatch::try_new_with_options(
-        null_schema.clone(),
-        null_schema.fields().iter().map(|field| new_null_array(field.data_type(), 1)).collect(),
-        &RecordBatchOptions::new().with_row_count(Some(1)),
-    )?;
+    // Where the batches of each partition start among those of all of them. One more source, of a single null row,
+    // stands for the missing build rows.
     let mut offsets = Vec::with_capacity(parts.len());
-    let mut sources: Vec<RecordBatch> = Vec::new();
+    let mut sources = 0;
     for part in parts {
-        offsets.push(sources.len());
-        for batch in &part.batches {
-            sources.push(RecordBatch::try_new_with_options(
-                null_schema.clone(),
-                batch.columns().to_vec(),
-                &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
-            )?);
-        }
+        offsets.push(sources);
+        sources += part.batches.len();
     }
-    sources.push(null_row);
-    let null_slot = sources.len() - 1;
+    let null_slot = sources;
     let indices: Vec<(usize, usize)> = refs
         .map(|build| match build {
             Some((part, batch, row)) => (offsets[part] + batch as usize, row as usize),
             None => (null_slot, 0),
         })
         .collect();
-    let sources: Vec<&RecordBatch> = sources.iter().collect();
-    Ok(interleave_record_batch(&sources, &indices)?.columns().to_vec())
+    // Column by column over the batches as they are held: a build side without columns gives none, and its rows are
+    // kept by their count.
+    schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(column, field)| {
+            let null_row = new_null_array(field.data_type(), 1);
+            let arrays: Vec<&dyn Array> = parts
+                .iter()
+                .flat_map(|part| &part.batches)
+                .map(|batch| batch.column(column).as_ref())
+                .chain(std::iter::once(null_row.as_ref()))
+                .collect();
+            Ok(interleave(&arrays, &indices)?)
+        })
+        .collect()
 }

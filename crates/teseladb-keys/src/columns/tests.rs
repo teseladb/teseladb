@@ -1,4 +1,4 @@
-use teseladb_bson::{Document, Value};
+use teseladb_bson::{Document, RawValue, Value, types};
 
 use super::*;
 
@@ -89,6 +89,157 @@ fn a_block_checked_at_its_read_opens_again_with_the_same_values_and_only_its_fra
     damaged[n_values] = 0x7E;
     assert!(ColumnsView::parse(&damaged).is_err());
     assert!(ColumnsView::checked(&damaged).is_ok());
+}
+
+/// A plain column whose values are all of one type of fixed width gives them at a fixed stride, without reading each
+/// element (025 campaign, cycle 2: the cells' iterator and the element reader took half of a scan's CPU). A column of
+/// several types, of texts or of another width gives none, and its cells are read one by one as before.
+#[test]
+fn a_column_of_one_fixed_width_type_gives_its_values_at_a_stride() {
+    let docs: Vec<Document> = (0..23_i64)
+        .map(|n| {
+            let d = Document::new().with("n", n).with("when", Value::DateTime(1_000 + n));
+            let d = if n % 4 == 0 { d } else { d.with("amount", n as f64 * 0.5) };
+            let d = d.with("small", Value::Int32(n as i32)).with("name", format!("u{n}"));
+            d.with("mixed", if n % 2 == 0 { Value::Int64(n) } else { Value::Double(n as f64) })
+        })
+        .collect();
+    let payload = built(&docs).expect("a block");
+    let view = ColumnsView::checked(&payload).expect("a block that reads");
+    for (name, kind, width) in [
+        ("n", types::INT64, 8),
+        ("when", types::DATE_TIME, 8),
+        ("amount", types::DOUBLE, 8),
+        ("small", types::INT32, 4),
+    ] {
+        let fixed = view.fixed(name).unwrap_or_else(|| panic!("{name} is of one fixed width"));
+        assert_eq!((fixed.kind(), fixed.docs()), (kind, 23), "{name}");
+        // The same values, in the same rows, as the cells give.
+        let mut values = fixed.values();
+        let by_stride: Vec<Option<Vec<u8>>> =
+            (0..23).map(|row| fixed.holds(row).then(|| values.next().unwrap().to_vec())).collect();
+        assert!(values.next().is_none(), "{name} has no value left");
+        let by_cell: Vec<Option<Vec<u8>>> = view
+            .cells(name)
+            .unwrap()
+            .map(|cell| {
+                cell.map(|v| match v {
+                    RawValue::Int64(x) | RawValue::DateTime(x) => x.to_le_bytes().to_vec(),
+                    RawValue::Double(x) => x.to_le_bytes().to_vec(),
+                    RawValue::Int32(x) => x.to_le_bytes().to_vec(),
+                    other => panic!("{other:?}"),
+                })
+            })
+            .collect();
+        assert_eq!(by_stride, by_cell, "{name}");
+        assert!(by_stride.iter().flatten().all(|v| v.len() == width), "{name}");
+    }
+    assert_eq!(
+        view.fixed("amount").unwrap().values().count(),
+        17,
+        "a quarter of the rows hold no amount"
+    );
+    for name in ["mixed", "name", "absent"] {
+        assert!(view.fixed(name).is_none(), "{name} is not of one fixed width");
+    }
+}
+
+/// A plain column whose values are all texts gives them by their lengths, as bytes, without reading each element
+/// (025 campaign, pass c2-fixed: reading each text as an element and checking its UTF-8 row by row took 40 % of a
+/// scan's CPU). A column with a value that is not a text gives none, and its cells are read one by one as before.
+#[test]
+fn a_column_of_texts_gives_them_by_their_lengths() {
+    let names = ["ES", "", "ñandú", "日本", "a text somewhat longer than the others, with spaces"];
+    let docs: Vec<Document> = (0..29_usize)
+        .map(|n| {
+            let d = Document::new().with("n", n as i64).with("country", names[n % names.len()]);
+            let d = if n % 3 == 0 { d } else { d.with("device", format!("device-{n}")) };
+            d.with("mixed", if n % 2 == 0 { Value::from("text") } else { Value::Int64(n as i64) })
+        })
+        .collect();
+    let payload = built(&docs).expect("a block");
+    let view = ColumnsView::checked(&payload).expect("a block that reads");
+    for name in ["country", "device"] {
+        let texts = view.texts(name).unwrap_or_else(|| panic!("{name} is a column of texts"));
+        assert_eq!(texts.docs(), 29, "{name}");
+        let mut values = texts.values();
+        let by_length: Vec<Option<Vec<u8>>> =
+            (0..29).map(|row| texts.holds(row).then(|| values.next().unwrap().to_vec())).collect();
+        assert!(values.next().is_none(), "{name} has no value left");
+        let by_cell: Vec<Option<Vec<u8>>> = view
+            .cells(name)
+            .unwrap()
+            .map(|cell| {
+                cell.map(|v| match v {
+                    RawValue::String(text) => text.as_bytes().to_vec(),
+                    other => panic!("{other:?}"),
+                })
+            })
+            .collect();
+        assert_eq!(by_length, by_cell, "{name}");
+    }
+    assert_eq!(
+        view.texts("device").unwrap().values().count(),
+        19,
+        "a third of the rows hold no device"
+    );
+    for name in ["mixed", "n", "absent"] {
+        assert!(view.texts(name).is_none(), "{name} is not a column of texts");
+    }
+}
+
+/// A scan asks of every block whether it gives the columns it wants before it takes them. Opening the block to
+/// answer was half of what a block costs (025 campaign, pass c3-texts): `serves` answers from the names and the kind
+/// of each column, and says what the block opened says.
+#[test]
+fn a_block_says_whether_it_serves_the_names_asked_without_being_opened() {
+    let long =
+        "a text longer than a cell holds, which only a dictionary keeps in its block ".repeat(2);
+    let plain = |n: i64| {
+        let d = Document::new().with("n", n).with("country", if n % 2 == 0 { "ES" } else { "FR" });
+        let d = d.with("note", long.as_str()).with("inner", Document::new().with("x", n));
+        if n % 3 == 0 { d } else { d.with("amount", n as f64) }
+    };
+    // More names than a block counts: it does not know what its documents lack.
+    let wide = |n: i64| {
+        (0..70).fold(Document::new().with("n", n), |d, f| d.with(format!("f{f:02}"), n + f))
+    };
+    let shapes: [(&str, Vec<Document>); 2] = [
+        ("a few fields", (0..37).map(plain).collect()),
+        ("more names than a block counts", (0..9).map(wide).collect()),
+    ];
+    let nested = path_key(&["inner", "x"]);
+    let wants: Vec<Vec<&str>> = vec![
+        vec![],
+        vec!["n"],
+        vec!["n", "country", "amount"],
+        vec!["amount", "amount"],
+        vec!["note"],
+        vec!["inner"],
+        vec!["absent"],
+        vec!["n", "absent"],
+        vec!["f00", "f69"],
+        vec![nested.as_str()],
+        vec!["n", nested.as_str()],
+    ];
+    for (what, docs) in &shapes {
+        for pieces in [Pieces::NONE, Pieces::ALL] {
+            let payload = built_with(pieces, docs).expect("a block");
+            let opened = ColumnsView::parse(&payload).expect("a block that reads");
+            for want in &wants {
+                let served = opened.has_all(want).then(|| opened.docs());
+                assert_eq!(
+                    ColumnsView::serves(&payload, want),
+                    served,
+                    "{what}, {pieces:?}, {want:?}"
+                );
+            }
+            // A scan never asks it of bytes that are not a block; if it did, the answer is one, not a panic.
+            for cut in 0..payload.len() {
+                let _ = ColumnsView::serves(&payload[..cut], &["n", "country", "absent"]);
+            }
+        }
+    }
 }
 
 #[test]

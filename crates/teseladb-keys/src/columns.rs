@@ -48,7 +48,7 @@ mod bounds;
 mod view;
 
 pub use bounds::Bounds;
-pub use view::{Cells, ColumnsView};
+pub use view::{Cells, ColumnsView, FixedCells, TextCells};
 
 /// Top-level names a block keeps columns for: those its documents bring first.
 pub const MAX_NAMES: usize = 64;

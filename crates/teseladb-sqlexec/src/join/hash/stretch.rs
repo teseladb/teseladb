@@ -262,8 +262,15 @@ impl HashJoin {
     ) -> Result<Option<Step>> {
         // `step_stretch` steps a pass only once `start_pass` or the last pass set its reader.
         let reader = joining.probe.as_mut().invariant("the reader of a pass of a hash join")?;
-        // Half the budget: the other half pays for the rows its matches give.
-        reader.set_max_rows(usize::try_from(budget.remaining() / 2).unwrap_or(usize::MAX));
+        // Half the budget: the other half pays for the rows its matches give. A step that spent all but a unit has
+        // none left for a row and its match: the pass goes on in the next one. (A chunk of a few rows used to end the
+        // step with its read before the budget ran that low; a chunk now holds the rows of many batches.)
+        let rows = budget.remaining() / 2;
+        if rows == 0 && budget.spent() > 0 {
+            self.phase = Phase::Joining(joining);
+            return Ok(Some(Step::Yield));
+        }
+        reader.set_max_rows(usize::try_from(rows.max(1)).unwrap_or(usize::MAX));
         match reader.advance(&self.probe_codec, input.take_io())? {
             ReadStep::Io(request) => {
                 self.phase = Phase::Joining(joining);
@@ -399,6 +406,8 @@ impl HashJoin {
             }
             ReadStep::Done => {
                 self.queue_split(&splitting);
+                // The stretches of the next level are read once what was gathered for them is written.
+                self.writer.flush();
                 self.phase = Phase::NextStretch;
                 return Ok(None);
             }
@@ -441,7 +450,7 @@ impl HashJoin {
             };
             let mut bytes = Vec::new();
             codec.encode_into(&slice, &mut bytes)?;
-            self.writer.queue(file, bytes);
+            self.writer.gather(file, &bytes);
             if building {
                 splitting.build_rows[index] += count;
             } else {
