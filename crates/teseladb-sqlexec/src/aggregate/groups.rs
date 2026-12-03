@@ -1,6 +1,24 @@
 //! The groups of an aggregation: the values of the group keys of each group, in the row format, and the node's open
 //! hash table from the hash of those bytes to the number of the group. It is the original's grouping by rows
 //! (`GroupValuesRows`) over the node's table, which grows in stretches so no insertion rebuilds it whole.
+//!
+//! With millions of groups every row of the input goes to places of memory of its own: the block of the table its
+//! hash names, the slot there, and, for a key the table does not keep beside its group, where the keys are kept.
+//! Searched one row after another, each waits for its own places before the next starts, and whether its group is
+//! new, which no processor guesses, undoes what it had begun of the next: 81 ns a row with 4.3 million groups of a
+//! number and a text (025 campaign, profiled pass `u1-all`). The rows of a batch whose keys are kept apart are
+//! searched in stages instead ([`GroupTable::intern`]): first every row by its hash alone, then the keys those
+//! searches found against the rows', and only then, in the order of the rows, the groups that are new. Within a
+//! stage no row waits for another, and the processor fetches the places of several at once. The example
+//! `aggregate_floor` measures it: the whole operator took 93.7 ns a row and takes 50.3.
+//!
+//! The stages are for that case alone. A key the table keeps beside its group is told in the slot, with no other
+//! place to wait for, and its rows searched in stages took longer than one after another (28 ns against 20); and
+//! a table of a few groups is all in the cache, where three passes over the rows cost more than one.
+//!
+//! Measured and left out: keys written as the bytes of their values in place of the row format, short enough to
+//! stay in the table beside their group. Writing them took 9.0 ns a row against 7.8, and the table, with slots
+//! twice as large, was searched in 32 ns against 35 for half the memory: 56 ns a row for the operator.
 
 use teseladb_columns::array::{ArrayRef, new_null_array};
 use teseladb_columns::compute::cast;
@@ -97,7 +115,13 @@ impl KeyRows {
             Some(bytes) => Table::Inline { table: HashTable::new(), bytes },
             None => Table::Kept(HashTable::new()),
         };
-        GroupTable { values: self.converter.empty_rows(0, 0), table, reads: 0 }
+        GroupTable {
+            values: self.converter.empty_rows(0, 0),
+            table,
+            reads: 0,
+            chained: 0,
+            found: Vec::new(),
+        }
     }
 
     /// The key columns of every group of `groups`, in the order of their numbers, leaving it empty.
@@ -130,6 +154,13 @@ struct Inline {
     group: u32,
 }
 
+/// The number of no group: what a search by the hash alone gives a row whose hash no group has.
+const NO_GROUP: u32 = u32::MAX;
+
+/// The groups from which the rows of a batch are searched in stages: a table of fewer is in the cache, and its
+/// rows are searched one after another.
+const STAGED_FROM: usize = 8192;
+
 /// The table from the hash of a key to its group.
 #[derive(Debug)]
 enum Table {
@@ -148,6 +179,10 @@ pub(crate) struct GroupTable {
     table: Table,
     /// The keys read from `values` to tell a row's key from the key of a group ([`GroupTable::key_reads`]).
     reads: u64,
+    /// The searches that read keys as they went, each waiting for its own ([`GroupTable::chained_searches`]).
+    chained: u64,
+    /// The group each row of the batch being interned would be of, by its hash alone.
+    found: Vec<u32>,
 }
 
 impl GroupTable {
@@ -172,6 +207,14 @@ impl GroupTable {
         self.reads
     }
 
+    /// How many rows were searched with the keys read as the search went, each key waited for before the search
+    /// goes on: every row of a small table, and of a large one the rows whose key no group had when their batch
+    /// came.
+    #[cfg(test)]
+    fn chained_searches(&self) -> u64 {
+        self.chained
+    }
+
     /// The number of the group of each of the rows `which` of `rows`, adding the groups not seen yet.
     pub(crate) fn intern(
         &mut self,
@@ -183,7 +226,36 @@ impl GroupTable {
         out.clear();
         match &mut self.table {
             Table::Kept(table) => {
-                for &row in which {
+                let staged = self.values.num_rows() >= STAGED_FROM;
+                let found = &mut self.found;
+                found.clear();
+                if staged {
+                    // By the hash alone: the group of the first key of each row's hash, with no key read.
+                    found.extend(which.iter().map(|&row| {
+                        table.find(hashes[row], |_| true).map_or(NO_GROUP, |&group| group)
+                    }));
+                    // The keys of those groups against the rows': another key of the same hash leaves the row
+                    // without a group here.
+                    let mut read = 0;
+                    for (found, &row) in found.iter_mut().zip(which) {
+                        if *found != NO_GROUP {
+                            read += 1;
+                            if self.values.row(*found as usize) != rows.row(row) {
+                                *found = NO_GROUP;
+                            }
+                        }
+                    }
+                    self.reads += read;
+                }
+                // In the order of the rows, those without a group, which are all of them in a small table: a row
+                // before it in the batch may have added its key, or its key may be another of its hash; if
+                // neither, its group is new.
+                for (at, &row) in which.iter().enumerate() {
+                    if let Some(&found) = found.get(at).filter(|found| **found != NO_GROUP) {
+                        out.push(found as usize);
+                        continue;
+                    }
+                    self.chained += 1;
                     let key = rows.row(row);
                     let hash = hashes[row];
                     let values = &self.values;
@@ -302,6 +374,48 @@ mod tests {
         let (groups, reads) = reads_of(&[Rc::clone(&numbers), Rc::clone(&numbers), numbers]);
         assert_eq!(groups, 1_000);
         assert!(reads >= 9_000, "{reads} keys of twenty-seven bytes read back");
+    }
+
+    /// The rows of a batch whose keys a large table already has are found in stages, none waiting for the key of
+    /// another: only a row whose key no group had when its batch came is searched with the keys read as the
+    /// search goes. Searched all that way, 4.3 million groups of a number and a text took 81 ns a row. A table of
+    /// a few groups is in the cache, and its rows are searched one after another.
+    #[test]
+    fn a_row_whose_group_is_in_a_large_table_is_found_without_a_search_that_waits_for_keys() {
+        use teseladb_columns::array::StringArray;
+        let texts = |rows: std::ops::Range<usize>, of: usize| -> ArrayRef {
+            Rc::new(StringArray::from_iter_values(rows.map(|n| format!("text {}", n % of))))
+        };
+        let keys = KeyRows::try_new(&[DataType::Utf8], 7).expect("keys");
+        let mut table = keys.table();
+        let (mut hashes, mut out) = (Vec::new(), Vec::new());
+        // The first batch brings ten thousand keys: each is searched as it is added.
+        let rows = keys.rows(&[texts(0..10_000, 10_000)], &mut hashes).expect("rows");
+        let all: Vec<usize> = (0..10_000).collect();
+        table.intern(&rows, &all, &hashes, &mut out);
+        assert_eq!((table.len(), table.chained_searches()), (10_000, 10_000));
+        let first = out.clone();
+        // The second brings them again and ten new ones, each twice.
+        let again: Vec<String> = (0..10_000)
+            .map(|n| format!("text {n}"))
+            .chain((0..20).map(|n| format!("new {}", n % 10)))
+            .collect();
+        let again: ArrayRef = Rc::new(StringArray::from_iter_values(again));
+        let rows = keys.rows(&[again], &mut hashes).expect("rows");
+        let all: Vec<usize> = (0..10_020).collect();
+        table.intern(&rows, &all, &hashes, &mut out);
+        assert_eq!(table.len(), 10_010);
+        assert_eq!(&out[..10_000], first.as_slice());
+        assert_eq!(out[10_000..10_010], out[10_010..]);
+        assert_eq!(out[10_000..10_010], (10_000..10_010).collect::<Vec<_>>());
+        // Only the twenty rows of the new keys: the second of each finds the key the first added.
+        assert_eq!(table.chained_searches(), 10_000 + 20);
+        // A table of a thousand groups searches every row as it goes.
+        let mut small = keys.table();
+        let rows = keys.rows(&[texts(0..3_000, 1_000)], &mut hashes).expect("rows");
+        let all: Vec<usize> = (0..3_000).collect();
+        small.intern(&rows, &all, &hashes, &mut out);
+        assert_eq!((small.len(), small.chained_searches()), (1_000, 3_000));
     }
 
     #[test]

@@ -1,0 +1,111 @@
+//! What grouping costs, a row in nanoseconds (025 campaign, 0.3.0).
+//!
+//! The hash aggregate alone, driven as a node drives it and without one: ten million rows like those of the
+//! operator queries, grouped by keys of three kinds. A key of a number and a text, 4.3 million groups, is the
+//! `DISTINCT` of the operator queries, whose table of groups took 81 ns a row in the profiled pass `u1-all`; it runs
+//! here with all the memory it asks for and with the default limit of an operator, past which it spills its
+//! partitions and merges them back. A number alone is a million groups whose keys the table keeps beside their
+//! group, and a text of five values is a table that stays in the cache.
+//!
+//! ```text
+//! cargo run --release -p teseladb-sqlexec --example aggregate_floor
+//! ```
+
+use std::rc::Rc;
+use std::time::Instant;
+
+use teseladb_columns::account::MemoryAccount;
+use teseladb_columns::array::{ArrayRef, Int64Array, StringArray};
+use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef};
+use teseladb_columns::record_batch::RecordBatch;
+use teseladb_sqlexec::aggregate::{AggregateMode, HashAggregate};
+use teseladb_sqlexec::driver::{Driver, Node};
+use teseladb_sqlexec::operator::{OPERATOR_MEMORY_LIMIT, StatementEnv};
+use teseladb_sqlexec::physical_expr::expressions::col;
+use teseladb_sqlexec::source::BatchSource;
+
+const ROWS: usize = 10_000_000;
+const BATCH_ROWS: usize = 8192;
+const USERS: u64 = 1_000_000;
+const DEVICES: [&str; 5] = ["mobile", "desktop", "tablet", "tv", "watch"];
+/// The units of a step: what the node gives an operator that does some hundred units a microsecond.
+const STEP_UNITS: u64 = 102_400;
+
+/// 64 well mixed bits from a number.
+fn mix(x: u64) -> u64 {
+    let x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn schema() -> SchemaRef {
+    Rc::new(Schema::new(vec![
+        Field::new("user_id", DataType::Int64, true),
+        Field::new("device", DataType::Utf8, true),
+    ]))
+}
+
+/// The rows: a user of a million and a device of five, each drawn by the number of the row.
+fn batches(schema: &SchemaRef) -> Vec<RecordBatch> {
+    (0..ROWS as u64)
+        .step_by(BATCH_ROWS)
+        .map(|start| {
+            let rows = start..(start + BATCH_ROWS as u64).min(ROWS as u64);
+            let users: ArrayRef = Rc::new(Int64Array::from_iter_values(
+                rows.clone().map(|n| 1 + (mix(n) % USERS) as i64),
+            ));
+            let devices: ArrayRef = Rc::new(StringArray::from_iter_values(
+                rows.map(|n| DEVICES[(mix(mix(n)) >> 40) as usize % DEVICES.len()]),
+            ));
+            RecordBatch::try_new(Rc::clone(schema), vec![users, devices]).expect("a batch")
+        })
+        .collect()
+}
+
+/// Groups `batches` by `keys` with an operator that may hold `limit` bytes, and says what a row took.
+fn measure(name: &str, keys: &[&str], limit: usize, schema: &SchemaRef, batches: &[RecordBatch]) {
+    let env = StatementEnv::new(1_700_000_000_000_000, 42, MemoryAccount::new(usize::MAX))
+        .with_batch_rows(BATCH_ROWS)
+        .with_operator_memory_limit(limit);
+    let mut best = f64::MAX;
+    let mut said = String::new();
+    for _ in 0..3 {
+        let group_by = keys
+            .iter()
+            .map(|key| (col(key, schema).expect("a key of the schema"), (*key).to_owned()))
+            .collect();
+        let aggregate =
+            HashAggregate::try_new(AggregateMode::Single, group_by, Vec::new(), Rc::clone(schema))
+                .expect("an aggregation");
+        let source = BatchSource::new(Rc::clone(schema), batches.to_vec());
+        let mut root = Node::new(Box::new(aggregate), vec![Node::leaf(Box::new(source))]);
+        let mut driver = Driver::with_units(&env, STEP_UNITS);
+        let start = Instant::now();
+        let out = driver.run(&mut root).expect("the run ends");
+        let nanos = start.elapsed().as_nanos() as f64 / ROWS as f64;
+        let groups: usize = out.iter().map(RecordBatch::num_rows).sum();
+        if nanos < best {
+            best = nanos;
+            said = format!("{groups} groups, {} MiB spilled", driver.store.written_bytes >> 20);
+        }
+    }
+    println!("   {name:<46} {best:7.2} ns a row   {:6.0} ms   {said}", best * ROWS as f64 / 1e6);
+}
+
+fn main() {
+    let schema = schema();
+    let batches = batches(&schema);
+    println!("{ROWS} rows in batches of {BATCH_ROWS}, the fastest of three runs");
+    let whole = usize::MAX;
+    measure("user_id and device, all the memory", &["user_id", "device"], whole, &schema, &batches);
+    measure(
+        "user_id and device, the default limit",
+        &["user_id", "device"],
+        OPERATOR_MEMORY_LIMIT,
+        &schema,
+        &batches,
+    );
+    measure("user_id", &["user_id"], whole, &schema, &batches);
+    measure("device", &["device"], whole, &schema, &batches);
+}
