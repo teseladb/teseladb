@@ -346,9 +346,9 @@ mod tests {
         let mut zero = with.clone();
         *zero.last_mut().unwrap() = 0;
         assert!(decode_directory(&zero, 1, (0, 100)).is_err(), "a byte of no piece");
-        *zero.last_mut().unwrap() = 0x40;
-        assert!(decode_directory(&zero, 1, (0, 100)).is_err(), "a bit of no piece");
         *zero.last_mut().unwrap() = 0x20;
+        assert!(decode_directory(&zero, 1, (0, 100)).is_err(), "a bit of no piece");
+        *zero.last_mut().unwrap() = 0x40;
         assert!(decode_directory(&zero, 1, (0, 100)).is_err(), "runs in a file written without");
         // The bounds of the fields (025, `min` and `max` from the blocks) are a piece.
         let bounds = Pieces { bounds: true, ..Pieces::NONE };

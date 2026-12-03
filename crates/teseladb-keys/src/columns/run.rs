@@ -8,13 +8,16 @@
 //! campaign, `scan_floor`, 3-12-2026).
 //!
 //! A run is a column block as any other, which [`super::ColumnsView`] reads: the documents of its blocks in their
-//! order, each column the columns of its blocks one after the other. Blocks join only while the run stays, field by
-//! field, what each of them was: the same names in the same order, each with a column in all of them or in none, the
-//! same nested paths and the same flags. A block that differs starts a run of its own, so a run keeps every column
-//! its blocks kept. A block with a dictionary does not join: its codes number the strings of its own block.
+//! order, each column the columns of its blocks one after the other. Blocks join only while the run says of every
+//! field what each of them said: a field has a column in all of them or in none, and a field that only some of them
+//! name has a column in those and is known to be missing from every document of the others, where its column holds
+//! no value. The fields may come in another order in each block, as the documents brought them; the nested paths
+//! and the flags are the same. A block that differs starts a run of its own, so a run keeps every column its blocks
+//! kept. A block with a dictionary does not join: its codes number the strings of its own block.
 
 use super::{
-    BOUNDS, BadColumns, Bounds, DICTIONARY, NESTED, WITH, WITHOUT, get_varint, put_varint, take,
+    ALL_NAMES, BOUNDS, BadColumns, Bounds, DICTIONARY, MAX_NAMES, MAX_NAMES_WIDE, NESTED, WIDE,
+    WITH, WITHOUT, get_varint, put_varint, take,
 };
 
 /// The documents from which a run takes no more blocks. Past a few thousand rows a block, what a scan pays for
@@ -36,6 +39,8 @@ struct Part<'a> {
     head: &'a [u8],
     /// `None` for a field without a column.
     column: Option<Column<'a>>,
+    /// The bounds of a field, when the block keeps them and knows this one's.
+    bounds: Option<Bounds>,
 }
 
 /// A column block taken apart.
@@ -44,8 +49,6 @@ struct Sections<'a> {
     flags: u8,
     fields: Vec<Part<'a>>,
     paths: Vec<Part<'a>>,
-    /// The bounds of each field, when the block keeps them.
-    bounds: Vec<Option<Bounds>>,
 }
 
 /// A column of present bits and a document of values.
@@ -87,7 +90,7 @@ fn sections(b: &[u8]) -> Result<Sections<'_>, BadColumns> {
             DICTIONARY => return Err(BadColumns),
             _ => return Err(BadColumns),
         };
-        fields.push(Part { head, column });
+        fields.push(Part { head, column, bounds: None });
     }
     let mut paths = Vec::new();
     if flags & NESTED != 0 {
@@ -97,23 +100,22 @@ fn sections(b: &[u8]) -> Result<Sections<'_>, BadColumns> {
                 pass_name(b, &mut at)?;
             }
             let head = &b[from..at];
-            paths.push(Part { head, column: Some(column(b, &mut at, bitmap)?) });
+            paths.push(Part { head, column: Some(column(b, &mut at, bitmap)?), bounds: None });
         }
     }
-    let mut bounds = Vec::new();
     if flags & BOUNDS != 0 {
-        for _ in 0..fields.len() {
-            bounds.push(match *take(b, &mut at, 1)?.first().ok_or(BadColumns)? {
+        for field in &mut fields {
+            field.bounds = match *take(b, &mut at, 1)?.first().ok_or(BadColumns)? {
                 0 => None,
                 tag @ (1 | 2) => Some(Bounds::get(b, &mut at, tag == 2)?),
                 _ => return Err(BadColumns),
-            });
+            };
         }
     }
     if at != b.len() {
         return Err(BadColumns);
     }
-    Ok(Sections { docs, flags, fields, paths, bounds })
+    Ok(Sections { docs, flags, fields, paths })
 }
 
 /// A field or a nested path of a run of more than one block.
@@ -122,24 +124,42 @@ struct Grown {
     head: Vec<u8>,
     /// The present bits and the elements of its column.
     column: Option<(Vec<u8>, Vec<u8>)>,
+    /// The bounds of a field, while those of each of its blocks are known.
+    bounds: Option<Bounds>,
 }
 
 impl Grown {
     fn of(part: &Part<'_>) -> Grown {
         let column = part.column.as_ref().map(|c| (c.present.to_vec(), c.elements.to_vec()));
-        Grown { head: part.head.to_vec(), column }
+        Grown { head: part.head.to_vec(), column, bounds: part.bounds.clone() }
     }
 
-    /// Whether `part` is the same field or path, with a column as this one or without it as this one.
-    fn is(&self, part: &Part<'_>) -> bool {
-        self.head == part.head && self.column.is_some() == part.column.is_some()
+    /// The field `part` as a run that held `docs` documents before its block takes it in: none of them holds it.
+    fn new_in(part: &Part<'_>, docs: usize) -> Grown {
+        let column = part.column.as_ref().map(|_| (vec![0; docs.div_ceil(8)], Vec::new()));
+        // The documents before held no value, so the bounds of the field are those of this block.
+        Grown { head: part.head.to_vec(), column, bounds: None }
     }
 
-    /// Puts the column of `part`, of `more` documents, after this one's, of `docs`.
-    fn append(&mut self, docs: usize, part: &Part<'_>, more: usize) {
+    /// Puts the column of `part`, of `more` documents, after this one's, of `docs`, with the bounds of both.
+    fn append(&mut self, docs: usize, part: &Part<'_>, more: usize, first: bool) {
         if let (Some((present, elements)), Some(c)) = (&mut self.column, &part.column) {
             append_bits(present, docs, c.present, more);
             elements.extend_from_slice(c.elements);
+        }
+        match (&mut self.bounds, &part.bounds) {
+            // The field's first values in the run: its bounds are this block's.
+            (kept, more) if first => kept.clone_from(more),
+            (Some(bounds), Some(more)) => bounds.merge(more),
+            // The bounds of one of them are not known: nor are those of both.
+            (kept, _) => *kept = None,
+        }
+    }
+
+    /// Takes in `more` documents of a block that does not name the field: none of them holds it.
+    fn skip(&mut self, docs: usize, more: usize) {
+        if let Some((present, _)) = &mut self.column {
+            present.resize((docs + more).div_ceil(8), 0);
         }
     }
 }
@@ -169,7 +189,11 @@ struct Joined {
     flags: u8,
     fields: Vec<Grown>,
     paths: Vec<Grown>,
-    bounds: Vec<Option<Bounds>>,
+}
+
+/// The part among `parts` with the head `head`.
+fn part_of<'p, 'a>(parts: &'p [Part<'a>], head: &[u8]) -> Option<&'p Part<'a>> {
+    parts.iter().find(|part| part.head == head)
 }
 
 impl Joined {
@@ -178,34 +202,59 @@ impl Joined {
             flags: first.flags,
             fields: first.fields.iter().map(Grown::of).collect(),
             paths: first.paths.iter().map(Grown::of).collect(),
-            bounds: first.bounds.clone(),
         }
     }
 
-    /// Whether `next` is, field by field and path by path, the block the run is.
+    /// Whether the run with `next` says of every field and path what the run and `next` say of it.
     fn is(&self, next: &Sections<'_>) -> bool {
-        let same = |grown: &[Grown], parts: &[Part<'_>]| {
-            grown.len() == parts.len() && grown.iter().zip(parts).all(|(g, p)| g.is(p))
-        };
-        self.flags == next.flags
-            && same(&self.fields, &next.fields)
-            && same(&self.paths, &next.paths)
-            && self.bounds.len() == next.bounds.len()
+        if self.flags != next.flags || self.paths.len() != next.paths.len() {
+            return false;
+        }
+        // The same nested paths, each with its column, in whatever order.
+        if !self.paths.iter().all(|path| part_of(&next.paths, &path.head).is_some()) {
+            return false;
+        }
+        let mut names = self.fields.len();
+        for part in &next.fields {
+            match self.fields.iter().find(|field| field.head == part.head) {
+                Some(field) if field.column.is_some() != part.column.is_some() => return false,
+                Some(_) => {}
+                // A field the run does not name: with a column, the documents before it hold no value of it.
+                None if part.column.is_some() => names += 1,
+                None => return false,
+            }
+        }
+        let same_names = names == self.fields.len() && next.fields.len() == self.fields.len();
+        if same_names {
+            return true;
+        }
+        // A field one of them does not name is missing from all its documents only if it counted all its names,
+        // and it must have a column where it is named: without one, the others would lose what they knew of it.
+        let most = if self.flags & WIDE != 0 { MAX_NAMES_WIDE } else { MAX_NAMES };
+        let missing = |field: &&Grown| part_of(&next.fields, &field.head).is_none();
+        self.flags & ALL_NAMES != 0
+            && names <= most
+            && self.fields.iter().filter(missing).all(|field| field.column.is_some())
     }
 
     /// Puts the columns of `next` after those of the run's `docs` documents.
     fn append(&mut self, docs: usize, next: &Sections<'_>) {
-        for (grown, part) in self.fields.iter_mut().zip(&next.fields) {
-            grown.append(docs, part, next.docs);
+        for field in &mut self.fields {
+            match part_of(&next.fields, &field.head) {
+                Some(part) => field.append(docs, part, next.docs, false),
+                None => field.skip(docs, next.docs),
+            }
         }
-        for (grown, part) in self.paths.iter_mut().zip(&next.paths) {
-            grown.append(docs, part, next.docs);
+        for part in &next.fields {
+            if !self.fields.iter().any(|field| field.head == part.head) {
+                let mut field = Grown::new_in(part, docs);
+                field.append(docs, part, next.docs, true);
+                self.fields.push(field);
+            }
         }
-        for (kept, more) in self.bounds.iter_mut().zip(&next.bounds) {
-            match (kept.as_mut(), more) {
-                (Some(bounds), Some(more)) => bounds.merge(more),
-                // The bounds of one of them are not known: nor are those of both.
-                _ => *kept = None,
+        for path in &mut self.paths {
+            if let Some(part) = part_of(&next.paths, &path.head) {
+                path.append(docs, part, next.docs, false);
             }
         }
     }
@@ -326,8 +375,9 @@ impl Run {
             }
         }
         if joined.flags & BOUNDS != 0 {
-            for bounds in &joined.bounds {
-                match bounds {
+            for field in &joined.fields {
+                // A field without a column has no bounds, as in any block.
+                match field.bounds.as_ref().filter(|_| field.column.is_some()) {
                     None => out.push(0),
                     Some(bounds) => {
                         out.push(if bounds.with_nans() { 2 } else { 1 });
@@ -426,18 +476,79 @@ mod tests {
         let long = "x".repeat(super::super::MAX_CELL + 1);
         let without = block(Pieces::NONE, &[event(9).with("country", long.as_str())]);
         assert!(!run.push(&without, 1), "a field without its column");
-        // Another field.
-        let wider = block(Pieces::NONE, &[event(9).with("device", "tv")]);
-        assert!(!run.push(&wider, 1), "a field the run does not have");
-        // The same fields in another order.
-        let turned = block(Pieces::NONE, &[Document::new().with("country", "ES").with("n", 9_i64)]);
-        assert!(!run.push(&turned, 1), "the fields in another order");
+        // A field the run does not name, without a column: the run's documents are known not to hold it, and
+        // with it in the run nothing would be known.
+        let nested = event(9).with("device", Document::new().with("kind", "tv"));
+        assert!(
+            !run.push(&block(Pieces::NONE, &[nested]), 1),
+            "a field without a column the run lacks"
+        );
         // A count of documents that is not the block's.
         let next = block(Pieces::NONE, &events(9..12));
         assert!(!run.push(&next, 2), "a count that is not the block's");
 
         assert!(run.push(&next, 3), "the block that follows as it is joins");
         assert_eq!((run.blocks(), run.docs()), (2, 12));
+    }
+
+    /// Documents bring their fields in the order each was written, and a field only some hold comes first in one
+    /// block and last in another, or is in no document of a block: the blocks join all the same, by the names of
+    /// their fields, and a block that does not name a field holds no value of it.
+    #[test]
+    fn blocks_join_by_the_names_of_their_fields() {
+        let pieces = Pieces { bounds: true, ..Pieces::NONE };
+        let doc = |n: i64| {
+            let doc = Document::new().with("n", n);
+            let doc = if n % 3 == 0 { doc.with("s", format!("v{n}").as_str()) } else { doc };
+            doc.with("x", n as f64)
+        };
+        let docs = |range: std::ops::Range<i64>| range.map(doc).collect::<Vec<_>>();
+        // The first block meets `s` after `x`, the second before it, the third holds no `s`, the fourth no `x`.
+        let fourth: Vec<Document> =
+            (8..10_i64).map(|n| Document::new().with("n", n).with("s", "z")).collect();
+        let parts = [
+            (block(pieces, &docs(1..4)), 3),
+            (block(pieces, &docs(3..6)), 3),
+            (block(pieces, &docs(7..9)), 2),
+            (block(pieces, &fourth), 2),
+        ];
+
+        let run = joined(&parts);
+
+        let view = ColumnsView::parse(&run).expect("a run reads as a block");
+        assert_eq!(view.docs(), 10);
+        let ns: Vec<Option<RawValue<'_>>> = view.cells("n").expect("a column").collect();
+        let expected = [1, 2, 3, 3, 4, 5, 7, 8, 8, 9].map(|n| Some(RawValue::Int64(n)));
+        assert_eq!(ns, expected);
+        let texts = |cell: Option<RawValue<'_>>| match cell {
+            Some(RawValue::String(s)) => Some(s.to_owned()),
+            _ => None,
+        };
+        let s: Vec<Option<String>> = view.cells("s").expect("a column").map(texts).collect();
+        let held = |s: &str| Some(s.to_owned());
+        let none = None;
+        assert_eq!(
+            s,
+            [
+                none.clone(),
+                none.clone(),
+                held("v3"),
+                held("v3"),
+                none.clone(),
+                none.clone(),
+                none.clone(),
+                none,
+                held("z"),
+                held("z")
+            ]
+        );
+        let x: Vec<bool> = view.cells("x").expect("a column").map(|cell| cell.is_some()).collect();
+        assert_eq!(x, [true, true, true, true, true, true, true, true, false, false]);
+        // The bounds of each field are those of the blocks that hold it.
+        assert_eq!(view.bounds("n").and_then(|b| b.ints), Some((1, 9)));
+        assert_eq!(view.bounds("x").and_then(|b| b.doubles), Some((1.0, 8.0)));
+        let strings = view.bounds("s").and_then(|b| b.strings);
+        assert_eq!(strings, Some(("v3".to_owned(), "z".to_owned())));
     }
 
     #[test]

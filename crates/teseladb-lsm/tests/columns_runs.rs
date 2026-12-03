@@ -25,10 +25,15 @@ fn runs() -> ColumnPieces {
 
 /// An LSM whose flush writes one file, so that the runs are those of its data blocks.
 fn open_with(pieces: ColumnPieces, disk: &mut MemDisk) -> Lsm {
+    open_caching(pieces, 16 << 20, disk)
+}
+
+/// [`open_with`] a block cache of `cache_bytes`.
+fn open_caching(pieces: ColumnPieces, cache_bytes: u64, disk: &mut MemDisk) -> Lsm {
     let cfg = LsmConfig {
         memtable_bytes: 64 << 20,
         target_file_bytes: 64 << 20,
-        cache_bytes: 16 << 20,
+        cache_bytes,
         column_pieces: pieces,
         ..small()
     };
@@ -249,4 +254,21 @@ fn a_newer_write_over_a_key_of_a_run_leaves_only_its_block_to_the_rows() {
         [Piece::Batch(sizes[0])],
         "a batch, the rows of the block, a batch"
     );
+}
+
+/// A run is read whole from the disk and kept whole in the cache: one larger than the cache's room is still read,
+/// each time from the disk.
+#[test]
+fn a_run_larger_than_the_cache_is_read_all_the_same() {
+    const KEYS: u64 = 9_000;
+    let (start, end) = span();
+    let mut disk = MemDisk::new();
+    let mut lsm = open_caching(runs(), 64 << 10, &mut disk);
+    write(&mut lsm, &mut disk, KEYS);
+
+    for _ in 0..2 {
+        let pieces = scan(&mut lsm, &mut disk, &start, &end);
+        assert_eq!((batches(&pieces).iter().sum::<usize>(), single(&pieces)), (KEYS as usize, 0));
+        assert_eq!(batches(&pieces).len(), 2, "{pieces:?}");
+    }
 }

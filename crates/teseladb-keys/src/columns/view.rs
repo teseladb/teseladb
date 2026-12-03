@@ -378,7 +378,7 @@ impl<'a> ColumnsView<'a> {
     pub fn bounds(&self, name: &str) -> Option<Bounds> {
         let kept = self.bounds.as_ref()?;
         // The bounds are those of every document of the block: of some of them alone, nothing is known.
-        if name.contains(PATH_SEPARATOR) || self.rows != (0, self.docs) {
+        if name.contains(PATH_SEPARATOR) || self.is_part() {
             return None;
         }
         match self.fields.iter().position(|f| f.name == name) {
@@ -391,6 +391,12 @@ impl<'a> ColumnsView<'a> {
     #[must_use]
     pub fn docs(&self) -> usize {
         self.rows.1 - self.rows.0
+    }
+
+    /// Whether the view gives some documents of the block and not all ([`ColumnsView::rows`]).
+    #[must_use]
+    pub fn is_part(&self) -> bool {
+        self.rows != (0, self.docs)
     }
 
     /// The view of documents `rows` of the block alone, in their order: what a scan reads of a run of column

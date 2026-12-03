@@ -81,8 +81,8 @@ const DICT: u8 = 8;
 /// The bounds of the fields after the paths: a flag of a block and the bit of [`Pieces::bits`].
 const BOUNDS: u8 = 16;
 /// Not a flag of a block: the bit of [`Pieces::bits`] for runs, which a file marks in the
-/// directory of its column blocks.
-const RUNS: u8 = 32;
+/// directory of its column blocks. Bit 32 is the long texts' (`sst-format.md` of 004).
+const RUNS: u8 = 64;
 
 const WITHOUT: u8 = 0;
 const WITH: u8 = 1;
@@ -135,7 +135,7 @@ impl Pieces {
     }
 
     /// One bit for each piece on: 2 nested paths, 4 wide blocks, 8 dictionaries, 16 bounds,
-    /// 32 runs.
+    /// 64 runs.
     #[must_use]
     pub fn bits(self) -> u8 {
         (u8::from(self.nested) * NESTED)
