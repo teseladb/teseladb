@@ -246,25 +246,30 @@ impl<'a> ColumnsView<'a> {
         }
         let bitmap = docs.div_ceil(8);
         let mut fields = Vec::with_capacity(n);
-        // A wide block's names are too many to compare one by one.
-        let mut names = (n > MAX_NAMES).then(HashSet::new);
+        // A block read for the first time has each name once; one checked when it was read is not asked again:
+        // comparing each name with those before it, in every block of a scan, cost as much as opening the rest of
+        // the block (025 campaign, pass c3-texts). A wide block's names are too many to compare one by one.
+        let first_read = values == Values::Check;
+        let mut names = (first_read && n > MAX_NAMES).then(HashSet::new);
         for _ in 0..n {
             let name = name(b, &mut at)?;
-            let twice = match &mut names {
-                Some(set) => !set.insert(name),
-                None => fields.iter().any(|f: &Named<'_>| f.name == name),
-            };
-            // A name of a document never holds the separator: a block whose name does is refused
-            // here, once per block, so that `cells` may take the top-level names first and look
-            // at the asked name only when none has it (the bytes of each name are walked once
-            // already, to check they are UTF-8).
-            if twice || name.as_bytes().contains(&0) {
-                return Err(BadColumns);
+            if first_read {
+                let twice = match &mut names {
+                    Some(set) => !set.insert(name),
+                    None => fields.iter().any(|f: &Named<'_>| f.name == name),
+                };
+                // A name of a document never holds the separator: a block whose name does is refused
+                // here, once per block, so that `cells` may take the top-level names first and look
+                // at the asked name only when none has it (the bytes of each name are walked once
+                // already, to check they are UTF-8).
+                if twice || name.as_bytes().contains(&0) {
+                    return Err(BadColumns);
+                }
             }
             let column = match *take(b, &mut at, 1)?.first().ok_or(BadColumns)? {
                 WITHOUT => Column::Without,
                 WITH => plain(b, &mut at, docs, bitmap, values)?,
-                DICTIONARY => dict(b, &mut at, docs, bitmap)?,
+                DICTIONARY => dict(b, &mut at, docs, bitmap, values)?,
                 _ => return Err(BadColumns),
             };
             fields.push(Named { name: name.into(), column });
@@ -281,6 +286,70 @@ impl<'a> ColumnsView<'a> {
             return Err(BadColumns);
         }
         Ok(ColumnsView { docs, all_names: flags & ALL_NAMES != 0, fields, paths, bounds })
+    }
+
+    /// The documents of block `b`, checked when it was read, when it gives the values of every name of `want`: what
+    /// [`ColumnsView::has_all`] says of the block opened, from the names and the kind of each of its columns alone.
+    /// No column is read, nor the names after the last one asked. A scan asks this of every block before it takes
+    /// its columns. `None` too for bytes that do not read as a block. A name that is a nested path, or more names
+    /// than a mask numbers, needs the block open, and [`ColumnsView::checked`] answers.
+    #[must_use]
+    pub fn serves<S: AsRef<str>>(b: &'a [u8], want: &[S]) -> Option<usize> {
+        if want.len() > u64::BITS as usize
+            || want.iter().any(|n| n.as_ref().contains(PATH_SEPARATOR))
+        {
+            let view = Self::checked(b).ok()?;
+            return view.has_all(want).then(|| view.docs());
+        }
+        let mut at = 0;
+        let docs = usize::try_from(get_varint(b, &mut at).ok()?).ok()?;
+        let flags = *take(b, &mut at, 1).ok()?.first()?;
+        let n = usize::try_from(get_varint(b, &mut at).ok()?).ok()?;
+        if docs == 0 {
+            return None;
+        }
+        let bitmap = docs.div_ceil(8);
+        // A bit for each name asked, set when the block has its column.
+        let every = if want.is_empty() { 0 } else { u64::MAX >> (u64::BITS as usize - want.len()) };
+        let mut found = 0_u64;
+        for _ in 0..n {
+            if found == every {
+                return Some(docs);
+            }
+            let length = usize::try_from(get_varint(b, &mut at).ok()?).ok()?;
+            let name = take(b, &mut at, length).ok()?;
+            let asked = want
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| w.as_ref().as_bytes() == name)
+                .fold(0_u64, |bits, (i, _)| bits | (1 << i));
+            match *take(b, &mut at, 1).ok()?.first()? {
+                // A field asked for that the block keeps no column of.
+                WITHOUT if asked != 0 => return None,
+                WITHOUT => {}
+                WITH => {
+                    take(b, &mut at, bitmap).ok()?;
+                    // The values' document, whose first four bytes are its length.
+                    let values =
+                        u32::from_le_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?);
+                    take(b, &mut at, usize::try_from(values).ok()?).ok()?;
+                }
+                DICTIONARY => {
+                    let held = held(take(b, &mut at, bitmap).ok()?);
+                    let entries = usize::try_from(get_varint(b, &mut at).ok()?).ok()?;
+                    for _ in 0..entries {
+                        let length = usize::try_from(get_varint(b, &mut at).ok()?).ok()?;
+                        take(b, &mut at, length).ok()?;
+                    }
+                    let width = usize::from(*take(b, &mut at, 1).ok()?.first()?);
+                    take(b, &mut at, held.checked_mul(width)?).ok()?;
+                }
+                _ => return None,
+            }
+            found |= asked;
+        }
+        // A name the block does not have is missing from every document only if the block counted all its names.
+        (found == every || flags & ALL_NAMES != 0).then_some(docs)
     }
 
     /// The bounds of the values of top-level field `name` in the block, type by type ([`Bounds`]),
@@ -519,6 +588,7 @@ fn dict<'a>(
     at: &mut usize,
     docs: usize,
     bitmap: usize,
+    how: Values,
 ) -> Result<Column<'a>, BadColumns> {
     let present = present(b, at, docs, bitmap)?;
     let count = held(present);
@@ -538,7 +608,8 @@ fn dict<'a>(
         return Err(BadColumns);
     }
     let codes = take(b, at, count.checked_mul(width).ok_or(BadColumns)?)?;
-    if codes.chunks_exact(width).any(|c| read_code(c) >= n) {
+    // Each code is the number of an entry: looked at when the block is read, not again.
+    if how == Values::Check && codes.chunks_exact(width).any(|c| read_code(c) >= n) {
         return Err(BadColumns);
     }
     Ok(Column::Dict { present, entries: entries.into(), width, codes })

@@ -47,9 +47,9 @@ pub(crate) fn batch(table: &Table, block: usize, payload: Bytes, docs: usize) ->
 
 /// The number of documents of column block `payload`, when it gives every field of `want`.
 pub(crate) fn fits(payload: &Bytes, want: &[String]) -> Option<usize> {
-    // The reader checked the block when it read it from its file (`Table::columns`).
-    let view = ColumnsView::checked(payload).ok()?;
-    view.has_all(want).then(|| view.docs())
+    // The reader checked the block when it read it from its file (`Table::columns`): its names and the kind of each
+    // column answer, and the block is opened once, when the scan takes its columns.
+    ColumnsView::serves(payload, want)
 }
 
 /// What a scan at `read` of keys below `end`, with the range tombstones it sees, knows when it

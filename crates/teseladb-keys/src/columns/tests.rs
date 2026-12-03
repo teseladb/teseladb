@@ -188,6 +188,60 @@ fn a_column_of_texts_gives_them_by_their_lengths() {
     }
 }
 
+/// A scan asks of every block whether it gives the columns it wants before it takes them. Opening the block to
+/// answer was half of what a block costs (025 campaign, pass c3-texts): `serves` answers from the names and the kind
+/// of each column, and says what the block opened says.
+#[test]
+fn a_block_says_whether_it_serves_the_names_asked_without_being_opened() {
+    let long =
+        "a text longer than a cell holds, which only a dictionary keeps in its block ".repeat(2);
+    let plain = |n: i64| {
+        let d = Document::new().with("n", n).with("country", if n % 2 == 0 { "ES" } else { "FR" });
+        let d = d.with("note", long.as_str()).with("inner", Document::new().with("x", n));
+        if n % 3 == 0 { d } else { d.with("amount", n as f64) }
+    };
+    // More names than a block counts: it does not know what its documents lack.
+    let wide = |n: i64| {
+        (0..70).fold(Document::new().with("n", n), |d, f| d.with(format!("f{f:02}"), n + f))
+    };
+    let shapes: [(&str, Vec<Document>); 2] = [
+        ("a few fields", (0..37).map(plain).collect()),
+        ("more names than a block counts", (0..9).map(wide).collect()),
+    ];
+    let nested = path_key(&["inner", "x"]);
+    let wants: Vec<Vec<&str>> = vec![
+        vec![],
+        vec!["n"],
+        vec!["n", "country", "amount"],
+        vec!["amount", "amount"],
+        vec!["note"],
+        vec!["inner"],
+        vec!["absent"],
+        vec!["n", "absent"],
+        vec!["f00", "f69"],
+        vec![nested.as_str()],
+        vec!["n", nested.as_str()],
+    ];
+    for (what, docs) in &shapes {
+        for pieces in [Pieces::NONE, Pieces::ALL] {
+            let payload = built_with(pieces, docs).expect("a block");
+            let opened = ColumnsView::parse(&payload).expect("a block that reads");
+            for want in &wants {
+                let served = opened.has_all(want).then(|| opened.docs());
+                assert_eq!(
+                    ColumnsView::serves(&payload, want),
+                    served,
+                    "{what}, {pieces:?}, {want:?}"
+                );
+            }
+            // A scan never asks it of bytes that are not a block; if it did, the answer is one, not a panic.
+            for cut in 0..payload.len() {
+                let _ = ColumnsView::serves(&payload[..cut], &["n", "country", "absent"]);
+            }
+        }
+    }
+}
+
 #[test]
 fn a_block_with_names_past_those_it_counts_knows_nothing_of_the_others() {
     let mut d = Document::new();
