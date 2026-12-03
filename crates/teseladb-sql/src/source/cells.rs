@@ -25,6 +25,13 @@ use teseladb_keys::columns::{ColumnsView, FixedCells};
 use teseladb_sqlplan::common::ScalarValue;
 use teseladb_sqlplan::expr::Operator;
 
+/// The documents of a block still kept, one in this many or more, from which a condition on a text walks the
+/// texts of all of them one after another; with fewer it reads the text of each at its place.
+const MANY_KEPT: usize = 8;
+
+/// The bytes up to which two texts of one length are compared byte by byte, without a call.
+const SHORT_TEXT: usize = 16;
+
 /// How a cell must compare with the literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Asked {
@@ -55,6 +62,22 @@ impl Asked {
             Asked::LessOrEqual => found != Ordering::Greater,
             Asked::Greater => found == Ordering::Greater,
             Asked::GreaterOrEqual => found != Ordering::Less,
+        }
+    }
+
+    /// Whether the text `text` passes against `literal`. Asked whether they are equal, two texts of another
+    /// length are told apart by it, and short ones byte by byte without a call.
+    #[inline]
+    fn passes_text(self, text: &[u8], literal: &[u8]) -> bool {
+        match self {
+            Asked::Equal => {
+                text.len() == literal.len()
+                    && match text.len() <= SHORT_TEXT {
+                        true => text.iter().zip(literal).all(|(a, b)| a == b),
+                        false => text == literal,
+                    }
+            }
+            _ => self.passes(text.cmp(literal)),
         }
     }
 
@@ -184,7 +207,26 @@ impl Condition {
         match &self.literal {
             Literal::Text(literal) => {
                 let Some(texts) = view.texts(&self.column) else { return false };
-                if texts.buffers().is_some() {
+                if let Some((ends, start, bytes)) = texts.buffers() {
+                    // With every document holding a text and many of them still kept, the texts are walked one
+                    // after another by where each ends, which says where the next starts: finding each at its
+                    // place, with what its place costs to work out, was 45 % of the CPU of a scan whose filter
+                    // on a text keeps one document in eight (025 campaign, profiled pass `n1-all`).
+                    let (ends, _) = ends.as_chunks::<4>();
+                    let many = keep.iter().filter(|kept| **kept).count() * MANY_KEPT >= keep.len();
+                    if many && ends.len() == keep.len() {
+                        let mut from = start;
+                        for (kept, end) in keep.iter_mut().zip(ends) {
+                            let to = u32::from_le_bytes(*end) as usize;
+                            if *kept {
+                                *kept = bytes
+                                    .get(from..to)
+                                    .is_some_and(|text| self.asked.passes_text(text, literal));
+                            }
+                            from = to;
+                        }
+                        return true;
+                    }
                     // Kept as plain buffers: the text of a document is read at its place, and only for the
                     // documents the conditions before left.
                     for (row, kept) in keep.iter_mut().enumerate() {

@@ -401,6 +401,15 @@ impl ScanStats {
 /// built at once, so only with fewer documents kept than that does reading them one by one cost less.
 const SELECTIVE: usize = 64;
 
+/// The column blocks in a row whose documents a scan's filter kept too many of to give only those, after which
+/// the scan stops asking it of every block: asking costs what it costs whatever the answer, and a filter that
+/// keeps one document in eight was asked of every block of ten million rows for nothing (025 campaign, chain
+/// `t3d-operators`: `op_union` went from 72 to 91 ms).
+const ASKED_IN_VAIN: u32 = 8;
+
+/// Once it stopped, the scan asks one block in this many again, in case the filter keeps fewer further on.
+const ASK_AGAIN: u32 = 64;
+
 /// The operator that reads a table of a statement ([`TableRead`]) into batches of the columns it reads.
 pub struct TableScan {
     schema: SchemaRef,
@@ -413,6 +422,11 @@ pub struct TableScan {
     /// marks of the documents of the block in hand they keep.
     cells: CellFilter,
     keep: Vec<bool>,
+    /// The blocks in a row the filter was asked of in vain, the blocks since it stopped being asked of each, and
+    /// the blocks it was asked of in all.
+    in_vain: u32,
+    unasked: u32,
+    asked: u64,
     /// The rows it may still give, when the statement's limit reached it.
     left: Option<usize>,
     concern: ReadConcern,
@@ -472,6 +486,9 @@ impl TableScan {
             filter,
             cells: request.cells.clone(),
             keep: Vec::new(),
+            in_vain: 0,
+            unasked: 0,
+            asked: 0,
             left: request.limit,
             concern,
             stats: Rc::default(),
@@ -510,6 +527,24 @@ impl TableScan {
     /// row the statement keeps.
     pub fn ask(&mut self, cells: CellFilter) {
         self.cells = cells;
+        // Other conditions may keep fewer documents: they are asked of every block again.
+        self.in_vain = 0;
+    }
+
+    /// The column blocks the scan asked its filter of.
+    #[must_use]
+    pub fn blocks_asked(&self) -> u64 {
+        self.asked
+    }
+
+    /// Whether the filter is asked of the block in hand: of every block until it was asked of several in a row in
+    /// vain, and then of one now and again.
+    fn asks(&mut self) -> bool {
+        if self.in_vain < ASKED_IN_VAIN {
+            return true;
+        }
+        self.unasked += 1;
+        self.unasked.is_multiple_of(ASK_AGAIN)
     }
 
     /// What it did so far.
@@ -576,15 +611,25 @@ impl TableScan {
                 // only those become rows. With more, the whole block goes to its arrays at once and the plan's
                 // filter rules them out there. So does a block with a column read only by walking it, where
                 // finding the few would cost more than the arrays of all.
-                let kept = match self.cells.is_empty() || !self.decoder.reads_at_place(&view) {
-                    true => None,
-                    false => self.cells.select(&view, &mut self.keep),
+                let asked =
+                    !self.cells.is_empty() && self.decoder.reads_at_place(&view) && self.asks();
+                let kept = match asked {
+                    true => {
+                        self.asked += 1;
+                        self.cells.select(&view, &mut self.keep)
+                    }
+                    false => None,
                 };
                 let pushed = match kept {
                     Some(kept) if kept.saturating_mul(SELECTIVE) <= view.docs() => {
+                        self.in_vain = 0;
                         self.decoder.push_columns_where(&view, &self.keep)
                     }
-                    _ => self.decoder.push_columns(&view),
+                    Some(_) => {
+                        self.in_vain = self.in_vain.saturating_add(1);
+                        self.decoder.push_columns(&view)
+                    }
+                    None => self.decoder.push_columns(&view),
                 };
                 match pushed {
                     Ok(()) => {

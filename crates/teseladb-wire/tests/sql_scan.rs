@@ -246,6 +246,29 @@ fn a_column_block_gives_only_the_documents_the_filters_conditions_keep() {
     assert_eq!(totals(&mut scan), vec![150]);
 }
 
+/// Asking a filter of the cells of a block costs what it costs whatever the answer. A filter that keeps half the
+/// documents of every block is asked of the first blocks and then of one now and again, not of every one: asked
+/// of all, it made a scan of ten million rows a quarter slower for nothing.
+#[test]
+fn a_filter_that_keeps_most_of_every_block_stops_being_asked_of_each() {
+    // Forty blocks of five documents each.
+    let blocks = || {
+        let pieces = (0..40).map(|n| plain_block(n * 5, (n + 1) * 5)).collect();
+        vec![Part { pieces, examined: 200, next: None }]
+    };
+    let rows = |scan: &mut TableScan| run(scan).iter().map(|batch| batch.num_rows()).sum::<usize>();
+    // Half of them: every document comes, for the plan's filter to choose, and only the first blocks are asked.
+    let half = [col("country").eq(lit("ES"))];
+    let (mut scan, _) = scan_of(blocks(), &["total", "country"], &half, None, None);
+    assert_eq!(rows(&mut scan), 200);
+    assert_eq!(scan.blocks_asked(), 8);
+    // One document of two hundred: every block is asked, and only the block that holds it comes.
+    let one = [col("total").eq(lit(150_i64))];
+    let (mut scan, _) = scan_of(blocks(), &["total", "country"], &one, None, None);
+    assert_eq!(rows(&mut scan), 5);
+    assert_eq!(scan.blocks_asked(), 40);
+}
+
 #[test]
 fn the_documents_of_a_part_are_decoded_one_by_one_beside_its_column_blocks() {
     let (mut scan, _) = scan_of(
