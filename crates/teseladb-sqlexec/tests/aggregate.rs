@@ -154,6 +154,23 @@ fn a_partial_aggregation_that_does_not_reduce_its_rows_gives_the_rest_as_states(
     });
 }
 
+/// Only the final half writes its groups to the temporary store a partition at a time: the partial half gives all
+/// its states early when it is over its limit. It split its rows among sixteen partitions all the same, each batch
+/// taken apart by the hash of its keys and the values of every aggregate copied for each partition: 58 ms of the
+/// 685 ms of an aggregation of 200 groups over ten million rows (025 campaign, profiled pass t2-all: `take` 4.4 %
+/// and the split 4.2 % of the node's CPU). With one partition its states come in the order their groups were first
+/// seen.
+#[test]
+fn a_partial_aggregation_keeps_its_groups_together_and_gives_them_in_the_order_they_came() {
+    let (states, _) =
+        run_with(&env(), &mut grouped(AggregateMode::Partial, "k", source(20_000)), Some(97));
+    assert_eq!(ints(&states, 0), (0..7).map(Some).collect::<Vec<_>>());
+    // The final half over them gives what one aggregation gives.
+    let partial = grouped(AggregateMode::Partial, "k", source(20_000));
+    let (out, _) = run_with(&env(), &mut grouped(AggregateMode::Final, "k", partial), Some(97));
+    assert_eq!(groups_of(&out), oracle(20_000, |n| n % 7));
+}
+
 #[test]
 fn a_partial_aggregation_over_its_limit_emits_early_and_the_final_half_still_merges() {
     let mut partial = grouped(AggregateMode::Partial, "n", source(100_000));
