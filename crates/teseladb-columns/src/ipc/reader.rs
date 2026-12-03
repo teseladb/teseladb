@@ -252,6 +252,16 @@ impl Default for StreamReader {
     }
 }
 
+impl std::fmt::Debug for StreamReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamReader")
+            .field("pending", &self.input.len())
+            .field("schema", &self.schema.is_some())
+            .field("ended", &self.ended)
+            .finish()
+    }
+}
+
 impl StreamReader {
     /// A reader of messages of `max_message` bytes at most.
     pub fn new(max_message: usize) -> StreamReader {
@@ -268,6 +278,12 @@ impl StreamReader {
     /// Takes the next bytes of the stream.
     pub fn push(&mut self, bytes: &[u8]) {
         self.input.extend_from_slice(bytes);
+    }
+
+    /// The bytes taken that no item was made of yet: none once every whole message pushed was given.
+    #[must_use]
+    pub fn pending(&self) -> usize {
+        self.input.len()
     }
 
     /// The next item, or `None` while it has not arrived whole.

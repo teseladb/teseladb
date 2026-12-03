@@ -3,8 +3,10 @@
 //! Whoever drives them carries their frames, between cores by the engine's queues and between nodes by the port
 //! between nodes.
 //!
-//! - A batch crosses the frontier as bytes, in the row format, and the receiver builds it again in its own memory:
-//!   no batch is freed on a shard that did not reserve it.
+//! - A batch crosses the frontier as bytes and the receiver builds it again in its own memory: no batch is freed
+//!   on a shard that did not reserve it. The bytes are units of rows, each after its length: the buffers of the
+//!   columns of a run of rows as they are (`crate::spill`), which the receiver checks as it builds its arrays. A unit
+//!   is not cut: the sender makes them to fit a frame, and where these lines say a row they mean a unit.
 //! - The sender sends to the partition of the hash of the key, with the statement's seed, to every partition
 //!   (broadcast) or to the coordinator (gather). It sends no byte over the credit its receiver granted; a batch over
 //!   the credit waits in it, and while one waits it asks its fragment for no more chunks.
@@ -73,7 +75,7 @@ pub struct BatchFrame {
     pub last_of_chunk: bool,
     /// The last frame of its sender to its partition.
     pub last_of_sender: bool,
-    /// The rows in the row format, each with its length; empty for a mark.
+    /// The rows, as whole units of them, each with its length; empty for a mark.
     pub bytes: Vec<u8>,
 }
 
