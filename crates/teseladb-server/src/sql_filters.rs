@@ -412,6 +412,20 @@ impl DynamicFilter {
         }
     }
 
+    /// Adds to `cells` the conditions its bounds give the cells of the column blocks of a scan whose columns are
+    /// `schema` (025 FR-030): the column at or above its low bound and at or below its high one, each when the
+    /// bound is of the column's type. The documents they rule out are those [`DynamicFilter::apply`] drops, a
+    /// document without a value among them, and they never become rows.
+    pub fn ask_cells(&self, schema: &Schema, cells: &mut teseladb_sql::source::CellFilter) {
+        let Ok(field) = schema.field_with_name(&self.column) else { return };
+        let kind = field.data_type();
+        for (bound, op) in [(&self.low, Operator::GtEq), (&self.high, Operator::LtEq)] {
+            if let Some(value) = bound.as_ref().and_then(|literal| cast(literal, kind)) {
+                cells.push(schema, &self.column, op, &value);
+            }
+        }
+    }
+
     fn document(&self) -> Document {
         let mut doc = Document::new();
         if let Some(low) = &self.low {

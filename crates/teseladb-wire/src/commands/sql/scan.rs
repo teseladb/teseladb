@@ -23,7 +23,7 @@ use teseladb_keys::columns::ColumnsView;
 use teseladb_keys::fields::FieldNumbers;
 use teseladb_keys::zone::Zones;
 use teseladb_range::read::ReadConcern;
-use teseladb_sql::source::{BatchDecoder, ScanRequest, SourceError};
+use teseladb_sql::source::{BatchDecoder, CellFilter, ScanRequest, SourceError};
 use teseladb_sqlexec::budget::Budget;
 use teseladb_sqlexec::operator::{Inputs, Operator, StatementEnv, Step};
 use teseladb_sqlplan::common::SqlError;
@@ -396,6 +396,11 @@ impl ScanStats {
     }
 }
 
+/// A column block goes to the arrays document by document, and not whole, when the conditions asked of its cells
+/// keep at most one document in this many: a value read at its place costs tens of times what it costs in an array
+/// built at once, so only with fewer documents kept than that does reading them one by one cost less.
+const SELECTIVE: usize = 64;
+
 /// The operator that reads a table of a statement ([`TableRead`]) into batches of the columns it reads.
 pub struct TableScan {
     schema: SchemaRef,
@@ -404,6 +409,10 @@ pub struct TableScan {
     decoder: BatchDecoder,
     want: Option<Arc<[String]>>,
     filter: Option<StoredFilter>,
+    /// The conditions of the statement's filter it asks of the cells of each column block (025 FR-030), and the
+    /// marks of the documents of the block in hand they keep.
+    cells: CellFilter,
+    keep: Vec<bool>,
     /// The rows it may still give, when the statement's limit reached it.
     left: Option<usize>,
     concern: ReadConcern,
@@ -461,6 +470,8 @@ impl TableScan {
             decoder,
             want,
             filter,
+            cells: request.cells.clone(),
+            keep: Vec::new(),
             left: request.limit,
             concern,
             stats: Rc::default(),
@@ -492,6 +503,13 @@ impl TableScan {
         let start = self.spans.front().map(|(s, _)| s.clone()).unwrap_or_default();
         self.filter = Some(StoredFilter::new(prefilter, &start, fields)?);
         Ok(())
+    }
+
+    /// Asks `cells` of the column blocks it still reads, in place of the conditions it had: those of the statement's
+    /// filter with those of a dynamic filter that came while the scan was read (025 FR-052). They must keep every
+    /// row the statement keeps.
+    pub fn ask(&mut self, cells: CellFilter) {
+        self.cells = cells;
     }
 
     /// What it did so far.
@@ -553,7 +571,21 @@ impl TableScan {
                 Ok(bson.len())
             }
             SqlPiece::Columns { last, docs, block } => {
-                match self.decoder.push_columns(&block.view()) {
+                let view = block.view();
+                // The conditions of the filter the block's cells answer: when they leave few of its documents,
+                // only those become rows. With more, the whole block goes to its arrays at once and the plan's
+                // filter rules them out there.
+                let kept = match self.cells.is_empty() {
+                    true => None,
+                    false => self.cells.select(&view, &mut self.keep),
+                };
+                let pushed = match kept {
+                    Some(kept) if kept.saturating_mul(SELECTIVE) <= view.docs() => {
+                        self.decoder.push_columns_where(&view, &self.keep)
+                    }
+                    _ => self.decoder.push_columns(&view),
+                };
+                match pushed {
                     Ok(()) => {
                         count(&self.stats.blocks, &COLUMN_BLOCKS, 1);
                         Ok(0)

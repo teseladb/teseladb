@@ -153,6 +153,22 @@ impl<'a> FixedCells<'a> {
     pub fn buffer(&self) -> Option<&'a [u8]> {
         (self.head == 0).then_some(self.elements)
     }
+
+    /// The value of document `row` of the view, if it holds one, without a look at the values of the others: its
+    /// place is its row when every document holds a value, and the count of those before it that do otherwise.
+    #[must_use]
+    pub fn cell(&self, row: usize) -> Option<RawValue<'a>> {
+        if row >= self.docs || !self.holds(row) {
+            return None;
+        }
+        let at = match self.held() == self.docs {
+            true => row,
+            false => held_between(self.present, self.first, self.first + row),
+        };
+        let stride = self.head + self.width;
+        let value = self.elements.get(at * stride + self.head..(at + 1) * stride)?;
+        fixed_value(self.kind, value)
+    }
 }
 
 /// The values of a column that are all texts, as the block keeps them. As the elements of a BSON document, each is
@@ -212,6 +228,25 @@ impl<'a> TextCells<'a> {
                 Some(text)
             }
         })
+    }
+
+    /// The text of document `row` of the view, if it holds one, without a look at the others; only of texts kept
+    /// as plain buffers ([`TextCells::buffers`]), since the elements of a document are found by walking them.
+    #[must_use]
+    pub fn cell(&self, row: usize) -> Option<&'a [u8]> {
+        let Texts::Ends { ends, start, bytes } = self.kept else { return None };
+        if row >= self.docs || !self.holds(row) {
+            return None;
+        }
+        let at = match ends.len() == self.docs * 4 {
+            true => row,
+            false => held_between(self.present, self.first, self.first + row),
+        };
+        let from = match at {
+            0 => start,
+            _ => end_at(ends.get((at - 1) * 4..)?),
+        };
+        bytes.get(from..end_at(ends.get(at * 4..)?))
     }
 
     /// The texts present as plain buffers, when the block keeps them so: where each ends in the bytes, a
@@ -726,6 +761,11 @@ fn name<'a>(b: &'a [u8], at: &mut usize) -> Result<&'a str, BadColumns> {
 /// The documents present bits a column holds.
 fn held(present: &[u8]) -> usize {
     present.iter().map(|x| x.count_ones() as usize).sum()
+}
+
+/// How many of the documents `from..to` of a column hold a value, by its present bits.
+fn held_between(present: &[u8], from: usize, to: usize) -> usize {
+    held_before(present, to) - held_before(present, from)
 }
 
 /// How many of the first `rows` documents of a column hold a value, by its present bits.

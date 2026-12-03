@@ -161,6 +161,9 @@ pub(super) fn piece_reader(
         columns_serve: columns_serve(&schema),
         limit: None,
         prefilter,
+        // The fragment's own filter and its dynamic filters, asked of the cells of each column block: the
+        // fragment applies them whole to the rows the scan gives.
+        cells: cells_of(spec, &early, &schema),
         pipeline: None,
         unpack: None,
     };
@@ -233,6 +236,24 @@ pub(super) fn piece_reader(
         fields,
     });
     Ok(Box::new(EarlyFiltered { scan, filters: early, live }))
+}
+
+/// The conditions a scan of the columns `schema` asks of the cells of its column blocks (025 FR-030): those of the
+/// filter of its fragment `spec` and those of the bounds of the dynamic filters `early` on its columns.
+fn cells_of(
+    spec: &FragmentSpec,
+    early: &[DynamicFilter],
+    schema: &SchemaRef,
+) -> teseladb_sql::source::CellFilter {
+    let mut cells = spec
+        .filter
+        .as_ref()
+        .map(|filter| teseladb_sql::source::fragment_cells(schema, filter))
+        .unwrap_or_default();
+    for filter in early {
+        filter.ask_cells(schema, &mut cells);
+    }
+    cells
 }
 
 /// The query filter the dynamic filters `early`, those on the scan's columns, give the documents of a scan whose
@@ -311,6 +332,8 @@ impl LivePiece {
                 Err(_) => note(Step::PrefilterRefused, 1),
             }
         }
+        // The bounds of the filters are asked of the cells of the column blocks the scan still reads.
+        self.table.borrow_mut().ask(cells_of(&self.spec, &early, &self.schema));
         Some(early)
     }
 }
