@@ -247,7 +247,7 @@ fn chain_spec(chain: &Chain<'_>, place: (&str, i64), batch_rows: u32) -> Option<
     for predicate in &chain.filters {
         let more = spec_of(predicate, schema).ok()?;
         spec.filter = Some(match spec.filter.take() {
-            Some(first) => ExprSpec::Call { name: "$AND".into(), args: vec![first, more] },
+            Some(first) => first.and(more),
             None => more,
         });
     }

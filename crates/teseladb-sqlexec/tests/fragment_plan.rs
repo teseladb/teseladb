@@ -10,10 +10,10 @@ use sql::{Catalogue, env, sorted, tables, text_rows};
 use teseladb_columns::array::{RecordBatch, RecordBatchOptions};
 use teseladb_sqlexec::driver::{Driver, Node};
 use teseladb_sqlexec::error::{COMMAND_NOT_SUPPORTED, code_of};
-use teseladb_sqlexec::fragment::{FragmentSpec, OutKind, PartialSpec};
+use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, OutKind, PartialSpec};
 use teseladb_sqlexec::fragment_expr::node_functions;
 use teseladb_sqlexec::fragment_plan::{fragment_operators, leaf_spec, read_schema, scan_fragment};
-use teseladb_sqlexec::leaf::{LeafCut, LeafFactory, instantiate_spread};
+use teseladb_sqlexec::leaf::{LeafCut, LeafFactory, instantiate_spread, leaf_cut};
 use teseladb_sqlexec::operator::Operator;
 use teseladb_sqlexec::physical_planner::{OperatorSpec, PhysicalPlan, ScanFactory, ScanSpec};
 use teseladb_sqlexec::source::BatchSource;
@@ -165,6 +165,76 @@ fn the_operators_of_a_scan_s_fragments_are_its_reader_and_the_filter_they_carry(
         let OperatorSpec::Scan(reader) = &operators[0] else { panic!("{sql}") };
         assert!(reader.filters.is_empty(), "{sql}");
     }
+}
+
+/// The conditions `filter` is the `AND` of.
+fn conditions(filter: &ExprSpec, out: &mut Vec<ExprSpec>) {
+    match filter {
+        ExprSpec::Call { name, args } if name == "$AND" => {
+            args.iter().for_each(|arg| conditions(arg, out));
+        }
+        other => out.push(other.clone()),
+    }
+}
+
+/// The scan of a plan that is a chain over one.
+fn scan_of(plan: &PhysicalPlan) -> &PhysicalPlan {
+    match &plan.op {
+        OperatorSpec::Scan(_) => plan,
+        _ => scan_of(plan.inputs.first().expect("a chain over a scan")),
+    }
+}
+
+/// The plan of a node's table pushes the conditions of a `WHERE` into its scan, which may let through more than
+/// they do, and keeps the filter over it; the fragment took the two, each condition twice in the filter its operator
+/// evaluates (025 campaign, profiled pass t2-all: `Filter(amount > 990 AND country = ES AND amount > 990 AND
+/// country = ES)`, 7.4 % of the node's CPU in a query that keeps 471 rows of ten million).
+#[test]
+fn a_fragment_carries_each_condition_of_its_filter_once() {
+    let catalogue = Catalogue::operators();
+    let sql = "SELECT amount, country FROM events WHERE amount > 990 AND country = 'ES'";
+    let plan = catalogue.physical(sql).expect("planned");
+    // The tables of these tests filter as their scans say, so their plans keep no filter: the one a node's table
+    // keeps is put over the scan here, a condition a filter.
+    let scan = scan_of(&plan).clone();
+    let OperatorSpec::Scan(spec) = &scan.op else { unreachable!("a scan") };
+    assert_eq!(spec.filters.len(), 2, "{plan}");
+    let filtered = spec.filters.iter().fold(scan.clone(), |below, predicate| PhysicalPlan {
+        op: OperatorSpec::Filter { predicate: Rc::clone(predicate) },
+        schema: Rc::clone(&below.schema),
+        rows: below.rows,
+        inputs: vec![below],
+    });
+    let once = |spec: &FragmentSpec, how: &str| {
+        let mut all = Vec::new();
+        conditions(spec.filter.as_ref().expect("a filter"), &mut all);
+        assert_eq!(all.len(), 2, "{how}: {all:?}");
+        assert_ne!(all[0], all[1], "{how}: {all:?}");
+    };
+    let leaves = InProcess {
+        catalogue: &catalogue,
+        parts: 4,
+        gathered: 0,
+        cuts: Vec::new(),
+        statistics: false,
+        from_statistics: 0,
+    };
+    let cut = leaf_cut(&filtered, &leaves, 512).expect("a leaf");
+    once(&cut.spec, "the leaf cut");
+    let (staged, leaf) = leaf_of(&filtered, vec![4, 4, 4]);
+    let spec = leaf_spec(&staged, &staged.stages[leaf], "db.events", 3, 512).expect("a fragment");
+    once(&spec, "the leaf stage");
+    // And the fragment gives the rows of the statement, with the scan's columns in the scan's order.
+    let spec = FragmentSpec::decode(&spec.encode().expect("encoded")).expect("decoded");
+    let mut rows = Vec::new();
+    for range in ranges_of(&spec, 3) {
+        rows.extend(text_rows(&run_fragment(&spec, range)));
+    }
+    let names: Vec<&str> = scan.schema.fields().iter().map(|f| f.name().as_str()).collect();
+    let same =
+        format!("SELECT {} FROM events WHERE amount > 990 AND country = 'ES'", names.join(", "));
+    assert!(!rows.is_empty());
+    assert_eq!(sorted(rows), sorted(catalogue.rows(&same)));
 }
 
 #[test]
