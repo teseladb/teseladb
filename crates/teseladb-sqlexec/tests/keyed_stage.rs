@@ -22,7 +22,7 @@ use teseladb_sqlexec::keyed::{
 };
 use teseladb_sqlexec::leaf::{LeafCut, LeafFactory, instantiate_spread};
 use teseladb_sqlexec::operator::Operator;
-use teseladb_sqlexec::physical_planner::{ScanFactory, ScanSpec};
+use teseladb_sqlexec::physical_planner::{ScanFactory, ScanSpec, TOP_K_MAX_ROWS};
 use teseladb_sqlexec::source::BatchSource;
 use teseladb_sqlplan::common::Result;
 use teseladb_sqlplan::common::config::ConfigOptions;
@@ -522,6 +522,32 @@ fn a_top_k_aggregation_keeps_k_groups_in_each_fragment_and_the_final_half_gives_
             "the unbounded plan bounds nothing"
         );
     }
+}
+
+/// The partitions of a stage keep the first rows of an order themselves while a heap pays for them, as the fragments
+/// of a leaf do: past `TOP_K_MAX_ROWS` a partition's heap would hold every row it has and cut none, and its rows go up
+/// as they are (025 campaign, profiled pass t2-all, for the fragments of a leaf).
+#[test]
+fn a_limit_past_what_a_heap_pays_for_leaves_the_partitions_without_a_top_k() {
+    let catalogue = Catalogue::operators();
+    let with_top_k = |spread: &Spread<'_>| {
+        let ends = spread.stages.iter().flat_map(|stage| &stage.post);
+        ends.filter(|step| matches!(step.partial, Some(PartialSpec::TopK { .. }))).count()
+    };
+    let statement = |limit: usize| {
+        format!(
+            "SELECT user_id, count(*) AS n FROM events GROUP BY user_id ORDER BY n, user_id LIMIT {limit}"
+        )
+    };
+    let few = statement(5);
+    let (rows, spread) = spread_rows(&catalogue, &few, layouts()[0].clone());
+    assert_eq!(rows, catalogue.rows(&few), "{few}");
+    assert!(with_top_k(&spread) > 0, "{few}: its partitions keep their first five rows");
+    let many = statement(TOP_K_MAX_ROWS + 1);
+    let (rows, spread) = spread_rows(&catalogue, &many, layouts()[0].clone());
+    assert!(!rows.is_empty(), "{many}");
+    assert_eq!(rows, catalogue.rows(&many), "{many}");
+    assert_eq!(with_top_k(&spread), 0, "{many}: its partitions keep a heap of that many rows");
 }
 
 #[test]
