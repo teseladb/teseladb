@@ -860,6 +860,11 @@ impl DataCore {
         self
     }
 
+    /// The views this core publishes of the ranges it leads, for the reads served without it (005 FR-028).
+    pub fn views(&self) -> teseladb_range::view::RangeViews {
+        self.host.views()
+    }
+
     /// A client worker served reads of range `g` without this core (005 FR-028). They are not
     /// load for the range's split (007 FR-006): on one node the split would move its half to
     /// another core (FR-040) for reads that use no core, each move leaving its keys unserved
