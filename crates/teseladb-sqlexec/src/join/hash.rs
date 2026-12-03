@@ -15,7 +15,7 @@ use std::rc::Rc;
 use teseladb_columns::account::{Charge, MemoryError};
 use teseladb_columns::array::{Array, ArrayRef, BooleanArray, UInt32Array, new_null_array};
 use teseladb_columns::compute::select::coalesce::BatchCoalescer;
-use teseladb_columns::compute::{interleave_record_batch, take_record_batch};
+use teseladb_columns::compute::{concat_batches, interleave, take_record_batch};
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use teseladb_columns::hash_table::HashTable;
 use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
@@ -419,7 +419,9 @@ impl HashJoin {
                                 self.phase =
                                     if building { Phase::Probe } else { Phase::Unmatched(0) };
                                 if building {
-                                    // The build side is whole: its bounds go to the probe side's leaves.
+                                    // The build side is whole: each partition keeps its rows in one batch, and
+                                    // the side's bounds go to the probe side's leaves.
+                                    self.gather_build()?;
                                     self.send_bounds()?;
                                 }
                                 continue;
@@ -621,6 +623,81 @@ mod tests {
             "{} bytes held for {data} bytes of data in {parts} parts",
             join.buffers.memory_usage()
         );
+        for index in 0..FANOUT {
+            join.take_part(index);
+        }
+        assert_eq!(join.buffers.memory_usage(), 0);
+        Ok(())
+    }
+
+    /// The build side comes in the batches of its input, each split among the partitions: a partition holds
+    /// thousands of batches of a few rows, and the output of every probe batch read all of them (025 campaign, pass
+    /// j1-base: 99 % of a join of two large tables). Once the side is whole each partition keeps one batch.
+    #[test]
+    fn the_build_rows_of_a_partition_are_gathered_into_one_batch_and_their_links_follow_them()
+    -> Result<()> {
+        use teseladb_columns::datatypes::Int64Type;
+
+        const ROWS: i64 = 3_000;
+        const PER_BATCH: i64 = 7;
+        let schema = Rc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let mut join = HashJoin::try_new(
+            JoinType::Inner,
+            Rc::clone(&schema),
+            Rc::clone(&schema),
+            vec![0],
+            vec![0],
+            BuildSide::Right,
+        )?;
+        join.keyed = Some(Keyed::new(42));
+        for first in (0..ROWS).step_by(PER_BATCH as usize) {
+            let last = (first + PER_BATCH).min(ROWS);
+            let keys: ArrayRef = Rc::new(Int64Array::from_iter_values(first..last));
+            let values: ArrayRef =
+                Rc::new(Int64Array::from_iter_values((first..last).map(|k| k * 10)));
+            let batch =
+                RecordBatch::try_new(Rc::clone(&schema), vec![keys, values]).expect("a batch");
+            join.add_build(&batch)?;
+        }
+        let small: Vec<usize> = join.parts.iter().map(|part| part.batches.len()).collect();
+        assert!(
+            small.iter().all(|&batches| batches > 100),
+            "many small batches a partition: {small:?}"
+        );
+        let held = join.buffers.memory_usage();
+
+        join.gather_build()?;
+
+        let mut seen = Vec::new();
+        for part in &join.parts {
+            assert_eq!(part.batches.len(), 1, "one batch a partition");
+            let batch = &part.batches[0];
+            assert_eq!(batch.num_rows(), part.rows.len());
+            let keys = batch.column(0).as_primitive::<Int64Type>();
+            let values = batch.column(1).as_primitive::<Int64Type>();
+            for (entry, &place) in part.rows.iter().enumerate() {
+                // The rows keep the order they came in: the link of each is its place in the one batch.
+                assert_eq!(place, (0, entry as u32));
+                assert_eq!(values.value(entry), keys.value(entry) * 10);
+                seen.push(keys.value(entry));
+            }
+            assert!(
+                keys.values().windows(2).all(|pair| pair[0] < pair[1]),
+                "in the order they came"
+            );
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, (0..ROWS).collect::<Vec<_>>(), "every row once");
+        assert!(
+            join.buffers.memory_usage() <= held,
+            "the gathered batches are counted in place of the small ones"
+        );
+        // Gathering again changes nothing, and neither does a partition without rows.
+        join.gather_build()?;
+        assert!(join.parts.iter().all(|part| part.batches.len() == 1));
         for index in 0..FANOUT {
             join.take_part(index);
         }

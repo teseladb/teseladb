@@ -69,6 +69,39 @@ impl HashJoin {
         self.link(index, keys, rows, |position| (batch, position as u32));
     }
 
+    /// Gathers the build rows of each partition in memory into one batch, once the side is whole. The rows come in
+    /// the batches of their input, each split among the partitions, so a partition holds thousands of batches of a
+    /// few rows, and the output of every probe batch reads the list of all of them: a join of two large tables spent
+    /// 99 % of its time there (025 campaign, profiled pass j1-base). The rows keep their order, and the link of each
+    /// follows it to its place in the batch. A partition whose rows the links of one batch cannot number stays as it
+    /// is.
+    pub(super) fn gather_build(&mut self) -> Result<()> {
+        for part in &mut self.parts {
+            if part.batches.len() < 2 {
+                continue;
+            }
+            let mut starts = Vec::with_capacity(part.batches.len());
+            let mut rows = 0_usize;
+            for batch in &part.batches {
+                starts.push(rows);
+                rows += batch.num_rows();
+            }
+            if u32::try_from(rows).is_err() {
+                continue;
+            }
+            let gathered = concat_batches(&part.batches[0].schema(), &part.batches)?;
+            for batch in &part.batches {
+                self.buffers.uncount_batch(batch);
+            }
+            self.buffers.count_batch(&gathered);
+            part.batches = vec![gathered];
+            for place in &mut part.rows {
+                *place = (0, (starts[place.0 as usize] + place.1 as usize) as u32);
+            }
+        }
+        Ok(())
+    }
+
     /// Adds the rows of `piece`, read back from a spilled partition in the rows a step pays for, gathered into
     /// batches of `target` rows: kept as they come, thousands of small batches would hold more than their rows.
     /// Each row is linked where it will be once gathered, which the probe only reads after the last piece.
