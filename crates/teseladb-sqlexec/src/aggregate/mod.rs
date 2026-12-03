@@ -7,6 +7,8 @@
 //!
 //! - the groups are split into partitions by the hash of their keys, each with its table and its accumulators;
 //! - a step reads as many rows as its budget pays for, and the table grows in stretches;
+//! - a partial half whose first rows were nearly all new groups stops grouping and gives the rest as states, a row a
+//!   state, which the final half merges: its table would hold a group a row and reduce nothing;
 //! - past its memory limit, the partial half gives its states early and starts again, and the final half writes the
 //!   largest partition to the temporary store in chunks of at most 1 MiB; at the end each written partition is read
 //!   back and merged alone, so the memory of the merge is that of one partition;
@@ -139,7 +141,18 @@ pub struct HashAggregate {
     scalar_fields: usize,
     /// The rows of states merged back at the current level, weighed every `batch_rows` of them.
     merged: usize,
+    /// Whether the partial half stopped grouping: nearly every one of its first rows was a new group, so it gives the
+    /// rest as states ([`HashAggregate::pass`]).
+    passing: bool,
+    /// The states of the rows passed on, gathered into batches of `batch_rows` rows.
+    passed: Option<BatchCoalescer>,
 }
+
+/// The rows a partial half groups before it decides whether grouping reduces them.
+const PROBE_ROWS: u64 = 16_384;
+/// The new groups among those rows, as a fraction, from which the partial half stops grouping: four of every five.
+/// Its table would hold nearly a group a row, and the final half groups the states again.
+const PASS_FROM: (u64, u64) = (4, 5);
 
 /// The bytes a state of variable length is weighed at: a string or binary value of a few words.
 const VARIABLE_STATE_BYTES: usize = 32;
@@ -254,6 +267,8 @@ impl HashAggregate {
             weighs,
             scalar_fields,
             merged: 0,
+            passing: false,
+            passed: None,
         })
     }
 
@@ -523,13 +538,29 @@ impl HashAggregate {
             self.pending = Some((batch, from));
             return Ok(Some(Step::Yield));
         }
+        // A partial half decides whether it goes on grouping at the same row under any budget: the slices before it
+        // end there.
+        let probing = self.probes();
+        let rows = if probing {
+            rows.min(usize::try_from(PROBE_ROWS - self.input_rows).unwrap_or(usize::MAX))
+        } else {
+            rows
+        };
         budget.charge(rows, rows_bytes(&batch, from, from + rows));
         self.input_rows += rows as u64;
         let slice = batch.slice(from, rows);
         if from + rows < batch.num_rows() {
             self.pending = Some((batch, from + rows));
         }
+        if self.passing {
+            self.pass(&slice, env)?;
+            return Ok(None);
+        }
         self.consume(&slice, false)?;
+        if probing && self.input_rows == PROBE_ROWS {
+            let groups: u64 = self.partitions.iter().map(|p| p.groups.len() as u64).sum();
+            self.passing = groups * PASS_FROM.1 >= PROBE_ROWS * PASS_FROM.0;
+        }
         // The groups and the accumulators are not buffers: their bytes are charged to the statement here.
         self.outside.hold(&env.memory, self.held());
         // The memory is weighed once a whole batch is in, so what spills or goes out early does not depend on where
@@ -541,6 +572,61 @@ impl HashAggregate {
             self.emit_ready(early, env);
         }
         Ok(None)
+    }
+
+    /// Whether this is a partial half still reading the rows it decides on: an aggregation with keys, whose final
+    /// half merges whatever states it is given.
+    fn probes(&self) -> bool {
+        self.mode == AggregateMode::Partial
+            && !self.group_by.is_empty()
+            && !self.passing
+            && self.input_rows < PROBE_ROWS
+    }
+
+    /// Gives the rows of `batch` as states, each row the state of a group of its own, without grouping them: the
+    /// keys as the row has them and what each aggregate's state is for one row. The final half merges them as it
+    /// merges any states. They go out gathered into batches of `batch_rows` rows, the same under any budget.
+    fn pass(&mut self, batch: &RecordBatch, env: &StatementEnv) -> Result<()> {
+        let rows = batch.num_rows();
+        let mut columns = self
+            .group_by
+            .iter()
+            .map(|(expr, _)| expr.evaluate(batch)?.into_array(rows))
+            .collect::<Result<Vec<_>>>()?;
+        let masks = self.filter_masks(batch)?;
+        for (index, mask) in masks.iter().enumerate() {
+            let values = self.arguments(index, batch, mask.as_ref())?;
+            let mask = mask.as_ref().map(|m| m.as_boolean());
+            columns.extend(self.partitions[0].accumulators[index].convert_to_state(&values, mask)?);
+        }
+        let states = RecordBatch::try_new_with_options(
+            self.state_schema.clone(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )?;
+        let schema = self.state_schema.clone();
+        let gathered =
+            self.passed.get_or_insert_with(|| BatchCoalescer::new(schema, env.batch_rows));
+        gathered.push_batch(states)?;
+        let mut ready = Vec::new();
+        while let Some(batch) = gathered.next_completed_batch() {
+            ready.push(batch);
+        }
+        self.emit_ready(ready, env);
+        Ok(())
+    }
+
+    /// Gives the last states passed on, which did not fill a batch, once the input ends; whether there were any.
+    fn flush_passed(&mut self, env: &StatementEnv) -> Result<bool> {
+        let Some(mut gathered) = self.passed.take() else { return Ok(false) };
+        gathered.finish_buffered_batch()?;
+        let mut ready = Vec::new();
+        while let Some(batch) = gathered.next_completed_batch() {
+            ready.push(batch);
+        }
+        let any = !ready.is_empty();
+        self.emit_ready(ready, env);
+        Ok(any)
     }
 
     fn emit_ready(&mut self, batches: Vec<Batch>, env: &StatementEnv) {
@@ -669,7 +755,13 @@ impl Operator for HashAggregate {
                     match input.take(INPUT) {
                         Some(batch) if batch.num_rows() == 0 => continue,
                         Some(batch) => self.pending = Some((batch, 0)),
-                        None if input.is_finished(INPUT) => return self.finish(budget, input, env),
+                        None if input.is_finished(INPUT) => {
+                            // The states passed on that did not fill a batch go out before the groups.
+                            if self.flush_passed(env)? {
+                                continue;
+                            }
+                            return self.finish(budget, input, env);
+                        }
                         None => return Ok(Step::NeedInput(INPUT)),
                     }
                 }

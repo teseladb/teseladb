@@ -60,16 +60,42 @@ pub(crate) struct Ask<'a> {
     pub(crate) tombstones: &'a [RangeTombstone],
 }
 
+/// What a scan that asks for columns knows of the keys a source holds in its span, beyond where the source's cursor
+/// stands. A history file the scan leaves closed has its cursor at no entry, and its bounds are those of its one
+/// block when it is small: the scan looks once at its first key in the span ([`crate::read::Scan`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Held {
+    /// Nothing more than its cursor says.
+    #[default]
+    Unknown,
+    /// No key of the scan's span.
+    Nothing,
+    /// No key of the scan's span below this logical key.
+    From(Vec<u8>),
+}
+
+impl Held {
+    /// Whether the source may hold a key at or below `hi`.
+    fn reaches(&self, hi: &[u8]) -> bool {
+        match self {
+            Held::Unknown => true,
+            Held::Nothing => false,
+            Held::From(first) => first.as_slice() <= hi,
+        }
+    }
+}
+
 /// Whether a scan takes data block `i` of `table` as its column block, the cursor seeking
 /// `target` into it or, without one, coming to its first entry: the block has a column block,
 /// the read sees each of its versions, it starts where the cursor goes on and ends below
-/// `ask.end`, no range tombstone touches it and no source of `others` may hold one of its keys.
+/// `ask.end`, no range tombstone touches it and no source of `others` may hold one of its keys,
+/// by where its cursor stands and by what the scan knows it holds.
 pub(crate) fn takes<'c>(
     table: &Table,
     i: usize,
     target: Option<&[u8]>,
     ask: &Ask<'_>,
-    mut others: impl Iterator<Item = &'c Cursor>,
+    mut others: impl Iterator<Item = (&'c Cursor, &'c Held)>,
 ) -> bool {
     let choice = (|| {
         let Some(e) = table.column_entry(i) else { return ColumnChoice::NoColumns };
@@ -91,8 +117,8 @@ pub(crate) fn takes<'c>(
         if ask.tombstones.iter().any(|t| t.start.as_slice() <= hi && t.end.as_slice() > lo) {
             return ColumnChoice::Tombstone;
         }
-        match others.find(|c| c.may_give(lo, hi, table)) {
-            Some(Cursor::Mem(_)) => ColumnChoice::Memtable,
+        match others.find(|(c, held)| held.reaches(hi) && c.may_give(lo, hi, table)) {
+            Some((Cursor::Mem(_), _)) => ColumnChoice::Memtable,
             Some(_) => ColumnChoice::OtherFile,
             None => ColumnChoice::Taken,
         }
