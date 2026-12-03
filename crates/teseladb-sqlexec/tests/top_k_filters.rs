@@ -16,14 +16,14 @@ use teseladb_columns::datatypes::SchemaRef;
 use teseladb_sqlexec::budget::Budget;
 use teseladb_sqlexec::driver::{Driver, Node};
 use teseladb_sqlexec::dynamic_targets::{Want, keyed_targets};
-use teseladb_sqlexec::fragment::FragmentSpec;
+use teseladb_sqlexec::fragment::{FragmentSpec, PartialSpec};
 use teseladb_sqlexec::fragment_expr::node_functions;
 use teseladb_sqlexec::fragment_plan::{fragment_operators, read_schema};
 use teseladb_sqlexec::join::{BoundsSink, KeyBounds};
 use teseladb_sqlexec::keyed::keyed_cut;
 use teseladb_sqlexec::leaf::{LeafCut, LeafFactory, instantiate_spread};
 use teseladb_sqlexec::operator::{Inputs, Operator, StatementEnv, Step};
-use teseladb_sqlexec::physical_planner::{ScanFactory, ScanSpec};
+use teseladb_sqlexec::physical_planner::{ScanFactory, ScanSpec, TOP_K_MAX_ROWS};
 use teseladb_sqlexec::source::BatchSource;
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result, ScalarValue};
@@ -156,6 +156,8 @@ struct Leaves<'a> {
     sent: Rc<Cell<usize>>,
     /// The rows the filters dropped.
     dropped: Rc<Cell<usize>>,
+    /// The leaves whose fragments keep the first rows of an order themselves.
+    top_k: Rc<Cell<usize>>,
 }
 
 impl ScanFactory for Leaves<'_> {
@@ -171,6 +173,9 @@ impl LeafFactory for Leaves<'_> {
 
     fn gather(&mut self, cut: &LeafCut) -> Result<Box<dyn Operator>> {
         let spec = FragmentSpec::decode(&cut.spec.encode()?)?;
+        if matches!(spec.partial, Some(PartialSpec::TopK { .. })) {
+            self.top_k.set(self.top_k.get() + 1);
+        }
         let batches = table_ranges(&spec, cut.scan.table.table(), self.parts)
             .into_iter()
             .flat_map(|range| run_fragment(&spec, range, &cut.schema))
@@ -205,6 +210,16 @@ impl LeafFactory for Leaves<'_> {
 /// The rows of `sql` spread over leaves of `parts` fragments whose filters apply after `delay` batches, with the
 /// filters sent and the rows they dropped.
 fn spread(catalogue: &Catalogue, sql: &str, delay: usize) -> (Vec<String>, usize, usize) {
+    let (rows, sent, dropped, _) = spread_counting(catalogue, sql, delay);
+    (rows, sent, dropped)
+}
+
+/// [`spread`], and how many of its leaves gave their fragments a top-k of their own.
+fn spread_counting(
+    catalogue: &Catalogue,
+    sql: &str,
+    delay: usize,
+) -> (Vec<String>, usize, usize, usize) {
     let plan = catalogue.physical(sql).expect("planned");
     let mut leaves = Leaves {
         catalogue,
@@ -213,11 +228,32 @@ fn spread(catalogue: &Catalogue, sql: &str, delay: usize) -> (Vec<String>, usize
         last: None,
         sent: Rc::default(),
         dropped: Rc::default(),
+        top_k: Rc::default(),
     };
     let mut root =
         instantiate_spread(&plan, &mut leaves, 512).unwrap_or_else(|e| panic!("{sql}: {e}"));
     let rows = Driver::with_units(&env(), 97).run(&mut root).expect("rows");
-    (text_rows(&rows), leaves.sent.get(), leaves.dropped.get())
+    (text_rows(&rows), leaves.sent.get(), leaves.dropped.get(), leaves.top_k.get())
+}
+
+/// A fragment keeps the first rows of an order in a heap, and a heap pays while those rows are few: past
+/// `TOP_K_MAX_ROWS` the plan itself sorts in runs. A limit past it still gave every fragment a heap as large as the
+/// limit, which held every row the fragment read and cut none (025 campaign, profiled pass t2-all: with
+/// `ORDER BY ... LIMIT 1 OFFSET 9999999` the fragments' heaps took 3.56 s of the statement's 7.5 s, and the
+/// coordinator sorted the same rows again).
+#[test]
+fn a_limit_past_what_a_heap_pays_for_leaves_the_fragments_without_a_top_k() {
+    let catalogue = Catalogue::operators();
+    let few = "SELECT _id, amount FROM events ORDER BY amount, _id LIMIT 5".to_owned();
+    let (rows, _, _, with_top_k) = spread_counting(&catalogue, &few, 0);
+    assert_eq!(rows, catalogue.rows(&few), "{few}");
+    assert_eq!(with_top_k, 1, "{few}: its fragments keep their first five rows");
+    let past = TOP_K_MAX_ROWS + 1;
+    let many = format!("SELECT _id, amount FROM events ORDER BY amount, _id LIMIT {past}");
+    let (rows, _, _, with_top_k) = spread_counting(&catalogue, &many, 0);
+    assert!(!rows.is_empty(), "{many}");
+    assert_eq!(rows, catalogue.rows(&many), "{many}");
+    assert_eq!(with_top_k, 0, "{many}: its fragments keep a heap of {past} rows");
 }
 
 #[test]
