@@ -7,6 +7,7 @@
 //! them, so the batches do not depend on where a step stopped; it stops when a cursor needs a batch it does not have,
 //! and asks for it.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -32,6 +33,18 @@ pub enum RunSource {
     Disk(SpillReader),
     /// An input of the operator, each of whose batches is sorted.
     Input(InputId),
+}
+
+/// The bytes of a run's next key the merge keeps beside its tree.
+const HEAD_BYTES: usize = 16;
+
+/// The first [`HEAD_BYTES`] bytes of the key `row` as a number that orders as they do, a shorter key filled with
+/// zeros: two keys whose numbers differ order as their numbers, and two with the same number are compared whole.
+fn head(row: &[u8]) -> u128 {
+    let mut bytes = [0u8; HEAD_BYTES];
+    let kept = row.len().min(HEAD_BYTES);
+    bytes[..kept].copy_from_slice(&row[..kept]);
+    u128::from_be_bytes(bytes)
 }
 
 #[derive(Debug)]
@@ -71,6 +84,9 @@ pub struct Merger {
     codec: Option<Rc<SpillCodec>>,
     schema: SchemaRef,
     cursors: Vec<Cursor>,
+    /// The [`head`] of each cursor's next row, `None` for one that ended or waits for its next batch: what the tree
+    /// compares at each of its nodes, without reading the key from the batch of its run.
+    heads: Vec<Option<u128>>,
     tree: Vec<usize>,
     built: bool,
     /// The cursor that waits for a disk operation or an input, if any.
@@ -81,6 +97,8 @@ pub struct Merger {
     fetch: Option<usize>,
     given: usize,
     finished: bool,
+    /// The comparisons of two whole keys the tree made ([`Merger::whole_key_compares`]).
+    whole: Cell<u64>,
 }
 
 impl Merger {
@@ -103,6 +121,7 @@ impl Merger {
             keys,
             codec,
             schema,
+            heads: vec![None; cursors.len()],
             cursors,
             tree,
             built: false,
@@ -113,12 +132,18 @@ impl Merger {
             fetch,
             given: 0,
             finished: false,
+            whole: Cell::new(0),
         }
     }
 
     /// The rows given so far.
     pub fn given(&self) -> usize {
         self.given
+    }
+
+    /// How many times the tree compared two whole keys, each read from the batch of its run.
+    pub fn whole_key_compares(&self) -> u64 {
+        self.whole.get()
     }
 
     /// Loads the next batch of cursor `index`, or says what it needs to.
@@ -158,12 +183,14 @@ impl Merger {
                 Some((batch, _)) if batch.num_rows() == 0 => continue,
                 Some((batch, rows)) => {
                     self.slots.push(batch.clone());
+                    self.heads[index] = Some(head(rows.row(0).data()));
                     cursor.current = Some((batch, rows, self.slots.len() - 1));
                     cursor.position = 0;
                 }
                 None => {
                     cursor.current = None;
                     cursor.done = true;
+                    self.heads[index] = None;
                 }
             }
             return Ok(None);
@@ -173,15 +200,19 @@ impl Merger {
     /// Whether cursor `a` comes after cursor `b`: a cursor that ended comes after every other, and equal keys keep
     /// the order of the runs.
     fn is_after(&self, a: usize, b: usize) -> bool {
-        match (self.cursors[a].row(), self.cursors[b].row()) {
+        match (self.heads[a], self.heads[b]) {
             (None, None) => a > b,
             (None, Some(_)) => true,
             (Some(_), None) => false,
-            (Some(x), Some(y)) => match x.cmp(&y) {
-                Ordering::Less => false,
-                Ordering::Greater => true,
-                Ordering::Equal => a > b,
-            },
+            (Some(x), Some(y)) if x != y => x > y,
+            (Some(_), Some(_)) => {
+                self.whole.set(self.whole.get() + 1);
+                match self.cursors[a].row().cmp(&self.cursors[b].row()) {
+                    Ordering::Less => false,
+                    Ordering::Greater => true,
+                    Ordering::Equal => a > b,
+                }
+            }
         }
     }
 
@@ -294,15 +325,18 @@ impl Merger {
             }
             budget.charge(1, 0);
             let cursor = &mut self.cursors[winner];
-            let (batch, _, slot) = cursor.current.as_ref().invariant("no batch")?;
+            let (batch, rows, slot) = cursor.current.as_ref().invariant("no batch")?;
             self.indices.push((*slot, cursor.position));
             cursor.position += 1;
             if cursor.position >= batch.num_rows() {
                 cursor.current = None;
+                self.heads[winner] = None;
                 if let Some(step) = self.load(winner, input, None)? {
                     self.waiting = Some(winner);
                     return Ok(step);
                 }
+            } else {
+                self.heads[winner] = Some(head(rows.row(cursor.position).data()));
             }
             self.replay();
         }

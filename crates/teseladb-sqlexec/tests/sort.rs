@@ -10,8 +10,12 @@ use teseladb_columns::array::{ArrayRef, Int64Array, StringArray};
 use teseladb_columns::datatypes::Schema;
 use teseladb_columns::record_batch::RecordBatch;
 use teseladb_columns::schema::SortOptions;
+use teseladb_sqlexec::budget::Budget;
 use teseladb_sqlexec::driver::{Driver, Node};
+use teseladb_sqlexec::operator::Inputs;
 use teseladb_sqlexec::physical_expr::expressions::col;
+use teseladb_sqlexec::sort::keys::{SortKeys, sort_batch};
+use teseladb_sqlexec::sort::merge::{MergeStep, Merger, RunSource};
 use teseladb_sqlexec::sort::{ExternalSort, SortedMerge};
 use teseladb_sqlexec::source::BatchSource;
 use teseladb_sqlexec::topk::TopK;
@@ -47,6 +51,69 @@ fn expected(count: i64) -> Vec<Option<i64>> {
     let mut values: Vec<i64> = (0..count).collect();
     values.sort_by_key(|&n| (n % 7, std::cmp::Reverse(n)));
     values.into_iter().map(Some).collect()
+}
+
+/// The merge of `batches`, each sorted by `exprs` into a run in memory: its rows, and the whole keys it compared.
+fn merged(batches: &[RecordBatch], exprs: Vec<PhysicalSortExpr>) -> (Vec<RecordBatch>, u64) {
+    let schema = numbers_schema();
+    let keys = SortKeys::try_new(exprs, &schema).expect("the keys");
+    let runs = batches
+        .iter()
+        .map(|batch| RunSource::Memory([sort_batch(&keys, batch).expect("a run")].into()))
+        .collect();
+    let mut merger = Merger::new(keys, None, schema, runs, 1024, None);
+    let mut inputs = Inputs::new(0);
+    let mut out = Vec::new();
+    loop {
+        match merger.step(&mut Budget::new(97), &mut inputs).expect("a step") {
+            MergeStep::Batch(batch) => out.push(batch),
+            MergeStep::Yield => {}
+            MergeStep::Done => return (out, merger.whole_key_compares()),
+            other => panic!("a merge of runs in memory asked for {other:?}"),
+        }
+    }
+}
+
+/// The tree of a merge compares the next rows of two runs at every node from a leaf to the root, for each row it
+/// gives. With every key read from the batch of its run, those comparisons were a third of the CPU of a window over
+/// ten million rows, whose order is merged from hundreds of runs (025 campaign, profiled pass t2-all:
+/// `Merger::is_after` 29.2 % of its own, 32.0 % with the comparison of the bytes). The first bytes of each run's next
+/// key are kept beside the tree, and two keys are read whole only when those bytes are the same.
+#[test]
+fn a_merge_reads_two_whole_keys_only_when_their_first_bytes_are_the_same() {
+    let by_n = |schema: &Schema| {
+        vec![PhysicalSortExpr {
+            expr: col("n", schema).expect("n"),
+            options: SortOptions::default(),
+        }]
+    };
+    let schema = numbers_schema();
+    // A hundred runs of a hundred rows, every key another number: no two keys start the same.
+    let batches = scrambled(10_000, 100);
+    let (out, whole) = merged(&batches, by_n(&schema));
+    assert_eq!(ints(&out, 0), (0..10_000).map(Some).collect::<Vec<_>>());
+    assert_eq!(whole, 0, "whole keys compared for keys that differ in their first bytes");
+    // By `k`, seven values, and then `n`: the keys of a `k` share their first bytes and differ after them. They are
+    // read whole, and the order is still the order of the sort.
+    let (out, whole) = merged(&batches, by_k_then_n_desc(&schema));
+    assert_eq!(ints(&out, 0), expected(10_000));
+    assert!(whole > 0, "keys with the same first bytes were told apart without reading them");
+    // Texts shorter than the bytes kept, one the start of another: `s` is the text of `n`.
+    let by_s = vec![PhysicalSortExpr {
+        expr: col("s", &schema).expect("s"),
+        options: SortOptions::default(),
+    }];
+    let (out, _) = merged(&batches, by_s);
+    let mut texts: Vec<String> = (0..10_000).map(|n| n.to_string()).collect();
+    texts.sort();
+    let given: Vec<String> = out
+        .iter()
+        .flat_map(|batch| {
+            let s = batch.column(2).as_any().downcast_ref::<StringArray>().expect("texts");
+            (0..batch.num_rows()).map(|row| s.value(row).to_owned()).collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(given, texts);
 }
 
 fn sort_node(batches: Vec<RecordBatch>, fetch: Option<usize>) -> Node {
