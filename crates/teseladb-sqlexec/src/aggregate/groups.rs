@@ -2,7 +2,7 @@
 //! hash table from the hash of those bytes to the number of the group. It is the original's grouping by rows
 //! (`GroupValuesRows`) over the node's table, which grows in stretches so no insertion rebuilds it whole.
 
-use teseladb_columns::array::ArrayRef;
+use teseladb_columns::array::{ArrayRef, new_null_array};
 use teseladb_columns::compute::cast;
 use teseladb_columns::datatypes::DataType;
 use teseladb_columns::hash_table::HashTable;
@@ -11,12 +11,26 @@ use teseladb_hash::Keyed;
 use teseladb_sqlplan::common::Result;
 use teseladb_sqlplan::common::float_semantics::normalize_floats;
 
+/// The most bytes of a key the table of groups keeps beside the number of its group.
+const INLINE_BYTES: usize = 16;
+
+/// The bytes a key of `data_type` takes in the row format when every key of the type takes the same: a mark of
+/// whether it is null, then its value.
+fn fixed_bytes(data_type: &DataType) -> Option<usize> {
+    match data_type {
+        DataType::Boolean => Some(2),
+        other => other.primitive_width().map(|width| 1 + width),
+    }
+}
+
 /// The key rows of the batches of an aggregation, their hashes, and the converter every partition shares.
 #[derive(Debug)]
 pub(crate) struct KeyRows {
     converter: RowConverter,
     keyed: Keyed,
     types: Vec<DataType>,
+    /// The length of every key, when they all have one of at most [`INLINE_BYTES`]: the table keeps such keys.
+    inline: Option<usize>,
 }
 
 impl KeyRows {
@@ -24,7 +38,18 @@ impl KeyRows {
     pub(crate) fn try_new(types: &[DataType], seed: u64) -> Result<Self> {
         let converter =
             RowConverter::new(types.iter().map(|t| SortField::new(t.clone())).collect())?;
-        Ok(Self { converter, keyed: Keyed::new(seed), types: types.to_vec() })
+        // The length the types say, held only if the converter gives it to a key of nulls: a type whose rows the
+        // converter writes another way keeps its keys where they were.
+        let said: Option<usize> = types.iter().map(fixed_bytes).sum();
+        let inline = match said.filter(|bytes| (1..=INLINE_BYTES).contains(bytes)) {
+            Some(bytes) => {
+                let nulls: Vec<ArrayRef> = types.iter().map(|t| new_null_array(t, 1)).collect();
+                let rows = converter.convert_columns(&nulls)?;
+                (rows.row(0).data().len() == bytes).then_some(bytes)
+            }
+            None => None,
+        };
+        Ok(Self { converter, keyed: Keyed::new(seed), types: types.to_vec(), inline })
     }
 
     /// The key columns of `rows` with the keys' types. The row format keeps a dictionary's (or a run-end encoded
@@ -57,7 +82,11 @@ impl KeyRows {
 
     /// The empty groups of a partition.
     pub(crate) fn table(&self) -> GroupTable {
-        GroupTable { values: self.converter.empty_rows(0, 0), table: HashTable::new() }
+        let table = match self.inline {
+            Some(bytes) => Table::Inline { table: HashTable::new(), bytes },
+            None => Table::Kept(HashTable::new()),
+        };
+        GroupTable { values: self.converter.empty_rows(0, 0), table, reads: 0 }
     }
 
     /// The key columns of every group of `groups`, in the order of their numbers, leaving it empty.
@@ -83,11 +112,31 @@ impl KeyRows {
     }
 }
 
+/// A key of at most [`INLINE_BYTES`] bytes, filled with zeros, beside the number of its group.
+#[derive(Debug, Clone, Copy)]
+struct Inline {
+    key: [u8; INLINE_BYTES],
+    group: u32,
+}
+
+/// The table from the hash of a key to its group.
+#[derive(Debug)]
+enum Table {
+    /// The number of each group, whose key is read from the keys kept to tell it from a row's.
+    Kept(HashTable<u32>),
+    /// Each key, of `bytes` bytes every one, beside the number of its group: a row's key is told from a group's
+    /// where the table finds it, without going to the keys kept.
+    Inline { table: HashTable<Inline>, bytes: usize },
+}
+
 /// The groups of one partition of an aggregation.
 #[derive(Debug)]
 pub(crate) struct GroupTable {
+    /// The key of every group, in the order of their numbers: what the groups give when they go out.
     values: Rows,
-    table: HashTable<u32>,
+    table: Table,
+    /// The keys read from `values` to tell a row's key from the key of a group ([`GroupTable::key_reads`]).
+    reads: u64,
 }
 
 impl GroupTable {
@@ -98,7 +147,18 @@ impl GroupTable {
 
     /// The bytes the groups hold.
     pub(crate) fn size(&self) -> usize {
-        self.values.size() + self.table.allocated_bytes()
+        let table = match &self.table {
+            Table::Kept(table) => table.allocated_bytes(),
+            Table::Inline { table, .. } => table.allocated_bytes(),
+        };
+        self.values.size() + table
+    }
+
+    /// How many keys of groups were read from where they are kept, each at its own place in memory, to tell them
+    /// from the key of a row.
+    #[cfg(test)]
+    fn key_reads(&self) -> u64 {
+        self.reads
     }
 
     /// The number of the group of each of the rows `which` of `rows`, adding the groups not seen yet.
@@ -110,20 +170,47 @@ impl GroupTable {
         out: &mut Vec<usize>,
     ) {
         out.clear();
-        for &row in which {
-            let key = rows.row(row);
-            let hash = hashes[row];
-            let values = &self.values;
-            let group = match self.table.find(hash, |&group| values.row(group as usize) == key) {
-                Some(&group) => group as usize,
-                None => {
-                    let group = self.values.num_rows();
-                    self.values.push(key);
-                    self.table.insert(hash, group as u32);
-                    group
+        match &mut self.table {
+            Table::Kept(table) => {
+                for &row in which {
+                    let key = rows.row(row);
+                    let hash = hashes[row];
+                    let values = &self.values;
+                    let reads = &mut self.reads;
+                    let kept = |&group: &u32| {
+                        *reads += 1;
+                        values.row(group as usize) == key
+                    };
+                    let group = match table.find(hash, kept) {
+                        Some(&group) => group as usize,
+                        None => {
+                            let group = self.values.num_rows();
+                            self.values.push(key);
+                            table.insert(hash, group as u32);
+                            group
+                        }
+                    };
+                    out.push(group);
                 }
-            };
-            out.push(group);
+            }
+            Table::Inline { table, bytes } => {
+                for &row in which {
+                    let key = rows.row(row);
+                    let hash = hashes[row];
+                    let mut inline = [0_u8; INLINE_BYTES];
+                    inline[..*bytes].copy_from_slice(&key.data()[..*bytes]);
+                    let group = match table.find(hash, |kept| kept.key == inline) {
+                        Some(kept) => kept.group as usize,
+                        None => {
+                            let group = self.values.num_rows();
+                            self.values.push(key);
+                            table.insert(hash, Inline { key: inline, group: group as u32 });
+                            group
+                        }
+                    };
+                    out.push(group);
+                }
+            }
         }
     }
 }
@@ -149,6 +236,62 @@ mod tests {
         table.intern(&rows, &all, &hashes, &mut out);
         let taken = keys.take_columns(&mut table).expect("columns");
         (out, taken)
+    }
+
+    /// The groups of `columns`, each row interned, and the keys the table read back from where it keeps them.
+    fn reads_of(columns: &[ArrayRef]) -> (usize, u64) {
+        let types: Vec<DataType> = columns.iter().map(|c| c.data_type().clone()).collect();
+        let keys = KeyRows::try_new(&types, 7).expect("keys");
+        let mut hashes = Vec::new();
+        let rows = keys.rows(columns, &mut hashes).expect("rows");
+        let mut table = keys.table();
+        let mut out = Vec::new();
+        let all: Vec<usize> = (0..columns[0].len()).collect();
+        table.intern(&rows, &all, &hashes, &mut out);
+        // The groups are the first rows of each key, in their order, whatever the table keeps.
+        let mut first = std::collections::HashMap::new();
+        for (row, group) in out.iter().enumerate() {
+            let key = rows.row(row).data().to_vec();
+            assert_eq!(*first.entry(key).or_insert(*group), *group, "row {row}");
+        }
+        assert_eq!(first.len(), table.len());
+        // Before the groups are given: giving them leaves the table as new.
+        let reads = table.key_reads();
+        let taken = keys.take_columns(&mut table).expect("columns");
+        assert_eq!(taken[0].len(), first.len());
+        (first.len(), reads)
+    }
+
+    /// The table told a row's key from a group's by reading the group's key from where the keys are kept, a place
+    /// of its own in memory for each row of the input: with a million groups in ten million rows, the table of
+    /// groups was 29.5 % of the node's CPU (025 campaign, profiled pass a1-pass). A key of one short fixed length,
+    /// as a number or a date or a few of them, is kept in the table beside the number of its group.
+    #[test]
+    fn keys_of_one_short_length_are_told_apart_without_reading_the_keys_kept() {
+        use teseladb_columns::array::{Int32Array, Int64Array, StringArray};
+        let numbers: ArrayRef = Rc::new(Int64Array::from_iter((0..10_000).map(|n| {
+            // A null among them, which is a key as any other.
+            (n % 1_000 != 7).then_some(n % 1_000)
+        })));
+        let (groups, reads) = reads_of(&[Rc::clone(&numbers)]);
+        assert_eq!(groups, 1_000);
+        assert_eq!(reads, 0, "keys of nine bytes read back");
+        // Two columns of fixed width, fourteen bytes.
+        let small: ArrayRef = Rc::new(Int32Array::from_iter_values((0..10_000).map(|n| n % 3)));
+        let (groups, reads) = reads_of(&[Rc::clone(&numbers), small]);
+        assert_eq!(groups, 3_000);
+        assert_eq!(reads, 0, "keys of fourteen bytes read back");
+        // Texts have no one length: their keys stay where they were, and are read from there.
+        let texts: ArrayRef = Rc::new(StringArray::from_iter_values(
+            (0..10_000).map(|n| format!("text {}", n % 1_000)),
+        ));
+        let (groups, reads) = reads_of(&[texts]);
+        assert_eq!(groups, 1_000);
+        assert!(reads >= 9_000, "{reads} keys of texts read back");
+        // Three numbers of eight bytes are past what the table keeps beside a group.
+        let (groups, reads) = reads_of(&[Rc::clone(&numbers), Rc::clone(&numbers), numbers]);
+        assert_eq!(groups, 1_000);
+        assert!(reads >= 9_000, "{reads} keys of twenty-seven bytes read back");
     }
 
     #[test]
