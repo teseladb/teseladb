@@ -129,7 +129,7 @@ pub fn leaf_spec(
             OperatorSpec::Filter { predicate } if spec.project.is_empty() => {
                 let more = spec_of(predicate, &schema)?;
                 spec.filter = Some(match spec.filter.take() {
-                    Some(first) => ExprSpec::Call { name: "$AND".into(), args: vec![first, more] },
+                    Some(first) => first.and(more),
                     None => more,
                 });
             }
