@@ -212,6 +212,18 @@ impl Cursor {
         }
     }
 
+    /// Leaves a file's cursor past its end, as a history file left closed stands (FR-031).
+    pub(crate) fn close(&mut self) {
+        if let Cursor::Table { pos, spare, .. } = self {
+            leave(pos, spare, Pos::Done);
+        }
+    }
+
+    /// Whether a file's cursor stands past its end.
+    pub(crate) fn is_done(&self) -> bool {
+        matches!(self, Cursor::Table { pos: Pos::Done, .. })
+    }
+
     /// Moves past the current entry (only a cursor at an entry advances).
     pub(crate) fn advance(&mut self) -> Result<(), LsmError> {
         match self {
