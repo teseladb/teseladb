@@ -157,6 +157,26 @@ struct Inline {
 /// The number of no group: what a search by the hash alone gives a row whose hash no group has.
 const NO_GROUP: u32 = u32::MAX;
 
+thread_local! {
+    /// The rows this thread's aggregations asked their tables of groups for ([`rows_asked`]).
+    static ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, the rows a table of groups is asked for.
+#[inline]
+fn asked(rows: usize) {
+    #[cfg(test)]
+    ASKED.with(|asked| asked.set(asked.get() + rows as u64));
+    #[cfg(not(test))]
+    let _ = rows;
+}
+
+/// The rows the tables of groups of this thread were asked for since the last call, in the tests.
+#[cfg(test)]
+pub(crate) fn rows_asked() -> u64 {
+    ASKED.with(|asked| asked.replace(0))
+}
+
 /// The groups from which the rows of a batch are searched in stages: a table of fewer is in the cache, and its
 /// rows are searched one after another.
 const STAGED_FROM: usize = 8192;
@@ -224,6 +244,7 @@ impl GroupTable {
         out: &mut Vec<usize>,
     ) {
         out.clear();
+        asked(which.len());
         match &mut self.table {
             Table::Kept(table) => {
                 let staged = self.values.num_rows() >= STAGED_FROM;

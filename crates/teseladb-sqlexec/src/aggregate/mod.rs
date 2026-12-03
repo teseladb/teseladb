@@ -395,8 +395,12 @@ impl HashAggregate {
     /// when `merge`, whose keys are their first columns.
     fn consume(&mut self, batch: &RecordBatch, merge: bool) -> Result<()> {
         let rows = batch.num_rows();
-        let key_columns = if self.group_by.is_empty() {
-            vec![new_null_array(&DataType::Null, rows)]
+        // An aggregation without keys has one group, which every row is of: its key is written once and the table
+        // of groups is asked once for its number. Asked for every row, the table was 54 % of the CPU of three sums
+        // over ten million rows (025 campaign, profiled pass `n1-all`).
+        let keyless = self.group_by.is_empty();
+        let key_columns = if keyless {
+            vec![new_null_array(&DataType::Null, rows.min(1))]
         } else if merge {
             batch.columns()[..self.group_by.len()].to_vec()
         } else {
@@ -420,8 +424,14 @@ impl HashAggregate {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut which: Vec<Vec<usize>> = vec![Vec::new(); self.fanout];
-        for (row, hash) in hashes.iter().enumerate() {
-            which[partition_of(*hash, self.fanout)].push(row);
+        if keyless {
+            if let Some(hash) = hashes.first() {
+                which[partition_of(*hash, self.fanout)] = (0..rows).collect();
+            }
+        } else {
+            for (row, hash) in hashes.iter().enumerate() {
+                which[partition_of(*hash, self.fanout)].push(row);
+            }
         }
         let mut groups = std::mem::take(&mut self.groups);
         let merging = merge || self.mode == AggregateMode::Final;
@@ -430,7 +440,14 @@ impl HashAggregate {
                 continue;
             }
             let partition = &mut self.partitions[part];
-            partition.groups.intern(&key_rows, rows_of, &hashes, &mut groups);
+            if keyless {
+                partition.groups.intern(&key_rows, &[0], &hashes, &mut groups);
+                let group = groups.first().copied().unwrap_or(0);
+                groups.clear();
+                groups.resize(rows, group);
+            } else {
+                partition.groups.intern(&key_rows, rows_of, &hashes, &mut groups);
+            }
             let total = partition.groups.len();
             let indices = (rows_of.len() != rows)
                 .then(|| UInt32Array::from_iter_values(rows_of.iter().map(|&r| r as u32)));
@@ -794,5 +811,38 @@ impl Operator for HashAggregate {
             AggregateMode::Final => "FinalAggregate",
             AggregateMode::Single => "HashAggregate",
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use teseladb_columns::account::MemoryAccount;
+    use teseladb_columns::array::Int64Array;
+    use teseladb_columns::datatypes::Schema;
+
+    use super::*;
+    use crate::driver::{Driver, Node};
+    use crate::source::BatchSource;
+
+    /// An aggregation without keys has one group, which every row is of: its table of groups is asked for that
+    /// group once for each piece of a batch it takes, not for every row. Asked for every row, the table was 54 %
+    /// of the CPU of three sums over ten million rows.
+    #[test]
+    fn an_aggregation_without_keys_asks_its_table_of_groups_once_a_batch() {
+        let schema = Rc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let numbers: ArrayRef = Rc::new(Int64Array::from_iter_values(0..10_000));
+        let batch = RecordBatch::try_new(Rc::clone(&schema), vec![numbers]).expect("a batch");
+        let aggregate =
+            HashAggregate::try_new(AggregateMode::Single, Vec::new(), Vec::new(), schema.clone())
+                .expect("an aggregation");
+        let source = BatchSource::new(schema, vec![batch.clone(), batch]);
+        let mut root = Node::new(Box::new(aggregate), vec![Node::leaf(Box::new(source))]);
+        let env = StatementEnv::new(0, 1, MemoryAccount::new(usize::MAX));
+        let _ = groups::rows_asked();
+        let out = Driver::new(&env, Budget::unlimited).run(&mut root).expect("the run ends");
+        assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 1, "its one group");
+        let asked = groups::rows_asked();
+        assert!(asked <= 4, "{asked} rows asked of the table of groups for two batches");
     }
 }
