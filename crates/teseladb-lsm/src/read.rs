@@ -1454,10 +1454,16 @@ impl Scan {
                 }
                 self.tombstones
                     .extend(f.props.tombstones.iter().filter(|x| x.ts <= self.read).cloned());
-                if f.props.min_ts > self.read || f.props.versions == 0 {
+                // A file that sent every key it had whole to its history file keeps its bounds, its mark and no
+                // version (FR-031): it gives nothing, and it still stands in the order of the sources, for the
+                // keys under its deletions to find its history file left closed ([`closed_history_over`]). Passed
+                // by, a write below one of those deletions showed as if the key were not deleted.
+                let empty = f.props.versions == 0;
+                let stands = Arc::ptr_eq(f, t) && t.history.is_some() && t.props.apart.is_some();
+                if f.props.min_ts > self.read || (empty && !stands) {
                     continue;
                 }
-                let pos = if open { Pos::Seek(first.clone()) } else { Pos::Done };
+                let pos = if open && !empty { Pos::Seek(first.clone()) } else { Pos::Done };
                 if open && !Arc::ptr_eq(f, t) {
                     took_one(Took::HistoryOpened);
                 }
