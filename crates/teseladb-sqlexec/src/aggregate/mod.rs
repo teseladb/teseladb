@@ -441,12 +441,12 @@ impl HashAggregate {
             }
             let partition = &mut self.partitions[part];
             if keyless {
-                partition.groups.intern(&key_rows, &[0], &hashes, &mut groups);
+                partition.groups.intern(&key_rows, &[0], &hashes, &mut groups)?;
                 let group = groups.first().copied().unwrap_or(0);
                 groups.clear();
                 groups.resize(rows, group);
             } else {
-                partition.groups.intern(&key_rows, rows_of, &hashes, &mut groups);
+                partition.groups.intern(&key_rows, rows_of, &hashes, &mut groups)?;
             }
             let total = partition.groups.len();
             let indices = (rows_of.len() != rows)
@@ -685,7 +685,7 @@ impl HashAggregate {
             &[0],
             &[hashes.first().copied().unwrap_or(0)],
             &mut groups,
-        );
+        )?;
         for (index, accumulator) in partition.accumulators.iter_mut().enumerate() {
             match self.mode {
                 AggregateMode::Final => {

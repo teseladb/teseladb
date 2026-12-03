@@ -20,14 +20,18 @@
 //! stay in the table beside their group. Writing them took 9.0 ns a row against 7.8, and the table, with slots
 //! twice as large, was searched in 32 ns against 35 for half the memory: 56 ns a row for the operator.
 
-use teseladb_columns::array::{ArrayRef, new_null_array};
+use teseladb_columns::array::{Array, ArrayRef, make_array, new_null_array};
+use teseladb_columns::buffer::{Buffer, NullBufferBuilder};
 use teseladb_columns::compute::cast;
+use teseladb_columns::data::{ArrayData, ArrayDataBuilder};
 use teseladb_columns::datatypes::DataType;
 use teseladb_columns::hash_table::HashTable;
 use teseladb_columns::row::{Row, RowConverter, Rows, SortField};
 use teseladb_hash::Keyed;
 use teseladb_sqlplan::common::Result;
 use teseladb_sqlplan::common::float_semantics::normalize_floats;
+
+use crate::error;
 
 /// The most bytes of a key the table of groups keeps beside the number of its group, and the table of a hash join
 /// beside the head of its chain.
@@ -62,6 +66,42 @@ pub(crate) fn inline_key(key: &[u8], bytes: usize) -> [u8; INLINE_BYTES] {
     inline
 }
 
+/// The keys of the rows of a batch, as their aggregation tells them apart.
+#[derive(Debug)]
+pub(crate) enum KeyBatch {
+    /// In the row format.
+    Rows(Rows),
+    /// The one key column, of texts or binary values, as it came.
+    Texts(ArrayData),
+}
+
+impl KeyBatch {
+    /// The bytes of the key of row `row`; those of a null text are none.
+    #[cfg(test)]
+    fn key(&self, row: usize) -> &[u8] {
+        match self {
+            KeyBatch::Rows(rows) => rows.row(row).data(),
+            KeyBatch::Texts(data) => texts_of(data).0(row).unwrap_or(&[]),
+        }
+    }
+}
+
+/// The text of each row of `data`, a column of texts or binary values with 32-bit offsets, `None` for a null; and
+/// its rows.
+fn texts_of<'a>(data: &'a ArrayData) -> (impl Fn(usize) -> Option<&'a [u8]> + 'a, usize) {
+    let offsets = &data.buffers()[0].typed_data::<i32>()[data.offset()..];
+    let values = data.buffers()[1].as_slice();
+    let nulls = data.nulls();
+    let text = move |row: usize| {
+        let held = nulls.is_none_or(|nulls| nulls.is_valid(row));
+        held.then(|| &values[offsets[row] as usize..offsets[row + 1] as usize])
+    };
+    (text, data.len())
+}
+
+/// What a null key hashes as, when the key is one column of texts.
+const NULL_TEXT: u64 = 0x6e75_6c6c_206b_6579;
+
 /// The key rows of the batches of an aggregation, their hashes, and the converter every partition shares.
 #[derive(Debug)]
 pub(crate) struct KeyRows {
@@ -70,6 +110,8 @@ pub(crate) struct KeyRows {
     types: Vec<DataType>,
     /// The length of every key, when they all have one of at most [`INLINE_BYTES`]: the table keeps such keys.
     inline: Option<usize>,
+    /// Whether the key is one column of texts or binary values, told apart as it comes ([`TextGroups`]).
+    texts: bool,
 }
 
 impl KeyRows {
@@ -78,7 +120,8 @@ impl KeyRows {
         let converter =
             RowConverter::new(types.iter().map(|t| SortField::new(t.clone())).collect())?;
         let inline = inline_length(&converter, types)?;
-        Ok(Self { converter, keyed: Keyed::new(seed), types: types.to_vec(), inline })
+        let texts = matches!(types, [DataType::Utf8 | DataType::Binary]);
+        Ok(Self { converter, keyed: Keyed::new(seed), types: types.to_vec(), inline, texts })
     }
 
     /// The key columns of `rows` with the keys' types. The row format keeps a dictionary's (or a run-end encoded
@@ -101,12 +144,24 @@ impl KeyRows {
 
     /// The rows of `columns` and the hash of each. A float key is normalized first (`-0.0` is `0.0`), so that the two
     /// zeros SQL holds equal fall into one group, as the original's grouping by rows does; the group keeps `0.0`.
-    pub(crate) fn rows(&self, columns: &[ArrayRef], hashes: &mut Vec<u64>) -> Result<Rows> {
+    pub(crate) fn rows(&self, columns: &[ArrayRef], hashes: &mut Vec<u64>) -> Result<KeyBatch> {
+        hashes.clear();
+        if let (true, [column]) = (self.texts, columns) {
+            // One column of texts: each is hashed where it is, and no key is written.
+            let data = column.to_data();
+            {
+                let (text, rows) = texts_of(&data);
+                hashes.extend((0..rows).map(|row| match text(row) {
+                    Some(text) => self.keyed.bytes(text),
+                    None => self.keyed.word(NULL_TEXT),
+                }));
+            }
+            return Ok(KeyBatch::Texts(data));
+        }
         let columns: Vec<ArrayRef> = columns.iter().map(normalize_floats).collect();
         let rows = self.converter.convert_columns(&columns)?;
-        hashes.clear();
         hashes.extend(rows.iter().map(|row| self.keyed.bytes(row.data())));
-        Ok(rows)
+        Ok(KeyBatch::Rows(rows))
     }
 
     /// The empty groups of a partition.
@@ -115,12 +170,26 @@ impl KeyRows {
             Some(bytes) => Table::Inline { table: HashTable::new(), bytes },
             None => Table::Kept(HashTable::new()),
         };
-        GroupTable { values: self.converter.empty_rows(0, 0), table, reads: 0, found: Vec::new() }
+        GroupTable {
+            values: self.converter.empty_rows(0, 0),
+            table,
+            texts: self.texts.then(TextGroups::default),
+            reads: 0,
+            found: Vec::new(),
+        }
+    }
+
+    /// The key columns of the groups numbered `from..from + count` of `groups`.
+    fn decoded(&self, groups: &GroupTable, from: usize, count: usize) -> Result<Vec<ArrayRef>> {
+        match (&groups.texts, self.types.as_slice()) {
+            (Some(texts), [data_type]) => Ok(vec![texts.column(data_type, from, count)?]),
+            _ => self.columns(groups.values.iter().skip(from).take(count)),
+        }
     }
 
     /// The key columns of every group of `groups`, in the order of their numbers, leaving it empty.
     pub(crate) fn take_columns(&self, groups: &mut GroupTable) -> Result<Vec<ArrayRef>> {
-        let columns = self.columns(groups.values.iter())?;
+        let columns = self.decoded(groups, 0, groups.len())?;
         *groups = self.table();
         Ok(columns)
     }
@@ -132,12 +201,143 @@ impl KeyRows {
         from: usize,
         count: usize,
     ) -> Result<Vec<ArrayRef>> {
-        self.columns(groups.values.iter().skip(from).take(count))
+        self.decoded(groups, from, count.min(groups.len().saturating_sub(from)))
     }
 
     /// The bytes the converter holds.
     pub(crate) fn size(&self) -> usize {
         self.converter.size()
+    }
+}
+
+/// The most bytes of a text the table of [`TextGroups`] keeps beside its group: with its length and the number
+/// of the group, a slot of 24 bytes.
+const SHORT_TEXT: usize = 19;
+
+/// The length a slot says of a text it does not keep, which is read from the texts of the groups.
+const LONG_TEXT: u8 = u8::MAX;
+
+/// A text of at most [`SHORT_TEXT`] bytes, filled with zeros, with its length, or the mark of a longer one, beside
+/// the number of its group.
+#[derive(Debug, Clone, Copy)]
+struct TextSlot {
+    key: [u8; SHORT_TEXT],
+    len: u8,
+    group: u32,
+}
+
+/// The groups of an aggregation by one column of texts or binary values. Its keys do not go through the row
+/// format: a text is hashed and compared where its column has it, and a short one stays in the table beside its
+/// group. An aggregation by a text of a few values, a country or a segment, wrote every row's key in the row
+/// format and read its group's back to compare them: the two were 29 % and 34 % of the CPU of such an aggregation
+/// of ten million rows (025 campaign, profiled pass `p2-all`).
+#[derive(Debug, Default)]
+struct TextGroups {
+    /// Where the text of each group ends in `bytes`, in the order of the groups; the null key's is empty.
+    ends: Vec<usize>,
+    bytes: Vec<u8>,
+    /// The group of the null key, once a row had it.
+    null: Option<u32>,
+    table: HashTable<TextSlot>,
+}
+
+impl TextGroups {
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn size(&self) -> usize {
+        self.ends.capacity() * size_of::<usize>()
+            + self.bytes.capacity()
+            + self.table.allocated_bytes()
+    }
+
+    /// A new group of `text`, after the others: its number.
+    fn push(&mut self, text: &[u8]) -> u32 {
+        self.bytes.extend_from_slice(text);
+        self.ends.push(self.bytes.len());
+        (self.ends.len() - 1) as u32
+    }
+
+    /// The number of the group of each of the rows `which` of `data`, adding the groups not seen yet.
+    fn intern(&mut self, data: &ArrayData, which: &[usize], hashes: &[u64], out: &mut Vec<usize>) {
+        let (text, _) = texts_of(data);
+        for &row in which {
+            let Some(text) = text(row) else {
+                let group = match self.null {
+                    Some(group) => group,
+                    None => {
+                        let group = self.push(&[]);
+                        self.null = Some(group);
+                        group
+                    }
+                };
+                out.push(group as usize);
+                continue;
+            };
+            let hash = hashes[row];
+            let group = if text.len() <= SHORT_TEXT {
+                let mut key = [0_u8; SHORT_TEXT];
+                key[..text.len()].copy_from_slice(text);
+                let len = text.len() as u8;
+                match self.table.find(hash, |slot| slot.len == len && slot.key == key) {
+                    Some(slot) => slot.group,
+                    None => {
+                        let group = self.push(text);
+                        self.table.insert(hash, TextSlot { key, len, group });
+                        group
+                    }
+                }
+            } else {
+                let (ends, bytes) = (&self.ends, &self.bytes);
+                let kept = |slot: &TextSlot| {
+                    let group = slot.group as usize;
+                    let start = if group == 0 { 0 } else { ends[group - 1] };
+                    slot.len == LONG_TEXT && bytes[start..ends[group]] == *text
+                };
+                match self.table.find(hash, kept) {
+                    Some(slot) => slot.group,
+                    None => {
+                        let group = self.push(text);
+                        let slot = TextSlot { key: [0; SHORT_TEXT], len: LONG_TEXT, group };
+                        self.table.insert(hash, slot);
+                        group
+                    }
+                }
+            };
+            out.push(group as usize);
+        }
+    }
+
+    /// The texts of the groups numbered `from..from + count`, as a column of `data_type`.
+    fn column(&self, data_type: &DataType, from: usize, count: usize) -> Result<ArrayRef> {
+        let first = if from == 0 { 0 } else { self.ends[from - 1] };
+        let ends = &self.ends[from..from + count];
+        let offsets = std::iter::once(Ok(0))
+            .chain(ends.iter().map(|end| i32::try_from(end - first)))
+            .collect::<std::result::Result<Vec<i32>, _>>()
+            .map_err(|_| error::internal("the texts of the keys of a batch pass 2 GiB"))?;
+        let last = ends.last().copied().unwrap_or(first);
+        let nulls = self
+            .null
+            .map(|group| group as usize)
+            .filter(|group| (from..from + count).contains(group))
+            .and_then(|group| {
+                let mut nulls = NullBufferBuilder::new(count);
+                nulls.append_n_non_nulls(group - from);
+                nulls.append_null();
+                nulls.append_n_non_nulls(from + count - group - 1);
+                nulls.finish()
+            });
+        let data = ArrayDataBuilder::new(data_type.clone())
+            .len(count)
+            .nulls(nulls)
+            .buffers(vec![
+                Buffer::from_vec(offsets),
+                Buffer::from_vec(self.bytes[first..last].to_vec()),
+            ])
+            .build()?;
+        Ok(make_array(data))
     }
 }
 
@@ -206,6 +406,8 @@ pub(crate) struct GroupTable {
     /// The key of every group, in the order of their numbers: what the groups give when they go out.
     values: Rows,
     table: Table,
+    /// The groups of a key of one column of texts, in place of the two above.
+    texts: Option<TextGroups>,
     /// The keys read from `values` to tell a row's key from the key of a group ([`GroupTable::key_reads`]).
     reads: u64,
     /// The group each row of the batch being interned would be of, by its hash alone.
@@ -215,11 +417,17 @@ pub(crate) struct GroupTable {
 impl GroupTable {
     /// The number of groups.
     pub(crate) fn len(&self) -> usize {
-        self.values.num_rows()
+        match &self.texts {
+            Some(texts) => texts.len(),
+            None => self.values.num_rows(),
+        }
     }
 
     /// The bytes the groups hold.
     pub(crate) fn size(&self) -> usize {
+        if let Some(texts) = &self.texts {
+            return texts.size();
+        }
         let table = match &self.table {
             Table::Kept(table) => table.allocated_bytes(),
             Table::Inline { table, .. } => table.allocated_bytes(),
@@ -235,15 +443,33 @@ impl GroupTable {
     }
 
     /// The number of the group of each of the rows `which` of `rows`, adding the groups not seen yet.
+    ///
+    /// # Errors
+    ///
+    /// The keys are not those of this table's aggregation: its key rows gave neither.
     pub(crate) fn intern(
         &mut self,
-        rows: &Rows,
+        rows: &KeyBatch,
         which: &[usize],
         hashes: &[u64],
         out: &mut Vec<usize>,
-    ) {
+    ) -> Result<()> {
         out.clear();
         asked(which.len());
+        match (rows, &mut self.texts) {
+            (KeyBatch::Texts(data), Some(texts)) => texts.intern(data, which, hashes, out),
+            (KeyBatch::Rows(rows), None) => self.intern_rows(rows, which, hashes, out),
+            _ => {
+                return Err(error::internal(
+                    "the keys of a batch are not written as the table of its groups keeps them",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// [`GroupTable::intern`] for keys in the row format.
+    fn intern_rows(&mut self, rows: &Rows, which: &[usize], hashes: &[u64], out: &mut Vec<usize>) {
         match &mut self.table {
             Table::Kept(table) => {
                 // The search of a row with the keys read as it goes: its key against those of the groups of its
@@ -359,7 +585,7 @@ mod tests {
         let mut table = keys.table();
         let mut out = Vec::new();
         let all: Vec<usize> = (0..columns[0].len()).collect();
-        table.intern(&rows, &all, &hashes, &mut out);
+        table.intern(&rows, &all, &hashes, &mut out).expect("keys of this table");
         let taken = keys.take_columns(&mut table).expect("columns");
         (out, taken)
     }
@@ -373,11 +599,11 @@ mod tests {
         let mut table = keys.table();
         let mut out = Vec::new();
         let all: Vec<usize> = (0..columns[0].len()).collect();
-        table.intern(&rows, &all, &hashes, &mut out);
+        table.intern(&rows, &all, &hashes, &mut out).expect("keys of this table");
         // The groups are the first rows of each key, in their order, whatever the table keeps.
         let mut first = std::collections::HashMap::new();
         for (row, group) in out.iter().enumerate() {
-            let key = rows.row(row).data().to_vec();
+            let key = rows.key(row).to_vec();
             assert_eq!(*first.entry(key).or_insert(*group), *group, "row {row}");
         }
         assert_eq!(first.len(), table.len());
@@ -407,13 +633,18 @@ mod tests {
         let (groups, reads) = reads_of(&[Rc::clone(&numbers), small]);
         assert_eq!(groups, 3_000);
         assert_eq!(reads, 0, "keys of fourteen bytes read back");
-        // Texts have no one length: their keys stay where they were, and are read from there.
+        // A key of one column of texts does not go through the row format: a short text stays beside its group.
         let texts: ArrayRef = Rc::new(StringArray::from_iter_values(
             (0..10_000).map(|n| format!("text {}", n % 1_000)),
         ));
-        let (groups, reads) = reads_of(&[texts]);
+        let (groups, reads) = reads_of(&[Rc::clone(&texts)]);
         assert_eq!(groups, 1_000);
-        assert!(reads >= 9_000, "{reads} keys of texts read back");
+        assert_eq!(reads, 0, "short texts read back");
+        // A text beside another column has no one length: such keys stay where they were, and are read from
+        // there.
+        let (groups, reads) = reads_of(&[Rc::clone(&texts), texts]);
+        assert_eq!(groups, 1_000);
+        assert!(reads >= 9_000, "{reads} keys of two texts read back");
         // Three numbers of eight bytes are past what the table keeps beside a group.
         let (groups, reads) = reads_of(&[Rc::clone(&numbers), Rc::clone(&numbers), numbers]);
         assert_eq!(groups, 1_000);
@@ -430,14 +661,16 @@ mod tests {
         let texts = |rows: std::ops::Range<usize>, of: usize| -> ArrayRef {
             Rc::new(StringArray::from_iter_values(rows.map(|n| format!("text {}", n % of))))
         };
-        let keys = KeyRows::try_new(&[DataType::Utf8], 7).expect("keys");
+        // A key of two texts: it is kept apart, in the row format.
+        let keys = KeyRows::try_new(&[DataType::Utf8, DataType::Utf8], 7).expect("keys");
+        let twice = |texts: ArrayRef| [Rc::clone(&texts), texts];
         let mut table = keys.table();
         let (mut hashes, mut out) = (Vec::new(), Vec::new());
         CHAINED.with(|chained| chained.set(0));
         // The first batch brings ten thousand keys: each is searched as it is added.
-        let rows = keys.rows(&[texts(0..10_000, 10_000)], &mut hashes).expect("rows");
+        let rows = keys.rows(&twice(texts(0..10_000, 10_000)), &mut hashes).expect("rows");
         let all: Vec<usize> = (0..10_000).collect();
-        table.intern(&rows, &all, &hashes, &mut out);
+        table.intern(&rows, &all, &hashes, &mut out).expect("keys of this table");
         assert_eq!((table.len(), CHAINED.with(|chained| chained.replace(0))), (10_000, 10_000));
         let first = out.clone();
         // The second brings them again and ten new ones, each twice.
@@ -446,9 +679,9 @@ mod tests {
             .chain((0..20).map(|n| format!("new {}", n % 10)))
             .collect();
         let again: ArrayRef = Rc::new(StringArray::from_iter_values(again));
-        let rows = keys.rows(&[again], &mut hashes).expect("rows");
+        let rows = keys.rows(&twice(again), &mut hashes).expect("rows");
         let all: Vec<usize> = (0..10_020).collect();
-        table.intern(&rows, &all, &hashes, &mut out);
+        table.intern(&rows, &all, &hashes, &mut out).expect("keys of this table");
         assert_eq!(table.len(), 10_010);
         assert_eq!(&out[..10_000], first.as_slice());
         assert_eq!(out[10_000..10_010], out[10_010..]);
@@ -457,10 +690,72 @@ mod tests {
         assert_eq!(CHAINED.with(|chained| chained.replace(0)), 20);
         // A table of a thousand groups searches every row as it goes.
         let mut small = keys.table();
-        let rows = keys.rows(&[texts(0..3_000, 1_000)], &mut hashes).expect("rows");
+        let rows = keys.rows(&twice(texts(0..3_000, 1_000)), &mut hashes).expect("rows");
         let all: Vec<usize> = (0..3_000).collect();
-        small.intern(&rows, &all, &hashes, &mut out);
+        small.intern(&rows, &all, &hashes, &mut out).expect("keys of this table");
         assert_eq!((small.len(), CHAINED.with(|chained| chained.replace(0))), (1_000, 3_000));
+    }
+
+    /// An aggregation by one column of texts, a country or a segment, wrote every row's key in the row format
+    /// and read its group's back to compare them: the two were 29 % and 34 % of the CPU of such an aggregation
+    /// of ten million rows. Its texts are hashed and compared where the column has them: the groups are the
+    /// texts in the order they came, a null among them, and they go out as the column they were.
+    #[test]
+    fn the_groups_of_one_column_of_texts_are_its_texts_in_the_order_they_came() {
+        use teseladb_columns::array::{BinaryArray, StringArray};
+        let long = "a text of more bytes than a slot keeps";
+        let texts: ArrayRef = Rc::new(StringArray::from(vec![
+            Some("ES"),
+            Some(""),
+            None,
+            Some(long),
+            Some("ES"),
+            None,
+            Some("a text of more bytes than a slot keeps"),
+            Some("FR"),
+            Some(""),
+            Some("another text of more bytes than a slot keeps"),
+        ]));
+        let (groups, keys) = groups_of(&[Rc::clone(&texts)]);
+        assert_eq!(groups, vec![0, 1, 2, 3, 0, 2, 3, 4, 1, 5]);
+        let expected: ArrayRef = Rc::new(StringArray::from(vec![
+            Some("ES"),
+            Some(""),
+            None,
+            Some(long),
+            Some("FR"),
+            Some("another text of more bytes than a slot keeps"),
+        ]));
+        assert_eq!(&keys[0], &expected);
+        // A slice of the column, and binary values.
+        let (groups, keys) = groups_of(&[texts.slice(3, 5)]);
+        assert_eq!(groups, vec![0, 1, 2, 0, 3]);
+        let expected: ArrayRef =
+            Rc::new(StringArray::from(vec![Some(long), Some("ES"), None, Some("FR")]));
+        assert_eq!(&keys[0], &expected);
+        let bytes: ArrayRef = Rc::new(BinaryArray::from(vec![
+            Some(&b"\x00"[..]),
+            None,
+            Some(&b"\x00\x00"[..]),
+            Some(&b"\x00"[..]),
+        ]));
+        let (groups, keys) = groups_of(&[Rc::clone(&bytes)]);
+        assert_eq!(groups, vec![0, 1, 2, 0]);
+        assert_eq!(keys[0].data_type(), &DataType::Binary);
+        assert_eq!(keys[0].len(), 3);
+        // Some of the groups, as an aggregation gives them a stretch at a time.
+        let types = [DataType::Utf8];
+        let key_rows = KeyRows::try_new(&types, 7).expect("keys");
+        let mut hashes = Vec::new();
+        let rows = key_rows.rows(&[Rc::clone(&texts)], &mut hashes).expect("rows");
+        let mut table = key_rows.table();
+        let mut out = Vec::new();
+        let all: Vec<usize> = (0..texts.len()).collect();
+        table.intern(&rows, &all, &hashes, &mut out).expect("keys of this table");
+        let some = key_rows.columns_of(&table, 2, 3).expect("columns");
+        let expected: ArrayRef = Rc::new(StringArray::from(vec![None, Some(long), Some("FR")]));
+        assert_eq!(&some[0], &expected);
+        assert_eq!(key_rows.columns_of(&table, 5, 10).expect("columns")[0].len(), 1);
     }
 
     #[test]
