@@ -2603,6 +2603,11 @@ impl CoreLogic for NodeLogic {
                 if let Some(data) = &mut self.data {
                     data.read_outside(g, now);
                 }
+                // The report only says when the range was last read outside the core, which keeps its group awake
+                // (005 FR-028): the core looks at it at its next step, a tick away at most. A step of the core's
+                // data after each report went over every range of the core and published all their views again,
+                // and a scan reports about once for every ten milliseconds each of its ranges is read.
+                return;
             }
         }
         self.data_step();
@@ -3960,6 +3965,33 @@ mod tests {
             s.voters.len() == 3 && s.learners.is_empty()
         });
         c
+    }
+
+    /// A worker tells the core now and then that it served reads of a range without it (005 FR-028), so that the
+    /// range's group stays awake. The report moves nothing else, and each one ran a whole step of the core's data:
+    /// every range of the core gone over and all their views published again (025 campaign, profiled pass t2-all:
+    /// 928 steps and 79.6 ms in each run of a query of 420 ms, 14.7 % of the node's CPU).
+    #[test]
+    fn a_report_of_reads_served_outside_runs_no_step_of_the_cores_data() {
+        use teseladb_meta::bootstrap::DATA_RANGE;
+        let mut c = Cluster::new();
+        let one = GroupDesc { group: GROUP0, voters: vec![NodeId(1)], learners: Vec::new() };
+        c.add_with_data(1, one, true);
+        c.run_until(|c| range_status(c, 1).role == Some(Role::Leader));
+        let views = c.logic(1).data.as_ref().expect("a data core").views();
+        c.run_until(|_| views.get(DATA_RANGE).is_some());
+        // Every step of the core's data publishes the view of the range again: the same view says none ran.
+        let published = views.get(DATA_RANGE).expect("the range's view");
+        let now = c.now;
+        for _ in 0..8 {
+            c.logic(1).on_message(NodeMsg::OutsideReads(DATA_RANGE), now);
+        }
+        let after = views.get(DATA_RANGE).expect("the range's view");
+        assert!(Arc::ptr_eq(&published, &after), "a report published the views again");
+        // The core goes on with its steps at its ticks, where it sees what the reports said.
+        c.run_until(|_| {
+            !Arc::ptr_eq(&published, &views.get(DATA_RANGE).expect("the range's view"))
+        });
     }
 
     #[test]

@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use common::aggregates::{Kind, aggregate};
 use common::*;
+use teseladb_columns::array::{Array, Int64Array, RecordBatch};
 use teseladb_columns::datatypes::SchemaRef;
 use teseladb_sqlexec::aggregate::{AggregateMode, HashAggregate};
 use teseladb_sqlexec::driver::{Driver, Node};
@@ -105,6 +106,52 @@ fn a_final_aggregation_over_its_limit_spills_its_partitions_and_merges_them_back
     assert!(driver.store.largest_chunk <= 1 << 20);
     assert_eq!(driver.store.open_files(), 0, "the spill files are removed");
     assert_eq!(groups_of(&out), oracle(200_000, |n| n));
+}
+
+/// A partial half whose groups are nearly as many as its rows groups them for nothing: the final half groups them
+/// again. With a million groups in ten million rows it gave nine million states, and the two halves spent a third of
+/// the node's CPU in the table of groups (025 campaign, profiled pass t2-all). Once it has read its first rows and
+/// four of every five were a new group, it gives the rest as states without grouping them.
+#[test]
+fn a_partial_aggregation_that_does_not_reduce_its_rows_gives_the_rest_as_states() {
+    const ROWS: i64 = 200_000;
+    const KEYS: i64 = 100_000;
+    // Each key twice, a hundred thousand rows apart: grouped whole, the partial half would give one state a key.
+    let two_each = || {
+        let batches = numbers(ROWS, 1024)
+            .into_iter()
+            .map(|batch| {
+                let keys =
+                    batch.column(0).as_any().downcast_ref::<Int64Array>().expect("the numbers");
+                let folded: Int64Array = keys.iter().map(|n| n.map(|n| n % KEYS)).collect();
+                let mut columns = batch.columns().to_vec();
+                columns[0] = Rc::new(folded);
+                RecordBatch::try_new(batch.schema(), columns).expect("a batch")
+            })
+            .collect();
+        Node::leaf(Box::new(BatchSource::new(numbers_schema(), batches)))
+    };
+    let mut partial = grouped(AggregateMode::Partial, "n", two_each());
+    let schema = partial.op().schema();
+    let (states, _) = run_with(&env(), &mut partial, Some(500));
+    assert!(
+        rows(&states) > KEYS as usize + (ROWS - KEYS) as usize / 2,
+        "{} states: the rows after the first ones were grouped again",
+        rows(&states)
+    );
+    let states = Node::leaf(Box::new(BatchSource::new(schema, states)));
+    let (out, _) = run_with(&env(), &mut grouped(AggregateMode::Final, "n", states), Some(500));
+    let groups = groups_of(&out);
+    assert_eq!(groups.len(), KEYS as usize);
+    assert!(groups.values().all(|(_, count)| *count == Some(2)), "each key counted twice");
+    // A few groups in many rows are reduced, and stay grouped: seven states.
+    let (few, _) =
+        run_with(&env(), &mut grouped(AggregateMode::Partial, "k", source(ROWS)), Some(500));
+    assert_eq!(rows(&few), 7);
+    // What it gives does not depend on where the budget cuts its steps.
+    assert_contract("a partial aggregation that passes its rows on", || {
+        grouped(AggregateMode::Partial, "n", two_each())
+    });
 }
 
 #[test]

@@ -214,6 +214,85 @@ fn a_newer_file_that_holds_no_key_of_a_block_keeps_it_in_columns() {
     assert!(batched * 10 > alone * 7, "{batched} documents in batches, {alone} without the file");
 }
 
+fn key_of(collection: u32, i: i64) -> Vec<u8> {
+    KeyBuilder::document(1, collection, teseladb_bson::RawValue::Int64(i)).as_bytes().to_vec()
+}
+
+/// Writes and deletes each of `keys` in four flushes of level 0, which start the compaction that takes them to the
+/// next level, over the table's file: with nothing below that holds them, their deletions go whole to its history
+/// file. Their marks start at `from`.
+fn written_and_deleted(
+    lsm: &mut Lsm,
+    disk: &mut MemDisk,
+    index: &mut u64,
+    keys: &[Vec<u8>],
+    from: u64,
+) {
+    let mut rng = Rng::new(from);
+    for round in 0..4 {
+        for other in keys {
+            *index += 1;
+            lsm.put(G, *index, other, ts(from + 10 * round, 0), &doc(&mut rng)).unwrap();
+            *index += 1;
+            lsm.delete(G, *index, other, ts(from + 5 + 10 * round, 0)).unwrap();
+        }
+        flush(lsm, disk);
+    }
+    let m = lsm.metrics();
+    assert!(
+        m.history_files >= 1 && m.level_files[0] == 0,
+        "a history file beside the table's: {m:?}"
+    );
+}
+
+#[test]
+fn a_closed_history_file_that_holds_no_key_of_the_scan_keeps_its_blocks_in_columns() {
+    // What a node writes of its own while a table is only read: a key in a collection before the table and one in
+    // a collection after it, written and deleted at each checkpoint. Their flushes are compacted on their own, and
+    // the compaction sends each deletion whole to its history file, with the versions under it. That history file
+    // has one block, from the first of those keys to the last, and holds no key of the table. A scan of the table
+    // left it closed and asked its bounds alone whether it may hide a version of each block: every block of the
+    // table was read document by document (025 campaign, profiled pass t2-all: 770,024 blocks refused for another
+    // file against 42,312 taken, and 10 million entries read one by one in each run of a query, from the moment a
+    // compaction left a history file of 206 versions).
+    let mut disk = MemDisk::new();
+    let cfg = LsmConfig { memtable_bytes: 8 << 20, ..small() };
+    let mut lsm = open(&cfg, &mut disk);
+    let mut rng = Rng::new(7);
+    let mut index = 0;
+    for i in 0..KEYS {
+        index += 1;
+        lsm.put(G, index, &key(i), ts(10 + i, 0), &doc(&mut rng)).unwrap();
+    }
+    flush(&mut lsm, &mut disk);
+    compact(&mut lsm, &mut disk);
+    let alone = check(&mut lsm, &mut disk, ts(9000, 0));
+    assert!(alone > KEYS as usize / 2, "{alone} documents in batches");
+    written_and_deleted(&mut lsm, &mut disk, &mut index, &[key_of(6, 1), key_of(8, 1)], 2000);
+    let before = teseladb_lsm::column_choices();
+    let batched = check(&mut lsm, &mut disk, ts(9000, 0));
+    let after = teseladb_lsm::column_choices();
+    assert_eq!(
+        batched, alone,
+        "the documents in batches, as without that history file: {before:?} to {after:?}"
+    );
+    // A key of the table itself past its last block, written and deleted the same way: a history file now holds a
+    // key of the scan, above every block, and the blocks are handed over whole all the same.
+    // A document's key starts with a bucket of its `_id`, so the keys do not follow their numbers: a number below
+    // the table's whose key comes before every key of the table, and one above them whose key comes after.
+    let (first, last) = ((0..KEYS).map(key).min().unwrap(), (0..KEYS).map(key).max().unwrap());
+    let lowest = (1..10_000).map(|i| key_of(7, -i)).find(|k| *k < first).expect("a key before");
+    let highest =
+        (0..10_000).map(|i| key_of(7, KEYS as i64 + i)).find(|k| *k > last).expect("a key after");
+    written_and_deleted(&mut lsm, &mut disk, &mut index, &[highest], 3000);
+    assert_eq!(check(&mut lsm, &mut disk, ts(9000, 0)), alone, "a deleted key above every block");
+    // One below the first block: from it on that history file may hide a version of any block, as its bounds
+    // say, and the blocks are read as rows, the same rows.
+    written_and_deleted(&mut lsm, &mut disk, &mut index, &[lowest], 4000);
+    let below = check(&mut lsm, &mut disk, ts(9000, 0));
+    assert!(below < alone, "{below} documents in batches under a deleted key, {alone} without");
+}
+
 /// The documents a scan from another thread over the published view gives as column batches,
 /// reading from `disk` each block it names; the rows it gives one by one are checked against
 /// the core's scan.
