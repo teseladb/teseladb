@@ -546,7 +546,9 @@ impl TableScan {
                 let bson = teseladb_keys::stored::bson(stored).map_err(|e| {
                     SqlError::Execution(format!("a stored document is not BSON: {e:?}"))
                 })?;
-                self.decoder.push_row(bson).map_err(|e| SqlError::Execution(e.to_string()))?;
+                self.decoder
+                    .push_stored_row(bson)
+                    .map_err(|e| SqlError::Execution(e.to_string()))?;
                 count(&self.stats.decoded, &DOCUMENTS_DECODED, 1);
                 Ok(bson.len())
             }
@@ -601,7 +603,9 @@ impl TableScan {
                     let bson = teseladb_keys::stored::bson(stored).map_err(|e| {
                         SqlError::Execution(format!("a stored document is not BSON: {e:?}"))
                     })?;
-                    self.decoder.push_row(bson).map_err(|e| SqlError::Execution(e.to_string()))?;
+                    self.decoder
+                        .push_stored_row(bson)
+                        .map_err(|e| SqlError::Execution(e.to_string()))?;
                     count(&self.stats.decoded, &DOCUMENTS_DECODED, 1);
                     bytes += bson.len();
                 }
