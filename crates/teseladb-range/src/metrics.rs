@@ -2,7 +2,9 @@
 //! with the lease and with ReadIndex, the requests that waited for a latch, and the node's clock
 //! offset. The host counts proposals and latch waits; the core counts reads and keeps the offset.
 
-use teseladb_types::Histogram;
+use std::collections::BTreeMap;
+
+use teseladb_types::{Histogram, ModelLevel};
 
 /// The metrics of one range on this replica.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -26,4 +28,128 @@ pub struct RangeMetrics {
 pub(crate) struct Counters {
     pub(crate) propose_latency: Histogram,
     pub(crate) latch_waits: u64,
+}
+
+/// What one embedding index did on one range of this node (026 FR-045, `contracts/options-metrics.md`): how far
+/// behind its writes its embedding is, and the tokens, passages and clipped texts it embedded. The indexer of the
+/// range counts them (026 T092 for level 1, T132 with `chunking`); until then they stay 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EmbedIndexMetrics {
+    /// `teseladb_embed_lag_seconds`, in milliseconds: from the oldest write still without its vector to now.
+    pub lag_ms: u64,
+    /// `teseladb_embed_lag_documents`: the documents written and still without their vector.
+    pub lag_documents: u64,
+    /// `teseladb_embed_tokens_total`: the tokens embedded.
+    pub tokens: u64,
+    /// `teseladb_embed_passages_total`: the passages embedded.
+    pub passages: u64,
+    /// `teseladb_embed_texts_clipped_total`: the texts cut at the model's longest input.
+    pub texts_clipped: u64,
+}
+
+impl EmbedIndexMetrics {
+    /// Adds another range of the same index: the lag of the index is that of its most behind range, and the
+    /// counts add up.
+    #[must_use]
+    pub fn merge(self, other: EmbedIndexMetrics) -> EmbedIndexMetrics {
+        EmbedIndexMetrics {
+            lag_ms: self.lag_ms.max(other.lag_ms),
+            lag_documents: self.lag_documents.saturating_add(other.lag_documents),
+            tokens: self.tokens.saturating_add(other.tokens),
+            passages: self.passages.saturating_add(other.passages),
+            texts_clipped: self.texts_clipped.saturating_add(other.texts_clipped),
+        }
+    }
+}
+
+/// The embedding metrics of one index of one range, with the labels of its series.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmbedIndexSeries {
+    /// The namespace of the index's collection, `db.collection`.
+    pub ns: String,
+    /// The index's name.
+    pub index: String,
+    /// The level of the model the index pins.
+    pub level: ModelLevel,
+    /// What it did.
+    pub metrics: EmbedIndexMetrics,
+}
+
+/// The value of the label `level` of a model's level: `1`, `2` or `3`, as the specification numbers them.
+#[must_use]
+pub fn level_label(level: ModelLevel) -> &'static str {
+    match level {
+        ModelLevel::Static => "1",
+        ModelLevel::Encoder => "2",
+        ModelLevel::Provider => "3",
+    }
+}
+
+/// The series of every range of the node, one per index and level, in the order of their labels.
+#[must_use]
+pub fn by_index(series: impl IntoIterator<Item = EmbedIndexSeries>) -> Vec<EmbedIndexSeries> {
+    let mut all: BTreeMap<(String, String, ModelLevel), EmbedIndexMetrics> = BTreeMap::new();
+    for s in series {
+        let slot = all.entry((s.ns, s.index, s.level)).or_default();
+        *slot = slot.merge(s.metrics);
+    }
+    all.into_iter()
+        .map(|((ns, index, level), metrics)| EmbedIndexSeries { ns, index, level, metrics })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn series(index: &str, level: ModelLevel, lag_ms: u64, n: u64) -> EmbedIndexSeries {
+        EmbedIndexSeries {
+            ns: "app.docs".to_owned(),
+            index: index.to_owned(),
+            level,
+            metrics: EmbedIndexMetrics {
+                lag_ms,
+                lag_documents: n,
+                tokens: 10 * n,
+                passages: 2 * n,
+                texts_clipped: n,
+            },
+        }
+    }
+
+    #[test]
+    fn the_ranges_of_an_index_add_up_and_its_lag_is_the_most_behind() {
+        let all = by_index([
+            series("b", ModelLevel::Static, 40, 1),
+            series("a", ModelLevel::Encoder, 5, 3),
+            series("b", ModelLevel::Static, 900, 2),
+        ]);
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert_eq!((all[0].index.as_str(), all[0].level), ("a", ModelLevel::Encoder));
+        assert_eq!(all[1].index, "b");
+        assert_eq!(
+            all[1].metrics,
+            EmbedIndexMetrics {
+                lag_ms: 900,
+                lag_documents: 3,
+                tokens: 30,
+                passages: 6,
+                texts_clipped: 3
+            }
+        );
+    }
+
+    #[test]
+    fn a_count_at_its_limit_stays_there() {
+        let full = EmbedIndexMetrics { tokens: u64::MAX, ..EmbedIndexMetrics::default() };
+        let one = EmbedIndexMetrics { tokens: 1, ..EmbedIndexMetrics::default() };
+        assert_eq!(full.merge(one).tokens, u64::MAX);
+    }
+
+    #[test]
+    fn each_level_has_its_label() {
+        assert_eq!(level_label(ModelLevel::Static), "1");
+        assert_eq!(level_label(ModelLevel::Encoder), "2");
+        assert_eq!(level_label(ModelLevel::Provider), "3");
+    }
 }

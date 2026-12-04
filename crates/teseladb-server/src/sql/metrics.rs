@@ -502,7 +502,7 @@ fn connections(out: &mut String) {
 }
 
 /// `text` as the value of a label: its backslashes, quotes and line ends escaped.
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
 
