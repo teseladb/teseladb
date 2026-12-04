@@ -1,0 +1,302 @@
+//! The embedding job an indexer runs when it applies a version (026 FR-028, FR-031, FR-034).
+//!
+//! With a model of level 1 each replica embeds by itself, on the core that applies the version,
+//! as it analyzes text: the vector goes to the segment in memory and nothing goes to the log. The
+//! indexer asks its [`EmbedSource`] for one [`EmbedJob`] per automatic embedding field when a
+//! batch of versions has such a field, and reuses it for every document of the batch. A job reads
+//! its text in steps of at most the source's token budget, keeps where it stopped, never reads the
+//! text again from its start, and holds state bounded by the model, not by the text; its vector is
+//! the same with any budget.
+//!
+//! `teseladb-embed`'s static job (026 T076) implements [`EmbedJob`]; the server's source (T093)
+//! hands it out with the table of the model the index pins. An index without an automatic
+//! embedding field never asks for a job (FR-047).
+
+use teseladb_bson::Value;
+
+use crate::definition::AutoEmbedField;
+
+/// Whether a job has more of its text to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    /// The text has more tokens: call [`EmbedJob::step`] again.
+    More,
+    /// The text is read: call [`EmbedJob::finish`].
+    Done,
+}
+
+/// The embedding of one text at a time, in steps.
+pub trait EmbedJob {
+    /// Starts a new text, forgetting the last one and keeping its buffers.
+    fn start(&mut self);
+
+    /// Reads at most `budget` tokens of `text` from where the last step stopped. `text` is the
+    /// same string on every step of one text.
+    fn step(&mut self, text: &str, budget: u32) -> Progress;
+
+    /// Writes the vector of the text read into `out`, which it clears first. False when the text
+    /// gives no vector.
+    fn finish(&mut self, out: &mut Vec<f32>) -> bool;
+}
+
+/// Where an indexer takes its embedding jobs from.
+pub trait EmbedSource {
+    /// The job it hands out.
+    type Job: EmbedJob;
+
+    /// A job for `field`, with the model the field names.
+    fn job(&mut self, field: &AutoEmbedField) -> Self::Job;
+
+    /// The tokens a step reads at most.
+    fn step_tokens(&self) -> u32;
+}
+
+/// The job of an index without automatic embedding fields: there is none, so applying a version
+/// through it runs no embedding code (FR-047).
+#[derive(Debug)]
+pub(crate) enum NoJob {}
+
+impl EmbedJob for NoJob {
+    fn start(&mut self) {
+        match *self {}
+    }
+
+    fn step(&mut self, _: &str, _: u32) -> Progress {
+        match *self {}
+    }
+
+    fn finish(&mut self, _: &mut Vec<f32>) -> bool {
+        match *self {}
+    }
+}
+
+/// The text an automatic embedding field takes from `value`: a string that is not empty. Another
+/// type, a missing field, an empty string and an array give none (FR-034; an array is embedded
+/// only with `chunking` of strategy `array`, which these fields do not have).
+pub(crate) fn text_of(value: Option<&Value>) -> Option<&str> {
+    match value {
+        Some(Value::String(s)) if !s.is_empty() => Some(s),
+        _ => None,
+    }
+}
+
+/// The vector of `text` that `job` gives, read in steps of `budget` tokens, when it has `dims`
+/// finite components. A job that keeps asking for steps after more steps than `text` has bytes
+/// gives none.
+pub(crate) fn embed<J: EmbedJob>(
+    job: &mut J,
+    text: &str,
+    budget: u32,
+    dims: usize,
+) -> Option<Vec<f32>> {
+    job.start();
+    let budget = budget.max(1);
+    let mut steps = 0usize;
+    while job.step(text, budget) == Progress::More {
+        steps += 1;
+        if steps > text.len() {
+            return None;
+        }
+    }
+    let mut out = Vec::with_capacity(dims);
+    let fits = job.finish(&mut out) && out.len() == dims && out.iter().all(|x| x.is_finite());
+    fits.then_some(out)
+}
+
+/// A deterministic embedder for the tests: a token is a word between spaces, and the vector is
+/// the mean of a fixed integer row per word, so that it does not depend on the steps.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use super::{AutoEmbedField, EmbedJob, EmbedSource, Progress};
+
+    /// The row component `dim` of `word`.
+    fn row(word: &str, dim: usize) -> i64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in word.bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        // The finalizer of SplitMix64, so that words that differ in one byte differ in every
+        // component.
+        let mut x = h ^ (dim as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        i64::from((x & 0xff) as u8) - 128
+    }
+
+    /// A job of [`FakeSource`].
+    pub(crate) struct FakeJob {
+        dims: usize,
+        at: usize,
+        sums: Vec<i64>,
+        words: i64,
+        steps: Rc<Cell<u64>>,
+    }
+
+    impl FakeJob {
+        pub(crate) fn new(dims: usize, steps: Rc<Cell<u64>>) -> FakeJob {
+            FakeJob { dims, at: 0, sums: vec![0; dims], words: 0, steps }
+        }
+    }
+
+    impl EmbedJob for FakeJob {
+        fn start(&mut self) {
+            self.at = 0;
+            self.sums.iter_mut().for_each(|s| *s = 0);
+            self.words = 0;
+        }
+
+        fn step(&mut self, text: &str, budget: u32) -> Progress {
+            self.steps.set(self.steps.get() + 1);
+            let mut taken = 0;
+            while taken < budget {
+                let rest = &text[self.at..];
+                let Some(start) = rest.find(|c: char| !c.is_whitespace()) else { break };
+                let word = &rest[start..];
+                let len = word.find(char::is_whitespace).unwrap_or(word.len());
+                for (d, s) in self.sums.iter_mut().enumerate() {
+                    *s += row(&word[..len], d);
+                }
+                self.words += 1;
+                self.at += start + len;
+                taken += 1;
+            }
+            match text[self.at..].trim_start().is_empty() {
+                true => Progress::Done,
+                false => Progress::More,
+            }
+        }
+
+        fn finish(&mut self, out: &mut Vec<f32>) -> bool {
+            out.clear();
+            if self.words == 0 {
+                return false;
+            }
+            out.extend(self.sums.iter().map(|s| *s as f32 / self.words as f32));
+            out.len() == self.dims
+        }
+    }
+
+    /// Hands out [`FakeJob`]s and counts the jobs and the steps.
+    pub(crate) struct FakeSource {
+        budget: u32,
+        jobs: usize,
+        steps: Rc<Cell<u64>>,
+    }
+
+    impl FakeSource {
+        pub(crate) fn new(budget: u32) -> FakeSource {
+            FakeSource { budget, jobs: 0, steps: Rc::new(Cell::new(0)) }
+        }
+
+        /// Jobs handed out.
+        pub(crate) fn jobs(&self) -> usize {
+            self.jobs
+        }
+
+        /// Steps taken by all its jobs.
+        pub(crate) fn steps(&self) -> u64 {
+            self.steps.get()
+        }
+    }
+
+    impl EmbedSource for FakeSource {
+        type Job = FakeJob;
+
+        fn job(&mut self, field: &AutoEmbedField) -> FakeJob {
+            self.jobs += 1;
+            let dims = field.dimensions.and_then(|d| usize::try_from(d).ok()).unwrap_or(0);
+            FakeJob::new(dims, Rc::clone(&self.steps))
+        }
+
+        fn step_tokens(&self) -> u32 {
+            self.budget
+        }
+    }
+
+    /// The vector [`FakeSource`]'s job gives `text` with `dims` dimensions.
+    pub(crate) fn fake_vector(text: &str, dims: usize) -> Vec<f32> {
+        let mut job = FakeJob::new(dims, Rc::new(Cell::new(0)));
+        super::embed(&mut job, text, u32::MAX, dims).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use super::testing::{FakeJob, fake_vector};
+    use super::*;
+
+    #[test]
+    fn only_strings_that_are_not_empty_are_text() {
+        assert_eq!(text_of(Some(&Value::String("gato".into()))), Some("gato"));
+        assert_eq!(text_of(Some(&Value::String(String::new()))), None);
+        assert_eq!(text_of(Some(&Value::Int32(5))), None);
+        assert_eq!(text_of(Some(&Value::Array(vec!["gato".into()]))), None);
+        assert_eq!(text_of(None), None);
+    }
+
+    #[test]
+    fn a_job_reads_in_steps_and_gives_the_same_vector_with_any_budget() {
+        let text = "  uno dos   tres cuatro cinco  ";
+        let steps = Rc::new(Cell::new(0));
+        let mut job = FakeJob::new(4, Rc::clone(&steps));
+        let whole = embed(&mut job, text, 1000, 4).expect("a vector");
+        assert_eq!(steps.get(), 1);
+        for budget in [0, 1, 2, 3] {
+            steps.set(0);
+            assert_eq!(embed(&mut job, text, budget, 4).as_ref(), Some(&whole), "{budget}");
+            assert_eq!(steps.get(), 5u64.div_ceil(u64::from(budget.max(1))), "{budget}");
+        }
+        assert_eq!(fake_vector(text, 4), whole);
+    }
+
+    #[test]
+    fn a_text_without_tokens_or_of_other_dimensions_gives_no_vector() {
+        let mut job = FakeJob::new(4, Rc::new(Cell::new(0)));
+        assert_eq!(embed(&mut job, "   ", 8, 4), None);
+        assert_eq!(embed(&mut job, "gato", 8, 3), None);
+    }
+
+    /// A job that never ends.
+    struct Endless;
+
+    impl EmbedJob for Endless {
+        fn start(&mut self) {}
+        fn step(&mut self, _: &str, _: u32) -> Progress {
+            Progress::More
+        }
+        fn finish(&mut self, out: &mut Vec<f32>) -> bool {
+            out.clear();
+            out.push(f32::NAN);
+            true
+        }
+    }
+
+    /// A job that gives a component that is not finite.
+    struct NotFinite;
+
+    impl EmbedJob for NotFinite {
+        fn start(&mut self) {}
+        fn step(&mut self, _: &str, _: u32) -> Progress {
+            Progress::Done
+        }
+        fn finish(&mut self, out: &mut Vec<f32>) -> bool {
+            out.clear();
+            out.push(f32::INFINITY);
+            true
+        }
+    }
+
+    #[test]
+    fn a_job_that_never_ends_or_gives_no_finite_vector_gives_none() {
+        assert_eq!(embed(&mut Endless, "gato", 1, 1), None);
+        assert_eq!(embed(&mut NotFinite, "gato", 1, 1), None);
+    }
+}

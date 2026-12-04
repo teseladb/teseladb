@@ -11,13 +11,19 @@
 //! `float32` or `int8`, with as many components as the field's `numDimensions`; any other value
 //! is not indexed, as the reference search server leaves it out (measured 01-11-2026: a vector of 2 components in a
 //! field of 3 and a string are not found).
+//!
+//! An `autoEmbed` or `text` field (026 FR-031) has a graph over its path like a `vector` field,
+//! whose vectors [`VectorIndexer::apply_with`] takes from the embedding jobs of an
+//! [`EmbedSource`] when it applies each version. Rebuilding a segment, or splitting and merging
+//! ranges, keeps those vectors without embedding again (FR-035).
 
 use std::collections::BTreeMap;
 
 use teseladb_bson::{Document, RawDoc, Value};
 use teseladb_mql::{Filter, FilterUse, MatchContext, NoExtensions};
 
-use crate::definition::{VectorDefinition, VectorField};
+use crate::definition::{AutoEmbedField, VectorDefinition, VectorField};
+use crate::embed_source::{EmbedJob, EmbedSource, NoJob, embed, text_of};
 use crate::indexer::Found;
 use crate::query::search::{SearchError, value_at};
 use crate::query::vector_search::VectorQuery;
@@ -58,13 +64,29 @@ struct Field {
     dims: usize,
     similarity: Similarity,
     quantization: Quantization,
+    /// The automatic embedding field whose text gives the vectors; none for a `vector` field.
+    auto: Option<AutoEmbedField>,
 }
 
 impl Field {
-    /// The vector of `doc` this field indexes, if it has a usable one.
+    /// The vector of `doc` this field indexes, if it has a usable one; an automatic embedding
+    /// field has its vectors from the embedding jobs, never from the document.
     fn vector(&self, doc: &Document) -> Option<Vec<f32>> {
+        if self.auto.is_some() {
+            return None;
+        }
         let v = value_at(doc, &self.path).and_then(vector_of)?;
         Some(v).filter(|v| v.len() == self.dims && v.iter().all(|x| x.is_finite()))
+    }
+
+    /// An `autoEmbed` or `text` field with its dimensions known: its graph is over its path.
+    fn auto(f: &AutoEmbedField) -> Option<Field> {
+        let dims = usize::try_from(f.dimensions?).ok()?;
+        let quantization = f.quantization.unwrap_or(crate::definition::Quantization::Float);
+        let similarity = f.similarity.as_deref().unwrap_or(quantization.default_similarity());
+        let (similarity, quantization) = space(similarity, Some(auto_quantization(quantization)));
+        let (path, auto) = (f.source.clone(), Some(f.clone()));
+        Some(Field { path, dims, similarity, quantization, auto })
     }
 
     fn graph(&self, vectors: Vec<Option<Vec<f32>>>) -> Graph {
@@ -87,6 +109,9 @@ struct Segment {
     graphs: Vec<Graph>,
     /// Whether the segment took documents it has not linked, and has to be built again.
     stale: bool,
+    /// The embedded vectors of the documents it took from other segments, one slot per field,
+    /// until it is built again: they are not embedded twice (026 FR-035).
+    carried: BTreeMap<Vec<u8>, Vec<Option<Vec<f32>>>>,
 }
 
 impl Segment {
@@ -100,20 +125,47 @@ impl Segment {
             dead: 0,
             graphs,
             stale: false,
+            carried: BTreeMap::new(),
         }
     }
 
-    /// Builds the graphs again with one node per document, in key order.
+    /// The embedded vector of field `i` of a document of this segment linked at `node`.
+    fn linked(&self, i: usize, node: u32) -> Option<&Vec<f32>> {
+        self.graphs.get(i)?.hnsw.vectors().get(node as usize)?.as_ref()
+    }
+
+    /// The embedded vectors of the document at `node`, one slot per field; none without an
+    /// automatic embedding field.
+    fn embedded_of(&self, fields: &[Field], node: u32) -> Vec<Option<Vec<f32>>> {
+        if fields.iter().all(|f| f.auto.is_none()) {
+            return Vec::new();
+        }
+        let slot = |(i, f): (usize, &Field)| f.auto.as_ref().and(self.linked(i, node)).cloned();
+        fields.iter().enumerate().map(slot).collect()
+    }
+
+    /// Builds the graphs again with one node per document, in key order. The embedded vectors
+    /// come from the graphs or, for a document taken from another segment, from what it carried.
     fn rebuild(&mut self, fields: &[Field]) {
+        let carried = std::mem::take(&mut self.carried);
+        let vector_of = |i: usize, f: &Field, key: &Vec<u8>, d: &Stored| match &f.auto {
+            None => f.vector(&d.doc),
+            Some(_) => match carried.get(key) {
+                Some(slots) => slots.get(i).cloned().flatten(),
+                None => self.linked(i, d.node).cloned(),
+            },
+        };
+        let graphs = fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| f.graph(self.docs.iter().map(|(k, d)| vector_of(i, f, k, d)).collect()))
+            .collect();
+        self.graphs = graphs;
         self.nodes = self.docs.keys().cloned().map(Some).collect();
         self.dead = 0;
         for (node, stored) in self.docs.values_mut().enumerate() {
             stored.node = node as u32;
         }
-        self.graphs = fields
-            .iter()
-            .map(|f| f.graph(self.docs.values().map(|d| f.vector(&d.doc)).collect()))
-            .collect();
         self.stale = false;
     }
 
@@ -125,11 +177,22 @@ impl Segment {
         Some(old)
     }
 
-    /// Links `doc` as the newest version of `key`.
-    fn link(&mut self, fields: &[Field], key: Vec<u8>, doc: Document) {
+    /// Links `doc` as the newest version of `key`, with the vectors of its automatic embedding
+    /// fields taken from `embedded` (one slot per field; empty without such a field).
+    fn link(
+        &mut self,
+        fields: &[Field],
+        key: Vec<u8>,
+        doc: Document,
+        embedded: &mut [Option<Vec<f32>>],
+    ) {
         let node = self.nodes.len() as u32;
-        for (f, g) in fields.iter().zip(&mut self.graphs) {
-            g.hnsw.push(f.vector(&doc));
+        for (i, (f, g)) in fields.iter().zip(&mut self.graphs).enumerate() {
+            let v = match f.auto {
+                None => f.vector(&doc),
+                Some(_) => embedded.get_mut(i).and_then(Option::take),
+            };
+            g.hnsw.push(v);
         }
         self.nodes.push(Some(key.clone()));
         let bytes = doc.to_bytes().unwrap_or_default();
@@ -188,6 +251,17 @@ fn space(similarity: &str, quantization: Option<&str>) -> (Similarity, Quantizat
     )
 }
 
+/// The segment's name of the quantization of an automatic embedding field: `float` keeps the
+/// whole vector, and both binary forms keep one bit a dimension with the whole vector beside it.
+fn auto_quantization(q: crate::definition::Quantization) -> &'static str {
+    use crate::definition::Quantization as Q;
+    match q {
+        Q::Float => Quantization::None.name(),
+        Q::Scalar => Quantization::Scalar.name(),
+        Q::Binary | Q::BinaryNoRescore => Quantization::Binary.name(),
+    }
+}
+
 impl VectorIndexer {
     /// An index of `definition` with one empty segment over every key.
     pub fn new(definition: VectorDefinition) -> VectorIndexer {
@@ -198,8 +272,9 @@ impl VectorIndexer {
                 VectorField::Vector { path, dimensions, similarity, quantization } => {
                     let (similarity, quantization) = space(similarity, quantization.as_deref());
                     let dims = usize::try_from(*dimensions).unwrap_or(0);
-                    Some(Field { path: path.clone(), dims, similarity, quantization })
+                    Some(Field { path: path.clone(), dims, similarity, quantization, auto: None })
                 }
+                VectorField::AutoEmbed(f) => Field::auto(f),
                 _ => None,
             })
             .collect();
@@ -235,10 +310,19 @@ impl VectorIndexer {
         let bounds = if bounds.is_empty() { &whole[..] } else { bounds };
         let mut old = std::mem::take(&mut self.segments);
         let mut moved = Vec::new();
+        let fields = &self.fields;
         old.retain_mut(|s| {
             let stays = bounds.iter().any(|(a, b)| *a == s.start && *b == s.end);
             if !stays {
-                moved.extend(std::mem::take(&mut s.docs));
+                let docs = std::mem::take(&mut s.docs);
+                let mut carried = std::mem::take(&mut s.carried);
+                moved.extend(docs.into_iter().map(|(key, stored)| {
+                    let slots = match carried.remove(&key) {
+                        Some(slots) => slots,
+                        None => s.embedded_of(fields, stored.node),
+                    };
+                    (key, stored, slots)
+                }));
             }
             stays
         });
@@ -248,8 +332,11 @@ impl VectorIndexer {
                 None => self.segments.push(Segment::new(start.clone(), end.clone(), &self.fields)),
             }
         }
-        for (key, stored) in moved {
+        for (key, stored, slots) in moved {
             if let Some(s) = self.segment_of(&key) {
+                if !slots.is_empty() {
+                    s.carried.insert(key.clone(), slots);
+                }
                 s.docs.insert(key, stored);
                 s.stale = true;
             }
@@ -257,20 +344,71 @@ impl VectorIndexer {
         self.settle();
     }
 
+    /// The vector of field `path` of the document of `key`, as the segment keeps it: the
+    /// document's own for a `vector` field, the embedded one for an automatic embedding field.
+    pub fn vector(&self, key: &[u8], path: &str) -> Option<&[f32]> {
+        let s = self.segments.iter().find(|s| in_range(key, &s.start, &s.end))?;
+        let i = self.fields.iter().position(|f| f.path == path)?;
+        let stored = s.docs.get(key)?;
+        let v = match s.carried.get(key) {
+            Some(slots) => slots.get(i)?.as_ref(),
+            None => s.linked(i, stored.node),
+        };
+        v.map(Vec::as_slice)
+    }
+
     fn segment_of(&mut self, key: &[u8]) -> Option<&mut Segment> {
         self.segments.iter_mut().find(|s| in_range(key, &s.start, &s.end))
     }
 
     /// Applies the newest version of some keys: a document replaces the key's, `None` deletes
-    /// it. The new versions are linked into the graphs in the order given.
+    /// it. The new versions are linked into the graphs in the order given; an automatic
+    /// embedding field gets no vector (see [`VectorIndexer::apply_with`]).
     pub fn apply(&mut self, changes: impl IntoIterator<Item = (Vec<u8>, Option<Document>)>) {
+        self.apply_jobs::<NoJob>(changes, &mut [], 0);
+    }
+
+    /// [`VectorIndexer::apply`] with the vectors of the automatic embedding fields (026 FR-031):
+    /// one job of `source` per such field embeds the text of each new version in steps of the
+    /// source's token budget, on this core, and its vector goes to the segment. An index without
+    /// such a field asks `source` for nothing (FR-047).
+    pub fn apply_with<S: EmbedSource>(
+        &mut self,
+        changes: impl IntoIterator<Item = (Vec<u8>, Option<Document>)>,
+        source: &mut S,
+    ) {
+        if self.fields.iter().all(|f| f.auto.is_none()) {
+            return self.apply(changes);
+        }
+        let mut jobs: Vec<Option<S::Job>> =
+            self.fields.iter().map(|f| f.auto.as_ref().map(|a| source.job(a))).collect();
+        let budget = source.step_tokens();
+        self.apply_jobs(changes, &mut jobs, budget);
+    }
+
+    /// Applies `changes`, embedding the text of each automatic embedding field that has a job
+    /// in `jobs` (one slot per field; empty for none).
+    fn apply_jobs<J: EmbedJob>(
+        &mut self,
+        changes: impl IntoIterator<Item = (Vec<u8>, Option<Document>)>,
+        jobs: &mut [Option<J>],
+        budget: u32,
+    ) {
         let fields = std::mem::take(&mut self.fields);
+        // One slot per field, reused for every document; none without a job.
+        let mut embedded: Vec<Option<Vec<f32>>> =
+            if jobs.is_empty() { Vec::new() } else { vec![None; fields.len()] };
         for (key, doc) in changes {
             let Some(s) = self.segment_of(&key) else { continue };
             s.bury(&key);
-            if let Some(doc) = doc {
-                s.link(&fields, key, doc);
+            let Some(doc) = doc else { continue };
+            for ((f, job), slot) in fields.iter().zip(jobs.iter_mut()).zip(&mut embedded) {
+                *slot = job.as_mut().and_then(|job| {
+                    let text = text_of(value_at(&doc, &f.path))?;
+                    embed(job, text, budget, f.dims)
+                });
             }
+            s.link(&fields, key, doc, &mut embedded);
         }
         self.fields = fields;
         self.settle();

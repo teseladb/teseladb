@@ -4,6 +4,7 @@
 use teseladb_bson::{Document, Value};
 
 use super::*;
+use crate::embed_source::testing::{FakeSource, fake_vector};
 
 fn floats(xs: &[f64]) -> Value {
     Value::Array(xs.iter().map(|x| Value::Double(*x)).collect())
@@ -432,4 +433,178 @@ fn reshaping_builds_the_segments_that_take_documents() {
     let found = ids(&ix, &q);
     assert_eq!(found.len(), 10);
     assert!(!found.contains(&1));
+}
+
+/// Dimensions of the `autoEmbed` field of [`auto_definition`].
+const AUTO_DIMS: i64 = 4;
+
+/// A `vectorSearch` index with an `autoEmbed` field over `body` (euclidean, so that a vector
+/// equal to the query scores 1) and a `vector` field `v`, checked against a catalog with the
+/// static model.
+fn auto_definition() -> VectorDefinition {
+    use crate::definition::{
+        CatalogModel, EmbedContext, MODALITY_TEXT, ModelKind, ModelLevel, ModelState,
+        TYPE_AUTO_EMBED,
+    };
+    let model = teseladb_names::MODEL_STATIC_MULTILINGUAL_1;
+    let auto = Document::new()
+        .with("type", TYPE_AUTO_EMBED)
+        .with("path", "body")
+        .with("model", model)
+        .with("modality", MODALITY_TEXT)
+        .with("numDimensions", AUTO_DIMS)
+        .with("similarity", "euclidean");
+    let vector = Document::new()
+        .with("type", "vector")
+        .with("path", "v")
+        .with("numDimensions", 3)
+        .with("similarity", "euclidean");
+    let fields = Value::Array(vec![Value::Document(auto), Value::Document(vector)]);
+    let models = [CatalogModel {
+        name: model.to_owned(),
+        level: ModelLevel::Static,
+        kind: ModelKind::Embedding,
+        state: ModelState::Ready,
+        dimensions: AUTO_DIMS,
+        matryoshka_dimensions: Vec::new(),
+    }];
+    let ctx = EmbedContext { models: &models, ..EmbedContext::NONE };
+    VectorDefinition::parse_with(&Document::new().with("fields", fields), &ctx).expect("valid")
+}
+
+fn body(id: i32, body: impl Into<Value>) -> (Vec<u8>, Option<Document>) {
+    (vec![id as u8], Some(Document::new().with("_id", id).with("body", body)))
+}
+
+/// An exact query with text over `body`, embedded as the coordinator embeds it: `text`'s vector.
+fn text_query(text: &str) -> VectorQuery {
+    let d = Document::new()
+        .with("index", "ve")
+        .with("path", "body")
+        .with("query", Document::new().with("text", text))
+        .with("exact", true)
+        .with("limit", 10);
+    let mut q = VectorQuery::parse(&d).expect("valid");
+    q.vector = fake_vector(text, AUTO_DIMS as usize);
+    q
+}
+
+/// 026 FR-031 (T091): a version with text gives the vector of its text to the segment, and a
+/// query with that text finds it first with the score of an equal vector.
+#[test]
+fn a_version_with_text_gives_its_vector_to_the_segment() {
+    let mut ix = VectorIndexer::new(auto_definition());
+    let mut source = FakeSource::new(64);
+    ix.apply_with([body(1, "gato negro"), body(2, "perro blanco")], &mut source);
+    let want = fake_vector("gato negro", AUTO_DIMS as usize);
+    assert_eq!(ix.vector(&[1], "body"), Some(&want[..]));
+    let other = fake_vector("perro blanco", AUTO_DIMS as usize);
+    assert_eq!(ix.vector(&[2], "body"), Some(&other[..]));
+    let found = run(&ix, &text_query("gato negro"));
+    assert_eq!(found.first(), Some(&(1, 1.0)));
+    assert_eq!(found.len(), 2);
+    assert!(found[1].1 < 1.0, "{found:?}");
+    // One job a field, reused for every document.
+    assert_eq!(source.jobs(), 1);
+}
+
+/// 026 FR-034 (T091): only strings are embedded. A value of another type, a missing field, an
+/// empty string and an array (no `chunking`) give no vector, and the write goes on.
+#[test]
+fn values_that_are_not_text_give_no_vector() {
+    let mut ix = VectorIndexer::new(auto_definition());
+    let mut source = FakeSource::new(64);
+    let missing = (vec![2], Some(Document::new().with("_id", 2)));
+    let array = Value::Array(vec!["gato".into(), "perro".into()]);
+    let changes = vec![
+        body(1, 5),
+        missing,
+        body(3, ""),
+        body(4, array),
+        body(5, Document::new().with("t", "gato")),
+        body(6, Value::Null),
+    ];
+    ix.apply_with(changes, &mut source);
+    assert_eq!(ix.len(), 6);
+    for k in 1..=6u8 {
+        assert_eq!(ix.vector(&[k], "body"), None, "{k}");
+    }
+    assert_eq!(run(&ix, &text_query("gato")), []);
+    assert_eq!(source.steps(), 0);
+}
+
+/// 026 FR-031 (T091): a new version retires the vector of the one before, and a deletion retires
+/// every vector of the document.
+#[test]
+fn new_versions_and_deletions_retire_the_vectors() {
+    let mut ix = VectorIndexer::new(auto_definition());
+    let mut source = FakeSource::new(64);
+    ix.apply_with([body(1, "gato")], &mut source);
+    ix.apply_with([body(1, "perro")], &mut source);
+    let perro = fake_vector("perro", AUTO_DIMS as usize);
+    assert_eq!(ix.vector(&[1], "body"), Some(&perro[..]));
+    let found = run(&ix, &text_query("gato"));
+    assert_eq!(found.len(), 1);
+    assert!(found[0].1 < 1.0, "{found:?}");
+    assert_eq!(run(&ix, &text_query("perro")), [(1, 1.0)]);
+    // A version without text retires the vector too.
+    ix.apply_with([body(1, 7)], &mut source);
+    assert_eq!(ix.vector(&[1], "body"), None);
+    assert_eq!(run(&ix, &text_query("perro")), []);
+    ix.apply_with([body(1, "perro")], &mut source);
+    ix.apply_with([(vec![1], None)], &mut source);
+    assert_eq!(ix.vector(&[1], "body"), None);
+    assert!(ix.is_empty());
+    assert_eq!(run(&ix, &text_query("perro")), []);
+}
+
+/// 026 FR-028 (T091): the job advances in steps of the source's token budget, and the vector is
+/// the same with any budget.
+#[test]
+fn the_vector_does_not_depend_on_the_step_budget() {
+    let text = "uno dos tres cuatro cinco seis siete ocho nueve diez once doce";
+    let mut small = FakeSource::new(1);
+    let mut large = FakeSource::new(1000);
+    let mut a = VectorIndexer::new(auto_definition());
+    let mut b = VectorIndexer::new(auto_definition());
+    a.apply_with([body(1, text)], &mut small);
+    b.apply_with([body(1, text)], &mut large);
+    assert_eq!(a.vector(&[1], "body"), b.vector(&[1], "body"));
+    assert!(a.vector(&[1], "body").is_some());
+    assert_eq!((small.steps(), large.steps()), (12, 1));
+}
+
+/// 026 FR-035 (T091): a split or a merge of ranges keeps the vectors without embedding again, and
+/// so does rebuilding a segment with many tombstones.
+#[test]
+fn reshaping_keeps_the_vectors_without_embedding_again() {
+    let mut ix = VectorIndexer::new(auto_definition());
+    let mut source = FakeSource::new(64);
+    let texts: Vec<String> = (0..40).map(|i| format!("texto {i} palabra{}", i % 7)).collect();
+    ix.apply_with(texts.iter().enumerate().map(|(i, t)| body(i as i32, t.as_str())), &mut source);
+    let steps = source.steps();
+    ix.reshape(&[(Vec::new(), vec![20]), (vec![20], Vec::new())]);
+    ix.apply_with((0..30).map(|i| (vec![i as u8], None)), &mut source);
+    ix.reshape(&[]);
+    assert_eq!(source.steps(), steps);
+    assert_eq!(ix.len(), 10);
+    for (i, t) in texts.iter().enumerate().skip(30) {
+        let want = fake_vector(t, AUTO_DIMS as usize);
+        assert_eq!(ix.vector(&[i as u8], "body"), Some(&want[..]), "{i}");
+    }
+    let found = run(&ix, &text_query(&texts[33]));
+    assert_eq!(found.first(), Some(&(33, 1.0)));
+    assert!(found[1..].iter().all(|(_, score)| *score < 1.0), "{found:?}");
+}
+
+/// 026 FR-047 (T091): an index without an automatic embedding field creates no job and takes no
+/// step, and indexes as it did.
+#[test]
+fn an_index_without_auto_embed_runs_no_embedding_code() {
+    let mut source = FakeSource::new(64);
+    let mut with = VectorIndexer::new(definition("euclidean"));
+    with.apply_with(corpus(), &mut source);
+    assert_eq!((source.jobs(), source.steps()), (0, 0));
+    let plain = indexer("euclidean");
+    assert_eq!(run(&with, &query(|_| {})), run(&plain, &query(|_| {})));
 }

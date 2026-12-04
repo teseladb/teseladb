@@ -4,16 +4,22 @@
 //! in two steps: the statistics of every segment are added first and each segment scores with
 //! them, so the scores are those of one index with all the documents, as the reference search server gives them on a
 //! replica set; with one segment the first step is left out.
+//!
+//! An `autoEmbed` or `autoEmbedVector` field of the mappings (026 FR-031) keeps in each segment
+//! the vector of its text, which [`Indexer::apply_with`] takes from the embedding jobs of an
+//! [`EmbedSource`] when it applies each version; splitting and merging ranges hands the vectors
+//! to the new segments without embedding again (FR-035).
 
 use std::collections::BTreeMap;
 
 use teseladb_bson::Document;
 
 use crate::analysis::ANALYZERS_VERSION;
-use crate::definition::Definition;
+use crate::definition::{AutoEmbedField, Definition, FieldMapping, Mapping, join};
+use crate::embed_source::{EmbedJob, EmbedSource, NoJob, embed, text_of};
 pub use crate::index::DumpError;
 use crate::index::{Contents, IndexError, MemIndex, Stats};
-use crate::query::search::{self, SearchError};
+use crate::query::search::{self, SearchError, value_at};
 use teseladb_keys::Hlc;
 
 /// The segment of one range `[start, end)` (an empty `end` has no upper bound).
@@ -62,6 +68,40 @@ pub struct Indexer {
     merges: u64,
     /// The documents of each synonym mapping's collection, as last read (T036).
     synonyms: std::collections::BTreeMap<String, Vec<Document>>,
+    /// The automatic embedding fields of the mappings.
+    embedded: Vec<Embedded>,
+}
+
+/// An automatic embedding field of the mappings: the path a query names and the field, whose
+/// `source` is the path of its text.
+#[derive(Clone, Debug)]
+struct Embedded {
+    path: String,
+    field: AutoEmbedField,
+    dims: usize,
+}
+
+/// The automatic embedding fields of `m` under `prefix` whose dimensions are known, into `out`.
+fn embedded_fields(m: &Mapping, prefix: &str, out: &mut Vec<Embedded>) {
+    for (name, types) in &m.fields {
+        let path = join(prefix, name);
+        for t in types {
+            match t {
+                FieldMapping::AutoEmbed(f) => {
+                    let Some(dims) = f.dimensions.and_then(|d| usize::try_from(d).ok()) else {
+                        continue;
+                    };
+                    let mut field = f.clone();
+                    if field.source.is_empty() {
+                        field.source = path.clone();
+                    }
+                    out.push(Embedded { path: path.clone(), field, dims });
+                }
+                FieldMapping::Document(inner) => embedded_fields(inner, &path, out),
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Whether `key` is in `[start, end)`.
@@ -73,11 +113,14 @@ impl Indexer {
     /// An index of `definition` with one empty segment over every key.
     pub fn new(definition: Definition) -> Indexer {
         let index = MemIndex::new(definition.clone());
+        let mut embedded = Vec::new();
+        embedded_fields(&definition.mappings, "", &mut embedded);
         Indexer {
             definition,
             segments: vec![Segment { start: Vec::new(), end: Vec::new(), index }],
             merges: 0,
             synonyms: std::collections::BTreeMap::new(),
+            embedded,
         }
     }
 
@@ -131,11 +174,22 @@ impl Indexer {
         let bounds = if bounds.is_empty() { &whole[..] } else { bounds };
         let mut old: Vec<Segment> = std::mem::take(&mut self.segments);
         let mut moved: Vec<(Vec<u8>, Document)> = Vec::new();
+        // The embedded vectors of the documents that move, by key and path: they are not
+        // embedded again (026 FR-035).
+        let mut vectors: Vec<(Vec<u8>, String, Vec<f32>)> = Vec::new();
         let before = old.len();
+        let embedded = &self.embedded;
         old.retain(|s| {
             let stays = bounds.iter().any(|(a, b)| *a == s.start && *b == s.end);
             if !stays {
-                moved.extend(s.index.entries().map(|(k, d)| (k.to_vec(), d.clone())));
+                for (k, d) in s.index.entries() {
+                    for e in embedded {
+                        if let Some(v) = s.index.embedded_vector(k, &e.path) {
+                            vectors.push((k.to_vec(), e.path.clone(), v.to_vec()));
+                        }
+                    }
+                    moved.push((k.to_vec(), d.clone()));
+                }
             }
             stays
         });
@@ -155,8 +209,19 @@ impl Indexer {
                 s.index.put(&key, &doc)?;
             }
         }
+        for (key, path, v) in vectors {
+            if let Some(s) = self.segments.iter_mut().find(|s| in_range(&key, &s.start, &s.end)) {
+                s.index.put_embedded(&key, &path, v);
+            }
+        }
         self.refresh_stats();
         Ok(())
+    }
+
+    /// The vector of the automatic embedding field at `path` of the document of `key`, as its
+    /// segment keeps it.
+    pub fn embedded_vector(&self, key: &[u8], path: &str) -> Option<&[f32]> {
+        self.segments.iter().find_map(|s| s.index.embedded_vector(key, path))
     }
 
     /// An empty segment with the synonyms read so far.
@@ -209,7 +274,9 @@ impl Indexer {
             segments.push(Segment { start: f.start.clone(), end: f.end.clone(), index });
         }
         let synonyms = std::collections::BTreeMap::new();
-        let mut ix = Indexer { definition, segments, merges: 0, synonyms };
+        let mut embedded = Vec::new();
+        embedded_fields(&definition.mappings, "", &mut embedded);
+        let mut ix = Indexer { definition, segments, merges: 0, synonyms, embedded };
         ix.refresh_stats();
         Ok(ix)
     }
@@ -225,12 +292,41 @@ impl Indexer {
     }
 
     /// Applies the newest version of some keys: a document replaces the key's, `None` deletes
-    /// it.
+    /// it. An automatic embedding field gets no vector (see [`Indexer::apply_with`]).
     pub fn apply(
         &mut self,
         changes: impl IntoIterator<Item = (Vec<u8>, Option<Document>)>,
     ) -> Result<(), IndexError> {
+        self.apply_jobs::<NoJob>(changes, &mut [], 0)
+    }
+
+    /// [`Indexer::apply`] with the vectors of the automatic embedding fields (026 FR-031): one
+    /// job of `source` per such field embeds the text of each new version in steps of the
+    /// source's token budget, on this core, and its vector goes to the segment. An index without
+    /// such a field asks `source` for nothing (FR-047).
+    pub fn apply_with<S: EmbedSource>(
+        &mut self,
+        changes: impl IntoIterator<Item = (Vec<u8>, Option<Document>)>,
+        source: &mut S,
+    ) -> Result<(), IndexError> {
+        if self.embedded.is_empty() {
+            return self.apply(changes);
+        }
+        let mut jobs: Vec<S::Job> = self.embedded.iter().map(|e| source.job(&e.field)).collect();
+        let budget = source.step_tokens();
+        self.apply_jobs(changes, &mut jobs, budget)
+    }
+
+    /// Applies `changes`, embedding the text of the automatic embedding field `i` with `jobs[i]`
+    /// (none for no job).
+    fn apply_jobs<J: EmbedJob>(
+        &mut self,
+        changes: impl IntoIterator<Item = (Vec<u8>, Option<Document>)>,
+        jobs: &mut [J],
+        budget: u32,
+    ) -> Result<(), IndexError> {
         let mut outcome = Ok(());
+        let embedded = std::mem::take(&mut self.embedded);
         for (key, doc) in changes {
             let Some(s) = self.segment_of(&key) else { continue };
             // Faulty variant (011 T018): a key the segment holds keeps its old version, and the
@@ -240,15 +336,26 @@ impl Indexer {
                 continue;
             }
             match doc {
-                Some(d) => {
-                    if let Err(e) = s.index.put(&key, &d) {
+                Some(d) => match s.index.put(&key, &d) {
+                    Ok(()) => {
+                        for (e, job) in embedded.iter().zip(jobs.iter_mut()) {
+                            let Some(text) = text_of(value_at(&d, &e.field.source)) else {
+                                continue;
+                            };
+                            if let Some(v) = embed(job, text, budget, e.dims) {
+                                s.index.put_embedded(&key, &e.path, v);
+                            }
+                        }
+                    }
+                    Err(e) => {
                         s.index.delete(&key);
                         outcome = Err(e);
                     }
-                }
+                },
                 None => s.index.delete(&key),
             }
         }
+        self.embedded = embedded;
         self.refresh_stats();
         outcome
     }

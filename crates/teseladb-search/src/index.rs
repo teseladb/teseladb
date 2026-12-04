@@ -135,6 +135,8 @@ pub struct MemIndex {
     element_global: BTreeMap<String, Stats>,
     /// The synonym mappings loaded from their collections, by name.
     synonyms: BTreeMap<String, synonyms::SynonymMap>,
+    /// The vectors of the automatic embedding fields (026 FR-031), by mapped path and document.
+    embedded: BTreeMap<String, BTreeMap<u32, Vec<f32>>>,
 }
 
 /// What the scores of a string field depend on: its number of documents, the sum of their
@@ -216,7 +218,28 @@ impl MemIndex {
             global: None,
             element_global: BTreeMap::new(),
             synonyms: BTreeMap::new(),
+            embedded: BTreeMap::new(),
         }
+    }
+
+    /// Gives the document of `key` the vector of its automatic embedding field at `path`; a key
+    /// the index does not hold takes none.
+    pub(crate) fn put_embedded(&mut self, key: &[u8], path: &str, vector: Vec<f32>) {
+        let Some(&id) = self.by_key.get(key) else { return };
+        match self.embedded.get_mut(path) {
+            Some(by_doc) => {
+                by_doc.insert(id, vector);
+            }
+            None => {
+                self.embedded.insert(path.to_owned(), BTreeMap::from([(id, vector)]));
+            }
+        }
+    }
+
+    /// The vector of the automatic embedding field at `path` of the document of `key`.
+    pub fn embedded_vector(&self, key: &[u8], path: &str) -> Option<&[f32]> {
+        let id = self.by_key.get(key)?;
+        self.embedded.get(path)?.get(id).map(Vec::as_slice)
     }
 
     /// The statistics of this index's own documents.
@@ -521,6 +544,9 @@ impl MemIndex {
             field.ends.remove(&id);
             field.postings.delete(id);
         }
+        for by_doc in self.embedded.values_mut() {
+            by_doc.remove(&id);
+        }
     }
 
     /// Number of documents indexed.
@@ -699,8 +725,8 @@ impl MemIndex {
         Ok(tokens.into_iter().map(|t| t.text).collect())
     }
 
-    /// An estimate of the bytes the index takes: its documents (as BSON), and per field each
-    /// term and its positions.
+    /// An estimate of the bytes the index takes: its documents (as BSON), per field each term
+    /// and its positions, and the embedded vectors.
     pub(crate) fn memory_bytes(&self) -> u64 {
         let docs: usize =
             self.docs.iter().flatten().map(|d| d.to_bytes().map_or(0, |b| b.len())).sum();
@@ -709,7 +735,14 @@ impl MemIndex {
             .iter()
             .map(|(name, f)| name.len() + f.postings.memory_bytes() + 12 * f.lengths.len())
             .sum();
-        (docs + postings) as u64
+        let vectors: usize = self
+            .embedded
+            .iter()
+            .map(|(name, by_doc)| {
+                name.len() + by_doc.values().map(|v| 4 + 4 * v.len()).sum::<usize>()
+            })
+            .sum();
+        (docs + postings + vectors) as u64
     }
 
     /// The number of the document of `key`.
