@@ -90,9 +90,30 @@ fn get_coded<T>(d: &mut Decoder<'_>, from: fn(u8) -> Option<T>) -> Result<T, Dec
     from(d.u8()?).ok_or(DecodeError::InvalidValue { offset: at })
 }
 
-/// The pin after a search command's definition, if its code says it has one.
-fn pinned(d: &mut Decoder<'_>, has: bool) -> Result<Option<SearchModelPin>, DecodeError> {
-    if has { SearchModelPin::decode(d).map(Some) } else { Ok(None) }
+/// The smallest a pin takes in an entry: an empty name, version, SHA-256 and the two versions.
+const MIN_PIN_BYTES: usize = 1 + 4 + 32 + 4 + 4;
+
+/// Writes a list of pins: how many, then each.
+fn encode_pins(pins: &[SearchModelPin], e: &mut Encoder) {
+    e.var(pins.len() as u64);
+    for p in pins {
+        p.encode(e);
+    }
+}
+
+/// Reads what [`encode_pins`] wrote; a count the bytes left cannot hold is refused.
+fn decode_pins(d: &mut Decoder<'_>) -> Result<Vec<SearchModelPin>, DecodeError> {
+    let at = d.position();
+    let n = usize::try_from(d.var()?)
+        .ok()
+        .filter(|&n| n <= d.remaining() / MIN_PIN_BYTES)
+        .ok_or(DecodeError::InvalidValue { offset: at })?;
+    (0..n).map(|_| SearchModelPin::decode(d)).collect()
+}
+
+/// The pins after a search command's definition, if its code says it has them.
+fn pinned(d: &mut Decoder<'_>, has: bool) -> Result<Vec<SearchModelPin>, DecodeError> {
+    if has { decode_pins(d) } else { Ok(Vec::new()) }
 }
 
 /// Reads the 12 bytes of a search index identifier.
@@ -118,9 +139,9 @@ pub struct IndexEntry {
     pub state: IndexState,
 }
 
-/// The model a search index pins, as its stored definition fixes it (026 FR-017, `data-model.md` §6): the model of
-/// the catalog of embedding models by name and version with its SHA-256, and the versions of the tokenizer and of the
-/// chunker the index uses.
+/// A model a search index pins, as its stored definition fixes it (026 FR-017, `data-model.md` §6): the model of the
+/// catalog of embedding models by name and version with its SHA-256, and the versions of the tokenizer and of the
+/// chunker the index uses. An index keeps one per distinct model its `autoEmbed` fields use.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchModelPin {
     /// Name of the model.
@@ -208,8 +229,9 @@ pub struct SearchIndexEntry {
     /// When the current definition was given, in milliseconds since the epoch
     /// (`latestDefinitionVersion.createdAt`).
     pub defined_ms: i64,
-    /// The model of the catalog of embedding models its definition pins (026 FR-017); `None` without one.
-    pub model: Option<SearchModelPin>,
+    /// The models of the catalog of embedding models its definition pins, one per distinct model its `autoEmbed`
+    /// fields use (026 FR-017); empty without one.
+    pub models: Vec<SearchModelPin>,
 }
 
 /// A command on the indexes of the catalog.
@@ -269,11 +291,11 @@ pub enum IndexCommand {
         kind: SearchIndexKind,
         /// Definition.
         definition: Vec<u8>,
-        /// The model it pins, in the same entry (026 FR-017).
-        model: Option<SearchModelPin>,
+        /// The models it pins, one per distinct model, in the same entry (026 FR-017).
+        models: Vec<SearchModelPin>,
     },
-    /// Replaces a search index's definition, one version later; it goes back to `Pending`. The pin of the model
-    /// before goes, and the one of `model` comes, in the same entry (026 FR-017).
+    /// Replaces a search index's definition, one version later; it goes back to `Pending`. The pins of the models
+    /// before go, and those of `models` come, in the same entry (026 FR-017).
     UpdateSearch {
         /// When it was asked for, in milliseconds since the epoch.
         at_ms: i64,
@@ -283,8 +305,8 @@ pub enum IndexCommand {
         name: String,
         /// Definition.
         definition: Vec<u8>,
-        /// The model the new definition pins.
-        model: Option<SearchModelPin>,
+        /// The models the new definition pins.
+        models: Vec<SearchModelPin>,
     },
     /// Changes a search index's status.
     SetSearchStatus {
@@ -313,20 +335,20 @@ const SET_SEARCH_STATUS: u8 = 5;
 const DROP_SEARCH: u8 = 6;
 const SET_SPEC: u8 = 7;
 const SWAP: u8 = 8;
-/// [`CREATE_SEARCH`] with the model it pins after the definition (026 FR-017, Group 0 format 29).
+/// [`CREATE_SEARCH`] with the models it pins after the definition (026 FR-017, Group 0 format 29).
 const CREATE_SEARCH_PINNED: u8 = 9;
-/// [`UPDATE_SEARCH`] with the model it pins after the definition.
+/// [`UPDATE_SEARCH`] with the models it pins after the definition.
 const UPDATE_SEARCH_PINNED: u8 = 10;
 
 impl IndexCommand {
-    /// The model of the catalog of embedding models the command pins (026 FR-017): it came with Group 0's format 29.
+    /// The models of the catalog of embedding models the command pins (026 FR-017): they came with Group 0's format
+    /// 29.
     #[must_use]
-    pub fn pinned_model(&self) -> Option<&SearchModelPin> {
+    pub fn pinned_models(&self) -> &[SearchModelPin] {
         match self {
-            IndexCommand::CreateSearch { model, .. } | IndexCommand::UpdateSearch { model, .. } => {
-                model.as_ref()
-            }
-            _ => None,
+            IndexCommand::CreateSearch { models, .. }
+            | IndexCommand::UpdateSearch { models, .. } => models,
+            _ => &[],
         }
     }
 
@@ -348,19 +370,27 @@ impl IndexCommand {
             IndexCommand::Drop { id } => {
                 e.u8(DROP).u32(*id);
             }
-            IndexCommand::CreateSearch { id, at_ms, collection, name, kind, definition, model } => {
-                let code = if model.is_some() { CREATE_SEARCH_PINNED } else { CREATE_SEARCH };
+            IndexCommand::CreateSearch {
+                id,
+                at_ms,
+                collection,
+                name,
+                kind,
+                definition,
+                models,
+            } => {
+                let code = if models.is_empty() { CREATE_SEARCH } else { CREATE_SEARCH_PINNED };
                 e.u8(code).raw(id).i64(*at_ms).u32(*collection).str(name);
                 e.u8(kind.code()).bytes(definition);
-                if let Some(m) = model {
-                    m.encode(e);
+                if !models.is_empty() {
+                    encode_pins(models, e);
                 }
             }
-            IndexCommand::UpdateSearch { at_ms, collection, name, definition, model } => {
-                let code = if model.is_some() { UPDATE_SEARCH_PINNED } else { UPDATE_SEARCH };
+            IndexCommand::UpdateSearch { at_ms, collection, name, definition, models } => {
+                let code = if models.is_empty() { UPDATE_SEARCH } else { UPDATE_SEARCH_PINNED };
                 e.u8(code).i64(*at_ms).u32(*collection).str(name).bytes(definition);
-                if let Some(m) = model {
-                    m.encode(e);
+                if !models.is_empty() {
+                    encode_pins(models, e);
                 }
             }
             IndexCommand::SetSearchStatus { collection, name, status } => {
@@ -395,14 +425,14 @@ impl IndexCommand {
                 name: d.str()?.to_owned(),
                 kind: get_coded(d, SearchIndexKind::from_code)?,
                 definition: d.bytes()?.to_vec(),
-                model: pinned(d, code == CREATE_SEARCH_PINNED)?,
+                models: pinned(d, code == CREATE_SEARCH_PINNED)?,
             },
             code @ (UPDATE_SEARCH | UPDATE_SEARCH_PINNED) => IndexCommand::UpdateSearch {
                 at_ms: d.i64()?,
                 collection: d.u32()?,
                 name: d.str()?.to_owned(),
                 definition: d.bytes()?.to_vec(),
-                model: pinned(d, code == UPDATE_SEARCH_PINNED)?,
+                models: pinned(d, code == UPDATE_SEARCH_PINNED)?,
             },
             SET_SEARCH_STATUS => IndexCommand::SetSearchStatus {
                 collection: d.u32()?,
@@ -536,7 +566,15 @@ impl Indexes {
                 self.places.remove(id);
                 self.indexes.remove(id).map(|_| None).ok_or(CatalogError::IndexNotFound)
             }
-            IndexCommand::CreateSearch { id, at_ms, collection, name, kind, definition, model } => {
+            IndexCommand::CreateSearch {
+                id,
+                at_ms,
+                collection,
+                name,
+                kind,
+                definition,
+                models,
+            } => {
                 if !live(*collection) {
                     return Err(CatalogError::NamespaceNotFound);
                 }
@@ -553,15 +591,15 @@ impl Indexes {
                     status: SearchIndexStatus::Pending,
                     version: 0,
                     defined_ms: *at_ms,
-                    model: model.clone(),
+                    models: models.clone(),
                 };
                 self.search.insert(key, entry);
                 Ok(None)
             }
-            IndexCommand::UpdateSearch { at_ms, collection, name, definition, model } => {
+            IndexCommand::UpdateSearch { at_ms, collection, name, definition, models } => {
                 let s = self.search_mut(*collection, name)?;
                 s.definition = definition.clone();
-                s.model = model.clone();
+                s.models = models.clone();
                 s.status = SearchIndexStatus::Pending;
                 s.version += 1;
                 s.defined_ms = *at_ms;
@@ -642,7 +680,7 @@ impl Indexes {
                 status: get_coded(d, SearchIndexStatus::from_code)?,
                 version: d.u32()?,
                 defined_ms: d.i64()?,
-                model: None,
+                models: Vec::new(),
             };
             x.search.insert((s.collection, s.name.clone()), s);
         }
@@ -651,12 +689,16 @@ impl Indexes {
 
     /// Writes the models the search indexes pin into Group 0's snapshot (from its format 29, 026 FR-017).
     pub fn encode_models(&self, e: &mut Encoder) {
-        let pinned: Vec<(&(u32, String), &SearchModelPin)> =
-            self.search.iter().filter_map(|(k, s)| s.model.as_ref().map(|m| (k, m))).collect();
+        let pinned: Vec<(&(u32, String), &[SearchModelPin])> = self
+            .search
+            .iter()
+            .filter(|(_, s)| !s.models.is_empty())
+            .map(|(k, s)| (k, s.models.as_slice()))
+            .collect();
         e.var(pinned.len() as u64);
-        for ((collection, name), m) in pinned {
+        for ((collection, name), models) in pinned {
             e.u32(*collection).str(name);
-            m.encode(e);
+            encode_pins(models, e);
         }
     }
 
@@ -665,9 +707,9 @@ impl Indexes {
         for _ in 0..d.var()? {
             let at = d.position();
             let key = (d.u32()?, d.str()?.to_owned());
-            let model = SearchModelPin::decode(d)?;
+            let models = decode_pins(d)?;
             let s = self.search.get_mut(&key).ok_or(DecodeError::InvalidValue { offset: at })?;
-            s.model = Some(model);
+            s.models = models;
         }
         Ok(())
     }

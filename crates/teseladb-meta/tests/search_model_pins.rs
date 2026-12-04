@@ -1,6 +1,7 @@
-//! 026 T089 (FR-017): the stored definition of a search index fixes the name, version and SHA-256 of its model and
-//! the versions of its tokenizer and chunker; creating the index marks the model as pinned in the same Group 0 entry,
-//! and changing or dropping it, or purging its collection, lets the pin go. The pins travel in Group 0's snapshot
+//! 026 T089 (FR-017): the stored definition of a search index fixes the name, version and SHA-256 of each distinct
+//! model its `autoEmbed` fields use and the versions of their tokenizer and chunker; creating the index marks every
+//! one as pinned in the same Group 0 entry (all or nothing), a change pins the new set and lets go of the models no
+//! longer used, and dropping it, or purging its collection, lets them all go. The pins travel in Group 0's snapshot
 //! from its format 29, and while a node records format 28 an index that pins a model waits.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -116,6 +117,10 @@ fn cluster(format: u8) -> (Group0Sm, u32) {
 }
 
 fn create(collection: u32, model: Option<SearchModelPin>) -> Group0Command {
+    create_with(collection, model.into_iter().collect())
+}
+
+fn create_with(collection: u32, models: Vec<SearchModelPin>) -> Group0Command {
     Group0Command::Indexes(IndexCommand::CreateSearch {
         id: [5; 12],
         at_ms: 1_000,
@@ -123,18 +128,26 @@ fn create(collection: u32, model: Option<SearchModelPin>) -> Group0Command {
         name: "vec".into(),
         kind: SearchIndexKind::VectorSearch,
         definition: vec![1, 2],
-        model,
+        models,
     })
 }
 
 fn update(collection: u32, model: Option<SearchModelPin>) -> Group0Command {
+    update_with(collection, model.into_iter().collect())
+}
+
+fn update_with(collection: u32, models: Vec<SearchModelPin>) -> Group0Command {
     Group0Command::Indexes(IndexCommand::UpdateSearch {
         at_ms: 2_000,
         collection,
         name: "vec".into(),
         definition: vec![3],
-        model,
+        models,
     })
+}
+
+fn stored(sm: &Group0Sm, c: u32) -> Vec<SearchModelPin> {
+    sm.indexes.search[&(c, "vec".to_owned())].models.clone()
 }
 
 fn pins(sm: &Group0Sm, name: &str) -> Vec<([u8; 12], IndexPin)> {
@@ -148,8 +161,8 @@ fn refused(e: ModelError) -> Group0Result {
 
 #[test]
 fn a_pinned_search_command_round_trips_and_an_unpinned_one_keeps_its_bytes() {
-    for model in [None, Some(pin(FIRST))] {
-        for cmd in [create(3, model.clone()), update(3, model.clone())] {
+    for models in [vec![], vec![pin(FIRST)], vec![pin(FIRST), pin(SECOND)]] {
+        for cmd in [create_with(3, models.clone()), update_with(3, models.clone())] {
             assert_eq!(Group0Command::decode(&cmd.encode()), Ok(cmd));
         }
     }
@@ -163,8 +176,7 @@ fn creating_an_index_pins_its_model_in_the_same_entry() {
     let (mut sm, c) = cluster(SNAPSHOT_VERSION);
     assert!(all_read_entry(&sm, &create(c, Some(pin(FIRST)))));
     assert_eq!(sm.apply_command(8, &create(c, Some(pin(FIRST)))), Group0Result::Ok);
-    let stored = &sm.indexes.search[&(c, "vec".to_owned())];
-    assert_eq!(stored.model, Some(pin(FIRST)), "the definition fixes the model");
+    assert_eq!(stored(&sm, c), vec![pin(FIRST)], "the definition fixes the model");
     assert_eq!(pins(&sm, FIRST), vec![([5; 12], IndexPin { chunker_version: 2 })]);
     // A pinned model does not retire.
     let retire =
@@ -187,8 +199,72 @@ fn the_pin_of_a_catalog_entry_lands() {
     let given = SearchModelPin::of(&model, 2);
     assert_eq!(given, pin(FIRST));
     assert_eq!(sm.apply_command(8, &create(c, Some(given.clone()))), Group0Result::Ok);
-    assert_eq!(sm.indexes.search[&(c, "vec".to_owned())].model, Some(given));
+    assert_eq!(stored(&sm, c), vec![given]);
     assert_eq!(pins(&sm, FIRST), vec![([5; 12], IndexPin { chunker_version: 2 })]);
+}
+
+/// Each `autoEmbed` field names its own model: an index whose fields use two models of the catalog pins both in the
+/// same entry, and the definition keeps both.
+#[test]
+fn an_index_of_two_models_pins_both() {
+    let (mut sm, c) = cluster(SNAPSHOT_VERSION);
+    let both = vec![pin(FIRST), pin(SECOND)];
+    assert_eq!(sm.apply_command(8, &create_with(c, both.clone())), Group0Result::Ok);
+    assert_eq!(stored(&sm, c), both);
+    assert_eq!(pins(&sm, FIRST), vec![([5; 12], IndexPin { chunker_version: 2 })]);
+    assert_eq!(pins(&sm, SECOND), vec![([5; 12], IndexPin { chunker_version: 2 })]);
+    for name in [FIRST, SECOND] {
+        let retire = Group0Command::SetEmbeddingModelState {
+            model: key(name),
+            change: StateChange::Retiring,
+        };
+        assert_eq!(sm.apply_command(9, &retire), refused(ModelError::InUse), "{name} is pinned");
+    }
+    // Both travel in the snapshot.
+    let mut copy = Group0Sm::default();
+    copy.restore(&sm.snapshot()).expect("restores");
+    assert_eq!(copy.indexes, sm.indexes);
+    assert_eq!(copy.embedding_models, sm.embedding_models);
+}
+
+/// All or nothing: one model that cannot be pinned refuses the command, and the other is not pinned either.
+#[test]
+fn one_model_it_cannot_pin_refuses_the_whole_index() {
+    let (mut sm, c) = cluster(SNAPSHOT_VERSION);
+    let bad = SearchModelPin { tokenizer_version: 3, ..pin(SECOND) };
+    let refused_create = create_with(c, vec![pin(FIRST), bad.clone()]);
+    assert_eq!(sm.apply_command(8, &refused_create), refused(ModelError::TokenizerMismatch));
+    assert!(sm.indexes.search.is_empty());
+    assert!(pins(&sm, FIRST).is_empty() && pins(&sm, SECOND).is_empty());
+    // The same on a change: the index keeps its definition and its pins.
+    assert_eq!(sm.apply_command(9, &create(c, Some(pin(FIRST)))), Group0Result::Ok);
+    let refused_update = update_with(c, vec![pin(SECOND), bad]);
+    assert_eq!(sm.apply_command(10, &refused_update), refused(ModelError::TokenizerMismatch));
+    assert_eq!(stored(&sm, c), vec![pin(FIRST)]);
+    assert_eq!(pins(&sm, FIRST).len(), 1);
+    assert!(pins(&sm, SECOND).is_empty());
+}
+
+/// A change pins the new set and lets go of the models it no longer uses; a model it keeps stays pinned.
+#[test]
+fn a_change_keeps_the_models_it_still_uses_and_lets_the_others_go() {
+    let (mut sm, c) = cluster(SNAPSHOT_VERSION);
+    assert_eq!(
+        sm.apply_command(8, &create_with(c, vec![pin(FIRST), pin(SECOND)])),
+        Group0Result::Ok
+    );
+    assert_eq!(sm.apply_command(9, &update_with(c, vec![pin(SECOND)])), Group0Result::Ok);
+    assert!(pins(&sm, FIRST).is_empty(), "no field uses it any more");
+    assert_eq!(pins(&sm, SECOND).len(), 1);
+    assert_eq!(stored(&sm, c), vec![pin(SECOND)]);
+    assert_eq!(
+        sm.apply_command(10, &update_with(c, vec![pin(FIRST), pin(SECOND)])),
+        Group0Result::Ok
+    );
+    assert_eq!((pins(&sm, FIRST).len(), pins(&sm, SECOND).len()), (1, 1));
+    let drop = IndexCommand::DropSearch { collection: c, name: "vec".into() };
+    assert_eq!(sm.apply_command(11, &Group0Command::Indexes(drop)), Group0Result::Ok);
+    assert!(pins(&sm, FIRST).is_empty() && pins(&sm, SECOND).is_empty(), "a drop lets both go");
 }
 
 #[test]
@@ -226,7 +302,7 @@ fn changing_or_dropping_the_index_lets_its_pin_go() {
     assert_eq!(sm.apply_command(9, &update(c, Some(pin(SECOND)))), Group0Result::Ok);
     assert!(pins(&sm, FIRST).is_empty());
     assert_eq!(pins(&sm, SECOND).len(), 1);
-    assert_eq!(sm.indexes.search[&(c, "vec".to_owned())].model, Some(pin(SECOND)));
+    assert_eq!(stored(&sm, c), vec![pin(SECOND)]);
     // A change the model refuses changes nothing.
     let bad = SearchModelPin { sha256: [1; 32], ..pin(FIRST) };
     assert_eq!(sm.apply_command(10, &update(c, Some(bad))), refused(ModelError::ShaMismatch));
@@ -235,7 +311,7 @@ fn changing_or_dropping_the_index_lets_its_pin_go() {
     // A change to a definition without a model lets it go.
     assert_eq!(sm.apply_command(11, &update(c, None)), Group0Result::Ok);
     assert!(pins(&sm, SECOND).is_empty());
-    assert_eq!(sm.indexes.search[&(c, "vec".to_owned())].model, None);
+    assert!(stored(&sm, c).is_empty());
     // Dropping the index lets its pin go.
     assert_eq!(sm.apply_command(12, &update(c, Some(pin(FIRST)))), Group0Result::Ok);
     let drop = IndexCommand::DropSearch { collection: c, name: "vec".into() };
@@ -275,5 +351,14 @@ fn while_a_node_reads_format_28_an_index_that_pins_a_model_waits() {
     let mut old = Group0Sm::default();
     old.restore(&sm.encode_snapshot_as(SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS))
         .expect("restores");
-    assert_eq!(old.indexes.search[&(c, "vec".to_owned())].model, None);
+    assert!(old.indexes.search[&(c, "vec".to_owned())].models.is_empty());
+    // One of format 29 brings every pin of an index back.
+    let mut sm29 = cluster(SNAPSHOT_VERSION).0;
+    assert_eq!(
+        sm29.apply_command(8, &create_with(c, vec![pin(FIRST), pin(SECOND)])),
+        Group0Result::Ok
+    );
+    let mut new = Group0Sm::default();
+    new.restore(&sm29.snapshot()).expect("restores");
+    assert_eq!(new.indexes.search[&(c, "vec".to_owned())].models, vec![pin(FIRST), pin(SECOND)]);
 }

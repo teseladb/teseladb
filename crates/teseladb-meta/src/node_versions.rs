@@ -138,7 +138,7 @@ pub fn all_read_entry(sm: &Group0Sm, cmd: &Group0Command) -> bool {
     match cmd {
         Group0Command::Catalog(c) => all_read(sm, c),
         // A search index that pins a model came with format 29 (026 FR-017).
-        Group0Command::Indexes(c) if c.pinned_model().is_some() => all_run(sm, SNAPSHOT_VERSION),
+        Group0Command::Indexes(c) if !c.pinned_models().is_empty() => all_run(sm, SNAPSHOT_VERSION),
         Group0Command::Idempotent { cmd, .. } => all_read_entry(sm, cmd),
         // Kind 34 came with format 25, kind 35 with format 26.
         Group0Command::SetNodeVoting { .. } => all_run(sm, SNAPSHOT_VERSION_WITHOUT_ARCHIVE_KEYS),

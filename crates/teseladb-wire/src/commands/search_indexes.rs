@@ -317,13 +317,14 @@ impl Checks {
 
     /// The first problem of a definition of type `kind`, as the reference search server finds
     /// it, with its automatic embedding fields checked against the catalog (026 FR-030); without
-    /// one, the model of the catalog the index pins (FR-017): the one of its first automatic
-    /// embedding field whose model the catalog lists, `None` without such a field.
+    /// one, the models of the catalog the index pins (FR-017): one per distinct model of the
+    /// cluster its automatic embedding fields use, in the order of the definition, none without
+    /// such a field. A provider's model pins nothing.
     fn definition(
         &self,
         kind: SearchIndexKind,
         def: &Document,
-    ) -> Result<Option<SearchModelPin>, DefinitionError> {
+    ) -> Result<Vec<SearchModelPin>, DefinitionError> {
         let ctx = self.context();
         let models = match kind {
             SearchIndexKind::Search => {
@@ -340,7 +341,14 @@ impl Checks {
                 })
                 .collect(),
         };
-        Ok(models.iter().find_map(|m| self.catalog.pins.iter().find(|p| &p.name == m)).cloned())
+        let mut pins: Vec<SearchModelPin> = Vec::new();
+        for m in &models {
+            let pin = self.catalog.pins.iter().find(|p| &p.name == m);
+            if let Some(p) = pin.filter(|p| !pins.iter().any(|q| q.name == p.name)) {
+                pins.push(p.clone());
+            }
+        }
+        Ok(pins)
     }
 }
 
@@ -381,8 +389,8 @@ struct Wanted {
     name: String,
     kind: SearchIndexKind,
     definition: Document,
-    /// The model of the catalog it pins.
-    model: Option<SearchModelPin>,
+    /// The models of the catalog it pins.
+    models: Vec<SearchModelPin>,
 }
 
 /// Reads index `i` of `createSearchIndexes`, its definition checked with `checks`.
@@ -411,9 +419,9 @@ fn wanted(i: usize, v: &Value, checks: &Checks) -> Result<Wanted, CommandError> 
         }
     };
     let prefix = format!("{USER_COMMAND}.{INDEXES}[{i}].");
-    let model =
+    let models =
         checks.definition(kind, definition).map_err(|e| definition_error(&e, Some(&prefix)))?;
-    Ok(Wanted { name, kind, definition: definition.clone(), model })
+    Ok(Wanted { name, kind, definition: definition.clone(), models })
 }
 
 /// The search indexes a tenant creates within its `maxSearchIndexes` (007 FR-036): 14031 and the
@@ -481,7 +489,7 @@ pub fn create<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
             collection: t.coll.id,
             name: w.name.clone(),
             kind: w.kind,
-            model: w.model,
+            models: w.models,
             definition,
         };
         ctx.backend.index_write(cmd)?;
@@ -672,9 +680,11 @@ pub fn update<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
     let e = find(ctx.backend, &t, &which)?;
     // A definition that needs a service this node does not have is taken, and the index keeps
     // serving its older version as `BUILDING` (measured, `scratchpad/lane3p/m74.js`).
-    let model = match Checks::of(ctx.backend, &t.coll)?.definition(e.kind, definition) {
-        Ok(model) => model,
-        Err(DefinitionError::Unsupported(_)) => None,
+    // The new set of models is pinned and the ones the old definition used and this one does not
+    // are let go, in the same Group 0 entry (FR-017).
+    let models = match Checks::of(ctx.backend, &t.coll)?.definition(e.kind, definition) {
+        Ok(models) => models,
+        Err(DefinitionError::Unsupported(_)) => Vec::new(),
         Err(err) => return Err(definition_error(&err, None)),
     };
     let at_ms = i64::try_from(ctx.backend.now_ms()).unwrap_or(i64::MAX);
@@ -682,7 +692,7 @@ pub fn update<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
         at_ms,
         collection: t.coll.id,
         definition: stored_definition(definition, split_definition(&e.definition)?.1.as_ref())?,
-        model,
+        models,
         name: e.name,
     })?;
     build(ctx, &t.ns, &t.coll)?;
@@ -755,7 +765,7 @@ mod tests {
             status: SearchIndexStatus::Pending,
             version: 0,
             defined_ms: 1_793_559_095_123,
-            model: None,
+            models: Vec::new(),
         };
         let completed = Document::new().with(
             "mappings",

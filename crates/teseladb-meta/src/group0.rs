@@ -716,19 +716,20 @@ impl Group0Sm {
         Ok(Group0Result::Ok)
     }
 
-    /// A command on the indexes (kind 41). A search index that pins a model of the catalog of embedding models pins it
-    /// in this same entry, and the pin of the definition it replaces or drops goes (026 FR-017): a model it cannot
-    /// pin refuses the whole command.
+    /// A command on the indexes (kind 41). A search index that pins models of the catalog of embedding models pins
+    /// them all in this same entry, and the pins of the definition it replaces or drops go (026 FR-017): one model it
+    /// cannot pin refuses the whole command.
     fn apply_indexes(
         &mut self,
         index: u64,
         mark: Option<teseladb_hlc::Hlc>,
         c: &IndexCommand,
     ) -> Result<Group0Result, Group0Error> {
-        let pin = c
-            .pinned_model()
+        let pins = c
+            .pinned_models()
+            .iter()
             .map(|m| m.check(&self.embedding_models))
-            .transpose()
+            .collect::<Result<Vec<_>, _>>()
             .map_err(Group0Error::EmbeddingModel)?;
         let unpinned = self.indexes.unpinned_by(c);
         let ddl = crate::ddl_log::index_changes(&self.catalog, &self.indexes, c);
@@ -747,9 +748,11 @@ impl Group0Sm {
                 IndexCommand::CreateSearch { id, .. } => Some(*id),
                 _ => unpinned,
             };
-            if let (Some(id), Some((key, p))) = (created, pin) {
-                // Checked above: the model is `READY`.
-                self.embedding_models.pin(&key, id, p).map_err(Group0Error::EmbeddingModel)?;
+            if let Some(id) = created {
+                for (key, p) in pins {
+                    // Checked above: the model is `READY`.
+                    self.embedding_models.pin(&key, id, p).map_err(Group0Error::EmbeddingModel)?;
+                }
             }
         }
         if let (Some(collection), Ok(_)) = (touched, &r) {
@@ -989,7 +992,7 @@ impl Group0Sm {
             }
             // An index that pins a model goes only into a snapshot every node reads (026 FR-017).
             Group0Command::Indexes(c)
-                if c.pinned_model().is_some()
+                if !c.pinned_models().is_empty()
                     && !crate::node_versions::all_run(self, SNAPSHOT_VERSION) =>
             {
                 Err(Group0Error::NotEveryNodeRunsIt)

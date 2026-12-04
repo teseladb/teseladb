@@ -1578,18 +1578,21 @@ fn with_pins(threads: bool) -> Mem {
     m
 }
 
-/// The model the last search index command of `m` pins.
-fn last_pin(m: &Mem) -> Option<SearchModelPin> {
-    m.index_log.iter().rev().find_map(|c| match c {
-        IndexCommand::CreateSearch { model, .. } | IndexCommand::UpdateSearch { model, .. } => {
-            Some(model.clone())
-        }
-        _ => None,
-    })?
+/// The models the last search index command of `m` pins.
+fn last_pin(m: &Mem) -> Vec<SearchModelPin> {
+    m.index_log
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            IndexCommand::CreateSearch { models, .. }
+            | IndexCommand::UpdateSearch { models, .. } => Some(models.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
-/// The model search index `name` keeps pinned in the catalog of `m`.
-fn kept_pin(m: &Mem, name: &str) -> Option<SearchModelPin> {
+/// The models search index `name` keeps pinned in the catalog of `m`.
+fn kept_pin(m: &Mem, name: &str) -> Vec<SearchModelPin> {
     let coll = m
         .index_log
         .iter()
@@ -1600,7 +1603,7 @@ fn kept_pin(m: &Mem, name: &str) -> Option<SearchModelPin> {
             _ => None,
         })
         .expect("created");
-    m.indexes.search_of(coll).find(|e| e.name == name).and_then(|e| e.model.clone())
+    m.indexes.search_of(coll).find(|e| e.name == name).map(|e| e.models.clone()).unwrap_or_default()
 }
 
 /// 026 FR-017 (T089): `createSearchIndexes` of an `autoEmbed` index whose model is in the catalog
@@ -1616,12 +1619,12 @@ fn create_pins_the_model_of_an_auto_embed_index() {
         vec![vector_index("vs", vec![auto_embed_field("t", MODEL_STATIC_MULTILINGUAL_1)])],
     );
     assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
-    let want = Some(pin_of(MODEL_STATIC_MULTILINGUAL_1, 0x51));
+    let want = vec![pin_of(MODEL_STATIC_MULTILINGUAL_1, 0x51)];
     assert_eq!(last_pin(&m), want);
     assert_eq!(kept_pin(&m, "vs"), want);
     let made = create(&mut m, "c", vec![search_auto_embed("se", MODEL_ENCODER_EN_1)]);
     assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
-    assert_eq!(last_pin(&m), Some(pin_of(MODEL_ENCODER_EN_1, 0xE1)));
+    assert_eq!(last_pin(&m), vec![pin_of(MODEL_ENCODER_EN_1, 0xE1)]);
     let made = create(
         &mut m,
         "c",
@@ -1631,8 +1634,68 @@ fn create_pins_the_model_of_an_auto_embed_index() {
     assert_eq!(last_pin(&m), want, "the default model's alias pins the static model");
     let made = create(&mut m, "c", vec![index("plain", dynamic(true))]);
     assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
-    assert_eq!(last_pin(&m), None);
-    assert_eq!(kept_pin(&m, "plain"), None);
+    assert_eq!(last_pin(&m), Vec::new());
+    assert_eq!(kept_pin(&m, "plain"), Vec::new());
+}
+
+/// 026 FR-017: each `autoEmbed` field carries its own model, so an index whose fields use two
+/// models of the catalog pins both, in the order of the definition, and one whose two fields use
+/// the same model (here once by name and once by the default alias) pins it once.
+#[test]
+fn create_pins_every_distinct_model_of_the_index() {
+    let mut m = with_pins(true);
+    let two = vec![
+        auto_embed_field("a", MODEL_ENCODER_EN_1),
+        auto_embed_field("b", MODEL_STATIC_MULTILINGUAL_1),
+    ];
+    let made = create(&mut m, "c", vec![vector_index("two", two)]);
+    assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
+    let both = vec![pin_of(MODEL_ENCODER_EN_1, 0xE1), pin_of(MODEL_STATIC_MULTILINGUAL_1, 0x51)];
+    assert_eq!(last_pin(&m), both);
+    assert_eq!(kept_pin(&m, "two"), both);
+    let same = vec![
+        auto_embed_field("a", MODEL_STATIC_MULTILINGUAL_1),
+        auto_embed_field("b", teseladb_names::MODEL_DEFAULT),
+    ];
+    let made = create(&mut m, "c", vec![vector_index("same", same)]);
+    assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
+    assert_eq!(last_pin(&m), vec![pin_of(MODEL_STATIC_MULTILINGUAL_1, 0x51)]);
+    assert_eq!(kept_pin(&m, "same"), vec![pin_of(MODEL_STATIC_MULTILINGUAL_1, 0x51)]);
+}
+
+/// 026 FR-017: `updateSearchIndex` sends the new set of models, so the models the old definition
+/// used and the new one does not are let go.
+#[test]
+fn update_pins_the_new_set_of_models() {
+    let mut m = with_pins(true);
+    let made = create(
+        &mut m,
+        "c",
+        vec![vector_index("u", vec![auto_embed_field("a", MODEL_ENCODER_EN_1)])],
+    );
+    assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
+    let update = |m: &mut Mem, fields: Vec<Document>| {
+        let definition = Document::new().with("fields", arr(fields));
+        m.run(
+            DB,
+            Document::new()
+                .with("updateSearchIndex", "c")
+                .with("name", "u")
+                .with("definition", definition),
+        )
+    };
+    let ok = Document::new().with("ok", 1.0);
+    let two = vec![
+        auto_embed_field("b", MODEL_STATIC_MULTILINGUAL_1),
+        auto_embed_field("a", MODEL_ENCODER_EN_1),
+    ];
+    assert_eq!(update(&mut m, two), ok);
+    let both = vec![pin_of(MODEL_STATIC_MULTILINGUAL_1, 0x51), pin_of(MODEL_ENCODER_EN_1, 0xE1)];
+    assert_eq!(last_pin(&m), both);
+    assert_eq!(kept_pin(&m, "u"), both);
+    assert_eq!(update(&mut m, vec![auto_embed_field("a", MODEL_ENCODER_EN_1)]), ok);
+    assert_eq!(last_pin(&m), vec![pin_of(MODEL_ENCODER_EN_1, 0xE1)], "the static model goes");
+    assert_eq!(kept_pin(&m, "u"), vec![pin_of(MODEL_ENCODER_EN_1, 0xE1)]);
 }
 
 /// 026 FR-017 (T089): `updateSearchIndex` sends the pin of the new definition's model, and none
@@ -1662,16 +1725,16 @@ fn update_pins_the_model_of_the_new_definition() {
     };
     let ok = Document::new().with("ok", 1.0);
     assert_eq!(update(&mut m, mapped(MODEL_ENCODER_EN_1)), ok);
-    let want = Some(pin_of(MODEL_ENCODER_EN_1, 0xE1));
+    let want = vec![pin_of(MODEL_ENCODER_EN_1, 0xE1)];
     assert_eq!(last_pin(&m), want);
     assert_eq!(kept_pin(&m, "u"), want);
     assert_eq!(update(&mut m, mapped(PROVIDER_MODEL_GEN4)), ok);
-    assert_eq!(last_pin(&m), None);
+    assert_eq!(last_pin(&m), Vec::new());
     assert_eq!(update(&mut m, mapped(MODEL_STATIC_MULTILINGUAL_1)), ok);
-    assert_eq!(last_pin(&m), Some(pin_of(MODEL_STATIC_MULTILINGUAL_1, 0x51)));
+    assert_eq!(last_pin(&m), vec![pin_of(MODEL_STATIC_MULTILINGUAL_1, 0x51)]);
     assert_eq!(update(&mut m, dynamic(true)), ok);
-    assert_eq!(last_pin(&m), None);
-    assert_eq!(kept_pin(&m, "u"), None);
+    assert_eq!(last_pin(&m), Vec::new());
+    assert_eq!(kept_pin(&m, "u"), Vec::new());
 }
 
 /// `$vectorSearch` over index `ae` with `query`.
