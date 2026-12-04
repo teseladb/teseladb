@@ -425,31 +425,43 @@ fn push_cells<'a>(
 /// value adds them without looking at each. False when the column's values need the conversion of [`push`], which
 /// then reads them one by one.
 fn push_fixed(values: &mut Values, fixed: &FixedCells<'_>, some: &mut Option<&mut [bool]>) -> bool {
-    fn eight(bytes: &[u8]) -> [u8; 8] {
-        bytes.try_into().expect("a value of eight bytes")
+    /// The value of the `N` bytes `bytes`, which the block's column says each of its values has.
+    fn of<T, const N: usize>(bytes: &[u8], read: impl Fn([u8; N]) -> T) -> T {
+        read(bytes.try_into().expect("a value of the width of its column"))
     }
-    fn four(bytes: &[u8]) -> [u8; 4] {
-        bytes.try_into().expect("a value of four bytes")
-    }
-    fn fill<T: Copy + Default>(
+    fn fill<T: Copy + Default, const N: usize>(
         out: &mut Numbers<T>,
         fixed: &FixedCells<'_>,
         some: &mut Option<&mut [bool]>,
-        read: impl Fn(&[u8]) -> T,
+        read: impl Fn([u8; N]) -> T,
     ) {
         let docs = fixed.docs();
         if fixed.held() == docs {
-            out.values.extend(fixed.values().map(read));
+            // Kept as a plain buffer, the values are `N` bytes after `N` bytes: they go to the array in a loop
+            // with nothing for each but its conversion. Taken as slices at the stride the column says, each was
+            // cut, checked to be of `N` bytes and pushed: with the columns' growth, 10 % of the CPU of a scan of
+            // ten million rows of three columns (025 campaign, profiled pass `o9-all`).
+            match fixed.buffer().map(<[u8]>::as_chunks::<N>) {
+                Some((values, [])) if values.len() == docs => {
+                    out.values.extend(values.iter().map(|bytes| read(*bytes)));
+                }
+                _ => {
+                    read_one_by_one(docs);
+                    out.values.extend(fixed.values().map(|bytes| of(bytes, &read)));
+                }
+            }
             out.nulls.append_n_non_nulls(docs);
             if let Some(some) = some {
                 some[..docs].fill(true);
             }
             return;
         }
+        read_one_by_one(docs);
         let mut held = fixed.values();
         out.values.reserve(docs);
         for row in 0..docs {
-            let value = fixed.holds(row).then(|| held.next().map(&read)).flatten();
+            let value =
+                fixed.holds(row).then(|| held.next().map(|bytes| of(bytes, &read))).flatten();
             if value.is_some() {
                 mark(some, row);
             }
@@ -457,25 +469,40 @@ fn push_fixed(values: &mut Values, fixed: &FixedCells<'_>, some: &mut Option<&mu
         }
     }
     match (values, fixed.kind()) {
-        (Values::Float64(v), types::DOUBLE) => {
-            fill(v, fixed, some, |b| f64::from_le_bytes(eight(b)));
-        }
+        (Values::Float64(v), types::DOUBLE) => fill(v, fixed, some, f64::from_le_bytes),
         (Values::Float64(v), types::INT64) => {
-            fill(v, fixed, some, |b| i64::from_le_bytes(eight(b)) as f64);
+            fill(v, fixed, some, |b: [u8; 8]| i64::from_le_bytes(b) as f64);
         }
         (Values::Float64(v), types::INT32) => {
-            fill(v, fixed, some, |b| f64::from(i32::from_le_bytes(four(b))));
+            fill(v, fixed, some, |b: [u8; 4]| f64::from(i32::from_le_bytes(b)));
         }
-        (Values::Int64(v), types::INT64) => fill(v, fixed, some, |b| i64::from_le_bytes(eight(b))),
+        (Values::Int64(v), types::INT64) => fill(v, fixed, some, i64::from_le_bytes),
         (Values::Int64(v), types::INT32) => {
-            fill(v, fixed, some, |b| i64::from(i32::from_le_bytes(four(b))));
+            fill(v, fixed, some, |b: [u8; 4]| i64::from(i32::from_le_bytes(b)));
         }
-        (Values::Timestamp(v), types::DATE_TIME) => {
-            fill(v, fixed, some, |b| i64::from_le_bytes(eight(b)));
-        }
+        (Values::Timestamp(v), types::DATE_TIME) => fill(v, fixed, some, i64::from_le_bytes),
         _ => return false,
     }
     true
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The values of columns of one width this thread's decoders read one by one ([`read_one_by_one`]).
+    static READ_ONE_BY_ONE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, the values of a column of one width read one by one, each cut at the column's stride.
+#[inline]
+fn read_one_by_one(_values: usize) {
+    #[cfg(test)]
+    READ_ONE_BY_ONE.with(|values| values.set(values.get() + _values as u64));
+}
+
+/// The values of columns of one width this thread's decoders read one by one, since it was last asked.
+#[cfg(test)]
+pub(crate) fn values_read_one_by_one() -> u64 {
+    READ_ONE_BY_ONE.with(|values| values.replace(0))
 }
 
 /// Adds a block's column of texts to a column of text: the bytes of each text copied one after another, as the
@@ -787,6 +814,80 @@ fn list_array(
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
+
+    /// The numbers of a column kept as a plain buffer go to their array without a cut for each: whole numbers of
+    /// 64 bits and of 32, doubles, whole numbers read as doubles and instants, of a whole block and of a part of
+    /// one. The arrays are those of the same documents kept as elements, whose values are read one by one, as
+    /// are those of a column that not every document holds.
+    #[test]
+    fn the_numbers_of_a_plain_buffer_are_not_read_one_by_one() {
+        use teseladb_bson::{Document, RawDoc, Value};
+        use teseladb_columns::array::{Float64Array, Int64Array};
+        use teseladb_columns::datatypes::TimeUnit;
+        use teseladb_keys::columns::{ColumnsBuilder, Pieces};
+
+        const DOCS: usize = 300;
+        let schema: SchemaRef = Rc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, true),
+            Field::new("small", DataType::Int64, true),
+            Field::new("amount", DataType::Float64, true),
+            Field::new("whole", DataType::Float64, true),
+            Field::new("at", DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())), true),
+        ]));
+        // The block of the documents, each with its five values, or without an amount for one in five.
+        let block = |pieces: Pieces, sparse: bool| {
+            let mut builder = ColumnsBuilder::with_pieces(pieces);
+            for n in 0..DOCS as i64 {
+                let mut document = Document::new()
+                    .with("n", n - 100)
+                    .with("small", Value::Int32(7 - n as i32))
+                    .with("whole", n * 3)
+                    .with("at", Value::DateTime(1_700_000_000_000 + n));
+                if !sparse || n % 5 != 0 {
+                    document = document.with("amount", n as f64 / 4.0);
+                }
+                let bytes = document.to_bytes().expect("a document");
+                builder.add(RawDoc::from_bytes(&bytes).expect("a document that reads"));
+            }
+            builder.finish().expect("a column block")
+        };
+        // The batch of the documents `rows` of a block, and the values read one by one to make it.
+        let decoded = |payload: &[u8], rows: std::ops::Range<usize>| {
+            let view = ColumnsView::parse(payload).expect("a block").rows(rows);
+            let mut decoder = BatchDecoder::new(Rc::clone(&schema), None);
+            values_read_one_by_one();
+            decoder.push_columns(&view).expect("columns for every field");
+            let read = values_read_one_by_one();
+            (decoder.finish().expect("a batch"), read)
+        };
+        let plain = Pieces { typed: true, ..Pieces::NONE };
+        let (whole, read) = decoded(&block(plain, false), 0..DOCS);
+        assert_eq!(read, 0, "values of plain buffers read one by one");
+        let (elements, read) = decoded(&block(Pieces::NONE, false), 0..DOCS);
+        assert_eq!(read, 5 * DOCS as u64, "values kept as elements are read one by one");
+        assert_eq!(whole, elements);
+        let ints = |column: usize| {
+            whole
+                .column(column)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("whole numbers")
+                .value(3)
+        };
+        let doubles = |column: usize| {
+            whole.column(column).as_any().downcast_ref::<Float64Array>().expect("doubles").value(3)
+        };
+        assert_eq!((ints(0), ints(1), doubles(2), doubles(3)), (-97, 4, 0.75, 9.0));
+        // A part of a block: its values are those of its documents.
+        let (part, read) = decoded(&block(plain, false), 37..200);
+        assert_eq!(read, 0);
+        assert_eq!(part, elements.slice(37, 163));
+        // A column that not every document holds is read by the documents that do.
+        let (sparse, read) = decoded(&block(plain, true), 0..DOCS);
+        assert_eq!(read, DOCS as u64, "the values of the column some documents lack");
+        assert_eq!(sparse, decoded(&block(Pieces::NONE, true), 0..DOCS).0);
+        assert_eq!(sparse.column(2).null_count(), DOCS / 5);
+    }
 
     #[test]
     fn a_decimal_text_is_scaled_or_refused_when_it_does_not_fit() {
