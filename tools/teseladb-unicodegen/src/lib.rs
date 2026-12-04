@@ -1,12 +1,14 @@
 //! Generator of the collation tables (003 FR-018): reads the official Unicode 8.0, CLDR 29 and
 //! ICU 57.1 files that `scripts/fetch-pinned.sh` downloads (D-043) and writes
-//! `crates/teseladb-collation/data/uca.bin`.
+//! `crates/teseladb-collation/data/uca.bin`. With `embed` it writes instead the Unicode tables of
+//! the embedding tokenizers (026 T064, [`embed`]).
 //! `--check` only compares with the file in the repository, so that CI notices data and generator
 //! drifting apart.
 #![cfg_attr(coverage, feature(coverage_attribute))]
 #![forbid(unsafe_code)]
 
 pub mod builder;
+pub mod embed;
 pub mod locales;
 pub mod parse;
 pub mod resbundle;
@@ -127,16 +129,29 @@ pub fn build_locales(root: &Path) -> Result<LocaleTables, String> {
     Ok(LocaleTables { bundles: icu.model().bundles().clone(), tailorings })
 }
 
-/// Runs the generator with its arguments; returns the exit code and what to print.
+/// The collation tables, as the files they are written to.
+fn collation_outputs(root: &Path) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
+    let root_tables = build(root)?.to_bytes();
+    Ok(vec![(OUTPUT, root_tables), (LOCALES, build_locales(root)?.to_bytes())])
+}
+
+/// The tables of the embedding tokenizers (026 T064), as the file they are written to.
+fn embed_outputs(root: &Path) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
+    Ok(vec![(embed::EMBED_OUTPUT, embed::build_embed(root)?.to_source().into_bytes())])
+}
+
+/// Runs the generator with its arguments; returns the exit code and what to print. Without `embed` it writes the
+/// collation tables, with it the tables of the embedding tokenizers; `--check` only compares.
 pub fn run(args: &[String], root: &Path) -> (i32, String) {
-    let check = match args {
-        [] => false,
-        [a] if a == "--check" => true,
-        _ => return (2, "usage: teseladb-unicodegen [--check]".into()),
+    let (embed, check) = match args {
+        [] => (false, false),
+        [a] if a == "--check" => (false, true),
+        [a] if a == "embed" => (true, false),
+        [a, b] if a == "embed" && b == "--check" => (true, true),
+        _ => return (2, "usage: teseladb-unicodegen [embed] [--check]".into()),
     };
-    let outputs = match build(root)
-        .and_then(|t| Ok([(OUTPUT, t.to_bytes()), (LOCALES, build_locales(root)?.to_bytes())]))
-    {
+    let outputs = if embed { embed_outputs(root) } else { collation_outputs(root) };
+    let outputs = match outputs {
         Ok(o) => o,
         Err(e) => return (1, format!("teseladb-unicodegen: {e}")),
     };

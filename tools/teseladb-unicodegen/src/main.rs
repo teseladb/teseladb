@@ -1,5 +1,6 @@
 //! `teseladb-unicodegen [--check]`: writes or checks `crates/teseladb-collation/data/uca.bin` from
-//! the official Unicode and CLDR files (003 FR-018, D-043).
+//! the official Unicode and CLDR files (003 FR-018, D-043). `teseladb-unicodegen embed [--check]`
+//! does the same with `crates/teseladb-embed/src/tokenizer/tables.rs` (026 T064).
 #![forbid(unsafe_code)]
 
 use std::path::Path;
