@@ -1,0 +1,11 @@
+[package]
+name = "teseladb-embed"
+version = "0.1.0"
+description = "Embeddings inside the node: tokenizers, chunkers, the static model, the encoder's steps and the provider client."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
