@@ -2,8 +2,12 @@
 //! whose needs depend on their fields (`contracts/privileges.md` of 013).
 
 use teseladb_auth::actions::ActionType as A;
-use teseladb_auth::authz::{Check, Need, Requirement, Target, needs};
+use teseladb_auth::audit::AuditType;
+use teseladb_auth::audit_param;
+use teseladb_auth::authz::{Check, Need, Requirement, Target, allows, needs};
 use teseladb_auth::authz_rules::{Subject, check, has_rule};
+use teseladb_auth::privileges::builtin;
+use teseladb_auth::roles::ADMIN_DB;
 use teseladb_auth::users::{RoleName, UserName};
 use teseladb_bson::{Document, Value};
 
@@ -595,6 +599,69 @@ fn users_info_and_roles_info_are_open_for_oneself_and_need_view_otherwise() {
     let writer = d(&[("role", "writer".into()), ("db", DB.into())]);
     assert_eq!(of(&doc(&[("rolesInfo", writer)])), set(vec![Need::new(here.clone(), A::ViewRole)]));
     assert_eq!(of(&doc(&[("rolesInfo", 1.into())])), all(&here, &[A::ViewRole]));
+}
+
+/// 026 FR-109 and 013 `contracts/privileges.md`: the commands of the model catalog need TeselaDB's own actions on
+/// the cluster, whatever `$db` they run on.
+#[test]
+fn the_model_catalog_commands_need_their_actions_on_the_cluster() {
+    let manage = all(&Target::Cluster, &[A::ManageEmbeddingModels]);
+    for name in ["loadEmbeddingModel", "dropEmbeddingModel"] {
+        assert!(has_rule(name), "{name}");
+        let cmd = doc(&[(name, "teseladb/encoder-en-1".into())]);
+        assert_eq!(on("admin", &cmd), manage, "{name}");
+        assert_eq!(of(&cmd), manage, "{name}");
+    }
+    assert!(has_rule("listEmbeddingModels"));
+    let list = doc(&[("listEmbeddingModels", 1.into())]);
+    assert_eq!(on("admin", &list), all(&Target::Cluster, &[A::ListEmbeddingModels]));
+    assert_eq!(A::ManageEmbeddingModels.name(), "manageEmbeddingModels");
+    assert_eq!(A::ListEmbeddingModels.name(), "listEmbeddingModels");
+    for action in [A::ManageEmbeddingModels, A::ListEmbeddingModels] {
+        assert!(A::ALL.contains(&action), "{action:?} in the list a custom role is read against");
+    }
+}
+
+/// The two actions come with `clusterManager` and `root`; `clusterMonitor` lists the models and does not change
+/// them; a database role brings neither.
+#[test]
+fn the_built_in_roles_bring_the_model_catalog_actions_the_contract_gives_them() {
+    let of = |name: &str| builtin(&RoleName::new(name, ADMIN_DB)).expect("a built-in role");
+    for name in ["clusterManager", "root"] {
+        let role = of(name);
+        assert!(allows(&role, &Target::Cluster, A::ManageEmbeddingModels), "{name}");
+        assert!(allows(&role, &Target::Cluster, A::ListEmbeddingModels), "{name}");
+    }
+    let monitor = of("clusterMonitor");
+    assert!(allows(&monitor, &Target::Cluster, A::ListEmbeddingModels));
+    assert!(!allows(&monitor, &Target::Cluster, A::ManageEmbeddingModels));
+    for name in
+        ["readWriteAnyDatabase", "dbAdminAnyDatabase", "hostManager", "userAdminAnyDatabase"]
+    {
+        let role = of(name);
+        assert!(!allows(&role, &Target::Cluster, A::ManageEmbeddingModels), "{name}");
+        assert!(!allows(&role, &Target::Cluster, A::ListEmbeddingModels), "{name}");
+    }
+}
+
+/// 013 `contracts/audit-log.md`: each load and each drop of a model leaves its line with the model's name, version,
+/// SHA-256 and origin.
+#[test]
+fn each_load_and_drop_of_a_model_has_its_audit_event() {
+    assert_eq!(AuditType::LoadEmbeddingModel.name(), "loadEmbeddingModel");
+    assert_eq!(AuditType::DropEmbeddingModel.name(), "dropEmbeddingModel");
+    for t in [AuditType::LoadEmbeddingModel, AuditType::DropEmbeddingModel] {
+        assert_eq!(AuditType::from_name(t.name()), Some(t));
+    }
+    let sha = [0xab_u8; 32];
+    let (model, origin) = ("teseladb/encoder-en-1", "encoder-origin@1a2b3c");
+    let param = audit_param::embedding_model(model, 2, &sha, origin);
+    let fields: Vec<&str> = param.iter().map(|(k, _)| k).collect();
+    assert_eq!(fields, ["name", "version", "sha256", "origin"]);
+    assert_eq!(param.get("name"), Some(&Value::from(model)));
+    assert_eq!(param.get("version"), Some(&Value::Int64(2)));
+    assert_eq!(param.get("sha256"), Some(&Value::from("ab".repeat(32).as_str())));
+    assert_eq!(param.get("origin"), Some(&Value::from(origin)));
 }
 
 #[test]

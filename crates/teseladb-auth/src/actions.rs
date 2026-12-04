@@ -1,6 +1,7 @@
 //! The privilege actions of the reference server 9.0.4 (013 FR-010), in the order the reference
 //! server lists them. Written by `scripts/gen-builtin-roles.py` from the recorded
-//! answers of the reference server; do not edit.
+//! answers of the reference server; do not edit. TeselaDB's own actions (013
+//! `contracts/privileges.md`, owned by 026) follow the reference server's, at the end.
 
 /// A privilege action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -313,11 +314,16 @@ pub enum ActionType {
     ViewUser,
     /// `applyOps`.
     ApplyOps,
+    /// `manageEmbeddingModels`: TeselaDB's own, `loadEmbeddingModel` and `dropEmbeddingModel` on
+    /// the cluster (026 FR-109).
+    ManageEmbeddingModels,
+    /// `listEmbeddingModels`: TeselaDB's own, `listEmbeddingModels` on the cluster (026 FR-109).
+    ListEmbeddingModels,
 }
 
 impl ActionType {
-    /// Every action, in the reference server's order.
-    pub const ALL: [ActionType; 154] = [
+    /// Every action, in the reference server's order, and TeselaDB's own after them.
+    pub const ALL: [ActionType; 156] = [
         ActionType::AddShard,
         ActionType::Analyze,
         ActionType::AnalyzeShardKey,
@@ -472,6 +478,8 @@ impl ActionType {
         ActionType::ViewRole,
         ActionType::ViewUser,
         ActionType::ApplyOps,
+        ActionType::ManageEmbeddingModels,
+        ActionType::ListEmbeddingModels,
     ];
 
     /// Its name.
@@ -635,6 +643,8 @@ impl ActionType {
             ActionType::ViewRole => "viewRole",
             ActionType::ViewUser => "viewUser",
             ActionType::ApplyOps => "applyOps",
+            ActionType::ManageEmbeddingModels => "manageEmbeddingModels",
+            ActionType::ListEmbeddingModels => "listEmbeddingModels",
         }
     }
 }

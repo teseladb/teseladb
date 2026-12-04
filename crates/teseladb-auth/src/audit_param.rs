@@ -319,6 +319,18 @@ pub fn startup(options: &Document) -> Document {
     Document::new().with("startupOptions", options.clone())
 }
 
+/// `loadEmbeddingModel` and `dropEmbeddingModel` (026 FR-109, 013 `contracts/audit-log.md`): the
+/// model's name, its version, the SHA-256 of its file in lowercase hexadecimal and its origin with
+/// its revision.
+pub fn embedding_model(name: &str, version: i64, sha256: &[u8; 32], origin: &str) -> Document {
+    let hex: String = sha256.iter().map(|b| format!("{b:02x}")).collect();
+    Document::new()
+        .with("name", name)
+        .with("version", Value::Int64(version))
+        .with("sha256", hex)
+        .with("origin", origin)
+}
+
 /// `shutdown`: nothing.
 pub fn shutdown() -> Document {
     Document::new()
