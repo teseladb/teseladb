@@ -77,60 +77,8 @@ impl Quantization {
     }
 }
 
-/// What a model gives (`data-model.md` §1 of 026).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModelKind {
-    /// A dense vector a text.
-    Embedding,
-    /// A score of a query and a text.
-    CrossEncoder,
-    /// A sparse vector of weighted terms.
-    Sparse,
-}
-
-impl ModelKind {
-    /// Its name in the catalog.
-    pub fn name(self) -> &'static str {
-        match self {
-            ModelKind::Embedding => "embedding",
-            ModelKind::CrossEncoder => "cross-encoder",
-            ModelKind::Sparse => "sparse",
-        }
-    }
-}
-
-/// Where a model is in its life (`data-model.md` §1 of 026).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModelState {
-    /// Loaded, not yet on every node.
-    Registering,
-    /// On every node: indexes may use it.
-    Ready,
-    /// Being dropped.
-    Retiring,
-}
-
-impl ModelState {
-    /// Its name in the catalog.
-    pub fn name(self) -> &'static str {
-        match self {
-            ModelState::Registering => "REGISTERING",
-            ModelState::Ready => "READY",
-            ModelState::Retiring => "RETIRING",
-        }
-    }
-}
-
-/// Which code embeds with a model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModelLevel {
-    /// Tier 1: a static table in the node.
-    Static,
-    /// Tier 2: an encoder on the cluster's inference threads.
-    Encoder,
-    /// Tier 3: the tenant's provider.
-    Provider,
-}
+/// The model's level, kind and state, as Group 0's catalog keeps them (`data-model.md` §1 of 026).
+pub use teseladb_types::{ModelKind, ModelLevel, ModelState};
 
 /// A model as the catalog lists it to a tenant: the cluster's models and its provider's.
 #[derive(Clone, Debug, PartialEq, Eq)]

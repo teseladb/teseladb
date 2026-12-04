@@ -298,6 +298,7 @@ dependencies = [
  "teseladb-hlc",
  "teseladb-keys",
  "teseladb-multiraft",
+ "teseladb-names",
  "teseladb-raft",
  "teseladb-raftlog",
  "teseladb-sqltest",

@@ -8,6 +8,7 @@
 
 mod bytes;
 mod codec;
+mod embed;
 mod hist;
 mod ids;
 mod kinds;
@@ -16,6 +17,7 @@ mod time;
 
 pub use bytes::Bytes;
 pub use codec::{DecodeError, Decoder, Encoder};
+pub use embed::{ModelKind, ModelLevel, ModelState};
 pub use hist::Histogram;
 pub use ids::{GroupId, NodeId, PartitionId, RepoId};
 pub use kinds::Durability;

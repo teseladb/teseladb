@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use teseladb_types::{DecodeError, Decoder, Encoder, GroupId, NodeId};
 
 use crate::catalog::CollectionEntry;
+use crate::embedding_models::ModelError;
 use crate::group0::{Group0Error, Group0Result};
 use crate::indexes::{IndexCommand, IndexEntry};
 use crate::meta2::Meta2Range;
@@ -157,6 +158,19 @@ fn error_code(e: Group0Error) -> u8 {
         Group0Error::PrincipalNotFound(Principal::ApiKey) => 35,
         Group0Error::InvalidOptions => 36,
         Group0Error::NotEveryNodeRunsIt => 37,
+        // From format 29 (026): after the errors above, those of the catalog of embedding models.
+        Group0Error::EmbeddingModel(m) => FIRST_MODEL_ERROR + m.code(),
+    }
+}
+
+/// The code of the first error of the catalog of embedding models.
+const FIRST_MODEL_ERROR: u8 = ERRORS.len() as u8;
+
+/// The error of code `c`.
+fn error_of(c: u8) -> Option<Group0Error> {
+    match c.checked_sub(FIRST_MODEL_ERROR) {
+        None => ERRORS.get(usize::from(c)).copied(),
+        Some(m) => ModelError::ALL.get(usize::from(m)).map(|m| Group0Error::EmbeddingModel(*m)),
     }
 }
 
@@ -237,8 +251,7 @@ fn get_result(d: &mut Decoder<'_>) -> Result<Group0Result, DecodeError> {
         }
         ERR => {
             let at = d.position();
-            let c = usize::from(d.u8()?);
-            Group0Result::Err(*ERRORS.get(c).ok_or(DecodeError::InvalidValue { offset: at })?)
+            Group0Result::Err(error_of(d.u8()?).ok_or(DecodeError::InvalidValue { offset: at })?)
         }
         META1 => Group0Result::Meta1(Meta2Range::decode(d)?),
         TENANT => Group0Result::Tenant(d.u32()?),
