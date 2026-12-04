@@ -167,7 +167,12 @@ gate "1. Miri on the columns of the SQL" scripts/miri-columns.sh
 # spreading of selected values back to their places.
 gate "1. Miri on the hashing of columns of the SQL plan" env MIRIFLAGS=-Zmiri-disable-isolation \
   "${MIRI_TEST[@]}" -q -p teseladb-sqlplan --lib -- common::hash_utils:: physical_common::utils::
+# The SIMD kernels of the static model and the math kernels of the graph executor (026 FR-007, FR-130), with the
+# scalar kernels, on the host and interpreted on x86_64 with SSE2 and with AVX2.
+gate "1. Miri on the embeddings (026)" scripts/miri-embed.sh
+gate "1. Miri on the graph executor (026)" scripts/miri-infer.sh
 gate "2. tests of check-deps" scripts/tests/check_deps_test.sh
+gate "2. tests of miri-embed and miri-infer" scripts/tests/miri_embed_infer_test.sh
 gate "2. tests of check-sql-import" scripts/tests/check_sql_import_test.sh
 gate "2. tests of check-engine" scripts/tests/check_engine_test.sh
 gate "2. tests of fetch-pinned" scripts/tests/fetch_pinned_test.sh

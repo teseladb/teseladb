@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Tests of scripts/miri-embed.sh (026 T027) and scripts/miri-infer.sh (026 T051) with a cargo that only records its
+# calls: each script builds once for every target before its stretches and runs every stretch once; every call names
+# the script's crates and no other; the host stretch runs the unit tests and those outside the crates with the host's
+# kernels, through `--tests` and not a pattern of test names, which fails on a crate without tests/; the x86_64 stretches
+# name the Linux target the gate's container has, and the AVX2 stretch has its flags and its own build directory in
+# its environment and not as arguments; a stretch that fails is reported FAILED and fails the script; a build that
+# fails runs no stretch.
+#   scripts/tests/miri_embed_infer_test.sh
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+WORK=$(mktemp -d)
+trap 'find "$WORK" -depth -delete' EXIT
+passed=0
+failed=0
+
+check() { # <name> <0 when it holds> [<what to show when it does not>]
+  if [[ $2 -eq 0 ]]; then
+    passed=$((passed + 1))
+  else
+    failed=$((failed + 1))
+    echo "FAILED: $1"
+    [[ -n ${3:-} ]] && echo "$3"
+  fi
+  return 0
+}
+holds() { if "$@"; then echo 0; else echo 1; fi; }
+
+# The cargo of the test: one line for each call, with the two variables a stretch may set and its arguments. It fails
+# when its arguments hold the text of FAKE_FAIL.
+FAKE=$WORK/cargo
+# shellcheck disable=SC2016 # the lines are the fake's own code: they expand when it runs.
+printf '%s\n' '#!/usr/bin/env bash' \
+  'echo "rustflags=${RUSTFLAGS-} target_dir=${CARGO_TARGET_DIR-} args=$*" >>"$FAKE_RECORD"' \
+  'if [[ -n ${FAKE_FAIL-} && " $* " == *"$FAKE_FAIL"* ]]; then exit 1; fi' \
+  'exit 0' >"$FAKE"
+chmod +x "$FAKE"
+
+run() { # <script> <record> [<text that fails>]
+  env -u RUSTFLAGS -u CARGO_TARGET_DIR TESELADB_MIRI_CARGO="$FAKE" FAKE_RECORD="$2" FAKE_FAIL="${3-}" \
+    "$PWD/scripts/$1" "$WORK/logs-$(basename "$2")"
+}
+
+for case in "miri-embed.sh|miri-embed|teseladb-embed" \
+  "miri-infer.sh|miri-infer|teseladb-infer teseladb-infer-ops teseladb-infer-math"; do
+  IFS='|' read -r script label crates <<<"$case"
+  record=$WORK/$label
+  stretches=$(grep -cE '^  "[a-z0-9-]+\|' "scripts/$script")
+  check "$script declares its stretches ($stretches)" "$(holds test "$stretches" -eq 4)"
+
+  out=$(run "$script" "$record-all" 2>&1) && rc=0 || rc=$?
+  check "$script passes when every stretch does (exit $rc)" "$rc" "$out"
+  builds=$(grep -c -- '--no-run' "$record-all" || true)
+  calls=$(grep -c . "$record-all")
+  check "$script: one call for each of its $stretches stretches after its builds (made $calls, $builds builds)" \
+    "$(holds test "$calls" -eq $((stretches + builds)))"
+  check "$script: the builds come first" \
+    "$(holds test "$(head -"$builds" "$record-all" | grep -c -- '--no-run')" -eq "$builds")"
+  oks=$(grep -c "^$label: .* OK$" <<<"$out" || true)
+  check "$script: each stretch is reported OK ($oks of $stretches)" "$(holds test "$oks" -eq "$stretches")"
+
+  # Every call names each crate of the script and no other.
+  for crate in $crates; do
+    check "$script: every call names $crate" \
+      "$(holds test "$(grep -c -- "-p $crate\( \|$\)" "$record-all")" -eq "$calls")"
+  done
+  others=$(grep -oE -- '-p [a-z0-9-]+' "$record-all" | sort -u | grep -cvE -- "-p ($(tr ' ' '|' <<<"$crates"))$" || true)
+  check "$script: no call names another crate" "$(holds test "$others" -eq 0)"
+
+  # The host, the x86_64 Linux target and AVX2.
+  check "$script: the unit tests and those outside the crates run on the host" \
+    "$(holds grep -qE '^rustflags= target_dir= args=.* --tests$' "$record-all")"
+  check "$script: no stretch names a test pattern, which fails on a crate without tests/" \
+    "$(holds test "$(grep -c -- '--test ' "$record-all")" -eq 0)"
+  x86=$(grep -- '--target x86_64-unknown-linux-gnu --lib' "$record-all" | grep -v -- '--no-run' || true)
+  check "$script: the unit tests run for x86_64 Linux, with and without AVX2" \
+    "$(holds test "$(grep -c . <<<"$x86")" -eq 2)" "$x86"
+  avx2=$(grep -- 'rustflags=-C' "$record-all" | grep -v -- '--no-run' || true)
+  check "$script: the AVX2 stretch has its flags and its build directory in its environment" \
+    "$(holds test "$avx2" != "${avx2#rustflags=-Ctarget-feature=+avx2,+fma target_dir=target/miri-avx2 args=}")" "$avx2"
+  check "$script: no variable is passed to cargo as an argument" \
+    "$(holds test "$(grep -cE 'args=.*(RUSTFLAGS|CARGO_TARGET_DIR)' "$record-all")" -eq 0)"
+  check "$script: no stretch names a target of macOS" "$(holds test "$(grep -c 'apple-darwin' "$record-all")" -eq 0)"
+  check "$script: the examples of the documentation run" "$(holds grep -q -- '--doc$' "$record-all")"
+
+  # A stretch that fails.
+  out=$(run "$script" "$record-one" '--doc' 2>&1) && rc=0 || rc=$?
+  check "$script: a stretch that fails fails the script (exit $rc)" "$(holds test "$rc" -ne 0)"
+  check "$script: the failed stretch is named" "$(holds grep -q "^$label: examples FAILED$" <<<"$out")" "$out"
+  check "$script: the other stretches still run and pass" "$(holds grep -q "^$label: avx2 OK$" <<<"$out")" "$out"
+
+  # A build that fails.
+  out=$(run "$script" "$record-build" '--no-run' 2>&1) && rc=0 || rc=$?
+  check "$script: a build that fails runs no stretch (exit $rc)" \
+    "$(holds test "$rc" -ne 0 -a "$(grep -c . "$record-build")" -eq 1)" "$out"
+done
+
+echo "miri_embed_infer_test: $passed passed, $failed failed"
+[[ $failed -eq 0 ]]
