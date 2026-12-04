@@ -50,7 +50,9 @@ use teseladb_sqlexec::driver::Node;
 use teseladb_sqlexec::error::{CodedError, not_supported};
 use teseladb_sqlexec::fragment::FragmentSpec;
 use teseladb_sqlexec::fragment_expr::{NodeFunctions, node_functions};
-use teseladb_sqlexec::fragment_plan::{fragment_operators, read_schema};
+use teseladb_sqlexec::fragment_plan::{
+    fragment_operators, fragment_operators_sending, read_schema,
+};
 use teseladb_sqlexec::keyed::StageSpec;
 use teseladb_sqlexec::operator::{FunctionEnv, Inputs, Operator, StatementEnv, Step};
 use teseladb_sqlexec::source::BatchSource;

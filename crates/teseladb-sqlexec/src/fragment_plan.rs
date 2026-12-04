@@ -22,6 +22,7 @@ use teseladb_sqlplan::physical_common::sort_expr::PhysicalSortExpr;
 
 use crate::aggregate::{AggregateMode, HashAggregate, TopKAggregate};
 use crate::driver::Node;
+use crate::dynamic_targets::{top_k_column, unique_name};
 use crate::error::{self, Invariant};
 use crate::filter::Filter;
 use crate::fragment::{
@@ -29,6 +30,7 @@ use crate::fragment::{
     ScanSpec as FragmentScan, StatementSpec,
 };
 use crate::fragment_expr::{NodeFunctions, physical_of, spec_of};
+use crate::join::BoundsSink;
 use crate::limit::Limit;
 use crate::operator::Operator;
 use crate::physical_expr::aggregate::AggregateExprBuilder;
@@ -222,6 +224,26 @@ pub fn fragment_operators(
     chain_operators(spec, reader, read_schema(spec)?, functions, config)
 }
 
+/// [`fragment_operators`] of a piece whose own top-k, when `spec` keeps the first rows of an order by a column that
+/// puts nulls last, sends its threshold to `threshold` each time it tightens (025 FR-052): the bound a row of the
+/// piece must not pass to enter it, named by the column of the first key as the top-k reads it. The host gives it
+/// to the scan of the same piece, which then makes no row of what cannot enter: without it the scan made every
+/// row and the top-k told nearly all of them out, 62 of the 89 ms of the first hundred rows of ten million (025
+/// campaign, profiled pass `o9-all`), since the threshold of the coordinator's top-k comes only when a piece ends.
+///
+/// # Errors
+///
+/// Those of [`fragment_operators`].
+pub fn fragment_operators_sending(
+    spec: &FragmentSpec,
+    reader: Node,
+    functions: &NodeFunctions,
+    config: &Rc<ConfigOptions>,
+    threshold: Option<BoundsSink>,
+) -> Result<(Node, SchemaRef)> {
+    chain_operators_sending(spec, reader, read_schema(spec)?, (functions, config), threshold)
+}
+
 /// The operators of `spec` (its filter, its projection, its partial half and its limit) over `input`, whose batches
 /// have `schema`: a fragment's over its reader, or a step of a keyed stage's chain over what its operator gives.
 pub(crate) fn chain_operators(
@@ -230,6 +252,18 @@ pub(crate) fn chain_operators(
     schema: SchemaRef,
     functions: &NodeFunctions,
     config: &Rc<ConfigOptions>,
+) -> Result<(Node, SchemaRef)> {
+    chain_operators_sending(spec, input, schema, (functions, config), None)
+}
+
+/// [`chain_operators`] whose partial top-k sends its threshold to `threshold`
+/// ([`fragment_operators_sending`]).
+fn chain_operators_sending(
+    spec: &FragmentSpec,
+    input: Node,
+    schema: SchemaRef,
+    (functions, config): (&NodeFunctions, &Rc<ConfigOptions>),
+    threshold: Option<BoundsSink>,
 ) -> Result<(Node, SchemaRef)> {
     let mut schema = schema;
     let mut node = input;
@@ -259,7 +293,16 @@ pub(crate) fn chain_operators(
             let exprs = sort_exprs(order, &schema, functions, config)?;
             let k = usize::try_from(*limit)
                 .map_err(|_| SqlError::Plan("a fragment's top-k with a negative limit".into()))?;
-            Some(Box::new(TopK::try_new(exprs, Rc::clone(&schema), k)?))
+            // The column a filter can name its threshold by: its first key, when it puts nulls last.
+            let first =
+                top_k_column(&exprs).filter(|(column, _)| unique_name(&schema, *column).is_some());
+            let top = TopK::try_new(exprs, Rc::clone(&schema), k)?;
+            Some(match (threshold, first) {
+                (Some(sink), Some((column, descending))) => {
+                    Box::new(top.with_threshold(column, descending, sink))
+                }
+                _ => Box::new(top),
+            })
         }
     };
     if let Some(reduce) = reduce {

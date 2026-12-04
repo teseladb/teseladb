@@ -432,6 +432,55 @@ fn a_tighter_threshold_of_a_top_k_takes_the_place_of_the_one_before() {
     assert!(!filter("n", Some(Literal::Int64(1)), None).supersedes(&first));
 }
 
+/// 025 FR-052: the top-k of the coordinator and that of each piece send their thresholds to the same set of a
+/// fragment. One looser than the threshold the set has changes nothing, so that the tightest of them stands; the
+/// threshold a piece's top-k sends becomes a filter of the set by its column.
+#[test]
+fn a_looser_threshold_does_not_take_the_place_of_a_tighter_one() {
+    use std::cell::RefCell;
+
+    use teseladb_server::sql_filters::{LiveFilters, SharedFilters, threshold_sink};
+    use teseladb_sqlexec::join::KeyBounds;
+    use teseladb_sqlplan::common::ScalarValue;
+
+    let most = |n: i64| filter("n", None, Some(Literal::Int64(n)));
+    let least = |n: i64| filter("n", Some(Literal::Int64(n)), None);
+    let mut live = LiveFilters::default();
+    live.take(most(40));
+    live.take(least(3));
+    let seen = live.generation();
+    // Looser on either side: the set and what its pieces saw of it stay.
+    live.take(most(700));
+    live.take(least(1));
+    assert_eq!(live.filters(), &[most(40), least(3)]);
+    assert_eq!(live.generation(), seen);
+    // Tighter: each takes the place of the one of its side.
+    live.take(most(7));
+    live.take(least(5));
+    assert_eq!(live.filters(), &[most(7), least(5)]);
+    assert_eq!(live.generation(), seen + 2);
+    assert!(most(700).looser_than(&most(40)) && !most(40).looser_than(&most(700)));
+    assert!(least(1).looser_than(&least(3)) && !least(3).looser_than(&least(1)));
+    assert!(!most(40).looser_than(&most(40)), "the same bound again is no looser");
+    // Bounds of two types do not compare: the newer stands, as before.
+    assert!(!filter("n", None, Some(Literal::Float64(9.5))).looser_than(&most(40)));
+
+    // A set that starts with the filters a piece left its fragment with, and the sink of the piece's top-k.
+    let shared: SharedFilters = Rc::new(RefCell::new(LiveFilters::with(&[most(40)])));
+    let sink = threshold_sink(&shared);
+    let bound = |n: i64| KeyBounds {
+        column: "n".into(),
+        low: None,
+        high: Some(ScalarValue::Int64(Some(n))),
+        values: None,
+    };
+    (sink.0)(&[bound(90)]);
+    assert_eq!(shared.borrow().filters(), &[most(40)], "looser than the one it left with");
+    (sink.0)(&[bound(9)]);
+    assert_eq!(shared.borrow().filters(), &[most(9)]);
+    assert_eq!(shared.borrow().generation(), 1);
+}
+
 /// 025 FR-052: under a partial half, a filter reaches the scan only where what it drops changes nothing the
 /// coordinator gives: on a key of the groups of a partial aggregation, and on the first key of a partial top-k that
 /// puts nulls last (where a top-k's threshold comes); never under a limit.
