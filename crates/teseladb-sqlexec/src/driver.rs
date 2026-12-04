@@ -44,6 +44,11 @@ impl Node {
         self.op.as_ref()
     }
 
+    /// Asks the operator for the columns `columns` of its batches alone ([`Operator::give_only`]).
+    pub fn give_only(&mut self, columns: &[usize]) -> bool {
+        self.op.give_only(columns)
+    }
+
     /// This tree with its steps counted in `stats` as those of operator `operator` of a plan (`EXPLAIN ANALYZE`):
     /// the root gives the operator's rows and batches, every node of the tree not counted yet adds its steps, its
     /// time and its spilled bytes.

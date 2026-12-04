@@ -300,6 +300,13 @@ pub trait Operator: fmt::Debug {
         0
     }
 
+    /// Asks the operator to give only the columns `columns` of its batches, in that order; whether it does, from
+    /// then on with the schema of those columns. An operator that gathers the rows it gives, a join, then gathers
+    /// those columns alone. Asked before its first step, by a plan whose next operator reads no other column.
+    fn give_only(&mut self, _columns: &[usize]) -> bool {
+        false
+    }
+
     /// The archived files a reader of a table with released windows ruled out so far without opening them, by the
     /// least and greatest values its manifest keeps of each (025 FR-067), which `EXPLAIN ANALYZE` shows; none for
     /// the other operators.

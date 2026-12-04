@@ -12,8 +12,6 @@
 
 use std::collections::VecDeque;
 
-use teseladb_columns::compute::take;
-
 use super::*;
 use crate::error::Invariant;
 
@@ -294,20 +292,17 @@ impl HashJoin {
                         .map(|(row, _)| row)
                         .collect();
                     entries.retain(|&entry| entry != 0);
-                    take_record_batch(&slice, &UInt32Array::from(found))?.columns().to_vec()
+                    let found = UInt32Array::from(found);
+                    self.taken(slice.columns(), &found, |column| self.gives_probe(column))?
                 }
             };
             for entry in &mut entries {
                 *entry -= 1;
             }
             let entries = UInt32Array::from(entries);
-            let build_side = direct
-                .build
-                .columns()
-                .iter()
-                .map(|column| Ok(take(column.as_ref(), &entries, None)?))
-                .collect::<Result<Vec<_>>>()?;
-            let out = self.assemble(&self.schema, probe_side, build_side, pairs)?;
+            let build_side =
+                self.taken(direct.build.columns(), &entries, |column| self.gives_build(column))?;
+            let out = self.give(probe_side, build_side, pairs)?;
             self.push_out(out)?;
         }
         let next = first + rows;

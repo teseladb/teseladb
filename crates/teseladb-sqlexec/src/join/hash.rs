@@ -266,6 +266,16 @@ struct Linking {
 /// from the moment they are kept; what the tables weigh in the end is weighed again as they are filled.
 const UNLINKED_BYTES: usize = 64;
 
+/// The columns of its rows a join gives when the operator after it reads only some: their places among the left
+/// columns followed by the right ones, in the order asked, and which of the probe and of the build columns they
+/// are. The join gathers no other.
+#[derive(Debug)]
+struct Given {
+    columns: Vec<usize>,
+    probe: Vec<bool>,
+    build: Vec<bool>,
+}
+
 /// The hash join of a left input (0) and a right input (1).
 #[derive(Debug)]
 pub struct HashJoin {
@@ -278,7 +288,10 @@ pub struct HashJoin {
     numbers: Option<usize>,
     left_schema: SchemaRef,
     right_schema: SchemaRef,
+    /// The schema of the batches it gives: the columns of its sides, or those asked for alone ([`Given`]).
     schema: SchemaRef,
+    /// The columns the operator after it asked for alone, when it did ([`Operator::give_only`]).
+    given: Option<Given>,
     converter: RowConverter,
     /// The length of every key in the converter's rows, when they all have one short enough for the table to keep
     /// ([`Table::Inline`]).
@@ -446,6 +459,7 @@ impl HashJoin {
             left_schema: left,
             right_schema: right,
             schema,
+            given: None,
             inline: inline_length(&converter, &key_types)?,
             converter,
             keyed: None,
@@ -953,6 +967,36 @@ impl Operator for HashJoin {
         self.schema.clone()
     }
 
+    fn give_only(&mut self, columns: &[usize]) -> bool {
+        // Asked once, before the first step, of a join whose rows are those of its two sides.
+        let started = self.keyed.is_some() || self.given.is_some();
+        if started || matches!(self.kind, JoinType::Semi | JoinType::Anti) {
+            return false;
+        }
+        let Some(fields) = columns
+            .iter()
+            .map(|&column| self.schema.fields().get(column).cloned())
+            .collect::<Option<Vec<FieldRef>>>()
+        else {
+            return false;
+        };
+        let left = self.left_schema.fields().len();
+        let mut sides = (vec![false; left], vec![false; self.right_schema.fields().len()]);
+        for &column in columns {
+            match column.checked_sub(left) {
+                Some(right) => sides.1[right] = true,
+                None => sides.0[column] = true,
+            }
+        }
+        let (probe, build) = match self.build {
+            BuildSide::Left => (sides.1, sides.0),
+            BuildSide::Right => (sides.0, sides.1),
+        };
+        self.given = Some(Given { columns: columns.to_vec(), probe, build });
+        self.schema = Rc::new(Schema::new(fields));
+        true
+    }
+
     fn inputs(&self) -> usize {
         2
     }
@@ -1113,6 +1157,86 @@ mod tests {
         assert_eq!(rows, pairs_of(200_000, 60_000));
         assert_eq!(PARTED.with(std::cell::Cell::get), 0, "build rows taken to a partition");
         assert_eq!(kept, 0, "probe rows kept by partition");
+    }
+
+    /// A join whose next operator reads only some of its columns gives those alone, in the order asked, and
+    /// gathers no other: through a direct table and through the tables of its partitions, whether every probe row
+    /// finds a build row or not. Asked for none, it gives its rows without a column. The keys of a join are often
+    /// read by nothing after it; gathered all the same, they were two of the three columns of what a join of ten
+    /// million rows gave (025 campaign, profiled pass `e5-all`).
+    #[test]
+    fn a_join_asked_for_some_of_its_columns_gives_those_alone() {
+        let schema = Rc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let side = |rows: i64, modulo: i64| {
+            let batches = (0..rows)
+                .step_by(1_000)
+                .map(|start| {
+                    let range = start..(start + 1_000).min(rows);
+                    let keys: ArrayRef = Rc::new(Int64Array::from_iter_values(
+                        range.clone().map(|n| (n * 7_919) % modulo),
+                    ));
+                    let values: ArrayRef =
+                        Rc::new(Int64Array::from_iter_values(range.map(|n| n * 3 + modulo)));
+                    RecordBatch::try_new(Rc::clone(&schema), vec![keys, values]).expect("a batch")
+                })
+                .collect();
+            Node::leaf(Box::new(BatchSource::new(Rc::clone(&schema), batches)))
+        };
+        let join = |kind: JoinType| {
+            let (left, right) = (Rc::clone(&schema), Rc::clone(&schema));
+            HashJoin::try_new(kind, left, right, vec![0], vec![0], BuildSide::Right)
+                .expect("a join")
+        };
+        // `probed` probe rows, of which those with a key under 3,000 find their build row.
+        let run = |columns: Option<&[usize]>, direct: bool, probed: i64| -> Vec<Vec<i64>> {
+            let mut join =
+                if direct { join(JoinType::Inner) } else { join(JoinType::Inner).through_tables() };
+            if let Some(columns) = columns {
+                assert!(join.give_only(columns), "an inner join gives the columns asked for");
+            }
+            let sides = vec![side(9_000, probed), side(3_000, 3_000)];
+            let mut root = Node::new(Box::new(join), sides);
+            let env = StatementEnv::new(0, 42, MemoryAccount::new(usize::MAX));
+            let out = Driver::with_units(&env, 4_096).run(&mut root).expect("the run ends");
+            let mut rows: Vec<Vec<i64>> = out
+                .iter()
+                .flat_map(|batch| {
+                    let columns: Vec<Vec<i64>> = batch
+                        .columns()
+                        .iter()
+                        .map(|column| column.as_primitive::<Int64Type>().values().to_vec())
+                        .collect();
+                    (0..batch.num_rows())
+                        .map(|row| columns.iter().map(|column| column[row]).collect())
+                        .collect::<Vec<Vec<i64>>>()
+                })
+                .collect();
+            rows.sort_unstable();
+            rows
+        };
+        for direct in [true, false] {
+            // Keys under 3,000: every probe row finds its build row; under 4,500: two in three do.
+            for probed in [3_000, 4_500] {
+                let whole = run(None, direct, probed);
+                assert!(!whole.is_empty());
+                let mut expected: Vec<Vec<i64>> =
+                    whole.iter().map(|row| vec![row[3], row[1]]).collect();
+                expected.sort_unstable();
+                assert_eq!(run(Some(&[3, 1]), direct, probed), expected, "direct: {direct}");
+                let none = run(Some(&[]), direct, probed);
+                assert_eq!(none.len(), whole.len(), "direct: {direct}");
+                assert!(none.iter().all(Vec::is_empty));
+            }
+        }
+        // A join that gives the rows of one side, a column it does not have, and a second asking: refused.
+        assert!(!join(JoinType::Semi).give_only(&[0]));
+        let mut asked = join(JoinType::Inner);
+        assert!(!asked.give_only(&[4]));
+        assert!(asked.give_only(&[2]));
+        assert!(!asked.give_only(&[1]));
     }
 
     /// A probe row goes to a place of its own in the table of its partition. When the tables of the build side do
