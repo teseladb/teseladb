@@ -69,7 +69,7 @@ impl Quantization {
 
     /// The similarity a field takes when it names none: `dotProduct` with `float` and `scalar`,
     /// `euclidean` with the binary ones, as in the documentation.
-    fn default_similarity(self) -> &'static str {
+    pub(crate) fn default_similarity(self) -> &'static str {
         match self {
             Quantization::Float | Quantization::Scalar => SIMILARITY_DOT_PRODUCT,
             Quantization::Binary | Quantization::BinaryNoRescore => SIMILARITY_EUCLIDEAN,

@@ -11,6 +11,9 @@ use teseladb_bson::{Document, Value};
 use super::{Operator, Score, SearchError, parse_root, parse_score, shape, value_at};
 use crate::definition::FieldMapping;
 use crate::index::MemIndex;
+use crate::query::vector_search::{
+    EXACTLY_ONE, QueryText, not_auto_embed, not_embedded, read_query_text,
+};
 
 /// The largest `k`.
 const MAX_K: i64 = i32::MAX as i64;
@@ -19,7 +22,11 @@ const MAX_K: i64 = i32::MAX as i64;
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Knn {
     path: String,
+    /// The query vector; empty for a query text not embedded yet.
     vector: Vec<f64>,
+    /// `query` with text of the `vectorSearch` operator, over an automatic embedding field (026
+    /// FR-038), for the coordinator to embed (FR-039).
+    text: Option<QueryText>,
     k: usize,
     filter: Option<Box<Operator>>,
     pub(super) score: Score,
@@ -68,21 +75,35 @@ pub(super) fn parse(index: &MemIndex, d: &Document, path: &str) -> Result<Operat
         Some(_) => return Err(shape(&at("filter"), "must be a document")),
     };
     let score = parse_score(d.get("score"), &at("score"))?;
-    Ok(Operator::Knn(Knn { path: field, vector, k, filter, score }))
+    Ok(Operator::Knn(Knn { path: field, vector, text: None, k, filter, score }))
 }
 
 /// The `vectorSearch` operator of `$search` (measured: it finds and scores as `knnBeta` on a
-/// `knnVector` field), with `queryVector` and `limit` for `vector` and `k`.
+/// `knnVector` field), with `queryVector` and `limit` for `vector` and `k`; or with `query` text
+/// and its optional `model` over an `autoEmbed` or `autoEmbedVector` field (026 FR-038).
 pub(super) fn parse_vector_search(
     index: &MemIndex,
     d: &Document,
     path: &str,
 ) -> Result<Operator, SearchError> {
-    const OPTIONS: [&str; 7] =
-        ["path", "queryVector", "limit", "numCandidates", "exact", "filter", "score"];
+    const OPTIONS: [&str; 9] = [
+        "path",
+        "query",
+        "queryVector",
+        "model",
+        "limit",
+        "numCandidates",
+        "exact",
+        "filter",
+        "score",
+    ];
     if let Some((k, _)) = d.iter().find(|(k, _)| !OPTIONS.contains(k)) {
         return Err(SearchError(format!("\"{path}\" unrecognized field \"{k}\"")));
     }
+    if d.get("query").is_some() && d.get("queryVector").is_some() {
+        return Err(SearchError(EXACTLY_ONE.to_owned()));
+    }
+    let text = read_query_text(d, &format!("{path}."))?;
     let mut knn = Document::new();
     for (from, to) in [
         ("path", "path"),
@@ -95,21 +116,45 @@ pub(super) fn parse_vector_search(
             knn.push(to, v.clone());
         }
     }
-    parse(index, &knn, path).map_err(|SearchError(m)| {
+    if text.is_some() {
+        // The coordinator gives the vector (026 FR-039).
+        knn.push("vector", Value::Array(Vec::new()));
+    }
+    let parsed = parse(index, &knn, path).map_err(|SearchError(m)| {
         SearchError(
             m.replace(&format!("{path}.vector"), &format!("{path}.queryVector"))
                 .replace(&format!("{path}.k\""), &format!("{path}.limit\"")),
         )
-    })
+    })?;
+    let Operator::Knn(knn) = parsed else { return Ok(parsed) };
+    match text {
+        None => Ok(Operator::Knn(knn)),
+        Some(text) => {
+            let types = super::values::types_at(index.definition(), &knn.path);
+            if !types.iter().any(|t| matches!(t, FieldMapping::AutoEmbed(_))) {
+                return Err(not_auto_embed(&knn.path));
+            }
+            Ok(Operator::Knn(Knn { text: Some(text), ..knn }))
+        }
+    }
 }
 
 impl Knn {
+    /// The query text the coordinator embeds, if the operator has one.
+    #[cfg(test)]
+    pub(super) fn query_text(&self) -> Option<&QueryText> {
+        self.text.as_ref()
+    }
+
     /// The `k` nearest documents of `index` with their scores times `boost`.
     pub(super) fn scores(
         &self,
         index: &MemIndex,
         boost: f32,
     ) -> Result<BTreeMap<u32, f32>, SearchError> {
+        if self.text.is_some() && self.vector.is_empty() {
+            return Err(not_embedded(&self.path));
+        }
         let types = super::values::types_at(index.definition(), &self.path);
         let Some((dimensions, similarity)) = types.iter().find_map(|t| match t {
             FieldMapping::KnnVector { dimensions, similarity } => Some((*dimensions, similarity)),

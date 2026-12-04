@@ -61,6 +61,14 @@ impl VectorDefinition {
         def: &Document,
         ctx: &EmbedContext<'_>,
     ) -> Result<VectorDefinition, DefinitionError> {
+        let read = VectorDefinition::read(def)?;
+        Ok(VectorDefinition { fields: resolve_vector_fields(read.fields, ctx)? })
+    }
+
+    /// Reads a `vectorSearch` definition as stored, with its automatic embedding fields as given:
+    /// the catalog checked them when the definition was stored, and a query only needs their
+    /// paths and models (026 FR-038).
+    pub fn read(def: &Document) -> Result<VectorDefinition, DefinitionError> {
         let items = match def.get("fields") {
             None => return Err(DefinitionError::shape("fields", "is required")),
             Some(Value::Array(items)) => items,
@@ -77,7 +85,7 @@ impl VectorDefinition {
                 }
             })
             .collect::<Result<Vec<VectorField>, _>>()?;
-        Ok(VectorDefinition { fields: resolve_vector_fields(fields, ctx)? })
+        Ok(VectorDefinition { fields })
     }
 
     /// The definition as the reference search server shows it.
