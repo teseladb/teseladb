@@ -1,7 +1,9 @@
 //! The privileges of the reference server 9.0.4's built-in roles (013 FR-010), as `rolesInfo` shows
 //! them with `showPrivileges` (measured). Written by `scripts/gen-builtin-roles.py` from
 //! the recorded answers of the reference server; do not edit. A database role names its own database as
-//! [`ROLE_DB`].
+//! [`ROLE_DB`]. TeselaDB's own actions go last in a role's list, in the roles 013
+//! `contracts/privileges.md` gives them to: `manageEmbeddingModels` in `clusterManager` and `root`,
+//! `listEmbeddingModels` in those and `clusterMonitor` (026 FR-109).
 
 use crate::actions::ActionType as A;
 use crate::privileges::Res;
@@ -379,6 +381,8 @@ pub fn privileges(name: &str) -> Option<Privileges> {
                     A::ShardDrainingStatus,
                     A::TransitionFromDedicatedConfigServer,
                     A::TransitionToDedicatedConfigServer,
+                    A::ManageEmbeddingModels,
+                    A::ListEmbeddingModels,
                 ],
             ),
             (
@@ -602,6 +606,7 @@ pub fn privileges(name: &str) -> Option<Privileges> {
                     A::ShardingState,
                     A::Top,
                     A::UseUUID,
+                    A::ListEmbeddingModels,
                 ],
             ),
             (
@@ -1588,6 +1593,8 @@ pub fn privileges(name: &str) -> Option<Privileges> {
                     A::UseUUID,
                     A::ViewUser,
                     A::ApplyOps,
+                    A::ManageEmbeddingModels,
+                    A::ListEmbeddingModels,
                 ],
             ),
             (

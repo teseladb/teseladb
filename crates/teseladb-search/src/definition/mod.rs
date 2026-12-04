@@ -5,12 +5,17 @@
 //! `statusDetail.mainIndex.definition`.
 
 mod analyzers;
+mod auto_embed;
 mod fields;
 mod vector;
 
 use teseladb_bson::{Document, Value};
 
 pub use analyzers::CustomAnalyzer;
+pub use auto_embed::{
+    AutoEmbedField, AutoEmbedForm, CatalogModel, EmbedContext, MODALITY_TEXT, ModelKind,
+    ModelLevel, ModelState, Quantization, TYPE_AUTO_EMBED, TYPE_AUTO_EMBED_VECTOR, TYPE_TEXT,
+};
 pub use fields::{Dynamic, FieldMapping, Mapping, StringField};
 pub use vector::{VectorDefinition, VectorField};
 
@@ -33,6 +38,11 @@ pub enum DefinitionError {
     /// models of the automatic embedding types (011 T052). `createSearchIndexes` refuses it with
     /// `BadValue`; `updateSearchIndex` takes it and the index keeps serving its older version.
     Unsupported(String),
+    /// An automatic embedding field the catalog or the collection does not allow (026 FR-030,
+    /// `contracts/embed-index.md`): a model missing, not `READY` or of another kind, a model of
+    /// tier 2 without inference threads, dimensions the model lacks, a field encrypted in use.
+    /// `createSearchIndexes` and `updateSearchIndex` both refuse it with `BadValue`.
+    Invalid(String),
 }
 
 /// The models of `models` refused because no embedding service is configured (measured on
@@ -79,7 +89,9 @@ impl DefinitionError {
             DefinitionError::MissingAnalyzers(names) => {
                 format!("references non-existent analyzers: {}", names.join(", "))
             }
-            DefinitionError::Unsupported(message) => message.clone(),
+            DefinitionError::Unsupported(message) | DefinitionError::Invalid(message) => {
+                message.clone()
+            }
         }
     }
 }
@@ -317,9 +329,19 @@ pub struct Definition {
 pub const DEFAULT_ANALYZER: &str = teseladb_names::ANALYZER_STANDARD;
 
 impl Definition {
-    /// Reads and checks a `search` definition. Fields the reference search server does not know at the top are
-    /// left out, as it does (measured: `numPartitions` and unknown names are accepted).
+    /// Reads and checks a `search` definition without an embedding service. Fields the reference search server
+    /// does not know at the top are left out, as it does (measured: `numPartitions` and unknown names are
+    /// accepted).
     pub fn parse(def: &Document) -> Result<Definition, DefinitionError> {
+        Definition::parse_with(def, &EmbedContext::NONE)
+    }
+
+    /// Reads and checks a `search` definition, its automatic embedding fields against the catalog and the
+    /// encrypted paths of `ctx` (026 FR-029, FR-030).
+    pub fn parse_with(
+        def: &Document,
+        ctx: &EmbedContext<'_>,
+    ) -> Result<Definition, DefinitionError> {
         let mappings = match def.get("mappings") {
             None => return Err(DefinitionError::shape("mappings", "is required")),
             Some(Value::Document(m)) => Mapping::parse(m, "mappings", fields::Owner::Root)?,
@@ -328,11 +350,18 @@ impl Definition {
         let analyzers = analyzers::parse(def)?;
         let synonyms = synonyms(def)?;
         let type_sets = type_sets(def)?;
+        let stored_source = StoredSource::parse(def.get("storedSource"), "storedSource")?;
+        let parts = auto_embed::SearchParts {
+            mappings: &mappings,
+            stored_source: &stored_source,
+            type_sets: &type_sets,
+        };
+        let mappings = auto_embed::resolve_search(&parts, ctx)?;
         let d = Definition {
             analyzer: string_of(def, "", "analyzer")?.map(str::to_owned),
             search_analyzer: string_of(def, "", "searchAnalyzer")?.map(str::to_owned),
             mappings,
-            stored_source: StoredSource::parse(def.get("storedSource"), "storedSource")?,
+            stored_source,
             analyzers,
             synonyms,
             type_sets,

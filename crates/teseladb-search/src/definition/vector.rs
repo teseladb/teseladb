@@ -3,15 +3,15 @@
 
 use teseladb_bson::{Document, Value};
 
-use super::fields::{MAX_DIMENSIONS, SIMILARITIES, int32};
-use super::{
-    DefinitionError, embedding_model, int_of, join, no_embedding_service, one_of, string_of,
-    unrecognized,
+use super::auto_embed::{
+    AutoEmbedField, AutoEmbedForm, EmbedContext, TYPE_AUTO_EMBED, TYPE_TEXT, resolve_vector_fields,
 };
+use super::fields::{MAX_DIMENSIONS, SIMILARITIES, int32};
+use super::{DefinitionError, int_of, join, one_of, string_of, unrecognized};
 
 /// The field types of a `vectorSearch` index, in the reference search server's order.
 pub const VECTOR_FIELD_TYPES: [&str; 5] =
-    ["autoEmbed", "embeddedDocuments", "filter", "text", "vector"];
+    [TYPE_AUTO_EMBED, "embeddedDocuments", "filter", TYPE_TEXT, "vector"];
 const QUANTIZATIONS: [&str; 3] = ["binary", "none", "scalar"];
 
 /// A field of a `vectorSearch` index.
@@ -33,13 +33,13 @@ pub enum VectorField {
         /// Path.
         path: String,
     },
-    /// A type the reference search server accepts and this engine keeps as given (`autoEmbed`, `text`,
-    /// `embeddedDocuments`).
+    /// Vectors of the text at a path, embedded by the index's model (`autoEmbed`, or its earlier
+    /// form `text`).
+    AutoEmbed(AutoEmbedField),
+    /// A type the reference search server accepts and this engine keeps as given
+    /// (`embeddedDocuments`).
     Other(Document),
 }
-
-/// The model a `text` field embeds with when it names none (measured on the reference search server 1.70.6).
-const DEFAULT_EMBEDDING_MODEL: &str = teseladb_names::SEARCH_DEFAULT_EMBEDDING_MODEL;
 
 /// The definition of a `vectorSearch` index.
 #[derive(Clone, Debug, PartialEq)]
@@ -49,8 +49,18 @@ pub struct VectorDefinition {
 }
 
 impl VectorDefinition {
-    /// Reads and checks a `vectorSearch` definition.
+    /// Reads and checks a `vectorSearch` definition without an embedding service: its automatic
+    /// embedding fields are refused as the reference search server refuses them without one.
     pub fn parse(def: &Document) -> Result<VectorDefinition, DefinitionError> {
+        VectorDefinition::parse_with(def, &EmbedContext::NONE)
+    }
+
+    /// Reads and checks a `vectorSearch` definition, its automatic embedding fields against the
+    /// catalog and the encrypted paths of `ctx` (026 FR-029, FR-030).
+    pub fn parse_with(
+        def: &Document,
+        ctx: &EmbedContext<'_>,
+    ) -> Result<VectorDefinition, DefinitionError> {
         let items = match def.get("fields") {
             None => return Err(DefinitionError::shape("fields", "is required")),
             Some(Value::Array(items)) => items,
@@ -67,23 +77,7 @@ impl VectorDefinition {
                 }
             })
             .collect::<Result<Vec<VectorField>, _>>()?;
-        // A `text` field embeds with its `model`, the reference server's default when it names none.
-        let models: Vec<String> = fields
-            .iter()
-            .filter_map(|f| match f {
-                VectorField::Other(d) if d.get("type") == Some(&Value::from("text")) => {
-                    Some(match d.get("model") {
-                        Some(Value::String(m)) => m.clone(),
-                        _ => DEFAULT_EMBEDDING_MODEL.to_owned(),
-                    })
-                }
-                _ => None,
-            })
-            .collect();
-        if !models.is_empty() {
-            return Err(no_embedding_service(&models));
-        }
-        Ok(VectorDefinition { fields })
+        Ok(VectorDefinition { fields: resolve_vector_fields(fields, ctx)? })
     }
 
     /// The definition as the reference search server shows it.
@@ -132,11 +126,13 @@ impl VectorField {
                 only(&["type", "path"])?;
                 Ok(VectorField::Filter { path: path()? })
             }
-            "autoEmbed" => {
-                let model = embedding_model(d, at, &["model", "modality"])?;
-                Err(DefinitionError::Unsupported(format!(
-                    "CanonicalModel: {model} not registered yet, supported models are: []"
-                )))
+            TYPE_AUTO_EMBED => Ok(VectorField::AutoEmbed(AutoEmbedField::parse(
+                d,
+                at,
+                AutoEmbedForm::VectorAutoEmbed,
+            )?)),
+            TYPE_TEXT => {
+                Ok(VectorField::AutoEmbed(AutoEmbedField::parse(d, at, AutoEmbedForm::VectorText)?))
             }
             _ => Ok(VectorField::Other(d.clone())),
         }
@@ -158,6 +154,7 @@ impl VectorField {
             VectorField::Filter { path } => {
                 Document::new().with("type", "filter").with("path", path.as_str())
             }
+            VectorField::AutoEmbed(f) => f.normalized(),
             VectorField::Other(d) => d.clone(),
         }
     }

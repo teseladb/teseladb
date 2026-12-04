@@ -3,14 +3,15 @@
 
 use teseladb_bson::{Document, Value};
 
+use super::auto_embed::{AutoEmbedField, AutoEmbedForm, TYPE_AUTO_EMBED, TYPE_AUTO_EMBED_VECTOR};
 use super::{
-    DefinitionError, StoredSource, bool_of, embedding_model, int_of, join, no_embedding_service,
-    one_of, string_of, unrecognized,
+    DefinitionError, StoredSource, bool_of, int_of, join, one_of, string_of, unrecognized,
 };
 
 /// The field types a mapping may name, in the reference search server's order.
-pub const FIELD_TYPES: [&str; 14] = [
-    "autoEmbedVector",
+pub const FIELD_TYPES: [&str; 15] = [
+    TYPE_AUTO_EMBED,
+    TYPE_AUTO_EMBED_VECTOR,
     "autocomplete",
     "boolean",
     "date",
@@ -302,7 +303,10 @@ pub enum FieldMapping {
         /// Similarity.
         similarity: String,
     },
-    /// A type the reference search server accepts and this engine keeps as given (`vector`, `autoEmbedVector`).
+    /// Vectors of the field's text, embedded by the index's model (`autoEmbed`, or its earlier
+    /// form `autoEmbedVector` with the text in `sourceField`).
+    AutoEmbed(AutoEmbedField),
+    /// A type the reference search server accepts and this engine keeps as given (`vector`).
     Other(Document),
 }
 
@@ -386,10 +390,16 @@ impl FieldMapping {
                 FieldMapping::EmbeddedDocuments(Mapping::parse(d, path, Owner::Embedded)?)
             }
             "knnVector" => knn_vector(d, path)?,
-            "autoEmbedVector" => {
-                let model = embedding_model(d, path, &["model", "modality", "sourceField"])?;
-                return Err(no_embedding_service(&[model]));
-            }
+            TYPE_AUTO_EMBED => FieldMapping::AutoEmbed(AutoEmbedField::parse(
+                d,
+                path,
+                AutoEmbedForm::SearchAutoEmbed,
+            )?),
+            TYPE_AUTO_EMBED_VECTOR => FieldMapping::AutoEmbed(AutoEmbedField::parse(
+                d,
+                path,
+                AutoEmbedForm::SearchAutoEmbedVector,
+            )?),
             _ => FieldMapping::Other(d.clone()),
         })
     }
@@ -407,6 +417,7 @@ impl FieldMapping {
             | FieldMapping::Uuid
             | FieldMapping::Geo { .. }
             | FieldMapping::KnnVector { .. }
+            | FieldMapping::AutoEmbed(_)
             | FieldMapping::Other(_) => {}
         }
     }
@@ -466,6 +477,7 @@ impl FieldMapping {
                 .with("type", "knnVector")
                 .with("dimensions", int32(*dimensions))
                 .with("similarity", similarity.as_str()),
+            FieldMapping::AutoEmbed(f) => f.normalized(),
             FieldMapping::Other(d) => d.clone(),
         }
     }
