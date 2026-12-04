@@ -181,18 +181,24 @@ fn a_float_table_needs_as_many_values_as_rows_times_columns() {
 
 #[test]
 fn reads_float16_float32_and_float64_tables_as_numpy_casts_them() {
-    // float16: 1, -2, the smallest subnormal (2^-24), the largest finite (65504) and -0.
+    // float16: 1, -2, the smallest subnormal (2^-24), the largest one (-1023 × 2^-24), the largest finite (65504)
+    // and -0. The expected values are written as bits: `powi` is not correctly rounded, and Miri makes its last bit
+    // vary on purpose.
     let mut bytes = Vec::new();
-    for h in [0x3c00u16, 0xc000, 0x0001, 0x7bff, 0x8000] {
+    for h in [0x3c00u16, 0xc000, 0x0001, 0x83ff, 0x7bff, 0x8000] {
         bytes.extend_from_slice(&h.to_le_bytes());
     }
-    let file = safetensors_file("embeddings", "F16", &[1, 5], &bytes);
+    let file = safetensors_file("embeddings", "F16", &[1, 6], &bytes);
     let parsed = SafeTensors::parse(&file).unwrap();
     let table = FloatTable::from_safetensor(find_table(&parsed, None).unwrap()).unwrap();
     let bits: Vec<u32> = table.values().iter().map(|v| v.to_bits()).collect();
-    assert_eq!(bits, [1.0f32, -2.0, 2f32.powi(-24), 65504.0, -0.0].map(f32::to_bits).to_vec());
-    // float64 is rounded to the nearest float32, ties to even.
-    let x = 1.0 + 2f64.powi(-24);
+    // 2^-24 is 0x3380_0000; -1023 × 2^-24 = -(1 + 1022/1024) × 2^-15 is 0xb87f_c000.
+    assert_eq!(
+        bits,
+        [0x3f80_0000, 0xc000_0000, 0x3380_0000, 0xb87f_c000, 0x477f_e000, 0x8000_0000]
+    );
+    // float64 is rounded to the nearest float32, ties to even: 1 + 2^-24 lies halfway between 1 and the next float32.
+    let x = f64::from_bits(0x3ff0_0000_1000_0000);
     let file = safetensors_file("embedding.weight", "F64", &[1, 1], &x.to_le_bytes());
     let parsed = SafeTensors::parse(&file).unwrap();
     let table = FloatTable::from_safetensor(find_table(&parsed, None).unwrap()).unwrap();
