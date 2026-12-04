@@ -268,23 +268,38 @@ impl HashJoin {
         let words = words_of(&data, bytes)?;
         let nulls = data.nulls().filter(|nulls| nulls.null_count() > 0);
         let direct = self.direct.as_ref().invariant("no direct table")?;
-        let mut found: Vec<u32> = Vec::with_capacity(rows);
-        let mut entries: Vec<u32> = Vec::with_capacity(rows);
-        for (row, &word) in words.iter().enumerate() {
-            let place = word.wrapping_sub(direct.least) as usize;
-            let entry = direct.places.get(place).copied().unwrap_or(0);
-            if entry != 0 && nulls.is_none_or(|nulls| nulls.is_valid(row)) {
-                found.push(row as u32);
-                entries.push(entry - 1);
+        // What the place of each key says, zero for a key without a build row: one read a row, and nothing
+        // written for the row but that. The rows are listed only when some found none.
+        let (least, places) = (direct.least, direct.places.as_slice());
+        let mut entries: Vec<u32> = words
+            .iter()
+            .map(|&word| places.get(word.wrapping_sub(least) as usize).copied().unwrap_or(0))
+            .collect();
+        if let Some(nulls) = nulls {
+            for (row, entry) in entries.iter_mut().enumerate() {
+                if nulls.is_null(row) {
+                    *entry = 0;
+                }
             }
         }
         budget.charge_units(rows as u64);
-        let pairs = entries.len();
+        let pairs = entries.iter().filter(|&&entry| entry != 0).count();
         if pairs > 0 {
             let probe_side = match pairs == rows {
                 true => slice.columns().to_vec(),
-                false => take_record_batch(&slice, &UInt32Array::from(found))?.columns().to_vec(),
+                false => {
+                    let found: Vec<u32> = (0..rows as u32)
+                        .zip(&entries)
+                        .filter(|&(_, &entry)| entry != 0)
+                        .map(|(row, _)| row)
+                        .collect();
+                    entries.retain(|&entry| entry != 0);
+                    take_record_batch(&slice, &UInt32Array::from(found))?.columns().to_vec()
+                }
             };
+            for entry in &mut entries {
+                *entry -= 1;
+            }
             let entries = UInt32Array::from(entries);
             let build_side = direct
                 .build
