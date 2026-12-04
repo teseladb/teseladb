@@ -13,6 +13,8 @@
 #   scripts/fetch-pinned.sh scripts/unicode-cldr.sha256
 #   TESELADB_FETCH_URL=file:///dir scripts/fetch-pinned.sh <list>   another source (tests)
 #   TESELADB_FETCH_DIR=/dir scripts/fetch-pinned.sh <list>          another destination (tests)
+#   TESELADB_COMPAT_DIR=/dir scripts/fetch-pinned.sh scripts/runtime-origin.sha256
+#                                         a teseladb-compat checkout that is not beside the repository
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -26,6 +28,12 @@ DEST=$(sed -nE 's/^# dest (.+)$/\1/p' "$LIST")
 if [[ -z $SOURCE || -z $DEST ]]; then
   echo "fetch-pinned: $LIST needs '# source <url>' and '# dest <directory>' lines" >&2
   exit 2
+fi
+# `# source compat:<path>` names a directory of the teseladb-compat checkout, the one beside this
+# repository or the one at TESELADB_COMPAT_DIR: a copy kept there because its original repository
+# went away (026 T045). Its files are held to the list's SHA-256 like any download.
+if [[ $SOURCE == compat:* ]]; then
+  SOURCE="file://${TESELADB_COMPAT_DIR:-$ROOT/../teseladb-compat}/${SOURCE#compat:}"
 fi
 URL=${TESELADB_FETCH_URL:-$SOURCE}
 PLACES=("$URL")

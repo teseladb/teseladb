@@ -97,6 +97,43 @@ ok=1
 [[ $rc -eq 1 ]] && grep -q "cannot download one.json from file://$WORK/nowhere file://$WORK/bad" <<<"$out" && ok=0
 check "no source nor mirror with the file fails and names them (exit $rc)" "$ok" "$out"
 
+# A `# source compat:<path>` list reads the copy kept in teseladb-compat: the checkout beside the
+# repository by default, or the one at TESELADB_COMPAT_DIR; a file whose SHA-256 does not match
+# the list fails there too (the runtime origin of 026 T045).
+mkdir -p "$WORK/teseladb-compat/embed/origin/sub" "$WORK/other-compat/embed/origin/sub"
+cp "$WORK/source/one.json" "$WORK/teseladb-compat/embed/origin/one.json"
+cp "$WORK/source/sub/two.json" "$WORK/teseladb-compat/embed/origin/sub/two.json"
+cp "$WORK/source/one.json" "$WORK/other-compat/embed/origin/one.json"
+cp "$WORK/source/sub/two.json" "$WORK/other-compat/embed/origin/sub/two.json"
+COMPAT_LIST=$WORK/repo/scripts/origin.sha256
+{
+  echo "# source compat:embed/origin"
+  echo "# dest .tools/origin"
+  (cd "$WORK/source" && shasum -a 256 one.json sub/two.json)
+} >"$COMPAT_LIST"
+origin=$WORK/repo/.tools/origin
+out=$("$WORK/repo/scripts/fetch-pinned.sh" "$COMPAT_LIST" 2>&1) && rc=0 || rc=$?
+ok=1
+[[ $rc -eq 0 ]] && cmp -s "$origin/one.json" "$WORK/source/one.json" &&
+  cmp -s "$origin/sub/two.json" "$WORK/source/sub/two.json" && grep -q "2 downloaded" <<<"$out" && ok=0
+check "a compat source reads the checkout beside the repository (exit $rc)" "$ok" "$out"
+
+find "$origin" -depth -delete
+mv "$WORK/teseladb-compat" "$WORK/compat-away"
+out=$(TESELADB_COMPAT_DIR=$WORK/other-compat "$WORK/repo/scripts/fetch-pinned.sh" "$COMPAT_LIST" 2>&1) && rc=0 || rc=$?
+ok=1
+[[ $rc -eq 0 ]] && cmp -s "$origin/sub/two.json" "$WORK/source/sub/two.json" && grep -q "2 downloaded" <<<"$out" &&
+  ok=0
+check "a compat source reads TESELADB_COMPAT_DIR (exit $rc)" "$ok" "$out"
+
+printf '{"b": 7}\n' >"$WORK/other-compat/embed/origin/sub/two.json"
+find "$origin" -depth -delete
+out=$(TESELADB_FETCH_RETRIES=0 TESELADB_COMPAT_DIR=$WORK/other-compat "$WORK/repo/scripts/fetch-pinned.sh" \
+  "$COMPAT_LIST" 2>&1) && rc=0 || rc=$?
+ok=1
+[[ $rc -eq 1 && ! -e $origin/sub/two.json ]] && grep -q "sub/two.json has SHA-256 .*; not used" <<<"$out" && ok=0
+check "a compat file with another SHA-256 fails (exit $rc)" "$ok" "$out"
+
 # A list without its source or destination, and no list at all, are usage errors.
 for header in "# source" "# dest"; do
   grep -v "^$header " "$LIST" >"$WORK/partial.sha256"
