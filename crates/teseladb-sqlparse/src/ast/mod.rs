@@ -2724,7 +2724,7 @@ pub struct TypedString {
     /// The value of the constant.
     /// Hint: you can unwrap the string value using `value.into_string()`.
     pub value: ValueWithSpan,
-    /// Flags whether this TypedString uses the [ODBC syntax].
+    /// Flags whether this TypedString uses the ODBC escape syntax of date, time and timestamp literals.
     ///
     /// Example:
     /// ```sql
@@ -2732,8 +2732,7 @@ pub struct TypedString {
     /// SELECT {d '2025-07-16'}
     /// -- This is equivalent to the standard ANSI SQL literal:
     /// SELECT DATE '2025-07-16'
-    ///
-    /// [ODBC syntax]: https://learn.microsoft.com/en-us/sql/odbc/reference/develop-app/date-time-and-timestamp-literals?view=sql-server-2017
+    /// ```
     pub uses_odbc_syntax: bool,
 }
 
@@ -2764,14 +2763,12 @@ impl fmt::Display for TypedString {
 pub struct Function {
     /// The function name (may be qualified).
     pub name: ObjectName,
-    /// Flags whether this function call uses the [ODBC syntax].
+    /// Flags whether this function call uses the ODBC escape syntax of scalar function calls.
     ///
     /// Example:
     /// ```sql
     /// SELECT {fn CONCAT('foo', 'bar')}
     /// ```
-    ///
-    /// [ODBC syntax]: https://learn.microsoft.com/en-us/sql/odbc/reference/develop-app/scalar-function-calls?view=sql-server-2017
     pub uses_odbc_syntax: bool,
     /// The parameters to the function, including any options specified within the
     /// delimiting parentheses.

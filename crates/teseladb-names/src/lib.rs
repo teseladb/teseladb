@@ -316,6 +316,27 @@ pub const PROVIDER_MODEL_GEN4_LITE: &str = "voyage-4-lite";
 /// The code model of the third generation.
 pub const PROVIDER_MODEL_CODE_GEN3: &str = "voyage-code-3";
 
+/// The operator domain a graph file leaves empty for the standard one (026 FR-129, `contracts/graph-runtime.md`).
+pub const ONNX_DOMAIN_DEFAULT: &str = "";
+
+/// The standard operator domain of the format.
+pub const ONNX_DOMAIN_STANDARD: &str = "ai.onnx";
+
+/// The format's domain of classical machine learning, which the graph runtime refuses whole.
+pub const ONNX_DOMAIN_ML: &str = "ai.onnx.ml";
+
+/// The domain of the original runtime's own operators, the ones its graph optimizers and quantizer write.
+pub const ONNX_DOMAIN_CONTRIB: &str = "com.microsoft";
+
+/// The operator domains the graph runtime names, in the order of the contract; any other one is refused.
+pub const ONNX_DOMAINS: [&str; 3] = [ONNX_DOMAIN_STANDARD, ONNX_DOMAIN_ML, ONNX_DOMAIN_CONTRIB];
+
+/// Whether `domain` is the standard one, written out or left empty.
+#[must_use]
+pub fn onnx_domain_is_standard(domain: &str) -> bool {
+    domain == ONNX_DOMAIN_DEFAULT || domain == ONNX_DOMAIN_STANDARD
+}
+
 /// Every constant with its name, for [`expand`].
 pub const ALL: &[(&str, &str)] = &[
     ("ROUTER", ROUTER),
@@ -399,6 +420,9 @@ pub const ALL: &[(&str, &str)] = &[
     ("PROVIDER_MODEL_GEN4_LARGE", PROVIDER_MODEL_GEN4_LARGE),
     ("PROVIDER_MODEL_GEN4_LITE", PROVIDER_MODEL_GEN4_LITE),
     ("PROVIDER_MODEL_CODE_GEN3", PROVIDER_MODEL_CODE_GEN3),
+    ("ONNX_DOMAIN_STANDARD", ONNX_DOMAIN_STANDARD),
+    ("ONNX_DOMAIN_ML", ONNX_DOMAIN_ML),
+    ("ONNX_DOMAIN_CONTRIB", ONNX_DOMAIN_CONTRIB),
 ];
 
 /// A mark `${name:X}` whose `X` is not a constant of this crate.

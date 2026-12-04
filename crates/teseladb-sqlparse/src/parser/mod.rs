@@ -1363,12 +1363,10 @@ impl<'a> Parser<'a> {
         Ok(LambdaFunctionParameter { name, data_type })
     }
 
-    /// Tries to parse the body of an [ODBC escaping sequence]
-    /// i.e. without the enclosing braces
+    /// Tries to parse the body of an ODBC escape sequence, i.e. without the enclosing braces.
     /// Currently implemented:
     /// Scalar Function Calls
     /// Date, Time, and Timestamp Literals
-    /// See <https://learn.microsoft.com/en-us/sql/odbc/reference/develop-app/escape-sequences-in-odbc?view=sql-server-2017>
     fn maybe_parse_odbc_body(&mut self) -> Result<Option<Expr>, ParserError> {
         // Attempt 1: Try to parse it as a function.
         if let Some(expr) = self.maybe_parse_odbc_fn_body()? {
@@ -1378,16 +1376,13 @@ impl<'a> Parser<'a> {
         self.maybe_parse_odbc_body_datetime()
     }
 
-    /// Tries to parse the body of an [ODBC Date, Time, and Timestamp Literals] call.
+    /// Tries to parse the body of an ODBC date, time or timestamp literal.
     ///
     /// ```sql
     /// {d '2025-07-17'}
     /// {t '14:12:01'}
     /// {ts '2025-07-17 14:12:01'}
     /// ```
-    ///
-    /// [ODBC Date, Time, and Timestamp Literals]:
-    /// https://learn.microsoft.com/en-us/sql/odbc/reference/develop-app/date-time-and-timestamp-literals?view=sql-server-2017
     fn maybe_parse_odbc_body_datetime(&mut self) -> Result<Option<Expr>, ParserError> {
         self.maybe_parse(|p| {
             let token = p.next_token().clone();
@@ -1403,14 +1398,11 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Tries to parse the body of an [ODBC function] call.
-    /// i.e. without the enclosing braces
+    /// Tries to parse the body of an ODBC scalar function call, i.e. without the enclosing braces.
     ///
     /// ```sql
     /// fn myfunc(1,2,3)
     /// ```
-    ///
-    /// [ODBC function]: https://learn.microsoft.com/en-us/sql/odbc/reference/develop-app/scalar-function-calls?view=sql-server-2017
     fn maybe_parse_odbc_fn_body(&mut self) -> Result<Option<Expr>, ParserError> {
         self.maybe_parse(|p| {
             p.expect_keyword(Keyword::FN)?;
