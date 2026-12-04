@@ -161,6 +161,50 @@ fn a_sort_with_all_the_memory_still_merges_its_batches_into_runs() {
     assert_eq!(ints(&out, 0), expected(100_000));
 }
 
+/// The merge keeps the first bytes of each run's next key as a number and, for a run with no next row, the
+/// largest number: a key may start with those same bytes, sixteen of ones, as sixteen texts that are null and sort
+/// last do. Its rows are rows all the same: they come out, in their order, before the merge ends.
+#[test]
+fn rows_whose_keys_start_as_a_run_that_ended_are_merged_in_their_order() {
+    use teseladb_columns::array::new_null_array;
+    use teseladb_columns::datatypes::{DataType, Field};
+
+    const TEXTS: usize = 16;
+    const ROWS: i64 = 60;
+    let mut fields: Vec<Field> =
+        (0..TEXTS).map(|at| Field::new(format!("t{at}"), DataType::Utf8, true)).collect();
+    fields.push(Field::new("n", DataType::Int64, false));
+    let schema = Rc::new(Schema::new(fields));
+    let batches: Vec<RecordBatch> = (0..ROWS)
+        .step_by(5)
+        .map(|first| {
+            let mut columns: Vec<ArrayRef> =
+                (0..TEXTS).map(|_| new_null_array(&DataType::Utf8, 5)).collect();
+            columns.push(Rc::new(Int64Array::from_iter_values(
+                (first..first + 5).map(|n| (n * 7) % ROWS),
+            )));
+            RecordBatch::try_new(Rc::clone(&schema), columns).expect("a batch")
+        })
+        .collect();
+    let last = SortOptions { descending: false, nulls_first: false };
+    let mut by: Vec<PhysicalSortExpr> = (0..TEXTS)
+        .map(|at| PhysicalSortExpr {
+            expr: col(&format!("t{at}"), &schema).expect("a text"),
+            options: last,
+        })
+        .collect();
+    by.push(PhysicalSortExpr { expr: col("n", &schema).expect("n"), options: last });
+    let sort = ExternalSort::try_new(by, Rc::clone(&schema)).expect("a sort");
+    let source = BatchSource::new(Rc::clone(&schema), batches);
+    let mut root = Node::new(Box::new(sort), vec![Node::leaf(Box::new(source))]);
+    let env = env();
+    let mut driver = Driver::with_units(&env, 64);
+
+    let out = driver.run(&mut root).expect("the run ends");
+
+    assert_eq!(ints(&out, TEXTS), (0..ROWS).map(Some).collect::<Vec<_>>());
+}
+
 #[test]
 fn the_merge_resumes_where_a_step_stopped_and_gives_the_same_batches() {
     let env = env().with_operator_memory_limit(256 << 10);

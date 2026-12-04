@@ -38,13 +38,27 @@ pub enum RunSource {
 /// The bytes of a run's next key the merge keeps beside its tree.
 const HEAD_BYTES: usize = 16;
 
+/// The head of a cursor without a next row: one that ended or waits for its next batch. It is the largest, so
+/// such a cursor comes after every other; a key may start with the same bytes, and two equal heads say nothing.
+const NO_HEAD: u128 = u128::MAX;
+
 /// The first [`HEAD_BYTES`] bytes of the key `row` as a number that orders as they do, a shorter key filled with
 /// zeros: two keys whose numbers differ order as their numbers, and two with the same number are compared whole.
+#[inline]
 fn head(row: &[u8]) -> u128 {
+    if let Some(first) = row.first_chunk::<HEAD_BYTES>() {
+        return u128::from_be_bytes(*first);
+    }
     let mut bytes = [0u8; HEAD_BYTES];
-    let kept = row.len().min(HEAD_BYTES);
-    bytes[..kept].copy_from_slice(&row[..kept]);
+    bytes[..row.len()].copy_from_slice(row);
     u128::from_be_bytes(bytes)
+}
+
+/// `(yes, no)` when `which` and `(no, yes)` when not, without a jump.
+#[inline]
+fn in_order(which: bool, yes: usize, no: usize) -> (usize, usize) {
+    let differ = (yes ^ no) & usize::from(which).wrapping_neg();
+    (no ^ differ, yes ^ differ)
 }
 
 #[derive(Debug)]
@@ -84,9 +98,9 @@ pub struct Merger {
     codec: Option<Rc<SpillCodec>>,
     schema: SchemaRef,
     cursors: Vec<Cursor>,
-    /// The [`head`] of each cursor's next row, `None` for one that ended or waits for its next batch: what the tree
-    /// compares at each of its nodes, without reading the key from the batch of its run.
-    heads: Vec<Option<u128>>,
+    /// The [`head`] of each cursor's next row, [`NO_HEAD`] for one that ended or waits for its next batch: what
+    /// the tree compares at each of its nodes, without reading the key from the batch of its run.
+    heads: Vec<u128>,
     tree: Vec<usize>,
     built: bool,
     /// The cursor that waits for a disk operation or an input, if any.
@@ -127,7 +141,7 @@ impl Merger {
             keys,
             codec,
             schema,
-            heads: vec![None; cursors.len()],
+            heads: vec![NO_HEAD; cursors.len()],
             cursors,
             tree,
             built: false,
@@ -203,14 +217,14 @@ impl Merger {
                             self.slots.push(Some(left));
                         }
                     }
-                    self.heads[index] = Some(head(rows.row(0).data()));
+                    self.heads[index] = head(rows.row(0).data());
                     cursor.current = Some((batch, rows, index));
                     cursor.position = 0;
                 }
                 None => {
                     cursor.current = None;
                     cursor.done = true;
-                    self.heads[index] = None;
+                    self.heads[index] = NO_HEAD;
                 }
             }
             return Ok(None);
@@ -219,15 +233,26 @@ impl Merger {
 
     /// Whether cursor `a` comes after cursor `b`: a cursor that ended comes after every other, and equal keys keep
     /// the order of the runs.
+    #[inline]
     fn is_after(&self, a: usize, b: usize) -> bool {
-        match (self.heads[a], self.heads[b]) {
+        let (x, y) = (self.heads[a], self.heads[b]);
+        if x == y {
+            return self.is_after_whole(a, b);
+        }
+        x > y
+    }
+
+    /// [`Self::is_after`] for two cursors whose heads are equal: both without a next row, one without it and
+    /// a key that starts as [`NO_HEAD`], or two keys that start alike and are compared whole.
+    #[inline(never)]
+    fn is_after_whole(&self, a: usize, b: usize) -> bool {
+        match (self.cursors[a].row(), self.cursors[b].row()) {
             (None, None) => a > b,
             (None, Some(_)) => true,
             (Some(_), None) => false,
-            (Some(x), Some(y)) if x != y => x > y,
-            (Some(_), Some(_)) => {
+            (Some(x), Some(y)) => {
                 self.whole.set(self.whole.get() + 1);
-                match self.cursors[a].row().cmp(&self.cursors[b].row()) {
+                match x.cmp(&y) {
                     Ordering::Less => false,
                     Ordering::Greater => true,
                     Ordering::Equal => a > b,
@@ -259,15 +284,18 @@ impl Merger {
         self.built = true;
     }
 
+    /// Takes the winner's next row up the tree. Which of two runs wins a match is as good as the toss of a coin,
+    /// and a jump on it is guessed wrong half the times: the replay was 38 % of the CPU of a sort of ten million
+    /// rows by three keys and 49 % of one by another three (025 campaign, profiled pass `t1-all`). The winner and
+    /// the loser of each match are chosen without a jump.
     fn replay(&mut self) {
         let mut winner = self.tree[0];
         let mut node = self.leaf(winner);
         while node != 0 {
             let challenger = self.tree[node];
-            if self.is_after(winner, challenger) {
-                self.tree[node] = winner;
-                winner = challenger;
-            }
+            let (up, stays) = in_order(self.is_after(winner, challenger), challenger, winner);
+            self.tree[node] = stays;
+            winner = up;
             node /= 2;
         }
         self.tree[0] = winner;
@@ -349,13 +377,13 @@ impl Merger {
             cursor.position += 1;
             if cursor.position >= batch.num_rows() {
                 cursor.current = None;
-                self.heads[winner] = None;
+                self.heads[winner] = NO_HEAD;
                 if let Some(step) = self.load(winner, input, None)? {
                     self.waiting = Some(winner);
                     return Ok(step);
                 }
             } else {
-                self.heads[winner] = Some(head(rows.row(cursor.position).data()));
+                self.heads[winner] = head(rows.row(cursor.position).data());
             }
             self.replay();
         }
