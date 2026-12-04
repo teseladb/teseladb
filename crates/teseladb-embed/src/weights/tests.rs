@@ -139,11 +139,11 @@ impl Desc {
 }
 
 #[derive(Clone)]
-struct RawTensor {
-    name: String,
-    dtype: u8,
-    dims: Vec<u64>,
-    data: Vec<u8>,
+pub(super) struct RawTensor {
+    pub(super) name: String,
+    pub(super) dtype: u8,
+    pub(super) dims: Vec<u64>,
+    pub(super) data: Vec<u8>,
     /// Offset written in the table instead of the one where the data lands.
     offset: Option<u64>,
     /// Byte length written in the table instead of the data's.
@@ -162,14 +162,14 @@ fn tensor(name: &str, dtype: DType, dims: &[u64], data: Vec<u8>) -> RawTensor {
 }
 
 #[derive(Clone)]
-struct Raw {
+pub(super) struct Raw {
     magic: [u8; 8],
     version: u32,
     desc: Desc,
     /// Bytes appended to the encoded descriptor.
     desc_tail: Vec<u8>,
-    graph: Vec<u8>,
-    tensors: Vec<RawTensor>,
+    pub(super) graph: Vec<u8>,
+    pub(super) tensors: Vec<RawTensor>,
     tensor_count: Option<u32>,
     /// Bytes written after the last tensor, before the SHA-256.
     tail: Vec<u8>,
@@ -180,7 +180,7 @@ fn align(n: usize) -> usize {
 }
 
 impl Raw {
-    fn static_model() -> Raw {
+    pub(super) fn static_model() -> Raw {
         Raw {
             magic: *MAGIC,
             version: 1,
@@ -202,7 +202,7 @@ impl Raw {
         }
     }
 
-    fn graph_model() -> Raw {
+    pub(super) fn graph_model() -> Raw {
         let weight: Vec<u8> =
             [1.0f32, -2.0, 0.5, 4.0].iter().flat_map(|f| f.to_le_bytes()).collect();
         Raw {
@@ -258,7 +258,7 @@ impl Raw {
         out
     }
 
-    fn build(&self) -> Vec<u8> {
+    pub(super) fn build(&self) -> Vec<u8> {
         seal(self.body())
     }
 }
