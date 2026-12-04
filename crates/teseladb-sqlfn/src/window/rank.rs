@@ -13,11 +13,12 @@ use std::ops::Range;
 use std::rc::Rc;
 use teseladb_columns::array::ArrayRef;
 use teseladb_columns::array::{Float64Array, UInt64Array};
+use teseladb_columns::compute::SortColumn;
 use teseladb_columns::compute::SortOptions;
 use teseladb_columns::datatypes::DataType;
 use teseladb_columns::datatypes::Field;
 use teseladb_columns::datatypes::FieldRef;
-use teseladb_sqlplan::common::utils::get_row_at_idx;
+use teseladb_sqlplan::common::utils::{evaluate_partition_ranges, get_row_at_idx};
 use teseladb_sqlplan::common::{Result, ScalarValue};
 use teseladb_sqlplan::doc::window_doc_sections::DOC_SECTION_RANKING;
 use teseladb_sqlplan::exec_err;
@@ -294,6 +295,51 @@ impl PartitionEvaluator for RankEvaluator {
         }
     }
 
+    /// The ranks of the rows `rows` at once: the runs of rows with the same values among them are found over
+    /// their columns, and each run takes its rank, the first one that of the rows before it when its values are
+    /// theirs. Row by row, each rank was a list of scalars read from the columns, compared with the list before
+    /// and boxed: 14 % of the CPU of a window of ten million rows (025 campaign, profiled pass `t1-all`).
+    fn evaluate_rows(
+        &mut self,
+        values: &[ArrayRef],
+        rows: Range<usize>,
+    ) -> Result<Option<ArrayRef>> {
+        if matches!(self.rank_type, RankType::Percent) {
+            return Ok(None);
+        }
+        if rows.is_empty() {
+            return Ok(Some(Rc::new(UInt64Array::from(Vec::<u64>::new()))));
+        }
+        let new: Vec<SortColumn> = values
+            .iter()
+            .map(|column| SortColumn {
+                values: column.slice(rows.start, rows.len()),
+                options: None,
+            })
+            .collect();
+        let peers = evaluate_partition_ranges(rows.len(), &new)?;
+        let first = get_row_at_idx(values, rows.start)?;
+        let mut ranks = Vec::with_capacity(rows.len());
+        for (at, run) in peers.iter().enumerate() {
+            let rows_of_run = run.end - run.start;
+            if at == 0 && self.state.last_rank_data.as_ref() == Some(&first) {
+                // The rows before had these values: the run goes on with their rank.
+                self.state.current_group_count += rows_of_run;
+            } else {
+                self.state.last_rank_boundary += self.state.current_group_count;
+                self.state.current_group_count = rows_of_run;
+                self.state.n_rank += 1;
+            }
+            let rank = match self.rank_type {
+                RankType::Dense => self.state.n_rank,
+                RankType::Basic | RankType::Percent => self.state.last_rank_boundary + 1,
+            };
+            ranks.extend(iter::repeat_n(rank as u64, rows_of_run));
+        }
+        self.state.last_rank_data = Some(get_row_at_idx(values, rows.end - 1)?);
+        Ok(Some(Rc::new(UInt64Array::from(ranks))))
+    }
+
     fn evaluate_all_with_rank(
         &self,
         num_rows: usize,
@@ -384,6 +430,68 @@ mod tests {
         let result = as_float64_array(&result)?;
         let result = result.values();
         assert_eq!(expected, *result);
+        Ok(())
+    }
+
+    /// The ranks of ten rows by two columns, a number and a text with nulls, given row by row and given at once
+    /// in calls cut at every place: the same ranks, with peers on both sides of a cut.
+    fn at_once_as_row_by_row(expr: &Rank) -> Result<()> {
+        use teseladb_columns::array::{Int64Array, StringArray};
+
+        let numbers: ArrayRef = Rc::new(Int64Array::from(vec![1, 1, 1, 2, 2, 3, 3, 3, 3, 4]));
+        let texts: ArrayRef = Rc::new(StringArray::from(vec![
+            Some("a"),
+            Some("a"),
+            None,
+            None,
+            None,
+            Some("b"),
+            Some("b"),
+            Some("c"),
+            Some("c"),
+            Some("c"),
+        ]));
+        let values = [numbers, texts];
+        let rows = values[0].len();
+        let mut by_row = expr.partition_evaluator(PartitionEvaluatorArgs::default())?;
+        let expected: Vec<ScalarValue> = (0..rows)
+            .map(|row| by_row.evaluate(&values, &(row..row + 1)))
+            .collect::<Result<_>>()?;
+        let expected = ScalarValue::iter_to_array(expected)?;
+        let expected = as_uint64_array(&expected)?.values().to_vec();
+        for first in 0..=rows {
+            for second in first..=rows {
+                let mut at_once = expr.partition_evaluator(PartitionEvaluatorArgs::default())?;
+                let mut given = Vec::new();
+                for call in [0..first, first..second, second..rows] {
+                    if call.is_empty() {
+                        continue;
+                    }
+                    let ranks =
+                        at_once.evaluate_rows(&values, call)?.expect("rank gives rows at once");
+                    given.extend_from_slice(as_uint64_array(&ranks)?.values());
+                }
+                assert_eq!(given, expected, "calls cut at {first} and {second}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rank_and_dense_rank_give_the_rows_of_a_call_at_once_as_they_give_them_row_by_row()
+    -> Result<()> {
+        at_once_as_row_by_row(&Rank::basic())?;
+        at_once_as_row_by_row(&Rank::dense_rank())?;
+        // A rank without an order has every row as a peer of the others.
+        let mut alone = Rank::basic().partition_evaluator(PartitionEvaluatorArgs::default())?;
+        let first = alone.evaluate_rows(&[], 0..3)?.expect("rank gives rows at once");
+        let next = alone.evaluate_rows(&[], 3..5)?.expect("rank gives rows at once");
+        assert_eq!(as_uint64_array(&first)?.values(), &[1, 1, 1]);
+        assert_eq!(as_uint64_array(&next)?.values(), &[1, 1]);
+        // The share of the rows before a row needs the rows of the whole partition.
+        let mut percent =
+            Rank::percent_rank().partition_evaluator(PartitionEvaluatorArgs::default())?;
+        assert!(percent.evaluate_rows(&[], 0..3)?.is_none());
         Ok(())
     }
 

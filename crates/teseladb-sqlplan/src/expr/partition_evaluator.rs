@@ -178,6 +178,18 @@ pub trait PartitionEvaluator: Debug + std::any::Any {
         not_impl_err!("evaluate is not implemented by default")
     }
 
+    /// The values of the rows `rows` of the partition at once, for a function that does not use the window frame
+    /// and has a way to give them that does not go row by row: what [`Self::evaluate`] gives for each of them in
+    /// turn, with the same `values`, and the same state after. `None` when the function has no such way, and the
+    /// caller then asks row by row.
+    fn evaluate_rows(
+        &mut self,
+        _values: &[ArrayRef],
+        _rows: Range<usize>,
+    ) -> Result<Option<ArrayRef>> {
+        Ok(None)
+    }
+
     /// Evaluate window function on the window frames of consecutive rows
     /// in an input partition, returning one result per range.
     ///

@@ -170,6 +170,19 @@ impl WindowExpr for StandardWindowExpr {
             } else {
                 evaluator.is_causal()
             };
+            // A function that neither uses the window frame nor waits for rows to come may give the new rows at
+            // once, as `rank` does: row by row, each of its values is a list of scalars read from the columns.
+            if !uses_window_frame && is_causal && n_new_rows > 0 {
+                let new_rows = state.last_calculated_index..num_rows;
+                if let Some(out_col) = evaluator.evaluate_rows(&values, new_rows)? {
+                    state.window_frame_range = evaluator.get_range(num_rows - 1, num_rows)?;
+                    state.update(&out_col, partition_batch_state)?;
+                    if self.window_frame.start_bound.is_unbounded() {
+                        evaluator.memoize(state)?;
+                    }
+                    continue;
+                }
+            }
             for idx in state.last_calculated_index..num_rows {
                 let frame_range = if uses_window_frame {
                     state
