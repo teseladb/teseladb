@@ -169,6 +169,9 @@ impl HashJoin {
         }
         let stored = part.keys.get_or_insert_with(|| converter.empty_rows(0, 0));
         for (position, &(row, hash, valid)) in rows.iter().enumerate() {
+            if let Some(&(_, ahead, _)) = rows.get(position + ASKED_AHEAD) {
+                part.table.prefetch(ahead);
+            }
             let entry = part.rows.len() as u32;
             part.rows.push(place(position));
             stored.push(keys.row(row));

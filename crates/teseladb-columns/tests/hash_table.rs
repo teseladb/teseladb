@@ -180,6 +180,29 @@ fn spare_work_finishes_a_growth() {
     assert_holds(&table, &oracle, hash);
 }
 
+/// Asking the processor for the places of a hash is a hint: it takes any hash, of a table with no entry, with
+/// entries or growing, and what the table holds is what it held.
+#[test]
+fn asking_for_the_places_of_a_hash_changes_nothing() {
+    let keyed = Keyed::new(11);
+    let hash = |key: u64| keyed.word(key);
+    let mut table: HashTable<Pair> = HashTable::new();
+    let mut oracle = BTreeMap::new();
+    for asked in [0, 1, u64::MAX, 1 << 63, 0x7f, 0x80] {
+        table.prefetch(asked);
+    }
+    for key in 0..5_000 / FEWER {
+        table.prefetch(hash(key + 8));
+        table.insert(hash(key), (key, !key));
+        oracle.insert(key, !key);
+        table.prefetch(u64::MAX - key);
+    }
+    for key in 0..10_000 / FEWER {
+        table.prefetch(hash(key));
+    }
+    assert_holds(&table, &oracle, hash);
+}
+
 #[test]
 fn a_table_made_for_its_entries_does_not_grow() {
     let keyed = Keyed::new(8);

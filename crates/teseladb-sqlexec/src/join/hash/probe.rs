@@ -338,6 +338,9 @@ impl HashJoin {
         let mut found: Vec<u32> = Vec::with_capacity(rows);
         let mut entries: Vec<u32> = Vec::with_capacity(rows);
         for row in (0..rows).filter(|&row| valid[row]) {
+            if let Some(&ahead) = hashes.get(row + ASKED_AHEAD) {
+                table.prefetch(ahead);
+            }
             let key = inline_key(keys.row(row).data(), *bytes);
             if let Some(slot) = table.find(hashes[row], |slot| slot.key == key) {
                 if !slot.alone {

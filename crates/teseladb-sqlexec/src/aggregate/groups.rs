@@ -262,7 +262,11 @@ impl TextGroups {
     /// The number of the group of each of the rows `which` of `data`, adding the groups not seen yet.
     fn intern(&mut self, data: &ArrayData, which: &[usize], hashes: &[u64], out: &mut Vec<usize>) {
         let (text, _) = texts_of(data);
-        for &row in which {
+        let far = self.len() >= STAGED_FROM;
+        for (at, &row) in which.iter().enumerate() {
+            if far && let Some(&ahead) = which.get(at + ASKED_AHEAD) {
+                self.table.prefetch(hashes[ahead]);
+            }
             let Some(text) = text(row) else {
                 let group = match self.null {
                     Some(group) => group,
@@ -374,6 +378,10 @@ pub(crate) fn rows_asked() -> u64 {
 /// The groups from which the rows of a batch are searched in stages: a table of fewer is in the cache, and its
 /// rows are searched one after another.
 const STAGED_FROM: usize = 8192;
+
+/// How many rows before its search the places of a row in a table of many groups are asked of the processor
+/// ([`HashTable::prefetch`]): far enough for the memory to come, near enough for it to stay.
+const ASKED_AHEAD: usize = 8;
 
 #[cfg(test)]
 thread_local! {
@@ -522,7 +530,10 @@ impl GroupTable {
                 // By the hash alone: the group of the first key of each row's hash, with no key read.
                 let found = &mut self.found;
                 found.clear();
-                found.extend(which.iter().map(|&row| {
+                found.extend(which.iter().enumerate().map(|(at, &row)| {
+                    if let Some(&ahead) = which.get(at + ASKED_AHEAD) {
+                        table.prefetch(hashes[ahead]);
+                    }
                     table.find(hashes[row], |_| true).map_or(NO_GROUP, |&group| group)
                 }));
                 // The keys of those groups against the rows': another key of the same hash leaves the row
@@ -547,7 +558,13 @@ impl GroupTable {
                 }
             }
             Table::Inline { table, bytes } => {
-                for &row in which {
+                // A table of many groups is not in the cache: the places of a row are asked for some rows before
+                // it is searched.
+                let far = self.values.num_rows() >= STAGED_FROM;
+                for (at, &row) in which.iter().enumerate() {
+                    if far && let Some(&ahead) = which.get(at + ASKED_AHEAD) {
+                        table.prefetch(hashes[ahead]);
+                    }
                     let key = rows.row(row);
                     let hash = hashes[row];
                     let inline = inline_key(key.data(), *bytes);

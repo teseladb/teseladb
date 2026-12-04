@@ -88,7 +88,20 @@ impl Part {
     }
 }
 
+/// How many rows before its search or its insertion the places of a row in the table of a partition are asked of
+/// the processor ([`HashTable::prefetch`]).
+const ASKED_AHEAD: usize = 8;
+
 impl Table {
+    /// Asks the processor for the places a search of `hash` reads first.
+    #[inline]
+    fn prefetch(&self, hash: u64) {
+        match self {
+            Table::Kept(table) => table.prefetch(hash),
+            Table::Inline { table, .. } => table.prefetch(hash),
+        }
+    }
+
     fn allocated_bytes(&self) -> usize {
         match self {
             Table::Kept(table) => table.allocated_bytes(),
