@@ -37,7 +37,12 @@ SIM_IO_FILES=(tools/teseladb-sim/src/main.rs tools/teseladb-sim/src/cli.rs)
 HOT_CRATES=(teseladb-sys teseladb-io teseladb-devlog teseladb-multiraft teseladb-lsm teseladb-range teseladb-hlc
   teseladb-txn teseladb-index teseladb-meta teseladb-search teseladb-crypto teseladb-raft teseladb-raftlog
   teseladb-sqlparse teseladb-sqlplan teseladb-columns teseladb-sqlfn teseladb-sqlexec teseladb-parquet
-  teseladb-objstore teseladb-sql teseladb-sqlwire)
+  teseladb-objstore teseladb-sql teseladb-sqlwire
+  teseladb-embed teseladb-infer teseladb-infer-ops teseladb-infer-math)
+# The crates of the embeddings and of the graph executor (026 FR-007, FR-130): logic with no I/O (none is in
+# IO_CRATES) on the hot path. Outside their tests they share nothing between threads and start no thread: a job's
+# deadline, its cancellation and its split over the inference threads come in through traits the server implements.
+EMBED_CRATES=(teseladb-embed teseladb-infer teseladb-infer-ops teseladb-infer-math)
 # The crates of the native SQL (025 FR-006, FR-007): logic with no I/O (none is in IO_CRATES), whose plans, batches
 # and buffers live in one shard. Outside their tests they share nothing between threads.
 # With them goes the derive of the analyser's traversal, which runs at build time (D-199).
@@ -49,8 +54,13 @@ SQL_CRATES=(teseladb-sqlparse teseladb-sqlplan teseladb-columns teseladb-sqlfn t
 # gates.
 UNSAFE_CRATES=(teseladb-sys teseladb-engine teseladb-columns)
 # Modules that D-151 admits with unsafe code for a measured performance gain: their crate denies
-# it and only these files allow it; Miri runs their tests in the gates (scripts/ci.sh).
-UNSAFE_MODULES=(crates/teseladb-lsm/src/skiplist.rs crates/teseladb-lsm/src/shared.rs
+# it and only these files allow it; Miri runs their tests in the gates (scripts/ci.sh). An entry that ends in `/`
+# admits every file under that folder.
+# 026 FR-007, FR-130: the SIMD kernels of the static model, and the math kernels of the graph executor with the
+# instructions of each CPU, under Miri through scripts/miri-embed.sh and scripts/miri-infer.sh.
+UNSAFE_MODULES=(crates/teseladb-embed/src/static_model/kernels/
+  crates/teseladb-infer-math/src/
+  crates/teseladb-lsm/src/skiplist.rs crates/teseladb-lsm/src/shared.rs
   crates/teseladb-lsm/src/art.rs crates/teseladb-lsm/src/sst/lz4.rs
   crates/teseladb-mql/src/simd.rs
   crates/teseladb-search/src/segment/lanes.rs
@@ -283,6 +293,16 @@ check_testkv_not_linked() {
   done
 }
 
+# Whether a file is one of UNSAFE_MODULES or lies under one of its folders.
+in_unsafe_modules() {
+  local m
+  for m in "${UNSAFE_MODULES[@]}"; do
+    [[ $1 == "$m" ]] && return 0
+    [[ $m == */ && $1 == "$m"* ]] && return 0
+  done
+  return 1
+}
+
 check_unsafe_forbidden() {
   local root crate
   for root in crates/*/src/lib.rs crates/*/src/main.rs tools/*/src/lib.rs tools/*/src/main.rs; do
@@ -298,7 +318,7 @@ check_unsafe_forbidden() {
   # The permission only in the admitted modules.
   local f
   while IFS= read -r f; do
-    contains "$f" "${UNSAFE_MODULES[@]}" || finding "$f: allows unsafe code outside the modules of D-151"
+    in_unsafe_modules "$f" || finding "$f: allows unsafe code outside the modules of D-151"
   done < <(grep -rl '^#!\[allow(unsafe_code)\]' crates/*/src tools/*/src 2>/dev/null \
     | grep -vE "^crates/($(IFS='|'; echo "${UNSAFE_CRATES[*]}"))/" | sort)
 }
@@ -331,16 +351,23 @@ check_hot_path_locks() {
   ' "${files[@]}")
 }
 
-# Nothing shared between threads in the crates of the native SQL (025 FR-007): an `Arc`, an atomic type or a channel
-# outside their tests is a finding. A file's tests are what follows its `#[cfg(test)]` at the start of a line.
-check_sql_shard_local() {
-  local crate files=()
-  for crate in "${SQL_CRATES[@]}"; do
-    [[ -d crates/$crate/src ]] || continue
-    while IFS= read -r f; do files+=("$f"); done < <(find "crates/$crate/src" -name '*.rs' | sort)
+# Prints the sources of the given crates, one per line.
+crate_sources() {
+  local crate
+  for crate in "$@"; do
+    rust_sources "crates/$crate/src"
   done
+}
+
+# Nothing shared between threads in the given crates (025 FR-007, 026 FR-007): an `Arc`, an atomic type or a channel
+# outside their tests is a finding. A file's tests are what follows its `#[cfg(test)]` at the start of a line.
+#   check_shard_local <what the crates are> <crate>...
+check_shard_local() {
+  local what=$1 f files=()
+  shift
+  while IFS= read -r f; do files+=("$f"); done < <(crate_sources "$@")
   [[ ${#files[@]} -gt 0 ]] || return 0
-  grep_findings "shared between threads in a crate of the native SQL" < <(awk '
+  grep_findings "shared between threads in $what" < <(awk '
     FNR == 1 { tests = 0 }
     /^#\[cfg\(test\)\]/ { tests = 1 }
     tests { next }
@@ -447,6 +474,14 @@ check_engine_threads() {
   )
 }
 
+# The crates of the embeddings start no thread outside their tests (026 FR-007, FR-130), not even through a builder
+# brought in by name: the work of a job is split over the node's inference threads by the server.
+check_embed_threads() {
+  local f files=()
+  while IFS= read -r f; do files+=("$f"); done < <(crate_sources "${EMBED_CRATES[@]}")
+  grep_findings "a thread of its own in a crate of the embeddings" < <(thread_spawns ${files[@]+"${files[@]}"})
+}
+
 # Every manifest that takes the engine (its dependency names the engine's path) takes it with
 # `default-features = false` and turns on none of ENGINE_FORBIDDEN_FEATURES (023 FR-002). The
 # dependency is written on one line, as every dependency of the workspace is; a table of its own
@@ -503,9 +538,11 @@ check_engine_has_no_git
 check_testkv_not_linked
 check_unsafe_forbidden
 check_hot_path_locks
-check_sql_shard_local
+check_shard_local "a crate of the native SQL" "${SQL_CRATES[@]}"
+check_shard_local "a crate of the embeddings" "${EMBED_CRATES[@]}"
 check_sql_std_hasher
 check_engine_threads
+check_embed_threads
 check_engine_features
 
 [[ $fail -eq 0 ]] || exit 1

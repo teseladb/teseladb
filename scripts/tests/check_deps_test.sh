@@ -395,5 +395,65 @@ printf 'pub type HashMap<K, V, S = H> = std::collections::HashMap<K, V, S>;\n' \
   > "$d/crates/teseladb-columns/src/hash_table.rs"
 expect "the node's maps, other collections, a comment and the file of the aliases" "$d" 0 "^check-deps: OK$"
 
+# The crates of the embeddings and of the graph executor (026 FR-007, FR-130): logic with no I/O on the hot path. Outside
+# their tests they share nothing between threads and start no thread: no lock, `Arc`, atomic type or channel. Unsafe code
+# only in the static model's kernels and in the math kernels, whose crates deny it at their root (D-151).
+EMBED_CRATES=(teseladb-embed teseladb-infer teseladb-infer-ops teseladb-infer-math)
+embed_root() { # CRATE: the root its crate needs
+  case $1 in
+    teseladb-embed | teseladb-infer-math) echo '#![deny(unsafe_code)]' ;;
+    *) echo '#![forbid(unsafe_code)]' ;;
+  esac
+}
+for crate in "${EMBED_CRATES[@]}"; do
+  d=$(fixture "embed-lock-$crate")
+  sql_crate "$d" "$crate" "$(embed_root "$crate")" 'use std::sync::RwLock;'
+  expect "a lock in $crate" "$d" 1 "crates/$crate/src/lib.rs:2: .*\\(a lock in a hot-path crate\\)"
+  for shared in "use std::sync::Arc;" "use std::sync::atomic::AtomicUsize;" "use std::sync::mpsc::Sender;"; do
+    d=$(fixture "embed-shared-$crate-$(tr -c 'a-zA-Z' '-' <<<"$shared")")
+    sql_crate "$d" "$crate" "$(embed_root "$crate")" "$shared"
+    expect "'$shared' in $crate" "$d" 1 \
+      "crates/$crate/src/lib.rs:2: .*\\(shared between threads in a crate of the embeddings\\)"
+  done
+  d=$(fixture "embed-thread-$crate")
+  sql_crate "$d" "$crate" "$(embed_root "$crate")" 'pub fn f() {' '    Builder::new().name("job".into());' '}'
+  expect "a thread of its own in $crate" "$d" 1 \
+    "crates/$crate/src/lib.rs:3: .*\\(a thread of its own in a crate of the embeddings\\)"
+  d=$(fixture "embed-io-$crate")
+  sql_crate "$d" "$crate" "$(embed_root "$crate")" 'use std::fs;'
+  expect "I/O in $crate" "$d" 1 "crates/$crate/src/lib.rs:2: .*\\(forbidden I/O in a logic crate\\)"
+  d=$(fixture "embed-tests-$crate")
+  sql_crate "$d" "$crate" "$(embed_root "$crate")" 'use std::rc::Rc;' '// An Arc would cross cores.' \
+    'pub struct Job(pub Rc<u8>);' '#[cfg(test)]' 'mod tests {' '    use std::sync::Arc;' \
+    '    fn t() { Builder::new().name("t".into()); let _ = Arc::new(1); }' '}'
+  expect "Rc, a comment and a test in $crate" "$d" 0 "^check-deps: OK$"
+done
+d=$(fixture embed-kernels)
+sql_crate "$d" teseladb-embed '#![deny(unsafe_code)]' 'pub mod static_model;'
+mkdir -p "$d/crates/teseladb-embed/src/static_model/kernels"
+printf '#![allow(unsafe_code)]\npub fn f() {}\n' > "$d/crates/teseladb-embed/src/static_model/kernels/neon.rs"
+expect "the static model's kernels allow unsafe code" "$d" 0 "^check-deps: OK$"
+printf '#![allow(unsafe_code)]\npub fn f() {}\n' > "$d/crates/teseladb-embed/src/static_model/pool.rs"
+expect "unsafe code in the static model outside its kernels" "$d" 1 \
+  "crates/teseladb-embed/src/static_model/pool.rs: allows unsafe code outside the modules of D-151"
+d=$(fixture embed-forbid)
+sql_crate "$d" teseladb-embed '#![forbid(unsafe_code)]' 'pub mod static_model;'
+expect "the embeddings crate denies unsafe code at its root" "$d" 1 \
+  "crates/teseladb-embed/src/lib.rs: no #!\\[deny\\(unsafe_code\\)\\]"
+d=$(fixture infer-math-kernels)
+sql_crate "$d" teseladb-infer-math '#![deny(unsafe_code)]' 'pub mod gemm;'
+mkdir -p "$d/crates/teseladb-infer-math/src/gemm"
+printf '#![allow(unsafe_code)]\npub fn f() {}\n' > "$d/crates/teseladb-infer-math/src/gemm/avx2.rs"
+expect "the math kernels allow unsafe code" "$d" 0 "^check-deps: OK$"
+for crate in teseladb-infer teseladb-infer-ops; do
+  d=$(fixture "infer-unsafe-$crate")
+  sql_crate "$d" "$crate" '#![forbid(unsafe_code)]' 'pub mod kernels;'
+  printf '#![allow(unsafe_code)]\npub fn f() {}\n' > "$d/crates/$crate/src/kernels.rs"
+  expect "unsafe code in $crate" "$d" 1 "crates/$crate/src/kernels.rs: allows unsafe code outside the modules of D-151"
+  d=$(fixture "infer-deny-$crate")
+  sql_crate "$d" "$crate" '#![deny(unsafe_code)]'
+  expect "$crate forbids unsafe code at its root" "$d" 1 "crates/$crate/src/lib.rs: no #!\\[forbid\\(unsafe_code\\)\\]"
+done
+
 echo "check_deps_test: $passed passed, $failed failed"
 [[ $failed -eq 0 ]]
