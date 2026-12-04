@@ -3,7 +3,8 @@
 # `<author>/<model>/resolve/<revision>/<file>`, the URL of the file at the pinned revision. Level 1
 # brings the static table in safetensors with its tokenizer; level 2 brings the ONNX graph, its external
 # data and the configuration the importer reads; the two sparse models bring the document model in
-# safetensors (exported to ONNX outside the node, D-234) and the query weight table.
+# safetensors (exported to ONNX outside the node, D-234; the exported graphs are pinned in
+# scripts/embed-exported.sha256) and the query weight table.
 # `scripts/fetch-pinned.sh scripts/embed-weights.sha256` brings them to .tools/embed/, ignored by git,
 # and fails on a SHA-256 that does not match. Nothing is fetched at build or start. Model and author
 # names may appear here (constitution 4.4.0).
