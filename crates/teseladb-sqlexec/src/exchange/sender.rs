@@ -168,9 +168,14 @@ impl ExchangeSender {
         outlet.queue.push_back(frame);
     }
 
-    /// The frames of the rows `bytes` of `chunk` to `partition`, cut so each fits a frame.
+    /// The frames of the rows `bytes` of `chunk` to `partition`, cut so each fits a frame and the whole credit of
+    /// its partition. Over the whole credit only a unit of rows alone may go ([`may_send`]): a frame of several
+    /// units larger than it would never leave, and with units of some hundred bytes and a credit of 512 a sender
+    /// waited for ever (the simulator's `sql_exchange` workload). A partition that granted nothing yet takes each
+    /// unit in a frame of its own, which whatever it grants lets through.
     fn rows(&mut self, partition: usize, chunk: u32, bytes: Vec<u8>) {
-        for run in cut_rows(bytes, self.max_frame_bytes) {
+        let whole = usize::try_from(self.outlets[partition].whole).unwrap_or(usize::MAX);
+        for run in cut_rows(bytes, whole.min(self.max_frame_bytes)) {
             self.frame(partition, chunk, run, false, false);
         }
     }
