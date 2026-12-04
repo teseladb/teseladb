@@ -61,6 +61,7 @@ fn schema() -> SchemaRef {
         Field::new("amount", DataType::Int64, true),
         Field::new("user_and_code", DataType::Int64, true),
         Field::new("user_by_code", DataType::Int64, true),
+        Field::new("country", DataType::Utf8, true),
     ]))
 }
 
@@ -89,13 +90,21 @@ fn batches(schema: &SchemaRef) -> Vec<RecordBatch> {
                 let (user, code) = pair(n);
                 ((user << 16) | code) as i64
             })));
+            let rows_of_batch = rows.clone();
             let dense: ArrayRef = Rc::new(Int64Array::from_iter_values(rows.map(|n| {
                 let (user, code) = pair(n);
                 (user * 8 + code) as i64
             })));
+            // One of two hundred codes of two letters.
+            let countries: ArrayRef =
+                Rc::new(StringArray::from_iter_values(rows_of_batch.map(|n| {
+                    let code = (mix(n ^ 5) >> 40) % 200;
+                    String::from_utf8(vec![b'A' + (code / 26) as u8, b'A' + (code % 26) as u8])
+                        .expect("two letters")
+                })));
             RecordBatch::try_new(
                 Rc::clone(schema),
-                vec![users, devices, codes, amounts, packed, dense],
+                vec![users, devices, codes, amounts, packed, dense, countries],
             )
             .expect("a batch")
         })
@@ -193,4 +202,5 @@ fn main() {
     measure("user_id", &["user_id"], whole, &schema, &batches);
     measure_with("user_id, with a sum", &["user_id"], (whole, true), &schema, &batches);
     measure("device", &["device"], whole, &schema, &batches);
+    measure("country", &["country"], whole, &schema, &batches);
 }
