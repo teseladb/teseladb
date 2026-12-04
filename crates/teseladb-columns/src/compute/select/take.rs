@@ -855,6 +855,10 @@ fn copied_by_length() {
 /// built is two loads and two stores; one of the length of each value is a call a row.
 const SHORT_VALUE: usize = 16;
 
+/// The bytes of the values of a column under which a take copies them first, with [`SHORT_VALUE`] bytes after
+/// the last: a copy of a few bytes for every take.
+const SMALL_COLUMN: usize = 4096;
+
 /// `take` implementation for string arrays
 fn take_bytes<T: ByteArrayType, IndexType: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
     array: &GenericByteArray<T>,
@@ -886,7 +890,19 @@ fn take_bytes<T: ByteArrayType, IndexType: ArrowPrimitiveType, const VALIDATE_IN
             // Room after the last value for a short one copied whole ([`SHORT_VALUE`]).
             values.reserve(capacity + SHORT_VALUE);
 
-            let source = array.value_data();
+            // The values of a small column are copied with room after its last one too, so that each of its
+            // values is short or long by its length alone: which of them had sixteen bytes after it changed
+            // from a row to the next, and a join that took the name of one of ten ranges for each of a million
+            // rows went from 11.8 to 13.3 ns a row (example `nested_loop_floor`).
+            let whole = array.value_data();
+            let padded: Vec<u8>;
+            let source = match whole.len() < SMALL_COLUMN {
+                true => {
+                    padded = [whole, &[0; SHORT_VALUE]].concat();
+                    padded.as_slice()
+                }
+                false => whole,
+            };
             let dst = values.spare_capacity_mut();
             debug_assert!(dst.len() >= capacity + SHORT_VALUE);
             let mut offset = 0;
@@ -2410,6 +2426,19 @@ mod tests {
         // The last values of the column have fewer than sixteen bytes after their start: ten rows a value.
         assert!(by_length <= 100, "{by_length} of 10,000 short values copied by their length");
 
+        // The values of a column of a few bytes, the names of ten ranges, have no sixteen bytes after them
+        // either: they are taken sixteen at once all the same, and none by its length, which would be decided
+        // row by row.
+        let names: Vec<String> = (0..10).map(|n| format!("s{n}")).collect();
+        let column = StringArray::from_iter_values(names.iter());
+        let rows: Vec<u32> = (0..10_000_u32).map(|n| n.wrapping_mul(7_919) % 10).collect();
+        COPIED_BY_LENGTH.with(|values| values.set(0));
+        let taken = take(&column, &UInt32Array::from(rows.clone()), None).unwrap();
+        let taken = taken.as_string::<i32>();
+        assert!(rows.iter().enumerate().all(|(at, &row)| taken.value(at) == names[row as usize]));
+        let by_length = COPIED_BY_LENGTH.with(std::cell::Cell::get);
+        assert_eq!(by_length, 0, "values of a column of twenty bytes copied by their length");
+
         // A longer value is copied by its length, among short ones.
         let long = "a text of more than sixteen bytes";
         let column = StringArray::from(vec!["a", long, "b", long, "c"]);
@@ -2418,8 +2447,8 @@ mod tests {
         let taken = take(&column, &indices, None).unwrap();
         let expected = StringArray::from(vec![long, "a", long, "b", long, "c", "c"]);
         assert_eq!(taken.as_string::<i32>(), &expected);
-        // The three long ones, and "c", the last value of its column.
-        assert_eq!(COPIED_BY_LENGTH.with(std::cell::Cell::get), 5);
+        // The three long ones: "c", the last value of its small column, has its sixteen bytes too.
+        assert_eq!(COPIED_BY_LENGTH.with(std::cell::Cell::get), 3);
     }
 
     #[test]
