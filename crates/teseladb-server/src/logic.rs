@@ -462,7 +462,7 @@ impl NodeLogic {
             archive: crate::node_versions::ArchiveFlags::default(),
             inference: crate::node_versions::inference(
                 &[],
-                crate::node_versions::DEFAULT_MODEL_MEMORY_BYTES,
+                crate::cli::EmbedOpts::default().model_memory_bytes,
             ),
             inference_op: None,
             builtins: Vec::new(),
@@ -3107,7 +3107,7 @@ mod tests {
         let row = ListedModel { name: name.to_owned(), version: 1, sha256: [3; 32], builtin: true };
         let carries = crate::node_versions::inference(
             std::slice::from_ref(&row),
-            crate::node_versions::DEFAULT_MODEL_MEMORY_BYTES,
+            crate::cli::EmbedOpts::default().model_memory_bytes,
         );
         let entry = teseladb_meta::embedding_models::ModelEntry {
             name: name.to_owned(),

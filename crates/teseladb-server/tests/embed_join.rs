@@ -21,7 +21,7 @@ use teseladb_meta::group0::JOIN_REFUSED;
 #[cfg(target_os = "linux")]
 use teseladb_server::node::NodeConfig;
 #[cfg(target_os = "linux")]
-use teseladb_server::node_versions::{DEFAULT_MODEL_MEMORY_BYTES, inference};
+use teseladb_server::node_versions::inference;
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -33,7 +33,12 @@ fn main() {
         &[
             ("founder", |a| NodeConfig { builtin_models: vec![builtin()], ..config(a, carries()) }),
             ("carrier", |a| config(a, carries())),
-            ("bare", |a| config(a, inference(&[], DEFAULT_MODEL_MEMORY_BYTES))),
+            ("bare", |a| {
+                config(
+                    a,
+                    inference(&[], teseladb_server::cli::EmbedOpts::default().model_memory_bytes),
+                )
+            }),
             ("no_static", |a| {
                 let mut i = carries();
                 i.executors.remove(teseladb_embed::executor::STATIC_NAME);
@@ -66,7 +71,7 @@ fn config(a: &teseladb_server::procs::NodeArgs, inference: NodeInference) -> Nod
 #[cfg(target_os = "linux")]
 fn carries() -> NodeInference {
     let row = ListedModel { name: MODEL.to_owned(), version: 1, sha256: SHA, builtin: true };
-    inference(&[row], DEFAULT_MODEL_MEMORY_BYTES)
+    inference(&[row], teseladb_server::cli::EmbedOpts::default().model_memory_bytes)
 }
 
 #[cfg(target_os = "linux")]

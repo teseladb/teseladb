@@ -311,6 +311,9 @@ pub fn node_config(o: &StartOpts) -> NodeConfig {
         )
         .with_l0_trigger_from(std::env::var(teseladb_lsm::L0_TRIGGER_ENV).ok().as_deref())
         .with_l0_down_from(std::env::var(teseladb_lsm::L0_DOWN_ENV).ok().as_deref()),
+        // The node announces as its memory of models what `--embed-model-memory-bytes` gives
+        // (026 FR-014).
+        inference: node_versions::inference(&[], o.embed.model_memory_bytes),
         ..NodeConfig::default()
     }
 }

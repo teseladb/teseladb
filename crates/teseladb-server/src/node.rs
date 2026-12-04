@@ -418,7 +418,7 @@ impl Default for NodeConfig {
             startup_log: StartupLog::default(),
             inference: crate::node_versions::inference(
                 &[],
-                crate::node_versions::DEFAULT_MODEL_MEMORY_BYTES,
+                crate::cli::EmbedOpts::default().model_memory_bytes,
             ),
             builtin_models: Vec::new(),
         }

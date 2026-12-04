@@ -260,6 +260,19 @@ fn the_embedding_options_from_the_command_line_or_the_file() {
     assert_eq!(o.embed.step_tokens, 64);
 }
 
+/// The node announces as its free memory of models what `--embed-model-memory-bytes` gives, its
+/// default without it (026 FR-014, `data-model.md` §12).
+#[test]
+fn the_announced_model_memory_follows_the_option() {
+    let free = |args: &str| {
+        let o = with_file(args, "").unwrap();
+        teseladb_server::node_config(&o).inference.model_memory_free
+    };
+    assert_eq!(free("start --embed-model-memory-bytes 1G"), 1 << 30);
+    assert_eq!(free("start --embed-model-memory-bytes 16M"), 16 << 20);
+    assert_eq!(free("start"), teseladb_server::cli::EmbedOpts::default().model_memory_bytes);
+}
+
 /// Each limit is a usage error that names the option, its value and its range; the edges pass.
 #[test]
 fn the_embedding_options_out_of_their_limits_are_usage_errors() {
