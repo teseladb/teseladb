@@ -172,6 +172,10 @@ const ROWS: &[Row] = &[
     // The cluster's archive key (025 FR-066): a change of the cluster's settings, which
     // clusterAdmin (through clusterManager) holds.
     ("archiveRotateKey", On::Cluster, &[A::SetClusterParameter]),
+    // The catalog of embedding models (026 FR-109): TeselaDB's own actions on the cluster.
+    ("loadEmbeddingModel", On::Cluster, &[A::ManageEmbeddingModels]),
+    ("dropEmbeddingModel", On::Cluster, &[A::ManageEmbeddingModels]),
+    ("listEmbeddingModels", On::Cluster, &[A::ListEmbeddingModels]),
     ("top", On::Cluster, &[A::Top]),
     ("shardingState", On::Cluster, &[A::ShardingState]),
     ("replSetGetStatus", On::Cluster, &[A::ReplSetGetStatus]),
