@@ -18,7 +18,7 @@ use teseladb_columns::array::{ArrayRef, Float64Array, Int64Array, StringArray};
 use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef};
 use teseladb_columns::record_batch::RecordBatch;
 use teseladb_sqlexec::driver::{Driver, Node};
-use teseladb_sqlexec::join::{BuildSide, HashJoin, JoinType};
+use teseladb_sqlexec::join::{BoundsTracker, BuildSide, HashJoin, JoinType};
 use teseladb_sqlexec::operator::{OPERATOR_MEMORY_LIMIT, StatementEnv};
 use teseladb_sqlexec::source::BatchSource;
 
@@ -96,6 +96,26 @@ fn measure(name: &str, probe: &[RecordBatch], build: &[RecordBatch], limit: usiz
     println!("   {name:<44} {best:7.2} ns a row   {:6.0} ms   {said}", best * EVENTS as f64 / 1e6);
 }
 
+/// Takes the bounds of the first column of `build`, the keys of a build side, and says what a build row took.
+fn measure_bounds(name: &str, build: &[RecordBatch]) {
+    let key = build[0].schema().field(0).clone();
+    let rows: usize = build.iter().map(RecordBatch::num_rows).sum();
+    let mut best = f64::MAX;
+    for _ in 0..3 {
+        let mut tracker =
+            BoundsTracker::try_new(vec![key.name().clone()], &[key.data_type().clone()])
+                .expect("a tracker");
+        let start = Instant::now();
+        for batch in build {
+            tracker.add(&[Rc::clone(batch.column(0))]).expect("taken");
+        }
+        let bounds = tracker.bounds().expect("bounds");
+        assert!(bounds[0].low.is_some());
+        best = best.min(start.elapsed().as_nanos() as f64 / rows as f64);
+    }
+    println!("   {name:<44} {best:7.2} ns a build row   {:6.0} ms", best * rows as f64 / 1e6);
+}
+
 fn main() {
     let events = schema(&[("user_id", DataType::Int64), ("amount", DataType::Float64)]);
     let by_user = batches(&events, EVENTS, |rows| {
@@ -138,4 +158,5 @@ fn main() {
     measure("five million sessions, 100 MiB", &by_session, &sessions, OPERATOR_MEMORY_LIMIT);
     measure("five million sessions, 32 MiB", &by_session, &sessions, 32 << 20);
     measure("five million sessions, 8 MiB", &by_session, &sessions, 8 << 20);
+    measure_bounds("the bounds of the keys of five million sessions", &sessions);
 }
