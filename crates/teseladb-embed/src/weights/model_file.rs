@@ -1,9 +1,10 @@
 //! The reader of the model file (`contracts/model-catalog.md`, 026 FR-011, FR-013, FR-016, FR-119).
 //!
 //! It reads over a borrowed byte slice, the projection of the file in memory, and checks the whole file before it
-//! hands out anything: the header, the closing SHA-256, the descriptor, the tensor table, that every tensor lies
-//! aligned inside the file without overlapping another, that the bytes no tensor covers are zero, and the executor's
-//! own rules ([`crate::executor`]). A tensor is a view of the slice and its weights are never copied; the graph
+//! hands out anything, in this order: the header, the descriptor, the tensor table, the executor's own rules
+//! ([`crate::executor`]) on what the descriptor and the table declare, the closing SHA-256, and last that every tensor
+//! lies aligned inside the file without overlapping another and that the bytes no tensor covers are zero. A declared
+//! shape the executor does not take is refused before a byte of the weights is read. A tensor is a view of the slice and its weights are never copied; the graph
 //! section goes out as a borrowed slice for the executor `graph`, whose own checks (`contracts/graph-runtime.md`) run
 //! when the node prepares the model. What it reserves is bounded by the limits of the format: the table of at most
 //! [`MAX_TENSORS`] entries and the descriptor's parameters.
@@ -372,9 +373,6 @@ impl<'a> ModelFile<'a> {
     pub fn parse(data: &'a [u8]) -> Result<ModelFile<'a>, ModelFileError> {
         let layout = check_header(data)?;
         let (body, digest) = data.split_at(layout.body_end);
-        if teseladb_hash::sha256(body) != digest {
-            return Err(ModelFileError::DigestMismatch);
-        }
         let digest: &'a [u8; DIGEST_LEN] =
             digest.try_into().map_err(|_| ModelFileError::Truncated { len: data.len() })?;
         let descriptor_end = HEADER_LEN + layout.descriptor_len;
@@ -383,10 +381,15 @@ impl<'a> ModelFile<'a> {
         let executor = Executor::from_name(descriptor.executor)
             .ok_or_else(|| ModelFileError::UnknownExecutor(descriptor.executor.to_owned()))?;
         let graph = &body[descriptor_end..table_start];
-        let (tensors, table_end) = read_table(body, table_start, layout.tensor_count)?;
-        check_names(&tensors)?;
-        check_placement(body, table_end, &tensors)?;
-        executor.check(&descriptor, graph, &tensors)?;
+        let (entries, table_end) = read_table(body, table_start, layout.tensor_count)?;
+        check_names(&entries)?;
+        // What the descriptor and the table declare is checked before hashing the file, so that a declared shape
+        // the executor does not take is refused without reading the weights.
+        executor.check(&descriptor, graph, &entries)?;
+        if teseladb_hash::sha256(body) != *digest {
+            return Err(ModelFileError::DigestMismatch);
+        }
+        let tensors = place(body, table_end, &entries)?;
         Ok(ModelFile { descriptor, executor, graph, tensors, digest })
     }
 
@@ -477,13 +480,22 @@ fn table_field<T>(v: Option<T>) -> Result<T, ModelFileError> {
     v.ok_or(ModelFileError::TensorTableTruncated)
 }
 
-/// Reads the table, which starts at `start` of `body`, and gives its tensors and where it ends. A tensor's place is
-/// checked against the end of the table later.
+/// An entry of the tensor table, before its place in the file is checked.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Entry<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) dtype: DType,
+    pub(crate) shape: Shape,
+    pub(crate) offset: u64,
+    pub(crate) len: u64,
+}
+
+/// Reads the table, which starts at `start` of `body`, and gives its entries and where it ends.
 fn read_table<'a>(
     body: &'a [u8],
     start: usize,
     count: u32,
-) -> Result<(Vec<Tensor<'a>>, usize), ModelFileError> {
+) -> Result<(Vec<Entry<'a>>, usize), ModelFileError> {
     let count = usize::try_from(count).map_err(|_| ModelFileError::TensorTableTruncated)?;
     let mut c = Cursor::new(&body[start..]);
     // Every entry takes at least MIN_TABLE_ENTRY bytes: a count the space cannot hold reserves nothing.
@@ -517,17 +529,12 @@ fn read_table<'a>(
         if offset % TENSOR_ALIGN != 0 {
             return Err(ModelFileError::UnalignedOffset(name.to_owned()));
         }
-        let bytes = offset
-            .checked_add(len)
-            .and_then(|end| Some(usize::try_from(offset).ok()?..usize::try_from(end).ok()?))
-            .and_then(|range| body.get(range))
-            .ok_or_else(|| ModelFileError::TensorOutOfBounds(name.to_owned()))?;
-        out.push(Tensor { name, dtype, shape, offset, bytes });
+        out.push(Entry { name, dtype, shape, offset, len });
     }
     Ok((out, start + c.pos()))
 }
 
-fn check_names(tensors: &[Tensor<'_>]) -> Result<(), ModelFileError> {
+fn check_names(tensors: &[Entry<'_>]) -> Result<(), ModelFileError> {
     let mut names: Vec<&str> = tensors.iter().map(|t| t.name).collect();
     names.sort_unstable();
     match names.windows(2).find(|w| w[0] == w[1]) {
@@ -536,23 +543,39 @@ fn check_names(tensors: &[Tensor<'_>]) -> Result<(), ModelFileError> {
     }
 }
 
-/// Checks that every tensor lies after the table, that no two overlap and that the bytes between them are zero.
-fn check_placement(
-    body: &[u8],
+/// Gives each entry its bytes, after checking that every tensor lies between the end of the table and the digest,
+/// that no two overlap and that the bytes between them are zero.
+fn place<'a>(
+    body: &'a [u8],
     table_end: usize,
-    tensors: &[Tensor<'_>],
-) -> Result<(), ModelFileError> {
-    let mut order: Vec<&Tensor<'_>> = tensors.iter().collect();
+    entries: &[Entry<'a>],
+) -> Result<Vec<Tensor<'a>>, ModelFileError> {
+    let mut tensors = Vec::with_capacity(entries.len());
+    for e in entries {
+        let range = e
+            .offset
+            .checked_add(e.len)
+            .and_then(|end| Some(usize::try_from(e.offset).ok()?..usize::try_from(end).ok()?))
+            .filter(|range| range.start >= table_end)
+            .ok_or_else(|| ModelFileError::TensorOutOfBounds(e.name.to_owned()))?;
+        let bytes =
+            body.get(range).ok_or_else(|| ModelFileError::TensorOutOfBounds(e.name.to_owned()))?;
+        tensors.push(Tensor {
+            name: e.name,
+            dtype: e.dtype,
+            shape: e.shape,
+            offset: e.offset,
+            bytes,
+        });
+    }
+    let mut order: Vec<&Tensor<'a>> = tensors.iter().collect();
     order.sort_unstable_by_key(|t| (t.offset, t.bytes.len()));
     let mut cursor = table_end;
-    let mut previous: Option<&Tensor<'_>> = None;
+    let mut previous: Option<&Tensor<'a>> = None;
     for t in order {
-        // `read_table` checked that the tensor lies inside the body, so its offset fits in a usize.
+        // The loop above checked that the tensor lies inside the body, so its offset fits in a usize.
         let start = usize::try_from(t.offset)
             .map_err(|_| ModelFileError::TensorOutOfBounds(t.name.to_owned()))?;
-        if start < table_end {
-            return Err(ModelFileError::TensorOutOfBounds(t.name.to_owned()));
-        }
         if start < cursor {
             let first = previous.map_or_else(String::new, |p| p.name.to_owned());
             return Err(ModelFileError::TensorsOverlap { first, second: t.name.to_owned() });
@@ -561,7 +584,8 @@ fn check_placement(
         cursor = start + t.bytes.len();
         previous = Some(t);
     }
-    check_zero(body, cursor, body.len())
+    check_zero(body, cursor, body.len())?;
+    Ok(tensors)
 }
 
 fn check_zero(body: &[u8], from: usize, to: usize) -> Result<(), ModelFileError> {

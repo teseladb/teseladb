@@ -9,7 +9,7 @@
 
 use crate::weights::descriptor::{Descriptor, Kind, Level, ParamValue};
 use crate::weights::format::DType;
-use crate::weights::model_file::{ModelFileError, Tensor};
+use crate::weights::model_file::{Entry, ModelFileError};
 
 /// Name of the executor of the static model.
 pub const STATIC_NAME: &str = "static";
@@ -170,7 +170,7 @@ impl Executor {
         self,
         d: &Descriptor<'_>,
         graph: &[u8],
-        tensors: &[Tensor<'_>],
+        tensors: &[Entry<'_>],
     ) -> Result<(), ModelFileError> {
         if d.level != self.level() {
             return Err(ModelFileError::ExecutorLevelMismatch {
@@ -246,28 +246,28 @@ impl Executor {
     }
 
     /// Every tensor is one the executor defines, with its type and rank, and none it needs is missing.
-    fn check_tensor_set(self, tensors: &[Tensor<'_>]) -> Result<(), ModelFileError> {
+    fn check_tensor_set(self, tensors: &[Entry<'_>]) -> Result<(), ModelFileError> {
         for t in tensors {
-            match self.tensors().iter().find(|s| s.name == t.name()) {
+            match self.tensors().iter().find(|s| s.name == t.name) {
                 Some(spec) => {
-                    if t.dtype() != spec.dtype {
+                    if t.dtype != spec.dtype {
                         return Err(ModelFileError::TensorTypeMismatch(spec.name));
                     }
-                    if t.shape().rank() != spec.rank {
+                    if t.shape.rank() != spec.rank {
                         return Err(ModelFileError::TensorShapeMismatch(spec.name));
                     }
                 }
-                None if self == Executor::Graph && is_graph_weight(t.name()) => {}
-                None => return Err(ModelFileError::UnexpectedTensor(t.name().to_owned())),
+                None if self == Executor::Graph && is_graph_weight(t.name) => {}
+                None => return Err(ModelFileError::UnexpectedTensor(t.name.to_owned())),
             }
         }
         for spec in self.tensors() {
-            if !tensors.iter().any(|t| t.name() == spec.name) {
+            if !tensors.iter().any(|t| t.name == spec.name) {
                 return Err(ModelFileError::MissingTensor(spec.name));
             }
         }
         // The vocabulary is a search structure of at least one byte.
-        if find(tensors, TENSOR_VOCABULARY).is_some_and(|t| t.bytes().is_empty()) {
+        if find(tensors, TENSOR_VOCABULARY).is_some_and(|t| t.len == 0) {
             return Err(ModelFileError::TensorShapeMismatch(TENSOR_VOCABULARY));
         }
         Ok(())
@@ -278,14 +278,14 @@ fn is_graph_weight(name: &str) -> bool {
     name.len() > GRAPH_WEIGHT_PREFIX.len() && name.starts_with(GRAPH_WEIGHT_PREFIX)
 }
 
-fn find<'t, 'a>(tensors: &'t [Tensor<'a>], name: &str) -> Option<&'t Tensor<'a>> {
-    tensors.iter().find(|t| t.name() == name)
+fn find<'t, 'a>(tensors: &'t [Entry<'a>], name: &str) -> Option<&'t Entry<'a>> {
+    tensors.iter().find(|t| t.name == name)
 }
 
 /// The rows of the table are `[vocabulary, dimensions]` and there is one weight per row.
-fn check_static_shapes(d: &Descriptor<'_>, tensors: &[Tensor<'_>]) -> Result<(), ModelFileError> {
+fn check_static_shapes(d: &Descriptor<'_>, tensors: &[Entry<'_>]) -> Result<(), ModelFileError> {
     let dims = |name: &'static str| {
-        find(tensors, name).map(|t| t.shape().dims()).ok_or(ModelFileError::MissingTensor(name))
+        find(tensors, name).map(|t| t.shape.dims()).ok_or(ModelFileError::MissingTensor(name))
     };
     let rows_and_cols = dims(TENSOR_EMBEDDINGS)?;
     let (rows, cols) = (rows_and_cols[0], rows_and_cols[1]);

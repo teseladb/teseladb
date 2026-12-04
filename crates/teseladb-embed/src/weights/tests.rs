@@ -721,10 +721,20 @@ fn rejects_a_static_vocabulary_over_its_limit() {
     let mut raw = Raw::static_model();
     raw.desc.dimensions = 1;
     raw.desc.matryoshka = vec![];
+    // The table declares the rows and their length; the file does not hold them, because the declared shape is
+    // refused before the reader hashes or places a byte of the weights.
     let rows = 1_000_001u64;
-    raw.tensors[0] = tensor(executor::TENSOR_EMBEDDINGS, DType::I8, &[rows, 1], vec![0; 1_000_001]);
-    raw.tensors[1] = tensor(executor::TENSOR_TOKEN_WEIGHTS, DType::U8, &[rows], vec![1; 1_000_001]);
+    raw.tensors[0] = tensor(executor::TENSOR_EMBEDDINGS, DType::I8, &[rows, 1], vec![]);
+    raw.tensors[0].len = Some(rows);
+    raw.tensors[1] = tensor(executor::TENSOR_TOKEN_WEIGHTS, DType::U8, &[rows], vec![]);
+    raw.tensors[1].len = Some(rows);
     assert!(matches!(reject_raw(&raw), ModelFileError::VocabularyTooLarge { rows: 1_000_001, .. }));
+    // At the limit the shape passes, and the missing bytes are what the file is refused for.
+    raw.tensors[0].dims = vec![1_000_000, 1];
+    raw.tensors[0].len = Some(1_000_000);
+    raw.tensors[1].dims = vec![1_000_000];
+    raw.tensors[1].len = Some(1_000_000);
+    assert!(matches!(reject_raw(&raw), ModelFileError::TensorOutOfBounds(_)));
 }
 
 #[test]
