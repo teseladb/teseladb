@@ -18,9 +18,11 @@ use crate::command::snapshot_codec::{
 use crate::command::{Group0Command, NodeAddrs, NodeState};
 use crate::ddl_log::{DdlChange, DdlLog};
 use crate::descriptors::RangeIndex;
-use crate::embedding_models::{EmbeddingModels, ModelError, ModelKey, StateChange};
+use crate::embedding_models::{
+    EmbeddingModels, JoinGap, ModelError, ModelKey, NodeInference, StateChange,
+};
 use crate::enroll_tokens::{EnrollTokens, TokenError};
-use crate::indexes::{IndexEntry, Indexes};
+use crate::indexes::{IndexCommand, IndexEntry, Indexes};
 use crate::meta2::{Meta1, Meta2Range};
 use crate::request::Requests;
 use crate::security::{Principal, Security, SecurityError};
@@ -79,6 +81,36 @@ pub const SNAPSHOT_VERSION_WITHOUT_RELOCATIONS: u8 = 11;
 pub const SNAPSHOT_VERSION_WITHOUT_DB_MARKS: u8 = 10;
 /// Group of Group 0.
 pub const GROUP0: GroupId = GroupId(0);
+
+/// The first word of the refusal of a join by what the node lacks of the catalog of embedding models (026 FR-017): the
+/// joining node stops at it, since asking again changes nothing.
+pub const JOIN_REFUSED: &str = "EmbeddingModelsLacking";
+
+/// The refusal of a join for `gaps` (026 FR-017), [`JOIN_REFUSED`] and what the node lacks; empty without gaps.
+#[must_use]
+pub fn join_refusal(gaps: &[JoinGap]) -> String {
+    if gaps.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = gaps
+        .iter()
+        .map(|g| match g {
+            JoinGap::Model(k) => format!("the built-in model {} version {}", k.name, k.version),
+            JoinGap::Executor { name, operator_set: 0 } => format!("the executor {name}"),
+            JoinGap::Executor { name, operator_set } => {
+                format!("the executor {name} with operator set {operator_set}")
+            }
+            JoinGap::Tokenizer { tokenizer, version } => {
+                format!("the tokenizer {tokenizer} version {version}")
+            }
+            JoinGap::Chunker(v) => format!("the chunker version {v}"),
+            JoinGap::Memory { needed, free } => format!(
+                "memory of models: the loaded models need {needed} bytes and the node has {free}"
+            ),
+        })
+        .collect();
+    format!("{JOIN_REFUSED}: the node lacks {}", parts.join("; "))
+}
 
 /// A node of the cluster.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -645,6 +677,14 @@ impl Group0Sm {
         Ok(Group0Result::Ok)
     }
 
+    /// What a node that announces `inference` would lack to join the cluster (026 FR-014, FR-017): the built-in
+    /// models of the catalog, the executors and operator sets of its models, the tokenizer and chunker versions its
+    /// indexes pin and the memory of its loaded models. Group 0's leader refuses a join with any.
+    #[must_use]
+    pub fn join_gaps(&self, inference: &NodeInference) -> Vec<JoinGap> {
+        self.embedding_models.join_gaps(inference)
+    }
+
     /// The nodes that are not removed, whose announcements the catalog of embedding models reads (026 FR-012).
     fn live_nodes(&self) -> Vec<NodeId> {
         self.nodes.values().filter(|n| n.state != NodeState::Removed).map(|n| n.id).collect()
@@ -661,6 +701,62 @@ impl Group0Sm {
             .set_state(model, change, &live)
             .map(|()| Group0Result::Ok)
             .map_err(Group0Error::EmbeddingModel)
+    }
+
+    /// `SetNodeInference` (kind 60): what a node that is not removed announces of its inference (026 FR-012, FR-014).
+    fn set_node_inference(
+        &mut self,
+        node: NodeId,
+        inference: &NodeInference,
+    ) -> Result<Group0Result, Group0Error> {
+        if !self.nodes.get(&node).is_some_and(|n| n.state != NodeState::Removed) {
+            return Err(Group0Error::NoSuchNode);
+        }
+        self.embedding_models.announce(node, inference.clone());
+        Ok(Group0Result::Ok)
+    }
+
+    /// A command on the indexes (kind 41). A search index that pins a model of the catalog of embedding models pins it
+    /// in this same entry, and the pin of the definition it replaces or drops goes (026 FR-017): a model it cannot
+    /// pin refuses the whole command.
+    fn apply_indexes(
+        &mut self,
+        index: u64,
+        mark: Option<teseladb_hlc::Hlc>,
+        c: &IndexCommand,
+    ) -> Result<Group0Result, Group0Error> {
+        let pin = c
+            .pinned_model()
+            .map(|m| m.check(&self.embedding_models))
+            .transpose()
+            .map_err(Group0Error::EmbeddingModel)?;
+        let unpinned = self.indexes.unpinned_by(c);
+        let ddl = crate::ddl_log::index_changes(&self.catalog, &self.indexes, c);
+        let touched = self.indexes.collection_of(c);
+        let live: BTreeSet<u32> = self.catalog.collections.values().map(|e| e.id).collect();
+        let r = self
+            .indexes
+            .apply(c, |id| live.contains(&id))
+            .map_err(catalog_error)
+            .map(|entry| entry.map_or(Group0Result::Ok, Group0Result::Index));
+        if r.is_ok() {
+            if let Some(id) = unpinned {
+                self.embedding_models.unpin(id);
+            }
+            let created = match c {
+                IndexCommand::CreateSearch { id, .. } => Some(*id),
+                _ => unpinned,
+            };
+            if let (Some(id), Some((key, p))) = (created, pin) {
+                // Checked above: the model is `READY`.
+                self.embedding_models.pin(&key, id, p).map_err(Group0Error::EmbeddingModel)?;
+            }
+        }
+        if let (Some(collection), Ok(_)) = (touched, &r) {
+            self.index_changes.note(collection, index);
+        }
+        self.record_ddl(mark, &r, ddl);
+        r
     }
 
     /// `CreateTenant`: a valid name no tenant has, with the next number.
@@ -824,9 +920,10 @@ impl Group0Sm {
             {
                 Err(Group0Error::NotEveryNodeRunsIt)
             }
-            // A node of format 28 does not decode kinds 57 and 58 (026 FR-012): their proposer asks first.
+            // A node of format 28 does not decode kinds 57, 58 and 60 (026 FR-012): their proposer asks first.
             Group0Command::RegisterEmbeddingModel(_)
             | Group0Command::SetEmbeddingModelState { .. }
+            | Group0Command::SetNodeInference { .. }
                 if !crate::node_versions::all_run(self, SNAPSHOT_VERSION) =>
             {
                 Err(Group0Error::NotEveryNodeRunsIt)
@@ -840,6 +937,9 @@ impl Group0Sm {
             }
             Group0Command::SetEmbeddingModelState { model, change } => {
                 self.set_model_state(model, *change)
+            }
+            Group0Command::SetNodeInference { node, inference } => {
+                self.set_node_inference(*node, inference)
             }
             Group0Command::SplitRangeTo { group, at, core } => {
                 let capped = self.capped_collections();
@@ -874,6 +974,10 @@ impl Group0Sm {
             Group0Command::Catalog(c) => {
                 let ddl = crate::ddl_log::catalog_changes(&self.catalog, c);
                 if let CatalogCommand::Purged { id } = c {
+                    // The pins of its search indexes go with them (026 FR-017).
+                    for search in self.indexes.search_ids_of(*id) {
+                        self.embedding_models.unpin(search);
+                    }
                     self.indexes.forget_collection(*id);
                 }
                 let r = Arc::make_mut(&mut self.catalog)
@@ -883,21 +987,14 @@ impl Group0Sm {
                 self.record_ddl(mark, &r, ddl);
                 r
             }
-            Group0Command::Indexes(c) => {
-                let ddl = crate::ddl_log::index_changes(&self.catalog, &self.indexes, c);
-                let touched = self.indexes.collection_of(c);
-                let live: BTreeSet<u32> = self.catalog.collections.values().map(|e| e.id).collect();
-                let r = self
-                    .indexes
-                    .apply(c, |id| live.contains(&id))
-                    .map_err(catalog_error)
-                    .map(|entry| entry.map_or(Group0Result::Ok, Group0Result::Index));
-                if let (Some(collection), Ok(_)) = (touched, &r) {
-                    self.index_changes.note(collection, index);
-                }
-                self.record_ddl(mark, &r, ddl);
-                r
+            // An index that pins a model goes only into a snapshot every node reads (026 FR-017).
+            Group0Command::Indexes(c)
+                if c.pinned_model().is_some()
+                    && !crate::node_versions::all_run(self, SNAPSHOT_VERSION) =>
+            {
+                Err(Group0Error::NotEveryNodeRunsIt)
             }
+            Group0Command::Indexes(c) => self.apply_indexes(index, mark, c),
             Group0Command::Security(ops) => {
                 // What undoes the batch, read before it applies, kept once it applied.
                 let undo = mark.map(|_| crate::security_log::undo_of(&self.security, ops));
@@ -1132,6 +1229,8 @@ impl Group0Sm {
         }
         if version > SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS {
             self.embedding_models.encode(&mut e);
+            // The models the search indexes pin (026 FR-017).
+            self.indexes.encode_models(&mut e);
         }
         e.finish()
     }
@@ -1265,6 +1364,7 @@ impl Group0Sm {
         }
         if version > SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS {
             sm.embedding_models = Box::new(EmbeddingModels::decode(&mut d)?);
+            sm.indexes.decode_models(&mut d)?;
         }
         d.finish()?;
         Ok(sm)

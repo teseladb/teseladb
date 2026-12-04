@@ -5,7 +5,7 @@ use teseladb_types::{DecodeError, Decoder, Encoder, GroupId, NodeId};
 
 use crate::catalog::CatalogCommand;
 use crate::clustertime_keys::SealedKey;
-use crate::embedding_models::{ModelEntry, ModelKey, StateChange};
+use crate::embedding_models::{ModelEntry, ModelKey, NodeInference, StateChange};
 use crate::enroll_tokens::{
     EnrollToken, SECRET_HASH_LEN, TOKEN_ID_LEN, decode_token, decode_use, encode_token,
 };
@@ -98,6 +98,8 @@ pub mod kind {
     pub const REGISTER_EMBEDDING_MODEL: u16 = 57;
     /// [`super::Group0Command::SetEmbeddingModelState`].
     pub const SET_EMBEDDING_MODEL_STATE: u16 = 58;
+    /// [`super::Group0Command::SetNodeInference`]. Kind 59 is `SetEmbeddingProvider` (026 FR-062).
+    pub const SET_NODE_INFERENCE: u16 = 60;
 }
 
 /// Addresses, name and cores of a node.
@@ -452,6 +454,14 @@ pub enum Group0Command {
         /// The change.
         change: StateChange,
     },
+    /// What node `node` announces of its inference (026 `data-model.md` §12, kind 60), in place of what it announced
+    /// before ([`crate::embedding_models::EmbeddingModels::announce`]).
+    SetNodeInference {
+        /// The node.
+        node: NodeId,
+        /// What it announces.
+        inference: Box<NodeInference>,
+    },
 }
 
 /// A setting of [`Group0Command::SetSettings`].
@@ -566,6 +576,7 @@ impl Group0Command {
             Group0Command::SetTenantAccess { .. } => kind::SET_TENANT_ACCESS,
             Group0Command::RegisterEmbeddingModel(_) => kind::REGISTER_EMBEDDING_MODEL,
             Group0Command::SetEmbeddingModelState { .. } => kind::SET_EMBEDDING_MODEL_STATE,
+            Group0Command::SetNodeInference { .. } => kind::SET_NODE_INFERENCE,
         }
     }
 
@@ -650,6 +661,10 @@ impl Group0Command {
             }
             Group0Command::SetEmbeddingModelState { model, change } => {
                 crate::embedding_models::put_change(&mut e, model, *change);
+            }
+            Group0Command::SetNodeInference { node, inference } => {
+                e.u64(node.0);
+                crate::embedding_models::put_inference(&mut e, inference);
             }
             Group0Command::HandoffMeta2 { ranges } => {
                 e.var(ranges.len() as u64);
@@ -852,6 +867,10 @@ impl Group0Command {
                 let (model, change) = crate::embedding_models::get_change(&mut d)?;
                 Group0Command::SetEmbeddingModelState { model, change }
             }
+            kind::SET_NODE_INFERENCE => Group0Command::SetNodeInference {
+                node: NodeId(d.u64()?),
+                inference: Box::new(crate::embedding_models::get_inference(&mut d)?),
+            },
             kind::SECURITY => Group0Command::Security(decode_ops(&mut d)?),
             kind::ADD_CLUSTER_TIME_KEY => Group0Command::AddClusterTimeKey {
                 key: SealedKey::decode(&mut d)?,

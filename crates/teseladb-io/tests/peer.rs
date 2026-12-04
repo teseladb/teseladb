@@ -2,6 +2,7 @@
 //! 16 MiB limits, unknown `kind`, flags, compression and damaged payloads.
 #![cfg(target_os = "linux")]
 
+use teseladb_io::handshake::JoinRequest;
 use teseladb_io::peer::{
     EnrollAccepted, EnrollRequest, FLAG_DEFLATE, FrameError, GroupHeartbeat, GroupHeartbeatResp,
     HEADER_LEN, Hello, JoinAccepted, MAX_FRAME_LEN, PROTOCOL_VERSION, PeerMsg, RAFT_CHUNK_KIND,
@@ -127,13 +128,23 @@ fn all() -> Vec<PeerMsg> {
             total_bytes: 1 << 41,
             ops: 1_200,
         },
-        PeerMsg::JoinRequest {
+        PeerMsg::JoinRequest(Box::new(JoinRequest {
             name: "n4".into(),
             peer_addr: "a".into(),
             http_addr: "b".into(),
             native_addr: "c".into(),
             cores: 0,
-        },
+            inference: Vec::new(),
+        })),
+        // 026 T082: with what the joining node announces of its inference.
+        PeerMsg::JoinRequest(Box::new(JoinRequest {
+            name: "n5".into(),
+            peer_addr: "a".into(),
+            http_addr: "b".into(),
+            native_addr: "c".into(),
+            cores: 2,
+            inference: vec![0, 1, 2, 255],
+        })),
         PeerMsg::JoinResponse(Ok(JoinAccepted {
             node_id: NodeId(4),
             cluster_id: [1; 16],
@@ -184,7 +195,8 @@ fn every_kind_round_trips() {
         assert_eq!(decode_frame(&f), Ok(Some((m.clone(), f.len()))), "{m:?}");
         kinds.insert(m.kind());
     }
-    assert_eq!(kinds.len(), 24);
+    // 25 since a join with the node's inference is `0x43` (026 T082).
+    assert_eq!(kinds.len(), 25);
     // A `RaftBatch` that does not fit a frame of 1 MiB travels in `RaftChunk` pieces (005 FR-023).
     kinds.insert(RAFT_CHUNK_KIND);
     // The frames of the native SQL (025 FR-046); their own round trips are in the server's
@@ -291,7 +303,7 @@ fn length_limits() {
 fn unknown_kinds_and_flags() {
     // Unknown: rejected as soon as the kind byte arrives.
     for kind in [
-        0x00u8, 0x05, 0x0f, 0x10, 0x18, 0x19, 0x1b, 0x22, 0x37, 0x43, 0x4a, 0x60, 0x63, 0x66, 0x7e,
+        0x00u8, 0x05, 0x0f, 0x10, 0x18, 0x19, 0x1b, 0x22, 0x37, 0x4a, 0x4b, 0x60, 0x63, 0x66, 0x7e,
         0x80, 0xff,
     ] {
         assert_eq!(

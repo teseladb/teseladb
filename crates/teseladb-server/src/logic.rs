@@ -137,6 +137,8 @@ pub struct Group0View {
     pub root_pending: bool,
     /// The nodes Group 0 holds as non-voting and not removed (025 FR-080).
     pub non_voting: Vec<NodeId>,
+    /// The models of Group 0's catalog of embedding models (026 FR-011).
+    pub embedding_models: usize,
 }
 
 impl Group0View {
@@ -336,6 +338,16 @@ pub struct NodeLogic {
     /// This node's archive (025 FR-060, FR-066): `--archive-url`, encryption at rest and the PKI;
     /// its versions say so.
     archive: crate::node_versions::ArchiveFlags,
+    /// What this node announces of its inference (026 `data-model.md` §12): it goes to Group 0 with `SetNodeInference`
+    /// while Group 0 holds something else, and with its joins.
+    inference: teseladb_meta::embedding_models::NodeInference,
+    /// The announcement of the inference in Group 0, in flight.
+    inference_op: Option<OpId>,
+    /// The built-in models of this binary, with the fields of their files' descriptors: Group 0's leader registers
+    /// each once every node announces it (026 FR-012).
+    builtins: Vec<teseladb_meta::embedding_models::ModelEntry>,
+    /// The registration of a built-in model, in flight.
+    builtin_op: Option<OpId>,
     /// The nodes' tags last published for the client workers.
     sent_tags: Option<crate::routes::NodeTags>,
     /// The Group 0 index at which the cluster's flags of the archive and the SQL (025) were last published: they
@@ -448,6 +460,13 @@ impl NodeLogic {
             versions_record: None,
             versions_pieces: false,
             archive: crate::node_versions::ArchiveFlags::default(),
+            inference: crate::node_versions::inference(
+                &[],
+                crate::node_versions::DEFAULT_MODEL_MEMORY_BYTES,
+            ),
+            inference_op: None,
+            builtins: Vec::new(),
+            builtin_op: None,
             sent_tags: None,
             flags_at: None,
             sent_tenants: None,
@@ -693,6 +712,23 @@ impl NodeLogic {
         NodeLogic { archive, ..self }
     }
 
+    /// What this node announces of its inference (core 0, 026 FR-012, FR-017): in Group 0 and with its joins.
+    pub fn with_inference(
+        self,
+        inference: teseladb_meta::embedding_models::NodeInference,
+    ) -> NodeLogic {
+        NodeLogic { inference, ..self }
+    }
+
+    /// The built-in models of this binary (core 0, 026 FR-012): as Group 0's leader, the node registers each once
+    /// every node announces it.
+    pub fn with_builtins(
+        self,
+        builtins: Vec<teseladb_meta::embedding_models::ModelEntry>,
+    ) -> NodeLogic {
+        NodeLogic { builtins, ..self }
+    }
+
     /// This node started with `--non-voting` (core 0): it records `SetNodeVoting { voting:
     /// false }` in Group 0 before its start (025 FR-080).
     pub fn with_non_voting(self, non_voting: bool) -> NodeLogic {
@@ -799,6 +835,7 @@ impl NodeLogic {
             data_range: data_range(sm).cloned(),
             root_pending: self.root_user.is_some(),
             non_voting: sm.permanent_learners(),
+            embedding_models: sm.embedding_models.models.len(),
         }
     }
 
@@ -913,6 +950,37 @@ impl NodeLogic {
         if differ && self.versions_op.is_none() {
             let cmd = Group0Command::SetSetting { key: key.clone(), value: value.clone() };
             self.versions_op = self.send_group0(cmd);
+        }
+    }
+
+    /// Announces this node's inference in Group 0 (`SetNodeInference`, kind 60) while Group 0 holds something else of
+    /// it and every node decodes the entry (026 FR-012); one at a time.
+    fn announce_inference(&mut self) {
+        let Some((id, _)) = &self.me else { return };
+        let id = *id;
+        if self.inference_op.is_some() {
+            return;
+        }
+        let cmd = self
+            .group0()
+            .and_then(|sm| crate::node_versions::inference_to_announce(sm, id, &self.inference));
+        if let Some(cmd) = cmd {
+            self.inference_op = self.send_group0(cmd);
+        }
+    }
+
+    /// As Group 0's leader, registers a built-in model of this binary once every node announces it with the same
+    /// version and SHA-256 (026 FR-012); one at a time.
+    fn register_builtins(&mut self) {
+        if self.builtins.is_empty() || self.builtin_op.is_some() || !self.is_leader() {
+            return;
+        }
+        let next = self
+            .group0()
+            .and_then(|sm| crate::node_versions::builtins_to_register(sm, &self.builtins).pop());
+        if let Some(entry) = next {
+            self.builtin_op =
+                self.send_group0(Group0Command::RegisterEmbeddingModel(Box::new(entry)));
         }
     }
 
@@ -1849,6 +1917,21 @@ impl NodeLogic {
             }));
             return;
         };
+        // A node that lacks what the catalog of embedding models and its indexes use does not join
+        // (026 FR-017); one that sends no inference (an earlier binary) has none.
+        let inference = match req.inference.is_empty() {
+            true => Some(teseladb_meta::embedding_models::NodeInference::default()),
+            false => teseladb_meta::embedding_models::NodeInference::from_bytes(&req.inference),
+        };
+        let Some(inference) = inference else {
+            let _ = reply.send(Err("InvalidJoinRequest: its inference does not decode".to_owned()));
+            return;
+        };
+        let gaps = sm.join_gaps(&inference);
+        if !gaps.is_empty() {
+            let _ = reply.send(Err(teseladb_meta::group0::join_refusal(&gaps)));
+            return;
+        }
         // Every node of a cluster has the founder's cores (data model §1).
         let cores = sm.nodes.values().next().map_or(req.cores, |n| n.addrs.cores);
         let node = NodeAddrs {
@@ -2146,6 +2229,8 @@ impl NodeLogic {
             || mine(&mut self.tags_op)
             || mine(&mut self.voting_op)
             || mine(&mut self.versions_op)
+            || mine(&mut self.inference_op)
+            || mine(&mut self.builtin_op)
             || mine(&mut self.create_op)
             || mine(&mut self.balance_op)
             || mine(&mut self.reassign_op)
@@ -2225,7 +2310,8 @@ fn forward_allowed(cmd: &Group0Command, from: NodeId) -> bool {
         | Group0Command::NodeBoot { node, .. }
         | Group0Command::SetNodeTags { node, .. }
         | Group0Command::SetNodeVoting { node, .. }
-        | Group0Command::ArchiveKey { node, .. } => *node == from,
+        | Group0Command::ArchiveKey { node, .. }
+        | Group0Command::SetNodeInference { node, .. } => *node == from,
         // A node records its own versions only (007 FR-027).
         Group0Command::SetSetting { key, .. } => *key == crate::node_versions::key(from),
         Group0Command::SetLeaderHint { node, term, .. } => *node == from && *term > 0,
@@ -2319,6 +2405,8 @@ impl CoreLogic for NodeLogic {
         self.announce_boot();
         self.announce_tags();
         self.announce_versions();
+        self.announce_inference();
+        self.register_builtins();
         self.sync_tags();
         self.sync_cluster_flags();
         self.create_range();
@@ -2732,6 +2820,7 @@ mod tests {
             http_addr: String::new(),
             native_addr: String::new(),
             cores: 0,
+            inference: Vec::new(),
         }
     }
 
@@ -3007,6 +3096,98 @@ mod tests {
         // Joining again from the same address gives back the same node, already a member.
         let rx = c.join(1, request(2, &addr(2)));
         assert_eq!(c.answer(&rx).expect("accepted").node_id, NodeId(2));
+    }
+
+    /// 026 T080 (FR-012): each node announces its inference in Group 0, a node that does not lead through Group 0's
+    /// leader, and the leader registers a built-in model of the binary once both nodes announce it.
+    #[test]
+    fn each_node_announces_its_inference_and_a_builtin_model_enters_once_both_carry_it() {
+        use teseladb_meta::embedding_models::{ListedModel, ModelKey, ModelState};
+        let name = teseladb_names::MODEL_STATIC_MULTILINGUAL_1;
+        let row = ListedModel { name: name.to_owned(), version: 1, sha256: [3; 32], builtin: true };
+        let carries = crate::node_versions::inference(
+            std::slice::from_ref(&row),
+            crate::node_versions::DEFAULT_MODEL_MEMORY_BYTES,
+        );
+        let entry = teseladb_meta::embedding_models::ModelEntry {
+            name: name.to_owned(),
+            version: 1,
+            level: teseladb_meta::embedding_models::ModelLevel::Static,
+            kind: teseladb_meta::embedding_models::ModelKind::Embedding,
+            executor: teseladb_embed::executor::STATIC_NAME.to_owned(),
+            architecture: Vec::new(),
+            sha256: [3; 32],
+            dimensions: 256,
+            matryoshka_dimensions: Vec::new(),
+            tokenizer: 0,
+            tokenizer_version: 1,
+            max_tokens: 512,
+            pooling: 1,
+            normalize: true,
+            query_prefix: String::new(),
+            document_prefix: String::new(),
+            license: "MIT".to_owned(),
+            origin: "origin@1".to_owned(),
+            source: teseladb_meta::embedding_models::ModelSource::Builtin,
+            state: ModelState::Ready,
+            pinned_by: BTreeMap::new(),
+            memory_bytes: 0,
+            operator_set: 0,
+        };
+        let mut c = Cluster::new();
+        c.found();
+        c.run_until(|c| c.logic(1).view().bootstrapped);
+        c.logic(1).me = Some((NodeId(1), addrs(1)));
+        c.logic(1).inference = carries.clone();
+        c.logic(1).builtins = vec![entry.clone()];
+        let announced =
+            |c: &mut Cluster, n: u64, i: &teseladb_meta::embedding_models::NodeInference| {
+                c.logic(1).group0().and_then(|sm| sm.embedding_models.nodes.get(&NodeId(n)))
+                    == Some(i)
+            };
+        c.run_until(|c| announced(c, 1, &carries));
+        c.join_node(1, 2);
+        c.run_until(|c| c.logic(2).view().bootstrapped);
+        c.restart(2, &addr(2));
+        let without = c.logic(2).inference.clone();
+        assert!(
+            without.listed.is_empty(),
+            "this binary's list is empty until its built-ins are written"
+        );
+        c.run_until(|c| announced(c, 2, &without));
+        let key = ModelKey { name: name.to_owned(), version: 1 };
+        let in_catalog = |c: &mut Cluster| {
+            c.logic(1).group0().and_then(|sm| sm.embedding_models.get(&key).map(|e| e.state))
+        };
+        assert_eq!(in_catalog(&mut c), None, "node 2 does not carry it");
+        c.logic(2).inference = carries.clone();
+        c.run_until(|c| announced(c, 2, &carries));
+        c.run_until(|c| in_catalog(c) == Some(ModelState::Ready));
+        let own = Group0Command::SetNodeInference {
+            node: NodeId(2),
+            inference: Box::new(carries.clone()),
+        };
+        assert!(forward_allowed(&own, NodeId(2)));
+        assert!(!forward_allowed(&own, NodeId(3)), "a node announces only its own");
+
+        // 026 T082 (FR-017): a node without the built-in model, or that sends no inference (an earlier binary),
+        // does not join and hears what it lacks; one that carries it joins.
+        let lacking = crate::node_versions::inference(&[], 0);
+        for inference in [lacking.to_bytes(), Vec::new(), vec![1]] {
+            let rx = c.join(1, JoinRequest { inference, ..request(3, &addr(3)) });
+            let refused = c.answer(&rx).expect_err("refused");
+            assert!(
+                refused.starts_with(teseladb_meta::group0::JOIN_REFUSED)
+                    || refused.starts_with("InvalidJoinRequest"),
+                "{refused}"
+            );
+        }
+        let rx = c.join(1, JoinRequest { inference: lacking.to_bytes(), ..request(3, &addr(3)) });
+        let refused = c.answer(&rx).expect_err("refused");
+        assert!(refused.contains(&format!("the built-in model {name} version 1")), "{refused}");
+        assert!(c.logic(1).group0().is_some_and(|sm| !sm.nodes.contains_key(&NodeId(3))));
+        let rx = c.join(1, JoinRequest { inference: carries.to_bytes(), ..request(3, &addr(3)) });
+        assert_eq!(c.answer(&rx).expect("accepted").node_id, NodeId(3));
     }
 
     #[test]

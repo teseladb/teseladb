@@ -1248,6 +1248,7 @@ mod tests {
                 status: SearchIndexStatus::Ready,
                 version: 0,
                 defined_ms: 0,
+                model: None,
             };
             let err = definition_of(&e).expect_err("refused");
             assert_eq!(err.code, UNKNOWN_ERROR, "{kind:?}");

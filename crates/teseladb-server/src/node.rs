@@ -357,6 +357,12 @@ pub struct NodeConfig {
     pub client_hooks: crate::client_listener::Hooks,
     /// Where the start logs its steps.
     pub startup_log: StartupLog,
+    /// What the node announces of its inference (026 `data-model.md` §12), in Group 0 and with its join: what this
+    /// binary has ([`crate::node_versions::inference`]).
+    pub inference: teseladb_meta::embedding_models::NodeInference,
+    /// The built-in models of this binary with the fields of their descriptors (026 FR-012): as Group 0's leader, the
+    /// node registers each once every node announces it.
+    pub builtin_models: Vec<teseladb_meta::embedding_models::ModelEntry>,
 }
 
 impl Default for NodeConfig {
@@ -410,12 +416,17 @@ impl Default for NodeConfig {
             shared_files: false,
             client_hooks: crate::client_listener::Hooks::default(),
             startup_log: StartupLog::default(),
+            inference: crate::node_versions::inference(
+                &[],
+                crate::node_versions::DEFAULT_MODEL_MEMORY_BYTES,
+            ),
+            builtin_models: Vec::new(),
         }
     }
 }
 
-/// Asks the nodes of `seeds` to join, following `not_leader` hints, until one accepts or
-/// `deadline` passes.
+/// Asks the nodes of `seeds` to join, following `not_leader` hints, until one accepts, one refuses
+/// for what the node lacks of the catalog of embedding models (026 FR-017), or `deadline` passes.
 pub fn join_cluster(
     seeds: &[String],
     req: &JoinRequest,
@@ -444,6 +455,11 @@ pub fn join_cluster_with(
             let client = tls.map(PeerTls::client);
             match request_join_with(&addr, req, client.as_ref()) {
                 Ok(Ok(a)) => return Ok(a),
+                // What the node lacks of the catalog of embedding models does not change by asking
+                // again (026 FR-017): it stops here and says what it lacks.
+                Ok(Err(reason)) if reason.starts_with(teseladb_meta::group0::JOIN_REFUSED) => {
+                    return Err(NodeError::Join(format!("could not join the cluster: {reason}")));
+                }
                 Ok(Err(reason)) => {
                     // The leader's address goes first; a bounded number of hints per round.
                     if let Some(leader) = reason.strip_prefix("not_leader ")
@@ -627,6 +643,10 @@ struct Group0Spec {
     archive: crate::node_versions::ArchiveFlags,
     /// `--non-voting` (025 FR-080).
     non_voting: bool,
+    /// What this node announces of its inference (026 `data-model.md` §12).
+    inference: teseladb_meta::embedding_models::NodeInference,
+    /// The built-in models of this binary (026 FR-012).
+    builtin_models: Vec<teseladb_meta::embedding_models::ModelEntry>,
 }
 
 /// What a core needs to build its state on its shard.
@@ -741,6 +761,8 @@ fn build_core<D: Disk>(
             .with_tags(g.tags.clone())
             .with_archive(g.archive)
             .with_non_voting(g.non_voting)
+            .with_inference(g.inference.clone())
+            .with_builtins(g.builtin_models.clone())
             .with_zone(crate::local_zone::local_zone()),
         None => NodeLogic::new(core, None, None),
     };
@@ -1059,6 +1081,7 @@ fn join_first(
         http_addr: cfg.admin_addr.clone(),
         native_addr: cfg.native_addr.clone(),
         cores: cfg.cores.unwrap_or(0),
+        inference: cfg.inference.to_bytes(),
     };
     let seeds = cfg.join.join(",");
     cfg.startup_log.step("joining the cluster", &[("seeds", &seeds)]);
@@ -1380,6 +1403,8 @@ impl Node {
                             .is_some_and(|a| a.shared.is_some()),
                 },
                 non_voting: cfg.non_voting,
+                inference: cfg.inference.clone(),
+                builtin_models: cfg.builtin_models.clone(),
             });
             let spec = CoreSpec {
                 core: k,
@@ -2388,6 +2413,7 @@ mod tests {
             data_range: None,
             root_pending: true,
             non_voting: Vec::new(),
+            embedding_models: 0,
         };
         assert_eq!(
             not_ready(Some(&v)),

@@ -61,6 +61,12 @@ harness = false
 name = "concurrent_joins"
 harness = false
 
+# Its own `main`: nodes that lack a model of the catalog of embedding models and are refused, each in a process of
+# its own (026 T082).
+[[test]]
+name = "embed_join"
+harness = false
+
 [[test]]
 name = "node_voting"
 harness = false
@@ -288,6 +294,7 @@ teseladb-io = { path = "../teseladb-io" }
 teseladb = { path = "../teseladb-engine", default-features = false }
 teseladb-multiraft = { path = "../teseladb-multiraft" }
 teseladb-meta = { path = "../teseladb-meta" }
+teseladb-embed = { path = "../teseladb-embed" }
 teseladb-router = { path = "../teseladb-router" }
 teseladb-lsm = { path = "../teseladb-lsm" }
 teseladb-range = { path = "../teseladb-range" }

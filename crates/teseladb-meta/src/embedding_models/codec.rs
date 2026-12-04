@@ -189,7 +189,8 @@ pub(crate) fn get_change(d: &mut Decoder<'_>) -> Result<(ModelKey, StateChange),
     Ok((key, coded(d, &CHANGES, change_code)?))
 }
 
-fn put_inference(e: &mut Encoder, n: &NodeInference) {
+/// Writes what a node announces of its inference: in the snapshot and in kind 60.
+pub(crate) fn put_inference(e: &mut Encoder, n: &NodeInference) {
     e.var(n.listed.len() as u64);
     for l in &n.listed {
         e.str(&l.name).u32(l.version).raw(&l.sha256).bool(l.builtin);
@@ -213,7 +214,8 @@ fn put_inference(e: &mut Encoder, n: &NodeInference) {
     e.u64(n.model_memory_free);
 }
 
-fn get_inference(d: &mut Decoder<'_>) -> Result<NodeInference, DecodeError> {
+/// Reads what [`put_inference`] wrote.
+pub(crate) fn get_inference(d: &mut Decoder<'_>) -> Result<NodeInference, DecodeError> {
     let mut n = NodeInference::default();
     for _ in 0..count(d, 38)? {
         let (name, version, sha256) = (string(d)?, d.u32()?, sha(d)?);
@@ -234,6 +236,25 @@ fn get_inference(d: &mut Decoder<'_>) -> Result<NodeInference, DecodeError> {
     }
     n.model_memory_free = d.u64()?;
     Ok(n)
+}
+
+impl NodeInference {
+    /// Its bytes, as a joining node sends them with its request (026 FR-017).
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut e = Encoder::new();
+        put_inference(&mut e, self);
+        e.finish()
+    }
+
+    /// Reads what [`NodeInference::to_bytes`] wrote, every byte of it; `None` for anything else.
+    #[must_use]
+    pub fn from_bytes(b: &[u8]) -> Option<NodeInference> {
+        let mut d = Decoder::new(b);
+        let n = get_inference(&mut d).ok()?;
+        d.finish().ok()?;
+        Some(n)
+    }
 }
 
 impl EmbeddingModels {

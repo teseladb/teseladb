@@ -41,8 +41,7 @@ use super::post::{CoreIo, Gate, ShardPost, Wake};
 use super::tls_stream::{self, TlsSession};
 use crate::file_send::FileSend;
 use crate::handshake::{
-    AcceptorOptions, HANDSHAKE_TIMEOUT, HandshakeError, Handshaked, JOIN_TIMEOUT, JoinRequest,
-    validate,
+    AcceptorOptions, HANDSHAKE_TIMEOUT, HandshakeError, Handshaked, JOIN_TIMEOUT, validate,
 };
 use crate::peer::{
     Hello, PeerMsg, carries, decode_frame, encode_frame, encode_frame_for, version_for,
@@ -482,9 +481,9 @@ async fn newcomer_request(
     ctx: &AcceptCtx,
 ) -> Result<(), HandshakeError> {
     let answer = match (read_frame(s, rest).await?.0, &ctx.opts.join, &ctx.opts.enroll) {
-        (PeerMsg::JoinRequest { name, peer_addr, http_addr, native_addr, cores }, Some(j), _) => {
+        (PeerMsg::JoinRequest(req), Some(j), _) => {
             certified(tls)?;
-            let req = JoinRequest { name, peer_addr, http_addr, native_addr, cores };
+            let req = *req;
             let j = j.clone();
             // The handler waits for Group 0: in an engine thread, which parks meanwhile.
             let r = in_engine_thread(move || j(req)).await;

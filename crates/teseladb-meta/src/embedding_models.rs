@@ -16,7 +16,9 @@
 
 mod codec;
 
-pub(crate) use codec::{get_change, get_entry, put_change, put_entry};
+pub(crate) use codec::{
+    get_change, get_entry, get_inference, put_change, put_entry, put_inference,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 

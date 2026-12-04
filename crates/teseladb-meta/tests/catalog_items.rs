@@ -143,6 +143,7 @@ fn search_indexes_have_a_name_a_type_a_definition_and_a_status() {
             name: name.into(),
             kind,
             definition: vec![9],
+            model: None,
         })
     };
     assert_eq!(apply(&mut sm, 3, create("default", SearchIndexKind::Search)), Group0Result::Ok);
@@ -158,6 +159,7 @@ fn search_indexes_have_a_name_a_type_a_definition_and_a_status() {
         name: "s".into(),
         kind: SearchIndexKind::Search,
         definition: vec![],
+        model: None,
     });
     assert_eq!(apply(&mut sm, 6, missing), Group0Result::Err(Group0Error::NamespaceNotFound));
     for (i, status) in [
@@ -182,6 +184,7 @@ fn search_indexes_have_a_name_a_type_a_definition_and_a_status() {
         collection: a,
         name: "vec".into(),
         definition: vec![1, 1],
+        model: None,
     };
     assert_eq!(apply(&mut sm, 20, Group0Command::Indexes(update)), Group0Result::Ok);
     let vec = &sm.indexes.search[&(a, "vec".to_owned())];
@@ -202,6 +205,7 @@ fn search_indexes_have_a_name_a_type_a_definition_and_a_status() {
         collection: a,
         name: "vec".into(),
         definition: vec![],
+        model: None,
     };
     assert_eq!(
         apply(&mut sm, 23, Group0Command::Indexes(update)),
@@ -538,6 +542,7 @@ fn the_last_change_of_each_collections_indexes_is_noted() {
         name: "s".into(),
         kind: SearchIndexKind::Search,
         definition: vec![],
+        model: None,
     };
     apply(&mut sm, 7, Group0Command::Indexes(search));
     assert_eq!(sm.index_changes.last(b), None, "no write keeps a search index");
