@@ -1,0 +1,12 @@
+[package]
+name = "teseladb-infer"
+version = "0.1.0"
+description = "The graph executor of level 2: the graph format, schemas, shape inference, optimizers, plan and execution."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+# Translated code keeps the licences it came with (NOTICE, LICENSE-MIT, LICENSE-APACHE).
+license = "MIT AND Apache-2.0"
+
+[lints]
+workspace = true

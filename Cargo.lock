@@ -194,6 +194,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "teseladb-infer"
+version = "0.1.0"
+
+[[package]]
+name = "teseladb-infer-math"
+version = "0.1.0"
+
+[[package]]
+name = "teseladb-infer-ops"
+version = "0.1.0"
+dependencies = [
+ "teseladb-infer",
+ "teseladb-infer-math",
+]
+
+[[package]]
 name = "teseladb-io"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,16 @@
+[package]
+name = "teseladb-infer-ops"
+version = "0.1.0"
+description = "The operator kernels of the graph executor of level 2, by family."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+# Translated code keeps the licence it came with (NOTICE, LICENSE-MIT).
+license = "MIT"
+
+[lints]
+workspace = true
+
+[dependencies]
+teseladb-infer = { path = "../teseladb-infer" }
+teseladb-infer-math = { path = "../teseladb-infer-math" }

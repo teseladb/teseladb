@@ -10,15 +10,15 @@
 //! SIMD kernels of the static model (`static_model::kernels`, D-151), which Miri runs in the gates
 //! (`scripts/miri-embed.sh`).
 //!
-//! - [`weights`]: the model file and the reading of safetensors.
-//! - [`tokenizer`]: normalization, vocabulary, WordPiece, BPE, Unigram and tokenizing in steps.
-//! - [`chunk`]: the chunkers (`fixed`, `sentence`, `structure`, `array`).
-//! - [`static_model`]: the static model (level 1): sum, mean and normalization of token vectors.
-//! - [`encoder`]: the native input and output of the in-process encoder (level 2), batches, the cross encoder and
+//! - [`weights`], the model file and the reading of safetensors.
+//! - [`tokenizer`], normalization, vocabulary, WordPiece, BPE, Unigram and tokenizing in steps.
+//! - [`chunk`], the chunkers (`fixed`, `sentence`, `structure`, `array`).
+//! - [`static_model`], the static model (level 1): sum, mean and normalization of token vectors.
+//! - [`encoder`], the native input and output of the in-process encoder (level 2), batches, the cross encoder and
 //!   sparse output.
-//! - [`convert`]: from the published weights to the model file.
-//! - [`import`]: the import of a model of one's own.
-//! - [`provider`]: the client of an external provider (level 3).
+//! - [`convert`], from the published weights to the model file.
+//! - [`import`], the import of a model of one's own.
+//! - [`provider`], the client of an external provider (level 3).
 //! - [`executor`], [`derived`], [`queue`], [`cache`], [`distance`], [`sparse`]: the executor a model names, the derived
 //!   writes, the queue of pending documents, the query cache, the distances and the sparse vectors.
 #![deny(unsafe_code)]

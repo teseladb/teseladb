@@ -1,0 +1,16 @@
+TeselaDB graph executor: math kernels
+
+This crate contains software derived from ONNX Runtime
+(https://github.com/microsoft/onnxruntime), version 1.29.0, commit
+2e2543fbe9fae542f921d47a72d21d5a4ef0b710 (tree bacc3142002ca3e3bdd90a2771dad1a0dedbad15), kept at
+https://github.com/Liquid4All/onnxruntime and https://github.com/intel/onnxruntime since the
+original repository was withdrawn. Copyright (c) Microsoft Corporation. Licensed under the MIT
+License (see LICENSE-MIT). From onnxruntime/core/mlas: the math kernels for x86_64 and aarch64
+and their scalar versions, and the tests of onnxruntime/test/mlas.
+
+The derived files have been modified: they are translated from C++ and assembly into Rust, the
+assembly kernels into Rust intrinsics where the instruction has a stable one and into `asm!` with
+the original's sequence where it does not; the kernels of 16-bit floating point and of
+architectures other than x86_64 and aarch64 are left out. Each translated file names, in its
+header, the SHA-256 of the file it comes from; the specification's inventory
+(import/runtime-files.tsv of 026) maps every file of the pinned tree to its treatment.

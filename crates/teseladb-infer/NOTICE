@@ -1,0 +1,31 @@
+TeselaDB graph executor
+
+This crate contains software derived from two works.
+
+ONNX Runtime (https://github.com/microsoft/onnxruntime), version 1.29.0, commit
+2e2543fbe9fae542f921d47a72d21d5a4ef0b710 (tree bacc3142002ca3e3bdd90a2771dad1a0dedbad15), kept at
+https://github.com/Liquid4All/onnxruntime and https://github.com/intel/onnxruntime since the
+original repository was withdrawn. Copyright (c) Microsoft Corporation. Licensed under the MIT
+License (see LICENSE-MIT). From onnxruntime/core: common, framework, graph, optimizer and session;
+the dynamic quantization of onnxruntime/python/tools/quantization; and the tests of
+onnxruntime/test for those parts.
+
+ONNX (https://github.com/onnx/onnx), version 1.22.0, commit
+2bb50465112feca9003e1ed654d77f01ff1415ca. Licensed under the Apache License, Version 2.0 (see
+LICENSE-APACHE). The schema of the format, the schemas of the operators, type and shape
+inference, the bodies of functions and the cases of onnx/backend/test/data/node.
+
+The NOTICE file of ONNX 1.22.0 begins:
+
+ONNX is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The third-party projects it then lists (abseil-cpp, protobuf, nanobind) are linked into its
+Python wheels; none of their code is in this crate.
+
+The derived files have been modified: they are translated from C++ and Python into Rust; the
+code that the original takes from Eigen (MPL-2.0) and its thread pool are written anew; the
+execution providers other than the CPU one, the C API and the other language bindings, the
+environment, logging, telemetry, training, operators loaded from a library and the original's
+own model format are left out. Each translated file names, in its header, the SHA-256 of the
+file it comes from; the specification's inventory (import/runtime-files.tsv of 026) maps every
+file of the pinned trees to its treatment.
