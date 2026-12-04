@@ -180,6 +180,7 @@ gate "2. tests of check-sql-import" scripts/tests/check_sql_import_test.sh
 gate "2. tests of check-engine" scripts/tests/check_engine_test.sh
 gate "2. tests of check-embed-import and check-runtime-import" scripts/tests/check_import_origin_test.sh
 gate "2. tests of fetch-pinned" scripts/tests/fetch_pinned_test.sh
+gate "2. tests of the list of embedding weights" scripts/tests/embed_weights_test.sh
 gate "2. tests of miri-columns" scripts/tests/miri_columns_test.sh
 gate "2. tests of the check of the release images" scripts/tests/check_image_test.sh
 gate "2. tests of the GitHub release" scripts/tests/github_release_test.sh
