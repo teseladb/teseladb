@@ -9,3 +9,6 @@ pub mod grapheme;
 pub mod tables;
 pub mod unicode;
 pub mod vocab;
+
+#[cfg(test)]
+mod tests;

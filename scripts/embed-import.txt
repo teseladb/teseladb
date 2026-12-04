@@ -1,3 +1,7 @@
 # The files of crates/teseladb-embed whose code is brought from elsewhere (026 FR-006), one path per line. Each one
 # starts with `// Origin: <SHA-256 of the original file>` and has its row in import/files.tsv of the specification;
 # scripts/check-embed-import.sh checks both.
+crates/teseladb-embed/src/tokenizer/tests/bert_pretok_origin.rs
+crates/teseladb-embed/src/tokenizer/tests/metaspace_origin.rs
+crates/teseladb-embed/src/tokenizer/tests/precompiled_origin.rs
+crates/teseladb-embed/src/tokenizer/tests/unigram_origin.rs
