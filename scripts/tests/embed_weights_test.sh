@@ -29,9 +29,12 @@ if [[ ! -f $LIST ]]; then
   exit 1
 fi
 
-# Header: the hub as source, .tools/embed as destination, and .tools/ ignored by git.
+# Header: one https host as source, .tools/embed as destination, and .tools/ ignored by git. The host is read from the
+# list, the one file allowed to name it (D-170).
+SOURCE=$(sed -n 's/^# source //p' "$LIST")
 ok=1
-grep -qx "# source https://huggingface.co" "$LIST" && grep -qx "# dest .tools/embed" "$LIST" && ok=0
+[[ $(grep -c '^# source ' "$LIST") -eq 1 && $SOURCE =~ ^https://[a-z0-9.-]+$ ]] && grep -qx "# dest .tools/embed" "$LIST" \
+  && ok=0
 check "the list fetches from the hub into .tools/embed" "$ok"
 ok=1
 git check-ignore -q .tools/embed/weights.safetensors && ok=0
@@ -91,7 +94,7 @@ places=()
 for p in crates tools Cargo.toml .cargo scripts/docker scripts/release; do
   [[ -e $p ]] && places+=("$p")
 done
-readers=$(git grep -n -I -F -e "embed-weights" -e "huggingface.co" -e ".tools/embed" -- "${places[@]}" || true)
+readers=$(git grep -n -I -F -e "embed-weights" -e "${SOURCE#https://}" -e ".tools/embed" -- "${places[@]}" || true)
 check "nothing at build or start fetches a weight" "$([[ -z $readers ]] && echo 0 || echo 1)" "$readers"
 
 echo "embed_weights_test: $passed passed, $failed failed"
