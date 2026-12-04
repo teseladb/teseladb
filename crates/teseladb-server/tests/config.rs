@@ -209,6 +209,91 @@ fn the_security_file_of_the_external_identities() {
     assert!(o.oidc_providers.as_deref().is_some_and(|p| p.contains(r#""authNamePrefix": "idp""#)));
 }
 
+/// The embedding options (026 T109, `contracts/options-metrics.md`): their defaults without them.
+#[test]
+fn the_embedding_options_have_their_defaults() {
+    use teseladb_server::cli::EmbedOpts;
+    let o = with_file("start", "").unwrap();
+    assert_eq!(
+        o.embed,
+        EmbedOpts {
+            query_cache_bytes_per_core: 16 << 20,
+            step_tokens: 512,
+            job_memory_bytes: 1 << 20,
+            model_memory_bytes: 512 << 20,
+        }
+    );
+    assert_eq!(o.embed, EmbedOpts::default());
+}
+
+/// From the command line, with the units of `--memory-limit`, or from the `teseladb.embed`
+/// section of the file; the command line wins.
+#[test]
+fn the_embedding_options_from_the_command_line_or_the_file() {
+    let o = with_file(
+        "start --embed-query-cache-bytes 32M --embed-step-tokens 256 \
+         --embed-job-memory-bytes 2M --embed-model-memory-bytes 1G",
+        "",
+    )
+    .unwrap();
+    assert_eq!(o.embed.query_cache_bytes_per_core, 32 << 20);
+    assert_eq!(o.embed.step_tokens, 256);
+    assert_eq!(o.embed.job_memory_bytes, 2 << 20);
+    assert_eq!(o.embed.model_memory_bytes, 1 << 30);
+    let file = "teseladb:\n  embed:\n    queryCacheBytes: 8M\n    stepTokens: 1024\n    \
+                jobMemoryBytes: 524288\n    modelMemoryBytes: 2G\n";
+    assert_eq!(
+        yaml_args(file.as_bytes()).unwrap(),
+        [
+            "--embed-query-cache-bytes=8M",
+            "--embed-step-tokens=1024",
+            "--embed-job-memory-bytes=524288",
+            "--embed-model-memory-bytes=2G",
+        ]
+    );
+    let o = with_file("start --config c.yaml", file).unwrap();
+    assert_eq!(o.embed.query_cache_bytes_per_core, 8 << 20);
+    assert_eq!(o.embed.step_tokens, 1024);
+    assert_eq!(o.embed.job_memory_bytes, 512 << 10);
+    assert_eq!(o.embed.model_memory_bytes, 2 << 30);
+    let o = with_file("start --config c.yaml --embed-step-tokens 64", file).unwrap();
+    assert_eq!(o.embed.step_tokens, 64);
+}
+
+/// Each limit is a usage error that names the option, its value and its range; the edges pass.
+#[test]
+fn the_embedding_options_out_of_their_limits_are_usage_errors() {
+    for (args, what) in [
+        ("--embed-query-cache-bytes 32K", "--embed-query-cache-bytes: `32K` (64K to 4G)"),
+        ("--embed-query-cache-bytes 5G", "--embed-query-cache-bytes: `5G` (64K to 4G)"),
+        ("--embed-query-cache-bytes 0", "--embed-query-cache-bytes: \"0\" is out of range"),
+        ("--embed-query-cache-bytes x", "--embed-query-cache-bytes: \"x\" is not a size"),
+        ("--embed-step-tokens 15", "--embed-step-tokens: `15` (16 to 8192)"),
+        ("--embed-step-tokens 8193", "--embed-step-tokens: `8193` (16 to 8192)"),
+        ("--embed-step-tokens -1", "--embed-step-tokens: `-1` (16 to 8192)"),
+        ("--embed-job-memory-bytes 32K", "--embed-job-memory-bytes: `32K` (64K to 64M)"),
+        ("--embed-job-memory-bytes 65M", "--embed-job-memory-bytes: `65M` (64K to 64M)"),
+        ("--embed-model-memory-bytes 8M", "--embed-model-memory-bytes: `8M` (16M to 1T)"),
+        ("--embed-model-memory-bytes 2T", "--embed-model-memory-bytes: `2T` (16M to 1T)"),
+    ] {
+        let e = with_file(&format!("start {args}"), "").unwrap_err();
+        assert!(e.contains(what), "{args}: {e}");
+    }
+    let o = with_file(
+        "start --embed-query-cache-bytes 64K --embed-step-tokens 8192 \
+         --embed-job-memory-bytes 64M --embed-model-memory-bytes 16M",
+        "",
+    )
+    .unwrap();
+    assert_eq!(o.embed.query_cache_bytes_per_core, 64 << 10);
+    assert_eq!(o.embed.step_tokens, 8192);
+    assert_eq!(o.embed.job_memory_bytes, 64 << 20);
+    assert_eq!(o.embed.model_memory_bytes, 16 << 20);
+    let e = with_file("start --config c.yaml", "teseladb:\n  embed:\n    stepTokens: 1\n");
+    assert!(e.unwrap_err().contains("--embed-step-tokens: `1` (16 to 8192)"));
+    assert!(teseladb_server::cli::USAGE.contains("[--embed-step-tokens <n>]"));
+}
+
 #[test]
 fn redaction_from_the_file_or_the_command_line() {
     let file = "security:\n  redactClientLogData: true\n";

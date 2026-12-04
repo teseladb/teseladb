@@ -175,6 +175,112 @@ pub struct StartOpts {
     pub mechanisms: Vec<teseladb_auth::sasl::SaslMechanism>,
     /// `--archive-url` (`teseladb.archive.url`, 025 FR-063): the cold tier's store, checked.
     pub archive_url: Option<String>,
+    /// The memory and step budgets of the embeddings (026 FR-028, FR-040, FR-049).
+    pub embed: EmbedOpts,
+}
+
+/// The options of the embeddings (026 `contracts/options-metrics.md`, the `teseladb.embed`
+/// section of the file).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmbedOpts {
+    /// `--embed-query-cache-bytes`: the cache of embedded queries of each core (FR-040).
+    pub query_cache_bytes_per_core: u64,
+    /// `--embed-step-tokens`: the tokens one step of an embedding job takes on a reactor (FR-028).
+    pub step_tokens: u32,
+    /// `--embed-job-memory-bytes`: the memory of one embedding job (FR-028, FR-049).
+    pub job_memory_bytes: u64,
+    /// `--embed-model-memory-bytes`: the memory of the loaded models with their prepared weights,
+    /// which the node locks (FR-014, FR-049).
+    pub model_memory_bytes: u64,
+}
+
+impl Default for EmbedOpts {
+    fn default() -> Self {
+        EmbedOpts {
+            query_cache_bytes_per_core: EMBED_QUERY_CACHE.default,
+            step_tokens: EMBED_STEP_TOKENS_DEFAULT,
+            job_memory_bytes: EMBED_JOB_MEMORY.default,
+            model_memory_bytes: EMBED_MODEL_MEMORY.default,
+        }
+    }
+}
+
+/// A size option: its name, its default and its limits, in bytes.
+struct SizeOption {
+    name: &'static str,
+    default: u64,
+    min: u64,
+    max: u64,
+}
+
+const KIB: u64 = 1 << 10;
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+const TIB: u64 = 1 << 40;
+
+/// `--embed-query-cache-bytes`: 16 MiB per core by default, from 64 KiB to 4 GiB.
+const EMBED_QUERY_CACHE: SizeOption =
+    SizeOption { name: "embed-query-cache-bytes", default: 16 * MIB, min: 64 * KIB, max: 4 * GIB };
+/// `--embed-job-memory-bytes`: 1 MiB by default, from 64 KiB to 64 MiB.
+const EMBED_JOB_MEMORY: SizeOption =
+    SizeOption { name: "embed-job-memory-bytes", default: MIB, min: 64 * KIB, max: 64 * MIB };
+/// `--embed-model-memory-bytes`: 512 MiB by default, from 16 MiB to 1 TiB.
+const EMBED_MODEL_MEMORY: SizeOption =
+    SizeOption { name: "embed-model-memory-bytes", default: 512 * MIB, min: 16 * MIB, max: TIB };
+/// `--embed-step-tokens <n>`.
+pub(crate) const EMBED_STEP_TOKENS: &str = "embed-step-tokens";
+/// The tokens of a step by default.
+const EMBED_STEP_TOKENS_DEFAULT: u32 = 512;
+/// The fewest tokens a step takes: fewer would spend the step on its own bookkeeping.
+const EMBED_STEP_TOKENS_MIN: u32 = 16;
+/// The most tokens a step takes: the longest input of the models of the catalog.
+const EMBED_STEP_TOKENS_MAX: u32 = 8192;
+/// `--embed-query-cache-bytes <bytes>`.
+pub(crate) const EMBED_QUERY_CACHE_BYTES: &str = EMBED_QUERY_CACHE.name;
+/// `--embed-job-memory-bytes <bytes>`.
+pub(crate) const EMBED_JOB_MEMORY_BYTES: &str = EMBED_JOB_MEMORY.name;
+/// `--embed-model-memory-bytes <bytes>`.
+pub(crate) const EMBED_MODEL_MEMORY_BYTES: &str = EMBED_MODEL_MEMORY.name;
+
+/// `bytes` with the largest unit of `--memory-limit` that divides it.
+fn size_text(bytes: u64) -> String {
+    [(TIB, "T"), (GIB, "G"), (MIB, "M"), (KIB, "K")]
+        .iter()
+        .find(|(unit, _)| bytes.is_multiple_of(*unit))
+        .map_or_else(|| bytes.to_string(), |(unit, suffix)| format!("{}{suffix}", bytes / unit))
+}
+
+/// The value of size option `opt`, its default without it.
+fn size_option(o: &Opts, opt: &SizeOption) -> Result<u64, CliError> {
+    let Some(v) = o.get(opt.name) else { return Ok(opt.default) };
+    let name = opt.name;
+    let n = crate::memory::parse_size(v).map_err(|e| CliError(format!("--{name}: {e}")))?;
+    if !(opt.min..=opt.max).contains(&n) {
+        let (min, max) = (size_text(opt.min), size_text(opt.max));
+        return err(format!("--{name}: `{v}` ({min} to {max})"));
+    }
+    Ok(n)
+}
+
+/// The options of the embeddings.
+fn embed_opts(o: &Opts) -> Result<EmbedOpts, CliError> {
+    let step_tokens = match o.get(EMBED_STEP_TOKENS) {
+        None => EMBED_STEP_TOKENS_DEFAULT,
+        Some(v) => match v.parse::<u32>() {
+            Ok(n) if (EMBED_STEP_TOKENS_MIN..=EMBED_STEP_TOKENS_MAX).contains(&n) => n,
+            _ => {
+                return err(format!(
+                    "--{EMBED_STEP_TOKENS}: `{v}` ({EMBED_STEP_TOKENS_MIN} to {EMBED_STEP_TOKENS_MAX})"
+                ));
+            }
+        },
+    };
+    Ok(EmbedOpts {
+        query_cache_bytes_per_core: size_option(o, &EMBED_QUERY_CACHE)?,
+        step_tokens,
+        job_memory_bytes: size_option(o, &EMBED_JOB_MEMORY)?,
+        model_memory_bytes: size_option(o, &EMBED_MODEL_MEMORY)?,
+    })
 }
 
 /// `--archive-url <s3://bucket/prefix?region=r | file:///path>`: the cold tier's store.
@@ -435,6 +541,10 @@ const START: &[Spec] = &[
     ("insecure", FLAG),
     ("insecure-allow-remote", FLAG),
     (ARCHIVE_URL, VALUE),
+    (EMBED_QUERY_CACHE_BYTES, VALUE),
+    (EMBED_STEP_TOKENS, VALUE),
+    (EMBED_JOB_MEMORY_BYTES, VALUE),
+    (EMBED_MODEL_MEMORY_BYTES, VALUE),
     ("log-format", VALUE),
     ("config", VALUE),
     ("logpath", VALUE),
@@ -1255,6 +1365,7 @@ fn start(o: &Opts) -> Result<StartOpts, CliError> {
         oidc_providers: oidc_providers(o)?,
         mechanisms: mechanisms(o, fips)?,
         archive_url: archive_url(o, insecure)?,
+        embed: embed_opts(o)?,
     })
 }
 
@@ -1359,6 +1470,9 @@ usage:
                  [--tlsMode <mode>] [--tlsCertificateKeyFile <file>] [--tlsCAFile <file>]
                  [--tlsPublicCertificateKeyFile <file>]
                  [--insecure [--insecure-allow-remote]] [--archive-url <s3://bucket/prefix?region=r|file:///path>]
+                 [--embed-query-cache-bytes <bytes[K|M|G|T]>] [--embed-step-tokens <n>]
+                 [--embed-job-memory-bytes <bytes[K|M|G|T]>]
+                 [--embed-model-memory-bytes <bytes[K|M|G|T]>]
                  [--log-format text|json] [--config <file.yaml>]
                  [--logpath <file>] [--logappend] [--quiet | --verbose] [--maxConns <n>]
                  [--networkMessageCompressors <zstd,snappy,zlib|disabled>]
