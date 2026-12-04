@@ -101,8 +101,9 @@ impl ExchangeReceiver {
         self.codec.decode_frame(bytes)
     }
 
-    /// Takes a frame.
-    pub fn receive(&mut self, frame: BatchFrame) -> Result<()> {
+    /// Takes a frame, whose rows it reads where they are: they are decoded now, and not kept.
+    pub fn receive<B: AsRef<[u8]>>(&mut self, frame: BatchFrame<B>) -> Result<()> {
+        let rows = frame.bytes.as_ref();
         let known = frame.sender.checked_sub(self.first_sender).is_some_and(|i| i < self.senders);
         if frame.exchange != self.exchange || !known {
             return Err(error::internal(format!(
@@ -128,10 +129,10 @@ impl ExchangeReceiver {
                 frame.sender, frame.attempt
             )));
         }
-        let len = frame.bytes.len() as u64;
+        let len = rows.len() as u64;
         let granted = self.granted.entry(ledger).or_insert(self.credit);
         // One row larger than the whole credit comes when the sender holds all of it, and takes all of it.
-        let whole_row = len > self.credit && *granted == self.credit && is_one_row(&frame.bytes);
+        let whole_row = len > self.credit && *granted == self.credit && is_one_row(rows);
         if len > *granted && !whole_row {
             return Err(error::internal(format!(
                 "sender {} (attempt {}) sent {len} bytes over the {} bytes of its credit",
@@ -169,7 +170,7 @@ impl ExchangeReceiver {
             self.ended.insert(frame.sender, frame.attempt);
             return Ok(());
         }
-        let decoded = self.decode(&frame.bytes)?;
+        let decoded = self.decode(rows)?;
         let key = (frame.sender, frame.chunk);
         if decoded.is_none() && !self.chunks.contains_key(&key) {
             if frame.seq == 0 && frame.last_of_chunk {

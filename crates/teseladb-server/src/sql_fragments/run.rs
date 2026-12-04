@@ -248,7 +248,7 @@ impl FragmentRun {
     fn flush(&mut self, out: &mut Vec<(NodeId, SqlFrame)>) {
         while let Some((partition, frame)) = self.sender.next_frame() {
             let node = self.frame.outputs[partition].node;
-            out.push((node, batch_to_wire(self.frame.statement, partition as u32, &frame)));
+            out.push((node, batch_to_wire(self.frame.statement, partition as u32, frame)));
         }
     }
 

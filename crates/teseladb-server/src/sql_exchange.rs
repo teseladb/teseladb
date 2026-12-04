@@ -92,8 +92,10 @@ fn held_size(frame: &SqlFrame) -> usize {
         }
 }
 
-/// The port's frame of `frame`, of `statement`, to `partition`.
-pub fn batch_to_wire(statement: u128, partition: u32, frame: &BatchFrame) -> SqlFrame {
+/// The port's frame of `frame`, of `statement`, to `partition`. It keeps the rows of the frame where their sender
+/// wrote them: on the way to a receiver of this node nothing copies them, and the port writes them once on the way
+/// to another.
+pub fn batch_to_wire(statement: u128, partition: u32, frame: BatchFrame) -> SqlFrame {
     SqlFrame::Batch(SqlBatch {
         statement,
         exchange: frame.exchange,
@@ -104,12 +106,13 @@ pub fn batch_to_wire(statement: u128, partition: u32, frame: &BatchFrame) -> Sql
         seq: frame.seq,
         last_of_piece: frame.last_of_chunk,
         last_of_sender: frame.last_of_sender,
-        body: SqlBatchBody::Rows(Bytes::copy_from_slice(&frame.bytes)),
+        body: SqlBatchBody::Rows(Bytes::from_owner(frame.bytes)),
     })
 }
 
-/// The statement, partition and frame of an `SqlBatch` with rows; `None` for the list of pieces.
-pub fn batch_from_wire(batch: SqlBatch) -> Option<(u128, u32, BatchFrame)> {
+/// The statement, partition and frame of an `SqlBatch` with rows, which stay in the bytes the port's frame had;
+/// `None` for the list of pieces.
+pub fn batch_from_wire(batch: SqlBatch) -> Option<(u128, u32, BatchFrame<Bytes>)> {
     let SqlBatchBody::Rows(rows) = batch.body else {
         return None;
     };
@@ -124,7 +127,7 @@ pub fn batch_from_wire(batch: SqlBatch) -> Option<(u128, u32, BatchFrame)> {
             seq: batch.seq,
             last_of_chunk: batch.last_of_piece,
             last_of_sender: batch.last_of_sender,
-            bytes: rows.to_vec(),
+            bytes: rows,
         },
     ))
 }

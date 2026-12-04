@@ -58,9 +58,11 @@ pub enum Partitioning {
     },
 }
 
-/// A batch of an exchange: the frame `SqlBatch` without its header of the port.
+/// A batch of an exchange: the frame `SqlBatch` without its header of the port. Its rows are bytes of its own, as
+/// a sender writes them, or bytes that whoever carries the frame keeps (`B`): a receiver reads them where they
+/// are.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BatchFrame {
+pub struct BatchFrame<B = Vec<u8>> {
     /// The exchange.
     pub exchange: u32,
     /// The sender.
@@ -76,7 +78,23 @@ pub struct BatchFrame {
     /// The last frame of its sender to its partition.
     pub last_of_sender: bool,
     /// The rows, as whole units of them, each with its length; empty for a mark.
-    pub bytes: Vec<u8>,
+    pub bytes: B,
+}
+
+impl<B> BatchFrame<B> {
+    /// The same frame with `bytes` as its rows.
+    pub fn with_bytes<C>(self, bytes: C) -> BatchFrame<C> {
+        BatchFrame {
+            exchange: self.exchange,
+            sender: self.sender,
+            attempt: self.attempt,
+            chunk: self.chunk,
+            seq: self.seq,
+            last_of_chunk: self.last_of_chunk,
+            last_of_sender: self.last_of_sender,
+            bytes,
+        }
+    }
 }
 
 /// The credit a receiver grants a sender: the frame `SqlCredit`.
