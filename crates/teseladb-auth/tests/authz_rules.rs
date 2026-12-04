@@ -627,7 +627,8 @@ fn the_model_catalog_commands_need_their_actions_on_the_cluster() {
 #[test]
 fn the_built_in_roles_bring_the_model_catalog_actions_the_contract_gives_them() {
     let of = |name: &str| builtin(&RoleName::new(name, ADMIN_DB)).expect("a built-in role");
-    for name in ["clusterManager", "root"] {
+    // clusterAdmin holds every privilege of clusterManager and clusterMonitor, so it brings both.
+    for name in ["clusterManager", "clusterAdmin", "root"] {
         let role = of(name);
         assert!(allows(&role, &Target::Cluster, A::ManageEmbeddingModels), "{name}");
         assert!(allows(&role, &Target::Cluster, A::ListEmbeddingModels), "{name}");
