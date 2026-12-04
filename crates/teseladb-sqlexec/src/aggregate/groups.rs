@@ -1058,7 +1058,7 @@ mod tests {
         let all: Vec<usize> = (0..columns[0].len()).collect();
         table.intern(&rows, &all, &hashes, &mut out).expect("keys of this table");
         // The groups are the first rows of each key, in their order, whatever the table keeps.
-        let mut first = std::collections::HashMap::new();
+        let mut first = std::collections::BTreeMap::new();
         for (row, group) in out.iter().enumerate() {
             assert_eq!(*first.entry(rows.key(row)).or_insert(*group), *group, "row {row}");
         }
