@@ -5,7 +5,8 @@
 //! has them.
 
 use teseladb_bson::{Document, RawDoc, Value};
-use teseladb_meta::command::NodeState;
+use teseladb_meta::command::{Group0Command, NodeState};
+use teseladb_meta::embedding_models::{ListedModel, ModelEntry, NodeInference};
 use teseladb_meta::group0::Group0Sm;
 use teseladb_wire::commands::fcv::VERSIONS;
 
@@ -368,6 +369,75 @@ pub fn fcv_limit(sm: &Group0Sm) -> Option<String> {
         .max_by_key(|v| rank(v))
 }
 
+/// The memory of models a node has when `--embed-model-memory-bytes` is not given (026 `contracts/model-catalog.md`,
+/// «Límites»).
+pub const DEFAULT_MODEL_MEMORY_BYTES: u64 = 512 << 20;
+
+/// The tokenizers this binary runs, as the model file's algorithm code with the version of its implementation (026
+/// FR-017, FR-019): none yet, so a node of this binary does not join a cluster whose indexes pin one.
+pub const TOKENIZERS: [(u8, u32); 0] = [];
+
+/// The chunker versions this binary runs (026 FR-017, FR-022): none yet, with the same effect.
+pub const CHUNKERS: [u32; 0] = [];
+
+/// What this binary announces of its inference (026 `data-model.md` §12, FR-012, FR-014, FR-017, FR-118): the rows of
+/// the closed list it carries (`listed`, built-in or loadable, each with its version and SHA-256), its executors with
+/// the operator set of the graph one, its tokenizers and chunker versions, no copy of a loaded model yet, and
+/// `model_memory_free` bytes of memory of models.
+#[must_use]
+pub fn inference(listed: &[ListedModel], model_memory_free: u64) -> NodeInference {
+    use teseladb_embed::executor::{Executor, GRAPH_OPERATOR_SET};
+    let operator_set = |e: Executor| match e {
+        Executor::Static => 0,
+        Executor::Graph => GRAPH_OPERATOR_SET,
+    };
+    NodeInference {
+        listed: listed.to_vec(),
+        executors: Executor::ALL
+            .into_iter()
+            .map(|e| (e.name().to_owned(), operator_set(e)))
+            .collect(),
+        tokenizers: TOKENIZERS.into_iter().collect(),
+        chunkers: CHUNKERS.into_iter().collect(),
+        copies: std::collections::BTreeSet::new(),
+        model_memory_free,
+    }
+}
+
+/// The `SetNodeInference` (kind 60) node `node` proposes for `ours` (026 FR-012): while Group 0 holds something else
+/// of it, and once every node that is not removed decodes the entry (a node of the format before would stop applying
+/// Group 0 at it).
+#[must_use]
+pub fn inference_to_announce(
+    sm: &Group0Sm,
+    node: teseladb_types::NodeId,
+    ours: &NodeInference,
+) -> Option<Group0Command> {
+    if sm.embedding_models.nodes.get(&node) == Some(ours)
+        || !teseladb_meta::node_versions::all_run(sm, teseladb_meta::group0::SNAPSHOT_VERSION)
+    {
+        return None;
+    }
+    Some(Group0Command::SetNodeInference { node, inference: Box::new(ours.clone()) })
+}
+
+/// The built-in models of this binary (`builtins`, with the fields of their files' descriptors) that Group 0's leader
+/// registers now (026 FR-012): those every node that is not removed announces with the same version and SHA-256 and
+/// the catalog does not hold yet.
+#[must_use]
+pub fn builtins_to_register(sm: &Group0Sm, builtins: &[ModelEntry]) -> Vec<ModelEntry> {
+    let announced = teseladb_meta::node_versions::builtins_announced(sm);
+    builtins
+        .iter()
+        .filter(|e| {
+            announced
+                .iter()
+                .any(|r| r.name == e.name && r.version == e.version && r.sha256 == e.sha256)
+        })
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
@@ -653,6 +723,96 @@ mod tests {
             seeded: std::collections::BTreeSet::new(),
         });
         assert!(!split_cores(&sm), "a Meta2 range takes plain splits");
+    }
+
+    fn listed(name: &str, sha: u8, builtin: bool) -> ListedModel {
+        ListedModel { name: name.to_owned(), version: 1, sha256: [sha; 32], builtin }
+    }
+
+    fn builtin_entry(name: &str, sha: u8) -> ModelEntry {
+        ModelEntry {
+            name: name.to_owned(),
+            version: 1,
+            level: teseladb_meta::embedding_models::ModelLevel::Static,
+            kind: teseladb_meta::embedding_models::ModelKind::Embedding,
+            executor: teseladb_embed::executor::STATIC_NAME.to_owned(),
+            architecture: Vec::new(),
+            sha256: [sha; 32],
+            dimensions: 256,
+            matryoshka_dimensions: Vec::new(),
+            tokenizer: 0,
+            tokenizer_version: 1,
+            max_tokens: 512,
+            pooling: 1,
+            normalize: true,
+            query_prefix: String::new(),
+            document_prefix: String::new(),
+            license: "MIT".to_owned(),
+            origin: "origin@1".to_owned(),
+            source: teseladb_meta::embedding_models::ModelSource::Builtin,
+            state: teseladb_meta::embedding_models::ModelState::Ready,
+            pinned_by: std::collections::BTreeMap::new(),
+            memory_bytes: 0,
+            operator_set: 0,
+        }
+    }
+
+    /// 026 T080 (FR-012, FR-014, FR-017, FR-118): the announcement carries the rows of the closed list the binary
+    /// has, its executors with the operator set of the graph one, and the memory of models it has left.
+    #[test]
+    fn a_node_announces_its_list_its_executors_and_its_free_model_memory() {
+        use teseladb_embed::executor::{GRAPH_NAME, GRAPH_OPERATOR_SET, STATIC_NAME};
+        let rows = [listed(teseladb_names::MODEL_STATIC_MULTILINGUAL_1, 1, true)];
+        let i = inference(&rows, DEFAULT_MODEL_MEMORY_BYTES);
+        assert_eq!(i.listed, rows.to_vec());
+        let executors = [(STATIC_NAME.to_owned(), 0), (GRAPH_NAME.to_owned(), GRAPH_OPERATOR_SET)];
+        assert_eq!(i.executors, executors.into_iter().collect());
+        assert_eq!(i.tokenizers, TOKENIZERS.into_iter().collect());
+        assert_eq!(i.chunkers, CHUNKERS.into_iter().collect());
+        assert!(i.copies.is_empty(), "a node starts without the copy of a loaded model");
+        assert_eq!(i.model_memory_free, 512 << 20);
+    }
+
+    /// 026 T080: the node announces while Group 0 holds something else of it, once every node reads kind 60.
+    #[test]
+    fn a_node_announces_while_group_0_holds_something_else() {
+        use NodeState::Active;
+        use teseladb_meta::group0::SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS;
+        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        let ours = inference(&[], DEFAULT_MODEL_MEMORY_BYTES);
+        let want =
+            Group0Command::SetNodeInference { node: NodeId(1), inference: Box::new(ours.clone()) };
+        assert_eq!(inference_to_announce(&sm, NodeId(1), &ours), Some(want));
+        sm.embedding_models.announce(NodeId(1), ours.clone());
+        assert_eq!(inference_to_announce(&sm, NodeId(1), &ours), None, "Group 0 holds it");
+        let less = NodeInference { model_memory_free: 1, ..ours.clone() };
+        assert!(inference_to_announce(&sm, NodeId(1), &less).is_some(), "it changed");
+        let format_28 = Document::new()
+            .with(FORMAT, i64::from(SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS))
+            .to_bytes()
+            .unwrap();
+        sm.settings.insert(key(NodeId(2)), format_28);
+        assert_eq!(inference_to_announce(&sm, NodeId(1), &less), None, "node 2 reads format 28");
+    }
+
+    /// 026 T080 (FR-012): Group 0's leader registers a built-in model of the binary once every node announces it
+    /// with the same version and SHA-256, and only then.
+    #[test]
+    fn a_builtin_model_is_registered_once_every_node_announces_it() {
+        use NodeState::Active;
+        let name = teseladb_names::MODEL_STATIC_MULTILINGUAL_1;
+        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        let binary = [builtin_entry(name, 1)];
+        let carries = |sha| inference(&[listed(name, sha, true)], DEFAULT_MODEL_MEMORY_BYTES);
+        sm.embedding_models.announce(NodeId(1), carries(1));
+        assert!(builtins_to_register(&sm, &binary).is_empty(), "node 2 announced nothing");
+        sm.embedding_models.announce(NodeId(2), carries(2));
+        assert!(builtins_to_register(&sm, &binary).is_empty(), "node 2 has another file");
+        sm.embedding_models.announce(NodeId(2), carries(1));
+        assert_eq!(builtins_to_register(&sm, &binary), binary.to_vec());
+        assert!(builtins_to_register(&sm, &[builtin_entry(name, 3)]).is_empty(), "another file");
+        sm.embedding_models.models.insert(binary[0].key(), binary[0].clone());
+        assert!(builtins_to_register(&sm, &binary).is_empty(), "it is in the catalog");
     }
 
     #[test]

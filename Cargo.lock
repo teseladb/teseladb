@@ -445,6 +445,7 @@ dependencies = [
  "teseladb-changestream",
  "teseladb-columns",
  "teseladb-crypto",
+ "teseladb-embed",
  "teseladb-exec",
  "teseladb-hash",
  "teseladb-hlc",

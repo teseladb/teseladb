@@ -18,7 +18,7 @@ use crate::command::snapshot_codec::{
 use crate::command::{Group0Command, NodeAddrs, NodeState};
 use crate::ddl_log::{DdlChange, DdlLog};
 use crate::descriptors::RangeIndex;
-use crate::embedding_models::{EmbeddingModels, ModelError, ModelKey, StateChange};
+use crate::embedding_models::{EmbeddingModels, ModelError, ModelKey, NodeInference, StateChange};
 use crate::enroll_tokens::{EnrollTokens, TokenError};
 use crate::indexes::{IndexEntry, Indexes};
 use crate::meta2::{Meta1, Meta2Range};
@@ -663,6 +663,19 @@ impl Group0Sm {
             .map_err(Group0Error::EmbeddingModel)
     }
 
+    /// `SetNodeInference` (kind 60): what a node that is not removed announces of its inference (026 FR-012, FR-014).
+    fn set_node_inference(
+        &mut self,
+        node: NodeId,
+        inference: &NodeInference,
+    ) -> Result<Group0Result, Group0Error> {
+        if !self.nodes.get(&node).is_some_and(|n| n.state != NodeState::Removed) {
+            return Err(Group0Error::NoSuchNode);
+        }
+        self.embedding_models.announce(node, inference.clone());
+        Ok(Group0Result::Ok)
+    }
+
     /// `CreateTenant`: a valid name no tenant has, with the next number.
     fn create_tenant(&mut self, name: &str) -> Result<Group0Result, Group0Error> {
         if !crate::tenants::valid_name(name) {
@@ -824,9 +837,10 @@ impl Group0Sm {
             {
                 Err(Group0Error::NotEveryNodeRunsIt)
             }
-            // A node of format 28 does not decode kinds 57 and 58 (026 FR-012): their proposer asks first.
+            // A node of format 28 does not decode kinds 57, 58 and 60 (026 FR-012): their proposer asks first.
             Group0Command::RegisterEmbeddingModel(_)
             | Group0Command::SetEmbeddingModelState { .. }
+            | Group0Command::SetNodeInference { .. }
                 if !crate::node_versions::all_run(self, SNAPSHOT_VERSION) =>
             {
                 Err(Group0Error::NotEveryNodeRunsIt)
@@ -840,6 +854,9 @@ impl Group0Sm {
             }
             Group0Command::SetEmbeddingModelState { model, change } => {
                 self.set_model_state(model, *change)
+            }
+            Group0Command::SetNodeInference { node, inference } => {
+                self.set_node_inference(*node, inference)
             }
             Group0Command::SplitRangeTo { group, at, core } => {
                 let capped = self.capped_collections();

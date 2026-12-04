@@ -288,6 +288,7 @@ teseladb-io = { path = "../teseladb-io" }
 teseladb = { path = "../teseladb-engine", default-features = false }
 teseladb-multiraft = { path = "../teseladb-multiraft" }
 teseladb-meta = { path = "../teseladb-meta" }
+teseladb-embed = { path = "../teseladb-embed" }
 teseladb-router = { path = "../teseladb-router" }
 teseladb-lsm = { path = "../teseladb-lsm" }
 teseladb-range = { path = "../teseladb-range" }

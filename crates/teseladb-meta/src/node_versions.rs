@@ -9,6 +9,7 @@ use teseladb_types::NodeId;
 
 use crate::catalog::{Catalog, CatalogCommand};
 use crate::command::{Group0Command, NodeState, RestoredSecurity};
+use crate::embedding_models::{ListedModel, ModelKey};
 use crate::group0::{
     Group0Sm, SNAPSHOT_VERSION, SNAPSHOT_VERSION_WITHOUT_ARCHIVE,
     SNAPSHOT_VERSION_WITHOUT_ARCHIVE_KEYS, SNAPSHOT_VERSION_WITHOUT_DB_MARKS,
@@ -140,13 +141,13 @@ pub fn all_read_entry(sm: &Group0Sm, cmd: &Group0Command) -> bool {
         // Kind 34 came with format 25, kind 35 with format 26.
         Group0Command::SetNodeVoting { .. } => all_run(sm, SNAPSHOT_VERSION_WITHOUT_ARCHIVE_KEYS),
         Group0Command::ArchiveKey { .. } => all_run(sm, SNAPSHOT_VERSION_WITHOUT_DROPPED_AT),
-        // Kind 36 came with format 28 (007 FR-040), kinds 57 and 58 with format 29 (026 FR-011).
+        // Kind 36 came with format 28 (007 FR-040), kinds 57, 58 and 60 with format 29 (026 FR-011).
         Group0Command::SplitRangeTo { .. } => {
             all_run(sm, SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS)
         }
-        Group0Command::RegisterEmbeddingModel(_) | Group0Command::SetEmbeddingModelState { .. } => {
-            all_run(sm, SNAPSHOT_VERSION)
-        }
+        Group0Command::RegisterEmbeddingModel(_)
+        | Group0Command::SetEmbeddingModelState { .. }
+        | Group0Command::SetNodeInference { .. } => all_run(sm, SNAPSHOT_VERSION),
         // The limits' last byte was a `bool`: the archive and SQL switches give it values a node
         // of the version before refuses.
         Group0Command::SetTenantLimits { limits, .. } if switched(limits) => {
@@ -157,6 +158,30 @@ pub fn all_read_entry(sm: &Group0Sm, cmd: &Group0Command) -> bool {
         }
         _ => true,
     }
+}
+
+/// The built-in rows of the closed list that every node that is not removed announces with the same version and
+/// SHA-256 (`SetNodeInference`, kind 60) and the catalog of models does not hold yet, in the order of the first
+/// node's list: the built-in models Group 0's leader registers (026 FR-012). None while some node announced nothing.
+#[must_use]
+pub fn builtins_announced(sm: &Group0Sm) -> Vec<ListedModel> {
+    let live: Vec<NodeId> =
+        sm.nodes.values().filter(|n| n.state != NodeState::Removed).map(|n| n.id).collect();
+    let models = &sm.embedding_models;
+    let Some(first) = live.first().and_then(|n| models.nodes.get(n)) else { return Vec::new() };
+    let everywhere = |row: &ListedModel| {
+        live.iter().all(|n| models.nodes.get(n).is_some_and(|i| i.listed.contains(row)))
+    };
+    first
+        .listed
+        .iter()
+        .filter(|row| row.builtin && everywhere(row))
+        .filter(|row| {
+            let key = ModelKey { name: row.name.clone(), version: row.version };
+            models.get(&key).is_none()
+        })
+        .cloned()
+        .collect()
 }
 
 /// Whether tenant limits `l` set a switch the formats before 23 do not write (025 FR-079).
