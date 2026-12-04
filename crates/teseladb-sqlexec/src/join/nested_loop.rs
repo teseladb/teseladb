@@ -97,6 +97,44 @@ thread_local! {
     static GATHERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The pairs this thread's joins asked one by one whether they were admitted ([`asked`]).
+    static ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, a pair asked on its own whether it is admitted.
+#[inline]
+fn asked() {
+    #[cfg(test)]
+    ASKED.with(|pairs| pairs.set(pairs.get() + 1));
+}
+
+/// The right row of no pair.
+const NO_ROW: u32 = u32::MAX;
+
+/// The right row each of `rows` left rows is admitted with by `masks`, the answer of each right row's condition
+/// for every left row, when no left row is admitted with two: [`NO_ROW`] for a left row admitted with none.
+/// `None` when a left row is admitted with more than one right row. The masks are read a row admitted at a
+/// time: asked pair by pair, a million rows against ten ranges were ten million questions for a million
+/// answers, 21 % of the CPU of such a join (025 campaign, profiled pass `t1-all`).
+fn one_right_row(masks: &[BooleanArray], rows: usize) -> Option<Vec<u32>> {
+    let mut right_of = vec![NO_ROW; rows];
+    for (right_row, mask) in masks.iter().enumerate() {
+        let admitted = match mask.nulls() {
+            Some(nulls) => mask.values() & nulls.inner(),
+            None => mask.values().clone(),
+        };
+        for offset in admitted.set_indices() {
+            if right_of[offset] != NO_ROW {
+                return None;
+            }
+            right_of[offset] = right_row as u32;
+        }
+    }
+    Some(right_of)
+}
+
 /// The columns of `side` for the pairs of rows `index`: those the condition reads (`read`) with the values of
 /// their rows, the others without any value, which nobody reads before the condition decides.
 fn gathered(side: &RecordBatch, index: &UInt32Array, read: &[bool]) -> Result<Vec<ArrayRef>> {
@@ -250,15 +288,32 @@ impl NestedLoopJoin {
                 }
             };
             let semi = matches!(self.kind, JoinType::Semi | JoinType::Anti);
+            // With the answers of each right row for the left rows, the right row of each left row is read from
+            // them when none has two.
+            let one = match &admitted {
+                Admitted::Rows(masks) => one_right_row(masks, rows),
+                _ => None,
+            };
             for offset in 0..rows {
                 let mut found = false;
-                for right_row in 0..right_rows {
-                    if admits(offset, right_row) {
-                        found = true;
-                        if semi {
-                            break;
+                match &one {
+                    Some(right_of) => {
+                        found = right_of[offset] != NO_ROW;
+                        if found && !semi {
+                            pairs.push(((from + offset) as u32, Some(right_of[offset])));
                         }
-                        pairs.push(((from + offset) as u32, Some(right_row as u32)));
+                    }
+                    None => {
+                        for right_row in 0..right_rows {
+                            asked();
+                            if admits(offset, right_row) {
+                                found = true;
+                                if semi {
+                                    break;
+                                }
+                                pairs.push(((from + offset) as u32, Some(right_row as u32)));
+                            }
+                        }
                     }
                 }
                 let kept = match self.kind {
@@ -282,6 +337,28 @@ impl NestedLoopJoin {
                 &UInt32Array::from_iter_values(pairs.iter().map(|(row, _)| *row)),
             )?;
             return Ok(self.out.as_mut().invariant("no coalescer")?.push_batch(kept)?);
+        }
+        // Every left row once, in its order and with a right row: the left rows go as they are and the right
+        // rows are taken from the right side, with no copy of a left row and no row of nulls to choose from.
+        let each_once = pairs.len() == rows
+            && pairs
+                .iter()
+                .enumerate()
+                .all(|(offset, (row, right))| *row as usize == from + offset && right.is_some());
+        if each_once {
+            let right_rows =
+                UInt32Array::from_iter_values(pairs.iter().filter_map(|(_, right)| *right));
+            let mut columns: Vec<ArrayRef> = left.slice(from, rows).columns().to_vec();
+            for column in built.columns() {
+                columns.push(take(column.as_ref(), &right_rows, None)?);
+            }
+            let out = RecordBatch::try_new_with_options(
+                self.schema.clone(),
+                columns,
+                &RecordBatchOptions::new().with_row_count(Some(rows)),
+            )?;
+            self.out.as_mut().invariant("no coalescer")?.push_batch(out)?;
+            return Ok(());
         }
         let left_side = take_record_batch(
             left,
@@ -551,6 +628,7 @@ mod tests {
             inputs.finish(LEFT);
 
             GATHERED.with(|values| values.set(0));
+            ASKED.with(|pairs| pairs.set(0));
             let env = env();
             let mut out = Vec::new();
             loop {
@@ -575,8 +653,10 @@ mod tests {
             }
             Ok(GATHERED.with(std::cell::Cell::get))
         };
-        // Ten segments: a thousand pairs, and no value gathered to decide them.
+        // Ten segments: a thousand pairs, and no value gathered to decide them. Each score is in one segment:
+        // its segment is read from the answers of the segments, and no pair is asked on its own.
         assert_eq!(joined(10)?, 0);
+        assert_eq!(ASKED.with(std::cell::Cell::get), 0, "pairs asked one by one");
         // More segments than the join keeps a condition for: three columns read of five for each of the
         // half million pairs.
         let many = MOST_ROWS_BY_VALUE as i64 + 904;
