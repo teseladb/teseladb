@@ -3,6 +3,7 @@
 mod bounds;
 mod hash;
 mod nested_loop;
+mod ranges;
 
 pub use bounds::{
     BoundsSink, BoundsTracker, KeyBounds, MOST_IN_VALUES, drops_unmatched_probe_rows,

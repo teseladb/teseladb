@@ -18,6 +18,7 @@ use teseladb_sqlplan::common::utils::memory::RecordBatchMemoryCounter;
 use teseladb_sqlplan::common::{Result, ScalarValue, SqlError};
 
 use super::JoinType;
+use super::ranges::Ranges;
 use crate::budget::Budget;
 use crate::error;
 use crate::error::Invariant;
@@ -56,6 +57,9 @@ pub struct NestedLoopJoin {
     /// For each column of the right side kept, the column as one of values of one length when it is of texts
     /// or binary values that are so: its rows are taken by their place.
     one_length: Vec<Option<OneLength>>,
+    /// The condition as the spans each right row admits of the left columns it compares, when it is one of
+    /// ranges and the right side has few enough rows ([`MOST_ROWS_BY_VALUE`]): no expression is asked then.
+    ranges: Option<Ranges>,
     pending: Option<(Batch, usize)>,
     out: Option<BatchCoalescer>,
     flushed: bool,
@@ -240,6 +244,7 @@ impl NestedLoopJoin {
             by_row: Vec::new(),
             given: None,
             one_length: Vec::new(),
+            ranges: None,
             pending: None,
             out: None,
             flushed: false,
@@ -279,7 +284,10 @@ impl NestedLoopJoin {
         let right_rows = built.num_rows();
         let mut pairs: Vec<(u32, Option<u32>)> = Vec::new();
         if right_rows > 0 {
-            let admitted = if !self.by_row.is_empty() {
+            let admitted = if let Some(ranges) = self.ranges.as_mut() {
+                // A condition of ranges: each left value is told inside or outside the span of each right row.
+                Admitted::Rows(ranges.admitted(&left.slice(from, rows))?)
+            } else if !self.by_row.is_empty() {
                 // The condition of each right row over the left rows alone: nothing is gathered for a pair.
                 let slice = left.slice(from, rows);
                 let masks = self
@@ -519,6 +527,15 @@ impl NestedLoopJoin {
                         self.one_length = built.columns().iter().map(OneLength::of).collect();
                         self.built = Some(built);
                         self.by_row = self.conditions_by_row()?;
+                        self.ranges = match (&self.filter, &self.built, self.by_row.is_empty()) {
+                            (Some(filter), Some(built), false) => {
+                                Ranges::of(filter, &self.candidate_schema, self.left_columns, built)
+                            }
+                            _ => None,
+                        };
+                        if self.ranges.is_some() {
+                            self.by_row.clear();
+                        }
                         self.right.clear();
                         self.right_held = RecordBatchMemoryCounter::new();
                         continue;
@@ -901,6 +918,42 @@ mod tests {
                 let (_, _, rows) = joined(kind, 110, SEGMENTS, units)?;
                 assert_eq!(rows, wanted(kind, 110, SEGMENTS), "{kind:?}, {units} units a step");
             }
+        }
+        Ok(())
+    }
+
+    /// A condition that puts each left row in the ranges of the right rows was asked of the left rows as an
+    /// expression for each right row, 44.5 % of the CPU of a join of a million rows with ten ranges (025
+    /// campaign, profiled pass `g9-all`). Each left value is told inside or outside the span of each right row.
+    #[test]
+    fn a_condition_of_ranges_is_told_by_the_span_of_each_right_row() -> Result<()> {
+        let pairs = Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, true),
+        ]);
+        let column =
+            |name: &str, index| -> Rc<dyn PhysicalExpr> { Rc::new(Column::new(name, index)) };
+        let compare = |op| {
+            crate::physical_expr::expressions::binary(column("a", 0), op, column("b", 1), &pairs)
+        };
+        // a < b, of ranges; and a <> b, which is not and is asked as an expression.
+        for (op, told, wanted) in [
+            (teseladb_sqlplan::expr::Operator::Lt, 6, vec![[1, 2], [1, 3], [2, 3]]),
+            (teseladb_sqlplan::expr::Operator::NotEq, 0, vec![[1, 2], [1, 3], [2, 3], [3, 2]]),
+        ] {
+            let mut join =
+                NestedLoopJoin::try_new(JoinType::Inner, side("a"), side("b"), Some(compare(op)?))?;
+            crate::join::ranges::values_told();
+            let left = vec![batch("a", &[1, 2, 3])];
+            let (rows, _) = run(&mut join, left, vec![batch("b", &[2, 3])], &env(), 1_000)?;
+            let wanted: Vec<Vec<Option<i64>>> =
+                wanted.iter().map(|pair| pair.iter().map(|value| Some(*value)).collect()).collect();
+            assert_eq!(rows, wanted, "a {op} b");
+            assert_eq!(
+                crate::join::ranges::values_told(),
+                told,
+                "left values told by spans, a {op} b"
+            );
         }
         Ok(())
     }
