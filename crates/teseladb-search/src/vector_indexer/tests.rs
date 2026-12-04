@@ -485,7 +485,7 @@ fn text_query(text: &str) -> VectorQuery {
         .with("exact", true)
         .with("limit", 10);
     let mut q = VectorQuery::parse(&d).expect("valid");
-    q.vector = fake_vector(text, AUTO_DIMS as usize).into_iter().map(f64::from).collect();
+    q.vector = fake_vector(text, AUTO_DIMS as usize);
     q
 }
 
@@ -592,7 +592,9 @@ fn reshaping_keeps_the_vectors_without_embedding_again() {
         let want = fake_vector(t, AUTO_DIMS as usize);
         assert_eq!(ix.vector(&[i as u8], "body"), Some(&want[..]), "{i}");
     }
-    assert_eq!(run(&ix, &text_query(&texts[33])).first(), Some(&(33, 1.0)));
+    let found = run(&ix, &text_query(&texts[33]));
+    assert_eq!(found.first(), Some(&(33, 1.0)));
+    assert!(found[1..].iter().all(|(_, score)| *score < 1.0), "{found:?}");
 }
 
 /// 026 FR-047 (T091): an index without an automatic embedding field creates no job and takes no
