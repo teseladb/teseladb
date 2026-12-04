@@ -51,7 +51,7 @@ const NO_HEAD: u128 = u128::MAX;
 /// The first [`HEAD_BYTES`] bytes of the key `row` as a number that orders as they do, a shorter key filled with
 /// zeros: two keys whose numbers differ order as their numbers, and two with the same number are compared whole.
 #[inline]
-fn head(row: &[u8]) -> u128 {
+pub(super) fn head(row: &[u8]) -> u128 {
     if let Some(first) = row.first_chunk::<HEAD_BYTES>() {
         return u128::from_be_bytes(*first);
     }
