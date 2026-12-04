@@ -34,22 +34,22 @@ const DATA: [(&str, &[u8], &str); 4] = [
     (
         "unigram-capped",
         include_bytes!("testdata/unigram-capped.tdata"),
-        "64ed3f9e90ab8566a9987f7b59def195c5f16715bb9fe75d0e4b92937468a970",
+        "4a6051e86c642e7669d9e70d83135150d32f7edfac319f221f30e8fa453f60c6",
     ),
     (
         "wordpiece-capped",
         include_bytes!("testdata/wordpiece-capped.tdata"),
-        "17a69a01cffa480f5daa1a81aae7ae3cc07ab1674b06a9c0cb6b880a97f48d95",
+        "474695f9e58dd46c5595e5ba82f9a30064f55df91526d2b6d3f5c6f3d664b324",
     ),
     (
         "wordpiece-multilingual",
         include_bytes!("testdata/wordpiece-multilingual.tdata"),
-        "27f0b6996cfb40106fdde266800f963c46b78544db77a387a51177850e23920c",
+        "2e82ba214d1d9ad8990f8d90203186815696dffc90fd3f0aea130581b77e0aa0",
     ),
     (
         "wordpiece-english",
         include_bytes!("testdata/wordpiece-english.tdata"),
-        "135544c9c321542f4f1b8ecf77505a9deed5a68c7a89443bf98b3117357aedbc",
+        "362b673fa6f9a4b8657aeb404bbd7427c8d757bf4f3dda3addca5b33423970c4",
     ),
 ];
 
@@ -319,6 +319,18 @@ fn the_capped_models_cut_long_texts_and_say_so() {
     let tokenizer = data.tokenizer(&added);
     let (ids, summary) = encode(&tokenizer, &long);
     assert_eq!((ids.len(), summary.truncated), (512, true));
+}
+
+#[test]
+fn the_capped_models_cap_the_ids_before_dropping_the_unknown_token() {
+    // Six hundred unknown words fill the cap of 512 before the ten known ones come; 511 known words and one unknown
+    // fill it before the last two.
+    let data = load("wordpiece-capped");
+    let unknown_first = format!("{}{}", "\u{2603} ".repeat(600), "hello ".repeat(10));
+    assert_eq!(data.case(&unknown_first).ids, Vec::<u32>::new());
+    assert!(data.case(&unknown_first).truncated);
+    let unknown_last = format!("{}\u{2603} hi there", "hello ".repeat(511));
+    assert_eq!(data.case(&unknown_last).ids.len(), 511);
 }
 
 // Hand-written WordPiece cases.

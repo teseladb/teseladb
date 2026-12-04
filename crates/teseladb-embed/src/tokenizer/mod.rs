@@ -5,8 +5,10 @@
 //! - [`vocab`], the vocabulary as a double-array trie over the model file's bytes.
 //! - [`normalize`], the BERT normalizer, the precompiled charsmap and the spacing of the Unigram models (026 T065).
 //! - [`wordpiece`] and [`unigram`], the two algorithms of the level-1 list (026 T067).
+//! - [`max_length`], the cut to the model's maximum length and the count of cut texts (026 T069).
 
 pub mod grapheme;
+pub mod max_length;
 pub mod normalize;
 #[rustfmt::skip]
 pub mod tables;
