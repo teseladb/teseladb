@@ -206,12 +206,50 @@ fn a_sender_without_credit_holds_one_batch_per_partition_and_stops_asking_for_ch
     assert!(sender.wants_chunks());
     let batches = numbers(5000, 1000);
     sender.push(0, &batches[0]).expect("pushed");
+    // The batch is many times the credit: what the credit lets through goes, and the rest waits for more.
+    let sent: usize = drain(&mut sender).iter().map(|(_, frame)| frame.bytes.len()).sum();
+    assert!(sent <= 1000, "{sent} bytes sent with a credit of 1000");
     assert!(sender.next_frame().is_none(), "a batch over the credit waits");
     assert!(!sender.wants_chunks(), "a sender with a waiting batch asks for no more chunks");
-    assert_eq!(sender.waiting_frames(), 1);
+    assert!(sender.waiting_frames() >= 1);
     sender.grant(0, CREDIT);
-    assert!(sender.next_frame().is_some());
+    assert!(!drain(&mut sender).is_empty());
+    assert_eq!(sender.waiting_frames(), 0);
     assert!(sender.wants_chunks());
+}
+
+/// A batch larger than the whole credit of its partition goes through it in frames, one after another as the
+/// credit comes back: over the whole credit only a unit of rows alone may go, so a frame of several units larger
+/// than it could never leave, and its sender waited for ever (the simulator's `sql_exchange` workload, whose
+/// receivers grant 512 bytes, found it).
+#[test]
+fn a_batch_over_the_whole_credit_of_its_partition_goes_through_it_in_frames() {
+    const SMALL: u64 = 512;
+    let mut sender = sender(0, Partitioning::Gather, 1);
+    let mut receiver =
+        ExchangeReceiver::try_new(7, 1, SMALL, numbers_schema()).expect("a receiver");
+    sender.grant(0, receiver.initial_credit());
+    sender.push(0, &numbers(2_000, 2_000)[0]).expect("pushed");
+    sender.end_chunk(0);
+    sender.finish();
+    let mut frames_sent = 0;
+    loop {
+        let frames = drain(&mut sender);
+        if frames.is_empty() {
+            break;
+        }
+        for (_, frame) in frames {
+            frames_sent += 1;
+            receiver.receive(frame).expect("a frame its credit lets through");
+            for credit in receiver.credits() {
+                sender.grant(0, credit.bytes.into());
+            }
+        }
+    }
+    assert_eq!(sender.waiting_frames(), 0, "frames no credit will ever let through");
+    assert!(frames_sent > 2, "{frames_sent} frames for a batch many times the credit");
+    assert_eq!(ints(&delivered(&mut receiver), 0), (0..2_000).map(Some).collect::<Vec<_>>());
+    assert!(receiver.is_finished());
 }
 
 #[test]
