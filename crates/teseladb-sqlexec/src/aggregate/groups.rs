@@ -671,8 +671,8 @@ struct TextGroups {
     /// groups are as many as those of a table asked ahead ([`STAGED_FROM`]).
     seen: Vec<Seen>,
     /// The groups of the texts of at most [`TINY_TEXT`] bytes by the text itself ([`tiny_place`]): at the place
-    /// of each, its group plus one, or zero. Empty until a batch of texts of one such length comes
-    /// ([`TextGroups::intern_tiny`]).
+    /// of each, the word of the text that holds it in its high half and the group of that text plus one in its
+    /// low half, or zero. Empty until a batch of texts of one such length comes ([`TextGroups::intern_tiny`]).
     tiny: Vec<u32>,
 }
 
@@ -680,16 +680,23 @@ struct TextGroups {
 const TINY_TEXT: usize = 2;
 
 /// The places of the texts of at most [`TINY_TEXT`] bytes: one of the text of no byte, 256 of those of one and
-/// 65,536 of those of two.
-const TINY_PLACES: usize = 1 + 256 + 65_536;
+/// 4,096 of those of two, 17 KiB in all. Every fragment of a statement has its own table of groups: with a place
+/// for each text of two bytes, 263 KiB a table, an aggregation by a code of two letters over 53 fragments was
+/// 5 % slower in the node than with no places at all (025 campaign, series `t3m`, configuration `y10`).
+const TINY_PLACES: usize = 1 + 256 + 4_096;
 
-/// The place of a text of `len` bytes, at most [`TINY_TEXT`], whose word is `word`.
+/// The most groups a place of the tiny texts tells: the group plus one is the low half of the place.
+const TINY_GROUPS: u32 = 0xFFFF;
+
+/// The place of a text of `len` bytes, at most [`TINY_TEXT`], whose word is `word`: the text itself, or six bits
+/// of each byte of a text of two. The codes of capital letters have then a place each, and so have those of
+/// small letters and those of digits; two texts of one place are told by the word the place keeps.
 #[inline]
 fn tiny_place(word: u64, len: usize) -> usize {
     match len {
         0 => 0,
         1 => 1 + (word & 0xFF) as usize,
-        _ => 257 + (word & 0xFFFF) as usize,
+        _ => 257 + (((word & 0x3F) << 6) | ((word >> 8) & 0x3F)) as usize,
     }
 }
 
@@ -943,7 +950,8 @@ impl TextGroups {
     /// length, or asks the texts seen last. That took 2.0 ns a row for a code of two letters of two hundred
     /// values, 26.7 % of the CPU of an aggregation of ten million rows by it (025 campaign, profiled pass
     /// `g9-all`; example `aggregate_floor`, line `country`). A text not seen before is searched in the table, as
-    /// any other, and so is a new group in the order it came.
+    /// any other, and so is a new group in the order it came; and so is, each time, a text whose place another
+    /// text holds, or whose group is past [`TINY_GROUPS`].
     fn intern_tiny(
         &mut self,
         (first, len): (usize, usize),
@@ -965,17 +973,19 @@ impl TextGroups {
                 _ => u64::from(u16::from_le_bytes([values[at], values[at + 1]])),
             };
             let place = tiny_place(number, len);
-            let group = match self.tiny[place] {
-                0 => {
-                    let hash = match hashes.get(row) {
-                        Some(&hash) => hash,
-                        None => word_hash(&keyed, number, len),
-                    };
-                    let group = self.search_word(&values[at..at + len], number, hash, usize::MAX);
-                    self.tiny[place] = group + 1;
-                    group
+            let kept = self.tiny[place];
+            let group = if kept != 0 && u64::from(kept >> 16) == number {
+                (kept & TINY_GROUPS) - 1
+            } else {
+                let hash = match hashes.get(row) {
+                    Some(&hash) => hash,
+                    None => word_hash(&keyed, number, len),
+                };
+                let group = self.search_word(&values[at..at + len], number, hash, usize::MAX);
+                if kept == 0 && group < TINY_GROUPS {
+                    self.tiny[place] = ((number as u32) << 16) | (group + 1);
                 }
-                kept => kept - 1,
+                group
             };
             out.push(group as usize);
         }
@@ -2409,6 +2419,39 @@ mod tests {
         // Only the short texts of the batch of several lengths asked the texts seen last: 500 codes and 500
         // letters among its 2,000 rows.
         assert_eq!(asked, 1_000, "texts that asked the texts seen last");
+    }
+
+    /// The places of the texts of one tiny length take a few kilobytes, for every fragment of a statement has
+    /// its own table of groups: 263 KiB of places made an aggregation by a code of two letters over 53 fragments
+    /// 5 % slower in the node. Two texts of two bytes may then have one place, which the first that came keeps:
+    /// each row is in the group of its text all the same.
+    #[test]
+    fn the_places_of_tiny_texts_take_a_few_kilobytes_and_two_texts_of_one_place_keep_their_groups()
+    {
+        use teseladb_columns::array::StringArray;
+
+        // Six bits of each byte: "aA" and "!A" have one place, and so have "p0" and "00".
+        let names = ["aA", "ES", "!A", "FR", "p0", "00", "ES", "aA"];
+        assert_eq!(tiny_place(short_word(b"aA"), 2), tiny_place(short_word(b"!A"), 2));
+        assert_eq!(tiny_place(short_word(b"p0"), 2), tiny_place(short_word(b"00"), 2));
+        let codes: ArrayRef =
+            Rc::new(StringArray::from_iter_values((0..4_000).map(|n| names[n % names.len()])));
+        let types = [DataType::Utf8];
+        let keys = KeyRows::try_new(&types, 7).expect("keys");
+        let mut table = keys.table();
+        let (mut hashes, mut groups) = (Vec::new(), Vec::new());
+        let columns = [codes];
+        let rows = keys.rows_of_one_table(&columns, &table, &mut hashes).expect("rows");
+        let which: Vec<usize> = (0..4_000).collect();
+        table.intern(&rows, &which, &hashes, &mut groups).expect("keys of this table");
+        // The groups in the order their texts came: aA, ES, !A, FR, p0 and 00.
+        let wanted: Vec<usize> = (0..4_000).map(|n| [0, 1, 2, 3, 4, 5, 1, 0][n % 8]).collect();
+        assert_eq!(groups, wanted);
+        assert_eq!(table.len(), 6);
+        let texts = table.texts.as_ref().expect("a table of texts");
+        let room = size_of_val(texts.tiny.as_slice());
+        assert!(room > 0, "no places were made for a batch of codes");
+        assert!(room <= 32 << 10, "{room} bytes of places for the tiny texts of one table");
     }
 
     /// The word of a text read at once, eight bytes where its column has them, is the word put together by its

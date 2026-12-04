@@ -45,6 +45,15 @@ const DEVICES: [&str; 5] = ["mobile", "desktop", "tablet", "tv", "watch"];
 /// The units of a step: what the node gives an operator that does some hundred units a microsecond.
 const STEP_UNITS: u64 = 102_400;
 
+/// The units of a step of this run: [`STEP_UNITS`], or those `FLOOR_STEP_UNITS` says. A node whose steps are of
+/// some thousands of rows cuts each batch in several, and what an operator does once for each step counts more.
+fn step_units() -> u64 {
+    std::env::var("FLOOR_STEP_UNITS")
+        .ok()
+        .and_then(|units| units.parse().ok())
+        .unwrap_or(STEP_UNITS)
+}
+
 /// 64 well mixed bits from a number.
 fn mix(x: u64) -> u64 {
     let x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -62,6 +71,7 @@ fn schema() -> SchemaRef {
         Field::new("user_and_code", DataType::Int64, true),
         Field::new("user_by_code", DataType::Int64, true),
         Field::new("country", DataType::Utf8, true),
+        Field::new("segment", DataType::Utf8, true),
     ]))
 }
 
@@ -91,6 +101,11 @@ fn batches(schema: &SchemaRef) -> Vec<RecordBatch> {
                 ((user << 16) | code) as i64
             })));
             let rows_of_batch = rows.clone();
+            // One of eight letters.
+            let segments: ArrayRef =
+                Rc::new(StringArray::from_iter_values(rows.clone().map(|n| {
+                    ["a", "b", "c", "d", "e", "f", "g", "h"][(mix(n ^ 6) >> 40) as usize % 8]
+                })));
             let dense: ArrayRef = Rc::new(Int64Array::from_iter_values(rows.map(|n| {
                 let (user, code) = pair(n);
                 (user * 8 + code) as i64
@@ -104,7 +119,7 @@ fn batches(schema: &SchemaRef) -> Vec<RecordBatch> {
                 })));
             RecordBatch::try_new(
                 Rc::clone(schema),
-                vec![users, devices, codes, amounts, packed, dense, countries],
+                vec![users, devices, codes, amounts, packed, dense, countries, segments],
             )
             .expect("a batch")
         })
@@ -163,7 +178,7 @@ fn measure_with(
                 .expect("an aggregation");
         let source = BatchSource::new(Rc::clone(schema), batches.to_vec());
         let mut root = Node::new(Box::new(aggregate), vec![Node::leaf(Box::new(source))]);
-        let mut driver = Driver::with_units(&env, STEP_UNITS);
+        let mut driver = Driver::with_units(&env, step_units());
         let start = Instant::now();
         let out = driver.run(&mut root).expect("the run ends");
         let nanos = start.elapsed().as_nanos() as f64 / ROWS as f64;
@@ -203,4 +218,5 @@ fn main() {
     measure_with("user_id, with a sum", &["user_id"], (whole, true), &schema, &batches);
     measure("device", &["device"], whole, &schema, &batches);
     measure("country", &["country"], whole, &schema, &batches);
+    measure("segment", &["segment"], whole, &schema, &batches);
 }
