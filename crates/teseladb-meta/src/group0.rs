@@ -22,7 +22,7 @@ use crate::embedding_models::{
     EmbeddingModels, JoinGap, ModelError, ModelKey, NodeInference, StateChange,
 };
 use crate::enroll_tokens::{EnrollTokens, TokenError};
-use crate::indexes::{IndexEntry, Indexes};
+use crate::indexes::{IndexCommand, IndexEntry, Indexes};
 use crate::meta2::{Meta1, Meta2Range};
 use crate::request::Requests;
 use crate::security::{Principal, Security, SecurityError};
@@ -716,6 +716,49 @@ impl Group0Sm {
         Ok(Group0Result::Ok)
     }
 
+    /// A command on the indexes (kind 41). A search index that pins a model of the catalog of embedding models pins it
+    /// in this same entry, and the pin of the definition it replaces or drops goes (026 FR-017): a model it cannot
+    /// pin refuses the whole command.
+    fn apply_indexes(
+        &mut self,
+        index: u64,
+        mark: Option<teseladb_hlc::Hlc>,
+        c: &IndexCommand,
+    ) -> Result<Group0Result, Group0Error> {
+        let pin = c
+            .pinned_model()
+            .map(|m| m.check(&self.embedding_models))
+            .transpose()
+            .map_err(Group0Error::EmbeddingModel)?;
+        let unpinned = self.indexes.unpinned_by(c);
+        let ddl = crate::ddl_log::index_changes(&self.catalog, &self.indexes, c);
+        let touched = self.indexes.collection_of(c);
+        let live: BTreeSet<u32> = self.catalog.collections.values().map(|e| e.id).collect();
+        let r = self
+            .indexes
+            .apply(c, |id| live.contains(&id))
+            .map_err(catalog_error)
+            .map(|entry| entry.map_or(Group0Result::Ok, Group0Result::Index));
+        if r.is_ok() {
+            if let Some(id) = unpinned {
+                self.embedding_models.unpin(id);
+            }
+            let created = match c {
+                IndexCommand::CreateSearch { id, .. } => Some(*id),
+                _ => unpinned,
+            };
+            if let (Some(id), Some((key, p))) = (created, pin) {
+                // Checked above: the model is `READY`.
+                self.embedding_models.pin(&key, id, p).map_err(Group0Error::EmbeddingModel)?;
+            }
+        }
+        if let (Some(collection), Ok(_)) = (touched, &r) {
+            self.index_changes.note(collection, index);
+        }
+        self.record_ddl(mark, &r, ddl);
+        r
+    }
+
     /// `CreateTenant`: a valid name no tenant has, with the next number.
     fn create_tenant(&mut self, name: &str) -> Result<Group0Result, Group0Error> {
         if !crate::tenants::valid_name(name) {
@@ -931,6 +974,10 @@ impl Group0Sm {
             Group0Command::Catalog(c) => {
                 let ddl = crate::ddl_log::catalog_changes(&self.catalog, c);
                 if let CatalogCommand::Purged { id } = c {
+                    // The pins of its search indexes go with them (026 FR-017).
+                    for search in self.indexes.search_ids_of(*id) {
+                        self.embedding_models.unpin(search);
+                    }
                     self.indexes.forget_collection(*id);
                 }
                 let r = Arc::make_mut(&mut self.catalog)
@@ -940,21 +987,14 @@ impl Group0Sm {
                 self.record_ddl(mark, &r, ddl);
                 r
             }
-            Group0Command::Indexes(c) => {
-                let ddl = crate::ddl_log::index_changes(&self.catalog, &self.indexes, c);
-                let touched = self.indexes.collection_of(c);
-                let live: BTreeSet<u32> = self.catalog.collections.values().map(|e| e.id).collect();
-                let r = self
-                    .indexes
-                    .apply(c, |id| live.contains(&id))
-                    .map_err(catalog_error)
-                    .map(|entry| entry.map_or(Group0Result::Ok, Group0Result::Index));
-                if let (Some(collection), Ok(_)) = (touched, &r) {
-                    self.index_changes.note(collection, index);
-                }
-                self.record_ddl(mark, &r, ddl);
-                r
+            // An index that pins a model goes only into a snapshot every node reads (026 FR-017).
+            Group0Command::Indexes(c)
+                if c.pinned_model().is_some()
+                    && !crate::node_versions::all_run(self, SNAPSHOT_VERSION) =>
+            {
+                Err(Group0Error::NotEveryNodeRunsIt)
             }
+            Group0Command::Indexes(c) => self.apply_indexes(index, mark, c),
             Group0Command::Security(ops) => {
                 // What undoes the batch, read before it applies, kept once it applied.
                 let undo = mark.map(|_| crate::security_log::undo_of(&self.security, ops));
@@ -1189,6 +1229,8 @@ impl Group0Sm {
         }
         if version > SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS {
             self.embedding_models.encode(&mut e);
+            // The models the search indexes pin (026 FR-017).
+            self.indexes.encode_models(&mut e);
         }
         e.finish()
     }
@@ -1322,6 +1364,7 @@ impl Group0Sm {
         }
         if version > SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS {
             sm.embedding_models = Box::new(EmbeddingModels::decode(&mut d)?);
+            sm.indexes.decode_models(&mut d)?;
         }
         d.finish()?;
         Ok(sm)

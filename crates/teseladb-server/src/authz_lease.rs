@@ -877,6 +877,7 @@ mod tests {
             status: teseladb_meta::indexes::SearchIndexStatus::Ready,
             version: 2,
             defined_ms: 0,
+            model: None,
         };
         idx.search.insert((7, "default".to_owned()), entry.clone());
         pins.publish(5, Arc::new(idx));

@@ -383,6 +383,7 @@ pub fn create<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
             collection: t.coll.id,
             name: w.name.clone(),
             kind: w.kind,
+            model: None,
             definition,
         };
         ctx.backend.index_write(cmd)?;
@@ -582,6 +583,7 @@ pub fn update<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
         at_ms,
         collection: t.coll.id,
         definition: stored_definition(definition, split_definition(&e.definition)?.1.as_ref())?,
+        model: None,
         name: e.name,
     })?;
     build(ctx, &t.ns, &t.coll)?;
@@ -654,6 +656,7 @@ mod tests {
             status: SearchIndexStatus::Pending,
             version: 0,
             defined_ms: 1_793_559_095_123,
+            model: None,
         };
         let completed = Document::new().with(
             "mappings",
