@@ -37,9 +37,11 @@ use crate::physical_expr::PhysicalExpr;
 use crate::spill::{SpillCodec, SpillWriter};
 
 mod build;
+mod direct;
 mod probe;
 mod stretch;
 
+use direct::{Direct, Filling, Scattering, Together};
 use stretch::{ChunkProbe, Joining, Splitting, Stretch};
 
 const FANOUT: usize = 16;
@@ -232,6 +234,10 @@ struct Part {
 #[derive(Debug)]
 enum Phase {
     Build,
+    /// Takes the build rows kept together to their partitions (module `direct`).
+    Scattering(Scattering),
+    /// Fills the direct table with the build rows kept together (module `direct`).
+    Filling(Box<Filling>),
     /// Links the build rows of the partitions in memory into their tables, a partition after another.
     Linking(Linking),
     Probe,
@@ -325,6 +331,12 @@ pub struct HashJoin {
     /// The probe rows kept that are joined now, a partition after another: each batch, its partition and the row it
     /// goes on from.
     to_probe: VecDeque<(RecordBatch, usize, usize)>,
+    /// Whether the join may go through a direct table when its build side allows one (module `direct`).
+    direct_allowed: bool,
+    /// The build side kept together, as it comes, while the join may go through a direct table.
+    together: Option<Together>,
+    /// The direct table of the build side, once it is whole with keys one a row and close together.
+    direct: Option<Direct>,
 }
 
 /// The tables of a build side, in bytes, from which its probe rows are joined a partition after another. A probe
@@ -423,6 +435,9 @@ impl HashJoin {
             deferred: Vec::new(),
             deferred_bytes: 0,
             to_probe: VecDeque::new(),
+            direct_allowed: true,
+            together: None,
+            direct: None,
             bounds: None,
             kind,
             build,
@@ -451,6 +466,14 @@ impl HashJoin {
     /// right ones; the rows whose pairs it all refused count as rows without a match.
     pub fn with_filter(mut self, filter: Option<Rc<dyn PhysicalExpr>>) -> Self {
         self.filter = filter;
+        self
+    }
+
+    /// The same join through the tables of its partitions, whatever the keys of its build side: what the tests of
+    /// those tables ask for, whose keys are one a row and close together.
+    #[cfg(test)]
+    fn through_tables(mut self) -> Self {
+        self.direct_allowed = false;
         self
     }
 
@@ -627,6 +650,7 @@ impl HashJoin {
             }
             self.keyed = Some(Keyed::new(env.seed()));
             self.out = Some(BatchCoalescer::new(self.schema.clone(), env.batch_rows));
+            self.together = self.may_go_direct().then(Together::default);
         }
         loop {
             if let Some(batch) = self.ready.pop_front() {
@@ -679,7 +703,11 @@ impl HashJoin {
                             Some(batch) if batch.num_rows() == 0 => continue,
                             Some(batch) => self.pending = Some((batch, 0)),
                             None if input.is_finished(id) => {
-                                if building {
+                                if building && self.together.is_some() {
+                                    // The build side is whole and kept together: a direct table, if its keys
+                                    // allow one, and the partitions if not.
+                                    self.phase = self.after_together(env)?;
+                                } else if building {
                                     // The build side is whole: each partition keeps its rows in one batch, the
                                     // side's bounds go to the probe side's leaves, and the rows are linked into
                                     // the tables, a partition after another.
@@ -689,6 +717,7 @@ impl HashJoin {
                                 } else {
                                     self.phase = Phase::Unmatched(0);
                                     self.join_deferred()?;
+                                    self.end_direct();
                                 }
                                 continue;
                             }
@@ -715,7 +744,12 @@ impl HashJoin {
                     if from + rows < batch.num_rows() {
                         self.pending = Some((batch, from + rows));
                     }
-                    if building {
+                    if building && self.together.is_some() {
+                        self.keep_together(&slice)?;
+                        if self.pending.is_none() && self.outgrew_together(env) {
+                            self.phase = Self::scattering();
+                        }
+                    } else if building {
                         self.add_build(&slice)?;
                         // With every partition that holds rows spilled, what is left is the empty tables' one block
                         // each, which no spill gives back, and the rows that come next go to the files: the join goes
@@ -731,6 +765,23 @@ impl HashJoin {
                     } else if let Some(at) = self.probe(&slice, None, budget, None)? {
                         self.resume = Some((slice, None, at));
                     }
+                }
+                Phase::Scattering(at) => {
+                    let at = *at;
+                    if budget.is_exhausted() {
+                        return Ok(Step::Yield);
+                    }
+                    self.phase = self.scatter_some(at, budget, env)?;
+                }
+                Phase::Filling(_) => {
+                    if budget.is_exhausted() {
+                        return Ok(Step::Yield);
+                    }
+                    let Phase::Filling(fill) = std::mem::replace(&mut self.phase, Phase::Probe)
+                    else {
+                        continue;
+                    };
+                    self.phase = self.fill_some(*fill, budget)?;
                 }
                 Phase::Linking(at) => {
                     let at = *at;
@@ -839,6 +890,21 @@ thread_local! {
 fn walked() {
     #[cfg(test)]
     WALKED.with(|walked| walked.set(walked.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The build rows this thread's joins took to the partition of their hash ([`parted`]).
+    static PARTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, build rows taken to the partition of their hash.
+#[inline]
+fn parted(rows: usize) {
+    #[cfg(test)]
+    PARTED.with(|parted| parted.set(parted.get() + rows as u64));
+    #[cfg(not(test))]
+    let _ = rows;
 }
 
 /// Counts, in the tests, the probe rows a join keeps for their partitions until the probe side ends.
@@ -954,14 +1020,24 @@ mod tests {
     use crate::source::BatchSource;
 
     /// `SELECT * FROM probe JOIN build USING (k)` with `built` build rows, each key once, and probe rows whose
-    /// keys go past them: what the join gives of each pair's four columns, sorted, and the probe rows it kept by
-    /// partition until the probe side ended.
+    /// keys go past them, through the tables of the partitions: what the join gives of each pair's four columns,
+    /// sorted, and the probe rows it kept by partition until the probe side ended.
     fn joined(built: i64, probed: i64) -> (Vec<[i64; 4]>, u64) {
         joined_within(built, probed, usize::MAX)
     }
 
+    /// [`joined`] by a join that may go through a direct table.
+    fn joined_directly(built: i64, probed: i64) -> (Vec<[i64; 4]>, u64) {
+        joined_as(built, probed, usize::MAX, true)
+    }
+
     /// [`joined`] by a join that may hold `limit` bytes.
     fn joined_within(built: i64, probed: i64, limit: usize) -> (Vec<[i64; 4]>, u64) {
+        joined_as(built, probed, limit, false)
+    }
+
+    /// [`joined`] by a join that may hold `limit` bytes and, when `direct`, go through a direct table.
+    fn joined_as(built: i64, probed: i64, limit: usize, direct: bool) -> (Vec<[i64; 4]>, u64) {
         let schema = Rc::new(Schema::new(vec![
             Field::new("k", DataType::Int64, false),
             Field::new("v", DataType::Int64, false),
@@ -990,6 +1066,7 @@ mod tests {
             BuildSide::Right,
         )
         .expect("a join");
+        let join = if direct { join } else { join.through_tables() };
         // A probe row in three has no build row: its key is past them.
         let probe = side(probed, |n, spread| (n * 7_919) % spread, built + built / 2);
         let build = side(built, |n, _| n, 0);
@@ -1011,6 +1088,31 @@ mod tests {
             .collect();
         rows.sort_unstable();
         (rows, KEPT.with(std::cell::Cell::get))
+    }
+
+    /// The pairs [`joined`] gives of `built` build rows and `probed` probe rows.
+    fn pairs_of(built: i64, probed: i64) -> Vec<[i64; 4]> {
+        let mut rows: Vec<[i64; 4]> = (0..probed)
+            .map(|n| ((n * 7_919) % (built + built / 2), n * 3))
+            .filter(|(key, _)| *key < built)
+            .map(|(key, value)| [key, value, key, key * 3])
+            .collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    /// An inner join on one key of whole numbers whose build side has one row a key, with its keys close together,
+    /// goes through a direct table, the build row of each key at the place of the key: no build row is taken to the
+    /// partition of its hash, no key is hashed, and the probe rows are joined as they come. Through the tables of
+    /// sixteen partitions such a join took 12.3 ns a probe row with a million build rows and 18.5 with five
+    /// million; through a direct table, 3.9 and 7.6 (examples `join_floor` and `direct_floor`).
+    #[test]
+    fn a_build_side_of_keys_close_together_one_a_row_is_joined_through_a_direct_table() {
+        PARTED.with(|parted| parted.set(0));
+        let (rows, kept) = joined_directly(200_000, 60_000);
+        assert_eq!(rows, pairs_of(200_000, 60_000));
+        assert_eq!(PARTED.with(std::cell::Cell::get), 0, "build rows taken to a partition");
+        assert_eq!(kept, 0, "probe rows kept by partition");
     }
 
     /// A probe row goes to a place of its own in the table of its partition. When the tables of the build side do

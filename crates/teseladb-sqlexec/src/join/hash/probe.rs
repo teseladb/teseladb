@@ -39,7 +39,7 @@ impl HashJoin {
         self.assemble(&self.schema, probe_side.columns().to_vec(), build_side, pairs.len())
     }
 
-    fn assemble(
+    pub(super) fn assemble(
         &self,
         schema: &SchemaRef,
         probe: Vec<ArrayRef>,
@@ -99,6 +99,9 @@ impl HashJoin {
         budget: &mut Budget,
         from: Option<Resume>,
     ) -> Result<Option<Resume>> {
+        if self.direct.is_some() {
+            return self.probe_direct(batch, budget, from);
+        }
         let probe_keys = self.probe_keys().to_vec();
         let (keys, hashes, valid) = self.keys_of(batch, &probe_keys)?;
         if let (Some(index), true) = (only, from.is_none())
