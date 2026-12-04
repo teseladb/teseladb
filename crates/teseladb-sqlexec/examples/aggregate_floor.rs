@@ -59,6 +59,8 @@ fn schema() -> SchemaRef {
         Field::new("device", DataType::Utf8, true),
         Field::new("device_code", DataType::UInt32, true),
         Field::new("amount", DataType::Int64, true),
+        Field::new("user_and_code", DataType::Int64, true),
+        Field::new("user_by_code", DataType::Int64, true),
     ]))
 }
 
@@ -77,10 +79,25 @@ fn batches(schema: &SchemaRef) -> Vec<RecordBatch> {
             let codes: ArrayRef = Rc::new(UInt32Array::from_iter_values(
                 rows.clone().map(|n| ((mix(mix(n)) >> 40) as usize % DEVICES.len()) as u32),
             ));
-            let amounts: ArrayRef =
-                Rc::new(Int64Array::from_iter_values(rows.map(|n| (mix(n ^ 9) % 100_000) as i64)));
-            RecordBatch::try_new(Rc::clone(schema), vec![users, devices, codes, amounts])
-                .expect("a batch")
+            let amounts: ArrayRef = Rc::new(Int64Array::from_iter_values(
+                rows.clone().map(|n| (mix(n ^ 9) % 100_000) as i64),
+            ));
+            // The user and the code of the device in one number: the code in its sixteen low bits, and the
+            // user times eight plus the code, numbers close together.
+            let pair = |n: u64| (1 + mix(n) % USERS, (mix(mix(n)) >> 40) % DEVICES.len() as u64);
+            let packed: ArrayRef = Rc::new(Int64Array::from_iter_values(rows.clone().map(|n| {
+                let (user, code) = pair(n);
+                ((user << 16) | code) as i64
+            })));
+            let dense: ArrayRef = Rc::new(Int64Array::from_iter_values(rows.map(|n| {
+                let (user, code) = pair(n);
+                (user * 8 + code) as i64
+            })));
+            RecordBatch::try_new(
+                Rc::clone(schema),
+                vec![users, devices, codes, amounts, packed, dense],
+            )
+            .expect("a batch")
         })
         .collect()
 }
@@ -170,6 +187,9 @@ fn main() {
         &schema,
         &batches,
     );
+    // What the same 4.3 million groups cost as one number: the table of their hashes, and their places.
+    measure("user_id and the code in one number", &["user_and_code"], whole, &schema, &batches);
+    measure("user_id times eight plus the code", &["user_by_code"], whole, &schema, &batches);
     measure("user_id", &["user_id"], whole, &schema, &batches);
     measure_with("user_id, with a sum", &["user_id"], (whole, true), &schema, &batches);
     measure("device", &["device"], whole, &schema, &batches);
