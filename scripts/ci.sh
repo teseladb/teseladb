@@ -177,6 +177,7 @@ gate "2. tests of the GitHub release" scripts/tests/github_release_test.sh
 gate "2. tests of the local image of the node" scripts/tests/local_image_test.sh
 gate "2. tests of the platform check of the install script" scripts/tests/install_platform_test.sh
 gate "2. tests of final-phase" scripts/tests/final_phase_test.sh
+gate "2. tests of final-phase on Linux" scripts/tests/final_phase_linux_test.sh
 gate "2. tests of the cleanup of earlier test builds" scripts/tests/prune_test_builds_test.sh
 gate "2. tests of the room made for a build of tests" scripts/tests/free_test_builds_test.sh
 gate "3. simulated crashes of teseladb-raftlog (2,000 seeds × 3 lives)" env TESELADB_RAFTLOG_CRASH_SEEDS=2000 \

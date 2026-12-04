@@ -19,6 +19,20 @@ scripts/final-phase.sh --quick --only <fase>     # comprobación corta de una fa
 
 Sale con 0 si pasan todas las fases elegidas, 1 si falla alguna y 2 si la llamada está mal.
 
+En una máquina que no es Linux, `final-phase-linux.sh` lanza lo mismo dentro de la imagen de pruebas de Linux, con las
+mismas opciones. Las medidas `perf-*` solo corren así, porque fijan los núcleos con `taskset` y el nodo es solo de
+Linux. Compila en el volumen de `TESELADB_LINUX_VOLUME`, que hay que nombrar, y deja los informes en
+`target/final-phase-linux/` de esta copia:
+
+```sh
+TESELADB_LINUX_VOLUME=teseladb-linux-target-558572327 scripts/final-phase-linux.sh --only build
+TESELADB_LINUX_VOLUME=teseladb-linux-target-558572327 scripts/final-phase-linux.sh --new --only perf-reference
+```
+
+Las medidas se lanzan en una llamada aparte de la compilación. La primera repetición que sigue a una compilación de la
+misma llamada empieza con la carga de la máquina en el límite del reposo: el 4-12-2026 su p50 de escritura salió un
+6,1 % por encima del de las otras nueve repeticiones de ese día, que quedaron entre sí dentro del 3,3 %.
+
 ### Fases, por paso del plan
 
 | Paso | Fases | Qué lanza |
