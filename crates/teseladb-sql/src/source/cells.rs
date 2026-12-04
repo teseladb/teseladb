@@ -141,7 +141,16 @@ impl CellFilter {
         let Ok(field) = schema.field_with_name(column) else { return };
         let literal = match (field.data_type(), literal) {
             (DataType::Int64, ScalarValue::Int64(Some(v))) => Literal::Int(*v),
-            (DataType::Float64, ScalarValue::Float64(Some(v))) => Literal::Double(*v),
+            // SQL holds the two zeros equal, and the cells are compared by the total order of doubles, which has
+            // the zero below zero before the other: a column is under a zero, or at least a zero, when it is so of
+            // the zero below zero, and at most a zero, or over it, when it is so of the other. Whether it is
+            // equal to a zero is left to the plan.
+            (DataType::Float64, ScalarValue::Float64(Some(v))) => match (*v == 0.0, asked) {
+                (false, _) => Literal::Double(*v),
+                (true, Asked::Less | Asked::GreaterOrEqual) => Literal::Double(-0.0),
+                (true, Asked::LessOrEqual | Asked::Greater) => Literal::Double(0.0),
+                (true, Asked::Equal) => return,
+            },
             (DataType::Utf8, ScalarValue::Utf8(Some(v))) => Literal::Text(v.as_bytes().to_vec()),
             _ => return,
         };
@@ -360,7 +369,8 @@ mod tests {
     }
 
     /// SQL reads an integer of a column of doubles as the double it becomes, and compares doubles by their total
-    /// order: a NaN above every number.
+    /// order, a NaN above every number, but for the two zeros, which it holds equal: a filter that asked for the
+    /// amounts of at least zero lost the rows of a zero below zero, which the plan's filter keeps.
     #[test]
     fn a_double_is_compared_as_sql_compares_it() {
         let docs = vec![
@@ -373,8 +383,21 @@ mod tests {
         let double = |v| ScalarValue::Float64(Some(v));
         let over = filter(&[("amount", Operator::Gt, double(1.0))]);
         assert_eq!(kept(&over, &payload, 0..4), Some(vec![0, 1]), "a NaN is above every number");
-        let zero = filter(&[("amount", Operator::GtEq, double(0.0))]);
-        assert_eq!(kept(&zero, &payload, 0..4), Some(vec![0, 1, 3]), "-0 is below 0");
+        // Either zero asked for, each way of comparing keeps the rows of both zeros or of neither.
+        for zero in [0.0, -0.0] {
+            let cases: [(Operator, Option<Vec<usize>>); 5] = [
+                (Operator::GtEq, Some(vec![0, 1, 2, 3])),
+                (Operator::Gt, Some(vec![0, 1])),
+                (Operator::LtEq, Some(vec![2, 3])),
+                (Operator::Lt, Some(vec![])),
+                // Left to the plan.
+                (Operator::Eq, None),
+            ];
+            for (op, rows) in cases {
+                let asked = filter(&[("amount", op, double(zero))]);
+                assert_eq!(kept(&asked, &payload, 0..4), rows, "amount {op} {zero:?}");
+            }
+        }
         // Integers in a column of doubles.
         let ints: Vec<Document> = (0..6_i64).map(|n| Document::new().with("amount", n)).collect();
         let payload = block(Pieces::NONE, &ints);
