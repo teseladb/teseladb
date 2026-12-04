@@ -132,6 +132,22 @@ fn the_node_gives_its_disk_its_memory_and_how_long_commands_take() {
         assert!(text.contains(series), "{series} in {text}");
     }
     assert!(!text.contains("teseladb_engine_http_"), "only the groups of the contract: {text}");
+    // The embeddings' metrics (026 T110, contracts/options-metrics.md), named before anything
+    // embeds: the process's series, one per core of the cache of queries and one per level.
+    for family in [
+        "teseladb_embed_lag_seconds gauge",
+        "teseladb_embed_tokens_total counter",
+        "teseladb_embed_text_seconds histogram",
+        "teseladb_embed_query_cache_hits_total counter",
+        "teseladb_embed_jobs_bytes gauge",
+        "teseladb_embed_model_bytes gauge",
+    ] {
+        let help = format!("# TYPE {family}");
+        assert_eq!(text.matches(&help).count(), 1, "{help} once in {text}");
+    }
+    assert!(sample(&text, "teseladb_embed_model_bytes").is_some(), "{text}");
+    assert!(text.contains("teseladb_embed_query_cache_hits_total{core=\"0\"} "), "{text}");
+    assert!(text.contains("teseladb_embed_text_seconds_count{level=\"1\"} "), "{text}");
     let writes = "teseladb_stage_seconds_count{stage=\"write_range\"}";
     assert!(sample(&text, writes).expect("write_range") >= 1.0, "{text}");
     // The parts of a core's turn (012 FR-015): the insert arrived as a request, its entry came

@@ -1459,6 +1459,8 @@ impl AdminBackend for NodeAdmin {
         lsm_metrics(&mut out, &lsm);
         crate::pushed::metrics(&mut out);
         crate::sql::metrics::render(&mut out);
+        // The ranges' series of each embedding index come with the indexer of level 1 (026 T092).
+        crate::embed_metrics::render(&mut out, self.handle.senders.len(), &[]);
         crate::tenant_limits::metrics(&self.handle.routes, &mut out);
         crate::archive_metrics::prometheus(&self.handle.routes, &mut out);
         machine_metrics(&mut out, self.data_dir.as_deref(), self.engine.as_ref());
