@@ -61,7 +61,7 @@ fn the_official_files_give_the_committed_tables() {
 fn arguments_missing_data_and_differences_are_errors() {
     assert_eq!(
         run(&["--force".into()], &repo()),
-        (2, "usage: teseladb-unicodegen [--check]".into())
+        (2, "usage: teseladb-unicodegen [embed] [--check]".into())
     );
     let (cldr, ucd) = real_dirs();
     // The data is there but the output directory is not: writing fails; with it, it is written

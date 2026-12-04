@@ -1,0 +1,25 @@
+# Unicode character database files of the embedding tokenizers (026 FR-019, T064), each in the version the reference
+# tokenizer library follows for that piece, found by running the reference on every code point and comparing with each
+# version from 8.0.0 to 17.0.0 (no difference in the one kept):
+# - 8.0.0: the general categories of the BERT normalizer and pre-tokenizer (control and format characters, private
+#   use, punctuation and nonspacing marks), read like the reference reads them, from the lines of UnicodeData.txt only;
+# - 9.0.0: the canonical decompositions and combining classes of NFD, with its normalization conformance test;
+# - 16.0.0: the general categories and White_Space of the classes of the BPE pre-tokenizer's pattern;
+# - 17.0.0: the lowercase mappings and White_Space of the Rust standard library the reference is built with, and the
+#   grapheme clusters of UAX #29 (Grapheme_Cluster_Break, Extended_Pictographic, Indic_Conjunct_Break) with their
+#   conformance test.
+# Unicode License v3 (https://www.unicode.org/license.txt).
+# source https://www.unicode.org/Public
+# dest .tools/unicode/embed
+38b17e1118206489a7e0ab5d29d7932212d38838df7d3ec025ecb58e8798ec20  8.0.0/ucd/UnicodeData.txt
+68dfc414d28257b9b5d6ddbb8b466c768c00ebdf6cbf7784364a9b6cad55ee8f  9.0.0/ucd/UnicodeData.txt
+2d48d848656b3cf889df59980ab13551988950c4ca8c5190a17c691a17f8b9bb  9.0.0/ucd/NormalizationTest.txt
+ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f  16.0.0/ucd/UnicodeData.txt
+53d614508e2a0b2305a8aa21cd60d993de9326cdf65993660dfcce4503548583  16.0.0/ucd/PropList.txt
+2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c  17.0.0/ucd/UnicodeData.txt
+efc25faf19de21b92c1194c111c932e03d2a5eaf18194e33f1156e96de4c9588  17.0.0/ucd/SpecialCasing.txt
+130dcddcaadaf071008bdfce1e7743e04fdfbc910886f017d9f9ac931d8c64dd  17.0.0/ucd/PropList.txt
+24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08  17.0.0/ucd/DerivedCoreProperties.txt
+d6b51d1d2ae5c33b451b7ed994b48f1f4dc62b2272a5831e7fd418514a6bae89  17.0.0/ucd/auxiliary/GraphemeBreakProperty.txt
+e2d134d2c52919bace503ebb6a551c1855fe1a1faec18478c78fff254a1793ec  17.0.0/ucd/auxiliary/GraphemeBreakTest.txt
+2cb2bb9455cda83e8481541ecf5b6dfda66a3bb89efa3fa7c5297eccf607b72b  17.0.0/ucd/emoji/emoji-data.txt
