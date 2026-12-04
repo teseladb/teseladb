@@ -7,7 +7,7 @@
 use std::fmt;
 use std::rc::Rc;
 
-use teseladb_bson::{RawDoc, RawValue, types};
+use teseladb_bson::{Decimal, RawDoc, RawValue, types};
 use teseladb_columns::array::{
     ArrayRef, BinaryBuilder, BooleanArray, Decimal128Array, FixedSizeBinaryArray, Float64Array,
     Int64Array, ListArray, RecordBatch, RecordBatchOptions, StringArray, StructArray,
@@ -688,15 +688,36 @@ fn object_id_of(value: &RawValue<'_>) -> Option<[u8; 12]> {
 
 fn decimal_of(value: &RawValue<'_>, scale: i8) -> Option<i128> {
     match value {
-        RawValue::Decimal128(v) => scaled(&v.to_string(), scale),
-        RawValue::Int32(v) => scaled(&v.to_string(), scale),
-        RawValue::Int64(v) => scaled(&v.to_string(), scale),
+        // A decimal is its coefficient by a power of ten, read from its bits: no text of it is written and
+        // read back, which took some hundreds of nanoseconds a value.
+        RawValue::Decimal128(v) => match v.classify() {
+            Decimal::Finite { negative, coefficient, exponent } => {
+                let digits = at_scale(i128::try_from(coefficient).ok()?, exponent, scale)?;
+                Some(if negative { -digits } else { digits })
+            }
+            Decimal::NaN | Decimal::Infinity { .. } => None,
+        },
+        RawValue::Int32(v) => at_scale(i128::from(*v), 0, scale),
+        RawValue::Int64(v) => at_scale(i128::from(*v), 0, scale),
         _ => None,
     }
 }
 
+/// `digits · 10^exponent` as the digits of a decimal at `scale`, those the text of the number gives: `None` when
+/// it has more decimal places than the scale or is too large.
+fn at_scale(digits: i128, exponent: i32, scale: i8) -> Option<i128> {
+    let shift = i32::from(scale) + exponent;
+    if shift >= 0 {
+        digits.checked_mul(10_i128.checked_pow(u32::try_from(shift).ok()?)?)
+    } else {
+        let divisor = 10_i128.checked_pow(u32::try_from(-shift).ok()?)?;
+        (digits % divisor == 0).then_some(digits / divisor)
+    }
+}
+
 /// The digits of a decimal text at `scale`: `None` when it has more decimal places than the scale (a value that
-/// does not fit), is not finite or is too large.
+/// does not fit), is not finite or is too large. What a decimal read from its bits is checked against.
+#[cfg(test)]
 fn scaled(text: &str, scale: i8) -> Option<i128> {
     let (mantissa, exponent) = match text.find(['E', 'e']) {
         Some(at) => (&text[..at], text[at + 1..].parse::<i32>().ok()?),
@@ -887,6 +908,58 @@ mod tests {
         assert_eq!(read, DOCS as u64, "the values of the column some documents lack");
         assert_eq!(sparse, decoded(&block(Pieces::NONE, true), 0..DOCS).0);
         assert_eq!(sparse.column(2).null_count(), DOCS / 5);
+    }
+
+    /// A decimal read from its bits gives the digits its text gives, at every scale: with digits past the scale,
+    /// with exponents that write it with an `E`, zeros of either sign and of any exponent, the largest
+    /// coefficient, and what is not a number; and a whole number gives those of its text too.
+    #[test]
+    fn a_decimal_read_from_its_bits_gives_the_digits_of_its_text() {
+        use teseladb_bson::Decimal128;
+
+        let coefficients: [u128; 9] = [
+            0,
+            1,
+            5,
+            120,
+            999,
+            1_234_567,
+            100_000_000_000_000_000_000,
+            9_999_999_999_999_999_999_999_999_999_999_999,
+            1_000_000_000_000_000_000_000_000_000_000_000,
+        ];
+        let exponents = [-6176, -40, -34, -7, -6, -3, -2, -1, 0, 1, 2, 5, 20, 38, 39, 6111];
+        let mut checked = 0;
+        for coefficient in coefficients {
+            for exponent in exponents {
+                for negative in [false, true] {
+                    let decimal =
+                        Decimal128::from_parts(negative, coefficient, exponent).expect("a decimal");
+                    for scale in [-3_i8, 0, 2, 6, 18, 38] {
+                        let from_bits = decimal_of(&RawValue::Decimal128(decimal), scale);
+                        let from_text = scaled(&decimal.to_string(), scale);
+                        assert_eq!(from_bits, from_text, "{decimal} at scale {scale}");
+                        checked += usize::from(from_bits.is_some());
+                    }
+                }
+            }
+        }
+        assert!(checked > 200, "{checked} decimals fit their scale");
+        for scale in [0_i8, 2] {
+            for other in
+                [Decimal128::nan(), Decimal128::infinity(false), Decimal128::infinity(true)]
+            {
+                assert_eq!(decimal_of(&RawValue::Decimal128(other), scale), None, "{other}");
+            }
+            for whole in [0_i64, 7, -7, i64::MAX, i64::MIN] {
+                let from_text = scaled(&whole.to_string(), scale);
+                assert_eq!(decimal_of(&RawValue::Int64(whole), scale), from_text, "{whole}");
+            }
+            for whole in [0_i32, 12, -12, i32::MAX, i32::MIN] {
+                let from_text = scaled(&whole.to_string(), scale);
+                assert_eq!(decimal_of(&RawValue::Int32(whole), scale), from_text, "{whole}");
+            }
+        }
     }
 
     #[test]
