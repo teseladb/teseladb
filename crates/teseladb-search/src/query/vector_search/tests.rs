@@ -160,6 +160,111 @@ fn checks_fields_in_the_reference_order() {
     );
 }
 
+/// A query with text over `body`, changed by `edit`.
+fn text_spec(edit: impl FnOnce(&mut Document)) -> Document {
+    let mut d = Document::new()
+        .with("index", "ae")
+        .with("path", "body")
+        .with("query", Document::new().with("text", "gato negro"))
+        .with("numCandidates", 10)
+        .with("limit", 10);
+    edit(&mut d);
+    d
+}
+
+/// Dimensions of the `autoEmbed` field of [`auto_embed_definition`].
+const AUTO_DIMENSIONS: i64 = 4;
+
+/// An index with a `vector` field `v`, an `autoEmbed` field over `body` and a filter `g`, read as
+/// stored (its model was checked against the catalog when the index was created).
+fn auto_embed_definition() -> VectorDefinition {
+    let vector = Document::new()
+        .with("type", "vector")
+        .with("path", "v")
+        .with("numDimensions", 3)
+        .with("similarity", "euclidean");
+    let auto = Document::new()
+        .with("type", crate::definition::TYPE_AUTO_EMBED)
+        .with("path", "body")
+        .with("model", teseladb_names::MODEL_STATIC_MULTILINGUAL_1)
+        .with("modality", crate::definition::MODALITY_TEXT)
+        .with("numDimensions", AUTO_DIMENSIONS);
+    let filter = Document::new().with("type", "filter").with("path", "g");
+    let fields = vec![Value::Document(vector), Value::Document(auto), Value::Document(filter)];
+    VectorDefinition::read(&Document::new().with("fields", Value::Array(fields))).expect("valid")
+}
+
+/// 026 FR-038 (T100): `query` with text over an `autoEmbed` field, in the reference's form
+/// (`query: {text}`, and the bare string the reference search server 1.79.1 also took), with the
+/// optional `model`; the vector comes from the coordinator's embedding (FR-039).
+#[test]
+fn reads_query_text_over_an_auto_embed_field() {
+    let mut q = VectorQuery::parse(&text_spec(|_| {})).expect("valid");
+    let want = QueryText { text: "gato negro".to_owned(), model: None };
+    assert_eq!(q.text, Some(want.clone()));
+    assert!(q.vector.is_empty());
+    let bare = VectorQuery::parse(&text_spec(|d| set(d, "query", "gato negro"))).expect("valid");
+    assert_eq!(bare.text, Some(want));
+    let with_model = VectorQuery::parse(&text_spec(|d| {
+        set(d, "model", teseladb_names::MODEL_STATIC_EN_1);
+    }))
+    .expect("valid");
+    let model = Some(teseladb_names::MODEL_STATIC_EN_1.to_owned());
+    assert_eq!(with_model.text.as_ref().map(|t| t.model.clone()), Some(model));
+    let def = auto_embed_definition();
+    assert_eq!(q.text_field(&def).expect("autoEmbed").source, "body");
+    assert_eq!(q.check(&def).expect_err("not embedded").0, "query text of body is not embedded");
+    q.vector = vec![0.5; AUTO_DIMENSIONS as usize];
+    assert_eq!(q.check(&def).expect("embedded").0, AUTO_DIMENSIONS);
+    // A text longer than any model is carried whole: the reference sends the query text without
+    // truncation and the embedding answers for its length.
+    let long = "palabra ".repeat(100_000);
+    let q = VectorQuery::parse(&text_spec(|d| {
+        set(d, "query", Document::new().with("text", long.as_str()))
+    }))
+    .expect("valid");
+    assert_eq!(q.text.map(|t| t.text.len()), Some(long.len()));
+}
+
+/// 026 FR-038 (T100): the errors of `query` with text.
+#[test]
+fn query_text_errors() {
+    let def = auto_embed_definition();
+    let over_vector = VectorQuery::parse(&text_spec(|d| set(d, "path", "v"))).expect("valid");
+    assert_eq!(
+        over_vector.text_field(&def).expect_err("vector").0,
+        "v is not indexed as autoEmbed"
+    );
+    assert_eq!(over_vector.check(&def).expect_err("vector").0, "v is not indexed as autoEmbed");
+    let missing = VectorQuery::parse(&text_spec(|d| set(d, "path", "nope"))).expect("valid");
+    assert_eq!(missing.check(&def).expect_err("missing").0, "nope is not indexed as autoEmbed");
+    // A query vector over an `autoEmbed` field.
+    let vector_over_text = VectorQuery::parse(&spec(|d| set(d, "path", "body"))).expect("valid");
+    assert_eq!(vector_over_text.check(&def).expect_err("text").0, "body is not indexed as vector");
+    let exactly = "Exactly one and only one of query and queryVector can be present";
+    assert_eq!(err(text_spec(|d| set(d, "queryVector", floats(&[1.0])))), exactly);
+    let cases: Vec<(Value, &str)> = vec![
+        (Document::new().with("text", "").into(), "\"query.text\" cannot be empty"),
+        (Document::new().with("text", "  \n").into(), "\"query.text\" cannot be empty"),
+        ("".into(), "\"query\" cannot be empty"),
+        (Document::new().into(), "\"query.text\" is required"),
+        (Document::new().with("text", 5).into(), "\"query.text\" must be a string"),
+        (
+            Document::new().with("text", "a").with("x", 1).into(),
+            "\"query\" unrecognized field \"x\"",
+        ),
+        (Value::Int32(5), "\"query\" must be a string or a document"),
+    ];
+    for (query, want) in cases {
+        assert_eq!(err(text_spec(|d| set(d, "query", query.clone()))), want, "{query:?}");
+    }
+    assert_eq!(err(text_spec(|d| set(d, "model", 5))), "\"model\" must be a string");
+    assert_eq!(
+        err(spec(|d| set(d, "model", teseladb_names::MODEL_STATIC_EN_1))),
+        "\"model\" can only be set with \"query\""
+    );
+}
+
 #[test]
 fn names_bson_types_as_the_reference() {
     let cases: [(Value, &str); 8] = [

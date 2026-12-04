@@ -1555,3 +1555,60 @@ fn update_checks_auto_embed_fields_against_the_catalog() {
     );
     assert_eq!(update(&mut m, PROVIDER_MODEL_GEN4), Document::new().with("ok", 1.0));
 }
+
+/// `$vectorSearch` over index `ae` with `query`.
+fn text_search(path: &str, query: impl Into<Value>) -> Document {
+    Document::new()
+        .with("index", "ae")
+        .with("path", path)
+        .with("query", query)
+        .with("numCandidates", 10)
+        .with("limit", 5)
+}
+
+/// 026 FR-038 (T100): `$vectorSearch` with `query` text over an `autoEmbed` field asks the node
+/// to embed the text with the field's model, and refuses it over a `vector` field, beside
+/// `queryVector` or empty, with the reference search server's code 8.
+#[test]
+fn vector_search_takes_query_text_over_an_auto_embed_field() {
+    let mut m = with_catalog(false);
+    let vector = Document::new()
+        .with("type", "vector")
+        .with("path", "v")
+        .with("numDimensions", 3)
+        .with("similarity", "euclidean");
+    let made = create(
+        &mut m,
+        "c",
+        vec![vector_index("ae", vec![vector, auto_embed_field("t", MODEL_STATIC_MULTILINGUAL_1)])],
+    );
+    assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
+    let run = |m: &mut Mem, spec: Document| {
+        agg(m, "c".into(), vec![Document::new().with("$vectorSearch", spec)])
+    };
+    // The node the test runs has no embedder: it records the request and refuses it.
+    let r = run(&mut m, text_search("t", Document::new().with("text", "gato negro")));
+    assert_eq!(error(&r), (1, format!("{EXECUTOR}{}", common::NO_EMBEDDER)));
+    let mut asked = vec![(MODEL_STATIC_MULTILINGUAL_1.to_owned(), "gato negro".to_owned())];
+    assert_eq!(m.embedded, asked);
+    // A text longer than the model goes whole to the embedding, which answers for its length
+    // (the reference sends the query text without truncation).
+    let long = "palabra ".repeat(100_000);
+    let r = run(&mut m, text_search("t", Document::new().with("text", long.as_str())));
+    assert_eq!(error(&r).0, 1);
+    asked.push((MODEL_STATIC_MULTILINGUAL_1.to_owned(), long));
+    assert_eq!(m.embedded, asked);
+    let cases: Vec<(Document, &str)> = vec![
+        (text_search("v", "gato"), "v is not indexed as autoEmbed"),
+        (
+            text_search("t", "gato").with("queryVector", floats(&[1.0, 0.0, 0.0])),
+            "Exactly one and only one of query and queryVector can be present",
+        ),
+        (text_search("t", Document::new().with("text", "")), "\"query.text\" cannot be empty"),
+    ];
+    for (spec, msg) in cases {
+        assert_eq!(error(&run(&mut m, spec.clone())), (8, format!("{EXECUTOR}{msg}")), "{spec:?}");
+    }
+    // None of them reached the embedding.
+    assert_eq!(m.embedded, asked);
+}
