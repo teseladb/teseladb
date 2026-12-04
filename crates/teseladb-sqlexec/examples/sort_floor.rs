@@ -109,7 +109,7 @@ fn main() {
     }
     measure("all the memory", (usize::MAX, None), &schema, &batches);
     println!("with all the memory, by the bytes of sorted batches merged into a run");
-    for mebibytes in [50, 200, 400] {
+    for mebibytes in [12, 25, 50, 200, 400] {
         let run = Some(mebibytes << 20);
         measure(&format!("runs of {mebibytes} MiB"), (usize::MAX, run), &schema, &batches);
     }

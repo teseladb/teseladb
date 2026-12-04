@@ -3,6 +3,8 @@
 //! The algorithm is the original's: each batch is sorted when it arrives, by its keys in the row format; the sorted
 //! batches are merged by a tree of losers; past the memory limit the sorted batches in memory are merged into one run
 //! on the temporary store, and at the end the runs are merged, in passes of at most `fan-in` runs when there are more.
+//! A sort with room merges its sorted batches into runs in memory, a run every [`RUN_BYTES`], so that its last
+//! merge reads a few runs and not every batch.
 //! The wrapper is the node's: every piece, the sort of a slice, the merge of a run and the read or write of a chunk,
 //! advances as far as the budget of a step pays for and resumes where it stopped.
 
@@ -37,8 +39,11 @@ pub const MAX_FAN_IN: usize = 64;
 /// The bytes of sorted batches a sort holds before it merges them into one run, when its limit would let it hold
 /// more. Every batch is a run of its own until then, and the last merge reads every run at once: with all the
 /// memory a sort of ten million rows asked for, it merged 1,221 batches at once and took 4.0 s where it took 2.4
-/// merging them 100 MiB at a time into runs (025 campaign, chain `t3e-operators`).
-pub const RUN_BYTES: usize = 100 * 1024 * 1024;
+/// merging them 100 MiB at a time into runs (025 campaign, chain `t3e-operators`). The run stays in memory when it
+/// fits beside the batches it is merged from, and goes to the temporary store when it does not. Runs of 12 to 50
+/// MiB sort the same ten million rows in 112 ns a row, of 100 MiB in 116 and of 200 MiB in 120 (example
+/// `sort_floor`).
+pub const RUN_BYTES: usize = 50 * 1024 * 1024;
 
 /// Where the sort goes once a spill ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +55,12 @@ enum After {
 #[derive(Debug)]
 enum Phase {
     Reading,
+    /// Merges the sorted batches in memory into `run`, a run in memory.
+    Gathering {
+        merger: Box<Merger>,
+        run: VecDeque<(Batch, Rows)>,
+        after: After,
+    },
     /// Merges runs into `file`: the sorted batches in memory, or a pass over runs on disk.
     Spilling {
         merger: Box<Merger>,
@@ -72,6 +83,11 @@ pub struct ExternalSort {
     /// and the values of dictionaries between the runs cut from one batch.
     buffers: RecordBatchMemoryCounter,
     keys_held: usize,
+    /// The runs in memory merged from sorted batches, in the order of the input, and the bytes of their batches
+    /// and of their keys.
+    merged: Vec<VecDeque<(Batch, Rows)>>,
+    merged_buffers: usize,
+    merged_keys: usize,
     outside: Charge,
     disk_runs: VecDeque<(SpillFile, u32)>,
     /// The runs at the front of `disk_runs` that the round of merges under way has not merged yet; zero between
@@ -98,6 +114,9 @@ impl ExternalSort {
             runs: VecDeque::new(),
             buffers: RecordBatchMemoryCounter::new(),
             keys_held: 0,
+            merged: Vec::new(),
+            merged_buffers: 0,
+            merged_keys: 0,
             outside: Charge::default(),
             disk_runs: VecDeque::new(),
             round_left: 0,
@@ -127,14 +146,56 @@ impl ExternalSort {
 
     /// The bytes the runs in memory hold: their buffers, each once, and their keys.
     fn held(&self) -> usize {
+        self.unmerged() + self.merged_buffers + self.merged_keys
+    }
+
+    /// The bytes of the sorted batches not merged into a run yet, and of their keys.
+    fn unmerged(&self) -> usize {
         self.buffers.memory_usage() + self.keys_held
     }
 
+    /// Every run in memory, in the order of the input: those merged from sorted batches, then each sorted batch
+    /// not merged yet.
     fn memory_runs(&mut self) -> Vec<RunSource> {
         self.buffers = RecordBatchMemoryCounter::new();
         self.keys_held = 0;
+        self.merged_buffers = 0;
+        self.merged_keys = 0;
         self.outside.resize(0);
-        self.runs.drain(..).map(|run| RunSource::Memory(VecDeque::from([run]))).collect()
+        let merged = self.merged.drain(..).map(RunSource::Memory);
+        let batches = self.runs.drain(..).map(|run| RunSource::Memory(VecDeque::from([run])));
+        merged.chain(batches).collect()
+    }
+
+    /// The runs in memory merged from sorted batches, the oldest rows the sort holds, leaving the batches not
+    /// merged yet where they are.
+    fn merged_runs(&mut self) -> Vec<RunSource> {
+        self.merged_buffers = 0;
+        self.merged_keys = 0;
+        self.outside.resize(self.keys_held);
+        self.merged.drain(..).map(RunSource::Memory).collect()
+    }
+
+    /// Whether a run merged from the batches not merged yet fits beside them under the operator's limit.
+    fn fits_merged(&self, env: &StatementEnv) -> bool {
+        self.held().saturating_add(self.unmerged()) <= env.operator_memory_limit
+    }
+
+    /// Merges the sorted batches not merged yet into one run in memory, then goes on as `after` says. A sort
+    /// that gives its first rows only keeps those of each run: no other row of a run is among them.
+    fn gather(&mut self, env: &StatementEnv, after: After) {
+        let sources =
+            self.runs.drain(..).map(|run| RunSource::Memory(VecDeque::from([run]))).collect();
+        let merger = Merger::new(
+            self.keys.clone(),
+            None,
+            self.schema.clone(),
+            sources,
+            env.batch_rows,
+            self.fetch,
+        )
+        .keeping_keys();
+        self.phase = Phase::Gathering { merger: Box::new(merger), run: VecDeque::new(), after };
     }
 
     fn merger(
@@ -178,17 +239,31 @@ impl ExternalSort {
         self.buffers.count_batch(&sorted);
         // The keys are not buffers: their bytes are charged to the statement here, the batches by their buffers.
         self.keys_held += keys.size();
-        self.outside.hold(&env.memory, self.keys_held);
+        self.outside.hold(&env.memory, self.keys_held + self.merged_keys);
         self.runs.push_back((sorted, keys));
         let pressure = match env.memory.check() {
             Err(error @ MemoryError::StatementLimit { .. }) => {
                 return Err(error::from_memory(&error));
             }
             Err(_) => true,
-            // Past its limit, or with a run's worth of sorted batches: they are merged into one run.
-            Ok(()) => self.held() > env.operator_memory_limit.min(self.run_bytes),
+            Ok(()) => self.held() > env.operator_memory_limit,
         };
-        if pressure && self.runs.len() > 1 {
+        // A run's worth of sorted batches is merged into one run: in memory while the input may still fit, that
+        // is, while nothing went to the temporary store and the run fits beside its batches. Without room, the
+        // runs already merged go to the store first, the oldest rows in a merge of a few runs, and from then on
+        // each run's worth of batches goes there as it comes.
+        let a_run = self.unmerged() > self.run_bytes && self.runs.len() > 1;
+        if pressure {
+            if self.runs.len() > 1 || !self.merged.is_empty() {
+                let sources = self.memory_runs();
+                self.spill_to(sources, env, After::Reading);
+            }
+        } else if a_run && self.disk_runs.is_empty() && self.fits_merged(env) {
+            self.gather(env, After::Reading);
+        } else if a_run && !self.merged.is_empty() {
+            let sources = self.merged_runs();
+            self.spill_to(sources, env, After::Reading);
+        } else if a_run {
             let sources = self.memory_runs();
             self.spill_to(sources, env, After::Reading);
         }
@@ -205,9 +280,15 @@ impl ExternalSort {
     /// The step once the input ended.
     fn finish(&mut self, env: &StatementEnv) {
         if self.disk_runs.is_empty() {
+            // Everything is in memory. With runs already merged, the batches not merged yet become one more
+            // first: the last merge then reads a few runs, and not those and every one of the batches.
+            if !self.merged.is_empty() && self.runs.len() > 1 && self.fits_merged(env) {
+                self.gather(env, After::Finishing);
+                return;
+            }
             let sources = self.memory_runs();
             self.phase = Phase::Output(self.merger(sources, env, self.fetch));
-        } else if !self.runs.is_empty() {
+        } else if !self.runs.is_empty() || !self.merged.is_empty() {
             let sources = self.memory_runs();
             self.spill_to(sources, env, After::Finishing);
         } else {
@@ -278,6 +359,32 @@ impl ExternalSort {
                         return Ok(Step::Yield);
                     }
                 }
+                Phase::Gathering { merger, run, after } => match merger.step(budget, input)? {
+                    MergeStep::Batch(batch) => {
+                        let keys =
+                            merger.take_keys().invariant("a merge in memory keeps its keys")?;
+                        self.merged_buffers += batch.get_array_memory_size();
+                        self.merged_keys += keys.size();
+                        self.outside.hold(&env.memory, self.keys_held + self.merged_keys);
+                        run.push_back((batch, keys));
+                    }
+                    MergeStep::Io(_) | MergeStep::Input(_) => {
+                        return Err(SqlError::Internal("a merge in memory read outside it".into()));
+                    }
+                    MergeStep::Yield => return Ok(Step::Yield),
+                    MergeStep::Done => {
+                        let after = *after;
+                        self.merged.push(std::mem::take(run));
+                        // The sorted batches the run was merged from went with the merge.
+                        self.buffers = RecordBatchMemoryCounter::new();
+                        self.keys_held = 0;
+                        self.outside.hold(&env.memory, self.merged_keys);
+                        match after {
+                            After::Reading => self.phase = Phase::Reading,
+                            After::Finishing => self.finish(env),
+                        }
+                    }
+                },
                 Phase::Spilling { merger, file, after } => match merger.step(budget, input)? {
                     MergeStep::Batch(batch) => {
                         let mut bytes = Vec::new();
@@ -468,6 +575,56 @@ mod tests {
             sort.held(),
             sort.runs.len()
         );
+        Ok(())
+    }
+
+    /// A sort whose input fits in its memory merges its sorted batches into runs in memory, a run every so many
+    /// bytes of them, and merges those runs at the end: nothing goes to the temporary store and no merge reads
+    /// every batch. Merged on the store, a sort of ten million rows wrote and read them all once more than it
+    /// needed (025 campaign, chain `t3f-operators`).
+    #[test]
+    fn a_sort_that_fits_in_its_memory_merges_its_batches_into_runs_without_the_store() -> Result<()>
+    {
+        use teseladb_columns::datatypes::Int64Type;
+
+        use crate::driver::{Driver, Node};
+        use crate::source::BatchSource;
+
+        const ROWS: i64 = 100_000;
+        const PER_BATCH: i64 = 1_000;
+        let schema = Rc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        // Every number once, far from its place: 7,919 shares no factor with the count.
+        let batches: Vec<RecordBatch> = (0..ROWS)
+            .step_by(PER_BATCH as usize)
+            .map(|first| {
+                let keys: ArrayRef = Rc::new(Int64Array::from_iter_values(
+                    (first..first + PER_BATCH).map(|n| (n * 7_919) % ROWS),
+                ));
+                RecordBatch::try_new(Rc::clone(&schema), vec![keys]).expect("a batch")
+            })
+            .collect();
+        let by_k = vec![PhysicalSortExpr {
+            expr: col("k", &schema).expect("k"),
+            options: SortOptions::default(),
+        }];
+        let sort = ExternalSort::try_new(by_k, Rc::clone(&schema))?.with_run_bytes(256 << 10);
+        let env = StatementEnv::new(1_700_000_000_000_000, 42, MemoryAccount::new(1 << 34))
+            .with_operator_memory_limit(usize::MAX);
+        let source = BatchSource::new(Rc::clone(&schema), batches);
+        let mut root = Node::new(Box::new(sort), vec![Node::leaf(Box::new(source))]);
+        let mut driver = Driver::with_units(&env, 4_096);
+        merge::MOST_RUNS.with(|most| most.set(0));
+
+        let out = driver.run(&mut root)?;
+
+        assert_eq!(driver.store.written_bytes, 0, "a sort that fits went to the store");
+        let most = merge::MOST_RUNS.with(std::cell::Cell::get);
+        assert!(most > 1 && most < 50, "{most} runs in the largest merge of 100 sorted batches");
+        let sorted: Vec<i64> = out
+            .iter()
+            .flat_map(|batch| batch.column(0).as_primitive::<Int64Type>().values().to_vec())
+            .collect();
+        assert_eq!(sorted, (0..ROWS).collect::<Vec<_>>());
         Ok(())
     }
 }

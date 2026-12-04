@@ -35,6 +35,12 @@ pub enum RunSource {
     Input(InputId),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The most runs a merge of this thread read at once.
+    pub(crate) static MOST_RUNS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// The bytes of a run's next key the merge keeps beside its tree.
 const HEAD_BYTES: usize = 16;
 
@@ -117,6 +123,9 @@ pub struct Merger {
     finished: bool,
     /// The comparisons of two whole keys the tree made ([`Merger::whole_key_compares`]).
     whole: Cell<u64>,
+    /// The key of each row taken for the batch being put together, for a merge that keeps them
+    /// ([`Merger::keeping_keys`]).
+    keys_out: Option<Rows>,
 }
 
 impl Merger {
@@ -134,6 +143,8 @@ impl Merger {
             .into_iter()
             .map(|source| Cursor { source, current: None, position: 0, done: false })
             .collect::<Vec<_>>();
+        #[cfg(test)]
+        MOST_RUNS.with(|most| most.set(most.get().max(cursors.len())));
         let tree = vec![usize::MAX; cursors.len()];
         let slots = vec![None; cursors.len()];
         let empty = RecordBatch::new_empty(Rc::clone(&schema));
@@ -154,7 +165,22 @@ impl Merger {
             given: 0,
             finished: false,
             whole: Cell::new(0),
+            keys_out: None,
         }
+    }
+
+    /// The same merge, which also keeps the key of each row it gives, in the order it gives them: whoever merges
+    /// runs into a run in memory takes them with each batch ([`Merger::take_keys`]) and writes no key again.
+    #[must_use]
+    pub fn keeping_keys(mut self) -> Self {
+        self.keys_out = Some(self.keys.empty_rows(0, 0));
+        self
+    }
+
+    /// The keys of the rows of the batch the merge just gave, when it keeps them.
+    pub fn take_keys(&mut self) -> Option<Rows> {
+        let fresh = self.keys.empty_rows(self.batch_rows, 0);
+        self.keys_out.as_mut().map(|kept| std::mem::replace(kept, fresh))
     }
 
     /// The rows given so far.
@@ -374,6 +400,9 @@ impl Merger {
             let cursor = &mut self.cursors[winner];
             let (batch, rows, slot) = cursor.current.as_ref().invariant("no batch")?;
             self.indices.push((*slot, cursor.position));
+            if let Some(kept) = &mut self.keys_out {
+                kept.push(rows.row(cursor.position));
+            }
             cursor.position += 1;
             if cursor.position >= batch.num_rows() {
                 cursor.current = None;

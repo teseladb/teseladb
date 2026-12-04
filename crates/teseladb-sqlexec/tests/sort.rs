@@ -143,11 +143,12 @@ fn a_sort_over_its_limit_writes_sorted_runs_and_merges_them() {
 }
 
 /// Every sorted batch is a run of its own until they are merged, and the last merge reads every run at once. A
-/// sort that may hold all the memory it asks for still merges its batches into a run every so many bytes: merging
-/// the 1,221 batches of ten million rows at once took 4.0 s, and 2.4 s in runs of 100 MiB.
+/// sort that may hold more than a run's worth of sorted batches, but not a run merged from them beside them,
+/// merges them into a run on the temporary store: merging the 1,221 batches of ten million rows at once took
+/// 4.0 s, and 2.4 s in runs of 100 MiB. With room for the run it stays in memory (the unit test of the sort).
 #[test]
-fn a_sort_with_all_the_memory_still_merges_its_batches_into_runs() {
-    let env = env().with_operator_memory_limit(usize::MAX);
+fn a_sort_without_room_for_a_run_in_memory_merges_its_batches_into_runs_on_the_store() {
+    let env = env().with_operator_memory_limit(400 << 10);
     let schema = numbers_schema();
     let sort = ExternalSort::try_new(by_k_then_n_desc(&schema), schema.clone())
         .expect("a sort")
