@@ -837,6 +837,24 @@ fn take_boolean<IndexType: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The values this thread's takes of byte arrays copied with a copy of their own length.
+    static COPIED_BY_LENGTH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, a value of a byte array copied with a copy of its own length.
+#[inline]
+fn copied_by_length() {
+    #[cfg(test)]
+    COPIED_BY_LENGTH.with(|values| values.set(values.get() + 1));
+}
+
+/// The bytes a value of a byte array is copied with at once when it has no more: the value and the bytes after it
+/// in its column, of which the next value written takes the place. A copy of a length known when the code is
+/// built is two loads and two stores; one of the length of each value is a call a row.
+const SHORT_VALUE: usize = 16;
+
 /// `take` implementation for string arrays
 fn take_bytes<T: ByteArrayType, IndexType: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
     array: &GenericByteArray<T>,
@@ -865,24 +883,35 @@ fn take_bytes<T: ByteArrayType, IndexType: ArrowPrimitiveType, const VALIDATE_IN
                 );
             }
 
-            values.reserve(capacity);
+            // Room after the last value for a short one copied whole ([`SHORT_VALUE`]).
+            values.reserve(capacity + SHORT_VALUE);
 
+            let source = array.value_data();
             let dst = values.spare_capacity_mut();
-            debug_assert!(dst.len() >= capacity);
+            debug_assert!(dst.len() >= capacity + SHORT_VALUE);
             let mut offset = 0;
 
             for index in indices.values() {
-                // SAFETY: in-bounds proven by the first loop's bounds-checked offset access.
-                // dst asserted above to include the required capacity.
+                let index = index.as_usize();
+                // In bounds: the first loop read the same two offsets.
+                let start = input_offsets[index].as_usize();
+                let len = input_offsets[index + 1].as_usize() - start;
+                // SAFETY: the offsets of a byte array are in bounds of its values, so `len` bytes from `start`
+                // are, and the branch of the short values checks that [`SHORT_VALUE`] bytes from `start` are too.
+                // `offset` plus `len` is at most `capacity`, by the first loop, and `dst` has [`SHORT_VALUE`]
+                // bytes more than `capacity`: either copy writes inside it. The bytes a short value's copy
+                // writes after it are those of the next value written, or stay past the length set below.
                 unsafe {
-                    let data: &[u8] = array.value_unchecked(index.as_usize()).as_ref();
-                    std::ptr::copy_nonoverlapping(
-                        data.as_ptr(),
-                        dst.get_unchecked_mut(offset..).as_mut_ptr().cast::<u8>(),
-                        data.len(),
-                    );
-                    offset += data.len();
+                    let to = dst.as_mut_ptr().add(offset).cast::<u8>();
+                    let from = source.as_ptr().add(start);
+                    if len <= SHORT_VALUE && start + SHORT_VALUE <= source.len() {
+                        std::ptr::copy_nonoverlapping(from, to, SHORT_VALUE);
+                    } else {
+                        copied_by_length();
+                        std::ptr::copy_nonoverlapping(from, to, len);
+                    }
                 }
+                offset += len;
             }
 
             // SAFETY: wrote exactly `capacity` bytes above; reserved on line above.
@@ -2352,6 +2381,45 @@ mod tests {
     #[test]
     fn test_take_large_string() {
         _test_take_string::<LargeStringArray>()
+    }
+
+    /// The short values of a byte array, the texts of a column of segments or countries, are taken sixteen bytes
+    /// at once, the value and what follows it in its column: only a longer one, and one with fewer than sixteen
+    /// bytes from its start to the end of its column, are copied with a copy of their own length. A join that
+    /// carried a text of one letter from its build side made such a copy for each of ten million rows: 9.2 % of
+    /// its CPU (025 campaign, profiled pass `g3-all`).
+    #[test]
+    fn the_short_values_of_a_byte_array_are_taken_without_a_copy_of_their_own_length() {
+        let texts: Vec<String> = (0..1_000)
+            .map(|n| match n % 5 {
+                0 => String::new(),
+                1 => "a".to_owned(),
+                2 => format!("{n}"),
+                3 => "sixteen bytes it".to_owned(),
+                _ => format!("es-{}", n % 7),
+            })
+            .collect();
+        let column = StringArray::from_iter_values(texts.iter());
+        let rows: Vec<u32> = (0..10_000_u32).map(|n| n.wrapping_mul(7_919) % 1_000).collect();
+        let indices = UInt32Array::from(rows.clone());
+        COPIED_BY_LENGTH.with(|values| values.set(0));
+        let taken = take(&column, &indices, None).unwrap();
+        let by_length = COPIED_BY_LENGTH.with(std::cell::Cell::get);
+        let taken = taken.as_string::<i32>();
+        assert!(rows.iter().enumerate().all(|(at, &row)| taken.value(at) == texts[row as usize]));
+        // The last values of the column have fewer than sixteen bytes after their start: ten rows a value.
+        assert!(by_length <= 100, "{by_length} of 10,000 short values copied by their length");
+
+        // A longer value is copied by its length, among short ones.
+        let long = "a text of more than sixteen bytes";
+        let column = StringArray::from(vec!["a", long, "b", long, "c"]);
+        let indices = UInt32Array::from(vec![1, 0, 3, 2, 1, 4, 4]);
+        COPIED_BY_LENGTH.with(|values| values.set(0));
+        let taken = take(&column, &indices, None).unwrap();
+        let expected = StringArray::from(vec![long, "a", long, "b", long, "c", "c"]);
+        assert_eq!(taken.as_string::<i32>(), &expected);
+        // The three long ones, and "c", the last value of its column.
+        assert_eq!(COPIED_BY_LENGTH.with(std::cell::Cell::get), 5);
     }
 
     #[test]
