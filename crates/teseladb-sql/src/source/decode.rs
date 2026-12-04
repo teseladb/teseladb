@@ -332,7 +332,10 @@ impl BatchDecoder {
         let fields: Vec<FieldRef> = self.schema.fields().iter().cloned().collect();
         let mut arrays = Vec::with_capacity(fields.len());
         for (field, values) in fields.iter().zip(self.columns.iter_mut()) {
-            let taken = std::mem::replace(values, column_values(field));
+            // The batch after this one starts with the room this one took: a scan gives batches of as many
+            // documents one after another, and each grew its buffers from nothing, a copy at every doubling.
+            let next = with_room(column_values(field), self.rows, text_bytes(values));
+            let taken = std::mem::replace(values, next);
             arrays.push(array_of(field.data_type(), taken, &mut self.mismatches)?);
         }
         let options = RecordBatchOptions::new().with_row_count(Some(self.rows));
@@ -340,6 +343,30 @@ impl BatchDecoder {
         RecordBatch::try_new_with_options(Rc::clone(&self.schema), arrays, &options)
             .map_err(|e| SourceError::Batch(e.to_string()))
     }
+}
+
+/// The bytes of the texts, the binaries or the documents `values` holds; none for the other columns.
+fn text_bytes(values: &Values) -> usize {
+    match values {
+        Values::Utf8(bytes) | Values::Binary(bytes) | Values::Doc(bytes) => {
+            bytes.values_slice().len()
+        }
+        _ => 0,
+    }
+}
+
+/// The empty column `values` with room for `rows` values, and `bytes` bytes when it is of texts, binaries or
+/// documents: the columns of numbers and of bytes, which a scan fills block after block.
+fn with_room(mut values: Values, rows: usize, bytes: usize) -> Values {
+    match &mut values {
+        Values::Int64(numbers) | Values::Timestamp(numbers) => numbers.values.reserve(rows),
+        Values::Float64(numbers) => numbers.values.reserve(rows),
+        Values::Utf8(builder) | Values::Binary(builder) | Values::Doc(builder) => {
+            *builder = BinaryBuilder::with_capacity(rows, bytes);
+        }
+        _ => {}
+    }
+    values
 }
 
 /// Marks in `some`, when a column above asks, that document `row` got a value that is not NULL.

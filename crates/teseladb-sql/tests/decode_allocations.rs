@@ -121,3 +121,31 @@ fn decoding_a_block_allocates_for_its_values_alone() {
         assert_eq!(country.value(row), if n % 2 == 0 { "ES" } else { "FR" });
     }
 }
+
+/// The buffers of a batch start with the room the batch before it took, and grow no more while it takes as much.
+/// A scan gives batches of the same documents one after another, and each grew the buffers of its columns from
+/// nothing, a copy of what they held at every doubling: 3 % of the CPU of an aggregation over ten million rows
+/// (025 campaign, profiled pass `g9-all`).
+#[test]
+fn the_batch_after_another_starts_with_the_room_it_took() {
+    let blocks: Vec<Vec<u8>> = (0..80).map(|block_number| block(block_number * DOCS)).collect();
+    let views: Vec<ColumnsView<'_>> =
+        blocks.iter().map(|b| ColumnsView::checked(b).expect("a block that reads")).collect();
+    let mut decoder = BatchDecoder::new(schema(), None);
+    let mut decode = || {
+        let before = allocations();
+        for view in &views {
+            decoder.push_columns(view).expect("columns for every field");
+        }
+        let batch = decoder.finish().expect("a batch");
+        (allocations() - before, batch)
+    };
+    let (of_first, first) = decode();
+    let (of_second, second) = decode();
+    assert_eq!(first, second);
+    // The first batch doubles the buffers of its four columns a dozen times each; the second asks for them once.
+    assert!(
+        of_second * 2 <= of_first,
+        "{of_second} allocations for the second batch of 8,000 rows, {of_first} for the first"
+    );
+}
