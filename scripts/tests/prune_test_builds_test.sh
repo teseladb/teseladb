@@ -26,6 +26,8 @@ deps=$WORK/deps
 mkdir -p "$deps"
 exe() { printf 'x' >"$deps/$1" && chmod +x "$deps/$1"; }
 plain() { printf 'x' >"$deps/$1"; }
+# The names of what $deps holds, sorted, on one line.
+names() { find "$deps" -mindepth 1 -maxdepth 1 -exec basename {} \; | sort | tr '\n' ' '; }
 
 # Two tests named `teseladb` of this build (the engine's and the server's binary's), with an
 # earlier build; a test of another name with two earlier builds; and what must stay whatever.
@@ -40,13 +42,14 @@ exe "teseladb-io-tool"
 
 "$PRUNE" "$deps/teseladb-$A" "$deps/teseladb-$B" "$deps/scan_parts-$A"
 
-left=$(cd "$deps" && ls | sort | tr '\n' ' ')
-want="libteseladb-$OLD.rlib libteseladb-$OLD.rmeta scan_parts-$A teseladb-$A teseladb-$A.d teseladb-$B teseladb-io-tool teseladb_io-$OLD "
+left=$(names)
+want=("libteseladb-$OLD.rlib" "libteseladb-$OLD.rmeta" "scan_parts-$A" "teseladb-$A" "teseladb-$A.d"
+  "teseladb-$B" teseladb-io-tool "teseladb_io-$OLD")
 check "this build's executables stay, the earlier builds of the same tests go" \
-  "$(printf '%s\n' $want | sort | tr '\n' ' ')" "$left"
+  "$(printf '%s\n' "${want[@]}" | sort | tr '\n' ' ')" "$left"
 
 "$PRUNE" "$deps/teseladb-$A" "$deps/teseladb-$B" "$deps/scan_parts-$A"
-check "a second pass removes nothing" "$left" "$(cd "$deps" && ls | sort | tr '\n' ' ')"
+check "a second pass removes nothing" "$left" "$(names)"
 
 check "an executable that is not there is no error" "0" \
   "$("$PRUNE" "$deps/none-$A" >/dev/null 2>&1; echo $?)"
