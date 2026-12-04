@@ -926,6 +926,12 @@ pub trait Backend {
     fn tenant_state(&mut self, _tenant: u32) -> Option<teseladb_meta::tenants::TenantState> {
         None
     }
+    /// The embedding models the running command's tenant sees, with whether it has a provider
+    /// and whether the cluster has inference threads (026 FR-030); the search index commands
+    /// check the automatic embedding fields against it. A backend without a catalog has none.
+    fn embed_catalog(&mut self) -> Result<search_indexes::EmbedCatalog, CommandError> {
+        Ok(search_indexes::EmbedCatalog::default())
+    }
     /// The highest feature compatibility version every node of the cluster runs (007 FR-027),
     /// if one runs less than this binary's latest.
     fn fcv_limit(&mut self) -> Result<Option<String>, CommandError> {

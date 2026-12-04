@@ -9,7 +9,9 @@ use teseladb_bson::{Document, RawValue, Value};
 use teseladb_meta::catalog::{CollectionEntry, Namespace};
 use teseladb_meta::indexes::{IndexCommand, SearchIndexEntry, SearchIndexKind, SearchIndexStatus};
 
-use teseladb_search::definition::{Definition, DefinitionError, VectorDefinition};
+use teseladb_search::definition::{
+    CatalogModel, Definition, DefinitionError, EmbedContext, VectorDefinition,
+};
 
 use super::search_ops::{self, Served};
 use super::{Backend, Ctx, Shared, args, lock, names, views};
@@ -50,6 +52,19 @@ struct Target {
     coll: CollectionEntry,
     /// The view the command names, when its stages are not empty.
     view: Option<IndexView>,
+}
+
+/// The embedding models a tenant sees and what else the automatic embedding fields of a
+/// definition are checked against (026 FR-030): handed in by the backend as data, so that the
+/// commands do no I/O while they check a definition.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EmbedCatalog {
+    /// The cluster's models and the tenant's provider's.
+    pub models: Vec<CatalogModel>,
+    /// Whether the tenant has a provider configured.
+    pub provider_configured: bool,
+    /// Whether the cluster has inference threads for the models of tier 2.
+    pub inference_threads: bool,
 }
 
 /// The key under which the catalog keeps, beside an index's definition, the view the index was
@@ -264,20 +279,58 @@ fn not_found(which: &Pick, ns: &Namespace) -> CommandError {
     )
 }
 
-/// The first problem of a definition of type `kind`, as the reference search server finds it.
-fn check_definition(kind: SearchIndexKind, def: &Document) -> Result<(), DefinitionError> {
-    match kind {
-        SearchIndexKind::Search => Definition::parse(def).map(|_| ()),
-        SearchIndexKind::VectorSearch => VectorDefinition::parse(def).map(|_| ()),
+/// What a definition of the collection is checked against: the tenant's catalog and the paths
+/// of the collection encrypted in use (017).
+struct Checks {
+    catalog: EmbedCatalog,
+    encrypted_paths: Vec<String>,
+}
+
+impl Checks {
+    /// The catalog `backend` hands in and the encrypted paths of `coll`.
+    fn of<B: Backend + ?Sized>(
+        backend: &mut B,
+        coll: &CollectionEntry,
+    ) -> Result<Checks, CommandError> {
+        let encrypted_paths = match super::fle::config_of(coll)? {
+            Some(config) => config.fields.into_iter().map(|f| f.path).collect(),
+            None => Vec::new(),
+        };
+        Ok(Checks { catalog: backend.embed_catalog()?, encrypted_paths })
+    }
+
+    fn context(&self) -> EmbedContext<'_> {
+        EmbedContext {
+            models: &self.catalog.models,
+            provider_configured: self.catalog.provider_configured,
+            inference_threads: self.catalog.inference_threads,
+            encrypted_paths: &self.encrypted_paths,
+        }
+    }
+
+    /// The first problem of a definition of type `kind`, as the reference search server finds
+    /// it, with its automatic embedding fields checked against the catalog (026 FR-030).
+    fn definition(&self, kind: SearchIndexKind, def: &Document) -> Result<(), DefinitionError> {
+        let ctx = self.context();
+        match kind {
+            SearchIndexKind::Search => Definition::parse_with(def, &ctx).map(|_| ()),
+            SearchIndexKind::VectorSearch => VectorDefinition::parse_with(def, &ctx).map(|_| ()),
+        }
     }
 }
 
 /// The error of a wrong definition: a shape error is `UnknownError` with the path behind
-/// `prefix` when creating, a missing analyzer and any error when updating are `CommandFailed`.
+/// `prefix` when creating; a model the catalog or the collection does not allow is `BadValue`
+/// when creating and when updating (026 FR-030); a model that needs a service this node lacks is
+/// `BadValue` when creating; a missing analyzer and the other errors when updating are
+/// `CommandFailed`.
 fn definition_error(e: &DefinitionError, prefix: Option<&str>) -> CommandError {
     match (e, prefix) {
         (DefinitionError::Shape { .. }, Some(p)) => CommandError::new(UNKNOWN_ERROR, e.message(p)),
         (DefinitionError::Unsupported(_), Some(p)) => CommandError::new(BAD_VALUE, e.message(p)),
+        (DefinitionError::Invalid(_), p) => {
+            CommandError::new(BAD_VALUE, e.message(p.unwrap_or("")))
+        }
         (_, p) => CommandError::new(COMMAND_FAILED, e.message(p.unwrap_or(""))),
     }
 }
@@ -289,8 +342,8 @@ struct Wanted {
     definition: Document,
 }
 
-/// Reads index `i` of `createSearchIndexes`.
-fn wanted(i: usize, v: &Value) -> Result<Wanted, CommandError> {
+/// Reads index `i` of `createSearchIndexes`, its definition checked with `checks`.
+fn wanted(i: usize, v: &Value, checks: &Checks) -> Result<Wanted, CommandError> {
     let path = format!("{CREATE_SEARCH_INDEXES}.{INDEXES}");
     let Value::Document(spec) = v else {
         return Err(crate::types::wrong_type(&path, v, "object"));
@@ -315,7 +368,7 @@ fn wanted(i: usize, v: &Value) -> Result<Wanted, CommandError> {
         }
     };
     let prefix = format!("{USER_COMMAND}.{INDEXES}[{i}].");
-    check_definition(kind, definition).map_err(|e| definition_error(&e, Some(&prefix)))?;
+    checks.definition(kind, definition).map_err(|e| definition_error(&e, Some(&prefix)))?;
     Ok(Wanted { name, kind, definition: definition.clone() })
 }
 
@@ -351,8 +404,9 @@ pub fn create<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
     only(ctx.cmd, CREATE_SEARCH_INDEXES, &[INDEXES])?;
     let given = args::array(ctx.cmd, CREATE_SEARCH_INDEXES, INDEXES)?
         .ok_or_else(|| args::missing(CREATE_SEARCH_INDEXES, INDEXES))?;
+    let checks = Checks::of(ctx.backend, &t.coll)?;
     let all: Vec<Wanted> =
-        given.iter().enumerate().map(|(i, v)| wanted(i, v)).collect::<Result<_, _>>()?;
+        given.iter().enumerate().map(|(i, v)| wanted(i, v, &checks)).collect::<Result<_, _>>()?;
     let existing = ctx.backend.search_indexes(t.coll.id)?;
     let mut created = Vec::new();
     let mut new = Vec::new();
@@ -573,7 +627,7 @@ pub fn update<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
     let e = find(ctx.backend, &t, &which)?;
     // A definition that needs a service this node does not have is taken, and the index keeps
     // serving its older version as `BUILDING` (measured, `scratchpad/lane3p/m74.js`).
-    match check_definition(e.kind, definition) {
+    match Checks::of(ctx.backend, &t.coll)?.definition(e.kind, definition) {
         Ok(()) | Err(DefinitionError::Unsupported(_)) => {}
         Err(err) => return Err(definition_error(&err, None)),
     }

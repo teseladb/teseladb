@@ -6,6 +6,14 @@ mod common;
 
 use common::{Mem, doc, field};
 use teseladb_bson::{Document, Value};
+use teseladb_names::{
+    MODEL_CROSS_ENCODER_EN_1, MODEL_ENCODER_EN_1, MODEL_ENCODER_EN_2, MODEL_PREFIX,
+    MODEL_STATIC_MULTILINGUAL_1, PROVIDER_MODEL_GEN4,
+};
+use teseladb_search::definition::{
+    CatalogModel, MODALITY_TEXT, ModelKind, ModelLevel, ModelState, TYPE_AUTO_EMBED,
+};
+use teseladb_wire::commands::search_indexes::EmbedCatalog;
 
 const DB: &str = "t";
 
@@ -1351,4 +1359,199 @@ fn a_vector_index_on_a_view_serves_its_view_and_collection_only() {
     assert_eq!(found(agg(&mut m, "vw".into(), vs())), one(Some(1)));
     assert_eq!(found(agg(&mut m, "c".into(), vs())), one(None));
     assert!(batch(&agg(&mut m, "vw2".into(), vs())).is_empty());
+}
+
+/// Dimensions of the models of the catalog below.
+const MODEL_DIMENSIONS: i64 = 256;
+/// `BadValue`.
+const BAD_VALUE: i32 = 2;
+
+fn catalog_model(
+    name: &str,
+    level: ModelLevel,
+    kind: ModelKind,
+    state: ModelState,
+) -> CatalogModel {
+    CatalogModel {
+        name: name.to_owned(),
+        level,
+        kind,
+        state,
+        dimensions: MODEL_DIMENSIONS,
+        matryoshka_dimensions: vec![64],
+    }
+}
+
+/// A node whose catalog has a static model, a ready encoder, an encoder still registering and a
+/// cross-encoder, with inference threads when `threads`, and no provider.
+fn with_catalog(threads: bool) -> Mem {
+    let mut m = with_collection();
+    m.embed_catalog = EmbedCatalog {
+        models: vec![
+            catalog_model(
+                MODEL_STATIC_MULTILINGUAL_1,
+                ModelLevel::Static,
+                ModelKind::Embedding,
+                ModelState::Ready,
+            ),
+            catalog_model(
+                MODEL_ENCODER_EN_1,
+                ModelLevel::Encoder,
+                ModelKind::Embedding,
+                ModelState::Ready,
+            ),
+            catalog_model(
+                MODEL_ENCODER_EN_2,
+                ModelLevel::Encoder,
+                ModelKind::Embedding,
+                ModelState::Registering,
+            ),
+            catalog_model(
+                MODEL_CROSS_ENCODER_EN_1,
+                ModelLevel::Encoder,
+                ModelKind::CrossEncoder,
+                ModelState::Ready,
+            ),
+        ],
+        provider_configured: false,
+        inference_threads: threads,
+    };
+    m
+}
+
+/// An `autoEmbed` field of a `vectorSearch` index over `path` with `model`.
+fn auto_embed_field(path: &str, model: &str) -> Document {
+    Document::new()
+        .with("type", TYPE_AUTO_EMBED)
+        .with("path", path)
+        .with("model", model)
+        .with("modality", MODALITY_TEXT)
+}
+
+fn vector_index(name: &str, fields: Vec<Document>) -> Document {
+    index(name, Document::new().with("fields", arr(fields))).with("type", "vectorSearch")
+}
+
+/// A `search` index with an `autoEmbed` field `t` of `model`.
+fn search_auto_embed(name: &str, model: &str) -> Document {
+    let t = Document::new()
+        .with("type", TYPE_AUTO_EMBED)
+        .with("model", model)
+        .with("modality", MODALITY_TEXT);
+    let mappings =
+        Document::new().with("dynamic", false).with("fields", Document::new().with("t", t));
+    index(name, Document::new().with("mappings", mappings))
+}
+
+/// 026 FR-029, FR-030 (T090): `createSearchIndexes` checks the automatic embedding fields against
+/// the catalog the node hands in and answers each refusal with `BadValue`, as the reference search
+/// server refuses a model it does not take (`contracts/embed-index.md`).
+#[test]
+fn create_checks_auto_embed_fields_against_the_catalog() {
+    let mut m = with_catalog(false);
+    let created = create(
+        &mut m,
+        "c",
+        vec![vector_index("ok", vec![auto_embed_field("t", MODEL_STATIC_MULTILINGUAL_1)])],
+    );
+    assert_eq!(created.get("ok"), Some(&Value::Double(1.0)), "{created:?}");
+    let refused = |m: &mut Mem, spec: Document| error(&create(m, "c", vec![spec]));
+    let not_found = format!("{MODEL_PREFIX}nope");
+    let cases: Vec<(Document, String)> = vec![
+        (
+            vector_index("a", vec![auto_embed_field("t", &not_found)]),
+            format!("embedding model not found: {not_found}"),
+        ),
+        (
+            vector_index("b", vec![auto_embed_field("t", MODEL_ENCODER_EN_2)]),
+            format!("embedding model not ready: {MODEL_ENCODER_EN_2} is REGISTERING"),
+        ),
+        (
+            vector_index("c", vec![auto_embed_field("t", MODEL_CROSS_ENCODER_EN_1)]),
+            format!("embedding model kind mismatch: {MODEL_CROSS_ENCODER_EN_1} is cross-encoder"),
+        ),
+        (
+            vector_index("d", vec![auto_embed_field("t", MODEL_ENCODER_EN_1)]),
+            "no inference threads configured".to_owned(),
+        ),
+        (
+            vector_index(
+                "e",
+                vec![auto_embed_field("t", MODEL_STATIC_MULTILINGUAL_1).with("numDimensions", 100)],
+            ),
+            format!(
+                "numDimensions 100 is not a dimension of embedding model \
+                 {MODEL_STATIC_MULTILINGUAL_1}; it takes [64, {MODEL_DIMENSIONS}]"
+            ),
+        ),
+        (search_auto_embed("f", &not_found), format!("embedding model not found: {not_found}")),
+    ];
+    for (spec, msg) in cases {
+        assert_eq!(refused(&mut m, spec.clone()), (BAD_VALUE, msg), "{spec:?}");
+    }
+    // With inference threads the encoder is taken.
+    let mut threads = with_catalog(true);
+    let r = create(
+        &mut threads,
+        "c",
+        vec![vector_index("enc", vec![auto_embed_field("t", MODEL_ENCODER_EN_1)])],
+    );
+    assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
+}
+
+/// 026 FR-030 (T090): a field encrypted in use (017) cannot be embedded.
+#[test]
+fn create_refuses_to_embed_a_field_encrypted_in_use() {
+    let mut m = with_catalog(false);
+    let key = Value::Binary { subtype: 4, bytes: vec![7; 16] };
+    let secret =
+        Document::new().with("path", "secret").with("keyId", key).with("bsonType", "string");
+    let fields = Document::new().with("fields", arr(vec![secret]));
+    let made = m.run(DB, Document::new().with("create", "e").with("encryptedFields", fields));
+    assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
+    let r = create(
+        &mut m,
+        "e",
+        vec![vector_index("s", vec![auto_embed_field("secret", MODEL_STATIC_MULTILINGUAL_1)])],
+    );
+    assert_eq!(error(&r), (BAD_VALUE, "cannot embed an encrypted field: secret".to_owned()));
+    let plain = create(
+        &mut m,
+        "e",
+        vec![vector_index("p", vec![auto_embed_field("open", MODEL_STATIC_MULTILINGUAL_1)])],
+    );
+    assert_eq!(plain.get("ok"), Some(&Value::Double(1.0)), "{plain:?}");
+}
+
+/// 026 FR-030 (T090): `updateSearchIndex` refuses what the catalog does not allow with `BadValue`
+/// too, and still takes a provider's model the tenant has no provider for (011 T052).
+#[test]
+fn update_checks_auto_embed_fields_against_the_catalog() {
+    let mut m = with_catalog(false);
+    let made = create(
+        &mut m,
+        "c",
+        vec![vector_index("u", vec![auto_embed_field("t", MODEL_STATIC_MULTILINGUAL_1)])],
+    );
+    assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
+    let update = |m: &mut Mem, model: &str| {
+        let definition = Document::new().with("fields", arr(vec![auto_embed_field("t", model)]));
+        m.run(
+            DB,
+            Document::new()
+                .with("updateSearchIndex", "c")
+                .with("name", "u")
+                .with("definition", definition),
+        )
+    };
+    assert_eq!(
+        error(&update(&mut m, MODEL_ENCODER_EN_2)),
+        (BAD_VALUE, format!("embedding model not ready: {MODEL_ENCODER_EN_2} is REGISTERING"))
+    );
+    let not_found = format!("{MODEL_PREFIX}nope");
+    assert_eq!(
+        error(&update(&mut m, &not_found)),
+        (BAD_VALUE, format!("embedding model not found: {not_found}"))
+    );
+    assert_eq!(update(&mut m, PROVIDER_MODEL_GEN4), Document::new().with("ok", 1.0));
 }

@@ -365,6 +365,8 @@ pub struct Mem {
     pub archive_file_reads: usize,
     /// Reads that went through [`teseladb_wire::archive_reads`].
     pub archive_reads: usize,
+    /// The embedding models the tenant sees (026 FR-030).
+    pub embed_catalog: teseladb_wire::commands::search_indexes::EmbedCatalog,
 }
 
 /// The two sides of a read of a collection with released windows, over the node's map and its
@@ -1090,6 +1092,12 @@ impl Backend for Mem {
                 },
             }
         })
+    }
+
+    fn embed_catalog(
+        &mut self,
+    ) -> Result<teseladb_wire::commands::search_indexes::EmbedCatalog, CommandError> {
+        Ok(self.embed_catalog.clone())
     }
 
     fn archive_state(&mut self, collection: u32) -> Option<teseladb_meta::archive::ArchiveState> {
