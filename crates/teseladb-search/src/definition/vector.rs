@@ -39,7 +39,7 @@ pub enum VectorField {
 }
 
 /// The model a `text` field embeds with when it names none (measured on the reference search server 1.70.6).
-const DEFAULT_EMBEDDING_MODEL: &str = "voyage-3-large";
+const DEFAULT_EMBEDDING_MODEL: &str = teseladb_names::SEARCH_DEFAULT_EMBEDDING_MODEL;
 
 /// The definition of a `vectorSearch` index.
 #[derive(Clone, Debug, PartialEq)]
@@ -67,7 +67,7 @@ impl VectorDefinition {
                 }
             })
             .collect::<Result<Vec<VectorField>, _>>()?;
-        // A `text` field embeds with its `model`, `voyage-3-large` when it names none.
+        // A `text` field embeds with its `model`, the reference server's default when it names none.
         let models: Vec<String> = fields
             .iter()
             .filter_map(|f| match f {

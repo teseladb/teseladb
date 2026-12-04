@@ -490,6 +490,7 @@ fn synonyms_type_sets_and_stored_source_errors_as_the_reference_gives_them() {
 #[test]
 fn automatic_embedding_needs_a_service_this_engine_lacks() {
     let p = "\"userCommand.indexes[0].";
+    let model = teseladb_names::PROVIDER_MODEL_GEN4;
     let auto = |extra: &[(&str, &str)]| {
         let mut f = ty("autoEmbedVector");
         for (k, v) in extra {
@@ -499,17 +500,19 @@ fn automatic_embedding_needs_a_service_this_engine_lacks() {
     };
     assert_eq!(error(&auto(&[])), format!("{p}mappings.fields.t.model\" is required"));
     assert_eq!(
-        error(&auto(&[("model", "voyage-3")])),
+        error(&auto(&[("model", model)])),
         format!("{p}mappings.fields.t.modality\" is required")
     );
     assert_eq!(
-        error(&auto(&[("model", "voyage-3"), ("modality", "text")])),
+        error(&auto(&[("model", model), ("modality", "text")])),
         format!("{p}mappings.fields.t.sourceField\" is required")
     );
-    let refused = "The following embedding model(s) are not supported: voyage-3. Supported \
-                   models: none (embedding service not configured).";
+    let refused = format!(
+        "The following embedding model(s) are not supported: {model}. Supported models: none \
+         (embedding service not configured)."
+    );
     assert_eq!(
-        error(&auto(&[("model", "voyage-3"), ("modality", "text"), ("sourceField", "s")])),
+        error(&auto(&[("model", model), ("modality", "text"), ("sourceField", "s")])),
         refused
     );
     let vector = |fields: Vec<Document>| {
@@ -524,16 +527,19 @@ fn automatic_embedding_needs_a_service_this_engine_lacks() {
         format!("{p}fields[0].modality\" is required")
     );
     assert_eq!(
-        vector(vec![field("autoEmbed").with("model", "voyage-3").with("modality", "text")]),
-        "CanonicalModel: voyage-3 not registered yet, supported models are: []"
+        vector(vec![field("autoEmbed").with("model", model).with("modality", "text")]),
+        format!("CanonicalModel: {model} not registered yet, supported models are: []")
     );
-    assert_eq!(vector(vec![field("text").with("model", "voyage-3")]), refused);
+    assert_eq!(vector(vec![field("text").with("model", model)]), refused);
     assert_eq!(
         vector(vec![
             field("text"),
             Document::new().with("type", "text").with("path", "u").with("model", "m2")
         ]),
-        "The following embedding model(s) are not supported: voyage-3-large, m2. Supported \
-         models: none (embedding service not configured)."
+        format!(
+            "The following embedding model(s) are not supported: {}, m2. Supported models: none \
+             (embedding service not configured).",
+            teseladb_names::SEARCH_DEFAULT_EMBEDDING_MODEL
+        )
     );
 }

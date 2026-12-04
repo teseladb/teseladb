@@ -245,6 +245,77 @@ pub const SQL_WIRE_ALPN: &str = "postgresql";
 /// the test files of the SQL write it (025 FR-005). Its function in the code is `cast_by_type_name`.
 pub const SQL_FN_CAST_BY_TYPE_NAME: &str = "arrow_cast";
 
+/// The prefix of the names of the embedding models of the closed list (026 FR-008, `contracts/model-catalog.md`): only
+/// they take it, and a model loaded or declared by a provider with it is refused.
+pub const MODEL_PREFIX: &str = "teseladb/";
+
+/// The alias of the default embedding model, today [`MODEL_STATIC_MULTILINGUAL_1`].
+pub const MODEL_DEFAULT: &str = "teseladb/default";
+
+/// The static multilingual model the binary carries (tier 1).
+pub const MODEL_STATIC_MULTILINGUAL_1: &str = "teseladb/static-multilingual-1";
+
+/// The static English model (tier 1).
+pub const MODEL_STATIC_EN_1: &str = "teseladb/static-en-1";
+
+/// The first English encoder (tier 2).
+pub const MODEL_ENCODER_EN_1: &str = "teseladb/encoder-en-1";
+
+/// The second English encoder (tier 2).
+pub const MODEL_ENCODER_EN_2: &str = "teseladb/encoder-en-2";
+
+/// The multilingual encoder (tier 2).
+pub const MODEL_ENCODER_MULTILINGUAL_1: &str = "teseladb/encoder-multilingual-1";
+
+/// The English cross-encoder that reranks (tier 2).
+pub const MODEL_CROSS_ENCODER_EN_1: &str = "teseladb/cross-encoder-en-1";
+
+/// The multilingual cross-encoder that reranks (tier 2).
+pub const MODEL_CROSS_ENCODER_MULTILINGUAL_1: &str = "teseladb/cross-encoder-multilingual-1";
+
+/// The English sparse model, with its table of query weights (tier 2).
+pub const MODEL_SPARSE_EN_1: &str = "teseladb/sparse-en-1";
+
+/// The multilingual sparse model, with its table of query weights (tier 2).
+pub const MODEL_SPARSE_MULTILINGUAL_1: &str = "teseladb/sparse-multilingual-1";
+
+/// The closed list in the order of `contracts/model-catalog.md`, without the [`MODEL_DEFAULT`] alias.
+pub const CATALOG_MODELS: [&str; 9] = [
+    MODEL_STATIC_MULTILINGUAL_1,
+    MODEL_STATIC_EN_1,
+    MODEL_ENCODER_EN_1,
+    MODEL_ENCODER_EN_2,
+    MODEL_ENCODER_MULTILINGUAL_1,
+    MODEL_CROSS_ENCODER_EN_1,
+    MODEL_CROSS_ENCODER_MULTILINGUAL_1,
+    MODEL_SPARSE_EN_1,
+    MODEL_SPARSE_MULTILINGUAL_1,
+];
+
+/// The `api` of a provider whose API embeds with a mode (`query` or `document`) and reranks
+/// (`contracts/provider.md`), as `setEmbeddingProvider` takes it.
+pub const PROVIDER_API_WITH_RERANK: &str = "voyage";
+
+/// The `api` of a provider whose API only embeds, without mode or rerank (`contracts/provider.md`).
+pub const PROVIDER_API_PLAIN: &str = "openai";
+
+/// The model a vector index's `text` field embeds with when it names none, as the reference search server reports it
+/// in its error.
+pub const SEARCH_DEFAULT_EMBEDDING_MODEL: &str = "voyage-3-large";
+
+/// The provider's models the reference MCP server's search tools accept (`reference_tools.json`): the fourth
+/// generation.
+pub const PROVIDER_MODEL_GEN4: &str = "voyage-4";
+
+/// The large model of the fourth generation.
+pub const PROVIDER_MODEL_GEN4_LARGE: &str = "voyage-4-large";
+
+/// The light model of the fourth generation.
+pub const PROVIDER_MODEL_GEN4_LITE: &str = "voyage-4-lite";
+
+/// The code model of the third generation.
+pub const PROVIDER_MODEL_CODE_GEN3: &str = "voyage-code-3";
+
 /// Every constant with its name, for [`expand`].
 pub const ALL: &[(&str, &str)] = &[
     ("ROUTER", ROUTER),
@@ -321,6 +392,13 @@ pub const ALL: &[(&str, &str)] = &[
     ("SQL_WIRE_DEFAULT_DATABASE", SQL_WIRE_DEFAULT_DATABASE),
     ("SQL_WIRE_ALPN", SQL_WIRE_ALPN),
     ("SQL_FN_CAST_BY_TYPE_NAME", SQL_FN_CAST_BY_TYPE_NAME),
+    ("PROVIDER_API_WITH_RERANK", PROVIDER_API_WITH_RERANK),
+    ("PROVIDER_API_PLAIN", PROVIDER_API_PLAIN),
+    ("SEARCH_DEFAULT_EMBEDDING_MODEL", SEARCH_DEFAULT_EMBEDDING_MODEL),
+    ("PROVIDER_MODEL_GEN4", PROVIDER_MODEL_GEN4),
+    ("PROVIDER_MODEL_GEN4_LARGE", PROVIDER_MODEL_GEN4_LARGE),
+    ("PROVIDER_MODEL_GEN4_LITE", PROVIDER_MODEL_GEN4_LITE),
+    ("PROVIDER_MODEL_CODE_GEN3", PROVIDER_MODEL_CODE_GEN3),
 ];
 
 /// A mark `${name:X}` whose `X` is not a constant of this crate.

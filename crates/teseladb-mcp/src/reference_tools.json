@@ -88,10 +88,10 @@
              },
              "model": {
               "enum": [
-               "voyage-4",
-               "voyage-4-large",
-               "voyage-4-lite",
-               "voyage-code-3"
+               "${name:PROVIDER_MODEL_GEN4}",
+               "${name:PROVIDER_MODEL_GEN4_LARGE}",
+               "${name:PROVIDER_MODEL_GEN4_LITE}",
+               "${name:PROVIDER_MODEL_CODE_GEN3}"
               ],
               "type": "string"
              },
@@ -735,10 +735,10 @@
               },
               "model": {
                "enum": [
-                "voyage-4",
-                "voyage-4-large",
-                "voyage-4-lite",
-                "voyage-code-3"
+                "${name:PROVIDER_MODEL_GEN4}",
+                "${name:PROVIDER_MODEL_GEN4_LARGE}",
+                "${name:PROVIDER_MODEL_GEN4_LITE}",
+                "${name:PROVIDER_MODEL_CODE_GEN3}"
                ],
                "type": "string"
               },
@@ -1267,10 +1267,10 @@
                     },
                     "model": {
                      "enum": [
-                      "voyage-4",
-                      "voyage-4-large",
-                      "voyage-4-lite",
-                      "voyage-code-3"
+                      "${name:PROVIDER_MODEL_GEN4}",
+                      "${name:PROVIDER_MODEL_GEN4_LARGE}",
+                      "${name:PROVIDER_MODEL_GEN4_LITE}",
+                      "${name:PROVIDER_MODEL_CODE_GEN3}"
                      ],
                      "type": "string"
                     },
@@ -1667,10 +1667,10 @@
                     },
                     "model": {
                      "enum": [
-                      "voyage-4",
-                      "voyage-4-large",
-                      "voyage-4-lite",
-                      "voyage-code-3"
+                      "${name:PROVIDER_MODEL_GEN4}",
+                      "${name:PROVIDER_MODEL_GEN4_LARGE}",
+                      "${name:PROVIDER_MODEL_GEN4_LITE}",
+                      "${name:PROVIDER_MODEL_CODE_GEN3}"
                      ],
                      "type": "string"
                     },
