@@ -5,7 +5,8 @@
 # inside a local image (scripts/docker/x86_64-qemu.Dockerfile). That CPU model has SSE4.2, SSSE3,
 # SSE4.1 and the SHA extensions on any host, so the x86_64 paths (CRC32C, Adler-32, SHA-NI) run even
 # on an AArch64 machine; `TESELADB_EXPECT_ACCEL` makes the tests of teseladb-hash fail if one of the
-# hash accelerations is not detected (001 FR-023).
+# hash accelerations is not detected (001 FR-023), and `TESELADB_EXPECT_ROW_SUMS` makes those of
+# teseladb-embed fail if the SSE2 and AVX2 kernels of the static model do not run (026 FR-027).
 #   scripts/test-x86_64.sh [crate...]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -40,7 +41,8 @@ while IFS= read -r run; do runs+=("$run"); done < <(
 # The repository is mounted at its own path: the tests find their files through paths fixed at
 # build time (`env!("CARGO_MANIFEST_DIR")`). Every binary runs from its crate's directory, as
 # `cargo test` does.
-docker run --rm -i -e TESELADB_EXPECT_ACCEL=crc32c,sha1,sha256,adler32 -v "$PWD:$PWD" -w "$PWD" \
+docker run --rm -i -e TESELADB_EXPECT_ACCEL=crc32c,sha1,sha256,adler32 -e TESELADB_EXPECT_ROW_SUMS=sse2,avx2 \
+  -v "$PWD:$PWD" -w "$PWD" \
   "$IMAGE" sh -s -- "${runs[@]}" <<'EOF'
 fail=0
 for run in "$@"; do

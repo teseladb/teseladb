@@ -16,6 +16,10 @@ const ENCODE_CASES_SHA256: &str =
     "e9497fc6015181c8a65a5c7b2684becf1200ea6094f8a3cfa7d374a02c7fd0e5";
 /// Token lists of the data file: `tokens_0` to `tokens_6`.
 const ENCODE_LISTS: usize = 7;
+/// Lists compared: all natively; under Miri, which looks for undefined behaviour and interprets each instruction, the
+/// five of up to 300 tokens; the two of 16 384 run natively, and the limit under Miri too in
+/// `the_most_tokens_do_not_overflow_the_accumulator`.
+const ENCODE_LISTS_RUN: usize = if cfg!(miri) { 5 } else { ENCODE_LISTS };
 
 const ROWS: [i8; 6] = [3, -4, 1, 0, 0, 0];
 const ONES: [u8; 3] = [1, 1, 1];
@@ -149,7 +153,7 @@ fn the_vectors_are_the_bits_of_the_reference_tool() {
     let weights = file.tensor("weights").unwrap().bytes();
     let ones = vec![1u8; weights.len()];
     let scale = f32::from_le_bytes(file.tensor("scale").unwrap().bytes().try_into().unwrap());
-    for i in 0..ENCODE_LISTS {
+    for i in 0..ENCODE_LISTS_RUN {
         let tokens: Vec<u32> = file
             .tensor(&format!("tokens_{i}"))
             .unwrap()
@@ -162,11 +166,13 @@ fn the_vectors_are_the_bits_of_the_reference_tool() {
         for (label, w) in [("weighted", weights), ("plain", &ones[..])] {
             for (kind, normalize) in [("normalized", true), ("unnormalized", false)] {
                 let expected = file.tensor(&format!("{kind}_{label}_{i}")).unwrap().bytes();
-                let ours = embed(&view(&rows, w, normalize, scale), &tokens, RowSums::scalar())
-                    .unwrap()
-                    .unwrap();
-                let ours: Vec<u8> = ours.iter().flat_map(|v| v.to_le_bytes()).collect();
-                assert_eq!(ours, expected, "{kind} {label} list {i}");
+                // Each kernel the CPU has gives the same bits (026 T074).
+                for kernel in RowSums::available() {
+                    let ours =
+                        embed(&view(&rows, w, normalize, scale), &tokens, kernel).unwrap().unwrap();
+                    let ours: Vec<u8> = ours.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    assert_eq!(ours, expected, "{kind} {label} list {i} {}", kernel.name());
+                }
             }
         }
     }
