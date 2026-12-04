@@ -1480,12 +1480,21 @@ impl<O: OffsetSizeTrait> ByteArrayType for GenericStringType<O> {
             )));
         }
 
+        // Every byte of ASCII bytes is a character of UTF-8 and starts one, so the bytes are valid and no offset
+        // splits a character: one look at the bytes, a word at a time, and none at the offsets. Looking at each
+        // offset took 0.4 ns a text, 5 % of the CPU of a scan of ten million short texts (TeselaDB, 025
+        // campaign, profiled pass `o9-all`).
+        if values[start..end].is_ascii() {
+            return Ok(());
+        }
+
         // Verify that the bytes the offsets span are valid UTF-8
         let validated = std::str::from_utf8(&values[start..end]).map_err(|e| {
             ArrowError::InvalidArgumentError(format!("Encountered non UTF-8 data: {e}"))
         })?;
 
         // Verify each offset is at a valid character boundary
+        offsets_looked_at(offsets.len());
         for offset in offsets.iter() {
             let o = offset.as_usize();
             if !validated.is_char_boundary(o - start) {
@@ -1496,6 +1505,25 @@ impl<O: OffsetSizeTrait> ByteArrayType for GenericStringType<O> {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The offsets this thread's text columns were looked at one by one when validated ([`offsets_looked_at`]).
+    static OFFSETS_LOOKED_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, the offsets of a text column looked at one by one for a character they could split.
+#[inline]
+fn offsets_looked_at(_offsets: usize) {
+    #[cfg(test)]
+    OFFSETS_LOOKED_AT.with(|offsets| offsets.set(offsets.get() + _offsets as u64));
+}
+
+/// The offsets this thread's text columns were looked at one by one when validated, since it was last asked.
+#[cfg(test)]
+pub(crate) fn offsets_validated_one_by_one() -> u64 {
+    OFFSETS_LOOKED_AT.with(|offsets| offsets.replace(0))
 }
 
 /// An arrow utf8 array with i32 offsets

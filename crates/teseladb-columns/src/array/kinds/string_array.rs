@@ -495,6 +495,32 @@ mod tests {
         let _ = StringArray::from(list);
     }
 
+    /// The offsets of ASCII texts cannot split a character, and none is looked at: of a whole buffer and of the
+    /// part of one its offsets span, with bytes around it that are not ASCII. Texts with a character of more
+    /// than a byte have each offset looked at, and one that splits a character is still refused.
+    #[test]
+    fn the_offsets_of_ascii_texts_are_not_looked_at_one_by_one() {
+        use crate::array::types::offsets_validated_one_by_one;
+
+        let values = Buffer::from_slice_ref(b"\xFFESFRPT\xC3\xA9\xFF");
+        offsets_validated_one_by_one();
+        let ascii = OffsetBuffer::new(vec![1, 3, 5, 7].into());
+        let string = StringArray::try_new(ascii, values.clone(), None).unwrap();
+        assert_eq!(string, StringArray::from(vec!["ES", "FR", "PT"]));
+        assert_eq!(offsets_validated_one_by_one(), 0, "offsets of ASCII texts looked at");
+        // A text more, with a character of two bytes: every offset is looked at.
+        let accented = OffsetBuffer::new(vec![1, 3, 5, 7, 9].into());
+        let string = StringArray::try_new(accented, values.clone(), None).unwrap();
+        assert_eq!(string, StringArray::from(vec!["ES", "FR", "PT", "é"]));
+        assert_eq!(offsets_validated_one_by_one(), 5);
+        let split = OffsetBuffer::new(vec![1, 3, 5, 8, 9].into());
+        let err = StringArray::try_new(split, values.clone(), None).unwrap_err();
+        assert_eq!(err.to_string(), "Invalid argument error: Split UTF-8 codepoint at offset 8");
+        // Bytes that are not UTF-8 are refused as they were.
+        let invalid = OffsetBuffer::new(vec![0, 3].into());
+        assert!(StringArray::try_new(invalid, values, None).is_err());
+    }
+
     #[test]
     fn test_string_array_invalid_bytes_outside_offsets() {
         // Only the bytes that the offsets span need to be valid UTF-8, as in a

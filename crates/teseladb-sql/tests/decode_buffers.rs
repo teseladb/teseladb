@@ -110,7 +110,8 @@ fn the_documents_kept_decode_to_the_rows_of_the_whole_block_filtered() {
         let keep: Vec<bool> = (0..DOCS).map(|n| n % 7 == 3).collect();
         let view = ColumnsView::parse(&payload).expect("a block");
         let mut decoder = BatchDecoder::new(schema(), None);
-        decoder.push_columns_where(&view, &keep).expect("the block gives every column");
+        let marks: teseladb_sql::source::Marks = keep.iter().copied().collect();
+        decoder.push_columns_where(&view, &marks).expect("the block gives every column");
         let got = decoder.finish().expect("a batch");
 
         let whole = decoded(&payload, 0..DOCS as usize);

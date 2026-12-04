@@ -15,7 +15,8 @@ use crate::filter::Filter;
 use crate::join::{HashJoin, NestedLoopJoin};
 use crate::limit::Limit;
 use crate::operator::Operator;
-use crate::physical_expr::conjunction;
+use crate::physical_expr::expressions::Column;
+use crate::physical_expr::{PhysicalExpr, conjunction};
 use crate::project::Projection;
 use crate::sort::{ExternalSort, SortedMerge};
 use crate::source::BatchSource;
@@ -147,7 +148,7 @@ impl PhysicalPlan {
     /// What building the operator fails with.
     pub fn instantiate_over(
         &self,
-        children: Vec<Node>,
+        mut children: Vec<Node>,
         scans: &mut dyn ScanFactory,
     ) -> Result<Node> {
         let input = |index: usize| -> Result<&PhysicalPlan> {
@@ -172,7 +173,35 @@ impl PhysicalPlan {
                 Box::new(Filter::new(Rc::clone(predicate), Rc::clone(&input(0)?.schema)))
             }
             OperatorSpec::Projection { exprs } => {
-                Box::new(Projection::try_new(exprs.clone(), &input(0)?.schema)?)
+                // A projection that only names columns asks its input for those alone: a join then gathers no
+                // other, and the projection names them as they come. The keys of a join are often read by nothing
+                // after it: gathered all the same, they were two of the three columns of the rows a join of ten
+                // million gave (025 campaign, profiled pass `e5-all`).
+                let columns: Option<Vec<usize>> = exprs
+                    .iter()
+                    .map(|(expr, _)| expr.downcast_ref::<Column>().map(Column::index))
+                    .collect();
+                let given = match (columns, children.first_mut()) {
+                    (Some(columns), Some(child)) => {
+                        child.give_only(&columns).then(|| child.op().schema())
+                    }
+                    _ => None,
+                };
+                match given {
+                    Some(schema) => {
+                        let named = exprs
+                            .iter()
+                            .enumerate()
+                            .map(|(at, (_, name))| {
+                                let column: Rc<dyn PhysicalExpr> =
+                                    Rc::new(Column::new(schema.field(at).name(), at));
+                                (column, name.clone())
+                            })
+                            .collect();
+                        Box::new(Projection::try_new(named, &schema)?)
+                    }
+                    None => Box::new(Projection::try_new(exprs.clone(), &input(0)?.schema)?),
+                }
             }
             OperatorSpec::Expand { keys, sets, id_type, id_name } => Box::new(Expand::try_new(
                 keys.clone(),

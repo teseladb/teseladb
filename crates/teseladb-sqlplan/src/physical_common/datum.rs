@@ -17,6 +17,7 @@ use teseladb_columns::compute::kernels::cmp::{
     distinct, eq, gt, gt_eq, lt, lt_eq, neq, not_distinct,
 };
 use teseladb_columns::compute::{SortOptions, ilike, like, nilike, nlike};
+use teseladb_columns::datatypes::DataType;
 use teseladb_columns::error::ArrowError;
 
 /// Applies a binary [`Datum`] kernel `f` to `lhs` and `rhs`
@@ -71,18 +72,91 @@ pub fn apply_cmp(op: Operator, lhs: &ColumnarValue, rhs: &ColumnarValue) -> Resu
         // Arrow's comparison kernels use IEEE 754 totalOrder semantics for
         // floats, which treats `-0.0` and `+0.0` as distinct. Normalize float
         // operands so SQL semantics (`+0.0 == -0.0`) hold. No-op for
-        // non-float types.
-        let lhs = normalize_cmp_input(lhs);
-        let rhs = normalize_cmp_input(rhs);
+        // non-float types. A column of floats against one value is compared
+        // as it is, with the zero the comparison needs as the value.
+        let (lhs, rhs) = match floats_against_a_value(op, lhs, rhs) {
+            Some(sides) => sides,
+            None => (normalize_cmp_input(lhs), normalize_cmp_input(rhs)),
+        };
         apply(&lhs, &rhs, |l, r| Ok(Rc::new(f(l, r)?)))
     }
 }
 
 fn normalize_cmp_input(cv: &ColumnarValue) -> ColumnarValue {
     match cv {
-        ColumnarValue::Array(a) => ColumnarValue::Array(normalize_floats(a)),
+        ColumnarValue::Array(a) => {
+            looked_through(a);
+            ColumnarValue::Array(normalize_floats(a))
+        }
         ColumnarValue::Scalar(s) => ColumnarValue::Scalar(s.clone().normalize()),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The columns of floats this thread's comparisons looked through for their zeros below zero
+    /// ([`looked_through`]).
+    static LOOKED_THROUGH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, a column of floats looked through for its zeros below zero before a comparison.
+#[inline]
+fn looked_through(_column: &ArrayRef) {
+    #[cfg(test)]
+    if has_float_leaf(_column.data_type()) {
+        LOOKED_THROUGH.with(|columns| columns.set(columns.get() + 1));
+    }
+}
+
+/// The two sides of the comparison `op` of a column of floats with one value, as the kernels take them, when
+/// the column gives the answers of SQL as it is; `None` when the comparison is another one, or has to look
+/// through the column.
+///
+/// The kernels order the floats by their bits, with the zero below zero before the other, and SQL holds the two
+/// equal: a column is looked through for its zeros below zero before it is compared, and copied without them
+/// when it has one. Against one value that look is not needed. A value that is not a zero has both zeros on the
+/// same side, so the column answers as it is. Against a zero, the column is under it, or at least it, when it is
+/// so of the zero below zero; and at most it, or over it, when it is so of the other. Only whether a column is
+/// equal to a zero asks of both. The look was 5.8 % of the CPU of a join without an equality that compares a
+/// million scores with the two ends of ten ranges (025 campaign, profiled pass `g9-all`), and 0.12 of the 0.31
+/// ns a value of a comparison (example `compare_floor` of `teseladb-sqlexec`).
+fn floats_against_a_value(
+    op: Operator,
+    lhs: &ColumnarValue,
+    rhs: &ColumnarValue,
+) -> Option<(ColumnarValue, ColumnarValue)> {
+    let (column, value, value_at_right) = match (lhs, rhs) {
+        (ColumnarValue::Array(column), ColumnarValue::Scalar(value)) => (column, value, true),
+        (ColumnarValue::Scalar(value), ColumnarValue::Array(column)) => (column, value, false),
+        _ => return None,
+    };
+    // What the column is asked of the value: `value < column` asks whether the column is over it.
+    let asked = if value_at_right { op } else { op.swap()? };
+    let ordered = matches!(asked, Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq);
+    let equality = matches!(
+        asked,
+        Operator::Eq | Operator::NotEq | Operator::IsDistinctFrom | Operator::IsNotDistinctFrom
+    );
+    if !ordered && !equality {
+        return None;
+    }
+    let zero = match (column.data_type(), value) {
+        (DataType::Float64, ScalarValue::Float64(value)) => value.is_some_and(|v| v == 0.0),
+        (DataType::Float32, ScalarValue::Float32(value)) => value.is_some_and(|v| v == 0.0),
+        _ => return None,
+    };
+    // Under a zero and at least a zero are asked of the zero below zero.
+    let of_the_lower = matches!(asked, Operator::Lt | Operator::GtEq);
+    let value = match (zero, equality, value) {
+        (false, _, value) => value.clone(),
+        (true, true, _) => return None,
+        (true, false, ScalarValue::Float32(_)) => {
+            ScalarValue::Float32(Some(if of_the_lower { -0.0 } else { 0.0 }))
+        }
+        (true, false, _) => ScalarValue::Float64(Some(if of_the_lower { -0.0 } else { 0.0 })),
+    };
+    let (column, value) = (ColumnarValue::Array(Rc::clone(column)), ColumnarValue::Scalar(value));
+    Some(if value_at_right { (column, value) } else { (value, column) })
 }
 
 /// Applies a binary [`Datum`] comparison operator `op` to `lhs` and `rhs` for nested type like
@@ -202,5 +276,144 @@ pub fn compare_op_for_nested(
             }
         };
         Ok(BooleanArray::new(values, nulls))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use teseladb_columns::array::{Float32Array, Float64Array};
+
+    /// The comparison as it was made before: both sides without their zeros below zero, then the kernel.
+    fn looking_through(op: Operator, lhs: &ColumnarValue, rhs: &ColumnarValue) -> ArrayRef {
+        let side = |side: &ColumnarValue| match side {
+            ColumnarValue::Array(column) => ColumnarValue::Array(normalize_floats(column)),
+            ColumnarValue::Scalar(value) => ColumnarValue::Scalar(value.clone().normalize()),
+        };
+        let kernel = match op {
+            Operator::Eq => eq,
+            Operator::NotEq => neq,
+            Operator::Lt => lt,
+            Operator::LtEq => lt_eq,
+            Operator::Gt => gt,
+            Operator::GtEq => gt_eq,
+            Operator::IsDistinctFrom => distinct,
+            _ => not_distinct,
+        };
+        apply(&side(lhs), &side(rhs), |l, r| Ok(Rc::new(kernel(l, r)?)))
+            .expect("compared")
+            .into_array(0)
+            .expect("the answers of a column")
+    }
+
+    const OPERATORS: [Operator; 8] = [
+        Operator::Lt,
+        Operator::LtEq,
+        Operator::Gt,
+        Operator::GtEq,
+        Operator::Eq,
+        Operator::NotEq,
+        Operator::IsDistinctFrom,
+        Operator::IsNotDistinctFrom,
+    ];
+
+    /// Compares `column` with each of `values` by every operator and with the value at either side: the answers
+    /// are those of the column looked through first, and it is looked through only to be told equal to a zero.
+    fn compare_with_each(column: &ArrayRef, values: &[ScalarValue]) {
+        for value in values {
+            let zero = matches!(value, ScalarValue::Float64(Some(v)) if *v == 0.0)
+                || matches!(value, ScalarValue::Float32(Some(v)) if *v == 0.0);
+            for op in OPERATORS {
+                for value_at_right in [true, false] {
+                    let (column, value) = (
+                        ColumnarValue::Array(Rc::clone(column)),
+                        ColumnarValue::Scalar(value.clone()),
+                    );
+                    let (lhs, rhs) =
+                        if value_at_right { (&column, &value) } else { (&value, &column) };
+                    let expected = looking_through(op, lhs, rhs);
+                    let before = LOOKED_THROUGH.with(std::cell::Cell::get);
+                    let answers = apply_cmp(op, lhs, rhs)
+                        .expect("compared")
+                        .into_array(0)
+                        .expect("the answers of a column");
+                    let looked = LOOKED_THROUGH.with(std::cell::Cell::get) - before;
+                    assert_eq!(
+                        &answers,
+                        &expected,
+                        "{op} with {value:?} at the {}",
+                        if value_at_right { "right" } else { "left" }
+                    );
+                    let equality = !matches!(
+                        op,
+                        Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+                    );
+                    assert_eq!(
+                        looked,
+                        u64::from(zero && equality),
+                        "{op} with {value:?} looked through its column {looked} times"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_column_of_floats_against_a_value_is_not_looked_through_for_its_zeros() {
+        let doubles: ArrayRef = Rc::new(Float64Array::from(vec![
+            Some(-0.0),
+            Some(0.0),
+            Some(1.5),
+            Some(-1.5),
+            Some(f64::NAN),
+            Some(-f64::NAN),
+            None,
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(f64::MIN_POSITIVE),
+            Some(-f64::MIN_POSITIVE),
+        ]));
+        let values: Vec<ScalarValue> = [
+            Some(0.0),
+            Some(-0.0),
+            Some(1.5),
+            Some(-1.5),
+            Some(f64::NAN),
+            Some(-f64::NAN),
+            Some(f64::NEG_INFINITY),
+            None,
+        ]
+        .into_iter()
+        .map(ScalarValue::Float64)
+        .collect();
+        compare_with_each(&doubles, &values);
+
+        let singles: ArrayRef = Rc::new(Float32Array::from(vec![
+            Some(-0.0),
+            Some(0.0),
+            Some(2.5),
+            Some(-2.5),
+            Some(f32::NAN),
+            Some(-f32::NAN),
+            None,
+        ]));
+        let values: Vec<ScalarValue> = [Some(0.0), Some(-0.0), Some(2.5), Some(f32::NAN), None]
+            .into_iter()
+            .map(ScalarValue::Float32)
+            .collect();
+        compare_with_each(&singles, &values);
+    }
+
+    #[test]
+    fn two_columns_of_floats_are_looked_through_before_they_are_compared() {
+        let left: ArrayRef = Rc::new(Float64Array::from(vec![-0.0, 0.0, 1.0]));
+        let right: ArrayRef = Rc::new(Float64Array::from(vec![0.0, -0.0, 1.0]));
+        let (lhs, rhs) = (ColumnarValue::Array(left), ColumnarValue::Array(right));
+        let before = LOOKED_THROUGH.with(std::cell::Cell::get);
+        let answers =
+            apply_cmp(Operator::Eq, &lhs, &rhs).expect("compared").into_array(3).expect("answers");
+        assert_eq!(LOOKED_THROUGH.with(std::cell::Cell::get) - before, 2);
+        let expected: ArrayRef = Rc::new(BooleanArray::from(vec![true, true, true]));
+        assert_eq!(&answers, &expected);
     }
 }

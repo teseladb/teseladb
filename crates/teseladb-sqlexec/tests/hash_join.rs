@@ -130,6 +130,85 @@ fn each_kind_of_join_gives_what_the_oracle_gives_and_nulls_never_match() {
     }
 }
 
+/// An inner join on one key of numbers goes through a direct table when its build side has one row a key and
+/// its keys close together, and through the tables of its partitions when it does not (module `join::hash::direct`).
+/// Whichever it goes through, it gives the pairs of its keys: with nulls on both sides, probe keys before, among
+/// and after those of the build side, a key of two rows at the end of the build side, keys far apart, keys below
+/// zero, and whatever the side that builds and the budget of its steps.
+#[test]
+fn an_inner_join_gives_the_same_pairs_through_a_direct_table_and_through_its_partitions() {
+    let nulls = |keys: Vec<Option<i64>>| -> Vec<Option<i64>> {
+        keys.into_iter()
+            .enumerate()
+            .map(|(at, key)| if at % 13 == 5 { None } else { key })
+            .collect()
+    };
+    // One row a key, a key in five missing, in the order a hash leaves them.
+    let close: Vec<Option<i64>> = (0..3_000_i64)
+        .map(|n| (n * 1_103) % 3_000)
+        .filter(|n| n % 5 != 0)
+        .map(|n| Some(1_000 + n))
+        .collect();
+    let mut twice = close.clone();
+    twice.push(Some(1_007));
+    let apart: Vec<Option<i64>> = (0..2_000_i64).map(|n| Some(n * 1_000_003)).collect();
+    let below: Vec<Option<i64>> = (0..2_000_i64).map(|n| Some(n - 1_000)).collect();
+    let alone = vec![Some(42)];
+    let probe: Vec<Option<i64>> =
+        (0..9_000_i64).map(|n| Some((n * 7_919) % 6_000 - 1_200)).collect();
+    let builds = [
+        ("keys close together", close.clone()),
+        ("with nulls", nulls(close)),
+        ("a key of two rows", twice),
+        ("keys far apart", apart),
+        ("keys below zero", below),
+        ("one row", alone),
+        ("no row", Vec::new()),
+    ];
+    for (name, right) in &builds {
+        for left in [probe.clone(), nulls(probe.clone())] {
+            for build in [BuildSide::Right, BuildSide::Left] {
+                for units in [None, Some(1), Some(97)] {
+                    let mut root =
+                        join(JoinType::Inner, side("l", &left, 700), side("r", right, 300), build);
+                    let (out, _) = run_with(&env(), &mut root, units);
+                    assert_eq!(
+                        pairs(&out, 4),
+                        oracle(JoinType::Inner, &left, right),
+                        "{name}, building {build:?}, {units:?} units a step"
+                    );
+                }
+            }
+        }
+    }
+    let (left, right) = (probe, builds[1].1.clone());
+    assert_contract("an inner join through a direct table", || {
+        join(JoinType::Inner, side("l", &left, 700), side("r", &right, 300), BuildSide::Right)
+    });
+}
+
+/// A build side kept together that passes what its join may hold goes to its partitions, and from there to the
+/// temporary store, as one that never was kept together: the join gives the same pairs with any limit.
+#[test]
+fn a_build_side_kept_together_that_does_not_fit_is_joined_through_its_partitions() {
+    let right: Vec<Option<i64>> = (0..20_000_i64).map(|n| Some((n * 7_919) % 20_000)).collect();
+    let left: Vec<Option<i64>> = (0..30_000_i64).map(|n| Some((n * 31) % 25_000)).collect();
+    let expected = oracle(JoinType::Inner, &left, &right);
+    for limit in [64 << 10, 256 << 10, 1 << 20, 4 << 20] {
+        let env = env().with_operator_memory_limit(limit);
+        for units in [None, Some(97)] {
+            let mut root = join(
+                JoinType::Inner,
+                side("l", &left, 1_000),
+                side("r", &right, 1_000),
+                BuildSide::Right,
+            );
+            let (out, _) = run_with(&env, &mut root, units);
+            assert_eq!(pairs(&out, 4), expected, "{limit} bytes, {units:?} units a step");
+        }
+    }
+}
+
 #[test]
 fn keys_of_the_null_type_match_nothing() {
     // A column of the Null type has no validity buffer: its values are null all the same.

@@ -37,7 +37,7 @@ impl Lsm {
             .version
             .files()
             .filter(|t| t.props.hi.as_slice() >= start && t.props.lo.as_slice() < end)
-            .map(|t| t.index_entries_with_values().map(|(_, len)| len).sum::<u64>())
+            .map(|t| t.bytes_with_values())
             .sum();
         memtables + files
     }

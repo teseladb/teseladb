@@ -195,7 +195,11 @@ impl FragmentHost for NodeHost {
         let filters = live.borrow().filters().to_vec();
         let rows = self.batch_rows(spec);
         let reader = piece_reader(backend, spec, piece, (filters.as_slice(), Some(live)), rows)?;
-        Ok(fragment_operators(spec, Node::leaf(reader), &self.functions, &self.config)?.0)
+        // The threshold of the piece's own top-k is a filter of its fragment: the scan of this piece takes it at
+        // its next step, and the pieces planned after it start with it.
+        let threshold = Some(crate::sql_filters::threshold_sink(live));
+        let reader = Node::leaf(reader);
+        Ok(fragment_operators_sending(spec, reader, &self.functions, &self.config, threshold)?.0)
     }
 
     fn is_alive(&self, node: NodeId) -> bool {

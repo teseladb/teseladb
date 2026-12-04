@@ -83,10 +83,15 @@ fn plan_away(
     {
         return Ok((spec, root, schema, env));
     }
-    // The dynamic filters known when the piece left its fragment (025 FR-052).
-    let filters = (piece.filters.as_slice(), None);
+    // The dynamic filters known when the piece left its fragment (025 FR-052), and after them the threshold of the
+    // piece's own top-k, which the scan of the piece takes at its next step: no filter of its fragment comes here.
+    let live: crate::sql_filters::SharedFilters =
+        Rc::new(RefCell::new(crate::sql_filters::LiveFilters::with(&piece.filters)));
+    let filters = (piece.filters.as_slice(), Some(&live));
     let reader = piece_reader(backend, &spec, &piece.span, filters, rows)?;
-    let (root, schema) = fragment_operators(&spec, Node::leaf(reader), &functions, &config)?;
+    let threshold = Some(crate::sql_filters::threshold_sink(&live));
+    let (root, schema) =
+        fragment_operators_sending(&spec, Node::leaf(reader), &functions, &config, threshold)?;
     Ok((spec, root, schema, env))
 }
 

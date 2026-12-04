@@ -221,7 +221,7 @@ impl Partition<'_> {
     fn flush(&mut self) {
         while let Some((partition, out)) = self.sender.next_frame() {
             let Some(&to) = self.to.get(partition) else { continue };
-            let wire = batch_to_wire(self.frame.statement, partition as u32, &out);
+            let wire = batch_to_wire(self.frame.statement, partition as u32, out);
             sql_exchange::send(self.me, to, wire);
         }
     }

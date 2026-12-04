@@ -6,8 +6,12 @@ use super::*;
 impl HashJoin {
     /// Adds the rows of `batch` to the build side of their partitions, or to the files of the spilled ones.
     pub(super) fn add_build(&mut self, batch: &RecordBatch) -> Result<()> {
-        // The keys say the partition of each row; the rows are linked into its table once the side is whole.
-        let (_, hashes, valid) = self.keys_of(batch, self.build_keys())?;
+        self.note_build(batch)?;
+        self.part_build(batch)
+    }
+
+    /// Counts the rows of `batch` of the build side and takes the bounds of their keys.
+    pub(super) fn note_build(&mut self, batch: &RecordBatch) -> Result<()> {
         if let Some((_, tracker)) = &mut self.bounds {
             let columns: Vec<ArrayRef> = match self.build {
                 BuildSide::Left => &self.left_keys,
@@ -19,6 +23,14 @@ impl HashJoin {
             tracker.add(&columns)?;
         }
         self.build_rows += batch.num_rows() as u64;
+        Ok(())
+    }
+
+    /// Takes the rows of `batch`, already counted, to the build side of their partitions, or to the files of the
+    /// spilled ones.
+    pub(super) fn part_build(&mut self, batch: &RecordBatch) -> Result<()> {
+        // The keys say the partition of each row; the rows are linked into its table once the side is whole.
+        let (_, hashes, valid) = self.keys_of(batch, self.build_keys())?;
         self.build_has_null |= valid.iter().any(|valid| !valid);
         let mut by_part: Vec<Vec<u32>> = vec![Vec::new(); FANOUT];
         for (row, hash) in hashes.iter().enumerate() {
@@ -35,6 +47,7 @@ impl HashJoin {
             };
             by_part[index].push(row as u32);
         }
+        parted(batch.num_rows());
         for (index, rows) in by_part.into_iter().enumerate() {
             if rows.is_empty() {
                 continue;
@@ -250,6 +263,7 @@ impl HashJoin {
                         + part.table.allocated_bytes()
                 })
                 .sum::<usize>()
+            + self.direct_bytes()
     }
 
     /// Sends the largest partition in memory to the temporary store.

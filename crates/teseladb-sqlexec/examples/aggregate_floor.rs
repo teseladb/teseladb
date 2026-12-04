@@ -15,6 +15,13 @@
 //! ```text
 //! cargo run --release -p teseladb-sqlexec --example aggregate_floor
 //! ```
+//!
+//! With the name of one of its lines, only that one runs, and with a number after it as many times instead of
+//! three: long enough for a sampling profiler to see where its rows spend their time.
+//!
+//! ```text
+//! cargo run --release -p teseladb-sqlexec --example aggregate_floor -- device 200
+//! ```
 
 use std::rc::Rc;
 use std::time::Instant;
@@ -38,6 +45,15 @@ const DEVICES: [&str; 5] = ["mobile", "desktop", "tablet", "tv", "watch"];
 /// The units of a step: what the node gives an operator that does some hundred units a microsecond.
 const STEP_UNITS: u64 = 102_400;
 
+/// The units of a step of this run: [`STEP_UNITS`], or those `FLOOR_STEP_UNITS` says. A node whose steps are of
+/// some thousands of rows cuts each batch in several, and what an operator does once for each step counts more.
+fn step_units() -> u64 {
+    std::env::var("FLOOR_STEP_UNITS")
+        .ok()
+        .and_then(|units| units.parse().ok())
+        .unwrap_or(STEP_UNITS)
+}
+
 /// 64 well mixed bits from a number.
 fn mix(x: u64) -> u64 {
     let x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -52,6 +68,10 @@ fn schema() -> SchemaRef {
         Field::new("device", DataType::Utf8, true),
         Field::new("device_code", DataType::UInt32, true),
         Field::new("amount", DataType::Int64, true),
+        Field::new("user_and_code", DataType::Int64, true),
+        Field::new("user_by_code", DataType::Int64, true),
+        Field::new("country", DataType::Utf8, true),
+        Field::new("segment", DataType::Utf8, true),
     ]))
 }
 
@@ -70,12 +90,48 @@ fn batches(schema: &SchemaRef) -> Vec<RecordBatch> {
             let codes: ArrayRef = Rc::new(UInt32Array::from_iter_values(
                 rows.clone().map(|n| ((mix(mix(n)) >> 40) as usize % DEVICES.len()) as u32),
             ));
-            let amounts: ArrayRef =
-                Rc::new(Int64Array::from_iter_values(rows.map(|n| (mix(n ^ 9) % 100_000) as i64)));
-            RecordBatch::try_new(Rc::clone(schema), vec![users, devices, codes, amounts])
-                .expect("a batch")
+            let amounts: ArrayRef = Rc::new(Int64Array::from_iter_values(
+                rows.clone().map(|n| (mix(n ^ 9) % 100_000) as i64),
+            ));
+            // The user and the code of the device in one number: the code in its sixteen low bits, and the
+            // user times eight plus the code, numbers close together.
+            let pair = |n: u64| (1 + mix(n) % USERS, (mix(mix(n)) >> 40) % DEVICES.len() as u64);
+            let packed: ArrayRef = Rc::new(Int64Array::from_iter_values(rows.clone().map(|n| {
+                let (user, code) = pair(n);
+                ((user << 16) | code) as i64
+            })));
+            let rows_of_batch = rows.clone();
+            // One of eight letters.
+            let segments: ArrayRef =
+                Rc::new(StringArray::from_iter_values(rows.clone().map(|n| {
+                    ["a", "b", "c", "d", "e", "f", "g", "h"][(mix(n ^ 6) >> 40) as usize % 8]
+                })));
+            let dense: ArrayRef = Rc::new(Int64Array::from_iter_values(rows.map(|n| {
+                let (user, code) = pair(n);
+                (user * 8 + code) as i64
+            })));
+            // One of two hundred codes of two letters.
+            let countries: ArrayRef =
+                Rc::new(StringArray::from_iter_values(rows_of_batch.map(|n| {
+                    let code = (mix(n ^ 5) >> 40) % 200;
+                    String::from_utf8(vec![b'A' + (code / 26) as u8, b'A' + (code % 26) as u8])
+                        .expect("two letters")
+                })));
+            RecordBatch::try_new(
+                Rc::clone(schema),
+                vec![users, devices, codes, amounts, packed, dense, countries, segments],
+            )
+            .expect("a batch")
         })
         .collect()
+}
+
+/// The line the command asked for alone, if any, and how many times each line runs.
+fn asked() -> (Option<String>, usize) {
+    let mut args = std::env::args().skip(1);
+    let only = args.next();
+    let runs = args.next().and_then(|runs| runs.parse().ok()).unwrap_or(3);
+    (only, runs)
 }
 
 /// Groups `batches` by `keys` with an operator that may hold `limit` bytes, and says what a row took.
@@ -91,12 +147,16 @@ fn measure_with(
     schema: &SchemaRef,
     batches: &[RecordBatch],
 ) {
+    let (only, runs) = asked();
+    if only.is_some_and(|only| only != name) {
+        return;
+    }
     let env = StatementEnv::new(1_700_000_000_000_000, 42, MemoryAccount::new(usize::MAX))
         .with_batch_rows(BATCH_ROWS)
         .with_operator_memory_limit(limit);
     let mut best = f64::MAX;
     let mut said = String::new();
-    for _ in 0..3 {
+    for _ in 0..runs {
         let group_by = keys
             .iter()
             .map(|key| (col(key, schema).expect("a key of the schema"), (*key).to_owned()))
@@ -118,7 +178,7 @@ fn measure_with(
                 .expect("an aggregation");
         let source = BatchSource::new(Rc::clone(schema), batches.to_vec());
         let mut root = Node::new(Box::new(aggregate), vec![Node::leaf(Box::new(source))]);
-        let mut driver = Driver::with_units(&env, STEP_UNITS);
+        let mut driver = Driver::with_units(&env, step_units());
         let start = Instant::now();
         let out = driver.run(&mut root).expect("the run ends");
         let nanos = start.elapsed().as_nanos() as f64 / ROWS as f64;
@@ -134,7 +194,7 @@ fn measure_with(
 fn main() {
     let schema = schema();
     let batches = batches(&schema);
-    println!("{ROWS} rows in batches of {BATCH_ROWS}, the fastest of three runs");
+    println!("{ROWS} rows in batches of {BATCH_ROWS}, the fastest of {} runs", asked().1);
     let whole = usize::MAX;
     measure("user_id and device, all the memory", &["user_id", "device"], whole, &schema, &batches);
     measure(
@@ -151,7 +211,12 @@ fn main() {
         &schema,
         &batches,
     );
+    // What the same 4.3 million groups cost as one number: the table of their hashes, and their places.
+    measure("user_id and the code in one number", &["user_and_code"], whole, &schema, &batches);
+    measure("user_id times eight plus the code", &["user_by_code"], whole, &schema, &batches);
     measure("user_id", &["user_id"], whole, &schema, &batches);
     measure_with("user_id, with a sum", &["user_id"], (whole, true), &schema, &batches);
     measure("device", &["device"], whole, &schema, &batches);
+    measure("country", &["country"], whole, &schema, &batches);
+    measure("segment", &["segment"], whole, &schema, &batches);
 }

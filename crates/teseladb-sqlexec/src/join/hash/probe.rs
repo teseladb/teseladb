@@ -36,10 +36,68 @@ impl HashJoin {
         };
         let build_side =
             build_columns(build_schema, &self.parts, pairs.iter().map(|(_, build)| *build))?;
-        self.assemble(&self.schema, probe_side.columns().to_vec(), build_side, pairs.len())
+        self.give(probe_side.columns().to_vec(), build_side, pairs.len())
     }
 
-    fn assemble(
+    /// The batch of `rows` pairs the join gives, of the columns of its probe and its build side: all of them, or
+    /// those the operator after it asked for alone, whatever the others hold.
+    pub(super) fn give(
+        &self,
+        probe: Vec<ArrayRef>,
+        build: Vec<ArrayRef>,
+        rows: usize,
+    ) -> Result<Batch> {
+        let Some(given) = &self.given else {
+            return self.assemble(&self.schema, probe, build, rows);
+        };
+        let (left, right) = match self.build {
+            BuildSide::Left => (build, probe),
+            BuildSide::Right => (probe, build),
+        };
+        let columns = given
+            .columns
+            .iter()
+            .map(|&column| match column.checked_sub(left.len()) {
+                Some(of_right) => Rc::clone(&right[of_right]),
+                None => Rc::clone(&left[column]),
+            })
+            .collect();
+        Ok(RecordBatch::try_new_with_options(
+            self.schema.clone(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )?)
+    }
+
+    /// Whether the join gives column `column` of its probe side: a column it does not give is not gathered.
+    pub(super) fn gives_probe(&self, column: usize) -> bool {
+        self.given.as_ref().is_none_or(|given| given.probe[column])
+    }
+
+    /// Whether the join gives column `column` of its build side.
+    pub(super) fn gives_build(&self, column: usize) -> bool {
+        self.given.as_ref().is_none_or(|given| given.build[column])
+    }
+
+    /// The rows `rows` of the columns `columns` of one side that the join gives, each taken; a column it does
+    /// not give stays as it is, and is read by nothing.
+    pub(super) fn taken(
+        &self,
+        columns: &[ArrayRef],
+        rows: &UInt32Array,
+        gives: impl Fn(usize) -> bool,
+    ) -> Result<Vec<ArrayRef>> {
+        columns
+            .iter()
+            .enumerate()
+            .map(|(at, column)| match gives(at) {
+                true => Ok(take(column.as_ref(), rows, None)?),
+                false => Ok(Rc::clone(column)),
+            })
+            .collect()
+    }
+
+    pub(super) fn assemble(
         &self,
         schema: &SchemaRef,
         probe: Vec<ArrayRef>,
@@ -99,6 +157,9 @@ impl HashJoin {
         budget: &mut Budget,
         from: Option<Resume>,
     ) -> Result<Option<Resume>> {
+        if self.direct.is_some() {
+            return self.probe_direct(batch, budget, from);
+        }
         let probe_keys = self.probe_keys().to_vec();
         let (keys, hashes, valid) = self.keys_of(batch, &probe_keys)?;
         if let (Some(index), true) = (only, from.is_none())
@@ -366,15 +427,15 @@ impl HashJoin {
         let pairs = entries.len();
         let probe_side = match pairs == rows {
             true => batch.columns().to_vec(),
-            false => take_record_batch(batch, &UInt32Array::from(found))?.columns().to_vec(),
+            false => {
+                let found = UInt32Array::from(found);
+                self.taken(batch.columns(), &found, |column| self.gives_probe(column))?
+            }
         };
         let entries = UInt32Array::from(entries);
-        let build_side = build
-            .columns()
-            .iter()
-            .map(|column| Ok(take(column.as_ref(), &entries, None)?))
-            .collect::<Result<Vec<_>>>()?;
-        let out = self.assemble(&self.schema, probe_side, build_side, pairs)?;
+        let build_side =
+            self.taken(build.columns(), &entries, |column| self.gives_build(column))?;
+        let out = self.give(probe_side, build_side, pairs)?;
         self.push_out(out)?;
         Ok(true)
     }
@@ -433,7 +494,7 @@ impl HashJoin {
             .map(|field| new_null_array(field.data_type(), refs.len()))
             .collect();
         let build = build_columns(build_schema, &self.parts, refs.iter().copied())?;
-        let out = self.assemble(&self.schema, probe, build, refs.len())?;
+        let out = self.give(probe, build, refs.len())?;
         self.push_out(out)
     }
 }

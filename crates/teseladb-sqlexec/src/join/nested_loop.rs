@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 use teseladb_columns::array::{Array, ArrayRef, BooleanArray, UInt32Array, new_null_array};
 use teseladb_columns::compute::select::coalesce::BatchCoalescer;
+use teseladb_columns::compute::select::take::OneLength;
 use teseladb_columns::compute::{concat_batches, interleave_record_batch, take, take_record_batch};
 use teseladb_columns::datatypes::{Field, FieldRef, Schema, SchemaRef};
 use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
@@ -17,6 +18,7 @@ use teseladb_sqlplan::common::utils::memory::RecordBatchMemoryCounter;
 use teseladb_sqlplan::common::{Result, ScalarValue, SqlError};
 
 use super::JoinType;
+use super::ranges::Ranges;
 use crate::budget::Budget;
 use crate::error;
 use crate::error::Invariant;
@@ -49,6 +51,15 @@ pub struct NestedLoopJoin {
     /// The condition once for each row of the right side, with the values of that row where it names a right
     /// column, when the right side has few enough rows ([`MOST_ROWS_BY_VALUE`]): it reads the left rows alone.
     by_row: Vec<Rc<dyn PhysicalExpr>>,
+    /// The columns the operator after it asked for alone, among the left ones followed by the right ones
+    /// ([`Operator::give_only`]): the join gathers no other.
+    given: Option<Vec<usize>>,
+    /// For each column of the right side kept, the column as one of values of one length when it is of texts
+    /// or binary values that are so: its rows are taken by their place.
+    one_length: Vec<Option<OneLength>>,
+    /// The condition as the spans each right row admits of the left columns it compares, when it is one of
+    /// ranges and the right side has few enough rows ([`MOST_ROWS_BY_VALUE`]): no expression is asked then.
+    ranges: Option<Ranges>,
     pending: Option<(Batch, usize)>,
     out: Option<BatchCoalescer>,
     flushed: bool,
@@ -108,6 +119,32 @@ thread_local! {
 fn asked() {
     #[cfg(test)]
     ASKED.with(|pairs| pairs.set(pairs.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The pairs this thread's joins listed before they put their rows together ([`listed`]).
+    static LISTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, the pairs a join listed to put its rows together from the list.
+#[inline]
+fn listed(_pairs: usize) {
+    #[cfg(test)]
+    LISTED.with(|pairs| pairs.set(pairs.get() + _pairs as u64));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The right values this thread's joins took by their place in a column of one length ([`taken_by_place`]).
+    static BY_PLACE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, the values of a right column of one length taken by their place.
+#[inline]
+fn taken_by_place(_values: usize) {
+    #[cfg(test)]
+    BY_PLACE.with(|values| values.set(values.get() + _values as u64));
 }
 
 /// The right row of no pair.
@@ -205,6 +242,9 @@ impl NestedLoopJoin {
             built: None,
             left_columns: left.fields().len(),
             by_row: Vec::new(),
+            given: None,
+            one_length: Vec::new(),
+            ranges: None,
             pending: None,
             out: None,
             flushed: false,
@@ -244,7 +284,10 @@ impl NestedLoopJoin {
         let right_rows = built.num_rows();
         let mut pairs: Vec<(u32, Option<u32>)> = Vec::new();
         if right_rows > 0 {
-            let admitted = if !self.by_row.is_empty() {
+            let admitted = if let Some(ranges) = self.ranges.as_mut() {
+                // A condition of ranges: each left value is told inside or outside the span of each right row.
+                Admitted::Rows(ranges.admitted(&left.slice(from, rows))?)
+            } else if !self.by_row.is_empty() {
                 // The condition of each right row over the left rows alone: nothing is gathered for a pair.
                 let slice = left.slice(from, rows);
                 let masks = self
@@ -294,6 +337,21 @@ impl NestedLoopJoin {
                 Admitted::Rows(masks) => one_right_row(masks, rows),
                 _ => None,
             };
+            // Every left row with its one right row, in a join that gives pairs: its rows are the left rows as
+            // they are, each with the right row the answers say. No pair is listed: the list of a million pairs,
+            // its growth and the look through it for this very case were 15.7 % of the CPU of such a join (025
+            // campaign, profiled pass `g9-all`).
+            let one = match one {
+                Some(right_of) if !semi && !right_of.contains(&NO_ROW) => {
+                    let out = self.each_once(
+                        built,
+                        &left.slice(from, rows),
+                        &UInt32Array::from(right_of),
+                    )?;
+                    return Ok(self.out.as_mut().invariant("no coalescer")?.push_batch(out)?);
+                }
+                one => one,
+            };
             for offset in 0..rows {
                 let mut found = false;
                 match &one {
@@ -331,6 +389,7 @@ impl NestedLoopJoin {
         if pairs.is_empty() {
             return Ok(());
         }
+        listed(pairs.len());
         if matches!(self.kind, JoinType::Semi | JoinType::Anti) {
             let kept = take_record_batch(
                 left,
@@ -348,15 +407,7 @@ impl NestedLoopJoin {
         if each_once {
             let right_rows =
                 UInt32Array::from_iter_values(pairs.iter().filter_map(|(_, right)| *right));
-            let mut columns: Vec<ArrayRef> = left.slice(from, rows).columns().to_vec();
-            for column in built.columns() {
-                columns.push(take(column.as_ref(), &right_rows, None)?);
-            }
-            let out = RecordBatch::try_new_with_options(
-                self.schema.clone(),
-                columns,
-                &RecordBatchOptions::new().with_row_count(Some(rows)),
-            )?;
+            let out = self.each_once(built, &left.slice(from, rows), &right_rows)?;
             self.out.as_mut().invariant("no coalescer")?.push_batch(out)?;
             return Ok(());
         }
@@ -390,6 +441,9 @@ impl NestedLoopJoin {
         let right_side = interleave_record_batch(&[&right_nullable, &null_row], &indices)?;
         let mut columns: Vec<ArrayRef> = left_side.columns().to_vec();
         columns.extend(right_side.columns().iter().cloned());
+        if let Some(given) = &self.given {
+            columns = given.iter().map(|&column| Rc::clone(&columns[column])).collect();
+        }
         let out = RecordBatch::try_new_with_options(
             self.schema.clone(),
             columns,
@@ -397,6 +451,48 @@ impl NestedLoopJoin {
         )?;
         self.out.as_mut().invariant("no coalescer")?.push_batch(out)?;
         Ok(())
+    }
+
+    /// The rows of the join for the left rows `left`, each once and in its order, with the row of `built`, the
+    /// right side, that `right_rows` says for each: the left columns go as they are, with no copy, and the
+    /// right ones are taken, those of values of one length by the place of each.
+    fn each_once(
+        &self,
+        built: &RecordBatch,
+        left: &RecordBatch,
+        right_rows: &UInt32Array,
+    ) -> Result<RecordBatch> {
+        let right = |column: usize| -> Result<ArrayRef> {
+            Ok(match self.one_length.get(column).and_then(Option::as_ref) {
+                Some(one_length) => {
+                    taken_by_place(right_rows.len());
+                    one_length.take(right_rows.values())?
+                }
+                None => take(built.column(column).as_ref(), right_rows, None)?,
+            })
+        };
+        let columns: Vec<ArrayRef> = match &self.given {
+            // The columns asked for alone: those of the left side as they are, those of the right taken.
+            Some(given) => given
+                .iter()
+                .map(|&column| match column.checked_sub(self.left_columns) {
+                    Some(column) => right(column),
+                    None => Ok(Rc::clone(left.column(column))),
+                })
+                .collect::<Result<Vec<_>>>()?,
+            None => {
+                let mut columns = left.columns().to_vec();
+                for column in 0..built.num_columns() {
+                    columns.push(right(column)?);
+                }
+                columns
+            }
+        };
+        Ok(RecordBatch::try_new_with_options(
+            self.schema.clone(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(left.num_rows())),
+        )?)
     }
 
     fn step_inner(
@@ -427,8 +523,19 @@ impl NestedLoopJoin {
                         continue;
                     }
                     None if input.is_finished(RIGHT) => {
-                        self.built = Some(concat_batches(&self.right_schema, &self.right)?);
+                        let built = concat_batches(&self.right_schema, &self.right)?;
+                        self.one_length = built.columns().iter().map(OneLength::of).collect();
+                        self.built = Some(built);
                         self.by_row = self.conditions_by_row()?;
+                        self.ranges = match (&self.filter, &self.built, self.by_row.is_empty()) {
+                            (Some(filter), Some(built), false) => {
+                                Ranges::of(filter, &self.candidate_schema, self.left_columns, built)
+                            }
+                            _ => None,
+                        };
+                        if self.ranges.is_some() {
+                            self.by_row.clear();
+                        }
                         self.right.clear();
                         self.right_held = RecordBatchMemoryCounter::new();
                         continue;
@@ -485,6 +592,24 @@ impl Operator for NestedLoopJoin {
 
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
+    }
+
+    fn give_only(&mut self, columns: &[usize]) -> bool {
+        // Asked once, before the first step, of a join whose rows are those of its two sides.
+        let started = self.out.is_some() || self.given.is_some();
+        if started || matches!(self.kind, JoinType::Semi | JoinType::Anti) {
+            return false;
+        }
+        let Some(fields) = columns
+            .iter()
+            .map(|&column| self.schema.fields().get(column).cloned())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        self.given = Some(columns.to_vec());
+        self.schema = Rc::new(Schema::new(fields));
+        true
     }
 
     fn inputs(&self) -> usize {
@@ -664,6 +789,175 @@ mod tests {
         Ok(())
     }
 
+    /// The rows of a join whose left rows have each one right row were put together from a list of its pairs,
+    /// written a pair at a time and then looked through to tell that very case: the list, its growth and the
+    /// look were 15.7 % of the CPU of a join of a million rows with ten ranges, and taking the name of the range
+    /// of each another 11.6 % (025 campaign, profiled pass `g9-all`). The right row of each left row, read from
+    /// the answers of the right rows, is the list; and a right column of texts of one length is taken by the
+    /// place of each.
+    #[test]
+    fn the_rows_of_a_join_whose_left_rows_have_each_one_right_row_are_not_listed_as_pairs()
+    -> Result<()> {
+        use teseladb_columns::array::StringArray;
+        use teseladb_sqlplan::expr::Operator;
+
+        use crate::physical_expr::expressions::binary;
+
+        const SEGMENTS: i64 = 10;
+        let left_schema = Rc::new(Schema::new(vec![Field::new("score", DataType::Int64, false)]));
+        let right_schema = Rc::new(Schema::new(vec![
+            Field::new("lo", DataType::Int64, false),
+            Field::new("hi", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+        // score >= lo AND score < hi, over the columns of the pairs: score, lo, hi, name.
+        let pairs = Schema::new(
+            left_schema
+                .fields()
+                .iter()
+                .chain(right_schema.fields().iter())
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        let column =
+            |name: &str, index| -> Rc<dyn PhysicalExpr> { Rc::new(Column::new(name, index)) };
+        // The name of segment `n`: of two bytes, or longer from the segment `long_from` on.
+        let name = |n: i64, long_from: i64| {
+            if n < long_from { format!("g{n}") } else { format!("segment {n}") }
+        };
+        type Rows = Vec<(i64, Option<String>)>;
+        // The scores up to `scores` against ten segments of ten scores each, with `units` for each step: the
+        // pairs listed, the values taken by their place, and the rows, each a score and the name of its segment.
+        let joined = |kind: JoinType,
+                      scores: i64,
+                      long_from: i64,
+                      units: u64|
+         -> Result<(u64, u64, Rows)> {
+            let values: ArrayRef = Rc::new(Int64Array::from_iter_values(0..scores));
+            let left = RecordBatch::try_new(Rc::clone(&left_schema), vec![values])?;
+            let lows: ArrayRef =
+                Rc::new(Int64Array::from_iter_values((0..SEGMENTS).map(|n| n * 10)));
+            let highs: ArrayRef =
+                Rc::new(Int64Array::from_iter_values((0..SEGMENTS).map(|n| n * 10 + 10)));
+            let names: ArrayRef =
+                Rc::new(StringArray::from_iter_values((0..SEGMENTS).map(|n| name(n, long_from))));
+            let right = RecordBatch::try_new(Rc::clone(&right_schema), vec![lows, highs, names])?;
+            let from = binary(column("score", 0), Operator::GtEq, column("lo", 1), &pairs)?;
+            let under = binary(column("score", 0), Operator::Lt, column("hi", 2), &pairs)?;
+            let condition = binary(from, Operator::And, under, &pairs)?;
+            let mut join = NestedLoopJoin::try_new(
+                kind,
+                Rc::clone(&left_schema),
+                Rc::clone(&right_schema),
+                Some(condition),
+            )?;
+            let mut inputs = Inputs::new(2);
+            inputs.push(RIGHT, right);
+            inputs.finish(RIGHT);
+            inputs.push(LEFT, left);
+            inputs.finish(LEFT);
+            LISTED.with(|pairs| pairs.set(0));
+            BY_PLACE.with(|values| values.set(0));
+            let env = env();
+            let mut rows = Vec::new();
+            loop {
+                match join.step(&mut Budget::new(units), &mut inputs, &env) {
+                    Step::Output(batch) => {
+                        let scores =
+                            batch.column(0).as_any().downcast_ref::<Int64Array>().expect("scores");
+                        let names =
+                            batch.column(3).as_any().downcast_ref::<StringArray>().expect("names");
+                        for row in 0..batch.num_rows() {
+                            let name = names.is_valid(row).then(|| names.value(row).to_string());
+                            rows.push((scores.value(row), name));
+                        }
+                    }
+                    Step::Done => break,
+                    Step::Yield => {}
+                    Step::Failed(error) => return Err(error),
+                    other => panic!("{other:?}"),
+                }
+            }
+            Ok((LISTED.with(std::cell::Cell::get), BY_PLACE.with(std::cell::Cell::get), rows))
+        };
+        // The rows of the join: each score under a hundred with its segment, and in a left join the others alone.
+        let wanted = |kind: JoinType, scores: i64, long_from: i64| -> Rows {
+            (0..scores)
+                .filter_map(|score| match (score < SEGMENTS * 10, kind) {
+                    (true, _) => Some((score, Some(name(score / 10, long_from)))),
+                    (false, JoinType::Left) => Some((score, None)),
+                    (false, _) => None,
+                })
+                .collect()
+        };
+        const WHOLE: u64 = 1_000_000;
+        for kind in [JoinType::Inner, JoinType::Left] {
+            // Each score in one segment: no pair listed, and the names of two bytes taken by their place.
+            let (listed, by_place, rows) = joined(kind, 100, SEGMENTS, WHOLE)?;
+            assert_eq!(
+                (listed, by_place),
+                (0, 100),
+                "{kind:?}: pairs listed, names by their place"
+            );
+            assert_eq!(rows, wanted(kind, 100, SEGMENTS), "{kind:?}");
+            // Names of two lengths are taken as any text.
+            let (listed, by_place, rows) = joined(kind, 100, 5, WHOLE)?;
+            assert_eq!((listed, by_place), (0, 0), "{kind:?}: pairs listed, names of two lengths");
+            assert_eq!(rows, wanted(kind, 100, 5), "{kind:?}, names of two lengths");
+            // Ten scores in no segment: the pairs of a step that has one of them are listed.
+            let (listed, by_place, rows) = joined(kind, 110, SEGMENTS, WHOLE)?;
+            let pairs = if kind == JoinType::Left { 110 } else { 100 };
+            assert_eq!(
+                (listed, by_place),
+                (pairs, 0),
+                "{kind:?}: pairs listed, scores in no segment"
+            );
+            assert_eq!(rows, wanted(kind, 110, SEGMENTS), "{kind:?}, scores in no segment");
+            // And the rows are the same with steps of one left row, of three and of all.
+            for units in [10, 30, 250] {
+                let (_, _, rows) = joined(kind, 110, SEGMENTS, units)?;
+                assert_eq!(rows, wanted(kind, 110, SEGMENTS), "{kind:?}, {units} units a step");
+            }
+        }
+        Ok(())
+    }
+
+    /// A condition that puts each left row in the ranges of the right rows was asked of the left rows as an
+    /// expression for each right row, 44.5 % of the CPU of a join of a million rows with ten ranges (025
+    /// campaign, profiled pass `g9-all`). Each left value is told inside or outside the span of each right row.
+    #[test]
+    fn a_condition_of_ranges_is_told_by_the_span_of_each_right_row() -> Result<()> {
+        let pairs = Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, true),
+        ]);
+        let column =
+            |name: &str, index| -> Rc<dyn PhysicalExpr> { Rc::new(Column::new(name, index)) };
+        let compare = |op| {
+            crate::physical_expr::expressions::binary(column("a", 0), op, column("b", 1), &pairs)
+        };
+        // a < b, of ranges; and a <> b, which is not and is asked as an expression.
+        for (op, told, wanted) in [
+            (teseladb_sqlplan::expr::Operator::Lt, 6, vec![[1, 2], [1, 3], [2, 3]]),
+            (teseladb_sqlplan::expr::Operator::NotEq, 0, vec![[1, 2], [1, 3], [2, 3], [3, 2]]),
+        ] {
+            let mut join =
+                NestedLoopJoin::try_new(JoinType::Inner, side("a"), side("b"), Some(compare(op)?))?;
+            crate::join::ranges::values_told();
+            let left = vec![batch("a", &[1, 2, 3])];
+            let (rows, _) = run(&mut join, left, vec![batch("b", &[2, 3])], &env(), 1_000)?;
+            let wanted: Vec<Vec<Option<i64>>> =
+                wanted.iter().map(|pair| pair.iter().map(|value| Some(*value)).collect()).collect();
+            assert_eq!(rows, wanted, "a {op} b");
+            assert_eq!(
+                crate::join::ranges::values_told(),
+                told,
+                "left values told by spans, a {op} b"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_join_of_a_kind_it_does_not_run_is_not_implemented() {
         for kind in [JoinType::Right, JoinType::Full] {
@@ -713,6 +1007,66 @@ mod tests {
 
     fn join_of(kind: JoinType) -> NestedLoopJoin {
         NestedLoopJoin::try_new(kind, side("a"), side("b"), None).expect("a join")
+    }
+
+    /// A join whose next operator reads only some of its columns gives those alone, in the order asked: when
+    /// every left row has its one right row, and when some have several or none. The join of a million rows with
+    /// ten ranges gave its three right columns and the left one for a projection that kept the name of the range
+    /// (025 campaign, profiled pass `g9-all`).
+    #[test]
+    fn a_nested_loop_join_asked_for_some_of_its_columns_gives_those_alone() -> Result<()> {
+        // a < b: over a right side of [10] every left row has one right row; over [2, 3] they have two, one
+        // and none.
+        let condition: Rc<dyn PhysicalExpr> = crate::physical_expr::expressions::binary(
+            Rc::new(Column::new("a", 0)),
+            teseladb_sqlplan::expr::Operator::Lt,
+            Rc::new(Column::new("b", 1)),
+            &Schema::new(vec![
+                Field::new("a", DataType::Int64, false),
+                Field::new("b", DataType::Int64, true),
+            ]),
+        )?;
+        type Pairs = Vec<[Option<i64>; 2]>;
+        let cases: [(JoinType, &[i64], Pairs); 2] = [
+            (
+                JoinType::Inner,
+                &[10],
+                vec![[Some(1), Some(10)], [Some(2), Some(10)], [Some(3), Some(10)]],
+            ),
+            (
+                JoinType::Left,
+                &[2, 3],
+                vec![[Some(1), Some(2)], [Some(1), Some(3)], [Some(2), Some(3)], [Some(3), None]],
+            ),
+        ];
+        for (kind, right, whole) in cases {
+            for units in [1, 1_000] {
+                for columns in [&[1_usize, 0][..], &[1][..], &[][..]] {
+                    let mut join = NestedLoopJoin::try_new(
+                        kind,
+                        side("a"),
+                        side("b"),
+                        Some(Rc::clone(&condition)),
+                    )?;
+                    assert!(join.give_only(columns), "{kind:?} gives the columns asked for");
+                    assert_eq!(Operator::schema(&join).fields().len(), columns.len());
+                    let left = vec![batch("a", &[1, 2]), batch("a", &[3])];
+                    let (rows, _) = run(&mut join, left, vec![batch("b", right)], &env(), units)?;
+                    let want: Vec<Vec<Option<i64>>> = whole
+                        .iter()
+                        .map(|row| columns.iter().map(|&column| row[column]).collect())
+                        .collect();
+                    assert_eq!(rows, want, "{kind:?}, {units} units, columns {columns:?}");
+                }
+            }
+        }
+        // A join that gives the rows of one side, a column it does not have, and a second asking: refused.
+        assert!(!join_of(JoinType::Semi).give_only(&[0]));
+        let mut asked = join_of(JoinType::Inner);
+        assert!(!asked.give_only(&[2]));
+        assert!(asked.give_only(&[1]));
+        assert!(!asked.give_only(&[0]));
+        Ok(())
     }
 
     #[test]

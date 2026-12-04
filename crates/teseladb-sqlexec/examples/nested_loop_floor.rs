@@ -20,7 +20,7 @@ use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef};
 use teseladb_columns::record_batch::RecordBatch;
 use teseladb_sqlexec::driver::{Driver, Node};
 use teseladb_sqlexec::join::{JoinType, NestedLoopJoin};
-use teseladb_sqlexec::operator::StatementEnv;
+use teseladb_sqlexec::operator::{Operator as _, StatementEnv};
 use teseladb_sqlexec::physical_expr::PhysicalExpr;
 use teseladb_sqlexec::physical_expr::expressions::{Column, binary};
 use teseladb_sqlexec::source::BatchSource;
@@ -74,34 +74,42 @@ fn main() {
     let env = StatementEnv::new(1_700_000_000_000_000, 42, MemoryAccount::new(usize::MAX))
         .with_batch_rows(BATCH_ROWS);
     println!("{USERS} rows against {SEGMENTS} ranges, the fastest of five runs");
-    let mut best = f64::MAX;
-    let mut given = 0;
-    for _ in 0..5 {
-        let from = binary(column("score", 0), Operator::GtEq, column("lo", 2), &pairs)
-            .expect("a comparison");
-        let under = binary(column("score", 0), Operator::Lt, column("hi", 3), &pairs)
-            .expect("a comparison");
-        let condition = binary(from, Operator::And, under, &pairs).expect("a condition");
-        let join = NestedLoopJoin::try_new(
-            JoinType::Inner,
-            Rc::clone(&users),
-            Rc::clone(&segments),
-            Some(condition),
-        )
-        .expect("a join");
-        let sides = vec![
-            Node::leaf(Box::new(BatchSource::new(Rc::clone(&users), left.clone()))),
-            Node::leaf(Box::new(BatchSource::new(Rc::clone(&segments), vec![right.clone()]))),
-        ];
-        let mut root = Node::new(Box::new(join), sides);
-        let mut driver = Driver::with_units(&env, STEP_UNITS);
-        let start = Instant::now();
-        let out = driver.run(&mut root).expect("the run ends");
-        best = best.min(start.elapsed().as_nanos() as f64 / USERS as f64);
-        given = out.iter().map(RecordBatch::num_rows).sum();
+    // The join as it gives its four columns, and as the operator query has it: the name of the range alone.
+    for (name, only) in
+        [("score >= lo AND score < hi", None), ("the name alone", Some(&[1_usize][..]))]
+    {
+        let mut best = f64::MAX;
+        let mut given = 0;
+        for _ in 0..5 {
+            let from = binary(column("score", 0), Operator::GtEq, column("lo", 2), &pairs)
+                .expect("a comparison");
+            let under = binary(column("score", 0), Operator::Lt, column("hi", 3), &pairs)
+                .expect("a comparison");
+            let condition = binary(from, Operator::And, under, &pairs).expect("a condition");
+            let mut join = NestedLoopJoin::try_new(
+                JoinType::Inner,
+                Rc::clone(&users),
+                Rc::clone(&segments),
+                Some(condition),
+            )
+            .expect("a join");
+            if let Some(only) = only {
+                assert!(join.give_only(only), "an inner join gives the columns asked for");
+            }
+            let sides = vec![
+                Node::leaf(Box::new(BatchSource::new(Rc::clone(&users), left.clone()))),
+                Node::leaf(Box::new(BatchSource::new(Rc::clone(&segments), vec![right.clone()]))),
+            ];
+            let mut root = Node::new(Box::new(join), sides);
+            let mut driver = Driver::with_units(&env, STEP_UNITS);
+            let start = Instant::now();
+            let out = driver.run(&mut root).expect("the run ends");
+            best = best.min(start.elapsed().as_nanos() as f64 / USERS as f64);
+            given = out.iter().map(RecordBatch::num_rows).sum();
+        }
+        println!(
+            "   {name:<28} {best:7.2} ns a row   {:6.1} ms   {given} rows",
+            best * USERS as f64 / 1e6
+        );
     }
-    println!(
-        "   score >= lo AND score < hi   {best:7.2} ns a row   {:6.1} ms   {given} rows",
-        best * USERS as f64 / 1e6
-    );
 }

@@ -837,6 +837,28 @@ fn take_boolean<IndexType: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The values this thread's takes of byte arrays copied with a copy of their own length.
+    static COPIED_BY_LENGTH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, a value of a byte array copied with a copy of its own length.
+#[inline]
+fn copied_by_length() {
+    #[cfg(test)]
+    COPIED_BY_LENGTH.with(|values| values.set(values.get() + 1));
+}
+
+/// The bytes a value of a byte array is copied with at once when it has no more: the value and the bytes after it
+/// in its column, of which the next value written takes the place. A copy of a length known when the code is
+/// built is two loads and two stores; one of the length of each value is a call a row.
+const SHORT_VALUE: usize = 16;
+
+/// The bytes of the values of a column under which a take copies them first, with [`SHORT_VALUE`] bytes after
+/// the last: a copy of a few bytes for every take.
+const SMALL_COLUMN: usize = 4096;
+
 /// `take` implementation for string arrays
 fn take_bytes<T: ByteArrayType, IndexType: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
     array: &GenericByteArray<T>,
@@ -865,24 +887,47 @@ fn take_bytes<T: ByteArrayType, IndexType: ArrowPrimitiveType, const VALIDATE_IN
                 );
             }
 
-            values.reserve(capacity);
+            // Room after the last value for a short one copied whole ([`SHORT_VALUE`]).
+            values.reserve(capacity + SHORT_VALUE);
 
+            // The values of a small column are copied with room after its last one too, so that each of its
+            // values is short or long by its length alone: which of them had sixteen bytes after it changed
+            // from a row to the next, and a join that took the name of one of ten ranges for each of a million
+            // rows went from 11.8 to 13.3 ns a row (example `nested_loop_floor`).
+            let whole = array.value_data();
+            let padded: Vec<u8>;
+            let source = match whole.len() < SMALL_COLUMN {
+                true => {
+                    padded = [whole, &[0; SHORT_VALUE]].concat();
+                    padded.as_slice()
+                }
+                false => whole,
+            };
             let dst = values.spare_capacity_mut();
-            debug_assert!(dst.len() >= capacity);
+            debug_assert!(dst.len() >= capacity + SHORT_VALUE);
             let mut offset = 0;
 
             for index in indices.values() {
-                // SAFETY: in-bounds proven by the first loop's bounds-checked offset access.
-                // dst asserted above to include the required capacity.
+                let index = index.as_usize();
+                // In bounds: the first loop read the same two offsets.
+                let start = input_offsets[index].as_usize();
+                let len = input_offsets[index + 1].as_usize() - start;
+                // SAFETY: the offsets of a byte array are in bounds of its values, so `len` bytes from `start`
+                // are, and the branch of the short values checks that [`SHORT_VALUE`] bytes from `start` are too.
+                // `offset` plus `len` is at most `capacity`, by the first loop, and `dst` has [`SHORT_VALUE`]
+                // bytes more than `capacity`: either copy writes inside it. The bytes a short value's copy
+                // writes after it are those of the next value written, or stay past the length set below.
                 unsafe {
-                    let data: &[u8] = array.value_unchecked(index.as_usize()).as_ref();
-                    std::ptr::copy_nonoverlapping(
-                        data.as_ptr(),
-                        dst.get_unchecked_mut(offset..).as_mut_ptr().cast::<u8>(),
-                        data.len(),
-                    );
-                    offset += data.len();
+                    let to = dst.as_mut_ptr().add(offset).cast::<u8>();
+                    let from = source.as_ptr().add(start);
+                    if len <= SHORT_VALUE && start + SHORT_VALUE <= source.len() {
+                        std::ptr::copy_nonoverlapping(from, to, SHORT_VALUE);
+                    } else {
+                        copied_by_length();
+                        std::ptr::copy_nonoverlapping(from, to, len);
+                    }
                 }
+                offset += len;
             }
 
             // SAFETY: wrote exactly `capacity` bytes above; reserved on line above.
@@ -966,6 +1011,104 @@ fn take_bytes<T: ByteArrayType, IndexType: ArrowPrimitiveType, const VALIDATE_IN
     };
 
     Ok(array)
+}
+
+/// A column of texts or binary values, with offsets of 32 bits, whose values are all of one length and none null:
+/// the codes of countries or currencies, a letter that stands for a segment. Its rows are taken without reading
+/// where each value starts, which their place says: the value of row `r` is the `len` bytes from `r` times `len`.
+/// A join that carried a text of one letter from a build side of a million rows read two offsets for each of ten
+/// million rows, and taking that text was 18.2 % of its CPU (025 campaign, profiled pass `g9-all`).
+#[derive(Debug, Clone)]
+pub struct OneLength {
+    array: ArrayRef,
+    len: usize,
+}
+
+impl OneLength {
+    /// `array` as such a column, when it is one: every one of its values is looked at once.
+    pub fn of(array: &ArrayRef) -> Option<Self> {
+        if array.null_count() > 0 || array.is_empty() {
+            return None;
+        }
+        let offsets: &[i32] = match array.data_type() {
+            DataType::Utf8 => array.as_string::<i32>().value_offsets(),
+            DataType::Binary => array.as_binary::<i32>().value_offsets(),
+            _ => return None,
+        };
+        let len = offsets[1] - offsets[0];
+        let same = offsets.windows(2).all(|pair| pair[1] - pair[0] == len);
+        same.then(|| Self { array: Rc::clone(array), len: len as usize })
+    }
+
+    /// The bytes of each of its values.
+    pub fn value_bytes(&self) -> usize {
+        self.len
+    }
+
+    /// The values `rows` of the column, in their order.
+    ///
+    /// # Errors
+    ///
+    /// A row the column does not have, or values of more than 2 GiB together.
+    pub fn take(&self, rows: &[u32]) -> Result<ArrayRef, ArrowError> {
+        Ok(match self.array.data_type() {
+            DataType::Utf8 => Rc::new(self.taken(self.array.as_string::<i32>(), rows)?),
+            _ => Rc::new(self.taken(self.array.as_binary::<i32>(), rows)?),
+        })
+    }
+
+    fn taken<T: ByteArrayType<Offset = i32>>(
+        &self,
+        array: &GenericByteArray<T>,
+        rows: &[u32],
+    ) -> Result<GenericByteArray<T>, ArrowError> {
+        let len = self.len;
+        if let Some(&most) = rows.iter().max()
+            && most as usize >= array.len()
+        {
+            return Err(ArrowError::ComputeError(format!(
+                "row {most} of a column of {} rows",
+                array.len()
+            )));
+        }
+        let total = rows
+            .len()
+            .checked_mul(len)
+            .filter(|&total| i32::try_from(total).is_ok())
+            .ok_or(ArrowError::OffsetOverflowError(usize::MAX))?;
+        let first = array.value_offsets()[0] as usize;
+        let values = &array.value_data()[first..];
+        let mut bytes: Vec<u8> = Vec::with_capacity(total);
+        match len {
+            0 => {}
+            1 => bytes.extend(rows.iter().map(|&row| values[row as usize])),
+            2 => gather::<2>(values, rows, &mut bytes),
+            3 => gather::<3>(values, rows, &mut bytes),
+            4 => gather::<4>(values, rows, &mut bytes),
+            8 => gather::<8>(values, rows, &mut bytes),
+            _ => {
+                for &row in rows {
+                    let at = row as usize * len;
+                    bytes.extend_from_slice(&values[at..at + len]);
+                }
+            }
+        }
+        let offsets: Vec<i32> = (0..=rows.len()).map(|at| (at * len) as i32).collect();
+        let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
+        // SAFETY: the offsets rise by `len` from zero to the length of `bytes`, `len` bytes for each row, and
+        // each value is a whole value of `array`, a value of its type: of texts, valid UTF-8 each.
+        Ok(unsafe { GenericByteArray::<T>::new_unchecked(offsets, bytes.into(), None) })
+    }
+}
+
+/// Appends to `bytes` the values `rows` of `values`, each of `N` bytes: a copy of a length known when the code
+/// is built, and no call for each.
+fn gather<const N: usize>(values: &[u8], rows: &[u32], bytes: &mut Vec<u8>) {
+    for &row in rows {
+        let at = row as usize * N;
+        let value: [u8; N] = values[at..at + N].try_into().unwrap_or([0; N]);
+        bytes.extend_from_slice(&value);
+    }
 }
 
 /// `take` implementation for byte view arrays
@@ -2352,6 +2495,97 @@ mod tests {
     #[test]
     fn test_take_large_string() {
         _test_take_string::<LargeStringArray>()
+    }
+
+    /// The short values of a byte array, the texts of a column of segments or countries, are taken sixteen bytes
+    /// at once, the value and what follows it in its column: only a longer one, and one with fewer than sixteen
+    /// bytes from its start to the end of its column, are copied with a copy of their own length. A join that
+    /// carried a text of one letter from its build side made such a copy for each of ten million rows: 9.2 % of
+    /// its CPU (025 campaign, profiled pass `g3-all`).
+    #[test]
+    fn the_short_values_of_a_byte_array_are_taken_without_a_copy_of_their_own_length() {
+        let texts: Vec<String> = (0..1_000)
+            .map(|n| match n % 5 {
+                0 => String::new(),
+                1 => "a".to_owned(),
+                2 => format!("{n}"),
+                3 => "sixteen bytes it".to_owned(),
+                _ => format!("es-{}", n % 7),
+            })
+            .collect();
+        let column = StringArray::from_iter_values(texts.iter());
+        let rows: Vec<u32> = (0..10_000_u32).map(|n| n.wrapping_mul(7_919) % 1_000).collect();
+        let indices = UInt32Array::from(rows.clone());
+        COPIED_BY_LENGTH.with(|values| values.set(0));
+        let taken = take(&column, &indices, None).unwrap();
+        let by_length = COPIED_BY_LENGTH.with(std::cell::Cell::get);
+        let taken = taken.as_string::<i32>();
+        assert!(rows.iter().enumerate().all(|(at, &row)| taken.value(at) == texts[row as usize]));
+        // The last values of the column have fewer than sixteen bytes after their start: ten rows a value.
+        assert!(by_length <= 100, "{by_length} of 10,000 short values copied by their length");
+
+        // The values of a column of a few bytes, the names of ten ranges, have no sixteen bytes after them
+        // either: they are taken sixteen at once all the same, and none by its length, which would be decided
+        // row by row.
+        let names: Vec<String> = (0..10).map(|n| format!("s{n}")).collect();
+        let column = StringArray::from_iter_values(names.iter());
+        let rows: Vec<u32> = (0..10_000_u32).map(|n| n.wrapping_mul(7_919) % 10).collect();
+        COPIED_BY_LENGTH.with(|values| values.set(0));
+        let taken = take(&column, &UInt32Array::from(rows.clone()), None).unwrap();
+        let taken = taken.as_string::<i32>();
+        assert!(rows.iter().enumerate().all(|(at, &row)| taken.value(at) == names[row as usize]));
+        let by_length = COPIED_BY_LENGTH.with(std::cell::Cell::get);
+        assert_eq!(by_length, 0, "values of a column of twenty bytes copied by their length");
+
+        // A longer value is copied by its length, among short ones.
+        let long = "a text of more than sixteen bytes";
+        let column = StringArray::from(vec!["a", long, "b", long, "c"]);
+        let indices = UInt32Array::from(vec![1, 0, 3, 2, 1, 4, 4]);
+        COPIED_BY_LENGTH.with(|values| values.set(0));
+        let taken = take(&column, &indices, None).unwrap();
+        let expected = StringArray::from(vec![long, "a", long, "b", long, "c", "c"]);
+        assert_eq!(taken.as_string::<i32>(), &expected);
+        // The three long ones: "c", the last value of its small column, has its sixteen bytes too.
+        assert_eq!(COPIED_BY_LENGTH.with(std::cell::Cell::get), 3);
+    }
+
+    /// A column whose values are all of one length is taken by the place of each value, and gives what a take of
+    /// it gives: with values of no byte, of one, two, three, four, eight and twenty, a column cut from another, and
+    /// binary values. A column with a null, with values of two lengths, or of another type is not one.
+    #[test]
+    fn a_column_of_values_of_one_length_is_taken_by_the_place_of_each() {
+        let rows: Vec<u32> = (0..5_000_u32).map(|n| n.wrapping_mul(7_919) % 300).collect();
+        let indices = UInt32Array::from(rows.clone());
+        for len in [0, 1, 2, 3, 4, 8, 20] {
+            let texts: Vec<String> = (0..300)
+                .map(|n| {
+                    (0..len).map(|at| char::from(b'a' + ((n * 7 + at * 3) % 26) as u8)).collect()
+                })
+                .collect();
+            let column: ArrayRef = Rc::new(StringArray::from_iter_values(texts.iter()));
+            let one = OneLength::of(&column).expect("values of one length");
+            assert_eq!(one.value_bytes(), len);
+            assert_eq!(&one.take(&rows).unwrap(), &take(&column, &indices, None).unwrap(), "{len}");
+            // The same rows of the column from its tenth value on.
+            let cut = column.slice(10, 290);
+            let near: Vec<u32> = rows.iter().map(|row| row % 290).collect();
+            let one = OneLength::of(&cut).expect("values of one length");
+            let expected = take(&cut, &UInt32Array::from(near.clone()), None).unwrap();
+            assert_eq!(&one.take(&near).unwrap(), &expected, "{len}, cut");
+            assert!(one.take(&[290]).is_err(), "a row the column does not have");
+        }
+        let binary: ArrayRef =
+            Rc::new(BinaryArray::from_iter_values((0..300_u32).map(u32::to_le_bytes)));
+        let one = OneLength::of(&binary).expect("values of one length");
+        assert_eq!(&one.take(&rows).unwrap(), &take(&binary, &indices, None).unwrap());
+        let with_null: ArrayRef = Rc::new(StringArray::from(vec![Some("a"), None, Some("b")]));
+        let two_lengths: ArrayRef = Rc::new(StringArray::from(vec!["a", "bc", "d"]));
+        let numbers: ArrayRef = Rc::new(Int32Array::from(vec![1, 2, 3]));
+        let wide: ArrayRef = Rc::new(LargeStringArray::from(vec!["a", "b"]));
+        let none: ArrayRef = Rc::new(StringArray::from(Vec::<&str>::new()));
+        for other in [with_null, two_lengths, numbers, wide, none] {
+            assert!(OneLength::of(&other).is_none(), "{:?}", other.data_type());
+        }
     }
 
     #[test]

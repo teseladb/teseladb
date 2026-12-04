@@ -27,7 +27,7 @@ use teseladb_columns::compute::select::filter::filter_record_batch;
 use teseladb_columns::datatypes::{DataType, Schema};
 use teseladb_columns::record_batch::RecordBatch;
 use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, Literal, OrderSpec, PartialSpec};
-use teseladb_sqlexec::join::{KeyBounds, MOST_IN_VALUES};
+use teseladb_sqlexec::join::{BoundsSink, KeyBounds, MOST_IN_VALUES};
 use teseladb_sqlexec::physical_expr::PhysicalExpr;
 use teseladb_sqlexec::physical_expr::expressions::{
     Column, Literal as LiteralExpr, binary, in_list,
@@ -56,8 +56,19 @@ pub struct LiveFilters {
 pub type SharedFilters = std::rc::Rc<std::cell::RefCell<LiveFilters>>;
 
 impl LiveFilters {
+    /// The set that starts with `filters`: those a piece read away from its fragment left with.
+    #[must_use]
+    pub fn with(filters: &[DynamicFilter]) -> Self {
+        Self { filters: filters.to_vec(), generation: 0 }
+    }
+
     /// Takes `filter`: a top-k's threshold that tightened replaces the one before ([`DynamicFilter::supersedes`]).
+    /// One looser than the threshold the set has is left out: the coordinator's top-k and that of each piece
+    /// send theirs to the same set, and the tightest of them drops the most rows.
     pub fn take(&mut self, filter: DynamicFilter) {
+        if self.filters.iter().any(|older| filter.supersedes(older) && filter.looser_than(older)) {
+            return;
+        }
         self.filters.retain(|older| !filter.supersedes(older));
         self.filters.push(filter);
         self.generation += 1;
@@ -74,6 +85,22 @@ impl LiveFilters {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+}
+
+/// Where the top-k of a piece sends its threshold (025 FR-052): into `live`, the filters of the fragment the piece
+/// is read for, or of the piece alone when it is read away from its fragment. The scan of the piece takes it at
+/// its next step ([`crate::sql_host`]), asks it of the cells of the column blocks it still reads and passes over
+/// the blocks whose zone maps fall outside it; the pieces the fragment plans after it start with it.
+#[must_use]
+pub fn threshold_sink(live: &SharedFilters) -> BoundsSink {
+    let live = Rc::clone(live);
+    BoundsSink(Rc::new(move |bounds: &[KeyBounds]| {
+        for bounds in bounds {
+            if let Some(filter) = DynamicFilter::of_bounds(bounds) {
+                live.borrow_mut().take(filter);
+            }
+        }
+    }))
 }
 
 /// A dynamic filter on one column.
@@ -340,6 +367,23 @@ impl DynamicFilter {
             _ => None,
         };
         self.column == older.column && side(self).is_some() && side(self) == side(older)
+    }
+
+    /// Whether this filter, which [`DynamicFilter::supersedes`] `older`, keeps rows `older` drops: its one bound is
+    /// further out. Two bounds that do not compare (of two types) are not told apart, and the newer one stands.
+    #[must_use]
+    pub fn looser_than(&self, older: &DynamicFilter) -> bool {
+        let value =
+            |bound: &Option<Literal>| bound.as_ref().and_then(|literal| scalar(literal).ok());
+        let further = |new: &Option<Literal>, old: &Option<Literal>, out: Ordering| match (
+            value(new),
+            value(old),
+        ) {
+            (Some(new), Some(old)) => new.partial_cmp(&old) == Some(out),
+            _ => false,
+        };
+        further(&self.low, &older.low, Ordering::Less)
+            || further(&self.high, &older.high, Ordering::Greater)
     }
 
     /// The same filter on the column of `spec`'s scan whose values the fragment's column takes, when the fragment may

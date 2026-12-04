@@ -458,7 +458,7 @@ mod tests {
             last_of_sender: false,
             bytes: vec![0; 8],
         };
-        batch_to_wire(STATEMENT, partition, &frame)
+        batch_to_wire(STATEMENT, partition, frame)
     }
 
     /// By the first partition of each stage: the exchanges it receives through and the one it sends through; and by

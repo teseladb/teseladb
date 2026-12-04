@@ -966,6 +966,7 @@ impl View {
             items: 0,
             passed: 0,
             planned: false,
+            piece: candidates::FIRST_PIECE_BLOCKS,
             rest: None,
         }
     }
@@ -1209,6 +1210,8 @@ pub struct Scan {
     /// Its first step looked for the spans with candidates of its interval, when it has a
     /// filter (FR-039).
     planned: bool,
+    /// The most blocks of one file its next plan looks at ([`candidates::next_piece`]).
+    piece: u16,
     /// The spans with candidates the scan has still to read after the one it is in, the last
     /// one first. A scan that reads its whole interval has none. Behind a pointer: few scans
     /// have any, and every scan carries the field.
@@ -1534,8 +1537,12 @@ impl Scan {
     fn plan(&mut self, core: bool, may_match: &dyn Fn(&dyn Zones) -> bool) -> bool {
         for _ in 0..MOST_PIECES {
             let interval = (self.start.as_slice(), self.end.as_slice());
+            // Each piece it plans is of twice the blocks of the one before: a scan that stops
+            // early looked at the zones of few.
+            let at = (self.read, self.piece);
+            self.piece = candidates::next_piece(self.piece);
             let (mut spans, skipped, next) =
-                match candidates::plan(&self.version, interval, self.read, core, may_match) {
+                match candidates::plan(&self.version, interval, at, core, may_match) {
                     Plan::Whole => return true,
                     Plan::Spans { spans, skipped, next } => (spans, skipped, next),
                 };

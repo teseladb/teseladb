@@ -47,15 +47,39 @@ fn written(frame: SqlFrame) -> Vec<u8> {
     out
 }
 
+/// The rows of a frame reach the receiver of their exchange, on the node of their sender, where the sender wrote
+/// them: the port's frame takes them without a copy, and the frame read back from it has them where they are.
+/// Copied into the port's frame and copied out of it again, for a receiver that only reads them, they were
+/// 3.1 % of the CPU of a join of ten million rows and 5.4 % of that of a correlated subquery (025 campaign,
+/// profiled pass `g3-all`).
+#[test]
+fn the_rows_of_a_frame_are_copied_neither_into_the_ports_frame_nor_out_of_it() {
+    let frame = batch_frame(rows(&[3, 4]));
+    let (written, sent) = (frame.bytes.as_ptr(), frame.bytes.clone());
+    let SqlFrame::Batch(batch) = batch_to_wire(STATEMENT, 6, frame) else {
+        panic!("a batch");
+    };
+    let (_, _, back) = batch_from_wire(batch).expect("rows");
+    assert_eq!(back.bytes.as_ptr(), written, "the rows were copied on their way");
+    assert_eq!(back.bytes[..], sent[..]);
+}
+
+/// The frame read back from the port's, with its rows as bytes of its own: what its sender wrote.
+fn read_back(batch: SqlBatch) -> Option<(u128, u32, BatchFrame)> {
+    let (statement, partition, frame) = batch_from_wire(batch)?;
+    let rows = frame.bytes.to_vec();
+    Some((statement, partition, frame.with_bytes(rows)))
+}
+
 #[test]
 fn a_batch_and_a_credit_travel_with_their_partition_and_read_back_the_same() {
     let frame = batch_frame(rows(&[3, 4]));
-    let wire = batch_to_wire(STATEMENT, 6, &frame);
+    let wire = batch_to_wire(STATEMENT, 6, frame.clone());
     let bytes = written(wire.clone());
     let (msg, _) = decode_frame(&bytes).expect("decoded").expect("whole");
     let PeerMsg::Sql(SqlFrame::Batch(batch)) = msg else { panic!("a batch: {msg:?}") };
     assert_eq!(batch.partition, 6);
-    assert_eq!(batch_from_wire(batch), Some((STATEMENT, 6, frame)));
+    assert_eq!(read_back(batch), Some((STATEMENT, 6, frame)));
 
     let credit = CreditFrame { attempt: 1, exchange: 3, sender: 5, bytes: 1 << 20 };
     let bytes = written(credit_to_wire(STATEMENT, 2, credit));
@@ -72,7 +96,7 @@ fn a_frame_with_the_most_rows_a_sender_puts_in_it_fits_one_sql_frame() {
     let mut frame = frame;
     frame.chunk = u32::MAX - 1;
     frame.seq = u32::MAX;
-    let bytes = written(batch_to_wire(u128::MAX, u32::MAX, &frame));
+    let bytes = written(batch_to_wire(u128::MAX, u32::MAX, frame));
     assert!(bytes.len() <= MAX_SQL_FRAME_LEN, "{} bytes", bytes.len());
     assert_ne!(bytes[4], RAFT_CHUNK_KIND, "one frame, not pieces");
 }
@@ -80,7 +104,7 @@ fn a_frame_with_the_most_rows_a_sender_puts_in_it_fits_one_sql_frame() {
 #[test]
 fn a_frame_of_one_row_larger_than_a_frame_goes_in_pieces_and_reads_back_whole() {
     let frame = batch_frame(rows(&[2 * MAX_SQL_FRAME_LEN]));
-    let bytes = written(batch_to_wire(STATEMENT, 0, &frame));
+    let bytes = written(batch_to_wire(STATEMENT, 0, frame.clone()));
     assert_eq!(bytes[4], RAFT_CHUNK_KIND);
     let mut at = 0;
     let mut got = None;
@@ -90,7 +114,7 @@ fn a_frame_of_one_row_larger_than_a_frame_goes_in_pieces_and_reads_back_whole() 
         got = Some(msg);
     }
     let Some(PeerMsg::Sql(SqlFrame::Batch(batch))) = got else { panic!("a batch at the end") };
-    assert_eq!(batch_from_wire(batch), Some((STATEMENT, 0, frame)));
+    assert_eq!(read_back(batch), Some((STATEMENT, 0, frame)));
 }
 
 fn end(fragment: Option<u32>) -> SqlFrame {
@@ -111,7 +135,7 @@ fn every_frame_goes_to_the_endpoint_of_its_statement() {
     router.register(Endpoint::Fragment { statement: STATEMENT, fragment: 5 }, 2, 21);
     router.register(Endpoint::Coordinator { statement: STATEMENT }, 0, 30);
 
-    let batch = batch_to_wire(STATEMENT, 6, &batch_frame(rows(&[1])));
+    let batch = batch_to_wire(STATEMENT, 6, batch_frame(rows(&[1])));
     assert_eq!(router.route(node, batch), Route::To { shard: 1, mailbox: 10 });
     let credit =
         credit_to_wire(STATEMENT, 6, CreditFrame { attempt: 1, exchange: 3, sender: 5, bytes: 9 });
@@ -166,7 +190,7 @@ fn a_mailbox_holds_a_bounded_number_of_frames_and_bytes_and_says_it_overflowed()
         Some(teseladb_sqlexec::error::EXCEEDED_MEMORY_LIMIT)
     );
     let mut queue = MailboxQueue::default();
-    let big = batch_to_wire(STATEMENT, 0, &batch_frame(vec![0; 1 << 20]));
+    let big = batch_to_wire(STATEMENT, 0, batch_frame(vec![0; 1 << 20]));
     let mut taken = 0;
     while queue.push(NodeId(3), big.clone()) {
         taken += 1;

@@ -23,9 +23,10 @@
 //!
 //! A plan looks at the zones of every block of its interval, on the core and in one go, so it
 //! takes an interval a piece at a time: up to [`PIECE_BLOCKS`] blocks of the file that has the
-//! most there, and the scan plans the next piece when it comes to it. The memtables are asked
-//! first: when one may hold a match the scan reads its whole interval, and no block is looked
-//! at.
+//! most there, and the scan plans the next piece when it comes to it. The first piece of a scan
+//! is of [`FIRST_PIECE_BLOCKS`] and each one after it of twice the blocks of the one before: a
+//! scan that stops early looked at few. The memtables are asked first: when one may hold a
+//! match the scan reads its whole interval, and no block is looked at.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -44,6 +45,18 @@ const MOST_SPANS: usize = 32;
 /// the file with the most blocks there has this many. A plan runs in one go on its core, and
 /// at some tens of nanoseconds a block this keeps it far under the core's turn.
 const PIECE_BLOCKS: usize = 1024;
+
+/// The blocks of one file the first plan of a scan looks at. A read of a table in parts opens a
+/// scan for each part, of some thousands of documents, and each looked at the zones of 1,024
+/// blocks to read some eighty: 5.8 % of the CPU of a filtered scan of ten million rows (025
+/// campaign, profiled pass `g9-all`).
+pub(crate) const FIRST_PIECE_BLOCKS: u16 = 128;
+
+/// The blocks of one file a scan's plan looks at after one that looked at `blocks`: twice as
+/// many, [`PIECE_BLOCKS`] at most.
+pub(crate) fn next_piece(blocks: u16) -> u16 {
+    blocks.saturating_mul(2).min(u16::try_from(PIECE_BLOCKS).unwrap_or(u16::MAX))
+}
 
 /// What a scan with a filter found when it looked for its spans with candidates, and why it
 /// reads its whole interval when it does (012 FR-015): the node counts each.
@@ -133,14 +146,15 @@ fn after(key: &[u8]) -> Vec<u8> {
 /// The spans of `[start, end)` where a source of `v` may hold a version that `may_match`
 /// accepts, for a read at `read`. `core`: the scan runs on the core that writes the memtables,
 /// the only one that may ask them for their summaries; any other asks what the core published
-/// of them.
+/// of them. `piece`: the most blocks of one file the plan looks at.
 pub(crate) fn plan(
     v: &Version,
     (start, end): (&[u8], &[u8]),
-    read: Hlc,
+    (read, piece): (Hlc, u16),
     core: bool,
     may_match: &dyn Fn(&dyn Zones) -> bool,
 ) -> Plan {
+    let piece = usize::from(piece).clamp(1, PIECE_BLOCKS);
     let Some((docs, docs_end)) = space::documents_span(start, end) else {
         count(ScanPlan::Beyond);
         return Plan::Whole;
@@ -177,7 +191,7 @@ pub(crate) fn plan(
         .filter(|t| reads(t))
         .filter_map(|t| {
             let blocks = t.blocks_over(start, end);
-            (blocks.len() > PIECE_BLOCKS).then(|| t.block_span(blocks.start + PIECE_BLOCKS).0)
+            (blocks.len() > piece).then(|| t.block_span(blocks.start + piece).0)
         })
         .filter(|at| *at > start)
         .min();

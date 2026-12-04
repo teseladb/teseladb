@@ -10,7 +10,9 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::rc::Rc;
 
-use teseladb_columns::array::{Array, ArrayRef};
+use teseladb_columns::array::{Array, ArrayRef, ArrowNumericType, PrimitiveArray};
+use teseladb_columns::compute::arith::aggregate::{max, min};
+use teseladb_columns::downcast_integer_array;
 use teseladb_columns::row::{OwnedRow, RowConverter, SortField};
 use teseladb_sqlplan::common::{Result, ScalarValue, SqlError};
 
@@ -82,6 +84,34 @@ struct Column {
     values: Option<BTreeSet<OwnedRow>>,
 }
 
+/// The least and the greatest value of `array`, a column of whole numbers, as a column of the two; `None` for a
+/// column of another type, whose order the row format says, or without a value. The keys of a build side whose
+/// values no longer travel were each written in the row format and compared with the bounds, 3.6 ns a build row
+/// (025 campaign, profiled pass `e5-all`).
+fn ends(array: &ArrayRef) -> Option<ArrayRef> {
+    fn of<T: ArrowNumericType>(array: &PrimitiveArray<T>) -> Option<ArrayRef> {
+        let two = PrimitiveArray::<T>::from_iter_values([min(array)?, max(array)?]);
+        Some(Rc::new(two.with_data_type(array.data_type().clone())))
+    }
+    downcast_integer_array! {
+        array => of(array),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The keys this thread's trackers compared one by one with the bounds of their column ([`compared`]).
+    static COMPARED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, a key compared on its own with the bounds of its column.
+#[inline]
+fn compared() {
+    #[cfg(test)]
+    COMPARED.with(|keys| keys.set(keys.get() + 1));
+}
+
 /// What a hash join gathers of the keys of its build side for [`KeyBounds`], batch by batch.
 #[derive(Debug)]
 pub struct BoundsTracker {
@@ -128,8 +158,16 @@ impl BoundsTracker {
             if array.null_count() == array.len() {
                 continue;
             }
+            // Values too many to travel: of a column of whole numbers only the least and the greatest of the
+            // batch can move its bounds.
+            let two = match column.values {
+                None => ends(array),
+                Some(_) => None,
+            };
+            let array = two.as_ref().unwrap_or(array);
             let rows = column.converter.convert_columns(std::slice::from_ref(array))?;
             for index in (0..array.len()).filter(|&i| array.is_valid(i)) {
+                compared();
                 let row = rows.row(index);
                 self.bytes += row.data().len();
                 if column.low.as_ref().is_none_or(|low| row < low.row()) {
@@ -217,6 +255,35 @@ mod tests {
                 ]),
             }]
         );
+        Ok(())
+    }
+
+    /// Once the values of a key column of whole numbers are too many to travel, its bounds are those of the
+    /// least and the greatest value of each batch, found over its numbers: its rows are no longer written in the
+    /// row format and compared one by one with the bounds. Compared so, the keys of five million build rows were
+    /// 5 % of the CPU of a join with them (025 campaign, profiled pass `e5-all`).
+    #[test]
+    fn the_bounds_of_many_whole_numbers_come_from_the_least_and_the_greatest_of_each_batch()
+    -> Result<()> {
+        let key = |n: i64| (n * 7_919) % 100_003 - 50_000;
+        let batch = |from: i64| -> ArrayRef {
+            Rc::new(Int64Array::from_iter(
+                (from..from + 8_192).map(|n| if n % 97 == 0 { None } else { Some(key(n)) }),
+            ))
+        };
+        let mut tracker = BoundsTracker::try_new(vec!["k".into()], &[DataType::Int64])?;
+        COMPARED.with(|keys| keys.set(0));
+        for from in (0..81_920).step_by(8_192) {
+            tracker.add(&[batch(from)])?;
+        }
+        let compared = COMPARED.with(std::cell::Cell::get);
+        let kept = || (0..81_920).filter(|n| n % 97 != 0).map(key);
+        let bounds = tracker.bounds()?;
+        assert_eq!(bounds[0].low, Some(ScalarValue::Int64(kept().min())));
+        assert_eq!(bounds[0].high, Some(ScalarValue::Int64(kept().max())));
+        assert_eq!(bounds[0].values, None);
+        // The first batch, whose values were still counted, and two keys of each batch after it.
+        assert!(compared <= 8_192 + 2 * 9, "{compared} of 81,920 keys compared one by one");
         Ok(())
     }
 

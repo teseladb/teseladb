@@ -22,6 +22,8 @@ use std::cmp::Ordering;
 use teseladb_bson::types;
 use teseladb_columns::datatypes::{DataType, Schema};
 use teseladb_keys::columns::{ColumnsView, FixedCells};
+
+use super::Marks;
 use teseladb_sqlplan::common::ScalarValue;
 use teseladb_sqlplan::expr::Operator;
 
@@ -86,7 +88,7 @@ impl Asked {
     fn rule_out(
         self,
         fixed: &FixedCells<'_>,
-        keep: &mut [bool],
+        keep: &mut Marks,
         order: impl Fn(&[u8]) -> Option<Ordering>,
     ) {
         use Ordering::{Equal, Greater, Less};
@@ -141,7 +143,16 @@ impl CellFilter {
         let Ok(field) = schema.field_with_name(column) else { return };
         let literal = match (field.data_type(), literal) {
             (DataType::Int64, ScalarValue::Int64(Some(v))) => Literal::Int(*v),
-            (DataType::Float64, ScalarValue::Float64(Some(v))) => Literal::Double(*v),
+            // SQL holds the two zeros equal, and the cells are compared by the total order of doubles, which has
+            // the zero below zero before the other: a column is under a zero, or at least a zero, when it is so of
+            // the zero below zero, and at most a zero, or over it, when it is so of the other. Whether it is
+            // equal to a zero is left to the plan.
+            (DataType::Float64, ScalarValue::Float64(Some(v))) => match (*v == 0.0, asked) {
+                (false, _) => Literal::Double(*v),
+                (true, Asked::Less | Asked::GreaterOrEqual) => Literal::Double(-0.0),
+                (true, Asked::LessOrEqual | Asked::Greater) => Literal::Double(0.0),
+                (true, Asked::Equal) => return,
+            },
             (DataType::Utf8, ScalarValue::Utf8(Some(v))) => Literal::Text(v.as_bytes().to_vec()),
             _ => return,
         };
@@ -150,9 +161,8 @@ impl CellFilter {
 
     /// Marks in `keep`, one mark for each document of `view`, those no condition rules out, and gives how many
     /// they are; `None` when no condition could be asked of the block's columns, and then `keep` says nothing.
-    pub fn select(&self, view: &ColumnsView<'_>, keep: &mut Vec<bool>) -> Option<usize> {
-        keep.clear();
-        keep.resize(view.docs(), true);
+    pub fn select(&self, view: &ColumnsView<'_>, keep: &mut Marks) -> Option<usize> {
+        keep.keep_all(view.docs());
         let mut asked = false;
         // The conditions on numbers first: they are read at a fixed stride, and a text is then compared only for
         // the documents they left.
@@ -163,7 +173,40 @@ impl CellFilter {
         for condition in self.conditions.iter().filter(texts) {
             asked |= condition.ask(view, keep);
         }
-        asked.then(|| keep.iter().filter(|kept| **kept).count())
+        asked.then(|| keep.kept())
+    }
+}
+
+/// The most bytes of a literal whose equal texts are told by a word of their bytes ([`equal_short`]).
+const WORD_TEXT: usize = 8;
+
+/// Rules out in `keep` the documents of a column of texts every document holds whose text is not `literal`, of
+/// [`WORD_TEXT`] bytes at most. The texts follow one another in `bytes` from `start`, each ending where `ends`
+/// says. A text is `literal` when it has its length and the word of its first bytes, those past the length
+/// cleared, is the literal's: eight bytes read at once from where the text starts, whatever its length, and
+/// the answers of 64 documents put together as one word of marks. Each text was cut out of the bytes and
+/// compared, its mark read and written by itself: 1.75 ns a row, 35.6 % of the CPU of a statement that keeps
+/// the rows of one country of ten million (025 campaign, profiled pass `m10-all`). The last texts of the
+/// bytes, with fewer than eight bytes after their start, are compared as they were.
+fn equal_short(ends: &[[u8; 4]], start: usize, bytes: &[u8], literal: &[u8], keep: &mut Marks) {
+    let len = literal.len();
+    let mut word = [0_u8; WORD_TEXT];
+    word[..len].copy_from_slice(literal);
+    let wanted = u64::from_le_bytes(word);
+    let mask = u64::MAX.checked_shr(((WORD_TEXT - len) * 8) as u32).unwrap_or(0);
+    let mut from = start;
+    for (marks, ends) in keep.words_mut().iter_mut().zip(ends.chunks(64)) {
+        let mut answers = 0_u64;
+        for (bit, end) in ends.iter().enumerate() {
+            let to = u32::from_le_bytes(*end) as usize;
+            let same = match bytes.get(from..).and_then(|rest| rest.first_chunk::<WORD_TEXT>()) {
+                Some(eight) => u64::from_le_bytes(*eight) & mask == wanted,
+                None => bytes.get(from..to).is_some_and(|text| text == literal),
+            };
+            answers |= u64::from(same && to.wrapping_sub(from) == len) << bit;
+            from = to;
+        }
+        *marks &= answers;
     }
 }
 
@@ -178,32 +221,32 @@ fn int_of(bytes: &[u8]) -> Option<i64> {
 
 /// Rules out in `keep` the documents of a column of one fixed width whose value does not pass, and those without
 /// a value: NULL to SQL, which no comparison keeps. A column every document holds is read one value after another,
-/// without a look at which documents hold one, and eight bytes at a time from the plain buffer of a column of that
-/// width.
-fn ask_fixed(fixed: &FixedCells<'_>, keep: &mut [bool], passes: impl Fn(&[u8]) -> bool) {
+/// without a look at which documents hold one, and from the plain buffer of a column of eight bytes a value the
+/// answers of 64 documents are put together as one word of marks.
+fn ask_fixed(fixed: &FixedCells<'_>, keep: &mut Marks, passes: impl Fn(&[u8]) -> bool) {
     if fixed.held() == keep.len() {
         if let Some(buffer) = fixed.buffer().filter(|buffer| buffer.len() == 8 * keep.len()) {
-            for (kept, value) in keep.iter_mut().zip(buffer.as_chunks::<8>().0) {
-                *kept &= passes(value);
+            for (word, values) in keep.words_mut().iter_mut().zip(buffer.chunks(64 * 8)) {
+                let mut bits = 0_u64;
+                for (bit, value) in values.as_chunks::<8>().0.iter().enumerate() {
+                    bits |= u64::from(passes(value)) << bit;
+                }
+                *word &= bits;
             }
             return;
         }
-        for (kept, value) in keep.iter_mut().zip(fixed.values()) {
-            *kept &= passes(value);
-        }
+        let mut values = fixed.values();
+        keep.ask_all(|_, _| values.next().is_some_and(&passes));
         return;
     }
     let mut values = fixed.values();
-    for (row, kept) in keep.iter_mut().enumerate() {
-        let found = fixed.holds(row).then(|| values.next()).flatten();
-        *kept &= found.is_some_and(&passes);
-    }
+    keep.ask_all(|row, _| fixed.holds(row).then(|| values.next()).flatten().is_some_and(&passes));
 }
 
 impl Condition {
     /// Rules out in `keep` the documents of `view` whose cell does not pass; false when the block does not keep
     /// the column in a way the condition can be asked of.
-    fn ask(&self, view: &ColumnsView<'_>, keep: &mut [bool]) -> bool {
+    fn ask(&self, view: &ColumnsView<'_>, keep: &mut Marks) -> bool {
         match &self.literal {
             Literal::Text(literal) => {
                 let Some(texts) = view.texts(&self.column) else { return false };
@@ -213,39 +256,43 @@ impl Condition {
                     // place, with what its place costs to work out, was 45 % of the CPU of a scan whose filter
                     // on a text keeps one document in eight (025 campaign, profiled pass `n1-all`).
                     let (ends, _) = ends.as_chunks::<4>();
-                    let many = keep.iter().filter(|kept| **kept).count() * MANY_KEPT >= keep.len();
+                    let many = keep.kept() * MANY_KEPT >= keep.len();
+                    if many
+                        && ends.len() == keep.len()
+                        && self.asked == Asked::Equal
+                        && literal.len() <= WORD_TEXT
+                    {
+                        equal_short(ends, start, bytes, literal, keep);
+                        return true;
+                    }
                     if many && ends.len() == keep.len() {
                         let mut from = start;
-                        for (kept, end) in keep.iter_mut().zip(ends) {
-                            let to = u32::from_le_bytes(*end) as usize;
-                            if *kept {
-                                *kept = bytes
+                        keep.ask_all(|row, kept| {
+                            let to = u32::from_le_bytes(ends[row]) as usize;
+                            let passes = kept
+                                && bytes
                                     .get(from..to)
                                     .is_some_and(|text| self.asked.passes_text(text, literal));
-                            }
                             from = to;
-                        }
+                            passes
+                        });
                         return true;
                     }
                     // Kept as plain buffers: the text of a document is read at its place, and only for the
-                    // documents the conditions before left.
-                    for (row, kept) in keep.iter_mut().enumerate() {
-                        if *kept {
-                            let found = texts.cell(row);
-                            *kept = found.is_some_and(|text| {
-                                self.asked.passes(text.cmp(literal.as_slice()))
-                            });
-                        }
-                    }
+                    // documents the conditions before left, found without a look at the others.
+                    keep.ask_kept(|row| {
+                        texts
+                            .cell(row)
+                            .is_some_and(|text| self.asked.passes(text.cmp(literal.as_slice())))
+                    });
                     return true;
                 }
                 let mut values = texts.values();
-                for (row, kept) in keep.iter_mut().enumerate() {
+                keep.ask_all(|row, _| {
                     // A document without a value is NULL to SQL, which no comparison keeps.
                     let found = texts.holds(row).then(|| values.next()).flatten();
-                    *kept &=
-                        found.is_some_and(|text| self.asked.passes(text.cmp(literal.as_slice())));
-                }
+                    found.is_some_and(|text| self.asked.passes(text.cmp(literal.as_slice())))
+                });
                 true
             }
             Literal::Int(literal) => {
@@ -322,10 +369,9 @@ mod tests {
         rows: std::ops::Range<usize>,
     ) -> Option<Vec<usize>> {
         let view = ColumnsView::parse(payload).expect("a block").rows(rows.clone());
-        let mut keep = Vec::new();
+        let mut keep = Marks::default();
         let count = filter.select(&view, &mut keep)?;
-        let rows: Vec<usize> =
-            rows.zip(&keep).filter(|(_, kept)| **kept).map(|(row, _)| row).collect();
+        let rows: Vec<usize> = keep.rows().map(|at| rows.start + at).collect();
         assert_eq!(rows.len(), count);
         Some(rows)
     }
@@ -359,8 +405,71 @@ mod tests {
         }
     }
 
+    /// The documents of a text equal to a short literal are told by a word of each text, 64 documents a word of
+    /// marks, and none is looked at by itself: texts of other lengths that start as the literal does, the empty
+    /// text, the last texts of the block, with no eight bytes after their start, and literals of every length a
+    /// word holds. The documents kept are those the block kept as elements keeps, where each text is compared.
+    #[test]
+    fn the_texts_equal_to_a_short_literal_are_told_by_a_word_of_each() {
+        let names = ["ES", "E", "ESP", "", "FR", "ES", "ESPANA00", "ESPANA001", "es", "ES"];
+        let docs: Vec<Document> = (0..200_i64)
+            .map(|n| Document::new().with("n", n).with("country", names[n as usize % names.len()]))
+            .collect();
+        let plain = block(Pieces { typed: true, ..Pieces::NONE }, &docs);
+        let elements = block(Pieces::NONE, &docs);
+        for literal in ["ES", "E", "", "ESP", "ESPANA00", "es", "PT"] {
+            let equal =
+                filter(&[("country", Operator::Eq, ScalarValue::Utf8(Some(literal.to_owned())))]);
+            let wanted: Vec<usize> =
+                (0..200).filter(|n| names[n % names.len()] == literal).collect();
+            super::super::marks::documents_looked_at();
+            assert_eq!(kept(&equal, &plain, 0..200), Some(wanted.clone()), "= '{literal}'");
+            assert_eq!(
+                super::super::marks::documents_looked_at(),
+                0,
+                "documents looked at one by one for = '{literal}'"
+            );
+            assert_eq!(kept(&equal, &elements, 0..200), Some(wanted), "= '{literal}', as elements");
+            // A part of the block: its texts start after those of the documents before it.
+            let part: Vec<usize> =
+                (37..113).filter(|n| names[n % names.len()] == literal).collect();
+            assert_eq!(kept(&equal, &plain, 37..113), Some(part), "= '{literal}', a part");
+        }
+        // A literal longer than a word is compared text by text.
+        let long =
+            filter(&[("country", Operator::Eq, ScalarValue::Utf8(Some("ESPANA001".into())))]);
+        let wanted: Vec<usize> = (0..200).filter(|n| n % names.len() == 7).collect();
+        assert_eq!(kept(&long, &plain, 0..200), Some(wanted));
+    }
+
+    /// A condition went through the mark of every document of its block, whatever the conditions before it had
+    /// left: with 102 documents of two million kept, marking those a condition on a number and one on a text keep
+    /// took 0.67 ns a row, 0.23 of it the number (example `scan_floor`). A number kept as a plain buffer answers
+    /// 64 documents a word, and a condition after it looks at the documents still kept alone.
+    #[test]
+    fn a_condition_after_one_that_left_few_documents_looks_at_those_alone() {
+        let docs: Vec<Document> = (0..1_000).map(event).collect();
+        let payload = block(Pieces { typed: true, ..Pieces::NONE }, &docs);
+        let view = ColumnsView::parse(&payload).expect("a block");
+        // The last ten events, and of those the ones from Spain: n a multiple of three.
+        let both = filter(&[
+            ("n", Operator::GtEq, ScalarValue::Int64(Some(990))),
+            ("country", Operator::Eq, ScalarValue::Utf8(Some("ES".to_owned()))),
+        ]);
+        let mut keep = Marks::default();
+        super::super::marks::documents_looked_at();
+        assert_eq!(both.select(&view, &mut keep), Some(4));
+        assert_eq!(keep.rows().collect::<Vec<_>>(), vec![990, 993, 996, 999]);
+        assert_eq!(
+            super::super::marks::documents_looked_at(),
+            10,
+            "documents looked at one by one"
+        );
+    }
+
     /// SQL reads an integer of a column of doubles as the double it becomes, and compares doubles by their total
-    /// order: a NaN above every number.
+    /// order, a NaN above every number, but for the two zeros, which it holds equal: a filter that asked for the
+    /// amounts of at least zero lost the rows of a zero below zero, which the plan's filter keeps.
     #[test]
     fn a_double_is_compared_as_sql_compares_it() {
         let docs = vec![
@@ -373,8 +482,21 @@ mod tests {
         let double = |v| ScalarValue::Float64(Some(v));
         let over = filter(&[("amount", Operator::Gt, double(1.0))]);
         assert_eq!(kept(&over, &payload, 0..4), Some(vec![0, 1]), "a NaN is above every number");
-        let zero = filter(&[("amount", Operator::GtEq, double(0.0))]);
-        assert_eq!(kept(&zero, &payload, 0..4), Some(vec![0, 1, 3]), "-0 is below 0");
+        // Either zero asked for, each way of comparing keeps the rows of both zeros or of neither.
+        for zero in [0.0, -0.0] {
+            let cases: [(Operator, Option<Vec<usize>>); 5] = [
+                (Operator::GtEq, Some(vec![0, 1, 2, 3])),
+                (Operator::Gt, Some(vec![0, 1])),
+                (Operator::LtEq, Some(vec![2, 3])),
+                (Operator::Lt, Some(vec![])),
+                // Left to the plan.
+                (Operator::Eq, None),
+            ];
+            for (op, rows) in cases {
+                let asked = filter(&[("amount", op, double(zero))]);
+                assert_eq!(kept(&asked, &payload, 0..4), rows, "amount {op} {zero:?}");
+            }
+        }
         // Integers in a column of doubles.
         let ints: Vec<Document> = (0..6_i64).map(|n| Document::new().with("amount", n)).collect();
         let payload = block(Pieces::NONE, &ints);

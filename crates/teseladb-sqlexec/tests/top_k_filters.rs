@@ -18,7 +18,7 @@ use teseladb_sqlexec::driver::{Driver, Node};
 use teseladb_sqlexec::dynamic_targets::{Want, keyed_targets};
 use teseladb_sqlexec::fragment::{FragmentSpec, PartialSpec};
 use teseladb_sqlexec::fragment_expr::node_functions;
-use teseladb_sqlexec::fragment_plan::{fragment_operators, read_schema};
+use teseladb_sqlexec::fragment_plan::{fragment_operators_sending, read_schema};
 use teseladb_sqlexec::join::{BoundsSink, KeyBounds};
 use teseladb_sqlexec::keyed::keyed_cut;
 use teseladb_sqlexec::leaf::{LeafCut, LeafFactory, instantiate_spread};
@@ -53,12 +53,23 @@ fn table_ranges(spec: &FragmentSpec, table: &str, parts: usize) -> Vec<RecordBat
         .collect()
 }
 
-/// What the fragment `spec` gives over the rows of one range, with the schema of the leaf.
-fn run_fragment(spec: &FragmentSpec, range: RecordBatch, schema: &SchemaRef) -> Vec<RecordBatch> {
+/// What the fragment `spec` gives over the rows of one range, with the schema of the leaf; the thresholds its own
+/// top-k sends go to `own`.
+fn run_fragment(
+    spec: &FragmentSpec,
+    range: RecordBatch,
+    schema: &SchemaRef,
+    own: &Rc<RefCell<Vec<KeyBounds>>>,
+) -> Vec<RecordBatch> {
     let reader = Node::leaf(Box::new(BatchSource::new(range.schema(), vec![range])));
     let config = Rc::new(ConfigOptions::default());
+    let heard = Rc::clone(own);
+    let sink = BoundsSink(Rc::new(move |bounds: &[KeyBounds]| {
+        heard.borrow_mut().extend_from_slice(bounds);
+    }));
     let (mut root, _) =
-        fragment_operators(spec, reader, &node_functions(), &config).expect("operators");
+        fragment_operators_sending(spec, reader, &node_functions(), &config, Some(sink))
+            .expect("operators");
     Driver::with_units(&env(), 97)
         .run(&mut root)
         .expect("rows")
@@ -158,6 +169,8 @@ struct Leaves<'a> {
     dropped: Rc<Cell<usize>>,
     /// The leaves whose fragments keep the first rows of an order themselves.
     top_k: Rc<Cell<usize>>,
+    /// The thresholds the fragments' own top-ks sent, in the order they sent them.
+    own: Rc<RefCell<Vec<KeyBounds>>>,
 }
 
 impl ScanFactory for Leaves<'_> {
@@ -178,7 +191,7 @@ impl LeafFactory for Leaves<'_> {
         }
         let batches = table_ranges(&spec, cut.scan.table.table(), self.parts)
             .into_iter()
-            .flat_map(|range| run_fragment(&spec, range, &cut.schema))
+            .flat_map(|range| run_fragment(&spec, range, &cut.schema, &self.own))
             .collect();
         let heard = Rc::new(Heard::default());
         self.last = Some(Rc::clone(&heard));
@@ -229,11 +242,64 @@ fn spread_counting(
         sent: Rc::default(),
         dropped: Rc::default(),
         top_k: Rc::default(),
+        own: Rc::default(),
     };
     let mut root =
         instantiate_spread(&plan, &mut leaves, 512).unwrap_or_else(|e| panic!("{sql}: {e}"));
     let rows = Driver::with_units(&env(), 97).run(&mut root).expect("rows");
     (text_rows(&rows), leaves.sent.get(), leaves.dropped.get(), leaves.top_k.get())
+}
+
+/// The rows of `sql` spread over leaves of six fragments, and the thresholds the fragments' own top-ks sent.
+fn spread_hearing(catalogue: &Catalogue, sql: &str) -> (Vec<String>, Vec<KeyBounds>) {
+    let plan = catalogue.physical(sql).expect("planned");
+    let mut leaves = Leaves {
+        catalogue,
+        parts: 6,
+        delay: 0,
+        last: None,
+        sent: Rc::default(),
+        dropped: Rc::default(),
+        top_k: Rc::default(),
+        own: Rc::default(),
+    };
+    let mut root =
+        instantiate_spread(&plan, &mut leaves, 512).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let rows = Driver::with_units(&env(), 97).run(&mut root).expect("rows");
+    let own = leaves.own.borrow().clone();
+    (text_rows(&rows), own)
+}
+
+/// The threshold of the coordinator's top-k reaches a fragment when another has ended, and with one core none has
+/// while the first reads: the scan of a piece made every row and the piece's own top-k told nearly all of them
+/// out, 62 of the 89 ms of the first hundred rows of ten million (025 campaign, profiled pass `o9-all`). The top-k
+/// of each fragment sends its own threshold where its host says, each time it tightens, by the column of its
+/// first key; the rows of the statement are those of one core.
+#[test]
+fn the_top_k_of_a_fragment_sends_its_own_threshold_each_time_it_tightens() {
+    let catalogue = Catalogue::operators();
+    let sql = "SELECT _id, amount FROM events ORDER BY amount, _id LIMIT 5";
+    let (rows, own) = spread_hearing(&catalogue, sql);
+    assert_eq!(rows, catalogue.rows(sql), "{sql}");
+    assert!(own.len() >= 6, "{sql}: each of six fragments sent a threshold, {} in all", own.len());
+    for bounds in &own {
+        assert_eq!(bounds.column, "amount", "{sql}");
+        // By an ascending key: a greatest bound alone.
+        assert!(
+            bounds.high.is_some() && bounds.low.is_none() && bounds.values.is_none(),
+            "{bounds:?}"
+        );
+    }
+    // By a key that puts nulls first a null row could still enter under any bound: no threshold is sent. Nor
+    // without a top-k of the fragments.
+    for sql in [
+        "SELECT _id, amount FROM events ORDER BY amount DESC, _id LIMIT 5",
+        "SELECT _id, amount FROM events WHERE amount > 990",
+    ] {
+        let (rows, own) = spread_hearing(&catalogue, sql);
+        assert_eq!(sorted(rows), sorted(catalogue.rows(sql)), "{sql}");
+        assert!(own.is_empty(), "{sql}: {own:?}");
+    }
 }
 
 /// A fragment keeps the first rows of an order in a heap, and a heap pays while those rows are few: past

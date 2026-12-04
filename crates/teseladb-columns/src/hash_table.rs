@@ -127,7 +127,7 @@ const CACHE_LINE: usize = 64;
 /// on x86_64 and `prfm pldl1keep` on aarch64, as `teseladb_keys::prefetch` does for the walks over keys, and
 /// nothing on other targets nor under Miri, which runs no assembly.
 #[inline(always)]
-fn prefetch<P>(place: *const P) {
+pub fn prefetch<P>(place: *const P) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};

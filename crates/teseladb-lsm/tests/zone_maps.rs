@@ -210,6 +210,54 @@ fn a_version_above_the_read_shows_the_one_under_it_in_the_history_file() {
     assert_eq!(pruned.entries, 0);
 }
 
+/// A scan with a filter looked at the zones of up to 1,024 blocks before it gave its first document, whatever
+/// it read after: a statement that reads a table in parts of some thousands of rows opens a scan for each, and
+/// each looked at thirteen times the blocks it read (025 campaign, profiled pass `g9-all`). The first piece a
+/// scan plans is small, and each one after it twice the one before.
+#[test]
+fn a_scan_that_stops_early_looked_at_the_zones_of_few_blocks() {
+    const MANY: i32 = 20_000;
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&cfg(), &mut disk);
+    let mut keys: Vec<Vec<u8>> = (0..MANY).map(key).collect();
+    keys.sort();
+    for (rank, k) in keys.iter().enumerate() {
+        lsm.put(G, rank as u64 + 1, k, ts(5, 0), &doc(AT_LEAST)).unwrap();
+    }
+    flush(&mut lsm, &mut disk);
+    // A filter that rules no block out, and counts those it is asked about.
+    let asked = std::cell::Cell::new(0u64);
+    let every = |_: &dyn Zones| {
+        asked.set(asked.get() + 1);
+        true
+    };
+    // The documents a scan of the collection gives before it stops at `most`, and the blocks it asked about.
+    let mut read = |most: usize| {
+        asked.set(0);
+        let view = lsm.view();
+        let (start, end) = (KeyBuilder::collection_start(1, 7), KeyBuilder::collection_end(1, 7));
+        let mut s = view.scan(start.as_bytes(), end.as_bytes(), ts(9, 0));
+        let mut given = 0;
+        while given < most {
+            match s.next_pruned(&mut lsm, &every) {
+                Step::Item(_) => given += 1,
+                Step::Miss(_) => {
+                    lsm.run_io(&mut disk, Nanos::ZERO);
+                }
+                Step::Done => break,
+                Step::Failed(e) => panic!("{e}"),
+            }
+        }
+        (given, asked.get())
+    };
+    let (all, of_all) = read(usize::MAX);
+    assert_eq!(all, MANY as usize);
+    assert!(of_all >= 400, "{of_all} blocks asked about: the file has some hundreds");
+    let (one, of_one) = read(1);
+    assert_eq!(one, 1);
+    assert!(of_one <= 140, "{of_one} blocks asked about to give one document");
+}
+
 /// A block with an intent is read whatever its zones say: the scan must see the intent.
 #[test]
 fn a_block_with_an_intent_is_read() {

@@ -61,6 +61,14 @@ fn main() {
                 "the_pieces_read_away_skip_the_probe_blocks_outside_the_build_keys",
                 the_pieces_read_away_skip_the_probe_blocks_outside_the_build_keys,
             ),
+            (
+                "the_top_k_of_a_piece_narrows_the_scan_of_its_own_piece",
+                the_top_k_of_a_piece_narrows_the_scan_of_its_own_piece,
+            ),
+            (
+                "the_top_k_of_a_piece_read_away_narrows_the_scan_of_its_own_piece",
+                the_top_k_of_a_piece_read_away_narrows_the_scan_of_its_own_piece,
+            ),
         ],
         &[("node", |a| config(a.join.clone()))],
     );
@@ -240,6 +248,66 @@ fn the_pieces_read_away_skip_the_probe_blocks_outside_the_build_keys() {
     let (node, mut c) = loaded(&dir, 4, 2);
     let (_, _, folds) = teseladb_server::sql_host::pieces_read();
     check_joins(&mut c);
+    assert!(teseladb_server::sql_host::pieces_read().2 > folds, "the fold threads read pieces");
+    node.stop();
+}
+
+/// The keys `sql` gives, in its order.
+#[cfg(target_os = "linux")]
+fn keys(c: &mut Client, sql: &str) -> Vec<Option<i64>> {
+    let r = c.run(DB, Document::new().with("sql", sql).with("batchSize", 1_000_000));
+    assert!(ok(&r), "{sql}: {r:?}");
+    batch(&r, "firstBatch").iter().map(|row| int(row, "k")).collect()
+}
+
+/// 025 FR-052: the top-k of a piece sends its threshold to the scan of the same piece. The table is one piece of
+/// one range here, so no threshold of the coordinator's top-k can come while it is read: the rows of a piece reach
+/// the coordinator when the piece ends. The keys grow with the documents, so after the first five rows every block
+/// is past the threshold of `ORDER BY k LIMIT 5`, and the scan passes over them by their zone maps. The scan made
+/// every row of the piece and its top-k told nearly all of them out: 62 of the 89 ms of the first hundred rows of
+/// ten million (025 campaign, profiled pass `o9-all`).
+#[cfg(target_os = "linux")]
+fn check_top_k(c: &mut Client) {
+    teseladb_server::sql::pieces::set_piece_bytes(u64::MAX);
+    let before = pruned();
+    let sql = "SELECT k FROM p ORDER BY k LIMIT 5";
+    assert_eq!(keys(c, sql), (0..5).map(Some).collect::<Vec<_>>(), "{sql}");
+    assert!(
+        pruned() > before,
+        "the scan of the piece ruled out no block by the threshold of its own top-k; the life of the dynamic \
+         filters:\n{}",
+        teseladb_server::sql_filter_trace::report()
+    );
+    // Keys that grow as they are read: every row enters and the threshold tightens at every step.
+    let sql = "SELECT k FROM p ORDER BY k DESC NULLS LAST LIMIT 5";
+    assert_eq!(keys(c, sql), (PROBE - 5..PROBE).rev().map(Some).collect::<Vec<_>>(), "{sql}");
+    // With nulls first no bound holds: the rows without a key are the first.
+    let sql = "SELECT k FROM p ORDER BY k NULLS FIRST LIMIT 5";
+    assert_eq!(keys(c, sql), vec![None; 5], "{sql}");
+    // A first key that is no column sends no threshold: the rows are those of the order all the same.
+    let sql = "SELECT k FROM p ORDER BY v / 100000, k DESC NULLS LAST LIMIT 3";
+    assert_eq!(keys(c, sql), vec![Some(9_999), Some(9_998), Some(9_997)], "{sql}");
+}
+
+#[cfg(target_os = "linux")]
+fn the_top_k_of_a_piece_narrows_the_scan_of_its_own_piece() {
+    let dir = DataDir::new("sql-top-k-own-piece");
+    let (node, mut c) = loaded(&dir, 1, 0);
+    let (here, _, _) = teseladb_server::sql_host::pieces_read();
+    check_top_k(&mut c);
+    assert!(
+        teseladb_server::sql_host::pieces_read().0 > here,
+        "the pieces were read where their fragment runs"
+    );
+    node.stop();
+}
+
+#[cfg(target_os = "linux")]
+fn the_top_k_of_a_piece_read_away_narrows_the_scan_of_its_own_piece() {
+    let dir = DataDir::new("sql-top-k-own-piece-away");
+    let (node, mut c) = loaded(&dir, 4, 2);
+    let (_, _, folds) = teseladb_server::sql_host::pieces_read();
+    check_top_k(&mut c);
     assert!(teseladb_server::sql_host::pieces_read().2 > folds, "the fold threads read pieces");
     node.stop();
 }
