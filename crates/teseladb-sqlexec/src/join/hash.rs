@@ -957,6 +957,11 @@ mod tests {
     /// keys go past them: what the join gives of each pair's four columns, sorted, and the probe rows it kept by
     /// partition until the probe side ended.
     fn joined(built: i64, probed: i64) -> (Vec<[i64; 4]>, u64) {
+        joined_within(built, probed, usize::MAX)
+    }
+
+    /// [`joined`] by a join that may hold `limit` bytes.
+    fn joined_within(built: i64, probed: i64, limit: usize) -> (Vec<[i64; 4]>, u64) {
         let schema = Rc::new(Schema::new(vec![
             Field::new("k", DataType::Int64, false),
             Field::new("v", DataType::Int64, false),
@@ -989,7 +994,8 @@ mod tests {
         let probe = side(probed, |n, spread| (n * 7_919) % spread, built + built / 2);
         let build = side(built, |n, _| n, 0);
         let mut root = Node::new(Box::new(join), vec![probe, build]);
-        let env = StatementEnv::new(0, 42, MemoryAccount::new(usize::MAX));
+        let env = StatementEnv::new(0, 42, MemoryAccount::new(usize::MAX))
+            .with_operator_memory_limit(limit);
         KEPT.with(|kept| kept.set(0));
         let out = Driver::with_units(&env, 4_096).run(&mut root).expect("the run ends");
         let mut rows: Vec<[i64; 4]> = out
@@ -1159,6 +1165,25 @@ mod tests {
         }
         assert_eq!(join.buffers.memory_usage(), 0);
         Ok(())
+    }
+
+    /// A probe side that does not fit kept whole beside the build side is joined in rounds: the rows kept are
+    /// joined when they reach the operator's limit, a partition after another, and the rows that come after are
+    /// kept again. Probed as they came from the first round on, each went to the table of another partition.
+    #[test]
+    fn the_probe_rows_a_limit_does_not_let_keep_whole_are_joined_in_rounds() {
+        const BUILT: i64 = 200_000;
+        const PROBED: i64 = 1_500_000;
+        // The build side holds some 12 MiB and the probe rows 24: under 24 MiB they are kept in rounds.
+        let (rows, kept) = joined_within(BUILT, PROBED, 24 << 20);
+        assert_eq!(kept, PROBED as u64, "probe rows kept by partition");
+        let expected = (0..PROBED).filter(|n| (n * 7_919) % (BUILT + BUILT / 2) < BUILT).count();
+        assert_eq!(rows.len(), expected);
+        assert!(rows.iter().all(|[key, value, built, built_value]| {
+            key == built
+                && *built_value == built * 3
+                && (value / 3 * 7_919) % (BUILT + BUILT / 2) == *key
+        }));
     }
 
     /// The build rows are linked into the tables once their side is whole, a partition after another and in the

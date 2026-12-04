@@ -264,8 +264,10 @@ impl HashJoin {
     }
 
     /// Keeps the probe rows of `batch` for their partitions; those of a spilled partition go to its file, as when
-    /// a batch is probed as it comes. Past the operator's limit the rows kept are joined now and the rest of the
-    /// probe side is probed as it comes.
+    /// a batch is probed as it comes. Past the operator's limit the rows kept are joined now, a partition after
+    /// another, and the rows that come after are kept again: a probe side that does not fit kept whole is joined
+    /// in rounds. Probed as it came once the limit was reached, a join of ten million rows with a million under
+    /// 100 MiB took 37.6 ns a probe row where it takes 17.9 with all the memory (example `join_floor`).
     pub(super) fn defer(&mut self, batch: &RecordBatch, env: &StatementEnv) -> Result<()> {
         let probe_keys = self.probe_keys().to_vec();
         let (_, hashes, _) = self.keys_of(batch, &probe_keys)?;
@@ -294,6 +296,7 @@ impl HashJoin {
         }
         if self.held().saturating_add(self.deferred_bytes) > env.operator_memory_limit {
             self.join_deferred()?;
+            self.start_deferring(env);
         }
         Ok(())
     }
