@@ -5,7 +5,9 @@
 //! `DISTINCT` of the operator queries, whose table of groups took 81 ns a row in the profiled pass `u1-all`; it runs
 //! here with all the memory it asks for and with the default limit of an operator, past which it spills its
 //! partitions and merges them back. A number alone is a million groups whose keys the table keeps beside their
-//! group, and a text of five values is a table that stays in the cache.
+//! group, and a text of five values is a table that stays in the cache. The number with the code of the text, a
+//! number of five values in its place, is what the same groups cost when no key has a text: a key of one short
+//! length, kept in the table beside its group.
 //!
 //! ```text
 //! cargo run --release -p teseladb-sqlexec --example aggregate_floor
@@ -15,7 +17,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use teseladb_columns::account::MemoryAccount;
-use teseladb_columns::array::{ArrayRef, Int64Array, StringArray};
+use teseladb_columns::array::{ArrayRef, Int64Array, StringArray, UInt32Array};
 use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef};
 use teseladb_columns::record_batch::RecordBatch;
 use teseladb_sqlexec::aggregate::{AggregateMode, HashAggregate};
@@ -43,6 +45,7 @@ fn schema() -> SchemaRef {
     Rc::new(Schema::new(vec![
         Field::new("user_id", DataType::Int64, true),
         Field::new("device", DataType::Utf8, true),
+        Field::new("device_code", DataType::UInt32, true),
     ]))
 }
 
@@ -56,9 +59,12 @@ fn batches(schema: &SchemaRef) -> Vec<RecordBatch> {
                 rows.clone().map(|n| 1 + (mix(n) % USERS) as i64),
             ));
             let devices: ArrayRef = Rc::new(StringArray::from_iter_values(
-                rows.map(|n| DEVICES[(mix(mix(n)) >> 40) as usize % DEVICES.len()]),
+                rows.clone().map(|n| DEVICES[(mix(mix(n)) >> 40) as usize % DEVICES.len()]),
             ));
-            RecordBatch::try_new(Rc::clone(schema), vec![users, devices]).expect("a batch")
+            let codes: ArrayRef = Rc::new(UInt32Array::from_iter_values(
+                rows.map(|n| ((mix(mix(n)) >> 40) as usize % DEVICES.len()) as u32),
+            ));
+            RecordBatch::try_new(Rc::clone(schema), vec![users, devices, codes]).expect("a batch")
         })
         .collect()
 }
@@ -103,6 +109,13 @@ fn main() {
         "user_id and device, the default limit",
         &["user_id", "device"],
         OPERATOR_MEMORY_LIMIT,
+        &schema,
+        &batches,
+    );
+    measure(
+        "user_id and the code of device, all the memory",
+        &["user_id", "device_code"],
+        whole,
         &schema,
         &batches,
     );
