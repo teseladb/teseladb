@@ -7,5 +7,9 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[dependencies]
+teseladb-hash.workspace = true
+teseladb-json.workspace = true
+
 [lints]
 workspace = true

@@ -131,6 +131,10 @@ dependencies = [
 [[package]]
 name = "teseladb-embed"
 version = "0.1.0"
+dependencies = [
+ "teseladb-hash",
+ "teseladb-json",
+]
 
 [[package]]
 name = "teseladb-exec"
