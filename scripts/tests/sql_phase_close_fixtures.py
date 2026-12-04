@@ -221,18 +221,18 @@ def code_side(d, broken):
         write(d / "cycle.txt", f"real {'700.10' if broken('cycle-slow') else '312.40'}\nuser 900.00\nsys 40.00\n")
     # A difference both batteries have, whose value is one each run makes anew (an ObjectId): the same difference.
     common = "[python] crud-read: no differences\n[go] crud-read: no differences\n"
-    before = common + '[go] crud-write step 1 _id: teseladb: {"$oid":"aa"}, mongodb: missing\n'
+    before = common + '[go] crud-write step 1 _id: teseladb: {"$oid":"aa"}, reference: missing\n'
     # A difference of the timing: the long run with 025 has it, and the scenario's reruns with each build tell whether
     # it is new (only reruns of the build with 025 have it) or of the moment the long run hit.
-    timing = "[mongosh] search-timing step 0 code: teseladb: missing, mongodb: 8\n"
-    after = common + '[go] crud-write step 1 _id: teseladb: {"$oid":"bb"}, mongodb: missing\n' + timing + (
-        "[python] crud-read step 2 n: teseladb: 2, mongodb: 1\n" if broken("battery-new-difference") else "")
+    timing = "[shell] search-timing step 0 code: teseladb: missing, reference: 8\n"
+    after = common + '[go] crud-write step 1 _id: teseladb: {"$oid":"bb"}, reference: missing\n' + timing + (
+        "[python] crud-read step 2 n: teseladb: 2, reference: 1\n" if broken("battery-new-difference") else "")
     write(d / "battery-before.txt", before)
     write(d / "battery-after.txt", after)
     for n in (1, 2):
-        write(d / f"battery-reruns/before-{n}-search-timing.txt", "[mongosh] search-timing: no differences\n")
+        write(d / f"battery-reruns/before-{n}-search-timing.txt", "[shell] search-timing: no differences\n")
         write(d / f"battery-reruns/after-{n}-search-timing.txt",
-              timing if broken("battery-rerun-new") else "[mongosh] search-timing: no differences\n")
+              timing if broken("battery-rerun-new") else "[shell] search-timing: no differences\n")
     return ["--sim", str(sim), "--fuzz", str(fuzz), "--coverage", str(d / "coverage/report.txt"),
             "--log", str(d / "logs/gates.log"), "--log", str(d / "logs/mutants.log"),
             "--log", str(d / "logs/traceability.log"), "--cycle", str(d / "cycle.txt"),
