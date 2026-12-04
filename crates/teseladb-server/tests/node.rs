@@ -31,6 +31,8 @@ use teseladb_io::handshake::JoinRequest;
 #[cfg(target_os = "linux")]
 use teseladb_io::peer::{Hello, PeerMsg, decode_frame, encode_frame};
 #[cfg(target_os = "linux")]
+use teseladb_meta::group0::JOIN_REFUSED;
+#[cfg(target_os = "linux")]
 use teseladb_raft::Role;
 #[cfg(target_os = "linux")]
 use teseladb_server::logic::Group0View;
@@ -378,6 +380,7 @@ fn joining_fails_with_another_core_count_or_nobody_to_ask() {
         http_addr: String::new(),
         native_addr: String::new(),
         cores: 0,
+        inference: Vec::new(),
     };
     let e = join_cluster(&["127.0.0.1:1".into()], &req, Duration::ZERO).unwrap_err();
     assert!(e.to_string().starts_with("could not join the cluster: 127.0.0.1:1"), "{e}");
@@ -478,7 +481,7 @@ fn fake_node(answer: fn(&str) -> String, asked: Arc<AtomicUsize>) -> (FakeNode, 
             let mut buf = Vec::new();
             let Some(PeerMsg::Hello(_)) = read_frame(&mut s, &mut buf) else { continue };
             write_frame(&mut s, &PeerMsg::Hello(hello.clone()));
-            let Some(PeerMsg::JoinRequest { .. }) = read_frame(&mut s, &mut buf) else { continue };
+            let Some(PeerMsg::JoinRequest(_)) = read_frame(&mut s, &mut buf) else { continue };
             asked.fetch_add(1, Ordering::Relaxed);
             write_frame(&mut s, &PeerMsg::JoinResponse(Err(answer(&own))));
         }
@@ -494,6 +497,7 @@ fn a_join_round_follows_a_bounded_number_of_hints() {
         http_addr: String::new(),
         native_addr: String::new(),
         cores: 0,
+        inference: Vec::new(),
     };
     // A node that always names itself as the leader: the seed and three hints, then give up.
     let asked = Arc::new(AtomicUsize::new(0));
@@ -507,6 +511,19 @@ fn a_join_round_follows_a_bounded_number_of_hints() {
     let (a, addr) = fake_node(|_| "busy".to_owned(), asked.clone());
     let e = join_cluster(std::slice::from_ref(&addr), &req, Duration::ZERO).unwrap_err();
     assert_eq!(e.to_string(), format!("could not join the cluster: {addr}: busy"));
+    assert_eq!(asked.load(Ordering::Relaxed), 1);
+    a.stop();
+    // 026 T082 (FR-017): a refusal for what the node lacks of the catalog of embedding models ends the join at
+    // once, long before the deadline, with what it lacks.
+    let asked = Arc::new(AtomicUsize::new(0));
+    let lacks = |_: &str| format!("{}: the node lacks the chunker version 3", JOIN_REFUSED);
+    let (a, addr) = fake_node(lacks, asked.clone());
+    let began = std::time::Instant::now();
+    let e = join_cluster(std::slice::from_ref(&addr), &req, Duration::from_secs(60)).unwrap_err();
+    assert!(began.elapsed() < Duration::from_secs(10), "it does not ask again");
+    let lacking =
+        format!("could not join the cluster: {JOIN_REFUSED}: the node lacks the chunker version 3");
+    assert_eq!(e.to_string(), lacking);
     assert_eq!(asked.load(Ordering::Relaxed), 1);
     a.stop();
 }

@@ -154,6 +154,8 @@ fn join_request() -> JoinRequest {
         http_addr: "127.0.0.1:2".into(),
         native_addr: "127.0.0.1:3".into(),
         cores: 0,
+        // 026 T082: the engine's acceptor hands the joining node's inference to the join handler.
+        inference: vec![9, 8, 7],
     }
 }
 

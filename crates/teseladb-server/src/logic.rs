@@ -137,6 +137,8 @@ pub struct Group0View {
     pub root_pending: bool,
     /// The nodes Group 0 holds as non-voting and not removed (025 FR-080).
     pub non_voting: Vec<NodeId>,
+    /// The models of Group 0's catalog of embedding models (026 FR-011).
+    pub embedding_models: usize,
 }
 
 impl Group0View {
@@ -833,6 +835,7 @@ impl NodeLogic {
             data_range: data_range(sm).cloned(),
             root_pending: self.root_user.is_some(),
             non_voting: sm.permanent_learners(),
+            embedding_models: sm.embedding_models.models.len(),
         }
     }
 
@@ -1914,6 +1917,21 @@ impl NodeLogic {
             }));
             return;
         };
+        // A node that lacks what the catalog of embedding models and its indexes use does not join
+        // (026 FR-017); one that sends no inference (an earlier binary) has none.
+        let inference = match req.inference.is_empty() {
+            true => Some(teseladb_meta::embedding_models::NodeInference::default()),
+            false => teseladb_meta::embedding_models::NodeInference::from_bytes(&req.inference),
+        };
+        let Some(inference) = inference else {
+            let _ = reply.send(Err("InvalidJoinRequest: its inference does not decode".to_owned()));
+            return;
+        };
+        let gaps = sm.join_gaps(&inference);
+        if !gaps.is_empty() {
+            let _ = reply.send(Err(teseladb_meta::group0::join_refusal(&gaps)));
+            return;
+        }
         // Every node of a cluster has the founder's cores (data model §1).
         let cores = sm.nodes.values().next().map_or(req.cores, |n| n.addrs.cores);
         let node = NodeAddrs {
@@ -2802,6 +2820,7 @@ mod tests {
             http_addr: String::new(),
             native_addr: String::new(),
             cores: 0,
+            inference: Vec::new(),
         }
     }
 
@@ -3144,9 +3163,31 @@ mod tests {
         c.logic(2).inference = carries.clone();
         c.run_until(|c| announced(c, 2, &carries));
         c.run_until(|c| in_catalog(c) == Some(ModelState::Ready));
-        let own = Group0Command::SetNodeInference { node: NodeId(2), inference: Box::new(carries) };
+        let own = Group0Command::SetNodeInference {
+            node: NodeId(2),
+            inference: Box::new(carries.clone()),
+        };
         assert!(forward_allowed(&own, NodeId(2)));
         assert!(!forward_allowed(&own, NodeId(3)), "a node announces only its own");
+
+        // 026 T082 (FR-017): a node without the built-in model, or that sends no inference (an earlier binary),
+        // does not join and hears what it lacks; one that carries it joins.
+        let lacking = crate::node_versions::inference(&[], 0);
+        for inference in [lacking.to_bytes(), Vec::new(), vec![1]] {
+            let rx = c.join(1, JoinRequest { inference, ..request(3, &addr(3)) });
+            let refused = c.answer(&rx).expect_err("refused");
+            assert!(
+                refused.starts_with(teseladb_meta::group0::JOIN_REFUSED)
+                    || refused.starts_with("InvalidJoinRequest"),
+                "{refused}"
+            );
+        }
+        let rx = c.join(1, JoinRequest { inference: lacking.to_bytes(), ..request(3, &addr(3)) });
+        let refused = c.answer(&rx).expect_err("refused");
+        assert!(refused.contains(&format!("the built-in model {name} version 1")), "{refused}");
+        assert!(c.logic(1).group0().is_some_and(|sm| !sm.nodes.contains_key(&NodeId(3))));
+        let rx = c.join(1, JoinRequest { inference: carries.to_bytes(), ..request(3, &addr(3)) });
+        assert_eq!(c.answer(&rx).expect("accepted").node_id, NodeId(3));
     }
 
     #[test]

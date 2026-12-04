@@ -39,9 +39,9 @@ fn decode_all(stream: &[u8]) -> Vec<PeerMsg> {
 
 #[test]
 fn protocol_7_carries_the_clock_of_a_forward() {
-    // Protocols 8 (the SQL frames, 025 FR-046) and 9 (chained keyed stages, 025 FR-043) keep what 7
-    // brought.
-    assert_eq!(PROTOCOL_VERSION, 9);
+    // Protocols 8 (the SQL frames, 025 FR-046), 9 (chained keyed stages, 025 FR-043) and 10 (the inference of a
+    // joining node, 026 FR-017) keep what 7 brought.
+    assert_eq!(PROTOCOL_VERSION, 10);
     assert_eq!(CLOCKED_FORWARD_VERSION, 7);
 }
 

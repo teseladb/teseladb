@@ -39,6 +39,9 @@ pub struct JoinRequest {
     pub native_addr: String,
     /// Cores (0 = adopt the cluster's).
     pub cores: u16,
+    /// What the node announces of its inference, as Group 0 writes it (026 FR-017); empty: nothing. It reaches only
+    /// a node of [`crate::peer::JOIN_INFERENCE_VERSION`].
+    pub inference: Vec<u8>,
 }
 
 /// Maximum time to complete a handshake.
@@ -270,10 +273,9 @@ fn answer_or_join(
     // The cluster may take a while (a proposal and a configuration change).
     stream.set_write_timeout(Some(JOIN_TIMEOUT))?;
     match (read_frame(stream, ch, got.rest)?.0, &opts.join, &opts.enroll) {
-        (PeerMsg::JoinRequest { name, peer_addr, http_addr, native_addr, cores }, Some(j), _) => {
+        (PeerMsg::JoinRequest(req), Some(j), _) => {
             certified(ch)?;
-            let req = JoinRequest { name, peer_addr, http_addr, native_addr, cores };
-            send_frame(stream, ch, &PeerMsg::JoinResponse(j(req)))?;
+            send_frame(stream, ch, &PeerMsg::JoinResponse(j(*req)))?;
         }
         (PeerMsg::EnrollRequest(req), _, Some(e)) => {
             send_frame(stream, ch, &PeerMsg::EnrollResponse(e(req)))?;
@@ -300,12 +302,12 @@ pub fn request_join_with(
     req: &JoinRequest,
     client: Option<&Arc<ClientConfig>>,
 ) -> Result<Result<JoinAccepted, String>, HandshakeError> {
-    let msg = PeerMsg::JoinRequest {
-        name: req.name.clone(),
-        peer_addr: req.peer_addr.clone(),
-        http_addr: req.http_addr.clone(),
-        native_addr: req.native_addr.clone(),
-        cores: req.cores,
+    // The inference goes only to a node that reads it (026 FR-017): one of an earlier protocol
+    // refuses the frame.
+    let msg = |leader: &Hello| {
+        let reads = leader.versions.max >= crate::peer::JOIN_INFERENCE_VERSION;
+        let inference = if reads { req.inference.clone() } else { Vec::new() };
+        PeerMsg::JoinRequest(Box::new(JoinRequest { inference, ..req.clone() }))
     };
     let hello = Hello {
         cluster_id: [0; 16],
@@ -317,7 +319,7 @@ pub fn request_join_with(
         native_addr: req.native_addr.clone(),
         versions: Versions::OWN,
     };
-    match newcomer(addr, &hello, &msg, client)? {
+    match newcomer(addr, &hello, msg, client)? {
         PeerMsg::JoinResponse(r) => Ok(r),
         _ => Err(HandshakeError::UnexpectedFrame),
     }
@@ -340,17 +342,18 @@ pub fn request_enroll(
         native_addr: String::new(),
         versions: Versions::OWN,
     };
-    match newcomer(addr, &hello, &PeerMsg::EnrollRequest(req.clone()), Some(client))? {
+    match newcomer(addr, &hello, |_| PeerMsg::EnrollRequest(req.clone()), Some(client))? {
         PeerMsg::EnrollResponse(r) => Ok(r),
         _ => Err(HandshakeError::UnexpectedFrame),
     }
 }
 
-/// A node that is not a member yet: its `Hello`, then `msg`; returns the answer frame.
+/// A node that is not a member yet: its `Hello`, then the frame `msg` makes for the other node's
+/// `Hello`; returns the answer frame.
 fn newcomer(
     addr: &str,
     hello: &Hello,
-    msg: &PeerMsg,
+    msg: impl FnOnce(&Hello) -> PeerMsg,
     client: Option<&Arc<ClientConfig>>,
 ) -> Result<PeerMsg, HandshakeError> {
     let mut stream = connect_addr(addr)?;
@@ -359,7 +362,7 @@ fn newcomer(
     ch.handshake(&mut stream)?;
     send_hello(&mut stream, &mut ch, hello)?;
     let got = read_hello(&mut stream, &mut ch)?;
-    send_frame(&mut stream, &mut ch, msg)?;
+    send_frame(&mut stream, &mut ch, &msg(&got.hello))?;
     stream.set_read_timeout(Some(JOIN_TIMEOUT + HANDSHAKE_TIMEOUT))?;
     Ok(read_frame(&mut stream, &mut ch, got.rest)?.0)
 }

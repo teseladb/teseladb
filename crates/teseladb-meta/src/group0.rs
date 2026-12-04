@@ -18,7 +18,9 @@ use crate::command::snapshot_codec::{
 use crate::command::{Group0Command, NodeAddrs, NodeState};
 use crate::ddl_log::{DdlChange, DdlLog};
 use crate::descriptors::RangeIndex;
-use crate::embedding_models::{EmbeddingModels, ModelError, ModelKey, NodeInference, StateChange};
+use crate::embedding_models::{
+    EmbeddingModels, JoinGap, ModelError, ModelKey, NodeInference, StateChange,
+};
 use crate::enroll_tokens::{EnrollTokens, TokenError};
 use crate::indexes::{IndexEntry, Indexes};
 use crate::meta2::{Meta1, Meta2Range};
@@ -79,6 +81,36 @@ pub const SNAPSHOT_VERSION_WITHOUT_RELOCATIONS: u8 = 11;
 pub const SNAPSHOT_VERSION_WITHOUT_DB_MARKS: u8 = 10;
 /// Group of Group 0.
 pub const GROUP0: GroupId = GroupId(0);
+
+/// The first word of the refusal of a join by what the node lacks of the catalog of embedding models (026 FR-017): the
+/// joining node stops at it, since asking again changes nothing.
+pub const JOIN_REFUSED: &str = "EmbeddingModelsLacking";
+
+/// The refusal of a join for `gaps` (026 FR-017), [`JOIN_REFUSED`] and what the node lacks; empty without gaps.
+#[must_use]
+pub fn join_refusal(gaps: &[JoinGap]) -> String {
+    if gaps.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = gaps
+        .iter()
+        .map(|g| match g {
+            JoinGap::Model(k) => format!("the built-in model {} version {}", k.name, k.version),
+            JoinGap::Executor { name, operator_set: 0 } => format!("the executor {name}"),
+            JoinGap::Executor { name, operator_set } => {
+                format!("the executor {name} with operator set {operator_set}")
+            }
+            JoinGap::Tokenizer { tokenizer, version } => {
+                format!("the tokenizer {tokenizer} version {version}")
+            }
+            JoinGap::Chunker(v) => format!("the chunker version {v}"),
+            JoinGap::Memory { needed, free } => format!(
+                "memory of models: the loaded models need {needed} bytes and the node has {free}"
+            ),
+        })
+        .collect();
+    format!("{JOIN_REFUSED}: the node lacks {}", parts.join("; "))
+}
 
 /// A node of the cluster.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -643,6 +675,14 @@ impl Group0Sm {
             };
         }
         Ok(Group0Result::Ok)
+    }
+
+    /// What a node that announces `inference` would lack to join the cluster (026 FR-014, FR-017): the built-in
+    /// models of the catalog, the executors and operator sets of its models, the tokenizer and chunker versions its
+    /// indexes pin and the memory of its loaded models. Group 0's leader refuses a join with any.
+    #[must_use]
+    pub fn join_gaps(&self, inference: &NodeInference) -> Vec<JoinGap> {
+        self.embedding_models.join_gaps(inference)
     }
 
     /// The nodes that are not removed, whose announcements the catalog of embedding models reads (026 FR-012).

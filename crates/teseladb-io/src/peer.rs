@@ -31,14 +31,19 @@ pub const HEADER_LEN: usize = 8;
 pub(crate) const LEN_COVERED: usize = 4;
 /// Handshake marker.
 pub const MAGIC: &[u8; 8] = b"TSLPEER1";
-/// The highest protocol version this binary speaks: 9 since its nodes read keyed stages fed by
-/// other stages (025 FR-043, [`STAGE_CHAINS_VERSION`]), with the same frames. 8 since the frames
+/// The highest protocol version this binary speaks: 10 since a `JoinRequest` carries what the
+/// joining node announces of its inference (026 FR-017, [`JOIN_INFERENCE_VERSION`]). 9 since its
+/// nodes read keyed stages fed by other stages (025 FR-043, [`STAGE_CHAINS_VERSION`]), with the same
+/// frames. 8 since the frames
 /// of the native SQL (`0x5A` to `0x5E`, 025 FR-046). 7 since a `Forward` or `ForwardResp` carries
 /// its sender's HLC (005 FR-003). 6 since a `Forward` or `ForwardResp` larger than a frame goes in
 /// pieces ([`encode_frame_for`]). 5 since a forwarded request asks a node
 /// whether it applies the cluster's write gates (007 FR-029). 4 since a heartbeat carries its
 /// range's closed mark (007 FR-012).
-pub const PROTOCOL_VERSION: u16 = 9;
+pub const PROTOCOL_VERSION: u16 = 10;
+/// The first protocol version whose nodes read the inference of a joining node in its `JoinRequest`
+/// (026 FR-017).
+pub const JOIN_INFERENCE_VERSION: u16 = 10;
 /// The first protocol version whose nodes read a forwarded request or answer in pieces.
 pub const CHUNKED_FORWARD_VERSION: u16 = 6;
 /// The first protocol version whose nodes read a forwarded request or answer with its sender's
@@ -358,19 +363,11 @@ pub enum PeerMsg {
         /// Operations per second the ranges it leads served.
         ops: u64,
     },
-    /// `0x41`.
-    JoinRequest {
-        /// Name.
-        name: String,
-        /// Inter-node address.
-        peer_addr: String,
-        /// HTTP address.
-        http_addr: String,
-        /// Native protocol address.
-        native_addr: String,
-        /// Cores (0 = adopt the cluster's).
-        cores: u16,
-    },
+    /// `0x41`: name, addresses and cores; `0x43` with what the node announces of its inference
+    /// after them (026 FR-017), never empty. `0x43` goes only to a node of
+    /// [`JOIN_INFERENCE_VERSION`]: one of an earlier protocol does not know the kind. Boxed, so that
+    /// a `PeerMsg` stays small.
+    JoinRequest(Box<crate::handshake::JoinRequest>),
     /// `0x42`: accepted join or the reason for the rejection.
     JoinResponse(Result<JoinAccepted, String>),
     /// `0x44`.
@@ -439,7 +436,8 @@ impl PeerMsg {
             PeerMsg::ProxyData { .. } => 0x33,
             PeerMsg::ProxyClose { .. } => 0x34,
             PeerMsg::NodeHeartbeat { .. } => 0x40,
-            PeerMsg::JoinRequest { .. } => 0x41,
+            PeerMsg::JoinRequest(r) if r.inference.is_empty() => 0x41,
+            PeerMsg::JoinRequest(_) => 0x43,
             PeerMsg::JoinResponse(_) => 0x42,
             PeerMsg::ClockReport { .. } => 0x44,
             PeerMsg::NodeSuspect { .. } => 0x45,
@@ -527,8 +525,11 @@ impl PeerMsg {
                 e.u64(node.0).u64(*now_ms).var(*groups).var(*leaders).var(*bytes);
                 e.var(*free_bytes).var(*total_bytes).var(*ops);
             }
-            PeerMsg::JoinRequest { name, peer_addr, http_addr, native_addr, cores } => {
-                e.str(name).str(peer_addr).str(http_addr).str(native_addr).u16(*cores);
+            PeerMsg::JoinRequest(r) => {
+                e.str(&r.name).str(&r.peer_addr).str(&r.http_addr).str(&r.native_addr).u16(r.cores);
+                if !r.inference.is_empty() {
+                    e.bytes(&r.inference);
+                }
             }
             PeerMsg::JoinResponse(Ok(a)) => {
                 e.u8(0).u64(a.node_id.0).raw(&a.cluster_id).u16(a.cores);
@@ -684,13 +685,25 @@ impl PeerMsg {
                     ops,
                 }
             }
-            0x41 => PeerMsg::JoinRequest {
-                name: d.str()?.to_owned(),
-                peer_addr: d.str()?.to_owned(),
-                http_addr: d.str()?.to_owned(),
-                native_addr: d.str()?.to_owned(),
-                cores: d.u16()?,
-            },
+            0x41 | 0x43 => {
+                let mut r = crate::handshake::JoinRequest {
+                    name: d.str()?.to_owned(),
+                    peer_addr: d.str()?.to_owned(),
+                    http_addr: d.str()?.to_owned(),
+                    native_addr: d.str()?.to_owned(),
+                    cores: d.u16()?,
+                    inference: Vec::new(),
+                };
+                if kind == 0x43 {
+                    let at = d.position();
+                    r.inference = d.bytes()?.to_vec();
+                    // An empty inference goes as `0x41`: one message, one frame.
+                    if r.inference.is_empty() {
+                        return Err(DecodeError::InvalidValue { offset: at });
+                    }
+                }
+                PeerMsg::JoinRequest(Box::new(r))
+            }
             0x42 => {
                 let at = d.position();
                 match d.u8()? {
@@ -772,6 +785,7 @@ fn known_kind(kind: u8) -> bool {
             | 0x40
             | 0x41
             | 0x42
+            | 0x43
             | 0x44
             | 0x45
             | 0x46

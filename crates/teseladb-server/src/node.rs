@@ -425,8 +425,8 @@ impl Default for NodeConfig {
     }
 }
 
-/// Asks the nodes of `seeds` to join, following `not_leader` hints, until one accepts or
-/// `deadline` passes.
+/// Asks the nodes of `seeds` to join, following `not_leader` hints, until one accepts, one refuses
+/// for what the node lacks of the catalog of embedding models (026 FR-017), or `deadline` passes.
 pub fn join_cluster(
     seeds: &[String],
     req: &JoinRequest,
@@ -455,6 +455,11 @@ pub fn join_cluster_with(
             let client = tls.map(PeerTls::client);
             match request_join_with(&addr, req, client.as_ref()) {
                 Ok(Ok(a)) => return Ok(a),
+                // What the node lacks of the catalog of embedding models does not change by asking
+                // again (026 FR-017): it stops here and says what it lacks.
+                Ok(Err(reason)) if reason.starts_with(teseladb_meta::group0::JOIN_REFUSED) => {
+                    return Err(NodeError::Join(format!("could not join the cluster: {reason}")));
+                }
                 Ok(Err(reason)) => {
                     // The leader's address goes first; a bounded number of hints per round.
                     if let Some(leader) = reason.strip_prefix("not_leader ")
@@ -1076,6 +1081,7 @@ fn join_first(
         http_addr: cfg.admin_addr.clone(),
         native_addr: cfg.native_addr.clone(),
         cores: cfg.cores.unwrap_or(0),
+        inference: cfg.inference.to_bytes(),
     };
     let seeds = cfg.join.join(",");
     cfg.startup_log.step("joining the cluster", &[("seeds", &seeds)]);
@@ -2407,6 +2413,7 @@ mod tests {
             data_range: None,
             root_pending: true,
             non_voting: Vec::new(),
+            embedding_models: 0,
         };
         assert_eq!(
             not_ready(Some(&v)),
