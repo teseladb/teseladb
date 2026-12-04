@@ -7,7 +7,8 @@ use crate::scalar::utils::{
 };
 use std::rc::Rc;
 use teseladb_columns::array::{
-    Array, ArrayRef, ArrowPrimitiveType, AsArray, OffsetSizeTrait, PrimitiveArray, StringArrayType,
+    Array, ArrayRef, ArrowPrimitiveType, AsArray, GenericStringArray, OffsetSizeTrait,
+    PrimitiveArray, StringArrayType,
 };
 use teseladb_columns::datatypes::{ArrowNativeType, DataType, Int32Type, Int64Type};
 use teseladb_sqlplan::common::Result;
@@ -111,11 +112,17 @@ fn character_length(args: &[ArrayRef]) -> Result<ArrayRef> {
     match args[0].data_type() {
         DataType::Utf8 => {
             let string_array = args[0].as_string::<i32>();
-            character_length_general::<Int32Type, _>(&string_array)
+            match ascii_lengths::<i32, Int32Type>(string_array) {
+                Some(lengths) => Ok(Rc::new(lengths)),
+                None => character_length_general::<Int32Type, _>(&string_array),
+            }
         }
         DataType::LargeUtf8 => {
             let string_array = args[0].as_string::<i64>();
-            character_length_general::<Int64Type, _>(&string_array)
+            match ascii_lengths::<i64, Int64Type>(string_array) {
+                Some(lengths) => Ok(Rc::new(lengths)),
+                None => character_length_general::<Int64Type, _>(&string_array),
+            }
         }
         DataType::Utf8View => {
             let string_array = args[0].as_string_view();
@@ -130,6 +137,40 @@ fn character_length(args: &[ArrayRef]) -> Result<ArrayRef> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The texts this thread's lengths read one by one ([`read_one`]).
+    static READ_ONE_BY_ONE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, the texts whose length was found by reading each.
+#[inline]
+fn read_one(_texts: usize) {
+    #[cfg(test)]
+    READ_ONE_BY_ONE.with(|texts| texts.set(texts.get() + _texts as u64));
+}
+
+/// The lengths of the texts of `array` when they are all ASCII: a character is then a byte, and the bytes of a
+/// text are those from where it starts to where the next one does, read from the offsets alone, a subtraction a
+/// text. Each text was made a string to ask for its length: 16 % of the CPU of a statement that takes the length
+/// of a text of ten million rows, a nanosecond a row (025 campaign, profiled pass `o9-all`). `None` when a text
+/// has a character of more than a byte.
+fn ascii_lengths<O, T>(array: &GenericStringArray<O>) -> Option<PrimitiveArray<T>>
+where
+    O: OffsetSizeTrait,
+    T: ArrowPrimitiveType<Native = O>,
+{
+    if !array.is_ascii() {
+        return None;
+    }
+    let lengths: Vec<O> = array
+        .value_offsets()
+        .windows(2)
+        .map(|pair| O::usize_as(pair[1].as_usize() - pair[0].as_usize()))
+        .collect();
+    Some(PrimitiveArray::<T>::new(lengths.into(), array.nulls().cloned()))
+}
+
 fn character_length_general<'a, T, V>(array: &V) -> Result<ArrayRef>
 where
     T: ArrowPrimitiveType,
@@ -142,6 +183,7 @@ where
     // If strings are ASCII only, count bytes instead.
     let is_array_ascii_only = array.is_ascii();
     let nulls = array.nulls().cloned();
+    read_one(array.len());
     let array = {
         if is_array_ascii_only {
             let values: Vec<_> = (0..array.len())
@@ -216,6 +258,42 @@ mod tests {
                 Int32Array
             );
         };
+    }
+
+    /// The lengths of a column of ASCII texts are read from where each text starts and ends, and no text is read:
+    /// whole or cut from a longer column, with nulls and empty texts. A column with a character of more than a
+    /// byte has each of its texts read, and gives its characters.
+    #[test]
+    fn the_lengths_of_ascii_texts_are_read_from_their_offsets() {
+        use std::rc::Rc;
+
+        use teseladb_columns::array::{ArrayRef, LargeStringArray, StringArray};
+
+        use super::{READ_ONE_BY_ONE, character_length};
+
+        let texts = [Some("desktop"), None, Some(""), Some("tv"), Some("mobile"), Some("a")];
+        let wanted = [Some(7), None, Some(0), Some(2), Some(6), Some(1)];
+        let lengths = |column: ArrayRef| -> (Vec<Option<i64>>, u64) {
+            READ_ONE_BY_ONE.with(|texts| texts.set(0));
+            let out = character_length(&[column]).expect("lengths");
+            let read = READ_ONE_BY_ONE.with(std::cell::Cell::get);
+            let values = match out.as_any().downcast_ref::<Int32Array>() {
+                Some(small) => small.iter().map(|length| length.map(i64::from)).collect(),
+                None => {
+                    out.as_any().downcast_ref::<Int64Array>().expect("lengths").iter().collect()
+                }
+            };
+            (values, read)
+        };
+        let small: ArrayRef = Rc::new(StringArray::from(texts.to_vec()));
+        let large: ArrayRef = Rc::new(LargeStringArray::from(texts.to_vec()));
+        for column in [small, large] {
+            assert_eq!(lengths(Rc::clone(&column)), (wanted.to_vec(), 0));
+            // The rows 1 to 4 of the column: the offsets of a part start where the part does.
+            assert_eq!(lengths(column.slice(1, 4)), (wanted[1..5].to_vec(), 0));
+        }
+        let accented: ArrayRef = Rc::new(StringArray::from(vec![Some("josé"), None, Some("tv")]));
+        assert_eq!(lengths(accented), (vec![Some(4), None, Some(2)], 3));
     }
 
     #[test]
