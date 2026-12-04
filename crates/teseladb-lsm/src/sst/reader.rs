@@ -316,14 +316,27 @@ impl Table {
         (from, entry::logical(&self.last_keys[i]))
     }
 
-    /// Whether the file may hold a version of a logical key in `[lo, hi]`, from its index alone:
-    /// `false` is certain.
     /// The data blocks that may hold a version of a logical key in `[start, end)`: from the
     /// first whose last version is at or after `start` to the last that begins before `end`.
+    ///
+    /// The blocks begin in the order of their keys, so the one that begins at or after `end` is looked for by
+    /// halves. Looked for one by one from the first, a scan that reads a range in parts walked every block
+    /// still to read at each part, since each part asks from its start to the end of the range: 12.2 % of the
+    /// CPU of a filtered scan of ten million rows in 53 ranges, and the square of a range's blocks as it grows
+    /// (025 campaign, profiled pass `g9-all`).
     pub(crate) fn blocks_over(&self, start: &[u8], end: &[u8]) -> std::ops::Range<usize> {
         let Some(first) = self.find_block(&entry::first_version(start)) else { return 0..0 };
-        let past = (first..self.blocks()).find(|&k| self.block_span(k).0 >= end);
-        first..past.unwrap_or(self.blocks())
+        let (mut from, mut to) = (first, self.blocks());
+        while from < to {
+            let middle = from + (to - from) / 2;
+            span_asked();
+            if self.block_span(middle).0 < end {
+                from = middle + 1;
+            } else {
+                to = middle;
+            }
+        }
+        first..from
     }
 
     /// The bytes of the data blocks that may hold a version of a logical key in `[start, end)`
@@ -332,6 +345,8 @@ impl Table {
         self.blocks_over(start, end).map(|i| self.handle(i).len).sum()
     }
 
+    /// Whether the file may hold a version of a logical key in `[lo, hi]`, from its index alone:
+    /// `false` is certain.
     pub(crate) fn may_hold(&self, lo: &[u8], hi: &[u8]) -> bool {
         if self.props.hi.as_slice() < lo || hi < self.props.lo.as_slice() {
             return false;
@@ -444,6 +459,19 @@ impl Table {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// The blocks this thread's tables were asked where they begin to find the end of a span ([`span_asked`]).
+    static SPANS_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, a block asked where it begins while the blocks over a span are looked for.
+#[inline]
+fn span_asked() {
+    #[cfg(test)]
+    SPANS_ASKED.with(|blocks| blocks.set(blocks.get() + 1));
+}
+
+#[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_keys::Hlc;
@@ -540,6 +568,47 @@ mod tests {
         let key = entry::internal_key(b"k00250", Hlc { physical: 0, logical: 0 });
         let plain = t.last_keys.partition_point(|k| entry::compare(k, &key).is_lt());
         assert_eq!(t.find_block(&key), Some(plain));
+    }
+
+    /// The blocks over a span, looked for one by one, cost a scan in parts every block still to read at each
+    /// part. They are those the walk gave, found asking a few blocks where they begin.
+    #[test]
+    fn the_blocks_over_a_span_are_found_by_halves() {
+        let t = open(&numbered(20_000)).unwrap();
+        let blocks = t.blocks();
+        assert!(blocks > 200, "{blocks} blocks");
+        // The blocks from the first that may hold `start` to the one that begins at or after `end`, one by one.
+        let walked = |start: &[u8], end: &[u8]| {
+            let Some(first) = t.find_block(&entry::first_version(start)) else { return 0..0 };
+            let past = (first..blocks).find(|&k| t.block_span(k).0 >= end);
+            first..past.unwrap_or(blocks)
+        };
+        // As many halvings as find one block among all, and one more.
+        let most = u64::from(usize::BITS - blocks.leading_zeros()) + 1;
+        let spans: [(u64, u64); 12] = [
+            (0, 20_000_000),
+            (0, 1),
+            (0, 0),
+            (5_000, 5_000),
+            (7_000, 19_999_000),
+            (19_990_000, 30_000_000),
+            (25_000_000, 26_000_000),
+            (3_000, 4_000),
+            (100_500, 10_000_500),
+            (9_999_999, 10_000_001),
+            (12_345_678, 12_345_679),
+            (10_000_000, 3_000),
+        ];
+        for (start, end) in spans {
+            let (start, end) = (start.to_be_bytes(), end.to_be_bytes());
+            let before = SPANS_ASKED.with(std::cell::Cell::get);
+            let found = t.blocks_over(&start, &end);
+            let asked = SPANS_ASKED.with(std::cell::Cell::get) - before;
+            assert_eq!(found, walked(&start, &end), "{start:?} to {end:?}");
+            assert!(asked <= most, "{asked} blocks asked where they begin, {most} at most");
+        }
+        // The whole file, by its first key and one past its last.
+        assert_eq!(t.blocks_over(&0u64.to_be_bytes(), &u64::MAX.to_be_bytes()), 0..blocks);
     }
 
     #[test]
