@@ -213,7 +213,7 @@ fn errors_name_the_path_as_the_reference_does() {
         (
             one("t", ty("nope")),
             format!(
-                "{p}mappings.fields.t.type\" must be one of [autoEmbedVector, autocomplete, boolean, date, document, embeddedDocuments, geo, knnVector, number, objectId, string, token, uuid, vector]"
+                "{p}mappings.fields.t.type\" must be one of [autoEmbed, autoEmbedVector, autocomplete, boolean, date, document, embeddedDocuments, geo, knnVector, number, objectId, string, token, uuid, vector]"
             ),
         ),
         (
@@ -541,5 +541,456 @@ fn automatic_embedding_needs_a_service_this_engine_lacks() {
              (embedding service not configured).",
             teseladb_names::SEARCH_DEFAULT_EMBEDDING_MODEL
         )
+    );
+}
+
+// ---- 026 FR-029 and FR-030: the automatic embedding fields with TeselaDB's model catalog --------------------------
+
+use teseladb_names::{
+    MODEL_CROSS_ENCODER_EN_1, MODEL_DEFAULT, MODEL_ENCODER_EN_1, MODEL_ENCODER_EN_2,
+    MODEL_STATIC_MULTILINGUAL_1, PROVIDER_MODEL_GEN4,
+};
+
+const STATIC_DIMENSIONS: i32 = 256;
+const ENCODER_DIMENSIONS: i32 = 384;
+
+fn catalog_model(
+    name: &str,
+    level: ModelLevel,
+    kind: ModelKind,
+    state: ModelState,
+    dimensions: i64,
+    matryoshka: &[i64],
+) -> CatalogModel {
+    CatalogModel {
+        name: name.to_owned(),
+        level,
+        kind,
+        state,
+        dimensions,
+        matryoshka_dimensions: matryoshka.to_vec(),
+    }
+}
+
+/// A catalog with a static model, a ready encoder, an encoder still registering, a cross-encoder and, when the
+/// tenant has its provider, one of the provider's models.
+fn catalog(provider: bool) -> Vec<CatalogModel> {
+    let mut models = vec![
+        catalog_model(
+            MODEL_STATIC_MULTILINGUAL_1,
+            ModelLevel::Static,
+            ModelKind::Embedding,
+            ModelState::Ready,
+            i64::from(STATIC_DIMENSIONS),
+            &[64, 128],
+        ),
+        catalog_model(
+            MODEL_ENCODER_EN_1,
+            ModelLevel::Encoder,
+            ModelKind::Embedding,
+            ModelState::Ready,
+            i64::from(ENCODER_DIMENSIONS),
+            &[],
+        ),
+        catalog_model(
+            MODEL_ENCODER_EN_2,
+            ModelLevel::Encoder,
+            ModelKind::Embedding,
+            ModelState::Registering,
+            i64::from(ENCODER_DIMENSIONS),
+            &[],
+        ),
+        catalog_model(
+            MODEL_CROSS_ENCODER_EN_1,
+            ModelLevel::Encoder,
+            ModelKind::CrossEncoder,
+            ModelState::Ready,
+            1,
+            &[],
+        ),
+    ];
+    if provider {
+        models.push(catalog_model(
+            PROVIDER_MODEL_GEN4,
+            ModelLevel::Provider,
+            ModelKind::Embedding,
+            ModelState::Ready,
+            1024,
+            &[],
+        ));
+    }
+    models
+}
+
+/// The node's catalog, with inference threads and without encrypted fields.
+fn context<'a>(models: &'a [CatalogModel], encrypted: &'a [String]) -> EmbedContext<'a> {
+    EmbedContext {
+        models,
+        provider_configured: models.iter().any(|m| m.level == ModelLevel::Provider),
+        inference_threads: true,
+        encrypted_paths: encrypted,
+    }
+}
+
+fn auto_field(model: &str) -> Document {
+    Document::new()
+        .with("type", TYPE_AUTO_EMBED)
+        .with("path", "body")
+        .with("model", model)
+        .with("modality", MODALITY_TEXT)
+}
+
+fn vector_with(field: Document, ctx: &EmbedContext<'_>) -> Result<Document, DefinitionError> {
+    VectorDefinition::parse_with(&vector_def(vec![field]), ctx).map(|d| d.normalized())
+}
+
+fn invalid(message: &str) -> DefinitionError {
+    DefinitionError::Invalid(message.to_owned())
+}
+
+fn first_field(def: &Document) -> Document {
+    match def.get("fields") {
+        Some(Value::Array(items)) => match items.first() {
+            Some(Value::Document(d)) => d.clone(),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_catalog_model_fills_dimensions_similarity_and_float_quantization() {
+    let models = catalog(false);
+    let ctx = context(&models, &[]);
+    let got =
+        first_field(&vector_with(auto_field(MODEL_STATIC_MULTILINGUAL_1), &ctx).expect("valid"));
+    let want = auto_field(MODEL_STATIC_MULTILINGUAL_1)
+        .with("numDimensions", STATIC_DIMENSIONS)
+        .with("similarity", "dotProduct")
+        .with("quantization", Quantization::Float.name());
+    assert_eq!(got, want);
+    // The alias of the default model resolves to the model it names.
+    assert!(vector_with(auto_field(MODEL_DEFAULT), &ctx).is_ok());
+    // A Matryoshka dimension of the model is taken; one the model lacks is refused with the ones it has.
+    let short = auto_field(MODEL_STATIC_MULTILINGUAL_1).with("numDimensions", 128);
+    assert_eq!(
+        first_field(&vector_with(short, &ctx).expect("valid")).get("numDimensions"),
+        Some(&Value::Int32(128))
+    );
+    let wrong = auto_field(MODEL_STATIC_MULTILINGUAL_1).with("numDimensions", 100);
+    assert_eq!(
+        vector_with(wrong, &ctx),
+        Err(invalid(&format!(
+            "numDimensions 100 is not a dimension of embedding model {MODEL_STATIC_MULTILINGUAL_1}; it takes [64, 128, 256]"
+        )))
+    );
+}
+
+#[test]
+fn each_quantization_has_its_default_similarity_and_others_are_refused() {
+    let models = catalog(false);
+    let ctx = context(&models, &[]);
+    for (q, similarity) in [
+        (Quantization::Float, "dotProduct"),
+        (Quantization::Scalar, "dotProduct"),
+        (Quantization::Binary, "euclidean"),
+        (Quantization::BinaryNoRescore, "euclidean"),
+    ] {
+        let field = auto_field(MODEL_ENCODER_EN_1).with("quantization", q.name());
+        let got = first_field(&vector_with(field, &ctx).expect("valid"));
+        assert_eq!(got.get("similarity"), Some(&Value::from(similarity)), "{q:?}");
+        assert_eq!(got.get("quantization"), Some(&Value::from(q.name())), "{q:?}");
+    }
+    let given =
+        auto_field(MODEL_ENCODER_EN_1).with("quantization", "binary").with("similarity", "cosine");
+    let got = first_field(&vector_with(given, &ctx).expect("valid"));
+    assert_eq!(got.get("similarity"), Some(&Value::from("cosine")));
+    let p = "\"fields[0].";
+    let bad = auto_field(MODEL_ENCODER_EN_1).with("quantization", "none");
+    assert_eq!(
+        vector_with(bad, &ctx).expect_err("refused").message(""),
+        format!("{p}quantization\" must be one of [binary, binaryNoRescore, float, scalar]")
+    );
+    let bad = auto_field(MODEL_ENCODER_EN_1).with("similarity", "nope");
+    assert_eq!(
+        vector_with(bad, &ctx).expect_err("refused").message(""),
+        format!("{p}similarity\" must be one of [cosine, dotProduct, euclidean]")
+    );
+    let bad = auto_field(MODEL_ENCODER_EN_1).with("foo", 1);
+    assert_eq!(
+        vector_with(bad, &ctx).expect_err("refused").message(""),
+        "\"fields[0]\" unrecognized field \"foo\""
+    );
+}
+
+#[test]
+fn the_model_must_be_in_the_catalog_ready_and_an_embedding_model() {
+    let models = catalog(false);
+    let ctx = context(&models, &[]);
+    let missing = "teseladb/nope";
+    assert_eq!(
+        vector_with(auto_field(missing), &ctx),
+        Err(invalid(&format!("embedding model not found: {missing}")))
+    );
+    assert_eq!(
+        vector_with(auto_field("acme/own-model"), &ctx),
+        Err(invalid("embedding model not found: acme/own-model"))
+    );
+    assert_eq!(
+        vector_with(auto_field(MODEL_ENCODER_EN_2), &ctx),
+        Err(invalid(&format!(
+            "embedding model not ready: {MODEL_ENCODER_EN_2} is {}",
+            ModelState::Registering.name()
+        )))
+    );
+    assert_eq!(
+        vector_with(auto_field(MODEL_CROSS_ENCODER_EN_1), &ctx),
+        Err(invalid(&format!(
+            "embedding model kind mismatch: {MODEL_CROSS_ENCODER_EN_1} is {}",
+            ModelKind::CrossEncoder.name()
+        )))
+    );
+    // A model of tier 2 needs the cluster's inference threads; one of tier 1 does not.
+    let no_threads = EmbedContext { inference_threads: false, ..context(&models, &[]) };
+    assert_eq!(
+        vector_with(auto_field(MODEL_ENCODER_EN_1), &no_threads),
+        Err(invalid("no inference threads configured"))
+    );
+    assert!(vector_with(auto_field(MODEL_STATIC_MULTILINGUAL_1), &no_threads).is_ok());
+}
+
+#[test]
+fn a_provider_model_without_its_provider_is_refused_as_today_and_with_it_takes_its_dimensions() {
+    let models = catalog(false);
+    let ctx = context(&models, &[]);
+    // Without the provider: the reference search server's refusal, which `createSearchIndexes` answers with
+    // `BadValue` and `updateSearchIndex` takes, the index staying in `BUILDING` (011 T052).
+    assert_eq!(
+        vector_with(auto_field(PROVIDER_MODEL_GEN4), &ctx),
+        Err(DefinitionError::Unsupported(format!(
+            "CanonicalModel: {PROVIDER_MODEL_GEN4} not registered yet, supported models are: []"
+        )))
+    );
+    let text = Document::new()
+        .with("type", TYPE_TEXT)
+        .with("path", "body")
+        .with("model", PROVIDER_MODEL_GEN4);
+    assert!(matches!(vector_with(text, &ctx), Err(DefinitionError::Unsupported(_))));
+    let search = one(
+        "body",
+        ty(TYPE_AUTO_EMBED).with("model", PROVIDER_MODEL_GEN4).with("modality", MODALITY_TEXT),
+    );
+    assert!(matches!(Definition::parse_with(&search, &ctx), Err(DefinitionError::Unsupported(_))));
+    // With the provider: 1024 dimensions when none are given, one of those the documentation lists otherwise.
+    let models = catalog(true);
+    let ctx = context(&models, &[]);
+    let got = first_field(&vector_with(auto_field(PROVIDER_MODEL_GEN4), &ctx).expect("valid"));
+    assert_eq!(got.get("numDimensions"), Some(&Value::Int32(1024)));
+    let half = auto_field(PROVIDER_MODEL_GEN4).with("numDimensions", 512);
+    assert!(vector_with(half, &ctx).is_ok());
+    let odd = auto_field(PROVIDER_MODEL_GEN4).with("numDimensions", 300);
+    assert_eq!(
+        vector_with(odd, &ctx),
+        Err(invalid(&format!(
+            "numDimensions 300 is not a dimension of embedding model {PROVIDER_MODEL_GEN4}; it takes [256, 512, 1024, 2048]"
+        )))
+    );
+    // A name the configured provider does not have is not in the catalog.
+    assert_eq!(
+        vector_with(auto_field("provider-model-0"), &ctx),
+        Err(invalid("embedding model not found: provider-model-0"))
+    );
+}
+
+#[test]
+fn the_earlier_text_form_takes_a_catalog_model_or_the_default_one() {
+    let models = catalog(false);
+    let ctx = context(&models, &[]);
+    let text = Document::new()
+        .with("type", TYPE_TEXT)
+        .with("path", "body")
+        .with("model", MODEL_ENCODER_EN_1);
+    let got = first_field(&vector_with(text, &ctx).expect("valid"));
+    assert_eq!(got.get("type"), Some(&Value::from(TYPE_TEXT)));
+    assert_eq!(got.get("numDimensions"), Some(&Value::Int32(ENCODER_DIMENSIONS)));
+    assert_eq!(got.get("quantization"), Some(&Value::from(Quantization::Float.name())));
+    // Without `model`, the reference search server's default model, a provider's.
+    let bare = Document::new().with("type", TYPE_TEXT).with("path", "body");
+    assert_eq!(
+        vector_with(bare, &ctx),
+        Err(no_embedding_service(&[teseladb_names::SEARCH_DEFAULT_EMBEDDING_MODEL.to_owned()]))
+    );
+}
+
+#[test]
+fn an_encrypted_field_and_a_modality_other_than_text_are_refused() {
+    let models = catalog(false);
+    let encrypted = vec!["body".to_owned(), "secret".to_owned()];
+    let ctx = context(&models, &encrypted);
+    assert_eq!(
+        vector_with(auto_field(MODEL_STATIC_MULTILINGUAL_1), &ctx),
+        Err(invalid("cannot embed an encrypted field: body"))
+    );
+    let under = auto_field(MODEL_STATIC_MULTILINGUAL_1).with("path", "secret.text");
+    assert_eq!(
+        vector_with(under, &ctx),
+        Err(invalid("cannot embed an encrypted field: secret.text"))
+    );
+    let beside = auto_field(MODEL_STATIC_MULTILINGUAL_1).with("path", "bodyText");
+    assert!(vector_with(beside, &ctx).is_ok());
+    let search = one(
+        "body",
+        ty(TYPE_AUTO_EMBED)
+            .with("model", MODEL_STATIC_MULTILINGUAL_1)
+            .with("modality", MODALITY_TEXT),
+    );
+    assert_eq!(
+        Definition::parse_with(&search, &ctx),
+        Err(invalid("cannot embed an encrypted field: body"))
+    );
+    let ctx = context(&models, &[]);
+    let image = auto_field(MODEL_STATIC_MULTILINGUAL_1).with("modality", "image");
+    assert_eq!(
+        vector_with(image, &ctx).expect_err("refused").message(""),
+        "\"fields[0].modality\" must be one of [text]"
+    );
+}
+
+fn search_auto(model: &str) -> Document {
+    ty(TYPE_AUTO_EMBED).with("model", model).with("modality", MODALITY_TEXT)
+}
+
+fn search_error(def: &Document, ctx: &EmbedContext<'_>) -> String {
+    Definition::parse_with(def, ctx).expect_err("refused").message("")
+}
+
+#[test]
+fn an_auto_embed_field_of_a_search_index_embeds_the_field_it_is_mapped_to() {
+    let models = catalog(false);
+    let ctx = context(&models, &[]);
+    let def = one("body", search_auto(MODEL_STATIC_MULTILINGUAL_1));
+    let want = search_auto(MODEL_STATIC_MULTILINGUAL_1)
+        .with("numDimensions", STATIC_DIMENSIONS)
+        .with("similarity", "dotProduct")
+        .with("quantization", Quantization::Float.name());
+    let got = Definition::parse_with(&def, &ctx).expect("valid").normalized();
+    assert_eq!(got, normalized_fields(Document::new().with("body", want)));
+    // Beside a scalar type of the same path, and inside a `document` field with its dotted path.
+    let both = mappings(Document::new().with(
+        "body",
+        Value::Array(vec![search_auto(MODEL_STATIC_MULTILINGUAL_1).into(), ty("string").into()]),
+    ));
+    assert!(Definition::parse_with(&both, &ctx).is_ok());
+    let nested = one(
+        "a",
+        ty("document").with("fields", Document::new().with("b", search_auto(MODEL_ENCODER_EN_1))),
+    );
+    assert!(Definition::parse_with(&nested, &ctx).is_ok());
+    let encrypted = vec!["a.b".to_owned()];
+    assert_eq!(
+        Definition::parse_with(&nested, &context(&models, &encrypted)),
+        Err(invalid("cannot embed an encrypted field: a.b"))
+    );
+    // The earlier form names its source field.
+    let earlier = one(
+        "v",
+        ty(TYPE_AUTO_EMBED_VECTOR)
+            .with("model", MODEL_ENCODER_EN_1)
+            .with("modality", MODALITY_TEXT)
+            .with("sourceField", "body"),
+    );
+    assert!(Definition::parse_with(&earlier, &ctx).is_ok());
+    // The field types the mappings take now name `autoEmbed` first.
+    assert_eq!(fields::FIELD_TYPES[0], TYPE_AUTO_EMBED);
+}
+
+#[test]
+fn a_search_index_with_auto_embed_keeps_the_limits_of_the_type() {
+    let models = catalog(false);
+    let ctx = context(&models, &[]);
+    let auto = || search_auto(MODEL_STATIC_MULTILINGUAL_1);
+    // No `path`: the field's name is its source.
+    assert_eq!(
+        search_error(&one("body", auto().with("path", "x")), &ctx),
+        "\"mappings.fields.body\" unrecognized field \"path\""
+    );
+    // No dynamic mapping at any level.
+    let dynamic = Document::new().with(
+        "mappings",
+        Document::new().with("dynamic", true).with("fields", Document::new().with("body", auto())),
+    );
+    assert_eq!(
+        search_error(&dynamic, &ctx),
+        "\"mappings.dynamic\" must be false in an index with autoEmbed fields"
+    );
+    let inner = mappings(
+        Document::new().with("body", auto()).with("meta", ty("document").with("dynamic", true)),
+    );
+    assert_eq!(
+        search_error(&inner, &ctx),
+        "\"mappings.fields.meta.dynamic\" must be false in an index with autoEmbed fields"
+    );
+    // No `storedSource`.
+    let stored = one("body", auto()).with("storedSource", true);
+    assert_eq!(
+        search_error(&stored, &ctx),
+        "\"storedSource\" must not be set in an index with autoEmbed fields"
+    );
+    // Not inside `embeddedDocuments`.
+    let embedded =
+        one("items", ty("embeddedDocuments").with("fields", Document::new().with("text", auto())));
+    assert_eq!(
+        search_error(&embedded, &ctx),
+        "\"mappings.fields.items.fields.text\" autoEmbed must not be inside embeddedDocuments"
+    );
+    // Not in a type set.
+    let set = Document::new().with("name", "ts").with("types", Value::Array(vec![auto().into()]));
+    let in_set = one("t", ty("string")).with("typeSets", Value::Array(vec![set.into()]));
+    assert_eq!(
+        search_error(&in_set, &ctx),
+        "\"typeSets[0].types[0]\" autoEmbed must not be in a typeSet"
+    );
+    // One source path in one field only.
+    let twice = mappings(
+        Document::new().with("body", auto()).with(
+            "v",
+            ty(TYPE_AUTO_EMBED_VECTOR)
+                .with("model", MODEL_STATIC_MULTILINGUAL_1)
+                .with("modality", MODALITY_TEXT)
+                .with("sourceField", "body"),
+        ),
+    );
+    assert_eq!(
+        search_error(&twice, &ctx),
+        "\"mappings.fields.v\" source field body is embedded by another autoEmbed field"
+    );
+    // Not beside `document`, `embeddedDocuments` or `geo` on the same path.
+    for other in ["document", "embeddedDocuments", "geo"] {
+        let mixed = mappings(
+            Document::new().with("body", Value::Array(vec![auto().into(), ty(other).into()])),
+        );
+        assert_eq!(
+            search_error(&mixed, &ctx),
+            format!("\"mappings.fields.body\" autoEmbed must not be combined with {other}"),
+            "{other}"
+        );
+    }
+}
+
+#[test]
+fn without_the_catalog_an_auto_embed_field_of_a_search_index_needs_the_service() {
+    let def = one("body", search_auto(PROVIDER_MODEL_GEN4));
+    assert_eq!(
+        Definition::parse(&def),
+        Err(no_embedding_service(&[PROVIDER_MODEL_GEN4.to_owned()]))
+    );
+    let p = "\"userCommand.indexes[0].";
+    assert_eq!(
+        error(&one("body", ty(TYPE_AUTO_EMBED))),
+        format!("{p}mappings.fields.body.model\" is required")
+    );
+    assert_eq!(
+        error(&one("body", ty(TYPE_AUTO_EMBED).with("model", PROVIDER_MODEL_GEN4))),
+        format!("{p}mappings.fields.body.modality\" is required")
     );
 }
