@@ -1013,6 +1013,104 @@ fn take_bytes<T: ByteArrayType, IndexType: ArrowPrimitiveType, const VALIDATE_IN
     Ok(array)
 }
 
+/// A column of texts or binary values, with offsets of 32 bits, whose values are all of one length and none null:
+/// the codes of countries or currencies, a letter that stands for a segment. Its rows are taken without reading
+/// where each value starts, which their place says: the value of row `r` is the `len` bytes from `r` times `len`.
+/// A join that carried a text of one letter from a build side of a million rows read two offsets for each of ten
+/// million rows, and taking that text was 18.2 % of its CPU (025 campaign, profiled pass `g9-all`).
+#[derive(Debug, Clone)]
+pub struct OneLength {
+    array: ArrayRef,
+    len: usize,
+}
+
+impl OneLength {
+    /// `array` as such a column, when it is one: every one of its values is looked at once.
+    pub fn of(array: &ArrayRef) -> Option<Self> {
+        if array.null_count() > 0 || array.is_empty() {
+            return None;
+        }
+        let offsets: &[i32] = match array.data_type() {
+            DataType::Utf8 => array.as_string::<i32>().value_offsets(),
+            DataType::Binary => array.as_binary::<i32>().value_offsets(),
+            _ => return None,
+        };
+        let len = offsets[1] - offsets[0];
+        let same = offsets.windows(2).all(|pair| pair[1] - pair[0] == len);
+        same.then(|| Self { array: Rc::clone(array), len: len as usize })
+    }
+
+    /// The bytes of each of its values.
+    pub fn value_bytes(&self) -> usize {
+        self.len
+    }
+
+    /// The values `rows` of the column, in their order.
+    ///
+    /// # Errors
+    ///
+    /// A row the column does not have, or values of more than 2 GiB together.
+    pub fn take(&self, rows: &[u32]) -> Result<ArrayRef, ArrowError> {
+        Ok(match self.array.data_type() {
+            DataType::Utf8 => Rc::new(self.taken(self.array.as_string::<i32>(), rows)?),
+            _ => Rc::new(self.taken(self.array.as_binary::<i32>(), rows)?),
+        })
+    }
+
+    fn taken<T: ByteArrayType<Offset = i32>>(
+        &self,
+        array: &GenericByteArray<T>,
+        rows: &[u32],
+    ) -> Result<GenericByteArray<T>, ArrowError> {
+        let len = self.len;
+        if let Some(&most) = rows.iter().max()
+            && most as usize >= array.len()
+        {
+            return Err(ArrowError::ComputeError(format!(
+                "row {most} of a column of {} rows",
+                array.len()
+            )));
+        }
+        let total = rows
+            .len()
+            .checked_mul(len)
+            .filter(|&total| i32::try_from(total).is_ok())
+            .ok_or(ArrowError::OffsetOverflowError(usize::MAX))?;
+        let first = array.value_offsets()[0] as usize;
+        let values = &array.value_data()[first..];
+        let mut bytes: Vec<u8> = Vec::with_capacity(total);
+        match len {
+            0 => {}
+            1 => bytes.extend(rows.iter().map(|&row| values[row as usize])),
+            2 => gather::<2>(values, rows, &mut bytes),
+            3 => gather::<3>(values, rows, &mut bytes),
+            4 => gather::<4>(values, rows, &mut bytes),
+            8 => gather::<8>(values, rows, &mut bytes),
+            _ => {
+                for &row in rows {
+                    let at = row as usize * len;
+                    bytes.extend_from_slice(&values[at..at + len]);
+                }
+            }
+        }
+        let offsets: Vec<i32> = (0..=rows.len()).map(|at| (at * len) as i32).collect();
+        let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
+        // SAFETY: the offsets rise by `len` from zero to the length of `bytes`, `len` bytes for each row, and
+        // each value is a whole value of `array`, a value of its type: of texts, valid UTF-8 each.
+        Ok(unsafe { GenericByteArray::<T>::new_unchecked(offsets, bytes.into(), None) })
+    }
+}
+
+/// Appends to `bytes` the values `rows` of `values`, each of `N` bytes: a copy of a length known when the code
+/// is built, and no call for each.
+fn gather<const N: usize>(values: &[u8], rows: &[u32], bytes: &mut Vec<u8>) {
+    for &row in rows {
+        let at = row as usize * N;
+        let value: [u8; N] = values[at..at + N].try_into().unwrap_or([0; N]);
+        bytes.extend_from_slice(&value);
+    }
+}
+
 /// `take` implementation for byte view arrays
 fn take_byte_view<T: ByteViewType, IndexType: ArrowPrimitiveType, const VALIDATE_INDICES: bool>(
     array: &GenericByteViewArray<T>,
@@ -2449,6 +2547,45 @@ mod tests {
         assert_eq!(taken.as_string::<i32>(), &expected);
         // The three long ones: "c", the last value of its small column, has its sixteen bytes too.
         assert_eq!(COPIED_BY_LENGTH.with(std::cell::Cell::get), 3);
+    }
+
+    /// A column whose values are all of one length is taken by the place of each value, and gives what a take of
+    /// it gives: with values of no byte, of one, two, three, four, eight and twenty, a column cut from another, and
+    /// binary values. A column with a null, with values of two lengths, or of another type is not one.
+    #[test]
+    fn a_column_of_values_of_one_length_is_taken_by_the_place_of_each() {
+        let rows: Vec<u32> = (0..5_000_u32).map(|n| n.wrapping_mul(7_919) % 300).collect();
+        let indices = UInt32Array::from(rows.clone());
+        for len in [0, 1, 2, 3, 4, 8, 20] {
+            let texts: Vec<String> = (0..300)
+                .map(|n| {
+                    (0..len).map(|at| char::from(b'a' + ((n * 7 + at * 3) % 26) as u8)).collect()
+                })
+                .collect();
+            let column: ArrayRef = Rc::new(StringArray::from_iter_values(texts.iter()));
+            let one = OneLength::of(&column).expect("values of one length");
+            assert_eq!(one.value_bytes(), len);
+            assert_eq!(&one.take(&rows).unwrap(), &take(&column, &indices, None).unwrap(), "{len}");
+            // The same rows of the column from its tenth value on.
+            let cut = column.slice(10, 290);
+            let near: Vec<u32> = rows.iter().map(|row| row % 290).collect();
+            let one = OneLength::of(&cut).expect("values of one length");
+            let expected = take(&cut, &UInt32Array::from(near.clone()), None).unwrap();
+            assert_eq!(&one.take(&near).unwrap(), &expected, "{len}, cut");
+            assert!(one.take(&[290]).is_err(), "a row the column does not have");
+        }
+        let binary: ArrayRef =
+            Rc::new(BinaryArray::from_iter_values((0..300_u32).map(u32::to_le_bytes)));
+        let one = OneLength::of(&binary).expect("values of one length");
+        assert_eq!(&one.take(&rows).unwrap(), &take(&binary, &indices, None).unwrap());
+        let with_null: ArrayRef = Rc::new(StringArray::from(vec![Some("a"), None, Some("b")]));
+        let two_lengths: ArrayRef = Rc::new(StringArray::from(vec!["a", "bc", "d"]));
+        let numbers: ArrayRef = Rc::new(Int32Array::from(vec![1, 2, 3]));
+        let wide: ArrayRef = Rc::new(LargeStringArray::from(vec!["a", "b"]));
+        let none: ArrayRef = Rc::new(StringArray::from(Vec::<&str>::new()));
+        for other in [with_null, two_lengths, numbers, wide, none] {
+            assert!(OneLength::of(&other).is_none(), "{:?}", other.data_type());
+        }
     }
 
     #[test]

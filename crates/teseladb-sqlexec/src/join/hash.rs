@@ -921,6 +921,21 @@ fn parted(rows: usize) {
     let _ = rows;
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The build values this thread's joins took by their place in a column of one length ([`taken_by_place`]).
+    static BY_PLACE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, build values taken by their place in a column of values of one length.
+#[inline]
+fn taken_by_place(rows: usize) {
+    #[cfg(test)]
+    BY_PLACE.with(|values| values.set(values.get() + rows as u64));
+    #[cfg(not(test))]
+    let _ = rows;
+}
+
 /// Counts, in the tests, the probe rows a join keeps for their partitions until the probe side ends.
 #[inline]
 fn kept_for_later(rows: usize) {
@@ -1237,6 +1252,66 @@ mod tests {
         assert!(!asked.give_only(&[4]));
         assert!(asked.give_only(&[2]));
         assert!(!asked.give_only(&[1]));
+    }
+
+    /// A join through a direct table takes the texts of one length of its build side, the letter of a segment or
+    /// the code of a country, by the place of each: it reads no offset of the column. Read two offsets a row, the
+    /// text of one letter of a million build rows was 18.2 % of the CPU of a join of ten million rows (025
+    /// campaign, profiled pass `g9-all`).
+    #[test]
+    fn a_direct_join_takes_the_texts_of_one_length_of_its_build_side_by_their_place() {
+        use teseladb_columns::array::StringArray;
+
+        let left = Rc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let right = Rc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("segment", DataType::Utf8, true),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let keys: ArrayRef =
+            Rc::new(Int64Array::from_iter_values((0..9_000).map(|n| (n * 7_919) % 6_000)));
+        let probe = RecordBatch::try_new(Rc::clone(&left), vec![keys]).expect("a batch");
+        let ids: ArrayRef = Rc::new(Int64Array::from_iter_values(0..5_000));
+        let letter = |n: i64| char::from(b'a' + (n % 8) as u8).to_string();
+        let segments: ArrayRef = Rc::new(StringArray::from_iter_values((0..5_000).map(letter)));
+        let names: ArrayRef =
+            Rc::new(StringArray::from_iter_values((0..5_000).map(|n| format!("user {n}"))));
+        let build =
+            RecordBatch::try_new(Rc::clone(&right), vec![ids, segments, names]).expect("a batch");
+        let join = HashJoin::try_new(
+            JoinType::Inner,
+            Rc::clone(&left),
+            Rc::clone(&right),
+            vec![0],
+            vec![0],
+            BuildSide::Right,
+        )
+        .expect("a join");
+        let sides = vec![
+            Node::leaf(Box::new(BatchSource::new(left, vec![probe]))),
+            Node::leaf(Box::new(BatchSource::new(right, vec![build]))),
+        ];
+        let mut root = Node::new(Box::new(join), sides);
+        let env = StatementEnv::new(0, 42, MemoryAccount::new(usize::MAX));
+        BY_PLACE.with(|values| values.set(0));
+        let out = Driver::with_units(&env, 4_096).run(&mut root).expect("the run ends");
+        let mut pairs = 0;
+        for batch in &out {
+            let keys = batch.column(0).as_primitive::<Int64Type>();
+            let segments = batch.column(2).as_string::<i32>();
+            let names = batch.column(3).as_string::<i32>();
+            for row in 0..batch.num_rows() {
+                let key = keys.value(row);
+                assert_eq!(segments.value(row), letter(key));
+                assert_eq!(names.value(row), format!("user {key}"));
+                pairs += 1;
+            }
+        }
+        // Some five keys in six have a build row; each took its letter by its place, and its name by its
+        // offsets.
+        let found = (0..9_000_i64).filter(|n| (n * 7_919) % 6_000 < 5_000).count();
+        assert_eq!(pairs, found);
+        assert_eq!(BY_PLACE.with(std::cell::Cell::get), found as u64, "letters taken by place");
     }
 
     /// A probe row goes to a place of its own in the table of its partition. When the tables of the build side do

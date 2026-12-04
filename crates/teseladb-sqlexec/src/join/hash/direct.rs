@@ -12,6 +12,9 @@
 
 use std::collections::VecDeque;
 
+use teseladb_columns::compute::select::take::OneLength;
+use teseladb_columns::compute::take;
+
 use super::*;
 use crate::error::Invariant;
 
@@ -90,6 +93,9 @@ pub(super) struct Direct {
     pub(super) least: u64,
     pub(super) places: Vec<u32>,
     pub(super) build: RecordBatch,
+    /// For each column of `build` the join gives: the column as one of texts or binary values of one length,
+    /// when it is one ([`OneLength`]).
+    one_length: Vec<Option<OneLength>>,
 }
 
 impl HashJoin {
@@ -215,7 +221,15 @@ impl HashJoin {
             }
             self.buffers.count_batch(&build);
             self.together = None;
-            self.direct = Some(Direct { least: fill.least, places: fill.places, build });
+            // The columns of texts of one length, which the join then takes by the place of each value.
+            let one_length = build
+                .columns()
+                .iter()
+                .enumerate()
+                .map(|(at, column)| self.gives_build(at).then(|| OneLength::of(column)).flatten())
+                .collect();
+            self.direct =
+                Some(Direct { least: fill.least, places: fill.places, build, one_length });
             return Ok(Phase::Probe);
         };
         let left = batch.num_rows() - fill.row;
@@ -300,8 +314,22 @@ impl HashJoin {
                 *entry -= 1;
             }
             let entries = UInt32Array::from(entries);
-            let build_side =
-                self.taken(direct.build.columns(), &entries, |column| self.gives_build(column))?;
+            let build_side = direct
+                .build
+                .columns()
+                .iter()
+                .zip(&direct.one_length)
+                .enumerate()
+                .map(|(at, (column, one_length))| match (self.gives_build(at), one_length) {
+                    // A column the join does not give stays as it is, and is read by nothing.
+                    (false, _) => Ok(Rc::clone(column)),
+                    (true, Some(one_length)) => {
+                        taken_by_place(pairs);
+                        Ok(one_length.take(entries.values())?)
+                    }
+                    (true, None) => Ok(take(column.as_ref(), &entries, None)?),
+                })
+                .collect::<Result<Vec<_>>>()?;
             let out = self.give(probe_side, build_side, pairs)?;
             self.push_out(out)?;
         }
