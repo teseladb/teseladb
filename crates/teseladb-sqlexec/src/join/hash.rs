@@ -169,11 +169,15 @@ struct Part {
     probe_file: Option<SpillFile>,
     /// The build rows read back from the spill, gathered into whole batches.
     gather: Option<BatchCoalescer>,
+    /// The build rows kept in its batches that are not linked into its table yet.
+    unlinked: usize,
 }
 
 #[derive(Debug)]
 enum Phase {
     Build,
+    /// Links the build rows of the partitions in memory into their tables, a partition after another.
+    Linking(Linking),
     Probe,
     /// Gives the build rows without a match of the partitions in memory.
     Unmatched(usize),
@@ -185,6 +189,20 @@ enum Phase {
     Splitting(Box<Splitting>),
     Done,
 }
+
+/// Where the linking of the build side goes on: the partition, its batch and the row of the batch.
+#[derive(Debug, Default, Clone, Copy)]
+struct Linking {
+    index: usize,
+    batch: usize,
+    row: usize,
+}
+
+/// What a build row kept in memory will hold once it is linked, besides its columns: its place, its link and its
+/// mark (16 bytes, as [`HashJoin::held`] weighs them), and its slot of the table with its part of the free ones
+/// (48). The rows of a partition are linked when the build side is whole, and they count for the operator's limit
+/// from the moment they are kept; what the tables weigh in the end is weighed again as they are filled.
+const UNLINKED_BYTES: usize = 64;
 
 /// The hash join of a left input (0) and a right input (1).
 #[derive(Debug)]
@@ -579,15 +597,15 @@ impl HashJoin {
                             Some(batch) if batch.num_rows() == 0 => continue,
                             Some(batch) => self.pending = Some((batch, 0)),
                             None if input.is_finished(id) => {
-                                self.phase =
-                                    if building { Phase::Probe } else { Phase::Unmatched(0) };
                                 if building {
-                                    // The build side is whole: each partition keeps its rows in one batch, and
-                                    // the side's bounds go to the probe side's leaves.
+                                    // The build side is whole: each partition keeps its rows in one batch, the
+                                    // side's bounds go to the probe side's leaves, and the rows are linked into
+                                    // the tables, a partition after another.
                                     self.gather_build()?;
                                     self.send_bounds()?;
-                                    self.start_deferring(env);
+                                    self.phase = Phase::Linking(Linking::default());
                                 } else {
+                                    self.phase = Phase::Unmatched(0);
                                     self.join_deferred()?;
                                 }
                                 continue;
@@ -630,6 +648,26 @@ impl HashJoin {
                         self.defer(&slice, env)?;
                     } else if let Some(at) = self.probe(&slice, None, budget, None)? {
                         self.resume = Some((slice, None, at));
+                    }
+                }
+                Phase::Linking(at) => {
+                    let at = *at;
+                    if budget.is_exhausted() {
+                        return Ok(Step::Yield);
+                    }
+                    let next = self.link_some(at, budget)?;
+                    // A table weighs what its keys make it weigh: what passes the operator's limit goes to the
+                    // store, as while the side came, and the statement's memory is weighed at each partition.
+                    while self.held() > env.operator_memory_limit && self.spill_largest(env)? {}
+                    if next.is_none_or(|next| next.index != at.index) {
+                        self.relieve_statement(env)?;
+                    }
+                    match next {
+                        Some(next) => self.phase = Phase::Linking(next),
+                        None => {
+                            self.start_deferring(env);
+                            self.phase = Phase::Probe;
+                        }
                     }
                 }
                 Phase::Unmatched(index) => {
@@ -1005,6 +1043,7 @@ mod tests {
         let held = join.buffers.memory_usage();
 
         join.gather_build()?;
+        join.link_all()?;
 
         let mut seen = Vec::new();
         for part in &join.parts {
@@ -1037,6 +1076,64 @@ mod tests {
             join.take_part(index);
         }
         assert_eq!(join.buffers.memory_usage(), 0);
+        Ok(())
+    }
+
+    /// The build rows are linked into the tables once their side is whole, a partition after another and in the
+    /// rows each step pays for. Linked as they came, the rows of each batch went to the tables of all the
+    /// partitions, none of them in the cache: with five million build rows an insertion took 31 ns (example
+    /// `join_floor`).
+    #[test]
+    fn the_build_rows_are_linked_a_partition_after_another_once_their_side_is_whole() -> Result<()>
+    {
+        const ROWS: i64 = 20_000;
+        const PER_BATCH: i64 = 1_000;
+        const A_STEP: u64 = 100;
+        let schema = Rc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let mut join = HashJoin::try_new(
+            JoinType::Inner,
+            Rc::clone(&schema),
+            Rc::clone(&schema),
+            vec![0],
+            vec![0],
+            BuildSide::Right,
+        )?;
+        join.keyed = Some(Keyed::new(42));
+        for first in (0..ROWS).step_by(PER_BATCH as usize) {
+            let keys: ArrayRef = Rc::new(Int64Array::from_iter_values(first..first + PER_BATCH));
+            let batch = RecordBatch::try_new(Rc::clone(&schema), vec![keys]).expect("a batch");
+            join.add_build(&batch)?;
+        }
+        assert!(
+            join.parts.iter().all(|part| part.rows.is_empty()),
+            "no row is linked while its side comes"
+        );
+
+        join.gather_build()?;
+        let mut at = join.link_some(Linking::default(), &mut Budget::new(A_STEP))?;
+
+        // A step links the rows it pays for, of the first partition that has any.
+        let linked: Vec<usize> = join.parts.iter().map(|part| part.rows.len()).collect();
+        assert_eq!(linked.iter().sum::<usize>(), A_STEP as usize, "{linked:?}");
+        assert_eq!(linked.iter().filter(|&&rows| rows > 0).count(), 1, "{linked:?}");
+        let mut steps = 1;
+        while let Some(place) = at {
+            at = join.link_some(place, &mut Budget::new(A_STEP))?;
+            steps += 1;
+        }
+        assert!(steps >= ROWS as u64 / A_STEP, "{steps} steps");
+        let mut rows = 0;
+        for part in &join.parts {
+            assert_eq!(part.unlinked, 0);
+            assert_eq!(
+                part.rows.len(),
+                part.batches.iter().map(RecordBatch::num_rows).sum::<usize>()
+            );
+            // Each row is where its number says: the rows of a partition are linked in the order they came.
+            assert!(part.rows.iter().enumerate().all(|(entry, &place)| place == (0, entry as u32)));
+            rows += part.rows.len();
+        }
+        assert_eq!(rows, ROWS as usize, "every row once");
         Ok(())
     }
 
@@ -1074,6 +1171,7 @@ mod tests {
             join.add_build(&rows((first..(first + 7).min(BUILD)).collect()))?;
         }
         join.gather_build()?;
+        join.link_all()?;
         join.out = Some(BatchCoalescer::new(Rc::clone(&join.schema), 8192));
         // Two thousand rows with a match and a hundred without.
         let probe = rows((0..FOUND).chain(BUILD + 50..BUILD + 150).collect());
@@ -1119,6 +1217,7 @@ mod tests {
         )?;
         join.keyed = Some(Keyed::new(42));
         join.add_build(&batch)?;
+        join.link_all()?;
         let before = env.memory.used();
 
         join.hold_outside(&env);

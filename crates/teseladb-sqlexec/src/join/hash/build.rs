@@ -6,7 +6,8 @@ use super::*;
 impl HashJoin {
     /// Adds the rows of `batch` to the build side of their partitions, or to the files of the spilled ones.
     pub(super) fn add_build(&mut self, batch: &RecordBatch) -> Result<()> {
-        let (keys, hashes, valid) = self.keys_of(batch, self.build_keys())?;
+        // The keys say the partition of each row; the rows are linked into its table once the side is whole.
+        let (_, hashes, valid) = self.keys_of(batch, self.build_keys())?;
         if let Some((_, tracker)) = &mut self.bounds {
             let columns: Vec<ArrayRef> = match self.build {
                 BuildSide::Left => &self.left_keys,
@@ -46,47 +47,80 @@ impl HashJoin {
                 self.writer.gather(file, &bytes);
                 continue;
             }
-            let keys_of_part: Vec<(usize, u64, bool)> = rows
-                .iter()
-                .map(|&row| (row as usize, hashes[row as usize], valid[row as usize]))
-                .collect();
-            self.insert(index, slice, &keys, &keys_of_part);
+            self.keep(index, slice);
         }
         Ok(())
     }
 
-    fn insert(
-        &mut self,
-        index: usize,
-        slice: RecordBatch,
-        keys: &Rows,
-        rows: &[(usize, u64, bool)],
-    ) {
+    /// Keeps the build rows `slice` in partition `index`, not linked yet. Linked as they came, the rows of a batch
+    /// went to the tables of all the partitions, in use at once: with five million build rows an insertion took
+    /// 31 ns, 16 ns for each probe row of a join of ten million (example `join_floor`). They are linked when the
+    /// side is whole ([`HashJoin::link_some`]), each partition's against its table alone.
+    fn keep(&mut self, index: usize, slice: RecordBatch) {
         self.buffers.count_batch(&slice);
         let part = &mut self.parts[index];
-        let batch = part.batches.len() as u32;
         part.held += rows_bytes(&slice, 0, slice.num_rows());
+        part.unlinked += slice.num_rows();
         part.batches.push(slice);
-        self.link(index, keys, rows, |position| (batch, position as u32));
+    }
+
+    /// Links some of the build rows kept in memory into the table of their partition, from `at` on, as many as
+    /// the budget pays for; where the linking goes on, or `None` once every row is linked.
+    pub(super) fn link_some(
+        &mut self,
+        mut at: Linking,
+        budget: &mut Budget,
+    ) -> Result<Option<Linking>> {
+        loop {
+            let Some(part) = self.parts.get(at.index) else { return Ok(None) };
+            let batch = match part.batches.get(at.batch) {
+                Some(batch) if part.build_file.is_none() && part.unlinked > 0 => batch.clone(),
+                _ => {
+                    at = Linking { index: at.index + 1, batch: 0, row: 0 };
+                    continue;
+                }
+            };
+            let left = batch.num_rows() - at.row;
+            if left == 0 {
+                at = Linking { batch: at.batch + 1, row: 0, ..at };
+                continue;
+            }
+            let rows = left.min(usize::try_from(budget.remaining().max(1)).unwrap_or(usize::MAX));
+            let slice = batch.slice(at.row, rows);
+            let (keys, hashes, valid) = self.keys_of(&slice, self.build_keys())?;
+            let linked: Vec<(usize, u64, bool)> =
+                (0..rows).map(|row| (row, hashes[row], valid[row])).collect();
+            let (batch_index, first) = (at.batch as u32, at.row);
+            self.link(at.index, &keys, &linked, |position| {
+                (batch_index, (first + position) as u32)
+            });
+            self.parts[at.index].unlinked -= rows;
+            budget.charge_units(rows as u64);
+            return Ok(Some(Linking { row: at.row + rows, ..at }));
+        }
+    }
+
+    /// Links every build row kept in memory, whatever it costs.
+    #[cfg(test)]
+    pub(super) fn link_all(&mut self) -> Result<()> {
+        let mut at = Linking::default();
+        while let Some(next) = self.link_some(at, &mut Budget::unlimited())? {
+            at = next;
+        }
+        Ok(())
     }
 
     /// Gathers the build rows of each partition in memory into one batch, once the side is whole. The rows come in
     /// the batches of their input, each split among the partitions, so a partition holds thousands of batches of a
     /// few rows, and the output of every probe batch reads the list of all of them: a join of two large tables spent
-    /// 99 % of its time there (025 campaign, profiled pass j1-base). The rows keep their order, and the link of each
-    /// follows it to its place in the batch. A partition whose rows the links of one batch cannot number stays as it
-    /// is.
+    /// 99 % of its time there (025 campaign, profiled pass j1-base). The rows keep their order, and each is linked
+    /// after, where it is in the batch. A partition whose rows the links of one batch cannot number stays as it is.
     pub(super) fn gather_build(&mut self) -> Result<()> {
         for part in &mut self.parts {
             if part.batches.len() < 2 {
                 continue;
             }
-            let mut starts = Vec::with_capacity(part.batches.len());
-            let mut rows = 0_usize;
-            for batch in &part.batches {
-                starts.push(rows);
-                rows += batch.num_rows();
-            }
+            let rows: usize = part.batches.iter().map(RecordBatch::num_rows).sum();
             if u32::try_from(rows).is_err() {
                 continue;
             }
@@ -96,9 +130,6 @@ impl HashJoin {
             }
             self.buffers.count_batch(&gathered);
             part.batches = vec![gathered];
-            for place in &mut part.rows {
-                *place = (0, (starts[place.0 as usize] + place.1 as usize) as u32);
-            }
         }
         Ok(())
     }
@@ -163,10 +194,20 @@ impl HashJoin {
         let converter = &self.converter;
         let part = &mut self.parts[index];
         // A partition without rows takes the table its keys ask for: with them beside their chains when they are
-        // short and of one length.
-        if let (true, Some(bytes)) = (part.rows.is_empty(), self.inline) {
-            part.table = Table::Inline { table: HashTable::new(), bytes };
+        // short and of one length. The rows it is to link are known once the side is whole, and the table takes
+        // the room of all of them: grown as the rows came, it moved each entry once more.
+        if part.rows.is_empty() {
+            let room = part.unlinked;
+            part.table = match self.inline {
+                Some(bytes) => Table::Inline { table: HashTable::with_capacity(room), bytes },
+                None => Table::Kept(HashTable::with_capacity(room)),
+            };
+            part.rows.reserve(room);
+            part.next.reserve(room);
+            part.matched.reserve(room);
         }
+        // A table that keeps each key beside its chain reads none from the keys kept: they are not kept.
+        let kept_apart = !matches!(part.table, Table::Inline { .. });
         let stored = part.keys.get_or_insert_with(|| converter.empty_rows(0, 0));
         for (position, &(row, hash, valid)) in rows.iter().enumerate() {
             if let Some(&(_, ahead, _)) = rows.get(position + ASKED_AHEAD) {
@@ -174,7 +215,9 @@ impl HashJoin {
             }
             let entry = part.rows.len() as u32;
             part.rows.push(place(position));
-            stored.push(keys.row(row));
+            if kept_apart {
+                stored.push(keys.row(row));
+            }
             part.matched.push(false);
             if !valid {
                 part.next.push(NONE);
@@ -196,6 +239,7 @@ impl HashJoin {
                 .iter()
                 .map(|part| {
                     part.rows.len() * 16
+                        + part.unlinked * UNLINKED_BYTES
                         + part.keys.as_ref().map_or(0, Rows::size)
                         + part.table.allocated_bytes()
                 })
@@ -206,7 +250,7 @@ impl HashJoin {
     pub(super) fn spill_largest(&mut self, env: &StatementEnv) -> Result<bool> {
         let Some(index) = (0..FANOUT)
             .filter(|&index| {
-                self.parts[index].build_file.is_none() && !self.parts[index].rows.is_empty()
+                self.parts[index].build_file.is_none() && !self.parts[index].batches.is_empty()
             })
             .max_by_key(|&index| self.parts[index].held)
         else {
