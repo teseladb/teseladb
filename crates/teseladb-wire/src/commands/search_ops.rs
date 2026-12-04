@@ -23,7 +23,7 @@ use teseladb_hlc::Hlc;
 use teseladb_meta::catalog::{CollectionEntry, Namespace};
 use teseladb_meta::indexes::{SearchIndexEntry, SearchIndexKind};
 use teseladb_range::read::ReadConcern;
-use teseladb_search::definition::{Definition, VectorDefinition};
+use teseladb_search::definition::{AutoEmbedField, Definition, VectorDefinition};
 use teseladb_search::index::MemIndex;
 use teseladb_search::indexer::{Found, Indexer, SegmentFile};
 use teseladb_search::query::search::SearchError;
@@ -472,7 +472,9 @@ fn definition_of(
             (Segments::Search(Box::new(Indexer::new(def))), completed)
         }
         SearchIndexKind::VectorSearch => {
-            let def = VectorDefinition::parse(&raw).map_err(|e| query_error(e.message("")))?;
+            // As stored: the catalog checked its automatic embedding fields when it was stored,
+            // and a node without an embedding service would refuse them again (026 FR-030).
+            let def = VectorDefinition::read(&raw).map_err(|e| query_error(e.message("")))?;
             let completed = def.normalized();
             (Segments::Vector(VectorIndexer::new(def)), completed)
         }
@@ -1141,21 +1143,13 @@ fn vector_source<B: Backend + ?Sized>(
     spec: &Document,
 ) -> Result<Vec<Scored>, CommandError> {
     let mut query = VectorQuery::parse(spec).map_err(|e| query_error(e.0))?;
-    let Some((coll, view)) = target(backend, ns, true)? else { return Ok(Vec::new()) };
-    let entry = backend.search_indexes(coll.id)?.into_iter().find(|e| e.name == query.index);
-    let Some(entry) = entry else { return Ok(Vec::new()) };
-    if entry.kind == SearchIndexKind::Search {
-        return Err(query_error(vector_search::not_vector(&query.path).0));
-    }
-    if !serves(&entry, view.as_deref())? {
+    let Some((coll, view, entry)) = vector_index(backend, ns, &query)? else {
         return Ok(Vec::new());
-    }
+    };
     if let Some(text) = &query.text {
         // The text is embedded once here, with the model of the field it reads (026 FR-039).
-        let (raw, _) = split_definition(&entry.definition)?;
-        let def = VectorDefinition::read(&raw).map_err(|e| query_error(e.message("")))?;
-        let field = query.text_field(&def).map_err(|e| query_error(e.0))?;
-        query.vector = backend.embed_query(field, text)?;
+        let field = text_field(&entry, &query)?;
+        query.vector = backend.embed_query(&field, text)?;
     }
     let on_view = view.is_some();
     let found = with_index(backend, shared, ns, &coll, &entry, &[], |ix, stored| match ix {
@@ -1165,6 +1159,71 @@ fn vector_source<B: Backend + ?Sized>(
         Segments::Search(_) => Err(vector_search::not_vector(&query.path)),
     })?;
     found.map_err(|e: SearchError| query_error(e.0))
+}
+
+/// The index `$vectorSearch` `query` reads on `ns`, with its collection and the view the query
+/// runs on: `None` when the collection or the index is missing, or the index serves another view
+/// (the query finds nothing); an index of type `search` refuses it.
+fn vector_index<B: Backend + ?Sized>(
+    backend: &mut B,
+    ns: &Namespace,
+    query: &VectorQuery,
+) -> Result<Option<(CollectionEntry, Option<String>, SearchIndexEntry)>, CommandError> {
+    let Some((coll, view)) = target(backend, ns, true)? else { return Ok(None) };
+    let entry = backend.search_indexes(coll.id)?.into_iter().find(|e| e.name == query.index);
+    let Some(entry) = entry else { return Ok(None) };
+    if entry.kind == SearchIndexKind::Search {
+        return Err(query_error(vector_search::not_vector(&query.path).0));
+    }
+    if !serves(&entry, view.as_deref())? {
+        return Ok(None);
+    }
+    Ok(Some((coll, view, entry)))
+}
+
+/// The automatic embedding field of `entry` whose text a query with text reads (026 FR-038).
+fn text_field(
+    entry: &SearchIndexEntry,
+    query: &VectorQuery,
+) -> Result<AutoEmbedField, CommandError> {
+    let (raw, _) = split_definition(&entry.definition)?;
+    let def = VectorDefinition::read(&raw).map_err(|e| query_error(e.message("")))?;
+    query.text_field(&def).cloned().map_err(|e| query_error(e.0))
+}
+
+/// What `explain` shows of the embedding of the query text of `$vectorSearch` `spec` on `ns` (026
+/// FR-046, 010 `contracts/explain-format.md`): `{model}`, the catalog's model of the field the
+/// text reads, and with `run` (`executionStats` or `allPlansExecution`) the text embedded once
+/// more, as the query embeds it, with `millis` (the time it took), `cacheHit` and
+/// `passagesScored`, one `{range, passages}` per range of the index. Without `run` the text is
+/// not embedded: no provider receives it and no token is spent. `None` for a query without text,
+/// or one the run finds nothing for or refuses with its own error.
+///
+/// Until the query cache (026 T103) answers, every embedding misses it: `cacheHit` is `false`.
+/// Until the passages of phase 2 (026 T131, T134) score passages instead of documents, no range
+/// has a passage to count: `passagesScored` is empty.
+pub fn explained_embedding<B: Backend + ?Sized>(
+    backend: &mut B,
+    ns: &Namespace,
+    spec: &Document,
+    run: bool,
+) -> Result<Option<Document>, CommandError> {
+    let Ok(query) = VectorQuery::parse(spec) else { return Ok(None) };
+    let Some(text) = &query.text else { return Ok(None) };
+    let Some((_, _, entry)) = vector_index(backend, ns, &query).ok().flatten() else {
+        return Ok(None);
+    };
+    let Ok(field) = text_field(&entry, &query) else { return Ok(None) };
+    let mut shown = Document::new().with("model", field.catalog_name());
+    if run {
+        let start = backend.now_micros();
+        backend.embed_query(&field, text)?;
+        let millis = backend.now_micros().saturating_sub(start) / 1000;
+        shown.push("millis", Value::Int64(i64::try_from(millis).unwrap_or(i64::MAX)));
+        shown.push("cacheHit", false);
+        shown.push("passagesScored", Value::Array(Vec::new()));
+    }
+    Ok(Some(shown))
 }
 
 /// The documents found, with their score as metadata `name` and their sequence token.

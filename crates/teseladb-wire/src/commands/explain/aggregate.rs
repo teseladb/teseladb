@@ -20,7 +20,7 @@ use teseladb_meta::catalog::{CollectionEntry, Namespace};
 
 use super::super::mutation::from_mql;
 use super::super::query::check_filter;
-use super::super::{Backend, Ctx, names};
+use super::super::{Backend, Ctx, names, search_ops};
 use super::forms::{fill_values, off, project, unset_projection};
 use super::moves::{rename_of, split_before};
 use super::steps::{Kind, Lookup, Step, UnionWith, Window, docs};
@@ -378,6 +378,13 @@ pub(super) fn aggregate<B: Backend + ?Sized>(
         let mut next = last;
         for (d, span) in remaining {
             let mut d = d;
+            if let Some(Value::Document(spec)) = d.get("$vectorSearch").cloned() {
+                // The query text's model and, run, its embedding (026 FR-046).
+                let shown = search_ops::explained_embedding(&mut *ctx.backend, ns, &spec, run)?;
+                if let Some(shown) = shown {
+                    d.push("embedding", shown);
+                }
+            }
             if run {
                 let before = upto.clone();
                 upto.extend(docs(&steps[next..next + span]));

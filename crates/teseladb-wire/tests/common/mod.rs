@@ -369,6 +369,9 @@ pub struct Mem {
     pub embed_catalog: teseladb_wire::commands::search_indexes::EmbedCatalog,
     /// The query texts asked to be embedded, with their model (026 FR-039).
     pub embedded: Vec<(String, String)>,
+    /// What an embedding of a query text answers on a node with an embedder: the vector and the
+    /// milliseconds the clock moves while it embeds. `None`: the node has no embedder.
+    pub embed_answer: Option<(Vec<f32>, u64)>,
 }
 
 /// The error of the test node, which has no embedder, to a query text.
@@ -1111,7 +1114,11 @@ impl Backend for Mem {
         query: &teseladb_search::query::vector_search::QueryText,
     ) -> Result<Vec<f32>, CommandError> {
         self.embedded.push((field.model.clone(), query.text.clone()));
-        Err(CommandError::new(teseladb_wire::error::INTERNAL_ERROR, NO_EMBEDDER))
+        let Some((vector, ms)) = self.embed_answer.clone() else {
+            return Err(CommandError::new(teseladb_wire::error::INTERNAL_ERROR, NO_EMBEDDER));
+        };
+        self.mono = Some(self.mono.unwrap_or(self.now).saturating_add(ms));
+        Ok(vector)
     }
 
     fn archive_state(&mut self, collection: u32) -> Option<teseladb_meta::archive::ArchiveState> {
