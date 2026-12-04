@@ -4,7 +4,7 @@
 //! Opening needs two reads: the last page (footer) and the bytes from the filter to the end.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use teseladb_crypto::at_rest::{FileKey, KeyRing};
 use teseladb_types::Bytes;
@@ -58,6 +58,9 @@ pub struct Table {
     pub(crate) columns: Option<Box<[Option<ColumnEntry>]>>,
     /// The pieces of 025 FR-058 its column blocks use.
     pub(crate) column_pieces: teseladb_keys::columns::Pieces,
+    /// The bytes of its data blocks with those of its value files ([`Table::bytes_with_values`]), added up the
+    /// first time they are asked for: a file never changes.
+    bytes_with_values: OnceLock<u64>,
 }
 
 /// The slots of the cache and of the reads that stand for column blocks: data block `i`'s column
@@ -237,6 +240,7 @@ impl Table {
             key,
             dict,
             written: BlockStats::default(),
+            bytes_with_values: OnceLock::new(),
             history: None,
             values: Vec::new(),
         })
@@ -273,6 +277,19 @@ impl Table {
         self.index_entries().map(move |(k, len)| {
             let share = u128::from(values) * u128::from(len) / u128::from(blocks.max(1));
             (k, len + share as u64)
+        })
+    }
+
+    /// The bytes of every data block of the file with those it keeps in value files: the sum of
+    /// [`Table::index_entries_with_values`], added up once and kept. A range asks the bound of its size every
+    /// second, of every file that overlaps it, and each asking added up the blocks of the whole file again: with
+    /// sixty ranges over a file of ten million documents, 12 ms of the core's thread every second, 1.1 % of its
+    /// CPU, which a statement in hand waited for (025 campaign, profiled pass `o9-all`: one run in ten of a
+    /// statement of 60 ms took 12 ms more, a second apart).
+    pub(crate) fn bytes_with_values(&self) -> u64 {
+        *self.bytes_with_values.get_or_init(|| {
+            blocks_added_up(self.blocks());
+            self.index_entries_with_values().map(|(_, len)| len).sum()
         })
     }
 
@@ -464,6 +481,19 @@ thread_local! {
     static SPANS_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The data blocks this thread's tables added up for their bytes ([`blocks_added_up`]).
+    static BLOCKS_ADDED_UP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, the data blocks of a file whose bytes were added up.
+#[inline]
+fn blocks_added_up(_blocks: usize) {
+    #[cfg(test)]
+    BLOCKS_ADDED_UP.with(|blocks| blocks.set(blocks.get() + _blocks as u64));
+}
+
 /// Counts, in the tests, a block asked where it begins while the blocks over a span are looked for.
 #[inline]
 fn span_asked() {
@@ -609,6 +639,25 @@ mod tests {
         }
         // The whole file, by its first key and one past its last.
         assert_eq!(t.blocks_over(&0u64.to_be_bytes(), &u64::MAX.to_be_bytes()), 0..blocks);
+    }
+
+    /// The bytes of a file are added up once, however many times they are asked for: a range asks every
+    /// second, of each of its files.
+    #[test]
+    fn the_bytes_of_a_file_are_added_up_once() {
+        let t = open(&numbered(20_000)).unwrap();
+        let blocks = t.blocks() as u64;
+        let whole: u64 = t.index_entries_with_values().map(|(_, len)| len).sum();
+        assert!(whole > 0);
+        BLOCKS_ADDED_UP.with(|added| added.set(0));
+        for _ in 0..60 {
+            assert_eq!(t.bytes_with_values(), whole);
+        }
+        assert_eq!(
+            BLOCKS_ADDED_UP.with(std::cell::Cell::get),
+            blocks,
+            "blocks added up for sixty askings"
+        );
     }
 
     #[test]
