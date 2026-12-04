@@ -125,7 +125,8 @@ expect_gates() { # <task> <wanted call>...
   done
 }
 expect_gates T053 "fetch-pinned.sh scripts/runtime-origin.sha256" "fetch-pinned.sh scripts/embed-weights.sha256" \
-  "check-embed-import.sh" "check-runtime-import.sh" "check-traceability.sh"
+  "fetch-pinned.sh scripts/embed-exported.sha256" "check-embed-import.sh" "check-runtime-import.sh" \
+  "check-traceability.sh"
 expect_gates T143 "cargo run -q --offline --release -p teseladb-sim -- --seeds 500 --workload embed"
 expect_gates T166 "check-sql-import.sh" "cargo run -q --offline --release -p teseladb-sim -- --seeds 500 --workload sql"
 expect_gates T206 "tlc.sh spec/tla/EmbedDerived.tla" \

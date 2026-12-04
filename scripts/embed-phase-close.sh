@@ -6,7 +6,8 @@
 # Every phase runs the format, the lints and tests of the crates it touched (those of the logic crates on the host and
 # on x86_64, those of the Linux-only crates on the Linux kernel), scripts/check-deps.sh, the check of other products'
 # names and the traceability of the specifications; then its own gates:
-#   phase0  the pinned original of the graph executor and the pinned weights, both inventories of brought code;
+#   phase0  the pinned original of the graph executor, the pinned weights and the pinned exported sparse graphs
+#           (scripts/embed-exported.sha256, from teseladb-compat), both inventories of brought code;
 #   phase1  Miri on the embeddings, the inventory of brought code, 500 seeds of the simulator's `embed` workload;
 #   phase2  500 seeds of `embed`, chunking included;
 #   phase3  scripts/check-sql-import.sh, 500 seeds of `sql`;
@@ -117,6 +118,7 @@ case $PHASE in
   phase0)
     gate runtime-origin scripts/fetch-pinned.sh scripts/runtime-origin.sha256
     gate embed-weights scripts/fetch-pinned.sh scripts/embed-weights.sha256
+    gate embed-exported scripts/fetch-pinned.sh scripts/embed-exported.sha256
     gate embed-import scripts/check-embed-import.sh
     gate runtime-import scripts/check-runtime-import.sh
     ;;
