@@ -18,6 +18,7 @@ use crate::command::snapshot_codec::{
 use crate::command::{Group0Command, NodeAddrs, NodeState};
 use crate::ddl_log::{DdlChange, DdlLog};
 use crate::descriptors::RangeIndex;
+use crate::embedding_models::{EmbeddingModels, ModelError, ModelKey, StateChange};
 use crate::enroll_tokens::{EnrollTokens, TokenError};
 use crate::indexes::{IndexEntry, Indexes};
 use crate::meta2::{Meta1, Meta2Range};
@@ -26,7 +27,10 @@ use crate::security::{Principal, Security, SecurityError};
 use crate::tenants::Tenants;
 
 /// Version of the snapshot format (20: when each range was last split or moved, 018 FR-017).
-pub const SNAPSHOT_VERSION: u8 = 28;
+pub const SNAPSHOT_VERSION: u8 = 29;
+/// The snapshot before the catalog of embedding models of 026 (04-12-2026, FR-011), still read and written while
+/// some node runs it: the cluster has no model, and kinds 57 and 58 are refused.
+pub const SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS: u8 = 28;
 /// The snapshot before the target cores of splits (02-12-2026, 007 FR-040), still read and
 /// written while some node runs it: no split names one, and `SplitRangeTo` (kind 36) is refused.
 pub const SNAPSHOT_VERSION_WITHOUT_SPLIT_CORES: u8 = 27;
@@ -227,6 +231,8 @@ pub enum Group0Error {
     /// An entry some node that is not removed does not read yet: it waits until every node runs
     /// the version that brought it (007 FR-027).
     NotEveryNodeRunsIt,
+    /// The catalog of embedding models refused the change (026 FR-011).
+    EmbeddingModel(ModelError),
 }
 
 /// Result of applying a Group 0 command.
@@ -316,6 +322,9 @@ pub struct Group0Sm {
     /// The index of the last change of the secondary indexes of each collection this node applied (009 FR-006), boxed
     /// for the same reason.
     pub index_changes: Box<IndexChanges>,
+    /// The catalog of embedding models with what each node announces of its inference (026 FR-011), boxed for the
+    /// same reason.
+    pub embedding_models: Box<EmbeddingModels>,
 }
 
 /// The Group 0 index of the last change of the secondary indexes of each collection that this node applied since it
@@ -636,6 +645,24 @@ impl Group0Sm {
         Ok(Group0Result::Ok)
     }
 
+    /// The nodes that are not removed, whose announcements the catalog of embedding models reads (026 FR-012).
+    fn live_nodes(&self) -> Vec<NodeId> {
+        self.nodes.values().filter(|n| n.state != NodeState::Removed).map(|n| n.id).collect()
+    }
+
+    /// `SetEmbeddingModelState` (kind 58) of `model`.
+    fn set_model_state(
+        &mut self,
+        model: &ModelKey,
+        change: StateChange,
+    ) -> Result<Group0Result, Group0Error> {
+        let live = self.live_nodes();
+        self.embedding_models
+            .set_state(model, change, &live)
+            .map(|()| Group0Result::Ok)
+            .map_err(Group0Error::EmbeddingModel)
+    }
+
     /// `CreateTenant`: a valid name no tenant has, with the next number.
     fn create_tenant(&mut self, name: &str) -> Result<Group0Result, Group0Error> {
         if !crate::tenants::valid_name(name) {
@@ -706,6 +733,10 @@ impl Group0Sm {
             Group0Command::SetNodeState { node, state } => match self.nodes.get_mut(node) {
                 Some(n) => {
                     n.state = *state;
+                    // A removed node's inference holds no model back (026 FR-012).
+                    if *state == NodeState::Removed {
+                        self.embedding_models.forget(*node);
+                    }
                     Ok(Group0Result::Ok)
                 }
                 None => Err(Group0Error::NoSuchNode),
@@ -786,9 +817,29 @@ impl Group0Sm {
             }
             // A node of format 27 does not decode it (007 FR-027): its proposer asks first.
             Group0Command::SplitRangeTo { .. }
+                if !crate::node_versions::all_run(
+                    self,
+                    SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS,
+                ) =>
+            {
+                Err(Group0Error::NotEveryNodeRunsIt)
+            }
+            // A node of format 28 does not decode kinds 57 and 58 (026 FR-012): their proposer asks first.
+            Group0Command::RegisterEmbeddingModel(_)
+            | Group0Command::SetEmbeddingModelState { .. }
                 if !crate::node_versions::all_run(self, SNAPSHOT_VERSION) =>
             {
                 Err(Group0Error::NotEveryNodeRunsIt)
+            }
+            Group0Command::RegisterEmbeddingModel(entry) => {
+                let live = self.live_nodes();
+                self.embedding_models
+                    .register(entry, &live)
+                    .map(|()| Group0Result::Ok)
+                    .map_err(Group0Error::EmbeddingModel)
+            }
+            Group0Command::SetEmbeddingModelState { model, change } => {
+                self.set_model_state(model, *change)
             }
             Group0Command::SplitRangeTo { group, at, core } => {
                 let capped = self.capped_collections();
@@ -1079,6 +1130,9 @@ impl Group0Sm {
                 e.u64(g.0).u16(*core);
             }
         }
+        if version > SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS {
+            self.embedding_models.encode(&mut e);
+        }
         e.finish()
     }
 
@@ -1208,6 +1262,9 @@ impl Group0Sm {
             for _ in 0..n {
                 sm.split_cores.insert(GroupId(d.u64()?), d.u16()?);
             }
+        }
+        if version > SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS {
+            sm.embedding_models = Box::new(EmbeddingModels::decode(&mut d)?);
         }
         d.finish()?;
         Ok(sm)

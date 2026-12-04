@@ -5,6 +5,7 @@ use teseladb_types::{DecodeError, Decoder, Encoder, GroupId, NodeId};
 
 use crate::catalog::CatalogCommand;
 use crate::clustertime_keys::SealedKey;
+use crate::embedding_models::{ModelEntry, ModelKey, StateChange};
 use crate::enroll_tokens::{
     EnrollToken, SECRET_HASH_LEN, TOKEN_ID_LEN, decode_token, decode_use, encode_token,
 };
@@ -93,6 +94,10 @@ pub mod kind {
     pub const SET_TENANT_SUSPENDED: u16 = 55;
     /// [`super::Group0Command::SetTenantAccess`].
     pub const SET_TENANT_ACCESS: u16 = 56;
+    /// [`super::Group0Command::RegisterEmbeddingModel`].
+    pub const REGISTER_EMBEDDING_MODEL: u16 = 57;
+    /// [`super::Group0Command::SetEmbeddingModelState`].
+    pub const SET_EMBEDDING_MODEL_STATE: u16 = 58;
 }
 
 /// Addresses, name and cores of a node.
@@ -437,6 +442,16 @@ pub enum Group0Command {
         /// The CIDR blocks.
         sources: Vec<String>,
     },
+    /// Adds a model to the catalog of embedding models (026 FR-011, kind 57): a built-in one `READY`, a loaded or
+    /// custom one `REGISTERING` ([`crate::embedding_models::EmbeddingModels::register`]).
+    RegisterEmbeddingModel(Box<ModelEntry>),
+    /// Changes the state of a model of the catalog, its departure included (026 FR-014, FR-015, kind 58).
+    SetEmbeddingModelState {
+        /// The model.
+        model: ModelKey,
+        /// The change.
+        change: StateChange,
+    },
 }
 
 /// A setting of [`Group0Command::SetSettings`].
@@ -549,6 +564,8 @@ impl Group0Command {
             Group0Command::SetTenantLimits { .. } => kind::SET_TENANT_LIMITS,
             Group0Command::SetTenantSuspended { .. } => kind::SET_TENANT_SUSPENDED,
             Group0Command::SetTenantAccess { .. } => kind::SET_TENANT_ACCESS,
+            Group0Command::RegisterEmbeddingModel(_) => kind::REGISTER_EMBEDDING_MODEL,
+            Group0Command::SetEmbeddingModelState { .. } => kind::SET_EMBEDDING_MODEL_STATE,
         }
     }
 
@@ -628,6 +645,12 @@ impl Group0Command {
             }
             Group0Command::Catalog(c) => c.encode(&mut e),
             Group0Command::Indexes(c) => c.encode(&mut e),
+            Group0Command::RegisterEmbeddingModel(m) => {
+                crate::embedding_models::put_entry(&mut e, m)
+            }
+            Group0Command::SetEmbeddingModelState { model, change } => {
+                crate::embedding_models::put_change(&mut e, model, *change);
+            }
             Group0Command::HandoffMeta2 { ranges } => {
                 e.var(ranges.len() as u64);
                 for r in ranges {
@@ -822,6 +845,13 @@ impl Group0Command {
             }
             kind::CATALOG => Group0Command::Catalog(CatalogCommand::decode(&mut d)?),
             kind::INDEXES => Group0Command::Indexes(IndexCommand::decode(&mut d)?),
+            kind::REGISTER_EMBEDDING_MODEL => Group0Command::RegisterEmbeddingModel(Box::new(
+                crate::embedding_models::get_entry(&mut d)?,
+            )),
+            kind::SET_EMBEDDING_MODEL_STATE => {
+                let (model, change) = crate::embedding_models::get_change(&mut d)?;
+                Group0Command::SetEmbeddingModelState { model, change }
+            }
             kind::SECURITY => Group0Command::Security(decode_ops(&mut d)?),
             kind::ADD_CLUSTER_TIME_KEY => Group0Command::AddClusterTimeKey {
                 key: SealedKey::decode(&mut d)?,

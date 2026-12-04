@@ -12,8 +12,9 @@ use crate::command::{Group0Command, NodeState, RestoredSecurity};
 use crate::group0::{
     Group0Sm, SNAPSHOT_VERSION, SNAPSHOT_VERSION_WITHOUT_ARCHIVE,
     SNAPSHOT_VERSION_WITHOUT_ARCHIVE_KEYS, SNAPSHOT_VERSION_WITHOUT_DB_MARKS,
-    SNAPSHOT_VERSION_WITHOUT_DROPPED_AT, SNAPSHOT_VERSION_WITHOUT_NODE_VOTING,
-    SNAPSHOT_VERSION_WITHOUT_SPLIT_CORES, SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS,
+    SNAPSHOT_VERSION_WITHOUT_DROPPED_AT, SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS,
+    SNAPSHOT_VERSION_WITHOUT_NODE_VOTING, SNAPSHOT_VERSION_WITHOUT_SPLIT_CORES,
+    SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS,
 };
 use crate::tenants::TenantLimits;
 
@@ -139,8 +140,13 @@ pub fn all_read_entry(sm: &Group0Sm, cmd: &Group0Command) -> bool {
         // Kind 34 came with format 25, kind 35 with format 26.
         Group0Command::SetNodeVoting { .. } => all_run(sm, SNAPSHOT_VERSION_WITHOUT_ARCHIVE_KEYS),
         Group0Command::ArchiveKey { .. } => all_run(sm, SNAPSHOT_VERSION_WITHOUT_DROPPED_AT),
-        // Kind 36 came with format 28 (007 FR-040).
-        Group0Command::SplitRangeTo { .. } => all_run(sm, SNAPSHOT_VERSION),
+        // Kind 36 came with format 28 (007 FR-040), kinds 57 and 58 with format 29 (026 FR-011).
+        Group0Command::SplitRangeTo { .. } => {
+            all_run(sm, SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS)
+        }
+        Group0Command::RegisterEmbeddingModel(_) | Group0Command::SetEmbeddingModelState { .. } => {
+            all_run(sm, SNAPSHOT_VERSION)
+        }
         // The limits' last byte was a `bool`: the archive and SQL switches give it values a node
         // of the version before refuses.
         Group0Command::SetTenantLimits { limits, .. } if switched(limits) => {
