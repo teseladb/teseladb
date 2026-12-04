@@ -169,12 +169,16 @@ impl SearchModelPin {
     }
 
     /// The model of `models` the index pins, with what the catalog keeps of the pin (026 FR-017): the model has to be
-    /// `READY`, with the SHA-256 and tokenizer version the definition fixes ([`ModelError::ShaMismatch`] otherwise).
+    /// `READY`, with the SHA-256 ([`ModelError::ShaMismatch`] otherwise) and the tokenizer version
+    /// ([`ModelError::TokenizerMismatch`] otherwise) the definition fixes.
     pub fn check(&self, models: &EmbeddingModels) -> Result<(ModelKey, IndexPin), ModelError> {
         let key = ModelKey { name: self.name.clone(), version: self.version };
         let e = models.get(&key).ok_or(ModelError::NotFound)?;
-        if e.sha256 != self.sha256 || e.tokenizer_version != self.tokenizer_version {
+        if e.sha256 != self.sha256 {
             return Err(ModelError::ShaMismatch);
+        }
+        if e.tokenizer_version != self.tokenizer_version {
+            return Err(ModelError::TokenizerMismatch);
         }
         if e.state != ModelState::Ready {
             return Err(ModelError::NotReady);

@@ -199,12 +199,17 @@ fn an_index_is_not_created_with_a_model_it_cannot_pin() {
     let missing = SearchModelPin { version: 2, ..pin(FIRST) };
     for (bad, why) in [
         (other_sha, ModelError::ShaMismatch),
-        (other_tokenizer, ModelError::ShaMismatch),
+        (other_tokenizer, ModelError::TokenizerMismatch),
         (missing, ModelError::NotFound),
     ] {
         assert_eq!(sm.apply_command(8, &create(c, Some(bad))), refused(why));
         assert!(sm.indexes.search.is_empty(), "no index without its pin");
     }
+    // A tokenizer that does not match has a code of its own, after those of before.
+    assert_eq!(ModelError::TokenizerMismatch.code(), 16);
+    assert_eq!(ModelError::ALL[16], ModelError::TokenizerMismatch);
+    let codes: BTreeSet<u8> = ModelError::ALL.iter().map(|e| e.code()).collect();
+    assert_eq!(codes.len(), ModelError::ALL.len());
     let retire =
         Group0Command::SetEmbeddingModelState { model: key(SECOND), change: StateChange::Retiring };
     assert_eq!(sm.apply_command(9, &retire), Group0Result::Ok);
