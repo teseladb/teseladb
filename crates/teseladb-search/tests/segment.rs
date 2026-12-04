@@ -130,6 +130,7 @@ fn a_merge_drops_deletions_below_the_threshold_and_the_manifest_records_it() {
             range: GroupId(4),
             index: "default".into(),
             applied_index,
+            model: None,
         }]));
     }
     // a1 deleted at 5 (below the threshold of 8), b0 replaced at 30 (above it).
@@ -142,10 +143,10 @@ fn a_merge_drops_deletions_below_the_threshold_and_the_manifest_records_it() {
         .into_iter()
         .map(|(n, bytes)| {
             let data = Segment::open(bytes).expect("valid").to_data().expect("decodes");
-            (data, state.segments[&n].deletes.clone())
+            (data, state.segments[&n].deletes.clone(), state.segments[&n].model.clone())
         })
         .collect();
-    let (merged, deletes) = merge(&inputs, ts(8));
+    let (merged, deletes, model) = merge(&inputs, ts(8)).expect("one model");
     let merged_bytes = build(&merged);
     let seg = Segment::open(&merged_bytes).expect("valid merged segment");
     let keys: Vec<String> =
@@ -162,6 +163,7 @@ fn a_merge_drops_deletions_below_the_threshold_and_the_manifest_records_it() {
         range: GroupId(4),
         index: "default".into(),
         applied_index: 20,
+        model,
     });
     edit.extend(deletes.iter().map(|(&doc, &ts)| Op::Delete { number: 3, doc, ts }));
     manifest.extend(encode(&edit));
@@ -253,7 +255,8 @@ fn vector_fields_are_written_reopened_and_merged() {
     let b = segment("b", &["a", "a"], 2);
     let mut deletes = BTreeMap::new();
     deletes.insert(0u32, ts(5));
-    let (m, _) = merge(&[(a, deletes), (b, BTreeMap::new())], ts(9));
+    let (m, _, _) =
+        merge(&[(a, deletes, None), (b, BTreeMap::new(), None)], ts(9)).expect("merged");
     assert_eq!(m.vectors["v"].values, [None, Some(vec![1.0, 0.0]), None, None]);
     let bytes = build(&m);
     let seg = Segment::open(&bytes).expect("open merged");

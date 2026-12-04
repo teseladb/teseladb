@@ -5,12 +5,24 @@
 //! Tiers grow by [`TIER_FACTOR`] from [`TIER_FLOOR`] bytes; a tier with [`MERGE_WIDTH`] segments
 //! merges its smallest ones. The indexer runs the merge within its I/O budget; deletions above the
 //! threshold move to the new segment's deletion map with the new document numbers.
+//!
+//! A merge never joins the vectors of two models (026 FR-017, FR-035): the policy picks the
+//! segments of one model only, so the segments of an index built again with another model stay
+//! apart until the old ones go, and [`merge`] refuses inputs whose pins differ.
 
 use std::collections::BTreeMap;
 
 use teseladb_keys::Hlc;
 
 use crate::segment::data::{FieldData, SegmentData, VectorData};
+use crate::segment::manifest::ModelPin;
+
+/// Why segments do not merge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MergeError {
+    /// The input at this position holds the vectors of another model than the first input.
+    Models(usize),
+}
 
 /// Size of the smallest tier: smaller segments count as this size.
 pub const TIER_FLOOR: u64 = 1 << 20;
@@ -29,35 +41,43 @@ fn tier(bytes: u64) -> u32 {
     t
 }
 
-/// The segments to merge among `(number, bytes)` of one range and index: the [`MERGE_WIDTH`]
-/// smallest of the lowest tier that has that many, or `None`.
-pub fn pick(segments: &[(u64, u64)]) -> Option<Vec<u64>> {
-    let mut tiers: BTreeMap<u32, Vec<(u64, u64)>> = BTreeMap::new();
-    for &(number, bytes) in segments {
-        tiers.entry(tier(bytes)).or_default().push((bytes, number));
+/// The segments to merge among `(number, bytes, model)` of one range and index: the
+/// [`MERGE_WIDTH`] smallest of the lowest tier that has that many segments of one model, or
+/// `None`.
+pub fn pick(segments: &[(u64, u64, Option<&ModelPin>)]) -> Option<Vec<u64>> {
+    let mut tiers: BTreeMap<(u32, Option<&ModelPin>), Vec<(u64, u64)>> = BTreeMap::new();
+    for &(number, bytes, model) in segments {
+        tiers.entry((tier(bytes), model)).or_default().push((bytes, number));
     }
     let (_, mut members) = tiers.into_iter().find(|(_, m)| m.len() >= MERGE_WIDTH)?;
     members.sort_unstable();
     Some(members.into_iter().take(MERGE_WIDTH).map(|(_, n)| n).collect())
 }
 
-/// Merges `inputs` (each with its deletion map), in order, into one segment with its deletion
-/// map. Documents deleted at or below `gc_threshold` go.
+/// What [`merge`] gives: the segment, its deletion map and the model of its vectors.
+pub type Merged = (SegmentData, BTreeMap<u32, Hlc>, Option<ModelPin>);
+
+/// Merges `inputs` (each with its deletion map and the model of its vectors), in order, into one
+/// segment with its deletion map and that model. Documents deleted at or below `gc_threshold`
+/// go. Inputs of different models are refused.
 pub fn merge(
-    inputs: &[(SegmentData, BTreeMap<u32, Hlc>)],
+    inputs: &[(SegmentData, BTreeMap<u32, Hlc>, Option<ModelPin>)],
     gc_threshold: Hlc,
-) -> (SegmentData, BTreeMap<u32, Hlc>) {
-    let first = &inputs.first().expect("a merge has inputs").0;
+) -> Result<Merged, MergeError> {
+    let (first, _, model) = inputs.first().expect("a merge has inputs");
+    if let Some(other) = inputs.iter().position(|(_, _, m)| m != model) {
+        return Err(MergeError::Models(other));
+    }
     assert!(
-        inputs.iter().all(|(s, _)| s.range == first.range
+        inputs.iter().all(|(s, _, _)| s.range == first.range
             && s.index == first.index
             && s.analyzer_version == first.analyzer_version),
         "merged segments share range, index and analyzer version"
     );
     let mut out = SegmentData::new(first.range, &first.index, first.analyzer_version);
-    out.applied_index = inputs.iter().map(|(s, _)| s.applied_index).max().unwrap_or(0);
+    out.applied_index = inputs.iter().map(|(s, _, _)| s.applied_index).max().unwrap_or(0);
     let mut deletes = BTreeMap::new();
-    for (seg, dels) in inputs {
+    for (seg, dels, _) in inputs {
         // New number of each kept document.
         let base = out.docs.len();
         let mut renumber = vec![None; seg.docs.len()];
@@ -128,7 +148,7 @@ pub fn merge(
     for f in out.fields.values_mut() {
         f.terms.retain(|_, list| !list.is_empty());
     }
-    (out, deletes)
+    Ok((out, deletes, model.clone()))
 }
 
 #[cfg(test)]
@@ -137,6 +157,7 @@ mod tests {
     use super::*;
     use crate::segment::data::{DocEntry, Occurrence, PostingEntry};
     use crate::segment::file::{Segment, build};
+    use crate::segment::manifest::ModelPin;
     use teseladb_types::GroupId;
 
     fn ts(p: u64) -> Hlc {
@@ -172,6 +193,47 @@ mod tests {
         s
     }
 
+    fn pin(version: u64) -> ModelPin {
+        let name = teseladb_names::MODEL_STATIC_MULTILINGUAL_1.to_owned();
+        ModelPin { name, version, sha256: Some([version as u8; 32]) }
+    }
+
+    /// 026 FR-017, FR-035 (T097): a merge never joins the vectors of two models. Segments of one
+    /// model merge and keep its pin; segments of two models, or one with a model and one
+    /// without, are refused and stay as they are.
+    #[test]
+    fn segments_of_two_models_never_merge() {
+        let one = |p: Option<ModelPin>| (seg("a", 2, "c"), BTreeMap::new(), p);
+        let merged = merge(&[one(Some(pin(1))), one(Some(pin(1)))], ts(0)).expect("one model");
+        assert_eq!((merged.0.docs.len(), merged.2), (4, Some(pin(1))));
+        assert_eq!(merge(&[one(None), one(None)], ts(0)).map(|m| m.2), Ok(None));
+        let two = merge(&[one(Some(pin(1))), one(Some(pin(2)))], ts(0));
+        assert_eq!(two.err(), Some(MergeError::Models(1)));
+        let unpinned = merge(&[one(None), one(Some(pin(2)))], ts(0));
+        assert_eq!(unpinned.err(), Some(MergeError::Models(1)));
+        // Another version of the same model is another model.
+        let mut other_sha = pin(1);
+        other_sha.sha256 = Some([9; 32]);
+        let differ = merge(&[one(Some(pin(1))), one(Some(other_sha))], ts(0));
+        assert_eq!(differ.err(), Some(MergeError::Models(1)));
+    }
+
+    /// 026 FR-017 (T097): the policy picks the segments of one model only; a tier full only
+    /// with both models together merges nothing.
+    #[test]
+    fn the_policy_keeps_the_segments_of_each_model_apart() {
+        let (a, b) = (pin(1), pin(2));
+        let mixed: Vec<(u64, u64, Option<&ModelPin>)> =
+            (0..8).map(|n| (n, 1000 + n, Some(if n % 2 == 0 { &a } else { &b }))).collect();
+        assert_eq!(pick(&mixed), None);
+        let mut more = mixed.clone();
+        more.extend((8..12).map(|n| (n, 1000 + n, Some(&b))));
+        assert_eq!(pick(&more), Some(vec![1, 3, 5, 7, 8, 9, 10, 11]));
+        let unpinned: Vec<(u64, u64, Option<&ModelPin>)> =
+            (20..28).map(|n| (n, 10, None)).collect();
+        assert_eq!(pick(&unpinned), Some((20..28).collect()));
+    }
+
     #[test]
     fn merge_drops_collected_deletions_and_renumbers_the_rest() {
         let a = seg("a", 4, "ca");
@@ -179,7 +241,8 @@ mod tests {
         // a-1 deleted below the threshold goes; a-2 deleted above it stays with its deletion.
         let dels_a = BTreeMap::from([(1, ts(10)), (2, ts(50))]);
         let dels_b = BTreeMap::from([(0, ts(20))]);
-        let (m, dels) = merge(&[(a, dels_a), (b, dels_b)], ts(20));
+        let (m, dels, _) =
+            merge(&[(a, dels_a, None), (b, dels_b, None)], ts(20)).expect("one model");
         let keys: Vec<_> =
             m.docs.iter().map(|d| String::from_utf8(d.key.clone()).unwrap()).collect();
         assert_eq!(keys, ["a-0", "a-2", "a-3", "b-1", "b-2"]);
@@ -204,7 +267,7 @@ mod tests {
     #[test]
     fn terms_left_without_documents_go() {
         let a = seg("a", 1, "c");
-        let (m, _) = merge(&[(a, BTreeMap::from([(0, ts(1))]))], ts(5));
+        let (m, _, _) = merge(&[(a, BTreeMap::from([(0, ts(1))]), None)], ts(5)).expect("merged");
         assert!(m.docs.is_empty());
         assert!(m.fields["a"].terms.is_empty());
     }
@@ -215,7 +278,7 @@ mod tests {
         let a = seg("a", 1, "c");
         let mut b = seg("b", 1, "c");
         b.index = "other".into();
-        merge(&[(a, BTreeMap::new()), (b, BTreeMap::new())], ts(0));
+        let _ = merge(&[(a, BTreeMap::new(), None), (b, BTreeMap::new(), None)], ts(0));
     }
 
     #[test]
@@ -224,15 +287,18 @@ mod tests {
         assert_eq!(tier(TIER_FLOOR * TIER_FACTOR - 1), 0);
         assert_eq!(tier(TIER_FLOOR * TIER_FACTOR), 1);
         assert_eq!(tier(u64::MAX), 21); // 2^20 · 4^21 = 2^62
-        let small: Vec<(u64, u64)> = (0..7).map(|n| (n, 1000 + n)).collect();
+        let small: Vec<(u64, u64, Option<&ModelPin>)> =
+            (0..7).map(|n| (n, 1000 + n, None)).collect();
         assert_eq!(pick(&small), None);
         let mut segs = small.clone();
-        segs.push((7, 500));
-        segs.push((8, 900_000));
-        let big: Vec<(u64, u64)> = (100..110).map(|n| (n, TIER_FLOOR * 5)).collect();
+        segs.push((7, 500, None));
+        segs.push((8, 900_000, None));
+        let big: Vec<(u64, u64, Option<&ModelPin>)> =
+            (100..110).map(|n| (n, TIER_FLOOR * 5, None)).collect();
         segs.extend(big);
         assert_eq!(pick(&segs), Some(vec![7, 0, 1, 2, 3, 4, 5, 6]));
-        let only_big: Vec<(u64, u64)> = (100..110).map(|n| (n, TIER_FLOOR * 5 + n)).collect();
+        let only_big: Vec<(u64, u64, Option<&ModelPin>)> =
+            (100..110).map(|n| (n, TIER_FLOOR * 5 + n, None)).collect();
         assert_eq!(pick(&only_big), Some((100..108).collect()));
     }
 }
