@@ -48,7 +48,7 @@ fn fixed_bytes(data_type: &DataType) -> Option<usize> {
 
 /// The bytes of each value of `data_type` when it is a number, a date or a time of at most eight bytes: two such
 /// values are the same key when their bytes are the same, once the two zeros of a float are one.
-fn number_bytes(data_type: &DataType) -> Option<usize> {
+pub(crate) fn number_bytes(data_type: &DataType) -> Option<usize> {
     match data_type {
         DataType::Int8
         | DataType::Int16
@@ -150,7 +150,7 @@ fn texts_of<'a>(data: &'a ArrayData) -> (impl Fn(usize) -> Option<&'a [u8]> + 'a
 
 /// The value of each row of `data`, a column of numbers of `bytes` bytes each, as a word: its bytes and, after
 /// them, zeros. The word of a null row is whatever its place holds.
-fn words_of(data: &ArrayData, bytes: usize) -> Result<Vec<u64>> {
+pub(crate) fn words_of(data: &ArrayData, bytes: usize) -> Result<Vec<u64>> {
     let values = &data.buffers()[0];
     let rows = data.offset()..data.offset() + data.len();
     Ok(match bytes {

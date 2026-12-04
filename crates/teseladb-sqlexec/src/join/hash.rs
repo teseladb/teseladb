@@ -19,7 +19,7 @@ use teseladb_columns::compute::{concat_batches, interleave, take_record_batch};
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use teseladb_columns::hash_table::HashTable;
 
-use crate::aggregate::groups::{INLINE_BYTES, inline_key, inline_length};
+use crate::aggregate::groups::{INLINE_BYTES, inline_key, inline_length, number_bytes, words_of};
 use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
 use teseladb_columns::row::{RowConverter, Rows, SortField};
 use teseladb_hash::Keyed;
@@ -54,6 +54,24 @@ struct Slot {
     alone: bool,
 }
 
+/// A key that is one number, as it is, beside the head of the chain of its build rows and whether the chain has
+/// that row alone.
+#[derive(Debug, Clone, Copy)]
+struct NumberSlot {
+    word: u64,
+    head: u32,
+    alone: bool,
+}
+
+/// The keys of the rows of a batch, as the tables of the join tell them apart.
+#[derive(Debug)]
+enum Keys {
+    /// In the row format.
+    Rows(Rows),
+    /// The one key column, of numbers: the bytes of each value as a word, the rest zeros.
+    Numbers(Vec<u64>),
+}
+
 /// The table of a partition, from the hash of a key to the head of the chain of its build rows.
 ///
 /// A probe row that found its key went to five places of the partition, each a miss of the cache with a build side
@@ -67,6 +85,11 @@ enum Table {
     Kept(HashTable<u32>),
     /// Each key, of `bytes` bytes every one, beside its chain.
     Inline { table: HashTable<Slot>, bytes: usize },
+    /// Each key, one number, beside its chain. In the row format a number of eight bytes was written as nine,
+    /// hashed as bytes and kept in a slot of 40 with its hash; as itself, it is hashed as a word and kept in one of
+    /// 24. Joining ten million rows with a million numbers took 9.0 ns a row with the number as the key of the
+    /// table (example `key_floor`), and 17.9 through the row format (example `join_floor`).
+    Numbers(HashTable<NumberSlot>),
 }
 
 impl Default for Table {
@@ -99,6 +122,7 @@ impl Table {
         match self {
             Table::Kept(table) => table.prefetch(hash),
             Table::Inline { table, .. } => table.prefetch(hash),
+            Table::Numbers(table) => table.prefetch(hash),
         }
     }
 
@@ -106,27 +130,59 @@ impl Table {
         match self {
             Table::Kept(table) => table.allocated_bytes(),
             Table::Inline { table, .. } => table.allocated_bytes(),
+            Table::Numbers(table) => table.allocated_bytes(),
         }
     }
 
     /// The head of the chain of the key `row` of `keys`, and whether the chain is known to have that row alone.
-    /// `stored` are the keys of the partition's build rows.
-    fn head(&self, hash: u64, stored: &Rows, keys: &Rows, row: usize) -> Option<(u32, bool)> {
-        match self {
-            Table::Kept(table) => table
+    /// `stored` are the keys of the partition's build rows. The keys of a batch are written as the tables of its
+    /// join keep them, the join decides both: a table asked with keys of another kind has none of them.
+    fn head(&self, hash: u64, stored: &Rows, keys: &Keys, row: usize) -> Option<(u32, bool)> {
+        match (self, keys) {
+            (Table::Kept(table), Keys::Rows(keys)) => table
                 .find(hash, |&head| stored_row_eq(stored, head, keys, row))
                 .map(|&head| (head, false)),
-            Table::Inline { table, bytes } => {
+            (Table::Inline { table, bytes }, Keys::Rows(keys)) => {
                 let key = inline_key(keys.row(row).data(), *bytes);
                 table.find(hash, |slot| slot.key == key).map(|slot| (slot.head, slot.alone))
+            }
+            (Table::Numbers(table), Keys::Numbers(words)) => {
+                let word = words[row];
+                table.find(hash, |slot| slot.word == word).map(|slot| (slot.head, slot.alone))
+            }
+            _ => {
+                debug_assert!(false, "the keys of a batch are not written as the table keeps them");
+                None
             }
         }
     }
 
     /// Puts build row `entry`, whose key is `row` of `keys`, at the head of the chain of its key; the head it had,
     /// or [`NONE`].
-    fn link(&mut self, hash: u64, entry: u32, stored: &Rows, keys: &Rows, row: usize) -> u32 {
+    fn link(&mut self, hash: u64, entry: u32, stored: &Rows, keys: &Keys, row: usize) -> u32 {
+        let keys = match (&*self, keys) {
+            (Table::Numbers(_), Keys::Numbers(words)) => {
+                let word = words[row];
+                let Table::Numbers(table) = self else { return NONE };
+                return match table.find_mut(hash, |slot| slot.word == word) {
+                    Some(slot) => {
+                        slot.alone = false;
+                        std::mem::replace(&mut slot.head, entry)
+                    }
+                    None => {
+                        table.insert(hash, NumberSlot { word, head: entry, alone: true });
+                        NONE
+                    }
+                };
+            }
+            (Table::Kept(_) | Table::Inline { .. }, Keys::Rows(keys)) => keys,
+            _ => {
+                debug_assert!(false, "the keys of a batch are not written as the table keeps them");
+                return NONE;
+            }
+        };
         match self {
+            Table::Numbers(_) => NONE,
             Table::Kept(table) => {
                 match table.find_mut(hash, |&head| stored_row_eq(stored, head, keys, row)) {
                     Some(head) => std::mem::replace(head, entry),
@@ -211,6 +267,9 @@ pub struct HashJoin {
     build: BuildSide,
     left_keys: Vec<usize>,
     right_keys: Vec<usize>,
+    /// The bytes of each value of the key when it is one column of numbers and a null key matches none: the tables
+    /// keep each number as it is ([`Table::Numbers`]).
+    numbers: Option<usize>,
     left_schema: SchemaRef,
     right_schema: SchemaRef,
     schema: SchemaRef,
@@ -342,7 +401,14 @@ impl HashJoin {
         let key_types: Vec<DataType> =
             left_keys.iter().map(|&column| left.field(column).data_type().clone()).collect();
         let converter = RowConverter::new(fields)?;
+        let numbers = match (key_types.as_slice(), right_keys.as_slice()) {
+            ([left_type], [right_key]) if right.field(*right_key).data_type() == left_type => {
+                number_bytes(left_type)
+            }
+            _ => None,
+        };
         Ok(Self {
+            numbers,
             filter: None,
             pair_schema: Rc::new(Schema::new(pair_fields)),
             null_equal: false,
@@ -391,6 +457,10 @@ impl HashJoin {
     /// The same join, where a null key matches a null key when `null_equal`, as the set operations want.
     pub fn with_null_equal(mut self, null_equal: bool) -> Self {
         self.null_equal = null_equal;
+        // A number says nothing of whether it is null: keys that match when both are null go by the row format.
+        if null_equal {
+            self.numbers = None;
+        }
         self
     }
 
@@ -500,7 +570,7 @@ impl HashJoin {
         &self,
         batch: &RecordBatch,
         columns: &[usize],
-    ) -> Result<(Rows, Vec<u64>, Vec<bool>)> {
+    ) -> Result<(Keys, Vec<u64>, Vec<bool>)> {
         let keyed = self.keyed.as_ref().invariant("join not started")?;
         if columns.is_empty() {
             // A join on no key, the cross join: every row has the same key, one null that matches.
@@ -508,7 +578,19 @@ impl HashJoin {
                 .converter
                 .convert_columns(&[new_null_array(&DataType::Null, batch.num_rows())])?;
             let hashes = rows.iter().map(|row| keyed.bytes(row.data())).collect();
-            return Ok((rows, hashes, vec![true; batch.num_rows()]));
+            return Ok((Keys::Rows(rows), hashes, vec![true; batch.num_rows()]));
+        }
+        if let (Some(bytes), [column]) = (self.numbers, columns) {
+            // One column of numbers: each value is its own key, hashed as a word, and no key is written. The two
+            // zeros of a float are one key, as in the row format.
+            let data = normalize_floats(batch.column(*column)).to_data();
+            let words = words_of(&data, bytes)?;
+            let hashes = words.iter().map(|&word| keyed.word(word)).collect();
+            let valid = match data.nulls() {
+                Some(nulls) => nulls.iter().collect(),
+                None => vec![true; batch.num_rows()],
+            };
+            return Ok((Keys::Numbers(words), hashes, valid));
         }
         // A float key is normalized (`-0.0` is `0.0`) so that the two zeros SQL holds equal match, as the original's
         // hash join normalizes its keys; the rows it gives keep their own values.
@@ -524,7 +606,7 @@ impl HashJoin {
                 self.null_equal || nulls.iter().all(|n| n.as_ref().is_none_or(|n| n.is_valid(row)))
             })
             .collect();
-        Ok((rows, hashes, valid))
+        Ok((Keys::Rows(rows), hashes, valid))
     }
 
     fn partition(hash: u64) -> usize {
@@ -1144,6 +1226,25 @@ mod tests {
     /// campaign, profiled pass t2-all).
     #[test]
     fn a_probe_of_short_keys_goes_to_the_table_alone() -> Result<()> {
+        // A key of one number is kept as the number, in a slot of 24 bytes with its hash; a key of two numbers,
+        // fourteen bytes in the row format, in one of 32.
+        let numbers = short_keys_probe(vec![0])?;
+        let rows = short_keys_probe(vec![0, 2])?;
+        assert!(
+            numbers <= 16 * 32 * (8 + 8 * 24),
+            "{numbers} bytes of tables for keys of one number"
+        );
+        assert!(
+            rows > numbers,
+            "{rows} bytes of tables for keys of two numbers, {numbers} for one"
+        );
+        Ok(())
+    }
+
+    /// The probe of 2,100 rows against 3,000 build rows by the columns `keys`, short and of one length: the
+    /// bytes the tables of the join weigh.
+    fn short_keys_probe(keys: Vec<usize>) -> Result<usize> {
+        use teseladb_columns::array::Int32Array;
         use teseladb_columns::datatypes::Int64Type;
 
         const BUILD: i64 = 3_000;
@@ -1151,19 +1252,22 @@ mod tests {
         let schema = Rc::new(Schema::new(vec![
             Field::new("k", DataType::Int64, false),
             Field::new("v", DataType::Int64, false),
+            Field::new("s", DataType::Int32, false),
         ]));
         let rows = |keys: Vec<i64>| {
             let values: ArrayRef =
                 Rc::new(Int64Array::from_iter_values(keys.iter().map(|k| k * 10)));
+            let small: ArrayRef =
+                Rc::new(Int32Array::from_iter_values(keys.iter().map(|k| (k % 1_000) as i32)));
             let keys: ArrayRef = Rc::new(Int64Array::from(keys));
-            RecordBatch::try_new(Rc::clone(&schema), vec![keys, values]).expect("a batch")
+            RecordBatch::try_new(Rc::clone(&schema), vec![keys, values, small]).expect("a batch")
         };
         let mut join = HashJoin::try_new(
             JoinType::Inner,
             Rc::clone(&schema),
             Rc::clone(&schema),
-            vec![0],
-            vec![0],
+            keys.clone(),
+            keys,
             BuildSide::Right,
         )?;
         join.keyed = Some(Keyed::new(42));
@@ -1172,6 +1276,7 @@ mod tests {
         }
         join.gather_build()?;
         join.link_all()?;
+        let tables = join.parts.iter().map(|part| part.table.allocated_bytes()).sum();
         join.out = Some(BatchCoalescer::new(Rc::clone(&join.schema), 8192));
         // Two thousand rows with a match and a hundred without.
         let probe = rows((0..FOUND).chain(BUILD + 50..BUILD + 150).collect());
@@ -1188,8 +1293,8 @@ mod tests {
         while let Some(batch) = coalescer.next_completed_batch().or_else(|| join.ready.pop_front())
         {
             let left = batch.column(0).as_primitive::<Int64Type>();
-            let right = batch.column(2).as_primitive::<Int64Type>();
-            let built = batch.column(3).as_primitive::<Int64Type>();
+            let right = batch.column(3).as_primitive::<Int64Type>();
+            let built = batch.column(4).as_primitive::<Int64Type>();
             for row in 0..batch.num_rows() {
                 assert_eq!(left.value(row), right.value(row));
                 assert_eq!(built.value(row), left.value(row) * 10);
@@ -1197,7 +1302,7 @@ mod tests {
             pairs += batch.num_rows();
         }
         assert_eq!(pairs, FOUND as usize);
-        Ok(())
+        Ok(tables)
     }
 
     #[test]

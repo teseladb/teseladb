@@ -323,33 +323,39 @@ impl HashJoin {
         &mut self,
         batch: &RecordBatch,
         index: usize,
-        (keys, hashes, valid): (&Rows, &[u64], &[bool]),
+        (keys, hashes, valid): (&Keys, &[u64], &[bool]),
         budget: &mut Budget,
     ) -> Result<bool> {
         let part = &self.parts[index];
-        let (Table::Inline { table, bytes }, [build]) = (&part.table, part.batches.as_slice())
-        else {
+        let [build] = part.batches.as_slice() else {
             return Ok(false);
         };
         let rows = batch.num_rows();
         if rows as u64 > budget.remaining().max(1) {
             return Ok(false);
         }
-        let mut found: Vec<u32> = Vec::with_capacity(rows);
-        let mut entries: Vec<u32> = Vec::with_capacity(rows);
-        for row in (0..rows).filter(|&row| valid[row]) {
-            if let Some(&ahead) = hashes.get(row + ASKED_AHEAD) {
-                table.prefetch(ahead);
-            }
-            let key = inline_key(keys.row(row).data(), *bytes);
-            if let Some(slot) = table.find(hashes[row], |slot| slot.key == key) {
-                if !slot.alone {
-                    return Ok(false);
+        let alone = match (&part.table, keys) {
+            (Table::Inline { table, bytes }, Keys::Rows(keys)) => find_alone(rows, valid, |row| {
+                if let Some(&ahead) = hashes.get(row + ASKED_AHEAD) {
+                    table.prefetch(ahead);
                 }
-                found.push(row as u32);
-                entries.push(slot.head);
-            }
-        }
+                let key = inline_key(keys.row(row).data(), *bytes);
+                table.find(hashes[row], |slot| slot.key == key).map(|slot| (slot.head, slot.alone))
+            }),
+            (Table::Numbers(table), Keys::Numbers(words)) => find_alone(rows, valid, |row| {
+                if let Some(&ahead) = hashes.get(row + ASKED_AHEAD) {
+                    table.prefetch(ahead);
+                }
+                let word = words[row];
+                table
+                    .find(hashes[row], |slot| slot.word == word)
+                    .map(|slot| (slot.head, slot.alone))
+            }),
+            _ => return Ok(false),
+        };
+        let Some((found, entries)) = alone else {
+            return Ok(false);
+        };
         budget.charge_units(entries.len() as u64);
         if entries.is_empty() {
             return Ok(true);
@@ -482,4 +488,26 @@ fn build_columns(
             Ok(interleave(&arrays, &indices)?)
         })
         .collect()
+}
+
+/// The rows of a batch of `rows` rows that find their key, and the build row of each, when every chain found
+/// is of one row: `None` as soon as one is of more. `slot_of` gives, for the key of a row, the head of its
+/// chain and whether the chain is that row alone, if the table has the key.
+fn find_alone(
+    rows: usize,
+    valid: &[bool],
+    mut slot_of: impl FnMut(usize) -> Option<(u32, bool)>,
+) -> Option<(Vec<u32>, Vec<u32>)> {
+    let mut found: Vec<u32> = Vec::with_capacity(rows);
+    let mut entries: Vec<u32> = Vec::with_capacity(rows);
+    for row in (0..rows).filter(|&row| valid[row]) {
+        if let Some((head, alone)) = slot_of(row) {
+            if !alone {
+                return None;
+            }
+            found.push(row as u32);
+            entries.push(head);
+        }
+    }
+    Some((found, entries))
 }

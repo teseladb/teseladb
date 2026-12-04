@@ -141,7 +141,7 @@ impl HashJoin {
         &mut self,
         index: usize,
         piece: RecordBatch,
-        keys: &Rows,
+        keys: &Keys,
         rows: &[(usize, u64, bool)],
         target: usize,
     ) -> Result<()> {
@@ -187,7 +187,7 @@ impl HashJoin {
     fn link(
         &mut self,
         index: usize,
-        keys: &Rows,
+        keys: &Keys,
         rows: &[(usize, u64, bool)],
         place: impl Fn(usize) -> (u32, u32),
     ) {
@@ -198,16 +198,22 @@ impl HashJoin {
         // the room of all of them: grown as the rows came, it moved each entry once more.
         if part.rows.is_empty() {
             let room = part.unlinked;
-            part.table = match self.inline {
-                Some(bytes) => Table::Inline { table: HashTable::with_capacity(room), bytes },
-                None => Table::Kept(HashTable::with_capacity(room)),
+            part.table = match (self.numbers, self.inline) {
+                (Some(_), _) => Table::Numbers(HashTable::with_capacity(room)),
+                (None, Some(bytes)) => {
+                    Table::Inline { table: HashTable::with_capacity(room), bytes }
+                }
+                (None, None) => Table::Kept(HashTable::with_capacity(room)),
             };
             part.rows.reserve(room);
             part.next.reserve(room);
             part.matched.reserve(room);
         }
         // A table that keeps each key beside its chain reads none from the keys kept: they are not kept.
-        let kept_apart = !matches!(part.table, Table::Inline { .. });
+        let kept_apart = match (&part.table, keys) {
+            (Table::Kept(_), Keys::Rows(rows)) => Some(rows),
+            _ => None,
+        };
         let stored = part.keys.get_or_insert_with(|| converter.empty_rows(0, 0));
         for (position, &(row, hash, valid)) in rows.iter().enumerate() {
             if let Some(&(_, ahead, _)) = rows.get(position + ASKED_AHEAD) {
@@ -215,8 +221,8 @@ impl HashJoin {
             }
             let entry = part.rows.len() as u32;
             part.rows.push(place(position));
-            if kept_apart {
-                stored.push(keys.row(row));
+            if let Some(apart) = kept_apart {
+                stored.push(apart.row(row));
             }
             part.matched.push(false);
             if !valid {
