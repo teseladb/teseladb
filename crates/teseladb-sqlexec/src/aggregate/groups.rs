@@ -670,6 +670,49 @@ struct TextGroups {
     /// before the table, for the group of their text and for its hash. Empty until a row comes, and once the
     /// groups are as many as those of a table asked ahead ([`STAGED_FROM`]).
     seen: Vec<Seen>,
+    /// The groups of the texts of at most [`TINY_TEXT`] bytes by the text itself ([`tiny_place`]): at the place
+    /// of each, its group plus one, or zero. Empty until a batch of texts of one such length comes
+    /// ([`TextGroups::intern_tiny`]).
+    tiny: Vec<u32>,
+}
+
+/// The most bytes of the texts of a batch, all of one length, whose groups are kept at the place of the text.
+const TINY_TEXT: usize = 2;
+
+/// The places of the texts of at most [`TINY_TEXT`] bytes: one of the text of no byte, 256 of those of one and
+/// 65,536 of those of two.
+const TINY_PLACES: usize = 1 + 256 + 65_536;
+
+/// The place of a text of `len` bytes, at most [`TINY_TEXT`], whose word is `word`.
+#[inline]
+fn tiny_place(word: u64, len: usize) -> usize {
+    match len {
+        0 => 0,
+        1 => 1 + (word & 0xFF) as usize,
+        _ => 257 + (word & 0xFFFF) as usize,
+    }
+}
+
+/// The length of the texts of the `rows` rows whose offsets `offsets` start with, when they are all of one
+/// length of at most [`TINY_TEXT`] bytes: the codes of countries or currencies, a letter that stands for a kind.
+fn one_tiny_length(offsets: &[i32], rows: usize) -> Option<usize> {
+    let offsets = offsets.get(..=rows)?;
+    let len = offsets.get(1)? - offsets.first()?;
+    let tiny = (0..=TINY_TEXT as i32).contains(&len);
+    (tiny && offsets.windows(2).all(|pair| pair[1] - pair[0] == len)).then_some(len as usize)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The texts of one word this thread's tables asked the texts seen last for ([`seen_asked`]).
+    static SEEN_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, a text of one word asked of the texts seen last.
+#[inline]
+fn seen_asked() {
+    #[cfg(test)]
+    SEEN_ASKED.with(|texts| texts.set(texts.get() + 1));
 }
 
 /// A text of one word seen last: its word and its length, with its hash and its group.
@@ -731,6 +774,7 @@ impl TextGroups {
             table: HashTable::new(),
             keyed,
             seen: Vec::new(),
+            tiny: Vec::new(),
         }
     }
 
@@ -743,6 +787,7 @@ impl TextGroups {
             + self.bytes.capacity()
             + self.table.allocated_bytes()
             + self.seen.capacity() * size_of::<Seen>()
+            + self.tiny.capacity() * size_of::<u32>()
     }
 
     /// A new group of `text`, after the others: its number.
@@ -846,6 +891,11 @@ impl TextGroups {
     /// 83 % of its time in their keys (025 campaign, sampled run of `aggregate_floor`, line `device`).
     fn intern(&mut self, data: &ArrayData, which: &[usize], hashes: &[u64], out: &mut Vec<usize>) {
         let (offsets, values, nulls) = text_parts(data);
+        if data.null_count() == 0
+            && let Some(len) = one_tiny_length(offsets, data.len())
+        {
+            return self.intern_tiny((offsets[0] as usize, len), values, which, hashes, out);
+        }
         self.ready_seen();
         let far = self.len() >= STAGED_FROM && !hashes.is_empty();
         let keyed = self.keyed;
@@ -862,6 +912,7 @@ impl TextGroups {
             let len = end.saturating_sub(start);
             if len <= WORD_TEXT {
                 let number = word_at(values, start, len);
+                seen_asked();
                 let place = seen_place(number, len as u8, self.seen.len());
                 if let Some(last) = self.seen.get(place)
                     && last.word == number
@@ -883,6 +934,50 @@ impl TextGroups {
                 };
                 out.push(self.search_long(text, hash) as usize);
             }
+        }
+    }
+
+    /// The groups of the rows `which` of a batch whose texts are all of `len` bytes, [`TINY_TEXT`] at most, and
+    /// none null: the text of row `r` is the `len` bytes of `values` from `first` plus `r` times `len`. The text
+    /// is the place of its group: no row reads where its text starts and ends, puts a word together by its
+    /// length, or asks the texts seen last. That took 2.0 ns a row for a code of two letters of two hundred
+    /// values, 26.7 % of the CPU of an aggregation of ten million rows by it (025 campaign, profiled pass
+    /// `g9-all`; example `aggregate_floor`, line `country`). A text not seen before is searched in the table, as
+    /// any other, and so is a new group in the order it came.
+    fn intern_tiny(
+        &mut self,
+        (first, len): (usize, usize),
+        values: &[u8],
+        which: &[usize],
+        hashes: &[u64],
+        out: &mut Vec<usize>,
+    ) {
+        if self.tiny.is_empty() {
+            self.tiny = vec![0; TINY_PLACES];
+        }
+        let keyed = self.keyed;
+        out.reserve(which.len());
+        for &row in which {
+            let at = first + row * len;
+            let number = match len {
+                0 => 0,
+                1 => u64::from(values[at]),
+                _ => u64::from(u16::from_le_bytes([values[at], values[at + 1]])),
+            };
+            let place = tiny_place(number, len);
+            let group = match self.tiny[place] {
+                0 => {
+                    let hash = match hashes.get(row) {
+                        Some(&hash) => hash,
+                        None => word_hash(&keyed, number, len),
+                    };
+                    let group = self.search_word(&values[at..at + len], number, hash, usize::MAX);
+                    self.tiny[place] = group + 1;
+                    group
+                }
+                kept => kept - 1,
+            };
+            out.push(group as usize);
         }
     }
 
@@ -2258,6 +2353,62 @@ mod tests {
         let (groups, keys) = groups_of(&[many]);
         assert_eq!(keys[0].len(), 3_000);
         assert!((0..30_000).all(|row| groups[row] == row % 3_000));
+    }
+
+    /// The texts of a batch that are all of one length of one or two bytes, as the codes of countries, find
+    /// their group at the place of the text itself: none asks the texts seen last, which took 2.0 ns a row. Each
+    /// row is in the group of the first row of its text all the same, across batches of one length, of
+    /// several, with nulls and cut from a longer column.
+    #[test]
+    fn the_texts_of_a_batch_of_one_tiny_length_find_their_group_at_the_place_of_the_text() {
+        use teseladb_columns::array::StringArray;
+
+        let code = |n: usize| {
+            let n = (n * 7) % 200;
+            String::from_utf8(vec![b'A' + (n / 26) as u8, b'A' + (n % 26) as u8])
+                .expect("two letters")
+        };
+        let codes: ArrayRef = Rc::new(StringArray::from_iter_values((0..10_000).map(code)));
+        let letters: ArrayRef = Rc::new(StringArray::from_iter_values(
+            (0..1_000).map(|n| ["a", "b", "c", "A"][(n * 3) % 4]),
+        ));
+        let empty: ArrayRef = Rc::new(StringArray::from_iter_values((0..50).map(|_| "")));
+        // Codes again among longer texts and nulls, and the rows 5 to 104 of a column of codes.
+        let mixed: ArrayRef = Rc::new(StringArray::from_iter((0..2_000).map(|n| match n % 4 {
+            0 => Some(code(n)),
+            1 => Some(format!("a longer text {}", n % 13)),
+            2 => None,
+            _ => Some("a".to_owned()),
+        })));
+        let cut: ArrayRef =
+            Rc::new(StringArray::from_iter_values((0..400).map(|n| code(n * 3))).slice(5, 100));
+        let batches = [codes, letters, empty, mixed, cut];
+        // The group of each row as the first row of its text says, and the texts in the order they came.
+        let mut texts: Vec<Option<String>> = Vec::new();
+        let mut wanted = Vec::new();
+        for batch in &batches {
+            let batch = batch.as_string::<i32>();
+            for row in 0..batch.len() {
+                let text = batch.is_valid(row).then(|| batch.value(row).to_owned());
+                let group = texts.iter().position(|kept| *kept == text).unwrap_or_else(|| {
+                    texts.push(text);
+                    texts.len() - 1
+                });
+                wanted.push(group);
+            }
+        }
+        SEEN_ASKED.with(|asked| asked.set(0));
+        let (groups, keys) = groups_of_batches(&batches);
+        let asked = SEEN_ASKED.with(std::cell::Cell::get);
+        assert_eq!(groups, wanted);
+        let keys = keys.as_string::<i32>();
+        let kept: Vec<Option<String>> = (0..keys.len())
+            .map(|row| keys.is_valid(row).then(|| keys.value(row).to_owned()))
+            .collect();
+        assert_eq!(kept, texts);
+        // Only the short texts of the batch of several lengths asked the texts seen last: 500 codes and 500
+        // letters among its 2,000 rows.
+        assert_eq!(asked, 1_000, "texts that asked the texts seen last");
     }
 
     /// The word of a text read at once, eight bytes where its column has them, is the word put together by its
