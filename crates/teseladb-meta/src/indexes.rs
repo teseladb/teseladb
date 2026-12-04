@@ -136,6 +136,19 @@ pub struct SearchModelPin {
 }
 
 impl SearchModelPin {
+    /// What an index of `model` pins: its name, version, SHA-256 and tokenizer version as the catalog keeps them,
+    /// with `chunker_version`, the version of the chunker the index uses.
+    #[must_use]
+    pub fn of(model: &crate::embedding_models::ModelEntry, chunker_version: u32) -> SearchModelPin {
+        SearchModelPin {
+            name: model.name.clone(),
+            version: model.version,
+            sha256: model.sha256,
+            tokenizer_version: model.tokenizer_version,
+            chunker_version,
+        }
+    }
+
     fn encode(&self, e: &mut Encoder) {
         e.str(&self.name).u32(self.version).raw(&self.sha256);
         e.u32(self.tokenizer_version).u32(self.chunker_version);
@@ -156,12 +169,16 @@ impl SearchModelPin {
     }
 
     /// The model of `models` the index pins, with what the catalog keeps of the pin (026 FR-017): the model has to be
-    /// `READY`, with the SHA-256 and tokenizer version the definition fixes ([`ModelError::ShaMismatch`] otherwise).
+    /// `READY`, with the SHA-256 ([`ModelError::ShaMismatch`] otherwise) and the tokenizer version
+    /// ([`ModelError::TokenizerMismatch`] otherwise) the definition fixes.
     pub fn check(&self, models: &EmbeddingModels) -> Result<(ModelKey, IndexPin), ModelError> {
         let key = ModelKey { name: self.name.clone(), version: self.version };
         let e = models.get(&key).ok_or(ModelError::NotFound)?;
-        if e.sha256 != self.sha256 || e.tokenizer_version != self.tokenizer_version {
+        if e.sha256 != self.sha256 {
             return Err(ModelError::ShaMismatch);
+        }
+        if e.tokenizer_version != self.tokenizer_version {
+            return Err(ModelError::TokenizerMismatch);
         }
         if e.state != ModelState::Ready {
             return Err(ModelError::NotReady);

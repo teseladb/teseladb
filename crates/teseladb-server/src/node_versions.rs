@@ -369,10 +369,6 @@ pub fn fcv_limit(sm: &Group0Sm) -> Option<String> {
         .max_by_key(|v| rank(v))
 }
 
-/// The memory of models a node has when `--embed-model-memory-bytes` is not given (026 `contracts/model-catalog.md`,
-/// «Límites»).
-pub const DEFAULT_MODEL_MEMORY_BYTES: u64 = 512 << 20;
-
 /// The tokenizers this binary runs, as the model file's algorithm code with the version of its implementation (026
 /// FR-017, FR-019): none yet, so a node of this binary does not join a cluster whose indexes pin one.
 pub const TOKENIZERS: [(u8, u32); 0] = [];
@@ -763,7 +759,7 @@ mod tests {
     fn a_node_announces_its_list_its_executors_and_its_free_model_memory() {
         use teseladb_embed::executor::{GRAPH_NAME, GRAPH_OPERATOR_SET, STATIC_NAME};
         let rows = [listed(teseladb_names::MODEL_STATIC_MULTILINGUAL_1, 1, true)];
-        let i = inference(&rows, DEFAULT_MODEL_MEMORY_BYTES);
+        let i = inference(&rows, crate::cli::EmbedOpts::default().model_memory_bytes);
         assert_eq!(i.listed, rows.to_vec());
         let executors = [(STATIC_NAME.to_owned(), 0), (GRAPH_NAME.to_owned(), GRAPH_OPERATOR_SET)];
         assert_eq!(i.executors, executors.into_iter().collect());
@@ -779,7 +775,7 @@ mod tests {
         use NodeState::Active;
         use teseladb_meta::group0::SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS;
         let mut sm = with_nodes(&[(1, Active, None), (2, Active, None)]);
-        let ours = inference(&[], DEFAULT_MODEL_MEMORY_BYTES);
+        let ours = inference(&[], crate::cli::EmbedOpts::default().model_memory_bytes);
         let want =
             Group0Command::SetNodeInference { node: NodeId(1), inference: Box::new(ours.clone()) };
         assert_eq!(inference_to_announce(&sm, NodeId(1), &ours), Some(want));
@@ -803,7 +799,12 @@ mod tests {
         let name = teseladb_names::MODEL_STATIC_MULTILINGUAL_1;
         let mut sm = with_nodes(&[(1, Active, None), (2, Active, None)]);
         let binary = [builtin_entry(name, 1)];
-        let carries = |sha| inference(&[listed(name, sha, true)], DEFAULT_MODEL_MEMORY_BYTES);
+        let carries = |sha| {
+            inference(
+                &[listed(name, sha, true)],
+                crate::cli::EmbedOpts::default().model_memory_bytes,
+            )
+        };
         sm.embedding_models.announce(NodeId(1), carries(1));
         assert!(builtins_to_register(&sm, &binary).is_empty(), "node 2 announced nothing");
         sm.embedding_models.announce(NodeId(2), carries(2));

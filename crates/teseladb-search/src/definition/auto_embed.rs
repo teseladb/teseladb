@@ -253,11 +253,7 @@ impl AutoEmbedField {
         &self,
         ctx: &EmbedContext<'_>,
     ) -> Result<AutoEmbedField, Result<NeedsProvider, DefinitionError>> {
-        let wanted = if self.model == teseladb_names::MODEL_DEFAULT {
-            teseladb_names::MODEL_STATIC_MULTILINGUAL_1
-        } else {
-            self.model.as_str()
-        };
+        let wanted = self.catalog_name();
         let Some(model) = ctx.models.iter().find(|m| m.name == wanted) else {
             let ours = wanted.starts_with(teseladb_names::MODEL_PREFIX) || wanted.contains('/');
             if ours || ctx.provider_configured {
@@ -279,6 +275,17 @@ impl AutoEmbedField {
             quantization: Some(quantization),
             ..self.clone()
         })
+    }
+
+    /// The name the catalog lists the field's model under: the default model's alias names the
+    /// static model.
+    #[must_use]
+    pub fn catalog_name(&self) -> &str {
+        if self.model == teseladb_names::MODEL_DEFAULT {
+            teseladb_names::MODEL_STATIC_MULTILINGUAL_1
+        } else {
+            self.model.as_str()
+        }
     }
 
     /// The dimensions asked for, or the model's: one of the model's own, its Matryoshka ones, or

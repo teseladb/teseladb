@@ -6,6 +6,7 @@ mod common;
 
 use common::{Mem, doc, field};
 use teseladb_bson::{Document, Value};
+use teseladb_meta::indexes::{IndexCommand, SearchModelPin};
 use teseladb_names::{
     MODEL_CROSS_ENCODER_EN_1, MODEL_ENCODER_EN_1, MODEL_ENCODER_EN_2, MODEL_PREFIX,
     MODEL_STATIC_MULTILINGUAL_1, PROVIDER_MODEL_GEN4,
@@ -1415,6 +1416,7 @@ fn with_catalog(threads: bool) -> Mem {
         ],
         provider_configured: false,
         inference_threads: threads,
+        pins: Vec::new(),
     };
     m
 }
@@ -1554,6 +1556,122 @@ fn update_checks_auto_embed_fields_against_the_catalog() {
         (BAD_VALUE, format!("embedding model not found: {not_found}"))
     );
     assert_eq!(update(&mut m, PROVIDER_MODEL_GEN4), Document::new().with("ok", 1.0));
+}
+
+/// What an index of `name` pins in the fake catalog: version 1, a SHA-256 of `seed`, tokenizer
+/// version 2 and chunker version 3.
+fn pin_of(name: &str, seed: u8) -> SearchModelPin {
+    SearchModelPin {
+        name: name.to_owned(),
+        version: 1,
+        sha256: [seed; 32],
+        tokenizer_version: 2,
+        chunker_version: 3,
+    }
+}
+
+/// [`with_catalog`] with the pins of its static model and its ready encoder.
+fn with_pins(threads: bool) -> Mem {
+    let mut m = with_catalog(threads);
+    m.embed_catalog.pins =
+        vec![pin_of(MODEL_STATIC_MULTILINGUAL_1, 0x51), pin_of(MODEL_ENCODER_EN_1, 0xE1)];
+    m
+}
+
+/// The model the last search index command of `m` pins.
+fn last_pin(m: &Mem) -> Option<SearchModelPin> {
+    m.index_log.iter().rev().find_map(|c| match c {
+        IndexCommand::CreateSearch { model, .. } | IndexCommand::UpdateSearch { model, .. } => {
+            Some(model.clone())
+        }
+        _ => None,
+    })?
+}
+
+/// The model search index `name` keeps pinned in the catalog of `m`.
+fn kept_pin(m: &Mem, name: &str) -> Option<SearchModelPin> {
+    let coll = m
+        .index_log
+        .iter()
+        .find_map(|c| match c {
+            IndexCommand::CreateSearch { collection, name: n, .. } if n == name => {
+                Some(*collection)
+            }
+            _ => None,
+        })
+        .expect("created");
+    m.indexes.search_of(coll).find(|e| e.name == name).and_then(|e| e.model.clone())
+}
+
+/// 026 FR-017 (T089): `createSearchIndexes` of an `autoEmbed` index whose model is in the catalog
+/// sends the pin of that model (name, version, SHA-256, tokenizer and chunker versions) in the
+/// same index command, for both kinds of index and the default model's alias; an index without
+/// `autoEmbed` pins nothing.
+#[test]
+fn create_pins_the_model_of_an_auto_embed_index() {
+    let mut m = with_pins(true);
+    let made = create(
+        &mut m,
+        "c",
+        vec![vector_index("vs", vec![auto_embed_field("t", MODEL_STATIC_MULTILINGUAL_1)])],
+    );
+    assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
+    let want = Some(pin_of(MODEL_STATIC_MULTILINGUAL_1, 0x51));
+    assert_eq!(last_pin(&m), want);
+    assert_eq!(kept_pin(&m, "vs"), want);
+    let made = create(&mut m, "c", vec![search_auto_embed("se", MODEL_ENCODER_EN_1)]);
+    assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
+    assert_eq!(last_pin(&m), Some(pin_of(MODEL_ENCODER_EN_1, 0xE1)));
+    let made = create(
+        &mut m,
+        "c",
+        vec![vector_index("df", vec![auto_embed_field("t", teseladb_names::MODEL_DEFAULT)])],
+    );
+    assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
+    assert_eq!(last_pin(&m), want, "the default model's alias pins the static model");
+    let made = create(&mut m, "c", vec![index("plain", dynamic(true))]);
+    assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
+    assert_eq!(last_pin(&m), None);
+    assert_eq!(kept_pin(&m, "plain"), None);
+}
+
+/// 026 FR-017 (T089): `updateSearchIndex` sends the pin of the new definition's model, and none
+/// when the new definition has no `autoEmbed` field or names a provider's model.
+#[test]
+fn update_pins_the_model_of_the_new_definition() {
+    let mut m = with_pins(true);
+    let made = create(&mut m, "c", vec![index("u", dynamic(true))]);
+    assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
+    let update = |m: &mut Mem, definition: Document| {
+        m.run(
+            DB,
+            Document::new()
+                .with("updateSearchIndex", "c")
+                .with("name", "u")
+                .with("definition", definition),
+        )
+    };
+    let mapped = |model: &str| {
+        let t = Document::new()
+            .with("type", TYPE_AUTO_EMBED)
+            .with("model", model)
+            .with("modality", MODALITY_TEXT);
+        let mappings =
+            Document::new().with("dynamic", false).with("fields", Document::new().with("t", t));
+        Document::new().with("mappings", mappings)
+    };
+    let ok = Document::new().with("ok", 1.0);
+    assert_eq!(update(&mut m, mapped(MODEL_ENCODER_EN_1)), ok);
+    let want = Some(pin_of(MODEL_ENCODER_EN_1, 0xE1));
+    assert_eq!(last_pin(&m), want);
+    assert_eq!(kept_pin(&m, "u"), want);
+    assert_eq!(update(&mut m, mapped(PROVIDER_MODEL_GEN4)), ok);
+    assert_eq!(last_pin(&m), None);
+    assert_eq!(update(&mut m, mapped(MODEL_STATIC_MULTILINGUAL_1)), ok);
+    assert_eq!(last_pin(&m), Some(pin_of(MODEL_STATIC_MULTILINGUAL_1, 0x51)));
+    assert_eq!(update(&mut m, dynamic(true)), ok);
+    assert_eq!(last_pin(&m), None);
+    assert_eq!(kept_pin(&m, "u"), None);
 }
 
 /// `$vectorSearch` over index `ae` with `query`.

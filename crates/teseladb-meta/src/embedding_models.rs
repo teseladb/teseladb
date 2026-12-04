@@ -259,11 +259,14 @@ pub enum ModelError {
     StillProjected,
     /// An index pins only a `READY` model.
     NotReady,
+    /// The tokenizer version an index fixes is not the one of the model of the catalog
+    /// (`EmbeddingTokenizerMismatch`).
+    TokenizerMismatch,
 }
 
 impl ModelError {
     /// Every error, in the order of its code in the results Group 0 keeps.
-    pub const ALL: [ModelError; 16] = [
+    pub const ALL: [ModelError; 17] = [
         ModelError::NameTaken,
         ModelError::ReservedName,
         ModelError::InvalidName,
@@ -280,6 +283,7 @@ impl ModelError {
         ModelError::BuiltinStays,
         ModelError::StillProjected,
         ModelError::NotReady,
+        ModelError::TokenizerMismatch,
     ];
 
     /// Its code: its position in [`ModelError::ALL`].
@@ -302,6 +306,7 @@ impl ModelError {
             ModelError::BuiltinStays => 13,
             ModelError::StillProjected => 14,
             ModelError::NotReady => 15,
+            ModelError::TokenizerMismatch => 16,
         }
     }
 }
