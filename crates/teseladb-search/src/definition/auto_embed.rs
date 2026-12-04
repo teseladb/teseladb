@@ -1,0 +1,634 @@
+//! The automatic embedding fields (026 FR-029, FR-030, `contracts/embed-index.md`): `autoEmbed`
+//! and its earlier form `text` in a `vectorSearch` index, `autoEmbed` and its earlier form
+//! `autoEmbedVector` in the mappings of a `search` index. A field names its model; the model comes
+//! from TeselaDB's catalog or from the tenant's provider, both handed in as an [`EmbedContext`]
+//! with the paths encrypted in use, so that checking a definition does no I/O.
+
+use teseladb_bson::Document;
+
+use super::fields::{Dynamic, FieldMapping, Mapping, SIMILARITIES, int32};
+use super::{
+    DefinitionError, StoredSource, embedding_model, int_of, join, no_embedding_service, one_of,
+    string_of, unrecognized,
+};
+
+/// The `autoEmbed` field type, of both kinds of index.
+pub const TYPE_AUTO_EMBED: &str = "autoEmbed";
+/// The earlier form of `autoEmbed` in a `vectorSearch` index.
+pub const TYPE_TEXT: &str = "text";
+/// The earlier form of `autoEmbed` in a `search` index, measured on the reference search server
+/// 1.70.6 (011 T052).
+pub const TYPE_AUTO_EMBED_VECTOR: &str = "autoEmbedVector";
+/// The one modality the fields take.
+pub const MODALITY_TEXT: &str = "text";
+const MODALITIES: [&str; 1] = [MODALITY_TEXT];
+
+const SIMILARITY_DOT_PRODUCT: &str = SIMILARITIES[1];
+const SIMILARITY_EUCLIDEAN: &str = SIMILARITIES[2];
+
+/// The dimensions a provider's model takes, as the documentation lists them, and its default.
+const PROVIDER_DIMENSIONS: [i64; 4] = [256, 512, 1024, 2048];
+const PROVIDER_DEFAULT_DIMENSIONS: i64 = 1024;
+
+/// How the segment keeps the vectors of a field (011).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quantization {
+    /// The whole vector, the default (measured on the reference search server 1.79.1, which
+    /// completes `float` where the documentation says `scalar`).
+    Float,
+    /// One byte a dimension.
+    Scalar,
+    /// One bit a dimension, rescored with the whole vector.
+    Binary,
+    /// One bit a dimension, without rescoring.
+    BinaryNoRescore,
+}
+
+impl Quantization {
+    /// Every value, in the order of the reference search server's error.
+    pub const ALL: [Quantization; 4] = [
+        Quantization::Binary,
+        Quantization::BinaryNoRescore,
+        Quantization::Float,
+        Quantization::Scalar,
+    ];
+
+    /// Its name in a definition.
+    pub fn name(self) -> &'static str {
+        match self {
+            Quantization::Float => "float",
+            Quantization::Scalar => "scalar",
+            Quantization::Binary => "binary",
+            Quantization::BinaryNoRescore => "binaryNoRescore",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Quantization> {
+        Quantization::ALL.into_iter().find(|q| q.name() == name)
+    }
+
+    /// The similarity a field takes when it names none: `dotProduct` with `float` and `scalar`,
+    /// `euclidean` with the binary ones, as in the documentation.
+    fn default_similarity(self) -> &'static str {
+        match self {
+            Quantization::Float | Quantization::Scalar => SIMILARITY_DOT_PRODUCT,
+            Quantization::Binary | Quantization::BinaryNoRescore => SIMILARITY_EUCLIDEAN,
+        }
+    }
+}
+
+/// What a model gives (`data-model.md` §1 of 026).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelKind {
+    /// A dense vector a text.
+    Embedding,
+    /// A score of a query and a text.
+    CrossEncoder,
+    /// A sparse vector of weighted terms.
+    Sparse,
+}
+
+impl ModelKind {
+    /// Its name in the catalog.
+    pub fn name(self) -> &'static str {
+        match self {
+            ModelKind::Embedding => "embedding",
+            ModelKind::CrossEncoder => "cross-encoder",
+            ModelKind::Sparse => "sparse",
+        }
+    }
+}
+
+/// Where a model is in its life (`data-model.md` §1 of 026).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelState {
+    /// Loaded, not yet on every node.
+    Registering,
+    /// On every node: indexes may use it.
+    Ready,
+    /// Being dropped.
+    Retiring,
+}
+
+impl ModelState {
+    /// Its name in the catalog.
+    pub fn name(self) -> &'static str {
+        match self {
+            ModelState::Registering => "REGISTERING",
+            ModelState::Ready => "READY",
+            ModelState::Retiring => "RETIRING",
+        }
+    }
+}
+
+/// Which code embeds with a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelLevel {
+    /// Tier 1: a static table in the node.
+    Static,
+    /// Tier 2: an encoder on the cluster's inference threads.
+    Encoder,
+    /// Tier 3: the tenant's provider.
+    Provider,
+}
+
+/// A model as the catalog lists it to a tenant: the cluster's models and its provider's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogModel {
+    /// Name.
+    pub name: String,
+    /// Tier.
+    pub level: ModelLevel,
+    /// What it gives.
+    pub kind: ModelKind,
+    /// State.
+    pub state: ModelState,
+    /// Dimensions of its output.
+    pub dimensions: i64,
+    /// Shorter dimensions it was trained for, in rising order.
+    pub matryoshka_dimensions: Vec<i64>,
+}
+
+/// What checking an automatic embedding field needs besides the definition.
+#[derive(Clone, Copy, Debug)]
+pub struct EmbedContext<'a> {
+    /// The catalog the tenant sees.
+    pub models: &'a [CatalogModel],
+    /// Whether the tenant has a provider configured.
+    pub provider_configured: bool,
+    /// Whether the cluster has inference threads for the models of tier 2.
+    pub inference_threads: bool,
+    /// The paths encrypted in use (017) of the collection.
+    pub encrypted_paths: &'a [String],
+}
+
+impl EmbedContext<'static> {
+    /// Nothing: no catalog, no provider, no inference threads, no encrypted field.
+    pub const NONE: EmbedContext<'static> = EmbedContext {
+        models: &[],
+        provider_configured: false,
+        inference_threads: false,
+        encrypted_paths: &[],
+    };
+}
+
+/// Which form a field takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoEmbedForm {
+    /// `autoEmbed` of a `vectorSearch` index.
+    VectorAutoEmbed,
+    /// `text` of a `vectorSearch` index.
+    VectorText,
+    /// `autoEmbed` of a `search` index.
+    SearchAutoEmbed,
+    /// `autoEmbedVector` of a `search` index.
+    SearchAutoEmbedVector,
+}
+
+impl AutoEmbedForm {
+    fn type_name(self) -> &'static str {
+        match self {
+            AutoEmbedForm::VectorAutoEmbed | AutoEmbedForm::SearchAutoEmbed => TYPE_AUTO_EMBED,
+            AutoEmbedForm::VectorText => TYPE_TEXT,
+            AutoEmbedForm::SearchAutoEmbedVector => TYPE_AUTO_EMBED_VECTOR,
+        }
+    }
+
+    /// The options the reference search server asks for, in its order.
+    fn required(self) -> &'static [&'static str] {
+        match self {
+            AutoEmbedForm::VectorAutoEmbed | AutoEmbedForm::SearchAutoEmbed => {
+                &["model", "modality"]
+            }
+            AutoEmbedForm::VectorText => &[],
+            AutoEmbedForm::SearchAutoEmbedVector => &["model", "modality", "sourceField"],
+        }
+    }
+
+    fn allowed(self) -> &'static [&'static str] {
+        match self {
+            AutoEmbedForm::VectorAutoEmbed | AutoEmbedForm::VectorText => &[
+                "type",
+                "path",
+                "model",
+                "modality",
+                "numDimensions",
+                "similarity",
+                "quantization",
+            ],
+            AutoEmbedForm::SearchAutoEmbed => {
+                &["type", "model", "modality", "numDimensions", "similarity", "quantization"]
+            }
+            AutoEmbedForm::SearchAutoEmbedVector => &[
+                "type",
+                "model",
+                "modality",
+                "sourceField",
+                "numDimensions",
+                "similarity",
+                "quantization",
+            ],
+        }
+    }
+}
+
+/// An automatic embedding field. Once checked against the catalog its dimensions, similarity and
+/// quantization are filled in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutoEmbedField {
+    /// Its form.
+    pub form: AutoEmbedForm,
+    /// The path of the text: `path` in a `vectorSearch` index, the mapped field in a `search`
+    /// index, `sourceField` in `autoEmbedVector`.
+    pub source: String,
+    /// The model, as named.
+    pub model: String,
+    /// `text`, when given.
+    pub modality: Option<String>,
+    /// Dimensions of the vectors.
+    pub dimensions: Option<i64>,
+    /// `cosine`, `dotProduct` or `euclidean`.
+    pub similarity: Option<String>,
+    /// How the segment keeps the vectors.
+    pub quantization: Option<Quantization>,
+}
+
+/// A model of the field that the tenant's provider would give, had it one.
+pub(crate) struct NeedsProvider(pub(crate) String);
+
+impl AutoEmbedField {
+    /// Reads field `d` at `at` of form `form`; a `search` field's source is set by its mapping.
+    pub(crate) fn parse(
+        d: &Document,
+        at: &str,
+        form: AutoEmbedForm,
+    ) -> Result<AutoEmbedField, DefinitionError> {
+        embedding_model(d, at, form.required())?;
+        if let Some((k, _)) = d.iter().find(|(k, _)| !form.allowed().contains(k)) {
+            return Err(unrecognized(at, k));
+        }
+        let source = match form {
+            AutoEmbedForm::VectorAutoEmbed | AutoEmbedForm::VectorText => string_of(d, at, "path")?
+                .ok_or_else(|| DefinitionError::shape(&join(at, "path"), "is required"))?
+                .to_owned(),
+            AutoEmbedForm::SearchAutoEmbedVector => {
+                string_of(d, at, "sourceField")?.unwrap_or_default().to_owned()
+            }
+            AutoEmbedForm::SearchAutoEmbed => String::new(),
+        };
+        // Only `text` may leave `model` out: the reference search server's default model.
+        let model = string_of(d, at, "model")?
+            .unwrap_or(teseladb_names::SEARCH_DEFAULT_EMBEDDING_MODEL)
+            .to_owned();
+        let quantization = match string_of(d, at, "quantization")? {
+            None => None,
+            Some(q) => Some(Quantization::from_name(q).ok_or_else(|| {
+                let names: Vec<&str> = Quantization::ALL.iter().map(|q| q.name()).collect();
+                let what = format!("must be one of [{}]", names.join(", "));
+                DefinitionError::shape(&join(at, "quantization"), what)
+            })?),
+        };
+        Ok(AutoEmbedField {
+            form,
+            source,
+            model,
+            modality: one_of(d, at, "modality", &MODALITIES)?.map(str::to_owned),
+            dimensions: int_of(d, at, "numDimensions")?,
+            similarity: one_of(d, at, "similarity", &SIMILARITIES)?.map(str::to_owned),
+            quantization,
+        })
+    }
+
+    /// The field checked against `ctx`, with its defaults: an `Err(Ok(_))` is a model only a
+    /// provider the tenant lacks would give, which an update takes (011 T052).
+    pub(crate) fn resolve(
+        &self,
+        ctx: &EmbedContext<'_>,
+    ) -> Result<AutoEmbedField, Result<NeedsProvider, DefinitionError>> {
+        let wanted = if self.model == teseladb_names::MODEL_DEFAULT {
+            teseladb_names::MODEL_STATIC_MULTILINGUAL_1
+        } else {
+            self.model.as_str()
+        };
+        let Some(model) = ctx.models.iter().find(|m| m.name == wanted) else {
+            let ours = wanted.starts_with(teseladb_names::MODEL_PREFIX) || wanted.contains('/');
+            if ours || ctx.provider_configured {
+                return Err(Err(invalid(format!("embedding model not found: {}", self.model))));
+            }
+            return Err(Ok(NeedsProvider(self.model.clone())));
+        };
+        check_model(model, &self.model, ctx).map_err(Err)?;
+        let dimensions = self.dimensions_of(model).map_err(Err)?;
+        if let Some(p) = encrypted(&self.source, ctx.encrypted_paths) {
+            return Err(Err(invalid(format!("cannot embed an encrypted field: {p}"))));
+        }
+        let quantization = self.quantization.unwrap_or(Quantization::Float);
+        let similarity =
+            self.similarity.clone().unwrap_or_else(|| quantization.default_similarity().to_owned());
+        Ok(AutoEmbedField {
+            dimensions: Some(dimensions),
+            similarity: Some(similarity),
+            quantization: Some(quantization),
+            ..self.clone()
+        })
+    }
+
+    /// The dimensions asked for, or the model's: one of the model's own, its Matryoshka ones, or
+    /// with a provider's model one of those the documentation lists.
+    fn dimensions_of(&self, model: &CatalogModel) -> Result<i64, DefinitionError> {
+        let (allowed, default) = match model.level {
+            ModelLevel::Provider => (PROVIDER_DIMENSIONS.to_vec(), PROVIDER_DEFAULT_DIMENSIONS),
+            ModelLevel::Static | ModelLevel::Encoder => {
+                let mut all = model.matryoshka_dimensions.clone();
+                all.push(model.dimensions);
+                all.sort_unstable();
+                all.dedup();
+                (all, model.dimensions)
+            }
+        };
+        let Some(asked) = self.dimensions else { return Ok(default) };
+        if allowed.contains(&asked) {
+            return Ok(asked);
+        }
+        let list: Vec<String> = allowed.iter().map(i64::to_string).collect();
+        Err(invalid(format!(
+            "numDimensions {asked} is not a dimension of embedding model {}; it takes [{}]",
+            self.model,
+            list.join(", ")
+        )))
+    }
+
+    /// The field as the definition shows it.
+    pub fn normalized(&self) -> Document {
+        let mut d = Document::new().with("type", self.form.type_name());
+        match self.form {
+            AutoEmbedForm::VectorAutoEmbed | AutoEmbedForm::VectorText => {
+                d.push("path", self.source.as_str());
+            }
+            AutoEmbedForm::SearchAutoEmbedVector => d.push("sourceField", self.source.as_str()),
+            AutoEmbedForm::SearchAutoEmbed => {}
+        }
+        d.push("model", self.model.as_str());
+        if let Some(m) = &self.modality {
+            d.push("modality", m.as_str());
+        }
+        if let Some(n) = self.dimensions {
+            d.push("numDimensions", int32(n));
+        }
+        if let Some(s) = &self.similarity {
+            d.push("similarity", s.as_str());
+        }
+        if let Some(q) = self.quantization {
+            d.push("quantization", q.name());
+        }
+        d
+    }
+}
+
+fn invalid(message: String) -> DefinitionError {
+    DefinitionError::Invalid(message)
+}
+
+/// A model an embedding field may use: `READY`, of kind `embedding`, and of tier 2 only with
+/// inference threads.
+fn check_model(
+    model: &CatalogModel,
+    named: &str,
+    ctx: &EmbedContext<'_>,
+) -> Result<(), DefinitionError> {
+    if model.state != ModelState::Ready {
+        return Err(invalid(format!(
+            "embedding model not ready: {named} is {}",
+            model.state.name()
+        )));
+    }
+    if model.kind != ModelKind::Embedding {
+        return Err(invalid(format!(
+            "embedding model kind mismatch: {named} is {}",
+            model.kind.name()
+        )));
+    }
+    if model.level == ModelLevel::Encoder && !ctx.inference_threads {
+        return Err(invalid("no inference threads configured".to_owned()));
+    }
+    Ok(())
+}
+
+/// `source` when it is or lies under a path encrypted in use.
+fn encrypted<'a>(source: &'a str, paths: &[String]) -> Option<&'a str> {
+    paths
+        .iter()
+        .any(|p| source == p || source.strip_prefix(p.as_str()).is_some_and(|r| r.starts_with('.')))
+        .then_some(source)
+}
+
+/// The fields of a `vectorSearch` index checked against `ctx`: the first refusal in their order,
+/// and the `text` fields' provider models refused together, as the reference search server lists
+/// them.
+pub(crate) fn resolve_vector_fields(
+    fields: Vec<super::VectorField>,
+    ctx: &EmbedContext<'_>,
+) -> Result<Vec<super::VectorField>, DefinitionError> {
+    let mut needs_provider: Vec<String> = Vec::new();
+    let mut out = Vec::with_capacity(fields.len());
+    for field in fields {
+        let super::VectorField::AutoEmbed(f) = &field else {
+            out.push(field);
+            continue;
+        };
+        match f.resolve(ctx) {
+            Ok(done) => out.push(super::VectorField::AutoEmbed(done)),
+            Err(Ok(NeedsProvider(model))) if f.form == AutoEmbedForm::VectorText => {
+                needs_provider.push(model);
+            }
+            Err(Ok(NeedsProvider(model))) => {
+                return Err(DefinitionError::Unsupported(format!(
+                    "CanonicalModel: {model} not registered yet, supported models are: []"
+                )));
+            }
+            Err(Err(e)) => return Err(e),
+        }
+    }
+    if needs_provider.is_empty() { Ok(out) } else { Err(no_embedding_service(&needs_provider)) }
+}
+
+/// The parts of a `search` definition an automatic embedding field constrains.
+pub(crate) struct SearchParts<'a> {
+    pub(crate) mappings: &'a Mapping,
+    pub(crate) stored_source: &'a StoredSource,
+    pub(crate) type_sets: &'a [(String, Vec<FieldMapping>)],
+}
+
+/// The mappings of a `search` definition with their automatic embedding fields checked against
+/// the limits of the type (no dynamic mapping, no `storedSource`, not inside `embeddedDocuments`
+/// or a type set, not beside `document`, `embeddedDocuments` or `geo`, one source path once) and
+/// then against `ctx`; the provider models the tenant lacks are refused together.
+pub(crate) fn resolve_search(
+    parts: &SearchParts<'_>,
+    ctx: &EmbedContext<'_>,
+) -> Result<Mapping, DefinitionError> {
+    for (i, (_, types)) in parts.type_sets.iter().enumerate() {
+        if let Some(j) = types.iter().position(|t| matches!(t, FieldMapping::AutoEmbed(_))) {
+            let at = format!("typeSets[{i}].types[{j}]");
+            return Err(DefinitionError::shape(&at, "autoEmbed must not be in a typeSet"));
+        }
+    }
+    let mut walk = Walk::default();
+    walk.mapping(parts.mappings, "", "mappings", false)?;
+    if walk.sources.is_empty() {
+        return Ok(parts.mappings.clone());
+    }
+    if let Some(at) = walk.dynamic.first() {
+        return Err(DefinitionError::shape(at, "must be false in an index with autoEmbed fields"));
+    }
+    if *parts.stored_source != StoredSource::None {
+        let what = "must not be set in an index with autoEmbed fields";
+        return Err(DefinitionError::shape("storedSource", what));
+    }
+    let mut needs_provider: Vec<String> = Vec::new();
+    let mapping = resolve_mapping(parts.mappings, "", ctx, &mut needs_provider)?;
+    if needs_provider.is_empty() { Ok(mapping) } else { Err(no_embedding_service(&needs_provider)) }
+}
+
+/// What a walk of the mappings found: the source paths embedded and the mappings with dynamic
+/// indexing, by their place in the definition.
+#[derive(Default)]
+struct Walk {
+    sources: Vec<String>,
+    dynamic: Vec<String>,
+}
+
+impl Walk {
+    fn mapping(
+        &mut self,
+        m: &Mapping,
+        prefix: &str,
+        at: &str,
+        in_embedded: bool,
+    ) -> Result<(), DefinitionError> {
+        if m.dynamic != Dynamic::Off {
+            self.dynamic.push(join(at, "dynamic"));
+        }
+        for (name, types) in &m.fields {
+            let field_at = join(&join(at, "fields"), name);
+            let source = join(prefix, name);
+            self.field(types, &source, &field_at, in_embedded)?;
+            for t in types {
+                match t {
+                    FieldMapping::Document(inner) => {
+                        self.mapping(inner, &source, &field_at, in_embedded)?;
+                    }
+                    FieldMapping::EmbeddedDocuments(inner) => {
+                        self.mapping(inner, &source, &field_at, true)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn field(
+        &mut self,
+        types: &[FieldMapping],
+        source: &str,
+        at: &str,
+        in_embedded: bool,
+    ) -> Result<(), DefinitionError> {
+        let autos: Vec<&AutoEmbedField> = types
+            .iter()
+            .filter_map(|t| match t {
+                FieldMapping::AutoEmbed(f) => Some(f),
+                _ => None,
+            })
+            .collect();
+        if autos.is_empty() {
+            return Ok(());
+        }
+        if in_embedded {
+            return Err(DefinitionError::shape(
+                at,
+                "autoEmbed must not be inside embeddedDocuments",
+            ));
+        }
+        let beside = types.iter().find_map(|t| match t {
+            FieldMapping::Document(_) => Some("document"),
+            FieldMapping::EmbeddedDocuments(_) => Some("embeddedDocuments"),
+            FieldMapping::Geo { .. } => Some("geo"),
+            _ => None,
+        });
+        if let Some(kind) = beside {
+            let what = format!("autoEmbed must not be combined with {kind}");
+            return Err(DefinitionError::shape(at, what));
+        }
+        for f in autos {
+            let embedded = match f.form {
+                AutoEmbedForm::SearchAutoEmbedVector => f.source.clone(),
+                _ => source.to_owned(),
+            };
+            if self.sources.contains(&embedded) {
+                let what =
+                    format!("source field {embedded} is embedded by another autoEmbed field");
+                return Err(DefinitionError::shape(at, what));
+            }
+            self.sources.push(embedded);
+        }
+        Ok(())
+    }
+}
+
+/// `m` with each automatic embedding field checked against `ctx`; a field's source is its path
+/// under `prefix` unless it names its `sourceField`.
+fn resolve_mapping(
+    m: &Mapping,
+    prefix: &str,
+    ctx: &EmbedContext<'_>,
+    needs_provider: &mut Vec<String>,
+) -> Result<Mapping, DefinitionError> {
+    let fields = m
+        .fields
+        .iter()
+        .map(|(name, types)| {
+            let source = join(prefix, name);
+            let types = types
+                .iter()
+                .map(|t| resolve_type(t, &source, ctx, needs_provider))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((name.clone(), types))
+        })
+        .collect::<Result<Vec<_>, DefinitionError>>()?;
+    Ok(Mapping { fields, ..m.clone() })
+}
+
+fn resolve_type(
+    t: &FieldMapping,
+    source: &str,
+    ctx: &EmbedContext<'_>,
+    needs_provider: &mut Vec<String>,
+) -> Result<FieldMapping, DefinitionError> {
+    Ok(match t {
+        FieldMapping::AutoEmbed(f) => {
+            let f = match f.form {
+                AutoEmbedForm::SearchAutoEmbed => {
+                    AutoEmbedField { source: source.to_owned(), ..f.clone() }
+                }
+                _ => f.clone(),
+            };
+            match f.resolve(ctx) {
+                Ok(done) => FieldMapping::AutoEmbed(done),
+                Err(Ok(NeedsProvider(model))) => {
+                    needs_provider.push(model);
+                    FieldMapping::AutoEmbed(f)
+                }
+                Err(Err(e)) => return Err(e),
+            }
+        }
+        FieldMapping::Document(inner) => {
+            FieldMapping::Document(resolve_mapping(inner, source, ctx, needs_provider)?)
+        }
+        FieldMapping::EmbeddedDocuments(inner) => {
+            FieldMapping::EmbeddedDocuments(resolve_mapping(inner, source, ctx, needs_provider)?)
+        }
+        other => other.clone(),
+    })
+}
