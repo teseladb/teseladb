@@ -130,6 +130,9 @@ pub struct HashAggregate {
     outside: Charge,
     input_rows: u64,
     hashes: Vec<u64>,
+    /// The rows of a batch, each its own number: those of the one partition while the groups are kept together,
+    /// kept from a batch to the next.
+    every: Vec<usize>,
     /// The batches of the final emission, coalesced from its stretches.
     out: Option<BatchCoalescer>,
     groups: Vec<usize>,
@@ -272,6 +275,7 @@ impl HashAggregate {
             outside: Charge::default(),
             input_rows: 0,
             hashes: Vec::new(),
+            every: Vec::new(),
             out: None,
             groups: Vec::new(),
             queue: VecDeque::new(),
@@ -421,7 +425,14 @@ impl HashAggregate {
         };
         let mut hashes = std::mem::take(&mut self.hashes);
         let keys = self.keys.as_ref().invariant("aggregation not started")?;
-        let key_rows = keys.rows(&key_columns, &mut hashes)?;
+        // While the groups are kept together every row goes to their one table, and no hash chooses its
+        // partition: the table may then hash only the keys it searches for.
+        let key_rows = match (self.fanout, self.partitions.first()) {
+            (1, Some(only)) if !keyless => {
+                keys.rows_of_one_table(&key_columns, &only.groups, &mut hashes)?
+            }
+            _ => keys.rows(&key_columns, &mut hashes)?,
+        };
         let masks =
             if merge { vec![None; self.aggregates.len()] } else { self.filter_masks(batch)? };
         let arguments = (0..self.aggregates.len())
@@ -433,19 +444,34 @@ impl HashAggregate {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut which: Vec<Vec<usize>> = vec![Vec::new(); self.fanout];
-        if keyless {
-            if let Some(hash) = hashes.first() {
-                which[partition_of(*hash, self.fanout)] = (0..rows).collect();
-            }
+        // The rows of each partition. Those of the one partition of groups kept together are the rows of the
+        // batch, whose numbers are kept from a batch to the next: written again for every batch, a number a row,
+        // they were 13 % of the time of an aggregation by a text of five values (025 campaign, sampled run of
+        // `aggregate_floor`, line `device`).
+        let mut every = std::mem::take(&mut self.every);
+        let mut which: Vec<Vec<usize>> = Vec::new();
+        if self.fanout == 1 {
+            let known = every.len();
+            every.extend(known..rows);
         } else {
-            for (row, hash) in hashes.iter().enumerate() {
-                which[partition_of(*hash, self.fanout)].push(row);
+            which = vec![Vec::new(); self.fanout];
+            if keyless {
+                if let Some(hash) = hashes.first() {
+                    which[partition_of(*hash, self.fanout)] = (0..rows).collect();
+                }
+            } else {
+                for (row, hash) in hashes.iter().enumerate() {
+                    which[partition_of(*hash, self.fanout)].push(row);
+                }
             }
         }
+        let parts: Vec<&[usize]> = match self.fanout {
+            1 => vec![&every[..rows]],
+            _ => which.iter().map(Vec::as_slice).collect(),
+        };
         let mut groups = std::mem::take(&mut self.groups);
         let merging = merge || self.mode == AggregateMode::Final;
-        for (part, rows_of) in which.iter().enumerate() {
+        for (part, &rows_of) in parts.iter().enumerate() {
             if rows_of.is_empty() {
                 continue;
             }
@@ -483,6 +509,8 @@ impl HashAggregate {
                 }
             }
         }
+        drop(parts);
+        self.every = every;
         self.groups = groups;
         self.hashes = hashes;
         Ok(())
@@ -941,5 +969,71 @@ mod tests {
         assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 1, "its one group");
         let asked = groups::rows_asked();
         assert!(asked <= 4, "{asked} rows asked of the table of groups for two batches");
+    }
+
+    /// The groups of two batches of ten thousand rows each, whose keys are the columns `keys` of `columns`.
+    fn groups_of_two_batches(columns: Vec<(&str, ArrayRef)>, keys: &[&str]) -> usize {
+        let fields: Vec<Field> = columns
+            .iter()
+            .map(|(name, column)| Field::new(*name, column.data_type().clone(), true))
+            .collect();
+        let schema = Rc::new(Schema::new(fields));
+        let batch = RecordBatch::try_new(
+            Rc::clone(&schema),
+            columns.into_iter().map(|(_, column)| column).collect(),
+        )
+        .expect("a batch");
+        let group_by = keys
+            .iter()
+            .map(|key| {
+                let column = crate::physical_expr::expressions::col(key, &schema).expect("a key");
+                (column, (*key).to_owned())
+            })
+            .collect();
+        let aggregate =
+            HashAggregate::try_new(AggregateMode::Single, group_by, Vec::new(), schema.clone())
+                .expect("an aggregation");
+        let source = BatchSource::new(schema, vec![batch.clone(), batch]);
+        let mut root = Node::new(Box::new(aggregate), vec![Node::leaf(Box::new(source))]);
+        let env = StatementEnv::new(0, 1, MemoryAccount::new(usize::MAX));
+        let out = Driver::new(&env, Budget::unlimited).run(&mut root).expect("the run ends");
+        out.iter().map(RecordBatch::num_rows).sum()
+    }
+
+    /// The rows of a key of one text of a few values, a country or a segment, find their group by the bytes of
+    /// their text among the texts seen last: only a text that was not there is hashed, to search it in its table.
+    /// Hashed for every row, to choose among partitions that are one while the groups fit, and searched with that
+    /// hash, the keys of an aggregation by a text of five values were 83 % of its time (025 campaign, sampled run
+    /// of `aggregate_floor`, line `device`).
+    #[test]
+    fn an_aggregation_by_a_text_of_a_few_values_hashes_the_texts_it_has_not_seen_and_no_row_more() {
+        use teseladb_columns::array::StringArray;
+
+        let countries = ["ES", "FR", "PT", "IT", "DE"];
+        let texts: ArrayRef =
+            Rc::new(StringArray::from_iter_values((0..10_000).map(|n| countries[(n * 7) % 5])));
+        let _ = groups::texts_hashed();
+        assert_eq!(groups_of_two_batches(vec![("country", texts)], &["country"]), 5);
+        let hashed = groups::texts_hashed();
+        assert!(hashed <= 100, "{hashed} texts hashed for 20,000 rows of five values");
+    }
+
+    /// The same inside a key of several columns, whose texts are told by codes: the hash of a text seen last comes
+    /// with its code.
+    #[test]
+    fn a_key_of_a_number_and_a_text_of_a_few_values_hashes_the_texts_it_has_not_seen_and_no_row_more()
+     {
+        use teseladb_columns::array::StringArray;
+
+        let devices = ["mobile", "desktop", "tablet", "tv", "watch"];
+        let texts: ArrayRef =
+            Rc::new(StringArray::from_iter_values((0..10_000).map(|n| devices[(n * 7) % 5])));
+        let numbers: ArrayRef = Rc::new(Int64Array::from_iter_values((0..10_000).map(|n| n % 101)));
+        let _ = groups::texts_hashed();
+        let groups =
+            groups_of_two_batches(vec![("n", numbers), ("device", texts)], &["n", "device"]);
+        assert_eq!(groups, 505, "every number with every text");
+        let hashed = groups::texts_hashed();
+        assert!(hashed <= 100, "{hashed} texts hashed for 20,000 rows of five values");
     }
 }

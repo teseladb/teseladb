@@ -196,7 +196,7 @@ struct Codes {
 }
 
 impl Codes {
-    fn try_new(types: &[DataType]) -> Result<Self> {
+    fn try_new(types: &[DataType], keyed: Keyed) -> Result<Self> {
         let coded: Vec<DataType> = types
             .iter()
             .map(|data_type| if is_texts(data_type) { DataType::UInt32 } else { data_type.clone() })
@@ -206,7 +206,7 @@ impl Codes {
         let inline = inline_length(&converter, &coded)?;
         let texts = types
             .iter()
-            .map(|data_type| is_texts(data_type).then(|| RefCell::new(TextGroups::default())))
+            .map(|data_type| is_texts(data_type).then(|| RefCell::new(TextGroups::new(keyed))))
             .collect();
         Ok(Self { texts, converter, inline })
     }
@@ -260,14 +260,67 @@ fn short_word(text: &[u8]) -> u64 {
     text.first().map_or(0, |&byte| u64::from(byte))
 }
 
-/// The hash of a text as the key of its groups: that of its word and its length when it is short, so that it
-/// costs what a number's does, and that of its bytes when it is not.
+/// [`short_word`] of the text of `len` bytes, at most [`WORD_TEXT`], that starts at `start` of `values`. Where
+/// `values` has eight bytes from there they are read at once, and those after the text cleared: no step depends
+/// on the length of the text, which a column of texts of several lengths changes from a row to the next. The
+/// last texts of a column, with fewer bytes after them, are put together by their length.
+#[inline]
+fn word_at(values: &[u8], start: usize, len: usize) -> u64 {
+    match values.get(start..).and_then(|rest| rest.first_chunk::<WORD_TEXT>()) {
+        Some(eight) => {
+            let after = (WORD_TEXT.saturating_sub(len) * 8) as u32;
+            u64::from_le_bytes(*eight) & u64::MAX.checked_shr(after).unwrap_or(0)
+        }
+        None => short_word(&values[start..start + len]),
+    }
+}
+
+/// The hash of a text of one word, `word` with `len` bytes, as the key of its groups: what a number's costs.
+#[inline]
+fn word_hash(keyed: &Keyed, word: u64, len: usize) -> u64 {
+    hashed();
+    keyed.pair(word, len as u64)
+}
+
+/// The hash of a text as the key of its groups: that of its word and its length when it is short
+/// ([`word_hash`]), and that of its bytes when it is not.
 #[inline]
 fn text_hash(keyed: &Keyed, text: &[u8]) -> u64 {
     match text.len() <= WORD_TEXT {
-        true => keyed.pair(short_word(text), text.len() as u64),
-        false => keyed.bytes(text),
+        true => word_hash(keyed, short_word(text), text.len()),
+        false => {
+            hashed();
+            keyed.bytes(text)
+        }
     }
+}
+
+/// The hash of the text of each row of `data`, a column of texts, after those `hashes` has.
+fn hash_texts(keyed: &Keyed, data: &ArrayData, hashes: &mut Vec<u64>) {
+    let (text, rows) = texts_of(data);
+    hashes.extend((0..rows).map(|row| match text(row) {
+        Some(text) => text_hash(keyed, text),
+        None => keyed.word(NULL_TEXT),
+    }));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The texts this thread's aggregations hashed ([`texts_hashed`]).
+    static HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, a text hashed.
+#[inline]
+fn hashed() {
+    #[cfg(test)]
+    HASHED.with(|texts| texts.set(texts.get() + 1));
+}
+
+/// The texts this thread's aggregations hashed since the last call.
+#[cfg(test)]
+pub(crate) fn texts_hashed() -> u64 {
+    HASHED.with(|texts| texts.replace(0))
 }
 
 /// What a null key hashes as, when the key is one column of texts.
@@ -306,10 +359,11 @@ impl KeyRows {
         let by_columns = types.len() > 1
             && types.iter().any(is_texts)
             && types.iter().all(|t| is_texts(t) || number_bytes(t).is_some());
-        let codes = if by_columns { Some(Codes::try_new(types)?) } else { None };
+        let keyed = Keyed::new(seed);
+        let codes = if by_columns { Some(Codes::try_new(types, keyed)?) } else { None };
         Ok(Self {
             converter,
-            keyed: Keyed::new(seed),
+            keyed,
             types: types.to_vec(),
             inline,
             texts,
@@ -352,16 +406,13 @@ impl KeyRows {
             of_column.clear();
             if is_texts(&self.types[at]) {
                 let data = column.to_data();
-                {
-                    let (text, _) = texts_of(&data);
-                    of_column.extend((0..rows).map(|row| match text(row) {
-                        Some(text) => text_hash(&self.keyed, text),
-                        None => self.keyed.word(NULL_TEXT),
-                    }));
-                }
                 match self.codes.as_ref().and_then(|codes| codes.texts[at].as_ref()) {
-                    Some(texts) => written.push(texts.borrow_mut().codes(&data, &of_column)),
-                    None => written.push(Rc::clone(column)),
+                    // Its table gives the hash of each text with its code: that of a text seen last is kept.
+                    Some(texts) => written.push(texts.borrow_mut().codes(&data, &mut of_column)),
+                    None => {
+                        hash_texts(&self.keyed, &data, &mut of_column);
+                        written.push(Rc::clone(column));
+                    }
                 }
             } else {
                 let column = normalize_floats(column);
@@ -417,13 +468,7 @@ impl KeyRows {
         if let (true, [column]) = (self.texts, columns) {
             // One column of texts: each is hashed where it is, and no key is written.
             let data = column.to_data();
-            {
-                let (text, rows) = texts_of(&data);
-                hashes.extend((0..rows).map(|row| match text(row) {
-                    Some(text) => text_hash(&self.keyed, text),
-                    None => self.keyed.word(NULL_TEXT),
-                }));
-            }
+            hash_texts(&self.keyed, &data, hashes);
             return Ok(KeyBatch::Texts(data));
         }
         if let (Some(bytes), [column]) = (self.numbers, columns) {
@@ -442,6 +487,22 @@ impl KeyRows {
         Ok(KeyBatch::Rows(rows))
     }
 
+    /// [`KeyRows::rows`] for a batch whose rows all go to `table`, the one table of its aggregation: the texts of
+    /// a key of one column of texts are not hashed here while the table is of few groups, which hashes those it
+    /// has not seen last ([`TextGroups::intern`]). `hashes` is then left empty.
+    pub(crate) fn rows_of_one_table(
+        &self,
+        columns: &[ArrayRef],
+        table: &GroupTable,
+        hashes: &mut Vec<u64>,
+    ) -> Result<KeyBatch> {
+        if let (true, [column]) = (self.texts && table.len() < STAGED_FROM, columns) {
+            hashes.clear();
+            return Ok(KeyBatch::Texts(column.to_data()));
+        }
+        self.rows(columns, hashes)
+    }
+
     /// The empty groups of a partition.
     pub(crate) fn table(&self) -> GroupTable {
         // The keys as they are written now: with codes in place of their texts, or as they are.
@@ -456,7 +517,7 @@ impl KeyRows {
         GroupTable {
             values: converter.empty_rows(0, 0),
             table,
-            texts: self.texts.then(TextGroups::default),
+            texts: self.texts.then(|| TextGroups::new(self.keyed)),
             numbers: self.numbers.map(NumberGroups::new),
             reads: 0,
             found: Vec::new(),
@@ -522,7 +583,7 @@ struct TextSlot {
 /// group. An aggregation by a text of a few values, a country or a segment, wrote every row's key in the row
 /// format and read its group's back to compare them: the two were 29 % and 34 % of the CPU of such an aggregation
 /// of ten million rows (025 campaign, profiled pass `p2-all`).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct TextGroups {
     /// Where the text of each group ends in `bytes`, in the order of the groups; the null key's is empty.
     ends: Vec<usize>,
@@ -530,9 +591,76 @@ struct TextGroups {
     /// The group of the null key, once a row had it.
     null: Option<u32>,
     table: HashTable<TextSlot>,
+    /// What hashes its texts: a text is hashed when its table is searched for it, and not before.
+    keyed: Keyed,
+    /// The texts of one word seen last, each at the place a few bits of its word say ([`seen_place`]): asked
+    /// before the table, for the group of their text and for its hash. Empty until a row comes, and once the
+    /// groups are as many as those of a table asked ahead ([`STAGED_FROM`]).
+    seen: Vec<Seen>,
+}
+
+/// A text of one word seen last: its word and its length, with its hash and its group.
+#[derive(Debug, Clone, Copy)]
+struct Seen {
+    word: u64,
+    hash: u64,
+    group: u32,
+    len: u8,
+}
+
+/// The place of no text: the length of none of one word.
+const NOT_SEEN: Seen = Seen { word: 0, hash: 0, group: 0, len: u8::MAX };
+
+/// The fewest places of the texts seen last a table of texts keeps.
+const SEEN_LEAST: usize = 256;
+
+/// The most: a table of more groups than an eighth of them finds more and more of its texts in the place of
+/// another, and searches for those as it did all.
+const SEEN_MOST: usize = 4096;
+
+/// The places a table of texts keeps for each of its groups, so that few of its texts share one: with 200 texts
+/// in 256 places, more than half of them did.
+const SEEN_A_GROUP: usize = 8;
+
+/// Where a text of one word, `word` with `len` bytes, is among the `places` texts seen last, a power of two or
+/// none.
+#[inline]
+fn seen_place(word: u64, len: u8, places: usize) -> usize {
+    let mixed = (word ^ u64::from(len)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+    mixed as usize & places.saturating_sub(1)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The texts of one word this thread's tables of texts searched in their table ([`searched`]).
+    static SEARCHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, a text of one word searched in its table.
+#[inline]
+fn searched() {
+    #[cfg(test)]
+    SEARCHED.with(|texts| texts.set(texts.get() + 1));
+}
+
+/// The offsets, the bytes and the nulls of `data`, a column of texts or binary values with 32-bit offsets.
+fn text_parts(data: &ArrayData) -> (&[i32], &[u8], Option<&NullBuffer>) {
+    let offsets = &data.buffers()[0].typed_data::<i32>()[data.offset()..];
+    (offsets, data.buffers()[1].as_slice(), data.nulls())
 }
 
 impl TextGroups {
+    fn new(keyed: Keyed) -> Self {
+        Self {
+            ends: Vec::new(),
+            bytes: Vec::new(),
+            null: None,
+            table: HashTable::new(),
+            keyed,
+            seen: Vec::new(),
+        }
+    }
+
     fn len(&self) -> usize {
         self.ends.len()
     }
@@ -541,6 +669,7 @@ impl TextGroups {
         self.ends.capacity() * size_of::<usize>()
             + self.bytes.capacity()
             + self.table.allocated_bytes()
+            + self.seen.capacity() * size_of::<Seen>()
     }
 
     /// A new group of `text`, after the others: its number.
@@ -550,84 +679,190 @@ impl TextGroups {
         (self.ends.len() - 1) as u32
     }
 
-    /// The number of the group of each of the rows `which` of `data`, adding the groups not seen yet.
+    /// The group of the null key.
+    fn null_group(&mut self) -> u32 {
+        match self.null {
+            Some(group) => group,
+            None => {
+                let group = self.push(&[]);
+                self.null = Some(group);
+                group
+            }
+        }
+    }
+
+    /// The texts seen last as a batch wants them: [`SEEN_A_GROUP`] places for each group there is, from
+    /// [`SEEN_LEAST`] to [`SEEN_MOST`], and none for a table of many groups, whose rows would find theirs taken.
+    /// A table that grows starts them empty again.
+    fn ready_seen(&mut self) {
+        if self.len() >= STAGED_FROM {
+            self.seen = Vec::new();
+            return;
+        }
+        let wanted = (self.len() * SEEN_A_GROUP).next_power_of_two().clamp(SEEN_LEAST, SEEN_MOST);
+        if self.seen.len() < wanted {
+            self.seen = vec![NOT_SEEN; wanted];
+        }
+    }
+
+    /// The group of `text`, of one word `number`, from its table, searched with `hash`; a text that was not there
+    /// is a new group. It is kept at `place` of the texts seen last, when there are any.
+    fn search_word(&mut self, text: &[u8], number: u64, hash: u64, place: usize) -> u32 {
+        searched();
+        let len = text.len() as u8;
+        let word = number.to_le_bytes();
+        let same =
+            |slot: &TextSlot| slot.len == len && slot.key.first_chunk::<WORD_TEXT>() == Some(&word);
+        let group = match self.table.find(hash, same) {
+            Some(slot) => slot.group,
+            None => {
+                let group = self.push(text);
+                let mut key = [0_u8; SHORT_TEXT];
+                key[..WORD_TEXT].copy_from_slice(&word);
+                self.table.insert(hash, TextSlot { key, len, group });
+                group
+            }
+        };
+        if let Some(seen) = self.seen.get_mut(place) {
+            *seen = Seen { word: number, hash, group, len };
+        }
+        group
+    }
+
+    /// The group of `text`, of more than one word, from its table, searched with `hash`; a text that was not there
+    /// is a new group.
+    fn search_long(&mut self, text: &[u8], hash: u64) -> u32 {
+        if text.len() <= SHORT_TEXT {
+            let mut key = [0_u8; SHORT_TEXT];
+            key[..text.len()].copy_from_slice(text);
+            let len = text.len() as u8;
+            return match self.table.find(hash, |slot| slot.len == len && slot.key == key) {
+                Some(slot) => slot.group,
+                None => {
+                    let group = self.push(text);
+                    self.table.insert(hash, TextSlot { key, len, group });
+                    group
+                }
+            };
+        }
+        let (ends, bytes) = (&self.ends, &self.bytes);
+        let kept = |slot: &TextSlot| {
+            let group = slot.group as usize;
+            let start = if group == 0 { 0 } else { ends[group - 1] };
+            slot.len == LONG_TEXT && bytes[start..ends[group]] == *text
+        };
+        match self.table.find(hash, kept) {
+            Some(slot) => slot.group,
+            None => {
+                let group = self.push(text);
+                let slot = TextSlot { key: [0; SHORT_TEXT], len: LONG_TEXT, group };
+                self.table.insert(hash, slot);
+                group
+            }
+        }
+    }
+
+    /// The number of the group of each of the rows `which` of `data`, adding the groups not seen yet. `hashes`
+    /// has the hash of the text of each row of `data`, or nothing: a text is then hashed when its table is
+    /// searched for it.
+    ///
+    /// A text of one word is its word, read at once where its column has it ([`word_at`]), and the texts seen
+    /// last are asked for it first: the rows of a column of a few values, a country or a segment, find their
+    /// group there, and neither hash their text nor go to the table. Hashed every one and searched with its hash,
+    /// with its word put together by its length twice, the rows of an aggregation by a text of five values spent
+    /// 83 % of its time in their keys (025 campaign, sampled run of `aggregate_floor`, line `device`).
     fn intern(&mut self, data: &ArrayData, which: &[usize], hashes: &[u64], out: &mut Vec<usize>) {
-        let (text, _) = texts_of(data);
-        let far = self.len() >= STAGED_FROM;
+        let (offsets, values, nulls) = text_parts(data);
+        self.ready_seen();
+        let far = self.len() >= STAGED_FROM && !hashes.is_empty();
+        let keyed = self.keyed;
+        out.reserve(which.len());
         for (at, &row) in which.iter().enumerate() {
             if far && let Some(&ahead) = which.get(at + ASKED_AHEAD) {
                 self.table.prefetch(hashes[ahead]);
             }
-            let Some(text) = text(row) else {
-                let group = match self.null {
-                    Some(group) => group,
-                    None => {
-                        let group = self.push(&[]);
-                        self.null = Some(group);
-                        group
-                    }
-                };
-                out.push(group as usize);
+            if nulls.is_some_and(|nulls| nulls.is_null(row)) {
+                out.push(self.null_group() as usize);
                 continue;
-            };
-            let hash = hashes[row];
-            let group = if text.len() <= WORD_TEXT {
-                // A text of one word: its key is the word, written and compared as a number.
-                let word = short_word(text).to_le_bytes();
-                let len = text.len() as u8;
-                let same = |slot: &TextSlot| {
-                    slot.len == len && slot.key.first_chunk::<WORD_TEXT>() == Some(&word)
+            }
+            let (start, end) = (offsets[row] as usize, offsets[row + 1] as usize);
+            let len = end.saturating_sub(start);
+            if len <= WORD_TEXT {
+                let number = word_at(values, start, len);
+                let place = seen_place(number, len as u8, self.seen.len());
+                if let Some(last) = self.seen.get(place)
+                    && last.word == number
+                    && usize::from(last.len) == len
+                {
+                    out.push(last.group as usize);
+                    continue;
+                }
+                let hash = match hashes.get(row) {
+                    Some(&hash) => hash,
+                    None => word_hash(&keyed, number, len),
                 };
-                match self.table.find(hash, same) {
-                    Some(slot) => slot.group,
-                    None => {
-                        let group = self.push(text);
-                        let mut key = [0_u8; SHORT_TEXT];
-                        key[..WORD_TEXT].copy_from_slice(&word);
-                        self.table.insert(hash, TextSlot { key, len, group });
-                        group
-                    }
-                }
-            } else if text.len() <= SHORT_TEXT {
-                let mut key = [0_u8; SHORT_TEXT];
-                key[..text.len()].copy_from_slice(text);
-                let len = text.len() as u8;
-                match self.table.find(hash, |slot| slot.len == len && slot.key == key) {
-                    Some(slot) => slot.group,
-                    None => {
-                        let group = self.push(text);
-                        self.table.insert(hash, TextSlot { key, len, group });
-                        group
-                    }
-                }
+                out.push(self.search_word(&values[start..end], number, hash, place) as usize);
             } else {
-                let (ends, bytes) = (&self.ends, &self.bytes);
-                let kept = |slot: &TextSlot| {
-                    let group = slot.group as usize;
-                    let start = if group == 0 { 0 } else { ends[group - 1] };
-                    slot.len == LONG_TEXT && bytes[start..ends[group]] == *text
+                let text = &values[start..end];
+                let hash = match hashes.get(row) {
+                    Some(&hash) => hash,
+                    None => text_hash(&keyed, text),
                 };
-                match self.table.find(hash, kept) {
-                    Some(slot) => slot.group,
-                    None => {
-                        let group = self.push(text);
-                        let slot = TextSlot { key: [0; SHORT_TEXT], len: LONG_TEXT, group };
-                        self.table.insert(hash, slot);
-                        group
-                    }
-                }
-            };
-            out.push(group as usize);
+                out.push(self.search_long(text, hash) as usize);
+            }
         }
     }
 
-    /// The code of the text of each row of `data`, whose hashes are `hashes`: the number of texts there were
-    /// when its text came first, as a column of numbers of 32 bits. A null is a text as any other.
-    fn codes(&mut self, data: &ArrayData, hashes: &[u64]) -> ArrayRef {
-        let all: Vec<usize> = (0..data.len()).collect();
-        let mut codes = Vec::with_capacity(data.len());
-        self.intern(data, &all, hashes, &mut codes);
-        Rc::new(UInt32Array::from_iter_values(codes.into_iter().map(|code| code as u32)))
+    /// The code of the text of each row of `data`: the number of texts there were when its text came first, as a
+    /// column of numbers of 32 bits; and, in `hashes`, the hash of the text of each row. A null is a text as any
+    /// other. A text seen last gives its code and its hash, and is not hashed again.
+    fn codes(&mut self, data: &ArrayData, hashes: &mut Vec<u64>) -> ArrayRef {
+        let rows = data.len();
+        if self.len() >= STAGED_FROM {
+            // Many texts: each is hashed first, so that the table is asked for the places of the rows ahead.
+            hash_texts(&self.keyed, data, hashes);
+            let all: Vec<usize> = (0..rows).collect();
+            let mut codes = Vec::with_capacity(rows);
+            self.intern(data, &all, hashes, &mut codes);
+            return Rc::new(UInt32Array::from_iter_values(
+                codes.into_iter().map(|code| code as u32),
+            ));
+        }
+        let (offsets, values, nulls) = text_parts(data);
+        self.ready_seen();
+        let keyed = self.keyed;
+        let mut codes: Vec<u32> = Vec::with_capacity(rows);
+        hashes.reserve(rows);
+        for row in 0..rows {
+            if nulls.is_some_and(|nulls| nulls.is_null(row)) {
+                hashes.push(keyed.word(NULL_TEXT));
+                codes.push(self.null_group());
+                continue;
+            }
+            let (start, end) = (offsets[row] as usize, offsets[row + 1] as usize);
+            let len = end.saturating_sub(start);
+            if len <= WORD_TEXT {
+                let number = word_at(values, start, len);
+                let place = seen_place(number, len as u8, self.seen.len());
+                if let Some(last) = self.seen.get(place)
+                    && last.word == number
+                    && usize::from(last.len) == len
+                {
+                    hashes.push(last.hash);
+                    codes.push(last.group);
+                    continue;
+                }
+                let hash = word_hash(&keyed, number, len);
+                hashes.push(hash);
+                codes.push(self.search_word(&values[start..end], number, hash, place));
+            } else {
+                let text = &values[start..end];
+                let hash = text_hash(&keyed, text);
+                hashes.push(hash);
+                codes.push(self.search_long(text, hash));
+            }
+        }
+        Rc::new(UInt32Array::from_iter_values(codes))
     }
 
     /// The text of each of the codes `codes`, as a column of `data_type`.
@@ -1381,6 +1616,83 @@ mod tests {
         key_rows.rows(&[ones, many], &mut hashes).expect("rows");
         assert!(key_rows.outgrew());
         assert!(!KeyRows::try_new(&types, 7).expect("keys").without_codes().outgrew());
+    }
+
+    /// The rows of a column of a few short texts find their group among the texts seen last, and only a text
+    /// that was not there, or whose place another took, is searched in the table.
+    #[test]
+    fn the_rows_of_a_text_of_a_few_values_do_not_search_their_table() {
+        use teseladb_columns::array::StringArray;
+
+        let countries = ["ES", "FR", "PT", "IT", "DE"];
+        let texts: ArrayRef =
+            Rc::new(StringArray::from_iter_values((0..10_000).map(|n| countries[(n * 7) % 5])));
+        SEARCHED.with(|texts| texts.set(0));
+        let (groups, keys) = groups_of(&[Rc::clone(&texts)]);
+        let searched = SEARCHED.with(std::cell::Cell::get);
+        assert_eq!(keys[0].len(), 5);
+        assert!((0..10_000).all(|row| groups[row] == groups[row % 5]), "a text in two groups");
+        assert!(searched <= 100, "{searched} of 10,000 rows searched in the table of five texts");
+        // Many texts take the places of one another: each is in its group all the same.
+        let many: ArrayRef =
+            Rc::new(StringArray::from_iter_values((0..30_000).map(|n| format!("t{}", n % 3_000))));
+        let (groups, keys) = groups_of(&[many]);
+        assert_eq!(keys[0].len(), 3_000);
+        assert!((0..30_000).all(|row| groups[row] == row % 3_000));
+    }
+
+    /// The word of a text read at once, eight bytes where its column has them, is the word put together by its
+    /// length: at every place of the column, its end too, and whatever bytes come after the text.
+    #[test]
+    fn the_word_of_a_text_read_at_once_is_that_of_its_bytes() {
+        let values: Vec<u8> = (0..40_u8).map(|n| n.wrapping_mul(37).wrapping_add(201)).collect();
+        for start in 0..=values.len() {
+            for len in 0..=WORD_TEXT.min(values.len() - start) {
+                let text = &values[start..start + len];
+                assert_eq!(
+                    word_at(&values, start, len),
+                    short_word(text),
+                    "{len} bytes at {start}"
+                );
+            }
+        }
+        let keyed = Keyed::new(7);
+        assert_eq!(word_hash(&keyed, short_word(b"tv"), 2), text_hash(&keyed, b"tv"));
+    }
+
+    /// A table of texts whose rows are not hashed beforehand gives each text the group it gives when they are,
+    /// with nulls, texts of one word, short ones and long ones, and texts that take the place of one another
+    /// among those seen last.
+    #[test]
+    fn texts_not_hashed_beforehand_are_in_the_groups_of_those_that_are() {
+        use teseladb_columns::array::StringArray;
+
+        let text = |n: usize| match n % 7 {
+            0 => None,
+            1 => Some(String::new()),
+            2 => Some(format!("{}", n % 1_500)),
+            3 => Some(format!("a text of some length {}", n % 300)),
+            4 => Some(format!("short {}", n % 90)),
+            _ => Some(["tv", "watch", "mobile", "desktop"][n % 4].to_owned()),
+        };
+        let column: ArrayRef = Rc::new(StringArray::from_iter((0..20_000).map(text)));
+        let keys = KeyRows::try_new(&[DataType::Utf8], 7).expect("keys");
+        let all: Vec<usize> = (0..column.len()).collect();
+        let (mut hashed, mut unhashed) = (keys.table(), keys.table());
+        let (mut hashes, mut none) = (Vec::new(), Vec::new());
+        let rows = keys.rows(&[Rc::clone(&column)], &mut hashes).expect("rows");
+        let same = keys.rows_of_one_table(&[column], &unhashed, &mut none).expect("rows");
+        assert!(none.is_empty(), "a table of few groups hashes the texts it searches for");
+        let (mut expected, mut groups) = (Vec::new(), Vec::new());
+        hashed.intern(&rows, &all, &hashes, &mut expected).expect("keys of this table");
+        unhashed.intern(&same, &all, &none, &mut groups).expect("keys of this table");
+        assert_eq!(groups, expected);
+        assert_eq!(unhashed.len(), hashed.len());
+        // The table that hashed its own texts finds them with the hashes of the other, and the other way round.
+        let (mut again, mut back) = (Vec::new(), Vec::new());
+        unhashed.intern(&rows, &all, &hashes, &mut again).expect("keys of this table");
+        hashed.intern(&same, &all, &none, &mut back).expect("keys of this table");
+        assert_eq!((again, back), (expected.clone(), expected));
     }
 
     #[test]
