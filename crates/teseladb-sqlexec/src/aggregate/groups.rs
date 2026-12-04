@@ -500,6 +500,14 @@ impl KeyRows {
             hashes.clear();
             return Ok(KeyBatch::Texts(column.to_data()));
         }
+        // A table of numbers by place searches no hash: the numbers are their own keys, as they are.
+        let placed = table.numbers.as_ref().is_some_and(|numbers| numbers.places.is_some());
+        if let (Some(bytes), [column], true) = (self.numbers, columns, placed) {
+            hashes.clear();
+            let data = normalize_floats(column).to_data();
+            let words = words_of(&data, bytes)?;
+            return Ok(KeyBatch::Numbers { words, nulls: data.nulls().cloned() });
+        }
         self.rows(columns, hashes)
     }
 
@@ -518,7 +526,7 @@ impl KeyRows {
             values: converter.empty_rows(0, 0),
             table,
             texts: self.texts.then(|| TextGroups::new(self.keyed)),
-            numbers: self.numbers.map(NumberGroups::new),
+            numbers: self.numbers.map(|bytes| NumberGroups::new(bytes, self.keyed)),
             reads: 0,
             found: Vec::new(),
         }
@@ -935,11 +943,52 @@ struct NumberGroups {
     /// The group of the null key, once a row had it.
     null: Option<u32>,
     table: HashTable<(u64, u32)>,
+    /// What hashes its numbers, when the caller did not.
+    keyed: Keyed,
+    /// The least and the greatest word of its groups, the null key's apart.
+    least: u64,
+    most: u64,
+    /// The groups by the place of their number, once they are many and their numbers close together
+    /// ([`Places`]): the table of hashes is then empty.
+    places: Option<Places>,
+    /// Whether its numbers were found far apart once: it stays a table of hashes.
+    apart: bool,
 }
 
+/// The groups of numbers close together by the place of each number: for the word `least + n`, at place `n`, its
+/// group plus one, or zero when no group has it. The identifiers of a table are such numbers. A row finds its
+/// group with one read, and its number is not hashed: in the table of the hashes of a million groups a row took
+/// 8.7 ns, and at the place of its number 2.6 (example `aggregate_floor`, line `user_id`).
+#[derive(Debug)]
+struct Places {
+    least: u64,
+    groups: Vec<u32>,
+}
+
+/// The groups from which a table of numbers close together is searched by the place of each number: a table of
+/// fewer is in the cache whatever it is.
+const PLACED_FROM: usize = 4096;
+
+/// The places a table of numbers may have for each of its groups: with more, its numbers are not close together,
+/// and the table of their hashes is smaller.
+const PLACES_A_GROUP: u64 = 8;
+
+/// The most places of a table of numbers, whatever its groups: 512 MiB of them.
+const MOST_PLACES: u64 = 1 << 27;
+
 impl NumberGroups {
-    fn new(bytes: usize) -> Self {
-        Self { bytes, words: Vec::new(), null: None, table: HashTable::new() }
+    fn new(bytes: usize, keyed: Keyed) -> Self {
+        Self {
+            bytes,
+            words: Vec::new(),
+            null: None,
+            table: HashTable::new(),
+            keyed,
+            least: u64::MAX,
+            most: 0,
+            places: None,
+            apart: false,
+        }
     }
 
     fn len(&self) -> usize {
@@ -947,11 +996,119 @@ impl NumberGroups {
     }
 
     fn size(&self) -> usize {
-        self.words.capacity() * size_of::<u64>() + self.table.allocated_bytes()
+        self.words.capacity() * size_of::<u64>()
+            + self.table.allocated_bytes()
+            + self.places.as_ref().map_or(0, |places| places.groups.capacity() * size_of::<u32>())
+    }
+
+    /// The groups whose key is a number, and the places a table by place has for them, or zero when it has too
+    /// many: more than [`PLACES_A_GROUP`] a group or than [`MOST_PLACES`].
+    fn span(&self, groups: usize) -> usize {
+        let keys = (groups as u64).saturating_sub(u64::from(self.null.is_some()));
+        if keys == 0 {
+            return 0;
+        }
+        let span = (self.most - self.least).saturating_add(1);
+        match span <= MOST_PLACES && span <= keys.saturating_mul(PLACES_A_GROUP) {
+            true => span as usize,
+            false => 0,
+        }
+    }
+
+    /// A new group of `word`, after the others: its number.
+    fn push(&mut self, word: u64) -> u32 {
+        let group = self.words.len() as u32;
+        self.words.push(word);
+        self.least = self.least.min(word);
+        self.most = self.most.max(word);
+        group
+    }
+
+    /// Puts the groups at the places of their numbers, when they are many and their numbers close together: the
+    /// table of hashes is given back.
+    fn place_groups(&mut self) {
+        if self.places.is_some() || self.apart || self.len() < PLACED_FROM {
+            return;
+        }
+        let span = self.span(self.len());
+        if span == 0 {
+            return;
+        }
+        let mut groups = vec![0_u32; span];
+        for (group, &word) in self.words.iter().enumerate() {
+            if self.null != Some(group as u32) {
+                groups[(word - self.least) as usize] = group as u32 + 1;
+            }
+        }
+        self.places = Some(Places { least: self.least, groups });
+        self.table = HashTable::new();
+    }
+
+    /// Makes room in the places for `word`, a number before or after them: twice the places there were on the
+    /// side the numbers grow to, while the groups allow them. Numbers too far apart for it go back to the table
+    /// of their hashes, for good; whether the places are still there.
+    fn reach(&mut self, word: u64) -> bool {
+        let Some(places) = self.places.take() else { return false };
+        let (least, most) = (self.least.min(word), self.most.max(word));
+        let span = (most - least).saturating_add(1);
+        let keys = (self.len() as u64 + 1).saturating_sub(u64::from(self.null.is_some()));
+        let allowed = keys.saturating_mul(PLACES_A_GROUP).min(MOST_PLACES);
+        if span > allowed {
+            self.apart = true;
+            let mut table = HashTable::with_capacity(self.len());
+            for (group, &word) in self.words.iter().enumerate() {
+                if self.null != Some(group as u32) {
+                    table.insert(self.keyed.word(word), (word, group as u32));
+                }
+            }
+            self.table = table;
+            return false;
+        }
+        let room = span.max((places.groups.len() as u64).saturating_mul(2)).min(allowed.max(span));
+        // The greatest number may be the greatest word there is, a number of minus one: the first place is told
+        // from it without adding to it.
+        let first = match word < places.least {
+            true => most.saturating_sub(room - 1),
+            false => least,
+        };
+        let mut groups = vec![0_u32; room as usize];
+        // The places of the groups there are: those from the least to the greatest of their numbers.
+        let (from, to) =
+            ((self.least - places.least) as usize, (self.most - places.least) as usize);
+        let at = (self.least - first) as usize;
+        groups[at..=at + (to - from)].copy_from_slice(&places.groups[from..=to]);
+        self.places = Some(Places { least: first, groups });
+        true
+    }
+
+    /// The group of `word` by its place, a new one if no group has it; `None` when the groups are not kept by
+    /// place, or no longer are after this number.
+    #[inline]
+    fn placed(&mut self, word: u64) -> Option<usize> {
+        loop {
+            let places = self.places.as_mut()?;
+            match places.groups.get_mut(word.wrapping_sub(places.least) as usize) {
+                Some(&mut group) if group != 0 => return Some(group as usize - 1),
+                Some(place) => {
+                    let group = self.words.len() as u32;
+                    *place = group + 1;
+                    self.words.push(word);
+                    self.least = self.least.min(word);
+                    self.most = self.most.max(word);
+                    return Some(group as usize);
+                }
+                None => {
+                    if !self.reach(word) {
+                        return None;
+                    }
+                }
+            }
+        }
     }
 
     /// The number of the group of each of the rows `which`, whose values are `words` and whose nulls `nulls`,
-    /// adding the groups not seen yet.
+    /// adding the groups not seen yet. `hashes` has the hash of the value of each row, or nothing: a value is
+    /// then hashed when the table of hashes is searched for it, which a table by place never is.
     fn intern(
         &mut self,
         words: &[u64],
@@ -960,9 +1117,14 @@ impl NumberGroups {
         hashes: &[u64],
         out: &mut Vec<usize>,
     ) {
-        let far = self.len() >= STAGED_FROM;
+        self.place_groups();
+        let far = self.len() >= STAGED_FROM && !hashes.is_empty();
+        out.reserve(which.len());
         for (at, &row) in which.iter().enumerate() {
-            if far && let Some(&ahead) = which.get(at + ASKED_AHEAD) {
+            if far
+                && self.places.is_none()
+                && let Some(&ahead) = which.get(at + ASKED_AHEAD)
+            {
                 self.table.prefetch(hashes[ahead]);
             }
             if nulls.is_some_and(|nulls| nulls.is_null(row)) {
@@ -979,15 +1141,21 @@ impl NumberGroups {
                 continue;
             }
             let word = words[row];
+            if let Some(group) = self.placed(word) {
+                out.push(group);
+                continue;
+            }
+            let hash = match hashes.get(row) {
+                Some(&hash) => hash,
+                None => self.keyed.word(word),
+            };
             let next = self.words.len() as u32;
-            let (entry, new) = self.table.find_or_insert_with(
-                hashes[row],
-                |entry| entry.0 == word,
-                || (word, next),
-            );
+            searched_number();
+            let (entry, new) =
+                self.table.find_or_insert_with(hash, |entry| entry.0 == word, || (word, next));
             let group = entry.1;
             if new {
-                self.words.push(word);
+                self.push(word);
             }
             out.push(group as usize);
         }
@@ -1009,6 +1177,19 @@ impl NumberGroups {
             .build()?;
         Ok(make_array(data))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The numbers this thread's tables of numbers searched in their table of hashes ([`searched_number`]).
+    static NUMBERS_SEARCHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, a number searched in the table of the hashes of its groups.
+#[inline]
+fn searched_number() {
+    #[cfg(test)]
+    NUMBERS_SEARCHED.with(|numbers| numbers.set(numbers.get() + 1));
 }
 
 /// A key of at most [`INLINE_BYTES`] bytes, filled with zeros, beside the number of its group.
@@ -1693,6 +1874,133 @@ mod tests {
         unhashed.intern(&rows, &all, &hashes, &mut again).expect("keys of this table");
         hashed.intern(&same, &all, &none, &mut back).expect("keys of this table");
         assert_eq!((again, back), (expected.clone(), expected));
+    }
+
+    /// The groups of the batches `batches` of one key column, each row interned as an aggregation whose groups
+    /// are kept together interns it, and the keys of the groups.
+    fn groups_of_batches(batches: &[ArrayRef]) -> (Vec<usize>, ArrayRef) {
+        let keys = KeyRows::try_new(&[batches[0].data_type().clone()], 7).expect("keys");
+        let mut table = keys.table();
+        let (mut hashes, mut groups, mut all) = (Vec::new(), Vec::new(), Vec::new());
+        for batch in batches {
+            let rows = keys
+                .rows_of_one_table(std::slice::from_ref(batch), &table, &mut hashes)
+                .expect("rows");
+            let which: Vec<usize> = (0..batch.len()).collect();
+            table.intern(&rows, &which, &hashes, &mut groups).expect("keys of this table");
+            all.extend(groups.iter().copied());
+        }
+        let taken = keys.take_columns(&mut table).expect("columns");
+        (all, Rc::clone(&taken[0]))
+    }
+
+    /// The rows of a key of whole numbers close together, the identifiers of a table, find their group at the
+    /// place of their number once the groups are many: none is hashed, and the table of the hashes of the groups
+    /// is not searched. Searched there, a table of a million groups was 34 % of the CPU of a statement that
+    /// grouped ten million rows by their user (025 campaign, profiled pass `d7-all`).
+    #[test]
+    fn whole_numbers_close_together_find_their_group_at_the_place_of_the_number() {
+        use teseladb_columns::array::Int64Array;
+
+        let key = |n: i64| 1_000 + (n * 7_919) % 20_000;
+        let batches: Vec<ArrayRef> = (0..65_536)
+            .step_by(8_192)
+            .map(|from| -> ArrayRef {
+                Rc::new(Int64Array::from_iter_values((from..from + 8_192).map(key)))
+            })
+            .collect();
+        NUMBERS_SEARCHED.with(|numbers| numbers.set(0));
+        let (groups, keys) = groups_of_batches(&batches);
+        let searched = NUMBERS_SEARCHED.with(std::cell::Cell::get);
+        // Each number in the group of its first row, in the order the numbers came.
+        let mut first = std::collections::BTreeMap::new();
+        let expected: Vec<usize> = (0..65_536)
+            .map(|n| {
+                let next = first.len();
+                *first.entry(key(n)).or_insert(next)
+            })
+            .collect();
+        assert_eq!(groups, expected);
+        let keys = keys.as_primitive::<teseladb_columns::datatypes::Int64Type>();
+        assert!(first.iter().all(|(&number, &group)| keys.value(group) == number));
+        // The first batch, whose groups were still few, went to the table of hashes.
+        assert!(searched <= 8_192, "{searched} of 65,536 rows searched in the table of hashes");
+    }
+
+    /// Whatever its numbers, a table of numbers puts each row in the group of the first row of its number, and
+    /// gives the numbers of the groups in the order they came: numbers that rise, that fall, that come before the
+    /// first after many, far apart after many close together, with nulls, below zero and on both sides of it,
+    /// of four bytes, and floats, which are never close together.
+    #[test]
+    fn a_table_of_numbers_by_place_gives_the_groups_of_the_first_row_of_each_number() {
+        use teseladb_columns::array::{Float64Array, Int32Array, Int64Array};
+        use teseladb_columns::datatypes::{Int32Type, Int64Type};
+
+        fn first_rows<T: Ord + Copy>(values: &[Option<T>]) -> (Vec<usize>, Vec<Option<T>>) {
+            let mut first = std::collections::BTreeMap::new();
+            let mut keys = Vec::new();
+            let groups = values
+                .iter()
+                .map(|value| {
+                    *first.entry(*value).or_insert_with(|| {
+                        keys.push(*value);
+                        keys.len() - 1
+                    })
+                })
+                .collect();
+            (groups, keys)
+        }
+        let far = |n: i64| match n {
+            15_000 => Some(i64::MAX / 3),
+            n if n > 20_000 && n % 97 == 0 => Some(n * 1_000_003),
+            n => Some(n % 6_000),
+        };
+        let before =
+            |n: i64| Some(if n < 10_000 { 20_000 + n % 5_000 } else { 20_000 - n % 7_000 });
+        let cases: Vec<(&str, Vec<Option<i64>>)> = vec![
+            ("rising", (0..30_000).map(|n| Some(n % 9_000)).collect()),
+            ("falling", (0..30_000).map(|n| Some(50_000 - n % 9_000)).collect()),
+            ("before the first", (0..30_000).map(before).collect()),
+            ("far apart after many", (0..30_000).map(far).collect()),
+            (
+                "with nulls",
+                (0..30_000).map(|n| (n % 13 != 0).then_some((n * 7_919) % 8_000)).collect(),
+            ),
+            ("below zero", (0..30_000).map(|n| Some(-((n * 7_919) % 8_000) - 1)).collect()),
+            ("around zero", (0..30_000).map(|n| Some((n * 7_919) % 8_000 - 4_000)).collect()),
+        ];
+        for (name, values) in &cases {
+            for per_batch in [1_000, 8_192] {
+                let batches: Vec<ArrayRef> = values
+                    .chunks(per_batch)
+                    .map(|chunk| Rc::new(Int64Array::from(chunk.to_vec())) as ArrayRef)
+                    .collect();
+                let (groups, keys) = groups_of_batches(&batches);
+                let (expected, numbers) = first_rows(values);
+                assert_eq!(groups, expected, "{name}, batches of {per_batch}");
+                let keys: Vec<Option<i64>> = keys.as_primitive::<Int64Type>().iter().collect();
+                assert_eq!(keys, numbers, "{name}, batches of {per_batch}");
+            }
+        }
+        let narrow: Vec<Option<i32>> =
+            (0..30_000).map(|n| Some((n * 7_919) % 8_000 - 4_000)).collect();
+        let batches: Vec<ArrayRef> = narrow
+            .chunks(8_192)
+            .map(|chunk| Rc::new(Int32Array::from(chunk.to_vec())) as ArrayRef)
+            .collect();
+        let (groups, keys) = groups_of_batches(&batches);
+        let (expected, numbers) = first_rows(&narrow);
+        assert_eq!(groups, expected);
+        assert_eq!(keys.as_primitive::<Int32Type>().iter().collect::<Vec<_>>(), numbers);
+        let floats: Vec<Option<i64>> = (0..30_000).map(|n| Some((n * 7_919) % 8_000)).collect();
+        let batches: Vec<ArrayRef> = floats
+            .chunks(8_192)
+            .map(|chunk| -> ArrayRef {
+                Rc::new(Float64Array::from_iter(chunk.iter().map(|value| value.map(|v| v as f64))))
+            })
+            .collect();
+        let (groups, _) = groups_of_batches(&batches);
+        assert_eq!(groups, first_rows(&floats).0);
     }
 
     #[test]
