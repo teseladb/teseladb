@@ -31,7 +31,7 @@ use std::rc::Rc;
 use teseladb_columns::account::{Charge, MemoryError};
 use teseladb_columns::array::{ArrayRef, AsArray, UInt32Array, new_empty_array, new_null_array};
 use teseladb_columns::compute::select::coalesce::BatchCoalescer;
-use teseladb_columns::compute::take;
+use teseladb_columns::compute::{take, take_record_batch};
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
 use teseladb_sqlplan::common::Result;
@@ -50,6 +50,8 @@ use crate::physical_expr::aggregate::groups_accumulator::GroupsAccumulatorAdapte
 use crate::spill::{ReadStep, SpillCodec, SpillReader, SpillWriter};
 
 const INPUT: InputId = InputId(0);
+/// The most groups whose states one step sends to the temporary store when the groups kept together are split.
+const SPLIT_STRETCH: usize = 65_536;
 /// The partitions of the groups of an aggregation with keys.
 pub const DEFAULT_FANOUT: usize = 16;
 
@@ -112,7 +114,12 @@ pub struct HashAggregate {
     input_schema: SchemaRef,
     schema: SchemaRef,
     state_schema: SchemaRef,
+    /// The partitions its groups are in now: one while they are kept together.
     fanout: usize,
+    /// The partitions its groups are split among when its memory is short ([`HashAggregate::split_some`]).
+    spread: usize,
+    /// The split of its groups under way: the next group to split and the file of each partition to come.
+    splitting: Option<(usize, Vec<Option<SpillFile>>)>,
     keys: Option<KeyRows>,
     partitions: Vec<Partition>,
     codec: Option<SpillCodec>,
@@ -238,8 +245,9 @@ impl HashAggregate {
         // The partitions are what the final half writes to the temporary store one at a time. The partial half
         // gives all its states early instead, so it keeps its groups together: split among partitions, each of its
         // batches was taken apart by the hash of its keys and the values of every aggregate copied for each one.
+        // The other halves keep them together too while they fit, and split them when their memory is short.
         let together = group_by.is_empty() || mode == AggregateMode::Partial;
-        let fanout = if together { 1 } else { DEFAULT_FANOUT };
+        let spread = if together { 1 } else { DEFAULT_FANOUT };
         let filters = vec![None; aggregates.len()];
         Ok(Self {
             mode,
@@ -251,7 +259,9 @@ impl HashAggregate {
             input_schema,
             schema,
             state_schema,
-            fanout,
+            fanout: 1,
+            spread,
+            splitting: None,
             keys: None,
             partitions: Vec::new(),
             codec: None,
@@ -276,10 +286,10 @@ impl HashAggregate {
         })
     }
 
-    /// The same aggregation with `fanout` partitions of its groups.
+    /// The same aggregation, which splits its groups among `fanout` partitions when its memory is short.
     pub fn with_fanout(mut self, fanout: usize) -> Self {
         if !self.group_by.is_empty() {
-            self.fanout = fanout.max(1);
+            self.spread = fanout.max(1);
         }
         self
     }
@@ -626,6 +636,55 @@ impl HashAggregate {
         Ok(())
     }
 
+    /// Splits some of the groups kept together among the partitions the aggregation spills one by one: the states
+    /// of the groups the budget pays for go to the temporary store, each to the file of the partition of its key,
+    /// and once every group is there the rows that come are grouped by partition. A step writes one stretch, so
+    /// what waits to be written is never more than it.
+    fn split_some(&mut self, budget: &mut Budget, env: &StatementEnv) -> Result<()> {
+        let Some((from, mut files)) = self.splitting.take() else { return Ok(()) };
+        let total = self.partitions[0].groups.len();
+        let most = usize::try_from(budget.remaining().max(1)).unwrap_or(usize::MAX);
+        let count = most.min(SPLIT_STRETCH).min(total - from);
+        if count > 0 {
+            let states = self.take_stretch(0, false, from, count)?;
+            budget.charge_units(count as u64);
+            let mut hashes = std::mem::take(&mut self.hashes);
+            self.keys()?.rows(&states.columns()[..self.group_by.len()], &mut hashes)?;
+            let mut which: Vec<Vec<u32>> = vec![Vec::new(); self.spread];
+            for (row, hash) in hashes.iter().enumerate() {
+                which[partition_of(*hash, self.spread)].push(row as u32);
+            }
+            self.hashes = hashes;
+            for (part, rows) in which.into_iter().enumerate() {
+                if rows.is_empty() {
+                    continue;
+                }
+                let slice = take_record_batch(&states, &UInt32Array::from(rows))?;
+                let codec = match &mut self.codec {
+                    Some(codec) => codec,
+                    None => self.codec.insert(SpillCodec::try_new(self.state_schema.clone())?),
+                };
+                let mut bytes = Vec::new();
+                codec.encode_into(&slice, &mut bytes)?;
+                let file = *files[part].get_or_insert_with(|| env.new_spill_file());
+                self.writer.queue(file, bytes);
+            }
+        }
+        if from + count < total {
+            self.splitting = Some((from + count, files));
+            return Ok(());
+        }
+        // Every group is in the store: the partitions take their files and the rows that come.
+        self.fanout = self.spread;
+        self.partitions =
+            (0..self.fanout).map(|_| self.new_partition()).collect::<Result<Vec<_>>>()?;
+        for (partition, file) in self.partitions.iter_mut().zip(files) {
+            partition.spilled = file;
+        }
+        self.outside.hold(&env.memory, self.held());
+        Ok(())
+    }
+
     /// Whether this is a partial half still reading the rows it decides on: an aggregation with keys, whose final
     /// half merges whatever states it is given.
     fn probes(&self) -> bool {
@@ -801,6 +860,13 @@ impl Operator for HashAggregate {
                     if let Some(request) = self.writer.advance(input.take_io())? {
                         return Ok(Step::NeedIo(request));
                     }
+                    continue;
+                }
+                if self.splitting.is_some() {
+                    if budget.is_exhausted() {
+                        return Ok(Step::Yield);
+                    }
+                    self.split_some(budget, env)?;
                     continue;
                 }
                 if self.pending.is_none() {

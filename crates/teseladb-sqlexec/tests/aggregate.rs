@@ -136,6 +136,22 @@ fn an_aggregation_by_a_number_and_a_text_of_many_values_gives_each_group_once() 
     check(&out);
 }
 
+/// The final and the single halves keep their groups together while they fit, as the partial half does, and
+/// split them among the partitions they spill one by one only when their memory is short. Split from the start,
+/// each batch was taken apart by the hash of its keys and the values of every aggregate copied for each
+/// partition: the aggregation by eight segments after a join of ten million rows took 12.5 ns a row (025
+/// campaign, profiled pass `j4-all`). Groups kept together come out in the order they came.
+#[test]
+fn an_aggregation_that_fits_keeps_its_groups_together_and_gives_them_in_the_order_they_came() {
+    let in_order: Vec<Option<i64>> = (0..10_000).map(Some).collect();
+    let (out, _) =
+        run_with(&env(), &mut grouped(AggregateMode::Single, "n", source(10_000)), Some(997));
+    assert_eq!(ints(&out, 0), in_order);
+    let partial = grouped(AggregateMode::Partial, "n", source(10_000));
+    let (out, _) = run_with(&env(), &mut grouped(AggregateMode::Final, "n", partial), None);
+    assert_eq!(ints(&out, 0), in_order);
+}
+
 #[test]
 fn the_aggregation_gives_the_same_batches_under_any_budget() {
     assert_contract("aggregation", || grouped(AggregateMode::Single, "n", source(20_000)));

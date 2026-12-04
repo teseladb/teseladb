@@ -7,9 +7,10 @@
 //! partitions and merges them back. A number alone is a million groups whose keys the table keeps beside their
 //! group, and a text of five values is a table that stays in the cache. The number with the code of the text, a
 //! number of five values in its place, is what the same groups cost when no key has a text: a key of one short
-//! length, kept in the table beside its group. With a sum, the values of each batch go to the accumulators of
-//! the partitions of its rows: the aggregation keeps its groups in sixteen partitions, which it spills one by one,
-//! and in one the values go whole.
+//! length, kept in the table beside its group. With a sum, the values of each batch go to the accumulator of its
+//! groups: whole while the groups are kept together, which they are while they fit (14.0 ns a row with the groups
+//! in the sixteen partitions the aggregation spills one by one, each batch taken apart by the hash of its keys,
+//! and 12.2 together).
 //!
 //! ```text
 //! cargo run --release -p teseladb-sqlexec --example aggregate_floor
@@ -79,15 +80,14 @@ fn batches(schema: &SchemaRef) -> Vec<RecordBatch> {
 
 /// Groups `batches` by `keys` with an operator that may hold `limit` bytes, and says what a row took.
 fn measure(name: &str, keys: &[&str], limit: usize, schema: &SchemaRef, batches: &[RecordBatch]) {
-    measure_with(name, keys, (limit, false, None), schema, batches);
+    measure_with(name, keys, (limit, false), schema, batches);
 }
 
-/// [`measure`] with the sum of the amounts of each group when `sum`, and with its groups in `partitions`
-/// partitions when given.
+/// [`measure`] with the sum of the amounts of each group when `sum`.
 fn measure_with(
     name: &str,
     keys: &[&str],
-    (limit, sum, partitions): (usize, bool, Option<usize>),
+    (limit, sum): (usize, bool),
     schema: &SchemaRef,
     batches: &[RecordBatch],
 ) {
@@ -116,10 +116,6 @@ fn measure_with(
         let aggregate =
             HashAggregate::try_new(AggregateMode::Single, group_by, aggregates, Rc::clone(schema))
                 .expect("an aggregation");
-        let aggregate = match partitions {
-            Some(partitions) => aggregate.with_fanout(partitions),
-            None => aggregate,
-        };
         let source = BatchSource::new(Rc::clone(schema), batches.to_vec());
         let mut root = Node::new(Box::new(aggregate), vec![Node::leaf(Box::new(source))]);
         let mut driver = Driver::with_units(&env, STEP_UNITS);
@@ -156,13 +152,6 @@ fn main() {
         &batches,
     );
     measure("user_id", &["user_id"], whole, &schema, &batches);
-    measure_with("user_id, with a sum", &["user_id"], (whole, true, None), &schema, &batches);
-    measure_with(
-        "user_id, with a sum, in one partition",
-        &["user_id"],
-        (whole, true, Some(1)),
-        &schema,
-        &batches,
-    );
+    measure_with("user_id, with a sum", &["user_id"], (whole, true), &schema, &batches);
     measure("device", &["device"], whole, &schema, &batches);
 }
