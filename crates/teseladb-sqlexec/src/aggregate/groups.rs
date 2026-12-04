@@ -28,7 +28,7 @@ use teseladb_columns::buffer::{Buffer, NullBuffer, NullBufferBuilder};
 use teseladb_columns::compute::cast;
 use teseladb_columns::data::{ArrayData, ArrayDataBuilder};
 use teseladb_columns::datatypes::{DataType, UInt32Type};
-use teseladb_columns::hash_table::HashTable;
+use teseladb_columns::hash_table::{HashTable, prefetch};
 use teseladb_columns::row::{Row, RowConverter, Rows, SortField};
 use teseladb_hash::Keyed;
 use teseladb_sqlplan::common::Result;
@@ -117,6 +117,10 @@ pub(crate) enum KeyBatch {
     Texts(ArrayData),
     /// The one key column, of numbers: the bytes of each value as a word, the rest zeros, and which are null.
     Numbers { words: Vec<u64>, nulls: Option<NullBuffer> },
+    /// The two key columns of a key of a number and a text told by its code ([`PairGroups`]): the word of each
+    /// number, zero for a null, and the tag of each row, the code of its text with [`NULL_NUMBER`] when its
+    /// number is null.
+    Pairs { words: Vec<u64>, tags: Vec<u32> },
 }
 
 impl KeyBatch {
@@ -134,6 +138,9 @@ impl KeyBatch {
                     true => Vec::new(),
                     false => words[row].to_le_bytes().to_vec(),
                 }
+            }
+            KeyBatch::Pairs { words, tags } => {
+                [&words[row].to_le_bytes()[..], &tags[row].to_le_bytes()[..]].concat()
             }
         }
     }
@@ -343,6 +350,9 @@ pub(crate) struct KeyRows {
     by_columns: bool,
     /// The codes of the texts of such a key, while its aggregation tells them by codes.
     codes: Option<Codes>,
+    /// When the key is a number and a text: the column of the number, that of the text and the bytes of each
+    /// number. While its text is told by codes such a key is a word and a tag ([`PairGroups`]).
+    pair: Option<(usize, usize, usize)>,
 }
 
 impl KeyRows {
@@ -361,6 +371,11 @@ impl KeyRows {
             && types.iter().all(|t| is_texts(t) || number_bytes(t).is_some());
         let keyed = Keyed::new(seed);
         let codes = if by_columns { Some(Codes::try_new(types, keyed)?) } else { None };
+        let pair = match types {
+            [number, text] if is_texts(text) => number_bytes(number).map(|bytes| (0, 1, bytes)),
+            [text, number] if is_texts(text) => number_bytes(number).map(|bytes| (1, 0, bytes)),
+            _ => None,
+        };
         Ok(Self {
             converter,
             keyed,
@@ -370,6 +385,7 @@ impl KeyRows {
             numbers,
             by_columns,
             codes,
+            pair,
         })
     }
 
@@ -398,7 +414,34 @@ impl KeyRows {
     /// columns, one after another, and not that of its bytes, which change when its texts stop being told by
     /// codes: a group stays in its partition all the same.
     fn rows_by_columns(&self, columns: &[ArrayRef], hashes: &mut Vec<u64>) -> Result<KeyBatch> {
+        let written = self.coded(columns, hashes, true)?;
+        if let Some((number, text, bytes)) = self.pair() {
+            return pairs_of(&written[number], &written[text], bytes);
+        }
+        let converter = match &self.codes {
+            Some(codes) => &codes.converter,
+            None => &self.converter,
+        };
+        converted(columns.first().map_or(0, |column| column.len()));
+        Ok(KeyBatch::Rows(converter.convert_columns(&written)?))
+    }
+
+    /// The number, the text and the bytes of each number of a key of a number and a text, while the text is told
+    /// by its code.
+    fn pair(&self) -> Option<(usize, usize, usize)> {
+        self.codes.as_ref().and(self.pair)
+    }
+
+    /// The key columns `columns` as they are written: the numbers with one zero, the texts by their codes while
+    /// they are told by them. With `hashed`, the hash of each key goes to `hashes`.
+    fn coded(
+        &self,
+        columns: &[ArrayRef],
+        hashes: &mut Vec<u64>,
+        hashed: bool,
+    ) -> Result<Vec<ArrayRef>> {
         let rows = columns.first().map_or(0, |column| column.len());
+        hashes.clear();
         hashes.resize(rows, 0);
         let mut written: Vec<ArrayRef> = Vec::with_capacity(columns.len());
         let mut of_column: Vec<u64> = Vec::with_capacity(rows);
@@ -416,31 +459,33 @@ impl KeyRows {
                 }
             } else {
                 let column = normalize_floats(column);
-                let data = column.to_data();
-                let bytes = number_bytes(&self.types[at]).invariant("a key column of numbers")?;
-                let words = words_of(&data, bytes)?;
-                match data.nulls() {
-                    Some(nulls) => {
-                        of_column.extend(words.iter().zip(nulls.iter()).map(|(&word, valid)| {
-                            match valid {
+                if hashed {
+                    let data = column.to_data();
+                    let bytes =
+                        number_bytes(&self.types[at]).invariant("a key column of numbers")?;
+                    let words = words_of(&data, bytes)?;
+                    match data.nulls() {
+                        Some(nulls) => of_column.extend(words.iter().zip(nulls.iter()).map(
+                            |(&word, valid)| match valid {
                                 true => self.keyed.word(word),
                                 false => self.keyed.word(NULL_TEXT),
-                            }
-                        }))
+                            },
+                        )),
+                        None => of_column.extend(words.iter().map(|&word| self.keyed.word(word))),
                     }
-                    None => of_column.extend(words.iter().map(|&word| self.keyed.word(word))),
                 }
                 written.push(column);
             }
-            for (hash, &next) in hashes.iter_mut().zip(&of_column) {
-                *hash = self.keyed.pair(*hash, next);
+            if hashed {
+                for (hash, &next) in hashes.iter_mut().zip(&of_column) {
+                    *hash = self.keyed.pair(*hash, next);
+                }
             }
         }
-        let converter = match &self.codes {
-            Some(codes) => &codes.converter,
-            None => &self.converter,
-        };
-        Ok(KeyBatch::Rows(converter.convert_columns(&written)?))
+        if !hashed {
+            hashes.clear();
+        }
+        Ok(written)
     }
 
     /// The key columns of `rows` with the keys' types. The row format keeps a dictionary's (or a run-end encoded
@@ -508,6 +553,12 @@ impl KeyRows {
             let words = words_of(&data, bytes)?;
             return Ok(KeyBatch::Numbers { words, nulls: data.nulls().cloned() });
         }
+        // Nor does a table of pairs by place: the texts take their codes, and no key is hashed.
+        let placed = table.pairs.as_ref().is_some_and(|pairs| pairs.places.is_some());
+        if let (Some((number, text, bytes)), true) = (self.pair(), placed) {
+            let written = self.coded(columns, hashes, false)?;
+            return pairs_of(&written[number], &written[text], bytes);
+        }
         self.rows(columns, hashes)
     }
 
@@ -527,6 +578,7 @@ impl KeyRows {
             table,
             texts: self.texts.then(|| TextGroups::new(self.keyed)),
             numbers: self.numbers.map(|bytes| NumberGroups::new(bytes, self.keyed)),
+            pairs: self.pair().map(|(_, _, bytes)| PairGroups::new(bytes, self.keyed)),
             reads: 0,
             found: Vec::new(),
         }
@@ -534,6 +586,19 @@ impl KeyRows {
 
     /// The key columns of the groups numbered `from..from + count` of `groups`.
     fn decoded(&self, groups: &GroupTable, from: usize, count: usize) -> Result<Vec<ArrayRef>> {
+        if let (Some(pairs), Some((number, text, _)), Some(codes)) =
+            (&groups.pairs, self.pair(), &self.codes)
+        {
+            // The number of each group as it is, and the text its code stands for.
+            let numbers = pairs.numbers(&self.types[number], from, count)?;
+            let texts = codes.texts[text].as_ref().invariant("a text told by no code")?;
+            let texts =
+                texts.borrow().texts_of_codes(&pairs.codes(from, count), &self.types[text])?;
+            return Ok(match number < text {
+                true => vec![numbers, texts],
+                false => vec![texts, numbers],
+            });
+        }
         match (&groups.texts, &groups.numbers, self.types.as_slice()) {
             (Some(texts), _, [data_type]) => Ok(vec![texts.column(data_type, from, count)?]),
             (_, Some(numbers), [data_type]) => Ok(vec![numbers.column(data_type, from, count)?]),
@@ -976,6 +1041,10 @@ const PLACES_A_GROUP: u64 = 8;
 /// The most places of a table of numbers, whatever its groups: 512 MiB of them.
 const MOST_PLACES: u64 = 1 << 27;
 
+/// The places from which a table by place asks the processor for the place of a row some rows before it reads
+/// it: 8 MiB of them, which fit no cache whole. A table of fewer is read faster without asking.
+const ASKED_FROM_PLACES: usize = 1 << 21;
+
 impl NumberGroups {
     fn new(bytes: usize, keyed: Keyed) -> Self {
         Self {
@@ -1163,19 +1232,343 @@ impl NumberGroups {
 
     /// The values of the groups numbered `from..from + count`, as a column of `data_type`.
     fn column(&self, data_type: &DataType, from: usize, count: usize) -> Result<ArrayRef> {
-        let words = &self.words[from..from + count];
-        let values = match self.bytes {
-            8 => Buffer::from_vec(words.to_vec()),
-            4 => Buffer::from_vec(words.iter().map(|&word| word as u32).collect::<Vec<_>>()),
-            2 => Buffer::from_vec(words.iter().map(|&word| word as u16).collect::<Vec<_>>()),
-            _ => Buffer::from_vec(words.iter().map(|&word| word as u8).collect::<Vec<_>>()),
-        };
-        let data = ArrayDataBuilder::new(data_type.clone())
-            .len(count)
-            .nulls(one_null(self.null, from, count))
-            .buffers(vec![values])
-            .build()?;
-        Ok(make_array(data))
+        let nulls = one_null(self.null, from, count);
+        words_column(&self.words[from..from + count], self.bytes, nulls, data_type)
+    }
+}
+
+/// The numbers whose words are `words`, of `bytes` bytes each, as a column of `data_type` with the nulls `nulls`.
+fn words_column(
+    words: &[u64],
+    bytes: usize,
+    nulls: Option<NullBuffer>,
+    data_type: &DataType,
+) -> Result<ArrayRef> {
+    let values = match bytes {
+        8 => Buffer::from_vec(words.to_vec()),
+        4 => Buffer::from_vec(words.iter().map(|&word| word as u32).collect::<Vec<_>>()),
+        2 => Buffer::from_vec(words.iter().map(|&word| word as u16).collect::<Vec<_>>()),
+        _ => Buffer::from_vec(words.iter().map(|&word| word as u8).collect::<Vec<_>>()),
+    };
+    let data = ArrayDataBuilder::new(data_type.clone())
+        .len(words.len())
+        .nulls(nulls)
+        .buffers(vec![values])
+        .build()?;
+    Ok(make_array(data))
+}
+
+/// The mark, in the tag of a row or of a group, of a number that is null. A code is under it: a column is told
+/// by codes up to [`MOST_CODES`] texts and the rows of a batch more.
+const NULL_NUMBER: u32 = 1 << 31;
+
+/// The keys of a batch of a number and the code of a text, as their table tells them apart: the word of each
+/// number, zero for a null, and its tag.
+fn pairs_of(numbers: &ArrayRef, codes: &ArrayRef, bytes: usize) -> Result<KeyBatch> {
+    let data = numbers.to_data();
+    let mut words = words_of(&data, bytes)?;
+    let codes = codes.as_primitive::<UInt32Type>().values();
+    let tags = match data.nulls().filter(|nulls| nulls.null_count() > 0) {
+        Some(nulls) => {
+            for (word, valid) in words.iter_mut().zip(nulls.iter()) {
+                if !valid {
+                    *word = 0;
+                }
+            }
+            codes
+                .iter()
+                .zip(nulls.iter())
+                .map(|(&code, valid)| if valid { code } else { code | NULL_NUMBER })
+                .collect()
+        }
+        None => codes.to_vec(),
+    };
+    Ok(KeyBatch::Pairs { words, tags })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The keys this thread's aggregations wrote in the row format, of keys of several columns ([`converted`]).
+    static CONVERTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in the tests, keys of several columns written in the row format.
+#[inline]
+fn converted(rows: usize) {
+    #[cfg(test)]
+    CONVERTED.with(|keys| keys.set(keys.get() + rows as u64));
+    #[cfg(not(test))]
+    let _ = rows;
+}
+
+/// The keys of several columns this thread's aggregations wrote in the row format since the last call.
+#[cfg(test)]
+pub(crate) fn keys_converted() -> u64 {
+    CONVERTED.with(|keys| keys.replace(0))
+}
+
+/// The groups of an aggregation by a number and a text told by its code. Its keys do not go through the row
+/// format: a key is the word of its number and its tag, the code of its text, hashed and compared as two numbers.
+/// With many groups whose numbers are close together, the identifiers of a table each with a few texts, the
+/// groups are kept by place: for the number `least + n` and the code `c`, at place `n` times a power of two plus
+/// `c` ([`PairPlaces`]), and a row reads its place and hashes nothing. Grouping ten million rows by a user of a
+/// million and a device of five, 4.3 million groups, took 29 to 31 ns a row with the keys in the row format, 16.5
+/// as one number in a table of hashes and 9.8 by place (example `aggregate_floor`); the table of those groups was
+/// 48.8 % of the CPU of the statement that counted them (025 campaign, profiled pass `e5-all`).
+#[derive(Debug)]
+struct PairGroups {
+    /// The bytes of each number.
+    bytes: usize,
+    /// The word and the tag of each group, in the order of the groups.
+    words: Vec<u64>,
+    tags: Vec<u32>,
+    /// The groups by the hash of their key: all of them, or with the groups at their places those of a null
+    /// number alone, which have none.
+    table: HashTable<(u64, u32, u32)>,
+    keyed: Keyed,
+    /// Of the groups whose number is not null: how many they are, the least and the greatest of their words, and
+    /// the greatest of their codes.
+    numbered: usize,
+    least: u64,
+    most: u64,
+    top: u32,
+    places: Option<PairPlaces>,
+    /// Whether its keys were found far apart once: it stays a table of hashes.
+    apart: bool,
+    /// The hashes of the rows of a batch, when their table is of hashes and of many groups.
+    hashes: Vec<u64>,
+}
+
+/// The groups of pairs by place: `numbers` numbers from `least`, each with the places of `1 << bits` codes; at
+/// each place the group plus one, or zero when no group has that number and that code.
+#[derive(Debug)]
+struct PairPlaces {
+    least: u64,
+    numbers: u64,
+    bits: u32,
+    groups: Vec<u32>,
+}
+
+impl PairGroups {
+    fn new(bytes: usize, keyed: Keyed) -> Self {
+        Self {
+            bytes,
+            words: Vec::new(),
+            tags: Vec::new(),
+            table: HashTable::new(),
+            keyed,
+            numbered: 0,
+            least: u64::MAX,
+            most: 0,
+            top: 0,
+            places: None,
+            apart: false,
+            hashes: Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.words.len()
+    }
+
+    fn size(&self) -> usize {
+        self.words.capacity() * size_of::<u64>()
+            + self.tags.capacity() * size_of::<u32>()
+            + self.table.allocated_bytes()
+            + self.places.as_ref().map_or(0, |places| places.groups.capacity() * size_of::<u32>())
+            + self.hashes.capacity() * size_of::<u64>()
+    }
+
+    /// A new group of the key `word` and `tag`, after the others: its number.
+    fn push(&mut self, word: u64, tag: u32) -> u32 {
+        let group = self.words.len() as u32;
+        self.words.push(word);
+        self.tags.push(tag);
+        if tag & NULL_NUMBER == 0 {
+            self.numbered += 1;
+            self.least = self.least.min(word);
+            self.most = self.most.max(word);
+            self.top = self.top.max(tag);
+        }
+        group
+    }
+
+    /// The bits of the codes up to `top`.
+    fn bits_of(top: u32) -> u32 {
+        u32::BITS - top.leading_zeros()
+    }
+
+    /// The most places a table by place of `groups` groups with a number may have.
+    fn allowed(groups: usize) -> u64 {
+        (groups as u64).saturating_mul(PLACES_A_GROUP).min(MOST_PLACES)
+    }
+
+    /// Writes the places of `numbers` numbers from `first`, each with those of `1 << bits` codes, from the groups
+    /// there are.
+    fn build_places(&mut self, first: u64, numbers: u64, bits: u32) {
+        let mut groups = vec![0_u32; (numbers << bits) as usize];
+        for (group, (&word, &tag)) in self.words.iter().zip(&self.tags).enumerate() {
+            if tag & NULL_NUMBER == 0 {
+                groups[(((word - first) << bits) | u64::from(tag)) as usize] = group as u32 + 1;
+            }
+        }
+        self.places = Some(PairPlaces { least: first, numbers, bits, groups });
+    }
+
+    /// The table of hashes with every group, or with those of a null number alone.
+    fn hash_groups(&mut self, all: bool) {
+        let mut table = HashTable::with_capacity(if all { self.len() } else { 0 });
+        for (group, (&word, &tag)) in self.words.iter().zip(&self.tags).enumerate() {
+            if all || tag & NULL_NUMBER != 0 {
+                let hash = self.keyed.pair(word, u64::from(tag));
+                table.insert(hash, (word, tag, group as u32));
+            }
+        }
+        self.table = table;
+    }
+
+    /// Puts the groups at their places, when they are many and their numbers close together.
+    fn place_groups(&mut self) {
+        if self.places.is_some() || self.apart || self.numbered < PLACED_FROM {
+            return;
+        }
+        let span = (self.most - self.least).saturating_add(1);
+        let bits = Self::bits_of(self.top);
+        if span > Self::allowed(self.numbered) >> bits {
+            return;
+        }
+        self.build_places(self.least, span, bits);
+        self.hash_groups(false);
+    }
+
+    /// Makes room in the places for the key `word` and `tag`, a number before or after them or a code past
+    /// theirs: twice the numbers there were on the side they grow to, and the bits of the code, while the groups
+    /// allow them. Keys too far apart for it go back to the table of their hashes, for good; whether the places
+    /// are still there.
+    fn reach(&mut self, word: u64, tag: u32) -> bool {
+        let Some(places) = self.places.take() else { return false };
+        let before = word < places.least;
+        // What the places are to hold: on the side of the lesser numbers only what the groups have.
+        let low = if before { self.least.min(word) } else { places.least };
+        let most = self.most.max(word);
+        let span = (most - low).saturating_add(1);
+        let bits = Self::bits_of(self.top.max(tag)).max(places.bits);
+        let allowed = Self::allowed(self.numbered + 1) >> bits;
+        if span > allowed {
+            self.apart = true;
+            self.hash_groups(true);
+            return false;
+        }
+        let numbers = span.max(places.numbers.saturating_mul(2)).min(allowed.max(span));
+        if !before && bits == places.bits {
+            // More numbers after the last: more places after the last, of no group yet.
+            let mut groups = places.groups;
+            groups.resize((numbers << bits) as usize, 0);
+            self.places = Some(PairPlaces { least: places.least, numbers, bits, groups });
+            return true;
+        }
+        let first = if before { most.saturating_sub(numbers - 1) } else { low };
+        self.build_places(first, numbers, bits);
+        true
+    }
+
+    /// The group of the key `word` and `tag`, whose number is not null, by its place: a new one if no group has
+    /// it; `None` when the groups are not kept by place, or no longer are after this key.
+    #[inline]
+    fn placed(&mut self, word: u64, tag: u32) -> Option<usize> {
+        loop {
+            let places = self.places.as_mut()?;
+            let number = word.wrapping_sub(places.least);
+            if number < places.numbers && tag >> places.bits == 0 {
+                let place = &mut places.groups[((number << places.bits) | u64::from(tag)) as usize];
+                if *place != 0 {
+                    return Some(*place as usize - 1);
+                }
+                let group = self.words.len() as u32;
+                *place = group + 1;
+                self.words.push(word);
+                self.tags.push(tag);
+                self.numbered += 1;
+                self.least = self.least.min(word);
+                self.most = self.most.max(word);
+                self.top = self.top.max(tag);
+                return Some(group as usize);
+            }
+            if !self.reach(word, tag) {
+                return None;
+            }
+        }
+    }
+
+    /// The number of the group of each of the rows `which`, whose numbers are `words` and whose tags `tags`,
+    /// adding the groups not seen yet.
+    fn intern(&mut self, words: &[u64], tags: &[u32], which: &[usize], out: &mut Vec<usize>) {
+        self.place_groups();
+        out.reserve(which.len());
+        // A table of hashes of many groups is asked for the places of the rows ahead: the hashes are made first.
+        let mut hashes = std::mem::take(&mut self.hashes);
+        hashes.clear();
+        if self.places.is_none() && self.len() >= STAGED_FROM {
+            let keyed = self.keyed;
+            hashes.extend(which.iter().map(|&row| keyed.pair(words[row], u64::from(tags[row]))));
+        }
+        // Whether the places are asked ahead: the places of millions of groups do not fit the cache, and a row
+        // that waited for its own took 55 % of the time of such an aggregation (sampled run of `aggregate_floor`).
+        let asks =
+            self.places.as_ref().is_some_and(|places| places.groups.len() >= ASKED_FROM_PLACES);
+        for (at, &row) in which.iter().enumerate() {
+            let (word, tag) = (words[row], tags[row]);
+            if asks
+                && let (Some(places), Some(&ahead)) = (&self.places, which.get(at + ASKED_AHEAD))
+            {
+                let number = words[ahead].wrapping_sub(places.least);
+                let place = (number << places.bits) | u64::from(tags[ahead] & !NULL_NUMBER);
+                prefetch(places.groups.as_ptr().wrapping_add(place as usize));
+            }
+            if tag & NULL_NUMBER == 0
+                && let Some(group) = self.placed(word, tag)
+            {
+                out.push(group);
+                continue;
+            }
+            if let Some(&ahead) = hashes.get(at + ASKED_AHEAD) {
+                self.table.prefetch(ahead);
+            }
+            let hash = match hashes.get(at) {
+                Some(&hash) => hash,
+                None => self.keyed.pair(word, u64::from(tag)),
+            };
+            let next = self.words.len() as u32;
+            let (entry, new) = self.table.find_or_insert_with(
+                hash,
+                |entry| entry.0 == word && entry.1 == tag,
+                || (word, tag, next),
+            );
+            let group = entry.2;
+            if new {
+                self.push(word, tag);
+            }
+            out.push(group as usize);
+        }
+        self.hashes = hashes;
+    }
+
+    /// The numbers of the groups numbered `from..from + count`, as a column of `data_type`.
+    fn numbers(&self, data_type: &DataType, from: usize, count: usize) -> Result<ArrayRef> {
+        let tags = &self.tags[from..from + count];
+        let nulls = tags.iter().any(|tag| tag & NULL_NUMBER != 0).then(|| {
+            let mut nulls = NullBufferBuilder::new(count);
+            for tag in tags {
+                nulls.append(tag & NULL_NUMBER == 0);
+            }
+            nulls.finish()
+        });
+        words_column(&self.words[from..from + count], self.bytes, nulls.flatten(), data_type)
+    }
+
+    /// The codes of the texts of the groups numbered `from..from + count`.
+    fn codes(&self, from: usize, count: usize) -> Vec<u32> {
+        self.tags[from..from + count].iter().map(|tag| tag & !NULL_NUMBER).collect()
     }
 }
 
@@ -1265,6 +1658,8 @@ pub(crate) struct GroupTable {
     texts: Option<TextGroups>,
     /// The groups of a key of one column of numbers, in their place too.
     numbers: Option<NumberGroups>,
+    /// The groups of a key of a number and a text told by its code, in their place too.
+    pairs: Option<PairGroups>,
     /// The keys read from `values` to tell a row's key from the key of a group ([`GroupTable::key_reads`]).
     reads: u64,
     /// The group each row of the batch being interned would be of, by its hash alone.
@@ -1274,9 +1669,10 @@ pub(crate) struct GroupTable {
 impl GroupTable {
     /// The number of groups.
     pub(crate) fn len(&self) -> usize {
-        match (&self.texts, &self.numbers) {
-            (Some(texts), _) => texts.len(),
-            (_, Some(numbers)) => numbers.len(),
+        match (&self.texts, &self.numbers, &self.pairs) {
+            (Some(texts), _, _) => texts.len(),
+            (_, Some(numbers), _) => numbers.len(),
+            (_, _, Some(pairs)) => pairs.len(),
             _ => self.values.num_rows(),
         }
     }
@@ -1288,6 +1684,9 @@ impl GroupTable {
         }
         if let Some(numbers) = &self.numbers {
             return numbers.size();
+        }
+        if let Some(pairs) = &self.pairs {
+            return pairs.size();
         }
         let table = match &self.table {
             Table::Kept(table) => table.allocated_bytes(),
@@ -1317,12 +1716,18 @@ impl GroupTable {
     ) -> Result<()> {
         out.clear();
         asked(which.len());
+        if let (KeyBatch::Pairs { words, tags }, Some(pairs)) = (rows, &mut self.pairs) {
+            pairs.intern(words, tags, which, out);
+            return Ok(());
+        }
         match (rows, &mut self.texts, &mut self.numbers) {
             (KeyBatch::Texts(data), Some(texts), _) => texts.intern(data, which, hashes, out),
             (KeyBatch::Numbers { words, nulls }, _, Some(numbers)) => {
                 numbers.intern(words, nulls.as_ref(), which, hashes, out);
             }
-            (KeyBatch::Rows(rows), None, None) => self.intern_rows(rows, which, hashes, out),
+            (KeyBatch::Rows(rows), None, None) if self.pairs.is_none() => {
+                self.intern_rows(rows, which, hashes, out);
+            }
             _ => {
                 return Err(error::internal(
                     "the keys of a batch are not written as the table of its groups keeps them",
@@ -1726,9 +2131,9 @@ mod tests {
         assert_eq!(key_rows.columns_of(&table, 19_999, 10).expect("columns")[0].len(), 1);
     }
 
-    /// A key of several columns with a text among them is written with the code of the text in its place: a key
-    /// of one short length, which the table keeps beside its group. Its hash is that of its columns, so it does
-    /// not change when the aggregation stops telling the texts by codes and writes them as they are.
+    /// A key of a number and a text is the word of its number and the code of its text, twelve bytes that its
+    /// table keeps beside its group. Its hash is that of its columns, so it does not change when the aggregation
+    /// stops telling the texts by codes and writes the keys in the row format with their texts.
     #[test]
     fn the_texts_of_a_key_of_several_columns_are_told_by_their_codes_and_its_hash_does_not_depend_on_them()
      {
@@ -1760,14 +2165,14 @@ mod tests {
         let mut key_rows = KeyRows::try_new(&types, 7).expect("keys");
         let mut hashes = Vec::new();
         let rows = key_rows.rows(&columns, &mut hashes).expect("rows");
-        // Nine bytes of the number and five of the code, whatever the text.
-        assert!((0..8).all(|row| rows.key(row).len() == 14), "keys written with their texts");
+        // Eight bytes of the number and four of the code, whatever the text.
+        assert!((0..8).all(|row| rows.key(row).len() == 12), "keys written with their texts");
         let mut table = key_rows.table();
         let mut groups = Vec::new();
         let all: Vec<usize> = (0..8).collect();
         table.intern(&rows, &all, &hashes, &mut groups).expect("keys of this table");
         assert_eq!(groups, vec![0, 1, 2, 3, 0, 2, 3, 4]);
-        assert_eq!(table.key_reads(), 0, "keys of fourteen bytes read back");
+        assert_eq!(table.key_reads(), 0, "keys of twelve bytes read back");
         let expected: [ArrayRef; 2] = [
             Rc::new(Int64Array::from(vec![Some(1), Some(1), None, Some(2), Some(1)])),
             Rc::new(StringArray::from(vec![Some("ES"), None, Some("ES"), Some(long), Some("FR")])),
@@ -1783,7 +2188,7 @@ mod tests {
         let mut after = Vec::new();
         let rows = key_rows.rows(&columns, &mut after).expect("rows");
         assert_eq!(after, hashes);
-        assert!((0..8).any(|row| rows.key(row).len() != 14));
+        assert!((0..8).any(|row| rows.key(row).len() != 12));
         let mut table = key_rows.table();
         table.intern(&rows, &all, &after, &mut groups).expect("keys of this table");
         assert_eq!(groups, vec![0, 1, 2, 3, 0, 2, 3, 4]);
@@ -1797,6 +2202,39 @@ mod tests {
         key_rows.rows(&[ones, many], &mut hashes).expect("rows");
         assert!(key_rows.outgrew());
         assert!(!KeyRows::try_new(&types, 7).expect("keys").without_codes().outgrew());
+    }
+
+    /// A key of more columns than a number and a text is written in the row format with the code of each text in
+    /// its place: a key of one short length, which the table keeps beside its group.
+    #[test]
+    fn the_texts_of_a_key_of_three_columns_are_told_by_their_codes_in_the_row_format() {
+        use teseladb_columns::array::{Int32Array, StringArray};
+        use teseladb_columns::compute::select::concat::concat;
+
+        let long = "a text of more bytes than a slot keeps";
+        let numbers: ArrayRef = Rc::new(Int32Array::from(vec![Some(1), Some(1), None, Some(2)]));
+        let texts: ArrayRef =
+            Rc::new(StringArray::from(vec![Some("ES"), None, Some("ES"), Some(long)]));
+        let more: ArrayRef = Rc::new(Int32Array::from(vec![Some(7), Some(7), Some(7), None]));
+        let columns = [Rc::clone(&numbers), Rc::clone(&texts), Rc::clone(&more)];
+        let types = [DataType::Int32, DataType::Utf8, DataType::Int32];
+        let key_rows = KeyRows::try_new(&types, 7).expect("keys");
+        let mut hashes = Vec::new();
+        let twice: Vec<ArrayRef> = columns
+            .iter()
+            .map(|column| concat(&[column.as_ref(), column.as_ref()]).expect("the column twice"))
+            .collect();
+        let rows = key_rows.rows(&twice, &mut hashes).expect("rows");
+        // Five bytes of each number and five of the code, whatever the text.
+        assert!((0..8).all(|row| rows.key(row).len() == 15), "keys written with their texts");
+        let mut table = key_rows.table();
+        let mut groups = Vec::new();
+        let all: Vec<usize> = (0..8).collect();
+        table.intern(&rows, &all, &hashes, &mut groups).expect("keys of this table");
+        assert_eq!(groups, vec![0, 1, 2, 3, 0, 1, 2, 3]);
+        assert_eq!(table.key_reads(), 0, "keys of fifteen bytes read back");
+        let keys = key_rows.take_columns(&mut table).expect("columns");
+        assert_eq!(&keys[..], &columns[..]);
     }
 
     /// The rows of a column of a few short texts find their group among the texts seen last, and only a text
@@ -1879,19 +2317,128 @@ mod tests {
     /// The groups of the batches `batches` of one key column, each row interned as an aggregation whose groups
     /// are kept together interns it, and the keys of the groups.
     fn groups_of_batches(batches: &[ArrayRef]) -> (Vec<usize>, ArrayRef) {
-        let keys = KeyRows::try_new(&[batches[0].data_type().clone()], 7).expect("keys");
+        let batches: Vec<Vec<ArrayRef>> =
+            batches.iter().map(|batch| vec![Rc::clone(batch)]).collect();
+        let (groups, keys) = groups_of_key_batches(&batches);
+        (groups, Rc::clone(&keys[0]))
+    }
+
+    /// The groups of the batches `batches` of the columns of a key, each row interned as an aggregation whose
+    /// groups are kept together interns it, and the key columns of the groups.
+    fn groups_of_key_batches(batches: &[Vec<ArrayRef>]) -> (Vec<usize>, Vec<ArrayRef>) {
+        let types: Vec<DataType> = batches[0].iter().map(|c| c.data_type().clone()).collect();
+        let keys = KeyRows::try_new(&types, 7).expect("keys");
         let mut table = keys.table();
         let (mut hashes, mut groups, mut all) = (Vec::new(), Vec::new(), Vec::new());
         for batch in batches {
-            let rows = keys
-                .rows_of_one_table(std::slice::from_ref(batch), &table, &mut hashes)
-                .expect("rows");
-            let which: Vec<usize> = (0..batch.len()).collect();
+            let rows = keys.rows_of_one_table(batch, &table, &mut hashes).expect("rows");
+            let which: Vec<usize> = (0..batch[0].len()).collect();
             table.intern(&rows, &which, &hashes, &mut groups).expect("keys of this table");
             all.extend(groups.iter().copied());
         }
-        let taken = keys.take_columns(&mut table).expect("columns");
-        (all, Rc::clone(&taken[0]))
+        (all, keys.take_columns(&mut table).expect("columns"))
+    }
+
+    /// Whatever its keys, a table of a number and a text puts each row in the group of the first row of its key
+    /// and gives the keys of the groups in the order they came: numbers close together with a few texts, with
+    /// nulls in the two columns, numbers that come before the first after many, keys far apart after many close
+    /// together, texts that keep coming, and the text before the number.
+    #[test]
+    fn a_table_of_a_number_and_a_text_gives_the_groups_of_the_first_row_of_each_key() {
+        use teseladb_columns::array::{Int64Array, StringArray};
+        use teseladb_columns::datatypes::Int64Type;
+
+        type Key = (Option<i64>, Option<String>);
+        const DEVICES: [&str; 5] = ["mobile", "desktop", "tablet", "tv", "watch"];
+        let device = |n: i64| Some(DEVICES[(n * 31 % 5) as usize].to_owned());
+        let close = |n: i64| ((n * 7_919) % 6_000, n);
+        let cases: Vec<(&str, Vec<Key>)> = vec![
+            ("close together", (0..40_000).map(|n| (Some(close(n).0), device(n))).collect()),
+            (
+                "with nulls",
+                (0..40_000)
+                    .map(|n| {
+                        let number = (n % 13 != 0).then_some(close(n).0);
+                        (number, if n % 17 == 0 { None } else { device(n) })
+                    })
+                    .collect(),
+            ),
+            (
+                "before the first",
+                (0..40_000)
+                    .map(|n| {
+                        (
+                            Some(if n < 20_000 { 9_000 + n % 3_000 } else { 9_000 - n % 5_000 }),
+                            device(n),
+                        )
+                    })
+                    .collect(),
+            ),
+            (
+                "far apart after many",
+                (0..40_000)
+                    .map(|n| {
+                        (
+                            Some(if n > 30_000 && n % 97 == 0 {
+                                n * 1_000_003
+                            } else {
+                                close(n).0
+                            }),
+                            device(n),
+                        )
+                    })
+                    .collect(),
+            ),
+            (
+                "texts that keep coming",
+                (0..40_000)
+                    .map(|n| (Some(n % 3_000), Some(format!("text {}", (n / 2_000) * 7 + n % 3))))
+                    .collect(),
+            ),
+            ("below zero", (0..40_000).map(|n| (Some(-close(n).0 - 1), device(n))).collect()),
+        ];
+        let first_rows = |keys: &[Key]| -> (Vec<usize>, Vec<Key>) {
+            let mut first = std::collections::BTreeMap::new();
+            let mut order = Vec::new();
+            let groups = keys
+                .iter()
+                .map(|key| {
+                    *first.entry(key.clone()).or_insert_with(|| {
+                        order.push(key.clone());
+                        order.len() - 1
+                    })
+                })
+                .collect();
+            (groups, order)
+        };
+        for (name, keys) in &cases {
+            for text_first in [false, true] {
+                let batches: Vec<Vec<ArrayRef>> = keys
+                    .chunks(8_192)
+                    .map(|chunk| {
+                        let numbers: ArrayRef =
+                            Rc::new(Int64Array::from_iter(chunk.iter().map(|key| key.0)));
+                        let texts: ArrayRef =
+                            Rc::new(StringArray::from_iter(chunk.iter().map(|key| key.1.clone())));
+                        if text_first { vec![texts, numbers] } else { vec![numbers, texts] }
+                    })
+                    .collect();
+                let (groups, columns) = groups_of_key_batches(&batches);
+                let (expected, order) = first_rows(keys);
+                assert_eq!(groups, expected, "{name}, the text first: {text_first}");
+                let (numbers, texts) = if text_first { (1, 0) } else { (0, 1) };
+                let numbers = columns[numbers].as_primitive::<Int64Type>();
+                let texts = columns[texts].as_string::<i32>();
+                let given: Vec<Key> = (0..order.len())
+                    .map(|group| {
+                        let number = numbers.is_valid(group).then(|| numbers.value(group));
+                        let text = texts.is_valid(group).then(|| texts.value(group).to_owned());
+                        (number, text)
+                    })
+                    .collect();
+                assert_eq!(given, order, "{name}, the text first: {text_first}");
+            }
+        }
     }
 
     /// The rows of a key of whole numbers close together, the identifiers of a table, find their group at the

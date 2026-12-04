@@ -1030,10 +1030,15 @@ mod tests {
             Rc::new(StringArray::from_iter_values((0..10_000).map(|n| devices[(n * 7) % 5])));
         let numbers: ArrayRef = Rc::new(Int64Array::from_iter_values((0..10_000).map(|n| n % 101)));
         let _ = groups::texts_hashed();
+        let _ = groups::keys_converted();
         let groups =
             groups_of_two_batches(vec![("n", numbers), ("device", texts)], &["n", "device"]);
         assert_eq!(groups, 505, "every number with every text");
         let hashed = groups::texts_hashed();
         assert!(hashed <= 100, "{hashed} texts hashed for 20,000 rows of five values");
+        // A key of a number and a text told by its code is a word and a tag: it is not written in the row
+        // format, where it took 29 to 31 ns a row with 4.3 million groups (example `aggregate_floor`).
+        let converted = groups::keys_converted();
+        assert_eq!(converted, 0, "keys of a number and a text written in the row format");
     }
 }
