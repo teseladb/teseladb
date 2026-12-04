@@ -926,6 +926,25 @@ pub trait Backend {
     fn tenant_state(&mut self, _tenant: u32) -> Option<teseladb_meta::tenants::TenantState> {
         None
     }
+    /// The embedding models the running command's tenant sees, with whether it has a provider
+    /// and whether the cluster has inference threads (026 FR-030); the search index commands
+    /// check the automatic embedding fields against it. A backend without a catalog has none.
+    fn embed_catalog(&mut self) -> Result<search_indexes::EmbedCatalog, CommandError> {
+        Ok(search_indexes::EmbedCatalog::default())
+    }
+    /// The vector of the query text `query` of `$vectorSearch` over automatic embedding field
+    /// `field`, embedded once by the coordinator with the field's model in its query mode (026
+    /// FR-039). A backend without an embedder refuses it.
+    fn embed_query(
+        &mut self,
+        _field: &teseladb_search::definition::AutoEmbedField,
+        _query: &teseladb_search::query::vector_search::QueryText,
+    ) -> Result<Vec<f32>, CommandError> {
+        Err(CommandError::new(
+            crate::error::UNKNOWN_ERROR,
+            "cannot embed the query text: this node has no embedding service",
+        ))
+    }
     /// The highest feature compatibility version every node of the cluster runs (007 FR-027),
     /// if one runs less than this binary's latest.
     fn fcv_limit(&mut self) -> Result<Option<String>, CommandError> {

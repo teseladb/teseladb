@@ -13,7 +13,7 @@
 use teseladb_bson::{Document, Value};
 
 use super::search::SearchError;
-use crate::definition::{VectorDefinition, VectorField};
+use crate::definition::{AutoEmbedField, Quantization, VectorDefinition, VectorField};
 
 /// The highest `numCandidates`.
 pub const MAX_CANDIDATES: i64 = 10_000;
@@ -41,12 +41,92 @@ pub struct VectorQuery {
     pub num_candidates: usize,
     /// How many documents it gives.
     pub limit: usize,
-    /// The query vector.
+    /// The query vector: `queryVector`, or the embedding of [`VectorQuery::text`] once the
+    /// coordinator has it (026 FR-039), empty until then.
     pub vector: Vec<f32>,
+    /// `query` with text, over an `autoEmbed` field (026 FR-038).
+    pub text: Option<QueryText>,
     /// The prefilter, as given.
     pub filter: Option<Document>,
     /// The paths the prefilter reads, in the order given.
     pub filter_paths: Vec<String>,
+}
+
+/// The text of a query that the coordinator embeds with the model of the index's field (026
+/// FR-038, FR-039), and the model the query names, if it names one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryText {
+    /// The text, whole: the reference embeds a query without truncation, and the embedding
+    /// answers for a text longer than its model.
+    pub text: String,
+    /// `model`, beside `query`.
+    pub model: Option<String>,
+}
+
+/// The error of both or neither of `query` and `queryVector` (measured on the reference search
+/// server 1.70.6).
+pub(crate) const EXACTLY_ONE: &str =
+    "Exactly one and only one of query and queryVector can be present";
+
+/// The error of `query` with text over a path that is not an automatic embedding field.
+pub(crate) fn not_auto_embed(path: &str) -> SearchError {
+    SearchError(format!("{path} is not indexed as autoEmbed"))
+}
+
+/// The error of a query text the coordinator has not embedded yet.
+pub(crate) fn not_embedded(path: &str) -> SearchError {
+    SearchError(format!("query text of {path} is not embedded"))
+}
+
+/// The text of `query` at `at`: the reference's documented form `{text}`, or the text itself,
+/// as the reference search server 1.79.1 also took it. Empty or blank text embeds nothing.
+fn query_text(v: &Value, at: &str) -> Result<String, SearchError> {
+    let (text, text_at) = match v {
+        Value::String(s) => (s, at.to_owned()),
+        Value::Document(d) => {
+            if let Some((k, _)) = d.iter().find(|(k, _)| *k != "text") {
+                return Err(SearchError(format!("\"{at}\" unrecognized field \"{k}\"")));
+            }
+            let text_at = format!("{at}.text");
+            match d.get("text") {
+                None => return Err(shape(&text_at, "is required")),
+                Some(Value::String(s)) => (s, text_at),
+                Some(_) => return Err(shape(&text_at, "must be a string")),
+            }
+        }
+        _ => return Err(shape(at, "must be a string or a document")),
+    };
+    if text.trim().is_empty() {
+        return Err(shape(&text_at, "cannot be empty"));
+    }
+    Ok(text.clone())
+}
+
+/// `query` and `model` of `spec`, their names in messages behind `prefix`; checked after
+/// `queryVector`, so that both are never there.
+pub(crate) fn read_query_text(
+    spec: &Document,
+    prefix: &str,
+) -> Result<Option<QueryText>, SearchError> {
+    let at = |f: &str| format!("{prefix}{f}");
+    let text = match spec.get("query") {
+        None => None,
+        Some(v) => Some(query_text(v, &at("query"))?),
+    };
+    let model = match spec.get("model") {
+        None => None,
+        Some(Value::String(m)) => Some(m.clone()),
+        Some(_) => return Err(shape(&at("model"), "must be a string")),
+    };
+    match (text, model) {
+        (Some(text), model) => Ok(Some(QueryText { text, model })),
+        (None, Some(_)) => Err(SearchError(format!(
+            "\"{}\" can only be set with \"{}\"",
+            at("model"),
+            at("query")
+        ))),
+        (None, None) => Ok(None),
+    }
 }
 
 fn shape(path: &str, what: &str) -> SearchError {
@@ -282,12 +362,10 @@ impl VectorQuery {
         }
         let vector = match (spec.get("query"), spec.get("queryVector")) {
             (None, Some(v)) => query_vector(v)?,
-            _ => {
-                return Err(SearchError(
-                    "Exactly one and only one of query and queryVector can be present".to_owned(),
-                ));
-            }
+            (Some(_), None) => Vec::new(),
+            _ => return Err(SearchError(EXACTLY_ONE.to_owned())),
         };
+        let text = read_query_text(spec, "")?;
         let mut filter_paths = Vec::new();
         let filter = match spec.get("filter") {
             None => None,
@@ -297,26 +375,56 @@ impl VectorQuery {
             }
             Some(_) => return Err(shape("filter", FILTER_TYPES)),
         };
-        Ok(VectorQuery { index, path, exact, num_candidates, limit, vector, filter, filter_paths })
+        Ok(VectorQuery {
+            index,
+            path,
+            exact,
+            num_candidates,
+            limit,
+            vector,
+            text,
+            filter,
+            filter_paths,
+        })
     }
 
-    /// Checks the query against a `vectorSearch` definition: its path is a vector field of as
-    /// many dimensions as the query vector, and each filter path a `filter` field. Gives that
-    /// field's dimensions, similarity and quantization.
+    /// The automatic embedding field a query with text reads: the field of the definition whose
+    /// text is at the query's path (026 FR-038).
+    pub fn text_field<'d>(
+        &self,
+        def: &'d VectorDefinition,
+    ) -> Result<&'d AutoEmbedField, SearchError> {
+        def.fields
+            .iter()
+            .find_map(|f| match f {
+                VectorField::AutoEmbed(a) if a.source == self.path => Some(a),
+                _ => None,
+            })
+            .ok_or_else(|| not_auto_embed(&self.path))
+    }
+
+    /// Checks the query against a `vectorSearch` definition: its path is a vector field, or an
+    /// automatic embedding field for a query with text, of as many dimensions as the query
+    /// vector, and each filter path a `filter` field. Gives that field's dimensions, similarity
+    /// and quantization.
     pub fn check(
         &self,
         def: &VectorDefinition,
     ) -> Result<(i64, String, Option<String>), SearchError> {
-        let field = def.fields.iter().find_map(|f| match f {
-            VectorField::Vector { path, dimensions, similarity, quantization }
-                if *path == self.path =>
-            {
-                Some((*dimensions, similarity.clone(), quantization.clone()))
-            }
-            _ => None,
-        });
-        let Some(field) = field else {
-            return Err(SearchError(format!("{} is not indexed as vector", self.path)));
+        let field = match &self.text {
+            Some(_) => self.embedded_field(def)?,
+            None => def
+                .fields
+                .iter()
+                .find_map(|f| match f {
+                    VectorField::Vector { path, dimensions, similarity, quantization }
+                        if *path == self.path =>
+                    {
+                        Some((*dimensions, similarity.clone(), quantization.clone()))
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| SearchError(format!("{} is not indexed as vector", self.path)))?,
         };
         if usize::try_from(field.0).ok() != Some(self.vector.len()) {
             return Err(SearchError(format!(
@@ -333,6 +441,24 @@ impl VectorQuery {
             }
         }
         Ok(field)
+    }
+
+    /// The dimensions, similarity and quantization of the automatic embedding field of a query
+    /// with text, once the coordinator has embedded the text. A field stored without
+    /// `numDimensions` has the model's, which the embedding gives.
+    fn embedded_field(
+        &self,
+        def: &VectorDefinition,
+    ) -> Result<(i64, String, Option<String>), SearchError> {
+        let f = self.text_field(def)?;
+        if self.vector.is_empty() {
+            return Err(not_embedded(&self.path));
+        }
+        let quantization = f.quantization.unwrap_or(Quantization::Float);
+        let dimensions = f.dimensions.unwrap_or(self.vector.len() as i64);
+        let similarity =
+            f.similarity.clone().unwrap_or_else(|| quantization.default_similarity().to_owned());
+        Ok((dimensions, similarity, Some(quantization.name().to_owned())))
     }
 }
 

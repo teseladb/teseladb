@@ -1661,3 +1661,84 @@ fn fuzzy_and_prefix_edges() {
     let empty = build(def, vec![Document::new().with("t", "x")]);
     assert_eq!(found(&empty, &autocomplete("abc", Document::new())), Ok(vec![]));
 }
+
+/// A `search` index with an `autoEmbed` field `t`, an `autoEmbedVector` field `e` over `s` and a
+/// `knnVector` field `v`, its models checked against a catalog with the static model.
+fn m_auto_embed() -> MemIndex {
+    use crate::definition::{
+        CatalogModel, EmbedContext, MODALITY_TEXT, ModelKind, ModelLevel, ModelState,
+        TYPE_AUTO_EMBED, TYPE_AUTO_EMBED_VECTOR,
+    };
+    let model = teseladb_names::MODEL_STATIC_MULTILINGUAL_1;
+    let t = Document::new()
+        .with("type", TYPE_AUTO_EMBED)
+        .with("model", model)
+        .with("modality", MODALITY_TEXT);
+    let e = Document::new()
+        .with("type", TYPE_AUTO_EMBED_VECTOR)
+        .with("model", model)
+        .with("modality", MODALITY_TEXT)
+        .with("sourceField", "s");
+    let v = Document::new()
+        .with("type", "knnVector")
+        .with("dimensions", 2)
+        .with("similarity", "euclidean");
+    let fields = Document::new().with("t", t).with("e", e).with("v", v);
+    let def = Document::new()
+        .with("mappings", Document::new().with("dynamic", false).with("fields", fields));
+    let models = [CatalogModel {
+        name: model.to_owned(),
+        level: ModelLevel::Static,
+        kind: ModelKind::Embedding,
+        state: ModelState::Ready,
+        dimensions: 256,
+        matryoshka_dimensions: Vec::new(),
+    }];
+    let ctx = EmbedContext {
+        models: &models,
+        provider_configured: false,
+        inference_threads: false,
+        encrypted_paths: &[],
+    };
+    MemIndex::new(Definition::parse_with(&def, &ctx).expect("valid"))
+}
+
+fn text_query(path: &str, query: impl Into<Value>) -> Document {
+    Document::new()
+        .with("path", path)
+        .with("query", query)
+        .with("limit", 2)
+        .with("numCandidates", 5)
+}
+
+/// 026 FR-038 (T100): the `vectorSearch` operator of `$search` takes `query` with text over an
+/// `autoEmbed` or `autoEmbedVector` field, and carries it to the coordinator's embedding (FR-039).
+#[test]
+fn vector_search_operator_reads_query_text() {
+    let idx = m_auto_embed();
+    let text = |path: &str| {
+        let q = Document::new().with("text", "gato");
+        match parse_root(&idx, &op("vectorSearch", text_query(path, q))) {
+            Ok(Operator::Knn(k)) => k.query_text().cloned(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let want = crate::query::vector_search::QueryText { text: "gato".to_owned(), model: None };
+    assert_eq!(text("t"), Some(want.clone()));
+    assert_eq!(text("e"), Some(want));
+    // Until it is embedded the operator scores nothing.
+    let q = op("vectorSearch", text_query("t", Document::new().with("text", "gato")));
+    assert_eq!(found(&idx, &q).unwrap_err(), "query text of t is not embedded");
+    let err = |d: Document| found(&idx, &op("vectorSearch", d)).unwrap_err();
+    assert_eq!(err(text_query("v", "gato")), "v is not indexed as autoEmbed");
+    assert_eq!(
+        err(text_query("t", "gato").with("queryVector", arr(vec![1.into(), 0.into()]))),
+        "Exactly one and only one of query and queryVector can be present"
+    );
+    assert_eq!(
+        err(text_query("t", Document::new().with("text", ""))),
+        "\"vectorSearch.query.text\" cannot be empty"
+    );
+    assert_eq!(err(text_query("t", "")), "\"vectorSearch.query\" cannot be empty");
+    assert_eq!(err(text_query("t", 5)), "\"vectorSearch.query\" must be a string or a document");
+}

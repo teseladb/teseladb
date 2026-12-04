@@ -365,7 +365,14 @@ pub struct Mem {
     pub archive_file_reads: usize,
     /// Reads that went through [`teseladb_wire::archive_reads`].
     pub archive_reads: usize,
+    /// The embedding models the tenant sees (026 FR-030).
+    pub embed_catalog: teseladb_wire::commands::search_indexes::EmbedCatalog,
+    /// The query texts asked to be embedded, with their model (026 FR-039).
+    pub embedded: Vec<(String, String)>,
 }
+
+/// The error of the test node, which has no embedder, to a query text.
+pub const NO_EMBEDDER: &str = "the test node has no embedder";
 
 /// The two sides of a read of a collection with released windows, over the node's map and its
 /// store.
@@ -1090,6 +1097,21 @@ impl Backend for Mem {
                 },
             }
         })
+    }
+
+    fn embed_catalog(
+        &mut self,
+    ) -> Result<teseladb_wire::commands::search_indexes::EmbedCatalog, CommandError> {
+        Ok(self.embed_catalog.clone())
+    }
+
+    fn embed_query(
+        &mut self,
+        field: &teseladb_search::definition::AutoEmbedField,
+        query: &teseladb_search::query::vector_search::QueryText,
+    ) -> Result<Vec<f32>, CommandError> {
+        self.embedded.push((field.model.clone(), query.text.clone()));
+        Err(CommandError::new(teseladb_wire::error::INTERNAL_ERROR, NO_EMBEDDER))
     }
 
     fn archive_state(&mut self, collection: u32) -> Option<teseladb_meta::archive::ArchiveState> {

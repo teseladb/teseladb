@@ -1140,7 +1140,7 @@ fn vector_source<B: Backend + ?Sized>(
     ns: &Namespace,
     spec: &Document,
 ) -> Result<Vec<Scored>, CommandError> {
-    let query = VectorQuery::parse(spec).map_err(|e| query_error(e.0))?;
+    let mut query = VectorQuery::parse(spec).map_err(|e| query_error(e.0))?;
     let Some((coll, view)) = target(backend, ns, true)? else { return Ok(Vec::new()) };
     let entry = backend.search_indexes(coll.id)?.into_iter().find(|e| e.name == query.index);
     let Some(entry) = entry else { return Ok(Vec::new()) };
@@ -1149,6 +1149,13 @@ fn vector_source<B: Backend + ?Sized>(
     }
     if !serves(&entry, view.as_deref())? {
         return Ok(Vec::new());
+    }
+    if let Some(text) = &query.text {
+        // The text is embedded once here, with the model of the field it reads (026 FR-039).
+        let (raw, _) = split_definition(&entry.definition)?;
+        let def = VectorDefinition::read(&raw).map_err(|e| query_error(e.message("")))?;
+        let field = query.text_field(&def).map_err(|e| query_error(e.0))?;
+        query.vector = backend.embed_query(field, text)?;
     }
     let on_view = view.is_some();
     let found = with_index(backend, shared, ns, &coll, &entry, &[], |ix, stored| match ix {
