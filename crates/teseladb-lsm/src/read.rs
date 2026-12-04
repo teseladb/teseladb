@@ -22,7 +22,7 @@ use teseladb_types::Bytes;
 
 use crate::cache::{BlockCache, WRITTEN_SLOT};
 use crate::candidates::{self, Plan, Span};
-use crate::columnar::{self, ColumnStep};
+use crate::columnar::{self, ColumnStep, Held};
 use crate::cursor::{Choice, Cursor, MemCursor, Pos, Readahead};
 use crate::entry::{self, Kind, RangeTombstone};
 use crate::error::LsmError;
@@ -952,6 +952,8 @@ impl View {
             passed_before: 0,
             past: 0,
             asleep: Vec::new(),
+            held: Vec::new(),
+            looking: Vec::new(),
             joining: Joining::NONE,
             tombstones: Vec::new(),
             current: None,
@@ -1172,6 +1174,10 @@ pub struct Scan {
     /// (FR-031): a read at or above the file's highest mark needs it only for a key whose
     /// version in the file it passes over, and opens it then.
     asleep: Vec<Option<usize>>,
+    /// What a scan that asks for columns knows each of its sources holds in its span ([`Held`]), and the cursors of
+    /// the closed history files it has yet to look at ([`Scan::look`]).
+    held: Vec<Held>,
+    looking: Vec<usize>,
     /// A history file's cursor that a key woke: once at its entry it joins the heap, or sleeps
     /// again when a deletion its file set apart woke it and it holds nothing of the key.
     joining: Joining,
@@ -1454,10 +1460,16 @@ impl Scan {
                 }
                 self.tombstones
                     .extend(f.props.tombstones.iter().filter(|x| x.ts <= self.read).cloned());
-                if f.props.min_ts > self.read || f.props.versions == 0 {
+                // A file that sent every key it had whole to its history file keeps its bounds, its mark and no
+                // version (FR-031): it gives nothing, and it still stands in the order of the sources, for the
+                // keys under its deletions to find its history file left closed ([`closed_history_over`]). Passed
+                // by, a write below one of those deletions showed as if the key were not deleted.
+                let empty = f.props.versions == 0;
+                let stands = Arc::ptr_eq(f, t) && t.history.is_some() && t.props.apart.is_some();
+                if f.props.min_ts > self.read || (empty && !stands) {
                     continue;
                 }
-                let pos = if open { Pos::Seek(first.clone()) } else { Pos::Done };
+                let pos = if open && !empty { Pos::Seek(first.clone()) } else { Pos::Done };
                 if open && !Arc::ptr_eq(f, t) {
                     took_one(Took::HistoryOpened);
                 }
@@ -1482,10 +1494,38 @@ impl Scan {
                 } else if let (false, Some(file)) = (open, of_level) {
                     asleep[file] = Some(at);
                 }
+                // A history file left closed under a deletion its file set apart keeps the blocks of the other
+                // files out of columns wherever its bounds reach: a scan that asks for columns looks at it once.
+                if !open && self.want.is_some() && !Arc::ptr_eq(f, t) && t.props.apart.is_some() {
+                    self.looking.push(at);
+                }
             }
         }
         self.asleep = asleep;
+        self.held = vec![Held::Unknown; cursors.len()];
         cursors
+    }
+
+    /// Looks at the first key each closed history file of `looking` holds in the scan's span, and leaves it closed
+    /// again. Such a file answers a block of another file by its bounds alone ([`Cursor::may_give`]), and those of
+    /// a small one are its first and its last key: a history file of 206 versions, of keys before and after a
+    /// table, kept every block of the table out of columns (025 campaign, profiled pass t2-all). It costs a seek
+    /// into each of those files for each scan.
+    fn look<B: Blocks>(&mut self, r: &mut B) -> Result<Option<ReadToken>, LsmError> {
+        let cursors = self.cursors.as_mut().expect("opened");
+        while let Some(&j) = self.looking.last() {
+            if cursors[j].is_done() {
+                cursors[j].seek(entry::first_version(&self.start));
+            }
+            if let Some(token) = cursors[j].ready(r)? {
+                return Ok(Some(token));
+            }
+            let first = cursors[j].key().map(entry::logical).filter(|k| *k < self.end.as_slice());
+            self.held[j] = first.map_or(Held::Nothing, |k| Held::From(k.to_vec()));
+            cursors[j].close();
+            self.looking.pop();
+        }
+        Ok(None)
     }
 
     /// Looks for the spans of the scan's interval where a source may hold a version that
@@ -1550,6 +1590,8 @@ impl Scan {
         self.moved = false;
         self.lower = 0;
         self.asleep.clear();
+        self.held.clear();
+        self.looking.clear();
         self.joining = Joining::NONE;
         self.tombstones.clear();
     }
@@ -1717,22 +1759,33 @@ impl Scan {
         let (newer, rest) = cursors.split_at_mut(at);
         let (this, older) = rest.split_first_mut().expect("a cursor at `at`");
         let asleep = &self.asleep;
+        let (held_newer, held_rest) = self.held.split_at(at);
+        let held_older = &held_rest[1..];
         let skipped = &mut self.skipped;
         let want = self.want.as_deref();
         let read = self.read;
         let ask = columnar::Ask { read, end: &self.end, tombstones: &self.tombstones };
         let mut choose = |table: &Table, i: usize, target: Option<&[u8]>| {
-            if let Some(prune) = prune {
-                let asleep = |j| asleep.contains(&Some(at + 1 + j));
-                if skippable(table, i, prune, older, (asleep, read)) {
-                    *skipped = skipped.saturating_add(1);
-                    return Choice::Skip;
-                }
+            let passes = |k: usize| {
+                prune.is_some_and(|prune| {
+                    let asleep = |j| asleep.contains(&Some(at + 1 + j));
+                    skippable(table, k, prune, older, (asleep, read))
+                })
+            };
+            if passes(i) {
+                *skipped = skipped.saturating_add(1);
+                return Choice::Skip;
             }
-            let others = || newer.iter().chain(older.iter());
-            match want.is_some() && columnar::takes(table, i, target, &ask, others()) {
-                true => Choice::Columns,
-                false => Choice::Read,
+            if want.is_none() {
+                return Choice::Read;
+            }
+            let others = || newer.iter().zip(held_newer).chain(older.iter().zip(held_older));
+            match columnar::takes_from(table, i, target, &ask, others) {
+                0 => Choice::Read,
+                // A block of the run the scan passes over unread ends the batch before it.
+                blocks => {
+                    Choice::Columns(1 + (i + 1..i + blocks).take_while(|k| !passes(*k)).count())
+                }
             }
         };
         let fits = |payload: &Bytes| want.and_then(|w| columnar::fits(payload, w));
@@ -1768,6 +1821,11 @@ impl Scan {
             self.cursors = Some(c);
         }
         if self.heap.is_none() {
+            match self.look(r) {
+                Err(e) => return ColumnStep::Step(Step::Failed(e)),
+                Ok(Some(t)) => return ColumnStep::Step(Step::Miss(t)),
+                Ok(None) => {}
+            }
             // Every cursor at its first entry; then they are ordered once.
             let mut waiting = None;
             for at in 0..self.cursors.as_ref().expect("opened").len() {
@@ -1852,10 +1910,14 @@ impl Scan {
                     }
                 }
                 let cursors = self.cursors.as_mut().expect("opened");
-                let (table, block, payload, docs) =
-                    cursors[i].take_columns().expect("a cursor at a column block");
+                let taken = cursors[i].take_columns().expect("a cursor at a column block");
                 self.moved = true;
-                return ColumnStep::Columns(columnar::batch(&table, block, payload, docs));
+                return ColumnStep::Columns(columnar::batch(
+                    &taken.table,
+                    taken.blocks,
+                    taken.payload,
+                    taken.rows,
+                ));
             }
             // The first cursor's entry: its number, its mark and whether it is of the key being
             // decided (`None`: no key is).

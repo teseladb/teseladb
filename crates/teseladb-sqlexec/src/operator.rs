@@ -24,8 +24,10 @@ use crate::budget::Budget;
 /// A batch: columns of the same number of rows, at most `sqlBatchRows` of them.
 pub type Batch = RecordBatch;
 
-/// The rows of a batch on a reactor (FR-029).
-pub const REACTOR_BATCH_ROWS: usize = 1024;
+/// The rows of a batch on a reactor (FR-029): those of a run of column blocks (010 FR-033), which a scan gives as
+/// one batch, so the operator after it takes it as it comes. An operator still cuts a batch to what its step's
+/// budget pays for. With 1,024 rows the 13 operator queries took 14 % longer (025 campaign, series `b1-rows-*`).
+pub const REACTOR_BATCH_ROWS: usize = 8192;
 /// The rows of a batch on a fold thread and on a dedicated node (FR-029).
 pub const FOLD_BATCH_ROWS: usize = 8192;
 /// What an operator may hold before it spills, `sqlStatementMemoryLimitBytes` (FR-034).

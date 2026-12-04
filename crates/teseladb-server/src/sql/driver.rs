@@ -22,7 +22,7 @@ use teseladb_columns::account::MemoryAccount;
 use teseladb_columns::time::DateTime;
 use teseladb_io::engine::disk::ShardDisk;
 use teseladb_io::engine::stacks;
-use teseladb_sqlexec::budget::Budget;
+use teseladb_sqlexec::budget::{Budget, Pace};
 use teseladb_sqlexec::driver::{Advance, Node, Stepper, Stepping};
 use teseladb_sqlexec::error::{interrupted, max_time_expired};
 use teseladb_sqlexec::operator::{
@@ -38,9 +38,10 @@ use super::spill::{self, SqlSpill};
 use super::{group, metrics};
 use crate::spill::{ShardSpillDisk, TempStore};
 
-/// The units of work a step may spend for each microsecond of `sqlStepBudgetMicros`. The phase-2 measure calibrates
-/// it so that a step with its whole budget lasts its microseconds on the measuring machine (`contracts/
-/// operator-api.md`); a row costs one unit and 64 bytes another.
+/// The units of work a step may spend for each microsecond of `sqlStepBudgetMicros` before its operator's steps are
+/// measured: a row costs one unit and 64 bytes another. From there each operator of a statement gets the units its
+/// own steps do in a microsecond ([`Pace`]), so that a step with its whole budget lasts its microseconds
+/// (`contracts/operator-api.md`).
 pub const UNITS_PER_MICRO: u64 = 16;
 
 /// What ends a statement between two of its steps: a kill (`killOp`, `killCursors`, a closed connection) and its
@@ -144,7 +145,7 @@ pub fn dedicated() -> bool {
     DEDICATED.load(Ordering::Relaxed)
 }
 
-/// The rows of a statement's batches (FR-029): `sqlBatchRows` when set, else 1,024 on a reactor and 8,192 on a node
+/// The rows of a statement's batches (FR-029): `sqlBatchRows` when set, else 8,192, on a reactor as on a node
 /// dedicated to reads.
 #[must_use]
 pub fn batch_rows(params: &SqlParams, dedicated: bool) -> usize {
@@ -192,9 +193,10 @@ pub fn leaf_batch_rows(asked: u32, own: &SqlParams, dedicated: bool) -> usize {
 /// limits of the node's parameters.
 #[must_use]
 pub fn statement_env(now_micros: i64, seed: u64, params: &SqlParams) -> StatementEnv {
-    let limit = usize::try_from(params.statement_memory_bytes).unwrap_or(usize::MAX);
+    let memory = MemoryAccount::new(usize::MAX);
+    let limit = params.operator_memory_limit(&memory);
     let rows = batch_rows(params, dedicated());
-    StatementEnv::new(now_micros, seed, MemoryAccount::new(usize::MAX))
+    StatementEnv::new(now_micros, seed, memory)
         .with_batch_rows(rows)
         .with_client_batch_rows(usize::try_from(params.batch_rows).ok())
         .with_operator_memory_limit(limit)
@@ -210,7 +212,7 @@ pub fn fragment_env(
     params: &SqlParams,
     memory: MemoryAccount,
 ) -> StatementEnv {
-    let limit = usize::try_from(params.statement_memory_bytes).unwrap_or(usize::MAX);
+    let limit = params.operator_memory_limit(&memory);
     StatementEnv::with_functions(functions, memory)
         .with_batch_rows(rows)
         .with_operator_memory_limit(limit)
@@ -320,6 +322,9 @@ pub struct Drive {
     env: Rc<StatementEnv>,
     spill: SqlSpill,
     disk: Option<ShardDisk>,
+    /// The units each of its operators does in a microsecond, by what its steps measured: a step's budget is its
+    /// microseconds at its operator's pace.
+    pace: Pace,
 }
 
 impl std::fmt::Debug for Drive {
@@ -338,7 +343,7 @@ impl Drive {
         spill: SqlSpill,
         disk: Option<ShardDisk>,
     ) -> Drive {
-        Drive { root, stepper: Stepper::new(), env, spill, disk }
+        Drive { root, stepper: Stepper::new(), env, spill, disk, pace: Pace::new(UNITS_PER_MICRO) }
     }
 
     /// The tree under `root`, spilling to the node's temporary store `temp` (in memory without one); the shard's
@@ -386,11 +391,16 @@ impl Drive {
     ) -> Result<Option<Batch>> {
         loop {
             control.check()?;
-            let mut budget = Budget::new(options.units());
             let operator = self.stepper.operator(&self.root);
+            let micros = u64::try_from(options.budget.as_micros()).unwrap_or(u64::MAX);
+            let mut budget = Budget::new(self.pace.units(operator, micros));
             let start = Instant::now();
             let stepped = self.stepper.advance_to_io(&mut self.root, &self.env, &mut budget);
             let took = start.elapsed();
+            // A step that waited inside (a scan, for the answer of its range's core) measures a pace under its
+            // operator's, which never goes under the one it started with.
+            let took_micros = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+            self.pace.took(operator, budget.spent(), took_micros);
             metrics::step(operator, took, options.budget);
             // The time of the step goes to its operator when `EXPLAIN ANALYZE` counts them.
             self.stepper.charge(&self.root, u64::try_from(took.as_micros()).unwrap_or(u64::MAX));
@@ -630,6 +640,15 @@ mod tests {
         let set = SqlParams { batch_rows: 300, ..SqlParams::default() };
         assert_eq!(batch_rows(&set, false), 300);
         assert_eq!(batch_rows(&set, true), 300, "the parameter set by hand wins");
+    }
+
+    /// A scan gives the documents of a run of column blocks as one batch (010 FR-033): the batches of the
+    /// operators after it hold as many rows, so none of them cuts what the scan gave to put it together again.
+    #[test]
+    fn a_batch_holds_the_rows_of_a_run_of_column_blocks() {
+        let unset = SqlParams { batch_rows: 0, ..SqlParams::default() };
+        assert!(batch_rows(&unset, false) >= teseladb_keys::columns::RUN_DOCS);
+        assert!(batch_rows(&unset, true) >= teseladb_keys::columns::RUN_DOCS);
     }
 
     #[test]

@@ -1418,7 +1418,19 @@ impl RangeView {
         let mut out = teseladb_keys::columns::Bounds::default();
         loop {
             match scan.next_columns(&self.lsm, None) {
-                SharedColumnStep::Columns(c) => out.merge(&c.view().bounds(field)?),
+                SharedColumnStep::Columns(c) => {
+                    let view = c.view();
+                    match view.bounds(field) {
+                        Some(bounds) => out.merge(&bounds),
+                        // Some data blocks of a run, where the scan starts or ends inside it or
+                        // another source holds a key of the others: the run keeps the bounds of
+                        // all its documents, so the values of these go in one by one.
+                        None if view.is_part() => {
+                            view.cells(field)?.flatten().for_each(|value| out.add(&value));
+                        }
+                        None => return None,
+                    }
+                }
                 // A document outside the blocks taken whole (a block the scan cannot take whole:
                 // its last key in the index cut short, a key a memtable may hold...): its value
                 // goes in as the scan at `at` reads it. An intent goes to the core.

@@ -199,8 +199,11 @@ fn a_spilled_partition_holds_no_more_than_the_memory_of_the_operator() {
     let catalogue = Catalogue::operators();
     let sql = TO_THE_END[1];
     let account = teseladb_columns::account::MemoryAccount::new(1 << 34);
+    // Batches of 1,024 rows: the limit of 8 KiB is that of one of them, and what the operator holds is measured
+    // against it whatever the rows of a batch by default.
     let limited =
         teseladb_sqlexec::operator::StatementEnv::new(1_700_000_000_000_000, 42, account.clone())
+            .with_batch_rows(1024)
             .with_operator_memory_limit(8 * 1024);
     catalogue.run_in(sql, Some(97), &limited).expect("a run");
     let peak = account.peak();
@@ -209,7 +212,8 @@ fn a_spilled_partition_holds_no_more_than_the_memory_of_the_operator() {
         1_700_000_000_000_000,
         42,
         unlimited_account.clone(),
-    );
+    )
+    .with_batch_rows(1024);
     catalogue.run_in(sql, Some(97), &unlimited).expect("a run");
     assert!(peak < unlimited_account.peak(), "{peak} vs {}", unlimited_account.peak());
 }
@@ -451,7 +455,9 @@ fn nth_value_counted_far_from_the_end_ends_with_146_at_the_statement_limit_inste
     let far = format!("SELECT _id, nth_value({value}, -1000000) {frame} FROM events");
     let with_limit = |limit: usize| {
         let account = MemoryAccount::new(limit);
+        // Batches of 1,024 rows, which the megabyte between the two peaks was measured with.
         let env = StatementEnv::new(1_700_000_000_000_000, 42, account.clone())
+            .with_batch_rows(1024)
             .with_operator_memory_limit(8 * 1024);
         (account, env)
     };

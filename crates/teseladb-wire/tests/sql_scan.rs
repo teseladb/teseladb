@@ -10,7 +10,7 @@ use std::sync::Arc;
 use teseladb_bson::{Document, RawDoc, Value};
 use teseladb_columns::array::{Array, Int64Array, StringArray};
 use teseladb_columns::datatypes::{DataType, Field, Fields};
-use teseladb_keys::columns::{ColumnsBuilder, ColumnsView};
+use teseladb_keys::columns::{ColumnsBuilder, ColumnsView, Pieces};
 use teseladb_range::read::ReadConcern;
 use teseladb_sql::catalog::TableName;
 use teseladb_sql::schema::{Source, SqlSchema};
@@ -66,7 +66,16 @@ impl ColumnBlock for Block {
 }
 
 fn block(from: i64, to: i64) -> SqlPiece {
-    let mut builder = ColumnsBuilder::default();
+    block_with(Pieces::default(), from, to)
+}
+
+/// A column block that keeps its numbers and its texts as plain buffers, each value read at its place.
+fn plain_block(from: i64, to: i64) -> SqlPiece {
+    block_with(Pieces { typed: true, ..Pieces::NONE }, from, to)
+}
+
+fn block_with(pieces: Pieces, from: i64, to: i64) -> SqlPiece {
+    let mut builder = ColumnsBuilder::with_pieces(pieces);
     for n in from..to {
         let bytes = doc(n).to_bytes().unwrap();
         builder.add(RawDoc::from_bytes(&bytes).unwrap());
@@ -188,6 +197,76 @@ fn a_column_block_becomes_a_batch_without_a_document_decoded_and_only_the_statem
     let asked = asked.borrow();
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert_eq!(asked[0].want, Some(vec!["total".to_owned(), "country".to_owned()]));
+}
+
+/// The conditions of the statement's filter that compare a column with a literal are asked of the cells of each
+/// column block. A block they leave no document of gives no row, and one they leave few of gives those alone; one
+/// they leave many of goes to its arrays whole, and the plan's filter rules the others out there.
+#[test]
+fn a_column_block_gives_only_the_documents_the_filters_conditions_keep() {
+    let blocks = || {
+        let pieces = vec![plain_block(0, 100), plain_block(100, 200)];
+        vec![Part { pieces, examined: 200, next: None }]
+    };
+    let totals = |scan: &mut TableScan| -> Vec<i64> {
+        run(scan)
+            .iter()
+            .flat_map(|batch| {
+                let totals = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                totals.iter().flatten().collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    // One document of two hundred: the first block gives no row and the second gives that one.
+    let one = [col("total").eq(lit(150_i64)), col("country").eq(lit("ES"))];
+    let (mut scan, _) = scan_of(blocks(), &["total", "country"], &one, None, None);
+    assert_eq!(totals(&mut scan), vec![150]);
+    assert_eq!(scan.stats().documents_decoded(), 0);
+    assert_eq!(scan.stats().column_blocks(), 2);
+    // None at all: an odd total is from France.
+    let none = [col("total").eq(lit(151_i64)), col("country").eq(lit("ES"))];
+    let (mut scan, _) = scan_of(blocks(), &["total", "country"], &none, None, None);
+    assert_eq!(totals(&mut scan), Vec::<i64>::new());
+    // Half of them: every document of the blocks comes, for the plan's filter to choose.
+    let half = [col("country").eq(lit("ES"))];
+    let (mut scan, _) = scan_of(blocks(), &["total", "country"], &half, None, None);
+    assert_eq!(totals(&mut scan), (0..200).collect::<Vec<_>>());
+    // A condition the cells cannot answer rules nothing out.
+    let other = [col("total").not_eq(lit(150_i64))];
+    let (mut scan, _) = scan_of(blocks(), &["total", "country"], &other, None, None);
+    assert_eq!(totals(&mut scan).len(), 200);
+    // Texts kept as the elements of a document are found only by walking them all, which costs more than their
+    // arrays: such a block comes whole, unless the statement reads none of its texts.
+    let walked =
+        || vec![Part { pieces: vec![block(0, 100), block(100, 200)], examined: 200, next: None }];
+    let (mut scan, _) = scan_of(walked(), &["total", "country"], &one, None, None);
+    assert_eq!(totals(&mut scan), (0..200).collect::<Vec<_>>());
+    let number = [col("total").eq(lit(150_i64))];
+    let (mut scan, _) = scan_of(walked(), &["total"], &number, None, None);
+    assert_eq!(totals(&mut scan), vec![150]);
+}
+
+/// Asking a filter of the cells of a block costs what it costs whatever the answer. A filter that keeps half the
+/// documents of every block is asked of the first blocks and then of one now and again, not of every one: asked
+/// of all, it made a scan of ten million rows a quarter slower for nothing.
+#[test]
+fn a_filter_that_keeps_most_of_every_block_stops_being_asked_of_each() {
+    // Forty blocks of five documents each.
+    let blocks = || {
+        let pieces = (0..40).map(|n| plain_block(n * 5, (n + 1) * 5)).collect();
+        vec![Part { pieces, examined: 200, next: None }]
+    };
+    let rows = |scan: &mut TableScan| run(scan).iter().map(|batch| batch.num_rows()).sum::<usize>();
+    // Half of them: every document comes, for the plan's filter to choose, and only the first blocks are asked.
+    let half = [col("country").eq(lit("ES"))];
+    let (mut scan, _) = scan_of(blocks(), &["total", "country"], &half, None, None);
+    assert_eq!(rows(&mut scan), 200);
+    assert_eq!(scan.blocks_asked(), 8);
+    // One document of two hundred: every block is asked, and only the block that holds it comes.
+    let one = [col("total").eq(lit(150_i64))];
+    let (mut scan, _) = scan_of(blocks(), &["total", "country"], &one, None, None);
+    assert_eq!(rows(&mut scan), 5);
+    assert_eq!(scan.blocks_asked(), 40);
 }
 
 #[test]

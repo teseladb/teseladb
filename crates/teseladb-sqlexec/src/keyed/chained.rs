@@ -4,6 +4,7 @@
 use super::cut::{broadcast_out, gather_out, keyed_out, plain_leaf, post_step};
 use super::spec::join_name;
 use super::*;
+use crate::physical_planner::TOP_K_MAX_ROWS;
 
 /// A keyed stage while the cut builds it, from its operator up its chain.
 struct Building {
@@ -514,7 +515,10 @@ pub(super) fn chained_cut(
     match &plan.op {
         OperatorSpec::Sort { exprs, fetch: Some(fetch) } => {
             let mut stage = stage_of(plan.inputs.first()?, leaves, batch_rows)?;
-            stage.top_k(exprs, *fetch)?;
+            // As the fragments of a leaf ([`leaf_cut`]): a partition keeps its first rows while a heap pays for them.
+            if *fetch <= TOP_K_MAX_ROWS {
+                stage.top_k(exprs, *fetch)?;
+            }
             finish(stage, leaves, Some(plan.op.clone()))
         }
         OperatorSpec::Aggregate(aggregate)

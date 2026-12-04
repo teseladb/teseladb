@@ -138,13 +138,23 @@ pub fn normalize_floats(array: &ArrayRef) -> ArrayRef {
     }
 }
 
+/// The values [`normalize_floats`] looks at together to know whether any needs to be normalized.
+const NORMALIZED_AT_ONCE: usize = 64;
+
 fn normalize_primitive<T>(array: &ArrayRef) -> ArrayRef
 where
     T: ArrowPrimitiveType,
     T::Native: FloatSemantics,
 {
     let arr = array.as_primitive::<T>();
-    if !arr.values().iter().any(|v| v.needs_normalization()) {
+    // A stretch of values at a time, every value of a stretch looked at with no way out of it: the look is then as
+    // many values wide as the registers of the processor. Stopped at the first value to normalize, it went one
+    // value at a time, 10 % of the CPU of a join whose condition compares floats (025 campaign, profiled pass
+    // `t1-all`).
+    let needs = |stretch: &[T::Native]| {
+        stretch.iter().fold(false, |any, value| any | value.needs_normalization())
+    };
+    if !arr.values().chunks(NORMALIZED_AT_ONCE).any(needs) {
         return Rc::clone(array);
     }
     Rc::new(arr.unary::<_, T>(normalize_float))

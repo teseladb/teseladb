@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use teseladb_crypto::at_rest::{FileKey, KeyRing, WRAPPED_KEY_LEN};
 use teseladb_keys::Hlc;
-use teseladb_keys::columns::Pieces;
+use teseladb_keys::columns::{Pieces, Run};
 use teseladb_types::Bytes;
 
 use super::block::{BlockBuilder, Method, TRAILER, frame, frame_plain_into, frame_sealed};
-use super::columns::{ColumnWriter, encode_directory};
+use super::columns::{ColumnWriter, Ended, Written, encode_directory};
 use super::meta::{FOOTER, Footer, Handle, Props};
 use super::reader::{BlockStats, Table};
 use super::schema::Packer;
@@ -33,14 +33,28 @@ pub(crate) type CurrentDictionaries = BTreeMap<Vec<u8>, (u64, Arc<[u8]>)>;
 /// take.
 const COLUMN_WORK: usize = 256;
 
-/// Framed length and highest mark of each data block's column block, when it has one.
-type ColumnSizes = Vec<Option<(u64, Hlc)>>;
+/// What the directory says of each data block's columns, when it has them.
+type ColumnSizes = Vec<Option<Written>>;
+
+/// The column blocks of a file as its end writes them (010 FR-033): each data block's own, or
+/// one for each run of data blocks that follow one another.
+#[derive(Debug)]
+struct ColumnsEnd {
+    /// The column blocks left to write, by data block.
+    left: std::vec::IntoIter<Option<Ended>>,
+    /// What was written of each data block gone through.
+    sizes: ColumnSizes,
+    /// Whether the blocks are joined into runs.
+    runs: bool,
+    /// The run being joined and the data block it starts at.
+    open: Option<(usize, Run)>,
+}
 
 /// The end of a file worked out ahead of [`TableWriter::finish`] (FR-030).
 #[derive(Debug)]
 enum Ending {
     /// The column blocks left to write, and those written.
-    Columns(std::vec::IntoIter<Option<(Vec<u8>, Hlc)>>, ColumnSizes),
+    Columns(ColumnsEnd),
     /// The filter in the making, with the column blocks written (none when no block has one).
     Filter(Option<ColumnSizes>, super::ribbon::Builder),
     /// Both done; each is taken once by [`TableWriter::finish`].
@@ -566,14 +580,15 @@ impl TableWriter {
                     self.flush_block();
                 }
                 let blocks = self.columns.take().map(|c| {
+                    let runs = c.runs();
                     let (blocks, used) = c.finish();
                     self.used_pieces = used;
-                    blocks
+                    (blocks, runs)
                 });
-                match blocks.filter(|b| b.iter().any(Option::is_some)) {
-                    Some(b) => {
+                match blocks.filter(|(b, _)| b.iter().any(Option::is_some)) {
+                    Some((b, runs)) => {
                         let sizes = Vec::with_capacity(b.len());
-                        Ending::Columns(b.into_iter(), sizes)
+                        Ending::Columns(ColumnsEnd { left: b.into_iter(), sizes, runs, open: None })
                     }
                     None => Ending::Filter(
                         None,
@@ -581,27 +596,15 @@ impl TableWriter {
                     ),
                 }
             }
-            Some(Ending::Columns(mut left, mut sizes)) => {
-                let method = match self.codec {
-                    Codec::None => Method::None,
-                    Codec::Zlib => Method::Zlib,
-                    Codec::Lz4 => Method::Lz4,
-                    Codec::Zstd | Codec::ZstdDict => Method::Zstd,
-                };
-                for b in left.by_ref().take((work / COLUMN_WORK).max(1)) {
-                    sizes.push(b.map(|(payload, ts)| {
-                        let offset = self.taken + self.out.len() as u64;
-                        let framed = self.framed(&payload, method, offset);
-                        self.out.extend_from_slice(&framed);
-                        (framed.len() as u64, ts)
-                    }));
-                }
-                match left.len() {
-                    0 => Ending::Filter(
-                        Some(sizes),
+            Some(Ending::Columns(mut end)) => {
+                self.write_some_columns(&mut end, work);
+                if end.left.len() == 0 && end.open.is_none() {
+                    Ending::Filter(
+                        Some(end.sizes),
                         super::ribbon::Builder::new(std::mem::take(&mut self.hashes)),
-                    ),
-                    _ => Ending::Columns(left, sizes),
+                    )
+                } else {
+                    Ending::Columns(end)
                 }
             }
             Some(Ending::Filter(columns, mut b)) => match b.step(work) {
@@ -613,6 +616,79 @@ impl TableWriter {
         let ready = matches!(ending, Ending::Ready(..));
         self.ending = Some(ending);
         ready
+    }
+
+    /// A step of the column blocks of the file's end: `work / COLUMN_WORK` of them, or, in a file
+    /// with runs, the blocks up to the end of one run, which is written whole.
+    fn write_some_columns(&mut self, end: &mut ColumnsEnd, work: usize) {
+        let method = match self.codec {
+            Codec::None => Method::None,
+            Codec::Zlib => Method::Zlib,
+            Codec::Lz4 => Method::Lz4,
+            Codec::Zstd | Codec::ZstdDict => Method::Zstd,
+        };
+        if !end.runs {
+            for b in end.left.by_ref().take((work / COLUMN_WORK).max(1)) {
+                end.sizes.push(b.map(|Ended { payload, max_ts, docs }| {
+                    let len = self.write_column_block(&payload, method);
+                    Written::Starts { len, max_ts, docs }
+                }));
+            }
+            return;
+        }
+        // Joining a block into its run copies its columns; framing the run is the work of all
+        // its blocks at once, so the step ends there.
+        loop {
+            let Some(next) = end.left.next() else {
+                self.end_run(end, method);
+                return;
+            };
+            let Some(Ended { payload, max_ts, docs }) = next else {
+                // A data block without columns ends the run before it.
+                let ended = self.end_run(end, method);
+                end.sizes.push(None);
+                if ended {
+                    return;
+                }
+                continue;
+            };
+            let joins = end.open.as_mut().is_some_and(|(_, run)| run.push(&payload, docs));
+            if joins {
+                end.sizes.push(Some(Written::Follows { max_ts, docs }));
+                continue;
+            }
+            let ended = self.end_run(end, method);
+            let mut run = Run::new();
+            run.push(&payload, docs);
+            end.open = Some((end.sizes.len(), run));
+            // Its length is known when its run ends.
+            end.sizes.push(Some(Written::Starts { len: 0, max_ts, docs }));
+            if ended {
+                return;
+            }
+        }
+    }
+
+    /// Writes the run a file's end is joining, if any, and its length in the entry of the data
+    /// block it starts at; whether there was one.
+    fn end_run(&mut self, end: &mut ColumnsEnd, method: Method<'_>) -> bool {
+        let Some((first, run)) = end.open.take() else { return false };
+        let joined = run.blocks() > 1;
+        let Some(payload) = run.finish() else { return false };
+        let written = self.write_column_block(&payload, method);
+        if let Some(Some(Written::Starts { len, .. })) = end.sizes.get_mut(first) {
+            *len = written;
+        }
+        self.used_pieces.runs |= joined;
+        true
+    }
+
+    /// Frames column block `payload` with `method` after what the file holds; its framed length.
+    fn write_column_block(&mut self, payload: &[u8], method: Method<'_>) -> u64 {
+        let offset = self.taken + self.out.len() as u64;
+        let framed = self.framed(payload, method, offset);
+        self.out.extend_from_slice(&framed);
+        framed.len() as u64
     }
 
     /// Writes `payload` as a meta block in a chunk of its own, padded to the page, at the end of

@@ -17,10 +17,12 @@
 //! the plan applies the filter again with SQL's comparison.
 
 pub mod bounds;
+mod cells;
 mod decode;
 
 use std::rc::Rc;
 
+pub use cells::CellFilter;
 pub use decode::{BatchDecoder, SourceError};
 use teseladb_bson::{Document, Value};
 use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -123,6 +125,9 @@ pub struct ScanRequest {
     pub limit: Option<usize>,
     /// The part of the filter the scan evaluates on the stored bytes and whose zone maps rule out blocks.
     pub prefilter: Option<Document>,
+    /// The conditions of the filter the scan asks of the cells of each column block it reads: the documents they
+    /// rule out do not become rows.
+    pub cells: CellFilter,
     /// The pipeline of a view, which gives its documents.
     pub pipeline: Option<Vec<Document>>,
     /// The time field and the metadata field of a time series, whose buckets are unpacked.
@@ -172,7 +177,24 @@ pub fn scan_request(
         }
     };
     let columns_serve = served && source.kind == TableKind::Collection;
-    ScanRequest { fields, columns_serve, limit, prefilter, pipeline, unpack }
+    let mut cells = CellFilter::default();
+    for filter in filters {
+        if let Some((column, op, literal)) = comparison_of(filter) {
+            cells.push(schema, column, op, literal);
+        }
+    }
+    ScanRequest { fields, columns_serve, limit, prefilter, cells, pipeline, unpack }
+}
+
+/// The column, the operator and the literal of a conjunct that compares a column with a literal, the column on
+/// the left.
+fn comparison_of(filter: &Expr) -> Option<(&str, Operator, &ScalarValue)> {
+    let Expr::BinaryExpr(binary) = filter else { return None };
+    match (binary.left.as_ref(), binary.right.as_ref()) {
+        (Expr::Column(c), Expr::Literal(v, _)) => Some((c.name.as_str(), binary.op, v)),
+        (Expr::Literal(v, _), Expr::Column(c)) => Some((c.name.as_str(), binary.op.swap()?, v)),
+        _ => None,
+    }
 }
 
 /// Adds what the scan reads for `field`; whether column blocks can give it.
@@ -228,13 +250,8 @@ fn push_unique(fields: &mut Vec<String>, name: &str) {
 /// more: a column compared with a literal that is not NULL. A text column compares numbers by their text in SQL,
 /// so the filter on the bytes also lets through every value that is not a string.
 fn prefilter_of(schema: &Schema, filter: &Expr) -> Option<Document> {
-    let Expr::BinaryExpr(binary) = filter else { return None };
-    let (column, op, literal) = match (binary.left.as_ref(), binary.right.as_ref()) {
-        (Expr::Column(c), Expr::Literal(v, _)) => (c, binary.op, v),
-        (Expr::Literal(v, _), Expr::Column(c)) => (c, binary.op.swap()?, v),
-        _ => return None,
-    };
-    condition_of(schema, column.name.as_str(), op, literal)
+    let (column, op, literal) = comparison_of(filter)?;
+    condition_of(schema, column, op, literal)
 }
 
 /// The query filter of `name op literal` on the column `name` of `schema` (a dynamic filter's bound, 025 FR-052), one
@@ -260,6 +277,41 @@ pub fn fragment_prefilter(
     schema: &Schema,
     filter: &teseladb_sqlexec::fragment::ExprSpec,
 ) -> Option<Document> {
+    let mut parts: Vec<Value> = fragment_comparisons(filter)
+        .into_iter()
+        .filter_map(|(column, op, literal)| bound_prefilter(schema, column, op, &literal))
+        .map(Value::from)
+        .collect();
+    match parts.len() {
+        0 => None,
+        1 => match parts.pop() {
+            Some(Value::Document(d)) => Some(d),
+            _ => None,
+        },
+        _ => Some(Document::new().with("$and", parts)),
+    }
+}
+
+/// The conditions of a fragment's filter `filter`, over the columns of `schema`, that its scan asks of the cells of
+/// each column block it reads ([`CellFilter`]): its conjuncts that compare a column with a literal. The fragment
+/// applies its whole filter to what the scan gives.
+#[must_use]
+pub fn fragment_cells(
+    schema: &Schema,
+    filter: &teseladb_sqlexec::fragment::ExprSpec,
+) -> CellFilter {
+    let mut cells = CellFilter::default();
+    for (column, op, literal) in fragment_comparisons(filter) {
+        cells.push(schema, column, op, &literal);
+    }
+    cells
+}
+
+/// The conjuncts of a fragment's filter that compare a column with a literal: the column, the operator with the
+/// column on its left, and the literal.
+fn fragment_comparisons(
+    filter: &teseladb_sqlexec::fragment::ExprSpec,
+) -> Vec<(&str, Operator, ScalarValue)> {
     use teseladb_sqlexec::fragment::{ExprSpec, Literal};
     fn conjuncts<'a>(e: &'a ExprSpec, out: &mut Vec<&'a ExprSpec>) {
         match e {
@@ -288,31 +340,21 @@ pub fn fragment_prefilter(
     };
     let mut all = Vec::new();
     conjuncts(filter, &mut all);
-    let mut parts: Vec<Value> = all
-        .into_iter()
+    all.into_iter()
         .filter_map(|c| {
             let ExprSpec::Call { name, args } = c else { return None };
             let op = operator(name)?;
             match args.as_slice() {
                 [ExprSpec::Column(column), ExprSpec::Literal(l)] => {
-                    bound_prefilter(schema, column, op, &scalar(l)?)
+                    Some((column.as_str(), op, scalar(l)?))
                 }
                 [ExprSpec::Literal(l), ExprSpec::Column(column)] => {
-                    bound_prefilter(schema, column, op.swap()?, &scalar(l)?)
+                    Some((column.as_str(), op.swap()?, scalar(l)?))
                 }
                 _ => None,
             }
         })
-        .map(Value::from)
-        .collect();
-    match parts.len() {
-        0 => None,
-        1 => match parts.pop() {
-            Some(Value::Document(d)) => Some(d),
-            _ => None,
-        },
-        _ => Some(Document::new().with("$and", parts)),
-    }
+        .collect()
 }
 
 fn condition_of(

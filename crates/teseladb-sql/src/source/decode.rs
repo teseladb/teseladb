@@ -13,9 +13,9 @@ use teseladb_columns::array::{
     Int64Array, ListArray, RecordBatch, RecordBatchOptions, StringArray, StructArray,
     TimestampMillisecondArray,
 };
-use teseladb_columns::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+use teseladb_columns::buffer::{NullBuffer, NullBufferBuilder, OffsetBuffer, ScalarBuffer};
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
-use teseladb_keys::columns::{ColumnsView, FixedCells, TextCells, path_key};
+use teseladb_keys::columns::{ColumnsView, FixedCells, TextCells};
 
 use super::leaf_paths;
 use crate::schema::DOC_COLUMN;
@@ -46,16 +46,60 @@ impl fmt::Display for SourceError {
 
 impl std::error::Error for SourceError {}
 
+/// The numbers of a column gathered for a batch, as its array keeps them: the value of each row, a zero for a row
+/// without one, and which rows have none. A block whose rows all have a value adds them one after another, and marks
+/// nothing.
+#[derive(Debug)]
+struct Numbers<T> {
+    values: Vec<T>,
+    nulls: NullBufferBuilder,
+}
+
+impl<T: Copy + Default> Numbers<T> {
+    fn new() -> Self {
+        Self { values: Vec::new(), nulls: NullBufferBuilder::new(0) }
+    }
+
+    /// Adds the value of a row, or its lack of one.
+    fn add(&mut self, value: Option<T>) {
+        match value {
+            Some(value) => {
+                self.values.push(value);
+                self.nulls.append_non_null();
+            }
+            None => {
+                self.values.push(T::default());
+                self.nulls.append_null();
+            }
+        }
+    }
+
+    /// Records a converted value.
+    fn record(&mut self, converted: Option<T>, present: bool) -> Pushed {
+        self.add(converted);
+        Pushed::of(converted.is_some(), present)
+    }
+
+    /// The values and the rows without one, as an array takes them.
+    fn finish(mut self) -> (ScalarBuffer<T>, Option<NullBuffer>)
+    where
+        T: teseladb_columns::buffer::ArrowNativeType,
+    {
+        let nulls = self.nulls.finish();
+        (ScalarBuffer::from(self.values), nulls)
+    }
+}
+
 /// The values of one column gathered for a batch.
 #[derive(Debug)]
 enum Values {
-    Int64(Vec<Option<i64>>),
-    Float64(Vec<Option<f64>>),
+    Int64(Numbers<i64>),
+    Float64(Numbers<f64>),
     /// Texts, appended to one buffer.
     /// The bytes of each text, one after another: their UTF-8 is checked once, when they become an array.
     Utf8(BinaryBuilder),
     Boolean(Vec<Option<bool>>),
-    Timestamp(Vec<Option<i64>>),
+    Timestamp(Numbers<i64>),
     ObjectId(Vec<Option<[u8; 12]>>),
     /// Binaries, appended to one buffer.
     Binary(BinaryBuilder),
@@ -101,6 +145,9 @@ impl Pushed {
 pub struct BatchDecoder {
     schema: SchemaRef,
     columns: Vec<Values>,
+    /// For each column, the keys of the nested paths of its leaves in a column block, in their order; `None` for a
+    /// column a block cannot give (the whole document, an array, a subdocument too deep).
+    paths: Vec<Option<Vec<String>>>,
     rows: usize,
     mismatches: u64,
 }
@@ -115,7 +162,17 @@ impl BatchDecoder {
             None => schema,
         };
         let columns = schema.fields().iter().map(column_values).collect();
-        Self { schema, columns, rows: 0, mismatches: 0 }
+        let paths = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let mut paths = Vec::new();
+                let served = field.name() != DOC_COLUMN
+                    && leaf_paths(field, &mut vec![field.name().as_str()], &mut paths);
+                served.then_some(paths)
+            })
+            .collect();
+        Self { schema, columns, paths, rows: 0, mismatches: 0 }
     }
 
     /// The values that did not fit their column so far.
@@ -170,25 +227,103 @@ impl BatchDecoder {
     /// the columns of its nested paths.
     pub fn push_columns(&mut self, view: &ColumnsView<'_>) -> Result<(), SourceError> {
         // Every column is checked before any is added, so a refused block leaves the decoder as it was.
-        for field in self.schema.fields().iter() {
-            let mut paths = Vec::new();
-            if field.name() == DOC_COLUMN
-                || !leaf_paths(field, &mut vec![field.name().as_str()], &mut paths)
-            {
+        for (field, paths) in self.schema.fields().iter().zip(&self.paths) {
+            let Some(paths) = paths else {
                 return Err(match field.name() == DOC_COLUMN {
                     true => SourceError::WholeDocument,
                     false => SourceError::NoColumn(field.name().clone()),
                 });
-            }
-            if let Some(path) = paths.into_iter().find(|path| view.cells(path).is_none()) {
+            };
+            if let Some(path) = paths.iter().find(|path| view.cells(path).is_none()) {
                 return Err(SourceError::NoColumn(path.replace('\0', ".")));
             }
         }
-        for (field, values) in self.schema.fields().iter().zip(self.columns.iter_mut()) {
-            let mut steps = vec![field.name().as_str()];
-            push_cells(values, field, &mut steps, view, &mut self.mismatches);
+        let columns = self.schema.fields().iter().zip(self.columns.iter_mut()).zip(&self.paths);
+        for ((field, values), paths) in columns {
+            let mut keys = paths.iter().flatten();
+            push_cells(values, field, &mut keys, view, &mut self.mismatches, None);
         }
         self.rows += view.docs();
+        Ok(())
+    }
+
+    /// Whether every column the decoder fills is read in `view` at the place of each document, without a walk
+    /// over the values before it: numbers of one fixed width, and texts kept as plain buffers. Of such a block
+    /// [`BatchDecoder::push_columns_where`] costs what the documents kept cost; of another it walks a whole column
+    /// for one value, which costs more than the arrays of the whole block (`scan_floor`: 20.6 ns a row against
+    /// 5.3 ns), and a scan gives it whole.
+    #[must_use]
+    pub fn reads_at_place(&self, view: &ColumnsView<'_>) -> bool {
+        let text = |field: &FieldRef| matches!(field.data_type(), DataType::Utf8);
+        let columns = || {
+            let keys =
+                self.paths.iter().map(|paths| paths.as_ref().and_then(|paths| paths.first()));
+            self.schema.fields().iter().zip(keys)
+        };
+        // The texts first: how the block keeps them is known without a look at them, and whether the numbers of
+        // a column are all of one width takes a look at each.
+        columns()
+            .filter(|(field, _)| text(field))
+            .all(|(_, key)| key.is_some_and(|key| view.places_texts(key)))
+            && columns()
+                .filter(|(field, _)| !text(field))
+                .all(|(_, key)| key.is_some_and(|key| view.fixed(key).is_some()))
+    }
+
+    /// Adds the documents of a column block that `keep` marks, in their order, cell by cell: what a scan gives of a
+    /// block when the statement's filter, asked of its cells, ruled most of its documents out
+    /// ([`super::CellFilter`]). With a column of subdocuments it adds every document, as
+    /// [`BatchDecoder::push_columns`] does: the plan's filter rules the others out.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BatchDecoder::push_columns`].
+    pub fn push_columns_where(
+        &mut self,
+        view: &ColumnsView<'_>,
+        keep: &[bool],
+    ) -> Result<(), SourceError> {
+        let nested = |field: &FieldRef| matches!(field.data_type(), DataType::Struct(_));
+        if self.schema.fields().iter().any(nested) {
+            return self.push_columns(view);
+        }
+        // Every column is checked before any is added, so a refused block leaves the decoder as it was.
+        let mut keys = Vec::with_capacity(self.paths.len());
+        for (field, paths) in self.schema.fields().iter().zip(&self.paths) {
+            let Some(key) = paths.as_ref().and_then(|paths| paths.first()) else {
+                return Err(match field.name() == DOC_COLUMN {
+                    true => SourceError::WholeDocument,
+                    false => SourceError::NoColumn(field.name().clone()),
+                });
+            };
+            if view.cells(key).is_none() {
+                return Err(SourceError::NoColumn(key.replace('\0', ".")));
+            }
+            keys.push(key);
+        }
+        let kept = || keep.iter().enumerate().filter(|(_, kept)| **kept).map(|(row, _)| row);
+        for (values, key) in self.columns.iter_mut().zip(keys) {
+            // Each value kept is read at its place, without a look at the others, where the block keeps the
+            // column so; a column kept another way is walked whole.
+            if let Some(fixed) = view.fixed(key) {
+                for row in kept() {
+                    self.mismatches += push(values, fixed.cell(row)).mismatches;
+                }
+                continue;
+            }
+            if let Some(texts) = view.texts(key).filter(|texts| texts.buffers().is_some()) {
+                for row in kept() {
+                    let text = texts.cell(row).and_then(|text| std::str::from_utf8(text).ok());
+                    self.mismatches += push(values, text.map(RawValue::String)).mismatches;
+                }
+                continue;
+            }
+            let cells = view.cells(key).into_iter().flatten();
+            for (cell, _) in cells.zip(keep).filter(|(_, kept)| **kept) {
+                self.mismatches += push(values, cell).mismatches;
+            }
+        }
+        self.rows += kept().count();
         Ok(())
     }
 
@@ -207,115 +342,141 @@ impl BatchDecoder {
     }
 }
 
-/// Adds the cells of `field`, reached by `steps`, for each document of `view`; for each document, whether it gave a
-/// value that is not NULL. The columns were checked to be there.
+/// Marks in `some`, when a column above asks, that document `row` got a value that is not NULL.
+fn mark(some: &mut Option<&mut [bool]>, row: usize) {
+    if let Some(some) = some {
+        some[row] = true;
+    }
+}
+
+/// Adds the cells of `field` for each document of `view`; `keys` gives the key of the path of each leaf, in their
+/// order. The columns were checked to be there. A subdocument above asks, in `some`, which documents got a value
+/// that is not NULL from any of its fields.
 fn push_cells<'a>(
     values: &mut Values,
-    field: &'a Field,
-    steps: &mut Vec<&'a str>,
+    field: &Field,
+    keys: &mut impl Iterator<Item = &'a String>,
     view: &ColumnsView<'_>,
     mismatches: &mut u64,
-) -> Vec<bool> {
+    mut some: Option<&mut [bool]>,
+) {
     if let (Values::Struct { children, valid, .. }, DataType::Struct(fields)) =
         (&mut *values, field.data_type())
     {
-        let mut some = vec![false; view.docs()];
+        let mut any = vec![false; view.docs()];
         for (child, child_field) in children.iter_mut().zip(fields.iter()) {
-            steps.push(child_field.name());
-            let child_some = push_cells(child, child_field, steps, view, mismatches);
-            steps.pop();
-            some.iter_mut().zip(child_some).for_each(|(any, one)| *any |= one);
+            push_cells(child, child_field, keys, view, mismatches, Some(&mut any));
         }
-        valid.extend_from_slice(&some);
-        return some;
+        valid.extend_from_slice(&any);
+        if let Some(some) = some {
+            some.iter_mut().zip(&any).for_each(|(above, one)| *above |= *one);
+        }
+        return;
     }
-    let key = path_key(steps);
+    let Some(key) = keys.next() else { return };
     // A column of one fixed-width type is read at its stride, without reading each element.
-    if let Some(some) = view.fixed(&key).and_then(|fixed| push_fixed(values, &fixed)) {
-        return some;
+    if view.fixed(key).is_some_and(|fixed| push_fixed(values, &fixed, &mut some)) {
+        return;
     }
     // A column of texts is copied by its lengths, without reading each text as an element.
     if matches!(values, Values::Utf8(_))
-        && let Some(some) = view.texts(&key).and_then(|texts| push_texts(values, &texts))
+        && view.texts(key).is_some_and(|texts| push_texts(values, &texts, &mut some))
     {
-        return some;
+        return;
     }
-    let cells = view.cells(&key).into_iter().flatten();
-    cells
-        .map(|cell| {
-            let pushed = push(values, cell);
-            *mismatches += pushed.mismatches;
-            pushed.some
-        })
-        .collect()
+    for (row, cell) in view.cells(key).into_iter().flatten().enumerate() {
+        let pushed = push(values, cell);
+        *mismatches += pushed.mismatches;
+        if pushed.some {
+            mark(&mut some, row);
+        }
+    }
 }
 
 /// Adds a block's column of one fixed-width type to `values`, when its type is one the column takes as it is (a
 /// double, an integer, a date; an integer into a double as [`float64_of`] converts it): each value comes from its
-/// bytes, at the column's stride. For each document, whether it gave a value. `None` when the column's values need
-/// the conversion of [`push`], which then reads them one by one.
-fn push_fixed(values: &mut Values, fixed: &FixedCells<'_>) -> Option<Vec<bool>> {
+/// bytes, at the column's stride, and goes to its place in the column's array. A block whose documents all have a
+/// value adds them without looking at each. False when the column's values need the conversion of [`push`], which
+/// then reads them one by one.
+fn push_fixed(values: &mut Values, fixed: &FixedCells<'_>, some: &mut Option<&mut [bool]>) -> bool {
     fn eight(bytes: &[u8]) -> [u8; 8] {
         bytes.try_into().expect("a value of eight bytes")
     }
     fn four(bytes: &[u8]) -> [u8; 4] {
         bytes.try_into().expect("a value of four bytes")
     }
-    fn fill<T>(
-        out: &mut Vec<Option<T>>,
+    fn fill<T: Copy + Default>(
+        out: &mut Numbers<T>,
         fixed: &FixedCells<'_>,
+        some: &mut Option<&mut [bool]>,
         read: impl Fn(&[u8]) -> T,
-    ) -> Vec<bool> {
+    ) {
         let docs = fixed.docs();
+        if fixed.held() == docs {
+            out.values.extend(fixed.values().map(read));
+            out.nulls.append_n_non_nulls(docs);
+            if let Some(some) = some {
+                some[..docs].fill(true);
+            }
+            return;
+        }
         let mut held = fixed.values();
-        out.reserve(docs);
-        (0..docs)
-            .map(|row| {
-                let value = fixed.holds(row).then(|| held.next().map(&read)).flatten();
-                let some = value.is_some();
-                out.push(value);
-                some
-            })
-            .collect()
+        out.values.reserve(docs);
+        for row in 0..docs {
+            let value = fixed.holds(row).then(|| held.next().map(&read)).flatten();
+            if value.is_some() {
+                mark(some, row);
+            }
+            out.add(value);
+        }
     }
-    Some(match (values, fixed.kind()) {
-        (Values::Float64(v), types::DOUBLE) => fill(v, fixed, |b| f64::from_le_bytes(eight(b))),
+    match (values, fixed.kind()) {
+        (Values::Float64(v), types::DOUBLE) => {
+            fill(v, fixed, some, |b| f64::from_le_bytes(eight(b)));
+        }
         (Values::Float64(v), types::INT64) => {
-            fill(v, fixed, |b| i64::from_le_bytes(eight(b)) as f64)
+            fill(v, fixed, some, |b| i64::from_le_bytes(eight(b)) as f64);
         }
         (Values::Float64(v), types::INT32) => {
-            fill(v, fixed, |b| f64::from(i32::from_le_bytes(four(b))))
+            fill(v, fixed, some, |b| f64::from(i32::from_le_bytes(four(b))));
         }
-        (Values::Int64(v), types::INT64) => fill(v, fixed, |b| i64::from_le_bytes(eight(b))),
+        (Values::Int64(v), types::INT64) => fill(v, fixed, some, |b| i64::from_le_bytes(eight(b))),
         (Values::Int64(v), types::INT32) => {
-            fill(v, fixed, |b| i64::from(i32::from_le_bytes(four(b))))
+            fill(v, fixed, some, |b| i64::from(i32::from_le_bytes(four(b))));
         }
         (Values::Timestamp(v), types::DATE_TIME) => {
-            fill(v, fixed, |b| i64::from_le_bytes(eight(b)))
+            fill(v, fixed, some, |b| i64::from_le_bytes(eight(b)));
         }
-        _ => return None,
-    })
+        _ => return false,
+    }
+    true
 }
 
 /// Adds a block's column of texts to a column of text: the bytes of each text copied one after another, as the
-/// block keeps them. For each document, whether it gave a value. `None` when the column is not of text.
-fn push_texts(values: &mut Values, texts: &TextCells<'_>) -> Option<Vec<bool>> {
-    let Values::Utf8(out) = values else { return None };
+/// block keeps them. False when the column is not of text.
+fn push_texts(values: &mut Values, texts: &TextCells<'_>, some: &mut Option<&mut [bool]>) -> bool {
+    let Values::Utf8(out) = values else { return false };
+    // Plain buffers of a column every document holds: its bytes and its ends go to the array as they are.
+    if let Some((ends, start, bytes)) = texts.buffers()
+        && ends.len() == texts.docs() * 4
+    {
+        out.append_values_ending(bytes, ends, start);
+        if let Some(some) = some {
+            some[..texts.docs()].fill(true);
+        }
+        return true;
+    }
     let mut held = texts.values();
-    Some(
-        (0..texts.docs())
-            .map(|row| match texts.holds(row).then(|| held.next()).flatten() {
-                Some(text) => {
-                    out.append_value(text);
-                    true
-                }
-                None => {
-                    out.append_null();
-                    false
-                }
-            })
-            .collect(),
-    )
+    for row in 0..texts.docs() {
+        match texts.holds(row).then(|| held.next()).flatten() {
+            Some(text) => {
+                out.append_value(text);
+                mark(some, row);
+            }
+            None => out.append_null(),
+        }
+    }
+    true
 }
 
 /// The values of a top-level column.
@@ -328,10 +489,10 @@ fn column_values(field: &FieldRef) -> Values {
 
 fn values_for(data_type: &DataType) -> Values {
     match data_type {
-        DataType::Int64 => Values::Int64(Vec::new()),
-        DataType::Float64 => Values::Float64(Vec::new()),
+        DataType::Int64 => Values::Int64(Numbers::new()),
+        DataType::Float64 => Values::Float64(Numbers::new()),
         DataType::Boolean => Values::Boolean(Vec::new()),
-        DataType::Timestamp(_, _) => Values::Timestamp(Vec::new()),
+        DataType::Timestamp(_, _) => Values::Timestamp(Numbers::new()),
         DataType::FixedSizeBinary(_) => Values::ObjectId(Vec::new()),
         DataType::Binary => Values::Binary(BinaryBuilder::new()),
         DataType::Decimal128(precision, scale) => {
@@ -380,11 +541,11 @@ fn push(values: &mut Values, value: Option<RawValue<'_>>) -> Pushed {
             arrays.push(array);
             pushed
         }
-        (Values::Int64(v), value) => record(v, value.and_then(int64_of), present),
-        (Values::Float64(v), value) => record(v, value.and_then(float64_of), present),
+        (Values::Int64(v), value) => v.record(value.and_then(int64_of), present),
+        (Values::Float64(v), value) => v.record(value.and_then(float64_of), present),
         (Values::Utf8(v), value) => push_text(v, value),
         (Values::Boolean(v), value) => record(v, value.and_then(|x| bool_of(&x)), present),
-        (Values::Timestamp(v), value) => record(v, value.and_then(|x| date_of(&x)), present),
+        (Values::Timestamp(v), value) => v.record(value.and_then(|x| date_of(&x)), present),
         (Values::ObjectId(v), value) => record(v, value.and_then(|x| object_id_of(&x)), present),
         (Values::Binary(v), value) => match value {
             Some(RawValue::Binary { bytes, .. }) => {
@@ -521,13 +682,20 @@ fn array_of(
 ) -> Result<ArrayRef, SourceError> {
     let batch = |e: teseladb_columns::error::ArrowError| SourceError::Batch(e.to_string());
     Ok(match values {
-        Values::Int64(v) => Rc::new(Int64Array::from(v)),
-        Values::Float64(v) => Rc::new(Float64Array::from(v)),
+        Values::Int64(v) => {
+            let (values, nulls) = v.finish();
+            Rc::new(Int64Array::new(values, nulls))
+        }
+        Values::Float64(v) => {
+            let (values, nulls) = v.finish();
+            Rc::new(Float64Array::new(values, nulls))
+        }
         // The texts came as bytes, a block's without a check each: all of them are checked here, at once.
         Values::Utf8(mut v) => Rc::new(StringArray::try_from_binary(v.finish()).map_err(batch)?),
         Values::Boolean(v) => Rc::new(BooleanArray::from(v)),
         Values::Timestamp(v) => {
-            let array = TimestampMillisecondArray::from(v);
+            let (values, nulls) = v.finish();
+            let array = TimestampMillisecondArray::new(values, nulls);
             Rc::new(match data_type {
                 DataType::Timestamp(_, Some(zone)) => array.with_timezone(zone.clone()),
                 _ => array,

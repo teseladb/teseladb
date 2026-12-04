@@ -56,7 +56,11 @@ fn put(c: &mut Cluster, n: NodeId, i: i64) {
 /// A leader whose documents are flushed into a file of column blocks, with their bounds when
 /// `bounds`.
 fn written(bounds: bool) -> (Cluster, NodeId) {
-    let pieces = Pieces { bounds, ..Pieces::NONE };
+    written_with(Pieces { bounds, ..Pieces::NONE })
+}
+
+/// A leader whose documents are flushed into a file whose column blocks use `pieces`.
+fn written_with(pieces: Pieces) -> (Cluster, NodeId) {
     let cfg = LsmConfig {
         dir: "core-00/lsm".into(),
         block_bytes: 4096,
@@ -86,15 +90,31 @@ fn supply(disk: &mut MemDisk, view: &RangeView, need: &teseladb_lsm::BlockNeed) 
 
 /// The bounds of `field` in the whole range at `at`, from the blocks.
 fn from_blocks(c: &mut Cluster, n: NodeId, field: &str, at: Hlc) -> Option<Bounds> {
+    from_blocks_in(c, n, field, at, (START, END))
+}
+
+/// The bounds of `field` in `span` at `at`, from the blocks.
+fn from_blocks_in(
+    c: &mut Cluster,
+    n: NodeId,
+    field: &str,
+    at: Hlc,
+    span: (&[u8], &[u8]),
+) -> Option<Bounds> {
     let now = c.now;
     let view = c.nodes[&n].host.views().get(G).expect("the view of a range this node leads");
     let disk = &mut c.nodes.get_mut(&n).unwrap().disk;
     let mut cache = ViewCache::default();
-    view.bounds_at(&mut cache, (START, END), field, at, || now, |need| supply(disk, &view, need))
+    view.bounds_at(&mut cache, span, field, at, || now, |need| supply(disk, &view, need))
 }
 
 /// The oracle: the bounds of `field` among the documents a scan of the range at `at` reads.
 fn from_scan(c: &mut Cluster, n: NodeId, field: &str, at: Hlc) -> Bounds {
+    from_scan_in(c, n, field, at, (START, END))
+}
+
+/// The oracle: the bounds of `field` among the documents a scan of `span` at `at` reads.
+fn from_scan_in(c: &mut Cluster, n: NodeId, field: &str, at: Hlc, span: (&[u8], &[u8])) -> Bounds {
     let now = c.now;
     let view = c.nodes[&n].host.views().get(G).expect("the view of a range this node leads");
     let disk = &mut c.nodes.get_mut(&n).unwrap().disk;
@@ -103,7 +123,7 @@ fn from_scan(c: &mut Cluster, n: NodeId, field: &str, at: Hlc) -> Bounds {
     let read = view
         .scan_at_pausing(
             &mut cache,
-            (START, END),
+            span,
             part,
             at,
             || now,
@@ -137,6 +157,29 @@ fn the_bounds_of_a_range_from_its_blocks_are_those_of_the_documents_a_scan_reads
     let n_bounds = from_blocks(&mut c, n, "n", marks[0]).unwrap();
     assert_eq!(n_bounds.ints, Some((-100, DOCS - 101)));
     assert_eq!(from_blocks(&mut c, n, "absent", marks[0]), Some(Bounds::default()));
+}
+
+/// In a file with runs (010 FR-033) a span that starts and ends inside a run takes some of its
+/// data blocks. The run keeps the bounds of all its documents, so those of the blocks taken come
+/// from their values, and the span is still answered from the blocks.
+#[test]
+fn the_bounds_of_some_blocks_of_a_run_are_those_of_their_documents() {
+    let (mut c, n) = written_with(Pieces { bounds: true, runs: true, ..Pieces::NONE });
+    let only_bounds = Pieces { bounds: true, ..Pieces::NONE };
+    let with_runs = c.nodes[&n].host.lsm().borrow().files_with_column_pieces_beyond(only_bounds);
+    assert_eq!(with_runs, 1, "the file of the flush keeps its column blocks in a run");
+    let view = c.nodes[&n].host.views().get(G).expect("the view");
+    let at = view.applied_mark();
+    let mut keys: Vec<Vec<u8>> = (0..DOCS).map(key).collect();
+    keys.sort();
+    let inside = (keys[60].as_slice(), keys[240].as_slice());
+    for field in FIELDS {
+        let blocks = from_blocks_in(&mut c, n, field, at, inside);
+        assert_eq!(blocks, Some(from_scan_in(&mut c, n, field, at, inside)), "{field} inside");
+        // The whole range takes the run whole, and its bounds answer.
+        let blocks = from_blocks(&mut c, n, field, at);
+        assert_eq!(blocks, Some(from_scan(&mut c, n, field, at)), "{field}");
+    }
 }
 
 #[test]

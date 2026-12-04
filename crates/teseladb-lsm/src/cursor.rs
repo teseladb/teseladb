@@ -22,10 +22,11 @@ pub(crate) enum Pos {
     Block(usize),
     /// At an entry of block `.0`.
     Ready(usize, BlockCursor),
-    /// At data block `block`'s column block (010 FR-033), whose `docs` documents a scan hands
-    /// over whole; `at` orders it among the other sources, below every key of the block and
-    /// above every key before it.
-    Columns { block: usize, at: Vec<u8>, payload: Bytes, docs: usize },
+    /// At the columns of data blocks `block` to `upto`, the last one left out (010 FR-033):
+    /// documents `rows` of column block `payload`, which a scan hands over whole; `at` orders
+    /// them among the other sources, below every key of the blocks and above every key before
+    /// them.
+    Columns { block: usize, upto: usize, at: Vec<u8>, payload: Bytes, rows: std::ops::Range<usize> },
     /// Past the end.
     Done,
 }
@@ -121,8 +122,9 @@ pub(crate) enum Choice {
     Read,
     /// Passes over it unread.
     Skip,
-    /// Takes its column block instead, when the block has one that `fits`.
-    Columns,
+    /// Takes instead the columns of this many data blocks from it on, which follow one another
+    /// in one column block, when that block `fits`.
+    Columns(usize),
 }
 
 /// A cursor over one source.
@@ -212,6 +214,18 @@ impl Cursor {
         }
     }
 
+    /// Leaves a file's cursor past its end, as a history file left closed stands (FR-031).
+    pub(crate) fn close(&mut self) {
+        if let Cursor::Table { pos, spare, .. } = self {
+            leave(pos, spare, Pos::Done);
+        }
+    }
+
+    /// Whether a file's cursor stands past its end.
+    pub(crate) fn is_done(&self) -> bool {
+        matches!(self, Cursor::Table { pos: Pos::Done, .. })
+    }
+
     /// Moves past the current entry (only a cursor at an entry advances).
     pub(crate) fn advance(&mut self) -> Result<(), LsmError> {
         match self {
@@ -256,16 +270,17 @@ impl Cursor {
         }
     }
 
-    /// The column block the cursor stands at, which it leaves for the next data block.
-    pub(crate) fn take_columns(&mut self) -> Option<(Arc<Table>, usize, Bytes, usize)> {
+    /// The columns the cursor stands at, which it leaves for the data block after them: the
+    /// data blocks they are of, their column block and where their documents are in it.
+    pub(crate) fn take_columns(&mut self) -> Option<TakenColumns> {
         let Cursor::Table { table, pos, .. } = self else { return None };
-        let Pos::Columns { block, .. } = pos else { return None };
-        let block = *block;
-        let Pos::Columns { payload, docs, .. } = std::mem::replace(pos, Pos::Block(block + 1))
+        let Pos::Columns { upto, .. } = pos else { return None };
+        let upto = *upto;
+        let Pos::Columns { block, payload, rows, .. } = std::mem::replace(pos, Pos::Block(upto))
         else {
             unreachable!("checked")
         };
-        Some((table.clone(), block, payload, docs))
+        Some(TakenColumns { table: table.clone(), blocks: block..upto, payload, rows })
     }
 
     /// Whether the cursor stands at a column block.
@@ -366,14 +381,16 @@ impl Cursor {
                             *pos = Pos::Block(i + 1);
                             continue;
                         }
-                        Choice::Columns => match columns_of(r, (table, ahead), i, fits)? {
-                            Taken::Wait(t) => return Ok(Some(t)),
-                            Taken::Columns(p) => {
-                                *pos = p;
-                                continue;
+                        Choice::Columns(blocks) => {
+                            match columns_of(r, (table, ahead), i..i + blocks, fits)? {
+                                Taken::Wait(t) => return Ok(Some(t)),
+                                Taken::Columns(p) => {
+                                    *pos = p;
+                                    continue;
+                                }
+                                Taken::No => {}
                             }
-                            Taken::No => {}
-                        },
+                        }
                         Choice::Read => {}
                     }
                     let block = match block_of(r, (table, ahead), i)? {
@@ -402,14 +419,16 @@ impl Cursor {
                             *pos = Pos::Block(i + 1);
                             continue;
                         }
-                        Choice::Columns => match columns_of(r, (table, ahead), i, fits)? {
-                            Taken::Wait(t) => return Ok(Some(t)),
-                            Taken::Columns(p) => {
-                                *pos = p;
-                                continue;
+                        Choice::Columns(blocks) => {
+                            match columns_of(r, (table, ahead), i..i + blocks, fits)? {
+                                Taken::Wait(t) => return Ok(Some(t)),
+                                Taken::Columns(p) => {
+                                    *pos = p;
+                                    continue;
+                                }
+                                Taken::No => {}
                             }
-                            Taken::No => {}
-                        },
+                        }
                         Choice::Read => {}
                     }
                     let block = match block_of(r, (table, ahead), i)? {
@@ -475,6 +494,17 @@ impl Cursor {
     }
 }
 
+/// The columns a cursor stood at ([`Cursor::take_columns`]).
+pub(crate) struct TakenColumns {
+    pub(crate) table: Arc<Table>,
+    /// The data blocks they are of, which follow one another.
+    pub(crate) blocks: std::ops::Range<usize>,
+    /// Their column block.
+    pub(crate) payload: Bytes,
+    /// Where their documents are among the column block's.
+    pub(crate) rows: std::ops::Range<usize>,
+}
+
 /// What [`columns_of`] found.
 enum Taken {
     /// The read of the column block to wait for.
@@ -496,16 +526,23 @@ fn block_of<B: Blocks>(
     Ok(fetch)
 }
 
-/// Data block `i`'s column block in `table`, when the reads give column blocks and it `fits`,
-/// read ahead as `ahead` says (FR-044).
+/// The columns of data blocks `blocks` of `table`, which follow one another in one column
+/// block, when the reads give column blocks and theirs `fits`, read ahead as `ahead` says
+/// (FR-044).
 fn columns_of<B: Blocks>(
     r: &mut B,
     (table, ahead): (&Arc<Table>, &mut Readahead),
-    i: usize,
+    blocks: std::ops::Range<usize>,
     fits: &dyn Fn(&Bytes) -> Option<usize>,
 ) -> Result<Taken, LsmError> {
-    let slot = COLUMN_SLOT + i;
-    let (columns, asked) = r.columns_ahead(table, i, ahead.size(slot))?;
+    let (i, upto) = (blocks.start, blocks.end);
+    let (Some(from), Some(to)) = (table.column_entry(i), table.column_entry(upto - 1)) else {
+        return Ok(Taken::No);
+    };
+    // The column block starts at the first data block of the run, where the reads find it.
+    let first = from.first as usize;
+    let slot = COLUMN_SLOT + first;
+    let (columns, asked) = r.columns_ahead(table, first, ahead.size(slot))?;
     ahead.asked(slot, asked);
     let payload = match columns {
         None => return Ok(Taken::No),
@@ -513,11 +550,17 @@ fn columns_of<B: Blocks>(
         Some(Ok(p)) => p,
     };
     let Some(docs) = fits(&payload) else { return Ok(Taken::No) };
+    // Where the documents of the data blocks are among the column block's: all of it in a file
+    // without runs, whose directory does not keep the documents of its blocks.
+    let rows = match from.docs {
+        0 => 0..docs,
+        _ => from.row as usize..(to.row + to.docs) as usize,
+    };
     let at = match i {
         0 => entry::first_version(&table.props.lo),
         _ => entry::after_all_versions(entry::logical(table.last_key(i - 1))),
     };
-    Ok(Taken::Columns(Pos::Columns { block: i, at, payload, docs }))
+    Ok(Taken::Columns(Pos::Columns { block: i, upto, at, payload, rows }))
 }
 
 #[cfg(test)]

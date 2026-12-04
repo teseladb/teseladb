@@ -356,17 +356,34 @@ impl Table {
         self.pgm.is_some()
     }
 
-    /// Data block `i`'s column block, when it has one (010 FR-033).
+    /// Where the columns of data block `i` are, when it has them (010 FR-033): in its own
+    /// column block, or in that of the run it is in.
     pub(crate) fn column_entry(&self, i: usize) -> Option<ColumnEntry> {
         *self.columns.as_ref()?.get(i)?
     }
 
+    /// The data blocks from `i` on whose columns are in the column block that holds those of
+    /// `i`: the rest of its run, or `i` alone; none when `i` has no columns.
+    pub(crate) fn column_run(&self, i: usize) -> std::ops::Range<usize> {
+        let Some(e) = self.column_entry(i) else { return i..i };
+        let follows = |k: &usize| self.column_entry(*k).is_some_and(|next| next.first == e.first);
+        i..(i + 1..self.blocks()).find(|k| !follows(k)).unwrap_or(self.blocks())
+    }
+
+    /// The documents of the column block that starts at data block `first`, by the file's
+    /// directory; `None` in a file without runs, whose directory does not say them.
+    fn column_docs(&self, first: usize) -> Option<usize> {
+        let e = self.column_entry(first).filter(|e| e.docs > 0)?;
+        let last = self.column_entry(self.column_run(first).end - 1)?;
+        Some((last.row + last.docs - e.row) as usize)
+    }
+
     /// Whether the file has a block in slot `slot`: a data block, or a column block from
-    /// [`COLUMN_SLOT`] of a data block that has one.
+    /// [`COLUMN_SLOT`] of the data block it starts at (its own, or the first of its run).
     pub(crate) fn has_slot(&self, slot: usize) -> bool {
         match slot.checked_sub(COLUMN_SLOT) {
             None => slot < self.blocks(),
-            Some(i) => self.column_entry(i).is_some(),
+            Some(i) => self.column_entry(i).is_some_and(|e| e.first as usize == i),
         }
     }
 
@@ -398,7 +415,12 @@ impl Table {
         let key = self.key.as_deref().map(|k| (k, h.offset));
         if i >= COLUMN_SLOT {
             let payload = unframe_with(&read.slice(skip..end), key, None)?;
-            teseladb_keys::columns::ColumnsView::parse(&payload).map_err(|_| Bad)?;
+            let view = teseladb_keys::columns::ColumnsView::parse(&payload).map_err(|_| Bad)?;
+            // A run holds the documents the directory says its data blocks have: a scan takes
+            // those of each data block by where the directory says they are.
+            if self.column_docs(i - COLUMN_SLOT).is_some_and(|docs| docs != view.docs()) {
+                return Err(Bad);
+            }
             return Ok(payload);
         }
         self.unpacked(unframe_with(&read.slice(skip..end), key, self.dict.as_deref())?)

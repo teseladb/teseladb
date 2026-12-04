@@ -7,6 +7,8 @@
 //!
 //! - the groups are split into partitions by the hash of their keys, each with its table and its accumulators;
 //! - a step reads as many rows as its budget pays for, and the table grows in stretches;
+//! - a partial half whose first rows were nearly all new groups stops grouping and gives the rest as states, a row a
+//!   state, which the final half merges: its table would hold a group a row and reduce nothing;
 //! - past its memory limit, the partial half gives its states early and starts again, and the final half writes the
 //!   largest partition to the temporary store in chunks of at most 1 MiB; at the end each written partition is read
 //!   back and merged alone, so the memory of the merge is that of one partition;
@@ -15,7 +17,7 @@
 //! - the result comes out partition by partition in batches of `batch_rows` rows: the accumulators of a partition
 //!   give all their groups once, and each step gives the stretch of them its budget pays for.
 
-mod groups;
+pub(crate) mod groups;
 mod limited;
 mod single;
 mod spilled;
@@ -29,7 +31,7 @@ use std::rc::Rc;
 use teseladb_columns::account::{Charge, MemoryError};
 use teseladb_columns::array::{ArrayRef, AsArray, UInt32Array, new_empty_array, new_null_array};
 use teseladb_columns::compute::select::coalesce::BatchCoalescer;
-use teseladb_columns::compute::take;
+use teseladb_columns::compute::{take, take_record_batch};
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
 use teseladb_sqlplan::common::Result;
@@ -48,6 +50,8 @@ use crate::physical_expr::aggregate::groups_accumulator::GroupsAccumulatorAdapte
 use crate::spill::{ReadStep, SpillCodec, SpillReader, SpillWriter};
 
 const INPUT: InputId = InputId(0);
+/// The most groups whose states one step sends to the temporary store when the groups kept together are split.
+const SPLIT_STRETCH: usize = 65_536;
 /// The partitions of the groups of an aggregation with keys.
 pub const DEFAULT_FANOUT: usize = 16;
 
@@ -110,7 +114,12 @@ pub struct HashAggregate {
     input_schema: SchemaRef,
     schema: SchemaRef,
     state_schema: SchemaRef,
+    /// The partitions its groups are in now: one while they are kept together.
     fanout: usize,
+    /// The partitions its groups are split among when its memory is short ([`HashAggregate::split_some`]).
+    spread: usize,
+    /// The split of its groups under way: the next group to split and the file of each partition to come.
+    splitting: Option<(usize, Vec<Option<SpillFile>>)>,
     keys: Option<KeyRows>,
     partitions: Vec<Partition>,
     codec: Option<SpillCodec>,
@@ -139,7 +148,18 @@ pub struct HashAggregate {
     scalar_fields: usize,
     /// The rows of states merged back at the current level, weighed every `batch_rows` of them.
     merged: usize,
+    /// Whether the partial half stopped grouping: nearly every one of its first rows was a new group, so it gives the
+    /// rest as states ([`HashAggregate::pass`]).
+    passing: bool,
+    /// The states of the rows passed on, gathered into batches of `batch_rows` rows.
+    passed: Option<BatchCoalescer>,
 }
+
+/// The rows a partial half groups before it decides whether grouping reduces them.
+const PROBE_ROWS: u64 = 16_384;
+/// The new groups among those rows, as a fraction, from which the partial half stops grouping: four of every five.
+/// Its table would hold nearly a group a row, and the final half groups the states again.
+const PASS_FROM: (u64, u64) = (4, 5);
 
 /// The bytes a state of variable length is weighed at: a string or binary value of a few words.
 const VARIABLE_STATE_BYTES: usize = 32;
@@ -222,7 +242,12 @@ impl HashAggregate {
                 Rc::new(Schema::new(fields))
             }
         };
-        let fanout = if group_by.is_empty() { 1 } else { DEFAULT_FANOUT };
+        // The partitions are what the final half writes to the temporary store one at a time. The partial half
+        // gives all its states early instead, so it keeps its groups together: split among partitions, each of its
+        // batches was taken apart by the hash of its keys and the values of every aggregate copied for each one.
+        // The other halves keep them together too while they fit, and split them when their memory is short.
+        let together = group_by.is_empty() || mode == AggregateMode::Partial;
+        let spread = if together { 1 } else { DEFAULT_FANOUT };
         let filters = vec![None; aggregates.len()];
         Ok(Self {
             mode,
@@ -234,7 +259,9 @@ impl HashAggregate {
             input_schema,
             schema,
             state_schema,
-            fanout,
+            fanout: 1,
+            spread,
+            splitting: None,
             keys: None,
             partitions: Vec::new(),
             codec: None,
@@ -254,13 +281,15 @@ impl HashAggregate {
             weighs,
             scalar_fields,
             merged: 0,
+            passing: false,
+            passed: None,
         })
     }
 
-    /// The same aggregation with `fanout` partitions of its groups.
+    /// The same aggregation, which splits its groups among `fanout` partitions when its memory is short.
     pub fn with_fanout(mut self, fanout: usize) -> Self {
         if !self.group_by.is_empty() {
-            self.fanout = fanout.max(1);
+            self.spread = fanout.max(1);
         }
         self
     }
@@ -376,8 +405,12 @@ impl HashAggregate {
     /// when `merge`, whose keys are their first columns.
     fn consume(&mut self, batch: &RecordBatch, merge: bool) -> Result<()> {
         let rows = batch.num_rows();
-        let key_columns = if self.group_by.is_empty() {
-            vec![new_null_array(&DataType::Null, rows)]
+        // An aggregation without keys has one group, which every row is of: its key is written once and the table
+        // of groups is asked once for its number. Asked for every row, the table was 54 % of the CPU of three sums
+        // over ten million rows (025 campaign, profiled pass `n1-all`).
+        let keyless = self.group_by.is_empty();
+        let key_columns = if keyless {
+            vec![new_null_array(&DataType::Null, rows.min(1))]
         } else if merge {
             batch.columns()[..self.group_by.len()].to_vec()
         } else {
@@ -401,8 +434,14 @@ impl HashAggregate {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut which: Vec<Vec<usize>> = vec![Vec::new(); self.fanout];
-        for (row, hash) in hashes.iter().enumerate() {
-            which[partition_of(*hash, self.fanout)].push(row);
+        if keyless {
+            if let Some(hash) = hashes.first() {
+                which[partition_of(*hash, self.fanout)] = (0..rows).collect();
+            }
+        } else {
+            for (row, hash) in hashes.iter().enumerate() {
+                which[partition_of(*hash, self.fanout)].push(row);
+            }
         }
         let mut groups = std::mem::take(&mut self.groups);
         let merging = merge || self.mode == AggregateMode::Final;
@@ -411,7 +450,14 @@ impl HashAggregate {
                 continue;
             }
             let partition = &mut self.partitions[part];
-            partition.groups.intern(&key_rows, rows_of, &hashes, &mut groups);
+            if keyless {
+                partition.groups.intern(&key_rows, &[0], &hashes, &mut groups)?;
+                let group = groups.first().copied().unwrap_or(0);
+                groups.clear();
+                groups.resize(rows, group);
+            } else {
+                partition.groups.intern(&key_rows, rows_of, &hashes, &mut groups)?;
+            }
             let total = partition.groups.len();
             let indices = (rows_of.len() != rows)
                 .then(|| UInt32Array::from_iter_values(rows_of.iter().map(|&r| r as u32)));
@@ -523,13 +569,29 @@ impl HashAggregate {
             self.pending = Some((batch, from));
             return Ok(Some(Step::Yield));
         }
+        // A partial half decides whether it goes on grouping at the same row under any budget: the slices before it
+        // end there.
+        let probing = self.probes();
+        let rows = if probing {
+            rows.min(usize::try_from(PROBE_ROWS - self.input_rows).unwrap_or(usize::MAX))
+        } else {
+            rows
+        };
         budget.charge(rows, rows_bytes(&batch, from, from + rows));
         self.input_rows += rows as u64;
         let slice = batch.slice(from, rows);
         if from + rows < batch.num_rows() {
             self.pending = Some((batch, from + rows));
         }
+        if self.passing {
+            self.pass(&slice, env)?;
+            return Ok(None);
+        }
         self.consume(&slice, false)?;
+        if probing && self.input_rows == PROBE_ROWS {
+            let groups: u64 = self.partitions.iter().map(|p| p.groups.len() as u64).sum();
+            self.passing = groups * PASS_FROM.1 >= PROBE_ROWS * PASS_FROM.0;
+        }
         // The groups and the accumulators are not buffers: their bytes are charged to the statement here.
         self.outside.hold(&env.memory, self.held());
         // The memory is weighed once a whole batch is in, so what spills or goes out early does not depend on where
@@ -537,10 +599,145 @@ impl HashAggregate {
         if self.pending.is_some() {
             return Ok(None);
         }
+        if self.keys()?.outgrew() {
+            self.stop_coding(env)?;
+        }
         if let Some(early) = self.relieve(env)? {
             self.emit_ready(early, env);
         }
         Ok(None)
+    }
+
+    /// Stops telling the texts of the keys by their codes, once a key column has more texts than its codes are
+    /// for: the texts told by codes are kept for as long as the aggregation runs, and no spill gives them back.
+    /// The groups go out as they are, to the next operator from a partial half and to the temporary store from any
+    /// other, as when the memory is short, and the keys that come after are written with their texts. The hash of
+    /// a key does not change with it, so every group stays in its partition.
+    fn stop_coding(&mut self, env: &StatementEnv) -> Result<()> {
+        if self.mode == AggregateMode::Partial {
+            let mut early = Vec::new();
+            for part in 0..self.fanout {
+                if self.partitions[part].groups.len() > 0 {
+                    early.push(self.take_states(part)?);
+                }
+            }
+            self.emit_ready(early, env);
+        } else {
+            for part in 0..self.fanout {
+                self.spill(part, env)?;
+            }
+        }
+        let keys = self.keys.as_mut().invariant("aggregation not started")?;
+        keys.stop_coding();
+        for partition in &mut self.partitions {
+            partition.groups = keys.table();
+        }
+        self.outside.hold(&env.memory, self.held());
+        Ok(())
+    }
+
+    /// Splits some of the groups kept together among the partitions the aggregation spills one by one: the states
+    /// of the groups the budget pays for go to the temporary store, each to the file of the partition of its key,
+    /// and once every group is there the rows that come are grouped by partition. A step writes one stretch, so
+    /// what waits to be written is never more than it.
+    fn split_some(&mut self, budget: &mut Budget, env: &StatementEnv) -> Result<()> {
+        let Some((from, mut files)) = self.splitting.take() else { return Ok(()) };
+        let total = self.partitions[0].groups.len();
+        let most = usize::try_from(budget.remaining().max(1)).unwrap_or(usize::MAX);
+        let count = most.min(SPLIT_STRETCH).min(total - from);
+        if count > 0 {
+            let states = self.take_stretch(0, false, from, count)?;
+            budget.charge_units(count as u64);
+            let mut hashes = std::mem::take(&mut self.hashes);
+            self.keys()?.rows(&states.columns()[..self.group_by.len()], &mut hashes)?;
+            let mut which: Vec<Vec<u32>> = vec![Vec::new(); self.spread];
+            for (row, hash) in hashes.iter().enumerate() {
+                which[partition_of(*hash, self.spread)].push(row as u32);
+            }
+            self.hashes = hashes;
+            for (part, rows) in which.into_iter().enumerate() {
+                if rows.is_empty() {
+                    continue;
+                }
+                let slice = take_record_batch(&states, &UInt32Array::from(rows))?;
+                let codec = match &mut self.codec {
+                    Some(codec) => codec,
+                    None => self.codec.insert(SpillCodec::try_new(self.state_schema.clone())?),
+                };
+                let mut bytes = Vec::new();
+                codec.encode_into(&slice, &mut bytes)?;
+                let file = *files[part].get_or_insert_with(|| env.new_spill_file());
+                self.writer.queue(file, bytes);
+            }
+        }
+        if from + count < total {
+            self.splitting = Some((from + count, files));
+            return Ok(());
+        }
+        // Every group is in the store: the partitions take their files and the rows that come.
+        self.fanout = self.spread;
+        self.partitions =
+            (0..self.fanout).map(|_| self.new_partition()).collect::<Result<Vec<_>>>()?;
+        for (partition, file) in self.partitions.iter_mut().zip(files) {
+            partition.spilled = file;
+        }
+        self.outside.hold(&env.memory, self.held());
+        Ok(())
+    }
+
+    /// Whether this is a partial half still reading the rows it decides on: an aggregation with keys, whose final
+    /// half merges whatever states it is given.
+    fn probes(&self) -> bool {
+        self.mode == AggregateMode::Partial
+            && !self.group_by.is_empty()
+            && !self.passing
+            && self.input_rows < PROBE_ROWS
+    }
+
+    /// Gives the rows of `batch` as states, each row the state of a group of its own, without grouping them: the
+    /// keys as the row has them and what each aggregate's state is for one row. The final half merges them as it
+    /// merges any states. They go out gathered into batches of `batch_rows` rows, the same under any budget.
+    fn pass(&mut self, batch: &RecordBatch, env: &StatementEnv) -> Result<()> {
+        let rows = batch.num_rows();
+        let mut columns = self
+            .group_by
+            .iter()
+            .map(|(expr, _)| expr.evaluate(batch)?.into_array(rows))
+            .collect::<Result<Vec<_>>>()?;
+        let masks = self.filter_masks(batch)?;
+        for (index, mask) in masks.iter().enumerate() {
+            let values = self.arguments(index, batch, mask.as_ref())?;
+            let mask = mask.as_ref().map(|m| m.as_boolean());
+            columns.extend(self.partitions[0].accumulators[index].convert_to_state(&values, mask)?);
+        }
+        let states = RecordBatch::try_new_with_options(
+            self.state_schema.clone(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )?;
+        let schema = self.state_schema.clone();
+        let gathered =
+            self.passed.get_or_insert_with(|| BatchCoalescer::new(schema, env.batch_rows));
+        gathered.push_batch(states)?;
+        let mut ready = Vec::new();
+        while let Some(batch) = gathered.next_completed_batch() {
+            ready.push(batch);
+        }
+        self.emit_ready(ready, env);
+        Ok(())
+    }
+
+    /// Gives the last states passed on, which did not fill a batch, once the input ends; whether there were any.
+    fn flush_passed(&mut self, env: &StatementEnv) -> Result<bool> {
+        let Some(mut gathered) = self.passed.take() else { return Ok(false) };
+        gathered.finish_buffered_batch()?;
+        let mut ready = Vec::new();
+        while let Some(batch) = gathered.next_completed_batch() {
+            ready.push(batch);
+        }
+        let any = !ready.is_empty();
+        self.emit_ready(ready, env);
+        Ok(any)
     }
 
     fn emit_ready(&mut self, batches: Vec<Batch>, env: &StatementEnv) {
@@ -578,7 +775,7 @@ impl HashAggregate {
             &[0],
             &[hashes.first().copied().unwrap_or(0)],
             &mut groups,
-        );
+        )?;
         for (index, accumulator) in partition.accumulators.iter_mut().enumerate() {
             match self.mode {
                 AggregateMode::Final => {
@@ -665,11 +862,24 @@ impl Operator for HashAggregate {
                     }
                     continue;
                 }
+                if self.splitting.is_some() {
+                    if budget.is_exhausted() {
+                        return Ok(Step::Yield);
+                    }
+                    self.split_some(budget, env)?;
+                    continue;
+                }
                 if self.pending.is_none() {
                     match input.take(INPUT) {
                         Some(batch) if batch.num_rows() == 0 => continue,
                         Some(batch) => self.pending = Some((batch, 0)),
-                        None if input.is_finished(INPUT) => return self.finish(budget, input, env),
+                        None if input.is_finished(INPUT) => {
+                            // The states passed on that did not fill a batch go out before the groups.
+                            if self.flush_passed(env)? {
+                                continue;
+                            }
+                            return self.finish(budget, input, env);
+                        }
                         None => return Ok(Step::NeedInput(INPUT)),
                     }
                 }
@@ -698,5 +908,38 @@ impl Operator for HashAggregate {
             AggregateMode::Final => "FinalAggregate",
             AggregateMode::Single => "HashAggregate",
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use teseladb_columns::account::MemoryAccount;
+    use teseladb_columns::array::Int64Array;
+    use teseladb_columns::datatypes::Schema;
+
+    use super::*;
+    use crate::driver::{Driver, Node};
+    use crate::source::BatchSource;
+
+    /// An aggregation without keys has one group, which every row is of: its table of groups is asked for that
+    /// group once for each piece of a batch it takes, not for every row. Asked for every row, the table was 54 %
+    /// of the CPU of three sums over ten million rows.
+    #[test]
+    fn an_aggregation_without_keys_asks_its_table_of_groups_once_a_batch() {
+        let schema = Rc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let numbers: ArrayRef = Rc::new(Int64Array::from_iter_values(0..10_000));
+        let batch = RecordBatch::try_new(Rc::clone(&schema), vec![numbers]).expect("a batch");
+        let aggregate =
+            HashAggregate::try_new(AggregateMode::Single, Vec::new(), Vec::new(), schema.clone())
+                .expect("an aggregation");
+        let source = BatchSource::new(schema, vec![batch.clone(), batch]);
+        let mut root = Node::new(Box::new(aggregate), vec![Node::leaf(Box::new(source))]);
+        let env = StatementEnv::new(0, 1, MemoryAccount::new(usize::MAX));
+        let _ = groups::rows_asked();
+        let out = Driver::new(&env, Budget::unlimited).run(&mut root).expect("the run ends");
+        assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 1, "its one group");
+        let asked = groups::rows_asked();
+        assert!(asked <= 4, "{asked} rows asked of the table of groups for two batches");
     }
 }

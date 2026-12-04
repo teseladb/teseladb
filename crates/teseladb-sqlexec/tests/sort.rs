@@ -10,8 +10,12 @@ use teseladb_columns::array::{ArrayRef, Int64Array, StringArray};
 use teseladb_columns::datatypes::Schema;
 use teseladb_columns::record_batch::RecordBatch;
 use teseladb_columns::schema::SortOptions;
+use teseladb_sqlexec::budget::Budget;
 use teseladb_sqlexec::driver::{Driver, Node};
+use teseladb_sqlexec::operator::Inputs;
 use teseladb_sqlexec::physical_expr::expressions::col;
+use teseladb_sqlexec::sort::keys::{SortKeys, sort_batch};
+use teseladb_sqlexec::sort::merge::{MergeStep, Merger, RunSource};
 use teseladb_sqlexec::sort::{ExternalSort, SortedMerge};
 use teseladb_sqlexec::source::BatchSource;
 use teseladb_sqlexec::topk::TopK;
@@ -49,6 +53,69 @@ fn expected(count: i64) -> Vec<Option<i64>> {
     values.into_iter().map(Some).collect()
 }
 
+/// The merge of `batches`, each sorted by `exprs` into a run in memory: its rows, and the whole keys it compared.
+fn merged(batches: &[RecordBatch], exprs: Vec<PhysicalSortExpr>) -> (Vec<RecordBatch>, u64) {
+    let schema = numbers_schema();
+    let keys = SortKeys::try_new(exprs, &schema).expect("the keys");
+    let runs = batches
+        .iter()
+        .map(|batch| RunSource::Memory([sort_batch(&keys, batch).expect("a run")].into()))
+        .collect();
+    let mut merger = Merger::new(keys, None, schema, runs, 1024, None);
+    let mut inputs = Inputs::new(0);
+    let mut out = Vec::new();
+    loop {
+        match merger.step(&mut Budget::new(97), &mut inputs).expect("a step") {
+            MergeStep::Batch(batch) => out.push(batch),
+            MergeStep::Yield => {}
+            MergeStep::Done => return (out, merger.whole_key_compares()),
+            other => panic!("a merge of runs in memory asked for {other:?}"),
+        }
+    }
+}
+
+/// The tree of a merge compares the next rows of two runs at every node from a leaf to the root, for each row it
+/// gives. With every key read from the batch of its run, those comparisons were a third of the CPU of a window over
+/// ten million rows, whose order is merged from hundreds of runs (025 campaign, profiled pass t2-all:
+/// `Merger::is_after` 29.2 % of its own, 32.0 % with the comparison of the bytes). The first bytes of each run's next
+/// key are kept beside the tree, and two keys are read whole only when those bytes are the same.
+#[test]
+fn a_merge_reads_two_whole_keys_only_when_their_first_bytes_are_the_same() {
+    let by_n = |schema: &Schema| {
+        vec![PhysicalSortExpr {
+            expr: col("n", schema).expect("n"),
+            options: SortOptions::default(),
+        }]
+    };
+    let schema = numbers_schema();
+    // A hundred runs of a hundred rows, every key another number: no two keys start the same.
+    let batches = scrambled(10_000, 100);
+    let (out, whole) = merged(&batches, by_n(&schema));
+    assert_eq!(ints(&out, 0), (0..10_000).map(Some).collect::<Vec<_>>());
+    assert_eq!(whole, 0, "whole keys compared for keys that differ in their first bytes");
+    // By `k`, seven values, and then `n`: the keys of a `k` share their first bytes and differ after them. They are
+    // read whole, and the order is still the order of the sort.
+    let (out, whole) = merged(&batches, by_k_then_n_desc(&schema));
+    assert_eq!(ints(&out, 0), expected(10_000));
+    assert!(whole > 0, "keys with the same first bytes were told apart without reading them");
+    // Texts shorter than the bytes kept, one the start of another: `s` is the text of `n`.
+    let by_s = vec![PhysicalSortExpr {
+        expr: col("s", &schema).expect("s"),
+        options: SortOptions::default(),
+    }];
+    let (out, _) = merged(&batches, by_s);
+    let mut texts: Vec<String> = (0..10_000).map(|n| n.to_string()).collect();
+    texts.sort();
+    let given: Vec<String> = out
+        .iter()
+        .flat_map(|batch| {
+            let s = batch.column(2).as_any().downcast_ref::<StringArray>().expect("texts");
+            (0..batch.num_rows()).map(|row| s.value(row).to_owned()).collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(given, texts);
+}
+
 fn sort_node(batches: Vec<RecordBatch>, fetch: Option<usize>) -> Node {
     let schema = numbers_schema();
     let sort = ExternalSort::try_new(by_k_then_n_desc(&schema), schema.clone())
@@ -73,6 +140,70 @@ fn a_sort_over_its_limit_writes_sorted_runs_and_merges_them() {
     assert_eq!(driver.store.open_files(), 0, "the runs are removed once merged");
     assert_eq!(driver.stats.over_budget, 0, "{:?}", driver.stats);
     assert_eq!(ints(&out, 0), expected(200_000));
+}
+
+/// Every sorted batch is a run of its own until they are merged, and the last merge reads every run at once. A
+/// sort that may hold more than a run's worth of sorted batches, but not a run merged from them beside them,
+/// merges them into a run on the temporary store: merging the 1,221 batches of ten million rows at once took
+/// 4.0 s, and 2.4 s in runs of 100 MiB. With room for the run it stays in memory (the unit test of the sort).
+#[test]
+fn a_sort_without_room_for_a_run_in_memory_merges_its_batches_into_runs_on_the_store() {
+    let env = env().with_operator_memory_limit(400 << 10);
+    let schema = numbers_schema();
+    let sort = ExternalSort::try_new(by_k_then_n_desc(&schema), schema.clone())
+        .expect("a sort")
+        .with_run_bytes(256 << 10);
+    let source = BatchSource::new(schema, scrambled(100_000, 1024));
+    let mut root = Node::new(Box::new(sort), vec![Node::leaf(Box::new(source))]);
+    let mut driver = Driver::with_units(&env, 4_096);
+    let out = driver.run(&mut root).expect("the run ends");
+    assert!(driver.store.written_bytes > 0, "its batches were merged all at once");
+    assert_eq!(driver.store.open_files(), 0, "the runs are removed once merged");
+    assert_eq!(ints(&out, 0), expected(100_000));
+}
+
+/// The merge keeps the first bytes of each run's next key as a number and, for a run with no next row, the
+/// largest number: a key may start with those same bytes, sixteen of ones, as sixteen texts that are null and sort
+/// last do. Its rows are rows all the same: they come out, in their order, before the merge ends.
+#[test]
+fn rows_whose_keys_start_as_a_run_that_ended_are_merged_in_their_order() {
+    use teseladb_columns::array::new_null_array;
+    use teseladb_columns::datatypes::{DataType, Field};
+
+    const TEXTS: usize = 16;
+    const ROWS: i64 = 60;
+    let mut fields: Vec<Field> =
+        (0..TEXTS).map(|at| Field::new(format!("t{at}"), DataType::Utf8, true)).collect();
+    fields.push(Field::new("n", DataType::Int64, false));
+    let schema = Rc::new(Schema::new(fields));
+    let batches: Vec<RecordBatch> = (0..ROWS)
+        .step_by(5)
+        .map(|first| {
+            let mut columns: Vec<ArrayRef> =
+                (0..TEXTS).map(|_| new_null_array(&DataType::Utf8, 5)).collect();
+            columns.push(Rc::new(Int64Array::from_iter_values(
+                (first..first + 5).map(|n| (n * 7) % ROWS),
+            )));
+            RecordBatch::try_new(Rc::clone(&schema), columns).expect("a batch")
+        })
+        .collect();
+    let last = SortOptions { descending: false, nulls_first: false };
+    let mut by: Vec<PhysicalSortExpr> = (0..TEXTS)
+        .map(|at| PhysicalSortExpr {
+            expr: col(&format!("t{at}"), &schema).expect("a text"),
+            options: last,
+        })
+        .collect();
+    by.push(PhysicalSortExpr { expr: col("n", &schema).expect("n"), options: last });
+    let sort = ExternalSort::try_new(by, Rc::clone(&schema)).expect("a sort");
+    let source = BatchSource::new(Rc::clone(&schema), batches);
+    let mut root = Node::new(Box::new(sort), vec![Node::leaf(Box::new(source))]);
+    let env = env();
+    let mut driver = Driver::with_units(&env, 64);
+
+    let out = driver.run(&mut root).expect("the run ends");
+
+    assert_eq!(ints(&out, TEXTS), (0..ROWS).map(Some).collect::<Vec<_>>());
 }
 
 #[test]

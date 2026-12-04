@@ -247,7 +247,7 @@ fn chain_spec(chain: &Chain<'_>, place: (&str, i64), batch_rows: u32) -> Option<
     for predicate in &chain.filters {
         let more = spec_of(predicate, schema).ok()?;
         spec.filter = Some(match spec.filter.take() {
-            Some(first) => ExprSpec::Call { name: "$AND".into(), args: vec![first, more] },
+            Some(first) => first.and(more),
             None => more,
         });
     }
@@ -370,10 +370,15 @@ pub fn leaf_cut(plan: &PhysicalPlan, leaves: &dyn LeafFactory, batch_rows: u32) 
             Some(OperatorSpec::Aggregate(last))
         }
         (OperatorSpec::Sort { exprs, fetch: Some(fetch) }, true) => {
-            let order = order_specs(exprs, &chained.schema).ok()?;
-            let limit = i64::try_from(*fetch).ok()?;
-            spec.partial = Some(PartialSpec::TopK { order, limit });
-            partial = Some(plan.op.clone());
+            // A fragment keeps its first rows in a heap, which pays while they are few: past what the plan itself
+            // gives a heap, a fragment would hold in its own every row it reads and cut none, and the coordinator
+            // sorts them all the same. Its rows then go up as they are.
+            if *fetch <= TOP_K_MAX_ROWS {
+                let order = order_specs(exprs, &chained.schema).ok()?;
+                let limit = i64::try_from(*fetch).ok()?;
+                spec.partial = Some(PartialSpec::TopK { order, limit });
+                partial = Some(plan.op.clone());
+            }
             Some(plan.op.clone())
         }
         (OperatorSpec::Limit { skip, fetch }, true) => {

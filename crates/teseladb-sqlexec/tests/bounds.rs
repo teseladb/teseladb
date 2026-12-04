@@ -126,7 +126,8 @@ fn an_aggregation_without_keys_fails_with_146_only_past_the_limit_of_its_stateme
 fn a_group_that_cannot_be_split_is_bounded_by_the_statement_limit_only() {
     // One group's list is larger than the operator's limit of 64 KiB: a spilled partition merged back cannot split
     // it, so it may pass that limit, like the one group of an aggregation without keys. Under a statement limit of
-    // 10 MiB the statement ends; under 8 MiB it fails with 146 for the statement's limit, not the operator's.
+    // 10 MiB the statement ends; under 6 MiB it fails with 146 for the statement's limit, not the operator's. (It
+    // ends from 8 MiB up and fails from 7.5 MiB down: the keys, one number each, are kept as their values.)
     let catalogue = Catalogue::operators();
     let sql = VARIABLE_STATES[0];
     let run = |statement_mib: usize| {
@@ -139,7 +140,7 @@ fn a_group_that_cannot_be_split_is_bounded_by_the_statement_limit_only() {
     assert!(stats.io_requests > 0, "the states spill");
     let (expected, _) = catalogue.run_with(sql, None).expect("a run");
     assert_eq!(sorted(text_rows(&out)), sorted(text_rows(&expected)));
-    let error = run(8).expect_err("past the statement's limit");
+    let error = run(6).expect_err("past the statement's limit");
     assert_eq!(teseladb_sqlexec::error::code_of(&error), Some(146), "{error}");
     assert!(error.to_string().contains("the statement holds"), "{error}");
 }

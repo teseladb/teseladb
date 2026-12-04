@@ -31,7 +31,7 @@ fn may_send(credit: u64, whole: u64, frame: &BatchFrame) -> bool {
     len <= credit || (len > whole && credit >= whole && is_one_row(&frame.bytes))
 }
 
-/// Whether `bytes` (rows in the row format, each after its length in four bytes) hold exactly one row.
+/// Whether `bytes` (units of rows, each after its length in four bytes) hold exactly one unit.
 pub(super) fn is_one_row(bytes: &[u8]) -> bool {
     row_len(bytes, 0).is_some_and(|len| 4 + len == bytes.len())
 }
@@ -42,7 +42,8 @@ fn row_len(bytes: &[u8], at: usize) -> Option<usize> {
     Some(u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize)
 }
 
-/// Cuts `bytes` at row bounds into runs of at most `max` bytes; a row larger than `max` is a run of its own.
+/// Cuts `bytes` at the bounds of its units into runs of at most `max` bytes; a unit larger than `max` is a run of
+/// its own.
 fn cut_rows(bytes: Vec<u8>, max: usize) -> Vec<Vec<u8>> {
     if bytes.len() <= max {
         return vec![bytes];
@@ -121,6 +122,16 @@ impl ExchangeSender {
     /// than `bytes` goes alone (the port carries it in pieces).
     pub fn set_max_frame_bytes(&mut self, bytes: usize) {
         self.max_frame_bytes = bytes.max(1);
+        self.size_units();
+    }
+
+    /// A batch goes as units of rows that are not cut: each is made to fit a frame, and the whole credit of every
+    /// partition that granted any, so that a batch over the credit goes in frames the credit lets through one after
+    /// another, as its rows did.
+    fn size_units(&mut self) {
+        let granted = self.outlets.iter().map(|outlet| outlet.whole).filter(|&whole| whole > 0);
+        let credit = usize::try_from(granted.min().unwrap_or(u64::MAX)).unwrap_or(usize::MAX);
+        self.codec.set_unit_bytes(credit.min(self.max_frame_bytes));
     }
 
     /// The receiver of `partition` grants `bytes`; a partition the sender does not have grants nothing. The credit
@@ -130,6 +141,7 @@ impl ExchangeSender {
             outlet.credit = outlet.credit.saturating_add(bytes);
             outlet.whole = outlet.whole.max(outlet.credit);
         }
+        self.size_units();
     }
 
     fn frame(

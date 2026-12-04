@@ -1,6 +1,8 @@
 //! The probe side of the hash join: each row looks up its key, the pairs become output batches, and the rows of the
 //! build side without a match are given at the end for the outer kinds.
 
+use teseladb_columns::compute::take;
+
 use super::*;
 use crate::error::Invariant;
 
@@ -10,8 +12,17 @@ impl HashJoin {
         probe: &RecordBatch,
         pairs: &[(u32, Option<BuildRef>)],
     ) -> Result<Batch> {
-        let probe_rows = UInt32Array::from(pairs.iter().map(|(row, _)| *row).collect::<Vec<_>>());
-        let probe_side = take_record_batch(probe, &probe_rows)?;
+        // Every probe row once and in its order, as when each finds the one build row of its key: the batch is
+        // given as it is, with no copy of its rows.
+        let whole = pairs.len() == probe.num_rows()
+            && pairs.iter().enumerate().all(|(at, (row, _))| *row as usize == at);
+        let probe_side = match whole {
+            true => probe.clone(),
+            false => {
+                let rows = UInt32Array::from(pairs.iter().map(|(row, _)| *row).collect::<Vec<_>>());
+                take_record_batch(probe, &rows)?
+            }
+        };
         if matches!(self.kind, JoinType::Semi | JoinType::Anti) {
             return Ok(RecordBatch::try_new_with_options(
                 self.schema.clone(),
@@ -90,6 +101,14 @@ impl HashJoin {
     ) -> Result<Option<Resume>> {
         let probe_keys = self.probe_keys().to_vec();
         let (keys, hashes, valid) = self.keys_of(batch, &probe_keys)?;
+        if let (Some(index), true) = (only, from.is_none())
+            && self.kind == JoinType::Inner
+            && self.filter.is_none()
+            && self.chunk_probe.is_none()
+            && self.probe_unique(batch, index, (&keys, &hashes, &valid), budget)?
+        {
+            return Ok(None);
+        }
         let semi_like = matches!(self.kind, JoinType::Semi | JoinType::Anti);
         let marks_build = self.marks_build();
         // A semi or anti join without a condition that probes with its left rows needs one match of a row, not all of
@@ -97,6 +116,9 @@ impl HashJoin {
         // already marked was marked whole by an earlier probe row, so it is not walked again.
         let first_only = semi_like && !marks_build && self.filter.is_none();
         let skip_marked = marks_build && self.filter.is_none();
+        // Which build rows found a match is read by the kinds that give them, or the others, at the end; an inner
+        // join reads it nowhere and does not write it, a place of its own in memory for each match.
+        let marks = marks_build || self.build_outer();
         let cap = budget.remaining().max(1) as usize;
         let (first, mut resumed_entry, mut carried) = match from {
             Some(Resume { row, entry, found }) => (row, Some(entry), found),
@@ -116,25 +138,28 @@ impl HashJoin {
             }
             probed.push(row as u32);
             let part = &self.parts[index];
-            let mut entry = match (resumed, &part.keys) {
-                (Some(entry), _) => entry,
+            // The head of the row's chain and, when the table knows it, that the chain is that row alone: its next
+            // one is then not read.
+            let (mut entry, alone) = match (resumed, &part.keys) {
+                (Some(entry), _) => (entry, false),
                 (None, Some(stored)) if valid[row] => part
                     .table
-                    .find(hashes[row], |&head| stored_row_eq(stored, head, &keys, row))
-                    .copied()
-                    .filter(|&head| !(skip_marked && part.matched[head as usize]))
-                    .unwrap_or(NONE),
-                _ => NONE,
+                    .head(hashes[row], stored, &keys, row)
+                    .filter(|&(head, _)| !(skip_marked && part.matched[head as usize]))
+                    .unwrap_or((NONE, false)),
+                _ => (NONE, false),
             };
             while entry != NONE {
                 if candidates.len() >= cap {
                     stop = Some((row, entry));
                     break;
                 }
+                walked();
                 candidates.push((row as u32, index, entry));
-                if first_only {
+                if first_only || alone {
                     break;
                 }
+                touched();
                 entry = part.next[entry as usize];
             }
             if stop.is_some() {
@@ -158,9 +183,12 @@ impl HashJoin {
                 if admitted[next] {
                     found = true;
                     let part = &mut self.parts[index];
-                    part.matched[entry as usize] = true;
+                    if marks {
+                        touched();
+                        part.matched[entry as usize] = true;
+                    }
                     if !semi_like {
-                        let (batch, at) = part.rows[entry as usize];
+                        let (batch, at) = part.place(entry);
                         pairs.push((row, Some((index, batch, at))));
                     }
                 }
@@ -213,6 +241,142 @@ impl HashJoin {
             seen.advance(batch.num_rows());
         }
         Ok(resume)
+    }
+
+    /// With the build side whole: when its tables do not fit the cache, the probe rows are kept by partition as
+    /// they come and joined a partition after another once the probe side ends, each against a table that stays
+    /// in the cache while its rows are joined.
+    pub(super) fn start_deferring(&mut self, env: &StatementEnv) {
+        let tables: usize = self.parts.iter().map(|part| part.table.allocated_bytes()).sum();
+        if tables < DEFER_FROM_BYTES {
+            return;
+        }
+        let schema = match self.build {
+            BuildSide::Left => &self.right_schema,
+            BuildSide::Right => &self.left_schema,
+        };
+        self.deferred = (0..FANOUT)
+            .map(|_| Deferred {
+                gathered: BatchCoalescer::new(schema.clone(), env.batch_rows),
+                whole: Vec::new(),
+            })
+            .collect();
+    }
+
+    /// Keeps the probe rows of `batch` for their partitions; those of a spilled partition go to its file, as when
+    /// a batch is probed as it comes. Past the operator's limit the rows kept are joined now, a partition after
+    /// another, and the rows that come after are kept again: a probe side that does not fit kept whole is joined
+    /// in rounds. Probed as it came once the limit was reached, a join of ten million rows with a million under
+    /// 100 MiB took 37.6 ns a probe row where it takes 17.9 with all the memory (example `join_floor`).
+    pub(super) fn defer(&mut self, batch: &RecordBatch, env: &StatementEnv) -> Result<()> {
+        let probe_keys = self.probe_keys().to_vec();
+        let (_, hashes, _) = self.keys_of(batch, &probe_keys)?;
+        let mut rows: Vec<Vec<u32>> = vec![Vec::new(); FANOUT];
+        for (row, hash) in hashes.iter().enumerate() {
+            rows[Self::partition(*hash)].push(row as u32);
+        }
+        for (index, rows) in rows.into_iter().enumerate() {
+            if rows.is_empty() {
+                continue;
+            }
+            let slice = take_record_batch(batch, &UInt32Array::from(rows))?;
+            if let Some(file) = self.parts[index].probe_file {
+                let mut bytes = Vec::new();
+                self.probe_codec.encode_into(&slice, &mut bytes)?;
+                self.writer.gather(file, &bytes);
+                continue;
+            }
+            self.deferred_bytes += slice.get_array_memory_size();
+            kept_for_later(slice.num_rows());
+            let kept = &mut self.deferred[index];
+            kept.gathered.push_batch(slice)?;
+            while let Some(whole) = kept.gathered.next_completed_batch() {
+                kept.whole.push(whole);
+            }
+        }
+        if self.held().saturating_add(self.deferred_bytes) > env.operator_memory_limit {
+            self.join_deferred()?;
+            self.start_deferring(env);
+        }
+        Ok(())
+    }
+
+    /// Queues the probe rows kept to be joined, the batches of a partition one after another, and keeps no more.
+    pub(super) fn join_deferred(&mut self) -> Result<()> {
+        for (index, mut kept) in std::mem::take(&mut self.deferred).into_iter().enumerate() {
+            kept.gathered.finish_buffered_batch()?;
+            while let Some(whole) = kept.gathered.next_completed_batch() {
+                kept.whole.push(whole);
+            }
+            self.to_probe.extend(kept.whole.into_iter().map(|batch| (batch, index, 0)));
+        }
+        self.deferred_bytes = 0;
+        Ok(())
+    }
+
+    /// The probe of an inner join without a condition against one partition whose build rows are in one batch and
+    /// whose table keeps each key beside its chain, when every chain the batch finds is of one row, as the keys of
+    /// the table a foreign key names are. The table alone says the build row of each probe row: the pairs are the
+    /// rows that found one, in their order, the probe batch is given as it is when all did, and the build columns
+    /// are taken from the partition's batch. `false`, with nothing done, when it is not such a probe: a chain of
+    /// several rows, a table that keeps its keys apart, or a budget that does not pay for the batch. Walked row by
+    /// row and pair by pair, such a probe took 8.4 ns a probe row to find its pairs, 2.4 to list them and 5.3 to
+    /// give them, of the 28.8 of the join (example `join_floor`).
+    fn probe_unique(
+        &mut self,
+        batch: &RecordBatch,
+        index: usize,
+        (keys, hashes, valid): (&Keys, &[u64], &[bool]),
+        budget: &mut Budget,
+    ) -> Result<bool> {
+        let part = &self.parts[index];
+        let [build] = part.batches.as_slice() else {
+            return Ok(false);
+        };
+        let rows = batch.num_rows();
+        if rows as u64 > budget.remaining().max(1) {
+            return Ok(false);
+        }
+        let alone = match (&part.table, keys) {
+            (Table::Inline { table, bytes }, Keys::Rows(keys)) => find_alone(rows, valid, |row| {
+                if let Some(&ahead) = hashes.get(row + ASKED_AHEAD) {
+                    table.prefetch(ahead);
+                }
+                let key = inline_key(keys.row(row).data(), *bytes);
+                table.find(hashes[row], |slot| slot.key == key).map(|slot| (slot.head, slot.alone))
+            }),
+            (Table::Numbers(table), Keys::Numbers(words)) => find_alone(rows, valid, |row| {
+                if let Some(&ahead) = hashes.get(row + ASKED_AHEAD) {
+                    table.prefetch(ahead);
+                }
+                let word = words[row];
+                table
+                    .find(hashes[row], |slot| slot.word == word)
+                    .map(|slot| (slot.head, slot.alone))
+            }),
+            _ => return Ok(false),
+        };
+        let Some((found, entries)) = alone else {
+            return Ok(false);
+        };
+        budget.charge_units(entries.len() as u64);
+        if entries.is_empty() {
+            return Ok(true);
+        }
+        let pairs = entries.len();
+        let probe_side = match pairs == rows {
+            true => batch.columns().to_vec(),
+            false => take_record_batch(batch, &UInt32Array::from(found))?.columns().to_vec(),
+        };
+        let entries = UInt32Array::from(entries);
+        let build_side = build
+            .columns()
+            .iter()
+            .map(|column| Ok(take(column.as_ref(), &entries, None)?))
+            .collect::<Result<Vec<_>>>()?;
+        let out = self.assemble(&self.schema, probe_side, build_side, pairs)?;
+        self.push_out(out)?;
+        Ok(true)
     }
 
     pub(super) fn push_out(&mut self, batch: Batch) -> Result<()> {
@@ -280,6 +444,21 @@ fn build_columns(
     parts: &[Part],
     refs: impl Iterator<Item = Option<BuildRef>>,
 ) -> Result<Vec<ArrayRef>> {
+    let refs: Vec<Option<BuildRef>> = refs.collect();
+    // Every row from one batch, as when a partition is joined on its own and keeps its build rows in one: its
+    // columns are taken from that batch, with no walk over the batches of every partition.
+    let one = refs.first().copied().flatten().filter(|&(part, batch, _)| {
+        refs.iter().all(|build| matches!(build, Some((p, b, _)) if (*p, *b) == (part, batch)))
+    });
+    if let Some((part, batch, _)) = one {
+        let rows = UInt32Array::from_iter_values(refs.iter().flatten().map(|&(_, _, row)| row));
+        let batch = &parts[part].batches[batch as usize];
+        return (0..schema.fields().len())
+            .map(|column| Ok(take(batch.column(column).as_ref(), &rows, None)?))
+            .collect();
+    }
+    gathered_from_many(refs.len());
+    let refs = refs.into_iter();
     // Where the batches of each partition start among those of all of them. One more source, of a single null row,
     // stands for the missing build rows.
     let mut offsets = Vec::with_capacity(parts.len());
@@ -312,4 +491,26 @@ fn build_columns(
             Ok(interleave(&arrays, &indices)?)
         })
         .collect()
+}
+
+/// The rows of a batch of `rows` rows that find their key, and the build row of each, when every chain found
+/// is of one row: `None` as soon as one is of more. `slot_of` gives, for the key of a row, the head of its
+/// chain and whether the chain is that row alone, if the table has the key.
+fn find_alone(
+    rows: usize,
+    valid: &[bool],
+    mut slot_of: impl FnMut(usize) -> Option<(u32, bool)>,
+) -> Option<(Vec<u32>, Vec<u32>)> {
+    let mut found: Vec<u32> = Vec::with_capacity(rows);
+    let mut entries: Vec<u32> = Vec::with_capacity(rows);
+    for row in (0..rows).filter(|&row| valid[row]) {
+        if let Some((head, alone)) = slot_of(row) {
+            if !alone {
+                return None;
+            }
+            found.push(row as u32);
+            entries.push(head);
+        }
+    }
+    Some((found, entries))
 }

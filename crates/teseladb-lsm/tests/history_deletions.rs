@@ -134,6 +134,30 @@ fn a_write_below_a_deletion_set_apart_wakes_its_history_file() {
 }
 
 #[test]
+fn a_write_below_the_only_deletion_of_a_file_is_hidden_too() {
+    // The same with no other key in the file: the compaction sends its one key whole to the history file, and the
+    // file is left with its bounds and its mark and no version of its own. The write at 15 is still deleted at 30.
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&small(), &mut disk);
+    lsm.put(G, 1, &key(1), ts(10, 0), b"v").unwrap();
+    lsm.delete(G, 2, &key(1), ts(20, 0)).unwrap();
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    compact(&mut lsm, &mut disk);
+    lsm.put(G, 3, &key(1), ts(15, 0), b"w").unwrap();
+    let view = lsm.view();
+    let rows = scan(&mut lsm, &mut disk, &view, b"k", b"l", ts(30, 0));
+    assert!(rows.is_empty(), "{rows:?}");
+    assert!(get(&mut lsm, &mut disk, &view, &key(1), ts(30, 0)).is_none());
+    // Below the deletion the write shows, and below the write the first version.
+    let rows = scan(&mut lsm, &mut disk, &view, b"k", b"l", ts(17, 0));
+    assert_eq!(rows.iter().map(|r| r.3.clone()).collect::<Vec<_>>(), [b"w".to_vec()]);
+    let rows = scan(&mut lsm, &mut disk, &view, b"k", b"l", ts(12, 0));
+    assert_eq!(rows.iter().map(|r| r.3.clone()).collect::<Vec<_>>(), [b"v".to_vec()]);
+}
+
+#[test]
 fn a_scan_below_the_files_highest_mark_wakes_its_history_only_where_it_needs_it() {
     // Every key at 10 and 11, and a key outside the scan at 40, compacted together: the history
     // file holds the versions at 10. A scan at 30 needs none of them (002 run p48: history files

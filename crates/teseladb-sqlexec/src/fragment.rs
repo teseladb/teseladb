@@ -315,7 +315,38 @@ impl Literal {
 /// The tallest expression a specification may hold: the height the planner allows a plan (FR-009).
 pub const MAX_EXPR_HEIGHT: usize = 1024;
 
+/// The name of the conjunction of two conditions in a fragment's expressions.
+pub(crate) const AND: &str = "$AND";
+
 impl ExprSpec {
+    /// `self` and `more` as one filter: their conditions in their order, each once. The plan pushes the conditions
+    /// of a `WHERE` into its scan and keeps the filter over it, so a fragment gets them from both, and a condition
+    /// evaluated twice selects the same rows.
+    #[must_use]
+    pub fn and(self, more: ExprSpec) -> ExprSpec {
+        fn conditions(expr: ExprSpec, all: &mut Vec<ExprSpec>) {
+            match expr {
+                ExprSpec::Call { name, args } if name == AND => {
+                    args.into_iter().for_each(|arg| conditions(arg, all));
+                }
+                other if all.contains(&other) => {}
+                other => all.push(other),
+            }
+        }
+        let mut all = Vec::new();
+        conditions(self, &mut all);
+        conditions(more, &mut all);
+        let mut all = all.into_iter();
+        let Some(first) = all.next() else {
+            // A conjunction of no conditions: only one with no arguments, which no planner writes.
+            return ExprSpec::Call { name: AND.into(), args: Vec::new() };
+        };
+        all.fold(first, |so_far, next| ExprSpec::Call {
+            name: AND.into(),
+            args: vec![so_far, next],
+        })
+    }
+
     /// The expression as its nodes in postfix order, each a flat document: `{c: name}`, `{l: value}` or
     /// `{f: name, n: arguments}`. A tree as tall as the planner allows stays within the nesting BSON admits.
     pub(crate) fn to_value(&self) -> Value {

@@ -120,6 +120,38 @@ fn slots_of(mut bits: u64) -> impl Iterator<Item = usize> {
     })
 }
 
+/// The bytes of a line of the processor's cache.
+const CACHE_LINE: usize = 64;
+
+/// Asks the processor to bring the line of memory at `place` to its cache, without waiting for it: `_mm_prefetch`
+/// on x86_64 and `prfm pldl1keep` on aarch64, as `teseladb_keys::prefetch` does for the walks over keys, and
+/// nothing on other targets nor under Miri, which runs no assembly.
+#[inline(always)]
+fn prefetch<P>(place: *const P) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // SAFETY: a prefetch reads nothing the program sees and never faults, whatever the address. SSE, which
+        // has the instruction, is part of every x86_64 target.
+        unsafe { _mm_prefetch::<{ _MM_HINT_T0 }>(place.cast::<i8>()) }
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        // SAFETY: `prfm` is a hint: it loads a line of the cache, writes no register, memory or flag and never
+        // faults, whatever the address. The options say so to the compiler: no stack, flags kept, memory only
+        // read.
+        unsafe {
+            std::arch::asm!(
+                "prfm pldl1keep, [{0}]",
+                in(reg) place,
+                options(nostack, preserves_flags, readonly)
+            );
+        }
+    }
+    #[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    let _ = place;
+}
+
 /// One allocation of the table: a power of two of blocks.
 struct Blocks<T> {
     /// The control word of each block.
@@ -346,6 +378,20 @@ impl<T: Copy> HashTable<T> {
     #[must_use]
     pub fn pending_blocks(&self) -> usize {
         self.old.as_ref().map_or(0, |old| old.control.len() - self.moved)
+    }
+
+    /// Asks the processor for what a search of `hash` reads first, the control word of the block of the hash and
+    /// the first slots of the block, without waiting for them. Whoever knows the hashes of the rows to come asks
+    /// for the places of a row some rows before it searches it: in a table of a million entries every search
+    /// waited for places of its own, the control word and then the slot, and the table of groups was 44 % of the
+    /// CPU of an aggregation of a million groups (025 campaign, profiled pass `p2-all`).
+    #[inline]
+    pub fn prefetch(&self, hash: u64) {
+        let block = self.current.home(hash);
+        let slots = self.current.slots.as_ptr().wrapping_add(block * BLOCK_SLOTS);
+        prefetch(self.current.control.as_ptr().wrapping_add(block));
+        prefetch(slots);
+        prefetch(slots.cast::<u8>().wrapping_add(CACHE_LINE));
     }
 
     /// The value kept under `hash` that `is_match` accepts.

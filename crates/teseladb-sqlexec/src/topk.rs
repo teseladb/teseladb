@@ -193,7 +193,14 @@ impl TopK {
         {
             self.compact()?;
         }
-        let held = self.held();
+        let mut held = self.held();
+        // Over its limit with batches whose other rows it no longer needs: it lets them go before it gives up.
+        // How many rows it may keep referred to grows with the rows of a batch, and a small limit is passed
+        // first.
+        if held > env.operator_memory_limit && self.retained_rows() > self.heap.len() {
+            self.compact()?;
+            held = self.held();
+        }
         if held > env.operator_memory_limit {
             return Err(error::exceeded_memory_limit(format!(
                 "a top-k of {} rows holds {held} bytes, over the limit of {} bytes",

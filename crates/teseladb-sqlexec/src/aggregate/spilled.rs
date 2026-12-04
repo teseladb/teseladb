@@ -33,13 +33,21 @@ impl HashAggregate {
             // statement's limit, checked above, ends it with 146 (FR-034), as the original ends when its pool is full.
             return Ok(None);
         }
+        if self.fanout < self.spread && self.partitions[0].spilled.is_none() {
+            // The groups were kept together while they fitted: they are split among the partitions, a stretch a
+            // step, before any other row is read.
+            self.splitting = Some((0, vec![None; self.spread]));
+            return Ok(Some(Vec::new()));
+        }
+        // Groups kept together that already went to the store whole, when their keys stopped being told by codes,
+        // go on to the one file: it holds keys of every partition, and is split when it is merged back.
         let largest =
             (0..self.fanout).max_by_key(|&part| self.partitions[part].groups.len()).unwrap_or(0);
         self.spill(largest, env)?;
         Ok(Some(Vec::new()))
     }
 
-    fn spill(&mut self, part: usize, env: &StatementEnv) -> Result<()> {
+    pub(super) fn spill(&mut self, part: usize, env: &StatementEnv) -> Result<()> {
         if self.partitions[part].groups.len() == 0 {
             return Ok(());
         }
@@ -232,7 +240,11 @@ impl HashAggregate {
         let level = level + 1;
         let chunks = self.writer.chunks_of(file);
         self.level = level;
-        self.keys = Some(KeyRows::try_new(&self.key_types, level_seed(env.seed(), level))?);
+        // What is merged back did not fit: it is split among the partitions, also when it was kept together.
+        self.fanout = self.spread;
+        // The states read back are of groups that did not fit: their keys are written as they are.
+        let keys = KeyRows::try_new(&self.key_types, level_seed(env.seed(), level))?;
+        self.keys = Some(keys.without_codes());
         self.partitions = (0..self.fanout).map(|_| self.new_partition()).collect::<Result<_>>()?;
         self.order.clear();
         self.merged = 0;

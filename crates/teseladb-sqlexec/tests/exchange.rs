@@ -236,7 +236,8 @@ fn bytes_over_the_credit_end_the_statement() {
     let mut sender = sender(0, Partitioning::Gather, 1);
     let mut receiver = ExchangeReceiver::try_new(7, 1, 100, numbers_schema()).expect("a receiver");
     sender.grant(0, 1 << 30);
-    sender.push(0, &numbers(1000, 1000)[0]).expect("pushed");
+    // A batch of several units of rows: one unit alone over the whole credit is taken, as a row alone was.
+    sender.push(0, &numbers(100_000, 100_000)[0]).expect("pushed");
     let (_, frame) = sender.next_frame().expect("a frame");
     let error = receiver.receive(frame).expect_err("over the credit");
     assert_eq!(code_of(&error), Some(INTERNAL_ERROR), "{error}");
