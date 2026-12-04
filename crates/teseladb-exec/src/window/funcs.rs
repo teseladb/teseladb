@@ -2,8 +2,9 @@
 //! 9.0.4): `$expMovingAvg`, `$derivative`, `$integral`, `$covariancePop`, `$covarianceSamp`,
 //! `$locf`, `$linearFill` and `$minMaxScaler`.
 //!
-//! `$expMovingAvg` and the covariances compute in decimal, as the reference server does, and give a double
-//! unless a decimal came in; `$derivative` and `$integral` compute in doubles.
+//! `$expMovingAvg` computes in decimal, as the reference server does, and gives a double unless a
+//! decimal came in; `$derivative` and `$integral` compute in doubles. The covariances keep their
+//! state in [`super::sliding`].
 
 use teseladb_bson::{Decimal128, Value};
 use teseladb_mql::{DecOp, ErrorCode, MqlError, dec_binary, to_decimal128};
@@ -80,88 +81,6 @@ pub(super) fn exp_moving_avg(inputs: &[Option<Value>], w: Weight) -> Vec<Value> 
         out.push(ema.map_or(Value::Null, |e| result(e, decimal)));
     }
     out
-}
-
-/// An arithmetic operation of the covariances.
-#[derive(Clone, Copy)]
-enum NumOp {
-    Add,
-    Sub,
-    Mul,
-    Div,
-}
-
-/// `a op b` with the reference server's numeric types: a decimal makes a decimal (a double converted with 15
-/// digits), a double or a division a double, integers otherwise.
-fn num(a: &Value, b: &Value, op: NumOp) -> Value {
-    if matches!(a, Value::Decimal128(_)) || matches!(b, Value::Decimal128(_)) {
-        let (Some(x), Some(y)) = (decimal_of(a), decimal_of(b)) else { return Value::Null };
-        let d = match op {
-            NumOp::Add => DecOp::Add,
-            NumOp::Sub => DecOp::Sub,
-            NumOp::Mul => DecOp::Mul,
-            NumOp::Div => DecOp::Div,
-        };
-        return Value::Decimal128(dec(d, x, y));
-    }
-    let ints = |v: &Value| match v {
-        Value::Int32(n) => Some(i64::from(*n)),
-        Value::Int64(n) => Some(*n),
-        _ => None,
-    };
-    if let (Some(x), Some(y)) = (ints(a), ints(b)) {
-        let r = match op {
-            NumOp::Add => x.checked_add(y),
-            NumOp::Sub => x.checked_sub(y),
-            NumOp::Mul => x.checked_mul(y),
-            NumOp::Div => None,
-        };
-        if let Some(r) = r {
-            return i32::try_from(r).map_or(Value::Int64(r), Value::Int32);
-        }
-    }
-    let (x, y) = (
-        crate::expr::values::f64_of(a).unwrap_or(0.0),
-        crate::expr::values::f64_of(b).unwrap_or(0.0),
-    );
-    Value::Double(match op {
-        NumOp::Add => x + y,
-        NumOp::Sub => x - y,
-        NumOp::Mul => x * y,
-        NumOp::Div => x / y,
-    })
-}
-
-/// The covariance of the numeric pairs of `pairs` (`sample`: divided by n − 1), `null` with too
-/// few: `c += (x − mean of x before) × (y − mean of y)`, the means as running sums over the
-/// count, in the reference server's numeric types.
-pub(super) fn covariance(pairs: &[(Option<Value>, Option<Value>)], sample: bool) -> Value {
-    let (mut sum_x, mut sum_y, mut c) = (Value::Int32(0), Value::Int32(0), Value::Int32(0));
-    let mut count: i64 = 0;
-    for (x, y) in pairs {
-        let (Some(xv), Some(yv)) = (
-            x.as_ref().filter(|v| decimal_of(v).is_some()),
-            y.as_ref().filter(|v| decimal_of(v).is_some()),
-        ) else {
-            continue;
-        };
-        let mean_x = if count == 0 {
-            Value::Int32(0)
-        } else {
-            num(&sum_x, &Value::Int64(count), NumOp::Div)
-        };
-        count += 1;
-        sum_x = num(&sum_x, xv, NumOp::Add);
-        sum_y = num(&sum_y, yv, NumOp::Add);
-        let mean_y = num(&sum_y, &Value::Int64(count), NumOp::Div);
-        let term = num(&num(xv, &mean_x, NumOp::Sub), &num(yv, &mean_y, NumOp::Sub), NumOp::Mul);
-        c = num(&c, &term, NumOp::Add);
-    }
-    let divisor = if sample { count - 1 } else { count };
-    if divisor <= 0 {
-        return Value::Null;
-    }
-    num(&c, &Value::Int64(divisor), NumOp::Div)
 }
 
 /// A point of `$derivative` and `$integral`: the sort field's value and the input's.

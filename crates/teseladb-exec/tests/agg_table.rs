@@ -268,6 +268,23 @@ fn window_functions_match_the_reference() {
     check(include_str!("agg/window.out"));
 }
 
+/// The functions that keep a running state while their window slides (`$sum`, `$avg`, the
+/// standard deviations and the covariances), measured on 04-12-2026 (002 T065): a window with a
+/// lower bound takes the documents that leave it out of that state, so each result carries the
+/// rounding of every document that passed.
+#[test]
+fn sliding_windows_match_the_reference() {
+    check(include_str!("agg/sliding.out"));
+}
+
+/// `$sum` and `$avg` of numbers whose total loses digits on the way, in `$group` and over a
+/// window that no document leaves: the total is a compensated sum that an `int` enters in one
+/// addition and a `long` in two halves.
+#[test]
+fn sums_that_lose_digits_match_the_reference() {
+    check(include_str!("agg/sums.out"));
+}
+
 #[test]
 fn densify_fill_and_graph_lookup_match_the_reference() {
     check(include_str!("agg/fill.out"));

@@ -52,44 +52,60 @@ fn long_decimal(n: i128) -> Decimal128 {
 }
 
 /// The compensated sum the reference server keeps as the non-decimal total of `$sum` and `$avg`:
-/// Kahan's, each new number added together with the error `lo` the sum `hi` left out before, and
-/// the total is `hi`. A long goes in as its low 32 bits and then the rest, each a double. Measured
-/// on 9.0.4 on 15-11-2026 (002 T065): `[1e16, 1, -1e16]` sums to 0 and `[1e16, -1e16, 1]` to 1,
+/// each new number goes in together with the error `lo` that the sum `hi` left out before, and
+/// the new `lo` is what that addition lost plus what adding it to `hi` lost. The total is `hi`.
+/// A long goes in as its low 32 bits and then the rest, each a double, and an `int` as the one
+/// double it is. Measured on 9.0.4 on
+/// 15-11-2026 (002 T065): `[1e16, 1, -1e16]` sums to 0 and `[1e16, -1e16, 1]` to 1,
 /// `[1, 2^53 + 1]` to 2^53 + 2, and `[0.2, 3e-16, 0.3]` to 0.5000000000000003, which `hi` gives
-/// and `hi + lo` does not.
+/// and `hi + lo` does not. And on 04-12-2026, with 120 lists of doubles between 1e-20 and 1e308
+/// in `$group` and 72 windows that take numbers out again: `[1e100, 1, 2]` less `1e100` is 0,
+/// and with 3 more and 1 less it is 5.
 #[derive(Clone, Copy, Debug, Default)]
-struct DoubleDouble {
+pub(crate) struct DoubleDouble {
     hi: f64,
     lo: f64,
 }
 
 impl DoubleDouble {
-    fn add_double(&mut self, x: f64) {
+    pub(crate) fn add_double(&mut self, x: f64) {
         if !x.is_finite() || !self.hi.is_finite() {
             self.hi += x;
             return;
         }
         let y = x + self.lo;
+        let lost_low = self.lo - (y - x);
         let t = self.hi + y;
-        self.lo = y - (t - self.hi);
+        let rest = t - self.hi;
+        let lost_high = (self.hi - (t - rest)) + (y - rest);
         self.hi = t;
+        self.lo = lost_low + lost_high;
     }
 
     /// Adds integer `n` in two halves that are each a double: its low 32 bits, then the rest
     /// (truncated toward zero, as the reference splits it).
-    fn add_long(&mut self, n: i64) {
+    pub(crate) fn add_long(&mut self, n: i64) {
         const HALF: i64 = 1 << 32;
         let high = n / HALF * HALF;
         self.add_double((n - high) as f64);
         self.add_double(high as f64);
     }
 
-    fn value(self) -> f64 {
+    pub(crate) fn value(self) -> f64 {
         self.hi
     }
 
+    /// The total as an integer when both halves are integers that add up to a long.
+    pub(crate) fn long(self) -> Option<i64> {
+        let whole = |x: f64| x.is_finite() && x.fract() == 0.0 && x.abs() < 1e30;
+        if !whole(self.hi) || !whole(self.lo) {
+            return None;
+        }
+        i64::try_from(self.hi as i128 + self.lo as i128).ok()
+    }
+
     /// The exact total as a decimal: each half's exact value, added.
-    fn decimal(self) -> Decimal128 {
+    pub(crate) fn decimal(self) -> Decimal128 {
         if !self.hi.is_finite() {
             return decimal_math::from_f64_exact(self.hi);
         }
@@ -108,6 +124,10 @@ pub(crate) struct Total {
     /// compensated total; it stays in the state that travels between nodes ([`Total::to_value`])
     /// so that nodes of the version before read the same layout.
     plain: f64,
+    /// The total of the decimals, once one came. The other numbers stay in `ints` and `doubles`
+    /// whenever they come and join it when the total is read: the reference sums 0.1, 1, the
+    /// decimal 2.5 and 0.2 to 3.800000000000000016653345369377348, and adding each number to
+    /// the decimal as it comes ends in 347 (measured on 9.0.4, 04-12-2026, 002 T065).
     decimals: Option<Decimal128>,
     count: u64,
     /// A number came that is not an integer (a fraction, an infinity, a NaN, a decimal).
@@ -123,26 +143,21 @@ impl Total {
         match v {
             Value::Int32(n) => {
                 self.ints += i128::from(*n);
-                self.doubles.add_long(i64::from(*n));
-                self.decimals = self.decimals.map(|d| dec_add(d, long_decimal(i128::from(*n))));
+                // An `int` is one double and goes in as one addition: in two halves the second,
+                // a zero, would fold `lo` into `hi` and `[1, 0.2, -1]` would sum to 0.2.
+                self.doubles.add_double(f64::from(*n));
             }
             Value::Int64(n) => {
                 self.ints += i128::from(*n);
                 self.doubles.add_long(*n);
                 self.has_long = true;
-                self.decimals = self.decimals.map(|d| dec_add(d, long_decimal(i128::from(*n))));
             }
             Value::Double(x) => {
                 self.doubles.add_double(*x);
                 self.has_double = true;
-                self.decimals = self.decimals.map(|d| dec_add(d, decimal_math::from_f64_exact(*x)));
             }
             Value::Decimal128(d) => {
-                let start = match self.decimals {
-                    Some(t) => t,
-                    None => self.non_decimal_as_decimal(),
-                };
-                self.decimals = Some(dec_add(start, *d));
+                self.decimals = Some(self.decimals.map_or(*d, |total| dec_add(total, *d)));
             }
             _ => return,
         }
@@ -235,14 +250,19 @@ impl Total {
         true
     }
 
-    /// The doubles and integers seen so far as a decimal (the start of a decimal total).
+    /// The doubles and integers seen so far as a decimal.
     fn non_decimal_as_decimal(&self) -> Decimal128 {
         if self.has_double { self.doubles.decimal() } else { long_decimal(self.ints) }
     }
 
+    /// The whole total as a decimal, once a decimal came.
+    fn decimal_total(&self) -> Option<Decimal128> {
+        self.decimals.map(|d| dec_add(d, self.non_decimal_as_decimal()))
+    }
+
     /// The total as `$sum` gives it.
     pub(crate) fn sum(&self) -> Value {
-        if let Some(d) = self.decimals {
+        if let Some(d) = self.decimal_total() {
             return Value::Decimal128(d);
         }
         if self.has_double {
@@ -260,7 +280,7 @@ impl Total {
         if self.count == 0 {
             return Value::Null;
         }
-        if let Some(d) = self.decimals {
+        if let Some(d) = self.decimal_total() {
             let n = long_decimal(i128::from(self.count));
             return Value::Decimal128(
                 dec_binary(DecOp::Div, &Value::Decimal128(d), &Value::Decimal128(n))
@@ -289,16 +309,24 @@ pub(crate) fn opt_from_value(v: &Value) -> Option<Option<Value>> {
 
 impl Total {
     /// The total as a value that travels to another node (010 FR-034), every field bit for bit:
-    /// the integers in 128 bits, the doubles as they are (a BSON double keeps its bits).
+    /// the integers in 128 bits, the doubles as they are (a BSON double keeps its bits). A total
+    /// with a decimal travels as that whole decimal, with no integers and no doubles: a node of
+    /// the version before reads the decimal as the whole total, and no node adds to a total
+    /// with a decimal that came from another ([`Total::merge_exact`] takes only integers).
     pub(crate) fn to_value(&self) -> Value {
+        let whole = self.decimal_total();
+        let (ints, doubles) = match whole {
+            Some(_) => (0, DoubleDouble::default()),
+            None => (self.ints, self.doubles),
+        };
         Value::Array(vec![
-            Value::Binary { subtype: 0, bytes: self.ints.to_le_bytes().to_vec() },
+            Value::Binary { subtype: 0, bytes: ints.to_le_bytes().to_vec() },
             Value::Boolean(self.has_long),
-            Value::Double(self.doubles.hi),
-            Value::Double(self.doubles.lo),
+            Value::Double(doubles.hi),
+            Value::Double(doubles.lo),
             Value::Boolean(self.has_double),
             Value::Double(self.plain),
-            opt_to_value(&self.decimals.map(Value::Decimal128)),
+            opt_to_value(&whole.map(Value::Decimal128)),
             Value::Int64(i64::from_le_bytes(self.count.to_le_bytes())),
             Value::Boolean(self.inexact),
             Value::Double(self.magnitude),
@@ -333,10 +361,16 @@ impl Total {
             Some(_) => return None,
         };
         let Value::Int64(count) = count else { return None };
+        // A decimal that comes is the whole total: a node of the version before sends the other
+        // numbers again in its integers and doubles, which must not count twice.
+        let (ints, doubles) = match decimals {
+            Some(_) => (0, DoubleDouble::default()),
+            None => (ints, DoubleDouble { hi: double(hi)?, lo: double(lo)? }),
+        };
         Some(Total {
             ints,
             has_long: flag(has_long)?,
-            doubles: DoubleDouble { hi: double(hi)?, lo: double(lo)? },
+            doubles,
             has_double: flag(has_double)?,
             plain: double(plain)?,
             decimals,
@@ -514,6 +548,75 @@ mod tests {
     use teseladb_bson::Value;
 
     use super::Total;
+
+    fn total(values: &[Value]) -> Total {
+        let mut total = Total::default();
+        for v in values {
+            total.add(v);
+        }
+        total
+    }
+
+    fn decimal(text: &str) -> Value {
+        Value::Decimal128(text.parse().expect("a decimal"))
+    }
+
+    /// Measured on the reference (04-12-2026): in two halves the total would be 0.2.
+    #[test]
+    fn an_int_goes_into_a_total_in_one_addition() {
+        let sum = total(&[Value::Int32(1), Value::Double(0.2), Value::Int32(-1)]).sum();
+
+        assert_eq!(sum, Value::Double(0.199_999_999_999_999_96));
+    }
+
+    /// Measured on the reference (04-12-2026): adding each number to the decimal as it comes
+    /// would end in 347.
+    #[test]
+    fn a_decimal_total_takes_the_other_numbers_at_the_end() {
+        let mixed =
+            total(&[Value::Double(0.1), Value::Int32(1), decimal("2.5"), Value::Double(0.2)]);
+
+        assert_eq!(mixed.sum(), decimal("3.800000000000000016653345369377348"));
+        assert_eq!(mixed.avg(), decimal("0.950000000000000004163336342344337"));
+    }
+
+    #[test]
+    fn a_total_with_a_decimal_travels_as_the_whole_total() {
+        let mixed =
+            total(&[Value::Double(0.1), Value::Int32(1), decimal("2.5"), Value::Double(0.2)]);
+
+        let sent = mixed.to_value();
+        let back = Total::from_value(&sent).expect("a total");
+
+        let Value::Array(fields) = &sent else { panic!("an array: {sent:?}") };
+        assert_eq!(fields[2], Value::Double(0.0));
+        assert_eq!(fields[3], Value::Double(0.0));
+        assert_eq!(fields[6], Value::Array(vec![decimal("3.800000000000000016653345369377348")]));
+        assert_eq!(back.sum(), mixed.sum());
+        assert_eq!(back.avg(), mixed.avg());
+    }
+
+    /// A node of the version before sends every number both in its doubles and in its decimal.
+    #[test]
+    fn a_total_of_the_version_before_reads_its_decimal_as_the_whole_total() {
+        let sent = Value::Array(vec![
+            Value::Binary { subtype: 0, bytes: 1i128.to_le_bytes().to_vec() },
+            Value::Boolean(false),
+            Value::Double(1.3),
+            Value::Double(-2.775_557_561_562_891_4e-17),
+            Value::Boolean(true),
+            Value::Double(3.8),
+            Value::Array(vec![decimal("3.800000000000000016653345369377347")]),
+            Value::Int64(4),
+            Value::Boolean(true),
+            Value::Double(3.8),
+        ]);
+
+        let back = Total::from_value(&sent).expect("a total");
+
+        assert_eq!(back.sum(), decimal("3.800000000000000016653345369377347"));
+        assert_eq!(back.avg(), decimal("0.9500000000000000041633363423443368"));
+    }
 
     /// xorshift64*.
     fn draws(mut state: u64) -> impl FnMut() -> u64 {

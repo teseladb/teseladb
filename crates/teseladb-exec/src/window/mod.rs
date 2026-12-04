@@ -5,6 +5,7 @@
 //! `range` by the sort value (with a `unit` for dates), the whole partition by default.
 
 mod funcs;
+mod sliding;
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -12,7 +13,7 @@ use std::collections::HashMap;
 use teseladb_bson::{Document, RawDoc, RawValue, Value};
 use teseladb_mql::{ErrorCode, MqlError};
 
-use crate::accum::Accumulator;
+use crate::accum::{Accumulator, Unary};
 use crate::expr::arith::type_name_of;
 use crate::expr::dates_arith::{add_unit, fixed_unit_ms};
 use crate::expr::values::{display, display_bson, f64_of, int64_of};
@@ -23,6 +24,7 @@ use crate::pipeline::errors::{
 };
 use crate::pipeline::sort::{SortSpec, check_path};
 use funcs::{Point, Weight};
+use sliding::Sliding;
 
 /// A location code.
 macro_rules! loc {
@@ -121,6 +123,29 @@ enum Func {
         min: Value,
         max: Value,
     },
+}
+
+/// The running state of `func` over window `win` and the expression of its input, when the
+/// function keeps one while its window slides: the covariances always, and `$sum`, `$avg` and
+/// the standard deviations over a window with a lower bound, which documents leave.
+fn sliding_state<'a>(func: &'a Func, win: &Window) -> Option<(Sliding, &'a Expr)> {
+    let leaves = match win {
+        Window::Documents(lo, _) | Window::Range(lo, _, _) => *lo != Bound::Unbounded,
+    };
+    match func {
+        Func::Covariance { pair, sample } => Some((Sliding::covariance(*sample), pair)),
+        Func::Acc(Accumulator::Unary(kind, input)) if leaves => {
+            let state = match kind {
+                Unary::Sum => Sliding::sum(),
+                Unary::Avg => Sliding::avg(),
+                Unary::StdDevPop => Sliding::deviation(false),
+                Unary::StdDevSamp => Sliding::deviation(true),
+                _ => return None,
+            };
+            Some((state, input))
+        }
+        _ => None,
+    }
 }
 
 /// A `$setWindowFields`.
@@ -812,6 +837,11 @@ impl SetWindowFields {
             }
             _ => {
                 let ranges = self.windows(win, docs)?;
+                if let Some((state, input)) = sliding_state(func, win) {
+                    let inputs: Vec<Option<Value>> =
+                        (0..n).map(|i| eval(input, i)).collect::<Result<_, _>>()?;
+                    return Ok(state.slide(&inputs, &ranges));
+                }
                 let mut out = Vec::with_capacity(n);
                 for (lo, hi) in ranges {
                     out.push(self.over(func, docs, scopes, lo, hi)?);
@@ -993,20 +1023,6 @@ impl SetWindowFields {
                     acc.add(&mut st, &docs[i], &scopes[i])?;
                 }
                 acc.finish(st, scopes.first().and_then(Scope::collator), false)
-            }
-            Func::Covariance { pair, sample } => {
-                let mut pairs = Vec::with_capacity(hi - lo);
-                for i in lo..hi {
-                    // Anything but an array of two values counts as no pair.
-                    pairs.push(match pair.eval(&docs[i], &scopes[i])? {
-                        Some(Value::Array(xy)) if xy.len() == 2 => {
-                            let mut xy = xy.into_iter();
-                            (xy.next(), xy.next())
-                        }
-                        _ => (None, None),
-                    });
-                }
-                Ok(funcs::covariance(&pairs, *sample))
             }
             Func::Derivative { input, unit } | Func::Integral { input, unit } => {
                 let field = self.sort_field.as_ref().map(|(f, _)| f.as_str()).unwrap_or("");
