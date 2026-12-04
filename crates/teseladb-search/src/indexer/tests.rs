@@ -5,6 +5,7 @@
 use teseladb_bson::{Document, Value};
 
 use super::*;
+use crate::embed_source::testing::{FakeSource, fake_vector};
 
 const TEXTS: [&str; 8] = [
     "gato",
@@ -254,4 +255,137 @@ fn synonyms_reach_every_segment() {
     assert_eq!(ix.search(&minino).expect("search").len(), found);
     ix.set_synonyms("sy", &[]).expect("emptied");
     assert!(ix.search(&minino).expect("search").is_empty());
+}
+
+/// Dimensions of the automatic embedding fields of [`auto_definition`].
+const AUTO_DIMS: usize = 4;
+
+/// A `search` index with an `autoEmbed` field `t` beside a `string` one, and an `autoEmbedVector`
+/// field `e` over `s`, checked against a catalog with the static model.
+fn auto_definition() -> Definition {
+    use crate::definition::{
+        CatalogModel, EmbedContext, MODALITY_TEXT, ModelKind, ModelLevel, ModelState,
+        TYPE_AUTO_EMBED, TYPE_AUTO_EMBED_VECTOR,
+    };
+    let model = teseladb_names::MODEL_STATIC_MULTILINGUAL_1;
+    let t = Document::new()
+        .with("type", TYPE_AUTO_EMBED)
+        .with("model", model)
+        .with("modality", MODALITY_TEXT);
+    let string = Document::new().with("type", "string");
+    let e = Document::new()
+        .with("type", TYPE_AUTO_EMBED_VECTOR)
+        .with("model", model)
+        .with("modality", MODALITY_TEXT)
+        .with("sourceField", "s");
+    let fields = Document::new()
+        .with("t", Value::Array(vec![Value::Document(t), Value::Document(string)]))
+        .with("e", e);
+    let def = Document::new()
+        .with("mappings", Document::new().with("dynamic", false).with("fields", fields));
+    let models = [CatalogModel {
+        name: model.to_owned(),
+        level: ModelLevel::Static,
+        kind: ModelKind::Embedding,
+        state: ModelState::Ready,
+        dimensions: AUTO_DIMS as i64,
+        matryoshka_dimensions: Vec::new(),
+    }];
+    let ctx = EmbedContext { models: &models, ..EmbedContext::NONE };
+    Definition::parse_with(&def, &ctx).expect("valid")
+}
+
+fn texts(id: u8, t: impl Into<Value>, s: impl Into<Value>) -> (Vec<u8>, Option<Document>) {
+    let doc = Document::new().with("_id", i32::from(id)).with("t", t).with("s", s);
+    (vec![id], Some(doc))
+}
+
+fn want(text: &str) -> Vec<f32> {
+    fake_vector(text, AUTO_DIMS)
+}
+
+/// 026 FR-031 (T091): a version with text gives the vector of each automatic embedding field to
+/// its segment: `autoEmbed` embeds its own path and `autoEmbedVector` its `sourceField`. The
+/// string field beside it is indexed as before.
+#[test]
+fn a_version_with_text_gives_its_vectors_to_the_segment() {
+    let mut ix = Indexer::new(auto_definition());
+    let mut source = FakeSource::new(64);
+    ix.apply_with([texts(1, "gato negro", "perro blanco")], &mut source).expect("applied");
+    assert_eq!(ix.embedded_vector(&[1], "t"), Some(&want("gato negro")[..]));
+    assert_eq!(ix.embedded_vector(&[1], "e"), Some(&want("perro blanco")[..]));
+    assert_eq!(ix.embedded_vector(&[1], "s"), None);
+    assert_eq!(ix.search(&text("gato")).expect("ran").len(), 1);
+    // One job a field.
+    assert_eq!(source.jobs(), 2);
+}
+
+/// 026 FR-034 (T091): only strings are embedded. A value of another type, a missing field, an
+/// empty string and an array (no `chunking`) give no vector, and the write does not fail.
+#[test]
+fn values_that_are_not_text_give_no_vector() {
+    let mut ix = Indexer::new(auto_definition());
+    let mut source = FakeSource::new(64);
+    let array = || Value::Array(vec!["gato".into(), "perro".into()]);
+    let missing = (vec![3], Some(Document::new().with("_id", 3)));
+    let changes = vec![
+        texts(1, 5, Value::Null),
+        texts(2, "", Document::new().with("x", "gato")),
+        missing,
+        texts(4, array(), array()),
+    ];
+    ix.apply_with(changes, &mut source).expect("applied");
+    assert_eq!(ix.len(), 4);
+    for k in 1..=4u8 {
+        assert_eq!((ix.embedded_vector(&[k], "t"), ix.embedded_vector(&[k], "e")), (None, None));
+    }
+    assert_eq!(source.steps(), 0);
+}
+
+/// 026 FR-031 (T091): a new version retires the vectors of the one before, and a deletion
+/// retires all of them.
+#[test]
+fn new_versions_and_deletions_retire_the_vectors() {
+    let mut ix = Indexer::new(auto_definition());
+    let mut source = FakeSource::new(64);
+    ix.apply_with([texts(1, "gato", "raton")], &mut source).expect("applied");
+    ix.apply_with([texts(1, "perro", 9)], &mut source).expect("applied");
+    assert_eq!(ix.embedded_vector(&[1], "t"), Some(&want("perro")[..]));
+    assert_eq!(ix.embedded_vector(&[1], "e"), None);
+    ix.apply_with([(vec![1], None)], &mut source).expect("applied");
+    assert_eq!((ix.embedded_vector(&[1], "t"), ix.embedded_vector(&[1], "e")), (None, None));
+    assert!(ix.is_empty());
+}
+
+/// 026 FR-035 (T091): a split or a merge of ranges hands the vectors to the new segments without
+/// embedding again.
+#[test]
+fn reshaping_keeps_the_vectors_without_embedding_again() {
+    let mut ix = Indexer::new(auto_definition());
+    let mut source = FakeSource::new(64);
+    let all: Vec<_> =
+        (0..8u8).map(|i| texts(i, format!("gato {i}"), format!("perro {i}"))).collect();
+    ix.apply_with(all, &mut source).expect("applied");
+    let steps = source.steps();
+    ix.reshape(&bounds(&[3, 6])).expect("split");
+    ix.reshape(&bounds(&[])).expect("merged");
+    assert_eq!(source.steps(), steps);
+    for i in 0..8u8 {
+        assert_eq!(ix.embedded_vector(&[i], "t"), Some(&want(&format!("gato {i}"))[..]));
+        assert_eq!(ix.embedded_vector(&[i], "e"), Some(&want(&format!("perro {i}"))[..]));
+    }
+}
+
+/// 026 FR-047 (T091): an index without an automatic embedding field creates no job and takes no
+/// step, and its segments score as before.
+#[test]
+fn an_index_without_auto_embed_runs_no_embedding_code() {
+    let mut source = FakeSource::new(64);
+    let mut ix = Indexer::new(definition());
+    ix.apply_with(changes(), &mut source).expect("applied");
+    assert_eq!((source.jobs(), source.steps()), (0, 0));
+    assert_eq!(
+        scores(&ix.search(&text("gato perro")).expect("ran")),
+        reference(&text("gato perro"))
+    );
 }
