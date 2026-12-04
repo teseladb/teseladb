@@ -23,7 +23,7 @@ use teseladb_keys::columns::ColumnsView;
 use teseladb_keys::fields::FieldNumbers;
 use teseladb_keys::zone::Zones;
 use teseladb_range::read::ReadConcern;
-use teseladb_sql::source::{BatchDecoder, CellFilter, ScanRequest, SourceError};
+use teseladb_sql::source::{BatchDecoder, CellFilter, Marks, ScanRequest, SourceError};
 use teseladb_sqlexec::budget::Budget;
 use teseladb_sqlexec::operator::{Inputs, Operator, StatementEnv, Step};
 use teseladb_sqlplan::common::SqlError;
@@ -421,7 +421,7 @@ pub struct TableScan {
     /// The conditions of the statement's filter it asks of the cells of each column block (025 FR-030), and the
     /// marks of the documents of the block in hand they keep.
     cells: CellFilter,
-    keep: Vec<bool>,
+    keep: Marks,
     /// The blocks in a row the filter was asked of in vain, the blocks since it stopped being asked of each, and
     /// the blocks it was asked of in all.
     in_vain: u32,
@@ -485,7 +485,7 @@ impl TableScan {
             want,
             filter,
             cells: request.cells.clone(),
-            keep: Vec::new(),
+            keep: Marks::default(),
             in_vain: 0,
             unasked: 0,
             asked: 0,

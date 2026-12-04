@@ -17,7 +17,7 @@ use teseladb_columns::buffer::{NullBuffer, NullBufferBuilder, OffsetBuffer, Scal
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use teseladb_keys::columns::{ColumnsView, FixedCells, TextCells};
 
-use super::leaf_paths;
+use super::{Marks, leaf_paths};
 use crate::schema::DOC_COLUMN;
 
 /// Why a piece of a scan cannot become a batch.
@@ -281,7 +281,7 @@ impl BatchDecoder {
     pub fn push_columns_where(
         &mut self,
         view: &ColumnsView<'_>,
-        keep: &[bool],
+        keep: &Marks,
     ) -> Result<(), SourceError> {
         let nested = |field: &FieldRef| matches!(field.data_type(), DataType::Struct(_));
         if self.schema.fields().iter().any(nested) {
@@ -301,29 +301,28 @@ impl BatchDecoder {
             }
             keys.push(key);
         }
-        let kept = || keep.iter().enumerate().filter(|(_, kept)| **kept).map(|(row, _)| row);
         for (values, key) in self.columns.iter_mut().zip(keys) {
             // Each value kept is read at its place, without a look at the others, where the block keeps the
             // column so; a column kept another way is walked whole.
             if let Some(fixed) = view.fixed(key) {
-                for row in kept() {
+                for row in keep.rows() {
                     self.mismatches += push(values, fixed.cell(row)).mismatches;
                 }
                 continue;
             }
             if let Some(texts) = view.texts(key).filter(|texts| texts.buffers().is_some()) {
-                for row in kept() {
+                for row in keep.rows() {
                     let text = texts.cell(row).and_then(|text| std::str::from_utf8(text).ok());
                     self.mismatches += push(values, text.map(RawValue::String)).mismatches;
                 }
                 continue;
             }
             let cells = view.cells(key).into_iter().flatten();
-            for (cell, _) in cells.zip(keep).filter(|(_, kept)| **kept) {
+            for (cell, _) in cells.zip(0..).filter(|(_, row)| keep.keeps(*row)) {
                 self.mismatches += push(values, cell).mismatches;
             }
         }
-        self.rows += kept().count();
+        self.rows += keep.kept();
         Ok(())
     }
 

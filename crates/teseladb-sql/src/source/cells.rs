@@ -22,6 +22,8 @@ use std::cmp::Ordering;
 use teseladb_bson::types;
 use teseladb_columns::datatypes::{DataType, Schema};
 use teseladb_keys::columns::{ColumnsView, FixedCells};
+
+use super::Marks;
 use teseladb_sqlplan::common::ScalarValue;
 use teseladb_sqlplan::expr::Operator;
 
@@ -86,7 +88,7 @@ impl Asked {
     fn rule_out(
         self,
         fixed: &FixedCells<'_>,
-        keep: &mut [bool],
+        keep: &mut Marks,
         order: impl Fn(&[u8]) -> Option<Ordering>,
     ) {
         use Ordering::{Equal, Greater, Less};
@@ -159,9 +161,8 @@ impl CellFilter {
 
     /// Marks in `keep`, one mark for each document of `view`, those no condition rules out, and gives how many
     /// they are; `None` when no condition could be asked of the block's columns, and then `keep` says nothing.
-    pub fn select(&self, view: &ColumnsView<'_>, keep: &mut Vec<bool>) -> Option<usize> {
-        keep.clear();
-        keep.resize(view.docs(), true);
+    pub fn select(&self, view: &ColumnsView<'_>, keep: &mut Marks) -> Option<usize> {
+        keep.keep_all(view.docs());
         let mut asked = false;
         // The conditions on numbers first: they are read at a fixed stride, and a text is then compared only for
         // the documents they left.
@@ -172,7 +173,7 @@ impl CellFilter {
         for condition in self.conditions.iter().filter(texts) {
             asked |= condition.ask(view, keep);
         }
-        asked.then(|| keep.iter().filter(|kept| **kept).count())
+        asked.then(|| keep.kept())
     }
 }
 
@@ -187,32 +188,32 @@ fn int_of(bytes: &[u8]) -> Option<i64> {
 
 /// Rules out in `keep` the documents of a column of one fixed width whose value does not pass, and those without
 /// a value: NULL to SQL, which no comparison keeps. A column every document holds is read one value after another,
-/// without a look at which documents hold one, and eight bytes at a time from the plain buffer of a column of that
-/// width.
-fn ask_fixed(fixed: &FixedCells<'_>, keep: &mut [bool], passes: impl Fn(&[u8]) -> bool) {
+/// without a look at which documents hold one, and from the plain buffer of a column of eight bytes a value the
+/// answers of 64 documents are put together as one word of marks.
+fn ask_fixed(fixed: &FixedCells<'_>, keep: &mut Marks, passes: impl Fn(&[u8]) -> bool) {
     if fixed.held() == keep.len() {
         if let Some(buffer) = fixed.buffer().filter(|buffer| buffer.len() == 8 * keep.len()) {
-            for (kept, value) in keep.iter_mut().zip(buffer.as_chunks::<8>().0) {
-                *kept &= passes(value);
+            for (word, values) in keep.words_mut().iter_mut().zip(buffer.chunks(64 * 8)) {
+                let mut bits = 0_u64;
+                for (bit, value) in values.as_chunks::<8>().0.iter().enumerate() {
+                    bits |= u64::from(passes(value)) << bit;
+                }
+                *word &= bits;
             }
             return;
         }
-        for (kept, value) in keep.iter_mut().zip(fixed.values()) {
-            *kept &= passes(value);
-        }
+        let mut values = fixed.values();
+        keep.ask_all(|_, _| values.next().is_some_and(&passes));
         return;
     }
     let mut values = fixed.values();
-    for (row, kept) in keep.iter_mut().enumerate() {
-        let found = fixed.holds(row).then(|| values.next()).flatten();
-        *kept &= found.is_some_and(&passes);
-    }
+    keep.ask_all(|row, _| fixed.holds(row).then(|| values.next()).flatten().is_some_and(&passes));
 }
 
 impl Condition {
     /// Rules out in `keep` the documents of `view` whose cell does not pass; false when the block does not keep
     /// the column in a way the condition can be asked of.
-    fn ask(&self, view: &ColumnsView<'_>, keep: &mut [bool]) -> bool {
+    fn ask(&self, view: &ColumnsView<'_>, keep: &mut Marks) -> bool {
         match &self.literal {
             Literal::Text(literal) => {
                 let Some(texts) = view.texts(&self.column) else { return false };
@@ -222,39 +223,35 @@ impl Condition {
                     // place, with what its place costs to work out, was 45 % of the CPU of a scan whose filter
                     // on a text keeps one document in eight (025 campaign, profiled pass `n1-all`).
                     let (ends, _) = ends.as_chunks::<4>();
-                    let many = keep.iter().filter(|kept| **kept).count() * MANY_KEPT >= keep.len();
+                    let many = keep.kept() * MANY_KEPT >= keep.len();
                     if many && ends.len() == keep.len() {
                         let mut from = start;
-                        for (kept, end) in keep.iter_mut().zip(ends) {
-                            let to = u32::from_le_bytes(*end) as usize;
-                            if *kept {
-                                *kept = bytes
+                        keep.ask_all(|row, kept| {
+                            let to = u32::from_le_bytes(ends[row]) as usize;
+                            let passes = kept
+                                && bytes
                                     .get(from..to)
                                     .is_some_and(|text| self.asked.passes_text(text, literal));
-                            }
                             from = to;
-                        }
+                            passes
+                        });
                         return true;
                     }
                     // Kept as plain buffers: the text of a document is read at its place, and only for the
-                    // documents the conditions before left.
-                    for (row, kept) in keep.iter_mut().enumerate() {
-                        if *kept {
-                            let found = texts.cell(row);
-                            *kept = found.is_some_and(|text| {
-                                self.asked.passes(text.cmp(literal.as_slice()))
-                            });
-                        }
-                    }
+                    // documents the conditions before left, found without a look at the others.
+                    keep.ask_kept(|row| {
+                        texts
+                            .cell(row)
+                            .is_some_and(|text| self.asked.passes(text.cmp(literal.as_slice())))
+                    });
                     return true;
                 }
                 let mut values = texts.values();
-                for (row, kept) in keep.iter_mut().enumerate() {
+                keep.ask_all(|row, _| {
                     // A document without a value is NULL to SQL, which no comparison keeps.
                     let found = texts.holds(row).then(|| values.next()).flatten();
-                    *kept &=
-                        found.is_some_and(|text| self.asked.passes(text.cmp(literal.as_slice())));
-                }
+                    found.is_some_and(|text| self.asked.passes(text.cmp(literal.as_slice())))
+                });
                 true
             }
             Literal::Int(literal) => {
@@ -331,10 +328,9 @@ mod tests {
         rows: std::ops::Range<usize>,
     ) -> Option<Vec<usize>> {
         let view = ColumnsView::parse(payload).expect("a block").rows(rows.clone());
-        let mut keep = Vec::new();
+        let mut keep = Marks::default();
         let count = filter.select(&view, &mut keep)?;
-        let rows: Vec<usize> =
-            rows.zip(&keep).filter(|(_, kept)| **kept).map(|(row, _)| row).collect();
+        let rows: Vec<usize> = keep.rows().map(|at| rows.start + at).collect();
         assert_eq!(rows.len(), count);
         Some(rows)
     }
@@ -366,6 +362,31 @@ mod tests {
             ]);
             assert_eq!(kept(&ints, &payload, 0..40), Some(vec![6, 7]));
         }
+    }
+
+    /// A condition went through the mark of every document of its block, whatever the conditions before it had
+    /// left: with 102 documents of two million kept, marking those a condition on a number and one on a text keep
+    /// took 0.67 ns a row, 0.23 of it the number (example `scan_floor`). A number kept as a plain buffer answers
+    /// 64 documents a word, and a condition after it looks at the documents still kept alone.
+    #[test]
+    fn a_condition_after_one_that_left_few_documents_looks_at_those_alone() {
+        let docs: Vec<Document> = (0..1_000).map(event).collect();
+        let payload = block(Pieces { typed: true, ..Pieces::NONE }, &docs);
+        let view = ColumnsView::parse(&payload).expect("a block");
+        // The last ten events, and of those the ones from Spain: n a multiple of three.
+        let both = filter(&[
+            ("n", Operator::GtEq, ScalarValue::Int64(Some(990))),
+            ("country", Operator::Eq, ScalarValue::Utf8(Some("ES".to_owned()))),
+        ]);
+        let mut keep = Marks::default();
+        super::super::marks::documents_looked_at();
+        assert_eq!(both.select(&view, &mut keep), Some(4));
+        assert_eq!(keep.rows().collect::<Vec<_>>(), vec![990, 993, 996, 999]);
+        assert_eq!(
+            super::super::marks::documents_looked_at(),
+            10,
+            "documents looked at one by one"
+        );
     }
 
     /// SQL reads an integer of a column of doubles as the double it becomes, and compares doubles by their total

@@ -19,11 +19,13 @@
 pub mod bounds;
 mod cells;
 mod decode;
+mod marks;
 
 use std::rc::Rc;
 
 pub use cells::CellFilter;
 pub use decode::{BatchDecoder, SourceError};
+pub use marks::Marks;
 use teseladb_bson::{Document, Value};
 use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef};
 use teseladb_keys::columns::{MAX_DEPTH, Pieces, path_key};

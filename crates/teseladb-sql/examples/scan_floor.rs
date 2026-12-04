@@ -12,12 +12,12 @@ use std::time::Instant;
 
 use teseladb_bson::{Document, RawDoc, Value};
 use teseladb_columns::array::{Float64Array, Int64Array, StringArray};
-use teseladb_columns::buffer::{Buffer, OffsetBuffer, ScalarBuffer};
+use teseladb_columns::buffer::{BooleanBuffer, Buffer, OffsetBuffer, ScalarBuffer};
 use teseladb_columns::compute::filter_record_batch;
 use teseladb_columns::compute::ord::cmp::gt;
 use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef};
 use teseladb_keys::columns::{ColumnsBuilder, ColumnsView, Pieces};
-use teseladb_sql::source::{BatchDecoder, CellFilter};
+use teseladb_sql::source::{BatchDecoder, CellFilter, Marks};
 use teseladb_sqlplan::common::ScalarValue;
 use teseladb_sqlplan::expr::Operator;
 
@@ -137,7 +137,7 @@ fn filter_blocks(
     (filter, most): (&CellFilter, usize),
 ) -> (usize, usize) {
     let mut decoder = BatchDecoder::new(Rc::clone(schema), None);
-    let mut keep = Vec::new();
+    let mut keep = Marks::default();
     let (mut rows, mut kept) = (0, 0);
     for block in blocks {
         rows += ColumnsView::serves(block, want).expect("a block that serves the columns");
@@ -158,6 +158,19 @@ fn filter_blocks(
     }
     black_box(decoder.finish().expect("a batch"));
     (rows, kept)
+}
+
+/// Only the marks of the documents `filter` keeps of each block, as a scan asks for them: no document becomes a
+/// row. The rows read.
+fn mark_blocks(blocks: &[Vec<u8>], want: &[&str], filter: &CellFilter) -> usize {
+    let mut keep = Marks::default();
+    let mut rows = 0;
+    for block in blocks {
+        rows += ColumnsView::serves(block, want).expect("a block that serves the columns");
+        let view = ColumnsView::checked(block).expect("a block that reads");
+        black_box(filter.select(&view, &mut keep));
+    }
+    rows
 }
 
 /// The other way of a filter on `amount`: every block to its arrays whole, a batch a block, and then what the
@@ -233,6 +246,14 @@ fn main() {
         });
         say("   amount > 990 and country = 'ES' asked of the cells", nanos, read);
         println!("      {passed} rows of {read} became rows");
+        // What of that is marking the documents each condition keeps, before any becomes a row.
+        let mut number = CellFilter::default();
+        number.push(&numbers_and_text, "amount", Operator::Gt, &ScalarValue::Float64(Some(990.0)));
+        let want = ["amount", "country"];
+        let (nanos, read) = fastest(|| mark_blocks(&built, &want, &number));
+        say("      the marks of amount > 990 alone", nanos, read);
+        let (nanos, read) = fastest(|| mark_blocks(&built, &want, &filter));
+        say("      the marks of both conditions", nanos, read);
         // How many rows a filter keeps decides the cheaper way: only the rows kept, each value read at its place,
         // or the whole block to its arrays and the plan's filter over them. An amount is below 1,000.
         for share in [2, 4, 8, 16, 64] {
@@ -294,6 +315,18 @@ fn main() {
         read
     });
     say("   amount and country, each stretch copied", nanos, read);
+    // What comparing a plain buffer of doubles with a value takes, a bit a row and the rows kept counted.
+    let (nanos, read) = fastest(|| {
+        let mut kept = 0;
+        for from in (0..rows).step_by(BATCH_ROWS) {
+            let stretch = &amounts[from..(from + BATCH_ROWS).min(rows)];
+            let marks = BooleanBuffer::collect_bool(stretch.len(), |row| stretch[row] > 990.0);
+            kept += black_box(marks).count_set_bits();
+        }
+        black_box(kept);
+        rows
+    });
+    say("   amount > 990 as a bit a row, 8,192 rows at a time", nanos, read);
     let (nanos, read) = fastest(|| {
         let mut kept = 0_usize;
         for (row, amount) in amounts.iter().enumerate() {
