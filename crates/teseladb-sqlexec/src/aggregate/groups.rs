@@ -166,6 +166,37 @@ pub(crate) fn words_of(data: &ArrayData, bytes: usize) -> Result<Vec<u64>> {
     })
 }
 
+/// The most bytes of a text that is told as one word ([`short_word`]).
+const WORD_TEXT: usize = 8;
+
+/// The bytes of `text`, of at most [`WORD_TEXT`] bytes, as a word: its bytes and, after them, zeros. Read with
+/// loads of one size that overlap, and no copy by its length: a text of a few bytes, a country or a device, was
+/// copied by its length into its key and hashed by its length, each a call for every row, and the table of its
+/// groups was 29 % of the CPU of an aggregation by a text of two letters (025 campaign, profiled pass `t1-all`).
+#[inline]
+fn short_word(text: &[u8]) -> u64 {
+    let bytes = text.len();
+    if let (Some(first), Some(last)) = (text.first_chunk::<4>(), text.last_chunk::<4>()) {
+        return u64::from(u32::from_le_bytes(*first))
+            | (u64::from(u32::from_le_bytes(*last)) << ((bytes - 4) * 8));
+    }
+    if let (Some(first), Some(last)) = (text.first_chunk::<2>(), text.last_chunk::<2>()) {
+        return u64::from(u16::from_le_bytes(*first))
+            | (u64::from(u16::from_le_bytes(*last)) << ((bytes - 2) * 8));
+    }
+    text.first().map_or(0, |&byte| u64::from(byte))
+}
+
+/// The hash of a text as the key of its groups: that of its word and its length when it is short, so that it
+/// costs what a number's does, and that of its bytes when it is not.
+#[inline]
+fn text_hash(keyed: &Keyed, text: &[u8]) -> u64 {
+    match text.len() <= WORD_TEXT {
+        true => keyed.pair(short_word(text), text.len() as u64),
+        false => keyed.bytes(text),
+    }
+}
+
 /// What a null key hashes as, when the key is one column of texts.
 const NULL_TEXT: u64 = 0x6e75_6c6c_206b_6579;
 
@@ -232,7 +263,7 @@ impl KeyRows {
             {
                 let (text, rows) = texts_of(&data);
                 hashes.extend((0..rows).map(|row| match text(row) {
-                    Some(text) => self.keyed.bytes(text),
+                    Some(text) => text_hash(&self.keyed, text),
                     None => self.keyed.word(NULL_TEXT),
                 }));
             }
@@ -369,7 +400,24 @@ impl TextGroups {
                 continue;
             };
             let hash = hashes[row];
-            let group = if text.len() <= SHORT_TEXT {
+            let group = if text.len() <= WORD_TEXT {
+                // A text of one word: its key is the word, written and compared as a number.
+                let word = short_word(text).to_le_bytes();
+                let len = text.len() as u8;
+                let same = |slot: &TextSlot| {
+                    slot.len == len && slot.key.first_chunk::<WORD_TEXT>() == Some(&word)
+                };
+                match self.table.find(hash, same) {
+                    Some(slot) => slot.group,
+                    None => {
+                        let group = self.push(text);
+                        let mut key = [0_u8; SHORT_TEXT];
+                        key[..WORD_TEXT].copy_from_slice(&word);
+                        self.table.insert(hash, TextSlot { key, len, group });
+                        group
+                    }
+                }
+            } else if text.len() <= SHORT_TEXT {
                 let mut key = [0_u8; SHORT_TEXT];
                 key[..text.len()].copy_from_slice(text);
                 let len = text.len() as u8;
@@ -1049,6 +1097,33 @@ mod tests {
         let expected: ArrayRef = Rc::new(Int64Array::from(vec![15_838, 3_757, 11_676]));
         assert_eq!(&some[0], &expected);
         assert_eq!(key_rows.columns_of(&table, 19_999, 10).expect("columns")[0].len(), 1);
+    }
+
+    #[test]
+    fn a_short_text_is_one_word_of_its_bytes_and_zeros() {
+        let text = b"abcdefgh";
+        for bytes in 0..=WORD_TEXT {
+            let mut expected = [0_u8; 8];
+            expected[..bytes].copy_from_slice(&text[..bytes]);
+            assert_eq!(short_word(&text[..bytes]).to_le_bytes(), expected, "{bytes} bytes");
+        }
+        // Texts that differ only in zeros at their end are told apart by their length, in their hash too.
+        let keyed = Keyed::new(7);
+        assert_eq!(short_word(b"a"), short_word(b"a\0"));
+        assert_ne!(text_hash(&keyed, b"a"), text_hash(&keyed, b"a\0"));
+        let texts: ArrayRef = Rc::new(teseladb_columns::array::BinaryArray::from(vec![
+            Some(&b"a"[..]),
+            Some(&b"a\0"[..]),
+            Some(&b""[..]),
+            Some(&b"a"[..]),
+            Some(&b"\0"[..]),
+            Some(&b"abcdefgh"[..]),
+            Some(&b"abcdefghi"[..]),
+            Some(&b"abcdefgh"[..]),
+        ]));
+        let (groups, keys) = groups_of(&[Rc::clone(&texts)]);
+        assert_eq!(groups, vec![0, 1, 2, 0, 3, 4, 5, 4]);
+        assert_eq!(keys[0].len(), 6);
     }
 
     #[test]
