@@ -1,6 +1,7 @@
-//! A node dedicated to reads (025 T200; FR-029, FR-082): a non-voting node tagged `workload=analytics` runs its
-//! statements with batches of 8,192 rows, the rows of a fold thread, and any other node with 1,024; `sqlBatchRows`
-//! set by hand wins on both. Neither the tag alone nor `--non-voting` alone makes a node dedicated.
+//! A node dedicated to reads (025 T200; FR-029, FR-082): a non-voting node tagged `workload=analytics`. Its
+//! statements run with batches of 8,192 rows, the rows of a fold thread, as those of any other node do since a
+//! batch holds a run of column blocks everywhere (FR-029; a reactor used 1,024); `sqlBatchRows` set by hand wins on
+//! both. Neither the tag alone nor `--non-voting` alone makes a node dedicated.
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -22,10 +23,10 @@ fn only_a_non_voting_node_tagged_for_analytics_is_dedicated() {
 }
 
 #[test]
-fn a_dedicated_node_runs_batches_of_a_fold_threads_rows_unless_the_parameter_says_otherwise() {
+fn every_node_runs_batches_of_a_fold_threads_rows_unless_the_parameter_says_otherwise() {
     let params = SqlParams::default();
-    assert_eq!(params.batch_rows, 0, "the default depends on the node");
-    assert_eq!(batch_rows(&params, false), 1_024);
+    assert_eq!(params.batch_rows, 0, "unset: the node's default");
+    assert_eq!(batch_rows(&params, false), 8_192);
     assert_eq!(batch_rows(&params, true), 8_192);
     let set = SqlParams { batch_rows: 4_096, ..params };
     assert_eq!((batch_rows(&set, false), batch_rows(&set, true)), (4_096, 4_096));
