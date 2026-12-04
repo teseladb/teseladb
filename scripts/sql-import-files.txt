@@ -920,10 +920,12 @@ own	crates/teseladb-sqlexec/src/gates.rs
 own	crates/teseladb-sqlexec/src/join/bounds.rs
 own	crates/teseladb-sqlexec/src/join/hash.rs
 own	crates/teseladb-sqlexec/src/join/hash/build.rs
+own	crates/teseladb-sqlexec/src/join/hash/direct.rs
 own	crates/teseladb-sqlexec/src/join/hash/probe.rs
 own	crates/teseladb-sqlexec/src/join/hash/stretch.rs
 own	crates/teseladb-sqlexec/src/join/mod.rs
 own	crates/teseladb-sqlexec/src/join/nested_loop.rs
+own	crates/teseladb-sqlexec/src/join/ranges.rs
 own	crates/teseladb-sqlexec/src/keyed.rs
 own	crates/teseladb-sqlexec/src/keyed/chained.rs
 own	crates/teseladb-sqlexec/src/keyed/cut.rs
