@@ -15,6 +15,13 @@
 //! ```text
 //! cargo run --release -p teseladb-sqlexec --example aggregate_floor
 //! ```
+//!
+//! With the name of one of its lines, only that one runs, and with a number after it as many times instead of
+//! three: long enough for a sampling profiler to see where its rows spend their time.
+//!
+//! ```text
+//! cargo run --release -p teseladb-sqlexec --example aggregate_floor -- device 200
+//! ```
 
 use std::rc::Rc;
 use std::time::Instant;
@@ -78,6 +85,14 @@ fn batches(schema: &SchemaRef) -> Vec<RecordBatch> {
         .collect()
 }
 
+/// The line the command asked for alone, if any, and how many times each line runs.
+fn asked() -> (Option<String>, usize) {
+    let mut args = std::env::args().skip(1);
+    let only = args.next();
+    let runs = args.next().and_then(|runs| runs.parse().ok()).unwrap_or(3);
+    (only, runs)
+}
+
 /// Groups `batches` by `keys` with an operator that may hold `limit` bytes, and says what a row took.
 fn measure(name: &str, keys: &[&str], limit: usize, schema: &SchemaRef, batches: &[RecordBatch]) {
     measure_with(name, keys, (limit, false), schema, batches);
@@ -91,12 +106,16 @@ fn measure_with(
     schema: &SchemaRef,
     batches: &[RecordBatch],
 ) {
+    let (only, runs) = asked();
+    if only.is_some_and(|only| only != name) {
+        return;
+    }
     let env = StatementEnv::new(1_700_000_000_000_000, 42, MemoryAccount::new(usize::MAX))
         .with_batch_rows(BATCH_ROWS)
         .with_operator_memory_limit(limit);
     let mut best = f64::MAX;
     let mut said = String::new();
-    for _ in 0..3 {
+    for _ in 0..runs {
         let group_by = keys
             .iter()
             .map(|key| (col(key, schema).expect("a key of the schema"), (*key).to_owned()))
@@ -134,7 +153,7 @@ fn measure_with(
 fn main() {
     let schema = schema();
     let batches = batches(&schema);
-    println!("{ROWS} rows in batches of {BATCH_ROWS}, the fastest of three runs");
+    println!("{ROWS} rows in batches of {BATCH_ROWS}, the fastest of {} runs", asked().1);
     let whole = usize::MAX;
     measure("user_id and device, all the memory", &["user_id", "device"], whole, &schema, &batches);
     measure(
