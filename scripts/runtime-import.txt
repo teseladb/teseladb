@@ -1,0 +1,3 @@
+# The files of teseladb-infer, teseladb-infer-ops and teseladb-infer-math translated from the original of the graph
+# executor (026 FR-116, FR-129), one path per line. Each one starts with `// Origin: <SHA-256 of the original file>`
+# and has its row in import/runtime-files.tsv of the specification; scripts/check-runtime-import.sh checks both.

@@ -62,6 +62,8 @@ gate "1. lints" cargo clippy --workspace ${HOST_EXCLUDE[@]+"${HOST_EXCLUDE[@]}"}
 gate "2. dependencies" scripts/check-deps.sh
 gate "2. the brought code of the native SQL" scripts/check-sql-import.sh
 gate "2. the engine is the pinned one (023 FR-001)" scripts/check-engine.sh
+gate "2. the brought code of the embeddings (026 FR-006)" scripts/check-embed-import.sh
+gate "2. the translated code of the graph executor (026 FR-129)" scripts/check-runtime-import.sh
 gate "2. Unicode 8.0 data (D-043)" scripts/fetch-pinned.sh scripts/unicode-ucd.sha256
 gate "2. CLDR 29 data (D-043)" scripts/fetch-pinned.sh scripts/unicode-cldr.sha256
 gate "2. ICU 57.1 collation data (D-043)" scripts/fetch-pinned.sh scripts/icu-coll.sha256
@@ -175,6 +177,7 @@ gate "2. tests of check-deps" scripts/tests/check_deps_test.sh
 gate "2. tests of miri-embed and miri-infer" scripts/tests/miri_embed_infer_test.sh
 gate "2. tests of check-sql-import" scripts/tests/check_sql_import_test.sh
 gate "2. tests of check-engine" scripts/tests/check_engine_test.sh
+gate "2. tests of check-embed-import and check-runtime-import" scripts/tests/check_import_origin_test.sh
 gate "2. tests of fetch-pinned" scripts/tests/fetch_pinned_test.sh
 gate "2. tests of miri-columns" scripts/tests/miri_columns_test.sh
 gate "2. tests of the check of the release images" scripts/tests/check_image_test.sh
