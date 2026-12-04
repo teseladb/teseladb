@@ -17,6 +17,7 @@ teseladb-types = { workspace = true }
 teseladb-keys = { path = "../teseladb-keys" }
 teseladb-raft = { workspace = true }
 teseladb-multiraft = { path = "../teseladb-multiraft" }
+teseladb-names = { workspace = true }
 
 [dev-dependencies]
 teseladb-raftlog = { workspace = true }
