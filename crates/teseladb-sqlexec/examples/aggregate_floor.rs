@@ -7,7 +7,9 @@
 //! partitions and merges them back. A number alone is a million groups whose keys the table keeps beside their
 //! group, and a text of five values is a table that stays in the cache. The number with the code of the text, a
 //! number of five values in its place, is what the same groups cost when no key has a text: a key of one short
-//! length, kept in the table beside its group.
+//! length, kept in the table beside its group. With a sum, the values of each batch go to the accumulators of
+//! the partitions of its rows: the aggregation keeps its groups in sixteen partitions, which it spills one by one,
+//! and in one the values go whole.
 //!
 //! ```text
 //! cargo run --release -p teseladb-sqlexec --example aggregate_floor
@@ -23,8 +25,10 @@ use teseladb_columns::record_batch::RecordBatch;
 use teseladb_sqlexec::aggregate::{AggregateMode, HashAggregate};
 use teseladb_sqlexec::driver::{Driver, Node};
 use teseladb_sqlexec::operator::{OPERATOR_MEMORY_LIMIT, StatementEnv};
+use teseladb_sqlexec::physical_expr::aggregate::AggregateExprBuilder;
 use teseladb_sqlexec::physical_expr::expressions::col;
 use teseladb_sqlexec::source::BatchSource;
+use teseladb_sqlfn::aggregate::sum::sum_udaf;
 
 const ROWS: usize = 10_000_000;
 const BATCH_ROWS: usize = 8192;
@@ -46,6 +50,7 @@ fn schema() -> SchemaRef {
         Field::new("user_id", DataType::Int64, true),
         Field::new("device", DataType::Utf8, true),
         Field::new("device_code", DataType::UInt32, true),
+        Field::new("amount", DataType::Int64, true),
     ]))
 }
 
@@ -62,15 +67,30 @@ fn batches(schema: &SchemaRef) -> Vec<RecordBatch> {
                 rows.clone().map(|n| DEVICES[(mix(mix(n)) >> 40) as usize % DEVICES.len()]),
             ));
             let codes: ArrayRef = Rc::new(UInt32Array::from_iter_values(
-                rows.map(|n| ((mix(mix(n)) >> 40) as usize % DEVICES.len()) as u32),
+                rows.clone().map(|n| ((mix(mix(n)) >> 40) as usize % DEVICES.len()) as u32),
             ));
-            RecordBatch::try_new(Rc::clone(schema), vec![users, devices, codes]).expect("a batch")
+            let amounts: ArrayRef =
+                Rc::new(Int64Array::from_iter_values(rows.map(|n| (mix(n ^ 9) % 100_000) as i64)));
+            RecordBatch::try_new(Rc::clone(schema), vec![users, devices, codes, amounts])
+                .expect("a batch")
         })
         .collect()
 }
 
 /// Groups `batches` by `keys` with an operator that may hold `limit` bytes, and says what a row took.
 fn measure(name: &str, keys: &[&str], limit: usize, schema: &SchemaRef, batches: &[RecordBatch]) {
+    measure_with(name, keys, (limit, false, None), schema, batches);
+}
+
+/// [`measure`] with the sum of the amounts of each group when `sum`, and with its groups in `partitions`
+/// partitions when given.
+fn measure_with(
+    name: &str,
+    keys: &[&str],
+    (limit, sum, partitions): (usize, bool, Option<usize>),
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+) {
     let env = StatementEnv::new(1_700_000_000_000_000, 42, MemoryAccount::new(usize::MAX))
         .with_batch_rows(BATCH_ROWS)
         .with_operator_memory_limit(limit);
@@ -81,9 +101,25 @@ fn measure(name: &str, keys: &[&str], limit: usize, schema: &SchemaRef, batches:
             .iter()
             .map(|key| (col(key, schema).expect("a key of the schema"), (*key).to_owned()))
             .collect();
+        let aggregates = match sum {
+            true => {
+                let amount = col("amount", schema).expect("the amount");
+                let total = AggregateExprBuilder::new(sum_udaf(), vec![amount])
+                    .schema(Rc::clone(schema))
+                    .alias("total")
+                    .build()
+                    .expect("a sum");
+                vec![Rc::new(total)]
+            }
+            false => Vec::new(),
+        };
         let aggregate =
-            HashAggregate::try_new(AggregateMode::Single, group_by, Vec::new(), Rc::clone(schema))
+            HashAggregate::try_new(AggregateMode::Single, group_by, aggregates, Rc::clone(schema))
                 .expect("an aggregation");
+        let aggregate = match partitions {
+            Some(partitions) => aggregate.with_fanout(partitions),
+            None => aggregate,
+        };
         let source = BatchSource::new(Rc::clone(schema), batches.to_vec());
         let mut root = Node::new(Box::new(aggregate), vec![Node::leaf(Box::new(source))]);
         let mut driver = Driver::with_units(&env, STEP_UNITS);
@@ -120,5 +156,13 @@ fn main() {
         &batches,
     );
     measure("user_id", &["user_id"], whole, &schema, &batches);
+    measure_with("user_id, with a sum", &["user_id"], (whole, true, None), &schema, &batches);
+    measure_with(
+        "user_id, with a sum, in one partition",
+        &["user_id"],
+        (whole, true, Some(1)),
+        &schema,
+        &batches,
+    );
     measure("device", &["device"], whole, &schema, &batches);
 }
