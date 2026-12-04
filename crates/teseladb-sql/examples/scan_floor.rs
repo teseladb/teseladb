@@ -254,6 +254,15 @@ fn main() {
         say("      the marks of amount > 990 alone", nanos, read);
         let (nanos, read) = fastest(|| mark_blocks(&built, &want, &filter));
         say("      the marks of both conditions", nanos, read);
+        let mut text = CellFilter::default();
+        text.push(
+            &numbers_and_text,
+            "country",
+            Operator::Eq,
+            &ScalarValue::Utf8(Some("ES".into())),
+        );
+        let (nanos, read) = fastest(|| mark_blocks(&built, &want, &text));
+        say("      the marks of country = 'ES' alone", nanos, read);
         // How many rows a filter keeps decides the cheaper way: only the rows kept, each value read at its place,
         // or the whole block to its arrays and the plan's filter over them. An amount is below 1,000.
         for share in [2, 4, 8, 16, 64] {

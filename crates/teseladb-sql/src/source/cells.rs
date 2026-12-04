@@ -177,6 +177,39 @@ impl CellFilter {
     }
 }
 
+/// The most bytes of a literal whose equal texts are told by a word of their bytes ([`equal_short`]).
+const WORD_TEXT: usize = 8;
+
+/// Rules out in `keep` the documents of a column of texts every document holds whose text is not `literal`, of
+/// [`WORD_TEXT`] bytes at most. The texts follow one another in `bytes` from `start`, each ending where `ends`
+/// says. A text is `literal` when it has its length and the word of its first bytes, those past the length
+/// cleared, is the literal's: eight bytes read at once from where the text starts, whatever its length, and
+/// the answers of 64 documents put together as one word of marks. Each text was cut out of the bytes and
+/// compared, its mark read and written by itself: 1.75 ns a row, 35.6 % of the CPU of a statement that keeps
+/// the rows of one country of ten million (025 campaign, profiled pass `m10-all`). The last texts of the
+/// bytes, with fewer than eight bytes after their start, are compared as they were.
+fn equal_short(ends: &[[u8; 4]], start: usize, bytes: &[u8], literal: &[u8], keep: &mut Marks) {
+    let len = literal.len();
+    let mut word = [0_u8; WORD_TEXT];
+    word[..len].copy_from_slice(literal);
+    let wanted = u64::from_le_bytes(word);
+    let mask = u64::MAX.checked_shr(((WORD_TEXT - len) * 8) as u32).unwrap_or(0);
+    let mut from = start;
+    for (marks, ends) in keep.words_mut().iter_mut().zip(ends.chunks(64)) {
+        let mut answers = 0_u64;
+        for (bit, end) in ends.iter().enumerate() {
+            let to = u32::from_le_bytes(*end) as usize;
+            let same = match bytes.get(from..).and_then(|rest| rest.first_chunk::<WORD_TEXT>()) {
+                Some(eight) => u64::from_le_bytes(*eight) & mask == wanted,
+                None => bytes.get(from..to).is_some_and(|text| text == literal),
+            };
+            answers |= u64::from(same && to.wrapping_sub(from) == len) << bit;
+            from = to;
+        }
+        *marks &= answers;
+    }
+}
+
 /// The little-endian integer of a cell of four or eight bytes.
 fn int_of(bytes: &[u8]) -> Option<i64> {
     match bytes.len() {
@@ -224,6 +257,14 @@ impl Condition {
                     // on a text keeps one document in eight (025 campaign, profiled pass `n1-all`).
                     let (ends, _) = ends.as_chunks::<4>();
                     let many = keep.kept() * MANY_KEPT >= keep.len();
+                    if many
+                        && ends.len() == keep.len()
+                        && self.asked == Asked::Equal
+                        && literal.len() <= WORD_TEXT
+                    {
+                        equal_short(ends, start, bytes, literal, keep);
+                        return true;
+                    }
                     if many && ends.len() == keep.len() {
                         let mut from = start;
                         keep.ask_all(|row, kept| {
@@ -362,6 +403,43 @@ mod tests {
             ]);
             assert_eq!(kept(&ints, &payload, 0..40), Some(vec![6, 7]));
         }
+    }
+
+    /// The documents of a text equal to a short literal are told by a word of each text, 64 documents a word of
+    /// marks, and none is looked at by itself: texts of other lengths that start as the literal does, the empty
+    /// text, the last texts of the block, with no eight bytes after their start, and literals of every length a
+    /// word holds. The documents kept are those the block kept as elements keeps, where each text is compared.
+    #[test]
+    fn the_texts_equal_to_a_short_literal_are_told_by_a_word_of_each() {
+        let names = ["ES", "E", "ESP", "", "FR", "ES", "ESPANA00", "ESPANA001", "es", "ES"];
+        let docs: Vec<Document> = (0..200_i64)
+            .map(|n| Document::new().with("n", n).with("country", names[n as usize % names.len()]))
+            .collect();
+        let plain = block(Pieces { typed: true, ..Pieces::NONE }, &docs);
+        let elements = block(Pieces::NONE, &docs);
+        for literal in ["ES", "E", "", "ESP", "ESPANA00", "es", "PT"] {
+            let equal =
+                filter(&[("country", Operator::Eq, ScalarValue::Utf8(Some(literal.to_owned())))]);
+            let wanted: Vec<usize> =
+                (0..200).filter(|n| names[n % names.len()] == literal).collect();
+            super::super::marks::documents_looked_at();
+            assert_eq!(kept(&equal, &plain, 0..200), Some(wanted.clone()), "= '{literal}'");
+            assert_eq!(
+                super::super::marks::documents_looked_at(),
+                0,
+                "documents looked at one by one for = '{literal}'"
+            );
+            assert_eq!(kept(&equal, &elements, 0..200), Some(wanted), "= '{literal}', as elements");
+            // A part of the block: its texts start after those of the documents before it.
+            let part: Vec<usize> =
+                (37..113).filter(|n| names[n % names.len()] == literal).collect();
+            assert_eq!(kept(&equal, &plain, 37..113), Some(part), "= '{literal}', a part");
+        }
+        // A literal longer than a word is compared text by text.
+        let long =
+            filter(&[("country", Operator::Eq, ScalarValue::Utf8(Some("ESPANA001".into())))]);
+        let wanted: Vec<usize> = (0..200).filter(|n| n % names.len() == 7).collect();
+        assert_eq!(kept(&long, &plain, 0..200), Some(wanted));
     }
 
     /// A condition went through the mark of every document of its block, whatever the conditions before it had
