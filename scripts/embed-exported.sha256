@@ -1,0 +1,12 @@
+# The ONNX graphs of the document model of the two sparse models of the closed list (026 T030, FR-003, D-234;
+# research.md R2 of teseladb-specs). Their authors publish only safetensors (pinned in scripts/embed-weights.sha256),
+# so the graph is exported outside the node by teseladb-compat's embed/tools/export_onnx/export.sh, which gives the
+# same bytes in two runs and leaves them in embed/reference/onnx/.models/<model>/onnx/model.onnx (written there by
+# embed/reference/onnx/fetch.sh). One line per graph: its SHA-256 and its path under that folder.
+# `scripts/fetch-pinned.sh scripts/embed-exported.sha256` brings them to .tools/embed-exported/, ignored by git, from
+# the teseladb-compat checkout beside the repository or the one at TESELADB_COMPAT_DIR, and fails on a SHA-256 that
+# does not match. Nothing is fetched at build or start. Model names may appear here (constitution 4.4.0).
+# source compat:embed/reference/onnx/.models
+# dest .tools/embed-exported
+21ea1b0cda6b4f35b9597110373023910dd40fdd36d0fbf585513e90b383532c  opensearch-neural-sparse-encoding-doc-v3-distill/onnx/model.onnx
+4bf342e40fbc1c1444adfa994fdeb2dc94c6034d0016eb5fb3fab457f32527df  opensearch-neural-sparse-encoding-multilingual-v1/onnx/model.onnx
