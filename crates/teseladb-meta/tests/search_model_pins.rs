@@ -177,6 +177,20 @@ fn creating_an_index_pins_its_model_in_the_same_entry() {
     assert_eq!(copy.embedding_models, sm.embedding_models);
 }
 
+/// The pin a backend hands to the search index commands for a model of the catalog
+/// (`SearchModelPin::of`, with the node's chunker version) is the one Group 0 takes: the command
+/// that carries it creates the index and pins the model in the same entry.
+#[test]
+fn the_pin_of_a_catalog_entry_lands() {
+    let (mut sm, c) = cluster(SNAPSHOT_VERSION);
+    let model = sm.embedding_models.get(&key(FIRST)).expect("model").clone();
+    let given = SearchModelPin::of(&model, 2);
+    assert_eq!(given, pin(FIRST));
+    assert_eq!(sm.apply_command(8, &create(c, Some(given.clone()))), Group0Result::Ok);
+    assert_eq!(sm.indexes.search[&(c, "vec".to_owned())].model, Some(given));
+    assert_eq!(pins(&sm, FIRST), vec![([5; 12], IndexPin { chunker_version: 2 })]);
+}
+
 #[test]
 fn an_index_is_not_created_with_a_model_it_cannot_pin() {
     let (mut sm, c) = cluster(SNAPSHOT_VERSION);

@@ -136,6 +136,19 @@ pub struct SearchModelPin {
 }
 
 impl SearchModelPin {
+    /// What an index of `model` pins: its name, version, SHA-256 and tokenizer version as the catalog keeps them,
+    /// with `chunker_version`, the version of the chunker the index uses.
+    #[must_use]
+    pub fn of(model: &crate::embedding_models::ModelEntry, chunker_version: u32) -> SearchModelPin {
+        SearchModelPin {
+            name: model.name.clone(),
+            version: model.version,
+            sha256: model.sha256,
+            tokenizer_version: model.tokenizer_version,
+            chunker_version,
+        }
+    }
+
     fn encode(&self, e: &mut Encoder) {
         e.str(&self.name).u32(self.version).raw(&self.sha256);
         e.u32(self.tokenizer_version).u32(self.chunker_version);

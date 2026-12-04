@@ -7,10 +7,13 @@
 
 use teseladb_bson::{Document, RawValue, Value};
 use teseladb_meta::catalog::{CollectionEntry, Namespace};
-use teseladb_meta::indexes::{IndexCommand, SearchIndexEntry, SearchIndexKind, SearchIndexStatus};
+use teseladb_meta::indexes::{
+    IndexCommand, SearchIndexEntry, SearchIndexKind, SearchIndexStatus, SearchModelPin,
+};
 
 use teseladb_search::definition::{
-    CatalogModel, Definition, DefinitionError, EmbedContext, VectorDefinition,
+    CatalogModel, Definition, DefinitionError, EmbedContext, FieldMapping, Mapping,
+    VectorDefinition, VectorField,
 };
 
 use super::search_ops::{self, Served};
@@ -65,6 +68,10 @@ pub struct EmbedCatalog {
     pub provider_configured: bool,
     /// Whether the cluster has inference threads for the models of tier 2.
     pub inference_threads: bool,
+    /// What an index of a model of the cluster pins (026 FR-017): its version and SHA-256 and its
+    /// tokenizer's version as the catalog keeps them, with the version of this node's chunker. A
+    /// provider's model has none.
+    pub pins: Vec<SearchModelPin>,
 }
 
 /// The key under which the catalog keeps, beside an index's definition, the view the index was
@@ -309,12 +316,46 @@ impl Checks {
     }
 
     /// The first problem of a definition of type `kind`, as the reference search server finds
-    /// it, with its automatic embedding fields checked against the catalog (026 FR-030).
-    fn definition(&self, kind: SearchIndexKind, def: &Document) -> Result<(), DefinitionError> {
+    /// it, with its automatic embedding fields checked against the catalog (026 FR-030); without
+    /// one, the model of the catalog the index pins (FR-017): the one of its first automatic
+    /// embedding field whose model the catalog lists, `None` without such a field.
+    fn definition(
+        &self,
+        kind: SearchIndexKind,
+        def: &Document,
+    ) -> Result<Option<SearchModelPin>, DefinitionError> {
         let ctx = self.context();
-        match kind {
-            SearchIndexKind::Search => Definition::parse_with(def, &ctx).map(|_| ()),
-            SearchIndexKind::VectorSearch => VectorDefinition::parse_with(def, &ctx).map(|_| ()),
+        let models = match kind {
+            SearchIndexKind::Search => {
+                let mut models = Vec::new();
+                mapped_models(&Definition::parse_with(def, &ctx)?.mappings, &mut models);
+                models
+            }
+            SearchIndexKind::VectorSearch => VectorDefinition::parse_with(def, &ctx)?
+                .fields
+                .iter()
+                .filter_map(|f| match f {
+                    VectorField::AutoEmbed(a) => Some(a.catalog_name().to_owned()),
+                    _ => None,
+                })
+                .collect(),
+        };
+        Ok(models.iter().find_map(|m| self.catalog.pins.iter().find(|p| &p.name == m)).cloned())
+    }
+}
+
+/// The catalog names of the models of the automatic embedding fields of `mapping` and of the
+/// documents inside it, in the order of the definition.
+fn mapped_models(mapping: &Mapping, out: &mut Vec<String>) {
+    for (_, types) in &mapping.fields {
+        for t in types {
+            match t {
+                FieldMapping::AutoEmbed(a) => out.push(a.catalog_name().to_owned()),
+                FieldMapping::Document(inner) | FieldMapping::EmbeddedDocuments(inner) => {
+                    mapped_models(inner, out);
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -340,6 +381,8 @@ struct Wanted {
     name: String,
     kind: SearchIndexKind,
     definition: Document,
+    /// The model of the catalog it pins.
+    model: Option<SearchModelPin>,
 }
 
 /// Reads index `i` of `createSearchIndexes`, its definition checked with `checks`.
@@ -368,8 +411,9 @@ fn wanted(i: usize, v: &Value, checks: &Checks) -> Result<Wanted, CommandError> 
         }
     };
     let prefix = format!("{USER_COMMAND}.{INDEXES}[{i}].");
-    checks.definition(kind, definition).map_err(|e| definition_error(&e, Some(&prefix)))?;
-    Ok(Wanted { name, kind, definition: definition.clone() })
+    let model =
+        checks.definition(kind, definition).map_err(|e| definition_error(&e, Some(&prefix)))?;
+    Ok(Wanted { name, kind, definition: definition.clone(), model })
 }
 
 /// The search indexes a tenant creates within its `maxSearchIndexes` (007 FR-036): 14031 and the
@@ -437,7 +481,7 @@ pub fn create<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
             collection: t.coll.id,
             name: w.name.clone(),
             kind: w.kind,
-            model: None,
+            model: w.model,
             definition,
         };
         ctx.backend.index_write(cmd)?;
@@ -628,16 +672,17 @@ pub fn update<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
     let e = find(ctx.backend, &t, &which)?;
     // A definition that needs a service this node does not have is taken, and the index keeps
     // serving its older version as `BUILDING` (measured, `scratchpad/lane3p/m74.js`).
-    match Checks::of(ctx.backend, &t.coll)?.definition(e.kind, definition) {
-        Ok(()) | Err(DefinitionError::Unsupported(_)) => {}
+    let model = match Checks::of(ctx.backend, &t.coll)?.definition(e.kind, definition) {
+        Ok(model) => model,
+        Err(DefinitionError::Unsupported(_)) => None,
         Err(err) => return Err(definition_error(&err, None)),
-    }
+    };
     let at_ms = i64::try_from(ctx.backend.now_ms()).unwrap_or(i64::MAX);
     ctx.backend.index_write(IndexCommand::UpdateSearch {
         at_ms,
         collection: t.coll.id,
         definition: stored_definition(definition, split_definition(&e.definition)?.1.as_ref())?,
-        model: None,
+        model,
         name: e.name,
     })?;
     build(ctx, &t.ns, &t.coll)?;
