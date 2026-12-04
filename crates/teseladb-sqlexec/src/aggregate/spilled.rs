@@ -39,7 +39,7 @@ impl HashAggregate {
         Ok(Some(Vec::new()))
     }
 
-    fn spill(&mut self, part: usize, env: &StatementEnv) -> Result<()> {
+    pub(super) fn spill(&mut self, part: usize, env: &StatementEnv) -> Result<()> {
         if self.partitions[part].groups.len() == 0 {
             return Ok(());
         }
@@ -232,7 +232,9 @@ impl HashAggregate {
         let level = level + 1;
         let chunks = self.writer.chunks_of(file);
         self.level = level;
-        self.keys = Some(KeyRows::try_new(&self.key_types, level_seed(env.seed(), level))?);
+        // The states read back are of groups that did not fit: their keys are written as they are.
+        let keys = KeyRows::try_new(&self.key_types, level_seed(env.seed(), level))?;
+        self.keys = Some(keys.without_codes());
         self.partitions = (0..self.fanout).map(|_| self.new_partition()).collect::<Result<_>>()?;
         self.order.clear();
         self.merged = 0;

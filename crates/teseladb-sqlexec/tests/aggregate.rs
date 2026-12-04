@@ -76,6 +76,66 @@ fn the_final_half_over_the_partial_half_gives_what_the_single_gives() {
     assert_eq!(groups_of(&out), oracle(50_000, |n| n % 7));
 }
 
+/// `SELECT k, s, test_sum(n), test_count(n) ... GROUP BY k, s` in `mode` over `input`.
+fn grouped_by_number_and_text(mode: AggregateMode, input: Node) -> Node {
+    let schema = input.op().schema();
+    let source_schema = numbers_schema();
+    let aggregates = vec![
+        aggregate(Kind::Sum, "n", &source_schema, "total"),
+        aggregate(Kind::Count, "n", &source_schema, "rows"),
+    ];
+    let group_by = vec![
+        (col("k", &schema).expect("the number"), "k".to_owned()),
+        (col("s", &schema).expect("the text"), "s".to_owned()),
+    ];
+    let op = HashAggregate::try_new(mode, group_by, aggregates, schema).expect("an aggregation");
+    Node::new(Box::new(op), vec![input])
+}
+
+/// A key of several columns with a text among them has its texts told by codes while they are few. With more
+/// texts than their codes are for, the aggregation empties its groups, as when its memory is short, and goes on
+/// with the keys written as they are: every group comes out once, with the rows it had before and after.
+#[test]
+fn an_aggregation_by_a_number_and_a_text_of_many_values_gives_each_group_once() {
+    use teseladb_columns::array::AsArray;
+
+    const ROWS: i64 = 100_000;
+    // Every number twice, in rows far apart: its text comes while the texts are told by codes and after.
+    let twice = || {
+        let mut batches = numbers(ROWS, 1024);
+        batches.extend(numbers(ROWS, 1024));
+        Node::leaf(Box::new(BatchSource::new(numbers_schema(), batches)))
+    };
+    let check = |out: &[teseladb_sqlexec::operator::Batch]| {
+        assert_eq!(rows(out), ROWS as usize, "a group for each number");
+        let mut seen = vec![false; ROWS as usize];
+        for batch in out {
+            let numbers = batch.column(0).as_primitive::<teseladb_columns::datatypes::Int64Type>();
+            let texts = batch.column(1).as_string::<i32>();
+            let sums = batch.column(2).as_primitive::<teseladb_columns::datatypes::Int64Type>();
+            let counts = batch.column(3).as_primitive::<teseladb_columns::datatypes::Int64Type>();
+            for row in 0..batch.num_rows() {
+                let n: i64 = texts.value(row).parse().expect("the text of a number");
+                assert!(!std::mem::replace(&mut seen[n as usize], true), "the group of {n} twice");
+                assert_eq!(numbers.value(row), n % 7);
+                assert_eq!((sums.value(row), counts.value(row)), (2 * n, 2), "the group of {n}");
+            }
+        }
+    };
+    let env = env();
+    let mut driver = Driver::with_units(&env, 4096);
+    let out = driver
+        .run(&mut grouped_by_number_and_text(AggregateMode::Single, twice()))
+        .expect("the run ends");
+    check(&out);
+    assert!(driver.store.written_bytes > 0, "the groups told by codes were not emptied");
+    assert_eq!(driver.store.open_files(), 0, "the spill files are removed");
+    let partial = grouped_by_number_and_text(AggregateMode::Partial, twice());
+    let (out, _) =
+        run_with(&env, &mut grouped_by_number_and_text(AggregateMode::Final, partial), Some(997));
+    check(&out);
+}
+
 #[test]
 fn the_aggregation_gives_the_same_batches_under_any_budget() {
     assert_contract("aggregation", || grouped(AggregateMode::Single, "n", source(20_000)));

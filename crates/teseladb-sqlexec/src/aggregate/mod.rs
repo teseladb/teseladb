@@ -589,10 +589,41 @@ impl HashAggregate {
         if self.pending.is_some() {
             return Ok(None);
         }
+        if self.keys()?.outgrew() {
+            self.stop_coding(env)?;
+        }
         if let Some(early) = self.relieve(env)? {
             self.emit_ready(early, env);
         }
         Ok(None)
+    }
+
+    /// Stops telling the texts of the keys by their codes, once a key column has more texts than its codes are
+    /// for: the texts told by codes are kept for as long as the aggregation runs, and no spill gives them back.
+    /// The groups go out as they are, to the next operator from a partial half and to the temporary store from any
+    /// other, as when the memory is short, and the keys that come after are written with their texts. The hash of
+    /// a key does not change with it, so every group stays in its partition.
+    fn stop_coding(&mut self, env: &StatementEnv) -> Result<()> {
+        if self.mode == AggregateMode::Partial {
+            let mut early = Vec::new();
+            for part in 0..self.fanout {
+                if self.partitions[part].groups.len() > 0 {
+                    early.push(self.take_states(part)?);
+                }
+            }
+            self.emit_ready(early, env);
+        } else {
+            for part in 0..self.fanout {
+                self.spill(part, env)?;
+            }
+        }
+        let keys = self.keys.as_mut().invariant("aggregation not started")?;
+        keys.stop_coding();
+        for partition in &mut self.partitions {
+            partition.groups = keys.table();
+        }
+        self.outside.hold(&env.memory, self.held());
+        Ok(())
     }
 
     /// Whether this is a partial half still reading the rows it decides on: an aggregation with keys, whose final

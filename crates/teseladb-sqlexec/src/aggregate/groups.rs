@@ -20,11 +20,14 @@
 //! stay in the table beside their group. Writing them took 9.0 ns a row against 7.8, and the table, with slots
 //! twice as large, was searched in 32 ns against 35 for half the memory: 56 ns a row for the operator.
 
-use teseladb_columns::array::{Array, ArrayRef, make_array, new_null_array};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use teseladb_columns::array::{Array, ArrayRef, AsArray, UInt32Array, make_array, new_null_array};
 use teseladb_columns::buffer::{Buffer, NullBuffer, NullBufferBuilder};
 use teseladb_columns::compute::cast;
 use teseladb_columns::data::{ArrayData, ArrayDataBuilder};
-use teseladb_columns::datatypes::DataType;
+use teseladb_columns::datatypes::{DataType, UInt32Type};
 use teseladb_columns::hash_table::HashTable;
 use teseladb_columns::row::{Row, RowConverter, Rows, SortField};
 use teseladb_hash::Keyed;
@@ -32,6 +35,7 @@ use teseladb_sqlplan::common::Result;
 use teseladb_sqlplan::common::float_semantics::normalize_floats;
 
 use crate::error;
+use crate::error::Invariant;
 
 /// The most bytes of a key the table of groups keeps beside the number of its group, and the table of a hash join
 /// beside the head of its chain.
@@ -166,6 +170,75 @@ pub(crate) fn words_of(data: &ArrayData, bytes: usize) -> Result<Vec<u64>> {
     })
 }
 
+/// The texts a key column is told by its codes up to: with more, the aggregation stops telling its texts by codes
+/// ([`KeyRows::outgrew`]). Its texts are kept once each for as long as the aggregation runs, whatever spills.
+const MOST_CODES: usize = 65_536;
+
+/// Whether a key column of `data_type` is of texts or binary values with offsets of 32 bits.
+fn is_texts(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Utf8 | DataType::Binary)
+}
+
+/// The texts of the key columns of a key of several columns told by codes. A key of a number and a text is of
+/// variable length in the row format and its table keeps it apart: every row went to the table, to where the
+/// keys are kept and to their bytes, 52 ns a row with 4.3 million groups; with the number of five values the text
+/// stands for in its place, a key of one short length the table keeps beside its group, 27 (example
+/// `aggregate_floor`). Each text of such a column takes, as it comes, the number of texts the column had: its
+/// code, a number of 32 bits that goes into the key in its place, and back to its text when the groups go out.
+#[derive(Debug)]
+struct Codes {
+    /// The texts of each key column of texts, in the order they came; `None` for a column of numbers.
+    texts: Vec<Option<RefCell<TextGroups>>>,
+    /// The converter of the keys with the codes in place of the texts.
+    converter: RowConverter,
+    /// The length of every key so written, when the table keeps keys of that length beside their group.
+    inline: Option<usize>,
+}
+
+impl Codes {
+    fn try_new(types: &[DataType]) -> Result<Self> {
+        let coded: Vec<DataType> = types
+            .iter()
+            .map(|data_type| if is_texts(data_type) { DataType::UInt32 } else { data_type.clone() })
+            .collect();
+        let converter =
+            RowConverter::new(coded.iter().map(|t| SortField::new(t.clone())).collect())?;
+        let inline = inline_length(&converter, &coded)?;
+        let texts = types
+            .iter()
+            .map(|data_type| is_texts(data_type).then(|| RefCell::new(TextGroups::default())))
+            .collect();
+        Ok(Self { texts, converter, inline })
+    }
+
+    /// The key columns of `rows`, written with codes, with the texts of `types` back in their place.
+    fn columns<'a>(
+        &self,
+        rows: impl IntoIterator<Item = Row<'a>>,
+        types: &[DataType],
+    ) -> Result<Vec<ArrayRef>> {
+        self.converter
+            .convert_rows(rows)?
+            .into_iter()
+            .zip(&self.texts)
+            .zip(types)
+            .map(|((column, texts), data_type)| match texts {
+                Some(texts) => {
+                    let codes = column.as_primitive::<UInt32Type>();
+                    texts.borrow().texts_of_codes(codes.values(), data_type)
+                }
+                None if column.data_type() == data_type => Ok(column),
+                None => Ok(cast(column.as_ref(), data_type)?),
+            })
+            .collect()
+    }
+
+    fn size(&self) -> usize {
+        self.converter.size()
+            + self.texts.iter().flatten().map(|texts| texts.borrow().size()).sum::<usize>()
+    }
+}
+
 /// The most bytes of a text that is told as one word ([`short_word`]).
 const WORD_TEXT: usize = 8;
 
@@ -212,6 +285,11 @@ pub(crate) struct KeyRows {
     texts: bool,
     /// The bytes of each value when the key is one column of numbers, told apart by its value ([`NumberGroups`]).
     numbers: Option<usize>,
+    /// Whether the key has several columns, each of numbers or of texts and one of texts at least: its hash is
+    /// then that of its columns, one after another, the same whether its texts are told by codes or not.
+    by_columns: bool,
+    /// The codes of the texts of such a key, while its aggregation tells them by codes.
+    codes: Option<Codes>,
 }
 
 impl KeyRows {
@@ -225,6 +303,10 @@ impl KeyRows {
             [data_type] => number_bytes(data_type),
             _ => None,
         };
+        let by_columns = types.len() > 1
+            && types.iter().any(is_texts)
+            && types.iter().all(|t| is_texts(t) || number_bytes(t).is_some());
+        let codes = if by_columns { Some(Codes::try_new(types)?) } else { None };
         Ok(Self {
             converter,
             keyed: Keyed::new(seed),
@@ -232,7 +314,82 @@ impl KeyRows {
             inline,
             texts,
             numbers,
+            by_columns,
+            codes,
         })
+    }
+
+    /// The same keys, their texts never told by codes: for the states read back from a spill, whose keys did not
+    /// fit already.
+    pub(crate) fn without_codes(mut self) -> Self {
+        self.codes = None;
+        self
+    }
+
+    /// Whether a key column has more texts than its codes are for: the aggregation then empties its groups and
+    /// stops telling the texts by codes ([`KeyRows::stop_coding`]).
+    pub(crate) fn outgrew(&self) -> bool {
+        self.codes.as_ref().is_some_and(|codes| {
+            codes.texts.iter().flatten().any(|texts| texts.borrow().len() > MOST_CODES)
+        })
+    }
+
+    /// From now on the keys are written with their texts. The tables made before hold keys written with codes:
+    /// whoever calls this has emptied them and makes them again ([`KeyRows::table`]). The hash of a key stays.
+    pub(crate) fn stop_coding(&mut self) {
+        self.codes = None;
+    }
+
+    /// The rows and the hashes of a key of several columns of numbers and texts. The hash of a key is that of its
+    /// columns, one after another, and not that of its bytes, which change when its texts stop being told by
+    /// codes: a group stays in its partition all the same.
+    fn rows_by_columns(&self, columns: &[ArrayRef], hashes: &mut Vec<u64>) -> Result<KeyBatch> {
+        let rows = columns.first().map_or(0, |column| column.len());
+        hashes.resize(rows, 0);
+        let mut written: Vec<ArrayRef> = Vec::with_capacity(columns.len());
+        let mut of_column: Vec<u64> = Vec::with_capacity(rows);
+        for (at, column) in columns.iter().enumerate() {
+            of_column.clear();
+            if is_texts(&self.types[at]) {
+                let data = column.to_data();
+                {
+                    let (text, _) = texts_of(&data);
+                    of_column.extend((0..rows).map(|row| match text(row) {
+                        Some(text) => text_hash(&self.keyed, text),
+                        None => self.keyed.word(NULL_TEXT),
+                    }));
+                }
+                match self.codes.as_ref().and_then(|codes| codes.texts[at].as_ref()) {
+                    Some(texts) => written.push(texts.borrow_mut().codes(&data, &of_column)),
+                    None => written.push(Rc::clone(column)),
+                }
+            } else {
+                let column = normalize_floats(column);
+                let data = column.to_data();
+                let bytes = number_bytes(&self.types[at]).invariant("a key column of numbers")?;
+                let words = words_of(&data, bytes)?;
+                match data.nulls() {
+                    Some(nulls) => {
+                        of_column.extend(words.iter().zip(nulls.iter()).map(|(&word, valid)| {
+                            match valid {
+                                true => self.keyed.word(word),
+                                false => self.keyed.word(NULL_TEXT),
+                            }
+                        }))
+                    }
+                    None => of_column.extend(words.iter().map(|&word| self.keyed.word(word))),
+                }
+                written.push(column);
+            }
+            for (hash, &next) in hashes.iter_mut().zip(&of_column) {
+                *hash = self.keyed.pair(*hash, next);
+            }
+        }
+        let converter = match &self.codes {
+            Some(codes) => &codes.converter,
+            None => &self.converter,
+        };
+        Ok(KeyBatch::Rows(converter.convert_columns(&written)?))
     }
 
     /// The key columns of `rows` with the keys' types. The row format keeps a dictionary's (or a run-end encoded
@@ -276,6 +433,9 @@ impl KeyRows {
             hashes.extend(words.iter().map(|&word| self.keyed.word(word)));
             return Ok(KeyBatch::Numbers { words, nulls: data.nulls().cloned() });
         }
+        if self.by_columns {
+            return self.rows_by_columns(columns, hashes);
+        }
         let columns: Vec<ArrayRef> = columns.iter().map(normalize_floats).collect();
         let rows = self.converter.convert_columns(&columns)?;
         hashes.extend(rows.iter().map(|row| self.keyed.bytes(row.data())));
@@ -284,12 +444,17 @@ impl KeyRows {
 
     /// The empty groups of a partition.
     pub(crate) fn table(&self) -> GroupTable {
-        let table = match self.inline {
+        // The keys as they are written now: with codes in place of their texts, or as they are.
+        let (converter, inline) = match &self.codes {
+            Some(codes) => (&codes.converter, codes.inline),
+            None => (&self.converter, self.inline),
+        };
+        let table = match inline {
             Some(bytes) => Table::Inline { table: HashTable::new(), bytes },
             None => Table::Kept(HashTable::new()),
         };
         GroupTable {
-            values: self.converter.empty_rows(0, 0),
+            values: converter.empty_rows(0, 0),
             table,
             texts: self.texts.then(TextGroups::default),
             numbers: self.numbers.map(NumberGroups::new),
@@ -303,7 +468,13 @@ impl KeyRows {
         match (&groups.texts, &groups.numbers, self.types.as_slice()) {
             (Some(texts), _, [data_type]) => Ok(vec![texts.column(data_type, from, count)?]),
             (_, Some(numbers), [data_type]) => Ok(vec![numbers.column(data_type, from, count)?]),
-            _ => self.columns(groups.values.iter().skip(from).take(count)),
+            _ => {
+                let rows = groups.values.iter().skip(from).take(count);
+                match &self.codes {
+                    Some(codes) => codes.columns(rows, &self.types),
+                    None => self.columns(rows),
+                }
+            }
         }
     }
 
@@ -324,9 +495,9 @@ impl KeyRows {
         self.decoded(groups, from, count.min(groups.len().saturating_sub(from)))
     }
 
-    /// The bytes the converter holds.
+    /// The bytes the converter holds, and the texts told by codes.
     pub(crate) fn size(&self) -> usize {
-        self.converter.size()
+        self.converter.size() + self.codes.as_ref().map_or(0, Codes::size)
     }
 }
 
@@ -448,6 +619,38 @@ impl TextGroups {
             };
             out.push(group as usize);
         }
+    }
+
+    /// The code of the text of each row of `data`, whose hashes are `hashes`: the number of texts there were
+    /// when its text came first, as a column of numbers of 32 bits. A null is a text as any other.
+    fn codes(&mut self, data: &ArrayData, hashes: &[u64]) -> ArrayRef {
+        let all: Vec<usize> = (0..data.len()).collect();
+        let mut codes = Vec::with_capacity(data.len());
+        self.intern(data, &all, hashes, &mut codes);
+        Rc::new(UInt32Array::from_iter_values(codes.into_iter().map(|code| code as u32)))
+    }
+
+    /// The text of each of the codes `codes`, as a column of `data_type`.
+    fn texts_of_codes(&self, codes: &[u32], data_type: &DataType) -> Result<ArrayRef> {
+        let mut offsets: Vec<i32> = Vec::with_capacity(codes.len() + 1);
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut nulls = NullBufferBuilder::new(codes.len());
+        offsets.push(0);
+        for &code in codes {
+            let code = code as usize;
+            let start = if code == 0 { 0 } else { self.ends[code - 1] };
+            bytes.extend_from_slice(&self.bytes[start..self.ends[code]]);
+            let end = i32::try_from(bytes.len())
+                .map_err(|_| error::internal("the texts of the keys of a batch pass 2 GiB"))?;
+            offsets.push(end);
+            nulls.append(self.null != Some(code as u32));
+        }
+        let data = ArrayDataBuilder::new(data_type.clone())
+            .len(codes.len())
+            .nulls(nulls.finish())
+            .buffers(vec![Buffer::from_vec(offsets), Buffer::from_vec(bytes)])
+            .build()?;
+        Ok(make_array(data))
     }
 
     /// The texts of the groups numbered `from..from + count`, as a column of `data_type`.
@@ -893,11 +1096,18 @@ mod tests {
         let (groups, reads) = reads_of(&[Rc::clone(&texts)]);
         assert_eq!(groups, 1_000);
         assert_eq!(reads, 0, "short texts read back");
-        // A text beside another column has no one length: such keys stay where they were, and are read from
-        // there.
-        let (groups, reads) = reads_of(&[Rc::clone(&texts), texts]);
+        // A text beside another text or a number goes into the key as its code: ten bytes for two texts.
+        let (groups, reads) = reads_of(&[Rc::clone(&texts), Rc::clone(&texts)]);
         assert_eq!(groups, 1_000);
-        assert!(reads >= 9_000, "{reads} keys of two texts read back");
+        assert_eq!(reads, 0, "keys of two texts read back");
+        // Beside a column that is neither, the text is written as it is and the key has no one length: such
+        // keys stay where they were, and are read from there.
+        let flags: ArrayRef = Rc::new(teseladb_columns::array::BooleanArray::from_iter(
+            (0..10_000).map(|n| Some(n % 1_000 < 500)),
+        ));
+        let (groups, reads) = reads_of(&[texts, flags]);
+        assert_eq!(groups, 1_000);
+        assert!(reads >= 9_000, "{reads} keys of a text and a boolean read back");
         // Three numbers of eight bytes are past what the table keeps beside a group.
         let (groups, reads) = reads_of(&[Rc::clone(&numbers), Rc::clone(&numbers), numbers]);
         assert_eq!(groups, 1_000);
@@ -914,8 +1124,9 @@ mod tests {
         let texts = |rows: std::ops::Range<usize>, of: usize| -> ArrayRef {
             Rc::new(StringArray::from_iter_values(rows.map(|n| format!("text {}", n % of))))
         };
-        // A key of two texts: it is kept apart, in the row format.
-        let keys = KeyRows::try_new(&[DataType::Utf8, DataType::Utf8], 7).expect("keys");
+        // A key of two texts written as they are: it is kept apart, in the row format.
+        let keys =
+            KeyRows::try_new(&[DataType::Utf8, DataType::Utf8], 7).expect("keys").without_codes();
         let twice = |texts: ArrayRef| [Rc::clone(&texts), texts];
         let mut table = keys.table();
         let (mut hashes, mut out) = (Vec::new(), Vec::new());
@@ -1097,6 +1308,79 @@ mod tests {
         let expected: ArrayRef = Rc::new(Int64Array::from(vec![15_838, 3_757, 11_676]));
         assert_eq!(&some[0], &expected);
         assert_eq!(key_rows.columns_of(&table, 19_999, 10).expect("columns")[0].len(), 1);
+    }
+
+    /// A key of several columns with a text among them is written with the code of the text in its place: a key
+    /// of one short length, which the table keeps beside its group. Its hash is that of its columns, so it does
+    /// not change when the aggregation stops telling the texts by codes and writes them as they are.
+    #[test]
+    fn the_texts_of_a_key_of_several_columns_are_told_by_their_codes_and_its_hash_does_not_depend_on_them()
+     {
+        use teseladb_columns::array::{Int64Array, StringArray};
+
+        let long = "a text of more bytes than a slot keeps";
+        let numbers: ArrayRef = Rc::new(Int64Array::from(vec![
+            Some(1),
+            Some(1),
+            None,
+            Some(2),
+            Some(1),
+            None,
+            Some(2),
+            Some(1),
+        ]));
+        let texts: ArrayRef = Rc::new(StringArray::from(vec![
+            Some("ES"),
+            None,
+            Some("ES"),
+            Some(long),
+            Some("ES"),
+            Some("ES"),
+            Some(long),
+            Some("FR"),
+        ]));
+        let columns = [Rc::clone(&numbers), Rc::clone(&texts)];
+        let types = [DataType::Int64, DataType::Utf8];
+        let mut key_rows = KeyRows::try_new(&types, 7).expect("keys");
+        let mut hashes = Vec::new();
+        let rows = key_rows.rows(&columns, &mut hashes).expect("rows");
+        // Nine bytes of the number and five of the code, whatever the text.
+        assert!((0..8).all(|row| rows.key(row).len() == 14), "keys written with their texts");
+        let mut table = key_rows.table();
+        let mut groups = Vec::new();
+        let all: Vec<usize> = (0..8).collect();
+        table.intern(&rows, &all, &hashes, &mut groups).expect("keys of this table");
+        assert_eq!(groups, vec![0, 1, 2, 3, 0, 2, 3, 4]);
+        assert_eq!(table.key_reads(), 0, "keys of fourteen bytes read back");
+        let expected: [ArrayRef; 2] = [
+            Rc::new(Int64Array::from(vec![Some(1), Some(1), None, Some(2), Some(1)])),
+            Rc::new(StringArray::from(vec![Some("ES"), None, Some("ES"), Some(long), Some("FR")])),
+        ];
+        let some = key_rows.columns_of(&table, 1, 3).expect("columns");
+        assert_eq!(&some[0], &expected[0].slice(1, 3));
+        assert_eq!(&some[1], &expected[1].slice(1, 3));
+        let keys = key_rows.take_columns(&mut table).expect("columns");
+        assert_eq!(&keys[..], &expected[..]);
+        // Without codes the keys are written with their texts, and each has the hash it had.
+        assert!(!key_rows.outgrew());
+        key_rows.stop_coding();
+        let mut after = Vec::new();
+        let rows = key_rows.rows(&columns, &mut after).expect("rows");
+        assert_eq!(after, hashes);
+        assert!((0..8).any(|row| rows.key(row).len() != 14));
+        let mut table = key_rows.table();
+        table.intern(&rows, &all, &after, &mut groups).expect("keys of this table");
+        assert_eq!(groups, vec![0, 1, 2, 3, 0, 2, 3, 4]);
+        let keys = key_rows.take_columns(&mut table).expect("columns");
+        assert_eq!(&keys[..], &expected[..]);
+        // A column with more texts than its codes are for says so.
+        let many: ArrayRef =
+            Rc::new(StringArray::from_iter_values((0..=MOST_CODES).map(|n| n.to_string())));
+        let ones: ArrayRef = Rc::new(Int64Array::from_iter_values((0..=MOST_CODES).map(|_| 1)));
+        let key_rows = KeyRows::try_new(&types, 7).expect("keys");
+        key_rows.rows(&[ones, many], &mut hashes).expect("rows");
+        assert!(key_rows.outgrew());
+        assert!(!KeyRows::try_new(&types, 7).expect("keys").without_codes().outgrew());
     }
 
     #[test]
