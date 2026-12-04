@@ -59,10 +59,24 @@ pub(crate) fn inline_length(converter: &RowConverter, types: &[DataType]) -> Res
     Ok((rows.row(0).data().len() == bytes).then_some(bytes))
 }
 
-/// The key `key`, of `bytes` bytes, filled with zeros to [`INLINE_BYTES`].
+/// The key `key`, of `bytes` bytes, filled with zeros to [`INLINE_BYTES`]. It is copied as words of one size that
+/// overlap, the first of the key and the last, so that a key of any length is two moves and no call: copied by
+/// its length, each key of each row was a call to the copy of the C library.
+#[inline]
 pub(crate) fn inline_key(key: &[u8], bytes: usize) -> [u8; INLINE_BYTES] {
     let mut inline = [0_u8; INLINE_BYTES];
-    inline[..bytes].copy_from_slice(&key[..bytes]);
+    let key = &key[..bytes];
+    if let (Some(first), Some(last)) = (key.first_chunk::<8>(), key.last_chunk::<8>()) {
+        inline[..8].copy_from_slice(first);
+        inline[bytes - 8..bytes].copy_from_slice(last);
+    } else if let (Some(first), Some(last)) = (key.first_chunk::<4>(), key.last_chunk::<4>()) {
+        inline[..4].copy_from_slice(first);
+        inline[bytes - 4..bytes].copy_from_slice(last);
+    } else {
+        for (to, from) in inline.iter_mut().zip(key) {
+            *to = *from;
+        }
+    }
     inline
 }
 
@@ -773,6 +787,16 @@ mod tests {
         let expected: ArrayRef = Rc::new(StringArray::from(vec![None, Some(long), Some("FR")]));
         assert_eq!(&some[0], &expected);
         assert_eq!(key_rows.columns_of(&table, 5, 10).expect("columns")[0].len(), 1);
+    }
+
+    #[test]
+    fn a_key_of_any_length_is_copied_whole_and_filled_with_zeros() {
+        let key: Vec<u8> = (1..=40).collect();
+        for bytes in 0..=INLINE_BYTES {
+            let inline = inline_key(&key, bytes);
+            assert_eq!(&inline[..bytes], &key[..bytes], "{bytes} bytes");
+            assert!(inline[bytes..].iter().all(|byte| *byte == 0), "{bytes} bytes");
+        }
     }
 
     #[test]
