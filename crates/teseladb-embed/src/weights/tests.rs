@@ -203,7 +203,8 @@ impl Raw {
     }
 
     fn graph_model() -> Raw {
-        let weight: Vec<u8> = [1.0f32, -2.0, 0.5, 4.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+        let weight: Vec<u8> =
+            [1.0f32, -2.0, 0.5, 4.0].iter().flat_map(|f| f.to_le_bytes()).collect();
         Raw {
             desc: Desc::graph_model(),
             graph: b"an opaque graph section".to_vec(),
@@ -270,7 +271,7 @@ fn seal(mut body: Vec<u8>) -> Vec<u8> {
 }
 
 /// Rewrites the declared total length and the closing SHA-256 of a mutated file.
-fn reseal(file: &mut Vec<u8>) {
+fn reseal(file: &mut [u8]) {
     if file.len() < HEADER_LEN + 32 {
         return;
     }
@@ -348,7 +349,10 @@ fn reads_a_graph_model_file_and_lends_its_graph_section() {
     assert_eq!(w.dtype(), DType::F32);
     assert_eq!(w.bytes().len(), 16);
     let d = model.descriptor();
-    assert_eq!(d.parameter(executor::PARAM_OUTPUT).and_then(|v| v.as_text()), Some("last_hidden_state"));
+    assert_eq!(
+        d.parameter(executor::PARAM_OUTPUT).and_then(|v| v.as_text()),
+        Some("last_hidden_state")
+    );
     assert_eq!(d.parameter(executor::PARAM_MEMORY_BYTES).and_then(|v| v.as_uint()), Some(4096));
 }
 
@@ -392,7 +396,10 @@ fn rejects_a_file_cut_at_every_byte_of_the_header() {
 fn rejects_a_file_cut_after_the_header() {
     let file = Raw::static_model().build();
     for cut in HEADER_LEN..file.len() {
-        assert!(matches!(reject(&file[..cut]), ModelFileError::LengthMismatch { .. }), "cut at {cut}");
+        assert!(
+            matches!(reject(&file[..cut]), ModelFileError::LengthMismatch { .. }),
+            "cut at {cut}"
+        );
     }
 }
 
@@ -400,7 +407,9 @@ fn rejects_a_file_cut_after_the_header() {
 fn rejects_a_total_length_that_is_not_the_files() {
     let mut file = Raw::static_model().build();
     file.push(0);
-    assert!(matches!(reject(&file), ModelFileError::LengthMismatch { declared, actual } if declared + 1 == actual));
+    assert!(
+        matches!(reject(&file), ModelFileError::LengthMismatch { declared, actual } if declared + 1 == actual)
+    );
 }
 
 #[test]
@@ -535,7 +544,9 @@ fn rejects_a_max_length_out_of_the_executors_range() {
 fn rejects_a_repeated_parameter_or_an_unknown_tag() {
     let mut raw = Raw::static_model();
     raw.desc.params.push((executor::PARAM_SCALE, P::F(1.0)));
-    assert!(matches!(reject_raw(&raw), ModelFileError::DuplicateParameter(k) if k == executor::PARAM_SCALE));
+    assert!(
+        matches!(reject_raw(&raw), ModelFileError::DuplicateParameter(k) if k == executor::PARAM_SCALE)
+    );
     let raw = Raw::static_model();
     let mut file = raw.build();
     // The tag of the only parameter sits after name, version, level, kind, executor, count and key.
@@ -596,14 +607,18 @@ fn rejects_a_graph_section_in_a_static_model_and_its_absence_in_a_graph_model() 
 fn rejects_missing_unexpected_and_invalid_parameters() {
     let mut raw = Raw::static_model();
     raw.desc.params.clear();
-    assert!(matches!(reject_raw(&raw), ModelFileError::MissingParameter(k) if k == executor::PARAM_SCALE));
+    assert!(
+        matches!(reject_raw(&raw), ModelFileError::MissingParameter(k) if k == executor::PARAM_SCALE)
+    );
     let mut raw = Raw::static_model();
     raw.desc.params.push(("other", P::U(1)));
     assert!(matches!(reject_raw(&raw), ModelFileError::UnexpectedParameter(k) if k == "other"));
     for bad in [P::F(0.0), P::F(-1.0), P::F(f32::NAN), P::F(f32::INFINITY), P::U(1)] {
         let mut raw = Raw::static_model();
         raw.desc.params[0].1 = bad;
-        assert!(matches!(reject_raw(&raw), ModelFileError::InvalidParameter(k) if k == executor::PARAM_SCALE));
+        assert!(
+            matches!(reject_raw(&raw), ModelFileError::InvalidParameter(k) if k == executor::PARAM_SCALE)
+        );
     }
     for key in [
         executor::PARAM_INPUT_IDS,
@@ -614,9 +629,12 @@ fn rejects_missing_unexpected_and_invalid_parameters() {
         executor::PARAM_MEMORY_BYTES,
     ] {
         let mut raw = Raw::graph_model();
-        let at = param(&raw,key);
+        let at = param(&raw, key);
         raw.desc.params.remove(at);
-        assert!(matches!(reject_raw(&raw), ModelFileError::MissingParameter(k) if k == key), "{key}");
+        assert!(
+            matches!(reject_raw(&raw), ModelFileError::MissingParameter(k) if k == key),
+            "{key}"
+        );
     }
     for (key, bad) in [
         (executor::PARAM_INPUT_IDS, P::T("")),
@@ -626,9 +644,12 @@ fn rejects_missing_unexpected_and_invalid_parameters() {
         (executor::PARAM_OPERATOR_SET, P::U(0)),
     ] {
         let mut raw = Raw::graph_model();
-        let at = param(&raw,key);
+        let at = param(&raw, key);
         raw.desc.params[at].1 = bad;
-        assert!(matches!(reject_raw(&raw), ModelFileError::InvalidParameter(k) if k == key), "{key}");
+        assert!(
+            matches!(reject_raw(&raw), ModelFileError::InvalidParameter(k) if k == key),
+            "{key}"
+        );
     }
 }
 
@@ -658,7 +679,7 @@ fn a_score_activation_goes_with_a_cross_encoder_only() {
 #[test]
 fn rejects_an_operator_set_later_than_the_nodes() {
     let mut raw = Raw::graph_model();
-    let at = param(&raw,executor::PARAM_OPERATOR_SET);
+    let at = param(&raw, executor::PARAM_OPERATOR_SET);
     raw.desc.params[at].1 = P::U(u64::from(executor::GRAPH_OPERATOR_SET) + 1);
     assert!(matches!(
         reject_raw(&raw),
@@ -674,7 +695,9 @@ fn rejects_a_descriptor_that_does_not_match_its_tensors() {
     let mut raw = Raw::static_model();
     raw.desc.dimensions = 8;
     raw.desc.matryoshka = vec![];
-    assert!(matches!(reject_raw(&raw), ModelFileError::TensorShapeMismatch(n) if n == executor::TENSOR_EMBEDDINGS));
+    assert!(
+        matches!(reject_raw(&raw), ModelFileError::TensorShapeMismatch(n) if n == executor::TENSOR_EMBEDDINGS)
+    );
     let mut raw = Raw::static_model();
     raw.tensors[1] = tensor(executor::TENSOR_TOKEN_WEIGHTS, DType::U8, &[2], vec![1, 1]);
     assert!(matches!(
@@ -683,10 +706,14 @@ fn rejects_a_descriptor_that_does_not_match_its_tensors() {
     ));
     let mut raw = Raw::static_model();
     raw.tensors[0] = tensor(executor::TENSOR_EMBEDDINGS, DType::I8, &[12], vec![0; 12]);
-    assert!(matches!(reject_raw(&raw), ModelFileError::TensorShapeMismatch(n) if n == executor::TENSOR_EMBEDDINGS));
+    assert!(
+        matches!(reject_raw(&raw), ModelFileError::TensorShapeMismatch(n) if n == executor::TENSOR_EMBEDDINGS)
+    );
     let mut raw = Raw::static_model();
     raw.tensors[2] = tensor(executor::TENSOR_VOCABULARY, DType::U8, &[0], vec![]);
-    assert!(matches!(reject_raw(&raw), ModelFileError::TensorShapeMismatch(n) if n == executor::TENSOR_VOCABULARY));
+    assert!(
+        matches!(reject_raw(&raw), ModelFileError::TensorShapeMismatch(n) if n == executor::TENSOR_VOCABULARY)
+    );
 }
 
 #[test]
@@ -704,10 +731,14 @@ fn rejects_a_static_vocabulary_over_its_limit() {
 fn rejects_a_type_the_executor_does_not_take() {
     let mut raw = Raw::static_model();
     raw.tensors[0] = tensor(executor::TENSOR_EMBEDDINGS, DType::U8, &[3, 4], vec![0; 12]);
-    assert!(matches!(reject_raw(&raw), ModelFileError::TensorTypeMismatch(n) if n == executor::TENSOR_EMBEDDINGS));
+    assert!(
+        matches!(reject_raw(&raw), ModelFileError::TensorTypeMismatch(n) if n == executor::TENSOR_EMBEDDINGS)
+    );
     let mut raw = Raw::graph_model();
     raw.tensors[0] = tensor(executor::TENSOR_VOCABULARY, DType::I8, &[4], b"wxyz".to_vec());
-    assert!(matches!(reject_raw(&raw), ModelFileError::TensorTypeMismatch(n) if n == executor::TENSOR_VOCABULARY));
+    assert!(
+        matches!(reject_raw(&raw), ModelFileError::TensorTypeMismatch(n) if n == executor::TENSOR_VOCABULARY)
+    );
 }
 
 #[test]
@@ -738,14 +769,18 @@ fn rejects_a_length_that_is_not_the_shape_times_the_type() {
 fn rejects_a_tensor_that_leaves_the_file() {
     let mut raw = Raw::static_model();
     raw.tensors[2].offset = Some(64 * 1_000);
-    assert!(matches!(reject_raw(&raw), ModelFileError::TensorOutOfBounds(n) if n == executor::TENSOR_VOCABULARY));
+    assert!(
+        matches!(reject_raw(&raw), ModelFileError::TensorOutOfBounds(n) if n == executor::TENSOR_VOCABULARY)
+    );
     let mut raw = Raw::static_model();
     raw.tensors[2].offset = Some(u64::MAX - 63);
     assert!(matches!(reject_raw(&raw), ModelFileError::TensorOutOfBounds(_)));
     // Over the header and the table.
     let mut raw = Raw::static_model();
     raw.tensors[0].offset = Some(0);
-    assert!(matches!(reject_raw(&raw), ModelFileError::TensorOutOfBounds(n) if n == executor::TENSOR_EMBEDDINGS));
+    assert!(
+        matches!(reject_raw(&raw), ModelFileError::TensorOutOfBounds(n) if n == executor::TENSOR_EMBEDDINGS)
+    );
 }
 
 #[test]
@@ -754,7 +789,9 @@ fn rejects_a_tensor_over_the_closing_digest() {
     // The last tensor ends at the start of the digest; one byte more reaches into it.
     raw.tensors[2].len = Some(6);
     raw.tensors[2].dims = vec![6];
-    assert!(matches!(reject_raw(&raw), ModelFileError::TensorOutOfBounds(n) if n == executor::TENSOR_VOCABULARY));
+    assert!(
+        matches!(reject_raw(&raw), ModelFileError::TensorOutOfBounds(n) if n == executor::TENSOR_VOCABULARY)
+    );
 }
 
 #[test]
@@ -774,7 +811,9 @@ fn rejects_an_offset_not_aligned_to_64_bytes() {
     let at = model.tensor(executor::TENSOR_VOCABULARY).unwrap().offset();
     let mut raw = Raw::static_model();
     raw.tensors[2].offset = Some(at + 1);
-    assert!(matches!(reject_raw(&raw), ModelFileError::UnalignedOffset(n) if n == executor::TENSOR_VOCABULARY));
+    assert!(
+        matches!(reject_raw(&raw), ModelFileError::UnalignedOffset(n) if n == executor::TENSOR_VOCABULARY)
+    );
 }
 
 #[test]
@@ -784,7 +823,8 @@ fn rejects_padding_that_is_not_zero() {
     assert!(matches!(reject_raw(&raw), ModelFileError::NonZeroPadding { .. }));
     let file = Raw::static_model().build();
     let model = ModelFile::parse(&file).unwrap();
-    let gap = usize::try_from(model.tensor(executor::TENSOR_EMBEDDINGS).unwrap().offset()).unwrap() + 12;
+    let gap =
+        usize::try_from(model.tensor(executor::TENSOR_EMBEDDINGS).unwrap().offset()).unwrap() + 12;
     let mut file = file.clone();
     file[gap] = 1;
     reseal(&mut file);
@@ -795,10 +835,14 @@ fn rejects_padding_that_is_not_zero() {
 fn rejects_a_missing_tensor() {
     let mut raw = Raw::static_model();
     raw.tensors.remove(2);
-    assert!(matches!(reject_raw(&raw), ModelFileError::MissingTensor(n) if n == executor::TENSOR_VOCABULARY));
+    assert!(
+        matches!(reject_raw(&raw), ModelFileError::MissingTensor(n) if n == executor::TENSOR_VOCABULARY)
+    );
     let mut raw = Raw::graph_model();
     raw.tensors.remove(0);
-    assert!(matches!(reject_raw(&raw), ModelFileError::MissingTensor(n) if n == executor::TENSOR_VOCABULARY));
+    assert!(
+        matches!(reject_raw(&raw), ModelFileError::MissingTensor(n) if n == executor::TENSOR_VOCABULARY)
+    );
 }
 
 #[test]
@@ -811,7 +855,9 @@ fn rejects_a_tensor_its_executor_does_not_define() {
     assert!(matches!(reject_raw(&raw), ModelFileError::UnexpectedTensor(n) if n == "graph/0"));
     let mut raw = Raw::graph_model();
     raw.tensors.push(tensor(executor::TENSOR_EMBEDDINGS, DType::I8, &[1], vec![0]));
-    assert!(matches!(reject_raw(&raw), ModelFileError::UnexpectedTensor(n) if n == executor::TENSOR_EMBEDDINGS));
+    assert!(
+        matches!(reject_raw(&raw), ModelFileError::UnexpectedTensor(n) if n == executor::TENSOR_EMBEDDINGS)
+    );
 }
 
 #[test]
@@ -1006,7 +1052,8 @@ fn reads_every_safetensors_type_it_takes() {
         ("F64", SafeDType::F64, 8),
     ];
     for (name, dtype, size) in types {
-        let header = format!(r#"{{"t":{{"dtype":"{name}","shape":[3],"data_offsets":[0,{}]}}}}"#, 3 * size);
+        let header =
+            format!(r#"{{"t":{{"dtype":"{name}","shape":[3],"data_offsets":[0,{}]}}}}"#, 3 * size);
         let file = safetensors(&header, &vec![0; 3 * size]);
         let st = SafeTensors::parse(&file).unwrap();
         assert_eq!(st.tensor("t").unwrap().dtype(), dtype, "{name}");
@@ -1050,7 +1097,9 @@ fn rejects_a_header_that_is_not_a_json_object() {
         st_reject_header(r#"{"a":{"dtype":"F32","shape":[[[1]]],"data_offsets":[0,4]}}"#, &[0; 4]),
         SafetensorsError::Json(_)
     ));
-    assert!(matches!(st_reject_header(r#"{"a":1}"#, &[]), SafetensorsError::EntryNotObject(n) if n == "a"));
+    assert!(
+        matches!(st_reject_header(r#"{"a":1}"#, &[]), SafetensorsError::EntryNotObject(n) if n == "a")
+    );
 }
 
 #[test]
@@ -1080,7 +1129,10 @@ fn rejects_a_type_it_does_not_take() {
 fn rejects_a_shape_that_is_not_a_list_of_sizes() {
     for shape in [r#""2""#, "[-1]", "[1.5]", "[1,1,1,1,1,1,1,1,1]"] {
         let header = format!(r#"{{"a":{{"dtype":"U8","shape":{shape},"data_offsets":[0,1]}}}}"#);
-        assert!(matches!(st_reject_header(&header, &[0]), SafetensorsError::InvalidShape(_)), "{shape}");
+        assert!(
+            matches!(st_reject_header(&header, &[0]), SafetensorsError::InvalidShape(_)),
+            "{shape}"
+        );
     }
 }
 
@@ -1088,16 +1140,23 @@ fn rejects_a_shape_that_is_not_a_list_of_sizes() {
 fn rejects_offsets_that_are_not_a_pair_in_order() {
     for offsets in ["[0]", "[4,0]", "[0,\"4\"]", "[0,4,8]", "4"] {
         let header = format!(r#"{{"a":{{"dtype":"U8","shape":[4],"data_offsets":{offsets}}}}}"#);
-        assert!(matches!(st_reject_header(&header, &[0; 4]), SafetensorsError::InvalidOffsets(_)), "{offsets}");
+        assert!(
+            matches!(st_reject_header(&header, &[0; 4]), SafetensorsError::InvalidOffsets(_)),
+            "{offsets}"
+        );
     }
 }
 
 #[test]
 fn rejects_a_safetensors_length_that_is_not_the_shape_times_the_type() {
     let header = r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,4]}}"#;
-    assert!(matches!(st_reject_header(header, &[0; 4]), SafetensorsError::LengthMismatch(n) if n == "a"));
+    assert!(
+        matches!(st_reject_header(header, &[0; 4]), SafetensorsError::LengthMismatch(n) if n == "a")
+    );
     let header = r#"{"a":{"dtype":"F64","shape":[4611686018427387904,4],"data_offsets":[0,4]}}"#;
-    assert!(matches!(st_reject_header(header, &[0; 4]), SafetensorsError::LengthMismatch(n) if n == "a"));
+    assert!(
+        matches!(st_reject_header(header, &[0; 4]), SafetensorsError::LengthMismatch(n) if n == "a")
+    );
 }
 
 #[test]
@@ -1117,7 +1176,9 @@ fn rejects_a_gap_between_tensors_and_bytes_after_the_last() {
 #[test]
 fn rejects_a_tensor_past_the_buffer() {
     let header = r#"{"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#;
-    assert!(matches!(st_reject_header(header, &[0; 3]), SafetensorsError::OutOfBounds(n) if n == "a"));
+    assert!(
+        matches!(st_reject_header(header, &[0; 3]), SafetensorsError::OutOfBounds(n) if n == "a")
+    );
 }
 
 #[test]
@@ -1126,7 +1187,10 @@ fn rejects_metadata_that_is_not_text_to_text() {
         st_reject_header(r#"{"__metadata__":{"a":1}}"#, &[]),
         SafetensorsError::InvalidMetadata
     ));
-    assert!(matches!(st_reject_header(r#"{"__metadata__":[]}"#, &[]), SafetensorsError::InvalidMetadata));
+    assert!(matches!(
+        st_reject_header(r#"{"__metadata__":[]}"#, &[]),
+        SafetensorsError::InvalidMetadata
+    ));
 }
 
 #[test]
