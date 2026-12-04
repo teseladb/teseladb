@@ -175,6 +175,7 @@ gate "1. Miri on the embeddings (026)" scripts/miri-embed.sh
 gate "1. Miri on the graph executor (026)" scripts/miri-infer.sh
 gate "2. tests of check-deps" scripts/tests/check_deps_test.sh
 gate "2. tests of miri-embed and miri-infer" scripts/tests/miri_embed_infer_test.sh
+gate "2. tests of embed-phase-close" scripts/tests/embed_phase_close_test.sh
 gate "2. tests of check-sql-import" scripts/tests/check_sql_import_test.sh
 gate "2. tests of check-engine" scripts/tests/check_engine_test.sh
 gate "2. tests of check-embed-import and check-runtime-import" scripts/tests/check_import_origin_test.sh

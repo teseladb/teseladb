@@ -19,7 +19,7 @@ OTHER=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
 fixture() {
   local dir=$WORK/$1/teseladb
   mkdir -p "$dir/scripts" "$dir/crates/$4/src" "$WORK/$1/teseladb-specs/specs/026-incrustaciones"
-  cp "scripts/$2" scripts/import-origin.sh "$dir/scripts/"
+  cp "scripts/$2" scripts/import-origin.sh scripts/specs-dir.sh "$dir/scripts/"
   printf '# The files brought into the crates, one path per line.\n' > "$dir/scripts/$3"
   printf '//! The crate.\npub mod kernel;\n' > "$dir/crates/$4/src/lib.rs"
   printf 'pub fn f() {}\n' > "$dir/crates/$4/src/kernel.rs"

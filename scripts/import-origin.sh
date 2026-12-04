@@ -12,7 +12,7 @@
 # inventory.
 #
 # teseladb-specs is the repository that TESELADB_SPECS names, or the one beside this repository or beside the parent
-# of its worktree.
+# of its worktree (scripts/specs-dir.sh).
 #   scripts/import-origin.sh <label> <list> <inventory> <crate>...
 # Bash 3.2 (macOS) or later.
 set -euo pipefail
@@ -30,17 +30,8 @@ finding() {
   fail=1
 }
 
-specs_dir() {
-  local candidate
-  if [[ -n ${TESELADB_SPECS:-} ]]; then
-    echo "$TESELADB_SPECS"
-    return
-  fi
-  for candidate in ../teseladb-specs ../../teseladb-specs; do
-    [[ -d $candidate ]] && { (cd "$candidate" && pwd); return; }
-  done
-  echo ../teseladb-specs
-}
+# shellcheck source=scripts/specs-dir.sh
+. scripts/specs-dir.sh
 
 # The SHA-256 of the origin header of a file, or nothing.
 origin_of() {
