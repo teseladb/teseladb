@@ -992,8 +992,9 @@ fn run_db(c: &mut Client, sql: &str) -> Document {
 
 /// 026 FR-056 (T190, `contracts/provider.md`, `contracts/sql-vector.md`): `embed()` with a model of the tenant's
 /// provider sends the texts to the provider when the statement runs, with the provider's query key (the fake provider
-/// checks the key of each request), and gives its vectors; over a column it embeds at most 1,000 rows a statement,
-/// and a statement over more is refused once its rows pass that number. The provider is a local fake over TLS.
+/// checks the key of each request), and gives its vectors; over a column it embeds at most 1,000 rows a statement:
+/// it holds the rows until it has them all, and a statement over more is refused at the 1,001st, before any of its
+/// texts leaves. The provider is a local fake over TLS.
 #[cfg(target_os = "linux")]
 fn embed_with_a_providers_model_asks_the_provider_with_the_query_key() {
     let _log = fake_provider::NodeLog;
@@ -1029,18 +1030,34 @@ fn embed_with_a_providers_model_asks_the_provider_with_the_query_key() {
     assert_eq!(batch(&r, "firstBatch").len(), 3, "{r:?}");
     let sent: usize = queries(&asked).iter().map(Vec::len).sum();
     assert_eq!(sent, 4, "{:?}", queries(&asked));
-    // More than 1,000 rows over a column: refused, with at most 1,000 texts sent.
+    // Exactly 1,000 rows over a column: embedded, in batches. Texts of 2 KB, so that a step of the projection
+    // evaluates part of the rows and the texts would go to the provider over several steps.
+    let long = vec!["cat"; 500].join(" ");
     let many: Vec<Document> =
-        (10..1010).map(|id| Document::new().with("_id", id).with("t", "cat")).collect();
+        (10..1007).map(|id| Document::new().with("_id", id).with("t", long.as_str())).collect();
     let r = c
         .run("db", Document::new().with("insert", "c").with("documents", fake_provider::arr(many)));
     assert!(ok(&r), "{r:?}");
     let r = run_db(&mut c, &format!("SELECT embed('{m}', t) AS v FROM c"));
+    assert!(ok(&r), "{r:?}");
+    assert_eq!(batch(&r, "firstBatch").len(), 1000, "1,000 rows");
+    let after: usize = queries(&asked).iter().map(Vec::len).sum();
+    assert_eq!(after - sent, 1000, "the 1,000 texts went to the provider");
+    // The 1,001st row: the statement is refused before any text leaves (no request at all).
+    let r = c.run(
+        "db",
+        Document::new().with("insert", "c").with(
+            "documents",
+            fake_provider::arr(vec![Document::new().with("_id", 5000).with("t", long.as_str())]),
+        ),
+    );
+    assert!(ok(&r), "{r:?}");
+    let requests = asked.lock().unwrap().len();
+    let r = run_db(&mut c, &format!("SELECT embed('{m}', t) AS v FROM c"));
     assert!(!ok(&r), "{r:?}");
     let said = format!("{r:?}");
     assert!(said.contains("at most 1000 rows"), "{said}");
-    let after: usize = queries(&asked).iter().map(Vec::len).sum();
-    assert!(after - sent <= 1000, "the refused statement sent {} texts", after - sent);
+    assert_eq!(asked.lock().unwrap().len(), requests, "the refused statement sent no request");
     let printed = format!("{:?}", asked.lock().unwrap());
     assert!(!printed.contains(&fake_provider::test_key(2)), "no key in what the provider kept");
     node.stop();

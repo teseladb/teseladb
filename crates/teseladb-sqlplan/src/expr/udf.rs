@@ -44,6 +44,16 @@ pub struct StructFieldMapping {
     pub fields: Vec<(Vec<ScalarValue>, usize)>,
 }
 
+/// The rows a call of a function evaluates at most in a statement (026 FR-056): the operator that evaluates it holds
+/// its input until it has every row, and fails with `refusal` once they pass `rows`, before the function sees any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowsPerStatement {
+    /// The rows a statement may give the call.
+    pub rows: u64,
+    /// The error of a statement past them.
+    pub refusal: String,
+}
+
 /// Logical representation of a Scalar User Defined Function.
 ///
 /// A scalar function produces a single row output for each row of input.
@@ -354,6 +364,14 @@ impl ScalarUDF {
     /// Whether the function keeps the lexicographical order of its arguments.
     pub fn preserves_lex_ordering(&self, inputs: &[ExprProperties]) -> Result<bool> {
         self.inner.preserves_lex_ordering(inputs)
+    }
+
+    /// See [`ScalarUDFImpl::rows_per_statement`].
+    pub fn rows_per_statement(
+        &self,
+        literal_arguments: &[Option<&ScalarValue>],
+    ) -> Result<Option<RowsPerStatement>> {
+        self.inner.rows_per_statement(literal_arguments)
     }
 
     /// See [`ScalarUDFImpl::strictly_order_preserving`] for more details.
@@ -975,6 +993,15 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Any {
         Ok(false)
     }
 
+    /// The rows a call with `literal_arguments` (`None` for an argument that is not a literal) evaluates at most in
+    /// a statement; `None`, the default, without a limit.
+    fn rows_per_statement(
+        &self,
+        _literal_arguments: &[Option<&ScalarValue>],
+    ) -> Result<Option<RowsPerStatement>> {
+        Ok(None)
+    }
+
     /// Returns true if the function is strictly order-preserving with respect
     /// to its `Ordered` inputs, i.e. `a.cmp(b) == f(a).cmp(f(b))`.
     ///
@@ -1188,6 +1215,13 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
 
     fn preserves_lex_ordering(&self, inputs: &[ExprProperties]) -> Result<bool> {
         self.inner.preserves_lex_ordering(inputs)
+    }
+
+    fn rows_per_statement(
+        &self,
+        literal_arguments: &[Option<&ScalarValue>],
+    ) -> Result<Option<RowsPerStatement>> {
+        self.inner.rows_per_statement(literal_arguments)
     }
 
     fn strictly_order_preserving(&self, inputs: &[ExprProperties]) -> Result<bool> {

@@ -125,6 +125,9 @@ pub use udaf::{
     UdafWindowFunctionDisplayNameBuilder, UdafWindowFunctionSchemaNameBuilder,
     udaf_default_return_field,
 };
-pub use udf::{ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, StructFieldMapping};
+pub use udf::{
+    ReturnFieldArgs, RowsPerStatement, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    StructFieldMapping,
+};
 pub use udwf::{LimitEffect, ReversedUDWF, WindowUDF, WindowUDFImpl};
 pub use window_frame::{WindowFrame, WindowFrameBound, WindowFrameUnits};

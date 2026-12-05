@@ -20,6 +20,7 @@ pub mod fragment_expr;
 pub mod fragment_mark;
 pub mod fragment_plan;
 pub mod gates;
+pub mod hold;
 pub mod join;
 pub mod keyed;
 pub mod leaf;

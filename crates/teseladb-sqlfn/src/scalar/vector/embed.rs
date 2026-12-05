@@ -12,7 +12,9 @@
 //! planned more than once (for the types of its parameters, then for its rows) embeds the text once. Over a column the
 //! projection evaluates the rows its step budget pays for (025 FR-027), so the texts go to the model in batches of
 //! that size and a step never embeds a whole table. A model whose texts leave the process (levels 2 and 3) embeds at
-//! most [`ROWS_PER_STATEMENT`] rows a statement.
+//! most [`ROWS_PER_STATEMENT`] rows a statement: over a column, the operator that evaluates the call holds its rows
+//! until it has them all ([`ScalarUDFImpl::rows_per_statement`]), so a statement past the limit fails before any of
+//! its texts leaves.
 //!
 //! The function is volatile: no fragment carries it to another node, where the statement's models and its tenant's
 //! account are not, and the planner does not fold it on its own. A statement planned without a node has no models and
@@ -31,8 +33,8 @@ pub use teseladb_embed::cache::EmbedMode;
 use teseladb_sqlplan::common::{Result, ScalarValue, SqlError};
 use teseladb_sqlplan::expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use teseladb_sqlplan::expr::{
-    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-    Volatility,
+    ColumnarValue, Expr, ReturnFieldArgs, RowsPerStatement, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility,
 };
 
 use super::{vector_element, vector_type};
@@ -146,6 +148,11 @@ impl Hash for Embed {
     }
 }
 
+/// The error of a statement past the `cap` rows model `name` embeds in one.
+fn refusal(cap: u64, name: &str) -> String {
+    format!("{EMBED} embeds at most {cap} rows a statement with embedding model {name}")
+}
+
 fn bad(what: &str) -> SqlError {
     SqlError::Plan(format!("{what}: {SIGNATURE}"))
 }
@@ -215,9 +222,7 @@ impl Node {
         if let Some(cap) = model.rows_per_statement {
             let done = self.rows.borrow().get(name).copied().unwrap_or(0);
             if done + n > cap {
-                return Err(SqlError::Plan(format!(
-                    "{EMBED} embeds at most {cap} rows a statement with embedding model {name}"
-                )));
+                return Err(SqlError::Plan(refusal(cap, name)));
             }
         }
         let mut out = Vec::with_capacity(texts.len() * model.dimensions);
@@ -361,6 +366,23 @@ impl ScalarUDFImpl for Embed {
         let value = node.constant(&key.0, &model, mode, key.2.as_deref())?;
         node.planned.borrow_mut().insert(key, value.clone());
         Ok(ExprSimplifyResult::Simplified(Expr::Literal(value, None)))
+    }
+
+    /// Over a column, a model with a limit of rows a statement (levels 2 and 3): the operator holds the rows until it
+    /// has them all, so a statement past the limit fails before any text leaves (026 FR-056, FR-078).
+    fn rows_per_statement(
+        &self,
+        literal_arguments: &[Option<&ScalarValue>],
+    ) -> Result<Option<RowsPerStatement>> {
+        let Some(node) = &self.node else { return Ok(None) };
+        if literal_arguments.get(1).copied().flatten().is_some() {
+            return Ok(None);
+        }
+        let name = model_of(literal_arguments.first().copied().flatten())?;
+        let model = node.embedder.borrow_mut().model(name)?;
+        Ok(model
+            .rows_per_statement
+            .map(|cap| RowsPerStatement { rows: cap, refusal: refusal(cap, name) }))
     }
 
     fn documentation(&self) -> Option<&teseladb_sqlplan::doc::Documentation> {
