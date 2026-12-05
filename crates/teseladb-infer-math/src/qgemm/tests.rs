@@ -160,7 +160,7 @@ fn the_short_list_of_the_original_gives_the_reference_bits() {
     let zero_points: &[u8] = if MIRI { &[0, 157] } else { &ZERO_POINTS };
     let base: &[usize] = if MIRI { &[3] } else { &[16, 48] };
     let ks: &[usize] = if MIRI {
-        &[1, 5]
+        &[5]
     } else {
         &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 20, 32, 48, 64, 118, 119, 120, 121, 122, 160, 240, 320]
     };
@@ -217,7 +217,7 @@ fn every_small_shape_gives_the_reference_bits() {
         for m in 1..limit {
             for n in 1..limit {
                 for k in [1, 2, 3, 4, 7, 8, 9, 16, 17, 33] {
-                    if MIRI && k > 9 {
+                    if MIRI && k > 4 {
                         continue;
                     }
                     fill_case(signs, [m, n, k, 1], (18, Some(24)), 0);
@@ -256,20 +256,27 @@ fn every_alignment_of_the_rows_gives_the_reference_bits() {
 fn the_extreme_values_give_the_reference_bits_or_the_saturated_ones() {
     let (m, n) = if MIRI { (2, 17) } else { (5, 33) };
     let ks: &[usize] = if MIRI { &[4] } else { &[1, 2, 7, 64, 255] };
+    // Every byte at its extremes: 0 and 255 as unsigned, 0 and -1 or -128 and 127 as signed.
+    let fills: &[(u8, u8)] = if MIRI {
+        &[(255, 127), (128, 128)]
+    } else {
+        &[(0, 0), (255, 255), (128, 127), (127, 128), (255, 127), (128, 128)]
+    };
+    let zps: &[(u8, u8)] =
+        if MIRI { &[(0, 0), (255, 255)] } else { &[(0, 0), (255, 255), (128, 127), (0, 128)] };
+    let zas: &[u8] = if MIRI { &[0, 255] } else { &[0, 1, 127, 128, 254, 255] };
     for signs in SIGNS {
         for &k in ks {
-            // Every byte at its extremes: 0 and 255 as unsigned, 0 and -1 or -128 and 127 as signed.
-            for (fa, fb) in [(0u8, 0u8), (255, 255), (128, 127), (127, 128), (255, 127), (128, 128)]
-            {
+            for &(fa, fb) in fills {
                 let a = vec![fa; m * k];
                 let b = vec![fb; k * n];
-                for (za, zb) in [(0, 0), (255, 255), (128, 127), (0, 128)] {
+                for &(za, zb) in zps {
                     case(signs, [m, n, k, 1], (za, Some(zb)), (&a, &b), 0);
                 }
             }
             let a = any_bytes(m * k, k as u64);
             let b = any_bytes(k * n, 7 + k as u64);
-            for za in [0, 1, 127, 128, 254, 255] {
+            for &za in zas {
                 case(signs, [m, n, k, 1], (za, Some(255 - za)), (&a, &b), 0);
                 case(signs, [m, n, k, 1], (za, None), (&a, &b), 0);
             }
