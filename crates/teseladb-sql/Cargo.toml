@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 teseladb-bson.workspace = true
 teseladb-columns = { path = "../teseladb-columns" }
+teseladb-embed = { path = "../teseladb-embed" }
 teseladb-hash.workspace = true
 teseladb-keys = { path = "../teseladb-keys" }
 teseladb-meta = { path = "../teseladb-meta" }
