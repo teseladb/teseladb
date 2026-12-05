@@ -489,6 +489,46 @@ impl RangeSm {
         Ok(None)
     }
 
+    /// The bytes the stored derived writes of `index` take for the newest version of `document`
+    /// below `version` that has any, running the I/O the read needs on `disk` (026 FR-066): what
+    /// the first order of `version` carries as its retired bytes. 0 when none is stored.
+    ///
+    /// # Errors
+    ///
+    /// The LSM failed.
+    pub fn derived_bytes_before_reading(
+        &self,
+        index: u64,
+        document: &[u8],
+        version: Hlc,
+        disk: &mut dyn teseladb_raftlog::Disk,
+    ) -> Result<u64, DerivedReadError> {
+        let key = |v, o| KeyBuilder::derived(index, document, v, o).as_bytes().to_vec();
+        let span = (key(Hlc { physical: 0, logical: 0 }, 0), key(version, 0));
+        let mut wait = |lsm: &RefCell<Lsm>| {
+            lsm.borrow_mut().run_io(disk, teseladb_types::Nanos::ZERO);
+            true
+        };
+        let pairs = scan_local(&self.lsm, span, &mut wait)
+            .map_err(DerivedReadError::Lsm)?
+            .unwrap_or_default();
+        // The span also holds the derived writes of documents whose key starts with this one's.
+        let mut newest: Option<(Hlc, u64)> = None;
+        for (k, v) in &pairs {
+            let Some(d) = teseladb_keys::space::DerivedKey::of(k) else { continue };
+            if d.document != document || d.version >= version {
+                continue;
+            }
+            let size = derived_size(k, v);
+            newest = match newest {
+                Some((at, bytes)) if at == d.version => Some((at, bytes + size)),
+                Some((at, _)) if at > d.version => newest,
+                _ => Some((d.version, size)),
+            };
+        }
+        Ok(newest.map_or(0, |(_, bytes)| bytes))
+    }
+
     /// `DerivedWrite` (026 FR-065): applies the order of `body` by the rules of the contract.
     pub(super) fn apply_derived(
         &mut self,

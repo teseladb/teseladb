@@ -626,6 +626,25 @@ fn the_stored_passages_of_a_version_read_back() {
     assert_eq!(read(&mut r, b"\x01b", ts(20)), None);
 }
 
+/// 026 FR-066 («Bytes retirados»): the leader reads the bytes the stored derived writes of the
+/// version before a new one take, which the new version's first order carries; a document whose
+/// key starts like another's does not mix with it.
+#[test]
+fn the_leader_reads_the_bytes_of_the_version_a_new_one_replaces() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    r.write(b"\x01bb", ts(11));
+    r.derived(ts(12), &vectors(b"\x01b", ts(10), &[0, 1], true));
+    r.derived(ts(13), &vectors(b"\x01bb", ts(11), &[0], true));
+    r.write(b"\x01b", ts(20));
+    let before = |r: &mut Replica, doc: &[u8], at: Hlc| {
+        r.sm.derived_bytes_before_reading(INDEX, doc, at, &mut r.disk).unwrap()
+    };
+    assert_eq!(before(&mut r, b"\x01b", ts(20)), passages_size(b"\x01b", ts(10), &[0, 1]));
+    assert_eq!(before(&mut r, b"\x01b", ts(10)), 0, "nothing before the first version");
+    assert_eq!(before(&mut r, b"\x01bb", ts(30)), passages_size(b"\x01bb", ts(11), &[0]));
+}
+
 /// Counts the live bytes of `spans` in `r`'s LSM as the leader does before a split.
 fn count(r: &mut Replica, spans: Vec<(Vec<u8>, Vec<u8>)>) -> u64 {
     let mut scan = crate::local_keys::LiveScan::over(&r.lsm, spans);
