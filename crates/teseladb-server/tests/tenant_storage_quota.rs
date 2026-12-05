@@ -139,8 +139,10 @@ fn embedding_holds_back_and_drops_at_the_tenant_limits() {
     embed::create(&mut c, "v", 4);
     // Four texts with a vector: the fourth passage is past the limit of the index. The writes never fail.
     embed::insert(&mut c, embed::texts());
-    // Each node builds the index once it holds a replica of the collection, which node 0 may not yet: no node holds
+    // Each node builds the index once it holds a replica of the collection, which node 0 may not yet, and a built
+    // index takes later writes when a query on its node brings it up to date: one goes to each node. No node holds
     // more passages than the limit, and one that applied the four texts dropped the fourth.
+    let mut on_each: Vec<Client> = nodes.iter().map(ann).collect();
     let per_node =
         |name: &str| -> Vec<u64> { nodes.iter().map(|n| index_metric(n, name, "v")).collect() };
     let end = std::time::Instant::now() + embed::SETTLE;
@@ -155,7 +157,10 @@ fn embedding_holds_back_and_drops_at_the_tenant_limits() {
             std::time::Instant::now() < end,
             "three passages and one dropped: indexed {indexed:?}, dropped {dropped:?}"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        for client in &mut on_each {
+            embed::search(client, "v", "gato");
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
     // Without the limit of passages, 640 tokens at 20 a second are embedded at once when a query brings the index up
     // to date: the nodes that lead the ranges owe 31 s of tokens among them.
@@ -170,7 +175,6 @@ fn embedding_holds_back_and_drops_at_the_tenant_limits() {
     // A query brings the segments of the node it runs on up to date, so one goes to each node. A node that applied
     // the new documents before it heard that the limit was taken away left their passages out; they wait in its
     // segments and go in at its next update, so every node that serves the index ends with more than 3.
-    let mut on_each: Vec<Client> = nodes.iter().map(ann).collect();
     let caught_up = |indexed: &[u64]| {
         indexed.iter().any(|n| *n > 3) && indexed.iter().all(|n| *n == 0 || *n > 3)
     };
