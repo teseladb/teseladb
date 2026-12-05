@@ -30,7 +30,7 @@ fn invalid(message: impl Into<String>) -> KernelError {
 }
 
 /// The original's `NarrowNonNegativeToInt32`: `value` when it is in `[0, i32::MAX]`.
-fn narrow(value: usize, name: &str) -> Result<usize, KernelError> {
+pub(super) fn narrow(value: usize, name: &str) -> Result<usize, KernelError> {
     if i32::try_from(value).is_err() {
         return Err(invalid(format!("RotaryEmbedding: {name}={value} is out of range for int32")));
     }
@@ -38,7 +38,7 @@ fn narrow(value: usize, name: &str) -> Result<usize, KernelError> {
 }
 
 /// The original's `CheckedMulToInt32`.
-fn mul_int32(lhs: usize, rhs: usize, name: &str) -> Result<usize, KernelError> {
+pub(super) fn mul_int32(lhs: usize, rhs: usize, name: &str) -> Result<usize, KernelError> {
     let product = lhs as u128 * rhs as u128;
     if product > i32::MAX as u128 {
         return Err(invalid(format!("RotaryEmbedding: {name}={product} overflows int32")));
@@ -47,7 +47,7 @@ fn mul_int32(lhs: usize, rhs: usize, name: &str) -> Result<usize, KernelError> {
 }
 
 /// The original's `CheckedMulToPtrdiff` and `CheckedAddToPtrdiff`.
-fn mul_offset(lhs: usize, rhs: usize, name: &str) -> Result<usize, KernelError> {
+pub(super) fn mul_offset(lhs: usize, rhs: usize, name: &str) -> Result<usize, KernelError> {
     lhs.checked_mul(rhs)
         .filter(|&p| isize::try_from(p).is_ok())
         .ok_or_else(|| invalid(format!("RotaryEmbedding: {name} overflows ptrdiff_t")))
@@ -329,7 +329,7 @@ struct RotaryEmbedding {
 }
 
 /// An attribute that the original keeps in an `int`, in `[0, i32::MAX]`.
-fn int_attr(info: &KernelInfo<'_>, name: &str) -> Result<usize, KernelError> {
+pub(super) fn int_attr(info: &KernelInfo<'_>, name: &str) -> Result<usize, KernelError> {
     let value = info.attr_int_or(name, 0)?;
     usize::try_from(value).ok().filter(|&v| i32::try_from(v).is_ok()).ok_or_else(|| {
         invalid(format!("{name} must be in range [0, {}]. Actual value: {value}", i32::MAX))

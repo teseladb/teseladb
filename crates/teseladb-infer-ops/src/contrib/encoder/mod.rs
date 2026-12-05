@@ -26,16 +26,20 @@ fn def(op: &'static str, types: &[DataType]) -> KernelDef {
 /// Those of [`KernelRegistry::register`].
 pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError> {
     embed_layer_norm::register(registry)?;
+    mrotary_embedding::register(registry)?;
     rotary_embedding::register(registry)?;
     skip_layer_norm::register(registry)
 }
 
 mod embed_layer_norm;
+mod mrotary_embedding;
 mod rotary_embedding;
 mod skip_layer_norm;
 
 #[cfg(test)]
 mod embed_layer_norm_tests;
+#[cfg(test)]
+mod mrotary_embedding_tests;
 #[cfg(test)]
 mod rotary_embedding_tests;
 #[cfg(test)]
