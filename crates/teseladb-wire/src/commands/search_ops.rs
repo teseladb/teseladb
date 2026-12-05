@@ -349,6 +349,11 @@ impl SearchIndexes {
         self.building.get(id).cloned()
     }
 
+    /// What this node's segments of index `id` embedded and how far behind they are (026 FR-037).
+    pub fn embedding_state(&self, id: &[u8; 12]) -> Option<&EmbedIndexState> {
+        self.embedding.get(id)
+    }
+
     /// Hands the building of new indexes to a builder outside the commands (FR-014, T040).
     pub fn set_background(&mut self) {
         self.background = true;

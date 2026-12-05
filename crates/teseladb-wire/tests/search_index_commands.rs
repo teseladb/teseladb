@@ -1815,6 +1815,102 @@ fn vector_search_embeds_its_text_with_the_pinned_model() {
     assert_eq!(m.embed_asked, vec![(teseladb_meta::tenants::DEFAULT_TENANT, pins)]);
 }
 
+/// The catalog entry of `name` that [`pin_of`] pins with `seed`, of `level`.
+fn model_entry(
+    name: &str,
+    level: ModelLevel,
+    seed: u8,
+) -> teseladb_meta::embedding_models::ModelEntry {
+    teseladb_meta::embedding_models::ModelEntry {
+        name: name.to_owned(),
+        version: 1,
+        level,
+        kind: ModelKind::Embedding,
+        executor: String::new(),
+        architecture: Vec::new(),
+        sha256: [seed; 32],
+        dimensions: MODEL_DIMENSIONS as u32,
+        matryoshka_dimensions: Vec::new(),
+        tokenizer: 0,
+        tokenizer_version: 2,
+        max_tokens: 512,
+        pooling: 0,
+        normalize: true,
+        query_prefix: String::new(),
+        document_prefix: String::new(),
+        license: String::new(),
+        origin: String::new(),
+        source: teseladb_meta::embedding_models::ModelSource::Loaded,
+        state: ModelState::Ready,
+        pinned_by: std::collections::BTreeMap::new(),
+        memory_bytes: 0,
+        operator_set: 0,
+    }
+}
+
+/// The `embedding` document of index `name` in a reply of `listSearchIndexes`.
+fn embedding_of(r: &Document, name: &str) -> Option<Document> {
+    let found = batch(r).into_iter().find(|d| d.get("name") == Some(&Value::from(name)));
+    match found.expect("listed").get("embedding") {
+        Some(Value::Document(d)) => Some(d.clone()),
+        None => None,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The `{model, version, level}` of a pinned model as the listing shows it.
+fn shown_model(name: &str, level: i32) -> Document {
+    Document::new().with("model", name).with("version", 1).with("level", level)
+}
+
+/// 026 FR-037 (T099): `listSearchIndexes` and `$listSearchIndexes` show, of each `autoEmbed`
+/// index, the `embedding` document: the first pinned model with its version and level, every
+/// pinned model in `models`, the lag, the documents without a vector and whether it sends text out
+/// of the cluster; an index without `autoEmbed` has none.
+#[test]
+fn the_listing_shows_the_embedding_of_each_auto_embed_index() {
+    let mut m = with_pins(true);
+    for e in [
+        model_entry(MODEL_STATIC_MULTILINGUAL_1, ModelLevel::Static, 0x51),
+        model_entry(MODEL_ENCODER_EN_1, ModelLevel::Encoder, 0xE1),
+    ] {
+        m.embed_models.models.models.insert(e.key(), e);
+    }
+    let one = vector_index("one", vec![auto_embed_field("t", MODEL_STATIC_MULTILINGUAL_1)]);
+    let two = vector_index(
+        "two",
+        vec![
+            auto_embed_field("a", MODEL_ENCODER_EN_1),
+            auto_embed_field("b", teseladb_names::MODEL_DEFAULT),
+        ],
+    );
+    let made = create(&mut m, "c", vec![one, two, index("plain", dynamic(true))]);
+    assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
+    let first = shown_model(MODEL_STATIC_MULTILINGUAL_1, 1);
+    let want_one = first
+        .clone()
+        .with("models", Value::Array(vec![first.clone().into()]))
+        .with("lagMillis", Value::Int64(0))
+        .with("lagDocuments", Value::Int64(0))
+        .with("failedDocuments", Value::Int64(0))
+        .with("sendsTextOutside", false);
+    let encoder = shown_model(MODEL_ENCODER_EN_1, 2);
+    let want_two = encoder
+        .clone()
+        .with("models", Value::Array(vec![encoder.clone().into(), first.clone().into()]))
+        .with("lagMillis", Value::Int64(0))
+        .with("lagDocuments", Value::Int64(0))
+        .with("failedDocuments", Value::Int64(0))
+        .with("sendsTextOutside", false);
+    let command = list(&mut m, &[]);
+    let staged = agg(&mut m, "c".into(), vec![stage(Document::new().into())]);
+    for r in [command, staged] {
+        assert_eq!(embedding_of(&r, "one"), Some(want_one.clone()), "{r:?}");
+        assert_eq!(embedding_of(&r, "two"), Some(want_two.clone()), "{r:?}");
+        assert_eq!(embedding_of(&r, "plain"), None, "{r:?}");
+    }
+}
+
 /// 026 FR-038, FR-039 (T102): the `vectorSearch` operator of `$search` with query text over an
 /// `autoEmbed` field is embedded once by the coordinator, so the ranges score its vector; before,
 /// every range refused it as not embedded.
