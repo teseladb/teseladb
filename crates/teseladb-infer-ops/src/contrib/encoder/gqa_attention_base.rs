@@ -7,15 +7,24 @@
 //! copied into the present cache as `ConcatStateChunkGQA` of `attention_helper.h` does), the causal and local-window
 //! masks, the softcap, the attention bias, the softmax (smooth, or with the head's sink), and then the probabilities
 //! times the values. The products are those of `teseladb-infer-math` and the work goes over the job's threads by
-//! head, as the original's thread pool splits it.
+//! head, as the original's thread pool splits it. Its `ApplyAttentionFlash` copies the caches the same way and then
+//! runs the attention by blocks of `teseladb-infer-math` (`MlasFlashAttentionGQA`) over them, its blocks sized to the
+//! second-level cache, the batches over the job's threads. The original's quantized cache (`ApplyAttentionQuantized`
+//! and `ApplyAttentionQuantizedFlash`) stays out with its kernels.
 
 use teseladb_infer::exec::{KernelError, KernelInfo, Parallel};
-use teseladb_infer_math::func::{self, SoftmaxMode};
+use teseladb_infer_math::func::{self, FlashAttentionGqa, GqaAttentionBias, SoftmaxMode};
 use teseladb_infer_math::gemm::{Gemm, Transpose};
 use teseladb_infer_math::platform::FloatKernel;
 
 use super::attention_cpu_base::{for_each_chunk, math_error};
 use super::group_query_attention_helper::{GqaParameters, QK_OUTPUT_TYPES};
+
+/// The bytes of a float, which the original's sizes of blocks count in.
+const FLOAT_BYTES: usize = std::mem::size_of::<f32>();
+/// The share of the second-level cache the blocks of keys and values take, the original's
+/// `l2_cache_size / (sizeof(float) * 4 * (head_size + head_size))`.
+const L2_CACHE_SHARES: usize = 4;
 
 fn invalid(message: impl Into<String>) -> KernelError {
     KernelError::Invalid(message.into())
@@ -293,6 +302,135 @@ impl GqaAttentionBase {
         let mut probs = vec![0.0f32; p.batch_size * self.num_heads * s * run.present_buffer];
         self.compute_attention_probs(&run, parallel, a, caches.present_key, &mut probs, output_qk)?;
         self.compute_vx_attention_score(&run, parallel, &probs, caches.present_value, output)
+    }
+
+    /// The original's `ApplyAttentionFlash`: the new keys and values copied into the present caches as
+    /// [`GqaAttentionBase::apply_attention`] copies them, then the attention by blocks of `teseladb-infer-math`
+    /// (`MlasFlashAttentionGQA`) over those caches into `output` `(B, S, N · H)`, its blocks sized to the second-level
+    /// cache of `l2_cache_size` bytes. When every batch has the same total sequence and a common past, one call serves
+    /// them all, and a decode with fewer heads than threads splits its keys into chunks; otherwise each batch runs with
+    /// its own past.
+    pub(super) fn apply_attention_flash(
+        &self,
+        (kernel, parallel, l2_cache_size): (FloatKernel, &dyn Parallel, usize),
+        p: &GqaParameters,
+        a: &AttentionInputs<'_>,
+        caches: KvCaches<'_>,
+        output: &mut [f32],
+    ) -> Result<(), KernelError> {
+        let (b, s, h, n) = (p.batch_size, p.sequence_length, p.head_size, self.num_heads);
+        let past_buffer = caches.past_buffer_sequence_length;
+        if p.kv_sequence_length == 0 && p.total_sequence_length > past_buffer {
+            return Err(invalid(format!(
+                "total_seqlen ({}) exceeds past buffer size ({past_buffer}) in shared KV mode",
+                p.total_sequence_length
+            )));
+        }
+        let run = Run {
+            kernel,
+            p,
+            seqlens_k: a.seqlens_k,
+            has_past: caches.has_past,
+            present_buffer: caches.present_buffer_sequence_length,
+        };
+        let (new_k, new_v, k_offset, v_offset) = if p.is_packed_qkv {
+            (a.q, a.q, n * s * h, (n + p.kv_num_heads) * s * h)
+        } else {
+            (a.k.unwrap_or(&[]), a.v.unwrap_or(&[]), 0, 0)
+        };
+        let (past_k, past_v) = (caches.past.map(|(k, _)| k), caches.past.map(|(_, v)| v));
+        run.concat_state(past_k, past_buffer, (new_k, k_offset), caches.present_key)?;
+        run.concat_state(past_v, past_buffer, (new_v, v_offset), caches.present_value)?;
+        let (present_key, present_value): (&[f32], &[f32]) =
+            (caches.present_key, caches.present_value);
+        if output.is_empty() {
+            return Ok(());
+        }
+        let totals = (0..b).map(|i| run.total_seqlen(i)).collect::<Result<Vec<_>, _>>()?;
+        let (Some(&max_total), Some(&min_total)) = (totals.iter().max(), totals.iter().min())
+        else {
+            return Ok(());
+        };
+        let kv_block = (l2_cache_size / (FLOAT_BYTES * L2_CACHE_SHARES * (h + h))).max(1);
+        let q_block = kv_block.min(2 * h).min(s);
+        let is_prompt = p.is_first_prompt;
+        // The kernel takes one past for every batch: ragged lengths and a shared cache run batch by batch.
+        let common_past_seqlen = if max_total != min_total {
+            None
+        } else if !caches.has_past || is_prompt {
+            Some(0)
+        } else if p.kv_sequence_length == 0 {
+            None
+        } else {
+            Some(max_total.checked_sub(s).ok_or_else(|| {
+                invalid("GroupQueryAttention: seqlens_k is smaller than the sequence")
+            })?)
+        };
+        let kv_block = kv_block.min(max_total);
+        let thread_count = parallel.degree_of_parallelism().max(1);
+        let kv_chunk_count = max_total.div_ceil(kv_block);
+        let scale = if self.scale == 0.0 { 1.0 / (h as f32).sqrt() } else { self.scale };
+        let packed_batch_stride = run.packed_batch_stride();
+        let q_batch_stride = if p.is_packed_qkv { packed_batch_stride } else { n * s * h };
+        let bias = a.attention_bias.as_ref().map(|bias| GqaAttentionBias {
+            data: bias.data,
+            seqlen_stride: bias.dims[3],
+            broadcast_batch: bias.dims[0] == 1,
+            broadcast_head: bias.dims[1] == 1,
+        });
+        let args = FlashAttentionGqa {
+            batch_size: b,
+            num_heads: n,
+            kv_num_heads: self.kv_num_heads,
+            sequence_length: s,
+            total_seqlen: max_total,
+            head_size: h,
+            past_seqlen: common_past_seqlen.unwrap_or(0),
+            local_window_size: usize::try_from(self.local_window_size).ok(),
+            seqlen_present_kv: run.present_buffer,
+            q_block_size: q_block,
+            kv_block_size: kv_block,
+            scale,
+            query: a.q,
+            q_batch_stride,
+            k_cache: present_key,
+            v_cache: present_value,
+            attention_bias: bias,
+            flash_decoding: s == 1 && b * n < thread_count && kv_chunk_count > 1,
+        };
+        let batch_len = s * p.hidden_size;
+        if common_past_seqlen.is_some() {
+            return for_each_chunk(parallel, output, batch_len, &|batch, out| {
+                args.run_batch(kernel, batch, out).map_err(math_error)
+            });
+        }
+        // Batch by batch, each with its own total sequence and past, as the original's fallback.
+        let cache_len = self.kv_num_heads * run.present_buffer * h;
+        for_each_chunk(parallel, output, batch_len, &|batch, out| {
+            let total = totals[batch];
+            let past = if !caches.has_past || is_prompt { 0 } else { total.saturating_sub(s) };
+            let one = FlashAttentionGqa {
+                batch_size: 1,
+                total_seqlen: total,
+                past_seqlen: past,
+                kv_block_size: kv_block.min(total),
+                query: &a.q[batch * q_batch_stride..],
+                q_batch_stride: n * s * h,
+                k_cache: &present_key[batch * cache_len..(batch + 1) * cache_len],
+                v_cache: &present_value[batch * cache_len..(batch + 1) * cache_len],
+                attention_bias: bias.map(|bias| {
+                    let mut data = bias.data;
+                    if !bias.broadcast_batch {
+                        let head_extent = if bias.broadcast_head { 1 } else { n };
+                        data = &data[batch * head_extent * s * bias.seqlen_stride..];
+                    }
+                    GqaAttentionBias { data, broadcast_batch: true, ..bias }
+                }),
+                flash_decoding: false,
+                ..args
+            };
+            one.run_batch(kernel, 0, out).map_err(math_error)
+        })
     }
 
     /// The original's `ComputeAttentionProbs` of float: the softmax of the scores of each head into `probs`

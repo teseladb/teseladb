@@ -9,12 +9,20 @@
 //! quantized key-value cache (`k_quant_type`, `kv_cache_bit_width`) is checked as the original checks it; its kernels
 //! (`qkv_quant.cpp`, `flashattn_qkv.cpp`) are left out of the import by `import/runtime-files.tsv`, so a node that
 //! asks for it fails with that reason.
+//!
+//! The attention is the one by blocks ([`GqaAttentionBase::apply_attention_flash`]) when the original's condition
+//! holds ([`FlashCondition`]: more than one key, no softcap, smooth softmax, head sink or scores written out, and
+//! present caches), else the plain one. The original turns the attention by blocks off with a variable of its
+//! environment (`ORT_GQA_DISABLE_FLASH_ATTENTION`) and reads the second-level cache from the system; here the
+//! variable is the kernel's [`Options::disable_flash`], off when the executor registers it, and the cache is the one
+//! the program gives the run ([`KernelContext::l2_cache_size`]), else the one of the CPU's identification words.
 
 use teseladb_infer::exec::{
-    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
+    KernelContext, KernelCreateFn, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
+    OpKernel, Parallel,
 };
 use teseladb_infer::tensor::{DataType, Tensor, TensorShape};
-use teseladb_infer_math::platform::FloatKernel;
+use teseladb_infer_math::platform::{self, FloatKernel};
 
 use super::def;
 use super::gqa_attention_base::{
@@ -61,9 +69,67 @@ fn floats<'a>(t: &'a Tensor<'_>) -> Result<&'a [f32], KernelError> {
     Ok(t.as_slice::<f32>()?)
 }
 
+/// The settings the original reads from its environment and its system when it builds the kernel.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Options {
+    /// The original's `ORT_GQA_DISABLE_FLASH_ATTENTION`: the attention by blocks off.
+    pub(super) disable_flash: bool,
+    /// The bytes of the second-level cache the attention by blocks sizes its blocks to; 0 takes the one the run gives,
+    /// else the one of the CPU's identification words.
+    pub(super) l2_cache_size: usize,
+}
+
+impl Options {
+    /// The settings of the kernel the executor registers: the attention by blocks on and the cache of the machine.
+    pub(super) fn detect() -> Options {
+        Options { disable_flash: false, l2_cache_size: 0 }
+    }
+
+    /// The bytes of the second-level cache for the run of `ctx`, 0 when none is known.
+    fn l2_cache_size(&self, ctx: &KernelContext<'_>) -> usize {
+        [self.l2_cache_size, ctx.l2_cache_size()]
+            .into_iter()
+            .find(|&size| size > 0)
+            .unwrap_or_else(platform::cache::l2_cache_size)
+    }
+}
+
+/// What the original's `Compute` looks at to take the attention by blocks for float.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FlashCondition {
+    /// The kernel's [`Options::disable_flash`].
+    pub(super) disable_flash: bool,
+    /// The total sequence length of the run.
+    pub(super) total_sequence_length: usize,
+    /// The node's softcap, 0 for none.
+    pub(super) softcap: f32,
+    /// The node's smooth softmax.
+    pub(super) use_smooth_softmax: bool,
+    /// The run has a head sink.
+    pub(super) has_head_sink: bool,
+    /// The node writes the scores out.
+    pub(super) has_output_qk: bool,
+    /// The attention has present key and value caches.
+    pub(super) has_present: bool,
+}
+
+impl FlashCondition {
+    /// The original's `use_flash` of float: none of the features the attention by blocks lacks, and more than one key.
+    pub(super) fn holds(&self) -> bool {
+        !self.disable_flash
+            && self.total_sequence_length > 1
+            && self.softcap == 0.0
+            && !self.use_smooth_softmax
+            && !self.has_head_sink
+            && !self.has_output_qk
+            && self.has_present
+    }
+}
+
 struct GroupQueryAttention {
     base: GqaAttentionBase,
     sliding_window_cache: bool,
+    options: Options,
     kernel: FloatKernel,
 }
 
@@ -395,6 +461,43 @@ impl GroupQueryAttention {
     }
 }
 
+/// What a run computes with: the kernel, the job's threads and the second-level cache.
+struct Exec<'a> {
+    kernel: FloatKernel,
+    parallel: &'a dyn Parallel,
+    l2_cache_size: usize,
+}
+
+impl GroupQueryAttention {
+    /// The original's `run_attention` of float: the attention by blocks when [`FlashCondition`] holds, else the
+    /// plain attention. `has_present` tells whether the attention has present caches to read.
+    fn attend(
+        &self,
+        exec: &Exec<'_>,
+        has_present: bool,
+        p: &GqaParameters,
+        a: &AttentionInputs<'_>,
+        caches: KvCaches<'_>,
+        outputs: AttentionOutputs<'_>,
+    ) -> Result<(), KernelError> {
+        let base = &self.base;
+        let flash = FlashCondition {
+            disable_flash: self.options.disable_flash,
+            total_sequence_length: p.total_sequence_length,
+            softcap: base.softcap,
+            use_smooth_softmax: base.use_smooth_softmax,
+            has_head_sink: a.head_sink.is_some(),
+            has_output_qk: outputs.output_qk.is_some(),
+            has_present,
+        };
+        if flash.holds() {
+            let exec = (exec.kernel, exec.parallel, exec.l2_cache_size);
+            return base.apply_attention_flash(exec, p, a, caches, outputs.output);
+        }
+        base.apply_attention((exec.kernel, exec.parallel), p, a, caches, outputs)
+    }
+}
+
 /// The values of a tensor written into output `index` of `dims`, when the node produces it.
 fn write_output(
     ctx: &mut KernelContext<'_>,
@@ -493,7 +596,11 @@ impl OpKernel for GroupQueryAttention {
             _ => None,
         };
         let head_sink = x.head_sink.map(floats).transpose()?;
-        let exec = (self.kernel, ctx.parallel());
+        let has_present =
+            ctx.output_type(PRESENT_KEY).is_some() && ctx.output_type(PRESENT_VALUE).is_some();
+        let l2_cache_size =
+            if self.options.disable_flash { 0 } else { self.options.l2_cache_size(ctx) };
+        let exec = Exec { kernel: self.kernel, parallel: ctx.parallel(), l2_cache_size };
 
         if p.is_windowed_kv_cache {
             let Some(past) = past else {
@@ -523,7 +630,7 @@ impl OpKernel for GroupQueryAttention {
                         present_value: v,
                         present_buffer_sequence_length: staged_capacity,
                     };
-                    base.apply_attention(exec, &p, &a, caches, outputs)?;
+                    self.attend(&exec, true, &p, &a, caches, outputs)?;
                     // Keep only the entries the window can still reach.
                     let back = RowMove {
                         kv_num_heads: kv_n,
@@ -544,7 +651,7 @@ impl OpKernel for GroupQueryAttention {
                         present_value: &mut present_value,
                         present_buffer_sequence_length: staged_capacity,
                     };
-                    base.apply_attention(exec, &p, &a, caches, outputs)?;
+                    self.attend(&exec, has_present, &p, &a, caches, outputs)?;
                 }
             }
         } else {
@@ -566,7 +673,7 @@ impl OpKernel for GroupQueryAttention {
             };
             let outputs =
                 AttentionOutputs { output: &mut output, output_qk: output_qk.as_deref_mut() };
-            base.apply_attention(exec, &p, &a, caches, outputs)?;
+            self.attend(&exec, has_present, &p, &a, caches, outputs)?;
         }
         write_output(ctx, OUTPUT, &output_dims, &output)?;
         write_output(ctx, PRESENT_KEY, &present_dims, &present_key)?;
@@ -578,7 +685,11 @@ impl OpKernel for GroupQueryAttention {
     }
 }
 
-fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+/// The kernel with `options`, which the tests set as the original's tests set its environment.
+pub(super) fn create_with(
+    info: &KernelInfo<'_>,
+    options: Options,
+) -> Result<Box<dyn OpKernel>, KernelError> {
     let base = GqaAttentionBase::new(info, true)?;
     let sliding_window_cache = info.attr_int_or("sliding_window_cache", 0)? == 1;
     if sliding_window_cache && base.local_window_size <= 0 {
@@ -586,7 +697,28 @@ fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
             "GroupQueryAttention (CPU): sliding_window_cache=1 requires local_window_size > 0.",
         ));
     }
-    Ok(Box::new(GroupQueryAttention { base, sliding_window_cache, kernel: FloatKernel::detect() }))
+    Ok(Box::new(GroupQueryAttention {
+        base,
+        sliding_window_cache,
+        options,
+        kernel: FloatKernel::detect(),
+    }))
+}
+
+fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    create_with(info, Options::detect())
+}
+
+/// Registers the kernel of GroupQueryAttention built by `create`.
+///
+/// # Errors
+///
+/// Those of [`KernelRegistry::register`].
+pub(super) fn register_with(
+    registry: &mut KernelRegistry,
+    create: KernelCreateFn,
+) -> Result<(), KernelRegistryError> {
+    registry.register(def(GROUP_QUERY_ATTENTION, &[DataType::F32]), create)
 }
 
 /// Registers the kernel of GroupQueryAttention.
@@ -595,5 +727,5 @@ fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
 ///
 /// Those of [`KernelRegistry::register`].
 pub(super) fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError> {
-    registry.register(def(GROUP_QUERY_ATTENTION, &[DataType::F32]), create)
+    register_with(registry, create)
 }

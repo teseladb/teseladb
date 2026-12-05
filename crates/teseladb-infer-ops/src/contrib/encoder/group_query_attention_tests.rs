@@ -25,22 +25,22 @@
 //! WebGPU_SharedKV_Prefill, WebGPU_SharedKV_Rotary, WebGPU_SharedKV_Rotary_MultiBatch, WebGPU_SharedKV_Rotary_Prefill,
 //! WebGPU_SharedKV_SlidingWindow, WebGpuQKNormWeightRotaryDecodeFunctional, WebGpuQKNormWeightRotaryPrefillFunctional.
 //! The original's tests under `USE_WEBGPU` are not built for the CPU.
+//!
+//! Each test runs on both attentions of the CPU kernel, the plain one and the one by blocks
+//! ([`super::group_query_attention_flash_tests::on_both_paths`]).
 
-use teseladb_names::ONNX_DOMAIN_CONTRIB;
-
+use super::group_query_attention_flash_tests::{on_both_paths, tester_on_path};
 use crate::tests::support::{ExpectResult, OpTester};
-
-const GROUP_QUERY_ATTENTION: &str = "GroupQueryAttention";
-const CONTRIB_VERSION: i64 = 1;
 
 /// A dimension of the original's tests, which they write as an `int`.
 fn dim(value: i64) -> usize {
     usize::try_from(value).expect("dimension of the test")
 }
 
-/// A test of the operator on the CPU, as the original's `OpTester("GroupQueryAttention", 1, kMSDomain)`.
+/// A test of the operator on the CPU, as the original's `OpTester("GroupQueryAttention", 1, kMSDomain)`, on the
+/// attention path of the running test ([`on_both_paths`]).
 fn new_tester() -> OpTester {
-    OpTester::with_domain(GROUP_QUERY_ATTENTION, CONTRIB_VERSION, ONNX_DOMAIN_CONTRIB)
+    tester_on_path()
 }
 
 /// The arguments of the original's `RunGQASeqlensKTest`.
@@ -256,981 +256,1173 @@ macro_rules! run_gqa_shared_kv_with_rotary {
 // GroupQueryAttentionTest.CpuRejectsQKNormWeightInputs
 #[test]
 fn cpu_rejects_qk_norm_weight_inputs() {
-    let batch_size: i64 = 1;
-    let sequence_length: i64 = 1;
-    let num_heads: i64 = 1;
-    let kv_num_heads: i64 = 1;
-    let head_size: i64 = 8;
-    let hidden_size: i64 = num_heads * head_size;
-    let kv_hidden_size: i64 = kv_num_heads * head_size;
-    let mut test = OpTester::with_domain("GroupQueryAttention", 1, ONNX_DOMAIN_CONTRIB);
-    test.add_attribute_int("num_heads", num_heads);
-    test.add_attribute_int("kv_num_heads", kv_num_heads);
-    test.add_input::<f32>(
-        &[batch_size as usize, sequence_length as usize, hidden_size as usize],
-        &vec![0.1; batch_size as usize * sequence_length as usize * hidden_size as usize],
-    );
-    test.add_input::<f32>(
-        &[batch_size as usize, sequence_length as usize, kv_hidden_size as usize],
-        &vec![0.1; batch_size as usize * sequence_length as usize * kv_hidden_size as usize],
-    );
-    test.add_input::<f32>(
-        &[batch_size as usize, sequence_length as usize, kv_hidden_size as usize],
-        &vec![0.1; batch_size as usize * sequence_length as usize * kv_hidden_size as usize],
-    );
-    test.add_optional_input_edge::<f32>();
-    test.add_optional_input_edge::<f32>();
-    test.add_input::<i32>(&[batch_size as usize], &[0]);
-    test.add_input::<i32>(&[1], &[1]);
-    test.add_optional_input_edge::<f32>();
-    test.add_optional_input_edge::<f32>();
-    test.add_optional_input_edge::<i64>();
-    test.add_optional_input_edge::<f32>();
-    test.add_optional_input_edge::<f32>();
-    test.add_optional_input_edge::<f32>();
-    test.add_optional_input_edge::<f32>();
-    test.add_input::<f32>(&[head_size as usize], &vec![1.0; head_size as usize]);
-    test.add_input::<f32>(&[head_size as usize], &vec![1.0; head_size as usize]);
-    test.add_output::<f32>(
-        &[batch_size as usize, sequence_length as usize, hidden_size as usize],
-        &vec![0.0; batch_size as usize * sequence_length as usize * hidden_size as usize],
-    );
-    test.add_output::<f32>(
-        &[batch_size as usize, kv_num_heads as usize, sequence_length as usize, head_size as usize],
-        &vec![
-            0.0;
-            batch_size as usize
-                * kv_num_heads as usize
-                * sequence_length as usize
-                * head_size as usize
-        ],
-    );
-    test.add_output::<f32>(
-        &[batch_size as usize, kv_num_heads as usize, sequence_length as usize, head_size as usize],
-        &vec![
-            0.0;
-            batch_size as usize
-                * kv_num_heads as usize
-                * sequence_length as usize
-                * head_size as usize
-        ],
-    );
-    test.run_expect_failure("q_norm_weight / k_norm_weight inputs are not supported");
+    on_both_paths(|| {
+        let batch_size: i64 = 1;
+        let sequence_length: i64 = 1;
+        let num_heads: i64 = 1;
+        let kv_num_heads: i64 = 1;
+        let head_size: i64 = 8;
+        let hidden_size: i64 = num_heads * head_size;
+        let kv_hidden_size: i64 = kv_num_heads * head_size;
+        let mut test = new_tester();
+        test.add_attribute_int("num_heads", num_heads);
+        test.add_attribute_int("kv_num_heads", kv_num_heads);
+        test.add_input::<f32>(
+            &[batch_size as usize, sequence_length as usize, hidden_size as usize],
+            &vec![0.1; batch_size as usize * sequence_length as usize * hidden_size as usize],
+        );
+        test.add_input::<f32>(
+            &[batch_size as usize, sequence_length as usize, kv_hidden_size as usize],
+            &vec![0.1; batch_size as usize * sequence_length as usize * kv_hidden_size as usize],
+        );
+        test.add_input::<f32>(
+            &[batch_size as usize, sequence_length as usize, kv_hidden_size as usize],
+            &vec![0.1; batch_size as usize * sequence_length as usize * kv_hidden_size as usize],
+        );
+        test.add_optional_input_edge::<f32>();
+        test.add_optional_input_edge::<f32>();
+        test.add_input::<i32>(&[batch_size as usize], &[0]);
+        test.add_input::<i32>(&[1], &[1]);
+        test.add_optional_input_edge::<f32>();
+        test.add_optional_input_edge::<f32>();
+        test.add_optional_input_edge::<i64>();
+        test.add_optional_input_edge::<f32>();
+        test.add_optional_input_edge::<f32>();
+        test.add_optional_input_edge::<f32>();
+        test.add_optional_input_edge::<f32>();
+        test.add_input::<f32>(&[head_size as usize], &vec![1.0; head_size as usize]);
+        test.add_input::<f32>(&[head_size as usize], &vec![1.0; head_size as usize]);
+        test.add_output::<f32>(
+            &[batch_size as usize, sequence_length as usize, hidden_size as usize],
+            &vec![0.0; batch_size as usize * sequence_length as usize * hidden_size as usize],
+        );
+        test.add_output::<f32>(
+            &[
+                batch_size as usize,
+                kv_num_heads as usize,
+                sequence_length as usize,
+                head_size as usize,
+            ],
+            &vec![
+                0.0;
+                batch_size as usize
+                    * kv_num_heads as usize
+                    * sequence_length as usize
+                    * head_size as usize
+            ],
+        );
+        test.add_output::<f32>(
+            &[
+                batch_size as usize,
+                kv_num_heads as usize,
+                sequence_length as usize,
+                head_size as usize,
+            ],
+            &vec![
+                0.0;
+                batch_size as usize
+                    * kv_num_heads as usize
+                    * sequence_length as usize
+                    * head_size as usize
+            ],
+        );
+        test.run_expect_failure("q_norm_weight / k_norm_weight inputs are not supported");
+    });
 }
 
 // GroupQueryAttentionTest.NegativeSeqlensK_OOB
 #[test]
 fn negative_seqlens_k_oob() {
-    run_gqa_seqlens_k_test!(&[-5], 1, 1, 1, ExpectResult::Failure, "seqlens_k[0]", false, 0, None);
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(
+            &[-5],
+            1,
+            1,
+            1,
+            ExpectResult::Failure,
+            "seqlens_k[0]",
+            false,
+            0,
+            None
+        );
+    });
 }
 
 // GroupQueryAttentionTest.OversizedSeqlensK_OOB
 #[test]
 fn oversized_seqlens_k_oob() {
-    run_gqa_seqlens_k_test!(&[100], 1, 1, 1, ExpectResult::Failure, "seqlens_k[0]", false, 0, None);
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(
+            &[100],
+            1,
+            1,
+            1,
+            ExpectResult::Failure,
+            "seqlens_k[0]",
+            false,
+            0,
+            None
+        );
+    });
 }
 
 // GroupQueryAttentionTest.MultiBatchOneBadSeqlensK_OOB
 #[test]
 fn multi_batch_one_bad_seqlens_k_oob() {
-    run_gqa_seqlens_k_test!(
-        &[0, -3],
-        1,
-        2,
-        1,
-        ExpectResult::Failure,
-        "seqlens_k[1]",
-        false,
-        0,
-        None
-    );
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(
+            &[0, -3],
+            1,
+            2,
+            1,
+            ExpectResult::Failure,
+            "seqlens_k[1]",
+            false,
+            0,
+            None
+        );
+    });
 }
 
 // GroupQueryAttentionTest.BoundaryValidSeqlensK
 #[test]
 fn boundary_valid_seqlens_k() {
-    run_gqa_seqlens_k_test!(&[0], 1, 1, 1, ExpectResult::Success, "", false, 0, None);
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(&[0], 1, 1, 1, ExpectResult::Success, "", false, 0, None);
+    });
 }
 
 // GroupQueryAttentionTest.NegativeSeqlensKWithPast_OOB
 #[test]
 fn negative_seqlens_k_with_past_oob() {
-    run_gqa_seqlens_k_test!(&[-1], 2, 1, 1, ExpectResult::Failure, "seqlens_k[0]", true, 1, None);
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(
+            &[-1],
+            2,
+            1,
+            1,
+            ExpectResult::Failure,
+            "seqlens_k[0]",
+            true,
+            1,
+            None
+        );
+    });
 }
 
 // GroupQueryAttentionTest.BoundaryValidSeqlensKWithLargerPast
 #[test]
 fn boundary_valid_seqlens_k_with_larger_past() {
-    run_gqa_seqlens_k_test!(&[1], 2, 1, 1, ExpectResult::Success, "", true, 4, None);
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(&[1], 2, 1, 1, ExpectResult::Success, "", true, 4, None);
+    });
 }
 
 // GroupQueryAttentionTest.NonPromptSeqlensKUnderflow_OOB
 #[test]
 fn non_prompt_seqlens_k_underflow_oob() {
-    run_gqa_seqlens_k_test!(
-        &[1],
-        5,
-        1,
-        3,
-        ExpectResult::Failure,
-        "is too small for sequence_length",
-        true,
-        4,
-        None
-    );
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(
+            &[1],
+            5,
+            1,
+            3,
+            ExpectResult::Failure,
+            "is too small for sequence_length",
+            true,
+            4,
+            None
+        );
+    });
 }
 
 // GroupQueryAttentionTest.SeqlensKExceedsPastBuffer_OOBRead
 #[test]
 fn seqlens_k_exceeds_past_buffer_oob_read() {
-    run_gqa_seqlens_k_test!(
-        &[50],
-        100,
-        1,
-        1,
-        ExpectResult::Failure,
-        "exceeds the past buffer sequence length",
-        true,
-        2,
-        None
-    );
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(
+            &[50],
+            100,
+            1,
+            1,
+            ExpectResult::Failure,
+            "exceeds the past buffer sequence length",
+            true,
+            2,
+            None
+        );
+    });
 }
 
 // GroupQueryAttentionTest.SeqlensKExceedsEmptyPastBuffer_OOBRead
 #[test]
 fn seqlens_k_exceeds_empty_past_buffer_oob_read() {
-    run_gqa_seqlens_k_test!(
-        &[50],
-        100,
-        1,
-        1,
-        ExpectResult::Failure,
-        "exceeds the past buffer sequence length",
-        true,
-        0,
-        None
-    );
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(
+            &[50],
+            100,
+            1,
+            1,
+            ExpectResult::Failure,
+            "exceeds the past buffer sequence length",
+            true,
+            0,
+            None
+        );
+    });
 }
 
 // GroupQueryAttentionTest.Int32MaxSeqlensK_OOB
 #[test]
 fn int32_max_seqlens_k_oob() {
-    run_gqa_seqlens_k_test!(
-        &[i32::MAX],
-        1,
-        1,
-        1,
-        ExpectResult::Failure,
-        "seqlens_k[0]",
-        false,
-        0,
-        None
-    );
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(
+            &[i32::MAX],
+            1,
+            1,
+            1,
+            ExpectResult::Failure,
+            "seqlens_k[0]",
+            false,
+            0,
+            None
+        );
+    });
 }
 
 // GroupQueryAttentionTest.MaxBoundarySeqlensK
 #[test]
 fn max_boundary_seqlens_k() {
-    run_gqa_seqlens_k_test!(&[3], 4, 1, 1, ExpectResult::Success, "", true, 4, None);
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(&[3], 4, 1, 1, ExpectResult::Success, "", true, 4, None);
+    });
 }
 
 // GroupQueryAttentionTest.OffByOneSeqlensK_OOB
 #[test]
 fn off_by_one_seqlens_k_oob() {
-    run_gqa_seqlens_k_test!(&[4], 4, 1, 1, ExpectResult::Failure, "seqlens_k[0]", true, 4, None);
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(
+            &[4],
+            4,
+            1,
+            1,
+            ExpectResult::Failure,
+            "seqlens_k[0]",
+            true,
+            4,
+            None
+        );
+    });
 }
 
 // GroupQueryAttentionTest.TotalSeqLenZero
 #[test]
 fn total_seq_len_zero() {
-    run_gqa_seqlens_k_test!(
-        &[0],
-        0,
-        1,
-        1,
-        ExpectResult::Failure,
-        "total_sequence_length must be positive",
-        false,
-        0,
-        None
-    );
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(
+            &[0],
+            0,
+            1,
+            1,
+            ExpectResult::Failure,
+            "total_sequence_length must be positive",
+            false,
+            0,
+            None
+        );
+    });
 }
 
 // GroupQueryAttentionTest.TotalSeqLenNegative
 #[test]
 fn total_seq_len_negative() {
-    run_gqa_seqlens_k_test!(
-        &[0],
-        -5,
-        1,
-        1,
-        ExpectResult::Failure,
-        "total_sequence_length must be positive",
-        false,
-        0,
-        None
-    );
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(
+            &[0],
+            -5,
+            1,
+            1,
+            ExpectResult::Failure,
+            "total_sequence_length must be positive",
+            false,
+            0,
+            None
+        );
+    });
 }
 
 // GroupQueryAttentionTest.SeqlensKLegacy2DShape
 #[test]
 fn seqlens_k_legacy2_d_shape() {
-    run_gqa_seqlens_k_test!(&[0], 1, 1, 1, ExpectResult::Success, "", false, 0, Some(&[1, 1]));
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(&[0], 1, 1, 1, ExpectResult::Success, "", false, 0, Some(&[1, 1]));
+    });
 }
 
 // GroupQueryAttentionTest.SeqlensKLegacy2DShapeMultiBatch
 #[test]
 fn seqlens_k_legacy2_d_shape_multi_batch() {
-    run_gqa_seqlens_k_test!(&[0, 0], 1, 2, 1, ExpectResult::Success, "", false, 0, Some(&[2, 1]));
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(
+            &[0, 0],
+            1,
+            2,
+            1,
+            ExpectResult::Success,
+            "",
+            false,
+            0,
+            Some(&[2, 1])
+        );
+    });
 }
 
 // GroupQueryAttentionTest.SeqlensKLegacy2DShapeTrailingBatch
 #[test]
 fn seqlens_k_legacy2_d_shape_trailing_batch() {
-    run_gqa_seqlens_k_test!(&[0, 0], 1, 2, 1, ExpectResult::Success, "", false, 0, Some(&[1, 2]));
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(
+            &[0, 0],
+            1,
+            2,
+            1,
+            ExpectResult::Success,
+            "",
+            false,
+            0,
+            Some(&[1, 2])
+        );
+    });
 }
 
 // GroupQueryAttentionTest.SeqlensKInvalidFactoredShape
 #[test]
 fn seqlens_k_invalid_factored_shape() {
-    run_gqa_seqlens_k_test!(
-        &[0, 0, 0, 0],
-        1,
-        4,
-        1,
-        ExpectResult::Failure,
-        "seqlens_k has unexpected shape",
-        false,
-        0,
-        Some(&[2, 2])
-    );
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(
+            &[0, 0, 0, 0],
+            1,
+            4,
+            1,
+            ExpectResult::Failure,
+            "seqlens_k has unexpected shape",
+            false,
+            0,
+            Some(&[2, 2])
+        );
+    });
 }
 
 // GroupQueryAttentionTest.SeqlensKWrongLength
 #[test]
 fn seqlens_k_wrong_length() {
-    run_gqa_seqlens_k_test!(
-        &[0, 0],
-        1,
-        1,
-        1,
-        ExpectResult::Failure,
-        "seqlens_k must have batch_size",
-        false,
-        0,
-        Some(&[2])
-    );
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(
+            &[0, 0],
+            1,
+            1,
+            1,
+            ExpectResult::Failure,
+            "seqlens_k must have batch_size",
+            false,
+            0,
+            Some(&[2])
+        );
+    });
 }
 
 // GroupQueryAttentionTest.SeqlensKWrongElementCount2D
 #[test]
 fn seqlens_k_wrong_element_count2_d() {
-    run_gqa_seqlens_k_test!(
-        &[0, 0],
-        1,
-        1,
-        1,
-        ExpectResult::Failure,
-        "seqlens_k must have batch_size",
-        false,
-        0,
-        Some(&[2, 1])
-    );
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(
+            &[0, 0],
+            1,
+            1,
+            1,
+            ExpectResult::Failure,
+            "seqlens_k must have batch_size",
+            false,
+            0,
+            Some(&[2, 1])
+        );
+    });
 }
 
 // GroupQueryAttentionTest.SeqlensKScalarRejected
 #[test]
 fn seqlens_k_scalar_rejected() {
-    run_gqa_seqlens_k_test!(
-        &[0],
-        1,
-        1,
-        1,
-        ExpectResult::Failure,
-        "seqlens_k must be at least 1D",
-        false,
-        0,
-        Some(&[])
-    );
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(
+            &[0],
+            1,
+            1,
+            1,
+            ExpectResult::Failure,
+            "seqlens_k must be at least 1D",
+            false,
+            0,
+            Some(&[])
+        );
+    });
 }
 
 // GroupQueryAttentionTest.SharedKV_EmptyKV_WithPast_CPU
 #[test]
 fn shared_kv_empty_kv_with_past_cpu() {
-    let batch_size: i64 = 1;
-    let q_seq_len: i64 = 1;
-    let past_seq_len: i64 = 8;
-    let num_heads: i64 = 2;
-    let kv_num_heads: i64 = 1;
-    let head_size: i64 = 8;
-    let hidden_size: i64 = num_heads * head_size;
-    let mut query_data: Vec<f32> =
-        vec![0.0; batch_size as usize * q_seq_len as usize * hidden_size as usize];
-    let mut past_key_data: Vec<f32> = vec![
-        0.0;
-        batch_size as usize
-            * kv_num_heads as usize
-            * past_seq_len as usize
-            * head_size as usize
-    ];
-    let mut past_value_data: Vec<f32> = vec![
-        0.0;
-        batch_size as usize
-            * kv_num_heads as usize
-            * past_seq_len as usize
-            * head_size as usize
-    ];
-    for (i, value) in query_data.iter_mut().enumerate() {
-        *value = 0.1 * (i % 7 + 1) as f32;
-    }
-    for (i, value) in past_key_data.iter_mut().enumerate() {
-        *value = 0.2 * (i % 5 + 1) as f32;
-    }
-    for (i, value) in past_value_data.iter_mut().enumerate() {
-        *value = 0.3 * (i % 3 + 1) as f32;
-    }
-    let output = run_gqa_shared_kv!(
-        batch_size,
-        q_seq_len,
-        past_seq_len,
-        &query_data,
-        &past_key_data,
-        &past_value_data,
-        num_heads,
-        kv_num_heads,
-        head_size
-    );
-    let mut all_zero: bool = true;
-    for (i, &value) in output.iter().enumerate() {
-        assert!(!value.is_nan(), "NaN at index {}", i);
-        if value != 0.0 {
-            all_zero = false;
+    on_both_paths(|| {
+        let batch_size: i64 = 1;
+        let q_seq_len: i64 = 1;
+        let past_seq_len: i64 = 8;
+        let num_heads: i64 = 2;
+        let kv_num_heads: i64 = 1;
+        let head_size: i64 = 8;
+        let hidden_size: i64 = num_heads * head_size;
+        let mut query_data: Vec<f32> =
+            vec![0.0; batch_size as usize * q_seq_len as usize * hidden_size as usize];
+        let mut past_key_data: Vec<f32> = vec![
+            0.0;
+            batch_size as usize
+                * kv_num_heads as usize
+                * past_seq_len as usize
+                * head_size as usize
+        ];
+        let mut past_value_data: Vec<f32> = vec![
+            0.0;
+            batch_size as usize
+                * kv_num_heads as usize
+                * past_seq_len as usize
+                * head_size as usize
+        ];
+        for (i, value) in query_data.iter_mut().enumerate() {
+            *value = 0.1 * (i % 7 + 1) as f32;
         }
-    }
-    assert!(!all_zero, "Output should not be all zeros");
+        for (i, value) in past_key_data.iter_mut().enumerate() {
+            *value = 0.2 * (i % 5 + 1) as f32;
+        }
+        for (i, value) in past_value_data.iter_mut().enumerate() {
+            *value = 0.3 * (i % 3 + 1) as f32;
+        }
+        let output = run_gqa_shared_kv!(
+            batch_size,
+            q_seq_len,
+            past_seq_len,
+            &query_data,
+            &past_key_data,
+            &past_value_data,
+            num_heads,
+            kv_num_heads,
+            head_size
+        );
+        let mut all_zero: bool = true;
+        for (i, &value) in output.iter().enumerate() {
+            assert!(!value.is_nan(), "NaN at index {}", i);
+            if value != 0.0 {
+                all_zero = false;
+            }
+        }
+        assert!(!all_zero, "Output should not be all zeros");
+    });
 }
 
 // GroupQueryAttentionTest.SharedKV_EmptyKV_WithPast_Prompt_CPU
 #[test]
 fn shared_kv_empty_kv_with_past_prompt_cpu() {
-    let batch_size: i64 = 1;
-    let q_seq_len: i64 = 8;
-    let past_seq_len: i64 = 8;
-    let num_heads: i64 = 2;
-    let kv_num_heads: i64 = 1;
-    let head_size: i64 = 8;
-    let hidden_size: i64 = num_heads * head_size;
-    let mut query_data: Vec<f32> =
-        vec![0.0; batch_size as usize * q_seq_len as usize * hidden_size as usize];
-    let mut past_key_data: Vec<f32> = vec![
-        0.0;
-        batch_size as usize
-            * kv_num_heads as usize
-            * past_seq_len as usize
-            * head_size as usize
-    ];
-    let mut past_value_data: Vec<f32> = vec![
-        0.0;
-        batch_size as usize
-            * kv_num_heads as usize
-            * past_seq_len as usize
-            * head_size as usize
-    ];
-    for (i, value) in query_data.iter_mut().enumerate() {
-        *value = 0.1 * (i % 7 + 1) as f32;
-    }
-    for (i, value) in past_key_data.iter_mut().enumerate() {
-        *value = 0.2 * (i % 5 + 1) as f32;
-    }
-    for (i, value) in past_value_data.iter_mut().enumerate() {
-        *value = 0.3 * (i % 3 + 1) as f32;
-    }
-    let output = run_gqa_shared_kv!(
-        batch_size,
-        q_seq_len,
-        past_seq_len,
-        &query_data,
-        &past_key_data,
-        &past_value_data,
-        num_heads,
-        kv_num_heads,
-        head_size
-    );
-    let mut all_zero: bool = true;
-    for (i, &value) in output.iter().enumerate() {
-        assert!(!value.is_nan(), "NaN at index {}", i);
-        if value != 0.0 {
-            all_zero = false;
+    on_both_paths(|| {
+        let batch_size: i64 = 1;
+        let q_seq_len: i64 = 8;
+        let past_seq_len: i64 = 8;
+        let num_heads: i64 = 2;
+        let kv_num_heads: i64 = 1;
+        let head_size: i64 = 8;
+        let hidden_size: i64 = num_heads * head_size;
+        let mut query_data: Vec<f32> =
+            vec![0.0; batch_size as usize * q_seq_len as usize * hidden_size as usize];
+        let mut past_key_data: Vec<f32> = vec![
+            0.0;
+            batch_size as usize
+                * kv_num_heads as usize
+                * past_seq_len as usize
+                * head_size as usize
+        ];
+        let mut past_value_data: Vec<f32> = vec![
+            0.0;
+            batch_size as usize
+                * kv_num_heads as usize
+                * past_seq_len as usize
+                * head_size as usize
+        ];
+        for (i, value) in query_data.iter_mut().enumerate() {
+            *value = 0.1 * (i % 7 + 1) as f32;
         }
-    }
-    assert!(!all_zero, "Output should not be all zeros");
+        for (i, value) in past_key_data.iter_mut().enumerate() {
+            *value = 0.2 * (i % 5 + 1) as f32;
+        }
+        for (i, value) in past_value_data.iter_mut().enumerate() {
+            *value = 0.3 * (i % 3 + 1) as f32;
+        }
+        let output = run_gqa_shared_kv!(
+            batch_size,
+            q_seq_len,
+            past_seq_len,
+            &query_data,
+            &past_key_data,
+            &past_value_data,
+            num_heads,
+            kv_num_heads,
+            head_size
+        );
+        let mut all_zero: bool = true;
+        for (i, &value) in output.iter().enumerate() {
+            assert!(!value.is_nan(), "NaN at index {}", i);
+            if value != 0.0 {
+                all_zero = false;
+            }
+        }
+        assert!(!all_zero, "Output should not be all zeros");
+    });
 }
 
 // GroupQueryAttentionTest.SharedKV_EmptyKV_WithPast_LargeHeadSize_CPU
 #[test]
 fn shared_kv_empty_kv_with_past_large_head_size_cpu() {
-    let batch_size: i64 = 1;
-    let q_seq_len: i64 = 1;
-    let past_seq_len: i64 = 4;
-    let num_heads: i64 = 2;
-    let kv_num_heads: i64 = 1;
-    let head_size: i64 = 64;
-    let hidden_size: i64 = num_heads * head_size;
-    let mut query_data: Vec<f32> =
-        vec![0.0; batch_size as usize * q_seq_len as usize * hidden_size as usize];
-    let mut past_key_data: Vec<f32> = vec![
-        0.0;
-        batch_size as usize
-            * kv_num_heads as usize
-            * past_seq_len as usize
-            * head_size as usize
-    ];
-    let mut past_value_data: Vec<f32> = vec![
-        0.0;
-        batch_size as usize
-            * kv_num_heads as usize
-            * past_seq_len as usize
-            * head_size as usize
-    ];
-    for (i, value) in query_data.iter_mut().enumerate() {
-        *value = 0.1 * (i % 11 + 1) as f32;
-    }
-    for (i, value) in past_key_data.iter_mut().enumerate() {
-        *value = 0.2 * (i % 7 + 1) as f32;
-    }
-    for (i, value) in past_value_data.iter_mut().enumerate() {
-        *value = 0.3 * (i % 5 + 1) as f32;
-    }
-    let output = run_gqa_shared_kv!(
-        batch_size,
-        q_seq_len,
-        past_seq_len,
-        &query_data,
-        &past_key_data,
-        &past_value_data,
-        num_heads,
-        kv_num_heads,
-        head_size
-    );
-    let mut all_zero: bool = true;
-    for (i, &value) in output.iter().enumerate() {
-        assert!(!value.is_nan(), "NaN at index {}", i);
-        if value != 0.0 {
-            all_zero = false;
+    on_both_paths(|| {
+        let batch_size: i64 = 1;
+        let q_seq_len: i64 = 1;
+        let past_seq_len: i64 = 4;
+        let num_heads: i64 = 2;
+        let kv_num_heads: i64 = 1;
+        let head_size: i64 = 64;
+        let hidden_size: i64 = num_heads * head_size;
+        let mut query_data: Vec<f32> =
+            vec![0.0; batch_size as usize * q_seq_len as usize * hidden_size as usize];
+        let mut past_key_data: Vec<f32> = vec![
+            0.0;
+            batch_size as usize
+                * kv_num_heads as usize
+                * past_seq_len as usize
+                * head_size as usize
+        ];
+        let mut past_value_data: Vec<f32> = vec![
+            0.0;
+            batch_size as usize
+                * kv_num_heads as usize
+                * past_seq_len as usize
+                * head_size as usize
+        ];
+        for (i, value) in query_data.iter_mut().enumerate() {
+            *value = 0.1 * (i % 11 + 1) as f32;
         }
-    }
-    assert!(!all_zero, "Output should not be all zeros");
+        for (i, value) in past_key_data.iter_mut().enumerate() {
+            *value = 0.2 * (i % 7 + 1) as f32;
+        }
+        for (i, value) in past_value_data.iter_mut().enumerate() {
+            *value = 0.3 * (i % 5 + 1) as f32;
+        }
+        let output = run_gqa_shared_kv!(
+            batch_size,
+            q_seq_len,
+            past_seq_len,
+            &query_data,
+            &past_key_data,
+            &past_value_data,
+            num_heads,
+            kv_num_heads,
+            head_size
+        );
+        let mut all_zero: bool = true;
+        for (i, &value) in output.iter().enumerate() {
+            assert!(!value.is_nan(), "NaN at index {}", i);
+            if value != 0.0 {
+                all_zero = false;
+            }
+        }
+        assert!(!all_zero, "Output should not be all zeros");
+    });
 }
 
 // GroupQueryAttentionTest.SharedKV_EmptyKV_WithPast_GQARatio8_CPU
 #[test]
 fn shared_kv_empty_kv_with_past_gqa_ratio8_cpu() {
-    let batch_size: i64 = 1;
-    let q_seq_len: i64 = 1;
-    let past_seq_len: i64 = 4;
-    let num_heads: i64 = 8;
-    let kv_num_heads: i64 = 1;
-    let head_size: i64 = 16;
-    let hidden_size: i64 = num_heads * head_size;
-    let mut query_data: Vec<f32> =
-        vec![0.0; batch_size as usize * q_seq_len as usize * hidden_size as usize];
-    let mut past_key_data: Vec<f32> = vec![
-        0.0;
-        batch_size as usize
-            * kv_num_heads as usize
-            * past_seq_len as usize
-            * head_size as usize
-    ];
-    let mut past_value_data: Vec<f32> = vec![
-        0.0;
-        batch_size as usize
-            * kv_num_heads as usize
-            * past_seq_len as usize
-            * head_size as usize
-    ];
-    for (i, value) in query_data.iter_mut().enumerate() {
-        *value = 0.1 * (i % 13 + 1) as f32;
-    }
-    for (i, value) in past_key_data.iter_mut().enumerate() {
-        *value = 0.2 * (i % 7 + 1) as f32;
-    }
-    for (i, value) in past_value_data.iter_mut().enumerate() {
-        *value = 0.3 * (i % 5 + 1) as f32;
-    }
-    let output = run_gqa_shared_kv!(
-        batch_size,
-        q_seq_len,
-        past_seq_len,
-        &query_data,
-        &past_key_data,
-        &past_value_data,
-        num_heads,
-        kv_num_heads,
-        head_size
-    );
-    let mut all_zero: bool = true;
-    for (i, &value) in output.iter().enumerate() {
-        assert!(!value.is_nan(), "NaN at index {}", i);
-        if value != 0.0 {
-            all_zero = false;
+    on_both_paths(|| {
+        let batch_size: i64 = 1;
+        let q_seq_len: i64 = 1;
+        let past_seq_len: i64 = 4;
+        let num_heads: i64 = 8;
+        let kv_num_heads: i64 = 1;
+        let head_size: i64 = 16;
+        let hidden_size: i64 = num_heads * head_size;
+        let mut query_data: Vec<f32> =
+            vec![0.0; batch_size as usize * q_seq_len as usize * hidden_size as usize];
+        let mut past_key_data: Vec<f32> = vec![
+            0.0;
+            batch_size as usize
+                * kv_num_heads as usize
+                * past_seq_len as usize
+                * head_size as usize
+        ];
+        let mut past_value_data: Vec<f32> = vec![
+            0.0;
+            batch_size as usize
+                * kv_num_heads as usize
+                * past_seq_len as usize
+                * head_size as usize
+        ];
+        for (i, value) in query_data.iter_mut().enumerate() {
+            *value = 0.1 * (i % 13 + 1) as f32;
         }
-    }
-    assert!(!all_zero, "Output should not be all zeros");
+        for (i, value) in past_key_data.iter_mut().enumerate() {
+            *value = 0.2 * (i % 7 + 1) as f32;
+        }
+        for (i, value) in past_value_data.iter_mut().enumerate() {
+            *value = 0.3 * (i % 5 + 1) as f32;
+        }
+        let output = run_gqa_shared_kv!(
+            batch_size,
+            q_seq_len,
+            past_seq_len,
+            &query_data,
+            &past_key_data,
+            &past_value_data,
+            num_heads,
+            kv_num_heads,
+            head_size
+        );
+        let mut all_zero: bool = true;
+        for (i, &value) in output.iter().enumerate() {
+            assert!(!value.is_nan(), "NaN at index {}", i);
+            if value != 0.0 {
+                all_zero = false;
+            }
+        }
+        assert!(!all_zero, "Output should not be all zeros");
+    });
 }
 
 // GroupQueryAttentionTest.SharedKV_EmptyKV_WithPast_Batched_CPU
 #[test]
 fn shared_kv_empty_kv_with_past_batched_cpu() {
-    let batch_size: i64 = 2;
-    let q_seq_len: i64 = 1;
-    let past_seq_len: i64 = 4;
-    let num_heads: i64 = 2;
-    let kv_num_heads: i64 = 1;
-    let head_size: i64 = 8;
-    let hidden_size: i64 = num_heads * head_size;
-    let mut query_data: Vec<f32> =
-        vec![0.0; batch_size as usize * q_seq_len as usize * hidden_size as usize];
-    let mut past_key_data: Vec<f32> = vec![
-        0.0;
-        batch_size as usize
-            * kv_num_heads as usize
-            * past_seq_len as usize
-            * head_size as usize
-    ];
-    let mut past_value_data: Vec<f32> = vec![
-        0.0;
-        batch_size as usize
-            * kv_num_heads as usize
-            * past_seq_len as usize
-            * head_size as usize
-    ];
-    for (i, value) in query_data.iter_mut().enumerate() {
-        *value = 0.1 * (i % 7 + 1) as f32;
-    }
-    for (i, value) in past_key_data.iter_mut().enumerate() {
-        *value = 0.2 * (i % 5 + 1) as f32;
-    }
-    for (i, value) in past_value_data.iter_mut().enumerate() {
-        *value = 0.3 * (i % 3 + 1) as f32;
-    }
-    let output = run_gqa_shared_kv!(
-        batch_size,
-        q_seq_len,
-        past_seq_len,
-        &query_data,
-        &past_key_data,
-        &past_value_data,
-        num_heads,
-        kv_num_heads,
-        head_size
-    );
-    let mut all_zero: bool = true;
-    for (i, &value) in output.iter().enumerate() {
-        assert!(!value.is_nan(), "NaN at index {}", i);
-        if value != 0.0 {
-            all_zero = false;
+    on_both_paths(|| {
+        let batch_size: i64 = 2;
+        let q_seq_len: i64 = 1;
+        let past_seq_len: i64 = 4;
+        let num_heads: i64 = 2;
+        let kv_num_heads: i64 = 1;
+        let head_size: i64 = 8;
+        let hidden_size: i64 = num_heads * head_size;
+        let mut query_data: Vec<f32> =
+            vec![0.0; batch_size as usize * q_seq_len as usize * hidden_size as usize];
+        let mut past_key_data: Vec<f32> = vec![
+            0.0;
+            batch_size as usize
+                * kv_num_heads as usize
+                * past_seq_len as usize
+                * head_size as usize
+        ];
+        let mut past_value_data: Vec<f32> = vec![
+            0.0;
+            batch_size as usize
+                * kv_num_heads as usize
+                * past_seq_len as usize
+                * head_size as usize
+        ];
+        for (i, value) in query_data.iter_mut().enumerate() {
+            *value = 0.1 * (i % 7 + 1) as f32;
         }
-    }
-    assert!(!all_zero, "Output should not be all zeros");
+        for (i, value) in past_key_data.iter_mut().enumerate() {
+            *value = 0.2 * (i % 5 + 1) as f32;
+        }
+        for (i, value) in past_value_data.iter_mut().enumerate() {
+            *value = 0.3 * (i % 3 + 1) as f32;
+        }
+        let output = run_gqa_shared_kv!(
+            batch_size,
+            q_seq_len,
+            past_seq_len,
+            &query_data,
+            &past_key_data,
+            &past_value_data,
+            num_heads,
+            kv_num_heads,
+            head_size
+        );
+        let mut all_zero: bool = true;
+        for (i, &value) in output.iter().enumerate() {
+            assert!(!value.is_nan(), "NaN at index {}", i);
+            if value != 0.0 {
+                all_zero = false;
+            }
+        }
+        assert!(!all_zero, "Output should not be all zeros");
+    });
 }
 
 // GroupQueryAttentionTest.SharedKV_EmptyKV_NoPast_Rejected
 #[test]
 fn shared_kv_empty_kv_no_past_rejected() {
-    let batch_size: i64 = 1;
-    let sequence_length: i64 = 4;
-    let num_heads: i64 = 2;
-    let kv_num_heads: i64 = 1;
-    let head_size: i64 = 8;
-    let hidden_size: i64 = num_heads * head_size;
-    let kv_hidden_size: i64 = kv_num_heads * head_size;
-    let mut test = OpTester::with_domain("GroupQueryAttention", 1, ONNX_DOMAIN_CONTRIB);
-    test.add_attribute_int("num_heads", num_heads);
-    test.add_attribute_int("kv_num_heads", kv_num_heads);
-    test.add_input::<f32>(
-        &[batch_size as usize, sequence_length as usize, hidden_size as usize],
-        &vec![1.0; batch_size as usize * sequence_length as usize * hidden_size as usize],
-    );
-    test.add_input::<f32>(&[batch_size as usize, 0, kv_hidden_size as usize], &[]);
-    test.add_input::<f32>(&[batch_size as usize, 0, kv_hidden_size as usize], &[]);
-    test.add_optional_input_edge::<f32>();
-    test.add_optional_input_edge::<f32>();
-    test.add_input::<i32>(&[batch_size as usize], &[(sequence_length - 1) as i32]);
-    test.add_input::<i32>(&[1], &[sequence_length as i32]);
-    test.add_optional_input_edge::<f32>();
-    test.add_optional_input_edge::<f32>();
-    test.add_optional_input_edge::<i64>();
-    test.add_optional_input_edge::<f32>();
-    test.add_optional_input_edge::<f32>();
-    test.add_output::<f32>(
-        &[batch_size as usize, sequence_length as usize, hidden_size as usize],
-        &vec![0.0; batch_size as usize * sequence_length as usize * hidden_size as usize],
-    );
-    test.add_output::<f32>(
-        &[batch_size as usize, kv_num_heads as usize, sequence_length as usize, head_size as usize],
-        &vec![
-            0.0;
-            batch_size as usize
-                * kv_num_heads as usize
-                * sequence_length as usize
-                * head_size as usize
-        ],
-    );
-    test.add_output::<f32>(
-        &[batch_size as usize, kv_num_heads as usize, sequence_length as usize, head_size as usize],
-        &vec![
-            0.0;
-            batch_size as usize
-                * kv_num_heads as usize
-                * sequence_length as usize
-                * head_size as usize
-        ],
-    );
-    test.run_expect_failure("query and key must have the same sequence length");
+    on_both_paths(|| {
+        let batch_size: i64 = 1;
+        let sequence_length: i64 = 4;
+        let num_heads: i64 = 2;
+        let kv_num_heads: i64 = 1;
+        let head_size: i64 = 8;
+        let hidden_size: i64 = num_heads * head_size;
+        let kv_hidden_size: i64 = kv_num_heads * head_size;
+        let mut test = new_tester();
+        test.add_attribute_int("num_heads", num_heads);
+        test.add_attribute_int("kv_num_heads", kv_num_heads);
+        test.add_input::<f32>(
+            &[batch_size as usize, sequence_length as usize, hidden_size as usize],
+            &vec![1.0; batch_size as usize * sequence_length as usize * hidden_size as usize],
+        );
+        test.add_input::<f32>(&[batch_size as usize, 0, kv_hidden_size as usize], &[]);
+        test.add_input::<f32>(&[batch_size as usize, 0, kv_hidden_size as usize], &[]);
+        test.add_optional_input_edge::<f32>();
+        test.add_optional_input_edge::<f32>();
+        test.add_input::<i32>(&[batch_size as usize], &[(sequence_length - 1) as i32]);
+        test.add_input::<i32>(&[1], &[sequence_length as i32]);
+        test.add_optional_input_edge::<f32>();
+        test.add_optional_input_edge::<f32>();
+        test.add_optional_input_edge::<i64>();
+        test.add_optional_input_edge::<f32>();
+        test.add_optional_input_edge::<f32>();
+        test.add_output::<f32>(
+            &[batch_size as usize, sequence_length as usize, hidden_size as usize],
+            &vec![0.0; batch_size as usize * sequence_length as usize * hidden_size as usize],
+        );
+        test.add_output::<f32>(
+            &[
+                batch_size as usize,
+                kv_num_heads as usize,
+                sequence_length as usize,
+                head_size as usize,
+            ],
+            &vec![
+                0.0;
+                batch_size as usize
+                    * kv_num_heads as usize
+                    * sequence_length as usize
+                    * head_size as usize
+            ],
+        );
+        test.add_output::<f32>(
+            &[
+                batch_size as usize,
+                kv_num_heads as usize,
+                sequence_length as usize,
+                head_size as usize,
+            ],
+            &vec![
+                0.0;
+                batch_size as usize
+                    * kv_num_heads as usize
+                    * sequence_length as usize
+                    * head_size as usize
+            ],
+        );
+        test.run_expect_failure("query and key must have the same sequence length");
+    });
 }
 
 // GroupQueryAttentionTest.SharedKV_EmptyKV_WithPast_Rotary_CPU
 #[test]
 fn shared_kv_empty_kv_with_past_rotary_cpu() {
-    let batch_size: i64 = 1;
-    let q_seq_len: i64 = 1;
-    let past_seq_len: i64 = 8;
-    let num_heads: i64 = 2;
-    let kv_num_heads: i64 = 1;
-    let head_size: i64 = 16;
-    let hidden_size: i64 = num_heads * head_size;
-    let mut query_data: Vec<f32> =
-        vec![0.0; batch_size as usize * q_seq_len as usize * hidden_size as usize];
-    let mut past_key_data: Vec<f32> = vec![
-        0.0;
-        batch_size as usize
-            * kv_num_heads as usize
-            * past_seq_len as usize
-            * head_size as usize
-    ];
-    let mut past_value_data: Vec<f32> = vec![
-        0.0;
-        batch_size as usize
-            * kv_num_heads as usize
-            * past_seq_len as usize
-            * head_size as usize
-    ];
-    for (i, value) in query_data.iter_mut().enumerate() {
-        *value = 0.1 * (i % 7 + 1) as f32;
-    }
-    for (i, value) in past_key_data.iter_mut().enumerate() {
-        *value = 0.2 * (i % 5 + 1) as f32;
-    }
-    for (i, value) in past_value_data.iter_mut().enumerate() {
-        *value = 0.3 * (i % 3 + 1) as f32;
-    }
-    let output = run_gqa_shared_kv_with_rotary!(
-        batch_size,
-        q_seq_len,
-        past_seq_len,
-        &query_data,
-        &past_key_data,
-        &past_value_data,
-        num_heads,
-        kv_num_heads,
-        head_size
-    );
-    let output_no_rotary = run_gqa_shared_kv!(
-        batch_size,
-        q_seq_len,
-        past_seq_len,
-        &query_data,
-        &past_key_data,
-        &past_value_data,
-        num_heads,
-        kv_num_heads,
-        head_size
-    );
-    let mut all_zero: bool = true;
-    let mut differs_from_no_rotary: bool = false;
-    for (i, &value) in output.iter().enumerate() {
-        assert!(!value.is_nan(), "NaN at index {}", i);
-        if value != 0.0 {
-            all_zero = false;
+    on_both_paths(|| {
+        let batch_size: i64 = 1;
+        let q_seq_len: i64 = 1;
+        let past_seq_len: i64 = 8;
+        let num_heads: i64 = 2;
+        let kv_num_heads: i64 = 1;
+        let head_size: i64 = 16;
+        let hidden_size: i64 = num_heads * head_size;
+        let mut query_data: Vec<f32> =
+            vec![0.0; batch_size as usize * q_seq_len as usize * hidden_size as usize];
+        let mut past_key_data: Vec<f32> = vec![
+            0.0;
+            batch_size as usize
+                * kv_num_heads as usize
+                * past_seq_len as usize
+                * head_size as usize
+        ];
+        let mut past_value_data: Vec<f32> = vec![
+            0.0;
+            batch_size as usize
+                * kv_num_heads as usize
+                * past_seq_len as usize
+                * head_size as usize
+        ];
+        for (i, value) in query_data.iter_mut().enumerate() {
+            *value = 0.1 * (i % 7 + 1) as f32;
         }
-        if (value - output_no_rotary[i]).abs() > 1.0e-6 {
-            differs_from_no_rotary = true;
+        for (i, value) in past_key_data.iter_mut().enumerate() {
+            *value = 0.2 * (i % 5 + 1) as f32;
         }
-    }
-    assert!(!all_zero, "Output should not be all zeros");
-    assert!(differs_from_no_rotary, "Rotary output should differ from non-rotary output");
+        for (i, value) in past_value_data.iter_mut().enumerate() {
+            *value = 0.3 * (i % 3 + 1) as f32;
+        }
+        let output = run_gqa_shared_kv_with_rotary!(
+            batch_size,
+            q_seq_len,
+            past_seq_len,
+            &query_data,
+            &past_key_data,
+            &past_value_data,
+            num_heads,
+            kv_num_heads,
+            head_size
+        );
+        let output_no_rotary = run_gqa_shared_kv!(
+            batch_size,
+            q_seq_len,
+            past_seq_len,
+            &query_data,
+            &past_key_data,
+            &past_value_data,
+            num_heads,
+            kv_num_heads,
+            head_size
+        );
+        let mut all_zero: bool = true;
+        let mut differs_from_no_rotary: bool = false;
+        for (i, &value) in output.iter().enumerate() {
+            assert!(!value.is_nan(), "NaN at index {}", i);
+            if value != 0.0 {
+                all_zero = false;
+            }
+            if (value - output_no_rotary[i]).abs() > 1.0e-6 {
+                differs_from_no_rotary = true;
+            }
+        }
+        assert!(!all_zero, "Output should not be all zeros");
+        assert!(differs_from_no_rotary, "Rotary output should differ from non-rotary output");
+    });
 }
 
 // GroupQueryAttentionTest.QuantizedKV_MissingScale
 #[test]
 fn quantized_kv_missing_scale() {
-    let batch_size: i64 = 1;
-    let seq_len: i64 = 4;
-    let num_heads: i64 = 2;
-    let kv_num_heads: i64 = 1;
-    let head_size: i64 = 8;
-    let hidden_size: i64 = num_heads * head_size;
-    let kv_hidden_size: i64 = kv_num_heads * head_size;
-    let mut test = OpTester::with_domain("GroupQueryAttention", 1, ONNX_DOMAIN_CONTRIB);
-    test.add_attribute_int("num_heads", num_heads);
-    test.add_attribute_int("kv_num_heads", kv_num_heads);
-    test.add_attribute_string("k_quant_type", "PER_TENSOR");
-    test.add_attribute_string("v_quant_type", "PER_TENSOR");
-    test.add_attribute_int("kv_cache_bit_width", 8);
-    test.add_input::<f32>(
-        &[batch_size as usize, seq_len as usize, hidden_size as usize],
-        &vec![0.1; batch_size as usize * seq_len as usize * hidden_size as usize],
-    );
-    test.add_input::<f32>(
-        &[batch_size as usize, seq_len as usize, kv_hidden_size as usize],
-        &vec![0.1; batch_size as usize * seq_len as usize * kv_hidden_size as usize],
-    );
-    test.add_input::<f32>(
-        &[batch_size as usize, seq_len as usize, kv_hidden_size as usize],
-        &vec![0.1; batch_size as usize * seq_len as usize * kv_hidden_size as usize],
-    );
-    test.add_input::<i8>(
-        &[batch_size as usize, kv_num_heads as usize, seq_len as usize, head_size as usize],
-        &vec![
-            0;
-            batch_size as usize * kv_num_heads as usize * seq_len as usize * head_size as usize
-        ],
-    );
-    test.add_input::<i8>(
-        &[batch_size as usize, kv_num_heads as usize, seq_len as usize, head_size as usize],
-        &vec![
-            0;
-            batch_size as usize * kv_num_heads as usize * seq_len as usize * head_size as usize
-        ],
-    );
-    test.add_input::<i32>(&[batch_size as usize], &[seq_len as i32 - 1]);
-    test.add_input::<i32>(&[1], &[seq_len as i32]);
-    test.add_optional_input_edge::<f32>();
-    test.add_optional_input_edge::<f32>();
-    test.add_optional_input_edge::<i64>();
-    test.add_optional_input_edge::<f32>();
-    test.add_optional_input_edge::<f32>();
-    test.add_output::<f32>(
-        &[batch_size as usize, seq_len as usize, hidden_size as usize],
-        &vec![0.0; batch_size as usize * seq_len as usize * hidden_size as usize],
-    );
-    test.add_output::<i8>(
-        &[batch_size as usize, kv_num_heads as usize, seq_len as usize, head_size as usize],
-        &vec![
-            0;
-            batch_size as usize * kv_num_heads as usize * seq_len as usize * head_size as usize
-        ],
-    );
-    test.add_output::<i8>(
-        &[batch_size as usize, kv_num_heads as usize, seq_len as usize, head_size as usize],
-        &vec![
-            0;
-            batch_size as usize * kv_num_heads as usize * seq_len as usize * head_size as usize
-        ],
-    );
-    test.run_expect_failure("k_scale must be provided");
+    on_both_paths(|| {
+        let batch_size: i64 = 1;
+        let seq_len: i64 = 4;
+        let num_heads: i64 = 2;
+        let kv_num_heads: i64 = 1;
+        let head_size: i64 = 8;
+        let hidden_size: i64 = num_heads * head_size;
+        let kv_hidden_size: i64 = kv_num_heads * head_size;
+        let mut test = new_tester();
+        test.add_attribute_int("num_heads", num_heads);
+        test.add_attribute_int("kv_num_heads", kv_num_heads);
+        test.add_attribute_string("k_quant_type", "PER_TENSOR");
+        test.add_attribute_string("v_quant_type", "PER_TENSOR");
+        test.add_attribute_int("kv_cache_bit_width", 8);
+        test.add_input::<f32>(
+            &[batch_size as usize, seq_len as usize, hidden_size as usize],
+            &vec![0.1; batch_size as usize * seq_len as usize * hidden_size as usize],
+        );
+        test.add_input::<f32>(
+            &[batch_size as usize, seq_len as usize, kv_hidden_size as usize],
+            &vec![0.1; batch_size as usize * seq_len as usize * kv_hidden_size as usize],
+        );
+        test.add_input::<f32>(
+            &[batch_size as usize, seq_len as usize, kv_hidden_size as usize],
+            &vec![0.1; batch_size as usize * seq_len as usize * kv_hidden_size as usize],
+        );
+        test.add_input::<i8>(
+            &[batch_size as usize, kv_num_heads as usize, seq_len as usize, head_size as usize],
+            &vec![
+                0;
+                batch_size as usize
+                    * kv_num_heads as usize
+                    * seq_len as usize
+                    * head_size as usize
+            ],
+        );
+        test.add_input::<i8>(
+            &[batch_size as usize, kv_num_heads as usize, seq_len as usize, head_size as usize],
+            &vec![
+                0;
+                batch_size as usize
+                    * kv_num_heads as usize
+                    * seq_len as usize
+                    * head_size as usize
+            ],
+        );
+        test.add_input::<i32>(&[batch_size as usize], &[seq_len as i32 - 1]);
+        test.add_input::<i32>(&[1], &[seq_len as i32]);
+        test.add_optional_input_edge::<f32>();
+        test.add_optional_input_edge::<f32>();
+        test.add_optional_input_edge::<i64>();
+        test.add_optional_input_edge::<f32>();
+        test.add_optional_input_edge::<f32>();
+        test.add_output::<f32>(
+            &[batch_size as usize, seq_len as usize, hidden_size as usize],
+            &vec![0.0; batch_size as usize * seq_len as usize * hidden_size as usize],
+        );
+        test.add_output::<i8>(
+            &[batch_size as usize, kv_num_heads as usize, seq_len as usize, head_size as usize],
+            &vec![
+                0;
+                batch_size as usize
+                    * kv_num_heads as usize
+                    * seq_len as usize
+                    * head_size as usize
+            ],
+        );
+        test.add_output::<i8>(
+            &[batch_size as usize, kv_num_heads as usize, seq_len as usize, head_size as usize],
+            &vec![
+                0;
+                batch_size as usize
+                    * kv_num_heads as usize
+                    * seq_len as usize
+                    * head_size as usize
+            ],
+        );
+        test.run_expect_failure("k_scale must be provided");
+    });
 }
 
 // GroupQueryAttentionTest.SeqlensKExceedsCosCache_OOB
 #[test]
 fn seqlens_k_exceeds_cos_cache_oob() {
-    let num_heads: i64 = 1;
-    let kv_num_heads: i64 = 1;
-    let head_size: i64 = 16;
-    let hidden_size: i64 = num_heads * head_size;
-    let kv_hidden_size: i64 = kv_num_heads * head_size;
-    let rotary_half_dim: i64 = head_size / 2;
-    let cos_cache_max_seq: i64 = 4;
-    let past_seq_len: i64 = 16;
-    let seqlens_k_val: i64 = 10;
-    let total_seq_len: i64 = 4;
-    let mut test = OpTester::with_domain("GroupQueryAttention", 1, ONNX_DOMAIN_CONTRIB);
-    test.add_attribute_int("num_heads", num_heads);
-    test.add_attribute_int("kv_num_heads", kv_num_heads);
-    test.add_attribute_int("do_rotary", 1);
-    test.add_input::<f32>(&[1, 1, hidden_size as usize], &vec![1.0; hidden_size as usize]);
-    test.add_input::<f32>(&[1, 1, kv_hidden_size as usize], &vec![1.0; kv_hidden_size as usize]);
-    test.add_input::<f32>(&[1, 1, kv_hidden_size as usize], &vec![1.0; kv_hidden_size as usize]);
-    test.add_input::<f32>(
-        &[1, kv_num_heads as usize, past_seq_len as usize, head_size as usize],
-        &vec![0.5; kv_num_heads as usize * past_seq_len as usize * head_size as usize],
-    );
-    test.add_input::<f32>(
-        &[1, kv_num_heads as usize, past_seq_len as usize, head_size as usize],
-        &vec![0.5; kv_num_heads as usize * past_seq_len as usize * head_size as usize],
-    );
-    test.add_input::<i32>(&[1], &[seqlens_k_val as i32]);
-    test.add_input::<i32>(&[1], &[total_seq_len as i32]);
-    test.add_input::<f32>(
-        &[cos_cache_max_seq as usize, rotary_half_dim as usize],
-        &vec![1.0; cos_cache_max_seq as usize * rotary_half_dim as usize],
-    );
-    test.add_input::<f32>(
-        &[cos_cache_max_seq as usize, rotary_half_dim as usize],
-        &vec![0.0; cos_cache_max_seq as usize * rotary_half_dim as usize],
-    );
-    test.add_optional_input_edge::<i64>();
-    test.add_optional_input_edge::<f32>();
-    test.add_optional_input_edge::<f32>();
-    test.add_output::<f32>(&[1, 1, hidden_size as usize], &vec![0.0; hidden_size as usize]);
-    test.add_output::<f32>(
-        &[1, kv_num_heads as usize, past_seq_len as usize, head_size as usize],
-        &vec![0.0; kv_num_heads as usize * past_seq_len as usize * head_size as usize],
-    );
-    test.add_output::<f32>(
-        &[1, kv_num_heads as usize, past_seq_len as usize, head_size as usize],
-        &vec![0.0; kv_num_heads as usize * past_seq_len as usize * head_size as usize],
-    );
-    test.run_expect_failure("is out of range for rotary cache dimension 0");
+    on_both_paths(|| {
+        let num_heads: i64 = 1;
+        let kv_num_heads: i64 = 1;
+        let head_size: i64 = 16;
+        let hidden_size: i64 = num_heads * head_size;
+        let kv_hidden_size: i64 = kv_num_heads * head_size;
+        let rotary_half_dim: i64 = head_size / 2;
+        let cos_cache_max_seq: i64 = 4;
+        let past_seq_len: i64 = 16;
+        let seqlens_k_val: i64 = 10;
+        let total_seq_len: i64 = 4;
+        let mut test = new_tester();
+        test.add_attribute_int("num_heads", num_heads);
+        test.add_attribute_int("kv_num_heads", kv_num_heads);
+        test.add_attribute_int("do_rotary", 1);
+        test.add_input::<f32>(&[1, 1, hidden_size as usize], &vec![1.0; hidden_size as usize]);
+        test.add_input::<f32>(
+            &[1, 1, kv_hidden_size as usize],
+            &vec![1.0; kv_hidden_size as usize],
+        );
+        test.add_input::<f32>(
+            &[1, 1, kv_hidden_size as usize],
+            &vec![1.0; kv_hidden_size as usize],
+        );
+        test.add_input::<f32>(
+            &[1, kv_num_heads as usize, past_seq_len as usize, head_size as usize],
+            &vec![0.5; kv_num_heads as usize * past_seq_len as usize * head_size as usize],
+        );
+        test.add_input::<f32>(
+            &[1, kv_num_heads as usize, past_seq_len as usize, head_size as usize],
+            &vec![0.5; kv_num_heads as usize * past_seq_len as usize * head_size as usize],
+        );
+        test.add_input::<i32>(&[1], &[seqlens_k_val as i32]);
+        test.add_input::<i32>(&[1], &[total_seq_len as i32]);
+        test.add_input::<f32>(
+            &[cos_cache_max_seq as usize, rotary_half_dim as usize],
+            &vec![1.0; cos_cache_max_seq as usize * rotary_half_dim as usize],
+        );
+        test.add_input::<f32>(
+            &[cos_cache_max_seq as usize, rotary_half_dim as usize],
+            &vec![0.0; cos_cache_max_seq as usize * rotary_half_dim as usize],
+        );
+        test.add_optional_input_edge::<i64>();
+        test.add_optional_input_edge::<f32>();
+        test.add_optional_input_edge::<f32>();
+        test.add_output::<f32>(&[1, 1, hidden_size as usize], &vec![0.0; hidden_size as usize]);
+        test.add_output::<f32>(
+            &[1, kv_num_heads as usize, past_seq_len as usize, head_size as usize],
+            &vec![0.0; kv_num_heads as usize * past_seq_len as usize * head_size as usize],
+        );
+        test.add_output::<f32>(
+            &[1, kv_num_heads as usize, past_seq_len as usize, head_size as usize],
+            &vec![0.0; kv_num_heads as usize * past_seq_len as usize * head_size as usize],
+        );
+        test.run_expect_failure("is out of range for rotary cache dimension 0");
+    });
 }
 
 // GroupQueryAttentionTest.SeqlensKWithinCosCache_Rotary
 #[test]
 fn seqlens_k_within_cos_cache_rotary() {
-    let num_heads: i64 = 1;
-    let kv_num_heads: i64 = 1;
-    let head_size: i64 = 16;
-    let hidden_size: i64 = num_heads * head_size;
-    let kv_hidden_size: i64 = kv_num_heads * head_size;
-    let rotary_half_dim: i64 = head_size / 2;
-    let cos_cache_max_seq: i64 = 16;
-    let past_seq_len: i64 = 16;
-    let seqlens_k_val: i64 = 3;
-    let total_seq_len: i64 = 4;
-    let mut test = OpTester::with_domain("GroupQueryAttention", 1, ONNX_DOMAIN_CONTRIB);
-    test.add_attribute_int("num_heads", num_heads);
-    test.add_attribute_int("kv_num_heads", kv_num_heads);
-    test.add_attribute_int("do_rotary", 1);
-    test.add_input::<f32>(&[1, 1, hidden_size as usize], &vec![1.0; hidden_size as usize]);
-    test.add_input::<f32>(&[1, 1, kv_hidden_size as usize], &vec![1.0; kv_hidden_size as usize]);
-    test.add_input::<f32>(&[1, 1, kv_hidden_size as usize], &vec![1.0; kv_hidden_size as usize]);
-    test.add_input::<f32>(
-        &[1, kv_num_heads as usize, past_seq_len as usize, head_size as usize],
-        &vec![0.5; kv_num_heads as usize * past_seq_len as usize * head_size as usize],
-    );
-    test.add_input::<f32>(
-        &[1, kv_num_heads as usize, past_seq_len as usize, head_size as usize],
-        &vec![0.5; kv_num_heads as usize * past_seq_len as usize * head_size as usize],
-    );
-    test.add_input::<i32>(&[1], &[seqlens_k_val as i32]);
-    test.add_input::<i32>(&[1], &[total_seq_len as i32]);
-    test.add_input::<f32>(
-        &[cos_cache_max_seq as usize, rotary_half_dim as usize],
-        &vec![1.0; cos_cache_max_seq as usize * rotary_half_dim as usize],
-    );
-    test.add_input::<f32>(
-        &[cos_cache_max_seq as usize, rotary_half_dim as usize],
-        &vec![0.0; cos_cache_max_seq as usize * rotary_half_dim as usize],
-    );
-    test.add_optional_input_edge::<i64>();
-    test.add_optional_input_edge::<f32>();
-    test.add_optional_input_edge::<f32>();
-    test.add_output::<f32>(&[1, 1, hidden_size as usize], &vec![0.0; hidden_size as usize]);
-    test.add_output::<f32>(
-        &[1, kv_num_heads as usize, past_seq_len as usize, head_size as usize],
-        &vec![0.0; kv_num_heads as usize * past_seq_len as usize * head_size as usize],
-    );
-    test.add_output::<f32>(
-        &[1, kv_num_heads as usize, past_seq_len as usize, head_size as usize],
-        &vec![0.0; kv_num_heads as usize * past_seq_len as usize * head_size as usize],
-    );
-    test.set_output_abs_err(1000000.0);
-    test.run();
+    on_both_paths(|| {
+        let num_heads: i64 = 1;
+        let kv_num_heads: i64 = 1;
+        let head_size: i64 = 16;
+        let hidden_size: i64 = num_heads * head_size;
+        let kv_hidden_size: i64 = kv_num_heads * head_size;
+        let rotary_half_dim: i64 = head_size / 2;
+        let cos_cache_max_seq: i64 = 16;
+        let past_seq_len: i64 = 16;
+        let seqlens_k_val: i64 = 3;
+        let total_seq_len: i64 = 4;
+        let mut test = new_tester();
+        test.add_attribute_int("num_heads", num_heads);
+        test.add_attribute_int("kv_num_heads", kv_num_heads);
+        test.add_attribute_int("do_rotary", 1);
+        test.add_input::<f32>(&[1, 1, hidden_size as usize], &vec![1.0; hidden_size as usize]);
+        test.add_input::<f32>(
+            &[1, 1, kv_hidden_size as usize],
+            &vec![1.0; kv_hidden_size as usize],
+        );
+        test.add_input::<f32>(
+            &[1, 1, kv_hidden_size as usize],
+            &vec![1.0; kv_hidden_size as usize],
+        );
+        test.add_input::<f32>(
+            &[1, kv_num_heads as usize, past_seq_len as usize, head_size as usize],
+            &vec![0.5; kv_num_heads as usize * past_seq_len as usize * head_size as usize],
+        );
+        test.add_input::<f32>(
+            &[1, kv_num_heads as usize, past_seq_len as usize, head_size as usize],
+            &vec![0.5; kv_num_heads as usize * past_seq_len as usize * head_size as usize],
+        );
+        test.add_input::<i32>(&[1], &[seqlens_k_val as i32]);
+        test.add_input::<i32>(&[1], &[total_seq_len as i32]);
+        test.add_input::<f32>(
+            &[cos_cache_max_seq as usize, rotary_half_dim as usize],
+            &vec![1.0; cos_cache_max_seq as usize * rotary_half_dim as usize],
+        );
+        test.add_input::<f32>(
+            &[cos_cache_max_seq as usize, rotary_half_dim as usize],
+            &vec![0.0; cos_cache_max_seq as usize * rotary_half_dim as usize],
+        );
+        test.add_optional_input_edge::<i64>();
+        test.add_optional_input_edge::<f32>();
+        test.add_optional_input_edge::<f32>();
+        test.add_output::<f32>(&[1, 1, hidden_size as usize], &vec![0.0; hidden_size as usize]);
+        test.add_output::<f32>(
+            &[1, kv_num_heads as usize, past_seq_len as usize, head_size as usize],
+            &vec![0.0; kv_num_heads as usize * past_seq_len as usize * head_size as usize],
+        );
+        test.add_output::<f32>(
+            &[1, kv_num_heads as usize, past_seq_len as usize, head_size as usize],
+            &vec![0.0; kv_num_heads as usize * past_seq_len as usize * head_size as usize],
+        );
+        test.set_output_abs_err(1000000.0);
+        test.run();
+    });
 }
 
 // GroupQueryAttentionTest.SeqlensKExceedsCosCache_MultiBatch
 #[test]
 fn seqlens_k_exceeds_cos_cache_multi_batch() {
-    let num_heads: i64 = 1;
-    let kv_num_heads: i64 = 1;
-    let head_size: i64 = 16;
-    let hidden_size: i64 = num_heads * head_size;
-    let kv_hidden_size: i64 = kv_num_heads * head_size;
-    let rotary_half_dim: i64 = head_size / 2;
-    let cos_cache_max_seq: i64 = 4;
-    let past_seq_len: i64 = 16;
-    let total_seq_len: i64 = 4;
-    let batch_size: i64 = 2;
-    let mut test = OpTester::with_domain("GroupQueryAttention", 1, ONNX_DOMAIN_CONTRIB);
-    test.add_attribute_int("num_heads", num_heads);
-    test.add_attribute_int("kv_num_heads", kv_num_heads);
-    test.add_attribute_int("do_rotary", 1);
-    test.add_input::<f32>(
-        &[batch_size as usize, 1, hidden_size as usize],
-        &vec![1.0; batch_size as usize * hidden_size as usize],
-    );
-    test.add_input::<f32>(
-        &[batch_size as usize, 1, kv_hidden_size as usize],
-        &vec![1.0; batch_size as usize * kv_hidden_size as usize],
-    );
-    test.add_input::<f32>(
-        &[batch_size as usize, 1, kv_hidden_size as usize],
-        &vec![1.0; batch_size as usize * kv_hidden_size as usize],
-    );
-    test.add_input::<f32>(
-        &[batch_size as usize, kv_num_heads as usize, past_seq_len as usize, head_size as usize],
-        &vec![
-            0.5;
-            batch_size as usize
-                * kv_num_heads as usize
-                * past_seq_len as usize
-                * head_size as usize
-        ],
-    );
-    test.add_input::<f32>(
-        &[batch_size as usize, kv_num_heads as usize, past_seq_len as usize, head_size as usize],
-        &vec![
-            0.5;
-            batch_size as usize
-                * kv_num_heads as usize
-                * past_seq_len as usize
-                * head_size as usize
-        ],
-    );
-    test.add_input::<i32>(&[batch_size as usize], &[3, 10]);
-    test.add_input::<i32>(&[1], &[total_seq_len as i32]);
-    test.add_input::<f32>(
-        &[cos_cache_max_seq as usize, rotary_half_dim as usize],
-        &vec![1.0; cos_cache_max_seq as usize * rotary_half_dim as usize],
-    );
-    test.add_input::<f32>(
-        &[cos_cache_max_seq as usize, rotary_half_dim as usize],
-        &vec![0.0; cos_cache_max_seq as usize * rotary_half_dim as usize],
-    );
-    test.add_optional_input_edge::<i64>();
-    test.add_optional_input_edge::<f32>();
-    test.add_optional_input_edge::<f32>();
-    test.add_output::<f32>(
-        &[batch_size as usize, 1, hidden_size as usize],
-        &vec![0.0; batch_size as usize * hidden_size as usize],
-    );
-    test.add_output::<f32>(
-        &[batch_size as usize, kv_num_heads as usize, past_seq_len as usize, head_size as usize],
-        &vec![
-            0.0;
-            batch_size as usize
-                * kv_num_heads as usize
-                * past_seq_len as usize
-                * head_size as usize
-        ],
-    );
-    test.add_output::<f32>(
-        &[batch_size as usize, kv_num_heads as usize, past_seq_len as usize, head_size as usize],
-        &vec![
-            0.0;
-            batch_size as usize
-                * kv_num_heads as usize
-                * past_seq_len as usize
-                * head_size as usize
-        ],
-    );
-    test.run_expect_failure("seqlens_k[1] = 10");
+    on_both_paths(|| {
+        let num_heads: i64 = 1;
+        let kv_num_heads: i64 = 1;
+        let head_size: i64 = 16;
+        let hidden_size: i64 = num_heads * head_size;
+        let kv_hidden_size: i64 = kv_num_heads * head_size;
+        let rotary_half_dim: i64 = head_size / 2;
+        let cos_cache_max_seq: i64 = 4;
+        let past_seq_len: i64 = 16;
+        let total_seq_len: i64 = 4;
+        let batch_size: i64 = 2;
+        let mut test = new_tester();
+        test.add_attribute_int("num_heads", num_heads);
+        test.add_attribute_int("kv_num_heads", kv_num_heads);
+        test.add_attribute_int("do_rotary", 1);
+        test.add_input::<f32>(
+            &[batch_size as usize, 1, hidden_size as usize],
+            &vec![1.0; batch_size as usize * hidden_size as usize],
+        );
+        test.add_input::<f32>(
+            &[batch_size as usize, 1, kv_hidden_size as usize],
+            &vec![1.0; batch_size as usize * kv_hidden_size as usize],
+        );
+        test.add_input::<f32>(
+            &[batch_size as usize, 1, kv_hidden_size as usize],
+            &vec![1.0; batch_size as usize * kv_hidden_size as usize],
+        );
+        test.add_input::<f32>(
+            &[
+                batch_size as usize,
+                kv_num_heads as usize,
+                past_seq_len as usize,
+                head_size as usize,
+            ],
+            &vec![
+                0.5;
+                batch_size as usize
+                    * kv_num_heads as usize
+                    * past_seq_len as usize
+                    * head_size as usize
+            ],
+        );
+        test.add_input::<f32>(
+            &[
+                batch_size as usize,
+                kv_num_heads as usize,
+                past_seq_len as usize,
+                head_size as usize,
+            ],
+            &vec![
+                0.5;
+                batch_size as usize
+                    * kv_num_heads as usize
+                    * past_seq_len as usize
+                    * head_size as usize
+            ],
+        );
+        test.add_input::<i32>(&[batch_size as usize], &[3, 10]);
+        test.add_input::<i32>(&[1], &[total_seq_len as i32]);
+        test.add_input::<f32>(
+            &[cos_cache_max_seq as usize, rotary_half_dim as usize],
+            &vec![1.0; cos_cache_max_seq as usize * rotary_half_dim as usize],
+        );
+        test.add_input::<f32>(
+            &[cos_cache_max_seq as usize, rotary_half_dim as usize],
+            &vec![0.0; cos_cache_max_seq as usize * rotary_half_dim as usize],
+        );
+        test.add_optional_input_edge::<i64>();
+        test.add_optional_input_edge::<f32>();
+        test.add_optional_input_edge::<f32>();
+        test.add_output::<f32>(
+            &[batch_size as usize, 1, hidden_size as usize],
+            &vec![0.0; batch_size as usize * hidden_size as usize],
+        );
+        test.add_output::<f32>(
+            &[
+                batch_size as usize,
+                kv_num_heads as usize,
+                past_seq_len as usize,
+                head_size as usize,
+            ],
+            &vec![
+                0.0;
+                batch_size as usize
+                    * kv_num_heads as usize
+                    * past_seq_len as usize
+                    * head_size as usize
+            ],
+        );
+        test.add_output::<f32>(
+            &[
+                batch_size as usize,
+                kv_num_heads as usize,
+                past_seq_len as usize,
+                head_size as usize,
+            ],
+            &vec![
+                0.0;
+                batch_size as usize
+                    * kv_num_heads as usize
+                    * past_seq_len as usize
+                    * head_size as usize
+            ],
+        );
+        test.run_expect_failure("seqlens_k[1] = 10");
+    });
 }
 
 // GroupQueryAttentionTest.BatchedRightPaddedRotaryPrefill_CPU
 #[test]
 fn batched_right_padded_rotary_prefill_cpu() {
-    run_batched_right_padded_rotary_prefill_for_ep(&[4, 2, 6], false);
+    on_both_paths(|| {
+        run_batched_right_padded_rotary_prefill_for_ep(&[4, 2, 6], false);
+    });
 }
 
 /// The original's `FillBatchedRightPaddedPackedQKV`: packed `[Q, K, V]` tokens of values of order 1 at the real

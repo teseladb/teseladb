@@ -57,6 +57,8 @@ mod attention_tests;
 #[cfg(test)]
 mod embed_layer_norm_tests;
 #[cfg(test)]
+mod group_query_attention_flash_tests;
+#[cfg(test)]
 mod group_query_attention_tests;
 #[cfg(test)]
 mod linear_attention_tests;
