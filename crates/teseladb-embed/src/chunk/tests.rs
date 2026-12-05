@@ -375,7 +375,7 @@ fn array_gives_one_passage_per_string_with_its_index() {
     let c = spec(Strategy::Array).resolve(None).unwrap();
     let long = words(1_000);
     let items = [Some("uno dos"), None, Some(""), Some("tres"), Some(long.as_str())];
-    let out = chunk_array(items, &c);
+    let out = chunk_array(items);
     assert_eq!(
         out.passages,
         vec![
@@ -385,8 +385,11 @@ fn array_gives_one_passage_per_string_with_its_index() {
             Passage { ordinal: 4, start: 0, end: long.len() },
         ]
     );
-    assert!(chunk_array(std::iter::empty(), &c).passages.is_empty());
-    assert!(chunk_array([None, None], &c).passages.is_empty());
+    assert!(chunk_array(std::iter::empty()).passages.is_empty());
+    assert!(chunk_array([None, None]).passages.is_empty());
+    // The cap of passages per document holds for arrays too.
+    let many = chunk_array(std::iter::repeat_n(Some("x"), MAX_PASSAGES_PER_DOCUMENT + 3));
+    assert_eq!((many.passages.len(), many.dropped), (MAX_PASSAGES_PER_DOCUMENT, 3));
     // A plain string under `array` is one element.
     assert_eq!(chunk("uno dos", &c), vec![Passage { ordinal: 0, start: 0, end: 7 }]);
 }
