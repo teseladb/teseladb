@@ -136,6 +136,8 @@ crates/teseladb-infer-ops/src/contrib/encoder/mrotary_embedding.rs
 crates/teseladb-infer-ops/src/contrib/encoder/mrotary_embedding_tests.rs
 crates/teseladb-infer-ops/src/contrib/encoder/rotary_embedding.rs
 crates/teseladb-infer-ops/src/contrib/encoder/rotary_embedding_tests.rs
+crates/teseladb-infer-ops/src/contrib/encoder/simplified_layer_norm.rs
+crates/teseladb-infer-ops/src/contrib/encoder/simplified_layer_norm_tests.rs
 crates/teseladb-infer-ops/src/contrib/encoder/skip_layer_norm.rs
 crates/teseladb-infer-ops/src/contrib/encoder/skip_layer_norm_tests.rs
 crates/teseladb-infer-ops/src/math/binary/broadcast.rs
