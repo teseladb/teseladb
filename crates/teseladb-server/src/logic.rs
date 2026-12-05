@@ -1605,6 +1605,19 @@ impl NodeLogic {
                 };
                 let _ = reply.send(a);
             }
+            CatalogReq::EmbedCatalog(tenant) => {
+                use crate::embed_catalog::{INFERENCE_THREADS, chunker_version, of};
+                let a = match self.group0() {
+                    Some(sm) if sm.bootstrapped() => CatalogAnswer::EmbedCatalog(Box::new(of(
+                        &sm.embedding_models,
+                        tenant,
+                        chunker_version(),
+                        INFERENCE_THREADS,
+                    ))),
+                    Some(_) | None => CatalogAnswer::Unavailable,
+                };
+                let _ = reply.send(a);
+            }
             CatalogReq::Principal { kind, db, name } => {
                 let a = match self.group0() {
                     Some(sm) if sm.bootstrapped() => CatalogAnswer::Principals(
@@ -3163,6 +3176,23 @@ mod tests {
         c.logic(2).inference = carries.clone();
         c.run_until(|c| announced(c, 2, &carries));
         c.run_until(|c| in_catalog(c) == Some(ModelState::Ready));
+        // 026 T102 (FR-017, FR-030): the search index commands of node 2 check against this catalog, with the pin
+        // of the model at node 2's chunker version, none while its binary runs no chunker.
+        c.run_until(|c| c.logic(2).group0().and_then(|sm| sm.embedding_models.get(&key)).is_some());
+        let (tx, rx) = channel();
+        let now = c.now;
+        c.logic(2).on_message(NodeMsg::Catalog(CatalogReq::EmbedCatalog(0), tx), now);
+        let Ok(crate::catalog_ops::CatalogAnswer::EmbedCatalog(seen)) = rx.try_recv() else {
+            panic!("node 2 answers with its copy")
+        };
+        assert_eq!(seen.models.len(), 1);
+        assert_eq!((seen.models[0].name.as_str(), seen.models[0].state), (name, ModelState::Ready));
+        let pins: Vec<_> = crate::embed_catalog::chunker_version()
+            .map(|v| teseladb_meta::indexes::SearchModelPin::of(&entry, v))
+            .into_iter()
+            .collect();
+        assert_eq!(seen.pins, pins);
+        assert!(!seen.provider_configured && !seen.inference_threads);
         let own = Group0Command::SetNodeInference {
             node: NodeId(2),
             inference: Box::new(carries.clone()),
@@ -3515,6 +3545,7 @@ mod tests {
             CatalogReq::Settings,
             CatalogReq::Indexes(1),
             CatalogReq::SearchIndexes(1),
+            CatalogReq::EmbedCatalog(0),
             CatalogReq::Principal { kind: user, db: "admin".into(), name: "u".into() },
             CatalogReq::Principals { kind: user, db: None },
             CatalogReq::Config("shards".into()),

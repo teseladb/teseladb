@@ -720,6 +720,7 @@ impl ServerBackend {
                     | CatalogAnswer::Settings(_)
                     | CatalogAnswer::Indexes(..)
                     | CatalogAnswer::SearchIndexes(_)
+                    | CatalogAnswer::EmbedCatalog(_)
                     | CatalogAnswer::Principals(_)
                     | CatalogAnswer::Documents(_)
                     | CatalogAnswer::Dump(_)
@@ -2456,6 +2457,24 @@ impl Backend for ServerBackend {
             let ask = |tx| NodeMsg::Catalog(CatalogReq::SearchIndexes(collection), tx);
             if let Some(CatalogAnswer::SearchIndexes(all)) = self.ask(0, ask, until) {
                 return Ok(all);
+            }
+            if Instant::now() >= until {
+                return Err(catalog_gave_up(self.max_until, false));
+            }
+            wait::sleep(RETRY_PAUSE);
+        }
+    }
+
+    fn embed_catalog(
+        &mut self,
+        tenant: u32,
+    ) -> Result<teseladb_wire::commands::search_indexes::EmbedCatalog, CommandError> {
+        // Core 0 builds it from its copy of Group 0's catalog of models (026 FR-017, FR-030).
+        let until = self.until();
+        loop {
+            let ask = |tx| NodeMsg::Catalog(CatalogReq::EmbedCatalog(tenant), tx);
+            if let Some(CatalogAnswer::EmbedCatalog(catalog)) = self.ask(0, ask, until) {
+                return Ok(*catalog);
             }
             if Instant::now() >= until {
                 return Err(catalog_gave_up(self.max_until, false));

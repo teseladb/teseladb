@@ -926,10 +926,14 @@ pub trait Backend {
     fn tenant_state(&mut self, _tenant: u32) -> Option<teseladb_meta::tenants::TenantState> {
         None
     }
-    /// The embedding models the running command's tenant sees, with whether it has a provider
-    /// and whether the cluster has inference threads (026 FR-030); the search index commands
-    /// check the automatic embedding fields against it. A backend without a catalog has none.
-    fn embed_catalog(&mut self) -> Result<search_indexes::EmbedCatalog, CommandError> {
+    /// The embedding models tenant `tenant` sees, with whether it has a provider, whether the
+    /// cluster has inference threads and what an index of each model of the cluster pins (026
+    /// FR-017, FR-030); the search index commands check the automatic embedding fields against
+    /// it. A backend without a catalog has none.
+    fn embed_catalog(
+        &mut self,
+        _tenant: u32,
+    ) -> Result<search_indexes::EmbedCatalog, CommandError> {
         Ok(search_indexes::EmbedCatalog::default())
     }
     /// The vector of the query text `query` of `$vectorSearch` over automatic embedding field

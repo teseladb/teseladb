@@ -1963,6 +1963,21 @@ impl Backend for TxnBackend<'_> {
         self.inner.search_indexes(collection)
     }
 
+    fn embed_catalog(
+        &mut self,
+        tenant: u32,
+    ) -> Result<super::search_indexes::EmbedCatalog, CommandError> {
+        self.inner.embed_catalog(tenant)
+    }
+
+    fn embed_query(
+        &mut self,
+        field: &teseladb_search::definition::AutoEmbedField,
+        query: &teseladb_search::query::vector_search::QueryText,
+    ) -> Result<Vec<f32>, CommandError> {
+        self.inner.embed_query(field, query)
+    }
+
     fn voters(&mut self, start: &[u8], end: &[u8]) -> Result<usize, CommandError> {
         self.inner.voters(start, end)
     }

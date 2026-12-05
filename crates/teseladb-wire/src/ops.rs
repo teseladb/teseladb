@@ -857,6 +857,21 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.call(|b| b.search_indexes(collection))
     }
 
+    fn embed_catalog(
+        &mut self,
+        tenant: u32,
+    ) -> Result<crate::commands::search_indexes::EmbedCatalog, CommandError> {
+        self.call(|b| b.embed_catalog(tenant))
+    }
+
+    fn embed_query(
+        &mut self,
+        field: &teseladb_search::definition::AutoEmbedField,
+        query: &teseladb_search::query::vector_search::QueryText,
+    ) -> Result<Vec<f32>, CommandError> {
+        self.call(|b| b.embed_query(field, query))
+    }
+
     fn voters(&mut self, start: &[u8], end: &[u8]) -> Result<usize, CommandError> {
         self.call(|b| b.voters(start, end))
     }

@@ -367,6 +367,8 @@ pub struct Mem {
     pub archive_reads: usize,
     /// The embedding models the tenant sees (026 FR-030).
     pub embed_catalog: teseladb_wire::commands::search_indexes::EmbedCatalog,
+    /// The tenants whose catalog of embedding models was asked for.
+    pub embed_catalog_asked: Vec<u32>,
     /// The query texts asked to be embedded, with their model (026 FR-039).
     pub embedded: Vec<(String, String)>,
 }
@@ -1101,7 +1103,9 @@ impl Backend for Mem {
 
     fn embed_catalog(
         &mut self,
+        tenant: u32,
     ) -> Result<teseladb_wire::commands::search_indexes::EmbedCatalog, CommandError> {
+        self.embed_catalog_asked.push(tenant);
         Ok(self.embed_catalog.clone())
     }
 

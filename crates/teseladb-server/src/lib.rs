@@ -45,6 +45,7 @@ pub mod data_wire;
 pub mod dev;
 pub mod diag;
 pub mod diagnostic_capture;
+pub mod embed_catalog;
 pub mod embed_metrics;
 pub mod engine_jobs;
 pub mod enroll;

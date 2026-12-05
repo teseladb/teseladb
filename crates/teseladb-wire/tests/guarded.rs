@@ -93,6 +93,26 @@ fn a_live_operation_reaches_the_node_with_each_call() {
     assert_eq!(field(&r, "ok"), &Value::Double(1.0));
 }
 
+/// 026 FR-030, FR-017: the search index commands of an operation check their definitions against
+/// the node's catalog of embedding models for the operation's tenant, not against an empty one.
+#[test]
+fn an_operation_asks_the_node_for_the_embedding_catalog_of_its_tenant() {
+    use teseladb_wire::commands::search_indexes::EmbedCatalog;
+    let mut m = Mem::new();
+    m.embed_catalog = EmbedCatalog { provider_configured: true, ..EmbedCatalog::default() };
+    let shared = Shared::default();
+    let id = teseladb_wire::commands::hot::of(&shared).ops.begin(Op { tenant: 7, ..op(None) });
+    let mut g = Guarded::new(&mut m, &shared, id);
+    assert!(g.embed_catalog(7).unwrap().provider_configured, "the node's catalog");
+    drop(g);
+    assert_eq!(m.embed_catalog_asked, vec![7]);
+    // A killed operation does not ask.
+    let id = teseladb_wire::commands::hot::of(&shared).ops.begin(op(None));
+    assert!(teseladb_wire::commands::hot::of(&shared).ops.kill(id));
+    let mut g = Guarded::new(&mut m, &shared, id);
+    assert_eq!(g.embed_catalog(0).unwrap_err().code.code, INTERRUPTED);
+}
+
 #[test]
 fn an_operation_past_its_time_or_killed_stops_before_the_node() {
     let mut m = Mem::new();

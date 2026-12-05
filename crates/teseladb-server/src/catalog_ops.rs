@@ -98,6 +98,9 @@ pub enum CatalogReq {
     ArchiveKeys,
     /// A `Group0Command::ArchiveKey` of this node: a new archive key or its wrapping of one.
     ArchiveKey(teseladb_meta::command::Group0Command),
+    /// The catalog of embedding models a tenant's search index commands check against, from this node's copy
+    /// (026 FR-017, FR-030).
+    EmbedCatalog(u32),
 }
 
 /// The answer to a [`CatalogReq`].
@@ -124,6 +127,8 @@ pub enum CatalogAnswer {
     /// The catalog changes above a mark, the mark below which they are incomplete and the mark
     /// of the last entry applied.
     Ddl(Vec<teseladb_meta::ddl_log::DdlRecord>, teseladb_hlc::Hlc, teseladb_hlc::Hlc),
+    /// The catalog of embedding models of a tenant (`CatalogReq::EmbedCatalog`).
+    EmbedCatalog(Box<teseladb_wire::commands::search_indexes::EmbedCatalog>),
     /// The change was applied: the collection it created or found.
     Done(Option<CollectionEntry>),
     /// Group 0 refused the change.

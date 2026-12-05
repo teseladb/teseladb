@@ -12,9 +12,11 @@ use teseladb_meta::indexes::{
 };
 
 use teseladb_search::definition::{
-    CatalogModel, Definition, DefinitionError, EmbedContext, FieldMapping, Mapping,
-    VectorDefinition, VectorField,
+    Definition, DefinitionError, EmbedContext, FieldMapping, Mapping, VectorDefinition, VectorField,
 };
+
+/// A model of [`EmbedCatalog`], as a backend builds it from its catalog.
+pub use teseladb_search::definition::CatalogModel;
 
 use super::search_ops::{self, Served};
 use super::{Backend, Ctx, Shared, args, lock, names, views};
@@ -303,7 +305,8 @@ impl Checks {
             Some(config) => config.fields.into_iter().map(|f| f.path).collect(),
             None => Vec::new(),
         };
-        Ok(Checks { catalog: backend.embed_catalog()?, encrypted_paths })
+        let tenant = backend.tenant();
+        Ok(Checks { catalog: backend.embed_catalog(tenant)?, encrypted_paths })
     }
 
     fn context(&self) -> EmbedContext<'_> {
