@@ -627,14 +627,13 @@ fn a_static_model_with_a_tokenizer_the_node_does_not_run_is_refused() {
     let one = start_self("one", &[], None, &[]);
     assert!(one.wait_ready(common::READY));
     let mut c = Client::new(&one);
+    // A static file with a BPE tokenizer cannot be written at all (the model writer and reader refuse it, with
+    // their own tests), so the case that reaches a node is a tokenizer version later than the one it runs.
     let later = teseladb_embed::tokenizer::WORDPIECE_VERSION + 1;
-    for (name, tokenizer) in
-        [("acme/later", (TokenizerKind::WordPiece, later)), ("acme/bpe", (TokenizerKind::Bpe, 1))]
-    {
-        let file = static_file_with(name, "MIT", 9, tokenizer);
-        refused(&load(&mut c, name, &file), EMBEDDING_MODEL_REJECTED, "tokenizer");
-        assert!(model(&mut c, name).is_none(), "{name} stays out of the catalog");
-    }
+    let name = "acme/later";
+    let file = static_file_with(name, "MIT", 9, (TokenizerKind::WordPiece, later));
+    refused(&load(&mut c, name, &file), EMBEDDING_MODEL_REJECTED, "tokenizer");
+    assert!(model(&mut c, name).is_none(), "{name} stays out of the catalog");
     // The node's own version passes (the other tests load WordPiece 1 too).
     let file = static_file_with("acme/own", "MIT", 9, (TokenizerKind::WordPiece, 1));
     assert!(common::ok(&load(&mut c, "acme/own", &file)));
