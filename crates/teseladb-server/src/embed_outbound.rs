@@ -43,6 +43,16 @@ use crate::outbound::{ConnectionCap, text};
 
 pub use teseladb_embed::provider::MAX_RESPONSE_BYTES;
 
+/// The connections this process tried to open to embedding providers (026 FR-079, SC-017).
+static CONNECTIONS_OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many connections this process tried to open to embedding providers since it started: none while no
+/// provider is configured (026 FR-079, SC-017).
+#[must_use]
+pub fn connections_opened() -> u64 {
+    CONNECTIONS_OPENED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The detail of a request the cap of its provider's connections held back.
 pub const AT_CAP: &str = "the core has the provider's most connections open";
 
@@ -258,9 +268,9 @@ impl ProviderOutbound {
         Ok(ProviderOutbound { tls: Arc::new(out.tls.as_ref().clone().fips()), ..out })
     }
 
-    /// The client trusting `trust`: [`ProviderOutbound::new`] gives it the system's authorities, and only this
-    /// module's tests another one.
-    fn with_trust(trust: Trust, allowed: Vec<Network>) -> ProviderOutbound {
+    /// The client trusting `trust`: [`ProviderOutbound::new`] gives it the system's authorities, and only the tests
+    /// another one (`embed_provider::trust_for_tests`).
+    pub(crate) fn with_trust(trust: Trust, allowed: Vec<Network>) -> ProviderOutbound {
         let mut config = ClientConfig::new(trust);
         config.min_version = teseladb_tls::Version::Tls12;
         ProviderOutbound { tls: Arc::new(config), allowed, caps: Rc::default() }
@@ -326,6 +336,7 @@ impl ProviderOutbound {
                 server_name: Some(host.clone()),
                 resume: None,
             };
+            CONNECTIONS_OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             match Link::open(addr, Some(tls), timeout).await {
                 Ok(link) => return talk(link, bytes).await,
                 Err(e) => last = Some(failure(&e)),
@@ -401,7 +412,7 @@ fn request_bytes(
 }
 
 /// Milliseconds of the process's monotonic clock, the time the jobs take as data.
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     let ms = START.get_or_init(Instant::now).elapsed().as_millis();
     u64::try_from(ms).unwrap_or(u64::MAX)
@@ -468,4 +479,4 @@ async fn drive(
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
-mod tests;
+pub(crate) mod tests;

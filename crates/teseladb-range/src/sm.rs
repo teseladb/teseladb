@@ -1080,9 +1080,10 @@ impl RangeSm {
         if let Some(v) = &counts_value {
             writes.push(EntryWrite { key: &counts_key, kind: Kind::Put, value: v });
         }
-        // The versions that need a derived write wait for it from this entry (026 FR-069); a range
-        // without a catalog asks nothing.
-        let (pending, replaced) = self.derived.pending_writes(
+        // The versions of the documents of an index's collection wait for their derived write from
+        // this entry, a deletion or one without text too (026 FR-066, FR-069); a range without a
+        // catalog asks nothing.
+        let pending = self.derived.pending_writes(
             self.range,
             ctx.ts,
             puts.iter().map(|p| (p.key.as_slice(), p.value_type, p.value.as_slice())),
@@ -1091,14 +1092,7 @@ impl RangeSm {
         for (_, _, key) in &pending {
             writes.push(EntryWrite { key, kind: Kind::Put, value: &derived::FIRST_ORDINAL });
         }
-        // A version that needs no order retires the derived writes of the one it replaced once
-        // the mark passes it (026 FR-066).
-        let replaced_keys = self.replaced_keys(ctx.ts, &replaced);
-        for key in &replaced_keys {
-            writes.push(EntryWrite { key, kind: Kind::Put, value: &derived::RETIRING_VALUE });
-        }
         self.write(ctx.index, ctx.ts, &writes)?;
-        self.settle_replaced(replaced, ctx)?;
         self.derived.note_pending(ctx.ts, pending);
         self.last_mark = ctx.ts;
         self.live = live;
@@ -1514,8 +1508,13 @@ impl RangeSm {
         // their derived write (026 FR-066).
         let (embed_marks, embed_writes) = self.merge_embed_writes(&a.embed);
         writes.extend(embed_writes);
-        let entries: Vec<EntryWrite<'_>> =
-            writes.iter().map(|(k, v)| EntryWrite { key: k, kind: Kind::Put, value: v }).collect();
+        // A build stays only if both ranges had it with the same definition.
+        let unbuilt = self.merge_unbuilt(&a.embed.backfilled);
+        let entries: Vec<EntryWrite<'_>> = writes
+            .iter()
+            .map(|(k, v)| EntryWrite { key: k, kind: Kind::Put, value: v })
+            .chain(unbuilt.iter().map(|k| EntryWrite { key: k, kind: Kind::Delete, value: &[] }))
+            .collect();
         self.write(ctx.index, ctx.ts, &entries)?;
         self.end.clone_from(&a.end);
         self.end_applied = true;
@@ -1815,6 +1814,9 @@ impl StateMachine for RangeSm {
                 RangeOutput::Applied { ts: ctx.ts }
             }
             Command::DerivedWrite { body } => self.apply_derived(&body, ctx)?,
+            Command::EmbedBackfill { index, definition, documents, last } => {
+                self.apply_backfill(index, definition, &documents, last, ctx)?
+            }
             Command::AdjustCounts { base, counts, sizes } => {
                 self.apply_adjust(base, (&counts, sizes.as_deref()), ctx)?;
                 RangeOutput::Applied { ts: ctx.ts }
@@ -2106,6 +2108,7 @@ fn writes_under_freeze(cmd: &Command) -> bool {
         Command::Write { .. } => cfg!(not(teseladb_bug = "merge_without_freeze")),
         Command::PutIntents { .. }
         | Command::DerivedWrite { .. }
+        | Command::EmbedBackfill { .. }
         | Command::EndTxn { .. }
         | Command::PushTxn { .. }
         | Command::ForgetRecord { .. }
@@ -2142,6 +2145,7 @@ fn touches_records(cmd: &Command) -> bool {
         | Command::Freeze { .. }
         | Command::Release { .. }
         | Command::DerivedWrite { .. }
+        | Command::EmbedBackfill { .. }
         | Command::ClearedIndexes { .. } => false,
         Command::Write { puts, deletes, .. } => puts
             .iter()

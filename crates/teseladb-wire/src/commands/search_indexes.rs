@@ -72,9 +72,10 @@ pub struct EmbedCatalog {
     pub provider_configured: bool,
     /// Whether the cluster has inference threads for the models of tier 2.
     pub inference_threads: bool,
-    /// What an index of a model of the cluster pins (026 FR-017): its version and SHA-256 and its
-    /// tokenizer's version as the catalog keeps them, with the version of this node's chunker. A
-    /// provider's model has none.
+    /// What an index of a model pins (026 FR-017): of a model of the cluster, its version and
+    /// SHA-256 and its tokenizer's version as the catalog keeps them; of a model of the tenant's
+    /// provider, its name ([`SearchModelPin::provider`]); each with the version of this node's
+    /// chunker.
     pub pins: Vec<SearchModelPin>,
 }
 
@@ -323,9 +324,9 @@ impl Checks {
 
     /// The first problem of a definition of type `kind`, as the reference search server finds
     /// it, with its automatic embedding fields checked against the catalog (026 FR-030); without
-    /// one, the models of the catalog the index pins (FR-017): one per distinct model of the
-    /// cluster its automatic embedding fields use, in the order of the definition, none without
-    /// such a field. A provider's model pins nothing.
+    /// one, the models of the catalog the index pins (FR-017): one per distinct model its
+    /// automatic embedding fields use, of the cluster or of the tenant's provider, in the order of
+    /// the definition, none without such a field.
     fn definition(
         &self,
         kind: SearchIndexKind,
@@ -533,7 +534,7 @@ fn build<B: Backend + ?Sized>(
     for e in ctx.backend.search_indexes(coll.id)? {
         let served = lock(ctx.shared).search.served(&e.id).map(|s| s.version);
         if served != Some(e.version) {
-            match search_ops::with_index(ctx.backend, ctx.shared, ns, coll, &e, &[], |_, _| ()) {
+            match search_ops::bring_up(ctx.backend, ctx.shared, ns, coll, &e) {
                 Ok(()) => {}
                 Err(err) if err.code == UNKNOWN_ERROR => {}
                 Err(err) => return Err(err),
@@ -618,12 +619,15 @@ pub fn described(
     let (status, queryable, detail) = match served {
         Some(s) => {
             let mut d = search_ops::status_detail(host, s);
+            // A provider's error of the whole index that lasted the node's `--embed-provider-fail-after` (026 FR-069).
+            let provider_failed = super::embed_health::of(&e.id).is_some_and(|h| h.failed);
             let status = match (&s.failure, s.version == e.version) {
                 (Some(_), _) => "FAILED",
+                (None, _) if provider_failed => "FAILED",
                 (None, true) => "READY",
                 (None, false) => "BUILDING",
             };
-            let queryable = s.failure.is_none();
+            let queryable = s.failure.is_none() && !provider_failed;
             d.insert("status", status);
             (status, queryable, vec![Value::Document(d)])
         }
@@ -655,7 +659,7 @@ pub fn described(
 /// the documents its jobs left without a vector (026 FR-037, FR-045).
 fn embedding_progress(shared: &Shared, id: &[u8; 12]) -> EmbeddingProgress {
     let indexes = lock(shared);
-    match indexes.search.embedding_state(id) {
+    let mut progress = match indexes.search.embedding_state(id) {
         Some(s) => EmbeddingProgress {
             lag_millis: s.lag_ms,
             lag_documents: s.lag_documents,
@@ -663,7 +667,13 @@ fn embedding_progress(shared: &Shared, id: &[u8; 12]) -> EmbeddingProgress {
             last_error: None,
         },
         None => EmbeddingProgress::default(),
+    };
+    // A provider's index: what its embedding leader on this node met (026 FR-069).
+    if let Some(h) = super::embed_health::of(id) {
+        progress.failed_documents = progress.failed_documents.saturating_add(h.documents_failed);
+        progress.last_error = h.last_error;
     }
+    progress
 }
 
 /// The indexes of `coll` that `id` or `name` of `filter` pick, described.

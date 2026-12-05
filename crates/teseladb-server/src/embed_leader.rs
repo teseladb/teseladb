@@ -6,10 +6,17 @@
 //!
 //! [`EmbedLeader`] holds the state and makes the orders; [`embed_batch`] asks the provider through
 //! [`crate::embed_outbound`], and [`deliver`] hands the vectors of the orders the range applied to
-//! the vector indexer. A version gives one passage per text: its ordinal 0, its bytes the whole
-//! text. A text the provider rejects gives a «no vector» order with [`Reason::Rejected`], and a
+//! the vector indexer. A version gives its passages field by field in the order the definition
+//! names its automatic embedding fields ([`FieldText`]), each passage a text of the request, with
+//! ordinals across the fields and its bytes within its own field's value; its orders take at most
+//! 1 MiB of passages each. A text the encoder fails with is embedded again once
+//! ([`EmbedLeader::encoder_failed`]) and then gives «no vector» with [`Reason::EncoderFailed`].
+//! A text the provider rejects gives a «no vector» order with [`Reason::Rejected`], a
 //! replaced version whose successor is already under the range's GC threshold gets one with
-//! [`Reason::Replaced`] without asking for anything. Taking the leadership ([`EmbedLeader::assume`])
+//! [`Reason::Replaced`] and a deletion or a version without text one with [`Reason::Deleted`],
+//! both without asking for anything. The first order of a version carries the bytes of the
+//! derived writes of the version it replaces, which the caller reads off the apply path (026
+//! FR-066). Taking the leadership ([`EmbedLeader::assume`])
 //! rebuilds the queue from the embedding mark, with the next ordinal of a version halfway, and
 //! losing it ([`EmbedLeader::lose`]) drops what was in flight: an answer that comes after makes no
 //! order. The key of a request is opened by the caller's `open_key` just before the request and
@@ -41,26 +48,94 @@ pub struct Shape {
     pub dims: usize,
 }
 
-/// A committed version of a document with text in the index's field.
+/// The value of one automatic embedding field of a version, with its passages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldText {
+    /// The field's text.
+    pub text: String,
+    /// The bytes of each passage within the text, as the field's `chunking` cuts it; empty for a
+    /// field without `chunking`, whose passage is the whole text.
+    pub cuts: Vec<(u32, u32)>,
+}
+
+impl FieldText {
+    /// A field without `chunking`: one passage, the whole text, none when it is empty.
+    #[must_use]
+    pub fn whole(text: &str) -> FieldText {
+        FieldText { text: text.to_owned(), cuts: Vec::new() }
+    }
+
+    /// The bytes of each passage of the field within its text.
+    fn spans(&self) -> Vec<(u32, u32)> {
+        match (self.cuts.is_empty(), self.text.is_empty()) {
+            (false, _) => self.cuts.clone(),
+            (true, true) => Vec::new(),
+            (true, false) => vec![(0, u32::try_from(self.text.len()).unwrap_or(u32::MAX))],
+        }
+    }
+}
+
+/// Times the leader asks the encoder for the texts of a version before it proposes «no vector»
+/// for it (`derived-writes.md`, «Líder»): once, and once again.
+const ENCODER_TRIES: u32 = 2;
+
+/// What separates the texts of two fields in a version's queued text, whose digest the orders
+/// carry: a byte no text of a field has.
+const FIELD_SEPARATOR: u8 = 0;
+
+/// A committed version of a document of the index's collection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Committed {
     /// The document's key.
     pub document: Vec<u8>,
     /// The version: its commit mark.
     pub version: Hlc,
-    /// The text to embed.
-    pub text: String,
+    /// The values of the index's automatic embedding fields, in the order the definition names
+    /// them; a version without a passage in any of them, or a deletion, gets a «no vector» order
+    /// of reason 5.
+    pub fields: Vec<FieldText>,
     /// The version that replaced it, if one did.
     pub successor: Option<Hlc>,
     /// The next ordinal the range waits for: above 0 for a version halfway.
     pub next: u32,
+    /// The bytes the derived writes of the version it replaces take, as the caller read them:
+    /// the first order of the version carries them (026 FR-066).
+    pub retired: u64,
+}
+
+/// One passage of a version: its text and its bytes within its field's value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Piece {
+    text: String,
+    start: u32,
+    end: u32,
+}
+
+/// The passages of `fields`, field by field in the order the definition names them.
+fn pieces_of(fields: &[FieldText]) -> Vec<Piece> {
+    let one = |f: &FieldText, (start, end): (u32, u32)| {
+        let text = f.text.get(start as usize..end as usize).unwrap_or_default().to_owned();
+        Piece { text, start, end }
+    };
+    fields.iter().flat_map(|f| f.spans().into_iter().map(move |s| one(f, s))).collect()
 }
 
 /// What the leader knows of a version in its queue besides its text.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Known {
     successor: Option<Hlc>,
     next: u32,
+    pieces: Vec<Piece>,
+    retired: u64,
+    /// Times the encoder failed with the version's texts.
+    failures: u32,
+}
+
+impl Known {
+    /// The retired bytes the next order of the version carries: none once its first applied.
+    fn retired_now(&self) -> u64 {
+        if self.next == 0 { self.retired } else { 0 }
+    }
 }
 
 /// The leader's state of one queue.
@@ -79,13 +154,16 @@ pub struct Batch {
     pub requests: Vec<Pending>,
     /// «No vector» orders of replaced versions under the GC threshold, to propose as they are.
     pub settled: Vec<DerivedWrite>,
+    /// The passages of each version of [`Batch::requests`], in its order.
+    pieces: Vec<Vec<Piece>>,
 }
 
 impl Batch {
-    /// The texts of the request, in the order of [`Batch::requests`].
+    /// The texts of the request: the passages of each version of [`Batch::requests`] in its
+    /// order, field by field.
     #[must_use]
     pub fn texts(&self) -> Vec<String> {
-        self.requests.iter().map(|p| String::from_utf8_lossy(&p.text).into_owned()).collect()
+        self.pieces.iter().flatten().map(|p| p.text.clone()).collect()
     }
 }
 
@@ -134,13 +212,17 @@ impl EmbedLeader {
 
     /// Offers the next committed version of queue `id`, in commit order.
     pub fn offer(&mut self, id: QueueId, c: Committed) -> Offer {
-        let Committed { document, version, text, successor, next } = c;
-        let pending = Pending { document: document.clone(), version, text: text.into_bytes() };
+        let Committed { document, version, fields, successor, next, retired } = c;
+        let pieces = pieces_of(&fields);
+        let texts: Vec<&[u8]> = fields.iter().map(|f| f.text.as_bytes()).collect();
+        let text = texts.join(&FIELD_SEPARATOR);
+        let pending = Pending { document: document.clone(), version, text };
         let got = self.queue.offer(id, pending);
         if got == Offer::Taken
             && let Some(led) = self.led.get_mut(&id)
         {
-            led.known.insert((document, version), Known { successor, next });
+            let known = Known { successor, next, pieces, retired, failures: 0 };
+            led.known.insert((document, version), known);
         }
         got
     }
@@ -169,24 +251,54 @@ impl EmbedLeader {
 
     /// Takes up to `n` versions of queue `id` in commit order: the ones to ask the provider for,
     /// and the «no vector» orders of the replaced versions whose successor is under the GC
-    /// threshold.
+    /// threshold and of the deletions and versions without text, which ask for nothing either.
     pub fn next_batch(&mut self, id: QueueId, n: usize) -> Batch {
         let taken = self.queue.take(id, n);
-        let Some(led) = self.led.get(&id) else {
-            return Batch { requests: Vec::new(), settled: Vec::new() };
-        };
-        let (mut requests, mut settled) = (Vec::new(), Vec::new());
+        let mut batch = Batch { requests: Vec::new(), settled: Vec::new(), pieces: Vec::new() };
+        let Some(led) = self.led.get(&id) else { return batch };
         for p in taken {
-            let known = led.known.get(&(p.document.clone(), p.version));
-            match known.and_then(|k| k.successor).filter(|s| *s <= led.gc) {
-                Some(_) => {
+            let Some(known) = led.known.get(&(p.document.clone(), p.version)) else {
+                // Every version the queue gives was offered here; one it did not is asked for as
+                // a single passage, its whole text.
+                let text = String::from_utf8_lossy(&p.text).into_owned();
+                batch.pieces.push(pieces_of(&[FieldText::whole(&text)]));
+                batch.requests.push(p);
+                continue;
+            };
+            let under_gc = known.successor.is_some_and(|s| s <= led.gc);
+            let reason = match (known.pieces.is_empty(), under_gc) {
+                (true, _) => Some(Reason::Deleted),
+                (false, true) => Some(Reason::Replaced),
+                (false, false) => None,
+            };
+            match reason {
+                Some(reason) => {
                     let header = header_of(id, led.shape, &p);
-                    settled.push(DerivedWrite::no_vector(header, Reason::Replaced));
+                    let order = DerivedWrite::no_vector(header, reason, known.retired_now());
+                    batch.settled.push(order);
                 }
-                None => requests.push(p),
+                None => {
+                    batch.pieces.push(known.pieces.clone());
+                    batch.requests.push(p);
+                }
             }
         }
-        Batch { requests, settled }
+        batch
+    }
+
+    /// The encoder failed with the texts of `pending`, in flight (`derived-writes.md`, «Líder»):
+    /// the first time the version goes back to the head of its queue to be embedded again and
+    /// this gives nothing; the second time it gives the version's «no vector» order.
+    pub fn encoder_failed(&mut self, id: QueueId, pending: &Pending) -> Option<DerivedWrite> {
+        let led = self.led.get_mut(&id)?;
+        let known = led.known.get_mut(&(pending.document.clone(), pending.version))?;
+        known.failures += 1;
+        if known.failures < ENCODER_TRIES {
+            self.queue.retry(id, pending.clone());
+            return None;
+        }
+        let header = header_of(id, led.shape, pending);
+        Some(DerivedWrite::no_vector(header, Reason::EncoderFailed, known.retired_now()))
     }
 
     /// The orders of `batch` once the provider answered with `outcome`, in commit order: the
@@ -209,19 +321,37 @@ impl EmbedLeader {
             Outcome::Failed(e) => return Err(LeaderError::Provider(e.clone())),
         };
         let mut out = Vec::new();
-        for (p, result) in batch.requests.iter().zip(results) {
+        let mut results = results.iter();
+        for (p, pieces) in batch.requests.iter().zip(&batch.pieces) {
             let header = header_of(id, led.shape, p);
-            let next = led.known.get(&(p.document.clone(), p.version)).map_or(0, |k| k.next);
-            match result {
-                TextResult::Rejected(_) => {
-                    out.push(DerivedWrite::no_vector(header, Reason::Rejected));
-                }
-                TextResult::Vector(vector) => {
-                    let end = u32::try_from(p.text.len()).unwrap_or(u32::MAX);
-                    let passage = Passage { ordinal: 0, start: 0, end, vector: vector.clone() };
-                    out.extend(passage_orders(header, led.shape.dims, vec![passage], next)?);
-                }
-            }
+            let known = led.known.get(&(p.document.clone(), p.version));
+            let next = known.map_or(0, |k| k.next);
+            let retired = known.map_or(0, Known::retired_now);
+            let mine: Vec<&TextResult> = results.by_ref().take(pieces.len()).collect();
+            let vectors: Option<Vec<&Vec<f32>>> = mine
+                .iter()
+                .map(|r| match r {
+                    TextResult::Vector(v) => Some(v),
+                    TextResult::Rejected(_) => None,
+                })
+                .collect();
+            // A version with a passage the provider rejects stays without vectors.
+            let Some(vectors) = vectors.filter(|v| v.len() == pieces.len()) else {
+                out.push(DerivedWrite::no_vector(header, Reason::Rejected, retired));
+                continue;
+            };
+            let passages = pieces
+                .iter()
+                .zip(vectors)
+                .zip(0u32..)
+                .map(|((piece, vector), ordinal)| Passage {
+                    ordinal,
+                    start: piece.start,
+                    end: piece.end,
+                    vector: vector.clone(),
+                })
+                .collect();
+            out.extend(passage_orders(header, led.shape.dims, passages, next, retired)?);
         }
         Ok(out)
     }
@@ -247,20 +377,22 @@ fn header_of(id: QueueId, shape: Shape, p: &Pending) -> Header {
 }
 
 /// The orders of a version's `passages` from ordinal `next` on: those before it were applied
-/// already. A version with nothing left past `next` gets its last order without passages.
+/// already. A version with nothing left past `next` gets its last order without passages. The
+/// first order carries the `retired` bytes.
 fn passage_orders(
     header: Header,
     dims: usize,
     passages: Vec<Passage>,
     next: u32,
+    retired: u64,
 ) -> Result<Vec<DerivedWrite>, LeaderError> {
     let missing: Vec<Passage> = passages.into_iter().filter(|p| p.ordinal >= next).collect();
     if missing.is_empty() && next > 0 {
-        let last =
-            DerivedWrite { header, first: next, last: true, content: Content::Passages(vec![]) };
+        let content = Content::Passages(vec![]);
+        let last = DerivedWrite { header, first: next, last: true, retired, content };
         return Ok(vec![last]);
     }
-    cut_version(&header, dims, missing).map_err(LeaderError::Order)
+    cut_version(&header, dims, missing, retired).map_err(LeaderError::Order)
 }
 
 /// Why the leader made no orders for a batch.

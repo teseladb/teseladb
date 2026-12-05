@@ -46,6 +46,30 @@ pub enum RemoteReq {
         /// Its evaluation, when the connection's thread prepared it.
         prepared: Ahead,
     },
+    /// The derived writes of search index `index` in the range, from its leader's state machine
+    /// (026 FR-065): up to `pending` versions waiting for their order, listed only when `asker`
+    /// is the leader's own node (its embedding leader), and the stored passages of the versions
+    /// of `read`. The answer is [`RemoteReply::Rows`] ([`crate::embed_driver`]).
+    Derived {
+        /// The index's identifier in the derived writes.
+        index: u64,
+        /// The node that asks.
+        asker: NodeId,
+        /// Most waiting versions to list.
+        pending: u32,
+        /// The versions whose stored passages to read: their documents and marks.
+        read: Vec<(Vec<u8>, Hlc)>,
+    },
+    /// The bytes of the derived writes the range keeps of its documents in `[start, end)`, every
+    /// index included (026 FR-066), from its leader's state machine: what a tenant whose
+    /// documents share the range with others' counts of them in `storageBytes`. The answer is
+    /// [`RemoteReply::Live`].
+    DerivedBytes {
+        /// First document key.
+        start: Vec<u8>,
+        /// End (excluded).
+        end: Vec<u8>,
+    },
     /// A scan of `[start, end)` of at most `limit` documents.
     Scan {
         /// First key.
@@ -386,6 +410,10 @@ const ARCHIVE_STATE: u8 = 23;
 /// and only a SQL statement with a read preference other than `primary` sends it.
 const FOLLOWER_SCAN_AT: u8 = 24;
 const FOLLOWER_SCAN_AT_BACK: u8 = 25;
+/// The embedding leader's read of a range's derived writes (026 FR-065).
+const DERIVED: u8 = 26;
+/// The bytes of a range's derived writes in a span of its documents (026 FR-066).
+const DERIVED_BYTES: u8 = 27;
 
 fn put_hlc(e: &mut Encoder, ts: Hlc) {
     e.u64(ts.physical).u32(ts.logical);
@@ -603,6 +631,16 @@ impl RemoteReq {
                 }
                 put_wc(&mut e, *wc);
             }
+            RemoteReq::Derived { index, asker, pending, read } => {
+                e.u8(DERIVED).u64(*index).u64(asker.0).u32(*pending).var(read.len() as u64);
+                for (document, version) in read {
+                    e.bytes(document);
+                    put_mark(&mut e, *version);
+                }
+            }
+            RemoteReq::DerivedBytes { start, end } => {
+                e.u8(DERIVED_BYTES).bytes(start).bytes(end);
+            }
             RemoteReq::Lookup { keys, concern, filter } => {
                 e.u8(LOOKUP).var(keys.len() as u64);
                 for k in keys {
@@ -752,6 +790,21 @@ impl RemoteReq {
                     entries.push(EntryId { term: d.u64()?, index: d.u64()? });
                 }
                 RemoteReq::Barrier { entries, wc: get_wc(&mut d)? }
+            }
+            DERIVED => {
+                let (index, asker, pending) = (d.u64()?, NodeId(d.u64()?), d.u32()?);
+                let n = d.var()?;
+                // Each version takes 13 bytes at least: a count above what is left is not one.
+                if n > d.remaining() as u64 / 13 {
+                    return Err(DecodeError::InvalidValue { offset: at });
+                }
+                let read = (0..n)
+                    .map(|_| Ok((d.bytes()?.to_vec(), get_mark(&mut d)?)))
+                    .collect::<Result<_, DecodeError>>()?;
+                RemoteReq::Derived { index, asker, pending, read }
+            }
+            DERIVED_BYTES => {
+                RemoteReq::DerivedBytes { start: d.bytes()?.to_vec(), end: d.bytes()?.to_vec() }
             }
             LOOKUP => {
                 let n = d.var()?;
@@ -1248,6 +1301,7 @@ mod tests {
             RemoteReq::DocCount { tenant: 1, collection: 2, span: Some((vec![3], vec![])) },
             RemoteReq::DocTally { tenant: 4, collection: 5, span: None },
             RemoteReq::DocTally { tenant: 4, collection: 5, span: Some((vec![], vec![9, 9])) },
+            RemoteReq::DerivedBytes { start: vec![1, 2], end: vec![1, 3] },
         ];
         for r in reqs {
             assert_eq!(RemoteReq::decode(&r.encode()), Ok(r));

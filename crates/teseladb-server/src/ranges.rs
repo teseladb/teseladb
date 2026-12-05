@@ -148,6 +148,9 @@ pub struct Ranges {
     pub non_voting: Vec<NodeId>,
     /// What the catalog holds of the data space: a range that holds none of it is vacant.
     pub occupied: Occupied,
+    /// The search indexes whose vectors come from derived writes (026 FR-065), which every range
+    /// of the node asks ([`crate::embed_ranges::RangeCatalog`]).
+    pub embed: std::sync::Arc<crate::embed_ranges::EmbedIndexes>,
 }
 
 /// What the catalog holds of the data space (007 FR-009): the key span of each of its collections,
@@ -320,6 +323,7 @@ impl Ranges {
                 }),
                 &sm.catalog.dropped,
             ),
+            embed: std::sync::Arc::new(crate::embed_ranges::EmbedIndexes::of(sm)),
         }
     }
 }
@@ -389,6 +393,8 @@ pub struct Replicas {
     /// Those of `born_away` found since [`Replicas::take_born_away`]: the range, its target core
     /// and its intervals.
     fresh_away: Vec<BornAway>,
+    /// The catalog of the indexes with derived writes every replica of the core asks (026 FR-065).
+    embed: std::rc::Rc<crate::embed_ranges::RangeCatalog>,
 }
 
 /// A range born on a core for another one (007 FR-040): the range, its target core and its
@@ -490,12 +496,20 @@ impl Replicas {
             split_to: false,
             born_away: BTreeSet::new(),
             fresh_away: Vec::new(),
+            embed: std::rc::Rc::default(),
         }
     }
 
     /// The core of these replicas.
     pub fn core(&self) -> u16 {
         self.core
+    }
+
+    /// Hands `sm` the core's catalog of the indexes with derived writes; the host reads their
+    /// vectors back by version (026 FR-065).
+    pub fn embed_into(&self, sm: &mut teseladb_range::sm::RangeSm) {
+        sm.set_embed_catalog(self.embed.clone());
+        sm.set_reads_back(true);
     }
 
     /// The node's table of which cores hold each range, shared with the other cores.
@@ -524,6 +538,7 @@ impl Replicas {
 
     /// Group 0's ranges changed.
     pub fn set(&mut self, ranges: &Ranges) {
+        self.embed.set(ranges.embed.clone());
         self.all.clone_from(&ranges.descs);
         self.moving_to = ranges.relocations.iter().map(|(g, (core, _))| (*g, *core)).collect();
         // A move Group 0 recorded, or one that ended, no longer waits as asked.
@@ -726,6 +741,7 @@ impl Replicas {
                 continue;
             }
             sm.set_core(self.core);
+            self.embed_into(&mut sm);
             // A replica whose range moves to another core goes on applying here while its files
             // are exported, until its cut (007 FR-011, H-059 of the native tests).
             sm.set_lingers(true);

@@ -99,6 +99,8 @@ pub struct SharedRoutes {
     archive_files: Arc<std::sync::OnceLock<Arc<crate::archive_reads::ArchiveFiles>>>,
     /// The rings the keys of the embedding providers are sealed with (026 FR-063).
     provider_keys: Arc<std::sync::OnceLock<Arc<crate::embed_providers::ProviderRings>>>,
+    /// The search indexes with derived writes (026 FR-065), published with the ranges.
+    embed: Published<crate::embed_ranges::EmbedIndexes>,
 }
 
 /// The cluster settings by key, as Group 0 has them.
@@ -258,6 +260,17 @@ impl SharedRoutes {
     /// The rings of the providers' keys, when the node has a master key or a PKI.
     pub fn provider_keys(&self) -> Option<Arc<crate::embed_providers::ProviderRings>> {
         self.provider_keys.get().cloned()
+    }
+
+    /// Replaces the published indexes with derived writes (026 FR-065), which the node's embedding
+    /// leader reads.
+    pub fn publish_embed(&self, indexes: Arc<crate::embed_ranges::EmbedIndexes>) {
+        replace(&self.embed, indexes);
+    }
+
+    /// The indexes with derived writes core 0 published last.
+    pub fn embed_indexes(&self) -> Arc<crate::embed_ranges::EmbedIndexes> {
+        read(&self.embed)
     }
 
     /// The catalog core 0 published last; `None` before the cluster exists.

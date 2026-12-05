@@ -483,3 +483,47 @@ fn the_audit_names_the_fields_that_change_and_never_a_key() {
     let printed = format!("{a:?}");
     assert!(printed.contains("SealedSecret { key_id: 1, len:"), "{printed}");
 }
+
+/// 026 T188 (FR-017, FR-072): a search index of a model of its tenant's provider pins that model, which only that
+/// tenant's provider gives; the pin holds the provider while the index lives, and another tenant's provider of the
+/// same name does not count.
+#[test]
+fn a_search_index_pins_a_model_of_its_tenants_provider() {
+    let mut sm = cluster();
+    assert_eq!(set(&mut sm, 10, 2, provider(2, "remote", &["embed-a"])), Group0Result::Ok);
+    let create = CatalogCommand::Create {
+        ns: Namespace { db: crate::tenants::qualified_db(1, "app"), coll: "docs".into() },
+        uuid: [9; 16],
+        options: vec![],
+        if_absent: false,
+    };
+    let Group0Result::Collection(c) = sm.apply_command(11, &Group0Command::Catalog(create)) else {
+        panic!("collection")
+    };
+    let pin = SearchModelPin::provider("embed-a", 1);
+    assert!(pin.is_provider());
+    let index = |id: u8| {
+        Group0Command::Indexes(crate::indexes::IndexCommand::CreateSearch {
+            id: [id; 12],
+            at_ms: 0,
+            collection: c.id,
+            name: format!("semantic{id}"),
+            kind: SearchIndexKind::VectorSearch,
+            definition: Vec::new(),
+            models: vec![pin.clone()],
+        })
+    };
+    let missing = sm.apply_command(12, &index(1));
+    assert_eq!(
+        missing,
+        Group0Result::Err(Group0Error::EmbeddingModel(
+            crate::embedding_models::ModelError::NotFound
+        )),
+        "tenant 1 has no provider of the model"
+    );
+    assert_eq!(set(&mut sm, 13, 1, provider(1, "remote", &["embed-a"])), Group0Result::Ok);
+    let created = sm.apply_command(14, &index(2));
+    assert!(!matches!(created, Group0Result::Err(_)), "{created:?}");
+    assert_eq!(clear(&mut sm, 15, 1, "remote"), refused(ProviderError::InUse));
+    assert_eq!(clear(&mut sm, 16, 2, "remote"), Group0Result::Ok);
+}

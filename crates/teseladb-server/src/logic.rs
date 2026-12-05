@@ -1325,6 +1325,7 @@ impl NodeLogic {
         }
         if let Some(routes) = &self.routes {
             routes.publish(&ranges.descs);
+            routes.publish_embed(Arc::clone(&ranges.embed));
         }
         if let Some(data) = &mut self.data {
             data.set_ranges(&ranges);
@@ -1617,6 +1618,7 @@ impl NodeLogic {
                 let a = match self.group0() {
                     Some(sm) if sm.bootstrapped() => CatalogAnswer::EmbedCatalog(Box::new(of(
                         &sm.embedding_models,
+                        &sm.embedding_providers.of(tenant).collect::<Vec<_>>(),
                         tenant,
                         chunker_version(),
                         INFERENCE_THREADS,

@@ -289,6 +289,9 @@ pub struct Built {
     pins: Vec<teseladb_meta::indexes::SearchModelPin>,
     /// Whether it has automatic embedding fields: only then does a batch ask the backend for an embedder (FR-047).
     embeds: bool,
+    /// The index's identifier in the derived writes, when its vectors come from them (a provider's model, 026
+    /// FR-065).
+    derived: Option<u64>,
 }
 
 /// What the embedding of one index did on this node (026 FR-045, `contracts/options-metrics.md`): the series of its
@@ -503,6 +506,7 @@ impl SearchIndexes {
         self.out.remove(id);
         self.embedding.remove(id);
         self.embedded.remove(id);
+        super::embed_health::forget(id);
         self.store.as_ref().map_or(Ok(()), |store| store.remove(id))
     }
 
@@ -779,6 +783,7 @@ fn read_back(store: &dyn SegmentStore, id: &[u8; 12]) -> Option<Shipped> {
 /// has none for the definition version; with one, it serves what the builder built, an older
 /// definition while a new one is built, and refuses an index not built yet as the reference search
 /// server does while in `INITIAL_SYNC` (measured 02-11-2026, `scratchpad/lane3m/m32.js`).
+/// A search waits there for the embedding mark of a provider's index (026 FR-042).
 pub fn with_index<B: Backend + ?Sized, R>(
     backend: &mut B,
     shared: &Shared,
@@ -788,8 +793,46 @@ pub fn with_index<B: Backend + ?Sized, R>(
     synonyms: &[(String, Vec<Document>)],
     f: impl FnOnce(&Segments, &BTreeMap<Vec<u8>, Document>) -> R,
 ) -> Result<R, CommandError> {
+    let read = Read { ns, coll, entry, search: true };
+    index_at(backend, shared, &read, synonyms, f)
+}
+
+/// Brings the segments of `entry` on `coll` up to the cluster's mark, building them first without a builder, as
+/// [`with_index`] does, with no wait for the embedding mark: what a command that changes the index does.
+///
+/// # Errors
+///
+/// As [`with_index`].
+pub fn bring_up<B: Backend + ?Sized>(
+    backend: &mut B,
+    shared: &Shared,
+    ns: &Namespace,
+    coll: &CollectionEntry,
+    entry: &SearchIndexEntry,
+) -> Result<(), CommandError> {
+    let read = Read { ns, coll, entry, search: false };
+    index_at(backend, shared, &read, &[], |_, _| ())
+}
+
+/// The index an operation reads, and whether the operation is a search, which waits for the embedding mark.
+struct Read<'a> {
+    ns: &'a Namespace,
+    coll: &'a CollectionEntry,
+    entry: &'a SearchIndexEntry,
+    search: bool,
+}
+
+/// [`with_index`] for `read`.
+fn index_at<B: Backend + ?Sized, R>(
+    backend: &mut B,
+    shared: &Shared,
+    read: &Read<'_>,
+    synonyms: &[(String, Vec<Document>)],
+    f: impl FnOnce(&Segments, &BTreeMap<Vec<u8>, Document>) -> R,
+) -> Result<R, CommandError> {
+    let Read { ns, coll, entry, search } = *read;
     if !lock(shared).search.background {
-        return with_built(backend, shared, coll, entry, synonyms, f);
+        return with_built(backend, shared, read, synonyms, f);
     }
     let mut built = match borrow(backend, shared, &entry.id)? {
         Some(b) => b,
@@ -822,8 +865,11 @@ pub fn with_index<B: Backend + ?Sized, R>(
             }
         }
     };
-    let caught =
-        catch_up(backend, coll, &mut built).and_then(|()| built.indexer.set_synonyms(synonyms));
+    let caught = match catch_up(backend, coll, &mut built) {
+        Ok(target) if search => wait_embedded(backend, &mut built, target),
+        other => other.map(drop),
+    };
+    let caught = caught.and_then(|()| built.indexer.set_synonyms(synonyms));
     let out = caught.map(|()| f(&built.indexer, &built.stored));
     give_back(shared, entry.id, built, false)?;
     out
@@ -968,7 +1014,7 @@ fn give_back(
     if search.failed.get(&id).is_some_and(|f| f.version <= built.version) {
         search.failed.remove(&id);
     }
-    search.embedded.insert(id, built.applied);
+    search.embedded.insert(id, embedded_through(&built));
     search.built.insert(id, built);
     if dump {
         search.write_file(&id).map_err(|e| {
@@ -1007,6 +1053,7 @@ fn fresh(
         lag_documents: 0,
         pins: entry.models.clone(),
         embeds,
+        derived: entry.derives().then(|| entry.derived_index()),
     })
 }
 
@@ -1035,11 +1082,11 @@ fn fail(shared: &Shared, entry: &SearchIndexEntry, mut built: Built, e: &Command
 fn with_built<B: Backend + ?Sized, R>(
     backend: &mut B,
     shared: &Shared,
-    coll: &CollectionEntry,
-    entry: &SearchIndexEntry,
+    read: &Read<'_>,
     synonyms: &[(String, Vec<Document>)],
     f: impl FnOnce(&Segments, &BTreeMap<Vec<u8>, Document>) -> R,
 ) -> Result<R, CommandError> {
+    let Read { coll, entry, search, .. } = *read;
     let (taken, received, out) = {
         let mut indexes = lock(shared);
         let taken = indexes.search.built.remove(&entry.id);
@@ -1057,11 +1104,19 @@ fn with_built<B: Backend + ?Sized, R>(
         Some(b) if b.version == entry.version => (b, false),
         _ => (fresh(coll, entry, received)?, true),
     };
-    if let Err(e) = catch_up(backend, coll, &mut built) {
-        match fresh_build {
-            true => fail(shared, entry, built, &e),
-            false => lock(shared).search.note_embedding(entry.id, &mut built),
+    let target = match catch_up(backend, coll, &mut built) {
+        Ok(target) => target,
+        Err(e) => {
+            match fresh_build {
+                true => fail(shared, entry, built, &e),
+                false => lock(shared).search.note_embedding(entry.id, &mut built),
+            }
+            return Err(e);
         }
+    };
+    // A search past its time waiting for vectors leaves the segments built (026 FR-042).
+    if search && let Err(e) = wait_embedded(backend, &mut built, target) {
+        give_back(shared, entry.id, built, fresh_build)?;
         return Err(e);
     }
     let out = built.indexer.set_synonyms(synonyms).map(|()| f(&built.indexer, &built.stored));
@@ -1070,12 +1125,12 @@ fn with_built<B: Backend + ?Sized, R>(
 }
 
 /// Applies to `built` what the ranges of its collection wrote after its mark, once every range
-/// reaches the read's mark (the cluster's mark without a read mark: the builder's fixed mark).
+/// reaches the read's mark (the cluster's mark without a read mark: the builder's fixed mark); gives that mark.
 fn catch_up<B: Backend + ?Sized>(
     backend: &mut B,
     coll: &CollectionEntry,
     built: &mut Built,
-) -> Result<(), CommandError> {
+) -> Result<Hlc, CommandError> {
     catch_up_with(backend, coll, built, &mut |_| Ok(()))
 }
 
@@ -1085,7 +1140,7 @@ fn catch_up_with<B: Backend + ?Sized>(
     coll: &CollectionEntry,
     built: &mut Built,
     progress: &mut dyn FnMut(&mut Built) -> Result<(), CommandError>,
-) -> Result<(), CommandError> {
+) -> Result<Hlc, CommandError> {
     // Every partition of the collection (025 FR-045): its documents are under the keys of each partition, and the
     // first partition alone left the documents written to the others out of the index.
     let (start, end) = documents_of(coll);
@@ -1120,11 +1175,79 @@ fn catch_up_with<B: Backend + ?Sized>(
         built.lag_documents = built.lag_documents.saturating_add(applied);
         progress(built)?;
         if reached {
-            return Ok(());
+            return Ok(target);
         }
         if built.applied == before && !backend.pause() {
             return Err(CommandError::new(MAX_TIME_MS_EXPIRED, "operation exceeded time limit"));
         }
+    }
+}
+
+/// Asks the ranges for the vectors of the versions the documents of `ix`, the segments of provider index `index`,
+/// wait for, and links those that came (026 FR-065).
+fn read_derived<B: Backend + ?Sized>(
+    backend: &mut B,
+    index: u64,
+    ix: &mut teseladb_search::vector_indexer::VectorIndexer,
+) -> Result<(), CommandError> {
+    let wanted = ix.waiting_versions();
+    if let (Some((first, _)), Some((last, _))) = (wanted.first(), wanted.last()) {
+        let end = [last.as_slice(), &[0]].concat();
+        let got = backend.derived_vectors((first, &end), index, &wanted)?;
+        ix.apply_derived(got);
+    }
+    Ok(())
+}
+
+/// Waits until the segments of a provider's index hold the vectors of every version up to `target`, the read's
+/// mark: the index's embedding mark reached it on every range (026 FR-042). Only the index the search reads waits;
+/// the other indexes of the ranges never look at its mark (FR-044). Past the command's `maxTimeMS` it fails as a
+/// search whose index is behind its read (011 FR-010).
+fn wait_embedded<B: Backend + ?Sized>(
+    backend: &mut B,
+    built: &mut Built,
+    target: Hlc,
+) -> Result<(), CommandError> {
+    let (Some(index), Segments::Vector(ix)) = (built.derived, &mut built.indexer) else {
+        return Ok(());
+    };
+    let mut waited = Ok(());
+    while ix.oldest_waiting().is_some_and(|v| v <= target) {
+        if !backend.pause() {
+            waited = Err(CommandError::new(MAX_TIME_MS_EXPIRED, "operation exceeded time limit"));
+            break;
+        }
+        if let Err(e) = read_derived(backend, index, ix) {
+            waited = Err(e);
+            break;
+        }
+    }
+    // The lag of a provider's index counts from what it embedded, not from what it applied (026 FR-045): it rises
+    // while the provider is down.
+    let waiting = ix.waiting_versions().len() as u64;
+    built.lag_ms = lag_ms(target, embedded_through(built), built.defined_ms);
+    built.lag_documents = built.lag_documents.max(waiting);
+    waited
+}
+
+/// The mark the segments of `built` hold every vector up to: below the oldest version a document still waits for
+/// the vectors of, at most the mark they applied (026 FR-043).
+fn embedded_through(built: &Built) -> Hlc {
+    let waiting = match (&built.derived, &built.indexer) {
+        (Some(_), Segments::Vector(ix)) => ix.oldest_waiting(),
+        _ => None,
+    };
+    match waiting {
+        Some(v) if v <= built.applied => just_below(v),
+        _ => built.applied,
+    }
+}
+
+/// The mark right below `v`.
+fn just_below(v: Hlc) -> Hlc {
+    match v.logical {
+        0 => Hlc { physical: v.physical.saturating_sub(1), logical: u32::MAX },
+        l => Hlc { physical: v.physical, logical: l - 1 },
     }
 }
 
@@ -1149,11 +1272,15 @@ fn apply_changes<B: Backend + ?Sized>(
     })?;
     // In the merge order, so the newest version of each key stays.
     let mut newest: BTreeMap<Vec<u8>, Option<Document>> = BTreeMap::new();
+    let mut marks: BTreeMap<Vec<u8>, Hlc> = BTreeMap::new();
     for c in found {
         let doc = match c.doc {
             Some(bytes) => Some(Document::from(RawDoc::from_bytes(&bytes)?)),
             None => None,
         };
+        if built.derived.is_some() {
+            marks.insert(c.event.key.clone(), c.event.ts);
+        }
         newest.insert(c.event.key, doc);
     }
     if let Some(view) = &built.view {
@@ -1163,6 +1290,20 @@ fn apply_changes<B: Backend + ?Sized>(
     built.indexer.reshape(&bounds)?;
     let applied = newest.len();
     built.pending += applied;
+    if let (Some(index), Segments::Vector(ix)) = (built.derived, &mut built.indexer) {
+        // The vectors of a provider's index come from the ranges' derived writes (026 FR-065), read back by version
+        // for the documents that wait for them; nothing is embedded here.
+        ix.set_passage_cap(backend.passage_cap(built.tenant));
+        let zero = Hlc { physical: 0, logical: 0 };
+        let versions = newest.into_iter().map(|(k, doc)| {
+            let at = marks.get(&k).copied().unwrap_or(zero);
+            (k, at, doc)
+        });
+        ix.apply_versions(versions);
+        read_derived(backend, index, ix)?;
+        built.applied = resolved;
+        return Ok(applied as u64);
+    }
     // Documents the tenant's cap left passages of out wait for room, also when nothing changed (026 FR-071).
     let waiting = if built.embeds { built.indexer.held_documents() } else { 0 };
     if built.embeds && (applied > 0 || waiting > 0) {
@@ -1881,6 +2022,7 @@ mod tests {
             lag_documents: 0,
             pins: Vec::new(),
             embeds: false,
+            derived: None,
         }
     }
 

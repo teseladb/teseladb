@@ -109,8 +109,9 @@ fn get_reaches(d: &mut Decoder<'_>, records: &mut [CopiedRecord]) -> Result<(), 
 
 /// The right range's embedding marks and versions waiting for their order (026 FR-066): `var`
 /// with the number of marks and, per mark, its index (u64) and mark; `var` with the number of
-/// versions and, per version, its index (u64), version, document with its length and next ordinal
-/// (u32).
+/// versions and, per version, its index (u64), version, document with its length, next ordinal
+/// (u32) and the retired bytes its first order brought (u64); `var` with the number of indexes it
+/// holds as built and, per index, its identifier (u64) and the version of the definition (u64).
 fn put_embed(e: &mut Encoder, embed: &AbsorbedEmbed) {
     e.var(embed.marks.len() as u64);
     for m in &embed.marks {
@@ -121,7 +122,11 @@ fn put_embed(e: &mut Encoder, embed: &AbsorbedEmbed) {
     for h in &embed.halfway {
         e.u64(h.index);
         put_hlc(e, h.version);
-        e.bytes(&h.document).u32(h.next);
+        e.bytes(&h.document).u32(h.next).u64(h.retired);
+    }
+    e.var(embed.backfilled.len() as u64);
+    for (index, definition) in &embed.backfilled {
+        e.u64(*index).u64(*definition);
     }
 }
 
@@ -133,8 +138,11 @@ fn get_embed(d: &mut Decoder<'_>) -> Result<AbsorbedEmbed, DecodeError> {
     }
     for _ in 0..d.var()? {
         let (index, version) = (d.u64()?, get_hlc(d)?);
-        let (document, next) = (d.bytes()?.to_vec(), d.u32()?);
-        embed.halfway.push(Halfway { index, version, document, next });
+        let (document, next, retired) = (d.bytes()?.to_vec(), d.u32()?, d.u64()?);
+        embed.halfway.push(Halfway { index, version, document, next, retired });
+    }
+    for _ in 0..d.var()? {
+        embed.backfilled.push((d.u64()?, d.u64()?));
     }
     Ok(embed)
 }
@@ -246,6 +254,14 @@ impl Command {
             Command::DerivedWrite { body } => {
                 e.raw(body);
             }
+            Command::EmbedBackfill { index, definition, documents, last } => {
+                e.u64(*index).u64(*definition).var(documents.len() as u64);
+                for (document, version) in documents {
+                    e.bytes(document);
+                    put_hlc(&mut e, *version);
+                }
+                e.bool(*last);
+            }
             Command::PutIntents { txn, record_key, intents } => {
                 e.u128(txn.0).bytes(record_key).var(intents.len() as u64);
                 for i in intents {
@@ -347,6 +363,15 @@ impl Command {
             }
             KIND_MERGE_FREEZE => Command::MergeFreeze { merge: d.u64()? },
             KIND_DERIVED_WRITE => Command::DerivedWrite { body: d.raw(d.remaining())?.to_vec() },
+            KIND_EMBED_BACKFILL => {
+                let (index, definition) = (d.u64()?, d.u64()?);
+                let mut documents = Vec::new();
+                for _ in 0..d.var()? {
+                    let document = d.bytes()?.to_vec();
+                    documents.push((document, get_hlc(&mut d)?));
+                }
+                Command::EmbedBackfill { index, definition, documents, last: d.bool()? }
+            }
             KIND_FENCE => {
                 let (start, end) = (d.bytes()?.to_vec(), d.bytes()?.to_vec());
                 Command::Fence { start, end, on: d.bool()? }

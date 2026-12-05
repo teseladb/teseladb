@@ -29,7 +29,8 @@ const SIMILARITY_EUCLIDEAN: &str = SIMILARITIES[2];
 
 /// The dimensions a provider's model takes, as the documentation lists them, and its default.
 const PROVIDER_DIMENSIONS: [i64; 4] = [256, 512, 1024, 2048];
-const PROVIDER_DEFAULT_DIMENSIONS: i64 = 1024;
+/// The dimensions of a field of a provider's model that names none.
+pub const PROVIDER_DEFAULT_DIMENSIONS: i64 = 1024;
 
 /// How the segment keeps the vectors of a field (011).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

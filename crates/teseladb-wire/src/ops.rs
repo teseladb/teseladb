@@ -929,6 +929,19 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.call(|b| b.embed_documents(tenant, pins, apply))
     }
 
+    fn derived_vectors(
+        &mut self,
+        span: (&[u8], &[u8]),
+        index: u64,
+        wanted: &[(Vec<u8>, teseladb_hlc::Hlc)],
+    ) -> Result<Vec<teseladb_search::vector_indexer::DerivedVectors>, CommandError> {
+        self.call(|b| b.derived_vectors(span, index, wanted))
+    }
+
+    fn passage_cap(&mut self, tenant: u32) -> Option<u64> {
+        self.inner.passage_cap(tenant)
+    }
+
     fn voters(&mut self, start: &[u8], end: &[u8]) -> Result<usize, CommandError> {
         self.call(|b| b.voters(start, end))
     }

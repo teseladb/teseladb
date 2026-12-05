@@ -1,4 +1,4 @@
-//! The derived write's body byte by byte (`range-commands.md` of 005, format 6) and the cut of a
+//! The derived write's body byte by byte (`range-commands.md` of 005, format 9) and the cut of a
 //! version into commands of at most 1 MiB of passages (026 FR-067, FR-069, FR-070, T169).
 
 use super::*;
@@ -24,14 +24,15 @@ fn header() -> Header {
 
 /// The body in the order and widths of the contract: index and definition in u64, the document
 /// with its length, the version in 12 bytes, the digest, the first ordinal in u32, the flag of the
-/// last command, the content byte and the passages (ordinal, start and end in u32 and the vector
-/// in float32), all in the little-endian codec of the commands.
+/// last command, the retired bytes in u64, the content byte and the passages (ordinal, start and
+/// end in u32 and the vector in float32), all in the little-endian codec of the commands.
 #[test]
 fn a_command_of_passages_is_laid_out_as_the_contract_says() {
     let w = DerivedWrite {
         header: header(),
         first: 0,
         last: true,
+        retired: 0x0A0B_0C0D,
         content: Content::Passages(vec![passage(0, 2)]),
     };
     let bytes = w.encode();
@@ -45,6 +46,7 @@ fn a_command_of_passages_is_laid_out_as_the_contract_says() {
     want.extend_from_slice(&[0xAB; 32]);
     want.extend_from_slice(&0u32.to_le_bytes());
     want.push(1);
+    want.extend_from_slice(&0x0A0B_0C0Du64.to_le_bytes());
     want.push(CONTENT_PASSAGES);
     want.push(1);
     for v in [0u32, 0, 9] {
@@ -74,17 +76,23 @@ fn every_content_comes_back_as_it_went() {
         (0, true, Content::NoVector(Reason::EncoderFailed)),
         (0, true, Content::NoVector(Reason::NotFinite)),
         (0, true, Content::NoVector(Reason::Replaced)),
+        (0, true, Content::NoVector(Reason::Deleted)),
     ] {
-        let w = DerivedWrite { header: header(), first, last, content };
+        let w = DerivedWrite { header: header(), first, last, retired: 4096, content };
         let bytes = w.encode();
         assert_eq!(DerivedWrite::decode(&bytes, 3).unwrap(), w, "{w:?}");
         assert_eq!(Header::decode(&bytes).unwrap(), (header(), first, last));
     }
-    // The byte of each reason, from 1 to 4.
-    let reasons = [Reason::Rejected, Reason::EncoderFailed, Reason::NotFinite, Reason::Replaced];
-    assert_eq!(reasons.map(|r| r as u8), [1, 2, 3, 4]);
-    let copy =
-        DerivedWrite { header: header(), first: 0, last: true, content: Content::Copy(at(9, 1)) };
+    // The byte of each reason, from 1 to 5.
+    let reasons = [
+        Reason::Rejected,
+        Reason::EncoderFailed,
+        Reason::NotFinite,
+        Reason::Replaced,
+        Reason::Deleted,
+    ];
+    assert_eq!(reasons.map(|r| r as u8), [1, 2, 3, 4, 5]);
+    let copy = DerivedWrite::copy(header(), at(9, 1), 0);
     let bytes = copy.encode();
     assert_eq!(bytes[bytes.len() - 13], CONTENT_COPY);
     assert_eq!(&bytes[bytes.len() - 12..bytes.len() - 4], &9u64.to_le_bytes());
@@ -96,6 +104,7 @@ fn a_body_that_is_not_a_derived_write_is_refused() {
         header: header(),
         first: 0,
         last: true,
+        retired: 0,
         content: Content::Passages(vec![passage(0, 4)]),
     };
     let bytes = ok.encode();
@@ -103,16 +112,11 @@ fn a_body_that_is_not_a_derived_write_is_refused() {
     assert!(matches!(DerivedWrite::decode(&bytes, 3), Err(DerivedError::Decode(_))));
     assert!(DerivedWrite::decode(&bytes[..bytes.len() - 1], 4).is_err());
     assert!(DerivedWrite::decode(&[bytes.as_slice(), &[0]].concat(), 4).is_err());
-    // An unknown content byte, a reason out of 1 to 4 and a flag that is not 0 or 1.
-    let none = DerivedWrite {
-        header: header(),
-        first: 0,
-        last: true,
-        content: Content::NoVector(Reason::Rejected),
-    };
+    // An unknown content byte, a reason out of 1 to 5 and a flag that is not 0 or 1.
+    let none = DerivedWrite::no_vector(header(), Reason::Rejected, 0);
     let mut bad = none.encode();
     let n = bad.len();
-    for reason in [0, 5, 255] {
+    for reason in [0, 6, 255] {
         bad[n - 1] = reason;
         assert_eq!(DerivedWrite::decode(&bad, 4), Err(DerivedError::Reason(reason)));
     }
@@ -120,7 +124,7 @@ fn a_body_that_is_not_a_derived_write_is_refused() {
     bad[n - 2] = 4;
     assert_eq!(DerivedWrite::decode(&bad, 4), Err(DerivedError::Content(4)));
     bad[n - 2] = CONTENT_NONE;
-    bad[n - 3] = 2;
+    bad[n - 11] = 2;
     assert!(DerivedWrite::decode(&bad, 4).is_err());
     assert!(DerivedWrite::decode(&[], 4).is_err());
 }
@@ -138,14 +142,17 @@ fn a_version_with_more_than_a_mebibyte_of_passages_goes_in_several_commands() {
     let per = 12 + 4 * dims;
     let fit = (max / per) as u32;
     let passages: Vec<Passage> = (0..2 * fit + fit / 2).map(|o| passage(o, dims)).collect();
-    let commands = cut_at(&header(), dims, passages.clone(), max).unwrap();
+    let commands = cut_at(&header(), dims, passages.clone(), 77, max).unwrap();
     assert_eq!(commands.len(), 3);
     let firsts: Vec<u32> = commands.iter().map(|c| c.first).collect();
     assert_eq!(firsts, [0, fit, 2 * fit]);
     let lasts: Vec<bool> = commands.iter().map(|c| c.last).collect();
     assert_eq!(lasts, [false, false, true]);
+    // Only the first command of the version carries the retired bytes.
+    let retired: Vec<u64> = commands.iter().map(|c| c.retired).collect();
+    assert_eq!(retired, [77, 0, 0]);
     if !cfg!(miri) {
-        assert_eq!(cut_version(&header(), dims, passages.clone()).unwrap(), commands);
+        assert_eq!(cut_version(&header(), dims, passages.clone(), 77).unwrap(), commands);
     }
     let mut back = Vec::new();
     for c in &commands {
@@ -157,15 +164,16 @@ fn a_version_with_more_than_a_mebibyte_of_passages_goes_in_several_commands() {
     assert_eq!(back, passages);
 
     // One that fits goes in one command; one without passages too.
-    let one = cut_version(&header(), dims, passages[..3].to_vec()).unwrap();
-    assert_eq!((one.len(), one[0].first, one[0].last), (1, 0, true));
-    let empty = cut_version(&header(), dims, Vec::new()).unwrap();
+    let one = cut_version(&header(), dims, passages[..3].to_vec(), 5).unwrap();
+    assert_eq!((one.len(), one[0].first, one[0].last, one[0].retired), (1, 0, true, 5));
+    let empty = cut_version(&header(), dims, Vec::new(), 0).unwrap();
     assert_eq!(
         empty,
         vec![DerivedWrite {
             header: header(),
             first: 0,
             last: true,
+            retired: 0,
             content: Content::Passages(Vec::new()),
         }]
     );
@@ -173,7 +181,7 @@ fn a_version_with_more_than_a_mebibyte_of_passages_goes_in_several_commands() {
     let mut wrong = passages[..3].to_vec();
     wrong[1].vector.pop();
     assert_eq!(
-        cut_version(&header(), dims, wrong),
+        cut_version(&header(), dims, wrong, 0),
         Err(DerivedError::Dimensions { expected: dims, got: dims - 1 })
     );
 }
@@ -181,11 +189,15 @@ fn a_version_with_more_than_a_mebibyte_of_passages_goes_in_several_commands() {
 /// The copy and «no vector» commands of a version: one command, the last of its version.
 #[test]
 fn a_copy_and_a_no_vector_are_one_command() {
-    let copy = DerivedWrite::copy(header(), at(4, 0));
-    assert_eq!((copy.first, copy.last, copy.content.clone()), (0, true, Content::Copy(at(4, 0))));
-    let none = DerivedWrite::no_vector(header(), Reason::Replaced);
-    assert_eq!(none.content, Content::NoVector(Reason::Replaced));
+    let copy = DerivedWrite::copy(header(), at(4, 0), 9);
+    assert_eq!(
+        (copy.first, copy.last, copy.retired, copy.content.clone()),
+        (0, true, 9, Content::Copy(at(4, 0)))
+    );
+    let none = DerivedWrite::no_vector(header(), Reason::Deleted, 12);
+    assert_eq!(none.content, Content::NoVector(Reason::Deleted));
     assert!(none.last);
+    assert_eq!(none.retired, 12);
 }
 
 /// The digest of the embedded value is its SHA-256: two versions with the same text share it.

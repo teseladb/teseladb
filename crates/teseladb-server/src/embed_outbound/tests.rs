@@ -142,12 +142,12 @@ fn a_cap_lets_open_only_its_connections() {
 }
 
 /// A test authority and a server certificate for `localhost` it signed.
-struct TestPki {
-    ca: Certificate,
-    config: Arc<ServerConfig>,
+pub(crate) struct TestPki {
+    pub(crate) ca: Certificate,
+    pub(crate) config: Arc<ServerConfig>,
 }
 
-fn test_pki(tag: &str) -> TestPki {
+pub(crate) fn test_pki(tag: &str) -> TestPki {
     let dir = std::env::temp_dir().join(format!("teseladb-embed-out-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let now = std::time::SystemTime::now()
@@ -167,10 +167,10 @@ fn test_pki(tag: &str) -> TestPki {
 
 /// A local provider over TLS: it keeps each request and answers the `n`-th connection with `answers[n]` (the last
 /// one again after the end).
-struct Fake {
-    port: u16,
-    requests: Arc<Mutex<Vec<Vec<u8>>>>,
-    connections: Arc<AtomicUsize>,
+pub(crate) struct Fake {
+    pub(crate) port: u16,
+    pub(crate) requests: Arc<Mutex<Vec<Vec<u8>>>>,
+    pub(crate) connections: Arc<AtomicUsize>,
 }
 
 /// The request's head and its body, read whole.
@@ -198,7 +198,7 @@ fn read_request(s: &mut TlsStream) -> Option<Vec<u8>> {
 // The whole file is the tests' (`mod tests` under `#[cfg(test)]`); the attribute here also tells
 // scripts/check-deps.sh that the server's threads are a test's (023 T067).
 #[cfg(test)]
-fn fake(config: Arc<ServerConfig>, answers: Vec<Vec<u8>>) -> Fake {
+pub(crate) fn fake(config: Arc<ServerConfig>, answers: Vec<Vec<u8>>) -> Fake {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -222,7 +222,7 @@ fn fake(config: Arc<ServerConfig>, answers: Vec<Vec<u8>>) -> Fake {
     Fake { port, requests, connections }
 }
 
-fn http(status: &str, fields: &str, body: &str) -> Vec<u8> {
+pub(crate) fn http(status: &str, fields: &str, body: &str) -> Vec<u8> {
     format!("HTTP/1.1 {status}\r\n{fields}Content-Length: {}\r\n\r\n{body}", body.len())
         .into_bytes()
 }
@@ -245,7 +245,7 @@ fn request() -> ProviderRequest {
     }
 }
 
-fn loopback() -> Vec<Network> {
+pub(crate) fn loopback() -> Vec<Network> {
     nets(&["127.0.0.0/8", "::1/128"])
 }
 
