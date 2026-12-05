@@ -17,7 +17,7 @@ use crate::fence::Span;
 
 impl RangeHost {
     /// Asks the leader of range `g` to propose `cmd`, one of the archive's range commands or an
-    /// embedding leader's `DerivedWrite`; the reply is [`Reply::Fenced`] with the entry's mark
+    /// embedding leader's `DerivedWrite` or `EmbedBackfill`; the reply is [`Reply::Fenced`] with the entry's mark
     /// once applied. Another command is refused with [`RangeError::Unsatisfiable`].
     pub fn archive<S: StateMachine>(
         &mut self,
@@ -28,7 +28,7 @@ impl RangeHost {
     ) -> ReqId {
         self.now = now;
         // From now on the writes of this process look at the freezes and cuts.
-        if !matches!(cmd, Command::DerivedWrite { .. }) {
+        if !matches!(cmd, Command::DerivedWrite { .. } | Command::EmbedBackfill { .. }) {
             crate::archive::note_in_use();
         }
         let id = self.new_id();
@@ -38,7 +38,8 @@ impl RangeHost {
             // applied.
             Command::Release { .. }
             | Command::ClearedIndexes { .. }
-            | Command::DerivedWrite { .. } => None,
+            | Command::DerivedWrite { .. }
+            | Command::EmbedBackfill { .. } => None,
             _ => {
                 self.reply(id, Err(RangeError::Unsatisfiable));
                 return id;

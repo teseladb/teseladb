@@ -1508,8 +1508,13 @@ impl RangeSm {
         // their derived write (026 FR-066).
         let (embed_marks, embed_writes) = self.merge_embed_writes(&a.embed);
         writes.extend(embed_writes);
-        let entries: Vec<EntryWrite<'_>> =
-            writes.iter().map(|(k, v)| EntryWrite { key: k, kind: Kind::Put, value: v }).collect();
+        // A build stays only if both ranges had it with the same definition.
+        let unbuilt = self.merge_unbuilt(&a.embed.backfilled);
+        let entries: Vec<EntryWrite<'_>> = writes
+            .iter()
+            .map(|(k, v)| EntryWrite { key: k, kind: Kind::Put, value: v })
+            .chain(unbuilt.iter().map(|k| EntryWrite { key: k, kind: Kind::Delete, value: &[] }))
+            .collect();
         self.write(ctx.index, ctx.ts, &entries)?;
         self.end.clone_from(&a.end);
         self.end_applied = true;
@@ -1809,6 +1814,9 @@ impl StateMachine for RangeSm {
                 RangeOutput::Applied { ts: ctx.ts }
             }
             Command::DerivedWrite { body } => self.apply_derived(&body, ctx)?,
+            Command::EmbedBackfill { index, definition, documents, last } => {
+                self.apply_backfill(index, definition, &documents, last, ctx)?
+            }
             Command::AdjustCounts { base, counts, sizes } => {
                 self.apply_adjust(base, (&counts, sizes.as_deref()), ctx)?;
                 RangeOutput::Applied { ts: ctx.ts }
@@ -2100,6 +2108,7 @@ fn writes_under_freeze(cmd: &Command) -> bool {
         Command::Write { .. } => cfg!(not(teseladb_bug = "merge_without_freeze")),
         Command::PutIntents { .. }
         | Command::DerivedWrite { .. }
+        | Command::EmbedBackfill { .. }
         | Command::EndTxn { .. }
         | Command::PushTxn { .. }
         | Command::ForgetRecord { .. }
@@ -2136,6 +2145,7 @@ fn touches_records(cmd: &Command) -> bool {
         | Command::Freeze { .. }
         | Command::Release { .. }
         | Command::DerivedWrite { .. }
+        | Command::EmbedBackfill { .. }
         | Command::ClearedIndexes { .. } => false,
         Command::Write { puts, deletes, .. } => puts
             .iter()

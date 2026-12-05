@@ -29,6 +29,8 @@
 //! `storageBytes` reads, as what each order stores entered them. A range with no index of levels 2
 //! and 3 writes nothing more.
 
+mod backfill;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -152,6 +154,9 @@ pub(crate) struct Derived {
     retiring: BTreeMap<u64, BTreeMap<Waiting, u64>>,
     /// The indexes the range has a mark for.
     marks: BTreeMap<u64, Hlc>,
+    /// The indexes built over the range's documents, with the version of the definition built
+    /// (local key `14`).
+    backfilled: BTreeMap<u64, u64>,
     /// What the indexer has not taken yet.
     deliveries: Vec<Queued>,
     /// The host reads the vectors back from the derived space by version
@@ -270,7 +275,7 @@ impl Derived {
                 d.marks.insert(m.index, m.mark);
             }
         }
-        Ok(Some(d))
+        Ok(d.load_backfilled(lsm, range, wait)?.map(|()| d))
     }
 
     /// The index, document and local key of each version of `puts` and `deletes` at `version`
@@ -584,7 +589,11 @@ impl RangeSm {
         wait: &mut dyn FnMut(&RefCell<Lsm>) -> bool,
     ) -> Result<Option<u64>, DerivedReadError> {
         let key = |v, o| KeyBuilder::derived(index, document, v, o).as_bytes().to_vec();
-        let span = (key(Hlc { physical: 0, logical: 0 }, 0), key(version, 0));
+        // A version waiting for its order of a new definition retires its own derived writes of
+        // the earlier one.
+        let own = self.stale(index, document, version);
+        let end = if own { key(version, RETIRING) } else { key(version, 0) };
+        let span = (key(Hlc { physical: 0, logical: 0 }, 0), end);
         let Some(pairs) = scan_local(&self.lsm, span, wait).map_err(DerivedReadError::Lsm)? else {
             return Ok(None);
         };
@@ -592,7 +601,7 @@ impl RangeSm {
         let mut newest: Option<(Hlc, u64)> = None;
         for (k, v) in &pairs {
             let Some(d) = teseladb_keys::space::DerivedKey::of(k) else { continue };
-            if d.document != document || d.version >= version {
+            if d.document != document || d.version > version || (d.version == version && !own) {
                 continue;
             }
             let size = derived_size(k, v);
@@ -710,6 +719,9 @@ impl RangeSm {
         let (last_key, last_value) = (last_mark_key(self.range), encode_hlc(ctx.ts));
         writes.push(EntryWrite { key: &mark_key, kind: Kind::Put, value: &mark_value });
         writes.push(EntryWrite { key: &last_key, kind: Kind::Put, value: &last_value });
+        if self.stale(h.index, &h.document, h.version) {
+            self.hide_stale(h.index, &h.document, h.version, ctx)?;
+        }
         self.write(ctx.index, ctx.ts, &writes)?;
         self.retire_before(h.index, &retired, ctx)?;
         self.last_mark = self.last_mark.max(ctx.ts);
@@ -803,6 +815,7 @@ impl RangeSm {
         out.extend(
             crate::local_keys::embed_mark_writes(new_range, &self.own_embed_marks())
                 .into_iter()
+                .chain(self.split_backfilled(new_range))
                 .map(|(k, v)| (k, Kind::Put, v)),
         );
         out
@@ -842,7 +855,11 @@ impl RangeSm {
                 retired: track.retired,
             })
             .collect();
-        crate::command::AbsorbedEmbed { marks: self.own_embed_marks(), halfway }
+        crate::command::AbsorbedEmbed {
+            marks: self.own_embed_marks(),
+            halfway,
+            backfilled: self.own_backfilled(),
+        }
     }
 
     /// The local keys a merge writes for the embedding: per index the smaller of the two marks,
@@ -871,6 +888,7 @@ impl RangeSm {
             self.derived.note(h.index, (h.version, h.document.clone()), track);
         }
         self.derived.marks = marks.into_iter().map(|m| (m.index, m.mark)).collect();
+        self.absorb_backfilled(&right.backfilled);
     }
 
     /// The intervals of the derived writes of the range's documents, one per index it knows.

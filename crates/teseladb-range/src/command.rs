@@ -68,6 +68,9 @@ pub const KIND_DERIVED_WRITE: u16 = 30;
 /// [`KIND_MERGE_ARCHIVE`] does, the right range's embedding marks and versions waiting for their
 /// derived write (026 FR-066), of format [`FORMAT_DERIVED`].
 pub const KIND_MERGE_DERIVED: u16 = 31;
+/// `kind` of [`Command::EmbedBackfill`] (026 `contracts/derived-writes.md`), of format
+/// [`FORMAT_DERIVED`].
+pub const KIND_EMBED_BACKFILL: u16 = 32;
 /// The format from which a node asks the replica that serves a snapshot's data for the last entry
 /// the data holds, states it when asked, and ingests the data with that entry as the range's
 /// flushed index (007 FR-039): a replica asks only once every node that is not removed records
@@ -231,13 +234,16 @@ pub struct AbsorbedEmbed {
     pub marks: Vec<crate::local_keys::EmbedMark>,
     /// Its versions waiting for their order.
     pub halfway: Vec<Halfway>,
+    /// The indexes it holds as built (its local key `14`), each with the version of the
+    /// definition built: the merged range keeps one only if it had the same.
+    pub backfilled: Vec<(u64, u64)>,
 }
 
 impl AbsorbedEmbed {
     /// Whether the right range had nothing of the embedding: its merge keeps an earlier kind.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.marks.is_empty() && self.halfway.is_empty()
+        self.marks.is_empty() && self.halfway.is_empty() && self.backfilled.is_empty()
     }
 }
 
@@ -470,6 +476,21 @@ pub enum Command {
         /// The encoded body.
         body: Vec<u8>,
     },
+    /// The versions of the documents the range held when search index `index` of levels 2 and 3
+    /// was created or changed its definition, which the leader read at a mark (026
+    /// `contracts/derived-writes.md`): each replica leaves them waiting for their order, but those
+    /// already waiting, and with the last order of the build notes `definition` as built in the
+    /// range's local key `14`.
+    EmbedBackfill {
+        /// The search index.
+        index: u64,
+        /// The version of its definition.
+        definition: u64,
+        /// The documents' keys with their versions.
+        documents: Vec<(Vec<u8>, Hlc)>,
+        /// Whether it is the last order of the build.
+        last: bool,
+    },
     /// First entry of a range born from a split: its parent, the entry that cut it and its end,
     /// so that a replica that replays the range's log from its first entry knows its bounds.
     SplitGenesis {
@@ -526,6 +547,7 @@ impl Command {
             Command::AdjustCounts { sizes: Some(_), .. } => KIND_ADJUST_SIZED,
             Command::AdjustCounts { sizes: None, .. } => KIND_ADJUST_COUNTS,
             Command::DerivedWrite { .. } => KIND_DERIVED_WRITE,
+            Command::EmbedBackfill { .. } => KIND_EMBED_BACKFILL,
         }
     }
 
@@ -542,7 +564,7 @@ impl Command {
             KIND_FREEZE | KIND_RELEASE | KIND_MERGE_ARCHIVE | KIND_CLEARED_INDEXES => {
                 FORMAT_ARCHIVE
             }
-            KIND_DERIVED_WRITE | KIND_MERGE_DERIVED => FORMAT_DERIVED,
+            KIND_DERIVED_WRITE | KIND_MERGE_DERIVED | KIND_EMBED_BACKFILL => FORMAT_DERIVED,
             _ => 0,
         }
     }

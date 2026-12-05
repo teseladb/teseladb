@@ -2,6 +2,8 @@
 //! `contracts/derived-writes.md`): the rules every replica follows with a `DerivedWrite`, the
 //! delivery of its vectors to the indexer with their version, and the embedding mark.
 
+mod backfill;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 
