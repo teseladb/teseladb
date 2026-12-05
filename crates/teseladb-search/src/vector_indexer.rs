@@ -43,6 +43,9 @@ use crate::segment::hnsw::{DEFAULT_M, Hnsw};
 use crate::segment::passages::rows_of;
 use crate::vector::{self, Quantization, Similarity};
 
+mod derived;
+pub use derived::{DerivedContent, DerivedVectors};
+
 /// The BSON binary subtype of a vector.
 const VECTOR_SUBTYPE: u8 = 9;
 /// The `dtype` byte of a vector of `float32`.
@@ -419,6 +422,8 @@ pub struct VectorIndexer {
     segments: Vec<Segment>,
     /// What its jobs embedded since [`VectorIndexer::take_tally`] (026 FR-045).
     tally: EmbedTally,
+    /// The versions and vectors of levels 2 and 3 not linked together yet (026 FR-065).
+    derived: derived::DerivedState,
 }
 
 /// Whether `key` is in `[start, end)`.
@@ -495,7 +500,8 @@ impl VectorIndexer {
             })
             .collect();
         let segments = vec![Segment::new(Vec::new(), Vec::new(), &fields)];
-        VectorIndexer { definition, fields, segments, tally: EmbedTally::default() }
+        let (tally, derived) = (EmbedTally::default(), derived::DerivedState::default());
+        VectorIndexer { definition, fields, segments, tally, derived }
     }
 
     /// The definition.
