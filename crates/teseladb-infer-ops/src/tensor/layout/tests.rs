@@ -1,8 +1,10 @@
 // Origin: bca5d57afe4bb986fc1a7fa82b3f312d1873b9341537a97228ad8fc0b7bbe3c7
 // Origin: 5d22b123fcf51c45a8839d8a004c789a8943c16d4a7945f6ddb54cf66b8dc255
 // Origin: b70f4ce9443a4856f5f12d4b14030be29d7e7a287e10dddad35a4b1cf072814e
+// Origin: 344610aedcc2d2573edd647ffa5656c02121618ac4a562708929b64e2fcd116d
 //! The tests of the original for the shape and layout operators (026 T243, FR-117, FR-128), translated from its tests
-//! on the CPU (`test/providers/cpu/tensor`): Shape, Size and Identity so far. The cases of strings, sequences and
+//! on the CPU (`test/providers/cpu/tensor`, and `nn` for Flatten): Shape, Size, Identity and Flatten so far; Flatten's
+//! model test runs a model file of the original's test data and stays out. The cases of strings, sequences and
 //! optional values stay out with their types, outside contracts/graph-runtime.md. After them, one test runs every
 //! kernel of `import/runtime-ops.tsv` of these operators, each version range at its first and last opset and each
 //! element type.
@@ -113,6 +115,47 @@ fn identity_float_type() {
     test.run();
 }
 
+// Flatten: the original's FlattenOpTest runs at opset 11.
+
+const DATA1: [f32; 16] =
+    [0.0, 0.1, 0.2, 0.3, 1.0, 1.1, 1.2, 1.3, 2.0, 2.1, 2.2, 2.3, 3.0, 3.1, 3.2, 3.3];
+
+/// Flatten at opset 11 of `x` of `dims` with `axis` when given, against `x` of `out`.
+fn flatten<T: Element>(axis: Option<i64>, dims: &[usize], x: &[T], out: &[usize]) -> OpTester {
+    let mut test = OpTester::with_opset("Flatten", 11);
+    if let Some(axis) = axis {
+        test.add_attribute_int("axis", axis);
+    }
+    test.add_input::<T>(dims, x).add_output::<T>(out, x);
+    test
+}
+
+#[test]
+fn flatten_axis0_default_axis3_axis4_and_neg_axis3() {
+    let data0 = [1.0f32; 120];
+    flatten(Some(0), &[2, 3, 4, 5], &data0, &[1, 120]).run();
+    flatten(None, &[2, 3, 4, 5], &data0, &[2, 60]).run();
+    flatten(Some(3), &[2, 3, 4, 5], &data0, &[24, 5]).run();
+    flatten(Some(4), &[1, 2, 4, 2], &DATA1, &[16, 1]).run();
+    flatten(Some(-1), &[2, 3, 4, 5], &data0, &[24, 5]).run();
+}
+
+#[test]
+fn flatten_axis2_bool() {
+    let x = [
+        false, true, false, true, true, false, true, false, false, false, false, true, true, false,
+        true, true, true, false, false, true, true, true, false, true,
+    ];
+    flatten(Some(2), &[2, 2, 2, 3], &x, &[4, 6]).run();
+}
+
+// The original's message comes from the format's shape inference, which the tester here does not run; the kernel
+// refuses the axis with its own.
+#[test]
+fn flatten_invalid_axis() {
+    flatten(Some(5), &[1, 2, 4, 2], &DATA1, &[1, 16]).run_expect_failure("axis");
+}
+
 // Every kernel of these operators in import/runtime-ops.tsv, each version range at its first and last opset (7 at
 // least, the first the executor loads) and each element type of contracts/graph-runtime.md.
 
@@ -128,6 +171,8 @@ const ROWS: &[(&str, &[Range])] = &[
     ("Shape", &[(23, Some(23)), (24, Some(24)), (25, None)]),
     ("Size", &[(1, Some(12)), (13, Some(18)), (19, Some(20)), (21, Some(22)), (23, Some(23))]),
     ("Size", &[(24, Some(24)), (25, None)]),
+    ("Flatten", &[(1, Some(8)), (9, Some(10)), (11, Some(12)), (13, Some(20)), (21, Some(22))]),
+    ("Flatten", &[(23, Some(23)), (24, Some(24)), (25, None)]),
 ];
 
 /// Runs `op` at `opset` on a 2x3 tensor of `T`.
@@ -136,7 +181,7 @@ fn sweep<T: Element + TryFrom<u8>>(op: &'static str, opset: i64) {
     let mut test = OpTester::with_opset(op, opset);
     test.add_input::<T>(&[2, 3], &x);
     match op {
-        "Identity" => test.add_output::<T>(&[2, 3], &x),
+        "Identity" | "Flatten" => test.add_output::<T>(&[2, 3], &x),
         "Shape" => test.add_output::<i64>(&[2], &[2, 3]),
         _ => test.add_output::<i64>(&[], &[6]),
     };
@@ -148,7 +193,7 @@ fn sweep_bool(op: &'static str, opset: i64) {
     let mut test = OpTester::with_opset(op, opset);
     test.add_input::<bool>(&[2, 3], &x);
     match op {
-        "Identity" => test.add_output::<bool>(&[2, 3], &x),
+        "Identity" | "Flatten" => test.add_output::<bool>(&[2, 3], &x),
         "Shape" => test.add_output::<i64>(&[2], &[2, 3]),
         _ => test.add_output::<i64>(&[], &[6]),
     };
