@@ -148,3 +148,10 @@ MaxPool
 # The convolutions (nn/conv, T254).
 Conv
 ConvTranspose
+
+# The quantization operators of the standard domain (quantization, T260).
+ConvInteger
+DequantizeLinear
+MatMulInteger
+QLinearConv
+QLinearMatMul
