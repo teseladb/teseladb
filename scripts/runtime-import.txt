@@ -164,6 +164,8 @@ crates/teseladb-infer-ops/src/math/unary/mod.rs
 crates/teseladb-infer-ops/src/nn/conv/pool.rs
 crates/teseladb-infer-ops/src/nn/conv/pool_attributes.rs
 crates/teseladb-infer-ops/src/nn/conv/pool_functors.rs
+crates/teseladb-infer-ops/src/nn/conv/tests/conv_op.rs
+crates/teseladb-infer-ops/src/nn/conv/tests/conv_transpose_op.rs
 crates/teseladb-infer-ops/src/nn/conv/tests/pool_op.rs
 crates/teseladb-infer-ops/src/nn/norm/batch_norm.rs
 crates/teseladb-infer-ops/src/nn/norm/instance_norm.rs

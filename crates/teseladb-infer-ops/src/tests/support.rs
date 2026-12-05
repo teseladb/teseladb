@@ -394,8 +394,17 @@ impl OpTester {
     /// inference of its schema, which the original meets first, or else that of its kernel.
     pub(crate) fn run_expect_failure(&mut self, expected: &str) {
         // The executor's inference gives its reasons without the kind the original puts before them
-        // (`[ShapeInferenceError] `, `[TypeInferenceError] `).
+        // (`[ShapeInferenceError] `, `[TypeInferenceError] `), nor the node and output the original names before
+        // a reason of its graph's resolution (`Node:node1 Output:Y `).
         let mut reason = expected;
+        if let Some(rest) = reason.strip_prefix("Node:") {
+            let mut words = rest.splitn(3, ' ');
+            if let (Some(_), Some(output), Some(rest)) = (words.next(), words.next(), words.next())
+                && output.starts_with("Output:")
+            {
+                reason = rest;
+            }
+        }
         while let Some(rest) =
             reason.strip_prefix('[').and_then(|r| r.split_once("] ")).map(|(_, r)| r)
         {
@@ -479,6 +488,32 @@ impl RandomValueGenerator {
     /// `Uniform<float>(dims, min, max)`: `count` values in `[min, max)`, as `canonical * (max - min) + min`.
     pub(crate) fn uniform(&mut self, count: usize, min: f32, max: f32) -> Vec<f32> {
         (0..count).map(|_| self.canonical() * (max - min) + min).collect()
+    }
+
+    /// `Gaussian<float>(dims, mean, stddev)`: `count` values of libstdc++'s `std::normal_distribution<float>`, a new
+    /// one per call: Marsaglia's polar method in 32-bit floats, two canonical draws per pair until the point falls
+    /// inside the unit circle (and not at its centre), the second value of each pair given first and the first one
+    /// kept for the next value.
+    pub(crate) fn gaussian(&mut self, count: usize, mean: f32, stddev: f32) -> Vec<f32> {
+        let mut saved = None;
+        (0..count)
+            .map(|_| {
+                let value = saved.take().unwrap_or_else(|| {
+                    let (x, y, r2) = loop {
+                        let x = 2.0 * self.canonical() - 1.0;
+                        let y = 2.0 * self.canonical() - 1.0;
+                        let r2 = x * x + y * y;
+                        if r2 <= 1.0 && r2 != 0.0 {
+                            break (x, y, r2);
+                        }
+                    };
+                    let mult = (-2.0 * r2.ln() / r2).sqrt();
+                    saved = Some(x * mult);
+                    y * mult
+                });
+                value * stddev + mean
+            })
+            .collect()
     }
 
     /// `Discrete(dims, candidates)`: `count` values each drawn among `candidates` by libstdc++'s
