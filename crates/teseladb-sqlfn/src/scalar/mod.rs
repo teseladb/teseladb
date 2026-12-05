@@ -142,6 +142,7 @@ pub fn all_default_functions() -> Vec<Rc<ScalarUDF>> {
         .chain(crypto::functions())
         .chain(unicode::functions())
         .chain(string::functions())
+        .chain(vector::functions())
         .collect::<Vec<_>>()
 }
 

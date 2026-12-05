@@ -969,6 +969,7 @@ own	crates/teseladb-sqlexec/src/window/stream.rs
 own	crates/teseladb-sqlfn/src/aggregate/common/mod.rs
 own	crates/teseladb-sqlfn/src/aggregate/lane_sum.rs
 own	crates/teseladb-sqlfn/src/bytes.rs
+own	crates/teseladb-sqlfn/src/coded.rs
 own	crates/teseladb-sqlfn/src/doc.rs
 own	crates/teseladb-sqlfn/src/env.rs
 own	crates/teseladb-sqlfn/src/iter.rs
@@ -978,6 +979,7 @@ own	crates/teseladb-sqlfn/src/physical/mod.rs
 own	crates/teseladb-sqlfn/src/scalar/encoding/codec.rs
 own	crates/teseladb-sqlfn/src/scalar/kernels/engine.rs
 own	crates/teseladb-sqlfn/src/scalar/kernels/mod.rs
+own	crates/teseladb-sqlfn/src/scalar/vector/distance.rs
 own	crates/teseladb-sqlfn/src/scalar/vector/mod.rs
 own	crates/teseladb-sqlfn/src/scalar/vector/tests.rs
 own	crates/teseladb-sqlfn/src/table.rs

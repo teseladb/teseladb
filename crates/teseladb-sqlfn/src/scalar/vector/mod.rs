@@ -36,9 +36,21 @@ impl TypePlanner for VectorTypePlanner {
     }
 }
 
+pub mod distance;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests;
+
+make_udf_function!(distance::VecCosineDistance, vec_cosine_distance);
+make_udf_function!(distance::VecL2Distance, vec_l2_distance);
+make_udf_function!(distance::VecInnerProduct, vec_inner_product);
+make_udf_function!(distance::VecDims, vec_dims);
+make_udf_function!(distance::VecNorm, vec_norm);
+
+/// The vector functions, registered with the node's other scalar functions.
+pub fn functions() -> Vec<Rc<teseladb_sqlplan::expr::ScalarUDF>> {
+    vec![vec_cosine_distance(), vec_l2_distance(), vec_inner_product(), vec_dims(), vec_norm()]
+}
 
 /// The name of the vector type in SQL.
 pub const VECTOR_TYPE_NAME: &str = "VECTOR";

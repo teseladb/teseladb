@@ -57,10 +57,17 @@ pub fn squared_distance(a: &[f32], b: &[f32]) -> f32 {
 /// the last bit from the reference search server). 0 when either vector has norm zero.
 #[inline]
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    cosine_of_nonzero(a, b).unwrap_or(0.0)
+}
+
+/// [`cosine`], or `None` when either vector has norm zero and so no direction: SQL's `vec_cosine_distance` is NULL
+/// there (026 FR-051), where the search scores it as a cosine of 0.
+#[inline]
+pub fn cosine_of_nonzero(a: &[f32], b: &[f32]) -> Option<f32> {
     let (na, nb) = (f64::from(dot(a, a)), f64::from(dot(b, b)));
     match na == 0.0 || nb == 0.0 {
-        true => 0.0,
-        false => (f64::from(dot(a, b)) / (na * nb).sqrt()) as f32,
+        true => None,
+        false => Some((f64::from(dot(a, b)) / (na * nb).sqrt()) as f32),
     }
 }
 
@@ -76,6 +83,9 @@ mod tests {
         assert_eq!(cosine(&a, &a), 1.0);
         // A vector of norm zero has no direction: its cosine with any other is 0.
         assert_eq!(cosine(&a, &[0.0, 0.0]), 0.0);
+        assert_eq!(cosine_of_nonzero(&a, &[0.0, 0.0]), None);
+        assert_eq!(cosine_of_nonzero(&[0.0, 0.0], &a), None);
+        assert_eq!(cosine_of_nonzero(&a, &a), Some(1.0));
         assert_eq!(dot(&a, &a), 1.0);
         assert_eq!(dot(&[2.0, 3.0], &[4.0, -1.0]), 5.0);
         assert_eq!(squared_distance(&[1.0, 1.0], &[4.0, 5.0]), 25.0);

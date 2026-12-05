@@ -26,26 +26,8 @@ pub const DATA_CORRUPTION_DETECTED: i32 = 347;
 /// The largest value an expression may give, as the largest document.
 pub const MAX_VALUE_BYTES: usize = 16 * 1024 * 1024;
 
-/// An error with the code and the name the client sees.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CodedError {
-    /// The numeric code.
-    pub code: i32,
-    /// The name of the code.
-    pub name: &'static str,
-    /// What happened.
-    pub message: String,
-    /// Whether the client may run the statement again (`RetryableError`).
-    pub retryable: bool,
-}
-
-impl fmt::Display for CodedError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ({}): {}", self.name, self.code, self.message)
-    }
-}
-
-impl std::error::Error for CodedError {}
+/// An error with the code and the name the client sees: the functions raise it too, so it lives with them.
+pub use teseladb_sqlfn::coded::CodedError;
 
 fn coded(code: i32, name: &'static str, message: String, retryable: bool) -> SqlError {
     SqlError::External(Box::new(CodedError { code, name, message, retryable }))
