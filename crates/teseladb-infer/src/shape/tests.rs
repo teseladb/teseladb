@@ -61,10 +61,11 @@ fn dims(text: &str) -> Option<Vec<Dim>> {
     }
 }
 
-fn cases() -> Vec<Case> {
+/// The cases of a file of the format of `shape_cases.py`.
+fn cases(text: &str) -> Vec<Case> {
     let mut out = Vec::new();
     let mut case = Case::default();
-    for line in CASES.lines().filter(|l| !l.starts_with('#')) {
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
         let (key, rest) = line.split_once(' ').unwrap_or((line, ""));
         match key {
             "case" => case.name = rest.to_string(),
@@ -164,11 +165,16 @@ fn compare_error(expected: &str, ours: &InferenceError) -> Option<String> {
 
 #[test]
 fn inference_matches_the_original_on_the_translated_tests() {
-    let cases = cases();
+    assert_cases(CASES, MIRI_STRIDE);
+}
+
+/// Runs the cases of a file, every `stride` of them under Miri, and fails with every difference.
+pub(super) fn assert_cases(text: &str, stride: usize) {
+    let cases = cases(text);
     assert!(!cases.is_empty());
     let mut failures = Vec::new();
     for (i, case) in cases.iter().enumerate() {
-        if cfg!(miri) && i % MIRI_STRIDE != 0 {
+        if cfg!(miri) && i % stride != 0 {
             continue;
         }
         if let Some(diff) = run(case) {

@@ -340,8 +340,16 @@ fn quantized_attention_and_embedding_share_the_float_functions() {
         embed = embed.input(zero_point, U8, &[]);
     }
     let out = embed.outputs(&["layernorm_out", "mask_index_out"]).infer().expect("infers");
-    // The original's function types the first output from the word embedding, of 8 bits here.
-    assert_eq!(out, vec![some(U8, &[2, 5, 8]), some(I32, &[2])]);
+    // The function types the first output from the word embedding, of 8 bits here; the runtime then sets it from
+    // its constraint `T`, which allows only float.
+    assert_eq!(out, vec![some(F32, &[2, 5, 8]), some(I32, &[2])]);
+}
+
+/// Output types the pinned runtime gives one-node models where the type constraint of an output fixes its type
+/// (`testdata/runtime_type_cases.txt`, written by the compat repository's `embed/reference/onnx/runtime_type_cases.py`).
+#[test]
+fn output_types_match_the_runtime_where_the_constraint_fixes_them() {
+    super::tests::assert_cases(include_str!("testdata/runtime_type_cases.txt"), 1);
 }
 
 /// A binary quantized operator of 8 bits over `a` and `b`, with scalar scales and zero points.
@@ -382,8 +390,9 @@ fn quantized_concat_adds_the_axis_and_merges_the_rest() {
             .int("axis", axis)
             .infer()
     };
-    // The original's function copies the element type of its first input, the output's scale.
-    assert_eq!(build(-1).expect("infers"), vec![some(F32, &[2, 8])]);
+    // The function copies the element type of its first input, the output's scale; the runtime then sets the type
+    // of `Y` from the zero point bound to its parameter `T8`.
+    assert_eq!(build(-1).expect("infers"), vec![some(U8, &[2, 8])]);
     assert_eq!(build(2).expect_err("refused").message, "axis must be in [-rank, rank)");
     let e = build(0).expect_err("refused");
     assert_eq!(

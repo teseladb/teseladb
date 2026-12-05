@@ -10,12 +10,17 @@
 //! merges what they write with the types the file declares; [`data_propagation`] carries the data of shapes through
 //! the operators that compute shapes, and [`symbolic`] has the arithmetic of named dimensions.
 
+pub mod bodies;
 pub mod data_propagation;
+pub mod function;
 pub mod infer;
+pub mod parser;
 pub mod symbolic;
 
 #[cfg(test)]
 mod contrib_tests;
+#[cfg(test)]
+mod function_tests;
 #[cfg(test)]
 mod tests;
 
