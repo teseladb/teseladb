@@ -147,10 +147,10 @@ pub fn next_break(text: &str, from: usize) -> usize {
         if (p == SB_EXTEND || p == SB_FORMAT) && state != State::Cr {
             continue;
         }
-        if let State::Term { aterm, letter_before, after } = state {
-            if !joins_after_term(text, at, p, aterm, letter_before, after) {
-                return at;
-            }
+        if let State::Term { aterm, letter_before, after } = state
+            && !joins_after_term(text, at, p, aterm, letter_before, after)
+        {
+            return at;
         }
         state = next_state(state, p, last);
         last = p;

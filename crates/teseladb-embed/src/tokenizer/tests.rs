@@ -64,7 +64,7 @@ const CONTINUATION: &[u8] = b"##";
 const MAX_WORD_CHARS: usize = 100;
 
 /// One fixed text with what the reference gives it.
-pub(super) struct Case {
+pub(crate) struct Case {
     pub text: String,
     pub ids: Vec<u32>,
     pub normalized: String,
