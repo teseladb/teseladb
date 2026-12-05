@@ -164,8 +164,9 @@ pub fn set_model_bytes(bytes: u64) {
     MODEL_BYTES.store(bytes, Ordering::Relaxed);
 }
 
-/// Writes the metrics of the embeddings in the exposition format of `/metrics`: the series of `indexes` (at most
-/// [`crate::archive_metrics::MOST_COLLECTIONS`], the most behind first) and those of the first `cores` cores.
+/// Writes the metrics of the embeddings in the exposition format of `/metrics`: the series of `indexes` (the lag of
+/// at most [`crate::archive_metrics::MOST_COLLECTIONS`], the most behind first, and the counts of all) and those of the
+/// first `cores` cores.
 pub fn render(out: &mut String, cores: usize, indexes: &[EmbedIndexSeries]) {
     index_series(out, indexes);
     let name = "teseladb_embed_text_seconds";
@@ -215,22 +216,24 @@ fn index_labels(s: &EmbedIndexSeries) -> String {
     format!("tenant=\"{tenant}\",db=\"{db}\",coll=\"{coll}\",index=\"{index}\"")
 }
 
-/// The series of each index, at most [`crate::archive_metrics::MOST_COLLECTIONS`] of them, the most behind first.
+/// The series of each index: the lag of at most [`crate::archive_metrics::MOST_COLLECTIONS`] of them, the most behind
+/// first, and the counts of every index, which the backend of TeselaDB Cloud bills from
+/// (`contracts/options-metrics.md`).
 #[expect(
     clippy::cast_precision_loss,
     reason = "the lag goes out in seconds as a float, the exposition format's number"
 )]
 fn index_series(out: &mut String, indexes: &[EmbedIndexSeries]) {
-    let mut named: Vec<&EmbedIndexSeries> = indexes.iter().collect();
-    named.sort_by(|a, b| {
-        b.metrics.lag_ms.cmp(&a.metrics.lag_ms).then_with(|| index_labels(a).cmp(&index_labels(b)))
-    });
-    named.truncate(crate::archive_metrics::MOST_COLLECTIONS);
-    let labels: Vec<String> = named.iter().map(|s| index_labels(s)).collect();
+    let mut named: Vec<(String, &EmbedIndexSeries)> =
+        indexes.iter().map(|s| (index_labels(s), s)).collect();
+    named.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.level.cmp(&b.1.level)));
+    let mut behind: Vec<&(String, &EmbedIndexSeries)> = named.iter().collect();
+    behind.sort_by(|a, b| b.1.metrics.lag_ms.cmp(&a.1.metrics.lag_ms).then_with(|| a.0.cmp(&b.0)));
+    behind.truncate(crate::archive_metrics::MOST_COLLECTIONS);
     let name = "teseladb_embed_lag_seconds";
     let _ = writeln!(out, "# HELP {name} How far behind its writes the embedding of the index is.");
     let _ = writeln!(out, "# TYPE {name} gauge");
-    for (s, l) in named.iter().zip(&labels) {
+    for (l, s) in &behind {
         let _ = writeln!(out, "{name}{{{l}}} {}", s.metrics.lag_ms as f64 / MILLIS_PER_SECOND);
     }
     let name = "teseladb_embed_lag_documents";
@@ -239,7 +242,7 @@ fn index_series(out: &mut String, indexes: &[EmbedIndexSeries]) {
         "# HELP {name} Documents of the index written and still without their vector."
     );
     let _ = writeln!(out, "# TYPE {name} gauge");
-    for (s, l) in named.iter().zip(&labels) {
+    for (l, s) in &behind {
         let _ = writeln!(out, "{name}{{{l}}} {}", s.metrics.lag_documents);
     }
     let counters = [
@@ -252,7 +255,7 @@ fn index_series(out: &mut String, indexes: &[EmbedIndexSeries]) {
     ];
     for (i, (name, help)) in counters.into_iter().enumerate() {
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter");
-        for (s, l) in named.iter().zip(&labels) {
+        for (l, s) in &named {
             let m = s.metrics;
             let value = [m.tokens, m.passages, m.texts_clipped][i];
             let level = level_label(s.level);
@@ -363,18 +366,30 @@ mod tests {
         assert!(out.lines().any(|l| l == line), "{line} in {out}");
     }
 
-    /// The per-collection limit of the series: the indexes most behind are the ones named.
+    /// The per-collection limit of the series holds for the lag only: the indexes most behind are the ones named. The
+    /// counters the backend bills from are published for every index.
     #[test]
-    fn at_most_the_limit_of_indexes_the_most_behind_first() {
+    fn only_the_lag_is_limited_to_the_indexes_most_behind() {
         let most = crate::archive_metrics::MOST_COLLECTIONS;
         let mut all: Vec<EmbedIndexSeries> = (0..most + 20)
             .map(|i| index("app.c", &format!("i{i}"), ModelLevel::Static, 10))
             .collect();
         all.push(index("app.c", "behind", ModelLevel::Encoder, 99_000));
         let out = rendered(1, &all);
-        let named = out.lines().filter(|l| l.starts_with("teseladb_embed_lag_documents{")).count();
-        assert_eq!(named, most, "{out}");
-        assert!(out.contains("index=\"behind\""), "{out}");
+        let count =
+            |name: &str| out.lines().filter(|l| l.starts_with(&format!("{name}{{"))).count();
+        assert_eq!(count("teseladb_embed_lag_seconds"), most, "{out}");
+        assert_eq!(count("teseladb_embed_lag_documents"), most, "{out}");
+        let behind =
+            "teseladb_embed_lag_seconds{tenant=\"acme\",db=\"app\",coll=\"c\",index=\"behind\"} 99";
+        assert!(out.lines().any(|l| l == behind), "{out}");
+        for name in [
+            "teseladb_embed_tokens_total",
+            "teseladb_embed_passages_total",
+            "teseladb_embed_texts_clipped_total",
+        ] {
+            assert_eq!(count(name), all.len(), "{name} for every index: {out}");
+        }
     }
 
     #[test]
