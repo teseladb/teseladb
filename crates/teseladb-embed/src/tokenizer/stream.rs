@@ -113,6 +113,11 @@ impl Scratch {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Bytes of the memory it holds: the room of the word and of the Unigram nodes.
+    pub fn bytes(&self) -> usize {
+        self.word.capacity() + self.lattice.bytes()
+    }
 }
 
 impl<'a> Tokenizer<'a> {
@@ -163,6 +168,7 @@ impl<'a> Tokenizer<'a> {
             char_cut,
             counter: Counter::new(self.limits, self.unk_id()),
             finished: false,
+            stop: None,
             run: 0,
             word_chars: 0,
             too_long: false,
@@ -192,6 +198,7 @@ impl<'a> Tokenizer<'a> {
             char_cut,
             counter,
             finished,
+            stop,
             run,
             word_chars,
             too_long,
@@ -207,6 +214,7 @@ impl<'a> Tokenizer<'a> {
             scratch,
             counter,
             finished,
+            stop,
             run,
             word_chars,
             too_long,
@@ -239,6 +247,9 @@ pub struct Place {
     char_cut: bool,
     counter: Counter,
     finished: bool,
+    /// Where the text goes on in another string (a document's prefix and the head of its text, [`chain`]): the
+    /// stream stops there with the word and the part open, and reads past it only as lookahead.
+    stop: Option<usize>,
     run: usize,
     word_chars: usize,
     too_long: bool,
@@ -258,6 +269,8 @@ pub struct Stream<'t, 's> {
     scratch: &'s mut Scratch,
     counter: Counter,
     finished: bool,
+    /// Where the text goes on in another string.
+    stop: Option<usize>,
     /// WordPiece: where the run of marks since the last starter begins in the word.
     run: usize,
     /// WordPiece: characters of the word, counted past the cap too.
@@ -281,6 +294,7 @@ impl Stream<'_, '_> {
             char_cut: self.char_cut,
             counter: self.counter,
             finished: self.finished,
+            stop: self.stop,
             run: self.run,
             word_chars: self.word_chars,
             too_long: self.too_long,
@@ -309,6 +323,10 @@ impl Stream<'_, '_> {
                     tokens: self.counter.kept(),
                     truncated: self.char_cut || self.counter.is_full(),
                 });
+            }
+            if self.stop.is_some_and(|stop| self.pos >= stop) {
+                // The text goes on in the next string ([`chain`]): the word and the part stay open.
+                return Progress::Pending;
             }
             if self.pos >= self.text.len() {
                 self.end_part(tokenizer, emit);
@@ -471,5 +489,7 @@ fn flush_unigram<F: FnMut(u32)>(
     word.clear();
 }
 
+mod chain;
+pub use chain::HeadCut;
 #[cfg(test)]
 mod tests;

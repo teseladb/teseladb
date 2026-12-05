@@ -73,7 +73,7 @@ pub struct SearchMetrics {
     pub segments: u64,
     /// Segments those indexes rebuilt when their ranges split or merged.
     pub merges: u64,
-    /// An estimate of the bytes their segments take.
+    /// An estimate of the bytes the segments in memory take, of the `search` and `vectorSearch` indexes.
     pub memory_bytes: u64,
 }
 
@@ -90,8 +90,8 @@ pub fn search_metrics(shared: &Shared) -> SearchMetrics {
         if let Segments::Search(ix) = &built.indexer {
             m.segments += ix.segments() as u64;
             m.merges += ix.merges();
-            m.memory_bytes += ix.memory_bytes();
         }
+        m.memory_bytes += memory_of(built);
     }
     m
 }
@@ -408,12 +408,20 @@ pub struct SearchIndexes {
     embedded: BTreeMap<[u8; 12], Hlc>,
 }
 
-/// An estimate of the bytes `built`'s segments take.
+/// An estimate of the bytes `built`'s segments take: those of a `vectorSearch` index too (026 T138), whose documents
+/// and graphs count against the node's part for segments like those of a `search` index.
 fn memory_of(built: &Built) -> u64 {
     match &built.indexer {
         Segments::Search(ix) => ix.memory_bytes(),
-        Segments::Vector(_) => 0,
+        Segments::Vector(ix) => ix.memory_bytes(),
     }
+}
+
+/// Whether `built`'s segments can leave memory for their file (012 FR-013): those with a file to come back from,
+/// which [`Built::shipped`] writes. An index on a view, and a `vectorSearch` index without automatic embedding fields,
+/// which a replica builds from the documents, stay.
+fn can_write_out(built: &Built) -> bool {
+    built.view.is_none() && (matches!(built.indexer, Segments::Search(_)) || built.embeds)
 }
 
 /// The segment files of a `search` index as one node sends them to a new replica with the SST
@@ -541,8 +549,8 @@ impl SearchIndexes {
             let largest = self
                 .built
                 .iter()
-                // An index on a view has no file to come back from: it stays.
-                .filter(|(id, b)| *id != keep && b.view.is_none() && memory_of(b) > 0)
+                // An index without a file to come back from stays.
+                .filter(|(id, b)| *id != keep && can_write_out(b) && memory_of(b) > 0)
                 .max_by_key(|(_, b)| memory_of(b))
                 .map(|(id, b)| (*id, memory_of(b)));
             let Some((id, bytes)) = largest else { return };

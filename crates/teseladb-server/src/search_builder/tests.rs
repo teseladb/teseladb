@@ -19,7 +19,7 @@ use teseladb_search::segment::manifest::ModelPin;
 use teseladb_wire::commands::DocumentEmbedder;
 use teseladb_wire::error::{CommandError, EMBEDDING_MODEL_NOT_READY};
 
-use super::{TenantBudget, embed_calls, manifest_pin, with_embedder};
+use super::{DocumentJob, TenantBudget, embed_calls, manifest_pin, with_embedder};
 use crate::embed_models::LoadedStatic;
 
 pub(crate) const NAME: &str = "acme/static";
@@ -176,6 +176,31 @@ fn the_document_prefix_goes_before_the_text() {
     let got = embed_all(&[pin(&file)], Some(4), &["gato", "gato"], 1).unwrap();
     let want = Some(normalized(&[ROWS[3], ROWS[1]], 4));
     assert_eq!(got, [want.clone(), want]);
+}
+
+/// 026 T138 (FR-028, FR-049): a document's job counts what it holds in `teseladb_embed_jobs_bytes` while it lives, as
+/// much for a text four times as long (the prefix goes before the text in place, and the text is never copied), and
+/// past `--embed-job-memory-bytes` gives the room back before its next text.
+#[test]
+fn a_documents_job_counts_its_memory_and_keeps_within_the_limit() {
+    let file = static_file("job-memory", "perro ");
+    let held = LoadedStatic::from_file(file).unwrap();
+    let mut job = DocumentJob::of(&held, Some(4)).unwrap();
+    let counted = |j: &DocumentJob<'_>| j.inner.as_ref().map_or(0, |i| i.counted);
+    assert!(counted(&job) > 0);
+    assert!(crate::embed_metrics::jobs_bytes() >= counted(&job));
+    let text = "gato negro ".repeat(10_000);
+    assert!(embed(&mut job, &text, 2).is_some());
+    let long = counted(&job);
+    assert!(embed(&mut job, &text.repeat(4), 2).is_some());
+    assert_eq!(counted(&job), long, "the job's memory grew with the text");
+    assert!(long < crate::cli::EmbedOpts::default().job_memory_bytes);
+    // A limit below what it holds: the job gives the room back as the next text starts.
+    super::set_job_memory(1);
+    job.start();
+    super::set_job_memory(0);
+    assert!(counted(&job) < long, "{} bytes after the release", counted(&job));
+    assert_eq!(embed(&mut job, "gato", 1), Some(normalized(&[ROWS[3], ROWS[1]], 4)));
 }
 
 /// 026 FR-031, FR-047: each batch binds the index to the copies of its models and hands one job per field; a model

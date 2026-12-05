@@ -754,4 +754,5 @@ fn a_search_within_a_span_finds_its_keys_among_those_accepted() {
     assert_eq!(keys, [3, 4, 2]);
 }
 
+mod memory;
 pub(crate) mod passages;

@@ -171,6 +171,8 @@ struct Segment {
     vectors: u64,
     /// Its documents with passages the tenant's cap left out (026 FR-071).
     held: u64,
+    /// Bytes of the keys and stored bytes of its live documents, for [`VectorIndexer::memory_bytes`].
+    stored_bytes: u64,
 }
 
 impl Segment {
@@ -187,7 +189,20 @@ impl Segment {
             carried: BTreeMap::new(),
             vectors: 0,
             held: 0,
+            stored_bytes: 0,
         }
+    }
+
+    /// An estimate of the bytes the segment takes, from counts kept as it changes: each live document twice (its
+    /// value and its bytes) with its key, the nodes, and each graph with the owners of its nodes.
+    fn memory_bytes(&self) -> u64 {
+        const PER_DOCUMENT: u64 = 96;
+        const PER_NODE: u64 = 32;
+        let owner = std::mem::size_of::<Owner>() as u64;
+        let docs = 2 * self.stored_bytes + self.docs.len() as u64 * PER_DOCUMENT;
+        let graphs: u64 =
+            self.graphs.iter().map(|g| g.hnsw.memory_bytes() + g.owners.len() as u64 * owner).sum();
+        docs + self.nodes.len() as u64 * PER_NODE + graphs
     }
 
     /// The embedded passages of field `i` of a document linked here as `stored`.
@@ -252,6 +267,7 @@ impl Segment {
             total += stored.embedded;
         }
         self.held = self.docs.values().filter(|d| d.held).count() as u64;
+        self.stored_bytes = self.docs.iter().map(|(k, d)| stored_size(k, d)).sum();
         self.graphs = fields
             .iter()
             .zip(vectors.into_iter().zip(owners))
@@ -270,6 +286,7 @@ impl Segment {
         if !self.stale {
             self.vectors = self.vectors.saturating_sub(old.embedded);
             self.held = self.held.saturating_sub(u64::from(old.held));
+            self.stored_bytes = self.stored_bytes.saturating_sub(stored_size(key, &old));
         }
         self.carried.remove(key);
         self.nodes[old.node as usize] = None;
@@ -304,7 +321,9 @@ impl Segment {
         self.held += u64::from(held);
         self.nodes.push(Some(key.clone()));
         let bytes = doc.to_bytes().unwrap_or_default();
-        self.docs.insert(key, Stored { doc, bytes, node, spans, embedded: count, held });
+        let stored = Stored { doc, bytes, node, spans, embedded: count, held };
+        self.stored_bytes += stored_size(&key, &stored);
+        self.docs.insert(key, stored);
     }
 
     /// Builds the segment again when it took documents or has too many tombstones.
@@ -393,6 +412,11 @@ impl Segment {
         s.rebuild(fields);
         Ok(s)
     }
+}
+
+/// The bytes of the key and the stored bytes of a document.
+fn stored_size(key: &[u8], stored: &Stored) -> u64 {
+    (key.len() + stored.bytes.len()) as u64
 }
 
 /// The bytes of a text, as a passage offset.
@@ -563,6 +587,13 @@ impl VectorIndexer {
     /// The passages its segments hold now: one per embedded field value until `chunking` (026 FR-045, FR-071).
     pub fn passages_indexed(&self) -> u64 {
         self.segments.iter().map(|s| s.vectors).sum()
+    }
+
+    /// An estimate of the memory its segments take (`teseladb_search_segment_bytes`, 012 FR-013, 026 SC-008): the
+    /// documents, the graphs and the passages, from counts kept as the segments change, at the same cost with any
+    /// size.
+    pub fn memory_bytes(&self) -> u64 {
+        self.segments.iter().map(Segment::memory_bytes).sum()
     }
 
     /// Number of segments.

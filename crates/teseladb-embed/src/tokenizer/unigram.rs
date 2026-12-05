@@ -123,6 +123,11 @@ impl Lattice {
     pub fn capacity(&self) -> usize {
         self.nodes.capacity()
     }
+
+    /// Bytes of the room it holds.
+    pub fn bytes(&self) -> usize {
+        self.nodes.capacity() * std::mem::size_of::<Node>()
+    }
 }
 
 impl<'a> Unigram<'a> {
