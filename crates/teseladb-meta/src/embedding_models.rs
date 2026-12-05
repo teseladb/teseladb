@@ -581,7 +581,9 @@ impl EmbeddingModels {
     }
 
     /// The models of the providers of `tenant` become `names` (none: the tenant has none): a name of the prefix
-    /// `teseladb/` or of a cluster model is refused.
+    /// `teseladb/` or of a cluster model is refused. Another tenant's providers may have the same names: a name is
+    /// unique among the cluster's models and the providers of one tenant (`data-model.md` §1), each tenant's
+    /// providers serving only its own indexes and queries (FR-062).
     pub fn set_provider_models(
         &mut self,
         tenant: u32,
@@ -591,10 +593,6 @@ impl EmbeddingModels {
             return Err(ModelError::ReservedName);
         }
         if names.iter().any(|n| self.models.keys().any(|k| &k.name == n)) {
-            return Err(ModelError::NameTaken);
-        }
-        let others = self.provider_models.iter().filter(|(t, _)| **t != tenant);
-        if others.flat_map(|(_, s)| s).any(|n| names.contains(n)) {
             return Err(ModelError::NameTaken);
         }
         if names.is_empty() {

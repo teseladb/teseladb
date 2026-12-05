@@ -501,14 +501,150 @@ impl EmbeddingProviders {
     }
 }
 
+/// Whether `endpoint` is `https://host[:port][/path]`: no credentials, a host, no space or control character, and not
+/// too long.
+#[must_use]
+pub fn valid_endpoint(endpoint: &str) -> bool {
+    let Some(rest) = endpoint.strip_prefix(HTTPS) else { return false };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit_once(':').map_or(authority, |(h, port)| {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) { "" } else { h }
+    });
+    endpoint.len() <= MAX_ENDPOINT
+        && !host.is_empty()
+        && !authority.contains('@')
+        && endpoint.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_NAME && !name.contains('\0')
+}
+
+/// The checks of a configuration on its own: names, endpoint, models and limits.
+fn check_config(c: &ProviderConfig) -> Result<(), ProviderError> {
+    let model_names = c.models.iter().map(|m| m.name.as_str());
+    let names: Vec<&str> = model_names.chain(c.rerank_models.iter().map(String::as_str)).collect();
+    if !valid_name(&c.name) || !names.iter().all(|n| valid_name(n)) {
+        return Err(ProviderError::InvalidName);
+    }
+    if !valid_endpoint(&c.endpoint) {
+        return Err(ProviderError::InvalidEndpoint);
+    }
+    if names.len() > MAX_MODELS {
+        return Err(ProviderError::TooManyModels);
+    }
+    if names.iter().collect::<BTreeSet<_>>().len() != names.len() {
+        return Err(ProviderError::RepeatedModel);
+    }
+    let model_ok = |m: &ProviderModel| {
+        let dims = &m.matryoshka_dimensions;
+        m.dimensions > 0
+            && dims.windows(2).all(|w| w[0] < w[1])
+            && dims.iter().all(|d| *d > 0 && *d <= m.dimensions)
+    };
+    if !c.models.iter().all(model_ok) {
+        return Err(ProviderError::InvalidModel);
+    }
+    let limits = [c.timeout_ms, c.max_batch_texts, c.max_batch_tokens, c.max_connections];
+    if limits.contains(&0) {
+        return Err(ProviderError::InvalidLimits);
+    }
+    Ok(())
+}
+
 impl Group0Sm {
     /// `SetEmbeddingProvider` (kind 59) on the providers of `tenant`.
     pub(crate) fn set_embedding_provider(
         &mut self,
-        _tenant: u32,
-        _change: &ProviderChange,
+        tenant: u32,
+        change: &ProviderChange,
     ) -> Result<Group0Result, Group0Error> {
-        Err(Group0Error::InvalidOptions)
+        if tenant != crate::tenants::DEFAULT_TENANT && self.tenants.name_of(tenant).is_none() {
+            return Err(Group0Error::TenantNotFound);
+        }
+        match change {
+            ProviderChange::Set(c) => self.set_provider(tenant, c),
+            ProviderChange::Clear(name) => self.clear_provider(tenant, name),
+        }
+        .map(|()| Group0Result::Ok)
+        .map_err(Group0Error::EmbeddingProvider)
+    }
+
+    fn set_provider(&mut self, tenant: u32, c: &ProviderConfig) -> Result<(), ProviderError> {
+        check_config(c)?;
+        for key in [&c.indexing_key, &c.query_key].into_iter().flatten() {
+            let shared =
+                self.archive_keys.keys.get(&key.key_id).is_some_and(|k| !k.shared.is_empty());
+            if !shared || key.sealed.len() <= MIN_SEALED {
+                return Err(ProviderError::UnsealedKey);
+            }
+        }
+        let providers = &self.embedding_providers;
+        let before = providers.get(tenant, &c.name);
+        if before.is_none() && providers.of(tenant).count() >= MAX_PROVIDERS {
+            return Err(ProviderError::TooManyProviders);
+        }
+        let new = c.model_names();
+        let mut all = self.provider_names_but(tenant, &c.name);
+        if all.iter().any(|n| new.contains(n)) {
+            return Err(ProviderError::RepeatedModel);
+        }
+        if let Some(b) = before {
+            let gone: BTreeSet<String> = b.model_names().difference(&new).cloned().collect();
+            if self.provider_models_in_use(tenant, &gone) {
+                return Err(ProviderError::InUse);
+            }
+        }
+        all.extend(new);
+        self.embedding_models.set_provider_models(tenant, all).map_err(ProviderError::Model)?;
+        let p = &mut *self.embedding_providers;
+        p.last_version += 1;
+        let stored = ProviderConfig { version: p.last_version, ..c.clone() };
+        p.tenants.entry(tenant).or_default().insert(c.name.clone(), stored);
+        Ok(())
+    }
+
+    fn clear_provider(&mut self, tenant: u32, name: &str) -> Result<(), ProviderError> {
+        let p = self.embedding_providers.get(tenant, name).ok_or(ProviderError::NotFound)?;
+        if self.provider_models_in_use(tenant, &p.model_names()) {
+            return Err(ProviderError::InUse);
+        }
+        let rest = self.provider_names_but(tenant, name);
+        self.embedding_models.set_provider_models(tenant, rest).map_err(ProviderError::Model)?;
+        let providers = &mut self.embedding_providers.tenants;
+        if let Some(of_tenant) = providers.get_mut(&tenant) {
+            of_tenant.remove(name);
+            if of_tenant.is_empty() {
+                providers.remove(&tenant);
+            }
+        }
+        self.embedding_providers.last_version += 1;
+        Ok(())
+    }
+
+    /// The names of the models of the providers of `tenant` but `name`.
+    fn provider_names_but(&self, tenant: u32, name: &str) -> BTreeSet<String> {
+        let others = self.embedding_providers.of(tenant).filter(|p| p.name != name);
+        others.flat_map(ProviderConfig::model_names).collect()
+    }
+
+    /// Whether a search index of a collection of `tenant` pins one of the models `names`.
+    fn provider_models_in_use(&self, tenant: u32, names: &BTreeSet<String>) -> bool {
+        let of_tenant = |collection: u32| {
+            self.catalog
+                .by_number(collection)
+                .is_some_and(|(ns, _)| crate::tenants::split_db(&ns.db).0 == tenant)
+        };
+        self.indexes.search.values().any(|s| {
+            s.models.iter().any(|pin| names.contains(&pin.name)) && of_tenant(s.collection)
+        })
+    }
+
+    /// A tenant that goes takes its providers and their models (007 FR-025).
+    pub(crate) fn forget_tenant_providers(&mut self, tenant: u32) {
+        self.embedding_providers.forget_tenant(tenant);
+        // An empty set of names is always taken.
+        let _ = self.embedding_models.set_provider_models(tenant, BTreeSet::new());
     }
 }
 
