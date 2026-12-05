@@ -134,6 +134,13 @@ impl VectorIndexer {
         self.derived.waiting.iter().map(|(k, (v, _))| (k.clone(), *v)).collect()
     }
 
+    /// The oldest version a document waits for its vectors at: the index has embedded every version below it
+    /// (026 FR-042); `None` when no document waits.
+    #[must_use]
+    pub fn oldest_waiting(&self) -> Option<Hlc> {
+        self.derived.waiting.values().map(|(v, _)| *v).min()
+    }
+
     /// Takes the vectors the range's derived writes give, each with its version (026 FR-065):
     /// those of the version a document waits for replace its linked version in the segment;
     /// others wait for their version, or for a copy that names them.

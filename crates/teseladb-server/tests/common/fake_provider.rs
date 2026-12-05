@@ -24,6 +24,8 @@ pub const ADMIN: &str = "admin";
 pub const DB: &str = "shop";
 pub const MODEL: &str = "gen-test";
 pub const DIMS: usize = 256;
+/// The provider's `timeoutMillis`: how long a pass of the embedding leader retries a failing provider.
+pub const PROVIDER_TIMEOUT_MS: i32 = 3_000;
 /// The words whose dimensions the fake provider's vectors weigh.
 pub const WORDS: [&str; 3] = ["cat", "dog", "car"];
 
@@ -32,7 +34,8 @@ pub fn test_key(salt: u8) -> String {
     (0..40u8).map(|i| char::from(b'a' + (i.wrapping_mul(7).wrapping_add(salt) % 26))).collect()
 }
 
-/// What the fake provider was asked: the mode and the texts of each request.
+/// What the fake provider was asked: the mode and the texts of each request, the mode followed by the status line
+/// for one it failed.
 pub type Asked = Arc<Mutex<Vec<(String, Vec<String>)>>>;
 
 /// The vector of `text`: one dimension per word of [`WORDS`] it holds, each as often as it does, and a last one
@@ -104,9 +107,53 @@ pub fn asked_of(body: &str) -> (String, Vec<String>) {
     (mode, texts)
 }
 
+/// How the fake provider answers the document requests that come while it is set; a query's request is always
+/// answered, so a search's text embeds (or hits the cache) whatever the indexing does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Mode {
+    /// The vectors of the texts.
+    Answer,
+    /// Nothing until the mode changes: the request waits, then gets the answer of the new mode.
+    Hold,
+    /// Every request fails with `status` and `message`.
+    Fail { status: u16, message: String },
+    /// A request with a text that holds `word` fails with a 400 that names it; any other is answered.
+    Reject { word: String },
+}
+
+/// The mode the fake provider answers in; the test changes it while the node runs.
+pub type Control = Arc<Mutex<Mode>>;
+
+/// The HTTP answer of `mode` to a request with `texts`; `None` while it holds. A failure asks the client to try
+/// again in a second, so a test's retries do not wait the client's growing wait.
+fn reply_of(mode: &Mode, texts: &[String]) -> Option<String> {
+    let (status, body) = match mode {
+        Mode::Hold => return None,
+        Mode::Answer => ("200 OK".to_owned(), answer(texts)),
+        Mode::Fail { status, message } => {
+            (format!("{status} Failed"), format!(r#"{{"error":{{"message":"{message}"}}}}"#))
+        }
+        Mode::Reject { word } if texts.iter().any(|t| t.contains(word.as_str())) => (
+            "400 Bad Request".to_owned(),
+            format!(r#"{{"error":{{"message":"a text holds {word}"}}}}"#),
+        ),
+        Mode::Reject { .. } => ("200 OK".to_owned(), answer(texts)),
+    };
+    let retry = if status.starts_with("200") { "" } else { "Retry-After: 1\r\n" };
+    Some(format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{retry}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    ))
+}
+
 /// A local provider over TLS with `config`: it answers every request with the vectors of its texts and keeps what
 /// it was asked.
 pub fn provider(config: Arc<ServerConfig>) -> (u16, Asked) {
+    controlled_provider(config, Arc::new(Mutex::new(Mode::Answer)))
+}
+
+/// [`provider`], answering in the mode `control` holds when each request comes.
+pub fn controlled_provider(config: Arc<ServerConfig>, control: Control) -> (u16, Asked) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let asked: Asked = Arc::default();
@@ -114,7 +161,7 @@ pub fn provider(config: Arc<ServerConfig>) -> (u16, Asked) {
     std::thread::spawn(move || {
         for sock in listener.incoming() {
             let Ok(sock) = sock else { return };
-            let (config, kept) = (config.clone(), kept.clone());
+            let (config, kept, control) = (config.clone(), kept.clone(), control.clone());
             std::thread::spawn(move || {
                 let Ok(mut s) = TlsStream::server(sock, config, &[]) else { return };
                 while let Some((head, body)) = read_request(&mut s) {
@@ -122,12 +169,22 @@ pub fn provider(config: Arc<ServerConfig>) -> (u16, Asked) {
                     // A document's request takes the indexing key, a query's the query key.
                     let key = test_key(if mode == "document" { 1 } else { 2 });
                     assert!(head.contains(&format!("bearer {key}")), "{mode} with its own key");
-                    let reply = answer(&texts);
-                    kept.lock().unwrap().push((mode, texts));
-                    let http = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
-                        reply.len()
-                    );
+                    let documents = mode == "document";
+                    let http = loop {
+                        let now = match documents {
+                            true => control.lock().unwrap().clone(),
+                            false => Mode::Answer,
+                        };
+                        match reply_of(&now, &texts) {
+                            Some(http) => break http,
+                            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+                        }
+                    };
+                    // A request that failed is kept under its mode and its status line.
+                    let answered = http.starts_with("HTTP/1.1 200");
+                    let status = http.lines().next().unwrap_or_default().to_owned();
+                    let kept_as = if answered { mode } else { format!("{mode} {status}") };
+                    kept.lock().unwrap().push((kept_as, texts));
                     if s.send(http.as_bytes()).is_err() {
                         return;
                     }
@@ -170,6 +227,11 @@ pub fn new_pki() -> (teseladb_x509::Certificate, Arc<ServerConfig>) {
 }
 
 pub fn start() -> Node {
+    start_shaped(|cfg| cfg)
+}
+
+/// [`start`] with the configuration `shape` gives.
+pub fn start_shaped(shape: impl FnOnce(NodeConfig) -> NodeConfig) -> Node {
     let rings = ProviderRings {
         own: Some(teseladb_server::at_rest::ring(&[1; 32], CipherMode::Gcm)),
         shared: Some(shared_ring(&[9; 32], CipherMode::Gcm)),
@@ -182,7 +244,7 @@ pub fn start() -> Node {
     if let Some(c) = cfg.client.as_mut() {
         c.provider_keys = Some(rings);
     }
-    let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
+    let node = Node::start(shape(cfg), DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
     node
 }
@@ -198,42 +260,12 @@ pub fn search(c: &mut Client, text: &str) -> Option<Vec<i32>> {
 }
 
 /// [`search`] on index `index` of `collection`.
-pub fn search_in(
-    c: &mut Client,
-    (collection, index): (&str, &str),
-    text: &str,
-) -> Option<Vec<i32>> {
-    let stage = Document::new().with(
-        "$vectorSearch",
-        Document::new()
-            .with("index", index)
-            .with("path", "body")
-            .with("query", Document::new().with("text", text))
-            .with("numCandidates", 10)
-            .with("limit", 5),
-    );
-    let cmd = Document::new()
-        .with("aggregate", collection)
-        .with("pipeline", arr(vec![stage]))
-        .with("cursor", Document::new());
-    let r = c.run(DB, cmd);
-    if !ok(&r) {
-        return None;
-    }
-    let ids = batch(&r, "firstBatch")
-        .iter()
-        .filter_map(|d| match d {
-            Value::Document(d) => match d.get("_id") {
-                Some(Value::Int32(i)) => Some(*i),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect();
-    Some(ids)
+pub fn search_in(c: &mut Client, target: (&str, &str), text: &str) -> Option<Vec<i32>> {
+    let r = c.run(DB, search_command(target, text, None));
+    ok(&r).then(|| ids_of(&r))
 }
 
-/// The texts the provider embedded in document mode, in the order asked.
+/// The texts the provider embedded in document mode, in the order asked; a failed request embedded nothing.
 pub fn documents_asked(asked: &Asked) -> Vec<String> {
     let all = asked.lock().unwrap();
     all.iter().filter(|(mode, _)| mode == "document").flat_map(|(_, t)| t.clone()).collect()
@@ -249,7 +281,8 @@ pub fn set_provider(c: &mut Client, port: u16) {
         .with("endpoint", format!("https://localhost:{port}/api"))
         .with("models", arr(vec![model]))
         .with("indexingKey", test_key(1))
-        .with("queryKey", test_key(2));
+        .with("queryKey", test_key(2))
+        .with("timeoutMillis", PROVIDER_TIMEOUT_MS);
     let r = c.run(ADMIN, set);
     assert!(ok(&r), "{r:?}");
 }
@@ -296,14 +329,70 @@ impl Drop for NodeLog {
 
 /// A node with the fake provider set for its default tenant, a client of it and what the provider was asked.
 pub fn setup() -> (Node, Client, Asked) {
+    let (node, c, asked, _) = setup_controlled();
+    (node, c, asked)
+}
+
+/// [`setup`], with the control of the provider's mode.
+pub fn setup_controlled() -> (Node, Client, Asked, Control) {
+    setup_with(start)
+}
+
+/// [`setup_controlled`] with the node `start_node` starts.
+pub fn setup_with(start_node: impl FnOnce() -> Node) -> (Node, Client, Asked, Control) {
     let (ca, server) = test_pki();
-    let (port, asked) = provider(server);
+    let control: Control = Arc::new(Mutex::new(Mode::Answer));
+    let (port, asked) = controlled_provider(server, control.clone());
     let loopback = ["127.0.0.0/8", "::1/128"].iter().filter_map(|n| Network::parse(n)).collect();
     teseladb_server::embed_provider::trust_for_tests(Trust::anchors(vec![ca]), loopback);
-    let node = start();
+    let node = start_node();
     let mut c = Client::new(&node);
     set_provider(&mut c, port);
-    (node, c, asked)
+    (node, c, asked, control)
+}
+
+/// Sets the mode the provider answers in from now on.
+pub fn set_mode(control: &Control, mode: Mode) {
+    *control.lock().unwrap() = mode;
+}
+
+/// The aggregate of `$vectorSearch` with `text` on index `index` of `collection`, with `maxTimeMS` when given.
+pub fn search_command(
+    (collection, index): (&str, &str),
+    text: &str,
+    max_time_ms: Option<i32>,
+) -> Document {
+    let stage = Document::new().with(
+        "$vectorSearch",
+        Document::new()
+            .with("index", index)
+            .with("path", "body")
+            .with("query", Document::new().with("text", text))
+            .with("numCandidates", 10)
+            .with("limit", 5),
+    );
+    let cmd = Document::new()
+        .with("aggregate", collection)
+        .with("pipeline", arr(vec![stage]))
+        .with("cursor", Document::new());
+    match max_time_ms {
+        Some(ms) => cmd.with("maxTimeMS", ms),
+        None => cmd,
+    }
+}
+
+/// The `_id`s of the first batch of a reply, in order.
+pub fn ids_of(r: &Document) -> Vec<i32> {
+    batch(r, "firstBatch")
+        .iter()
+        .filter_map(|d| match d {
+            Value::Document(d) => match d.get("_id") {
+                Some(Value::Int32(i)) => Some(*i),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
 }
 
 /// Creates search index `name` of `collection` with `definition`.

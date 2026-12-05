@@ -43,6 +43,19 @@ fn a_version_is_searchable_once_its_vectors_arrive() {
 }
 
 #[test]
+fn the_oldest_version_waiting_for_vectors_bounds_what_the_index_embedded() {
+    let mut ix = VectorIndexer::new(auto_definition());
+    assert_eq!(ix.oldest_waiting(), None);
+    ix.apply_versions([body_at(1, v(30), "gato"), body_at(2, v(10), "perro")]);
+    ix.apply_versions([(vec![3], v(5), Some(Document::new().with("_id", 3)))]);
+    assert_eq!(ix.oldest_waiting(), Some(v(10)), "a document without text waits for nothing");
+    ix.apply_derived([vectors_of(2, v(10), "perro")]);
+    assert_eq!(ix.oldest_waiting(), Some(v(30)));
+    ix.apply_derived([vectors_of(1, v(30), "gato")]);
+    assert_eq!(ix.oldest_waiting(), None);
+}
+
+#[test]
 fn a_replaced_version_stays_visible_until_the_vectors_of_the_next_arrive() {
     let mut ix = VectorIndexer::new(auto_definition());
     ix.apply_versions([body_at(1, v(10), "gato")]);
