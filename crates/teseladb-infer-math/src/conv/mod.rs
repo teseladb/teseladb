@@ -19,6 +19,7 @@ use crate::gemm::{Gemm, Transpose};
 use crate::platform::FloatKernel;
 
 mod kernels;
+pub mod sym;
 #[cfg(test)]
 mod tests;
 
