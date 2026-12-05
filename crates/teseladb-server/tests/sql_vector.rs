@@ -2,7 +2,8 @@
 //! distance with a `LIMIT` searches the index of each range instead of reading it whole, finds the nearest rows in the
 //! exact order with at least the recall `$vectorSearch` has with the same candidates, keeps the prefilter, waits for
 //! the index to embed what came before its mark, and under `vector_read_at = 'indexed'` reads the whole statement at
-//! the mark the index already embedded.
+//! the mark the index already embedded. A vector goes out of the `sql` command as a BSON vector and comes in as a
+//! parameter in the form of each protocol (026 FR-050, FR-059).
 
 #[cfg(target_os = "linux")]
 mod common;
@@ -41,6 +42,10 @@ fn main() {
             (
                 "the_search_functions_give_the_rows_of_their_stages",
                 the_search_functions_give_the_rows_of_their_stages,
+            ),
+            (
+                "a_vector_goes_out_as_a_bson_vector_and_comes_in_as_each_protocol_sends_it",
+                a_vector_goes_out_as_a_bson_vector_and_comes_in_as_each_protocol_sends_it,
             ),
         ],
         &[("node", |a| config(a.join.clone()))],
@@ -571,6 +576,70 @@ fn the_search_functions_give_the_rows_of_their_stages() {
     let hybrid_error = errmsg(&run(&mut c, &sql, 4));
     assert!(stage_error.contains("is not indexed as autoEmbed"), "{stage_error}");
     assert!(hybrid_error.contains("is not indexed as autoEmbed"), "{hybrid_error}");
+    node.stop();
+}
+
+/// The reply of `sql` with `parameters` in the session `session`.
+#[cfg(target_os = "linux")]
+fn run_with(c: &mut Client, sql: &str, parameters: Vec<Value>, session: u8) -> Document {
+    let cmd = Document::new()
+        .with("sql", sql)
+        .with("parameters", Value::Array(parameters))
+        .with("batchSize", 100_000)
+        .with("maxTimeMS", 60_000)
+        .with("lsid", lsid(session));
+    c.run(DB, cmd)
+}
+
+/// `v` as a BSON vector of float32.
+#[cfg(target_os = "linux")]
+fn bson_vector(v: &[f64]) -> Value {
+    let mut bytes = vec![0x27, 0];
+    for x in v {
+        bytes.extend_from_slice(&(*x as f32).to_le_bytes());
+    }
+    Value::Binary { subtype: 9, bytes }
+}
+
+/// 026 FR-050, FR-059 (T160): a vector column goes out of the `sql` command as a BSON vector of float32 (the HTTP
+/// port's JSON is this command's answer, and its Arrow stream and Flight SQL carry the statement's own
+/// `FixedSizeList<Float32>`); a vector comes in as a parameter in the form of each protocol (a BSON vector, an array
+/// of numbers, the BI protocol's text) and the order by its distance still searches the index; the introspection
+/// shows the field the index gives its dimensions as `VECTOR(n)`.
+#[cfg(target_os = "linux")]
+fn a_vector_goes_out_as_a_bson_vector_and_comes_in_as_each_protocol_sends_it() {
+    let node = loaded();
+    let mut c = Client::new(&node);
+    let r = run(&mut c, &format!("SELECT emb FROM {TABLE} WHERE _id = 3"), 5);
+    assert!(ok(&r), "{r:?}");
+    let rows = batch(&r, "firstBatch");
+    let Some(Value::Document(row)) = rows.first() else { panic!("a row: {r:?}") };
+    assert_eq!(row.get("emb"), Some(&bson_vector(&vector(3))), "{r:?}");
+    let q = vector(4_444_444);
+    let expected = nearest_sql(&mut c, &q, "", 5);
+    let sql = format!("SELECT _id FROM {TABLE} ORDER BY vec_l2_distance(emb, $1) LIMIT {K}");
+    let text: Vec<String> = q.iter().map(|x| format!("{x}")).collect();
+    let forms = [bson_vector(&q), array(&q), Value::from(format!("[{}]", text.join(",")))];
+    for form in forms {
+        let before = vector_searches();
+        let found = ids(&run_with(&mut c, &sql, vec![form.clone()], 5));
+        assert!(vector_searches() > before, "{form:?}: the statement read its ranges whole");
+        assert_eq!(found, expected, "{form:?}");
+    }
+    let sql = format!(
+        "SELECT data_type FROM information_schema.columns WHERE table_name = '{TABLE}' AND \
+         column_name = 'emb'"
+    );
+    let r = run(&mut c, &sql, 5);
+    assert!(ok(&r), "{r:?}");
+    let types: Vec<String> = batch(&r, "firstBatch")
+        .iter()
+        .map(|row| match row {
+            Value::Document(d) => text_of(d.get("data_type").unwrap_or(&Value::Null)),
+            other => text_of(other),
+        })
+        .collect();
+    assert_eq!(types, vec![format!("VECTOR({DIMS})")], "{r:?}");
     node.stop();
 }
 

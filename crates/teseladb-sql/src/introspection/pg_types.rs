@@ -6,14 +6,19 @@ use teseladb_columns::datatypes::DataType;
 pub use teseladb_names::sql_wire_types::{SQL_WIRE_TYPES as TYPES, SqlWireType as PgType};
 use teseladb_names::sql_wire_types::{oid, sql_wire_type};
 
+use crate::types::vector_dimensions;
+
 /// The type of identifier `oid`.
 pub fn by_oid(oid: i64) -> Option<&'static PgType> {
     u32::try_from(oid).ok().and_then(sql_wire_type)
 }
 
 /// The identifier a column of `data_type` is announced as: the same rule as the port's (a list of structs or of
-/// lists is one `jsonb`, an ObjectId is text).
+/// lists is one `jsonb`, an ObjectId is text, a vector is text, its value `[v1,v2,…]`, 026 FR-059).
 fn oid_of(data_type: &DataType) -> u32 {
+    if vector_dimensions(data_type).is_some() {
+        return oid::TEXT;
+    }
     match data_type {
         DataType::Boolean => oid::BOOL,
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => oid::INT8,

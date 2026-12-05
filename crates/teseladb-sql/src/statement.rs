@@ -13,8 +13,12 @@ use teseladb_sqlplan::expr::LogicalPlan;
 use teseladb_sqlplan::sql::resolve::resolve_table_references;
 use teseladb_sqlplan::sql::scope::{StatementKind, kind_of};
 
+use teseladb_bson::RawValue;
+use teseladb_columns::array::{FixedSizeListArray, Float32Array};
+use teseladb_sqlfn::scalar::vector::vector_element;
+
 use crate::catalog::TableName;
-use crate::types::DATE_ZONE;
+use crate::types::{DATE_ZONE, VECTOR_SUBTYPE, read_vector, vector_len};
 
 /// The most digits of a decimal parameter.
 const DECIMAL_PRECISION: u8 = 38;
@@ -115,8 +119,14 @@ fn search_calls(statement: &Statement) -> Vec<String> {
 }
 
 /// The scalar of a parameter's BSON value: integers are Int64, a date a Timestamp in UTC, an ObjectId its twelve
-/// bytes, a decimal a Decimal128 at the scale of its text. A subdocument, an array and the other types are refused.
+/// bytes, a decimal a Decimal128 at the scale of its text. A BSON vector (binary subtype 9, of any of its encodings)
+/// or a non-empty array of numbers is a `VECTOR(n)` of Float32, the form a vector parameter takes in the `sql` command
+/// and in `POST /v1/sql` (026 FR-050, contracts/sql-vector.md). A subdocument, another array and the other types are
+/// refused.
 pub fn scalar_of(value: &Value) -> PlanResult<ScalarValue> {
+    if let Some(vector) = vector_of(value) {
+        return Ok(vector);
+    }
     Ok(match value {
         Value::Null | Value::Undefined => ScalarValue::Null,
         Value::Int32(v) => ScalarValue::Int64(Some(i64::from(*v))),
@@ -138,6 +148,32 @@ pub fn scalar_of(value: &Value) -> PlanResult<ScalarValue> {
             return Err(SqlError::Plan(format!("a parameter cannot be a {}", type_name(other))));
         }
     })
+}
+
+/// The `VECTOR(n)` of a parameter that is a vector: a BSON vector, its components read as Float32 as a column reads
+/// them, or a non-empty array of numbers. `None` for any other value.
+fn vector_of(value: &Value) -> Option<ScalarValue> {
+    let components: Vec<f32> = match value {
+        Value::Binary { subtype: VECTOR_SUBTYPE, bytes } => {
+            let raw = RawValue::Binary { subtype: VECTOR_SUBTYPE, bytes };
+            let mut out = vec![0.0; vector_len(&raw)?];
+            read_vector(&raw, &mut out).then_some(out)?
+        }
+        Value::Array(items) if !items.is_empty() => items
+            .iter()
+            .map(|item| match item {
+                Value::Double(v) => Some(*v as f32),
+                Value::Int32(v) => Some(*v as f32),
+                Value::Int64(v) => Some(*v as f32),
+                _ => None,
+            })
+            .collect::<Option<_>>()?,
+        _ => return None,
+    };
+    let n = i32::try_from(components.len()).ok().filter(|n| *n > 0)?;
+    let values = Rc::new(Float32Array::from(components));
+    let list = FixedSizeListArray::try_new(vector_element(), n, values, None).ok()?;
+    Some(ScalarValue::FixedSizeList(Rc::new(list)))
 }
 
 /// The name of a BSON type, for an error.

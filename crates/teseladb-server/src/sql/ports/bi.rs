@@ -6,6 +6,10 @@ use super::*;
 /// The type the BI protocol announces for a column of type `ty` (`contracts/bi-wire.md`, "Tipos").
 #[must_use]
 pub fn bi_type(ty: &DataType) -> ColumnType {
+    // A vector is announced as text, its value `[v1,v2,…]` (026 FR-059).
+    if teseladb_sql::types::vector_dimensions(ty).is_some() {
+        return ColumnType::Utf8;
+    }
     match ty {
         DataType::Boolean => ColumnType::Boolean,
         DataType::Int8
@@ -166,6 +170,9 @@ fn micros_of(unit: TimeUnit) -> (i64, i64) {
 pub fn bi_value_of(value: &Value, data_type: &DataType, ty: &ColumnType) -> BiValue {
     let unit = match data_type {
         DataType::Time32(unit) | DataType::Time64(unit) | DataType::Duration(unit) => *unit,
+        vector if teseladb_sql::types::vector_dimensions(vector).is_some() => {
+            return vector_text(value).map_or(BiValue::Null, BiValue::Utf8);
+        }
         _ => return bi_value(value, ty),
     };
     let Some(count) = integer_of(value) else { return BiValue::Null };
@@ -175,6 +182,37 @@ pub fn bi_value_of(value: &Value, data_type: &DataType, ty: &ColumnType) -> BiVa
         DataType::Duration(_) => BiValue::Interval { months: 0, days: 0, micros },
         _ => BiValue::Time(micros),
     }
+}
+
+/// The text `[v1,v2,…]` of a vector as the `sql` command writes it (026 FR-059): a BSON vector of float32, or an array
+/// of numbers for a row with a NULL component, which reads `NULL`. Each component is the shortest text that reads
+/// back as the same Float32. `None` for NULL and for any other value.
+fn vector_text(value: &Value) -> Option<String> {
+    use teseladb_sql::types::{VECTOR_FLOAT32, VECTOR_SUBTYPE};
+    let components: Vec<Option<f32>> = match value {
+        Value::Binary { subtype: VECTOR_SUBTYPE, bytes } => match bytes.as_slice() {
+            [VECTOR_FLOAT32, 0, rest @ ..] if rest.len() % 4 == 0 => {
+                rest.as_chunks::<4>().0.iter().map(|c| Some(f32::from_le_bytes(*c))).collect()
+            }
+            _ => return None,
+        },
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::Double(v) => Some(Some(*v as f32)),
+                Value::Int32(v) => Some(Some(*v as f32)),
+                Value::Int64(v) => Some(Some(*v as f32)),
+                Value::Null => Some(None),
+                _ => None,
+            })
+            .collect::<Option<_>>()?,
+        _ => return None,
+    };
+    let parts: Vec<String> = components
+        .into_iter()
+        .map(|c| c.map_or_else(|| "NULL".to_owned(), |v| v.to_string()))
+        .collect();
+    Some(format!("[{}]", parts.join(",")))
 }
 
 /// The interval of the document the `sql` command writes for one (`months`, `days`, `nanos`), with its time in

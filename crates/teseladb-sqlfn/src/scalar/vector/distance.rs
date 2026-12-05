@@ -194,6 +194,24 @@ fn checked(function: &str, arg_types: &[DataType], output: DataType) -> Result<D
     }
 }
 
+/// The types the arguments of a vector function of `arity` arguments are taken as: a text is a `VECTOR`, read as
+/// `CAST(text AS VECTOR)` reads it, since the BI protocol sends a vector parameter as its text `[v1,v2,…]` (026
+/// FR-050, contracts/sql-vector.md); every other type stays as it is, for [`checked`] to judge.
+fn coerced(function: &str, arity: usize, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+    if arg_types.len() != arity {
+        return plan_err!("{function} takes {arity} arguments, not {}", arg_types.len());
+    }
+    Ok(arg_types
+        .iter()
+        .map(|t| match t {
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+                super::variable_vector_type()
+            }
+            other => other.clone(),
+        })
+        .collect())
+}
+
 /// The documentation of a vector function: what it gives and how it is called.
 fn documentation_of(
     description: &str,
@@ -208,8 +226,8 @@ fn documentation_of(
     for argument in ["a", "b"].into_iter().take(arity) {
         builder = builder.with_argument(
             argument,
-            "A vector: a VECTOR column, an array of numbers or a constant such as \
-             CAST('[1, 2]' AS VECTOR(2)).",
+            "A vector: a VECTOR column, an array of numbers, a constant such as \
+             CAST('[1, 2]' AS VECTOR(2)), or a text such as '[1, 2]', read as that cast reads it.",
         );
     }
     builder.build()
@@ -232,9 +250,10 @@ macro_rules! vector_function {
         }
 
         impl $Type {
-            /// Makes it with its signature: any argument, checked when planned.
+            /// Makes it with its signature: its arguments, a text taken as a vector ([`coerced`]), checked when
+            /// planned.
             pub fn new() -> Self {
-                Self { signature: Signature::any($arity, Volatility::Immutable) }
+                Self { signature: Signature::user_defined(Volatility::Immutable) }
             }
         }
 
@@ -245,6 +264,10 @@ macro_rules! vector_function {
 
             fn signature(&self) -> &Signature {
                 &self.signature
+            }
+
+            fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+                coerced($name, $arity, arg_types)
             }
 
             fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {

@@ -84,6 +84,19 @@ pub fn visible(
     current_database: &str,
     can_list: impl Fn(&str, &str) -> bool,
 ) -> Result<Visible, SchemaError> {
+    visible_with(catalog, user, current_database, can_list, |_| Vec::new())
+}
+
+/// [`visible`], with the fields of each collection's vector indexes as `VECTOR(n)`: `vector_dimensions(collection)`
+/// gives the path and the `numDimensions` of each `vector` field of the indexes of the collection of that identifier
+/// ([`crate::schema::index_vector_dimensions`]), as a statement's table has them (026 FR-050).
+pub fn visible_with(
+    catalog: &Catalog,
+    user: &str,
+    current_database: &str,
+    can_list: impl Fn(&str, &str) -> bool,
+    vector_dimensions: impl Fn(u32) -> Vec<(String, i32)>,
+) -> Result<Visible, SchemaError> {
     let mut databases: Vec<VisibleDatabase> = Vec::new();
     for (namespace, entry) in &catalog.collections {
         if !can_list(&namespace.db, &namespace.coll) {
@@ -97,7 +110,8 @@ pub fn visible(
             Lookup::Missing { validator: None, .. } | Lookup::NotFound => {
                 SqlSchema::new(Vec::new(), Source::Sampled)
             }
-        };
+        }
+        .with_vector_dimensions(&vector_dimensions(entry.id));
         let relation = Relation {
             name: namespace.coll.clone(),
             kind: kind_of(&entry.options),

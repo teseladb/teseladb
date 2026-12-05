@@ -205,6 +205,9 @@ fn value_at(array: &dyn Array, row: usize) -> Result<Value, CommandError> {
     if array.is_null(row) || *array.data_type() == DataType::Null {
         return Ok(Value::Null);
     }
+    if let Some(vector) = bson_vector_at(array, row) {
+        return Ok(vector);
+    }
     match array.data_type() {
         // A list view is a list (`contracts/sql-command.md`: List goes as an array), whatever its layout.
         DataType::List(_)
@@ -249,6 +252,28 @@ fn value_at(array: &dyn Array, row: usize) -> Result<Value, CommandError> {
         }
         _ => scalar_value(ScalarValue::try_from_array(array, row).map_err(|e| command_error(&e))?),
     }
+}
+
+/// Row `row` of a vector column (`VECTOR(n)` or `VECTOR`) as a BSON vector of float32, binary subtype 9 (026
+/// FR-059). `None` for a column of another type and for a row with a NULL component, which goes as an array.
+fn bson_vector_at(array: &dyn Array, row: usize) -> Option<Value> {
+    use teseladb_columns::array::AsArray;
+    use teseladb_columns::datatypes::Float32Type;
+    use teseladb_sql::types::{VECTOR_FLOAT32, VECTOR_SUBTYPE, vector_dimensions};
+
+    vector_dimensions(array.data_type())?;
+    let values = match array.data_type() {
+        DataType::FixedSizeList(..) => array.as_fixed_size_list().value(row),
+        _ => array.as_list::<i32>().value(row),
+    };
+    let values = values.as_primitive::<Float32Type>();
+    if values.null_count() > 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(2 + 4 * values.len());
+    bytes.extend_from_slice(&[VECTOR_FLOAT32, 0]);
+    values.values().iter().for_each(|v| bytes.extend_from_slice(&v.to_le_bytes()));
+    Some(Value::Binary { subtype: VECTOR_SUBTYPE, bytes })
 }
 
 /// The BSON value of a scalar that is not a list or a structure.
@@ -434,6 +459,43 @@ mod tests {
         assert_eq!(value_at(&view, 0).expect("value"), expected);
         assert_eq!(value_at(&large, 0).expect("value"), expected);
         assert_eq!(value_at(&view, 1).expect("value"), Value::Null);
+    }
+
+    /// 026 FR-059: a vector column, `VECTOR(n)` or `VECTOR`, goes as a BSON vector of float32 (binary subtype 9); a
+    /// list of other numbers is still an array.
+    #[test]
+    fn a_vector_goes_as_a_bson_vector_of_float32() {
+        use teseladb_columns::array::{FixedSizeListArray, Float32Array, ListArray};
+        use teseladb_columns::datatypes::{Float32Type, Int64Type};
+        use teseladb_sql::types::{VECTOR_FLOAT32, VECTOR_SUBTYPE, vector_type};
+
+        let DataType::FixedSizeList(vector_element, _) = vector_type(2) else {
+            panic!("a fixed-size list")
+        };
+        let bson = |values: &[f32]| {
+            let mut bytes = vec![VECTOR_FLOAT32, 0];
+            values.iter().for_each(|v| bytes.extend_from_slice(&v.to_le_bytes()));
+            Value::Binary { subtype: VECTOR_SUBTYPE, bytes }
+        };
+        let values = Rc::new(Float32Array::from(vec![1.5, -2.0, 0.25, 4.0]));
+        let fixed = FixedSizeListArray::new(vector_element, 2, values, None);
+        assert_eq!(value_at(&fixed, 0).expect("value"), bson(&[1.5, -2.0]));
+        assert_eq!(value_at(&fixed, 1).expect("value"), bson(&[0.25, 4.0]));
+        let variable = ListArray::from_iter_primitive::<Float32Type, _, _>(vec![
+            Some(vec![Some(1.0), Some(2.0), Some(3.0)]),
+            None,
+        ]);
+        assert_eq!(value_at(&variable, 0).expect("value"), bson(&[1.0, 2.0, 3.0]));
+        assert_eq!(value_at(&variable, 1).expect("value"), Value::Null);
+        // A component that is NULL has no float32 to write: the row stays an array.
+        let holed =
+            ListArray::from_iter_primitive::<Float32Type, _, _>(vec![Some(vec![Some(1.0), None])]);
+        assert_eq!(
+            value_at(&holed, 0).expect("value"),
+            Value::Array(vec![Value::Double(1.0), Value::Null])
+        );
+        let numbers = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![Some(vec![Some(1)])]);
+        assert_eq!(value_at(&numbers, 0).expect("value"), Value::Array(vec![Value::Int64(1)]));
     }
 
     #[test]

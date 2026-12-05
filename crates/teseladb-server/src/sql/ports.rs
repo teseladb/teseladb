@@ -913,6 +913,35 @@ mod tests {
         assert_eq!(bi_type(&list), ColumnType::List(Box::new(ColumnType::Int64)));
     }
 
+    /// 026 FR-059: a vector column is announced as text and its value is `[v1,v2,…]`, from the BSON vector the
+    /// `sql` command writes for it.
+    #[test]
+    fn a_vector_goes_to_the_bi_protocol_as_the_text_of_its_components() {
+        use teseladb_sql::types::{
+            VECTOR_FLOAT32, VECTOR_SUBTYPE, variable_vector_type, vector_type,
+        };
+        let (fixed, variable) = (vector_type(2), variable_vector_type());
+        assert_eq!(bi_type(&fixed), ColumnType::Utf8);
+        assert_eq!(bi_type(&variable), ColumnType::Utf8);
+        let mut bytes = vec![VECTOR_FLOAT32, 0];
+        for v in [1.5_f32, -2.0, 0.1] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let bson = Value::Binary { subtype: VECTOR_SUBTYPE, bytes };
+        let text = BiValue::Utf8("[1.5,-2,0.1]".to_owned());
+        assert_eq!(bi_value_of(&bson, &variable, &ColumnType::Utf8), text);
+        // A row with a NULL component comes as an array, which keeps its NULL.
+        let holed = Value::Array(vec![Value::Double(1.0), Value::Null]);
+        assert_eq!(
+            bi_value_of(&holed, &fixed, &ColumnType::Utf8),
+            BiValue::Utf8("[1,NULL]".to_owned())
+        );
+        assert_eq!(bi_value_of(&Value::Null, &fixed, &ColumnType::Utf8), BiValue::Null);
+        // A list of other numbers keeps the protocol's array.
+        let list = DataType::List(Rc::new(Field::new("item", DataType::Float64, true)));
+        assert_eq!(bi_type(&list), ColumnType::List(Box::new(ColumnType::Float64)));
+    }
+
     #[test]
     fn bson_values_fit_the_type_their_column_is_announced_as() {
         let d = Decimal128::from_parts(false, 12_345, -2).unwrap();

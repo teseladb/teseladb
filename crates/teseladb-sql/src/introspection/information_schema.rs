@@ -7,6 +7,7 @@ use super::table::{Cell, Kind, batch};
 use super::{CatalogTable, INFORMATION_SCHEMA, PG_CATALOG, RelationKind, Visible, pg_types};
 use crate::catalog::TableName;
 use crate::schema::ID_COLUMN;
+use crate::types::{VECTOR_TYPE_NAME, vector_dimensions};
 
 const SCHEMATA: [(&str, Kind); 3] =
     [("catalog_name", Kind::Text), ("schema_name", Kind::Text), ("schema_owner", Kind::Text)];
@@ -108,7 +109,7 @@ fn column_row(
         Cell::Int(i64::try_from(position).unwrap_or(i64::MAX)),
         Cell::Null,
         nullable.into(),
-        pg.sql_name.into(),
+        data_type_name(field.data_type(), pg.sql_name).into(),
         Cell::Null,
         precision,
         scale,
@@ -127,6 +128,16 @@ fn column_row(
         Cell::Null,
         Cell::Null,
     ]
+}
+
+/// The `data_type` of a column of `data_type`, announced as the protocol's type of SQL name `announced`: a vector is
+/// `VECTOR(n)` or `VECTOR`, its name in SQL (026 FR-050), whose values the protocol carries as text.
+fn data_type_name(data_type: &DataType, announced: &str) -> String {
+    match vector_dimensions(data_type) {
+        Some(Some(n)) => format!("{VECTOR_TYPE_NAME}({n})"),
+        Some(None) => VECTOR_TYPE_NAME.to_owned(),
+        None => announced.to_owned(),
+    }
 }
 
 /// The base of the precision of a numeric type, as `numeric_precision_radix` gives it: 2 for the integers and the
