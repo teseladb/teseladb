@@ -152,8 +152,21 @@ pub fn provider(config: Arc<ServerConfig>) -> (u16, Asked) {
     controlled_provider(config, Arc::new(Mutex::new(Mode::Answer)))
 }
 
+/// The indexing and the query key the fake provider takes; a test that rotates the keys changes them.
+pub type Keys = Arc<Mutex<(String, String)>>;
+
+/// The keys of [`set_provider`].
+pub fn test_keys() -> Keys {
+    Arc::new(Mutex::new((test_key(1), test_key(2))))
+}
+
 /// [`provider`], answering in the mode `control` holds when each request comes.
 pub fn controlled_provider(config: Arc<ServerConfig>, control: Control) -> (u16, Asked) {
+    keyed_provider(config, control, test_keys())
+}
+
+/// [`controlled_provider`] taking the keys `keys` holds when each request comes.
+pub fn keyed_provider(config: Arc<ServerConfig>, control: Control, keys: Keys) -> (u16, Asked) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let asked: Asked = Arc::default();
@@ -162,12 +175,16 @@ pub fn controlled_provider(config: Arc<ServerConfig>, control: Control) -> (u16,
         for sock in listener.incoming() {
             let Ok(sock) = sock else { return };
             let (config, kept, control) = (config.clone(), kept.clone(), control.clone());
+            let keys = keys.clone();
             std::thread::spawn(move || {
                 let Ok(mut s) = TlsStream::server(sock, config, &[]) else { return };
                 while let Some((head, body)) = read_request(&mut s) {
                     let (mode, texts) = asked_of(&body);
                     // A document's request takes the indexing key, a query's the query key.
-                    let key = test_key(if mode == "document" { 1 } else { 2 });
+                    let key = {
+                        let keys = keys.lock().unwrap();
+                        if mode == "document" { keys.0.clone() } else { keys.1.clone() }
+                    };
                     assert!(head.contains(&format!("bearer {key}")), "{mode} with its own key");
                     let documents = mode == "document";
                     let http = loop {
