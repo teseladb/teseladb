@@ -9,7 +9,7 @@
 
 use teseladb_infer::tensor::{DataType, Element};
 
-use crate::tests::support::{LATEST_OPSET, OpTester};
+use crate::tests::support::{LATEST_OPSET, OpTester, RandomValueGenerator};
 
 /// An input or an output of a test: its shape and its elements.
 type Operand<'a, T> = (&'a [usize], &'a [T]);
@@ -1096,15 +1096,17 @@ fn prelu_same_shape_and_channels() {
     run2::<f32, f32, f32>("PRelu", L, (&[2, 2, 2], &x), (&[2, 1], &s), (&[2, 2, 2], &y));
 }
 
-// The original's PRelu_MultiChannel4D draws its values at random; here a fixed sequence over the same range.
+// The original's PRelu_MultiChannel4D, its values drawn from seed 2345 as its Linux build draws them (on macOS the
+// original's C++ library draws others from the same seed).
 #[test]
 fn prelu_multi_channel_4d() {
+    let mut random = RandomValueGenerator::new(2345);
     for (slope_is_initializer, n, c, h, w) in
         [(true, 5, 4, 3, 2), (false, 5, 4, 3, 2), (true, 3, 1, 1, 1), (false, 3, 1, 1, 1)]
     {
         let len = n * c * h * w;
-        let x: Vec<f32> = (0..len).map(|i| ((i * 7919) % 320) as f32 / 10.0 - 16.0).collect();
-        let s: Vec<f32> = (0..c).map(|i| ((i * 37) % 20) as f32 / 10.0 - 1.0).collect();
+        let x = random.uniform(len, -16.0, 16.0);
+        let s = random.uniform(c, -1.0, 1.0);
         let y: Vec<f32> = (0..len).map(|i| prelu(x[i], s[i / (h * w) % c])).collect();
         run_prelu((&[n, c, h, w], &x), (&[c, 1, 1], &s), &y, slope_is_initializer);
     }

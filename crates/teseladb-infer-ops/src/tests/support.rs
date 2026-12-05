@@ -262,6 +262,46 @@ pub(crate) fn uniform(seed: u64, n: usize, low: f32, high: f32) -> Vec<f32> {
         .collect()
 }
 
+/// Modulus of `std::minstd_rand0`, the `std::default_random_engine` of the C++ library the original's Linux build
+/// links (libstdc++).
+const MINSTD_MODULUS: u64 = (1 << 31) - 1;
+/// Multiplier of `std::minstd_rand0`.
+const MINSTD_RAND0_MULTIPLIER: u64 = 16_807;
+
+/// The original's `RandomValueGenerator` with a fixed seed, as its Linux build draws: `std::default_random_engine` of
+/// libstdc++ (`minstd_rand0`) and `std::uniform_real_distribution<float>`, whose canonical value libstdc++ takes from
+/// one draw in 32-bit floats. The C++ library of macOS (libc++) takes `minstd_rand` as its default engine and draws
+/// other values from the same seed.
+pub(crate) struct RandomValueGenerator {
+    state: u64,
+}
+
+impl RandomValueGenerator {
+    /// A generator seeded as `std::minstd_rand0(seed)`.
+    pub(crate) fn new(seed: u32) -> RandomValueGenerator {
+        let state = u64::from(seed) % MINSTD_MODULUS;
+        RandomValueGenerator { state: if state == 0 { 1 } else { state } }
+    }
+
+    fn next(&mut self) -> u64 {
+        self.state = self.state * MINSTD_RAND0_MULTIPLIER % MINSTD_MODULUS;
+        self.state
+    }
+
+    /// libstdc++'s `generate_canonical<float, 24>`: the engine's 31 bits cover the 24 of a float in one draw, divided
+    /// by the engine's range rounded to a float, and a value that rounds to 1 is the float just below it.
+    fn canonical(&mut self) -> f32 {
+        let range = (MINSTD_MODULUS - 1) as f32;
+        let value = (self.next() - 1) as f32 / range;
+        if value >= 1.0 { 1.0f32.next_down() } else { value }
+    }
+
+    /// `Uniform<float>(dims, min, max)`: `count` values in `[min, max)`, as `canonical * (max - min) + min`.
+    pub(crate) fn uniform(&mut self, count: usize, min: f32, max: f32) -> Vec<f32> {
+        (0..count).map(|_| self.canonical() * (max - min) + min).collect()
+    }
+}
+
 /// The original's activation inputs: ordinary values, values whose exponential overflows, the smallest normal and
 /// subnormals, the largest values and infinity; then its random batches in [-1, 1) (a sample of them under Miri).
 pub(crate) fn activation_inputs_f32() -> Vec<Vec<f32>> {
@@ -347,6 +387,20 @@ fn exact<T: Element>(expected: &Tensor<'_>, got: &Tensor<'_>) -> Result<(), Stri
         None => Ok(()),
         Some(i) => Err(format!("element {i} is {:?}, expected {:?}", have[i], want[i])),
     }
+}
+
+#[test]
+fn the_random_values_are_those_of_the_original_on_linux() {
+    // PRelu_MultiChannel4D's draws from seed 2345, printed by the original's code built with GCC 12 on aarch64 and
+    // x86_64: the first of the 120 inputs, the four slopes after them, and the last three inputs and slope.
+    let mut random = RandomValueGenerator::new(2345);
+    let inputs = random.uniform(120, -16.0, 16.0);
+    assert_eq!(inputs[..3], [-15.412709, -1.4043779, 12.623377]);
+    assert_eq!(inputs[119], 11.26173);
+    assert_eq!(random.uniform(4, -1.0, 1.0), [-0.2553211, 0.818413, -0.93187153, 0.03540492]);
+    random.uniform(124 + 3 + 1, -16.0, 16.0);
+    assert_eq!(random.uniform(3, -16.0, 16.0), [0.335289, 3.2176533, -0.9137869]);
+    assert_eq!(random.uniform(1, -1.0, 1.0), [0.12422788]);
 }
 
 #[test]
