@@ -41,6 +41,8 @@ struct Operand {
     tensor: Tensor<'static>,
     /// An input that is a weight of the graph (the original's constant initializer), not one of its inputs.
     initializer: bool,
+    /// An optional input the node leaves out (the original's `AddOptionalInputEdge`): its tensor is not used.
+    missing: bool,
 }
 
 /// The split of a job with `threads` threads whose tasks run in turn on the calling thread, counted.
@@ -111,7 +113,14 @@ impl OpTester {
         let shape = TensorShape::new(dims).expect("shape of the test");
         let tensor =
             Tensor::from_vec(shape, values.to_vec(), &mut self.memory).expect("tensor of the test");
-        Operand { tensor, initializer: false }
+        Operand { tensor, initializer: false, missing: false }
+    }
+
+    /// Leaves out an optional input of element type `T`, as the original's `AddOptionalInputEdge`.
+    pub(crate) fn add_optional_input_edge<T: Element>(&mut self) -> &mut Self {
+        let operand = Operand { missing: true, ..self.operand::<T>(&[0], &[]) };
+        self.inputs.push(operand);
+        self
     }
 
     /// Adds an input of shape `dims`.
@@ -196,11 +205,12 @@ impl OpTester {
             op_type: self.op_type.to_string(),
             overload: String::new(),
             version: self.version,
-            inputs: (0..inputs).map(Some).collect(),
+            inputs: (0..inputs).map(|i| (!self.inputs[i as usize].missing).then_some(i)).collect(),
             outputs: (inputs..count).map(Some).collect(),
             attributes: self.attributes.clone(),
         };
         let weight = |i: &u32| self.inputs[*i as usize].initializer;
+        let given = |i: &u32| !self.inputs[*i as usize].missing;
         let initializers = (0..inputs)
             .filter(weight)
             .zip(0u32..)
@@ -209,7 +219,7 @@ impl OpTester {
         Graph {
             name: String::new(),
             values,
-            inputs: (0..inputs).filter(|i| !weight(i)).collect(),
+            inputs: (0..inputs).filter(|i| !weight(i) && given(i)).collect(),
             outputs: (inputs..count).collect(),
             initializers,
             nodes: vec![node],
@@ -224,7 +234,7 @@ impl OpTester {
         let kernel = registry.find(&graph, node).map_err(|e| e.to_string())?;
         let kernel = kernel.create(node, &graph).map_err(|e| e.to_string())?;
         let inputs: Vec<Option<&Tensor<'_>>> =
-            self.inputs.iter().map(|t| Some(&t.tensor)).collect();
+            self.inputs.iter().map(|t| (!t.missing).then_some(&t.tensor)).collect();
         let mut slots: Vec<KernelOutput> =
             self.outputs.iter().map(|t| KernelOutput::new(t.tensor.dtype())).collect();
         let mut memory = JobMemory::new(TEST_MEMORY_BYTES);

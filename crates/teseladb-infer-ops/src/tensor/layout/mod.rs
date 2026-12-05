@@ -21,6 +21,22 @@ use teseladb_infer::exec::{
 };
 use teseladb_infer::tensor::{DataType, Element, Tensor, TensorError, TensorShape};
 
+/// Runs `$body` with `$E` the element type of `$dtype`, a [`DataType`] in scope where it is called.
+macro_rules! with_element {
+    ($dtype:expr, $E:ident => $body:expr) => {
+        with_element!(@ $dtype, $E, $body, F32 f32, F64 f64, Bool bool, I8 i8, U8 u8, I16 i16, U16 u16,
+            I32 i32, U32 u32, I64 i64, U64 u64)
+    };
+    (@ $dtype:expr, $E:ident, $body:expr, $($variant:ident $t:ty),*) => {
+        match $dtype {
+            $(DataType::$variant => {
+                type $E = $t;
+                $body
+            })*
+        }
+    };
+}
+
 /// A version range as the original registers it: closed, or open at its end (`None`).
 type Range = (i64, Option<i64>);
 
@@ -234,13 +250,17 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
         registry.register(def("Identity", range, &[(V, &DataType::ALL)]), create_identity)?;
     }
     reshape::register(registry)?;
+    concat_split::register(registry)?;
     transpose::register(registry)?;
     Ok(())
 }
 
+mod concat_split;
 mod reshape;
 mod transpose;
 
+#[cfg(test)]
+mod concat_split_tests;
 #[cfg(test)]
 mod reshape_tests;
 #[cfg(test)]
