@@ -106,12 +106,16 @@ impl Parallel for InTurn {
 /// A test of one operator: a node and its data.
 pub(crate) struct OpTester {
     op_type: &'static str,
+    /// The domain of the operator, empty for the standard one.
+    domain: &'static str,
     version: i64,
     attributes: Vec<Attribute>,
     inputs: Vec<Operand>,
     outputs: Vec<Operand>,
     rtol: f64,
     atol: f64,
+    /// Limit of the memory of the test's tensors and of the job the node runs in.
+    memory_limit: usize,
     memory: JobMemory,
     parallel: InTurn,
     /// Whether the kernel gets the chance to reorder its weights before the run, as a prepared model gives it (the
@@ -131,20 +135,44 @@ impl OpTester {
 
     /// A test of standard operator `op_type` at opset `version`.
     pub(crate) fn with_opset(op_type: &'static str, version: i64) -> OpTester {
+        OpTester::with_domain(op_type, version, "")
+    }
+
+    /// A test of operator `op_type` of `domain` at opset `version`, as the original's
+    /// `OpTester(op_type, version, domain)`.
+    pub(crate) fn with_domain(
+        op_type: &'static str,
+        version: i64,
+        domain: &'static str,
+    ) -> OpTester {
         OpTester {
             op_type,
+            domain,
             version,
             attributes: Vec::new(),
             inputs: Vec::new(),
             outputs: Vec::new(),
             rtol: DEFAULT_RTOL,
             atol: DEFAULT_ATOL,
+            memory_limit: TEST_MEMORY_BYTES,
             memory: JobMemory::new(TEST_MEMORY_BYTES),
             parallel: InTurn { threads: 1, tasks: Cell::new(0) },
             pre_pack: true,
             pre_packed: Cell::new(0),
             shape_to_tensor_data: true,
         }
+    }
+
+    /// Gives the test's tensors and the node's job `bytes` of memory each, for a test whose shapes need more than
+    /// the default; it comes before the inputs and outputs.
+    pub(crate) fn set_job_memory(&mut self, bytes: usize) -> &mut Self {
+        assert!(
+            self.inputs.is_empty() && self.outputs.is_empty(),
+            "the job memory is set before the inputs and outputs"
+        );
+        self.memory_limit = bytes;
+        self.memory = JobMemory::new(bytes);
+        self
     }
 
     /// Lets the kernel reorder the weights among its inputs before the run (`true`, the default) or not, as the
@@ -207,6 +235,14 @@ impl OpTester {
     ) -> &mut Self {
         let operand = Operand { initializer: is_initializer, ..self.operand(dims, values) };
         self.inputs.push(operand);
+        self
+    }
+
+    /// Leaves out an optional output of element type `T`, as the original's `AddOptionalOutputEdge`: the node does
+    /// not produce it and the test does not compare it.
+    pub(crate) fn add_optional_output_edge<T: Element>(&mut self) -> &mut Self {
+        let operand = Operand { missing: true, ..self.operand::<T>(&[0], &[]) };
+        self.outputs.push(operand);
         self
     }
 
@@ -285,14 +321,15 @@ impl OpTester {
             self.inputs.iter().chain(&self.outputs).enumerate().map(|(i, t)| typed(i, t)).collect();
         let count = values.len() as u32;
         let inputs = self.inputs.len() as u32;
+        let produced = |i: &u32| !self.outputs[(*i - inputs) as usize].missing;
         let node = Node {
             name: String::new(),
-            domain: String::new(),
+            domain: self.domain.to_string(),
             op_type: self.op_type.to_string(),
             overload: String::new(),
             version: self.version,
             inputs: (0..inputs).map(|i| (!self.inputs[i as usize].missing).then_some(i)).collect(),
-            outputs: (inputs..count).map(Some).collect(),
+            outputs: (inputs..count).map(|i| produced(&i).then_some(i)).collect(),
             attributes: self.attributes.clone(),
         };
         let weight = |i: &u32| self.inputs[*i as usize].initializer;
@@ -306,14 +343,14 @@ impl OpTester {
             name: String::new(),
             values,
             inputs: (0..inputs).filter(|i| !weight(i) && given(i)).collect(),
-            outputs: (inputs..count).collect(),
+            outputs: (inputs..count).filter(produced).collect(),
             initializers,
             nodes: vec![node],
         }
     }
 
-    /// Runs the node and gives its outputs, or the reason it does not run.
-    pub(crate) fn outputs(&mut self) -> Result<Vec<Tensor<'static>>, String> {
+    /// Runs the node and gives its outputs, or the reason it does not run; a left-out output is `None`.
+    fn produced(&mut self) -> Result<Vec<Option<Tensor<'static>>>, String> {
         let registry = registry()?;
         let graph = self.graph();
         let node = &graph.nodes[0];
@@ -331,24 +368,40 @@ impl OpTester {
         }
         let inputs: Vec<Option<&Tensor<'_>>> =
             self.inputs.iter().map(|t| (!t.missing).then_some(&t.tensor)).collect();
-        let mut slots: Vec<KernelOutput> =
-            self.outputs.iter().map(|t| KernelOutput::new(t.tensor.dtype())).collect();
-        let mut memory = JobMemory::new(TEST_MEMORY_BYTES);
+        let mut slots: Vec<KernelOutput> = self
+            .outputs
+            .iter()
+            .map(|t| {
+                if t.missing { KernelOutput::unused() } else { KernelOutput::new(t.tensor.dtype()) }
+            })
+            .collect();
+        let mut memory = JobMemory::new(self.memory_limit);
         let mut ctx = KernelContext::new(node, &inputs, &mut slots, &mut memory, &self.parallel);
         kernel.compute(&mut ctx).map_err(|e| e.to_string())?;
         slots
             .iter_mut()
+            .zip(&self.outputs)
             .enumerate()
-            .map(|(i, s)| s.take().ok_or_else(|| format!("output {i} not produced")))
+            .map(|(i, (s, want))| match (want.missing, s.take()) {
+                (true, _) => Ok(None),
+                (false, Some(t)) => Ok(Some(t)),
+                (false, None) => Err(format!("output {i} not produced")),
+            })
             .collect()
     }
 
-    /// Runs the node and fails unless every output is the expected one.
+    /// Runs the node and gives its outputs, or the reason it does not run.
+    pub(crate) fn outputs(&mut self) -> Result<Vec<Tensor<'static>>, String> {
+        Ok(self.produced()?.into_iter().flatten().collect())
+    }
+
+    /// Runs the node and fails unless every output it produces is the expected one.
     pub(crate) fn run(&mut self) {
         let label = format!("{} at opset {}", self.op_type, self.version);
-        let got = self.outputs().unwrap_or_else(|e| panic!("{label}: {e}"));
+        let got = self.produced().unwrap_or_else(|e| panic!("{label}: {e}"));
         assert_eq!(got.len(), self.outputs.len(), "{label}: number of outputs");
         for (i, (have, want)) in got.iter().zip(&self.outputs).enumerate() {
+            let Some(have) = have else { continue };
             let result = if want.sorted {
                 compare_sorted(&want.tensor, have, self.rtol, self.atol)
             } else {

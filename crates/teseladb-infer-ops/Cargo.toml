@@ -14,3 +14,4 @@ workspace = true
 [dependencies]
 teseladb-infer = { path = "../teseladb-infer" }
 teseladb-infer-math = { path = "../teseladb-infer-math" }
+teseladb-names = { path = "../teseladb-names" }

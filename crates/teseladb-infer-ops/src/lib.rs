@@ -49,5 +49,6 @@ pub fn cpu_kernels() -> Result<KernelRegistry, KernelRegistryError> {
     reduction::register(&mut registry)?;
     nn::norm::register(&mut registry)?;
     nn::conv::register(&mut registry)?;
+    contrib::register(&mut registry)?;
     Ok(registry)
 }

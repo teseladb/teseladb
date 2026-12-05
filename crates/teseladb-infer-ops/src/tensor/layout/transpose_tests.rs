@@ -201,11 +201,11 @@ fn reference(x: &[f32], dims: &[usize], perm: &[usize]) -> (Vec<usize>, Vec<f32>
 }
 
 // The original runs these shapes on another provider against its CPU kernel (Transpose0213, Transpose0213_V2 and
-// Transpose3DImpl); here the kernel runs against the definition, with an outer dimension of 8 in place of 64 so that
-// a tensor fits the memory of the tester's job (1 under Miri).
+// Transpose3DImpl); here the kernel runs against the definition with the original's shapes (an outer dimension of 1
+// under Miri).
 #[test]
 fn transpose_0213_and_3d_impl_shapes() {
-    let outer = if cfg!(miri) { 1 } else { 8 };
+    let outer = if cfg!(miri) { 1 } else { 64 };
     let cases: [(&[usize], &[usize]); 6] = [
         (&[outer, 128, 16, 64], &[0, 2, 1, 3]),
         (&[outer, 128, 64, 2], &[0, 2, 1, 3]),
@@ -218,7 +218,12 @@ fn transpose_0213_and_3d_impl_shapes() {
         let x = uniform(i as u64 + 1, dims.iter().product(), -10.0, 10.0);
         let (out_dims, y) = reference(&x, dims, perm);
         let perm: Vec<i64> = perm.iter().map(|&p| p as i64).collect();
-        transpose(dims, &x, Some(&perm), &out_dims, &y, &[LATEST_OPSET]);
+        // The input and the expected output, or the output and the kernel's work, in the memory of the job.
+        let bytes = 2 * size_of_val(x.as_slice());
+        let mut test = OpTester::new("Transpose");
+        test.set_job_memory(bytes).add_attribute_ints("perm", &perm);
+        test.add_input::<f32>(dims, &x).add_output::<f32>(&out_dims, &y);
+        test.run();
     }
 }
 

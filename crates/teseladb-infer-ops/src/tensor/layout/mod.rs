@@ -250,24 +250,72 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
         registry.register(def("Identity", range, &[(V, &DataType::ALL)]), create_identity)?;
     }
     reshape::register(registry)?;
+    bit_cast::register(registry)?;
+    cast::register(registry)?;
     concat_split::register(registry)?;
     constant_of_shape::register(registry)?;
+    dropout::register(registry)?;
+    expand::register(registry)?;
+    eye_like::register(registry)?;
+    one_hot::register(registry)?;
+    pad::register(registry)?;
+    range::register(registry)?;
+    reverse_sequence::register(registry)?;
+    slice::register(registry)?;
+    tile::register(registry)?;
     transpose::register(registry)?;
+    trilu::register(registry)?;
     Ok(())
 }
 
+mod bit_cast;
+mod cast;
 mod concat_split;
 mod constant_of_shape;
+mod dropout;
+mod expand;
+mod eye_like;
+mod one_hot;
+mod pad;
+mod range;
 mod reshape;
+mod reverse_sequence;
+mod slice;
+mod tile;
 mod transpose;
+mod trilu;
 
+#[cfg(test)]
+mod bit_cast_tests;
+#[cfg(test)]
+mod cast_tests;
 #[cfg(test)]
 mod concat_split_tests;
 #[cfg(test)]
 mod constant_of_shape_tests;
 #[cfg(test)]
+mod dropout_tests;
+#[cfg(test)]
+mod expand_tests;
+#[cfg(test)]
+mod eye_like_tests;
+#[cfg(test)]
+mod one_hot_tests;
+#[cfg(test)]
+mod pad_tests;
+#[cfg(test)]
+mod range_tests;
+#[cfg(test)]
 mod reshape_tests;
+#[cfg(test)]
+mod reverse_sequence_tests;
+#[cfg(test)]
+mod slice_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tile_tests;
+#[cfg(test)]
 mod transpose_tests;
+#[cfg(test)]
+mod trilu_tests;

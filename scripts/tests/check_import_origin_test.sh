@@ -92,6 +92,42 @@ for case in "check-embed-import.sh|embed-import.txt|files.tsv|teseladb-embed|che
   inventory "$d" "$tsv" "core/kernel.cc 120 0123abcd MIT $crate translated"
   expect "$script: an origin that is not a SHA-256" "$d" "$script" 1 "^$label: $file: no origin header"
 
+  # A file translated from several originals carries one origin line per original: every one needs its row.
+  d=$(fixture "$label-second-unknown" "$script" "$list" "$crate")
+  printf '%s// Origin: %s\n%s' "$header" "$OTHER" 'pub fn f() {}' > "$d/$file"
+  printf '%s\n' "$file" >> "$d/scripts/$list"
+  inventory "$d" "$tsv" "core/kernel.cc 120 $HASH MIT $crate translated"
+  expect "$script: a second origin without its row in the inventory" "$d" "$script" 1 \
+    "^$label: $file: $OTHER has no row in .*import/$tsv"
+
+  d=$(fixture "$label-second-both" "$script" "$list" "$crate")
+  printf '%s// Origin: %s\n%s' "$header" "$OTHER" 'pub fn f() {}' > "$d/$file"
+  printf '%s\n' "$file" >> "$d/scripts/$list"
+  inventory "$d" "$tsv" "core/kernel.cc 120 $HASH MIT $crate translated" "core/other.cc 80 $OTHER MIT $crate translated"
+  expect "$script: two origins, each with its row" "$d" "$script" 0 "^$label: OK$"
+
+  d=$(fixture "$label-second-malformed" "$script" "$list" "$crate")
+  printf '%s// Origin: %s\n%s' "$header" "${OTHER:1}" 'pub fn f() {}' > "$d/$file"
+  printf '%s\n' "$file" >> "$d/scripts/$list"
+  inventory "$d" "$tsv" "core/kernel.cc 120 $HASH MIT $crate translated"
+  expect "$script: a second origin that is not a SHA-256" "$d" "$script" 1 \
+    "^$label: $file: origin line '// Origin: ${OTHER:1}' is not a SHA-256"
+
+  d=$(fixture "$label-late" "$script" "$list" "$crate")
+  printf '%s%s\n// Origin: %s\n' "$header" 'pub fn f() {}' "$OTHER" > "$d/$file"
+  printf '%s\n' "$file" >> "$d/scripts/$list"
+  inventory "$d" "$tsv" "core/kernel.cc 120 $HASH MIT $crate translated"
+  expect "$script: an origin further down the file without its row" "$d" "$script" 1 \
+    "^$label: $file: $OTHER has no row in .*import/$tsv"
+
+  # The digest is looked up in the sha256 column: the same digits in another field are not the original's row.
+  d=$(fixture "$label-other-column" "$script" "$list" "$crate")
+  printf '%s%s' "$header" 'pub fn f() {}' > "$d/$file"
+  printf '%s\n' "$file" >> "$d/scripts/$list"
+  inventory "$d" "$tsv" "core/kernel.cc 120 $OTHER MIT $HASH translated"
+  expect "$script: the digest only in a field other than sha256" "$d" "$script" 1 \
+    "^$label: $file: $HASH has no row in .*import/$tsv"
+
   d=$(fixture "$label-elsewhere" "$script" "$list" "$crate")
   mkdir -p "$WORK/$label-specs/specs/026-incrustaciones/import"
   printf 'path\tsha256\ncore/kernel.cc\t%s\n' "$HASH" > "$WORK/$label-specs/specs/026-incrustaciones/import/$tsv"
