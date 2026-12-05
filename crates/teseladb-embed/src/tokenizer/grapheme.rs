@@ -115,6 +115,27 @@ impl Context {
     }
 }
 
+/// A grapheme cluster read one character at a time, for a reader that cannot look at the whole text at once.
+#[derive(Debug, Clone, Copy)]
+pub struct Cluster(Context);
+
+impl Cluster {
+    /// The cluster that starts with `c`.
+    pub fn start(c: char) -> Self {
+        Self(Context::start(grapheme_record(c)))
+    }
+
+    /// Whether `c` starts a new cluster after this one.
+    pub fn breaks_before(&self, c: char) -> bool {
+        self.0.breaks_before(grapheme_record(c))
+    }
+
+    /// The cluster once `c`, which does not break it, joins it.
+    pub fn after(self, c: char) -> Self {
+        Self(self.0.after(grapheme_record(c)))
+    }
+}
+
 /// The end of the grapheme cluster that starts at byte `start` of `text`, which must be a cluster boundary (the
 /// start of the text or the end of the cluster before); `start` itself at the end of the text.
 pub fn next_boundary(text: &str, start: usize) -> usize {
