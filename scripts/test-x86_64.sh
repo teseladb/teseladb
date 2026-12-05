@@ -10,7 +10,9 @@
 # `TESELADB_EXPECT_MATH_KERNELS` those of teseladb-infer-math if its SSE2, AVX and FMA3 product kernels
 # do not (026 FR-081), and `TESELADB_EXPECT_QUANT_KERNELS` its SSE2, SSE4.1 and AVX2 8-bit product kernels
 # (026 T224). The emulator has no AVX-512, so that kernel runs only on a CPU that has it.
-#   scripts/test-x86_64.sh [crate...]
+# The arguments after `--` (test filters, `--skip`) go to every test binary, and RUST_TEST_THREADS, when it is
+# set, reaches the binaries inside the container.
+#   scripts/test-x86_64.sh [crate...] [-- test-args...]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -18,7 +20,12 @@ TARGET=x86_64-unknown-linux-musl
 IMAGE=teseladb-x86_64-qemu
 # The crates (by folder) that build and run only on Linux with glibc (023 FR-007, D-177).
 LINUX_CRATES=" teseladb-engine teseladb-sys teseladb-io teseladb-server "
-crates=("$@")
+crates=()
+while [[ $# -gt 0 && $1 != -- ]]; do crates+=("$1"); shift; done
+[[ ${1:-} == -- ]] && shift
+test_args=("$@")
+threads=()
+[[ -n ${RUST_TEST_THREADS:-} ]] && threads=(-e "RUST_TEST_THREADS=$RUST_TEST_THREADS")
 if [[ ${#crates[@]} -eq 0 ]]; then
   for d in crates/*/; do
     c=$(basename "$d")
@@ -43,17 +50,24 @@ while IFS= read -r run; do runs+=("$run"); done < <(
 
 # The repository is mounted at its own path: the tests find their files through paths fixed at
 # build time (`env!("CARGO_MANIFEST_DIR")`). Every binary runs from its crate's directory, as
-# `cargo test` does.
+# `cargo test` does. The runs go as one argument, a line each, and the test arguments after it.
+run_lines=$(printf '%s\n' "${runs[@]}")
 docker run --rm -i -e TESELADB_EXPECT_ACCEL=crc32c,sha1,sha256,adler32 -e TESELADB_EXPECT_ROW_SUMS=sse2,avx2 \
   -e TESELADB_EXPECT_MATH_KERNELS=sse2,avx,fma3 -e TESELADB_EXPECT_QUANT_KERNELS=sse2,sse41,avx2 \
-  -v "$PWD:$PWD" -w "$PWD" \
-  "$IMAGE" sh -s -- "${runs[@]}" <<'EOF'
+  ${threads[@]+"${threads[@]}"} -v "$PWD:$PWD" -w "$PWD" \
+  "$IMAGE" sh -s -- "$run_lines" ${test_args[@]+"${test_args[@]}"} <<'EOF'
 fail=0
-for run in "$@"; do
+runs=$1
+shift
+newline='
+'
+IFS=$newline
+for run in $runs; do
+  IFS=' '
   dir=${run%%:*}
   bin=${run#*:}
   name=$(basename "$bin")
-  if out=$(cd "$dir" && qemu-x86_64 -cpu max "$bin" 2>&1); then
+  if out=$(cd "$dir" && qemu-x86_64 -cpu max "$bin" "$@" 2>&1); then
     echo "$out" | grep -E "^test result|^[a-z_]+: ok" | sed "s|^|$name: |"
   else
     echo "$out"

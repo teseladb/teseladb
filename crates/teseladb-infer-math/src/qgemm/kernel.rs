@@ -264,6 +264,11 @@ impl QuantKernel {
         }
     }
 
+    /// The level of the ladder this kernel stands on, which also picks the symmetric convolution's kernels.
+    pub(crate) fn level(self) -> QuantChoice {
+        self.level
+    }
+
     /// Whether the product of these signs gives each pair of `K` saturated to 16 bits with this kernel.
     #[must_use]
     pub fn saturates(self, a_signed: bool, b_signed: bool) -> bool {
