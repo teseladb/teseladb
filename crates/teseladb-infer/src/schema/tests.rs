@@ -386,6 +386,7 @@ fn node(op: &str, domain: &str, version: i64) -> Node {
         name: "n".into(),
         domain: domain.into(),
         op_type: op.into(),
+        overload: String::new(),
         version,
         inputs: vec![Some(0), Some(1)],
         outputs: vec![Some(2)],
@@ -466,9 +467,13 @@ fn deprecated_version_is_refused() {
 fn operator_set_version_of_the_binary() {
     assert_eq!(OPERATOR_SET_VERSION, 1);
     let graph = Graph { nodes: vec![node("Add", "", 14)], ..Graph::default() };
-    let model = Model { opsets: vec![Opset { domain: String::new(), version: 14 }], graph };
+    let model = Model {
+        opsets: vec![Opset { domain: String::new(), version: 14 }],
+        graph,
+        functions: vec![],
+    };
     assert_eq!(min_operator_set(&model), Ok(1));
     let graph = Graph { nodes: vec![node("Resize", "", 14)], ..Graph::default() };
-    let model = Model { opsets: vec![], graph };
+    let model = Model { opsets: vec![], graph, functions: vec![] };
     assert!(matches!(min_operator_set(&model), Err(SchemaError::NotFound { .. })));
 }

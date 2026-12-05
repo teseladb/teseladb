@@ -16,7 +16,10 @@
 //! whose constraint allows a single type (`T` of `QEmbedLayerNormalization`, float) takes it; any other keeps the
 //! type the function wrote. A node of an operator with no inference function gets its output types this way too,
 //! after the inference through the newest body of its schema when it has one (`MeanVarianceNormalization`,
-//! `LessOrEqual` 12): the body is inferred as a graph of its own, down to 16 bodies inside one another.
+//! `LessOrEqual` 12): the body is inferred as a graph of its own, down to 16 bodies inside one another. A node of an
+//! operator no schema has is inferred the same way through the model's function of its domain, operator and
+//! overload. A body gets the data of the call's constant inputs and the shape data propagated to its inputs, and the
+//! shape data of its outputs go back to the call's.
 //!
 //! The subgraphs of `If`, `Loop` and `Scan` are inferred when their node's function asks: their inputs take the
 //! types the node gives, they read the values of the graphs around them by name, and their outputs go back to the
@@ -32,7 +35,8 @@ use std::fmt;
 
 use super::bodies;
 use super::data_propagation::{DataPropagationContext, ShapeData};
-use super::function::{self, FunctionError, MAX_FUNCTION_DEPTH};
+use super::function::{self, FunctionError, FunctionSource, MAX_FUNCTION_DEPTH, ModelFunctions};
+use super::parser::proto::FunctionText;
 use super::symbolic::fail;
 use super::{ConstData, GraphInferencer, InferenceContext, InferenceFailure, TypeInfo};
 use crate::model::{AttrValue, Attribute, Graph, Model, Node, TensorValue, ValueType, Weight};
@@ -90,8 +94,13 @@ impl InferenceError {
 /// [`InferenceError`] for the first node whose inference fails or whose inferred type disagrees with the declared one,
 /// for an operator out of scope, and for a weight that disagrees with the type of its graph input.
 pub fn infer_model(model: &Model, weights: &[Weight<'_>]) -> Result<Model, InferenceError> {
-    let mut engine =
-        Engine { weights, symbolic: BTreeMap::new(), inferred: HashMap::new(), depth: 0 };
+    let mut engine = Engine {
+        weights,
+        functions: &model.functions,
+        symbolic: BTreeMap::new(),
+        inferred: HashMap::new(),
+        depth: 0,
+    };
     engine.graph(&model.graph, &BTreeMap::new(), None)?;
     let mut out = model.clone();
     apply(&engine.inferred, &model.graph, &mut out.graph)?;
@@ -103,6 +112,8 @@ type Inferred = HashMap<*const Graph, BTreeMap<String, TypeInfo>>;
 
 struct Engine<'a, 'd> {
     weights: &'a [Weight<'d>],
+    /// The model's functions, whose calls are inferred through their bodies.
+    functions: &'a [FunctionText],
     /// The data of shapes propagated to each value, by name, over every graph.
     symbolic: BTreeMap<String, ShapeData>,
     inferred: Inferred,
@@ -125,7 +136,18 @@ impl<'a, 'd> Engine<'a, 'd> {
         outer: &BTreeMap<String, TypeInfo>,
         inputs: Option<&[Option<TypeInfo>]>,
     ) -> Result<Vec<Option<TypeInfo>>, InferenceError> {
-        let mut scope = Scope { types: outer.clone(), data: BTreeMap::new() };
+        self.graph_with_data(graph, outer, inputs, BTreeMap::new())
+    }
+
+    /// [`Engine::graph`], with the data of some of its inputs (those of a call's constant inputs).
+    fn graph_with_data(
+        &mut self,
+        graph: &'a Graph,
+        outer: &BTreeMap<String, TypeInfo>,
+        inputs: Option<&[Option<TypeInfo>]>,
+        data: BTreeMap<String, ConstData<'a>>,
+    ) -> Result<Vec<Option<TypeInfo>>, InferenceError> {
+        let mut scope = Scope { types: outer.clone(), data };
         for v in &graph.values {
             if let Some(t) = &v.ty {
                 scope.types.insert(v.name.clone(), TypeInfo::of(t));
@@ -212,8 +234,17 @@ impl<'a, 'd> Engine<'a, 'd> {
         node: &'a Node,
         scope: &mut Scope<'a>,
     ) -> Result<(), InferenceError> {
-        let registered =
-            schema::resolve(node).map_err(|e| InferenceError::node(node, e.to_string()))?;
+        let registered = match schema::resolve(node) {
+            Ok(r) => r,
+            Err(e) => {
+                // An operator no schema has may be a function of the model (the format's
+                // `model_local_functions_map`).
+                return match ModelFunctions(self.functions).body(node, &[]) {
+                    Some(body) => self.local_call(graph, node, &body, scope),
+                    None => Err(InferenceError::node(node, e.to_string())),
+                };
+            }
+        };
         // The numbers of inputs and outputs are checked against the schema first, as the original's graph does, so a
         // function never reads an input or writes an output the schema does not have; the rest of the node's check
         // against its schema is the checker's (`OpSchema::verify`).
@@ -243,9 +274,10 @@ impl<'a, 'd> Engine<'a, 'd> {
                 infer(&mut ctx).map_err(|e| InferenceError::node(node, e.0))?;
                 ctx.into_outputs()
             }
-            None if bodies::has_function(schema) => {
-                self.infer_body(node, schema, &input_types, outputs.len())?
-            }
+            None if bodies::has_function(schema) => match bodies::function_body(schema, None) {
+                Some(body) => self.infer_call(node, &body, &inputs, &outputs, scope)?,
+                None => vec![TypeInfo::default(); outputs.len()],
+            },
             None => vec![TypeInfo::default(); outputs.len()],
         };
         for (i, (name, mut inferred)) in outputs.iter().zip(written).enumerate() {
@@ -270,39 +302,80 @@ impl<'a, 'd> Engine<'a, 'd> {
         Ok(())
     }
 
-    /// The types of a node's outputs inferred through the newest body of its schema, which has no inference function
-    /// (the format's `ProcessCall`): the body is a graph of its own whose inputs take the node's types and whose
-    /// references to attributes take the node's values.
-    fn infer_body(
-        &self,
+    /// The types of a call's outputs inferred through a body (the format's `ProcessCall`): the body is a graph of its
+    /// own whose inputs take the call's types, the data of its constant inputs and the shape data propagated to them
+    /// (`BindValuesOnCall`), and whose references to attributes take the call's values or the function's defaults.
+    /// The shape data of the body's outputs go back to the call's (`BindValuesOnReturn`).
+    fn infer_call(
+        &mut self,
         node: &Node,
-        schema: &OpSchema,
-        input_types: &[Option<TypeInfo>],
-        outputs: usize,
+        body: &FunctionText,
+        inputs: &[Option<&str>],
+        outputs: &[Option<&str>],
+        scope: &Scope<'_>,
     ) -> Result<Vec<TypeInfo>, InferenceError> {
-        let Some(body) = bodies::function_body(schema, None) else {
-            return Ok(vec![TypeInfo::default(); outputs]);
-        };
         if self.depth >= MAX_FUNCTION_DEPTH {
             let e = FunctionError::TooDeep { op: node.op_type.clone() };
             return Err(InferenceError::node(node, e.to_string()));
         }
-        let graph = function::body_graph(&body, node)
+        let graph = function::body_graph(body, node)
             .map_err(|e| InferenceError::node(node, e.to_string()))?;
-        let mut inputs = input_types.to_vec();
-        inputs.resize(graph.inputs.len(), None);
         let mut engine = Engine {
             weights: &[],
+            functions: self.functions,
             symbolic: BTreeMap::new(),
             inferred: HashMap::new(),
             depth: self.depth + 1,
         };
+        let mut types = Vec::with_capacity(graph.inputs.len());
+        let mut data = BTreeMap::new();
+        for (k, &id) in graph.inputs.iter().enumerate() {
+            let formal = value_name(&graph, id)?;
+            let actual = inputs.get(k).copied().flatten();
+            types.push(actual.and_then(|n| scope.types.get(n).cloned()));
+            if let Some(d) = actual.and_then(|n| scope.data.get(n)) {
+                data.insert(formal.to_string(), d.clone());
+            }
+            if let Some(s) = actual.and_then(|n| self.symbolic.get(n)) {
+                engine.symbolic.insert(formal.to_string(), s.clone());
+            }
+        }
         let written = engine
-            .graph(&graph, &BTreeMap::new(), Some(&inputs))
+            .graph_with_data(&graph, &BTreeMap::new(), Some(&types), data)
             .map_err(|e| InferenceError::node(node, e.to_string()))?;
+        for (&id, actual) in graph.outputs.iter().zip(outputs) {
+            let formal = value_name(&graph, id)?;
+            if let (Some(actual), Some(s)) = (actual, engine.symbolic.get(formal)) {
+                self.symbolic.insert((*actual).to_string(), s.clone());
+            }
+        }
         let mut out: Vec<TypeInfo> = written.into_iter().map(Option::unwrap_or_default).collect();
-        out.resize(outputs, TypeInfo::default());
+        out.resize(outputs.len(), TypeInfo::default());
         Ok(out)
+    }
+
+    /// A call of a function of the model, inferred through its body; each output's type is checked against the
+    /// declared one and merged into it.
+    fn local_call(
+        &mut self,
+        graph: &'a Graph,
+        node: &'a Node,
+        body: &FunctionText,
+        scope: &mut Scope<'a>,
+    ) -> Result<(), InferenceError> {
+        let inputs = names(graph, &node.inputs)?;
+        let outputs = names(graph, &node.outputs)?;
+        let written = self.infer_call(node, body, &inputs, &outputs, scope)?;
+        for (name, inferred) in outputs.iter().zip(written) {
+            let Some(name) = name else { continue };
+            if inferred == TypeInfo::default() {
+                continue;
+            }
+            let slot = scope.types.entry((*name).to_string()).or_default();
+            check(&inferred, slot).map_err(|e| InferenceError::node(node, e.0))?;
+            merge(&inferred, slot);
+        }
+        Ok(())
     }
 
     /// The data of a `Constant` node's output: its tensor, or the number or numbers of its other attributes.

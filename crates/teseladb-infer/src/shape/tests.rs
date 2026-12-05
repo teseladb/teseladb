@@ -399,6 +399,7 @@ impl OneNode {
             name: String::new(),
             domain: self.domain.into(),
             op_type: self.op.into(),
+            overload: String::new(),
             version: self.version,
             inputs: node_inputs,
             outputs: node_outputs.clone(),
@@ -416,7 +417,7 @@ impl OneNode {
             Opset { domain: String::new(), version: 17 },
             Opset { domain: teseladb_names::ONNX_DOMAIN_CONTRIB.into(), version: 1 },
         ];
-        let model = infer_model(&Model { opsets, graph }, &weights)?;
+        let model = infer_model(&Model { opsets, graph, functions: Vec::new() }, &weights)?;
         debug_assert!(first_output <= model.graph.values.len());
         Ok(node_outputs
             .iter()

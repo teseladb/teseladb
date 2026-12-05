@@ -9,8 +9,11 @@
 //! takes `<prefix>_<formal>`), every other value it defines and every node label take the prefix (`<prefix>_<name>`),
 //! a subgraph's own values too, and a value it reads from outside stays as it is. The prefix is `_inlfunc_<Op>`, or
 //! `_inlfunc_<Op>_token_<n>` when a node already has that name. An attribute that refers to one of the function's
-//! (`@alpha`) takes the node's value under its own name, or is left out when the node does not give it. Each body
-//! node is written for the opset its function imports for its domain.
+//! (`@alpha`) takes the node's value under its own name, or the function's default when the node does not give it,
+//! or is left out when there is neither. Each body node is written for the opset its function imports for its domain.
+//!
+//! The functions of a model ([`ModelFunctions`]) are found by domain, operator and overload; [`expand_model`] expands
+//! every call of them.
 //!
 //! The nodes of a body are expanded in turn, down to [`MAX_FUNCTION_DEPTH`] functions inside one another; deeper,
 //! or a function that calls itself through any chain, is refused.
@@ -21,7 +24,7 @@ use std::fmt;
 use teseladb_names::{ONNX_DOMAIN_DEFAULT, ONNX_DOMAIN_STANDARD};
 
 use super::parser::proto::{AttrText, FunctionText, GraphText, NodeText, TensorText, code};
-use crate::model::{AttrValue, Attribute, Graph, Node, TensorValue, Value};
+use crate::model::{AttrValue, Attribute, Graph, Model, Node, TensorValue, Value, ValueType};
 use crate::schema::AttrType;
 use crate::tensor::DataType;
 
@@ -85,8 +88,43 @@ impl std::error::Error for FunctionError {}
 
 /// The bodies to expand.
 pub trait FunctionSource {
-    /// The body of a node, with its key (domain and operator) for the check of recursion, or `None` to keep the node.
-    fn body(&self, node: &Node) -> Option<FunctionText>;
+    /// The body of a node whose inputs have these types (`None` for a missing input or one of unknown type), or
+    /// `None` to keep the node.
+    fn body(&self, node: &Node, input_types: &[Option<ValueType>]) -> Option<FunctionText>;
+}
+
+/// The bodies of the schemas, for the nodes whose operator a filter takes ([`super::bodies::schema_body`]).
+pub struct SchemaFunctions<F: Fn(&Node) -> bool>(pub F);
+
+impl<F: Fn(&Node) -> bool> FunctionSource for SchemaFunctions<F> {
+    fn body(&self, node: &Node, input_types: &[Option<ValueType>]) -> Option<FunctionText> {
+        (self.0)(node).then(|| super::bodies::schema_body(node, input_types)).flatten()
+    }
+}
+
+/// A function being expanded, for the check of recursion: its domain, operator and overload.
+type FunctionKey = (String, String, String);
+
+/// The functions of a model as a source of bodies: the one of the node's domain, operator and overload
+/// (`Model::model_local_functions_`, keyed by `function_utils::GetFunctionIdentifier`).
+pub struct ModelFunctions<'m>(pub &'m [FunctionText]);
+
+impl FunctionSource for ModelFunctions<'_> {
+    fn body(&self, node: &Node, _input_types: &[Option<ValueType>]) -> Option<FunctionText> {
+        let domain = normalized(&node.domain);
+        self.0
+            .iter()
+            .find(|f| {
+                normalized(&f.domain) == domain
+                    && f.name == node.op_type
+                    && f.overload == node.overload
+            })
+            .cloned()
+    }
+}
+
+fn normalized(domain: &str) -> &str {
+    if domain == ONNX_DOMAIN_STANDARD { ONNX_DOMAIN_DEFAULT } else { domain }
 }
 
 /// The renaming of a body for one call (`function_utils::Inliner`).
@@ -267,14 +305,19 @@ impl Builder {
         &mut self,
         node: Node,
         source: &dyn FunctionSource,
-        active: &mut Vec<(String, String)>,
+        active: &mut Vec<FunctionKey>,
     ) -> Result<(), FunctionError> {
-        let Some(mut body) = source.body(&node) else {
+        let input_types: Vec<Option<ValueType>> = node
+            .inputs
+            .iter()
+            .map(|&i| i.and_then(|i| self.graph.value(i)).and_then(|v| v.ty.clone()))
+            .collect();
+        let Some(mut body) = source.body(&node, &input_types) else {
             let node = expand_subgraphs(node, source, active)?;
             self.graph.nodes.push(node);
             return Ok(());
         };
-        let key = (node.domain.clone(), node.op_type.clone());
+        let key = (node.domain.clone(), node.op_type.clone(), node.overload.clone());
         if active.contains(&key) {
             return Err(FunctionError::Recursive { op: node.op_type });
         }
@@ -285,10 +328,14 @@ impl Builder {
         let inputs: Vec<String> = node.inputs.iter().map(|&i| self.name_of(i)).collect();
         let outputs: Vec<String> = node.outputs.iter().map(|&o| self.name_of(o)).collect();
         specialize(&mut body, &inputs, &outputs, &prefix)?;
-        let attrs: BTreeMap<&str, &AttrValue> =
-            node.attributes.iter().map(|a| (a.name.as_str(), &a.value)).collect();
         let imports: BTreeMap<String, i64> =
             body.opset_import.iter().map(|o| (o.domain.clone(), o.version)).collect();
+        // The call's attributes, then the function's defaults for those it does not give
+        // (`function_utils::Specialize`).
+        let defaults = defaults(&body, &node, &imports)?;
+        let mut attrs: BTreeMap<&str, &AttrValue> =
+            node.attributes.iter().map(|a| (a.name.as_str(), &a.value)).collect();
+        attrs.extend(defaults.iter().map(|(name, value)| (*name, value)));
         active.push(key);
         for n in &body.nodes {
             let converted = self.node(n, &imports, &attrs)?;
@@ -314,12 +361,26 @@ impl Builder {
             name: n.name.clone().unwrap_or_default(),
             domain: domain.to_string(),
             op_type: n.op_type.clone(),
+            overload: n.overload.clone(),
             version,
             inputs: n.inputs.iter().map(|i| self.value(i)).collect(),
             outputs: n.outputs.iter().map(|o| self.value(o)).collect(),
             attributes: attributes(&n.attributes, imports, attrs)?,
         })
     }
+}
+
+/// The function's defaults of the attributes a call does not give.
+fn defaults<'f>(
+    f: &'f FunctionText,
+    call: &Node,
+    imports: &BTreeMap<String, i64>,
+) -> Result<Vec<(&'f str, AttrValue)>, FunctionError> {
+    f.attribute_proto
+        .iter()
+        .filter(|a| call.attribute(&a.name).is_none())
+        .map(|a| Ok((a.name.as_str(), attr_value(a, imports, &BTreeMap::new())?)))
+        .collect()
 }
 
 /// A function's body as a graph of its own for a call (the format's inference through a body): its inputs and
@@ -331,10 +392,12 @@ impl Builder {
 pub fn body_graph(f: &FunctionText, call: &Node) -> Result<Graph, FunctionError> {
     let mut b = Builder::over(&Graph { name: f.name.clone(), ..Graph::default() });
     b.graph.inputs = f.inputs.iter().filter_map(|n| b.value(n)).collect();
-    let attrs: BTreeMap<&str, &AttrValue> =
-        call.attributes.iter().map(|a| (a.name.as_str(), &a.value)).collect();
     let imports: BTreeMap<String, i64> =
         f.opset_import.iter().map(|o| (o.domain.clone(), o.version)).collect();
+    let defaults = defaults(f, call, &imports)?;
+    let mut attrs: BTreeMap<&str, &AttrValue> =
+        call.attributes.iter().map(|a| (a.name.as_str(), &a.value)).collect();
+    attrs.extend(defaults.iter().map(|(name, value)| (*name, value)));
     for n in &f.nodes {
         let node = b.node(n, &imports, &attrs)?;
         b.graph.nodes.push(node);
@@ -357,10 +420,21 @@ pub fn expand(graph: &Graph, source: &dyn FunctionSource) -> Result<Graph, Funct
     Ok(b.finish())
 }
 
+/// Expands every call of a model's functions, in its graph and its subgraphs, as the original inlines a model's
+/// functions when it loads one (`Graph::InlineFunctionProto`); the model that comes out has no functions left.
+///
+/// # Errors
+///
+/// [`FunctionError`] for a body nested too deep, a recursive one, or one the executor cannot hold.
+pub fn expand_model(model: &Model) -> Result<Model, FunctionError> {
+    let graph = expand(&model.graph, &ModelFunctions(&model.functions))?;
+    Ok(Model { opsets: model.opsets.clone(), graph, functions: Vec::new() })
+}
+
 fn expand_subgraphs(
     mut node: Node,
     source: &dyn FunctionSource,
-    active: &mut Vec<(String, String)>,
+    active: &mut Vec<FunctionKey>,
 ) -> Result<Node, FunctionError> {
     for a in &mut node.attributes {
         match &mut a.value {
@@ -379,7 +453,7 @@ fn expand_subgraphs(
 fn expand_nested(
     g: &Graph,
     source: &dyn FunctionSource,
-    active: &mut Vec<(String, String)>,
+    active: &mut Vec<FunctionKey>,
 ) -> Result<Graph, FunctionError> {
     let mut b = Builder::over(g);
     for n in &g.nodes {

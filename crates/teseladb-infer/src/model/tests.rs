@@ -628,6 +628,7 @@ fn hand_model() -> Model {
                     name: "relu".into(),
                     domain: String::new(),
                     op_type: "Relu".into(),
+                    overload: String::new(),
                     version: 13,
                     inputs: vec![Some(0)],
                     outputs: vec![Some(2)],
@@ -637,6 +638,7 @@ fn hand_model() -> Model {
                     name: "add".into(),
                     domain: String::new(),
                     op_type: "Add".into(),
+                    overload: String::new(),
                     version: 13,
                     inputs: vec![Some(2), Some(1)],
                     outputs: vec![Some(3)],
@@ -644,6 +646,7 @@ fn hand_model() -> Model {
                 },
             ],
         },
+        functions: vec![],
     }
 }
 
@@ -792,6 +795,7 @@ fn every_attribute_model() -> Model {
             name: "inner".into(),
             domain: String::new(),
             op_type: "Relu".into(),
+            overload: String::new(),
             version: 13,
             inputs: vec![Some(0), None],
             outputs: vec![Some(1)],

@@ -14,8 +14,8 @@
 //! are put in topological order, the first of the file first; weights and types of values that nothing reads are
 //! dropped, except a weight that backs a graph input; and in a model of IR version 3 or older every weight of the file
 //! must be a graph input. The weights go out in the order of their index, borrowed from the file where they lie, for
-//! the importer to write them into the model file. A tensor attribute over 1 MiB goes to that table too. The result
-//! passes [`super::check::check_model`].
+//! the importer to write them into the model file. A tensor attribute over 1 MiB goes to that table too. The model's
+//! functions go with it as [`super::function`] converts them. The result passes [`super::check::check_model`].
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,8 +23,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::GraphError;
 use super::attribute::{AttrValue, Attribute, MAX_INLINE_TENSOR_BYTES, TensorValue};
 use super::check::{GraphLimits, check_model};
+use super::function::functions_of;
 use super::node::Node;
 use crate::onnx::{self, ElemType, ExternalFiles, Limits, normalize_domain};
+use crate::shape::parser::proto::FunctionText;
 use crate::tensor::{DataType, Dim, SymbolicShape};
 
 /// Operator of a Constant node.
@@ -99,13 +101,15 @@ impl Graph {
     }
 }
 
-/// A model: its opsets and its main graph.
+/// A model: its opsets, its main graph and its functions.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     /// Opsets by domain, the standard one with an empty domain.
     pub opsets: Vec<Opset>,
     /// The main graph.
     pub graph: Graph,
+    /// The functions of the model, until [`crate::shape::function::expand_model`] expands their calls.
+    pub functions: Vec<FunctionText>,
 }
 
 /// A tensor for the table of tensors of the model file.
@@ -159,8 +163,9 @@ pub fn from_onnx(model: onnx::Model<'_>) -> Result<Loaded<'_>, GraphError> {
         ir_version: model.ir_version,
         weights: Vec::new(),
     };
+    let functions = functions_of(&model)?;
     let graph = convert.graph(model.graph)?;
-    let model = Model { opsets, graph };
+    let model = Model { opsets, graph, functions };
     check_model(&model, convert.weights.len(), &GraphLimits::default())?;
     Ok(Loaded { model, weights: convert.weights })
 }
@@ -411,6 +416,7 @@ impl<'a> Convert<'a> {
             name: node.name.to_string(),
             domain,
             op_type: node.op_type.to_string(),
+            overload: node.overload.to_string(),
             version,
             inputs,
             outputs,
