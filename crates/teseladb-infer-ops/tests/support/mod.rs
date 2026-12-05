@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use teseladb_infer::exec::{KernelContext, KernelOutput, KernelRegistry, Sequential};
 use teseladb_infer::model::{self, Graph, GraphError};
@@ -114,14 +115,16 @@ pub fn platform() -> String {
 }
 
 impl Suite {
-    /// The cases fetched to `.tools/conformance/` and the original's results for this platform.
+    /// The cases fetched to `.tools/conformance/` and the original's results for this platform, read once for every
+    /// test of the binary: under Miri reading the tables takes over a minute.
     ///
     /// # Panics
     ///
     /// When the files are not there, with the command that fetches them, or when the original has no results for this
     /// platform.
-    pub fn load() -> Suite {
-        Suite::load_from(Path::new(CASES_DIR), &platform())
+    pub fn load() -> &'static Suite {
+        static SUITE: OnceLock<Suite> = OnceLock::new();
+        SUITE.get_or_init(|| Suite::load_from(Path::new(CASES_DIR), &platform()))
     }
 
     /// The cases of `dir` and the original's results for `platform`.
@@ -171,23 +174,25 @@ impl Suite {
         self.cases.iter().map(|c| c.operator.clone()).collect()
     }
 
-    /// The cases of `operator`; under Miri, the first one only, since the interpreter would take hours over all of
-    /// them and the kernels' own tests cover their code there.
+    /// The cases of `operator`.
     pub fn cases_of(&self, operator: &str) -> Vec<&Case> {
-        let cases = self.cases.iter().filter(|c| c.operator == operator);
-        if cfg!(miri) { cases.take(1).collect() } else { cases.collect() }
+        self.cases.iter().filter(|c| c.operator == operator).collect()
     }
 
-    /// Runs the cases of `operator` with the kernels of `registry`.
+    /// Runs the cases of `operator` with the kernels of `registry`. Under Miri it stops after the first case that
+    /// decides the operator, since the interpreter would take hours over all of them and the kernels' own tests cover
+    /// their code there; the cases annotated before it are run too.
     pub fn report(&self, registry: &KernelRegistry, operator: &str) -> OperatorReport {
-        let cases = self.cases_of(operator);
         let mut report = OperatorReport {
             operator: operator.to_string(),
             platform: self.platform.clone(),
-            cases: cases.len(),
             ..OperatorReport::default()
         };
-        for case in cases {
+        for case in self.cases_of(operator) {
+            if cfg!(miri) && report.required() > 0 {
+                break;
+            }
+            report.cases += 1;
             let outcome = run_case(registry, &self.dir.join(NODE_DIR).join(&case.name), case);
             let why = match (self.annotations.get(&case.name), &outcome) {
                 (Some(original), _) => {

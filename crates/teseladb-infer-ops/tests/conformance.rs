@@ -15,6 +15,7 @@
 mod support;
 
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use support::{Case, CaseFailure, Suite, compare, platform, run_case};
 use teseladb_infer::exec::KernelRegistry;
@@ -39,23 +40,30 @@ fn kernels_of(registry: &KernelRegistry, operator: &str) -> BTreeSet<i64> {
         .collect()
 }
 
+/// The kernels of the CPU, registered once for every test of the binary, as Miri runs them in a long time otherwise.
+fn cpu_kernels() -> &'static KernelRegistry {
+    static KERNELS: OnceLock<KernelRegistry> = OnceLock::new();
+    KERNELS
+        .get_or_init(|| teseladb_infer_ops::cpu_kernels().expect("the kernels of the CPU register"))
+}
+
 /// The test of `operator`: its cases pass when the ledger lists it, and it has no kernel when the ledger does not.
 fn conformance(operator: &str) {
-    let registry = teseladb_infer_ops::cpu_kernels().expect("the kernels of the CPU register");
+    let registry = cpu_kernels();
     if ledger().contains(&operator) {
-        let report = Suite::load().report(&registry, operator);
+        let report = Suite::load().report(registry, operator);
         println!("{report}");
         assert!(report.passes(), "{report}");
         return;
     }
-    let kernels = kernels_of(&registry, operator);
+    let kernels = kernels_of(registry, operator);
     assert!(
         kernels.is_empty(),
         "{operator} has kernels from versions {kernels:?} and is not in tests/conformance-kernels.txt: add its line \
          in the commit whose cases make it pass"
     );
     if !cfg!(miri) {
-        println!("{}", Suite::load().report(&registry, operator));
+        println!("{}", Suite::load().report(registry, operator));
     }
 }
 
@@ -273,7 +281,9 @@ fn a_case_of_an_opset_the_executor_refuses_is_annotated_and_decides_nothing() {
             && a.here.as_deref().is_some_and(|h| h.starts_with("load: "))),
         "{report}"
     );
-    assert_eq!((report.annotated.len(), report.required()), (3, 3), "{report}");
+    // Under Miri the report stops at the first case that decides: test_not_2d_opset7, after test_not_2d.
+    let counts = if cfg!(miri) { (1, 1) } else { (3, 3) };
+    assert_eq!((report.annotated.len(), report.required()), counts, "{report}");
     assert!(report.failures.iter().all(|(case, _)| case.ends_with("_opset7")), "{report}");
 }
 

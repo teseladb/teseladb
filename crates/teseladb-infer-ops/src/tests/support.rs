@@ -9,8 +9,9 @@
 //! are those of [`DEFAULT_RTOL`] and [`DEFAULT_ATOL`]; a test may set its own, as the original's tests do.
 
 use std::cell::Cell;
+use std::sync::OnceLock;
 
-use teseladb_infer::exec::{KernelContext, KernelOutput, Parallel};
+use teseladb_infer::exec::{KernelContext, KernelOutput, KernelRegistry, Parallel};
 use teseladb_infer::model::{AttrValue, Attribute, Graph, Node, Value, ValueType};
 use teseladb_infer::tensor::{DataType, Element, JobMemory, Tensor, TensorShape};
 
@@ -22,6 +23,16 @@ pub(crate) const DEFAULT_RTOL: f64 = 1e-4;
 pub(crate) const DEFAULT_ATOL: f64 = 1e-5;
 /// Memory of the job a test runs in.
 const TEST_MEMORY_BYTES: usize = 1 << 24;
+
+/// The kernels of the CPU, registered once for every test: under Miri registering them for each run of a node would
+/// take most of the time of the tests.
+fn registry() -> Result<&'static KernelRegistry, String> {
+    static REGISTRY: OnceLock<Result<KernelRegistry, String>> = OnceLock::new();
+    REGISTRY
+        .get_or_init(|| crate::cpu_kernels().map_err(|e| e.to_string()))
+        .as_ref()
+        .map_err(Clone::clone)
+}
 
 /// One input or expected output.
 struct Operand {
@@ -157,7 +168,7 @@ impl OpTester {
 
     /// Runs the node and gives its outputs, or the reason it does not run.
     pub(crate) fn outputs(&mut self) -> Result<Vec<Tensor<'static>>, String> {
-        let registry = crate::cpu_kernels().map_err(|e| e.to_string())?;
+        let registry = registry()?;
         let graph = self.graph();
         let node = &graph.nodes[0];
         let kernel = registry.find(&graph, node).map_err(|e| e.to_string())?;
