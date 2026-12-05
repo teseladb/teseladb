@@ -498,6 +498,34 @@ impl NodeAdmin {
         Ok(Document::new().with("current", current).with("available", available))
     }
 
+    /// The series of each embedding index this node serves (026 FR-045): what its search indexes embedded, named by
+    /// the collections of the routing's catalog and the tenants' names, with the levels of the catalog of embedding
+    /// models that core 0 keeps (none when it does not answer).
+    fn embed_index_series(&self) -> Vec<teseladb_range::metrics::EmbedIndexSeries> {
+        let states = teseladb_wire::commands::search_ops::embed_index_states(&self.handle.sessions);
+        if states.is_empty() {
+            return Vec::new();
+        }
+        let Some(catalog) = self.handle.routes.catalog() else { return Vec::new() };
+        let collections: BTreeMap<u32, Namespace> =
+            catalog.collections.iter().map(|(ns, c)| (c.id, ns.clone())).collect();
+        let tenant = teseladb_meta::tenants::DEFAULT_TENANT;
+        let levels: Option<BTreeMap<String, teseladb_types::ModelLevel>> =
+            match self.ask(0, |tx| NodeMsg::Catalog(CatalogReq::EmbedCatalog(tenant), tx)) {
+                Some(CatalogAnswer::EmbedCatalog(c)) => {
+                    Some(c.models.iter().map(|m| (m.name.clone(), m.level)).collect())
+                }
+                _ => None,
+            };
+        let routes = &self.handle.routes;
+        crate::embed_metrics::series_of(
+            &states,
+            &collections,
+            |t| routes.tenant_name(t),
+            levels.as_ref(),
+        )
+    }
+
     /// Sends `msg` to core `core` and waits for its answer, as long as [`CORE_WAIT`].
     pub fn ask<T: Send + 'static>(
         &self,
@@ -1465,8 +1493,8 @@ impl AdminBackend for NodeAdmin {
         lsm_metrics(&mut out, &lsm);
         crate::pushed::metrics(&mut out);
         crate::sql::metrics::render(&mut out);
-        // The ranges' series of each embedding index come with the indexer of level 1 (026 T092).
-        crate::embed_metrics::render(&mut out, self.handle.senders.len(), &[]);
+        let indexes = self.embed_index_series();
+        crate::embed_metrics::render(&mut out, self.handle.senders.len(), &indexes);
         crate::tenant_limits::metrics(&self.handle.routes, &mut out);
         crate::archive_metrics::prometheus(&self.handle.routes, &mut out);
         machine_metrics(&mut out, self.data_dir.as_deref(), self.engine.as_ref());

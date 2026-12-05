@@ -236,6 +236,11 @@ impl MemIndex {
         }
     }
 
+    /// The embedded vectors it holds, of every automatic embedding field.
+    pub(crate) fn embedded_count(&self) -> u64 {
+        self.embedded.values().map(|by_doc| by_doc.len() as u64).sum()
+    }
+
     /// The vector of the automatic embedding field at `path` of the document of `key`.
     pub fn embedded_vector(&self, key: &[u8], path: &str) -> Option<&[f32]> {
         let id = self.by_key.get(key)?;

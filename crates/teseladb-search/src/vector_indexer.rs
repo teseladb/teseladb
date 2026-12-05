@@ -23,7 +23,7 @@ use teseladb_bson::{Document, RawDoc, Value};
 use teseladb_mql::{Filter, FilterUse, MatchContext, NoExtensions};
 
 use crate::definition::{AutoEmbedField, VectorDefinition, VectorField};
-use crate::embed_source::{EmbedJob, EmbedSource, NoJob, embed, text_of};
+use crate::embed_source::{EmbedJob, EmbedSource, EmbedTally, NoJob, embed_counted, text_of};
 use crate::indexer::Found;
 use crate::query::search::{SearchError, value_at};
 use crate::query::vector_search::VectorQuery;
@@ -112,6 +112,8 @@ struct Segment {
     /// The embedded vectors of the documents it took from other segments, one slot per field,
     /// until it is built again: they are not embedded twice (026 FR-035).
     carried: BTreeMap<Vec<u8>, Vec<Option<Vec<f32>>>>,
+    /// The embedded vectors of its live documents, of every automatic embedding field (026 FR-045).
+    vectors: u64,
 }
 
 impl Segment {
@@ -126,7 +128,14 @@ impl Segment {
             graphs,
             stale: false,
             carried: BTreeMap::new(),
+            vectors: 0,
         }
+    }
+
+    /// The embedded vectors of the document linked at `node`, of every automatic embedding field.
+    fn vectors_of(&self, fields: &[Field], node: u32) -> u64 {
+        let linked = |(i, f): (usize, &Field)| f.auto.is_some() && self.linked(i, node).is_some();
+        fields.iter().enumerate().filter(|&field| linked(field)).count() as u64
     }
 
     /// The embedded vector of field `i` of a document of this segment linked at `node`.
@@ -167,11 +176,17 @@ impl Segment {
             stored.node = node as u32;
         }
         self.stale = false;
+        let auto = fields.iter().zip(&self.graphs).filter(|(f, _)| f.auto.is_some());
+        self.vectors = auto.map(|(_, g)| g.hnsw.vectors().iter().flatten().count() as u64).sum();
     }
 
     /// Makes the node of `key`, if any, a tombstone.
-    fn bury(&mut self, key: &[u8]) -> Option<Stored> {
+    fn bury(&mut self, fields: &[Field], key: &[u8]) -> Option<Stored> {
         let old = self.docs.remove(key)?;
+        // A segment that took documents counts its vectors again when it is built.
+        if !self.stale {
+            self.vectors = self.vectors.saturating_sub(self.vectors_of(fields, old.node));
+        }
         self.nodes[old.node as usize] = None;
         self.dead += 1;
         Some(old)
@@ -192,6 +207,7 @@ impl Segment {
                 None => f.vector(&doc),
                 Some(_) => embedded.get_mut(i).and_then(Option::take),
             };
+            self.vectors += u64::from(f.auto.is_some() && v.is_some());
             g.hnsw.push(v);
         }
         self.nodes.push(Some(key.clone()));
@@ -213,6 +229,8 @@ pub struct VectorIndexer {
     definition: VectorDefinition,
     fields: Vec<Field>,
     segments: Vec<Segment>,
+    /// What its jobs embedded since [`VectorIndexer::take_tally`] (026 FR-045).
+    tally: EmbedTally,
 }
 
 /// Whether `key` is in `[start, end)`.
@@ -279,12 +297,34 @@ impl VectorIndexer {
             })
             .collect();
         let segments = vec![Segment::new(Vec::new(), Vec::new(), &fields)];
-        VectorIndexer { definition, fields, segments }
+        VectorIndexer { definition, fields, segments, tally: EmbedTally::default() }
     }
 
     /// The definition.
     pub fn definition(&self) -> &VectorDefinition {
         &self.definition
+    }
+
+    /// The models its automatic embedding fields name, as the catalog lists them, each once in
+    /// the order of the fields; empty without such a field.
+    pub fn embed_models(&self) -> Vec<&str> {
+        let mut models: Vec<&str> = Vec::new();
+        for name in self.fields.iter().filter_map(|f| f.auto.as_ref().map(|a| a.catalog_name())) {
+            if !models.contains(&name) {
+                models.push(name);
+            }
+        }
+        models
+    }
+
+    /// What its jobs embedded since the last call, which starts the counts again (026 FR-045).
+    pub fn take_tally(&mut self) -> EmbedTally {
+        std::mem::take(&mut self.tally)
+    }
+
+    /// The passages its segments hold now: one per embedded field value until `chunking` (026 FR-045, FR-071).
+    pub fn passages_indexed(&self) -> u64 {
+        self.segments.iter().map(|s| s.vectors).sum()
     }
 
     /// Number of segments.
@@ -398,18 +438,24 @@ impl VectorIndexer {
         // One slot per field, reused for every document; none without a job.
         let mut embedded: Vec<Option<Vec<f32>>> =
             if jobs.is_empty() { Vec::new() } else { vec![None; fields.len()] };
+        let mut tally = self.tally;
         for (key, doc) in changes {
             let Some(s) = self.segment_of(&key) else { continue };
-            s.bury(&key);
+            s.bury(&fields, &key);
             let Some(doc) = doc else { continue };
+            let mut failed = false;
             for ((f, job), slot) in fields.iter().zip(jobs.iter_mut()).zip(&mut embedded) {
                 *slot = job.as_mut().and_then(|job| {
                     let text = text_of(value_at(&doc, &f.path))?;
-                    embed(job, text, budget, f.dims)
+                    let v = embed_counted(job, text, budget, f.dims, &mut tally);
+                    failed |= v.is_none();
+                    v
                 });
             }
+            tally.documents_failed += u64::from(failed);
             s.link(&fields, key, doc, &mut embedded);
         }
+        self.tally = tally;
         self.fields = fields;
         self.settle();
     }

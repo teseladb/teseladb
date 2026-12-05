@@ -16,7 +16,7 @@ use teseladb_bson::Document;
 
 use crate::analysis::ANALYZERS_VERSION;
 use crate::definition::{AutoEmbedField, Definition, FieldMapping, Mapping, join};
-use crate::embed_source::{EmbedJob, EmbedSource, NoJob, embed, text_of};
+use crate::embed_source::{EmbedJob, EmbedSource, EmbedTally, NoJob, embed_counted, text_of};
 pub use crate::index::DumpError;
 use crate::index::{Contents, IndexError, MemIndex, Stats};
 use crate::query::search::{self, SearchError, value_at};
@@ -70,6 +70,8 @@ pub struct Indexer {
     synonyms: std::collections::BTreeMap<String, Vec<Document>>,
     /// The automatic embedding fields of the mappings.
     embedded: Vec<Embedded>,
+    /// What its jobs embedded since [`Indexer::take_tally`] (026 FR-045).
+    tally: EmbedTally,
 }
 
 /// An automatic embedding field of the mappings: the path a query names and the field, whose
@@ -121,12 +123,35 @@ impl Indexer {
             merges: 0,
             synonyms: std::collections::BTreeMap::new(),
             embedded,
+            tally: EmbedTally::default(),
         }
     }
 
     /// The definition of the index.
     pub fn definition(&self) -> &Definition {
         &self.definition
+    }
+
+    /// The models its automatic embedding fields name, as the catalog lists them, each once in
+    /// the order of the fields; empty without such a field.
+    pub fn embed_models(&self) -> Vec<&str> {
+        let mut models: Vec<&str> = Vec::new();
+        for name in self.embedded.iter().map(|e| e.field.catalog_name()) {
+            if !models.contains(&name) {
+                models.push(name);
+            }
+        }
+        models
+    }
+
+    /// What its jobs embedded since the last call, which starts the counts again (026 FR-045).
+    pub fn take_tally(&mut self) -> EmbedTally {
+        std::mem::take(&mut self.tally)
+    }
+
+    /// The passages its segments hold now: one per embedded field value until `chunking` (026 FR-045, FR-071).
+    pub fn passages_indexed(&self) -> u64 {
+        self.segments.iter().map(|s| s.index.embedded_count()).sum()
     }
 
     /// The version of the analyzers that make the terms of every segment: each replica analyzes
@@ -276,7 +301,8 @@ impl Indexer {
         let synonyms = std::collections::BTreeMap::new();
         let mut embedded = Vec::new();
         embedded_fields(&definition.mappings, "", &mut embedded);
-        let mut ix = Indexer { definition, segments, merges: 0, synonyms, embedded };
+        let tally = EmbedTally::default();
+        let mut ix = Indexer { definition, segments, merges: 0, synonyms, embedded, tally };
         ix.refresh_stats();
         Ok(ix)
     }
@@ -327,6 +353,7 @@ impl Indexer {
     ) -> Result<(), IndexError> {
         let mut outcome = Ok(());
         let embedded = std::mem::take(&mut self.embedded);
+        let mut tally = self.tally;
         for (key, doc) in changes {
             let Some(s) = self.segment_of(&key) else { continue };
             // Faulty variant (011 T018): a key the segment holds keeps its old version, and the
@@ -338,14 +365,17 @@ impl Indexer {
             match doc {
                 Some(d) => match s.index.put(&key, &d) {
                     Ok(()) => {
+                        let mut failed = false;
                         for (e, job) in embedded.iter().zip(jobs.iter_mut()) {
                             let Some(text) = text_of(value_at(&d, &e.field.source)) else {
                                 continue;
                             };
-                            if let Some(v) = embed(job, text, budget, e.dims) {
-                                s.index.put_embedded(&key, &e.path, v);
+                            match embed_counted(job, text, budget, e.dims, &mut tally) {
+                                Some(v) => s.index.put_embedded(&key, &e.path, v),
+                                None => failed = true,
                             }
                         }
+                        tally.documents_failed += u64::from(failed);
                     }
                     Err(e) => {
                         s.index.delete(&key);
@@ -356,6 +386,7 @@ impl Indexer {
             }
         }
         self.embedded = embedded;
+        self.tally = tally;
         self.refresh_stats();
         outcome
     }
