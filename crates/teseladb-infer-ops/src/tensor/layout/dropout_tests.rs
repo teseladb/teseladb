@@ -65,6 +65,18 @@ fn training_draws_the_mask_from_the_seed_as_the_original_on_linux() {
 }
 
 #[test]
+fn training_without_a_seed_draws_from_seed_0() {
+    // The original seeds from the clock; the kernels here read no clock and keep no state (026 FR-007).
+    const N: usize = 16;
+    let mask: Vec<bool> =
+        RandomValueGenerator::new(0).uniform(N, 0.0, 1.0).iter().map(|&u| u >= 0.5).collect();
+    let y: Vec<f32> = mask.iter().map(|&m| if m { 2.0 } else { 0.0 }).collect();
+    let mut test = OpTester::with_opset("Dropout", 13);
+    test.add_input::<f32>(&[N], &[1.0; N]).add_input::<f32>(&[], &[0.5]).add_input(&[], &[true]);
+    test.add_output::<f32>(&[N], &y).add_output::<bool>(&[N], &mask).run();
+}
+
+#[test]
 fn dropout_refuses_a_ratio_out_of_range_or_of_several_values() {
     let run = |ratio_dims: &[usize], ratio: &[f32], message: &str| {
         let mut test = OpTester::with_opset("Dropout", 13);

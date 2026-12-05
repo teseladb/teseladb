@@ -1,7 +1,7 @@
 // Origin: 5cea01b2e98684e2d19f30d158b00e157b991895b8f0b0882a69623b22a58d0e
 //! The tests of the original for Range of the standard domain (026 T243, FR-117, FR-128), translated from its tests
 //! on the CPU (`test/providers/cpu/generator/range_test.cc`): `RunTest` at opset 11, and the checks of the element
-//! count it runs on another provider (CUDA) at opset 11, here on the CPU. The part of `RunTest` at the Microsoft
+//! count it runs on another provider at opset 11, here on the CPU. The part of `RunTest` at the contrib
 //! domain and the tests of that domain's schema go with its kernel (contrib/misc). After them, one test runs every
 //! kernel of `import/runtime-ops.tsv` of the operator for each element type.
 

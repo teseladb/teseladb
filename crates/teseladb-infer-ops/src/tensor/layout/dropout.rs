@@ -7,13 +7,11 @@
 //! false or a zero ratio, a copy of the input and a mask of trues; in training, each element kept when a draw of
 //! `std::uniform_real_distribution<float>` in [0, 1) is not below the ratio (0.5 without the input) and divided by
 //! `1 - ratio`, the others zero. The draws come from `std::default_random_engine` as the original's Linux build has
-//! it (libstdc++'s `minstd_rand0`), seeded with the next seed of the kernel's generator: the attribute `seed`, one
-//! more on each run, or without it the process's generator, seeded from the clock. The types are float and double
-//! (the 16-bit float of opsets 7 to 11 stays out with its type).
-
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+//! it (libstdc++'s `minstd_rand0`), seeded with the attribute `seed`, or 0 without it. The original adds one to the
+//! seed on each run of the same kernel and, without the attribute, seeds from the clock; the kernels of the
+//! embeddings keep no state between runs and read no clock (026 FR-007), so every run draws from the same seed, and
+//! the first run of a node with `seed` draws what the original's first run draws. The types are float and double (the
+//! 16-bit float of opsets 7 to 11 stays out with its type).
 
 use teseladb_infer::exec::{
     KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
@@ -75,26 +73,13 @@ impl Draws {
     }
 }
 
-/// The process's generator of seeds, seeded from the clock as the original's `RandomGenerator::Default`.
-fn default_seeds() -> &'static AtomicI64 {
-    static SEEDS: OnceLock<AtomicI64> = OnceLock::new();
-    SEEDS.get_or_init(|| {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        AtomicI64::new(now as i64)
-    })
-}
-
-/// The kernel of opset 12 on: its own generator of seeds when the node has `seed`.
+/// The kernel of opset 12 on: the seed of its draws.
 struct Dropout {
-    seeds: Option<AtomicI64>,
+    seed: i64,
 }
 
 fn create_dropout(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    let seeds = match info.attribute("seed") {
-        None => None,
-        Some(_) => Some(AtomicI64::new(info.attr_int("seed")?)),
-    };
-    Ok(Box::new(Dropout { seeds }))
+    Ok(Box::new(Dropout { seed: info.attr_int_or("seed", 0)? }))
 }
 
 /// The ratio of the second input as a float, 0.5 without it.
@@ -145,10 +130,7 @@ impl OpKernel for Dropout {
             None => false,
             Some(t) => t.as_slice::<bool>()?.first().copied().unwrap_or(false),
         };
-        let training = (ratio != 0.0 && training_mode).then(|| {
-            let seeds = self.seeds.as_ref().unwrap_or_else(|| default_seeds());
-            (ratio, seeds.fetch_add(1, Ordering::Relaxed))
-        });
+        let training = (ratio != 0.0 && training_mode).then_some((ratio, self.seed));
         let mut mask = vec![false; x.len()];
         let dtype = x.dtype();
         let y = ctx.required_output(0, *x.shape())?;
