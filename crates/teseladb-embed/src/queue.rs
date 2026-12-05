@@ -156,6 +156,18 @@ impl EmbedQueue {
         out
     }
 
+    /// Version `pending`, in flight, is asked for again: it goes back to the head of its queue
+    /// with its bytes, before the versions after it. One not in flight changes nothing.
+    pub fn retry(&mut self, id: QueueId, pending: Pending) {
+        let Some(q) = self.queues.get_mut(&id) else {
+            return;
+        };
+        let key = (pending.document.clone(), pending.version);
+        if q.in_flight.remove(&key).is_some() {
+            q.waiting.push_front(pending);
+        }
+    }
+
     /// The derived write of version `version` of `document` was proposed: its bytes go. An
     /// answer for a closed queue, or for a version not in flight, changes nothing.
     pub fn done(&mut self, id: QueueId, document: &[u8], version: Hlc) {
