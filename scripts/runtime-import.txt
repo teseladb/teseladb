@@ -29,10 +29,12 @@ crates/teseladb-infer/src/schema/standard/controlflow/mod.rs
 crates/teseladb-infer/src/schema/standard/controlflow/schemas.rs
 crates/teseladb-infer/src/schema/standard/experimental/mod.rs
 crates/teseladb-infer/src/schema/standard/experimental/schemas.rs
+crates/teseladb-infer/src/schema/standard/generator/inference.rs
 crates/teseladb-infer/src/schema/standard/generator/mod.rs
 crates/teseladb-infer/src/schema/standard/generator/schemas.rs
 crates/teseladb-infer/src/schema/standard/logical/mod.rs
 crates/teseladb-infer/src/schema/standard/logical/schemas.rs
+crates/teseladb-infer/src/schema/standard/math/inference.rs
 crates/teseladb-infer/src/schema/standard/math/mod.rs
 crates/teseladb-infer/src/schema/standard/math/schemas.rs
 crates/teseladb-infer/src/schema/standard/nn/mod.rs

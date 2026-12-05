@@ -209,7 +209,8 @@ impl<'a, 'd> Engine<'a, 'd> {
             let symbolic =
                 inputs.iter().map(|n| n.and_then(|n| self.symbolic.get(n).cloned())).collect();
             let mut subgraphs = Subgraphs { engine: self, outer: &scope.types };
-            let mut ctx = InferenceContext::new(node, input_types, data, symbolic, &mut subgraphs);
+            let mut ctx = InferenceContext::new(node, input_types, data, symbolic, &mut subgraphs)
+                .with_names(inputs.clone());
             infer(&mut ctx).map_err(|e| InferenceError::node(node, e.0))?;
             for (name, inferred) in outputs.iter().zip(ctx.into_outputs()) {
                 let Some(name) = name else { continue };

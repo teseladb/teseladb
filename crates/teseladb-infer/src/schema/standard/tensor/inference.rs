@@ -1,6 +1,7 @@
 // Origin: 416797c318ff768312171308af1b8b86888be2cd5f5826abd4e264e13e2f98cd
 // Origin: 9eae0f2316fa0b82d39d889f77a32d7111e01e658d2d0d65ec8d31f09e9e3306
 // Origin: 30100f1cdfec092030571342864d9376990c054748c2ca5094ad2698e2aa246d
+// Origin: 18b680ff4557a80b9388ab42c241828a1521a6cb56214fa7fb308082dbd973de
 //! The inference functions of the family `tensor`, from its schemas of the format, version by version.
 
 use crate::shape::data_propagation as dp;
@@ -276,7 +277,7 @@ fn pad_18(ctx: Ctx<'_, '_, '_>) -> Res {
     let shape = ctx.input_shape(0)?.to_vec();
     let rank = shape.len();
     let axes: Vec<i64> = if ctx.has_input_shape(3) {
-        let Some(axes) = ctx.input_ints(3) else { return Ok(()) };
+        let Some(axes) = ctx.input_ints(3)? else { return Ok(()) };
         check_axes_range(&axes, rank)?;
         let axes = adjust_negative_axes(&axes, rank);
         check_duplicate_axes(&axes, rank)?;
@@ -736,7 +737,7 @@ fn split_2(ctx: Ctx<'_, '_, '_>) -> Res {
 fn split_13(ctx: Ctx<'_, '_, '_>) -> Res {
     let Some((shape, axis, total)) = split_start(ctx)? else { return Ok(()) };
     let split = if ctx.num_inputs() == 2 && ctx.input_type(1).is_some() {
-        let Some(split) = ctx.input_ints(1) else { return Ok(()) };
+        let Some(split) = ctx.input_ints(1)? else { return Ok(()) };
         check_split(ctx, &split, total)?;
         split
     } else {
@@ -753,7 +754,7 @@ fn split_18(ctx: Ctx<'_, '_, '_>) -> Res {
         return Err(fail("Both 'split' input and 'num_outputs' attribute were given"));
     }
     let split = if ctx.has_input(1) {
-        let Some(split) = ctx.input_ints(1) else { return Ok(()) };
+        let Some(split) = ctx.input_ints(1)? else { return Ok(()) };
         check_split(ctx, &split, total)?;
         split
     } else {
@@ -924,7 +925,7 @@ fn squeeze_13(ctx: Ctx<'_, '_, '_>) -> Res {
     }
     let shape = ctx.input_shape(0)?.to_vec();
     let axes = if ctx.num_inputs() == 2 && ctx.input_type(1).is_some() {
-        let Some(axes) = ctx.input_ints(1) else { return Ok(()) };
+        let Some(axes) = ctx.input_ints(1)? else { return Ok(()) };
         check_axes_range(&axes, shape.len())?;
         adjust_negative_axes(&axes, shape.len())
     } else {
@@ -994,7 +995,7 @@ fn unsqueeze_13(ctx: Ctx<'_, '_, '_>) -> Res {
     if !ctx.has_n_input_shapes(1) {
         return Ok(());
     }
-    let Some(axes) = ctx.input_ints(1) else { return Ok(()) };
+    let Some(axes) = ctx.input_ints(1)? else { return Ok(()) };
     let shape = ctx.input_shape(0)?.to_vec();
     let out_rank = shape.len() + axes.len();
     check_axes_range(&axes, out_rank)?;
@@ -1012,8 +1013,8 @@ pub(super) fn data_propagation(name: &str, since: i64) -> Option<DataPropagation
         ("Size", 13..) => dp::size,
         ("Concat", 13..) => dp::concat,
         ("Gather", _) => dp::gather,
-        ("Squeeze", 13..) => dp::squeeze,
-        ("Unsqueeze", 13..) => dp::unsqueeze,
+        ("Squeeze", _) => dp::squeeze,
+        ("Unsqueeze", _) => dp::unsqueeze,
         ("Slice", 13..) => dp::slice,
         _ => return None,
     };
@@ -1035,7 +1036,7 @@ fn identity(ctx: Ctx<'_, '_, '_>) -> Res {
 /// `Reshape` 5 and 13: the target shape only from a constant.
 fn reshape_5(ctx: Ctx<'_, '_, '_>) -> Res {
     ctx.propagate_elem(0, 0)?;
-    let Some(target) = ctx.input_ints(1) else { return Ok(()) };
+    let Some(target) = ctx.input_ints(1)? else { return Ok(()) };
     let target: Vec<ShapeValue> = target.into_iter().map(ShapeValue::Value).collect();
     reshape(ctx, &target, false, " dimensions", "")
 }

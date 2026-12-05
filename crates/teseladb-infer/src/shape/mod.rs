@@ -142,6 +142,7 @@ pub struct InferenceContext<'a, 'g> {
     pub(crate) symbolic: Vec<Option<ShapeData>>,
     pub(crate) outputs: Vec<TypeInfo>,
     pub(crate) graphs: &'g mut dyn GraphInferencer<'a>,
+    pub(crate) names: Vec<Option<&'a str>>,
 }
 
 impl fmt::Debug for InferenceContext<'_, '_> {
@@ -164,7 +165,7 @@ impl<'a, 'g> InferenceContext<'a, 'g> {
         graphs: &'g mut dyn GraphInferencer<'a>,
     ) -> InferenceContext<'a, 'g> {
         let outputs = vec![TypeInfo::default(); node.outputs.len()];
-        InferenceContext { node, inputs, data, symbolic, outputs, graphs }
+        InferenceContext { node, inputs, data, symbolic, outputs, graphs, names: Vec::new() }
     }
 
     /// The outputs the function wrote.
@@ -218,10 +219,28 @@ impl<'a, 'g> InferenceContext<'a, 'g> {
         self.symbolic.get(i).and_then(Option::as_ref).and_then(ShapeData::to_const)
     }
 
-    /// The data of input `i` as integers.
+    /// The data of input `i` as 64-bit integers, as the format's `ParseData<int64_t>` reads it.
+    ///
+    /// # Errors
+    ///
+    /// Data of another type.
+    pub fn input_ints(&self, i: usize) -> Result<Option<Vec<i64>>, InferenceFailure> {
+        let Some(d) = self.input_data(i) else { return Ok(None) };
+        if d.dtype != DataType::I64 {
+            let name = self.names.get(i).copied().flatten().unwrap_or("");
+            return Err(fail(format!(
+                "ParseData type mismatch for tensor: {name}. Expected:int64 Actual:{}",
+                d.dtype.name()
+            )));
+        }
+        Ok(d.ints())
+    }
+
+    /// The context with the names of the node's inputs, for the messages that name a tensor.
     #[must_use]
-    pub fn input_ints(&self, i: usize) -> Option<Vec<i64>> {
-        self.input_data(i).and_then(|d| d.ints())
+    pub fn with_names(mut self, names: Vec<Option<&'a str>>) -> InferenceContext<'a, 'g> {
+        self.names = names;
+        self
     }
 
     /// The data of shapes inference propagated to input `i`.
@@ -462,8 +481,8 @@ impl<'a, 'g> InferenceContext<'a, 'g> {
     ///
     /// Data that is not a list of integers.
     pub fn shape_input(&self, i: usize) -> Result<Option<Vec<ShapeValue>>, InferenceFailure> {
-        if let Some(d) = self.data.get(i).and_then(Option::as_ref) {
-            let ints = d.ints().ok_or_else(|| fail("shape input must be of type int64"))?;
+        if self.data.get(i).is_some_and(Option::is_some) {
+            let ints = self.input_ints(i)?.unwrap_or_default();
             return Ok(Some(ints.into_iter().map(ShapeValue::Value).collect()));
         }
         if let Some(s) = self.symbolic_input(i) {
