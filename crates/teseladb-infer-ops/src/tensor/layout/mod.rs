@@ -234,12 +234,16 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
         registry.register(def("Identity", range, &[(V, &DataType::ALL)]), create_identity)?;
     }
     reshape::register(registry)?;
+    transpose::register(registry)?;
     Ok(())
 }
 
 mod reshape;
+mod transpose;
 
 #[cfg(test)]
 mod reshape_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod transpose_tests;

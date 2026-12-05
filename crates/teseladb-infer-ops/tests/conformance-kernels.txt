@@ -89,4 +89,5 @@ Reshape
 Shape
 Size
 Squeeze
+Transpose
 Unsqueeze
