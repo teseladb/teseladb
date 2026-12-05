@@ -6,3 +6,29 @@
 #
 # Constant has no kernel: the graph turns each Constant node into a weight when it loads.
 Constant
+
+# The unary element-wise operators (math/unary, T238).
+Abs
+Acos
+Acosh
+Asin
+Asinh
+Atan
+Atanh
+BitwiseNot
+Ceil
+Cos
+Cosh
+Floor
+IsInf
+IsNaN
+Log
+Neg
+Not
+Reciprocal
+Round
+Sign
+Sin
+Sinh
+Sqrt
+Tan

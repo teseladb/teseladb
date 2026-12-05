@@ -29,8 +29,8 @@ fn ledger() -> Vec<&'static str> {
     LEDGER.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect()
 }
 
-/// The first versions of the kernels of standard operator `operator` in `registry`.
-fn kernels_of(registry: &KernelRegistry, operator: &str) -> Vec<i64> {
+/// The first versions of the kernels of standard operator `operator` in `registry`, each once.
+fn kernels_of(registry: &KernelRegistry, operator: &str) -> BTreeSet<i64> {
     registry
         .iter()
         .map(|k| k.def())

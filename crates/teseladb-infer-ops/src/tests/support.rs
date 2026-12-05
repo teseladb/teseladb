@@ -1,13 +1,16 @@
 //! The operator tester of the kernel tests (026 FR-117, FR-128): a graph of one node built from the operator, its opset
 //! version, its attributes and its inputs and expected outputs, whose kernel is found in [`crate::cpu_kernels`], built
-//! and run on one thread as a prepared model runs it, and whose outputs are compared with the expected ones. It plays
-//! the part of the original's operator tester for the translated tests, on the CPU only.
+//! and run as a prepared model runs it, and whose outputs are compared with the expected ones. It plays the part of the
+//! original's operator tester for the translated tests, on the CPU only. A job has one thread unless the test gives it
+//! more ([`OpTester::set_threads`]); its tasks then run in turn on the test's thread, and the tester counts them.
 //!
 //! The comparison takes the same element type and shape and, element by element, equal integers and booleans, and
 //! floats within `atol + rtol * |expected|` (two NaN equal, an infinity only equal to itself). The default tolerances
 //! are those of [`DEFAULT_RTOL`] and [`DEFAULT_ATOL`]; a test may set its own, as the original's tests do.
 
-use teseladb_infer::exec::{KernelContext, KernelOutput, Sequential};
+use std::cell::Cell;
+
+use teseladb_infer::exec::{KernelContext, KernelOutput, Parallel};
 use teseladb_infer::model::{AttrValue, Attribute, Graph, Node, Value, ValueType};
 use teseladb_infer::tensor::{DataType, Element, JobMemory, Tensor, TensorShape};
 
@@ -25,6 +28,25 @@ struct Operand {
     tensor: Tensor<'static>,
 }
 
+/// The split of a job with `threads` threads whose tasks run in turn on the calling thread, counted.
+struct InTurn {
+    threads: usize,
+    tasks: Cell<usize>,
+}
+
+impl Parallel for InTurn {
+    fn degree_of_parallelism(&self) -> usize {
+        self.threads
+    }
+
+    fn run(&self, tasks: &mut [&mut (dyn FnMut() + Send)]) {
+        self.tasks.set(self.tasks.get() + tasks.len());
+        for task in tasks {
+            task();
+        }
+    }
+}
+
 /// A test of one operator: a node and its data.
 pub(crate) struct OpTester {
     op_type: &'static str,
@@ -35,6 +57,7 @@ pub(crate) struct OpTester {
     rtol: f64,
     atol: f64,
     memory: JobMemory,
+    parallel: InTurn,
 }
 
 impl OpTester {
@@ -54,7 +77,19 @@ impl OpTester {
             rtol: DEFAULT_RTOL,
             atol: DEFAULT_ATOL,
             memory: JobMemory::new(TEST_MEMORY_BYTES),
+            parallel: InTurn { threads: 1, tasks: Cell::new(0) },
         }
+    }
+
+    /// Gives the job `threads` threads.
+    pub(crate) fn set_threads(&mut self, threads: usize) -> &mut Self {
+        self.parallel.threads = threads;
+        self
+    }
+
+    /// Number of tasks the kernels split their work into in the runs so far.
+    pub(crate) fn tasks_run(&self) -> usize {
+        self.parallel.tasks.get()
     }
 
     fn operand<T: Element>(&mut self, dims: &[usize], values: &[T]) -> Operand {
@@ -132,7 +167,7 @@ impl OpTester {
         let mut slots: Vec<KernelOutput> =
             self.outputs.iter().map(|t| KernelOutput::new(t.tensor.dtype())).collect();
         let mut memory = JobMemory::new(TEST_MEMORY_BYTES);
-        let mut ctx = KernelContext::new(node, &inputs, &mut slots, &mut memory, &Sequential);
+        let mut ctx = KernelContext::new(node, &inputs, &mut slots, &mut memory, &self.parallel);
         kernel.compute(&mut ctx).map_err(|e| e.to_string())?;
         slots
             .iter_mut()

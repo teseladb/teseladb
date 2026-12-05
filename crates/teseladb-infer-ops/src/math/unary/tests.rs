@@ -699,6 +699,40 @@ fn every_kernel_of_the_family_runs_at_the_first_and_last_opset_of_its_range_for_
     }
 }
 
+// Not in the original's tests: the split of the work over the job's threads, and a weight as input.
+
+#[test]
+fn the_work_is_split_over_the_threads_of_the_job_in_stretches() {
+    let input: Vec<f32> = (0..10_000).map(|i| i as f32).collect();
+    let output: Vec<f32> = input.iter().map(|v| -v).collect();
+    let mut test = OpTester::new("Neg");
+    test.set_threads(3);
+    test.add_input::<f32>(&[input.len()], &input);
+    test.add_output::<f32>(&[output.len()], &output);
+    test.run();
+    assert_eq!(test.tasks_run(), input.len().div_ceil(super::ELEMENTS_PER_TASK));
+}
+
+#[test]
+fn a_job_of_one_thread_or_a_short_input_is_not_split() {
+    let mut test = OpTester::new("Neg");
+    test.set_threads(3);
+    test.add_input::<f32>(&[2], &[1.0, -2.0]);
+    test.add_output::<f32>(&[2], &[-1.0, 2.0]);
+    test.run();
+    assert_eq!(test.tasks_run(), 0);
+}
+
+#[test]
+fn the_elements_of_a_weight_over_borrowed_bytes_are_read() {
+    use teseladb_infer::tensor::{DataType, Tensor, TensorShape};
+    let bytes = [1u8, 0, 1];
+    let weight = Tensor::borrowed(DataType::Bool, TensorShape::new(&[3]).expect("shape"), &bytes)
+        .expect("weight");
+    assert_eq!(&*super::elements::<bool>(&weight).expect("elements"), &[true, false, true]);
+    assert!(super::elements::<u8>(&weight).is_err());
+}
+
 #[test]
 fn a_type_outside_the_kernels_is_refused_with_the_operator() {
     let mut test = OpTester::new("Tan");
