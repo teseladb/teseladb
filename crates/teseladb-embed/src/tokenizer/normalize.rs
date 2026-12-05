@@ -226,21 +226,28 @@ fn unit_offset(unit: u32) -> u32 {
 #[derive(Debug, Clone, Copy)]
 pub struct Charsmap<'a> {
     units: &'a [u8],
-    normalized: &'a str,
+    normalized: &'a [u8],
 }
 
 impl<'a> Charsmap<'a> {
     /// The charsmap of `blob`, checked: the trie fits and the replacements are UTF-8.
     pub fn from_bytes(blob: &'a [u8]) -> Result<Self, CharsmapError> {
+        let map = Self::from_checked_bytes(blob)?;
+        std::str::from_utf8(map.normalized).map_err(|_| CharsmapError::NotUtf8)?;
+        Ok(map)
+    }
+
+    /// The charsmap of `blob`, whose replacements [`Charsmap::from_bytes`] already found UTF-8 (a model checked when
+    /// it was loaded): only the trie's size is checked, in constant time. A replacement that is not UTF-8 all the same
+    /// is no replacement.
+    pub fn from_checked_bytes(blob: &'a [u8]) -> Result<Self, CharsmapError> {
         let size = blob.get(..UNIT).ok_or(CharsmapError::Truncated)?;
         let size = u32::from_le_bytes([size[0], size[1], size[2], size[3]]) as usize;
         if size == 0 || !size.is_multiple_of(UNIT) {
             return Err(CharsmapError::BadTrieSize);
         }
         let units = blob.get(UNIT..UNIT + size).ok_or(CharsmapError::Truncated)?;
-        let normalized =
-            std::str::from_utf8(&blob[UNIT + size..]).map_err(|_| CharsmapError::NotUtf8)?;
-        Ok(Self { units, normalized })
+        Ok(Self { units, normalized: &blob[UNIT + size..] })
     }
 
     fn unit(&self, at: u32) -> Option<u32> {
@@ -270,13 +277,11 @@ impl<'a> Charsmap<'a> {
     }
 
     fn replacement(&self, value: u32) -> Option<&'a str> {
-        let start = value as usize;
-        // A value that is not the start of a character of the strings is a damaged charsmap: no replacement.
-        if !self.normalized.is_char_boundary(start) {
-            return None;
-        }
-        let rest = &self.normalized[start..];
-        Some(&rest[..rest.find('\0').unwrap_or(rest.len())])
+        // A value past the strings, or that is not the start of a character of them, is a damaged charsmap: no
+        // replacement.
+        let rest = self.normalized.get(value as usize..)?;
+        let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+        std::str::from_utf8(&rest[..end]).ok()
     }
 
     /// Gives `c`, or its replacement, to `out`.

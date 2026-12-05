@@ -64,7 +64,7 @@ const CONTINUATION: &[u8] = b"##";
 const MAX_WORD_CHARS: usize = 100;
 
 /// One fixed text with what the reference gives it.
-pub(super) struct Case {
+pub(crate) struct Case {
     pub text: String,
     pub ids: Vec<u32>,
     pub normalized: String,
@@ -72,11 +72,13 @@ pub(super) struct Case {
 }
 
 /// A test data file, read.
-pub(super) struct Data {
+pub(crate) struct Data {
     pub unigram: bool,
     pub unk_id: u32,
     pub limits: Limits,
     pub added: Vec<(String, u32)>,
+    /// The pieces the file carries: bytes, id and score (0 in a WordPiece file).
+    pub pieces: Vec<(Vec<u8>, u32, f64)>,
     pub vocab: Vec<u8>,
     pub scores: Vec<u8>,
     /// The lowest score of the model, which the file's pieces carry (its piece is among them).
@@ -145,7 +147,7 @@ pub(super) fn scores_bytes(scores: &[(u32, f64)]) -> Vec<u8> {
 }
 
 /// The data file `name`, read once per test process: under Miri the reading takes seconds.
-pub(super) fn load(name: &str) -> &'static Data {
+pub(crate) fn load(name: &str) -> &'static Data {
     static LOADED: [OnceLock<Data>; DATA.len()] = [const { OnceLock::new() }; DATA.len()];
     let index = DATA.iter().position(|d| d.0 == name).unwrap();
     LOADED[index].get_or_init(|| read(name, DATA[index].1))
@@ -165,11 +167,13 @@ fn read(name: &str, bytes: &[u8]) -> Data {
     let added = (0..r.u32()).map(|_| (r.string(), r.u32())).collect();
     let mut entries = Vec::new();
     let mut scores = Vec::new();
+    let mut pieces = Vec::new();
     for _ in 0..r.u32() {
         let id = r.u32();
         let score = r.f64();
         let piece = r.bytes().to_vec();
         scores.push((id, score));
+        pieces.push((piece.clone(), id, score));
         entries.push((piece, id));
     }
     let keys: Vec<(&[u8], u32)> = entries.iter().map(|(p, id)| (p.as_slice(), *id)).collect();
@@ -189,7 +193,7 @@ fn read(name: &str, bytes: &[u8]) -> Data {
     assert_eq!(r.at, bytes.len(), "{name}: bytes left over");
     let min_score = scores.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
     let scores = scores_bytes(&scores);
-    Data { unigram, unk_id, limits, added, vocab, scores, min_score, charsmap, cases }
+    Data { unigram, unk_id, limits, added, pieces, vocab, scores, min_score, charsmap, cases }
 }
 
 impl Data {
@@ -236,7 +240,7 @@ impl Data {
 
     /// The cases the tokenizing tests run: all of them, and under Miri, which interprets every byte, those of at
     /// most [`MIRI_TEXT_BYTES`] bytes. The tokenizer has no unsafe code; Miri is in the gates for the kernels.
-    pub(super) fn run_cases(&self) -> impl Iterator<Item = &Case> {
+    pub(crate) fn run_cases(&self) -> impl Iterator<Item = &Case> {
         self.cases.iter().filter(|c| !cfg!(miri) || c.text.len() <= MIRI_TEXT_BYTES)
     }
 

@@ -114,6 +114,17 @@ fn the_kernel_chosen_at_start_is_one_the_cpu_has_and_the_scalar_one_is_always_th
 }
 
 #[test]
+fn the_file_s_bytes_are_read_as_int8_in_place() {
+    let bytes = [0u8, 1, 0x7F, 0x80, 0xFF, 0xFE];
+    let rows = super::int8_rows(&bytes);
+    assert_eq!(rows, [0, 1, 127, -128, -1, -2]);
+    assert_eq!(rows.as_ptr().cast::<u8>(), bytes.as_ptr());
+    assert!(super::int8_rows(&[]).is_empty());
+    // Any start, as a tensor's offset is aligned to 64 bytes only from the start of the file.
+    assert_eq!(super::int8_rows(&bytes[3..]), [-128, -1, -2]);
+}
+
+#[test]
 #[should_panic(expected = "a row of another length than the accumulators")]
 fn a_row_of_another_length_is_refused() {
     let row = [1i8, 2, 3];

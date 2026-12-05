@@ -5,12 +5,14 @@
 //! - [`finish`], the norm and the division in f64 in a fixed order, and the float32 output.
 //! - [`kernels`], the batched row sums with the instructions of each CPU, the only place of the crate with unsafe code
 //!   (D-151).
+//! - [`file`], the tokenizer and the table built from the model file, over its bytes.
 //!
 //! The vector is the same bits on every replica and architecture: the sum is exact integer arithmetic, so its order
 //! does not matter, and the rest is scalar IEEE 754 arithmetic in the order the contract fixes.
 
 use std::fmt;
 
+pub mod file;
 pub mod finish;
 pub mod kernels;
 pub mod pool;

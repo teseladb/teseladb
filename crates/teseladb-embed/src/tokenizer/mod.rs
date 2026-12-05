@@ -23,4 +23,4 @@ pub mod vocab;
 pub mod wordpiece;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
