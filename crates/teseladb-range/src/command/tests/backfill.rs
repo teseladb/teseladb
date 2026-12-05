@@ -119,6 +119,51 @@ fn a_merge_keeps_the_build_only_if_both_halves_had_the_same() {
     assert_eq!(r.sm.embed_backfilled(INDEX), None, "the key went with the merge");
 }
 
+/// A range that never noted a build but applied derived writes of an index whose definition is
+/// not its first may hold writes of an earlier definition: the build of the current one treats
+/// them as the rebuild does, so the version's first order hides what it had.
+#[test]
+fn a_range_that_never_built_an_earlier_definition_retires_its_derived_writes_all_the_same() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(5));
+    r.derived(ts(6), &vectors(b"\x01b", ts(5), &[0, 1, 2], true));
+    let old = passages_size(b"\x01b", ts(5), &[0, 1, 2]);
+    assert_eq!(r.sm.embed_backfilled(INDEX), None, "the range never built the index");
+
+    let next = Some(IndexShape { definition: DEFINITION + 1, dims: DIMS });
+    r.sm.set_embed_catalog(Rc::new(Catalog { shape: next }));
+    assert_eq!(r.sm.embed_unbuilt(INDEX), Some(None));
+    let build = backfill_of(DEFINITION + 1, &[(b"\x01b", ts(5))], true);
+    assert_eq!(r.apply(ts(20), &build), RangeOutput::Applied { ts: ts(20) });
+    assert_eq!(waiting(&r), vec![(b"\x01b".to_vec(), ts(5))]);
+    let retired = r.sm.derived_bytes_before_reading(INDEX, b"\x01b", ts(5), &mut r.disk).unwrap();
+    assert_eq!(retired, old, "the version's own passages of the earlier definition");
+
+    let mut w = vectors(b"\x01b", ts(5), &[0], true);
+    w.header.definition = DEFINITION + 1;
+    w.retired = retired;
+    assert_eq!(r.derived(ts(21), &w), RangeOutput::Applied { ts: ts(21) });
+    let read = r.sm.stored_passages_reading(INDEX, b"\x01b", ts(5), &mut r.disk).unwrap();
+    assert_eq!(read, Some(vec![passage(0)]), "the earlier passages 1 and 2 are hidden");
+    assert_eq!(r.sm.live_bytes(), passages_size(b"\x01b", ts(5), &[0]));
+}
+
+/// The first definition of an index: the derived writes a range applied before its first build
+/// are of that definition, and the build leaves its versions as they are.
+#[test]
+fn a_first_build_of_the_first_definition_keeps_the_derived_writes_already_applied() {
+    let first = IndexShape { definition: teseladb_embed::derived::FIRST_DEFINITION, dims: DIMS };
+    let mut r = Replica::with(Some(first));
+    r.write(b"\x01b", ts(5));
+    let mut w = vectors(b"\x01b", ts(5), &[0], true);
+    w.header.definition = first.definition;
+    r.derived(ts(6), &w);
+    let build = backfill_of(first.definition, &[(b"\x01b", ts(5))], true);
+    assert_eq!(r.apply(ts(20), &build), RangeOutput::Applied { ts: ts(20) });
+    let retired = r.sm.derived_bytes_before_reading(INDEX, b"\x01b", ts(5), &mut r.disk).unwrap();
+    assert_eq!(retired, 0, "a waiting version of the first definition retires nothing of its own");
+}
+
 /// A definition change builds again: the versions with derived writes of the earlier definition
 /// wait again, the leader reads their own bytes as retired, and the first order of the new
 /// definition hides the earlier passages before it writes its own.

@@ -440,6 +440,7 @@ fn live_documents(
 /// (`contracts/derived-writes.md`): the leader reads the range's live documents at the node's mark and proposes
 /// `EmbedBackfill` in orders of up to [`BACKFILL_BYTES`], the last of which notes the build. A first build leaves
 /// out the versions that already have derived writes; the queue then embeds the rest as any new version.
+/// Any other build embeds every live document again.
 fn backfill(
     backend: &mut ServerBackend,
     id: u64,
@@ -455,7 +456,7 @@ fn backfill(
         (false, false) => end.min(index.span.1.as_slice()),
     };
     let mut live = live_documents(backend, (from, to))?;
-    if built.is_none() && !live.is_empty() {
+    if first_build(built, index.definition) && !live.is_empty() {
         let rows = backend.derived_rows((from, to), id, 0, &live)?;
         if rows.iter().any(|r| matches!(r, DerivedRow::Unread { .. })) {
             // The range's core reads the blocks; the next pass builds.
@@ -482,6 +483,13 @@ fn backfill(
         backend.archive_command(from, &cmd)?;
     }
     Ok(())
+}
+
+/// Whether a range's build of `definition`, which had built `built` before, is a first build: the range built no
+/// definition and the index is at its first one, so the derived writes the range already applied are of this
+/// definition. A range that never built an index whose definition changed may hold writes of an earlier one.
+fn first_build(built: Option<u64>, definition: u64) -> bool {
+    built.is_none() && definition == teseladb_embed::derived::FIRST_DEFINITION
 }
 
 /// Most bytes of documents' keys and versions one `EmbedBackfill` carries.
@@ -618,5 +626,15 @@ mod tests {
         let orders = backfill_orders(vec![(key, v); per + 1]);
         let sizes: Vec<usize> = orders.iter().map(Vec::len).collect();
         assert_eq!(sizes, vec![per, 1]);
+    }
+
+    /// Only a range that built nothing, of an index at its first definition, keeps the versions it already embedded
+    /// out of the build: after a change of definition its derived writes may be of the earlier one.
+    #[test]
+    fn only_a_build_of_the_first_definition_in_a_range_that_built_none_is_a_first_build() {
+        let first = teseladb_embed::derived::FIRST_DEFINITION;
+        assert!(first_build(None, first));
+        assert!(!first_build(None, first + 1), "a changed definition the range never built");
+        assert!(!first_build(Some(first), first + 1), "a rebuild");
     }
 }

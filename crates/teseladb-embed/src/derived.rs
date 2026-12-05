@@ -17,6 +17,11 @@ use teseladb_types::{DecodeError, Decoder, Encoder};
 /// several commands in a row.
 pub const MAX_PASSAGE_BYTES: usize = 1 << 20;
 
+/// The version of a search index's first definition: the catalog creates the index with it and
+/// adds one with each change (009 `updateSearchIndex`). The derived writes a range applied before
+/// it noted any build of an index still at this version can only be of this definition.
+pub const FIRST_DEFINITION: u64 = 0;
+
 /// Content byte: passages with their vectors.
 pub const CONTENT_PASSAGES: u8 = 0;
 /// Content byte: passages with their terms, of an `autoEmbedSparse` field.

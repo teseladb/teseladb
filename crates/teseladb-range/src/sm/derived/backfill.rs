@@ -4,12 +4,14 @@
 //! under local key `14 · index`. A split copies the key to both halves; a merge keeps it only if
 //! both ranges had the same version of the definition.
 //!
-//! A version that already had derived writes of an earlier definition waits with [`STALE`] as its
+//! A version that may have derived writes of an earlier definition (the range built one, or
+//! applied derived writes of an index past its first definition) waits with [`STALE`] as its
 //! retired bytes: the leader then reads the bytes of the version's own derived writes, which its
 //! first order carries, and that order hides them before it writes its own.
 
 use std::cell::RefCell;
 
+use teseladb_embed::derived::FIRST_DEFINITION;
 use teseladb_hlc::Hlc;
 use teseladb_keys::KeyBuilder;
 use teseladb_lsm::{EntryWrite, Kind, Lsm, LsmError};
@@ -77,6 +79,15 @@ impl RangeSm {
         (built != Some(shape.definition)).then_some(built)
     }
 
+    /// Whether the range may hold derived writes of `index` of a definition before `definition`
+    /// under its versions: it built an earlier one, or it applied derived writes (it has a mark)
+    /// of an index that is no longer at its first definition, whose writes before the change no
+    /// build noted.
+    fn may_hold_earlier(&self, index: u64, definition: u64) -> bool {
+        self.embed_backfilled(index).is_some()
+            || (definition != FIRST_DEFINITION && self.derived.marks.contains_key(&index))
+    }
+
     /// Whether the range waits for an order of `version` of `document` of a new definition while
     /// the derived writes of the earlier one are still stored under it.
     pub(super) fn stale(&self, index: u64, document: &[u8], version: Hlc) -> bool {
@@ -102,10 +113,9 @@ impl RangeSm {
         if !current || self.embed_backfilled(index) == Some(definition) {
             return Ok(RangeOutput::DerivedDiscarded);
         }
-        // A range that built an earlier definition holds its derived writes under the versions.
-        let retired = match self.embed_backfilled(index) {
-            Some(_) => STALE,
-            None => 0,
+        let retired = match self.may_hold_earlier(index, definition) {
+            true => STALE,
+            false => 0,
         };
         let track = Track { next: 0, retired };
         let tracked = |d: &Derived, id: &(Hlc, Vec<u8>)| {
