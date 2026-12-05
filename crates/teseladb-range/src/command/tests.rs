@@ -1,0 +1,295 @@
+//! Applying derived writes (026 T170, FR-065, FR-067, FR-068, FR-069, FR-070,
+//! `contracts/derived-writes.md`): the rules every replica follows with a `DerivedWrite`, the
+//! delivery of its vectors to the indexer with their version, and the embedding mark.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use teseladb_embed::derived::{Content, DerivedWrite, Header, Passage, Reason};
+use teseladb_hlc::Hlc;
+use teseladb_lsm::{Lookup, Lsm, LsmConfig};
+use teseladb_multiraft::{ApplyCtx, StateMachine};
+use teseladb_raftlog::MemDisk;
+use teseladb_types::{GroupId, Nanos};
+
+use crate::command::{Command, Put};
+use crate::sm::{Delivered, Delivery, EmbedCatalog, IndexShape, RangeOutput, RangeSm};
+
+const G: GroupId = GroupId(7);
+const START: &[u8] = b"\x01a";
+const END: &[u8] = b"\x01z";
+const INDEX: u64 = 70;
+const DEFINITION: u64 = 3;
+const DIMS: usize = 2;
+const DOCUMENT_TYPE: u8 = 1;
+const MAX_ROUNDS: usize = 1000;
+
+fn ts(physical: u64) -> Hlc {
+    Hlc { physical, logical: 0 }
+}
+
+/// An index of two dimensions whose field every document of the range has.
+struct Catalog {
+    shape: Option<IndexShape>,
+}
+
+impl EmbedCatalog for Catalog {
+    fn shape(&self, index: u64) -> Option<IndexShape> {
+        self.shape.filter(|_| index == INDEX)
+    }
+
+    fn embeds(&self, _key: &[u8], value_type: u8, _value: &[u8], out: &mut Vec<u64>) {
+        if value_type == DOCUMENT_TYPE && self.shape.is_some() {
+            out.push(INDEX);
+        }
+    }
+}
+
+struct Replica {
+    disk: MemDisk,
+    lsm: Rc<RefCell<Lsm>>,
+    sm: RangeSm,
+    index: u64,
+}
+
+impl Replica {
+    fn with(shape: Option<IndexShape>) -> Replica {
+        let cfg = LsmConfig { dir: "core-00/lsm".into(), ..LsmConfig::default() };
+        let mut disk = MemDisk::new();
+        let lsm = Rc::new(RefCell::new(Lsm::recover(&cfg, &mut disk).unwrap().0));
+        let mut sm =
+            RangeSm::open(G, START.to_vec(), END.to_vec(), lsm.clone(), &mut disk).unwrap();
+        sm.set_embed_catalog(Rc::new(Catalog { shape }));
+        Replica { disk, lsm, sm, index: 0 }
+    }
+
+    fn new() -> Replica {
+        Replica::with(Some(IndexShape { definition: DEFINITION, dims: DIMS }))
+    }
+
+    fn apply(&mut self, at: Hlc, c: &Command) -> RangeOutput {
+        self.index += 1;
+        let ctx = ApplyCtx { group: G, index: self.index, term: 1, ts: at };
+        self.sm.apply(&c.encode(), &ctx).unwrap()
+    }
+
+    /// Writes a version of document `key` at `at`.
+    fn write(&mut self, key: &[u8], at: Hlc) {
+        let put = Put { key: key.to_vec(), value_type: DOCUMENT_TYPE, value: b"text".to_vec() };
+        let c = Command::Write {
+            puts: vec![put],
+            deletes: vec![],
+            dedup: None,
+            live_delta: 0,
+            docs: None,
+        };
+        assert_eq!(self.apply(at, &c), RangeOutput::Applied { ts: at });
+    }
+
+    fn derived(&mut self, at: Hlc, w: &DerivedWrite) -> RangeOutput {
+        self.apply(at, &Command::DerivedWrite { body: w.encode() })
+    }
+
+    fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        let view = self.lsm.borrow().view();
+        let newest = Hlc { physical: u64::MAX, logical: u32::MAX };
+        for _ in 0..MAX_ROUNDS {
+            let found = view.get(&mut self.lsm.borrow_mut(), key, newest);
+            match found {
+                Lookup::Hit(f) => return Some(f.value.to_vec()),
+                Lookup::NotFound => return None,
+                Lookup::Failed(e) => panic!("{e}"),
+                Lookup::Miss(_) => {
+                    self.lsm.borrow_mut().run_io(&mut self.disk, Nanos::ZERO);
+                }
+            }
+        }
+        panic!("get never finished")
+    }
+}
+
+fn header(document: &[u8], version: Hlc) -> Header {
+    Header {
+        index: INDEX,
+        definition: DEFINITION,
+        document: document.to_vec(),
+        version,
+        digest: [7; 32],
+    }
+}
+
+fn passage(ordinal: u32) -> Passage {
+    Passage { ordinal, start: 0, end: 4, vector: vec![ordinal as f32, 1.0] }
+}
+
+fn vectors(document: &[u8], version: Hlc, ordinals: &[u32], last: bool) -> DerivedWrite {
+    DerivedWrite {
+        header: header(document, version),
+        first: ordinals.first().copied().unwrap_or(0),
+        last,
+        content: Content::Passages(ordinals.iter().map(|o| passage(*o)).collect()),
+    }
+}
+
+fn below(t: Hlc) -> Hlc {
+    match t.logical {
+        0 => Hlc { physical: t.physical - 1, logical: u32::MAX },
+        l => Hlc { physical: t.physical, logical: l - 1 },
+    }
+}
+
+#[test]
+fn a_committed_version_reaches_the_indexer_with_its_version_also_once_replaced() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    r.write(b"\x01b", ts(20));
+    assert_eq!(r.sm.embed_mark(INDEX), below(ts(10)), "the mark waits for the first version");
+    // The order of the version the second one already replaced applies all the same.
+    let out = r.derived(ts(30), &vectors(b"\x01b", ts(10), &[0], true));
+    assert_eq!(out, RangeOutput::Applied { ts: ts(30) });
+    let got = r.sm.take_derived();
+    assert_eq!(
+        got,
+        vec![Delivery {
+            index: INDEX,
+            document: b"\x01b".to_vec(),
+            version: ts(10),
+            delivered: Delivered::Passages(vec![passage(0)]),
+        }]
+    );
+    assert_eq!(r.sm.embed_mark(INDEX), below(ts(20)));
+    let key = teseladb_keys::KeyBuilder::derived(INDEX, b"\x01b", ts(10), 0);
+    assert!(r.get(key.as_bytes()).is_some(), "the passage is in the derived space");
+    r.derived(ts(31), &vectors(b"\x01b", ts(20), &[0], true));
+    assert_eq!(r.sm.embed_mark(INDEX), ts(31), "nothing lacks its order any more");
+}
+
+#[test]
+fn a_duplicate_changes_nothing() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    r.derived(ts(20), &vectors(b"\x01b", ts(10), &[0], true));
+    r.take_and_forget();
+    let again = r.derived(ts(21), &vectors(b"\x01b", ts(10), &[0], true));
+    assert_eq!(again, RangeOutput::DerivedDiscarded);
+    assert_eq!(r.sm.take_derived(), vec![]);
+    assert_eq!(r.sm.embed_mark(INDEX), ts(20));
+}
+
+#[test]
+fn an_order_before_the_one_of_an_earlier_version_applies_and_the_mark_waits() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    r.write(b"\x01c", ts(11));
+    let out = r.derived(ts(20), &vectors(b"\x01c", ts(11), &[0], true));
+    assert_eq!(out, RangeOutput::Applied { ts: ts(20) });
+    assert_eq!(r.sm.take_derived().len(), 1);
+    assert_eq!(r.sm.embed_mark(INDEX), below(ts(10)), "the first version still lacks its order");
+    r.derived(ts(21), &vectors(b"\x01b", ts(10), &[0], true));
+    assert_eq!(r.sm.embed_mark(INDEX), ts(21));
+}
+
+#[test]
+fn the_chunks_of_a_version_deliver_nothing_until_the_last() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    r.derived(ts(20), &vectors(b"\x01b", ts(10), &[0, 1], false));
+    assert_eq!(r.sm.take_derived(), vec![], "a chunk that is not the last delivers nothing");
+    assert_eq!(r.sm.embed_mark(INDEX), below(ts(10)));
+    // The same chunk again is a duplicate.
+    let again = r.derived(ts(21), &vectors(b"\x01b", ts(10), &[0, 1], false));
+    assert_eq!(again, RangeOutput::DerivedDiscarded);
+    r.derived(ts(22), &vectors(b"\x01b", ts(10), &[2], true));
+    let got = r.sm.take_derived();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].delivered, Delivered::Passages(vec![passage(0), passage(1), passage(2)]));
+    assert_eq!(r.sm.embed_mark(INDEX), ts(22));
+}
+
+#[test]
+fn a_copy_without_its_origin_is_discarded() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    r.write(b"\x01b", ts(20));
+    // The origin has no vectors applied yet.
+    let copy = DerivedWrite::copy(header(b"\x01b", ts(20)), ts(10));
+    assert_eq!(r.derived(ts(30), &copy), RangeOutput::DerivedDiscarded);
+    assert_eq!(r.sm.take_derived(), vec![]);
+    // Once the origin has them, the copy applies and hands the origin's version to the indexer.
+    r.derived(ts(31), &vectors(b"\x01b", ts(10), &[0], true));
+    r.take_and_forget();
+    let copy = DerivedWrite::copy(header(b"\x01b", ts(20)), ts(10));
+    assert_eq!(r.derived(ts(32), &copy), RangeOutput::Applied { ts: ts(32) });
+    let got = r.sm.take_derived();
+    assert_eq!(got[0].version, ts(20));
+    assert_eq!(got[0].delivered, Delivered::Copy(ts(10)));
+    assert_eq!(r.sm.embed_mark(INDEX), ts(32));
+}
+
+#[test]
+fn an_order_of_a_dropped_index_or_of_another_definition_is_discarded() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    let mut other = vectors(b"\x01b", ts(10), &[0], true);
+    other.header.definition = DEFINITION + 1;
+    assert_eq!(r.derived(ts(20), &other), RangeOutput::DerivedDiscarded);
+    let mut unknown = vectors(b"\x01b", ts(10), &[0], true);
+    unknown.header.index = INDEX + 1;
+    assert_eq!(r.derived(ts(21), &unknown), RangeOutput::DerivedDiscarded);
+    assert_eq!(r.sm.take_derived(), vec![]);
+
+    let mut dropped = Replica::with(None);
+    let out = dropped.derived(ts(20), &vectors(b"\x01b", ts(10), &[0], true));
+    assert_eq!(out, RangeOutput::DerivedDiscarded);
+}
+
+#[test]
+fn a_no_vector_order_keeps_its_reason_and_moves_the_mark() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    let none = DerivedWrite::no_vector(header(b"\x01b", ts(10)), Reason::Rejected);
+    assert_eq!(r.derived(ts(20), &none), RangeOutput::Applied { ts: ts(20) });
+    let got = r.sm.take_derived();
+    assert_eq!(got[0].delivered, Delivered::NoVector(Reason::Rejected));
+    assert_eq!(r.sm.embed_mark(INDEX), ts(20));
+    let key = teseladb_keys::KeyBuilder::derived(INDEX, b"\x01b", ts(10), 0);
+    let stored = r.get(key.as_bytes()).expect("the reason is stored");
+    assert_eq!(stored.last(), Some(&(Reason::Rejected as u8)));
+}
+
+#[test]
+fn the_pending_versions_and_the_mark_survive_a_restart() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    r.write(b"\x01c", ts(11));
+    r.derived(ts(20), &vectors(b"\x01c", ts(11), &[0], true));
+    let Replica { mut disk, lsm, .. } = r;
+    lsm.borrow_mut().flush();
+    lsm.borrow_mut().run_io(&mut disk, Nanos::ZERO);
+    drop(lsm);
+    let cfg = LsmConfig { dir: "core-00/lsm".into(), ..LsmConfig::default() };
+    let lsm = Rc::new(RefCell::new(Lsm::recover(&cfg, &mut disk).unwrap().0));
+    let mut sm = RangeSm::open(G, START.to_vec(), END.to_vec(), lsm.clone(), &mut disk).unwrap();
+    let shape = Some(IndexShape { definition: DEFINITION, dims: DIMS });
+    sm.set_embed_catalog(Rc::new(Catalog { shape }));
+    assert_eq!(sm.embed_mark(INDEX), below(ts(10)), "the first version still waits");
+    let mut r = Replica { disk, lsm, sm, index: 3 };
+    r.derived(ts(21), &vectors(b"\x01b", ts(10), &[0], true));
+    assert_eq!(r.sm.embed_mark(INDEX), ts(21));
+}
+
+#[test]
+fn a_derived_write_is_a_command_of_format_9() {
+    let c = Command::DerivedWrite { body: vectors(b"\x01b", ts(10), &[0], true).encode() };
+    assert_eq!(c.kind(), crate::command::KIND_DERIVED_WRITE);
+    assert_eq!(crate::command::KIND_DERIVED_WRITE, 30);
+    assert_eq!(c.format(), crate::command::FORMAT_DERIVED);
+    assert_eq!(crate::command::FORMAT_DERIVED, 9);
+    assert_eq!(Command::decode(&c.encode()), Ok(c));
+}
+
+impl Replica {
+    fn take_and_forget(&mut self) {
+        let _ = self.sm.take_derived();
+    }
+}

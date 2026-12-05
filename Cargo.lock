@@ -391,6 +391,7 @@ name = "teseladb-range"
 version = "0.1.0"
 dependencies = [
  "teseladb-bson",
+ "teseladb-embed",
  "teseladb-hash",
  "teseladb-hlc",
  "teseladb-keys",

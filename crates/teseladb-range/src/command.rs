@@ -5,6 +5,8 @@
 //! core rather than skip an entry.
 
 mod codec;
+#[cfg(test)]
+mod tests;
 
 use teseladb_hlc::Hlc;
 use teseladb_types::{DecodeError, Decoder, Encoder, GroupId};
