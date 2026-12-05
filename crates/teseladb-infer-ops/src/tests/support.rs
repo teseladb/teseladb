@@ -318,7 +318,15 @@ impl OpTester {
         let graph = self.graph();
         let node = &graph.nodes[0];
         let kernel = registry.find(&graph, node).map_err(|e| e.to_string())?;
-        let mut kernel = kernel.create(node, &graph).map_err(|e| e.to_string())?;
+        // The weights are the graph's constants, which the kernel may read when it is built (the original's tester
+        // makes an input added as an initializer a constant initializer of the session).
+        let constants: Vec<(u32, Tensor<'_>)> = graph
+            .initializers
+            .iter()
+            .map(|init| (init.value, self.inputs[init.value as usize].tensor.clone()))
+            .collect();
+        let mut kernel =
+            kernel.create_with_constants(node, &graph, &constants).map_err(|e| e.to_string())?;
         if self.pre_pack {
             for (i, operand) in self.inputs.iter().enumerate() {
                 if operand.initializer

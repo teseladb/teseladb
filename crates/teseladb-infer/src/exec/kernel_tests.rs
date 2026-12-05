@@ -561,6 +561,28 @@ fn a_kernel_reads_the_attributes_and_the_types_of_its_node() {
 }
 
 #[test]
+fn a_kernel_reads_the_constant_inputs_of_its_node() {
+    let graph = one_node(ELU, "", 6, &[Some(DataType::F32), Some(DataType::F32)], 1);
+    let def = elu("").since_version(6).build();
+    let info = KernelInfo::new(&graph.nodes[0], &graph, &def);
+    // Without the executor's constants no input is constant.
+    assert!(info.try_get_constant_input(0).is_none());
+
+    let mut memory = JobMemory::new(64);
+    let input_value = graph.nodes[0].inputs[0].expect("input 0");
+    let constants = [(input_value, vector(&[2.0], &mut memory))];
+    let info = KernelInfo::new(&graph.nodes[0], &graph, &def).with_constant_inputs(&constants);
+    assert_eq!(info.try_get_constant_input(0).map(|t| t.to_vec::<f32>()), Some(Ok(vec![2.0])));
+    // An index past the node's inputs, as the original's bounds check.
+    assert!(info.try_get_constant_input(1).is_none());
+
+    // A constant of another value of the graph is not this input's.
+    let other = [(input_value + 7, vector(&[3.0], &mut memory))];
+    let info = KernelInfo::new(&graph.nodes[0], &graph, &def).with_constant_inputs(&other);
+    assert!(info.try_get_constant_input(0).is_none());
+}
+
+#[test]
 fn a_kernel_keeps_no_weight_unless_it_packs_it() {
     let mut kernel = FakeKernel;
     let mut memory = JobMemory::new(64);
