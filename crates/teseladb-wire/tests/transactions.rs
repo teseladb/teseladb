@@ -346,6 +346,7 @@ fn select_one() -> teseladb_wire::commands::sql::SqlJob {
         explain: None,
         introspection: None,
         interrupt: None,
+        searcher: None,
     }
 }
 

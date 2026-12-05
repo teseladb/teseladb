@@ -1113,6 +1113,14 @@ fn unsettled(e: &RangeError) -> bool {
     matches!(e, RangeError::Timeout | RangeError::Unavailable)
 }
 
+/// Makes the search functions of `job` read at `mark`, the statement's, as its ranges do: their rows are those of the
+/// equivalent stages at the same mark (026 FR-054).
+fn searches_at(job: &mut teseladb_wire::commands::sql::SqlJob, mark: Hlc) {
+    if let Some(searcher) = job.searcher.as_mut() {
+        searcher.read_at((mark.physical, mark.logical));
+    }
+}
+
 /// What a read or a change of the catalog answers once its wait for core 0 ends without an
 /// answer it can use (009 FR-006): `MaxTimeMSExpired` past the command's `maxTimeMS`,
 /// `NotWritablePrimary` when Group 0 said it has no leader, and otherwise a time limit of the
@@ -2881,9 +2889,10 @@ impl Backend for ServerBackend {
 
     fn sql_run(
         &mut self,
-        job: teseladb_wire::commands::sql::SqlJob,
+        mut job: teseladb_wire::commands::sql::SqlJob,
     ) -> Result<teseladb_wire::commands::sql::SqlAnswer, CommandError> {
         let placement = crate::sql_dist::placement(self, &job)?;
+        searches_at(&mut job, placement.mark());
         let node = {
             let s = teseladb_wire::commands::lock(&self.h.sessions);
             crate::sql::statement::NodeSql::of(&s.spill, s.params.operation_memory)
@@ -2893,9 +2902,10 @@ impl Backend for ServerBackend {
 
     fn sql_open(
         &mut self,
-        job: teseladb_wire::commands::sql::SqlJob,
+        mut job: teseladb_wire::commands::sql::SqlJob,
     ) -> Result<teseladb_wire::commands::sql::SqlOpened, CommandError> {
         let placement = crate::sql_dist::placement(self, &job)?;
+        searches_at(&mut job, placement.mark());
         let node = {
             let s = teseladb_wire::commands::lock(&self.h.sessions);
             crate::sql::statement::NodeSql::of(&s.spill, s.params.operation_memory)
@@ -2994,6 +3004,17 @@ impl Backend for ServerBackend {
         reader.read_mark = self.read_mark;
         reader.max_until = self.max_until;
         Some(Box::new(teseladb_wire::commands::sql::scan::BackendRead(reader)))
+    }
+
+    fn sql_searcher(&mut self) -> Option<Box<dyn teseladb_sql::table_search::TableSearcher>> {
+        // As the reader: a backend of the statement's own, at the command's mark until the node chooses the
+        // statement's (`sql_run`), with its deadline, over the node's search indexes (026 FR-054, FR-055).
+        let seed = self.random();
+        let mut searcher = ServerBackend::new(self.h.clone(), seed);
+        searcher.read_mark = self.read_mark;
+        searcher.max_until = self.max_until;
+        let shared = Arc::clone(&self.h.sessions);
+        Some(Box::new(teseladb_wire::commands::sql::search::SqlSearch::new(searcher, shared)))
     }
 
     fn scan_columns(

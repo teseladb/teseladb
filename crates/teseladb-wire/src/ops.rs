@@ -1280,6 +1280,10 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.inner.sql_reader()
     }
 
+    fn sql_searcher(&mut self) -> Option<Box<dyn teseladb_sql::table_search::TableSearcher>> {
+        self.inner.sql_searcher()
+    }
+
     fn sql_frames(&mut self) -> bool {
         self.inner.sql_frames()
     }

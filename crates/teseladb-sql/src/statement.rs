@@ -72,14 +72,48 @@ impl Analysed {
     }
 
     /// The tables it names, with the session's database for the names without one; common table expressions are
-    /// not tables.
+    /// not tables, and neither is a search function in `FROM` (026 FR-054), whose table its search gives.
     pub fn tables(&self, database: &str) -> PlanResult<Vec<TableName>> {
         let (tables, _) = resolve_table_references(&self.statement, false)?;
+        let searches = search_calls(&self.statement);
         Ok(tables
             .iter()
+            .filter(|table| {
+                table.schema().is_some() || !searches.contains(&table.table().to_owned())
+            })
             .map(|table| TableName::new(table.schema().unwrap_or(database), table.table()))
             .collect())
     }
+}
+
+/// The names of the search functions `statement` calls in `FROM`, as written.
+fn search_calls(statement: &Statement) -> Vec<String> {
+    use std::ops::ControlFlow;
+
+    use teseladb_sqlparse::ast::{TableFactor, Visit, Visitor};
+
+    struct Calls(Vec<String>);
+    impl Visitor for Calls {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            let name = match factor {
+                TableFactor::Table { name, args: Some(_), .. }
+                | TableFactor::Function { name, .. } => {
+                    name.0.last().map(|part| part.as_ident().value.clone())
+                }
+                _ => None,
+            };
+            if let Some(name) =
+                name.filter(|name| crate::table_search::SearchFunction::of(name).is_some())
+            {
+                self.0.push(name);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut calls = Calls(Vec::new());
+    let _ = statement.visit(&mut calls);
+    calls.0
 }
 
 /// The scalar of a parameter's BSON value: integers are Int64, a date a Timestamp in UTC, an ObjectId its twelve

@@ -55,6 +55,9 @@ pub fn open_job(job: SqlJob, runner: &mut dyn Runner) -> Result<Opened, CommandE
         catalog = catalog.with_source(table.name.clone(), Rc::clone(&source) as _);
         tables.insert(table.name, (source, table.data));
     }
+    if let Some(searcher) = job.searcher {
+        catalog = catalog.with_searcher(searcher);
+    }
     let reader: Rc<RefCell<dyn scan::TableRead>> = Rc::new(RefCell::new(job.reader));
     let start = || Vars::new(Vec::new()).map_err(|e| CommandError::new(BAD_VALUE, e.to_string()));
     let mut catalogue = BTreeMap::new();

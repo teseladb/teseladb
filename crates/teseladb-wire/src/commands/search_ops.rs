@@ -1324,6 +1324,35 @@ pub fn vector_keys<B: Backend + ?Sized>(
     Ok(found.into_iter().map(|f| f.key).collect())
 }
 
+/// The path a query of `vectorSearch` index `index` of `ns` reads: with `text`, the source of its first `autoEmbed`
+/// field, or its first `vector` field when it has none; without, its first `vector` field (026 FR-054). Empty for a
+/// missing collection or index, or one of type `search`: the query then finds nothing or fails as `$vectorSearch`.
+pub fn vector_path<B: Backend + ?Sized>(
+    backend: &mut B,
+    ns: &Namespace,
+    index: &str,
+    text: bool,
+) -> Result<String, CommandError> {
+    use teseladb_search::definition::VectorField;
+    let Some(coll) = backend.collection(ns)? else { return Ok(String::new()) };
+    let entry = backend.search_indexes(coll.id)?.into_iter().find(|e| e.name == index);
+    let Some(entry) = entry.filter(|e| e.kind == SearchIndexKind::VectorSearch) else {
+        return Ok(String::new());
+    };
+    let (raw, _) = split_definition(&entry.definition)?;
+    let def = VectorDefinition::read(&raw).map_err(|e| query_error(e.message("")))?;
+    let vector = def.fields.iter().find_map(|f| match f {
+        VectorField::Vector { path, .. } => Some(path.clone()),
+        _ => None,
+    });
+    let auto = def.fields.iter().find_map(|f| match f {
+        VectorField::AutoEmbed(a) => Some(a.source.clone()),
+        _ => None,
+    });
+    let path = if text { auto.or(vector) } else { vector };
+    Ok(path.unwrap_or_default())
+}
+
 /// The mark this node's segments of `vectorSearch` index `index` of `ns` applied every write up to, when it served
 /// them last: what a SQL statement under `vector_read_at = 'indexed'` reads at (026 FR-043). `None` without the
 /// collection, the index, or segments this node built.
