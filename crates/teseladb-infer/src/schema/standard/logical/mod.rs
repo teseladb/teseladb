@@ -2,6 +2,7 @@
 // Origin: 368b57cba3eb288812985186f6f074041cf2c3916c7baaec530bff96c84a171a
 //! The family `logical`: its schemas and the inference functions of its operators.
 
+mod inference;
 mod schemas;
 
 use crate::schema::Registered;
@@ -19,10 +20,10 @@ pub(crate) fn all() -> Vec<Registered> {
         .collect()
 }
 
-fn inference(_name: &str, _since: i64) -> Option<InferenceFn> {
-    None
+fn inference(name: &str, since: i64) -> Option<InferenceFn> {
+    inference::inference(name, since)
 }
 
-fn data_propagation(_name: &str, _since: i64) -> Option<DataPropagationFn> {
-    None
+fn data_propagation(name: &str, since: i64) -> Option<DataPropagationFn> {
+    inference::data_propagation(name, since)
 }

@@ -2,7 +2,7 @@
 // Origin: a6398f44097df8e45a25ed18cae1c98cd4202a52fdf781118a96715bdc10c491
 //! The family `math`: its schemas and the inference functions of its operators.
 
-mod inference;
+pub(crate) mod inference;
 mod schemas;
 
 use crate::schema::Registered;

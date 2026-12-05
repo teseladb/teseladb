@@ -2,7 +2,7 @@
 // Origin: 9eae0f2316fa0b82d39d889f77a32d7111e01e658d2d0d65ec8d31f09e9e3306
 //! The family `tensor`: its schemas and the inference functions of its operators.
 
-mod inference;
+pub(crate) mod inference;
 mod schemas;
 
 use crate::schema::Registered;
