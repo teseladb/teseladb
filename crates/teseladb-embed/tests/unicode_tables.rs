@@ -51,7 +51,7 @@ fn grapheme_clusters_pass_the_conformance_test_of_unicode_17() {
             continue;
         }
         cases += 1;
-        if n % LINE_STEP != 0 {
+        if !n.is_multiple_of(LINE_STEP) {
             continue;
         }
         let mut text = String::new();
@@ -128,7 +128,7 @@ fn nfd_passes_the_conformance_test_of_unicode_9() {
         let columns: Vec<String> =
             rule.split(';').take(5).map(|col| col.split_whitespace().map(hex).collect()).collect();
         let [c1, c2, c3, c4, c5] = &columns[..] else { panic!("NormalizationTest.txt:{}", n + 1) };
-        if n % LINE_STEP == 0 {
+        if n.is_multiple_of(LINE_STEP) {
             for (source, want) in [(c1, c3), (c2, c3), (c3, c3), (c4, c5), (c5, c5)] {
                 assert_eq!(nfd(source), *want, "NormalizationTest.txt:{}: {line}", n + 1);
             }
