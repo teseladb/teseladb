@@ -68,7 +68,7 @@ fn conv_pool_strides(
 
 /// The shape of a convolution or a pooling of input `x` with the kernel of attribute `kernel_shape` or the
 /// spatial dimensions of input `w`.
-fn conv_pool_shape(
+pub(crate) fn conv_pool_shape(
     ctx: Ctx<'_, '_, '_>,
     use_dilation: bool,
     require_kernel: bool,

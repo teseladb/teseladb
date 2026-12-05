@@ -35,9 +35,11 @@
 :Cosh
 :CumProd
 :CumSum
+:DequantizeLinear
 :Det
 :Div
 :Dropout
+:DynamicQuantizeLinear
 :Einsum
 :Elu
 :Equal
@@ -47,6 +49,7 @@
 :EyeLike
 :Flatten
 :Floor
+:GRU
 :Gather
 :GatherElements
 :GatherND
@@ -60,15 +63,18 @@
 :HardSigmoid
 :Hardmax
 :Identity
+:If
 :InstanceNormalization
 :IsInf
 :IsNaN
+:LSTM
 :LayerNormalization
 :LeakyRelu
 :Less
 :LessOrEqual
 :Log
 :LogSoftmax
+:Loop
 :LpNormalization
 :LpPool
 :MatMul
@@ -89,7 +95,9 @@
 :Pow
 :QLinearConv
 :QLinearMatMul
+:QuantizeLinear
 :RMSNormalization
+:RNN
 :Range
 :Reciprocal
 :ReduceL1
@@ -107,6 +115,7 @@
 :ReverseSequence
 :RotaryEmbedding
 :Round
+:Scan
 :Scatter
 :ScatterElements
 :ScatterND

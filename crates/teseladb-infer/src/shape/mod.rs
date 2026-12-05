@@ -289,8 +289,8 @@ impl<'a, 'g> InferenceContext<'a, 'g> {
     pub fn required_int(&self, name: &str) -> Result<i64, InferenceFailure> {
         let a = self
             .attribute(name)
-            .ok_or_else(|| fail(format!("Attribute {name} should be specified")))?;
-        a.as_int().ok_or_else(|| fail(format!("Attribute '{name}' expected to have type int")))
+            .ok_or_else(|| fail(format!("Required attribute '{name}' is missing")))?;
+        a.as_int().ok_or_else(|| fail(format!("Required attribute '{name}' must be an integer")))
     }
 
     /// The subgraph of a graph attribute.
@@ -389,7 +389,9 @@ impl<'a, 'g> InferenceContext<'a, 'g> {
     ///
     /// Never; the signature keeps the functions uniform.
     pub fn set_elem(&mut self, o: usize, elem: DataType) -> Result<(), InferenceFailure> {
-        self.outputs[o].elem = Some(elem);
+        if let Some(out) = self.outputs.get_mut(o) {
+            out.elem = Some(elem);
+        }
         Ok(())
     }
 
@@ -435,8 +437,10 @@ impl<'a, 'g> InferenceContext<'a, 'g> {
 
     /// Copies the shape of input `i` to output `o`, when known.
     pub fn propagate_shape(&mut self, i: usize, o: usize) {
-        if let Some(shape) = self.optional_input_shape(i).map(<[Dim]>::to_vec) {
-            self.outputs[o].shape = Some(shape);
+        if let Some(shape) = self.optional_input_shape(i).map(<[Dim]>::to_vec)
+            && let Some(out) = self.outputs.get_mut(o)
+        {
+            out.shape = Some(shape);
         }
     }
 
@@ -455,7 +459,9 @@ impl<'a, 'g> InferenceContext<'a, 'g> {
 
     /// Sets the shape of output `o`.
     pub fn set_shape(&mut self, o: usize, shape: Vec<Dim>) {
-        self.outputs[o].shape = Some(shape);
+        if let Some(out) = self.outputs.get_mut(o) {
+            out.shape = Some(shape);
+        }
     }
 
     /// The rank of input `i` checked against `expected`.

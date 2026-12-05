@@ -1,6 +1,7 @@
 // Origin: d3cc399876928552ae0a2ed0daa34ff1ff9c9a2b5d4b879bdf9c5d9d0a7e4b33
 // Origin: 8a66ed196756ef7ccfd968bc9ee820aac4daaf877b80b05ea605e725e7a2f9ea
 // Origin: 9596b888098bf6fadd3eff2139355aa9e8b50cede7f3b93e283287958bed904f
+// Origin: bdda07a5933b13f427e01b9966558dd0454ea2834a8659a2e7eef2614e9ac3eb
 //! Tests of type and shape inference (026 T218), translated from the format's inference tests of the pinned
 //! version: every model those tests infer whose operators are in scope, with what the original infers for it with
 //! data propagation on (`testdata/inference_cases.txt`, written from the tests by the compat repository's
@@ -243,4 +244,259 @@ fn an_error_names_its_node() {
     assert_eq!(e.to_string(), "(op_type:Reshape, node name: n1): m");
     let e = InferenceError { op_type: "Reshape".into(), node: String::new(), message: "m".into() };
     assert_eq!(e.to_string(), "(op_type:Reshape): m");
+}
+
+/// The element type and shape inferred for a value.
+type Inferred = (DataType, Option<Vec<Dim>>);
+
+/// A model of one node of the original's own domain (or the standard one), with typed inputs, optional weights by
+/// input, and untyped outputs.
+struct OneNode {
+    domain: &'static str,
+    op: &'static str,
+    inputs: Vec<(&'static str, DataType, Vec<Dim>)>,
+    weights: Vec<(&'static str, DataType, Vec<usize>, Vec<u8>)>,
+    outputs: Vec<&'static str>,
+    attributes: Vec<crate::model::Attribute>,
+    version: i64,
+}
+
+impl OneNode {
+    fn new(domain: &'static str, op: &'static str) -> OneNode {
+        let version = if domain.is_empty() { 17 } else { 1 };
+        OneNode {
+            domain,
+            op,
+            inputs: Vec::new(),
+            weights: Vec::new(),
+            outputs: vec!["y"],
+            attributes: Vec::new(),
+            version,
+        }
+    }
+
+    fn input(mut self, name: &'static str, dtype: DataType, dims: &[usize]) -> OneNode {
+        self.inputs.push((name, dtype, dims.iter().map(|&d| Dim::Value(d)).collect()));
+        self
+    }
+
+    fn weight(
+        mut self,
+        name: &'static str,
+        dtype: DataType,
+        dims: &[usize],
+        data: Vec<u8>,
+    ) -> OneNode {
+        self.weights.push((name, dtype, dims.to_vec(), data));
+        self
+    }
+
+    fn int(mut self, name: &str, v: i64) -> OneNode {
+        self.attributes.push(crate::model::Attribute {
+            name: name.into(),
+            value: crate::model::AttrValue::Int(v),
+        });
+        self
+    }
+
+    fn version(mut self, v: i64) -> OneNode {
+        self.version = v;
+        self
+    }
+
+    fn outputs(mut self, names: &[&'static str]) -> OneNode {
+        self.outputs = names.to_vec();
+        self
+    }
+
+    /// The inferred types of the outputs, or the failure.
+    fn infer(&self) -> Result<Vec<Option<Inferred>>, InferenceError> {
+        use crate::model::{Graph, Initializer, Model, Node, Opset, Value, ValueType, Weight};
+        use crate::tensor::SymbolicShape;
+        let mut values = Vec::new();
+        let mut graph_inputs = Vec::new();
+        for (name, dtype, dims) in &self.inputs {
+            graph_inputs.push(u32::try_from(values.len()).expect("few values"));
+            let shape = SymbolicShape::new(dims.clone()).expect("a shape");
+            values.push(Value {
+                name: (*name).into(),
+                ty: Some(ValueType { dtype: *dtype, shape: Some(shape) }),
+            });
+        }
+        let mut initializers = Vec::new();
+        let mut weights = Vec::new();
+        for (i, (name, dtype, dims, data)) in self.weights.iter().enumerate() {
+            let value = u32::try_from(values.len()).expect("few values");
+            values.push(Value { name: (*name).into(), ty: None });
+            initializers
+                .push(Initializer { value, tensor: u32::try_from(i).expect("few weights") });
+            weights.push(Weight {
+                name: (*name).into(),
+                dtype: *dtype,
+                dims: dims.clone(),
+                data: data.clone().into(),
+            });
+        }
+        let node_inputs =
+            (0..values.len()).map(|i| Some(u32::try_from(i).expect("few values"))).collect();
+        let first_output = values.len();
+        for name in &self.outputs {
+            values.push(Value { name: (*name).into(), ty: None });
+        }
+        let node_outputs: Vec<Option<u32>> = (first_output..values.len())
+            .map(|i| Some(u32::try_from(i).expect("few values")))
+            .collect();
+        let node = Node {
+            name: String::new(),
+            domain: self.domain.into(),
+            op_type: self.op.into(),
+            version: self.version,
+            inputs: node_inputs,
+            outputs: node_outputs.clone(),
+            attributes: self.attributes.clone(),
+        };
+        let graph = Graph {
+            name: "g".into(),
+            values,
+            inputs: graph_inputs,
+            outputs: node_outputs.iter().flatten().copied().collect(),
+            initializers,
+            nodes: vec![node],
+        };
+        let opsets = vec![
+            Opset { domain: String::new(), version: 17 },
+            Opset { domain: teseladb_names::ONNX_DOMAIN_CONTRIB.into(), version: 1 },
+        ];
+        let model = infer_model(&Model { opsets, graph }, &weights)?;
+        Ok(model.graph.values[first_output..]
+            .iter()
+            .map(|v| v.ty.as_ref().map(|t| (t.dtype, t.shape.as_ref().map(|s| s.dims().to_vec()))))
+            .collect())
+    }
+}
+
+fn fixed(d: &[usize]) -> Option<Vec<Dim>> {
+    Some(d.iter().map(|&v| Dim::Value(v)).collect())
+}
+
+#[test]
+fn fused_matmul_of_the_original_domain_transposes_before_multiplying() {
+    let out = OneNode::new(teseladb_names::ONNX_DOMAIN_CONTRIB, "FusedMatMul")
+        .input("a", DataType::F32, &[2, 4, 3])
+        .input("b", DataType::F32, &[4, 5])
+        .int("transA", 1)
+        .infer()
+        .expect("infers");
+    assert_eq!(out, vec![Some((DataType::F32, fixed(&[2, 3, 5])))]);
+}
+
+#[test]
+fn expand_dims_inserts_one_at_a_negative_axis() {
+    let out = OneNode::new(teseladb_names::ONNX_DOMAIN_CONTRIB, "ExpandDims")
+        .input("x", DataType::F32, &[2, 3])
+        .weight("axis", DataType::I32, &[], (-1_i32).to_le_bytes().to_vec())
+        .infer()
+        .expect("infers");
+    assert_eq!(out, vec![Some((DataType::F32, fixed(&[2, 3, 1])))]);
+    let wrong = OneNode::new(teseladb_names::ONNX_DOMAIN_CONTRIB, "ExpandDims")
+        .input("x", DataType::F32, &[2, 3])
+        .weight("axis", DataType::I64, &[], 0_i64.to_le_bytes().to_vec())
+        .infer()
+        .expect_err("refused");
+    assert_eq!(wrong.message, "Input axis must be a single int32 scalar initializer");
+}
+
+#[test]
+fn layer_normalization_types_its_statistics_in_both_versions() {
+    let build = |v: i64| {
+        OneNode::new(teseladb_names::ONNX_DOMAIN_DEFAULT, "LayerNormalization")
+            .version(v)
+            .input("x", DataType::F32, &[2, 3, 4])
+            .input("scale", DataType::F32, &[4])
+            .outputs(&["y", "mean", "inv"])
+            .infer()
+            .expect("infers")
+    };
+    // From opset 17 the format's own version takes the input's shape; before, the original's takes only the type of
+    // the scale for the output.
+    let standard = build(17);
+    assert_eq!(standard[0], Some((DataType::F32, fixed(&[2, 3, 4]))));
+    assert_eq!(standard[1], Some((DataType::F32, fixed(&[2, 3, 1]))));
+    let own = build(13);
+    assert_eq!(own[0], Some((DataType::F32, None)));
+    assert_eq!(own[2], Some((DataType::F32, fixed(&[2, 3, 1]))));
+}
+
+#[test]
+fn inverse_refuses_a_matrix_that_is_not_square() {
+    let e = OneNode::new(teseladb_names::ONNX_DOMAIN_CONTRIB, "Inverse")
+        .input("x", DataType::F32, &[2, 3])
+        .infer()
+        .expect_err("refused");
+    assert_eq!(e.op_type, "Inverse");
+    assert_eq!(
+        e.message,
+        "The inner-most 2 dimensions must have the same size (mat_w:3 != mat_h:2)."
+    );
+}
+
+#[test]
+fn a_channels_last_quantized_convolution_keeps_its_layout() {
+    let build = |channels_last: i64| {
+        OneNode::new(teseladb_names::ONNX_DOMAIN_CONTRIB, "QLinearConv")
+            .input("x", DataType::U8, &[1, 5, 5, 3])
+            .input("x_scale", DataType::F32, &[])
+            .input("x_zero_point", DataType::U8, &[])
+            .input("w", DataType::U8, &[4, 3, 3, 3])
+            .input("w_scale", DataType::F32, &[])
+            .input("w_zero_point", DataType::U8, &[])
+            .input("y_scale", DataType::F32, &[])
+            .input("y_zero_point", DataType::U8, &[])
+            .int("channels_last", channels_last)
+            .infer()
+    };
+    assert_eq!(build(1).expect("infers"), vec![Some((DataType::U8, fixed(&[1, 3, 3, 4])))]);
+    // Read as NCHW, the same input has 5 channels against a kernel of 3 and spatial sizes 5 x 3.
+    assert_eq!(build(0).expect("infers"), vec![Some((DataType::U8, fixed(&[1, 4, 3, 1])))]);
+}
+
+#[test]
+fn a_quantized_global_average_pool_reduces_the_spatial_axes_of_its_layout() {
+    let out = OneNode::new(teseladb_names::ONNX_DOMAIN_CONTRIB, "QLinearGlobalAveragePool")
+        .input("x", DataType::U8, &[2, 7, 7, 3])
+        .input("x_scale", DataType::F32, &[])
+        .input("x_zero_point", DataType::U8, &[])
+        .input("y_scale", DataType::F32, &[])
+        .input("y_zero_point", DataType::U8, &[])
+        .int("channels_last", 1)
+        .infer()
+        .expect("infers");
+    assert_eq!(out, vec![Some((DataType::U8, fixed(&[2, 1, 1, 3])))]);
+}
+
+/// The original's own tests of the inference of `Trilu` (`trilu_shape_inference_test.cc`): in its domain at version 1
+/// and in the standard one at 14, the output keeps the input's type and shape, a dimension of zero included.
+#[test]
+fn trilu_keeps_the_type_and_shape_of_its_input_in_both_domains() {
+    let cases: [(&[usize], DataType, i64); 6] = [
+        (&[4, 7], DataType::F32, 1),
+        (&[4, 7, 0], DataType::I32, 1),
+        (&[2, 3, 7, 11], DataType::I64, 1),
+        (&[4, 7], DataType::F32, 0),
+        (&[2, 3, 7, 11], DataType::I32, 0),
+        (&[4, 7, 0], DataType::I64, 0),
+    ];
+    for (shape, dtype, upper) in cases {
+        for (domain, version) in
+            [(teseladb_names::ONNX_DOMAIN_CONTRIB, 1), (teseladb_names::ONNX_DOMAIN_DEFAULT, 14)]
+        {
+            let out = OneNode::new(domain, "Trilu")
+                .version(version)
+                .input("X", dtype, shape)
+                .int("upper", upper)
+                .infer()
+                .expect("infers");
+            assert_eq!(out, vec![Some((dtype, fixed(shape)))], "{domain} {shape:?}");
+        }
+    }
 }

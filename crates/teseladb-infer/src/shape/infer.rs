@@ -200,6 +200,17 @@ impl<'a, 'd> Engine<'a, 'd> {
     ) -> Result<(), InferenceError> {
         let registered =
             schema::resolve(node).map_err(|e| InferenceError::node(node, e.to_string()))?;
+        // The numbers of inputs and outputs are checked against the schema first, as the original's graph does, so a
+        // function never reads an input or writes an output the schema does not have; the rest of the node's check
+        // against its schema is the checker's (`OpSchema::verify`).
+        let label = &node.name;
+        let schema = registered.schema;
+        schema
+            .verify_input_num(node.inputs.len(), label)
+            .map_err(|e| InferenceError::node(node, e.to_string()))?;
+        schema
+            .verify_output_num(node.outputs.len(), label)
+            .map_err(|e| InferenceError::node(node, e.to_string()))?;
         let inputs = names(graph, &node.inputs)?;
         let outputs = names(graph, &node.outputs)?;
         let input_types: Vec<Option<TypeInfo>> =

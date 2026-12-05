@@ -2,6 +2,7 @@
 // Origin: 0a77431f7ebc545011efeb342c0fe48f2f3080f49e70e4e111f9a46b2426b8ea
 //! The family `quantization`: its schemas and the inference functions of its operators.
 
+mod inference;
 mod schemas;
 
 use crate::schema::Registered;
@@ -19,10 +20,10 @@ pub(crate) fn all() -> Vec<Registered> {
         .collect()
 }
 
-fn inference(_name: &str, _since: i64) -> Option<InferenceFn> {
-    None
+fn inference(name: &str, since: i64) -> Option<InferenceFn> {
+    inference::inference(name, since)
 }
 
-fn data_propagation(_name: &str, _since: i64) -> Option<DataPropagationFn> {
-    None
+fn data_propagation(name: &str, since: i64) -> Option<DataPropagationFn> {
+    inference::data_propagation(name, since)
 }

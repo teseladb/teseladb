@@ -6,12 +6,12 @@ mod controlflow;
 mod experimental;
 mod generator;
 mod logical;
-mod math;
-mod nn;
+pub(crate) mod math;
+pub(crate) mod nn;
 mod quantization;
 mod reduction;
 mod rnn;
-mod tensor;
+pub(crate) mod tensor;
 
 use super::Registered;
 
