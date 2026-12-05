@@ -64,9 +64,28 @@ pub(super) struct DerivedState {
     held: BTreeMap<(Vec<u8>, Hlc), Held>,
     /// Per document, the version linked in its segment.
     linked: BTreeMap<Vec<u8>, Hlc>,
+    /// The tenant's cap and the documents it left passages of out (026 FR-071), behind a box: most
+    /// indexes never have one.
+    capping: Box<Capping>,
+}
+
+/// The tenant's `maxPassagesPerIndex` on the derived path (026 FR-071).
+#[derive(Clone, Debug, Default)]
+struct Capping {
+    /// The cap as this node knows it; `None` without one.
+    cap: Option<u64>,
+    /// Per document the cap left passages of out, its linked version with all the passages its
+    /// derived writes gave, one list per field: the index takes them again once it has room.
+    capped: BTreeMap<Vec<u8>, (Hlc, Slots)>,
 }
 
 impl VectorIndexer {
+    /// Sets the tenant's `maxPassagesPerIndex` the vectors of derived writes are linked under
+    /// (026 FR-071): the next batch that finds room takes again the passages it left out.
+    pub fn set_passage_cap(&mut self, cap: Option<u64>) {
+        self.derived.capping.cap = cap;
+    }
+
     /// Applies the versions of some documents with their commit marks: a document whose
     /// automatic embedding fields have text waits for its vectors ([`VectorIndexer::apply_derived`])
     /// and its linked version stays visible meanwhile; any other version, and a deletion
@@ -83,6 +102,7 @@ impl VectorIndexer {
                 self.derived.waiting.remove(&key);
                 self.derived.held.retain(|(k, _), _| *k != key);
                 self.derived.linked.remove(&key);
+                self.derived.capping.capped.remove(&key);
                 if let Some(s) = self.segment_of(&key) {
                     s.bury(&key);
                 }
@@ -103,6 +123,7 @@ impl VectorIndexer {
                 }
             }
         }
+        self.retake_capped();
         self.settle();
     }
 
@@ -127,7 +148,25 @@ impl VectorIndexer {
                 }
             }
         }
+        self.retake_capped();
         self.settle();
+    }
+
+    /// Links again, with all their passages, the documents the cap left passages of out, once
+    /// the index has room for more (026 FR-071); a document still past the cap stays marked.
+    fn retake_capped(&mut self) {
+        if !self.retries(self.derived.capping.cap) {
+            return;
+        }
+        for (key, (version, slots)) in std::mem::take(&mut self.derived.capping.capped) {
+            if self.derived.linked.get(&key) != Some(&version) {
+                continue;
+            }
+            let doc = self.segment_of(&key).and_then(|s| s.docs.get(&key)).map(|d| d.doc.clone());
+            if let Some(doc) = doc {
+                self.link_version(key, version, doc, Held::Fields(slots));
+            }
+        }
     }
 
     /// Whether `doc` has text in an automatic embedding field, so its vectors come from a derived
@@ -160,16 +199,46 @@ impl VectorIndexer {
             Held::Version(passages) => by_field(&fields, &doc, passages),
         };
         slots.resize(fields.len(), Vec::new());
+        self.derived.capping.capped.remove(&key);
         if let Some(s) = self.segment_of(&key) {
             s.bury(&key);
-            // The tenant's cap on passages per index is not applied to vectors that come in derived writes yet
-            // (026 FR-071): nothing is held back here.
-            s.link(&fields, (key.clone(), doc), &mut slots, false);
+        }
+        // The tenant's cap on passages per index (026 FR-071): the passages past the room the index
+        // has left are not linked, count as dropped and the document waits for room, with all of
+        // them kept to take again.
+        let room = self.derived.capping.cap.map(|c| c.saturating_sub(self.passages_indexed()));
+        let all = room.and_then(|r| cap_slots(&mut slots, r)).map(|(all, dropped)| {
+            self.tally.passages_dropped = self.tally.passages_dropped.saturating_add(dropped);
+            all
+        });
+        let held = all.is_some();
+        if let Some(s) = self.segment_of(&key) {
+            s.link(&fields, (key.clone(), doc), &mut slots, held);
         }
         self.fields = fields;
         self.derived.held.retain(|(k, v), _| *k != key || *v > version);
+        if let Some(all) = all {
+            self.derived.capping.capped.insert(key.clone(), (version, all));
+        }
         self.derived.linked.insert(key, version);
     }
+}
+
+/// Keeps in `slots` the first `room` passages, field by field in the order of the definition;
+/// with more, all of them and the number left out.
+fn cap_slots(slots: &mut Slots, room: u64) -> Option<(Slots, u64)> {
+    let total: u64 = slots.iter().map(|s| s.len() as u64).sum();
+    if total <= room {
+        return None;
+    }
+    let all = slots.clone();
+    let mut left = usize::try_from(room).unwrap_or(usize::MAX);
+    for slot in slots.iter_mut() {
+        let keep = slot.len().min(left);
+        slot.truncate(keep);
+        left -= keep;
+    }
+    Some((all, total - room))
 }
 
 /// The passages of a version, numbered across its fields, one list per field (026

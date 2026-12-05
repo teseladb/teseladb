@@ -198,3 +198,26 @@ fn no_vector_deletions_and_versions_without_text_take_no_passage() {
     assert!(!finds(&ix, 6, "gato"));
     assert_eq!(ix.len(), 2);
 }
+
+/// 026 FR-071: the tenant's `maxPassagesPerIndex` holds for the vectors of derived writes too. The
+/// passages past it are not linked and count in `teseladb_embed_passages_dropped_total`, the
+/// document stays marked, and once the index finds room it takes the document's passages again
+/// from the vectors its derived writes gave, without another write.
+#[test]
+fn the_tenant_cap_holds_for_derived_vectors_and_room_takes_them_again() {
+    let mut ix = VectorIndexer::new(auto_definition());
+    ix.set_passage_cap(Some(1));
+    ix.apply_versions([body_at(1, v(10), "uno"), body_at(2, v(11), "dos")]);
+    ix.apply_derived([vectors_of(1, v(10), "uno"), vectors_of(2, v(11), "dos")]);
+    assert_eq!(ix.passages_indexed(), 1);
+    assert_eq!(ix.take_tally().passages_dropped, 1);
+    assert_eq!(ix.held_documents(), 1);
+    assert!(finds(&ix, 1, "uno"));
+    assert!(!finds(&ix, 2, "dos"), "the passage past the cap is not linked");
+    // Room comes back when document 1 goes: document 2 takes its passage again.
+    ix.apply_versions([(vec![1], v(20), None)]);
+    assert_eq!(ix.passages_indexed(), 1);
+    assert_eq!(ix.held_documents(), 0);
+    assert!(finds(&ix, 2, "dos"));
+    assert_eq!(ix.take_tally().passages_dropped, 0);
+}
