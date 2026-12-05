@@ -41,6 +41,8 @@ pub fn of(
         // A provider's model takes the dimensions its documentation lists, which the check knows.
         dimensions: 0,
         matryoshka_dimensions: Vec::new(),
+        // Nor does the catalog know its maximum length: `chunking` takes the chunker's largest.
+        max_tokens: None,
     });
     let pins = match chunker {
         Some(c) => shown
@@ -81,6 +83,7 @@ fn catalog_model(e: &ModelEntry) -> CatalogModel {
         state: e.state,
         dimensions: i64::from(e.dimensions),
         matryoshka_dimensions: e.matryoshka_dimensions.iter().map(|&d| i64::from(d)).collect(),
+        max_tokens: usize::try_from(e.max_tokens).ok(),
     }
 }
 
@@ -151,6 +154,7 @@ mod tests {
             (ModelLevel::Static, ModelKind::Embedding, ModelState::Ready)
         );
         assert_eq!((s.dimensions, s.matryoshka_dimensions.clone()), (256, vec![64, 128]));
+        assert_eq!(s.max_tokens, Some(512), "the model's maximum length bounds its chunking");
         let e = c.models.iter().find(|m| m.name == ENCODER).expect("encoder");
         assert_eq!(e.state, ModelState::Registering, "the check names the state");
         let pinned = models.models.values().find(|m| m.name == STATIC).expect("static");
@@ -186,6 +190,7 @@ mod tests {
         assert!(c.provider_configured);
         let p = c.models.iter().find(|m| m.name == "gen-4").expect("its provider's model");
         assert_eq!((p.level, p.state), (ModelLevel::Provider, ModelState::Ready));
+        assert_eq!(p.max_tokens, None, "a provider's model has no length the catalog knows");
         assert!(c.models.iter().all(|m| m.name != "other"), "another tenant's");
         assert_eq!(c.pins.len(), 1, "a provider's model pins nothing");
         assert!(!of(&models, 9, Some(1), false).provider_configured);

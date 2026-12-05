@@ -152,6 +152,34 @@ fn the_grapheme_properties_are_those_of_unicode_17() {
 }
 
 #[test]
+fn the_sentence_breaks_are_those_of_unicode_17() {
+    let s = tables().sentences;
+    // Codes: 1 CR, 2 LF, 3 Extend, 4 Sep, 5 Format, 6 Sp, 7 Lower, 8 Upper, 9 OLetter, 10 Numeric,
+    // 11 ATerm, 12 SContinue, 13 STerm, 14 Close; 0 Other.
+    for (cp, code) in [
+        (0x0D, 1),
+        (0x0A, 2),
+        (0x0301, 3),
+        (0x2029, 4),
+        (0x00AD, 5),
+        (0x20, 6),
+        (0x61, 7),
+        (0x41, 8),
+        (0x05D0, 9),
+        (0x31, 10),
+        (0x2E, 11),
+        (0x2C, 12),
+        (0x21, 13),
+        (0x3002, 13),
+        (0x22, 14),
+        (0x28, 14),
+        (0x24, 0),
+    ] {
+        assert_eq!(value(&s, cp), code, "U+{cp:04X}");
+    }
+}
+
+#[test]
 fn missing_data_and_stale_tables_are_errors() {
     // No data: the message says how to get it.
     let empty = std::env::temp_dir().join(format!("unicodegen-embed-empty-{}", std::process::id()));

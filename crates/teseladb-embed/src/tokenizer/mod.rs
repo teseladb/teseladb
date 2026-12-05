@@ -9,6 +9,18 @@
 //! - [`max_length`], the cut to the model's maximum length and the count of cut texts (026 T069).
 //! - [`settings`], the scalar settings of a static model's tokenizer as its model file holds them.
 
+use crate::weights::descriptor::TokenizerKind;
+
+/// The version of this crate's WordPiece tokenizer (026 FR-017, FR-019): a model file's descriptor and an index's pin
+/// carry it with the algorithm, and it goes up whenever some text would get other ids.
+pub const WORDPIECE_VERSION: u32 = 1;
+/// The version of this crate's Unigram tokenizer, under the same rule.
+pub const UNIGRAM_VERSION: u32 = 1;
+/// The tokenizers this crate runs, each algorithm with its version: what a node announces and an index pins. BPE is
+/// not among them: no model of level 1 uses it.
+pub const IMPLEMENTED: [(TokenizerKind, u32); 2] =
+    [(TokenizerKind::WordPiece, WORDPIECE_VERSION), (TokenizerKind::Unigram, UNIGRAM_VERSION)];
+
 pub mod added;
 pub mod grapheme;
 pub mod max_length;

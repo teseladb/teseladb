@@ -10,7 +10,7 @@ pub(crate) mod math;
 pub(crate) mod nn;
 mod quantization;
 mod reduction;
-mod rnn;
+pub(crate) mod rnn;
 pub(crate) mod tensor;
 
 use super::Registered;

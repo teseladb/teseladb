@@ -1693,6 +1693,7 @@ fn m_auto_embed() -> MemIndex {
         state: ModelState::Ready,
         dimensions: 256,
         matryoshka_dimensions: Vec::new(),
+        max_tokens: None,
     }];
     let ctx = EmbedContext {
         models: &models,

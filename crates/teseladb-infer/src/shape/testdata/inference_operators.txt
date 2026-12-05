@@ -82,6 +82,7 @@
 :Max
 :MaxPool
 :Mean
+:MeanVarianceNormalization
 :Min
 :Mod
 :Mul

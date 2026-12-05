@@ -5,6 +5,7 @@
 //! has them.
 
 use teseladb_bson::{Document, RawDoc, Value};
+use teseladb_embed::weights::descriptor::TokenizerKind;
 use teseladb_meta::command::{Group0Command, NodeState};
 use teseladb_meta::embedding_models::{ListedModel, ModelEntry, NodeInference};
 use teseladb_meta::group0::Group0Sm;
@@ -370,8 +371,12 @@ pub fn fcv_limit(sm: &Group0Sm) -> Option<String> {
 }
 
 /// The tokenizers this binary runs, as the model file's algorithm code with the version of its implementation (026
-/// FR-017, FR-019): none yet, so a node of this binary does not join a cluster whose indexes pin one.
-pub const TOKENIZERS: [(u8, u32); 0] = [];
+/// FR-017, FR-019): those of `teseladb-embed` (WordPiece and Unigram). A node lacking the pair an index pins does not
+/// join the cluster (`EmbeddingModelsLacking`), and a model is pinned only with the pair of its descriptor.
+pub const TOKENIZERS: [(u8, u32); 2] = [
+    (TokenizerKind::WordPiece.code(), teseladb_embed::tokenizer::WORDPIECE_VERSION),
+    (TokenizerKind::Unigram.code(), teseladb_embed::tokenizer::UNIGRAM_VERSION),
+];
 
 /// The chunker versions this binary runs (026 FR-017, FR-022): none yet, with the same effect.
 pub const CHUNKERS: [u32; 0] = [];
@@ -767,6 +772,40 @@ mod tests {
         assert_eq!(i.chunkers, CHUNKERS.into_iter().collect());
         assert!(i.copies.is_empty(), "a node starts without the copy of a loaded model");
         assert_eq!(i.model_memory_free, 512 << 20);
+    }
+
+    /// 026 FR-017, FR-019: the node runs the tokenizers of `teseladb-embed`, each with the code its model files carry
+    /// and its version, so it joins a cluster whose indexes pin them and is refused by one that pins another version.
+    #[test]
+    fn a_node_runs_the_tokenizers_of_the_embedding_crate() {
+        use teseladb_meta::embedding_models::{EmbeddingModels, JoinGap};
+        let implemented: Vec<(u8, u32)> =
+            teseladb_embed::tokenizer::IMPLEMENTED.iter().map(|(k, v)| (k.code(), *v)).collect();
+        assert_eq!(TOKENIZERS.to_vec(), implemented);
+        let codes: Vec<u8> = TOKENIZERS.iter().map(|t| t.0).collect();
+        assert_eq!(codes, [TokenizerKind::WordPiece.code(), TokenizerKind::Unigram.code()]);
+        assert!(!codes.contains(&TokenizerKind::Bpe.code()), "no level-1 model uses BPE");
+
+        let node = inference(&[], 1 << 30);
+        let pin = |tokenizer: TokenizerKind, version: u32| {
+            let mut entry = builtin_entry("teseladb/pinned", 7);
+            entry.tokenizer = tokenizer.code();
+            entry.tokenizer_version = version;
+            let index_pin = teseladb_meta::embedding_models::IndexPin { chunker_version: 0 };
+            entry.pinned_by.insert([1; 12], index_pin);
+            let mut models = EmbeddingModels::default();
+            models.models.insert(entry.key(), entry);
+            models.join_gaps(&node)
+        };
+        for (kind, version) in teseladb_embed::tokenizer::IMPLEMENTED {
+            let gaps = pin(kind, version);
+            assert!(!gaps.iter().any(|g| matches!(g, JoinGap::Tokenizer { .. })), "{gaps:?}");
+            let newer = pin(kind, version + 1);
+            assert!(
+                newer
+                    .contains(&JoinGap::Tokenizer { tokenizer: kind.code(), version: version + 1 })
+            );
+        }
     }
 
     /// 026 T080: the node announces while Group 0 holds something else of it, once every node reads kind 60.

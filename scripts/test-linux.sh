@@ -69,6 +69,12 @@ case $(uname -m) in
   arm64 | aarch64) TARGET=aarch64-unknown-linux-gnu ;;
   *) TARGET=x86_64-unknown-linux-gnu ;;
 esac
+# On AArch64 the tests of teseladb-embed have to run the NEON kernel of the static model besides the scalar one
+# (`row_sums.rs` and `vectors.rs`, 026 FR-026, FR-027). On x86_64 the kernels depend on the host's CPU, and
+# scripts/test-x86_64.sh asks for SSE2 and AVX2 on a CPU model that has both.
+if [[ $TARGET == aarch64-* && -z ${TESELADB_EXPECT_ROW_SUMS:-} ]]; then
+  export TESELADB_EXPECT_ROW_SUMS=neon
+fi
 IMAGE=${TESELADB_LINUX_IMAGE:-teseladb-linux-test:1.98.0-sccache0.20.1}
 # The default image is built from its Dockerfile when the Docker engine does not have it: a
 # cleanup of the engine's images took it away and nothing in the repository made it again

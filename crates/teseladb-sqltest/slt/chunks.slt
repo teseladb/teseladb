@@ -1,0 +1,61 @@
+# chunks() in FROM (026 FR-057, contracts/sql-vector.md): the passages of a text with the chunkers of 026, their
+# ordinal, their offsets in bytes and their text. The model of the runner (teseladb-sql/tests/table_chunks.rs) counts
+# one token per four characters of a word and is 64 tokens long; on the node the tokens are those of its default
+# model.
+
+# One window holds the whole text.
+query IIIT
+SELECT ordinal, start, "end", text FROM chunks('uno dos tres cuatro', 'fixed', 16, 0)
+----
+0 0 19 uno dos tres cuatro
+
+# Windows of 16 one-token words, without and with overlap; the offsets tile the text.
+query IIIT
+SELECT ordinal, start, "end", trim(text) FROM chunks(repeat('ab ', 40), 'fixed', 16, 0)
+----
+0 0 48 ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab
+1 48 96 ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab
+2 96 120 ab ab ab ab ab ab ab ab
+
+query III
+SELECT ordinal, start, "end" FROM chunks(repeat('ab ', 40), 'fixed', 16, 4)
+----
+0 0 48
+1 36 84
+2 72 120
+
+# Whole sentences; the offsets are bytes, past the two-byte characters.
+query IIT
+SELECT start, "end", trim(text) FROM chunks('Señor café. Otra frase más larga aquí ahora mismo.', 'sentence', 16, 0)
+----
+0 54 Señor café. Otra frase más larga aquí ahora mismo.
+
+# A heading starts a passage (the line breaks shown as spaces).
+query IT
+SELECT ordinal, trim(replace(text, chr(10), ' '))
+FROM chunks('# Uno' || chr(10) || 'texto' || chr(10) || '# Dos' || chr(10) || 'más', 'structure')
+----
+0 # Uno texto
+1 # Dos más
+
+# NULL gives no passage.
+query I
+SELECT count(*) FROM chunks(NULL, 'fixed')
+----
+0
+
+# The arguments are checked before any token is counted.
+query error maxTokens must be between 16 and 64, not 15
+SELECT * FROM chunks('x', 'fixed', 15)
+
+query error overlapTokens must be between 0 and 8
+SELECT * FROM chunks('x', 'fixed', 16, 9)
+
+query error overlapTokens must be 0 with the array strategy
+SELECT * FROM chunks('x', 'array', 16, 1)
+
+query error the strategy is fixed, sentence, structure or array
+SELECT * FROM chunks('x', 'paragraph')
+
+query error 1 arguments
+SELECT * FROM chunks('x')

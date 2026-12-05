@@ -390,8 +390,9 @@ fn derived_of(factor: &TableFactor) -> Option<(TableFactor, Option<Ident>)> {
         _ => return None,
     };
     let function = last_part(name)?;
-    // A search function (026 FR-054, FR-055) gives the rows of its search: the planner reads it as a table.
-    if crate::table_search::SearchFunction::of(&function).is_some() {
+    // A search function (026 FR-054, FR-055) gives the rows of its search, and `chunks()` (FR-057) the passages of
+    // its text: the planner reads them as tables.
+    if crate::table_chunks::is_table_function(&function) {
         return None;
     }
     // `AS t(c)` names the table `t` and its column `c`; more than one column is not a function of one value. The

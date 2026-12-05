@@ -148,13 +148,19 @@ impl<'a> Tokenizer<'a> {
 
     /// A stream over `text`, which `step` reads with this tokenizer.
     pub fn stream<'t, 's>(&self, text: &'t str, scratch: &'s mut Scratch) -> Stream<'t, 's> {
-        let (text, char_cut) = self.limits.char_cut(text);
+        let place = self.start(text, scratch);
+        self.resume(text, place, scratch)
+    }
+
+    /// The place of a new text at its start, with the word in progress of `scratch` emptied. The cut in characters
+    /// is the only pass over the text that is not a step, and it reads at most the characters that are kept.
+    pub fn start(&self, text: &str, scratch: &mut Scratch) -> Place {
+        let (kept, char_cut) = self.limits.char_cut(text);
         scratch.word.clear();
-        Stream {
-            text,
+        Place {
+            end: kept.len(),
             pos: 0,
             char_cut,
-            scratch,
             counter: Counter::new(self.limits, self.unk_id()),
             finished: false,
             run: 0,
@@ -167,6 +173,50 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
+    /// The stream over `text` at `place`, which [`Tokenizer::start`] or [`Stream::park`] gave for this same text
+    /// with this tokenizer and `scratch`. It goes on from there without reading again what is behind.
+    ///
+    /// # Panics
+    ///
+    /// If `text` is shorter than the place's text, or its end is not a character boundary of `text`: the text is
+    /// not the one the place belongs to.
+    pub fn resume<'t, 's>(
+        &self,
+        text: &'t str,
+        place: Place,
+        scratch: &'s mut Scratch,
+    ) -> Stream<'t, 's> {
+        let Place {
+            end,
+            pos,
+            char_cut,
+            counter,
+            finished,
+            run,
+            word_chars,
+            too_long,
+            content,
+            base,
+            folder,
+            cursor,
+        } = place;
+        Stream {
+            text: &text[..end],
+            pos,
+            char_cut,
+            scratch,
+            counter,
+            finished,
+            run,
+            word_chars,
+            too_long,
+            content,
+            base,
+            folder,
+            cursor,
+        }
+    }
+
     /// Appends the ids of the whole of `text` to `out`, in one go.
     pub fn encode(&self, text: &str, scratch: &mut Scratch, out: &mut Vec<u32>) -> Summary {
         let mut stream = self.stream(text, scratch);
@@ -176,6 +226,26 @@ impl<'a> Tokenizer<'a> {
             }
         }
     }
+}
+
+/// Where a stream stands in its text, without the text or the scratch memory: what a caller keeps between steps that
+/// each borrow the text again (the embedding job, 026 T076). It is a few words; the word in progress stays in the
+/// [`Scratch`].
+#[derive(Debug, Clone, Copy)]
+pub struct Place {
+    /// The length in bytes of the text after the cut in characters.
+    end: usize,
+    pos: usize,
+    char_cut: bool,
+    counter: Counter,
+    finished: bool,
+    run: usize,
+    word_chars: usize,
+    too_long: bool,
+    content: bool,
+    base: f64,
+    folder: SpaceFolder,
+    cursor: CharsmapCursor,
 }
 
 /// A text being tokenized in steps.
@@ -203,6 +273,24 @@ pub struct Stream<'t, 's> {
 }
 
 impl Stream<'_, '_> {
+    /// Where the stream stands, to go on later with [`Tokenizer::resume`] over the same text.
+    pub fn park(self) -> Place {
+        Place {
+            end: self.text.len(),
+            pos: self.pos,
+            char_cut: self.char_cut,
+            counter: self.counter,
+            finished: self.finished,
+            run: self.run,
+            word_chars: self.word_chars,
+            too_long: self.too_long,
+            content: self.content,
+            base: self.base,
+            folder: self.folder,
+            cursor: self.cursor,
+        }
+    }
+
     /// Reads about `budget` bytes of the text (at least one unit, and the unit that crosses the budget whole) with
     /// `tokenizer`, the one that made the stream, and gives the ids that come out to `emit`.
     pub fn step<F: FnMut(u32)>(

@@ -43,6 +43,7 @@ fn node() -> Mem {
             state: ModelState::Ready,
             dimensions: DIMENSIONS as i64,
             matryoshka_dimensions: Vec::new(),
+            max_tokens: None,
         }],
         ..Default::default()
     };

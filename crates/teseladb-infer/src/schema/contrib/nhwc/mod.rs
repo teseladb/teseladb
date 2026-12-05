@@ -1,7 +1,7 @@
 // Origin: 181cce8b4f157c6e66017d57fe9bba8eb0b81fc7c0d5815fc0048bdf5f5b16df
 //! The family `nhwc`: its schemas and the inference functions of its operators.
 
-mod inference;
+pub(super) mod inference;
 mod schemas;
 
 use crate::schema::Registered;

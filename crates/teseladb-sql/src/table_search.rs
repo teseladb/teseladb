@@ -184,7 +184,7 @@ fn bad(function: SearchFunction, what: &str) -> SqlError {
     SqlError::Plan(format!("{what}: {}", function.signature().0))
 }
 
-fn text_of(value: &ScalarValue) -> Option<&str> {
+pub(crate) fn text_of(value: &ScalarValue) -> Option<&str> {
     match value {
         ScalarValue::Utf8(Some(s))
         | ScalarValue::LargeUtf8(Some(s))
@@ -193,7 +193,7 @@ fn text_of(value: &ScalarValue) -> Option<&str> {
     }
 }
 
-fn whole_of(value: &ScalarValue) -> Option<i64> {
+pub(crate) fn whole_of(value: &ScalarValue) -> Option<i64> {
     if !value.data_type().is_integer() {
         return None;
     }
@@ -308,10 +308,20 @@ pub fn search_call(function: SearchFunction, args: &[ScalarValue]) -> PlanResult
 ///
 /// An argument that is not constant, or whose evaluation fails.
 pub fn constant_of(function: SearchFunction, expr: &Expr) -> PlanResult<ScalarValue> {
+    constant(expr, function.signature().0)
+}
+
+/// The value of the constant `expr`, an argument of the table function of `signature`.
+///
+/// # Errors
+///
+/// An argument that is not constant, or whose evaluation fails.
+pub(crate) fn constant(expr: &Expr, signature: &str) -> PlanResult<ScalarValue> {
     if let Expr::Literal(value, _) = expr {
         return Ok(value.clone());
     }
-    let not_constant = |e: SqlError| bad(function, &format!("its arguments are constants ({e})"));
+    let not_constant =
+        |e: SqlError| SqlError::Plan(format!("its arguments are constants ({e}): {signature}"));
     let schema = DFSchema::empty();
     let physical = create_physical_expr(
         expr,
@@ -354,11 +364,8 @@ pub fn rows_source(
     id: DataType,
 ) -> PlanResult<Rc<dyn TableSource>> {
     let schema: SchemaRef = Rc::new(function.schema(id));
-    let df_schema = Rc::new(DFSchema::try_from(Rc::clone(&schema))?);
     if found.is_empty() {
-        let plan =
-            LogicalPlan::EmptyRelation(EmptyRelation { produce_one_row: false, schema: df_schema });
-        return Ok(Rc::new(SearchRows { schema, plan }));
+        return literal_source(schema, Vec::new());
     }
     let mut decoder = BatchDecoder::new(Rc::clone(&schema), None);
     for row in found {
@@ -375,6 +382,24 @@ pub fn rows_source(
                 .collect::<PlanResult<Vec<Expr>>>()
         })
         .collect::<PlanResult<Vec<_>>>()?;
+    literal_source(schema, values)
+}
+
+/// The table of the rows `values`, literals in the columns of `schema`, as the planner reads a table function's.
+///
+/// # Errors
+///
+/// A row whose values do not fit the columns.
+pub(crate) fn literal_source(
+    schema: SchemaRef,
+    values: Vec<Vec<Expr>>,
+) -> PlanResult<Rc<dyn TableSource>> {
+    let df_schema = Rc::new(DFSchema::try_from(Rc::clone(&schema))?);
+    if values.is_empty() {
+        let plan =
+            LogicalPlan::EmptyRelation(EmptyRelation { produce_one_row: false, schema: df_schema });
+        return Ok(Rc::new(SearchRows { schema, plan }));
+    }
     // A `VALUES` names its columns `column1`, `column2`…: a projection gives them the function's names.
     let named = schema.fields().iter().enumerate().map(|(i, field)| {
         teseladb_sqlplan::expr::col(format!("column{}", i + 1)).alias(field.name())

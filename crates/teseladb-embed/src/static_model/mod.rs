@@ -3,6 +3,7 @@
 //!
 //! - [`pool`], the integer sum of the rows, token by token or in batches, which the tokenizer feeds as it goes.
 //! - [`finish`], the norm and the division in f64 in a fixed order, and the float32 output.
+//! - [`job`], the embedding job that tokenizes and sums one text at a time in steps of a token budget (T076).
 //! - [`kernels`], the batched row sums with the instructions of each CPU, the only place of the crate with unsafe code
 //!   (D-151).
 //! - [`file`], the tokenizer and the table built from the model file, over its bytes.
@@ -14,6 +15,7 @@ use std::fmt;
 
 pub mod file;
 pub mod finish;
+pub mod job;
 pub mod kernels;
 pub mod pool;
 

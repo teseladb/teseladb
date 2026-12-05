@@ -6,6 +6,7 @@
 
 use teseladb_bson::Document;
 
+use super::chunking::{CHUNKING, Chunking};
 use super::fields::{Dynamic, FieldMapping, Mapping, SIMILARITIES, int32};
 use super::{
     DefinitionError, StoredSource, embedding_model, int_of, join, no_embedding_service, one_of,
@@ -95,6 +96,9 @@ pub struct CatalogModel {
     pub dimensions: i64,
     /// Shorter dimensions it was trained for, in rising order.
     pub matryoshka_dimensions: Vec<i64>,
+    /// Its maximum length in tokens, which bounds `chunking.maxTokens`; `None` for a model
+    /// without one of its own (a provider's).
+    pub max_tokens: Option<usize>,
 }
 
 /// What checking an automatic embedding field needs besides the definition.
@@ -155,7 +159,19 @@ impl AutoEmbedForm {
 
     fn allowed(self) -> &'static [&'static str] {
         match self {
-            AutoEmbedForm::VectorAutoEmbed | AutoEmbedForm::VectorText => &[
+            // `chunking` is TeselaDB's extension of the `autoEmbed` form (026 FR-022); the earlier
+            // forms keep the reference search server's options.
+            AutoEmbedForm::VectorAutoEmbed => &[
+                "type",
+                "path",
+                "model",
+                "modality",
+                "numDimensions",
+                "similarity",
+                "quantization",
+                CHUNKING,
+            ],
+            AutoEmbedForm::VectorText => &[
                 "type",
                 "path",
                 "model",
@@ -164,9 +180,15 @@ impl AutoEmbedForm {
                 "similarity",
                 "quantization",
             ],
-            AutoEmbedForm::SearchAutoEmbed => {
-                &["type", "model", "modality", "numDimensions", "similarity", "quantization"]
-            }
+            AutoEmbedForm::SearchAutoEmbed => &[
+                "type",
+                "model",
+                "modality",
+                "numDimensions",
+                "similarity",
+                "quantization",
+                CHUNKING,
+            ],
             AutoEmbedForm::SearchAutoEmbedVector => &[
                 "type",
                 "model",
@@ -199,6 +221,8 @@ pub struct AutoEmbedField {
     pub similarity: Option<String>,
     /// How the segment keeps the vectors.
     pub quantization: Option<Quantization>,
+    /// How the text is cut into passages, when the field asks for it (an `autoEmbed` field only).
+    pub chunking: Option<Chunking>,
 }
 
 /// A model of the field that the tenant's provider would give, had it one.
@@ -244,6 +268,7 @@ impl AutoEmbedField {
             dimensions: int_of(d, at, "numDimensions")?,
             similarity: one_of(d, at, "similarity", &SIMILARITIES)?.map(str::to_owned),
             quantization,
+            chunking: Chunking::parse(d, at)?,
         })
     }
 
@@ -266,6 +291,10 @@ impl AutoEmbedField {
         if let Some(p) = encrypted(&self.source, ctx.encrypted_paths) {
             return Err(Err(invalid(format!("cannot embed an encrypted field: {p}"))));
         }
+        let chunking = match &self.chunking {
+            None => None,
+            Some(c) => Some(c.resolve(&self.source, model.max_tokens).map_err(Err)?),
+        };
         let quantization = self.quantization.unwrap_or(Quantization::Float);
         let similarity =
             self.similarity.clone().unwrap_or_else(|| quantization.default_similarity().to_owned());
@@ -273,6 +302,7 @@ impl AutoEmbedField {
             dimensions: Some(dimensions),
             similarity: Some(similarity),
             quantization: Some(quantization),
+            chunking,
             ..self.clone()
         })
     }
@@ -335,6 +365,9 @@ impl AutoEmbedField {
         }
         if let Some(q) = self.quantization {
             d.push("quantization", q.name());
+        }
+        if let Some(c) = &self.chunking {
+            d.push(CHUNKING, c.normalized());
         }
         d
     }

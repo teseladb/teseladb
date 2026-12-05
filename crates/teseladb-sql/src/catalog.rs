@@ -23,6 +23,7 @@ use teseladb_sqlfn::scalar::vector::VectorTypePlanner;
 use teseladb_sqlplan::expr::planner::TypePlanner;
 
 use crate::schema::{SchemaError, Source, SqlSchema, VECTOR_KEYWORD};
+use crate::table_chunks::{CHUNKS, PassageModel};
 use crate::table_search::{ID_COLUMN, SearchCall, SearchFunction, TableSearcher};
 use crate::types::{DATE_ZONE, vector_dimensions};
 
@@ -322,6 +323,8 @@ pub struct StatementCatalog {
     options: ConfigOptions,
     /// What runs the search functions of the statement on its node, and the searches it ran (026 FR-054, FR-055).
     searches: Option<std::cell::RefCell<Searches>>,
+    /// The model whose tokens `chunks()` counts, the node's default one (026 FR-057).
+    passage_model: Option<std::cell::RefCell<Box<dyn PassageModel>>>,
 }
 
 /// The searcher of a statement and the rows of the calls it searched: a statement planned more than once (for the
@@ -359,7 +362,33 @@ impl StatementCatalog {
             statement_functions: BTreeMap::new(),
             options: ConfigOptions::default(),
             searches: None,
+            passage_model: None,
         }
+    }
+
+    /// Counts the tokens of `chunks()` with `model`, the node's default model (026 FR-057).
+    pub fn with_passage_model(mut self, model: Box<dyn PassageModel>) -> Self {
+        self.passage_model = Some(std::cell::RefCell::new(model));
+        self
+    }
+
+    /// The table of a call of `chunks()` with `args` (026 FR-057): its arguments read as constants and checked, then
+    /// its passages, counted with the node's model.
+    fn chunks_source(
+        &self,
+        args: &[teseladb_sqlplan::expr::Expr],
+    ) -> PlanResult<Rc<dyn TableSource>> {
+        let values = args
+            .iter()
+            .map(|arg| crate::table_search::constant(arg, crate::table_chunks::SIGNATURE))
+            .collect::<PlanResult<Vec<_>>>()?;
+        let call = crate::table_chunks::chunks_call(&values)?;
+        let model = self.passage_model.as_ref().ok_or_else(|| {
+            SqlError::Plan(format!(
+                "{CHUNKS} counts the tokens of a node's model, and this statement runs without one"
+            ))
+        })?;
+        crate::table_chunks::chunks_source(&call, model.borrow_mut().as_mut())
     }
 
     /// Runs the search functions of the statement with `searcher`, the node's (026 FR-054, FR-055).
@@ -569,6 +598,9 @@ impl ContextProvider for StatementCatalog {
     ) -> PlanResult<Rc<dyn TableSource>> {
         if let Some(function) = SearchFunction::of(name) {
             return self.search_source(function, &args);
+        }
+        if name.eq_ignore_ascii_case(CHUNKS) {
+            return self.chunks_source(&args);
         }
         // The functions in FROM the node has a list form of are derived tables by then
         // (`crate::introspection::syntax`); the others would give a set of rows.

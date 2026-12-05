@@ -7,7 +7,7 @@
 # - 16.0.0: the general categories and White_Space of the classes of the BPE pre-tokenizer's pattern;
 # - 17.0.0: the lowercase mappings and White_Space of the Rust standard library the reference is built with, and the
 #   grapheme clusters of UAX #29 (Grapheme_Cluster_Break, Extended_Pictographic, Indic_Conjunct_Break) with their
-#   conformance test.
+#   conformance test; and the Sentence_Break of the chunkers' sentences (UAX #29), with its conformance test.
 # Unicode License v3 (https://www.unicode.org/license.txt).
 # source https://www.unicode.org/Public
 # dest .tools/unicode/embed
@@ -23,3 +23,5 @@ efc25faf19de21b92c1194c111c932e03d2a5eaf18194e33f1156e96de4c9588  17.0.0/ucd/Spe
 d6b51d1d2ae5c33b451b7ed994b48f1f4dc62b2272a5831e7fd418514a6bae89  17.0.0/ucd/auxiliary/GraphemeBreakProperty.txt
 e2d134d2c52919bace503ebb6a551c1855fe1a1faec18478c78fff254a1793ec  17.0.0/ucd/auxiliary/GraphemeBreakTest.txt
 2cb2bb9455cda83e8481541ecf5b6dfda66a3bb89efa3fa7c5297eccf607b72b  17.0.0/ucd/emoji/emoji-data.txt
+871c0c985ad95125e25b302414065a10839d068970bceb383ecec138f22a0a18  17.0.0/ucd/auxiliary/SentenceBreakProperty.txt
+12cb47d028ded0c1cb8a28558f95479cbcd24559c46977015c82f3b50a1cc6e4  17.0.0/ucd/auxiliary/SentenceBreakTest.txt

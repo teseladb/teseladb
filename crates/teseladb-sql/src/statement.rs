@@ -86,7 +86,7 @@ impl Analysed {
     }
 }
 
-/// The names of the search functions `statement` calls in `FROM`, as written.
+/// The names of the table functions `statement` calls in `FROM` (the search functions and `chunks()`), as written.
 fn search_calls(statement: &Statement) -> Vec<String> {
     use std::ops::ControlFlow;
 
@@ -103,9 +103,7 @@ fn search_calls(statement: &Statement) -> Vec<String> {
                 }
                 _ => None,
             };
-            if let Some(name) =
-                name.filter(|name| crate::table_search::SearchFunction::of(name).is_some())
-            {
+            if let Some(name) = name.filter(|name| crate::table_chunks::is_table_function(name)) {
                 self.0.push(name);
             }
             ControlFlow::Continue(())
