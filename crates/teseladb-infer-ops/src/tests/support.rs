@@ -51,6 +51,8 @@ struct Operand {
     missing: bool,
     /// An output compared after sorting both its values and the expected ones (the original's `sort_output`).
     sorted: bool,
+    /// The relative and absolute tolerance of this output alone, each `None` for the test's.
+    tolerance: (Option<f64>, Option<f64>),
 }
 
 /// What a test expects of a run, as the original's `OpTester::ExpectResult`.
@@ -228,7 +230,13 @@ impl OpTester {
         let shape = TensorShape::new(dims).expect("shape of the test");
         let tensor =
             Tensor::from_vec(shape, values.to_vec(), &mut self.memory).expect("tensor of the test");
-        Operand { tensor, initializer: false, missing: false, sorted: false }
+        Operand {
+            tensor,
+            initializer: false,
+            missing: false,
+            sorted: false,
+            tolerance: (None, None),
+        }
     }
 
     /// Leaves out an optional input of element type `T`, as the original's `AddOptionalInputEdge`.
@@ -268,6 +276,23 @@ impl OpTester {
     /// Adds an expected output of shape `dims`.
     pub(crate) fn add_output<T: Element>(&mut self, dims: &[usize], values: &[T]) -> &mut Self {
         let operand = self.operand(dims, values);
+        self.outputs.push(operand);
+        self
+    }
+
+    /// Adds an expected output of shape `dims` with tolerances of its own, as the original's
+    /// `AddOutput(name, dims, values, sort_output = false, rel_error, abs_error)`: a tolerance of 0 leaves that kind at
+    /// the test's.
+    pub(crate) fn add_output_with_tolerance<T: Element>(
+        &mut self,
+        dims: &[usize],
+        values: &[T],
+        rel_error: f64,
+        abs_error: f64,
+    ) -> &mut Self {
+        let own = |v: f64| (v != 0.0).then_some(v);
+        let operand =
+            Operand { tolerance: (own(rel_error), own(abs_error)), ..self.operand(dims, values) };
         self.outputs.push(operand);
         self
     }
@@ -431,10 +456,12 @@ impl OpTester {
         assert_eq!(got.len(), self.outputs.len(), "{label}: number of outputs");
         for (i, (have, want)) in got.iter().zip(&self.outputs).enumerate() {
             let Some(have) = have else { continue };
+            let rtol = want.tolerance.0.unwrap_or(self.rtol);
+            let atol = want.tolerance.1.unwrap_or(self.atol);
             let result = if want.sorted {
-                compare_sorted(&want.tensor, have, self.rtol, self.atol)
+                compare_sorted(&want.tensor, have, rtol, atol)
             } else {
-                compare(&want.tensor, have, self.rtol, self.atol)
+                compare(&want.tensor, have, rtol, atol)
             };
             if let Err(e) = result {
                 panic!("{label}: output {i}: {e}");
