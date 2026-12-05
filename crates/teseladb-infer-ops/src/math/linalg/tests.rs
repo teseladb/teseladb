@@ -91,6 +91,41 @@ fn the_float_weight_of_mat_mul_and_gemm_gives_the_same_result_reordered_or_not()
     }
 }
 
+/// `bij,bjk->bik` of 4 batches of 64 × 128 by 128 × 32, as the original's pairwise step computes it: the one pair of
+/// operands goes through one call of its matrix product, and every element is the exact sum of its products.
+#[test]
+fn a_large_contraction_of_einsum_goes_through_one_matrix_product() {
+    use teseladb_infer::exec::Sequential;
+    use teseladb_infer::tensor::TensorShape;
+    use teseladb_infer_math::platform::FloatKernel;
+
+    let (b, i, j, k) = (4usize, 64usize, 128usize, 32usize);
+    let left: Vec<i64> = (0..b * i * j).map(|v| (v % 13) as i64 - 6).collect();
+    let right: Vec<i64> = (0..b * j * k).map(|v| (v % 7) as i64 - 3).collect();
+    let left_shape = TensorShape::new(&[b, i, j]).expect("shape");
+    let right_shape = TensorShape::new(&[b, j, k]).expect("shape");
+    let before = super::einsum::mat_mul_calls();
+    let (dims, y) = super::einsum::einsum::<i64>(
+        b"bij,bjk->bik",
+        &[(&left, &left_shape), (&right, &right_shape)],
+        &Sequential,
+        FloatKernel::detect(),
+    )
+    .expect("einsum");
+    assert_eq!(super::einsum::mat_mul_calls() - before, 1);
+    assert_eq!(dims, [b, i, k]);
+    for bb in 0..b {
+        for ii in 0..i {
+            for kk in 0..k {
+                let expected: i64 = (0..j)
+                    .map(|jj| left[(bb * i + ii) * j + jj] * right[(bb * j + jj) * k + kk])
+                    .sum();
+                assert_eq!(y[(bb * i + ii) * k + kk], expected);
+            }
+        }
+    }
+}
+
 mod det;
 mod einsum;
 mod gemm;

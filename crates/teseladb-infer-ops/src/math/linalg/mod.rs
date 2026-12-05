@@ -3,7 +3,8 @@
 //!
 //! - [`matmul`], the product of tensors as numpy's `matmul`, and [`matmul_helper`], its shapes.
 //! - [`gemm`], `alpha · op(A) · op(B) + beta · C`.
-//! - [`einsum`], the products and reductions of an Einstein summation.
+//! - [`einsum`], the products and reductions of an Einstein summation, computed by
+//!   [`einsum_typed_compute_processor`] with the operations of [`einsum_auxiliary_ops`].
 //! - [`det`], the determinant of square matrices.
 
 use teseladb_infer::exec::{KernelDef, KernelError, KernelRegistry, KernelRegistryError, Parallel};
@@ -12,6 +13,8 @@ use teseladb_infer_math::gemm::GemmError;
 
 pub mod det;
 pub mod einsum;
+mod einsum_auxiliary_ops;
+mod einsum_typed_compute_processor;
 pub mod gemm;
 pub mod matmul;
 pub mod matmul_helper;
