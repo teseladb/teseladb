@@ -256,6 +256,7 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
     dropout::register(registry)?;
     expand::register(registry)?;
     eye_like::register(registry)?;
+    one_hot::register(registry)?;
     range::register(registry)?;
     reverse_sequence::register(registry)?;
     tile::register(registry)?;
@@ -270,6 +271,7 @@ mod constant_of_shape;
 mod dropout;
 mod expand;
 mod eye_like;
+mod one_hot;
 mod range;
 mod reshape;
 mod reverse_sequence;
@@ -289,6 +291,8 @@ mod dropout_tests;
 mod expand_tests;
 #[cfg(test)]
 mod eye_like_tests;
+#[cfg(test)]
+mod one_hot_tests;
 #[cfg(test)]
 mod range_tests;
 #[cfg(test)]

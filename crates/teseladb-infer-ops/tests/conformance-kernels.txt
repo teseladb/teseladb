@@ -91,6 +91,7 @@ Expand
 EyeLike
 Flatten
 Identity
+OneHot
 Reshape
 ReverseSequence
 Shape
