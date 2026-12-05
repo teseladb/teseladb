@@ -12,7 +12,7 @@
 //! the original's ([`num`]); an integer division or modulus by 0 fails, as the original checks the divisor first.
 
 mod broadcast;
-mod num;
+pub(crate) mod num;
 
 use teseladb_infer::exec::{
     KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,

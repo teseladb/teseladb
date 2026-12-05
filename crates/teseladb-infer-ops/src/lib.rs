@@ -42,5 +42,6 @@ pub fn cpu_kernels() -> Result<KernelRegistry, KernelRegistryError> {
     let mut registry = KernelRegistry::new();
     math::unary::register(&mut registry)?;
     math::binary::register(&mut registry)?;
+    activation::register(&mut registry)?;
     Ok(registry)
 }

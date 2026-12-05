@@ -62,3 +62,21 @@ PRelu
 Sub
 Sum
 Xor
+
+# The activation operators (activation, T242).
+Celu
+Clip
+Elu
+Gelu
+HardSigmoid
+Hardmax
+LeakyRelu
+LogSoftmax
+Relu
+Selu
+Shrink
+Sigmoid
+Softmax
+Softplus
+Softsign
+ThresholdedRelu
