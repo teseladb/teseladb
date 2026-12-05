@@ -28,9 +28,11 @@ impl Limits {
     /// No cap, the unknown token kept.
     pub const NONE: Self = Self { max_tokens: None, chars_per_token: 0, drop_unk: false };
 
-    /// The most characters of a text that are tokenized, or `None` for all of them.
+    /// The most characters of a text that are tokenized, or `None` for all of them: without a cap, or with
+    /// `chars_per_token` 0, a model the reference tokenizes whole whose ids are still capped.
     pub fn max_chars(&self) -> Option<usize> {
-        self.max_tokens.map(|max| max.saturating_mul(self.chars_per_token))
+        let per_token = Some(self.chars_per_token).filter(|&c| c > 0)?;
+        self.max_tokens.map(|max| max.saturating_mul(per_token))
     }
 
     /// The part of `text` that is tokenized, and whether characters were left out.

@@ -253,6 +253,23 @@ fn a_query_embeds_with_the_file_alone() {
     assert_eq!(vector, by_hand);
 }
 
+/// A model without a cut in characters still refuses a query of more tokens than its longest input.
+#[test]
+fn a_query_longer_than_the_model_is_refused_without_a_cut_in_characters() {
+    let mut parts = small_parts();
+    parts.max_tokens = 3;
+    let file = write(&parts);
+    let model = StaticModelFile::read(&file).unwrap();
+    let query = model.query_model(&file, RowSums::scalar()).unwrap();
+    let mut scratch = crate::query::QueryScratch::default();
+    // "q: hola mundo" is four tokens (`q`, `:`, hola, mundo) and "q: hola" three.
+    assert_eq!(
+        query.embed("hola mundo", DIMENSIONS, &mut scratch),
+        Err(crate::query::QueryEmbedError::TooLong { max_tokens: 3 })
+    );
+    assert!(query.embed("hola", DIMENSIONS, &mut scratch).is_ok());
+}
+
 #[test]
 fn the_views_refuse_other_bytes() {
     let file = write(&small_parts());

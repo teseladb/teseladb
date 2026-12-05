@@ -82,13 +82,11 @@ impl<'a> TokenizerSettings<'a> {
         }
     }
 
-    /// The caps of a model whose longest input is `max_tokens`: none when the tokenizer has no cut in characters.
+    /// The caps of a model whose longest input is `max_tokens`: its ids are capped there, and the text is cut in
+    /// characters first only when the tokenizer has a cut.
     #[must_use]
     pub fn limits(&self, max_tokens: u32) -> Limits {
         let c = self.common();
-        if c.chars_per_token == 0 {
-            return Limits { drop_unk: c.drop_unknown, ..Limits::NONE };
-        }
         Limits {
             max_tokens: Some(max_tokens as usize),
             chars_per_token: c.chars_per_token as usize,
@@ -282,8 +280,11 @@ mod tests {
     }
 
     #[test]
-    fn a_tokenizer_without_a_cut_has_no_cap() {
-        assert_eq!(wordpiece().limits(512), Limits::NONE);
+    fn a_tokenizer_without_a_cut_caps_its_ids_only() {
+        assert_eq!(
+            wordpiece().limits(512),
+            Limits { max_tokens: Some(512), chars_per_token: 0, drop_unk: false }
+        );
         assert_eq!(
             unigram().limits(512),
             Limits { max_tokens: Some(512), chars_per_token: 7, drop_unk: true }

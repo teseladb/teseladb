@@ -36,6 +36,21 @@ fn the_text_is_cut_to_tokens_times_characters_per_token() {
 }
 
 #[test]
+fn a_cap_without_characters_per_token_caps_the_ids_and_cuts_no_character() {
+    // A tokenizer the reference runs without a cut in characters still has the model's longest input, which a query
+    // longer than it does not pass.
+    let limits = Limits { max_tokens: Some(2), chars_per_token: 0, drop_unk: false };
+    assert_eq!(limits.max_chars(), None);
+    let text = "x".repeat(100);
+    assert_eq!(limits.char_cut(&text), (text.as_str(), false));
+    let mut counter = Counter::new(limits, UNK);
+    assert_eq!(counter.offer(5), Offer::Keep);
+    assert_eq!(counter.offer(UNK), Offer::Keep);
+    assert_eq!(counter.offer(6), Offer::Full);
+    assert!(counter.is_full());
+}
+
+#[test]
 fn the_cap_counts_the_unknown_token_before_it_is_dropped() {
     let mut counter = Counter::new(capped(3, 1), UNK);
     assert_eq!(counter.offer(UNK), Offer::Drop);
