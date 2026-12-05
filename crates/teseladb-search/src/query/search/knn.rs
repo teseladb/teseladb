@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use teseladb_bson::{Document, Value};
 
 use super::{Operator, Score, SearchError, parse_root, parse_score, shape, value_at};
-use crate::definition::FieldMapping;
+use crate::definition::{FieldMapping, Quantization};
 use crate::index::MemIndex;
 use crate::query::vector_search::{
     EXACTLY_ONE, QueryText, not_auto_embed, not_embedded, read_query_text,
@@ -156,15 +156,14 @@ impl Knn {
             return Err(not_embedded(&self.path));
         }
         let types = super::values::types_at(index.definition(), &self.path);
-        let Some((dimensions, similarity)) = types.iter().find_map(|t| match t {
-            FieldMapping::KnnVector { dimensions, similarity } => Some((*dimensions, similarity)),
-            _ => None,
-        }) else {
+        let Some(field) = types.iter().find_map(|t| read_field(t, self.vector.len())) else {
             return Err(SearchError(format!("{} is not indexed as knnVector", self.path)));
         };
-        if self.vector.len() as i64 != dimensions {
+        if self.vector.len() as i64 != field.dimensions {
             return Err(SearchError(format!(
-                "knnVector field is indexed with {dimensions} dimensions but queried with {}",
+                "{} field is indexed with {} dimensions but queried with {}",
+                field.kind,
+                field.dimensions,
                 self.vector.len()
             )));
         }
@@ -172,17 +171,61 @@ impl Knn {
             Some(f) => Some(super::eval(index, f)?),
             None => None,
         };
+        let stored = |doc: u32| match field.kind {
+            KNN_VECTOR => vector_at(index.document(doc)?, &self.path, self.vector.len()),
+            // The vector the index embedded for the document (026 FR-039).
+            _ => index
+                .embedded_of(doc, &self.path)
+                .filter(|v| v.len() == self.vector.len())
+                .map(|v| v.iter().map(|x| f64::from(*x)).collect()),
+        };
         let mut found: Vec<(u32, f32)> = index
             .live()
             .filter(|doc| allowed.as_ref().is_none_or(|a| a.contains_key(doc)))
             .filter_map(|doc| {
-                let v = vector_at(index.document(doc)?, &self.path, self.vector.len())?;
-                Some((doc, similarity_score(similarity, &self.vector, &v)))
+                let v = stored(doc)?;
+                Some((doc, similarity_score(&field.similarity, &self.vector, &v)))
             })
             .collect();
         found.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         found.truncate(self.k);
         Ok(found.into_iter().map(|(doc, s)| (doc, s * boost)).collect())
+    }
+}
+
+/// The type name of a `knnVector` field, as its errors name it.
+const KNN_VECTOR: &str = "knnVector";
+/// The type name of an automatic embedding field, as its errors name it.
+const AUTO_EMBED: &str = "autoEmbed";
+
+/// The field an operator scores: its type name, dimensions and similarity.
+struct ReadField {
+    kind: &'static str,
+    dimensions: i64,
+    similarity: String,
+}
+
+/// The field `t` maps, if the operator can score it: a `knnVector` field, or an automatic embedding field. A field
+/// stored without `numDimensions` has the model's, which the embedding of the query gave: `queried`.
+fn read_field(t: &FieldMapping, queried: usize) -> Option<ReadField> {
+    match t {
+        FieldMapping::KnnVector { dimensions, similarity } => Some(ReadField {
+            kind: KNN_VECTOR,
+            dimensions: *dimensions,
+            similarity: similarity.clone(),
+        }),
+        FieldMapping::AutoEmbed(f) => {
+            let quantization = f.quantization.unwrap_or(Quantization::Float);
+            Some(ReadField {
+                kind: AUTO_EMBED,
+                dimensions: f.dimensions.unwrap_or(queried as i64),
+                similarity: f
+                    .similarity
+                    .clone()
+                    .unwrap_or_else(|| quantization.default_similarity().to_owned()),
+            })
+        }
+        _ => None,
     }
 }
 

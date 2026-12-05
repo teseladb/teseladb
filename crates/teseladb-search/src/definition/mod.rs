@@ -342,6 +342,21 @@ impl Definition {
         def: &Document,
         ctx: &EmbedContext<'_>,
     ) -> Result<Definition, DefinitionError> {
+        Definition::build(def, Some(ctx))
+    }
+
+    /// Reads a `search` definition as stored, with its automatic embedding fields as given: the catalog checked them
+    /// when the definition was stored, and the node that serves it needs their paths, models and dimensions (026
+    /// FR-038, FR-039), as [`VectorDefinition::read`] does for a `vectorSearch` one.
+    pub fn read(def: &Document) -> Result<Definition, DefinitionError> {
+        Definition::build(def, None)
+    }
+
+    /// The definition of `def`, its automatic embedding fields checked against `ctx` when there is one.
+    fn build(
+        def: &Document,
+        ctx: Option<&EmbedContext<'_>>,
+    ) -> Result<Definition, DefinitionError> {
         let mappings = match def.get("mappings") {
             None => return Err(DefinitionError::shape("mappings", "is required")),
             Some(Value::Document(m)) => Mapping::parse(m, "mappings", fields::Owner::Root)?,
@@ -356,7 +371,10 @@ impl Definition {
             stored_source: &stored_source,
             type_sets: &type_sets,
         };
-        let mappings = auto_embed::resolve_search(&parts, ctx)?;
+        let mappings = match ctx {
+            Some(ctx) => auto_embed::resolve_search(&parts, ctx)?,
+            None => mappings,
+        };
         let d = Definition {
             analyzer: string_of(def, "", "analyzer")?.map(str::to_owned),
             search_analyzer: string_of(def, "", "searchAnalyzer")?.map(str::to_owned),

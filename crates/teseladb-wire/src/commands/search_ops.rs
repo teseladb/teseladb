@@ -28,12 +28,12 @@ pub use teseladb_search::embed_source::EmbedTally;
 use teseladb_search::index::MemIndex;
 use teseladb_search::indexer::{Found, Indexer, SegmentFile};
 use teseladb_search::query::search::SearchError;
-use teseladb_search::query::vector_search::{self, VectorQuery};
+use teseladb_search::query::vector_search::{self, QueryText, VectorQuery};
 use teseladb_search::vector_indexer::VectorIndexer;
 
 use super::query::documents_of;
 use super::search_indexes::{IndexView, check_view_stages, split_definition};
-use super::{Backend, Shared, lock, views};
+use super::{Backend, EmbeddedQuery, QueryToEmbed, Shared, lock, views};
 use crate::error::{CommandError, INTERNAL_ERROR, MAX_TIME_MS_EXPIRED, UNKNOWN_ERROR};
 
 /// The index a search stage uses when it names none.
@@ -1105,6 +1105,8 @@ fn answer<B: Backend + ?Sized>(
     if failed.is_some_and(|s| s.version == entry.version && s.failure.is_some()) {
         return Err(query_error(state_message(&entry, &coll, ns, "FAILED")));
     }
+    let embedded = embedded_spec(backend, &entry, spec)?;
+    let spec = embedded.as_ref().unwrap_or(spec);
     let synonyms = synonym_documents(backend, ns, &entry)?;
     let found =
         with_index(backend, shared, ns, &coll, &entry, &synonyms, |ix, _| match (ix, meta_only) {
@@ -1233,9 +1235,11 @@ fn dynamic_definition() -> Result<Definition, CommandError> {
     search_definition(&Document::new().with("mappings", Document::new().with("dynamic", true)))
 }
 
-/// The `search` definition `raw` of the catalog (checked when it was stored).
+/// The `search` definition `raw` of the catalog, as stored: the catalog of models checked its
+/// automatic embedding fields when it was stored, and a node without that catalog at hand would
+/// refuse them again (026 FR-030).
 fn search_definition(raw: &Document) -> Result<Definition, CommandError> {
-    Definition::parse(raw).map_err(|e| query_error(e.message("")))
+    Definition::read(raw).map_err(|e| query_error(e.message("")))
 }
 
 /// The documents of `$vectorSearch` on `ns` with `spec`: the reference search server reads the
@@ -1252,9 +1256,10 @@ fn vector_source<B: Backend + ?Sized>(
         return Ok(Vec::new());
     };
     if let Some(text) = &query.text {
-        // The text is embedded once here, with the model of the field it reads (026 FR-039).
+        // The text is embedded once here, with the model the index pins for the field it reads,
+        // and the vector goes to the ranges with the query (026 FR-039, 011 FR-017).
         let field = text_field(&entry, &query)?;
-        query.vector = backend.embed_query(&field, text)?;
+        query.vector = embed_text(backend, &entry, &field, text)?.vector;
     }
     let on_view = view.is_some();
     let found = with_index(backend, shared, ns, &coll, &entry, &[], |ix, stored| match ix {
@@ -1286,6 +1291,57 @@ fn vector_index<B: Backend + ?Sized>(
     Ok(Some((coll, view, entry)))
 }
 
+/// The vector of query text `text` over `field` of index `entry`, for the command's tenant.
+fn embed_text<B: Backend + ?Sized>(
+    backend: &mut B,
+    entry: &SearchIndexEntry,
+    field: &AutoEmbedField,
+    text: &QueryText,
+) -> Result<EmbeddedQuery, CommandError> {
+    let ask = QueryToEmbed { tenant: backend.tenant(), pins: &entry.models, field, text };
+    backend.embed_query(&ask)
+}
+
+/// `$search` `spec` over index `entry` with the text of each of its `vectorSearch` operators
+/// embedded once here and put in its place as its query vector, so that every range scores the
+/// same vector (026 FR-039, 011 FR-017); `spec` itself when it has no text to embed.
+fn embedded_spec<B: Backend + ?Sized>(
+    backend: &mut B,
+    entry: &SearchIndexEntry,
+    spec: &Document,
+) -> Result<Option<Document>, CommandError> {
+    // A search without query text reads no definition here and embeds nothing.
+    if !has_query_text(spec) {
+        return Ok(None);
+    }
+    let (raw, _) = split_definition(&entry.definition)?;
+    let def = search_definition(&raw)?;
+    let texts = teseladb_search::query::search::query_texts(&def, spec);
+    if texts.is_empty() {
+        return Ok(None);
+    }
+    let mut vectors = Vec::with_capacity(texts.len());
+    for t in &texts {
+        vectors.push(embed_text(backend, entry, &t.field, &t.text)?.vector);
+    }
+    Ok(Some(teseladb_search::query::search::with_query_vectors(&def, spec, &vectors)))
+}
+
+/// Whether `doc` has a `vectorSearch` operator with `query`, at any depth.
+fn has_query_text(doc: &Document) -> bool {
+    fn in_value(v: &Value) -> bool {
+        match v {
+            Value::Document(d) => has_query_text(d),
+            Value::Array(items) => items.iter().any(in_value),
+            _ => false,
+        }
+    }
+    doc.iter().any(|(k, v)| match v {
+        Value::Document(d) if k == "vectorSearch" && d.get("query").is_some() => true,
+        other => in_value(other),
+    })
+}
+
 /// The automatic embedding field of `entry` whose text a query with text reads (026 FR-038).
 fn text_field(
     entry: &SearchIndexEntry,
@@ -1304,7 +1360,6 @@ fn text_field(
 /// not embedded: no provider receives it and no token is spent. `None` for a query without text,
 /// or one the run finds nothing for or refuses with its own error.
 ///
-/// Until the query cache (026 T103) answers, every embedding misses it: `cacheHit` is `false`.
 /// Until the passages of phase 2 (026 T131, T134) score passages instead of documents, no range
 /// has a passage to count: `passagesScored` is empty.
 pub fn explained_embedding<B: Backend + ?Sized>(
@@ -1322,10 +1377,10 @@ pub fn explained_embedding<B: Backend + ?Sized>(
     let mut shown = Document::new().with("model", field.catalog_name());
     if run {
         let start = backend.now_micros();
-        backend.embed_query(&field, text)?;
+        let embedded = embed_text(backend, &entry, &field, text)?;
         let millis = backend.now_micros().saturating_sub(start) / 1000;
         shown.push("millis", Value::Int64(i64::try_from(millis).unwrap_or(i64::MAX)));
-        shown.push("cacheHit", false);
+        shown.push("cacheHit", embedded.cache_hit);
         shown.push("passagesScored", Value::Array(Vec::new()));
     }
     Ok(Some(shown))

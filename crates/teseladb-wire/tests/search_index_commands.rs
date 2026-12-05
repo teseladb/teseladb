@@ -1793,3 +1793,47 @@ fn vector_search_takes_query_text_over_an_auto_embed_field() {
     // None of them reached the embedding.
     assert_eq!(m.embedded, asked);
 }
+
+/// 026 FR-039 (T102): the coordinator embeds the query text of `$vectorSearch` once, for the
+/// tenant of the command and with the models the index pins, and hands the vector to the ranges.
+#[test]
+fn vector_search_embeds_its_text_with_the_pinned_model() {
+    let mut m = with_pins(false);
+    m.embed_answer = Some((vec![0.5; MODEL_DIMENSIONS as usize], 0));
+    let made = create(
+        &mut m,
+        "c",
+        vec![vector_index("ae", vec![auto_embed_field("t", MODEL_STATIC_MULTILINGUAL_1)])],
+    );
+    assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
+    insert(&mut m, vec![doc(&[("_id", 1.into()), ("t", "gato".into())])]);
+    let spec = text_search("t", Document::new().with("text", "gato negro"));
+    let r = agg(&mut m, "c".into(), vec![Document::new().with("$vectorSearch", spec)]);
+    assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
+    assert_eq!(m.embedded, vec![(MODEL_STATIC_MULTILINGUAL_1.to_owned(), "gato negro".to_owned())]);
+    let pins = vec![pin_of(MODEL_STATIC_MULTILINGUAL_1, 0x51)];
+    assert_eq!(m.embed_asked, vec![(teseladb_meta::tenants::DEFAULT_TENANT, pins)]);
+}
+
+/// 026 FR-038, FR-039 (T102): the `vectorSearch` operator of `$search` with query text over an
+/// `autoEmbed` field is embedded once by the coordinator, so the ranges score its vector; before,
+/// every range refused it as not embedded.
+#[test]
+fn search_embeds_the_text_of_its_vector_search_operator() {
+    let mut m = with_pins(false);
+    m.embed_answer = Some((vec![0.5; MODEL_DIMENSIONS as usize], 0));
+    let made = create(&mut m, "c", vec![search_auto_embed("ae", MODEL_STATIC_MULTILINGUAL_1)]);
+    assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
+    insert(&mut m, vec![doc(&[("_id", 1.into()), ("t", "gato".into())])]);
+    let operator = Document::new()
+        .with("path", "t")
+        .with("query", "gato negro")
+        .with("limit", 5)
+        .with("numCandidates", 10);
+    let spec = Document::new().with("index", "ae").with("vectorSearch", operator);
+    let r = search(&mut m, "c", "$search", spec);
+    assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
+    assert_eq!(m.embedded, vec![(MODEL_STATIC_MULTILINGUAL_1.to_owned(), "gato negro".to_owned())]);
+    let pins = vec![pin_of(MODEL_STATIC_MULTILINGUAL_1, 0x51)];
+    assert_eq!(m.embed_asked, vec![(teseladb_meta::tenants::DEFAULT_TENANT, pins)]);
+}

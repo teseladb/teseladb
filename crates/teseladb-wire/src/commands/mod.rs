@@ -317,6 +317,28 @@ pub struct RangeBatch {
     pub resolved: teseladb_hlc::Hlc,
 }
 
+/// A query text the coordinator embeds (026 FR-039, FR-040).
+#[derive(Clone, Copy, Debug)]
+pub struct QueryToEmbed<'a> {
+    /// The tenant of the command: the cache of embedded queries keeps each tenant's apart.
+    pub tenant: u32,
+    /// The models the index pins, one per distinct model of its fields (FR-017).
+    pub pins: &'a [teseladb_meta::indexes::SearchModelPin],
+    /// The automatic embedding field the text is read against.
+    pub field: &'a teseladb_search::definition::AutoEmbedField,
+    /// The text, whole.
+    pub text: &'a teseladb_search::query::vector_search::QueryText,
+}
+
+/// The vector of a query text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmbeddedQuery {
+    /// The vector, of the field's dimensions.
+    pub vector: Vec<f32>,
+    /// Whether the core's cache of embedded queries gave it (`cacheHit` of `explain`).
+    pub cache_hit: bool,
+}
+
 /// What the commands need from the node: Group 0's catalog, the ranges and the cluster time.
 /// The server's implementation finds the leaders and forwards; errors come translated.
 pub trait Backend {
@@ -937,14 +959,11 @@ pub trait Backend {
     ) -> Result<search_indexes::EmbedCatalog, CommandError> {
         Ok(search_indexes::EmbedCatalog::default())
     }
-    /// The vector of the query text `query` of `$vectorSearch` over automatic embedding field
-    /// `field`, embedded once by the coordinator with the field's model in its query mode (026
-    /// FR-039). A backend without an embedder refuses it.
-    fn embed_query(
-        &mut self,
-        _field: &teseladb_search::definition::AutoEmbedField,
-        _query: &teseladb_search::query::vector_search::QueryText,
-    ) -> Result<Vec<f32>, CommandError> {
+    /// The vector of a query text of `$vectorSearch` or of the `vectorSearch` operator of
+    /// `$search`, embedded once by the coordinator with the model the index pins for the field, in
+    /// its query mode (026 FR-039), or taken from the core's cache of embedded queries (FR-040).
+    /// A backend without an embedder refuses it.
+    fn embed_query(&mut self, _ask: &QueryToEmbed<'_>) -> Result<EmbeddedQuery, CommandError> {
         Err(CommandError::new(
             crate::error::UNKNOWN_ERROR,
             "cannot embed the query text: this node has no embedding service",

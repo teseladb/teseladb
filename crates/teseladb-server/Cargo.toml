@@ -330,5 +330,6 @@ teseladb-sqlwire = { path = "../teseladb-sqlwire" }
 teseladb-sqlplan = { path = "../teseladb-sqlplan" }
 
 [dev-dependencies]
+teseladb-search = { path = "../teseladb-search" }
 teseladb-session = { path = "../teseladb-session" }
 teseladb-sqltest = { path = "../teseladb-sqltest" }

@@ -2484,6 +2484,16 @@ impl Backend for ServerBackend {
         }
     }
 
+    fn embed_query(
+        &mut self,
+        ask: &teseladb_wire::commands::QueryToEmbed<'_>,
+    ) -> Result<teseladb_wire::commands::EmbeddedQuery, CommandError> {
+        // Embedded here, on the core that coordinates the query (026 FR-039).
+        let models = self.embed_models()?.models;
+        let vector = crate::embed_query::embed_missed(&models, ask)?;
+        Ok(teseladb_wire::commands::EmbeddedQuery { vector, cache_hit: false })
+    }
+
     fn embed_models(
         &mut self,
     ) -> Result<teseladb_wire::commands::embedding_models::EmbedModelsView, CommandError> {

@@ -247,6 +247,11 @@ impl MemIndex {
         self.embedded.get(path)?.get(id).map(Vec::as_slice)
     }
 
+    /// [`MemIndex::embedded_vector`] of document number `doc`.
+    pub(crate) fn embedded_of(&self, doc: u32, path: &str) -> Option<&[f32]> {
+        self.embedded.get(path)?.get(&doc).map(Vec::as_slice)
+    }
+
     /// The statistics of this index's own documents.
     pub fn stats(&self) -> Stats {
         let fields = self

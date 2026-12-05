@@ -142,6 +142,18 @@ fn execution_stats_show_the_time_the_cache_and_the_passages() {
     }
 }
 
+/// 026 FR-040 (T103): `cacheHit` says whether the core's cache of embedded queries gave the vector.
+#[test]
+fn execution_stats_show_a_hit_of_the_query_cache() {
+    let mut m = node();
+    m.embed_cache_hit = true;
+    let r = explain(&mut m, vec![text_query()], EXECUTION_STATS);
+    let Some(Value::Document(embedding)) = vector_stage(&r).get("embedding").cloned() else {
+        panic!("{r:?}")
+    };
+    assert_eq!(embedding.get("cacheHit"), Some(&Value::Boolean(true)), "{r:?}");
+}
+
 #[test]
 fn a_query_vector_has_no_embedding_line() {
     for verbosity in [QUERY_PLANNER, EXECUTION_STATS] {
