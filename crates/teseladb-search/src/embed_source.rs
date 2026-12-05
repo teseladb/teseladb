@@ -90,7 +90,8 @@ impl<J: EmbedJob> TokenCounter for JobCounter<'_, J> {
 /// as soon as the chunker closes it (026 FR-022, FR-024, FR-028), into `out`, which it clears
 /// first. A string is cut with the chunker in steps; an array, only with `array`, gives one passage
 /// per string that is not empty. False when a passage gave no vector: its document counts once
-/// in `documents_failed`, and the passages that did embed stay.
+/// in `documents_failed`, and the passages that did embed stay. The passages past the cap per
+/// document are not embedded and count in `passages_dropped` (FR-024).
 pub(crate) fn embed_passages<J: EmbedJob>(
     job: &mut J,
     value: Option<&Value>,
@@ -101,6 +102,7 @@ pub(crate) fn embed_passages<J: EmbedJob>(
 ) -> bool {
     out.clear();
     let mut ok = true;
+    let mut dropped = 0usize;
     let mut embed_one = |job: &mut J, text: &str, p: Passage, out: &mut Vec<PassageVector>| {
         let span = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         match embed_counted(job, &text[p.start..p.end], budget, dims, tally) {
@@ -120,7 +122,9 @@ pub(crate) fn embed_passages<J: EmbedJob>(
                     _ => None,
                 })
                 .collect();
-            for p in chunk_array(texts.iter().copied()).passages {
+            let chunked = chunk_array(texts.iter().copied());
+            dropped = chunked.dropped;
+            for p in chunked.passages {
                 let text = texts.get(p.ordinal as usize).copied().flatten().unwrap_or_default();
                 embed_one(job, text, p, out);
             }
@@ -139,9 +143,11 @@ pub(crate) fn embed_passages<J: EmbedJob>(
                     break;
                 }
             }
+            dropped = chunker.dropped();
         }
         _ => {}
     }
+    tally.passages_dropped = tally.passages_dropped.saturating_add(dropped as u64);
     ok
 }
 
@@ -157,6 +163,9 @@ pub struct EmbedTally {
     pub texts_clipped: u64,
     /// Documents with a text of an automatic embedding field that gave no vector.
     pub documents_failed: u64,
+    /// Passages not indexed because their document or their index passed its cap (026 FR-024,
+    /// FR-071): `teseladb_embed_passages_dropped_total`.
+    pub passages_dropped: u64,
 }
 
 impl EmbedTally {
@@ -168,6 +177,7 @@ impl EmbedTally {
             passages: self.passages.saturating_add(other.passages),
             texts_clipped: self.texts_clipped.saturating_add(other.texts_clipped),
             documents_failed: self.documents_failed.saturating_add(other.documents_failed),
+            passages_dropped: self.passages_dropped.saturating_add(other.passages_dropped),
         }
     }
 }
@@ -485,7 +495,7 @@ mod tests {
         assert!(embed_counted(&mut Clipping, "largo", 8, 1, &mut tally).is_some());
         assert_eq!(
             tally,
-            EmbedTally { tokens: 10, passages: 2, texts_clipped: 1, documents_failed: 0 }
+            EmbedTally { tokens: 10, passages: 2, texts_clipped: 1, ..EmbedTally::default() }
         );
         assert_eq!(embed_counted(&mut job, "   ", 8, 4, &mut tally), None);
         assert_eq!(embed_counted(&mut NotFinite, "gato", 1, 1, &mut tally), None);
@@ -512,11 +522,29 @@ mod tests {
 
     #[test]
     fn tallies_add_up_and_stay_at_their_limit() {
-        let a = EmbedTally { tokens: u64::MAX, passages: 1, texts_clipped: 2, documents_failed: 3 };
-        let b = EmbedTally { tokens: 5, passages: 1, texts_clipped: 1, documents_failed: 1 };
+        let a = EmbedTally {
+            tokens: u64::MAX,
+            passages: 1,
+            texts_clipped: 2,
+            documents_failed: 3,
+            passages_dropped: 4,
+        };
+        let b = EmbedTally {
+            tokens: 5,
+            passages: 1,
+            texts_clipped: 1,
+            documents_failed: 1,
+            passages_dropped: u64::MAX,
+        };
         assert_eq!(
             a.plus(b),
-            EmbedTally { tokens: u64::MAX, passages: 2, texts_clipped: 3, documents_failed: 4 }
+            EmbedTally {
+                tokens: u64::MAX,
+                passages: 2,
+                texts_clipped: 3,
+                documents_failed: 4,
+                passages_dropped: u64::MAX,
+            }
         );
     }
 }

@@ -2018,8 +2018,8 @@ mod tests {
             tally: teseladb_search::embed_source::EmbedTally {
                 tokens: 3,
                 passages: 2,
-                texts_clipped: 0,
                 documents_failed: 1,
+                ..teseladb_search::embed_source::EmbedTally::default()
             },
             passages_indexed: 2,
             lag_ms: 1_500,

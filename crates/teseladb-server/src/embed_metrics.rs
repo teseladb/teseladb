@@ -355,6 +355,7 @@ pub fn series_of(
                     passages: s.tally.passages,
                     texts_clipped: s.tally.texts_clipped,
                     documents_failed: s.tally.documents_failed,
+                    passages_dropped: s.tally.passages_dropped,
                     passages_indexed: s.passages_indexed,
                     // The derived writes of levels 2 and 3 (026 FR-065 to FR-069) feed it; level 1 proposes none.
                     derived_bytes: 0,
@@ -458,12 +459,16 @@ fn index_series(out: &mut String, indexes: &[EmbedIndexSeries]) {
             "teseladb_embed_texts_clipped_total",
             "Texts of the index cut at its model's longest input.",
         ),
+        (
+            "teseladb_embed_passages_dropped_total",
+            "Passages of the index not indexed past the cap of their document or of the index.",
+        ),
     ];
     for (i, (name, help)) in counters.into_iter().enumerate() {
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter");
         for (l, s) in &named {
             let m = s.metrics;
-            let value = [m.tokens, m.passages, m.texts_clipped][i];
+            let value = [m.tokens, m.passages, m.texts_clipped, m.passages_dropped][i];
             let level = level_label(s.level);
             let _ = writeln!(out, "{name}{{{l},level=\"{level}\"}} {value}");
         }
@@ -514,6 +519,7 @@ mod tests {
                 passages: 9,
                 texts_clipped: 2,
                 documents_failed: 3,
+                passages_dropped: 5,
                 passages_indexed: 8,
                 derived_bytes: 4_096,
             },
@@ -600,6 +606,7 @@ mod tests {
             "teseladb_embed_passages_total counter",
             "teseladb_embed_texts_clipped_total counter",
             "teseladb_embed_documents_failed_total counter",
+            "teseladb_embed_passages_dropped_total counter",
             "teseladb_embed_passages_indexed gauge",
             "teseladb_embed_text_seconds histogram",
             "teseladb_embed_query_cache_hits_total counter",
@@ -638,6 +645,7 @@ mod tests {
             format!("teseladb_embed_tokens_total{{{labels},level=\"1\"}} 1200"),
             format!("teseladb_embed_passages_total{{{labels},level=\"1\"}} 9"),
             format!("teseladb_embed_texts_clipped_total{{{labels},level=\"1\"}} 2"),
+            format!("teseladb_embed_passages_dropped_total{{{labels},level=\"1\"}} 5"),
             format!(
                 "teseladb_embed_documents_failed_total{{{labels},reason=\"{FAILED_BY_MODEL}\"}} 3"
             ),
@@ -654,7 +662,13 @@ mod tests {
             collection,
             index: index.to_owned(),
             models: vec![model.to_owned(), "other/model".to_owned()],
-            tally: EmbedTally { tokens: 40, passages: 4, texts_clipped: 1, documents_failed: 2 },
+            tally: EmbedTally {
+                tokens: 40,
+                passages: 4,
+                texts_clipped: 1,
+                documents_failed: 2,
+                passages_dropped: 6,
+            },
             passages_indexed: 3,
             lag_ms: 250,
             lag_documents: 6,
@@ -696,6 +710,7 @@ mod tests {
             passages: 4,
             texts_clipped: 1,
             documents_failed: 2,
+            passages_dropped: 6,
             passages_indexed: 3,
             derived_bytes: 0,
         };
@@ -779,6 +794,7 @@ mod tests {
             "teseladb_embed_tokens_total",
             "teseladb_embed_passages_total",
             "teseladb_embed_texts_clipped_total",
+            "teseladb_embed_passages_dropped_total",
             "teseladb_embed_passages_indexed",
         ] {
             assert_eq!(count(name), all.len(), "{name} for every index: {out}");

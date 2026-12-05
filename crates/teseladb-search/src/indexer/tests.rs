@@ -447,7 +447,7 @@ fn the_index_counts_what_it_embedded_until_the_counts_are_taken() {
     let mut source = FakeSource::new(64);
     let changes = [texts(1, "gato negro", "perro"), texts(2, "  ", " "), texts(3, 4, "raton")];
     ix.apply_with(changes, &mut source).expect("applied");
-    let want = EmbedTally { tokens: 4, passages: 3, texts_clipped: 0, documents_failed: 1 };
+    let want = EmbedTally { tokens: 4, passages: 3, documents_failed: 1, ..EmbedTally::default() };
     assert_eq!(ix.take_tally(), want);
     assert_eq!(ix.take_tally(), EmbedTally::default());
     assert!(Indexer::new(definition()).embed_models().is_empty());

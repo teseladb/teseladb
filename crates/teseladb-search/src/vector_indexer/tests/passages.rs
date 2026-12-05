@@ -130,6 +130,30 @@ fn the_array_strategy_takes_each_string_as_a_passage() {
     assert_eq!(places(&ix, 2), [(0, 0, 10)]);
 }
 
+/// 026 FR-024 (`contracts/chunking.md`): past the cap of passages per document the rest of the
+/// document's passages are not indexed and count in `teseladb_embed_passages_dropped_total`.
+#[test]
+fn passages_past_the_cap_per_document_are_dropped_and_counted() {
+    use teseladb_embed::chunk::MAX_PASSAGES_PER_DOCUMENT as CAP;
+    let mut ix = VectorIndexer::new(fixed16());
+    let mut source = FakeSource::new(4096);
+    let text = words(16 * (CAP + 2));
+    ix.apply_with([body(1, text.as_str()), body(2, "gato")], &mut source);
+    assert_eq!(ix.passages(&[1], "body").len(), CAP);
+    assert_eq!(ix.passages_indexed(), CAP as u64 + 1);
+    let tally = ix.take_tally();
+    assert_eq!((tally.passages, tally.passages_dropped), (CAP as u64 + 1, 2), "{tally:?}");
+    // With `array`, one passage per string past the cap.
+    let mut ix = VectorIndexer::new(chunked_definition(Document::new().with("strategy", "array")));
+    let items: Vec<Value> = (0..CAP + 3).map(|i| Value::String(format!("w{i}"))).collect();
+    ix.apply_with([body(1, Value::Array(items))], &mut source);
+    assert_eq!(ix.passages_indexed(), CAP as u64);
+    assert_eq!(ix.take_tally().passages_dropped, 3);
+    // A document under the cap drops nothing.
+    ix.apply_with([body(2, Value::Array(vec!["gato".into()]))], &mut source);
+    assert_eq!(ix.take_tally().passages_dropped, 0);
+}
+
 #[test]
 fn splits_merges_dumps_and_loads_keep_the_passages_without_embedding_again() {
     let mut ix = VectorIndexer::new(fixed16());
