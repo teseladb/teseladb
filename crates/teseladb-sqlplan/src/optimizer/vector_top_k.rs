@@ -112,14 +112,15 @@ fn searched(sort: &Sort, wanted: usize) -> Result<Option<LogicalPlan>> {
     }
     // The distance first, then the conditions met on the way down, each over the columns of the node reached; and
     // the nodes passed, to put back over the search.
-    let mut exprs = vec![key.expr.clone()];
+    // The planner may name the key with an alias: the expression is under it.
+    let mut exprs = vec![key.expr.clone().unalias_nested().data];
     let mut path: Vec<&LogicalPlan> = Vec::new();
     let mut node = sort.input.as_ref();
     let scan = loop {
         let below = match node {
             LogicalPlan::Projection(projection) => {
                 let Some(under) = through(exprs, node, |index| {
-                    projection.expr.get(index).map(|expr| expr.clone().unalias())
+                    projection.expr.get(index).map(|expr| expr.clone().unalias_nested().data)
                 }) else {
                     return Ok(None);
                 };

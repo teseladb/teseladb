@@ -23,8 +23,9 @@ fn every_session_option_takes_back_the_text_it_is_shown_with() {
             set += 1;
         }
     }
-    // The node keeps only the options something reads (D-204): 18 of them have a default value.
-    assert_eq!(set, 18, "options set");
+    // The node keeps only the options something reads (D-204): 20 of them have a default value, two of them the
+    // search of vector indexes (026 FR-053).
+    assert_eq!(set, 20, "options set");
     assert_eq!(values(&options.entries()), values(&defaults.entries()));
 }
 

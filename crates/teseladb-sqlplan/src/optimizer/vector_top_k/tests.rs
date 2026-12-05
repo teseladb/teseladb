@@ -160,6 +160,14 @@ fn an_order_by_the_index_s_distance_with_a_limit_searches_the_index() {
     assert!(plan.contains("Sort: ") && plan.contains("fetch=3"), "{plan}");
 }
 
+/// The SQL planner names an order's key by the text the user wrote: the key is an alias of the distance.
+#[test]
+fn a_key_named_by_an_alias_is_searched() {
+    let key = l2(vec![col("emb"), query()]).alias("vec_l2_distance(emb, '[1, 2]')");
+    let plan = optimized(top(docs(), key, 0, Some(3)));
+    assert!(plan.contains("index=by_emb"), "{plan}");
+}
+
 #[test]
 fn the_constant_may_come_first() {
     let plan = optimized(top(docs(), l2(vec![query(), col("emb")]), 0, Some(3)));

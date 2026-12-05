@@ -339,6 +339,7 @@ mod tests {
             batch_rows: 8192,
             client_batch_rows: None,
             statistics: true,
+            vector: None,
         }
     }
 

@@ -62,6 +62,7 @@ fn sample(partial: Option<PartialSpec>) -> FragmentSpec {
         batch_rows: 1024,
         client_batch_rows: None,
         statistics: false,
+        vector: None,
     }
 }
 

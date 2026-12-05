@@ -68,6 +68,7 @@ fn aggregate() -> FragmentSpec {
         batch_rows: 8192,
         client_batch_rows: Some(8192),
         statistics: false,
+        vector: None,
     }
 }
 
@@ -91,6 +92,7 @@ fn top_k() -> FragmentSpec {
         },
         client_batch_rows: None,
         statistics: false,
+        vector: None,
         scan: ScanSpec {
             collection: "a.b".to_owned(),
             schema_version: 0,

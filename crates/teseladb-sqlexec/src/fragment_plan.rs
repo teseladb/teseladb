@@ -27,7 +27,7 @@ use crate::error::{self, Invariant};
 use crate::filter::Filter;
 use crate::fragment::{
     AggregateSpec, ExprSpec, FragmentSpec, OrderSpec, OutKind, OutSpec, PartialSpec, PartialTop,
-    ScanSpec as FragmentScan, StatementSpec,
+    ScanSpec as FragmentScan, StatementSpec, VectorSearchSpec,
 };
 use crate::fragment_expr::{NodeFunctions, physical_of, spec_of};
 use crate::join::BoundsSink;
@@ -35,7 +35,7 @@ use crate::limit::Limit;
 use crate::operator::Operator;
 use crate::physical_expr::aggregate::AggregateExprBuilder;
 use crate::physical_expr::{PhysicalExpr, conjunction_opt};
-use crate::physical_planner::{OperatorSpec, ScanSpec};
+use crate::physical_planner::{OperatorSpec, ScanSpec, VectorScan};
 use crate::project::Projection;
 use crate::stage::{ExchangeKind, Stage, StageKind, StagedPlan, split_aggregate};
 use crate::topk::TopK;
@@ -85,6 +85,36 @@ pub fn scan_fragment(
         batch_rows: batch_rows.max(1),
         client_batch_rows: None,
         statistics: false,
+        vector: scan
+            .vector
+            .as_ref()
+            .map(|search| vector_spec(search, schema).map(Box::new))
+            .transpose()?,
+    })
+}
+
+/// The search of a vector index `search` as a fragment carries it, over the columns of `schema`.
+///
+/// # Errors
+///
+/// `CommandNotSupported` when the fragment cannot carry its distance or its prefilter: the search then stays with the
+/// coordinator's reader of the scan.
+fn vector_spec(search: &VectorScan, schema: &Schema) -> Result<VectorSearchSpec> {
+    let to_i64 = |n: usize| {
+        i64::try_from(n).map_err(|_| error::not_supported("a vector search of too many rows"))
+    };
+    Ok(VectorSearchSpec {
+        index: search.index.clone(),
+        column: search.column.clone(),
+        similarity: search.similarity.name().to_owned(),
+        query: search.query.clone(),
+        k: to_i64(search.k)?,
+        candidates: to_i64(search.candidates)?,
+        exact: search.exact,
+        distance: spec_of(&search.distance, schema)?,
+        prefilter: conjunction_opt(search.prefilter.iter().cloned())
+            .map(|prefilter| spec_of(&prefilter, schema))
+            .transpose()?,
     })
 }
 

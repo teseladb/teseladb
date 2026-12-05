@@ -4,6 +4,7 @@
 mod join;
 mod limits;
 mod orderings;
+mod vector_search;
 
 use std::rc::Rc;
 
@@ -28,12 +29,15 @@ use teseladb_sqlplan::expr::{
     WindowFrameBound, WindowFrameUnits,
 };
 
+use teseladb_sqlplan::expr::logical_plan::vector_search::VectorSearch;
+
 use super::instantiate::TOP_K_MAX_ROWS;
 use super::{
     AggregateLimit, AggregateSpec, HashJoinSpec, OperatorSpec, PhysicalPlan, ScanSpec, UnnestSpec,
     WindowSpec,
 };
 use crate::aggregate::AggregateMode;
+use crate::error::Invariant;
 use crate::join::{BuildSide, JoinType, broadcasts_build, choose_build_side};
 use crate::operator::Batch;
 use crate::physical_expr::aggregate::LoweredAggregateBuilder;
@@ -304,6 +308,12 @@ impl Lowering<'_> {
                     "Physical plan does not support undecorrelated Subquery".into(),
                 ))
             }
+            LogicalPlan::Extension(extension)
+                if extension.node.as_any().downcast_ref::<VectorSearch>().is_some() =>
+            {
+                let search = extension.node.as_any().downcast_ref::<VectorSearch>();
+                self.vector_search(search.invariant("a vector search")?, ctx)
+            }
             LogicalPlan::RecursiveQuery(_) => {
                 Err(SqlError::NotImplemented("recursive queries have no operator".into()))
             }
@@ -363,6 +373,7 @@ impl Lowering<'_> {
             filters,
             fetch: scan.fetch,
             ranges,
+            vector: None,
         };
         let mut plan = node(OperatorSpec::Scan(spec), Vec::new(), schema, rows);
         if plan.schema.fields().len() != wanted.len() {

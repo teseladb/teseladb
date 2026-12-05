@@ -218,6 +218,7 @@ pub(super) fn post_step(
         batch_rows,
         client_batch_rows: None,
         statistics: false,
+        vector: None,
     })
 }
 

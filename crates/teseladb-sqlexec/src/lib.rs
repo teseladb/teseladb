@@ -42,4 +42,5 @@ pub mod subquery;
 pub mod topk;
 pub mod union;
 pub mod unnest;
+pub mod vector_search;
 pub mod window;

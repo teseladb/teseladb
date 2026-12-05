@@ -82,6 +82,7 @@ fn spec(columns: &[(&str, &str)], partial: Option<PartialSpec>, out: OutSpec) ->
         batch_rows: 4096,
         client_batch_rows: None,
         statistics: false,
+        vector: None,
     }
 }
 

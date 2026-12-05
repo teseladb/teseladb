@@ -64,6 +64,7 @@ use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::format::ExplainFormat;
 use teseladb_sqlplan::common::{ScalarValue, SqlError, TableReference};
 use teseladb_sqlplan::expr::LogicalPlan;
+use teseladb_sqlplan::expr::logical_plan::vector_search::VectorIndex;
 use teseladb_sqlplan::expr::{Show, ShowKind};
 use teseladb_sqlplan::optimizer::{Analyzer, Optimizer, OptimizerContext};
 use teseladb_sqlplan::sql::scope::StatementKind;
@@ -109,6 +110,8 @@ pub struct SqlTable {
     /// The path and the dimensions of each vector field of its vector indexes, which read as `VECTOR(n)` (026
     /// FR-050).
     pub vectors: Vec<(String, i32)>,
+    /// The searches its `READY` vector indexes offer an order by a distance (026 FR-053).
+    pub vector_indexes: Vec<VectorIndex>,
     /// Where its rows come from.
     pub data: TableData,
 }

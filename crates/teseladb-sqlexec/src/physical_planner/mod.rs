@@ -14,6 +14,7 @@
 
 mod instantiate;
 mod lower;
+mod vector;
 
 use std::fmt;
 use std::rc::Rc;
@@ -26,6 +27,7 @@ use teseladb_sqlplan::expr::physical_planning_context::ScalarSubqueryResults;
 
 pub use instantiate::{ScanFactory, TOP_K_MAX_ROWS};
 pub use lower::{Ranges, create_physical_plan};
+pub use vector::{VectorScan, query_vector};
 
 use crate::aggregate::AggregateMode;
 use crate::join::{BuildSide, JoinType};
@@ -51,6 +53,8 @@ pub struct ScanSpec {
     pub fetch: Option<usize>,
     /// The ranges that hold the table.
     pub ranges: Vec<RangeInfo>,
+    /// The search of a vector index each range is read by, when an order by a distance asks for it (026 FR-053).
+    pub vector: Option<VectorScan>,
 }
 
 /// The aggregation of a plan, in one of its halves.
@@ -279,6 +283,9 @@ impl fmt::Display for OperatorSpec {
                 write!(f, "{name}({}: {columns}", scan.table)?;
                 if !scan.filters.is_empty() {
                     write!(f, " where {}", list(&scan.filters, ToString::to_string))?;
+                }
+                if let Some(vector) = &scan.vector {
+                    write!(f, " by {vector}")?;
                 }
                 write!(f, ")")
             }
