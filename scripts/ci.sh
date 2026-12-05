@@ -203,6 +203,8 @@ gate "3. real crashes with SIGKILL (50 kills)" env TESELADB_KILL_ROUNDS=50 \
 gate "3. real crashes of log and LSM with SIGKILL (50 kills, 004)" env TESELADB_KILL_ROUNDS=50 \
   scripts/test-linux.sh --release --test crash_real_lsm teseladb-io
 gate "3. tests on x86_64 Linux" scripts/test-x86_64.sh
+gate "3. vectors of the static model with each kernel on Linux (026 FR-026, FR-027)" \
+  scripts/test-linux.sh --test vectors --test row_sums teseladb-embed
 gate "3. tests on the Linux kernel, io_uring included (012, 023 FR-007)" \
   scripts/test-linux.sh "${LINUX_CRATES[@]}"
 gate "3. the release binary links no gnutls, c-ares, hwloc or DPDK (023 SC-015)" scripts/test-linux.sh --needed

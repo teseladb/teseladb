@@ -13,10 +13,12 @@
 mod support;
 
 use support::model_data::ModelData;
-use support::reference::{self, PATH, ReferenceFile};
+use support::reference::{self, ReferenceFile};
 use support::texts::{SEED, texts};
 use teseladb_embed::tokenizer::stream::{Progress, Scratch, Tokenizer};
 
+/// The file's path in the repository, as `scripts/embed-vectors.sha256` names it.
+const PATH: &str = "crates/teseladb-embed/tests/data/tokenizer_ids.bin";
 /// The texts of the file.
 const TEXTS: usize = 20_000;
 /// The texts the test reads under Miri.
@@ -49,7 +51,8 @@ fn tokenize(tokenizer: &Tokenizer<'_>, text: &str, budget: usize) -> (Vec<u32>, 
 
 #[test]
 fn the_file_is_the_pinned_one() {
-    let pinned = reference::pinned(PATH);
+    let pinned =
+        reference::pinned(PATH).expect("a line for the file in scripts/embed-vectors.sha256");
     assert_eq!(pinned.len(), 64, "{pinned}");
     // Hashing the 7 MB under Miri takes longer than the whole gate; the native run checks it.
     if !cfg!(miri) {
@@ -64,13 +67,11 @@ fn the_texts_are_the_seeded_ones() {
     assert_eq!(file.count, TEXTS);
     let names: Vec<&str> = file.models.iter().map(|m| m.data.name.as_str()).collect();
     assert_eq!(names, RECORDS);
-    let mut framed = Vec::new();
-    for text in texts(SEED).take(texts_read()) {
-        framed.extend_from_slice(&(text.len() as u32).to_le_bytes());
-        framed.extend_from_slice(text.as_bytes());
-    }
-    if !cfg!(miri) {
-        assert_eq!(teseladb_hash::sha256(&framed), file.texts_digest);
+    // Under Miri the generator runs for the texts the test reads, and the digest of all of them is the native run's.
+    if cfg!(miri) {
+        assert_eq!(texts(SEED).take(MIRI_TEXTS).count(), MIRI_TEXTS);
+    } else {
+        assert!(reference::texts_match(&file, TEXTS));
     }
 }
 

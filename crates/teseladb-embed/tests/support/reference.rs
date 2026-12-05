@@ -9,11 +9,10 @@
 //! text, `2 × ids + cut` and the ids, as unsigned LEB128.
 
 use super::model_data::{ModelData, Reader, read_model};
+use super::texts::texts;
 
 /// The file, built in.
 pub const DATA: &[u8] = include_bytes!("../data/tokenizer_ids.bin");
-/// Its path in the repository, as `scripts/embed-vectors.sha256` names it.
-pub const PATH: &str = "crates/teseladb-embed/tests/data/tokenizer_ids.bin";
 /// The list of pinned digests.
 pub const PINS: &str = include_str!("../../../../scripts/embed-vectors.sha256");
 
@@ -75,15 +74,23 @@ pub fn read(texts: usize) -> ReferenceFile {
     ReferenceFile { seed, count, texts_digest, models }
 }
 
-/// The SHA-256 that `scripts/embed-vectors.sha256` pins for `path`.
-pub fn pinned(path: &str) -> String {
-    PINS.lines()
-        .filter(|l| !l.starts_with('#'))
-        .find_map(|l| {
-            let (digest, name) = l.split_once(char::is_whitespace)?;
-            (name.trim() == path).then(|| digest.to_owned())
-        })
-        .unwrap_or_else(|| panic!("{path} has no line in scripts/embed-vectors.sha256"))
+/// Whether the first `count` seeded texts hash, written each as a `u32` length and its bytes, to the file's digest
+/// of its texts: with `count` the file's count, the texts are the ones the reference read.
+pub fn texts_match(file: &ReferenceFile, count: usize) -> bool {
+    let mut framed = Vec::new();
+    for text in texts(file.seed).take(count) {
+        framed.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        framed.extend_from_slice(text.as_bytes());
+    }
+    teseladb_hash::sha256(&framed) == file.texts_digest
+}
+
+/// The SHA-256 that `scripts/embed-vectors.sha256` pins for `name`, if it has a line.
+pub fn pinned(name: &str) -> Option<String> {
+    PINS.lines().filter(|l| !l.starts_with('#')).find_map(|l| {
+        let (digest, entry) = l.split_once(char::is_whitespace)?;
+        (entry.trim() == name).then(|| digest.to_owned())
+    })
 }
 
 /// Lowercase hexadecimal.

@@ -5,3 +5,12 @@
 # tokenizer_ids.bin holds the ids that the reference gives 20,000 seeded texts with each tokenizer of the list; it is
 # written by embed/differential/tokenizer/ids_bin.py of the compatibility repository.
 2c1cc1fbdf3c486074ac66097f99f68e27385c980bd9207e6be2259850bc93cb crates/teseladb-embed/tests/data/tokenizer_ids.bin
+# The vectors of the first 3 seeded texts (the ones Miri runs) and of the first 5,000, per tokenizer.
+433da5c64447875252d6e92118141c222eff6418a74bbd19875b9158a8524b3f vectors/unigram-capped/3
+348c2286dea17936fa60e04c5431dbce23be69049a98b6a5965225d3f80e821e vectors/wordpiece-capped/3
+d6bff0c49abd98de16ef8a62e9e7d4b6dfe314d109617d798aa550c020f488a7 vectors/wordpiece-multilingual/3
+d590c58b885730df0b4aecbe3e0feac756b54e5c3bbdf76f0c54577f5ca60547 vectors/wordpiece-english/3
+af6691a8d5c43df72ea4d1944c873658a5fd697f36cb5db2d8bff4c70c27be7d vectors/unigram-capped/5000
+e023fbb820925f05f404254f98c6003e706645e298784b971f04236afa82868d vectors/wordpiece-capped/5000
+3f64a39b54cf94c8d0e94f42c0690d2bb9c9eff37b1ee01adaf4a3c2b3154a06 vectors/wordpiece-multilingual/5000
+db74313ec91df2edbbdea64c223e1e1411688349cd485e84feee3296ab647499 vectors/wordpiece-english/5000
