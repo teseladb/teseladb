@@ -470,6 +470,35 @@ fn the_index_holds_at_most_the_tenant_cap_of_passages() {
     assert_eq!(ix.take_tally().passages_dropped, 0);
 }
 
+/// 026 FR-071: the field values the tenant's cap left out of a `search` index are embedded at the next batch once the
+/// cap leaves room, with no new version of their documents; a dump and a load keep which documents wait, and a batch
+/// without room embeds nothing again.
+#[test]
+fn values_left_out_for_the_tenant_cap_are_embedded_once_it_leaves_room() {
+    let mut ix = Indexer::new(auto_definition());
+    let mut capped = FakeSource::new(64).with_passage_cap(3);
+    let changes = [texts(1, "gato negro", "perro"), texts(2, "raton", "pez")];
+    ix.apply_with(changes, &mut capped).expect("applied");
+    assert_eq!((ix.passages_indexed(), ix.held_documents()), (3, 1));
+    let steps = capped.steps();
+    ix.apply_with([], &mut capped).expect("applied");
+    assert_eq!(capped.steps(), steps, "no room: nothing is embedded again");
+    let mark = teseladb_keys::Hlc { physical: 9, logical: 0 };
+    let mut ix = Indexer::load(auto_definition(), &ix.dump(mark)).expect("loads");
+    assert_eq!(ix.held_documents(), 1, "the dump keeps the document that waits");
+    ix.apply_with([], &mut FakeSource::new(64)).expect("applied");
+    assert_eq!((ix.passages_indexed(), ix.held_documents()), (4, 0));
+    assert_eq!(ix.embedded_vector(&[2], "e"), Some(&want("pez")[..]));
+    // A new version of a document that waits takes its place.
+    let mut ix = Indexer::new(auto_definition());
+    ix.apply_with([texts(1, "gato", "perro")], &mut FakeSource::new(64).with_passage_cap(1))
+        .expect("applied");
+    assert_eq!(ix.held_documents(), 1);
+    ix.apply_with([texts(1, "gato", 4)], &mut FakeSource::new(64).with_passage_cap(1))
+        .expect("applied");
+    assert_eq!((ix.passages_indexed(), ix.held_documents()), (1, 0));
+}
+
 /// 026 FR-047 (T091): an index without an automatic embedding field creates no job and takes no
 /// step, and its segments score as before.
 #[test]

@@ -10,7 +10,7 @@
 //! [`EmbedSource`] when it applies each version; splitting and merging ranges hands the vectors
 //! to the new segments without embedding again (FR-035).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use teseladb_bson::Document;
 
@@ -88,6 +88,10 @@ pub struct Indexer {
     embedded: Vec<Embedded>,
     /// What its jobs embedded since [`Indexer::take_tally`] (026 FR-045).
     tally: EmbedTally,
+    /// The keys of the documents with field values the tenant's `maxPassagesPerIndex` left out, which are embedded
+    /// again once the cap leaves room (026 FR-071): a node that applied them under a cap since raised or taken away
+    /// does not keep the index short for good.
+    held: BTreeSet<Vec<u8>>,
 }
 
 /// An automatic embedding field of the mappings: the path a query names and the field, whose
@@ -140,6 +144,7 @@ impl Indexer {
             synonyms: std::collections::BTreeMap::new(),
             embedded,
             tally: EmbedTally::default(),
+            held: BTreeSet::new(),
         }
     }
 
@@ -163,6 +168,11 @@ impl Indexer {
     /// What its jobs embedded since the last call, which starts the counts again (026 FR-045).
     pub fn take_tally(&mut self) -> EmbedTally {
         std::mem::take(&mut self.tally)
+    }
+
+    /// Documents with field values the tenant's cap left out, which wait for room (026 FR-071).
+    pub fn held_documents(&self) -> u64 {
+        self.held.len() as u64
     }
 
     /// The passages its segments hold now: one per embedded field value until `chunking` (026 FR-045, FR-071).
@@ -291,10 +301,11 @@ impl Indexer {
     /// a node keeps and what a new replica receives with the SST files of the ranges (FR-012,
     /// FR-013).
     pub fn dump(&self, mark: Hlc) -> Vec<SegmentFile> {
+        let held = |key: &[u8]| self.held.contains(key);
         let file = |s: &Segment| SegmentFile {
             start: s.start.clone(),
             end: s.end.clone(),
-            bytes: s.index.dump(mark),
+            bytes: s.index.dump_held(mark, &held),
         };
         self.segments.iter().map(file).collect()
     }
@@ -310,15 +321,17 @@ impl Indexer {
             return Err(DumpError::Ranges);
         }
         let mut segments = Vec::with_capacity(files.len());
+        let mut held = BTreeSet::new();
         for f in files {
-            let index = MemIndex::load(definition.clone(), &f.bytes)?;
+            let (index, waiting) = MemIndex::load_held(definition.clone(), &f.bytes)?;
+            held.extend(waiting);
             segments.push(Segment { start: f.start.clone(), end: f.end.clone(), index });
         }
         let synonyms = std::collections::BTreeMap::new();
         let mut embedded = Vec::new();
         embedded_fields(&definition.mappings, "", &mut embedded);
         let tally = EmbedTally::default();
-        let mut ix = Indexer { definition, segments, merges: 0, synonyms, embedded, tally };
+        let mut ix = Indexer { definition, segments, merges: 0, synonyms, embedded, tally, held };
         ix.refresh_stats();
         Ok(ix)
     }
@@ -347,7 +360,9 @@ impl Indexer {
     /// source's token budget, on this core, and its vector goes to the segment. An index without
     /// such a field asks `source` for nothing (FR-047). With the tenant's `maxPassagesPerIndex` the
     /// texts past it are not embedded and count as dropped, and the source hears the tokens the
-    /// batch embedded (FR-071).
+    /// batch embedded (FR-071). Once the cap leaves room, the documents it left values of out are embedded again after
+    /// the changes, with or without changes ([`Indexer::held_documents`]); without changes and without room the
+    /// source is not asked for a job.
     pub fn apply_with<S: EmbedSource>(
         &mut self,
         changes: impl IntoIterator<Item = (Vec<u8>, Option<Document>)>,
@@ -356,12 +371,29 @@ impl Indexer {
         if self.embedded.is_empty() {
             return self.apply(changes);
         }
+        let cap = source.passage_cap();
+        let mut changes = changes.into_iter().peekable();
+        if changes.peek().is_none() && !self.retries(cap) {
+            return Ok(());
+        }
         let mut jobs: Vec<S::Job> = self.embedded.iter().map(|e| source.job(&e.field)).collect();
         let budget = source.step_tokens();
         let before = self.tally.tokens;
-        let outcome = self.apply_jobs(changes, &mut jobs, (budget, source.passage_cap()));
+        let mut outcome = self.apply_jobs(changes, &mut jobs, (budget, cap));
+        if outcome.is_ok() && self.retries(cap) {
+            let waiting: Vec<(Vec<u8>, Option<Document>)> = (self.held.iter())
+                .map(|key| (key.clone(), self.document_of(key).cloned()))
+                .collect();
+            outcome = self.apply_jobs(waiting, &mut jobs, (budget, cap));
+        }
         source.spent(self.tally.tokens.saturating_sub(before));
         outcome
+    }
+
+    /// Whether the documents that wait are embedded again in a batch whose cap is `cap`: some wait and the index has
+    /// room for more passages.
+    fn retries(&self, cap: Option<u64>) -> bool {
+        !self.held.is_empty() && cap.is_none_or(|c| self.passages_indexed() < c)
     }
 
     /// Applies `changes`, embedding the text of the automatic embedding field `i` with `jobs[i]`
@@ -386,6 +418,8 @@ impl Indexer {
                 continue;
             }
             let had = s.index.embedded_count();
+            // Whether the cap leaves values of the new version out: it waits for room.
+            let mut left_out = false;
             match doc {
                 Some(d) => match s.index.put(&key, &d) {
                     Ok(()) => {
@@ -398,6 +432,7 @@ impl Indexer {
                             };
                             if cap.is_some_and(|c| live >= c) {
                                 tally.passages_dropped = tally.passages_dropped.saturating_add(1);
+                                left_out = true;
                                 continue;
                             }
                             match embed_counted(job, text, budget, e.dims, &mut tally) {
@@ -420,6 +455,10 @@ impl Indexer {
                     live = live.saturating_sub(had.saturating_sub(s.index.embedded_count()));
                 }
             }
+            match left_out {
+                true => self.held.insert(key),
+                false => self.held.remove(&key),
+            };
         }
         self.embedded = embedded;
         self.tally = tally;

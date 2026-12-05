@@ -115,10 +115,7 @@ pub fn with_embedder(
         };
         bound.push(Bound { pin: pin.clone(), model });
     }
-    if let Some(b) = &budget {
-        b.wait_for_tokens();
-    }
-    let mut source = PinnedSource { bound: &bound, budget };
+    let mut source = PinnedSource { bound: &bound, budget, waited: false };
     apply(Some(&mut source))
 }
 
@@ -126,12 +123,21 @@ pub fn with_embedder(
 pub struct PinnedSource<'m> {
     bound: &'m [Bound],
     budget: Option<TenantBudget<'m>>,
+    /// Whether the batch waited for the tokens the tenant owes: at its first job, so that a batch that embeds nothing
+    /// (no change, and documents that wait for room under the tenant's cap) does not wait.
+    waited: bool,
 }
 
 impl<'m> EmbedSource for PinnedSource<'m> {
     type Job = DocumentJob<'m>;
 
     fn job(&mut self, field: &AutoEmbedField) -> DocumentJob<'m> {
+        if !self.waited {
+            self.waited = true;
+            if let Some(b) = &self.budget {
+                b.wait_for_tokens();
+            }
+        }
         JOBS.fetch_add(1, Ordering::Relaxed);
         let name = field.catalog_name();
         let dims = field.dimensions.and_then(|d| usize::try_from(d).ok());

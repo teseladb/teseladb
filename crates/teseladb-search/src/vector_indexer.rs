@@ -40,7 +40,7 @@ use crate::query::vector_search::passages::{Candidate, Grouped, group};
 use crate::segment::data::{DocEntry, Passage, SegmentData, VectorData};
 use crate::segment::file::{self, Segment as File};
 use crate::segment::hnsw::{DEFAULT_M, Hnsw};
-use crate::segment::passages::rows_of;
+use crate::segment::passages::{is_held, rows_of, write_held};
 use crate::vector::{self, Quantization, Similarity};
 
 /// The BSON binary subtype of a vector.
@@ -67,6 +67,9 @@ struct Stored {
     spans: Vec<(u32, u32)>,
     /// Its embedded passages, of every automatic embedding field.
     embedded: u64,
+    /// Whether the tenant's `maxPassagesPerIndex` left passages of it out of the index: it is embedded again once
+    /// the cap leaves room (026 FR-071, [`held`]).
+    held: bool,
 }
 
 /// The graph of one vector field: a node per document of the segment for a `vector` field, a
@@ -166,6 +169,8 @@ struct Segment {
     /// The embedded passages of its live documents, of every automatic embedding field (026
     /// FR-045).
     vectors: u64,
+    /// Its documents with passages the tenant's cap left out (026 FR-071).
+    held: u64,
 }
 
 impl Segment {
@@ -181,6 +186,7 @@ impl Segment {
             stale: false,
             carried: BTreeMap::new(),
             vectors: 0,
+            held: 0,
         }
     }
 
@@ -245,6 +251,7 @@ impl Segment {
             }
             total += stored.embedded;
         }
+        self.held = self.docs.values().filter(|d| d.held).count() as u64;
         self.graphs = fields
             .iter()
             .zip(vectors.into_iter().zip(owners))
@@ -262,6 +269,7 @@ impl Segment {
         // A segment that took documents counts its passages again when it is built.
         if !self.stale {
             self.vectors = self.vectors.saturating_sub(old.embedded);
+            self.held = self.held.saturating_sub(u64::from(old.held));
         }
         self.carried.remove(key);
         self.nodes[old.node as usize] = None;
@@ -270,13 +278,14 @@ impl Segment {
     }
 
     /// Links `doc` as the newest version of `key`, with the passages of its automatic embedding
-    /// fields taken from `embedded` (one list per field; empty without such a field).
+    /// fields taken from `embedded` (one list per field; empty without such a field); `held` when the tenant's cap
+    /// left some of them out.
     fn link(
         &mut self,
         fields: &[Field],
-        key: Vec<u8>,
-        doc: Document,
+        (key, doc): (Vec<u8>, Document),
         embedded: &mut [Vec<PassageVector>],
+        held: bool,
     ) {
         let node = self.nodes.len() as u32;
         let mut spans = Vec::with_capacity(fields.len());
@@ -292,9 +301,10 @@ impl Segment {
             spans.push((first, g.owners.len() as u32 - first));
         }
         self.vectors += count;
+        self.held += u64::from(held);
         self.nodes.push(Some(key.clone()));
         let bytes = doc.to_bytes().unwrap_or_default();
-        self.docs.insert(key, Stored { doc, bytes, node, spans, embedded: count });
+        self.docs.insert(key, Stored { doc, bytes, node, spans, embedded: count, held });
     }
 
     /// Builds the segment again when it took documents or has too many tombstones.
@@ -313,6 +323,7 @@ impl Segment {
             data.stored.push(Some(stored.bytes.clone()));
         }
         data.docs = self.docs.keys().map(|key| DocEntry { key: key.clone(), ts: mark }).collect();
+        write_held(self.docs.values().map(|d| d.held), &mut data);
         for (i, f) in fields.iter().enumerate().filter(|(_, f)| f.auto.is_some()) {
             let mut rows = Vec::new();
             let mut values = Vec::new();
@@ -371,11 +382,12 @@ impl Segment {
             }
         }
         let mut slots = slots.into_iter();
-        for (key, doc, bytes) in docs {
+        for (n, (key, doc, bytes)) in docs.into_iter().enumerate() {
             if let Some(slot) = slots.next() {
                 s.carried.insert(key.clone(), slot);
             }
-            let stored = Stored { doc, bytes, node: 0, spans: Vec::new(), embedded: 0 };
+            let held = is_held(&data, n);
+            let stored = Stored { doc, bytes, node: 0, spans: Vec::new(), embedded: 0, held };
             s.docs.insert(key, stored);
         }
         s.rebuild(fields);
@@ -386,6 +398,34 @@ impl Segment {
 /// The bytes of a text, as a passage offset.
 fn text_len(text: Option<&str>) -> u32 {
     text.map_or(0, |t| u32::try_from(t.len()).unwrap_or(u32::MAX))
+}
+
+/// The passages of automatic embedding field `f` whose value is `value`, embedded by `job` in steps of `budget`
+/// tokens into `slot`, at most `room` of them: those past it count as dropped in `tally`. False when a text gave no
+/// vector.
+fn embed_field<J: EmbedJob>(
+    f: &Field,
+    job: &mut J,
+    value: Option<&Value>,
+    (budget, room): (u32, usize),
+    tally: &mut EmbedTally,
+    slot: &mut Vec<PassageVector>,
+) -> bool {
+    if let Some(config) = &f.chunks {
+        return embed_passages(job, value, (config, room), (budget, f.dims), tally, slot);
+    }
+    let Some(text) = text_of(value) else { return true };
+    if room == 0 {
+        tally.passages_dropped = tally.passages_dropped.saturating_add(1);
+        return true;
+    }
+    match embed_counted(job, text, budget, f.dims, tally) {
+        Some(vector) => {
+            slot.push(PassageVector { ordinal: 0, start: 0, end: text_len(Some(text)), vector });
+            true
+        }
+        None => false,
+    }
 }
 
 /// Adds the graph nodes of field `f` of document `doc`, linked at `node`, to `vectors` and
@@ -660,7 +700,9 @@ impl VectorIndexer {
     /// source's token budget, on this core, and its vector goes to the segment. An index without
     /// such a field asks `source` for nothing (FR-047). With the tenant's `maxPassagesPerIndex` the
     /// passages past it are not embedded and count as dropped, and the source hears the tokens the
-    /// batch embedded (FR-071).
+    /// batch embedded (FR-071). Once the cap leaves room, the documents it left passages of out are embedded again
+    /// after the changes, with or without changes ([`VectorIndexer::held_documents`]); without changes and without
+    /// room the source is not asked for a job.
     pub fn apply_with<S: EmbedSource>(
         &mut self,
         changes: impl IntoIterator<Item = (Vec<u8>, Option<Document>)>,
@@ -669,11 +711,20 @@ impl VectorIndexer {
         if self.fields.iter().all(|f| f.auto.is_none()) {
             return self.apply(changes);
         }
+        let cap = source.passage_cap();
+        let mut changes = changes.into_iter().peekable();
+        if changes.peek().is_none() && !self.retries(cap) {
+            return;
+        }
         let mut jobs: Vec<Option<S::Job>> =
             self.fields.iter().map(|f| f.auto.as_ref().map(|a| source.job(a))).collect();
         let budget = source.step_tokens();
         let before = self.tally.tokens;
-        self.apply_jobs(changes, &mut jobs, (budget, source.passage_cap()));
+        self.apply_jobs(changes, &mut jobs, (budget, cap));
+        if self.retries(cap) {
+            let waiting = self.held_versions();
+            self.apply_jobs(waiting, &mut jobs, (budget, cap));
+        }
         source.spent(self.tally.tokens.saturating_sub(before));
     }
 
@@ -700,39 +751,22 @@ impl VectorIndexer {
                 live = live.saturating_sub(old.embedded);
             }
             let Some(doc) = doc else { continue };
-            let mut failed = false;
+            let (mut failed, mut held) = (false, false);
             for ((f, job), slot) in fields.iter().zip(jobs.iter_mut()).zip(&mut embedded) {
                 slot.clear();
                 let Some(job) = job.as_mut() else { continue };
-                let value = value_at(&doc, &f.path);
                 let room = cap.map_or(usize::MAX, |c| {
                     usize::try_from(c.saturating_sub(live)).unwrap_or(usize::MAX)
                 });
-                match &f.chunks {
-                    Some(config) => {
-                        let shape = (budget, f.dims);
-                        let chunking = (config, room);
-                        failed |= !embed_passages(job, value, chunking, shape, &mut tally, slot);
-                    }
-                    None => {
-                        let Some(text) = text_of(value) else { continue };
-                        if room == 0 {
-                            tally.passages_dropped = tally.passages_dropped.saturating_add(1);
-                            continue;
-                        }
-                        match embed_counted(job, text, budget, f.dims, &mut tally) {
-                            Some(vector) => {
-                                let end = text_len(Some(text));
-                                slot.push(PassageVector { ordinal: 0, start: 0, end, vector });
-                            }
-                            None => failed = true,
-                        }
-                    }
-                }
+                let dropped = tally.passages_dropped;
+                failed |=
+                    !embed_field(f, job, value_at(&doc, &f.path), (budget, room), &mut tally, slot);
+                // Passages left out because the index had no more room, not for the cap per document.
+                held |= tally.passages_dropped > dropped && slot.len() == room;
                 live = live.saturating_add(slot.len() as u64);
             }
             tally.documents_failed += u64::from(failed);
-            s.link(&fields, key, doc, &mut embedded);
+            s.link(&fields, (key, doc), &mut embedded, held);
         }
         self.tally = tally;
         self.fields = fields;
@@ -884,5 +918,6 @@ fn id_order(a: &Document, b: &Document) -> std::cmp::Ordering {
     }
 }
 
+mod held;
 #[cfg(test)]
 pub(crate) mod tests;

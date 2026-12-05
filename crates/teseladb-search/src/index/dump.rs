@@ -32,6 +32,7 @@ use crate::segment::data::{
     DocEntry, FieldData, Occurrence, Passage, PostingEntry, SegmentData, VectorData,
 };
 use crate::segment::file::{self, Segment};
+use crate::segment::passages::{is_held, write_held};
 use crate::vector_indexer::auto_space;
 
 /// Prefix of the column with each document's number of tokens in a field.
@@ -91,6 +92,12 @@ fn occurrences(positions: &[u32]) -> Vec<Occurrence> {
 impl MemIndex {
     /// This index as a segment file covering the versions up to `mark`.
     pub fn dump(&self, mark: Hlc) -> Vec<u8> {
+        self.dump_held(mark, &|_| false)
+    }
+
+    /// [`MemIndex::dump`] with the documents whose keys `held` takes marked as waiting for room under the tenant's
+    /// `maxPassagesPerIndex` (026 FR-071).
+    pub fn dump_held(&self, mark: Hlc, held: &dyn Fn(&[u8]) -> bool) -> Vec<u8> {
         let live: Vec<u32> = self.live().collect();
         let number: BTreeMap<u32, u32> =
             live.iter().enumerate().map(|(n, &id)| (id, n as u32)).collect();
@@ -134,6 +141,8 @@ impl MemIndex {
             data.columns.insert(format!("{SEARCH}{path}"), search);
         }
         self.dump_embedded(&live, &mut data);
+        let marks: Vec<bool> = data.docs.iter().map(|d| held(&d.key)).collect();
+        write_held(marks.into_iter(), &mut data);
         file::build(&data)
     }
 
@@ -181,6 +190,14 @@ impl MemIndex {
 
     /// The index of `definition` a segment file written by [`MemIndex::dump`] holds.
     pub fn load(definition: Definition, bytes: &[u8]) -> Result<MemIndex, DumpError> {
+        Self::load_held(definition, bytes).map(|(index, _)| index)
+    }
+
+    /// [`MemIndex::load`] with the keys of the documents the file marks as waiting for room (026 FR-071).
+    pub fn load_held(
+        definition: Definition,
+        bytes: &[u8],
+    ) -> Result<(MemIndex, Vec<Vec<u8>>), DumpError> {
         let seg = Segment::open(bytes)?;
         if seg.analyzer_version != ANALYZERS_VERSION {
             return Err(DumpError::Analyzers);
@@ -236,6 +253,10 @@ impl MemIndex {
             index.fields.insert(path.clone(), f);
         }
         index.load_embedded(&data)?;
-        Ok(index)
+        let held = (data.docs.iter().enumerate())
+            .filter(|(n, _)| is_held(&data, *n))
+            .map(|(_, d)| d.key.clone())
+            .collect();
+        Ok((index, held))
     }
 }

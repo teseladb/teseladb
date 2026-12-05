@@ -31,6 +31,28 @@ pub(crate) fn whole_documents(values: &[Option<Vec<f32>>]) -> impl Iterator<Item
         .map(|(doc, _)| Passage { doc, ..Passage::default() })
 }
 
+/// The column that marks the documents whose passages the tenant's `maxPassagesPerIndex` left out of the index (026
+/// FR-071), which wait to be embedded again. Its name holds a NUL, which no BSON field name can, like the reserved
+/// columns of [`crate::index`]'s files; a split keeps it with the other columns.
+const HELD_COLUMN: &str = "\0held\0";
+
+/// The mark of a document that waits.
+const HELD_MARK: [u8; 1] = [1];
+
+/// Writes the marks `held`, one per document in the order of `data.docs`, as the column of the documents that wait;
+/// none when no document waits, so that the file reads as one written before the column.
+pub(crate) fn write_held(held: impl Iterator<Item = bool>, data: &mut SegmentData) {
+    let column: Vec<Option<Vec<u8>>> = held.map(|h| h.then(|| HELD_MARK.to_vec())).collect();
+    if column.iter().any(Option::is_some) {
+        data.columns.insert(HELD_COLUMN.to_owned(), column);
+    }
+}
+
+/// Whether document `n` of `data` waits.
+pub(crate) fn is_held(data: &SegmentData, n: usize) -> bool {
+    data.columns.get(HELD_COLUMN).and_then(|c| c.get(n)).is_some_and(Option::is_some)
+}
+
 /// The passages of `rows` whose document is live at `at`: not deleted, or deleted after `at`,
 /// in the deletion map `deletes` of their segment.
 pub fn live(rows: &[Passage], deletes: &BTreeMap<u32, Hlc>, at: Hlc) -> Vec<Passage> {

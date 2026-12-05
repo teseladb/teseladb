@@ -139,10 +139,24 @@ fn embedding_holds_back_and_drops_at_the_tenant_limits() {
     embed::create(&mut c, "v", 4);
     // Four texts with a vector: the fourth passage is past the limit of the index. The writes never fail.
     embed::insert(&mut c, embed::texts());
-    embed::settle("three passages and one dropped", || {
-        index_metric(&nodes[0], "teseladb_embed_passages_indexed", "v") == 3
-            && index_metric(&nodes[0], "teseladb_embed_passages_dropped_total", "v") >= 1
-    });
+    // Each node builds the index once it holds a replica of the collection, which node 0 may not yet: no node holds
+    // more passages than the limit, and one that applied the four texts dropped the fourth.
+    let per_node =
+        |name: &str| -> Vec<u64> { nodes.iter().map(|n| index_metric(n, name, "v")).collect() };
+    let end = std::time::Instant::now() + embed::SETTLE;
+    loop {
+        let indexed = per_node("teseladb_embed_passages_indexed");
+        let dropped = per_node("teseladb_embed_passages_dropped_total");
+        assert!(indexed.iter().all(|n| *n <= 3), "past the limit: {indexed:?}");
+        if indexed.iter().zip(&dropped).any(|(i, d)| *i == 3 && *d >= 1) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "three passages and one dropped: indexed {indexed:?}, dropped {dropped:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     // Without the limit of passages, 640 tokens at 20 a second are embedded at once when a query brings the index up
     // to date: the nodes that lead the ranges owe 31 s of tokens among them.
     admin(&nodes[0], &["tenant", "limits", "acme", "--max-passages-per-index", "0"]);
@@ -153,42 +167,53 @@ fn embedding_holds_back_and_drops_at_the_tenant_limits() {
         .map(|i| Document::new().with("_id", i).with("t", "gato negro perro blanco ".repeat(8)))
         .collect();
     embed::insert(&mut c, more);
-    // The query reads the segments on the leaders of the ranges, which may be on any node.
-    let indexed =
-        |name: &str| -> Vec<u64> { nodes.iter().map(|n| index_metric(n, name, "v")).collect() };
+    // A query brings the segments of the node it runs on up to date, so one goes to each node. A node that applied
+    // the new documents before it heard that the limit was taken away left their passages out; they wait in its
+    // segments and go in at its next update, so every node that serves the index ends with more than 3.
+    let mut on_each: Vec<Client> = nodes.iter().map(ann).collect();
+    let caught_up = |indexed: &[u64]| {
+        indexed.iter().any(|n| *n > 3) && indexed.iter().all(|n| *n == 0 || *n > 3)
+    };
     let end = std::time::Instant::now() + embed::SETTLE;
     let mut last = Document::new();
-    while indexed("teseladb_embed_passages_indexed").iter().all(|n| *n <= 3) {
+    while !caught_up(&per_node("teseladb_embed_passages_indexed")) {
         assert!(
             std::time::Instant::now() < end,
             "the tokens embedded: indexed {:?}, dropped {:?}, last answer {last:?}",
-            indexed("teseladb_embed_passages_indexed"),
-            indexed("teseladb_embed_passages_dropped_total"),
+            per_node("teseladb_embed_passages_indexed"),
+            per_node("teseladb_embed_passages_dropped_total"),
         );
-        last = embed::search(&mut c, "v", "gato");
+        for client in &mut on_each {
+            last = embed::search(client, "v", "gato");
+        }
         std::thread::sleep(Duration::from_millis(200));
     }
-    // A query whose text the tokens left no room for answers the limit's error. Each text is new, so that no core's
-    // cache of embedded queries answers it.
+    // A query whose text the tokens left no room for answers the limit's error on a node that owes them: each node
+    // keeps its own bucket of the tenant's tokens. Each text is new, so that no core's cache of embedded queries
+    // answers it.
     let mut refused = None;
     let mut asked = 0;
     embed::settle("a query past the tokens", || {
         // At most 64 tokens, the test model's longest input.
         asked = asked % 40 + 1;
         let words = format!("{}{}", "gato perro ".repeat(10), "negro ".repeat(asked));
-        let r = embed::search(&mut c, "v", &words);
-        let hit = code(&r) == Some(EMBEDDING_QUOTA_EXCEEDED);
-        refused = hit.then_some(r);
-        hit
+        refused = on_each.iter_mut().find_map(|client| {
+            let r = embed::search(client, "v", &words);
+            (code(&r) == Some(EMBEDDING_QUOTA_EXCEEDED)).then_some(r)
+        });
+        refused.is_some()
     });
     let refused = refused.expect("refused");
     assert!(errmsg(&refused).contains("embedTokensPerSecond"), "{refused:?}");
     // A write goes in at once; its vector waits for the tokens the tenant owes, and the wait counts as held back.
     let written = std::time::Instant::now();
     embed::insert(&mut c, vec![Document::new().with("_id", 40).with("t", "gato")]);
+    // On whichever node serves the index already.
     embed::settle("the new document found", || {
-        let r = embed::search(&mut c, "v", "gato");
-        ok(&r) && embed::ids(&r).contains(&40)
+        on_each.iter_mut().any(|client| {
+            let r = embed::search(client, "v", "gato");
+            ok(&r) && embed::ids(&r).contains(&40)
+        })
     });
     let waited = written.elapsed();
     assert!(waited >= Duration::from_secs(2), "the embedding was not held back: {waited:?}");

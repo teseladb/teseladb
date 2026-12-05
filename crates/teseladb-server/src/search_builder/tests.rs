@@ -202,7 +202,9 @@ fn a_model_this_process_does_not_hold_is_not_ready() {
 }
 
 /// 026 FR-071: the source of a tenant with limits gives the indexer its `maxPassagesPerIndex` and counts the tokens a
-/// batch embedded in its bucket; the next batch waits for what it owes, and the wait counts as held back.
+/// batch embedded in its bucket; the next batch that embeds waits for what it owes when it takes its first job, and
+/// the wait counts as held back. A batch that takes no job (no change, and documents that wait for room under the
+/// cap) does not wait.
 #[test]
 fn a_batch_keeps_to_the_tenant_limits_of_the_embeddings() {
     let file = static_file("budget", "");
@@ -222,10 +224,14 @@ fn a_batch_keeps_to_the_tenant_limits_of_the_embeddings() {
     .unwrap();
     assert_eq!(seen, Some(Some(9)));
     assert!(limiter.embed_wait(7, limiter.now()) > std::time::Duration::ZERO);
+    with_embedder(Some(budget(Some(9))), &[pin(&file)], &mut |_| Ok(())).unwrap();
+    assert_eq!(limiter.usage(7).throttled_seconds, 0.0, "a batch without a job does not wait");
     with_embedder(Some(budget(None)), &[pin(&file)], &mut |e: Option<
         &mut dyn DocumentEmbedder<'_>,
     >| {
-        assert_eq!(e.expect("the server embeds").passage_cap(), None);
+        let e = e.expect("the server embeds");
+        assert_eq!(e.passage_cap(), None);
+        e.job(&field(None));
         Ok(())
     })
     .unwrap();
