@@ -62,6 +62,8 @@ pub struct StaticJob<'m> {
     tokens: usize,
     truncated: bool,
     capped: bool,
+    /// The most tokens of a text it sums: [`MAX_TOKENS`].
+    cap: usize,
     error: Option<StaticModelError>,
 }
 
@@ -82,8 +84,17 @@ impl<'m> StaticJob<'m> {
             tokens: 0,
             truncated: false,
             capped: false,
+            cap: MAX_TOKENS,
             error: None,
         }
+    }
+
+    /// The job with a lower cap than [`MAX_TOKENS`], so that the tests under Miri cut a text of a few hundred tokens
+    /// where a native run cuts one of [`MAX_TOKENS`].
+    #[cfg(test)]
+    pub(crate) fn with_cap(mut self, cap: usize) -> Self {
+        self.cap = cap.min(MAX_TOKENS);
+        self
     }
 
     /// Starts a new text, forgetting the last one and keeping its memory.
@@ -186,9 +197,9 @@ impl<'m> StaticJob<'m> {
         Some(id)
     }
 
-    /// Takes one id into the batch, or ends the text at [`MAX_TOKENS`].
+    /// Takes one id into the batch, or ends the text at its cap, [`MAX_TOKENS`].
     fn take(&mut self, id: u32) {
-        if self.tokens == MAX_TOKENS {
+        if self.tokens == self.cap {
             self.capped = true;
             self.phase = Phase::Done;
             return;

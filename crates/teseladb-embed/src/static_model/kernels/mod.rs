@@ -28,6 +28,16 @@ pub const BATCH: usize = 32;
 /// One row of a batch: its int8 values and the weight of its token.
 pub type WeightedRow<'a> = (&'a [i8], u8);
 
+/// The bytes of the `embeddings` tensor of a model file as its int8 values, without copying them: each byte is the
+/// two's complement of its value, as the file stores it.
+#[must_use]
+pub fn int8_rows(bytes: &[u8]) -> &[i8] {
+    // SAFETY: `i8` and `u8` have the same size and alignment and every bit pattern is a valid value of both, so the
+    // pointer and length of `bytes` describe `bytes.len()` initialized `i8` values for the same lifetime; the result is
+    // a shared borrow of `bytes`, which nothing writes while it lives.
+    unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<i8>(), bytes.len()) }
+}
+
 /// The batched row sum the node runs, among those the CPU has. Only [`RowSums::scalar`], [`RowSums::detect`] and
 /// [`RowSums::available`] build one, so a kernel is never run on a CPU without its instructions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

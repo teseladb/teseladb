@@ -23,7 +23,7 @@ use teseladb_sqlfn::scalar::vector::VectorTypePlanner;
 use teseladb_sqlplan::expr::planner::TypePlanner;
 
 use crate::schema::{SchemaError, Source, SqlSchema, VECTOR_KEYWORD};
-use crate::table_chunks::{CHUNKS, PassageModel};
+use crate::table_chunks::{CHUNKS, OneModel, PassageModel, PassageModels};
 use crate::table_search::{ID_COLUMN, SearchCall, SearchFunction, TableSearcher};
 use crate::types::{DATE_ZONE, vector_dimensions};
 
@@ -323,8 +323,8 @@ pub struct StatementCatalog {
     options: ConfigOptions,
     /// What runs the search functions of the statement on its node, and the searches it ran (026 FR-054, FR-055).
     searches: Option<std::cell::RefCell<Searches>>,
-    /// The model whose tokens `chunks()` counts, the node's default one (026 FR-057).
-    passage_model: Option<std::cell::RefCell<Box<dyn PassageModel>>>,
+    /// The models whose tokens `chunks()` counts, the node's (026 FR-057).
+    passage_models: Option<std::cell::RefCell<Box<dyn PassageModels>>>,
 }
 
 /// The searcher of a statement and the rows of the calls it searched: a statement planned more than once (for the
@@ -362,13 +362,19 @@ impl StatementCatalog {
             statement_functions: BTreeMap::new(),
             options: ConfigOptions::default(),
             searches: None,
-            passage_model: None,
+            passage_models: None,
         }
     }
 
-    /// Counts the tokens of `chunks()` with `model`, the node's default model (026 FR-057).
-    pub fn with_passage_model(mut self, model: Box<dyn PassageModel>) -> Self {
-        self.passage_model = Some(std::cell::RefCell::new(model));
+    /// Counts the tokens of `chunks()` with `model` alone; a call that names a model is refused (026 FR-057).
+    pub fn with_passage_model(self, model: Box<dyn PassageModel>) -> Self {
+        self.with_passage_models(Box::new(OneModel(model)))
+    }
+
+    /// Counts the tokens of `chunks()` with the model each call names, or the default one, from `models`, the
+    /// node's (026 FR-057).
+    pub fn with_passage_models(mut self, models: Box<dyn PassageModels>) -> Self {
+        self.passage_models = Some(std::cell::RefCell::new(models));
         self
     }
 
@@ -383,12 +389,14 @@ impl StatementCatalog {
             .map(|arg| crate::table_search::constant(arg, crate::table_chunks::SIGNATURE))
             .collect::<PlanResult<Vec<_>>>()?;
         let call = crate::table_chunks::chunks_call(&values)?;
-        let model = self.passage_model.as_ref().ok_or_else(|| {
+        let models = self.passage_models.as_ref().ok_or_else(|| {
             SqlError::Plan(format!(
                 "{CHUNKS} counts the tokens of a node's model, and this statement runs without one"
             ))
         })?;
-        crate::table_chunks::chunks_source(&call, model.borrow_mut().as_mut())
+        let mut models = models.borrow_mut();
+        let model = models.model(call.model.as_deref())?;
+        crate::table_chunks::chunks_source(&call, model)
     }
 
     /// Runs the search functions of the statement with `searcher`, the node's (026 FR-054, FR-055).

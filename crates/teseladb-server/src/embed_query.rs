@@ -7,11 +7,13 @@
 //!
 //! What each level does on this node:
 //!
-//! - Level 1, the static model, runs on the core itself with [`teseladb_embed::query`], microseconds per text, and
-//!   refuses a text longer than the model instead of cutting it. The core needs the model's tokenizer, and the file
-//!   of a static model keeps its vocabulary but not the rest of its tokenizer (the Unigram scores and character map,
-//!   the WordPiece settings; `contracts/model-catalog.md`, «Fichero de modelo»): until the file carries them (026
-//!   T060, T076, T093) the query answers `EmbeddingModelNotReady`.
+//! - Level 1, the static model, runs on the core itself with [`teseladb_embed::query`], microseconds per text, over
+//!   this node's copy of the pinned file ([`embed_models::static_model`]), which carries the whole tokenizer
+//!   (`contracts/model-catalog.md`, «Tensores de cada ejecutor»). A text longer than the model is refused with
+//!   `BadValue` instead of cut; an index of fewer dimensions than the model, one of its Matryoshka dimensions, takes
+//!   the first ones normalized again ([`teseladb_embed::query::cut_dimensions`]), and any other number of dimensions
+//!   is `EmbeddingDimensionMismatch`. A node that does not hold the copy yet answers `EmbeddingModelNotReady`, and so
+//!   does a built-in model while the binary carries no table (026 T061).
 //! - Level 2 answers `EmbeddingInferenceUnavailable` until the inference threads of phase 4 run encoders (T316).
 //! - Level 3 answers `EmbeddingProviderUnavailable` until the provider's client of phase 5 sends texts (T187).
 //!
@@ -24,20 +26,24 @@
 //! the pins do not carry, and the provider's client (T187) brings it.
 
 use std::cell::RefCell;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use teseladb_embed::cache::{EmbedMode, ModelIdentity, QueryCache, QueryKey};
+use teseladb_embed::query::{QueryEmbedError, QueryScratch};
+use teseladb_embed::static_model::kernels::RowSums;
 use teseladb_meta::embedding_models::{
-    EmbeddingModels, ModelEntry, ModelKey, ModelLevel, ModelState,
+    EmbeddingModels, ModelEntry, ModelKey, ModelLevel, ModelSource, ModelState,
 };
 use teseladb_meta::indexes::SearchModelPin;
 use teseladb_wire::commands::{EmbeddedQuery, QueryToEmbed};
 use teseladb_wire::error::{
-    CommandError, EMBEDDING_INFERENCE_UNAVAILABLE, EMBEDDING_MODEL_NOT_FOUND,
-    EMBEDDING_MODEL_NOT_READY, EMBEDDING_PROVIDER_UNAVAILABLE,
+    BAD_VALUE, CommandError, EMBEDDING_DIMENSION_MISMATCH, EMBEDDING_INFERENCE_UNAVAILABLE,
+    EMBEDDING_MODEL_NOT_FOUND, EMBEDDING_MODEL_NOT_READY, EMBEDDING_MODEL_REJECTED,
+    EMBEDDING_PROVIDER_UNAVAILABLE,
 };
 
-use crate::embed_metrics;
+use crate::{embed_metrics, embed_models};
 
 /// `--embed-query-cache-bytes` by default: 16 MiB per core (`contracts/options-metrics.md`).
 const DEFAULT_CAPACITY: u64 = 16 << 20;
@@ -171,13 +177,7 @@ pub fn embed_missed(
     };
     let entry = pinned_entry(models, pin)?;
     match entry.level {
-        ModelLevel::Static => Err(CommandError::new(
-            EMBEDDING_MODEL_NOT_READY,
-            format!(
-                "embedding model {} cannot embed queries on this node: its model file does not carry its tokenizer",
-                entry.name
-            ),
-        )),
+        ModelLevel::Static => embed_static(entry, ask),
         ModelLevel::Encoder => Err(CommandError::new(
             EMBEDDING_INFERENCE_UNAVAILABLE,
             format!(
@@ -187,6 +187,56 @@ pub fn embed_missed(
         )),
         ModelLevel::Provider => Err(provider_unavailable(&entry.name)),
     }
+}
+
+/// The kernel of the row sums of this CPU, chosen once.
+pub(crate) fn kernel() -> RowSums {
+    static KERNEL: OnceLock<RowSums> = OnceLock::new();
+    *KERNEL.get_or_init(RowSums::detect)
+}
+
+thread_local! {
+    /// The buffers of the queries this core embeds, kept from one query to the next.
+    static SCRATCH: RefCell<QueryScratch> = RefCell::new(QueryScratch::default());
+}
+
+/// The vector of `ask`'s text with the static model of `entry`, from this node's copy of its file.
+fn embed_static(entry: &ModelEntry, ask: &QueryToEmbed<'_>) -> Result<Vec<f32>, CommandError> {
+    let Some(loaded) = embed_models::static_model(&entry.sha256) else {
+        let why = match entry.source {
+            ModelSource::Builtin => "this binary does not carry its table",
+            ModelSource::Loaded | ModelSource::Custom => "this node does not hold its copy yet",
+        };
+        return Err(CommandError::new(
+            EMBEDDING_MODEL_NOT_READY,
+            format!("embedding model {} cannot embed queries on this node: {why}", entry.name),
+        ));
+    };
+    let model_dims = loaded.model().dimensions();
+    let asked = ask.field.dimensions.map_or(Ok(model_dims), usize::try_from).unwrap_or(0);
+    let matryoshka = loaded.model().matryoshka_dimensions();
+    if asked != model_dims && !matryoshka.iter().any(|&m| m as usize == asked) {
+        return Err(CommandError::new(
+            EMBEDDING_DIMENSION_MISMATCH,
+            format!(
+                "the index asks for {asked} dimensions of embedding model {}, which gives {model_dims} or one of its \
+                 Matryoshka dimensions {matryoshka:?}",
+                entry.name
+            ),
+        ));
+    }
+    let model = loaded.query_model(kernel()).map_err(|e| {
+        CommandError::new(EMBEDDING_MODEL_REJECTED, format!("embedding model {}: {e}", entry.name))
+    })?;
+    let text = &ask.text.text;
+    SCRATCH.with_borrow_mut(|s| model.embed(text, asked, s)).map_err(|e| {
+        let code = match e {
+            QueryEmbedError::TooLong { .. } | QueryEmbedError::NoVector => BAD_VALUE,
+            QueryEmbedError::Dimensions { .. } => EMBEDDING_DIMENSION_MISMATCH,
+            QueryEmbedError::Model(_) => EMBEDDING_MODEL_REJECTED,
+        };
+        CommandError::new(code, format!("embedding model {}: {e}", entry.name))
+    })
 }
 
 /// The catalog's entry of the model `pin` names, `READY` and with the pinned file.

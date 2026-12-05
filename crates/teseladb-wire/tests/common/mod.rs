@@ -390,6 +390,71 @@ pub struct Mem {
     pub embed_asked: Vec<(u32, Vec<teseladb_meta::indexes::SearchModelPin>)>,
     /// Whether the node's cache of embedded queries answers.
     pub embed_cache_hit: bool,
+    /// Whether the node embeds the documents of its indexes with automatic embedding fields, with [`Keywords`].
+    pub embeds_documents: bool,
+    /// The pins of each batch of versions the node was asked to embed (026 FR-028, FR-047).
+    pub embed_documents_asked: Vec<Vec<teseladb_meta::indexes::SearchModelPin>>,
+}
+
+/// The words [`Keywords`] gives a component each, in this order; the last component is a constant, so that no text
+/// with a token has a vector of norm 0.
+pub const KEYWORDS: [&str; 3] = ["gato", "perro", "pez"];
+
+/// The test node's document embedder: a vector of the field's dimensions whose first components count the
+/// [`KEYWORDS`] of the text, the next one is 0.1, and the rest 0.
+pub struct Keywords;
+
+/// A job of [`Keywords`].
+pub struct KeywordsJob {
+    dims: usize,
+    counts: [u32; KEYWORDS.len()],
+    words: u64,
+}
+
+impl teseladb_search::embed_source::EmbedJob for KeywordsJob {
+    fn start(&mut self) {
+        self.counts = [0; KEYWORDS.len()];
+        self.words = 0;
+    }
+
+    fn step(&mut self, text: &str, _: u32) -> teseladb_search::embed_source::Progress {
+        for w in text.split_whitespace() {
+            self.words += 1;
+            if let Some(i) = KEYWORDS.iter().position(|k| *k == w) {
+                self.counts[i] += 1;
+            }
+        }
+        teseladb_search::embed_source::Progress::Done
+    }
+
+    fn finish(&mut self, out: &mut Vec<f32>) -> bool {
+        out.clear();
+        out.resize(self.dims, 0.0);
+        for (o, c) in out.iter_mut().zip(self.counts) {
+            *o = c as f32;
+        }
+        if let Some(o) = out.get_mut(KEYWORDS.len()) {
+            *o = 0.1;
+        }
+        self.words > 0
+    }
+
+    fn tokens(&self) -> u64 {
+        self.words
+    }
+}
+
+impl teseladb_search::embed_source::EmbedSource for Keywords {
+    type Job = KeywordsJob;
+
+    fn job(&mut self, field: &teseladb_search::definition::AutoEmbedField) -> KeywordsJob {
+        let dims = field.dimensions.and_then(|d| usize::try_from(d).ok()).unwrap_or(0);
+        KeywordsJob { dims, counts: [0; KEYWORDS.len()], words: 0 }
+    }
+
+    fn step_tokens(&self) -> u32 {
+        64
+    }
 }
 
 /// The error of the test node, which has no embedder, to a query text.
@@ -1229,6 +1294,18 @@ impl Backend for Mem {
         };
         self.mono = Some(self.mono.unwrap_or(self.now).saturating_add(ms));
         Ok(teseladb_wire::commands::EmbeddedQuery { vector, cache_hit: self.embed_cache_hit })
+    }
+
+    fn embed_documents(
+        &mut self,
+        pins: &[teseladb_meta::indexes::SearchModelPin],
+        apply: &mut teseladb_wire::commands::ApplyEmbedded<'_>,
+    ) -> Result<(), CommandError> {
+        self.embed_documents_asked.push(pins.to_vec());
+        match self.embeds_documents {
+            true => apply(Some(&mut Keywords)),
+            false => apply(None),
+        }
     }
 
     fn archive_state(&mut self, collection: u32) -> Option<teseladb_meta::archive::ArchiveState> {

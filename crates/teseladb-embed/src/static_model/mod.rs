@@ -6,12 +6,14 @@
 //! - [`job`], the embedding job that tokenizes and sums one text at a time in steps of a token budget (T076).
 //! - [`kernels`], the batched row sums with the instructions of each CPU, the only place of the crate with unsafe code
 //!   (D-151).
+//! - [`file`], the tokenizer and the table built from the model file, over its bytes.
 //!
 //! The vector is the same bits on every replica and architecture: the sum is exact integer arithmetic, so its order
 //! does not matter, and the rest is scalar IEEE 754 arithmetic in the order the contract fixes.
 
 use std::fmt;
 
+pub mod file;
 pub mod finish;
 pub mod job;
 pub mod kernels;

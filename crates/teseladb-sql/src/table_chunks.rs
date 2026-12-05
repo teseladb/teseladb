@@ -1,11 +1,13 @@
-//! `chunks(text, strategy [, max_tokens, overlap_tokens])` in `FROM` (026 FR-057, contracts/sql-vector.md): the
-//! passages of a text with the chunkers of `teseladb_embed::chunk`, as a table of `ordinal`, `start`, `end` (bytes in
-//! the text, on character boundaries) and `text`.
+//! `chunks(text, strategy [, max_tokens, overlap_tokens [, model]])` in `FROM` (026 FR-057, contracts/sql-vector.md):
+//! the passages of a text with the chunkers of `teseladb_embed::chunk`, as a table of `ordinal`, `start`, `end` (bytes
+//! in the text, on character boundaries) and `text`.
 //!
 //! The planner reads the arguments as constants and checks them with the limits of `contracts/chunking.md` before any
-//! token is counted ([`chunks_call`]); the tokens are those of the node's [`PassageModel`], its default model, whose
-//! maximum length bounds `max_tokens` and gives its default. `structure` reads the text as Markdown. A `NULL` or
-//! empty text has no passage, and a statement planned without a node has no model and refuses the function.
+//! token is counted ([`chunks_call`]); the tokens are those of the [`PassageModel`] the node's [`PassageModels`] gives
+//! for `model`, a `READY` model of the catalog, or for its default model without one, so that the passages are those
+//! an index of that model makes. The model's maximum length bounds `max_tokens` and gives its default. `structure`
+//! reads the text as Markdown. A `NULL` or empty text has no passage, and a statement planned without a node has no
+//! model and refuses the function.
 
 use std::rc::Rc;
 
@@ -22,17 +24,43 @@ use crate::table_search::{literal_source, text_of, whole_of};
 /// The name of the function.
 pub const CHUNKS: &str = "chunks";
 /// Its signature, in its errors.
-pub const SIGNATURE: &str = "chunks(text, strategy [, max_tokens, overlap_tokens])";
+pub const SIGNATURE: &str = "chunks(text, strategy [, max_tokens, overlap_tokens [, model]])";
 /// Its columns.
 pub const CHUNK_COLUMNS: [&str; 4] = ["ordinal", "start", "end", "text"];
 
-/// The model whose tokens `chunks()` counts: the node's default model.
+/// A model whose tokens `chunks()` counts.
 pub trait PassageModel {
     /// The tokens of `text`.
     fn count(&mut self, text: &str) -> usize;
 
     /// The model's maximum length in tokens, `None` if it has none.
     fn max_tokens(&self) -> Option<usize>;
+}
+
+/// The models `chunks()` counts with on a node: the one a call names, or the default model.
+pub trait PassageModels {
+    /// The model named `name`, the default model when `None`.
+    ///
+    /// # Errors
+    ///
+    /// The node's error for a model it cannot count with (one that does not exist, is not `READY`, or whose
+    /// tokenizer is not on the node).
+    fn model(&mut self, name: Option<&str>) -> PlanResult<&mut dyn PassageModel>;
+}
+
+/// One model for every call: what a statement gets from [`crate::catalog::StatementCatalog::with_passage_model`].
+/// A call that names a model is refused: there is no catalog to look it up in.
+pub struct OneModel(pub Box<dyn PassageModel>);
+
+impl PassageModels for OneModel {
+    fn model(&mut self, name: Option<&str>) -> PlanResult<&mut dyn PassageModel> {
+        match name {
+            None => Ok(self.0.as_mut()),
+            Some(name) => Err(SqlError::Plan(format!(
+                "{CHUNKS} cannot count with model {name}: this statement runs without a catalog of models"
+            ))),
+        }
+    }
 }
 
 /// Whether `name` is a table function the planner reads as a table: a search function or `chunks()`.
@@ -47,6 +75,8 @@ pub struct ChunksCall {
     pub text: Option<String>,
     /// The chunking, before the model's defaults and limits.
     pub spec: ChunkingSpec,
+    /// The model it names, `None` for the default model.
+    pub model: Option<String>,
 }
 
 fn bad(what: &str) -> SqlError {
@@ -67,7 +97,7 @@ fn optional_whole(value: Option<&ScalarValue>, what: &str) -> PlanResult<Option<
 ///
 /// Another number of arguments, or an argument the function does not take.
 pub fn chunks_call(args: &[ScalarValue]) -> PlanResult<ChunksCall> {
-    if !(2..=4).contains(&args.len()) {
+    if !(2..=5).contains(&args.len()) {
         return Err(bad(&format!("{} arguments", args.len())));
     }
     let text = match &args[0] {
@@ -86,7 +116,11 @@ pub fn chunks_call(args: &[ScalarValue]) -> PlanResult<ChunksCall> {
         overlap_tokens: optional_whole(args.get(3), "overlap_tokens")?,
         format: None,
     };
-    Ok(ChunksCall { text, spec })
+    let model = match args.get(4).filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(text_of(v).ok_or_else(|| bad("the model is a text"))?.to_owned()),
+    };
+    Ok(ChunksCall { text, spec, model })
 }
 
 /// The schema of the table of `chunks()`.

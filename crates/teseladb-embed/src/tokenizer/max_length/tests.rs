@@ -36,6 +36,21 @@ fn the_text_is_cut_to_tokens_times_characters_per_token() {
 }
 
 #[test]
+fn a_cap_without_characters_per_token_caps_the_ids_and_cuts_no_character() {
+    // A tokenizer the reference runs without a cut in characters still has the model's longest input, which a query
+    // longer than it does not pass.
+    let limits = Limits { max_tokens: Some(2), chars_per_token: 0, drop_unk: false };
+    assert_eq!(limits.max_chars(), None);
+    let text = "x".repeat(100);
+    assert_eq!(limits.char_cut(&text), (text.as_str(), false));
+    let mut counter = Counter::new(limits, UNK);
+    assert_eq!(counter.offer(5), Offer::Keep);
+    assert_eq!(counter.offer(UNK), Offer::Keep);
+    assert_eq!(counter.offer(6), Offer::Full);
+    assert!(counter.is_full());
+}
+
+#[test]
 fn the_cap_counts_the_unknown_token_before_it_is_dropped() {
     let mut counter = Counter::new(capped(3, 1), UNK);
     assert_eq!(counter.offer(UNK), Offer::Drop);
@@ -59,12 +74,14 @@ fn without_a_cap_every_id_is_kept_and_the_unknown_token_too() {
 }
 
 #[test]
-fn the_median_is_the_length_at_half_the_count() {
-    let pieces: [&[u8]; 4] = [b"a", b"bbb", b"cc", b"dddd"];
-    assert_eq!(median_piece_bytes(pieces.into_iter()), 3);
-    let pieces: [&[u8]; 3] = [b"a", "é".as_bytes(), b"ccc"];
-    assert_eq!(median_piece_bytes(pieces.into_iter()), 2);
-    assert_eq!(median_piece_bytes(std::iter::empty()), 1);
+fn the_median_is_the_length_in_characters_at_half_the_count() {
+    let pieces = ["a", "bbb", "cc", "dddd"];
+    assert_eq!(median_piece_chars(pieces.into_iter()), 3);
+    // «é» and «▁» are one character each, of two and three bytes: the reference counts characters, which gives 7 and
+    // not the 11 bytes of the multilingual Unigram vocabulary of the list.
+    let pieces = ["a", "é", "▁c", "▁dd", "eee"];
+    assert_eq!(median_piece_chars(pieces.into_iter()), 2);
+    assert_eq!(median_piece_chars(std::iter::empty()), 1);
 }
 
 #[test]

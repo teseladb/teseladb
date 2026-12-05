@@ -114,8 +114,17 @@ pub struct ModelData {
     pub charsmap: Vec<u8>,
 }
 
-/// One model record.
-pub fn read_model(r: &mut Reader<'_>) -> ModelData {
+/// A model record read without its pieces, which [`Pending::keep`] reads: where each piece lies in the bytes.
+pub struct Pending<'a> {
+    data: ModelData,
+    bytes: &'a [u8],
+    /// Each piece's id and where its record starts.
+    pieces_at: Vec<(u32, usize)>,
+}
+
+/// One model record, its pieces not read yet: under Miri, which interprets every byte, a test reads only the pieces
+/// its texts use.
+pub fn read_model_pending<'a>(r: &mut Reader<'a>) -> Pending<'a> {
     let name = r.string();
     let kind = r.u32();
     assert!(kind == KIND_WORDPIECE || kind == KIND_UNIGRAM, "{name}: algorithm {kind}");
@@ -126,24 +135,54 @@ pub fn read_model(r: &mut Reader<'_>) -> ModelData {
     let limits =
         Limits { max_tokens: (max_tokens > 0).then_some(max_tokens), chars_per_token, drop_unk };
     let added = (0..r.u32()).map(|_| (r.string(), r.u32())).collect();
-    let pieces = (0..r.u32())
-        .map(|_| {
-            let id = r.u32();
-            let score = r.f64();
-            (r.blob().to_vec(), id, score)
-        })
-        .collect();
+    let count = r.u32() as usize;
+    // Each piece is its id, its score and its blob: 16 bytes and the piece. Read with plain indexing, which under Miri
+    // costs a fraction of the reader's calls.
+    let le32 = |b: &[u8], at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+    let mut pieces_at = Vec::with_capacity(count);
+    let mut at = r.at;
+    for _ in 0..count {
+        pieces_at.push((le32(r.bytes, at), at));
+        at += 16 + le32(r.bytes, at + 12) as usize;
+    }
+    r.at = at;
     let min_score = r.f64();
     let charsmap = r.blob().to_vec();
-    ModelData {
+    let data = ModelData {
         name,
         unigram: kind == KIND_UNIGRAM,
         unk_id,
         limits,
         added,
-        pieces,
+        pieces: Vec::new(),
         min_score,
         charsmap,
+    };
+    Pending { data, bytes: r.bytes, pieces_at }
+}
+
+impl Pending<'_> {
+    /// The record's name.
+    pub fn name(&self) -> &str {
+        &self.data.name
+    }
+
+    /// The unknown token's id.
+    pub fn unk_id(&self) -> u32 {
+        self.data.unk_id
+    }
+
+    /// The model with the pieces whose id `keep` keeps.
+    pub fn keep(mut self, keep: impl Fn(u32) -> bool) -> ModelData {
+        let mut r = Reader::new(self.bytes);
+        for &(id, at) in &self.pieces_at {
+            if keep(id) {
+                r.at = at + 4;
+                let score = r.f64();
+                self.data.pieces.push((r.blob().to_vec(), id, score));
+            }
+        }
+        self.data
     }
 }
 

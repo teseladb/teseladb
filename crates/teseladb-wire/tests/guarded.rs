@@ -253,6 +253,7 @@ fn statement() -> teseladb_wire::commands::sql::SqlJob {
         introspection: None,
         interrupt: None,
         searcher: None,
+        passages: None,
     }
 }
 

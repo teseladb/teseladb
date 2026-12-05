@@ -920,6 +920,14 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.call(|b| b.embed_query(&ask))
     }
 
+    fn embed_documents(
+        &mut self,
+        pins: &[teseladb_meta::indexes::SearchModelPin],
+        apply: &mut crate::commands::ApplyEmbedded<'_>,
+    ) -> Result<(), CommandError> {
+        self.call(|b| b.embed_documents(pins, apply))
+    }
+
     fn voters(&mut self, start: &[u8], end: &[u8]) -> Result<usize, CommandError> {
         self.call(|b| b.voters(start, end))
     }
@@ -1300,6 +1308,10 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
 
     fn sql_searcher(&mut self) -> Option<Box<dyn teseladb_sql::table_search::TableSearcher>> {
         self.inner.sql_searcher()
+    }
+
+    fn sql_passage_models(&mut self) -> Option<Box<dyn teseladb_sql::table_chunks::PassageModels>> {
+        self.inner.sql_passage_models()
     }
 
     fn sql_frames(&mut self) -> bool {

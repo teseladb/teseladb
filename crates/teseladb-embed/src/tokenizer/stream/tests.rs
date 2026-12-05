@@ -86,7 +86,7 @@ fn a_stream_parked_and_resumed_after_each_step_gives_the_same_ids() {
         let data = load(name);
         let added = data.added_tokens();
         let tokenizer = data.tokenizer(&added);
-        for case in data.run_cases() {
+        for case in data.run_cases().step_by(CASE_STEP) {
             let mut whole = Vec::new();
             let summary = tokenizer.encode(&case.text, &mut scratch, &mut whole);
             let mut ids = Vec::new();
@@ -158,7 +158,8 @@ fn only_the_word_in_progress_is_kept_between_steps() {
 
 #[test]
 fn a_steady_stream_reuses_its_memory() {
-    for name in FILES {
+    // Under Miri one Unigram and one WordPiece model.
+    for name in FILES.into_iter().take(if cfg!(miri) { 2 } else { FILES.len() }) {
         let data = load(name);
         let added = data.added_tokens();
         let tokenizer = data.tokenizer(&added);

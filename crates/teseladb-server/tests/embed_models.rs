@@ -4,9 +4,8 @@
 //! goes on from the `nextOffset` of the answer; the last portion checks the whole file. The weights live in a system
 //! collection, and each node keeps its own copy in its data directory under the file's SHA-256, made again from the
 //! collection when it is missing or damaged; a model is `READY` only once every node has its whole copy. A drop of a
-//! model an index pins is refused: no index can pin a model while the binary runs no chunker
-//! (`embed_catalog::chunker_version`), so that case runs in the tests of `teseladb-wire` (`embedding_models.rs`),
-//! with the catalog's pins set by hand.
+//! model an index pins is refused; that case runs in the tests of `teseladb-wire` (`embedding_models.rs`), with the
+//! catalog's pins set by hand.
 
 #[cfg(target_os = "linux")]
 #[path = "common/mod.rs"]
@@ -24,6 +23,12 @@ use std::time::{Duration, Instant};
 use teseladb_bson::{Document, Value};
 #[cfg(target_os = "linux")]
 use teseladb_embed::executor;
+#[cfg(target_os = "linux")]
+use teseladb_embed::tokenizer::normalize::BertNormalizer;
+#[cfg(target_os = "linux")]
+use teseladb_embed::tokenizer::settings::{Common, TokenizerSettings};
+#[cfg(target_os = "linux")]
+use teseladb_embed::tokenizer::vocab::build;
 #[cfg(target_os = "linux")]
 use teseladb_embed::weights::descriptor::{
     Descriptor, Kind, Level, ParamValue, Parameter, Pooling, TokenizerKind,
@@ -154,7 +159,10 @@ fn static_file_with(
         level: Level::Static,
         kind: Kind::Embedding,
         executor: executor::STATIC_NAME,
-        architecture: vec![Parameter { key: executor::PARAM_SCALE, value: ParamValue::Float(0.5) }],
+        architecture: [Parameter { key: executor::PARAM_SCALE, value: ParamValue::Float(0.5) }]
+            .into_iter()
+            .chain(wordpiece_settings().parameters())
+            .collect(),
         dimensions: 4,
         matryoshka_dimensions: vec![],
         tokenizer: tokenizer.0,
@@ -170,6 +178,7 @@ fn static_file_with(
     let rows = usize::try_from(ROWS).unwrap();
     let embeddings: Vec<u8> = (0..rows * 4).map(|i| (i as u8).wrapping_add(salt)).collect();
     let weights = vec![1u8; rows];
+    let vocab = build(&PIECES).unwrap();
     let tensors = [
         TensorData {
             name: executor::TENSOR_EMBEDDINGS,
@@ -186,11 +195,32 @@ fn static_file_with(
         TensorData {
             name: executor::TENSOR_VOCABULARY,
             dtype: DType::U8,
-            shape: &[5],
-            bytes: b"abcde",
+            shape: &[vocab.len() as u64],
+            bytes: &vocab,
+        },
+        TensorData {
+            name: executor::TENSOR_ADDED_TOKENS,
+            dtype: DType::U8,
+            shape: &[0],
+            bytes: &[],
         },
     ];
     write_model(&descriptor, &[], &tensors).unwrap()
+}
+
+/// The pieces of the test models' vocabulary, each a row of the table.
+#[cfg(target_os = "linux")]
+const PIECES: [(&[u8], u32); 3] = [(b"[UNK]", 0), (b"gato", 1), (b"negro", 2)];
+
+/// The settings of the BERT tokenizers of the list, with the first row as the unknown token.
+#[cfg(target_os = "linux")]
+fn wordpiece_settings() -> TokenizerSettings<'static> {
+    TokenizerSettings::WordPiece {
+        common: Common { unknown_id: 0, chars_per_token: 0, drop_unknown: false },
+        normalizer: BertNormalizer::BERT,
+        continuation_prefix: "##",
+        max_word_chars: 100,
+    }
 }
 
 /// A model file of the executor `graph`, which a node without it cannot run.

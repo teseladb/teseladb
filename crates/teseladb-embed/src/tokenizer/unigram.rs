@@ -78,6 +78,11 @@ impl<'a> Scores<'a> {
         Some(f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
     }
 
+    /// The lowest score, which [`Unigram::with_min_score`] takes; read once when the model is loaded.
+    pub fn min(&self) -> f64 {
+        self.iter().fold(f64::INFINITY, f64::min)
+    }
+
     fn iter(&self) -> impl Iterator<Item = f64> + '_ {
         self.bytes.as_chunks::<SCORE>().0.iter().map(|b| f64::from_le_bytes(*b))
     }
@@ -123,8 +128,7 @@ impl Lattice {
 impl<'a> Unigram<'a> {
     /// The model of `vocab` and `scores`, with `unk_id` as the unknown token; the lowest score is read once here.
     pub fn new(vocab: Vocab<'a>, scores: Scores<'a>, unk_id: u32) -> Result<Self, UnigramError> {
-        let min = scores.iter().fold(f64::INFINITY, f64::min);
-        Self::with_min_score(vocab, scores, unk_id, min)
+        Self::with_min_score(vocab, scores, unk_id, scores.min())
     }
 
     /// The model with the lowest score given, as the model file can hold it once computed at conversion; it must be

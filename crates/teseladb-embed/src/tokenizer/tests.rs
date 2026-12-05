@@ -80,8 +80,9 @@ pub(crate) struct Data {
     pub unk_id: u32,
     pub limits: Limits,
     pub added: Vec<(String, u32)>,
-    /// The pieces of the vocabulary, with their ids.
-    pieces: Vec<(Vec<u8>, u32)>,
+    /// The pieces of the vocabulary: bytes, id and score (0 in a WordPiece file). Natively every piece the file
+    /// carries; under Miri those that [`read`] keeps.
+    pub pieces: Vec<(Vec<u8>, u32, f64)>,
     /// The vocabulary, built from `pieces` by the first test that tokenizes: the tests that only read the cases or
     /// the charsmap do not pay for it, which under Miri takes seconds.
     vocab: OnceLock<Vec<u8>>,
@@ -124,7 +125,7 @@ impl<'a> Reader<'a> {
 
 /// The charsmap blob of the original's format from (key, replacement) entries: the trie's size in bytes, its units
 /// and the NUL-terminated replacements, which the units point into.
-pub(super) fn charsmap_blob(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+pub(crate) fn charsmap_blob(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     let mut normalized = Vec::new();
     let mut keys = Vec::with_capacity(entries.len());
     for (key, replacement) in entries {
@@ -177,7 +178,7 @@ fn read(name: &str, bytes: &[u8]) -> Data {
         let score = r.f64();
         let piece = r.bytes().to_vec();
         scores.push((id, score));
-        entries.push((piece, id));
+        entries.push((piece, id, score));
     }
     let charsmap: Vec<(Vec<u8>, Vec<u8>)> =
         (0..r.u32()).map(|_| (r.bytes().to_vec(), r.bytes().to_vec())).collect();
@@ -193,14 +194,18 @@ fn read(name: &str, bytes: &[u8]) -> Data {
         .collect();
     assert_eq!(r.at, bytes.len(), "{name}: bytes left over");
     // Under Miri, where building the trie takes seconds per hundred pieces, the vocabulary holds the unknown token and
-    // the pieces the reference gives the file's texts. Their answers do not change: WordPiece takes at each step the
-    // longest piece that matches, which is one of those, and Unigram's best cut is made of them.
+    // the pieces the reference gives the file's texts, plus a piece of the lowest score, so that a table built from
+    // the kept pieces (the model-file tests) has the same lowest score. Their answers do not change: WordPiece takes
+    // at each step the longest piece that matches, which is one of those, and Unigram's best cut is made of them.
     let given: BTreeSet<u32> = cases.iter().flat_map(|c| c.ids.iter().copied()).collect();
+    let min_score = scores.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
+    let lowest = entries.iter().find(|e| e.2 == min_score).map(|e| e.1);
     let pieces = entries
         .into_iter()
-        .filter(|(_, id)| !cfg!(miri) || *id == unk_id || given.contains(id))
+        .filter(|(_, id, _)| {
+            !cfg!(miri) || *id == unk_id || given.contains(id) || Some(*id) == lowest
+        })
         .collect();
-    let min_score = scores.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
     let scores = scores_bytes(&scores);
     let vocab = OnceLock::new();
     Data { unigram, unk_id, limits, added, pieces, vocab, scores, min_score, charsmap, cases }
@@ -218,7 +223,7 @@ impl Data {
     pub(crate) fn tokenizer<'d>(&'d self, added: &'d [AddedToken<'d>]) -> Tokenizer<'d> {
         let bytes = self.vocab.get_or_init(|| {
             let keys: Vec<(&[u8], u32)> =
-                self.pieces.iter().map(|(p, id)| (p.as_slice(), *id)).collect();
+                self.pieces.iter().map(|(p, id, _)| (p.as_slice(), *id)).collect();
             build(&keys).unwrap()
         });
         let vocab = Vocab::from_bytes(bytes).unwrap();
@@ -256,7 +261,7 @@ impl Data {
     /// The cases the tokenizing tests run: all of them, and under Miri, which interprets every byte, one in
     /// [`MIRI_CASE_STEP`] of those of at most [`MIRI_TEXT_BYTES`] bytes. The tokenizer has no unsafe code; Miri is in
     /// the gates for the kernels.
-    pub(super) fn run_cases(&self) -> impl Iterator<Item = &Case> {
+    pub(crate) fn run_cases(&self) -> impl Iterator<Item = &Case> {
         self.cases
             .iter()
             .filter(|c| !cfg!(miri) || c.text.len() <= MIRI_TEXT_BYTES)

@@ -173,6 +173,9 @@ pub struct SqlJob {
     /// What runs its search functions on the node (026 FR-054, FR-055); `None` for a backend without one, whose
     /// statements refuse them.
     pub searcher: Option<Box<dyn teseladb_sql::table_search::TableSearcher>>,
+    /// The models its `chunks()` counts with (026 FR-057); `None` for a backend without them, whose statements
+    /// refuse the function.
+    pub passages: Option<Box<dyn teseladb_sql::table_chunks::PassageModels>>,
 }
 
 /// What the `explain` command asks of a statement (FR-037, FR-039).
@@ -737,6 +740,7 @@ fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandE
             Box::new(search::Authorized { inner, privileges: privileges.clone() })
                 as Box<dyn teseladb_sql::table_search::TableSearcher>
         }),
+        passages: ctx.backend.sql_passage_models(),
     })
 }
 

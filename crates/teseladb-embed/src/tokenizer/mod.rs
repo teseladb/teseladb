@@ -7,6 +7,7 @@
 //! - [`wordpiece`] and [`unigram`], the two algorithms of the level-1 list (026 T067).
 //! - [`added`], the special tokens found in the raw text, and [`stream`], the tokenizer run in steps (026 T068).
 //! - [`max_length`], the cut to the model's maximum length and the count of cut texts (026 T069).
+//! - [`settings`], the scalar settings of a static model's tokenizer as its model file holds them.
 
 use crate::weights::descriptor::TokenizerKind;
 
@@ -24,6 +25,7 @@ pub mod added;
 pub mod grapheme;
 pub mod max_length;
 pub mod normalize;
+pub mod settings;
 pub mod stream;
 #[rustfmt::skip]
 pub mod tables;

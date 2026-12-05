@@ -8,7 +8,9 @@
 //! models (`u32`) and, per model, its record ([`super::model_data`]), the byte length of its ids (`u32`) and, per
 //! text, `2 × ids + cut` and the ids, as unsigned LEB128.
 
-use super::model_data::{ModelData, Reader, read_model};
+use std::sync::OnceLock;
+
+use super::model_data::{ModelData, Reader, read_model_pending};
 use super::texts::texts;
 
 /// The file, built in.
@@ -48,7 +50,21 @@ pub struct ReferenceFile {
 }
 
 /// Reads the file with the answers to the first `texts` texts of each model (all of them if it has fewer).
-pub fn read(texts: usize) -> ReferenceFile {
+///
+/// Natively each model has every piece of its record. Under Miri, where reading the 87,000 pieces of the four records
+/// takes longer than the whole gate, each model keeps the pieces whose ids the answers read give and its unknown
+/// token. Their ids do not change: WordPiece takes at each step the longest piece that matches, which is one of
+/// those, and Unigram's best cut is made of them (the record carries the lowest score of the whole vocabulary).
+///
+/// A test program reads the file once, with the count of texts of its first call, which every call names.
+pub fn read(texts: usize) -> &'static ReferenceFile {
+    static FILE: OnceLock<(usize, ReferenceFile)> = OnceLock::new();
+    let (read, file) = FILE.get_or_init(|| (texts, read_file(texts)));
+    assert_eq!(*read, texts, "a test program reads one count of texts");
+    file
+}
+
+fn read_file(texts: usize) -> ReferenceFile {
     let mut r = Reader::new(DATA);
     assert_eq!(r.take(4), MAGIC);
     assert_eq!(r.u32(), VERSION);
@@ -57,7 +73,7 @@ pub fn read(texts: usize) -> ReferenceFile {
     let texts_digest: [u8; 32] = r.take(32).try_into().unwrap();
     let models = (0..r.u32())
         .map(|_| {
-            let data = read_model(&mut r);
+            let pending = read_model_pending(&mut r);
             let len = r.u32() as usize;
             let mut section = Reader::new(r.take(len));
             let mut answers = Vec::new();
@@ -66,7 +82,20 @@ pub fn read(texts: usize) -> ReferenceFile {
                 let ids = (0..head / 2).map(|_| section.varint() as u32).collect();
                 answers.push(Answer { ids, cut: head % 2 == 1 });
             }
-            assert!(texts < count || section.at_end(), "{}: bytes left in the ids", data.name);
+            assert!(texts < count || section.at_end(), "{}: bytes left in the ids", pending.name());
+            let data = match cfg!(miri) {
+                true => {
+                    // A flag per id: one lookup per piece, where a set costs Miri a walk of its tree.
+                    let ids = answers.iter().flat_map(|a| a.ids.iter().copied());
+                    let used: Vec<u32> = ids.chain([pending.unk_id()]).collect();
+                    let mut kept = vec![false; used.iter().max().map_or(0, |m| *m as usize + 1)];
+                    for id in used {
+                        kept[id as usize] = true;
+                    }
+                    pending.keep(|id| kept.get(id as usize).copied().unwrap_or(false))
+                }
+                false => pending.keep(|_| true),
+            };
             ReferenceModel { data, answers }
         })
         .collect();

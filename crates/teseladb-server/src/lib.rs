@@ -114,6 +114,7 @@ pub mod sql_filter_trace;
 pub mod sql_filters;
 pub mod sql_fragments;
 pub mod sql_host;
+pub mod sql_passages;
 pub mod sql_released;
 pub mod sql_stage;
 pub mod sts_client;

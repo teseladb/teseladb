@@ -2,12 +2,17 @@
 //! defines and the check of its parameters (`contracts/model-catalog.md`, «Ejecutores»; 026 FR-011, FR-119).
 //!
 //! `static` runs the sum of rows of `contracts/static-model.md`: its tensors are the int8 table of rows per token, the
-//! weight of each token and the indexed vocabulary, and its one parameter is the scale of the table. `graph` runs the
+//! weight of each token and the indexed vocabulary, and its parameter is the scale of the table. A node embeds
+//! queries and documents with the file alone, so the file also carries the rest of its tokenizer: the Unigram scores
+//! and character map of a Unigram tokenizer, the added tokens of either, and the scalar settings of each kind in
+//! `architecture` under `tokenizer.*`. A file without one of them, or with one its tokenizer does not have, is refused.
+//! `graph` runs the
 //! graph of operators of the file between the native input and output steps of `contracts/encoder.md`: its tensors
 //! are the vocabulary and the weights of the graph, named `graph/…` and referenced by index from the graph section,
 //! and its parameters are those of `contracts/encoder.md`. Adding an executor is adding a variant here with its code.
 
-use crate::weights::descriptor::{Descriptor, Kind, Level, ParamValue};
+use crate::tokenizer::settings::ascii_mask;
+use crate::weights::descriptor::{Descriptor, Kind, Level, ParamValue, TokenizerKind};
 use crate::weights::format::DType;
 use crate::weights::model_file::{Entry, ModelFileError};
 
@@ -37,6 +42,30 @@ pub const PARAM_OPERATOR_SET: &str = "operatorSet";
 /// Bound of the memory of the prepared model.
 pub const PARAM_MEMORY_BYTES: &str = "memoryBytes";
 
+/// Id of the unknown token of a static model's tokenizer.
+pub const PARAM_TOKENIZER_UNKNOWN_ID: &str = "tokenizer.unknownId";
+/// Characters per token of the cut before tokenizing (the median length in characters of the pieces), 0 for a tokenizer
+/// without a cap.
+pub const PARAM_TOKENIZER_CHARS_PER_TOKEN: &str = "tokenizer.charsPerToken";
+/// Whether the unknown token is dropped from the ids (1) or kept (0).
+pub const PARAM_TOKENIZER_DROP_UNKNOWN: &str = "tokenizer.dropUnknown";
+/// WordPiece: lowercase (1) or not (0).
+pub const PARAM_TOKENIZER_LOWERCASE: &str = "tokenizer.lowercase";
+/// WordPiece: strip the accents (1) or not (0), the value the original's unset switch resolves to.
+pub const PARAM_TOKENIZER_STRIP_ACCENTS: &str = "tokenizer.stripAccents";
+/// WordPiece: clean the text of control characters (1) or not (0).
+pub const PARAM_TOKENIZER_CLEAN_TEXT: &str = "tokenizer.cleanText";
+/// WordPiece: space the CJK ideographs apart (1) or not (0).
+pub const PARAM_TOKENIZER_CHINESE_CHARS: &str = "tokenizer.handleChineseChars";
+/// WordPiece: the prefix of a piece that continues a word.
+pub const PARAM_TOKENIZER_CONTINUATION_PREFIX: &str = "tokenizer.continuationPrefix";
+/// WordPiece: the longest word in characters; a longer one is the unknown token.
+pub const PARAM_TOKENIZER_MAX_WORD_CHARS: &str = "tokenizer.maxWordChars";
+/// Unigram: the ASCII characters that get a space on each side, each once.
+pub const PARAM_TOKENIZER_SPACED_ASCII: &str = "tokenizer.spacedAscii";
+/// Unigram: fold each run of white space into one space and strip the ends (1) or not (0).
+pub const PARAM_TOKENIZER_COLLAPSE_WHITESPACE: &str = "tokenizer.collapseWhitespace";
+
 /// The score of a cross encoder as the graph gives it.
 pub const ACTIVATION_IDENTITY: &str = "identity";
 /// The score of a cross encoder through the logistic function.
@@ -48,6 +77,12 @@ pub const TENSOR_EMBEDDINGS: &str = "embeddings";
 pub const TENSOR_TOKEN_WEIGHTS: &str = "token_weights";
 /// The vocabulary as the search structure the tokenizer reads in place: `[bytes]`.
 pub const TENSOR_VOCABULARY: &str = "vocabulary";
+/// The score of each Unigram piece, in the order of the ids: `[vocabulary]` of f64.
+pub const TENSOR_UNIGRAM_SCORES: &str = "unigram_scores";
+/// The precompiled character map of a Unigram tokenizer's normalizer, as the original has it; empty without one.
+pub const TENSOR_CHARSMAP: &str = "charsmap";
+/// The added tokens of the tokenizer, each with its id and its flags; empty without any.
+pub const TENSOR_ADDED_TOKENS: &str = "added_tokens";
 /// Prefix of the names of the weights of a graph.
 pub const GRAPH_WEIGHT_PREFIX: &str = "graph/";
 
@@ -78,7 +113,41 @@ const STATIC_TENSORS: &[TensorSpec] = &[
 const GRAPH_TENSORS: &[TensorSpec] =
     &[TensorSpec { name: TENSOR_VOCABULARY, dtype: DType::U8, rank: 1 }];
 
+const ADDED_TOKENS: TensorSpec =
+    TensorSpec { name: TENSOR_ADDED_TOKENS, dtype: DType::U8, rank: 1 };
+const WORDPIECE_TENSORS: &[TensorSpec] = &[ADDED_TOKENS];
+const UNIGRAM_TENSORS: &[TensorSpec] = &[
+    TensorSpec { name: TENSOR_UNIGRAM_SCORES, dtype: DType::F64, rank: 1 },
+    TensorSpec { name: TENSOR_CHARSMAP, dtype: DType::U8, rank: 1 },
+    ADDED_TOKENS,
+];
+
 const STATIC_PARAMETERS: &[&str] = &[PARAM_SCALE];
+
+/// The settings every tokenizer of a static model has.
+const TOKENIZER_PARAMETERS: [&str; 3] =
+    [PARAM_TOKENIZER_UNKNOWN_ID, PARAM_TOKENIZER_CHARS_PER_TOKEN, PARAM_TOKENIZER_DROP_UNKNOWN];
+/// The switches of the BERT normalizer of a WordPiece tokenizer, each 0 or 1.
+const WORDPIECE_SWITCHES: [&str; 4] = [
+    PARAM_TOKENIZER_LOWERCASE,
+    PARAM_TOKENIZER_STRIP_ACCENTS,
+    PARAM_TOKENIZER_CLEAN_TEXT,
+    PARAM_TOKENIZER_CHINESE_CHARS,
+];
+const WORDPIECE_PARAMETERS: &[&str] = &[
+    PARAM_TOKENIZER_LOWERCASE,
+    PARAM_TOKENIZER_STRIP_ACCENTS,
+    PARAM_TOKENIZER_CLEAN_TEXT,
+    PARAM_TOKENIZER_CHINESE_CHARS,
+    PARAM_TOKENIZER_CONTINUATION_PREFIX,
+    PARAM_TOKENIZER_MAX_WORD_CHARS,
+];
+const UNIGRAM_PARAMETERS: &[&str] =
+    &[PARAM_TOKENIZER_SPACED_ASCII, PARAM_TOKENIZER_COLLAPSE_WHITESPACE];
+
+/// Most characters per token of the cut before tokenizing: the median length of a piece, well under this in every
+/// vocabulary.
+pub const MAX_CHARS_PER_TOKEN: u64 = 64;
 
 const GRAPH_PARAMETERS: &[&str] = &[
     PARAM_INPUT_IDS,
@@ -156,6 +225,38 @@ impl Executor {
         }
     }
 
+    /// The tensors of a tokenizer of `kind` in a file of this executor, beside [`Executor::tensors`]: a static model
+    /// carries what its tokenizer needs to cut like the original, a graph model none.
+    #[must_use]
+    pub const fn tokenizer_tensors(self, kind: TokenizerKind) -> &'static [TensorSpec] {
+        match (self, kind) {
+            (Executor::Static, TokenizerKind::WordPiece) => WORDPIECE_TENSORS,
+            (Executor::Static, TokenizerKind::Unigram) => UNIGRAM_TENSORS,
+            (Executor::Static, TokenizerKind::Bpe) | (Executor::Graph, _) => &[],
+        }
+    }
+
+    /// The settings of `architecture` of a tokenizer of `kind` in a file of this executor, beside
+    /// [`Executor::parameters`].
+    #[must_use]
+    pub fn tokenizer_parameters(self, kind: TokenizerKind) -> Vec<&'static str> {
+        let own: &[&str] = match (self, kind) {
+            (Executor::Static, TokenizerKind::WordPiece) => WORDPIECE_PARAMETERS,
+            (Executor::Static, TokenizerKind::Unigram) => UNIGRAM_PARAMETERS,
+            (Executor::Static, TokenizerKind::Bpe) | (Executor::Graph, _) => return Vec::new(),
+        };
+        TOKENIZER_PARAMETERS.iter().chain(own).copied().collect()
+    }
+
+    /// Whether this executor runs a tokenizer of `kind`.
+    #[must_use]
+    pub const fn runs_tokenizer(self, kind: TokenizerKind) -> bool {
+        match self {
+            Executor::Static => !matches!(kind, TokenizerKind::Bpe),
+            Executor::Graph => true,
+        }
+    }
+
     /// Longest maximum length of its models.
     #[must_use]
     pub const fn max_tokens(self) -> u32 {
@@ -181,6 +282,12 @@ impl Executor {
         if !self.kinds().contains(&d.kind) {
             return Err(ModelFileError::KindNotRun { executor: self.name(), kind: d.kind.code() });
         }
+        if !self.runs_tokenizer(d.tokenizer) {
+            return Err(ModelFileError::TokenizerNotRun {
+                executor: self.name(),
+                tokenizer: d.tokenizer.code(),
+            });
+        }
         match (self, graph.is_empty()) {
             (Executor::Static, false) => return Err(ModelFileError::GraphSectionUnexpected),
             (Executor::Graph, true) => return Err(ModelFileError::GraphSectionMissing),
@@ -190,7 +297,7 @@ impl Executor {
             return Err(ModelFileError::MaxTokensOutOfRange(d.max_tokens));
         }
         self.check_parameters(d)?;
-        self.check_tensor_set(tensors)?;
+        self.check_tensor_set(d, tensors)?;
         match self {
             Executor::Static => check_static_shapes(d, tensors),
             Executor::Graph => Ok(()),
@@ -199,8 +306,9 @@ impl Executor {
 
     fn check_parameters(self, d: &Descriptor<'_>) -> Result<(), ModelFileError> {
         let cross_encoder = d.kind == Kind::CrossEncoder;
+        let tokenizer = self.tokenizer_parameters(d.tokenizer);
         for p in &d.architecture {
-            let read = self.parameters().contains(&p.key)
+            let read = (self.parameters().contains(&p.key) || tokenizer.contains(&p.key))
                 && (p.key != PARAM_SCORE_ACTIVATION || cross_encoder);
             if !read {
                 return Err(ModelFileError::UnexpectedParameter(p.key.to_owned()));
@@ -212,6 +320,7 @@ impl Executor {
                 if !scale.is_some_and(|s| s.is_finite() && s > 0.0) {
                     return Err(ModelFileError::InvalidParameter(PARAM_SCALE));
                 }
+                check_static_tokenizer(d)?;
             }
             Executor::Graph => {
                 for key in [PARAM_INPUT_IDS, PARAM_ATTENTION_MASK, PARAM_OUTPUT] {
@@ -246,9 +355,14 @@ impl Executor {
     }
 
     /// Every tensor is one the executor defines, with its type and rank, and none it needs is missing.
-    fn check_tensor_set(self, tensors: &[Entry<'_>]) -> Result<(), ModelFileError> {
+    fn check_tensor_set(
+        self,
+        d: &Descriptor<'_>,
+        tensors: &[Entry<'_>],
+    ) -> Result<(), ModelFileError> {
+        let specs = || self.tensors().iter().chain(self.tokenizer_tensors(d.tokenizer));
         for t in tensors {
-            match self.tensors().iter().find(|s| s.name == t.name) {
+            match specs().find(|s| s.name == t.name) {
                 Some(spec) => {
                     if t.dtype != spec.dtype {
                         return Err(ModelFileError::TensorTypeMismatch(spec.name));
@@ -261,7 +375,7 @@ impl Executor {
                 None => return Err(ModelFileError::UnexpectedTensor(t.name.to_owned())),
             }
         }
-        for spec in self.tensors() {
+        for spec in specs() {
             if !tensors.iter().any(|t| t.name == spec.name) {
                 return Err(ModelFileError::MissingTensor(spec.name));
             }
@@ -298,7 +412,64 @@ fn check_static_shapes(d: &Descriptor<'_>, tensors: &[Entry<'_>]) -> Result<(), 
     if dims(TENSOR_TOKEN_WEIGHTS)? != [rows] {
         return Err(ModelFileError::TensorShapeMismatch(TENSOR_TOKEN_WEIGHTS));
     }
+    if d.tokenizer == TokenizerKind::Unigram && dims(TENSOR_UNIGRAM_SCORES)? != [rows] {
+        return Err(ModelFileError::TensorShapeMismatch(TENSOR_UNIGRAM_SCORES));
+    }
+    if required_uint(d, PARAM_TOKENIZER_UNKNOWN_ID)? >= rows {
+        return Err(ModelFileError::InvalidParameter(PARAM_TOKENIZER_UNKNOWN_ID));
+    }
     Ok(())
+}
+
+/// The scalar settings of a static model's tokenizer (`contracts/model-catalog.md`, «Tensores de cada ejecutor»):
+/// each of its kind is there with a value of its type and range. The unknown token's id is checked against the rows
+/// with the shapes.
+fn check_static_tokenizer(d: &Descriptor<'_>) -> Result<(), ModelFileError> {
+    required_uint(d, PARAM_TOKENIZER_UNKNOWN_ID)?;
+    required_flag(d, PARAM_TOKENIZER_DROP_UNKNOWN)?;
+    let chars_per_token = required_uint(d, PARAM_TOKENIZER_CHARS_PER_TOKEN)?;
+    // A Unigram tokenizer needs the cut in characters, which bounds its words.
+    let floor = u64::from(d.tokenizer == TokenizerKind::Unigram);
+    if !(floor..=MAX_CHARS_PER_TOKEN).contains(&chars_per_token) {
+        return Err(ModelFileError::InvalidParameter(PARAM_TOKENIZER_CHARS_PER_TOKEN));
+    }
+    match d.tokenizer {
+        TokenizerKind::WordPiece => {
+            for key in WORDPIECE_SWITCHES {
+                required_flag(d, key)?;
+            }
+            required_text(d, PARAM_TOKENIZER_CONTINUATION_PREFIX)?;
+            if required_uint(d, PARAM_TOKENIZER_MAX_WORD_CHARS)? == 0 {
+                return Err(ModelFileError::InvalidParameter(PARAM_TOKENIZER_MAX_WORD_CHARS));
+            }
+        }
+        TokenizerKind::Unigram => {
+            spaced_ascii(d)?;
+            required_flag(d, PARAM_TOKENIZER_COLLAPSE_WHITESPACE)?;
+        }
+        TokenizerKind::Bpe => {}
+    }
+    Ok(())
+}
+
+/// The text of `tokenizer.spacedAscii`, checked: ASCII characters, each at most once.
+///
+/// # Errors
+///
+/// [`ModelFileError::MissingParameter`] or [`ModelFileError::InvalidParameter`].
+pub fn spaced_ascii<'a>(d: &Descriptor<'a>) -> Result<&'a str, ModelFileError> {
+    let invalid = || ModelFileError::InvalidParameter(PARAM_TOKENIZER_SPACED_ASCII);
+    let text = required(d, PARAM_TOKENIZER_SPACED_ASCII)?.as_text().ok_or_else(invalid)?;
+    ascii_mask(text).ok_or_else(invalid)?;
+    Ok(text)
+}
+
+fn required_flag(d: &Descriptor<'_>, key: &'static str) -> Result<bool, ModelFileError> {
+    match required_uint(d, key)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(ModelFileError::InvalidParameter(key)),
+    }
 }
 
 fn required<'a>(d: &Descriptor<'a>, key: &'static str) -> Result<ParamValue<'a>, ModelFileError> {

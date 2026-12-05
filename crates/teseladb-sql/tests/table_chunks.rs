@@ -1,4 +1,4 @@
-//! `chunks(text, strategy [, max_tokens, overlap_tokens])` in `FROM` (026 FR-057, contracts/sql-vector.md): the
+//! `chunks(text, strategy [, max_tokens, overlap_tokens [, model]])` in `FROM` (026 FR-057, contracts/sql-vector.md): the
 //! passages of a text with the chunkers of 026, counted with the tokens of the node's model, as a table of `ordinal`,
 //! `start`, `end` and `text`. The arguments are constants and are checked before any token is counted; a statement
 //! planned without a node has no model and refuses the function. `teseladb-sqltest/slt/chunks.slt` runs here, over a
@@ -8,7 +8,7 @@ use teseladb_columns::account::MemoryAccount;
 use teseladb_columns::array::RecordBatch;
 use teseladb_sql::catalog::{StatementCatalog, TableName};
 use teseladb_sql::session::{Answer, Session};
-use teseladb_sql::table_chunks::{CHUNK_COLUMNS, PassageModel};
+use teseladb_sql::table_chunks::{CHUNK_COLUMNS, PassageModel, PassageModels};
 use teseladb_sql::vars::Vars;
 use teseladb_sqlexec::budget::Budget;
 use teseladb_sqlexec::driver::Driver;
@@ -134,7 +134,8 @@ fn arguments_the_function_does_not_take_fail_before_any_token_is_counted() {
     let catalog = catalog();
     for (sql, error) in [
         ("SELECT * FROM chunks('x')", "1 arguments"),
-        ("SELECT * FROM chunks('x', 'fixed', 16, 0, 1)", "5 arguments"),
+        ("SELECT * FROM chunks('x', 'fixed', 16, 0, 'm', 1)", "6 arguments"),
+        ("SELECT * FROM chunks('x', 'fixed', 16, 0, 1)", "the model is a text"),
         ("SELECT * FROM chunks(1, 'fixed')", "the text is a text"),
         (
             "SELECT * FROM chunks('x', 'paragraph')",
@@ -151,6 +152,71 @@ fn arguments_the_function_does_not_take_fail_before_any_token_is_counted() {
         let got = plan(&catalog, sql).expect_err(sql);
         assert!(got.contains(error), "{sql}: {got}");
     }
+}
+
+/// A model of one token per `per` characters of each word, with a maximum length of `max` tokens.
+struct Chars {
+    per: usize,
+    max: usize,
+}
+
+impl PassageModel for Chars {
+    fn count(&mut self, text: &str) -> usize {
+        text.split_whitespace().map(|w| w.chars().count().div_ceil(self.per)).sum()
+    }
+
+    fn max_tokens(&self) -> Option<usize> {
+        Some(self.max)
+    }
+}
+
+/// The node's models: `wide` counts one token per eight characters, the default one per two; another name is not in
+/// the catalog. The names asked for are kept in `asked`.
+struct Models {
+    wide: Chars,
+    default: Chars,
+    asked: std::rc::Rc<std::cell::RefCell<Vec<Option<String>>>>,
+}
+
+impl PassageModels for Models {
+    fn model(&mut self, name: Option<&str>) -> PlanResult<&mut dyn PassageModel> {
+        self.asked.borrow_mut().push(name.map(str::to_owned));
+        match name {
+            None => Ok(&mut self.default),
+            Some("wide") => Ok(&mut self.wide),
+            Some(other) => Err(SqlError::Plan(format!("embedding model {other} not found"))),
+        }
+    }
+}
+
+/// 026 FR-057: with a fifth argument the tokens are those of the model it names, so the passages are those an index
+/// of that model makes; without it, or with `NULL`, those of the default model; a model the node refuses fails the
+/// statement with the node's error.
+#[test]
+fn the_named_model_counts_the_tokens() {
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let models = Models {
+        wide: Chars { per: 8, max: 64 },
+        default: Chars { per: 2, max: 64 },
+        asked: std::rc::Rc::clone(&asked),
+    };
+    let named = StatementCatalog::new("shop").with_passage_models(Box::new(models));
+    // 40 words of four characters: 40 tokens with the wide model, 80 with the default one, windows of 16 tokens.
+    let text = "repeat('abcd ', 40)";
+    let count = |sql: String| rows(&named, &sql).map(|r| r[0][0].clone());
+    let wide = count(format!("SELECT count(*) FROM chunks({text}, 'fixed', 16, 0, 'wide')"));
+    assert_eq!(wide.as_deref(), Ok("3"));
+    let default = count(format!("SELECT count(*) FROM chunks({text}, 'fixed', 16, 0)"));
+    assert_eq!(default.as_deref(), Ok("5"));
+    let null = count(format!("SELECT count(*) FROM chunks({text}, 'fixed', 16, 0, NULL)"));
+    assert_eq!(null.as_deref(), Ok("5"));
+    let error = plan(&named, "SELECT * FROM chunks('x', 'fixed', 16, 0, 'gone')").unwrap_err();
+    assert!(error.contains("embedding model gone not found"), "{error}");
+    assert!(asked.borrow().contains(&Some("wide".to_owned())));
+    assert!(asked.borrow().contains(&None));
+    // A statement with one model only refuses a call that names one.
+    let error = plan(&catalog(), "SELECT * FROM chunks('x', 'fixed', 16, 0, 'wide')").unwrap_err();
+    assert!(error.contains("without a catalog of models"), "{error}");
 }
 
 #[test]

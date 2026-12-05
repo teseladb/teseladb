@@ -3200,7 +3200,7 @@ mod tests {
         c.run_until(|c| announced(c, 2, &carries));
         c.run_until(|c| in_catalog(c) == Some(ModelState::Ready));
         // 026 T102 (FR-017, FR-030): the search index commands of node 2 check against this catalog, with the pin
-        // of the model at node 2's chunker version, none while its binary runs no chunker.
+        // of the model at node 2's chunker version.
         c.run_until(|c| c.logic(2).group0().and_then(|sm| sm.embedding_models.get(&key)).is_some());
         let (tx, rx) = channel();
         let now = c.now;

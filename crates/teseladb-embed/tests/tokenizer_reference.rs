@@ -33,7 +33,7 @@ fn texts_read() -> usize {
     if cfg!(miri) { MIRI_TEXTS } else { TEXTS }
 }
 
-fn file() -> ReferenceFile {
+fn file() -> &'static ReferenceFile {
     reference::read(texts_read())
 }
 
@@ -71,7 +71,7 @@ fn the_texts_are_the_seeded_ones() {
     if cfg!(miri) {
         assert_eq!(texts(SEED).take(MIRI_TEXTS).count(), MIRI_TEXTS);
     } else {
-        assert!(reference::texts_match(&file, TEXTS));
+        assert!(reference::texts_match(file, TEXTS));
     }
 }
 
@@ -110,20 +110,20 @@ fn matches_the_reference(file: &ReferenceFile, record: &str) {
 
 #[test]
 fn unigram_capped_gives_the_reference_ids() {
-    matches_the_reference(&file(), RECORDS[0]);
+    matches_the_reference(file(), RECORDS[0]);
 }
 
 #[test]
 fn wordpiece_capped_gives_the_reference_ids() {
-    matches_the_reference(&file(), RECORDS[1]);
+    matches_the_reference(file(), RECORDS[1]);
 }
 
 #[test]
 fn wordpiece_multilingual_gives_the_reference_ids() {
-    matches_the_reference(&file(), RECORDS[2]);
+    matches_the_reference(file(), RECORDS[2]);
 }
 
 #[test]
 fn wordpiece_english_gives_the_reference_ids() {
-    matches_the_reference(&file(), RECORDS[3]);
+    matches_the_reference(file(), RECORDS[3]);
 }

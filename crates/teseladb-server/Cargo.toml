@@ -67,6 +67,11 @@ harness = false
 name = "embed_join"
 harness = false
 
+# Its own `main`: the build of an `autoEmbed` index and the search by text on a node in a process of its own (026 T094).
+[[test]]
+name = "embed_build"
+harness = false
+
 # Its own `main`: the loads, lists and drops of embedding models over nodes in processes of their own (026 T083).
 [[test]]
 name = "embed_models"
@@ -336,8 +341,9 @@ teseladb-sql = { path = "../teseladb-sql" }
 teseladb-sqlexec = { path = "../teseladb-sqlexec" }
 teseladb-sqlwire = { path = "../teseladb-sqlwire" }
 teseladb-sqlplan = { path = "../teseladb-sqlplan" }
+# The embedding source the indexer of an `autoEmbed` index takes its jobs from (026 T093).
+teseladb-search = { path = "../teseladb-search" }
 
 [dev-dependencies]
-teseladb-search = { path = "../teseladb-search" }
 teseladb-session = { path = "../teseladb-session" }
 teseladb-sqltest = { path = "../teseladb-sqltest" }

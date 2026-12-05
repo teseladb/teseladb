@@ -141,7 +141,7 @@ fn vectors_match_the_pins(record: &str) {
     assert_eq!(file.seed, SEED);
     assert!(file.count >= TEXTS);
     // The texts are those the reference read (the native run checks all of them; Miri, the generator only).
-    assert!(cfg!(miri) || reference::texts_match(&file, file.count));
+    assert!(cfg!(miri) || reference::texts_match(file, file.count));
     let model = file.models.iter().find(|m| m.data.name == record).unwrap();
     let texts: Vec<String> = texts(SEED).take(count).collect();
     let (_, dims, normalize, scale) = TABLES.into_iter().find(|t| t.0 == record).unwrap();
@@ -187,6 +187,19 @@ const JOB_DIMS: usize = 8;
 /// Token budgets of the job's steps, one per text in turn.
 const JOB_BUDGETS: [u32; 4] = [1, 7, 64, u32::MAX];
 
+/// Values drawn in a run of 509, a prime, under Miri.
+const MIRI_DRAWN: usize = 509;
+
+/// `n` values `draw` gives their index. Under Miri, where drawing the 244,000 values of a table of 30,522 rows takes
+/// minutes, the first [`MIRI_DRAWN`] repeat: the job and the whole text read the same table either way.
+fn drawn<T: Copy>(n: usize, draw: impl Fn(u64) -> T) -> Vec<T> {
+    let run = if cfg!(miri) { n.min(MIRI_DRAWN) } else { n };
+    let first: Vec<T> = (0..run as u64).map(draw).collect();
+    let mut all = first.repeat(n.div_ceil(run.max(1)));
+    all.truncate(n);
+    all
+}
+
 /// 026 T076: the embedding job, run in steps over the real tokenizers with each kernel, gives every text the vector
 /// of its whole ids.
 fn job_matches_the_whole_text(record: &str) {
@@ -201,9 +214,8 @@ fn job_matches_the_whole_text(record: &str) {
     let ids = ids(model, &texts);
     let most = data.pieces.iter().map(|p| p.1).chain(data.added.iter().map(|a| a.1)).max();
     let rows = most.unwrap() as usize + 1;
-    let values: Vec<i8> =
-        (0..(rows * JOB_DIMS) as u64).map(|i| ((splitmix(i) % 255) as i16 - 127) as i8).collect();
-    let weights: Vec<u8> = (0..rows as u64).map(|i| (splitmix(!i) % 256) as u8).collect();
+    let values: Vec<i8> = drawn(rows * JOB_DIMS, |i| ((splitmix(i) % 255) as i16 - 127) as i8);
+    let weights: Vec<u8> = drawn(rows, |i| (splitmix(!i) % 256) as u8);
     let (_, _, normalize, scale) = TABLES.into_iter().find(|t| t.0 == record).unwrap();
     let view = StaticTableView::new(&values, &weights, JOB_DIMS, scale, normalize).unwrap();
     let mut out = Vec::new();

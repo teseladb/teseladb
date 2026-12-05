@@ -221,10 +221,21 @@ mod tests {
             level: Level::Static,
             kind: Kind::Embedding,
             executor: executor::STATIC_NAME,
-            architecture: vec![Parameter {
-                key: executor::PARAM_SCALE,
-                value: ParamValue::Float(0.5),
-            }],
+            architecture: vec![
+                Parameter { key: executor::PARAM_SCALE, value: ParamValue::Float(0.5) },
+                uint(executor::PARAM_TOKENIZER_UNKNOWN_ID, 1),
+                uint(executor::PARAM_TOKENIZER_CHARS_PER_TOKEN, 0),
+                uint(executor::PARAM_TOKENIZER_DROP_UNKNOWN, 0),
+                uint(executor::PARAM_TOKENIZER_LOWERCASE, 1),
+                uint(executor::PARAM_TOKENIZER_STRIP_ACCENTS, 1),
+                uint(executor::PARAM_TOKENIZER_CLEAN_TEXT, 1),
+                uint(executor::PARAM_TOKENIZER_CHINESE_CHARS, 1),
+                Parameter {
+                    key: executor::PARAM_TOKENIZER_CONTINUATION_PREFIX,
+                    value: ParamValue::Text("##"),
+                },
+                uint(executor::PARAM_TOKENIZER_MAX_WORD_CHARS, 100),
+            ],
             dimensions: 4,
             matryoshka_dimensions: vec![2, 4],
             tokenizer: TokenizerKind::WordPiece,
@@ -236,6 +247,28 @@ mod tests {
             document_prefix: "",
             license: "Apache-2.0",
             origin: "test origin at revision 0",
+        }
+    }
+
+    fn uint(key: &'static str, value: u64) -> Parameter<'static> {
+        Parameter { key, value: ParamValue::UInt(value) }
+    }
+
+    fn unigram_descriptor() -> Descriptor<'static> {
+        Descriptor {
+            architecture: vec![
+                Parameter { key: executor::PARAM_SCALE, value: ParamValue::Float(0.5) },
+                uint(executor::PARAM_TOKENIZER_UNKNOWN_ID, 1),
+                uint(executor::PARAM_TOKENIZER_CHARS_PER_TOKEN, 7),
+                uint(executor::PARAM_TOKENIZER_DROP_UNKNOWN, 1),
+                Parameter {
+                    key: executor::PARAM_TOKENIZER_SPACED_ASCII,
+                    value: ParamValue::Text("!,.?"),
+                },
+                uint(executor::PARAM_TOKENIZER_COLLAPSE_WHITESPACE, 1),
+            ],
+            tokenizer: TokenizerKind::Unigram,
+            ..static_descriptor()
         }
     }
 
@@ -284,11 +317,38 @@ mod tests {
     #[test]
     fn writes_the_bytes_the_contract_gives() {
         // The builder of the reader's tests encodes the format on its own: the writer has to give the same bytes.
-        for (raw, descriptor) in
-            [(Raw::static_model(), static_descriptor()), (Raw::graph_model(), graph_descriptor())]
-        {
+        for (raw, descriptor) in [
+            (Raw::static_model(), static_descriptor()),
+            (Raw::unigram_model(), unigram_descriptor()),
+            (Raw::graph_model(), graph_descriptor()),
+        ] {
             let file = write_model(&descriptor, &raw.graph, &tensors_of(&raw)).unwrap();
             assert_eq!(file, raw.build());
+        }
+    }
+
+    #[test]
+    fn a_static_model_with_its_tokenizer_goes_through_the_reader_unchanged() {
+        for (raw, descriptor) in [
+            (Raw::static_model(), static_descriptor()),
+            (Raw::unigram_model(), unigram_descriptor()),
+        ] {
+            let tensors = tensors_of(&raw);
+            let file = write_model(&descriptor, &[], &tensors).unwrap();
+            let model = ModelFile::parse(&file).unwrap();
+            assert_eq!(model.descriptor(), &descriptor);
+            let again: Vec<TensorData<'_>> = model
+                .tensors()
+                .iter()
+                .map(|t| TensorData {
+                    name: t.name(),
+                    dtype: t.dtype(),
+                    shape: t.shape().dims(),
+                    bytes: t.bytes(),
+                })
+                .collect();
+            assert_eq!(again, tensors);
+            assert_eq!(write_model(model.descriptor(), model.graph(), &again).unwrap(), file);
         }
     }
 

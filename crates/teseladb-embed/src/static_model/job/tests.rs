@@ -36,8 +36,36 @@ const UNIGRAM: [(&str, f64); 12] = [
 const HELD_IDS_BOUND: usize = 512;
 /// Dimensions of the test table: odd, so that the kernels' tails run.
 const DIMS: usize = 5;
+/// The job's cap under Miri, in place of [`MAX_TOKENS`].
+const MIRI_CAP: usize = 24;
 /// Budgets of the steps, in tokens: 0 reads as 1.
 const BUDGETS: [u32; 8] = [0, 1, 2, 3, 5, 17, 1000, u32::MAX];
+/// Under Miri, which interprets every byte, one budget in this many of [`BUDGETS`] (0, 3 and 1000) and one text in
+/// this many of [`TEXTS`]; the kernels are the scalar one and the one the build chooses.
+const MIRI_STEP: usize = 3;
+
+/// The budgets the comparisons run: all natively, a spread of them under Miri.
+fn budgets() -> impl Iterator<Item = u32> {
+    BUDGETS.into_iter().step_by(if cfg!(miri) { MIRI_STEP } else { 1 })
+}
+
+/// The texts the comparisons run: all natively, a spread of them under Miri.
+fn texts() -> impl Iterator<Item = &'static str> {
+    TEXTS.into_iter().step_by(if cfg!(miri) { MIRI_STEP } else { 1 })
+}
+
+/// The kernels the comparisons run: every one natively; under Miri the scalar one and the one the build chooses,
+/// the SIMD code that the gate is there for.
+fn kernels() -> Vec<RowSums> {
+    match cfg!(miri) {
+        true => {
+            let mut k = vec![RowSums::scalar(), RowSums::detect()];
+            k.dedup_by_key(|r| r.name());
+            k
+        }
+        false => RowSums::available().into_iter().collect(),
+    }
+}
 /// The texts of the comparisons.
 const TEXTS: [&str; 8] = [
     "hello world",
@@ -121,13 +149,13 @@ fn whole(tokenizer: &Tokenizer<'_>, table: &StaticTableView<'_>, text: &str) -> 
 fn same_with_any_budget(tokenizer: Tokenizer<'_>, rows: usize, normalize: bool) {
     let (values, weights) = table_data(rows);
     let table = StaticTableView::new(&values, &weights, DIMS, 3.5, normalize).unwrap();
-    for kernel in RowSums::available() {
+    for kernel in kernels() {
         let mut job = StaticJob::new(tokenizer, table, kernel);
-        for text in TEXTS {
+        for text in texts() {
             let expected = whole(&tokenizer, &table, text);
             let mut ids = Vec::new();
             tokenizer.encode(text, &mut Scratch::new(), &mut ids);
-            for budget in BUDGETS {
+            for budget in budgets() {
                 let (got, steps) = run(&mut job, text, budget);
                 assert_eq!(got, expected, "{text:?}, budget {budget}, {}", kernel.name());
                 assert_eq!(job.tokens(), ids.len() as u64, "{text:?}, budget {budget}");
@@ -199,7 +227,7 @@ fn the_cut_of_the_tokenizer_is_counted() {
     let (values, weights) = table_data(UNIGRAM.len());
     let table = StaticTableView::new(&values, &weights, DIMS, 1.0, true).unwrap();
     let mut job = StaticJob::new(tokenizer, table, RowSums::detect());
-    for budget in BUDGETS {
+    for budget in budgets() {
         let (got, _) = run(&mut job, "hello world hello world", budget);
         assert_eq!(got, whole(&tokenizer, &table, "hello world hello world"));
         assert_eq!(job.tokens(), 3);
@@ -212,20 +240,22 @@ fn the_cut_of_the_tokenizer_is_counted() {
 #[test]
 fn a_text_past_the_most_tokens_of_the_model_is_cut_there() {
     // The uncapped tokenizers give every id; the job keeps the first MAX_TOKENS, which the accumulators take
-    // without overflowing, and counts the text as cut.
+    // without overflowing, and counts the text as cut. Under Miri the job's cap is lowered to a few hundred tokens:
+    // tokenizing MAX_TOKENS words there takes minutes.
     let vocab = keys(&WORDPIECE);
     let tokenizer = wordpiece(&vocab, &[], Limits::NONE);
     let (values, weights) = table_data(WORDPIECE.len());
     let table = StaticTableView::new(&values, &weights, DIMS, 1.0, true).unwrap();
-    let mut job = StaticJob::new(tokenizer, table, RowSums::detect());
-    let text = "hello ".repeat(MAX_TOKENS + 10);
-    let exact = "hello ".repeat(MAX_TOKENS);
+    let cap = if cfg!(miri) { MIRI_CAP } else { MAX_TOKENS };
+    let mut job = StaticJob::new(tokenizer, table, RowSums::detect()).with_cap(cap);
+    let text = "hello ".repeat(cap + 10);
+    let exact = "hello ".repeat(cap);
     let (got, _) = run(&mut job, &text, 4096);
-    assert_eq!(job.tokens(), MAX_TOKENS as u64);
+    assert_eq!(job.tokens(), cap as u64);
     assert!(job.clipped());
     assert_eq!(got, whole(&tokenizer, &table, &exact));
     run(&mut job, &exact, 4096);
-    assert_eq!(job.tokens(), MAX_TOKENS as u64);
+    assert_eq!(job.tokens(), cap as u64);
     assert!(!job.clipped());
 }
 
@@ -236,10 +266,18 @@ fn the_memory_held_between_steps_does_not_grow_with_the_text() {
     let (values, weights) = table_data(WORDPIECE.len());
     let table = StaticTableView::new(&values, &weights, DIMS, 1.0, true).unwrap();
     let mut job = StaticJob::new(tokenizer, table, RowSums::detect());
-    let long = if cfg!(miri) { 1 << 10 } else { 1 << 20 };
-    // One word without a space, and many short words, read one token per step.
-    for text in ["a".repeat(long), "a aa ".repeat(long / 5)] {
-        run(&mut job, &text, 1);
-        assert!(job.held_ids() <= HELD_IDS_BOUND, "{} ids held", job.held_ids());
+    // One word without a space, and many short words, read one token per step: natively a megabyte of each, whose
+    // ids are far more than the bound. Under Miri, where a megabyte takes hours, a text of a few steps and one four
+    // times as long hold the same.
+    let (word, words) = if cfg!(miri) { (120, 15) } else { (1 << 20, (1 << 20) / 5) };
+    for (short, long) in [
+        ("a".repeat(word), "a".repeat(4 * word)),
+        ("a aa ".repeat(words), "a aa ".repeat(4 * words)),
+    ] {
+        run(&mut job, &short, 1);
+        let held = job.held_ids();
+        run(&mut job, &long, 1);
+        assert_eq!(job.held_ids(), held, "the ids held grew with the text");
+        assert!(held <= HELD_IDS_BOUND, "{held} ids held");
     }
 }

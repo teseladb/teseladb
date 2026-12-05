@@ -2506,6 +2506,15 @@ impl Backend for ServerBackend {
         crate::embed_query::embed(ask, || self.embed_models().map(|v| v.models))
     }
 
+    fn embed_documents(
+        &mut self,
+        pins: &[teseladb_meta::indexes::SearchModelPin],
+        apply: &mut teseladb_wire::commands::ApplyEmbedded<'_>,
+    ) -> Result<(), CommandError> {
+        // On the core that applies the versions, with this process's copies of the pinned models (026 FR-028).
+        crate::search_builder::with_embedder(pins, apply)
+    }
+
     fn embed_models(
         &mut self,
     ) -> Result<teseladb_wire::commands::embedding_models::EmbedModelsView, CommandError> {
@@ -3031,6 +3040,18 @@ impl Backend for ServerBackend {
         reader.read_mark = self.read_mark;
         reader.max_until = self.max_until;
         Some(Box::new(teseladb_wire::commands::sql::scan::BackendRead(reader)))
+    }
+
+    fn sql_passage_models(&mut self) -> Option<Box<dyn teseladb_sql::table_chunks::PassageModels>> {
+        // The catalog of models is read from core 0 at the statement's first `chunks()`, with a backend of the
+        // statement's own and the command's deadline (026 FR-057).
+        let mut catalog = ServerBackend::new(self.h.clone(), self.random());
+        catalog.max_until = self.max_until;
+        Some(Box::new(crate::sql_passages::NodePassages::new(Box::new(move || {
+            let models = catalog.embed_models().map(|v| v.models);
+            catalog.end_operation();
+            models
+        }))))
     }
 
     fn sql_searcher(&mut self) -> Option<Box<dyn teseladb_sql::table_search::TableSearcher>> {

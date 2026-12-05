@@ -638,18 +638,29 @@ fn the_tenant_subcommands_take_every_option_as_text_and_json() {
 /// A static model file of `rows` rows named `name`, of a few portions of the administration port.
 fn model_file(name: &str, rows: u64) -> Vec<u8> {
     use teseladb_embed::executor as ex;
+    use teseladb_embed::tokenizer::normalize::BertNormalizer;
+    use teseladb_embed::tokenizer::settings::{Common, TokenizerSettings};
     use teseladb_embed::weights::descriptor::{
         Descriptor, Kind, Level, ParamValue, Parameter, Pooling, TokenizerKind,
     };
     use teseladb_embed::weights::format::DType;
     use teseladb_embed::weights::model_writer::{TensorData, write_model};
+    let settings = TokenizerSettings::WordPiece {
+        common: Common { unknown_id: 0, chars_per_token: 0, drop_unknown: false },
+        normalizer: BertNormalizer::BERT,
+        continuation_prefix: "##",
+        max_word_chars: 100,
+    };
     let d = Descriptor {
         name,
         version: 1,
         level: Level::Static,
         kind: Kind::Embedding,
         executor: ex::STATIC_NAME,
-        architecture: vec![Parameter { key: ex::PARAM_SCALE, value: ParamValue::Float(0.5) }],
+        architecture: [Parameter { key: ex::PARAM_SCALE, value: ParamValue::Float(0.5) }]
+            .into_iter()
+            .chain(settings.parameters())
+            .collect(),
         dimensions: 4,
         matryoshka_dimensions: vec![],
         tokenizer: TokenizerKind::WordPiece,
@@ -665,6 +676,8 @@ fn model_file(name: &str, rows: u64) -> Vec<u8> {
     let n = usize::try_from(rows).unwrap();
     let embeddings: Vec<u8> = (0..n * 4).map(|i| (i % 251) as u8).collect();
     let weights = vec![1u8; n];
+    let pieces: [(&[u8], u32); 1] = [(b"[UNK]", 0)];
+    let vocab = teseladb_embed::tokenizer::vocab::build(&pieces).unwrap();
     let tensors = [
         TensorData {
             name: ex::TENSOR_EMBEDDINGS,
@@ -678,7 +691,13 @@ fn model_file(name: &str, rows: u64) -> Vec<u8> {
             shape: &[rows],
             bytes: &weights,
         },
-        TensorData { name: ex::TENSOR_VOCABULARY, dtype: DType::U8, shape: &[3], bytes: b"abc" },
+        TensorData {
+            name: ex::TENSOR_VOCABULARY,
+            dtype: DType::U8,
+            shape: &[vocab.len() as u64],
+            bytes: &vocab,
+        },
+        TensorData { name: ex::TENSOR_ADDED_TOKENS, dtype: DType::U8, shape: &[0], bytes: &[] },
     ];
     write_model(&d, &[], &tensors).unwrap()
 }
