@@ -395,10 +395,15 @@ fn the_tokenizer_counts_the_tokens_of_a_model() {
     let tokenizer = data.tokenizer(&added);
     let mut counter = TokenizerCounter::new(&tokenizer);
     assert_eq!(counter.count("hello world"), 2);
-    let text = "The quick brown fox jumps over the lazy dog. ".repeat(20);
-    let out = chunk_text(&text, &config(Strategy::Sentence, 20, 0), &mut counter);
+    let sentence = "The quick brown fox jumps over the lazy dog. ";
+    let per_sentence = counter.count(sentence);
+    assert!(per_sentence >= 10);
+    let text = sentence.repeat(20);
+    let c = config(Strategy::Sentence, 2 * per_sentence, 0);
+    let out = chunk_text(&text, &c, &mut counter);
+    // Two sentences per passage, each counted as the model counts it.
     assert_eq!(out.passages.len(), 10);
     for p in &out.passages {
-        assert_eq!(counter.count(&text[p.start..p.end]), 20);
+        assert_eq!(counter.count(&text[p.start..p.end]), 2 * per_sentence);
     }
 }

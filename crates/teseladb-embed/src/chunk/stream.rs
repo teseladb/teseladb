@@ -7,7 +7,13 @@
 //! [`MAX_PASSAGES_PER_DOCUMENT`] the passages are not emitted and are counted in [`Chunker::dropped`].
 
 use super::fixed::{Atom, Packer, Span, unit_end};
+use super::sentence::{Groups, Unit};
+use super::sentences::next_break;
 use super::{ChunkConfig, MAX_PASSAGES_PER_DOCUMENT, Passage, Strategy, TokenCounter};
+
+/// The most bytes read to find the end of a sentence; a longer sentence goes on in the next piece, which starts
+/// no sentence.
+pub const SENTENCE_SCAN_BYTES: usize = 64 * 1024;
 
 /// The passages of a text and those left out past the cap.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -33,19 +39,34 @@ pub struct Chunker<'t> {
     text: &'t str,
     strategy: Strategy,
     pos: usize,
+    /// End of the sentence in progress, and whether the next unit starts one.
+    sentence: Piece,
+    groups: Groups,
     packer: Packer,
     emitted: usize,
     dropped: usize,
     done: bool,
 }
 
+/// The sentence or block in progress: where it ends and whether the next unit is its first.
+#[derive(Debug, Clone, Copy, Default)]
+struct Piece {
+    end: usize,
+    first: bool,
+    /// It ends where a search stopped, not at a boundary: the piece after it goes on with it.
+    cut: bool,
+}
+
 impl<'t> Chunker<'t> {
     /// A chunker over `text` with `config`.
     pub fn new(text: &'t str, config: &ChunkConfig) -> Self {
+        let sentences = config.strategy != Strategy::Fixed;
         Self {
             text,
             strategy: config.strategy,
             pos: 0,
+            sentence: Piece::default(),
+            groups: Groups::new(config.max_tokens, sentences, false),
             packer: Packer::new(config.max_tokens, config.overlap_tokens),
             emitted: 0,
             dropped: 0,
@@ -65,7 +86,7 @@ impl<'t> Chunker<'t> {
 
     /// Units and atoms held between steps.
     pub fn held(&self) -> usize {
-        self.packer.held()
+        self.packer.held() + self.groups.held()
     }
 
     /// Reads about `budget` bytes (at least one unit) with `counter` and gives the passages it closes to `emit`.
@@ -75,7 +96,7 @@ impl<'t> Chunker<'t> {
         budget: usize,
         emit: &mut impl FnMut(Passage),
     ) -> ChunkProgress {
-        let Self { text, strategy, pos, packer, emitted, dropped, done } = self;
+        let Self { text, strategy, pos, sentence, groups, packer, emitted, dropped, done } = self;
         let mut out = |span: Span| {
             if *emitted < MAX_PASSAGES_PER_DOCUMENT {
                 emit(Passage { ordinal: *emitted as u32, start: span.start, end: span.end });
@@ -95,19 +116,40 @@ impl<'t> Chunker<'t> {
             return ChunkProgress::Done;
         }
         let stop = pos.saturating_add(budget.max(1));
+        let mut to_packer = |atom: Atom| packer.push(atom, &mut out);
+        let sentences = *strategy != Strategy::Fixed;
         while *pos < text.len() && *pos < stop {
-            let end = unit_end(text, *pos, text.len());
+            if *pos >= sentence.end {
+                let first = !sentence.cut;
+                *sentence = Piece { first, ..next_sentence(text, *pos, text.len(), sentences) };
+            }
+            let end = unit_end(text, *pos, sentence.end);
             let tokens = counter.count(&text[*pos..end]);
-            packer.push(Atom { start: *pos, end, tokens, hard: false }, &mut out);
+            let atom = Atom { start: *pos, end, tokens, hard: false };
+            let unit = Unit { atom, sentence_start: sentence.first, block_start: false };
+            sentence.first = false;
+            groups.push(unit, &mut to_packer);
             *pos = end;
         }
         if *pos < text.len() {
             return ChunkProgress::Pending;
         }
+        groups.finish(&mut to_packer);
         packer.finish(&mut out);
         *done = true;
         ChunkProgress::Done
     }
+}
+
+/// The sentence that starts at `from`, within `text[..limit]`: the next break of UAX #29 if `sentences`, the whole
+/// span if not. The search stops after [`SENTENCE_SCAN_BYTES`]; the piece that goes on from there starts no sentence.
+fn next_sentence(text: &str, from: usize, limit: usize, sentences: bool) -> Piece {
+    if !sentences {
+        return Piece { end: limit, first: true, cut: false };
+    }
+    let scan = text.floor_char_boundary(from.saturating_add(SENTENCE_SCAN_BYTES).min(limit));
+    let end = next_break(&text[..scan], from);
+    Piece { end, first: true, cut: end == scan && scan < limit }
 }
 
 /// The passages of the whole of `text`.
