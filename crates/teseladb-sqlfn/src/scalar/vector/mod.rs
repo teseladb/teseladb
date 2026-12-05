@@ -36,8 +36,18 @@ impl TypePlanner for VectorTypePlanner {
     }
 }
 
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests;
+
 /// The name of the vector type in SQL.
 pub const VECTOR_TYPE_NAME: &str = "VECTOR";
+
+/// `EmbeddingDimensionMismatch`: two vectors of different dimensions in one operation (026 contracts/options-metrics.md,
+/// the block of TeselaDB's own codes of D-239).
+pub const EMBEDDING_DIMENSION_MISMATCH: i32 = 1_000_000_009;
+/// The name of [`EMBEDDING_DIMENSION_MISMATCH`].
+pub const EMBEDDING_DIMENSION_MISMATCH_NAME: &str = "EmbeddingDimensionMismatch";
 
 /// The element of a vector: a Float32 that may be NULL, as the lists of the columns name it.
 pub fn vector_element() -> FieldRef {

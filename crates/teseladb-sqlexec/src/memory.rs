@@ -15,7 +15,7 @@ use teseladb_sqlparse::parser::Parser;
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result, SqlError, TableReference};
 use teseladb_sqlplan::expr::logical_plan::builder::table_source;
-use teseladb_sqlplan::expr::planner::{ContextProvider, ExprPlanner};
+use teseladb_sqlplan::expr::planner::{ContextProvider, ExprPlanner, TypePlanner};
 use teseladb_sqlplan::expr::{
     AggregateUDF, HigherOrderUDF, LogicalPlan, ScalarUDF, TableSource, WindowUDF,
 };
@@ -269,6 +269,10 @@ impl ContextProvider for MemoryCatalogue {
         &self.planners
     }
 
+    fn get_type_planner(&self) -> Option<Rc<dyn TypePlanner>> {
+        Some(Rc::new(teseladb_sqlfn::scalar::vector::VectorTypePlanner))
+    }
+
     fn get_variable_type(&self, _variable_names: &[String]) -> Option<DataType> {
         None
     }
@@ -324,6 +328,10 @@ impl ContextProvider for StatementScope<'_> {
 
     fn get_expr_planners(&self) -> &[Rc<dyn ExprPlanner>] {
         self.catalogue.get_expr_planners()
+    }
+
+    fn get_type_planner(&self) -> Option<Rc<dyn TypePlanner>> {
+        self.catalogue.get_type_planner()
     }
 
     fn get_variable_type(&self, variable_names: &[String]) -> Option<DataType> {

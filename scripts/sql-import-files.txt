@@ -979,6 +979,7 @@ own	crates/teseladb-sqlfn/src/scalar/encoding/codec.rs
 own	crates/teseladb-sqlfn/src/scalar/kernels/engine.rs
 own	crates/teseladb-sqlfn/src/scalar/kernels/mod.rs
 own	crates/teseladb-sqlfn/src/scalar/vector/mod.rs
+own	crates/teseladb-sqlfn/src/scalar/vector/tests.rs
 own	crates/teseladb-sqlfn/src/table.rs
 own	crates/teseladb-sqlparse-derive/src/lib.rs
 own	crates/teseladb-sqlparse/src/depth.rs

@@ -9,4 +9,5 @@
 mod contains;
 pub mod fuzz;
 pub mod rand;
+pub mod slt;
 pub mod snapshot;
