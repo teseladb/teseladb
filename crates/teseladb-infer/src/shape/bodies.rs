@@ -8,6 +8,7 @@
 // Origin: 2dc04a892f3a4013299904f52a8b61c16d341aa922a4949c960a79771d89cbb8
 // Origin: 0d3b28ca0e41f14ab0ec477a4805f8de8414256f83a05df71d4ed1991c6cf7dd
 // Origin: 38c8760f3bc263ef02675fd7109c9c1fd6ab20151b37d60a176d92ef7349eab3
+// Origin: e8d20eefed4f713a10d98ffd55cd86f9d5f5b47d6a74ad901ded67da3fe1b4e5
 //! The function bodies of the operators the format defines as functions of other operators (026 FR-090, FR-117),
 //! written in the text syntax as the format's operator definitions write them, and the choice of a body for an
 //! opset (`OpSchema::GetFunction`).
@@ -228,6 +229,37 @@ const DYNAMIC_QUANTIZE_LINEAR: &str = r"{
     y = QuantizeLinear (x, Scale, Zeropoint)
 }";
 
+const REDUCE_SUM_SQUARE: &str = r"{
+    data_square = Mul(data, data)
+    reduced = ReduceSum<keepdims: int = @keepdims, noop_with_empty_axes: int = @noop_with_empty_axes>(data_square, axes)
+}";
+
+const REDUCE_LOG_SUM: &str = r"{
+    reduced_sum = ReduceSum<keepdims: int = @keepdims, noop_with_empty_axes: int = @noop_with_empty_axes>(data, axes)
+    reduced = Log (reduced_sum)
+}";
+
+const REDUCE_LOG_SUM_EXP: &str = r"{
+    data_double = Cast<to = 11>(data)
+    data_exp = Exp (data_double)
+    reduced_sum = ReduceSum<keepdims: int = @keepdims, noop_with_empty_axes: int = @noop_with_empty_axes>(data_exp, axes)
+    reduced_double = Log (reduced_sum)
+    reduced = CastLike(reduced_double, data)
+}";
+
+const REDUCE_L1: &str = r"{
+    data_abs = Abs(data)
+    reduced = ReduceSum<keepdims: int = @keepdims, noop_with_empty_axes: int = @noop_with_empty_axes>(data_abs, axes)
+}";
+
+const REDUCE_L2: &str = r"{
+    data_square = Mul(data, data)
+    sum_square = ReduceSum<keepdims: int = @keepdims, noop_with_empty_axes: int = @noop_with_empty_axes>(data_square, axes)
+    sum_square_dbl = Cast <to = 1>(sum_square)
+    sqrt = Sqrt(sum_square_dbl)
+    reduced = CastLike(sqrt, data)
+}";
+
 const fn body(name: &'static str, since: i64, opset: i64, text: &'static str) -> Body {
     Body { domain: ONNX_DOMAIN_DEFAULT, name, since, opset, text }
 }
@@ -259,6 +291,11 @@ const BODIES: &[Body] = &[
     body("MeanVarianceNormalization", 13, 18, MVN_AXES_INPUT),
     body("Shrink", 9, 18, SHRINK),
     body("DynamicQuantizeLinear", 11, 11, DYNAMIC_QUANTIZE_LINEAR),
+    body("ReduceL1", 18, 18, REDUCE_L1),
+    body("ReduceL2", 18, 18, REDUCE_L2),
+    body("ReduceLogSum", 18, 18, REDUCE_LOG_SUM),
+    body("ReduceLogSumExp", 18, 18, REDUCE_LOG_SUM_EXP),
+    body("ReduceSumSquare", 18, 18, REDUCE_SUM_SQUARE),
 ];
 
 /// The bodies of a schema, oldest first.

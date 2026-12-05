@@ -56,6 +56,11 @@ const TEXT_BODIES: &[(&str, i64)] = &[
     ("MeanVarianceNormalization", 13),
     ("Shrink", 9),
     ("DynamicQuantizeLinear", 11),
+    ("ReduceL1", 18),
+    ("ReduceL2", 18),
+    ("ReduceLogSum", 18),
+    ("ReduceLogSumExp", 18),
+    ("ReduceSumSquare", 18),
 ];
 
 #[test]
@@ -754,4 +759,121 @@ fn a_call_passes_the_data_and_the_shape_data_of_its_inputs_into_its_body() {
     assert_eq!(ty("y"), Some(shaped(&[3, 2])), "the data of the constant `s`");
     assert_eq!(ty("z"), Some(shaped(&[6])), "the shape data of `t`");
     assert_eq!(ty("w"), Some(shaped(&[3, 2])), "the shape data of the body's output");
+}
+
+/// A builder serves the opsets from its own on, and the body imports the opset requested
+/// (`BuildContextDependentFunction`).
+#[test]
+fn a_builder_serves_later_opsets_with_the_opset_requested() {
+    use crate::tensor::DataType;
+    let call = |op: &str, version| Node {
+        op_type: op.into(),
+        version,
+        inputs: vec![Some(0)],
+        outputs: vec![Some(1)],
+        ..call_of_nothing()
+    };
+    let types = [typed(DataType::F32)];
+    let celu = schema_body(&call("Celu", 18), &types).expect("a body");
+    assert_eq!((celu.opset_import[0].version, celu.nodes.len()), (18, 4));
+    let at17 = schema_body(&call("Softmax", 17), &types).expect("a body");
+    assert_eq!(at17.nodes[1].inputs, ["input"], "axes as an attribute up to 17");
+    let at21 = schema_body(&call("Softmax", 21), &types).expect("a body");
+    assert_eq!(at21.nodes[1].inputs, ["input", "axes"], "axes as an input from 18");
+    assert_eq!(at21.opset_import[0].version, 21);
+}
+
+// The bodies the pinned format gives fixed calls (compat `embed/reference/onnx/function_bodies.py`): each one is
+// compared with the body built here, node by node.
+
+const FUNCTION_BODIES: &str = include_str!("testdata/function_bodies.txt");
+
+/// A call of a case's header: `case <op> <opset> <attributes> <inputs> <outputs>`.
+fn case_call(header: &str) -> (Node, Vec<Option<ValueType>>) {
+    use crate::tensor::DataType;
+    let parts: Vec<&str> = header.split(' ').collect();
+    let list =
+        |s: &str| if s == "-" { Vec::new() } else { s.split(',').map(str::to_string).collect() };
+    let mut node = Node {
+        op_type: parts[1].to_string(),
+        version: parts[2].parse().expect("an opset"),
+        ..call_of_nothing()
+    };
+    for a in list(parts[3]) {
+        let [name, kind, value] = a.splitn(3, ':').collect::<Vec<_>>()[..] else { panic!("{a}") };
+        let value = match kind {
+            "int" => AttrValue::Int(value.parse().expect("an int")),
+            "float" => AttrValue::Float(value.parse().expect("a float")),
+            _ => AttrValue::String(value.as_bytes().to_vec()),
+        };
+        node.attributes.push(Attribute { name: name.to_string(), value });
+    }
+    let mut types = Vec::new();
+    for (k, input) in list(parts[4]).iter().enumerate() {
+        let (name, code) = input.split_once(':').expect("name:type");
+        node.inputs.push((!name.is_empty()).then_some(k as u32));
+        types.push(
+            code.parse().ok().and_then(|c| DataType::from_format_code(c).ok()).and_then(typed_any),
+        );
+    }
+    node.outputs = list(parts[5])
+        .iter()
+        .enumerate()
+        .map(|(k, o)| (!o.is_empty()).then_some(k as u32))
+        .collect();
+    (node, types)
+}
+
+fn typed_any(dtype: crate::tensor::DataType) -> Option<ValueType> {
+    typed(dtype)
+}
+
+/// A node with each attribute keeping only the field of its type. The reference is printed and read back, and the
+/// format's parser keeps the integer of `alpha: float = 1` beside its float (`OnnxParser::Parse` of an attribute),
+/// a field no reader of a float attribute looks at; the printer writes floats with six significant digits, so floats
+/// are compared at that precision.
+fn by_type(n: &super::parser::proto::NodeText) -> super::parser::proto::NodeText {
+    use crate::schema::AttrType;
+    let six = |v: f32| format!("{v:.5e}").parse::<f32>().expect("a float");
+    let mut n = n.clone();
+    for a in &mut n.attributes {
+        if a.ty == Some(AttrType::Float) {
+            a.i = 0;
+        }
+        a.f = six(a.f);
+        if let Some(t) = a.t.as_mut() {
+            t.float_data = t.float_data.iter().map(|&v| six(v)).collect();
+        }
+    }
+    n
+}
+
+#[test]
+fn each_body_is_the_one_the_pinned_format_gives_the_call() {
+    let mut lines = FUNCTION_BODIES.lines();
+    let mut checked = 0;
+    while let Some(header) = lines.next() {
+        let text: Vec<&str> = lines.by_ref().take_while(|l| *l != "end").collect();
+        let reference = function(&text.join("\n"));
+        let (node, types) = case_call(header);
+        let ours = schema_body(&node, &types).unwrap_or_else(|| panic!("no body for {header}"));
+        assert_eq!(ours.opset_import, reference.opset_import, "{header}");
+        // The format lists a schema's attributes in the order of its hash map; the names are compared as a set.
+        let sorted = |v: &[String]| {
+            let mut v = v.to_vec();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            (&ours.inputs, &ours.outputs, sorted(&ours.attribute)),
+            (&reference.inputs, &reference.outputs, sorted(&reference.attribute)),
+            "{header}"
+        );
+        assert_eq!(ours.nodes.len(), reference.nodes.len(), "{header}");
+        for (k, (a, b)) in ours.nodes.iter().zip(&reference.nodes).enumerate() {
+            assert_eq!(by_type(a), by_type(b), "{header}: node {k}");
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 24);
 }

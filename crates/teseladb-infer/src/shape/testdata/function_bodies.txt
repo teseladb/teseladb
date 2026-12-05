@@ -1,0 +1,401 @@
+case CastLike 15 - input:1,target_type:7 output
+<
+  domain: "",
+  opset_import: ["" : 15]
+>
+CastLike (input, target_type) => (output)
+{
+   output = Cast <to: int = 7> (input)
+}
+end
+case CastLike 19 saturate:int:0 input:1,target_type:11 output
+<
+  domain: "",
+  opset_import: ["" : 19]
+>
+CastLike <saturate>(input, target_type) => (output)
+{
+   output = Cast <to: int = 11, saturate: int = @saturate> (input)
+}
+end
+case CastLike 25 - input:7,target_type:1 output
+<
+  domain: "",
+  opset_import: ["" : 25]
+>
+CastLike <round_mode,saturate>(input, target_type) => (output)
+{
+   output = Cast <to: int = 1, saturate: int = @saturate> (input)
+}
+end
+case Celu 12 - X:1 Y
+<
+  domain: "",
+  opset_import: ["" : 12]
+>
+Celu <alpha>(X) => (Y)
+{
+   alpha = Constant <value: tensor = float[1] {1}> ()
+   X_alpha = Div (X, alpha)
+   Elu_Result = Elu <alpha: float = 1> (X_alpha)
+   Y = Mul (alpha, Elu_Result)
+}
+end
+case Celu 12 alpha:float:2.5 X:1 Y
+<
+  domain: "",
+  opset_import: ["" : 12]
+>
+Celu <alpha>(X) => (Y)
+{
+   alpha = Constant <value: tensor = float[1] {2.5}> ()
+   X_alpha = Div (X, alpha)
+   Elu_Result = Elu <alpha: float = 1> (X_alpha)
+   Y = Mul (alpha, Elu_Result)
+}
+end
+case Clip 13 - input:1 output
+<
+  domain: "",
+  opset_import: ["" : 13]
+>
+Clip (input, min, max) => (output)
+{
+   output = Identity (input)
+}
+end
+case Clip 13 - input:1,min:1 output
+<
+  domain: "",
+  opset_import: ["" : 13]
+>
+Clip (input, min, max) => (output)
+{
+   input_less_than_min = Less (input, min)
+   output = Where (input_less_than_min, min, input)
+}
+end
+case Clip 13 - input:1,:,max:1 output
+<
+  domain: "",
+  opset_import: ["" : 13]
+>
+Clip (input, min, max) => (output)
+{
+   input_large_than_max = Less (max, input)
+   output = Where (input_large_than_max, max, input)
+}
+end
+case Clip 13 - input:1,min:1,max:1 output
+<
+  domain: "",
+  opset_import: ["" : 13]
+>
+Clip (input, min, max) => (output)
+{
+   input_less_than_min = Less (input, min)
+   tmp = Where (input_less_than_min, min, input)
+   output_large_than_max = Less (max, tmp)
+   output = Where (output_large_than_max, max, tmp)
+}
+end
+case Gelu 20 - X:1 Y
+<
+  domain: "",
+  opset_import: ["" : 20]
+>
+Gelu <approximate>(X) => (Y)
+{
+   Half = Constant <value: tensor = float {0.5}> ()
+   HalfCast = CastLike (Half, X)
+   One = Constant <value: tensor = float {1}> ()
+   OneCast = CastLike (One, X)
+   Two = Constant <value: tensor = float {2}> ()
+   TwoCast = CastLike (Two, X)
+   SqrtTwo = Sqrt (TwoCast)
+   XSqrt = Div (X, SqrtTwo)
+   ErfXSqrt = Erf (XSqrt)
+   Phi = Sum (OneCast, ErfXSqrt)
+   MultX = Mul (HalfCast, X)
+   Y = Mul (MultX, Phi)
+}
+end
+case Gelu 20 approximate:string:tanh X:1 Y
+<
+  domain: "",
+  opset_import: ["" : 20]
+>
+Gelu <approximate>(X) => (Y)
+{
+   Half = Constant <value: tensor = float {0.5}> ()
+   HalfCast = CastLike (Half, X)
+   One = Constant <value: tensor = float {1}> ()
+   OneCast = CastLike (One, X)
+   TwoOverPi = Constant <value: tensor = float {0.63662}> ()
+   TwoOverPiCast = CastLike (TwoOverPi, X)
+   C0 = Constant <value: tensor = float {0.044715}> ()
+   C0Cast = CastLike (C0, X)
+   SqrtTwoOverPi = Sqrt (TwoOverPiCast)
+   Three = Constant <value: tensor = float {3}> ()
+   ThreeCast = CastLike (Three, X)
+   XCubed = Pow (X, ThreeCast)
+   XCubedC0 = Mul (C0Cast, XCubed)
+   XC0XCubed = Sum (X, XCubedC0)
+   TanhInput = Mul (SqrtTwoOverPi, XC0XCubed)
+   ErfApprox = Tanh (TanhInput)
+   PhiApprox = Sum (OneCast, ErfApprox)
+   MultX = Mul (HalfCast, X)
+   Y = Mul (MultX, PhiApprox)
+}
+end
+case Softmax 13 - input:1 output
+<
+  domain: "",
+  opset_import: ["" : 13]
+>
+Softmax <axis>(input) => (output)
+{
+   axes = Constant <value: tensor = int64[1] {-1}> ()
+   X_ReduceMax = ReduceMax <keepdims: int = 1, axes: ints = [-1]> (input)
+   X_Sub = Sub (input, X_ReduceMax)
+   X_Exp = Exp (X_Sub)
+   X_ReduceSum = ReduceSum <keepdims: int = 1> (X_Exp, axes)
+   output = Div (X_Exp, X_ReduceSum)
+}
+end
+case Softmax 13 axis:int:1 input:1 output
+<
+  domain: "",
+  opset_import: ["" : 13]
+>
+Softmax <axis>(input) => (output)
+{
+   axes = Constant <value: tensor = int64[1] {1}> ()
+   X_ReduceMax = ReduceMax <keepdims: int = 1, axes: ints = [1]> (input)
+   X_Sub = Sub (input, X_ReduceMax)
+   X_Exp = Exp (X_Sub)
+   X_ReduceSum = ReduceSum <keepdims: int = 1> (X_Exp, axes)
+   output = Div (X_Exp, X_ReduceSum)
+}
+end
+case Softmax 18 axis:int:0 input:1 output
+<
+  domain: "",
+  opset_import: ["" : 18]
+>
+Softmax <axis>(input) => (output)
+{
+   axes = Constant <value: tensor = int64[1] {0}> ()
+   X_ReduceMax = ReduceMax <keepdims: int = 1> (input, axes)
+   X_Sub = Sub (input, X_ReduceMax)
+   X_Exp = Exp (X_Sub)
+   X_ReduceSum = ReduceSum <keepdims: int = 1> (X_Exp, axes)
+   output = Div (X_Exp, X_ReduceSum)
+}
+end
+case LogSoftmax 13 axis:int:2 input:1 output
+<
+  domain: "",
+  opset_import: ["" : 13]
+>
+LogSoftmax <axis>(input) => (output)
+{
+   axes = Constant <value: tensor = int64[1] {2}> ()
+   X_ReduceMax = ReduceMax <keepdims: int = 1, axes: ints = [2]> (input)
+   X_Sub = Sub (input, X_ReduceMax)
+   X_Exp = Exp (X_Sub)
+   X_ReduceSum = ReduceSum <keepdims: int = 1> (X_Exp, axes)
+   X_Log = Log (X_ReduceSum)
+   output = Sub (X_Sub, X_Log)
+}
+end
+case LogSoftmax 18 - input:1 output
+<
+  domain: "",
+  opset_import: ["" : 18]
+>
+LogSoftmax <axis>(input) => (output)
+{
+   axes = Constant <value: tensor = int64[1] {-1}> ()
+   X_ReduceMax = ReduceMax <keepdims: int = 1> (input, axes)
+   X_Sub = Sub (input, X_ReduceMax)
+   X_Exp = Exp (X_Sub)
+   X_ReduceSum = ReduceSum <keepdims: int = 1> (X_Exp, axes)
+   X_Log = Log (X_ReduceSum)
+   output = Sub (X_Sub, X_Log)
+}
+end
+case LayerNormalization 17 - X:1,Scale:1,B:1 Y
+<
+  domain: "",
+  opset_import: ["" : 17]
+>
+LayerNormalization <stash_type,epsilon,axis>(X, Scale, B) => (Y, Mean, InvStdDev)
+{
+   FloatEpsilon = Constant <value: tensor = float {1e-05}> ()
+   Epsilon = Cast <to: int = 1> (FloatEpsilon)
+   XShape = Shape (X)
+   Rank = Size (XShape)
+   Zero1D = Constant <value: tensor = int64[1] {0}> ()
+   Axis1D = Constant <value: tensor = int64[1] {-1}> ()
+   PrefixShape = Slice (XShape, Zero1D, Axis1D)
+   NumReducedAxes = Neg (Axis1D)
+   SuffixShape = ConstantOfShape <value: tensor = int64[1] {1}> (NumReducedAxes)
+   ReducedShape = Concat <axis: int = 0> (PrefixShape, SuffixShape)
+   X2D = Flatten <axis: int = -1> (X)
+   XU = Cast <to: int = 1> (X2D)
+   Mean2D = ReduceMean <axes: ints = [1]> (XU)
+   Square = Mul (XU, XU)
+   MeanOfSquare = ReduceMean <axes: ints = [1]> (Square)
+   SquareOfMean = Mul (Mean2D, Mean2D)
+   Var = Sub (MeanOfSquare, SquareOfMean)
+   VarPlusEpsilon = Add (Var, Epsilon)
+   StdDev = Sqrt (VarPlusEpsilon)
+   Deviation = Sub (XU, Mean2D)
+   Normalized = Div (Deviation, StdDev)
+   NormalizedT = Cast <to: int = 1> (Normalized)
+   Scale2D = Flatten <axis: int = 0> (Scale)
+   Scaled = Mul (NormalizedT, Scale2D)
+   B2D = Flatten <axis: int = 0> (B)
+   Biased = Add (Scaled, B2D)
+   Y = Reshape (Biased, XShape)
+   InvStdDev2D = Reciprocal (StdDev)
+}
+end
+case LayerNormalization 17 axis:int:-2 X:1,Scale:1 Y,,InvStdDev
+<
+  domain: "",
+  opset_import: ["" : 17]
+>
+LayerNormalization <stash_type,epsilon,axis>(X, Scale, B) => (Y, Mean, InvStdDev)
+{
+   FloatEpsilon = Constant <value: tensor = float {1e-05}> ()
+   Epsilon = Cast <to: int = 1> (FloatEpsilon)
+   XShape = Shape (X)
+   Rank = Size (XShape)
+   Zero1D = Constant <value: tensor = int64[1] {0}> ()
+   Axis1D = Constant <value: tensor = int64[1] {-2}> ()
+   PrefixShape = Slice (XShape, Zero1D, Axis1D)
+   NumReducedAxes = Neg (Axis1D)
+   SuffixShape = ConstantOfShape <value: tensor = int64[1] {1}> (NumReducedAxes)
+   ReducedShape = Concat <axis: int = 0> (PrefixShape, SuffixShape)
+   X2D = Flatten <axis: int = -2> (X)
+   XU = Cast <to: int = 1> (X2D)
+   Mean2D = ReduceMean <axes: ints = [1]> (XU)
+   Square = Mul (XU, XU)
+   MeanOfSquare = ReduceMean <axes: ints = [1]> (Square)
+   SquareOfMean = Mul (Mean2D, Mean2D)
+   Var = Sub (MeanOfSquare, SquareOfMean)
+   VarPlusEpsilon = Add (Var, Epsilon)
+   StdDev = Sqrt (VarPlusEpsilon)
+   Deviation = Sub (XU, Mean2D)
+   Normalized = Div (Deviation, StdDev)
+   NormalizedT = Cast <to: int = 1> (Normalized)
+   Scale2D = Flatten <axis: int = 0> (Scale)
+   Scaled = Mul (NormalizedT, Scale2D)
+   Biased = Identity (Scaled)
+   Y = Reshape (Biased, XShape)
+   InvStdDev2D = Reciprocal (StdDev)
+   InvStdDev = Reshape (InvStdDev2D, ReducedShape)
+}
+end
+case LayerNormalization 18 axis:int:1,epsilon:float:0.001,stash_type:int:1 X:11,Scale:11 Y,Mean,InvStdDev
+<
+  domain: "",
+  opset_import: ["" : 18]
+>
+LayerNormalization <stash_type,epsilon,axis>(X, Scale, B) => (Y, Mean, InvStdDev)
+{
+   FloatEpsilon = Constant <value: tensor = float {0.001}> ()
+   Epsilon = Cast <to: int = 1> (FloatEpsilon)
+   XShape = Shape (X)
+   Rank = Size (XShape)
+   Zero1D = Constant <value: tensor = int64[1] {0}> ()
+   Axis1D = Constant <value: tensor = int64[1] {1}> ()
+   PrefixShape = Slice (XShape, Zero1D, Axis1D)
+   NumReducedAxes = Sub (Rank, Axis1D)
+   SuffixShape = ConstantOfShape <value: tensor = int64[1] {1}> (NumReducedAxes)
+   ReducedShape = Concat <axis: int = 0> (PrefixShape, SuffixShape)
+   X2D = Flatten <axis: int = 1> (X)
+   XU = Cast <to: int = 1> (X2D)
+   Axes_1 = Constant <value: tensor = int64[1] {1}> ()
+   Mean2D = ReduceMean (XU, Axes_1)
+   Square = Mul (XU, XU)
+   MeanOfSquare = ReduceMean (Square, Axes_1)
+   SquareOfMean = Mul (Mean2D, Mean2D)
+   Var = Sub (MeanOfSquare, SquareOfMean)
+   VarPlusEpsilon = Add (Var, Epsilon)
+   StdDev = Sqrt (VarPlusEpsilon)
+   Deviation = Sub (XU, Mean2D)
+   Normalized = Div (Deviation, StdDev)
+   NormalizedT = Cast <to: int = 11> (Normalized)
+   Scale2D = Flatten <axis: int = 0> (Scale)
+   Scaled = Mul (NormalizedT, Scale2D)
+   Biased = Identity (Scaled)
+   Y = Reshape (Biased, XShape)
+   InvStdDev2D = Reciprocal (StdDev)
+   Mean = Reshape (Mean2D, ReducedShape)
+   InvStdDev = Reshape (InvStdDev2D, ReducedShape)
+}
+end
+case ReduceL1 18 - data:1,axes:7 reduced
+<
+  domain: "",
+  opset_import: ["" : 18]
+>
+ReduceL1 <keepdims,noop_with_empty_axes>(data, axes) => (reduced)
+{
+   data_abs = Abs (data)
+   reduced = ReduceSum <keepdims: int = @keepdims, noop_with_empty_axes: int = @noop_with_empty_axes> (data_abs, axes)
+}
+end
+case ReduceL2 18 keepdims:int:0 data:1 reduced
+<
+  domain: "",
+  opset_import: ["" : 18]
+>
+ReduceL2 <keepdims,noop_with_empty_axes>(data, axes) => (reduced)
+{
+   data_square = Mul (data, data)
+   sum_square = ReduceSum <keepdims: int = @keepdims, noop_with_empty_axes: int = @noop_with_empty_axes> (data_square, axes)
+   sum_square_dbl = Cast <to: int = 1> (sum_square)
+   sqrt = Sqrt (sum_square_dbl)
+   reduced = CastLike (sqrt, data)
+}
+end
+case ReduceLogSum 18 - data:1,axes:7 reduced
+<
+  domain: "",
+  opset_import: ["" : 18]
+>
+ReduceLogSum <keepdims,noop_with_empty_axes>(data, axes) => (reduced)
+{
+   reduced_sum = ReduceSum <keepdims: int = @keepdims, noop_with_empty_axes: int = @noop_with_empty_axes> (data, axes)
+   reduced = Log (reduced_sum)
+}
+end
+case ReduceLogSumExp 18 noop_with_empty_axes:int:1 data:1,axes:7 reduced
+<
+  domain: "",
+  opset_import: ["" : 18]
+>
+ReduceLogSumExp <keepdims,noop_with_empty_axes>(data, axes) => (reduced)
+{
+   data_double = Cast <to: int = 11> (data)
+   data_exp = Exp (data_double)
+   reduced_sum = ReduceSum <keepdims: int = @keepdims, noop_with_empty_axes: int = @noop_with_empty_axes> (data_exp, axes)
+   reduced_double = Log (reduced_sum)
+   reduced = CastLike (reduced_double, data)
+}
+end
+case ReduceSumSquare 18 - data:1 reduced
+<
+  domain: "",
+  opset_import: ["" : 18]
+>
+ReduceSumSquare <keepdims,noop_with_empty_axes>(data, axes) => (reduced)
+{
+   data_square = Mul (data, data)
+   reduced = ReduceSum <keepdims: int = @keepdims, noop_with_empty_axes: int = @noop_with_empty_axes> (data_square, axes)
+}
+end
