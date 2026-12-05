@@ -147,8 +147,16 @@ fn provider(config: Arc<ServerConfig>) -> (u16, Asked) {
     (port, asked)
 }
 
-/// A test authority with a certificate for `localhost`, as a server's configuration.
+/// The test authority with a certificate for `localhost`, as a server's configuration: one for the whole process,
+/// since the providers' trust is the process's.
 fn test_pki() -> (teseladb_x509::Certificate, Arc<ServerConfig>) {
+    static PKI: std::sync::OnceLock<(teseladb_x509::Certificate, Arc<ServerConfig>)> =
+        std::sync::OnceLock::new();
+    PKI.get_or_init(new_pki).clone()
+}
+
+/// A new test authority with a certificate for `localhost`, as a server's configuration.
+fn new_pki() -> (teseladb_x509::Certificate, Arc<ServerConfig>) {
     let dir = std::env::temp_dir().join(format!("teseladb-embed-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let now = std::time::SystemTime::now()
@@ -367,6 +375,104 @@ fn a_providers_index_finds_its_documents_by_the_vectors_of_derived_writes() {
 
     let printed = format!("{:?}", asked.lock().unwrap());
     assert!(!printed.contains(&test_key(1)), "no key in what the provider kept");
+    node.stop();
+}
+
+/// Sets the fake provider at `port` with the model of [`MODEL`].
+fn set_provider(c: &mut Client, port: u16) {
+    let model =
+        Document::new().with("name", MODEL).with("dimensions", i32::try_from(DIMS).unwrap());
+    let set = Document::new()
+        .with(SET_EMBEDDING_PROVIDER, "remote")
+        .with("api", PROVIDER_API_WITH_RERANK)
+        .with("endpoint", format!("https://localhost:{port}/api"))
+        .with("models", arr(vec![model]))
+        .with("indexingKey", test_key(1))
+        .with("queryKey", test_key(2));
+    let r = c.run(ADMIN, set);
+    assert!(ok(&r), "{r:?}");
+}
+
+/// The definition of an index over `body` with the provider's model, its passages cut at `max_tokens`.
+fn chunked_definition(max_tokens: i32) -> Document {
+    let field = Document::new()
+        .with("type", "autoEmbed")
+        .with("path", "body")
+        .with("model", MODEL)
+        .with("modality", "text")
+        .with("numDimensions", i32::try_from(DIMS).unwrap())
+        .with(
+            "chunking",
+            Document::new()
+                .with("strategy", "fixed")
+                .with("maxTokens", max_tokens)
+                .with("overlapTokens", 0),
+        );
+    Document::new().with("fields", arr(vec![field]))
+}
+
+/// 026 T188 (`derived-writes.md`): an index created over documents a collection already holds builds over them, each
+/// embedded once, beside a document written after the index; a new definition builds again.
+#[test]
+fn a_providers_index_embeds_the_documents_written_before_it_once() {
+    let _log = NodeLog;
+    let (ca, server) = test_pki();
+    let (port, asked) = provider(server);
+    let loopback = ["127.0.0.0/8", "::1/128"].iter().filter_map(|n| Network::parse(n)).collect();
+    teseladb_server::embed_provider::trust_for_tests(Trust::anchors(vec![ca]), loopback);
+    let node = start();
+    let mut c = Client::new(&node);
+    set_provider(&mut c, port);
+
+    // The documents first, then the index, then one more document.
+    let docs = [(1, "cat"), (2, "dog dog")];
+    let documents =
+        docs.iter().map(|(id, t)| Document::new().with("_id", *id).with("body", *t)).collect();
+    let r = c.run(DB, Document::new().with("insert", "toys").with("documents", arr(documents)));
+    assert!(ok(&r), "{r:?}");
+    let index = Document::new()
+        .with("name", "ab")
+        .with("type", "vectorSearch")
+        .with("definition", chunked_definition(64));
+    let r = c.run(
+        DB,
+        Document::new().with("createSearchIndexes", "toys").with("indexes", arr(vec![index])),
+    );
+    assert!(ok(&r), "{r:?}");
+    let car = Document::new().with("_id", 3).with("body", "car");
+    let r = c.run(DB, Document::new().with("insert", "toys").with("documents", arr(vec![car])));
+    assert!(ok(&r), "{r:?}");
+    until("the documents written before the index by their vectors", || {
+        search_in(&mut c, ("toys", "ab"), "cat cat dog")
+            .filter(|ids| ids.len() == 3 && ids[..2] == [1, 2])
+    });
+    // Two more passes of the leader would embed a document twice if the build did not take it out of the queue.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let mut embedded = documents_asked(&asked);
+    embedded.sort();
+    assert_eq!(embedded, ["car", "cat", "dog dog"], "each document embedded once");
+
+    // A new definition builds the index again over the same documents, once each.
+    let r = c.run(
+        DB,
+        Document::new()
+            .with("updateSearchIndex", "toys")
+            .with("name", "ab")
+            .with("definition", chunked_definition(32)),
+    );
+    assert!(ok(&r), "{r:?}");
+    let again = until("the build of the new definition", || {
+        let asked_now = documents_asked(&asked);
+        (asked_now.len() >= 6).then_some(asked_now)
+    });
+    until("the documents by the vectors of the new definition", || {
+        search_in(&mut c, ("toys", "ab"), "cat cat dog")
+            .filter(|ids| ids.len() == 3 && ids[..2] == [1, 2])
+    });
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let mut embedded = documents_asked(&asked);
+    embedded.sort();
+    assert_eq!(embedded, ["car", "car", "cat", "cat", "dog dog", "dog dog"], "{again:?}");
     node.stop();
 }
 

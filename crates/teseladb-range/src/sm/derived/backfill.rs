@@ -114,6 +114,10 @@ impl RangeSm {
         };
         let added: Vec<(Hlc, Vec<u8>)> = documents
             .iter()
+            // A document past the range's bounds belongs to the range a split gave it.
+            .filter(|(document, _)| {
+                *document >= self.start && (self.end.is_empty() || *document < self.end)
+            })
             .map(|(document, version)| (*version, document.clone()))
             .filter(|id| !tracked(&self.derived, id))
             .collect();

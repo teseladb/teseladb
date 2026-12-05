@@ -14,6 +14,10 @@
 //! leader ([`ServerBackend::derived_order`]), which answers once applied. A version leaves the range's list once its
 //! last order applied, so the next pass does not ask for it again.
 //!
+//! A range that has not built the index's definition over its documents answers [`DerivedRow::Unbuilt`]; the
+//! leader reads its live documents and proposes `EmbedBackfill` ([`backfill`]), after which they wait like any new
+//! version.
+//!
 //! The indexes of the search read the vectors back by version ([`serve`], `read`): the range keeps no delivery for
 //! them ([`teseladb_range::sm::RangeSm::set_reads_back`]).
 
@@ -77,10 +81,28 @@ pub enum DerivedRow {
         /// Its passages.
         passages: Vec<Passage>,
     },
+    /// A range whose documents the index's definition was not built over (local key `14`).
+    Unbuilt {
+        /// The range's first key.
+        start: Vec<u8>,
+        /// Its end, empty for the last range.
+        end: Vec<u8>,
+        /// The version of the definition it built before, if any.
+        built: Option<u64>,
+    },
+    /// A version of `read` whose stored passages need a block the range's LSM does not hold yet.
+    Unread {
+        /// The document's key.
+        document: Vec<u8>,
+        /// The version.
+        version: Hlc,
+    },
 }
 
 const PENDING: u8 = 0;
 const STORED: u8 = 1;
+const UNBUILT: u8 = 2;
+const UNREAD: u8 = 3;
 
 fn put_hlc(out: &mut Vec<u8>, v: Hlc) {
     out.extend_from_slice(&v.physical.to_be_bytes());
@@ -147,6 +169,18 @@ impl DerivedRow {
                 }
                 (document.clone(), v)
             }
+            DerivedRow::Unbuilt { start, end, built } => {
+                v.push(UNBUILT);
+                v.push(u8::from(built.is_some()));
+                v.extend_from_slice(&built.unwrap_or(0).to_be_bytes());
+                v.extend_from_slice(end);
+                (start.clone(), v)
+            }
+            DerivedRow::Unread { document, version } => {
+                v.push(UNREAD);
+                put_hlc(&mut v, *version);
+                (document.clone(), v)
+            }
         }
     }
 
@@ -172,6 +206,12 @@ impl DerivedRow {
                 }
                 DerivedRow::Stored { document, version, passages }
             }
+            UNBUILT => {
+                let (known, built) = (r.u8()?, r.u64()?);
+                let end = std::mem::take(&mut r.0).to_vec();
+                DerivedRow::Unbuilt { start: document, end, built: (known == 1).then_some(built) }
+            }
+            UNREAD => DerivedRow::Unread { document, version: r.hlc()? },
             _ => return None,
         };
         r.0.is_empty().then_some(row)
@@ -220,11 +260,19 @@ pub fn serve(
         DerivedRow::Pending { document, version, next, retired }
     });
     let stored = read.iter().filter_map(|(document, version)| {
+        let (document, version) = (document.clone(), *version);
         // The outer `None`: a block not in memory; the inner one: the version waits or has nothing.
-        let passages = sm.stored_passages(index, document, *version).ok()???;
-        Some(DerivedRow::Stored { document: document.clone(), version: *version, passages })
+        match sm.stored_passages(index, &document, version).ok()? {
+            None => Some(DerivedRow::Unread { document, version }),
+            Some(passages) => Some(DerivedRow::Stored { document, version, passages: passages? }),
+        }
     });
-    waiting.chain(stored).map(|r| r.encode()).collect()
+    // Only the embedding leader of the range's own node builds the index over its documents.
+    let unbuilt = sm.embed_unbuilt(index).filter(|_| pending > 0).map(|built| {
+        let (start, end) = sm.bounds();
+        DerivedRow::Unbuilt { start: start.to_vec(), end: end.to_vec(), built }
+    });
+    waiting.chain(stored).chain(unbuilt).map(|r| r.encode()).collect()
 }
 
 /// Starts the node's embedding leader over `backend` on `shard`, in the background's group; `None` when no engine
@@ -332,15 +380,18 @@ fn embed_index(
     // Every partition of the collection (D-186).
     let span = (index.span.0.as_slice(), index.span.1.as_slice());
     let rows = backend.derived_rows(span, id, PENDING_PER_RANGE, &[])?;
-    let pending: Vec<_> = rows
-        .into_iter()
-        .filter_map(|r| match r {
+    let mut pending = Vec::new();
+    for row in rows {
+        match row {
             DerivedRow::Pending { document, version, next, retired } => {
-                Some((document, version, next, retired))
+                pending.push((document, version, next, retired));
             }
-            DerivedRow::Stored { .. } => None,
-        })
-        .collect();
+            DerivedRow::Unbuilt { start, end, built } => {
+                backfill(backend, id, index, (&start, &end), built)?;
+            }
+            DerivedRow::Stored { .. } | DerivedRow::Unread { .. } => {}
+        }
+    }
     let Some(oldest) = pending.iter().map(|p| p.1).min() else { return Ok(()) };
     let docs = documents(backend, span, below(oldest))?;
     let def = index.read().map_err(|e| CommandError::new(INTERNAL_ERROR, e))?;
@@ -353,7 +404,6 @@ fn embed_index(
         })
         .collect();
     // The queue takes them in commit order, the documents of one mark in key order, over every range.
-    let mut pending = pending;
     pending.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
     let committed: Vec<Committed> = pending
         .into_iter()
@@ -371,6 +421,92 @@ fn embed_index(
     let done = propose_all(backend, leader, qid, index);
     leader.lose(qid);
     done
+}
+
+/// The live documents of `[start, end)` at the node's mark, each with its newest version, in key order.
+fn live_documents(
+    backend: &mut ServerBackend,
+    span: (&[u8], &[u8]),
+) -> Result<Vec<(Vec<u8>, Hlc)>, CommandError> {
+    let mut newest: BTreeMap<Vec<u8>, (Hlc, bool)> = BTreeMap::new();
+    for ((key, version), doc) in documents(backend, span, Hlc { physical: 0, logical: 0 })? {
+        let live = doc.is_some();
+        newest.entry(key).and_modify(|n| *n = (*n).max((version, live))).or_insert((version, live));
+    }
+    Ok(newest.into_iter().filter(|(_, (_, live))| *live).map(|(k, (v, _))| (k, v)).collect())
+}
+
+/// Builds index `id` over the documents range `[start, end)` held before it, or before its definition changed
+/// (`contracts/derived-writes.md`): the leader reads the range's live documents at the node's mark and proposes
+/// `EmbedBackfill` in orders of up to [`BACKFILL_BYTES`], the last of which notes the build. A first build leaves
+/// out the versions that already have derived writes; the queue then embeds the rest as any new version.
+fn backfill(
+    backend: &mut ServerBackend,
+    id: u64,
+    index: &EmbedIndex,
+    (start, end): (&[u8], &[u8]),
+    built: Option<u64>,
+) -> Result<(), CommandError> {
+    // The part of the range that holds the index's collection.
+    let from = start.max(index.span.0.as_slice());
+    let to = match (end.is_empty(), index.span.1.is_empty()) {
+        (true, _) => index.span.1.as_slice(),
+        (false, true) => end,
+        (false, false) => end.min(index.span.1.as_slice()),
+    };
+    let mut live = live_documents(backend, (from, to))?;
+    if built.is_none() && !live.is_empty() {
+        let rows = backend.derived_rows((from, to), id, 0, &live)?;
+        if rows.iter().any(|r| matches!(r, DerivedRow::Unread { .. })) {
+            // The range's core reads the blocks; the next pass builds.
+            return Ok(());
+        }
+        let stored: std::collections::BTreeSet<(Vec<u8>, Hlc)> = rows
+            .into_iter()
+            .filter_map(|r| match r {
+                DerivedRow::Stored { document, version, .. } => Some((document, version)),
+                _ => None,
+            })
+            .collect();
+        live.retain(|d| !stored.contains(d));
+    }
+    let orders = backfill_orders(live);
+    let last = orders.len() - 1;
+    for (i, documents) in orders.into_iter().enumerate() {
+        let cmd = teseladb_range::command::Command::EmbedBackfill {
+            index: id,
+            definition: index.definition,
+            documents,
+            last: i == last,
+        };
+        backend.archive_command(from, &cmd)?;
+    }
+    Ok(())
+}
+
+/// Most bytes of documents' keys and versions one `EmbedBackfill` carries.
+const BACKFILL_BYTES: usize = 1 << 20;
+
+/// Bytes a document of an `EmbedBackfill` takes besides its key: its version and its key's length.
+const BACKFILL_DOCUMENT: usize = 12 + 4;
+
+/// `documents` cut into the lists of the orders of a build, each of at most [`BACKFILL_BYTES`]; one empty list for
+/// a range without documents, whose order notes the build all the same.
+fn backfill_orders(documents: Vec<(Vec<u8>, Hlc)>) -> Vec<Vec<(Vec<u8>, Hlc)>> {
+    let mut orders = vec![Vec::new()];
+    let mut bytes = 0;
+    for d in documents {
+        let size = d.0.len() + BACKFILL_DOCUMENT;
+        if bytes + size > BACKFILL_BYTES && orders.last().is_some_and(|o| !o.is_empty()) {
+            orders.push(Vec::new());
+            bytes = 0;
+        }
+        bytes += size;
+        if let Some(o) = orders.last_mut() {
+            o.push(d);
+        }
+    }
+    orders
 }
 
 /// Proposes the orders of every version the queue `qid` holds, batch by batch.
@@ -461,7 +597,26 @@ mod tests {
             value.push(0);
             assert_eq!(DerivedRow::decode(key, &value), None);
         }
+        let unbuilt = DerivedRow::Unbuilt { start: vec![1], end: vec![9], built: Some(2) };
+        let (key, value) = unbuilt.encode();
+        assert_eq!(DerivedRow::decode(key, &value), Some(unbuilt));
+        let unread = DerivedRow::Unread { document: vec![4], version: v };
+        let (key, value) = unread.encode();
+        assert_eq!(DerivedRow::decode(key, &value), Some(unread));
         assert_eq!(below(v), Hlc { physical: 7, logical: 1 });
         assert_eq!(below(Hlc { physical: 7, logical: 0 }), Hlc { physical: 6, logical: u32::MAX });
+    }
+
+    /// A build goes in orders of at most 1 MiB of keys and versions, and a range without documents gets one empty
+    /// order, which notes the build.
+    #[test]
+    fn a_build_is_cut_into_orders_of_at_most_one_mib() {
+        assert_eq!(backfill_orders(Vec::new()), vec![Vec::new()]);
+        let v = Hlc { physical: 1, logical: 0 };
+        let key = vec![7u8; 1000];
+        let per = BACKFILL_BYTES / (key.len() + BACKFILL_DOCUMENT);
+        let orders = backfill_orders(vec![(key, v); per + 1]);
+        let sizes: Vec<usize> = orders.iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![per, 1]);
     }
 }

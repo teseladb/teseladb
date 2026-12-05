@@ -47,8 +47,9 @@ fn the_documents_before_the_index_wait_and_the_last_order_notes_the_build() {
     let first = r.apply(ts(10), &backfill(&[(b"\x01b", ts(5))], false));
     assert_eq!(first, RangeOutput::Applied { ts: ts(10) });
     assert_eq!(r.sm.embed_backfilled(INDEX), None, "an order before the last notes nothing");
-    // The version written after the index already waits; it is not noted twice.
-    let rest = backfill(&[(b"\x01c", ts(5)), (b"\x01d", ts(8))], true);
+    // The version written after the index already waits; it is not noted twice. A document past
+    // the range's end, which a split gave another range, is not noted.
+    let rest = backfill(&[(b"\x01c", ts(5)), (b"\x01d", ts(8)), (b"\x01zz", ts(5))], true);
     assert_eq!(r.apply(ts(11), &rest), RangeOutput::Applied { ts: ts(11) });
     assert_eq!(r.sm.embed_backfilled(INDEX), Some(DEFINITION));
     assert_eq!(r.sm.embed_unbuilt(INDEX), None);
