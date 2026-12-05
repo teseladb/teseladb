@@ -73,8 +73,12 @@ pub fn write_section(model: &Model) -> Result<Vec<u8>, GraphError> {
 ///
 /// # Errors
 ///
-/// [`GraphError::SectionTooLarge`] for a section over the limit.
+/// [`GraphError::SectionTooLarge`] for a section over the limit, [`GraphError::FunctionsNotExpanded`] for a model
+/// with functions (the section holds the graph with its functions expanded).
 pub fn write_section_with(model: &Model, limits: &GraphLimits) -> Result<Vec<u8>, GraphError> {
+    if !model.functions.is_empty() {
+        return Err(GraphError::FunctionsNotExpanded { count: model.functions.len() });
+    }
     let mut w = Writer(Vec::new());
     w.u32(SECTION_VERSION);
     w.len(model.opsets.len());
@@ -131,7 +135,7 @@ pub fn read_section_with(
     if left > 0 {
         return Err(GraphError::SectionTrailing { len: left });
     }
-    let model = Model { opsets, graph };
+    let model = Model { opsets, graph, functions: Vec::new() };
     check_model(&model, tensor_count, limits)?;
     Ok(model)
 }
@@ -481,7 +485,16 @@ impl Reader<'_, '_> {
             let value = self.attribute(depth)?;
             attributes.push(Attribute { name, value });
         }
-        Ok(Node { name, domain, op_type, version, inputs, outputs, attributes })
+        Ok(Node {
+            name,
+            domain,
+            op_type,
+            overload: String::new(),
+            version,
+            inputs,
+            outputs,
+            attributes,
+        })
     }
 
     fn attribute(&mut self, depth: usize) -> Result<AttrValue, GraphError> {

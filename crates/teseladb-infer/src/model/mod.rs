@@ -11,6 +11,7 @@
 
 pub mod attribute;
 pub mod check;
+pub mod function;
 pub mod graph;
 pub mod node;
 pub mod section;
@@ -186,6 +187,20 @@ pub enum GraphError {
     },
     /// A name in the section that is not UTF-8.
     SectionUtf8,
+    /// An attribute of a function of the model the executor cannot hold.
+    UnsupportedFunctionAttribute {
+        /// The function.
+        function: String,
+        /// The attribute.
+        attribute: String,
+        /// Why.
+        reason: String,
+    },
+    /// A model written to a model file with its functions not expanded.
+    FunctionsNotExpanded {
+        /// How many functions the model still has.
+        count: usize,
+    },
 }
 
 impl fmt::Display for GraphError {
@@ -264,6 +279,12 @@ impl fmt::Display for GraphError {
             }
             GraphError::SectionTag { what, tag } => write!(f, "{what} {tag} in the graph section"),
             GraphError::SectionUtf8 => f.write_str("a name of the graph section is not UTF-8"),
+            GraphError::UnsupportedFunctionAttribute { function, attribute, reason } => {
+                write!(f, "attribute '{attribute}' of function '{function}': {reason}")
+            }
+            GraphError::FunctionsNotExpanded { count } => {
+                write!(f, "the model still has {count} functions; they are expanded before writing")
+            }
         }
     }
 }

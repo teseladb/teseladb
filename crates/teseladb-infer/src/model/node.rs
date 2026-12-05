@@ -20,6 +20,9 @@ pub struct Node {
     pub domain: String,
     /// Operator.
     pub op_type: String,
+    /// Overload of a function of the model the node calls; empty for none. The model file does not hold it: a
+    /// model's functions are expanded before it is written.
+    pub overload: String,
     /// Opset version of the domain the node was written for.
     pub version: i64,
     /// Values it reads, by index in its graph; `None` for a missing optional input.

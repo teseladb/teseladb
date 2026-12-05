@@ -1,19 +1,24 @@
 // Origin: 0001ca8a6eb9d6f01a1885656939bee7f60d7484445f4dfe385c5d264bf8f61e
+// Origin: f2182308499a452561aa678b6b0ef1fd6eafb78c76f85167fac80efec651927f
 //! Tests of the function bodies of the operators the format defines as functions (026 T220): each body parses into a
 //! function of its schema's inputs, outputs and attributes, and the body of an opset is chosen as the format's
 //! `OpSchema::GetFunction` chooses it. Then the expansion of the original's `function_utils` (T221): names that do
 //! not clash, attribute references, functions inside one another down to the limit and a recursive one refused, and
-//! the inference through a body of a schema with no inference function.
+//! the inference through a body of a schema with no inference function. Last, the functions of a model, with the
+//! models of the original's `FunctionTest` (its cases that run a model check here the nodes the expansion writes).
 
 use std::collections::BTreeMap;
 
 use teseladb_names::ONNX_DOMAIN_DEFAULT as STD;
 
 use super::bodies::{function_body, has_function};
-use super::function::{FunctionError, FunctionSource, MAX_FUNCTION_DEPTH, body_graph, expand};
+use super::function::{
+    FunctionError, FunctionSource, MAX_FUNCTION_DEPTH, body_graph, expand, expand_model,
+};
 use super::parser::Parser;
 use super::parser::proto::FunctionText;
-use crate::model::{AttrValue, Attribute, Graph, Node};
+use crate::model::section::write_section;
+use crate::model::{AttrValue, Attribute, Graph, GraphError, Model, Node, Opset, TensorValue};
 use crate::schema::{self, OpSchema};
 
 fn op(name: &str, since: i64) -> &'static OpSchema {
@@ -156,6 +161,7 @@ fn main_graph(nodes: &str) -> Graph {
         name: String::new(),
         domain: String::new(),
         op_type: String::new(),
+        overload: String::new(),
         version: 1,
         inputs: vec![],
         outputs: vec![],
@@ -287,4 +293,356 @@ fn a_schema_with_no_inference_function_is_inferred_through_its_body() {
             .expect("infers");
         assert_eq!(out, vec![Some((DataType::Bool, fixed(&[2, 3])))], "{op}");
     }
+}
+
+// The functions of a model (FunctionTest).
+
+/// A model from the text of its main graph, written as a function, and of its functions.
+fn local_model(main: &str, functions: &[&str]) -> Model {
+    let f = function(main);
+    let graph = body_graph(&f, &call_of_nothing()).expect("a graph");
+    let opsets =
+        f.opset_import.iter().map(|o| Opset { domain: o.domain.clone(), version: o.version });
+    Model {
+        opsets: opsets.collect(),
+        graph,
+        functions: functions.iter().map(|t| function(t)).collect(),
+    }
+}
+
+fn call_of_nothing() -> Node {
+    Node {
+        name: String::new(),
+        domain: String::new(),
+        op_type: String::new(),
+        overload: String::new(),
+        version: 1,
+        inputs: vec![],
+        outputs: vec![],
+        attributes: vec![],
+    }
+}
+
+fn ops(g: &Graph) -> Vec<&str> {
+    g.nodes.iter().map(|n| n.op_type.as_str()).collect()
+}
+
+fn float_constant(n: &Node) -> f32 {
+    let Some(AttrValue::Tensor(TensorValue::Inline { data, .. })) =
+        n.attribute("value").map(|a| &a.value)
+    else {
+        panic!("a constant tensor in {n:?}");
+    };
+    f32::from_le_bytes(data[..4].try_into().expect("4 bytes"))
+}
+
+const MAIN_ONE_CALL: &str = r#"<opset_import: [ "" : 16, "local" : 1 ]> agraph (x) => (y) {
+    y = local.myfun (x)
+}"#;
+
+const MYFUN_TWICE: &str = r#"<opset_import: [ "" : 16 ], domain: "local"> myfun (lx) => (ly) {
+    two = Constant <value = float[1] {2.0}> ()
+    ly = Mul (lx, two)
+}"#;
+
+#[test]
+fn function_test_basic() {
+    let out = expand_model(&local_model(MAIN_ONE_CALL, &[MYFUN_TWICE])).expect("expands");
+    assert!(out.functions.is_empty());
+    let g = &out.graph;
+    assert_eq!(ops(g), ["Constant", "Mul"]);
+    assert_eq!(names(g, &g.nodes[1].inputs), ["x", "_inlfunc_myfun_two"]);
+    assert_eq!(names(g, &g.nodes[1].outputs), ["y"]);
+    assert!(g.nodes.iter().all(|n| n.domain.is_empty() && n.version == 16));
+    assert_eq!(float_constant(&g.nodes[0]), 2.0);
+}
+
+#[test]
+fn function_test_renaming() {
+    let main = r#"<opset_import: [ "" : 16, "local" : 1 ]> agraph (x) => (y) {
+        y1 = local.myfun (x)
+        y = local.myfun (y1)
+    }"#;
+    let out = expand_model(&local_model(main, &[MYFUN_TWICE])).expect("expands");
+    let g = &out.graph;
+    assert_eq!(ops(g), ["Constant", "Mul", "Constant", "Mul"]);
+    assert_eq!(names(g, &g.nodes[1].inputs), ["x", "_inlfunc_myfun_two"]);
+    assert_eq!(names(g, &g.nodes[1].outputs), ["y1"]);
+    assert_eq!(names(g, &g.nodes[3].inputs), ["y1", "_inlfunc_myfun_token_0_two"]);
+    assert_eq!(names(g, &g.nodes[3].outputs), ["y"]);
+}
+
+const MAIN_TWO_CALLS_WITH_CONDITION: &str = r#"<opset_import: [ "" : 16, "local" : 1 ]>
+agraph (x) => (y) {
+    f = Constant <value = bool {0}> ()
+    t = Constant <value = bool {1}> ()
+    y1 = local.myfun (f, x)
+    y = local.myfun (t, y1)
+}"#;
+
+/// The inputs of the first node of a branch of an `If`.
+fn branch_reads(n: &Node, branch: &str) -> Vec<String> {
+    let Some(AttrValue::Graph(g)) = n.attribute(branch).map(|a| &a.value) else {
+        panic!("{branch} of {n:?}");
+    };
+    let last = g.nodes.last().expect("a node");
+    names(g, &last.inputs)
+}
+
+#[test]
+fn function_test_input_in_subgraph() {
+    let myfun = r#"<opset_import: [ "" : 16 ], domain: "local"> myfun (b, lx) => (ly) {
+        ly = If (b) <
+            then_branch = g1 () => (z_then) {
+                two = Constant <value = float[1] {2.0}> ()
+                z_then = Mul (lx, two)
+            },
+            else_branch = g2 () => (z_else) {
+                three = Constant <value = float[1] {3.0}> ()
+                z_else = Mul (lx, three)
+            }
+        >
+    }"#;
+    let out = expand_model(&local_model(MAIN_TWO_CALLS_WITH_CONDITION, &[myfun])).expect("expands");
+    let g = &out.graph;
+    assert_eq!(ops(g), ["Constant", "Constant", "If", "If"]);
+    assert_eq!(names(g, &g.nodes[2].inputs), ["f"]);
+    assert_eq!(branch_reads(&g.nodes[2], "then_branch"), ["x", "_inlfunc_myfun_two"]);
+    assert_eq!(branch_reads(&g.nodes[2], "else_branch"), ["x", "_inlfunc_myfun_three"]);
+    assert_eq!(branch_reads(&g.nodes[3], "then_branch"), ["y1", "_inlfunc_myfun_token_0_two"]);
+}
+
+#[test]
+fn function_test_temp_in_subgraph() {
+    let myfun = r#"<opset_import: [ "" : 16 ], domain: "local"> myfun (b, lx) => (ly) {
+        temp = Identity (lx)
+        ly = If (b) <
+            then_branch = g1 () => (z_then) {
+                two = Constant <value = float[1] {2.0}> ()
+                z_then = Mul (temp, two)
+            },
+            else_branch = g2 () => (z_else) {
+                three = Constant <value = float[1] {3.0}> ()
+                z_else = Mul (temp, three)
+            }
+        >
+    }"#;
+    let out = expand_model(&local_model(MAIN_TWO_CALLS_WITH_CONDITION, &[myfun])).expect("expands");
+    let g = &out.graph;
+    assert_eq!(ops(g), ["Constant", "Constant", "Identity", "If", "Identity", "If"]);
+    assert_eq!(names(g, &g.nodes[2].outputs), ["_inlfunc_myfun_temp"]);
+    assert_eq!(branch_reads(&g.nodes[3], "then_branch")[0], "_inlfunc_myfun_temp");
+    assert_eq!(names(g, &g.nodes[4].outputs), ["_inlfunc_myfun_token_0_temp"]);
+    assert_eq!(branch_reads(&g.nodes[5], "else_branch")[0], "_inlfunc_myfun_token_0_temp");
+}
+
+#[test]
+fn function_test_nested_call() {
+    let myfun = r#"<opset_import: [ "" : 16, "local" : 1], domain: "local"> myfun (lx) => (ly) {
+        one = Constant <value = float[1] {1.0}> ()
+        tmp = local.twice (lx)
+        ly = Add (tmp, one)
+    }"#;
+    let twice = r#"<opset_import: [ "" : 16 ], domain: "local"> twice (lx) => (ly) {
+        two = Constant <value = float[1] {2.0}> ()
+        ly = Mul (lx, two)
+    }"#;
+    let out = expand_model(&local_model(MAIN_ONE_CALL, &[myfun, twice])).expect("expands");
+    let g = &out.graph;
+    assert_eq!(ops(g), ["Constant", "Constant", "Mul", "Add"]);
+    assert_eq!(names(g, &g.nodes[2].inputs), ["x", "_inlfunc_twice_two"]);
+    assert_eq!(names(g, &g.nodes[2].outputs), ["_inlfunc_myfun_tmp"]);
+    assert_eq!(names(g, &g.nodes[3].inputs), ["_inlfunc_myfun_tmp", "_inlfunc_myfun_one"]);
+    assert_eq!(names(g, &g.nodes[3].outputs), ["y"]);
+}
+
+#[test]
+fn function_test_call_in_conditional() {
+    let myfun = r#"<opset_import: [ "" : 16, "local" : 1], domain: "local"> myfun (b, lx) => (ly) {
+        temp = Identity (lx)
+        ly = If (b) <
+            then_branch = g1 () => (z_then) {
+                two = Constant <value = float[1] {2.0}> ()
+                z_then = local.MulFun (temp, two)
+            },
+            else_branch = g2 () => (z_else) {
+                three = Constant <value = float[1] {3.0}> ()
+                z_else = local.MulFun (temp, three)
+            }
+        >
+    }"#;
+    let mul_fun = r#"<opset_import: [ "" : 16 ], domain: "local"> MulFun (ax, bx) => (cx) {
+        cx = Mul (ax, bx)
+    }"#;
+    let out = expand_model(&local_model(MAIN_TWO_CALLS_WITH_CONDITION, &[myfun, mul_fun]))
+        .expect("expands");
+    let g = &out.graph;
+    let Some(AttrValue::Graph(then)) = g.nodes[3].attribute("then_branch").map(|a| &a.value) else {
+        panic!("a branch");
+    };
+    assert_eq!(ops(then), ["Constant", "Mul"]);
+    assert_eq!(names(then, &then.nodes[1].inputs), ["_inlfunc_myfun_temp", "_inlfunc_myfun_two"]);
+    assert_eq!(names(then, &then.nodes[1].outputs), ["_inlfunc_myfun_z_then"]);
+}
+
+#[test]
+fn function_test_rejects_recursive_local_functions() {
+    let main = |op: &str| {
+        format!(
+            r#"<opset_import: [ "" : 16, "local" : 1 ]> agraph (x) => (y) {{ y = local.{op} (x) }}"#
+        )
+    };
+    let header = r#"<opset_import: [ "" : 16, "local" : 1 ], domain: "local">"#;
+    let self_recursive =
+        format!("{header} self_recursive (lx) => (ly) {{ ly = local.self_recursive (lx) }}");
+    let e = expand_model(&local_model(&main("self_recursive"), &[&self_recursive]))
+        .expect_err("refused");
+    assert_eq!(e, FunctionError::Recursive { op: "self_recursive".into() });
+    let first = format!("{header} first (lx) => (ly) {{ ly = local.second (lx) }}");
+    let second = format!("{header} second (lx) => (ly) {{ ly = local.first (lx) }}");
+    let e = expand_model(&local_model(&main("first"), &[&first, &second])).expect_err("refused");
+    assert_eq!(e, FunctionError::Recursive { op: "first".into() });
+    // Through a subgraph.
+    let recursive_if = format!(
+        r#"{header} recursive_if (lx) => (ly) {{
+            temp = Identity (lx)
+            cond = Constant <value = bool {{1}}> ()
+            ly = If (cond) <
+                then_branch = then_graph () => (then_out) {{ then_out = local.recursive_if (temp) }},
+                else_branch = else_graph () => (else_out) {{ else_out = Identity (temp) }}
+            >
+        }}"#
+    );
+    let e =
+        expand_model(&local_model(&main("recursive_if"), &[&recursive_if])).expect_err("refused");
+    assert_eq!(e, FunctionError::Recursive { op: "recursive_if".into() });
+}
+
+#[test]
+fn function_test_attr_name() {
+    let main = r#"<opset_import: [ "" : 16, "local" : 1 ]> agraph (x) => (y) {
+        y = local.myfun <s = 0> (x)
+    }"#;
+    let myfun = r#"<opset_import: [ "" : 16 ], domain: "local"> myfun <s> (lx) => (ly) {
+        d = Shape <start : int = @s> (lx)
+        df = Cast <to = 1> (d)
+        ly = Mul (lx, df)
+    }"#;
+    let out = expand_model(&local_model(main, &[myfun])).expect("expands");
+    let g = &out.graph;
+    assert_eq!(ops(g), ["Shape", "Cast", "Mul"]);
+    assert_eq!(
+        g.nodes[0].attributes,
+        [Attribute { name: "start".into(), value: AttrValue::Int(0) }]
+    );
+}
+
+#[test]
+fn function_test_attr_with_default() {
+    let main = r#"<opset_import: [ "" : 16, "local" : 1 ]> agraph (x) => (y) {
+        y0 = local.myfun <a = 2.0> (x)
+        y1 = local.myfun (x)
+        y = Add (y0, y1)
+    }"#;
+    let myfun = r#"<opset_import: [ "" : 16 ], domain: "local"> myfun <a: float=1.0> (x) => (y) {
+        x2 = Constant <value_float: float=@a>()
+        x3 = CastLike (x2, x)
+        y = Add (x, x3)
+    }"#;
+    let out = expand_model(&local_model(main, &[myfun])).expect("expands");
+    let g = &out.graph;
+    assert_eq!(ops(g), ["Constant", "CastLike", "Add", "Constant", "CastLike", "Add", "Add"]);
+    let value = |n: &Node| n.attribute("value_float").map(|a| a.value.clone());
+    assert_eq!(value(&g.nodes[0]), Some(AttrValue::Float(2.0)), "the call's value");
+    assert_eq!(value(&g.nodes[3]), Some(AttrValue::Float(1.0)), "the function's default");
+}
+
+#[test]
+fn function_test_variadics_non_input_output_and_unused_inputs() {
+    let main =
+        r#"<opset_import: ["" : 17, "local" : 1]> mymodel (x) => (y) { y = local.func (x) }"#;
+    let func = r#"<opset_import: ["" : 17 ], domain: "local"> func (a) => (y) {
+        b = Identity(a)
+        z = Concat <axis = 0> (b, a, b)
+        y, w = Split (z)
+    }"#;
+    let out = expand_model(&local_model(main, &[func])).expect("expands");
+    let g = &out.graph;
+    assert_eq!(names(g, &g.nodes[1].inputs), ["_inlfunc_func_b", "x", "_inlfunc_func_b"]);
+    assert_eq!(names(g, &g.nodes[2].outputs), ["y", "_inlfunc_func_w"]);
+    let main = r#"<opset_import: ["" : 17, "local" : 1]> mymodel (x) => (y) {
+        y = local.func (x, x, x)
+    }"#;
+    let func = r#"<opset_import: ["" : 17 ], domain: "local"> func (a, b, c) => (y) {
+        y = Mul (a, b)
+    }"#;
+    let out = expand_model(&local_model(main, &[func])).expect("expands");
+    assert_eq!(names(&out.graph, &out.graph.nodes[0].inputs), ["x", "x"]);
+}
+
+#[test]
+fn function_test_overloaded_functions() {
+    let main = r#"<opset_import: [ "" : 17, "local" : 1 ]> agraph (x) => (y, z) {
+        y = local.myfun:double_it (x)
+        z = local.myfun:triple_it (x)
+    }"#;
+    let overload = |name: &str, factor: &str| {
+        format!(
+            r#"<opset_import: [ "" : 17 ], domain: "local", overload: "{name}"> myfun (lx) => (ly) {{
+                k = Constant <value = float[1] {{{factor}}}> ()
+                ly = Mul (lx, k)
+            }}"#
+        )
+    };
+    let (double, triple) = (overload("double_it", "2.0"), overload("triple_it", "3.0"));
+    let out = expand_model(&local_model(main, &[&double, &triple])).expect("expands");
+    let g = &out.graph;
+    assert_eq!(ops(g), ["Constant", "Mul", "Constant", "Mul"]);
+    assert_eq!(float_constant(&g.nodes[0]), 2.0);
+    assert_eq!(names(g, &g.nodes[1].outputs), ["y"]);
+    assert_eq!(float_constant(&g.nodes[2]), 3.0);
+    assert_eq!(names(g, &g.nodes[3].outputs), ["z"]);
+}
+
+/// The model the reader loads carries its functions, with their overload, their attributes with a default and their
+/// references; the expansion empties the list, and a model with functions left is not written to a model file.
+#[test]
+fn a_loaded_model_carries_its_functions_until_they_are_expanded() {
+    use crate::model::load;
+    use crate::onnx::build::{
+        FLOAT, attr_float, function as function_proto, graph, model, node, opset, value_info,
+    };
+    use crate::onnx::wire::Writer;
+    use crate::onnx::{Limits, NoExternalFiles};
+
+    let mut reference = Writer::new();
+    reference.string(1, "value_float").int(20, 1).string(21, "a");
+    let mut constant = node("Constant", &[], &["c"]);
+    constant.message(5, &reference);
+    let body =
+        [constant, node("CastLike", &["c", "lx"], &["c2"]), node("Add", &["lx", "c2"], &["ly"])];
+    let mut f = function_proto("local", "myfun", &["lx"], &["ly"], &body, &[opset("", 16)]);
+    f.message(11, &attr_float("a", 1.0)).string(13, "plus");
+    let mut call = node("myfun", &["x"], &["y"]);
+    call.string(7, "local").string(8, "plus");
+    let g =
+        graph("g", &[call], &[], &[value_info("x", FLOAT, &[3])], &[value_info("y", FLOAT, &[3])]);
+    let mut m = model(8, &[opset("", 16), opset("local", 1)], &g);
+    m.message(25, &f);
+    let file = m.finish();
+    let loaded = load(&file, &Limits::default(), &NoExternalFiles).expect("loads").model;
+    let f = &loaded.functions[0];
+    assert_eq!(
+        (f.domain.as_str(), f.name.as_str(), f.overload.as_str()),
+        ("local", "myfun", "plus")
+    );
+    assert_eq!(f.attribute_proto[0].f, 1.0);
+    assert_eq!(f.nodes[0].attributes[0].ref_attr_name.as_deref(), Some("a"));
+    assert_eq!(loaded.graph.nodes[0].overload, "plus");
+    assert_eq!(write_section(&loaded), Err(GraphError::FunctionsNotExpanded { count: 1 }));
+    let out = expand_model(&loaded).expect("expands");
+    assert!(out.functions.is_empty());
+    assert_eq!(ops(&out.graph), ["Constant", "CastLike", "Add"]);
+    assert_eq!(out.graph.nodes[0].attributes[0].value, AttrValue::Float(1.0));
+    assert!(write_section(&out).is_ok());
 }
