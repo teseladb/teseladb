@@ -1,5 +1,5 @@
 //! The derived writes that carry the vectors of levels 2 and 3 through the range's log (026
-//! FR-065, FR-067, FR-069, FR-070): the body of the range's `DerivedWrite` command, format 6 of
+//! FR-065, FR-067, FR-069, FR-070): the body of the range's `DerivedWrite` command (kind 30), format 9 of
 //! `range-commands.md` of 005, in the little-endian codec of the commands.
 //!
 //! The body is the search index (u64) and the version of its definition (u64), the document's key
