@@ -1,0 +1,499 @@
+//! From the original's `tokenizer.json` to the tokenizer a static model file carries (026 FR-013, FR-019,
+//! `contracts/model-catalog.md`, «Tensores de cada ejecutor»): the vocabulary as the trie of
+//! [`crate::tokenizer::vocab`], the Unigram scores, the precompiled character map as the original has it (decoded from
+//! its base64), the added tokens ([`crate::tokenizer::added::encode`]) and the scalar settings
+//! ([`TokenizerSettings`]).
+//!
+//! It takes the two tokenizers of the level-1 list and nothing else, and refuses any part it would not run the same
+//! way, so a converted file never cuts a text differently from the original:
+//!
+//! - WordPiece: the `BertNormalizer` (an unset `strip_accents` follows `lowercase`), the `BertPreTokenizer` and the
+//!   `WordPiece` model.
+//! - Unigram: a sequence of normalizers made of `Precompiled`, a `Replace` of one ASCII character by itself between
+//!   spaces, a `Replace` of runs of white space by one space followed by a `Strip` of both ends (and, before it, a
+//!   `Replace` of runs of spaces, which it covers), the `Metaspace` pre-tokenizer with `▁`, `prepend_scheme: always`
+//!   and no split, and the `Unigram` model without byte fallback.
+//!
+//! The cap is not in `tokenizer.json`: it is the runtime the reference runs the model with ([`Cap`]).
+
+use std::fmt;
+
+use teseladb_json::Value;
+
+use crate::executor::{
+    TENSOR_ADDED_TOKENS, TENSOR_CHARSMAP, TENSOR_UNIGRAM_SCORES, TENSOR_VOCABULARY,
+};
+use crate::tokenizer::added::{
+    AddedTokenEntry, AddedTokenError, AddedTokens, FLAG_LSTRIP, FLAG_NORMALIZED, FLAG_RSTRIP,
+    FLAG_SINGLE_WORD, FLAG_SPECIAL, encode,
+};
+use crate::tokenizer::max_length::median_piece_chars;
+use crate::tokenizer::normalize::BertNormalizer;
+use crate::tokenizer::settings::{Common, TokenizerSettings};
+use crate::tokenizer::stream::METASPACE;
+use crate::tokenizer::vocab::{VocabError, build};
+use crate::weights::format::DType;
+use crate::weights::model_writer::TensorData;
+
+/// How the reference runs the model, which decides its cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cap {
+    /// The authors' library of the static models: it keeps the first `max_tokens` × the median byte length of the
+    /// pieces characters, caps the ids at `max_tokens` and drops the unknown token (`tokenizer/max_length.rs`).
+    Capped,
+    /// The plain tokenizer: no cap, the unknown token kept.
+    None,
+}
+
+/// Why a `tokenizer.json` is not converted.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenizerJsonError {
+    /// It is not JSON.
+    Json(teseladb_json::Error),
+    /// A field the conversion reads is missing or of another type.
+    Field(&'static str),
+    /// A part the node does not run the same way as the original.
+    Unsupported(String),
+    /// The vocabulary does not make a trie.
+    Vocab(VocabError),
+    /// The ids of the vocabulary are not 0 to its size, each once.
+    VocabularyIds,
+    /// The unknown token is not a piece of the vocabulary.
+    UnknownToken,
+    /// The character map is not base64.
+    Base64,
+    /// The added tokens are not a list the node runs.
+    AddedTokens(AddedTokenError),
+    /// A setting does not fit its field in the model file.
+    TooLarge(&'static str),
+}
+
+impl fmt::Display for TokenizerJsonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TokenizerJsonError::Json(e) => write!(f, "tokenizer.json: {e}"),
+            TokenizerJsonError::Field(field) => {
+                write!(f, "tokenizer.json: {field} is missing or of another type")
+            }
+            TokenizerJsonError::Unsupported(what) => {
+                write!(f, "tokenizer.json: {what} is not run the same way by the node")
+            }
+            TokenizerJsonError::Vocab(e) => write!(f, "tokenizer.json: vocabulary: {e}"),
+            TokenizerJsonError::VocabularyIds => {
+                f.write_str("tokenizer.json: the vocabulary's ids are not 0 to its size, each once")
+            }
+            TokenizerJsonError::UnknownToken => {
+                f.write_str("tokenizer.json: the unknown token is not in the vocabulary")
+            }
+            TokenizerJsonError::Base64 => {
+                f.write_str("tokenizer.json: the precompiled character map is not base64")
+            }
+            TokenizerJsonError::AddedTokens(e) => write!(f, "tokenizer.json: {e}"),
+            TokenizerJsonError::TooLarge(field) => {
+                write!(f, "tokenizer.json: {field} does not fit the model file")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TokenizerJsonError {}
+
+/// The tokenizer's part that differs by kind.
+#[derive(Debug, Clone, PartialEq)]
+enum Kind {
+    WordPiece { normalizer: BertNormalizer, prefix: String, max_word_chars: u32 },
+    Unigram { scores: Vec<u8>, charsmap: Vec<u8>, spaced_ascii: String, collapse_whitespace: bool },
+}
+
+/// The tokenizer of a static model, converted: what its model file carries.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConvertedTokenizer {
+    common: Common,
+    kind: Kind,
+    pieces: usize,
+    vocabulary: Vec<u8>,
+    added_tokens: Vec<u8>,
+    shapes: [[u64; 1]; 4],
+}
+
+fn field<'v>(v: &'v Value, key: &'static str) -> Result<&'v Value, TokenizerJsonError> {
+    v.get(key).ok_or(TokenizerJsonError::Field(key))
+}
+
+fn text<'v>(v: &'v Value, key: &'static str) -> Result<&'v str, TokenizerJsonError> {
+    field(v, key)?.as_str().ok_or(TokenizerJsonError::Field(key))
+}
+
+fn boolean(v: &Value, key: &'static str) -> Result<bool, TokenizerJsonError> {
+    field(v, key)?.as_bool().ok_or(TokenizerJsonError::Field(key))
+}
+
+fn id(v: &Value, key: &'static str) -> Result<u32, TokenizerJsonError> {
+    let n = field(v, key)?.as_u64().ok_or(TokenizerJsonError::Field(key))?;
+    u32::try_from(n).map_err(|_| TokenizerJsonError::TooLarge(key))
+}
+
+fn unsupported(what: impl Into<String>) -> TokenizerJsonError {
+    TokenizerJsonError::Unsupported(what.into())
+}
+
+/// Every field of `v` that is not null and is not one of `known` is a part the conversion would leave out.
+fn only(v: &Value, part: &str, known: &[&str]) -> Result<(), TokenizerJsonError> {
+    let object =
+        v.as_object().ok_or_else(|| unsupported(format!("{part} that is not an object")))?;
+    match object.iter().find(|(k, value)| !known.contains(k) && !value.is_null()) {
+        Some((k, _)) => Err(unsupported(format!("{part} field {k}"))),
+        None => Ok(()),
+    }
+}
+
+impl ConvertedTokenizer {
+    /// Converts the bytes of a `tokenizer.json` run with `cap`.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenizerJsonError`]: the first part that is missing, of another type or not run the same way.
+    pub fn from_json(json: &[u8], cap: Cap) -> Result<ConvertedTokenizer, TokenizerJsonError> {
+        let root = teseladb_json::parse(json).map_err(TokenizerJsonError::Json)?;
+        for (key, part) in [("truncation", "truncation"), ("padding", "padding")] {
+            if !field(&root, key)?.is_null() {
+                return Err(unsupported(part));
+            }
+        }
+        let model = field(&root, "model")?;
+        let (entries, unknown_id, kind) = match text(model, "type")? {
+            "WordPiece" => wordpiece(&root, model)?,
+            "Unigram" => unigram(&root, model)?,
+            other => return Err(unsupported(format!("the model {other}"))),
+        };
+        let keys: Vec<(&[u8], u32)> = entries.iter().map(|(p, i)| (p.as_bytes(), *i)).collect();
+        let vocabulary = build(&keys).map_err(TokenizerJsonError::Vocab)?;
+        let added = added_tokens(&root)?;
+        let added_tokens = encode(&added);
+        AddedTokens::from_bytes(&added_tokens).map_err(TokenizerJsonError::AddedTokens)?;
+        if added.iter().any(|t| t.id as usize >= entries.len()) {
+            return Err(TokenizerJsonError::VocabularyIds);
+        }
+        let chars_per_token = match cap {
+            Cap::Capped => {
+                let added_texts: Vec<&str> = added.iter().map(|t| t.content).collect();
+                let pieces = entries
+                    .iter()
+                    .filter(|(p, _)| !added_texts.contains(&p.as_str()))
+                    .map(|(p, _)| p.as_str());
+                u32::try_from(median_piece_chars(pieces))
+                    .map_err(|_| TokenizerJsonError::TooLarge("the median piece"))?
+            }
+            Cap::None => 0,
+        };
+        let common = Common { unknown_id, chars_per_token, drop_unknown: cap == Cap::Capped };
+        // One score per piece, as the vocabulary is read.
+        let (scores_len, charsmap_len) = match &kind {
+            Kind::Unigram { scores, charsmap, .. } => {
+                (scores.len() as u64 / 8, charsmap.len() as u64)
+            }
+            Kind::WordPiece { .. } => (0, 0),
+        };
+        Ok(ConvertedTokenizer {
+            common,
+            kind,
+            pieces: entries.len(),
+            shapes: [
+                [vocabulary.len() as u64],
+                [added_tokens.len() as u64],
+                [scores_len],
+                [charsmap_len],
+            ],
+            vocabulary,
+            added_tokens,
+        })
+    }
+
+    /// Pieces of the vocabulary: the rows the table has to have.
+    #[must_use]
+    pub fn pieces(&self) -> usize {
+        self.pieces
+    }
+
+    /// The settings, which go to `architecture` with [`TokenizerSettings::parameters`].
+    #[must_use]
+    pub fn settings(&self) -> TokenizerSettings<'_> {
+        match &self.kind {
+            Kind::WordPiece { normalizer, prefix, max_word_chars } => {
+                TokenizerSettings::WordPiece {
+                    common: self.common,
+                    normalizer: *normalizer,
+                    continuation_prefix: prefix,
+                    max_word_chars: *max_word_chars,
+                }
+            }
+            Kind::Unigram { spaced_ascii, collapse_whitespace, .. } => TokenizerSettings::Unigram {
+                common: self.common,
+                spaced_ascii,
+                collapse_whitespace: *collapse_whitespace,
+            },
+        }
+    }
+
+    /// The tensors of the tokenizer, beside the table and the weights, in the order the model file has them.
+    #[must_use]
+    pub fn tensors(&self) -> Vec<TensorData<'_>> {
+        let [vocab, added, scores, charsmap] = &self.shapes;
+        let mut out = vec![
+            TensorData {
+                name: TENSOR_VOCABULARY,
+                dtype: DType::U8,
+                shape: vocab,
+                bytes: &self.vocabulary,
+            },
+            TensorData {
+                name: TENSOR_ADDED_TOKENS,
+                dtype: DType::U8,
+                shape: added,
+                bytes: &self.added_tokens,
+            },
+        ];
+        if let Kind::Unigram { scores: s, charsmap: c, .. } = &self.kind {
+            out.push(TensorData {
+                name: TENSOR_UNIGRAM_SCORES,
+                dtype: DType::F64,
+                shape: scores,
+                bytes: s,
+            });
+            out.push(TensorData {
+                name: TENSOR_CHARSMAP,
+                dtype: DType::U8,
+                shape: charsmap,
+                bytes: c,
+            });
+        }
+        out
+    }
+}
+
+type Converted = (Vec<(String, u32)>, u32, Kind);
+
+fn wordpiece(root: &Value, model: &Value) -> Result<Converted, TokenizerJsonError> {
+    only(
+        model,
+        "the WordPiece model",
+        &["type", "unk_token", "continuing_subword_prefix", "max_input_chars_per_word", "vocab"],
+    )?;
+    let normalizer = field(root, "normalizer")?;
+    if text(normalizer, "type")? != "BertNormalizer" {
+        return Err(unsupported("a WordPiece normalizer other than BertNormalizer"));
+    }
+    only(
+        normalizer,
+        "the BertNormalizer",
+        &["type", "clean_text", "handle_chinese_chars", "strip_accents", "lowercase"],
+    )?;
+    let lowercase = boolean(normalizer, "lowercase")?;
+    let strip_accents = match field(normalizer, "strip_accents")? {
+        Value::Null => lowercase,
+        v => v.as_bool().ok_or(TokenizerJsonError::Field("strip_accents"))?,
+    };
+    let pre = field(root, "pre_tokenizer")?;
+    if text(pre, "type")? != "BertPreTokenizer" {
+        return Err(unsupported("a WordPiece pre-tokenizer other than BertPreTokenizer"));
+    }
+    let vocab = field(model, "vocab")?.as_object().ok_or(TokenizerJsonError::Field("vocab"))?;
+    let mut entries = Vec::with_capacity(vocab.len());
+    for (piece, v) in vocab.iter() {
+        let i = v.as_u64().and_then(|n| u32::try_from(n).ok());
+        entries.push((piece.to_owned(), i.ok_or(TokenizerJsonError::VocabularyIds)?));
+    }
+    check_ids(&mut entries)?;
+    let unk = text(model, "unk_token")?;
+    let unknown_id = vocab
+        .get(unk)
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(TokenizerJsonError::UnknownToken)?;
+    let kind = Kind::WordPiece {
+        normalizer: BertNormalizer {
+            clean_text: boolean(normalizer, "clean_text")?,
+            handle_chinese_chars: boolean(normalizer, "handle_chinese_chars")?,
+            strip_accents,
+            lowercase,
+        },
+        prefix: text(model, "continuing_subword_prefix")?.to_owned(),
+        max_word_chars: id(model, "max_input_chars_per_word")?,
+    };
+    Ok((entries, unknown_id, kind))
+}
+
+/// The ids are 0 to the size, each once; the entries end sorted by id.
+fn check_ids(entries: &mut [(String, u32)]) -> Result<(), TokenizerJsonError> {
+    entries.sort_by_key(|e| e.1);
+    if entries.iter().enumerate().any(|(i, e)| e.1 as usize != i) {
+        return Err(TokenizerJsonError::VocabularyIds);
+    }
+    Ok(())
+}
+
+fn unigram(root: &Value, model: &Value) -> Result<Converted, TokenizerJsonError> {
+    only(model, "the Unigram model", &["type", "unk_id", "vocab", "byte_fallback"])?;
+    if field(model, "byte_fallback")?.as_bool() != Some(false) {
+        return Err(unsupported("Unigram byte_fallback"));
+    }
+    let pre = field(root, "pre_tokenizer")?;
+    only(pre, "the Metaspace pre-tokenizer", &["type", "replacement", "prepend_scheme", "split"])?;
+    let metaspace = METASPACE.to_string();
+    if text(pre, "type")? != "Metaspace"
+        || text(pre, "replacement")? != metaspace
+        || text(pre, "prepend_scheme")? != "always"
+        || boolean(pre, "split")?
+    {
+        return Err(unsupported(
+            "a Unigram pre-tokenizer other than Metaspace ▁, always, no split",
+        ));
+    }
+    let (charsmap, spaced_ascii, collapse_whitespace) =
+        metaspace_normalizer(field(root, "normalizer")?)?;
+    let vocab = field(model, "vocab")?.as_array().ok_or(TokenizerJsonError::Field("vocab"))?;
+    let mut entries = Vec::with_capacity(vocab.len());
+    let mut scores = Vec::with_capacity(vocab.len() * 8);
+    for (i, pair) in vocab.iter().enumerate() {
+        let (piece, score) = match pair.as_array() {
+            Some([p, s]) => (p.as_str(), s.as_f64()),
+            _ => (None, None),
+        };
+        let (Some(piece), Some(score)) = (piece, score) else {
+            return Err(TokenizerJsonError::Field("vocab"));
+        };
+        let i = u32::try_from(i).map_err(|_| TokenizerJsonError::TooLarge("vocab"))?;
+        entries.push((piece.to_owned(), i));
+        scores.extend_from_slice(&score.to_le_bytes());
+    }
+    let unknown_id = id(model, "unk_id")?;
+    if unknown_id as usize >= entries.len() {
+        return Err(TokenizerJsonError::UnknownToken);
+    }
+    let kind = Kind::Unigram { scores, charsmap, spaced_ascii, collapse_whitespace };
+    Ok((entries, unknown_id, kind))
+}
+
+/// The normalizer of a Unigram model flattened into its steps, read into the character map, the ASCII characters
+/// spaced apart and the folding of white space.
+fn metaspace_normalizer(n: &Value) -> Result<(Vec<u8>, String, bool), TokenizerJsonError> {
+    let mut steps = Vec::new();
+    flatten(n, &mut steps)?;
+    let mut charsmap = Vec::new();
+    let mut spaced = String::new();
+    let mut spaces_folded = false;
+    let mut collapse = false;
+    let mut stripped = false;
+    for step in steps {
+        if collapse && !stripped && text(step, "type")? != "Strip" {
+            return Err(unsupported("a normalizer step between the folding and the Strip"));
+        }
+        match text(step, "type")? {
+            "Precompiled"
+                if charsmap.is_empty() && spaced.is_empty() && !spaces_folded && !collapse =>
+            {
+                charsmap = base64(text(step, "precompiled_charsmap")?)?;
+            }
+            "Replace" => {
+                let pattern = field(step, "pattern")?;
+                let content = text(step, "content")?;
+                match (pattern.get("Regex").and_then(Value::as_str), pattern.get("String")) {
+                    (Some(" {2,}"), None) if content == " " && !collapse => spaces_folded = true,
+                    (Some("\\s+"), None) if content == " " && !collapse => collapse = true,
+                    (None, Some(s)) => {
+                        let c = s.as_str().ok_or(TokenizerJsonError::Field("pattern"))?;
+                        let one = c.len() == 1 && c.is_ascii() && !c.trim().is_empty();
+                        if !one || content != format!(" {c} ") || spaced.contains(c) || collapse {
+                            return Err(unsupported(format!("a Replace of {c:?} by {content:?}")));
+                        }
+                        spaced.push_str(c);
+                    }
+                    _ => return Err(unsupported("a Replace of another pattern")),
+                }
+            }
+            "Strip" if collapse && !stripped => {
+                if !(boolean(step, "strip_left")? && boolean(step, "strip_right")?) {
+                    return Err(unsupported("a Strip of one end"));
+                }
+                stripped = true;
+            }
+            other => return Err(unsupported(format!("the normalizer step {other} there"))),
+        }
+    }
+    // Folding runs of spaces alone, without the folding of every white space, is not a step of the node's.
+    if collapse != stripped || (spaces_folded && !collapse) {
+        return Err(unsupported("a folding of white space without its Strip"));
+    }
+    Ok((charsmap, spaced, collapse))
+}
+
+fn flatten<'v>(n: &'v Value, out: &mut Vec<&'v Value>) -> Result<(), TokenizerJsonError> {
+    if text(n, "type")? != "Sequence" {
+        out.push(n);
+        return Ok(());
+    }
+    let list =
+        field(n, "normalizers")?.as_array().ok_or(TokenizerJsonError::Field("normalizers"))?;
+    for step in list {
+        flatten(step, out)?;
+    }
+    Ok(())
+}
+
+fn added_tokens(root: &Value) -> Result<Vec<AddedTokenEntry<'_>>, TokenizerJsonError> {
+    let list =
+        field(root, "added_tokens")?.as_array().ok_or(TokenizerJsonError::Field("added_tokens"))?;
+    let mut out = Vec::with_capacity(list.len());
+    for t in list {
+        let flag = |key: &'static str, bit: u8| {
+            Ok::<u8, TokenizerJsonError>(if boolean(t, key)? { bit } else { 0 })
+        };
+        out.push(AddedTokenEntry {
+            content: text(t, "content")?,
+            id: id(t, "id")?,
+            flags: flag("special", FLAG_SPECIAL)?
+                | flag("normalized", FLAG_NORMALIZED)?
+                | flag("single_word", FLAG_SINGLE_WORD)?
+                | flag("lstrip", FLAG_LSTRIP)?
+                | flag("rstrip", FLAG_RSTRIP)?,
+        });
+    }
+    Ok(out)
+}
+
+/// Standard base64 with padding, as the original writes the character map.
+fn base64(s: &str) -> Result<Vec<u8>, TokenizerJsonError> {
+    let value = |c: u8| -> Result<u32, TokenizerJsonError> {
+        Ok(u32::from(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(TokenizerJsonError::Base64),
+        }))
+    };
+    let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err(TokenizerJsonError::Base64);
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let quads = bytes.len() / 4;
+    for (q, quad) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let pad = quad.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && q + 1 != quads) {
+            return Err(TokenizerJsonError::Base64);
+        }
+        let mut n = 0u32;
+        for &c in &quad[..4 - pad] {
+            n = (n << 6) | value(c)?;
+        }
+        n <<= 6 * pad as u32;
+        let [_, a, b, c] = n.to_be_bytes();
+        out.extend_from_slice(&[a, b, c][..3 - pad]);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests;

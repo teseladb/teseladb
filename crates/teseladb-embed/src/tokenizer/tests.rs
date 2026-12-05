@@ -119,7 +119,7 @@ impl<'a> Reader<'a> {
 
 /// The charsmap blob of the original's format from (key, replacement) entries: the trie's size in bytes, its units
 /// and the NUL-terminated replacements, which the units point into.
-pub(super) fn charsmap_blob(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+pub(crate) fn charsmap_blob(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     let mut normalized = Vec::new();
     let mut keys = Vec::with_capacity(entries.len());
     for (key, replacement) in entries {
