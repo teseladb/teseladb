@@ -70,7 +70,8 @@ fn the_passages_do_not_depend_on_where_the_steps_cut() {
     for strategy in STRATEGIES {
         let c = config(strategy, 24, 6);
         let whole = chunk_text(&text, &c, &mut Words).passages;
-        assert!(whole.len() > 10);
+        // Several windows even in the short document of Miri.
+        assert!(whole.len() > 3, "{strategy:?}: {} passages", whole.len());
         assert_eq!(stepped(&text, &c, || 1).0, whole, "{strategy:?}: one byte");
         let random = || {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
