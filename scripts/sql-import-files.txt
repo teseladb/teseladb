@@ -711,6 +711,7 @@ brought	crates/teseladb-sqlplan/src/expr/logical_plan/mod.rs
 brought	crates/teseladb-sqlplan/src/expr/logical_plan/plan.rs
 brought	crates/teseladb-sqlplan/src/expr/logical_plan/statement.rs
 brought	crates/teseladb-sqlplan/src/expr/logical_plan/tree_node.rs
+own	crates/teseladb-sqlplan/src/expr/logical_plan/vector_search.rs
 brought	crates/teseladb-sqlplan/src/expr/mod.rs
 brought	crates/teseladb-sqlplan/src/expr/operation.rs
 brought	crates/teseladb-sqlplan/src/expr/partition_evaluator.rs
@@ -811,6 +812,8 @@ brought	crates/teseladb-sqlplan/src/optimizer/simplify_expressions/utils.rs
 brought	crates/teseladb-sqlplan/src/optimizer/single_distinct_to_groupby.rs
 brought	crates/teseladb-sqlplan/src/optimizer/unions_to_filter.rs
 brought	crates/teseladb-sqlplan/src/optimizer/utils.rs
+own	crates/teseladb-sqlplan/src/optimizer/vector_top_k.rs
+own	crates/teseladb-sqlplan/src/optimizer/vector_top_k/tests.rs
 brought	crates/teseladb-sqlplan/src/physical_common/datum.rs
 brought	crates/teseladb-sqlplan/src/physical_common/mod.rs
 brought	crates/teseladb-sqlplan/src/physical_common/physical_expr.rs
