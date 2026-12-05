@@ -45,7 +45,7 @@ use teseladb_sql::explain::{
 use teseladb_sql::infer::sample_schema;
 use teseladb_sql::introspection::{
     INFORMATION_SCHEMA, PG_CATALOG, SessionFacts, Visible, catalog_tables, functions,
-    is_catalog_schema, register, visible,
+    is_catalog_schema, register, visible_with,
 };
 use teseladb_sql::session::{Answer, Session, SessionKey, Sessions};
 use teseladb_sql::source::{BatchDecoder, CollectionSource, TableKind};

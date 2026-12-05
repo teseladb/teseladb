@@ -345,6 +345,107 @@ files for the simulator's `sql-archive` workload; the node chooses them with `Re
 `teseladb-server/tests/sql_archive_reads.rs` compares SQL over released windows with the MQL reads, on one node and on
 three node processes.
 
+## Vectors
+
+The vector family belongs to specification `026-incrustaciones` (FR-050 to FR-061, `contracts/sql-vector.md`). The
+examples of this section run, in order and in one session, against a node with a collection `docs` whose `emb` holds
+vectors of three dimensions under the vector index `by_emb` (`euclidean`, with `cat` as a `filter` field):
+`teseladb-server/tests/sql_vector.rs` (`the_examples_of_the_native_sql_page_run_on_a_node`) reads them from this page.
+
+The type. A field of BSON vectors (binary subtype 9) or of arrays of numbers is `VECTOR(n)`, a `FixedSizeList` of
+Float32, when the definition of its vector index or `sqlSetSchema` gives `n`; without either, a field of BSON vectors is
+`VECTOR`, a `List` of Float32 whose rows have their own length (`teseladb-sql/src/types.rs`, `schema.rs`:
+`index_vector_dimensions`, `SqlSchema::with_vector_dimensions`). A value of another length is NULL. The int8 and
+packed-bit encodings of a BSON vector are read as Float32 straight into the column's buffer (`source/vector.rs`). Statements
+name the type through `VectorTypePlanner` (`teseladb-sqlfn/src/scalar/vector/mod.rs`), and `CAST('[…]' AS
+VECTOR(n))` reads a text in brackets (`teseladb-columns/src/compute/cast/kernels/vector.rs`).
+
+The functions. `vec_cosine_distance`, `vec_l2_distance`, `vec_inner_product`, `vec_dims` and `vec_norm`
+(`teseladb-sqlfn/src/scalar/vector/distance.rs`) compute with the distances of `teseladb-embed`, the ones the search
+ranks by. They take a vector column, an array of numbers, a constant or a text in brackets, which they read as the
+cast does; two vectors of different dimensions fail with `EmbeddingDimensionMismatch`, and a NULL gives NULL. The
+operators `<->`, `<=>` and `<#>` are the euclidean distance, the cosine distance and the negated inner product
+(`scalar/vector/planner.rs`); `<=>` between anything that is not a vector stays `IS NOT DISTINCT FROM`.
+
+```sql
+SELECT vec_l2_distance(CAST('[1, 1]' AS VECTOR(2)), CAST('[4, 5]' AS VECTOR(2))) AS d;
+SELECT CAST('[1, 0]' AS VECTOR(2)) <=> CAST('[0, 1]' AS VECTOR(2)) AS d;
+SELECT vec_dims(emb) AS n, vec_norm(emb) AS norm FROM docs WHERE _id = 1;
+```
+
+When a statement uses the index. The rule `VectorTopK` (`teseladb-sqlplan/src/optimizer/vector_top_k.rs`) turns an
+`ORDER BY f(column, constant) LIMIT k` into a `VectorSearch` node (`expr/logical_plan/vector_search.rs`), which the
+physical planner lowers to a search of the index in each range's leaf fragment
+(`teseladb-sqlexec/src/physical_planner/vector.rs`, `vector_search.rs`, `fragment/vector.rs`); the node's fragment
+reads the index with `NodeVectorReader` (`teseladb-server/src/sql_host/vector.rs`) and the coordinator merges the k
+of each range. It does so only when all of these hold, and otherwise the statement computes every row's distance,
+exactly:
+
+- `f` is the function of the index's similarity: `vec_cosine_distance` or `<=>` with `cosine`, `vec_l2_distance` or
+  `<->` with `euclidean`, `-vec_inner_product(…)` or `<#>` with `dotProduct`;
+- the column is of the first level and has a `READY` vector index, and the other argument is a constant of the
+  statement (a parameter counts, bound before the plan is optimized);
+- the order has one key, ascending with `NULLS LAST`, and between it and the scan there are only projections, filters
+  and aliases: no aggregation, window, join, union or other limit;
+- every condition of the `WHERE` names a `filter` field of the index and gives the same answer each time: they go
+  to the search as its prefilter;
+- `vector_index_scan` is `on`, and `OFFSET` plus `LIMIT` is at most 10,000.
+
+```sql
+SELECT _id FROM docs WHERE cat = 1 ORDER BY vec_l2_distance(emb, CAST('[0.1, 0.2, 0.3]' AS VECTOR(3))) LIMIT 2;
+SELECT _id FROM docs ORDER BY emb <-> CAST('[0.1, 0.2, 0.3]' AS VECTOR(3)) LIMIT 2;
+EXPLAIN SELECT _id FROM docs ORDER BY emb <-> CAST('[0.1, 0.2, 0.3]' AS VECTOR(3)) LIMIT 2;
+```
+
+`EXPLAIN` names the index, the candidates of each range and whether the search is exact, or says that every row's
+distance is computed; `EXPLAIN ANALYZE` adds the time the query's embedding took (`teseladb-sql/src/explain.rs`).
+An index whose field has `indexingMethod: "flat"` compares every vector and `EXPLAIN` shows it exact.
+
+The session variables (`teseladb-sql/src/vars.rs`), which the planner reads as its options
+`teseladb.optimizer.vector_index_scan` and `teseladb.optimizer.vector_candidates`:
+
+| Variable | Values | Default |
+| --- | --- | --- |
+| `vector_index_scan` | `on`, `off` | `on`; `off` makes every order by a distance exact |
+| `vector_candidates` | the candidates of each range's search, from k to 10,000 | `0`, which means ten times k |
+| `vector_read_at` | `latest`, `indexed` | `latest`, which waits for the index to embed what came before the statement's mark; `indexed` reads the whole statement at the mark the indexes already embedded (026 FR-043) |
+
+```sql
+SET vector_candidates = 200;
+SHOW vector_candidates;
+SET vector_index_scan = off;
+SELECT _id FROM docs ORDER BY emb <-> CAST('[0.1, 0.2, 0.3]' AS VECTOR(3)) LIMIT 2;
+SET vector_index_scan = on;
+SET vector_read_at = 'indexed';
+SELECT _id FROM docs ORDER BY emb <-> CAST('[0.1, 0.2, 0.3]' AS VECTOR(3)) LIMIT 2;
+SET vector_read_at = 'latest';
+SET vector_candidates = 0;
+```
+
+The table functions. `vector_search()`, `text_search()` and `hybrid_search()` in `FROM` give the rows of
+`$vectorSearch`, of `$search` and of their fusion at the statement's mark (`teseladb-sql/src/table_search.rs`; the
+node's side is `teseladb-wire/src/commands/sql/search.rs`); their `_id` joins the collection. `chunks()` gives the
+passages of a text with the chunkers of `teseladb-embed` (`teseladb-sql/src/table_chunks.rs`).
+
+```sql
+SELECT d.cat AS cat, s._id AS id, s.score AS score
+FROM vector_search('docs', 'by_emb', CAST('[0.1, 0.2, 0.3]' AS VECTOR(3)), 2) AS s
+JOIN docs AS d ON d._id = s._id;
+```
+
+Through the ports (FR-059). A vector column goes out of the `sql` command as a BSON vector of float32
+(`teseladb-wire/src/commands/sql/answer.rs`), and so in the JSON of `POST /v1/sql`; the Arrow stream of `POST
+/v1/sql` and Flight SQL carry the statement's own `FixedSizeList<Float32>`; the BI port announces it as text and writes
+`[v1,v2,…]` (`teseladb-server/src/sql/ports/bi.rs`). A vector parameter is a BSON vector or an array of numbers in the
+`sql` command and in `POST /v1/sql` (`teseladb-sql/src/statement.rs`, `scalar_of`), a list of numbers from Flight SQL
+(`teseladb-sqlwire/src/flight/service.rs`), and the text `[v1,v2,…]` from the BI port, which the functions read as a
+`VECTOR`. `information_schema.columns` shows a vector column's type as `VECTOR(n)` or `VECTOR`, the dimensions of its
+index included (`teseladb-sql/src/introspection/`, `visible_with`); the BI catalogue gives it the type `text`.
+
+Privileges (FR-061, FR-107). Reading a vector column, ordering by its distance and the search functions need `find`
+on the collection, as any read of the `sql` command does; `POST /v1/sql` and the MCP `sql` tool run that command with
+their credential, so they need the same.
+
 ## Ports
 
 All ports run a statement as the `sql` command of the drivers' port, through the node's executor

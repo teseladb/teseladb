@@ -2,13 +2,16 @@
 //! distance with a `LIMIT` searches the index of each range instead of reading it whole, finds the nearest rows in the
 //! exact order with at least the recall `$vectorSearch` has with the same candidates, keeps the prefilter, waits for
 //! the index to embed what came before its mark, and under `vector_read_at = 'indexed'` reads the whole statement at
-//! the mark the index already embedded.
+//! the mark the index already embedded. A vector goes out of the `sql` command as a BSON vector and comes in as a
+//! parameter in the form of each protocol (026 FR-050, FR-059).
 
 #[cfg(target_os = "linux")]
 mod common;
 #[cfg(target_os = "linux")]
 #[path = "common/procs.rs"]
 mod procs;
+#[cfg(target_os = "linux")]
+mod secured;
 
 #[cfg(target_os = "linux")]
 use common::{Client, READY, batch, config, ok, until};
@@ -42,8 +45,20 @@ fn main() {
                 "the_search_functions_give_the_rows_of_their_stages",
                 the_search_functions_give_the_rows_of_their_stages,
             ),
+            (
+                "a_vector_goes_out_as_a_bson_vector_and_comes_in_as_each_protocol_sends_it",
+                a_vector_goes_out_as_a_bson_vector_and_comes_in_as_each_protocol_sends_it,
+            ),
+            (
+                "reading_or_searching_a_vector_by_sql_needs_find_on_its_collection",
+                reading_or_searching_a_vector_by_sql_needs_find_on_its_collection,
+            ),
+            (
+                "the_examples_of_the_native_sql_page_run_on_a_node",
+                the_examples_of_the_native_sql_page_run_on_a_node,
+            ),
         ],
-        &[("node", |a| config(a.join.clone()))],
+        &[("node", |a| config(a.join.clone())), ("secured", |a| secured::config(a.join.clone()))],
     );
 }
 
@@ -571,6 +586,282 @@ fn the_search_functions_give_the_rows_of_their_stages() {
     let hybrid_error = errmsg(&run(&mut c, &sql, 4));
     assert!(stage_error.contains("is not indexed as autoEmbed"), "{stage_error}");
     assert!(hybrid_error.contains("is not indexed as autoEmbed"), "{hybrid_error}");
+    node.stop();
+}
+
+/// The reply of `sql` with `parameters` in the session `session`.
+#[cfg(target_os = "linux")]
+fn run_with(c: &mut Client, sql: &str, parameters: Vec<Value>, session: u8) -> Document {
+    let cmd = Document::new()
+        .with("sql", sql)
+        .with("parameters", Value::Array(parameters))
+        .with("batchSize", 100_000)
+        .with("maxTimeMS", 60_000)
+        .with("lsid", lsid(session));
+    c.run(DB, cmd)
+}
+
+/// `v` as a BSON vector of float32.
+#[cfg(target_os = "linux")]
+fn bson_vector(v: &[f64]) -> Value {
+    let mut bytes = vec![0x27, 0];
+    for x in v {
+        bytes.extend_from_slice(&(*x as f32).to_le_bytes());
+    }
+    Value::Binary { subtype: 9, bytes }
+}
+
+/// 026 FR-050, FR-059 (T160): a vector column goes out of the `sql` command as a BSON vector of float32 (the HTTP
+/// port's JSON is this command's answer, and its Arrow stream and Flight SQL carry the statement's own
+/// `FixedSizeList<Float32>`); a vector comes in as a parameter in the form of each protocol (a BSON vector, an array
+/// of numbers, the BI protocol's text) and the order by its distance still searches the index; the introspection
+/// shows the field the index gives its dimensions as `VECTOR(n)`.
+#[cfg(target_os = "linux")]
+fn a_vector_goes_out_as_a_bson_vector_and_comes_in_as_each_protocol_sends_it() {
+    let node = loaded();
+    let mut c = Client::new(&node);
+    let r = run(&mut c, &format!("SELECT emb FROM {TABLE} WHERE _id = 3"), 5);
+    assert!(ok(&r), "{r:?}");
+    let rows = batch(&r, "firstBatch");
+    let Some(Value::Document(row)) = rows.first() else { panic!("a row: {r:?}") };
+    assert_eq!(row.get("emb"), Some(&bson_vector(&vector(3))), "{r:?}");
+    let q = vector(4_444_444);
+    let expected = nearest_sql(&mut c, &q, "", 5);
+    let sql = format!("SELECT _id FROM {TABLE} ORDER BY vec_l2_distance(emb, $1) LIMIT {K}");
+    let text: Vec<String> = q.iter().map(|x| format!("{x}")).collect();
+    let forms = [bson_vector(&q), array(&q), Value::from(format!("[{}]", text.join(",")))];
+    for form in forms {
+        let before = vector_searches();
+        let found = ids(&run_with(&mut c, &sql, vec![form.clone()], 5));
+        assert!(vector_searches() > before, "{form:?}: the statement read its ranges whole");
+        assert_eq!(found, expected, "{form:?}");
+    }
+    let sql = format!(
+        "SELECT data_type FROM information_schema.columns WHERE table_name = '{TABLE}' AND \
+         column_name = 'emb'"
+    );
+    let r = run(&mut c, &sql, 5);
+    assert!(ok(&r), "{r:?}");
+    let types: Vec<String> = batch(&r, "firstBatch")
+        .iter()
+        .map(|row| match row {
+            Value::Document(d) => text_of(d.get("data_type").unwrap_or(&Value::Null)),
+            other => text_of(other),
+        })
+        .collect();
+    assert_eq!(types, vec![format!("VECTOR({DIMS})")], "{r:?}");
+    node.stop();
+}
+
+/// The code of a reply that failed.
+#[cfg(target_os = "linux")]
+fn code(r: &Document) -> Option<i32> {
+    match r.get("code") {
+        Some(Value::Int32(c)) => Some(*c),
+        _ => None,
+    }
+}
+
+/// `Unauthorized`.
+#[cfg(target_os = "linux")]
+const UNAUTHORIZED: i32 = 13;
+
+/// 026 FR-061, FR-107 (T161): the vector functions and the search functions take the privileges of the `sql` command,
+/// the ones `POST /v1/sql` and the MCP `sql` tool run with: a user with `find` on the collection reads its vectors,
+/// orders by their distance and searches its index; one without it gets `Unauthorized` for each, also with only
+/// `find` on another collection or only writes on this one.
+#[cfg(target_os = "linux")]
+fn reading_or_searching_a_vector_by_sql_needs_find_on_its_collection() {
+    use secured::{PASSWORD, ROOT_PASSWORD, login};
+
+    let node = secured::secured(Vec::new());
+    let mut root = Client::new(&node);
+    assert!(ok(&login(&mut root, "root", ROOT_PASSWORD)));
+    until("the SQL gates of the node", || ok(&run(&mut root, "SELECT 1", 6)).then_some(()));
+    let rows: Vec<Value> = (0..3).map(|i| row(i, &vector(i as u64))).collect();
+    let r = root.run(DB, Document::new().with("insert", TABLE).with("documents", rows));
+    assert!(ok(&r), "{r:?}");
+    let r = root.run(
+        DB,
+        Document::new().with("insert", "other").with("documents", vec![row(9, &vector(9))]),
+    );
+    assert!(ok(&r), "{r:?}");
+    let emb = Document::new()
+        .with("type", "vector")
+        .with("path", "emb")
+        .with("numDimensions", i32::try_from(DIMS).expect("dims"))
+        .with("similarity", "euclidean");
+    let index = Document::new().with("name", INDEX).with("type", "vectorSearch").with(
+        "definition",
+        Document::new().with("fields", Value::Array(vec![Value::Document(emb)])),
+    );
+    let r = root.run(
+        DB,
+        Document::new()
+            .with("createSearchIndexes", TABLE)
+            .with("indexes", Value::Array(vec![Value::Document(index)])),
+    );
+    assert!(ok(&r), "{r:?}");
+    until("a queryable vector index", || {
+        let r = root.run(DB, Document::new().with("listSearchIndexes", TABLE));
+        let ready = batch(&r, "firstBatch").iter().any(|i| {
+            matches!(i, Value::Document(d) if d.get("queryable") == Some(&Value::Boolean(true)))
+        });
+        ready.then_some(())
+    });
+    let role = |name: &str, collection: &str, actions: &[&str]| {
+        let resource = Document::new().with("db", DB).with("collection", collection);
+        let actions = Value::Array(actions.iter().map(|a| Value::from(*a)).collect());
+        let privilege = Document::new().with("resource", resource).with("actions", actions);
+        Document::new()
+            .with("createRole", name)
+            .with("privileges", Value::Array(vec![Value::Document(privilege)]))
+            .with("roles", Value::Array(Vec::new()))
+    };
+    for (name, collection, actions) in [
+        ("readsVectors", TABLE, &["find"][..]),
+        ("readsOther", "other", &["find"][..]),
+        ("writesVectors", TABLE, &["insert", "update", "remove"][..]),
+    ] {
+        let r = root.run("admin", role(name, collection, actions));
+        assert!(ok(&r), "{name}: {r:?}");
+        let user = Document::new()
+            .with("createUser", format!("u-{name}"))
+            .with("pwd", PASSWORD)
+            .with(
+                "roles",
+                Value::Array(vec![Value::Document(
+                    Document::new().with("role", name).with("db", "admin"),
+                )]),
+            )
+            .with("mechanisms", Value::Array(vec![Value::from("SCRAM-SHA-256")]));
+        let r = root.run("admin", user);
+        assert!(ok(&r), "{name}: {r:?}");
+    }
+    let q = vector(3_333_333);
+    let statements = [
+        (format!("SELECT emb FROM {TABLE}"), Vec::new()),
+        (format!("SELECT vec_l2_distance(emb, $1) AS d FROM {TABLE}"), vec![bson_vector(&q)]),
+        (
+            format!("SELECT _id FROM {TABLE} ORDER BY vec_cosine_distance(emb, $1) LIMIT 2"),
+            vec![array(&q)],
+        ),
+        (
+            format!("SELECT _id FROM vector_search('{TABLE}', '{INDEX}', {}, 2)", literal(&q)),
+            Vec::new(),
+        ),
+    ];
+    for (name, reads) in [("readsVectors", true), ("readsOther", false), ("writesVectors", false)] {
+        let mut c = Client::new(&node);
+        let r = login(&mut c, &format!("u-{name}"), PASSWORD);
+        assert!(ok(&r), "{name}: {r:?}");
+        for (sql, parameters) in &statements {
+            let r = run_with(&mut c, sql, parameters.clone(), 6);
+            if reads {
+                assert!(ok(&r), "{name}: {sql}: {r:?}");
+                assert!(!batch(&r, "firstBatch").is_empty(), "{name}: {sql}: {r:?}");
+            } else {
+                assert_eq!(code(&r), Some(UNAUTHORIZED), "{name}: {sql}: {r:?}");
+            }
+        }
+    }
+    node.stop();
+}
+
+/// The statements of the `sql` blocks of the section `## Vectors` of `docs/native-sql.md`, in order: each ends with a
+/// `;` at the end of its line.
+#[cfg(target_os = "linux")]
+fn page_examples() -> Vec<String> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/native-sql.md");
+    let page = std::fs::read_to_string(path).expect("the page");
+    let start = page.find("\n## Vectors\n").expect("the section");
+    let section = &page[start + 1..];
+    let section = &section[..section[3..].find("\n## ").map_or(section.len(), |end| end + 3)];
+    let mut statements = Vec::new();
+    let mut in_block = false;
+    let mut statement = String::new();
+    for line in section.lines() {
+        match (in_block, line.trim()) {
+            (false, "```sql") => in_block = true,
+            (true, "```") => in_block = false,
+            (true, text) => {
+                statement.push_str(text);
+                statement.push('\n');
+                if text.ends_with(';') {
+                    statements.push(statement.trim().trim_end_matches(';').to_owned());
+                    statement.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(statement.is_empty(), "a statement without its `;`: {statement}");
+    statements
+}
+
+/// 026 FR-053 (T164): every example of the section on vectors of `docs/native-sql.md` runs on a node, over the
+/// collection the section describes; an order by a distance it says searches the index does.
+#[cfg(target_os = "linux")]
+fn the_examples_of_the_native_sql_page_run_on_a_node() {
+    let node =
+        Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
+            .expect("a node");
+    assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
+    let mut c = Client::new(&node);
+    let rows: Vec<Value> = (1..=6)
+        .map(|i: i32| {
+            let v = [f64::from(i) / 10.0, f64::from(i) / 5.0, 0.3];
+            Value::Document(
+                Document::new().with("_id", i).with("emb", array(&v)).with("cat", i % 2),
+            )
+        })
+        .collect();
+    let r = c.run(DB, Document::new().with("insert", "docs").with("documents", rows));
+    assert!(ok(&r), "{r:?}");
+    let field = |kind: &str, path: &str| Document::new().with("type", kind).with("path", path);
+    let emb = field("vector", "emb").with("numDimensions", 3).with("similarity", "euclidean");
+    let fields = vec![Value::Document(emb), Value::Document(field("filter", "cat"))];
+    let index = Document::new()
+        .with("name", "by_emb")
+        .with("type", "vectorSearch")
+        .with("definition", Document::new().with("fields", Value::Array(fields)));
+    let r = c.run(
+        DB,
+        Document::new()
+            .with("createSearchIndexes", "docs")
+            .with("indexes", Value::Array(vec![Value::Document(index)])),
+    );
+    assert!(ok(&r), "{r:?}");
+    until("a queryable vector index", || {
+        let r = c.run(DB, Document::new().with("listSearchIndexes", "docs"));
+        let ready = batch(&r, "firstBatch").iter().any(|i| {
+            matches!(i, Value::Document(d) if d.get("queryable") == Some(&Value::Boolean(true)))
+        });
+        ready.then_some(())
+    });
+    let examples = page_examples();
+    assert!(examples.len() >= 10, "{examples:?}");
+    // An order by a distance searches the index while `vector_index_scan` is on, and is exact while it is off.
+    let mut scan_on = true;
+    for sql in &examples {
+        let before = vector_searches();
+        let r = run(&mut c, sql, 7);
+        assert!(ok(&r), "{sql}: {r:?}");
+        if let Some(value) = sql.strip_prefix("SET vector_index_scan = ") {
+            scan_on = value == "on";
+        }
+        if !sql.contains("ORDER BY") || sql.starts_with("EXPLAIN") {
+            continue;
+        }
+        let searched = vector_searches() > before;
+        if searched != scan_on {
+            let explained = run(&mut c, &format!("EXPLAIN {sql}"), 7);
+            panic!(
+                "{sql}: searched the index {searched}, vector_index_scan on {scan_on}; {explained:?}"
+            );
+        }
+    }
     node.stop();
 }
 

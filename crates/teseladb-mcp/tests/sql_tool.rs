@@ -207,6 +207,43 @@ fn the_parameters_go_with_the_statement() {
     assert!(ran.is_empty());
 }
 
+/// 026 FR-061, FR-107: the vector functions, the search functions and a vector parameter go to the node in the `sql`
+/// command of the connection's credential, so they take the command's privileges; the node's `Unauthorized` for a
+/// collection the credential cannot `find` is the call's error.
+#[test]
+fn a_vector_statement_takes_the_privileges_of_the_command() {
+    let refused =
+        || d(r#"{"ok":0.0,"errmsg":"not authorized on shop","code":13,"codeName":"Unauthorized"}"#);
+    for (sql, parameters) in [
+        (
+            "SELECT _id FROM docs ORDER BY vec_cosine_distance(emb, $1) LIMIT 3",
+            r#","parameters":[[1, 2]]"#,
+        ),
+        ("SELECT emb, vec_norm(emb) AS n FROM docs", ""),
+        ("SELECT _id, score FROM vector_search('docs', 'vi', '[1, 2]', 3)", ""),
+    ] {
+        let (out, ran) = run(
+            vec![refused()],
+            LIMITS,
+            &format!(r#"{{"database":"shop","sql":{}{parameters}}}"#, quote(sql)),
+        );
+        assert!(out.expect_err("refused").contains("not authorized"), "{sql}");
+        assert_eq!(ran.len(), 1, "{sql}");
+        assert_eq!(ran[0].get("sql"), Some(&teseladb_bson::Value::from(sql)));
+        if !parameters.is_empty() {
+            let vector = teseladb_bson::Value::Array(vec![
+                teseladb_bson::Value::Int32(1),
+                teseladb_bson::Value::Int32(2),
+            ]);
+            assert_eq!(
+                ran[0].get("parameters"),
+                Some(&teseladb_bson::Value::Array(vec![vector])),
+                "{sql}"
+            );
+        }
+    }
+}
+
 #[test]
 fn an_error_of_the_node_is_the_calls_error() {
     let refused = d(

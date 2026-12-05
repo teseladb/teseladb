@@ -10,10 +10,11 @@ use teseladb_columns::hash_table::HashMap;
 
 use teseladb_columns::array::{
     Array, BinaryArray, BooleanArray, Date32Array, Date64Array, Decimal128Array,
-    FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
-    Int64Array, LargeBinaryArray, LargeStringArray, RecordBatch, StringArray, StringViewArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    FixedSizeBinaryArray, FixedSizeListArray, Float32Array, Float64Array, Int8Array, Int16Array,
+    Int32Array, Int64Array, LargeBinaryArray, LargeListArray, LargeStringArray, ListArray,
+    RecordBatch, StringArray, StringViewArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
+    UInt16Array, UInt32Array, UInt64Array,
 };
 use teseladb_columns::ipc::{
     CONTINUATION, END_OF_STREAM, EncodedMessage, StreamItem, StreamReader, batch_messages,
@@ -325,7 +326,34 @@ fn parameter_value(column: &dyn Array, row: usize) -> Result<Value, Status> {
     if let Some(a) = any.downcast_ref::<TimestampNanosecondArray>() {
         return Ok(Value::Timestamp(a.value(row).div_euclid(1_000)));
     }
+    if let Some(items) = numbers_at(column, row) {
+        return items;
+    }
     Err(invalid(format!("a parameter of type {:?} is not taken", column.data_type())))
+}
+
+/// The value of a list of numbers at `row`, a vector parameter (026 FR-050, FR-059: a vector comes as a list of fixed
+/// size of Float32, as a vector column goes out): the list of its numbers, a NULL component kept. `None` for a column
+/// that is no list of numbers.
+fn numbers_at(column: &dyn Array, row: usize) -> Option<Result<Value, Status>> {
+    let items = match column.data_type() {
+        DataType::FixedSizeList(element, _) if element.data_type().is_numeric() => {
+            column.as_any().downcast_ref::<FixedSizeListArray>()?.value(row)
+        }
+        DataType::List(element) if element.data_type().is_numeric() => {
+            column.as_any().downcast_ref::<ListArray>()?.value(row)
+        }
+        DataType::LargeList(element) if element.data_type().is_numeric() => {
+            column.as_any().downcast_ref::<LargeListArray>()?.value(row)
+        }
+        _ => return None,
+    };
+    Some(
+        (0..items.len())
+            .map(|i| parameter_value(items.as_ref(), i))
+            .collect::<Result<_, _>>()
+            .map(Value::List),
+    )
 }
 
 fn decode_error(e: super::proto::DecodeError) -> Status {

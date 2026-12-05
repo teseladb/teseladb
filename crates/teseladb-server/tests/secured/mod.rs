@@ -1,5 +1,7 @@
 //! What the tests of the tenants' limits share (007 FR-032, FR-034): three nodes that ask for
 //! authentication, with `root` from a credentials file, the administration port, and SCRAM-SHA-256.
+//! Each test program takes what it needs of it.
+#![allow(dead_code)]
 
 use std::net::SocketAddr;
 

@@ -20,12 +20,14 @@ pub fn can_list(privileges: Option<&[Privilege]>, database: &str, collection: &s
     })
 }
 
-/// What the command's user can list of the cluster's catalogue, for the tables of the introspection and `SHOW`.
+/// What the command's user can list of the cluster's catalogue, for the tables of the introspection and `SHOW`: each
+/// collection with the fields of its vector indexes as `VECTOR(n)`, as a statement's table has them (026 FR-050).
 pub(super) fn visible_of<B: Backend + ?Sized>(
     ctx: &mut Ctx<'_, B>,
     privileges: Option<&[Privilege]>,
 ) -> Result<Visible, CommandError> {
     let mut catalog = teseladb_meta::catalog::Catalog::default();
+    let mut dimensions: BTreeMap<u32, Vec<(String, i32)>> = BTreeMap::new();
     for (namespace, entry) in ctx.backend.collections()? {
         if namespace.coll.starts_with("system.") {
             continue;
@@ -33,10 +35,14 @@ pub(super) fn visible_of<B: Backend + ?Sized>(
         if let Some(schema) = ctx.backend.sql_schema(entry.id) {
             catalog.sql_schemas.insert(entry.id, schema);
         }
+        if can_list(privileges, &namespace.db, &namespace.coll) {
+            dimensions.insert(entry.id, vector_fields(ctx, entry.id)?.0);
+        }
         catalog.collections.insert(namespace, entry);
     }
     let user = ctx.backend.authenticated_user().map(|u| u.user).unwrap_or_default();
-    visible(&catalog, &user, ctx.db, |db, coll| can_list(privileges, db, coll))
+    let of = |collection: u32| dimensions.get(&collection).cloned().unwrap_or_default();
+    visible_with(&catalog, &user, ctx.db, |db, coll| can_list(privileges, db, coll), of)
         .map_err(|e| CommandError::new(BAD_VALUE, e.to_string()))
 }
 

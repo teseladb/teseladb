@@ -1082,6 +1082,43 @@ fn do_put_takes_each_parameter_type_as_the_node_value_it_is() {
     );
 }
 
+/// 026 FR-050, FR-059: a vector parameter comes as a list of fixed size of Float32, as a vector column goes out, or as
+/// any list of numbers; each is the list of its numbers, which the statement takes as a vector. A list with a NULL
+/// component keeps it, and a list of something else is refused.
+#[test]
+fn do_put_takes_a_list_of_numbers_as_a_vector() {
+    use teseladb_columns::array::{FixedSizeListArray, Float32Array, ListArray, StringArray};
+    use teseladb_columns::datatypes::{Float64Type, Int32Type};
+    let element = Rc::new(Field::new_list_field(DataType::Float32, true));
+    let fixed = FixedSizeListArray::new(
+        Rc::clone(&element),
+        2,
+        Rc::new(Float32Array::from(vec![0.5f32, -1.0])),
+        None,
+    );
+    let numbers = Value::List(vec![Value::Float64(0.5), Value::Float64(-1.0)]);
+    let fixed_type = DataType::FixedSizeList(element, 2);
+    assert_eq!(bound_as(Rc::new(fixed), fixed_type), Ok(numbers));
+    let doubles =
+        ListArray::from_iter_primitive::<Float64Type, _, _>(vec![Some(vec![Some(1.0), None])]);
+    let doubles_type = doubles.data_type().clone();
+    assert_eq!(
+        bound_as(Rc::new(doubles), doubles_type),
+        Ok(Value::List(vec![Value::Float64(1.0), Value::Null]))
+    );
+    let ints = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(3)])]);
+    let ints_type = ints.data_type().clone();
+    assert_eq!(bound_as(Rc::new(ints), ints_type), Ok(Value::List(vec![Value::Int64(3)])));
+    let texts = ListArray::new(
+        Rc::new(Field::new_list_field(DataType::Utf8, true)),
+        teseladb_columns::buffer::OffsetBuffer::from_lengths([1]),
+        Rc::new(StringArray::from(vec!["a"])),
+        None,
+    );
+    let texts_type = texts.data_type().clone();
+    assert_eq!(bound_as(Rc::new(texts), texts_type), Err(Code::InvalidArgument));
+}
+
 /// The metadata of a parameter message is a 32-bit length: one past it is refused before reading, and a stream with
 /// no end message is refused as cut short.
 #[test]
