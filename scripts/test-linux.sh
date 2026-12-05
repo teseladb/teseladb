@@ -75,6 +75,10 @@ esac
 if [[ $TARGET == aarch64-* && -z ${TESELADB_EXPECT_ROW_SUMS:-} ]]; then
   export TESELADB_EXPECT_ROW_SUMS=neon
 fi
+# The same for the NEON kernels of the floating-point products of teseladb-infer-math (`kernels.rs`, 026 FR-081).
+if [[ $TARGET == aarch64-* && -z ${TESELADB_EXPECT_MATH_KERNELS:-} ]]; then
+  export TESELADB_EXPECT_MATH_KERNELS=neon
+fi
 IMAGE=${TESELADB_LINUX_IMAGE:-teseladb-linux-test:1.98.0-sccache0.20.1}
 # The default image is built from its Dockerfile when the Docker engine does not have it: a
 # cleanup of the engine's images took it away and nothing in the repository made it again
