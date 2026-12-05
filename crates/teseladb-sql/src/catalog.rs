@@ -19,8 +19,21 @@ use teseladb_sqlplan::expr::planner::{ContextProvider, ExprPlanner};
 use teseladb_sqlplan::expr::registry::{FunctionRegistry, MemoryFunctionRegistry};
 use teseladb_sqlplan::expr::{AggregateUDF, HigherOrderUDF, ScalarUDF, TableSource, WindowUDF};
 
-use crate::schema::{SchemaError, Source, SqlSchema};
-use crate::types::DATE_ZONE;
+use teseladb_sqlfn::scalar::vector::VectorTypePlanner;
+use teseladb_sqlplan::expr::planner::TypePlanner;
+
+use crate::schema::{SchemaError, Source, SqlSchema, VECTOR_KEYWORD};
+use crate::types::{DATE_ZONE, vector_dimensions};
+
+thread_local! {
+    /// The types the node adds to SQL's (026 FR-050): `VECTOR(n)` and `VECTOR`.
+    static TYPES: Rc<dyn TypePlanner> = Rc::new(VectorTypePlanner);
+}
+
+/// The planner of the types the node adds to SQL's, one per thread.
+pub fn type_planner() -> Rc<dyn TypePlanner> {
+    TYPES.with(Rc::clone)
+}
 
 /// The least time between two samples of one collection, in milliseconds.
 pub const RESAMPLE_INTERVAL_MS: u64 = 60_000;
@@ -190,6 +203,14 @@ fn property_of(data_type: &DataType) -> Result<Document, SchemaError> {
                 properties.insert(field.name(), property_of(field.data_type())?);
             }
             Ok(Document::new().with("bsonType", "object").with("properties", properties))
+        }
+        // 026 FR-050: a vector as `sqlSetSchema` declares it, `vector: n` or `vector: true` on a binData.
+        vector if vector_dimensions(vector).is_some() => {
+            let dimensions = match vector_dimensions(vector).flatten() {
+                Some(n) => Value::Int32(n),
+                None => Value::Boolean(true),
+            };
+            Ok(Document::new().with("bsonType", "binData").with(VECTOR_KEYWORD, dimensions))
         }
         DataType::List(element) => Ok(Document::new()
             .with("bsonType", "array")
@@ -409,6 +430,10 @@ impl ContextProvider for SessionCatalog<'_> {
         self.catalog.get_expr_planners()
     }
 
+    fn get_type_planner(&self) -> Option<Rc<dyn TypePlanner>> {
+        self.catalog.get_type_planner()
+    }
+
     fn get_function_meta(&self, name: &str) -> Option<Rc<ScalarUDF>> {
         let function = self.catalog.get_function_meta(name)?;
         Some(match function.inner().with_updated_config(&self.options) {
@@ -484,6 +509,10 @@ impl ContextProvider for StatementCatalog {
 
     fn get_expr_planners(&self) -> &[Rc<dyn ExprPlanner>] {
         &self.functions.planners
+    }
+
+    fn get_type_planner(&self) -> Option<Rc<dyn TypePlanner>> {
+        Some(type_planner())
     }
 
     fn get_function_meta(&self, name: &str) -> Option<Rc<ScalarUDF>> {

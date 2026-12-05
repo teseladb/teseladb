@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 teseladb-columns = { path = "../teseladb-columns" }
 teseladb-crypto.workspace = true
+teseladb-embed = { path = "../teseladb-embed" }
 teseladb-hash.workspace = true
 teseladb-mql = { path = "../teseladb-mql" }
 teseladb-names.workspace = true

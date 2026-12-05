@@ -106,6 +106,9 @@ pub struct SqlTable {
     /// The documents the schema is sampled from when the catalog keeps none, as BSON: the first
     /// `sqlSchemaSampleSize`.
     pub sample: Vec<Vec<u8>>,
+    /// The path and the dimensions of each vector field of its vector indexes, which read as `VECTOR(n)` (026
+    /// FR-050).
+    pub vectors: Vec<(String, i32)>,
     /// Where its rows come from.
     pub data: TableData,
 }

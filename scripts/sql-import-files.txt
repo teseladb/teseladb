@@ -847,6 +847,7 @@ brought	crates/teseladb-sqlplan/tests/support/optimizer/user_defined.rs
 brought	crates/teseladb-sqlplan/tests/support/test_util.rs
 own	crates/teseladb-columns/src/account.rs
 own	crates/teseladb-columns/src/buffer/bigint/oracle.rs
+own	crates/teseladb-columns/src/compute/cast/kernels/vector.rs
 own	crates/teseladb-columns/src/compute/cast/text_table/mod.rs
 own	crates/teseladb-columns/src/compute/cast/text_table/width.rs
 own	crates/teseladb-columns/src/compute/cast/text_table/width_tables.rs
@@ -968,6 +969,7 @@ own	crates/teseladb-sqlexec/src/window/stream.rs
 own	crates/teseladb-sqlfn/src/aggregate/common/mod.rs
 own	crates/teseladb-sqlfn/src/aggregate/lane_sum.rs
 own	crates/teseladb-sqlfn/src/bytes.rs
+own	crates/teseladb-sqlfn/src/coded.rs
 own	crates/teseladb-sqlfn/src/doc.rs
 own	crates/teseladb-sqlfn/src/env.rs
 own	crates/teseladb-sqlfn/src/iter.rs
@@ -977,6 +979,9 @@ own	crates/teseladb-sqlfn/src/physical/mod.rs
 own	crates/teseladb-sqlfn/src/scalar/encoding/codec.rs
 own	crates/teseladb-sqlfn/src/scalar/kernels/engine.rs
 own	crates/teseladb-sqlfn/src/scalar/kernels/mod.rs
+own	crates/teseladb-sqlfn/src/scalar/vector/distance.rs
+own	crates/teseladb-sqlfn/src/scalar/vector/mod.rs
+own	crates/teseladb-sqlfn/src/scalar/vector/tests.rs
 own	crates/teseladb-sqlfn/src/table.rs
 own	crates/teseladb-sqlparse-derive/src/lib.rs
 own	crates/teseladb-sqlparse/src/depth.rs

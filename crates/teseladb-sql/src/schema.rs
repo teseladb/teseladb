@@ -10,7 +10,9 @@ use teseladb_bson::{Document, Value};
 use teseladb_columns::datatypes::{DataType, Field, Fields, Schema};
 
 use crate::infer::merged_type;
-use crate::types::{DECIMAL_PRECISION, has_no_column, json_schema_type};
+use crate::types::{
+    DECIMAL_PRECISION, has_no_column, json_schema_type, variable_vector_type, vector_type,
+};
 
 /// The column of the identifier of a document.
 pub const ID_COLUMN: &str = "_id";
@@ -107,6 +109,98 @@ impl SqlSchema {
         fields.push(Field::new(DOC_COLUMN, DataType::Binary, false));
         Schema::new(fields)
     }
+
+    /// The same schema with the fields of `dimensions` (the path of each vector field of the collection's vector
+    /// indexes, with its `numDimensions`, as [`index_vector_dimensions`] gives them) as `VECTOR(n)` (026 FR-050). A
+    /// path the schema lacks becomes a column; a dotted path types the field of its subdocument when the schema has
+    /// that subdocument. A declared schema keeps the type it declares for a field.
+    #[must_use]
+    pub fn with_vector_dimensions(mut self, dimensions: &[(String, i32)]) -> Self {
+        let declared = self.source == Source::Declared;
+        for (path, n) in dimensions {
+            let steps: Vec<&str> = path.split('.').collect();
+            set_vector(&mut self.columns, &steps, *n, declared);
+        }
+        self
+    }
+}
+
+/// Types the field at `steps` of `fields` as `VECTOR(n)`, unless `keep` and the field is there.
+fn set_vector(fields: &mut Vec<Field>, steps: &[&str], n: i32, keep: bool) {
+    let Some((first, rest)) = steps.split_first() else { return };
+    let at = fields.iter().position(|field| field.name() == first);
+    match (at, rest.is_empty()) {
+        (None, true) => fields.push(Field::new(*first, vector_type(n), true)),
+        (Some(_), true) if keep => {}
+        (Some(at), true) => fields[at] = Field::new(*first, vector_type(n), true),
+        (None, false) => {}
+        (Some(at), false) => {
+            let DataType::Struct(children) = fields[at].data_type() else { return };
+            let mut children: Vec<Field> = children.iter().map(|c| c.as_ref().clone()).collect();
+            set_vector(&mut children, rest, n, keep);
+            fields[at] =
+                fields[at].clone().with_data_type(DataType::Struct(Fields::from(children)));
+        }
+    }
+}
+
+/// The path and the `numDimensions` of each `vector` field of a vector index's definition, whose vectors the
+/// documents hold. An `autoEmbed` field keeps its vectors outside the documents, at a path that holds the text.
+pub fn index_vector_dimensions(definition: &Document) -> Vec<(String, i32)> {
+    let Some(Value::Array(fields)) = definition.get("fields") else { return Vec::new() };
+    fields
+        .iter()
+        .filter_map(|field| {
+            let Value::Document(field) = field else { return None };
+            let Some(Value::String(kind)) = field.get("type") else { return None };
+            let Some(Value::String(path)) = field.get("path") else { return None };
+            if kind != "vector" {
+                return None;
+            }
+            let n = whole_number(field.get("numDimensions")?)?;
+            Some((path.clone(), i32::try_from(n).ok().filter(|n| *n > 0)?))
+        })
+        .collect()
+}
+
+/// A whole number of a definition, written as any of BSON's numbers.
+fn whole_number(value: &Value) -> Option<i64> {
+    match value {
+        Value::Int32(n) => Some(i64::from(*n)),
+        Value::Int64(n) => Some(*n),
+        Value::Double(d) if d.fract() == 0.0 && d.abs() < 2e9 => Some(*d as i64),
+        _ => None,
+    }
+}
+
+/// The keyword of a property declared as a vector: `vector: n` is `VECTOR(n)`, `vector: true` is `VECTOR` without
+/// dimensions. A property of `binData` or of `array`.
+pub const VECTOR_KEYWORD: &str = "vector";
+
+/// The type of a property with [`VECTOR_KEYWORD`], `None` when it has none.
+fn declared_vector(property: &Document, names: &[String]) -> Result<Option<DataType>, SchemaError> {
+    let Some(value) = property.get(VECTOR_KEYWORD) else { return Ok(None) };
+    let carrier = |name: &String| name == "binData" || name == "array";
+    if names.is_empty() || !names.iter().all(carrier) {
+        return Err(SchemaError::BadValue(format!(
+            "a vector property is a binData or an array, not {names:?}"
+        )));
+    }
+    match value {
+        Value::Boolean(true) => Ok(Some(variable_vector_type())),
+        Value::Int32(_) | Value::Int64(_) => whole_number(value)
+            .and_then(|n| i32::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .map(|n| Some(vector_type(n)))
+            .ok_or_else(|| {
+                SchemaError::BadValue(format!(
+                    "the dimensions of a vector are a positive number, not {value:?}"
+                ))
+            }),
+        other => Err(SchemaError::BadValue(format!(
+            "vector is a positive number of dimensions or true, not {other:?}"
+        ))),
+    }
 }
 
 /// Whether the introspection reports a column of a table as one that may be NULL: `_id` never, as every document
@@ -186,6 +280,9 @@ fn object_fields(object: &Document) -> Result<Vec<Field>, SchemaError> {
 /// The column type of a property, `None` when it has no column.
 fn property_type(property: &Document) -> Result<Option<DataType>, SchemaError> {
     let names = bson_types(property)?;
+    if let Some(vector) = declared_vector(property, &names)? {
+        return Ok(Some(vector));
+    }
     let scale = scale(property)?;
     let mut types = Vec::with_capacity(names.len());
     let mut decimal = false;

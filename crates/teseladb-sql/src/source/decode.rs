@@ -17,6 +17,7 @@ use teseladb_columns::buffer::{NullBuffer, NullBufferBuilder, OffsetBuffer, Scal
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use teseladb_keys::columns::{ColumnsView, FixedCells, TextCells};
 
+use super::vector::Vectors;
 use super::{Marks, leaf_paths};
 use crate::schema::DOC_COLUMN;
 
@@ -122,6 +123,8 @@ enum Values {
     },
     /// The whole document, its bytes appended to one buffer.
     Doc(BinaryBuilder),
+    /// A vector column, `VECTOR(n)` or `VECTOR` (026 FR-050).
+    Vector(Vectors),
 }
 
 /// What adding one value did: the values that did not fit, and whether it gave a value that is not NULL.
@@ -541,6 +544,9 @@ fn column_values(field: &FieldRef) -> Values {
 }
 
 fn values_for(data_type: &DataType) -> Values {
+    if let Some(vectors) = Vectors::of(data_type) {
+        return Values::Vector(vectors);
+    }
     match data_type {
         DataType::Int64 => Values::Int64(Numbers::new()),
         DataType::Float64 => Values::Float64(Numbers::new()),
@@ -570,6 +576,7 @@ fn push(values: &mut Values, value: Option<RawValue<'_>>) -> Pushed {
     let present = value.is_some();
     match (values, value) {
         (Values::Doc(_), _) => Pushed::NULL,
+        (Values::Vector(vectors), value) => Pushed::of(vectors.push(value), present),
         (Values::Struct { fields, children, valid }, value) => {
             let doc = match value {
                 Some(RawValue::Document(doc)) => Some(doc),
@@ -802,6 +809,7 @@ fn array_of(
             Rc::new(array)
         }
         Values::List { element, arrays } => list_array(&element, &arrays, mismatches)?,
+        Values::Vector(mut vectors) => vectors.finish(),
     })
 }
 

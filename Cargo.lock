@@ -427,6 +427,7 @@ dependencies = [
  "teseladb-bson",
  "teseladb-crypto",
  "teseladb-deflate",
+ "teseladb-embed",
  "teseladb-hash",
  "teseladb-index",
  "teseladb-keys",
@@ -561,6 +562,7 @@ version = "0.1.0"
 dependencies = [
  "teseladb-columns",
  "teseladb-crypto",
+ "teseladb-embed",
  "teseladb-hash",
  "teseladb-mql",
  "teseladb-names",

@@ -116,6 +116,8 @@ pub mod utils;
 pub mod kernels;
 /// The functions of arrays, maps and structs.
 pub mod nested;
+/// The vector type and the vector functions (026).
+pub mod vector;
 
 /// Fluent-style API for creating `Expr`s
 pub mod expr_fn {
@@ -140,6 +142,7 @@ pub fn all_default_functions() -> Vec<Rc<ScalarUDF>> {
         .chain(crypto::functions())
         .chain(unicode::functions())
         .chain(string::functions())
+        .chain(vector::functions())
         .collect::<Vec<_>>()
 }
 

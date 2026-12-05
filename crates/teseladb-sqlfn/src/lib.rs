@@ -10,6 +10,7 @@
 pub mod aggregate;
 /// Searches in slices of bytes.
 pub mod bytes;
+pub mod coded;
 /// The documentation of each function, built once per thread.
 pub mod doc;
 pub mod env;

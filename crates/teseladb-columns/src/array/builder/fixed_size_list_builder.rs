@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::array::builder::ArrayBuilder;
+use crate::array::builder::{ArrayBuilder, PrimitiveBuilder};
 use crate::array::{ArrayRef, FixedSizeListArray};
 use crate::buffer::NullBufferBuilder;
 use crate::schema::{Field, FieldRef};
@@ -244,6 +244,32 @@ where
     }
 }
 
+impl<T: crate::array::types::ArrowPrimitiveType> FixedSizeListBuilder<PrimitiveBuilder<T>> {
+    /// Adds a row written in place (026 FR-050): `fill` writes the row's values into its place in the values, as many
+    /// as the list's length, and says whether the row holds a value, which it gives back. A row without one holds
+    /// zeros and is NULL. No value is made for the row on its own.
+    pub fn append_with(&mut self, fill: impl FnOnce(&mut [T::Native]) -> bool) -> bool {
+        let width = usize::try_from(self.list_len).unwrap_or(0);
+        self.values_builder.append_value_n(T::Native::default(), width);
+        let values = self.values_builder.values_slice_mut();
+        let start = values.len() - width;
+        let row = &mut values[start..];
+        let valid = fill(row);
+        if !valid {
+            row.fill(T::Native::default());
+        }
+        self.append(valid);
+        valid
+    }
+
+    /// Adds a NULL row, whose values are zeros.
+    pub fn append_null_row(&mut self) {
+        let width = usize::try_from(self.list_len).unwrap_or(0);
+        self.values_builder.append_value_n(T::Native::default(), width);
+        self.append(false);
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
@@ -252,7 +278,36 @@ mod tests {
 
     use crate::array::Array;
     use crate::array::Int32Array;
-    use crate::array::builder::{Int32Builder, tests::PreserveValuesMock};
+    use crate::array::builder::{Float32Builder, Int32Builder, tests::PreserveValuesMock};
+
+    /// 026 FR-050: each row is written in place in the values, a NULL row holds zeros.
+    #[test]
+    fn a_row_is_written_in_place_or_left_null() {
+        let mut builder = FixedSizeListBuilder::new(Float32Builder::new(), 3);
+        builder.append_with(|row| {
+            row.copy_from_slice(&[1.0, 2.0, 3.0]);
+            true
+        });
+        builder.append_with(|row| {
+            row[0] = 9.0;
+            false
+        });
+        builder.append_null_row();
+        builder.append_with(|row| {
+            row.copy_from_slice(&[4.0, 5.0, 6.0]);
+            true
+        });
+        let list = builder.finish();
+        assert_eq!(list.len(), 4);
+        assert_eq!(list.null_count(), 2);
+        assert!(list.is_valid(0) && list.is_null(1) && list.is_null(2) && list.is_valid(3));
+        let values = list.values().as_any().downcast_ref::<crate::array::Float32Array>().unwrap();
+        assert_eq!(
+            values.values().to_vec(),
+            [1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 5.0, 6.0]
+        );
+        assert_eq!(values.null_count(), 0);
+    }
 
     fn make_list_builder(
         include_null_element: bool,

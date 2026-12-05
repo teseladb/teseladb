@@ -15,6 +15,7 @@ teseladb-names = { workspace = true }
 teseladb-bson = { workspace = true }
 teseladb-crypto = { workspace = true }
 teseladb-deflate = { workspace = true }
+teseladb-embed = { path = "../teseladb-embed" }
 teseladb-hash = { workspace = true }
 teseladb-index = { path = "../teseladb-index" }
 teseladb-keys = { path = "../teseladb-keys" }

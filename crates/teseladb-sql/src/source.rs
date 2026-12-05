@@ -20,6 +20,7 @@ pub mod bounds;
 mod cells;
 mod decode;
 mod marks;
+mod vector;
 
 use std::rc::Rc;
 
@@ -212,7 +213,10 @@ fn push_field(fields: &mut Vec<String>, field: &Field, pieces: Pieces) -> bool {
         return true;
     }
     push_unique(fields, field.name());
-    !matches!(field.data_type(), DataType::Struct(_) | DataType::List(_))
+    !matches!(
+        field.data_type(),
+        DataType::Struct(_) | DataType::List(_) | DataType::FixedSizeList(..)
+    )
 }
 
 /// The nested paths of the leaves of `field`, reached by `steps`; whether column blocks can give them all: no array
@@ -234,7 +238,8 @@ pub(crate) fn leaf_paths<'a>(
                 served
             })
         }
-        DataType::List(_) => false,
+        // An array, and a vector (026 FR-050), are read from the documents: column blocks keep neither.
+        DataType::List(_) | DataType::FixedSizeList(..) => false,
         _ => {
             paths.push(path_key(steps));
             true

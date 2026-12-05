@@ -48,6 +48,7 @@ mod string;
 mod structs;
 mod temporal;
 mod union;
+mod vector;
 
 use crate::compute::cast::kernels::binary::*;
 use crate::compute::cast::kernels::decimal::*;
@@ -238,6 +239,8 @@ pub fn can_cast_types(from_type: &DataType, to_type: &DataType) -> bool {
         (RunEndEncoded(_, value_type), _) => can_cast_types(value_type.data_type(), to_type),
         (_, RunEndEncoded(_, value_type)) => can_cast_types(from_type, value_type.data_type()),
         (_, Dictionary(_, value_type)) => can_cast_types(from_type, value_type),
+        // 026 FR-050: a text `[v1, v2, …]` to a vector.
+        (from, to) if vector::is_text(from) && vector::vector_target(to).is_some() => true,
         (
             List(list_from) | LargeList(list_from) | ListView(list_from) | LargeListView(list_from),
             List(list_to) | LargeList(list_to) | ListView(list_to) | LargeListView(list_to),
@@ -806,6 +809,12 @@ pub fn cast_with_options(
                 "Casting from type {from_type} to dictionary type {to_type} not supported",
             ))),
         },
+        // 026 FR-050: a text `[v1, v2, …]` to a vector.
+        (Utf8 | LargeUtf8 | Utf8View, _) if vector::vector_target(to_type).is_some() => {
+            let (element, dimensions) = vector::vector_target(to_type)
+                .ok_or_else(|| ArrowError::CastError(format!("{to_type} is not a vector type")))?;
+            vector::cast_text_to_vector(array, element, dimensions, cast_options)
+        }
         // Casting between lists of same types (cast inner values)
         (List(_), List(to)) => cast_list_values::<i32>(array, to, cast_options),
         (LargeList(_), LargeList(to)) => cast_list_values::<i64>(array, to, cast_options),
