@@ -35,12 +35,20 @@ impl Walk {
     }
 }
 
-/// Walks a long table with every core: `table` offers every case in order to the [`Walk`] it gets, and each of the
-/// threads runs one case in every `threads`; under Miri one thread runs the sample. It returns the cases the table
-/// offered, for the test to check the table's size.
+/// The threads of a walk: those `RUST_TEST_THREADS` gives the test run, else one per core.
+fn threads() -> usize {
+    std::env::var("RUST_TEST_THREADS")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+/// Walks a long table with several threads ([`threads`]): `table` offers every case in order to the [`Walk`] it
+/// gets, and each of the threads runs one case in every `threads`; under Miri one thread runs the sample. It returns
+/// the cases the table offered, for the test to check the table's size.
 pub(crate) fn walk(stride: usize, table: impl Fn(&mut Walk) + Sync) -> usize {
-    let parts =
-        if cfg!(miri) { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()) };
+    let parts = if cfg!(miri) { 1 } else { threads() };
     let counts: Vec<usize> = std::thread::scope(|scope| {
         let table = &table;
         let threads: Vec<_> = (0..parts)
