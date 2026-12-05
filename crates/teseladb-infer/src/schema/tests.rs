@@ -7,6 +7,7 @@
 use teseladb_names::{ONNX_DOMAIN_CONTRIB, ONNX_DOMAIN_ML};
 
 use super::*;
+use crate::miri_sample::sample;
 use crate::model::{Attribute, Graph, Model, Opset};
 
 const SCHEMAS_TSV: &str = include_str!("testdata/schemas.tsv");
@@ -15,6 +16,9 @@ const RESOLVE_TSV: &str = include_str!("testdata/resolve.tsv");
 fn domain_of(index: &str) -> &'static str {
     if index == "0" { "" } else { ONNX_DOMAIN_CONTRIB }
 }
+
+/// Under Miri, every this many rows of a pinned table are checked ([`crate::miri_sample`]); natively, all of them.
+const TABLE_MIRI_STRIDE: usize = 10;
 
 fn lines(text: &str) -> impl Iterator<Item = Vec<&str>> {
     text.lines().filter(|l| !l.starts_with('#')).map(|l| l.split('\t').collect())
@@ -315,9 +319,9 @@ fn default_matches(default: Option<AttrDefault>, text: &str) -> bool {
 // Each operator in scope, with each of its versions, against the pinned schemas.
 #[test]
 fn every_schema_in_scope_matches_the_pinned_one() {
-    let mut expected = 0;
-    for f in lines(SCHEMAS_TSV) {
-        expected += 1;
+    let rows: Vec<Vec<&str>> = lines(SCHEMAS_TSV).collect();
+    assert_eq!(registry::all().count(), rows.len());
+    for f in sample(rows, TABLE_MIRI_STRIDE) {
         let domain = domain_of(f[0]);
         let since: i64 = f[2].parse().unwrap();
         // A version older than the lowest opset is the one that opset reaches.
@@ -353,13 +357,12 @@ fn every_schema_in_scope_matches_the_pinned_one() {
         assert_eq!(constraints.join(";"), f[11], "{label} constraints");
         assert_eq!(u8::from(s.inference).to_string(), f[12], "{label} inference");
     }
-    assert_eq!(registry::all().count(), expected);
 }
 
 // Each operator resolved by domain, name and opset as the pinned version resolves it.
 #[test]
 fn every_opset_resolves_the_pinned_version() {
-    for f in lines(RESOLVE_TSV) {
+    for f in sample(lines(RESOLVE_TSV), TABLE_MIRI_STRIDE) {
         let opset: i64 = f[2].parse().unwrap();
         let got = schema(f[1], opset, domain_of(f[0])).map_or(0, |r| r.schema.since_version);
         assert_eq!(got.to_string(), f[3], "{} at opset {opset}", f[1]);

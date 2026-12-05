@@ -19,6 +19,8 @@
 #![forbid(unsafe_code)]
 
 pub mod exec;
+#[cfg(test)]
+mod miri_sample;
 pub mod model;
 pub mod onnx;
 pub mod optimize;
