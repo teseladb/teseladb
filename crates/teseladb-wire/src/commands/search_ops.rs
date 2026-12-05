@@ -506,6 +506,7 @@ impl SearchIndexes {
         self.out.remove(id);
         self.embedding.remove(id);
         self.embedded.remove(id);
+        super::embed_health::forget(id);
         self.store.as_ref().map_or(Ok(()), |store| store.remove(id))
     }
 
@@ -1210,13 +1211,23 @@ fn wait_embedded<B: Backend + ?Sized>(
     let (Some(index), Segments::Vector(ix)) = (built.derived, &mut built.indexer) else {
         return Ok(());
     };
+    let mut waited = Ok(());
     while ix.oldest_waiting().is_some_and(|v| v <= target) {
         if !backend.pause() {
-            return Err(CommandError::new(MAX_TIME_MS_EXPIRED, "operation exceeded time limit"));
+            waited = Err(CommandError::new(MAX_TIME_MS_EXPIRED, "operation exceeded time limit"));
+            break;
         }
-        read_derived(backend, index, ix)?;
+        if let Err(e) = read_derived(backend, index, ix) {
+            waited = Err(e);
+            break;
+        }
     }
-    Ok(())
+    // The lag of a provider's index counts from what it embedded, not from what it applied (026 FR-045): it rises
+    // while the provider is down.
+    let waiting = ix.waiting_versions().len() as u64;
+    built.lag_ms = lag_ms(target, embedded_through(built), built.defined_ms);
+    built.lag_documents = built.lag_documents.max(waiting);
+    waited
 }
 
 /// The mark the segments of `built` hold every vector up to: below the oldest version a document still waits for

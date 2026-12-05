@@ -619,12 +619,15 @@ pub fn described(
     let (status, queryable, detail) = match served {
         Some(s) => {
             let mut d = search_ops::status_detail(host, s);
+            // A provider's error of the whole index that lasted the node's `--embed-provider-fail-after` (026 FR-069).
+            let provider_failed = super::embed_health::of(&e.id).is_some_and(|h| h.failed);
             let status = match (&s.failure, s.version == e.version) {
                 (Some(_), _) => "FAILED",
+                (None, _) if provider_failed => "FAILED",
                 (None, true) => "READY",
                 (None, false) => "BUILDING",
             };
-            let queryable = s.failure.is_none();
+            let queryable = s.failure.is_none() && !provider_failed;
             d.insert("status", status);
             (status, queryable, vec![Value::Document(d)])
         }
@@ -656,7 +659,7 @@ pub fn described(
 /// the documents its jobs left without a vector (026 FR-037, FR-045).
 fn embedding_progress(shared: &Shared, id: &[u8; 12]) -> EmbeddingProgress {
     let indexes = lock(shared);
-    match indexes.search.embedding_state(id) {
+    let mut progress = match indexes.search.embedding_state(id) {
         Some(s) => EmbeddingProgress {
             lag_millis: s.lag_ms,
             lag_documents: s.lag_documents,
@@ -664,7 +667,13 @@ fn embedding_progress(shared: &Shared, id: &[u8; 12]) -> EmbeddingProgress {
             last_error: None,
         },
         None => EmbeddingProgress::default(),
+    };
+    // A provider's index: what its embedding leader on this node met (026 FR-069).
+    if let Some(h) = super::embed_health::of(id) {
+        progress.failed_documents = progress.failed_documents.saturating_add(h.documents_failed);
+        progress.last_error = h.last_error;
     }
+    progress
 }
 
 /// The indexes of `coll` that `id` or `name` of `filter` pick, described.

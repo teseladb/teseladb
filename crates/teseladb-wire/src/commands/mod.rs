@@ -31,6 +31,7 @@ pub mod chunks;
 pub mod cluster_admin;
 pub mod coll_mod_kinds;
 mod command_list;
+pub mod embed_health;
 pub mod embedding_models;
 pub mod embedding_providers;
 mod min_max;

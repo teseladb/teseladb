@@ -22,25 +22,27 @@
 //! them ([`teseladb_range::sm::RangeSm::set_reads_back`]).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use teseladb_changestream::changes::{Versioned, changes};
 use teseladb_embed::chunk::TokenCounter;
 use teseladb_embed::derived::Passage;
 use teseladb_embed::provider::estimate_tokens;
-use teseladb_embed::provider::{Mode, Outcome};
+use teseladb_embed::provider::{IndexError, Mode, Outcome, TextResult};
 use teseladb_embed::queue::QueueId;
 use teseladb_hlc::Hlc;
 use teseladb_range::sm::RangeSm;
 use teseladb_search::definition::{Chunking, VectorField};
 use teseladb_search::embed_source::field_parts;
 use teseladb_wire::commands::Backend;
+use teseladb_wire::commands::embed_health::{self, ErrorKind};
 use teseladb_wire::error::{CommandError, EMBEDDING_PROVIDER_UNAVAILABLE, INTERNAL_ERROR};
 
 use crate::backend::ServerBackend;
 use crate::client_tasks::{Task, TaskStop, spawn_background};
 use crate::embed_leader::{Committed, EmbedLeader, FieldText, Shape};
-use crate::embed_provider::ProviderAsk;
+use crate::embed_provider::{ProviderAsk, describe};
 use crate::embed_ranges::EmbedIndex;
 
 /// How long the task rests between two passes.
@@ -537,6 +539,7 @@ fn propose_all(
             continue;
         }
         let outcome = embed_texts(backend, index, batch.texts())?;
+        note_health(index.id, &outcome, backend.now_micros() / 1000);
         let orders = leader.orders(qid, &batch, &outcome).map_err(|e| {
             CommandError::new(
                 EMBEDDING_PROVIDER_UNAVAILABLE,
@@ -550,6 +553,48 @@ fn propose_all(
             leader.proposed(qid, &p.document, p.version);
         }
     }
+}
+
+/// The node's `--embed-provider-fail-after`, in milliseconds.
+static FAIL_AFTER_MS: AtomicU64 = AtomicU64::new(30 * 60 * 1000);
+
+/// Sets the node's `--embed-provider-fail-after`: how long an error of a whole index that retrying does not mend
+/// repeats before the index turns `FAILED` (026 FR-069).
+pub fn set_fail_after(period: Duration) {
+    let ms = u64::try_from(period.as_millis()).unwrap_or(u64::MAX);
+    FAIL_AFTER_MS.store(ms, Ordering::Relaxed);
+}
+
+/// Whether retrying may mend `e`: the provider did not answer in time, answered a 429 or a 5xx past the client's
+/// retries, or the node did not send the request.
+fn kind_of(e: &IndexError) -> ErrorKind {
+    match e {
+        IndexError::Unavailable(_) | IndexError::NotSent(_) => ErrorKind::Down,
+        IndexError::Refused { .. } | IndexError::Redirect { .. } | IndexError::BadResponse(_) => {
+            ErrorKind::Lasting
+        }
+    }
+}
+
+/// Notes in index `id`'s health what a batch of its provider gave at `now_ms` (026 FR-037, FR-069).
+fn note_health(id: [u8; 12], outcome: &Outcome, now_ms: u64) {
+    let fail_after = FAIL_AFTER_MS.load(Ordering::Relaxed);
+    embed_health::update(id, |h| match outcome {
+        Outcome::Failed(e) => h.index_error(kind_of(e), &describe(e), now_ms, fail_after),
+        Outcome::Embedded { results, .. } => {
+            h.answered();
+            let refused: Vec<&String> = results
+                .iter()
+                .filter_map(|r| match r {
+                    TextResult::Rejected(why) => Some(why),
+                    TextResult::Vector(_) => None,
+                })
+                .collect();
+            if let Some(why) = refused.last() {
+                h.refused(refused.len() as u64, why);
+            }
+        }
+    });
 }
 
 /// The provider's answer for `texts` of `index`, in document mode with the provider's `indexingKey`.
