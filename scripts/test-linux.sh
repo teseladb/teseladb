@@ -79,6 +79,10 @@ fi
 if [[ $TARGET == aarch64-* && -z ${TESELADB_EXPECT_MATH_KERNELS:-} ]]; then
   export TESELADB_EXPECT_MATH_KERNELS=neon
 fi
+# And for the NEON kernel of the 8-bit products (026 T224); the dot and I8MM ones depend on the host's CPU.
+if [[ $TARGET == aarch64-* && -z ${TESELADB_EXPECT_QUANT_KERNELS:-} ]]; then
+  export TESELADB_EXPECT_QUANT_KERNELS=neon
+fi
 IMAGE=${TESELADB_LINUX_IMAGE:-teseladb-linux-test:1.98.0-sccache0.20.1}
 # The default image is built from its Dockerfile when the Docker engine does not have it: a
 # cleanup of the engine's images took it away and nothing in the repository made it again

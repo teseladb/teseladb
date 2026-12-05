@@ -52,6 +52,35 @@ pub struct Raw<T> {
     zero_mode: bool,
 }
 
+/// The kernel of a product of one row (`MlasSgemmOperation` of the original), or `None` for the kernels of many rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingleRowKernel {
+    /// The kernels of many rows.
+    None,
+    /// `MlasSgemmKernelM1Avx`: `B` not transposed.
+    #[cfg(target_arch = "x86_64")]
+    AvxM1,
+    /// `MlasSgemmKernelM1TransposeBAvx`: `B` transposed.
+    #[cfg(target_arch = "x86_64")]
+    AvxM1TransposeB,
+    /// `MlasGemvFloatKernel` in NEON: `B` not transposed.
+    #[cfg(target_arch = "aarch64")]
+    NeonGemv,
+}
+
+/// What a kernel of one row works on: `c[..n] = a[..k] · op(B)` (plus `c` unless `zero_mode`), `B` stored with
+/// leading dimension `ldb` as `k × n` or, for [`SingleRowKernel::AvxM1TransposeB`], as `n × k`.
+pub struct SingleRowArgs<'a, T> {
+    pub a: &'a [T],
+    pub b: &'a [T],
+    pub ldb: usize,
+    pub c: &'a mut [T],
+    pub k: usize,
+    pub n: usize,
+    /// Whether `C` is overwritten (`true`) or added to.
+    pub zero_mode: bool,
+}
+
 /// The element types and their kernels.
 pub trait KernelElement:
     Copy + Default + std::ops::Add<Output = Self> + std::ops::Mul<Output = Self>
@@ -62,6 +91,55 @@ pub trait KernelElement:
     ///
     /// The slices of `args` hold what [`run`] checks, and the CPU has the instructions of `choice`.
     unsafe fn simd(choice: FloatChoice, raw: Raw<Self>) -> usize;
+
+    /// The kernel of one row of `choice` for a `B` with transposition `trans_b`; `swapped` when the product is one
+    /// column whose operands were swapped. Only `f32` has such kernels in the original.
+    fn single_row_kernel(
+        _choice: FloatChoice,
+        _trans_b: super::Transpose,
+        _swapped: bool,
+    ) -> SingleRowKernel {
+        SingleRowKernel::None
+    }
+
+    /// Runs a kernel of one row that [`KernelElement::single_row_kernel`] returned for this type.
+    ///
+    /// # Panics
+    ///
+    /// Always for a type without such kernels: the products never call it so.
+    fn run_single_row(_kernel: SingleRowKernel, _args: SingleRowArgs<'_, Self>) {
+        unreachable!("a kernel of one row for a type without one")
+    }
+
+    /// Copies the transposition of `cols × rows` of `b` into panels at the start of `d`, as
+    /// [`super::pack::transpose_pack_b`], with the block copies of `choice` where the original has them.
+    fn transpose_pack_b(
+        _choice: FloatChoice,
+        d: &mut [Self],
+        b: &[Self],
+        ldb: usize,
+        cols: usize,
+        rows: usize,
+    ) {
+        super::pack::transpose_pack_b(d, b, ldb, cols, rows);
+    }
+}
+
+/// Checks the bounds of a kernel of one row: `a` holds `k` elements, `c` holds `n`, `b` holds `k × n` (or `n × k`
+/// when `transposed`) with leading dimension `ldb`.
+///
+/// # Panics
+///
+/// If `k` or `n` is 0 or a slice is too short: the products never call it so.
+fn check_single_row<T>(args: &SingleRowArgs<'_, T>, transposed: bool) {
+    let (k, n, ldb) = (args.k, args.n, args.ldb);
+    assert!(k > 0 && n > 0, "a kernel call without work");
+    assert!(args.a.len() >= k && args.c.len() >= n, "vector A or C shorter than its shape");
+    let (rows, cols) = if transposed { (n, k) } else { (k, n) };
+    assert!(
+        ldb >= cols && args.b.len() >= (rows - 1) * ldb + cols,
+        "matrix B shorter than its rows"
+    );
 }
 
 /// Runs the kernel of `choice` on the rows of `args`, after checking that the slices hold everything it can touch,
@@ -142,6 +220,73 @@ impl KernelElement for f32 {
                 FloatChoice::Avx512F => avx512f::f32k::kernel(raw),
             }
         }
+    }
+
+    fn single_row_kernel(
+        choice: FloatChoice,
+        trans_b: super::Transpose,
+        swapped: bool,
+    ) -> SingleRowKernel {
+        // The original swaps the operands of one column only on x86_64.
+        if swapped && cfg!(target_arch = "aarch64") {
+            return SingleRowKernel::None;
+        }
+        match (choice, trans_b) {
+            #[cfg(target_arch = "x86_64")]
+            (FloatChoice::Avx | FloatChoice::Fma3 | FloatChoice::Avx512F, super::Transpose::No) => {
+                SingleRowKernel::AvxM1
+            }
+            #[cfg(target_arch = "x86_64")]
+            (
+                FloatChoice::Avx | FloatChoice::Fma3 | FloatChoice::Avx512F,
+                super::Transpose::Yes,
+            ) => SingleRowKernel::AvxM1TransposeB,
+            #[cfg(target_arch = "aarch64")]
+            (FloatChoice::Neon, super::Transpose::No) => SingleRowKernel::NeonGemv,
+            _ => SingleRowKernel::None,
+        }
+    }
+
+    fn run_single_row(kernel: SingleRowKernel, args: SingleRowArgs<'_, f32>) {
+        match kernel {
+            SingleRowKernel::None => unreachable!("the kernels of many rows run elsewhere"),
+            #[cfg(target_arch = "x86_64")]
+            SingleRowKernel::AvxM1 => {
+                check_single_row(&args, false);
+                // SAFETY: bounds checked just above; `AvxM1` comes only from a kernel choice of AVX or above, built
+                // after detecting AVX.
+                unsafe { single_row_avx::m1(args) };
+            }
+            #[cfg(target_arch = "x86_64")]
+            SingleRowKernel::AvxM1TransposeB => {
+                check_single_row(&args, true);
+                // SAFETY: as for `AvxM1`, with `B` stored `n × k`.
+                unsafe { single_row_avx::m1_transpose_b(args) };
+            }
+            #[cfg(target_arch = "aarch64")]
+            SingleRowKernel::NeonGemv => {
+                check_single_row(&args, false);
+                // SAFETY: bounds checked just above; NEON is part of every aarch64 target.
+                unsafe { gemv_neon::gemv(args) };
+            }
+        }
+    }
+
+    fn transpose_pack_b(
+        choice: FloatChoice,
+        d: &mut [f32],
+        b: &[f32],
+        ldb: usize,
+        cols: usize,
+        rows: usize,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if choice != FloatChoice::Scalar {
+            pack_x86::transpose_pack_b(choice, d, b, ldb, cols, rows);
+            return;
+        }
+        let _ = choice;
+        super::pack::transpose_pack_b(d, b, ldb, cols, rows);
     }
 }
 
@@ -304,6 +449,12 @@ mod avx512f;
 #[cfg(target_arch = "x86_64")]
 mod fma3;
 #[cfg(target_arch = "aarch64")]
+mod gemv_neon;
+#[cfg(target_arch = "aarch64")]
 mod neon;
+#[cfg(target_arch = "x86_64")]
+mod pack_x86;
+#[cfg(target_arch = "x86_64")]
+mod single_row_avx;
 #[cfg(target_arch = "x86_64")]
 mod sse2;

@@ -6,8 +6,10 @@
 //! for NEON on aarch64. The variable is read here, outside the crate's sources, which read no environment.
 
 use teseladb_infer_math::platform::FloatKernel;
+use teseladb_infer_math::qgemm::QuantKernel;
 
 const EXPECTED: &str = "TESELADB_EXPECT_MATH_KERNELS";
+const EXPECTED_QUANT: &str = "TESELADB_EXPECT_QUANT_KERNELS";
 
 #[test]
 fn the_kernel_chosen_at_start_is_available_and_the_one_the_gate_expects() {
@@ -24,5 +26,21 @@ fn the_kernel_chosen_at_start_is_available_and_the_one_the_gate_expects() {
     }
     if let Some(fastest) = names.last() {
         assert_eq!(FloatKernel::detect().name(), *fastest, "the kernel chosen at start");
+    }
+}
+
+/// The same for the kernels of the 8-bit products (026 T224) with `TESELADB_EXPECT_QUANT_KERNELS`: each named kernel
+/// has to be available; the fastest of the CPU may be past them.
+#[test]
+fn the_quant_kernels_the_gate_expects_are_available() {
+    let available: Vec<&str> =
+        QuantKernel::available().into_iter().map(QuantKernel::name).collect();
+    assert_eq!(available.first(), Some(&QuantKernel::scalar().name()));
+    assert_eq!(available.last(), Some(&QuantKernel::detect().name()));
+    let Ok(expected) = std::env::var(EXPECTED_QUANT) else {
+        return;
+    };
+    for name in expected.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        assert!(available.contains(&name), "no {name} kernel on this CPU, only {available:?}");
     }
 }

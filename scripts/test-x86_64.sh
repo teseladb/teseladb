@@ -8,7 +8,8 @@
 # hash accelerations is not detected (001 FR-023), and `TESELADB_EXPECT_ROW_SUMS` makes those of
 # teseladb-embed fail if the SSE2 and AVX2 kernels of the static model do not run (026 FR-027), and
 # `TESELADB_EXPECT_MATH_KERNELS` those of teseladb-infer-math if its SSE2, AVX and FMA3 product kernels
-# do not (026 FR-081). The emulator has no AVX-512, so that kernel runs only on a CPU that has it.
+# do not (026 FR-081), and `TESELADB_EXPECT_QUANT_KERNELS` its SSE2, SSE4.1 and AVX2 8-bit product kernels
+# (026 T224). The emulator has no AVX-512, so that kernel runs only on a CPU that has it.
 #   scripts/test-x86_64.sh [crate...]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -44,7 +45,7 @@ while IFS= read -r run; do runs+=("$run"); done < <(
 # build time (`env!("CARGO_MANIFEST_DIR")`). Every binary runs from its crate's directory, as
 # `cargo test` does.
 docker run --rm -i -e TESELADB_EXPECT_ACCEL=crc32c,sha1,sha256,adler32 -e TESELADB_EXPECT_ROW_SUMS=sse2,avx2 \
-  -e TESELADB_EXPECT_MATH_KERNELS=sse2,avx,fma3 \
+  -e TESELADB_EXPECT_MATH_KERNELS=sse2,avx,fma3 -e TESELADB_EXPECT_QUANT_KERNELS=sse2,sse41,avx2 \
   -v "$PWD:$PWD" -w "$PWD" \
   "$IMAGE" sh -s -- "${runs[@]}" <<'EOF'
 fail=0
