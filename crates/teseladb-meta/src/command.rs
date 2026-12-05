@@ -1030,7 +1030,7 @@ pub fn encode_restore(
         // The cluster parameters after the dictionaries, which are then written even empty.
         // The models of the catalog of embedding models and the pins of the search indexes last
         // (026 FR-018), after the parameters, which are then written even empty.
-        let models = !s.models.is_empty() || indexes.search.values().any(|x| x.model.is_some());
+        let models = !s.models.is_empty() || indexes.search.values().any(|x| !x.models.is_empty());
         let parameters = !s.parameters.is_empty() || models;
         let fields = !catalog.fields.is_empty() || parameters;
         let keys = !s.archive_keys.is_empty() || fields;

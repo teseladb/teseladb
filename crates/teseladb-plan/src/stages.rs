@@ -4,8 +4,9 @@
 //! sub-pipeline). It also gives what `$listSearchIndexes` shows of the embedding of an `autoEmbed` index (026 FR-037).
 
 use teseladb_bson::Document;
+use teseladb_bson::Value;
 use teseladb_meta::embedding_models::ModelLevel;
-use teseladb_meta::indexes::EmbeddingStatus;
+use teseladb_meta::indexes::{EmbeddedModel, EmbeddingStatus};
 
 /// How a stage reaches outside the pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,16 +112,25 @@ fn long(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
-/// The [`EMBEDDING`] document of an `autoEmbed` index in `$listSearchIndexes` (026 FR-037): the pinned model with its
-/// version and level, its embedding lag in time and in documents, its documents without a vector, whether it sends
-/// text out of the cluster and, when there is one, its last error.
+/// The `model`, `version` and `level` of one pinned model.
+fn model_document(m: &EmbeddedModel) -> Document {
+    Document::new()
+        .with("model", m.model.as_str())
+        .with("version", i32::try_from(m.version).unwrap_or(i32::MAX))
+        .with("level", level_number(m.level))
+}
+
+/// The [`EMBEDDING`] document of an `autoEmbed` index in `$listSearchIndexes` (026 FR-037, `contracts/embed-index.md`,
+/// «Estados»): the first pinned model with its version and level, every pinned model in `models`, its embedding lag
+/// in time and in documents, its documents without a vector, whether it sends text out of the cluster and, when there
+/// is one, its last error.
 #[must_use]
 pub fn embedding_document(s: &EmbeddingStatus) -> Document {
     let p = &s.progress;
-    let d = Document::new()
-        .with("model", s.model.as_str())
-        .with("version", i32::try_from(s.version).unwrap_or(i32::MAX))
-        .with("level", level_number(s.level))
+    let first = s.models.first().map(model_document).unwrap_or_default();
+    let listed: Vec<Value> = s.models.iter().map(|m| Value::from(model_document(m))).collect();
+    let d = first
+        .with("models", listed)
         .with("lagMillis", long(p.lag_millis))
         .with("lagDocuments", long(p.lag_documents))
         .with("failedDocuments", long(p.failed_documents))

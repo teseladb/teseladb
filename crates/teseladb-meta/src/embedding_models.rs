@@ -562,8 +562,7 @@ impl EmbeddingModels {
                 }
             }
         }
-        for s in indexes.search.values() {
-            let Some(p) = &s.model else { continue };
+        for (s, p) in indexes.search.values().flat_map(|s| s.models.iter().map(move |p| (s, p))) {
             let key = ModelKey { name: p.name.clone(), version: p.version };
             let e = models.get_mut(&key).ok_or(ModelError::NotFound)?;
             if e.sha256 != p.sha256 || e.tokenizer_version != p.tokenizer_version {

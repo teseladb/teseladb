@@ -4,17 +4,19 @@
 
 use teseladb_bson::{Document, Value};
 use teseladb_meta::embedding_models::ModelLevel;
-use teseladb_meta::indexes::{EmbeddingProgress, EmbeddingStatus};
+use teseladb_meta::indexes::{EmbeddedModel, EmbeddingProgress, EmbeddingStatus};
 use teseladb_plan::stages::{EMBEDDING, embedding_document};
 
 fn status(level: ModelLevel, progress: EmbeddingProgress) -> EmbeddingStatus {
     EmbeddingStatus {
-        model: "acme/static".to_owned(),
-        version: 2,
-        level,
+        models: vec![EmbeddedModel { model: "acme/static".to_owned(), version: 2, level }],
         sends_text_outside: level == ModelLevel::Provider,
         progress,
     }
+}
+
+fn model_document(model: &str, version: i32, level: i32) -> Document {
+    Document::new().with("model", model).with("version", version).with("level", level)
 }
 
 #[test]
@@ -30,6 +32,7 @@ fn the_document_names_the_model_its_version_its_level_and_its_progress() {
         .with("model", "acme/static")
         .with("version", 2)
         .with("level", 1)
+        .with("models", vec![Value::from(model_document("acme/static", 2, 1))])
         .with("lagMillis", 1_500i64)
         .with("lagDocuments", 7i64)
         .with("failedDocuments", 0i64)
@@ -68,4 +71,33 @@ fn counts_past_the_largest_int64_saturate() {
     let progress = EmbeddingProgress { lag_millis: u64::MAX, ..EmbeddingProgress::default() };
     let d = embedding_document(&status(ModelLevel::Static, progress));
     assert_eq!(d.get("lagMillis"), Some(&Value::Int64(i64::MAX)));
+}
+
+#[test]
+fn an_index_of_several_models_shows_the_first_and_lists_them_all() {
+    let s = EmbeddingStatus {
+        models: vec![
+            EmbeddedModel {
+                model: "acme/encoder".to_owned(),
+                version: 1,
+                level: ModelLevel::Encoder,
+            },
+            EmbeddedModel {
+                model: "provider-model".to_owned(),
+                version: 0,
+                level: ModelLevel::Provider,
+            },
+        ],
+        sends_text_outside: true,
+        progress: EmbeddingProgress::default(),
+    };
+    let d = embedding_document(&s);
+    assert_eq!(d.get("model"), Some(&Value::String("acme/encoder".to_owned())));
+    assert_eq!(d.get("level"), Some(&Value::Int32(2)));
+    let listed = vec![
+        Value::from(model_document("acme/encoder", 1, 2)),
+        Value::from(model_document("provider-model", 0, 3)),
+    ];
+    assert_eq!(d.get("models"), Some(&Value::Array(listed)));
+    assert_eq!(d.get("sendsTextOutside"), Some(&Value::Boolean(true)));
 }

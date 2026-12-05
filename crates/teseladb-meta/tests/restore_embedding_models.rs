@@ -123,7 +123,7 @@ fn source() -> Group0Sm {
         name: "semantic".into(),
         kind: SearchIndexKind::VectorSearch,
         definition: vec![1],
-        model: Some(pin(LOADED)),
+        models: vec![pin(LOADED)],
     };
     assert_eq!(run(&mut sm, &Group0Command::Indexes(index)), Group0Result::Ok);
     sm
@@ -158,7 +158,7 @@ fn the_backups_catalog_carries_the_models_and_the_pins() {
         unreachable!()
     };
     let stored = indexes.search.values().next().expect("the search index");
-    assert_eq!(stored.model, Some(pin(LOADED)), "the pin travels");
+    assert_eq!(stored.models, vec![pin(LOADED)], "the pin travels");
     let models = security.expect("a backup carries its security").models;
     let names: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(names, [LOADED, SPARE]);
@@ -180,8 +180,8 @@ fn a_restore_puts_the_models_back_registering_with_the_pins_of_its_indexes() {
     let src = source();
     let mut dst = cluster(&[]);
     assert_eq!(run(&mut dst, &backup_of(&src)), Group0Result::Ok);
-    let pinned = &dst.indexes.search.values().next().expect("restored index").model;
-    assert_eq!(pinned, &Some(pin(LOADED)));
+    let pinned = &dst.indexes.search.values().next().expect("restored index").models;
+    assert_eq!(pinned, &vec![pin(LOADED)]);
     let loaded = dst.embedding_models.get(&key(LOADED)).expect("restored model");
     assert_eq!(loaded.state, ModelState::Registering, "until every node has its copy");
     assert_eq!(loaded.pinned_by, BTreeMap::from([(INDEX, IndexPin { chunker_version: 1 })]));

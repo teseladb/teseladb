@@ -254,24 +254,34 @@ pub struct EmbeddingProgress {
     pub last_error: Option<String>,
 }
 
-/// The embedding of an `autoEmbed` index as `$listSearchIndexes` shows it (026 FR-037).
+/// One model an `autoEmbed` index pins, as `$listSearchIndexes` names it (026 FR-037).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EmbeddingStatus {
+pub struct EmbeddedModel {
     /// Name of the pinned model.
     pub model: String,
     /// Its version.
     pub version: u32,
     /// Its level.
     pub level: ModelLevel,
-    /// Whether the index sends the text of its documents out of the cluster: a level 3 model, a tenant's provider.
+}
+
+/// The embedding of an `autoEmbed` index as `$listSearchIndexes` shows it (026 FR-037, `contracts/embed-index.md`,
+/// «Estados»).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmbeddingStatus {
+    /// Each model the index pins, one per distinct model its fields use, in the order its definition names them;
+    /// never empty.
+    pub models: Vec<EmbeddedModel>,
+    /// Whether the index sends the text of its documents out of the cluster: one of its models is of level 3, a
+    /// tenant's provider.
     pub sends_text_outside: bool,
     /// What the node serving it reports.
     pub progress: EmbeddingProgress,
 }
 
 impl SearchIndexEntry {
-    /// The embedding `$listSearchIndexes` shows of the index (026 FR-037): its pinned model with the version and the
-    /// level the catalog gives, with `progress`. `None` for an index that pins no model, or one whose model neither
+    /// The embedding `$listSearchIndexes` shows of the index (026 FR-037): each pinned model with the version and the
+    /// level the catalog gives, with `progress`. `None` for an index that pins no model, or one with a model neither
     /// the cluster's catalog nor a tenant's provider names.
     #[must_use]
     pub fn embedding_status(
@@ -279,22 +289,35 @@ impl SearchIndexEntry {
         models: &EmbeddingModels,
         progress: EmbeddingProgress,
     ) -> Option<EmbeddingStatus> {
-        let pin = self.model.as_ref()?;
+        if self.models.is_empty() {
+            return None;
+        }
+        let shown = self
+            .models
+            .iter()
+            .map(|pin| {
+                Some(EmbeddedModel {
+                    model: pin.name.clone(),
+                    version: pin.version,
+                    level: Self::pinned_level(models, pin)?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let sends_text_outside = shown.iter().any(|m| m.level == ModelLevel::Provider);
+        Some(EmbeddingStatus { models: shown, sends_text_outside, progress })
+    }
+
+    /// The level of the model `pin` names: the catalog's, or the provider level when a tenant's provider declares
+    /// it; `None` when neither names it.
+    fn pinned_level(models: &EmbeddingModels, pin: &SearchModelPin) -> Option<ModelLevel> {
         let key = ModelKey { name: pin.name.clone(), version: pin.version };
-        let level = match models.get(&key) {
-            Some(e) => e.level,
+        match models.get(&key) {
+            Some(e) => Some(e.level),
             None if models.provider_models.values().any(|names| names.contains(&pin.name)) => {
-                ModelLevel::Provider
+                Some(ModelLevel::Provider)
             }
-            None => return None,
-        };
-        Some(EmbeddingStatus {
-            model: pin.name.clone(),
-            version: pin.version,
-            level,
-            sends_text_outside: level == ModelLevel::Provider,
-            progress,
-        })
+            None => None,
+        }
     }
 }
 

@@ -8,8 +8,8 @@ use teseladb_meta::embedding_models::{
     EmbeddingModels, ModelEntry, ModelKey, ModelKind, ModelLevel, ModelSource, ModelState,
 };
 use teseladb_meta::indexes::{
-    EmbeddingProgress, EmbeddingStatus, SearchIndexEntry, SearchIndexKind, SearchIndexStatus,
-    SearchModelPin,
+    EmbeddedModel, EmbeddingProgress, EmbeddingStatus, SearchIndexEntry, SearchIndexKind,
+    SearchIndexStatus, SearchModelPin,
 };
 
 const STATIC: &str = "acme/static";
@@ -55,7 +55,7 @@ fn catalog() -> EmbeddingModels {
     m
 }
 
-fn index(model: Option<&str>) -> SearchIndexEntry {
+fn index(models: &[&str]) -> SearchIndexEntry {
     SearchIndexEntry {
         id: [4; 12],
         collection: 2,
@@ -65,30 +65,31 @@ fn index(model: Option<&str>) -> SearchIndexEntry {
         status: SearchIndexStatus::Ready,
         version: 0,
         defined_ms: 0,
-        model: model.map(|name| SearchModelPin {
-            name: name.to_owned(),
-            version: 3,
-            sha256: SHA,
-            tokenizer_version: 1,
-            chunker_version: 1,
-        }),
+        models: models
+            .iter()
+            .map(|name| SearchModelPin {
+                name: (*name).to_owned(),
+                version: 3,
+                sha256: SHA,
+                tokenizer_version: 1,
+                chunker_version: 1,
+            })
+            .collect(),
     }
 }
 
 #[test]
 fn an_index_without_a_pinned_model_shows_no_embedding() {
-    assert_eq!(index(None).embedding_status(&catalog(), EmbeddingProgress::default()), None);
+    assert_eq!(index(&[]).embedding_status(&catalog(), EmbeddingProgress::default()), None);
 }
 
 #[test]
 fn a_cluster_model_shows_its_version_and_level_and_keeps_text_inside() {
     let c = catalog();
     for (name, level) in [(STATIC, ModelLevel::Static), (ENCODER, ModelLevel::Encoder)] {
-        let s = index(Some(name)).embedding_status(&c, EmbeddingProgress::default());
+        let s = index(&[name]).embedding_status(&c, EmbeddingProgress::default());
         let expected = EmbeddingStatus {
-            model: name.to_owned(),
-            version: 3,
-            level,
+            models: vec![EmbeddedModel { model: name.to_owned(), version: 3, level }],
             sends_text_outside: false,
             progress: EmbeddingProgress::default(),
         };
@@ -98,9 +99,9 @@ fn a_cluster_model_shows_its_version_and_level_and_keeps_text_inside() {
 
 #[test]
 fn a_provider_model_sends_text_out_of_the_cluster() {
-    let s = index(Some(PROVIDER)).embedding_status(&catalog(), EmbeddingProgress::default());
+    let s = index(&[PROVIDER]).embedding_status(&catalog(), EmbeddingProgress::default());
     let s = s.expect("an index with a provider model");
-    assert_eq!(s.level, ModelLevel::Provider);
+    assert_eq!(s.models[0].level, ModelLevel::Provider);
     assert!(s.sends_text_outside);
 }
 
@@ -112,7 +113,7 @@ fn the_progress_the_indexer_reports_is_shown_as_given() {
         failed_documents: 3,
         last_error: Some("429 too many requests".to_owned()),
     };
-    let s = index(Some(STATIC)).embedding_status(&catalog(), progress.clone());
+    let s = index(&[STATIC]).embedding_status(&catalog(), progress.clone());
     assert_eq!(s.map(|s| s.progress), Some(progress));
 }
 
@@ -120,5 +121,31 @@ fn the_progress_the_indexer_reports_is_shown_as_given() {
 fn a_pin_the_catalog_no_longer_has_shows_no_embedding() {
     let mut c = catalog();
     c.models.clear();
-    assert_eq!(index(Some(STATIC)).embedding_status(&c, EmbeddingProgress::default()), None);
+    assert_eq!(index(&[STATIC]).embedding_status(&c, EmbeddingProgress::default()), None);
+}
+
+#[test]
+fn an_index_of_several_models_lists_each_in_the_order_of_its_definition() {
+    let s = index(&[ENCODER, STATIC, PROVIDER])
+        .embedding_status(&catalog(), EmbeddingProgress::default());
+    let s = s.expect("an index whose models the catalog and a provider name");
+    let shown: Vec<(&str, ModelLevel)> =
+        s.models.iter().map(|m| (m.model.as_str(), m.level)).collect();
+    let expected = [
+        (ENCODER, ModelLevel::Encoder),
+        (STATIC, ModelLevel::Static),
+        (PROVIDER, ModelLevel::Provider),
+    ];
+    assert_eq!(shown, expected);
+    assert!(s.sends_text_outside, "one provider model sends the index's text out");
+    let inside =
+        index(&[ENCODER, STATIC]).embedding_status(&catalog(), EmbeddingProgress::default());
+    assert_eq!(inside.map(|s| s.sends_text_outside), Some(false));
+}
+
+#[test]
+fn one_pin_the_catalog_no_longer_has_hides_the_embedding_of_the_index() {
+    let mut c = catalog();
+    c.models.retain(|k, _| k.name == ENCODER);
+    assert_eq!(index(&[ENCODER, STATIC]).embedding_status(&c, EmbeddingProgress::default()), None);
 }
