@@ -544,8 +544,9 @@ pub fn run_op(a: &NodeAdmin, op: Op, caller: Option<&teseladb_auth::users::UserN
 }
 
 /// What Group 0's copy `sm` answers to a backup's dump at mark `at` (`None`: now): its catalog,
-/// index definitions, tenants, users, roles and API keys, archive keys and cluster parameters,
-/// as `RestoreCatalog` carries them. At a mark, the catalog and the users, roles and API keys
+/// index definitions, tenants, users, roles and API keys, archive keys, cluster parameters, the
+/// catalog of embedding models and the embedding providers with their keys sealed, as
+/// `RestoreCatalog` carries them. At a mark, the catalog and the users, roles and API keys
 /// are those of that mark (007 FR-021, 025 lane R47); refused when the history of either no
 /// longer reaches it: `InvalidOptions` for the catalog's, `SecurityConflict` for the users'
 /// ([`dumped`] gives each its message). Never the users of now with the catalog of then.
@@ -577,6 +578,8 @@ pub(crate) fn dump(sm: &teseladb_meta::group0::Group0Sm, at: Option<Hlc>) -> Cat
         parameters: teseladb_meta::command::restorable_parameters(&sm.settings),
         // The catalog of embedding models, whose pins the indexes carry (026 FR-018).
         models: sm.embedding_models.models.values().cloned().collect(),
+        // The embedding providers with their keys sealed (026 FR-018).
+        providers: (*sm.embedding_providers).clone(),
     };
     let mut e = teseladb_types::Encoder::new();
     teseladb_meta::command::encode_restore(&mut e, &catalog, &indexes, Some(&security));
@@ -930,6 +933,60 @@ mod tests {
             panic!("a restore with its security")
         };
         assert_eq!(s.models, vec![model]);
+    }
+
+    /// 026 T194 (FR-018): a backup's catalog carries the embedding providers with their keys sealed, never in
+    /// clear.
+    #[test]
+    fn a_backups_catalog_carries_the_providers_with_their_keys_sealed() {
+        use teseladb_crypto::at_rest::{CipherMode, KeyRing};
+        use teseladb_meta::command::NodeAddrs;
+        use teseladb_meta::embedding_providers::{
+            KeyUse, ProviderApi, ProviderChange, ProviderConfig, SealedSecret, seal_secret,
+            secret_aad,
+        };
+        use teseladb_meta::group0::Group0Result;
+        fn seed(out: &mut [u8]) -> std::io::Result<()> {
+            out.iter_mut().enumerate().for_each(|(i, b)| *b = (i as u8).wrapping_add(3));
+            Ok(())
+        }
+        let ring = |master: &[u8; 32]| KeyRing::new(master, CipherMode::Gcm, seed, "teseladb");
+        let archive = [0x5a; 32];
+        let mut sm = teseladb_meta::group0::Group0Sm::default();
+        let boot = Group0Command::Bootstrap {
+            cluster_id: [7; 16],
+            first_node: NodeAddrs { name: b"n1".to_vec(), cores: 1, ..NodeAddrs::default() },
+            cert_fingerprint: [1; 32],
+        };
+        sm.apply_command(1, &boot);
+        let key = Group0Command::ArchiveKey {
+            key_id: 1,
+            node: teseladb_types::NodeId(1),
+            wrapped: ring(&[1; 32]).wrap_key(&archive).unwrap().to_vec(),
+            shared: Some(ring(&[0x77; 32]).wrap_key(&archive).unwrap().to_vec()),
+        };
+        assert_eq!(sm.apply_command(2, &key), Group0Result::Ok);
+        let plain = b"test-provider-key-not-a-real-one".to_vec();
+        let aad = secret_aad(0, "remote", KeyUse::Indexing);
+        let sealed = seal_secret(&ring(&archive), &aad, &plain).unwrap();
+        let config = ProviderConfig {
+            indexing_key: Some(SealedSecret { key_id: 1, sealed: sealed.clone() }),
+            ..ProviderConfig::new("remote", ProviderApi::Plain, "https://embeddings.example.net")
+        };
+        let set = Group0Command::SetEmbeddingProvider {
+            tenant: 0,
+            change: ProviderChange::Set(Box::new(config)),
+        };
+        assert_eq!(sm.apply_command(3, &set), Group0Result::Ok);
+        let CatalogAnswer::Dump(bytes) = dump(&sm, None) else { panic!("a dump") };
+        assert!(!bytes.windows(plain.len()).any(|w| w == plain.as_slice()), "a key in clear");
+        let Ok(Group0Command::RestoreCatalog { security: Some(s), .. }) = restore_catalog(&bytes)
+        else {
+            panic!("a restore with its security")
+        };
+        let carried = s.providers.get(0, "remote").expect("the provider travels");
+        assert_eq!(carried.indexing_key.as_ref().map(|k| k.sealed.clone()), Some(sealed));
+        assert_eq!(Some(carried), sm.embedding_providers.get(0, "remote"));
     }
 
     fn empty_catalog() -> (teseladb_meta::catalog::Catalog, teseladb_meta::indexes::Indexes) {
