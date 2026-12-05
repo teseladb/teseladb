@@ -10,8 +10,8 @@ use teseladb_types::GroupId;
 
 use crate::command::{CopiedRecord, DedupKey};
 use crate::sm::{
-    dedup_key, encode_hlc, end_key, gc_threshold_key, last_mark_key, parse_record_value,
-    record_value, record_value_reaching,
+    dedup_key, embed_mark_key, encode_hlc, end_key, gc_threshold_key, last_mark_key,
+    parse_record_value, record_value, record_value_reaching,
 };
 
 /// The local keys and values with which `new_range`, ending at `new_end`, starts: its parent's
@@ -52,6 +52,59 @@ pub fn merge_writes(
     records: &[CopiedRecord],
 ) -> Vec<(Vec<u8>, Vec<u8>)> {
     split_writes(range, end, gc, last, records)
+}
+
+/// The embedding mark of a search index of levels 2 and 3 in a range (026 FR-044): every
+/// committed version up to `mark` of a document with the indexed field has its vectors applied,
+/// was left without vector with its reason, or gives none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmbedMark {
+    /// The search index.
+    pub index: u64,
+    /// Its mark in the range.
+    pub mark: Hlc,
+}
+
+/// The interval of range `g`'s embedding marks: what a split reads to hand them on.
+pub fn embed_marks_interval(g: GroupId) -> (Vec<u8>, Vec<u8>) {
+    crate::sm::embed_mark_interval(g)
+}
+
+/// The local keys and values of `marks` in `range`: a split gives the new range each mark as the
+/// parent has it (`contracts/derived-writes.md` of 026), and a merge writes the joined ones.
+pub fn embed_mark_writes(range: GroupId, marks: &[EmbedMark]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    marks.iter().map(|m| (embed_mark_key(range, m.index), encode_hlc(m.mark).to_vec())).collect()
+}
+
+/// Bytes of an embedding mark's local key: the local prefix of the range and the index.
+const EMBED_MARK_KEY: usize = RECORD_PREFIX + 8;
+
+/// The embedding mark of a local key and its stored value; `None` for any other local key.
+pub fn embed_mark_of(key: &[u8], stored: &[u8]) -> Option<EmbedMark> {
+    let range = GroupId(u64::from_be_bytes(key.get(1..9)?.try_into().ok()?));
+    if key.len() != EMBED_MARK_KEY || !key.starts_with(&embed_marks_interval(range).0) {
+        return None;
+    }
+    let index = u64::from_be_bytes(key[RECORD_PREFIX..].try_into().ok()?);
+    let mark = crate::sm::decode_hlc(stored)?;
+    Some(EmbedMark { index, mark })
+}
+
+/// The marks of the range that absorbs its right neighbour (026 FR-044): per index the smaller of
+/// the two, and zero for an index one side has no mark for, which has embedded nothing there.
+/// Sorted by index.
+pub fn merge_embed_marks(left: &[EmbedMark], right: &[EmbedMark]) -> Vec<EmbedMark> {
+    const ZERO: Hlc = Hlc { physical: 0, logical: 0 };
+    let find = |side: &[EmbedMark], index: u64| {
+        side.iter().find(|m| m.index == index).map_or(ZERO, |m| m.mark)
+    };
+    let mut indexes: Vec<u64> = left.iter().chain(right).map(|m| m.index).collect();
+    indexes.sort_unstable();
+    indexes.dedup();
+    indexes
+        .into_iter()
+        .map(|index| EmbedMark { index, mark: find(left, index).min(find(right, index)) })
+        .collect()
 }
 
 /// Bytes of a record's local key before its statement: the local prefix of the range.
