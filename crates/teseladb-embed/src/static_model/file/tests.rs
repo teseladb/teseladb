@@ -11,7 +11,7 @@ use crate::static_model;
 use crate::tokenizer::added::{AddedTokenEntry, FLAG_NORMALIZED, FLAG_SPECIAL, encode};
 use crate::tokenizer::settings::Common;
 use crate::tokenizer::stream::Scratch;
-use crate::tokenizer::tests::{Data, load};
+use crate::tokenizer::tests::{Data, charsmap_blob, load};
 use crate::tokenizer::vocab::build;
 use crate::weights::descriptor::{
     Descriptor, Kind as ModelKind, Level, ParamValue, Parameter, Pooling, TokenizerKind,
@@ -312,6 +312,12 @@ fn refuses_a_tokenizer_the_node_cannot_build() {
 fn refuses_a_unigram_tokenizer_with_a_damaged_character_map() {
     let data = load("unigram-capped");
     let (mut parts, _) = reference_parts(data);
+    // Under Miri, which interprets every byte of the file's SHA-256, a map of one entry in the original's format
+    // stands for the model's.
+    if cfg!(miri) {
+        parts.charsmap = charsmap_blob(&[("\u{ff21}".as_bytes().to_vec(), b"A".to_vec())]);
+    }
+    assert!(StaticModelFile::read(&write(&parts)).is_ok(), "the map before it is damaged");
     // A replacement that is not UTF-8: the trie of the map is whole, its strings are not.
     parts.charsmap.push(0xFF);
     assert!(matches!(
