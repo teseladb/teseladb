@@ -4,8 +4,7 @@
 //! the highest version the model's opset admits, two registrations of the same kernel refused and a node without a
 //! kernel returned with its operator.
 
-use std::ops::Range;
-use std::sync::Mutex;
+use std::cell::Cell;
 
 use teseladb_names::{ONNX_DOMAIN_CONTRIB, ONNX_DOMAIN_STANDARD};
 
@@ -365,19 +364,26 @@ struct AddKernel;
 
 impl OpKernel for AddKernel {
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
+        let shape = *ctx.required_input(0)?.shape();
         let a = ctx.required_input(0)?.to_vec::<f32>()?;
         let b = ctx.required_input(1)?.to_vec::<f32>()?;
         let parallel = ctx.parallel();
-        let sums = Mutex::new(vec![0.0f32; a.len()]);
-        parallel.try_parallel_for(a.len(), &|range: Range<usize>| {
-            let mut sums = sums.lock().expect("sums");
-            for i in range {
-                sums[i] = a[i] + b[i];
-            }
-        });
-        let shape = ctx.required_input(0)?.shape().clone();
-        let out = ctx.required_output(0, shape)?;
-        out.as_mut_slice::<f32>()?.copy_from_slice(&sums.into_inner().expect("sums"));
+        let step = a.len().div_ceil(parallel.degree_of_parallelism()).max(1);
+        let sums = ctx.required_output(0, shape)?.as_mut_slice::<f32>()?;
+        let mut tasks: Vec<_> = sums
+            .chunks_mut(step)
+            .zip(a.chunks(step).zip(b.chunks(step)))
+            .map(|(out, (x, y))| {
+                move || {
+                    for ((o, x), y) in out.iter_mut().zip(x).zip(y) {
+                        *o = x + y;
+                    }
+                }
+            })
+            .collect();
+        let mut tasks: Vec<&mut (dyn FnMut() + Send)> =
+            tasks.iter_mut().map(|t| t as &mut (dyn FnMut() + Send)).collect();
+        parallel.run(&mut tasks);
         Ok(())
     }
 }
@@ -386,23 +392,21 @@ fn create_add(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> 
     Ok(Box::new(AddKernel))
 }
 
-/// A split over `threads` stretches, run one after another, that records each stretch.
-struct Stretches {
+/// A split over `threads` threads that runs the tasks one after another, last first, and counts them.
+struct Threads {
     threads: usize,
-    seen: Mutex<Vec<Range<usize>>>,
+    tasks: Cell<usize>,
 }
 
-impl Parallel for Stretches {
+impl Parallel for Threads {
     fn degree_of_parallelism(&self) -> usize {
         self.threads
     }
 
-    fn try_parallel_for(&self, total: usize, work: &(dyn Fn(Range<usize>) + Sync)) {
-        let step = total.div_ceil(self.threads).max(1);
-        for start in (0..total).step_by(step) {
-            let range = start..(start + step).min(total);
-            self.seen.lock().expect("seen").push(range.clone());
-            work(range);
+    fn run(&self, tasks: &mut [&mut (dyn FnMut() + Send)]) {
+        self.tasks.set(self.tasks.get() + tasks.len());
+        for task in tasks.iter_mut().rev() {
+            task();
         }
     }
 }
@@ -431,7 +435,7 @@ fn a_kernel_reads_its_inputs_and_reserves_its_output_from_the_memory_of_its_job(
     let inputs = [Some(&a), Some(&b)];
     let mut outputs = [KernelOutput::new(DataType::F32)];
     let mut memory = JobMemory::new(64);
-    let split = Stretches { threads: 2, seen: Mutex::new(Vec::new()) };
+    let split = Threads { threads: 2, tasks: Cell::new(0) };
     kernel
         .compute(&mut KernelContext::new(node, &inputs, &mut outputs, &mut memory, &split))
         .expect("computed");
@@ -439,7 +443,7 @@ fn a_kernel_reads_its_inputs_and_reserves_its_output_from_the_memory_of_its_job(
     let out = outputs[0].take().expect("output");
     assert_eq!(out.to_vec::<f32>(), Ok(vec![11.0, 22.0, 33.0, 44.0, 55.0]));
     assert_eq!(memory.used(), 5 * 4);
-    assert_eq!(split.seen.into_inner().expect("seen"), vec![0..3, 3..5]);
+    assert_eq!(split.tasks.get(), 2);
     out.release(&mut memory);
     assert_eq!(memory.used(), 0);
 }
@@ -482,8 +486,8 @@ fn an_output_the_node_does_not_produce_is_none_and_a_required_one_fails() {
     let mut ctx = KernelContext::new(&graph.nodes[0], &[], &mut outputs, &mut memory, &Sequential);
     let shape = TensorShape::new(&[2]).expect("shape");
     assert_eq!(ctx.output_type(0), None);
-    assert_eq!(ctx.output(0, shape.clone()).map(|o| o.is_none()), Ok(true));
-    assert_eq!(ctx.output(1, shape.clone()).map(|o| o.is_none()), Ok(true));
+    assert_eq!(ctx.output(0, shape).map(|o| o.is_none()), Ok(true));
+    assert_eq!(ctx.output(1, shape).map(|o| o.is_none()), Ok(true));
     assert_eq!(
         ctx.required_output(0, shape).map(|_| ()),
         Err(KernelError::MissingOutput { index: 0 })
@@ -498,7 +502,7 @@ fn an_output_asked_for_again_is_the_same_tensor_and_with_another_shape_fails() {
     let mut memory = JobMemory::new(64);
     let mut ctx = KernelContext::new(&graph.nodes[0], &[], &mut outputs, &mut memory, &Sequential);
     let two = TensorShape::new(&[2]).expect("shape");
-    let out = ctx.required_output(0, two.clone()).expect("output");
+    let out = ctx.required_output(0, two).expect("output");
     assert_eq!(out.dtype(), DataType::I64);
     out.as_mut_slice::<i64>().expect("slice")[1] = 7;
     let again = ctx.required_output(0, two).expect("output again");
@@ -512,12 +516,15 @@ fn an_output_asked_for_again_is_the_same_tensor_and_with_another_shape_fails() {
 }
 
 #[test]
-fn a_job_of_one_thread_runs_the_whole_range_at_once() {
-    let seen = Mutex::new(Vec::new());
+fn a_job_of_one_thread_runs_every_task_in_turn() {
     assert_eq!(Sequential.degree_of_parallelism(), 1);
-    Sequential.try_parallel_for(7, &|r| seen.lock().expect("seen").push(r));
-    Sequential.try_parallel_for(0, &|r| seen.lock().expect("seen").push(r));
-    assert_eq!(seen.into_inner().expect("seen"), vec![0..7]);
+    let mut parts = [0u32; 3];
+    let [first, second, third] = &mut parts;
+    let mut tasks: [&mut (dyn FnMut() + Send); 3] =
+        [&mut || *first += 1, &mut || *second += 2, &mut || *third += 3];
+    Sequential.run(&mut tasks);
+    Sequential.run(&mut []);
+    assert_eq!(parts, [1, 2, 3]);
 }
 
 #[test]

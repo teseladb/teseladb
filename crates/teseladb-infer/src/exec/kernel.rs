@@ -21,7 +21,6 @@
 //! [`Parallel`] over the node's inference threads, and the crate starts no thread (FR-124, FR-130).
 
 use std::fmt;
-use std::ops::Range;
 
 use super::registry::KernelDef;
 use crate::model::{AttrValue, Graph, Node};
@@ -325,16 +324,20 @@ fn as_string(value: &AttrValue) -> Option<&[u8]> {
 
 /// The split of a kernel's work over the inference threads of its job (FR-124). The server implements it over the
 /// node's inference threads; [`Sequential`] runs everything on the calling thread.
+///
+/// The crate shares nothing between threads outside its tests (FR-130), so a kernel splits its work into tasks that
+/// each own their part: a stretch of the output borrowed apart from the others (`chunks_mut`), and the inputs read
+/// through shared references. The tasks run at once on the job's threads and [`Parallel::run`] returns when every one
+/// is done, so their borrows end there.
 pub trait Parallel {
     /// Number of threads the job has, 1 or more.
     fn degree_of_parallelism(&self) -> usize;
 
-    /// Runs `work` over stretches of `0..total` that cover it once and do not overlap, on the job's threads, and
-    /// returns when every stretch is done. Nothing runs when `total` is 0.
-    fn try_parallel_for(&self, total: usize, work: &(dyn Fn(Range<usize>) + Sync));
+    /// Runs every task once, on the job's threads, and returns when all of them are done.
+    fn run(&self, tasks: &mut [&mut (dyn FnMut() + Send)]);
 }
 
-/// The split of a job that has one thread: the whole range at once, on the calling thread.
+/// The split of a job that has one thread: every task in turn, on the calling thread.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Sequential;
 
@@ -343,9 +346,9 @@ impl Parallel for Sequential {
         1
     }
 
-    fn try_parallel_for(&self, total: usize, work: &(dyn Fn(Range<usize>) + Sync)) {
-        if total > 0 {
-            work(0..total);
+    fn run(&self, tasks: &mut [&mut (dyn FnMut() + Send)]) {
+        for task in tasks {
+            task();
         }
     }
 }
@@ -494,8 +497,17 @@ impl<'a> KernelContext<'a> {
         index: usize,
         shape: TensorShape,
     ) -> Result<Option<&mut Tensor<'static>>, KernelError> {
-        let _ = (index, shape);
-        Err(KernelError::Invalid("outputs are not reserved yet".into()))
+        let Some(slot) = self.outputs.get_mut(index) else { return Ok(None) };
+        let Some(dtype) = slot.dtype else { return Ok(None) };
+        if let Some(tensor) = &slot.tensor
+            && *tensor.shape() != shape
+        {
+            return Err(KernelError::OutputShapeChanged { index });
+        }
+        if slot.tensor.is_none() {
+            slot.tensor = Some(Tensor::zeroed(dtype, shape, self.memory)?);
+        }
+        Ok(slot.tensor.as_mut())
     }
 
     /// Output `index` with `shape`, which the kernel needs.

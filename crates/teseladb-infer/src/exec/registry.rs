@@ -26,7 +26,7 @@ use std::fmt;
 use super::kernel::{KernelError, KernelInfo, OpKernel};
 use crate::model::{Graph, Node};
 use crate::onnx::normalize_domain;
-use crate::schema::SchemaError;
+use crate::schema::{FormalParameter, OpSchema, SchemaError, registry as schemas};
 use crate::tensor::DataType;
 
 /// End of the range of a kernel registered for its first version and every later one.
@@ -106,9 +106,41 @@ impl KernelDef {
     /// Whether `other` is registered for the same operator, versions and types, so that the two cannot be told apart.
     #[must_use]
     pub fn is_conflict(&self, other: &KernelDef) -> bool {
-        let _ = other;
-        false
+        if self.op_name != other.op_name || self.domain != other.domain {
+            return false;
+        }
+        // An open range is taken, as the original does, to hold its first version only: a later version of the schema
+        // is not known to be one the kernel computes.
+        let (start, end) = (self.since_start, self.conservative_end());
+        let (other_start, other_end) = (other.since_start, other.conservative_end());
+        if start > other_end || other_start > end {
+            return false;
+        }
+        // The one case of the original where they do not conflict on types: a constraint both declare with no type in
+        // common.
+        let types_apart = self.type_constraints.iter().any(|(name, types)| {
+            other
+                .type_constraint(name)
+                .is_some_and(|theirs| !types.iter().any(|t| theirs.contains(t)))
+        });
+        if types_apart {
+            return false;
+        }
+        // Same operator, versions and types: they still differ if one reuses an input or aliases one where the other
+        // does not.
+        pairs_within(&self.may_inplace, &other.may_inplace)
+            && pairs_within(&self.alias, &other.alias)
     }
+
+    fn conservative_end(&self) -> i64 {
+        if self.since_end == OPEN_END { self.since_start } else { self.since_end }
+    }
+}
+
+/// Whether the pairs of one kernel are all among those of another, and one has none only when the other has none, as
+/// the original compares the reuse and the aliases of two kernels.
+fn pairs_within(mine: &[(usize, usize)], theirs: &[(usize, usize)]) -> bool {
+    if mine.is_empty() { theirs.is_empty() } else { mine.iter().all(|p| theirs.contains(p)) }
 }
 
 /// The builder of a [`KernelDef`].
@@ -285,7 +317,7 @@ fn domain_label(domain: &str) -> &str {
 /// The kernels of the executor, by domain and operator.
 #[derive(Clone, Debug, Default)]
 pub struct KernelRegistry {
-    kernels: BTreeMap<(&'static str, &'static str), Vec<KernelCreateInfo>>,
+    kernels: BTreeMap<&'static str, BTreeMap<&'static str, Vec<KernelCreateInfo>>>,
 }
 
 impl KernelRegistry {
@@ -304,12 +336,12 @@ impl KernelRegistry {
     /// Number of kernels.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.kernels.values().map(Vec::len).sum()
+        self.iter().count()
     }
 
     /// Every kernel, by domain, operator and order of registration.
     pub fn iter(&self) -> impl Iterator<Item = &KernelCreateInfo> {
-        self.kernels.values().flatten()
+        self.kernels.values().flat_map(BTreeMap::values).flatten()
     }
 
     /// Registers the kernel of `def`, built by `create`.
@@ -323,11 +355,46 @@ impl KernelRegistry {
         def: KernelDef,
         create: KernelCreateFn,
     ) -> Result<(), KernelRegistryError> {
-        self.kernels
-            .entry((def.domain, def.op_name))
-            .or_default()
-            .push(KernelCreateInfo { def, create });
+        let kernels = self.kernels.entry(def.domain).or_default().entry(def.op_name).or_default();
+        if let Some(registered) = kernels.iter().find(|k| k.def.is_conflict(&def)) {
+            return Err(KernelRegistryError::Conflict {
+                domain: def.domain.to_string(),
+                op_type: def.op_name.to_string(),
+                since: registered.def.since_start,
+            });
+        }
+        kernels.push(KernelCreateInfo { def, create });
         Ok(())
+    }
+
+    /// The kernels of an operator, in the order of registration.
+    fn candidates(&self, domain: &str, op_type: &str) -> &[KernelCreateInfo] {
+        self.kernels
+            .get(normalize_domain(domain))
+            .and_then(|ops| ops.get(op_type))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Of the kernels `accept` takes, the one of the highest first version, or why each was turned down.
+    fn best<'r>(
+        &'r self,
+        domain: &str,
+        op_type: &str,
+        accept: impl Fn(&KernelDef) -> Result<(), String>,
+    ) -> Result<&'r KernelCreateInfo, Vec<String>> {
+        let mut best: Option<&KernelCreateInfo> = None;
+        let mut reasons = Vec::new();
+        for kernel in self.candidates(domain, op_type) {
+            match accept(&kernel.def) {
+                Ok(()) => {
+                    if best.is_none_or(|b| b.def.since_start < kernel.def.since_start) {
+                        best = Some(kernel);
+                    }
+                }
+                Err(reason) => reasons.push(reason),
+            }
+        }
+        best.ok_or(reasons)
     }
 
     /// The kernel of `node` of `graph`: the one whose range holds the version of the schema the node's opset resolves
@@ -338,8 +405,12 @@ impl KernelRegistry {
     /// [`KernelLookupError::Schema`] for an operator with no schema in the node's opset, and
     /// [`KernelLookupError::NotFound`] with the node's domain, operator and opset version when no kernel admits it.
     pub fn find(&self, graph: &Graph, node: &Node) -> Result<&KernelCreateInfo, KernelLookupError> {
-        let _ = graph;
-        Err(not_found(node, Vec::new()))
+        let schema = schemas::resolve(node).map_err(KernelLookupError::Schema)?.schema;
+        self.best(&node.domain, &node.op_type, |def| {
+            verify_version(schema.since_version, def)?;
+            match_node_types(def, schema, graph, node)
+        })
+        .map_err(|reasons| not_found(node, reasons))
     }
 
     /// The kernel of operator `op_type` of `domain` for version `version` of its schema, with one element type per
@@ -355,15 +426,105 @@ impl KernelRegistry {
         version: i64,
         types: &[(&str, DataType)],
     ) -> Result<&KernelCreateInfo, KernelLookupError> {
-        let _ = types;
-        Err(KernelLookupError::NotFound {
+        self.best(domain, op_type, |def| {
+            verify_version(version, def)?;
+            match_given_types(def, types)
+        })
+        .map_err(|reasons| KernelLookupError::NotFound {
             node: op_type.to_string(),
             domain: normalize_domain(domain).to_string(),
             op_type: op_type.to_string(),
             version,
-            reasons: Vec::new(),
+            reasons,
         })
     }
+}
+
+/// Whether the range of `def` holds version `since` of the schema: its first version, or any version of a closed
+/// range. An open range holds its first version only, as in the original.
+fn verify_version(since: i64, def: &KernelDef) -> Result<(), String> {
+    let (start, end) = def.since_version();
+    if start == since || (end != OPEN_END && start <= since && since <= end) {
+        return Ok(());
+    }
+    let end = if end == OPEN_END { "on".to_string() } else { format!("to {end}") };
+    Err(format!(
+        "version mismatch: the node's schema is version {since}, the kernel's from {start} {end}"
+    ))
+}
+
+/// The formal inputs (`true`) and outputs (`false`) of `schema` typed by type constraint `name`, by index.
+fn constraint_args(schema: &OpSchema, name: &str) -> Vec<(bool, usize)> {
+    let typed = |params: &[FormalParameter], input: bool| -> Vec<(bool, usize)> {
+        params
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.type_str == name)
+            .map(|(i, _)| (input, i))
+            .collect()
+    };
+    let mut args = typed(schema.inputs, true);
+    args.extend(typed(schema.outputs, false));
+    args
+}
+
+/// Whether the element types of the node's values match the type constraints of `def`: for each constraint, the
+/// first value of the node it types, a missing optional one skipped. A formal variadic parameter is the last one, so
+/// its first value is at its own index.
+fn match_node_types(
+    def: &KernelDef,
+    schema: &OpSchema,
+    graph: &Graph,
+    node: &Node,
+) -> Result<(), String> {
+    for (name, enabled) in &def.type_constraints {
+        let args = constraint_args(schema, name);
+        if args.is_empty() {
+            return Err(format!(
+                "type constraint {name} of the kernel is not in the schema of {} version {}",
+                schema.name, schema.since_version
+            ));
+        }
+        for (input, index) in args {
+            let values = if input { &node.inputs } else { &node.outputs };
+            let Some(id) = values.get(index).copied().flatten() else { continue };
+            let value = graph.value(id).ok_or_else(|| format!("value {id} is not in the graph"))?;
+            let dtype = value
+                .ty
+                .as_ref()
+                .map(|t| t.dtype)
+                .ok_or_else(|| format!("value '{}' has no type", value.name))?;
+            if !enabled.contains(&dtype) {
+                return Err(format!(
+                    "type constraint {name} of the kernel takes {} and the node has {dtype}",
+                    type_list(enabled)
+                ));
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Whether each given type constraint is one of `def` and admits its element type.
+fn match_given_types(def: &KernelDef, types: &[(&str, DataType)]) -> Result<(), String> {
+    for (name, dtype) in types {
+        match def.type_constraint(name) {
+            Some(enabled) if enabled.contains(dtype) => {}
+            Some(enabled) => {
+                return Err(format!(
+                    "type constraint {name} of the kernel takes {} and not {dtype}",
+                    type_list(enabled)
+                ));
+            }
+            None => return Err(format!("the kernel has no type constraint {name}")),
+        }
+    }
+    Ok(())
+}
+
+fn type_list(types: &[DataType]) -> String {
+    types.iter().map(|t| t.name()).collect::<Vec<_>>().join(", ")
 }
 
 fn not_found(node: &Node, reasons: Vec<String>) -> KernelLookupError {
