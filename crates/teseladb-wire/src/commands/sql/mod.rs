@@ -9,6 +9,7 @@
 //! plans, optimizes and drives the statement with what a [`Runner`] gives it; [`PlainRunner`] drives it in a loop.
 
 pub mod scan;
+pub mod search;
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
@@ -169,6 +170,9 @@ pub struct SqlJob {
     /// The flag `killOp` raises for the command's operation (FR-025): the statement ends with `Interrupted` (11601)
     /// before its next step once it is raised. `None` for a statement outside an operation of the node.
     pub interrupt: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// What runs its search functions on the node (026 FR-054, FR-055); `None` for a backend without one, whose
+    /// statements refuse them.
+    pub searcher: Option<Box<dyn teseladb_sql::table_search::TableSearcher>>,
 }
 
 /// What the `explain` command asks of a statement (FR-037, FR-039).
@@ -469,6 +473,16 @@ thread_local! {
     static PARSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// The value of variable `name` of the SQL session of `lsid` on this shard, as its statements left it; `None` for a
+/// session that has run none (its variables are still the defaults).
+pub fn session_var(lsid: &[u8], name: &str) -> Option<String> {
+    SESSIONS.with(|s| {
+        let mut s = s.borrow_mut();
+        let session = s.get_mut(&SessionKey::Logical(lsid.to_vec()))?;
+        session.vars().get(name).map(str::to_owned)
+    })
+}
+
 /// The texts of statements the command parsed in this thread: each text once, its tables, its privileges and its plan
 /// all taken from that one analysis.
 pub fn statements_parsed() -> u64 {
@@ -719,6 +733,10 @@ fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandE
         parameter_types: matches!(ctx.cmd.get(PARAMETER_TYPES_FIELD), Some(Value::Boolean(true))),
         introspection,
         interrupt: None,
+        searcher: ctx.backend.sql_searcher().map(|inner| {
+            Box::new(search::Authorized { inner, privileges: privileges.clone() })
+                as Box<dyn teseladb_sql::table_search::TableSearcher>
+        }),
     })
 }
 

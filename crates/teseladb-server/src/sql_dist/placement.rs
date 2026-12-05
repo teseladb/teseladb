@@ -1,6 +1,9 @@
 //! Where a statement's tables are read: the ranges of each table with the node that reads each, the learners a
 //! read may use, the statement's mark, and the fragment of a leaf stage over them ([`placement`]).
 
+use teseladb_sql::vars::{VECTOR_READ_AT, VECTOR_READ_AT_INDEXED};
+use teseladb_wire::commands::search_ops;
+
 use super::*;
 
 impl LearnerReads {
@@ -336,6 +339,9 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Result<Placement,
         }
         None => statement_mark(backend, job.concern, &tables)?,
     };
+    // Under `vector_read_at = 'indexed'` the whole statement reads where its vector indexes already embedded, without
+    // waiting for them (026 FR-043, D-221).
+    let mark = indexed_mark(backend, job).map_or(mark, |indexed| indexed.min(mark));
     Ok(Placement {
         me,
         tables,
@@ -349,6 +355,32 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Result<Placement,
         learners: learner_reads,
         led_here: Arc::new(led_here),
     })
+}
+
+/// The mark a statement of a session that set `vector_read_at = 'indexed'` reads at (026 FR-043): the lowest mark up to
+/// which this node's segments of the vector indexes of its tables applied every write, a coherent snapshot that the
+/// search of each range finds embedded, with no wait. `None` under `latest`, for a statement without a session, or
+/// when no table of the statement has a vector index this node built.
+fn indexed_mark(backend: &mut ServerBackend, job: &SqlJob) -> Option<Hlc> {
+    let lsid = job.session.as_ref()?;
+    let read_at = teseladb_wire::commands::sql::session_var(lsid, VECTOR_READ_AT)?;
+    if read_at != VECTOR_READ_AT_INDEXED {
+        return None;
+    }
+    let shared = Arc::clone(&backend.handle().sessions);
+    job.tables
+        .iter()
+        .flat_map(|table| {
+            let ns =
+                Namespace { db: table.name.database.clone(), coll: table.name.collection.clone() };
+            let names: Vec<String> =
+                table.vector_indexes.iter().map(|index| index.name.clone()).collect();
+            names.into_iter().map(move |name| (ns.clone(), name))
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter_map(|(ns, name)| search_ops::embedded_mark(backend, &shared, &ns, &name))
+        .min()
 }
 
 /// The one mark every fragment of a statement reads its range at (FR-023, T075): the command's when its read concern

@@ -23,6 +23,7 @@ use teseladb_sqlfn::scalar::vector::VectorTypePlanner;
 use teseladb_sqlplan::expr::planner::TypePlanner;
 
 use crate::schema::{SchemaError, Source, SqlSchema, VECTOR_KEYWORD};
+use crate::table_search::{ID_COLUMN, SearchCall, SearchFunction, TableSearcher};
 use crate::types::{DATE_ZONE, vector_dimensions};
 
 thread_local! {
@@ -319,6 +320,27 @@ pub struct StatementCatalog {
     /// Functions of this statement only, such as those of the introspection, whose values are the session's.
     statement_functions: BTreeMap<String, Rc<ScalarUDF>>,
     options: ConfigOptions,
+    /// What runs the search functions of the statement on its node, and the searches it ran (026 FR-054, FR-055).
+    searches: Option<std::cell::RefCell<Searches>>,
+}
+
+/// The searcher of a statement and the rows of the calls it searched: a statement planned more than once (for the
+/// types of its parameters, then for its rows) searches each call once.
+struct Searches {
+    searcher: Box<dyn TableSearcher>,
+    done: Vec<(SearchCall, Vec<Document>)>,
+}
+
+impl Searches {
+    /// The rows of `call` over a table of `database`.
+    fn rows(&mut self, database: &str, call: &SearchCall) -> PlanResult<Vec<Document>> {
+        if let Some((_, rows)) = self.done.iter().find(|(done, _)| done == call) {
+            return Ok(rows.clone());
+        }
+        let rows = self.searcher.search(database, call)?;
+        self.done.push((call.clone(), rows.clone()));
+        Ok(rows)
+    }
 }
 
 impl StatementCatalog {
@@ -336,7 +358,51 @@ impl StatementCatalog {
             functions: FUNCTIONS.with(Rc::clone),
             statement_functions: BTreeMap::new(),
             options: ConfigOptions::default(),
+            searches: None,
         }
+    }
+
+    /// Runs the search functions of the statement with `searcher`, the node's (026 FR-054, FR-055).
+    pub fn with_searcher(mut self, searcher: Box<dyn TableSearcher>) -> Self {
+        self.searches = Some(std::cell::RefCell::new(Searches { searcher, done: Vec::new() }));
+        self
+    }
+
+    /// The table of the call of search function `function` with `args` (026 FR-054, FR-055): its arguments read as
+    /// constants and checked, then its rows, searched once by the node's searcher.
+    fn search_source(
+        &self,
+        function: SearchFunction,
+        args: &[teseladb_sqlplan::expr::Expr],
+    ) -> PlanResult<Rc<dyn TableSource>> {
+        let values = args
+            .iter()
+            .map(|arg| crate::table_search::constant_of(function, arg))
+            .collect::<PlanResult<Vec<_>>>()?;
+        let call = crate::table_search::search_call(function, &values)?;
+        let searches = self.searches.as_ref().ok_or_else(|| {
+            SqlError::Plan(format!(
+                "{} searches the indexes of a node, and this statement runs without one",
+                function.name()
+            ))
+        })?;
+        let rows = searches.borrow_mut().rows(&self.database, &call)?;
+        crate::table_search::rows_source(function, &rows, self.id_type(&call.table, &rows))
+    }
+
+    /// The type of `_id` of the rows `rows` of a search over `table`: that of the table's `_id` when the statement
+    /// names the table, so the rows join it, or the one the rows give.
+    fn id_type(&self, table: &str, rows: &[Document]) -> DataType {
+        let named =
+            self.tables.get(&TableName::new(self.database.as_str(), table)).and_then(|source| {
+                source.schema().field_with_name(ID_COLUMN).ok().map(|f| f.data_type().clone())
+            });
+        named.unwrap_or_else(|| {
+            let sampled = crate::infer::sample_schema(rows).table_schema();
+            sampled
+                .field_with_name(ID_COLUMN)
+                .map_or(DataType::Utf8, |field| field.data_type().clone())
+        })
     }
 
     /// Adds a table that only knows its schema, for plans that are not run.
@@ -499,8 +565,11 @@ impl ContextProvider for StatementCatalog {
     fn get_table_function_source(
         &self,
         name: &str,
-        _args: Vec<teseladb_sqlplan::expr::Expr>,
+        args: Vec<teseladb_sqlplan::expr::Expr>,
     ) -> PlanResult<Rc<dyn TableSource>> {
+        if let Some(function) = SearchFunction::of(name) {
+            return self.search_source(function, &args);
+        }
         // The functions in FROM the node has a list form of are derived tables by then
         // (`crate::introspection::syntax`); the others would give a set of rows.
         Err(SqlError::Plan(format!(

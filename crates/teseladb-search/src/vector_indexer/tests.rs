@@ -654,3 +654,41 @@ fn the_index_counts_what_it_embedded_until_the_counts_are_taken() {
     assert_eq!(ix.take_tally(), EmbedTally::default());
     assert!(VectorIndexer::new(definition("euclidean")).embed_models().is_empty());
 }
+
+/// 026 FR-053: the search of one range of a SQL statement finds the keys of its span only, among the documents the
+/// statement's prefilter accepts, over segments cut by other ranges as well; the whole span with every document
+/// accepted finds what `$vectorSearch` finds.
+#[test]
+fn a_search_within_a_span_finds_its_keys_among_those_accepted() {
+    let mut ix = indexer("euclidean");
+    let all = |_: &[u8]| true;
+    let whole = query(|_| {});
+    let found = |ix: &VectorIndexer, span: (&[u8], &[u8]), accept: &dyn Fn(&[u8]) -> bool| {
+        let keys: Vec<u8> =
+            ix.search_in(&whole, span, accept).expect("runs").iter().map(|f| f.key[0]).collect();
+        keys
+    };
+    let everything: Vec<u8> = ix.search(&whole).expect("runs").iter().map(|f| f.key[0]).collect();
+    assert_eq!(found(&ix, (&[], &[]), &all), everything);
+    assert_eq!(found(&ix, (&[3], &[6]), &all), [3, 4, 5], "keys 3 to 5, nearest first");
+    assert_eq!(found(&ix, (&[4], &[]), &all), [9, 4, 5]);
+    // The documents of group `a` only, as a prefilter the index does not know reads them.
+    let group_a = |bytes: &[u8]| {
+        RawDoc::from_bytes(bytes)
+            .ok()
+            .and_then(|d| d.get("g"))
+            .is_some_and(|g| g == teseladb_bson::RawValue::String("a"))
+    };
+    assert_eq!(found(&ix, (&[], &[]), &group_a), [1, 3, 5]);
+    // Over three segments, the same keys.
+    ix.reshape(&[(Vec::new(), vec![4]), (vec![4], vec![7]), (vec![7], Vec::new())]);
+    assert_eq!(found(&ix, (&[3], &[6]), &all), [3, 4, 5]);
+    assert_eq!(found(&ix, (&[], &[]), &all), everything);
+    let exact = query(|d| {
+        d.remove("numCandidates");
+        d.push("exact", true);
+    });
+    let keys: Vec<u8> =
+        ix.search_in(&exact, (&[2], &[5]), &all).expect("runs").iter().map(|f| f.key[0]).collect();
+    assert_eq!(keys, [3, 4, 2]);
+}

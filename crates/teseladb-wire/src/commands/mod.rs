@@ -1114,6 +1114,12 @@ pub trait Backend {
     fn sql_reader(&mut self) -> Option<Box<dyn sql::scan::TableRead>> {
         None
     }
+    /// What runs the search functions of a statement of the native SQL from the thread the statement runs in (026
+    /// FR-054, FR-055): a node gives a searcher of its own, made for that thread, over its search indexes. `None` by
+    /// default: the statement refuses them.
+    fn sql_searcher(&mut self) -> Option<Box<dyn teseladb_sql::table_search::TableSearcher>> {
+        None
+    }
     /// At most `examine` documents of `[start, end)` read as [`Backend::scan_matching`] reads them, except that a
     /// data block the storage keeps a column block for, with every field of `want`, comes whole as that block, its
     /// documents not decoded and `keep` not applied to them (025 FR-030, 010 FR-033). `None` when the backend gives

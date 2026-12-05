@@ -16,7 +16,26 @@ impl NodeHost {
             stop: Arc::new(AtomicBool::new(false)),
             node,
             peers: crate::sql::peers::Watch::default(),
+            vector: false,
+            deadline_ms: u64::MAX,
         }
+    }
+
+    /// The reader of the operators of piece `piece` of `spec` at `mark`: the search of the range's vector index when the
+    /// fragment has one (026 FR-053), the scan `scan` otherwise (`teseladb_sqlexec::vector_search::fragment_reader`).
+    fn piece_source(
+        &mut self,
+        spec: &FragmentSpec,
+        mark: Hlc,
+        scan: impl FnOnce() -> Result<Box<dyn Operator>>,
+    ) -> Result<Box<dyn Operator>> {
+        let mut index = vector::NodeVectorReader {
+            node: &mut self.backend,
+            shared: &self.handle.sessions,
+            tools: (&self.functions, &self.config),
+            read: (PieceRead::of(mark, &spec.statement), self.deadline_ms),
+        };
+        teseladb_sqlexec::vector_search::fragment_reader(spec, scan, &mut index)
     }
 
     /// A seed for the backend of a piece read on another reactor.
@@ -106,10 +125,16 @@ impl FragmentHost for NodeHost {
         // In the shard's share and with the node's operator limit (FR-034, FR-038).
         self.env = Some(self.node.bound(env));
         self.backend.set_read_mark(read_mark_at(frame.mark));
+        self.vector = spec.vector.is_some();
+        self.deadline_ms = frame.deadline_ms;
         Ok(())
     }
 
     fn send_away(&mut self, piece: AwayPiece) -> std::result::Result<(), AwayPiece> {
+        // The search of a vector index reads its one piece where its fragment runs.
+        if self.vector {
+            return Err(piece);
+        }
         let Some(post) = self.post else { return Err(piece) };
         let reactors = self.handle.senders.len();
         // As the folds: a node told to fold each range on its core (`TESELADB_FOLD_PIECES=0`) or with one reactor
@@ -146,7 +171,8 @@ impl FragmentHost for NodeHost {
         // A fragment whose range gives the count of its span at the mark reads it as one piece, its count (025,
         // `teseladb_sqlexec::statistics`); if the view moves on before the piece is planned, the piece is read whole.
         let whole = KeySpan { start: start.clone(), end: end.clone() };
-        if piece_count(&mut self.backend, spec, &whole, mark).is_some() {
+        // The search of the range's vector index finds the nearest rows of the whole range at once (026 FR-053).
+        if spec.vector.is_some() || piece_count(&mut self.backend, spec, &whole, mark).is_some() {
             return Ok(vec![whole]);
         }
         let view = self.handle.routes.lookup(start).and_then(|entry| {
@@ -164,7 +190,9 @@ impl FragmentHost for NodeHost {
     ) -> Result<Node> {
         PIECES_HERE.fetch_add(1, Ordering::Relaxed);
         let tools = (&self.functions, &self.config);
-        if let Some((root, _)) = statistics_piece(&mut self.backend, spec, piece, mark, tools) {
+        if spec.vector.is_none()
+            && let Some((root, _)) = statistics_piece(&mut self.backend, spec, piece, mark, tools)
+        {
             return Ok(root);
         }
         let mut backend = self.backend.fresh();
@@ -172,7 +200,9 @@ impl FragmentHost for NodeHost {
         PieceRead::of(mark, &spec.statement).apply(&mut backend);
         // The dynamic filters the fragment has now: one that came while an earlier piece was read tightens this one
         // (025 FR-052).
-        let reader = piece_reader(backend, spec, piece, (filters, None), self.batch_rows(spec))?;
+        let rows = self.batch_rows(spec);
+        let scan = || piece_reader(backend, spec, piece, (filters, None), rows);
+        let reader = self.piece_source(spec, mark, scan)?;
         Ok(fragment_operators(spec, Node::leaf(reader), &self.functions, &self.config)?.0)
     }
 
@@ -185,7 +215,9 @@ impl FragmentHost for NodeHost {
     ) -> Result<Node> {
         PIECES_HERE.fetch_add(1, Ordering::Relaxed);
         let tools = (&self.functions, &self.config);
-        if let Some((root, _)) = statistics_piece(&mut self.backend, spec, piece, mark, tools) {
+        if spec.vector.is_none()
+            && let Some((root, _)) = statistics_piece(&mut self.backend, spec, piece, mark, tools)
+        {
             return Ok(root);
         }
         let mut backend = self.backend.fresh();
@@ -194,7 +226,8 @@ impl FragmentHost for NodeHost {
         // at its next step (025 FR-052).
         let filters = live.borrow().filters().to_vec();
         let rows = self.batch_rows(spec);
-        let reader = piece_reader(backend, spec, piece, (filters.as_slice(), Some(live)), rows)?;
+        let scan = || piece_reader(backend, spec, piece, (filters.as_slice(), Some(live)), rows);
+        let reader = self.piece_source(spec, mark, scan)?;
         // The threshold of the piece's own top-k is a filter of its fragment: the scan of this piece takes it at
         // its next step, and the pieces planned after it start with it.
         let threshold = Some(crate::sql_filters::threshold_sink(live));

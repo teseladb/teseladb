@@ -14,5 +14,6 @@ pub mod schema;
 pub mod session;
 pub mod source;
 pub mod statement;
+pub mod table_search;
 pub mod types;
 pub mod vars;

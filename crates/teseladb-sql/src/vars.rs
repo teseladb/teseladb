@@ -42,8 +42,14 @@ pub const VECTOR_CANDIDATES: &str = "vector_candidates";
 /// mark to reach the statement's, or `indexed`, the embedding mark.
 pub const VECTOR_READ_AT: &str = "vector_read_at";
 
+/// [`VECTOR_READ_AT`] that waits for the embedding mark to reach the statement's mark, the default.
+pub const VECTOR_READ_AT_LATEST: &str = "latest";
+
+/// [`VECTOR_READ_AT`] that reads the whole statement at the mark the vector indexes already embedded (026 FR-043).
+pub const VECTOR_READ_AT_INDEXED: &str = "indexed";
+
 /// The values of [`VECTOR_READ_AT`].
-pub const VECTOR_READ_AT_VALUES: [&str; 2] = ["latest", "indexed"];
+pub const VECTOR_READ_AT_VALUES: [&str; 2] = [VECTOR_READ_AT_LATEST, VECTOR_READ_AT_INDEXED];
 
 /// The planner's options the vector variables are, each with its variable.
 const VECTOR_OPTIONS: [(&str, &str); 2] = [
@@ -57,7 +63,7 @@ const WITH_EFFECT: [(&str, &str); 5] = [
     (TIME_ZONE, DEFAULT_TIME_ZONE),
     (VECTOR_CANDIDATES, "0"),
     (VECTOR_INDEX_SCAN, "on"),
-    (VECTOR_READ_AT, "latest"),
+    (VECTOR_READ_AT, VECTOR_READ_AT_LATEST),
 ];
 
 /// The other names of the time zone: the protocol's, `SET TIME ZONE`'s and the planner's option.
