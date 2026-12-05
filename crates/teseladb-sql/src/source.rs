@@ -31,6 +31,7 @@ use teseladb_bson::{Document, Value};
 use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef};
 use teseladb_keys::columns::{MAX_DEPTH, Pieces, path_key};
 use teseladb_sqlplan::common::{Result as PlanResult, ScalarValue};
+use teseladb_sqlplan::expr::logical_plan::vector_search::VectorIndex;
 use teseladb_sqlplan::expr::{Expr, Operator, TableProviderFilterPushDown, TableSource, TableType};
 
 use crate::catalog::TableName;
@@ -64,12 +65,20 @@ pub struct CollectionSource {
     schema: SchemaRef,
     kind: TableKind,
     pieces: Pieces,
+    vectors: Vec<VectorIndex>,
 }
 
 impl CollectionSource {
     /// The table `table`, read with `schema` (`_id` first, `_doc` last).
     pub fn new(table: TableName, schema: SchemaRef, kind: TableKind) -> Self {
-        Self { table, schema, kind, pieces: Pieces::NONE }
+        Self { table, schema, kind, pieces: Pieces::NONE, vectors: Vec::new() }
+    }
+
+    /// The same table with the `READY` vector indexes of its collection, which an order by a distance may search
+    /// (026 FR-053, [`crate::schema::index_vector_searches`]).
+    #[must_use]
+    pub fn with_vector_indexes(self, vectors: Vec<VectorIndex>) -> Self {
+        Self { vectors, ..self }
     }
 
     /// The same table over blocks written with `pieces` of FR-058: those the measure let in and every node reads.
@@ -112,6 +121,10 @@ impl TableSource for CollectionSource {
                 None => TableProviderFilterPushDown::Unsupported,
             })
             .collect())
+    }
+
+    fn vector_indexes(&self) -> &[VectorIndex] {
+        &self.vectors
     }
 }
 
