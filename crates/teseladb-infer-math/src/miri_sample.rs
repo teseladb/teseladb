@@ -15,9 +15,73 @@ pub(crate) fn sample<T>(
     cases.into_iter().enumerate().filter(move |(i, _)| runs(*i, stride)).map(|(_, c)| c)
 }
 
+/// One walk of a long table of cases in its order, without building the table: [`walk`] gives each thread its own,
+/// and each one runs its share of the cases the sample keeps.
+pub(crate) struct Walk {
+    offered: usize,
+    stride: usize,
+    part: usize,
+    parts: usize,
+}
+
+impl Walk {
+    /// Offers the next case of the table: if the sample keeps it and it falls to this thread, `case` runs on the value
+    /// `shape` builds.
+    pub(crate) fn offer<S>(&mut self, shape: impl FnOnce() -> S, case: impl FnOnce(S)) {
+        if runs(self.offered, self.stride) && self.offered % self.parts == self.part {
+            case(shape());
+        }
+        self.offered += 1;
+    }
+}
+
+/// Walks a long table with every core: `table` offers every case in order to the [`Walk`] it gets, and each of the
+/// threads runs one case in every `threads`; under Miri one thread runs the sample. It returns the cases the table
+/// offered, for the test to check the table's size.
+pub(crate) fn walk(stride: usize, table: impl Fn(&mut Walk) + Sync) -> usize {
+    let parts =
+        if cfg!(miri) { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()) };
+    let counts: Vec<usize> = std::thread::scope(|scope| {
+        let table = &table;
+        let threads: Vec<_> = (0..parts)
+            .map(|part| {
+                scope.spawn(move || {
+                    let mut walk = Walk { offered: 0, stride, part, parts };
+                    table(&mut walk);
+                    walk.offered
+                })
+            })
+            .collect();
+        // A failed case fails the test with its own message.
+        threads
+            .into_iter()
+            .map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect()
+    });
+    counts[0]
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{runs, sample};
+    use super::{runs, sample, walk};
+
+    #[test]
+    fn a_walk_runs_every_case_once_natively_and_the_sample_under_miri() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let offered = walk(4, |w| {
+            for i in 0..10 {
+                w.offer(|| i, |i| seen.lock().expect("not poisoned").push(i));
+            }
+        });
+        let mut seen = seen.into_inner().expect("not poisoned");
+        seen.sort_unstable();
+        assert_eq!(offered, 10);
+        if cfg!(miri) {
+            assert_eq!(seen, [0, 4, 8]);
+        } else {
+            assert_eq!(seen, (0..10).collect::<Vec<_>>());
+        }
+    }
 
     #[test]
     fn a_native_run_keeps_every_case_and_miri_the_first_of_each_stride() {

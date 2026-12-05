@@ -83,6 +83,7 @@ crates/teseladb-infer/src/tensor/dtype.rs
 crates/teseladb-infer/src/tensor/shape.rs
 crates/teseladb-infer/src/tensor/tensor.rs
 crates/teseladb-infer/src/tensor/tests.rs
+crates/teseladb-infer-math/src/conv/tests.rs
 crates/teseladb-infer-math/src/gemm/kernels/avx.rs
 crates/teseladb-infer-math/src/gemm/kernels/avx512f.rs
 crates/teseladb-infer-math/src/gemm/kernels/fma3.rs
