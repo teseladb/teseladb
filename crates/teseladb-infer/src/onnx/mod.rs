@@ -20,7 +20,7 @@
 //! cycle; and the nodes of each graph and subgraph, with what their subgraphs read from outside, have no cycle.
 
 pub mod external;
-mod order;
+pub(crate) mod order;
 pub mod proto;
 mod tensor_proto;
 pub(crate) mod wire;
