@@ -1,0 +1,402 @@
+// Origin: 7202d2334ed4aab62e2cfb98a6fa1bb3f82e3f7ba0e3cfed60109d996285b019
+// Origin: 4a87f03b569024d75367d775577dde71841ad6c57d8a4228be469f9419650cf4
+//! The attention of the CPU kernels, from the original's `AttentionCPUBase::ApplyAttention` (`attention_cpu_base.h`)
+//! and its helpers (`attention_helper.h`): the scores `Q·Kᵀ` scaled, plus the mask and the attention bias, through a
+//! softmax, times `V`. The past keys and values go before the new ones in the present state. The products are those of
+//! `teseladb-infer-math` and the softmax its function; the work goes over the job's threads by head as the original's
+//! thread pool splits it. The beam search of `ApplyAttentionWithBeams` belongs to an operator this kernel family does
+//! not register (DecoderMaskedMultiHeadAttention) and is not translated.
+
+use teseladb_infer::exec::{KernelError, Parallel};
+use teseladb_infer_math::func::{self, SoftmaxMode};
+use teseladb_infer_math::gemm::{Gemm, Transpose};
+use teseladb_infer_math::platform::FloatKernel;
+
+use super::attention_base::AttentionBase;
+
+/// The plain softmax.
+const SOFTMAX: SoftmaxMode = SoftmaxMode { log: false, smooth: false, sink: 0.0 };
+
+pub(super) fn math_error(e: impl std::fmt::Display) -> KernelError {
+    KernelError::Invalid(e.to_string())
+}
+
+/// Runs `f` on each chunk of `width` elements of `data` with its index, the chunks in stretches over the job's threads.
+pub(super) fn for_each_chunk(
+    parallel: &dyn Parallel,
+    data: &mut [f32],
+    width: usize,
+    f: &(dyn Fn(usize, &mut [f32]) -> Result<(), KernelError> + Sync),
+) -> Result<(), KernelError> {
+    if width == 0 || data.is_empty() {
+        return Ok(());
+    }
+    let chunks = data.len() / width;
+    let threads = parallel.degree_of_parallelism();
+    if threads <= 1 || chunks <= 1 {
+        return data.chunks_mut(width).enumerate().try_for_each(|(i, c)| f(i, c));
+    }
+    let per_task = chunks.div_ceil(threads);
+    let mut results = vec![Ok(()); chunks.div_ceil(per_task)];
+    let mut tasks: Vec<_> = data
+        .chunks_mut(width * per_task)
+        .zip(results.iter_mut())
+        .enumerate()
+        .map(|(task, (block, result))| {
+            move || {
+                *result = block
+                    .chunks_mut(width)
+                    .enumerate()
+                    .try_for_each(|(i, c)| f(task * per_task + i, c));
+            }
+        })
+        .collect();
+    let mut refs: Vec<&mut (dyn FnMut() + Send)> =
+        tasks.iter_mut().map(|t| t as &mut (dyn FnMut() + Send)).collect();
+    parallel.run(&mut refs);
+    drop(tasks);
+    results.into_iter().collect()
+}
+
+/// The softmax of each row of `width` elements of `rows`, in place.
+pub(super) fn softmax_in_place(
+    kernel: FloatKernel,
+    rows: &mut [f32],
+    width: usize,
+) -> Result<(), KernelError> {
+    let input = rows.to_vec();
+    func::softmax(kernel, &input, rows, width, SOFTMAX).map_err(math_error)
+}
+
+/// The mask of a run: its values, its shape, and how the scores of the run read it.
+pub(super) struct MaskIndex<'a> {
+    pub(super) data: &'a [i32],
+    pub(super) dims: &'a [usize],
+}
+
+/// The attention bias of a run, `(B or 1, N or 1, S, T)`.
+pub(super) struct AttentionBias<'a> {
+    pub(super) data: &'a [f32],
+    pub(super) dims: &'a [usize],
+}
+
+/// The inputs of [`apply_attention`]: `Q` of `(B, N, S, H)`, `K` of `(B, N, L, H)` and `V` of `(B, N, L, H_v)`, and the
+/// past keys and values of `(B, N, P, H)` and `(B, N, P, H_v)`.
+pub(super) struct Inputs<'a> {
+    pub(super) q: &'a [f32],
+    pub(super) k: &'a [f32],
+    pub(super) v: &'a [f32],
+    pub(super) mask_index: Option<MaskIndex<'a>>,
+    pub(super) past_key: Option<&'a [f32]>,
+    pub(super) past_value: Option<&'a [f32]>,
+    pub(super) attention_bias: Option<AttentionBias<'a>>,
+    pub(super) batch_size: usize,
+    pub(super) sequence_length: usize,
+    pub(super) kv_sequence_length: usize,
+    pub(super) past_sequence_length: usize,
+    pub(super) qk_head_size: usize,
+    pub(super) v_head_size: usize,
+    pub(super) v_hidden_size: usize,
+}
+
+/// The outputs of [`apply_attention`]: the output `(B, S, D_v)`, the present keys and values `(B, N, T, H)` and
+/// `(B, N, T, H_v)`, and the scores before the softmax `(B, N, S, T)`, each when the node asks for it.
+pub(super) struct Outputs<'a> {
+    pub(super) output: &'a mut [f32],
+    pub(super) present_key: Option<&'a mut [f32]>,
+    pub(super) present_value: Option<&'a mut [f32]>,
+    pub(super) output_qk: Option<&'a mut [f32]>,
+}
+
+/// The original's `PreparePaddingMask`: a mask of `(B, T)` from a 1D mask or a 2D mask of the keys.
+fn prepare_padding_mask(
+    mask: &MaskIndex<'_>,
+    mask_data: &mut [f32],
+    batch_size: usize,
+    all_sequence_length: usize,
+    mask_filter_value: f32,
+) {
+    let is_raw_attention_mask = mask.dims.len() == 2;
+    let has_mask_start_position = mask.dims.len() == 1 && mask.dims[0] == 2 * batch_size;
+    for (b_i, p_mask) in mask_data.chunks_mut(all_sequence_length).take(batch_size).enumerate() {
+        fill_batch_mask(
+            mask,
+            p_mask,
+            b_i,
+            batch_size,
+            is_raw_attention_mask,
+            has_mask_start_position,
+            mask_filter_value,
+        );
+    }
+}
+
+/// The mask of the keys of batch `b_i` into `p_mask` of `T`: from the 2D mask, or from the end and start of the 1D
+/// mask, clamped to `[0, T]`.
+fn fill_batch_mask(
+    mask: &MaskIndex<'_>,
+    p_mask: &mut [f32],
+    b_i: usize,
+    batch_size: usize,
+    is_raw_attention_mask: bool,
+    has_mask_start_position: bool,
+    mask_filter_value: f32,
+) {
+    let all = p_mask.len();
+    if is_raw_attention_mask {
+        let raw_mask = &mask.data[b_i * all..(b_i + 1) * all];
+        for (p, &m) in p_mask.iter_mut().zip(raw_mask) {
+            *p = if m > 0 { 0.0 } else { mask_filter_value };
+        }
+        return;
+    }
+    let clamp = |v: i32| usize::try_from(v.max(0)).unwrap_or(0).min(all);
+    let end_position = clamp(mask.data[b_i]);
+    p_mask[end_position..].fill(mask_filter_value);
+    if has_mask_start_position {
+        let start_position = clamp(mask.data[b_i + batch_size]);
+        p_mask[..start_position].fill(mask_filter_value);
+    }
+}
+
+/// The original's `PrepareMask`: a mask of `(B, S, T)` from the mask of the node, with the causal mask merged in.
+fn prepare_mask(
+    mask: Option<&MaskIndex<'_>>,
+    mask_data: &mut [f32],
+    causal: bool,
+    (batch_size, sequence_length, past_sequence_length): (usize, usize, usize),
+    all_sequence_length: usize,
+    mask_filter_value: f32,
+) -> Result<(), KernelError> {
+    let apply_causal = |p_mask: &mut [f32]| {
+        for s_i in 0..sequence_length.saturating_sub(1) {
+            let row = &mut p_mask[s_i * all_sequence_length..(s_i + 1) * all_sequence_length];
+            row[past_sequence_length + s_i + 1..].fill(f32::MIN);
+        }
+    };
+    let batch_mask = sequence_length * all_sequence_length;
+    if let Some(mask) = mask {
+        if mask.dims.len() == 4 {
+            return Err(KernelError::Invalid(
+                "4D mask in attention cpu kernel is not supported".into(),
+            ));
+        }
+        if mask.dims.len() == 3 {
+            for (p, &m) in mask_data.iter_mut().zip(mask.data) {
+                *p = if m > 0 { 0.0 } else { mask_filter_value };
+            }
+            if causal {
+                mask_data.chunks_mut(batch_mask).take(batch_size).for_each(&apply_causal);
+            }
+            return Ok(());
+        }
+    }
+    let is_raw_attention_mask = mask.is_some_and(|m| m.dims.len() == 2);
+    let has_mask_start_position =
+        mask.is_some_and(|m| m.dims.len() == 1 && m.dims[0] == 2 * batch_size);
+    for (b_i, p_mask) in mask_data.chunks_mut(batch_mask).take(batch_size).enumerate() {
+        if let Some(mask) = mask {
+            fill_batch_mask(
+                mask,
+                &mut p_mask[..all_sequence_length],
+                b_i,
+                batch_size,
+                is_raw_attention_mask,
+                has_mask_start_position,
+                mask_filter_value,
+            );
+        }
+        let (first, rest) = p_mask.split_at_mut(all_sequence_length);
+        for row in rest.chunks_mut(all_sequence_length) {
+            row.copy_from_slice(first);
+        }
+        if causal {
+            apply_causal(p_mask);
+        }
+    }
+    Ok(())
+}
+
+/// The original's `ConcatStateChunk` for every head: the past chunk of each head and then its new chunk, into the
+/// present, which the products then read.
+fn concat_state(
+    past: Option<&[f32]>,
+    chunk: &[f32],
+    present: &mut [f32],
+    past_chunk: usize,
+    present_chunk: usize,
+) {
+    let new_chunk = present_chunk - past_chunk;
+    for (i, out) in present.chunks_mut(present_chunk).enumerate() {
+        if let Some(past) = past {
+            out[..past_chunk].copy_from_slice(&past[i * past_chunk..(i + 1) * past_chunk]);
+        }
+        out[past_chunk..].copy_from_slice(&chunk[i * new_chunk..(i + 1) * new_chunk]);
+    }
+}
+
+/// The keys or values of every head with the past ones before them: into the present when the node asks for it, else
+/// into a buffer of the run; the new ones as they are when there is neither past nor present.
+fn with_past<'a>(
+    new: &'a [f32],
+    past: Option<&[f32]>,
+    present: Option<&'a mut [f32]>,
+    scratch: &'a mut Vec<f32>,
+    (heads, past_length, total_length, head_size): (usize, usize, usize, usize),
+) -> &'a [f32] {
+    let (past_chunk, present_chunk) = (past_length * head_size, total_length * head_size);
+    match present {
+        Some(present) => {
+            concat_state(past, new, present, past_chunk, present_chunk);
+            present
+        }
+        None if past.is_some() => {
+            scratch.resize(heads * present_chunk, 0.0);
+            concat_state(past, new, scratch, past_chunk, present_chunk);
+            scratch
+        }
+        None => new,
+    }
+}
+
+/// The original's `ApplyAttention`.
+///
+/// # Errors
+///
+/// [`KernelError::Invalid`] for a 4D mask, which the CPU kernel does not take.
+pub(super) fn apply_attention(
+    base: &AttentionBase,
+    kernel: FloatKernel,
+    parallel: &dyn Parallel,
+    a: &Inputs<'_>,
+    o: Outputs<'_>,
+) -> Result<(), KernelError> {
+    let (b, s, l, p) =
+        (a.batch_size, a.sequence_length, a.kv_sequence_length, a.past_sequence_length);
+    let n = base.num_heads;
+    let t = p + l;
+    if t == 0 {
+        o.output.fill(0.0);
+        return Ok(());
+    }
+    let causal = base.is_unidirectional && s > 1;
+    let mask = a.mask_index.as_ref();
+    let padding_mask_only =
+        mask.is_some_and(|m| !causal && (m.dims.len() == 1 || m.dims.len() == 2));
+    let mut mask_data = Vec::new();
+    let (mut mask_batch_stride, mut mask_seq_stride) = (0, 0);
+    if mask.is_some() || causal {
+        let mask_rows = if padding_mask_only { b } else { b * s };
+        mask_data = vec![0.0f32; mask_rows * t];
+        mask_batch_stride = if padding_mask_only { t } else { s * t };
+        mask_seq_stride = if padding_mask_only { 0 } else { t };
+        match mask {
+            Some(m) if padding_mask_only => {
+                prepare_padding_mask(m, &mut mask_data, b, t, base.mask_filter_value);
+            }
+            _ => prepare_mask(mask, &mut mask_data, causal, (b, s, p), t, base.mask_filter_value)?,
+        }
+    }
+    let scale = if base.scale == 0.0 { 1.0 / (a.qk_head_size as f32).sqrt() } else { base.scale };
+    let head_size = if a.qk_head_size == 0 { a.v_head_size } else { a.qk_head_size };
+    let bh = b * n;
+
+    // Step 1: probs(B, N, S, T) = scale · Q × Kᵀ, the keys with the past ones before them.
+    let mut key_scratch = Vec::new();
+    let keys = with_past(a.k, a.past_key, o.present_key, &mut key_scratch, (bh, p, t, head_size));
+    let mut probs = vec![0.0f32; bh * s * t];
+    for_each_chunk(parallel, &mut probs, s * t, &|i, out| {
+        Gemm {
+            trans_a: Transpose::No,
+            trans_b: Transpose::Yes,
+            m: s,
+            n: t,
+            k: head_size,
+            alpha: scale,
+            a: &a.q[i * s * head_size..(i + 1) * s * head_size],
+            lda: head_size,
+            b: &keys[i * t * head_size..(i + 1) * t * head_size],
+            ldb: head_size,
+            beta: 0.0,
+        }
+        .run(kernel, out, t)
+        .map_err(math_error)
+    })?;
+
+    // Step 2: probs = softmax(probs + mask + attention bias), the scores before the softmax copied out when asked.
+    if bh > 0 && s > 0 {
+        if mask_data.is_empty() && a.attention_bias.is_none() && o.output_qk.is_none() {
+            for_each_chunk(parallel, &mut probs, s * t, &|_, rows| {
+                softmax_in_place(kernel, rows, t)
+            })?;
+        } else {
+            let mask_data = &mask_data;
+            for_each_chunk(parallel, &mut probs, t, &|r, row| {
+                let (s_i, bn) = (r % s, r / s);
+                let batch_index = bn / n;
+                if let Some(bias) = &a.attention_bias {
+                    let head_index = bn % n;
+                    let mut offset = 0;
+                    if bias.dims[0] != 1 {
+                        offset += batch_index * bias.dims[1] * s * t;
+                    }
+                    if bias.dims[1] != 1 {
+                        offset += head_index * s * t;
+                    }
+                    offset += s_i * t;
+                    row.iter_mut().zip(&bias.data[offset..offset + t]).for_each(|(x, y)| *x += y);
+                }
+                if !mask_data.is_empty() {
+                    let offset = batch_index * mask_batch_stride + s_i * mask_seq_stride;
+                    row.iter_mut().zip(&mask_data[offset..offset + t]).for_each(|(x, y)| *x += y);
+                }
+                Ok(())
+            })?;
+            if let Some(output_qk) = o.output_qk {
+                output_qk.copy_from_slice(&probs);
+            }
+            for_each_chunk(parallel, &mut probs, t, &|_, row| softmax_in_place(kernel, row, t))?;
+        }
+    }
+
+    // Step 3: out(B, N, S, H_v) = probs × V, the values with the past ones before them; then to (B, S, N, H_v).
+    let mut value_scratch = Vec::new();
+    let values = with_past(
+        a.v,
+        a.past_value,
+        o.present_value,
+        &mut value_scratch,
+        (bh, p, t, a.v_head_size),
+    );
+    if bh == 0 || s == 0 {
+        return Ok(());
+    }
+    let hv = a.v_head_size;
+    let mut out_tmp = vec![0.0f32; bh * s * hv];
+    let probs = &probs;
+    for_each_chunk(parallel, &mut out_tmp, s * hv, &|i, out| {
+        Gemm {
+            trans_a: Transpose::No,
+            trans_b: Transpose::No,
+            m: s,
+            n: hv,
+            k: t,
+            alpha: 1.0,
+            a: &probs[i * s * t..(i + 1) * s * t],
+            lda: t,
+            b: &values[i * t * hv..(i + 1) * t * hv],
+            ldb: hv,
+            beta: 0.0,
+        }
+        .run(kernel, out, hv)
+        .map_err(math_error)
+    })?;
+    for (i, src) in out_tmp.chunks(s * hv).enumerate() {
+        let (batch_index, head_index) = (i / n, i % n);
+        for (j, row) in src.chunks(hv).enumerate() {
+            let dest = (batch_index * s + j) * a.v_hidden_size + head_index * hv;
+            o.output[dest..dest + hv].copy_from_slice(row);
+        }
+    }
+    Ok(())
+}

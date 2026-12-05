@@ -25,6 +25,7 @@ fn def(op: &'static str, types: &[DataType]) -> KernelDef {
 ///
 /// Those of [`KernelRegistry::register`].
 pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError> {
+    attention::register(registry)?;
     embed_layer_norm::register(registry)?;
     mrotary_embedding::register(registry)?;
     rotary_embedding::register(registry)?;
@@ -32,12 +33,18 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
     skip_layer_norm::register(registry)
 }
 
+mod attention;
+mod attention_base;
+mod attention_cpu_base;
 mod embed_layer_norm;
 mod mrotary_embedding;
+mod multihead_attention_helper;
 mod rotary_embedding;
 mod simplified_layer_norm;
 mod skip_layer_norm;
 
+#[cfg(test)]
+mod attention_tests;
 #[cfg(test)]
 mod embed_layer_norm_tests;
 #[cfg(test)]
