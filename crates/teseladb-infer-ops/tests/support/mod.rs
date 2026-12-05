@@ -24,8 +24,12 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use teseladb_infer::exec::{KernelContext, KernelOutput, KernelRegistry, Sequential};
-use teseladb_infer::model::{self, Graph, GraphError};
-use teseladb_infer::onnx::{self, ElemType, Limits, NoExternalFiles, OnnxError, TensorProto};
+use teseladb_infer::model::{self, Graph, GraphError, Model, Node, Weight};
+use teseladb_infer::onnx::{
+    self, ElemType, Limits, NoExternalFiles, OnnxError, TensorProto, normalize_domain,
+};
+use teseladb_infer::shape::function::{self, SchemaFunctions};
+use teseladb_infer::shape::infer::infer_model;
 use teseladb_infer::tensor::{DataType, Element, JobMemory, Tensor, TensorShape};
 
 /// Where `scripts/fetch-pinned.sh` leaves the cases, from the crate's folder.
@@ -396,10 +400,9 @@ pub fn run_case(registry: &KernelRegistry, dir: &Path, case: &Case) -> Result<()
             }
             other => CaseFailure::Failed(format!("load: {other}")),
         })?;
+    let graph = expanded(registry, &loaded.model, &loaded.weights)?;
     let mut data_memory = JobMemory::new(CASE_MEMORY_BYTES);
-    let weights = loaded
-        .model
-        .graph
+    let weights = graph
         .initializers
         .iter()
         .map(|init| {
@@ -409,10 +412,34 @@ pub fn run_case(registry: &KernelRegistry, dir: &Path, case: &Case) -> Result<()
         })
         .collect::<Result<Vec<_>, String>>()?;
     for (k, (inputs, expected)) in data_sets(dir, &mut data_memory)?.into_iter().enumerate() {
-        let got = run_graph(registry, &loaded.model.graph, &weights, inputs)?;
+        let got = run_graph(registry, &graph, &weights, inputs)?;
         compare_outputs(&expected, &got, case).map_err(|e| format!("data set {k}: {e}"))?;
     }
     Ok(())
+}
+
+/// The graph of a case as the session runs it: each node of an operator with no kernel in `registry` whose schema has
+/// a body (CastLike, for one) expanded into that body, as the original inlines the function of a node no kernel takes,
+/// and the types of the values the bodies add inferred. A graph with nothing to expand stays as it was loaded.
+fn expanded(
+    registry: &KernelRegistry,
+    model: &Model,
+    weights: &[Weight<'_>],
+) -> Result<Graph, CaseFailure> {
+    let has_kernel = |n: &Node| {
+        let domain = normalize_domain(&n.domain);
+        registry.iter().any(|k| k.def().domain() == domain && k.def().op_name() == n.op_type)
+    };
+    let graph = function::expand(&model.graph, &SchemaFunctions(|n: &Node| !has_kernel(n)))
+        .map_err(|e| CaseFailure::Failed(format!("expand: {e}")))?;
+    let ops = |g: &Graph| g.nodes.iter().map(|n| n.op_type.clone()).collect::<Vec<_>>();
+    if ops(&graph) == ops(&model.graph) {
+        return Ok(model.graph.clone());
+    }
+    let model = Model { opsets: model.opsets.clone(), graph, functions: Vec::new() };
+    infer_model(&model, weights)
+        .map(|m| m.graph)
+        .map_err(|e| CaseFailure::Failed(format!("inference after the expansion: {e}")))
 }
 
 /// Runs the nodes of `graph` in order over its weights and `inputs`, fed to the graph inputs that are not weights; its
