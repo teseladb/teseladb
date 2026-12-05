@@ -94,6 +94,7 @@ operators! {
     bitwise_or => "BitwiseOr",
     bitwise_xor => "BitwiseXor",
     cast => "Cast",
+    cast_like => "CastLike",
     ceil => "Ceil",
     celu => "Celu",
     clip => "Clip",
@@ -265,12 +266,15 @@ fn a_model_of_constants_alone_passes_with_no_kernel() {
 
 #[test]
 fn a_case_of_an_opset_the_executor_refuses_is_annotated_and_decides_nothing() {
+    // The three cases of Not are of opset 1; their copies at opset 7 (T049) decide the operator.
     let report = Suite::load().report(&KernelRegistry::new(), "Not");
-    assert_eq!((report.annotated.len(), report.required()), (report.cases, 0), "{report}");
     assert!(
-        report.annotated.iter().all(|a| a.here.as_deref().is_some_and(|h| h.starts_with("load: ")))
+        report.annotated.iter().all(|a| !a.case.ends_with("_opset7")
+            && a.here.as_deref().is_some_and(|h| h.starts_with("load: "))),
+        "{report}"
     );
-    assert!(!report.passes(), "{report}");
+    assert_eq!((report.annotated.len(), report.required()), (3, 3), "{report}");
+    assert!(report.failures.iter().all(|(case, _)| case.ends_with("_opset7")), "{report}");
 }
 
 fn floats(values: &[f32]) -> Tensor<'static> {
