@@ -119,6 +119,8 @@ pub(crate) struct OpTester {
     pre_pack: bool,
     /// Number of weights the kernel kept, reordered, in the runs so far.
     pre_packed: Cell<usize>,
+    /// Whether the shape inference sees the inputs' shapes (the original's `AddShapeToTensorData`).
+    shape_to_tensor_data: bool,
 }
 
 impl OpTester {
@@ -141,6 +143,7 @@ impl OpTester {
             parallel: InTurn { threads: 1, tasks: Cell::new(0) },
             pre_pack: true,
             pre_packed: Cell::new(0),
+            shape_to_tensor_data: true,
         }
     }
 
@@ -154,6 +157,13 @@ impl OpTester {
     /// Number of weights the kernel kept, reordered, in the runs so far.
     pub(crate) fn pre_packed_weights(&self) -> usize {
         self.pre_packed.get()
+    }
+
+    /// Gives the inputs' shapes to the shape inference of the node's schema (`true`, the default) or leaves them
+    /// unknown, as the original's `AddShapeToTensorData`: without them the kernel meets a wrong shape first.
+    pub(crate) fn add_shape_to_tensor_data(&mut self, add_shape: bool) -> &mut Self {
+        self.shape_to_tensor_data = add_shape;
+        self
     }
 
     /// Gives the job `threads` threads.
@@ -367,7 +377,8 @@ impl OpTester {
         for (i, (value, operand)) in
             graph.values.iter_mut().zip(self.inputs.iter().chain(&self.outputs)).enumerate()
         {
-            let shape = (i < given).then(|| SymbolicShape::from_fixed(operand.tensor.shape()));
+            let shape = (i < given && self.shape_to_tensor_data)
+                .then(|| SymbolicShape::from_fixed(operand.tensor.shape()));
             value.ty = Some(ValueType { dtype: operand.tensor.dtype(), shape });
         }
         graph.inputs =
