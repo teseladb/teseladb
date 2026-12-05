@@ -395,7 +395,7 @@ fn table_schema(table: &SqlTable) -> Result<SchemaRef, SqlError> {
             sample_schema(&samples)
         }
     };
-    Ok(Rc::new(schema.table_schema()))
+    Ok(Rc::new(schema.with_vector_dimensions(&table.vectors).table_schema()))
 }
 
 /// A scan of the optimized logical plan: its table, the columns it reads (those of its projection, then those its

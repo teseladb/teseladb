@@ -63,6 +63,7 @@ pub(super) fn table_of_statement<B: Backend + ?Sized>(
     // reads use.
     let schema = ctx.backend.sql_schema(entry.id);
     let kept = schema.as_ref().is_some_and(|e| e.schema.is_some());
+    let vectors = vector_dimensions(ctx, entry.id)?;
     if super::super::query::reads_measurements(&entry, ctx.cmd)? {
         pin_statement_mark(ctx.backend);
         let mut documents = Vec::new();
@@ -82,7 +83,7 @@ pub(super) fn table_of_statement<B: Backend + ?Sized>(
             if kept { Vec::new() } else { documents.iter().take(sample).cloned().collect() };
         let schema = if kept { schema } else { record_schema(ctx, &entry, schema, &sample)? };
         let data = TableData::Documents(documents);
-        return Ok(SqlTable { name, collection: entry.id, schema, sample, data });
+        return Ok(SqlTable { name, collection: entry.id, schema, sample, vectors, data });
     }
     let (start, end) = super::super::query::documents_of(&entry);
     let sample: Vec<Vec<u8>> = match kept {
@@ -102,7 +103,26 @@ pub(super) fn table_of_statement<B: Backend + ?Sized>(
     }
     let fields = ctx.backend.field_numbers(entry.id);
     let data = TableData::Spans { spans, fields };
-    Ok(SqlTable { name, collection: entry.id, schema, sample, data })
+    Ok(SqlTable { name, collection: entry.id, schema, sample, vectors, data })
+}
+
+/// The path and the dimensions of each vector field of the `vectorSearch` indexes of collection `collection` (026
+/// FR-050): the fields SQL reads as `VECTOR(n)`. A definition that is not BSON gives none.
+fn vector_dimensions<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    collection: u32,
+) -> Result<Vec<(String, i32)>, CommandError> {
+    use teseladb_meta::indexes::SearchIndexKind;
+    let mut dimensions = Vec::new();
+    for index in ctx.backend.search_indexes(collection)? {
+        if index.kind != SearchIndexKind::VectorSearch {
+            continue;
+        }
+        if let Ok(definition) = Document::from_stored(index.definition) {
+            dimensions.extend(teseladb_sql::schema::index_vector_dimensions(&definition));
+        }
+    }
+    Ok(dimensions)
 }
 
 /// Fixes the statement's mark before the command reads the measurements of a time series (FR-023): the clock now,

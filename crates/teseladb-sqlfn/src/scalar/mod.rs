@@ -116,6 +116,8 @@ pub mod utils;
 pub mod kernels;
 /// The functions of arrays, maps and structs.
 pub mod nested;
+/// The vector type and the vector functions (026).
+pub mod vector;
 
 /// Fluent-style API for creating `Expr`s
 pub mod expr_fn {
