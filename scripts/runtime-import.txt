@@ -43,9 +43,15 @@ crates/teseladb-infer/src/schema/standard/reduction/mod.rs
 crates/teseladb-infer/src/schema/standard/reduction/schemas.rs
 crates/teseladb-infer/src/schema/standard/rnn/mod.rs
 crates/teseladb-infer/src/schema/standard/rnn/schemas.rs
+crates/teseladb-infer/src/schema/standard/tensor/inference.rs
 crates/teseladb-infer/src/schema/standard/tensor/mod.rs
 crates/teseladb-infer/src/schema/standard/tensor/schemas.rs
 crates/teseladb-infer/src/schema/tests.rs
+crates/teseladb-infer/src/shape/data_propagation.rs
+crates/teseladb-infer/src/shape/infer.rs
+crates/teseladb-infer/src/shape/mod.rs
+crates/teseladb-infer/src/shape/symbolic.rs
+crates/teseladb-infer/src/shape/tests.rs
 crates/teseladb-infer/src/tensor/dtype.rs
 crates/teseladb-infer/src/tensor/shape.rs
 crates/teseladb-infer/src/tensor/tensor.rs

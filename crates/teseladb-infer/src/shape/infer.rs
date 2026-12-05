@@ -1,0 +1,429 @@
+// Origin: 4a6e3a07afb6718a40c4775b945340cd5aae24f3b27eec96abe29574359e8e85
+// Origin: 485e77d64fc52b548eb81e5e355d3d75a5bf65af9dec18236c33eeb2beba15f0
+//! Inference over a graph (026 FR-120), from the format's shape inference implementation.
+//!
+//! [`infer_model`] walks the nodes of the main graph in their order. Each node gets its schema for its opset, and the
+//! schema's inference function reads the types of its inputs, the data of those that are weights or `Constant`
+//! outputs, the data of shapes propagated to them and its attributes, and writes the types of its outputs. What it
+//! writes is checked against the type the file declares for the value (element type, rank and each fixed size must
+//! agree) and merged into it: a fixed size fills a declared name or an unknown size, a name fills an unknown size.
+//! A node whose operator has a data propagation function then propagates the data of shapes to its outputs.
+//!
+//! The subgraphs of `If`, `Loop` and `Scan` are inferred when their node's function asks: their inputs take the
+//! types the node gives, they read the values of the graphs around them by name, and their outputs go back to the
+//! node. A failure names the node (`(op_type:Reshape, node name: n1): ...`) and stops the inference: a model whose
+//! inference fails is refused.
+//!
+//! The original gives a fresh name (`unk__N`) to each unknown size of a subgraph input; here an unknown size stays
+//! unknown, which the model file writes the same way.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+
+use super::data_propagation::{DataPropagationContext, ShapeData};
+use super::symbolic::fail;
+use super::{ConstData, GraphInferencer, InferenceContext, InferenceFailure, TypeInfo};
+use crate::model::{AttrValue, Attribute, Graph, Model, Node, TensorValue, ValueType, Weight};
+use crate::schema;
+use crate::tensor::{DataType, Dim, SymbolicShape};
+
+/// Operator of a constant node.
+const CONSTANT: &str = "Constant";
+
+/// A node whose inference failed, or a graph whose weights disagree with its declared types.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InferenceError {
+    /// The node's operator; empty for a failure of the graph itself.
+    pub op_type: String,
+    /// The node's name; may be empty.
+    pub node: String,
+    /// The original's message.
+    pub message: String,
+}
+
+impl fmt::Display for InferenceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.op_type.is_empty(), self.node.is_empty()) {
+            (true, _) => f.write_str(&self.message),
+            (false, true) => write!(f, "(op_type:{}): {}", self.op_type, self.message),
+            (false, false) => {
+                write!(f, "(op_type:{}, node name: {}): {}", self.op_type, self.node, self.message)
+            }
+        }
+    }
+}
+
+impl std::error::Error for InferenceError {}
+
+impl InferenceError {
+    fn graph(message: impl Into<String>) -> InferenceError {
+        InferenceError { op_type: String::new(), node: String::new(), message: message.into() }
+    }
+
+    fn node(node: &Node, message: impl Into<String>) -> InferenceError {
+        InferenceError {
+            op_type: node.op_type.clone(),
+            node: node.name.clone(),
+            message: message.into(),
+        }
+    }
+}
+
+/// Infers the types and shapes of every value of a model, subgraphs included, and returns the model with them.
+///
+/// `weights` is the table of tensors the graph's weights and large tensor attributes refer to by index.
+///
+/// # Errors
+///
+/// [`InferenceError`] for the first node whose inference fails or whose inferred type disagrees with the declared one,
+/// for an operator out of scope, and for a weight that disagrees with the type of its graph input.
+pub fn infer_model(model: &Model, weights: &[Weight<'_>]) -> Result<Model, InferenceError> {
+    let mut engine = Engine { weights, symbolic: BTreeMap::new(), inferred: HashMap::new() };
+    engine.graph(&model.graph, &BTreeMap::new(), None)?;
+    let mut out = model.clone();
+    apply(&engine.inferred, &model.graph, &mut out.graph)?;
+    Ok(out)
+}
+
+/// The types inferred for the values of each graph, by the graph's address in the model being inferred.
+type Inferred = HashMap<*const Graph, BTreeMap<String, TypeInfo>>;
+
+struct Engine<'a, 'd> {
+    weights: &'a [Weight<'d>],
+    /// The data of shapes propagated to each value, by name, over every graph.
+    symbolic: BTreeMap<String, ShapeData>,
+    inferred: Inferred,
+}
+
+/// The values a graph reads while it is inferred: their types, those of the graphs around it included, and the data
+/// of its weights and constants.
+struct Scope<'a> {
+    types: BTreeMap<String, TypeInfo>,
+    data: BTreeMap<String, ConstData<'a>>,
+}
+
+impl<'a, 'd> Engine<'a, 'd> {
+    /// Infers a graph and returns the types of its outputs. `inputs` are the types a node gives a subgraph.
+    fn graph(
+        &mut self,
+        graph: &'a Graph,
+        outer: &BTreeMap<String, TypeInfo>,
+        inputs: Option<&[Option<TypeInfo>]>,
+    ) -> Result<Vec<Option<TypeInfo>>, InferenceError> {
+        let mut scope = Scope { types: outer.clone(), data: BTreeMap::new() };
+        for v in &graph.values {
+            if let Some(t) = &v.ty {
+                scope.types.insert(v.name.clone(), TypeInfo::of(t));
+            }
+        }
+        if let Some(inputs) = inputs {
+            self.bind_inputs(graph, &mut scope, inputs)?;
+        }
+        for init in &graph.initializers {
+            let name = value_name(graph, init.value)?;
+            let w = self.weight(init.tensor)?;
+            let ty = TypeInfo {
+                elem: Some(w.dtype),
+                shape: Some(w.dims.iter().map(|&d| Dim::Value(d)).collect()),
+            };
+            match scope.types.get(name) {
+                Some(existing) => check(&ty, existing).map_err(|e| InferenceError::graph(e.0))?,
+                None => {
+                    scope.types.insert(name.to_string(), ty);
+                }
+            }
+            let bytes = Cow::Borrowed(&w.data[..]);
+            scope.data.insert(
+                name.to_string(),
+                ConstData { dtype: w.dtype, dims: w.dims.clone(), bytes },
+            );
+        }
+        for node in &graph.nodes {
+            self.node(graph, node, &mut scope)?;
+        }
+        let mut own = BTreeMap::new();
+        for v in &graph.values {
+            if let Some(t) = scope.types.get(&v.name) {
+                own.insert(v.name.clone(), t.clone());
+            }
+        }
+        self.inferred.insert(std::ptr::from_ref(graph), own);
+        graph
+            .outputs
+            .iter()
+            .map(|&id| Ok(scope.types.get(value_name(graph, id)?).cloned()))
+            .collect()
+    }
+
+    /// Gives the inputs of a subgraph the types its node passes.
+    fn bind_inputs(
+        &self,
+        graph: &Graph,
+        scope: &mut Scope<'_>,
+        inputs: &[Option<TypeInfo>],
+    ) -> Result<(), InferenceError> {
+        if graph.inputs.len() != inputs.len() {
+            return Err(InferenceError::graph(format!(
+                "Graph has {} inputs but {} were provided",
+                graph.inputs.len(),
+                inputs.len()
+            )));
+        }
+        for (&id, given) in graph.inputs.iter().zip(inputs) {
+            let Some(given) = given else { continue };
+            let name = value_name(graph, id)?;
+            if graph.initializers.iter().any(|i| i.value == id) {
+                return Err(InferenceError::graph(format!(
+                    "Cannot use the same name as both a subgraph initializer and subgraph input: {name}"
+                )));
+            }
+            let slot = scope.types.entry(name.to_string()).or_default();
+            check(given, slot).map_err(|e| InferenceError::graph(e.0))?;
+            merge(given, slot);
+        }
+        Ok(())
+    }
+
+    fn weight(&self, index: u32) -> Result<&'a Weight<'d>, InferenceError> {
+        let weights: &'a [Weight<'d>] = self.weights;
+        weights.get(index as usize).ok_or_else(|| {
+            InferenceError::graph(format!("tensor {index} is not in the table of tensors"))
+        })
+    }
+
+    fn node(
+        &mut self,
+        graph: &'a Graph,
+        node: &'a Node,
+        scope: &mut Scope<'a>,
+    ) -> Result<(), InferenceError> {
+        let registered =
+            schema::resolve(node).map_err(|e| InferenceError::node(node, e.to_string()))?;
+        let inputs = names(graph, &node.inputs)?;
+        let outputs = names(graph, &node.outputs)?;
+        let input_types: Vec<Option<TypeInfo>> =
+            inputs.iter().map(|n| n.and_then(|n| scope.types.get(n).cloned())).collect();
+        if let Some(infer) = registered.inference {
+            let data = inputs.iter().map(|n| n.and_then(|n| scope.data.get(n).cloned())).collect();
+            let symbolic =
+                inputs.iter().map(|n| n.and_then(|n| self.symbolic.get(n).cloned())).collect();
+            let mut subgraphs = Subgraphs { engine: self, outer: &scope.types };
+            let mut ctx = InferenceContext::new(node, input_types, data, symbolic, &mut subgraphs);
+            infer(&mut ctx).map_err(|e| InferenceError::node(node, e.0))?;
+            for (name, inferred) in outputs.iter().zip(ctx.into_outputs()) {
+                let Some(name) = name else { continue };
+                if inferred == TypeInfo::default() {
+                    continue;
+                }
+                let slot = scope.types.entry((*name).to_string()).or_default();
+                check(&inferred, slot).map_err(|e| InferenceError::node(node, e.0))?;
+                merge(&inferred, slot);
+            }
+        }
+        if node.domain.is_empty()
+            && node.op_type == CONSTANT
+            && let (Some(Some(name)), Some(data)) = (outputs.first(), self.constant(node)?)
+        {
+            scope.data.insert((*name).to_string(), data);
+        }
+        if let Some(propagate) = registered.data_propagation {
+            self.propagate(node, &inputs, &outputs, scope, propagate)?;
+        }
+        Ok(())
+    }
+
+    /// The data of a `Constant` node's output: its tensor, or the number or numbers of its other attributes.
+    fn constant(&self, node: &'a Node) -> Result<Option<ConstData<'a>>, InferenceError> {
+        for a in &node.attributes {
+            let data = match &a.value {
+                AttrValue::Tensor(TensorValue::Inline { dtype, dims, data })
+                    if a.name == "value" =>
+                {
+                    ConstData { dtype: *dtype, dims: dims.clone(), bytes: Cow::Borrowed(&data[..]) }
+                }
+                AttrValue::Tensor(TensorValue::Table(i)) if a.name == "value" => {
+                    let w = self.weight(*i)?;
+                    ConstData {
+                        dtype: w.dtype,
+                        dims: w.dims.clone(),
+                        bytes: Cow::Borrowed(&w.data[..]),
+                    }
+                }
+                AttrValue::Int(v) => owned(DataType::I64, vec![], v.to_le_bytes().to_vec()),
+                AttrValue::Ints(v) => owned(
+                    DataType::I64,
+                    vec![v.len()],
+                    v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                ),
+                AttrValue::Float(v) => owned(DataType::F32, vec![], v.to_le_bytes().to_vec()),
+                AttrValue::Floats(v) => owned(
+                    DataType::F32,
+                    vec![v.len()],
+                    v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                ),
+                _ => continue,
+            };
+            return Ok(Some(data));
+        }
+        Ok(None)
+    }
+
+    fn propagate(
+        &mut self,
+        node: &'a Node,
+        inputs: &[Option<&str>],
+        outputs: &[Option<&str>],
+        scope: &Scope<'a>,
+        propagate: super::DataPropagationFn,
+    ) -> Result<(), InferenceError> {
+        let types = inputs.iter().map(|n| n.and_then(|n| scope.types.get(n).cloned())).collect();
+        let data = inputs
+            .iter()
+            .map(|n| {
+                n.and_then(|n| {
+                    self.symbolic
+                        .get(n)
+                        .cloned()
+                        .or_else(|| scope.data.get(n).and_then(ShapeData::from_const))
+                })
+            })
+            .collect();
+        let mut ctx = DataPropagationContext::new(node, types, data);
+        propagate(&mut ctx).map_err(|e| InferenceError::node(node, e.0))?;
+        for (name, written) in outputs.iter().zip(ctx.into_outputs()) {
+            if let (Some(name), Some(d)) = (name, written) {
+                self.symbolic.insert((*name).to_string(), d);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn owned(dtype: DataType, dims: Vec<usize>, bytes: Vec<u8>) -> ConstData<'static> {
+    ConstData { dtype, dims, bytes: Cow::Owned(bytes) }
+}
+
+/// The inference of the subgraphs of one node, in the scope of the node's graph.
+struct Subgraphs<'e, 'a, 'd> {
+    engine: &'e mut Engine<'a, 'd>,
+    outer: &'e BTreeMap<String, TypeInfo>,
+}
+
+impl<'a> GraphInferencer<'a> for Subgraphs<'_, 'a, '_> {
+    fn infer(
+        &mut self,
+        graph: &'a Graph,
+        inputs: &[Option<TypeInfo>],
+    ) -> Result<Vec<Option<TypeInfo>>, InferenceFailure> {
+        self.engine
+            .graph(graph, self.outer, Some(inputs))
+            .map_err(|e| InferenceFailure(e.to_string()))
+    }
+}
+
+fn value_name(graph: &Graph, id: u32) -> Result<&str, InferenceError> {
+    graph
+        .value(id)
+        .map(|v| v.name.as_str())
+        .ok_or_else(|| InferenceError::graph(format!("value {id} is not in graph {}", graph.name)))
+}
+
+fn names<'g>(
+    graph: &'g Graph,
+    ids: &[Option<u32>],
+) -> Result<Vec<Option<&'g str>>, InferenceError> {
+    ids.iter().map(|id| id.map(|id| value_name(graph, id)).transpose()).collect()
+}
+
+/// Checks an inferred type against the type a value already has: element types, ranks and fixed sizes must agree.
+///
+/// # Errors
+///
+/// The first disagreement, with the original's message.
+pub(crate) fn check(inferred: &TypeInfo, existing: &TypeInfo) -> Result<(), InferenceFailure> {
+    if let (Some(i), Some(e)) = (inferred.elem, existing.elem)
+        && i != e
+    {
+        return Err(fail(format!(
+            "Inferred elem type differs from existing elem type: ({}) vs ({})",
+            i.name(),
+            e.name()
+        )));
+    }
+    let (Some(i), Some(e)) = (&inferred.shape, &existing.shape) else { return Ok(()) };
+    if i.len() != e.len() {
+        return Err(fail(format!(
+            "Inferred shape and existing shape differ in rank: ({}) vs ({})",
+            i.len(),
+            e.len()
+        )));
+    }
+    for (index, (a, b)) in i.iter().zip(e).enumerate() {
+        if let (Dim::Value(a), Dim::Value(b)) = (a, b)
+            && a != b
+        {
+            return Err(fail(format!(
+                "Inferred shape and existing shape differ in dimension {index}: ({a}) vs ({b})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Merges an inferred type into the type a value has, after [`check`]: an unknown element type or shape takes the
+/// inferred one, and each dimension the inferred one fixes, or names where the existing one knows nothing, is taken.
+pub(crate) fn merge(inferred: &TypeInfo, existing: &mut TypeInfo) {
+    if existing.elem.is_none() {
+        existing.elem = inferred.elem;
+    }
+    let Some(i) = &inferred.shape else { return };
+    match &mut existing.shape {
+        None => existing.shape = Some(i.clone()),
+        Some(e) => {
+            for (a, b) in i.iter().zip(e.iter_mut()) {
+                if matches!(a, Dim::Value(_)) || matches!(b, Dim::Unknown) {
+                    *b = a.clone();
+                }
+            }
+        }
+    }
+}
+
+/// Writes the inferred types into the values of the copy of the model, graph by graph.
+fn apply(inferred: &Inferred, graph: &Graph, out: &mut Graph) -> Result<(), InferenceError> {
+    if let Some(types) = inferred.get(&std::ptr::from_ref(graph)) {
+        for v in &mut out.values {
+            let Some(t) = types.get(&v.name) else { continue };
+            let Some(dtype) = t.elem else { continue };
+            let shape = match &t.shape {
+                Some(dims) => Some(
+                    SymbolicShape::new(dims.clone())
+                        .map_err(|e| InferenceError::graph(format!("value {}: {e}", v.name)))?,
+                ),
+                None => v.ty.as_ref().and_then(|t| t.shape.clone()),
+            };
+            v.ty = Some(ValueType { dtype, shape });
+        }
+    }
+    for (n, m) in graph.nodes.iter().zip(&mut out.nodes) {
+        for (a, b) in n.attributes.iter().zip(&mut m.attributes) {
+            apply_attribute(inferred, a, b)?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_attribute(
+    inferred: &Inferred,
+    a: &Attribute,
+    b: &mut Attribute,
+) -> Result<(), InferenceError> {
+    match (&a.value, &mut b.value) {
+        (AttrValue::Graph(g), AttrValue::Graph(h)) => apply(inferred, g, h),
+        (AttrValue::Graphs(gs), AttrValue::Graphs(hs)) => {
+            gs.iter().zip(hs.iter_mut()).try_for_each(|(g, h)| apply(inferred, g, h))
+        }
+        _ => Ok(()),
+    }
+}

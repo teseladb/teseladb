@@ -1,0 +1,32 @@
+# The operators (`domain:name`, the standard domain empty) whose inference functions are translated: the cases of
+# inference_cases.txt are those whose every node is one of them.
+:Cast
+:Concat
+:Identity
+:Reshape
+:Shape
+:Size
+:Slice
+:Split
+:Squeeze
+:Transpose
+:Unsqueeze
+:Gather
+:BitCast
+:Compress
+:GatherElements
+:GatherND
+:IsInf
+:IsNaN
+:NonZero
+:OneHot
+:Pad
+:ReverseSequence
+:Scatter
+:ScatterElements
+:ScatterND
+:TensorScatter
+:Tile
+:Trilu
+:Unique
+:Where
