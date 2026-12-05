@@ -301,6 +301,24 @@ pub struct EmbeddingStatus {
 }
 
 impl SearchIndexEntry {
+    /// The identifier of the index in the keys and orders of its derived writes (026 `contracts/derived-writes.md`,
+    /// u64): the last 8 bytes of its `ObjectId`, its random part and its counter.
+    #[must_use]
+    pub fn derived_index(&self) -> u64 {
+        let mut tail = [0; 8];
+        tail.copy_from_slice(&self.id[4..]);
+        u64::from_be_bytes(tail)
+    }
+
+    /// Whether its vectors come from derived writes (026 FR-065): a `vectorSearch` index whose every pinned model
+    /// is one of its tenant's provider.
+    #[must_use]
+    pub fn derives(&self) -> bool {
+        self.kind == SearchIndexKind::VectorSearch
+            && !self.models.is_empty()
+            && self.models.iter().all(SearchModelPin::is_provider)
+    }
+
     /// The embedding `$listSearchIndexes` shows of the index (026 FR-037): each pinned model with the version and the
     /// level the catalog gives, with `progress`. `None` for an index that pins no model, or one with a model neither
     /// the cluster's catalog nor a tenant's provider names.

@@ -8,6 +8,7 @@
 mod across;
 pub mod archive;
 mod barrier;
+mod embed;
 mod intent_wait;
 mod leader_first;
 mod linearizable;

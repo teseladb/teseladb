@@ -1461,6 +1461,21 @@ impl DataCore {
                 let req = teseladb_range::host::BarrierReq { g, entries, wc };
                 self.host.barrier(core, req, now)
             }
+            // The derived writes of an index, from the leader's state machine at once (026 FR-065).
+            RemoteReq::Derived { index, asker, pending, read } => {
+                let st = core.status(g);
+                let leads =
+                    st.as_ref().is_some_and(|s| s.role == Role::Leader) && core.leader_ready(g);
+                let hint = st.map_or(NodeId(0), |s| s.leader);
+                let sm = core.state_machine(g).and_then(CoreSm::range).filter(|_| leads);
+                // Only the leader's own embedding leader takes the waiting versions.
+                let pending = if asker == self.me { pending } else { 0 };
+                let r = sm.map(|sm| {
+                    RemoteReply::Rows(crate::embed_driver::serve(sm, index, pending, &read))
+                });
+                self.send_answer(core, client, r.ok_or(RangeError::NotLeader { hint }), now);
+                return;
+            }
             // The live bytes, from the state machine at once (018 FR-017).
             RemoteReq::Live => {
                 let live = core.state_machine(g).and_then(CoreSm::range).map(|sm| sm.live_bytes());

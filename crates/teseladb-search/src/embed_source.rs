@@ -12,7 +12,7 @@
 //! hands it out with the table of the model the index pins. An index without an automatic
 //! embedding field never asks for a job (FR-047).
 
-use teseladb_bson::Value;
+use teseladb_bson::{Document, Value};
 use teseladb_embed::chunk::stream::ChunkProgress;
 use teseladb_embed::chunk::{ChunkConfig, Chunker, Passage, Strategy, TokenCounter, chunk_array};
 
@@ -223,6 +223,13 @@ impl EmbedJob for NoJob {
     fn finish(&mut self, _: &mut Vec<f32>) -> bool {
         match *self {}
     }
+}
+
+/// The text the automatic embedding field at `path` takes from `doc` ([`text_of`]): what an
+/// embedding leader sends for it (026 FR-065).
+#[must_use]
+pub fn field_text<'a>(doc: &'a Document, path: &str) -> Option<&'a str> {
+    text_of(crate::query::search::value_at(doc, path))
 }
 
 /// The text an automatic embedding field takes from `value`: a string that is not empty. Another

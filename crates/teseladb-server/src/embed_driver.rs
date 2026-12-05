@@ -1,0 +1,421 @@
+//! The embedding leader at work on a node (026 FR-065, FR-067, FR-068, FR-069, `contracts/derived-writes.md`,
+//! «Líder»): a background task of a shard, with its own backend, that brings the vectors of the indexes with derived
+//! writes ([`crate::embed_ranges`]) up to the versions their ranges committed.
+//!
+//! Each pass, for each such index, it asks the leader of every range of the index's collection for the versions
+//! waiting for their order ([`ServerBackend::derived_rows`]); a range answers with them only to the embedding leader
+//! of its own node, so the node that leads a range embeds its versions and no other node does. The first order of a
+//! version carries the bytes of the derived writes of the version before it, which the range reads from what its
+//! LSM holds in memory; a version whose block is not there waits for the next pass, once the core read it. The
+//! leader reads each version's document from the range's changes since the oldest one, cuts its passages field by
+//! field ([`FieldText`]), and [`EmbedLeader`] makes the orders: the texts of up to [`BATCH`] versions go to the
+//! tenant's provider in document mode with its `indexingKey` ([`crate::embed_provider::embed`]), a deletion or a
+//! version without text gets its «no vector» order of reason 5 without a request, and each order goes to the range's
+//! leader ([`ServerBackend::derived_order`]), which answers once applied. A version leaves the range's list once its
+//! last order applied, so the next pass does not ask for it again.
+//!
+//! The indexes of the search read the vectors back by version ([`serve`], `read`): the range keeps no delivery for
+//! them ([`teseladb_range::sm::RangeSm::set_reads_back`]).
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use teseladb_changestream::changes::{Versioned, changes};
+use teseladb_embed::derived::Passage;
+use teseladb_embed::provider::{Mode, Outcome};
+use teseladb_embed::queue::QueueId;
+use teseladb_hlc::Hlc;
+use teseladb_range::sm::RangeSm;
+use teseladb_search::definition::VectorField;
+use teseladb_search::embed_source::field_text;
+use teseladb_wire::commands::Backend;
+use teseladb_wire::error::{CommandError, EMBEDDING_PROVIDER_UNAVAILABLE, INTERNAL_ERROR};
+
+use crate::backend::ServerBackend;
+use crate::client_tasks::{Task, TaskStop, spawn_background};
+use crate::embed_leader::{Committed, EmbedLeader, FieldText, Shape};
+use crate::embed_provider::ProviderAsk;
+use crate::embed_ranges::EmbedIndex;
+
+/// How long the task rests between two passes.
+const PASS_EVERY: Duration = Duration::from_millis(50);
+
+/// Longest a pass waits for the ranges: one that runs out goes again at the next pass.
+const PASS_LIMIT_MS: u64 = 5_000;
+
+/// Most versions of one range a pass takes.
+const PENDING_PER_RANGE: u32 = 256;
+
+/// Most versions whose texts go in one request to the provider.
+const BATCH: usize = 64;
+
+/// Bytes of text the leader's queues hold (`--embed-queue-bytes` by default).
+const QUEUE_BYTES: usize = 64 << 20;
+
+/// What a range's leader holds of an index's derived writes, as [`serve`] gives it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DerivedRow {
+    /// A version waiting for its order.
+    Pending {
+        /// The document's key.
+        document: Vec<u8>,
+        /// The version.
+        version: Hlc,
+        /// The next ordinal it waits for.
+        next: u32,
+        /// The bytes of the derived writes of the version before it, `None` while the range has not read them.
+        retired: Option<u64>,
+    },
+    /// The stored passages of a version: none for a «no vector» order.
+    Stored {
+        /// The document's key.
+        document: Vec<u8>,
+        /// The version.
+        version: Hlc,
+        /// Its passages.
+        passages: Vec<Passage>,
+    },
+}
+
+const PENDING: u8 = 0;
+const STORED: u8 = 1;
+
+fn put_hlc(out: &mut Vec<u8>, v: Hlc) {
+    out.extend_from_slice(&v.physical.to_be_bytes());
+    out.extend_from_slice(&v.logical.to_be_bytes());
+}
+
+/// Reads the value of a row, a field at a time.
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (head, rest) = self.0.split_at_checked(N)?;
+        self.0 = rest;
+        head.try_into().ok()
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        self.take::<1>().map(|b| b[0])
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        self.take().map(u32::from_be_bytes)
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        self.take().map(u64::from_be_bytes)
+    }
+
+    fn hlc(&mut self) -> Option<Hlc> {
+        Some(Hlc { physical: self.u64()?, logical: self.u32()? })
+    }
+}
+
+impl DerivedRow {
+    /// The row's key and value in a [`crate::data_wire::RemoteReply::Rows`].
+    #[must_use]
+    pub fn encode(&self) -> (Vec<u8>, Vec<u8>) {
+        let mut v = Vec::new();
+        match self {
+            DerivedRow::Pending { document, version, next, retired } => {
+                v.push(PENDING);
+                put_hlc(&mut v, *version);
+                v.extend_from_slice(&next.to_be_bytes());
+                v.push(u8::from(retired.is_some()));
+                v.extend_from_slice(&retired.unwrap_or(0).to_be_bytes());
+                (document.clone(), v)
+            }
+            DerivedRow::Stored { document, version, passages } => {
+                v.push(STORED);
+                put_hlc(&mut v, *version);
+                v.extend_from_slice(
+                    &u32::try_from(passages.len()).unwrap_or(u32::MAX).to_be_bytes(),
+                );
+                for p in passages {
+                    for n in [p.ordinal, p.start, p.end] {
+                        v.extend_from_slice(&n.to_be_bytes());
+                    }
+                    v.extend_from_slice(
+                        &u32::try_from(p.vector.len()).unwrap_or(u32::MAX).to_be_bytes(),
+                    );
+                    for x in &p.vector {
+                        v.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                (document.clone(), v)
+            }
+        }
+    }
+
+    /// The row [`DerivedRow::encode`] gave as `key` and `value`; `None` for one it does not give.
+    #[must_use]
+    pub fn decode(document: Vec<u8>, value: &[u8]) -> Option<DerivedRow> {
+        let mut r = Reader(value);
+        let row = match r.u8()? {
+            PENDING => {
+                let (version, next, known, retired) = (r.hlc()?, r.u32()?, r.u8()?, r.u64()?);
+                let retired = (known == 1).then_some(retired);
+                DerivedRow::Pending { document, version, next, retired }
+            }
+            STORED => {
+                let (version, n) = (r.hlc()?, r.u32()?);
+                let mut passages = Vec::new();
+                for _ in 0..n {
+                    let (ordinal, start, end, dims) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                    let vector = (0..dims)
+                        .map(|_| r.take::<4>().map(f32::from_le_bytes))
+                        .collect::<Option<Vec<f32>>>()?;
+                    passages.push(Passage { ordinal, start, end, vector });
+                }
+                DerivedRow::Stored { document, version, passages }
+            }
+            _ => return None,
+        };
+        r.0.is_empty().then_some(row)
+    }
+}
+
+/// What the leader of a range answers to [`crate::data_wire::RemoteReq::Derived`]: up to `pending` versions of
+/// `index` waiting for their order, with the retired bytes of those that wait for their first one, and the stored
+/// passages of the versions of `read` that have them now. A read that needs a block the LSM does not hold leaves its
+/// version out; the core reads the block, and the next request finds it.
+#[must_use]
+pub fn serve(
+    sm: &RangeSm,
+    index: u64,
+    pending: u32,
+    read: &[(Vec<u8>, Hlc)],
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let limit = usize::try_from(pending).unwrap_or(usize::MAX);
+    let waiting = sm.embed_pending(index, limit).into_iter().map(|(version, document, next)| {
+        let retired = match next {
+            0 => sm.derived_bytes_before(index, &document, version).ok().flatten(),
+            _ => Some(0),
+        };
+        DerivedRow::Pending { document, version, next, retired }
+    });
+    let stored = read.iter().filter_map(|(document, version)| {
+        // The outer `None`: a block not in memory; the inner one: the version waits or has nothing.
+        let passages = sm.stored_passages(index, document, *version).ok()???;
+        Some(DerivedRow::Stored { document: document.clone(), version: *version, passages })
+    });
+    waiting.chain(stored).map(|r| r.encode()).collect()
+}
+
+/// Starts the node's embedding leader over `backend` on `shard`, in the background's group; `None` when no engine
+/// runs.
+pub fn spawn(backend: ServerBackend, shard: u32) -> Option<Task> {
+    spawn_background(shard, Box::new(move |stop: &TaskStop| run(backend, stop)))
+}
+
+fn run(mut backend: ServerBackend, stop: &TaskStop) {
+    let mut leader = EmbedLeader::new(QUEUE_BYTES);
+    while !stop.stopped() {
+        backend.set_deadline(Some(backend.now_micros() / 1000 + PASS_LIMIT_MS));
+        // A pass that fails (a range without a leader, the provider down) goes again at the next one.
+        pass(&mut backend, &mut leader);
+        backend.set_deadline(None);
+        backend.end_operation();
+        stop.pause(PASS_EVERY);
+    }
+}
+
+/// One pass over every index with derived writes.
+pub fn pass(backend: &mut ServerBackend, leader: &mut EmbedLeader) {
+    let indexes = backend.embed_indexes();
+    for (id, index) in indexes.iter() {
+        if let Err(e) = embed_index(backend, leader, id, index) {
+            crate::log::defer(crate::log::Pending {
+                id: 0,
+                msg: "the embedding leader left an index for its next pass".to_owned(),
+                attr: format!("{{\"index\":{id},\"why\":{:?}}}", e.errmsg),
+            });
+        }
+    }
+}
+
+/// The documents of the versions `from` on of `[start, end)`, by key and version: `None` for a deletion.
+fn documents(
+    backend: &mut ServerBackend,
+    (start, end): (&[u8], &[u8]),
+    from: Hlc,
+) -> Result<BTreeMap<(Vec<u8>, Hlc), Option<teseladb_bson::Document>>, CommandError> {
+    let batches = backend.range_changes(start, end, from, None)?;
+    let versions = batches.into_iter().flat_map(|b| b.rows).map(|r| Versioned {
+        key: r.key,
+        ts: r.ts,
+        value: r.value,
+    });
+    let found = changes(versions).map_err(|e| {
+        CommandError::new(INTERNAL_ERROR, format!("the embedding leader read a bad meta: {e:?}"))
+    })?;
+    let mut out = BTreeMap::new();
+    for c in found {
+        let doc = match c.doc {
+            Some(bytes) => {
+                Some(teseladb_bson::Document::from(teseladb_bson::RawDoc::from_bytes(&bytes)?))
+            }
+            None => None,
+        };
+        out.insert((c.event.key, c.event.ts), doc);
+    }
+    Ok(out)
+}
+
+/// The mark just below `t`.
+fn below(t: Hlc) -> Hlc {
+    match (t.physical, t.logical) {
+        (0, 0) => t,
+        (p, 0) => Hlc { physical: p - 1, logical: u32::MAX },
+        (p, l) => Hlc { physical: p, logical: l - 1 },
+    }
+}
+
+/// The texts of `doc` in the automatic embedding fields at `paths`, in their order; none for a deletion.
+fn texts_of(doc: Option<&teseladb_bson::Document>, paths: &[String]) -> Vec<FieldText> {
+    let Some(doc) = doc else { return Vec::new() };
+    paths.iter().map(|p| FieldText::whole(field_text(doc, p).unwrap_or_default())).collect()
+}
+
+/// Brings index `id` up to the versions its ranges wait for.
+fn embed_index(
+    backend: &mut ServerBackend,
+    leader: &mut EmbedLeader,
+    id: u64,
+    index: &EmbedIndex,
+) -> Result<(), CommandError> {
+    let start = teseladb_keys::space::KeyBuilder::collection_start(index.tenant, index.collection);
+    let end = teseladb_keys::space::KeyBuilder::collection_end(index.tenant, index.collection);
+    let span = (start.as_bytes(), end.as_bytes());
+    let rows = backend.derived_rows(span, id, PENDING_PER_RANGE, &[])?;
+    let pending: Vec<_> = rows
+        .into_iter()
+        .filter_map(|r| match r {
+            DerivedRow::Pending { document, version, next, retired } => {
+                Some((document, version, next, retired))
+            }
+            DerivedRow::Stored { .. } => None,
+        })
+        .collect();
+    let Some(oldest) = pending.iter().map(|p| p.1).min() else { return Ok(()) };
+    let docs = documents(backend, span, below(oldest))?;
+    let def = index.read().map_err(|e| CommandError::new(INTERNAL_ERROR, e))?;
+    let paths: Vec<String> = def
+        .fields
+        .iter()
+        .filter_map(|f| match f {
+            VectorField::AutoEmbed(a) => Some(a.source.clone()),
+            _ => None,
+        })
+        .collect();
+    let committed: Vec<Committed> = pending
+        .into_iter()
+        .filter_map(|(document, version, next, retired)| {
+            // A version the changes do not reach yet, or whose retired bytes the range has not read, waits.
+            let doc = docs.get(&(document.clone(), version))?;
+            let fields = texts_of(doc.as_ref(), &paths);
+            Some(Committed { document, version, fields, successor: None, next, retired: retired? })
+        })
+        .collect();
+    let qid = QueueId { index: id, range: 0 };
+    let shape = Shape { definition: index.definition, dims: index.dims };
+    let zero = Hlc { physical: 0, logical: 0 };
+    leader.assume(qid, shape, zero, zero, committed);
+    let done = propose_all(backend, leader, qid, index);
+    leader.lose(qid);
+    done
+}
+
+/// Proposes the orders of every version the queue `qid` holds, batch by batch.
+fn propose_all(
+    backend: &mut ServerBackend,
+    leader: &mut EmbedLeader,
+    qid: QueueId,
+    index: &EmbedIndex,
+) -> Result<(), CommandError> {
+    loop {
+        let batch = leader.next_batch(qid, BATCH);
+        if batch.requests.is_empty() && batch.settled.is_empty() {
+            return Ok(());
+        }
+        for order in &batch.settled {
+            backend.derived_order(&order.header.document, order.encode())?;
+            leader.proposed(qid, &order.header.document, order.header.version);
+        }
+        if batch.requests.is_empty() {
+            continue;
+        }
+        let outcome = embed_texts(backend, index, batch.texts())?;
+        let orders = leader.orders(qid, &batch, &outcome).map_err(|e| {
+            CommandError::new(
+                EMBEDDING_PROVIDER_UNAVAILABLE,
+                format!("embedding model {}: {e}", index.model),
+            )
+        })?;
+        for order in orders {
+            backend.derived_order(&order.header.document, order.encode())?;
+        }
+        for p in &batch.requests {
+            leader.proposed(qid, &p.document, p.version);
+        }
+    }
+}
+
+/// The provider's answer for `texts` of `index`, in document mode with the provider's `indexingKey`.
+fn embed_texts(
+    backend: &mut ServerBackend,
+    index: &EmbedIndex,
+    texts: Vec<String>,
+) -> Result<Outcome, CommandError> {
+    let view = backend.embed_models()?;
+    let Some(config) = view.providers.with_model(index.tenant, &index.model) else {
+        return Err(CommandError::new(
+            EMBEDDING_PROVIDER_UNAVAILABLE,
+            format!("embedding model {} has no provider in its tenant", index.model),
+        ));
+    };
+    let ask = ProviderAsk {
+        tenant: index.tenant,
+        config,
+        model: &index.model,
+        dimensions: u32::try_from(index.dims).unwrap_or(0),
+        mode: Mode::Document,
+    };
+    let rings = backend.provider_rings();
+    let keys = rings.as_ref().map(|r| &r.keys);
+    let deadline = Some(Duration::from_millis(u64::from(config.timeout_ms)));
+    Ok(match crate::embed_provider::embed(keys, &ask, texts, deadline) {
+        Ok(results) => Outcome::Embedded { results, tokens: 0 },
+        Err(e) => Outcome::Failed(e),
+    })
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    /// A row reads back as it was written, and a value with bytes past it is none.
+    #[test]
+    fn a_row_reads_back_as_written() {
+        let v = Hlc { physical: 7, logical: 2 };
+        let rows = [
+            DerivedRow::Pending { document: vec![1], version: v, next: 0, retired: Some(40) },
+            DerivedRow::Pending { document: vec![2], version: v, next: 3, retired: None },
+            DerivedRow::Stored {
+                document: vec![3],
+                version: v,
+                passages: vec![Passage { ordinal: 0, start: 0, end: 4, vector: vec![0.5, -1.0] }],
+            },
+        ];
+        for row in rows {
+            let (key, mut value) = row.encode();
+            assert_eq!(DerivedRow::decode(key.clone(), &value), Some(row));
+            value.push(0);
+            assert_eq!(DerivedRow::decode(key, &value), None);
+        }
+        assert_eq!(below(v), Hlc { physical: 7, logical: 1 });
+        assert_eq!(below(Hlc { physical: 7, logical: 0 }), Hlc { physical: 6, logical: u32::MAX });
+    }
+}

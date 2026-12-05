@@ -692,6 +692,11 @@ impl ClientListener {
         let builder = crate::search_builder::spawn(backend, shared.clone(), shard(3 + RESOLVERS))
             .ok_or_else(gone)?;
         self.tasks.push(builder);
+        // The embedding leader of the ranges this node leads (026 FR-065), in the background too.
+        let backend = ServerBackend::new(h.clone(), seed(u64::MAX - 3)).with_diag(diag.clone());
+        let embedder =
+            crate::embed_driver::spawn(backend, shard(4 + RESOLVERS)).ok_or_else(gone)?;
+        self.tasks.push(embedder);
         // The sessions' keeper.
         let keeper = Keeper {
             handle: h.clone(),

@@ -154,6 +154,9 @@ pub(crate) struct Derived {
     marks: BTreeMap<u64, Hlc>,
     /// What the indexer has not taken yet.
     deliveries: Vec<Queued>,
+    /// The host reads the vectors back from the derived space by version
+    /// ([`RangeSm::stored_passages`]) and takes no deliveries: none is queued.
+    reads_back: bool,
 }
 
 /// A version whose last order applied, before the indexer takes it.
@@ -338,6 +341,54 @@ impl RangeSm {
         self.derived.catalog = Some(catalog);
     }
 
+    /// The host reads the vectors of each version back from the derived space
+    /// ([`RangeSm::stored_passages`]) instead of taking them from [`RangeSm::take_derived`]: the
+    /// range queues no delivery.
+    pub fn set_reads_back(&mut self, reads_back: bool) {
+        self.derived.reads_back = reads_back;
+        if reads_back {
+            self.derived.deliveries.clear();
+        }
+    }
+
+    /// Up to `limit` versions of `index` waiting for their order, oldest first, each with its
+    /// document and the next ordinal it waits for: what the embedding leader asks for.
+    pub fn embed_pending(&self, index: u64, limit: usize) -> Vec<(Hlc, Vec<u8>, u32)> {
+        let Some(pending) = self.derived.pending.get(&index) else { return Vec::new() };
+        let each = |((v, d), t): (&Waiting, &Track)| (*v, d.clone(), t.next);
+        pending.iter().take(limit).map(each).collect()
+    }
+
+    /// [`RangeSm::derived_bytes_before_reading`] with what the LSM holds in memory: `None` when a
+    /// block it needs is not there, whose read is queued for the core's I/O.
+    ///
+    /// # Errors
+    ///
+    /// The LSM failed.
+    pub fn derived_bytes_before(
+        &self,
+        index: u64,
+        document: &[u8],
+        version: Hlc,
+    ) -> Result<Option<u64>, DerivedReadError> {
+        self.derived_bytes_before_with(index, document, version, &mut |_| false)
+    }
+
+    /// [`RangeSm::stored_passages_reading`] with what the LSM holds in memory: `None` when a block
+    /// it needs is not there, whose read is queued for the core's I/O.
+    ///
+    /// # Errors
+    ///
+    /// The LSM failed, or a stored value is not one an order writes.
+    pub fn stored_passages(
+        &self,
+        index: u64,
+        document: &[u8],
+        version: Hlc,
+    ) -> Result<Option<Option<Vec<Passage>>>, DerivedReadError> {
+        self.stored_passages_with(index, document, version, &mut |_| false)
+    }
+
     /// The embedding mark of `index` in the range (026 FR-044): just below its oldest version
     /// that lacks its order, or the range's last mark when none does.
     pub fn embed_mark(&self, index: u64) -> Hlc {
@@ -447,6 +498,22 @@ impl RangeSm {
         version: Hlc,
         disk: &mut dyn teseladb_raftlog::Disk,
     ) -> Result<Option<Vec<Passage>>, DerivedReadError> {
+        let mut wait = |lsm: &RefCell<Lsm>| {
+            lsm.borrow_mut().run_io(disk, teseladb_types::Nanos::ZERO);
+            true
+        };
+        let read = self.stored_passages_with(index, document, version, &mut wait)?;
+        Ok(read.flatten())
+    }
+
+    /// The stored passages of a version, reading with `wait`: `None` once `wait` says not to go on.
+    fn stored_passages_with(
+        &self,
+        index: u64,
+        document: &[u8],
+        version: Hlc,
+        wait: &mut dyn FnMut(&RefCell<Lsm>) -> bool,
+    ) -> Result<Option<Option<Vec<Passage>>>, DerivedReadError> {
         /// Copies a read follows at most: a copy names a version with its own vectors, and one
         /// more hop covers a copy of a copy the leader proposed before the first one applied.
         const MAX_HOPS: usize = 4;
@@ -456,25 +523,22 @@ impl RangeSm {
                 .get(&index)
                 .is_some_and(|p| p.contains_key(&(v, document.to_vec())))
         };
-        let mut wait = |lsm: &RefCell<Lsm>| {
-            lsm.borrow_mut().run_io(disk, teseladb_types::Nanos::ZERO);
-            true
-        };
         let mut at = version;
         for _ in 0..MAX_HOPS {
             if waits(at) {
-                return Ok(None);
+                return Ok(Some(None));
             }
             let key = |o| KeyBuilder::derived(index, document, at, o).as_bytes().to_vec();
             let span = (key(0), key(u32::MAX));
-            let pairs = scan_local(&self.lsm, span, &mut wait)
-                .map_err(DerivedReadError::Lsm)?
-                .unwrap_or_default();
-            let Some((first_key, first)) = pairs.first() else { return Ok(None) };
+            let Some(pairs) = scan_local(&self.lsm, span, wait).map_err(DerivedReadError::Lsm)?
+            else {
+                return Ok(None);
+            };
+            let Some((first_key, first)) = pairs.first() else { return Ok(Some(None)) };
             match first.get(1).copied() {
                 Some(CONTENT_PASSAGES) => {
                     let passages = pairs.iter().map(|(k, v)| passage_of(k, v));
-                    return passages.collect::<Result<Vec<_>, _>>().map(Some);
+                    return passages.collect::<Result<Vec<_>, _>>().map(|p| Some(Some(p)));
                 }
                 Some(CONTENT_COPY) => {
                     at = first
@@ -482,11 +546,11 @@ impl RangeSm {
                         .and_then(decode_hlc)
                         .ok_or_else(|| DerivedReadError::Stored(first_key.clone()))?;
                 }
-                Some(CONTENT_NONE | CONTENT_TERMS) => return Ok(Some(Vec::new())),
+                Some(CONTENT_NONE | CONTENT_TERMS) => return Ok(Some(Some(Vec::new()))),
                 _ => return Err(DerivedReadError::Stored(first_key.clone())),
             }
         }
-        Ok(None)
+        Ok(Some(None))
     }
 
     /// The bytes the stored derived writes of `index` take for the newest version of `document`
@@ -503,15 +567,27 @@ impl RangeSm {
         version: Hlc,
         disk: &mut dyn teseladb_raftlog::Disk,
     ) -> Result<u64, DerivedReadError> {
-        let key = |v, o| KeyBuilder::derived(index, document, v, o).as_bytes().to_vec();
-        let span = (key(Hlc { physical: 0, logical: 0 }, 0), key(version, 0));
         let mut wait = |lsm: &RefCell<Lsm>| {
             lsm.borrow_mut().run_io(disk, teseladb_types::Nanos::ZERO);
             true
         };
-        let pairs = scan_local(&self.lsm, span, &mut wait)
-            .map_err(DerivedReadError::Lsm)?
-            .unwrap_or_default();
+        let read = self.derived_bytes_before_with(index, document, version, &mut wait)?;
+        Ok(read.unwrap_or_default())
+    }
+
+    /// The retired bytes of `version`, reading with `wait`: `None` once `wait` says not to go on.
+    fn derived_bytes_before_with(
+        &self,
+        index: u64,
+        document: &[u8],
+        version: Hlc,
+        wait: &mut dyn FnMut(&RefCell<Lsm>) -> bool,
+    ) -> Result<Option<u64>, DerivedReadError> {
+        let key = |v, o| KeyBuilder::derived(index, document, v, o).as_bytes().to_vec();
+        let span = (key(Hlc { physical: 0, logical: 0 }, 0), key(version, 0));
+        let Some(pairs) = scan_local(&self.lsm, span, wait).map_err(DerivedReadError::Lsm)? else {
+            return Ok(None);
+        };
         // The span also holds the derived writes of documents whose key starts with this one's.
         let mut newest: Option<(Hlc, u64)> = None;
         for (k, v) in &pairs {
@@ -526,7 +602,7 @@ impl RangeSm {
                 _ => Some((d.version, size)),
             };
         }
-        Ok(newest.map_or(0, |(_, bytes)| bytes))
+        Ok(Some(newest.map_or(0, |(_, bytes)| bytes)))
     }
 
     /// `DerivedWrite` (026 FR-065): applies the order of `body` by the rules of the contract.
@@ -699,6 +775,10 @@ impl RangeSm {
             Content::Passages(_) | Content::Terms(_) => w.first,
             Content::Copy(_) | Content::NoVector(_) => 0,
         };
+        if self.derived.reads_back {
+            // The host reads the stored derived writes back by version (`stored_passages`).
+            return;
+        }
         let delivery = Delivery { index: w.header.index, document, version, delivered };
         self.derived.deliveries.push(Queued { delivery, earlier });
     }

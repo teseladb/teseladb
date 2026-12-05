@@ -46,6 +46,20 @@ pub enum RemoteReq {
         /// Its evaluation, when the connection's thread prepared it.
         prepared: Ahead,
     },
+    /// The derived writes of search index `index` in the range, from its leader's state machine
+    /// (026 FR-065): up to `pending` versions waiting for their order, listed only when `asker`
+    /// is the leader's own node (its embedding leader), and the stored passages of the versions
+    /// of `read`. The answer is [`RemoteReply::Rows`] ([`crate::embed_driver`]).
+    Derived {
+        /// The index's identifier in the derived writes.
+        index: u64,
+        /// The node that asks.
+        asker: NodeId,
+        /// Most waiting versions to list.
+        pending: u32,
+        /// The versions whose stored passages to read: their documents and marks.
+        read: Vec<(Vec<u8>, Hlc)>,
+    },
     /// A scan of `[start, end)` of at most `limit` documents.
     Scan {
         /// First key.
@@ -386,6 +400,8 @@ const ARCHIVE_STATE: u8 = 23;
 /// and only a SQL statement with a read preference other than `primary` sends it.
 const FOLLOWER_SCAN_AT: u8 = 24;
 const FOLLOWER_SCAN_AT_BACK: u8 = 25;
+/// The embedding leader's read of a range's derived writes (026 FR-065).
+const DERIVED: u8 = 26;
 
 fn put_hlc(e: &mut Encoder, ts: Hlc) {
     e.u64(ts.physical).u32(ts.logical);
@@ -603,6 +619,13 @@ impl RemoteReq {
                 }
                 put_wc(&mut e, *wc);
             }
+            RemoteReq::Derived { index, asker, pending, read } => {
+                e.u8(DERIVED).u64(*index).u64(asker.0).u32(*pending).var(read.len() as u64);
+                for (document, version) in read {
+                    e.bytes(document);
+                    put_mark(&mut e, *version);
+                }
+            }
             RemoteReq::Lookup { keys, concern, filter } => {
                 e.u8(LOOKUP).var(keys.len() as u64);
                 for k in keys {
@@ -752,6 +775,18 @@ impl RemoteReq {
                     entries.push(EntryId { term: d.u64()?, index: d.u64()? });
                 }
                 RemoteReq::Barrier { entries, wc: get_wc(&mut d)? }
+            }
+            DERIVED => {
+                let (index, asker, pending) = (d.u64()?, NodeId(d.u64()?), d.u32()?);
+                let n = d.var()?;
+                // Each version takes 13 bytes at least: a count above what is left is not one.
+                if n > d.remaining() as u64 / 13 {
+                    return Err(DecodeError::InvalidValue { offset: at });
+                }
+                let read = (0..n)
+                    .map(|_| Ok((d.bytes()?.to_vec(), get_mark(&mut d)?)))
+                    .collect::<Result<_, DecodeError>>()?;
+                RemoteReq::Derived { index, asker, pending, read }
             }
             LOOKUP => {
                 let n = d.var()?;
