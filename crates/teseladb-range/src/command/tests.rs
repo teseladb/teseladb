@@ -43,7 +43,16 @@ impl EmbedCatalog for Catalog {
             out.push(INDEX);
         }
     }
+
+    fn indexes_of(&self, _key: &[u8], out: &mut Vec<u64>) {
+        if self.shape.is_some() {
+            out.push(INDEX);
+        }
+    }
 }
+
+/// A stored value whose field gives no text: a version that needs no order.
+const PLAIN_TYPE: u8 = 2;
 
 struct Replica {
     disk: MemDisk,
@@ -75,10 +84,27 @@ impl Replica {
 
     /// Writes a version of document `key` at `at`.
     fn write(&mut self, key: &[u8], at: Hlc) {
-        let put = Put { key: key.to_vec(), value_type: DOCUMENT_TYPE, value: b"text".to_vec() };
+        self.write_typed(key, DOCUMENT_TYPE, at);
+    }
+
+    /// Writes a version of document `key` of `value_type` at `at`.
+    fn write_typed(&mut self, key: &[u8], value_type: u8, at: Hlc) {
+        let put = Put { key: key.to_vec(), value_type, value: b"text".to_vec() };
         let c = Command::Write {
             puts: vec![put],
             deletes: vec![],
+            dedup: None,
+            live_delta: 0,
+            docs: None,
+        };
+        assert_eq!(self.apply(at, &c), RangeOutput::Applied { ts: at });
+    }
+
+    /// Deletes document `key` at `at`.
+    fn delete(&mut self, key: &[u8], at: Hlc) {
+        let c = Command::Write {
+            puts: vec![],
+            deletes: vec![key.to_vec()],
             dedup: None,
             live_delta: 0,
             docs: None,
@@ -147,7 +173,7 @@ fn a_committed_version_reaches_the_indexer_with_its_version_also_once_replaced()
     // The order of the version the second one already replaced applies all the same.
     let out = r.derived(ts(30), &vectors(b"\x01b", ts(10), &[0], true));
     assert_eq!(out, RangeOutput::Applied { ts: ts(30) });
-    let got = r.sm.take_derived();
+    let got = r.sm.take_derived().unwrap();
     assert_eq!(
         got,
         vec![Delivery {
@@ -172,7 +198,7 @@ fn a_duplicate_changes_nothing() {
     r.take_and_forget();
     let again = r.derived(ts(21), &vectors(b"\x01b", ts(10), &[0], true));
     assert_eq!(again, RangeOutput::DerivedDiscarded);
-    assert_eq!(r.sm.take_derived(), vec![]);
+    assert_eq!(r.sm.take_derived().unwrap(), vec![]);
     assert_eq!(r.sm.embed_mark(INDEX), ts(20));
 }
 
@@ -183,7 +209,7 @@ fn an_order_before_the_one_of_an_earlier_version_applies_and_the_mark_waits() {
     r.write(b"\x01c", ts(11));
     let out = r.derived(ts(20), &vectors(b"\x01c", ts(11), &[0], true));
     assert_eq!(out, RangeOutput::Applied { ts: ts(20) });
-    assert_eq!(r.sm.take_derived().len(), 1);
+    assert_eq!(r.sm.take_derived().unwrap().len(), 1);
     assert_eq!(r.sm.embed_mark(INDEX), below(ts(10)), "the first version still lacks its order");
     r.derived(ts(21), &vectors(b"\x01b", ts(10), &[0], true));
     assert_eq!(r.sm.embed_mark(INDEX), ts(21));
@@ -194,13 +220,17 @@ fn the_chunks_of_a_version_deliver_nothing_until_the_last() {
     let mut r = Replica::new();
     r.write(b"\x01b", ts(10));
     r.derived(ts(20), &vectors(b"\x01b", ts(10), &[0, 1], false));
-    assert_eq!(r.sm.take_derived(), vec![], "a chunk that is not the last delivers nothing");
+    assert_eq!(
+        r.sm.take_derived().unwrap(),
+        vec![],
+        "a chunk that is not the last delivers nothing"
+    );
     assert_eq!(r.sm.embed_mark(INDEX), below(ts(10)));
     // The same chunk again is a duplicate.
     let again = r.derived(ts(21), &vectors(b"\x01b", ts(10), &[0, 1], false));
     assert_eq!(again, RangeOutput::DerivedDiscarded);
     r.derived(ts(22), &vectors(b"\x01b", ts(10), &[2], true));
-    let got = r.sm.take_derived();
+    let got = r.sm.take_derived().unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].delivered, Delivered::Passages(vec![passage(0), passage(1), passage(2)]));
     assert_eq!(r.sm.embed_mark(INDEX), ts(22));
@@ -214,13 +244,13 @@ fn a_copy_without_its_origin_is_discarded() {
     // The origin has no vectors applied yet.
     let copy = DerivedWrite::copy(header(b"\x01b", ts(20)), ts(10));
     assert_eq!(r.derived(ts(30), &copy), RangeOutput::DerivedDiscarded);
-    assert_eq!(r.sm.take_derived(), vec![]);
+    assert_eq!(r.sm.take_derived().unwrap(), vec![]);
     // Once the origin has them, the copy applies and hands the origin's version to the indexer.
     r.derived(ts(31), &vectors(b"\x01b", ts(10), &[0], true));
     r.take_and_forget();
     let copy = DerivedWrite::copy(header(b"\x01b", ts(20)), ts(10));
     assert_eq!(r.derived(ts(32), &copy), RangeOutput::Applied { ts: ts(32) });
-    let got = r.sm.take_derived();
+    let got = r.sm.take_derived().unwrap();
     assert_eq!(got[0].version, ts(20));
     assert_eq!(got[0].delivered, Delivered::Copy(ts(10)));
     assert_eq!(r.sm.embed_mark(INDEX), ts(32));
@@ -236,7 +266,7 @@ fn an_order_of_a_dropped_index_or_of_another_definition_is_discarded() {
     let mut unknown = vectors(b"\x01b", ts(10), &[0], true);
     unknown.header.index = INDEX + 1;
     assert_eq!(r.derived(ts(21), &unknown), RangeOutput::DerivedDiscarded);
-    assert_eq!(r.sm.take_derived(), vec![]);
+    assert_eq!(r.sm.take_derived().unwrap(), vec![]);
 
     let mut dropped = Replica::with(None);
     let out = dropped.derived(ts(20), &vectors(b"\x01b", ts(10), &[0], true));
@@ -249,7 +279,7 @@ fn a_no_vector_order_keeps_its_reason_and_moves_the_mark() {
     r.write(b"\x01b", ts(10));
     let none = DerivedWrite::no_vector(header(b"\x01b", ts(10)), Reason::Rejected);
     assert_eq!(r.derived(ts(20), &none), RangeOutput::Applied { ts: ts(20) });
-    let got = r.sm.take_derived();
+    let got = r.sm.take_derived().unwrap();
     assert_eq!(got[0].delivered, Delivered::NoVector(Reason::Rejected));
     assert_eq!(r.sm.embed_mark(INDEX), ts(20));
     let key = teseladb_keys::KeyBuilder::derived(INDEX, b"\x01b", ts(10), 0);
@@ -391,6 +421,50 @@ fn a_successor_applied_first_retires_its_predecessor_when_the_mark_passes_it() {
     assert!(s.get(old.as_bytes()).is_none());
 }
 
+/// 026 T172 (FR-066): a deletion needs no order; once the mark passes it, the derived writes of
+/// the version it replaced retire.
+#[test]
+fn a_deletion_retires_the_derived_writes_of_the_version_it_replaced() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    r.derived(ts(20), &vectors(b"\x01b", ts(10), &[0], true));
+    let old = teseladb_keys::KeyBuilder::derived(INDEX, b"\x01b", ts(10), 0);
+    r.delete(b"\x01b", ts(30));
+    assert!(r.get(old.as_bytes()).is_none(), "nothing waits: retired with the deletion");
+    assert!(r.get_at(old.as_bytes(), ts(29)).is_some(), "an older read still sees it");
+    assert_eq!(r.sm.embed_mark(INDEX), ts(30));
+}
+
+/// A version without text needs no order either; while the version it replaced waits for its
+/// own, its derived writes retire when the mark passes the replacement, also across a restart.
+#[test]
+fn a_version_without_text_retires_its_predecessor_once_the_mark_passes_it() {
+    for restart in [false, true] {
+        let mut r = Replica::new();
+        r.write(b"\x01b", ts(10));
+        r.write_typed(b"\x01b", PLAIN_TYPE, ts(20));
+        if restart {
+            let Replica { mut disk, lsm, .. } = r;
+            lsm.borrow_mut().flush();
+            lsm.borrow_mut().run_io(&mut disk, Nanos::ZERO);
+            let mut sm =
+                RangeSm::open(G, START.to_vec(), END.to_vec(), lsm.clone(), &mut disk).unwrap();
+            let shape = Some(IndexShape { definition: DEFINITION, dims: DIMS });
+            sm.set_embed_catalog(Rc::new(Catalog { shape }));
+            r = Replica { disk, lsm, sm, index: 2 };
+        }
+        r.derived(ts(30), &vectors(b"\x01b", ts(10), &[0], true));
+        let old = teseladb_keys::KeyBuilder::derived(INDEX, b"\x01b", ts(10), 0);
+        assert!(r.get(old.as_bytes()).is_none(), "restart {restart}: retired");
+        assert_eq!(r.sm.embed_mark(INDEX), ts(30));
+        assert_eq!(
+            r.sm.take_derived().unwrap().len(),
+            1,
+            "restart {restart}: delivered all the same"
+        );
+    }
+}
+
 /// Splits `r` at `\x01m` into range 8 and opens the right half with the same catalog.
 fn split_in_two(r: &mut Replica, at: Hlc) -> RangeSm {
     let split =
@@ -445,6 +519,36 @@ fn a_merge_carries_the_right_ranges_halfway_versions_with_their_next_ordinal() {
     let rest = r.derived(ts(17), &vectors(b"\x01n", ts(11), &[2], true));
     assert_eq!(rest, RangeOutput::Applied { ts: ts(17) });
     assert_eq!(r.sm.embed_mark(INDEX), ts(17));
+    // The chunk the right range applied reaches the indexer with the last one.
+    let got = r.sm.take_derived_reading(&mut r.disk).unwrap();
+    let all = Delivered::Passages(vec![passage(0), passage(1), passage(2)]);
+    let of_n: Vec<_> =
+        got.iter().filter(|d| d.document == b"\x01n").map(|d| &d.delivered).collect();
+    assert_eq!(of_n, vec![&all]);
+}
+
+/// The chunks of a version applied before a restart reach the indexer with its last chunk: the
+/// range reads them back from the derived space.
+#[test]
+fn the_chunks_applied_before_a_restart_reach_the_indexer_with_the_last() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    r.derived(ts(20), &vectors(b"\x01b", ts(10), &[0, 1], false));
+    let Replica { mut disk, lsm, .. } = r;
+    lsm.borrow_mut().flush();
+    lsm.borrow_mut().run_io(&mut disk, Nanos::ZERO);
+    drop(lsm);
+    let cfg = LsmConfig { dir: "core-00/lsm".into(), ..LsmConfig::default() };
+    let lsm = Rc::new(RefCell::new(Lsm::recover(&cfg, &mut disk).unwrap().0));
+    let mut sm = RangeSm::open(G, START.to_vec(), END.to_vec(), lsm.clone(), &mut disk).unwrap();
+    let shape = Some(IndexShape { definition: DEFINITION, dims: DIMS });
+    sm.set_embed_catalog(Rc::new(Catalog { shape }));
+    let mut r = Replica { disk, lsm, sm, index: 2 };
+    r.derived(ts(21), &vectors(b"\x01b", ts(10), &[2], true));
+    let got = r.sm.take_derived_reading(&mut r.disk).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].delivered, Delivered::Passages(vec![passage(0), passage(1), passage(2)]));
+    assert_eq!(r.sm.take_derived().unwrap(), vec![], "delivered once");
 }
 
 #[test]
@@ -492,6 +596,6 @@ fn a_derived_write_is_a_command_of_format_9() {
 
 impl Replica {
     fn take_and_forget(&mut self) {
-        let _ = self.sm.take_derived();
+        self.sm.take_derived().unwrap();
     }
 }

@@ -18,6 +18,11 @@
 //!
 //! The vectors of a version reach the indexer with their version once its last chunk applies
 //! ([`RangeSm::take_derived`]).
+//!
+//! A version that needs no order (a deletion, or one without text in the index's fields) of a
+//! document of an index's collection still retires the derived writes of the versions before it
+//! once the mark passes it: at once when nothing older waits, or under local key `13` with
+//! [`RETIRING`] until then. A range with no index of levels 2 and 3 writes nothing more.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,7 +51,7 @@ const PENDING: u8 = 0x13;
 /// mark does, the derived writes of the versions it replaced retire (026 FR-066).
 const RETIRING: u32 = u32::MAX;
 /// [`RETIRING`] as the stored value of its local key.
-const RETIRING_VALUE: [u8; 4] = RETIRING.to_be_bytes();
+pub(super) const RETIRING_VALUE: [u8; 4] = RETIRING.to_be_bytes();
 
 /// The first byte of a derived write's stored value: under the data spaces the first byte of a
 /// value is its type, and no other value of the storage takes this one.
@@ -67,6 +72,9 @@ pub trait EmbedCatalog {
     fn shape(&self, index: u64) -> Option<IndexShape>;
     /// Adds to `out` the indexes that need a vector for this version of `key`.
     fn embeds(&self, key: &[u8], value_type: u8, value: &[u8], out: &mut Vec<u64>);
+    /// Adds to `out` the indexes of levels 2 and 3 over the collection of document `key`, whose
+    /// derived writes a version of `key` may have; none for a key that is not a document's.
+    fn indexes_of(&self, key: &[u8], out: &mut Vec<u64>);
 }
 
 /// What a version hands to the indexer once its last order applied.
@@ -98,6 +106,9 @@ pub struct Delivery {
 /// A version waiting for its order: its mark and document.
 type Waiting = (Hlc, Vec<u8>);
 
+/// The documents of an entry, with their index, whose version needs no order.
+pub(super) type Replaced = Vec<(u64, Vec<u8>)>;
+
 /// What a range keeps of its derived writes.
 #[derive(Default)]
 pub(crate) struct Derived {
@@ -109,11 +120,40 @@ pub(crate) struct Derived {
     retiring: BTreeMap<u64, BTreeSet<Waiting>>,
     /// The indexes the range has a mark for.
     marks: BTreeMap<u64, Hlc>,
-    /// The passages of the chunks applied of versions whose last chunk has not come.
-    partial: BTreeMap<(u64, Waiting), Delivered>,
     /// What the indexer has not taken yet.
-    deliveries: Vec<Delivery>,
+    deliveries: Vec<Queued>,
 }
+
+/// A version whose last order applied, before the indexer takes it.
+struct Queued {
+    /// The version with the passages of its last order.
+    delivery: Delivery,
+    /// The ordinals before those of its last order, `0..earlier`: the earlier orders of the
+    /// version, which the range reads back from the derived space when the indexer takes it.
+    earlier: u32,
+}
+
+/// A derived write the range could not read back.
+#[derive(Debug)]
+pub enum DerivedReadError {
+    /// The LSM failed.
+    Lsm(LsmError),
+    /// A stored value that no order writes, under this key.
+    Stored(Vec<u8>),
+}
+
+impl std::fmt::Display for DerivedReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DerivedReadError::Lsm(e) => write!(f, "reading derived writes: {e}"),
+            DerivedReadError::Stored(k) => {
+                write!(f, "a derived write that no order writes: {k:x?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DerivedReadError {}
 
 /// The local key of a pending version.
 fn pending_key(range: GroupId, index: u64, version: Hlc, document: &[u8]) -> Vec<u8> {
@@ -198,24 +238,36 @@ impl Derived {
         Ok(Some(d))
     }
 
-    /// The local keys and values of the versions of `puts` that need an order, at `version`.
+    /// The local keys and values of the versions of `puts` that need an order, at `version`, and
+    /// the versions of `puts` and `deletes` that replace a document of an index without one: a
+    /// deletion, or a version without text in the index's fields (026 FR-066).
     pub(super) fn pending_writes<'a>(
         &self,
         range: GroupId,
         version: Hlc,
         puts: impl Iterator<Item = (&'a [u8], u8, &'a [u8])>,
-    ) -> Vec<(u64, Vec<u8>, Vec<u8>)> {
-        let Some(catalog) = &self.catalog else { return Vec::new() };
-        let mut out = Vec::new();
-        let mut indexes = Vec::new();
+        deletes: &[Vec<u8>],
+    ) -> (Vec<(u64, Vec<u8>, Vec<u8>)>, Replaced) {
+        let Some(catalog) = &self.catalog else { return (Vec::new(), Vec::new()) };
+        let (mut out, mut replaced) = (Vec::new(), Vec::new());
+        let (mut indexes, mut over) = (Vec::new(), Vec::new());
         for (key, value_type, value) in puts {
             indexes.clear();
+            over.clear();
             catalog.embeds(key, value_type, value, &mut indexes);
+            catalog.indexes_of(key, &mut over);
             for index in &indexes {
                 out.push((*index, key.to_vec(), pending_key(range, *index, version, key)));
             }
+            let plain = over.iter().filter(|i| !indexes.contains(i));
+            replaced.extend(plain.map(|i| (*i, key.to_vec())));
         }
-        out
+        for key in deletes {
+            over.clear();
+            catalog.indexes_of(key, &mut over);
+            replaced.extend(over.iter().map(|i| (*i, key.clone())));
+        }
+        (out, replaced)
     }
 
     /// Every version the range tracks with its index and its local key's value: the next ordinal
@@ -251,6 +303,46 @@ impl Derived {
 pub(super) const FIRST_ORDINAL: [u8; 4] = [0; 4];
 
 impl RangeSm {
+    /// Whether a version of `index` at `version` that needs no order waits for the mark: an older
+    /// version of the index still lacks its order.
+    fn replaced_waits(&self, index: u64, version: Hlc) -> bool {
+        self.derived
+            .pending
+            .get(&index)
+            .and_then(|p| p.keys().next())
+            .is_some_and(|(v, _)| *v < version)
+    }
+
+    /// The local keys, with [`RETIRING`] as value, of the versions of `replaced` at `version` that
+    /// wait for the mark to pass them before the versions they replaced retire.
+    pub(super) fn replaced_keys(&self, version: Hlc, replaced: &Replaced) -> Vec<Vec<u8>> {
+        replaced
+            .iter()
+            .filter(|(index, _)| self.replaced_waits(*index, version))
+            .map(|(index, document)| pending_key(self.range, *index, version, document))
+            .collect()
+    }
+
+    /// After the entry at `ctx` wrote [`RangeSm::replaced_keys`]: a version of `replaced` the mark
+    /// already passes retires the derived writes of the versions before it under a range tombstone
+    /// at once; any other one retires them when the mark passes it (026 FR-066).
+    pub(super) fn settle_replaced(
+        &mut self,
+        replaced: Replaced,
+        ctx: &ApplyCtx,
+    ) -> Result<(), ApplyError> {
+        for (index, document) in replaced {
+            let id = (ctx.ts, document);
+            match self.replaced_waits(index, ctx.ts) {
+                true => {
+                    self.derived.retiring.entry(index).or_default().insert(id);
+                }
+                false => self.retire_before(index, &[id], ctx)?,
+            }
+        }
+        Ok(())
+    }
+
     /// Sets the catalog the range asks which versions need an order and which indexes exist.
     pub fn set_embed_catalog(&mut self, catalog: Rc<dyn EmbedCatalog>) {
         self.derived.catalog = Some(catalog);
@@ -273,9 +365,80 @@ impl RangeSm {
         all.into_iter().collect()
     }
 
-    /// The vectors of the versions whose last order applied since the last call, for the indexer.
-    pub fn take_derived(&mut self) -> Vec<Delivery> {
-        std::mem::take(&mut self.derived.deliveries)
+    /// The vectors of the versions whose last order applied since the last call, for the indexer,
+    /// in the order they applied. The earlier orders of a version come from the derived space,
+    /// which keeps them across a restart or a merge; when one needs a block that is not in memory
+    /// the read is queued, and that version and the ones after it wait for the next call, once the
+    /// LSM's I/O has run.
+    pub fn take_derived(&mut self) -> Result<Vec<Delivery>, DerivedReadError> {
+        self.take_derived_with(&mut |_| false)
+    }
+
+    /// [`RangeSm::take_derived`] running the I/O its reads need on `disk`.
+    pub fn take_derived_reading(
+        &mut self,
+        disk: &mut dyn teseladb_raftlog::Disk,
+    ) -> Result<Vec<Delivery>, DerivedReadError> {
+        self.take_derived_with(&mut |lsm| {
+            lsm.borrow_mut().run_io(disk, teseladb_types::Nanos::ZERO);
+            true
+        })
+    }
+
+    fn take_derived_with(
+        &mut self,
+        wait: &mut dyn FnMut(&RefCell<Lsm>) -> bool,
+    ) -> Result<Vec<Delivery>, DerivedReadError> {
+        let mut out = Vec::new();
+        let mut queued = std::mem::take(&mut self.derived.deliveries).into_iter();
+        while let Some(q) = queued.next() {
+            match self.with_earlier(&q, wait) {
+                Ok(Some(delivery)) => out.push(delivery),
+                Ok(None) => {
+                    self.derived.deliveries = std::iter::once(q).chain(queued).collect();
+                    break;
+                }
+                Err(e) => {
+                    self.derived.deliveries = std::iter::once(q).chain(queued).collect();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The delivery of `q` with the passages of its version's earlier orders before its own;
+    /// `None` while a block they need is not in memory.
+    fn with_earlier(
+        &self,
+        q: &Queued,
+        wait: &mut dyn FnMut(&RefCell<Lsm>) -> bool,
+    ) -> Result<Option<Delivery>, DerivedReadError> {
+        let d = &q.delivery;
+        if q.earlier == 0 {
+            return Ok(Some(d.clone()));
+        }
+        let key = |o| KeyBuilder::derived(d.index, &d.document, d.version, o).as_bytes().to_vec();
+        let span = (key(0), key(q.earlier));
+        let Some(pairs) = scan_local(&self.lsm, span, wait).map_err(DerivedReadError::Lsm)? else {
+            return Ok(None);
+        };
+        let delivered = match &d.delivered {
+            Delivered::Passages(last) => {
+                let mut all =
+                    pairs.iter().map(|(k, v)| passage_of(k, v)).collect::<Result<Vec<_>, _>>()?;
+                all.extend(last.iter().cloned());
+                Delivered::Passages(all)
+            }
+            Delivered::Terms(last) => {
+                let mut all =
+                    pairs.iter().map(|(k, v)| terms_of(k, v)).collect::<Result<Vec<_>, _>>()?;
+                all.extend(last.iter().cloned());
+                Delivered::Terms(all)
+            }
+            other => other.clone(),
+        };
+        Ok(Some(Delivery { delivered, ..d.clone() }))
     }
 
     /// `DerivedWrite` (026 FR-065): applies the order of `body` by the rules of the contract.
@@ -407,29 +570,24 @@ impl RangeSm {
         Ok(())
     }
 
-    /// Keeps the chunk of `w` and, with its last one, hands the version to the indexer.
-    fn deliver(&mut self, w: &DerivedWrite, id: Waiting) {
-        let key = (w.header.index, id);
-        let delivered = match (&w.content, self.derived.partial.remove(&key)) {
-            (Content::Passages(p), Some(Delivered::Passages(mut before))) => {
-                before.extend(p.iter().cloned());
-                Delivered::Passages(before)
-            }
-            (Content::Terms(t), Some(Delivered::Terms(mut before))) => {
-                before.extend(t.iter().cloned());
-                Delivered::Terms(before)
-            }
-            (Content::Passages(p), _) => Delivered::Passages(p.clone()),
-            (Content::Terms(t), _) => Delivered::Terms(t.clone()),
-            (Content::Copy(from), _) => Delivered::Copy(*from),
-            (Content::NoVector(r), _) => Delivered::NoVector(*r),
-        };
+    /// With the last order of a version, queues the version for the indexer; its earlier orders
+    /// stay in the derived space only, and [`RangeSm::take_derived`] reads them back.
+    fn deliver(&mut self, w: &DerivedWrite, (version, document): Waiting) {
         if !w.last {
-            self.derived.partial.insert(key, delivered);
             return;
         }
-        let (index, (version, document)) = key;
-        self.derived.deliveries.push(Delivery { index, document, version, delivered });
+        let delivered = match &w.content {
+            Content::Passages(p) => Delivered::Passages(p.clone()),
+            Content::Terms(t) => Delivered::Terms(t.clone()),
+            Content::Copy(from) => Delivered::Copy(*from),
+            Content::NoVector(r) => Delivered::NoVector(*r),
+        };
+        let earlier = match &w.content {
+            Content::Passages(_) | Content::Terms(_) => w.first,
+            Content::Copy(_) | Content::NoVector(_) => 0,
+        };
+        let delivery = Delivery { index: w.header.index, document, version, delivered };
+        self.derived.deliveries.push(Queued { delivery, earlier });
     }
 
     /// The writes a split at `at` adds for the embedding (026 FR-044): the new range takes the
@@ -465,7 +623,6 @@ impl RangeSm {
         for retiring in self.derived.retiring.values_mut() {
             retiring.retain(|(_, document)| document.as_slice() < at);
         }
-        self.derived.partial.retain(|(_, (_, document)), _| document.as_slice() < at);
     }
 
     /// The embedding marks of the range, one per index it knows.
@@ -541,6 +698,52 @@ impl RangeSm {
     }
 }
 
+/// The ordinal of a derived write's key, its last four bytes, with the `start`, `end` and the rest
+/// of a stored value of content `content`.
+fn stored_parts<'v>(
+    key: &[u8],
+    value: &'v [u8],
+    content: u8,
+) -> Result<(u32, u32, u32, &'v [u8]), DerivedReadError> {
+    let bad = || DerivedReadError::Stored(key.to_vec());
+    let be = |b: Option<&[u8]>| b.and_then(|b| <[u8; 4]>::try_from(b).ok()).map(u32::from_be_bytes);
+    if value.get(..2) != Some(&[DERIVED_VALUE, content][..]) {
+        return Err(bad());
+    }
+    let ordinal = be(key.get(key.len().saturating_sub(4)..)).ok_or_else(bad)?;
+    let (start, end) =
+        (be(value.get(2..6)).ok_or_else(bad)?, be(value.get(6..10)).ok_or_else(bad)?);
+    Ok((ordinal, start, end, &value[10..]))
+}
+
+/// A passage with its vector as [`stored_values`] wrote it under `key`.
+fn passage_of(key: &[u8], value: &[u8]) -> Result<Passage, DerivedReadError> {
+    let (ordinal, start, end, rest) = stored_parts(key, value, CONTENT_PASSAGES)?;
+    let (floats, tail) = rest.as_chunks::<4>();
+    if !tail.is_empty() {
+        return Err(DerivedReadError::Stored(key.to_vec()));
+    }
+    let vector = floats.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    Ok(Passage { ordinal, start, end, vector })
+}
+
+/// A passage with its terms as [`stored_values`] wrote it under `key`.
+fn terms_of(key: &[u8], value: &[u8]) -> Result<TermPassage, DerivedReadError> {
+    let bad = || DerivedReadError::Stored(key.to_vec());
+    let (ordinal, start, end, mut rest) = stored_parts(key, value, CONTENT_TERMS)?;
+    let mut terms = Vec::new();
+    while !rest.is_empty() {
+        let len = rest.get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()).ok_or_else(bad)?;
+        let len = usize::try_from(u32::from_be_bytes(len)).map_err(|_| bad())?;
+        let term = rest.get(4..4 + len).ok_or_else(bad)?;
+        let term = String::from_utf8(term.to_vec()).map_err(|_| bad())?;
+        let weight = rest.get(4 + len..8 + len).and_then(|b| <[u8; 4]>::try_from(b).ok());
+        terms.push((term, f32::from_le_bytes(weight.ok_or_else(bad)?)));
+        rest = &rest[8 + len..];
+    }
+    Ok(TermPassage { ordinal, start, end, terms })
+}
+
 /// The ordinal and stored value of each key an order writes: one per passage, or ordinal 0 for a
 /// copy or «no vector». A value is [`DERIVED_VALUE`], the content byte and the content: a
 /// passage's `start` and `end` (u32, big-endian) and its vector or terms in little-endian.
@@ -575,5 +778,49 @@ fn stored_values(w: &DerivedWrite) -> Vec<(u32, Vec<u8>)> {
             vec![(0, [&[DERIVED_VALUE, CONTENT_COPY][..], &encode_hlc(*from)].concat())]
         }
         Content::NoVector(reason) => vec![(0, vec![DERIVED_VALUE, CONTENT_NONE, *reason as u8])],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header() -> Header {
+        let version = Hlc { physical: 10, logical: 0 };
+        Header { index: 1, definition: 1, document: b"\x01b".to_vec(), version, digest: [0; 32] }
+    }
+
+    fn key(ordinal: u32) -> Vec<u8> {
+        let h = header();
+        KeyBuilder::derived(h.index, &h.document, h.version, ordinal).as_bytes().to_vec()
+    }
+
+    #[test]
+    fn a_stored_passage_reads_back_as_written() {
+        let p = Passage { ordinal: 3, start: 5, end: 9, vector: vec![0.5, -1.0] };
+        let w = DerivedWrite {
+            header: header(),
+            first: 3,
+            last: true,
+            content: Content::Passages(vec![p.clone()]),
+        };
+        let (o, v) = &stored_values(&w)[0];
+        assert_eq!(passage_of(&key(*o), v).unwrap(), p);
+    }
+
+    #[test]
+    fn stored_terms_read_back_as_written() {
+        let terms = vec![("gato".to_owned(), 0.25), ("ñu".to_owned(), 2.0)];
+        let p = TermPassage { ordinal: 1, start: 0, end: 7, terms };
+        let w = DerivedWrite {
+            header: header(),
+            first: 1,
+            last: true,
+            content: Content::Terms(vec![p.clone()]),
+        };
+        let (o, v) = &stored_values(&w)[0];
+        assert_eq!(terms_of(&key(*o), v).unwrap(), p);
+        assert!(terms_of(&key(*o), &v[..v.len() - 1]).is_err(), "a value cut short");
+        assert!(passage_of(&key(*o), v).is_err(), "terms are not a passage with a vector");
     }
 }
