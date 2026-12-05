@@ -317,12 +317,7 @@ fn model_ready(c: &mut Client, name: &str) -> Result<Listed, String> {
                     Some(Value::String(o)) => o.clone(),
                     _ => String::new(),
                 };
-                let dimensions = match d.get("dimensions") {
-                    Some(Value::Int64(n)) => *n,
-                    Some(Value::Int32(n)) => i64::from(*n),
-                    _ => 0,
-                };
-                Some(Listed { origin, dimensions })
+                Some(Listed { origin })
             }
             _ => None,
         }))
@@ -330,10 +325,9 @@ fn model_ready(c: &mut Client, name: &str) -> Result<Listed, String> {
     found.map(|(listed, _)| listed).ok_or(format!("model {name} was not READY in time"))
 }
 
-/// What the catalog lists of a model: its origin with its revision, and its dimensions.
+/// What the catalog lists of a model: its origin with its revision.
 struct Listed {
     origin: String,
-    dimensions: i64,
 }
 
 fn insert(c: &mut Client, texts: &[String]) -> Result<(), String> {
@@ -373,15 +367,14 @@ fn index_status(c: &mut Client) -> Result<Option<String>, String> {
     }))
 }
 
-/// Creates the `autoEmbed` index of model `model`, of the model's `dimensions`, and waits until it is `READY`: the
-/// time it took.
-fn build(c: &mut Client, model: &str, dimensions: i64) -> Result<Duration, String> {
+/// Creates the `autoEmbed` index of model `model`, of the model's dimensions (the field names none), and waits until
+/// it is `READY`: the time it took.
+fn build(c: &mut Client, model: &str) -> Result<Duration, String> {
     let field = doc(vec![
         ("type", Value::from("autoEmbed")),
         ("path", Value::from(FIELD)),
         ("model", Value::from(model)),
         ("modality", Value::from("text")),
-        ("numDimensions", Value::Int64(dimensions)),
         ("similarity", Value::from(SIMILARITY)),
     ]);
     let spec = doc(vec![
@@ -687,7 +680,7 @@ fn measure(args: &Args, node: &NodeProc) -> Result<Measured, String> {
         if n > 0 {
             drop_index(&mut c)?;
         }
-        let took = build(&mut c, &model, listed.dimensions)?;
+        let took = build(&mut c, &model)?;
         repetitions
             .push(Repetition { seconds: took.as_secs_f64(), peak_rss_bytes: peak_of(node.pid())? });
     }

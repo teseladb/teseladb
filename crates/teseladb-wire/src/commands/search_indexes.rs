@@ -356,6 +356,14 @@ impl Checks {
         }
         Ok(pins)
     }
+
+    /// `def`, already checked, with the dimensions of its models pinned in the automatic
+    /// embedding fields that name none (026 FR-017, `contracts/embed-index.md`): the catalog
+    /// keeps the dimensions the field had when it was defined, which its segments and queries use.
+    fn pinned(&self, kind: SearchIndexKind, def: &Document) -> Document {
+        let vector_search = kind == SearchIndexKind::VectorSearch;
+        teseladb_search::definition::pin_dimensions(def, vector_search, &self.context())
+    }
 }
 
 /// The catalog names of the models of the automatic embedding fields of `mapping` and of the
@@ -427,7 +435,7 @@ fn wanted(i: usize, v: &Value, checks: &Checks) -> Result<Wanted, CommandError> 
     let prefix = format!("{USER_COMMAND}.{INDEXES}[{i}].");
     let models =
         checks.definition(kind, definition).map_err(|e| definition_error(&e, Some(&prefix)))?;
-    Ok(Wanted { name, kind, definition: definition.clone(), models })
+    Ok(Wanted { name, kind, definition: checks.pinned(kind, definition), models })
 }
 
 /// The search indexes a tenant creates within its `maxSearchIndexes` (007 FR-036): 14031 and the
@@ -728,16 +736,18 @@ pub fn update<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
     // serving its older version as `BUILDING` (measured, `scratchpad/lane3p/m74.js`).
     // The new set of models is pinned and the ones the old definition used and this one does not
     // are let go, in the same Group 0 entry (FR-017).
-    let models = match Checks::of(ctx.backend, &t.coll)?.definition(e.kind, definition) {
+    let checks = Checks::of(ctx.backend, &t.coll)?;
+    let models = match checks.definition(e.kind, definition) {
         Ok(models) => models,
         Err(DefinitionError::Unsupported(_)) => Vec::new(),
         Err(err) => return Err(definition_error(&err, None)),
     };
+    let definition = checks.pinned(e.kind, definition);
     let at_ms = i64::try_from(ctx.backend.now_ms()).unwrap_or(i64::MAX);
     ctx.backend.index_write(IndexCommand::UpdateSearch {
         at_ms,
         collection: t.coll.id,
-        definition: stored_definition(definition, split_definition(&e.definition)?.1.as_ref())?,
+        definition: stored_definition(&definition, split_definition(&e.definition)?.1.as_ref())?,
         models,
         name: e.name,
     })?;

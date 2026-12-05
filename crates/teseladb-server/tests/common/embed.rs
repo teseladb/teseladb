@@ -141,12 +141,20 @@ pub fn load(c: &mut Client, file: &[u8]) {
 
 /// An `autoEmbed` index named `name` over `t` of [`MODEL`], of `dims` dimensions.
 pub fn create(c: &mut Client, name: &str, dims: i32) {
+    create_with(c, name, Some(dims));
+}
+
+/// An `autoEmbed` index named `name` over `t` of [`MODEL`], of `dims` dimensions or, without them, of the model's.
+pub fn create_with(c: &mut Client, name: &str, dims: Option<i32>) {
     let field = Document::new()
         .with("type", "autoEmbed")
         .with("path", "t")
         .with("model", MODEL)
-        .with("modality", "text")
-        .with("numDimensions", dims);
+        .with("modality", "text");
+    let field = match dims {
+        Some(d) => field.with("numDimensions", d),
+        None => field,
+    };
     let def = Document::new().with("fields", Value::Array(vec![Value::Document(field)]));
     let spec =
         Document::new().with("name", name).with("type", "vectorSearch").with("definition", def);
