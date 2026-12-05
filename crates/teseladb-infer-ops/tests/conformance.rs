@@ -267,6 +267,23 @@ fn a_case_without_its_kernel_fails_with_the_node_operator_and_version() {
 }
 
 #[test]
+fn a_node_of_a_function_without_its_kernel_runs_as_its_body() {
+    // CastLike is a function of the format: with no kernel of it, the harness expands it into its body, Cast, as the
+    // session does, and the case asks for the kernel of Cast.
+    let suite = Suite::load();
+    let case = suite.cases_of("CastLike")[0].clone();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.tools/conformance/node")
+        .join(&case.name);
+    match run_case(&KernelRegistry::new(), &dir, &case) {
+        Err(CaseFailure::Failed(reason)) => {
+            assert!(reason.contains("no kernel of ai.onnx Cast version"), "{reason}");
+        }
+        other => panic!("expected the missing kernel of Cast, got {other:?}"),
+    }
+}
+
+#[test]
 fn a_model_of_constants_alone_passes_with_no_kernel() {
     let report = Suite::load().report(&KernelRegistry::new(), "Constant");
     assert!(report.passes(), "{report}");
