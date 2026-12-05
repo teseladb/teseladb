@@ -49,6 +49,9 @@ pub struct EmbedIndexMetrics {
     pub documents_failed: u64,
     /// `teseladb_embed_passages_indexed`: the passages the index holds now.
     pub passages_indexed: u64,
+    /// `teseladb_embed_derived_bytes_total`: the bytes of the derived writes the index's leader proposed to the log of
+    /// its ranges (levels 2 and 3, FR-067); 0 in level 1, whose vectors no log carries.
+    pub derived_bytes: u64,
 }
 
 impl EmbedIndexMetrics {
@@ -64,6 +67,7 @@ impl EmbedIndexMetrics {
             texts_clipped: self.texts_clipped.saturating_add(other.texts_clipped),
             documents_failed: self.documents_failed.saturating_add(other.documents_failed),
             passages_indexed: self.passages_indexed.saturating_add(other.passages_indexed),
+            derived_bytes: self.derived_bytes.saturating_add(other.derived_bytes),
         }
     }
 }
@@ -137,6 +141,7 @@ mod tests {
                 texts_clipped: n,
                 documents_failed: n,
                 passages_indexed: 4 * n,
+                derived_bytes: 100 * n,
             },
         }
     }
@@ -160,7 +165,8 @@ mod tests {
                 passages: 6,
                 texts_clipped: 3,
                 documents_failed: 3,
-                passages_indexed: 12
+                passages_indexed: 12,
+                derived_bytes: 300,
             }
         );
     }

@@ -59,6 +59,12 @@ const KEYS: &[(&str, Kind)] = &[
     ("teseladb.embed.stepTokens", Kind::Option(crate::cli::EMBED_STEP_TOKENS)),
     ("teseladb.embed.jobMemoryBytes", Kind::Option(crate::cli::EMBED_JOB_MEMORY_BYTES)),
     ("teseladb.embed.modelMemoryBytes", Kind::Option(crate::cli::EMBED_MODEL_MEMORY_BYTES)),
+    ("teseladb.embed.queueBytes", Kind::Option(crate::cli::EMBED_QUEUE_BYTES)),
+    ("teseladb.embed.providerFailAfter", Kind::Option(crate::cli::EMBED_PROVIDER_FAIL_AFTER)),
+    (
+        "teseladb.embed.providerAllowedNetworks",
+        Kind::List(crate::cli::EMBED_PROVIDER_ALLOWED_NETWORKS),
+    ),
     ("setParameter.enableTestCommands", Kind::Parameter("enableTestCommands")),
     ("net.tls.mode", Kind::Option(crate::cli::TLS_MODE)),
     ("net.tls.certificateKeyFile", Kind::Option(crate::cli::TLS_CERTIFICATE_KEY_FILE)),
