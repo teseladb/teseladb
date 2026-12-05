@@ -56,6 +56,8 @@ fn run_n<T: Element>(op: &'static str, opset: i64, inputs: &[Operand<'_, T>], ou
 }
 
 const L: i64 = LATEST_OPSET;
+/// The opset of the original's tests that name none.
+const D: i64 = ORIGINAL_DEFAULT_OPSET;
 /// The opset of the original's tests at version 6 of Sum, Mean, Min and Max: the executor loads opsets from 7, and
 /// version 6 of those operators is in force up to 7.
 const V6: i64 = 7;
@@ -65,16 +67,16 @@ const V6: i64 = 7;
 #[test]
 fn dim_with_zero_handling() {
     let none: &[i64] = &[];
-    run2::<i64, i64, i64>("Add", L, (&[3, 1], &[1, 2, 3]), (&[3, 0], none), (&[3, 0], none));
+    run2::<i64, i64, i64>("Add", D, (&[3, 1], &[1, 2, 3]), (&[3, 0], none), (&[3, 0], none));
     run2::<i64, i64, i64>(
         "Add",
-        L,
+        D,
         (&[2, 1, 2], &[1, 2, 3, 4]),
         (&[0, 2], none),
         (&[2, 0, 2], none),
     );
-    run2::<i64, i64, i64>("Add", L, (&[0, 2, 2], none), (&[1, 2], &[1, 2]), (&[0, 2, 2], none));
-    run2::<i64, i64, i64>("Add", L, (&[], &[1]), (&[0], none), (&[0], none));
+    run2::<i64, i64, i64>("Add", D, (&[0, 2, 2], none), (&[1, 2], &[1, 2]), (&[0, 2, 2], none));
+    run2::<i64, i64, i64>("Add", D, (&[], &[1]), (&[0], none), (&[0], none));
     run2::<i64, i64, i64>("Mod", 10, (&[2, 2, 0], none), (&[2, 1], &[1, 2]), (&[2, 2, 0], none));
 }
 
@@ -84,12 +86,12 @@ fn dim_with_zero_handling() {
 fn add_integers() {
     run2::<i8, i8, i8>("Add", 14, (&[3], &[1, -2, 3]), (&[3], &[4, 5, 6]), (&[3], &[5, 3, 9]));
     run2::<i16, i16, i16>("Add", 14, (&[3], &[1, -2, 3]), (&[3], &[4, 5, 6]), (&[3], &[5, 3, 9]));
-    run2::<i32, i32, i32>("Add", L, (&[3], &[1, 2, 3]), (&[3], &[4, 5, 6]), (&[3], &[5, 7, 9]));
-    run2::<i64, i64, i64>("Add", L, (&[3], &[1, 2, 3]), (&[3], &[4, 5, 6]), (&[3], &[5, 7, 9]));
+    run2::<i32, i32, i32>("Add", D, (&[3], &[1, 2, 3]), (&[3], &[4, 5, 6]), (&[3], &[5, 7, 9]));
+    run2::<i64, i64, i64>("Add", D, (&[3], &[1, 2, 3]), (&[3], &[4, 5, 6]), (&[3], &[5, 7, 9]));
     run2::<u8, u8, u8>("Add", 14, (&[3], &[1, 2, 3]), (&[3], &[4, 5, 6]), (&[3], &[5, 7, 9]));
     run2::<u16, u16, u16>("Add", 14, (&[3], &[1, 2, 3]), (&[3], &[4, 5, 6]), (&[3], &[5, 7, 9]));
-    run2::<u32, u32, u32>("Add", L, (&[3], &[1, 2, 3]), (&[3], &[4, 5, 6]), (&[3], &[5, 7, 9]));
-    run2::<u64, u64, u64>("Add", L, (&[3], &[1, 2, 3]), (&[3], &[4, 5, 6]), (&[3], &[5, 7, 9]));
+    run2::<u32, u32, u32>("Add", D, (&[3], &[1, 2, 3]), (&[3], &[4, 5, 6]), (&[3], &[5, 7, 9]));
+    run2::<u64, u64, u64>("Add", D, (&[3], &[1, 2, 3]), (&[3], &[4, 5, 6]), (&[3], &[5, 7, 9]));
 }
 
 const LHS: [f64; 9] = [1.0, 2.0, -1.0, 0.0, 1.5, -100.0, -5.4, 9.3, -10000.0];
@@ -102,8 +104,8 @@ fn f32s(values: &[f64]) -> Vec<f32> {
 /// Runs `op` on `LHS` and `RHS` of shape 3x3 in float and in double, against `out`.
 fn run_float_and_double(op: &'static str, lhs: &[f64], rhs: &[f64], out: &[f64]) {
     let d: &[usize] = &[3, 3];
-    run2::<f32, f32, f32>(op, L, (d, &f32s(lhs)), (d, &f32s(rhs)), (d, &f32s(out)));
-    run2::<f64, f64, f64>(op, L, (d, lhs), (d, rhs), (d, out));
+    run2::<f32, f32, f32>(op, D, (d, &f32s(lhs)), (d, &f32s(rhs)), (d, &f32s(out)));
+    run2::<f64, f64, f64>(op, D, (d, lhs), (d, rhs), (d, out));
 }
 
 #[test]
@@ -116,7 +118,7 @@ fn add_float_and_double() {
 fn add_broadcast_axis() {
     run2::<f32, f32, f32>(
         "Add",
-        L,
+        D,
         (&[3, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]),
         (&[3, 1], &[3.0, 2.0, 1.0]),
         (&[3, 3], &[4.0, 5.0, 6.0, 6.0, 7.0, 8.0, 8.0, 9.0, 10.0]),
@@ -128,14 +130,14 @@ fn add_broadcast_multidirectional() {
     let out = [4.0, 5.0, 6.0, 3.0, 4.0, 5.0, 2.0, 3.0, 4.0];
     run2::<f32, f32, f32>(
         "Add",
-        L,
+        D,
         (&[3, 1], &[3.0, 2.0, 1.0]),
         (&[3], &[1.0, 2.0, 3.0]),
         (&[3, 3], &out),
     );
     run2::<f32, f32, f32>(
         "Add",
-        L,
+        D,
         (&[3], &[1.0, 2.0, 3.0]),
         (&[3, 1], &[3.0, 2.0, 1.0]),
         (&[3, 3], &out),
@@ -144,17 +146,17 @@ fn add_broadcast_multidirectional() {
 
 #[test]
 fn add_broadcast_scalars_and_ones() {
-    run2::<f32, f32, f32>("Add", L, (&[], &[10.0]), (&[], &[2.0]), (&[], &[12.0]));
-    run2::<f32, f32, f32>("Add", L, (&[], &[10.0]), (&[1], &[2.0]), (&[1], &[12.0]));
-    run2::<f32, f32, f32>("Add", L, (&[1], &[10.0]), (&[], &[2.0]), (&[1], &[12.0]));
-    run2::<f32, f32, f32>("Add", L, (&[1], &[10.0]), (&[1], &[2.0]), (&[1], &[12.0]));
+    run2::<f32, f32, f32>("Add", D, (&[], &[10.0]), (&[], &[2.0]), (&[], &[12.0]));
+    run2::<f32, f32, f32>("Add", D, (&[], &[10.0]), (&[1], &[2.0]), (&[1], &[12.0]));
+    run2::<f32, f32, f32>("Add", D, (&[1], &[10.0]), (&[], &[2.0]), (&[1], &[12.0]));
+    run2::<f32, f32, f32>("Add", D, (&[1], &[10.0]), (&[1], &[2.0]), (&[1], &[12.0]));
 }
 
 #[test]
 fn add_broadcast_3x2_3x1() {
     run2::<f32, f32, f32>(
         "Add",
-        L,
+        D,
         (&[3, 2], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
         (&[3, 1], &[1.0, 2.0, 3.0]),
         (&[3, 2], &[2.0, 3.0, 5.0, 6.0, 8.0, 9.0]),
@@ -165,7 +167,7 @@ fn add_broadcast_3x2_3x1() {
 fn add_broadcast_2x2x2_1x2x2() {
     run2::<f32, f32, f32>(
         "Add",
-        L,
+        D,
         (&[2, 2, 2], &[101.0, 102.0, 103.0, 104.0, 201.0, 202.0, 203.0, 204.0]),
         (&[1, 2, 2], &[10.0, 20.0, 30.0, 40.0]),
         (&[2, 2, 2], &[111.0, 122.0, 133.0, 144.0, 211.0, 222.0, 233.0, 244.0]),
@@ -181,7 +183,7 @@ fn hundreds_tens_units() -> Vec<f32> {
 fn add_broadcast_2x1x4_1x3x1() {
     run2::<f32, f32, f32>(
         "Add",
-        L,
+        D,
         (&[2, 1, 4], &[101.0, 102.0, 103.0, 104.0, 201.0, 202.0, 203.0, 204.0]),
         (&[1, 3, 1], &[10.0, 20.0, 30.0]),
         (&[2, 3, 4], &hundreds_tens_units()),
@@ -193,7 +195,7 @@ fn add_broadcast_2x1x1_3x4() {
     let b = [11.0, 12.0, 13.0, 14.0, 21.0, 22.0, 23.0, 24.0, 31.0, 32.0, 33.0, 34.0];
     run2::<f32, f32, f32>(
         "Add",
-        L,
+        D,
         (&[2, 1, 1], &[100.0, 200.0]),
         (&[3, 4], &b),
         (&[2, 3, 4], &hundreds_tens_units()),
@@ -205,7 +207,7 @@ fn add_broadcast_2x1x1_3x4() {
 fn add_invalid_broadcast() {
     fail2::<f32, f32, f32>(
         "Add",
-        L,
+        D,
         (&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
         (&[3, 1], &[1.0, 2.0, 3.0]),
         (&[2, 3], &[0.0; 6]),
@@ -219,12 +221,12 @@ fn add_invalid_broadcast() {
 fn sub_integers() {
     run2::<i8, i8, i8>("Sub", 14, (&[3], &[1, 5, 6]), (&[3], &[4, 5, 3]), (&[3], &[-3, 0, 3]));
     run2::<i16, i16, i16>("Sub", 14, (&[3], &[1, 5, 6]), (&[3], &[4, 5, 3]), (&[3], &[-3, 0, 3]));
-    run2::<i32, i32, i32>("Sub", L, (&[3], &[1, 4, 3]), (&[3], &[4, 2, 4]), (&[3], &[-3, 2, -1]));
-    run2::<i64, i64, i64>("Sub", L, (&[3], &[1, 5, 6]), (&[3], &[4, 5, 3]), (&[3], &[-3, 0, 3]));
+    run2::<i32, i32, i32>("Sub", D, (&[3], &[1, 4, 3]), (&[3], &[4, 2, 4]), (&[3], &[-3, 2, -1]));
+    run2::<i64, i64, i64>("Sub", D, (&[3], &[1, 5, 6]), (&[3], &[4, 5, 3]), (&[3], &[-3, 0, 3]));
     run2::<u8, u8, u8>("Sub", 14, (&[3], &[4, 5, 6]), (&[3], &[1, 5, 3]), (&[3], &[3, 0, 3]));
     run2::<u16, u16, u16>("Sub", 14, (&[3], &[4, 5, 6]), (&[3], &[1, 5, 3]), (&[3], &[3, 0, 3]));
-    run2::<u32, u32, u32>("Sub", L, (&[3], &[4, 5, 6]), (&[3], &[1, 5, 3]), (&[3], &[3, 0, 3]));
-    run2::<u64, u64, u64>("Sub", L, (&[3], &[4, 5, 6]), (&[3], &[1, 5, 3]), (&[3], &[3, 0, 3]));
+    run2::<u32, u32, u32>("Sub", D, (&[3], &[4, 5, 6]), (&[3], &[1, 5, 3]), (&[3], &[3, 0, 3]));
+    run2::<u64, u64, u64>("Sub", D, (&[3], &[4, 5, 6]), (&[3], &[1, 5, 3]), (&[3], &[3, 0, 3]));
 }
 
 #[test]
@@ -236,7 +238,7 @@ fn sub_float_and_double() {
 #[test]
 fn sub_broadcast_scalar() {
     let out = [-4.0, -3.0, -6.0, -5.0, -3.5, -105.0, -10.4, 4.3, -10005.0];
-    run2::<f32, f32, f32>("Sub", L, (&[3, 3], &f32s(&LHS)), (&[], &[5.0]), (&[3, 3], &f32s(&out)));
+    run2::<f32, f32, f32>("Sub", D, (&[3, 3], &f32s(&LHS)), (&[], &[5.0]), (&[3, 3], &f32s(&out)));
 }
 
 // Mul.
@@ -251,18 +253,18 @@ fn mul_integers() {
         (&[3], &[4, -3, -2]),
         (&[3], &[12, -18, 6]),
     );
-    run2::<i32, i32, i32>("Mul", L, (&[3], &[1, 2, 3]), (&[3], &[4, -3, 6]), (&[3], &[4, -6, 18]));
+    run2::<i32, i32, i32>("Mul", D, (&[3], &[1, 2, 3]), (&[3], &[4, -3, 6]), (&[3], &[4, -6, 18]));
     run2::<i64, i64, i64>(
         "Mul",
-        L,
+        D,
         (&[3], &[3, 6, -3]),
         (&[3], &[4, -3, -2]),
         (&[3], &[12, -18, 6]),
     );
     run2::<u8, u8, u8>("Mul", 14, (&[3], &[1, 2, 3]), (&[3], &[4, 3, 6]), (&[3], &[4, 6, 18]));
     run2::<u16, u16, u16>("Mul", 14, (&[3], &[3, 6, 3]), (&[3], &[4, 3, 2]), (&[3], &[12, 18, 6]));
-    run2::<u32, u32, u32>("Mul", L, (&[3], &[1, 2, 3]), (&[3], &[4, 3, 6]), (&[3], &[4, 6, 18]));
-    run2::<u64, u64, u64>("Mul", L, (&[3], &[3, 6, 3]), (&[3], &[4, 3, 2]), (&[3], &[12, 18, 6]));
+    run2::<u32, u32, u32>("Mul", D, (&[3], &[1, 2, 3]), (&[3], &[4, 3, 6]), (&[3], &[4, 6, 18]));
+    run2::<u64, u64, u64>("Mul", D, (&[3], &[3, 6, 3]), (&[3], &[4, 3, 2]), (&[3], &[12, 18, 6]));
 }
 
 #[test]
@@ -279,12 +281,12 @@ fn mul_float_and_double() {
 fn div_integers() {
     run2::<i8, i8, i8>("Div", 14, (&[3], &[4, 8, 8]), (&[3], &[1, -3, 2]), (&[3], &[4, -2, 4]));
     run2::<i16, i16, i16>("Div", 14, (&[3], &[4, 8, -8]), (&[3], &[2, 3, 4]), (&[3], &[2, 2, -2]));
-    run2::<i32, i32, i32>("Div", L, (&[3], &[4, 8, 8]), (&[3], &[1, 3, 2]), (&[3], &[4, 2, 4]));
-    run2::<i64, i64, i64>("Div", L, (&[3], &[4, 8, 8]), (&[3], &[2, 3, 4]), (&[3], &[2, 2, 2]));
+    run2::<i32, i32, i32>("Div", D, (&[3], &[4, 8, 8]), (&[3], &[1, 3, 2]), (&[3], &[4, 2, 4]));
+    run2::<i64, i64, i64>("Div", D, (&[3], &[4, 8, 8]), (&[3], &[2, 3, 4]), (&[3], &[2, 2, 2]));
     run2::<u8, u8, u8>("Div", 14, (&[3], &[4, 8, 8]), (&[3], &[1, 3, 2]), (&[3], &[4, 2, 4]));
     run2::<u16, u16, u16>("Div", 14, (&[3], &[4, 8, 8]), (&[3], &[2, 3, 4]), (&[3], &[2, 2, 2]));
-    run2::<u32, u32, u32>("Div", L, (&[3], &[4, 8, 8]), (&[3], &[1, 3, 2]), (&[3], &[4, 2, 4]));
-    run2::<u64, u64, u64>("Div", L, (&[3], &[4, 8, 8]), (&[3], &[2, 3, 4]), (&[3], &[2, 2, 2]));
+    run2::<u32, u32, u32>("Div", D, (&[3], &[4, 8, 8]), (&[3], &[1, 3, 2]), (&[3], &[4, 2, 4]));
+    run2::<u64, u64, u64>("Div", D, (&[3], &[4, 8, 8]), (&[3], &[2, 3, 4]), (&[3], &[2, 2, 2]));
 }
 
 /// Runs `op` on `x` and on `y` given as a weight of the graph, and expects a failure whose reason holds `reason`.
@@ -307,13 +309,13 @@ fn div_integers_by_zero() {
     fail2::<i8, i8, i8>("Div", 14, (&[3], &[4, 8, 8]), (&[3], &[1, 0, 2]), (&[3], &[0; 3]), reason);
     fail2::<i32, i32, i32>(
         "Div",
-        L,
+        D,
         (&[3], &[4, 8, 8]),
         (&[3], &[1, 0, 2]),
         (&[3], &[0; 3]),
         reason,
     );
-    fail2::<i64, i64, i64>("Div", L, (&[3], &[4, 8, 8]), (&[], &[0]), (&[3], &[0; 3]), reason);
+    fail2::<i64, i64, i64>("Div", D, (&[3], &[4, 8, 8]), (&[], &[0]), (&[3], &[0; 3]), reason);
 }
 
 #[test]
@@ -322,8 +324,8 @@ fn div_float_and_double() {
     let lhs = [1000.0, 1.0, 6.0, 0.0, -10.0, -1.0];
     let rhs = [1000.0, 2.0, 3.0, 1.0, -1.0, 4.0];
     let out = [1.0, 0.5, 2.0, 0.0, 10.0, -0.25];
-    run2::<f32, f32, f32>("Div", L, (d, &f32s(&lhs)), (d, &f32s(&rhs)), (d, &f32s(&out)));
-    run2::<f64, f64, f64>("Div", L, (d, &lhs), (d, &rhs), (d, &out));
+    run2::<f32, f32, f32>("Div", D, (d, &f32s(&lhs)), (d, &f32s(&rhs)), (d, &f32s(&out)));
+    run2::<f64, f64, f64>("Div", D, (d, &lhs), (d, &rhs), (d, &out));
 }
 
 // Pow.
@@ -331,7 +333,7 @@ fn div_float_and_double() {
 #[test]
 fn pow_float_and_double_at_opsets_7_12_and_15() {
     let d: &[usize] = &[2, 2];
-    for opset in [L, 12, 15] {
+    for opset in [D, 12, 15] {
         run2::<f32, f32, f32>(
             "Pow",
             opset,
@@ -340,7 +342,7 @@ fn pow_float_and_double_at_opsets_7_12_and_15() {
             (d, &[1.0, 256.0, 2.0, 1.0]),
         );
     }
-    for opset in [L, 12] {
+    for opset in [D, 12] {
         run2::<f64, f64, f64>(
             "Pow",
             opset,
@@ -353,7 +355,7 @@ fn pow_float_and_double_at_opsets_7_12_and_15() {
 
 #[test]
 fn pow_broadcast_scalars() {
-    for opset in [L, 12] {
+    for opset in [D, 12] {
         run2::<f32, f32, f32>(
             "Pow",
             opset,
@@ -639,10 +641,10 @@ fn and_or_xor() {
     let d: &[usize] = &[4];
     let a = [false, true, false, true];
     let b = [false, false, true, true];
-    run2::<bool, bool, bool>("And", L, (d, &a), (d, &b), (d, &[false, false, false, true]));
-    run2::<bool, bool, bool>("Or", L, (d, &a), (d, &b), (d, &[false, true, true, true]));
-    run2::<bool, bool, bool>("Xor", L, (d, &a), (d, &b), (d, &[false, true, true, false]));
-    run2::<bool, bool, bool>("Xor", L, (&[1], &[true]), (&[1], &[false]), (&[1], &[true]));
+    run2::<bool, bool, bool>("And", D, (d, &a), (d, &b), (d, &[false, false, false, true]));
+    run2::<bool, bool, bool>("Or", D, (d, &a), (d, &b), (d, &[false, true, true, true]));
+    run2::<bool, bool, bool>("Xor", D, (d, &a), (d, &b), (d, &[false, true, true, false]));
+    run2::<bool, bool, bool>("Xor", D, (&[1], &[true]), (&[1], &[false]), (&[1], &[true]));
 }
 
 #[test]
@@ -650,7 +652,7 @@ fn xor_bcast3v2d() {
     let a: Vec<bool> = (0..24).map(|i| i % 2 == 1).collect();
     let b: Vec<bool> = (0..12).map(|i| i % 4 >= 2).collect();
     let out: Vec<bool> = (0..24).map(|i| (i % 2 == 1) != (i % 4 >= 2)).collect();
-    run2::<bool, bool, bool>("Xor", L, (&[2, 3, 4], &a), (&[3, 4], &b), (&[2, 3, 4], &out));
+    run2::<bool, bool, bool>("Xor", D, (&[2, 3, 4], &a), (&[3, 4], &b), (&[2, 3, 4], &out));
 }
 
 // Less, LessOrEqual, Greater, GreaterOrEqual, Equal.
@@ -659,18 +661,18 @@ fn xor_bcast3v2d() {
 fn less_float() {
     let d: &[usize] = &[4];
     let (a, b) = ([1.0f32, 0.0, -1.0, -1.0], [1.0f32, 1.0, 2.0, -1.0]);
-    run2::<f32, f32, bool>("Less", L, (d, &a), (d, &b), (d, &[false, true, true, false]));
+    run2::<f32, f32, bool>("Less", D, (d, &a), (d, &b), (d, &[false, true, true, false]));
     run2::<f32, f32, bool>("LessOrEqual", 12, (d, &a), (d, &b), (d, &[true, true, true, true]));
     run2::<f32, f32, bool>(
         "Less",
-        L,
+        D,
         (&[1], &[1.0]),
         (d, &[1.0, 1.5, 2.0, -1.0]),
         (d, &[false, true, true, false]),
     );
     run2::<f32, f32, bool>(
         "Less",
-        L,
+        D,
         (d, &[1.0, 0.5, 2.0, -1.0]),
         (&[1], &[1.0]),
         (d, &[false, true, false, true]),
@@ -773,26 +775,17 @@ fn equal_bool() {
     let d: &[usize] = &[4];
     let a = [false, true, false, true];
     let b = [false, false, true, true];
-    for opset in [7, 11, L] {
-        run2::<bool, bool, bool>(
-            "Equal",
-            opset,
-            (d, &a),
-            (d, &b),
-            (d, &[true, false, false, true]),
-        );
-    }
-    run2::<bool, bool, bool>("Equal", L, (&[1], &[true]), (d, &a), (d, &a));
-    run2::<bool, bool, bool>(
-        "Equal",
-        L,
-        (d, &a),
-        (&[1], &[false]),
-        (d, &[true, false, true, false]),
-    );
-    let col = [true, false];
-    let out = [false, true, false, true, true, false, true, false];
-    run2::<bool, bool, bool>("Equal", L, (&[4], &a), (&[2, 1], &col), (&[2, 4], &out));
+    // Equal_bool and Equal_11_bool (Equal_19_bool runs on another provider only).
+    run2::<bool, bool, bool>("Equal", D, (d, &a), (d, &b), (d, &[true, false, false, true]));
+    run2::<bool, bool, bool>("Equal", 11, (d, &a), (d, &[true; 4]), (d, &a));
+    // Equal_bool_scalar0 and Equal_bool_scalar1.
+    let out = [true, true, false, false];
+    run2::<bool, bool, bool>("Equal", D, (&[1], &[false]), (d, &b), (d, &out));
+    run2::<bool, bool, bool>("Equal", D, (d, &b), (&[1], &[false]), (d, &out));
+    // Equal_multidirectional_broadcastAB_bool.
+    let col = [true, false, false, false];
+    let out = [true, true, false, false, false, false, false, false];
+    run2::<bool, bool, bool>("Equal", D, (&[4, 1], &col), (&[2], &[true; 2]), (&[4, 2], &out));
 }
 
 // Mod.
@@ -1007,6 +1000,9 @@ fn bitwise_and_or_xor() {
 
 // Where, from the original's tensor tests.
 
+/// The opset of every Where test of the original (`kOpVersion`).
+const WHERE_OPSET: i64 = 9;
+
 /// The original's `WhereBroadcastTest` cases of one type, with the values `x` and `y` of their two inputs.
 macro_rules! where_broadcast {
     ($ty:ty, $x:expr, $y:expr) => {{
@@ -1014,13 +1010,13 @@ macro_rules! where_broadcast {
         let cond = [true, false, true];
         let first: Vec<$ty> =
             (0..27).map(|i| if cond[i % 3] { x[(i / 3) % 3] } else { y[i / 9] }).collect();
-        let mut test = OpTester::with_opset("Where", L);
+        let mut test = OpTester::with_opset("Where", WHERE_OPSET);
         test.add_input::<bool>(&[1, 1, 3], &cond).add_input::<$ty>(&[1, 3, 1], &x);
         test.add_input::<$ty>(&[3, 1, 1], &y).add_output::<$ty>(&[3, 3, 3], &first);
         test.run();
         let second: Vec<$ty> =
             (0..27).map(|i| if cond[i / 9] { x[i % 3] } else { y[(i / 3) % 3] }).collect();
-        let mut test = OpTester::with_opset("Where", 9);
+        let mut test = OpTester::with_opset("Where", WHERE_OPSET);
         test.add_input::<bool>(&[3, 1, 1], &cond).add_input::<$ty>(&[1, 1, 3], &x);
         test.add_input::<$ty>(&[1, 3, 1], &y).add_output::<$ty>(&[3, 3, 3], &second);
         test.run();
@@ -1038,22 +1034,22 @@ fn where_broadcast() {
 
 #[test]
 fn where_basic_and_with_zero_and_scalar() {
-    let mut test = OpTester::with_opset("Where", L);
+    let mut test = OpTester::with_opset("Where", WHERE_OPSET);
     test.add_input::<bool>(&[4], &[true, false, true, false]);
     test.add_input::<i64>(&[4], &[10, 20, 30, 40]).add_input::<i64>(&[4], &[1, 2, 3, 4]);
     test.add_output::<i64>(&[4], &[10, 2, 30, 4]);
     test.run();
-    let mut test = OpTester::with_opset("Where", L);
+    let mut test = OpTester::with_opset("Where", WHERE_OPSET);
     test.add_input::<bool>(&[3], &[true, false, true]);
     test.add_input::<i64>(&[1, 3], &[1, 2, 3]).add_input::<i64>(&[0, 1], &[]);
     test.add_output::<i64>(&[0, 3], &[]);
     test.run();
-    let mut test = OpTester::with_opset("Where", L);
+    let mut test = OpTester::with_opset("Where", WHERE_OPSET);
     test.add_input::<bool>(&[3], &[true, false, true]);
     test.add_input::<i64>(&[1, 3], &[1, 2, 3]).add_input::<i64>(&[], &[1]);
     test.add_output::<i64>(&[1, 3], &[1, 1, 3]);
     test.run();
-    let mut test = OpTester::with_opset("Where", L);
+    let mut test = OpTester::with_opset("Where", WHERE_OPSET);
     test.add_input::<bool>(&[1, 4], &[true, false, true, false]);
     test.add_input::<i64>(&[2, 4], &[10, 20, 30, 40, 50, 60, 70, 80]);
     test.add_input::<i64>(&[2, 4], &[1, 2, 3, 4, 5, 6, 7, 8]);
@@ -1089,11 +1085,11 @@ fn prelu_single_slope() {
 fn prelu_same_shape_and_channels() {
     let (x, s) = ([1.0, -4.0, 0.0, -9.0], [1.0, -2.0, 3.0, -4.0]);
     let y: Vec<f32> = x.iter().zip(&s).map(|(&a, &b)| prelu(a, b)).collect();
-    run2::<f32, f32, f32>("PRelu", L, (&[2, 2], &x), (&[2, 2], &s), (&[2, 2], &y));
+    run2::<f32, f32, f32>("PRelu", D, (&[2, 2], &x), (&[2, 2], &s), (&[2, 2], &y));
     let x = [1.0, 2.0, -4.0, 3.0, 0.0, 5.0, -9.0, 8.0];
     let s = [1.0, -2.0];
     let y: Vec<f32> = x.iter().enumerate().map(|(i, &a)| prelu(a, s[i / 2 % 2])).collect();
-    run2::<f32, f32, f32>("PRelu", L, (&[2, 2, 2], &x), (&[2, 1], &s), (&[2, 2, 2], &y));
+    run2::<f32, f32, f32>("PRelu", D, (&[2, 2, 2], &x), (&[2, 1], &s), (&[2, 2, 2], &y));
 }
 
 // The original's PRelu_MultiChannel4D, its values drawn from seed 2345 as its Linux build draws them (on macOS the
@@ -1118,28 +1114,28 @@ fn prelu_infinities_and_nan() {
     let d: &[usize] = &[6];
     run2::<f32, f32, f32>(
         "PRelu",
-        L,
+        D,
         (d, &[inf, -inf, inf, -inf, 5e30, -2.5]),
         (d, &[0.25, 0.5, 0.0, 0.25, 0.25, 0.25]),
         (d, &[inf, -inf, inf, -inf, 5e30, -0.625]),
     );
     run2::<f32, f32, f32>(
         "PRelu",
-        L,
+        D,
         (&[4], &[inf, -inf, 1.0, -1.0]),
         (&[1], &[0.5]),
         (&[4], &[inf, -inf, 1.0, -0.5]),
     );
     run2::<f32, f32, f32>(
         "PRelu",
-        L,
+        D,
         (&[3], &[nan, nan, 1.0]),
         (&[3], &[0.5; 3]),
         (&[3], &[nan, nan, 1.0]),
     );
     run2::<f32, f32, f32>(
         "PRelu",
-        L,
+        D,
         (&[3], &[-inf, -inf, 1.0]),
         (&[3], &[0.0, 0.5, 0.0]),
         (&[3], &[nan, -inf, 1.0]),
