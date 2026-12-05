@@ -209,3 +209,52 @@ fn splits_merges_dumps_and_loads_keep_the_passages_without_embedding_again() {
     }
     assert_eq!(source.steps(), steps);
 }
+
+/// No change: what a batch applies when the ranges wrote nothing since the last one.
+fn nothing() -> Vec<(Vec<u8>, Option<Document>)> {
+    Vec::new()
+}
+
+/// 026 FR-071: the passages the tenant's cap left out of the index are indexed at the next batch once the cap leaves
+/// room (raised, taken away, or freed), with no new version of their documents, so that a node that applied them
+/// under a cap since lifted does not keep the index short for good. A dump and a load keep which documents wait; a
+/// batch while the cap leaves no room embeds nothing again.
+#[test]
+fn passages_left_out_for_the_tenant_cap_are_indexed_once_it_leaves_room() {
+    let mut ix = VectorIndexer::new(fixed16());
+    let mut capped = FakeSource::new(64).with_passage_cap(5);
+    // 40 words: three passages each; the third of document 2 is left out.
+    ix.apply_with([body(1, words(40).as_str()), body(2, words(40).as_str())], &mut capped);
+    assert_eq!((ix.passages_indexed(), ix.held_documents()), (5, 1));
+    ix.take_tally();
+    let steps = capped.steps();
+    ix.apply_with(nothing(), &mut capped);
+    assert_eq!(capped.steps(), steps, "no room: nothing is embedded again");
+    assert_eq!(ix.take_tally().passages_dropped, 0);
+    let mark = teseladb_keys::Hlc { physical: 9, logical: 0 };
+    let mut ix = VectorIndexer::load(fixed16(), &ix.dump(mark)).expect("loads");
+    assert_eq!(ix.held_documents(), 1, "the dump keeps the document that waits");
+    // The cap taken away: the next batch indexes the passage left out.
+    ix.apply_with(nothing(), &mut FakeSource::new(64));
+    assert_eq!(ix.passages_indexed(), 6);
+    assert_eq!(places(&ix, 2), places(&ix, 1));
+    assert_eq!(ix.held_documents(), 0);
+    // A field without `chunking`: the value left out at a cap of 1 goes in when the cap rises to 2.
+    let mut plain = VectorIndexer::new(super::auto_definition());
+    plain.apply_with(
+        [body(1, "gato"), body(2, "perro")],
+        &mut FakeSource::new(64).with_passage_cap(1),
+    );
+    assert_eq!((plain.passages_indexed(), plain.held_documents()), (1, 1));
+    plain.apply_with(nothing(), &mut FakeSource::new(64).with_passage_cap(2));
+    assert_eq!((plain.passages_indexed(), plain.held_documents()), (2, 0));
+    assert_eq!(plain.passages(&[2], "body").len(), 1);
+    // A document deleted while it waits waits no more.
+    let mut gone = VectorIndexer::new(super::auto_definition());
+    gone.apply_with(
+        [body(1, "gato"), body(2, "perro")],
+        &mut FakeSource::new(64).with_passage_cap(1),
+    );
+    gone.apply_with([(vec![2], None)], &mut FakeSource::new(64).with_passage_cap(1));
+    assert_eq!(gone.held_documents(), 0);
+}

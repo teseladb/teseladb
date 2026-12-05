@@ -189,6 +189,11 @@ impl<'a> AddedTokens<'a> {
         Ok(Self { list: List::Encoded { count, entries } })
     }
 
+    /// The length in bytes of the longest token; 0 without tokens.
+    pub fn longest(&self) -> usize {
+        self.pieces().map(|(text, _)| text.len()).max().unwrap_or(0)
+    }
+
     /// Whether there is no token.
     pub fn is_empty(&self) -> bool {
         match self.list {

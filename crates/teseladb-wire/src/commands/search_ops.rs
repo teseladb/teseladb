@@ -35,7 +35,9 @@ use teseladb_search::vector_indexer::VectorIndexer;
 use super::query::documents_of;
 use super::search_indexes::{IndexView, check_view_stages, split_definition};
 use super::{Backend, DocumentEmbedder, EmbeddedQuery, QueryToEmbed, Shared, lock, views};
-use crate::error::{CommandError, INTERNAL_ERROR, MAX_TIME_MS_EXPIRED, UNKNOWN_ERROR};
+use crate::error::{
+    CommandError, EMBEDDING_MODEL_NOT_READY, INTERNAL_ERROR, MAX_TIME_MS_EXPIRED, UNKNOWN_ERROR,
+};
 
 /// The index a search stage uses when it names none.
 pub const DEFAULT_INDEX: &str = "default";
@@ -71,7 +73,7 @@ pub struct SearchMetrics {
     pub segments: u64,
     /// Segments those indexes rebuilt when their ranges split or merged.
     pub merges: u64,
-    /// An estimate of the bytes their segments take.
+    /// An estimate of the bytes the segments in memory take, of the `search` and `vectorSearch` indexes.
     pub memory_bytes: u64,
 }
 
@@ -88,8 +90,8 @@ pub fn search_metrics(shared: &Shared) -> SearchMetrics {
         if let Segments::Search(ix) = &built.indexer {
             m.segments += ix.segments() as u64;
             m.merges += ix.merges();
-            m.memory_bytes += ix.memory_bytes();
         }
+        m.memory_bytes += memory_of(built);
     }
     m
 }
@@ -164,6 +166,14 @@ impl Segments {
         match self {
             Segments::Search(ix) => ix.passages_indexed(),
             Segments::Vector(ix) => ix.passages_indexed(),
+        }
+    }
+
+    /// Documents whose passages the tenant's cap left out, which wait for room (026 FR-071).
+    fn held_documents(&self) -> u64 {
+        match self {
+            Segments::Search(ix) => ix.held_documents(),
+            Segments::Vector(ix) => ix.held_documents(),
         }
     }
 
@@ -398,12 +408,20 @@ pub struct SearchIndexes {
     embedded: BTreeMap<[u8; 12], Hlc>,
 }
 
-/// An estimate of the bytes `built`'s segments take.
+/// An estimate of the bytes `built`'s segments take: those of a `vectorSearch` index too (026 T138), whose documents
+/// and graphs count against the node's part for segments like those of a `search` index.
 fn memory_of(built: &Built) -> u64 {
     match &built.indexer {
         Segments::Search(ix) => ix.memory_bytes(),
-        Segments::Vector(_) => 0,
+        Segments::Vector(ix) => ix.memory_bytes(),
     }
+}
+
+/// Whether `built`'s segments can leave memory for their file (012 FR-013): those with a file to come back from,
+/// which [`Built::shipped`] writes. An index on a view, and a `vectorSearch` index without automatic embedding fields,
+/// which a replica builds from the documents, stay.
+fn can_write_out(built: &Built) -> bool {
+    built.view.is_none() && (matches!(built.indexer, Segments::Search(_)) || built.embeds)
 }
 
 /// The segment files of a `search` index as one node sends them to a new replica with the SST
@@ -531,8 +549,8 @@ impl SearchIndexes {
             let largest = self
                 .built
                 .iter()
-                // An index on a view has no file to come back from: it stays.
-                .filter(|(id, b)| *id != keep && b.view.is_none() && memory_of(b) > 0)
+                // An index without a file to come back from stays.
+                .filter(|(id, b)| *id != keep && can_write_out(b) && memory_of(b) > 0)
                 .max_by_key(|(_, b)| memory_of(b))
                 .map(|(id, b)| (*id, memory_of(b)));
             let Some((id, bytes)) = largest else { return };
@@ -1145,18 +1163,28 @@ fn apply_changes<B: Backend + ?Sized>(
     built.indexer.reshape(&bounds)?;
     let applied = newest.len();
     built.pending += applied;
-    if built.embeds && applied > 0 {
+    // Documents the tenant's cap left passages of out wait for room, also when nothing changed (026 FR-071).
+    let waiting = if built.embeds { built.indexer.held_documents() } else { 0 };
+    if built.embeds && (applied > 0 || waiting > 0) {
         // The texts of its automatic embedding fields are embedded as each version is applied (026 FR-028, FR-031),
         // with the tables of the models the index pins; nothing goes to the log.
         let indexer = &mut built.indexer;
         let mut batch = Some(newest);
-        backend.embed_documents(built.tenant, &built.pins, &mut |embedder| {
+        let embedded = backend.embed_documents(built.tenant, &built.pins, &mut |embedder| {
             let newest = batch.take().unwrap_or_default();
             match embedder {
                 Some(e) => indexer.apply_with(newest, &mut Embedder(e)),
                 None => indexer.apply(newest),
             }
-        })?;
+        });
+        match embedded {
+            // Only documents that wait, and the model's copy not held yet: they wait for a later update.
+            Err(e) if applied == 0 && e.code == EMBEDDING_MODEL_NOT_READY => {}
+            other => other?,
+        }
+        // The documents embedded again changed the segments as much as new versions.
+        let indexed_again = waiting.saturating_sub(built.indexer.held_documents());
+        built.pending += usize::try_from(indexed_again).unwrap_or(usize::MAX);
     } else {
         built.indexer.apply(newest)?;
     }

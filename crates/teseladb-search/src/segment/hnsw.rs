@@ -233,6 +233,18 @@ impl Hnsw {
         }
     }
 
+    /// An estimate of the bytes the graph takes, from its counts alone so that it costs the same with any size: each
+    /// node's vector and its view at full width, and the links of its bottom level, twice `m`, with the headers of
+    /// their lists.
+    pub fn memory_bytes(&self) -> u64 {
+        const HEADER: usize = std::mem::size_of::<Vec<f32>>();
+        let vector = HEADER + self.dims * std::mem::size_of::<f32>();
+        let links = 2 * HEADER + 2 * self.m * std::mem::size_of::<u32>();
+        let bytes =
+            self.vectors.len() * vector + self.views.len() * vector + self.links.len() * links;
+        bytes as u64
+    }
+
     /// Documents linked into the graph since it was made or decoded, counting each time
     /// [`Hnsw::push`] links them all again: the work of building it.
     pub fn insertions(&self) -> u64 {

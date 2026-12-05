@@ -699,6 +699,8 @@ pub fn start(
     let mut cfg = node_config(o);
     // The cache of embedded queries of each core (026 FR-040).
     embed_query::set_capacity(o.embed.query_cache_bytes_per_core);
+    // The memory a document's embedding job keeps from one text to the next (026 FR-028, FR-049).
+    search_builder::set_job_memory(o.embed.job_memory_bytes);
     let steps = log.clone();
     cfg.startup_log = node::StartupLog::new(move |msg, fields| steps.info(msg, fields));
     if o.insecure {
