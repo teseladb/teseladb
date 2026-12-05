@@ -49,6 +49,7 @@ pub mod diagnostic_capture;
 pub mod embed_catalog;
 pub mod embed_metrics;
 pub mod embed_models;
+pub mod embed_providers;
 pub mod embed_query;
 pub mod engine_jobs;
 pub mod enroll;
@@ -1003,6 +1004,17 @@ fn encrypt(
             encryption.as_ref().map_or(teseladb_crypto::at_rest::CipherMode::Gcm, |e| e.0.mode());
         a.shared = cluster.map(|c| crate::archive_keys::shared_ring(c, mode));
         a.encryption = encryption.clone();
+    }
+    // The keys of the embedding providers are sealed with the same archive keys (026 FR-063, 013 FR-040), whether
+    // the node has a cold tier or not.
+    if let Some(c) = cfg.client.as_mut() {
+        let mode =
+            encryption.as_ref().map_or(teseladb_crypto::at_rest::CipherMode::Gcm, |e| e.0.mode());
+        c.provider_keys = Some(crate::embed_providers::ProviderRings {
+            own: encryption.clone(),
+            shared: cluster.map(|k| crate::archive_keys::shared_ring(k, mode)),
+            keys: crate::archive_keys::KeyCell::default(),
+        });
     }
     cfg.lsm.encryption = encryption.clone();
     cfg.storage.encryption = encryption;

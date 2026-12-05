@@ -97,6 +97,8 @@ pub struct SharedRoutes {
     /// The store the reads of released windows take files from, and the files they took
     /// (`--archive-url`, 025 FR-063).
     archive_files: Arc<std::sync::OnceLock<Arc<crate::archive_reads::ArchiveFiles>>>,
+    /// The rings the keys of the embedding providers are sealed with (026 FR-063).
+    provider_keys: Arc<std::sync::OnceLock<Arc<crate::embed_providers::ProviderRings>>>,
 }
 
 /// The cluster settings by key, as Group 0 has them.
@@ -246,6 +248,16 @@ impl SharedRoutes {
     /// The store of the reads of released windows, when the node has `--archive-url`.
     pub fn archive_files(&self) -> Option<Arc<crate::archive_reads::ArchiveFiles>> {
         self.archive_files.get().cloned()
+    }
+
+    /// Sets the rings of the providers' keys; the first ones stay.
+    pub fn set_provider_keys(&self, rings: Arc<crate::embed_providers::ProviderRings>) {
+        let _ = self.provider_keys.set(rings);
+    }
+
+    /// The rings of the providers' keys, when the node has a master key or a PKI.
+    pub fn provider_keys(&self) -> Option<Arc<crate::embed_providers::ProviderRings>> {
+        self.provider_keys.get().cloned()
     }
 
     /// The catalog core 0 published last; `None` before the cluster exists.

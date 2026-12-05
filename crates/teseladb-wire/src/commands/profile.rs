@@ -538,6 +538,10 @@ pub fn after_command<B: Backend + ?Sized>(backend: &mut B, shared: &super::Share
     if super::fle::is_secret(e.command) {
         return;
     }
+    // Nor the command that carries the keys of an embedding provider (026 FR-063).
+    if name == super::embedding_providers::SET_EMBEDDING_PROVIDER {
+        return;
+    }
     // A password is never profiled; the slow query log hides it.
     if NOT_PROFILED.contains(&name) && !WITH_PASSWORD.contains(&name) {
         return;

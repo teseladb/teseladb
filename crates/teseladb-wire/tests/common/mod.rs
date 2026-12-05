@@ -205,6 +205,11 @@ pub struct Mem {
         BTreeMap<[u8; 32], Result<teseladb_meta::embedding_models::ModelEntry, String>>,
     /// The node's copies of model files, as `loadEmbeddingModel` wrote them.
     pub embed_copies: BTreeMap<[u8; 32], Vec<u8>>,
+    /// Group 0 of the embedding providers (026 FR-062): `setEmbeddingProvider` applies its entries there, and the view
+    /// of the models takes the providers from it.
+    pub provider_group0: Option<Box<teseladb_meta::group0::Group0Sm>>,
+    /// The cluster's archive key the node seals the providers' keys with, as id 1 of `provider_group0`.
+    pub provider_archive_key: Option<[u8; 32]>,
     /// The one-phase commits of client transactions, by session and number, with their marks
     /// (008 FR-022), and those a recovery refused.
     pub decided: BTreeMap<(u128, i64), Hlc>,
@@ -1126,7 +1131,51 @@ impl Backend for Mem {
     fn embed_models(
         &mut self,
     ) -> Result<teseladb_wire::commands::embedding_models::EmbedModelsView, CommandError> {
-        Ok(self.embed_models.clone())
+        let mut view = self.embed_models.clone();
+        if let Some(g) = &self.provider_group0 {
+            view.providers = (*g.embedding_providers).clone();
+            view.models.provider_models = g.embedding_models.provider_models.clone();
+        }
+        Ok(view)
+    }
+
+    fn embed_provider_change(
+        &mut self,
+        cmd: teseladb_meta::command::Group0Command,
+    ) -> Result<Result<(), teseladb_meta::group0::Group0Error>, CommandError> {
+        use teseladb_meta::group0::Group0Result;
+        let g = self.provider_group0.as_mut().expect("a Group 0 of the providers");
+        let at = g.applied + 1;
+        Ok(match g.apply_command(at, &cmd) {
+            Group0Result::Err(e) => Err(e),
+            _ => Ok(()),
+        })
+    }
+
+    fn seal_provider_key(
+        &mut self,
+        tenant: u32,
+        provider: &str,
+        key: teseladb_meta::embedding_providers::KeyUse,
+        plain: &[u8],
+    ) -> Result<teseladb_meta::embedding_providers::SealedSecret, CommandError> {
+        use teseladb_meta::embedding_providers::{SealedSecret, seal_secret, secret_aad};
+        let Some(archive) = self.provider_archive_key else {
+            return Err(CommandError::new(teseladb_wire::error::INVALID_OPTIONS, "no cluster key"));
+        };
+        let ring = teseladb_crypto::at_rest::KeyRing::new(
+            &archive,
+            teseladb_crypto::at_rest::CipherMode::Gcm,
+            |out| {
+                out.fill(7);
+                Ok(())
+            },
+            "teseladb",
+        );
+        let aad = secret_aad(tenant, provider, key);
+        let sealed = seal_secret(&ring, &aad, plain)
+            .map_err(|e| CommandError::new(teseladb_wire::error::INTERNAL_ERROR, e.to_string()))?;
+        Ok(SealedSecret { key_id: 1, sealed })
     }
 
     fn embed_model_change(

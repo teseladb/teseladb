@@ -139,6 +139,8 @@ pub struct ClientConfig {
     /// The cold tier's store (`--archive-url`, 025 FR-063) and how its job runs; `None`: the
     /// node has no cold tier.
     pub archive: Option<crate::archive_job::ArchiveConfig>,
+    /// The rings the keys of the embedding providers are sealed with (026 FR-063); `None`: the node seals none.
+    pub provider_keys: Option<crate::embed_providers::ProviderRings>,
 }
 
 impl ClientConfig {
@@ -202,6 +204,7 @@ impl ClientConfig {
             ingress: Vec::new(),
             startup: Vec::new(),
             archive: None,
+            provider_keys: None,
         }
     }
 }
@@ -707,6 +710,10 @@ impl ClientListener {
             crate::tenant_limits::run_reader(backend, stop);
         });
         self.tasks.push(spawn(shard(1), usage).ok_or_else(gone)?);
+        // The rings of the providers' keys (026 FR-063), which `setEmbeddingProvider` seals them with.
+        if let Some(rings) = cfg.provider_keys.clone() {
+            h.routes.set_provider_keys(Arc::new(rings));
+        }
         // The archive job (025 FR-061, FR-065): its own task, so a pass that writes files of
         // 256 MiB holds none of the keeper's periodic work.
         if let Some(cfg) = cfg.archive.clone() {

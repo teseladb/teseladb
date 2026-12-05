@@ -111,7 +111,12 @@ pub fn view_of(sm: &Group0Sm) -> EmbedModelsView {
         let ns = sm.catalog.by_number(s.collection).map(|(ns, _)| format!("{}.{}", ns.db, ns.coll));
         pinned_names.insert(s.id, (ns.unwrap_or_default(), s.name.clone()));
     }
-    EmbedModelsView { models: (*sm.embedding_models).clone(), live, pinned_names }
+    EmbedModelsView {
+        models: (*sm.embedding_models).clone(),
+        live,
+        pinned_names,
+        providers: (*sm.embedding_providers).clone(),
+    }
 }
 
 /// The change of state Group 0's leader proposes now, if one is due: a loaded model to `READY` once every node runs

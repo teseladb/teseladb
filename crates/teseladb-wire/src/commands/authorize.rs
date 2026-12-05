@@ -146,13 +146,16 @@ fn by_name<B: Backend + ?Sized>(
 /// `Unauthorized` for `req`: the command as it came in the body of the message, without the
 /// fields that came as document sequences, with long strings cut and the password hidden.
 pub fn unauthorized(req: &Request) -> CommandError {
+    use super::embedding_providers::{KEY_FIELDS, SET_EMBEDDING_PROVIDER};
     let hide = WITH_PASSWORD.contains(&req.name());
+    // The keys of an embedding provider never leave in an answer (026 FR-063).
+    let keys = req.name() == SET_EMBEDDING_PROVIDER;
     let mut body = Document::new();
     for (k, v) in req.command.iter() {
         if req.sequences.iter().any(|s| s == k) {
             continue;
         }
-        if hide && k == PASSWORD_FIELD {
+        if (hide && k == PASSWORD_FIELD) || (keys && KEY_FIELDS.contains(&k)) {
             body.push(k, REDACTED);
         } else {
             body.push(k, quoted(v));

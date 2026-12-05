@@ -182,9 +182,16 @@ fn error_code(e: Group0Error) -> u8 {
         Group0Error::NotEmpty => 12,
         Group0Error::InvalidOptions => 13,
         Group0Error::NotEveryNodeRunsIt => 14,
+        Group0Error::EmbeddingModel(_) => EMBEDDING_MODEL,
+        Group0Error::EmbeddingProvider(_) => EMBEDDING_PROVIDER,
         _ => 2,
     }
 }
+
+/// The code of a refusal of the catalog of embedding models, followed by the model error's own code.
+const EMBEDDING_MODEL: u8 = 15;
+/// The code of a refusal of the embedding providers, followed by the provider error's own code.
+const EMBEDDING_PROVIDER: u8 = 16;
 
 fn error_of(c: u8) -> Group0Error {
     match c {
@@ -221,6 +228,17 @@ pub fn encode_applied(a: Option<&Applied>) -> Vec<u8> {
         }
         Some(Applied { index, result: Err(err) }) => {
             e.u8(REFUSED).u64(*index).u8(error_code(*err));
+            // The refusals of the catalog of embedding models and of the providers carry their own code (026), so
+            // that the node that forwarded the change answers with the cause and not a bare refusal.
+            match err {
+                Group0Error::EmbeddingModel(m) => {
+                    e.u8(m.code());
+                }
+                Group0Error::EmbeddingProvider(p) => {
+                    e.u8(p.code());
+                }
+                _ => {}
+            }
         }
     }
     e.finish()
@@ -250,7 +268,27 @@ pub fn decode_applied(b: &[u8]) -> Result<Option<Applied>, DecodeError> {
             };
             Some(Applied { index, result: Ok(entry) })
         }
-        REFUSED => Some(Applied { index: d.u64()?, result: Err(error_of(d.u8()?)) }),
+        REFUSED => {
+            let index = d.u64()?;
+            let err = match d.u8()? {
+                EMBEDDING_MODEL => {
+                    let at = d.position();
+                    let m = teseladb_meta::embedding_models::ModelError::ALL
+                        .get(usize::from(d.u8()?))
+                        .copied()
+                        .ok_or(DecodeError::InvalidValue { offset: at })?;
+                    Group0Error::EmbeddingModel(m)
+                }
+                EMBEDDING_PROVIDER => {
+                    let at = d.position();
+                    let p = teseladb_meta::embedding_providers::ProviderError::from_code(d.u8()?)
+                        .ok_or(DecodeError::InvalidValue { offset: at })?;
+                    Group0Error::EmbeddingProvider(p)
+                }
+                c => error_of(c),
+            };
+            Some(Applied { index, result: Err(err) })
+        }
         _ => return Err(DecodeError::InvalidValue { offset: at }),
     };
     d.finish()?;
@@ -587,5 +625,26 @@ mod tests {
         assert!(decode_applied(&[]).is_err());
         assert!(decode_applied(&[9]).is_err());
         assert!(decode_applied(&[UNAVAILABLE, 0]).is_err());
+    }
+
+    /// A forwarded change of the embedding providers or of the catalog of models comes back with its cause (026
+    /// FR-062): a refusal read as a bare one answered `InternalError` on the node that forwarded it.
+    #[test]
+    fn the_refusals_of_the_models_and_the_providers_read_back_with_their_cause() {
+        use teseladb_meta::embedding_models::ModelError;
+        use teseladb_meta::embedding_providers::ProviderError;
+        let errors = ModelError::ALL.into_iter().map(Group0Error::EmbeddingModel).chain(
+            ProviderError::OWN
+                .into_iter()
+                .chain(ModelError::ALL.into_iter().map(ProviderError::Model))
+                .map(Group0Error::EmbeddingProvider),
+        );
+        for e in errors {
+            let a = Some(Applied { index: 4, result: Err(e) });
+            assert_eq!(decode_applied(&encode_applied(a.as_ref())), Ok(a));
+        }
+        assert!(
+            decode_applied(&[REFUSED, 0, 0, 0, 0, 0, 0, 0, 4, EMBEDDING_PROVIDER, 200]).is_err()
+        );
     }
 }

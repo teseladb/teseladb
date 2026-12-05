@@ -520,8 +520,13 @@ fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= MAX_NAME && !name.contains('\0')
 }
 
-/// The checks of a configuration on its own: names, endpoint, models and limits.
-fn check_config(c: &ProviderConfig) -> Result<(), ProviderError> {
+/// The checks of a configuration on its own: names, endpoint, models and limits. Group 0 runs them on every
+/// `SetEmbeddingProvider`; a command runs them first, before it seals any key.
+///
+/// # Errors
+///
+/// The first check that fails.
+pub fn check_config(c: &ProviderConfig) -> Result<(), ProviderError> {
     let model_names = c.models.iter().map(|m| m.name.as_str());
     let names: Vec<&str> = model_names.chain(c.rerank_models.iter().map(String::as_str)).collect();
     if !valid_name(&c.name) || !names.iter().all(|n| valid_name(n)) {
