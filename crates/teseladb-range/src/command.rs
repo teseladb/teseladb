@@ -64,6 +64,10 @@ pub const FORMAT: u8 = 9;
 pub const FORMAT_DERIVED: u8 = 9;
 /// `kind` of [`Command::DerivedWrite`] (026 FR-065 to FR-070).
 pub const KIND_DERIVED_WRITE: u16 = 30;
+/// `kind` of a [`Command::Merge`] whose absorbed state carries, after everything
+/// [`KIND_MERGE_ARCHIVE`] does, the right range's embedding marks and versions waiting for their
+/// derived write (026 FR-066), of format [`FORMAT_DERIVED`].
+pub const KIND_MERGE_DERIVED: u16 = 31;
 /// The format from which a node asks the replica that serves a snapshot's data for the last entry
 /// the data holds, states it when asked, and ingests the data with that entry as the range's
 /// flushed index (007 FR-039): a replica asks only once every node that is not removed records
@@ -199,6 +203,40 @@ pub struct Absorbed {
     pub fences: Vec<crate::fence::Span>,
     /// Its cold tier's cuts and released windows (025 FR-065, [`crate::archive`]).
     pub archive: crate::archive::Archive,
+    /// Its embedding marks and versions waiting for their derived write (026 FR-044, FR-066).
+    pub embed: AbsorbedEmbed,
+}
+
+/// A version waiting for its derived write (026 FR-069): the next ordinal it waits for, which a
+/// merge carries from the right range (005 `range-commands.md`, format 9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Halfway {
+    /// The search index.
+    pub index: u64,
+    /// The version: its commit mark.
+    pub version: Hlc,
+    /// The document's key.
+    pub document: Vec<u8>,
+    /// The next ordinal it waits for; 0 before its first order.
+    pub next: u32,
+}
+
+/// The embedding state of the right range a [`Command::Merge`] takes: per index its mark, and the
+/// versions still waiting for their order. Empty without search indexes of levels 2 and 3.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AbsorbedEmbed {
+    /// Its embedding marks.
+    pub marks: Vec<crate::local_keys::EmbedMark>,
+    /// Its versions waiting for their order.
+    pub halfway: Vec<Halfway>,
+}
+
+impl AbsorbedEmbed {
+    /// Whether the right range had nothing of the embedding: its merge keeps an earlier kind.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.marks.is_empty() && self.halfway.is_empty()
+    }
 }
 
 /// An intent written by a [`Command::PutIntents`] at the entry's mark.
@@ -465,6 +503,7 @@ impl Command {
             Command::Split { .. } => KIND_SPLIT,
             Command::SplitGenesis { .. } => KIND_SPLIT_GENESIS,
             Command::MergeFreeze { .. } => KIND_MERGE_FREEZE,
+            Command::Merge { absorb: Some(a), .. } if !a.embed.is_empty() => KIND_MERGE_DERIVED,
             Command::Merge { absorb: Some(a), .. } if !a.archive.is_empty() => KIND_MERGE_ARCHIVE,
             Command::Merge { absorb: Some(a), .. }
                 if a.records.iter().any(|r| r.reach.is_some()) =>
@@ -501,7 +540,7 @@ impl Command {
             KIND_FREEZE | KIND_RELEASE | KIND_MERGE_ARCHIVE | KIND_CLEARED_INDEXES => {
                 FORMAT_ARCHIVE
             }
-            KIND_DERIVED_WRITE => FORMAT_DERIVED,
+            KIND_DERIVED_WRITE | KIND_MERGE_DERIVED => FORMAT_DERIVED,
             _ => 0,
         }
     }

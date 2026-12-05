@@ -36,6 +36,8 @@ pub struct MergeSource {
     pub fences: Vec<crate::fence::Span>,
     /// Its cold tier's cuts and released windows (025 FR-065).
     pub archive: crate::archive::Archive,
+    /// Its embedding marks and versions waiting for their derived write (026 FR-066).
+    pub embed: crate::command::AbsorbedEmbed,
 }
 
 /// Where a leader's part of a merge is.
@@ -181,10 +183,19 @@ impl RangeHost {
                     l.merge = MergeJob::Idle;
                     // A table that could not be read: the embedder asks again.
                     if let Ok(records) = result {
-                        let MergeSource { right, merge, end, gc, mark, live, fences, archive } =
-                            source;
+                        let MergeSource {
+                            right,
+                            merge,
+                            end,
+                            gc,
+                            mark,
+                            live,
+                            fences,
+                            archive,
+                            embed,
+                        } = source;
                         let absorb =
-                            Some(Absorbed { end, gc, mark, live, records, fences, archive });
+                            Some(Absorbed { end, gc, mark, live, records, fences, archive, embed });
                         propose(core, g, &Command::Merge { right, merge, absorb }, now);
                     }
                     true

@@ -190,6 +190,7 @@ fn a_split_and_a_merge_keep_the_fences_of_their_keys() {
         records: vec![],
         fences: right.fences().to_vec(),
         archive: right.archive().clone(),
+        embed: right.absorbed_embed(),
     };
     let merge = Command::Merge { right: R, merge: 9, absorb: Some(absorb) };
     apply(&mut sm, G, 4, ts(15), &merge);

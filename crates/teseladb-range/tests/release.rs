@@ -349,6 +349,7 @@ fn a_split_cuts_the_released_spans_and_a_merge_joins_them() {
         records: vec![],
         fences: vec![],
         archive: right.archive().clone(),
+        embed: right.absorbed_embed(),
     };
     let merge = Command::Merge { right: R, merge: 9, absorb: Some(absorb) };
     assert_eq!(merge.kind(), KIND_MERGE_ARCHIVE);

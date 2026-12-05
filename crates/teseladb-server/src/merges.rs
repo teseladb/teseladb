@@ -311,6 +311,7 @@ impl Merges {
             live: r.live_bytes(),
             fences: r.fences().to_vec(),
             archive: r.archive().clone(),
+            embed: r.absorbed_embed(),
         });
         // Not ready in time, or ready but not absorbed in time: the merge ends given up, and the
         // right range thaws. Asking for the absorption again without a bound kept a right range
@@ -739,6 +740,7 @@ mod tests {
                 records: vec![],
                 fences: vec![],
                 archive: teseladb_range::archive::Archive::default(),
+                embed: teseladb_range::command::AbsorbedEmbed::default(),
             };
             let merge = Command::Merge { right: GroupId(2), merge: 3, absorb: Some(absorb) };
             let ctx = ApplyCtx { group: GroupId(1), index: 1, term: 1, ts: zero };

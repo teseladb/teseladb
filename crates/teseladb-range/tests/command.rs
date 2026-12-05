@@ -53,6 +53,7 @@ fn samples() -> Vec<Command> {
                 }],
                 fences: vec![(b"a".to_vec(), b"c".to_vec())],
                 archive: teseladb_range::archive::Archive::default(),
+                embed: teseladb_range::command::AbsorbedEmbed::default(),
             }),
         },
         Command::Merge { right: GroupId(7), merge: 41, absorb: None },

@@ -374,13 +374,8 @@ impl RangeSm {
                 out.push((moved, Kind::Put, next.to_be_bytes().to_vec()));
             }
         }
-        let marks: Vec<crate::local_keys::EmbedMark> = self
-            .embed_indexes()
-            .into_iter()
-            .map(|index| crate::local_keys::EmbedMark { index, mark: self.embed_mark(index) })
-            .collect();
         out.extend(
-            crate::local_keys::embed_mark_writes(new_range, &marks)
+            crate::local_keys::embed_mark_writes(new_range, &self.own_embed_marks())
                 .into_iter()
                 .map(|(k, v)| (k, Kind::Put, v)),
         );
@@ -393,6 +388,63 @@ impl RangeSm {
             waiting.retain(|(_, document), _| document.as_slice() < at);
         }
         self.derived.partial.retain(|(_, (_, document)), _| document.as_slice() < at);
+    }
+
+    /// The embedding marks of the range, one per index it knows.
+    fn own_embed_marks(&self) -> Vec<crate::local_keys::EmbedMark> {
+        self.embed_indexes()
+            .into_iter()
+            .map(|index| crate::local_keys::EmbedMark { index, mark: self.embed_mark(index) })
+            .collect()
+    }
+
+    /// What a merge takes from this range as its right range (026 FR-066, 005
+    /// `range-commands.md`): its marks and its versions waiting for their order, with the next
+    /// ordinal each waits for.
+    #[must_use]
+    pub fn absorbed_embed(&self) -> crate::command::AbsorbedEmbed {
+        let halfway = self
+            .derived
+            .pending
+            .iter()
+            .flat_map(|(index, waiting)| {
+                waiting.iter().map(|((version, document), next)| crate::command::Halfway {
+                    index: *index,
+                    version: *version,
+                    document: document.clone(),
+                    next: *next,
+                })
+            })
+            .collect();
+        crate::command::AbsorbedEmbed { marks: self.own_embed_marks(), halfway }
+    }
+
+    /// The local keys a merge writes for the embedding: per index the smaller of the two marks,
+    /// and the right range's versions waiting for their order under this range's prefix.
+    pub(super) fn merge_embed_writes(
+        &self,
+        right: &crate::command::AbsorbedEmbed,
+    ) -> (Vec<crate::local_keys::EmbedMark>, Vec<(Vec<u8>, Vec<u8>)>) {
+        let marks = crate::local_keys::merge_embed_marks(&self.own_embed_marks(), &right.marks);
+        let mut writes = crate::local_keys::embed_mark_writes(self.range, &marks);
+        for h in &right.halfway {
+            let key = pending_key(self.range, h.index, h.version, &h.document);
+            writes.push((key, h.next.to_be_bytes().to_vec()));
+        }
+        (marks, writes)
+    }
+
+    /// After a merge: the range waits for the right range's versions too.
+    pub(super) fn absorb_embed(
+        &mut self,
+        marks: Vec<crate::local_keys::EmbedMark>,
+        right: &crate::command::AbsorbedEmbed,
+    ) {
+        for h in &right.halfway {
+            let waiting = self.derived.pending.entry(h.index).or_default();
+            waiting.insert((h.version, h.document.clone()), h.next);
+        }
+        self.derived.marks = marks.into_iter().map(|m| (m.index, m.mark)).collect();
     }
 
     /// The intervals of the derived writes of the range's documents, one per index it knows.

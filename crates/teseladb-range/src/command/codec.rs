@@ -106,6 +106,39 @@ fn get_reaches(d: &mut Decoder<'_>, records: &mut [CopiedRecord]) -> Result<(), 
     }
     Ok(())
 }
+
+/// The right range's embedding marks and versions waiting for their order (026 FR-066): `var`
+/// with the number of marks and, per mark, its index (u64) and mark; `var` with the number of
+/// versions and, per version, its index (u64), version, document with its length and next ordinal
+/// (u32).
+fn put_embed(e: &mut Encoder, embed: &AbsorbedEmbed) {
+    e.var(embed.marks.len() as u64);
+    for m in &embed.marks {
+        e.u64(m.index);
+        put_hlc(e, m.mark);
+    }
+    e.var(embed.halfway.len() as u64);
+    for h in &embed.halfway {
+        e.u64(h.index);
+        put_hlc(e, h.version);
+        e.bytes(&h.document).u32(h.next);
+    }
+}
+
+fn get_embed(d: &mut Decoder<'_>) -> Result<AbsorbedEmbed, DecodeError> {
+    let mut embed = AbsorbedEmbed::default();
+    for _ in 0..d.var()? {
+        let index = d.u64()?;
+        embed.marks.push(crate::local_keys::EmbedMark { index, mark: get_hlc(d)? });
+    }
+    for _ in 0..d.var()? {
+        let (index, version) = (d.u64()?, get_hlc(d)?);
+        let (document, next) = (d.bytes()?.to_vec(), d.u32()?);
+        embed.halfway.push(Halfway { index, version, document, next });
+    }
+    Ok(embed)
+}
+
 impl Command {
     /// Encodes the command as an envelope payload.
     pub fn encode(&self) -> Vec<u8> {
@@ -169,11 +202,16 @@ impl Command {
                     e.u64(a.live);
                     put_copied(&mut e, &a.records);
                     crate::fence::put(&mut e, &a.fences);
-                    if matches!(self.kind(), KIND_MERGE_REACHING | KIND_MERGE_ARCHIVE) {
+                    let kind = self.kind();
+                    if matches!(kind, KIND_MERGE_REACHING | KIND_MERGE_ARCHIVE | KIND_MERGE_DERIVED)
+                    {
                         put_reaches(&mut e, &a.records);
                     }
-                    if self.kind() == KIND_MERGE_ARCHIVE {
+                    if matches!(kind, KIND_MERGE_ARCHIVE | KIND_MERGE_DERIVED) {
                         a.archive.put(&mut e);
+                    }
+                    if kind == KIND_MERGE_DERIVED {
+                        put_embed(&mut e, &a.embed);
                     }
                 }
             }
@@ -348,7 +386,7 @@ impl Command {
                 };
                 Command::AdjustCounts { base, counts, sizes }
             }
-            KIND_MERGE | KIND_MERGE_REACHING | KIND_MERGE_ARCHIVE => {
+            KIND_MERGE | KIND_MERGE_REACHING | KIND_MERGE_ARCHIVE | KIND_MERGE_DERIVED => {
                 let (right, merge) = (GroupId(d.u64()?), d.u64()?);
                 let absorb = if d.bool()? {
                     let end = d.bytes()?.to_vec();
@@ -358,11 +396,15 @@ impl Command {
                     if kind != KIND_MERGE {
                         get_reaches(&mut d, &mut records)?;
                     }
-                    let archive = match kind == KIND_MERGE_ARCHIVE {
+                    let archive = match matches!(kind, KIND_MERGE_ARCHIVE | KIND_MERGE_DERIVED) {
                         true => crate::archive::Archive::get(&mut d)?,
                         false => crate::archive::Archive::default(),
                     };
-                    Some(Absorbed { end, gc, mark, live, records, fences, archive })
+                    let embed = match kind == KIND_MERGE_DERIVED {
+                        true => get_embed(&mut d)?,
+                        false => AbsorbedEmbed::default(),
+                    };
+                    Some(Absorbed { end, gc, mark, live, records, fences, archive, embed })
                 } else {
                     None
                 };

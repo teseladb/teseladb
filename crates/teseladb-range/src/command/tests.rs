@@ -299,6 +299,95 @@ fn a_split_hands_the_new_range_its_pending_versions_and_its_mark() {
     assert_eq!(right.embed_indexes(), vec![INDEX]);
 }
 
+/// Splits `r` at `\x01m` into range 8 and opens the right half with the same catalog.
+fn split_in_two(r: &mut Replica, at: Hlc) -> RangeSm {
+    let split =
+        Command::Split { at: b"\x01m".to_vec(), new_range: RIGHT, records: vec![], right_live: 0 };
+    r.apply(at, &split);
+    let right = RangeSm::try_open(RIGHT, b"\x01m".to_vec(), END.to_vec(), r.lsm.clone());
+    let mut right = right.unwrap().expect("in memory");
+    let shape = Some(IndexShape { definition: DEFINITION, dims: DIMS });
+    right.set_embed_catalog(Rc::new(Catalog { shape }));
+    right
+}
+
+const RIGHT: GroupId = GroupId(8);
+
+/// The merge of range 8 into `r`, with what the right range froze.
+fn merge_of(right: &RangeSm, mark: Hlc) -> Command {
+    let absorb = crate::command::Absorbed {
+        end: END.to_vec(),
+        gc: Hlc { physical: 0, logical: 0 },
+        mark,
+        live: 0,
+        records: vec![],
+        fences: vec![],
+        archive: crate::archive::Archive::default(),
+        embed: right.absorbed_embed(),
+    };
+    Command::Merge { right: RIGHT, merge: 1, absorb: Some(absorb) }
+}
+
+#[test]
+fn a_merge_carries_the_right_ranges_halfway_versions_with_their_next_ordinal() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    r.write(b"\x01n", ts(11));
+    let mut right = split_in_two(&mut r, ts(12));
+    // The right range applies the first chunk of its version and waits for ordinal 2.
+    let chunk = Command::DerivedWrite { body: vectors(b"\x01n", ts(11), &[0, 1], false).encode() };
+    let ctx = ApplyCtx { group: RIGHT, index: 1, term: 1, ts: ts(13) };
+    assert_eq!(right.apply(&chunk.encode(), &ctx).unwrap(), RangeOutput::Applied { ts: ts(13) });
+    r.derived(ts(14), &vectors(b"\x01b", ts(10), &[0], true));
+    assert_eq!(r.sm.embed_mark(INDEX), ts(14));
+
+    let merge = merge_of(&right, ts(13));
+    assert_eq!(merge.kind(), crate::command::KIND_MERGE_DERIVED);
+    assert_eq!(merge.format(), crate::command::FORMAT_DERIVED);
+    assert_eq!(Command::decode(&merge.encode()), Ok(merge.clone()));
+    assert_eq!(r.apply(ts(15), &merge), RangeOutput::Merged { right: RIGHT, merge: 1 });
+
+    assert_eq!(r.sm.embed_mark(INDEX), below(ts(11)), "the right range's version still waits");
+    let again = r.derived(ts(16), &vectors(b"\x01n", ts(11), &[0, 1], false));
+    assert_eq!(again, RangeOutput::DerivedDiscarded, "its first chunk is already applied");
+    let rest = r.derived(ts(17), &vectors(b"\x01n", ts(11), &[2], true));
+    assert_eq!(rest, RangeOutput::Applied { ts: ts(17) });
+    assert_eq!(r.sm.embed_mark(INDEX), ts(17));
+}
+
+#[test]
+fn a_merged_range_keeps_the_halfway_versions_and_the_smaller_mark_after_a_restart() {
+    let mut r = Replica::new();
+    r.write(b"\x01n", ts(11));
+    let right = split_in_two(&mut r, ts(12));
+    let merge = merge_of(&right, ts(12));
+    r.apply(ts(15), &merge);
+    let Replica { mut disk, lsm, .. } = r;
+    lsm.borrow_mut().flush();
+    lsm.borrow_mut().run_io(&mut disk, Nanos::ZERO);
+    let reopened = RangeSm::open(G, START.to_vec(), END.to_vec(), lsm.clone(), &mut disk).unwrap();
+    assert_eq!(reopened.embed_mark(INDEX), below(ts(11)));
+    let interval = crate::local_keys::embed_marks_interval(G);
+    let mut stored = Replica { disk, lsm, sm: reopened, index: 3 };
+    let view = stored.lsm.borrow().view();
+    let newest = Hlc { physical: u64::MAX, logical: u32::MAX };
+    let mut cursor = view.scan(&interval.0, &interval.1, newest);
+    let mut found = Vec::new();
+    loop {
+        match cursor.next(&mut stored.lsm.borrow_mut()) {
+            teseladb_lsm::Step::Item(i) => found.push(i.value.to_vec()),
+            teseladb_lsm::Step::Done => break,
+            teseladb_lsm::Step::Failed(e) => panic!("{e}"),
+            teseladb_lsm::Step::Miss(_) => {
+                stored.lsm.borrow_mut().run_io(&mut stored.disk, Nanos::ZERO);
+            }
+        }
+    }
+    // The smaller of the left range's mark (its last mark) and the right range's.
+    let marks: Vec<Option<Hlc>> = found.iter().map(|v| crate::sm::decode_hlc(v)).collect();
+    assert_eq!(marks, vec![Some(below(ts(11)))]);
+}
+
 #[test]
 fn a_derived_write_is_a_command_of_format_9() {
     let c = Command::DerivedWrite { body: vectors(b"\x01b", ts(10), &[0], true).encode() };

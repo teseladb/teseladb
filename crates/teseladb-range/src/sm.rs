@@ -1492,6 +1492,10 @@ impl RangeSm {
         }
         // The absorbed range's documents are counted again with this range's (007 FR-039).
         writes.extend(self.counts_dirty_write(ctx.index));
+        // The smaller embedding mark of each index and the right range's versions waiting for
+        // their derived write (026 FR-066).
+        let (embed_marks, embed_writes) = self.merge_embed_writes(&a.embed);
+        writes.extend(embed_writes);
         let entries: Vec<EntryWrite<'_>> =
             writes.iter().map(|(k, v)| EntryWrite { key: k, kind: Kind::Put, value: v }).collect();
         self.write(ctx.index, ctx.ts, &entries)?;
@@ -1502,6 +1506,7 @@ impl RangeSm {
         self.fences = fences;
         self.archive = Arc::new(archive);
         self.last_split = ctx.index;
+        self.absorb_embed(embed_marks, &a.embed);
         Ok(RangeOutput::Merged { right, merge })
     }
 

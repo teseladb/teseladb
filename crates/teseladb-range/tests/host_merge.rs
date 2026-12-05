@@ -116,6 +116,7 @@ fn the_left_leader_absorbs_its_frozen_neighbour() {
         live: sm.live_bytes(),
         fences: vec![],
         archive: teseladb_range::archive::Archive::default(),
+        embed: teseladb_range::command::AbsorbedEmbed::default(),
     };
     let right_live = sm.live_bytes();
     let left_live = c.nodes[&l].core.state_machine(G).unwrap().live_bytes();
@@ -167,6 +168,7 @@ fn a_merge_given_up_leaves_both_ranges_and_the_right_one_thaws() {
         live: sm.live_bytes(),
         fences: vec![],
         archive: teseladb_range::archive::Archive::default(),
+        embed: teseladb_range::command::AbsorbedEmbed::default(),
     };
     assert!(c.nodes.get_mut(&l).unwrap().host.absorb(G, source));
     c.follow();
@@ -250,6 +252,7 @@ fn a_table_that_cannot_be_read_drops_the_absorption_until_it_is_asked_again() {
         live: 0,
         fences: vec![],
         archive: teseladb_range::archive::Archive::default(),
+        embed: teseladb_range::command::AbsorbedEmbed::default(),
     };
     assert!(c.nodes.get_mut(&l).unwrap().host.absorb(G, source.clone()));
     c.follow();
@@ -278,6 +281,7 @@ fn a_merge_is_given_up_while_its_absorption_reads_the_right_range() {
         live: sm.live_bytes(),
         fences: vec![],
         archive: teseladb_range::archive::Archive::default(),
+        embed: teseladb_range::command::AbsorbedEmbed::default(),
     };
     let now = c.now;
     let node = c.nodes.get_mut(&l).unwrap();

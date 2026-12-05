@@ -137,6 +137,7 @@ fn absorb(core: &mut Core, r: &RangeSm) -> Command {
         records,
         fences: r.fences().to_vec(),
         archive: r.archive().clone(),
+        embed: r.absorbed_embed(),
     };
     Command::Merge { right: R, merge: MERGE, absorb: Some(absorbed) }
 }
