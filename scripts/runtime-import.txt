@@ -134,6 +134,11 @@ crates/teseladb-infer-ops/src/math/binary/broadcast.rs
 crates/teseladb-infer-ops/src/math/binary/mod.rs
 crates/teseladb-infer-ops/src/math/binary/num.rs
 crates/teseladb-infer-ops/src/math/binary/tests.rs
+crates/teseladb-infer-ops/src/math/linalg/det.rs
+crates/teseladb-infer-ops/src/math/linalg/einsum.rs
+crates/teseladb-infer-ops/src/math/linalg/gemm.rs
+crates/teseladb-infer-ops/src/math/linalg/matmul.rs
+crates/teseladb-infer-ops/src/math/linalg/matmul_helper.rs
 crates/teseladb-infer-ops/src/math/linalg/tests/det.rs
 crates/teseladb-infer-ops/src/math/linalg/tests/einsum.rs
 crates/teseladb-infer-ops/src/math/linalg/tests/gemm.rs

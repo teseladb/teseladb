@@ -123,3 +123,9 @@ ReduceMin
 ReduceProd
 ReduceSum
 ReduceSumSquare
+
+# The linear algebra operators (math/linalg, T250).
+Det
+Einsum
+Gemm
+MatMul
