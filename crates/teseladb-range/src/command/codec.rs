@@ -205,6 +205,9 @@ impl Command {
             Command::SplitGenesis { parent, at_index, end } => {
                 e.u64(parent.0).u64(*at_index).bytes(end);
             }
+            Command::DerivedWrite { body } => {
+                e.raw(body);
+            }
             Command::PutIntents { txn, record_key, intents } => {
                 e.u128(txn.0).bytes(record_key).var(intents.len() as u64);
                 for i in intents {
@@ -305,6 +308,7 @@ impl Command {
                 Command::SplitGenesis { parent, at_index, end: d.bytes()?.to_vec() }
             }
             KIND_MERGE_FREEZE => Command::MergeFreeze { merge: d.u64()? },
+            KIND_DERIVED_WRITE => Command::DerivedWrite { body: d.raw(d.remaining())?.to_vec() },
             KIND_FENCE => {
                 let (start, end) = (d.bytes()?.to_vec(), d.bytes()?.to_vec());
                 Command::Fence { start, end, on: d.bool()? }

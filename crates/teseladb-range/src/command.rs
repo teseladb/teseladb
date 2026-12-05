@@ -56,9 +56,14 @@ pub const KIND_FENCE: u16 = 16;
 /// [`KIND_RESOLVE_INTENTS_SIZED`] and [`KIND_ADJUST_SIZED`], 6 [`KIND_FREEZE`], [`KIND_RELEASE`]
 /// and [`KIND_MERGE_ARCHIVE`], 7 no command but the snapshots that carry exact counts
 /// ([`FORMAT_SNAPSHOT_COUNTS`]), 8 no command but the data of a snapshot that states the last
-/// entry it holds ([`FORMAT_STATED_INDEX`]). A node records it in Group 0 (FR-027), and a leader
-/// writes a command of a format only once every node that is not removed records it.
-pub const FORMAT: u8 = 8;
+/// entry it holds ([`FORMAT_STATED_INDEX`]), 9 [`KIND_DERIVED_WRITE`]. A node records it in Group
+/// 0 (FR-027), and a leader writes a command of a format only once every node that is not removed
+/// records it.
+pub const FORMAT: u8 = 9;
+/// The format of [`KIND_DERIVED_WRITE`] (026 FR-065, `contracts/derived-writes.md`).
+pub const FORMAT_DERIVED: u8 = 9;
+/// `kind` of [`Command::DerivedWrite`] (026 FR-065 to FR-070).
+pub const KIND_DERIVED_WRITE: u16 = 30;
 /// The format from which a node asks the replica that serves a snapshot's data for the last entry
 /// the data holds, states it when asked, and ingests the data with that entry as the range's
 /// flushed index (007 FR-039): a replica asks only once every node that is not removed records
@@ -417,6 +422,14 @@ pub enum Command {
         /// Their bytes of BSON and of keys at `base`, from [`FORMAT_SIZED`] on.
         sizes: Option<Vec<(crate::doc_count::Coll, crate::doc_count::Size)>>,
     },
+    /// The vectors of a version of a document for a search index of levels 2 and 3, or its reason
+    /// to stay without vector (026 FR-065 to FR-070): `body` is the body of
+    /// `teseladb_embed::derived::DerivedWrite`, which only the index's dimensions decode, so the
+    /// range reads it when it applies the entry.
+    DerivedWrite {
+        /// The encoded body.
+        body: Vec<u8>,
+    },
     /// First entry of a range born from a split: its parent, the entry that cut it and its end,
     /// so that a replica that replays the range's log from its first entry knows its bounds.
     SplitGenesis {
@@ -471,6 +484,7 @@ impl Command {
             Command::ClearedIndexes { .. } => KIND_CLEARED_INDEXES,
             Command::AdjustCounts { sizes: Some(_), .. } => KIND_ADJUST_SIZED,
             Command::AdjustCounts { sizes: None, .. } => KIND_ADJUST_COUNTS,
+            Command::DerivedWrite { .. } => KIND_DERIVED_WRITE,
         }
     }
 
@@ -487,6 +501,7 @@ impl Command {
             KIND_FREEZE | KIND_RELEASE | KIND_MERGE_ARCHIVE | KIND_CLEARED_INDEXES => {
                 FORMAT_ARCHIVE
             }
+            KIND_DERIVED_WRITE => FORMAT_DERIVED,
             _ => 0,
         }
     }

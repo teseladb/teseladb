@@ -26,7 +26,10 @@ use crate::command::{Command, DedupRecord, Put};
 use crate::doc_count::{self, Change, Coll, Counts};
 use crate::fence::Span;
 
+mod derived;
 mod txn;
+
+pub use derived::{DERIVED_VALUE, Delivered, Delivery, EmbedCatalog, IndexShape};
 
 /// Prefix of the local key space: the keys under which the storage takes the values as raw
 /// bytes, with no type in their first byte (004 FR-047).
@@ -258,6 +261,10 @@ pub enum RangeOutput {
     /// range's `MergeFreeze` (007 FR-009): nothing of it was written, on every replica alike, and
     /// the range goes on. Its proposer gets `OutOfRange` and asks again where the keys went.
     MergeFrozen,
+    /// A `DerivedWrite` the rules of `contracts/derived-writes.md` of 026 discard: a duplicate, a
+    /// copy whose origin has no vectors, an index dropped or of another definition. Nothing of it
+    /// was written, on every replica alike.
+    DerivedDiscarded,
 }
 
 /// What the host of a core reads from the state machine of each of its ranges.
@@ -434,6 +441,8 @@ pub struct RangeSm {
     /// The cold tier's cuts and released windows (025 FR-065), shared with the leader's
     /// published view and replaced, never changed in place.
     archive: Arc<Archive>,
+    /// The versions waiting for their derived write and the embedding marks (026 FR-044).
+    derived: derived::Derived,
 }
 
 /// What a `Write` carries besides its versions: its idempotence record, and its change of the
@@ -660,7 +669,15 @@ impl RangeSm {
         assert!(start.first().is_some_and(|b| *b > LOCAL) && start < end, "bounds of a data range");
         let state = read_state(range, |k| read_local_raw(&lsm, disk, k).map(Some))?
             .expect("a read that runs its I/O ends");
-        Ok(RangeSm::with_state(range, start, end, lsm, state))
+        let mut wait = |l: &RefCell<Lsm>| {
+            l.borrow_mut().run_io(disk, Nanos::ZERO);
+            true
+        };
+        let derived =
+            derived::Derived::load(&lsm, range, &mut wait)?.expect("a read that runs its I/O ends");
+        let mut sm = RangeSm::with_state(range, start, end, lsm, state);
+        sm.derived = derived;
+        Ok(sm)
     }
 
     /// [`RangeSm::open`] without waiting for the disk: `Ok(None)` while a local key needs a block
@@ -673,8 +690,15 @@ impl RangeSm {
         lsm: Rc<RefCell<Lsm>>,
     ) -> Result<Option<RangeSm>, LsmError> {
         assert!(start.first().is_some_and(|b| *b > LOCAL) && start < end, "bounds of a data range");
-        let state = read_state(range, |k| try_read_local_raw(&lsm, k))?;
-        Ok(state.map(|s| RangeSm::with_state(range, start, end, lsm, s)))
+        let Some(state) = read_state(range, |k| try_read_local_raw(&lsm, k))? else {
+            return Ok(None);
+        };
+        let Some(derived) = derived::Derived::load(&lsm, range, &mut |_| false)? else {
+            return Ok(None);
+        };
+        let mut sm = RangeSm::with_state(range, start, end, lsm, state);
+        sm.derived = derived;
+        Ok(Some(sm))
     }
 
     fn with_state(
@@ -741,6 +765,7 @@ impl RangeSm {
             fences: s.fences,
             next_local: s.next_local,
             archive: Arc::new(s.archive),
+            derived: derived::Derived::default(),
         }
     }
 
@@ -908,7 +933,13 @@ impl RangeSm {
 
     /// The intervals a snapshot of the range exports: its local keys and its data (FR-012).
     pub fn intervals(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
-        vec![crate::snapshot::local_interval(self.range), (self.start.clone(), self.end.clone())]
+        let mut out = vec![
+            crate::snapshot::local_interval(self.range),
+            (self.start.clone(), self.end.clone()),
+        ];
+        // The derived writes of its documents travel with them (026 FR-066).
+        out.extend(self.derived_intervals());
+        out
     }
 
     /// Its first key and the first key past it.
@@ -1039,7 +1070,18 @@ impl RangeSm {
         if let Some(v) = &counts_value {
             writes.push(EntryWrite { key: &counts_key, kind: Kind::Put, value: v });
         }
+        // The versions that need a derived write wait for it from this entry (026 FR-069); a range
+        // without a catalog asks nothing.
+        let pending = self.derived.pending_writes(
+            self.range,
+            ctx.ts,
+            puts.iter().map(|p| (p.key.as_slice(), p.value_type, p.value.as_slice())),
+        );
+        for (_, _, key) in &pending {
+            writes.push(EntryWrite { key, kind: Kind::Put, value: &derived::FIRST_ORDINAL });
+        }
         self.write(ctx.index, ctx.ts, &writes)?;
+        self.derived.note_pending(ctx.ts, pending);
         self.last_mark = ctx.ts;
         self.live = live;
         if let Some(n) = given {
@@ -1332,6 +1374,9 @@ impl RangeSm {
                 (local_key(new_range, ARCHIVE), self.archive.clip(at, &self.end).encode()),
             ],
         };
+        // The new range takes the pending versions of its documents and the embedding marks
+        // (026 FR-044).
+        let embed_writes = self.split_embed_writes(at, new_range);
         let writes: Vec<EntryWrite<'_>> = born
             .iter()
             .map(|(k, v)| EntryWrite { key: k, kind: Kind::Put, value: v })
@@ -1352,8 +1397,14 @@ impl RangeSm {
                 kind: Kind::Put,
                 value: v,
             }))
+            .chain(embed_writes.iter().map(|(k, kind, v)| EntryWrite {
+                key: k,
+                kind: *kind,
+                value: v,
+            }))
             .collect();
         self.write(ctx.index, ctx.ts, &writes)?;
+        self.keep_embed_below(at);
         self.end = at.to_vec();
         self.end_applied = true;
         self.live = left_live;
@@ -1732,6 +1783,7 @@ impl StateMachine for RangeSm {
                 self.apply_fence(&(start, end), on, ctx)?;
                 RangeOutput::Applied { ts: ctx.ts }
             }
+            Command::DerivedWrite { body } => self.apply_derived(&body, ctx)?,
             Command::AdjustCounts { base, counts, sizes } => {
                 self.apply_adjust(base, (&counts, sizes.as_deref()), ctx)?;
                 RangeOutput::Applied { ts: ctx.ts }
@@ -2022,6 +2074,7 @@ fn writes_under_freeze(cmd: &Command) -> bool {
         // Faulty variant (007 T017): a range frozen for a merge goes on taking writes.
         Command::Write { .. } => cfg!(not(teseladb_bug = "merge_without_freeze")),
         Command::PutIntents { .. }
+        | Command::DerivedWrite { .. }
         | Command::EndTxn { .. }
         | Command::PushTxn { .. }
         | Command::ForgetRecord { .. }
@@ -2057,6 +2110,7 @@ fn touches_records(cmd: &Command) -> bool {
         | Command::Fence { .. }
         | Command::Freeze { .. }
         | Command::Release { .. }
+        | Command::DerivedWrite { .. }
         | Command::ClearedIndexes { .. } => false,
         Command::Write { puts, deletes, .. } => puts
             .iter()

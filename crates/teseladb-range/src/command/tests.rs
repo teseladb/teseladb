@@ -279,6 +279,27 @@ fn the_pending_versions_and_the_mark_survive_a_restart() {
 }
 
 #[test]
+fn a_split_hands_the_new_range_its_pending_versions_and_its_mark() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    r.write(b"\x01n", ts(11));
+    let split = Command::Split {
+        at: b"\x01m".to_vec(),
+        new_range: GroupId(8),
+        records: vec![],
+        right_live: 0,
+    };
+    r.apply(ts(12), &split);
+    assert_eq!(r.sm.embed_mark(INDEX), below(ts(10)), "the left half keeps its own version");
+    r.derived(ts(13), &vectors(b"\x01b", ts(10), &[0], true));
+    assert_eq!(r.sm.embed_mark(INDEX), ts(13), "the version of the right half left with it");
+    let right = RangeSm::try_open(GroupId(8), b"\x01m".to_vec(), END.to_vec(), r.lsm.clone());
+    let right = right.unwrap().expect("in memory");
+    assert_eq!(right.embed_mark(INDEX), below(ts(11)));
+    assert_eq!(right.embed_indexes(), vec![INDEX]);
+}
+
+#[test]
 fn a_derived_write_is_a_command_of_format_9() {
     let c = Command::DerivedWrite { body: vectors(b"\x01b", ts(10), &[0], true).encode() };
     assert_eq!(c.kind(), crate::command::KIND_DERIVED_WRITE);
