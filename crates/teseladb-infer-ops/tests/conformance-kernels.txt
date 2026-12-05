@@ -144,3 +144,7 @@ GlobalAveragePool
 GlobalMaxPool
 LpPool
 MaxPool
+
+# The convolutions (nn/conv, T254).
+Conv
+ConvTranspose

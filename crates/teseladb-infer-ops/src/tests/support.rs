@@ -17,7 +17,7 @@ use teseladb_infer::exec::{KernelContext, KernelOutput, KernelRegistry, Parallel
 use teseladb_infer::model::{
     AttrValue, Attribute, Graph, Initializer, Model, Node, Opset, Value, ValueType,
 };
-use teseladb_infer::shape::infer_model;
+use teseladb_infer::shape::{infer_model, merge_shape};
 use teseladb_infer::tensor::{DataType, Element, JobMemory, SymbolicShape, Tensor, TensorShape};
 
 /// The opset version of the standard domain a test runs at unless it names one: the last the executor loads.
@@ -370,7 +370,9 @@ impl OpTester {
 
     /// The reason the shape inference of the node's schema refuses it, given the shapes of its inputs, as the
     /// original's tester resolves its graph before it runs the kernel; `None` when inference takes it. Weights are
-    /// given as inputs, so inference sees their shapes and not their values.
+    /// given as inputs, so inference sees their shapes and not their values. The original's `AddData` declares the
+    /// expected outputs with their shapes too, and its graph merges each inferred output shape into the declared one
+    /// (`MergeShapeInfo` of `graph.cc`): that merge is the last check.
     fn inference_failure(&self) -> Option<String> {
         let mut graph = self.graph();
         let given = self.inputs.len();
@@ -385,9 +387,19 @@ impl OpTester {
             (0..given as u32).filter(|&i| !self.inputs[i as usize].missing).collect::<Vec<u32>>();
         graph.initializers = Vec::new();
         let opsets = vec![Opset { domain: String::new(), version: self.version }];
-        infer_model(&Model { opsets, graph, functions: Vec::new() }, &[])
-            .err()
-            .map(|e| e.to_string())
+        let model = match infer_model(&Model { opsets, graph, functions: Vec::new() }, &[]) {
+            Ok(model) => model,
+            Err(e) => return Some(e.to_string()),
+        };
+        if !self.shape_to_tensor_data {
+            return None;
+        }
+        let inferred = model.graph.values.iter().skip(given).map(|v| v.ty.as_ref());
+        self.outputs.iter().zip(inferred).find_map(|(want, ty)| {
+            let source = ty.and_then(|t| t.shape.as_ref())?;
+            let mut target = SymbolicShape::from_fixed(want.tensor.shape()).dims().to_vec();
+            merge_shape(source.dims(), &mut target).err().map(|e| e.to_string())
+        })
     }
 
     /// Runs the node and fails unless it fails with a reason that holds `expected`: the reason of the shape

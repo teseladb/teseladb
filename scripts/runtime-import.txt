@@ -161,6 +161,10 @@ crates/teseladb-infer-ops/src/math/linalg/tests/einsum.rs
 crates/teseladb-infer-ops/src/math/linalg/tests/gemm.rs
 crates/teseladb-infer-ops/src/math/linalg/tests/matmul.rs
 crates/teseladb-infer-ops/src/math/unary/mod.rs
+crates/teseladb-infer-ops/src/nn/conv/conv_attributes.rs
+crates/teseladb-infer-ops/src/nn/conv/conv_transpose.rs
+crates/teseladb-infer-ops/src/nn/conv/conv_transpose_attributes.rs
+crates/teseladb-infer-ops/src/nn/conv/convolution.rs
 crates/teseladb-infer-ops/src/nn/conv/pool.rs
 crates/teseladb-infer-ops/src/nn/conv/pool_attributes.rs
 crates/teseladb-infer-ops/src/nn/conv/pool_functors.rs
