@@ -50,6 +50,7 @@ pub mod diagnostic_capture;
 pub mod embed_catalog;
 pub mod embed_metrics;
 pub mod embed_models;
+pub mod embed_outbound;
 pub mod embed_providers;
 pub mod embed_query;
 pub mod engine_jobs;

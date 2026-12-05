@@ -120,8 +120,8 @@ pub enum IndexError {
     BadResponse(ResponseError),
     /// The deadline of the job passed before an answer; the last failure's detail.
     Unavailable(String),
-    /// The node does not admit the address of the endpoint, or another failure the server found before sending.
-    Address(String),
+    /// The node did not send the request: it does not admit the address of the endpoint, or the key does not open.
+    NotSent(String),
 }
 
 /// The outcome of a job.

@@ -428,9 +428,9 @@ fn a_redirection_is_not_followed_and_fails_the_index() {
 fn an_address_the_node_refuses_fails_the_job() {
     let mut job = Job::new(config(ApiShape::WithMode), Mode::Query, texts(1), None);
     let _ = send(&mut job, 0);
-    job.fail(IndexError::Address("10.0.0.1 is private".into()));
+    job.fail(IndexError::NotSent("10.0.0.1 is private".into()));
     assert_eq!(job.step(0), Step::Done);
-    assert_eq!(failed(job), IndexError::Address("10.0.0.1 is private".into()));
+    assert_eq!(failed(job), IndexError::NotSent("10.0.0.1 is private".into()));
 }
 
 #[test]
