@@ -2,6 +2,8 @@
 // Origin: 8a66ed196756ef7ccfd968bc9ee820aac4daaf877b80b05ea605e725e7a2f9ea
 // Origin: 9596b888098bf6fadd3eff2139355aa9e8b50cede7f3b93e283287958bed904f
 // Origin: bdda07a5933b13f427e01b9966558dd0454ea2834a8659a2e7eef2614e9ac3eb
+// Origin: 29669ee77957e54e9dc535d947f4e79f450caf74d3acf06d31affd41d7fce852
+// Origin: aea083e2a524ae9acd22247b27301a8514b4465ec5256bd1ced6097cb7cf7d98
 //! Tests of type and shape inference (026 T218), translated from the format's inference tests of the pinned
 //! version: every model those tests infer whose operators are in scope, with what the original infers for it with
 //! data propagation on (`testdata/inference_cases.txt`, written from the tests by the compat repository's
@@ -544,4 +546,135 @@ fn trilu_keeps_the_type_and_shape_of_its_input_in_both_domains() {
             assert_eq!(out, vec![Some((dtype, fixed(shape)))], "{domain} {shape:?}");
         }
     }
+}
+
+/// `ShapeInferenceTest.BasicTest` of the original's framework tests: `Cast` keeps the shape and takes the type of
+/// its attribute.
+#[test]
+fn cast_keeps_the_shape_of_its_input() {
+    let out = OneNode::new(teseladb_names::ONNX_DOMAIN_DEFAULT, "Cast")
+        .input("X1", DataType::F32, &[1, 50, 100])
+        .int("to", 6)
+        .infer()
+        .expect("infers");
+    assert_eq!(out, vec![Some((DataType::I32, fixed(&[1, 50, 100])))]);
+}
+
+/// A test model of the original's data propagation tests (`testdata/propagation`).
+macro_rules! propagation_model {
+    ($name:literal) => {
+        include_bytes!(concat!("testdata/propagation/test_shape_data_propagation_", $name, ".onnx"))
+    };
+}
+
+/// The inferred graph outputs of a model, after its named input dimensions take the given sizes, as the original's
+/// session option `AddFreeDimensionOverrideByName` makes them.
+fn propagated_outputs(bytes: &[u8], overrides: &[(&str, usize)]) -> Vec<Option<Vec<Dim>>> {
+    let mut loaded = load(bytes, &Limits::default(), &NoExternalFiles).expect("the model loads");
+    let graph = &mut loaded.model.graph;
+    for &input in &graph.inputs.clone() {
+        let Some(ty) = graph.values[usize::try_from(input).expect("an index")].ty.as_mut() else {
+            continue;
+        };
+        if let Some(shape) = &ty.shape {
+            let dims = shape
+                .dims()
+                .iter()
+                .map(|d| match d {
+                    Dim::Param(p) => overrides
+                        .iter()
+                        .find(|(name, _)| name == p)
+                        .map_or_else(|| d.clone(), |&(_, v)| Dim::Value(v)),
+                    _ => d.clone(),
+                })
+                .collect();
+            ty.shape = Some(crate::tensor::SymbolicShape::new(dims).expect("a shape"));
+        }
+    }
+    let model = infer_model(&loaded.model, &loaded.weights).expect("infers");
+    model
+        .graph
+        .outputs
+        .iter()
+        .map(|&o| {
+            let value = &model.graph.values[usize::try_from(o).expect("an index")];
+            value.ty.as_ref().and_then(|t| t.shape.as_ref().map(|s| s.dims().to_vec()))
+        })
+        .collect()
+}
+
+/// `ShapeInferenceV2Test.PartialDataPropagationTest` of the original's framework tests: the shapes computed from
+/// `Shape`, `Gather`, `Mul`, `Unsqueeze`, `Concat` and `Squeeze` reach `Reshape`, once the free dimensions are fixed;
+/// a model whose nodes are not in order, and one that unsqueezes a shape of 16 dimensions, load.
+#[test]
+fn partial_data_propagation_reaches_reshape() {
+    let free = [("batch", 1), ("width", 64), ("height", 64)];
+    let cases: [(&[u8], &[usize]); 3] = [
+        (propagation_model!("with_shape_related_nodes"), &[1, 3, 64, 64]),
+        (propagation_model!("with_shape_related_nodes_v2"), &[1, 3, 4096]),
+        (propagation_model!("with_shape_related_nodes_v3"), &[1, 3, 4096]),
+    ];
+    for (i, (bytes, expected)) in cases.into_iter().enumerate() {
+        assert_eq!(propagated_outputs(bytes, &free), vec![fixed(expected)], "model {i}");
+    }
+    propagated_outputs(propagation_model!("with_shape_related_nodes_v4"), &[]);
+    // The original's last model has an input of 16 dimensions, over the executor's limit of 8
+    // (`contracts/graph-runtime.md`, «Límites»): the reader refuses it before inference.
+    let refused =
+        load(propagation_model!("unsqueeze_inmemory_int64"), &Limits::default(), &NoExternalFiles);
+    assert!(
+        matches!(
+            refused,
+            Err(crate::model::GraphError::Onnx(crate::onnx::OnnxError::RankTooLarge { .. }))
+        ),
+        "{refused:?}"
+    );
+}
+
+/// `GatherToTopKRankPreservationTest`, `GatherMulToTopKRankPreservationTest`, `ShapeMulMultiElementNoScalarCollapseTest`
+/// and `GatherSqueezeRangeRankPreservationTest` of the original's data propagation tests: a size taken from a shape
+/// reaches `TopK`, `ConstantOfShape` and `Range` with its rank.
+#[test]
+fn propagated_sizes_keep_their_rank() {
+    let topk = vec![fixed(&[2000]), fixed(&[2000])];
+    assert_eq!(propagated_outputs(propagation_model!("gather_topk"), &[]), topk);
+    assert_eq!(propagated_outputs(propagation_model!("gather_mul_topk"), &[]), topk);
+    assert_eq!(
+        propagated_outputs(propagation_model!("shape_mul_constantofshape"), &[]),
+        vec![fixed(&[9, 16])]
+    );
+    assert_eq!(
+        propagated_outputs(propagation_model!("gather_squeeze_range"), &[]),
+        vec![fixed(&[2000])]
+    );
+}
+
+/// `GatherUnsqueezeDeclineTest` of the original's data propagation tests: a `Squeeze` of a value of rank 2, or of one
+/// a `Unsqueeze` raised to rank 2, gives no size to `Range`, whose length stays unknown.
+#[test]
+fn a_size_of_rank_two_does_not_reach_range() {
+    let outputs = propagated_outputs(propagation_model!("decline_combined"), &[]);
+    assert_eq!(outputs.len(), 2);
+    for shape in outputs {
+        let shape = shape.expect("a shape of rank 1");
+        assert_eq!(shape.len(), 1);
+        assert!(!matches!(shape[0], Dim::Value(_)), "{shape:?}");
+    }
+}
+
+/// `SinglePropagatedShapeValueGuardTest` and `SetSinglePropagatedShapeValueKeepsSingleChannelTest` of the original's
+/// data propagation tests, on the executor's data of shapes: a scalar or a list of one size gives that size as data,
+/// with its own rank; a list of several sizes keeps them all; a named size gives no data.
+#[test]
+fn propagated_data_keeps_its_rank_and_its_elements() {
+    use super::data_propagation::{ShapeData, ShapeValue};
+    let scalar = ShapeData::scalar(ShapeValue::Value(5)).to_const().expect("data");
+    assert_eq!((scalar.dims.clone(), scalar.ints()), (vec![], Some(vec![5])));
+    let single = ShapeData::list(vec![ShapeValue::Value(7)]).to_const().expect("data");
+    assert_eq!((single.dims.clone(), single.ints()), (vec![1], Some(vec![7])));
+    let multi = ShapeData::list(vec![ShapeValue::Value(3), ShapeValue::Value(4)]).to_const();
+    let multi = multi.expect("data");
+    assert_eq!((multi.dims.clone(), multi.ints()), (vec![2], Some(vec![3, 4])));
+    let named = ShapeData::list(vec![ShapeValue::of(&Dim::Param("N".into()))]);
+    assert_eq!(named.to_const(), None);
 }
