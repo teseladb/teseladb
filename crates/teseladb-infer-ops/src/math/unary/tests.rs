@@ -10,7 +10,7 @@
 //! those of 16-bit floats and of other providers stay out with their kernels. After them, one test runs every kernel
 //! of `import/runtime-ops.tsv` of the family, each version range at its first and last opset and each element type.
 
-use crate::tests::support::{LATEST_OPSET, OpTester};
+use crate::tests::support::{LATEST_OPSET, OpTester, activation_inputs_f32, uniform};
 
 // Abs, Neg, Floor, Ceil, Reciprocal, Sqrt, Log.
 
@@ -618,19 +618,6 @@ fn erf_nan() {
     test.run();
 }
 
-/// Uniform draws in `[low, high)` from a fixed seed, for the original's random inputs.
-fn uniform(seed: u64, n: usize, low: f32, high: f32) -> Vec<f32> {
-    let mut state = seed;
-    (0..n)
-        .map(|_| {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            low + (high - low) * ((state >> 40) as f32 / (1u64 << 24) as f32)
-        })
-        .collect()
-}
-
 #[test]
 fn erf_check_multi_thread_data_chunking() {
     let input = uniform(42, 100, -5.0, 5.0);
@@ -640,31 +627,6 @@ fn erf_check_multi_thread_data_chunking() {
     test.add_input::<f32>(&[100], &input);
     test.add_output::<f32>(&[100], &output);
     test.run();
-}
-
-/// The original's activation inputs: ordinary values, values whose exponential overflows, the smallest normal and
-/// subnormals, the largest values and infinity; then its random batches in [-1, 1) (a sample of them under Miri).
-fn activation_inputs_f32() -> Vec<Vec<f32>> {
-    let mut sets = vec![vec![
-        -1.0,
-        0.0,
-        1.0,
-        100.0,
-        -100.0,
-        1000.0,
-        -1000.0,
-        f32::MIN_POSITIVE,
-        f32::MIN_POSITIVE / 10.0,
-        -f32::MIN_POSITIVE / 10.0,
-        f32::MAX,
-        -f32::MAX,
-        f32::INFINITY,
-    ]];
-    let sizes: &[usize] = if cfg!(miri) { &[1, 2, 4, 9, 33] } else { &[1, 2, 4, 9, 100_000] };
-    for (i, &n) in sizes.iter().enumerate() {
-        sets.push(uniform(i as u64 + 1, n, -1.0, 1.0));
-    }
-    sets
 }
 
 #[test]

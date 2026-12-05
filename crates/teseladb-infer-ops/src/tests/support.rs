@@ -130,6 +130,12 @@ impl OpTester {
         self
     }
 
+    /// Adds a float attribute.
+    pub(crate) fn add_attribute_float(&mut self, name: &str, value: f32) -> &mut Self {
+        self.attributes.push(Attribute { name: name.to_string(), value: AttrValue::Float(value) });
+        self
+    }
+
     /// Adds a string attribute.
     pub(crate) fn add_attribute_string(&mut self, name: &str, value: &str) -> &mut Self {
         self.attributes.push(Attribute {
@@ -215,6 +221,44 @@ impl OpTester {
             Err(e) => assert!(e.contains(expected), "{e}"),
         }
     }
+}
+
+/// Uniform draws in `[low, high)` from a fixed seed, for the original's random inputs.
+pub(crate) fn uniform(seed: u64, n: usize, low: f32, high: f32) -> Vec<f32> {
+    let mut state = seed;
+    (0..n)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            low + (high - low) * ((state >> 40) as f32 / (1u64 << 24) as f32)
+        })
+        .collect()
+}
+
+/// The original's activation inputs: ordinary values, values whose exponential overflows, the smallest normal and
+/// subnormals, the largest values and infinity; then its random batches in [-1, 1) (a sample of them under Miri).
+pub(crate) fn activation_inputs_f32() -> Vec<Vec<f32>> {
+    let mut sets = vec![vec![
+        -1.0,
+        0.0,
+        1.0,
+        100.0,
+        -100.0,
+        1000.0,
+        -1000.0,
+        f32::MIN_POSITIVE,
+        f32::MIN_POSITIVE / 10.0,
+        -f32::MIN_POSITIVE / 10.0,
+        f32::MAX,
+        -f32::MAX,
+        f32::INFINITY,
+    ]];
+    let sizes: &[usize] = if cfg!(miri) { &[1, 2, 4, 9, 33] } else { &[1, 2, 4, 9, 100_000] };
+    for (i, &n) in sizes.iter().enumerate() {
+        sets.push(uniform(i as u64 + 1, n, -1.0, 1.0));
+    }
+    sets
 }
 
 /// Whether `got` is `expected`: the same type and shape and each element equal, floats within the tolerance.
