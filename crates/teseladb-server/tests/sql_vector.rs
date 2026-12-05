@@ -1,0 +1,377 @@
+//! The search of vector indexes by SQL statements on a running node (026 FR-042, FR-043, FR-053): an `ORDER BY` a
+//! distance with a `LIMIT` searches the index of each range instead of reading it whole, finds the nearest rows in the
+//! exact order with at least the recall `$vectorSearch` has with the same candidates, keeps the prefilter, waits for
+//! the index to embed what came before its mark, and under `vector_read_at = 'indexed'` reads the whole statement at
+//! the mark the index already embedded.
+
+#[cfg(target_os = "linux")]
+mod common;
+#[cfg(target_os = "linux")]
+#[path = "common/procs.rs"]
+mod procs;
+
+#[cfg(target_os = "linux")]
+use common::{Client, READY, batch, config, ok, until};
+#[cfg(target_os = "linux")]
+use teseladb_bson::{Document, Value};
+#[cfg(target_os = "linux")]
+use teseladb_io::engine::disk::DiskPlace;
+#[cfg(target_os = "linux")]
+use teseladb_server::node::{Node, NodeConfig};
+#[cfg(target_os = "linux")]
+use teseladb_server::sql_host::vector_searches;
+
+#[cfg(target_os = "linux")]
+fn main() {
+    procs::main(
+        &[
+            (
+                "an_order_by_a_distance_with_a_limit_searches_the_index_of_each_range",
+                an_order_by_a_distance_with_a_limit_searches_the_index_of_each_range,
+            ),
+            (
+                "a_search_waits_for_the_index_to_embed_what_came_before_its_mark",
+                a_search_waits_for_the_index_to_embed_what_came_before_its_mark,
+            ),
+            (
+                "under_indexed_the_statement_reads_where_the_index_embedded",
+                under_indexed_the_statement_reads_where_the_index_embedded,
+            ),
+            ("the_vector_file_passes_on_a_node", the_vector_file_passes_on_a_node),
+        ],
+        &[("node", |a| config(a.join.clone()))],
+    );
+}
+
+#[cfg(target_os = "linux")]
+const DB: &str = "vectors";
+#[cfg(target_os = "linux")]
+const TABLE: &str = "v";
+#[cfg(target_os = "linux")]
+const INDEX: &str = "vi";
+#[cfg(target_os = "linux")]
+const ROWS: i32 = 2000;
+#[cfg(target_os = "linux")]
+const DIMS: usize = 16;
+#[cfg(target_os = "linux")]
+const CATEGORIES: i32 = 4;
+#[cfg(target_os = "linux")]
+const K: usize = 10;
+/// The candidates of `$vectorSearch` the recall of the SQL search is held to: those the planner gives a top 10 by
+/// default (`vector_candidates = 0`, ten times k).
+#[cfg(target_os = "linux")]
+const CANDIDATES: usize = 100;
+#[cfg(target_os = "linux")]
+const QUERIES: u64 = 20;
+
+/// A vector of `DIMS` components in [-1, 1), the same for the same seed.
+#[cfg(target_os = "linux")]
+fn vector(seed: u64) -> Vec<f64> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..DIMS)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // Three decimals: the text of the query and the stored doubles are the same numbers.
+            let unit = (state % 2000) as f64 / 1000.0 - 1.0;
+            (unit * 1000.0).round() / 1000.0
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn array(v: &[f64]) -> Value {
+    Value::Array(v.iter().map(|x| Value::Double(*x)).collect())
+}
+
+#[cfg(target_os = "linux")]
+fn row(id: i32, v: &[f64]) -> Value {
+    Value::Document(
+        Document::new().with("_id", id).with("emb", array(v)).with("cat", id % CATEGORIES),
+    )
+}
+
+/// The SQL text of `v` as a `VECTOR(DIMS)`.
+#[cfg(target_os = "linux")]
+fn literal(v: &[f64]) -> String {
+    let parts: Vec<String> = v.iter().map(|x| format!("{x}")).collect();
+    format!("CAST('[{}]' AS VECTOR({DIMS}))", parts.join(", "))
+}
+
+/// A node of four cores with `ROWS` documents in `TABLE` and the `vectorSearch` index `INDEX` on `emb` with `cat` as a
+/// filter, queryable, and `$vectorSearch` answering.
+#[cfg(target_os = "linux")]
+fn loaded() -> Node {
+    let node =
+        Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
+            .expect("a node");
+    assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
+    let mut c = Client::new(&node);
+    let r = c.run(DB, Document::new().with("create", TABLE));
+    assert!(ok(&r), "{r:?}");
+    for from in (0..ROWS).step_by(500) {
+        let rows: Vec<Value> = (from..from + 500).map(|i| row(i, &vector(i as u64))).collect();
+        let r = c.run(DB, Document::new().with("insert", TABLE).with("documents", rows));
+        assert!(ok(&r), "{r:?}");
+    }
+    let field = |kind: &str, path: &str| Document::new().with("type", kind).with("path", path);
+    let emb = field("vector", "emb")
+        .with("numDimensions", i32::try_from(DIMS).expect("dims"))
+        .with("similarity", "euclidean");
+    let fields = vec![Value::Document(emb), Value::Document(field("filter", "cat"))];
+    let index = Document::new()
+        .with("name", INDEX)
+        .with("type", "vectorSearch")
+        .with("definition", Document::new().with("fields", Value::Array(fields)));
+    let r = c.run(
+        DB,
+        Document::new()
+            .with("createSearchIndexes", TABLE)
+            .with("indexes", Value::Array(vec![Value::Document(index)])),
+    );
+    assert!(ok(&r), "{r:?}");
+    until("a queryable vector index", || {
+        let r = c.run(DB, Document::new().with("listSearchIndexes", TABLE));
+        let ready = batch(&r, "firstBatch").iter().any(|i| {
+            matches!(i, Value::Document(d) if d.get("queryable") == Some(&Value::Boolean(true)))
+        });
+        ready.then_some(())
+    });
+    node
+}
+
+#[cfg(target_os = "linux")]
+fn lsid(n: u8) -> Document {
+    let id = Value::Binary { subtype: 4, bytes: vec![n; 16] };
+    Document::new().with("id", id)
+}
+
+/// The reply of `sql` in the session `session`.
+#[cfg(target_os = "linux")]
+fn run(c: &mut Client, sql: &str, session: u8) -> Document {
+    let cmd = Document::new()
+        .with("sql", sql)
+        .with("batchSize", 100_000)
+        .with("maxTimeMS", 60_000)
+        .with("lsid", lsid(session));
+    c.run(DB, cmd)
+}
+
+#[cfg(target_os = "linux")]
+fn id_of(v: &Value) -> i64 {
+    let Value::Document(d) = v else { panic!("a row: {v:?}") };
+    match d.get("_id") {
+        Some(Value::Int32(id)) => i64::from(*id),
+        Some(Value::Int64(id)) => *id,
+        other => panic!("an _id: {other:?}"),
+    }
+}
+
+/// The `_id` of every row of `reply`, in order.
+#[cfg(target_os = "linux")]
+fn ids(reply: &Document) -> Vec<i64> {
+    assert!(ok(reply), "{reply:?}");
+    batch(reply, "firstBatch").iter().map(id_of).collect()
+}
+
+/// The nearest `K` rows to `q` by a statement with `filter` (a `WHERE` or nothing).
+#[cfg(target_os = "linux")]
+fn nearest_sql(c: &mut Client, q: &[f64], filter: &str, session: u8) -> Vec<i64> {
+    let sql = format!(
+        "SELECT _id FROM {TABLE} {filter} ORDER BY vec_l2_distance(emb, {}) LIMIT {K}",
+        literal(q)
+    );
+    ids(&run(c, &sql, session))
+}
+
+/// The `_id` of what `$vectorSearch` finds nearest to `q` with `CANDIDATES` candidates.
+#[cfg(target_os = "linux")]
+fn nearest_stage(c: &mut Client, q: &[f64], filter: Option<Document>) -> Vec<i64> {
+    let mut spec = Document::new()
+        .with("index", INDEX)
+        .with("path", "emb")
+        .with("queryVector", array(q))
+        .with("numCandidates", i32::try_from(CANDIDATES).expect("candidates"))
+        .with("limit", i32::try_from(K).expect("k"));
+    if let Some(filter) = filter {
+        spec = spec.with("filter", filter);
+    }
+    let stage = Value::Document(Document::new().with("$vectorSearch", spec));
+    let r = c.run(
+        DB,
+        Document::new()
+            .with("aggregate", TABLE)
+            .with("pipeline", Value::Array(vec![stage]))
+            .with("cursor", Document::new()),
+    );
+    ids(&r)
+}
+
+/// The share of `exact` that `found` has.
+#[cfg(target_os = "linux")]
+fn recall(found: &[i64], exact: &[i64]) -> f64 {
+    let hits = found.iter().filter(|id| exact.contains(id)).count();
+    hits as f64 / exact.len().max(1) as f64
+}
+
+/// The squared distance of the document `id` to `q`.
+#[cfg(target_os = "linux")]
+fn distance(id: i64, q: &[f64]) -> f64 {
+    let v = vector(u64::try_from(id).expect("an id"));
+    v.iter().zip(q).map(|(a, b)| (a - b) * (a - b)).sum()
+}
+
+#[cfg(target_os = "linux")]
+fn an_order_by_a_distance_with_a_limit_searches_the_index_of_each_range() {
+    let node = loaded();
+    let mut c = Client::new(&node);
+    // The exact order, read whole, in a session of its own.
+    let r = run(&mut c, "SET vector_index_scan = off", 2);
+    assert!(ok(&r), "{r:?}");
+    let (mut sql_recall, mut stage_recall) = (0.0, 0.0);
+    let (mut filtered_recall, mut filtered_stage_recall) = (0.0, 0.0);
+    for n in 0..QUERIES {
+        let q = vector(1_000_000 + n);
+        let exact = nearest_sql(&mut c, &q, "", 2);
+        assert_eq!(exact.len(), K);
+        let before = vector_searches();
+        let found = nearest_sql(&mut c, &q, "", 1);
+        assert!(vector_searches() > before, "the statement read its ranges whole");
+        assert_eq!(found.len(), K, "{found:?}");
+        // The rows found come in the exact order of their distance.
+        let distances: Vec<f64> = found.iter().map(|id| distance(*id, &q)).collect();
+        assert!(distances.windows(2).all(|w| w[0] <= w[1]), "{found:?} {distances:?}");
+        sql_recall += recall(&found, &exact);
+        stage_recall += recall(&nearest_stage(&mut c, &q, None), &exact);
+        // The prefilter on the index's `filter` field: every row found meets it.
+        let category = i64::try_from(n).expect("n") % i64::from(CATEGORIES);
+        let filter = format!("WHERE cat = {category}");
+        let exact = nearest_sql(&mut c, &q, &filter, 2);
+        let found = nearest_sql(&mut c, &q, &filter, 1);
+        assert!(found.iter().all(|id| id % i64::from(CATEGORIES) == category), "{found:?}");
+        filtered_recall += recall(&found, &exact);
+        let by_stage = nearest_stage(&mut c, &q, Some(Document::new().with("cat", category)));
+        filtered_stage_recall += recall(&by_stage, &exact);
+    }
+    let queries = QUERIES as f64;
+    let (sql_recall, stage_recall) = (sql_recall / queries, stage_recall / queries);
+    let (filtered_recall, filtered_stage_recall) =
+        (filtered_recall / queries, filtered_stage_recall / queries);
+    // In the form of the lines `scripts/test-linux.sh` shows of a program that passed.
+    println!(
+        "vector_recall: ok recall@{K} over {QUERIES} queries of {ROWS} vectors of {DIMS} dimensions: SQL \
+         {sql_recall:.3}, $vectorSearch {stage_recall:.3}; with a prefilter: SQL {filtered_recall:.3}, \
+         $vectorSearch {filtered_stage_recall:.3}"
+    );
+    assert!(sql_recall >= stage_recall, "SQL {sql_recall} below $vectorSearch {stage_recall}");
+    assert!(
+        filtered_recall >= filtered_stage_recall,
+        "SQL {filtered_recall} below $vectorSearch {filtered_stage_recall} with a prefilter"
+    );
+    node.stop();
+}
+
+/// 026 FR-042: a row written just before the statement is found, as the search waits for the index to embed it.
+#[cfg(target_os = "linux")]
+fn a_search_waits_for_the_index_to_embed_what_came_before_its_mark() {
+    let node = loaded();
+    let mut c = Client::new(&node);
+    let q = vector(7_777_777);
+    // The index serves the collection as it was.
+    let first = nearest_sql(&mut c, &q, "", 1);
+    assert_eq!(first.len(), K);
+    let r = c.run(DB, Document::new().with("insert", TABLE).with("documents", vec![row(ROWS, &q)]));
+    assert!(ok(&r), "{r:?}");
+    let before = vector_searches();
+    let found = nearest_sql(&mut c, &q, "", 1);
+    assert!(vector_searches() > before, "the statement read its ranges whole");
+    if found.first() != Some(&i64::from(ROWS)) {
+        let point = ids(&run(&mut c, &format!("SELECT _id FROM {TABLE} WHERE _id = {ROWS}"), 1));
+        let stage = nearest_stage(&mut c, &q, None);
+        let again = nearest_sql(&mut c, &q, "", 1);
+        panic!(
+            "found {found:?}; the row by its _id {point:?}; $vectorSearch {stage:?}; again {again:?}"
+        );
+    }
+    node.stop();
+}
+
+/// 026 FR-043: under `vector_read_at = 'indexed'` the statement reads where the index embedded, without waiting: a
+/// row written since is in no table of it, also outside the search; under `latest` it is.
+#[cfg(target_os = "linux")]
+fn under_indexed_the_statement_reads_where_the_index_embedded() {
+    let node = loaded();
+    let mut c = Client::new(&node);
+    let q = vector(8_888_888);
+    // A search brings the index up to now.
+    let first = nearest_sql(&mut c, &q, "", 1);
+    assert_eq!(first.len(), K);
+    let r = c.run(DB, Document::new().with("insert", TABLE).with("documents", vec![row(ROWS, &q)]));
+    assert!(ok(&r), "{r:?}");
+    let r = run(&mut c, "SET vector_read_at = 'indexed'", 1);
+    assert!(ok(&r), "{r:?}");
+    let found = nearest_sql(&mut c, &q, "", 1);
+    assert_eq!(found, first, "the row written after the index embedded is not read");
+    let point = format!("SELECT _id FROM {TABLE} WHERE _id = {ROWS}");
+    assert!(ids(&run(&mut c, &point, 1)).is_empty(), "the whole statement reads at that mark");
+    let r = run(&mut c, "SET vector_read_at = 'latest'", 1);
+    assert!(ok(&r), "{r:?}");
+    let found = nearest_sql(&mut c, &q, "", 1);
+    assert_eq!(found.first(), Some(&i64::from(ROWS)), "{found:?}");
+    assert_eq!(ids(&run(&mut c, &point, 1)), [i64::from(ROWS)]);
+    node.stop();
+}
+
+/// A value of a row of the `sql` command as the sqllogictest runner writes it.
+#[cfg(target_os = "linux")]
+fn text_of(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".to_owned(),
+        Value::Double(v) => teseladb_sqltest::slt::double(*v),
+        Value::Int32(v) => v.to_string(),
+        Value::Int64(v) => v.to_string(),
+        Value::Boolean(v) => v.to_string(),
+        Value::String(v) => v.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// 026 T148's file of the vector functions, run against the node through the `sql` command, as it runs in memory.
+#[cfg(target_os = "linux")]
+fn the_vector_file_passes_on_a_node() {
+    let node = Node::start(config(Vec::new()), DiskPlace::Memory, None).expect("a node");
+    assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
+    let mut c = Client::new(&node);
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../teseladb-sqltest/slt/vector.slt");
+    let text = std::fs::read_to_string(path).expect("the file");
+    let failures = teseladb_sqltest::slt::run_file(&text, |sql| {
+        let r = run(&mut c, sql, 3);
+        if !ok(&r) {
+            let message = match r.get("errmsg") {
+                Some(Value::String(m)) => m.clone(),
+                _ => format!("{r:?}"),
+            };
+            let name = match r.get("codeName") {
+                Some(Value::String(n)) => n.clone(),
+                _ => String::new(),
+            };
+            return Err(format!("{name}: {message}"));
+        }
+        Ok(batch(&r, "firstBatch")
+            .iter()
+            .map(|row| match row {
+                Value::Document(d) => d.iter().map(|(_, v)| text_of(v)).collect(),
+                other => vec![text_of(other)],
+            })
+            .collect())
+    });
+    assert!(failures.is_empty(), "{failures:#?}");
+    node.stop();
+}
+
+/// The tests run on Linux only (D-177): elsewhere the program does nothing.
+#[cfg(not(target_os = "linux"))]
+fn main() {}

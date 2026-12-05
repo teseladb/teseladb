@@ -470,6 +470,19 @@ impl VectorIndexer {
     /// The documents `query` finds, best first (equal scores in key order), at most its
     /// `limit`.
     pub fn search(&self, query: &VectorQuery) -> Result<Vec<Found>, SearchError> {
+        self.search_in(query, (&[], &[]), &|_| true)
+    }
+
+    /// [`VectorIndexer::search`] over the keys `[start, end)` of `span` only (an empty end has no
+    /// bound), among the documents whose stored bytes `accept` takes: the search of one range of a
+    /// SQL statement, whose prefilter is the statement's own (026 FR-053). The graphs skip what
+    /// either leaves out as they skip what `filter` leaves out.
+    pub fn search_in(
+        &self,
+        query: &VectorQuery,
+        (start, end): (&[u8], &[u8]),
+        accept: &dyn Fn(&[u8]) -> bool,
+    ) -> Result<Vec<Found>, SearchError> {
         let (_, similarity, quantization) = query.check(&self.definition)?;
         let (similarity, _) = space(&similarity, quantization.as_deref());
         let filter = match &query.filter {
@@ -482,13 +495,17 @@ impl VectorIndexer {
         };
         let ctx = MatchContext { collation: None, ext: &NoExtensions, vars: None };
         let mut found = Vec::new();
-        for s in &self.segments {
+        let overlaps = |s: &Segment| {
+            (end.is_empty() || s.start.as_slice() < end) && (s.end.is_empty() || start < &s.end[..])
+        };
+        for s in self.segments.iter().filter(|s| overlaps(s)) {
             let Some(graph) = s.graphs.iter().find(|g| g.path == query.path) else { continue };
             let stored = |node: u32| {
                 let key = s.nodes.get(node as usize)?.as_ref()?;
                 s.docs.get(key).map(|d| (key, d))
             };
             let keep = |node: u32| match (&filter, stored(node)) {
+                (_, Some((key, d))) if !in_range(key, start, end) || !accept(&d.bytes) => false,
                 (None, Some(_)) => true,
                 (Some(f), Some((_, d))) => RawDoc::from_bytes(&d.bytes)
                     .ok()

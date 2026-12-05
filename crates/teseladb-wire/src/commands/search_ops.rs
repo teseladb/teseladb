@@ -291,6 +291,9 @@ pub struct SearchIndexes {
     /// What the embedding of each index with automatic embedding fields did, kept while its segments are held,
     /// written out or built again (026 FR-045).
     embedding: BTreeMap<[u8; 12], EmbedIndexState>,
+    /// The mark each index's segments applied every write up to when last given back: what a SQL statement under
+    /// `vector_read_at = 'indexed'` reads at (026 FR-043).
+    embedded: BTreeMap<[u8; 12], Hlc>,
 }
 
 /// An estimate of the bytes `built`'s segments take.
@@ -359,6 +362,12 @@ impl SearchIndexes {
         self.background
     }
 
+    /// The mark the segments of index `id` on this node applied every write up to when an operation last gave them
+    /// back; `None` for an index this node has not built (026 FR-043).
+    pub fn embedded_mark(&self, id: &[u8; 12]) -> Option<Hlc> {
+        self.embedded.get(id).copied().filter(|mark| *mark > Hlc { physical: 0, logical: 0 })
+    }
+
     /// Forgets index `id` (dropped), and its file.
     pub fn forget(&mut self, id: &[u8; 12]) -> Result<(), String> {
         self.building.remove(id);
@@ -367,6 +376,7 @@ impl SearchIndexes {
         self.received.remove(id);
         self.out.remove(id);
         self.embedding.remove(id);
+        self.embedded.remove(id);
         self.store.as_ref().map_or(Ok(()), |store| store.remove(id))
     }
 
@@ -724,6 +734,7 @@ fn give_back(
     if search.failed.get(&id).is_some_and(|f| f.version <= built.version) {
         search.failed.remove(&id);
     }
+    search.embedded.insert(id, built.applied);
     search.built.insert(id, built);
     if dump {
         search.write_file(&id).map_err(|e| {
@@ -824,7 +835,10 @@ fn catch_up<B: Backend + ?Sized>(
     coll: &CollectionEntry,
     built: &mut Built,
 ) -> Result<(), CommandError> {
+    // Every partition of the collection (025 FR-045): its documents are under the keys of each partition, and the
+    // first partition alone left the documents written to the others out of the index.
     let (start, end) = documents_of(coll);
+    let spans = super::partition_spans(backend, &start, &end).unwrap_or_else(|| vec![(start, end)]);
     if behind_history(built.applied, history_floor(backend)?) {
         // The ranges may have dropped the deletions after the mark: start over from a scan of
         // what they hold now (T049).
@@ -846,7 +860,10 @@ fn catch_up<B: Backend + ?Sized>(
     built.lag_documents = 0;
     loop {
         let before = built.applied;
-        let ranges = backend.range_changes(&start, &end, built.applied, Some(target))?;
+        let mut ranges = Vec::new();
+        for (start, end) in &spans {
+            ranges.extend(backend.range_changes(start, end, built.applied, Some(target))?);
+        }
         let reached = segments_reached(ranges.iter().map(|r| r.resolved), target);
         let applied = apply_changes(backend, built, ranges)?;
         built.lag_documents = built.lag_documents.saturating_add(applied);
@@ -1264,6 +1281,61 @@ fn vector_source<B: Backend + ?Sized>(
         Segments::Search(_) => Err(vector_search::not_vector(&query.path)),
     })?;
     found.map_err(|e: SearchError| query_error(e.0))
+}
+
+/// The keys `[start, end)` of one range; an empty end has no bound.
+pub type KeySpan<'a> = (&'a [u8], &'a [u8]);
+
+/// The keys of the documents `vectorSearch` index `spec.index` of `ns` finds nearest to the vector of `spec`, a
+/// `$vectorSearch` stage's specification, among the keys of `span` and the documents `accept` takes by their stored
+/// bytes, best first, at most its `limit`: the
+/// search of one range of a SQL statement (026 FR-053). The segments are brought up to the read's mark first, as for
+/// `$vectorSearch` (FR-042: no longer than the backend's deadline). An index that is gone, or of type `search`, fails:
+/// the statement was planned with an index this node no longer serves.
+///
+/// # Errors
+///
+/// The index's own, a missing index (`IndexNotFound`), the wait past its deadline (`MaxTimeMSExpired`).
+pub fn vector_keys<B: Backend + ?Sized>(
+    backend: &mut B,
+    shared: &Shared,
+    ns: &Namespace,
+    spec: &Document,
+    (span, accept): (KeySpan<'_>, &dyn Fn(&[u8]) -> bool),
+) -> Result<Vec<Vec<u8>>, CommandError> {
+    let query = &VectorQuery::parse(spec).map_err(|e| query_error(e.0))?;
+    let missing = || {
+        CommandError::new(
+            crate::error::INDEX_NOT_FOUND,
+            format!("no vector search index {} on {}.{}", query.index, ns.db, ns.coll),
+        )
+    };
+    let Some((coll, view, entry)) = vector_index(backend, ns, query)? else {
+        return Err(missing());
+    };
+    if view.is_some() {
+        return Err(missing());
+    }
+    let found = with_index(backend, shared, ns, &coll, &entry, &[], |ix, _| match ix {
+        Segments::Vector(ix) => ix.search_in(query, span, accept),
+        Segments::Search(_) => Err(vector_search::not_vector(&query.path)),
+    })?;
+    let found = found.map_err(|e: SearchError| query_error(e.0))?;
+    Ok(found.into_iter().map(|f| f.key).collect())
+}
+
+/// The mark this node's segments of `vectorSearch` index `index` of `ns` applied every write up to, when it served
+/// them last: what a SQL statement under `vector_read_at = 'indexed'` reads at (026 FR-043). `None` without the
+/// collection, the index, or segments this node built.
+pub fn embedded_mark<B: Backend + ?Sized>(
+    backend: &mut B,
+    shared: &Shared,
+    ns: &Namespace,
+    index: &str,
+) -> Option<Hlc> {
+    let coll = backend.collection(ns).ok()??;
+    let entry = backend.search_indexes(coll.id).ok()?.into_iter().find(|e| e.name == index)?;
+    lock(shared).search.embedded_mark(&entry.id)
 }
 
 /// The index `$vectorSearch` `query` reads on `ns`, with its collection and the view the query

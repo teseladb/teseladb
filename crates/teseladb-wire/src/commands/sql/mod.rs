@@ -469,6 +469,16 @@ thread_local! {
     static PARSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// The value of variable `name` of the SQL session of `lsid` on this shard, as its statements left it; `None` for a
+/// session that has run none (its variables are still the defaults).
+pub fn session_var(lsid: &[u8], name: &str) -> Option<String> {
+    SESSIONS.with(|s| {
+        let mut s = s.borrow_mut();
+        let session = s.get_mut(&SessionKey::Logical(lsid.to_vec()))?;
+        session.vars().get(name).map(str::to_owned)
+    })
+}
+
 /// The texts of statements the command parsed in this thread: each text once, its tables, its privileges and its plan
 /// all taken from that one analysis.
 pub fn statements_parsed() -> u64 {

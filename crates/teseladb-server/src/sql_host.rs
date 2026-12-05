@@ -22,6 +22,7 @@
 mod host;
 mod pieces;
 mod reader;
+mod vector;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -82,6 +83,7 @@ use crate::sql_fragments::{
 pub(crate) use pieces::number_of_key;
 use pieces::{on_shard, piece_count, piece_reader, statistics_piece};
 use reader::{mark_is_set, read_mark_at, table_of};
+pub use vector::vector_searches;
 
 /// How long the loop of a fragment parks at most while it waits for a frame: it looks at its deadline and at the
 /// coordinator's liveness again after it.
@@ -536,6 +538,10 @@ struct NodeHost {
     node: FragmentNode,
     /// The coordinator as this node saw it when the fragment came: a loss of the link to it since ends the fragment.
     peers: crate::sql::peers::Watch,
+    /// Whether the fragment searches the vector index of its range (026 FR-053): it reads its range as one piece, here.
+    vector: bool,
+    /// The statement's deadline, Unix milliseconds: the most the search of a vector index waits for its segments.
+    deadline_ms: u64,
 }
 
 impl Drop for NodeHost {

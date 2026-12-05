@@ -261,6 +261,11 @@ impl ServerBackend {
         self.h.node
     }
 
+    /// The node's handle: its sessions, with the segments of its search indexes, and its routes.
+    pub(crate) fn handle(&self) -> &NodeHandle {
+        &self.h
+    }
+
     /// A backend over `h`, with `seed` for its random numbers.
     pub fn new(h: NodeHandle, seed: u64) -> ServerBackend {
         let cores = h.senders.iter().map(CoreSenders::sender).collect();
