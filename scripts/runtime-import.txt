@@ -151,6 +151,8 @@ crates/teseladb-infer-ops/src/tensor/layout/eye_like_tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/mod.rs
 crates/teseladb-infer-ops/src/tensor/layout/one_hot.rs
 crates/teseladb-infer-ops/src/tensor/layout/one_hot_tests.rs
+crates/teseladb-infer-ops/src/tensor/layout/pad.rs
+crates/teseladb-infer-ops/src/tensor/layout/pad_tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/range.rs
 crates/teseladb-infer-ops/src/tensor/layout/range_tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/reshape.rs

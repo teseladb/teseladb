@@ -92,6 +92,7 @@ EyeLike
 Flatten
 Identity
 OneHot
+Pad
 Reshape
 ReverseSequence
 Shape

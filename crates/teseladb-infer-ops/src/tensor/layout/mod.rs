@@ -257,6 +257,7 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
     expand::register(registry)?;
     eye_like::register(registry)?;
     one_hot::register(registry)?;
+    pad::register(registry)?;
     range::register(registry)?;
     reverse_sequence::register(registry)?;
     slice::register(registry)?;
@@ -273,6 +274,7 @@ mod dropout;
 mod expand;
 mod eye_like;
 mod one_hot;
+mod pad;
 mod range;
 mod reshape;
 mod reverse_sequence;
@@ -295,6 +297,8 @@ mod expand_tests;
 mod eye_like_tests;
 #[cfg(test)]
 mod one_hot_tests;
+#[cfg(test)]
+mod pad_tests;
 #[cfg(test)]
 mod range_tests;
 #[cfg(test)]
