@@ -81,3 +81,8 @@ Softmax
 Softplus
 Softsign
 ThresholdedRelu
+
+# The shape and layout operators (tensor/layout, T244).
+Identity
+Shape
+Size

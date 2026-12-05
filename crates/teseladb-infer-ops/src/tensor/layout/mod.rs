@@ -1,4 +1,193 @@
-//! The shape and layout operators (026 T243, T244).
+// Origin: 35fd2e6572891ebf6302f71bb93973f77e10b7ef73b673ee0b317c98e32c80c6
+// Origin: fa525e560855bb1639674a818b7aa231b92176993c769cae3c492905ef80fd19
+// Origin: b366d775d99c5a2f86f898c11dd6ffb35aef444b630eddae81cabc969b0cd21f
+//! The shape and layout operators (026 T244, FR-117), from the original's kernels on the CPU
+//! (`core/providers/cpu/tensor`): Shape, Size and Identity so far.
+//!
+//! Shape gives the dimensions of its input as int64, from `start` (0 by default) to `end` (the rank by default), each
+//! one counted from the end when negative and clamped to the rank. Size gives the number of elements of its input as
+//! an int64 scalar. Identity copies its input. The kernels are registered as the original registers them, by operator
+//! and version range, for every element type of contracts/graph-runtime.md; strings, sequences and optional values
+//! stay out with their types.
+
+use teseladb_infer::exec::{
+    KernelContext, KernelDef, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
+    OpKernel,
+};
+use teseladb_infer::tensor::{DataType, Element, Tensor, TensorError, TensorShape};
+
+/// A version range as the original registers it: closed, or open at its end (`None`).
+type Range = (i64, Option<i64>);
+
+/// The type constraint of the data input.
+const T: &str = "T";
+/// The type constraint of the int64 output of Shape and Size.
+const T1: &str = "T1";
+/// The type constraint of Identity from opset 14, which also takes sequences and optional values.
+const V: &str = "V";
+
+const SHAPE_RANGES: &[Range] = &[
+    (1, Some(12)),
+    (13, Some(14)),
+    (15, Some(18)),
+    (19, Some(20)),
+    (21, Some(22)),
+    (23, Some(23)),
+    (24, Some(24)),
+    (25, None),
+];
+const SIZE_RANGES: &[Range] = &[
+    (1, Some(12)),
+    (13, Some(18)),
+    (19, Some(20)),
+    (21, Some(22)),
+    (23, Some(23)),
+    (24, Some(24)),
+    (25, None),
+];
+const IDENTITY_T_RANGES: &[Range] = &[(1, Some(12)), (13, Some(13))];
+const IDENTITY_V_RANGES: &[Range] = &[
+    (14, Some(15)),
+    (16, Some(18)),
+    (19, Some(20)),
+    (21, Some(22)),
+    (23, Some(23)),
+    (24, Some(24)),
+    (25, None),
+];
+
+/// The definition of a kernel of `op` for `range`, with `constraints`.
+fn def(op: &'static str, range: Range, constraints: &[(&'static str, &[DataType])]) -> KernelDef {
+    let builder = KernelDef::builder(op);
+    let builder = match range {
+        (start, Some(end)) => builder.since_versions(start, end),
+        (start, None) => builder.since_version(start),
+    };
+    constraints.iter().fold(builder, |b, (name, types)| b.type_constraint(name, types)).build()
+}
+
+/// The shape of `dims`.
+fn shape_of(dims: &[usize]) -> Result<TensorShape, KernelError> {
+    TensorShape::new(dims).map_err(|e| KernelError::from(TensorError::from(e)))
+}
+
+/// A dimension or a count as the int64 the operators give.
+fn as_i64(value: usize) -> Result<i64, KernelError> {
+    i64::try_from(value).map_err(|_| KernelError::Invalid(format!("{value} does not fit in int64")))
+}
+
+/// The kernel of Shape: the slice `[start, end)` of the input's dimensions.
+struct Shape {
+    start: i64,
+    end: i64,
+}
+
+/// `index` counted from the end of `rank` when negative, then clamped to `[0, rank]`, as the original's Shape.
+fn clamp_to_rank(index: i64, rank: i64) -> i64 {
+    let index = if index < 0 { index + rank } else { index };
+    index.clamp(0, rank)
+}
+
+impl OpKernel for Shape {
+    fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
+        let dims = ctx.required_input(0)?.shape().dims().to_vec();
+        let rank = as_i64(dims.len())?;
+        let (start, end) = (clamp_to_rank(self.start, rank), clamp_to_rank(self.end, rank));
+        // Both clamped to [0, rank], so the slice is within the dimensions when it is not empty.
+        let slice = if end > start { &dims[start as usize..end as usize] } else { &[][..] };
+        let values: Vec<i64> = slice.iter().map(|&d| as_i64(d)).collect::<Result<_, _>>()?;
+        let output = ctx.required_output(0, shape_of(&[values.len()])?)?;
+        output.as_mut_slice::<i64>()?.copy_from_slice(&values);
+        Ok(())
+    }
+}
+
+fn create_shape(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(Box::new(Shape {
+        start: info.attr_int_or("start", 0)?,
+        end: info.attr_int_or("end", i64::MAX)?,
+    }))
+}
+
+/// The kernel of Size: the number of elements of the input, as a scalar.
+struct Size;
+
+impl OpKernel for Size {
+    fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
+        let count = as_i64(ctx.required_input(0)?.len())?;
+        let output = ctx.required_output(0, shape_of(&[])?)?;
+        output.as_mut_slice::<i64>()?[0] = count;
+        Ok(())
+    }
+}
+
+fn create_size(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(Box::new(Size))
+}
+
+/// Copies the elements of `src` into `dst`, both of element type `E` and of the same number of elements.
+fn copy_as<E: Element>(src: &Tensor<'_>, dst: &mut Tensor<'static>) -> Result<(), KernelError> {
+    dst.as_mut_slice::<E>()?.copy_from_slice(src.as_slice::<E>()?);
+    Ok(())
+}
+
+/// Copies the elements of `src` into `dst`, of the same element type and number of elements, whatever the type.
+pub(crate) fn copy_elements(
+    src: &Tensor<'_>,
+    dst: &mut Tensor<'static>,
+) -> Result<(), KernelError> {
+    match src.dtype() {
+        DataType::F32 => copy_as::<f32>(src, dst),
+        DataType::F64 => copy_as::<f64>(src, dst),
+        DataType::Bool => copy_as::<bool>(src, dst),
+        DataType::I8 => copy_as::<i8>(src, dst),
+        DataType::U8 => copy_as::<u8>(src, dst),
+        DataType::I16 => copy_as::<i16>(src, dst),
+        DataType::U16 => copy_as::<u16>(src, dst),
+        DataType::I32 => copy_as::<i32>(src, dst),
+        DataType::U32 => copy_as::<u32>(src, dst),
+        DataType::I64 => copy_as::<i64>(src, dst),
+        DataType::U64 => copy_as::<u64>(src, dst),
+    }
+}
+
+/// The kernel of Identity: the output is a copy of the input.
+struct Identity;
+
+impl OpKernel for Identity {
+    fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
+        let input = ctx.required_input(0)?;
+        let output = ctx.required_output(0, *input.shape())?;
+        copy_elements(input, output)
+    }
+}
+
+fn create_identity(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(Box::new(Identity))
+}
+
+/// Registers the kernels of the family.
+///
+/// # Errors
+///
+/// Those of [`KernelRegistry::register`].
+pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError> {
+    let int64: &[DataType] = &[DataType::I64];
+    for &range in SHAPE_RANGES {
+        registry
+            .register(def("Shape", range, &[(T, &DataType::ALL), (T1, int64)]), create_shape)?;
+    }
+    for &range in SIZE_RANGES {
+        registry.register(def("Size", range, &[(T, &DataType::ALL), (T1, int64)]), create_size)?;
+    }
+    for &range in IDENTITY_T_RANGES {
+        registry.register(def("Identity", range, &[(T, &DataType::ALL)]), create_identity)?;
+    }
+    for &range in IDENTITY_V_RANGES {
+        registry.register(def("Identity", range, &[(V, &DataType::ALL)]), create_identity)?;
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests;
