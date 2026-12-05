@@ -43,6 +43,16 @@ use crate::outbound::{ConnectionCap, text};
 
 pub use teseladb_embed::provider::MAX_RESPONSE_BYTES;
 
+/// The connections this process tried to open to embedding providers (026 FR-079, SC-017).
+static CONNECTIONS_OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many connections this process tried to open to embedding providers since it started: none while no
+/// provider is configured (026 FR-079, SC-017).
+#[must_use]
+pub fn connections_opened() -> u64 {
+    CONNECTIONS_OPENED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The detail of a request the cap of its provider's connections held back.
 pub const AT_CAP: &str = "the core has the provider's most connections open";
 
@@ -326,6 +336,7 @@ impl ProviderOutbound {
                 server_name: Some(host.clone()),
                 resume: None,
             };
+            CONNECTIONS_OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             match Link::open(addr, Some(tls), timeout).await {
                 Ok(link) => return talk(link, bytes).await,
                 Err(e) => last = Some(failure(&e)),
