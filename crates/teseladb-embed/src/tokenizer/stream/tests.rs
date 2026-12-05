@@ -73,6 +73,45 @@ fn the_ids_do_not_depend_on_where_the_steps_cut() {
     }
 }
 
+/// 026 T076: a stream parked after every step and resumed over the same text, as the embedding job does, gives the
+/// ids of the text read at once.
+#[test]
+fn a_stream_parked_and_resumed_after_each_step_gives_the_same_ids() {
+    let mut rng = Rng(7076);
+    let mut scratch = Scratch::new();
+    for name in FILES {
+        let data = load(name);
+        let added = data.added_tokens();
+        let tokenizer = data.tokenizer(&added);
+        for case in data.run_cases() {
+            let mut whole = Vec::new();
+            let summary = tokenizer.encode(&case.text, &mut scratch, &mut whole);
+            let mut ids = Vec::new();
+            let mut place = tokenizer.start(&case.text, &mut scratch);
+            let parked = loop {
+                let mut stream = tokenizer.resume(&case.text, place, &mut scratch);
+                let budget = rng.below(MAX_BUDGET) + 1;
+                if let Progress::Done(s) = stream.step(&tokenizer, budget, &mut |id| ids.push(id)) {
+                    break s;
+                }
+                place = stream.park();
+            };
+            assert_eq!((ids, parked), (whole, summary), "{name}: {:?}", case.text);
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "byte index")]
+fn a_place_does_not_resume_over_a_shorter_text() {
+    let data = load("wordpiece-english");
+    let added = data.added_tokens();
+    let tokenizer = data.tokenizer(&added);
+    let mut scratch = Scratch::new();
+    let place = tokenizer.start("hello world", &mut scratch);
+    let _ = tokenizer.resume("hello", place, &mut scratch);
+}
+
 #[test]
 fn a_step_reads_about_its_budget() {
     let data = load("unigram-capped");

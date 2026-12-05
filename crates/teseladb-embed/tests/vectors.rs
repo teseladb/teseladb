@@ -17,9 +17,10 @@ mod support;
 
 use std::collections::BTreeMap;
 
-use support::model_data::ModelData;
+use support::model_data::{Built, ModelData};
 use support::reference::{self, ReferenceModel};
 use support::texts::{SEED, texts};
+use teseladb_embed::static_model::job::{JobProgress, StaticJob};
 use teseladb_embed::static_model::kernels::RowSums;
 use teseladb_embed::static_model::{StaticTableView, embed};
 use teseladb_embed::tokenizer::stream::Scratch;
@@ -72,15 +73,20 @@ fn table(ids: &[Vec<u32>], dims: usize) -> Table {
     Table { rows, weights, tokens }
 }
 
-/// The ids our tokenizer gives the texts, checked against the reference's.
-fn ids(model: &ReferenceModel, texts: &[String]) -> Vec<Vec<u32>> {
-    let data: &ModelData = &model.data;
-    let built = if cfg!(miri) {
+/// The model's vocabulary: all of its pieces, or under Miri those the texts can reach.
+fn built(data: &ModelData, texts: &[String]) -> Built {
+    if cfg!(miri) {
         let normalized: Vec<String> = texts.iter().map(|t| data.normalize(t)).collect();
         data.build(|piece| normalized.iter().any(|n| data.reachable(piece, n)))
     } else {
         data.build(|_| true)
-    };
+    }
+}
+
+/// The ids our tokenizer gives the texts, checked against the reference's.
+fn ids(model: &ReferenceModel, texts: &[String]) -> Vec<Vec<u32>> {
+    let data: &ModelData = &model.data;
+    let built = built(data, texts);
     let added = data.added_tokens();
     let tokenizer = data.tokenizer(&built, &added);
     let mut scratch = Scratch::new();
@@ -174,4 +180,53 @@ fn wordpiece_multilingual_vectors_are_the_pinned_bits() {
 #[test]
 fn wordpiece_english_vectors_are_the_pinned_bits() {
     vectors_match_the_pins(TABLES[3].0);
+}
+
+/// Dimensions of the table of the job's test, which has a row for every id of the vocabulary.
+const JOB_DIMS: usize = 8;
+/// Token budgets of the job's steps, one per text in turn.
+const JOB_BUDGETS: [u32; 4] = [1, 7, 64, u32::MAX];
+
+/// 026 T076: the embedding job, run in steps over the real tokenizers with each kernel, gives every text the vector
+/// of its whole ids.
+fn job_matches_the_whole_text(record: &str) {
+    let count = if cfg!(miri) { SHORT } else { TEXTS };
+    let file = reference::read(count);
+    let model = file.models.iter().find(|m| m.data.name == record).unwrap();
+    let data = &model.data;
+    let texts: Vec<String> = texts(SEED).take(count).collect();
+    let built = built(data, &texts);
+    let added = data.added_tokens();
+    let tokenizer = data.tokenizer(&built, &added);
+    let ids = ids(model, &texts);
+    let most = data.pieces.iter().map(|p| p.1).chain(data.added.iter().map(|a| a.1)).max();
+    let rows = most.unwrap() as usize + 1;
+    let values: Vec<i8> =
+        (0..(rows * JOB_DIMS) as u64).map(|i| ((splitmix(i) % 255) as i16 - 127) as i8).collect();
+    let weights: Vec<u8> = (0..rows as u64).map(|i| (splitmix(!i) % 256) as u8).collect();
+    let (_, _, normalize, scale) = TABLES.into_iter().find(|t| t.0 == record).unwrap();
+    let view = StaticTableView::new(&values, &weights, JOB_DIMS, scale, normalize).unwrap();
+    let mut out = Vec::new();
+    for kernel in RowSums::available() {
+        let mut job = StaticJob::new(tokenizer, view, kernel);
+        for (i, (text, text_ids)) in texts.iter().zip(&ids).enumerate() {
+            job.start();
+            let budget = JOB_BUDGETS[i % JOB_BUDGETS.len()];
+            while job.step(text, budget) == JobProgress::More {}
+            let some = job.finish(&mut out);
+            let expected = embed(&view, text_ids, RowSums::scalar()).unwrap();
+            assert_eq!(some.then_some(&out), expected.as_ref(), "{record}, text {i}");
+            assert_eq!(job.tokens(), text_ids.len() as u64, "{record}, text {i}");
+            assert_eq!(job.clipped(), model.answers[i].cut, "{record}, text {i}");
+        }
+    }
+}
+
+#[test]
+fn the_job_gives_the_vector_of_the_whole_text_with_any_budget() {
+    // Under Miri the smallest vocabulary only: its table has a row for each of its 30,522 ids.
+    let records: &[&str] = if cfg!(miri) { &[TABLES[3].0] } else { &TABLES.map(|t| t.0) };
+    for record in records {
+        job_matches_the_whole_text(record);
+    }
 }
