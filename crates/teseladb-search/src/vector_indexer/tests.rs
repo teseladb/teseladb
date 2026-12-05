@@ -436,7 +436,7 @@ fn reshaping_builds_the_segments_that_take_documents() {
 }
 
 /// Dimensions of the `autoEmbed` field of [`auto_definition`].
-const AUTO_DIMS: i64 = 4;
+pub(crate) const AUTO_DIMS: i64 = 4;
 
 /// A `vectorSearch` index with an `autoEmbed` field over `body` (euclidean, so that a vector
 /// equal to the query scores 1) and a `vector` field `v`, checked against a catalog with the
@@ -754,4 +754,4 @@ fn a_search_within_a_span_finds_its_keys_among_those_accepted() {
     assert_eq!(keys, [3, 4, 2]);
 }
 
-mod passages;
+pub(crate) mod passages;

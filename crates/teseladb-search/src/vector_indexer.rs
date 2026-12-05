@@ -828,4 +828,4 @@ fn id_order(a: &Document, b: &Document) -> std::cmp::Ordering {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

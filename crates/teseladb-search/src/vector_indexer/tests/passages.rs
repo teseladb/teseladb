@@ -10,7 +10,7 @@ use crate::query::vector_search::VectorQuery;
 use crate::vector_indexer::{PassageVector, VectorDefinition, VectorIndexer};
 
 /// The index of `super::auto_definition` with `chunking` on `body`.
-pub(super) fn chunked_definition(chunking: Document) -> VectorDefinition {
+pub(crate) fn chunked_definition(chunking: Document) -> VectorDefinition {
     use crate::definition::{
         CatalogModel, EmbedContext, MODALITY_TEXT, ModelKind, ModelLevel, ModelState,
         TYPE_AUTO_EMBED,
@@ -40,14 +40,14 @@ pub(super) fn chunked_definition(chunking: Document) -> VectorDefinition {
 }
 
 /// `fixed` passages of at most 16 tokens (words, for the test's job) without overlap.
-pub(super) fn fixed16() -> VectorDefinition {
+pub(crate) fn fixed16() -> VectorDefinition {
     let c =
         Document::new().with("strategy", "fixed").with("maxTokens", 16).with("overlapTokens", 0);
     chunked_definition(c)
 }
 
 /// `n` words `w0 w1 …`.
-pub(super) fn words(n: usize) -> String {
+pub(crate) fn words(n: usize) -> String {
     (0..n).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ")
 }
 
