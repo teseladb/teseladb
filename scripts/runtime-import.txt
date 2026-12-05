@@ -137,5 +137,6 @@ crates/teseladb-infer-ops/src/math/binary/tests.rs
 crates/teseladb-infer-ops/src/math/unary/mod.rs
 crates/teseladb-infer-ops/src/math/unary/tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/mod.rs
+crates/teseladb-infer-ops/src/tensor/layout/reshape.rs
 crates/teseladb-infer-ops/src/tensor/layout/reshape_tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/tests.rs

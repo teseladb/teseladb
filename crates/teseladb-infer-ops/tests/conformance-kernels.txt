@@ -85,5 +85,8 @@ ThresholdedRelu
 # The shape and layout operators (tensor/layout, T244).
 Flatten
 Identity
+Reshape
 Shape
 Size
+Squeeze
+Unsqueeze

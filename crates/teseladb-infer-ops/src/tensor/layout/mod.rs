@@ -3,7 +3,8 @@
 // Origin: b366d775d99c5a2f86f898c11dd6ffb35aef444b630eddae81cabc969b0cd21f
 // Origin: ca79f3eca15ef81da06adf46e040a6ffeac9dc2e921f80bd65a1fbf3a37eb817
 //! The shape and layout operators (026 T244, FR-117), from the original's kernels on the CPU
-//! (`core/providers/cpu/tensor`, and `nn` for Flatten): Shape, Size, Identity and Flatten so far.
+//! (`core/providers/cpu/tensor`, and `nn` for Flatten): Shape, Size, Identity and Flatten here, and each other family
+//! in its own module (Reshape, Squeeze and Unsqueeze in `reshape`).
 //!
 //! Flatten copies its input into a matrix whose rows are the dimensions before `axis` (1 by default) and whose columns
 //! are those from it; a negative axis counts from the end, and an axis above the rank is refused.
@@ -232,8 +233,11 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
     for &range in IDENTITY_V_RANGES {
         registry.register(def("Identity", range, &[(V, &DataType::ALL)]), create_identity)?;
     }
+    reshape::register(registry)?;
     Ok(())
 }
+
+mod reshape;
 
 #[cfg(test)]
 mod reshape_tests;
