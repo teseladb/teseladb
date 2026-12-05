@@ -19,6 +19,12 @@
 //! what the statement must see. It catches `sql_view_serves_above_closed`, `sql_mark_below_answered_write`,
 //! `sql_replica_mark_below_after`, `sql_linearizable_at_coordinator_clock` and `sql_closed_mark_stale_after_idle`.
 //! One family of statements orders groups by their `max` under a limit, the shape of a top-k aggregation.
+//!
+//! A share of the turns draws a statement of the vector family instead ([`vector`], 026 FR-060): the nearest rows by
+//! `vec_l2_distance` under a limit, through the table's vector index or by the exact order, against the `$vectorSearch`
+//! with `exact` over the documents at the same mark.
+
+mod vector;
 
 use std::rc::Rc;
 
@@ -37,7 +43,7 @@ use teseladb_sqlplan::common::ScalarValue;
 use teseladb_types::Nanos;
 
 use crate::checkers::Violation;
-use crate::checkers::sql_equivalence::{CHECKER, compare, mql_rows, sql_rows};
+use crate::checkers::sql_equivalence::{CHECKER, Cell, compare, mql_rows, sql_rows};
 use crate::workloads::{Workload, sql_marks};
 use crate::world::{Event, World};
 
@@ -51,6 +57,8 @@ const MAX_RANGES: u64 = 5;
 const EPOCH_MICROS: i64 = 1_700_000_000_000_000;
 /// The share of turns that draw a statement under writes in flight (`sql_marks`).
 const MARKS_SHARE: f64 = 0.5;
+/// The share of the other turns that draw a statement of the vector family.
+const VECTOR_SHARE: f64 = 0.3;
 
 /// The `sql` workload.
 #[derive(Debug, Default)]
@@ -59,6 +67,8 @@ pub struct Sql {
     checked: u64,
     /// Of them, statements checked under writes in flight (`sql_marks`).
     marked: u64,
+    /// Of them, statements of the vector family.
+    nearest: u64,
     /// The first difference found.
     failed: Option<Violation>,
 }
@@ -92,6 +102,9 @@ impl Sql {
     fn turn(&mut self, w: &mut World) {
         if w.rng.chance(MARKS_SHARE) {
             return self.marks_turn(w);
+        }
+        if w.rng.chance(VECTOR_SHARE) {
+            return self.vector_turn(w);
         }
         let before = documents(w);
         // A write after the statement's mark: its fragments must not see it.
@@ -128,6 +141,40 @@ impl Sql {
         }
         if let Err(detail) = reproducible(&catalogue, &env, units) {
             self.fail(detail);
+        }
+    }
+
+    /// A turn of the vector family: the nearest rows of the statement, its fragments reading at its mark with a write
+    /// after it, must be those of its `$vectorSearch` over the documents at the mark.
+    fn vector_turn(&mut self, w: &mut World) {
+        let before = vector::documents(w);
+        let after = vector::later(w, &before);
+        let cuts = ranges(w, before.len());
+        let nearest = vector::statement(w);
+        let units = [None, Some(1), Some(7), Some(97)][w.rng.range(0, 4) as usize];
+        let env = StatementEnv::new(EPOCH_MICROS, 7, MemoryAccount::new(1 << 30));
+        let catalogue = match vector::catalogue([&before, &after], &cuts, nearest.indexed) {
+            Ok(catalogue) => catalogue,
+            Err(error) => return self.fail(error),
+        };
+        self.checked += 1;
+        self.nearest += 1;
+        let got = catalogue
+            .run_in(&nearest.sql, units, &env)
+            .map_err(|error| format!("{}: {error}", nearest.sql))
+            .and_then(|(batches, _)| sql_rows(&batches))
+            .and_then(|rows| {
+                rows.iter()
+                    .map(|row| match row.as_slice() {
+                        [Cell::Int(id)] => Ok(*id),
+                        other => Err(format!("{}: a row {other:?}", nearest.sql)),
+                    })
+                    .collect::<Result<Vec<i64>, String>>()
+            });
+        let checked = got.and_then(|got| vector::check(&nearest, &got, &before));
+        if let Err(detail) = checked {
+            let how = if nearest.indexed { "through the index" } else { "by the exact order" };
+            self.fail(format!("{how}: {detail}"));
         }
     }
 
@@ -455,6 +502,7 @@ mod tests {
         }
         assert_eq!(sql.checked, 60);
         assert!(sql.marked > 10 && sql.marked < 50, "{} under writes in flight", sql.marked);
+        assert!(sql.nearest > 3 && sql.nearest < 20, "{} of the vector family", sql.nearest);
         assert_eq!(sql.finish(&mut w), Ok(()));
     }
 

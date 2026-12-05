@@ -114,6 +114,7 @@ pub mod slow_scans;
 pub mod spill;
 pub mod sql;
 pub mod sql_dist;
+pub mod sql_embed;
 pub mod sql_exchange;
 pub mod sql_filter_trace;
 pub mod sql_filters;

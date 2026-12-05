@@ -15,13 +15,13 @@ use crate::cli::Args;
 use crate::client::{Client, Target, doc};
 use crate::report::{Report, Target as Goal};
 
-const DB: &str = "bench";
-const COLLECTION: &str = "vectors";
+pub(crate) const DB: &str = "bench";
+pub(crate) const COLLECTION: &str = "vectors";
 /// Dimensions of each vector (SC-005).
 pub const DIMENSIONS: usize = 768;
 /// Results of a query and candidates it asks for (`numCandidates` = 10 × `limit`).
-const LIMIT: usize = 10;
-const CANDIDATES: i32 = 100;
+pub(crate) const LIMIT: usize = 10;
+pub(crate) const CANDIDATES: i32 = 100;
 /// SC-005: recall@10 at least 0.95, p50 under 20 ms.
 const RECALL: f64 = 0.95;
 const P50_NS: f64 = 20_000_000.0;
@@ -31,7 +31,7 @@ const BATCH: usize = 500;
 const MIN_QUERIES: u64 = 50;
 /// Longest wait for the index to be `READY`.
 const INDEX_READY: Duration = Duration::from_secs(3_600);
-const SEED: u64 = 0x5645_4354;
+pub(crate) const SEED: u64 = 0x5645_4354;
 
 /// Vector `i` of the corpus: components drawn from the seed.
 pub fn vector(seed: u64, i: u64) -> Vec<f64> {
@@ -66,7 +66,8 @@ fn array(v: &[f64]) -> Value {
     Value::Array(v.iter().map(|x| Value::Double(*x)).collect())
 }
 
-fn load(c: &mut Client, corpus: &[Vec<f64>]) -> Result<(), String> {
+/// Inserts `corpus` into the collection, vector `i` with `_id` `i`.
+pub(crate) fn load(c: &mut Client, corpus: &[Vec<f64>]) -> Result<(), String> {
     for (n, chunk) in corpus.chunks(BATCH).enumerate() {
         let docs = chunk
             .iter()
@@ -85,7 +86,8 @@ fn load(c: &mut Client, corpus: &[Vec<f64>]) -> Result<(), String> {
     Ok(())
 }
 
-fn index(c: &mut Client) -> Result<(), String> {
+/// Builds the collection's `vectorSearch` index, cosine on `v`, and waits until it is `READY`.
+pub(crate) fn index(c: &mut Client) -> Result<(), String> {
     let field = doc(vec![
         ("type", Value::String("vector".into())),
         ("path", Value::String("v".into())),
@@ -106,7 +108,8 @@ fn index(c: &mut Client) -> Result<(), String> {
     super::search::wait_ready(c, DB, COLLECTION, INDEX_READY)
 }
 
-fn query(c: &mut Client, q: &[f64]) -> Result<Vec<i64>, String> {
+/// The `_id`s `$vectorSearch` finds nearest to `q`, with `numCandidates` 100 and `limit` 10.
+pub(crate) fn query(c: &mut Client, q: &[f64]) -> Result<Vec<i64>, String> {
     let stage = doc(vec![
         ("index", Value::String("vectors".into())),
         ("path", Value::String("v".into())),

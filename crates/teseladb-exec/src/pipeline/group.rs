@@ -88,6 +88,14 @@ fn groups_from_sorter(
     Ok(out.into_iter().map(|(_, k, states)| (k, states)).collect())
 }
 
+/// The bytes of the values a new group's states keep, one each at most (`$max`, `$min`,
+/// `$first`, `$last`, [`State::kept_value_bytes`]): with its key, what the group holds before the
+/// values a collecting accumulator takes ([`held_by`]). Counted once, when the group is new, so
+/// that a document that joins a group costs nothing more.
+fn kept_bytes(states: &[State]) -> usize {
+    states.iter().map(State::kept_value_bytes).sum()
+}
+
 /// The bytes a group holds for the value accumulator `acc` just took into `st`, when it collects
 /// values (`$push`, `$addToSet`).
 fn held_by(acc: &Accumulator, st: &State) -> usize {
@@ -294,7 +302,8 @@ impl Group {
                     return Ok(None);
                 }
                 let Some(&i) = index.get(&canon) else {
-                    held += super::errors::value_size(&key);
+                    held += super::errors::value_size(&key)
+                        + states.iter().map(Part::kept_value_bytes).sum::<usize>();
                     index.insert(canon, list.len());
                     list.push((key, states));
                     continue;
@@ -505,7 +514,7 @@ impl Grouping<'_> {
                     self.held += held_by(acc, st);
                 }
                 if self.groups.list.len() > before {
-                    self.held += size;
+                    self.held += size + self.groups.list.last().map_or(0, |(_, s)| kept_bytes(s));
                 }
                 if store && self.held > limit {
                     self.spill = true;
@@ -526,6 +535,7 @@ impl Grouping<'_> {
         (limit, store): (usize, bool),
     ) -> Result<bool, MqlError> {
         let mut lanes_of: Vec<(usize, u64)> = Vec::new();
+        let first_new = groups.list.len();
         for lane in 0..lanes {
             let key = p.key(c, lane).expect("a whole batch's keys come from its columns");
             let before = groups.list.len();
@@ -542,14 +552,16 @@ impl Grouping<'_> {
                 return Ok(true);
             }
         }
-        // The accumulators on columns collect no values, so they hold no more bytes.
+        // The accumulators on columns collect no values: a group holds its key and the one value
+        // of each accumulator that keeps one, counted when the group is new.
         for (g, mask) in lanes_of {
             let states = &mut groups.list[g].1;
             for (k, ((_, acc), st)) in group.outputs.iter().zip(states.iter_mut()).enumerate() {
                 p.accumulate(c, k, acc, st, mask, (col, sbe))?;
             }
         }
-        Ok(false)
+        *held += groups.list[first_new..].iter().map(|(_, s)| kept_bytes(s)).sum::<usize>();
+        Ok(store && *held > limit)
     }
 
     /// The documents of column block `view` (010 FR-033), in their order, into the groups: on

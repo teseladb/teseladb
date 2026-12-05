@@ -3123,6 +3123,31 @@ impl Backend for ServerBackend {
         }))))
     }
 
+    fn sql_embedder(
+        &mut self,
+        tenant: u32,
+        database: &str,
+        privileges: Option<Vec<teseladb_auth::privileges::Privilege>>,
+    ) -> Option<Box<dyn teseladb_sql::embed::SqlEmbedder>> {
+        // The catalog of models is read from core 0 at the statement's first `embed()`, with a backend of the
+        // statement's own made then and the command's deadline, so that a statement without the function pays for
+        // none; the tenant's account reads the node's routes (026 FR-056, FR-071).
+        let (h, seed, max_until) = (self.h.clone(), self.random(), self.max_until);
+        let caller = crate::sql_embed::Caller { tenant, database: database.to_owned(), privileges };
+        let account = crate::sql_embed::TenantAccount::new(self.routes().clone(), tenant);
+        Some(Box::new(crate::sql_embed::NodeEmbedder::new(
+            Box::new(move || {
+                let mut catalog = ServerBackend::new(h.clone(), seed);
+                catalog.max_until = max_until;
+                let models = catalog.embed_models().map(|v| v.models);
+                catalog.end_operation();
+                models
+            }),
+            Box::new(account),
+            caller,
+        )))
+    }
+
     fn sql_searcher(&mut self) -> Option<Box<dyn teseladb_sql::table_search::TableSearcher>> {
         // As the reader: a backend of the statement's own, at the command's mark until the node chooses the
         // statement's (`sql_run`), with its deadline, over the node's search indexes (026 FR-054, FR-055).

@@ -366,6 +366,11 @@ impl StatementCatalog {
         }
     }
 
+    /// Embeds the texts of `embed()` with the models of `embedder`, the node's (026 FR-056).
+    pub fn with_embedder(self, embedder: Box<dyn crate::embed::SqlEmbedder>) -> Self {
+        self.with_function(Rc::new(crate::embed::embed_function(embedder)))
+    }
+
     /// Counts the tokens of `chunks()` with `model` alone; a call that names a model is refused (026 FR-057).
     pub fn with_passage_model(self, model: Box<dyn PassageModel>) -> Self {
         self.with_passage_models(Box::new(OneModel(model)))

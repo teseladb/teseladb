@@ -4,7 +4,7 @@
 //! from TeselaDB's catalog or from the tenant's provider, both handed in as an [`EmbedContext`]
 //! with the paths encrypted in use, so that checking a definition does no I/O.
 
-use teseladb_bson::Document;
+use teseladb_bson::{Document, Value};
 
 use super::chunking::{CHUNKING, Chunking};
 use super::fields::{Dynamic, FieldMapping, Mapping, SIMILARITIES, int32};
@@ -371,6 +371,80 @@ impl AutoEmbedField {
             d.push(CHUNKING, c.normalized());
         }
         d
+    }
+}
+
+/// `def`, a definition of a `vectorSearch` index when `vector_search` and of a `search` index
+/// otherwise, with the dimensions of its model pinned in each automatic embedding field that names
+/// none (026 FR-017, `contracts/embed-index.md`): the definition the catalog stores, from which the
+/// segments and the queries take the length of the field's vectors. A field whose model `ctx` does
+/// not list (a provider's model the tenant has no provider for yet) is kept as given.
+#[must_use]
+pub fn pin_dimensions(def: &Document, vector_search: bool, ctx: &EmbedContext<'_>) -> Document {
+    let mut out = Document::new();
+    for (k, v) in def.iter() {
+        let v = match (k, v) {
+            ("fields", Value::Array(items)) if vector_search => Value::Array(
+                items
+                    .iter()
+                    .map(|item| match item {
+                        Value::Document(d) => Value::Document(pinned_field(d, true, ctx)),
+                        other => other.clone(),
+                    })
+                    .collect(),
+            ),
+            ("mappings", Value::Document(m)) if !vector_search => {
+                Value::Document(pinned_mapping(m, ctx))
+            }
+            _ => v.clone(),
+        };
+        out.push(k, v);
+    }
+    out
+}
+
+/// Every document under the `mappings` of a `search` definition, its automatic embedding fields
+/// with their dimensions pinned.
+fn pinned_mapping(d: &Document, ctx: &EmbedContext<'_>) -> Document {
+    let d = pinned_field(d, false, ctx);
+    let mut out = Document::new();
+    for (k, v) in d.iter() {
+        out.push(k, pinned_mapping_value(v, ctx));
+    }
+    out
+}
+
+fn pinned_mapping_value(v: &Value, ctx: &EmbedContext<'_>) -> Value {
+    match v {
+        Value::Document(d) => Value::Document(pinned_mapping(d, ctx)),
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|x| pinned_mapping_value(x, ctx)).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Field `d` with `numDimensions` set to its model's when it is an automatic embedding field that
+/// names none and `ctx` lists its model; otherwise `d` as it is.
+fn pinned_field(d: &Document, vector_search: bool, ctx: &EmbedContext<'_>) -> Document {
+    let form = match (d.get("type"), vector_search) {
+        (Some(Value::String(t)), true) if t == TYPE_AUTO_EMBED => AutoEmbedForm::VectorAutoEmbed,
+        (Some(Value::String(t)), true) if t == TYPE_TEXT => AutoEmbedForm::VectorText,
+        (Some(Value::String(t)), false) if t == TYPE_AUTO_EMBED => AutoEmbedForm::SearchAutoEmbed,
+        (Some(Value::String(t)), false) if t == TYPE_AUTO_EMBED_VECTOR => {
+            AutoEmbedForm::SearchAutoEmbedVector
+        }
+        _ => return d.clone(),
+    };
+    if d.get("numDimensions").is_some() {
+        return d.clone();
+    }
+    let Ok(field) = AutoEmbedField::parse(d, "", form) else { return d.clone() };
+    let wanted = field.catalog_name();
+    let Some(model) = ctx.models.iter().find(|m| m.name == wanted) else { return d.clone() };
+    match field.dimensions_of(model) {
+        Ok(n) => d.clone().with("numDimensions", int32(n)),
+        Err(_) => d.clone(),
     }
 }
 

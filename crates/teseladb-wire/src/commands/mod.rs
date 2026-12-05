@@ -1254,6 +1254,17 @@ pub trait Backend {
     fn sql_passage_models(&mut self) -> Option<Box<dyn teseladb_sql::table_chunks::PassageModels>> {
         None
     }
+    /// The models `embed()` of the native SQL embeds with (026 FR-056): those of the node's catalog, for a statement
+    /// of `tenant` over `database` of a user with `privileges` (`None` without authorization), within the tenant's
+    /// `embedTokensPerSecond`. `None` by default: the statement refuses the function.
+    fn sql_embedder(
+        &mut self,
+        _tenant: u32,
+        _database: &str,
+        _privileges: Option<Vec<Privilege>>,
+    ) -> Option<Box<dyn teseladb_sql::embed::SqlEmbedder>> {
+        None
+    }
     /// At most `examine` documents of `[start, end)` read as [`Backend::scan_matching`] reads them, except that a
     /// data block the storage keeps a column block for, with every field of `want`, comes whole as that block, its
     /// documents not decoded and `keep` not applied to them (025 FR-030, 010 FR-033). `None` when the backend gives

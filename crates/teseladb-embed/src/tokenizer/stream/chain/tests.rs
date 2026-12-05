@@ -10,7 +10,12 @@ use crate::tokenizer::tests::load;
 const FILES: [&str; 4] =
     ["unigram-capped", "wordpiece-capped", "wordpiece-multilingual", "wordpiece-english"];
 /// Under Miri these tests read one in this many of the reference texts.
-const CASE_STEP: usize = if cfg!(miri) { 8 } else { 1 };
+const CASE_STEP: usize = if cfg!(miri) { 32 } else { 1 };
+/// Under Miri these tests read one in this many of the reference files (a Unigram and a WordPiece one), one in this
+/// many of the prefixes and this many long texts; native runs read them all.
+const FILE_STEP: usize = if cfg!(miri) { 3 } else { 1 };
+const PREFIX_STEP: usize = if cfg!(miri) { 2 } else { 1 };
+const LONG_TEXTS: usize = if cfg!(miri) { 4 } else { usize::MAX };
 /// Step budgets in bytes.
 const BUDGETS: [usize; 3] = [1, 7, usize::MAX];
 /// Under Miri, which interprets every step, one budget in this many of [`BUDGETS`] (1 and `usize::MAX`).
@@ -69,7 +74,7 @@ fn long_texts() -> Vec<String> {
 
 #[test]
 fn a_head_and_the_rest_give_the_ids_of_the_joined_string() {
-    for name in FILES {
+    for name in FILES.into_iter().step_by(FILE_STEP) {
         let data = load(name);
         let added = data.added_tokens();
         let t = data.tokenizer(&added);
@@ -84,8 +89,8 @@ fn a_head_and_the_rest_give_the_ids_of_the_joined_string() {
             prefixes.push(token.content.to_owned());
         }
         let cases = data.run_cases().step_by(CASE_STEP).map(|c| c.text.clone());
-        let texts: Vec<String> = cases.chain(long_texts()).collect();
-        for prefix in &prefixes {
+        let texts: Vec<String> = cases.chain(long_texts().into_iter().take(LONG_TEXTS)).collect();
+        for prefix in prefixes.iter().step_by(PREFIX_STEP) {
             for text in &texts {
                 let want = joined(&t, prefix, text);
                 for budget in BUDGETS.into_iter().step_by(BUDGET_STEP) {

@@ -25,7 +25,8 @@ use crate::embed_models::{self, LoadedStatic};
 use crate::sql_host::from_command;
 
 /// Why the default model, or another built-in one, cannot count: the binary carries no table yet (026 T061).
-const NO_DEFAULT_TABLE: &str = "this binary does not carry the table of the built-in models yet";
+pub(crate) const NO_DEFAULT_TABLE: &str =
+    "this binary does not carry the table of the built-in models yet";
 
 /// Where the catalog of models comes from: this node's copy of Group 0, asked for at the first call of a statement.
 pub type CatalogOf = Box<dyn FnMut() -> Result<EmbeddingModels, CommandError>>;
@@ -66,7 +67,7 @@ impl PassageModels for NodePassages {
 }
 
 /// The newest `READY` version of `name`, or its newest version when none is.
-fn entry_of<'m>(models: &'m EmbeddingModels, name: &str) -> Option<&'m ModelEntry> {
+pub(crate) fn entry_of<'m>(models: &'m EmbeddingModels, name: &str) -> Option<&'m ModelEntry> {
     let rank = |e: &ModelEntry| (e.state == ModelState::Ready, e.version);
     models.models.values().filter(|e| e.name == name).max_by_key(|e| rank(e))
 }

@@ -103,6 +103,52 @@ fn stage<'a>(r: &'a Document, name: &str) -> &'a Document {
         .unwrap_or_else(|| panic!("no {name} in {r:?}"))
 }
 
+/// The `GROUP` stage of the engine's plan that the `$cursor` of an explain ran.
+fn engine_group(r: &Document) -> &Document {
+    let cursor = stage(r, "$cursor");
+    let Value::Document(c) = cursor.get("$cursor").expect("its plan") else { panic!("{r:?}") };
+    let stages = field(c, "executionStats.executionStages");
+    let Value::Document(s) = stages else { panic!("{r:?}") };
+    assert_eq!(s.get("stage"), Some(&Value::from("GROUP")), "{s:?}");
+    s
+}
+
+/// A `$group` the slot-based engine runs inside the `$cursor` shows in its `GROUP` stage what it
+/// wrote to disk, with the fields of the documentation of the explain results (`usedDisk` since
+/// 5.3, the spills since 8.2): the stages listed after the plan count from what the `$cursor`
+/// already spilled, so without them the group's spills showed nowhere.
+#[test]
+fn explain_shows_the_spills_of_a_group_the_engine_runs() {
+    let store = Arc::new(MemorySpill::default());
+    let mut m = node(&store);
+    let explain = |pipeline: &str| {
+        cmd(&format!(
+            r#"{{"explain":{{"aggregate":"c","pipeline":{pipeline},"cursor":{{}},"allowDiskUse":true}},"verbosity":"executionStats"}}"#
+        ))
+    };
+    let big = r#"[{"$group":{"_id":"$k","m":{"$max":"$s"}}},{"$sort":{"_id":-1}},{"$limit":1}]"#;
+    let r = m.run("sp", explain(big));
+    let g = engine_group(&r);
+    let keys: Vec<&str> = g.iter().map(|(k, _)| k).collect();
+    let at = keys.iter().position(|k| *k == "usedDisk").unwrap_or_else(|| panic!("{g:?}"));
+    assert_eq!(
+        keys[at..at + 5],
+        ["usedDisk", "spills", "spilledBytes", "spilledRecords", "spilledDataStorageSize"],
+        "{g:?}"
+    );
+    assert_eq!(g.get("usedDisk"), Some(&Value::Boolean(true)), "{g:?}");
+    assert!(matches!(g.get("spills"), Some(Value::Int64(n)) if *n > 0), "{g:?}");
+    assert!(matches!(g.get("spilledBytes"), Some(Value::Int64(n)) if *n > 0), "{g:?}");
+    // The `$sort` after it spilled nothing of its own.
+    assert_eq!(stage(&r, "$sort").get("spills"), Some(&Value::Int64(0)), "{r:?}");
+    let small = r#"[{"$group":{"_id":null,"n":{"$sum":1}}},{"$sort":{"_id":-1}}]"#;
+    let r = m.run("sp", explain(small));
+    let g = engine_group(&r);
+    assert_eq!(g.get("usedDisk"), Some(&Value::Boolean(false)), "{g:?}");
+    assert_eq!(g.get("spills"), Some(&Value::Int64(0)), "{g:?}");
+    assert!(store.is_empty());
+}
+
 #[test]
 fn explain_counts_what_a_stage_wrote_to_disk() {
     let store = Arc::new(MemorySpill::default());

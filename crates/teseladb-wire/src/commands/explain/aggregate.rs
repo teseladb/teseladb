@@ -265,9 +265,14 @@ pub(super) fn aggregate<B: Backend + ?Sized>(
             }
         }
     }
+    let allow_disk_use = !matches!(inner.get("allowDiskUse"), Some(Value::Boolean(false)));
     let (plan, last, extra) = if engine {
         let base = query_plan(ns, &steps, (i, first), &shown, &counted, &mut ids, input.take());
-        engine_plan(ns, &steps, (first, &foreign), base, &mut ids)?
+        let (mut plan, last, extra) = engine_plan(ns, &steps, (first, &foreign), base, &mut ids)?;
+        if run {
+            count_engine_groups(ctx, ns, (&steps, first..last), allow_disk_use, &mut plan)?;
+        }
+        (plan, last, extra)
     } else {
         let mut plan = query_plan(ns, &steps, (i, first), &shown, &counted, &mut ids, input.take());
         if express.is_some() {
@@ -370,7 +375,6 @@ pub(super) fn aggregate<B: Backend + ?Sized>(
         }
         list.push(Value::Document(head));
         let mut upto: Vec<Document> = docs(&steps[..last]);
-        let allow_disk_use = !matches!(inner.get("allowDiskUse"), Some(Value::Boolean(false)));
         let mut before_spilled = match run {
             true => through_counted(ctx, ns, &upto, allow_disk_use)?.1,
             false => SpillStats::default(),
@@ -647,6 +651,53 @@ fn with_counters(d: Document, returned: u64, spilled: SpillStats) -> Document {
         return counted(out);
     }
     out
+}
+
+/// Whether the engine's plan shows step `st` as a `GROUP` ([`engine_plan`]).
+fn engine_groups(st: &Step) -> bool {
+    matches!(st.kind, Kind::Group(_) | Kind::Bucket(_) | Kind::SortByCount(_) | Kind::Count(_))
+}
+
+/// Each `GROUP` of the engine's plan `plan`, which took `steps[taken]`, with the groups it gave
+/// and what it wrote to the node's store (010 T024): the pipeline is run up to its step and up to
+/// the one before, and the difference is the group's. The stages listed after the plan count from
+/// all the plan wrote, so without these the spills of a `$group` inside the plan showed nowhere.
+fn count_engine_groups<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    ns: &Namespace,
+    (steps, taken): (&[Step], std::ops::Range<usize>),
+    allow_disk_use: bool,
+    plan: &mut super::Stage,
+) -> Result<(), CommandError> {
+    let mut counted = Vec::new();
+    for j in taken.filter(|&j| engine_groups(&steps[j])) {
+        let before = through_counted(ctx, ns, &docs(&steps[..j]), allow_disk_use)?.1;
+        let (n, after) = through_counted(ctx, ns, &docs(&steps[..=j]), allow_disk_use)?;
+        counted.push((n, after.minus(before)));
+    }
+    set_group_counts(plan, &mut counted.into_iter());
+    Ok(())
+}
+
+/// Gives the `GROUP` stages of `s`, the deepest first, the counts of `counted` in turn.
+fn set_group_counts(s: &mut super::Stage, counted: &mut impl Iterator<Item = (u64, SpillStats)>) {
+    if let Some(input) = s.input.as_mut() {
+        set_group_counts(input, counted);
+    }
+    if s.name != "GROUP" {
+        return;
+    }
+    let Some((n, spilled)) = counted.next() else { return };
+    let whole = |v: u64| Value::Int64(i64::try_from(v).unwrap_or(i64::MAX));
+    s.returned = n;
+    // The fields and their order of the explain results' documentation (`usedDisk` since 5.3,
+    // the rest since 8.2), as a `$sort` listed after the plan shows them.
+    s.counters = Document::new()
+        .with("usedDisk", spilled.spills > 0)
+        .with("spills", whole(spilled.spills))
+        .with("spilledBytes", whole(spilled.bytes))
+        .with("spilledRecords", whole(spilled.records))
+        .with("spilledDataStorageSize", whole(spilled.bytes));
 }
 
 /// The path a `$group` groups by, when its key is one.
@@ -1241,7 +1292,7 @@ fn engine_plan(
     let mut extra = Vec::new();
     while let Some(st) = steps.get(j) {
         match &st.kind {
-            Kind::Group(_) | Kind::Bucket(_) | Kind::SortByCount(_) | Kind::Count(_) => {
+            _ if engine_groups(st) => {
                 plan = hide_fields(plan);
                 let id = ids.take();
                 plan = numbered(Stage::new("GROUP"), id, Some(plan));

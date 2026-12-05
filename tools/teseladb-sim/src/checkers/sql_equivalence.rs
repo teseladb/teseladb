@@ -3,6 +3,8 @@
 //! whatever their width, a null and a missing field are both null, and floats are equal within a relative tolerance
 //! of [`FLOAT_TOLERANCE`]: a sum of doubles over another cut into fragments and pieces, or with its partial states
 //! arriving in another order, may differ in its rounding (025 FR-007, FR-088). Everything else compares exactly.
+//! The nearest rows of a statement of the vector family compare with those of its `$vectorSearch` place by place by
+//! their distance ([`compare_nearest`], 026 FR-060).
 
 use teseladb_bson::{Document, Value};
 use teseladb_columns::record_batch::RecordBatch;
@@ -133,10 +135,108 @@ pub fn compare(statement: &str, sql: &[Vec<Cell>], mql: &[Vec<Cell>]) -> Result<
     }
 }
 
+/// What a row of a statement of the vector family is to its `$vectorSearch`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Nearness {
+    /// A row the search may give, at this distance of the query.
+    At(f64),
+    /// A row the statement keeps that has no vector: its distance is null, so the exact order puts it after every row
+    /// with one, and the search never gives it.
+    NoVector,
+    /// Any other row: one the statement does not keep.
+    Outside,
+}
+
+/// Whether the rows of a statement of the vector family (026 FR-060), `sql`, are those of its `$vectorSearch`, `mql`:
+/// none twice, nearest first, and at each place of the search's a row at the same distance of the query (`nearness`
+/// of each). Rows at one distance may come in either order, and the last places may hold either of the rows tied there
+/// (D-122). After them the statement gives `without` rows without a vector, in any order: those its `LIMIT` leaves room
+/// for, which the exact order puts last and the search never gives. The search of the index completes its rows with
+/// them as the exact order does (026 FR-053), so both plans give these rows. The detail of the first difference
+/// otherwise.
+pub fn compare_nearest(
+    statement: &str,
+    sql: &[i64],
+    mql: &[i64],
+    without: usize,
+    nearness: impl Fn(i64) -> Nearness,
+) -> Result<(), String> {
+    if sql.len() != mql.len() + without {
+        return Err(format!(
+            "{statement}: {} rows, not {}: the {} of the search and {without} without a vector ({sql:?} / {mql:?})",
+            sql.len(),
+            mql.len() + without,
+            mql.len()
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut last = f64::NEG_INFINITY;
+    for (at, &a) in sql.iter().enumerate() {
+        if !seen.insert(a) {
+            return Err(format!("{statement}: row {at}, {a}, came twice ({sql:?})"));
+        }
+        let (got, want) = (nearness(a), mql.get(at).map(|&b| (b, nearness(b))));
+        match (got, want) {
+            (Nearness::At(d), Some((_, Nearness::At(w)))) if d == w && d >= last => last = d,
+            (Nearness::NoVector, None) => {}
+            (got, want) => {
+                return Err(format!(
+                    "{statement}: row {at} is {a} ({got:?}), the search gives {want:?} ({sql:?} / {mql:?})"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nearest_rows_agree_at_each_distance_whatever_the_order_of_ties() {
+        let distance = |id: i64| match id {
+            0 | 1 => Nearness::At(1.0),
+            2 => Nearness::At(4.0),
+            3 => Nearness::At(9.0),
+            5 => Nearness::NoVector,
+            _ => Nearness::Outside,
+        };
+        let none = |sql: &[i64], mql: &[i64]| compare_nearest("q", sql, mql, 0, distance);
+        assert!(none(&[1, 0, 2], &[0, 1, 2]).is_ok());
+        assert!(none(&[0], &[1]).is_ok(), "either of a tie last");
+        assert!(none(&[0, 2], &[0, 3]).unwrap_err().contains("row 1"));
+        assert!(none(&[2, 0], &[2, 0]).unwrap_err().contains("row 1"));
+        assert!(none(&[0, 0], &[0, 1]).unwrap_err().contains("twice"));
+        assert!(none(&[4], &[4]).is_err(), "a row it does not keep");
+        assert!(none(&[0], &[]).unwrap_err().contains("1 rows"));
+        assert!(none(&[], &[0]).unwrap_err().contains("0 rows"));
+        // A row without a vector comes after the search's rows only, as many as the limit leaves room for.
+        assert!(compare_nearest("q", &[2, 3, 5], &[2, 3], 1, distance).is_ok());
+        assert!(compare_nearest("q", &[5, 2], &[2], 1, distance).unwrap_err().contains("row 0"));
+        assert!(compare_nearest("q", &[2, 4], &[2], 1, distance).unwrap_err().contains("row 1"));
+    }
+
+    /// 026 FR-053: the plan does not change the rows, so a statement that gives fewer rows without a vector than the
+    /// limit leaves room for, as the index once did, is caught.
+    #[test]
+    fn the_rows_without_a_vector_the_limit_leaves_room_for_are_demanded() {
+        let distance = |id: i64| match id {
+            2 => Nearness::At(4.0),
+            5 | 6 => Nearness::NoVector,
+            _ => Nearness::Outside,
+        };
+        assert!(compare_nearest("q", &[2, 5, 6], &[2], 2, distance).is_ok());
+        assert!(
+            compare_nearest("q", &[2, 6, 5], &[2], 2, distance).is_ok(),
+            "either order of nulls"
+        );
+        let short = compare_nearest("q", &[2], &[2], 2, distance).unwrap_err();
+        assert!(short.contains("1 rows") && short.contains("3"), "{short}");
+        assert!(compare_nearest("q", &[2, 5], &[2], 2, distance).is_err());
+        assert!(compare_nearest("q", &[2, 5, 6], &[2], 1, distance).is_err(), "past the limit");
+    }
 
     #[test]
     fn integers_of_any_width_floats_within_the_tolerance_and_null_or_missing_compare_equal() {

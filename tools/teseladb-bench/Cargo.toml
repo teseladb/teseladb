@@ -47,3 +47,7 @@ teseladb-mql = { path = "../../crates/teseladb-mql" }
 teseladb-hash = { workspace = true }
 teseladb-sqlparse = { path = "../../crates/teseladb-sqlparse" }
 teseladb-sqlplan = { path = "../../crates/teseladb-sqlplan" }
+# 026 T077: the `embed` scenario names the node's default model and counts the tokens of the corpus with the
+# tokenizer of the model file it loads (its short run writes that file with the model file's writer).
+teseladb-names = { workspace = true }
+teseladb-embed = { path = "../../crates/teseladb-embed" }

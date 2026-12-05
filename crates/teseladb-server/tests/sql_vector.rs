@@ -8,6 +8,9 @@
 #[cfg(target_os = "linux")]
 mod common;
 #[cfg(target_os = "linux")]
+#[path = "common/embed.rs"]
+mod embed;
+#[cfg(target_os = "linux")]
 #[path = "common/procs.rs"]
 mod procs;
 #[cfg(target_os = "linux")]
@@ -56,6 +59,14 @@ fn main() {
             (
                 "the_examples_of_the_native_sql_page_run_on_a_node",
                 the_examples_of_the_native_sql_page_run_on_a_node,
+            ),
+            (
+                "the_plan_does_not_change_the_rows_when_fewer_than_k_have_a_distance",
+                the_plan_does_not_change_the_rows_when_fewer_than_k_have_a_distance,
+            ),
+            (
+                "embed_gives_the_vector_of_a_static_model_of_the_node",
+                embed_gives_the_vector_of_a_static_model_of_the_node,
             ),
         ],
         &[("node", |a| config(a.join.clone())), ("secured", |a| secured::config(a.join.clone()))],
@@ -862,6 +873,187 @@ fn the_examples_of_the_native_sql_page_run_on_a_node() {
             );
         }
     }
+    node.stop();
+}
+
+/// The collection of [`the_plan_does_not_change_the_rows_when_fewer_than_k_have_a_distance`].
+#[cfg(target_os = "linux")]
+const SPARSE: &str = "sparse";
+/// Its documents with a vector, `_id` 0 to 5, and without one, `_id` 100 to 105.
+#[cfg(target_os = "linux")]
+const SPARSE_ROWS: i32 = 6;
+
+/// 026 FR-053: with fewer than k rows with a distance, the search of the index completes its k with rows without one,
+/// after them, as the exact order does (`NULLS LAST`); the prefilter holds for those rows too.
+#[cfg(target_os = "linux")]
+fn the_plan_does_not_change_the_rows_when_fewer_than_k_have_a_distance() {
+    let node =
+        Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
+            .expect("a node");
+    assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
+    let mut c = Client::new(&node);
+    let with: Vec<Value> = (0..SPARSE_ROWS)
+        .map(|i| {
+            let v = [f64::from(i), 0.0];
+            Value::Document(
+                Document::new().with("_id", i).with("emb", array(&v)).with("cat", i % 2),
+            )
+        })
+        .collect();
+    let without: Vec<Value> = (100..100 + SPARSE_ROWS)
+        .map(|i| Value::Document(Document::new().with("_id", i).with("cat", i % 2)))
+        .collect();
+    let documents: Vec<Value> = with.into_iter().chain(without).collect();
+    let r = c.run(DB, Document::new().with("insert", SPARSE).with("documents", documents));
+    assert!(ok(&r), "{r:?}");
+    let field = |kind: &str, path: &str| Document::new().with("type", kind).with("path", path);
+    let emb = field("vector", "emb").with("numDimensions", 2).with("similarity", "euclidean");
+    let fields = vec![Value::Document(emb), Value::Document(field("filter", "cat"))];
+    let index = Document::new()
+        .with("name", INDEX)
+        .with("type", "vectorSearch")
+        .with("definition", Document::new().with("fields", Value::Array(fields)));
+    let r = c.run(
+        DB,
+        Document::new()
+            .with("createSearchIndexes", SPARSE)
+            .with("indexes", Value::Array(vec![Value::Document(index)])),
+    );
+    assert!(ok(&r), "{r:?}");
+    until("a queryable vector index", || {
+        let r = c.run(DB, Document::new().with("listSearchIndexes", SPARSE));
+        let ready = batch(&r, "firstBatch").iter().any(|i| {
+            matches!(i, Value::Document(d) if d.get("queryable") == Some(&Value::Boolean(true)))
+        });
+        ready.then_some(())
+    });
+    let r = run(&mut c, "SET vector_index_scan = off", 2);
+    assert!(ok(&r), "{r:?}");
+    let statement = |filter: &str, k: i32| {
+        format!(
+            "SELECT _id FROM {SPARSE} {filter} ORDER BY vec_l2_distance(emb, \
+             CAST('[0, 0]' AS VECTOR(2))) LIMIT {k}"
+        )
+    };
+    // (the WHERE, the limit, the rows with a distance in order, how many rows without one follow, which they may be)
+    let cases: [(&str, i32, Vec<i64>, usize, Vec<i64>); 4] = [
+        ("", 12, vec![0, 1, 2, 3, 4, 5], 6, (100..106).collect()),
+        ("", 8, vec![0, 1, 2, 3, 4, 5], 2, (100..106).collect()),
+        ("WHERE cat = 1", 10, vec![1, 3, 5], 3, vec![101, 103, 105]),
+        ("WHERE cat = 0", 4, vec![0, 2, 4], 1, vec![100, 102, 104]),
+    ];
+    for (filter, k, nearest, nulls, allowed) in cases {
+        let sql = statement(filter, k);
+        let before = vector_searches();
+        let found = ids(&run(&mut c, &sql, 1));
+        assert!(vector_searches() > before, "{sql}: the statement read its ranges whole");
+        let exact = ids(&run(&mut c, &sql, 2));
+        for (path, got) in [("index", &found), ("exact", &exact)] {
+            assert_eq!(got.len(), nearest.len() + nulls, "{sql} by the {path}: {got:?}");
+            assert_eq!(got[..nearest.len()], nearest[..], "{sql} by the {path}: {got:?}");
+            let tail = &got[nearest.len()..];
+            assert!(tail.iter().all(|id| allowed.contains(id)), "{sql} by the {path}: {got:?}");
+        }
+        if nulls == allowed.len() {
+            let (mut a, mut b) = (found.clone(), exact.clone());
+            a.sort_unstable();
+            b.sort_unstable();
+            assert_eq!(a, b, "{sql}: the index {found:?}, the exact order {exact:?}");
+        }
+    }
+    node.stop();
+}
+
+/// The components of a BSON vector of float32.
+#[cfg(target_os = "linux")]
+fn components(v: &Value) -> Vec<f32> {
+    let Value::Binary { subtype: 9, bytes } = v else { panic!("not a vector: {v:?}") };
+    assert_eq!(bytes[..2], [0x27, 0], "{v:?}");
+    bytes[2..].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+}
+
+/// The reply of `sql` over database `db` of the test model's collection.
+#[cfg(target_os = "linux")]
+fn run_db(c: &mut Client, sql: &str) -> Document {
+    let cmd = Document::new().with("sql", sql).with("batchSize", 1000).with("maxTimeMS", 60_000);
+    c.run("db", cmd)
+}
+
+/// 026 FR-056 (T157): `embed(model, text [, mode])` with a static model loaded on the node gives the model's vector
+/// as a BSON vector: of a constant (computed when the statement is planned), and of a column, by which a statement
+/// orders the rows; the vector functions take it. A model the catalog does not have, a mode the function does not
+/// take and a text without a vector fail the statement with their errors.
+#[cfg(target_os = "linux")]
+fn embed_gives_the_vector_of_a_static_model_of_the_node() {
+    let node = Node::start(
+        NodeConfig {
+            cores: Some(4),
+            inference: teseladb_server::node_versions::inference(&[], embed::MEMORY),
+            ..config(Vec::new())
+        },
+        DiskPlace::Memory,
+        None,
+    )
+    .expect("a node");
+    assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
+    let mut c = Client::new(&node);
+    embed::load(&mut c, &embed::static_file());
+    let first = |r: &Document| -> Document {
+        assert!(ok(r), "{r:?}");
+        match batch(r, "firstBatch").first() {
+            Some(Value::Document(d)) => d.clone(),
+            other => panic!("{other:?} in {r:?}"),
+        }
+    };
+    let near = |got: &[f32], want: &[f32]| {
+        got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5)
+    };
+    // «gato» is [0.6, 0.8, 0, 0], in either mode: the model has no prefixes.
+    let m = embed::MODEL;
+    for mode in ["", ", 'query'", ", 'document'"] {
+        let r = run_db(&mut c, &format!("SELECT embed('{m}', 'gato'{mode}) AS v"));
+        let v = components(first(&r).get("v").expect("v"));
+        assert!(near(&v, &[0.6, 0.8, 0.0, 0.0]), "{mode}: {v:?}");
+    }
+    let r = run_db(&mut c, &format!("SELECT vec_dims(embed('{m}', 'perro')) AS d"));
+    // An Int32 column goes out as a BSON long, as every whole number of the `sql` command's answer.
+    assert_eq!(first(&r).get("d"), Some(&Value::Int64(4)), "{r:?}");
+    // Over a column: the four texts with a vector, nearest to «gato» first.
+    embed::insert(&mut c, embed::texts());
+    let sql = format!(
+        "SELECT _id FROM c WHERE _id <= 4 ORDER BY \
+         vec_cosine_distance(embed('{m}', t, 'document'), embed('{m}', 'gato')), _id"
+    );
+    let r = run_db(&mut c, &sql);
+    assert_eq!(ids(&r), [3, 1, 2, 4]);
+    let r = run_db(
+        &mut c,
+        &format!("SELECT _id, embed('{m}', t) AS v FROM c WHERE _id <= 4 ORDER BY _id"),
+    );
+    assert_eq!(batch(&r, "firstBatch").len(), 4, "{r:?}");
+    for (sql, want) in [
+        (
+            "SELECT embed('acme/none', 'gato')".to_owned(),
+            Some(teseladb_wire::error::EMBEDDING_MODEL_NOT_FOUND.code),
+        ),
+        // «xyz» has no token the model knows.
+        (
+            format!("SELECT embed('{m}', t) FROM c WHERE _id = 5"),
+            Some(teseladb_wire::error::BAD_VALUE.code),
+        ),
+        (format!("SELECT embed('{m}', 'gato', 'passage')"), None),
+    ] {
+        let r = run_db(&mut c, &sql);
+        assert!(!ok(&r), "{sql}: {r:?}");
+        if let Some(want) = want {
+            assert_eq!(code(&r), Some(want), "{sql}: {r:?}");
+        }
+        assert!(errmsg(&r).len() > 3, "{sql}: {r:?}");
+    }
+    let r = run_db(&mut c, &format!("SELECT embed('{m}', 'gato', 'passage')"));
+    assert!(errmsg(&r).contains("the mode is 'query' or 'document'"), "{r:?}");
     node.stop();
 }
 

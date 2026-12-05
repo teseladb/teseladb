@@ -12,11 +12,13 @@ use std::cell::Cell;
 use std::sync::OnceLock;
 
 use teseladb_infer::exec::{KernelContext, KernelOutput, KernelRegistry, Parallel};
-use teseladb_infer::model::{AttrValue, Attribute, Graph, Node, Value, ValueType};
+use teseladb_infer::model::{AttrValue, Attribute, Graph, Initializer, Node, Value, ValueType};
 use teseladb_infer::tensor::{DataType, Element, JobMemory, Tensor, TensorShape};
 
 /// The opset version of the standard domain a test runs at unless it names one: the last the executor loads.
 pub(crate) const LATEST_OPSET: i64 = 26;
+/// The opset of the original's `OpTester` when a test names none (`op_tester.h`, `opset_version = 7`).
+pub(crate) const ORIGINAL_DEFAULT_OPSET: i64 = 7;
 /// Relative tolerance of a float output unless the test sets one.
 pub(crate) const DEFAULT_RTOL: f64 = 1e-4;
 /// Absolute tolerance of a float output unless the test sets one.
@@ -37,6 +39,10 @@ fn registry() -> Result<&'static KernelRegistry, String> {
 /// One input or expected output.
 struct Operand {
     tensor: Tensor<'static>,
+    /// An input that is a weight of the graph (the original's constant initializer), not one of its inputs.
+    initializer: bool,
+    /// An optional input the node leaves out (the original's `AddOptionalInputEdge`): its tensor is not used.
+    missing: bool,
 }
 
 /// The split of a job with `threads` threads whose tasks run in turn on the calling thread, counted.
@@ -107,12 +113,31 @@ impl OpTester {
         let shape = TensorShape::new(dims).expect("shape of the test");
         let tensor =
             Tensor::from_vec(shape, values.to_vec(), &mut self.memory).expect("tensor of the test");
-        Operand { tensor }
+        Operand { tensor, initializer: false, missing: false }
+    }
+
+    /// Leaves out an optional input of element type `T`, as the original's `AddOptionalInputEdge`.
+    pub(crate) fn add_optional_input_edge<T: Element>(&mut self) -> &mut Self {
+        let operand = Operand { missing: true, ..self.operand::<T>(&[0], &[]) };
+        self.inputs.push(operand);
+        self
     }
 
     /// Adds an input of shape `dims`.
     pub(crate) fn add_input<T: Element>(&mut self, dims: &[usize], values: &[T]) -> &mut Self {
-        let operand = self.operand(dims, values);
+        self.add_input_initializer(dims, values, false)
+    }
+
+    /// Adds an input of shape `dims` that is a weight of the graph when `is_initializer` holds, as the original's
+    /// `AddInput(name, dims, values, is_initializer)`: the graph lists it among its weights and not among its inputs,
+    /// and the node reads it as it reads any input.
+    pub(crate) fn add_input_initializer<T: Element>(
+        &mut self,
+        dims: &[usize],
+        values: &[T],
+        is_initializer: bool,
+    ) -> &mut Self {
+        let operand = Operand { initializer: is_initializer, ..self.operand(dims, values) };
         self.inputs.push(operand);
         self
     }
@@ -130,13 +155,47 @@ impl OpTester {
         self
     }
 
+    /// Adds an attribute of any value, such as a tensor.
+    pub(crate) fn add_attribute(&mut self, name: &str, value: AttrValue) -> &mut Self {
+        self.attributes.push(Attribute { name: name.to_string(), value });
+        self
+    }
+
+    /// Adds an attribute of integers.
+    pub(crate) fn add_attribute_ints(&mut self, name: &str, values: &[i64]) -> &mut Self {
+        self.attributes
+            .push(Attribute { name: name.to_string(), value: AttrValue::Ints(values.to_vec()) });
+        self
+    }
+
+    /// Adds a float attribute.
+    pub(crate) fn add_attribute_float(&mut self, name: &str, value: f32) -> &mut Self {
+        self.attributes.push(Attribute { name: name.to_string(), value: AttrValue::Float(value) });
+        self
+    }
+
+    /// Adds a string attribute.
+    pub(crate) fn add_attribute_string(&mut self, name: &str, value: &str) -> &mut Self {
+        self.attributes.push(Attribute {
+            name: name.to_string(),
+            value: AttrValue::String(value.as_bytes().to_vec()),
+        });
+        self
+    }
+
     /// Sets the relative tolerance of the float outputs.
     pub(crate) fn set_output_rel_err(&mut self, rtol: f64) -> &mut Self {
         self.rtol = rtol;
         self
     }
 
-    /// The graph of the node: its inputs, then its outputs.
+    /// Sets the absolute tolerance of the float outputs, as the original's `SetOutputAbsErr`.
+    pub(crate) fn set_output_abs_err(&mut self, atol: f64) -> &mut Self {
+        self.atol = atol;
+        self
+    }
+
+    /// The graph of the node: its inputs, then its outputs. A weight's tensor is its place among the weights.
     fn graph(&self) -> Graph {
         let typed = |i: usize, t: &Operand| Value {
             name: format!("v{i}"),
@@ -152,16 +211,23 @@ impl OpTester {
             op_type: self.op_type.to_string(),
             overload: String::new(),
             version: self.version,
-            inputs: (0..inputs).map(Some).collect(),
+            inputs: (0..inputs).map(|i| (!self.inputs[i as usize].missing).then_some(i)).collect(),
             outputs: (inputs..count).map(Some).collect(),
             attributes: self.attributes.clone(),
         };
+        let weight = |i: &u32| self.inputs[*i as usize].initializer;
+        let given = |i: &u32| !self.inputs[*i as usize].missing;
+        let initializers = (0..inputs)
+            .filter(weight)
+            .zip(0u32..)
+            .map(|(value, tensor)| Initializer { value, tensor })
+            .collect();
         Graph {
             name: String::new(),
             values,
-            inputs: (0..inputs).collect(),
+            inputs: (0..inputs).filter(|i| !weight(i) && given(i)).collect(),
             outputs: (inputs..count).collect(),
-            initializers: Vec::new(),
+            initializers,
             nodes: vec![node],
         }
     }
@@ -174,7 +240,7 @@ impl OpTester {
         let kernel = registry.find(&graph, node).map_err(|e| e.to_string())?;
         let kernel = kernel.create(node, &graph).map_err(|e| e.to_string())?;
         let inputs: Vec<Option<&Tensor<'_>>> =
-            self.inputs.iter().map(|t| Some(&t.tensor)).collect();
+            self.inputs.iter().map(|t| (!t.missing).then_some(&t.tensor)).collect();
         let mut slots: Vec<KernelOutput> =
             self.outputs.iter().map(|t| KernelOutput::new(t.tensor.dtype())).collect();
         let mut memory = JobMemory::new(TEST_MEMORY_BYTES);
@@ -206,6 +272,84 @@ impl OpTester {
             Err(e) => assert!(e.contains(expected), "{e}"),
         }
     }
+}
+
+/// Uniform draws in `[low, high)` from a fixed seed, for the original's random inputs.
+pub(crate) fn uniform(seed: u64, n: usize, low: f32, high: f32) -> Vec<f32> {
+    let mut state = seed;
+    (0..n)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            low + (high - low) * ((state >> 40) as f32 / (1u64 << 24) as f32)
+        })
+        .collect()
+}
+
+/// Modulus of `std::minstd_rand0`, the `std::default_random_engine` of the C++ library the original's Linux build
+/// links (libstdc++).
+const MINSTD_MODULUS: u64 = (1 << 31) - 1;
+/// Multiplier of `std::minstd_rand0`.
+const MINSTD_RAND0_MULTIPLIER: u64 = 16_807;
+
+/// The original's `RandomValueGenerator` with a fixed seed, as its Linux build draws: `std::default_random_engine` of
+/// libstdc++ (`minstd_rand0`) and `std::uniform_real_distribution<float>`, whose canonical value libstdc++ takes from
+/// one draw in 32-bit floats. The C++ library of macOS (libc++) takes `minstd_rand` as its default engine and draws
+/// other values from the same seed.
+pub(crate) struct RandomValueGenerator {
+    state: u64,
+}
+
+impl RandomValueGenerator {
+    /// A generator seeded as `std::minstd_rand0(seed)`.
+    pub(crate) fn new(seed: u32) -> RandomValueGenerator {
+        let state = u64::from(seed) % MINSTD_MODULUS;
+        RandomValueGenerator { state: if state == 0 { 1 } else { state } }
+    }
+
+    fn next(&mut self) -> u64 {
+        self.state = self.state * MINSTD_RAND0_MULTIPLIER % MINSTD_MODULUS;
+        self.state
+    }
+
+    /// libstdc++'s `generate_canonical<float, 24>`: the engine's 31 bits cover the 24 of a float in one draw, divided
+    /// by the engine's range rounded to a float, and a value that rounds to 1 is the float just below it.
+    fn canonical(&mut self) -> f32 {
+        let range = (MINSTD_MODULUS - 1) as f32;
+        let value = (self.next() - 1) as f32 / range;
+        if value >= 1.0 { 1.0f32.next_down() } else { value }
+    }
+
+    /// `Uniform<float>(dims, min, max)`: `count` values in `[min, max)`, as `canonical * (max - min) + min`.
+    pub(crate) fn uniform(&mut self, count: usize, min: f32, max: f32) -> Vec<f32> {
+        (0..count).map(|_| self.canonical() * (max - min) + min).collect()
+    }
+}
+
+/// The original's activation inputs: ordinary values, values whose exponential overflows, the smallest normal and
+/// subnormals, the largest values and infinity; then its random batches in [-1, 1) (a sample of them under Miri).
+pub(crate) fn activation_inputs_f32() -> Vec<Vec<f32>> {
+    let mut sets = vec![vec![
+        -1.0,
+        0.0,
+        1.0,
+        100.0,
+        -100.0,
+        1000.0,
+        -1000.0,
+        f32::MIN_POSITIVE,
+        f32::MIN_POSITIVE / 10.0,
+        -f32::MIN_POSITIVE / 10.0,
+        f32::MAX,
+        -f32::MAX,
+        f32::INFINITY,
+    ]];
+    let sizes: &[usize] = if cfg!(miri) { &[1, 2, 4, 9, 33] } else { &[1, 2, 4, 9, 100_000] };
+    for (i, &n) in sizes.iter().enumerate() {
+        sets.push(uniform(i as u64 + 1, n, -1.0, 1.0));
+    }
+    sets
 }
 
 /// Whether `got` is `expected`: the same type and shape and each element equal, floats within the tolerance.
@@ -268,4 +412,36 @@ fn exact<T: Element>(expected: &Tensor<'_>, got: &Tensor<'_>) -> Result<(), Stri
         None => Ok(()),
         Some(i) => Err(format!("element {i} is {:?}, expected {:?}", have[i], want[i])),
     }
+}
+
+#[test]
+fn the_random_values_are_those_of_the_original_on_linux() {
+    // PRelu_MultiChannel4D's draws from seed 2345, printed by the original's code built with GCC 12 on aarch64 and
+    // x86_64: the first of the 120 inputs, the four slopes after them, and the last three inputs and slope.
+    let mut random = RandomValueGenerator::new(2345);
+    let inputs = random.uniform(120, -16.0, 16.0);
+    assert_eq!(inputs[..3], [-15.412709, -1.4043779, 12.623377]);
+    assert_eq!(inputs[119], 11.26173);
+    assert_eq!(random.uniform(4, -1.0, 1.0), [-0.2553211, 0.818413, -0.93187153, 0.03540492]);
+    random.uniform(124 + 3 + 1, -16.0, 16.0);
+    assert_eq!(random.uniform(3, -16.0, 16.0), [0.335289, 3.2176533, -0.9137869]);
+    assert_eq!(random.uniform(1, -1.0, 1.0), [0.12422788]);
+}
+
+#[test]
+fn an_initializer_is_a_weight_of_the_graph_and_not_one_of_its_inputs() {
+    let mut test = OpTester::new("Add");
+    test.add_input::<f32>(&[1], &[1.0]);
+    test.add_input_initializer::<f32>(&[1], &[2.0], true);
+    test.add_input_initializer::<f32>(&[1], &[3.0], false);
+    test.add_input_initializer::<f32>(&[1], &[4.0], true);
+    test.add_output::<f32>(&[1], &[0.0]);
+    let graph = test.graph();
+    assert_eq!(graph.inputs, [0, 2]);
+    assert_eq!(
+        graph.initializers,
+        [Initializer { value: 1, tensor: 0 }, Initializer { value: 3, tensor: 1 }]
+    );
+    assert_eq!(graph.nodes[0].inputs, [Some(0), Some(1), Some(2), Some(3)]);
+    assert_eq!(graph.outputs, [4]);
 }
