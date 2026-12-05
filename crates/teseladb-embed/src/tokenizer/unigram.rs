@@ -124,6 +124,17 @@ impl<'a> Unigram<'a> {
     /// The model of `vocab` and `scores`, with `unk_id` as the unknown token; the lowest score is read once here.
     pub fn new(vocab: Vocab<'a>, scores: Scores<'a>, unk_id: u32) -> Result<Self, UnigramError> {
         let min = scores.iter().fold(f64::INFINITY, f64::min);
+        Self::with_min_score(vocab, scores, unk_id, min)
+    }
+
+    /// The model with the lowest score given, as the model file can hold it once computed at conversion; it must be
+    /// the lowest of `scores`.
+    pub fn with_min_score(
+        vocab: Vocab<'a>,
+        scores: Scores<'a>,
+        unk_id: u32,
+        min: f64,
+    ) -> Result<Self, UnigramError> {
         if scores.is_empty() {
             return Err(UnigramError::Empty);
         }

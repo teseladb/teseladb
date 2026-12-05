@@ -135,11 +135,11 @@ fn bytes_that_are_not_a_vocabulary_are_refused() {
 
 #[test]
 fn damaged_units_answer_without_panicking() {
-    let keys: Vec<String> = (0..2_000).map(|i| format!("w{i}x")).collect();
+    let keys: Vec<String> = (0..DAMAGED_KEYS).map(|i| format!("w{i}x")).collect();
     let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
     let bytes = built(&refs);
     let mut rng = Lcg(7);
-    for _ in 0..200 {
+    for _ in 0..DAMAGED_ROUNDS {
         let mut damaged = bytes.clone();
         for _ in 0..16 {
             let at = HEADER + rng.below(damaged.len() - HEADER);
@@ -177,12 +177,24 @@ fn key(rng: &mut Lcg, max: usize) -> String {
     (0..len).map(|_| ALPHABET[rng.below(ALPHABET.len())]).collect()
 }
 
+// Sizes of the generated cases; smaller under Miri, which interprets every byte (the vocabulary has no unsafe code:
+// Miri is in the gates for the static model's kernels).
+/// Generated vocabularies, their largest size and the texts queried in each.
+const ROUNDS: u32 = if cfg!(miri) { 1 } else { 20 };
+const MAX_SIZE: usize = if cfg!(miri) { 100 } else { 3_000 };
+const QUERIES: usize = if cfg!(miri) { 20 } else { 500 };
+/// Pieces of the largest vocabulary of the list, and under Miri a vocabulary of a few blocks.
+const LARGE: usize = if cfg!(miri) { 400 } else { 500_000 };
+/// Keys of the vocabulary that is damaged, and the damaged copies queried.
+const DAMAGED_KEYS: usize = if cfg!(miri) { 200 } else { 2_000 };
+const DAMAGED_ROUNDS: usize = if cfg!(miri) { 4 } else { 200 };
+
 #[test]
 fn queries_agree_with_a_naive_map_on_generated_vocabularies() {
     let mut rng = Lcg(42);
-    for round in 0..20 {
+    for round in 0..ROUNDS {
         let mut map = BTreeMap::new();
-        let size = 1 + rng.below(3_000);
+        let size = 1 + rng.below(MAX_SIZE);
         while map.len() < size {
             let k = key(&mut rng, 8);
             let id = map.len() as u32 * 3 + round;
@@ -194,7 +206,7 @@ fn queries_agree_with_a_naive_map_on_generated_vocabularies() {
         for (k, v) in &map {
             assert_eq!(vocab.get(k.as_bytes()), Some(*v));
         }
-        for _ in 0..500 {
+        for _ in 0..QUERIES {
             let text = key(&mut rng, 12);
             let t = text.as_bytes();
             let naive: Vec<Match> = (1..=t.len())
@@ -220,7 +232,7 @@ fn a_vocabulary_of_half_a_million_pieces_stays_compact() {
     // the trie's nodes, one unit of four bytes per node and per piece.
     let mut rng = Lcg(2026);
     let mut map = BTreeMap::new();
-    while map.len() < 500_000 {
+    while map.len() < LARGE {
         let k = key(&mut rng, 12);
         let id = map.len() as u32;
         map.entry(k).or_insert(id);

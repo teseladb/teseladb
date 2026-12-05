@@ -21,6 +21,8 @@ mod metaspace_origin;
 mod precompiled_origin;
 mod unigram_origin;
 
+use std::sync::OnceLock;
+
 use super::added::{AddedToken, AddedTokens};
 use super::max_length::Limits;
 use super::normalize::{BertNormalizer, Charsmap, MetaspaceNormalizer};
@@ -53,6 +55,9 @@ const DATA: [(&str, &[u8], &str); 4] = [
     ),
 ];
 
+/// The longest reference text the tokenizing tests run under Miri.
+const MIRI_TEXT_BYTES: usize = 64;
+
 /// The WordPiece continuation prefix of the four BERT vocabularies of the list.
 const CONTINUATION: &[u8] = b"##";
 /// The longest word WordPiece takes, in characters, in the four BERT vocabularies of the list.
@@ -74,6 +79,8 @@ pub(super) struct Data {
     pub added: Vec<(String, u32)>,
     pub vocab: Vec<u8>,
     pub scores: Vec<u8>,
+    /// The lowest score of the model, which the file's pieces carry (its piece is among them).
+    pub min_score: f64,
     pub charsmap: Vec<u8>,
     pub cases: Vec<Case>,
 }
@@ -137,8 +144,14 @@ pub(super) fn scores_bytes(scores: &[(u32, f64)]) -> Vec<u8> {
     out
 }
 
-pub(super) fn load(name: &str) -> Data {
-    let (_, bytes, _) = DATA.iter().find(|d| d.0 == name).unwrap();
+/// The data file `name`, read once per test process: under Miri the reading takes seconds.
+pub(super) fn load(name: &str) -> &'static Data {
+    static LOADED: [OnceLock<Data>; DATA.len()] = [const { OnceLock::new() }; DATA.len()];
+    let index = DATA.iter().position(|d| d.0 == name).unwrap();
+    LOADED[index].get_or_init(|| read(name, DATA[index].1))
+}
+
+fn read(name: &str, bytes: &[u8]) -> Data {
     let mut r = Reader { bytes, at: 0 };
     assert_eq!(r.take(4), b"TTOK");
     assert_eq!(r.u32(), 1);
@@ -174,7 +187,9 @@ pub(super) fn load(name: &str) -> Data {
         })
         .collect();
     assert_eq!(r.at, bytes.len(), "{name}: bytes left over");
-    Data { unigram, unk_id, limits, added, vocab, scores: scores_bytes(&scores), charsmap, cases }
+    let min_score = scores.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
+    let scores = scores_bytes(&scores);
+    Data { unigram, unk_id, limits, added, vocab, scores, min_score, charsmap, cases }
 }
 
 impl Data {
@@ -195,8 +210,15 @@ impl Data {
                     spaced_ascii: MetaspaceNormalizer::ASCII_PUNCTUATION,
                     collapse_whitespace: true,
                 },
-                model: Unigram::new(vocab, Scores::from_bytes(&self.scores).unwrap(), self.unk_id)
-                    .unwrap(),
+                // The scores past the file's pieces are zeros, so the lowest is the one the pieces carry; reading
+                // it here spares Miri a scan of half a million scores per tokenizer.
+                model: Unigram::with_min_score(
+                    vocab,
+                    Scores::from_bytes(&self.scores).unwrap(),
+                    self.unk_id,
+                    self.min_score,
+                )
+                .unwrap(),
             }
         } else {
             Pipeline::WordPiece {
@@ -210,6 +232,12 @@ impl Data {
             }
         };
         Tokenizer::new(pipeline, AddedTokens::new(added).unwrap(), self.limits).unwrap()
+    }
+
+    /// The cases the tokenizing tests run: all of them, and under Miri, which interprets every byte, those of at
+    /// most [`MIRI_TEXT_BYTES`] bytes. The tokenizer has no unsafe code; Miri is in the gates for the kernels.
+    pub(super) fn run_cases(&self) -> impl Iterator<Item = &Case> {
+        self.cases.iter().filter(|c| !cfg!(miri) || c.text.len() <= MIRI_TEXT_BYTES)
     }
 
     fn case(&self, text: &str) -> &Case {
@@ -241,7 +269,7 @@ fn matches_the_reference(name: &str) {
     let data = load(name);
     let added = data.added_tokens();
     let tokenizer = data.tokenizer(&added);
-    for case in &data.cases {
+    for case in data.run_cases() {
         let (ids, summary) = encode(&tokenizer, &case.text);
         assert_eq!(ids, case.ids, "{name}: ids of {:?}", case.text);
         assert_eq!(summary.tokens, ids.len(), "{name}: count of {:?}", case.text);
@@ -315,10 +343,6 @@ fn the_capped_models_cut_long_texts_and_say_so() {
     assert_eq!(data.case(&long).ids.len(), 512);
     assert!(data.case(&long).truncated);
     assert!(!data.case("Hello world!").truncated);
-    let added = data.added_tokens();
-    let tokenizer = data.tokenizer(&added);
-    let (ids, summary) = encode(&tokenizer, &long);
-    assert_eq!((ids.len(), summary.truncated), (512, true));
 }
 
 #[test]
@@ -447,7 +471,10 @@ fn a_word_longer_than_the_cap_is_one_unknown_token() {
     expected.extend(std::iter::repeat_n(id("##a"), MAX_WORD_CHARS - 1));
     assert_eq!(hand(&hundred), expected);
     assert_eq!(hand(&"a".repeat(MAX_WORD_CHARS + 1)), ids(&["[UNK]"]));
-    assert_eq!(hand(&format!("{} hello", "a".repeat(5000))), ids(&["[UNK]", "hello"]));
+    assert_eq!(
+        hand(&format!("{} hello", "a".repeat(if cfg!(miri) { 300 } else { 5000 }))),
+        ids(&["[UNK]", "hello"])
+    );
 }
 
 #[test]

@@ -46,7 +46,7 @@ const FILES: [&str; 4] =
 /// Random cuts per text; one under Miri, which interprets every step.
 const ROUNDS: usize = if cfg!(miri) { 1 } else { 8 };
 /// Bytes of the text without a space; under Miri a few steps of it.
-const LONG_WORD: usize = if cfg!(miri) { 1 << 13 } else { 1 << 20 };
+const LONG_WORD: usize = if cfg!(miri) { 1 << 10 } else { 1 << 20 };
 /// The largest random budget, in bytes.
 const MAX_BUDGET: u64 = 24;
 
@@ -58,7 +58,7 @@ fn the_ids_do_not_depend_on_where_the_steps_cut() {
         let data = load(name);
         let added = data.added_tokens();
         let tokenizer = data.tokenizer(&added);
-        for case in &data.cases {
+        for case in data.run_cases() {
             let mut whole = Vec::new();
             let summary = tokenizer.encode(&case.text, &mut scratch, &mut whole);
             assert_eq!(whole, case.ids, "{name}: {:?}", case.text);
@@ -79,7 +79,7 @@ fn a_step_reads_about_its_budget() {
     let added = data.added_tokens();
     let tokenizer = data.tokenizer(&added);
     let mut scratch = Scratch::new();
-    let text = "Hola, mundo. ".repeat(40);
+    let text = "Hola, mundo. ".repeat(if cfg!(miri) { 4 } else { 40 });
     let mut stream = tokenizer.stream(&text, &mut scratch);
     let mut steps = 0;
     let mut last = 0;
@@ -104,7 +104,7 @@ fn only_the_word_in_progress_is_kept_between_steps() {
     let mut ids = Vec::new();
     let mut stream = tokenizer.stream(&text, &mut scratch);
     let summary = loop {
-        match stream.step(&tokenizer, 4096, &mut |id| ids.push(id)) {
+        match stream.step(&tokenizer, LONG_WORD / 8, &mut |id| ids.push(id)) {
             Progress::Pending => assert!(stream.scratch.word.chars().count() <= 100),
             Progress::Done(summary) => break summary,
         }
@@ -122,13 +122,13 @@ fn a_steady_stream_reuses_its_memory() {
         let tokenizer = data.tokenizer(&added);
         let mut scratch = Scratch::new();
         let mut ids = Vec::with_capacity(1024);
-        for case in &data.cases {
+        for case in data.run_cases() {
             tokenizer.encode(&case.text, &mut scratch, &mut ids);
             ids.clear();
         }
         let word = scratch.word.capacity();
         let nodes = scratch.lattice.capacity();
-        for case in &data.cases {
+        for case in data.run_cases() {
             tokenizer.encode(&case.text, &mut scratch, &mut ids);
             ids.clear();
         }
