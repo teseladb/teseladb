@@ -14,7 +14,9 @@
 //! The element type of each output is the runtime's, which comes before what the operator's function writes: an
 //! output whose type parameter an input bound (`T` of `Abs`, `T8` of `QLinearConcat`) takes that input's type; one
 //! whose constraint allows a single type (`T` of `QEmbedLayerNormalization`, float) takes it; any other keeps the
-//! type the function wrote. A node of an operator with no inference function gets its output types this way too.
+//! type the function wrote. A node of an operator with no inference function gets its output types this way too,
+//! after the inference through the newest body of its schema when it has one (`MeanVarianceNormalization`,
+//! `LessOrEqual` 12): the body is inferred as a graph of its own, down to 16 bodies inside one another.
 //!
 //! The subgraphs of `If`, `Loop` and `Scan` are inferred when their node's function asks: their inputs take the
 //! types the node gives, they read the values of the graphs around them by name, and their outputs go back to the
@@ -28,7 +30,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
+use super::bodies;
 use super::data_propagation::{DataPropagationContext, ShapeData};
+use super::function::{self, FunctionError, MAX_FUNCTION_DEPTH};
 use super::symbolic::fail;
 use super::{ConstData, GraphInferencer, InferenceContext, InferenceFailure, TypeInfo};
 use crate::model::{AttrValue, Attribute, Graph, Model, Node, TensorValue, ValueType, Weight};
@@ -86,7 +90,8 @@ impl InferenceError {
 /// [`InferenceError`] for the first node whose inference fails or whose inferred type disagrees with the declared one,
 /// for an operator out of scope, and for a weight that disagrees with the type of its graph input.
 pub fn infer_model(model: &Model, weights: &[Weight<'_>]) -> Result<Model, InferenceError> {
-    let mut engine = Engine { weights, symbolic: BTreeMap::new(), inferred: HashMap::new() };
+    let mut engine =
+        Engine { weights, symbolic: BTreeMap::new(), inferred: HashMap::new(), depth: 0 };
     engine.graph(&model.graph, &BTreeMap::new(), None)?;
     let mut out = model.clone();
     apply(&engine.inferred, &model.graph, &mut out.graph)?;
@@ -101,6 +106,8 @@ struct Engine<'a, 'd> {
     /// The data of shapes propagated to each value, by name, over every graph.
     symbolic: BTreeMap<String, ShapeData>,
     inferred: Inferred,
+    /// Function bodies this inference runs inside of.
+    depth: usize,
 }
 
 /// The values a graph reads while it is inferred: their types, those of the graphs around it included, and the data
@@ -236,6 +243,9 @@ impl<'a, 'd> Engine<'a, 'd> {
                 infer(&mut ctx).map_err(|e| InferenceError::node(node, e.0))?;
                 ctx.into_outputs()
             }
+            None if bodies::has_function(schema) => {
+                self.infer_body(node, schema, &input_types, outputs.len())?
+            }
             None => vec![TypeInfo::default(); outputs.len()],
         };
         for (i, (name, mut inferred)) in outputs.iter().zip(written).enumerate() {
@@ -258,6 +268,41 @@ impl<'a, 'd> Engine<'a, 'd> {
             self.propagate(node, &inputs, &outputs, scope, propagate)?;
         }
         Ok(())
+    }
+
+    /// The types of a node's outputs inferred through the newest body of its schema, which has no inference function
+    /// (the format's `ProcessCall`): the body is a graph of its own whose inputs take the node's types and whose
+    /// references to attributes take the node's values.
+    fn infer_body(
+        &self,
+        node: &Node,
+        schema: &OpSchema,
+        input_types: &[Option<TypeInfo>],
+        outputs: usize,
+    ) -> Result<Vec<TypeInfo>, InferenceError> {
+        let Some(body) = bodies::function_body(schema, None) else {
+            return Ok(vec![TypeInfo::default(); outputs]);
+        };
+        if self.depth >= MAX_FUNCTION_DEPTH {
+            let e = FunctionError::TooDeep { op: node.op_type.clone() };
+            return Err(InferenceError::node(node, e.to_string()));
+        }
+        let graph = function::body_graph(&body, node)
+            .map_err(|e| InferenceError::node(node, e.to_string()))?;
+        let mut inputs = input_types.to_vec();
+        inputs.resize(graph.inputs.len(), None);
+        let mut engine = Engine {
+            weights: &[],
+            symbolic: BTreeMap::new(),
+            inferred: HashMap::new(),
+            depth: self.depth + 1,
+        };
+        let written = engine
+            .graph(&graph, &BTreeMap::new(), Some(&inputs))
+            .map_err(|e| InferenceError::node(node, e.to_string()))?;
+        let mut out: Vec<TypeInfo> = written.into_iter().map(Option::unwrap_or_default).collect();
+        out.resize(outputs, TypeInfo::default());
+        Ok(out)
     }
 
     /// The data of a `Constant` node's output: its tensor, or the number or numbers of its other attributes.

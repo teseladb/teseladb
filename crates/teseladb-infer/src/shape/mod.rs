@@ -12,6 +12,7 @@
 
 pub mod bodies;
 pub mod data_propagation;
+pub mod function;
 pub mod infer;
 pub mod parser;
 pub mod symbolic;
