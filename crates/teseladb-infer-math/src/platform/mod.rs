@@ -21,21 +21,25 @@ mod tests;
 
 pub use cpu::CpuFeatures;
 
-/// The kernels of a family, as the dispatch of [`crate::gemm`] matches them. Crate-private: outside the crate a kernel
-/// is a [`FloatKernel`], which only exists for the kernels the CPU has.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FloatChoice {
-    Scalar,
-    #[cfg(target_arch = "aarch64")]
-    Neon,
-    #[cfg(target_arch = "x86_64")]
-    Sse2,
-    #[cfg(target_arch = "x86_64")]
-    Avx,
-    #[cfg(target_arch = "x86_64")]
-    Fma3,
-    #[cfg(target_arch = "x86_64")]
-    Avx512F,
+pub(crate) use choice::FloatChoice;
+
+mod choice {
+    /// The kernels of a family, as the dispatch of [`crate::gemm`] matches them. Its module is private: outside the
+    /// crate a kernel is a [`super::FloatKernel`], which only exists for the kernels the CPU has.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FloatChoice {
+        Scalar,
+        #[cfg(target_arch = "aarch64")]
+        Neon,
+        #[cfg(target_arch = "x86_64")]
+        Sse2,
+        #[cfg(target_arch = "x86_64")]
+        Avx,
+        #[cfg(target_arch = "x86_64")]
+        Fma3,
+        #[cfg(target_arch = "x86_64")]
+        Avx512F,
+    }
 }
 
 /// The kernel of the floating-point matrix products (`sgemm`, `dgemm`), among those the CPU has.
@@ -114,5 +118,10 @@ impl FloatKernel {
             #[cfg(target_arch = "x86_64")]
             FloatChoice::Avx512F => "avx512f",
         }
+    }
+
+    /// The kernel as the dispatch of [`crate::gemm`] matches it.
+    pub(crate) fn choice(self) -> FloatChoice {
+        self.0
     }
 }

@@ -511,7 +511,7 @@ fn a_packed_b_refuses_an_a_of_another_k() {
     assert_eq!(p.run(FloatKernel::scalar(), &mut c, 2), Ok(()));
     assert_eq!(c, [3.0; 4]);
     assert_eq!(
-        PackedGemm { a: &a[..7], ..p }.run(FloatKernel::scalar(), &mut c, 2),
+        PackedGemm { a: &a[..6], ..p }.run(FloatKernel::scalar(), &mut c, 2),
         Err(GemmError::ShortA)
     );
     assert_eq!(

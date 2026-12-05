@@ -6,12 +6,30 @@
 //!
 //! A product checks its operands against its shape before any kernel runs: each leading dimension at least the row
 //! it steps over, and each slice long enough for the last row it reads or writes ([`GemmError`]).
+//!
+//! As the original, a product steps through `B` in slices of columns and of rows, copies each slice into panels
+//! ([`pack`]), multiplies `C` by `beta` first when `beta` is neither 0 nor 1, and calls the kernel of
+//! [`FloatKernel`] on the rows of `A` until all are done ([`kernels`]); a transposed `A` goes first through a buffer of
+//! 12 rows. When `B` is small in one direction the slices grow in the other, so that the panels keep their size. A
+//! product without `K` only multiplies `C` by `beta`. An `f32` `B` can be packed once ([`PackedB`]) and used by many
+//! products. The original splits a large product among threads; here a product runs on the thread that calls it, and
+//! the executor's parallel trait (T280) splits the work above it. The original's special paths for one row (`M = 1`)
+//! are not taken: the same kernels run those products.
 
 use std::fmt;
 use std::ops::{Add, Mul, Sub};
 
+use crate::platform::FloatKernel;
+
+mod kernels;
+mod pack;
 #[cfg(test)]
 mod tests;
+
+/// The rows of a transposed `A` copied at once (`MLAS_SGEMM_TRANSA_ROWS`).
+const TRANSA_ROWS: usize = 12;
+/// The smallest slice of columns when the slices of rows grow.
+const MIN_STRIDE_N: usize = 16;
 
 /// Whether an operand is used as stored or transposed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,9 +70,24 @@ impl fmt::Display for GemmError {
 impl std::error::Error for GemmError {}
 
 mod sealed {
-    pub trait Sealed {}
-    impl Sealed for f32 {}
-    impl Sealed for f64 {}
+    /// The slices of each type (`MLAS_SGEMM_STRIDEN` and the rest) and its kernels; outside the crate it cannot be
+    /// named, so only `f32` and `f64` are elements.
+    pub trait Sealed: super::kernels::KernelElement {
+        /// Columns of one slice of `B`.
+        const STRIDE_N: usize;
+        /// Rows of one slice of `B`.
+        const STRIDE_K: usize;
+    }
+
+    impl Sealed for f32 {
+        const STRIDE_N: usize = 128;
+        const STRIDE_K: usize = 128;
+    }
+
+    impl Sealed for f64 {
+        const STRIDE_N: usize = 64;
+        const STRIDE_K: usize = 128;
+    }
 }
 
 /// The element types of the products: `f32` (`sgemm`) and `f64` (`dgemm`).
@@ -178,21 +211,179 @@ impl<T: Element> Gemm<'_, T> {
     /// # Errors
     ///
     /// [`GemmError`] if a leading dimension or a slice is too short for the shape; `C` is then untouched.
-    pub fn run(
-        &self,
-        kernel: crate::platform::FloatKernel,
-        c: &mut [T],
-        ldc: usize,
-    ) -> Result<(), GemmError> {
+    pub fn run(&self, kernel: FloatKernel, c: &mut [T], ldc: usize) -> Result<(), GemmError> {
         self.check(c, ldc)?;
-        let _ = kernel;
+        let (m, n, k) = (self.m, self.n, self.k);
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        if k == 0 {
+            pack::multiply_beta(c, m, n, ldc, self.beta);
+            return Ok(());
+        }
+        // Grow the slice of columns when K is small, or the slice of rows when N is small, but not the rows when the
+        // buffer of a transposed A holds them.
+        let (mut stride_n, mut stride_k) = (T::STRIDE_N, T::STRIDE_K);
+        if n >= k {
+            while stride_k / 2 >= k {
+                stride_n *= 2;
+                stride_k /= 2;
+            }
+        } else if self.trans_a == Transpose::No {
+            while stride_n > MIN_STRIDE_N && stride_n / 2 >= n {
+                stride_k *= 2;
+                stride_n /= 2;
+            }
+        }
+        let mut panels = vec![T::default(); T::STRIDE_N * T::STRIDE_K];
+        let mut panel_a = transposed_a_buffer::<T>(self.trans_a, stride_k);
+        let rows =
+            Rows { kernel, trans_a: self.trans_a, a: self.a, lda: self.lda, m, alpha: self.alpha };
+        for n0 in (0..n).step_by(stride_n) {
+            let count_n = (n - n0).min(stride_n);
+            let c_cols = &mut c[n0..];
+            if self.beta != T::from(0.0) && self.beta != T::from(1.0) {
+                pack::multiply_beta(c_cols, m, count_n, ldc, self.beta);
+            }
+            let mut zero_mode = self.beta == T::from(0.0);
+            for k0 in (0..k).step_by(stride_k) {
+                let count_k = (k - k0).min(stride_k);
+                match self.trans_b {
+                    Transpose::No => {
+                        pack::copy_pack_b(
+                            &mut panels,
+                            &self.b[n0 + k0 * self.ldb..],
+                            self.ldb,
+                            count_n,
+                            count_k,
+                        );
+                    }
+                    Transpose::Yes => {
+                        pack::transpose_pack_b(
+                            &mut panels,
+                            &self.b[k0 + n0 * self.ldb..],
+                            self.ldb,
+                            count_n,
+                            count_k,
+                        );
+                    }
+                }
+                let slice = Slice { panels: &panels, k0, count_k, count_n, zero_mode };
+                rows.run(&slice, c_cols, ldc, &mut panel_a);
+                zero_mode = false;
+            }
+        }
         Ok(())
     }
 }
 
-/// Matrix `B` of an `f32` product packed beforehand in the kernels' panels, for a weight used by many products.
+/// The buffer of the rows of a transposed `A`, empty when `A` is not transposed.
+fn transposed_a_buffer<T: Element>(trans_a: Transpose, stride_k: usize) -> Vec<T> {
+    match trans_a {
+        Transpose::No => Vec::new(),
+        Transpose::Yes => vec![T::default(); TRANSA_ROWS * stride_k],
+    }
+}
+
+/// What stays the same along one product: the kernel, `A` and `alpha`.
+struct Rows<'a, T> {
+    kernel: FloatKernel,
+    trans_a: Transpose,
+    a: &'a [T],
+    lda: usize,
+    m: usize,
+    alpha: T,
+}
+
+/// One slice of `B` in panels: rows `k0..k0 + count_k` of `op(B)`, `count_n` columns.
+struct Slice<'a, T> {
+    panels: &'a [T],
+    k0: usize,
+    count_k: usize,
+    count_n: usize,
+    zero_mode: bool,
+}
+
+impl<T: Element> Rows<'_, T> {
+    /// Every row of `A` against the slice, into `c` (which starts at the slice's first column).
+    fn run(&self, slice: &Slice<'_, T>, c: &mut [T], ldc: usize, panel_a: &mut [T]) {
+        match self.trans_a {
+            Transpose::No => {
+                let a = (&self.a[slice.k0..], self.lda);
+                kernel_loop(self.kernel, self.args(slice, a, (c, ldc), self.m));
+            }
+            Transpose::Yes => {
+                let mut r0 = 0;
+                while r0 < self.m {
+                    let rows = (self.m - r0).min(TRANSA_ROWS);
+                    let a = &self.a[slice.k0 * self.lda + r0..];
+                    pack::transpose_a(panel_a, a, self.lda, rows, slice.count_k);
+                    let panel = (&panel_a[..rows * slice.count_k], slice.count_k);
+                    kernel_loop(
+                        self.kernel,
+                        self.args(slice, panel, (&mut c[r0 * ldc..], ldc), rows),
+                    );
+                    r0 += rows;
+                }
+            }
+        }
+    }
+
+    /// The kernel's operands for `m` rows of `a` against the slice, into `c`.
+    fn args<'b>(
+        &self,
+        slice: &Slice<'b, T>,
+        (a, lda): (&'b [T], usize),
+        (c, ldc): (&'b mut [T], usize),
+        m: usize,
+    ) -> kernels::KernelArgs<'b, T> {
+        kernels::KernelArgs {
+            a,
+            lda,
+            b: slice.panels,
+            c,
+            ldc,
+            m,
+            n: slice.count_n,
+            k: slice.count_k,
+            alpha: self.alpha,
+            zero_mode: slice.zero_mode,
+        }
+    }
+}
+
+/// Calls the kernel on the rows of `args` until all are done (`MlasSgemmKernelLoop`).
+fn kernel_loop<T: Element>(kernel: FloatKernel, args: kernels::KernelArgs<'_, T>) {
+    let kernels::KernelArgs { a, lda, b, c, ldc, m, n, k, alpha, zero_mode } = args;
+    let mut r = 0;
+    while r < m {
+        let step = kernels::KernelArgs {
+            a: &a[r * lda..],
+            lda,
+            b,
+            c: &mut c[r * ldc..],
+            ldc,
+            m: m - r,
+            n,
+            k,
+            alpha,
+            zero_mode,
+        };
+        r += kernels::run(kernel.choice(), step);
+    }
+}
+
+/// Columns of one slice of a packed `B` (`MLAS_SGEMM_PACKED_STRIDEN`).
+const PACKED_STRIDE_N: usize = 128;
+/// Rows of one slice of a packed `B` (`MLAS_SGEMM_PACKED_STRIDEK`).
+const PACKED_STRIDE_K: usize = 256;
+
+/// Matrix `B` of an `f32` product packed beforehand in the kernels' panels, for a weight used by many products: each
+/// slice of [`PACKED_STRIDE_K`] rows holds the panels of every column, the columns rounded up to whole panels.
 #[derive(Clone, Debug)]
 pub struct PackedB {
+    data: Vec<f32>,
+    aligned_n: usize,
     n: usize,
     k: usize,
 }
@@ -211,7 +402,32 @@ impl PackedB {
         ldb: usize,
     ) -> Result<PackedB, GemmError> {
         check(b, trans_b, (k, n), ldb, GemmError::ShortB)?;
-        Ok(PackedB { n, k })
+        let aligned_n = n.div_ceil(pack::panel::<f32>()) * pack::panel::<f32>();
+        let len = aligned_n.checked_mul(k).ok_or(GemmError::TooLarge)?;
+        let mut data = vec![0.0; len];
+        if n > 0 {
+            for k0 in (0..k).step_by(PACKED_STRIDE_K) {
+                let count_k = (k - k0).min(PACKED_STRIDE_K);
+                let dst = &mut data[aligned_n * k0..];
+                match trans_b {
+                    Transpose::No => pack::copy_pack_b(dst, &b[k0 * ldb..], ldb, n, count_k),
+                    Transpose::Yes => pack::transpose_pack_b(dst, &b[k0..], ldb, n, count_k),
+                }
+            }
+        }
+        Ok(PackedB { data, aligned_n, n, k })
+    }
+
+    /// Columns of `op(B)`.
+    #[must_use]
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    /// Rows of `op(B)`.
+    #[must_use]
+    pub fn k(&self) -> usize {
+        self.k
     }
 }
 
@@ -240,15 +456,35 @@ impl PackedGemm<'_> {
     /// # Errors
     ///
     /// [`GemmError`] if a leading dimension or a slice is too short for the shape; `C` is then untouched.
-    pub fn run(
-        &self,
-        kernel: crate::platform::FloatKernel,
-        c: &mut [f32],
-        ldc: usize,
-    ) -> Result<(), GemmError> {
-        check(self.a, self.trans_a, (self.m, self.b.k), self.lda, GemmError::ShortA)?;
-        check(c, Transpose::No, (self.m, self.b.n), ldc, GemmError::ShortC)?;
-        let _ = kernel;
+    pub fn run(&self, kernel: FloatKernel, c: &mut [f32], ldc: usize) -> Result<(), GemmError> {
+        let (m, n, k) = (self.m, self.b.n, self.b.k);
+        check(self.a, self.trans_a, (m, k), self.lda, GemmError::ShortA)?;
+        check(c, Transpose::No, (m, n), ldc, GemmError::ShortC)?;
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        if k == 0 {
+            pack::multiply_beta(c, m, n, ldc, self.beta);
+            return Ok(());
+        }
+        let mut panel_a = transposed_a_buffer::<f32>(self.trans_a, PACKED_STRIDE_K);
+        let rows =
+            Rows { kernel, trans_a: self.trans_a, a: self.a, lda: self.lda, m, alpha: self.alpha };
+        for n0 in (0..n).step_by(PACKED_STRIDE_N) {
+            let count_n = (n - n0).min(PACKED_STRIDE_N);
+            let c_cols = &mut c[n0..];
+            if self.beta != 0.0 && self.beta != 1.0 {
+                pack::multiply_beta(c_cols, m, count_n, ldc, self.beta);
+            }
+            let mut zero_mode = self.beta == 0.0;
+            for k0 in (0..k).step_by(PACKED_STRIDE_K) {
+                let count_k = (k - k0).min(PACKED_STRIDE_K);
+                let panels = &self.b.data[self.b.aligned_n * k0 + count_k * n0..];
+                let slice = Slice { panels, k0, count_k, count_n, zero_mode };
+                rows.run(&slice, c_cols, ldc, &mut panel_a);
+                zero_mode = false;
+            }
+        }
         Ok(())
     }
 }
