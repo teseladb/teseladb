@@ -124,7 +124,8 @@ pub struct ConvSymParams<'a> {
 pub struct ConvSym {
     dispatch: &'static Dispatch,
     input_signed: bool,
-    narrow_load_core: bool,
+    /// Whether the core has narrow loads, when a test forces the answer; otherwise each call asks the current core.
+    narrow_load_core: Option<bool>,
 }
 
 impl ConvSym {
@@ -134,15 +135,25 @@ impl ConvSym {
         dispatch_of(kernel.level(), input_signed).map(|dispatch| ConvSym {
             dispatch,
             input_signed,
-            narrow_load_core: false,
+            narrow_load_core: None,
         })
     }
 
-    /// The same kernels on a core with narrow loads: on aarch64 the signed activations then take the kernel of those
-    /// cores, as the original does on a core it finds to be one (`IsCurrentCoreArmv8NarrowLd`).
+    /// The same kernels with the answer to whether the core has narrow loads forced, for the tests: the signed
+    /// activations then take the kernel of those cores or not. Without it each call asks the core it runs on.
     #[must_use]
     pub fn on_narrow_load_core(self, narrow: bool) -> ConvSym {
-        ConvSym { narrow_load_core: narrow, ..self }
+        ConvSym { narrow_load_core: Some(narrow), ..self }
+    }
+
+    /// Whether a call takes the kernel of the cores with narrow loads: for signed activations on such a core, which
+    /// the original asks at each call (`IsCurrentCoreArmv8NarrowLd`), unless a test forced the answer.
+    #[must_use]
+    pub fn takes_narrow_load_kernel(&self) -> bool {
+        self.input_signed
+            && self
+                .narrow_load_core
+                .unwrap_or_else(crate::platform::cores::is_current_core_narrow_load)
     }
 
     /// The name of the kernels.
@@ -255,8 +266,7 @@ impl ConvSym {
     /// When the kernels do not take the shape or a slice is shorter than it.
     pub fn run(&self, p: &ConvSymParams<'_>, output: &mut [u8]) -> Result<(), ConvSymError> {
         let d = self.dispatch;
-        let kernel =
-            if self.input_signed && self.narrow_load_core { d.kernel_little } else { d.kernel };
+        let kernel = if self.takes_narrow_load_kernel() { d.kernel_little } else { d.kernel };
         kernels::run_conv(d, kernel, p, output, self.requantize(p.output_zero_point))
     }
 

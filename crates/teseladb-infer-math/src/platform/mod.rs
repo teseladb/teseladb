@@ -10,10 +10,12 @@
 //! [`FloatKernel::detect`] gives when it starts; the tests and the gates force each one the CPU has by its name.
 //!
 //! - [`cpu`], the detection of the instructions.
+//! - [`cores`], the aarch64 cores with narrow loads.
 //! - [`FloatKernel`], the kernels of the `f32` and `f64` matrix products, in the original's order: on x86_64 SSE2,
 //!   then AVX if the system saves its registers, then FMA3 if the CPU also has AVX2, then AVX-512F inside the FMA3
 //!   step; on aarch64 NEON.
 
+pub mod cores;
 pub mod cpu;
 
 #[cfg(test)]

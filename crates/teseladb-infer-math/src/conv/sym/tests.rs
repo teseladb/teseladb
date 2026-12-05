@@ -590,3 +590,23 @@ fn a_short_slice_or_a_misaligned_shape_is_refused() {
     let depthwise = ConvSymParams { input_channels: oc, ..base };
     assert_eq!(conv.run_depthwise(&depthwise, &mut out), Err(ConvSymError::Shape));
 }
+
+#[test]
+fn the_signed_kernels_take_the_narrow_load_kernel_on_such_a_core_by_themselves() {
+    let current = crate::platform::cores::is_current_core_narrow_load();
+    for kernel in QuantKernel::available() {
+        for signed in [false, true] {
+            let Some(conv) = ConvSym::new(kernel, signed) else { continue };
+            // As the original, at each call the signed activations ask whether the current core has narrow loads.
+            assert_eq!(conv.takes_narrow_load_kernel(), signed && current, "{}", conv.name());
+            // A test forces either answer.
+            assert_eq!(
+                conv.on_narrow_load_core(true).takes_narrow_load_kernel(),
+                signed,
+                "{}",
+                conv.name()
+            );
+            assert!(!conv.on_narrow_load_core(false).takes_narrow_load_kernel(), "{}", conv.name());
+        }
+    }
+}
