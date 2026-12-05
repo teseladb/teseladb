@@ -5,14 +5,16 @@
 //! deadline), and searches the keys of the range among the documents the statement's prefilter keeps, with the
 //! candidates the plan gives. It reads the documents it found at the mark, as any piece reads its rows, so a document
 //! the index holds in a newer version is read as it was then, and one deleted since is not read; then it keeps the
-//! `k` nearest by the exact distance, the order the coordinator merges the ranges in.
+//! `k` nearest by the exact distance, the order the coordinator merges the ranges in. With fewer than `k` rows with a
+//! distance it completes them with rows of the range without one that meet the prefilter, read at the same mark in the
+//! order of their keys, as the exact order puts them last (`NULLS LAST`): the plan does not change the result.
 
 use teseladb_columns::array::{Array, AsArray};
 use teseladb_columns::record_batch::RecordBatch;
 use teseladb_sqlexec::fragment::VectorSearchSpec;
 use teseladb_sqlexec::fragment_expr::physical_of;
 use teseladb_sqlexec::physical_expr::PhysicalExpr;
-use teseladb_sqlexec::vector_search::{VectorIndexReader, nearest};
+use teseladb_sqlexec::vector_search::{VectorIndexReader, ranked, without_distance};
 use teseladb_wire::commands::search_ops;
 
 use super::*;
@@ -138,8 +140,67 @@ impl VectorIndexReader for NodeVectorReader<'_> {
             .map_err(from_command)?;
         VECTOR_SEARCHES.fetch_add(1, Ordering::Relaxed);
         let rows = Self::read_at_mark(&mut backend, &keys, &schema, &table)?;
-        let found = nearest(&rows, &schema, prefilter.as_ref(), &distance, k)?;
+        let mut found = ranked(&rows, &schema, prefilter.as_ref(), &distance, k)?;
+        let short = k.saturating_sub(found.iter().map(RecordBatch::num_rows).sum());
+        if short > 0 {
+            let filler =
+                Filler { schema: &schema, prefilter: prefilter.as_ref(), distance: &distance };
+            found.extend(filler.read(&mut backend, span, short, &table)?);
+        }
         Ok(Box::new(BatchSource::new(schema, found)))
+    }
+}
+
+/// The documents of a range read per step while the search completes its `k` with rows without a distance.
+const FILL_STEP: usize = 1024;
+
+/// What completes the `k` of a search that found fewer rows with a distance (026 FR-053): the rows of the range without
+/// one that meet the prefilter, in the order of their keys, read at the piece's mark, as the exact order gives them
+/// after every row with a distance (`NULLS LAST`).
+struct Filler<'a> {
+    schema: &'a SchemaRef,
+    prefilter: Option<&'a Rc<dyn PhysicalExpr>>,
+    distance: &'a Rc<dyn PhysicalExpr>,
+}
+
+impl Filler<'_> {
+    /// At most `wanted` such rows of the keys `span`, read by `backend`; it stops reading once it has them.
+    fn read(
+        &self,
+        backend: &mut ServerBackend,
+        span: (&[u8], &[u8]),
+        wanted: usize,
+        table: &(String, String),
+    ) -> Result<Vec<RecordBatch>> {
+        let (mut from, end) = (span.0.to_vec(), span.1);
+        let mut out = Vec::new();
+        let mut left = wanted;
+        while left > 0 && from.as_slice() < end {
+            let step =
+                backend.scan(&from, end, FILL_STEP, ReadConcern::Local).map_err(from_command)?;
+            let Some((last, _)) = step.last() else { break };
+            from = last.clone();
+            from.push(0);
+            let mut decoder = BatchDecoder::new(Rc::clone(self.schema), None);
+            for (_, document) in &step {
+                decoder.push_row(document).map_err(|e| SqlError::Execution(e.to_string()))?;
+            }
+            let batch = decoder.finish().map_err(|e| SqlError::Execution(e.to_string()))?;
+            let (database, collection) = table;
+            teseladb_wire::commands::sql::scan::count_mismatches(
+                database,
+                collection,
+                decoder.mismatches(),
+            );
+            let rows =
+                without_distance(&[batch], self.schema, self.prefilter, self.distance, left)?;
+            left -= rows.iter().map(RecordBatch::num_rows).sum::<usize>();
+            out.extend(rows);
+            if step.len() < FILL_STEP {
+                break;
+            }
+        }
+        Ok(out)
     }
 }
 

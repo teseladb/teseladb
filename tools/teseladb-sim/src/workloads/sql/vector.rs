@@ -3,9 +3,9 @@
 //! or by the exact order of every row, against the `$vectorSearch` with `exact` that asks for the same rows over the
 //! documents at the same mark. Rows at the same distance may come in either order and either of them may take the last
 //! places (D-122), so the two answers agree when they have as many rows and the row at each place is at the distance of
-//! the other's (`sql_equivalence::compare_nearest`). The exact order also gives, after them, the rows without a vector
-//! (their distance is null and sorts last) when the limit leaves room, which the index and the search never give. The
-//! coordinates are multiples of 1/8 below 50, so that every
+//! the other's (`sql_equivalence::compare_nearest`). After them the statement gives, by either plan, the rows without a
+//! vector its limit leaves room for (their distance is null and sorts last; the search of the index completes its rows
+//! with them, FR-053), which the search never gives. The coordinates are multiples of 1/8 below 50, so that every
 //! squared distance is exact in a 32-bit float and the two sides order the rows alike.
 
 use std::rc::Rc;
@@ -94,6 +94,8 @@ pub(super) struct Nearest {
     pub(super) search: Document,
     query: [f64; 2],
     group: Option<&'static str>,
+    /// The statement's limit.
+    k: usize,
     /// Whether the table has its vector index, so that the statement reads through it.
     pub(super) indexed: bool,
 }
@@ -134,7 +136,7 @@ pub(super) fn statement(w: &mut World) -> Nearest {
     if let Some(g) = group {
         search.push("filter", Document::new().with("g", Document::new().with("$eq", g)));
     }
-    Nearest { sql, search, query, group, indexed }
+    Nearest { sql, search, query, group, k: k as usize, indexed }
 }
 
 /// The `vectorSearch` index of the documents: `v` by the Euclidean distance, and `g` to filter.
@@ -241,7 +243,8 @@ pub(super) fn catalogue(
     })
 }
 
-/// Whether the statement's rows `got` are those of its `$vectorSearch` over the documents `truth` at its mark.
+/// Whether the statement's rows `got` are those of its `$vectorSearch` over the documents `truth` at its mark, followed
+/// by as many rows without a vector as its limit leaves room for.
 pub(super) fn check(statement: &Nearest, got: &[i64], truth: &[Document]) -> Result<(), String> {
     let want = searched(truth, &statement.search)?;
     let nearness = |id: i64| {
@@ -250,7 +253,9 @@ pub(super) fn check(statement: &Nearest, got: &[i64], truth: &[Document]) -> Res
             .find(|d| d.get("_id") == Some(&Value::Int64(id)))
             .map_or(Nearness::Outside, |d| statement.nearness(d))
     };
-    compare_nearest(&statement.sql, got, &want, nearness)
+    let unvectored = truth.iter().filter(|d| statement.nearness(d) == Nearness::NoVector).count();
+    let without = statement.k.saturating_sub(want.len()).min(unvectored);
+    compare_nearest(&statement.sql, got, &want, without, nearness)
 }
 
 #[cfg(test)]
@@ -312,6 +317,7 @@ mod tests {
                 search: search.clone(),
                 query: [0.0, 0.0],
                 group: None,
+                k: 1,
                 indexed,
             };
             let ids = |catalogue: MemoryCatalogue| {
@@ -329,6 +335,63 @@ mod tests {
             let stale = catalogue([&after, &before], &[1, 2], indexed).expect("a catalogue");
             let caught = check(&nearest, &ids(stale), &before).expect_err("the moved vector");
             assert!(caught.contains("row 0"), "{caught}");
+        }
+    }
+
+    /// 026 FR-053: with fewer rows with a vector than the limit, both plans give the rows without one after them.
+    #[test]
+    fn both_plans_complete_the_limit_with_the_rows_without_a_vector() {
+        let unvectored = |id: i64, g: &str| Document::new().with("_id", id).with("g", g);
+        let docs = vec![
+            doc(0, "a", [1.0, 0.0]),
+            unvectored(1, "a"),
+            doc(2, "b", [2.0, 0.0]),
+            unvectored(3, "b"),
+            unvectored(4, "a"),
+        ];
+        let env = teseladb_sqlexec::operator::StatementEnv::new(
+            super::super::EPOCH_MICROS,
+            7,
+            teseladb_columns::account::MemoryAccount::new(1 << 30),
+        );
+        for (group, k, rows) in [(None, 4, 4), (Some("a"), 5, 3), (None, 9, 5)] {
+            let condition = group.map_or(String::new(), |g| format!(" WHERE g = '{g}'"));
+            let sql = format!(
+                "SELECT _id FROM c{condition} ORDER BY vec_l2_distance(v, CAST('[0, 0]' AS VECTOR(2))) LIMIT {k}"
+            );
+            let mut search = Document::new()
+                .with("index", INDEX)
+                .with("path", "v")
+                .with("queryVector", Value::Array(vec![Value::Double(0.0), Value::Double(0.0)]))
+                .with("exact", true)
+                .with("limit", k as i64);
+            if let Some(g) = group {
+                search.push("filter", Document::new().with("g", Document::new().with("$eq", g)));
+            }
+            for indexed in [false, true] {
+                let nearest = Nearest {
+                    sql: sql.clone(),
+                    search: search.clone(),
+                    query: [0.0, 0.0],
+                    group,
+                    k,
+                    indexed,
+                };
+                let catalogue = catalogue([&docs, &docs], &[2, 5], indexed).expect("a catalogue");
+                let (batches, _) = catalogue.run_in(&sql, Some(7), &env).expect("a run");
+                let got: Vec<i64> = super::super::sql_rows(&batches)
+                    .expect("rows")
+                    .iter()
+                    .map(|r| match r.as_slice() {
+                        [super::super::Cell::Int(id)] => *id,
+                        other => panic!("{other:?}"),
+                    })
+                    .collect();
+                assert_eq!(got.len(), rows, "{sql}, indexed {indexed}: {got:?}");
+                assert_eq!(check(&nearest, &got, &docs), Ok(()), "{sql}, indexed {indexed}");
+                let short = check(&nearest, &got[..got.len() - 1], &docs);
+                assert!(short.is_err(), "{sql}, indexed {indexed}: a row missing is caught");
+            }
         }
     }
 }

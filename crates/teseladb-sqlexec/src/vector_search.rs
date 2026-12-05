@@ -6,12 +6,16 @@
 //! operators over the reader are the fragment's own, its top-k by the exact distance among them, and the coordinator
 //! merges the top-k of every range.
 //!
+//! The plan does not change the result: a search that finds fewer than `k` rows with a distance completes its `k` with
+//! rows of the range without one ([`without_distance`]), which the exact order puts last (`NULLS LAST`).
+//!
 //! [`nearest`] is the search of an index that compares every vector: the rows of a range ranked by their exact
-//! distance. [`ExactSearch`] runs it over rows held in memory, as a reader of fragments that needs no index.
+//! distance, completed so. [`ExactSearch`] runs it over rows held in memory, as a reader of fragments that needs no
+//! index.
 
 use std::rc::Rc;
 
-use teseladb_columns::array::{Array, AsArray, UInt32Array};
+use teseladb_columns::array::{Array, ArrayRef, AsArray, UInt32Array};
 use teseladb_columns::compute::{
     concat_batches, filter_record_batch, sort_to_indices, take_record_batch,
 };
@@ -37,7 +41,8 @@ use crate::source::BatchSource;
 pub trait VectorIndexReader {
     /// The rows of the range of `spec` the search `search` gives, with the columns of
     /// [`read_schema`]`(spec)`: at most `search.k`, those the index finds nearest to the query among the rows that meet
-    /// the prefilter, out of `search.candidates` candidates.
+    /// the prefilter, out of `search.candidates` candidates, and after them, when they are fewer than `search.k`, rows
+    /// of the range that meet the prefilter and have no distance ([`without_distance`]).
     ///
     /// # Errors
     ///
@@ -65,9 +70,85 @@ pub fn fragment_reader(
     }
 }
 
-/// The `k` rows of `batches`, of `schema`, nearest by `distance` among those `prefilter` keeps, nearest first: the
-/// search of an index that compares every vector. A row without a distance (no vector, or one of norm zero for the
-/// cosine) is not found, as an index does not find it.
+/// The rows of `batches`, of `schema`, that `prefilter` keeps, as one batch, with their distance by `distance`; `None`
+/// when there are none.
+fn kept_with_distances(
+    batches: &[RecordBatch],
+    schema: &SchemaRef,
+    prefilter: Option<&Rc<dyn PhysicalExpr>>,
+    distance: &Rc<dyn PhysicalExpr>,
+) -> Result<Option<(RecordBatch, ArrayRef)>> {
+    if batches.iter().all(|batch| batch.num_rows() == 0) {
+        return Ok(None);
+    }
+    let all = concat_batches(schema, batches)?;
+    let kept = match prefilter {
+        Some(prefilter) => {
+            let mask = prefilter.evaluate(&all)?.into_array(all.num_rows())?;
+            filter_record_batch(&all, mask.as_boolean())?
+        }
+        None => all,
+    };
+    let distances = distance.evaluate(&kept)?.into_array(kept.num_rows())?;
+    Ok(Some((kept, distances)))
+}
+
+/// The `k` rows of `batches`, of `schema`, nearest by `distance` among those `prefilter` keeps, nearest first: what an
+/// index finds. A row without a distance (no vector, or one of norm zero for the cosine) is not found, as an index does
+/// not find it.
+///
+/// # Errors
+///
+/// What evaluating the prefilter or the distance fails with.
+pub fn ranked(
+    batches: &[RecordBatch],
+    schema: &SchemaRef,
+    prefilter: Option<&Rc<dyn PhysicalExpr>>,
+    distance: &Rc<dyn PhysicalExpr>,
+    k: usize,
+) -> Result<Vec<RecordBatch>> {
+    if k == 0 {
+        return Ok(Vec::new());
+    }
+    let Some((kept, distances)) = kept_with_distances(batches, schema, prefilter, distance)? else {
+        return Ok(Vec::new());
+    };
+    let order = SortOptions { descending: false, nulls_first: false };
+    let indices = sort_to_indices(distances.as_ref(), Some(order), Some(k))?;
+    let found: UInt32Array =
+        indices.values().iter().copied().filter(|&row| distances.is_valid(row as usize)).collect();
+    Ok(vec![take_record_batch(&kept, &found)?])
+}
+
+/// At most `limit` rows of `batches`, of `schema`, that `prefilter` keeps and that have no distance by `distance`, in
+/// the order they come: the rows the exact order puts after every row with a distance (`NULLS LAST`), with which the
+/// search of an index completes its `k` when it finds fewer (026 FR-053).
+///
+/// # Errors
+///
+/// What evaluating the prefilter or the distance fails with.
+pub fn without_distance(
+    batches: &[RecordBatch],
+    schema: &SchemaRef,
+    prefilter: Option<&Rc<dyn PhysicalExpr>>,
+    distance: &Rc<dyn PhysicalExpr>,
+    limit: usize,
+) -> Result<Vec<RecordBatch>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let Some((kept, distances)) = kept_with_distances(batches, schema, prefilter, distance)? else {
+        return Ok(Vec::new());
+    };
+    let rows = (0..distances.len()).filter(|&row| distances.is_null(row)).take(limit);
+    let found: UInt32Array = rows.filter_map(|row| u32::try_from(row).ok()).collect();
+    Ok(vec![take_record_batch(&kept, &found)?])
+}
+
+/// The `k` rows of `batches`, of `schema`, first by `distance` among those `prefilter` keeps, as the exact order with
+/// `NULLS LAST` gives them: the nearest first and, when fewer than `k` have a distance, the rows without one after
+/// them in the order they come. The search of an index that compares every vector, completed as every search of an
+/// index is (026 FR-053).
 ///
 /// # Errors
 ///
@@ -79,23 +160,10 @@ pub fn nearest(
     distance: &Rc<dyn PhysicalExpr>,
     k: usize,
 ) -> Result<Vec<RecordBatch>> {
-    if k == 0 || batches.iter().all(|batch| batch.num_rows() == 0) {
-        return Ok(Vec::new());
-    }
-    let all = concat_batches(schema, batches)?;
-    let kept = match prefilter {
-        Some(prefilter) => {
-            let mask = prefilter.evaluate(&all)?.into_array(all.num_rows())?;
-            filter_record_batch(&all, mask.as_boolean())?
-        }
-        None => all,
-    };
-    let distances = distance.evaluate(&kept)?.into_array(kept.num_rows())?;
-    let order = SortOptions { descending: false, nulls_first: false };
-    let indices = sort_to_indices(distances.as_ref(), Some(order), Some(k))?;
-    let found: UInt32Array =
-        indices.values().iter().copied().filter(|&row| distances.is_valid(row as usize)).collect();
-    Ok(vec![take_record_batch(&kept, &found)?])
+    let mut found = ranked(batches, schema, prefilter, distance, k)?;
+    let short = k.saturating_sub(found.iter().map(RecordBatch::num_rows).sum());
+    found.extend(without_distance(batches, schema, prefilter, distance, short)?);
+    Ok(found)
 }
 
 /// A reader of fragments that searches no index: [`nearest`] over the rows of the range it holds. What a node reads

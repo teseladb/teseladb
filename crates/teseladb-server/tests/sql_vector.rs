@@ -61,6 +61,10 @@ fn main() {
                 the_examples_of_the_native_sql_page_run_on_a_node,
             ),
             (
+                "the_plan_does_not_change_the_rows_when_fewer_than_k_have_a_distance",
+                the_plan_does_not_change_the_rows_when_fewer_than_k_have_a_distance,
+            ),
+            (
                 "embed_gives_the_vector_of_a_static_model_of_the_node",
                 embed_gives_the_vector_of_a_static_model_of_the_node,
             ),
@@ -867,6 +871,95 @@ fn the_examples_of_the_native_sql_page_run_on_a_node() {
             panic!(
                 "{sql}: searched the index {searched}, vector_index_scan on {scan_on}; {explained:?}"
             );
+        }
+    }
+    node.stop();
+}
+
+/// The collection of [`the_plan_does_not_change_the_rows_when_fewer_than_k_have_a_distance`].
+#[cfg(target_os = "linux")]
+const SPARSE: &str = "sparse";
+/// Its documents with a vector, `_id` 0 to 5, and without one, `_id` 100 to 105.
+#[cfg(target_os = "linux")]
+const SPARSE_ROWS: i32 = 6;
+
+/// 026 FR-053: with fewer than k rows with a distance, the search of the index completes its k with rows without one,
+/// after them, as the exact order does (`NULLS LAST`); the prefilter holds for those rows too.
+#[cfg(target_os = "linux")]
+fn the_plan_does_not_change_the_rows_when_fewer_than_k_have_a_distance() {
+    let node =
+        Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
+            .expect("a node");
+    assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
+    let mut c = Client::new(&node);
+    let with: Vec<Value> = (0..SPARSE_ROWS)
+        .map(|i| {
+            let v = [f64::from(i), 0.0];
+            Value::Document(
+                Document::new().with("_id", i).with("emb", array(&v)).with("cat", i % 2),
+            )
+        })
+        .collect();
+    let without: Vec<Value> = (100..100 + SPARSE_ROWS)
+        .map(|i| Value::Document(Document::new().with("_id", i).with("cat", i % 2)))
+        .collect();
+    let documents: Vec<Value> = with.into_iter().chain(without).collect();
+    let r = c.run(DB, Document::new().with("insert", SPARSE).with("documents", documents));
+    assert!(ok(&r), "{r:?}");
+    let field = |kind: &str, path: &str| Document::new().with("type", kind).with("path", path);
+    let emb = field("vector", "emb").with("numDimensions", 2).with("similarity", "euclidean");
+    let fields = vec![Value::Document(emb), Value::Document(field("filter", "cat"))];
+    let index = Document::new()
+        .with("name", INDEX)
+        .with("type", "vectorSearch")
+        .with("definition", Document::new().with("fields", Value::Array(fields)));
+    let r = c.run(
+        DB,
+        Document::new()
+            .with("createSearchIndexes", SPARSE)
+            .with("indexes", Value::Array(vec![Value::Document(index)])),
+    );
+    assert!(ok(&r), "{r:?}");
+    until("a queryable vector index", || {
+        let r = c.run(DB, Document::new().with("listSearchIndexes", SPARSE));
+        let ready = batch(&r, "firstBatch").iter().any(|i| {
+            matches!(i, Value::Document(d) if d.get("queryable") == Some(&Value::Boolean(true)))
+        });
+        ready.then_some(())
+    });
+    let r = run(&mut c, "SET vector_index_scan = off", 2);
+    assert!(ok(&r), "{r:?}");
+    let statement = |filter: &str, k: i32| {
+        format!(
+            "SELECT _id FROM {SPARSE} {filter} ORDER BY vec_l2_distance(emb, \
+             CAST('[0, 0]' AS VECTOR(2))) LIMIT {k}"
+        )
+    };
+    // (the WHERE, the limit, the rows with a distance in order, how many rows without one follow, which they may be)
+    let cases: [(&str, i32, Vec<i64>, usize, Vec<i64>); 4] = [
+        ("", 12, vec![0, 1, 2, 3, 4, 5], 6, (100..106).collect()),
+        ("", 8, vec![0, 1, 2, 3, 4, 5], 2, (100..106).collect()),
+        ("WHERE cat = 1", 10, vec![1, 3, 5], 3, vec![101, 103, 105]),
+        ("WHERE cat = 0", 4, vec![0, 2, 4], 1, vec![100, 102, 104]),
+    ];
+    for (filter, k, nearest, nulls, allowed) in cases {
+        let sql = statement(filter, k);
+        let before = vector_searches();
+        let found = ids(&run(&mut c, &sql, 1));
+        assert!(vector_searches() > before, "{sql}: the statement read its ranges whole");
+        let exact = ids(&run(&mut c, &sql, 2));
+        for (path, got) in [("index", &found), ("exact", &exact)] {
+            assert_eq!(got.len(), nearest.len() + nulls, "{sql} by the {path}: {got:?}");
+            assert_eq!(got[..nearest.len()], nearest[..], "{sql} by the {path}: {got:?}");
+            let tail = &got[nearest.len()..];
+            assert!(tail.iter().all(|id| allowed.contains(id)), "{sql} by the {path}: {got:?}");
+        }
+        if nulls == allowed.len() {
+            let (mut a, mut b) = (found.clone(), exact.clone());
+            a.sort_unstable();
+            b.sort_unstable();
+            assert_eq!(a, b, "{sql}: the index {found:?}, the exact order {exact:?}");
         }
     }
     node.stop();
