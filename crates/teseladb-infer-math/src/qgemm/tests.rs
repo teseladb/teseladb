@@ -22,6 +22,8 @@ use super::{
     scale_bias_output,
 };
 
+use crate::miri_sample;
+
 const MIRI: bool = cfg!(miri);
 
 /// The original's zero points.
@@ -213,17 +215,14 @@ fn the_short_list_of_the_original_gives_the_reference_bits() {
 #[test]
 fn every_small_shape_gives_the_reference_bits() {
     let limit = if MIRI { 5 } else { 34 };
-    for signs in SIGNS {
-        for m in 1..limit {
-            for n in 1..limit {
-                for k in [1, 2, 3, 4, 7, 8, 9, 16, 17, 33] {
-                    if MIRI && k > 4 {
-                        continue;
-                    }
-                    fill_case(signs, [m, n, k, 1], (18, Some(24)), 0);
-                }
-            }
-        }
+    let ks: &[usize] = if MIRI { &[1, 2, 3, 4] } else { &[1, 2, 3, 4, 7, 8, 9, 16, 17, 33] };
+    let shapes = SIGNS.into_iter().flat_map(|signs| {
+        (1..limit).flat_map(move |m| {
+            (1..limit).flat_map(move |n| ks.iter().map(move |&k| (signs, [m, n, k, 1])))
+        })
+    });
+    for (signs, dims) in miri_sample::sample(shapes, 3) {
+        fill_case(signs, dims, (18, Some(24)), 0);
     }
 }
 
@@ -243,12 +242,13 @@ fn a_zero_point_per_column_of_b_gives_the_reference_bits() {
 #[test]
 fn every_alignment_of_the_rows_gives_the_reference_bits() {
     let pads: &[usize] = if MIRI { &[1, 3] } else { &[1, 2, 3, 5, 7, 13] };
-    for signs in SIGNS {
-        for &pad in pads {
-            for [m, n, k] in [[5, 19, 13], [2, 16, 31]] {
-                fill_case(signs, [m, n, k, 2], (75, Some(231)), pad);
-            }
-        }
+    let shapes = SIGNS.into_iter().flat_map(|signs| {
+        pads.iter().flat_map(move |&pad| {
+            [[5, 19, 13], [2, 16, 31]].into_iter().map(move |mnk| (signs, mnk, pad))
+        })
+    });
+    for (signs, [m, n, k], pad) in miri_sample::sample(shapes, 2) {
+        fill_case(signs, [m, n, k, 2], (75, Some(231)), pad);
     }
 }
 

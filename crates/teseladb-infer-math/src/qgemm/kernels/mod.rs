@@ -5,7 +5,8 @@
 //! Every kernel takes [`ROWS`] packed rows of `A` and one panel of `B` ([`super::pack`]) and gives the plain sums
 //! `Σ a · b` of the [`ROWS`] × [`PANEL`] outputs in 32 bits. Most step through the depth one group of 4 at a time:
 //! the 4 bytes of a row of `A` against the 4 bytes of each column, one vector holding the groups of 4, 8 or 16
-//! columns. The I8MM kernels step 8 at a time on tiles of 2 rows by 2 columns.
+//! columns. The I8MM kernels step 8 at a time on tiles of 2 rows by 2 columns, and the AMX one 64 at a time on tiles
+//! of the whole block (module `amx`).
 //!
 //! `unsafe` here (D-151 of the architecture decisions): the calls of the kernels, which are functions of their target
 //! feature reading and writing through raw pointers. [`run`] checks before any call that the slices hold every byte
@@ -98,10 +99,22 @@ pub(crate) fn run(path: Path, a: &[u8], kp: usize, b: &[u8], out: &mut [i32; ROW
             Path::Avx512Maddubs => x86::avx512_maddubs::raw(a, kp, b, out),
             #[cfg(target_arch = "x86_64")]
             Path::Avx512Vnni => x86::avx512_vnni::raw(a, kp, b, out),
+            #[cfg(target_arch = "x86_64")]
+            Path::Avx512Widen => x86::avx512_widen::raw(a, kp, b, out),
+            #[cfg(target_arch = "x86_64")]
+            Path::VnniInt8Uu => x86::vnni_int8_uu::raw(a, kp, b, out),
+            #[cfg(target_arch = "x86_64")]
+            Path::VnniInt8Ss => x86::vnni_int8_ss::raw(a, kp, b, out),
+            #[cfg(target_arch = "x86_64")]
+            Path::VnniInt8Su => x86::vnni_int8_su::raw(a, kp, b, out),
+            #[cfg(target_arch = "x86_64")]
+            Path::Amx => amx::raw(a, kp, b, out),
         }
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+pub(super) mod amx;
 #[cfg(target_arch = "aarch64")]
 mod i8mm;
 #[cfg(target_arch = "aarch64")]

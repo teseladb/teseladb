@@ -1,18 +1,24 @@
 // Origin: de474fd9cb3ba38ab02c9f6d97400038d719f63e80d7d2dd583bca03f7ed81da
+// Origin: 93f4874452958eedbc6a532031b93c8fb572d39afe101436f04dbd79a0fb0d73
 //! The kernels of the 8-bit products and which one runs each combination of signs, as the original's
 //! `MlasGemmQuantGetDispatch` and the dispatch tables its platform fills for each instruction set.
 //!
-//! A [`QuantKernel`] is one level of the instruction sets of the CPU; with the signs of `A` and `B` it gives a
-//! [`Path`], the kernel that runs the product. Each level takes what the original's level takes and leaves the rest
-//! where the original leaves it:
+//! A [`QuantKernel`] is one level of the instruction sets of the CPU, with the two x86_64 extensions that the original
+//! checks apart from its ladder (AVX-VNNI-INT8 and AMX); with the signs of `A` and `B` it gives a [`Path`], the kernel
+//! that runs the product. Each level takes what the original's level takes and leaves the rest where the original
+//! leaves it:
 //!
 //! - aarch64, NEON: unsigned `A` by any `B`, and signed by signed; a signed `A` by an unsigned `B` goes to the
 //!   portable kernel. With the dot instructions: signed by signed with `SDOT`, the rest with `UDOT`. With I8MM:
 //!   signed by signed with `SMMLA`, an unsigned `A` with `UMMLA`, a signed `A` by an unsigned `B` with `UDOT`.
 //! - x86_64, SSE2: an unsigned `A` by any `B`; a signed `A` goes to the portable kernel on every x86_64 level. SSE4.1
 //!   and AVX2 take an unsigned `A` by a signed `B` with `pmaddubsw`, AVX-VNNI and AVX-512 VNNI with `vpdpbusd`,
-//!   AVX-512 (core) with the 512-bit `vpmaddubsw`; an unsigned `B` from AVX2 up goes to the AVX2 kernel of 16-bit
-//!   products.
+//!   AVX-512 (core) with the 512-bit `vpmaddubsw`; an unsigned `B` goes to the AVX2 kernel of 16-bit products, and
+//!   from AVX-512 (core) up to its 512-bit one.
+//! - x86_64 with AVX2 and AVX-VNNI-INT8 (checked after AVX-512, as the original does): unsigned by unsigned with
+//!   `vpdpbuud`, signed by signed with `vpdpbssd`, a signed `A` by an unsigned `B` with `vpdpbsud`; an unsigned `A` by a
+//!   signed `B` stays on its level. With AMX on top (checked last), an unsigned `A` by a signed `B` goes to `tdpbusd`,
+//!   once the Linux kernel allows the process its tiles.
 //!
 //! `pmaddubsw` adds two products into 16 bits with saturation, and the original keeps that: those kernels saturate
 //! ([`QuantKernel::saturates`]). The kernels that need both operands of one sign take a byte of the other sign with
@@ -95,6 +101,21 @@ pub(crate) enum Path {
     /// AVX-512 `vpdpbusd` (`MlasGemmU8S8KernelAvx512Vnni`).
     #[cfg(target_arch = "x86_64")]
     Avx512Vnni,
+    /// AVX-512, 16-bit products (`MlasGemmU8U8KernelAvx512Core`).
+    #[cfg(target_arch = "x86_64")]
+    Avx512Widen,
+    /// AVX-VNNI-INT8 `vpdpbuud` (`MlasGemmU8U8KernelAvx2Vnni`).
+    #[cfg(target_arch = "x86_64")]
+    VnniInt8Uu,
+    /// AVX-VNNI-INT8 `vpdpbssd` (`MlasGemmS8S8KernelAvx2Vnni`).
+    #[cfg(target_arch = "x86_64")]
+    VnniInt8Ss,
+    /// AVX-VNNI-INT8 `vpdpbsud` (`MlasGemmS8U8KernelAvx2Vnni`).
+    #[cfg(target_arch = "x86_64")]
+    VnniInt8Su,
+    /// AMX `tdpbusd` (`MlasGemmU8S8DispatchAmx`).
+    #[cfg(target_arch = "x86_64")]
+    Amx,
 }
 
 /// The signs the kernel of a path multiplies, `(A, B)`; `None` for the portable kernel, which takes them as they are.
@@ -107,13 +128,20 @@ impl Path {
             #[cfg(target_arch = "aarch64")]
             Path::Udot | Path::Ummla => Some((false, false)),
             #[cfg(target_arch = "x86_64")]
-            Path::Sse2Widen | Path::Avx2Widen => Some((false, false)),
+            Path::Sse2Widen | Path::Avx2Widen | Path::Avx512Widen | Path::VnniInt8Uu => {
+                Some((false, false))
+            }
+            #[cfg(target_arch = "x86_64")]
+            Path::VnniInt8Ss => Some((true, true)),
+            #[cfg(target_arch = "x86_64")]
+            Path::VnniInt8Su => Some((true, false)),
             #[cfg(target_arch = "x86_64")]
             Path::Sse41Maddubs
             | Path::Avx2Maddubs
             | Path::AvxVnni
             | Path::Avx512Maddubs
-            | Path::Avx512Vnni => Some((false, true)),
+            | Path::Avx512Vnni
+            | Path::Amx => Some((false, true)),
         }
     }
 
@@ -128,9 +156,21 @@ impl Path {
     }
 }
 
+/// The x86_64 extensions the original checks apart from its ladder; both `false` on any other machine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Extras {
+    /// AVX-VNNI-INT8.
+    pub(crate) vnni_int8: bool,
+    /// AMX-TILE and AMX-INT8, with the tiles allowed to the process.
+    pub(crate) amx: bool,
+}
+
 /// One kernel of the 8-bit products, built only for instructions the CPU has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct QuantKernel(QuantChoice);
+pub struct QuantKernel {
+    level: QuantChoice,
+    ext: Extras,
+}
 
 impl fmt::Display for QuantKernel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -140,7 +180,7 @@ impl fmt::Display for QuantKernel {
 
 impl QuantKernel {
     /// The names of every kernel on any machine.
-    pub const NAMES: [&'static str; 10] = [
+    pub const NAMES: [&'static str; 12] = [
         "scalar",
         "neon",
         "dot",
@@ -151,12 +191,14 @@ impl QuantKernel {
         "avxvnni",
         "avx512core",
         "avx512vnni",
+        "avxvnniint8",
+        "amx",
     ];
 
     /// The portable kernel.
     #[must_use]
     pub fn scalar() -> QuantKernel {
-        QuantKernel(QuantChoice::Scalar)
+        QuantKernel { level: QuantChoice::Scalar, ext: Extras::default() }
     }
 
     /// The fastest kernel of this CPU.
@@ -165,11 +207,22 @@ impl QuantKernel {
         Self::available().into_iter().last().unwrap_or_else(Self::scalar)
     }
 
-    /// The kernels of this CPU, the portable one first and the fastest last.
+    /// The kernels of this CPU, the portable one first and the fastest last: each level of the ladder, then the top
+    /// level with AVX-VNNI-INT8, then with AMX, as far as the CPU has them.
     #[must_use]
     pub fn available() -> Vec<QuantKernel> {
         let mut out = vec![QuantKernel::scalar()];
-        out.extend(detected().into_iter().map(QuantKernel));
+        let levels = detected();
+        out.extend(levels.iter().map(|&level| QuantKernel { level, ext: Extras::default() }));
+        let found = detected_extras();
+        if let Some(&level) = levels.last() {
+            if found.vnni_int8 {
+                out.push(QuantKernel { level, ext: Extras { vnni_int8: true, amx: false } });
+            }
+            if found.amx {
+                out.push(QuantKernel { level, ext: found });
+            }
+        }
         out
     }
 
@@ -182,7 +235,13 @@ impl QuantKernel {
     /// The kernel's name, one of [`QuantKernel::NAMES`].
     #[must_use]
     pub fn name(self) -> &'static str {
-        match self.0 {
+        if self.ext.amx {
+            return Self::NAMES[11];
+        }
+        if self.ext.vnni_int8 {
+            return Self::NAMES[10];
+        }
+        match self.level {
             QuantChoice::Scalar => Self::NAMES[0],
             #[cfg(target_arch = "aarch64")]
             QuantChoice::Neon => Self::NAMES[1],
@@ -213,7 +272,7 @@ impl QuantKernel {
 
     /// The kernel that runs a product of these signs.
     pub(crate) fn path(self, a_signed: bool, b_signed: bool) -> Path {
-        match self.0 {
+        match self.level {
             QuantChoice::Scalar => Path::Scalar,
             #[cfg(target_arch = "aarch64")]
             QuantChoice::Neon => match (a_signed, b_signed) {
@@ -232,8 +291,26 @@ impl QuantKernel {
                 _ => Path::Ummla,
             },
             #[cfg(target_arch = "x86_64")]
-            choice => x86_path(choice, a_signed, b_signed),
+            choice => x86_extension_path(self.ext, a_signed, b_signed)
+                .unwrap_or_else(|| x86_path(choice, a_signed, b_signed)),
         }
+    }
+}
+
+/// The path that AMX or AVX-VNNI-INT8 takes over from the level, in the original's order: AMX, filled last, wins.
+#[cfg(target_arch = "x86_64")]
+fn x86_extension_path(ext: Extras, a_signed: bool, b_signed: bool) -> Option<Path> {
+    if ext.amx && !a_signed && b_signed {
+        return Some(Path::Amx);
+    }
+    if !ext.vnni_int8 {
+        return None;
+    }
+    match (a_signed, b_signed) {
+        (false, false) => Some(Path::VnniInt8Uu),
+        (true, true) => Some(Path::VnniInt8Ss),
+        (true, false) => Some(Path::VnniInt8Su),
+        (false, true) => None,
     }
 }
 
@@ -246,6 +323,7 @@ fn x86_path(choice: QuantChoice, a_signed: bool, b_signed: bool) -> Path {
     match (choice, b_signed) {
         (QuantChoice::Sse2, _) | (QuantChoice::Sse41, false) => Path::Sse2Widen,
         (QuantChoice::Sse41, true) => Path::Sse41Maddubs,
+        (QuantChoice::Avx512Core | QuantChoice::Avx512Vnni, false) => Path::Avx512Widen,
         (_, false) => Path::Avx2Widen,
         (QuantChoice::Avx2, true) => Path::Avx2Maddubs,
         (QuantChoice::AvxVnni, true) => Path::AvxVnni,
@@ -254,6 +332,27 @@ fn x86_path(choice: QuantChoice, a_signed: bool, b_signed: bool) -> Path {
         (QuantChoice::Scalar, true) => Path::Scalar,
     }
 }
+
+/// The extensions this CPU has, on top of AVX2: AVX-VNNI-INT8, and AMX when the CPU has AMX-TILE and AMX-INT8, the
+/// operating system saves the tile state and, on Linux, grants it to the process
+/// ([`super::kernels::amx::tiles_allowed`]). The original leaves AMX out on macOS. Under Miri, none: it runs neither.
+fn detected_extras() -> Extras {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::is_x86_feature_detected as has;
+        if cfg!(miri) || !has!("avx2") {
+            return Extras::default();
+        }
+        let amx = !cfg!(target_os = "macos") && super::kernels::amx::tiles_allowed();
+        Extras { vnni_int8: has!("avxvnniint8"), amx }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    Extras::default()
+}
+
+#[cfg(test)]
+#[path = "dispatch_tests.rs"]
+mod tests;
 
 /// The levels this CPU has, slowest first. Under Miri, only those whose instructions Miri runs.
 fn detected() -> Vec<QuantChoice> {
