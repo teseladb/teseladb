@@ -3,7 +3,8 @@
 //! index created over a collection that already has documents goes through the states of 011 FR-008 while the
 //! builder embeds them at a mark, shows its embedding in `$listSearchIndexes`, and `$vectorSearch` with a text finds
 //! the documents in the order of their vectors, also in a Matryoshka dimension. A write after the build is embedded as
-//! it is applied, and after a restart the node builds the index again from its copy of the model.
+//! it is applied, and after a restart the node serves the index again with its copy of the model. A build shows its
+//! progress while it runs, and a restart in the middle of it goes on from the segments it wrote.
 
 #[cfg(target_os = "linux")]
 #[path = "common/mod.rs"]
@@ -22,7 +23,8 @@ use std::time::Duration;
 use common::{Client, batch, until};
 #[cfg(target_os = "linux")]
 use embed::{
-    MEMORY, MODEL, create, found, insert, listed, load, long, static_file, status, texts, top_two,
+    MEMORY, MODEL, create, embedding, found, index_ready, insert, listed, load, long,
+    passages_embedded, static_file, status, texts, top_two,
 };
 #[cfg(target_os = "linux")]
 use teseladb_bson::{Document, Value};
@@ -34,10 +36,16 @@ use teseladb_server::procs::{NodeArgs, start_self};
 #[cfg(target_os = "linux")]
 fn main() {
     procs::main(
-        &[(
-            "an_auto_embed_index_is_built_over_the_collection_and_found_by_text",
-            an_auto_embed_index_is_built_over_the_collection_and_found_by_text,
-        )],
+        &[
+            (
+                "an_auto_embed_index_is_built_over_the_collection_and_found_by_text",
+                an_auto_embed_index_is_built_over_the_collection_and_found_by_text,
+            ),
+            (
+                "a_restart_in_the_middle_of_a_build_resumes_it",
+                a_restart_in_the_middle_of_a_build_resumes_it,
+            ),
+        ],
         &[("one", node)],
     );
 }
@@ -142,8 +150,58 @@ fn an_auto_embed_index_is_built_over_the_collection_and_found_by_text() {
     n.restart().unwrap();
     assert!(n.wait_ready(common::READY));
     let mut c = Client::new(&n);
-    until("the index READY again", || (status(&listed(&mut c, "whole")) == "READY").then_some(()));
+    until("the index READY again", || index_ready(&mut c, "whole").then_some(()));
     let again = found(&mut c, "whole", "gato");
     assert_eq!((top_two(&again), &again[2..]), ([3, 6], &[1, 2, 4][..]));
+    assert!(n.stop().success());
+}
+
+/// Documents of the collection of [`a_restart_in_the_middle_of_a_build_resumes_it`], each with a text: enough for
+/// the build to write its segments more than once before it ends.
+#[cfg(target_os = "linux")]
+const MANY: i32 = 30_000;
+/// Times «gato perro » repeats in each text: about 1 KiB a document, so that the build reads the collection in several
+/// windows of changes (an answer carries at most `teseladb_range::changes::ANSWER_BYTES`).
+#[cfg(target_os = "linux")]
+const REPEATS: usize = 90;
+
+/// The segment files under the data directory `dir` (`search/*.seg`).
+#[cfg(target_os = "linux")]
+fn segment_files(dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir.join("search")) else { return 0 };
+    entries.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "seg")).count()
+}
+
+/// 026 FR-032 (T094): while the initial build runs, `$listSearchIndexes` shows it `BUILDING` with the documents it
+/// applied so far, and its segments reach their file before it ends; a restart in the middle takes that file and goes
+/// on from its mark instead of starting over, so the node embeds fewer passages than the collection has.
+#[cfg(target_os = "linux")]
+fn a_restart_in_the_middle_of_a_build_resumes_it() {
+    let d = common::DataDir::new("embed-resume");
+    let mut n = start_self("one", &[], Some(&d.0), &[]);
+    assert!(n.wait_ready(common::READY));
+    let mut c = Client::new(&n);
+    load(&mut c, &static_file());
+    let text = "gato perro ".repeat(REPEATS);
+    for chunk in (1..=MANY).collect::<Vec<_>>().chunks(1_000) {
+        let docs = chunk.iter().map(|&i| Document::new().with("_id", i).with("t", text.as_str()));
+        insert(&mut c, docs.collect());
+    }
+    create(&mut c, "big", 4);
+    let seen = until("the build's progress and its first file", || {
+        let l = listed(&mut c, "big");
+        assert_ne!(status(&l), "READY", "the build ended before its progress was seen: {l:?}");
+        let applied = embedding(&l).map_or(0, |e| long(&e, "lagDocuments"));
+        (status(&l) == "BUILDING" && applied > 0 && segment_files(&d.0) > 0).then_some(applied)
+    });
+    assert!(seen < i64::from(MANY), "{seen}");
+    n.terminate();
+    n.restart().unwrap();
+    assert!(n.wait_ready(common::READY));
+    let mut c = Client::new(&n);
+    until("the index READY after the restart", || index_ready(&mut c, "big").then_some(()));
+    let embedded = passages_embedded(&n, "big");
+    assert!(embedded < MANY as u64, "the build went on from its file: {embedded} of {MANY}");
+    assert_eq!(found(&mut c, "big", "gato").len(), 10);
     assert!(n.stop().success());
 }

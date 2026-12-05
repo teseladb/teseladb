@@ -151,6 +151,14 @@ impl Segments {
         }
     }
 
+    /// The documents the segments hold.
+    fn len(&self) -> usize {
+        match self {
+            Segments::Search(ix) => ix.len(),
+            Segments::Vector(ix) => ix.len(),
+        }
+    }
+
     /// The passages the segments hold now (026 FR-071).
     fn passages_indexed(&self) -> u64 {
         match self {
@@ -753,13 +761,47 @@ pub fn build_index<B: Backend + ?Sized>(
         failure: None,
     };
     lock(shared).search.building.insert(entry.id, serving);
-    let caught = catch_up(backend, coll, &mut built);
+    let mut progress = BuildProgress::default();
+    let caught = catch_up_with(backend, coll, &mut built, &mut |b| progress.note(shared, entry, b));
     lock(shared).search.building.remove(&entry.id);
     if let Err(e) = caught {
         fail(shared, entry, built, &e);
         return Err(e);
     }
     give_back(shared, entry.id, built, true)
+}
+
+/// What an initial build leaves as it goes (026 FR-032, 011 FR-008): after each window of changes, its embedding's
+/// progress for `$listSearchIndexes`, and its segments in their file each time the documents applied since the last
+/// write reach [`DUMP_EVERY`] and the documents that write held. A restart in the middle then takes the file and goes
+/// on from its mark instead of starting over, and the writes cost at most twice the last one in all.
+#[derive(Debug, Default)]
+struct BuildProgress {
+    /// Documents the segments held when last written.
+    written: usize,
+}
+
+impl BuildProgress {
+    fn note(
+        &mut self,
+        shared: &Shared,
+        entry: &SearchIndexEntry,
+        built: &mut Built,
+    ) -> Result<(), CommandError> {
+        let mut indexes = lock(shared);
+        let search = &mut indexes.search;
+        search.note_embedding(entry.id, built);
+        if built.pending < DUMP_EVERY.max(self.written) {
+            return Ok(());
+        }
+        let (Some(store), Some(shipped)) = (&search.store, built.shipped()) else { return Ok(()) };
+        store.put(&entry.id, &shipped.encode(&entry.id)).map_err(|e| {
+            CommandError::new(INTERNAL_ERROR, format!("cannot write a search segment: {e}"))
+        })?;
+        built.pending = 0;
+        self.written = built.indexer.len();
+        Ok(())
+    }
 }
 
 /// The segments of index `id` that this node built, taken out while one
@@ -922,6 +964,16 @@ fn catch_up<B: Backend + ?Sized>(
     coll: &CollectionEntry,
     built: &mut Built,
 ) -> Result<(), CommandError> {
+    catch_up_with(backend, coll, built, &mut |_| Ok(()))
+}
+
+/// [`catch_up`], handing `built` to `progress` after each window of changes it applies.
+fn catch_up_with<B: Backend + ?Sized>(
+    backend: &mut B,
+    coll: &CollectionEntry,
+    built: &mut Built,
+    progress: &mut dyn FnMut(&mut Built) -> Result<(), CommandError>,
+) -> Result<(), CommandError> {
     // Every partition of the collection (025 FR-045): its documents are under the keys of each partition, and the
     // first partition alone left the documents written to the others out of the index.
     let (start, end) = documents_of(coll);
@@ -954,6 +1006,7 @@ fn catch_up<B: Backend + ?Sized>(
         let reached = segments_reached(ranges.iter().map(|r| r.resolved), target);
         let applied = apply_changes(backend, built, ranges)?;
         built.lag_documents = built.lag_documents.saturating_add(applied);
+        progress(built)?;
         if reached {
             return Ok(());
         }

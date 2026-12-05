@@ -22,8 +22,8 @@ use std::time::Duration;
 use common::{Client, batch, ok, until};
 #[cfg(target_os = "linux")]
 use embed::{
-    MEMORY, create, found, ids, insert, listed, load, model_ready, passages_embedded, search,
-    settle, static_file, status, texts,
+    MEMORY, create, found, ids, index_ready, insert, listed, load, model_ready, passages_embedded,
+    search, settle, static_file, status, texts,
 };
 #[cfg(target_os = "linux")]
 use teseladb_bson::{Document, Value};
@@ -140,7 +140,7 @@ fn ranges_search_with_the_vectors_they_inherit() {
     assert!(n1.wait_ready(common::READY));
     let mut c = Client::new(&n1);
     settle("the model READY again", || model_ready(&mut c));
-    until("the index READY again", || (status(&listed(&mut c, "whole")) == "READY").then_some(()));
+    until("the index READY again", || index_ready(&mut c, "whole").then_some(()));
     answers(&mut c, &want);
     assert_eq!(passages_embedded(&n1, "whole"), 0, "the segments of the file embed nothing");
     assert!(n1.stop().success());

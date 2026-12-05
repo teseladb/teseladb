@@ -161,15 +161,22 @@ pub fn create(c: &mut Client, name: &str, dims: i32) {
 
 /// The listing of index `name`.
 pub fn listed(c: &mut Client, name: &str) -> Document {
+    listing(c, name).expect("the index is listed")
+}
+
+/// The listing of index `name`, if the node lists it: a node that has just started may not have read its catalog yet.
+pub fn listing(c: &mut Client, name: &str) -> Option<Document> {
     let r = c.run("db", Document::new().with("listSearchIndexes", "c"));
     assert!(ok(&r), "{r:?}");
-    batch(&r, "firstBatch")
-        .into_iter()
-        .find_map(|i| match i {
-            Value::Document(d) if d.get("name") == Some(&Value::from(name)) => Some(d),
-            _ => None,
-        })
-        .expect("the index is listed")
+    batch(&r, "firstBatch").into_iter().find_map(|i| match i {
+        Value::Document(d) if d.get("name") == Some(&Value::from(name)) => Some(d),
+        _ => None,
+    })
+}
+
+/// Whether the node of `c` lists index `name` as `READY`.
+pub fn index_ready(c: &mut Client, name: &str) -> bool {
+    listing(c, name).is_some_and(|l| status(&l) == "READY")
 }
 
 pub fn status(d: &Document) -> String {
