@@ -378,8 +378,9 @@ pub const TOKENIZERS: [(u8, u32); 2] = [
     (TokenizerKind::Unigram.code(), teseladb_embed::tokenizer::UNIGRAM_VERSION),
 ];
 
-/// The chunker versions this binary runs (026 FR-017, FR-022): none yet, with the same effect.
-pub const CHUNKERS: [u32; 0] = [];
+/// The chunker versions this binary runs (026 FR-017, FR-022): the one of `teseladb-embed`, which an index created on
+/// this node pins with its model. A node lacking the version an index pins does not join the cluster.
+pub const CHUNKERS: [u32; 1] = [teseladb_embed::chunk::CHUNKER_VERSION];
 
 /// What this binary announces of its inference (026 `data-model.md` §12, FR-012, FR-014, FR-017, FR-118): the rows of
 /// the closed list it carries (`listed`, built-in or loadable, each with its version and SHA-256), its executors with
@@ -806,6 +807,32 @@ mod tests {
                     .contains(&JoinGap::Tokenizer { tokenizer: kind.code(), version: version + 1 })
             );
         }
+    }
+
+    /// 026 FR-017, FR-022: the node runs the chunker of `teseladb-embed`, so the catalog of the search index commands
+    /// pins each `READY` model at its version, and a cluster whose indexes pin a later one refuses the node.
+    #[test]
+    fn a_node_runs_the_chunker_of_the_embedding_crate() {
+        use teseladb_meta::embedding_models::{EmbeddingModels, IndexPin, JoinGap};
+        let version = teseladb_embed::chunk::CHUNKER_VERSION;
+        assert_eq!(CHUNKERS, [version]);
+        assert_eq!(crate::embed_catalog::chunker_version(), Some(version));
+
+        let node = inference(&[], 1 << 30);
+        assert_eq!(node.chunkers, std::collections::BTreeSet::from([version]));
+        let pin = |chunker_version: u32| {
+            let mut entry = builtin_entry("teseladb/pinned", 7);
+            entry.pinned_by.insert([1; 12], IndexPin { chunker_version });
+            let mut models = EmbeddingModels::default();
+            models.models.insert(entry.key(), entry);
+            models.join_gaps(&node)
+        };
+        let gaps = pin(version);
+        assert!(!gaps.iter().any(|g| matches!(g, JoinGap::Chunker(_))), "{gaps:?}");
+        assert!(
+            pin(version + 1).contains(&JoinGap::Chunker(version + 1)),
+            "a later one is lacking"
+        );
     }
 
     /// 026 T080: the node announces while Group 0 holds something else of it, once every node reads kind 60.

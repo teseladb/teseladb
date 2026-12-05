@@ -4,9 +4,8 @@
 //! goes on from the `nextOffset` of the answer; the last portion checks the whole file. The weights live in a system
 //! collection, and each node keeps its own copy in its data directory under the file's SHA-256, made again from the
 //! collection when it is missing or damaged; a model is `READY` only once every node has its whole copy. A drop of a
-//! model an index pins is refused: no index can pin a model while the binary runs no chunker
-//! (`embed_catalog::chunker_version`), so that case runs in the tests of `teseladb-wire` (`embedding_models.rs`),
-//! with the catalog's pins set by hand.
+//! model an index pins is refused; that case runs in the tests of `teseladb-wire` (`embedding_models.rs`), with the
+//! catalog's pins set by hand.
 
 #[cfg(target_os = "linux")]
 #[path = "common/mod.rs"]
