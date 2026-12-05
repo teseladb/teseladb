@@ -65,7 +65,7 @@ const TEXT_BODIES: &[(&str, i64)] = &[
 
 #[test]
 fn every_text_body_parses_into_a_function_of_its_schema() {
-    for &(name, since) in TEXT_BODIES {
+    for &(name, since) in crate::miri_sample::sample(TEXT_BODIES, BODIES_MIRI_STRIDE) {
         let s = op(name, since);
         assert!(s.function, "{name} {since} is marked as a function");
         assert!(has_function(s), "{name} {since}");
@@ -787,6 +787,8 @@ fn a_builder_serves_later_opsets_with_the_opset_requested() {
 // compared with the body built here, node by node.
 
 const FUNCTION_BODIES: &str = include_str!("testdata/function_bodies.txt");
+/// Under Miri, every this many cases of `FUNCTION_BODIES` run ([`crate::miri_sample`]); natively, all of them.
+const BODIES_MIRI_STRIDE: usize = 5;
 
 /// A call of a case's header: `case <op> <opset> <attributes> <inputs> <outputs>`.
 fn case_call(header: &str) -> (Node, Vec<Option<ValueType>>) {
@@ -810,11 +812,14 @@ fn case_call(header: &str) -> (Node, Vec<Option<ValueType>>) {
     }
     let mut types = Vec::new();
     for (k, input) in list(parts[4]).iter().enumerate() {
-        let (name, code) = input.split_once(':').expect("name:type");
+        let (name, ty) = input.split_once(':').expect("name:type");
         node.inputs.push((!name.is_empty()).then_some(k as u32));
-        types.push(
-            code.parse().ok().and_then(|c| DataType::from_format_code(c).ok()).and_then(typed_any),
-        );
+        let (code, rank) = match ty.split_once(':') {
+            Some((code, rank)) => (code, Some(rank.parse::<usize>().expect("a rank"))),
+            None => (ty, None),
+        };
+        let dtype = code.parse().ok().and_then(|c| DataType::from_format_code(c).ok());
+        types.push(dtype.map(|dtype| ValueType { dtype, shape: rank.map(unknown_shape) }));
     }
     node.outputs = list(parts[5])
         .iter()
@@ -824,8 +829,10 @@ fn case_call(header: &str) -> (Node, Vec<Option<ValueType>>) {
     (node, types)
 }
 
-fn typed_any(dtype: crate::tensor::DataType) -> Option<ValueType> {
-    typed(dtype)
+/// A shape of `rank` dimensions of no known size.
+fn unknown_shape(rank: usize) -> crate::tensor::SymbolicShape {
+    use crate::tensor::{Dim, SymbolicShape};
+    SymbolicShape::new(vec![Dim::Unknown; rank]).expect("a shape")
 }
 
 /// A node with each attribute keeping only the field of its type. The reference is printed and read back, and the
@@ -851,9 +858,13 @@ fn by_type(n: &super::parser::proto::NodeText) -> super::parser::proto::NodeText
 #[test]
 fn each_body_is_the_one_the_pinned_format_gives_the_call() {
     let mut lines = FUNCTION_BODIES.lines();
-    let mut checked = 0;
+    let (mut total, mut checked) = (0, 0);
     while let Some(header) = lines.next() {
         let text: Vec<&str> = lines.by_ref().take_while(|l| *l != "end").collect();
+        total += 1;
+        if !crate::miri_sample::runs(total - 1, BODIES_MIRI_STRIDE) {
+            continue;
+        }
         let reference = function(&text.join("\n"));
         let (node, types) = case_call(header);
         let ours = schema_body(&node, &types).unwrap_or_else(|| panic!("no body for {header}"));
@@ -875,5 +886,6 @@ fn each_body_is_the_one_the_pinned_format_gives_the_call() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 26);
+    assert_eq!(total, 35);
+    assert_eq!(checked, crate::miri_sample::sample(0..total, BODIES_MIRI_STRIDE).count());
 }

@@ -15,10 +15,13 @@
 
 use teseladb_names::ONNX_DOMAIN_DEFAULT;
 
+use self::attention::{attention_23, attention_24, rotary_embedding_23};
 use super::parser::Parser;
 use super::parser::proto::{FunctionText, NodeText, OpsetText};
 use crate::model::{AttrValue, Node, ValueType};
 use crate::schema::OpSchema;
+
+mod attention;
 
 /// What a builder reads of the call.
 pub struct BuildContext<'a> {
@@ -364,6 +367,8 @@ const fn builder(name: &'static str, since: i64, opset: i64, build: BuildFn) -> 
 
 /// Every builder, by schema and opset.
 const BUILDERS: &[Builder] = &[
+    builder("Attention", 23, 23, attention_23),
+    builder("Attention", 24, 24, attention_24),
     builder("CastLike", 15, 15, cast_like_15),
     builder("CastLike", 19, 19, cast_like_19),
     builder("CastLike", 21, 21, cast_like_19),
@@ -377,6 +382,7 @@ const BUILDERS: &[Builder] = &[
     builder("LayerNormalization", 17, 18, layer_normalization_18),
     builder("LogSoftmax", 13, 13, log_softmax_13),
     builder("RMSNormalization", 23, 23, rms_normalization_23),
+    builder("RotaryEmbedding", 23, 23, rotary_embedding_23),
     builder("LogSoftmax", 13, 18, log_softmax_18),
     builder("Softmax", 13, 13, softmax_13),
     builder("Softmax", 13, 18, softmax_18),

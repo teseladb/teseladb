@@ -61,13 +61,17 @@ fn dims(text: &str) -> Option<Vec<Dim>> {
     }
 }
 
-/// The cases of a file of the format of `shape_cases.py`.
-fn cases(text: &str) -> Vec<Case> {
+/// The cases of a file of the format of `shape_cases.py` that run (every case natively, every `stride`-th under
+/// Miri, [`crate::miri_sample`]), and how many the file holds. A case that does not run is not decoded.
+fn cases(text: &str, stride: usize) -> (Vec<Case>, usize) {
     let mut out = Vec::new();
     let mut case = Case::default();
+    let mut index = 0;
     for line in text.lines().filter(|l| !l.starts_with('#')) {
         let (key, rest) = line.split_once(' ').unwrap_or((line, ""));
+        let runs = crate::miri_sample::runs(index, stride);
         match key {
+            _ if !runs && key != "end" => {}
             "case" => case.name = rest.to_string(),
             "model" => case.model = hex(rest),
             "error" => case.error = Some(rest.to_string()),
@@ -81,11 +85,16 @@ fn cases(text: &str) -> Vec<Case> {
                     (dtype, dims(shape.expect("a shape"))),
                 );
             }
-            "end" => out.push(std::mem::take(&mut case)),
+            "end" => {
+                if runs {
+                    out.push(std::mem::take(&mut case));
+                }
+                index += 1;
+            }
             _ => panic!("unknown line in the cases: {line}"),
         }
     }
-    out
+    (out, index)
 }
 
 /// The op type, node name and message of the original's error, without its prefixes.
@@ -170,20 +179,15 @@ fn inference_matches_the_original_on_the_translated_tests() {
 
 /// Runs the cases of a file, every `stride` of them under Miri, and fails with every difference.
 pub(super) fn assert_cases(text: &str, stride: usize) {
-    let cases = cases(text);
+    let (cases, total) = cases(text, stride);
     assert!(!cases.is_empty());
-    let mut failures = Vec::new();
-    for (i, case) in cases.iter().enumerate() {
-        if cfg!(miri) && i % stride != 0 {
-            continue;
-        }
-        if let Some(diff) = run(case) {
-            failures.push(format!("{}: {diff}", case.name));
-        }
-    }
+    let failures: Vec<String> = cases
+        .iter()
+        .filter_map(|case| run(case).map(|diff| format!("{}: {diff}", case.name)))
+        .collect();
     assert!(
         failures.is_empty(),
-        "{} of {} cases differ:\n{}",
+        "{} of {} cases differ ({total} in the file):\n{}",
         failures.len(),
         cases.len(),
         failures.join("\n")
