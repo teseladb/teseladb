@@ -136,3 +136,111 @@ fn the_default_alias_reads_the_pin_of_the_static_model() {
         EMBEDDING_MODEL_NOT_READY.code
     );
 }
+
+/// The pins of the catalog's static model.
+fn static_pins() -> Vec<SearchModelPin> {
+    vec![pin(&entry(STATIC, ModelLevel::Static, ModelState::Ready, 0x51))]
+}
+
+/// [`embed_query::cached`] of `text` for `tenant` over the static model, counting in `computed` the embeddings
+/// that ran; the vector of an embedding that runs is `[len, 0, 0, 0]` of the text.
+fn cached(
+    tenant: u32,
+    text: &str,
+    computed: &mut u32,
+) -> Result<teseladb_wire::commands::EmbeddedQuery, teseladb_wire::error::CommandError> {
+    let (f, t) = (field(STATIC), QueryText { text: text.to_owned(), model: None });
+    let pins = static_pins();
+    let ask = QueryToEmbed { tenant, pins: &pins, field: &f, text: &t };
+    let key = embed_query::key_of(&ask).expect("a model of the cluster");
+    embed_query::cached(key, || {
+        *computed += 1;
+        Ok(vec![text.len() as f32, 0.0, 0.0, 0.0])
+    })
+}
+
+/// 026 FR-040 (T103): the second embedding of the same text by the same tenant on a core is a hit of its cache,
+/// counted in `teseladb_embed_query_cache_hits_total`; another tenant, text or model misses.
+#[test]
+fn the_same_query_on_the_same_core_hits_the_cache() {
+    let mut computed = 0;
+    let hits = teseladb_server::embed_metrics::query_cache_hits(0);
+    let first = cached(TENANT, "gato negro", &mut computed).unwrap();
+    assert_eq!(
+        (first.vector.clone(), first.cache_hit, computed),
+        (vec![10.0, 0.0, 0.0, 0.0], false, 1)
+    );
+    let again = cached(TENANT, "gato negro", &mut computed).unwrap();
+    assert_eq!((again.vector, again.cache_hit, computed), (first.vector, true, 1));
+    assert!(teseladb_server::embed_metrics::query_cache_hits(0) > hits);
+    // No hit across tenants, nor for another text.
+    assert!(!cached(TENANT + 1, "gato negro", &mut computed).unwrap().cache_hit);
+    assert!(!cached(TENANT, "gato blanco", &mut computed).unwrap().cache_hit);
+    assert_eq!(computed, 3);
+}
+
+/// 026 FR-040: the key holds the model's identity: the default alias and the static model's name share it, a
+/// provider's model has none (its configuration's version is not in the pins), and the key keeps no text.
+#[test]
+fn the_key_names_the_pinned_model_and_not_the_text() {
+    let pins = static_pins();
+    let t = text();
+    let key = |model: &str| {
+        let f = field(model);
+        embed_query::key_of(&QueryToEmbed { tenant: TENANT, pins: &pins, field: &f, text: &t })
+    };
+    assert_eq!(key(STATIC), key(teseladb_names::MODEL_DEFAULT));
+    assert_eq!(key(PROVIDER_MODEL), None);
+    let k = key(STATIC).unwrap();
+    assert_eq!(k.text_sha256(), &teseladb_hash::sha256(b"gato negro"));
+}
+
+/// 026 FR-040: an embedding that fails is not kept: the next query embeds again.
+#[test]
+fn a_failed_embedding_is_not_kept() {
+    let (f, t) = (field(STATIC), QueryText { text: "perro".to_owned(), model: None });
+    let pins = static_pins();
+    let ask = QueryToEmbed { tenant: TENANT, pins: &pins, field: &f, text: &t };
+    let mut runs = 0;
+    for _ in 0..2 {
+        let r = embed_query::cached(embed_query::key_of(&ask).unwrap(), || {
+            runs += 1;
+            Err(teseladb_wire::error::CommandError::new(EMBEDDING_MODEL_NOT_READY, "not yet"))
+        });
+        assert!(r.is_err());
+    }
+    assert_eq!(runs, 2);
+}
+
+/// 026 FR-040, FR-049: the cache of a core holds at most `--embed-query-cache-bytes`, evicting the least recently
+/// used queries, and publishes what it holds in `teseladb_embed_query_cache_bytes`.
+#[test]
+fn the_cache_stays_within_its_bytes_and_publishes_them() {
+    const CAPACITY: u64 = 64 * 1024;
+    const DIMENSIONS: usize = 4096;
+    let (f, pins) = (field(STATIC), static_pins());
+    let fill = |text: &str| {
+        let t = QueryText { text: text.to_owned(), model: None };
+        let ask = QueryToEmbed { tenant: 99, pins: &pins, field: &f, text: &t };
+        embed_query::cached_with(CAPACITY, embed_query::key_of(&ask).unwrap(), || {
+            Ok(vec![1.0; DIMENSIONS])
+        })
+        .unwrap()
+    };
+    for i in 0..8 {
+        fill(&format!("texto {i}"));
+    }
+    let (_, bytes) = embed_query::held();
+    assert!(bytes <= CAPACITY && bytes > 0, "{bytes}");
+    // The oldest went to make room; the newest is still there.
+    assert!(fill("texto 7").cache_hit);
+    assert!(!fill("texto 0").cache_hit);
+    // The other tests of this file share core 0's series from their own threads: the value is one cache's, within
+    // the bytes of this one.
+    let mut out = String::new();
+    teseladb_server::embed_metrics::render(&mut out, 1, &[]);
+    let prefix = "teseladb_embed_query_cache_bytes{core=\"0\"} ";
+    let shown = out.lines().find_map(|l| l.strip_prefix(prefix)).expect("the series");
+    let shown: u64 = shown.parse().expect("a number");
+    assert!(shown > 0 && shown <= CAPACITY, "{out}");
+}

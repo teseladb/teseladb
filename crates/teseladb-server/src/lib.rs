@@ -692,6 +692,8 @@ pub fn start(
     };
     let kmip_key = kmip.as_ref().map(|m| &m.key);
     let mut cfg = node_config(o);
+    // The cache of embedded queries of each core (026 FR-040).
+    embed_query::set_capacity(o.embed.query_cache_bytes_per_core);
     let steps = log.clone();
     cfg.startup_log = node::StartupLog::new(move |msg, fields| steps.info(msg, fields));
     if o.insecure {

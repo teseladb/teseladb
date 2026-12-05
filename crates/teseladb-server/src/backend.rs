@@ -2488,10 +2488,9 @@ impl Backend for ServerBackend {
         &mut self,
         ask: &teseladb_wire::commands::QueryToEmbed<'_>,
     ) -> Result<teseladb_wire::commands::EmbeddedQuery, CommandError> {
-        // Embedded here, on the core that coordinates the query (026 FR-039).
-        let models = self.embed_models()?.models;
-        let vector = crate::embed_query::embed_missed(&models, ask)?;
-        Ok(teseladb_wire::commands::EmbeddedQuery { vector, cache_hit: false })
+        // Embedded here, on the core that coordinates the query, or taken from its cache (026
+        // FR-039, FR-040); the catalog of models is read only when the cache misses.
+        crate::embed_query::embed(ask, || self.embed_models().map(|v| v.models))
     }
 
     fn embed_models(
