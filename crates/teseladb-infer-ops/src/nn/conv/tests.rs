@@ -56,7 +56,9 @@ fn every_pooling_kernel_runs_at_the_first_and_last_opset_of_its_range_for_each_t
             pool_case::<f32>("LpPool", opset, |v| v as f32, lp);
         }
     }
-    for opset in opsets(2, None) {
+    // The original registers GlobalLpPool from opset 2 with no end, and a kernel with no end takes only the schema of
+    // its first opset: the schema of opset 22 has no kernel, so the range runs to opset 21.
+    for opset in opsets(2, Some(21)) {
         pool_case::<f32>("GlobalLpPool", opset, |v| v as f32, lp);
     }
     for (since, until) in [(1, Some(21)), (22, None)] {

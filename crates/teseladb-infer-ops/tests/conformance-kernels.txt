@@ -137,3 +137,10 @@ LayerNormalization
 LpNormalization
 MeanVarianceNormalization
 RMSNormalization
+
+# The poolings (nn/conv, T254).
+AveragePool
+GlobalAveragePool
+GlobalMaxPool
+LpPool
+MaxPool
