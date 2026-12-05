@@ -62,51 +62,50 @@ impl Shape {
 /// The original's reference: for each output, the plain loop over the window inside the input, divided by the window
 /// with or without the padding.
 fn reference(kind: PoolKind, s: &Shape, out_dims: &[usize], input: &[f32]) -> Vec<f32> {
-    let dims = s.input.len();
-    let in_size: usize = s.input.iter().product();
-    let out_size: usize = out_dims.iter().product();
-    let mut out = Vec::with_capacity(s.batch * s.channels * out_size);
+    // The axes as 3 (depth, height, width), those a shape lacks of size 1 in front.
+    let lead = 3 - s.input.len();
+    let axis = |v: &[usize], d: usize, none: usize| if d < lead { none } else { v[d - lead] };
+    let (inp, outp): ([usize; 3], [usize; 3]) = (
+        std::array::from_fn(|d| axis(&s.input, d, 1)),
+        std::array::from_fn(|d| axis(out_dims, d, 1)),
+    );
+    let window = |d: usize, p: usize| {
+        let start = (p * axis(&s.stride, d, 1)) as i64 - axis(&s.pad_before, d, 0) as i64;
+        let end = start + axis(&s.kernel, d, 1) as i64;
+        (start.max(0) as usize, end.min(inp[d] as i64) as usize)
+    };
+    let kernel_size = s.kernel.iter().product::<usize>() as f32;
+    let in_size = inp.iter().product::<usize>();
+    let mut out = Vec::with_capacity(s.batch * s.channels * outp.iter().product::<usize>());
     for c in 0..s.batch * s.channels {
         let plane = &input[c * in_size..(c + 1) * in_size];
-        for o in 0..out_size {
-            let mut rest = o;
-            let mut ranges = vec![(0usize, 0usize); dims];
-            for d in (0..dims).rev() {
-                let p = rest % out_dims[d];
-                rest /= out_dims[d];
-                let start = (p * s.stride[d]) as i64 - s.pad_before[d] as i64;
-                let end = start + s.kernel[d] as i64;
-                ranges[d] = (start.max(0) as usize, end.min(s.input[d] as i64) as usize);
+        for pd in 0..outp[0] {
+            let (d0, d1) = window(0, pd);
+            for ph in 0..outp[1] {
+                let (h0, h1) = window(1, ph);
+                for pw in 0..outp[2] {
+                    let (w0, w1) = window(2, pw);
+                    let mut acc = if kind == PoolKind::Maximum { f32::MIN } else { 0.0 };
+                    let mut count = 0usize;
+                    for d in d0..d1 {
+                        for h in h0..h1 {
+                            for w in w0..w1 {
+                                let v = plane[(d * inp[1] + h) * inp[2] + w];
+                                acc = if kind == PoolKind::Maximum { acc.max(v) } else { acc + v };
+                                count += 1;
+                            }
+                        }
+                    }
+                    out.push(match kind {
+                        PoolKind::Maximum => acc,
+                        PoolKind::AverageExcludePad => acc / count as f32,
+                        PoolKind::AverageIncludePad => acc / kernel_size,
+                    });
+                }
             }
-            let mut acc = if kind == PoolKind::Maximum { f32::MIN } else { 0.0 };
-            let mut count = 0usize;
-            let mut idx = vec![0usize; dims];
-            visit(&ranges, 0, &mut idx, &mut |idx| {
-                let flat = idx.iter().zip(&s.input).fold(0, |f, (&i, &n)| f * n + i);
-                let v = plane[flat];
-                acc = if kind == PoolKind::Maximum { acc.max(v) } else { acc + v };
-                count += 1;
-            });
-            out.push(match kind {
-                PoolKind::Maximum => acc,
-                PoolKind::AverageExcludePad => acc / count as f32,
-                PoolKind::AverageIncludePad => acc / s.kernel.iter().product::<usize>() as f32,
-            });
         }
     }
     out
-}
-
-/// Calls `f` with every index of the box `ranges`, the last axis fastest.
-fn visit(ranges: &[(usize, usize)], d: usize, idx: &mut [usize], f: &mut dyn FnMut(&[usize])) {
-    if d == ranges.len() {
-        f(idx);
-        return;
-    }
-    for i in ranges[d].0..ranges[d].1 {
-        idx[d] = i;
-        visit(ranges, d + 1, idx, f);
-    }
 }
 
 /// One case of the original's `Test` for every kind: the bits of the reference, or nothing if the output is empty.
@@ -186,7 +185,8 @@ fn the_short_list_of_the_original_in_two_dimensions_gives_the_reference_bits() {
         cases.push(shape2([1, 16, i, i], [i, 1], [0; 4], [1, 1]));
         cases.push(shape2([1, 16, i, i], [1, i], [0; 4], [1, 1]));
     }
-    for s in miri_sample::sample(cases, 5) {
+    let cases = cases.into_iter().filter(|s| !cfg!(miri) || s.input[0] <= 8);
+    for s in miri_sample::sample(cases, 3) {
         case(&s);
     }
 }
@@ -202,21 +202,22 @@ fn the_short_list_of_the_original_in_three_dimensions_gives_the_reference_bits()
         cases.push(shape3([1, 16, i, i, i], [1, i, 1], [0; 6], [1, 1, 1]));
         cases.push(shape3([1, 16, i, i, i], [1, 1, i], [0; 6], [1, 1, 1]));
     }
-    let cases = cases.into_iter().filter(|s| !cfg!(miri) || s.input[0] <= 8);
-    for s in miri_sample::sample(cases, 5) {
+    let cases = cases.into_iter().filter(|s| !cfg!(miri) || s.input[0] <= 2);
+    for s in miri_sample::sample(cases, 3) {
         case(&s);
     }
 }
 
 #[test]
 fn the_long_list_of_the_original_in_two_dimensions_gives_the_reference_bits() {
-    for i in miri_sample::sample(1..2058, 97) {
+    for i in miri_sample::sample(1..2058, 1029) {
         case(&shape2([1, 1, 4, i], [2, 4], [0, 2, 0, 1], [1, 1]));
     }
     const SIZES: [usize; 8] = [53, 17, 11, 5, 4, 3, 2, 1];
     let mut cases = Vec::new();
     for h in SIZES {
-        for w in SIZES {
+        // Under Miri only the small planes, skipped here so that the large ones are not even built.
+        for w in SIZES.into_iter().filter(|w| !cfg!(miri) || h * w <= 16) {
             cases.push(shape2([1, 1, h, w], [h, w], [0; 4], [1, 1]));
             cases.push(shape2([1, 1, h, w], [h, 1], [0; 4], [1, 1]));
             cases.push(shape2([1, 1, h, w], [1, w], [0; 4], [1, 1]));
@@ -244,8 +245,7 @@ fn the_long_list_of_the_original_in_two_dimensions_gives_the_reference_bits() {
             }
         }
     }
-    let cases = cases.into_iter().filter(|s| !cfg!(miri) || s.input[0] * s.input[1] <= 64);
-    for s in miri_sample::sample(cases, 211) {
+    for s in miri_sample::sample(cases, 421) {
         case(&s);
     }
 }
@@ -256,7 +256,8 @@ fn the_long_list_of_the_original_in_three_dimensions_gives_the_reference_bits() 
     let mut cases = Vec::new();
     for d in SIZES {
         for h in SIZES {
-            for w in SIZES {
+            // Under Miri only the small volumes, skipped here so that the large ones are not even built.
+            for w in SIZES.into_iter().filter(|w| !cfg!(miri) || d * h * w <= 100) {
                 cases.push(shape3([1, 1, d, h, w], [d, h, w], [0; 6], [1, 1, 1]));
                 for (kd, kh, kw) in [(1, 1, 1), (2, 3, 4), (4, 2, 3), (3, 4, 2)] {
                     if kd > d || kh > h || kw > w {
@@ -278,8 +279,6 @@ fn the_long_list_of_the_original_in_three_dimensions_gives_the_reference_bits() 
             }
         }
     }
-    let cases =
-        cases.into_iter().filter(|s| !cfg!(miri) || s.input.iter().product::<usize>() <= 100);
     for s in miri_sample::sample(cases, 23) {
         case(&s);
     }
@@ -287,11 +286,12 @@ fn the_long_list_of_the_original_in_three_dimensions_gives_the_reference_bits() 
 
 #[test]
 fn one_dimension_gives_the_reference_bits() {
+    let mut cases = Vec::new();
     for w in [1, 3, 4, 7, 16, 33] {
         for k in (1..=4).filter(|&k| k <= w) {
             for stride in 1..=3 {
                 for p in pads(k) {
-                    case(&Shape {
+                    cases.push(Shape {
                         batch: 2,
                         channels: 3,
                         input: vec![w],
@@ -303,6 +303,9 @@ fn one_dimension_gives_the_reference_bits() {
                 }
             }
         }
+    }
+    for s in miri_sample::sample(cases, 9) {
+        case(&s);
     }
 }
 
