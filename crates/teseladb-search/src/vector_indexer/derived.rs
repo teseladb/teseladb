@@ -8,11 +8,13 @@
 //! effect at once. Vectors may arrive before their version (the range hands them out when its
 //! order applies, the document reaches the indexer with the range's changes) and then wait for it.
 //! A copy takes the vectors of the version it names, which the indexer keeps until a later version
-//! is linked.
+//! is linked. The ordinals of a version go field by field in the order of the definition, and the
+//! indexer gives each field its passages when it links the version.
 
 use std::collections::BTreeMap;
 
 use teseladb_bson::{Document, Value};
+use teseladb_embed::chunk::{Strategy, chunk_array};
 use teseladb_keys::Hlc;
 
 use super::{PassageVector, Slots, VectorIndexer};
@@ -42,6 +44,16 @@ pub struct DerivedVectors {
     pub content: DerivedContent,
 }
 
+/// The vectors of a version the indexer holds: as the derived writes number them, across the
+/// fields, or already one list per field (those of a linked version a copy names).
+#[derive(Clone, Debug)]
+enum Held {
+    /// The passages of the version in the order of their ordinals.
+    Version(Vec<PassageVector>),
+    /// One list per field of the definition.
+    Fields(Slots),
+}
+
 /// What the index keeps of the versions and vectors that are not linked together yet.
 #[derive(Clone, Debug, Default)]
 pub(super) struct DerivedState {
@@ -49,7 +61,7 @@ pub(super) struct DerivedState {
     waiting: BTreeMap<Vec<u8>, (Hlc, Document)>,
     /// Vectors of versions that are not linked: they came before their version, or the version
     /// was replaced before they came and a copy may still name them.
-    held: BTreeMap<(Vec<u8>, Hlc), Vec<PassageVector>>,
+    held: BTreeMap<(Vec<u8>, Hlc), Held>,
     /// Per document, the version linked in its segment.
     linked: BTreeMap<Vec<u8>, Hlc>,
 }
@@ -78,7 +90,7 @@ impl VectorIndexer {
             };
             if !self.needs_vectors(&doc) {
                 self.derived.waiting.remove(&key);
-                self.link_version(key, version, doc, Vec::new());
+                self.link_version(key, version, doc, Held::Version(Vec::new()));
                 continue;
             }
             match self.derived.held.remove(&(key.clone(), version)) {
@@ -103,8 +115,8 @@ impl VectorIndexer {
                 continue;
             }
             let passages = match content {
-                DerivedContent::Passages(p) => p,
-                DerivedContent::NoVector => Vec::new(),
+                DerivedContent::Passages(p) => Held::Version(p),
+                DerivedContent::NoVector => Held::Version(Vec::new()),
                 DerivedContent::Copy(from) => self.vectors_of_version(&key, from),
             };
             let waited = self.derived.waiting.get(&key).is_some_and(|(w, _)| *w == version);
@@ -121,38 +133,33 @@ impl VectorIndexer {
     /// Whether `doc` has text in an automatic embedding field, so its vectors come from a derived
     /// write.
     fn needs_vectors(&self, doc: &Document) -> bool {
-        self.fields.iter().filter(|f| f.auto.is_some()).any(|f| {
-            let value = value_at(doc, &f.path);
-            text_of(value).is_some() || matches!(value, Some(Value::Array(_)))
-        })
+        self.fields.iter().filter(|f| f.auto.is_some()).any(|f| has_text(value_at(doc, &f.path)))
     }
 
     /// The vectors of version `from` of `key`: held, or those of the linked version.
-    fn vectors_of_version(&self, key: &[u8], from: Hlc) -> Vec<PassageVector> {
+    fn vectors_of_version(&self, key: &[u8], from: Hlc) -> Held {
         if let Some(p) = self.derived.held.get(&(key.to_vec(), from)) {
             return p.clone();
         }
         if self.derived.linked.get(key) != Some(&from) {
-            return Vec::new();
+            return Held::Version(Vec::new());
         }
-        let path = self.fields.iter().find(|f| f.auto.is_some()).map(|f| f.path.clone());
-        path.map_or_else(Vec::new, |p| self.passages(key, &p))
+        let slot = |f: &super::Field| match f.auto {
+            Some(_) => self.passages(key, &f.path),
+            None => Vec::new(),
+        };
+        Held::Fields(self.fields.iter().map(slot).collect())
     }
 
-    /// Links version `version` of `key` with `passages` in its first automatic embedding field,
-    /// in place of the version linked before, and forgets the vectors of earlier versions.
-    fn link_version(
-        &mut self,
-        key: Vec<u8>,
-        version: Hlc,
-        doc: Document,
-        passages: Vec<PassageVector>,
-    ) {
+    /// Links version `version` of `key` with its passages in its automatic embedding fields, in
+    /// place of the version linked before, and forgets the vectors of earlier versions.
+    fn link_version(&mut self, key: Vec<u8>, version: Hlc, doc: Document, held: Held) {
         let fields = std::mem::take(&mut self.fields);
-        let mut slots: Slots = vec![Vec::new(); fields.len()];
-        if let Some(i) = fields.iter().position(|f| f.auto.is_some()) {
-            slots[i] = passages;
-        }
+        let mut slots = match held {
+            Held::Fields(slots) => slots,
+            Held::Version(passages) => by_field(&fields, &doc, passages),
+        };
+        slots.resize(fields.len(), Vec::new());
         if let Some(s) = self.segment_of(&key) {
             s.bury(&key);
             s.link(&fields, key.clone(), doc, &mut slots);
@@ -161,4 +168,61 @@ impl VectorIndexer {
         self.derived.held.retain(|(k, v), _| *k != key || *v > version);
         self.derived.linked.insert(key, version);
     }
+}
+
+/// The passages of a version, numbered across its fields, one list per field (026
+/// `contracts/derived-writes.md`): the ordinals go field by field in the order the definition
+/// names them, and a field without text has none. A field without `chunking` has one passage; one
+/// cut with `array` has one per string that is not empty; a field cut by tokens has the passages
+/// whose starts go up and that fit in its text, and the last field with text takes the rest.
+/// Each passage gets its ordinal in its field again: its place there, or its element for `array`.
+fn by_field(fields: &[super::Field], doc: &Document, passages: Vec<PassageVector>) -> Slots {
+    let with_text: Vec<usize> = (0..fields.len())
+        .filter(|&i| fields[i].auto.is_some() && has_text(value_at(doc, &fields[i].path)))
+        .collect();
+    let mut slots: Slots = vec![Vec::new(); fields.len()];
+    let mut rest = passages.into_iter().peekable();
+    for (n, &i) in with_text.iter().enumerate() {
+        let f = &fields[i];
+        let value = value_at(doc, &f.path);
+        let last = n + 1 == with_text.len();
+        let slot = &mut slots[i];
+        match (&f.chunks, value) {
+            (Some(c), Some(Value::Array(items))) if c.strategy == Strategy::Array => {
+                let texts = items.iter().map(|v| match v {
+                    Value::String(s) => Some(s.as_str()),
+                    _ => None,
+                });
+                for p in chunk_array(texts).passages {
+                    let Some(mut got) = rest.next() else { break };
+                    got.ordinal = p.ordinal;
+                    slot.push(got);
+                }
+            }
+            (Some(_), _) => {
+                let len = text_of(value).map_or(0, |t| u32::try_from(t.len()).unwrap_or(u32::MAX));
+                loop {
+                    let before = slot.last().map(|p| p.start);
+                    let fits = |p: &PassageVector| {
+                        last || (before.is_none_or(|s| p.start > s) && p.end <= len)
+                    };
+                    let Some(mut got) = rest.next_if(fits) else { break };
+                    got.ordinal = u32::try_from(slot.len()).unwrap_or(u32::MAX);
+                    slot.push(got);
+                }
+            }
+            (None, _) => {
+                if let Some(mut got) = rest.next() {
+                    got.ordinal = 0;
+                    slot.push(got);
+                }
+            }
+        }
+    }
+    slots
+}
+
+/// Whether a field's value gives passages: a text, or an array of them.
+fn has_text(value: Option<&Value>) -> bool {
+    text_of(value).is_some() || matches!(value, Some(Value::Array(_)))
 }

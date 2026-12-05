@@ -91,6 +91,96 @@ fn the_vectors_of_a_version_already_replaced_do_not_hide_the_newest() {
     assert!(finds(&ix, 3, "dos"));
 }
 
+/// An index with two `autoEmbed` fields: `title`, one passage per text, and `body`, cut in
+/// `fixed` passages of 16 words.
+fn two_fields() -> crate::vector_indexer::VectorDefinition {
+    use crate::definition::{
+        CatalogModel, EmbedContext, MODALITY_TEXT, ModelKind, ModelLevel, ModelState,
+        TYPE_AUTO_EMBED,
+    };
+    let model = teseladb_names::MODEL_STATIC_MULTILINGUAL_1;
+    let auto = |path: &str| {
+        Document::new()
+            .with("type", TYPE_AUTO_EMBED)
+            .with("path", path)
+            .with("model", model)
+            .with("modality", MODALITY_TEXT)
+            .with("numDimensions", AUTO_DIMS)
+            .with("similarity", "euclidean")
+    };
+    let chunking =
+        Document::new().with("strategy", "fixed").with("maxTokens", 16).with("overlapTokens", 0);
+    let fields = Value::Array(vec![
+        Value::Document(auto("title")),
+        Value::Document(auto("body").with("chunking", chunking)),
+    ]);
+    let models = [CatalogModel {
+        name: model.to_owned(),
+        level: ModelLevel::Static,
+        kind: ModelKind::Embedding,
+        state: ModelState::Ready,
+        dimensions: AUTO_DIMS,
+        matryoshka_dimensions: Vec::new(),
+        max_tokens: None,
+    }];
+    let ctx = EmbedContext { models: &models, ..EmbedContext::NONE };
+    let d = Document::new().with("fields", fields);
+    crate::vector_indexer::VectorDefinition::parse_with(&d, &ctx).expect("valid")
+}
+
+/// A passage of a derived write: its ordinal in the version and its bytes in its field.
+fn passage(ordinal: u32, (start, end): (u32, u32), text: &str) -> PassageVector {
+    PassageVector { ordinal, start, end, vector: fake_vector(text, AUTO_DIMS as usize) }
+}
+
+/// The (ordinal, start, end) of the passages of `path` of document `id`.
+fn places(ix: &VectorIndexer, id: u8, path: &str) -> Vec<(u32, u32, u32)> {
+    ix.passages(&[id], path).iter().map(|p| (p.ordinal, p.start, p.end)).collect()
+}
+
+/// 026 `contracts/derived-writes.md`: the ordinals of a version go field by field in the order
+/// the definition names them, first the passages of `title`, then those of `body`.
+#[test]
+fn the_ordinals_of_a_version_go_field_by_field_in_definition_order() {
+    let mut ix = VectorIndexer::new(two_fields());
+    let body = super::passages::words(40);
+    let doc = Document::new().with("_id", 1).with("title", "hola").with("body", body.as_str());
+    ix.apply_versions([(vec![1], v(10), Some(doc))]);
+    let (a, b) = (body.find("w16").unwrap() as u32, body.find("w32").unwrap() as u32);
+    let len = body.len() as u32;
+    let passages = vec![
+        passage(0, (0, 4), "hola"),
+        passage(1, (0, a - 1), "b0"),
+        passage(2, (a, b - 1), "b1"),
+        passage(3, (b, len), "b2"),
+    ];
+    let content = DerivedContent::Passages(passages);
+    ix.apply_derived([DerivedVectors { key: vec![1], version: v(10), content }]);
+    assert_eq!(places(&ix, 1, "title"), vec![(0, 0, 4)]);
+    assert_eq!(places(&ix, 1, "body"), vec![(0, 0, a - 1), (1, a, b - 1), (2, b, len)]);
+    assert_eq!(ix.passages_indexed(), 4);
+    // A copy keeps each field's passages in its field.
+    let doc = Document::new().with("_id", 1).with("title", "hola").with("body", body.as_str());
+    ix.apply_versions([(vec![1], v(20), Some(doc))]);
+    let copy = DerivedContent::Copy(v(10));
+    ix.apply_derived([DerivedVectors { key: vec![1], version: v(20), content: copy }]);
+    assert_eq!(places(&ix, 1, "title"), vec![(0, 0, 4)]);
+    assert_eq!(places(&ix, 1, "body").len(), 3);
+}
+
+/// A field without text has no passages: the version's first ordinals are those of the next field
+/// with text.
+#[test]
+fn a_field_without_text_takes_no_ordinal() {
+    let mut ix = VectorIndexer::new(two_fields());
+    let doc = Document::new().with("_id", 2).with("body", "gato negro");
+    ix.apply_versions([(vec![2], v(10), Some(doc))]);
+    let content = DerivedContent::Passages(vec![passage(0, (0, 10), "gato negro")]);
+    ix.apply_derived([DerivedVectors { key: vec![2], version: v(10), content }]);
+    assert_eq!(places(&ix, 2, "title"), Vec::new());
+    assert_eq!(places(&ix, 2, "body"), vec![(0, 0, 10)]);
+}
+
 #[test]
 fn no_vector_deletions_and_versions_without_text_take_no_passage() {
     let mut ix = VectorIndexer::new(auto_definition());
