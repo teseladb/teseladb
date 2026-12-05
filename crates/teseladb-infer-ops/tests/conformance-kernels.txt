@@ -87,6 +87,7 @@ BitCast
 Concat
 ConstantOfShape
 Dropout
+Expand
 EyeLike
 Flatten
 Identity

@@ -144,6 +144,8 @@ crates/teseladb-infer-ops/src/tensor/layout/constant_of_shape.rs
 crates/teseladb-infer-ops/src/tensor/layout/constant_of_shape_tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/dropout.rs
 crates/teseladb-infer-ops/src/tensor/layout/dropout_tests.rs
+crates/teseladb-infer-ops/src/tensor/layout/expand.rs
+crates/teseladb-infer-ops/src/tensor/layout/expand_tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/eye_like.rs
 crates/teseladb-infer-ops/src/tensor/layout/eye_like_tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/mod.rs
