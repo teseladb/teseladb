@@ -1617,6 +1617,7 @@ impl NodeLogic {
                 let a = match self.group0() {
                     Some(sm) if sm.bootstrapped() => CatalogAnswer::EmbedCatalog(Box::new(of(
                         &sm.embedding_models,
+                        &sm.embedding_providers.of(tenant).collect::<Vec<_>>(),
                         tenant,
                         chunker_version(),
                         INFERENCE_THREADS,

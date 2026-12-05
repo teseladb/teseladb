@@ -172,6 +172,27 @@ impl SearchModelPin {
         }
     }
 
+    /// What an index of `model`, a model of a provider of the index's tenant, pins (026 FR-017): the model's name with
+    /// version 0, which no model of the cluster has, and no SHA-256 or tokenizer. A name is unique among the cluster's
+    /// models and the providers of one tenant, and a provider whose model an index pins cannot drop it, so the name
+    /// fixes the provider; the dimensions are the definition's.
+    #[must_use]
+    pub fn provider(model: &str, chunker_version: u32) -> SearchModelPin {
+        SearchModelPin {
+            name: model.to_owned(),
+            version: 0,
+            sha256: [0; 32],
+            tokenizer_version: 0,
+            chunker_version,
+        }
+    }
+
+    /// Whether it pins a model of a provider ([`SearchModelPin::provider`]).
+    #[must_use]
+    pub fn is_provider(&self) -> bool {
+        self.version == 0
+    }
+
     fn encode(&self, e: &mut Encoder) {
         e.str(&self.name).u32(self.version).raw(&self.sha256);
         e.u32(self.tokenizer_version).u32(self.chunker_version);
