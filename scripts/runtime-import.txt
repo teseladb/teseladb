@@ -130,6 +130,8 @@ crates/teseladb-infer-ops/src/activation/mod.rs
 crates/teseladb-infer-ops/src/activation/softmax.rs
 crates/teseladb-infer-ops/src/activation/softmax_tests.rs
 crates/teseladb-infer-ops/src/activation/tests.rs
+crates/teseladb-infer-ops/src/contrib/encoder/skip_layer_norm.rs
+crates/teseladb-infer-ops/src/contrib/encoder/skip_layer_norm_tests.rs
 crates/teseladb-infer-ops/src/math/binary/broadcast.rs
 crates/teseladb-infer-ops/src/math/binary/mod.rs
 crates/teseladb-infer-ops/src/math/binary/num.rs
