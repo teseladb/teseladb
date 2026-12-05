@@ -37,6 +37,7 @@ impl TypePlanner for VectorTypePlanner {
 }
 
 pub mod distance;
+pub mod embed;
 pub mod planner;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
@@ -47,10 +48,20 @@ make_udf_function!(distance::VecL2Distance, vec_l2_distance);
 make_udf_function!(distance::VecInnerProduct, vec_inner_product);
 make_udf_function!(distance::VecDims, vec_dims);
 make_udf_function!(distance::VecNorm, vec_norm);
+make_udf_function!(embed::Embed, embed_without_node, embed::Embed::default);
 
-/// The vector functions, registered with the node's other scalar functions.
+/// The vector functions, registered with the node's other scalar functions. `embed` is there without a node, so that
+/// the catalogue lists it and a statement planned without one says why it refuses it; a statement of a node gets its
+/// own ([`embed::embed_function`]).
 pub fn functions() -> Vec<Rc<teseladb_sqlplan::expr::ScalarUDF>> {
-    vec![vec_cosine_distance(), vec_l2_distance(), vec_inner_product(), vec_dims(), vec_norm()]
+    vec![
+        vec_cosine_distance(),
+        vec_l2_distance(),
+        vec_inner_product(),
+        vec_dims(),
+        vec_norm(),
+        embed_without_node(),
+    ]
 }
 
 /// The name of the vector type in SQL.

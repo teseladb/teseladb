@@ -254,6 +254,7 @@ fn statement() -> teseladb_wire::commands::sql::SqlJob {
         interrupt: None,
         searcher: None,
         passages: None,
+        embedder: None,
     }
 }
 

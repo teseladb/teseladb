@@ -176,6 +176,9 @@ pub struct SqlJob {
     /// The models its `chunks()` counts with (026 FR-057); `None` for a backend without them, whose statements
     /// refuse the function.
     pub passages: Option<Box<dyn teseladb_sql::table_chunks::PassageModels>>,
+    /// The models its `embed()` embeds with (026 FR-056); `None` for a backend without them, whose statements refuse
+    /// the function.
+    pub embedder: Option<Box<dyn teseladb_sql::embed::SqlEmbedder>>,
 }
 
 /// What the `explain` command asks of a statement (FR-037, FR-039).
@@ -741,6 +744,8 @@ fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandE
                 as Box<dyn teseladb_sql::table_search::TableSearcher>
         }),
         passages: ctx.backend.sql_passage_models(),
+        // The tenant of the command's operation, whose `embedTokensPerSecond` its texts count against (FR-071).
+        embedder: ctx.backend.sql_embedder(tenant, ctx.db, privileges),
     })
 }
 

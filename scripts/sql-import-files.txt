@@ -987,6 +987,8 @@ own	crates/teseladb-sqlfn/src/scalar/encoding/codec.rs
 own	crates/teseladb-sqlfn/src/scalar/kernels/engine.rs
 own	crates/teseladb-sqlfn/src/scalar/kernels/mod.rs
 own	crates/teseladb-sqlfn/src/scalar/vector/distance.rs
+own	crates/teseladb-sqlfn/src/scalar/vector/embed.rs
+own	crates/teseladb-sqlfn/src/scalar/vector/embed/tests.rs
 own	crates/teseladb-sqlfn/src/scalar/vector/mod.rs
 own	crates/teseladb-sqlfn/src/scalar/vector/planner.rs
 own	crates/teseladb-sqlfn/src/scalar/vector/tests.rs

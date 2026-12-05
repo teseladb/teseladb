@@ -18,3 +18,6 @@ pub mod table_chunks;
 pub mod table_search;
 pub mod types;
 pub mod vars;
+
+/// `embed(model, text [, mode])` and the models a node gives it (026 FR-056).
+pub use teseladb_sqlfn::scalar::vector::embed;
