@@ -351,6 +351,12 @@ impl LoadedStatic {
         &self.model
     }
 
+    /// The bytes of the file, which the views of [`LoadedStatic::model`] read.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes.bytes()
+    }
+
     /// The model as a query embeds with it, over the file's bytes.
     ///
     /// # Errors

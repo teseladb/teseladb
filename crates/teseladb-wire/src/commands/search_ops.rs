@@ -25,6 +25,7 @@ use teseladb_meta::indexes::{SearchIndexEntry, SearchIndexKind};
 use teseladb_range::read::ReadConcern;
 use teseladb_search::definition::{AutoEmbedField, Definition, VectorDefinition};
 pub use teseladb_search::embed_source::EmbedTally;
+use teseladb_search::embed_source::{EmbedJob, EmbedSource, Progress};
 use teseladb_search::index::MemIndex;
 use teseladb_search::indexer::{Found, Indexer, SegmentFile};
 use teseladb_search::query::search::SearchError;
@@ -33,7 +34,7 @@ use teseladb_search::vector_indexer::VectorIndexer;
 
 use super::query::documents_of;
 use super::search_indexes::{IndexView, check_view_stages, split_definition};
-use super::{Backend, EmbeddedQuery, QueryToEmbed, Shared, lock, views};
+use super::{Backend, DocumentEmbedder, EmbeddedQuery, QueryToEmbed, Shared, lock, views};
 use crate::error::{CommandError, INTERNAL_ERROR, MAX_TIME_MS_EXPIRED, UNKNOWN_ERROR};
 
 /// The index a search stage uses when it names none.
@@ -167,6 +168,61 @@ impl Segments {
             }
         }
     }
+
+    /// [`Segments::apply`], embedding the texts of the automatic embedding fields with the jobs of `source`.
+    fn apply_with<S: EmbedSource>(
+        &mut self,
+        newest: BTreeMap<Vec<u8>, Option<Document>>,
+        source: &mut S,
+    ) -> Result<(), CommandError> {
+        match self {
+            Segments::Search(ix) => ix.apply_with(newest, source).map_err(index_error),
+            Segments::Vector(ix) => {
+                ix.apply_with(newest, source);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A job of a [`DocumentEmbedder`], behind its trait object.
+struct BoxedJob<'m>(Box<dyn EmbedJob + 'm>);
+
+impl EmbedJob for BoxedJob<'_> {
+    fn start(&mut self) {
+        self.0.start();
+    }
+
+    fn step(&mut self, text: &str, budget: u32) -> Progress {
+        self.0.step(text, budget)
+    }
+
+    fn finish(&mut self, out: &mut Vec<f32>) -> bool {
+        self.0.finish(out)
+    }
+
+    fn tokens(&self) -> u64 {
+        self.0.tokens()
+    }
+
+    fn clipped(&self) -> bool {
+        self.0.clipped()
+    }
+}
+
+/// The [`EmbedSource`] the indexer takes from the [`DocumentEmbedder`] a backend gives.
+struct Embedder<'s, 'm>(&'s mut dyn DocumentEmbedder<'m>);
+
+impl<'m> EmbedSource for Embedder<'_, 'm> {
+    type Job = BoxedJob<'m>;
+
+    fn job(&mut self, field: &AutoEmbedField) -> BoxedJob<'m> {
+        BoxedJob(self.0.job(field))
+    }
+
+    fn step_tokens(&self) -> u32 {
+        self.0.step_tokens()
+    }
 }
 
 /// The segments of one index as this node built them.
@@ -197,6 +253,10 @@ pub struct Built {
     lag_ms: u64,
     /// The documents written since the mark before, which that update applied.
     lag_documents: u64,
+    /// The models the index pins (026 FR-017), which its automatic embedding fields embed with.
+    pins: Vec<teseladb_meta::indexes::SearchModelPin>,
+    /// Whether it has automatic embedding fields: only then does a batch ask the backend for an embedder (FR-047).
+    embeds: bool,
 }
 
 /// What the embedding of one index did on this node (026 FR-045, `contracts/options-metrics.md`): the series of its
@@ -761,6 +821,7 @@ fn fresh(
     let (indexer, definition, view) = definition_of(entry)?;
     let shipped = received.and_then(|r| from_received(r, entry));
     let (indexer, applied) = shipped.unwrap_or((indexer, Hlc { physical: 0, logical: 0 }));
+    let embeds = !indexer.embed_models().is_empty();
     Ok(Built {
         collection: coll.id,
         name: entry.name.clone(),
@@ -774,6 +835,8 @@ fn fresh(
         pending: 0,
         lag_ms: 0,
         lag_documents: 0,
+        pins: entry.models.clone(),
+        embeds,
     })
 }
 
@@ -916,7 +979,21 @@ fn apply_changes<B: Backend + ?Sized>(
     built.indexer.reshape(&bounds)?;
     let applied = newest.len();
     built.pending += applied;
-    built.indexer.apply(newest)?;
+    if built.embeds && applied > 0 {
+        // The texts of its automatic embedding fields are embedded as each version is applied (026 FR-028, FR-031),
+        // with the tables of the models the index pins; nothing goes to the log.
+        let indexer = &mut built.indexer;
+        let mut batch = Some(newest);
+        backend.embed_documents(&built.pins, &mut |embedder| {
+            let newest = batch.take().unwrap_or_default();
+            match embedder {
+                Some(e) => indexer.apply_with(newest, &mut Embedder(e)),
+                None => indexer.apply(newest),
+            }
+        })?;
+    } else {
+        built.indexer.apply(newest)?;
+    }
     built.applied = resolved;
     Ok(applied as u64)
 }
@@ -1602,6 +1679,8 @@ mod tests {
             pending: 0,
             lag_ms: 0,
             lag_documents: 0,
+            pins: Vec::new(),
+            embeds: false,
         }
     }
 

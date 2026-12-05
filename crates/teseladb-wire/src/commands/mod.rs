@@ -339,6 +339,41 @@ pub struct EmbeddedQuery {
     pub cache_hit: bool,
 }
 
+/// What a backend that embeds the documents of a search index hands its indexer for one batch of versions (026
+/// FR-028, FR-031): an [`EmbedSource`](teseladb_search::embed_source::EmbedSource) seen through a trait object, whose
+/// jobs live as long as the models (`'m`) they read.
+pub trait DocumentEmbedder<'m> {
+    /// A job for `field`, with the model the field names.
+    fn job(
+        &mut self,
+        field: &teseladb_search::definition::AutoEmbedField,
+    ) -> Box<dyn teseladb_search::embed_source::EmbedJob + 'm>;
+    /// The tokens a step reads at most.
+    fn step_tokens(&self) -> u32;
+}
+
+impl<'m, S> DocumentEmbedder<'m> for S
+where
+    S: teseladb_search::embed_source::EmbedSource,
+    S::Job: 'm,
+{
+    fn job(
+        &mut self,
+        field: &teseladb_search::definition::AutoEmbedField,
+    ) -> Box<dyn teseladb_search::embed_source::EmbedJob + 'm> {
+        Box::new(teseladb_search::embed_source::EmbedSource::job(self, field))
+    }
+
+    fn step_tokens(&self) -> u32 {
+        teseladb_search::embed_source::EmbedSource::step_tokens(self)
+    }
+}
+
+/// What applies one batch of versions to the segments of an index with automatic embedding fields, with the embedder
+/// the backend gives it (`None`: the backend embeds nothing, and the segments take the batch without vectors).
+pub type ApplyEmbedded<'a> =
+    dyn FnMut(Option<&mut dyn DocumentEmbedder<'_>>) -> Result<(), CommandError> + 'a;
+
 /// What the commands need from the node: Group 0's catalog, the ranges and the cluster time.
 /// The server's implementation finds the leaders and forwards; errors come translated.
 pub trait Backend {
@@ -968,6 +1003,16 @@ pub trait Backend {
             crate::error::UNKNOWN_ERROR,
             "cannot embed the query text: this node has no embedding service",
         ))
+    }
+    /// Runs `apply` over one batch of versions of a search index with automatic embedding fields, with the embedder of
+    /// the models `pins` names (026 FR-028, FR-031): the server's binds each pin to its table, once per process. Only
+    /// an index with such fields comes here (FR-047). A backend without an embedder gives none.
+    fn embed_documents(
+        &mut self,
+        _pins: &[teseladb_meta::indexes::SearchModelPin],
+        apply: &mut ApplyEmbedded<'_>,
+    ) -> Result<(), CommandError> {
+        apply(None)
     }
     /// The catalog of embedding models of this node's copy of Group 0, with the nodes that are not removed and the
     /// names of the search indexes that pin a model (026 FR-014, FR-015). A backend without a catalog refuses it.

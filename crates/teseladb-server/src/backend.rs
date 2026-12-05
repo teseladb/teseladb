@@ -2506,6 +2506,15 @@ impl Backend for ServerBackend {
         crate::embed_query::embed(ask, || self.embed_models().map(|v| v.models))
     }
 
+    fn embed_documents(
+        &mut self,
+        pins: &[teseladb_meta::indexes::SearchModelPin],
+        apply: &mut teseladb_wire::commands::ApplyEmbedded<'_>,
+    ) -> Result<(), CommandError> {
+        // On the core that applies the versions, with this process's copies of the pinned models (026 FR-028).
+        crate::search_builder::with_embedder(pins, apply)
+    }
+
     fn embed_models(
         &mut self,
     ) -> Result<teseladb_wire::commands::embedding_models::EmbedModelsView, CommandError> {

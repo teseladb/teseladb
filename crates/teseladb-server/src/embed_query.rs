@@ -190,7 +190,7 @@ pub fn embed_missed(
 }
 
 /// The kernel of the row sums of this CPU, chosen once.
-fn kernel() -> RowSums {
+pub(crate) fn kernel() -> RowSums {
     static KERNEL: OnceLock<RowSums> = OnceLock::new();
     *KERNEL.get_or_init(RowSums::detect)
 }

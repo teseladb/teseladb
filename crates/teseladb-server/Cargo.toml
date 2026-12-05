@@ -332,8 +332,9 @@ teseladb-sql = { path = "../teseladb-sql" }
 teseladb-sqlexec = { path = "../teseladb-sqlexec" }
 teseladb-sqlwire = { path = "../teseladb-sqlwire" }
 teseladb-sqlplan = { path = "../teseladb-sqlplan" }
+# The embedding source the indexer of an `autoEmbed` index takes its jobs from (026 T093).
+teseladb-search = { path = "../teseladb-search" }
 
 [dev-dependencies]
-teseladb-search = { path = "../teseladb-search" }
 teseladb-session = { path = "../teseladb-session" }
 teseladb-sqltest = { path = "../teseladb-sqltest" }

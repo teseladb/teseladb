@@ -78,6 +78,7 @@ fn field(model: &str) -> AutoEmbedField {
         dimensions: Some(i64::from(DIMS)),
         similarity: None,
         quantization: None,
+        chunking: None,
     }
 }
 

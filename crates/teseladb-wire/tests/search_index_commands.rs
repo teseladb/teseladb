@@ -1854,6 +1854,65 @@ fn vector_search_embeds_its_text_with_the_pinned_model() {
     assert_eq!(m.embed_asked, vec![(teseladb_meta::tenants::DEFAULT_TENANT, pins)]);
 }
 
+/// 026 FR-028, FR-031, FR-047 (T093): the versions an index with an automatic embedding field applies go through the
+/// node's document embedder with the models the index pins, so `$vectorSearch` with text finds the documents by the
+/// vectors of their texts; a document without a text has no vector. An index without such a field never asks for
+/// the embedder.
+#[test]
+fn the_documents_of_an_auto_embed_index_are_embedded_with_its_pins() {
+    let mut m = with_pins(false);
+    m.embeds_documents = true;
+    let mut query = vec![0.0f32; 64];
+    (query[0], query[common::KEYWORDS.len()]) = (1.0, 0.1);
+    m.embed_answer = Some((query, 0));
+    let field = auto_embed_field("t", MODEL_STATIC_MULTILINGUAL_1)
+        .with("numDimensions", 64)
+        .with("similarity", "cosine");
+    let made = create(&mut m, "c", vec![vector_index("ae", vec![field])]);
+    assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
+    insert(
+        &mut m,
+        vec![
+            doc(&[("_id", 11.into()), ("t", "gato gato".into())]),
+            doc(&[("_id", 12.into()), ("t", "perro".into())]),
+            doc(&[("_id", 13.into()), ("t", "pez gato perro".into())]),
+            doc(&[("_id", 14.into()), ("t", 5.into())]),
+        ],
+    );
+    let spec = text_search("t", Document::new().with("text", "gato"));
+    let r = agg(&mut m, "c".into(), vec![Document::new().with("$vectorSearch", spec)]);
+    let ids: Vec<Option<Value>> = batch(&r).iter().map(|d| d.get("_id").cloned()).collect();
+    // By cosine with the query's vector: «hola mundo» (the collection's first document) has only the constant.
+    let want = [11, 13, 1, 12].map(|id| Some(Value::Int32(id)));
+    assert_eq!(ids, want, "{r:?}");
+    let pins = vec![pin_of(MODEL_STATIC_MULTILINGUAL_1, 0x51)];
+    assert!(!m.embed_documents_asked.is_empty());
+    assert!(m.embed_documents_asked.iter().all(|p| *p == pins), "{:?}", m.embed_documents_asked);
+    // Neither a `search` index nor a `vectorSearch` index without automatic embedding fields asks for it.
+    let asked = m.embed_documents_asked.len();
+    let vector = Document::new()
+        .with("type", "vector")
+        .with("path", "v")
+        .with("numDimensions", 2)
+        .with("similarity", "euclidean");
+    create(&mut m, "c", vec![index("plain", dynamic(true)), vector_index("ve", vec![vector])]);
+    insert(
+        &mut m,
+        vec![doc(&[("_id", 15.into()), ("t", "gato".into()), ("v", floats(&[1.0, 0.0]))])],
+    );
+    assert_eq!(
+        batch(&search(&mut m, "c", "$search", text("gato").with("index", "plain"))).len(),
+        3
+    );
+    let found = batch(&search(&mut m, "c", "$vectorSearch", vector_query("ve", &[1.0, 0.0])));
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        m.embed_documents_asked.len(),
+        asked,
+        "no embedder for an index that embeds nothing"
+    );
+}
+
 /// The catalog entry of `name` that [`pin_of`] pins with `seed`, of `level`.
 fn model_entry(
     name: &str,
