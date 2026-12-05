@@ -2,6 +2,7 @@
 // Origin: 8127a0abd4f9f909dde2a74bafefe6752380a98a4ec7573e1a8ceab12d544d6e
 //! The family `rnn`: its schemas and the inference functions of its operators.
 
+mod inference;
 mod schemas;
 
 use crate::schema::Registered;
@@ -19,10 +20,10 @@ pub(crate) fn all() -> Vec<Registered> {
         .collect()
 }
 
-fn inference(_name: &str, _since: i64) -> Option<InferenceFn> {
-    None
+fn inference(name: &str, since: i64) -> Option<InferenceFn> {
+    inference::inference(name, since)
 }
 
-fn data_propagation(_name: &str, _since: i64) -> Option<DataPropagationFn> {
-    None
+fn data_propagation(name: &str, since: i64) -> Option<DataPropagationFn> {
+    inference::data_propagation(name, since)
 }

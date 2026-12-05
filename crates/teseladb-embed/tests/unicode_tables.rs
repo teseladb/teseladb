@@ -10,6 +10,12 @@ use teseladb_embed::tokenizer::grapheme::next_boundary;
 use teseladb_embed::tokenizer::tables;
 use teseladb_embed::tokenizer::unicode;
 
+/// Under Miri every this-many line of a conformance file is checked, and native runs check every line: the files hold
+/// tens of thousands of cases that Miri interprets one instruction at a time.
+const LINE_STEP: usize = if cfg!(miri) { 61 } else { 1 };
+/// Under Miri every this-many code point is checked, and native runs check all 1,114,112.
+const CODE_POINT_STEP: usize = if cfg!(miri) { 4_093 } else { 1 };
+
 /// `name` in the directory `scripts/fetch-pinned.sh scripts/unicode-embed.sha256` downloads into.
 fn pinned(name: &str) -> String {
     let path =
@@ -45,6 +51,10 @@ fn grapheme_clusters_pass_the_conformance_test_of_unicode_17() {
         if rule.is_empty() {
             continue;
         }
+        cases += 1;
+        if !n.is_multiple_of(LINE_STEP) {
+            continue;
+        }
         let mut text = String::new();
         let mut expected = Vec::new();
         for token in rule.split_whitespace() {
@@ -55,7 +65,6 @@ fn grapheme_clusters_pass_the_conformance_test_of_unicode_17() {
             }
         }
         assert_eq!(boundaries(&text), expected, "GraphemeBreakTest.txt:{}: {line}", n + 1);
-        cases += 1;
     }
     assert_eq!(cases, 766);
 }
@@ -175,8 +184,10 @@ fn nfd_passes_the_conformance_test_of_unicode_9() {
         let columns: Vec<String> =
             rule.split(';').take(5).map(|col| col.split_whitespace().map(hex).collect()).collect();
         let [c1, c2, c3, c4, c5] = &columns[..] else { panic!("NormalizationTest.txt:{}", n + 1) };
-        for (source, want) in [(c1, c3), (c2, c3), (c3, c3), (c4, c5), (c5, c5)] {
-            assert_eq!(nfd(source), *want, "NormalizationTest.txt:{}: {line}", n + 1);
+        if n.is_multiple_of(LINE_STEP) {
+            for (source, want) in [(c1, c3), (c2, c3), (c3, c3), (c4, c5), (c5, c5)] {
+                assert_eq!(nfd(source), *want, "NormalizationTest.txt:{}: {line}", n + 1);
+            }
         }
         if part == "1" {
             part1.insert(c1.chars().next().unwrap());
@@ -186,12 +197,13 @@ fn nfd_passes_the_conformance_test_of_unicode_9() {
     assert_eq!(cases, 18_722);
     // Every code point outside part 1 is its own NFD.
     let mut others = 0;
-    for c in (0..=0x10_FFFF).filter_map(char::from_u32).filter(|c| !part1.contains(c)) {
+    let code_points = (0..=0x10_FFFF).step_by(CODE_POINT_STEP).filter_map(char::from_u32);
+    for c in code_points.filter(|c| !part1.contains(c)) {
         let s = c.to_string();
         assert_eq!(nfd(&s), s, "U+{:04X}", c as u32);
         others += 1;
     }
-    assert!(others > 1_000_000);
+    assert!(others > 1_000_000 / CODE_POINT_STEP);
 }
 
 #[test]
@@ -229,7 +241,7 @@ fn lowercase_and_white_space_match_the_standard_library_of_unicode_17() {
     // The pinned toolchain's standard library follows Unicode 17.0.0, the version of the one the reference is built
     // with: every lowercase mapping and White_Space agree. A toolchain on another version fails here first.
     assert_eq!(char::UNICODE_VERSION, (17, 0, 0));
-    for c in (0..=0x10_FFFF).filter_map(char::from_u32) {
+    for c in (0..=0x10_FFFF).step_by(CODE_POINT_STEP).filter_map(char::from_u32) {
         let std: Vec<char> = c.to_lowercase().collect();
         assert_eq!(unicode::lowercase(c).as_slice(), std.as_slice(), "U+{:04X}", c as u32);
         let white = unicode::class(c) & tables::CLASS_WHITE_SPACE != 0;
