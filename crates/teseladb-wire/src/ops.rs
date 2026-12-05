@@ -1293,6 +1293,10 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.inner.sql_searcher()
     }
 
+    fn sql_passage_models(&mut self) -> Option<Box<dyn teseladb_sql::table_chunks::PassageModels>> {
+        self.inner.sql_passage_models()
+    }
+
     fn sql_frames(&mut self) -> bool {
         self.inner.sql_frames()
     }

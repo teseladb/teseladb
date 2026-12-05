@@ -1184,6 +1184,11 @@ pub trait Backend {
     fn sql_searcher(&mut self) -> Option<Box<dyn teseladb_sql::table_search::TableSearcher>> {
         None
     }
+    /// The models `chunks()` of the native SQL counts its tokens with (026 FR-057): the one a call names, a `READY`
+    /// model of the catalog, or the default model. `None` by default: the statement refuses the function.
+    fn sql_passage_models(&mut self) -> Option<Box<dyn teseladb_sql::table_chunks::PassageModels>> {
+        None
+    }
     /// At most `examine` documents of `[start, end)` read as [`Backend::scan_matching`] reads them, except that a
     /// data block the storage keeps a column block for, with every field of `want`, comes whole as that block, its
     /// documents not decoded and `keep` not applied to them (025 FR-030, 010 FR-033). `None` when the backend gives

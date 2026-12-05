@@ -3024,6 +3024,18 @@ impl Backend for ServerBackend {
         Some(Box::new(teseladb_wire::commands::sql::scan::BackendRead(reader)))
     }
 
+    fn sql_passage_models(&mut self) -> Option<Box<dyn teseladb_sql::table_chunks::PassageModels>> {
+        // The catalog of models is read from core 0 at the statement's first `chunks()`, with a backend of the
+        // statement's own and the command's deadline (026 FR-057).
+        let mut catalog = ServerBackend::new(self.h.clone(), self.random());
+        catalog.max_until = self.max_until;
+        Some(Box::new(crate::sql_passages::NodePassages::new(Box::new(move || {
+            let models = catalog.embed_models().map(|v| v.models);
+            catalog.end_operation();
+            models
+        }))))
+    }
+
     fn sql_searcher(&mut self) -> Option<Box<dyn teseladb_sql::table_search::TableSearcher>> {
         // As the reader: a backend of the statement's own, at the command's mark until the node chooses the
         // statement's (`sql_run`), with its deadline, over the node's search indexes (026 FR-054, FR-055).

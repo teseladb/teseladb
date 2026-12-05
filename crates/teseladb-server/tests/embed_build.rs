@@ -348,6 +348,24 @@ fn an_auto_embed_index_is_built_over_the_collection_and_found_by_text() {
     insert(&mut c, vec![Document::new().with("_id", 6).with("t", "gato gato")]);
     // «gato gato» has the vector of «gato»: the two share the first place.
     assert_eq!(top_two(&found(&mut c, "whole", "gato")), [3, 6]);
+    // 026 FR-057: `chunks()` in SQL counts with the tokenizer of the model it names (40 tokens in windows of 16); the
+    // default model has no table in this binary yet (T061), and a name the catalog lacks is not found.
+    let sql = |c: &mut Client, model: &str| {
+        let q =
+            format!("SELECT count(*) AS n FROM chunks(repeat('gato ', 40), 'fixed', 16, 0{model})");
+        c.run("db", Document::new().with("sql", q).with("maxTimeMS", 20_000))
+    };
+    let r = sql(&mut c, &format!(", '{MODEL}'"));
+    let row = batch(&r, "firstBatch");
+    let Some(Value::Document(row)) = row.first() else { panic!("{r:?}") };
+    assert_eq!(long(row, "n"), 3, "{r:?}");
+    let code = |r: &Document| r.get("code").cloned();
+    let r = sql(&mut c, "");
+    let not_ready = teseladb_wire::error::EMBEDDING_MODEL_NOT_READY.code;
+    assert_eq!(code(&r), Some(Value::Int32(not_ready)), "{r:?}");
+    let r = sql(&mut c, ", 'acme/none'");
+    let not_found = teseladb_wire::error::EMBEDDING_MODEL_NOT_FOUND.code;
+    assert_eq!(code(&r), Some(Value::Int32(not_found)), "{r:?}");
     // After a restart the node makes its copy of the model again from the data directory and builds the index again.
     n.terminate();
     n.restart().unwrap();
