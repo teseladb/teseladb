@@ -1,29 +1,70 @@
 //! The node conformance cases of every operator in scope, run with the kernels of the CPU (026 T236, FR-128, SC-019).
 //!
-//! One test per operator: it runs the operator's cases (T049) with [`teseladb_infer_ops::cpu_kernels`] and fails
-//! with the operator's report unless every case the original passes on this platform passes. The report says how
-//! many cases pass and, for each one that fails, why; a case the original does not pass is annotated with its reason
-//! and does not decide the test. Until an operator has its kernel its test is red with the node's missing kernel. A
-//! family of kernels runs its own tests by name, `cargo test -p teseladb-infer-ops --test conformance <operator>`, and
-//! `-- --nocapture` prints the report of each operator that passes too.
+//! One test per operator, a ratchet over the ledger `tests/conformance-kernels.txt` of the operators whose cases
+//! pass. For a listed operator the test runs its cases (T049) with [`teseladb_infer_ops::cpu_kernels`] and fails with
+//! the operator's report unless every case the original passes on this platform passes. For an operator not listed it
+//! checks that the registry has no kernel of it, so that a kernel lands with its line in the ledger, and prints the
+//! operator's report. The report says how many cases pass and, for each one that fails, why; a case the original does
+//! not pass is annotated with its reason and does not decide the test. A family of kernels runs its own tests by name,
+//! `cargo test -p teseladb-infer-ops --test conformance <operator>`, and `-- --nocapture` prints every report.
 //!
 //! The cases are fetched with `scripts/fetch-pinned.sh scripts/conformance-cases.sha256`; the harness is in
-//! `support/`. The list of tests is checked against the operators of the cases, so none is left without its test.
+//! `support/`. The list of tests is checked against the operators of the cases, so none is left without its test, and
+//! the ledger against the list. Under Miri a listed operator runs its first case only and the others none.
 
 mod support;
 
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use support::{Case, CaseFailure, Suite, compare, platform, run_case};
 use teseladb_infer::exec::KernelRegistry;
+use teseladb_infer::onnx::normalize_domain;
 use teseladb_infer::tensor::{JobMemory, Tensor, TensorShape};
 
-/// Runs the cases of `operator` and fails with its report unless they pass.
+/// The ledger of the operators whose cases pass.
+const LEDGER: &str = include_str!("conformance-kernels.txt");
+
+/// The operators of the ledger, in its order: every line that is not empty or a comment.
+fn ledger() -> Vec<&'static str> {
+    LEDGER.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect()
+}
+
+/// The first versions of the kernels of standard operator `operator` in `registry`, each once.
+fn kernels_of(registry: &KernelRegistry, operator: &str) -> BTreeSet<i64> {
+    registry
+        .iter()
+        .map(|k| k.def())
+        .filter(|d| d.domain() == normalize_domain("") && d.op_name() == operator)
+        .map(|d| d.since_version().0)
+        .collect()
+}
+
+/// The kernels of the CPU, registered once for every test of the binary, as Miri runs them in a long time otherwise.
+fn cpu_kernels() -> &'static KernelRegistry {
+    static KERNELS: OnceLock<KernelRegistry> = OnceLock::new();
+    KERNELS
+        .get_or_init(|| teseladb_infer_ops::cpu_kernels().expect("the kernels of the CPU register"))
+}
+
+/// The test of `operator`: its cases pass when the ledger lists it, and it has no kernel when the ledger does not.
 fn conformance(operator: &str) {
-    let registry = teseladb_infer_ops::cpu_kernels().expect("the kernels of the CPU register");
-    let report = Suite::load().report(&registry, operator);
-    println!("{report}");
-    assert!(report.passes(), "{report}");
+    let registry = cpu_kernels();
+    if ledger().contains(&operator) {
+        let report = Suite::load().report(registry, operator);
+        println!("{report}");
+        assert!(report.passes(), "{report}");
+        return;
+    }
+    let kernels = kernels_of(registry, operator);
+    assert!(
+        kernels.is_empty(),
+        "{operator} has kernels from versions {kernels:?} and is not in tests/conformance-kernels.txt: add its line \
+         in the commit whose cases make it pass"
+    );
+    if !cfg!(miri) {
+        println!("{}", Suite::load().report(registry, operator));
+    }
 }
 
 macro_rules! operators {
@@ -61,6 +102,7 @@ operators! {
     bitwise_or => "BitwiseOr",
     bitwise_xor => "BitwiseXor",
     cast => "Cast",
+    cast_like => "CastLike",
     ceil => "Ceil",
     celu => "Celu",
     clip => "Clip",
@@ -195,6 +237,15 @@ fn every_operator_of_the_cases_has_its_test() {
 }
 
 #[test]
+fn the_ledger_names_operators_of_the_cases_once() {
+    let listed = ledger();
+    let unique: BTreeSet<&str> = listed.iter().copied().collect();
+    assert_eq!(unique.len(), listed.len(), "an operator twice in the ledger: {listed:?}");
+    let unknown: Vec<&str> = listed.iter().copied().filter(|o| !OPERATORS.contains(o)).collect();
+    assert!(unknown.is_empty(), "operators of the ledger without cases: {unknown:?}");
+}
+
+#[test]
 fn the_original_has_results_for_this_platform() {
     let suite = Suite::load();
     assert!(!suite.cases_of("Abs").is_empty(), "no case of Abs on {}", platform());
@@ -223,12 +274,17 @@ fn a_model_of_constants_alone_passes_with_no_kernel() {
 
 #[test]
 fn a_case_of_an_opset_the_executor_refuses_is_annotated_and_decides_nothing() {
+    // The three cases of Not are of opset 1; their copies at opset 7 (T049) decide the operator.
     let report = Suite::load().report(&KernelRegistry::new(), "Not");
-    assert_eq!((report.annotated.len(), report.required()), (report.cases, 0), "{report}");
     assert!(
-        report.annotated.iter().all(|a| a.here.as_deref().is_some_and(|h| h.starts_with("load: ")))
+        report.annotated.iter().all(|a| !a.case.ends_with("_opset7")
+            && a.here.as_deref().is_some_and(|h| h.starts_with("load: "))),
+        "{report}"
     );
-    assert!(!report.passes(), "{report}");
+    // Under Miri the report stops at the first case that decides: test_not_2d_opset7, after test_not_2d.
+    let counts = if cfg!(miri) { (1, 1) } else { (3, 3) };
+    assert_eq!((report.annotated.len(), report.required()), counts, "{report}");
+    assert!(report.failures.iter().all(|(case, _)| case.ends_with("_opset7")), "{report}");
 }
 
 fn floats(values: &[f32]) -> Tensor<'static> {
