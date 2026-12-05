@@ -4,6 +4,7 @@
 
 //! Table source
 
+use crate::expr::logical_plan::vector_search::VectorIndex;
 use crate::expr::{Expr, LogicalPlan};
 
 use crate::common::{Constraints, Result};
@@ -102,6 +103,12 @@ pub trait TableSource: Any {
     /// For example, a view may have a logical plan, but a CSV file does not.
     fn get_logical_plan(&'_ self) -> Option<Cow<'_, LogicalPlan>> {
         None
+    }
+
+    /// The table's vector indexes an order by a distance may search (026 FR-053): those that are `READY`. None by
+    /// default.
+    fn vector_indexes(&self) -> &[VectorIndex] {
+        &[]
     }
 }
 

@@ -8,7 +8,9 @@
 //! of `OPENJSON(..) WITH (..)`, which the node reads as table hints, and the hex, byte and raw string literals
 //! with their quote inside, which the node writes back with the quote doubled so the text reads as the same
 //! literal again (025 T216; the original writes the quote single and the text no longer parses as it was), and the
-//! bitwise not, which the node writes apart from its operand as 0.64.0 of the original does (025 T216).
+//! bitwise not, which the node writes apart from its operand as 0.64.0 of the original does (025 T216). The node's
+//! grammar is wider in one place: `<->` and `<#>`, the distance operators of vectors (026 FR-052), are operators the
+//! original does not read with the generic dialect.
 //!
 //! In a text and in an answer, `{NL}`, `{CR}` and `{TAB}` stand for those characters.
 

@@ -48,8 +48,10 @@ pub fn open_job(job: SqlJob, runner: &mut dyn Runner) -> Result<Opened, CommandE
     let mut tables = BTreeMap::new();
     for table in job.tables {
         let schema = table_schema(&table).map_err(|e| command_error(&e))?;
-        let source =
-            Rc::new(CollectionSource::new(table.name.clone(), schema, TableKind::Collection));
+        let source = Rc::new(
+            CollectionSource::new(table.name.clone(), schema, TableKind::Collection)
+                .with_vector_indexes(table.vector_indexes),
+        );
         catalog = catalog.with_source(table.name.clone(), Rc::clone(&source) as _);
         tables.insert(table.name, (source, table.data));
     }
@@ -99,24 +101,29 @@ pub fn open_job(job: SqlJob, runner: &mut dyn Runner) -> Result<Opened, CommandE
     }
     // The statement's answer and the time zone of its session, which its optimization and its execution keep, so
     // that a constant folded while planning and the same value computed while running are the same instant.
-    let (answer, time_zone) = match job.session {
+    // The session's variables after the statement also give the planner's options it is optimized with: the search
+    // of vector indexes (026 FR-053).
+    let mut config = catalog.config().clone();
+    let (answer, time_zone, options) = match job.session {
         Some(lsid) => {
             let vars = start()?;
             SESSIONS.with(|s| {
                 let mut s = s.borrow_mut();
                 let session = s.get_or_start(SessionKey::Logical(lsid), || vars);
                 let answer = session.run(statement, &catalog, &job.parameters);
-                (answer, session.vars().time_zone().to_owned())
+                let options = session.vars().planner_options(&mut config);
+                (answer, session.vars().time_zone().to_owned(), options)
             })
         }
         None => {
             let mut session = Session::new(start()?);
             let answer = session.run(statement, &catalog, &job.parameters);
-            (answer, session.vars().time_zone().to_owned())
+            let options = session.vars().planner_options(&mut config);
+            (answer, session.vars().time_zone().to_owned(), options)
         }
     };
     let answer = answer.map_err(|e| command_error(&e))?;
-    let mut config = catalog.config().clone();
+    options.map_err(|e| command_error(&e))?;
     config.set(TIME_ZONE_OPTION, &time_zone).map_err(|e| command_error(&e))?;
     let computed = |batch: Batch| Opened::Batches { schema: batch.schema(), batches: vec![batch] };
     let opened = match answer {

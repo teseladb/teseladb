@@ -711,6 +711,7 @@ brought	crates/teseladb-sqlplan/src/expr/logical_plan/mod.rs
 brought	crates/teseladb-sqlplan/src/expr/logical_plan/plan.rs
 brought	crates/teseladb-sqlplan/src/expr/logical_plan/statement.rs
 brought	crates/teseladb-sqlplan/src/expr/logical_plan/tree_node.rs
+own	crates/teseladb-sqlplan/src/expr/logical_plan/vector_search.rs
 brought	crates/teseladb-sqlplan/src/expr/mod.rs
 brought	crates/teseladb-sqlplan/src/expr/operation.rs
 brought	crates/teseladb-sqlplan/src/expr/partition_evaluator.rs
@@ -811,6 +812,8 @@ brought	crates/teseladb-sqlplan/src/optimizer/simplify_expressions/utils.rs
 brought	crates/teseladb-sqlplan/src/optimizer/single_distinct_to_groupby.rs
 brought	crates/teseladb-sqlplan/src/optimizer/unions_to_filter.rs
 brought	crates/teseladb-sqlplan/src/optimizer/utils.rs
+own	crates/teseladb-sqlplan/src/optimizer/vector_top_k.rs
+own	crates/teseladb-sqlplan/src/optimizer/vector_top_k/tests.rs
 brought	crates/teseladb-sqlplan/src/physical_common/datum.rs
 brought	crates/teseladb-sqlplan/src/physical_common/mod.rs
 brought	crates/teseladb-sqlplan/src/physical_common/physical_expr.rs
@@ -914,6 +917,7 @@ own	crates/teseladb-sqlexec/src/exchange/sender.rs
 own	crates/teseladb-sqlexec/src/expand.rs
 own	crates/teseladb-sqlexec/src/filter.rs
 own	crates/teseladb-sqlexec/src/fragment.rs
+own	crates/teseladb-sqlexec/src/fragment/vector.rs
 own	crates/teseladb-sqlexec/src/fragment_expr.rs
 own	crates/teseladb-sqlexec/src/fragment_mark.rs
 own	crates/teseladb-sqlexec/src/fragment_plan.rs
@@ -943,7 +947,9 @@ own	crates/teseladb-sqlexec/src/physical_planner/lower.rs
 own	crates/teseladb-sqlexec/src/physical_planner/lower/join.rs
 own	crates/teseladb-sqlexec/src/physical_planner/lower/limits.rs
 own	crates/teseladb-sqlexec/src/physical_planner/lower/orderings.rs
+own	crates/teseladb-sqlexec/src/physical_planner/lower/vector_search.rs
 own	crates/teseladb-sqlexec/src/physical_planner/mod.rs
+own	crates/teseladb-sqlexec/src/physical_planner/vector.rs
 own	crates/teseladb-sqlexec/src/project.rs
 own	crates/teseladb-sqlexec/src/remote_end.rs
 own	crates/teseladb-sqlexec/src/sort/keys.rs
@@ -959,6 +965,7 @@ own	crates/teseladb-sqlexec/src/subquery.rs
 own	crates/teseladb-sqlexec/src/topk.rs
 own	crates/teseladb-sqlexec/src/union.rs
 own	crates/teseladb-sqlexec/src/unnest.rs
+own	crates/teseladb-sqlexec/src/vector_search.rs
 own	crates/teseladb-sqlexec/src/window/frame.rs
 own	crates/teseladb-sqlexec/src/window/mod.rs
 own	crates/teseladb-sqlexec/src/window/operator.rs
@@ -981,6 +988,7 @@ own	crates/teseladb-sqlfn/src/scalar/kernels/engine.rs
 own	crates/teseladb-sqlfn/src/scalar/kernels/mod.rs
 own	crates/teseladb-sqlfn/src/scalar/vector/distance.rs
 own	crates/teseladb-sqlfn/src/scalar/vector/mod.rs
+own	crates/teseladb-sqlfn/src/scalar/vector/planner.rs
 own	crates/teseladb-sqlfn/src/scalar/vector/tests.rs
 own	crates/teseladb-sqlfn/src/table.rs
 own	crates/teseladb-sqlparse-derive/src/lib.rs

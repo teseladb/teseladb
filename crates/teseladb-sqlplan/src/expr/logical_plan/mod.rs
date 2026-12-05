@@ -12,6 +12,7 @@ pub mod information_schema;
 mod plan;
 mod statement;
 pub mod tree_node;
+pub mod vector_search;
 
 pub use builder::{
     LogicalPlanBuilder, LogicalPlanBuilderOptions, LogicalTableSource, UNNAMED_TABLE,

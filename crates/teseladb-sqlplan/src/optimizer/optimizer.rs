@@ -49,6 +49,7 @@ use crate::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use crate::optimizer::simplify_expressions::SimplifyExpressions;
 use crate::optimizer::single_distinct_to_groupby::SingleDistinctToGroupBy;
 use crate::optimizer::unions_to_filter::UnionsToFilter;
+use crate::optimizer::vector_top_k::VectorTopK;
 
 /// Transforms one [`LogicalPlan`] into another which computes the same results,
 /// but in a potentially more efficient way.
@@ -300,6 +301,10 @@ impl Optimizer {
             Rc::new(ExtractLeafExpressions::new()),
             Rc::new(PushDownLeafProjections::new()),
             Rc::new(OptimizeProjections::new()),
+            // Last, once the limits and the filters are where they go: an order by a vector distance with a limit
+            // searches the column's vector index (026 FR-053). A plan without an order with a limit costs it one
+            // walk that changes nothing.
+            Rc::new(VectorTopK::new()),
         ];
 
         Self::with_rules(rules)

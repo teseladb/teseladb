@@ -10,6 +10,9 @@ use teseladb_sqlplan::common::{Result, SqlError};
 
 use crate::error;
 
+mod vector;
+pub use vector::VectorSearchSpec;
+
 /// The version of the specification this node writes.
 pub const SPEC_VERSION: i32 = 1;
 
@@ -221,6 +224,8 @@ pub struct FragmentSpec {
     /// exactly at the statement's mark (`crate::statistics`); written only when set, so the specification of every
     /// other fragment is unchanged and a node of the version before, which does not read it, scans.
     pub statistics: bool,
+    /// The search of a vector index the fragment reads its range by (026 FR-053); written only when set.
+    pub vector: Option<Box<VectorSearchSpec>>,
 }
 
 pub(crate) fn bad(what: &str) -> SqlError {
@@ -629,6 +634,9 @@ impl FragmentSpec {
         if self.statistics {
             doc.push("statistics", true);
         }
+        if let Some(vector) = &self.vector {
+            doc.push("vector", vector.to_value());
+        }
         doc
     }
 
@@ -758,7 +766,12 @@ impl FragmentSpec {
                 }
             }
         };
+        let vector = doc
+            .get("vector")
+            .map(|value| VectorSearchSpec::from_value(value, &scan.columns).map(Box::new))
+            .transpose()?;
         Ok(Self {
+            vector,
             statement,
             scan,
             filter,
@@ -783,6 +796,10 @@ impl FragmentSpec {
         all.extend(self.filter.iter());
         all.extend(self.project.iter().map(|(_, expr)| expr));
         all.extend(self.out.keys.iter());
+        if let Some(vector) = &self.vector {
+            all.push(&vector.distance);
+            all.extend(vector.prefilter.iter());
+        }
         match &self.partial {
             Some(PartialSpec::Aggregate { group_by, aggregates, .. }) => {
                 all.extend(group_by.iter().map(|(_, key)| key));

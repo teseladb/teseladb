@@ -397,6 +397,7 @@ mod tests {
             batch_rows: 8192,
             client_batch_rows: None,
             statistics: false,
+            vector: None,
         };
         let partitions = [(0, 0), (0, 1)];
         assert_eq!(resolve_local(&spec, &partitions, (0, 1)), OutKind::Local(1));

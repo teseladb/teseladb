@@ -161,7 +161,10 @@ impl Dialect {
             | Token::ArrowAt
             | Token::HashMinus
             | Token::AtQuestion
-            | Token::AtAt => Ok(p!(PgOther)),
+            | Token::AtAt
+            // The distance operators of vectors (026 FR-052): another operator of the port.
+            | Token::LtDashGt
+            | Token::LtSharpGt => Ok(p!(PgOther)),
             _ => Ok(self.prec_unknown()),
         }
     }

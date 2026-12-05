@@ -8,6 +8,7 @@ use std::fmt;
 
 use teseladb_bson::{Document, Value};
 use teseladb_columns::datatypes::{DataType, Field, Fields, Schema};
+use teseladb_sqlplan::expr::logical_plan::vector_search::{VectorIndex, VectorSimilarity};
 
 use crate::infer::merged_type;
 use crate::types::{
@@ -159,6 +160,37 @@ pub fn index_vector_dimensions(definition: &Document) -> Vec<(String, i32)> {
             }
             let n = whole_number(field.get("numDimensions")?)?;
             Some((path.clone(), i32::try_from(n).ok().filter(|n| *n > 0)?))
+        })
+        .collect()
+}
+
+/// The searches the vector index `name` of `definition` offers the planner (026 FR-053): one per `vector` field, with
+/// its similarity, the paths of the index's `filter` fields, and whether it compares every vector
+/// (`indexingMethod: "flat"`). An `autoEmbed` field keeps its vectors out of the documents, so no column orders by it;
+/// a field with a similarity the planner does not know gives none.
+pub fn index_vector_searches(name: &str, definition: &Document) -> Vec<VectorIndex> {
+    let Some(Value::Array(fields)) = definition.get("fields") else { return Vec::new() };
+    let fields: Vec<&Document> = fields.iter().filter_map(Value::as_document).collect();
+    let text = |field: &Document, key: &str| match field.get(key) {
+        Some(Value::String(value)) => Some(value.clone()),
+        _ => None,
+    };
+    let filters: Vec<String> = fields
+        .iter()
+        .filter(|field| text(field, "type").as_deref() == Some("filter"))
+        .filter_map(|field| text(field, "path"))
+        .collect();
+    fields
+        .iter()
+        .filter(|field| text(field, "type").as_deref() == Some("vector"))
+        .filter_map(|field| {
+            Some(VectorIndex {
+                name: name.to_owned(),
+                path: text(field, "path")?,
+                similarity: VectorSimilarity::from_name(&text(field, "similarity")?)?,
+                filters: filters.clone(),
+                exact: text(field, "indexingMethod").as_deref() == Some("flat"),
+            })
         })
         .collect()
 }

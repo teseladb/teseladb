@@ -288,6 +288,15 @@ config_namespace! {
         /// branches share the same source and compatible wrapper nodes such as identical
         /// projections or aliases.
         pub enable_unions_to_filter: bool, default = false
+
+        /// When set to true, an `ORDER BY` a vector distance with a `LIMIT`, over a column whose vector index has
+        /// the distance's similarity, searches the index of each range (026 FR-053): the session's
+        /// `vector_index_scan`. When false, the order is computed exactly over every row.
+        pub vector_index_scan: bool, default = true
+
+        /// The candidates the search of each range takes for such an order, within the bounds of `numCandidates`;
+        /// 0 for ten times the rows it keeps: the session's `vector_candidates` (026 FR-053).
+        pub vector_candidates: usize, default = 0
     }
 }
 

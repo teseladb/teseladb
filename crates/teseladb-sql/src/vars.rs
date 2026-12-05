@@ -1,7 +1,8 @@
 //! The variables of a session (025 FR-077, data-model.md §2, contracts/bi-wire.md).
 //!
-//! Three variables have an effect: the default database of the names without one, the time zone of the session's
-//! values and the most time a statement may take. An option of the planner (`teseladb.<section>.<option>`) takes
+//! These variables have an effect: the default database of the names without one, the time zone of the session's
+//! values, the most time a statement may take, and the search of vector indexes (`vector_index_scan`,
+//! `vector_candidates` and `vector_read_at`, 026 FR-053). An option of the planner (`teseladb.<section>.<option>`) takes
 //! only a value of its type, refused in the original's words otherwise. Any other variable, such as those BI
 //! connectors set when they connect, is kept without an effect and `SHOW` gives it back. Names are not case sensitive. `RESET` takes a
 //! variable back to the value the session started with.
@@ -29,9 +30,35 @@ pub const DEFAULT_TIME_ZONE: &str = "UTC";
 /// The statement timeout of a session that set none: no limit.
 const DEFAULT_STATEMENT_TIMEOUT: &str = "0";
 
+/// Whether an `ORDER BY` a vector distance with a `LIMIT` searches the column's vector index (026 FR-053): `on` or
+/// `off`.
+pub const VECTOR_INDEX_SCAN: &str = "vector_index_scan";
+
+/// The candidates the search of each range takes for such an order (026 FR-053); `0`, the default, takes ten times
+/// the rows the order keeps, within the bounds of `numCandidates`.
+pub const VECTOR_CANDIDATES: &str = "vector_candidates";
+
+/// The mark a statement with a vector search reads at (026 FR-042, FR-053): `latest`, which waits for the embedding
+/// mark to reach the statement's, or `indexed`, the embedding mark.
+pub const VECTOR_READ_AT: &str = "vector_read_at";
+
+/// The values of [`VECTOR_READ_AT`].
+pub const VECTOR_READ_AT_VALUES: [&str; 2] = ["latest", "indexed"];
+
+/// The planner's options the vector variables are, each with its variable.
+const VECTOR_OPTIONS: [(&str, &str); 2] = [
+    (VECTOR_INDEX_SCAN, "teseladb.optimizer.vector_index_scan"),
+    (VECTOR_CANDIDATES, "teseladb.optimizer.vector_candidates"),
+];
+
 /// The variables with an effect, each with its default: [`Vars::all`] always lists them.
-const WITH_EFFECT: [(&str, &str); 2] =
-    [(STATEMENT_TIMEOUT, DEFAULT_STATEMENT_TIMEOUT), (TIME_ZONE, DEFAULT_TIME_ZONE)];
+const WITH_EFFECT: [(&str, &str); 5] = [
+    (STATEMENT_TIMEOUT, DEFAULT_STATEMENT_TIMEOUT),
+    (TIME_ZONE, DEFAULT_TIME_ZONE),
+    (VECTOR_CANDIDATES, "0"),
+    (VECTOR_INDEX_SCAN, "on"),
+    (VECTOR_READ_AT, "latest"),
+];
 
 /// The other names of the time zone: the protocol's, `SET TIME ZONE`'s and the planner's option.
 const TIME_ZONE_NAMES: [&str; 4] =
@@ -87,7 +114,23 @@ pub struct Vars {
 /// The name a variable is kept under: lower case, and one name for the time zone.
 pub fn canonical_name(name: &str) -> String {
     let lower = name.trim().to_lowercase();
-    if TIME_ZONE_NAMES.contains(&lower.as_str()) { TIME_ZONE.to_owned() } else { lower }
+    if TIME_ZONE_NAMES.contains(&lower.as_str()) {
+        return TIME_ZONE.to_owned();
+    }
+    match VECTOR_OPTIONS.iter().find(|(_, option)| *option == lower) {
+        Some((variable, _)) => (*variable).to_owned(),
+        None => lower,
+    }
+}
+
+/// The boolean of a value of [`VECTOR_INDEX_SCAN`], as the BI protocol writes one: `on`, `off`, `true` or `false`,
+/// in any case.
+fn switch(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" => Some(true),
+        "off" | "false" => Some(false),
+        _ => None,
+    }
 }
 
 /// The milliseconds of a time such as `0`, `1500`, `1500ms`, `30s`, `5min` or `1h` (a number alone is
@@ -132,6 +175,10 @@ fn check(name: &str, value: &str) -> Result<(), VarError> {
     match name {
         TIME_ZONE => Tz::from_str(value).map(drop).map_err(|_| refused()),
         STATEMENT_TIMEOUT => parse_duration_ms(value).map(drop).ok_or_else(refused),
+        VECTOR_INDEX_SCAN => switch(value).map(drop).ok_or_else(refused),
+        VECTOR_CANDIDATES => value.trim().parse::<usize>().map(drop).map_err(|_| refused()),
+        VECTOR_READ_AT if VECTOR_READ_AT_VALUES.contains(&value.trim()) => Ok(()),
+        VECTOR_READ_AT => Err(refused()),
         DATABASE if value.is_empty() => Err(refused()),
         _ if is_planner_option(name) => {
             ConfigOptions::default().set(name, value).map_err(VarError::Option)
@@ -213,6 +260,24 @@ impl Vars {
     /// The most milliseconds a statement may take, `None` for no limit.
     pub fn statement_timeout_ms(&self) -> Option<u64> {
         self.values.get(STATEMENT_TIMEOUT).and_then(|v| parse_duration_ms(v)).filter(|ms| *ms > 0)
+    }
+
+    /// Gives `options`, the planner's options of a statement of the session, what its variables set of them: the
+    /// search of vector indexes and its candidates (026 FR-053).
+    ///
+    /// # Errors
+    ///
+    /// None for values [`Vars::set`] took; an option the planner refuses otherwise.
+    pub fn planner_options(&self, options: &mut ConfigOptions) -> Result<(), SqlError> {
+        for (variable, option) in VECTOR_OPTIONS {
+            let Some(value) = self.values.get(variable) else { continue };
+            let value = match switch(value) {
+                Some(on) if variable == VECTOR_INDEX_SCAN => on.to_string(),
+                _ => value.trim().to_owned(),
+            };
+            options.set(option, &value)?;
+        }
+        Ok(())
     }
 }
 

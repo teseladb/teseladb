@@ -1076,7 +1076,7 @@ SELECT a !	ERR	sql parser error: No infix parser for token ExclamationMark at Li
 SELECT a !=	ERR	sql parser error: Expected: an expression, found: EOF
 SELECT a <	ERR	sql parser error: Expected: an expression, found: EOF
 SELECT a <=	ERR	sql parser error: Expected: an expression, found: EOF
-SELECT a <-> b	ERR	sql parser error: Expected: an expression, found: -> at Line: 1, Column: 11
+SELECT a <-> b	OWN-OK	SELECT a <-> b
 SELECT a <<= b	ERR	sql parser error: Expected: an expression, found: = at Line: 1, Column: 12
 SELECT a >>= b	ERR	sql parser error: Expected: an expression, found: = at Line: 1, Column: 12
 SELECT a -|- b	ERR	sql parser error: Expected: an expression, found: | at Line: 1, Column: 11

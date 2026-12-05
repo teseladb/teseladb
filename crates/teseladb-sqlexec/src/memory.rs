@@ -15,9 +15,11 @@ use teseladb_sqlparse::parser::Parser;
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result, SqlError, TableReference};
 use teseladb_sqlplan::expr::logical_plan::builder::table_source;
+use teseladb_sqlplan::expr::logical_plan::vector_search::VectorIndex;
 use teseladb_sqlplan::expr::planner::{ContextProvider, ExprPlanner, TypePlanner};
 use teseladb_sqlplan::expr::{
-    AggregateUDF, HigherOrderUDF, LogicalPlan, ScalarUDF, TableSource, WindowUDF,
+    AggregateUDF, Expr, HigherOrderUDF, LogicalPlan, ScalarUDF, TableProviderFilterPushDown,
+    TableSource, WindowUDF,
 };
 use teseladb_sqlplan::optimizer::evaluator::set_physical_expr_creator;
 use teseladb_sqlplan::optimizer::{Analyzer, Optimizer, OptimizerConfig, OptimizerContext};
@@ -26,10 +28,11 @@ use teseladb_sqlplan::sql::planner::SqlToRel;
 use crate::budget::Budget;
 use crate::driver::{Driver, StepStats};
 use crate::operator::{Batch, FunctionEnv, Operator, StatementEnv};
-use crate::physical_expr::create_physical_expr;
+use crate::physical_expr::{conjunction_opt, create_physical_expr};
 use crate::physical_planner::{PhysicalPlan, ScanFactory, ScanSpec, create_physical_plan};
 use crate::source::BatchSource;
 use crate::stage::RangeInfo;
+use crate::vector_search::nearest;
 
 /// The tables of a statement, their rows and the functions of the node.
 pub struct MemoryCatalogue {
@@ -40,6 +43,31 @@ pub struct MemoryCatalogue {
     windows: HashMap<String, Rc<WindowUDF>>,
     planners: Vec<Rc<dyn ExprPlanner>>,
     options: ConfigOptions,
+    /// The vector indexes of each table (026 FR-053).
+    vectors: HashMap<String, Vec<VectorIndex>>,
+}
+
+/// A table that describes its vector indexes, and is read as the filters its scan is given say.
+struct IndexedSource {
+    schema: SchemaRef,
+    indexes: Vec<VectorIndex>,
+}
+
+impl TableSource for IndexedSource {
+    fn schema(&self) -> SchemaRef {
+        Rc::clone(&self.schema)
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> Result<Vec<TableProviderFilterPushDown>> {
+        Ok(vec![TableProviderFilterPushDown::Exact; filters.len()])
+    }
+
+    fn vector_indexes(&self) -> &[VectorIndex] {
+        &self.indexes
+    }
 }
 
 impl std::fmt::Debug for MemoryCatalogue {
@@ -51,12 +79,14 @@ impl std::fmt::Debug for MemoryCatalogue {
 }
 
 /// The planners of expressions of the node, in the original's order: `count(*)`, field access, operators of lists,
-/// dates, strings, aggregates and windows.
+/// dates, strings, aggregates and windows; after the operators of lists, the distance operators of vectors (026
+/// FR-052).
 fn expr_planners() -> Vec<Rc<dyn ExprPlanner>> {
-    use teseladb_sqlfn::scalar::{core, datetime, nested, unicode};
+    use teseladb_sqlfn::scalar::{core, datetime, nested, unicode, vector};
     vec![
         Rc::new(core::planner::CoreFunctionPlanner::default()),
         Rc::new(nested::planner::NestedFunctionPlanner),
+        Rc::new(vector::planner::VectorOperatorPlanner),
         Rc::new(nested::planner::FieldAccessPlanner),
         Rc::new(datetime::planner::DatetimeFunctionPlanner),
         Rc::new(unicode::planner::UnicodeFunctionPlanner),
@@ -130,7 +160,20 @@ impl MemoryCatalogue {
             windows,
             planners: expr_planners(),
             options: ConfigOptions::default(),
+            vectors: <HashMap<_, _>>::default(),
         }
+    }
+
+    /// The same catalogue with the vector index `index` on table `table` (026 FR-053).
+    pub fn with_vector_index(mut self, table: &str, index: VectorIndex) -> Self {
+        self.vectors.entry(table.to_owned()).or_default().push(index);
+        self
+    }
+
+    /// The same catalogue planning and optimizing with `options`, as a session's variables give them.
+    pub fn with_options(mut self, options: ConfigOptions) -> Self {
+        self.options = options;
+        self
     }
 
     /// The same catalogue with the table `name` of `schema` and `batches`, spread over `ranges`.
@@ -160,7 +203,11 @@ impl MemoryCatalogue {
             .into_iter()
             .next()
             .ok_or_else(|| SqlError::Plan("no statement".into()))?;
-        let mut config = OptimizerContext::new().with_skip_failing_rules(false);
+        // The catalogue's options, with the original's optimizer default of filtering null join keys.
+        let mut optimizing = self.options.clone();
+        optimizing.optimizer.filter_null_join_keys = true;
+        let mut config = OptimizerContext::new_with_config_options(Rc::new(optimizing))
+            .with_skip_failing_rules(false);
         let plan = match functions {
             Some(functions) => {
                 config = config.with_query_execution_start_time(functions.instant());
@@ -237,16 +284,30 @@ impl ScanFactory for Scans<'_> {
                 )?),
             })
             .collect::<Result<Vec<_>>>()?;
+        // A scan that searches a vector index reads, in memory, the rows an exact search finds.
+        let batches = match &spec.vector {
+            Some(search) => {
+                let prefilter = conjunction_opt(search.prefilter.iter().cloned());
+                nearest(&batches, &spec.schema, prefilter.as_ref(), &search.distance, search.k)?
+            }
+            None => batches,
+        };
         Ok(Box::new(BatchSource::new(Rc::clone(&spec.schema), batches)))
     }
 }
 
 impl ContextProvider for MemoryCatalogue {
     fn get_table_source(&self, name: TableReference) -> Result<Rc<dyn TableSource>> {
-        self.tables
+        let (schema, _, _) = self
+            .tables
             .get(name.table())
-            .map(|(schema, _, _)| table_source(schema.as_ref()))
-            .ok_or_else(|| SqlError::Plan(format!("table '{name}' not found")))
+            .ok_or_else(|| SqlError::Plan(format!("table '{name}' not found")))?;
+        Ok(match self.vectors.get(name.table()) {
+            Some(indexes) => {
+                Rc::new(IndexedSource { schema: Rc::clone(schema), indexes: indexes.clone() })
+            }
+            None => table_source(schema.as_ref()),
+        })
     }
 
     fn get_function_meta(&self, name: &str) -> Option<Rc<ScalarUDF>> {
@@ -434,6 +495,7 @@ mod tests {
             filters: vec![],
             fetch: None,
             ranges: vec![],
+            vector: None,
         };
         let Err(err) = Scans(&catalogue).scan(&spec) else {
             panic!("a scan of a missing table");

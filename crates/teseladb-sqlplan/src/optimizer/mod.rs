@@ -49,6 +49,7 @@ pub mod simplify_expressions;
 pub mod single_distinct_to_groupby;
 pub mod unions_to_filter;
 pub mod utils;
+pub mod vector_top_k;
 
 /// What the tests of the rules share. Test code, kept under `tests/`.
 #[cfg(test)]
