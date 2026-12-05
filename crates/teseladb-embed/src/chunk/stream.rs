@@ -9,6 +9,7 @@
 use super::fixed::{Atom, Packer, Span, unit_end};
 use super::sentence::{Groups, Unit};
 use super::sentences::next_break;
+use super::structure::BlockReader;
 use super::{ChunkConfig, MAX_PASSAGES_PER_DOCUMENT, Passage, Strategy, TokenCounter};
 
 /// The most bytes read to find the end of a sentence; a longer sentence goes on in the next piece, which starts
@@ -39,7 +40,12 @@ pub struct Chunker<'t> {
     text: &'t str,
     strategy: Strategy,
     pos: usize,
-    /// End of the sentence in progress, and whether the next unit starts one.
+    /// The blocks of `structure`.
+    blocks: Option<BlockReader>,
+    /// The block in progress (the whole text without `structure`), and whether it is a heading.
+    block: Piece,
+    heading: bool,
+    /// The sentence in progress.
     sentence: Piece,
     groups: Groups,
     packer: Packer,
@@ -61,12 +67,16 @@ impl<'t> Chunker<'t> {
     /// A chunker over `text` with `config`.
     pub fn new(text: &'t str, config: &ChunkConfig) -> Self {
         let sentences = config.strategy != Strategy::Fixed;
+        let structure = config.strategy == Strategy::Structure;
         Self {
             text,
             strategy: config.strategy,
             pos: 0,
+            blocks: structure.then(|| BlockReader::new(config.format)),
+            block: Piece::default(),
+            heading: false,
             sentence: Piece::default(),
-            groups: Groups::new(config.max_tokens, sentences, false),
+            groups: Groups::new(config.max_tokens, sentences, structure),
             packer: Packer::new(config.max_tokens, config.overlap_tokens),
             emitted: 0,
             dropped: 0,
@@ -96,7 +106,20 @@ impl<'t> Chunker<'t> {
         budget: usize,
         emit: &mut impl FnMut(Passage),
     ) -> ChunkProgress {
-        let Self { text, strategy, pos, sentence, groups, packer, emitted, dropped, done } = self;
+        let Self {
+            text,
+            strategy,
+            pos,
+            blocks,
+            block,
+            heading,
+            sentence,
+            groups,
+            packer,
+            emitted,
+            dropped,
+            done,
+        } = self;
         let mut out = |span: Span| {
             if *emitted < MAX_PASSAGES_PER_DOCUMENT {
                 emit(Passage { ordinal: *emitted as u32, start: span.start, end: span.end });
@@ -119,15 +142,27 @@ impl<'t> Chunker<'t> {
         let mut to_packer = |atom: Atom| packer.push(atom, &mut out);
         let sentences = *strategy != Strategy::Fixed;
         while *pos < text.len() && *pos < stop {
+            if *pos >= block.end {
+                let first = !block.cut;
+                *block = match blocks {
+                    Some(reader) => {
+                        let b = reader.next(text, *pos);
+                        *heading = b.heading && first;
+                        Piece { end: b.end, first, cut: b.continues }
+                    }
+                    None => Piece { end: text.len(), first: true, cut: false },
+                };
+            }
             if *pos >= sentence.end {
-                let first = !sentence.cut;
-                *sentence = Piece { first, ..next_sentence(text, *pos, text.len(), sentences) };
+                let first = block.first || !sentence.cut;
+                *sentence = Piece { first, ..next_sentence(text, *pos, block.end, sentences) };
             }
             let end = unit_end(text, *pos, sentence.end);
             let tokens = counter.count(&text[*pos..end]);
-            let atom = Atom { start: *pos, end, tokens, hard: false };
-            let unit = Unit { atom, sentence_start: sentence.first, block_start: false };
+            let atom = Atom { start: *pos, end, tokens, hard: block.first && *heading };
+            let unit = Unit { atom, sentence_start: sentence.first, block_start: block.first };
             sentence.first = false;
+            block.first = false;
             groups.push(unit, &mut to_packer);
             *pos = end;
         }

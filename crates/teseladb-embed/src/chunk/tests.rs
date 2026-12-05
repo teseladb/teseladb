@@ -346,6 +346,19 @@ fn blocks_nested_past_64_levels_are_text_of_the_level_64_block() {
 }
 
 #[test]
+fn a_block_past_the_scan_comes_in_pieces_that_go_on() {
+    let paragraph = "palabra ".repeat(structure::BLOCK_SCAN_BYTES / 8 + 100);
+    let text = format!("# T\n{paragraph}\n\n## U\n");
+    let got = blocks(&text, Format::Markdown);
+    assert_eq!(got.len(), 4);
+    assert!(got[0].heading && !got[0].continues);
+    assert!(!got[1].heading && got[1].continues && !got[2].continues);
+    assert!(got[3].heading);
+    let passages = chunk(&text, &structure(Format::Markdown, 256));
+    assert!(text[passages.last().unwrap().start..].starts_with("## U"));
+}
+
+#[test]
 fn each_format_reads_its_own_markup() {
     let text = "# Uno\n\n<h2>Dos</h2>\n\n<p>Tres</p>\n";
     let markdown: Vec<Block> = blocks(text, Format::Markdown);
