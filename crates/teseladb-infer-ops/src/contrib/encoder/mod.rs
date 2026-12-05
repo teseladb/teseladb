@@ -27,6 +27,7 @@ fn def(op: &'static str, types: &[DataType]) -> KernelDef {
 pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError> {
     attention::register(registry)?;
     embed_layer_norm::register(registry)?;
+    group_query_attention::register(registry)?;
     linear_attention::register(registry)?;
     mrotary_embedding::register(registry)?;
     multihead_attention::register(registry)?;
@@ -39,6 +40,7 @@ mod attention;
 mod attention_base;
 mod attention_cpu_base;
 mod embed_layer_norm;
+mod group_query_attention;
 mod linear_attention;
 mod mrotary_embedding;
 mod multihead_attention;
@@ -51,6 +53,8 @@ mod skip_layer_norm;
 mod attention_tests;
 #[cfg(test)]
 mod embed_layer_norm_tests;
+#[cfg(test)]
+mod group_query_attention_tests;
 #[cfg(test)]
 mod linear_attention_tests;
 #[cfg(test)]

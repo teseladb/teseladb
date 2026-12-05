@@ -420,6 +420,12 @@ impl OpTester {
 
     /// Runs the node and fails unless every output it produces is the expected one.
     pub(crate) fn run(&mut self) {
+        self.run_and_fetch();
+    }
+
+    /// Runs the node as [`OpTester::run`] does and gives the outputs it produced, as the original's `Run` followed
+    /// by `GetFetches`; a left-out output is `None`.
+    pub(crate) fn run_and_fetch(&mut self) -> Vec<Option<Tensor<'static>>> {
         let label = format!("{} at opset {}", self.op_type, self.version);
         let got = self.produced().unwrap_or_else(|e| panic!("{label}: {e}"));
         assert_eq!(got.len(), self.outputs.len(), "{label}: number of outputs");
@@ -434,6 +440,7 @@ impl OpTester {
                 panic!("{label}: output {i}: {e}");
             }
         }
+        got
     }
 
     /// Runs the node as the original's `Run(expect_result, expected_failure)`.
