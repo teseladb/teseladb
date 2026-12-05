@@ -6,6 +6,7 @@
 
 mod analyzers;
 mod auto_embed;
+mod chunking;
 mod fields;
 mod vector;
 
@@ -16,7 +17,14 @@ pub use auto_embed::{
     AutoEmbedField, AutoEmbedForm, CatalogModel, EmbedContext, MODALITY_TEXT, ModelKind,
     ModelLevel, ModelState, Quantization, TYPE_AUTO_EMBED, TYPE_AUTO_EMBED_VECTOR, TYPE_TEXT,
 };
+pub use chunking::{Chunking, pin_chunker_version};
 pub use fields::{Dynamic, FieldMapping, Mapping, StringField};
+/// The names a `chunking` takes and the chunker version this binary pins, for the crates that
+/// check definitions without the chunker.
+pub use teseladb_embed::chunk::{
+    CHUNKER_VERSION, FORMAT_HTML, FORMAT_MARKDOWN, STRATEGY_ARRAY, STRATEGY_FIXED,
+    STRATEGY_SENTENCE, STRATEGY_STRUCTURE,
+};
 pub use vector::{VectorDefinition, VectorField};
 
 use crate::analysis::analyzer::Analyzer;

@@ -123,12 +123,13 @@ pub fn check_view_stages(stages: &[Vec<u8>]) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// The definition kept in the catalog: `definition` with the view it was created on.
+/// The definition kept in the catalog: `definition` with this node's chunker version pinned in
+/// each `chunking` that names none (026 FR-017) and the view it was created on.
 fn stored_definition(
     definition: &Document,
     view: Option<&IndexView>,
 ) -> Result<Vec<u8>, CommandError> {
-    let mut d = definition.clone();
+    let mut d = teseladb_search::definition::pin_chunker_version(definition);
     if let Some(v) = view {
         let stages = v
             .stages
@@ -467,9 +468,10 @@ pub fn create<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
     let mut new = Vec::new();
     for w in all {
         let bytes = stored_definition(&w.definition, t.view.as_ref())?;
-        let same = |e: &SearchIndexEntry| {
-            split_definition(&e.definition).is_ok_and(|(d, _)| d == w.definition)
-        };
+        // The definition as it would be stored: the same one with the chunker version pinned.
+        let pinned = teseladb_search::definition::pin_chunker_version(&w.definition);
+        let same =
+            |e: &SearchIndexEntry| split_definition(&e.definition).is_ok_and(|(d, _)| d == pinned);
         match existing.iter().find(|e| e.name == w.name) {
             Some(e) if same(e) => created.push((e.id, w.name)),
             Some(_) => {

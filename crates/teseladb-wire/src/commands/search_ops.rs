@@ -1622,6 +1622,7 @@ mod tests {
             state: ModelState::Ready,
             dimensions: 2,
             matryoshka_dimensions: Vec::new(),
+            max_tokens: None,
         }];
         let ctx = EmbedContext { models: &models, ..EmbedContext::NONE };
         let raw = Document::new().with("fields", Value::Array(vec![Value::Document(auto)]));

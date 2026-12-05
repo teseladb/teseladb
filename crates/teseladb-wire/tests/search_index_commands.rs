@@ -1380,8 +1380,12 @@ fn catalog_model(
         state,
         dimensions: MODEL_DIMENSIONS,
         matryoshka_dimensions: vec![64],
+        max_tokens: Some(MODEL_MAX_TOKENS),
     }
 }
+
+/// The maximum length of the fake catalog's models.
+const MODEL_MAX_TOKENS: usize = 512;
 
 /// A node whose catalog has a static model, a ready encoder, an encoder still registering and a
 /// cross-encoder, with inference threads when `threads`, and no provider.
@@ -1556,6 +1560,41 @@ fn update_checks_auto_embed_fields_against_the_catalog() {
         (BAD_VALUE, format!("embedding model not found: {not_found}"))
     );
     assert_eq!(update(&mut m, PROVIDER_MODEL_GEN4), Document::new().with("ok", 1.0));
+}
+
+/// 026 FR-017, FR-022, FR-030 (T129): `chunking` past the model's length is refused with
+/// `BadValue` when creating and when updating, and the stored definition pins the chunker version,
+/// with which the same definition still gives back the same index.
+#[test]
+fn chunking_is_checked_and_the_stored_definition_pins_the_chunker_version() {
+    use teseladb_search::definition::{CHUNKER_VERSION, STRATEGY_FIXED};
+    let mut m = with_catalog(false);
+    let chunked = |max: i32| {
+        let c = Document::new().with("strategy", STRATEGY_FIXED).with("maxTokens", max);
+        auto_embed_field("t", MODEL_STATIC_MULTILINGUAL_1).with("chunking", c)
+    };
+    let r = create(&mut m, "c", vec![vector_index("long", vec![chunked(600)])]);
+    let msg =
+        format!("chunking of t: maxTokens must be between 16 and {MODEL_MAX_TOKENS}, not 600");
+    assert_eq!(error(&r), (BAD_VALUE, msg.clone()));
+    let spec = vector_index("p", vec![chunked(100)]);
+    let r = create(&mut m, "c", vec![spec.clone()]);
+    let id = id_of(&r, 0);
+    assert_eq!(id_of(&create(&mut m, "c", vec![spec]), 0), id, "the same definition again");
+    let listed = batch(&list(&mut m, &[("name", "p".into())]));
+    let Value::Array(fields) = field(&listed[0], "latestDefinition.fields") else { panic!() };
+    let Value::Document(first) = &fields[0] else { panic!() };
+    let version = i32::try_from(CHUNKER_VERSION).expect("small");
+    let want = Document::new()
+        .with("strategy", STRATEGY_FIXED)
+        .with("maxTokens", 100)
+        .with("version", version);
+    assert_eq!(first.get("chunking"), Some(&Value::Document(want)));
+    let update = Document::new()
+        .with("updateSearchIndex", "c")
+        .with("name", "p")
+        .with("definition", Document::new().with("fields", arr(vec![chunked(600)])));
+    assert_eq!(error(&m.run(DB, update)), (BAD_VALUE, msg));
 }
 
 /// What an index of `name` pins in the fake catalog: version 1, a SHA-256 of `seed`, tokenizer
