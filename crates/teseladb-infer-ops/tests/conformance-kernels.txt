@@ -94,4 +94,5 @@ Size
 Split
 Squeeze
 Transpose
+Trilu
 Unsqueeze

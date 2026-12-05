@@ -254,6 +254,7 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
     constant_of_shape::register(registry)?;
     eye_like::register(registry)?;
     transpose::register(registry)?;
+    trilu::register(registry)?;
     Ok(())
 }
 
@@ -262,6 +263,7 @@ mod constant_of_shape;
 mod eye_like;
 mod reshape;
 mod transpose;
+mod trilu;
 
 #[cfg(test)]
 mod concat_split_tests;
@@ -275,3 +277,5 @@ mod reshape_tests;
 mod tests;
 #[cfg(test)]
 mod transpose_tests;
+#[cfg(test)]
+mod trilu_tests;
