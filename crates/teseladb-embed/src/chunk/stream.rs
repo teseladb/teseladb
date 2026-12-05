@@ -49,6 +49,8 @@ pub struct Chunker<'t> {
     sentence: Piece,
     groups: Groups,
     packer: Packer,
+    /// The most passages emitted.
+    cap: usize,
     emitted: usize,
     dropped: usize,
     done: bool,
@@ -64,8 +66,14 @@ struct Piece {
 }
 
 impl<'t> Chunker<'t> {
-    /// A chunker over `text` with `config`.
+    /// A chunker over `text` with `config` and the cap of passages per document.
     pub fn new(text: &'t str, config: &ChunkConfig) -> Self {
+        Self::with_cap(text, config, MAX_PASSAGES_PER_DOCUMENT)
+    }
+
+    /// A chunker that emits at most `cap` passages, such as what is left of an index's `maxPassagesPerIndex` when
+    /// that is below the cap per document.
+    pub fn with_cap(text: &'t str, config: &ChunkConfig, cap: usize) -> Self {
         let sentences = config.strategy != Strategy::Fixed;
         let structure = config.strategy == Strategy::Structure;
         Self {
@@ -78,10 +86,16 @@ impl<'t> Chunker<'t> {
             sentence: Piece::default(),
             groups: Groups::new(config.max_tokens, sentences, structure),
             packer: Packer::new(config.max_tokens, config.overlap_tokens),
+            cap: cap.min(MAX_PASSAGES_PER_DOCUMENT),
             emitted: 0,
             dropped: 0,
             done: false,
         }
+    }
+
+    /// The byte of the text the next step reads from.
+    pub fn position(&self) -> usize {
+        self.pos
     }
 
     /// Passages emitted so far.
@@ -116,12 +130,13 @@ impl<'t> Chunker<'t> {
             sentence,
             groups,
             packer,
+            cap,
             emitted,
             dropped,
             done,
         } = self;
         let mut out = |span: Span| {
-            if *emitted < MAX_PASSAGES_PER_DOCUMENT {
+            if *emitted < *cap {
                 emit(Passage { ordinal: *emitted as u32, start: span.start, end: span.end });
                 *emitted += 1;
             } else {
@@ -186,6 +201,9 @@ fn next_sentence(text: &str, from: usize, limit: usize, sentences: bool) -> Piec
     let end = next_break(&text[..scan], from);
     Piece { end, first: true, cut: end == scan && scan < limit }
 }
+
+#[cfg(test)]
+mod tests;
 
 /// The passages of the whole of `text`.
 pub fn chunk_text(text: &str, config: &ChunkConfig, counter: &mut impl TokenCounter) -> Chunked {

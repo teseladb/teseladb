@@ -2,7 +2,8 @@
 //! `maxTokens − overlapTokens`.
 //!
 //! The text is read in units: the white space at the start of a span, a word and the white space after it, the word
-//! cut on a grapheme cluster once it passes [`UNIT_BYTES`]. The tokenizer counts the tokens of each unit, so a window
+//! cut on a grapheme cluster once it passes [`UNIT_BYTES`] and the unit at about twice that, so a run of white space
+//! is read in units too. The tokenizer counts the tokens of each unit, so a window
 //! ends where a unit ends and the offsets of a passage are those of its first and last units: always on character
 //! boundaries, and the passages of a text tile it with no gap. [`Packer`] fills a window with atoms (units here,
 //! whole sentences or blocks in the other strategies) while their tokens fit, emits it, and starts the next one with
@@ -43,7 +44,7 @@ pub(crate) struct Span {
 /// The end of the unit that starts at `from`, within `text[..limit]` (`from < limit`, both boundaries).
 pub(crate) fn unit_end(text: &str, from: usize, limit: usize) -> usize {
     let s = &text[..limit];
-    let word = skip_white(s, from);
+    let word = skip_white(s, from, UNIT_BYTES);
     let mut at = word;
     while let Some(c) = s[at..].chars().next() {
         if c.is_whitespace() {
@@ -59,11 +60,19 @@ pub(crate) fn unit_end(text: &str, from: usize, limit: usize) -> usize {
         }
         at = next;
     }
-    skip_white(s, at)
+    skip_white(s, at, (2 * UNIT_BYTES).saturating_sub(at - from))
 }
 
-fn skip_white(s: &str, from: usize) -> usize {
-    s[from..].find(|c: char| !c.is_whitespace()).map_or(s.len(), |i| from + i)
+/// The end of the white space at `from`, at most `most` bytes of it (and the character that crosses that).
+fn skip_white(s: &str, from: usize, most: usize) -> usize {
+    let mut at = from;
+    for c in s[from..].chars() {
+        if !c.is_whitespace() || at - from >= most {
+            break;
+        }
+        at += c.len_utf8();
+    }
+    at
 }
 
 /// Windows of at most `max` tokens, each sharing up to `overlap` tokens of whole atoms with the one before.
