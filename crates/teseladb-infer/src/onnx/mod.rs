@@ -37,7 +37,7 @@ pub use external::{ExternalFiles, ExternalRefusal, NoExternalFiles};
 pub use order::topological_order;
 pub use proto::{
     Attribute, AttributeKind, AttributeValue, DimProto, ElemType, Function, Graph, Model, Node,
-    OpsetId, TensorProto, TypeInfo, ValueInfo,
+    OpsetId, TensorProto, TypeInfo, ValueInfo, read_tensor,
 };
 
 use teseladb_names::{

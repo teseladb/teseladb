@@ -9,7 +9,7 @@
 
 use std::borrow::Cow;
 
-use super::external::ExternalFiles;
+use super::external::{ExternalFiles, NoExternalFiles};
 use super::tensor_proto;
 use super::wire::{Reader, Repeated};
 use super::{Limits, OnnxError};
@@ -418,6 +418,20 @@ fn once<T>(
         return Err(OnnxError::DuplicateField { message, field });
     }
     Ok(())
+}
+
+/// Reads a tensor written alone in a file, as the format's test data writes the inputs and outputs of a case: its data
+/// inside the file, with the same checks as a weight of a model.
+///
+/// # Errors
+///
+/// [`OnnxError`] for a tensor the reader refuses, its data in another file included.
+pub fn read_tensor<'a>(bytes: &'a [u8], limits: &Limits) -> Result<TensorProto<'a>, OnnxError> {
+    if bytes.len() > limits.max_bytes {
+        return Err(OnnxError::TooLarge { len: bytes.len(), limit: limits.max_bytes });
+    }
+    let mut ctx = Ctx { limits, files: &NoExternalFiles, nodes: 0, tensors: 0 };
+    tensor_proto::parse_tensor(bytes, &mut ctx, 0)
 }
 
 /// Reads a model.

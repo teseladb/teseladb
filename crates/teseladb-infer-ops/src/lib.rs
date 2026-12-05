@@ -25,3 +25,16 @@ pub mod quantization;
 pub mod reduction;
 pub mod rnn;
 pub mod tensor;
+
+use teseladb_infer::exec::{KernelRegistry, KernelRegistryError};
+
+/// The kernels of the CPU, every family's, in one registry: the one a prepared model finds its kernels in, as the
+/// original's CPU provider registers its kernels (026 FR-117). Each family adds its kernels here as it is written; the
+/// conformance cases (`tests/conformance.rs`) run with this registry.
+///
+/// # Errors
+///
+/// [`KernelRegistryError::Conflict`] for two kernels that cannot be told apart.
+pub fn cpu_kernels() -> Result<KernelRegistry, KernelRegistryError> {
+    Ok(KernelRegistry::new())
+}

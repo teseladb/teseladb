@@ -1,0 +1,281 @@
+//! The node conformance cases of every operator in scope, run with the kernels of the CPU (026 T236, FR-128, SC-019).
+//!
+//! One test per operator: it runs the operator's cases (T049) with [`teseladb_infer_ops::cpu_kernels`] and fails
+//! with the operator's report unless every case the original passes on this platform passes. The report says how
+//! many cases pass and, for each one that fails, why; a case the original does not pass is annotated with its reason
+//! and does not decide the test. Until an operator has its kernel its test is red with the node's missing kernel. A
+//! family of kernels runs its own tests by name, `cargo test -p teseladb-infer-ops --test conformance <operator>`, and
+//! `-- --nocapture` prints the report of each operator that passes too.
+//!
+//! The cases are fetched with `scripts/fetch-pinned.sh scripts/conformance-cases.sha256`; the harness is in
+//! `support/`. The list of tests is checked against the operators of the cases, so none is left without its test.
+
+mod support;
+
+use std::collections::BTreeSet;
+
+use support::{Case, CaseFailure, Suite, compare, platform, run_case};
+use teseladb_infer::exec::KernelRegistry;
+use teseladb_infer::tensor::{JobMemory, Tensor, TensorShape};
+
+/// Runs the cases of `operator` and fails with its report unless they pass.
+fn conformance(operator: &str) {
+    let registry = teseladb_infer_ops::cpu_kernels().expect("the kernels of the CPU register");
+    let report = Suite::load().report(&registry, operator);
+    println!("{report}");
+    assert!(report.passes(), "{report}");
+}
+
+macro_rules! operators {
+    ($($test:ident => $operator:literal,)*) => {
+        /// Every operator with a test, as the cases name it.
+        const OPERATORS: &[&str] = &[$($operator),*];
+        $(
+            #[test]
+            fn $test() {
+                conformance($operator);
+            }
+        )*
+    };
+}
+
+operators! {
+    abs => "Abs",
+    acos => "Acos",
+    acosh => "Acosh",
+    add => "Add",
+    and => "And",
+    arg_max => "ArgMax",
+    arg_min => "ArgMin",
+    asin => "Asin",
+    asinh => "Asinh",
+    atan => "Atan",
+    atanh => "Atanh",
+    attention => "Attention",
+    average_pool => "AveragePool",
+    batch_normalization => "BatchNormalization",
+    bit_cast => "BitCast",
+    bit_shift => "BitShift",
+    bitwise_and => "BitwiseAnd",
+    bitwise_not => "BitwiseNot",
+    bitwise_or => "BitwiseOr",
+    bitwise_xor => "BitwiseXor",
+    cast => "Cast",
+    ceil => "Ceil",
+    celu => "Celu",
+    clip => "Clip",
+    compress => "Compress",
+    concat => "Concat",
+    constant => "Constant",
+    constant_of_shape => "ConstantOfShape",
+    conv => "Conv",
+    conv_integer => "ConvInteger",
+    conv_transpose => "ConvTranspose",
+    cos => "Cos",
+    cosh => "Cosh",
+    cum_prod => "CumProd",
+    cum_sum => "CumSum",
+    dequantize_linear => "DequantizeLinear",
+    det => "Det",
+    div => "Div",
+    dropout => "Dropout",
+    einsum => "Einsum",
+    elu => "Elu",
+    equal => "Equal",
+    erf => "Erf",
+    exp => "Exp",
+    expand => "Expand",
+    eye_like => "EyeLike",
+    flatten => "Flatten",
+    floor => "Floor",
+    gru => "GRU",
+    gather => "Gather",
+    gather_elements => "GatherElements",
+    gather_nd => "GatherND",
+    gelu => "Gelu",
+    gemm => "Gemm",
+    global_average_pool => "GlobalAveragePool",
+    global_max_pool => "GlobalMaxPool",
+    greater => "Greater",
+    greater_or_equal => "GreaterOrEqual",
+    hard_sigmoid => "HardSigmoid",
+    hardmax => "Hardmax",
+    identity => "Identity",
+    if_ => "If",
+    instance_normalization => "InstanceNormalization",
+    is_inf => "IsInf",
+    is_nan => "IsNaN",
+    lstm => "LSTM",
+    layer_normalization => "LayerNormalization",
+    leaky_relu => "LeakyRelu",
+    less => "Less",
+    less_or_equal => "LessOrEqual",
+    log => "Log",
+    log_softmax => "LogSoftmax",
+    loop_ => "Loop",
+    lp_normalization => "LpNormalization",
+    lp_pool => "LpPool",
+    mat_mul => "MatMul",
+    mat_mul_integer => "MatMulInteger",
+    max => "Max",
+    max_pool => "MaxPool",
+    mean => "Mean",
+    mean_variance_normalization => "MeanVarianceNormalization",
+    min => "Min",
+    mod_ => "Mod",
+    mul => "Mul",
+    neg => "Neg",
+    non_zero => "NonZero",
+    not => "Not",
+    one_hot => "OneHot",
+    or => "Or",
+    prelu => "PRelu",
+    pad => "Pad",
+    pow => "Pow",
+    q_linear_conv => "QLinearConv",
+    q_linear_mat_mul => "QLinearMatMul",
+    rms_normalization => "RMSNormalization",
+    rnn => "RNN",
+    reciprocal => "Reciprocal",
+    reduce_l1 => "ReduceL1",
+    reduce_l2 => "ReduceL2",
+    reduce_log_sum => "ReduceLogSum",
+    reduce_log_sum_exp => "ReduceLogSumExp",
+    reduce_max => "ReduceMax",
+    reduce_mean => "ReduceMean",
+    reduce_min => "ReduceMin",
+    reduce_prod => "ReduceProd",
+    reduce_sum => "ReduceSum",
+    reduce_sum_square => "ReduceSumSquare",
+    relu => "Relu",
+    reshape => "Reshape",
+    reverse_sequence => "ReverseSequence",
+    rotary_embedding => "RotaryEmbedding",
+    round => "Round",
+    scan => "Scan",
+    scatter => "Scatter",
+    scatter_elements => "ScatterElements",
+    scatter_nd => "ScatterND",
+    selu => "Selu",
+    shape => "Shape",
+    shrink => "Shrink",
+    sigmoid => "Sigmoid",
+    sign => "Sign",
+    sin => "Sin",
+    sinh => "Sinh",
+    size => "Size",
+    slice => "Slice",
+    softmax => "Softmax",
+    softplus => "Softplus",
+    softsign => "Softsign",
+    split => "Split",
+    sqrt => "Sqrt",
+    squeeze => "Squeeze",
+    sub => "Sub",
+    sum => "Sum",
+    tan => "Tan",
+    tanh => "Tanh",
+    tensor_scatter => "TensorScatter",
+    thresholded_relu => "ThresholdedRelu",
+    tile => "Tile",
+    top_k => "TopK",
+    transpose => "Transpose",
+    trilu => "Trilu",
+    unique => "Unique",
+    unsqueeze => "Unsqueeze",
+    xor => "Xor",
+}
+
+// The harness itself.
+
+#[test]
+fn every_operator_of_the_cases_has_its_test() {
+    let tested: BTreeSet<String> = OPERATORS.iter().map(|o| o.to_string()).collect();
+    assert_eq!(Suite::load().operators(), tested);
+}
+
+#[test]
+fn the_original_has_results_for_this_platform() {
+    let suite = Suite::load();
+    assert!(!suite.cases_of("Abs").is_empty(), "no case of Abs on {}", platform());
+}
+
+#[test]
+fn a_case_without_its_kernel_fails_with_the_node_operator_and_version() {
+    let suite = Suite::load();
+    let case = suite.cases_of("Abs")[0].clone();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.tools/conformance/node")
+        .join(&case.name);
+    match run_case(&KernelRegistry::new(), &dir, &case) {
+        Err(CaseFailure::Failed(reason)) => {
+            assert!(reason.contains("no kernel of ai.onnx Abs version 13"), "{reason}");
+        }
+        other => panic!("expected the missing kernel, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_model_of_constants_alone_passes_with_no_kernel() {
+    let report = Suite::load().report(&KernelRegistry::new(), "Constant");
+    assert!(report.passes(), "{report}");
+}
+
+#[test]
+fn a_case_of_an_opset_the_executor_refuses_is_annotated_and_decides_nothing() {
+    let report = Suite::load().report(&KernelRegistry::new(), "Not");
+    assert_eq!((report.annotated.len(), report.required()), (report.cases, 0), "{report}");
+    assert!(
+        report.annotated.iter().all(|a| a.here.as_deref().is_some_and(|h| h.starts_with("load: ")))
+    );
+    assert!(!report.passes(), "{report}");
+}
+
+fn floats(values: &[f32]) -> Tensor<'static> {
+    let mut memory = JobMemory::new(1 << 10);
+    Tensor::from_vec(
+        TensorShape::new(&[values.len()]).expect("shape"),
+        values.to_vec(),
+        &mut memory,
+    )
+    .expect("tensor")
+}
+
+#[test]
+fn the_comparison_takes_the_tolerance_of_the_case() {
+    let case = Case { name: String::new(), operator: String::new(), rtol: 1e-3, atol: 1e-7 };
+    let want = floats(&[1000.0, 0.0, f32::NAN, f32::INFINITY]);
+    assert_eq!(
+        compare(&want, &floats(&[1000.9, 0.0, f32::NAN, f32::INFINITY]), case.rtol, case.atol),
+        Ok(())
+    );
+    assert!(
+        compare(&want, &floats(&[1001.1, 0.0, f32::NAN, f32::INFINITY]), case.rtol, case.atol)
+            .is_err()
+    );
+    assert!(
+        compare(&want, &floats(&[1000.0, 1e-6, f32::NAN, f32::INFINITY]), case.rtol, case.atol)
+            .is_err()
+    );
+    assert!(
+        compare(&want, &floats(&[1000.0, 0.0, 0.0, f32::INFINITY]), case.rtol, case.atol).is_err()
+    );
+    assert!(
+        compare(&want, &floats(&[1000.0, 0.0, f32::NAN, f32::NEG_INFINITY]), case.rtol, case.atol)
+            .is_err()
+    );
+    assert!(compare(&want, &floats(&[1000.0, 0.0, f32::NAN]), case.rtol, case.atol).is_err());
+}
+
+#[test]
+fn integers_are_compared_without_rounding() {
+    let mut memory = JobMemory::new(1 << 10);
+    let shape = TensorShape::new(&[1]).expect("shape");
+    let big =
+        |v: i64, memory: &mut JobMemory| Tensor::from_vec(shape, vec![v], memory).expect("tensor");
+    let want = big(i64::MAX, &mut memory);
+    assert_eq!(compare(&want, &big(i64::MAX, &mut memory), 0.0, 0.0), Ok(()));
+    assert!(compare(&want, &big(i64::MAX - 1, &mut memory), 0.0, 0.0).is_err());
+    let other = Tensor::from_vec(shape, vec![1i32], &mut memory).expect("tensor");
+    assert!(compare(&want, &other, 0.0, 0.0).is_err());
+}

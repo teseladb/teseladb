@@ -1060,3 +1060,25 @@ fn the_reader_never_panics_on_a_mutated_file() {
     }
     assert!(accepted < FUZZ_CASES);
 }
+
+#[test]
+fn a_tensor_written_alone_is_read_with_the_checks_of_a_weight() {
+    let floats = tensor_floats("x", &[2], &[1.5, -2.0]).finish();
+    let t = super::read_tensor(&floats, &Limits::default()).expect("floats");
+    assert_eq!(
+        (t.name, t.elem, t.dims.as_slice()),
+        ("x", ElemType::Tensor(DataType::F32), &[2i64][..])
+    );
+    assert_eq!(t.data.as_ref(), f32_bytes(&[1.5, -2.0]).as_slice());
+
+    let bools = tensor_raw("b", BOOL, &[3], &[0, 2, 1]).finish();
+    let t = super::read_tensor(&bools, &Limits::default()).expect("bools");
+    assert_eq!(t.data.as_ref(), &[0, 1, 1]);
+
+    let short = tensor_raw("s", INT64, &[2], &[0; 8]).finish();
+    assert!(super::read_tensor(&short, &Limits::default()).is_err());
+    let outside = tensor_external("e", FLOAT, &[1], &[("location", "data.bin")]).finish();
+    assert!(super::read_tensor(&outside, &Limits::default()).is_err());
+    let small = Limits { max_bytes: floats.len() - 1, ..Limits::default() };
+    assert!(matches!(super::read_tensor(&floats, &small), Err(OnnxError::TooLarge { .. })));
+}
