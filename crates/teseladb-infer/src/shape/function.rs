@@ -332,12 +332,7 @@ impl Builder {
             body.opset_import.iter().map(|o| (o.domain.clone(), o.version)).collect();
         // The call's attributes, then the function's defaults for those it does not give
         // (`function_utils::Specialize`).
-        let defaults = body
-            .attribute_proto
-            .iter()
-            .filter(|a| node.attribute(&a.name).is_none())
-            .map(|a| Ok((a.name.as_str(), attr_value(a, &imports, &BTreeMap::new())?)))
-            .collect::<Result<Vec<_>, FunctionError>>()?;
+        let defaults = defaults(&body, &node, &imports)?;
         let mut attrs: BTreeMap<&str, &AttrValue> =
             node.attributes.iter().map(|a| (a.name.as_str(), &a.value)).collect();
         attrs.extend(defaults.iter().map(|(name, value)| (*name, value)));
@@ -375,6 +370,19 @@ impl Builder {
     }
 }
 
+/// The function's defaults of the attributes a call does not give.
+fn defaults<'f>(
+    f: &'f FunctionText,
+    call: &Node,
+    imports: &BTreeMap<String, i64>,
+) -> Result<Vec<(&'f str, AttrValue)>, FunctionError> {
+    f.attribute_proto
+        .iter()
+        .filter(|a| call.attribute(&a.name).is_none())
+        .map(|a| Ok((a.name.as_str(), attr_value(a, imports, &BTreeMap::new())?)))
+        .collect()
+}
+
 /// A function's body as a graph of its own for a call (the format's inference through a body): its inputs and
 /// outputs are the function's, and each reference to an attribute takes the call node's value or is left out.
 ///
@@ -384,10 +392,12 @@ impl Builder {
 pub fn body_graph(f: &FunctionText, call: &Node) -> Result<Graph, FunctionError> {
     let mut b = Builder::over(&Graph { name: f.name.clone(), ..Graph::default() });
     b.graph.inputs = f.inputs.iter().filter_map(|n| b.value(n)).collect();
-    let attrs: BTreeMap<&str, &AttrValue> =
-        call.attributes.iter().map(|a| (a.name.as_str(), &a.value)).collect();
     let imports: BTreeMap<String, i64> =
         f.opset_import.iter().map(|o| (o.domain.clone(), o.version)).collect();
+    let defaults = defaults(f, call, &imports)?;
+    let mut attrs: BTreeMap<&str, &AttrValue> =
+        call.attributes.iter().map(|a| (a.name.as_str(), &a.value)).collect();
+    attrs.extend(defaults.iter().map(|(name, value)| (*name, value)));
     for n in &f.nodes {
         let node = b.node(n, &imports, &attrs)?;
         b.graph.nodes.push(node);

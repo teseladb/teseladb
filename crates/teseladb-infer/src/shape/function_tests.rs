@@ -716,3 +716,42 @@ fn a_body_that_uses_cast_like_expands_to_operators_in_scope() {
         }
     }
 }
+
+// Inference through a call of a model's function (the format's `ProcessCall`): the data of the call's constant
+// inputs and the shape data propagated to them go into the body, and the shape data of the body's outputs come back.
+
+#[test]
+fn a_call_passes_the_data_and_the_shape_data_of_its_inputs_into_its_body() {
+    use super::infer_model;
+    use crate::tensor::{DataType, Dim, SymbolicShape};
+    let main = r#"<opset_import: [ "" : 18, "local" : 1 ]> agraph (x) => (y, z, w) {
+        s = Constant <value = int64[2] {3, 2}> ()
+        y = local.reshape (x, s)
+        t = Shape (x)
+        z = local.reshape (y, t)
+        u = local.shape_of (y)
+        w = Reshape (x, u)
+    }"#;
+    let reshape = r#"<opset_import: [ "" : 18 ], domain: "local"> reshape (data, shape) => (out) {
+        out = Reshape (data, shape)
+    }"#;
+    let shape_of = r#"<opset_import: [ "" : 18 ], domain: "local"> shape_of (data) => (out) {
+        out = Shape (data)
+    }"#;
+    let mut m = local_model(main, &[reshape, shape_of]);
+    let shaped = |dims: &[usize]| ValueType {
+        dtype: DataType::F32,
+        shape: Some(
+            SymbolicShape::new(dims.iter().map(|&d| Dim::Value(d)).collect()).expect("a shape"),
+        ),
+    };
+    let x = m.graph.value_id("x").expect("x") as usize;
+    m.graph.values[x].ty = Some(shaped(&[6]));
+    let out = infer_model(&m, &[]).expect("infers");
+    let ty = |name: &str| {
+        out.graph.values[out.graph.value_id(name).expect("a value") as usize].ty.clone()
+    };
+    assert_eq!(ty("y"), Some(shaped(&[3, 2])), "the data of the constant `s`");
+    assert_eq!(ty("z"), Some(shaped(&[6])), "the shape data of `t`");
+    assert_eq!(ty("w"), Some(shaped(&[3, 2])), "the shape data of the body's output");
+}
