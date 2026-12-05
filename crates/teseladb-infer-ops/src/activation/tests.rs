@@ -239,6 +239,10 @@ fn erf(x: f64) -> f64 {
         return x;
     }
     let a = x.abs();
+    // Beyond 6 the complement is below half the double's epsilon: the error function rounds to 1.
+    if a >= 6.0 {
+        return 1f64.copysign(x);
+    }
     if a < 2.5 {
         let (mut term, mut sum, mut n) = (a, a, 0.0);
         while term.abs() > 1e-17 * sum.abs() {
@@ -266,7 +270,9 @@ fn onnx_gelu() {
     let tanh = |x: f32| {
         let x = f64::from(x);
         let inner = (2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x);
-        (0.5 * x * (1.0 + inner.tanh())) as f32
+        // Beyond 20 the hyperbolic tangent rounds to 1 in double.
+        let t = if inner.abs() >= 20.0 { 1f64.copysign(inner) } else { inner.tanh() };
+        (0.5 * x * (1.0 + t)) as f32
     };
     activation::<f32>("Gelu", 20, &activation_inputs_f32(), tanh, &[], &[("approximate", "tanh")]);
 }

@@ -35,10 +35,38 @@ pub(crate) trait Num: Element + PartialOrd + Send + Sync {
     fn from_f64(value: f64) -> Self;
     /// The element as a float when it is one: Pow of a float base by a float exponent stays in float.
     fn as_f32(self) -> Option<f32>;
-    /// `self` to the power `exponent`.
+    /// `self` to the power `exponent`, in double. An integer base to a whole exponent whose power is an integer that
+    /// a double holds exactly takes that power by products, the value the double `pow` gives for it, without
+    /// depending on the library's rounding.
     fn pow<E: Num>(self, exponent: E) -> Self {
-        Self::from_f64(self.to_f64().powf(exponent.to_f64()))
+        let (x, y) = (self.to_f64(), exponent.to_f64());
+        if !Self::FLOAT
+            && let Some(power) = exact_power(x, y)
+        {
+            return Self::from_f64(power);
+        }
+        Self::from_f64(x.powf(y))
     }
+}
+
+/// The largest magnitude below which every integer is a double.
+const EXACT_LIMIT: f64 = 9_007_199_254_740_992.0;
+/// The largest exponent taken by products.
+const MAX_PRODUCTS: f64 = 64.0;
+
+/// `x` to the whole power `y` by products, when every product is an integer a double holds exactly.
+fn exact_power(x: f64, y: f64) -> Option<f64> {
+    if y.fract() != 0.0 || !(0.0..=MAX_PRODUCTS).contains(&y) {
+        return None;
+    }
+    let mut power = 1.0;
+    for _ in 0..y as u32 {
+        power *= x;
+        if power.abs() >= EXACT_LIMIT {
+            return None;
+        }
+    }
+    Some(power)
 }
 
 /// The integer modulus with the sign of the divisor; an unsigned remainder has it already.
