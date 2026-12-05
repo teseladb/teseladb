@@ -2,6 +2,9 @@
 //! its own with its clients' and administration ports, a TLS client of the clients' port, SCRAM logins and a
 //! client certificate signed by the cluster's CA.
 
+// Each test binary that includes this module uses only part of it, as with `common`.
+#![allow(dead_code)]
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};

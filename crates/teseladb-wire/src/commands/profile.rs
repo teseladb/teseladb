@@ -557,8 +557,9 @@ pub fn after_command<B: Backend + ?Sized>(backend: &mut B, shared: &super::Share
     let now = i64::try_from(backend.wall_ms()).unwrap_or(i64::MAX);
     // A statement of the SQL is written without its literals and its parameters' values with
     // `redactClientLogData` (025 FR-078); other commands as before, after one comparison.
-    let redact = name == super::sql::SQL
-        && super::hot::of(shared).redact_client_log_data.load(std::sync::atomic::Ordering::Relaxed);
+    let redacting =
+        super::hot::of(shared).redact_client_log_data.load(std::sync::atomic::Ordering::Relaxed);
+    let redact = name == super::sql::SQL && redacting;
     // The description is built only when a filter or the profiler reads it.
     let doc = (filter.is_some() || level > 0).then(|| describe(e, now, redact));
     let wanted = match (&filter, &doc) {
@@ -566,10 +567,12 @@ pub fn after_command<B: Backend + ?Sized>(backend: &mut B, shared: &super::Share
         _ => millis > slowms && sampled,
     };
     if wanted {
+        // With `redactClientLogData` the log holds no value of the command: no document, no
+        // query text and no vector of a search (013 FR-027, 026 FR-108).
         let attr = Document::new()
             .with("type", "command")
             .with("ns", e.ns)
-            .with("command", logged_command(&crate::redact::sql_command(e.command, redact)))
+            .with("command", logged_command(&crate::redact::command(e.command, redacting)))
             .with("durationMillis", millis);
         backend.log_slow_query(&attr);
     }

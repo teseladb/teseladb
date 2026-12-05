@@ -226,8 +226,9 @@ fn describe(id: u32, op: &Op, now_ms: u64, (shard, host): (&str, &str), redact: 
     d.insert("microsecs_running", i64::try_from(micros).unwrap_or(i64::MAX));
     d.insert("op", op.op);
     d.insert("ns", op.ns.clone());
-    // A `sql` command under `redactClientLogData` shows no literal nor parameter (025 FR-078).
-    d.insert("command", crate::redact::sql_command(&op.command, redact));
+    // Under `redactClientLogData` a `sql` command shows no literal nor parameter (025 FR-078) and
+    // any other no value, query text nor vector (013 FR-027, 026 FR-108).
+    d.insert("command", crate::redact::command(&op.command, redact));
     if let Some(p) = op.progress {
         d.insert("msg", p.message());
         let progress = Document::new()
