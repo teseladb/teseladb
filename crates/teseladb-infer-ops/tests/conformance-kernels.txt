@@ -61,6 +61,7 @@ Pow
 PRelu
 Sub
 Sum
+Where
 Xor
 
 # The activation operators (activation, T242).
