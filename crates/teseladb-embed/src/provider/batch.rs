@@ -20,22 +20,39 @@ impl BatchLimits {
     /// The lesser of `self` and the limits a provider announces, each limit on its own.
     #[must_use]
     pub fn with_announced(self, announced: Option<BatchLimits>) -> BatchLimits {
-        let _ = announced;
-        self
+        match announced {
+            None => self,
+            Some(a) => BatchLimits {
+                max_texts: self.max_texts.min(a.max_texts),
+                max_tokens: self.max_tokens.min(a.max_tokens),
+            },
+        }
     }
 }
 
 /// The tokens a text is estimated to take.
 #[must_use]
 pub fn estimate_tokens(text: &str) -> u64 {
-    let _ = text;
-    0
+    (text.len() as u64).div_ceil(BYTES_PER_TOKEN)
 }
 
 /// The batch that starts at `start` in `texts`: the consecutive texts that fit in `limits`, and always the first one
 /// (a text whose tokens pass the limit goes alone). Empty when `start` is past the end.
 #[must_use]
 pub fn next_batch<S: AsRef<str>>(texts: &[S], start: usize, limits: BatchLimits) -> Range<usize> {
-    let _ = (texts, limits);
-    start..start
+    if start >= texts.len() {
+        return start..start;
+    }
+    let max_texts = limits.max_texts.max(1);
+    let mut end = start + 1;
+    let mut tokens = estimate_tokens(texts[start].as_ref());
+    while end < texts.len() && end - start < max_texts {
+        let next = tokens.saturating_add(estimate_tokens(texts[end].as_ref()));
+        if next > limits.max_tokens {
+            break;
+        }
+        tokens = next;
+        end += 1;
+    }
+    start..end
 }

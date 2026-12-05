@@ -121,6 +121,28 @@ pub struct BodySpec<'a> {
 /// The JSON body of a request that embeds `texts`.
 #[must_use]
 pub fn request_body(spec: &BodySpec<'_>, texts: &[&str]) -> String {
-    let _ = (spec, texts, Object::new(), Value::Null);
-    String::new()
+    let mut o = Object::new();
+    let input: Vec<Value> = texts.iter().map(|t| Value::String((*t).to_owned())).collect();
+    o.insert(FIELD_INPUT, Value::Array(input));
+    o.insert(FIELD_MODEL, Value::String(spec.model.to_owned()));
+    match spec.shape {
+        ApiShape::WithMode => {
+            o.insert(FIELD_INPUT_TYPE, Value::String(spec.mode.input_type().to_owned()));
+            o.insert(FIELD_TRUNCATION, Value::Bool(spec.mode.truncation()));
+            o.insert(FIELD_OUTPUT_DIMENSION, number(spec.dimensions));
+            o.insert(FIELD_OUTPUT_DTYPE, Value::String(OUTPUT_DTYPE_FLOAT.to_owned()));
+        }
+        ApiShape::Plain => {
+            if spec.dimensions != spec.model_dimensions {
+                o.insert(FIELD_DIMENSIONS, number(spec.dimensions));
+            }
+        }
+    }
+    o.insert(FIELD_ENCODING_FORMAT, Value::String(ENCODING_BASE64.to_owned()));
+    // A body of strings, a boolean and integers always writes.
+    teseladb_json::to_string(&Value::Object(o)).unwrap_or_default()
+}
+
+fn number(n: u32) -> Value {
+    Value::Number(teseladb_json::Number::Int(i64::from(n)))
 }
