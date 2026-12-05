@@ -59,12 +59,14 @@ fn without_a_cap_every_id_is_kept_and_the_unknown_token_too() {
 }
 
 #[test]
-fn the_median_is_the_length_at_half_the_count() {
-    let pieces: [&[u8]; 4] = [b"a", b"bbb", b"cc", b"dddd"];
-    assert_eq!(median_piece_bytes(pieces.into_iter()), 3);
-    let pieces: [&[u8]; 3] = [b"a", "é".as_bytes(), b"ccc"];
-    assert_eq!(median_piece_bytes(pieces.into_iter()), 2);
-    assert_eq!(median_piece_bytes(std::iter::empty()), 1);
+fn the_median_is_the_length_in_characters_at_half_the_count() {
+    let pieces = ["a", "bbb", "cc", "dddd"];
+    assert_eq!(median_piece_chars(pieces.into_iter()), 3);
+    // «é» and «▁» are one character each, of two and three bytes: the reference counts characters, which gives 7 and
+    // not the 11 bytes of the multilingual Unigram vocabulary of the list.
+    let pieces = ["a", "é", "▁c", "▁dd", "eee"];
+    assert_eq!(median_piece_chars(pieces.into_iter()), 2);
+    assert_eq!(median_piece_chars(std::iter::empty()), 1);
 }
 
 #[test]

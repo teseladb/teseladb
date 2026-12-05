@@ -1,7 +1,7 @@
 //! The cut to the model's maximum length (026 T069, FR-021), as the reference library of the static models makes it.
 //!
 //! For a model with a cap of `max_tokens`, the reference first keeps the first `max_tokens × chars_per_token`
-//! characters of the text, `chars_per_token` being the median length in bytes of the vocabulary's pieces (7 for the
+//! characters of the text, `chars_per_token` being the median length in characters of the vocabulary's pieces (7 for the
 //! two capped models of the list), then tokenizes that, keeps the first `max_tokens` ids, the unknown token counted
 //! among them, and then drops the unknown token if the model says so. That is the order of the reference's pinned
 //! environment (its library's Rust tokenizer 0.6.0), measured on texts with unknown words before the cap: the source
@@ -18,7 +18,7 @@
 pub struct Limits {
     /// The most ids kept per text, or `None` for no cap.
     pub max_tokens: Option<usize>,
-    /// Characters per token of the cut before tokenizing: the median byte length of the vocabulary's pieces.
+    /// Characters per token of the cut before tokenizing: the median length in characters of the vocabulary's pieces.
     pub chars_per_token: usize,
     /// Whether the unknown token is dropped from the ids.
     pub drop_unk: bool,
@@ -45,10 +45,12 @@ impl Limits {
     }
 }
 
-/// The median byte length of the pieces, as the reference computes it for [`Limits::chars_per_token`]: the lengths
-/// sorted, the one at half the count. The pieces are those of the model's vocabulary, the added tokens left out.
-pub fn median_piece_bytes<'p>(pieces: impl Iterator<Item = &'p [u8]>) -> usize {
-    let mut lens: Vec<usize> = pieces.map(<[u8]>::len).collect();
+/// The median length in characters of the pieces, as the reference computes it for [`Limits::chars_per_token`]: the
+/// lengths sorted, the one at half the count. The pieces are those of the model's vocabulary, the added tokens left
+/// out. Characters, not bytes: measured on the reference's pinned environment, the multilingual Unigram vocabulary of
+/// the list gives 7, its median in characters, where its median in bytes is 11 («▁» is three bytes).
+pub fn median_piece_chars<'p>(pieces: impl Iterator<Item = &'p str>) -> usize {
+    let mut lens: Vec<usize> = pieces.map(|p| p.chars().count()).collect();
     lens.sort_unstable();
     lens.get(lens.len() / 2).copied().unwrap_or(1)
 }

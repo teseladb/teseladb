@@ -44,7 +44,7 @@ pub const PARAM_MEMORY_BYTES: &str = "memoryBytes";
 
 /// Id of the unknown token of a static model's tokenizer.
 pub const PARAM_TOKENIZER_UNKNOWN_ID: &str = "tokenizer.unknownId";
-/// Characters per token of the cut before tokenizing (the median byte length of the pieces), 0 for a tokenizer
+/// Characters per token of the cut before tokenizing (the median length in characters of the pieces), 0 for a tokenizer
 /// without a cap.
 pub const PARAM_TOKENIZER_CHARS_PER_TOKEN: &str = "tokenizer.charsPerToken";
 /// Whether the unknown token is dropped from the ids (1) or kept (0).
