@@ -64,6 +64,10 @@ crates/teseladb-infer/src/shape/contrib_tests.rs
 crates/teseladb-infer/src/shape/data_propagation.rs
 crates/teseladb-infer/src/shape/infer.rs
 crates/teseladb-infer/src/shape/mod.rs
+crates/teseladb-infer/src/shape/parser/mod.rs
+crates/teseladb-infer/src/shape/parser/onnx.rs
+crates/teseladb-infer/src/shape/parser/proto.rs
+crates/teseladb-infer/src/shape/parser/tests.rs
 crates/teseladb-infer/src/shape/symbolic.rs
 crates/teseladb-infer/src/shape/tests.rs
 crates/teseladb-infer/src/tensor/dtype.rs

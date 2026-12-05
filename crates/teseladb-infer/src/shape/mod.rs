@@ -12,6 +12,7 @@
 
 pub mod data_propagation;
 pub mod infer;
+pub mod parser;
 pub mod symbolic;
 
 #[cfg(test)]
