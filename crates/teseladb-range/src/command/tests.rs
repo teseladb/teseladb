@@ -534,6 +534,38 @@ fn split_in_two(r: &mut Replica, at: Hlc) -> RangeSm {
 
 const RIGHT: GroupId = GroupId(8);
 
+/// Counts the live bytes of `spans` in `r`'s LSM as the leader does before a split.
+fn count(r: &mut Replica, spans: Vec<(Vec<u8>, Vec<u8>)>) -> u64 {
+    let mut scan = crate::local_keys::LiveScan::over(&r.lsm, spans);
+    for _ in 0..MAX_ROUNDS {
+        match scan.step(&r.lsm) {
+            Some(Ok(bytes)) => return bytes,
+            Some(Err(())) => panic!("the count failed"),
+            None => {
+                r.lsm.borrow_mut().run_io(&mut r.disk, Nanos::ZERO);
+            }
+        }
+    }
+    panic!("the count never finished")
+}
+
+/// 026 T172 (FR-066): the leader's count before a split takes the right half's derived writes
+/// with its data, so each half's `storageBytes` holds the derived writes of its own documents.
+#[test]
+fn a_split_counts_the_right_halfs_derived_writes_with_it() {
+    use crate::sm::RangeState;
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    r.write(b"\x01n", ts(11));
+    let data_right = count(&mut r, vec![(b"\x01m".to_vec(), END.to_vec())]);
+    r.derived(ts(12), &vectors(b"\x01b", ts(10), &[0], true));
+    r.derived(ts(13), &vectors(b"\x01n", ts(11), &[0, 1], true));
+    let derived = r.sm.embed_gc_intervals();
+    let spans = crate::local_keys::split_count_spans(b"\x01m", END, &derived);
+    let right = count(&mut r, spans);
+    assert_eq!(right, data_right + passages_size(b"\x01n", ts(11), &[0, 1]));
+}
+
 /// The merge of range 8 into `r`, with what the right range froze.
 fn merge_of(right: &RangeSm, mark: Hlc) -> Command {
     let absorb = crate::command::Absorbed {

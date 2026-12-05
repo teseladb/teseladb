@@ -168,22 +168,54 @@ impl RecordScan {
     }
 }
 
+/// What a split at `at` of a range ending at `end` counts for the right half's live bytes
+/// (D-068, 026 FR-066): the data of `[at, end)` and, for each interval of the range's derived
+/// writes in `derived` (one per search index, [`crate::sm::RangeState::embed_gc_intervals`]),
+/// the derived writes of the documents from `at` on, which a split cuts by the same key.
+#[must_use]
+pub fn split_count_spans(
+    at: &[u8],
+    end: &[u8],
+    derived: &[(Vec<u8>, Vec<u8>)],
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let indexes = derived.iter().filter_map(|(lo, _)| teseladb_keys::space::derived_index(lo));
+    std::iter::once((at.to_vec(), end.to_vec()))
+        .chain(indexes.map(|index| teseladb_keys::space::derived_span(index, at, end)))
+        .collect()
+}
+
 /// The leader's count of the live bytes of `[at, end)` before a split (D-068): the right half's
 /// counter goes in `Split`, and the left half keeps the rest.
 pub struct LiveScan {
     cursor: teseladb_lsm::Scan,
+    /// The intervals still to count after the one the cursor reads.
+    rest: std::vec::IntoIter<(Vec<u8>, Vec<u8>)>,
     bytes: u64,
     /// Faulty variant (007 T017): the intents it passes over, which the split drops.
     #[cfg(teseladb_bug = "split_loses_intents")]
     pub intents: Vec<(Vec<u8>, Hlc, Vec<u8>)>,
 }
 
+/// The newest mark: a count reads every key at its last version.
+const NEWEST: Hlc = Hlc { physical: u64::MAX, logical: u32::MAX };
+
 impl LiveScan {
     /// A count of `[start, end)` at its newest versions.
     pub fn new(lsm: &std::cell::RefCell<teseladb_lsm::Lsm>, start: &[u8], end: &[u8]) -> LiveScan {
-        let newest = Hlc { physical: u64::MAX, logical: u32::MAX };
+        LiveScan::over(lsm, vec![(start.to_vec(), end.to_vec())])
+    }
+
+    /// A count of each interval of `spans` at its newest versions, one after the other.
+    #[must_use]
+    pub fn over(
+        lsm: &std::cell::RefCell<teseladb_lsm::Lsm>,
+        spans: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> LiveScan {
+        let mut rest = spans.into_iter();
+        let (start, end) = rest.next().unwrap_or_default();
         LiveScan {
-            cursor: lsm.borrow().view().scan(start, end, newest),
+            cursor: lsm.borrow().view().scan(&start, &end, NEWEST),
+            rest,
             bytes: 0,
             #[cfg(teseladb_bug = "split_loses_intents")]
             intents: Vec::new(),
@@ -192,10 +224,11 @@ impl LiveScan {
 
     /// Moves the count on: the bytes once it ends, `None` while a block is being read and
     /// `Some(Err(()))` if the LSM failed. A version's bytes are those `Write` counts: its key, its
-    /// type and its value.
+    /// type and its value; a derived write's, its key and its stored value.
     pub fn step(&mut self, lsm: &std::cell::RefCell<teseladb_lsm::Lsm>) -> Option<Result<u64, ()>> {
         loop {
-            match self.cursor.next(&mut lsm.borrow_mut()) {
+            let step = self.cursor.next(&mut lsm.borrow_mut());
+            match step {
                 // The stored value is the type followed by the value: the same bytes.
                 teseladb_lsm::Step::Item(i) => {
                     self.bytes += (i.key.len() + i.value.len()) as u64;
@@ -204,7 +237,12 @@ impl LiveScan {
                         self.intents.push((i.key.clone(), i.ts, i.value.to_vec()));
                     }
                 }
-                teseladb_lsm::Step::Done => return Some(Ok(self.bytes)),
+                teseladb_lsm::Step::Done => match self.rest.next() {
+                    Some((start, end)) => {
+                        self.cursor = lsm.borrow().view().scan(&start, &end, NEWEST);
+                    }
+                    None => return Some(Ok(self.bytes)),
+                },
                 teseladb_lsm::Step::Miss(_) => return None,
                 teseladb_lsm::Step::Failed(_) => return Some(Err(())),
             }
