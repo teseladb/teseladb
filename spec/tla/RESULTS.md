@@ -5,7 +5,9 @@ Cada modelo explica en su cabecera qué comprueba; `scripts/ci.sh` vuelve a gene
 Las filas de `ArchiveRelease`, `RangeMerge` y `RangeSplit` son del 30-11-2026 (025 T146), con `scripts/tlc.sh`
 de cada modelo en Java del host. Las dos filas de `SingleServerChange` son del 30-11-2026 (025 T192, learners
 permanentes), también en Java del host. La fila de `EmbedPins` es del 04-12-2026 (026 T081), en Java del host; con
-cada una de sus tres comprobaciones apagada, TLC encuentra la violación de su invariante.
+cada una de sus tres comprobaciones apagada, TLC encuentra la violación de su invariante. Las tres filas de
+`EmbedDerived` son del 05-12-2026 (026 T167), en Java del host; con cada una de sus cuatro reglas apagada, TLC encuentra
+la violación de su invariante.
 
 | Modelo | Configuración | Estados generados | Estados distintos | Profundidad | Tiempo |
 |--------|---------------|-------------------|-------------------|-------------|--------|
@@ -20,6 +22,9 @@ cada una de sus tres comprobaciones apagada, TLC encuentra la violación de su i
 | `HlcKeyLatches` | `HlcKeyLatches.cfg` | 1.489.599.916 | 339.641.683 | 21 | 15 min 49 s |
 | `PipelinedWrites` | `PipelinedWrites.cfg` | 2.353 | 846 | 20 | 1 s |
 | `EmbedPins` | `EmbedPins.cfg` | 23.853 | 3.415 | 17 | 0 s |
+| `EmbedDerived` | `EmbedDerived.cfg` | 41.633.712 | 8.300.578 | 39 | 101 s |
+| `EmbedDerived` | `EmbedDerived.liveness.cfg` | 39.505.656 | 8.300.578 | 39 | 528 s |
+| `EmbedDerived` | `EmbedDerived.moves.cfg` | 74.547.750 | 14.911.372 | 39 | 199 s |
 | `CatalogPins` | `CatalogPins.cfg` | 517.500 | 125.226 | 28 | 3 s |
 | `HlcLease` | `HlcLease.cfg` | 108.434.594 | 50.519.312 | 15 | 317 s |
 | `HlcLease` | `HlcLease.back.cfg` | 251.039.409 | 118.703.407 | 15 | 579 s |
