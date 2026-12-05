@@ -78,6 +78,7 @@ audit_types! {
     RevokeRolesFromUser => "revokeRolesFromUser",
     RotateLog => "rotateLog",
     SetClusterParameter => "setClusterParameter",
+    SetEmbeddingProvider => "setEmbeddingProvider",
     ShardCollection => "shardCollection",
     Shutdown => "shutdown",
     SqlStatement => "sqlStatement",

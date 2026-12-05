@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 teseladb-bson = { workspace = true }
+teseladb-crypto = { workspace = true }
 teseladb-hlc = { path = "../teseladb-hlc" }
 teseladb-types = { workspace = true }
 teseladb-keys = { path = "../teseladb-keys" }

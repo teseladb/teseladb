@@ -73,6 +73,10 @@ name = "embed_models"
 harness = false
 
 [[test]]
+name = "embed_providers"
+harness = false
+
+[[test]]
 name = "node_voting"
 harness = false
 

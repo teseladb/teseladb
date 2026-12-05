@@ -2536,6 +2536,24 @@ impl Backend for ServerBackend {
         }
     }
 
+    fn embed_provider_change(
+        &mut self,
+        cmd: Group0Command,
+    ) -> Result<Result<(), Group0Error>, CommandError> {
+        Ok(self.group0_change(CatalogReq::Security(cmd))?.map(drop))
+    }
+
+    fn seal_provider_key(
+        &mut self,
+        tenant: u32,
+        provider: &str,
+        key: teseladb_meta::embedding_providers::KeyUse,
+        plain: &[u8],
+    ) -> Result<teseladb_meta::embedding_providers::SealedSecret, CommandError> {
+        let rings = self.h.routes.provider_keys();
+        crate::embed_providers::seal(self, rings.as_ref(), (tenant, provider, key), plain)
+    }
+
     fn embed_copy_put(
         &mut self,
         sha: &[u8; 32],

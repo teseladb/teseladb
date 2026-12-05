@@ -168,6 +168,14 @@ pub trait AdminBackend: Send + Sync {
     /// Runs a command of the catalog of embedding models (`loadEmbeddingModel`, `listEmbeddingModels`,
     /// `dropEmbeddingModel`, 026 FR-014, FR-101) with the port's authority, audited with `caller`.
     fn embedding_models(&self, cmd: &Document, caller: Option<&UserName>) -> Answer;
+    /// Runs `setEmbeddingProvider` or `getEmbeddingProvider` (026 FR-062, FR-101) on the providers of tenant `tenant`
+    /// (`None`: the default one) with the port's authority, audited with `caller`.
+    fn embedding_providers(
+        &self,
+        cmd: &Document,
+        tenant: Option<&str>,
+        caller: Option<&UserName>,
+    ) -> Answer;
 }
 
 /// The built-in role whose privileges `/metrics` asks for (013 FR-017).
@@ -289,6 +297,9 @@ pub fn route_as(
                 return answer;
             }
             if let Some(answer) = crate::admin_models::route(path, req, b, caller) {
+                return answer;
+            }
+            if let Some(answer) = crate::admin_providers::route(path, req, b, caller) {
                 return answer;
             }
             if let Some(rest) = path.strip_prefix(RANGE) {
@@ -637,6 +648,43 @@ impl NodeAdmin {
             }
             Some(Err(e)) => Err(AdminError::bad(e.errmsg)),
             None => Err(AdminError::bad("not a command of the node")),
+        }
+    }
+
+    /// A command of the embedding providers on tenant `tenant` (`None`: the default one), as [`Self::command_as`]
+    /// runs the others: `teseladb admin … --tenant` names it as a client of the default tenant does with `$tenant`.
+    pub(crate) fn provider_command(
+        &self,
+        cmd: &Document,
+        tenant: Option<&str>,
+        caller: Option<&UserName>,
+    ) -> Answer {
+        use teseladb_wire::commands::Backend as _;
+        let mut backend =
+            ServerBackend::new(self.handle.clone(), self.handle.node.0).capturing_audit();
+        let id = match tenant {
+            None => teseladb_meta::tenants::DEFAULT_TENANT,
+            Some(name) => match backend.tenant_named(name) {
+                Ok(Some(id)) => id,
+                Ok(None) => return Err(AdminError::not_found(format!("no tenant named '{name}'"))),
+                Err(e) => return Err(AdminError::unavailable(e.errmsg)),
+            },
+        };
+        let shared: &Shared = &self.handle.sessions;
+        let mut ctx = Ctx { backend: &mut backend, shared, db: "admin", cmd };
+        let ran = teseladb_wire::commands::embedding_providers::run_in(&mut ctx, id);
+        let result = match &ran {
+            Some(Err(e)) => e.code.code,
+            _ => 0,
+        };
+        let events = backend.take_audit();
+        let client = teseladb_wire::commands::audit::admin_client(caller);
+        let now = crate::clock::wall_ms();
+        teseladb_wire::commands::audit::record_for(shared, &client, now, events, result);
+        match ran {
+            Some(Ok(d)) => Ok(d),
+            Some(Err(e)) => Err(AdminError::bad(e.errmsg)),
+            None => Err(AdminError::bad("not a command of the embedding providers")),
         }
     }
 }
@@ -1621,6 +1669,15 @@ impl AdminBackend for NodeAdmin {
         self.command_as(cmd, caller)
     }
 
+    fn embedding_providers(
+        &self,
+        cmd: &Document,
+        tenant: Option<&str>,
+        caller: Option<&UserName>,
+    ) -> Answer {
+        self.provider_command(cmd, tenant, caller)
+    }
+
     fn drop_tenant(&self, name: &str) -> Answer {
         crate::admin_tenants::drop(self, name)
     }
@@ -1827,6 +1884,8 @@ pub enum AdminAction {
     ApiKey(crate::admin_apikeys::ApiKeyAction),
     /// `model list|load|drop` (026 FR-014, FR-101).
     Model(crate::admin_models::ModelAction),
+    /// `embedding provider set|show|clear` (026 FR-101).
+    Provider(crate::admin_providers::ProviderAction),
 }
 
 /// Options of `teseladb admin`.
@@ -1949,7 +2008,14 @@ pub fn parse(args: &[String]) -> Result<AdminOpts, String> {
             | "name"
             | "primary"
             | "allow"
-            | "security-parameters" => {
+            | "security-parameters"
+            | "tenant"
+            | "api"
+            | "endpoint"
+            | "model"
+            | "rerank-model"
+            | "indexing-key-file"
+            | "query-key-file" => {
                 opts.push((name.to_owned(), value));
             }
             limit if crate::admin_tenants::LIMIT_OPTIONS.contains(&limit) => {
@@ -2033,11 +2099,13 @@ pub fn parse(args: &[String]) -> Result<AdminOpts, String> {
                 crate::admin_tenants::parse(words, &opts),
                 crate::admin_apikeys::parse(words, &opts),
                 crate::admin_models::parse(words, &opts),
+                crate::admin_providers::parse(words, &opts),
             ) {
-                (Some(t), _, _) => AdminAction::Tenant(t?),
-                (None, Some(k), _) => AdminAction::ApiKey(k?),
-                (None, None, Some(m)) => AdminAction::Model(m?),
-                (None, None, None) => return Err((*ADMIN_USAGE).to_owned()),
+                (Some(t), _, _, _) => AdminAction::Tenant(t?),
+                (None, Some(k), _, _) => AdminAction::ApiKey(k?),
+                (None, None, Some(m), _) => AdminAction::Model(m?),
+                (None, None, None, Some(p)) => AdminAction::Provider(p?),
+                (None, None, None, None) => return Err((*ADMIN_USAGE).to_owned()),
             }
         }
     };
@@ -2110,7 +2178,15 @@ usage: teseladb admin [--node <ip:port>] [--format text|json] [--dbpath <dir>]
   tenant usage <name>
   apikey create --user <u> --db <db> [--role <role>@<db>]... [--expires-after-days <n>]
   apikey list [--user <u>]
-  apikey revoke <keyId>";
+  apikey revoke <keyId>
+  model list
+  model load <file> | <name> --from <dir> | --from-onnx <file>
+  model drop <name>
+  embedding provider set [--tenant <name>] --name <n> --api <form> --endpoint <url>
+    [--model <name>:<dims>[:<d1,d2,...>]]... [--rerank-model <name>]...
+    [--indexing-key-file <file|->] [--query-key-file <file|->]
+  embedding provider show [--tenant <name>] [--name <n>]
+  embedding provider clear [--tenant <name>] --name <n>";
 
 /// Runs `teseladb admin` against the node's port; the exit code: 0 correct, 1 error.
 pub fn run(o: &AdminOpts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -2172,6 +2248,8 @@ pub fn run(o: &AdminOpts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         },
         // A load takes one request per portion.
         AdminAction::Model(m) => return crate::admin_models::run(o, m, out, err),
+        // The keys are read from their files or the standard input, never from the command line.
+        AdminAction::Provider(p) => return crate::admin_providers::run(o, p, out, err),
     };
     let tls = match o.tls.client() {
         Ok(t) => t,
@@ -2299,6 +2377,11 @@ fn text(action: &AdminAction, doc: Option<&Document>, raw: &[u8]) -> String {
         AdminAction::Metrics => out.push_str(&String::from_utf8_lossy(raw)),
         AdminAction::ApiKey(k) => out.push_str(&crate::admin_apikeys::text(k, doc)),
         AdminAction::Model(m) => out.push_str(&crate::admin_models::text(m, doc)),
+        AdminAction::Provider(p) => {
+            if let Some(d) = doc {
+                out.push_str(&crate::admin_providers::text(p, d));
+            }
+        }
         AdminAction::Split { .. }
         | AdminAction::Merge { .. }
         | AdminAction::Relocate { .. }
@@ -2642,6 +2725,18 @@ mod tests {
         fn embedding_models(&self, cmd: &Document, caller: Option<&UserName>) -> Answer {
             self.callers.lock().unwrap().push(caller.map(|u| u.user.clone()));
             self.called(format!("models {}", cmd.iter().next().map_or("", |(k, _)| k)))
+        }
+        fn embedding_providers(
+            &self,
+            cmd: &Document,
+            tenant: Option<&str>,
+            caller: Option<&UserName>,
+        ) -> Answer {
+            self.callers.lock().unwrap().push(caller.map(|u| u.user.clone()));
+            let first = cmd.iter().next().map_or_else(String::new, |(k, v)| format!("{k}={v:?}"));
+            let keys = ["indexingKey", "queryKey"].iter().filter(|k| cmd.get(k).is_some()).count();
+            let clear = cmd.get("clear").is_some();
+            self.called(format!("providers {first} tenant={tenant:?} keys={keys} clear={clear}"))
         }
         fn tenants(&self) -> Answer {
             self.called("tenants".into())

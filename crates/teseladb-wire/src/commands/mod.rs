@@ -32,6 +32,7 @@ pub mod cluster_admin;
 pub mod coll_mod_kinds;
 mod command_list;
 pub mod embedding_models;
+pub mod embedding_providers;
 mod min_max;
 pub(crate) use command_list::in_api_v1;
 mod coll_stats_shards;
@@ -988,6 +989,32 @@ pub trait Backend {
             "this node has no catalog of embedding models",
         ))
     }
+    /// Proposes a change of the embedding providers (kind 59) and waits until this node's copy applied it: what Group
+    /// 0 refused, if it refused it (026 FR-062).
+    fn embed_provider_change(
+        &mut self,
+        _cmd: teseladb_meta::command::Group0Command,
+    ) -> Result<Result<(), teseladb_meta::group0::Group0Error>, CommandError> {
+        Err(CommandError::new(
+            crate::error::ILLEGAL_OPERATION,
+            "this node keeps no embedding providers",
+        ))
+    }
+    /// Key `plain` of provider `provider` of tenant `tenant`, for `key`, sealed with the cluster's current archive key
+    /// (026 FR-063, 013 FR-040): the cluster's first key is made when it has none. A node that can neither open nor
+    /// make a key the other nodes open refuses it; the key is never kept in clear.
+    fn seal_provider_key(
+        &mut self,
+        _tenant: u32,
+        _provider: &str,
+        _key: teseladb_meta::embedding_providers::KeyUse,
+        _plain: &[u8],
+    ) -> Result<teseladb_meta::embedding_providers::SealedSecret, CommandError> {
+        Err(CommandError::new(
+            crate::error::INVALID_OPTIONS,
+            "this node has no key of the cluster to seal a provider's keys with",
+        ))
+    }
     /// Writes the bytes of the model file `sha` at `offset` into this node's copy, as `loadEmbeddingModel` reads its
     /// portions back from the system collection (026 FR-014).
     fn embed_copy_put(
@@ -1795,6 +1822,7 @@ pub fn data_command_names() -> impl Iterator<Item = &'static str> {
         .chain(&roles::NAMES)
         .chain(&api_keys::NAMES)
         .chain(&embedding_models::NAMES)
+        .chain(&embedding_providers::NAMES)
         .chain(&replset::NAMES)
         .copied()
 }
@@ -2234,6 +2262,10 @@ fn dispatch<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Comma
         other if embedding_models::NAMES.contains(&other) => {
             let name = other.to_owned();
             embedding_models::run(ctx).unwrap_or_else(|| Err(not_found_error(&name)))
+        }
+        other if embedding_providers::NAMES.contains(&other) => {
+            let name = other.to_owned();
+            embedding_providers::run(ctx).unwrap_or_else(|| Err(not_found_error(&name)))
         }
         other if replset::NAMES.contains(&other) => {
             let name = other.to_owned();

@@ -319,11 +319,18 @@ pub enum ActionType {
     ManageEmbeddingModels,
     /// `listEmbeddingModels`: TeselaDB's own, `listEmbeddingModels` on the cluster (026 FR-109).
     ListEmbeddingModels,
+    /// `manageEmbeddingProviders`: TeselaDB's own, `setEmbeddingProvider` on the cluster (026 FR-109).
+    ManageEmbeddingProviders,
+    /// `getEmbeddingProvider`: TeselaDB's own, `getEmbeddingProvider` on the cluster (026 FR-109).
+    GetEmbeddingProvider,
+    /// `embed`: TeselaDB's own, on a database: a model of a provider used outside an index, by `embed()` and
+    /// `rerank()` of the SQL, `POST /v1/embeddings` and `$rerank` (026 FR-109). No built-in role brings it.
+    Embed,
 }
 
 impl ActionType {
     /// Every action, in the reference server's order, and TeselaDB's own after them.
-    pub const ALL: [ActionType; 156] = [
+    pub const ALL: [ActionType; 159] = [
         ActionType::AddShard,
         ActionType::Analyze,
         ActionType::AnalyzeShardKey,
@@ -480,6 +487,9 @@ impl ActionType {
         ActionType::ApplyOps,
         ActionType::ManageEmbeddingModels,
         ActionType::ListEmbeddingModels,
+        ActionType::ManageEmbeddingProviders,
+        ActionType::GetEmbeddingProvider,
+        ActionType::Embed,
     ];
 
     /// Its name.
@@ -645,6 +655,9 @@ impl ActionType {
             ActionType::ApplyOps => "applyOps",
             ActionType::ManageEmbeddingModels => "manageEmbeddingModels",
             ActionType::ListEmbeddingModels => "listEmbeddingModels",
+            ActionType::ManageEmbeddingProviders => "manageEmbeddingProviders",
+            ActionType::GetEmbeddingProvider => "getEmbeddingProvider",
+            ActionType::Embed => "embed",
         }
     }
 }

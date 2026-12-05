@@ -221,9 +221,71 @@ fn the_embedding_options_have_their_defaults() {
             step_tokens: 512,
             job_memory_bytes: 1 << 20,
             model_memory_bytes: 512 << 20,
+            queue_bytes_per_core: 64 << 20,
+            provider_fail_after: std::time::Duration::from_secs(15 * 60),
+            provider_allowed_networks: Vec::new(),
         }
     );
     assert_eq!(o.embed, EmbedOpts::default());
+}
+
+/// 026 T183 (FR-069, FR-079, FR-102): `--embed-queue-bytes`, `--embed-provider-fail-after` and
+/// `--embed-provider-allowed-networks`, from the command line or the `teseladb.embed` section, with their limits.
+#[test]
+fn the_provider_options_from_the_command_line_or_the_file_within_their_limits() {
+    use std::time::Duration;
+    let o = with_file(
+        "start --embed-queue-bytes 128M --embed-provider-fail-after 30m \
+         --embed-provider-allowed-networks 10.1.0.0/16,fd00::/8",
+        "",
+    )
+    .unwrap();
+    assert_eq!(o.embed.queue_bytes_per_core, 128 << 20);
+    assert_eq!(o.embed.provider_fail_after, Duration::from_secs(30 * 60));
+    assert_eq!(o.embed.provider_allowed_networks, ["10.1.0.0/16", "fd00::/8"]);
+    let file = "teseladb:\n  embed:\n    queueBytes: 1G\n    providerFailAfter: 2h\n    \
+                providerAllowedNetworks:\n      - 192.168.10.0/24\n      - 172.16.0.0/12\n";
+    assert_eq!(
+        yaml_args(file.as_bytes()).unwrap(),
+        [
+            "--embed-queue-bytes=1G",
+            "--embed-provider-fail-after=2h",
+            "--embed-provider-allowed-networks=192.168.10.0/24,172.16.0.0/12",
+        ]
+    );
+    let o = with_file("start --config c.yaml", file).unwrap();
+    assert_eq!(o.embed.queue_bytes_per_core, 1 << 30);
+    assert_eq!(o.embed.provider_fail_after, Duration::from_secs(2 * 3600));
+    assert_eq!(o.embed.provider_allowed_networks, ["192.168.10.0/24", "172.16.0.0/12"]);
+    for (args, what) in [
+        ("--embed-queue-bytes 512K", "--embed-queue-bytes: `512K` (1M to 16G)"),
+        ("--embed-queue-bytes 17G", "--embed-queue-bytes: `17G` (1M to 16G)"),
+        ("--embed-provider-fail-after 30s", "--embed-provider-fail-after: `30s` (1m to 7d)"),
+        ("--embed-provider-fail-after 8d", "--embed-provider-fail-after: `8d` (1m to 7d)"),
+        (
+            "--embed-provider-fail-after soon",
+            "--embed-provider-fail-after: `soon` is not a duration",
+        ),
+        (
+            "--embed-provider-allowed-networks 10.0.0.0/33",
+            "--embed-provider-allowed-networks: `10.0.0.0/33` is not a network in CIDR notation",
+        ),
+        (
+            "--embed-provider-allowed-networks example.net",
+            "--embed-provider-allowed-networks: `example.net` is not a network in CIDR notation",
+        ),
+    ] {
+        let e = with_file(&format!("start {args}"), "").unwrap_err();
+        assert!(e.contains(what), "{args}: {e}");
+    }
+    let o = with_file("start --embed-queue-bytes 1M --embed-provider-fail-after 7d", "").unwrap();
+    assert_eq!(o.embed.queue_bytes_per_core, 1 << 20);
+    assert_eq!(o.embed.provider_fail_after, Duration::from_secs(7 * 86_400));
+    for opt in
+        ["--embed-queue-bytes", "--embed-provider-fail-after", "--embed-provider-allowed-networks"]
+    {
+        assert!(teseladb_server::cli::USAGE.contains(opt), "{opt} in the usage");
+    }
 }
 
 /// From the command line, with the units of `--memory-limit`, or from the `teseladb.embed`

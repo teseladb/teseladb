@@ -143,13 +143,14 @@ pub fn all_read_entry(sm: &Group0Sm, cmd: &Group0Command) -> bool {
         // Kind 34 came with format 25, kind 35 with format 26.
         Group0Command::SetNodeVoting { .. } => all_run(sm, SNAPSHOT_VERSION_WITHOUT_ARCHIVE_KEYS),
         Group0Command::ArchiveKey { .. } => all_run(sm, SNAPSHOT_VERSION_WITHOUT_DROPPED_AT),
-        // Kind 36 came with format 28 (007 FR-040), kinds 57, 58 and 60 with format 29 (026 FR-011).
+        // Kind 36 came with format 28 (007 FR-040), kinds 57 to 60 with format 29 (026 FR-011, FR-062).
         Group0Command::SplitRangeTo { .. } => {
             all_run(sm, SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS)
         }
         Group0Command::RegisterEmbeddingModel(_)
         | Group0Command::SetEmbeddingModelState { .. }
-        | Group0Command::SetNodeInference { .. } => all_run(sm, SNAPSHOT_VERSION),
+        | Group0Command::SetNodeInference { .. }
+        | Group0Command::SetEmbeddingProvider { .. } => all_run(sm, SNAPSHOT_VERSION),
         // The limits' last byte was a `bool`: the archive and SQL switches give it values a node
         // of the version before refuses.
         Group0Command::SetTenantLimits { limits, .. } if switched(limits) => {

@@ -51,7 +51,7 @@ pub(crate) fn in_api_v1(name: &str) -> bool {
 const T: bool = true;
 const F: bool = false;
 
-pub(super) const COMMANDS: [CommandInfo; 171] = [
+pub(super) const COMMANDS: [CommandInfo; 173] = [
     c("_mergeAuthzCollections", "no help defined", [T, T, F, T, F, F]),
     c(
         "abortMoveCollection",
@@ -204,6 +204,11 @@ pub(super) const COMMANDS: [CommandInfo; 171] = [
         [T, T, F, T, F, F],
     ),
     c("getDiagnosticData", "get latest diagnostic data collection snapshot", [T, T, T, T, F, F]),
+    c(
+        "getEmbeddingProvider",
+        "show the embedding providers of the tenant, without their keys",
+        [T, T, T, T, F, F],
+    ),
     c("getLog", "{ getLog : '*' }  OR { getLog : 'global' }", [T, T, T, T, F, F]),
     c("getMore", "retrieve more documents for a cursor id", [T, T, T, F, F, T]),
     c("getParameter", teseladb_names::HELP_GET_PARAMETER, [T, T, T, T, F, F]),
@@ -382,6 +387,11 @@ pub(super) const COMMANDS: [CommandInfo; 171] = [
     c(
         "setDefaultRWConcern",
         "Sets the default read or write concern for a cluster",
+        [T, T, F, T, F, F],
+    ),
+    c(
+        "setEmbeddingProvider",
+        "set, change or clear an embedding provider of the tenant",
         [T, T, F, T, F, F],
     ),
     c(

@@ -176,6 +176,9 @@ const ROWS: &[Row] = &[
     ("loadEmbeddingModel", On::Cluster, &[A::ManageEmbeddingModels]),
     ("dropEmbeddingModel", On::Cluster, &[A::ManageEmbeddingModels]),
     ("listEmbeddingModels", On::Cluster, &[A::ListEmbeddingModels]),
+    // The embedding providers (026 FR-109): on the cluster, for the tenant the command runs in.
+    ("setEmbeddingProvider", On::Cluster, &[A::ManageEmbeddingProviders]),
+    ("getEmbeddingProvider", On::Cluster, &[A::GetEmbeddingProvider]),
     ("top", On::Cluster, &[A::Top]),
     ("shardingState", On::Cluster, &[A::ShardingState]),
     ("replSetGetStatus", On::Cluster, &[A::ReplSetGetStatus]),

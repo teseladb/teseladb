@@ -12,6 +12,9 @@ pub const PASSWORD_MASK: &str = "xxx";
 pub const VALUE_MASK: &str = "###";
 /// The field of a password.
 const PASSWORD_FIELD: &str = "pwd";
+/// The fields of the keys of an embedding provider (`setEmbeddingProvider`, 026 FR-063), which the audit writes as
+/// [`VALUE_MASK`].
+const PROVIDER_KEY_FIELDS: [&str; 2] = ["indexingKey", "queryKey"];
 /// The field of the database of a command.
 const DB_FIELD: &str = "$db";
 
@@ -166,6 +169,7 @@ pub fn redact_args(cmd: &Document) -> Document {
     for (k, v) in cmd.iter() {
         let kept = match v {
             _ if k == PASSWORD_FIELD => Value::String(PASSWORD_MASK.to_owned()),
+            _ if PROVIDER_KEY_FIELDS.contains(&k) => Value::String(VALUE_MASK.to_owned()),
             _ if k == DB_FIELD => v.clone(),
             Value::Document(_) | Value::Array(_) => mask(v),
             other => other.clone(),
@@ -329,6 +333,16 @@ pub fn embedding_model(name: &str, version: i64, sha256: &[u8; 32], origin: &str
         .with("version", Value::Int64(version))
         .with("sha256", hex)
         .with("origin", origin)
+}
+
+/// `setEmbeddingProvider` (026 FR-078, 013 `contracts/audit-log.md`): the tenant's name (empty for the default one),
+/// the provider's name, its endpoint and the names of the fields that change; never a key.
+pub fn embedding_provider(tenant: &str, name: &str, endpoint: &str, changed: &[&str]) -> Document {
+    Document::new()
+        .with("tenant", tenant)
+        .with("name", name)
+        .with("endpoint", endpoint)
+        .with("changed", Value::Array(changed.iter().map(|c| Value::from(*c)).collect()))
 }
 
 /// `shutdown`: nothing.

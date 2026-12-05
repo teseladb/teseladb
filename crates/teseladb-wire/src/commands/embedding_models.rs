@@ -69,6 +69,8 @@ pub struct EmbedModelsView {
     pub live: Vec<NodeId>,
     /// `(db.collection, index name)` of each search index that pins a model.
     pub pinned_names: BTreeMap<IndexId, (String, String)>,
+    /// The embedding providers of every tenant, their keys sealed (FR-062).
+    pub providers: teseladb_meta::embedding_providers::EmbeddingProviders,
 }
 
 /// A load in progress, as [`LOADS_COLL`] keeps it.

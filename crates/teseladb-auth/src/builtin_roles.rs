@@ -2,8 +2,9 @@
 //! them with `showPrivileges` (measured). Written by `scripts/gen-builtin-roles.py` from
 //! the recorded answers of the reference server; do not edit. A database role names its own database as
 //! [`ROLE_DB`]. TeselaDB's own actions go last in a role's list, in the roles 013
-//! `contracts/privileges.md` gives them to: `manageEmbeddingModels` in `clusterManager` and `root`,
-//! `listEmbeddingModels` in those and `clusterMonitor` (026 FR-109).
+//! `contracts/privileges.md` gives them to: `manageEmbeddingModels` and `manageEmbeddingProviders` in
+//! `clusterManager` and `root`, `listEmbeddingModels` and `getEmbeddingProvider` in those and `clusterMonitor`, and
+//! `embed` in none (026 FR-109).
 
 use crate::actions::ActionType as A;
 use crate::privileges::Res;
@@ -189,6 +190,7 @@ pub fn privileges(name: &str) -> Option<Privileges> {
                     A::GetClusterParameter,
                     A::GetCmdLineOpts,
                     A::GetDefaultRWConcern,
+                    A::GetEmbeddingProvider,
                     A::GetLog,
                     A::GetParameter,
                     A::GetShardMap,
@@ -207,6 +209,7 @@ pub fn privileges(name: &str) -> Option<Privileges> {
                     A::ListShards,
                     A::LogRotate,
                     A::ManageEmbeddingModels,
+                    A::ManageEmbeddingProviders,
                     A::Netstat,
                     A::OidcListKeys,
                     A::OidcRefreshKeys,
@@ -385,6 +388,8 @@ pub fn privileges(name: &str) -> Option<Privileges> {
                     A::TransitionToDedicatedConfigServer,
                     A::ManageEmbeddingModels,
                     A::ListEmbeddingModels,
+                    A::ManageEmbeddingProviders,
+                    A::GetEmbeddingProvider,
                 ],
             ),
             (
@@ -609,6 +614,7 @@ pub fn privileges(name: &str) -> Option<Privileges> {
                     A::Top,
                     A::UseUUID,
                     A::ListEmbeddingModels,
+                    A::GetEmbeddingProvider,
                 ],
             ),
             (
@@ -1597,6 +1603,8 @@ pub fn privileges(name: &str) -> Option<Privileges> {
                     A::ApplyOps,
                     A::ManageEmbeddingModels,
                     A::ListEmbeddingModels,
+                    A::ManageEmbeddingProviders,
+                    A::GetEmbeddingProvider,
                 ],
             ),
             (

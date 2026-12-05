@@ -1981,6 +1981,23 @@ impl Backend for TxnBackend<'_> {
         self.inner.embed_model_change(cmd)
     }
 
+    fn embed_provider_change(
+        &mut self,
+        cmd: teseladb_meta::command::Group0Command,
+    ) -> Result<Result<(), teseladb_meta::group0::Group0Error>, CommandError> {
+        self.inner.embed_provider_change(cmd)
+    }
+
+    fn seal_provider_key(
+        &mut self,
+        tenant: u32,
+        provider: &str,
+        key: teseladb_meta::embedding_providers::KeyUse,
+        plain: &[u8],
+    ) -> Result<teseladb_meta::embedding_providers::SealedSecret, CommandError> {
+        self.inner.seal_provider_key(tenant, provider, key, plain)
+    }
+
     fn embed_copy_put(
         &mut self,
         sha: &[u8; 32],

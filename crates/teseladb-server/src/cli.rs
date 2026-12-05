@@ -181,7 +181,7 @@ pub struct StartOpts {
 
 /// The options of the embeddings (026 `contracts/options-metrics.md`, the `teseladb.embed`
 /// section of the file).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmbedOpts {
     /// `--embed-query-cache-bytes`: the cache of embedded queries of each core (FR-040).
     pub query_cache_bytes_per_core: u64,
@@ -192,6 +192,14 @@ pub struct EmbedOpts {
     /// `--embed-model-memory-bytes`: the memory of the loaded models with their prepared weights,
     /// which the node locks (FR-014, FR-049).
     pub model_memory_bytes: u64,
+    /// `--embed-queue-bytes`: the queue of the texts waiting for levels 2 and 3 of each core (FR-069).
+    pub queue_bytes_per_core: u64,
+    /// `--embed-provider-fail-after`: how long an error of the whole index that retrying does not mend lasts before
+    /// the index goes `FAILED` (FR-069).
+    pub provider_fail_after: std::time::Duration,
+    /// `--embed-provider-allowed-networks`: the private networks, in CIDR notation, the node connects to as the
+    /// endpoint of a provider (FR-079, `contracts/provider.md`, «Direcciones»).
+    pub provider_allowed_networks: Vec<String>,
 }
 
 impl Default for EmbedOpts {
@@ -201,6 +209,9 @@ impl Default for EmbedOpts {
             step_tokens: EMBED_STEP_TOKENS_DEFAULT,
             job_memory_bytes: EMBED_JOB_MEMORY.default,
             model_memory_bytes: EMBED_MODEL_MEMORY.default,
+            queue_bytes_per_core: EMBED_QUEUE.default,
+            provider_fail_after: EMBED_PROVIDER_FAIL_AFTER_DEFAULT,
+            provider_allowed_networks: Vec::new(),
         }
     }
 }
@@ -241,6 +252,66 @@ pub(crate) const EMBED_QUERY_CACHE_BYTES: &str = EMBED_QUERY_CACHE.name;
 pub(crate) const EMBED_JOB_MEMORY_BYTES: &str = EMBED_JOB_MEMORY.name;
 /// `--embed-model-memory-bytes <bytes>`.
 pub(crate) const EMBED_MODEL_MEMORY_BYTES: &str = EMBED_MODEL_MEMORY.name;
+/// `--embed-queue-bytes`: 64 MiB per core by default, from 1 MiB, a batch of texts, to 16 GiB.
+const EMBED_QUEUE: SizeOption =
+    SizeOption { name: "embed-queue-bytes", default: 64 * MIB, min: MIB, max: 16 * GIB };
+/// `--embed-queue-bytes <bytes>`.
+pub(crate) const EMBED_QUEUE_BYTES: &str = EMBED_QUEUE.name;
+/// `--embed-provider-fail-after <90s|30m|1h|2d>`.
+pub(crate) const EMBED_PROVIDER_FAIL_AFTER: &str = "embed-provider-fail-after";
+/// 15 minutes by default.
+const EMBED_PROVIDER_FAIL_AFTER_DEFAULT: std::time::Duration =
+    std::time::Duration::from_secs(15 * 60);
+/// From 1 minute, under which a provider's short outage fails the index, to 7 days.
+const EMBED_PROVIDER_FAIL_AFTER_RANGE: (u64, u64, &str, &str) = (60, 7 * 86_400, "1m", "7d");
+/// `--embed-provider-allowed-networks <cidr>,...`.
+pub(crate) const EMBED_PROVIDER_ALLOWED_NETWORKS: &str = "embed-provider-allowed-networks";
+
+/// `90`, `90s`, `30m`, `1h` or `2d` in seconds.
+fn duration_secs(text: &str) -> Option<u64> {
+    let (n, unit) = match text.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
+        Some((i, _)) => text.split_at(i),
+        None => (text, "s"),
+    };
+    let n: u64 = n.parse().ok()?;
+    let per = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        _ => return None,
+    };
+    n.checked_mul(per)
+}
+
+/// `--embed-provider-fail-after`, its default without it.
+fn fail_after(o: &Opts) -> Result<std::time::Duration, CliError> {
+    let Some(v) = o.get(EMBED_PROVIDER_FAIL_AFTER) else {
+        return Ok(EMBED_PROVIDER_FAIL_AFTER_DEFAULT);
+    };
+    let name = EMBED_PROVIDER_FAIL_AFTER;
+    let secs =
+        duration_secs(v).ok_or_else(|| CliError(format!("--{name}: `{v}` is not a duration")))?;
+    let (min, max, min_text, max_text) = EMBED_PROVIDER_FAIL_AFTER_RANGE;
+    if !(min..=max).contains(&secs) {
+        return err(format!("--{name}: `{v}` ({min_text} to {max_text})"));
+    }
+    Ok(std::time::Duration::from_secs(secs))
+}
+
+/// `--embed-provider-allowed-networks`: each network in CIDR notation, as it came.
+fn allowed_networks(o: &Opts) -> Result<Vec<String>, CliError> {
+    let Some(v) = o.get(EMBED_PROVIDER_ALLOWED_NETWORKS) else { return Ok(Vec::new()) };
+    let name = EMBED_PROVIDER_ALLOWED_NETWORKS;
+    v.split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(|n| match teseladb_auth::restrictions::cidr(n) {
+            Some(_) if n.contains('/') => Ok(n.to_owned()),
+            _ => err(format!("--{name}: `{n}` is not a network in CIDR notation")),
+        })
+        .collect()
+}
 
 /// `bytes` with the largest unit of `--memory-limit` that divides it.
 fn size_text(bytes: u64) -> String {
@@ -280,6 +351,9 @@ fn embed_opts(o: &Opts) -> Result<EmbedOpts, CliError> {
         step_tokens,
         job_memory_bytes: size_option(o, &EMBED_JOB_MEMORY)?,
         model_memory_bytes: size_option(o, &EMBED_MODEL_MEMORY)?,
+        queue_bytes_per_core: size_option(o, &EMBED_QUEUE)?,
+        provider_fail_after: fail_after(o)?,
+        provider_allowed_networks: allowed_networks(o)?,
     })
 }
 
@@ -545,6 +619,9 @@ const START: &[Spec] = &[
     (EMBED_STEP_TOKENS, VALUE),
     (EMBED_JOB_MEMORY_BYTES, VALUE),
     (EMBED_MODEL_MEMORY_BYTES, VALUE),
+    (EMBED_QUEUE_BYTES, VALUE),
+    (EMBED_PROVIDER_FAIL_AFTER, VALUE),
+    (EMBED_PROVIDER_ALLOWED_NETWORKS, VALUE),
     ("log-format", VALUE),
     ("config", VALUE),
     ("logpath", VALUE),
@@ -1472,7 +1549,9 @@ usage:
                  [--insecure [--insecure-allow-remote]] [--archive-url <s3://bucket/prefix?region=r|file:///path>]
                  [--embed-query-cache-bytes <bytes[K|M|G|T]>] [--embed-step-tokens <n>]
                  [--embed-job-memory-bytes <bytes[K|M|G|T]>]
-                 [--embed-model-memory-bytes <bytes[K|M|G|T]>]
+                 [--embed-model-memory-bytes <bytes[K|M|G|T]>] [--embed-queue-bytes <bytes[K|M|G|T]>]
+                 [--embed-provider-fail-after <90s|30m|1h|2d>]
+                 [--embed-provider-allowed-networks <cidr>,...]
                  [--log-format text|json] [--config <file.yaml>]
                  [--logpath <file>] [--logappend] [--quiet | --verbose] [--maxConns <n>]
                  [--networkMessageCompressors <zstd,snappy,zlib|disabled>]

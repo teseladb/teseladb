@@ -645,6 +645,72 @@ fn the_built_in_roles_bring_the_model_catalog_actions_the_contract_gives_them() 
     }
 }
 
+/// 026 T182 (FR-109) and 013 `contracts/privileges.md`: the commands of the embedding providers need
+/// `manageEmbeddingProviders` and `getEmbeddingProvider` on the cluster, whatever `$db` they run on.
+#[test]
+fn the_provider_commands_need_their_actions_on_the_cluster() {
+    assert!(has_rule("setEmbeddingProvider") && has_rule("getEmbeddingProvider"));
+    let set = doc(&[("setEmbeddingProvider", "remote".into())]);
+    let manage = all(&Target::Cluster, &[A::ManageEmbeddingProviders]);
+    assert_eq!(on("admin", &set), manage);
+    assert_eq!(of(&set), manage);
+    let clear = doc(&[("setEmbeddingProvider", "remote".into()), ("clear", true.into())]);
+    assert_eq!(on("admin", &clear), manage);
+    let get = doc(&[("getEmbeddingProvider", 1.into())]);
+    assert_eq!(on("admin", &get), all(&Target::Cluster, &[A::GetEmbeddingProvider]));
+    assert_eq!(A::ManageEmbeddingProviders.name(), "manageEmbeddingProviders");
+    assert_eq!(A::GetEmbeddingProvider.name(), "getEmbeddingProvider");
+    assert_eq!(A::Embed.name(), "embed");
+    for action in [A::ManageEmbeddingProviders, A::GetEmbeddingProvider, A::Embed] {
+        assert!(A::ALL.contains(&action), "{action:?} in the list a custom role is read against");
+    }
+}
+
+/// The two provider actions come with `clusterManager` and `root` (and `clusterAdmin`, which holds what
+/// `clusterManager` holds); `clusterMonitor` brings `getEmbeddingProvider` only. `embed`, on a database, comes with no
+/// built-in role: every role of the matrix of built-in roles is refused it, on its own database and on any other,
+/// save `__system`, which holds every action of every resource. A role of one's own grants it.
+#[test]
+fn the_built_in_roles_bring_the_provider_actions_and_none_brings_embed() {
+    use teseladb_auth::privileges::Privilege;
+    use teseladb_auth::roles::{ADMIN_ROLES, DATABASE_ROLES};
+    let of = |name: &str, db: &str| builtin(&RoleName::new(name, db)).expect("a built-in role");
+    for name in ["clusterManager", "clusterAdmin", "root"] {
+        let role = of(name, ADMIN_DB);
+        assert!(allows(&role, &Target::Cluster, A::ManageEmbeddingProviders), "{name}");
+        assert!(allows(&role, &Target::Cluster, A::GetEmbeddingProvider), "{name}");
+    }
+    let monitor = of("clusterMonitor", ADMIN_DB);
+    assert!(allows(&monitor, &Target::Cluster, A::GetEmbeddingProvider));
+    assert!(!allows(&monitor, &Target::Cluster, A::ManageEmbeddingProviders));
+    for name in ["readWriteAnyDatabase", "dbAdminAnyDatabase", "hostManager", "backup", "restore"] {
+        let role = of(name, ADMIN_DB);
+        assert!(!allows(&role, &Target::Cluster, A::ManageEmbeddingProviders), "{name}");
+        assert!(!allows(&role, &Target::Cluster, A::GetEmbeddingProvider), "{name}");
+    }
+    let matrix = DATABASE_ROLES
+        .iter()
+        .map(|r| (*r, "app"))
+        .chain(DATABASE_ROLES.iter().map(|r| (*r, ADMIN_DB)))
+        .chain(ADMIN_ROLES.iter().filter(|r| **r != "__system").map(|r| (*r, ADMIN_DB)));
+    for (name, db) in matrix {
+        let role = of(name, db);
+        for target in
+            [Target::database("app"), Target::database(ADMIN_DB), Target::database("other")]
+        {
+            assert!(!allows(&role, &target, A::Embed), "{name} on {db} brings embed on {target:?}");
+        }
+    }
+    let own = Value::Document(
+        Document::new()
+            .with("resource", Document::new().with("db", "app").with("collection", ""))
+            .with("actions", Value::Array(vec![Value::from("embed")])),
+    );
+    let own = vec![Privilege::from_value(&own, "app").expect("a privilege of embed")];
+    assert!(allows(&own, &Target::database("app"), A::Embed));
+    assert!(!allows(&own, &Target::database("other"), A::Embed));
+}
+
 /// 013 `contracts/audit-log.md`: each load and each drop of a model leaves its line with the model's name, version,
 /// SHA-256 and origin.
 #[test]

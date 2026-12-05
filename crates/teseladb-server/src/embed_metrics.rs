@@ -26,6 +26,18 @@ use teseladb_wire::commands::search_ops::EmbedIndexState;
 /// The value of the label `reason` of `teseladb_embed_documents_failed_total` for a text the node's model gave no
 /// vector of (`contracts/options-metrics.md`).
 pub const FAILED_BY_MODEL: &str = "model";
+/// The same for a text of an index of level 3, which its provider refused (`contracts/provider.md`, «Reglas del
+/// cliente»).
+pub const FAILED_BY_PROVIDER: &str = "provider";
+
+/// The value of `reason` of the failures of an index of `level`.
+#[must_use]
+pub fn failed_reason(level: ModelLevel) -> &'static str {
+    match level {
+        ModelLevel::Provider => FAILED_BY_PROVIDER,
+        ModelLevel::Static | ModelLevel::Encoder => FAILED_BY_MODEL,
+    }
+}
 
 /// The levels, in the order of their label.
 const LEVELS: [ModelLevel; 3] = [ModelLevel::Static, ModelLevel::Encoder, ModelLevel::Provider];
@@ -175,6 +187,130 @@ pub fn set_model_bytes(bytes: u64) {
     MODEL_BYTES.store(bytes, Ordering::Relaxed);
 }
 
+/// `teseladb_embed_queue_bytes`: the texts waiting in the queues of levels 2 and 3 (`--embed-queue-bytes`).
+static QUEUE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Texts of `bytes` entered a queue of levels 2 or 3.
+pub fn queue_taken(bytes: u64) {
+    QUEUE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Texts of `bytes` left a queue.
+pub fn queue_released(bytes: u64) {
+    let _ = QUEUE_BYTES
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| Some(b.saturating_sub(bytes)));
+}
+
+/// The bytes the queues of levels 2 and 3 hold now.
+#[must_use]
+pub fn queue_bytes() -> u64 {
+    QUEUE_BYTES.load(Ordering::Relaxed)
+}
+
+/// What the node counts of the requests to one provider with one answer code: `teseladb_embed_provider_requests_total`,
+/// `teseladb_embed_provider_errors_total`, `teseladb_embed_provider_retries_total` and `teseladb_embed_provider_seconds`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProviderCounts {
+    /// Requests sent.
+    pub requests: u64,
+    /// Requests that ended in an error.
+    pub errors: u64,
+    /// Requests sent again after an error.
+    pub retries: u64,
+    /// Each bucket's count of the time of the requests, `+Inf` last; not cumulative.
+    pub buckets: [u64; TEXT_BUCKETS.len() + 1],
+    /// The time of the requests, in microseconds.
+    pub sum_micros: u64,
+}
+
+/// The counts of each provider (its name, the label `provider`) and answer code (`code`: the HTTP status, or the
+/// cause of a request without one, such as `timeout` or `address`). No label holds a key, a text or an endpoint.
+static PROVIDERS: std::sync::Mutex<BTreeMap<(String, String), ProviderCounts>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn provider_counts(provider: &str, code: &str, f: impl FnOnce(&mut ProviderCounts)) {
+    let mut all = PROVIDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(all.entry((provider.to_owned(), code.to_owned())).or_default());
+}
+
+/// A request to `provider` answered with `code` in `took`; `error` when it failed.
+pub fn provider_request(provider: &str, code: &str, took: Duration, error: bool) {
+    let micros = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+    let bucket =
+        TEXT_BUCKETS.iter().position(|&(bound, _)| micros <= bound).unwrap_or(TEXT_BUCKETS.len());
+    provider_counts(provider, code, |c| {
+        c.requests += 1;
+        c.errors += u64::from(error);
+        c.buckets[bucket] += 1;
+        c.sum_micros = c.sum_micros.saturating_add(micros);
+    });
+}
+
+/// A request to `provider` sent again after an answer `code`.
+pub fn provider_retry(provider: &str, code: &str) {
+    provider_counts(provider, code, |c| c.retries += 1);
+}
+
+/// The counts of `provider` and `code`.
+#[must_use]
+pub fn provider_counts_of(provider: &str, code: &str) -> ProviderCounts {
+    let all = PROVIDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    all.get(&(provider.to_owned(), code.to_owned())).copied().unwrap_or_default()
+}
+
+/// A counter of the providers' series: its name, its help and the count it shows.
+type ProviderCounter = (&'static str, &'static str, fn(&ProviderCounts) -> u64);
+
+/// The series of the providers' requests.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the sum goes out in seconds as a float, the exposition format's number"
+)]
+fn provider_series(out: &mut String) {
+    use crate::sql::metrics::escape;
+    let all = PROVIDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let labels =
+        |(p, c): &(String, String)| format!("provider=\"{}\",code=\"{}\"", escape(p), escape(c));
+    let counters: [ProviderCounter; 3] = [
+        (
+            "teseladb_embed_provider_requests_total",
+            "Requests sent to an embedding provider.",
+            |c| c.requests,
+        ),
+        (
+            "teseladb_embed_provider_errors_total",
+            "Requests to an embedding provider that failed.",
+            |c| c.errors,
+        ),
+        (
+            "teseladb_embed_provider_retries_total",
+            "Requests to an embedding provider sent again.",
+            |c| c.retries,
+        ),
+    ];
+    for (name, help, value) in counters {
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter");
+        for (k, c) in &all {
+            let _ = writeln!(out, "{name}{{{}}} {}", labels(k), value(c));
+        }
+    }
+    let name = "teseladb_embed_provider_seconds";
+    let _ = writeln!(out, "# HELP {name} Time of the requests to an embedding provider.");
+    let _ = writeln!(out, "# TYPE {name} histogram");
+    for (k, c) in &all {
+        let l = labels(k);
+        let mut cumulative = 0;
+        for (i, (_, le)) in TEXT_BUCKETS.iter().enumerate() {
+            cumulative += c.buckets[i];
+            let _ = writeln!(out, "{name}_bucket{{{l},le=\"{le}\"}} {cumulative}");
+        }
+        cumulative += c.buckets[TEXT_BUCKETS.len()];
+        let _ = writeln!(out, "{name}_bucket{{{l},le=\"+Inf\"}} {cumulative}");
+        let _ = writeln!(out, "{name}_sum{{{l}}} {}", c.sum_micros as f64 / MICROS_PER_SECOND);
+        let _ = writeln!(out, "{name}_count{{{l}}} {}", c.requests);
+    }
+}
+
 /// The level of `model` for the label `level`: the one `levels`, the catalog of embedding models, gives it, and a
 /// provider's for a model the catalog lacks. Without the catalog, a name with `/` is a model of the cluster, taken as
 /// level 1, and any other a provider's.
@@ -220,6 +356,8 @@ pub fn series_of(
                     texts_clipped: s.tally.texts_clipped,
                     documents_failed: s.tally.documents_failed,
                     passages_indexed: s.passages_indexed,
+                    // The derived writes of levels 2 and 3 (026 FR-065 to FR-069) feed it; level 1 proposes none.
+                    derived_bytes: 0,
                 },
             })
         })
@@ -265,9 +403,15 @@ pub fn render(out: &mut String, cores: usize, indexes: &[EmbedIndexSeries]) {
             "Bytes of the loaded models with their prepared weights.",
             MODEL_BYTES.load(Ordering::Relaxed),
         ),
+        (
+            "teseladb_embed_queue_bytes",
+            "Bytes of the texts waiting in the queues of levels 2 and 3.",
+            queue_bytes(),
+        ),
     ] {
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}");
     }
+    provider_series(out);
 }
 
 /// The four labels that name the index of `s`: `tenant`, `db`, `coll` and `index`, escaped.
@@ -329,7 +473,17 @@ fn index_series(out: &mut String, indexes: &[EmbedIndexSeries]) {
     let _ = writeln!(out, "# TYPE {name} counter");
     for (l, s) in &named {
         let n = s.metrics.documents_failed;
-        let _ = writeln!(out, "{name}{{{l},reason=\"{FAILED_BY_MODEL}\"}} {n}");
+        let reason = failed_reason(s.level);
+        let _ = writeln!(out, "{name}{{{l},reason=\"{reason}\"}} {n}");
+    }
+    let name = "teseladb_embed_derived_bytes_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Bytes of the derived writes the index proposed to the log of its ranges."
+    );
+    let _ = writeln!(out, "# TYPE {name} counter");
+    for (l, s) in &named {
+        let _ = writeln!(out, "{name}{{{l}}} {}", s.metrics.derived_bytes);
     }
     // What `maxPassagesPerIndex` of 021 `quotas.md` reads: each node that serves the index holds all its passages.
     let name = "teseladb_embed_passages_indexed";
@@ -361,7 +515,70 @@ mod tests {
                 texts_clipped: 2,
                 documents_failed: 3,
                 passages_indexed: 8,
+                derived_bytes: 4_096,
             },
+        }
+    }
+
+    /// 026 T183 (FR-045, FR-069, FR-102): the queue of levels 2 and 3, the bytes of the derived writes of each index,
+    /// the failures of a provider's index by their reason and the requests to each provider by answer code.
+    #[test]
+    fn the_queue_the_derived_writes_and_the_providers_have_their_series() {
+        let before = rendered(1, &[]);
+        for family in [
+            "teseladb_embed_queue_bytes gauge",
+            "teseladb_embed_derived_bytes_total counter",
+            "teseladb_embed_provider_requests_total counter",
+            "teseladb_embed_provider_errors_total counter",
+            "teseladb_embed_provider_retries_total counter",
+            "teseladb_embed_provider_seconds histogram",
+        ] {
+            let line = format!("# TYPE {family}");
+            assert_eq!(before.matches(&line).count(), 1, "{line} once in {before}");
+        }
+        queue_taken(3_000);
+        queue_released(1_000);
+        queue_released(5_000);
+        assert_eq!(queue_bytes(), 0, "never below 0");
+        queue_taken(2_048);
+        let p = "lane-e026-bc-provider";
+        provider_request(p, "200", Duration::from_millis(40), false);
+        provider_request(p, "429", Duration::from_millis(2), true);
+        provider_retry(p, "429");
+        let ok = provider_counts_of(p, "200");
+        assert_eq!((ok.requests, ok.errors, ok.retries), (1, 0, 0));
+        let limited = provider_counts_of(p, "429");
+        assert_eq!((limited.requests, limited.errors, limited.retries), (1, 1, 1));
+        let indexes = [
+            index("app.docs", "semantic", ModelLevel::Encoder, 0),
+            index("app.docs", "remote", ModelLevel::Provider, 0),
+        ];
+        let out = rendered(1, &indexes);
+        queue_released(2_048);
+        let labels = |i: &str| format!("tenant=\"acme\",db=\"app\",coll=\"docs\",index=\"{i}\"");
+        for line in [
+            "teseladb_embed_queue_bytes 2048".to_owned(),
+            format!("teseladb_embed_derived_bytes_total{{{}}} 4096", labels("semantic")),
+            format!(
+                "teseladb_embed_documents_failed_total{{{},reason=\"{FAILED_BY_MODEL}\"}} 3",
+                labels("semantic")
+            ),
+            format!(
+                "teseladb_embed_documents_failed_total{{{},reason=\"{FAILED_BY_PROVIDER}\"}} 3",
+                labels("remote")
+            ),
+            format!("teseladb_embed_provider_requests_total{{provider=\"{p}\",code=\"200\"}} 1"),
+            format!("teseladb_embed_provider_errors_total{{provider=\"{p}\",code=\"429\"}} 1"),
+            format!("teseladb_embed_provider_retries_total{{provider=\"{p}\",code=\"429\"}} 1"),
+            format!("teseladb_embed_provider_seconds_count{{provider=\"{p}\",code=\"200\"}} 1"),
+            format!(
+                "teseladb_embed_provider_seconds_bucket{{provider=\"{p}\",code=\"200\",le=\"0.05\"}} 1"
+            ),
+            format!(
+                "teseladb_embed_provider_seconds_bucket{{provider=\"{p}\",code=\"200\",le=\"0.01\"}} 0"
+            ),
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line} in {out}");
         }
     }
 
@@ -480,6 +697,7 @@ mod tests {
             texts_clipped: 1,
             documents_failed: 2,
             passages_indexed: 3,
+            derived_bytes: 0,
         };
         let series = |tenant: &str, db: &str, coll: &str, index: &str, level| EmbedIndexSeries {
             tenant: tenant.to_owned(),

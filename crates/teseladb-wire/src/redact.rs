@@ -111,11 +111,11 @@ pub fn sql_command(cmd: &Document, redact: bool) -> Document {
 /// The command `cmd` as the slow query log and `currentOp` show it (013 FR-027): with `redact`, a `sql` command as
 /// [`sql_command`] writes it and any other with its values as [`value`] writes them, its name's value (the
 /// collection) and `$db` kept, so that no value of a document, no query text and no vector of a search (026 FR-108)
-/// reaches them; without `redact`, as it came.
+/// reaches them; without `redact`, as it came. The keys of an embedding provider are hidden either way (026 FR-063).
 #[must_use]
 pub fn command(cmd: &Document, redact: bool) -> Document {
     if !redact {
-        return cmd.clone();
+        return crate::commands::embedding_providers::hide_keys(cmd);
     }
     let Some((name, _)) = cmd.iter().next() else { return Document::new() };
     if name == "sql" {
