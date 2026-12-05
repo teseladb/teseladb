@@ -99,7 +99,9 @@ fn the_bytes_never_pass_the_capacity() {
     let one = QueryKey::entry_bytes(&key(1, "a"), 4);
     let capacity = one * 3 + one / 2;
     let mut c = QueryCache::new(capacity);
-    for i in 0..100u32 {
+    // Under Miri a dozen inserts already evict several times over; natively, a hundred.
+    let inserts: u32 = if cfg!(miri) { 12 } else { 100 };
+    for i in 0..inserts {
         assert!(c.insert(key(i % 7, &i.to_string()), vector(f32::from(u16::try_from(i).unwrap()))));
         assert!(c.bytes() <= capacity, "{} > {capacity}", c.bytes());
     }
