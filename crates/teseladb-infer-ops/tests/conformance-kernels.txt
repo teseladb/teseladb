@@ -32,3 +32,8 @@ Sin
 Sinh
 Sqrt
 Tan
+
+# The unary element-wise operators on the vectorized functions of teseladb-infer-math (math/unary, T230).
+Erf
+Exp
+Tanh

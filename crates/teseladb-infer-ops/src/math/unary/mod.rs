@@ -6,9 +6,10 @@
 // Origin: 21cfaba67e1ca24e38c93dd091f105a925c5541993fdc84516303932ee921f79
 // Origin: 9171302e73cab386f782fcc3316315d91de21194b904cc095b3bb3dacd57c16b
 // Origin: e8f2b8002cb56bf04417c6f29cd619bf6276534b5945b8b2134fffc7fbba51eb
-//! The unary element-wise operators (026 T238, FR-117), from the original's element-wise kernels and its Round, Sign,
-//! IsNaN and IsInf kernels on the CPU: each output element is a function of the input element at its place, and the
-//! output has the input's shape.
+// Origin: 1bf59c6788cd280916c1a658089958282fd6cb45d6d3d97ea5db06152558f5b7
+//! The unary element-wise operators (026 T238, T230, FR-117), from the original's element-wise kernels, its Tanh
+//! and its Round, Sign, IsNaN and IsInf kernels on the CPU: each output element is a function of the input element at
+//! its place, and the output has the input's shape.
 //!
 //! The kernels are registered as the original registers them, by operator, version range and element type, in the
 //! types of contracts/graph-runtime.md; the 16-bit floats stay out. The original computes them with Eigen's array
@@ -16,8 +17,9 @@
 //! floor, ceiling, reciprocal, square root, natural logarithm, the trigonometric and hyperbolic functions, rounding to
 //! the nearest even integer, the sign (0 for a zero or a NaN), the tests of NaN and infinity, logical and bitwise
 //! negation. The absolute value and the negation of the least integer of a signed type give that integer, as the
-//! original's two's complement arithmetic does. Exp, Erf and Tanh, whose float kernels call the math library's
-//! exponential, erf and tanh, belong to the family and are not registered until `teseladb-infer-math` has them.
+//! original's two's complement arithmetic does. The float kernels of Exp, Erf and Tanh run the vectorized exponential,
+//! error function and hyperbolic tangent of `teseladb-infer-math` with the fastest kernel of the CPU, as the original
+//! runs those of its math library; their double kernels, Eigen's in the original, the functions of Rust's library.
 //!
 //! The work is split over the job's threads in stretches of [`ELEMENTS_PER_TASK`] elements, as the original splits
 //! its element-wise work over its thread pool.
@@ -30,6 +32,8 @@ use teseladb_infer::exec::{
     OpKernel, Parallel,
 };
 use teseladb_infer::tensor::{DataType, Element, Tensor, TensorError};
+use teseladb_infer_math::func::{self, FuncError};
+use teseladb_infer_math::platform::FloatKernel;
 
 /// Elements of one task of the split over the job's threads; the original's Erf uses the same length per task.
 pub const ELEMENTS_PER_TASK: usize = 4096;
@@ -111,6 +115,64 @@ impl<F: UnaryFn> OpKernel for Unary<F> {
 /// Builds the kernel of `F`.
 fn create<F: UnaryFn>(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     Ok(Box::new(Unary::<F>(PhantomData)))
+}
+
+/// A vectorized function of `teseladb-infer-math` from one buffer of `f32` into another of the same length.
+type VectorFn = fn(FloatKernel, &[f32], &mut [f32]) -> Result<(), FuncError>;
+
+/// The float kernel of Exp, Erf or Tanh: the vectorized function on the CPU's fastest kernel, chosen when the kernel
+/// is built, over stretches of [`ELEMENTS_PER_TASK`] on the job's threads.
+struct Vectorized {
+    f: VectorFn,
+    kernel: FloatKernel,
+}
+
+fn func_error(e: FuncError) -> KernelError {
+    KernelError::Invalid(e.to_string())
+}
+
+impl OpKernel for Vectorized {
+    fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
+        let input = ctx.required_input(0)?;
+        let parallel = ctx.parallel();
+        let x = elements::<f32>(input)?;
+        let y = ctx.required_output(0, *input.shape())?;
+        let y = y.as_mut_slice::<f32>()?;
+        let (f, kernel) = (self.f, self.kernel);
+        if parallel.degree_of_parallelism() <= 1 || x.len() <= ELEMENTS_PER_TASK {
+            return f(kernel, &x, y).map_err(func_error);
+        }
+        let mut results: Vec<Result<(), FuncError>> =
+            vec![Ok(()); x.len().div_ceil(ELEMENTS_PER_TASK)];
+        let mut tasks: Vec<_> = y
+            .chunks_mut(ELEMENTS_PER_TASK)
+            .zip(x.chunks(ELEMENTS_PER_TASK))
+            .zip(results.iter_mut())
+            .map(|((out, input), result)| move || *result = f(kernel, input, out))
+            .collect();
+        let mut refs: Vec<&mut (dyn FnMut() + Send)> =
+            tasks.iter_mut().map(|t| t as &mut (dyn FnMut() + Send)).collect();
+        parallel.run(&mut refs);
+        drop(tasks);
+        results.into_iter().collect::<Result<(), FuncError>>().map_err(func_error)
+    }
+}
+
+/// Builds the float kernel of `f`.
+fn create_vectorized(f: VectorFn) -> Box<dyn OpKernel> {
+    Box::new(Vectorized { f, kernel: FloatKernel::detect() })
+}
+
+fn create_exp(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(create_vectorized(func::exp))
+}
+
+fn create_erf(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(create_vectorized(func::erf))
+}
+
+fn create_tanh(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(create_vectorized(func::tanh))
 }
 
 /// Declares an element-wise function per element type: `name<type> = |x| expression`.
@@ -235,6 +297,8 @@ unary_fns! {
     RoundF64<f64 => f64> = |x| x.round_ties_even();
     IsNaNF32<f32 => bool> = |x| x.is_nan_();
     IsNaNF64<f64 => bool> = |x| x.is_nan_();
+    ExpF64<f64 => f64> = |x| x.exp();
+    TanhF64<f64 => f64> = |x| x.tanh();
 }
 
 /// The kernel of Sign: one kernel for every numeric type, as the original's, which dispatches on the input's type.
@@ -428,6 +492,16 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
     for &range in V10_19_AND_20 {
         r.register(def("IsInf", range, &[(T1, floats), (T2, &[DataType::Bool])]), create_is_inf)?;
     }
+    let f32_only: &[DataType] = &[DataType::F32];
+    for &range in V6_12_AND_13 {
+        r.register(def("Exp", range, &[(T, f32_only)]), create_exp)?;
+        r.register(def("Tanh", range, &[(T, f32_only)]), create_tanh)?;
+    }
+    for &range in V9_12_AND_13 {
+        r.register(def("Erf", range, &[(T, f32_only)]), create_erf)?;
+    }
+    typed::<ExpF64>(r, "Exp", V6_12_AND_13)?;
+    typed::<TanhF64>(r, "Tanh", V6_12_AND_13)?;
     Ok(())
 }
 

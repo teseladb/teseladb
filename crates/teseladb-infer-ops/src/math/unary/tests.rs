@@ -3,8 +3,10 @@
 // Origin: 851e3e44127623054ac97ecaedd23359725a38ff73775ba1bde1a9a31c9a15b5
 // Origin: 0d736977f5502371f02d01adfdf0c152617bf9a9faf8b955b74a7977a8494415
 // Origin: 2e634269c2469e043a898f3a1244acd16aa96ddb4e0091f99fe8c87667059770
-//! The tests of the original for the unary element-wise operators (026 T237, FR-117, FR-128), translated from its
-//! element-wise, Round, Sign, IsInf and IsNaN tests on the CPU: the cases of the types of contracts/graph-runtime.md;
+// Origin: 02d1d5af0db54e008f34a95404d6e33813786f7fcfc0757fe7d6af3719bb1705
+//! The tests of the original for the unary element-wise operators (026 T237, T230, FR-117, FR-128), translated from
+//! its element-wise, activation (Tanh), Round, Sign, IsInf and IsNaN tests on the CPU: the cases of the types of
+//! contracts/graph-runtime.md;
 //! those of 16-bit floats and of other providers stay out with their kernels. After them, one test runs every kernel
 //! of `import/runtime-ops.tsv` of the family, each version range at its first and last opset and each element type.
 
@@ -473,6 +475,225 @@ fn is_nan_double20() {
     is_nan::<f64>(20, &[1.0, f64::NAN, 2.0, f64::NAN]);
 }
 
+// Exp, Erf and Tanh (T230): their float kernels run the vectorized functions of teseladb-infer-math, their double
+// kernels the platform's library.
+
+/// The error function in `f64`, the reference of the original's `std::erf`: its power series up to 4 in magnitude
+/// and the sign of `x` past it, where `erfc` is below the last place of a float's 1.
+fn erf(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    if x.abs() >= 4.0 {
+        return x.signum();
+    }
+    let (mut term, mut sum) = (x, x);
+    for n in 1..200 {
+        term *= -x * x / f64::from(n);
+        let next = term / f64::from(2 * n + 1);
+        sum += next;
+        if next.abs() < 1e-18 {
+            break;
+        }
+    }
+    sum * std::f64::consts::FRAC_2_SQRT_PI
+}
+
+#[test]
+fn exp_float() {
+    let mut test = OpTester::new("Exp");
+    let input = [0.0f32, 1.0, 2.0, 10.0];
+    test.add_input::<f32>(&[2, 2], &input);
+    test.add_output::<f32>(&[2, 2], &input.map(f32::exp));
+    test.set_output_rel_err(2e-7);
+    test.run();
+}
+
+#[test]
+fn exp_double() {
+    let mut test = OpTester::new("Exp");
+    let input = [0.0f64, 1.0, 2.0, 10.0];
+    test.add_input::<f64>(&[2, 2], &input);
+    test.add_output::<f64>(&[2, 2], &input.map(f64::exp));
+    test.set_output_rel_err(1e-7);
+    test.run();
+}
+
+#[test]
+fn erf_op() {
+    let mut test = OpTester::with_opset("Erf", 9);
+    test.add_input::<f32>(&[2, 2], &[0.5, 1.0, 0.7, 2.0]);
+    test.add_output::<f32>(&[2, 2], &[0.520_499_9, 0.842_700_8, 0.677_801_2, 0.995_322_3]);
+    test.run();
+}
+
+#[test]
+fn erf_more_data() {
+    let input: [f32; 59] = [
+        -3.625, 3.375, 0.0, 0.00025, 0.0005, -0.00075, -0.001, 0.00125, 0.0015, -3.125, 0.00175,
+        2.875, 2.625, 2.375, 2.125, 6.25e-05, 0.0003125, 0.0005625, -0.0008125, 0.0010625,
+        0.0013125, 0.0015625, 0.0018125, 3.5625, 3.3125, 3.0625, 2.8125, -2.5625, 2.3125, 2.0625,
+        0.000125, 0.000375, -0.000625, -0.000875, -0.001125, -0.001375, -0.001625, -0.001875, -3.5,
+        -3.25, 3.0, 2.75, -2.5, -2.25, -2.0, -0.0001875, 0.0004375, 0.0006875, 2.1875, -1.9375,
+        0.0014375, -0.0016875, -0.0019375, 3.4375, 3.1875, -2.9375, -2.4375, -0.0009375, 0.0011875,
+    ];
+    let output: [f32; 59] = [
+        -1.0,
+        0.999998,
+        0.0,
+        0.000282095,
+        0.00056419,
+        -0.000846284,
+        -0.00112838,
+        0.00141047,
+        0.00169257,
+        -0.99999,
+        0.00197466,
+        0.999952,
+        0.999795,
+        0.999217,
+        0.997346,
+        7.05237e-05,
+        0.000352618,
+        0.000634713,
+        -0.000916808,
+        0.0011989,
+        0.001481,
+        0.00176309,
+        0.00204518,
+        1.0,
+        0.999997,
+        0.999985,
+        0.99993,
+        -0.99971,
+        0.998926,
+        0.996464,
+        0.000141047,
+        0.000423142,
+        -0.000705237,
+        -0.000987331,
+        -0.00126943,
+        -0.00155152,
+        -0.00183361,
+        -0.00211571,
+        -0.999999,
+        -0.999996,
+        0.999978,
+        0.999899,
+        -0.999593,
+        -0.998537,
+        -0.995322,
+        -0.000211571,
+        0.000493666,
+        0.000775761,
+        0.998022,
+        -0.993857,
+        0.00162204,
+        -0.00190414,
+        -0.00218623,
+        0.999999,
+        0.999993,
+        -0.999967,
+        -0.999433,
+        -0.00105786,
+        0.00133995,
+    ];
+    let mut test = OpTester::with_opset("Erf", 9);
+    test.add_input::<f32>(&[input.len()], &input);
+    test.add_output::<f32>(&[output.len()], &output);
+    test.run();
+}
+
+#[test]
+fn erf_nan() {
+    // NaN in, NaN out on every kernel: the original's FMA3 kernel once clamped it to 1.
+    let input: Vec<f32> =
+        (0..36).map(|i| if i % 5 == 0 { f32::NAN } else { 0.1 * (i - 18) as f32 }).collect();
+    let output: Vec<f32> = input.iter().map(|&x| erf(f64::from(x)) as f32).collect();
+    let mut test = OpTester::with_opset("Erf", 9);
+    test.add_input::<f32>(&[36], &input);
+    test.add_output::<f32>(&[36], &output);
+    test.run();
+}
+
+/// Uniform draws in `[low, high)` from a fixed seed, for the original's random inputs.
+fn uniform(seed: u64, n: usize, low: f32, high: f32) -> Vec<f32> {
+    let mut state = seed;
+    (0..n)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            low + (high - low) * ((state >> 40) as f32 / (1u64 << 24) as f32)
+        })
+        .collect()
+}
+
+#[test]
+fn erf_check_multi_thread_data_chunking() {
+    let input = uniform(42, 100, -5.0, 5.0);
+    let output: Vec<f32> = input.iter().map(|&x| erf(f64::from(x)) as f32).collect();
+    let mut test = OpTester::with_opset("Erf", 9);
+    test.set_threads(4);
+    test.add_input::<f32>(&[100], &input);
+    test.add_output::<f32>(&[100], &output);
+    test.run();
+}
+
+/// The original's activation inputs: ordinary values, values whose exponential overflows, the smallest normal and
+/// subnormals, the largest values and infinity; then its random batches in [-1, 1) (a sample of them under Miri).
+fn activation_inputs_f32() -> Vec<Vec<f32>> {
+    let mut sets = vec![vec![
+        -1.0,
+        0.0,
+        1.0,
+        100.0,
+        -100.0,
+        1000.0,
+        -1000.0,
+        f32::MIN_POSITIVE,
+        f32::MIN_POSITIVE / 10.0,
+        -f32::MIN_POSITIVE / 10.0,
+        f32::MAX,
+        -f32::MAX,
+        f32::INFINITY,
+    ]];
+    let sizes: &[usize] = if cfg!(miri) { &[1, 2, 4, 9, 33] } else { &[1, 2, 4, 9, 100_000] };
+    for (i, &n) in sizes.iter().enumerate() {
+        sets.push(uniform(i as u64 + 1, n, -1.0, 1.0));
+    }
+    sets
+}
+
+#[test]
+fn tanh() {
+    for input in activation_inputs_f32() {
+        let mut test = OpTester::with_opset("Tanh", 7);
+        test.add_input::<f32>(&[input.len()], &input);
+        test.add_output::<f32>(&[input.len()], &input.iter().map(|x| x.tanh()).collect::<Vec<_>>());
+        test.run();
+    }
+    let input = [
+        -1.0,
+        0.0,
+        1.0,
+        100.0,
+        -100.0,
+        1000.0,
+        -1000.0,
+        f64::MIN_POSITIVE,
+        f64::MIN_POSITIVE / 10.0,
+        -f64::MIN_POSITIVE / 10.0,
+        f64::MAX,
+        -f64::MAX,
+        f64::INFINITY,
+    ];
+    let mut test = OpTester::with_opset("Tanh", 7);
+    test.add_input::<f64>(&[input.len()], &input);
+    test.add_output::<f64>(&[input.len()], &input.map(f64::tanh));
+    test.run();
+}
+
 // Every kernel of the family in runtime-ops.tsv: each version range at its first opset the executor loads and at its
 // last, each element type, over values where the operator is defined, against the same function of the platform.
 
@@ -522,6 +743,9 @@ const ROWS: &[(&str, &[Range], Types)] = &[
     ("IsInf", &[(10, Some(19)), (20, None)], Types::Floats),
     ("Round", &[(11, Some(21)), (22, None)], Types::Floats),
     ("BitwiseNot", &[(18, None)], Types::Integers),
+    ("Exp", &[(6, Some(12)), (13, None)], Types::Floats),
+    ("Tanh", &[(6, Some(12)), (13, None)], Types::Floats),
+    ("Erf", &[(9, Some(12)), (13, None)], Types::Float),
 ];
 
 /// The first opset the executor loads.
@@ -569,6 +793,9 @@ fn reference(op: &str, x: f64) -> f64 {
             }
         }
         "Round" => x.round_ties_even(),
+        "Exp" => x.exp(),
+        "Tanh" => x.tanh(),
+        "Erf" => erf(x),
         other => panic!("{other} has no reference over floats"),
     }
 }
