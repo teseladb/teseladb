@@ -121,6 +121,10 @@ crates/teseladb-infer-math/src/qgemm/tests.rs
 crates/teseladb-infer-math/src/gemm/tests.rs
 crates/teseladb-infer-math/src/platform/cpu.rs
 crates/teseladb-infer-math/src/platform/mod.rs
+crates/teseladb-infer-math/src/quant/kernels/mod.rs
+crates/teseladb-infer-math/src/quant/kernels/neon.rs
+crates/teseladb-infer-math/src/quant/kernels/x86.rs
+crates/teseladb-infer-math/src/quant/mod.rs
 crates/teseladb-infer-math/src/quant/tests.rs
 crates/teseladb-infer-ops/src/math/unary/mod.rs
 crates/teseladb-infer-ops/src/math/unary/tests.rs

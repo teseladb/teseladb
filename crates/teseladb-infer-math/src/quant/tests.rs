@@ -15,10 +15,11 @@
 //! test of the average pool compares the first output alone (its index never moves); every output is compared here.
 
 use super::{
-    QLinearParams, QuantByte, QuantError, QuantInt, RequantScale, S8_TO_U8_ZERO_POINT,
-    add_fixed_point_parameters, conv_depthwise, dequantize_linear, global_average_pool_nchw,
-    global_average_pool_nhwc, qlinear_add, qlinear_mul, quantize_linear, quantize_linear_int4,
-    requantize_output, s8_weights_to_u8, safe_padding_element_count,
+    DepthwiseParams, NhwcShape, PoolQuant, QLinearParams, QuantByte, QuantError, QuantInt, Requant,
+    RequantScale, S8_TO_U8_ZERO_POINT, Window, add_fixed_point_parameters, conv_depthwise,
+    dequantize_linear, global_average_pool_nchw, global_average_pool_nhwc, qlinear_add,
+    qlinear_mul, quantize_linear, quantize_linear_int4, requantize_output, s8_weights_to_u8,
+    safe_padding_element_count,
 };
 use crate::miri_sample::{runs, walk};
 use crate::platform::FloatKernel;
@@ -54,6 +55,18 @@ impl Lcg {
 /// The kernels of the CPU, the scalar one first.
 fn kernels() -> Vec<FloatKernel> {
     FloatKernel::available()
+}
+
+#[test]
+fn the_tests_run_the_vector_kernels_of_the_architecture() {
+    let names: Vec<&str> = kernels().iter().map(|k| k.name()).collect();
+    assert_eq!(names[0], "scalar");
+    if cfg!(target_arch = "aarch64") {
+        assert!(names.contains(&"neon"), "{names:?}");
+    }
+    if cfg!(target_arch = "x86_64") {
+        assert!(names.contains(&"sse2"), "{names:?}");
+    }
 }
 
 fn is_x86(kernel: FloatKernel) -> bool {
@@ -179,7 +192,7 @@ fn quantize_int4_case(kernel: FloatKernel, signed: bool, n: usize) {
         let got = if signed { (nibble << 28) >> 28 } else { nibble };
         assert_eq!(got, v, "{} signed {signed} size {n} index {i}", kernel.name());
     }
-    if n % 2 == 1 {
+    if !n.is_multiple_of(2) {
         assert_eq!(
             output[n / 2] >> 4,
             0xa,
@@ -238,17 +251,14 @@ fn requantize_model<T: QuantInt>(sum: i32, scale: f32, zero_point: i32) -> T {
     T::from_i32(v.round_ties_even() as i32 + zero_point)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn requantize_case<T: QuantByte>(
     kernel: FloatKernel,
     g: &mut Lcg,
-    rows: usize,
-    cols: usize,
-    window: (usize, usize, usize, usize),
-    bias: bool,
-    per_column: bool,
+    (rows, cols): (usize, usize),
+    window: Window,
+    (bias, per_column): (bool, bool),
 ) {
-    let (start_m, start_n, count_m, count_n) = window;
+    let Window { start_m, start_n, count_m, count_n } = window;
     let (ldi, ldo) = (cols + 3, cols + 5);
     let ends = [i32::MIN, i32::MAX, 0, -1];
     let input: Vec<i32> = (0..rows * ldi)
@@ -264,22 +274,13 @@ fn requantize_case<T: QuantByte>(
     } else {
         RequantScale::PerTensor(scales[0])
     };
-    let bias_slice = if bias { Some(&biases[..]) } else { None };
-    requantize_output(
-        kernel,
-        &input,
-        ldi,
-        &mut output,
-        ldo,
-        bias_slice,
+    let requant = Requant {
+        bias: if bias { Some(&biases[..]) } else { None },
         scale,
-        zero_point,
-        start_m,
-        start_n,
-        count_m,
-        count_n,
-    )
-    .expect("the window fits");
+        zero_point: zero_point.to_i32(),
+    };
+    requantize_output(kernel, &input, ldi, &mut output, ldo, &requant, window)
+        .expect("the window fits");
     for m in 0..rows {
         for n in 0..ldo {
             let got = output[m * ldo + n];
@@ -304,17 +305,20 @@ fn requantize_matches_the_scalar_arithmetic_on_every_kernel() {
     for kernel in kernels() {
         for &(rows, cols) in &[(1, 1), (2, 3), (3, 16), (4, 37), (2, 70)] {
             for window in [
-                (0, 0, rows, cols),
-                (rows - 1, cols / 2, 1, cols - cols / 2),
-                (0, 1.min(cols - 1), rows, 0),
+                Window { start_m: 0, start_n: 0, count_m: rows, count_n: cols },
+                Window {
+                    start_m: rows - 1,
+                    start_n: cols / 2,
+                    count_m: 1,
+                    count_n: cols - cols / 2,
+                },
+                Window { start_m: 0, start_n: 1.min(cols - 1), count_m: rows, count_n: 0 },
             ] {
-                for (bias, per_column) in
-                    [(false, false), (true, false), (false, true), (true, true)]
-                {
+                for flags in [(false, false), (true, false), (false, true), (true, true)] {
                     case += 1;
                     if runs(case, 7) {
-                        requantize_case::<u8>(kernel, &mut g, rows, cols, window, bias, per_column);
-                        requantize_case::<i8>(kernel, &mut g, rows, cols, window, bias, per_column);
+                        requantize_case::<u8>(kernel, &mut g, (rows, cols), window, flags);
+                        requantize_case::<i8>(kernel, &mut g, (rows, cols), window, flags);
                     }
                 }
             }
@@ -429,7 +433,6 @@ enum BinaryOp {
     Mul,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn binary_case<T: QuantByte>(
     kernel: FloatKernel,
     op: BinaryOp,
@@ -565,20 +568,14 @@ fn the_fixed_point_sum_takes_the_scales_the_original_takes() {
 // ---------------------------------------------------------------------------------------------------------------------
 // QLinearGlobalAveragePool (test_qlinear_gavgpool.cpp).
 
-/// The original's reference for a batch of `batch × channels × image` values.
-#[allow(clippy::too_many_arguments)]
+/// The original's reference for `batch × channels × image` values.
 fn gavgpool_reference<T: QuantByte>(
     x: &[T],
-    batch: usize,
-    channels: usize,
-    image: usize,
+    (batch, channels, image): (usize, usize, usize),
     channel_last: bool,
-    x_zero_point: i32,
-    x_scale: f32,
-    y_zero_point: i32,
-    y_scale: f32,
+    q: &PoolQuant,
 ) -> Vec<T> {
-    let bias = -x_zero_point * image as i32;
+    let bias = -q.input_zero_point * image as i32;
     let (stride_image, stride_channel) = if channel_last { (channels, 1) } else { (1, image) };
     let mut y = Vec::with_capacity(batch * channels);
     for b in 0..batch {
@@ -586,7 +583,8 @@ fn gavgpool_reference<T: QuantByte>(
             let base = b * image * channels + c * stride_channel;
             let sum: i32 =
                 (0..image).map(|i| x[base + i * stride_image].to_i32()).sum::<i32>() + bias;
-            let r = nearby(x_scale * sum as f32 / image as f32 / y_scale) as i32 + y_zero_point;
+            let r = nearby(q.input_scale * sum as f32 / image as f32 / q.output_scale) as i32
+                + q.output_zero_point;
             y.push(T::from_i32(r.clamp(T::MIN, T::MAX)));
         }
     }
@@ -594,70 +592,38 @@ fn gavgpool_reference<T: QuantByte>(
 }
 
 /// One case of the original's table: `stride` channels in the tensor, pooled `channel` at a time in NHWC.
-#[allow(clippy::too_many_arguments)]
 fn gavgpool_case<T: QuantByte>(
     kernel: FloatKernel,
     channel_last: bool,
-    batch: usize,
-    stride: usize,
-    channel: usize,
-    image: usize,
-    x_scale: f32,
-    x_zero_point: T,
-    y_scale: f32,
-    y_zero_point: T,
+    (batch, stride, channel, image): (usize, usize, usize, usize),
+    q: &PoolQuant,
 ) {
     let n = batch * stride * image;
     let mut g = Lcg::new(n);
     let input: Vec<T> = (0..n).map(|_| T::from_i32(g.int(T::MIN, T::MAX))).collect();
-    let (xzp, yzp) = (x_zero_point.to_i32(), y_zero_point.to_i32());
-    let gold =
-        gavgpool_reference(&input, batch, stride, image, channel_last, xzp, x_scale, yzp, y_scale);
+    let gold = gavgpool_reference(&input, (batch, stride, image), channel_last, q);
     let mut output = vec![T::from_i32(0); batch * stride];
     if channel_last {
         let mut acc = vec![0; safe_padding_element_count(4, channel).expect("size")];
         let mut tc = 0;
         while tc < stride {
-            let cg = channel.min(stride - tc);
-            global_average_pool_nhwc(
-                kernel,
-                &input[tc..],
-                x_scale,
-                xzp,
-                &mut output[tc..],
-                y_scale,
-                yzp,
-                batch,
-                image,
-                stride,
-                cg,
-                &mut acc,
-            )
-            .expect("valid shape");
+            let shape =
+                NhwcShape { batch, image_size: image, stride, channels: channel.min(stride - tc) };
+            global_average_pool_nhwc(kernel, &input[tc..], &mut output[tc..], q, shape, &mut acc)
+                .expect("valid shape");
             tc += channel;
         }
     } else {
         let mut acc = vec![0; safe_padding_element_count(4, batch * stride).expect("size")];
-        global_average_pool_nchw(
-            kernel,
-            &input,
-            x_scale,
-            xzp,
-            &mut output,
-            y_scale,
-            yzp,
-            batch * stride,
-            image,
-            &mut acc,
-        )
-        .expect("valid shape");
+        global_average_pool_nchw(kernel, &input, &mut output, q, batch * stride, image, &mut acc)
+            .expect("valid shape");
     }
-    let scale = x_scale / (y_scale * image as f32);
+    let scale = q.input_scale / (q.output_scale * image as f32);
     let (stride_image, stride_channel) = if channel_last { (stride, 1) } else { (1, image) };
     for (i, (&got, &want)) in output.iter().zip(&gold).enumerate() {
         let diff = (got.to_i32() - want.to_i32()).abs();
         let what = format!(
-            "{} {} {batch}x[C={stride}-{channel}]x{image} ({xzp},{x_scale},{yzp},{y_scale}) @{i}",
+            "{} {} {batch}x[C={stride}-{channel}]x{image} {q:?} @{i}",
             kernel.name(),
             if channel_last { "Nhwc" } else { "Nchw" }
         );
@@ -665,10 +631,10 @@ fn gavgpool_case<T: QuantByte>(
         // The kernel's own arithmetic: the exact sum, then the requantization of the original.
         let (b, c) = (i / stride, i % stride);
         let base = b * image * stride + c * stride_channel;
-        let sum = (0..image).fold(-xzp * image as i32, |s, k| {
+        let sum = (0..image).fold(-q.input_zero_point * image as i32, |s, k| {
             s.wrapping_add(input[base + k * stride_image].to_i32())
         });
-        assert_eq!(got, requantize_model::<T>(sum, scale, yzp), "{what}");
+        assert_eq!(got, requantize_model::<T>(sum, scale, q.output_zero_point), "{what}");
     }
 }
 
@@ -685,34 +651,30 @@ fn gavgpool_grid<T: QuantByte>(zero_points: &[i32]) {
                         for &yzp in zero_points {
                             for &xs in &SCALES {
                                 for &ys in &SCALES {
+                                    let q = PoolQuant {
+                                        input_scale: xs,
+                                        input_zero_point: xzp,
+                                        output_scale: ys,
+                                        output_zero_point: yzp,
+                                    };
                                     for &image in &IMAGE {
                                         for &s in &STRIDE {
-                                            let (xz, yz) = (T::from_i32(xzp), T::from_i32(yzp));
                                             w.offer(
-                                                || (),
-                                                |()| {
-                                                    gavgpool_case(
+                                                || (b, s, s, image),
+                                                |shape| {
+                                                    gavgpool_case::<T>(
                                                         kernel,
                                                         channel_last,
-                                                        b,
-                                                        s,
-                                                        s,
-                                                        image,
-                                                        xs,
-                                                        xz,
-                                                        ys,
-                                                        yz,
+                                                        shape,
+                                                        &q,
                                                     )
                                                 },
                                             );
                                             if channel_last && s > 32 {
                                                 w.offer(
-                                                    || (),
-                                                    |()| {
-                                                        gavgpool_case(
-                                                            kernel, true, b, s, 32, image, xs, xz,
-                                                            ys, yz,
-                                                        )
+                                                    || (b, s, 32, image),
+                                                    |shape| {
+                                                        gavgpool_case::<T>(kernel, true, shape, &q)
                                                     },
                                                 );
                                             }
@@ -744,24 +706,32 @@ fn global_average_pool_refuses_what_the_original_refuses() {
     let input = [0_u8; 16];
     let mut output = [0_u8; 2];
     let mut acc = [0; 300];
+    let q = |input_scale| PoolQuant {
+        input_scale,
+        input_zero_point: 0,
+        output_scale: 1.0,
+        output_zero_point: 0,
+    };
     // An image of 2^24 values or more.
-    let big =
-        global_average_pool_nchw(kernel, &input, 1.0, 0, &mut output, 1.0, 0, 0, 1 << 24, &mut acc);
+    let big = global_average_pool_nchw(kernel, &input, &mut output, &q(1.0), 0, 1 << 24, &mut acc);
     assert_eq!(big, Err(QuantError::ImageTooLarge));
     // A scale of 256 or more, or under 2^-32, gives a constant output.
-    let high =
-        global_average_pool_nchw(kernel, &input, 256.0, 0, &mut output, 1.0, 0, 2, 1, &mut acc);
+    let high = global_average_pool_nchw(kernel, &input, &mut output, &q(256.0), 2, 1, &mut acc);
     assert_eq!(high, Err(QuantError::ScaleOutOfRange));
-    let low =
-        global_average_pool_nchw(kernel, &input, 1e-10, 0, &mut output, 1.0, 0, 2, 8, &mut acc);
+    let low = global_average_pool_nchw(kernel, &input, &mut output, &q(1e-10), 2, 8, &mut acc);
     assert_eq!(low, Err(QuantError::ScaleOutOfRange));
     // Buffers shorter than the shape.
-    let short =
-        global_average_pool_nchw(kernel, &input, 1.0, 0, &mut output, 1.0, 0, 2, 9, &mut acc);
+    let short = global_average_pool_nchw(kernel, &input, &mut output, &q(1.0), 2, 9, &mut acc);
     assert_eq!(short, Err(QuantError::Length));
+    let few = global_average_pool_nchw(kernel, &input, &mut output, &q(1.0), 2, 8, &mut acc[..1]);
+    assert_eq!(few, Err(QuantError::Length));
+    let shape = NhwcShape { batch: 2, image_size: 4, stride: 2, channels: 2 };
     let short_nhwc =
-        global_average_pool_nhwc(kernel, &input, 1.0, 0, &mut output, 1.0, 0, 2, 4, 2, 2, &mut acc);
+        global_average_pool_nhwc(kernel, &input, &mut output, &q(1.0), shape, &mut acc);
     assert_eq!(short_nhwc, Err(QuantError::Length));
+    let wide = NhwcShape { batch: 1, image_size: 4, stride: 2, channels: 3 };
+    let wide_nhwc = global_average_pool_nhwc(kernel, &input, &mut [0; 4], &q(1.0), wide, &mut acc);
+    assert_eq!(wide_nhwc, Err(QuantError::Length));
     assert_eq!(safe_padding_element_count(4, 10), Ok(10 + 63));
     assert_eq!(safe_padding_element_count(1, 0), Ok(255));
     assert_eq!(safe_padding_element_count(3, 10), Err(QuantError::ElementSize));
@@ -779,8 +749,9 @@ fn depthwise_case(
     let (channels, kernel_size, outputs) = shape;
     let (input_signed, filter_signed) = signs;
     let ends = [0_u8, 0x7f, 0x80, 0xff];
-    let mut byte =
-        |g: &mut Lcg| if g.next() % 3 == 0 { ends[g.next() as usize % 4] } else { g.next() as u8 };
+    let byte = |g: &mut Lcg| {
+        if g.next().is_multiple_of(3) { ends[g.next() as usize % 4] } else { g.next() as u8 }
+    };
     let rows: Vec<Vec<u8>> =
         (0..outputs * kernel_size + 1).map(|_| (0..channels).map(|_| byte(g)).collect()).collect();
     let row_refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
@@ -788,20 +759,16 @@ fn depthwise_case(
     let input_zero_point = i32::from(byte(g));
     let filter_zero_point = i32::from(byte(g));
     let mut output = vec![0x1234_5678; channels * outputs + 3];
-    conv_depthwise(
-        kernel,
-        &row_refs,
+    let params = DepthwiseParams {
         input_zero_point,
         input_signed,
-        &filter,
         filter_zero_point,
         filter_signed,
-        &mut output,
         channels,
-        outputs,
+        output_count: outputs,
         kernel_size,
-    )
-    .expect("valid shape");
+    };
+    conv_depthwise(kernel, &row_refs, &filter, &mut output, &params).expect("valid shape");
     let value = |b: u8, signed: bool| if signed { i32::from(b as i8) } else { i32::from(b) };
     let zx = value(input_zero_point as u8, input_signed);
     let zw = value(filter_zero_point as u8, filter_signed);
@@ -855,7 +822,16 @@ fn depthwise_refuses_buffers_shorter_than_the_shape() {
     let filter = [0_u8; 24];
     let mut output = [0; 16];
     let call = |rows: &[&[u8]], filter: &[u8], output: &mut [i32], channels| {
-        conv_depthwise(kernel, rows, 0, false, filter, 0, true, output, channels, 2, 3)
+        let params = DepthwiseParams {
+            input_zero_point: 0,
+            input_signed: false,
+            filter_zero_point: 0,
+            filter_signed: true,
+            channels,
+            output_count: 2,
+            kernel_size: 3,
+        };
+        conv_depthwise(kernel, rows, filter, output, &params)
     };
     // Two outputs of three rows need six rows.
     assert_eq!(call(&rows, &filter, &mut output, 8), Err(QuantError::Length));
@@ -919,34 +895,21 @@ fn every_routine_refuses_buffers_of_the_wrong_length() {
         qlinear_mul(kernel, &[0_i8; 3], &[0; 3], false, &p, &mut [0; 2]),
         Err(QuantError::Length)
     );
-    let window = requantize_output(
-        kernel,
-        &[0; 4],
-        2,
-        &mut [0_u8; 4],
-        2,
-        None,
-        RequantScale::PerTensor(1.0),
-        0,
-        1,
-        0,
-        2,
-        2,
-    );
-    assert_eq!(window, Err(QuantError::Length));
-    let columns = requantize_output(
-        kernel,
-        &[0; 4],
-        2,
-        &mut [0_u8; 4],
-        2,
-        None,
-        RequantScale::PerColumn(&[1.0]),
-        0,
-        0,
-        0,
-        2,
-        2,
-    );
+    let per_tensor = Requant { bias: None, scale: RequantScale::PerTensor(1.0), zero_point: 0 };
+    // Rows 1 and 2 of a matrix of two rows.
+    let window = Window { start_m: 1, start_n: 0, count_m: 2, count_n: 2 };
+    let past = requantize_output(kernel, &[0; 4], 2, &mut [0_u8; 4], 2, &per_tensor, window);
+    assert_eq!(past, Err(QuantError::Length));
+    // One scale for two columns, and one bias for two columns.
+    let all = Window { start_m: 0, start_n: 0, count_m: 2, count_n: 2 };
+    let one_scale = Requant { bias: None, scale: RequantScale::PerColumn(&[1.0]), zero_point: 0 };
+    let columns = requantize_output(kernel, &[0; 4], 2, &mut [0_u8; 4], 2, &one_scale, all);
     assert_eq!(columns, Err(QuantError::Length));
+    let one_bias = Requant { bias: Some(&[1]), scale: RequantScale::PerTensor(1.0), zero_point: 0 };
+    let biases = requantize_output(kernel, &[0; 4], 2, &mut [0_u8; 4], 2, &one_bias, all);
+    assert_eq!(biases, Err(QuantError::Length));
+    // A leading dimension narrower than the window.
+    let narrow = requantize_output(kernel, &[0; 4], 1, &mut [0_u8; 4], 2, &per_tensor, all);
+    assert_eq!(narrow, Err(QuantError::Length));
+    assert_eq!(requantize_output(kernel, &[0; 4], 2, &mut [0_u8; 4], 2, &per_tensor, all), Ok(()));
 }
