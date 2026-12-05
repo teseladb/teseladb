@@ -137,7 +137,7 @@ impl Field {
 
 /// The chunker's configuration of a stored `chunking`, whose values the definition already
 /// checked against the model; none when they no longer check.
-fn chunk_config(c: &Chunking) -> Option<ChunkConfig> {
+pub(crate) fn chunk_config(c: &Chunking) -> Option<ChunkConfig> {
     let max = c.max_tokens.and_then(|n| usize::try_from(n).ok());
     let spec = ChunkingSpec {
         strategy: c.strategy,

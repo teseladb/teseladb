@@ -232,6 +232,39 @@ pub fn field_text<'a>(doc: &'a Document, path: &str) -> Option<&'a str> {
     text_of(crate::query::search::value_at(doc, path))
 }
 
+/// The texts of the automatic embedding field at `path` of `doc`, each with the bytes of its passages, as the
+/// field's `chunking` cuts them with the tokens `counter` gives (`contracts/chunking.md` of 026): one text without
+/// cuts for a field without `chunking`, whose passage is the whole text; the text with its cuts for a string with
+/// `chunking`; and with `array`, one text per element, an element that is not a string as an empty one. A field
+/// without text gives one empty text.
+pub fn field_parts<'d>(
+    doc: &'d Document,
+    path: &str,
+    chunking: Option<&crate::definition::Chunking>,
+    counter: &mut impl TokenCounter,
+) -> Vec<(&'d str, Vec<(u32, u32)>)> {
+    let value = crate::query::search::value_at(doc, path);
+    let Some(config) = chunking.and_then(crate::vector_indexer::chunk_config) else {
+        return vec![(text_of(value).unwrap_or_default(), Vec::new())];
+    };
+    let span = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    match (config.strategy, value) {
+        (Strategy::Array, Some(Value::Array(items))) => items
+            .iter()
+            .map(|v| match v {
+                Value::String(s) => (s.as_str(), Vec::new()),
+                _ => ("", Vec::new()),
+            })
+            .collect(),
+        (_, value) => {
+            let text = text_of(value).unwrap_or_default();
+            let chunked = teseladb_embed::chunk::stream::chunk_text(text, &config, counter);
+            let cuts = chunked.passages.iter().map(|p| (span(p.start), span(p.end))).collect();
+            vec![(text, cuts)]
+        }
+    }
+}
+
 /// The text an automatic embedding field takes from `value`: a string that is not empty. Another
 /// type, a missing field, an empty string and an array give none (FR-034; an array is embedded
 /// only with `chunking` of strategy `array`, which these fields do not have).
@@ -434,6 +467,54 @@ mod tests {
 
     use super::testing::{FakeJob, fake_vector};
     use super::*;
+
+    /// A token per three bytes, as a provider's client counts them.
+    struct ThirdOfBytes;
+
+    impl TokenCounter for ThirdOfBytes {
+        fn count(&mut self, text: &str) -> usize {
+            text.len().div_ceil(3)
+        }
+    }
+
+    fn chunking(strategy: Strategy, max_tokens: i64) -> crate::definition::Chunking {
+        crate::definition::Chunking {
+            strategy,
+            max_tokens: Some(max_tokens),
+            overlap_tokens: Some(0),
+            format: None,
+            version: None,
+        }
+    }
+
+    /// A field without `chunking` is one passage; with it, its text is cut by the counter's tokens into passages
+    /// that cover it in order; with `array`, each element is a text of its own.
+    #[test]
+    fn a_fields_parts_follow_its_chunking() {
+        let long = "uno dos tres cuatro cinco seis siete ocho nueve diez once doce trece catorce quince \
+                    dieciseis diecisiete dieciocho diecinueve veinte";
+        let doc = Document::new()
+            .with("body", long)
+            .with("tags", Value::Array(vec!["gato".into(), Value::Int32(3), "perro".into()]));
+        let mut counter = ThirdOfBytes;
+        let whole = field_parts(&doc, "body", None, &mut counter);
+        assert_eq!(whole, vec![(long, Vec::new())]);
+        let fixed = chunking(Strategy::Fixed, 16);
+        let cut = field_parts(&doc, "body", Some(&fixed), &mut counter);
+        let [(text, cuts)] = cut.as_slice() else { panic!("one text: {cut:?}") };
+        assert_eq!(*text, long);
+        assert!(cuts.len() > 1, "{cuts:?}");
+        assert_eq!(cuts.first().map(|c| c.0), Some(0));
+        assert_eq!(cuts.last().map(|c| c.1), u32::try_from(long.len()).ok());
+        assert!(cuts.iter().all(|(s, e)| s < e && (e - s) as usize <= 16 * 3), "{cuts:?}");
+        let array = chunking(Strategy::Array, 16);
+        let parts = field_parts(&doc, "tags", Some(&array), &mut counter);
+        assert_eq!(parts, vec![("gato", Vec::new()), ("", Vec::new()), ("perro", Vec::new())]);
+        assert_eq!(
+            field_parts(&doc, "missing", Some(&fixed), &mut counter),
+            vec![("", Vec::new())]
+        );
+    }
 
     #[test]
     fn only_strings_that_are_not_empty_are_text() {

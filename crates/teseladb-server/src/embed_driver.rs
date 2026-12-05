@@ -21,13 +21,15 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use teseladb_changestream::changes::{Versioned, changes};
+use teseladb_embed::chunk::TokenCounter;
 use teseladb_embed::derived::Passage;
+use teseladb_embed::provider::estimate_tokens;
 use teseladb_embed::provider::{Mode, Outcome};
 use teseladb_embed::queue::QueueId;
 use teseladb_hlc::Hlc;
 use teseladb_range::sm::RangeSm;
-use teseladb_search::definition::VectorField;
-use teseladb_search::embed_source::field_text;
+use teseladb_search::definition::{Chunking, VectorField};
+use teseladb_search::embed_source::field_parts;
 use teseladb_wire::commands::Backend;
 use teseladb_wire::error::{CommandError, EMBEDDING_PROVIDER_UNAVAILABLE, INTERNAL_ERROR};
 
@@ -296,10 +298,28 @@ fn below(t: Hlc) -> Hlc {
     }
 }
 
-/// The texts of `doc` in the automatic embedding fields at `paths`, in their order; none for a deletion.
-fn texts_of(doc: Option<&teseladb_bson::Document>, paths: &[String]) -> Vec<FieldText> {
+/// The tokens of a text as the provider's client estimates them (`contracts/provider.md` of 026): its UTF-8 bytes
+/// over three. The leader cuts the passages of a field with `chunking` with them.
+struct ProviderTokens;
+
+impl TokenCounter for ProviderTokens {
+    fn count(&mut self, text: &str) -> usize {
+        usize::try_from(estimate_tokens(text)).unwrap_or(usize::MAX)
+    }
+}
+
+/// The texts of `doc` in the automatic embedding fields `fields` (path and `chunking`), in their order, each with
+/// its passages cut field by field; none for a deletion.
+fn texts_of(
+    doc: Option<&teseladb_bson::Document>,
+    fields: &[(String, Option<Chunking>)],
+) -> Vec<FieldText> {
     let Some(doc) = doc else { return Vec::new() };
-    paths.iter().map(|p| FieldText::whole(field_text(doc, p).unwrap_or_default())).collect()
+    fields
+        .iter()
+        .flat_map(|(path, chunking)| field_parts(doc, path, chunking.as_ref(), &mut ProviderTokens))
+        .map(|(text, cuts)| FieldText { text: text.to_owned(), cuts })
+        .collect()
 }
 
 /// Brings index `id` up to the versions its ranges wait for.
@@ -324,11 +344,11 @@ fn embed_index(
     let Some(oldest) = pending.iter().map(|p| p.1).min() else { return Ok(()) };
     let docs = documents(backend, span, below(oldest))?;
     let def = index.read().map_err(|e| CommandError::new(INTERNAL_ERROR, e))?;
-    let paths: Vec<String> = def
+    let fields: Vec<(String, Option<Chunking>)> = def
         .fields
         .iter()
         .filter_map(|f| match f {
-            VectorField::AutoEmbed(a) => Some(a.source.clone()),
+            VectorField::AutoEmbed(a) => Some((a.source.clone(), a.chunking)),
             _ => None,
         })
         .collect();
@@ -340,7 +360,7 @@ fn embed_index(
         .filter_map(|(document, version, next, retired)| {
             // A version the changes do not reach yet, or whose retired bytes the range has not read, waits.
             let doc = docs.get(&(document.clone(), version))?;
-            let fields = texts_of(doc.as_ref(), &paths);
+            let fields = texts_of(doc.as_ref(), &fields);
             Some(Committed { document, version, fields, successor: None, next, retired: retired? })
         })
         .collect();

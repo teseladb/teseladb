@@ -191,19 +191,25 @@ fn arr(items: Vec<Document>) -> Value {
     Value::Array(items.into_iter().map(Value::Document).collect())
 }
 
-/// The `_id`s `$vectorSearch` with `text` gives, in order; `None` while the index refuses the query.
+/// The `_id`s `$vectorSearch` with `text` gives on index `ae` of `pets`, in order; `None` while the index refuses
+/// the query.
 fn search(c: &mut Client, text: &str) -> Option<Vec<i32>> {
+    search_in(c, ("pets", "ae"), text)
+}
+
+/// [`search`] on index `index` of `collection`.
+fn search_in(c: &mut Client, (collection, index): (&str, &str), text: &str) -> Option<Vec<i32>> {
     let stage = Document::new().with(
         "$vectorSearch",
         Document::new()
-            .with("index", "ae")
+            .with("index", index)
             .with("path", "body")
             .with("query", Document::new().with("text", text))
             .with("numCandidates", 10)
             .with("limit", 5),
     );
     let cmd = Document::new()
-        .with("aggregate", "pets")
+        .with("aggregate", collection)
         .with("pipeline", arr(vec![stage]))
         .with("cursor", Document::new());
     let r = c.run(DB, cmd);
@@ -317,6 +323,47 @@ fn a_providers_index_finds_its_documents_by_the_vectors_of_derived_writes() {
         search(&mut c, "cat cat dog").filter(|ids| ids.len() == 2 && !ids.contains(&1))
     });
     assert_eq!(documents_asked(&asked).len(), 4, "a deletion asks the provider nothing");
+
+    // A field with `chunking` goes to the provider cut into passages of at most 16 tokens of three bytes each.
+    let r = c.run(DB, Document::new().with("create", "notes"));
+    assert!(ok(&r), "{r:?}");
+    let chunked = Document::new()
+        .with("type", "autoEmbed")
+        .with("path", "body")
+        .with("model", MODEL)
+        .with("modality", "text")
+        .with("numDimensions", i32::try_from(DIMS).unwrap())
+        .with(
+            "chunking",
+            Document::new()
+                .with("strategy", "fixed")
+                .with("maxTokens", 16)
+                .with("overlapTokens", 0),
+        );
+    let index = Document::new()
+        .with("name", "ac")
+        .with("type", "vectorSearch")
+        .with("definition", Document::new().with("fields", arr(vec![chunked])));
+    let r = c.run(
+        DB,
+        Document::new().with("createSearchIndexes", "notes").with("indexes", arr(vec![index])),
+    );
+    assert!(ok(&r), "{r:?}");
+    until("the chunked index ready", || search_in(&mut c, ("notes", "ac"), "cat"));
+    let long = "cat dog car ".repeat(20);
+    let note = Document::new().with("_id", 1).with("body", long.as_str());
+    let before = documents_asked(&asked).len();
+    let r = c.run(DB, Document::new().with("insert", "notes").with("documents", arr(vec![note])));
+    assert!(ok(&r), "{r:?}");
+    let passages = until("the note's passages", || {
+        let asked_now = documents_asked(&asked);
+        (asked_now.len() > before + 1).then(|| asked_now[before..].to_vec())
+    });
+    assert!(
+        passages.iter().all(|p| p.len() <= 16 * 3 && long.contains(p.as_str())),
+        "{passages:?}"
+    );
+    assert_eq!(passages.concat(), long, "the passages cover the text in order");
 
     let printed = format!("{:?}", asked.lock().unwrap());
     assert!(!printed.contains(&test_key(1)), "no key in what the provider kept");
