@@ -356,6 +356,20 @@ impl RangeState for NodeSm {
         }
     }
 
+    fn embed_gc_intervals(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        match self {
+            NodeSm::Range(sm) => sm.embed_gc_intervals(),
+            NodeSm::Group0(_) | NodeSm::Kv(_) | NodeSm::Registered(_) => Vec::new(),
+        }
+    }
+
+    fn embed_dropped_spans(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        match self {
+            NodeSm::Range(sm) => sm.embed_dropped_spans(),
+            NodeSm::Group0(_) | NodeSm::Kv(_) | NodeSm::Registered(_) => Vec::new(),
+        }
+    }
+
     fn shared_archive(&self) -> Option<std::sync::Arc<teseladb_range::archive::Archive>> {
         match self {
             NodeSm::Range(sm) => sm.shared_archive(),
