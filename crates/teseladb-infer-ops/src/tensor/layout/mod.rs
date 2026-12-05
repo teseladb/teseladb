@@ -258,6 +258,7 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
     eye_like::register(registry)?;
     range::register(registry)?;
     reverse_sequence::register(registry)?;
+    tile::register(registry)?;
     transpose::register(registry)?;
     trilu::register(registry)?;
     Ok(())
@@ -272,6 +273,7 @@ mod eye_like;
 mod range;
 mod reshape;
 mod reverse_sequence;
+mod tile;
 mod transpose;
 mod trilu;
 
@@ -295,6 +297,8 @@ mod reshape_tests;
 mod reverse_sequence_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tile_tests;
 #[cfg(test)]
 mod transpose_tests;
 #[cfg(test)]

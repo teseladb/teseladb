@@ -97,6 +97,7 @@ Shape
 Size
 Split
 Squeeze
+Tile
 Transpose
 Trilu
 Unsqueeze
