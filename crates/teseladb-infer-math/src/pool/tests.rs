@@ -11,7 +11,7 @@
 //! The original's lists run whole natively: the short ones, and the long ones with every input size of their list and
 //! every kernel size, stride and padding below the kernel size (656 292 shapes in two dimensions, 35 937 216 in three).
 //! Under Miri a fixed sample of the cases runs ([`crate::miri_sample`]), the long lists taken from their small planes
-//! and volumes. Beyond the original: one dimension with every padding, the shapes the original's driver refuses, and
+//! and volumes with one stride and one padding per input and kernel size. Beyond the original: one dimension with every padding, the shapes the original's driver refuses, and
 //! slices shorter than the shapes.
 
 use super::{Pool, PoolError, PoolKind};
@@ -171,19 +171,34 @@ fn shape3(io: [usize; 5], k: [usize; 3], p: [usize; 6], st: [usize; 3]) -> Shape
 /// nested loops).
 fn grid<const N: usize>(bounds: [usize; N]) -> impl Iterator<Item = [usize; N]> {
     let total: usize = bounds.iter().product();
-    (0..total).map(move |mut index| {
-        let mut point = [0; N];
-        for d in (0..N).rev() {
-            point[d] = index % bounds[d];
-            index /= bounds[d];
-        }
-        point
-    })
+    (0..total).map(move |index| grid_point(bounds, index))
 }
 
-/// The strides 1 to 3 of every axis, in the order of the original's loops.
-fn strides<const N: usize>() -> impl Iterator<Item = [usize; N]> {
-    grid([3; N]).map(|s| s.map(|x| x + 1))
+/// Point `index` of [`grid`].
+fn grid_point<const N: usize>(bounds: [usize; N], mut index: usize) -> [usize; N] {
+    let mut point = [0; N];
+    for d in (0..N).rev() {
+        point[d] = index % bounds[d];
+        index /= bounds[d];
+    }
+    point
+}
+
+/// Natively every point of [`grid`]; under Miri only the one at `salt` modulo their count. Walking the whole table of
+/// a long list (millions of strides and paddings) takes Miri hours even when it runs a few cases, so there each input
+/// and kernel size takes one stride and one padding, varied by the salt, and the sample is taken from that table.
+fn grid_or_one<const N: usize>(
+    bounds: [usize; N],
+    salt: usize,
+) -> impl Iterator<Item = [usize; N]> {
+    let total: usize = bounds.iter().product();
+    let indices = if cfg!(miri) { salt % total..salt % total + 1 } else { 0..total };
+    indices.map(move |index| grid_point(bounds, index))
+}
+
+/// The strides 1 to 3 of every axis, in the order of the original's loops ([`grid_or_one`] under Miri).
+fn strides<const N: usize>(salt: usize) -> impl Iterator<Item = [usize; N]> {
+    grid_or_one([3; N], salt).map(|s| s.map(|x| x + 1))
 }
 
 /// One case of a long list ([`miri_sample::walk`]).
@@ -192,8 +207,8 @@ fn run(s: Shape) {
 }
 
 /// Under Miri, one case of every this many of the long lists runs.
-const LONG_2D_MIRI_STRIDE: usize = 1_607;
-const LONG_3D_MIRI_STRIDE: usize = 558_807;
+const LONG_2D_MIRI_STRIDE: usize = 9;
+const LONG_3D_MIRI_STRIDE: usize = 137;
 
 #[test]
 fn the_short_list_of_the_original_in_two_dimensions_gives_the_reference_bits() {
@@ -231,7 +246,9 @@ fn the_short_list_of_the_original_in_three_dimensions_gives_the_reference_bits()
 
 #[test]
 fn the_long_list_of_the_original_in_two_dimensions_gives_the_reference_bits() {
-    for i in miri_sample::sample(1..2058, 1029) {
+    // Under Miri the widths up to 64.
+    let widths = (1..2058).filter(|&i| !cfg!(miri) || i <= 64);
+    for i in miri_sample::sample(widths, 31) {
         case(&shape2([1, 1, 4, i], [2, 4], [0, 2, 0, 1], [1, 1]));
     }
     const SIZES: [usize; 8] = [53, 17, 11, 5, 4, 3, 2, 1];
@@ -244,8 +261,8 @@ fn the_long_list_of_the_original_in_two_dimensions_gives_the_reference_bits() {
                 walk.offer(|| shape2([1, 1, h, w], [1, w], [0; 4], [1, 1]), run);
                 for kh in (1..=5).take_while(|&k| k <= h) {
                     for kw in (1..=5).take_while(|&k| k <= w) {
-                        for st in strides() {
-                            for p in grid([kh, kw, kh, kw]) {
+                        for st in strides(h + kh + kw) {
+                            for p in grid_or_one([kh, kw, kh, kw], w + 5 * kh + kw) {
                                 walk.offer(|| shape2([5, 3, h, w], [kh, kw], p, st), run);
                             }
                         }
@@ -254,15 +271,13 @@ fn the_long_list_of_the_original_in_two_dimensions_gives_the_reference_bits() {
             }
         }
     });
-    assert_eq!(offered, if cfg!(miri) { LONG_2D_SMALL_CASES } else { LONG_2D_CASES });
+    // Under Miri the table is the reduced one (see [`grid_or_one`]).
+    assert!(cfg!(miri) || offered == LONG_2D_CASES, "{offered}");
 }
 
-/// The cases of the original's long lists (in two dimensions after its single-row sweep), and those of the small
-/// planes and volumes Miri walks.
+/// The cases of the original's long lists (in two dimensions after its single-row sweep).
 const LONG_2D_CASES: usize = 656_292;
-const LONG_2D_SMALL_CASES: usize = 43_362;
 const LONG_3D_CASES: usize = 35_937_216;
-const LONG_3D_SMALL_CASES: usize = 15_087_769;
 
 #[test]
 fn the_long_list_of_the_original_in_three_dimensions_gives_the_reference_bits() {
@@ -276,8 +291,10 @@ fn the_long_list_of_the_original_in_three_dimensions_gives_the_reference_bits() 
                     for kd in (1..=4).take_while(|&k| k <= d) {
                         for kh in (1..=4).take_while(|&k| k <= h) {
                             for kw in (1..=4).take_while(|&k| k <= w) {
-                                for st in strides() {
-                                    for p in grid([kd, kh, kw, kd, kh, kw]) {
+                                let salt = d + h + w + kd + kh + kw;
+                                for st in strides(salt) {
+                                    let pads = [kd, kh, kw, kd, kh, kw];
+                                    for p in grid_or_one(pads, salt * 7 + kd * kh * kw) {
                                         let kernel = [kd, kh, kw];
                                         walk.offer(|| shape3([1, 1, d, h, w], kernel, p, st), run);
                                     }
@@ -289,15 +306,15 @@ fn the_long_list_of_the_original_in_three_dimensions_gives_the_reference_bits() 
             }
         }
     });
-    assert_eq!(offered, if cfg!(miri) { LONG_3D_SMALL_CASES } else { LONG_3D_CASES });
+    assert!(cfg!(miri) || offered == LONG_3D_CASES, "{offered}");
 }
 
 #[test]
 fn one_dimension_gives_the_reference_bits() {
-    let offered = miri_sample::walk(9, |walk| {
+    let offered = miri_sample::walk(27, |walk| {
         for w in [1, 3, 4, 7, 16, 33] {
             for k in (1..=4).filter(|&k| k <= w) {
-                for [stride] in strides() {
+                for stride in 1..=3 {
                     for [before, after] in grid([k, k]) {
                         let shape = || Shape {
                             batch: 2,

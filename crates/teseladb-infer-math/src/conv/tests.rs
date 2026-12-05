@@ -7,8 +7,12 @@
 //! followed by one matrix product, with the same bits (`memcmp`), on the original's fill (whole numbers from 21 to 63,
 //! so that every sum is exact). Every case runs with every matrix kernel the CPU has; the reference uses the scalar one.
 //!
-//! The original's lists run whole natively; under Miri a fixed sample of the long one runs ([`crate::miri_sample`]).
+//! The original's lists run whole natively; under Miri a fixed sample of each list runs ([`crate::miri_sample`]),
+//! taken from its inputs of at most 5 per axis (2 in the short list) with one padding, dilation and stride per shape,
+//! and each case runs with one kernel, in turn, so that each Miri stretch fits its budget.
 //! Beyond the original: one and three dimensions, and the shapes and slices the preparation refuses.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{Activation, Algorithm, Conv, ConvError};
 use crate::gemm::{Gemm, Transpose};
@@ -195,7 +199,7 @@ fn case_with(s: &Shape, activation: Activation, beta: f32) {
     let mut want = initial.clone();
     reference(s, &out_dims, (&input, &filter, &bias), activation, beta, &mut want);
     let padding = s.padding();
-    for kernel in FloatKernel::available() {
+    for kernel in kernels() {
         let mut got = initial.clone();
         let plan = s.conv(&padding, &out_dims, activation, beta).prepare(kernel).expect("valid");
         plan.run(&input, &filter, Some(&bias), &mut got).expect("a valid convolution");
@@ -210,6 +214,17 @@ fn case_with(s: &Shape, activation: Activation, beta: f32) {
     }
 }
 
+/// The kernels a case runs with: every one the CPU has natively; under Miri one of them per case, in turn, so that
+/// the sample still reaches each kernel.
+fn kernels() -> Vec<FloatKernel> {
+    let all = FloatKernel::available();
+    if !cfg!(miri) {
+        return all;
+    }
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    vec![all[NEXT.fetch_add(1, Ordering::Relaxed) % all.len()]]
+}
+
 fn case(s: &Shape) {
     case_with(s, Activation::Identity, 0.0);
 }
@@ -219,28 +234,33 @@ fn run(s: Shape) {
     case(&s);
 }
 
-/// Every point of the grid `0..bounds[0]` × … × `0..bounds[N - 1]`, the last axis fastest.
-fn grid<const N: usize>(bounds: [usize; N]) -> impl Iterator<Item = [usize; N]> {
-    let total: usize = bounds.iter().product();
-    (0..total).map(move |mut index| {
-        let mut point = [0; N];
-        for d in (0..N).rev() {
-            point[d] = index % bounds[d];
-            index /= bounds[d];
-        }
-        point
-    })
-}
+/// The bits of the paddings, dilations and strides of the long lists: 0 and 1 on each of the four sides, then 1 and 2
+/// on each axis.
+const PDS_POINTS: usize = 1 << 8;
 
 /// Paddings 0 and 1 on each of the four sides, dilations and strides 1 and 2 on each axis, in the original's order.
-fn padding_dilation_stride() -> impl Iterator<Item = ([usize; 4], [usize; 2], [usize; 2])> {
-    grid([2; 8]).map(|[p0, p1, p2, p3, dh, dw, sh, sw]| {
-        ([p0, p1, p2, p3], [dh + 1, dw + 1], [sh + 1, sw + 1])
+/// Under Miri only the point at `salt` modulo their count: walking the whole table of a long list takes Miri hours
+/// even when it runs a few cases, so there each shape takes one padding, dilation and stride, varied by the salt, and
+/// the sample is taken from that table.
+fn padding_dilation_stride(
+    salt: usize,
+) -> impl Iterator<Item = ([usize; 4], [usize; 2], [usize; 2])> {
+    let at = salt % PDS_POINTS;
+    let indices = if cfg!(miri) { at..at + 1 } else { 0..PDS_POINTS };
+    // The first padding is the highest bit, as the original's outermost loop.
+    indices.map(|i| {
+        let bit = |b: usize| (i >> (7 - b)) & 1;
+        ([bit(0), bit(1), bit(2), bit(3)], [bit(4) + 1, bit(5) + 1], [bit(6) + 1, bit(7) + 1])
     })
 }
 
 const CHANNELS: [usize; 3] = [32, 14, 1];
 const SIZES: [usize; 4] = [53, 11, 5, 1];
+
+/// The input sizes of the long lists: all natively, those of at most 5 under Miri.
+fn sizes() -> impl Iterator<Item = usize> + Clone {
+    SIZES.into_iter().filter(|&s| !cfg!(miri) || s <= 5)
+}
 
 #[test]
 fn the_short_list_of_the_original_gives_the_reference_bits() {
@@ -273,8 +293,8 @@ fn the_short_list_of_the_original_gives_the_reference_bits() {
     cases.push(clip(64, 64, 3, 7, 3, 2));
     cases.push(clip(64, 64, 2, 5, 2, 2));
     cases.push(clip(64, 64, 2, 7, 3, 1));
-    let cases = cases.into_iter().filter(|s| !cfg!(miri) || s.input[0] <= 8);
-    for s in miri_sample::sample(cases, 5) {
+    let cases = cases.into_iter().filter(|s| !cfg!(miri) || s.input[0] <= 2);
+    for s in miri_sample::sample(cases, 7) {
         case(&s);
     }
 }
@@ -284,7 +304,8 @@ fn the_grouped_seven_by_seven_shapes_with_an_activation_and_an_initial_output_gi
  {
     let shapes = [(64, 64), (128, 32), (256, 16)];
     for (g, h) in miri_sample::sample(shapes, 3) {
-        let h = if cfg!(miri) { 8 } else { h };
+        // Under Miri a smaller plane and fewer groups of the same shape.
+        let (g, h) = if cfg!(miri) { (4, 8) } else { (g, h) };
         let s = Shape::two([1, g, 1, h, h, 2], [7, 7], [3; 4], [1, 1], [2, 2]);
         case_with(&s, Activation::Relu, 1.0);
     }
@@ -334,46 +355,54 @@ fn a_batched_three_dimensional_convolution_takes_a_working_buffer_of_one_tile() 
 
 #[test]
 fn the_long_list_of_the_original_with_tall_kernels_and_batches_gives_the_reference_bits() {
-    // Under Miri a narrower input, so that each case stays short.
+    // Under Miri a narrower input, one image and two groups, so that each case stays short.
     let w = if cfg!(miri) { 9 } else { 89 };
-    let offered = miri_sample::walk(7, |walk| {
+    let (b, g) = if cfg!(miri) { (1, 2) } else { (4, 18) };
+    // Under Miri the batches up to 2 on a plane of 5 by 5.
+    let batches = 1..if cfg!(miri) { 3 } else { 64 };
+    let side = if cfg!(miri) { 5 } else { 11 };
+    let offered = miri_sample::walk(96, |walk| {
         for i in 1..=32 {
-            walk.offer(|| Shape::two([4, 18, 1, 32, w, 48], [i, w], [0; 4], [1, 1], [1, 1]), run);
-            walk.offer(|| Shape::two([4, 18, 1, 32, w, 48], [i, w], [1; 4], [1, 1], [1, 1]), run);
-            walk.offer(|| Shape::two([4, 18, 2, 32, w, 48], [i, w], [0; 4], [1, 1], [1, 1]), run);
+            walk.offer(|| Shape::two([b, g, 1, 32, w, 48], [i, w], [0; 4], [1, 1], [1, 1]), run);
+            walk.offer(|| Shape::two([b, g, 1, 32, w, 48], [i, w], [1; 4], [1, 1], [1, 1]), run);
+            walk.offer(|| Shape::two([b, g, 2, 32, w, 48], [i, w], [0; 4], [1, 1], [1, 1]), run);
         }
-        for b in 1..64 {
-            walk.offer(|| Shape::two([b, 1, 64, 11, 11, 128], [1, 1], [0; 4], [1, 1], [1, 1]), run);
+        for b in batches.clone() {
+            walk.offer(
+                || Shape::two([b, 1, 64, side, side, 128], [1, 1], [0; 4], [1, 1], [1, 1]),
+                run,
+            );
         }
     });
-    assert_eq!(offered, 32 * 3 + 63);
+    assert_eq!(offered, 32 * 3 + batches.len());
 }
 
 #[test]
 fn the_long_list_of_the_original_in_depthwise_gives_the_reference_bits() {
-    let offered = miri_sample::walk(97, |walk| {
+    let offered = miri_sample::walk(2, |walk| {
         for g in CHANNELS {
-            for h in SIZES {
-                for w in SIZES {
-                    for (p, d, st) in padding_dilation_stride() {
+            for h in sizes() {
+                for w in sizes() {
+                    for (p, d, st) in padding_dilation_stride(g + h + w) {
                         walk.offer(|| Shape::two([1, g, 1, h, w, 1], [3, 3], p, d, st), run);
                     }
                 }
             }
         }
     });
-    assert_eq!(offered, 3 * 4 * 4 * 256);
+    assert_eq!(offered, 3 * sizes().count().pow(2) * padding_dilation_stride(0).count());
 }
 
 /// The general long list, one test per input channel count so that they run side by side.
 fn general_long_list(channels: usize) {
-    let offered = miri_sample::walk(2_003, |walk| {
-        for h in SIZES {
-            for w in SIZES {
+    let offered = miri_sample::walk(24, |walk| {
+        for h in sizes() {
+            for w in sizes() {
                 for filters in CHANNELS {
                     for kh in [1, 2, 3, 5] {
                         for kw in [1, 2, 3, 5] {
-                            for (p, d, st) in padding_dilation_stride() {
+                            let salt = h + w + filters + 5 * kh + kw;
+                            for (p, d, st) in padding_dilation_stride(salt) {
                                 let io = [1, 1, channels, h, w, filters];
                                 walk.offer(|| Shape::two(io, [kh, kw], p, d, st), run);
                             }
@@ -383,7 +412,7 @@ fn general_long_list(channels: usize) {
             }
         }
     });
-    assert_eq!(offered, 4 * 4 * 3 * 16 * 256);
+    assert_eq!(offered, sizes().count().pow(2) * 3 * 16 * padding_dilation_stride(0).count());
 }
 
 #[test]
@@ -436,7 +465,7 @@ fn one_and_three_dimensions_give_the_reference_bits() {
             stride: vec![st, 1, st],
         });
     }
-    for s in miri_sample::sample(cases, 2) {
+    for s in miri_sample::sample(cases, 3) {
         case(&s);
         case_with(&s, Activation::Relu, 1.0);
     }
