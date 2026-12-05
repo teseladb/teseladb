@@ -13,16 +13,41 @@ use teseladb_embed::tokenizer::unicode;
 /// Under Miri every this-many line of a conformance file is checked, and native runs check every line: the files hold
 /// tens of thousands of cases that Miri interprets one instruction at a time.
 const LINE_STEP: usize = if cfg!(miri) { 61 } else { 1 };
+/// Under Miri every this-many line of the sentence conformance file is checked: it holds 512 cases, each a few
+/// characters that Miri reads in milliseconds.
+const SENTENCE_LINE_STEP: usize = if cfg!(miri) { 3 } else { 1 };
 /// Under Miri every this-many code point is checked, and native runs check all 1,114,112.
 const CODE_POINT_STEP: usize = if cfg!(miri) { 4_093 } else { 1 };
 
+/// Bytes of NormalizationTest.txt read under Miri: part 0 and some 400 lines of part 1.
+const NFD_MIRI_BYTES: usize = 48 * 1024;
+/// Under Miri every this-many code point below the last part-1 code point read is checked.
+const NFD_MIRI_CODE_POINT_STEP: usize = 7;
+
+fn pinned_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tools/unicode/embed").join(name)
+}
+
+fn missing(path: &std::path::Path, e: &std::io::Error) -> ! {
+    panic!("{}: {e}; run scripts/fetch-pinned.sh scripts/unicode-embed.sha256", path.display())
+}
+
 /// `name` in the directory `scripts/fetch-pinned.sh scripts/unicode-embed.sha256` downloads into.
 fn pinned(name: &str) -> String {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tools/unicode/embed").join(name);
-    std::fs::read_to_string(&path).unwrap_or_else(|e| {
-        panic!("{}: {e}; run scripts/fetch-pinned.sh scripts/unicode-embed.sha256", path.display())
-    })
+    let path = pinned_path(name);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| missing(&path, &e))
+}
+
+/// The first whole lines of `name` within `bytes` bytes.
+fn pinned_head(name: &str, bytes: usize) -> String {
+    use std::io::Read;
+    let path = pinned_path(name);
+    let file = std::fs::File::open(&path).unwrap_or_else(|e| missing(&path, &e));
+    let mut head = Vec::with_capacity(bytes);
+    file.take(bytes as u64).read_to_end(&mut head).unwrap_or_else(|e| missing(&path, &e));
+    let end = head.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    head.truncate(end);
+    String::from_utf8(head).expect("the pinned file is UTF-8")
 }
 
 fn hex(s: &str) -> char {
@@ -109,6 +134,10 @@ fn sentences_pass_the_conformance_test_of_unicode_17() {
         if rule.is_empty() {
             continue;
         }
+        cases += 1;
+        if !n.is_multiple_of(SENTENCE_LINE_STEP) {
+            continue;
+        }
         let mut text = String::new();
         let mut expected = Vec::new();
         for token in rule.split_whitespace() {
@@ -119,7 +148,6 @@ fn sentences_pass_the_conformance_test_of_unicode_17() {
             }
         }
         assert_eq!(sentence_boundaries(&text), expected, "SentenceBreakTest.txt:{}: {line}", n + 1);
-        cases += 1;
     }
     assert_eq!(cases, 512);
 }
@@ -168,7 +196,10 @@ fn nfd(text: &str) -> String {
 
 #[test]
 fn nfd_passes_the_conformance_test_of_unicode_9() {
-    let data = pinned("9.0.0/ucd/NormalizationTest.txt");
+    let name = "9.0.0/ucd/NormalizationTest.txt";
+    // Under Miri, which reads a byte in microseconds, the head of the 2.5 MB file: part 0 and the first part-1 lines,
+    // whose code points run in order; natively the whole file.
+    let data = if cfg!(miri) { pinned_head(name, NFD_MIRI_BYTES) } else { pinned(name) };
     let mut part1 = BTreeSet::new();
     let mut part = "";
     let mut cases = 0;
@@ -181,29 +212,47 @@ fn nfd_passes_the_conformance_test_of_unicode_9() {
         if rule.is_empty() {
             continue;
         }
-        let columns: Vec<String> =
-            rule.split(';').take(5).map(|col| col.split_whitespace().map(hex).collect()).collect();
-        let [c1, c2, c3, c4, c5] = &columns[..] else { panic!("NormalizationTest.txt:{}", n + 1) };
+        // The columns of the lines checked; of the others, only the code point part 1 names.
         if n.is_multiple_of(LINE_STEP) {
+            let columns: Vec<String> = rule
+                .split(';')
+                .take(5)
+                .map(|col| col.split_whitespace().map(hex).collect())
+                .collect();
+            let [c1, c2, c3, c4, c5] = &columns[..] else {
+                panic!("NormalizationTest.txt:{}", n + 1)
+            };
             for (source, want) in [(c1, c3), (c2, c3), (c3, c3), (c4, c5), (c5, c5)] {
                 assert_eq!(nfd(source), *want, "NormalizationTest.txt:{}: {line}", n + 1);
             }
         }
         if part == "1" {
-            part1.insert(c1.chars().next().unwrap());
+            let first = rule.split(';').next().and_then(|c| c.split_whitespace().next());
+            part1.insert(hex(first.unwrap_or_else(|| panic!("NormalizationTest.txt:{}", n + 1))));
         }
         cases += 1;
     }
-    assert_eq!(cases, 18_722);
-    // Every code point outside part 1 is its own NFD.
+    // Every code point outside part 1 is its own NFD: all of them natively, and under Miri those below the last
+    // part-1 code point of the head read, one in NFD_MIRI_CODE_POINT_STEP.
     let mut others = 0;
-    let code_points = (0..=0x10_FFFF).step_by(CODE_POINT_STEP).filter_map(char::from_u32);
+    let (last, step) = if cfg!(miri) {
+        let last = part1.last().copied().expect("the head reaches part 1");
+        (u32::from(last), NFD_MIRI_CODE_POINT_STEP)
+    } else {
+        assert_eq!(cases, 18_722);
+        (0x10_FFFF, CODE_POINT_STEP)
+    };
+    let code_points = (0..=last).step_by(step).filter_map(char::from_u32);
     for c in code_points.filter(|c| !part1.contains(c)) {
         let s = c.to_string();
         assert_eq!(nfd(&s), s, "U+{:04X}", c as u32);
         others += 1;
     }
-    assert!(others > 1_000_000 / CODE_POINT_STEP);
+    if cfg!(miri) {
+        assert!(others * 2 > last as usize / step, "{others} code points below U+{last:04X}");
+    } else {
+        assert!(others > 1_000_000 / CODE_POINT_STEP);
+    }
 }
 
 #[test]

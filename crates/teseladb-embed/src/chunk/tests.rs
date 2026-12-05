@@ -207,16 +207,19 @@ fn a_text_shorter_than_a_passage_is_one_passage() {
 
 #[test]
 fn offsets_fall_on_character_boundaries_in_any_script() {
-    let text = "Ñandú camión 東京都の天気は晴れ 😀👍🏽 e\u{301}e\u{301} ".repeat(40);
+    // Under Miri, which takes milliseconds per character, shorter texts of the same scripts.
+    let repeats = if cfg!(miri) { 3 } else { 40 };
+    let text = "Ñandú camión 東京都の天気は晴れ 😀👍🏽 e\u{301}e\u{301} ".repeat(repeats);
     for strategy in [Strategy::Fixed, Strategy::Sentence, Strategy::Structure] {
         for (max, overlap) in [(16, 0), (16, 8), (40, 5)] {
             chunk(&text, &config(strategy, max, overlap));
         }
     }
-    // A word with no white space, thousands of bytes long, is cut on grapheme clusters.
-    let long = "ñe\u{301}東".repeat(2_000);
+    // A word with no white space, thousands of bytes long (1,600 under Miri), is cut on grapheme clusters.
+    let (repeats, fewest) = if cfg!(miri) { (200, 2) } else { (2_000, 10) };
+    let long = "ñe\u{301}東".repeat(repeats);
     let passages = chunk(&long, &config(Strategy::Fixed, 64, 0));
-    assert!(passages.len() > 10);
+    assert!(passages.len() > fewest);
     for p in &passages {
         assert!(tokens(&long, p) <= 64 || p.end - p.start <= 256, "{p:?}");
     }
@@ -339,10 +342,14 @@ fn blocks_nested_past_64_levels_are_text_of_the_level_64_block() {
     let quotes: String = (1..=depth).map(|d| format!("{} nivel\n", ">".repeat(d))).collect();
     let got = blocks(&quotes, Format::Markdown);
     assert_eq!(got.len(), MAX_NESTING);
-    let lists: String = (0..depth).map(|d| format!("{}- nivel\n", "  ".repeat(d))).collect();
-    assert_eq!(blocks(&lists, Format::Markdown).len(), MAX_NESTING);
     chunk(&html, &structure(Format::Html, 16));
-    chunk(&quotes, &structure(Format::Markdown, 16));
+    // The five kilobytes of nested lists and the chunking of the three of quotes run natively only: Miri takes
+    // milliseconds per character.
+    if !cfg!(miri) {
+        let lists: String = (0..depth).map(|d| format!("{}- nivel\n", "  ".repeat(d))).collect();
+        assert_eq!(blocks(&lists, Format::Markdown).len(), MAX_NESTING);
+        chunk(&quotes, &structure(Format::Markdown, 16));
+    }
 }
 
 #[test]
@@ -396,7 +403,7 @@ fn array_gives_one_passage_per_string_with_its_index() {
 
 #[test]
 fn the_same_text_gives_the_same_passages() {
-    let text = format!("{MARKDOWN}{}", words(300));
+    let text = format!("{MARKDOWN}{}", words(if cfg!(miri) { 40 } else { 300 }));
     for strategy in [Strategy::Fixed, Strategy::Sentence, Strategy::Structure] {
         let c = config(strategy, 24, 6);
         assert_eq!(chunk(&text, &c), chunk(&text, &c));
@@ -414,11 +421,13 @@ fn the_tokenizer_counts_the_tokens_of_a_model() {
     let sentence = "The quick brown fox jumps over the lazy dog. ";
     let per_sentence = counter.count(sentence);
     assert!(per_sentence >= 10);
-    let text = sentence.repeat(20);
+    // Under Miri, which takes milliseconds per character, four sentences.
+    let sentences = if cfg!(miri) { 4 } else { 20 };
+    let text = sentence.repeat(sentences);
     let c = config(Strategy::Sentence, 2 * per_sentence, 0);
     let out = chunk_text(&text, &c, &mut counter);
     // Two sentences per passage, each counted as the model counts it.
-    assert_eq!(out.passages.len(), 10);
+    assert_eq!(out.passages.len(), sentences / 2);
     for p in &out.passages {
         assert_eq!(counter.count(&text[p.start..p.end]), 2 * per_sentence);
     }

@@ -21,6 +21,7 @@ mod metaspace_origin;
 mod precompiled_origin;
 mod unigram_origin;
 
+use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use super::added::{AddedToken, AddedTokens};
@@ -57,6 +58,8 @@ const DATA: [(&str, &[u8], &str); 4] = [
 
 /// The longest reference text the tokenizing tests run under Miri.
 const MIRI_TEXT_BYTES: usize = 64;
+/// Under Miri, the tokenizing tests run one in this many of the short texts, about 250 bytes of each file.
+const MIRI_CASE_STEP: usize = 4;
 
 /// The WordPiece continuation prefix of the four BERT vocabularies of the list.
 const CONTINUATION: &[u8] = b"##";
@@ -77,7 +80,11 @@ pub(crate) struct Data {
     pub unk_id: u32,
     pub limits: Limits,
     pub added: Vec<(String, u32)>,
-    pub vocab: Vec<u8>,
+    /// The pieces of the vocabulary, with their ids.
+    pieces: Vec<(Vec<u8>, u32)>,
+    /// The vocabulary, built from `pieces` by the first test that tokenizes: the tests that only read the cases or
+    /// the charsmap do not pay for it, which under Miri takes seconds.
+    vocab: OnceLock<Vec<u8>>,
     pub scores: Vec<u8>,
     /// The lowest score of the model, which the file's pieces carry (its piece is among them).
     pub min_score: f64,
@@ -172,12 +179,10 @@ fn read(name: &str, bytes: &[u8]) -> Data {
         scores.push((id, score));
         entries.push((piece, id));
     }
-    let keys: Vec<(&[u8], u32)> = entries.iter().map(|(p, id)| (p.as_slice(), *id)).collect();
-    let vocab = build(&keys).unwrap();
     let charsmap: Vec<(Vec<u8>, Vec<u8>)> =
         (0..r.u32()).map(|_| (r.bytes().to_vec(), r.bytes().to_vec())).collect();
     let charsmap = if charsmap.is_empty() { Vec::new() } else { charsmap_blob(&charsmap) };
-    let cases = (0..r.u32())
+    let cases: Vec<Case> = (0..r.u32())
         .map(|_| {
             let text = r.string();
             let ids = (0..r.u32()).map(|_| r.u32()).collect();
@@ -187,9 +192,18 @@ fn read(name: &str, bytes: &[u8]) -> Data {
         })
         .collect();
     assert_eq!(r.at, bytes.len(), "{name}: bytes left over");
+    // Under Miri, where building the trie takes seconds per hundred pieces, the vocabulary holds the unknown token and
+    // the pieces the reference gives the file's texts. Their answers do not change: WordPiece takes at each step the
+    // longest piece that matches, which is one of those, and Unigram's best cut is made of them.
+    let given: BTreeSet<u32> = cases.iter().flat_map(|c| c.ids.iter().copied()).collect();
+    let pieces = entries
+        .into_iter()
+        .filter(|(_, id)| !cfg!(miri) || *id == unk_id || given.contains(id))
+        .collect();
     let min_score = scores.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
     let scores = scores_bytes(&scores);
-    Data { unigram, unk_id, limits, added, vocab, scores, min_score, charsmap, cases }
+    let vocab = OnceLock::new();
+    Data { unigram, unk_id, limits, added, pieces, vocab, scores, min_score, charsmap, cases }
 }
 
 impl Data {
@@ -202,7 +216,12 @@ impl Data {
     }
 
     pub(crate) fn tokenizer<'d>(&'d self, added: &'d [AddedToken<'d>]) -> Tokenizer<'d> {
-        let vocab = Vocab::from_bytes(&self.vocab).unwrap();
+        let bytes = self.vocab.get_or_init(|| {
+            let keys: Vec<(&[u8], u32)> =
+                self.pieces.iter().map(|(p, id)| (p.as_slice(), *id)).collect();
+            build(&keys).unwrap()
+        });
+        let vocab = Vocab::from_bytes(bytes).unwrap();
         let pipeline = if self.unigram {
             Pipeline::Unigram {
                 normalizer: MetaspaceNormalizer {
@@ -234,10 +253,14 @@ impl Data {
         Tokenizer::new(pipeline, AddedTokens::new(added).unwrap(), self.limits).unwrap()
     }
 
-    /// The cases the tokenizing tests run: all of them, and under Miri, which interprets every byte, those of at
-    /// most [`MIRI_TEXT_BYTES`] bytes. The tokenizer has no unsafe code; Miri is in the gates for the kernels.
+    /// The cases the tokenizing tests run: all of them, and under Miri, which interprets every byte, one in
+    /// [`MIRI_CASE_STEP`] of those of at most [`MIRI_TEXT_BYTES`] bytes. The tokenizer has no unsafe code; Miri is in
+    /// the gates for the kernels.
     pub(super) fn run_cases(&self) -> impl Iterator<Item = &Case> {
-        self.cases.iter().filter(|c| !cfg!(miri) || c.text.len() <= MIRI_TEXT_BYTES)
+        self.cases
+            .iter()
+            .filter(|c| !cfg!(miri) || c.text.len() <= MIRI_TEXT_BYTES)
+            .step_by(if cfg!(miri) { MIRI_CASE_STEP } else { 1 })
     }
 
     fn case(&self, text: &str) -> &Case {
@@ -258,7 +281,8 @@ fn hex(bytes: &[u8]) -> String {
 
 #[test]
 fn the_data_files_are_the_pinned_ones() {
-    for (name, bytes, digest) in DATA {
+    // Under Miri, where a SHA-256 takes seconds per ten kilobytes, the first file; natively all four.
+    for (name, bytes, digest) in DATA.into_iter().take(if cfg!(miri) { 1 } else { DATA.len() }) {
         assert_eq!(hex(&teseladb_hash::sha256(bytes)), digest, "{name}");
     }
 }
@@ -383,20 +407,34 @@ fn hand_tokenizer<'a>(
     added: &'a [AddedToken<'a>],
     limits: Limits,
 ) -> Tokenizer<'a> {
+    capped_hand_tokenizer(vocab, added, limits, MAX_WORD_CHARS)
+}
+
+/// The hand-written tokenizer with words of at most `max_word_chars` characters.
+fn capped_hand_tokenizer<'a>(
+    vocab: &'a [u8],
+    added: &'a [AddedToken<'a>],
+    limits: Limits,
+    max_word_chars: usize,
+) -> Tokenizer<'a> {
     let model = WordPiece {
         vocab: Vocab::from_bytes(vocab).unwrap(),
         unk_id: id("[UNK]"),
         prefix: CONTINUATION,
-        max_input_chars_per_word: MAX_WORD_CHARS,
+        max_input_chars_per_word: max_word_chars,
     };
     let pipeline = Pipeline::WordPiece { normalizer: BertNormalizer::BERT, model };
     Tokenizer::new(pipeline, AddedTokens::new(added).unwrap(), limits).unwrap()
 }
 
 fn hand(text: &str) -> Vec<u32> {
+    hand_capped(text, MAX_WORD_CHARS)
+}
+
+fn hand_capped(text: &str, max_word_chars: usize) -> Vec<u32> {
     let vocab = hand_vocab();
     let added = [AddedToken { content: "[MASK]", id: id("[MASK]") }];
-    encode(&hand_tokenizer(&vocab, &added, Limits::NONE), text).0
+    encode(&capped_hand_tokenizer(&vocab, &added, Limits::NONE, max_word_chars), text).0
 }
 
 #[test]
@@ -466,13 +504,16 @@ fn an_emoji_sequence_is_one_word() {
 
 #[test]
 fn a_word_longer_than_the_cap_is_one_unknown_token() {
-    let hundred = "a".repeat(MAX_WORD_CHARS);
+    // The cap of the four models of the list natively; under Miri, where a word at the cap costs a lookup per
+    // prefix of each of its positions, a cap of a dozen characters.
+    let cap = if cfg!(miri) { 12 } else { MAX_WORD_CHARS };
+    let at_cap = "a".repeat(cap);
     let mut expected = ids(&["a"]);
-    expected.extend(std::iter::repeat_n(id("##a"), MAX_WORD_CHARS - 1));
-    assert_eq!(hand(&hundred), expected);
-    assert_eq!(hand(&"a".repeat(MAX_WORD_CHARS + 1)), ids(&["[UNK]"]));
+    expected.extend(std::iter::repeat_n(id("##a"), cap - 1));
+    assert_eq!(hand_capped(&at_cap, cap), expected);
+    assert_eq!(hand_capped(&"a".repeat(cap + 1), cap), ids(&["[UNK]"]));
     assert_eq!(
-        hand(&format!("{} hello", "a".repeat(if cfg!(miri) { 300 } else { 5000 }))),
+        hand_capped(&format!("{} hello", "a".repeat(if cfg!(miri) { 3 * cap } else { 5000 })), cap),
         ids(&["[UNK]", "hello"])
     );
 }

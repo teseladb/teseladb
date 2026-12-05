@@ -16,10 +16,12 @@ const ENCODE_CASES_SHA256: &str =
     "e9497fc6015181c8a65a5c7b2684becf1200ea6094f8a3cfa7d374a02c7fd0e5";
 /// Token lists of the data file: `tokens_0` to `tokens_6`.
 const ENCODE_LISTS: usize = 7;
-/// Lists compared: all natively; under Miri, which looks for undefined behaviour and interprets each instruction, the
-/// five of up to 300 tokens; the two of 16 384 run natively, and the limit under Miri too in
-/// `the_most_tokens_do_not_overflow_the_accumulator`.
-const ENCODE_LISTS_RUN: usize = if cfg!(miri) { 5 } else { ENCODE_LISTS };
+/// Lists compared: all natively; under Miri, which looks for undefined behaviour and takes milliseconds per token, the
+/// first three, the shortest. The two of 16 384 tokens run natively.
+const ENCODE_LISTS_RUN: usize = if cfg!(miri) { 3 } else { ENCODE_LISTS };
+/// Tokens of the longest text: the limit natively, and under Miri, where each token takes milliseconds, a sixteenth
+/// of it.
+const MOST_TOKENS_RUN: usize = if cfg!(miri) { MAX_TOKENS / 16 } else { MAX_TOKENS };
 
 const ROWS: [i8; 6] = [3, -4, 1, 0, 0, 0];
 const ONES: [u8; 3] = [1, 1, 1];
@@ -56,10 +58,10 @@ fn repeated_tokens_add_up_before_the_norm_and_a_weight_counts_as_repetitions() {
 fn the_most_tokens_do_not_overflow_the_accumulator() {
     let rows = [127i8, -127];
     let weights = [u8::MAX];
-    let tokens = vec![0u32; MAX_TOKENS];
+    let tokens = vec![0u32; MOST_TOKENS_RUN];
     let mut pool = Pool::new(2);
     pool.add_tokens(&view(&rows, &weights, false, 1.0), &tokens, RowSums::scalar()).unwrap();
-    let most = 127 * 255 * MAX_TOKENS as i32;
+    let most = 127 * 255 * MOST_TOKENS_RUN as i32;
     assert_eq!(pool.accumulators(), [most, -most]);
     // Without normalizing, the sum over the weights and the scale is the row again.
     let out =
@@ -76,8 +78,19 @@ fn one_token_over_the_limit_is_refused() {
     );
     let mut pool = Pool::new(2);
     let table = view(&ROWS, &ONES, true, 1.0);
-    pool.add_tokens(&table, &tokens[..MAX_TOKENS], RowSums::scalar()).unwrap();
-    assert_eq!(pool.add(&table, 0), Err(StaticModelError::TooManyTokens { limit: MAX_TOKENS }));
+    let too_many = Err(StaticModelError::TooManyTokens { limit: MAX_TOKENS });
+    if cfg!(miri) {
+        // Under Miri, where each token takes milliseconds, the pool holds a few tokens and refuses the batch that
+        // would pass the limit by one, before adding any of it.
+        let held = 8;
+        pool.add_tokens(&table, &tokens[..held], RowSums::scalar()).unwrap();
+        let past = &tokens[..=MAX_TOKENS - held];
+        assert_eq!(pool.add_tokens(&table, past, RowSums::scalar()), too_many);
+        assert_eq!(pool.tokens(), held);
+    } else {
+        pool.add_tokens(&table, &tokens[..MAX_TOKENS], RowSums::scalar()).unwrap();
+        assert_eq!(pool.add(&table, 0), too_many);
+    }
 }
 
 #[test]

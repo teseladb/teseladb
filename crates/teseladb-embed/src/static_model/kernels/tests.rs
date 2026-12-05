@@ -7,11 +7,21 @@ use super::{BATCH, RowSums, WeightedRow};
 
 /// Lengths 0 to 70: empty, shorter than a block, whole blocks and every tail.
 const MAX_LEN: usize = 70;
+/// The lengths compared: every one natively; under Miri, which interprets each instruction, every length up to one
+/// past the first block of 16 and the lengths around each later block's end, and the last.
+fn lengths() -> Vec<usize> {
+    if cfg!(miri) {
+        let ends = [31, 32, 33, 47, 48, 49, 63, 64, 65, MAX_LEN];
+        (0..=17).chain(ends).collect()
+    } else {
+        (0..=MAX_LEN).collect()
+    }
+}
 /// Offsets of the rows and of the accumulators from the start of their buffers: 0 to 15 natively, and under Miri,
-/// which interprets each instruction and only looks for undefined behaviour, the aligned one, three misaligned ones
-/// and the last.
+/// which interprets each instruction and only looks for undefined behaviour, the aligned one and three misaligned
+/// ones, the last among them.
 const ALIGNMENTS: &[usize] = if cfg!(miri) {
-    &[0, 1, 4, 7, 15]
+    &[0, 1, 7, 15]
 } else {
     &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
 };
@@ -72,7 +82,7 @@ fn compare(
 fn each_kernel_equals_the_scalar_sum_at_every_length_and_alignment() {
     let mut numbers = Numbers(26);
     for kernel in RowSums::available() {
-        for len in 0..=MAX_LEN {
+        for len in lengths() {
             for &offset in ALIGNMENTS {
                 for rows in [0, 1, 5] {
                     compare(kernel, len, offset, rows, 0, &mut numbers);
