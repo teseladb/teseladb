@@ -36,6 +36,13 @@ impl Pool {
         Pool { acc: vec![0; dimensions], tokens: 0, weight_sum: 0 }
     }
 
+    /// Empties the pool for a new text, keeping its memory.
+    pub fn reset(&mut self) {
+        self.acc.fill(0);
+        self.tokens = 0;
+        self.weight_sum = 0;
+    }
+
     /// The accumulators, one per dimension.
     #[must_use]
     pub fn accumulators(&self) -> &[i32] {

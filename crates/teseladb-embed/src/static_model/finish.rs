@@ -20,16 +20,7 @@ use super::pool::Pool;
 /// The vector of a model that normalizes, or `None` if the sum has norm zero.
 #[must_use]
 pub fn normalized(acc: &[i32]) -> Option<Vec<f32>> {
-    let mut s = 0.0f64;
-    for &a in acc {
-        let wide = f64::from(a);
-        let square = wide * wide;
-        s += square;
-    }
-    if s == 0.0 {
-        return None;
-    }
-    let norm = s.sqrt();
+    let norm = norm(acc)?;
     Some(acc.iter().map(|&a| (f64::from(a) / norm) as f32).collect())
 }
 
@@ -46,12 +37,39 @@ pub fn unnormalized(acc: &[i32], weight_sum: u32, scale: f32) -> Option<Vec<f32>
 /// The vector of the tokens of the pool as the model asks, or `None` for a text without tokens.
 #[must_use]
 pub fn finish(pool: &Pool, table: &StaticTableView<'_>) -> Option<Vec<f32>> {
+    let mut out = Vec::new();
+    finish_into(pool, table, &mut out).then_some(out)
+}
+
+/// [`finish`] into `out`, which it clears first and reuses: false, and `out` empty, when the text has no vector.
+pub fn finish_into(pool: &Pool, table: &StaticTableView<'_>, out: &mut Vec<f32>) -> bool {
+    out.clear();
     if pool.tokens() == 0 {
-        return None;
+        return false;
     }
+    let acc = pool.accumulators();
     if table.normalize() {
-        normalized(pool.accumulators())
+        let Some(norm) = norm(acc) else {
+            return false;
+        };
+        out.extend(acc.iter().map(|&a| (f64::from(a) / norm) as f32));
     } else {
-        unnormalized(pool.accumulators(), pool.weight_sum(), table.scale())
+        if pool.weight_sum() == 0 {
+            return false;
+        }
+        let divisor = f64::from(pool.weight_sum()) * f64::from(table.scale());
+        out.extend(acc.iter().map(|&a| (f64::from(a) / divisor) as f32));
     }
+    true
+}
+
+/// `√(Σ acc[d]²)` in the order of step 3, or `None` when the sum is 0.
+fn norm(acc: &[i32]) -> Option<f64> {
+    let mut s = 0.0f64;
+    for &a in acc {
+        let wide = f64::from(a);
+        let square = wide * wide;
+        s += square;
+    }
+    (s != 0.0).then(|| s.sqrt())
 }
