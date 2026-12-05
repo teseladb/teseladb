@@ -10,6 +10,7 @@ mod lanes;
 pub mod manifest;
 pub mod merge;
 pub mod norms;
+pub mod passages;
 pub mod postings;
 mod table;
 mod varint;

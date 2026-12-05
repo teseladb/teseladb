@@ -116,7 +116,8 @@ fn a_split_at_a_key_gives_each_half_its_passages() {
     assert_eq!(places(&left.passages["e"]), [(0, 0), (0, 1)]);
     assert_eq!(places(&right.passages["e"]), [(0, 0), (1, 0), (1, 1), (1, 2)]);
     assert_eq!(left.vectors["e"].values, [vector(0, 0), vector(0, 1)]);
-    let want: Vec<_> = [(1, 0), (2, 0), (2, 1), (2, 2)].iter().map(|&(d, o)| vector(d, o)).collect();
+    let want: Vec<_> =
+        [(1, 0), (2, 0), (2, 1), (2, 2)].iter().map(|&(d, o)| vector(d, o)).collect();
     assert_eq!(right.vectors["e"].values, want);
     assert_eq!(right.stored, [Some(b"b".to_vec()), Some(b"c".to_vec())]);
     for half in [left, right] {
