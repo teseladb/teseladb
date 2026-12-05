@@ -3,8 +3,7 @@
 //! to the tenant's provider once, in document mode with the indexing key, and proposes the orders; the index reads
 //! them back by version, so `$vectorSearch` with a text finds the documents in the order of their vectors. The
 //! provider is a local fake over TLS with a test authority; no real provider is called and no key is printed.
-//! The update and the deletion of an embedded document are not covered yet: after an update the node's embedding
-//! leader stops answering (026 T174, open).
+//! An update embeds its new text once and a deletion retires the document's vectors without a request.
 #![cfg(target_os = "linux")]
 
 #[path = "common/blocking_tls.rs"]
@@ -232,6 +231,7 @@ fn documents_asked(asked: &Asked) -> Vec<String> {
 
 #[test]
 fn a_providers_index_finds_its_documents_by_the_vectors_of_derived_writes() {
+    let _log = NodeLog;
     let (ca, server) = test_pki();
     let (port, asked) = provider(server);
     let loopback = ["127.0.0.0/8", "::1/128"].iter().filter_map(|n| Network::parse(n)).collect();
@@ -283,7 +283,64 @@ fn a_providers_index_finds_its_documents_by_the_vectors_of_derived_writes() {
     embedded.sort();
     assert_eq!(embedded, ["car", "cat", "dog dog"], "one document-mode text per version");
 
+    // An update embeds its new text once; its first order retires the vectors of the version it replaced.
+    let r = c.run(
+        DB,
+        Document::new().with("update", "pets").with(
+            "updates",
+            arr(vec![Document::new().with("q", Document::new().with("_id", 3)).with(
+                "u",
+                Document::new().with("$set", Document::new().with("body", "cat dog cat dog")),
+            )]),
+        ),
+    );
+    assert!(ok(&r), "{r:?}");
+    // The fake's vectors are not normalized and the index ranks by dot product: 4 for the updated text, 2 for the
+    // dog's, 1 for the cat's.
+    until("the updated document by its new vector", || {
+        search(&mut c, "cat dog").filter(|ids| ids == &[3, 2, 1])
+    });
+    let mut embedded = documents_asked(&asked);
+    embedded.sort();
+    assert_eq!(embedded, ["car", "cat", "cat dog cat dog", "dog dog"], "the update embedded once");
+
+    // A deletion retires the document's vectors without a request.
+    let r = c.run(
+        DB,
+        Document::new().with("delete", "pets").with(
+            "deletes",
+            arr(vec![Document::new().with("q", Document::new().with("_id", 1)).with("limit", 1)]),
+        ),
+    );
+    assert!(ok(&r), "{r:?}");
+    until("the deleted document out of the index", || {
+        search(&mut c, "cat cat dog").filter(|ids| ids.len() == 2 && !ids.contains(&1))
+    });
+    assert_eq!(documents_asked(&asked).len(), 4, "a deletion asks the provider nothing");
+
     let printed = format!("{:?}", asked.lock().unwrap());
     assert!(!printed.contains(&test_key(1)), "no key in what the provider kept");
     node.stop();
+}
+
+/// Writes the lines the node deferred to the standard error when the test fails: an in-process node has no logger
+/// of its own, and its warnings (a range that stopped, a pass the embedding leader left) say why it hangs.
+struct NodeLog;
+
+impl Drop for NodeLog {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let log = teseladb_server::log::Logger::new(
+            teseladb_server::log::Level::Debug,
+            teseladb_server::log::Format::Text,
+            Box::new(std::io::stderr()),
+        );
+        teseladb_server::log::drain(&log);
+        log.flush();
+        for line in teseladb_server::log::recent().1 {
+            eprintln!("node log: {line}");
+        }
+    }
 }
