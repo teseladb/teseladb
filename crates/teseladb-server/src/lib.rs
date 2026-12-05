@@ -14,6 +14,7 @@ pub mod admin;
 pub mod admin_apikeys;
 pub mod admin_http;
 pub mod admin_models;
+pub mod admin_providers;
 pub mod admin_tenant_state;
 pub mod admin_tenants;
 pub mod archive_cleanup;

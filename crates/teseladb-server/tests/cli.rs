@@ -748,3 +748,128 @@ fn the_model_subcommands_load_list_and_drop_by_portions() {
     let _ = std::fs::remove_file(&path);
     node.stop();
 }
+
+/// 026 T181 (FR-063, FR-101): `teseladb admin embedding provider set|show|clear` by the routes
+/// `/admin/embedding/providers…` of `admin-cli.md`, on the default tenant and with `--tenant`, which reaches the node
+/// as `$tenant`. The keys come from files (or the standard input) and never from the command line, and no answer shows
+/// them.
+#[test]
+fn the_provider_subcommands_set_show_and_clear_without_keys_on_the_line() {
+    use std::net::SocketAddr;
+    use teseladb_crypto::at_rest::CipherMode;
+    use teseladb_server::client_listener::ClientConfig;
+    use teseladb_server::embed_providers::ProviderRings;
+    use teseladb_server::node::{Node, NodeConfig};
+    let rings = ProviderRings {
+        own: Some(teseladb_server::at_rest::ring(&[1; 32], CipherMode::Gcm)),
+        shared: Some(teseladb_server::archive_keys::shared_ring(&[9; 32], CipherMode::Gcm)),
+        keys: teseladb_server::archive_keys::KeyCell::default(),
+    };
+    let cfg = NodeConfig {
+        cores: Some(1),
+        admin_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+        client: Some(ClientConfig {
+            addrs: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
+            provider_keys: Some(rings),
+            ..ClientConfig::new(Vec::new())
+        }),
+        ..NodeConfig::default()
+    };
+    let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(std::time::Duration::from_secs(30)));
+    let at = node.admin_addr().unwrap().to_string();
+    assert!(admin_ok(&at, &["tenant", "create", "acme"]).starts_with("tenant acme: "));
+    // Keys made in the test, in files of their own.
+    let dir = std::env::temp_dir().join(format!("teseladb-cli-provider-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = |salt: u8| -> String {
+        (0..40u8).map(|i| char::from(b'a' + (i.wrapping_mul(7).wrapping_add(salt) % 26))).collect()
+    };
+    let (indexing, query) = (key(1), key(2));
+    let (fi, fq) = (dir.join("indexing"), dir.join("query"));
+    std::fs::write(&fi, format!("{indexing}\n")).unwrap();
+    std::fs::write(&fq, format!("{query}\n")).unwrap();
+    let api = teseladb_names::PROVIDER_API_WITH_RERANK;
+    let set = [
+        "embedding",
+        "provider",
+        "set",
+        "--tenant",
+        "acme",
+        "--name",
+        "remote",
+        "--api",
+        api,
+        "--endpoint",
+        "https://embeddings.example.net",
+        "--model",
+        "embed-a:1024:256,512",
+        "--model",
+        "embed-b:512",
+        "--rerank-model",
+        "rerank-a",
+        "--indexing-key-file",
+        fi.to_str().unwrap(),
+        "--query-key-file",
+        fq.to_str().unwrap(),
+    ];
+    assert_eq!(admin_ok(&at, &set), "embedding provider remote set\n");
+    let shown = admin_ok(&at, &["embedding", "provider", "show", "--tenant", "acme"]);
+    assert!(shown.starts_with("remote\t") && shown.contains("models=embed-a,embed-b"), "{shown}");
+    assert!(shown.contains("indexingKeySet=true") && shown.contains("queryKeySet=true"), "{shown}");
+    let json = admin_ok(
+        &at,
+        &[
+            "embedding",
+            "provider",
+            "show",
+            "--tenant",
+            "acme",
+            "--name",
+            "remote",
+            "--format",
+            "json",
+        ],
+    );
+    for text in [&shown, &json] {
+        assert!(!text.contains(&indexing) && !text.contains(&query), "a key shown: {text}");
+    }
+    assert!(json.contains("\"rerankModels\""), "{json}");
+    // The default tenant has none of the tenant's.
+    assert_eq!(admin_ok(&at, &["embedding", "provider", "show"]), "");
+    // A key on the command line is no option.
+    let (code, _, err) =
+        admin(&at, &["embedding", "provider", "set", "--name", "r", "--indexing-key", "x"]);
+    assert_eq!(code, 2, "{err}");
+    let (code, _, err) = admin(&at, &["embedding", "provider", "set", "--api", api]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("--name"), "{err}");
+    // A refusal of the node says why, without the keys.
+    let bad = [
+        "embedding",
+        "provider",
+        "set",
+        "--name",
+        "plain",
+        "--api",
+        api,
+        "--endpoint",
+        "http://embeddings.example.net",
+        "--indexing-key-file",
+        fi.to_str().unwrap(),
+    ];
+    let (code, _, err) = admin(&at, &bad);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("https") && !err.contains(&indexing), "{err}");
+    let clear = ["embedding", "provider", "clear", "--tenant", "acme", "--name", "remote"];
+    assert_eq!(admin_ok(&at, &clear), "embedding provider remote cleared\n");
+    assert_eq!(admin_ok(&at, &["embedding", "provider", "show", "--tenant", "acme"]), "");
+    let (code, _, err) = admin(&at, &clear);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("no embedding provider remote"), "{err}");
+    let (code, _, err) = admin(&at, &["embedding", "provider", "show", "--tenant", "nobody"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("nobody"), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
+    node.stop();
+}
