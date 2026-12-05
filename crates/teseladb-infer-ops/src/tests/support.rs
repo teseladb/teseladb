@@ -146,6 +146,13 @@ impl OpTester {
         self
     }
 
+    /// Adds an attribute of integers.
+    pub(crate) fn add_attribute_ints(&mut self, name: &str, values: &[i64]) -> &mut Self {
+        self.attributes
+            .push(Attribute { name: name.to_string(), value: AttrValue::Ints(values.to_vec()) });
+        self
+    }
+
     /// Adds a float attribute.
     pub(crate) fn add_attribute_float(&mut self, name: &str, value: f32) -> &mut Self {
         self.attributes.push(Attribute { name: name.to_string(), value: AttrValue::Float(value) });

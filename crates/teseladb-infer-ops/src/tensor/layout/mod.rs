@@ -236,4 +236,6 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
 }
 
 #[cfg(test)]
+mod reshape_tests;
+#[cfg(test)]
 mod tests;
