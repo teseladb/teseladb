@@ -950,6 +950,9 @@ pub struct RestoredSecurity {
     /// [`CLUSTER_PARAMETER_PREFIX`], those of [`RESTORED_PARAMETERS`] only (decision of
     /// 30-11-2026): a restore sets them in the cluster, over its own values of the same names.
     pub parameters: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+    /// The models of the catalog of embedding models (026 FR-018), whose pins the search indexes of the backup
+    /// carry; their weights are in the system collection the ranges' files copy. Empty in a backup made before them.
+    pub models: Vec<crate::embedding_models::ModelEntry>,
 }
 
 /// Prefix of the Group 0 settings that hold the cluster parameters (`setClusterParameter`).
@@ -1025,7 +1028,10 @@ pub fn encode_restore(
         // written even empty: the stored tables name their dictionary, and a restore that kept
         // the documents without it would make a new one under another identifier.
         // The cluster parameters after the dictionaries, which are then written even empty.
-        let parameters = !s.parameters.is_empty();
+        // The models of the catalog of embedding models and the pins of the search indexes last
+        // (026 FR-018), after the parameters, which are then written even empty.
+        let models = !s.models.is_empty() || indexes.search.values().any(|x| x.model.is_some());
+        let parameters = !s.parameters.is_empty() || models;
         let fields = !catalog.fields.is_empty() || parameters;
         let keys = !s.archive_keys.is_empty() || fields;
         let schemas = !catalog.sql_schemas.is_empty() || keys;
@@ -1047,6 +1053,13 @@ pub fn encode_restore(
                 e.bytes(k).bytes(v);
             }
         }
+        if models {
+            indexes.encode_models(e);
+            e.var(s.models.len() as u64);
+            for m in &s.models {
+                crate::embedding_models::put_entry(e, m);
+            }
+        }
     }
 }
 
@@ -1056,7 +1069,7 @@ pub fn decode_restore(
 ) -> Result<(crate::catalog::Catalog, crate::indexes::Indexes, Option<RestoredSecurity>), DecodeError>
 {
     let mut catalog = crate::catalog::Catalog::decode(d)?;
-    let indexes = crate::indexes::Indexes::decode(d)?;
+    let mut indexes = crate::indexes::Indexes::decode(d)?;
     if d.remaining() == 0 {
         return Ok((catalog, indexes, None));
     }
@@ -1083,6 +1096,14 @@ pub fn decode_restore(
             parameters.insert(key, d.bytes()?.to_vec());
         }
     }
-    let security = RestoredSecurity { tenants, security, archive_keys, parameters };
+    let mut models = Vec::new();
+    if d.remaining() > 0 {
+        indexes.decode_models(d)?;
+        // Grown one by one: a count read from the entry reserves nothing.
+        for _ in 0..d.var()? {
+            models.push(crate::embedding_models::get_entry(d)?);
+        }
+    }
+    let security = RestoredSecurity { tenants, security, archive_keys, parameters, models };
     Ok((catalog, indexes, Some(security)))
 }

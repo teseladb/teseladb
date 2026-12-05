@@ -1076,6 +1076,14 @@ impl Group0Sm {
         if restores_archive(catalog) && !crate::node_versions::all_archive(self) {
             return Err(Group0Error::InvalidOptions);
         }
+        // The backup's models and the pins of its search indexes (026 FR-018), checked before
+        // anything changes.
+        let backup_models = security.map_or(&[][..], |s| s.models.as_slice());
+        let models = self
+            .embedding_models
+            .restored(backup_models, indexes)
+            .map_err(Group0Error::EmbeddingModel)?;
+        self.embedding_models.models = models;
         let mut catalog = catalog.clone();
         catalog.mark_archive_foreign();
         self.catalog = Arc::new(catalog);

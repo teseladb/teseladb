@@ -202,6 +202,9 @@ pub fn restore_format(catalog: &Catalog, security: Option<&RestoredSecurity>) ->
             .any(|(id, _)| s.tenants.state(*id).is_some_and(|t| switched(&t.limits)))
     });
     match (catalog.has_archive(), security) {
+        // The models of the catalog of embedding models and the pins came with format 29 (026
+        // FR-018), after the cluster parameters.
+        (_, Some(s)) if !s.models.is_empty() => Some(SNAPSHOT_VERSION),
         // The dictionaries of field names go after the archive keys (025 lane R30): only this
         // format's nodes decode a restore that carries them.
         // So do the cluster parameters, after them.

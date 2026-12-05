@@ -170,5 +170,6 @@ pub fn security(sm: &Group0Sm) -> RestoredSecurity {
         security: sm.security.clone(),
         archive_keys: sm.archive_keys.shared_only(),
         parameters: [(b"clusterParameter.x".to_vec(), vec![1, 2, 3])].into_iter().collect(),
+        models: Vec::new(),
     }
 }

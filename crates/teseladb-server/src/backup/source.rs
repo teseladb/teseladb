@@ -13,9 +13,15 @@
 //!   died or stopped waiting) is the only data a cluster without collections has there: the
 //!   LSM clears the interval and the ingestion goes again, once. The data is outside the log on
 //!   every replica alike, as before any write to the restored collections.
+//! - The segment files of the search indexes over the interval go after its SST files, as they go
+//!   with a range's snapshot (011 FR-013), each ending in [`SEGMENT_TRAILER`] (an SST file ends in
+//!   its own magic). A restore ingests the SST files and then gives the segment files to the
+//!   node's search indexes, so that the vectors of an `autoEmbed` index come back with its
+//!   segments and are not embedded again (026 FR-018).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use teseladb_hlc::Hlc;
 use teseladb_lsm::{FileRef, Lsm, LsmError};
@@ -31,7 +37,26 @@ use teseladb_types::{GroupId, Nanos, NodeId};
 use super::{BACKUP_END, BACKUP_START};
 use crate::coresm::CoreSm;
 use crate::data_wire::{RemoteReply, RemoteReq};
-use crate::transfer::EXPORT_IDLE;
+use crate::transfer::{EXPORT_IDLE, SegmentExchange};
+
+/// The last bytes of a segment file in a backup, which tell it from an SST file.
+pub const SEGMENT_TRAILER: [u8; 8] = *b"TSBKSEG1";
+
+/// A segment file of the search indexes as a backup carries it.
+fn backup_segment(file: &[u8]) -> Vec<u8> {
+    [file, &SEGMENT_TRAILER[..]].concat()
+}
+
+/// The segment file a backup's file carries, `None` for an SST file.
+fn segment_of(file: &[u8]) -> Option<&[u8]> {
+    file.strip_suffix(&SEGMENT_TRAILER[..])
+}
+
+/// The sizes of a ready export's files: its SST files, then its segment files.
+fn sizes_of(files: &[(FileId, FileRef)], segments: &[Vec<u8>]) -> Vec<u64> {
+    let sst = files.iter().map(|(_, f)| f.size);
+    sst.chain(segments.iter().map(|s| s.len() as u64)).collect()
+}
 
 /// File identifiers of this module on the core's disk thread, below the transfers'.
 const FILE_BASE: u32 = 0x3f00_0000;
@@ -62,14 +87,17 @@ struct Export {
     interval: (Vec<u8>, Vec<u8>),
     state: ExportState,
     touched: Nanos,
+    /// The segment files of the search indexes over the interval, as the backup carries them,
+    /// after the SST files.
+    segments: Vec<Vec<u8>>,
 }
 
 enum Restore {
     /// The pieces received, file by file.
     Staging(BTreeMap<u32, Vec<u8>>),
-    /// The files are written on the disk: operations left. `serial` tells its writes from those
-    /// of a restore that a new one replaced.
-    Writing { serial: u64, refs: Vec<FileRef>, left: usize, failed: bool },
+    /// The SST files are written on the disk: operations left. `serial` tells its writes from
+    /// those of a restore that a new one replaced. The segment files wait for the ingestion.
+    Writing { serial: u64, refs: Vec<FileRef>, left: usize, failed: bool, segments: Vec<Vec<u8>> },
     /// The LSM ingests them into `interval`; `cleared` once a clearing went first.
     Ingesting(Ingestion),
     /// The LSM clears the interval of what a cut restore left; then the ingestion goes again,
@@ -85,6 +113,8 @@ struct Ingestion {
     refs: Vec<FileRef>,
     interval: (Vec<u8>, Vec<u8>),
     cleared: bool,
+    /// The segment files of the search indexes, for the node once the SST files are in.
+    segments: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +136,8 @@ pub struct Backups {
     ops: VecDeque<(IoOp, Tag)>,
     inflight: VecDeque<Tag>,
     replies: Vec<(u64, Answer)>,
+    /// The node's search indexes; without them a backup carries no segment files.
+    segments: Option<Arc<dyn SegmentExchange>>,
 }
 
 fn not_ready() -> Answer {
@@ -116,7 +148,8 @@ fn failed(why: &str) -> RangeError {
     RangeError::Mutation(teseladb_range::host::MutationError(why.to_owned()))
 }
 
-/// The part of `[start, end)` a backup copies: documents, index entries and transaction records.
+/// The part of `[start, end)` a backup copies: documents, index entries, transaction records and
+/// the weights of the loaded embedding models (026 FR-018).
 pub fn backed_up(start: &[u8], end: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let s = start.max(&BACKUP_START[..]).to_vec();
     let e = match end.is_empty() {
@@ -140,7 +173,13 @@ impl Backups {
             ops: VecDeque::new(),
             inflight: VecDeque::new(),
             replies: Vec::new(),
+            segments: None,
         }
+    }
+
+    /// The backups carrying the segment files of `segments`, and the restores giving them back.
+    pub fn with_segments(self, segments: Arc<dyn SegmentExchange>) -> Backups {
+        Backups { segments: Some(segments), ..self }
     }
 
     fn name(&mut self, what: &str) -> PathBuf {
@@ -225,6 +264,7 @@ impl Backups {
                 interval,
                 state: ExportState::Barrier(read),
                 touched: now,
+                segments: Vec::new(),
             };
             self.exports.insert(key, export);
             return Some(not_ready());
@@ -236,18 +276,32 @@ impl Backups {
                 self.exports.remove(&key);
                 Some(Err(e))
             }
-            ExportState::Ready(files) if files.is_empty() => {
+            ExportState::Ready(files) if files.is_empty() && export.segments.is_empty() => {
                 Some(Ok(RemoteReply::Piece { ready: true, sizes: Vec::new(), data: Vec::new() }))
             }
             ExportState::Ready(files) => {
-                let Some((fid, r)) = files.get(file as usize) else {
+                if let Some((fid, r)) = files.get(file as usize) {
+                    let len = r.size.saturating_sub(offset).min(CHUNK_BYTES as u64) as u32;
+                    let (fid, serial) = (*fid, export.serial);
+                    let op = IoOp::ReadAt { file: fid, offset, len, token: id };
+                    self.ops.push_back((op, Tag::Read { id, key, serial, file, offset }));
+                    return None;
+                }
+                // The segment files after the SST files, from memory.
+                let sizes = sizes_of(files, &export.segments);
+                let Some(segment) =
+                    (file as usize).checked_sub(files.len()).and_then(|i| export.segments.get(i))
+                else {
                     return Some(Err(failed("no such file in the backup")));
                 };
-                let len = r.size.saturating_sub(offset).min(CHUNK_BYTES as u64) as u32;
-                let (fid, serial) = (*fid, export.serial);
-                let op = IoOp::ReadAt { file: fid, offset, len, token: id };
-                self.ops.push_back((op, Tag::Read { id, key, serial, file, offset }));
-                None
+                let from = usize::try_from(offset).unwrap_or(usize::MAX).min(segment.len());
+                let to = from.saturating_add(CHUNK_BYTES).min(segment.len());
+                let data = segment[from..to].to_vec();
+                let last = file as usize + 1 == sizes.len() && to == segment.len();
+                if last {
+                    self.drop_export(key);
+                }
+                Some(Ok(RemoteReply::Piece { ready: true, sizes, data }))
             }
             ExportState::Barrier(_) | ExportState::Exporting(_) | ExportState::Opening { .. } => {
                 Some(not_ready())
@@ -283,7 +337,16 @@ impl Backups {
                 if !files.keys().copied().eq(0..count) {
                     return Some(Err(failed("the restore's files did not all come")));
                 }
-                let bufs: Vec<Vec<u8>> = files.values().cloned().collect();
+                // The segment files wait for the SST files to be in; only those go to the disk.
+                let (segments, bufs): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+                    files.values().cloned().partition(|f| segment_of(f).is_some());
+                let segments = segments
+                    .into_iter()
+                    .map(|mut f| {
+                        f.truncate(f.len() - SEGMENT_TRAILER.len());
+                        f
+                    })
+                    .collect();
                 let dir = self.name("restore");
                 let first = self.file_id();
                 // The files take consecutive identifiers from `first`.
@@ -296,7 +359,7 @@ impl Backups {
                 // No file at all still waits for one write to end.
                 let left = ops.len().max(1);
                 self.ops.extend(ops.into_iter().map(|op| (op, Tag::Write(g, serial))));
-                let state = Restore::Writing { serial, refs, left, failed: false };
+                let state = Restore::Writing { serial, refs, left, failed: false, segments };
                 self.restores.insert(g, state);
                 Ok(RemoteReply::Restored { done: false })
             }
@@ -345,6 +408,13 @@ impl Backups {
         let key = *key;
         let ids: Vec<(FileId, FileRef)> = files.into_iter().map(|f| (self.file_id(), f)).collect();
         let e = self.exports.get_mut(&key).expect("found above");
+        // The segment files of the search indexes over the interval as they are now, at or past
+        // the backup's mark: a restore serves each from the mark it covers (011 FR-012).
+        let shipped = self
+            .segments
+            .as_ref()
+            .map_or_else(Vec::new, |s| s.ship(std::slice::from_ref(&e.interval)));
+        e.segments = shipped.iter().map(|f| backup_segment(f)).collect();
         for (fid, f) in &ids {
             let op = IoOp::Open { file: *fid, path: f.path.clone() };
             self.ops.push_back((op, Tag::Open(key, e.serial)));
@@ -382,6 +452,10 @@ impl Backups {
             Ok(()) => {
                 // The LSM moved the files in: their directory is empty.
                 self.remove_dirs(&ingestion.refs);
+                // The data is in: the search indexes take their segments (026 FR-018).
+                if let Some(exchange) = &self.segments {
+                    exchange.receive(ingestion.segments);
+                }
                 self.restores.insert(g, Restore::Done(Ok(())));
                 return Ok(Some(g));
             }
@@ -483,9 +557,7 @@ impl Backups {
     ) {
         let ready =
             self.exports.get(&key).filter(|e| e.serial == serial).and_then(|e| match &e.state {
-                ExportState::Ready(files) => {
-                    Some(files.iter().map(|(_, f)| f.size).collect::<Vec<_>>())
-                }
+                ExportState::Ready(files) => Some(sizes_of(files, &e.segments)),
                 _ => None,
             });
         let (Some(sizes), Some(data)) = (ready, data) else {
@@ -507,7 +579,7 @@ impl Backups {
         (g, serial): (GroupId, u64),
         ok: bool,
     ) {
-        let Some(Restore::Writing { serial: of, refs, left, failed: f }) =
+        let Some(Restore::Writing { serial: of, refs, left, failed: f, segments }) =
             self.restores.get_mut(&g)
         else {
             return;
@@ -521,7 +593,7 @@ impl Backups {
         if *left > 0 {
             return;
         }
-        let (refs, f) = (std::mem::take(refs), *f);
+        let (refs, f, segments) = (std::mem::take(refs), *f, std::mem::take(segments));
         let interval = core.state_machine(g).and_then(CoreSm::range).map(|sm| {
             let (s, e) = sm.bounds();
             backed_up(s, e)
@@ -529,7 +601,7 @@ impl Backups {
         match (f, interval) {
             (false, Some((s, e))) => {
                 let id = lsm.ingest(refs.clone(), &s, &e);
-                let ingestion = Ingestion { id, refs, interval: (s, e), cleared: false };
+                let ingestion = Ingestion { id, refs, interval: (s, e), cleared: false, segments };
                 self.restores.insert(g, Restore::Ingesting(ingestion));
             }
             (true, _) => self.fail(g, &refs, "writing the restore's files failed".to_owned()),
@@ -582,6 +654,7 @@ impl Backups {
 mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
+    use std::sync::Arc;
 
     use teseladb_lsm::LsmConfig;
     use teseladb_meta::bootstrap::{DATA_END, DATA_RANGE, DATA_START};
@@ -627,9 +700,103 @@ mod tests {
 
     #[test]
     fn the_copied_interval_is_documents_and_records() {
-        assert_eq!(backed_up(&[0], &[]), (vec![1], vec![3]));
+        assert_eq!(backed_up(&[0], &[]), (vec![1], BACKUP_END.to_vec()));
         assert_eq!(backed_up(&[1, 5], &[2]), (vec![1, 5], vec![2]));
-        assert_eq!(backed_up(&[2], &[9]), (vec![2], vec![3]));
+        assert_eq!(backed_up(&[2], &[9]), (vec![2], BACKUP_END.to_vec()));
+    }
+
+    #[test]
+    fn the_copied_interval_reaches_the_weights_of_the_loaded_models_and_no_other_system_table() {
+        use teseladb_keys::space::{EMBEDDING_WEIGHTS, KeyBuilder};
+        let (s, e) = backed_up(&DATA_START, &DATA_END);
+        let weights = KeyBuilder::system(0, EMBEDDING_WEIGHTS, b"acme/m\x00\x01");
+        let weights = weights.as_bytes();
+        assert!(s.as_slice() <= weights && weights < e.as_slice(), "the weights are copied");
+        for other in
+            [KeyBuilder::system(0, EMBEDDING_WEIGHTS + 1, b""), KeyBuilder::system(1, 0, b"")]
+        {
+            assert!(other.as_bytes() >= e.as_slice(), "{other:?} belongs to the cluster");
+        }
+        // A range that starts inside the weights' table copies from its start.
+        let inside = [weights, b"\x07"].concat();
+        assert_eq!(backed_up(&inside, &[]).0, inside);
+    }
+
+    /// Intervals of a range.
+    type Intervals = Vec<(Vec<u8>, Vec<u8>)>;
+
+    /// The segment files a node gives and takes, as its search indexes would.
+    #[derive(Default)]
+    struct Segs {
+        gives: Vec<Vec<u8>>,
+        asked: std::sync::Mutex<Vec<Intervals>>,
+        took: std::sync::Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl SegmentExchange for Segs {
+        fn ship(&self, intervals: &[(Vec<u8>, Vec<u8>)]) -> Vec<Vec<u8>> {
+            self.asked.lock().unwrap().push(intervals.to_vec());
+            self.gives.clone()
+        }
+        fn receive(&self, files: Vec<Vec<u8>>) {
+            self.took.lock().unwrap().extend(files);
+        }
+    }
+
+    #[test]
+    fn an_export_carries_the_segment_files_of_its_interval_after_its_sst_files() {
+        let (mut core, mut host, lsm, _disk) = world();
+        let segs = Arc::new(Segs { gives: vec![b"vectors".to_vec()], ..Segs::default() });
+        let mut b = Backups::new("b".into(), 1).with_segments(segs.clone());
+        let key = (DATA_RANGE, AT);
+        b.exports.insert(key, export(ExportState::Exporting(9)));
+        assert!(b.on_exported(9, vec![FileRef::new("b/f".into(), 4)]).is_ok());
+        assert_eq!(*segs.asked.lock().unwrap(), vec![vec![(vec![1], vec![3])]]);
+        while let Some(op) = b.poll_io() {
+            b.on_io_done(&core, &mut lsm.borrow_mut(), IoDone::Ok(op));
+        }
+        let shipped = backup_segment(b"vectors");
+        let sizes = vec![4, shipped.len() as u64];
+        let fetch = |b: &mut Backups, core: &mut _, host: &mut _, file| {
+            b.fetch(core, host, 1, key, (file, 0), (vec![1], vec![3]), NOW)
+        };
+        // The SST file is read from the disk, the segment file from memory.
+        assert_eq!(fetch(&mut b, &mut core, &mut host, 0), None);
+        let piece = Some(Ok(RemoteReply::Piece { ready: true, sizes, data: shipped }));
+        assert_eq!(fetch(&mut b, &mut core, &mut host, 1), piece);
+        assert!(!b.exports.contains_key(&key), "read whole");
+        // Without SST files the segment files still go.
+        b.exports.insert(key, export(ExportState::Exporting(10)));
+        assert!(b.on_exported(10, Vec::new()).is_ok());
+        let Some(Ok(RemoteReply::Piece { sizes, .. })) = fetch(&mut b, &mut core, &mut host, 0)
+        else {
+            panic!("a piece")
+        };
+        assert_eq!(sizes.len(), 1);
+    }
+
+    #[test]
+    fn a_restore_gives_the_segment_files_to_the_search_indexes_once_ingested() {
+        let (core, host, lsm, mut disk) = world();
+        let mut w = (core, host);
+        let segs = Arc::new(Segs::default());
+        let mut b = Backups::new("b".into(), 1).with_segments(segs.clone());
+        assert!(ask(&mut b, &mut w, DATA_RANGE, piece(0, 0, b"an sst")).is_ok());
+        assert!(ask(&mut b, &mut w, DATA_RANGE, piece(1, 0, &backup_segment(b"vectors"))).is_ok());
+        assert!(ask(&mut b, &mut w, DATA_RANGE, RemoteReq::RestoreIngest { files: 2 }).is_ok());
+        let Some(Restore::Writing { refs, .. }) = b.restores.get(&DATA_RANGE) else {
+            panic!("writing")
+        };
+        assert_eq!(refs.len(), 1, "only the SST file goes to the disk");
+        while let Some(op) = b.poll_io() {
+            let done = disk.execute(op);
+            b.on_io_done(&w.0, &mut lsm.borrow_mut(), done);
+        }
+        let Some(Restore::Ingesting(i)) = b.restores.get(&DATA_RANGE) else { panic!("ingesting") };
+        let id = i.id;
+        assert!(segs.took.lock().unwrap().is_empty(), "nothing before the data is in");
+        assert_eq!(b.on_ingested(&mut lsm.borrow_mut(), id, Ok(())), Ok(Some(DATA_RANGE)));
+        assert_eq!(*segs.took.lock().unwrap(), vec![b"vectors".to_vec()]);
     }
 
     #[test]
@@ -738,7 +905,9 @@ mod tests {
         assert!(matches!(&r, Err(RangeError::Mutation(m)) if m.0.contains("not empty")), "{r:?}");
         let ingesting = |id| {
             let refs = vec![FileRef::new("r/a.sst".into(), 1)];
-            Restore::Ingesting(Ingestion { id, refs, interval: (vec![1], vec![3]), cleared: false })
+            let interval = (vec![1], vec![3]);
+            let segments = Vec::new();
+            Restore::Ingesting(Ingestion { id, refs, interval, cleared: false, segments })
         };
         b.restores.insert(DATA_RANGE, ingesting(5));
         assert_eq!(b.on_ingested(&mut lsm.borrow_mut(), 5, Err(LsmError::ReadOnly)), Ok(None));
@@ -751,7 +920,13 @@ mod tests {
             Ok(RemoteReply::Restored { done: true })
         );
         // A range gone from the core when its files are written.
-        let writing = Restore::Writing { serial: 4, refs: Vec::new(), left: 1, failed: false };
+        let writing = Restore::Writing {
+            serial: 4,
+            refs: Vec::new(),
+            left: 1,
+            failed: false,
+            segments: Vec::new(),
+        };
         b.restores.insert(GroupId(99), writing);
         // A write of a restore replaced since counts for nothing.
         b.written(&w.0, &mut lsm.borrow_mut(), (GroupId(99), 3), true);
@@ -780,7 +955,8 @@ mod tests {
         assert!(matches!(b.restores.get(&DATA_RANGE), Some(Restore::Writing { left: 1, .. })));
         // Another job's ingestion or export, while one of this module's is under way.
         let refs = Vec::new();
-        let ingestion = Ingestion { id: 5, refs, interval: (vec![1], vec![3]), cleared: false };
+        let interval = (vec![1], vec![3]);
+        let ingestion = Ingestion { id: 5, refs, interval, cleared: false, segments: Vec::new() };
         b.restores.insert(DATA_RANGE, Restore::Ingesting(ingestion));
         assert_eq!(b.on_ingested(&mut lsm.borrow_mut(), 6, Ok(())), Err(Ok(())));
         b.exports.insert((DATA_RANGE, AT), export(ExportState::Exporting(8)));
@@ -809,7 +985,8 @@ mod tests {
     }
 
     fn export(state: ExportState) -> Export {
-        Export { serial: 1, interval: (vec![1], vec![3]), state, touched: Nanos::ZERO }
+        let interval = (vec![1], vec![3]);
+        Export { serial: 1, interval, state, touched: Nanos::ZERO, segments: Vec::new() }
     }
 
     #[test]
