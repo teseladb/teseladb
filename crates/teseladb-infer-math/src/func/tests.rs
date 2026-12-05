@@ -509,9 +509,9 @@ fn half_and_float_round_trip() {
     let halves: Vec<u16> =
         (0..=u16::MAX).step_by(step).chain([0x0001, 0x7c00, 0xfc00, 0x7e00]).collect();
     let mut floats = vec![0.0f32; halves.len()];
-    super::half_to_float(&halves, &mut floats).unwrap();
+    super::half_to_float(FloatKernel::scalar(), &halves, &mut floats).unwrap();
     let mut back = vec![0u16; halves.len()];
-    super::float_to_half(&floats, &mut back).unwrap();
+    super::float_to_half(FloatKernel::scalar(), &floats, &mut back).unwrap();
     for (i, (&h, &b)) in halves.iter().zip(&back).enumerate() {
         if floats[i].is_nan() {
             assert!(b & 0x7c00 == 0x7c00 && b & 0x03ff != 0, "NaN {h:04x} came back as {b:04x}");
@@ -520,10 +520,15 @@ fn half_and_float_round_trip() {
         }
     }
     let mut known = [0u16; 6];
-    super::float_to_half(&[1.0, -2.0, 65504.0, 1e-8, 70000.0, 0.333_333_34], &mut known).unwrap();
+    super::float_to_half(
+        FloatKernel::scalar(),
+        &[1.0, -2.0, 65504.0, 1e-8, 70000.0, 0.333_333_34],
+        &mut known,
+    )
+    .unwrap();
     assert_eq!(known, [0x3c00, 0xc000, 0x7bff, 0x0000, 0x7c00, 0x3555]);
     let mut smallest = [0.0f32; 1];
-    super::half_to_float(&[0x0001], &mut smallest).unwrap();
+    super::half_to_float(FloatKernel::scalar(), &[0x0001], &mut smallest).unwrap();
     // 2^-24, written by its bits: Miri gives `powi` a random error of a few units of the last place.
     assert_eq!(smallest[0], f32::from_bits(0x3380_0000));
 }

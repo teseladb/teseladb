@@ -29,6 +29,8 @@ mod wide;
 mod tests;
 #[cfg(test)]
 mod tests_avx512;
+#[cfg(test)]
+mod tests_cast;
 
 use crate::platform::FloatKernel;
 use lanes::{Lanes, Portable4};
@@ -436,20 +438,25 @@ pub fn transpose<T: Copy>(
     Ok(())
 }
 
-/// 16-bit floats (their bits) to `f32`, exactly.
-pub fn half_to_float(input: &[u16], output: &mut [f32]) -> Result<(), FuncError> {
+/// 16-bit floats (their bits) to `f32`, exactly; the kernels with a conversion instruction (NEON, and F16C with
+/// FMA3 and above) turn a signaling NaN into a quiet one, as the instruction does.
+pub fn half_to_float(
+    kernel: FloatKernel,
+    input: &[u16],
+    output: &mut [f32],
+) -> Result<(), FuncError> {
     same_length(input.len(), output.len())?;
-    for (o, &h) in output.iter_mut().zip(input) {
-        *o = cast::half_to_float(h);
-    }
+    cast::halves_to_floats(kernel, input, output);
     Ok(())
 }
 
 /// `f32` to 16-bit floats (their bits), rounded to the nearest even.
-pub fn float_to_half(input: &[f32], output: &mut [u16]) -> Result<(), FuncError> {
+pub fn float_to_half(
+    kernel: FloatKernel,
+    input: &[f32],
+    output: &mut [u16],
+) -> Result<(), FuncError> {
     same_length(input.len(), output.len())?;
-    for (o, &f) in output.iter_mut().zip(input) {
-        *o = cast::float_to_half(f);
-    }
+    cast::floats_to_halves(kernel, input, output);
     Ok(())
 }
