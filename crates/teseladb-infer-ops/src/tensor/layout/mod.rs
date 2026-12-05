@@ -253,6 +253,7 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
     bit_cast::register(registry)?;
     concat_split::register(registry)?;
     constant_of_shape::register(registry)?;
+    dropout::register(registry)?;
     eye_like::register(registry)?;
     range::register(registry)?;
     reverse_sequence::register(registry)?;
@@ -264,6 +265,7 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
 mod bit_cast;
 mod concat_split;
 mod constant_of_shape;
+mod dropout;
 mod eye_like;
 mod range;
 mod reshape;
@@ -277,6 +279,8 @@ mod bit_cast_tests;
 mod concat_split_tests;
 #[cfg(test)]
 mod constant_of_shape_tests;
+#[cfg(test)]
+mod dropout_tests;
 #[cfg(test)]
 mod eye_like_tests;
 #[cfg(test)]

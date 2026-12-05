@@ -86,6 +86,7 @@ ThresholdedRelu
 BitCast
 Concat
 ConstantOfShape
+Dropout
 EyeLike
 Flatten
 Identity
