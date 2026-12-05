@@ -44,6 +44,14 @@ pub struct Args {
     /// YCSB's run phase alone, over the records a run before loaded (`--skip-load`), as YCSB
     /// separates its load and run phases: the ranges the load left, split and spread, stay.
     pub skip_load: bool,
+    /// The corpus of `embed` (`--corpus`): a JSON line per text with its `text` (026 T077).
+    pub corpus: Option<PathBuf>,
+    /// The model of `embed` (`--model`), the node's default model without it.
+    pub model: Option<String>,
+    /// The file of the model of `embed` (`--model-file`), which the scenario loads as `--model`.
+    pub model_file: Option<PathBuf>,
+    /// Where `embed` writes its measure file for `teseladb-runs/embed_record.py` (`--measure`).
+    pub measure: Option<PathBuf>,
 }
 
 /// Output format of `--format`.
@@ -82,6 +90,10 @@ impl Default for Args {
             rate: None,
             max_cores: 16,
             skip_load: false,
+            corpus: None,
+            model: None,
+            model_file: None,
+            measure: None,
         }
     }
 }
@@ -92,10 +104,11 @@ pub const USAGE: &str = "usage: teseladb-bench --scenario raftlog|raftlog-recove
                          split|add-node|rebalance|reference|wire|crud|rest|index-write|index-read|\
                          index-build-load|aggregate|sort|group-large|spill|ingest|open-read|open-insert|profile-a..profile-e|fle-query|txn|txn-readers|contention|\
                          tls-handshake|scram|timeseries|changestream-lag|reshard|search-term|search-multi|\
-                         search-phrase|search-fuzzy|search-visibility|vector-search|vector|cores-curve|disk-usage|\
+                         search-phrase|search-fuzzy|search-visibility|vector-search|vector|embed|cores-curve|disk-usage|\
                          ycsb-a..ycsb-f [--data dir] [--json file] \
                          [--duration 3s] [--warmup 10s] [--records N] [--groups N] [--format text|json] \
                          [--target host:port] [--concurrency N] [--rate ops/s] [--max-cores N] [--skip-load] \
+                         [--corpus file] [--model name] [--model-file file] [--measure file] \
                          [--baseline file] [--save-baseline file]\n       \
                          teseladb-bench --compare report.json --baseline file\n       \
                          teseladb-bench --versus a.json,b.json --reference c.json,d.json";
@@ -175,12 +188,19 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 }
             }
             "--skip-load" => out.skip_load = true,
+            "--corpus" => out.corpus = Some(PathBuf::from(value()?)),
+            "--model" => out.model = Some(value()?),
+            "--model-file" => out.model_file = Some(PathBuf::from(value()?)),
+            "--measure" => out.measure = Some(PathBuf::from(value()?)),
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("unknown option: {other}\n{USAGE}")),
         }
     }
     if out.compare.is_some() && out.baseline.is_none() {
         return Err(format!("--compare needs --baseline\n{USAGE}"));
+    }
+    if out.model_file.is_some() && out.model.is_none() {
+        return Err(format!("--model-file needs --model, the name its file declares\n{USAGE}"));
     }
     if out.versus.is_empty() != out.reference.is_empty() {
         return Err(format!("--versus and --reference go together\n{USAGE}"));
@@ -251,6 +271,28 @@ mod tests {
         assert_eq!(v.reference, [PathBuf::from("c.json")]);
         assert!(p("--versus a.json").unwrap_err().contains("go together"));
         assert!(p("--reference a.json").unwrap_err().contains("go together"));
+    }
+
+    /// 026 T077: the options of the `embed` scenario.
+    #[test]
+    fn parses_the_options_of_the_embed_scenario() {
+        let a = p("--scenario embed --corpus c.jsonl --model acme/m --model-file m.bin --measure out.json")
+            .unwrap();
+        assert_eq!(a.corpus, Some(PathBuf::from("c.jsonl")));
+        assert_eq!(a.model.as_deref(), Some("acme/m"));
+        assert_eq!(a.model_file, Some(PathBuf::from("m.bin")));
+        assert_eq!(a.measure, Some(PathBuf::from("out.json")));
+        let none = p("--scenario embed").unwrap();
+        assert!(none.corpus.is_none() && none.model.is_none());
+        assert!(none.model_file.is_none() && none.measure.is_none());
+        assert!(
+            p("--scenario embed --model-file m.bin")
+                .unwrap_err()
+                .contains("--model-file needs --model")
+        );
+        for option in ["--corpus file", "--model name", "--model-file file", "--measure file"] {
+            assert!(USAGE.contains(&format!("[{option}]")), "{option}");
+        }
     }
 
     #[test]

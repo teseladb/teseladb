@@ -1319,6 +1319,15 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.inner.sql_passage_models()
     }
 
+    fn sql_embedder(
+        &mut self,
+        tenant: u32,
+        database: &str,
+        privileges: Option<Vec<teseladb_auth::privileges::Privilege>>,
+    ) -> Option<Box<dyn teseladb_sql::embed::SqlEmbedder>> {
+        self.inner.sql_embedder(tenant, database, privileges)
+    }
+
     fn sql_frames(&mut self) -> bool {
         self.inner.sql_frames()
     }

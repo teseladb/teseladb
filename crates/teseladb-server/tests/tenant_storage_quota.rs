@@ -201,14 +201,25 @@ fn embedding_holds_back_and_drops_at_the_tenant_limits() {
         // At most 64 tokens, the test model's longest input.
         asked = asked % 40 + 1;
         let words = format!("{}{}", "gato perro ".repeat(10), "negro ".repeat(asked));
-        refused = on_each.iter_mut().find_map(|client| {
+        refused = on_each.iter_mut().enumerate().find_map(|(i, client)| {
             let r = embed::search(client, "v", &words);
-            (code(&r) == Some(EMBEDDING_QUOTA_EXCEEDED)).then_some(r)
+            (code(&r) == Some(EMBEDDING_QUOTA_EXCEEDED)).then_some((i, r))
         });
         refused.is_some()
     });
-    let refused = refused.expect("refused");
+    let (owing, refused) = refused.expect("refused");
     assert!(errmsg(&refused).contains("embedTokensPerSecond"), "{refused:?}");
+    // `embed()` in SQL counts against the same tokens (026 FR-071, T157): on the node that owes them it answers the
+    // limit's error too.
+    let sql = format!("SELECT embed('{}', '{}') AS v", embed::MODEL, "gato perro ".repeat(10));
+    let end = std::time::Instant::now() + embed::SETTLE;
+    let mut last = on_each[owing].run("db", Document::new().with("sql", sql.as_str()));
+    while code(&last) != Some(EMBEDDING_QUOTA_EXCEEDED) {
+        assert!(std::time::Instant::now() < end, "embed() past the tokens: {last:?}");
+        std::thread::sleep(Duration::from_millis(20));
+        last = on_each[owing].run("db", Document::new().with("sql", sql.as_str()));
+    }
+    assert!(errmsg(&last).contains("embedTokensPerSecond"), "{last:?}");
     // A write goes in at once; its vector waits for the tokens the tenant owes, and the wait counts as held back.
     let written = std::time::Instant::now();
     embed::insert(&mut c, vec![Document::new().with("_id", 40).with("t", "gato")]);

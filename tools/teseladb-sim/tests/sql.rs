@@ -1,5 +1,7 @@
 //! The `sql` workload (025 T082, FR-040, FR-088): each drawn statement gives the rows of its equivalent aggregation
-//! at the same mark, under any budget, with `now()` and `random()` reproduced by the seed, with and without faults.
+//! at the same mark, under any budget, with `now()` and `random()` reproduced by the seed, with and without faults; each
+//! statement of the vector family gives the rows of its exact `$vectorSearch` at the same mark, read through the
+//! table's vector index or by the exact order (026 T162, FR-060).
 
 use teseladb_sim::faults::FaultPlan;
 use teseladb_sim::workloads::sql::Sql;

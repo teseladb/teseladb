@@ -460,6 +460,11 @@ impl Extreme {
     pub(crate) fn is_max(&self) -> bool {
         self.max
     }
+
+    /// The value it keeps, if any.
+    pub(crate) fn best(&self) -> Option<&Value> {
+        self.best.as_ref()
+    }
 }
 
 /// The running standard deviation (Welford's algorithm).

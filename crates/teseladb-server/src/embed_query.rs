@@ -255,14 +255,20 @@ fn embed_static(entry: &ModelEntry, ask: &QueryToEmbed<'_>) -> Result<Vec<f32>, 
         CommandError::new(EMBEDDING_MODEL_REJECTED, format!("embedding model {}: {e}", entry.name))
     })?;
     let text = &ask.text.text;
-    SCRATCH.with_borrow_mut(|s| model.embed(text, asked, s)).map_err(|e| {
-        let code = match e {
-            QueryEmbedError::TooLong { .. } | QueryEmbedError::NoVector => BAD_VALUE,
-            QueryEmbedError::Dimensions { .. } => EMBEDDING_DIMENSION_MISMATCH,
-            QueryEmbedError::Model(_) => EMBEDDING_MODEL_REJECTED,
-        };
-        CommandError::new(code, format!("embedding model {}: {e}", entry.name))
-    })
+    SCRATCH
+        .with_borrow_mut(|s| model.embed(text, asked, s))
+        .map_err(|e| query_error(&entry.name, &e))
+}
+
+/// The error of a query text model `name` does not embed: `BadValue` for a text longer than the model or without a
+/// vector, `EmbeddingDimensionMismatch` for dimensions the model does not have.
+pub(crate) fn query_error(name: &str, e: &QueryEmbedError) -> CommandError {
+    let code = match e {
+        QueryEmbedError::TooLong { .. } | QueryEmbedError::NoVector => BAD_VALUE,
+        QueryEmbedError::Dimensions { .. } => EMBEDDING_DIMENSION_MISMATCH,
+        QueryEmbedError::Model(_) => EMBEDDING_MODEL_REJECTED,
+    };
+    CommandError::new(code, format!("embedding model {name}: {e}"))
 }
 
 /// The catalog's entry of the model `pin` names, `READY` and with the pinned file.
@@ -286,7 +292,7 @@ fn pinned_entry<'m>(
     Ok(entry)
 }
 
-fn provider_unavailable(name: &str) -> CommandError {
+pub(crate) fn provider_unavailable(name: &str) -> CommandError {
     CommandError::new(
         EMBEDDING_PROVIDER_UNAVAILABLE,
         format!(

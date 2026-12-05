@@ -422,6 +422,18 @@ SET vector_read_at = 'latest';
 SET vector_candidates = 0;
 ```
 
+The embedding of a text. `embed(model, text [, mode])` (`teseladb-sqlfn/src/scalar/vector/embed.rs`, FR-056) gives
+the vector of a text with a model of the node's catalog, as a `VECTOR(n)` of the model's dimensions; `mode` is
+`'query'`, the default, or `'document'`. The model and the mode are constant texts; the text may be a column, and a
+NULL text gives NULL. The node gives a statement its models as a `SqlEmbedder` (`teseladb-server/src/sql_embed.rs`):
+a level-1 model runs in the process over its copy of the model's file, a query as `$vectorSearch` embeds it and a
+document as the indexer does; level 2 answers `EmbeddingInferenceUnavailable`, and a provider's model needs the `embed`
+privilege on the database and answers `EmbeddingProviderUnavailable` while the node sends no text to providers. With
+constant arguments and a level-1 model the vector is computed once, when the statement is planned, and the plan holds
+it as a constant; over a column the projection embeds the rows its step budget pays for. Each batch counts against the
+tenant's `embedTokensPerSecond` (`EmbeddingQuotaExceeded` past it). The function is volatile, so no fragment carries it
+to another node.
+
 The table functions. `vector_search()`, `text_search()` and `hybrid_search()` in `FROM` give the rows of
 `$vectorSearch`, of `$search` and of their fusion at the statement's mark (`teseladb-sql/src/table_search.rs`; the
 node's side is `teseladb-wire/src/commands/sql/search.rs`); their `_id` joins the collection. `chunks()` gives the

@@ -8,6 +8,9 @@
 #[cfg(target_os = "linux")]
 mod common;
 #[cfg(target_os = "linux")]
+#[path = "common/embed.rs"]
+mod embed;
+#[cfg(target_os = "linux")]
 #[path = "common/procs.rs"]
 mod procs;
 #[cfg(target_os = "linux")]
@@ -56,6 +59,10 @@ fn main() {
             (
                 "the_examples_of_the_native_sql_page_run_on_a_node",
                 the_examples_of_the_native_sql_page_run_on_a_node,
+            ),
+            (
+                "embed_gives_the_vector_of_a_static_model_of_the_node",
+                embed_gives_the_vector_of_a_static_model_of_the_node,
             ),
         ],
         &[("node", |a| config(a.join.clone())), ("secured", |a| secured::config(a.join.clone()))],
@@ -862,6 +869,98 @@ fn the_examples_of_the_native_sql_page_run_on_a_node() {
             );
         }
     }
+    node.stop();
+}
+
+/// The components of a BSON vector of float32.
+#[cfg(target_os = "linux")]
+fn components(v: &Value) -> Vec<f32> {
+    let Value::Binary { subtype: 9, bytes } = v else { panic!("not a vector: {v:?}") };
+    assert_eq!(bytes[..2], [0x27, 0], "{v:?}");
+    bytes[2..].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+}
+
+/// The reply of `sql` over database `db` of the test model's collection.
+#[cfg(target_os = "linux")]
+fn run_db(c: &mut Client, sql: &str) -> Document {
+    let cmd = Document::new().with("sql", sql).with("batchSize", 1000).with("maxTimeMS", 60_000);
+    c.run("db", cmd)
+}
+
+/// 026 FR-056 (T157): `embed(model, text [, mode])` with a static model loaded on the node gives the model's vector
+/// as a BSON vector: of a constant (computed when the statement is planned), and of a column, by which a statement
+/// orders the rows; the vector functions take it. A model the catalog does not have, a mode the function does not
+/// take and a text without a vector fail the statement with their errors.
+#[cfg(target_os = "linux")]
+fn embed_gives_the_vector_of_a_static_model_of_the_node() {
+    let node = Node::start(
+        NodeConfig {
+            cores: Some(4),
+            inference: teseladb_server::node_versions::inference(&[], embed::MEMORY),
+            ..config(Vec::new())
+        },
+        DiskPlace::Memory,
+        None,
+    )
+    .expect("a node");
+    assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
+    let mut c = Client::new(&node);
+    embed::load(&mut c, &embed::static_file());
+    let first = |r: &Document| -> Document {
+        assert!(ok(r), "{r:?}");
+        match batch(r, "firstBatch").first() {
+            Some(Value::Document(d)) => d.clone(),
+            other => panic!("{other:?} in {r:?}"),
+        }
+    };
+    let near = |got: &[f32], want: &[f32]| {
+        got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5)
+    };
+    // «gato» is [0.6, 0.8, 0, 0], in either mode: the model has no prefixes.
+    let m = embed::MODEL;
+    for mode in ["", ", 'query'", ", 'document'"] {
+        let r = run_db(&mut c, &format!("SELECT embed('{m}', 'gato'{mode}) AS v"));
+        let v = components(first(&r).get("v").expect("v"));
+        assert!(near(&v, &[0.6, 0.8, 0.0, 0.0]), "{mode}: {v:?}");
+    }
+    let r = run_db(&mut c, &format!("SELECT vec_dims(embed('{m}', 'perro')) AS d"));
+    // An Int32 column goes out as a BSON long, as every whole number of the `sql` command's answer.
+    assert_eq!(first(&r).get("d"), Some(&Value::Int64(4)), "{r:?}");
+    // Over a column: the four texts with a vector, nearest to «gato» first.
+    embed::insert(&mut c, embed::texts());
+    let sql = format!(
+        "SELECT _id FROM c WHERE _id <= 4 ORDER BY \
+         vec_cosine_distance(embed('{m}', t, 'document'), embed('{m}', 'gato')), _id"
+    );
+    let r = run_db(&mut c, &sql);
+    assert_eq!(ids(&r), [3, 1, 2, 4]);
+    let r = run_db(
+        &mut c,
+        &format!("SELECT _id, embed('{m}', t) AS v FROM c WHERE _id <= 4 ORDER BY _id"),
+    );
+    assert_eq!(batch(&r, "firstBatch").len(), 4, "{r:?}");
+    for (sql, want) in [
+        (
+            "SELECT embed('acme/none', 'gato')".to_owned(),
+            Some(teseladb_wire::error::EMBEDDING_MODEL_NOT_FOUND.code),
+        ),
+        // «xyz» has no token the model knows.
+        (
+            format!("SELECT embed('{m}', t) FROM c WHERE _id = 5"),
+            Some(teseladb_wire::error::BAD_VALUE.code),
+        ),
+        (format!("SELECT embed('{m}', 'gato', 'passage')"), None),
+    ] {
+        let r = run_db(&mut c, &sql);
+        assert!(!ok(&r), "{sql}: {r:?}");
+        if let Some(want) = want {
+            assert_eq!(code(&r), Some(want), "{sql}: {r:?}");
+        }
+        assert!(errmsg(&r).len() > 3, "{sql}: {r:?}");
+    }
+    let r = run_db(&mut c, &format!("SELECT embed('{m}', 'gato', 'passage')"));
+    assert!(errmsg(&r).contains("the mode is 'query' or 'document'"), "{r:?}");
     node.stop();
 }
 

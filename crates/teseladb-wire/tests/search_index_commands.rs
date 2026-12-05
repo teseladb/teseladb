@@ -1597,6 +1597,44 @@ fn chunking_is_checked_and_the_stored_definition_pins_the_chunker_version() {
     assert_eq!(error(&m.run(DB, update)), (BAD_VALUE, msg));
 }
 
+/// 026 FR-017 and `contracts/embed-index.md` (`numDimensions`, «la del modelo si falta»): an
+/// automatic embedding field created or updated without `numDimensions` is stored with the
+/// dimensions of its model, as `latestDefinition` shows, so that its segments index its vectors;
+/// one that names its dimensions keeps them, and the same definition gives back the same index.
+#[test]
+fn the_stored_definition_pins_the_dimensions_of_the_model() {
+    let mut m = with_catalog(false);
+    let dims_of = |m: &mut Mem, name: &str, at: &str| {
+        let listed = batch(&list(m, &[("name", name.into())]));
+        field(&listed[0], at).clone()
+    };
+    let first_dims = |v: Value| {
+        let Value::Array(fields) = v else { panic!("{v:?}") };
+        let Some(Value::Document(first)) = fields.first() else { panic!("{fields:?}") };
+        first.get("numDimensions").cloned()
+    };
+    let model_dims = Some(Value::Int32(i32::try_from(MODEL_DIMENSIONS).expect("small")));
+    let spec = vector_index("v", vec![auto_embed_field("t", MODEL_STATIC_MULTILINGUAL_1)]);
+    let id = id_of(&create(&mut m, "c", vec![spec.clone()]), 0);
+    assert_eq!(first_dims(dims_of(&mut m, "v", "latestDefinition.fields")), model_dims);
+    assert_eq!(id_of(&create(&mut m, "c", vec![spec]), 0), id, "the same definition again");
+    let short = auto_embed_field("t", MODEL_STATIC_MULTILINGUAL_1).with("numDimensions", 64);
+    create(&mut m, "c", vec![vector_index("s", vec![short])]);
+    assert_eq!(first_dims(dims_of(&mut m, "s", "latestDefinition.fields")), Some(Value::Int32(64)));
+    create(&mut m, "c", vec![search_auto_embed("f", MODEL_STATIC_MULTILINGUAL_1)]);
+    let Value::Document(t) = dims_of(&mut m, "f", "latestDefinition.mappings.fields.t") else {
+        panic!()
+    };
+    assert_eq!(t.get("numDimensions").cloned(), model_dims);
+    let update = Document::new().with("updateSearchIndex", "c").with("name", "s").with(
+        "definition",
+        Document::new()
+            .with("fields", arr(vec![auto_embed_field("t", MODEL_STATIC_MULTILINGUAL_1)])),
+    );
+    assert_eq!(m.run(DB, update), Document::new().with("ok", 1.0));
+    assert_eq!(first_dims(dims_of(&mut m, "s", "latestDefinition.fields")), model_dims);
+}
+
 /// What an index of `name` pins in the fake catalog: version 1, a SHA-256 of `seed`, tokenizer
 /// version 2 and chunker version 3.
 fn pin_of(name: &str, seed: u8) -> SearchModelPin {
@@ -2095,11 +2133,13 @@ fn the_listing_shows_the_embedding_of_each_auto_embed_index() {
     let made = create(&mut m, "c", vec![one, two, index("plain", dynamic(true))]);
     assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
     let first = shown_model(MODEL_STATIC_MULTILINGUAL_1, 1);
+    // This node embeds no document (`embeds_documents` is false): the one document of the
+    // collection waits for its vectors in both indexes.
     let want_one = first
         .clone()
         .with("models", Value::Array(vec![first.clone().into()]))
         .with("lagMillis", Value::Int64(0))
-        .with("lagDocuments", Value::Int64(0))
+        .with("lagDocuments", Value::Int64(1))
         .with("failedDocuments", Value::Int64(0))
         .with("sendsTextOutside", false);
     let encoder = shown_model(MODEL_ENCODER_EN_1, 2);
@@ -2107,7 +2147,7 @@ fn the_listing_shows_the_embedding_of_each_auto_embed_index() {
         .clone()
         .with("models", Value::Array(vec![encoder.clone().into(), first.clone().into()]))
         .with("lagMillis", Value::Int64(0))
-        .with("lagDocuments", Value::Int64(0))
+        .with("lagDocuments", Value::Int64(1))
         .with("failedDocuments", Value::Int64(0))
         .with("sendsTextOutside", false);
     let command = list(&mut m, &[]);

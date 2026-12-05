@@ -72,6 +72,11 @@ harness = false
 name = "embed_build"
 harness = false
 
+# Its own `main`: an `autoEmbed` index without `numDimensions` takes the model's on a node in a process of its own.
+[[test]]
+name = "embed_dimensions"
+harness = false
+
 [[test]]
 name = "embed_redefine"
 harness = false
