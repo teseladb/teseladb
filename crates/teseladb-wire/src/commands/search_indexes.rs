@@ -538,16 +538,21 @@ fn build<B: Backend + ?Sized>(
 /// One pass of the node's builder (FR-014, T040): builds the segments of every search index
 /// whose definition version this node neither serves nor failed to build, each over the
 /// documents written up to the cluster's mark when its build starts. It gives how many it built; an
-/// index that fails is left `FAILED` and the pass goes on.
+/// index that fails is left `FAILED` and the pass goes on. The indexes of a collection of which
+/// this node holds no range with its data wait (026 FR-035, [`search_ops::holds_collection`]).
 pub fn build_pending<B: Backend + ?Sized>(
     backend: &mut B,
     shared: &Shared,
 ) -> Result<usize, CommandError> {
     let mut built = 0;
     for (_, coll) in backend.collections()? {
+        let mut held = None;
         for e in backend.search_indexes(coll.id)? {
             if lock(shared).search.served(&e.id).is_some_and(|s| s.version == e.version) {
                 continue;
+            }
+            if !*held.get_or_insert_with(|| search_ops::holds_collection(backend, &coll)) {
+                break;
             }
             match search_ops::build_index(backend, shared, &coll, &e) {
                 Ok(()) => built += 1,

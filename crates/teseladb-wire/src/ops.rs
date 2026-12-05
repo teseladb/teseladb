@@ -1009,6 +1009,10 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.call(|b| b.range_changes(start, end, from, at))
     }
 
+    fn holds_data_in(&mut self, start: &[u8], end: &[u8]) -> bool {
+        self.inner.holds_data_in(start, end)
+    }
+
     fn set_read_preference(&mut self, pref: Option<teseladb_router::read_pref::ReadPreference>) {
         self.inner.set_read_preference(pref);
     }

@@ -96,6 +96,23 @@ fn a_new_index_is_built_outside_the_command() {
     assert_eq!(build(&mut m), 0);
 }
 
+/// 026 FR-035: a node that holds no range of the collection with its data (one that joined before its snapshots
+/// came) builds nothing, so it reads and embeds no document; once it holds one, it builds.
+#[test]
+fn a_node_without_the_collection_s_data_builds_nothing() {
+    let mut m = with_builder();
+    m.holds_no_data = true;
+    create(&mut m, dynamic(true));
+    assert_eq!(build(&mut m), 0);
+    assert_eq!(listed(&mut m).get("status"), Some(&Value::from("PENDING")));
+    let reads = m.rows_scanned;
+    assert_eq!(build(&mut m), 0);
+    assert_eq!(m.rows_scanned, reads, "no document read");
+    m.holds_no_data = false;
+    assert_eq!(build(&mut m), 1);
+    assert_eq!(found(&search(&mut m, "mundo")), 2);
+}
+
 #[test]
 fn an_update_serves_the_old_version_until_the_new_one_is_built() {
     let mut m = with_builder();

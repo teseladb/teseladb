@@ -2078,6 +2078,7 @@ impl DataCore {
     pub fn poll(&mut self, core: &mut MultiRaftCore<CoreSm>, (now, wall_ms): (Nanos, u64)) {
         self.wall_ms = wall_ms;
         self.replicas.open(core, &mut self.host, &self.lsm);
+        self.replicas.note_data(core);
         // Each replica follows what its state machine applied: a split's cut, the GC threshold
         // handed to the LSM.
         self.host.follow_state(core);

@@ -470,6 +470,17 @@ impl SharedRoutes {
     pub fn entries(&self) -> Vec<RouteEntry> {
         self.table().entries().cloned().map(|e| self.local(e)).collect()
     }
+
+    /// Whether a core of this node holds, with its data, a range with keys in `[start, end)` (an
+    /// empty `end`: up to the end of the keys): the search indexes over those keys are built here
+    /// only then (026 FR-035).
+    pub fn holds_data_in(&self, start: &[u8], end: &[u8]) -> bool {
+        self.table().entries().any(|e| {
+            let overlaps = (e.end.is_empty() || start < e.end.as_slice())
+                && (end.is_empty() || e.start.as_slice() < end);
+            overlaps && self.hosting.holds_data(e.group)
+        })
+    }
 }
 
 /// The replicas of each of `ranges`, with their roles in its descriptor.
@@ -622,5 +633,22 @@ mod tests {
         assert_eq!(core(&routes), Some(3));
         assert_eq!(routes.entry(GroupId(1)).map(|e| e.core), Some(3));
         assert_eq!(routes.entries()[0].core, 3);
+    }
+
+    /// 026 FR-035: the keys of a range count as held here once a core holds it with its data.
+    #[test]
+    fn keys_are_held_here_once_a_core_holds_their_range_with_its_data() {
+        let hosting = Hosting::default();
+        let routes = SharedRoutes::default().with_hosting(hosting.clone());
+        routes.publish(&[range(1, &[1], &[3]), range(2, &[3], &[])]);
+        assert!(!routes.holds_data_in(&[1], &[]), "no replica here");
+        hosting.await_data(GroupId(2));
+        hosting.add(GroupId(2), 0);
+        assert!(!routes.holds_data_in(&[3], &[]), "its snapshot has not come");
+        hosting.has_data(GroupId(2));
+        assert!(routes.holds_data_in(&[3], &[]));
+        assert!(routes.holds_data_in(&[2], &[4]), "an interval across both ranges");
+        assert!(routes.holds_data_in(&[], &[]), "every key");
+        assert!(!routes.holds_data_in(&[1], &[3]), "range 1 alone");
     }
 }

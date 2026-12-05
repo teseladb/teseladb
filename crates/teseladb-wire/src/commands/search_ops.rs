@@ -771,6 +771,16 @@ pub fn build_index<B: Backend + ?Sized>(
     give_back(shared, entry.id, built, true)
 }
 
+/// Whether this node holds, with its data, a replica of a range of `coll` (026 FR-035): the builder builds the
+/// collection's search indexes only then. A node that joins gets the segments of the indexes with the snapshot of
+/// each range it is given, and goes on from their mark; one that built before would read every document from the
+/// leaders and embed it again.
+pub fn holds_collection<B: Backend + ?Sized>(backend: &mut B, coll: &CollectionEntry) -> bool {
+    let (start, end) = documents_of(coll);
+    let spans = super::partition_spans(backend, &start, &end).unwrap_or_else(|| vec![(start, end)]);
+    spans.iter().any(|(start, end)| backend.holds_data_in(start, end))
+}
+
 /// What an initial build leaves as it goes (026 FR-032, 011 FR-008): after each window of changes, its embedding's
 /// progress for `$listSearchIndexes`, and its segments in their file each time the documents applied since the last
 /// write reach [`DUMP_EVERY`] and the documents that write held. A restart in the middle then takes the file and goes
