@@ -1,0 +1,502 @@
+// Origin: d3cc399876928552ae0a2ed0daa34ff1ff9c9a2b5d4b879bdf9c5d9d0a7e4b33
+// Origin: 8a66ed196756ef7ccfd968bc9ee820aac4daaf877b80b05ea605e725e7a2f9ea
+// Origin: 9596b888098bf6fadd3eff2139355aa9e8b50cede7f3b93e283287958bed904f
+// Origin: bdda07a5933b13f427e01b9966558dd0454ea2834a8659a2e7eef2614e9ac3eb
+//! Tests of type and shape inference (026 T218), translated from the format's inference tests of the pinned
+//! version: every model those tests infer whose operators are in scope, with what the original infers for it with
+//! data propagation on (`testdata/inference_cases.txt`, written from the tests by the compat repository's
+//! `embed/reference/onnx/shape_cases.py`). Each case must infer the same element type and the same shape for every
+//! value, an unknown size where the original names one with a fresh `unk__` name, and must fail where the original
+//! fails, naming the same node with the same message. Below them, tests of the engine's own pieces.
+
+use std::collections::BTreeMap;
+
+use super::infer::{check, merge};
+use super::symbolic::{broadcast, merge_shape};
+use super::{InferenceError, TypeInfo, infer_model};
+use crate::model::{Loaded, load};
+use crate::onnx::{Limits, NoExternalFiles};
+use crate::tensor::{DataType, Dim};
+
+/// The cases, one block each (format in `shape_cases.py`).
+const CASES: &str = include_str!("testdata/inference_cases.txt");
+/// Under Miri, every this many cases run; the rest run natively.
+const MIRI_STRIDE: usize = 25;
+
+/// What the original infers for a model.
+#[derive(Debug, Default)]
+struct Case {
+    name: String,
+    model: Vec<u8>,
+    error: Option<String>,
+    values: BTreeMap<String, (DataType, Option<Vec<Dim>>)>,
+}
+
+fn hex(text: &str) -> Vec<u8> {
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        _ => panic!("not a hex digit: {c}"),
+    };
+    text.as_bytes().as_chunks::<2>().0.iter().map(|[h, l]| digit(*h) << 4 | digit(*l)).collect()
+}
+
+fn dims(text: &str) -> Option<Vec<Dim>> {
+    match text {
+        "*" => None,
+        "-" => Some(Vec::new()),
+        _ => Some(
+            text.split(',')
+                .map(|d| match d {
+                    "?" => Dim::Unknown,
+                    _ => match d.strip_prefix('$') {
+                        Some(name) => Dim::Param(name.to_string()),
+                        None => Dim::Value(d.parse().expect("a size")),
+                    },
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn cases() -> Vec<Case> {
+    let mut out = Vec::new();
+    let mut case = Case::default();
+    for line in CASES.lines().filter(|l| !l.starts_with('#')) {
+        let (key, rest) = line.split_once(' ').unwrap_or((line, ""));
+        match key {
+            "case" => case.name = rest.to_string(),
+            "model" => case.model = hex(rest),
+            "error" => case.error = Some(rest.to_string()),
+            "value" => {
+                let mut parts = rest.split(' ');
+                let (name, code, shape) = (parts.next(), parts.next(), parts.next());
+                let code: i32 = code.and_then(|c| c.parse().ok()).expect("an element type");
+                let dtype = DataType::from_format_code(code).expect("a type of the executor");
+                case.values.insert(
+                    name.expect("a name").to_string(),
+                    (dtype, dims(shape.expect("a shape"))),
+                );
+            }
+            "end" => out.push(std::mem::take(&mut case)),
+            _ => panic!("unknown line in the cases: {line}"),
+        }
+    }
+    out
+}
+
+/// The op type, node name and message of the original's error, without its prefixes.
+fn original_error(text: &str) -> (Option<String>, Option<String>, String) {
+    let Some(start) = text.find("(op_type:") else {
+        return (None, None, strip_kind(text).to_string());
+    };
+    let rest = &text[start + "(op_type:".len()..];
+    let close = rest.find("): ").unwrap_or(rest.len());
+    let head = &rest[..close];
+    let (op, node) = match head.split_once(", node name: ") {
+        Some((op, node)) => (op.to_string(), Some(node.to_string())),
+        None => (head.to_string(), None),
+    };
+    let message = rest.get(close + 3..).unwrap_or("");
+    (Some(op), node, strip_kind(message).to_string())
+}
+
+/// A message without the `[ShapeInferenceError] ` or `[TypeInferenceError] ` the original puts before it.
+fn strip_kind(text: &str) -> &str {
+    let mut t = text.trim();
+    while let Some(rest) = t.strip_prefix('[').and_then(|r| r.split_once("] ")).map(|(_, r)| r) {
+        t = rest;
+    }
+    t
+}
+
+/// Runs one case and returns what differs from the original, if anything.
+fn run(case: &Case) -> Option<String> {
+    let loaded: Loaded<'_> = match load(&case.model, &Limits::default(), &NoExternalFiles) {
+        Ok(l) => l,
+        Err(e) => return Some(format!("the reader refuses the model: {e}")),
+    };
+    let result = infer_model(&loaded.model, &loaded.weights);
+    match (&case.error, result) {
+        (Some(expected), Ok(_)) => {
+            Some(format!("infers where the original fails with: {expected}"))
+        }
+        (Some(expected), Err(e)) => compare_error(expected, &e),
+        (None, Err(e)) => Some(format!("fails where the original infers: {e}")),
+        (None, Ok(model)) => {
+            let graph = &model.graph;
+            let mut diffs = Vec::new();
+            for v in &graph.values {
+                let is_input =
+                    graph.inputs.iter().any(|&i| graph.value(i).is_some_and(|x| x.name == v.name));
+                let is_weight = graph
+                    .initializers
+                    .iter()
+                    .any(|i| graph.value(i.value).is_some_and(|x| x.name == v.name));
+                if is_input || is_weight {
+                    continue;
+                }
+                let ours =
+                    v.ty.as_ref().map(|t| (t.dtype, t.shape.as_ref().map(|s| s.dims().to_vec())));
+                let theirs = case.values.get(&v.name).cloned();
+                if ours != theirs {
+                    diffs.push(format!("{}: ours {ours:?}, original {theirs:?}", v.name));
+                }
+            }
+            if diffs.is_empty() { None } else { Some(diffs.join("; ")) }
+        }
+    }
+}
+
+fn compare_error(expected: &str, ours: &InferenceError) -> Option<String> {
+    let (op, node, message) = original_error(expected);
+    let ours_message = strip_kind(&ours.message);
+    let same_node = op.as_deref().is_none_or(|op| op == ours.op_type)
+        && node.as_deref().is_none_or(|n| n == ours.node);
+    if same_node && message == ours_message {
+        None
+    } else {
+        Some(format!("fails with «{ours}» where the original fails with «{expected}»"))
+    }
+}
+
+#[test]
+fn inference_matches_the_original_on_the_translated_tests() {
+    let cases = cases();
+    assert!(!cases.is_empty());
+    let mut failures = Vec::new();
+    for (i, case) in cases.iter().enumerate() {
+        if cfg!(miri) && i % MIRI_STRIDE != 0 {
+            continue;
+        }
+        if let Some(diff) = run(case) {
+            failures.push(format!("{}: {diff}", case.name));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {} cases differ:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
+}
+
+fn info(elem: Option<DataType>, shape: Option<Vec<Dim>>) -> TypeInfo {
+    TypeInfo { elem, shape }
+}
+
+#[test]
+fn a_declared_name_takes_an_inferred_size_and_keeps_against_an_unknown() {
+    let mut existing =
+        info(None, Some(vec![Dim::Param("N".into()), Dim::Unknown, Dim::Param("M".into())]));
+    let inferred =
+        info(Some(DataType::F32), Some(vec![Dim::Value(2), Dim::Param("K".into()), Dim::Unknown]));
+    check(&inferred, &existing).expect("they agree");
+    merge(&inferred, &mut existing);
+    assert_eq!(
+        existing,
+        info(
+            Some(DataType::F32),
+            Some(vec![Dim::Value(2), Dim::Param("K".into()), Dim::Param("M".into())])
+        )
+    );
+}
+
+#[test]
+fn a_shape_that_does_not_fit_the_declared_one_is_refused() {
+    let declared = info(Some(DataType::F32), Some(vec![Dim::Value(3), Dim::Value(4)]));
+    let rank = check(&info(None, Some(vec![Dim::Value(3)])), &declared).expect_err("rank");
+    assert_eq!(rank.0, "Inferred shape and existing shape differ in rank: (1) vs (2)");
+    let size =
+        check(&info(None, Some(vec![Dim::Value(3), Dim::Value(5)])), &declared).expect_err("size");
+    assert_eq!(size.0, "Inferred shape and existing shape differ in dimension 1: (5) vs (4)");
+    let elem = check(&info(Some(DataType::I64), None), &declared).expect_err("type");
+    assert_eq!(elem.0, "Inferred elem type differs from existing elem type: (int64) vs (float)");
+}
+
+#[test]
+fn named_dimensions_broadcast_and_merge() {
+    let n = Dim::Param("N".into());
+    let a = [n.clone(), Dim::Value(1), Dim::Value(4)];
+    let b = [Dim::Value(3), Dim::Value(4)];
+    assert_eq!(
+        broadcast(&[&a, &b]).expect("broadcast"),
+        vec![n.clone(), Dim::Value(3), Dim::Value(4)]
+    );
+    let c = [Dim::Param("M".into()), Dim::Value(4)];
+    assert_eq!(broadcast(&[&a[1..], &c]).expect("broadcast")[0], Dim::Param("M".into()));
+    assert_eq!(
+        broadcast(&[std::slice::from_ref(&n), &[Dim::Param("M".into())]]).expect("broadcast"),
+        vec![Dim::Unknown]
+    );
+    assert!(broadcast(&[&[Dim::Value(2)], &[Dim::Value(3)]]).is_err());
+    let mut target = vec![Dim::Unknown, Dim::Value(4)];
+    merge_shape(&[n.clone(), Dim::Value(4)], &mut target).expect("merge");
+    assert_eq!(target, vec![n, Dim::Value(4)]);
+    assert!(merge_shape(&[Dim::Value(5), Dim::Value(4)], &mut target.clone()).is_ok());
+    assert!(merge_shape(&[Dim::Value(5), Dim::Value(3)], &mut target).is_err());
+}
+
+#[test]
+fn an_error_names_its_node() {
+    let e = InferenceError { op_type: "Reshape".into(), node: "n1".into(), message: "m".into() };
+    assert_eq!(e.to_string(), "(op_type:Reshape, node name: n1): m");
+    let e = InferenceError { op_type: "Reshape".into(), node: String::new(), message: "m".into() };
+    assert_eq!(e.to_string(), "(op_type:Reshape): m");
+}
+
+/// The element type and shape inferred for a value.
+type Inferred = (DataType, Option<Vec<Dim>>);
+
+/// A model of one node of the original's own domain (or the standard one), with typed inputs, optional weights by
+/// input, and untyped outputs.
+struct OneNode {
+    domain: &'static str,
+    op: &'static str,
+    inputs: Vec<(&'static str, DataType, Vec<Dim>)>,
+    weights: Vec<(&'static str, DataType, Vec<usize>, Vec<u8>)>,
+    outputs: Vec<&'static str>,
+    attributes: Vec<crate::model::Attribute>,
+    version: i64,
+}
+
+impl OneNode {
+    fn new(domain: &'static str, op: &'static str) -> OneNode {
+        let version = if domain.is_empty() { 17 } else { 1 };
+        OneNode {
+            domain,
+            op,
+            inputs: Vec::new(),
+            weights: Vec::new(),
+            outputs: vec!["y"],
+            attributes: Vec::new(),
+            version,
+        }
+    }
+
+    fn input(mut self, name: &'static str, dtype: DataType, dims: &[usize]) -> OneNode {
+        self.inputs.push((name, dtype, dims.iter().map(|&d| Dim::Value(d)).collect()));
+        self
+    }
+
+    fn weight(
+        mut self,
+        name: &'static str,
+        dtype: DataType,
+        dims: &[usize],
+        data: Vec<u8>,
+    ) -> OneNode {
+        self.weights.push((name, dtype, dims.to_vec(), data));
+        self
+    }
+
+    fn int(mut self, name: &str, v: i64) -> OneNode {
+        self.attributes.push(crate::model::Attribute {
+            name: name.into(),
+            value: crate::model::AttrValue::Int(v),
+        });
+        self
+    }
+
+    fn version(mut self, v: i64) -> OneNode {
+        self.version = v;
+        self
+    }
+
+    fn outputs(mut self, names: &[&'static str]) -> OneNode {
+        self.outputs = names.to_vec();
+        self
+    }
+
+    /// The inferred types of the outputs, or the failure.
+    fn infer(&self) -> Result<Vec<Option<Inferred>>, InferenceError> {
+        use crate::model::{Graph, Initializer, Model, Node, Opset, Value, ValueType, Weight};
+        use crate::tensor::SymbolicShape;
+        let mut values = Vec::new();
+        let mut graph_inputs = Vec::new();
+        for (name, dtype, dims) in &self.inputs {
+            graph_inputs.push(u32::try_from(values.len()).expect("few values"));
+            let shape = SymbolicShape::new(dims.clone()).expect("a shape");
+            values.push(Value {
+                name: (*name).into(),
+                ty: Some(ValueType { dtype: *dtype, shape: Some(shape) }),
+            });
+        }
+        let mut initializers = Vec::new();
+        let mut weights = Vec::new();
+        for (i, (name, dtype, dims, data)) in self.weights.iter().enumerate() {
+            let value = u32::try_from(values.len()).expect("few values");
+            values.push(Value { name: (*name).into(), ty: None });
+            initializers
+                .push(Initializer { value, tensor: u32::try_from(i).expect("few weights") });
+            weights.push(Weight {
+                name: (*name).into(),
+                dtype: *dtype,
+                dims: dims.clone(),
+                data: data.clone().into(),
+            });
+        }
+        let node_inputs =
+            (0..values.len()).map(|i| Some(u32::try_from(i).expect("few values"))).collect();
+        let first_output = values.len();
+        for name in &self.outputs {
+            values.push(Value { name: (*name).into(), ty: None });
+        }
+        let node_outputs: Vec<Option<u32>> = (first_output..values.len())
+            .map(|i| Some(u32::try_from(i).expect("few values")))
+            .collect();
+        let node = Node {
+            name: String::new(),
+            domain: self.domain.into(),
+            op_type: self.op.into(),
+            version: self.version,
+            inputs: node_inputs,
+            outputs: node_outputs.clone(),
+            attributes: self.attributes.clone(),
+        };
+        let graph = Graph {
+            name: "g".into(),
+            values,
+            inputs: graph_inputs,
+            outputs: node_outputs.iter().flatten().copied().collect(),
+            initializers,
+            nodes: vec![node],
+        };
+        let opsets = vec![
+            Opset { domain: String::new(), version: 17 },
+            Opset { domain: teseladb_names::ONNX_DOMAIN_CONTRIB.into(), version: 1 },
+        ];
+        let model = infer_model(&Model { opsets, graph }, &weights)?;
+        Ok(model.graph.values[first_output..]
+            .iter()
+            .map(|v| v.ty.as_ref().map(|t| (t.dtype, t.shape.as_ref().map(|s| s.dims().to_vec()))))
+            .collect())
+    }
+}
+
+fn fixed(d: &[usize]) -> Option<Vec<Dim>> {
+    Some(d.iter().map(|&v| Dim::Value(v)).collect())
+}
+
+#[test]
+fn fused_matmul_of_the_original_domain_transposes_before_multiplying() {
+    let out = OneNode::new(teseladb_names::ONNX_DOMAIN_CONTRIB, "FusedMatMul")
+        .input("a", DataType::F32, &[2, 4, 3])
+        .input("b", DataType::F32, &[4, 5])
+        .int("transA", 1)
+        .infer()
+        .expect("infers");
+    assert_eq!(out, vec![Some((DataType::F32, fixed(&[2, 3, 5])))]);
+}
+
+#[test]
+fn expand_dims_inserts_one_at_a_negative_axis() {
+    let out = OneNode::new(teseladb_names::ONNX_DOMAIN_CONTRIB, "ExpandDims")
+        .input("x", DataType::F32, &[2, 3])
+        .weight("axis", DataType::I32, &[], (-1_i32).to_le_bytes().to_vec())
+        .infer()
+        .expect("infers");
+    assert_eq!(out, vec![Some((DataType::F32, fixed(&[2, 3, 1])))]);
+    let wrong = OneNode::new(teseladb_names::ONNX_DOMAIN_CONTRIB, "ExpandDims")
+        .input("x", DataType::F32, &[2, 3])
+        .weight("axis", DataType::I64, &[], 0_i64.to_le_bytes().to_vec())
+        .infer()
+        .expect_err("refused");
+    assert_eq!(wrong.message, "Input axis must be a single int32 scalar initializer");
+}
+
+#[test]
+fn layer_normalization_types_its_statistics_in_both_versions() {
+    let build = |v: i64| {
+        OneNode::new(teseladb_names::ONNX_DOMAIN_DEFAULT, "LayerNormalization")
+            .version(v)
+            .input("x", DataType::F32, &[2, 3, 4])
+            .input("scale", DataType::F32, &[4])
+            .outputs(&["y", "mean", "inv"])
+            .infer()
+            .expect("infers")
+    };
+    // From opset 17 the format's own version takes the input's shape; before, the original's takes only the type of
+    // the scale for the output.
+    let standard = build(17);
+    assert_eq!(standard[0], Some((DataType::F32, fixed(&[2, 3, 4]))));
+    assert_eq!(standard[1], Some((DataType::F32, fixed(&[2, 3, 1]))));
+    let own = build(13);
+    assert_eq!(own[0], Some((DataType::F32, None)));
+    assert_eq!(own[2], Some((DataType::F32, fixed(&[2, 3, 1]))));
+}
+
+#[test]
+fn inverse_refuses_a_matrix_that_is_not_square() {
+    let e = OneNode::new(teseladb_names::ONNX_DOMAIN_CONTRIB, "Inverse")
+        .input("x", DataType::F32, &[2, 3])
+        .infer()
+        .expect_err("refused");
+    assert_eq!(e.op_type, "Inverse");
+    assert_eq!(
+        e.message,
+        "The inner-most 2 dimensions must have the same size (mat_w:3 != mat_h:2)."
+    );
+}
+
+#[test]
+fn a_channels_last_quantized_convolution_keeps_its_layout() {
+    let build = |channels_last: i64| {
+        OneNode::new(teseladb_names::ONNX_DOMAIN_CONTRIB, "QLinearConv")
+            .input("x", DataType::U8, &[1, 5, 5, 3])
+            .input("x_scale", DataType::F32, &[])
+            .input("x_zero_point", DataType::U8, &[])
+            .input("w", DataType::U8, &[4, 3, 3, 3])
+            .input("w_scale", DataType::F32, &[])
+            .input("w_zero_point", DataType::U8, &[])
+            .input("y_scale", DataType::F32, &[])
+            .input("y_zero_point", DataType::U8, &[])
+            .int("channels_last", channels_last)
+            .infer()
+    };
+    assert_eq!(build(1).expect("infers"), vec![Some((DataType::U8, fixed(&[1, 3, 3, 4])))]);
+    // Read as NCHW, the same input has 5 channels against a kernel of 3 and spatial sizes 5 x 3.
+    assert_eq!(build(0).expect("infers"), vec![Some((DataType::U8, fixed(&[1, 4, 3, 1])))]);
+}
+
+#[test]
+fn a_quantized_global_average_pool_reduces_the_spatial_axes_of_its_layout() {
+    let out = OneNode::new(teseladb_names::ONNX_DOMAIN_CONTRIB, "QLinearGlobalAveragePool")
+        .input("x", DataType::U8, &[2, 7, 7, 3])
+        .input("x_scale", DataType::F32, &[])
+        .input("x_zero_point", DataType::U8, &[])
+        .input("y_scale", DataType::F32, &[])
+        .input("y_zero_point", DataType::U8, &[])
+        .int("channels_last", 1)
+        .infer()
+        .expect("infers");
+    assert_eq!(out, vec![Some((DataType::U8, fixed(&[2, 1, 1, 3])))]);
+}
+
+/// The original's own tests of the inference of `Trilu` (`trilu_shape_inference_test.cc`): in its domain at version 1
+/// and in the standard one at 14, the output keeps the input's type and shape, a dimension of zero included.
+#[test]
+fn trilu_keeps_the_type_and_shape_of_its_input_in_both_domains() {
+    let cases: [(&[usize], DataType, i64); 6] = [
+        (&[4, 7], DataType::F32, 1),
+        (&[4, 7, 0], DataType::I32, 1),
+        (&[2, 3, 7, 11], DataType::I64, 1),
+        (&[4, 7], DataType::F32, 0),
+        (&[2, 3, 7, 11], DataType::I32, 0),
+        (&[4, 7, 0], DataType::I64, 0),
+    ];
+    for (shape, dtype, upper) in cases {
+        for (domain, version) in
+            [(teseladb_names::ONNX_DOMAIN_CONTRIB, 1), (teseladb_names::ONNX_DOMAIN_DEFAULT, 14)]
+        {
+            let out = OneNode::new(domain, "Trilu")
+                .version(version)
+                .input("X", dtype, shape)
+                .int("upper", upper)
+                .infer()
+                .expect("infers");
+            assert_eq!(out, vec![Some((dtype, fixed(shape)))], "{domain} {shape:?}");
+        }
+    }
+}

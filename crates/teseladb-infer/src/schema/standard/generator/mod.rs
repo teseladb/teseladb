@@ -2,6 +2,7 @@
 // Origin: 0d3b28ca0e41f14ab0ec477a4805f8de8414256f83a05df71d4ed1991c6cf7dd
 //! The family `generator`: its schemas and the inference functions of its operators.
 
+mod inference;
 mod schemas;
 
 use crate::schema::Registered;
@@ -19,10 +20,10 @@ pub(crate) fn all() -> Vec<Registered> {
         .collect()
 }
 
-fn inference(_name: &str, _since: i64) -> Option<InferenceFn> {
-    None
+fn inference(name: &str, since: i64) -> Option<InferenceFn> {
+    inference::inference(name, since)
 }
 
-fn data_propagation(_name: &str, _since: i64) -> Option<DataPropagationFn> {
-    None
+fn data_propagation(name: &str, since: i64) -> Option<DataPropagationFn> {
+    inference::data_propagation(name, since)
 }
