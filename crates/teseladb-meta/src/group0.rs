@@ -1095,7 +1095,18 @@ impl Group0Sm {
             .embedding_models
             .restored(backup_models, indexes)
             .map_err(Group0Error::EmbeddingModel)?;
-        self.embedding_models.models = models;
+        let mut restored = (*self.embedding_models).clone();
+        restored.models = models;
+        // The backup's embedding providers in place of the cluster's (026 FR-018), their models in the catalog as
+        // models of level 3 of their tenant, checked against the restored models before anything changes.
+        if let Some(s) = security {
+            restored.provider_models.clear();
+            for (tenant, names) in s.providers.model_names() {
+                restored.set_provider_models(tenant, names).map_err(Group0Error::EmbeddingModel)?;
+            }
+            self.embedding_providers.restore_from(&s.providers);
+        }
+        *self.embedding_models = restored;
         let mut catalog = catalog.clone();
         catalog.mark_archive_foreign();
         self.catalog = Arc::new(catalog);
