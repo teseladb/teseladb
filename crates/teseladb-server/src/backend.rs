@@ -2567,6 +2567,23 @@ impl Backend for ServerBackend {
         crate::search_builder::with_embedder(budget, pins, apply)
     }
 
+    fn derived_vectors(
+        &mut self,
+        span: (&[u8], &[u8]),
+        index: u64,
+        wanted: &[(Vec<u8>, Hlc)],
+    ) -> Result<Vec<teseladb_search::vector_indexer::DerivedVectors>, CommandError> {
+        // Read back by version from the leaders of the documents' ranges (026 FR-065).
+        let rows = self.derived_rows(span, index, 0, wanted)?;
+        Ok(rows.into_iter().filter_map(crate::embed_driver::vectors_of).collect())
+    }
+
+    fn passage_cap(&mut self, tenant: u32) -> Option<u64> {
+        let cap =
+            self.routes().tenants().get(&tenant).map_or(0, |s| s.limits.max_passages_per_index);
+        (cap > 0).then_some(cap)
+    }
+
     fn embed_models(
         &mut self,
     ) -> Result<teseladb_wire::commands::embedding_models::EmbedModelsView, CommandError> {

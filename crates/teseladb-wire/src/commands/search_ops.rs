@@ -289,6 +289,9 @@ pub struct Built {
     pins: Vec<teseladb_meta::indexes::SearchModelPin>,
     /// Whether it has automatic embedding fields: only then does a batch ask the backend for an embedder (FR-047).
     embeds: bool,
+    /// The index's identifier in the derived writes, when its vectors come from them (a provider's model, 026
+    /// FR-065).
+    derived: Option<u64>,
 }
 
 /// What the embedding of one index did on this node (026 FR-045, `contracts/options-metrics.md`): the series of its
@@ -1007,6 +1010,7 @@ fn fresh(
         lag_documents: 0,
         pins: entry.models.clone(),
         embeds,
+        derived: entry.derives().then(|| entry.derived_index()),
     })
 }
 
@@ -1149,11 +1153,15 @@ fn apply_changes<B: Backend + ?Sized>(
     })?;
     // In the merge order, so the newest version of each key stays.
     let mut newest: BTreeMap<Vec<u8>, Option<Document>> = BTreeMap::new();
+    let mut marks: BTreeMap<Vec<u8>, Hlc> = BTreeMap::new();
     for c in found {
         let doc = match c.doc {
             Some(bytes) => Some(Document::from(RawDoc::from_bytes(&bytes)?)),
             None => None,
         };
+        if built.derived.is_some() {
+            marks.insert(c.event.key.clone(), c.event.ts);
+        }
         newest.insert(c.event.key, doc);
     }
     if let Some(view) = &built.view {
@@ -1163,6 +1171,25 @@ fn apply_changes<B: Backend + ?Sized>(
     built.indexer.reshape(&bounds)?;
     let applied = newest.len();
     built.pending += applied;
+    if let (Some(index), Segments::Vector(ix)) = (built.derived, &mut built.indexer) {
+        // The vectors of a provider's index come from the ranges' derived writes (026 FR-065), read back by version
+        // for the documents that wait for them; nothing is embedded here.
+        ix.set_passage_cap(backend.passage_cap(built.tenant));
+        let zero = Hlc { physical: 0, logical: 0 };
+        let versions = newest.into_iter().map(|(k, doc)| {
+            let at = marks.get(&k).copied().unwrap_or(zero);
+            (k, at, doc)
+        });
+        ix.apply_versions(versions);
+        let wanted = ix.waiting_versions();
+        if let (Some((first, _)), Some((last, _))) = (wanted.first(), wanted.last()) {
+            let end = [last.as_slice(), &[0]].concat();
+            let got = backend.derived_vectors((first, &end), index, &wanted)?;
+            ix.apply_derived(got);
+        }
+        built.applied = resolved;
+        return Ok(applied as u64);
+    }
     // Documents the tenant's cap left passages of out wait for room, also when nothing changed (026 FR-071).
     let waiting = if built.embeds { built.indexer.held_documents() } else { 0 };
     if built.embeds && (applied > 0 || waiting > 0) {
@@ -1881,6 +1908,7 @@ mod tests {
             lag_documents: 0,
             pins: Vec::new(),
             embeds: false,
+            derived: None,
         }
     }
 

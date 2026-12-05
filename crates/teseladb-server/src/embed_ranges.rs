@@ -16,6 +16,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use teseladb_keys::partition::Partitions;
 use teseladb_meta::group0::Group0Sm;
 use teseladb_meta::indexes::SearchIndexEntry;
 use teseladb_range::sm::{EmbedCatalog, IndexShape};
@@ -38,6 +39,8 @@ pub struct EmbedIndex {
     pub model: String,
     /// Its definition as stored.
     pub spec: Vec<u8>,
+    /// The keys of its collection, every partition included.
+    pub span: (Vec<u8>, Vec<u8>),
 }
 
 impl EmbedIndex {
@@ -66,14 +69,23 @@ impl EmbedIndexes {
     /// Those of `sm`.
     #[must_use]
     pub fn of(sm: &Group0Sm) -> EmbedIndexes {
-        let tenants: BTreeMap<u32, u32> =
-            sm.catalog.collections.values().map(|c| (c.id, c.tenant)).collect();
+        // Each collection with its tenant and the numbers of its partitions (D-186): its documents are under each.
+        let collections: BTreeMap<u32, (u32, Partitions)> = sm
+            .catalog
+            .collections
+            .values()
+            .map(|c| (c.id, (c.tenant, c.partitions().unwrap_or(Partitions::single(c.id)))))
+            .collect();
         let mut out = EmbedIndexes::default();
         for entry in sm.indexes.search.values().filter(|e| e.derives()) {
-            let Some(&tenant) = tenants.get(&entry.collection) else { continue };
-            let Some(index) = index_of(entry, tenant) else { continue };
+            let Some((tenant, parts)) = collections.get(&entry.collection) else { continue };
+            let Some(mut index) = index_of(entry, *tenant) else { continue };
+            index.span =
+                (parts.start(*tenant).as_bytes().to_vec(), parts.end(*tenant).as_bytes().to_vec());
             let id = entry.derived_index();
-            out.by_collection.entry((tenant, entry.collection)).or_default().push(id);
+            for number in parts.numbers() {
+                out.by_collection.entry((*tenant, number)).or_default().push(id);
+            }
             out.indexes.insert(id, index);
         }
         out
@@ -118,6 +130,7 @@ fn index_of(entry: &SearchIndexEntry, tenant: u32) -> Option<EmbedIndex> {
         dims: 0,
         model: String::new(),
         spec: entry.definition.clone(),
+        span: (Vec::new(), Vec::new()),
     };
     let def = index.read().ok()?;
     let mut fields = def.fields.iter().filter_map(|f| match f {

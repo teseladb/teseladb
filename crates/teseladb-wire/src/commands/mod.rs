@@ -1038,6 +1038,21 @@ pub trait Backend {
     ) -> Result<(), CommandError> {
         apply(None)
     }
+    /// The vectors the ranges' derived writes hold for the versions of `wanted` (documents and marks, in key order) of
+    /// the search index `index` names in them (026 FR-065), over the documents of `[start, end)`: only the versions
+    /// whose orders all applied. A backend without derived writes has none.
+    fn derived_vectors(
+        &mut self,
+        _span: (&[u8], &[u8]),
+        _index: u64,
+        _wanted: &[(Vec<u8>, teseladb_hlc::Hlc)],
+    ) -> Result<Vec<teseladb_search::vector_indexer::DerivedVectors>, CommandError> {
+        Ok(Vec::new())
+    }
+    /// The tenant's `maxPassagesPerIndex` (026 FR-071); `None` without one.
+    fn passage_cap(&mut self, _tenant: u32) -> Option<u64> {
+        None
+    }
     /// The catalog of embedding models of this node's copy of Group 0, with the nodes that are not removed and the
     /// names of the search indexes that pin a model (026 FR-014, FR-015). A backend without a catalog refuses it.
     fn embed_models(&mut self) -> Result<embedding_models::EmbedModelsView, CommandError> {

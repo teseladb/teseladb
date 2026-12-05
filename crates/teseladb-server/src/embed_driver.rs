@@ -176,6 +176,28 @@ impl DerivedRow {
     }
 }
 
+/// The vectors a search index takes from `row`, the stored passages of a version; none for a waiting version.
+#[must_use]
+pub fn vectors_of(row: DerivedRow) -> Option<teseladb_search::vector_indexer::DerivedVectors> {
+    use teseladb_search::vector_indexer::{DerivedContent, DerivedVectors, PassageVector};
+    let DerivedRow::Stored { document, version, passages } = row else { return None };
+    let content = match passages.is_empty() {
+        true => DerivedContent::NoVector,
+        false => DerivedContent::Passages(
+            passages
+                .into_iter()
+                .map(|p| PassageVector {
+                    ordinal: p.ordinal,
+                    start: p.start,
+                    end: p.end,
+                    vector: p.vector,
+                })
+                .collect(),
+        ),
+    };
+    Some(DerivedVectors { key: document, version, content })
+}
+
 /// What the leader of a range answers to [`crate::data_wire::RemoteReq::Derived`]: up to `pending` versions of
 /// `index` waiting for their order, with the retired bytes of those that wait for their first one, and the stored
 /// passages of the versions of `read` that have them now. A read that needs a block the LSM does not hold leaves its
@@ -241,7 +263,9 @@ fn documents(
     (start, end): (&[u8], &[u8]),
     from: Hlc,
 ) -> Result<BTreeMap<(Vec<u8>, Hlc), Option<teseladb_bson::Document>>, CommandError> {
-    let batches = backend.range_changes(start, end, from, None)?;
+    // Up to the node's mark, as a read at that mark: an idle range's closed marks stay behind its last writes.
+    let at = backend.cluster_mark();
+    let batches = backend.range_changes(start, end, from, Some(at))?;
     let versions = batches.into_iter().flat_map(|b| b.rows).map(|r| Versioned {
         key: r.key,
         ts: r.ts,
@@ -285,9 +309,8 @@ fn embed_index(
     id: u64,
     index: &EmbedIndex,
 ) -> Result<(), CommandError> {
-    let start = teseladb_keys::space::KeyBuilder::collection_start(index.tenant, index.collection);
-    let end = teseladb_keys::space::KeyBuilder::collection_end(index.tenant, index.collection);
-    let span = (start.as_bytes(), end.as_bytes());
+    // Every partition of the collection (D-186).
+    let span = (index.span.0.as_slice(), index.span.1.as_slice());
     let rows = backend.derived_rows(span, id, PENDING_PER_RANGE, &[])?;
     let pending: Vec<_> = rows
         .into_iter()

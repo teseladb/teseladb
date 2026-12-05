@@ -127,6 +127,13 @@ impl VectorIndexer {
         self.settle();
     }
 
+    /// The versions of the documents that wait for their vectors, in key order: what a host that
+    /// reads the derived writes back by version asks the ranges for.
+    #[must_use]
+    pub fn waiting_versions(&self) -> Vec<(Vec<u8>, Hlc)> {
+        self.derived.waiting.iter().map(|(k, (v, _))| (k.clone(), *v)).collect()
+    }
+
     /// Takes the vectors the range's derived writes give, each with its version (026 FR-065):
     /// those of the version a document waits for replace its linked version in the segment;
     /// others wait for their version, or for a copy that names them.
