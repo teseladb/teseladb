@@ -42,6 +42,21 @@ fn versions_come_out_in_commit_order_and_once() {
     assert_eq!(q.used(), 0);
 }
 
+/// The documents one entry wrote share its mark: each is a version of its own, taken once and in key order, and a
+/// batch holds them all.
+#[test]
+fn the_documents_of_one_entry_are_taken_together() {
+    let mut q = EmbedQueue::new(MIB);
+    q.open(Q, at(10));
+    assert_eq!(q.offer(Q, item("a", 10, 4)), Offer::Seen, "the mark's own entry is embedded");
+    for doc in ["a", "b", "c"] {
+        assert_eq!(q.offer(Q, item(doc, 11, 4)), Offer::Taken, "{doc}");
+    }
+    assert_eq!(q.offer(Q, item("b", 11, 4)), Offer::Seen, "taken once");
+    assert_eq!(q.take(Q, 10).len(), 3);
+    assert_eq!(q.offer(Q, item("a", 12, 4)), Offer::Taken);
+}
+
 #[test]
 fn a_full_queue_stops_taking_versions_and_reads_them_again_once_there_is_room() {
     let size = 1 + 1000 + ITEM_OVERHEAD;

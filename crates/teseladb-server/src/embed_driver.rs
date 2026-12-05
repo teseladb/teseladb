@@ -332,6 +332,9 @@ fn embed_index(
             _ => None,
         })
         .collect();
+    // The queue takes them in commit order, the documents of one mark in key order, over every range.
+    let mut pending = pending;
+    pending.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
     let committed: Vec<Committed> = pending
         .into_iter()
         .filter_map(|(document, version, next, retired)| {
