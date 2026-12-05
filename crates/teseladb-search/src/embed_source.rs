@@ -37,6 +37,45 @@ pub trait EmbedJob {
     /// Writes the vector of the text read into `out`, which it clears first. False when the text
     /// gives no vector.
     fn finish(&mut self, out: &mut Vec<f32>) -> bool;
+
+    /// The tokens it read of the last text, for `teseladb_embed_tokens_total` (026 FR-045). A job
+    /// that does not count them reads as none.
+    fn tokens(&self) -> u64 {
+        0
+    }
+
+    /// Whether it cut the last text at its model's longest input, for
+    /// `teseladb_embed_texts_clipped_total`.
+    fn clipped(&self) -> bool {
+        false
+    }
+}
+
+/// What the embedding of one index did since its counts were last taken (026 FR-045,
+/// `contracts/options-metrics.md`): the counters of its series.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EmbedTally {
+    /// Tokens its jobs read of the texts that gave a vector.
+    pub tokens: u64,
+    /// Texts that gave a vector: one passage each until `chunking` cuts a text in several.
+    pub passages: u64,
+    /// Texts cut at the model's longest input.
+    pub texts_clipped: u64,
+    /// Documents with a text of an automatic embedding field that gave no vector.
+    pub documents_failed: u64,
+}
+
+impl EmbedTally {
+    /// The two tallies added up, each count staying at its limit.
+    #[must_use]
+    pub fn plus(self, other: EmbedTally) -> EmbedTally {
+        EmbedTally {
+            tokens: self.tokens.saturating_add(other.tokens),
+            passages: self.passages.saturating_add(other.passages),
+            texts_clipped: self.texts_clipped.saturating_add(other.texts_clipped),
+            documents_failed: self.documents_failed.saturating_add(other.documents_failed),
+        }
+    }
 }
 
 /// Where an indexer takes its embedding jobs from.
@@ -101,6 +140,22 @@ pub(crate) fn embed<J: EmbedJob>(
     let mut out = Vec::with_capacity(dims);
     let fits = job.finish(&mut out) && out.len() == dims && out.iter().all(|x| x.is_finite());
     fits.then_some(out)
+}
+
+/// [`embed`], counting in `tally` the passage, the tokens and the cut of a text that gives its
+/// vector. The caller counts the document of a text that gives none.
+pub(crate) fn embed_counted<J: EmbedJob>(
+    job: &mut J,
+    text: &str,
+    budget: u32,
+    dims: usize,
+    tally: &mut EmbedTally,
+) -> Option<Vec<f32>> {
+    let v = embed(job, text, budget, dims)?;
+    tally.passages = tally.passages.saturating_add(1);
+    tally.tokens = tally.tokens.saturating_add(job.tokens());
+    tally.texts_clipped = tally.texts_clipped.saturating_add(u64::from(job.clipped()));
+    Some(v)
 }
 
 /// A deterministic embedder for the tests: a token is a word between spaces, and the vector is
@@ -177,6 +232,10 @@ pub(crate) mod testing {
             }
             out.extend(self.sums.iter().map(|s| *s as f32 / self.words as f32));
             out.len() == self.dims
+        }
+
+        fn tokens(&self) -> u64 {
+            self.words.unsigned_abs()
         }
     }
 
@@ -298,5 +357,72 @@ mod tests {
     fn a_job_that_never_ends_or_gives_no_finite_vector_gives_none() {
         assert_eq!(embed(&mut Endless, "gato", 1, 1), None);
         assert_eq!(embed(&mut NotFinite, "gato", 1, 1), None);
+    }
+
+    /// A job that reads 7 tokens of any text and cuts it there.
+    struct Clipping;
+
+    impl EmbedJob for Clipping {
+        fn start(&mut self) {}
+        fn step(&mut self, _: &str, _: u32) -> Progress {
+            Progress::Done
+        }
+        fn finish(&mut self, out: &mut Vec<f32>) -> bool {
+            out.clear();
+            out.push(1.0);
+            true
+        }
+        fn tokens(&self) -> u64 {
+            7
+        }
+        fn clipped(&self) -> bool {
+            true
+        }
+    }
+
+    /// 026 FR-045: a text that gives its vector counts one passage, the tokens its job read and whether the job cut
+    /// it; a text that gives none counts nothing here (its document counts as failed where it is indexed).
+    #[test]
+    fn each_embedded_text_counts_its_passage_tokens_and_cut() {
+        let mut tally = EmbedTally::default();
+        let mut job = FakeJob::new(4, Rc::new(Cell::new(0)));
+        assert!(embed_counted(&mut job, "uno dos tres", 1, 4, &mut tally).is_some());
+        assert_eq!(tally, EmbedTally { tokens: 3, passages: 1, ..EmbedTally::default() });
+        assert!(embed_counted(&mut Clipping, "largo", 8, 1, &mut tally).is_some());
+        assert_eq!(
+            tally,
+            EmbedTally { tokens: 10, passages: 2, texts_clipped: 1, documents_failed: 0 }
+        );
+        assert_eq!(embed_counted(&mut job, "   ", 8, 4, &mut tally), None);
+        assert_eq!(embed_counted(&mut NotFinite, "gato", 1, 1, &mut tally), None);
+        assert_eq!(tally.passages, 2, "{tally:?}");
+        // A job that does not count its tokens reads as none.
+        assert!(embed_counted(&mut NotCounting, "gato", 1, 1, &mut tally).is_some());
+        assert_eq!((tally.tokens, tally.passages, tally.texts_clipped), (10, 3, 1));
+    }
+
+    /// A job that keeps the trait's defaults for its counts.
+    struct NotCounting;
+
+    impl EmbedJob for NotCounting {
+        fn start(&mut self) {}
+        fn step(&mut self, _: &str, _: u32) -> Progress {
+            Progress::Done
+        }
+        fn finish(&mut self, out: &mut Vec<f32>) -> bool {
+            out.clear();
+            out.push(0.5);
+            true
+        }
+    }
+
+    #[test]
+    fn tallies_add_up_and_stay_at_their_limit() {
+        let a = EmbedTally { tokens: u64::MAX, passages: 1, texts_clipped: 2, documents_failed: 3 };
+        let b = EmbedTally { tokens: 5, passages: 1, texts_clipped: 1, documents_failed: 1 };
+        assert_eq!(
+            a.plus(b),
+            EmbedTally { tokens: u64::MAX, passages: 2, texts_clipped: 3, documents_failed: 4 }
+        );
     }
 }

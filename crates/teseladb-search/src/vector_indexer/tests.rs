@@ -608,3 +608,25 @@ fn an_index_without_auto_embed_runs_no_embedding_code() {
     let plain = indexer("euclidean");
     assert_eq!(run(&with, &query(|_| {})), run(&plain, &query(|_| {})));
 }
+
+/// 026 FR-045: the index counts what it embedded, for the metrics of its index: the tokens its jobs read, a passage
+/// per text with its vector and a document whose text gave no vector. Taking the counts leaves them at zero, and a
+/// version without text counts nothing.
+#[test]
+fn the_index_counts_what_it_embedded_until_the_counts_are_taken() {
+    use crate::embed_source::EmbedTally;
+    let mut ix = VectorIndexer::new(auto_definition());
+    assert_eq!(ix.embed_models(), [teseladb_names::MODEL_STATIC_MULTILINGUAL_1]);
+    let mut source = FakeSource::new(2);
+    let changes = [body(1, "gato negro grande"), body(2, "perro"), body(3, "   "), body(4, 5)];
+    ix.apply_with(changes, &mut source);
+    let want = EmbedTally { tokens: 4, passages: 2, texts_clipped: 0, documents_failed: 1 };
+    assert_eq!(ix.take_tally(), want);
+    assert_eq!(ix.take_tally(), EmbedTally::default());
+    ix.apply_with([body(2, "perro blanco")], &mut source);
+    assert_eq!(ix.take_tally().tokens, 2);
+    // Without a source nothing is embedded, and nothing counts.
+    ix.apply([body(5, "raton")]);
+    assert_eq!(ix.take_tally(), EmbedTally::default());
+    assert!(VectorIndexer::new(definition("euclidean")).embed_models().is_empty());
+}

@@ -376,6 +376,23 @@ fn reshaping_keeps_the_vectors_without_embedding_again() {
     }
 }
 
+/// 026 FR-045: the index counts what it embedded, for the metrics of its index: the tokens its jobs read, a passage
+/// per field value with its vector, and once a document with a text of a field that gave no vector. Taking the counts
+/// leaves them at zero.
+#[test]
+fn the_index_counts_what_it_embedded_until_the_counts_are_taken() {
+    use crate::embed_source::EmbedTally;
+    let mut ix = Indexer::new(auto_definition());
+    assert_eq!(ix.embed_models(), [teseladb_names::MODEL_STATIC_MULTILINGUAL_1]);
+    let mut source = FakeSource::new(64);
+    let changes = [texts(1, "gato negro", "perro"), texts(2, "  ", " "), texts(3, 4, "raton")];
+    ix.apply_with(changes, &mut source).expect("applied");
+    let want = EmbedTally { tokens: 4, passages: 3, texts_clipped: 0, documents_failed: 1 };
+    assert_eq!(ix.take_tally(), want);
+    assert_eq!(ix.take_tally(), EmbedTally::default());
+    assert!(Indexer::new(definition()).embed_models().is_empty());
+}
+
 /// 026 FR-047 (T091): an index without an automatic embedding field creates no job and takes no
 /// step, and its segments score as before.
 #[test]

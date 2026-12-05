@@ -23,7 +23,7 @@ use teseladb_bson::{Document, RawDoc, Value};
 use teseladb_mql::{Filter, FilterUse, MatchContext, NoExtensions};
 
 use crate::definition::{AutoEmbedField, VectorDefinition, VectorField};
-use crate::embed_source::{EmbedJob, EmbedSource, NoJob, embed, text_of};
+use crate::embed_source::{EmbedJob, EmbedSource, EmbedTally, NoJob, embed_counted, text_of};
 use crate::indexer::Found;
 use crate::query::search::{SearchError, value_at};
 use crate::query::vector_search::VectorQuery;
@@ -213,6 +213,8 @@ pub struct VectorIndexer {
     definition: VectorDefinition,
     fields: Vec<Field>,
     segments: Vec<Segment>,
+    /// What its jobs embedded since [`VectorIndexer::take_tally`] (026 FR-045).
+    tally: EmbedTally,
 }
 
 /// Whether `key` is in `[start, end)`.
@@ -279,12 +281,29 @@ impl VectorIndexer {
             })
             .collect();
         let segments = vec![Segment::new(Vec::new(), Vec::new(), &fields)];
-        VectorIndexer { definition, fields, segments }
+        VectorIndexer { definition, fields, segments, tally: EmbedTally::default() }
     }
 
     /// The definition.
     pub fn definition(&self) -> &VectorDefinition {
         &self.definition
+    }
+
+    /// The models its automatic embedding fields name, as the catalog lists them, each once in
+    /// the order of the fields; empty without such a field.
+    pub fn embed_models(&self) -> Vec<&str> {
+        let mut models: Vec<&str> = Vec::new();
+        for name in self.fields.iter().filter_map(|f| f.auto.as_ref().map(|a| a.catalog_name())) {
+            if !models.contains(&name) {
+                models.push(name);
+            }
+        }
+        models
+    }
+
+    /// What its jobs embedded since the last call, which starts the counts again (026 FR-045).
+    pub fn take_tally(&mut self) -> EmbedTally {
+        std::mem::take(&mut self.tally)
     }
 
     /// Number of segments.
@@ -398,18 +417,24 @@ impl VectorIndexer {
         // One slot per field, reused for every document; none without a job.
         let mut embedded: Vec<Option<Vec<f32>>> =
             if jobs.is_empty() { Vec::new() } else { vec![None; fields.len()] };
+        let mut tally = self.tally;
         for (key, doc) in changes {
             let Some(s) = self.segment_of(&key) else { continue };
             s.bury(&key);
             let Some(doc) = doc else { continue };
+            let mut failed = false;
             for ((f, job), slot) in fields.iter().zip(jobs.iter_mut()).zip(&mut embedded) {
                 *slot = job.as_mut().and_then(|job| {
                     let text = text_of(value_at(&doc, &f.path))?;
-                    embed(job, text, budget, f.dims)
+                    let v = embed_counted(job, text, budget, f.dims, &mut tally);
+                    failed |= v.is_none();
+                    v
                 });
             }
+            tally.documents_failed += u64::from(failed);
             s.link(&fields, key, doc, &mut embedded);
         }
+        self.tally = tally;
         self.fields = fields;
         self.settle();
     }

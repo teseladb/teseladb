@@ -31,8 +31,8 @@ pub(crate) struct Counters {
 }
 
 /// What one embedding index did on one range of this node (026 FR-045, `contracts/options-metrics.md`): how far
-/// behind its writes its embedding is, and the tokens, passages and clipped texts it embedded. The indexer of the
-/// range counts them (026 T092 for level 1, T132 with `chunking`); until then they stay 0.
+/// behind its writes its embedding is, the tokens, passages and clipped texts it embedded and the documents left
+/// without a vector. The search indexes of the node count them as they embed (`teseladb_search::embed_source`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EmbedIndexMetrics {
     /// `teseladb_embed_lag_seconds`, in milliseconds: from the oldest write still without its vector to now.
@@ -45,6 +45,8 @@ pub struct EmbedIndexMetrics {
     pub passages: u64,
     /// `teseladb_embed_texts_clipped_total`: the texts cut at the model's longest input.
     pub texts_clipped: u64,
+    /// `teseladb_embed_documents_failed_total`: the documents with a text that gave no vector.
+    pub documents_failed: u64,
 }
 
 impl EmbedIndexMetrics {
@@ -58,6 +60,7 @@ impl EmbedIndexMetrics {
             tokens: self.tokens.saturating_add(other.tokens),
             passages: self.passages.saturating_add(other.passages),
             texts_clipped: self.texts_clipped.saturating_add(other.texts_clipped),
+            documents_failed: self.documents_failed.saturating_add(other.documents_failed),
         }
     }
 }
@@ -129,6 +132,7 @@ mod tests {
                 tokens: 10 * n,
                 passages: 2 * n,
                 texts_clipped: n,
+                documents_failed: n,
             },
         }
     }
@@ -150,7 +154,8 @@ mod tests {
                 lag_documents: 3,
                 tokens: 30,
                 passages: 6,
-                texts_clipped: 3
+                texts_clipped: 3,
+                documents_failed: 3
             }
         );
     }

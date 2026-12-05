@@ -24,6 +24,7 @@ use teseladb_meta::catalog::{CollectionEntry, Namespace};
 use teseladb_meta::indexes::{SearchIndexEntry, SearchIndexKind};
 use teseladb_range::read::ReadConcern;
 use teseladb_search::definition::{AutoEmbedField, Definition, VectorDefinition};
+pub use teseladb_search::embed_source::EmbedTally;
 use teseladb_search::index::MemIndex;
 use teseladb_search::indexer::{Found, Indexer, SegmentFile};
 use teseladb_search::query::search::SearchError;
@@ -132,6 +133,23 @@ impl Segments {
         Ok(())
     }
 
+    /// The models its automatic embedding fields name, each once; empty without such a field.
+    fn embed_models(&self) -> Vec<String> {
+        let names = match self {
+            Segments::Search(ix) => ix.embed_models(),
+            Segments::Vector(ix) => ix.embed_models(),
+        };
+        names.into_iter().map(str::to_owned).collect()
+    }
+
+    /// What its embedding jobs did since the last call (026 FR-045).
+    fn take_tally(&mut self) -> EmbedTally {
+        match self {
+            Segments::Search(ix) => ix.take_tally(),
+            Segments::Vector(ix) => ix.take_tally(),
+        }
+    }
+
     fn apply(&mut self, newest: BTreeMap<Vec<u8>, Option<Document>>) -> Result<(), CommandError> {
         match self {
             Segments::Search(ix) => ix.apply(newest).map_err(index_error),
@@ -148,6 +166,8 @@ impl Segments {
 pub struct Built {
     /// The collection.
     collection: u32,
+    /// The index's name.
+    name: String,
     /// The definition version they serve.
     version: u32,
     /// When that definition was given, in milliseconds since the epoch.
@@ -165,6 +185,41 @@ pub struct Built {
     stored: BTreeMap<Vec<u8>, Document>,
     /// Documents changed since the segments were last written to a file.
     pending: usize,
+    /// How far behind the read's mark the segments were when last brought up to date, in ms (026 FR-045).
+    lag_ms: u64,
+    /// The documents written since the mark before, which that update applied.
+    lag_documents: u64,
+}
+
+/// What the embedding of one index did on this node (026 FR-045, `contracts/options-metrics.md`): the series of its
+/// index, which the server names by the collection's tenant, database and name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmbedIndexState {
+    /// The collection.
+    pub collection: u32,
+    /// The index's name.
+    pub index: String,
+    /// The models its automatic embedding fields name, as the catalog lists them, each once.
+    pub models: Vec<String>,
+    /// What its jobs embedded on this node since it started serving the index.
+    pub tally: EmbedTally,
+    /// How far behind the read's mark its segments were when last brought up to date, in ms.
+    pub lag_ms: u64,
+    /// The documents written since the update before, which that update applied.
+    pub lag_documents: u64,
+}
+
+/// What the embedding of each index with automatic embedding fields did on the node whose indexes `shared` holds, in
+/// the order of their identifiers.
+pub fn embed_index_states(shared: &Shared) -> Vec<EmbedIndexState> {
+    lock(shared).search.embedding.values().cloned().collect()
+}
+
+/// How far behind the read's mark `target` segments that applied up to `applied` are, in ms: empty segments count
+/// from `defined_ms`, when the index's definition was given.
+fn lag_ms(target: Hlc, applied: Hlc, defined_ms: i64) -> u64 {
+    let since = applied.physical.max(u64::try_from(defined_ms).unwrap_or(0));
+    target.physical.saturating_sub(since)
 }
 
 impl Built {
@@ -223,6 +278,9 @@ pub struct SearchIndexes {
     evicted: u64,
     /// What each index written out of memory serves; its segments wait in its file.
     out: BTreeMap<[u8; 12], Served>,
+    /// What the embedding of each index with automatic embedding fields did, kept while its segments are held,
+    /// written out or built again (026 FR-045).
+    embedding: BTreeMap<[u8; 12], EmbedIndexState>,
 }
 
 /// An estimate of the bytes `built`'s segments take.
@@ -298,7 +356,29 @@ impl SearchIndexes {
         self.failed.remove(id);
         self.received.remove(id);
         self.out.remove(id);
+        self.embedding.remove(id);
         self.store.as_ref().map_or(Ok(()), |store| store.remove(id))
+    }
+
+    /// Adds what the embedding jobs of `built`, the segments of index `id`, did since the last time, with the lag of
+    /// its last update (026 FR-045). Segments without automatic embedding fields have nothing to add.
+    fn note_embedding(&mut self, id: [u8; 12], built: &mut Built) {
+        let models = built.indexer.embed_models();
+        if models.is_empty() {
+            return;
+        }
+        let tally = built.indexer.take_tally();
+        let state = self.embedding.entry(id).or_insert_with(|| EmbedIndexState {
+            collection: built.collection,
+            index: built.name.clone(),
+            models: Vec::new(),
+            tally: EmbedTally::default(),
+            lag_ms: 0,
+            lag_documents: 0,
+        });
+        state.models = models;
+        state.tally = state.tally.plus(tally);
+        (state.lag_ms, state.lag_documents) = (built.lag_ms, built.lag_documents);
     }
 
     /// Keeps the segments in memory within `bytes` (012 FR-013): past it, the indexes not in use
@@ -621,6 +701,7 @@ fn give_back(
     }
     let mut indexes = lock(shared);
     let search = &mut indexes.search;
+    search.note_embedding(id, &mut built);
     // The builder's newer version leaves the mark of a query that holds the older one.
     if search.borrowed.get(&id).is_some_and(|s| s.version == built.version) {
         search.borrowed.remove(&id);
@@ -654,6 +735,7 @@ fn fresh(
     let (indexer, applied) = shipped.unwrap_or((indexer, Hlc { physical: 0, logical: 0 }));
     Ok(Built {
         collection: coll.id,
+        name: entry.name.clone(),
         version: entry.version,
         defined_ms: entry.defined_ms,
         definition,
@@ -662,12 +744,16 @@ fn fresh(
         view,
         stored: BTreeMap::new(),
         pending: 0,
+        lag_ms: 0,
+        lag_documents: 0,
     })
 }
 
 /// Records that building `built` failed with `e` when a document cannot be analyzed: the index
 /// is `FAILED` (measured: `replication failed (action=drop): minGram must be greater than zero`).
-fn fail(shared: &Shared, entry: &SearchIndexEntry, built: Built, e: &CommandError) {
+fn fail(shared: &Shared, entry: &SearchIndexEntry, mut built: Built, e: &CommandError) {
+    // What it embedded before the failure counts too.
+    lock(shared).search.note_embedding(entry.id, &mut built);
     if e.code != UNKNOWN_ERROR {
         return;
     }
@@ -708,8 +794,9 @@ fn with_built<B: Backend + ?Sized, R>(
         _ => (fresh(coll, entry, received)?, true),
     };
     if let Err(e) = catch_up(backend, coll, &mut built) {
-        if fresh_build {
-            fail(shared, entry, built, &e);
+        match fresh_build {
+            true => fail(shared, entry, built, &e),
+            false => lock(shared).search.note_embedding(entry.id, &mut built),
         }
         return Err(e);
     }
@@ -742,11 +829,15 @@ fn catch_up<B: Backend + ?Sized>(
     let target = backend.read_mark().map_or_else(|| backend.cluster_mark(), |m| m.at);
     let lag = target.physical.saturating_sub(built.applied.physical);
     INDEXER_LAG_MS.store(lag, Ordering::Relaxed);
+    // The lag of this index's embedding (026 FR-045): how far behind it was, and the documents it applies now.
+    built.lag_ms = lag_ms(target, built.applied, built.defined_ms);
+    built.lag_documents = 0;
     loop {
         let before = built.applied;
         let ranges = backend.range_changes(&start, &end, built.applied, Some(target))?;
         let reached = segments_reached(ranges.iter().map(|r| r.resolved), target);
-        apply_changes(backend, built, ranges)?;
+        let applied = apply_changes(backend, built, ranges)?;
+        built.lag_documents = built.lag_documents.saturating_add(applied);
         if reached {
             return Ok(());
         }
@@ -756,12 +847,13 @@ fn catch_up<B: Backend + ?Sized>(
     }
 }
 
-/// Applies to `built` the changes `ranges` read, up to the lowest mark they resolved.
+/// Applies to `built` the changes `ranges` read, up to the lowest mark they resolved; gives the number of documents
+/// it applied.
 fn apply_changes<B: Backend + ?Sized>(
     backend: &mut B,
     built: &mut Built,
     ranges: Vec<super::RangeBatch>,
-) -> Result<(), CommandError> {
+) -> Result<u64, CommandError> {
     let bounds: Vec<(Vec<u8>, Vec<u8>)> =
         ranges.iter().map(|r| (r.start.clone(), r.end.clone())).collect();
     let resolved = ranges.iter().map(|r| r.resolved).min().unwrap_or(built.applied);
@@ -788,10 +880,11 @@ fn apply_changes<B: Backend + ?Sized>(
         newest = through_view(backend, "", view, newest, &mut built.stored)?;
     }
     built.indexer.reshape(&bounds)?;
-    built.pending += newest.len();
+    let applied = newest.len();
+    built.pending += applied;
     built.indexer.apply(newest)?;
     built.applied = resolved;
-    Ok(())
+    Ok(applied as u64)
 }
 
 /// Whether segments that read every range up to the marks `resolved` reach a search's mark
@@ -1325,6 +1418,7 @@ mod tests {
         let def = VectorDefinition::parse(&raw).expect("valid");
         Built {
             collection: 1,
+            name: "plain".to_owned(),
             version,
             defined_ms: 0,
             definition: def.normalized(),
@@ -1333,6 +1427,8 @@ mod tests {
             view: None,
             stored: BTreeMap::new(),
             pending: 0,
+            lag_ms: 0,
+            lag_documents: 0,
         }
     }
 
@@ -1357,6 +1453,127 @@ mod tests {
         assert!(lock(&shared).search.borrowed.is_empty());
         assert_eq!(lock(&shared).search.served(&id).map(|s| s.version), Some(1));
         assert!(take(&shared, &[4; 12]).expect("free").is_none(), "an index never built");
+    }
+
+    /// A job that reads one token a word and gives a vector of 2 components with the number of words.
+    struct Words(u64);
+
+    impl teseladb_search::embed_source::EmbedJob for Words {
+        fn start(&mut self) {
+            self.0 = 0;
+        }
+        fn step(&mut self, text: &str, _: u32) -> teseladb_search::embed_source::Progress {
+            self.0 = text.split_whitespace().count() as u64;
+            teseladb_search::embed_source::Progress::Done
+        }
+        fn finish(&mut self, out: &mut Vec<f32>) -> bool {
+            out.clear();
+            out.extend([self.0 as f32; 2]);
+            self.0 > 0
+        }
+        fn tokens(&self) -> u64 {
+            self.0
+        }
+    }
+
+    struct WordsSource;
+
+    impl teseladb_search::embed_source::EmbedSource for WordsSource {
+        type Job = Words;
+        fn job(&mut self, _: &AutoEmbedField) -> Words {
+            Words(0)
+        }
+        fn step_tokens(&self) -> u32 {
+            64
+        }
+    }
+
+    /// The segments of an index named `semantic` with an `autoEmbed` field over `body` of the static model, over
+    /// collection 1.
+    fn auto_built() -> Built {
+        use teseladb_search::definition::{
+            CatalogModel, EmbedContext, MODALITY_TEXT, ModelKind, ModelLevel, ModelState,
+            TYPE_AUTO_EMBED,
+        };
+        let model = teseladb_names::MODEL_STATIC_MULTILINGUAL_1;
+        let auto = Document::new()
+            .with("type", TYPE_AUTO_EMBED)
+            .with("path", "body")
+            .with("model", model)
+            .with("modality", MODALITY_TEXT)
+            .with("numDimensions", 2);
+        let models = [CatalogModel {
+            name: model.to_owned(),
+            level: ModelLevel::Static,
+            kind: ModelKind::Embedding,
+            state: ModelState::Ready,
+            dimensions: 2,
+            matryoshka_dimensions: Vec::new(),
+        }];
+        let ctx = EmbedContext { models: &models, ..EmbedContext::NONE };
+        let raw = Document::new().with("fields", Value::Array(vec![Value::Document(auto)]));
+        let def = VectorDefinition::parse_with(&raw, &ctx).expect("valid");
+        Built {
+            name: "semantic".to_owned(),
+            indexer: Segments::Vector(VectorIndexer::new(def)),
+            ..built(0)
+        }
+    }
+
+    fn embed_into(built: &mut Built, texts: &[(u8, &str)]) {
+        let Segments::Vector(ix) = &mut built.indexer else { panic!("a vector index") };
+        let docs = texts.iter().map(|(k, t)| (vec![*k], Some(Document::new().with("body", *t))));
+        ix.apply_with(docs, &mut WordsSource);
+    }
+
+    /// 026 FR-045: what the embedding of each index did reaches the node's metrics each time its segments are given
+    /// back, added up over the operations that used them, with the index's collection, name and models and the lag it
+    /// had when last brought up to date. An index without automatic embedding fields has none, and a dropped index
+    /// leaves.
+    #[test]
+    fn each_index_keeps_what_its_embedding_did() {
+        let shared = Shared::default();
+        let id = [5; 12];
+        let mut b = auto_built();
+        embed_into(&mut b, &[(1, "gato negro"), (2, "   ")]);
+        (b.lag_ms, b.lag_documents) = (1_500, 2);
+        give_back(&shared, id, b, false).expect("given back");
+        let mut b = take(&shared, &id).expect("free").expect("built");
+        embed_into(&mut b, &[(3, "perro")]);
+        give_back(&shared, id, b, false).expect("given back");
+        give_back(&shared, [6; 12], built(0), false).expect("given back");
+        let states = embed_index_states(&shared);
+        let want = EmbedIndexState {
+            collection: 1,
+            index: "semantic".to_owned(),
+            models: vec![teseladb_names::MODEL_STATIC_MULTILINGUAL_1.to_owned()],
+            tally: teseladb_search::embed_source::EmbedTally {
+                tokens: 3,
+                passages: 2,
+                texts_clipped: 0,
+                documents_failed: 1,
+            },
+            lag_ms: 1_500,
+            lag_documents: 2,
+        };
+        assert_eq!(states, [want]);
+        lock(&shared).search.forget(&id).expect("forgotten");
+        assert!(embed_index_states(&shared).is_empty());
+    }
+
+    /// The lag of an index brought up to date: from the mark its segments applied, or from when its definition was
+    /// given for segments that start empty, to the mark of the read.
+    #[test]
+    fn the_lag_counts_from_the_applied_mark_or_the_definition() {
+        let at = |physical| Hlc { physical, logical: 0 };
+        assert_eq!(lag_ms(at(9_000), at(7_500), 1_000), 1_500);
+        assert_eq!(
+            lag_ms(at(9_000), at(0), 8_000),
+            1_000,
+            "empty segments count from the definition"
+        );
+        assert_eq!(lag_ms(at(9_000), at(9_500), 0), 0);
+        assert_eq!(lag_ms(at(9_000), at(0), -5), 9_000);
     }
 
     #[test]

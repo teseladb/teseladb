@@ -1,20 +1,31 @@
 //! What the embeddings publish in `/metrics` (026 FR-040, FR-045, FR-049, `contracts/options-metrics.md`): by index,
-//! the lag of its embedding in time and in documents and the tokens, passages and clipped texts it embedded, which
-//! the ranges count ([`teseladb_range::metrics::EmbedIndexSeries`]); by level, the time each text took; by core, the
-//! hits and the bytes of the cache of embedded queries; and for the process, the bytes of the loaded models and of
-//! the jobs in flight. The process's counts live in the node's atomics. No metric holds a text or a vector.
+//! the lag of its embedding in time and in documents, the tokens, passages and clipped texts it embedded and the
+//! documents left without a vector ([`teseladb_range::metrics::EmbedIndexSeries`]); by level, the time each text took;
+//! by core, the hits and the bytes of the cache of embedded queries; and for the process, the bytes of the loaded
+//! models and of the jobs in flight. The process's counts live in the node's atomics. No metric holds a text or a
+//! vector.
 //!
-//! Who feeds each count: the indexer of level 1 (026 T092, with `chunking` T132) the series of the indexes, the jobs'
-//! memory and the time of each text; the cache of embedded queries (T103) its hits and bytes; the loading of the
-//! models (T084, prepared `graph` models T313) the models' bytes; the inference threads (T316) and the provider's
-//! client (T187) the time of each text of levels 2 and 3. Until those land, every value is 0.
+//! Who feeds each count: the search indexes of the node the series of each index, which their segments count as
+//! their jobs embed and `teseladb_wire::commands::search_ops::embed_index_states` gathers with the lag of their last
+//! update; the indexer of level 1 (026 T092, with `chunking` T132) the jobs' memory and the time of each text; the
+//! cache of embedded queries (T103) its hits and bytes; the loading of the models (T084, prepared `graph` models T313)
+//! the models' bytes; the inference threads (T316) and the provider's client (T187) the time of each text of levels 2
+//! and 3. Until those land, their values are 0.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use teseladb_range::metrics::{EmbedIndexSeries, level_label};
+use teseladb_meta::catalog::Namespace;
+use teseladb_meta::tenants::{DEFAULT_TENANT, split_db};
+use teseladb_range::metrics::{EmbedIndexMetrics, EmbedIndexSeries, level_label};
 use teseladb_types::ModelLevel;
+use teseladb_wire::commands::search_ops::EmbedIndexState;
+
+/// The value of the label `reason` of `teseladb_embed_documents_failed_total` for a text the node's model gave no
+/// vector of (`contracts/options-metrics.md`).
+pub const FAILED_BY_MODEL: &str = "model";
 
 /// The levels, in the order of their label.
 const LEVELS: [ModelLevel; 3] = [ModelLevel::Static, ModelLevel::Encoder, ModelLevel::Provider];
@@ -164,6 +175,56 @@ pub fn set_model_bytes(bytes: u64) {
     MODEL_BYTES.store(bytes, Ordering::Relaxed);
 }
 
+/// The level of `model` for the label `level`: the one `levels`, the catalog of embedding models, gives it, and a
+/// provider's for a model the catalog lacks. Without the catalog, a name with `/` is a model of the cluster, taken as
+/// level 1, and any other a provider's.
+fn level_of(model: &str, levels: Option<&BTreeMap<String, ModelLevel>>) -> ModelLevel {
+    match levels {
+        Some(levels) => levels.get(model).copied().unwrap_or(ModelLevel::Provider),
+        None if model.contains('/') => ModelLevel::Static,
+        None => ModelLevel::Provider,
+    }
+}
+
+/// The series of the indexes whose embedding `states` holds (026 FR-045): each named by its collection's tenant
+/// (`tenant_name` of its number; empty for the default tenant), database without the tenant's prefix and name, as
+/// `collections` has them by number, with the level of its first model. An index whose collection is not in
+/// `collections` (dropped) or whose tenant has no name yet has no series.
+pub fn series_of(
+    states: &[EmbedIndexState],
+    collections: &BTreeMap<u32, Namespace>,
+    tenant_name: impl Fn(u32) -> Option<String>,
+    levels: Option<&BTreeMap<String, ModelLevel>>,
+) -> Vec<EmbedIndexSeries> {
+    states
+        .iter()
+        .filter_map(|s| {
+            let ns = collections.get(&s.collection)?;
+            let (tenant, db) = split_db(&ns.db);
+            let tenant = match tenant {
+                DEFAULT_TENANT => String::new(),
+                t => tenant_name(t)?,
+            };
+            let model = s.models.first().map_or("", String::as_str);
+            Some(EmbedIndexSeries {
+                tenant,
+                db: db.to_owned(),
+                coll: ns.coll.clone(),
+                index: s.index.clone(),
+                level: level_of(model, levels),
+                metrics: EmbedIndexMetrics {
+                    lag_ms: s.lag_ms,
+                    lag_documents: s.lag_documents,
+                    tokens: s.tally.tokens,
+                    passages: s.tally.passages,
+                    texts_clipped: s.tally.texts_clipped,
+                    documents_failed: s.tally.documents_failed,
+                },
+            })
+        })
+        .collect()
+}
+
 /// Writes the metrics of the embeddings in the exposition format of `/metrics`: the series of `indexes` (the lag of
 /// at most [`crate::archive_metrics::MOST_COLLECTIONS`], the most behind first, and the counts of all) and those of the
 /// first `cores` cores.
@@ -262,12 +323,19 @@ fn index_series(out: &mut String, indexes: &[EmbedIndexSeries]) {
             let _ = writeln!(out, "{name}{{{l},level=\"{level}\"}} {value}");
         }
     }
+    let name = "teseladb_embed_documents_failed_total";
+    let _ = writeln!(out, "# HELP {name} Documents of the index with a text that gave no vector.");
+    let _ = writeln!(out, "# TYPE {name} counter");
+    for (l, s) in &named {
+        let n = s.metrics.documents_failed;
+        let _ = writeln!(out, "{name}{{{l},reason=\"{FAILED_BY_MODEL}\"}} {n}");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use teseladb_range::metrics::EmbedIndexMetrics;
+    use teseladb_wire::commands::search_ops::EmbedTally;
 
     fn index(ns: &str, name: &str, level: ModelLevel, lag_ms: u64) -> EmbedIndexSeries {
         let (db, coll) = ns.split_once('.').expect("db.coll");
@@ -283,6 +351,7 @@ mod tests {
                 tokens: 1_200,
                 passages: 9,
                 texts_clipped: 2,
+                documents_failed: 3,
             },
         }
     }
@@ -304,6 +373,7 @@ mod tests {
             "teseladb_embed_tokens_total counter",
             "teseladb_embed_passages_total counter",
             "teseladb_embed_texts_clipped_total counter",
+            "teseladb_embed_documents_failed_total counter",
             "teseladb_embed_text_seconds histogram",
             "teseladb_embed_query_cache_hits_total counter",
             "teseladb_embed_query_cache_bytes gauge",
@@ -341,9 +411,100 @@ mod tests {
             format!("teseladb_embed_tokens_total{{{labels},level=\"1\"}} 1200"),
             format!("teseladb_embed_passages_total{{{labels},level=\"1\"}} 9"),
             format!("teseladb_embed_texts_clipped_total{{{labels},level=\"1\"}} 2"),
+            format!(
+                "teseladb_embed_documents_failed_total{{{labels},reason=\"{FAILED_BY_MODEL}\"}} 3"
+            ),
         ] {
             assert!(out.lines().any(|l| l == line), "{line} in {out}");
         }
+    }
+
+    /// What the search indexes of tenant `acme` (1), of the default tenant and of tenant 2, which has no name here,
+    /// embedded, and of an index whose collection the catalog no longer has.
+    fn states() -> Vec<EmbedIndexState> {
+        let state = |collection: u32, index: &str, model: &str| EmbedIndexState {
+            collection,
+            index: index.to_owned(),
+            models: vec![model.to_owned(), "other/model".to_owned()],
+            tally: EmbedTally { tokens: 40, passages: 4, texts_clipped: 1, documents_failed: 2 },
+            lag_ms: 250,
+            lag_documents: 6,
+        };
+        vec![
+            state(10, "semantic", teseladb_names::MODEL_STATIC_MULTILINGUAL_1),
+            state(11, "deep", teseladb_names::MODEL_ENCODER_EN_1),
+            state(12, "hosted", "hosted-lite"),
+            state(13, "lost", teseladb_names::MODEL_STATIC_EN_1),
+        ]
+    }
+
+    fn collections() -> BTreeMap<u32, Namespace> {
+        let ns = |db: String, coll: &str| Namespace { db, coll: coll.to_owned() };
+        let qualified = teseladb_meta::tenants::qualified_db;
+        BTreeMap::from([
+            (10, ns(qualified(1, "shop"), "items")),
+            (11, ns("app".to_owned(), "notes")),
+            (12, ns(qualified(2, "shop"), "items")),
+        ])
+    }
+
+    /// 026 FR-045: each index's series name its collection's tenant by name (empty for the default tenant),
+    /// database without the tenant's prefix and collection, with the level of its first model in the catalog of
+    /// embedding models (a model the catalog lacks is a provider's) and what its embedding did. An index whose
+    /// tenant has no name yet, or whose collection the catalog no longer has, has no series.
+    #[test]
+    fn each_index_takes_its_labels_from_the_catalog() {
+        let levels = BTreeMap::from([
+            (teseladb_names::MODEL_STATIC_MULTILINGUAL_1.to_owned(), ModelLevel::Static),
+            (teseladb_names::MODEL_ENCODER_EN_1.to_owned(), ModelLevel::Encoder),
+        ]);
+        let tenant_name = |t: u32| (t == 1).then(|| "acme".to_owned());
+        let all = series_of(&states(), &collections(), tenant_name, Some(&levels));
+        let metrics = EmbedIndexMetrics {
+            lag_ms: 250,
+            lag_documents: 6,
+            tokens: 40,
+            passages: 4,
+            texts_clipped: 1,
+            documents_failed: 2,
+        };
+        let series = |tenant: &str, db: &str, coll: &str, index: &str, level| EmbedIndexSeries {
+            tenant: tenant.to_owned(),
+            db: db.to_owned(),
+            coll: coll.to_owned(),
+            index: index.to_owned(),
+            level,
+            metrics,
+        };
+        assert_eq!(
+            all,
+            [
+                series("acme", "shop", "items", "semantic", ModelLevel::Static),
+                series("", "app", "notes", "deep", ModelLevel::Encoder),
+            ]
+        );
+        let out = rendered(1, &all);
+        let line = "teseladb_embed_tokens_total{tenant=\"acme\",db=\"shop\",coll=\"items\",index=\"semantic\",level=\"1\"} 40";
+        assert!(out.lines().any(|l| l == line), "{line} in {out}");
+    }
+
+    /// Without the catalog of embedding models, a model of the cluster (a name with `/`) is taken as level 1 and any
+    /// other as a provider's.
+    #[test]
+    fn without_the_catalog_the_level_comes_from_the_name() {
+        let names = |t: u32| Some(format!("t{t}"));
+        let all = series_of(&states(), &collections(), names, None);
+        let levels: Vec<(&str, ModelLevel)> =
+            all.iter().map(|s| (s.index.as_str(), s.level)).collect();
+        assert_eq!(
+            levels,
+            [
+                ("semantic", ModelLevel::Static),
+                ("deep", ModelLevel::Static),
+                ("hosted", ModelLevel::Provider)
+            ]
+        );
+        assert_eq!(all[2].tenant, "t2");
     }
 
     #[test]
