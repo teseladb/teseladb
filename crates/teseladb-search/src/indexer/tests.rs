@@ -377,6 +377,45 @@ fn reshaping_keeps_the_vectors_without_embedding_again() {
     }
 }
 
+/// 026 FR-035 (T098): the vectors of the automatic embedding fields go to the dumped segments, a passage per embedded
+/// value in the `passages` section of version 2, and come back when the segments are loaded, also after a split and a
+/// merge, without embedding again.
+#[test]
+fn dumped_segments_keep_the_embedded_vectors() {
+    use crate::segment::data::Passage;
+    use crate::segment::file::{Segment as File, VERSION};
+    let mut ix = Indexer::new(auto_definition());
+    let mut source = FakeSource::new(64);
+    let all: Vec<_> =
+        (0..8u8).map(|i| texts(i, format!("gato {i}"), format!("perro {i}"))).collect();
+    ix.apply_with(all, &mut source).expect("applied");
+    ix.apply_with([texts(8, 5, "raton")], &mut source).expect("applied");
+    let steps = source.steps();
+    let mark = Hlc { physical: 9, logical: 0 };
+    for cuts in [&[][..], &[3, 6][..], &[][..]] {
+        ix.reshape(&bounds(cuts)).expect("reshaped");
+        let files = ix.dump(mark);
+        let mut loaded = Indexer::load(auto_definition(), &files).expect("loaded");
+        for i in 0..8u8 {
+            assert_eq!(loaded.embedded_vector(&[i], "t"), Some(&want(&format!("gato {i}"))[..]));
+            assert_eq!(loaded.embedded_vector(&[i], "e"), Some(&want(&format!("perro {i}"))[..]));
+        }
+        assert_eq!(loaded.embedded_vector(&[8], "t"), None);
+        assert_eq!(loaded.embedded_vector(&[8], "e"), Some(&want("raton")[..]));
+        assert_eq!(loaded.passages_indexed(), ix.passages_indexed());
+        loaded.reshape(&bounds(&[])).expect("merged");
+        assert_eq!(loaded.embedded_vector(&[2], "t"), Some(&want("gato 2")[..]));
+        // One passage per embedded value: its document, ordinal 0 and the bytes of the whole text.
+        let first = File::open(&files[0].bytes).expect("a segment");
+        assert_eq!(first.version, VERSION);
+        let rows = first.passages("t").expect("passages of t");
+        assert_eq!(rows[0], Passage { doc: 0, ordinal: 0, start: 0, end: 6 });
+        assert!(rows.iter().all(|p| p.ordinal == 0), "{rows:?}");
+        assert_eq!(first.vectors("t").map(|g| g.vectors().len()), Some(rows.len()));
+    }
+    assert_eq!(source.steps(), steps);
+}
+
 /// 026 FR-045, FR-071: the index knows the passages it holds now, one per embedded field value until `chunking`: a new
 /// version or a deletion takes its document's away, and splitting and merging ranges keep the count.
 #[test]

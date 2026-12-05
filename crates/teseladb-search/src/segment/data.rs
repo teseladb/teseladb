@@ -65,8 +65,26 @@ pub struct SegmentData {
     pub geo: BTreeMap<String, Vec<Vec<u64>>>,
     /// The `storedSource` fields of each document (a BSON document), when the index keeps them.
     pub stored: Vec<Option<Vec<u8>>>,
-    /// Vector fields by path, each with its vector per document.
+    /// Vector fields by path, each with its vector per document; a field with passages has its
+    /// vector per passage instead, in the order of [`SegmentData::passages`].
     pub vectors: BTreeMap<String, VectorData>,
+    /// The passages of each automatic embedding field by path (026 FR-023, FR-035), by document
+    /// and ordinal: the nodes of its vectors.
+    pub passages: BTreeMap<String, Vec<Passage>>,
+}
+
+/// A passage of an automatic embedding field (026 FR-023): the part of the field's text whose
+/// vector the segment keeps. It has no key of its own; it lives as long as its document's row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Passage {
+    /// Document number within the segment.
+    pub doc: u32,
+    /// Its place among the passages of the field in that document, from 0.
+    pub ordinal: u32,
+    /// Byte offset of its start in the field's text, at a character boundary.
+    pub start: u32,
+    /// Byte offset past its end.
+    pub end: u32,
 }
 
 /// A vector field of a segment: its definition and each document's vector.
@@ -100,6 +118,7 @@ impl SegmentData {
             geo: BTreeMap::new(),
             stored: Vec::new(),
             vectors: BTreeMap::new(),
+            passages: BTreeMap::new(),
         }
     }
 

@@ -598,6 +598,66 @@ fn reshaping_keeps_the_vectors_without_embedding_again() {
     assert!(found[1..].iter().all(|(_, score)| *score < 1.0), "{found:?}");
 }
 
+/// 026 FR-035 (T098): the embedded vectors go to the dumped segments, a passage per embedded text, and come back when
+/// the segments are loaded, after a split and a merge too, without embedding again; the `vector` field is read again
+/// from the documents. The loaded index finds what the one dumped finds.
+#[test]
+fn dumped_segments_keep_the_embedded_vectors() {
+    use crate::segment::file::Segment as File;
+    let mut ix = VectorIndexer::new(auto_definition());
+    let mut source = FakeSource::new(64);
+    let texts: Vec<String> = (0..40).map(|i| format!("texto {i} palabra{}", i % 7)).collect();
+    let docs = texts.iter().enumerate().map(|(i, t)| {
+        let doc = Document::new().with("_id", i as i32).with("body", t.as_str());
+        let v = if i % 2 == 0 { floats(&[1.0, i as f64, 0.0]) } else { Value::Null };
+        (vec![i as u8], Some(doc.with("v", v)))
+    });
+    ix.apply_with(docs, &mut source);
+    ix.apply_with([body(40, 7)], &mut source);
+    ix.apply_with((0..5).map(|i| (vec![i as u8], None)), &mut source);
+    let steps = source.steps();
+    let mark = teseladb_keys::Hlc { physical: 3, logical: 1 };
+    let near_v = |ix: &VectorIndexer| {
+        let d = Document::new()
+            .with("index", "ve")
+            .with("path", "v")
+            .with("queryVector", floats(&[1.0, 0.2, 0.1]))
+            .with("exact", true)
+            .with("limit", 50);
+        ids(ix, &VectorQuery::parse(&d).expect("valid"))
+    };
+    for cuts in [&[][..], &[20, 30][..], &[][..]] {
+        let bounds: Vec<(Vec<u8>, Vec<u8>)> = match cuts {
+            [] => Vec::new(),
+            _ => vec![(Vec::new(), vec![20]), (vec![20], vec![30]), (vec![30], Vec::new())],
+        };
+        ix.reshape(&bounds);
+        let files = ix.dump(mark);
+        assert_eq!(files.len(), ix.segments());
+        assert!(files.iter().all(|f| VectorIndexer::applied_of(&f.bytes) == Ok(mark)));
+        let loaded = VectorIndexer::load(auto_definition(), &files).expect("loaded");
+        assert_eq!((loaded.len(), loaded.passages_indexed()), (ix.len(), ix.passages_indexed()));
+        for (i, t) in texts.iter().enumerate().skip(5) {
+            let want = fake_vector(t, AUTO_DIMS as usize);
+            assert_eq!(loaded.vector(&[i as u8], "body"), Some(&want[..]), "{i}");
+        }
+        assert_eq!(loaded.vector(&[40], "body"), None);
+        assert_eq!(run(&loaded, &text_query(&texts[33])), run(&ix, &text_query(&texts[33])));
+        assert_eq!(near_v(&loaded), near_v(&ix));
+        // The passages of `body`: one a document with a vector, in key order.
+        let first = File::open(&files[0].bytes).expect("a segment");
+        let rows = first.passages("body").expect("passages of body");
+        assert_eq!((rows[0].doc, rows[0].ordinal, rows[0].start), (0, 0, 0));
+        assert_eq!(rows[0].end as usize, texts[5].len());
+    }
+    assert_eq!(source.steps(), steps);
+    // Files whose ranges do not follow each other do not load.
+    ix.reshape(&[(Vec::new(), vec![20]), (vec![20], Vec::new())]);
+    let mut files = ix.dump(mark);
+    files.reverse();
+    assert!(VectorIndexer::load(auto_definition(), &files).is_err());
+}
+
 /// 026 FR-047 (T091): an index without an automatic embedding field creates no job and takes no
 /// step, and indexes as it did.
 #[test]

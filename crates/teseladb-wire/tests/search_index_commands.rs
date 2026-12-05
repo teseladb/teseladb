@@ -1913,6 +1913,57 @@ fn the_documents_of_an_auto_embed_index_are_embedded_with_its_pins() {
     );
 }
 
+/// 026 FR-035 (T098): the segment files of a `vectorSearch` index with automatic embedding fields carry the embedded
+/// vectors. A replica that receives them, or a node that reads them back after a restart, serves the same answer
+/// without asking for an embedder, even with none; a `vectorSearch` index that embeds nothing still ships no file.
+#[test]
+fn the_segments_of_an_auto_embed_index_carry_their_vectors() {
+    use teseladb_wire::commands::lock;
+    use teseladb_wire::commands::search_ops::SearchIndexes;
+    let mut m = with_pins(false);
+    m.embeds_documents = true;
+    let mut query = vec![0.0f32; 64];
+    (query[0], query[common::KEYWORDS.len()]) = (1.0, 0.1);
+    m.embed_answer = Some((query, 0));
+    let field = auto_embed_field("t", MODEL_STATIC_MULTILINGUAL_1)
+        .with("numDimensions", 64)
+        .with("similarity", "cosine");
+    let made = create(&mut m, "c", vec![vector_index("ae", vec![field])]);
+    let id = id_bytes(&id_of(&made, 0));
+    insert(
+        &mut m,
+        vec![
+            doc(&[("_id", 11.into()), ("t", "gato gato".into())]),
+            doc(&[("_id", 12.into()), ("t", "perro".into())]),
+            doc(&[("_id", 13.into()), ("t", "pez gato perro".into())]),
+        ],
+    );
+    let spec = text_search("t", Document::new().with("text", "gato"));
+    let pipeline = vec![Document::new().with("$vectorSearch", spec)];
+    let before = batch(&agg(&mut m, "c".into(), pipeline.clone()));
+    assert_eq!(before.len(), 4, "{before:?}");
+    let shipped = lock(&m.shared).search.ship(&id).expect("the index ships its segments");
+    let carried = lock(&m.shared).search.ship_over(&[(Vec::new(), Vec::new())]);
+    assert_eq!(carried, vec![shipped.encode(&id)]);
+    // A node without an embedder that takes the files serves the same answer and embeds nothing.
+    m.embeds_documents = false;
+    let asked = m.embed_documents_asked.len();
+    let mut fresh = SearchIndexes::default();
+    assert!(fresh.restore(&carried[0]));
+    lock(&m.shared).search = fresh;
+    assert_eq!(batch(&agg(&mut m, "c".into(), pipeline)), before);
+    assert_eq!(m.embed_documents_asked.len(), asked, "the vectors came with the files");
+    // A `vectorSearch` index without automatic embedding fields is built from the documents.
+    let vector = Document::new()
+        .with("type", "vector")
+        .with("path", "v")
+        .with("numDimensions", 2)
+        .with("similarity", "euclidean");
+    let plain = id_bytes(&id_of(&create(&mut m, "c", vec![vector_index("ve", vec![vector])]), 0));
+    batch(&search(&mut m, "c", "$vectorSearch", vector_query("ve", &[1.0, 0.0])));
+    assert!(lock(&m.shared).search.ship(&plain).is_none());
+}
+
 /// The catalog entry of `name` that [`pin_of`] pins with `seed`, of `level`.
 fn model_entry(
     name: &str,

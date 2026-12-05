@@ -1,4 +1,4 @@
-//! The segment file, version 1 (`segment-format.md`).
+//! The segment file, version 2 (`segment-format.md`); version 1 is still read.
 //!
 //! - Header: the magic `TSLSEG01`, the version, the range, the analyzer version and the index
 //!   name, padded to 4 KiB.
@@ -21,6 +21,12 @@
 //! per document the indexed version's timestamp and its key; columns, geographic cells and
 //! `storedSource` are per-document tables. A vector field's section is its HNSW graph with the
 //! vectors ([`Hnsw::encode`]), built when the segment is written.
+//!
+//! Version 2 adds the `passages` section of each automatic embedding field (026 FR-023, FR-035):
+//! [`PASSAGE_BYTES`] per passage, by document and ordinal, the document number, the ordinal, and
+//! the start and end offsets in bytes of its text, four little-endian `u32`. The field's vector
+//! section (same name) has one node per passage, in that order. A version 1 segment has no such
+//! section and reads as before.
 
 use std::collections::BTreeMap;
 
@@ -30,7 +36,7 @@ use teseladb_keys::Hlc;
 use teseladb_types::GroupId;
 
 use crate::query::bm25::TermScorer;
-use crate::segment::data::{DocEntry, FieldData, SegmentData, VectorData};
+use crate::segment::data::{DocEntry, FieldData, Passage, SegmentData, VectorData};
 use crate::segment::fst::{Builder, Fst};
 use crate::segment::hnsw::{DEFAULT_M, Hnsw};
 use crate::segment::postings::{self, DiskCursor};
@@ -39,8 +45,12 @@ use crate::segment::{Corrupt, norms, varint};
 
 /// Magic bytes at the start of a segment.
 pub const MAGIC: &[u8; 8] = b"TSLSEG01";
-/// Format version.
-pub const VERSION: u32 = 1;
+/// Format version written.
+pub const VERSION: u32 = 2;
+/// The oldest format version read: segments without `passages` sections.
+pub const OLDEST_VERSION: u32 = 1;
+/// Bytes of a passage in a `passages` section.
+pub const PASSAGE_BYTES: usize = 16;
 /// Section alignment.
 pub const ALIGN: usize = 4096;
 /// Bytes reserved before each section's payload for the nonce and tag of the encryption.
@@ -58,14 +68,59 @@ enum Kind {
     Geo = 4,
     Stored = 5,
     Hnsw = 6,
+    Passages = 7,
 }
 
 impl Kind {
     fn from_byte(b: u8) -> Option<Kind> {
-        [Kind::Docmap, Kind::Field, Kind::Column, Kind::Geo, Kind::Stored, Kind::Hnsw]
-            .into_iter()
-            .find(|k| *k as u8 == b)
+        let all = [
+            Kind::Docmap,
+            Kind::Field,
+            Kind::Column,
+            Kind::Geo,
+            Kind::Stored,
+            Kind::Hnsw,
+            Kind::Passages,
+        ];
+        all.into_iter().find(|k| *k as u8 == b)
     }
+}
+
+/// The bytes of a `passages` section.
+fn encode_passages(rows: &[Passage]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rows.len() * PASSAGE_BYTES);
+    for p in rows {
+        for v in [p.doc, p.ordinal, p.start, p.end] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// The passages of a `passages` section of a segment of `docs` documents: whole rows, documents
+/// of the segment, in order of document and ordinal, and each end at or past its start.
+fn decode_passages(payload: &[u8], docs: usize) -> Result<Vec<Passage>, Corrupt> {
+    let (rows, rest) = payload.as_chunks::<PASSAGE_BYTES>();
+    if !rest.is_empty() {
+        return Err(Corrupt("segment: passages length"));
+    }
+    let word = |r: &[u8; PASSAGE_BYTES], i: usize| {
+        u32::from_le_bytes(r[i * 4..i * 4 + 4].try_into().expect("4 bytes"))
+    };
+    let out: Vec<Passage> = rows
+        .iter()
+        .map(|r| Passage {
+            doc: word(r, 0),
+            ordinal: word(r, 1),
+            start: word(r, 2),
+            end: word(r, 3),
+        })
+        .collect();
+    let in_order = out.windows(2).all(|w| (w[0].doc, w[0].ordinal) < (w[1].doc, w[1].ordinal));
+    if !in_order || out.iter().any(|p| p.doc as usize >= docs || p.end < p.start) {
+        return Err(Corrupt("segment: passage"));
+    }
+    Ok(out)
 }
 
 /// A section: its kind, its name and its payload.
@@ -183,9 +238,15 @@ fn parts(data: &SegmentData) -> (Vec<u8>, Vec<Section>, u64, Hlc, Hlc) {
         sections.push((Kind::Geo as u8, name.clone(), geo));
     }
     for (name, v) in &data.vectors {
-        assert_eq!(v.values.len(), n, "one vector entry per document");
+        // The vectors of an automatic embedding field are its passages' (026 FR-035).
+        let nodes = data.passages.get(name).map_or(n, Vec::len);
+        assert_eq!(v.values.len(), nodes, "one vector entry per document or passage");
         let graph = Hnsw::build(v.dims, v.similarity, v.quantization, DEFAULT_M, v.values.clone());
         sections.push((Kind::Hnsw as u8, name.clone(), graph.encode()));
+    }
+    for (name, rows) in &data.passages {
+        assert!(data.vectors.contains_key(name), "passages with their vectors");
+        sections.push((Kind::Passages as u8, name.clone(), encode_passages(rows)));
     }
     let stored = tabled(data.stored.iter().map(|s| s.as_deref()));
     sections.push((Kind::Stored as u8, String::new(), stored));
@@ -389,6 +450,8 @@ impl<'a> FieldReader<'a> {
 /// An open segment.
 #[derive(Clone, Debug)]
 pub struct Segment<'a> {
+    /// Format version it was written with.
+    pub version: u32,
     /// Range.
     pub range: GroupId,
     /// Index name.
@@ -405,6 +468,7 @@ pub struct Segment<'a> {
     columns: BTreeMap<String, Table<'a>>,
     geo: BTreeMap<String, Table<'a>>,
     hnsw: BTreeMap<String, &'a [u8]>,
+    passages: BTreeMap<String, Vec<Passage>>,
 }
 
 struct Cur<'a> {
@@ -465,13 +529,16 @@ impl<'a> Segment<'a> {
             return Err(Corrupt("segment: checksum"));
         }
         let mut h = Cur { b: &bytes[..header_len], pos: 0 };
-        if h.take(8)? != MAGIC || h.u32()? != VERSION {
+        let magic = h.take(8)?;
+        let version = h.u32()?;
+        if magic != MAGIC || !(OLDEST_VERSION..=VERSION).contains(&version) {
             return Err(Corrupt("segment: magic or version"));
         }
         let range = GroupId(h.u64()?);
         let analyzer_version = h.u32()?;
         let index = h.name()?;
         let mut seg = Segment {
+            version,
             range,
             index,
             analyzer_version,
@@ -483,6 +550,7 @@ impl<'a> Segment<'a> {
             columns: BTreeMap::new(),
             geo: BTreeMap::new(),
             hnsw: BTreeMap::new(),
+            passages: BTreeMap::new(),
         };
         let mut t = Cur { b: table_bytes, pos: 0 };
         let count = varint::get(table_bytes, &mut t.pos).ok_or(Corrupt("segment: table"))?;
@@ -535,6 +603,14 @@ impl<'a> Segment<'a> {
         if seg.stored.len() != n {
             return Err(Corrupt("segment: stored count"));
         }
+        for (kind, name, payload) in &sections {
+            if *kind == Kind::Passages {
+                if seg.version < 2 {
+                    return Err(Corrupt("segment: passages before version 2"));
+                }
+                seg.passages.insert(name.clone(), decode_passages(payload, n)?);
+            }
+        }
         for (kind, name, payload) in sections {
             match kind {
                 Kind::Field => {
@@ -554,13 +630,17 @@ impl<'a> Segment<'a> {
                     map.insert(name, t);
                 }
                 Kind::Hnsw => {
-                    if Hnsw::decode(payload)?.vectors().len() != n {
+                    let nodes = seg.passages.get(&name).map_or(n, Vec::len);
+                    if Hnsw::decode(payload)?.vectors().len() != nodes {
                         return Err(Corrupt("segment: vector count"));
                     }
                     seg.hnsw.insert(name, payload);
                 }
-                Kind::Docmap | Kind::Stored => {}
+                Kind::Docmap | Kind::Stored | Kind::Passages => {}
             }
+        }
+        if seg.passages.keys().any(|name| !seg.hnsw.contains_key(name)) {
+            return Err(Corrupt("segment: passages without vectors"));
         }
         Ok(seg)
     }
@@ -597,6 +677,12 @@ impl<'a> Segment<'a> {
     /// The HNSW graph of the vector field at `path`.
     pub fn vectors(&self, path: &str) -> Option<Hnsw> {
         self.hnsw.get(path).and_then(|p| Hnsw::decode(p).ok())
+    }
+
+    /// The passages of the automatic embedding field at `path`, the nodes of its vectors (026
+    /// FR-035); none in a version 1 segment.
+    pub fn passages(&self, path: &str) -> Option<&[Passage]> {
+        self.passages.get(path).map(Vec::as_slice)
     }
 
     /// The `storedSource` of `doc`.
@@ -638,6 +724,7 @@ impl<'a> Segment<'a> {
                 },
             );
         }
+        data.passages = self.passages.clone();
         Ok(data)
     }
 }
@@ -889,19 +976,130 @@ mod tests {
         );
     }
 
-    fn header() -> Vec<u8> {
+    fn header_of(version: u32) -> Vec<u8> {
         let mut h = MAGIC.to_vec();
-        h.extend_from_slice(&VERSION.to_le_bytes());
+        h.extend_from_slice(&version.to_le_bytes());
         h.extend_from_slice(&[0; 12]);
         h.push(0);
         h
     }
 
     fn file(sections: &[(u8, &str, Vec<u8>)]) -> Vec<u8> {
+        file_of(VERSION, sections)
+    }
+
+    fn file_of(version: u32, sections: &[(u8, &str, Vec<u8>)]) -> Vec<u8> {
         let owned: Vec<_> =
             sections.iter().map(|(k, n, p)| (*k, n.to_string(), p.clone())).collect();
         let zero = Hlc { physical: 0, logical: 0 };
-        assemble(header(), &owned, 0, zero, zero, None)
+        assemble(header_of(version), &owned, 0, zero, zero, None)
+    }
+
+    /// `sample` with the passages of an automatic embedding field `e`: two passages of document
+    /// 1, one of document 3, each with its vector.
+    fn with_passages(docs: u32) -> SegmentData {
+        let mut data = sample(11, docs);
+        let rows = vec![
+            Passage { doc: 1, ordinal: 0, start: 0, end: 5 },
+            Passage { doc: 1, ordinal: 1, start: 5, end: 9 },
+            Passage { doc: 3, ordinal: 0, start: 0, end: 12 },
+        ];
+        let values = (0..3).map(|i| Some(vec![i as f32, 1.0, 0.5])).collect();
+        let (similarity, quantization) =
+            (crate::vector::Similarity::Cosine, crate::vector::Quantization::None);
+        data.vectors
+            .insert("e".to_owned(), VectorData { dims: 3, similarity, quantization, values });
+        data.passages.insert("e".to_owned(), rows);
+        data
+    }
+
+    /// 026 FR-035 (T098): version 2 writes the passages of an automatic embedding field with a
+    /// node of its vectors per passage, and reads them back; a version 1 segment, without such
+    /// sections, still reads.
+    #[test]
+    fn passages_round_trip_and_version_1_still_reads() {
+        let data = with_passages(5);
+        let bytes = build(&data);
+        let seg = Segment::open(&bytes).expect("valid");
+        assert_eq!(seg.version, VERSION);
+        assert_eq!(seg.passages("e"), Some(&data.passages["e"][..]));
+        assert_eq!(seg.vectors("e").map(|g| g.vectors().len()), Some(3));
+        assert_eq!(seg.to_data(), Ok(data.clone()));
+        assert_eq!(seg.passages("body"), None);
+        // Sealed too.
+        let fill = |b: &mut [u8]| {
+            b.fill(2);
+            Ok(())
+        };
+        let mode = teseladb_crypto::at_rest::CipherMode::Gcm;
+        let ring = KeyRing::new(&[4; 32], mode, fill, "test");
+        let sealed = build_sealed(&data, &ring).expect("sealed");
+        let opened = open_sealed(&sealed, Some(&ring)).expect("opened");
+        assert_eq!(Segment::open(&opened).expect("valid").to_data(), Ok(data));
+        // A version 1 segment.
+        let doc = [0_u8; 12];
+        let docmap = (Kind::Docmap as u8, "", table_of(&[Some(&doc)]));
+        let stored = (Kind::Stored as u8, "", table_of(&[None]));
+        let old = file_of(OLDEST_VERSION, &[docmap, stored]);
+        let seg = Segment::open(&old).expect("version 1 reads");
+        assert_eq!((seg.version, seg.docs(), seg.passages("e")), (1, 1, None));
+    }
+
+    /// 026 FR-035 (T098): a `passages` section is checked as it is read.
+    #[test]
+    fn damaged_passages_are_caught() {
+        let doc = [0_u8; 12];
+        let docmap = (Kind::Docmap as u8, "", table_of(&[Some(&doc), Some(&doc)]));
+        let stored = (Kind::Stored as u8, "", table_of(&[None, None]));
+        let graph = |n: usize| {
+            let values = (0..n).map(|i| Some(vec![i as f32, 1.0])).collect();
+            let (s, q) = (crate::vector::Similarity::Cosine, crate::vector::Quantization::None);
+            (Kind::Hnsw as u8, "e", Hnsw::build(2, s, q, DEFAULT_M, values).encode())
+        };
+        let rows = |r: &[Passage]| (Kind::Passages as u8, "e", encode_passages(r));
+        let p = |doc, ordinal, start, end| Passage { doc, ordinal, start, end };
+        let err = |version: u32, sections: Vec<(u8, &str, Vec<u8>)>| {
+            Segment::open(&file_of(version, &sections)).unwrap_err().0
+        };
+        let base = || vec![docmap.clone(), stored.clone()];
+        let good = [p(0, 0, 0, 3), p(1, 0, 0, 2)];
+        let ok = file(&[base(), vec![graph(2), rows(&good)]].concat());
+        assert_eq!(Segment::open(&ok).expect("valid").passages("e"), Some(&good[..]));
+        let cases: [(&[Passage], &str); 4] = [
+            (&[p(0, 0, 0, 3), p(2, 0, 0, 2)], "segment: passage"),
+            (&[p(1, 0, 0, 3), p(0, 0, 0, 2)], "segment: passage"),
+            (&[p(0, 0, 0, 3), p(0, 0, 4, 2)], "segment: passage"),
+            (&[p(0, 1, 0, 3), p(0, 0, 0, 2)], "segment: passage"),
+        ];
+        for (r, what) in cases {
+            assert_eq!(err(VERSION, [base(), vec![graph(2), rows(r)]].concat()), what, "{r:?}");
+        }
+        let mut cut = rows(&good);
+        cut.2.pop();
+        assert_eq!(
+            err(VERSION, [base(), vec![graph(2), cut]].concat()),
+            "segment: passages length"
+        );
+        assert_eq!(
+            err(VERSION, [base(), vec![graph(3), rows(&good)]].concat()),
+            "segment: vector count"
+        );
+        assert_eq!(
+            err(VERSION, [base(), vec![rows(&good)]].concat()),
+            "segment: passages without vectors"
+        );
+        assert_eq!(
+            err(OLDEST_VERSION, [base(), vec![graph(2), rows(&good)]].concat()),
+            "segment: passages before version 2"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "one vector entry per document or passage")]
+    fn passages_without_a_vector_each_are_a_bug() {
+        let mut data = with_passages(5);
+        data.vectors.get_mut("e").unwrap().values.pop();
+        build(&data);
     }
 
     fn table_of(entries: &[Option<&[u8]>]) -> Vec<u8> {
@@ -941,10 +1139,12 @@ mod tests {
             "segment: short"
         );
         // Version, misplaced sections and trailing table bytes behind a valid checksum.
-        let mut version = ok.clone();
-        version[8] = 2;
-        reseal(&mut version);
-        assert_eq!(Segment::open(&version).unwrap_err().0, "segment: magic or version");
+        for v in [0, VERSION as u8 + 1] {
+            let mut version = ok.clone();
+            version[8] = v;
+            reseal(&mut version);
+            assert_eq!(Segment::open(&version).unwrap_err().0, "segment: magic or version");
+        }
         let start = ok.len() - FOOTER;
         let to = u64::from_le_bytes(ok[start + 72..start + 80].try_into().unwrap()) as usize;
         let first_offset = to + 1 + 1 + 1;

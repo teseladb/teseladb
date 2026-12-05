@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use teseladb_keys::Hlc;
 
-use crate::segment::data::{FieldData, SegmentData, VectorData};
+use crate::segment::data::{FieldData, Passage, SegmentData, VectorData};
 use crate::segment::manifest::ModelPin;
 
 /// Why segments do not merge.
@@ -76,6 +76,14 @@ pub fn merge(
     );
     let mut out = SegmentData::new(first.range, &first.index, first.analyzer_version);
     out.applied_index = inputs.iter().map(|(s, _, _)| s.applied_index).max().unwrap_or(0);
+    // The fields whose vectors are by passage in some input are by passage in the merged segment.
+    let by_passage: Vec<&String> = {
+        let mut names: Vec<&String> =
+            inputs.iter().flat_map(|(s, _, _)| s.passages.keys()).collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    };
     let mut deletes = BTreeMap::new();
     for (seg, dels, _) in inputs {
         // New number of each kept document.
@@ -121,7 +129,22 @@ pub fn merge(
             let g = out.geo.entry(name.clone()).or_insert_with(|| vec![Vec::new(); base]);
             g.extend(kept.iter().map(|&d| cells[d].clone()));
         }
-        for (name, v) in &seg.vectors {
+        for (name, v) in seg.vectors.iter().filter(|(n, _)| by_passage.contains(n)) {
+            let o = out.vectors.entry(name.clone()).or_insert_with(|| VectorData {
+                dims: v.dims,
+                similarity: v.similarity,
+                quantization: v.quantization,
+                values: Vec::new(),
+            });
+            let rows = out.passages.entry(name.clone()).or_default();
+            for (row, vector) in passages_of(seg, name, v) {
+                if let Some(doc) = renumber[row.doc as usize] {
+                    rows.push(Passage { doc, ..row });
+                    o.values.push(vector.clone());
+                }
+            }
+        }
+        for (name, v) in seg.vectors.iter().filter(|(n, _)| !by_passage.contains(n)) {
             let o = out.vectors.entry(name.clone()).or_insert_with(|| VectorData {
                 dims: v.dims,
                 similarity: v.similarity,
@@ -141,14 +164,34 @@ pub fn merge(
         for g in out.geo.values_mut() {
             g.resize(total, Vec::new());
         }
-        for v in out.vectors.values_mut() {
-            v.values.resize(total, None);
+        for (name, v) in out.vectors.iter_mut() {
+            if !by_passage.contains(&name) {
+                v.values.resize(total, None);
+            }
         }
     }
     for f in out.fields.values_mut() {
         f.terms.retain(|_, list| !list.is_empty());
     }
     Ok((out, deletes, model.clone()))
+}
+
+/// The passages of field `name` of `seg` with their vectors `v`: its `passages` section, or, in
+/// a segment without one, a passage for each document with a vector, as a version 1 segment reads
+/// (026 FR-035), with no offsets.
+fn passages_of<'a>(
+    seg: &'a SegmentData,
+    name: &str,
+    v: &'a VectorData,
+) -> Vec<(Passage, &'a Option<Vec<f32>>)> {
+    match seg.passages.get(name) {
+        Some(rows) => rows.iter().copied().zip(&v.values).collect(),
+        None => (0..)
+            .zip(&v.values)
+            .filter(|(_, vector)| vector.is_some())
+            .map(|(doc, vector)| (Passage { doc, ..Passage::default() }, vector))
+            .collect(),
+    }
 }
 
 #[cfg(test)]
@@ -262,6 +305,52 @@ mod tests {
         // The merged data writes a valid segment that reads back the same.
         let bytes = build(&m);
         assert_eq!(Segment::open(&bytes).expect("valid").to_data(), Ok(m));
+    }
+
+    /// `seg` with the passages of field `e`: two of each document, each with its vector.
+    fn with_passages(prefix: &str, docs: u32) -> SegmentData {
+        let mut s = seg(prefix, docs, "c");
+        let rows: Vec<Passage> = (0..docs)
+            .flat_map(|doc| {
+                (0..2).map(move |ordinal| Passage { doc, ordinal, start: ordinal, end: 9 })
+            })
+            .collect();
+        let values = rows.iter().map(|p| Some(vec![p.doc as f32, p.ordinal as f32])).collect();
+        let (similarity, quantization) =
+            (crate::vector::Similarity::Euclidean, crate::vector::Quantization::None);
+        s.vectors.insert("e".into(), VectorData { dims: 2, similarity, quantization, values });
+        s.passages.insert("e".into(), rows);
+        s
+    }
+
+    /// 026 FR-035 (T098): a merge keeps the passages of the documents it keeps, renumbered, with
+    /// their vectors and without embedding again; a segment without passages for the field gives
+    /// one per document with a vector.
+    #[test]
+    fn merge_keeps_the_passages_of_the_kept_documents() {
+        let a = with_passages("a", 3);
+        let b = with_passages("b", 2);
+        let dels_a = BTreeMap::from([(1, ts(1))]);
+        let (m, _, _) =
+            merge(&[(a, dels_a, None), (b, BTreeMap::new(), None)], ts(5)).expect("merged");
+        let got: Vec<(u32, u32)> = m.passages["e"].iter().map(|p| (p.doc, p.ordinal)).collect();
+        assert_eq!(got, [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1), (3, 0), (3, 1)]);
+        let firsts: Vec<f32> =
+            m.vectors["e"].values.iter().map(|v| v.as_ref().unwrap()[0]).collect();
+        assert_eq!(firsts, [0.0, 0.0, 2.0, 2.0, 0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(Segment::open(&build(&m)).expect("valid").to_data(), Ok(m));
+        // With a segment of a vector per document for the field.
+        let mut old = seg("o", 3, "c");
+        let values = vec![Some(vec![7.0, 7.0]), None, Some(vec![8.0, 8.0])];
+        let (similarity, quantization) =
+            (crate::vector::Similarity::Euclidean, crate::vector::Quantization::None);
+        old.vectors.insert("e".into(), VectorData { dims: 2, similarity, quantization, values });
+        let inputs = [(old, BTreeMap::new(), None), (with_passages("b", 1), BTreeMap::new(), None)];
+        let (m, _, _) = merge(&inputs, ts(0)).expect("merged");
+        let got: Vec<(u32, u32)> = m.passages["e"].iter().map(|p| (p.doc, p.ordinal)).collect();
+        assert_eq!(got, [(0, 0), (2, 0), (3, 0), (3, 1)]);
+        assert_eq!(m.vectors["e"].values.len(), 4);
+        assert_eq!(Segment::open(&build(&m)).expect("valid").to_data(), Ok(m));
     }
 
     #[test]

@@ -302,6 +302,22 @@ impl Built {
             failure: None,
         }
     }
+
+    /// These segments as files covering the versions up to their mark (FR-012): `None` for an
+    /// index on a view, and for a `vectorSearch` index without automatic embedding fields, which a
+    /// replica builds from the documents. Those of a `vectorSearch` index carry their embedded
+    /// vectors (026 FR-035), which nobody embeds again.
+    fn shipped(&self) -> Option<Shipped> {
+        if self.view.is_some() {
+            return None;
+        }
+        let files = match &self.indexer {
+            Segments::Search(ix) => ix.dump(self.applied),
+            Segments::Vector(ix) if self.embeds => ix.dump(self.applied),
+            Segments::Vector(_) => return None,
+        };
+        Some(Shipped { collection: self.collection, version: self.version, files })
+    }
 }
 
 /// Changed documents after which the segments of an index are written again to their file.
@@ -550,18 +566,11 @@ impl SearchIndexes {
     }
 
     /// The segment files of index `id` as this node built them, covering the versions up to
-    /// the mark it applied (FR-012): `None` for an index it has not built, a `vectorSearch`
-    /// index or one on a view, which a replica builds from the documents.
+    /// the mark it applied (FR-012): `None` for an index it has not built, one on a view or a
+    /// `vectorSearch` index without automatic embedding fields, which a replica builds from the
+    /// documents (see [`Built::shipped`]).
     pub fn ship(&self, id: &[u8; 12]) -> Option<Shipped> {
-        let b = self.built.get(id)?;
-        match &b.indexer {
-            Segments::Search(ix) if b.view.is_none() => Some(Shipped {
-                collection: b.collection,
-                version: b.version,
-                files: ix.dump(b.applied),
-            }),
-            _ => None,
-        }
+        self.built.get(id)?.shipped()
     }
 
     /// Keeps the segment files of index `id` that arrived with a range's SST files, to serve
@@ -605,11 +614,12 @@ impl Shipped {
 /// version and other analyzers did not make them, with the mark they cover.
 fn from_received(shipped: Shipped, entry: &SearchIndexEntry) -> Option<(Segments, Hlc)> {
     // Index ids are never reused, so the files of `entry` are of its collection; only a node
-    // that builds a `search` index without a view ships its files.
+    // that builds an index without a view ships its files, and a `vectorSearch` index only with
+    // automatic embedding fields, whose vectors come back without embedding again (026 FR-035).
     if shipped.version != entry.version {
         return None;
     }
-    let definition = search_definition(&split_definition(&entry.definition).ok()?.0).ok()?;
+    let raw = split_definition(&entry.definition).ok()?.0;
     let applied = shipped
         .files
         .iter()
@@ -617,8 +627,17 @@ fn from_received(shipped: Shipped, entry: &SearchIndexEntry) -> Option<(Segments
         .min()
         .flatten()
         .unwrap_or(Hlc { physical: 0, logical: 0 });
-    let ix = Indexer::load(definition, &shipped.files).ok()?;
-    Some((Segments::Search(Box::new(ix)), applied))
+    let segments = match entry.kind {
+        SearchIndexKind::Search => {
+            let definition = search_definition(&raw).ok()?;
+            Segments::Search(Box::new(Indexer::load(definition, &shipped.files).ok()?))
+        }
+        SearchIndexKind::VectorSearch => {
+            let definition = VectorDefinition::read(&raw).ok()?;
+            Segments::Vector(VectorIndexer::load(definition, &shipped.files).ok()?)
+        }
+    };
+    Some((segments, applied))
 }
 
 /// A query error of the reference search server: its message with code 8.

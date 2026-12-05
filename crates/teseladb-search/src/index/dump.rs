@@ -9,6 +9,10 @@
 //! the number of tokens of each document with the field (stacked tokens included, the mean length
 //! comes from them) and, in the first document, the field's query analyzer. The stored documents
 //! go in `storedSource`'s table. The applied mark goes in the index name, `@physical.logical`.
+//!
+//! The vectors of the automatic embedding fields (026 FR-035) go in a `passages` section per field, a passage per
+//! document with a vector until `chunking`, beside the field's vector section, and come back on load without
+//! embedding again.
 
 use std::collections::BTreeMap;
 
@@ -20,9 +24,15 @@ use super::table::TermTable;
 use super::{MemIndex, TextField};
 use crate::analysis::ANALYZERS_VERSION;
 use crate::definition::Definition;
+use crate::embed_source::text_of;
+use crate::indexer::embedded_fields;
+use crate::query::search::value_at;
 use crate::segment::Corrupt;
-use crate::segment::data::{DocEntry, FieldData, Occurrence, PostingEntry, SegmentData};
+use crate::segment::data::{
+    DocEntry, FieldData, Occurrence, Passage, PostingEntry, SegmentData, VectorData,
+};
 use crate::segment::file::{self, Segment};
+use crate::vector_indexer::auto_space;
 
 /// Prefix of the column with each document's number of tokens in a field.
 const TOKENS: &str = "\0tokens\0";
@@ -47,7 +57,7 @@ impl From<Corrupt> for DumpError {
 }
 
 /// The index name that carries `mark`.
-fn mark_name(mark: Hlc) -> String {
+pub(crate) fn mark_name(mark: Hlc) -> String {
     format!("@{}.{}", mark.physical, mark.logical)
 }
 
@@ -123,7 +133,50 @@ impl MemIndex {
             data.columns.insert(format!("{TOKENS}{path}"), tokens);
             data.columns.insert(format!("{SEARCH}{path}"), search);
         }
+        self.dump_embedded(&live, &mut data);
         file::build(&data)
+    }
+
+    /// Puts in `data` the vectors of the automatic embedding fields of the documents `live` (in
+    /// their order in the file) with their passages: one per document with a vector, over the
+    /// whole text of its field, until `chunking` (026 FR-023, FR-035).
+    fn dump_embedded(&self, live: &[u32], data: &mut SegmentData) {
+        let mut auto = Vec::new();
+        embedded_fields(&self.definition.mappings, "", &mut auto);
+        for e in auto {
+            let Some(by_doc) = self.embedded.get(&e.path) else { continue };
+            let mut rows = Vec::new();
+            let mut values = Vec::new();
+            for (n, id) in live.iter().enumerate() {
+                let Some(v) = by_doc.get(id) else { continue };
+                let doc = self.docs[*id as usize].as_ref();
+                let text = doc.and_then(|d| text_of(value_at(d, &e.field.source)));
+                let end = text.map_or(0, |t| u32::try_from(t.len()).unwrap_or(u32::MAX));
+                rows.push(Passage { doc: n as u32, ordinal: 0, start: 0, end });
+                values.push(Some(v.clone()));
+            }
+            if rows.is_empty() {
+                continue;
+            }
+            let (similarity, quantization) = auto_space(&e.field);
+            let vectors = VectorData { dims: e.dims, similarity, quantization, values };
+            data.vectors.insert(e.path.clone(), vectors);
+            data.passages.insert(e.path, rows);
+        }
+    }
+
+    /// Takes the vectors of the automatic embedding fields that `data` holds by passage: the
+    /// vector of a document's first passage, its only one until `chunking`.
+    fn load_embedded(&mut self, data: &SegmentData) -> Result<(), DumpError> {
+        for (path, rows) in &data.passages {
+            let v = data.vectors.get(path).ok_or(DumpError::Corrupt("segment: passages"))?;
+            for (row, vector) in rows.iter().zip(&v.values) {
+                if let (0, Some(vector)) = (row.ordinal, vector) {
+                    self.embedded.entry(path.clone()).or_default().insert(row.doc, vector.clone());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The index of `definition` a segment file written by [`MemIndex::dump`] holds.
@@ -182,6 +235,7 @@ impl MemIndex {
             f.postings = TermTable::from_lists(lists);
             index.fields.insert(path.clone(), f);
         }
+        index.load_embedded(&data)?;
         Ok(index)
     }
 }
