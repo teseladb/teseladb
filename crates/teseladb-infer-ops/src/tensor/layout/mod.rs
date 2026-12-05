@@ -251,16 +251,20 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
     }
     reshape::register(registry)?;
     concat_split::register(registry)?;
+    constant_of_shape::register(registry)?;
     transpose::register(registry)?;
     Ok(())
 }
 
 mod concat_split;
+mod constant_of_shape;
 mod reshape;
 mod transpose;
 
 #[cfg(test)]
 mod concat_split_tests;
+#[cfg(test)]
+mod constant_of_shape_tests;
 #[cfg(test)]
 mod reshape_tests;
 #[cfg(test)]

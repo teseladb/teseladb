@@ -84,6 +84,7 @@ ThresholdedRelu
 
 # The shape and layout operators (tensor/layout, T244).
 Concat
+ConstantOfShape
 Flatten
 Identity
 Reshape

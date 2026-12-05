@@ -155,6 +155,12 @@ impl OpTester {
         self
     }
 
+    /// Adds an attribute of any value, such as a tensor.
+    pub(crate) fn add_attribute(&mut self, name: &str, value: AttrValue) -> &mut Self {
+        self.attributes.push(Attribute { name: name.to_string(), value });
+        self
+    }
+
     /// Adds an attribute of integers.
     pub(crate) fn add_attribute_ints(&mut self, name: &str, values: &[i64]) -> &mut Self {
         self.attributes
