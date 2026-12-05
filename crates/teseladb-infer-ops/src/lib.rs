@@ -42,6 +42,7 @@ pub fn cpu_kernels() -> Result<KernelRegistry, KernelRegistryError> {
     let mut registry = KernelRegistry::new();
     math::unary::register(&mut registry)?;
     math::binary::register(&mut registry)?;
+    math::linalg::register(&mut registry)?;
     activation::register(&mut registry)?;
     tensor::layout::register(&mut registry)?;
     tensor::index::register(&mut registry)?;

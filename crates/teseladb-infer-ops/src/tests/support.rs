@@ -3,6 +3,8 @@
 //! and run as a prepared model runs it, and whose outputs are compared with the expected ones. It plays the part of the
 //! original's operator tester for the translated tests, on the CPU only. A job has one thread unless the test gives it
 //! more ([`OpTester::set_threads`]); its tasks then run in turn on the test's thread, and the tester counts them.
+//! Before the run the kernel gets each weight of the graph to reorder, as a prepared model gives it, unless the test
+//! turns that off ([`OpTester::set_pre_pack`]); the tester counts the weights it keeps.
 //!
 //! The comparison takes the same element type and shape and, element by element, equal integers and booleans, and
 //! floats within `atol + rtol * |expected|` (two NaN equal, an infinity only equal to itself). The default tolerances
@@ -112,6 +114,11 @@ pub(crate) struct OpTester {
     atol: f64,
     memory: JobMemory,
     parallel: InTurn,
+    /// Whether the kernel gets the chance to reorder its weights before the run, as a prepared model gives it (the
+    /// original's session pre-packs unless its options turn it off).
+    pre_pack: bool,
+    /// Number of weights the kernel kept, reordered, in the runs so far.
+    pre_packed: Cell<usize>,
 }
 
 impl OpTester {
@@ -132,7 +139,21 @@ impl OpTester {
             atol: DEFAULT_ATOL,
             memory: JobMemory::new(TEST_MEMORY_BYTES),
             parallel: InTurn { threads: 1, tasks: Cell::new(0) },
+            pre_pack: true,
+            pre_packed: Cell::new(0),
         }
+    }
+
+    /// Lets the kernel reorder the weights among its inputs before the run (`true`, the default) or not, as the
+    /// original's session option that turns pre-packing off.
+    pub(crate) fn set_pre_pack(&mut self, pre_pack: bool) -> &mut Self {
+        self.pre_pack = pre_pack;
+        self
+    }
+
+    /// Number of weights the kernel kept, reordered, in the runs so far.
+    pub(crate) fn pre_packed_weights(&self) -> usize {
+        self.pre_packed.get()
     }
 
     /// Gives the job `threads` threads.
@@ -287,7 +308,17 @@ impl OpTester {
         let graph = self.graph();
         let node = &graph.nodes[0];
         let kernel = registry.find(&graph, node).map_err(|e| e.to_string())?;
-        let kernel = kernel.create(node, &graph).map_err(|e| e.to_string())?;
+        let mut kernel = kernel.create(node, &graph).map_err(|e| e.to_string())?;
+        if self.pre_pack {
+            for (i, operand) in self.inputs.iter().enumerate() {
+                if operand.initializer
+                    && !operand.missing
+                    && kernel.pre_pack(i, &operand.tensor).map_err(|e| e.to_string())?
+                {
+                    self.pre_packed.set(self.pre_packed.get() + 1);
+                }
+            }
+        }
         let inputs: Vec<Option<&Tensor<'_>>> =
             self.inputs.iter().map(|t| (!t.missing).then_some(&t.tensor)).collect();
         let mut slots: Vec<KernelOutput> =
