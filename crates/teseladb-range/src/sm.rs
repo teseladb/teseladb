@@ -1082,15 +1082,23 @@ impl RangeSm {
         }
         // The versions that need a derived write wait for it from this entry (026 FR-069); a range
         // without a catalog asks nothing.
-        let pending = self.derived.pending_writes(
+        let (pending, replaced) = self.derived.pending_writes(
             self.range,
             ctx.ts,
             puts.iter().map(|p| (p.key.as_slice(), p.value_type, p.value.as_slice())),
+            deletes,
         );
         for (_, _, key) in &pending {
             writes.push(EntryWrite { key, kind: Kind::Put, value: &derived::FIRST_ORDINAL });
         }
+        // A version that needs no order retires the derived writes of the one it replaced once
+        // the mark passes it (026 FR-066).
+        let replaced_keys = self.replaced_keys(ctx.ts, &replaced);
+        for key in &replaced_keys {
+            writes.push(EntryWrite { key, kind: Kind::Put, value: &derived::RETIRING_VALUE });
+        }
         self.write(ctx.index, ctx.ts, &writes)?;
+        self.settle_replaced(replaced, ctx)?;
         self.derived.note_pending(ctx.ts, pending);
         self.last_mark = ctx.ts;
         self.live = live;

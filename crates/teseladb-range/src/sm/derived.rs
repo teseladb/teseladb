@@ -18,6 +18,11 @@
 //!
 //! The vectors of a version reach the indexer with their version once its last chunk applies
 //! ([`RangeSm::take_derived`]).
+//!
+//! A version that needs no order (a deletion, or one without text in the index's fields) of a
+//! document of an index's collection still retires the derived writes of the versions before it
+//! once the mark passes it: at once when nothing older waits, or under local key `13` with
+//! [`RETIRING`] until then. A range with no index of levels 2 and 3 writes nothing more.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,7 +51,7 @@ const PENDING: u8 = 0x13;
 /// mark does, the derived writes of the versions it replaced retire (026 FR-066).
 const RETIRING: u32 = u32::MAX;
 /// [`RETIRING`] as the stored value of its local key.
-const RETIRING_VALUE: [u8; 4] = RETIRING.to_be_bytes();
+pub(super) const RETIRING_VALUE: [u8; 4] = RETIRING.to_be_bytes();
 
 /// The first byte of a derived write's stored value: under the data spaces the first byte of a
 /// value is its type, and no other value of the storage takes this one.
@@ -67,6 +72,9 @@ pub trait EmbedCatalog {
     fn shape(&self, index: u64) -> Option<IndexShape>;
     /// Adds to `out` the indexes that need a vector for this version of `key`.
     fn embeds(&self, key: &[u8], value_type: u8, value: &[u8], out: &mut Vec<u64>);
+    /// Adds to `out` the indexes of levels 2 and 3 over the collection of document `key`, whose
+    /// derived writes a version of `key` may have; none for a key that is not a document's.
+    fn indexes_of(&self, key: &[u8], out: &mut Vec<u64>);
 }
 
 /// What a version hands to the indexer once its last order applied.
@@ -97,6 +105,9 @@ pub struct Delivery {
 
 /// A version waiting for its order: its mark and document.
 type Waiting = (Hlc, Vec<u8>);
+
+/// The documents of an entry, with their index, whose version needs no order.
+pub(super) type Replaced = Vec<(u64, Vec<u8>)>;
 
 /// What a range keeps of its derived writes.
 #[derive(Default)]
@@ -227,24 +238,36 @@ impl Derived {
         Ok(Some(d))
     }
 
-    /// The local keys and values of the versions of `puts` that need an order, at `version`.
+    /// The local keys and values of the versions of `puts` that need an order, at `version`, and
+    /// the versions of `puts` and `deletes` that replace a document of an index without one: a
+    /// deletion, or a version without text in the index's fields (026 FR-066).
     pub(super) fn pending_writes<'a>(
         &self,
         range: GroupId,
         version: Hlc,
         puts: impl Iterator<Item = (&'a [u8], u8, &'a [u8])>,
-    ) -> Vec<(u64, Vec<u8>, Vec<u8>)> {
-        let Some(catalog) = &self.catalog else { return Vec::new() };
-        let mut out = Vec::new();
-        let mut indexes = Vec::new();
+        deletes: &[Vec<u8>],
+    ) -> (Vec<(u64, Vec<u8>, Vec<u8>)>, Replaced) {
+        let Some(catalog) = &self.catalog else { return (Vec::new(), Vec::new()) };
+        let (mut out, mut replaced) = (Vec::new(), Vec::new());
+        let (mut indexes, mut over) = (Vec::new(), Vec::new());
         for (key, value_type, value) in puts {
             indexes.clear();
+            over.clear();
             catalog.embeds(key, value_type, value, &mut indexes);
+            catalog.indexes_of(key, &mut over);
             for index in &indexes {
                 out.push((*index, key.to_vec(), pending_key(range, *index, version, key)));
             }
+            let plain = over.iter().filter(|i| !indexes.contains(i));
+            replaced.extend(plain.map(|i| (*i, key.to_vec())));
         }
-        out
+        for key in deletes {
+            over.clear();
+            catalog.indexes_of(key, &mut over);
+            replaced.extend(over.iter().map(|i| (*i, key.clone())));
+        }
+        (out, replaced)
     }
 
     /// Every version the range tracks with its index and its local key's value: the next ordinal
@@ -280,6 +303,46 @@ impl Derived {
 pub(super) const FIRST_ORDINAL: [u8; 4] = [0; 4];
 
 impl RangeSm {
+    /// Whether a version of `index` at `version` that needs no order waits for the mark: an older
+    /// version of the index still lacks its order.
+    fn replaced_waits(&self, index: u64, version: Hlc) -> bool {
+        self.derived
+            .pending
+            .get(&index)
+            .and_then(|p| p.keys().next())
+            .is_some_and(|(v, _)| *v < version)
+    }
+
+    /// The local keys, with [`RETIRING`] as value, of the versions of `replaced` at `version` that
+    /// wait for the mark to pass them before the versions they replaced retire.
+    pub(super) fn replaced_keys(&self, version: Hlc, replaced: &Replaced) -> Vec<Vec<u8>> {
+        replaced
+            .iter()
+            .filter(|(index, _)| self.replaced_waits(*index, version))
+            .map(|(index, document)| pending_key(self.range, *index, version, document))
+            .collect()
+    }
+
+    /// After the entry at `ctx` wrote [`RangeSm::replaced_keys`]: a version of `replaced` the mark
+    /// already passes retires the derived writes of the versions before it under a range tombstone
+    /// at once; any other one retires them when the mark passes it (026 FR-066).
+    pub(super) fn settle_replaced(
+        &mut self,
+        replaced: Replaced,
+        ctx: &ApplyCtx,
+    ) -> Result<(), ApplyError> {
+        for (index, document) in replaced {
+            let id = (ctx.ts, document);
+            match self.replaced_waits(index, ctx.ts) {
+                true => {
+                    self.derived.retiring.entry(index).or_default().insert(id);
+                }
+                false => self.retire_before(index, &[id], ctx)?,
+            }
+        }
+        Ok(())
+    }
+
     /// Sets the catalog the range asks which versions need an order and which indexes exist.
     pub fn set_embed_catalog(&mut self, catalog: Rc<dyn EmbedCatalog>) {
         self.derived.catalog = Some(catalog);
