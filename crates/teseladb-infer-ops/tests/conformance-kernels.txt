@@ -89,6 +89,7 @@ EyeLike
 Flatten
 Identity
 Reshape
+ReverseSequence
 Shape
 Size
 Split

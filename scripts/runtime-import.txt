@@ -145,6 +145,8 @@ crates/teseladb-infer-ops/src/tensor/layout/eye_like_tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/mod.rs
 crates/teseladb-infer-ops/src/tensor/layout/reshape.rs
 crates/teseladb-infer-ops/src/tensor/layout/reshape_tests.rs
+crates/teseladb-infer-ops/src/tensor/layout/reverse_sequence.rs
+crates/teseladb-infer-ops/src/tensor/layout/reverse_sequence_tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/transpose.rs
 crates/teseladb-infer-ops/src/tensor/layout/transpose_tests.rs
