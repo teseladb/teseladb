@@ -54,7 +54,7 @@ const LIFETIME_MARGIN_SECS: u64 = 60;
 const UNCERTAINTY_RESTARTS: &str = "teseladb_txn_uncertainty_restarts_total";
 
 /// The session `n`: an `lsid` the scenario makes up, as a driver does.
-fn lsid(n: u64) -> Value {
+pub(crate) fn lsid(n: u64) -> Value {
     let mut id = [0u8; 16];
     id[..8].copy_from_slice(&n.to_be_bytes());
     id[8] = 0x40;

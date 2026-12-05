@@ -108,3 +108,46 @@ Tile
 Transpose
 Trilu
 Unsqueeze
+
+# The index-selection operators (tensor/index, T246).
+Compress
+Gather
+GatherElements
+GatherND
+NonZero
+Scatter
+ScatterElements
+ScatterND
+TensorScatter
+TopK
+Unique
+
+# The reductions and the cumulative operators (reduction, T248).
+ArgMax
+ArgMin
+CumProd
+CumSum
+ReduceL1
+ReduceL2
+ReduceLogSum
+ReduceLogSumExp
+ReduceMax
+ReduceMean
+ReduceMin
+ReduceProd
+ReduceSum
+ReduceSumSquare
+
+# The linear algebra operators (math/linalg, T250).
+Det
+Einsum
+Gemm
+MatMul
+
+# The normalizations (nn/norm, T252).
+BatchNormalization
+InstanceNormalization
+LayerNormalization
+LpNormalization
+MeanVarianceNormalization
+RMSNormalization

@@ -26,7 +26,9 @@ use teseladb_sqlexec::physical_planner::{
 };
 use teseladb_sqlexec::source::BatchSource;
 use teseladb_sqlexec::stage::RangeInfo;
-use teseladb_sqlexec::vector_search::{ExactSearch, VectorIndexReader, fragment_reader, nearest};
+use teseladb_sqlexec::vector_search::{
+    ExactSearch, VectorIndexReader, fragment_reader, nearest, ranked, without_distance,
+};
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result, ScalarValue};
 use teseladb_sqlplan::expr::logical_plan::vector_search::{VectorIndex, VectorSimilarity};
@@ -324,8 +326,17 @@ fn a_search_that_is_not_valid_does_not_travel() {
     bad(&|s| s.column = "nowhere".into());
 }
 
+/// The `id` column of the batches `out`, in order.
+fn ids_of(out: &[RecordBatch]) -> Vec<i64> {
+    out.iter()
+        .flat_map(|batch| {
+            batch.column(0).as_any().downcast_ref::<Int64Array>().expect("ids").values().to_vec()
+        })
+        .collect()
+}
+
 #[test]
-fn the_exact_search_leaves_out_rows_without_a_distance_and_those_the_prefilter_drops() {
+fn the_exact_search_drops_what_the_prefilter_drops_and_gives_rows_without_a_distance_last() {
     let (schema, batches) = docs();
     let catalogue = indexed();
     let plan = catalogue.physical(NEAREST_BOOKS).expect("planned");
@@ -336,11 +347,50 @@ fn the_exact_search_leaves_out_rows_without_a_distance_and_those_the_prefilter_d
     // Reading the table's own schema: the scan reads its columns in its own order, here the same.
     assert_eq!(found[0].schema.fields().len(), schema.fields().len(), "{plan}");
     let out = nearest(&batches, &schema, Some(&prefilter), &search.distance, 20).expect("rows");
-    let ids: Vec<i64> =
-        out[0].column(0).as_any().downcast_ref::<Int64Array>().expect("ids").values().to_vec();
-    assert_eq!(ids, vec![0, 2, 4, 6, 8, 10]);
+    assert_eq!(ids_of(&out), vec![0, 2, 4, 6, 8, 10]);
+    // Row 5 has no vector: the exact order gives it after every row with a distance, as `NULLS LAST` does.
     let all = nearest(&batches, &schema, None, &search.distance, 20).expect("rows");
-    assert_eq!(all[0].num_rows(), 11, "row 5 has no vector");
+    assert_eq!(ids_of(&all), vec![0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 5]);
+    let ranked = ranked(&batches, &schema, None, &search.distance, 20).expect("rows");
+    assert_eq!(ids_of(&ranked).len(), 11, "the index finds only the rows with a distance");
+    let without = without_distance(&batches, &schema, None, &search.distance, 20).expect("rows");
+    assert_eq!(ids_of(&without), vec![5]);
+    assert!(
+        ids_of(&without_distance(&batches, &schema, None, &search.distance, 0).expect("rows"))
+            .is_empty()
+    );
+}
+
+/// The statements whose limit leaves room after the rows with a distance: twelve rows of which one has no vector, and
+/// the six of the music category of which one has none.
+const ALL_ROWS: &str =
+    "SELECT id FROM docs ORDER BY vec_l2_distance(emb, CAST('[0, 0]' AS VECTOR(2))) LIMIT 12";
+const MUSIC: &str = "SELECT id FROM docs WHERE category = 'music' \
+    ORDER BY vec_l2_distance(emb, CAST('[0, 0]' AS VECTOR(2))) LIMIT 8";
+
+#[test]
+fn with_fewer_rows_with_a_distance_than_the_limit_the_search_completes_with_rows_without_one() {
+    let mut off = ConfigOptions::default();
+    off.set("teseladb.optimizer.vector_index_scan", "false").expect("an option");
+    for sql in [ALL_ROWS, MUSIC] {
+        let exact = rows(&catalogue(true, off.clone()), sql);
+        let plan = indexed().physical(sql).expect("planned");
+        let mut found = Vec::new();
+        scans(&plan, &mut found);
+        assert!(found.iter().any(|scan| scan.vector.is_some()), "{plan}");
+        assert_eq!(rows(&indexed(), sql), exact, "{sql}");
+        // Through the fragments of every range, each searching its index.
+        let catalogue = indexed();
+        let plan = catalogue.physical_in(sql, Some(&env().functions)).expect("planned");
+        let mut leaves = InProcess { catalogue: &catalogue, sent: Vec::new(), cuts: Vec::new() };
+        let mut root = instantiate_spread(&plan, &mut leaves, 512).expect("spread");
+        let batches = Driver::with_units(&env(), 97).run(&mut root).expect("rows");
+        assert_eq!(text_rows(&batches), exact, "{sql}");
+    }
+    let all = rows(&indexed(), ALL_ROWS);
+    assert_eq!(all.len(), 12);
+    assert_eq!(all.last().map(String::as_str), Some("5"));
+    assert_eq!(rows(&indexed(), MUSIC), vec!["1", "3", "7", "9", "11", "5"]);
 }
 
 #[test]

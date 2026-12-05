@@ -1,5 +1,7 @@
 //! `sql` scenario (025 FR-087, plan.md «Presupuestos»): analysing and planning a `SELECT` with a filter and a
 //! grouping, from its text to the optimized logical plan, with the targets of 200 µs at p50 and 1 ms at p99.
+//! `sql-first` (025) times the first statement of a node, and `vector-sql` (026 T163, SC-009) the top-k of a statement
+//! through a vector index against the exact order, with its recall against `$vectorSearch`'s.
 
 use std::hint::black_box;
 use std::rc::Rc;
@@ -123,10 +125,208 @@ pub fn run(args: &Args) -> Result<Report, String> {
     Ok(report)
 }
 
+/// The node recipe of `vector-sql` without `--target`: [`VECTOR_SQL_CORES`] cores, so that the table has a range on
+/// each, its ports on the loopback, its files in `--dir`.
+pub const VECTOR_SQL_RECIPE: &str = "vector-sql";
+/// The cores of that node.
+const VECTOR_SQL_CORES: u16 = 2;
+/// The session whose statements search the index (`vector_index_scan` on, by default).
+const INDEXED_SESSION: u64 = 1;
+/// The session whose statements order every row exactly (`SET vector_index_scan = off`).
+const EXACT_SESSION: u64 = 2;
+/// Longest wait for the node of the recipe to serve.
+const NODE_READY: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The configuration of the node of [`VECTOR_SQL_RECIPE`].
+///
+/// # Errors
+///
+/// None today: the signature of every recipe.
+pub fn vector_sql_node(
+    a: &teseladb_server::procs::NodeArgs,
+) -> Result<teseladb_server::node::NodeConfig, String> {
+    use teseladb_server::client_listener::ClientConfig;
+    use teseladb_server::node::NodeConfig;
+
+    let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+    Ok(NodeConfig {
+        cores: Some(VECTOR_SQL_CORES),
+        client: Some(ClientConfig { addrs: vec![loopback], ..ClientConfig::new(Vec::new()) }),
+        admin_listen: Some(loopback),
+        data_dir: a.dir.clone(),
+        ..NodeConfig::default()
+    })
+}
+
+/// The statement of `vector-sql`: the `LIMIT` rows nearest to `q` by the cosine distance, the index's similarity.
+fn nearest_statement(q: &[f64]) -> String {
+    let parts: Vec<String> = q.iter().map(f64::to_string).collect();
+    format!(
+        "SELECT _id FROM {} ORDER BY vec_cosine_distance(v, CAST('[{}]' AS VECTOR({}))) LIMIT {}",
+        super::vector::COLLECTION,
+        parts.join(", "),
+        super::vector::DIMENSIONS,
+        super::vector::LIMIT
+    )
+}
+
+/// The reply of `sql` in session `session`.
+fn sql_in(c: &mut crate::client::Client, sql: &str, session: u64) -> Result<Vec<u8>, String> {
+    use teseladb_bson::Value;
+
+    use crate::client::{check, doc};
+
+    let reply = c.command(
+        super::vector::DB,
+        doc(vec![("sql", Value::String(sql.to_owned())), ("lsid", super::txn::lsid(session))]),
+    )?;
+    check(&reply)?;
+    Ok(reply)
+}
+
+/// What `vector-sql` measured.
+#[derive(Default)]
+struct VectorSql {
+    indexed: Histogram,
+    exact: Histogram,
+    /// Sums over the queries: the recall@k of the statement through the index and of `$vectorSearch` against the
+    /// exact order, and the share of the exact order the corpus's own exact neighbours hold.
+    recall: f64,
+    search_recall: f64,
+    agreement: f64,
+    queries: u64,
+}
+
+/// One query of `vector-sql`: the statement through the index and by the exact order, timed, and `$vectorSearch`.
+fn vector_sql_query(
+    c: &mut crate::client::Client,
+    corpus: &[Vec<f64>],
+    q: &[f64],
+    m: &mut VectorSql,
+) -> Result<(), String> {
+    use super::search::ids;
+    use super::vector::{exact, query, recall};
+
+    let sql = nearest_statement(q);
+    let asked = Instant::now();
+    let indexed = ids(&sql_in(c, &sql, INDEXED_SESSION)?)?;
+    m.indexed.record(asked.elapsed().as_nanos() as u64);
+    let asked = Instant::now();
+    let ordered = ids(&sql_in(c, &sql, EXACT_SESSION)?)?;
+    m.exact.record(asked.elapsed().as_nanos() as u64);
+    if ordered.len() != super::vector::LIMIT.min(corpus.len()) {
+        return Err(format!("the exact order gave {} rows: {ordered:?}", ordered.len()));
+    }
+    m.recall += recall(&indexed, &ordered);
+    m.search_recall += recall(&query(c, q)?, &ordered);
+    m.agreement += recall(&ordered, &exact(corpus, q));
+    m.queries += 1;
+    Ok(())
+}
+
+/// `vector-sql` (026 T163, SC-009): over `--records` vectors of 768 dimensions (a million for SC-009) with the cosine
+/// `vectorSearch` index of `vector-search`, the top 10 of `ORDER BY vec_cosine_distance(…) LIMIT 10` through the index
+/// and by the exact order of every row (`vector_index_scan = off`), each timed, the recall@10 of the first against the
+/// second, and that of `$vectorSearch` with the same 100 candidates. SC-009 asks the index to be faster than the exact
+/// order with the recall of `$vectorSearch`. Against `--target`, or a node of [`VECTOR_SQL_CORES`] cores of its own.
+pub fn run_vector(args: &Args) -> Result<Report, String> {
+    use teseladb_bson::Value;
+
+    use super::vector::{DIMENSIONS, SEED, index, load, query, vector};
+    use crate::client::{Client, Target, doc};
+    use crate::report::Target as Goal;
+
+    let (node, addr) = match args.target.as_deref() {
+        Some(target) => (None, Target::open(Some(target))?.addr()?),
+        None => {
+            let dir = super::DataDir::new(args.data.as_deref(), VECTOR_SQL_RECIPE)?;
+            let node = crate::nodes::start(
+                VECTOR_SQL_RECIPE,
+                &[],
+                Some(&dir.path),
+                &[],
+                NODE_READY,
+                "the node of vector-sql did not start",
+            )?;
+            let addr =
+                node.client_addrs().first().copied().ok_or("a node without a client port")?;
+            (Some((node, dir)), addr)
+        }
+    };
+    let measured = (|| -> Result<VectorSql, String> {
+        let mut c = Client::connect(addr)?;
+        c.wait_sql_ready()?;
+        let collection = super::vector::COLLECTION;
+        let _ = c.command(super::vector::DB, doc(vec![("drop", Value::String(collection.into()))]));
+        let corpus: Vec<Vec<f64>> = (0..args.records).map(|i| vector(SEED, i)).collect();
+        load(&mut c, &corpus)?;
+        index(&mut c)?;
+        sql_in(&mut c, "SET vector_index_scan = off", EXACT_SESSION)?;
+        let mut n = 0u64;
+        super::warm_up(args.warmup, || {
+            n += 1;
+            let q = vector(SEED.rotate_left(17), n);
+            query(&mut c, &q)?;
+            sql_in(&mut c, &nearest_statement(&q), INDEXED_SESSION).map(drop)
+        })?;
+        let mut m = VectorSql::default();
+        let start = Instant::now();
+        while keep_going(m.queries, MIN_VECTOR_QUERIES, start.elapsed() >= args.duration) {
+            n += 1;
+            vector_sql_query(&mut c, &corpus, &vector(SEED.rotate_left(17), n), &mut m)?;
+        }
+        Ok(m)
+    })();
+    if let Some((node, _dir)) = node {
+        node.stop();
+    }
+    let m = measured?;
+    let queries = m.queries as f64;
+    let (recall, search_recall) = (m.recall / queries, m.search_recall / queries);
+    let mut report = Report::new("vector-sql");
+    report.latency("vector_sql.index", &m.indexed, None, None);
+    report.latency("vector_sql.exact", &m.exact, None, None);
+    let speedup = m.exact.percentile(50.0) as f64 / m.indexed.percentile(50.0).max(1) as f64;
+    report.push("vector_sql.exact_over_index_p50", "ratio", speedup, Some(Goal::AtLeast(1.0)));
+    report.push("vector_sql.recall@10", "ratio", recall, None);
+    report.push("vector_sql.vector_search_recall@10", "ratio", search_recall, None);
+    report.push(
+        "vector_sql.recall_over_vector_search",
+        "ratio",
+        recall - search_recall,
+        Some(Goal::AtLeast(0.0)),
+    );
+    report.push("vector_sql.exact_agreement", "ratio", m.agreement / queries, None);
+    report.notes.push(format!(
+        "{} vectors of {DIMENSIONS} dimensions, cosine, LIMIT {} with {} candidates (vector_candidates 0, ten \
+         times k) and $vectorSearch numCandidates {}; recall against the exact order of the same statement; \
+         exact_agreement is the share of the exact neighbours computed by the bench in Float64 the exact order \
+         gives; target {}",
+        args.records,
+        super::vector::LIMIT,
+        super::vector::LIMIT * 10,
+        super::vector::CANDIDATES,
+        args.target.as_deref().unwrap_or("a node of two cores")
+    ));
+    Ok(report)
+}
+
+/// Queries of `vector-sql` measured at least, whatever the duration.
+const MIN_VECTOR_QUERIES: u64 = 20;
+
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_vector_statement_orders_by_the_cosine_distance_to_its_constant_with_the_limit() {
+        let sql = nearest_statement(&[0.5, -1.0]);
+        assert_eq!(
+            sql,
+            "SELECT _id FROM vectors ORDER BY vec_cosine_distance(v, CAST('[0.5, -1]' AS VECTOR(768))) LIMIT 10"
+        );
+    }
 
     #[test]
     fn the_statement_of_the_budget_plans_to_a_filtered_grouping() {
