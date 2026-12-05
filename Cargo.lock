@@ -427,6 +427,7 @@ dependencies = [
  "teseladb-bson",
  "teseladb-crypto",
  "teseladb-deflate",
+ "teseladb-embed",
  "teseladb-hash",
  "teseladb-index",
  "teseladb-keys",
