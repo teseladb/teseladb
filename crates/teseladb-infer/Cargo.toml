@@ -8,5 +8,8 @@ publish.workspace = true
 # Translated code keeps the licences it came with (NOTICE, LICENSE-MIT, LICENSE-APACHE).
 license = "MIT AND Apache-2.0"
 
+[dependencies]
+teseladb-names.workspace = true
+
 [lints]
 workspace = true
