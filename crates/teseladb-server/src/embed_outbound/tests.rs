@@ -195,6 +195,9 @@ fn read_request(s: &mut TlsStream) -> Option<Vec<u8>> {
     }
 }
 
+// The whole file is the tests' (`mod tests` under `#[cfg(test)]`); the attribute here also tells
+// scripts/check-deps.sh that the server's threads are a test's (023 T067).
+#[cfg(test)]
 fn fake(config: Arc<ServerConfig>, answers: Vec<Vec<u8>>) -> Fake {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
