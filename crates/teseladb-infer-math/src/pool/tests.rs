@@ -8,11 +8,11 @@
 //! and without the padding counted, and global, each against the plain loop of the original's reference with the
 //! same bits (`memcmp`), on the original's fill (whole numbers from 21 to 63, so that every sum is exact).
 //!
-//! The original's short lists are kept whole. Its long lists run every input size of their list with every kernel
-//! size, stride and padding up to the kernel size, a few million shapes; here every input size, kernel size and
-//! stride stays, with the padding before and after each axis taken from 0, 1 and the kernel size less one. Under Miri
-//! a fixed sample of the cases runs ([`crate::miri_sample`]). Beyond the original: one dimension, the shapes the
-//! original's driver refuses, and slices shorter than the shapes.
+//! The original's lists run whole natively: the short ones, and the long ones with every input size of their list and
+//! every kernel size, stride and padding below the kernel size (656 292 shapes in two dimensions, 35 937 216 in three).
+//! Under Miri a fixed sample of the cases runs ([`crate::miri_sample`]), the long lists taken from their small planes
+//! and volumes with one stride and one padding per input and kernel size. Beyond the original: one dimension with every padding, the shapes the original's driver refuses, and
+//! slices shorter than the shapes.
 
 use super::{Pool, PoolError, PoolKind};
 use crate::miri_sample;
@@ -167,12 +167,48 @@ fn shape3(io: [usize; 5], k: [usize; 3], p: [usize; 6], st: [usize; 3]) -> Shape
     }
 }
 
-/// The paddings of one axis of kernel `k` the bounded long lists take: 0, 1 and `k - 1`.
-fn pads(k: usize) -> Vec<usize> {
-    let mut out = vec![0, 1.min(k - 1), k - 1];
-    out.dedup();
-    out
+/// Every point of the grid `0..bounds[0]` × … × `0..bounds[N - 1]`, the last axis fastest (the order of the original's
+/// nested loops).
+fn grid<const N: usize>(bounds: [usize; N]) -> impl Iterator<Item = [usize; N]> {
+    let total: usize = bounds.iter().product();
+    (0..total).map(move |index| grid_point(bounds, index))
 }
+
+/// Point `index` of [`grid`].
+fn grid_point<const N: usize>(bounds: [usize; N], mut index: usize) -> [usize; N] {
+    let mut point = [0; N];
+    for d in (0..N).rev() {
+        point[d] = index % bounds[d];
+        index /= bounds[d];
+    }
+    point
+}
+
+/// Natively every point of [`grid`]; under Miri only the one at `salt` modulo their count. Walking the whole table of
+/// a long list (millions of strides and paddings) takes Miri hours even when it runs a few cases, so there each input
+/// and kernel size takes one stride and one padding, varied by the salt, and the sample is taken from that table.
+fn grid_or_one<const N: usize>(
+    bounds: [usize; N],
+    salt: usize,
+) -> impl Iterator<Item = [usize; N]> {
+    let total: usize = bounds.iter().product();
+    let indices = if cfg!(miri) { salt % total..salt % total + 1 } else { 0..total };
+    indices.map(move |index| grid_point(bounds, index))
+}
+
+/// The strides 1 to 3 of every axis, in the order of the original's loops ([`grid_or_one`] under Miri).
+fn strides<const N: usize>(salt: usize) -> impl Iterator<Item = [usize; N]> {
+    grid_or_one([3; N], salt).map(|s| s.map(|x| x + 1))
+}
+
+/// One case of a long list ([`miri_sample::walk`]).
+fn run(s: Shape) {
+    case(&s);
+}
+
+/// Under Miri, one case of every this many of the long lists runs.
+const LONG_2D_MIRI_STRIDE: usize = 9;
+const LONG_3D_MIRI_STRIDE: usize = 137;
 
 #[test]
 fn the_short_list_of_the_original_in_two_dimensions_gives_the_reference_bits() {
@@ -210,103 +246,93 @@ fn the_short_list_of_the_original_in_three_dimensions_gives_the_reference_bits()
 
 #[test]
 fn the_long_list_of_the_original_in_two_dimensions_gives_the_reference_bits() {
-    for i in miri_sample::sample(1..2058, 1029) {
+    // Under Miri the widths up to 64.
+    let widths = (1..2058).filter(|&i| !cfg!(miri) || i <= 64);
+    for i in miri_sample::sample(widths, 31) {
         case(&shape2([1, 1, 4, i], [2, 4], [0, 2, 0, 1], [1, 1]));
     }
     const SIZES: [usize; 8] = [53, 17, 11, 5, 4, 3, 2, 1];
-    let mut cases = Vec::new();
-    for h in SIZES {
-        // Under Miri only the small planes, skipped here so that the large ones are not even built.
-        for w in SIZES.into_iter().filter(|w| !cfg!(miri) || h * w <= 16) {
-            cases.push(shape2([1, 1, h, w], [h, w], [0; 4], [1, 1]));
-            cases.push(shape2([1, 1, h, w], [h, 1], [0; 4], [1, 1]));
-            cases.push(shape2([1, 1, h, w], [1, w], [0; 4], [1, 1]));
-            for kh in (1..=5).take_while(|&k| k <= h) {
-                for kw in (1..=5).take_while(|&k| k <= w) {
-                    for (sh, sw) in (1..=3).flat_map(|a| (1..=3).map(move |b| (a, b))) {
-                        for p0 in pads(kh) {
-                            for p1 in pads(kw) {
-                                cases.push(shape2(
-                                    [5, 3, h, w],
-                                    [kh, kw],
-                                    [p0, p1, kh - 1 - p0, kw - 1 - p1],
-                                    [sh, sw],
-                                ));
-                                cases.push(shape2(
-                                    [5, 3, h, w],
-                                    [kh, kw],
-                                    [p0, p1, p0, p1],
-                                    [sh, sw],
-                                ));
+    let offered = miri_sample::walk(LONG_2D_MIRI_STRIDE, |walk| {
+        for h in SIZES {
+            // Under Miri only the small planes.
+            for w in SIZES.into_iter().filter(|w| !cfg!(miri) || h * w <= 16) {
+                walk.offer(|| shape2([1, 1, h, w], [h, w], [0; 4], [1, 1]), run);
+                walk.offer(|| shape2([1, 1, h, w], [h, 1], [0; 4], [1, 1]), run);
+                walk.offer(|| shape2([1, 1, h, w], [1, w], [0; 4], [1, 1]), run);
+                for kh in (1..=5).take_while(|&k| k <= h) {
+                    for kw in (1..=5).take_while(|&k| k <= w) {
+                        for st in strides(h + kh + kw) {
+                            for p in grid_or_one([kh, kw, kh, kw], w + 5 * kh + kw) {
+                                walk.offer(|| shape2([5, 3, h, w], [kh, kw], p, st), run);
                             }
                         }
                     }
                 }
             }
         }
-    }
-    for s in miri_sample::sample(cases, 421) {
-        case(&s);
-    }
+    });
+    // Under Miri the table is the reduced one (see [`grid_or_one`]).
+    assert!(cfg!(miri) || offered == LONG_2D_CASES, "{offered}");
 }
+
+/// The cases of the original's long lists (in two dimensions after its single-row sweep).
+const LONG_2D_CASES: usize = 656_292;
+const LONG_3D_CASES: usize = 35_937_216;
 
 #[test]
 fn the_long_list_of_the_original_in_three_dimensions_gives_the_reference_bits() {
-    const SIZES: [usize; 4] = [11, 5, 4, 1];
-    let mut cases = Vec::new();
-    for d in SIZES {
-        for h in SIZES {
-            // Under Miri only the small volumes, skipped here so that the large ones are not even built.
-            for w in SIZES.into_iter().filter(|w| !cfg!(miri) || d * h * w <= 100) {
-                cases.push(shape3([1, 1, d, h, w], [d, h, w], [0; 6], [1, 1, 1]));
-                for (kd, kh, kw) in [(1, 1, 1), (2, 3, 4), (4, 2, 3), (3, 4, 2)] {
-                    if kd > d || kh > h || kw > w {
-                        continue;
-                    }
-                    for st in [[1, 1, 1], [2, 3, 1], [3, 1, 2]] {
-                        for (a, b, c) in
-                            [(0, 0, 0), (kd - 1, kh - 1, kw - 1), (1.min(kd - 1), 0, 1.min(kw - 1))]
-                        {
-                            cases.push(shape3(
-                                [1, 1, d, h, w],
-                                [kd, kh, kw],
-                                [a, b, c, kd - 1 - a, kh - 1 - b, c],
-                                st,
-                            ));
+    const SIZES: [usize; 6] = [11, 5, 4, 3, 2, 1];
+    let offered = miri_sample::walk(LONG_3D_MIRI_STRIDE, |walk| {
+        for d in SIZES {
+            for h in SIZES {
+                // Under Miri only the small volumes.
+                for w in SIZES.into_iter().filter(|w| !cfg!(miri) || d * h * w <= 100) {
+                    walk.offer(|| shape3([1, 1, d, h, w], [d, h, w], [0; 6], [1, 1, 1]), run);
+                    for kd in (1..=4).take_while(|&k| k <= d) {
+                        for kh in (1..=4).take_while(|&k| k <= h) {
+                            for kw in (1..=4).take_while(|&k| k <= w) {
+                                let salt = d + h + w + kd + kh + kw;
+                                for st in strides(salt) {
+                                    let pads = [kd, kh, kw, kd, kh, kw];
+                                    for p in grid_or_one(pads, salt * 7 + kd * kh * kw) {
+                                        let kernel = [kd, kh, kw];
+                                        walk.offer(|| shape3([1, 1, d, h, w], kernel, p, st), run);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-    }
-    for s in miri_sample::sample(cases, 23) {
-        case(&s);
-    }
+    });
+    assert!(cfg!(miri) || offered == LONG_3D_CASES, "{offered}");
 }
 
 #[test]
 fn one_dimension_gives_the_reference_bits() {
-    let mut cases = Vec::new();
-    for w in [1, 3, 4, 7, 16, 33] {
-        for k in (1..=4).filter(|&k| k <= w) {
-            for stride in 1..=3 {
-                for p in pads(k) {
-                    cases.push(Shape {
-                        batch: 2,
-                        channels: 3,
-                        input: vec![w],
-                        kernel: vec![k],
-                        pad_before: vec![p],
-                        pad_after: vec![k - 1 - p],
-                        stride: vec![stride],
-                    });
+    let offered = miri_sample::walk(27, |walk| {
+        for w in [1, 3, 4, 7, 16, 33] {
+            for k in (1..=4).filter(|&k| k <= w) {
+                for stride in 1..=3 {
+                    for [before, after] in grid([k, k]) {
+                        let shape = || Shape {
+                            batch: 2,
+                            channels: 3,
+                            input: vec![w],
+                            kernel: vec![k],
+                            pad_before: vec![before],
+                            pad_after: vec![after],
+                            stride: vec![stride],
+                        };
+                        walk.offer(shape, run);
+                    }
                 }
             }
         }
-    }
-    for s in miri_sample::sample(cases, 9) {
-        case(&s);
-    }
+    });
+    // Per stride, the kernel sizes' squares: 1 for width 1, 1 + 4 + 9 for width 3, and 30 for the four widths of 4 up.
+    assert_eq!(offered, 3 * (1 + 14 + 4 * 30));
 }
 
 #[test]

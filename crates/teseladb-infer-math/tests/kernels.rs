@@ -5,6 +5,7 @@
 //! cannot pass without running them: `scripts/test-x86_64.sh` asks for SSE2, AVX and FMA3, and `scripts/test-linux.sh`
 //! for NEON on aarch64. The variable is read here, outside the crate's sources, which read no environment.
 
+use teseladb_infer_math::conv::sym::ConvSym;
 use teseladb_infer_math::platform::FloatKernel;
 use teseladb_infer_math::qgemm::QuantKernel;
 
@@ -42,5 +43,22 @@ fn the_quant_kernels_the_gate_expects_are_available() {
     };
     for name in expected.split(',').map(str::trim).filter(|n| !n.is_empty()) {
         assert!(available.contains(&name), "no {name} kernel on this CPU, only {available:?}");
+    }
+}
+
+/// The levels the gate expects that have kernels of the symmetric convolution in the original (from AVX2 up on
+/// x86_64, every level from NEON up on aarch64) give them, so that the tests of those kernels run on this CPU.
+#[test]
+fn the_expected_quant_levels_give_their_symmetric_convolution_kernels() {
+    let Ok(expected) = std::env::var(EXPECTED_QUANT) else {
+        return;
+    };
+    let with_kernels = ["neon", "dot", "i8mm", "avx2", "avxvnni", "avx512core", "avx512vnni"];
+    for name in expected.split(',').map(str::trim).filter(|n| with_kernels.contains(n)) {
+        let kernel = QuantKernel::by_name(name).expect("the level is available");
+        assert!(
+            ConvSym::new(kernel, false).is_some(),
+            "no symmetric convolution kernels for {name}"
+        );
     }
 }

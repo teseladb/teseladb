@@ -189,6 +189,7 @@ gate "2. tests of miri-columns" scripts/tests/miri_columns_test.sh
 gate "2. tests of the check of the release images" scripts/tests/check_image_test.sh
 gate "2. tests of the GitHub release" scripts/tests/github_release_test.sh
 gate "2. tests of the local image of the node" scripts/tests/local_image_test.sh
+gate "2. tests of test-x86_64" scripts/tests/test_x86_64_test.sh
 gate "2. tests of the platform check of the install script" scripts/tests/install_platform_test.sh
 gate "2. tests of final-phase" scripts/tests/final_phase_test.sh
 gate "2. tests of final-phase on Linux" scripts/tests/final_phase_linux_test.sh

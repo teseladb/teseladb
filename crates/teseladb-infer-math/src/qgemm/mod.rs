@@ -17,7 +17,7 @@
 
 use std::fmt;
 
-mod kernel;
+pub(crate) mod kernel;
 mod kernels;
 mod pack;
 mod scalar;
