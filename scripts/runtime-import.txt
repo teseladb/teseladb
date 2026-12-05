@@ -126,6 +126,9 @@ crates/teseladb-infer-math/src/func/tanh.rs
 crates/teseladb-infer-math/src/func/tests.rs
 crates/teseladb-infer-math/src/func/transpose.rs
 crates/teseladb-infer-math/src/func/wide.rs
+crates/teseladb-infer-ops/src/math/binary/broadcast.rs
+crates/teseladb-infer-ops/src/math/binary/mod.rs
+crates/teseladb-infer-ops/src/math/binary/num.rs
 crates/teseladb-infer-ops/src/math/binary/tests.rs
 crates/teseladb-infer-ops/src/math/unary/mod.rs
 crates/teseladb-infer-ops/src/math/unary/tests.rs

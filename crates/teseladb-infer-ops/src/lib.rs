@@ -41,5 +41,6 @@ use teseladb_infer::exec::{KernelRegistry, KernelRegistryError};
 pub fn cpu_kernels() -> Result<KernelRegistry, KernelRegistryError> {
     let mut registry = KernelRegistry::new();
     math::unary::register(&mut registry)?;
+    math::binary::register(&mut registry)?;
     Ok(registry)
 }

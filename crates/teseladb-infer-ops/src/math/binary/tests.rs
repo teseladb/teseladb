@@ -56,6 +56,9 @@ fn run_n<T: Element>(op: &'static str, opset: i64, inputs: &[Operand<'_, T>], ou
 }
 
 const L: i64 = LATEST_OPSET;
+/// The opset of the original's tests at version 6 of Sum, Mean, Min and Max: the executor loads opsets from 7, and
+/// version 6 of those operators is in force up to 7.
+const V6: i64 = 7;
 
 // DimWithZeroHandling: broadcasting with a dimension of size 0.
 
@@ -413,7 +416,7 @@ fn sum_6() {
     let d: &[usize] = &[3, 3];
     run_n_float_and_double(
         "Sum",
-        6,
+        V6,
         &[
             (d, &[1.0, 0.0, 1.0, -1.0, 1.1, -100.0, -5.4, 0.01, -10000.0]),
             (d, &[1.0, 0.0, 2.0, -2.0, 2.2, 64.0, -1.0, 0.02, 0.25]),
@@ -480,9 +483,9 @@ fn min_6_and_8_and_max_6() {
     let inputs: [Operand<'_, f32>; 3] = [(d, &a), (d, &b), (d, &c)];
     let min = f32s(&[1.0, 0.0, 1.0, -3.0, 1.1, -100.0, -5.4, 0.01, -10000.0]);
     let max = f32s(&[1.0, 0.0, 3.0, -1.0, 3.3, 64.0, 5.4, 0.03, 10000.0]);
-    run_n::<f32>("Min", 6, &inputs, (d, &min));
+    run_n::<f32>("Min", V6, &inputs, (d, &min));
     run_n::<f32>("Min", 8, &inputs, (d, &min));
-    run_n::<f32>("Max", 6, &inputs, (d, &max));
+    run_n::<f32>("Max", V6, &inputs, (d, &max));
 }
 
 const ROW: [f64; 3] = [1.0, 2.0, 3.0];
@@ -586,7 +589,7 @@ fn min_and_max_12_integers() {
 
 #[test]
 fn min_6_refuses_inputs_of_different_shapes() {
-    let mut test = OpTester::with_opset("Min", 6);
+    let mut test = OpTester::with_opset("Min", V6);
     test.add_input::<f32>(&[3], &[1.0, 2.0, 3.0]);
     test.add_input::<f32>(&[1], &[0.0]);
     test.add_output::<f32>(&[3], &[0.0; 3]);
@@ -602,7 +605,7 @@ fn mean_6() {
     let b = f32s(&[1.0, 0.0, 2.0, -2.0, 2.2, 65.0, -1.0, 0.02, -1.0]);
     let c = f32s(&[1.0, 0.0, 3.0, -3.0, 3.3, 65.0, -3.0, 0.03, -1.0]);
     let out = f32s(&[1.0, 0.0, 2.0, -2.0, 2.2, 10.0, -3.0, 0.02, -4.0]);
-    run_n::<f32>("Mean", 6, &[(d, &a), (d, &b), (d, &c)], (d, &out));
+    run_n::<f32>("Mean", V6, &[(d, &a), (d, &b), (d, &c)], (d, &out));
 }
 
 #[test]
@@ -699,13 +702,22 @@ fn comparisons_broadcast() {
     run2::<i32, i32, bool>("Less", 9, (&[4, 2], &m), (&[2], &v), (&[4, 2], &ab));
 }
 
+/// The first opset at which comparison `op` takes every numeric type.
+fn first_opset_of_every_type(op: &str) -> i64 {
+    match op {
+        "LessOrEqual" | "GreaterOrEqual" => 12,
+        "Equal" => 11,
+        _ => 9,
+    }
+}
+
 /// The original's `<Op>_<type>_Scalar1` cases: an input of four elements against a scalar of shape `[1]`.
 macro_rules! scalar1 {
     ($ty:ty, $values:expr, $scalar:expr) => {{
         let a: [$ty; 4] = $values;
         let b: [$ty; 1] = [$scalar];
         for op in COMPARISONS {
-            let opset = if op.ends_with("OrEqual") { 12 } else { 9 };
+            let opset = first_opset_of_every_type(op);
             let out: Vec<bool> = a.iter().map(|&x| compare(op, x, b[0])).collect();
             run2::<$ty, $ty, bool>(op, opset, (&[4], &a), (&[1], &b), (&[4], &out));
             run2::<$ty, $ty, bool>(op, L, (&[4], &a), (&[1], &b), (&[4], &out));
