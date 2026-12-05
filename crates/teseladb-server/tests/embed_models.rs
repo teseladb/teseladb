@@ -586,6 +586,10 @@ fn a_model_is_ready_once_every_node_has_its_whole_copy() {
     assert!(n3.wait_ready(common::READY));
     let id3 = i64::try_from(n3.node_id().0).unwrap();
     let mut c = Client::new(&n1);
+    // Each node announced its memory of models before the third goes down.
+    settle("three nodes announced", || {
+        list(&mut c).get("nodes").is_some_and(|n| matches!(n, Value::Array(a) if a.len() == 3))
+    });
     // The third node is down: the model stays REGISTERING and names it in `missingOn`.
     n3.terminate();
     let file = static_file("acme/ready", "MIT", 7);

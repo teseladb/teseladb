@@ -198,5 +198,6 @@ mod tests {
         let c = of(&models, 0, None, false);
         assert_eq!(c.models.len(), 1);
         assert!(c.pins.is_empty());
-        assert_eq!(chunker_version(), crate::node_versions::CHUNKERS.iter().copied().max());    }
+        assert_eq!(chunker_version(), crate::node_versions::CHUNKERS.iter().copied().max());
+    }
 }

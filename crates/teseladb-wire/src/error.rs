@@ -117,6 +117,26 @@ codes! {
     PLAN_CACHE_NO_COLLECTION = 50_933, "Location50933";
     /// Invalid combination of options.
     INVALID_OPTIONS = 72, "InvalidOptions";
+    /// The embedding model is not in the catalog (026 `contracts/options-metrics.md`, D-239).
+    EMBEDDING_MODEL_NOT_FOUND = 1_000_000_001, "EmbeddingModelNotFound";
+    /// The embedding model has not reached every node.
+    EMBEDDING_MODEL_NOT_READY = 1_000_000_002, "EmbeddingModelNotReady";
+    /// A drop of a model or a provider an index pins.
+    EMBEDDING_MODEL_IN_USE = 1_000_000_003, "EmbeddingModelInUse";
+    /// A model file that does not pass its checks, with the reason.
+    EMBEDDING_MODEL_REJECTED = 1_000_000_004, "EmbeddingModelRejected";
+    /// The model does not produce what the operation asks for.
+    EMBEDDING_MODEL_KIND_MISMATCH = 1_000_000_005, "EmbeddingModelKindMismatch";
+    /// No node can run the level-2 model within the operation's deadline.
+    EMBEDDING_INFERENCE_UNAVAILABLE = 1_000_000_006, "EmbeddingInferenceUnavailable";
+    /// The provider does not answer within the deadline, or the node does not take its address.
+    EMBEDDING_PROVIDER_UNAVAILABLE = 1_000_000_007, "EmbeddingProviderUnavailable";
+    /// `embedTokensPerSecond` passed.
+    EMBEDDING_QUOTA_EXCEEDED = 1_000_000_008, "EmbeddingQuotaExceeded";
+    /// Vectors of different dimensions in one operation.
+    EMBEDDING_DIMENSION_MISMATCH = 1_000_000_009, "EmbeddingDimensionMismatch";
+    /// The tokenizer version an `autoEmbed` index fixes is not the model's in the catalog.
+    EMBEDDING_TOKENIZER_MISMATCH = 1_000_000_010, "EmbeddingTokenizerMismatch";
     /// Invalid database or collection name.
     INVALID_NAMESPACE = 73, "InvalidNamespace";
     /// No replica satisfies a read preference (007 FR-013, D-093).

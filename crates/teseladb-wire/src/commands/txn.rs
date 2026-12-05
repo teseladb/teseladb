@@ -1970,6 +1970,34 @@ impl Backend for TxnBackend<'_> {
         self.inner.embed_catalog(tenant)
     }
 
+    fn embed_models(&mut self) -> Result<super::embedding_models::EmbedModelsView, CommandError> {
+        self.inner.embed_models()
+    }
+
+    fn embed_model_change(
+        &mut self,
+        cmd: teseladb_meta::command::Group0Command,
+    ) -> Result<Result<(), teseladb_meta::embedding_models::ModelError>, CommandError> {
+        self.inner.embed_model_change(cmd)
+    }
+
+    fn embed_copy_put(
+        &mut self,
+        sha: &[u8; 32],
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), CommandError> {
+        self.inner.embed_copy_put(sha, offset, bytes)
+    }
+
+    fn embed_copy_check(
+        &mut self,
+        sha: &[u8; 32],
+        total: u64,
+    ) -> Result<Result<teseladb_meta::embedding_models::ModelEntry, String>, CommandError> {
+        self.inner.embed_copy_check(sha, total)
+    }
+
     fn embed_query(
         &mut self,
         field: &teseladb_search::definition::AutoEmbedField,

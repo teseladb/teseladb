@@ -101,6 +101,17 @@ pub enum CatalogReq {
     /// The catalog of embedding models a tenant's search index commands check against, from this node's copy
     /// (026 FR-017, FR-030).
     EmbedCatalog(u32),
+    /// The catalog of embedding models of this node's copy with the nodes that are not removed and the names of the
+    /// pinning search indexes (026 FR-014, FR-015), answered with [`CatalogAnswer::EmbedModels`].
+    EmbedModels,
+    /// The copies of loaded models this node has whole and its memory of models left (026 FR-014): what it announces
+    /// with `SetNodeInference` from now on. Answered with [`CatalogAnswer::Done`].
+    EmbedCopies {
+        /// The copies.
+        copies: std::collections::BTreeSet<teseladb_meta::embedding_models::ModelCopy>,
+        /// The memory of models left.
+        free: u64,
+    },
 }
 
 /// The answer to a [`CatalogReq`].
@@ -129,6 +140,8 @@ pub enum CatalogAnswer {
     Ddl(Vec<teseladb_meta::ddl_log::DdlRecord>, teseladb_hlc::Hlc, teseladb_hlc::Hlc),
     /// The catalog of embedding models of a tenant (`CatalogReq::EmbedCatalog`).
     EmbedCatalog(Box<teseladb_wire::commands::search_indexes::EmbedCatalog>),
+    /// The catalog of embedding models (026 FR-014).
+    EmbedModels(Box<teseladb_wire::commands::embedding_models::EmbedModelsView>),
     /// The change was applied: the collection it created or found.
     Done(Option<CollectionEntry>),
     /// Group 0 refused the change.

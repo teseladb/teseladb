@@ -47,6 +47,7 @@ pub mod diag;
 pub mod diagnostic_capture;
 pub mod embed_catalog;
 pub mod embed_metrics;
+pub mod embed_models;
 pub mod engine_jobs;
 pub mod enroll;
 pub mod fold_pool;

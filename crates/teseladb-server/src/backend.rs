@@ -721,6 +721,7 @@ impl ServerBackend {
                     | CatalogAnswer::Indexes(..)
                     | CatalogAnswer::SearchIndexes(_)
                     | CatalogAnswer::EmbedCatalog(_)
+                    | CatalogAnswer::EmbedModels(_)
                     | CatalogAnswer::Principals(_)
                     | CatalogAnswer::Documents(_)
                     | CatalogAnswer::Dump(_)
@@ -2481,6 +2482,54 @@ impl Backend for ServerBackend {
             }
             wait::sleep(RETRY_PAUSE);
         }
+    }
+
+    fn embed_models(
+        &mut self,
+    ) -> Result<teseladb_wire::commands::embedding_models::EmbedModelsView, CommandError> {
+        let until = self.until();
+        loop {
+            let ask = |tx| NodeMsg::Catalog(CatalogReq::EmbedModels, tx);
+            if let Some(CatalogAnswer::EmbedModels(view)) = self.ask(0, ask, until) {
+                return Ok(*view);
+            }
+            if Instant::now() >= until {
+                return Err(catalog_gave_up(self.max_until, false));
+            }
+            wait::sleep(RETRY_PAUSE);
+        }
+    }
+
+    fn embed_model_change(
+        &mut self,
+        cmd: Group0Command,
+    ) -> Result<Result<(), teseladb_meta::embedding_models::ModelError>, CommandError> {
+        match self.group0_change(CatalogReq::Security(cmd))? {
+            Ok(_) => Ok(Ok(())),
+            Err(Group0Error::EmbeddingModel(e)) => Ok(Err(e)),
+            Err(other) => Err(CommandError::new(
+                teseladb_wire::error::INTERNAL_ERROR,
+                format!("Group 0 refused the change of the catalog of models: {other:?}"),
+            )),
+        }
+    }
+
+    fn embed_copy_put(
+        &mut self,
+        sha: &[u8; 32],
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), CommandError> {
+        crate::embed_models::put_part(self.h.data_dir.as_deref(), self.h.node.0, sha, offset, bytes)
+            .map_err(|e| CommandError::new(teseladb_wire::error::INTERNAL_ERROR, e))
+    }
+
+    fn embed_copy_check(
+        &mut self,
+        sha: &[u8; 32],
+        total: u64,
+    ) -> Result<Result<teseladb_meta::embedding_models::ModelEntry, String>, CommandError> {
+        Ok(crate::embed_models::check_part(self.h.data_dir.as_deref(), self.h.node.0, sha, total))
     }
 
     fn index_write(&mut self, cmd: IndexCommand) -> Result<(), CommandError> {

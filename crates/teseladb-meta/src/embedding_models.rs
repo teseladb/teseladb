@@ -385,6 +385,17 @@ impl EmbeddingModels {
         live.iter().map(|n| (*n, self.nodes.get(n).unwrap_or(&NOTHING)))
     }
 
+    /// Whether `node` announced the whole copy of every loaded model that is `READY` (FR-014): until it has them, a node
+    /// that joined or lost a copy takes no replica and leads no range ([`crate::balancer`]).
+    #[must_use]
+    pub fn holds_ready_copies(&self, node: NodeId) -> bool {
+        let mut ready = self.models.values().filter(|e| e.loaded() && e.state == ModelState::Ready);
+        match self.nodes.get(&node) {
+            Some(i) => ready.all(|e| i.has_copy(e)),
+            None => ready.next().is_none(),
+        }
+    }
+
     /// The nodes of `live` that lack the model `key` (`missingOn` of `listEmbeddingModels`).
     #[must_use]
     pub fn missing_on(&self, key: &ModelKey, live: &[NodeId]) -> Vec<NodeId> {

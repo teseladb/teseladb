@@ -155,9 +155,15 @@ impl View<'_> {
         self.loads.get(&n).copied().unwrap_or_default()
     }
 
-    /// Eligible voting nodes: those that may take a voting replica, a vote or a leadership.
+    /// Eligible and with the copy of every loaded embedding model that is `READY` (026 FR-014): a node that joined or
+    /// lost a copy makes it from the system collection before it takes a replica or leads a range.
+    fn receives(&self, n: NodeId) -> bool {
+        self.eligible(n) && self.group0.embedding_models.holds_ready_copies(n)
+    }
+
+    /// Eligible voting nodes with their copies of the models: those that may take a voting replica or a leadership.
     fn eligible_nodes(&self) -> Vec<NodeId> {
-        self.group0.nodes.keys().copied().filter(|n| self.eligible(*n) && self.votes(*n)).collect()
+        self.group0.nodes.keys().copied().filter(|n| self.receives(*n) && self.votes(*n)).collect()
     }
 
     /// Usable voting nodes.
@@ -179,7 +185,7 @@ impl View<'_> {
     /// Eligible and with room: a node whose disk is full takes no replica moved for space or
     /// numbers.
     fn can_receive(&self, n: NodeId) -> bool {
-        self.eligible(n) && !load::full(&self.load(n))
+        self.receives(n) && !load::full(&self.load(n))
     }
 
     /// Ranges that may move now: no change in progress and no split being cut.
