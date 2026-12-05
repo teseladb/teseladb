@@ -394,6 +394,30 @@ impl RangeSm {
         self.stored_passages_with(index, document, version, &mut |_| false)
     }
 
+    /// The bytes the derived writes of the documents of `[start, end)` take now, every index of
+    /// the range included (026 FR-066): what those documents' tenant counts of them in
+    /// `storageBytes` when the range holds other tenants' data too. `None` when a block it needs
+    /// is not in memory, whose read is queued for the core's I/O.
+    ///
+    /// # Errors
+    ///
+    /// The LSM failed.
+    pub fn derived_bytes_in(
+        &self,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Option<u64>, DerivedReadError> {
+        let mut total = 0;
+        for index in self.embed_indexes() {
+            let span = teseladb_keys::space::derived_span(index, start, end);
+            let read =
+                scan_local(&self.lsm, span, &mut |_| false).map_err(DerivedReadError::Lsm)?;
+            let Some(pairs) = read else { return Ok(None) };
+            total += pairs.iter().map(|(k, v)| derived_size(k, v)).sum::<u64>();
+        }
+        Ok(Some(total))
+    }
+
     /// The embedding mark of `index` in the range (026 FR-044): just below its oldest version
     /// that lacks its order, or the range's last mark when none does.
     pub fn embed_mark(&self, index: u64) -> Hlc {

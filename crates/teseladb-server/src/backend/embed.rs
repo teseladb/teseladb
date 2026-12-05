@@ -68,6 +68,43 @@ impl ServerBackend {
         }
     }
 
+    /// The bytes the derived writes of the documents of `[start, end)` take, every index included (026 FR-066), asked
+    /// of the leaders of the ranges of the span in key order.
+    ///
+    /// # Errors
+    ///
+    /// The ranges' errors, as for any request to their leaders.
+    pub fn derived_bytes_in(&mut self, (start, end): (&[u8], &[u8])) -> Result<u64, CommandError> {
+        let mut total = 0u64;
+        let mut at = start.to_vec();
+        loop {
+            let build = |e: &teseladb_router::table::RouteEntry, _| RemoteReq::DerivedBytes {
+                start: at.clone(),
+                end: if e.end.is_empty() || e.end.as_slice() >= end {
+                    end.to_vec()
+                } else {
+                    e.end.clone()
+                },
+            };
+            let route = match self.data(&at, true, build)? {
+                (route, RemoteReply::Live { bytes }) => {
+                    total = total.saturating_add(bytes);
+                    route
+                }
+                _ => {
+                    return Err(CommandError::new(
+                        INTERNAL_ERROR,
+                        "a range's derived bytes came wrong",
+                    ));
+                }
+            };
+            if route.end.is_empty() || route.end.as_slice() >= end {
+                return Ok(total);
+            }
+            at = route.end;
+        }
+    }
+
     /// Proposes `body`, the order of a version of `document` (`teseladb_embed::derived::DerivedWrite`), on the leader
     /// of the range that holds the document; answered once applied.
     ///

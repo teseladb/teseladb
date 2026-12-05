@@ -1476,6 +1476,26 @@ impl DataCore {
                 self.send_answer(core, client, r.ok_or(RangeError::NotLeader { hint }), now);
                 return;
             }
+            // The bytes of the derived writes of a span of the range's documents, from the
+            // leader's state machine at once (026 FR-066). A block not in memory is read by the
+            // core, and the asker tries again.
+            RemoteReq::DerivedBytes { start, end } => {
+                let st = core.status(g);
+                let leads =
+                    st.as_ref().is_some_and(|s| s.role == Role::Leader) && core.leader_ready(g);
+                let hint = st.map_or(NodeId(0), |s| s.leader);
+                let sm = core.state_machine(g).and_then(CoreSm::range).filter(|_| leads);
+                let r = match sm.map(|sm| sm.derived_bytes_in(&start, &end)) {
+                    None => Err(RangeError::NotLeader { hint }),
+                    Some(Ok(Some(bytes))) => Ok(RemoteReply::Live { bytes }),
+                    Some(Ok(None)) => Err(RangeError::Overloaded),
+                    Some(Err(e)) => Err(RangeError::Mutation(teseladb_range::host::MutationError(
+                        format!("the derived writes of a range do not read: {e:?}"),
+                    ))),
+                };
+                self.send_answer(core, client, r, now);
+                return;
+            }
             // The live bytes, from the state machine at once (018 FR-017).
             RemoteReq::Live => {
                 let live = core.state_machine(g).and_then(CoreSm::range).map(|sm| sm.live_bytes());

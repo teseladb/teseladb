@@ -60,6 +60,16 @@ pub enum RemoteReq {
         /// The versions whose stored passages to read: their documents and marks.
         read: Vec<(Vec<u8>, Hlc)>,
     },
+    /// The bytes of the derived writes the range keeps of its documents in `[start, end)`, every
+    /// index included (026 FR-066), from its leader's state machine: what a tenant whose
+    /// documents share the range with others' counts of them in `storageBytes`. The answer is
+    /// [`RemoteReply::Live`].
+    DerivedBytes {
+        /// First document key.
+        start: Vec<u8>,
+        /// End (excluded).
+        end: Vec<u8>,
+    },
     /// A scan of `[start, end)` of at most `limit` documents.
     Scan {
         /// First key.
@@ -402,6 +412,8 @@ const FOLLOWER_SCAN_AT: u8 = 24;
 const FOLLOWER_SCAN_AT_BACK: u8 = 25;
 /// The embedding leader's read of a range's derived writes (026 FR-065).
 const DERIVED: u8 = 26;
+/// The bytes of a range's derived writes in a span of its documents (026 FR-066).
+const DERIVED_BYTES: u8 = 27;
 
 fn put_hlc(e: &mut Encoder, ts: Hlc) {
     e.u64(ts.physical).u32(ts.logical);
@@ -626,6 +638,9 @@ impl RemoteReq {
                     put_mark(&mut e, *version);
                 }
             }
+            RemoteReq::DerivedBytes { start, end } => {
+                e.u8(DERIVED_BYTES).bytes(start).bytes(end);
+            }
             RemoteReq::Lookup { keys, concern, filter } => {
                 e.u8(LOOKUP).var(keys.len() as u64);
                 for k in keys {
@@ -787,6 +802,9 @@ impl RemoteReq {
                     .map(|_| Ok((d.bytes()?.to_vec(), get_mark(&mut d)?)))
                     .collect::<Result<_, DecodeError>>()?;
                 RemoteReq::Derived { index, asker, pending, read }
+            }
+            DERIVED_BYTES => {
+                RemoteReq::DerivedBytes { start: d.bytes()?.to_vec(), end: d.bytes()?.to_vec() }
             }
             LOOKUP => {
                 let n = d.var()?;
@@ -1283,6 +1301,7 @@ mod tests {
             RemoteReq::DocCount { tenant: 1, collection: 2, span: Some((vec![3], vec![])) },
             RemoteReq::DocTally { tenant: 4, collection: 5, span: None },
             RemoteReq::DocTally { tenant: 4, collection: 5, span: Some((vec![], vec![9, 9])) },
+            RemoteReq::DerivedBytes { start: vec![1, 2], end: vec![1, 3] },
         ];
         for r in reqs {
             assert_eq!(RemoteReq::decode(&r.encode()), Ok(r));

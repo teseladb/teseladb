@@ -498,6 +498,28 @@ fn a_deletion_waits_for_its_reason_5_order_and_then_retires_the_version_it_repla
     assert_eq!(got.last().map(|d| d.delivered.clone()), Some(Delivered::NoVector(Reason::Deleted)));
 }
 
+/// 026 T172 (FR-066): what the derived writes of a span of the range's documents take, which a
+/// tenant that shares the range counts in `storageBytes`: the passages each order stores, and
+/// once a deletion's mark passes, only its «no vector» order.
+#[test]
+fn the_derived_bytes_of_a_span_of_documents_come_and_retire_with_their_orders() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    r.write(b"\x01c", ts(11));
+    assert_eq!(r.sm.derived_bytes_in(START, END).unwrap(), Some(0));
+    r.derived(ts(12), &vectors(b"\x01b", ts(10), &[0, 1], true));
+    r.derived(ts(13), &vectors(b"\x01c", ts(11), &[0], true));
+    let (b, c) = (passages_size(b"\x01b", ts(10), &[0, 1]), passages_size(b"\x01c", ts(11), &[0]));
+    assert_eq!(r.sm.derived_bytes_in(START, END).unwrap(), Some(b + c));
+    assert_eq!(r.sm.derived_bytes_in(b"\x01b", b"\x01c").unwrap(), Some(b), "only b's");
+    r.delete(b"\x01b", ts(20));
+    let gone = DerivedWrite::no_vector(header(b"\x01b", ts(20)), Reason::Deleted, b);
+    r.derived(ts(21), &gone);
+    let after = no_vector_size(b"\x01b", ts(20)) + c;
+    assert_eq!(r.sm.derived_bytes_in(START, END).unwrap(), Some(after));
+    assert_eq!(r.sm.live_bytes(), after, "the same figure as the range's live bytes");
+}
+
 /// A version without text waits for its reason-5 order too; while the version it replaced waits
 /// for its own, the derived writes retire when the mark passes the replacement, also across a
 /// restart.

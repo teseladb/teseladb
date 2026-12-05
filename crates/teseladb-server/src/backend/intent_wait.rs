@@ -82,6 +82,7 @@ pub(super) fn pin(req: RemoteReq, pinned: Option<&(Hlc, TxnView)>) -> RemoteReq 
         | RemoteReq::Fence { .. }
         | RemoteReq::Live
         | RemoteReq::Derived { .. }
+        | RemoteReq::DerivedBytes { .. }
         | RemoteReq::Archive { .. }
         | RemoteReq::ArchiveState
         | RemoteReq::DocCount { .. }
