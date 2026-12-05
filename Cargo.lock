@@ -134,6 +134,8 @@ version = "0.1.0"
 dependencies = [
  "teseladb-hash",
  "teseladb-json",
+ "teseladb-keys",
+ "teseladb-types",
 ]
 
 [[package]]

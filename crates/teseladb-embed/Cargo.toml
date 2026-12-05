@@ -10,6 +10,8 @@ license.workspace = true
 [dependencies]
 teseladb-hash.workspace = true
 teseladb-json.workspace = true
+teseladb-keys = { path = "../teseladb-keys" }
+teseladb-types.workspace = true
 
 [lints]
 workspace = true
