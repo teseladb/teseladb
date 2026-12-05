@@ -12,7 +12,7 @@
 //! and each case runs with one kernel, in turn, so that each Miri stretch fits its budget.
 //! Beyond the original: one and three dimensions, and the shapes and slices the preparation refuses.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use super::{Activation, Algorithm, Conv, ConvError};
 use crate::gemm::{Gemm, Transpose};
@@ -221,8 +221,11 @@ fn kernels() -> Vec<FloatKernel> {
     if !cfg!(miri) {
         return all;
     }
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    vec![all[NEXT.fetch_add(1, Ordering::Relaxed) % all.len()]]
+    thread_local! {
+        static NEXT: Cell<usize> = const { Cell::new(0) };
+    }
+    let next = NEXT.with(|n| n.replace(n.get() + 1));
+    vec![all[next % all.len()]]
 }
 
 fn case(s: &Shape) {
