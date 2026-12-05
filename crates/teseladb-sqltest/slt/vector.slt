@@ -81,3 +81,31 @@ SELECT vec_inner_product([1, 2, 3], [4, 5, 6])
 query error EmbeddingDimensionMismatch
 WITH t(a, b) AS (VALUES ([1, 2], [3, 4]), ([1, 2, 3], [3, 4]))
 SELECT vec_inner_product(a, b) FROM t
+
+# The operators of the BI port (026 FR-052): <-> is the euclidean distance, <=> the cosine distance and <#> the
+# negated inner product.
+query RRR
+SELECT CAST('[1, 1]' AS VECTOR(2)) <-> CAST('[4, 5]' AS VECTOR(2)),
+       CAST('[1, 0]' AS VECTOR(2)) <=> CAST('[0, 1]' AS VECTOR(2)),
+       CAST('[2, 3]' AS VECTOR(2)) <#> CAST('[4, -1]' AS VECTOR(2))
+----
+5 1 -5
+
+# Between other types <=> is still IS NOT DISTINCT FROM.
+query BBB
+SELECT 1 <=> 1, NULL <=> NULL, 1 <=> NULL
+----
+true true false
+
+# An order by a distance operator with a limit, evaluated exactly over a table without an index.
+query I
+WITH t(id, v) AS (VALUES (1, CAST('[1, 1]' AS VECTOR(2))), (2, CAST('[4, 5]' AS VECTOR(2))),
+                         (3, CAST('[2, 2]' AS VECTOR(2))), (4, NULL))
+SELECT id FROM t ORDER BY v <-> CAST('[4, 4]' AS VECTOR(2)) LIMIT 2
+----
+2
+3
+
+# Different dimensions on the two sides of an operator.
+query error EmbeddingDimensionMismatch
+SELECT CAST('[1, 2]' AS VECTOR(2)) <-> CAST('[1, 2, 3]' AS VECTOR(3))

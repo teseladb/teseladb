@@ -51,6 +51,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             BinaryOperator::DuckIntegerDivide => Ok(Operator::IntegerDivide),
             BinaryOperator::HashMinus => Ok(Operator::HashMinus),
             BinaryOperator::AtQuestion => Ok(Operator::AtQuestion),
+            // The distance operators of vectors are functions, which the vector planner of the node writes them as
+            // (026 FR-052): a catalogue without it has no operator for them.
+            BinaryOperator::LtDashGt | BinaryOperator::LtSharpGt => {
+                not_impl_err!("the operator {op} takes two vectors, and needs the vector functions")
+            }
             _ => not_impl_err!("Unsupported binary operator: {:?}", op),
         }
     }

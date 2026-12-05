@@ -51,12 +51,14 @@ impl std::fmt::Debug for MemoryCatalogue {
 }
 
 /// The planners of expressions of the node, in the original's order: `count(*)`, field access, operators of lists,
-/// dates, strings, aggregates and windows.
+/// dates, strings, aggregates and windows; after the operators of lists, the distance operators of vectors (026
+/// FR-052).
 fn expr_planners() -> Vec<Rc<dyn ExprPlanner>> {
-    use teseladb_sqlfn::scalar::{core, datetime, nested, unicode};
+    use teseladb_sqlfn::scalar::{core, datetime, nested, unicode, vector};
     vec![
         Rc::new(core::planner::CoreFunctionPlanner::default()),
         Rc::new(nested::planner::NestedFunctionPlanner),
+        Rc::new(vector::planner::VectorOperatorPlanner),
         Rc::new(nested::planner::FieldAccessPlanner),
         Rc::new(datetime::planner::DatetimeFunctionPlanner),
         Rc::new(unicode::planner::UnicodeFunctionPlanner),

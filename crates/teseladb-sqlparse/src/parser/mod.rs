@@ -2470,6 +2470,8 @@ impl<'a> Parser<'a> {
         let span = tok.span;
         let regular_binary_operator = match &tok.token {
             Token::Spaceship => Some(BinaryOperator::Spaceship),
+            Token::LtDashGt => Some(BinaryOperator::LtDashGt),
+            Token::LtSharpGt => Some(BinaryOperator::LtSharpGt),
             Token::DoubleEq => Some(BinaryOperator::Eq),
             Token::Assignment => Some(BinaryOperator::Assignment),
             Token::Eq => Some(BinaryOperator::Eq),

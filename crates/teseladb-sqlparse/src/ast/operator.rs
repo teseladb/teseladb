@@ -75,8 +75,12 @@ pub enum BinaryOperator {
     GtEq,
     /// Less equal, e.g. `a <= b`
     LtEq,
-    /// Spaceship, e.g. `a <=> b`
+    /// Spaceship, e.g. `a <=> b`: the cosine distance of two vectors, otherwise `IS NOT DISTINCT FROM` (026 FR-052).
     Spaceship,
+    /// `a <-> b`: the euclidean distance of two vectors (026 FR-052).
+    LtDashGt,
+    /// `a <#> b`: the negated inner product of two vectors (026 FR-052).
+    LtSharpGt,
     /// Equal, e.g. `a = b`
     Eq,
     /// Not equal, e.g. `a <> b`
@@ -190,6 +194,8 @@ impl fmt::Display for BinaryOperator {
             BinaryOperator::GtEq => f.write_str(">="),
             BinaryOperator::LtEq => f.write_str("<="),
             BinaryOperator::Spaceship => f.write_str("<=>"),
+            BinaryOperator::LtDashGt => f.write_str("<->"),
+            BinaryOperator::LtSharpGt => f.write_str("<#>"),
             BinaryOperator::Eq => f.write_str("="),
             BinaryOperator::NotEq => f.write_str("<>"),
             BinaryOperator::And => f.write_str("AND"),

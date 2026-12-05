@@ -92,6 +92,10 @@ pub enum Token {
     GtEq,
     /// Spaceship operator <=>
     Spaceship,
+    /// `<->`, the euclidean distance between two vectors in the BI port (026 FR-052).
+    LtDashGt,
+    /// `<#>`, the negated inner product of two vectors in the BI port (026 FR-052).
+    LtSharpGt,
     /// Plus operator `+`
     Plus,
     /// Minus operator `-`
@@ -229,6 +233,8 @@ impl fmt::Display for Token {
             Token::Whitespace(ws) => write!(f, "{ws}"),
             Token::DoubleEq => f.write_str("=="),
             Token::Spaceship => f.write_str("<=>"),
+            Token::LtDashGt => f.write_str("<->"),
+            Token::LtSharpGt => f.write_str("<#>"),
             Token::Eq => f.write_str("="),
             Token::Neq => f.write_str("<>"),
             Token::Lt => f.write_str("<"),
@@ -697,6 +703,13 @@ impl State<'_> {
     /// return the next character but do not advance the stream
     pub fn peek(&mut self) -> Option<&char> {
         self.peekable.peek()
+    }
+
+    /// Whether the character after the next one is `ch`, without advancing the stream.
+    pub fn second_is(&self, ch: char) -> bool {
+        let mut ahead = self.peekable.clone();
+        ahead.next();
+        ahead.next() == Some(ch)
     }
 
     /// Return the current `Location` (line and column)
@@ -1269,7 +1282,7 @@ impl<'a> Tokenizer<'a> {
                 }
                 '<' => {
                     chars.next(); // consume
-                    match chars.peek() {
+                    match chars.peek().copied() {
                         Some('=') => {
                             chars.next();
                             match chars.peek() {
@@ -1286,6 +1299,16 @@ impl<'a> Tokenizer<'a> {
                         // and leave `+` to be tokenized separately.
                         Some('+') => Ok(Some(Token::Lt)),
                         Some('@') => self.consume_for_binop(chars, "<@", Token::ArrowAt),
+                        // `<->` and `<#>` (026 FR-052); `<-1` stays `<` and a negative number, `<#x` `<` and an
+                        // identifier.
+                        Some('-') if chars.second_is('>') => {
+                            chars.next();
+                            self.consume_for_binop(chars, "<->", Token::LtDashGt)
+                        }
+                        Some('#') if chars.second_is('>') => {
+                            chars.next();
+                            self.consume_for_binop(chars, "<#>", Token::LtSharpGt)
+                        }
                         _ => self.start_binop(chars, "<", Token::Lt),
                     }
                 }

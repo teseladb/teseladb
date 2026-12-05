@@ -37,6 +37,7 @@ impl TypePlanner for VectorTypePlanner {
 }
 
 pub mod distance;
+pub mod planner;
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests;

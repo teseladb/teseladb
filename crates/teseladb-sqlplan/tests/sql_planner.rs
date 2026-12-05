@@ -182,6 +182,22 @@ fn planned(sql: impl Into<String>) -> std::result::Result<String, Refusal> {
     work.expect("a thread").join().expect("planning overflows no stack")
 }
 
+/// The distance operators of vectors (026 FR-052) are functions the node's vector planner writes them as; without
+/// it, `<->` and `<#>` are refused by their name and `<=>` keeps its meaning.
+#[test]
+fn a_distance_operator_without_the_vector_planner_is_refused_by_its_name() {
+    for op in ["<->", "<#>"] {
+        let refusal = planned(format!("SELECT id {op} id FROM orders")).expect_err("refused");
+        assert_eq!(refusal.kind, Kind::NotImplemented, "{refusal:?}");
+        assert!(
+            refusal.text.contains(&format!("the operator {op} takes two vectors")),
+            "{refusal:?}"
+        );
+    }
+    let spaceship = planned("SELECT id <=> id FROM orders").expect("planned");
+    assert!(spaceship.contains("IS NOT DISTINCT FROM"), "{spaceship}");
+}
+
 #[test]
 fn a_select_becomes_a_plan_over_the_tables_of_the_catalogue() -> std::result::Result<(), Refusal> {
     assert_eq!(

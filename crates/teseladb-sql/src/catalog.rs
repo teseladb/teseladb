@@ -253,6 +253,8 @@ impl Functions {
         let planners: Vec<Rc<dyn ExprPlanner>> = vec![
             Rc::new(scalar::core::planner::CoreFunctionPlanner::default()),
             Rc::new(scalar::nested::planner::NestedFunctionPlanner),
+            // `<->`, `<=>` and `<#>` between vectors (026 FR-052).
+            Rc::new(scalar::vector::planner::VectorOperatorPlanner),
             Rc::new(scalar::nested::planner::FieldAccessPlanner),
             Rc::new(scalar::datetime::planner::DatetimeFunctionPlanner),
             Rc::new(scalar::unicode::planner::UnicodeFunctionPlanner),
@@ -588,6 +590,14 @@ mod tests {
         assert!(session.udaf_names().contains(&"count".to_owned()));
         assert!(session.udwf_names().contains(&"row_number".to_owned()));
         assert!(session.get_function_meta(&format!("pg_catalog.{name}")).is_some());
+    }
+
+    #[test]
+    fn a_statement_plans_the_distance_operators_of_vectors() {
+        let catalog = StatementCatalog::new("shop");
+        let planners: Vec<String> =
+            catalog.get_expr_planners().iter().map(|planner| format!("{planner:?}")).collect();
+        assert!(planners.iter().any(|name| name == "VectorOperatorPlanner"), "{planners:?}");
     }
 
     #[test]
