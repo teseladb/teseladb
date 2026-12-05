@@ -647,6 +647,35 @@ fn watched_of(
     watched_all(now, records).into_iter().filter(|w| w.ever_in(stream)).collect()
 }
 
+/// The intervals of the documents of `w`. A collection spread over partitions (003 FR-012,
+/// D-186) keeps its documents under each partition's number: a read of its changes reads every
+/// one of them, or it misses those of all but the first (the REST streams of a two-core node lost
+/// three of five inserts, and the oplog two of three).
+pub(crate) fn document_spans<B: Backend + ?Sized>(
+    backend: &mut B,
+    w: &Watched,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let (start, end) = documents_of(&w.entry);
+    super::partition_spans(backend, &start, &end).unwrap_or(vec![(start, end)])
+}
+
+/// The collections of `colls` by the numbers their documents' keys carry: each collection's
+/// own and, for one spread over partitions, each partition's.
+pub(crate) fn watched_by_id<'w, B: Backend + ?Sized>(
+    backend: &mut B,
+    colls: &'w [Watched],
+) -> BTreeMap<(u32, u32), &'w Watched> {
+    let mut by_id = BTreeMap::new();
+    for w in colls {
+        let (tenant, id) = (w.entry.tenant, w.entry.id);
+        by_id.insert((tenant, id), w);
+        for n in backend.partitions_at(tenant, id).into_iter().flat_map(|p| p.numbers()) {
+            by_id.insert((tenant, n), w);
+        }
+    }
+    by_id
+}
+
 /// The collections with documents of the catalog now and those the catalog changes in
 /// `records` dropped, with their renames.
 pub(crate) fn watched_all(
@@ -719,12 +748,7 @@ fn poll<B: Backend + ?Sized>(
         pushed.reads_documents() && w.names().any(|ns| pushed.reads(&ns.db, &ns.coll))
     };
     for w in colls.iter().filter(read) {
-        // A collection spread over partitions (003 FR-012, D-186) keeps its documents under
-        // each partition's number: the stream reads every one of them, or it misses the changes
-        // of all but the first (the REST streams of a two-core node lost three of five inserts).
-        let (start, end) = documents_of(&w.entry);
-        let spans = super::partition_spans(backend, &start, &end).unwrap_or(vec![(start, end)]);
-        for (start, end) in spans {
+        for (start, end) in document_spans(backend, w) {
             let (more, mark) = backend.changes(&start, &end, from)?;
             resolved = resolved.min(mark);
             rows.extend(more);
@@ -733,15 +757,7 @@ fn poll<B: Backend + ?Sized>(
     if resolved <= from {
         return Ok(());
     }
-    // Each partition's number names its collection too.
-    let mut by_id: BTreeMap<(u32, u32), &Watched> = BTreeMap::new();
-    for w in &colls {
-        let (tenant, id) = (w.entry.tenant, w.entry.id);
-        by_id.insert((tenant, id), w);
-        for n in backend.partitions_at(tenant, id).into_iter().flat_map(|p| p.numbers()) {
-            by_id.insert((tenant, n), w);
-        }
-    }
+    let by_id = watched_by_id(backend, &colls);
     let versions = rows.into_iter().filter(|r| r.ts <= resolved).map(|r| Versioned {
         key: r.key,
         ts: r.ts,
