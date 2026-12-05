@@ -83,6 +83,7 @@ Softsign
 ThresholdedRelu
 
 # The shape and layout operators (tensor/layout, T244).
+Flatten
 Identity
 Shape
 Size

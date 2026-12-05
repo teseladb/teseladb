@@ -1,8 +1,12 @@
 // Origin: 35fd2e6572891ebf6302f71bb93973f77e10b7ef73b673ee0b317c98e32c80c6
 // Origin: fa525e560855bb1639674a818b7aa231b92176993c769cae3c492905ef80fd19
 // Origin: b366d775d99c5a2f86f898c11dd6ffb35aef444b630eddae81cabc969b0cd21f
+// Origin: ca79f3eca15ef81da06adf46e040a6ffeac9dc2e921f80bd65a1fbf3a37eb817
 //! The shape and layout operators (026 T244, FR-117), from the original's kernels on the CPU
-//! (`core/providers/cpu/tensor`): Shape, Size and Identity so far.
+//! (`core/providers/cpu/tensor`, and `nn` for Flatten): Shape, Size, Identity and Flatten so far.
+//!
+//! Flatten copies its input into a matrix whose rows are the dimensions before `axis` (1 by default) and whose columns
+//! are those from it; a negative axis counts from the end, and an axis above the rank is refused.
 //!
 //! Shape gives the dimensions of its input as int64, from `start` (0 by default) to `end` (the rank by default), each
 //! one counted from the end when negative and clamped to the rank. Size gives the number of elements of its input as
@@ -40,6 +44,16 @@ const SIZE_RANGES: &[Range] = &[
     (1, Some(12)),
     (13, Some(18)),
     (19, Some(20)),
+    (21, Some(22)),
+    (23, Some(23)),
+    (24, Some(24)),
+    (25, None),
+];
+const FLATTEN_RANGES: &[Range] = &[
+    (1, Some(8)),
+    (9, Some(10)),
+    (11, Some(12)),
+    (13, Some(20)),
     (21, Some(22)),
     (23, Some(23)),
     (24, Some(24)),
@@ -166,6 +180,35 @@ fn create_identity(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelEr
     Ok(Box::new(Identity))
 }
 
+/// The kernel of Flatten: its attribute `axis`.
+struct Flatten {
+    axis: i64,
+}
+
+impl OpKernel for Flatten {
+    fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
+        let input = ctx.required_input(0)?;
+        let dims = input.shape().dims();
+        let rank = as_i64(dims.len())?;
+        // The valid axes are [-rank, rank]; a negative one counts from the end.
+        let axis = if self.axis < 0 { self.axis + rank } else { self.axis };
+        if axis < 0 || axis > rank {
+            return Err(KernelError::Invalid(format!(
+                "Flatten: axis {} is outside [-{rank}, {rank}], the rank of the input tensor must be >= axis",
+                self.axis
+            )));
+        }
+        let (rows, columns) = dims.split_at(axis as usize);
+        let shape = shape_of(&[rows.iter().product(), columns.iter().product()])?;
+        let output = ctx.required_output(0, shape)?;
+        copy_elements(input, output)
+    }
+}
+
+fn create_flatten(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(Box::new(Flatten { axis: info.attr_int_or("axis", 1)? }))
+}
+
 /// Registers the kernels of the family.
 ///
 /// # Errors
@@ -182,6 +225,9 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
     }
     for &range in IDENTITY_T_RANGES {
         registry.register(def("Identity", range, &[(T, &DataType::ALL)]), create_identity)?;
+    }
+    for &range in FLATTEN_RANGES {
+        registry.register(def("Flatten", range, &[(T, &DataType::ALL)]), create_flatten)?;
     }
     for &range in IDENTITY_V_RANGES {
         registry.register(def("Identity", range, &[(V, &DataType::ALL)]), create_identity)?;
