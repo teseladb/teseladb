@@ -504,7 +504,9 @@ fn exp_float() {
     let mut test = OpTester::new("Exp");
     let input = [0.0f32, 1.0, 2.0, 10.0];
     test.add_input::<f32>(&[2, 2], &input);
-    test.add_output::<f32>(&[2, 2], &input.map(f32::exp));
+    // The original's expected values are `std::exp` of each float; here the exponential in `f64` rounded to `f32`,
+    // the correctly rounded value, which Miri's deliberately imprecise `f32::exp` would not give.
+    test.add_output::<f32>(&[2, 2], &input.map(|x| f64::from(x).exp() as f32));
     test.set_output_rel_err(2e-7);
     test.run();
 }

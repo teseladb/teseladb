@@ -229,11 +229,14 @@ pub(super) use neon::Neon;
 mod neon {
     use super::{FloatChoice, FloatKernel, Lanes, LanesInt};
     use std::arch::aarch64::{
-        float32x4_t, int32x4_t, vaddq_f32, vaddq_s32, vaddvq_f32, vandq_u32, vbicq_u32, vcgtq_f32,
-        vcvtq_s32_f32, vdivq_f32, vdupq_n_f32, vdupq_n_s32, veorq_u32, vfmaq_f32, vfmsq_f32,
-        vgetq_lane_f32, vld1q_f32, vmaxq_f32, vmaxq_s32, vmaxvq_f32, vminq_f32, vminq_s32,
-        vminvq_f32, vmulq_f32, vorrq_u32, vreinterpretq_f32_s32, vreinterpretq_f32_u32,
+        float32x4_t, int32x4_t, vaddq_f32, vaddq_s32, vandq_u32, vbicq_u32, vcgtq_f32, vdivq_f32,
+        vdupq_n_f32, vdupq_n_s32, veorq_u32, vfmaq_f32, vfmsq_f32, vgetq_lane_f32, vld1q_f32,
+        vmaxq_s32, vminq_s32, vmulq_f32, vorrq_u32, vreinterpretq_f32_s32, vreinterpretq_f32_u32,
         vreinterpretq_s32_f32, vreinterpretq_u32_f32, vshlq_n_s32, vst1q_f32, vsubq_f32, vsubq_s32,
+    };
+    #[cfg(not(miri))]
+    use std::arch::aarch64::{
+        vaddvq_f32, vcvtq_s32_f32, vmaxq_f32, vmaxvq_f32, vminq_f32, vminvq_f32,
     };
 
     /// NEON, which every aarch64 CPU has.
@@ -243,6 +246,46 @@ mod neon {
     impl Neon {
         pub(in crate::func) fn new(kernel: FloatKernel) -> Option<Neon> {
             (kernel.choice() == FloatChoice::Neon).then_some(Neon(()))
+        }
+    }
+
+    // Miri does not interpret NEON's FMAX and FMIN (nor their reductions), the sum across a vector or the conversion
+    // to integers; under Miri the same results come from the lanes one by one with the instructions' rules: for
+    // FMAX and FMIN a NaN wins, and +0 is the maximum and -0 the minimum of the two zeros; FADDV adds the lanes in
+    // pairs.
+
+    #[cfg(miri)]
+    fn fmax(a: f32, b: f32) -> f32 {
+        if a.is_nan() || b.is_nan() {
+            return if a.is_nan() { a } else { b };
+        }
+        if a == b { f32::from_bits(a.to_bits() & b.to_bits()) } else { a.max(b) }
+    }
+
+    #[cfg(miri)]
+    fn fmin(a: f32, b: f32) -> f32 {
+        if a.is_nan() || b.is_nan() {
+            return if a.is_nan() { a } else { b };
+        }
+        if a == b { f32::from_bits(a.to_bits() | b.to_bits()) } else { a.min(b) }
+    }
+
+    #[cfg(miri)]
+    impl Neon {
+        fn array(self, v: float32x4_t) -> [f32; 4] {
+            let mut a = [0.0f32; 4];
+            self.store(v, &mut a);
+            a
+        }
+
+        fn lanewise(self, a: float32x4_t, b: float32x4_t, f: fn(f32, f32) -> f32) -> float32x4_t {
+            let (a, b) = (self.array(a), self.array(b));
+            self.load(&[f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2]), f(a[3], b[3])])
+        }
+
+        fn fold(self, v: float32x4_t, f: fn(f32, f32) -> f32) -> f32 {
+            let a = self.array(v);
+            f(f(a[0], a[1]), f(a[2], a[3]))
         }
     }
 
@@ -305,23 +348,38 @@ mod neon {
         }
         #[inline(always)]
         fn max(self, a: float32x4_t, b: float32x4_t) -> float32x4_t {
-            neon!(vmaxq_f32(a, b))
+            #[cfg(not(miri))]
+            return neon!(vmaxq_f32(a, b));
+            #[cfg(miri)]
+            return self.lanewise(a, b, fmax);
         }
         #[inline(always)]
         fn min(self, a: float32x4_t, b: float32x4_t) -> float32x4_t {
-            neon!(vminq_f32(a, b))
+            #[cfg(not(miri))]
+            return neon!(vminq_f32(a, b));
+            #[cfg(miri)]
+            return self.lanewise(a, b, fmin);
         }
         #[inline(always)]
         fn reduce_add(self, v: float32x4_t) -> f32 {
-            neon!(vaddvq_f32(v))
+            #[cfg(not(miri))]
+            return neon!(vaddvq_f32(v));
+            #[cfg(miri)]
+            return self.fold(v, |x, y| x + y);
         }
         #[inline(always)]
         fn reduce_max(self, v: float32x4_t) -> f32 {
-            neon!(vmaxvq_f32(v))
+            #[cfg(not(miri))]
+            return neon!(vmaxvq_f32(v));
+            #[cfg(miri)]
+            return self.fold(v, fmax);
         }
         #[inline(always)]
         fn reduce_min(self, v: float32x4_t) -> f32 {
-            neon!(vminvq_f32(v))
+            #[cfg(not(miri))]
+            return neon!(vminvq_f32(v));
+            #[cfg(miri)]
+            return self.fold(v, fmin);
         }
         #[inline(always)]
         fn lane0(self, v: float32x4_t) -> f32 {
@@ -369,7 +427,16 @@ mod neon {
         }
         #[inline(always)]
         fn trunc_i(self, a: float32x4_t) -> int32x4_t {
-            neon!(vcvtq_s32_f32(a))
+            #[cfg(not(miri))]
+            return neon!(vcvtq_s32_f32(a));
+            // FCVTZS saturates and turns NaN into 0, as `as` does.
+            #[cfg(miri)]
+            return {
+                let a = self.array(a);
+                let i = [a[0] as i32, a[1] as i32, a[2] as i32, a[3] as i32];
+                // SAFETY: `i` holds the four elements read; NEON is present.
+                unsafe { std::arch::aarch64::vld1q_s32(i.as_ptr()) }
+            };
         }
         #[inline(always)]
         fn cast_i(self, a: float32x4_t) -> int32x4_t {

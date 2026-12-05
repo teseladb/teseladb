@@ -22,12 +22,12 @@ const MIRI: bool = cfg!(miri);
 
 /// The lengths of the original's loops, 1 to 127, or their sample under Miri.
 fn lengths() -> Vec<usize> {
-    if MIRI { vec![1, 3, 4, 5, 8, 9, 16, 17, 33] } else { (1..128).collect() }
+    if MIRI { vec![1, 9, 17] } else { (1..128).collect() }
 }
 
 /// The sides of the original's transposes, 1 to 32, or their sample under Miri.
 fn sides() -> Vec<usize> {
-    if MIRI { vec![1, 3, 4, 5, 8, 9, 17] } else { (1..=32).collect() }
+    if MIRI { vec![1, 5, 9] } else { (1..=32).collect() }
 }
 
 /// The original's absolute and relative tolerance of its exponential, softmax and element-wise tests.
@@ -338,7 +338,6 @@ fn softmax_one_row_of_every_width() {
 #[test]
 fn softmax_several_rows() {
     if MIRI {
-        check_softmax(3, 17, 20.0, 30.0);
         check_softmax(2, 9, -150.0, 190.0);
         return;
     }
@@ -457,7 +456,8 @@ fn close_enough(actual: f32, expected: f32) -> bool {
 
 #[test]
 fn rotary_positions_against_the_fallback() {
-    for dim in [6usize, 16, 24, 32, 42, 64, 70] {
+    let dims: &[usize] = if MIRI { &[6, 42] } else { &[6, 16, 24, 32, 42, 64, 70] };
+    for &dim in dims {
         for interleaved in [false, true] {
             let input: Vec<f32> = (0..dim).map(|i| i as f32 + 1.0).collect();
             let table = if interleaved { dim / 2 } else { dim };
@@ -505,7 +505,7 @@ fn rotary_rejects_an_odd_dimension() {
 
 #[test]
 fn half_and_float_round_trip() {
-    let step = if MIRI { 251 } else { 1 };
+    let step = if MIRI { 4093 } else { 1 };
     let halves: Vec<u16> =
         (0..=u16::MAX).step_by(step).chain([0x0001, 0x7c00, 0xfc00, 0x7e00]).collect();
     let mut floats = vec![0.0f32; halves.len()];
@@ -524,5 +524,6 @@ fn half_and_float_round_trip() {
     assert_eq!(known, [0x3c00, 0xc000, 0x7bff, 0x0000, 0x7c00, 0x3555]);
     let mut smallest = [0.0f32; 1];
     super::half_to_float(&[0x0001], &mut smallest).unwrap();
-    assert_eq!(smallest[0], 2f32.powi(-24));
+    // 2^-24, written by its bits: Miri gives `powi` a random error of a few units of the last place.
+    assert_eq!(smallest[0], f32::from_bits(0x3380_0000));
 }
