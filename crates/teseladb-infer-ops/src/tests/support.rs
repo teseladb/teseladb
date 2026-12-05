@@ -469,6 +469,26 @@ impl RandomValueGenerator {
     pub(crate) fn uniform(&mut self, count: usize, min: f32, max: f32) -> Vec<f32> {
         (0..count).map(|_| self.canonical() * (max - min) + min).collect()
     }
+
+    /// `Discrete(dims, candidates)`: `count` values each drawn among `candidates` by libstdc++'s
+    /// `uniform_int_distribution` over the engine, which scales the engine's range down to the candidates and draws
+    /// again past the last whole multiple.
+    pub(crate) fn discrete<T: Copy>(&mut self, count: usize, candidates: &[T]) -> Vec<T> {
+        let engine_range = MINSTD_MODULUS - 2;
+        let wanted = candidates.len() as u64;
+        let scaling = engine_range / wanted;
+        let past = wanted * scaling;
+        (0..count)
+            .map(|_| {
+                loop {
+                    let drawn = self.next() - 1;
+                    if drawn < past {
+                        break candidates[(drawn / scaling) as usize];
+                    }
+                }
+            })
+            .collect()
+    }
 }
 
 /// The original's activation inputs: ordinary values, values whose exponential overflows, the smallest normal and

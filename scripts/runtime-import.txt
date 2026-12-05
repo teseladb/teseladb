@@ -144,6 +144,12 @@ crates/teseladb-infer-ops/src/math/linalg/tests/einsum.rs
 crates/teseladb-infer-ops/src/math/linalg/tests/gemm.rs
 crates/teseladb-infer-ops/src/math/linalg/tests/matmul.rs
 crates/teseladb-infer-ops/src/math/unary/mod.rs
+crates/teseladb-infer-ops/src/nn/norm/tests/batch_norm.rs
+crates/teseladb-infer-ops/src/nn/norm/tests/instance_norm.rs
+crates/teseladb-infer-ops/src/nn/norm/tests/layer_norm_op.rs
+crates/teseladb-infer-ops/src/nn/norm/tests/lp_norm.rs
+crates/teseladb-infer-ops/src/nn/norm/tests/mean_variance_normalization.rs
+crates/teseladb-infer-ops/src/nn/norm/tests/rms_norm.rs
 crates/teseladb-infer-ops/src/math/unary/tests.rs
 crates/teseladb-infer-ops/src/reduction/aggregate.rs
 crates/teseladb-infer-ops/src/reduction/cumulative.rs

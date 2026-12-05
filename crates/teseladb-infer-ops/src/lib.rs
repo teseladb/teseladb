@@ -47,5 +47,6 @@ pub fn cpu_kernels() -> Result<KernelRegistry, KernelRegistryError> {
     tensor::layout::register(&mut registry)?;
     tensor::index::register(&mut registry)?;
     reduction::register(&mut registry)?;
+    nn::norm::register(&mut registry)?;
     Ok(registry)
 }
