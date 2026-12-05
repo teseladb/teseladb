@@ -64,7 +64,7 @@ const CONTINUATION: &[u8] = b"##";
 const MAX_WORD_CHARS: usize = 100;
 
 /// One fixed text with what the reference gives it.
-pub(super) struct Case {
+pub(crate) struct Case {
     pub text: String,
     pub ids: Vec<u32>,
     pub normalized: String,
@@ -72,7 +72,7 @@ pub(super) struct Case {
 }
 
 /// A test data file, read.
-pub(super) struct Data {
+pub(crate) struct Data {
     pub unigram: bool,
     pub unk_id: u32,
     pub limits: Limits,
@@ -145,7 +145,7 @@ pub(super) fn scores_bytes(scores: &[(u32, f64)]) -> Vec<u8> {
 }
 
 /// The data file `name`, read once per test process: under Miri the reading takes seconds.
-pub(super) fn load(name: &str) -> &'static Data {
+pub(crate) fn load(name: &str) -> &'static Data {
     static LOADED: [OnceLock<Data>; DATA.len()] = [const { OnceLock::new() }; DATA.len()];
     let index = DATA.iter().position(|d| d.0 == name).unwrap();
     LOADED[index].get_or_init(|| read(name, DATA[index].1))
@@ -193,7 +193,7 @@ fn read(name: &str, bytes: &[u8]) -> Data {
 }
 
 impl Data {
-    pub(super) fn added_tokens(&self) -> Vec<AddedToken<'_>> {
+    pub(crate) fn added_tokens(&self) -> Vec<AddedToken<'_>> {
         self.added.iter().map(|(content, id)| AddedToken { content, id: *id }).collect()
     }
 
@@ -201,7 +201,7 @@ impl Data {
         Charsmap::from_bytes(&self.charsmap).unwrap()
     }
 
-    pub(super) fn tokenizer<'d>(&'d self, added: &'d [AddedToken<'d>]) -> Tokenizer<'d> {
+    pub(crate) fn tokenizer<'d>(&'d self, added: &'d [AddedToken<'d>]) -> Tokenizer<'d> {
         let vocab = Vocab::from_bytes(&self.vocab).unwrap();
         let pipeline = if self.unigram {
             Pipeline::Unigram {

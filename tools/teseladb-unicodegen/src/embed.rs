@@ -4,7 +4,8 @@
 //! Each table follows the Unicode version the reference tokenizer library follows for that piece (the list's header
 //! says how it was found): the BERT normalizer's and pre-tokenizer's categories from the lines of the 8.0.0
 //! `UnicodeData.txt`, NFD from 9.0.0, the classes of the BPE pre-tokenizer's pattern from 16.0.0, and the lowercase
-//! mappings, White_Space and grapheme clusters from 17.0.0.
+//! mappings, White_Space and grapheme clusters from 17.0.0. The chunkers' sentences (026 T123) use Sentence_Break of
+//! 17.0.0, the version of the grapheme clusters.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -77,6 +78,24 @@ const CATEGORIES: [&str; 30] = [
     "Pi", "Pf", "Po", "Sm", "Sc", "Sk", "So", "Zs", "Zl", "Zp", "Cc", "Cf", "Cs", "Co",
 ];
 
+/// The values of Sentence_Break, by their code in the tables (0 is Other).
+const SENTENCE_BREAKS: [&str; 15] = [
+    "Other",
+    "CR",
+    "LF",
+    "Extend",
+    "Sep",
+    "Format",
+    "Sp",
+    "Lower",
+    "Upper",
+    "OLetter",
+    "Numeric",
+    "ATerm",
+    "SContinue",
+    "STerm",
+    "Close",
+];
 /// The values of Grapheme_Cluster_Break, by their code in the tables (0 is Other).
 const GRAPHEME_BREAKS: [&str; 14] = [
     "Other",
@@ -240,6 +259,8 @@ pub struct EmbedTables {
     pub categories: Vec<(u32, u32, u8)>,
     /// `(first, last, record)` of the grapheme properties (17.0.0).
     pub graphemes: Vec<(u32, u32, u8)>,
+    /// `(first, last, code)` of Sentence_Break (17.0.0), for the chunkers' sentences.
+    pub sentences: Vec<(u32, u32, u8)>,
 }
 
 fn classes(files: &Files<'_>) -> Result<Vec<(u32, u32, u8)>, String> {
@@ -416,6 +437,20 @@ fn graphemes(files: &Files<'_>) -> Result<Vec<(u32, u32, u8)>, String> {
     Ok(runs(&records))
 }
 
+fn sentences(files: &Files<'_>) -> Result<Vec<(u32, u32, u8)>, String> {
+    let mut codes = vec![0u8; CODE_POINTS];
+    let breaks = files.read("17.0.0/ucd/auxiliary/SentenceBreakProperty.txt")?;
+    for (a, b, fields) in property_lines("SentenceBreakProperty.txt", &breaks)? {
+        let value = fields.first().copied().unwrap_or_default();
+        let code = SENTENCE_BREAKS
+            .iter()
+            .position(|v| *v == value)
+            .ok_or_else(|| format!("SentenceBreakProperty.txt: value '{value}'"))?;
+        codes[a as usize..=b as usize].fill(code as u8);
+    }
+    Ok(runs(&codes))
+}
+
 /// The tables built from the files of the list under `root`.
 pub fn build_embed(root: &Path) -> Result<EmbedTables, String> {
     let (dir, _) = crate::pinned(root, EMBED_LIST)?;
@@ -430,6 +465,7 @@ pub fn build_embed(root: &Path) -> Result<EmbedTables, String> {
         lowercase_expanded,
         categories: categories(&files)?,
         graphemes: graphemes(&files)?,
+        sentences: sentences(&files)?,
     })
 }
 
@@ -512,6 +548,7 @@ impl EmbedTables {
             "Code in [`GRAPHEME`], after [`INCB_SHIFT`], of Indic_Conjunct_Break",
             &INCB_VALUES,
         );
+        codes(&mut out, "SB", "Code in [`SENTENCE`] of Sentence_Break", &SENTENCE_BREAKS);
         let _ = writeln!(
             out,
             "/// The longest decomposition in [`DECOMPOSITIONS`], in code points.\npub const MAX_DECOMPOSITION: usize = {MAX_DECOMPOSITION};"
@@ -574,6 +611,14 @@ impl EmbedTables {
             "GRAPHEME",
             "(u32, u32, u8)",
             &self.graphemes,
+            range3,
+        );
+        table(
+            &mut out,
+            "`(first, last, code)` of Sentence_Break of Unicode 17.0.0, the sentences of the chunkers.",
+            "SENTENCE",
+            "(u32, u32, u8)",
+            &self.sentences,
             range3,
         );
         out

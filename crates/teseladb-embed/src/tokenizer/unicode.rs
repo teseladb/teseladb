@@ -100,3 +100,8 @@ pub fn general_category(c: char) -> u8 {
 pub fn grapheme_record(c: char) -> u8 {
     in_ranges(tables::GRAPHEME, c)
 }
+
+/// The Sentence_Break code of `c` in [`tables::SENTENCE`] (Unicode 17.0.0); [`tables::SB_OTHER`] if none.
+pub fn sentence_break(c: char) -> u8 {
+    in_ranges(tables::SENTENCE, c)
+}
