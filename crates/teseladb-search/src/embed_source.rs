@@ -91,11 +91,12 @@ impl<J: EmbedJob> TokenCounter for JobCounter<'_, J> {
 /// first. A string is cut with the chunker in steps; an array, only with `array`, gives one passage
 /// per string that is not empty. False when a passage gave no vector: its document counts once
 /// in `documents_failed`, and the passages that did embed stay. The passages past the cap per
-/// document are not embedded and count in `passages_dropped` (FR-024).
+/// document, or past `room`, what is left of the index's `maxPassagesPerIndex`, are not embedded
+/// and count in `passages_dropped` (FR-024, FR-071).
 pub(crate) fn embed_passages<J: EmbedJob>(
     job: &mut J,
     value: Option<&Value>,
-    config: &ChunkConfig,
+    (config, room): (&ChunkConfig, usize),
     (budget, dims): (u32, usize),
     tally: &mut EmbedTally,
     out: &mut Vec<PassageVector>,
@@ -123,15 +124,16 @@ pub(crate) fn embed_passages<J: EmbedJob>(
                 })
                 .collect();
             let chunked = chunk_array(texts.iter().copied());
-            dropped = chunked.dropped;
-            for p in chunked.passages {
+            let kept = chunked.passages.len().min(room);
+            dropped = chunked.dropped + (chunked.passages.len() - kept);
+            for p in chunked.passages.into_iter().take(kept) {
                 let text = texts.get(p.ordinal as usize).copied().flatten().unwrap_or_default();
                 embed_one(job, text, p, out);
             }
         }
         (_, Some(Value::String(text))) if !text.is_empty() => {
             let bytes = (budget.max(1) as usize).saturating_mul(CHUNK_BYTES_PER_TOKEN);
-            let mut chunker = Chunker::new(text, config);
+            let mut chunker = Chunker::with_cap(text, config, room);
             let mut closed = Vec::new();
             loop {
                 let progress =
@@ -192,6 +194,16 @@ pub trait EmbedSource {
 
     /// The tokens a step reads at most.
     fn step_tokens(&self) -> u32;
+
+    /// The most passages an index holds, the tenant's `maxPassagesPerIndex` (026 FR-071); `None`
+    /// for no limit.
+    fn passage_cap(&self) -> Option<u64> {
+        None
+    }
+
+    /// The tokens one batch of versions embedded, which the tenant's `embedTokensPerSecond` counts
+    /// (026 FR-071).
+    fn spent(&mut self, _tokens: u64) {}
 }
 
 /// The job of an index without automatic embedding fields: there is none, so applying a version
@@ -343,16 +355,28 @@ pub(crate) mod testing {
         }
     }
 
-    /// Hands out [`FakeJob`]s and counts the jobs and the steps.
+    /// Hands out [`FakeJob`]s and counts the jobs, the steps and the tokens it heard were spent.
     pub(crate) struct FakeSource {
         budget: u32,
         jobs: usize,
         steps: Rc<Cell<u64>>,
+        cap: Option<u64>,
+        spent: u64,
     }
 
     impl FakeSource {
         pub(crate) fn new(budget: u32) -> FakeSource {
-            FakeSource { budget, jobs: 0, steps: Rc::new(Cell::new(0)) }
+            FakeSource { budget, jobs: 0, steps: Rc::new(Cell::new(0)), cap: None, spent: 0 }
+        }
+
+        /// The same source with the tenant's `maxPassagesPerIndex` of `cap`.
+        pub(crate) fn with_passage_cap(self, cap: u64) -> FakeSource {
+            FakeSource { cap: Some(cap), ..self }
+        }
+
+        /// The tokens the indexer said it spent.
+        pub(crate) fn spent(&self) -> u64 {
+            self.spent
         }
 
         /// Jobs handed out.
@@ -377,6 +401,14 @@ pub(crate) mod testing {
 
         fn step_tokens(&self) -> u32 {
             self.budget
+        }
+
+        fn passage_cap(&self) -> Option<u64> {
+            self.cap
+        }
+
+        fn spent(&mut self, tokens: u64) {
+            self.spent += tokens;
         }
     }
 

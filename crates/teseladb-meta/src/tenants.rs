@@ -101,6 +101,11 @@ pub struct TenantLimits {
     /// Whether the tenant's users may run SQL by any entry (025 FR-079, `sqlEnabled`); on
     /// unless support turns it off.
     pub sql_enabled: bool,
+    /// Tokens the tenant's embeddings take per second on each node (026 FR-071,
+    /// `embedTokensPerSecond`).
+    pub embed_tokens_per_second: u64,
+    /// Passages each search index of the tenant holds (026 FR-071, `maxPassagesPerIndex`).
+    pub max_passages_per_index: u64,
 }
 
 /// The bit of the limits' last byte that says a service user follows (the byte was a `bool`
@@ -111,6 +116,9 @@ const ARCHIVE_ENABLED: u8 = 2;
 /// The bit of the same byte set when the SQL is off (025 FR-079): set only when off, so limits
 /// with the SQL on, its default, are written as before the switch existed.
 const SQL_DISABLED: u8 = 4;
+/// The bit of the same byte set when the two limits of the embeddings follow (026 FR-071): set
+/// only when one of them is not 0, so limits without them are written as before them.
+const EMBED_LIMITS: u8 = 8;
 
 impl Default for TenantLimits {
     fn default() -> Self {
@@ -130,6 +138,8 @@ impl Default for TenantLimits {
             service_user: None,
             archive_enabled: false,
             sql_enabled: true,
+            embed_tokens_per_second: 0,
+            max_passages_per_index: 0,
         }
     }
 }
@@ -137,13 +147,27 @@ impl Default for TenantLimits {
 impl TenantLimits {
     /// Writes the limits into an entry or a snapshot.
     pub fn encode(&self, e: &mut Encoder) {
-        self.encode_as(e, true);
+        self.encode_in(e, true, true);
+    }
+
+    /// Whether it sets a limit of the embeddings, which the formats before 29 do not write.
+    pub fn limits_embedding(&self) -> bool {
+        self.embed_tokens_per_second > 0 || self.max_passages_per_index > 0
     }
 
     /// [`TenantLimits::encode`], with the archive and SQL switches or without them (the formats
-    /// before them).
+    /// before them), and without the limits of the embeddings.
     pub fn encode_as(&self, e: &mut Encoder, archive: bool) {
+        self.encode_in(e, archive, false);
+    }
+
+    /// [`TenantLimits::encode_as`], with the limits of the embeddings when `embed` (format 29).
+    pub fn encode_in(&self, e: &mut Encoder, archive: bool, embed: bool) {
+        let embed = embed && self.limits_embedding();
         let mut flags = 0;
+        if embed {
+            flags |= EMBED_LIMITS;
+        }
         if self.service_user.is_some() {
             flags |= HAS_SERVICE_USER;
         }
@@ -169,6 +193,9 @@ impl TenantLimits {
         if let Some(u) = &self.service_user {
             e.str(&u.user).str(&u.db);
         }
+        if embed {
+            e.u64(self.embed_tokens_per_second).u64(self.max_passages_per_index);
+        }
     }
 
     /// Reads what [`TenantLimits::encode`] wrote.
@@ -190,7 +217,7 @@ impl TenantLimits {
         };
         let at = d.position();
         let flags = d.u8()?;
-        if flags & !(HAS_SERVICE_USER | ARCHIVE_ENABLED | SQL_DISABLED) != 0 {
+        if flags & !(HAS_SERVICE_USER | ARCHIVE_ENABLED | SQL_DISABLED | EMBED_LIMITS) != 0 {
             return Err(DecodeError::InvalidValue { offset: at });
         }
         l.archive_enabled = flags & ARCHIVE_ENABLED != 0;
@@ -198,6 +225,10 @@ impl TenantLimits {
         if flags & HAS_SERVICE_USER != 0 {
             l.service_user =
                 Some(ServiceUser { user: d.str()?.to_owned(), db: d.str()?.to_owned() });
+        }
+        if flags & EMBED_LIMITS != 0 {
+            l.embed_tokens_per_second = d.u64()?;
+            l.max_passages_per_index = d.u64()?;
         }
         Ok(l)
     }
@@ -222,8 +253,8 @@ impl TenantState {
         cfg!(teseladb_bug = "suspend_ignored") || !self.suspended
     }
 
-    fn encode(&self, e: &mut Encoder, archive: bool) {
-        self.limits.encode_as(e, archive);
+    fn encode(&self, e: &mut Encoder, archive: bool, embed: bool) {
+        self.limits.encode_in(e, archive, embed);
         e.bool(self.suspended).var(self.allowed_sources.len() as u64);
         for s in &self.allowed_sources {
             e.str(s);
@@ -304,16 +335,17 @@ impl Tenants {
     /// Writes the table into Group 0's snapshot, with each tenant's state unless `with_state` is
     /// false (the format before it, 007 FR-030).
     pub fn encode_with(&self, e: &mut Encoder, with_state: bool) {
-        self.encode_as(e, with_state, true);
+        self.encode_as(e, with_state, true, true);
     }
 
-    /// [`Tenants::encode_with`], with the archive switch or without it (formats before 23).
-    pub fn encode_as(&self, e: &mut Encoder, with_state: bool, archive: bool) {
+    /// [`Tenants::encode_with`], with the archive switch or without it (formats before 23), and
+    /// with the limits of the embeddings or without them (formats before 29).
+    pub fn encode_as(&self, e: &mut Encoder, with_state: bool, archive: bool, embed: bool) {
         e.u32(self.last).var(self.names.len() as u64);
         for (id, n) in &self.names {
             e.u32(*id).str(n);
             if with_state {
-                self.states.get(id).cloned().unwrap_or_default().encode(e, archive);
+                self.states.get(id).cloned().unwrap_or_default().encode(e, archive, embed);
             }
         }
     }

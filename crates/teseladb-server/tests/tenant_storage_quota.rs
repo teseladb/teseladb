@@ -3,10 +3,15 @@
 //! `storageBytes`; reads, deletes, `drop` and an `update` that only `$unset`s go on; deleting
 //! frees it at the next read of its data; the default tenant is never held; and `maxCollections`,
 //! `maxDatabases` and `maxSearchIndexes` refuse what goes past them, also a collection created by
-//! writing to it.
+//! writing to it. 026 T136 (FR-071): past `embedTokensPerSecond` the embedding of the tenant's documents is held
+//! back without failing its writes and the embedding of its queries answers `EmbeddingQuotaExceeded`, and past
+//! `maxPassagesPerIndex` the passages of an index are not indexed and count in its metric.
 
 #[cfg(target_os = "linux")]
 mod common;
+#[cfg(target_os = "linux")]
+#[path = "common/embed.rs"]
+mod embed;
 #[cfg(target_os = "linux")]
 #[path = "common/procs.rs"]
 mod procs;
@@ -41,9 +46,154 @@ fn main() {
                 "the_objects_of_the_archive_count_in_the_storage_quota",
                 the_objects_of_the_archive_count_in_the_storage_quota,
             ),
+            (
+                "embedding_holds_back_and_drops_at_the_tenant_limits",
+                embedding_holds_back_and_drops_at_the_tenant_limits,
+            ),
         ],
-        &[("secured", |a| secured::config(a.join.clone())), ("archived", archived_config)],
+        &[
+            ("secured", |a| secured::config(a.join.clone())),
+            ("archived", archived_config),
+            ("embedding", embedding_config),
+        ],
     );
+}
+
+/// The recipe `embedding`: `secured` with memory for the test's embedding model (026 FR-014).
+#[cfg(target_os = "linux")]
+fn embedding_config(a: &teseladb_server::procs::NodeArgs) -> teseladb_server::node::NodeConfig {
+    teseladb_server::node::NodeConfig {
+        inference: teseladb_server::node_versions::inference(&[], embed::MEMORY),
+        ..secured::config(a.join.clone())
+    }
+}
+
+/// A node process of the recipe `embedding`, ready.
+#[cfg(target_os = "linux")]
+fn start_embedding(join: Vec<String>) -> NodeProc {
+    let node = teseladb_server::procs::start_self("embedding", &join, None, &[]);
+    assert!(node.wait_ready(common::READY));
+    node
+}
+
+/// `EmbeddingQuotaExceeded` (026 `contracts/options-metrics.md`).
+#[cfg(target_os = "linux")]
+const EMBEDDING_QUOTA_EXCEEDED: i32 = 1_000_000_008;
+
+/// The sum of the series of `name` of index `index` in the `/metrics` of node `n`.
+#[cfg(target_os = "linux")]
+fn index_metric(n: &NodeProc, name: &str, index: &str) -> u64 {
+    let text = metrics(n);
+    let label = format!("index=\"{index}\"");
+    text.lines()
+        .filter(|l| l.starts_with(&format!("{name}{{")) && l.contains(&label))
+        .filter_map(|l| l.rsplit_once(' ')?.1.parse::<u64>().ok())
+        .sum()
+}
+
+/// `teseladb_tenant_throttled_seconds_total` of tenant `acme` on node `n`.
+#[cfg(target_os = "linux")]
+fn throttled_seconds(n: &NodeProc) -> f64 {
+    let prefix = "teseladb_tenant_throttled_seconds_total{tenant=\"acme\"} ";
+    metrics(n).lines().find_map(|l| l.strip_prefix(prefix)?.parse().ok()).unwrap_or(0.0)
+}
+
+/// The `/metrics` of node `n`.
+#[cfg(target_os = "linux")]
+fn metrics(n: &NodeProc) -> String {
+    let at = n.admin_addr().expect("an administration port").to_string();
+    let (status, body) = teseladb_server::admin_http::request(
+        &at,
+        teseladb_server::admin_http::Method::Get,
+        "/metrics",
+        b"",
+    )
+    .expect("/metrics");
+    assert_eq!(status, 200);
+    String::from_utf8(body).expect("text")
+}
+
+/// 026 T136 (FR-071): `embedTokensPerSecond` holds back the embedding of the tenant's documents without failing a
+/// write and refuses the embedding of its queries with `EmbeddingQuotaExceeded`; `maxPassagesPerIndex` leaves the
+/// passages past it out of the index and counts them in `teseladb_embed_passages_dropped_total`.
+#[cfg(target_os = "linux")]
+fn embedding_holds_back_and_drops_at_the_tenant_limits() {
+    let (nodes, mut root) = cluster_of(start_embedding);
+    // Each node announces its memory of models before a model may be loaded on all of them.
+    embed::settle("three nodes announced", || {
+        let r = root.run(
+            teseladb_wire::commands::embedding_models::MODELS_DB,
+            Document::new()
+                .with(teseladb_wire::commands::embedding_models::LIST_EMBEDDING_MODELS, 1),
+        );
+        matches!(r.get("nodes"), Some(Value::Array(a)) if a.len() == 3)
+    });
+    embed::load(&mut root, &embed::static_file());
+    let set = ["tenant", "limits", "acme", "--embed-tokens-per-second", "20"];
+    admin(&nodes[0], &[&set[..], &["--max-passages-per-index", "3"]].concat());
+    let shown = admin(&nodes[0], &["tenant", "limits", "acme"]);
+    assert!(shown.contains("embedTokensPerSecond\t20"), "{shown}");
+    assert!(shown.contains("maxPassagesPerIndex\t3"), "{shown}");
+    let mut c = ann(&nodes[0]);
+    assert!(ok(&c.run("db", Document::new().with("create", "c"))));
+    embed::create(&mut c, "v", 4);
+    // Four texts with a vector: the fourth passage is past the limit of the index. The writes never fail.
+    embed::insert(&mut c, embed::texts());
+    embed::settle("three passages and one dropped", || {
+        index_metric(&nodes[0], "teseladb_embed_passages_indexed", "v") == 3
+            && index_metric(&nodes[0], "teseladb_embed_passages_dropped_total", "v") >= 1
+    });
+    // Without the limit of passages, 640 tokens at 20 a second are embedded at once when a query brings the index up
+    // to date: the nodes that lead the ranges owe 31 s of tokens among them.
+    admin(&nodes[0], &["tenant", "limits", "acme", "--max-passages-per-index", "0"]);
+    embed::settle("the limit taken away", || {
+        admin(&nodes[0], &["tenant", "limits", "acme"]).contains("maxPassagesPerIndex\t0")
+    });
+    let more: Vec<Document> = (10..30)
+        .map(|i| Document::new().with("_id", i).with("t", "gato negro perro blanco ".repeat(8)))
+        .collect();
+    embed::insert(&mut c, more);
+    // The query reads the segments on the leaders of the ranges, which may be on any node.
+    let indexed =
+        |name: &str| -> Vec<u64> { nodes.iter().map(|n| index_metric(n, name, "v")).collect() };
+    let end = std::time::Instant::now() + embed::SETTLE;
+    let mut last = Document::new();
+    while indexed("teseladb_embed_passages_indexed").iter().all(|n| *n <= 3) {
+        assert!(
+            std::time::Instant::now() < end,
+            "the tokens embedded: indexed {:?}, dropped {:?}, last answer {last:?}",
+            indexed("teseladb_embed_passages_indexed"),
+            indexed("teseladb_embed_passages_dropped_total"),
+        );
+        last = embed::search(&mut c, "v", "gato");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // A query whose text the tokens left no room for answers the limit's error. Each text is new, so that no core's
+    // cache of embedded queries answers it.
+    let mut refused = None;
+    let mut asked = 0;
+    embed::settle("a query past the tokens", || {
+        // At most 64 tokens, the test model's longest input.
+        asked = asked % 40 + 1;
+        let words = format!("{}{}", "gato perro ".repeat(10), "negro ".repeat(asked));
+        let r = embed::search(&mut c, "v", &words);
+        let hit = code(&r) == Some(EMBEDDING_QUOTA_EXCEEDED);
+        refused = hit.then_some(r);
+        hit
+    });
+    let refused = refused.expect("refused");
+    assert!(errmsg(&refused).contains("embedTokensPerSecond"), "{refused:?}");
+    // A write goes in at once; its vector waits for the tokens the tenant owes, and the wait counts as held back.
+    let written = std::time::Instant::now();
+    embed::insert(&mut c, vec![Document::new().with("_id", 40).with("t", "gato")]);
+    embed::settle("the new document found", || {
+        let r = embed::search(&mut c, "v", "gato");
+        ok(&r) && embed::ids(&r).contains(&40)
+    });
+    let waited = written.elapsed();
+    assert!(waited >= Duration::from_secs(2), "the embedding was not held back: {waited:?}");
+    assert!(nodes.iter().map(throttled_seconds).sum::<f64>() > 0.0);
+    stop(nodes);
 }
 
 /// The cold tier of the nodes of the test process `test`: one folder for its three node processes.

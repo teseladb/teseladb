@@ -235,12 +235,19 @@ fn a_held_static_model_embeds_the_query_text_with_its_file() {
     // Through the core's cache: the second time is a hit with the same vector.
     let (f, t) = (field(STATIC), QueryText { text: "perro blanco".to_owned(), model: None });
     let ask = QueryToEmbed { tenant: TENANT, pins: &pins, field: &f, text: &t };
-    let first = embed_query::embed(&ask, || Ok(models.clone())).unwrap();
+    let first = embed_query::embed(&ask, || Ok(models.clone()), || Ok(())).unwrap();
     assert_eq!(
         (first.vector.clone(), first.cache_hit),
         (normalized(&[ROWS[3], ROWS[4]], 4), false)
     );
-    assert!(embed_query::embed(&ask, || Ok(models.clone())).unwrap().cache_hit);
+    // A hit costs no tokens: the tenant's limit is not asked (026 FR-071).
+    let refuse = || Err(teseladb_wire::error::CommandError::new(EMBEDDING_MODEL_NOT_READY, "no"));
+    assert!(embed_query::embed(&ask, || Ok(models.clone()), refuse).unwrap().cache_hit);
+    // A miss is: what the limit refuses is not embedded. The tokens of a text are its model's.
+    let other = QueryText { text: "gato perro negro".to_owned(), model: None };
+    let miss = QueryToEmbed { text: &other, ..ask };
+    assert!(embed_query::embed(&miss, || Ok(models.clone()), refuse).is_err());
+    assert_eq!(embed_query::tokens_of(&miss), 3);
     drop(loaded);
     // Once the node no longer holds the model, a query that misses the cache waits for its copy.
     let e = embed_text(&models, &pins, "gato", None).unwrap_err();

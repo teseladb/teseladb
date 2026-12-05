@@ -892,6 +892,13 @@ impl Group0Sm {
             {
                 Err(Group0Error::NotEveryNodeRunsIt)
             }
+            // The limits of the embeddings came with format 29 (026 FR-071).
+            Group0Command::SetTenantLimits { limits, .. }
+                if limits.limits_embedding()
+                    && !crate::node_versions::all_run(self, SNAPSHOT_VERSION) =>
+            {
+                Err(Group0Error::NotEveryNodeRunsIt)
+            }
             Group0Command::SetTenantLimits { tenant, limits } => {
                 self.change_tenant(*tenant, |s| s.limits = limits.clone())
             }
@@ -1209,7 +1216,9 @@ impl Group0Sm {
         }
         if version > SNAPSHOT_VERSION_WITHOUT_TENANTS {
             let state = version > SNAPSHOT_VERSION_WITHOUT_TENANT_STATE;
-            self.tenants.encode_as(&mut e, state, version > SNAPSHOT_VERSION_WITHOUT_ARCHIVE);
+            let archive = version > SNAPSHOT_VERSION_WITHOUT_ARCHIVE;
+            let embed = version > SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS;
+            self.tenants.encode_as(&mut e, state, archive, embed);
         }
         if version > SNAPSHOT_VERSION_WITHOUT_API_KEYS {
             self.security.encode_keys(&mut e);

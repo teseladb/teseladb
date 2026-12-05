@@ -1308,6 +1308,7 @@ impl Backend for Mem {
 
     fn embed_documents(
         &mut self,
+        _tenant: u32,
         pins: &[teseladb_meta::indexes::SearchModelPin],
         apply: &mut teseladb_wire::commands::ApplyEmbedded<'_>,
     ) -> Result<(), CommandError> {

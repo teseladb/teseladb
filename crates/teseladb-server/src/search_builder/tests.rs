@@ -19,7 +19,7 @@ use teseladb_search::segment::manifest::ModelPin;
 use teseladb_wire::commands::DocumentEmbedder;
 use teseladb_wire::error::{CommandError, EMBEDDING_MODEL_NOT_READY};
 
-use super::{embed_calls, manifest_pin, with_embedder};
+use super::{TenantBudget, embed_calls, manifest_pin, with_embedder};
 use crate::embed_models::LoadedStatic;
 
 pub(crate) const NAME: &str = "acme/static";
@@ -137,7 +137,7 @@ fn embed_all(
     budget: u32,
 ) -> Result<Vec<Option<Vec<f32>>>, CommandError> {
     let mut out = Vec::new();
-    with_embedder(pins, &mut |e: Option<&mut dyn DocumentEmbedder<'_>>| {
+    with_embedder(None, pins, &mut |e: Option<&mut dyn DocumentEmbedder<'_>>| {
         let e = e.expect("the server embeds");
         let mut job = e.job(&field(dims));
         out = texts.iter().map(|t| embed(&mut *job, t, budget)).collect();
@@ -185,7 +185,7 @@ fn a_model_this_process_does_not_hold_is_not_ready() {
     let file = static_file("missing", "");
     let (bindings, _) = embed_calls();
     let mut applied = false;
-    let e = with_embedder(&[pin(&file)], &mut |_: Option<&mut dyn DocumentEmbedder<'_>>| {
+    let e = with_embedder(None, &[pin(&file)], &mut |_: Option<&mut dyn DocumentEmbedder<'_>>| {
         applied = true;
         Ok(())
     })
@@ -199,6 +199,39 @@ fn a_model_this_process_does_not_hold_is_not_ready() {
     let (_, jobs) = embed_calls();
     assert_eq!(embed_all(&[pin(&file)], Some(4), &["gato"], 4).unwrap().len(), 1);
     assert!(embed_calls().1 > jobs);
+}
+
+/// 026 FR-071: the source of a tenant with limits gives the indexer its `maxPassagesPerIndex` and counts the tokens a
+/// batch embedded in its bucket; the next batch waits for what it owes, and the wait counts as held back.
+#[test]
+fn a_batch_keeps_to_the_tenant_limits_of_the_embeddings() {
+    let file = static_file("budget", "");
+    let _held = LoadedStatic::from_file(file.clone()).unwrap();
+    let limiter = crate::tenant_limits::TenantLimiter::default();
+    let budget = |cap| TenantBudget { limiter: &limiter, tenant: 7, rate: 1_000, cap };
+    let mut seen = None;
+    with_embedder(Some(budget(Some(9))), &[pin(&file)], &mut |e: Option<
+        &mut dyn DocumentEmbedder<'_>,
+    >| {
+        let e = e.expect("the server embeds");
+        seen = Some(e.passage_cap());
+        // 1 100 tokens at 1 000 a second: the bucket held one second, 100 ms of tokens are owed.
+        e.spent(1_100);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen, Some(Some(9)));
+    assert!(limiter.embed_wait(7, limiter.now()) > std::time::Duration::ZERO);
+    with_embedder(Some(budget(None)), &[pin(&file)], &mut |e: Option<
+        &mut dyn DocumentEmbedder<'_>,
+    >| {
+        assert_eq!(e.expect("the server embeds").passage_cap(), None);
+        Ok(())
+    })
+    .unwrap();
+    // The second batch waited for the tokens before it ran.
+    assert_eq!(limiter.embed_wait(7, limiter.now()), std::time::Duration::ZERO);
+    assert!(limiter.usage(7).throttled_seconds > 0.0);
 }
 
 /// 026 FR-017: the manifest of a segment records the pin the catalog keeps.

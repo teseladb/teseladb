@@ -453,6 +453,23 @@ fn the_index_counts_what_it_embedded_until_the_counts_are_taken() {
     assert!(Indexer::new(definition()).embed_models().is_empty());
 }
 
+/// 026 FR-071: with the tenant's `maxPassagesPerIndex` a `search` index embeds at most that many field values; the
+/// rest count as dropped, a deleted document makes room, and the source hears the tokens embedded.
+#[test]
+fn the_index_holds_at_most_the_tenant_cap_of_passages() {
+    let mut ix = Indexer::new(auto_definition());
+    let mut source = FakeSource::new(64).with_passage_cap(3);
+    let changes = [texts(1, "gato negro", "perro"), texts(2, "raton", "pez")];
+    ix.apply_with(changes, &mut source).expect("applied");
+    assert_eq!(ix.passages_indexed(), 3);
+    let tally = ix.take_tally();
+    assert_eq!((tally.passages, tally.passages_dropped), (3, 1), "{tally:?}");
+    assert_eq!(source.spent(), 4);
+    ix.apply_with([(vec![1], None), texts(3, "gato", "perro")], &mut source).expect("applied");
+    assert_eq!(ix.passages_indexed(), 3);
+    assert_eq!(ix.take_tally().passages_dropped, 0);
+}
+
 /// 026 FR-047 (T091): an index without an automatic embedding field creates no job and takes no
 /// step, and its segments score as before.
 #[test]

@@ -223,7 +223,53 @@ fn limits() -> TenantLimits {
         service_user: Some(ServiceUser { user: "svc.ab12cd34".into(), db: "admin".into() }),
         archive_enabled: false,
         sql_enabled: true,
+        embed_tokens_per_second: 0,
+        max_passages_per_index: 0,
     }
+}
+
+/// The limits of `limits` with the two of 026 (FR-071).
+fn embed_limits() -> TenantLimits {
+    TenantLimits { embed_tokens_per_second: 2_000, max_passages_per_index: 50_000, ..limits() }
+}
+
+/// 026 FR-071 (T136): `embedTokensPerSecond` and `maxPassagesPerIndex` go in the tenant's entry and its snapshot,
+/// 0 is no limit, limits without them are written as before them, and an entry that sets them waits until every
+/// node reads Group 0's format of 026.
+#[test]
+fn a_tenant_keeps_its_embedding_limits_once_every_node_reads_them() {
+    use teseladb_meta::group0::SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS as BEFORE;
+    use teseladb_types::{Decoder, Encoder};
+    let fresh = TenantLimits::default();
+    assert_eq!((fresh.embed_tokens_per_second, fresh.max_passages_per_index), (0, 0));
+    // Without them the bytes are those of the format before.
+    let (mut now, mut before) = (Encoder::new(), Encoder::new());
+    limits().encode(&mut now);
+    limits().encode_as(&mut before, true);
+    assert_eq!(now.finish(), before.finish());
+    let mut e = Encoder::new();
+    embed_limits().encode(&mut e);
+    let bytes = e.finish();
+    assert_eq!(TenantLimits::decode(&mut Decoder::new(&bytes)), Ok(embed_limits()));
+    let mut sm = cluster();
+    assert_eq!(apply(&mut sm, 2, create_tenant("acme")), Group0Result::Tenant(1));
+    record(&mut sm, 3, 1, i64::from(BEFORE));
+    let set = Group0Command::SetTenantLimits { tenant: 1, limits: embed_limits() };
+    let waits = Group0Result::Err(Group0Error::NotEveryNodeRunsIt);
+    assert_eq!(apply(&mut sm, 4, set.clone()), waits);
+    // The limits of 007 alone still go in while that node runs the format before.
+    let plain = Group0Command::SetTenantLimits { tenant: 1, limits: limits() };
+    assert_eq!(apply(&mut sm, 5, plain), Group0Result::Ok);
+    record(&mut sm, 6, 1, i64::from(SNAPSHOT_VERSION));
+    assert_eq!(apply(&mut sm, 7, set), Group0Result::Ok);
+    assert_eq!(sm.tenants.state(1).unwrap().limits, embed_limits());
+    let mut back = Group0Sm::default();
+    back.restore(&sm.snapshot()).unwrap();
+    assert_eq!(back.tenants, sm.tenants);
+    // The snapshot of the format before leaves them out.
+    let mut old = Group0Sm::default();
+    old.restore(&sm.encode_snapshot_as(BEFORE)).unwrap();
+    assert_eq!(old.tenants.state(1).unwrap().limits, limits());
 }
 
 #[test]

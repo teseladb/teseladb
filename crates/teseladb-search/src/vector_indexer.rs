@@ -652,13 +652,15 @@ impl VectorIndexer {
     /// it. The new versions are linked into the graphs in the order given; an automatic
     /// embedding field gets no vector (see [`VectorIndexer::apply_with`]).
     pub fn apply(&mut self, changes: impl IntoIterator<Item = (Vec<u8>, Option<Document>)>) {
-        self.apply_jobs::<NoJob>(changes, &mut [], 0);
+        self.apply_jobs::<NoJob>(changes, &mut [], (0, None));
     }
 
     /// [`VectorIndexer::apply`] with the vectors of the automatic embedding fields (026 FR-031):
     /// one job of `source` per such field embeds the text of each new version in steps of the
     /// source's token budget, on this core, and its vector goes to the segment. An index without
-    /// such a field asks `source` for nothing (FR-047).
+    /// such a field asks `source` for nothing (FR-047). With the tenant's `maxPassagesPerIndex` the
+    /// passages past it are not embedded and count as dropped, and the source hears the tokens the
+    /// batch embedded (FR-071).
     pub fn apply_with<S: EmbedSource>(
         &mut self,
         changes: impl IntoIterator<Item = (Vec<u8>, Option<Document>)>,
@@ -670,39 +672,54 @@ impl VectorIndexer {
         let mut jobs: Vec<Option<S::Job>> =
             self.fields.iter().map(|f| f.auto.as_ref().map(|a| source.job(a))).collect();
         let budget = source.step_tokens();
-        self.apply_jobs(changes, &mut jobs, budget);
+        let before = self.tally.tokens;
+        self.apply_jobs(changes, &mut jobs, (budget, source.passage_cap()));
+        source.spent(self.tally.tokens.saturating_sub(before));
     }
 
     /// Applies `changes`, embedding the text of each automatic embedding field that has a job
-    /// in `jobs` (one slot per field; empty for none).
+    /// in `jobs` (one slot per field; empty for none), in steps of `budget` tokens, up to `cap`
+    /// passages in the index.
     fn apply_jobs<J: EmbedJob>(
         &mut self,
         changes: impl IntoIterator<Item = (Vec<u8>, Option<Document>)>,
         jobs: &mut [Option<J>],
-        budget: u32,
+        (budget, cap): (u32, Option<u64>),
     ) {
         let fields = std::mem::take(&mut self.fields);
         // One list of passages per field, reused for every document; none without a job.
         let mut embedded: Slots =
             if jobs.is_empty() { Vec::new() } else { vec![Vec::new(); fields.len()] };
         let mut tally = self.tally;
+        // The passages the index holds as the batch goes, against the cap.
+        let mut live = self.passages_indexed();
         for (key, doc) in changes {
             let Some(s) = self.segment_of(&key) else { continue };
             // The old version goes with all its passages (026 FR-023).
-            s.bury(&key);
+            if let Some(old) = s.bury(&key) {
+                live = live.saturating_sub(old.embedded);
+            }
             let Some(doc) = doc else { continue };
             let mut failed = false;
             for ((f, job), slot) in fields.iter().zip(jobs.iter_mut()).zip(&mut embedded) {
                 slot.clear();
                 let Some(job) = job.as_mut() else { continue };
                 let value = value_at(&doc, &f.path);
+                let room = cap.map_or(usize::MAX, |c| {
+                    usize::try_from(c.saturating_sub(live)).unwrap_or(usize::MAX)
+                });
                 match &f.chunks {
                     Some(config) => {
                         let shape = (budget, f.dims);
-                        failed |= !embed_passages(job, value, config, shape, &mut tally, slot);
+                        let chunking = (config, room);
+                        failed |= !embed_passages(job, value, chunking, shape, &mut tally, slot);
                     }
                     None => {
                         let Some(text) = text_of(value) else { continue };
+                        if room == 0 {
+                            tally.passages_dropped = tally.passages_dropped.saturating_add(1);
+                            continue;
+                        }
                         match embed_counted(job, text, budget, f.dims, &mut tally) {
                             Some(vector) => {
                                 let end = text_len(Some(text));
@@ -712,6 +729,7 @@ impl VectorIndexer {
                         }
                     }
                 }
+                live = live.saturating_add(slot.len() as u64);
             }
             tally.documents_failed += u64::from(failed);
             s.link(&fields, key, doc, &mut embedded);
