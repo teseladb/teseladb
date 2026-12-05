@@ -191,6 +191,10 @@ fn a_state_without_closed_marks_has_none() {
             Vec::new()
         }
 
+        fn embed_gc_intervals(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+            Vec::new()
+        }
+
         fn shared_archive(&self) -> Option<std::sync::Arc<teseladb_range::archive::Archive>> {
             None
         }

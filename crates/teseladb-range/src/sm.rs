@@ -319,6 +319,11 @@ pub trait RangeState {
     /// freed a released window.
     fn released_drops(&self) -> Vec<teseladb_lsm::ReleasedDrop>;
 
+    /// The intervals of the range's derived writes, one per search index it knows (026 FR-066):
+    /// its GC threshold covers them too, so the compaction drops what their range tombstones
+    /// retire. Without a default, so a wrapping state machine hands them on.
+    fn embed_gc_intervals(&self) -> Vec<(Vec<u8>, Vec<u8>)>;
+
     /// The cold tier's state, for the published view and the leader's evaluation of a write, when
     /// the range has a cut (025 FR-065). Without a default, so a wrapping state machine hands it
     /// on: with a default the node's machine gave none, and its writes neither saw the cut over
@@ -1673,6 +1678,10 @@ impl RangeState for RangeSm {
 
     fn shared_archive(&self) -> Option<Arc<Archive>> {
         (!self.archive.is_empty()).then(|| Arc::clone(&self.archive))
+    }
+
+    fn embed_gc_intervals(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.derived_intervals()
     }
 
     fn released_drops(&self) -> Vec<teseladb_lsm::ReleasedDrop> {

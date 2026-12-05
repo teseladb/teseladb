@@ -114,10 +114,16 @@ impl RangeHost {
             self.gc_handed.take().unwrap_or_default().into_iter().collect();
         let mut lsm = self.lsm.borrow_mut();
         // Handed together: the LSM works out the thresholds its compactions apply once.
+        // The derived writes of each range go with its threshold too (026 FR-066).
         let changed: Vec<_> = marks
             .iter()
             .filter(|m| !handed.contains(*m))
-            .map(|(g, t)| (intervals(*g, &self.ranges[g].start, &self.ranges[g].end).to_vec(), *t))
+            .map(|(g, t)| {
+                let mut all = intervals(*g, &self.ranges[g].start, &self.ranges[g].end).to_vec();
+                let derived = core.state_machine(*g).map(|s| s.embed_gc_intervals());
+                all.extend(derived.unwrap_or_default());
+                (all, *t)
+            })
             .collect();
         let mut moved = !changed.is_empty();
         lsm.set_range_gc_thresholds(&changed);

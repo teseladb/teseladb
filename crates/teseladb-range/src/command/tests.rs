@@ -299,6 +299,85 @@ fn a_split_hands_the_new_range_its_pending_versions_and_its_mark() {
     assert_eq!(right.embed_indexes(), vec![INDEX]);
 }
 
+impl Replica {
+    /// The value of `key` as a read at `at` sees it.
+    fn get_at(&mut self, key: &[u8], at: Hlc) -> Option<Vec<u8>> {
+        let view = self.lsm.borrow().view();
+        for _ in 0..MAX_ROUNDS {
+            let found = view.get(&mut self.lsm.borrow_mut(), key, at);
+            match found {
+                Lookup::Hit(f) => return Some(f.value.to_vec()),
+                Lookup::NotFound => return None,
+                Lookup::Failed(e) => panic!("{e}"),
+                Lookup::Miss(_) => {
+                    self.lsm.borrow_mut().run_io(&mut self.disk, Nanos::ZERO);
+                }
+            }
+        }
+        panic!("get never finished")
+    }
+}
+
+/// 026 T172 (FR-066): once the mark passes the version that replaces another, the derived writes
+/// of the replaced one go under a range tombstone at that entry's mark, which the compaction
+/// that follows `SetGcThreshold` drops with them once the threshold passes it.
+#[test]
+fn the_derived_writes_of_a_replaced_version_retire_once_the_mark_passes_its_successor() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    r.write(b"\x01b", ts(20));
+    r.write(b"\x01c", ts(21));
+    r.derived(ts(30), &vectors(b"\x01b", ts(10), &[0, 1], true));
+    r.derived(ts(31), &vectors(b"\x01c", ts(21), &[0], true));
+    let old = teseladb_keys::KeyBuilder::derived(INDEX, b"\x01b", ts(10), 1);
+    assert!(r.get(old.as_bytes()).is_some(), "the mark has not passed its successor yet");
+    r.derived(ts(32), &vectors(b"\x01b", ts(20), &[0], true));
+    assert!(r.get(old.as_bytes()).is_none(), "retired for reads at and past the entry");
+    assert!(r.get_at(old.as_bytes(), ts(31)).is_some(), "an older read still sees it");
+    let new = teseladb_keys::KeyBuilder::derived(INDEX, b"\x01b", ts(20), 0);
+    assert!(r.get(new.as_bytes()).is_some(), "the successor's stay");
+    let other = teseladb_keys::KeyBuilder::derived(INDEX, b"\x01c", ts(21), 0);
+    assert!(r.get(other.as_bytes()).is_some(), "another document's stay");
+}
+
+/// The threshold the host hands the LSM covers the derived writes too, or their range tombstones
+/// never drop them (026 FR-066).
+#[test]
+fn the_gc_threshold_covers_the_derived_writes_of_each_index() {
+    use crate::sm::RangeState;
+    let mut r = Replica::new();
+    assert_eq!(r.sm.embed_gc_intervals(), vec![]);
+    r.write(b"\x01b", ts(10));
+    let span = teseladb_keys::space::derived_span(INDEX, START, END);
+    assert_eq!(r.sm.embed_gc_intervals(), vec![span]);
+}
+
+#[test]
+fn a_successor_applied_first_retires_its_predecessor_when_the_mark_passes_it() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    r.write(b"\x01b", ts(20));
+    r.derived(ts(30), &vectors(b"\x01b", ts(20), &[0], true));
+    r.derived(ts(31), &vectors(b"\x01b", ts(10), &[0], true));
+    let old = teseladb_keys::KeyBuilder::derived(INDEX, b"\x01b", ts(10), 0);
+    assert!(r.get(old.as_bytes()).is_none());
+    // The successor waits to retire across a restart.
+    let mut s = Replica::new();
+    s.write(b"\x01b", ts(10));
+    s.write(b"\x01b", ts(20));
+    s.derived(ts(30), &vectors(b"\x01b", ts(20), &[0], true));
+    let Replica { mut disk, lsm, .. } = s;
+    lsm.borrow_mut().flush();
+    lsm.borrow_mut().run_io(&mut disk, Nanos::ZERO);
+    let mut sm = RangeSm::open(G, START.to_vec(), END.to_vec(), lsm.clone(), &mut disk).unwrap();
+    let shape = Some(IndexShape { definition: DEFINITION, dims: DIMS });
+    sm.set_embed_catalog(Rc::new(Catalog { shape }));
+    let mut s = Replica { disk, lsm, sm, index: 3 };
+    s.derived(ts(31), &vectors(b"\x01b", ts(10), &[0], true));
+    assert_eq!(s.sm.embed_mark(INDEX), ts(31));
+    assert!(s.get(old.as_bytes()).is_none());
+}
+
 /// Splits `r` at `\x01m` into range 8 and opens the right half with the same catalog.
 fn split_in_two(r: &mut Replica, at: Hlc) -> RangeSm {
     let split =
