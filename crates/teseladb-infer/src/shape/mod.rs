@@ -15,6 +15,8 @@ pub mod infer;
 pub mod symbolic;
 
 #[cfg(test)]
+mod contrib_tests;
+#[cfg(test)]
 mod tests;
 
 use std::borrow::Cow;

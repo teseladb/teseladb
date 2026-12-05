@@ -24,7 +24,8 @@ pub(super) fn data_propagation(_name: &str, _since: i64) -> Option<DataPropagati
     None
 }
 
-fn rnn(ctx: Ctx<'_, '_, '_>) -> Res {
+/// The format's `RNNShapeInference`, which the original's `DynamicQuantizeLSTM` also uses.
+pub(crate) fn rnn(ctx: Ctx<'_, '_, '_>) -> Res {
     let directions = match ctx.attr_string("direction").as_deref().unwrap_or("forward") {
         "forward" | "reverse" => Dim::Value(1),
         "bidirectional" => Dim::Value(2),

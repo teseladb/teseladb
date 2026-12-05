@@ -247,51 +247,75 @@ fn an_error_names_its_node() {
 }
 
 /// The element type and shape inferred for a value.
-type Inferred = (DataType, Option<Vec<Dim>>);
+pub(super) type Inferred = (DataType, Option<Vec<Dim>>);
 
-/// A model of one node of the original's own domain (or the standard one), with typed inputs, optional weights by
-/// input, and untyped outputs.
-struct OneNode {
+/// An input of the node of a [`OneNode`].
+enum Slot {
+    /// A graph input of a type and a shape (`None`: a type with no shape).
+    Input(&'static str, DataType, Option<Vec<Dim>>),
+    /// A weight.
+    Weight(&'static str, DataType, Vec<usize>, Vec<u8>),
+    /// An optional input the node leaves out.
+    Missing,
+}
+
+/// A model of one node of the original's own domain (or the standard one), with its inputs in order (typed graph
+/// inputs, weights or left out) and untyped outputs (an empty name leaves one out).
+pub(super) struct OneNode {
     domain: &'static str,
     op: &'static str,
-    inputs: Vec<(&'static str, DataType, Vec<Dim>)>,
-    weights: Vec<(&'static str, DataType, Vec<usize>, Vec<u8>)>,
+    inputs: Vec<Slot>,
     outputs: Vec<&'static str>,
     attributes: Vec<crate::model::Attribute>,
     version: i64,
 }
 
 impl OneNode {
-    fn new(domain: &'static str, op: &'static str) -> OneNode {
+    pub(super) fn new(domain: &'static str, op: &'static str) -> OneNode {
         let version = if domain.is_empty() { 17 } else { 1 };
         OneNode {
             domain,
             op,
             inputs: Vec::new(),
-            weights: Vec::new(),
             outputs: vec!["y"],
             attributes: Vec::new(),
             version,
         }
     }
 
-    fn input(mut self, name: &'static str, dtype: DataType, dims: &[usize]) -> OneNode {
-        self.inputs.push((name, dtype, dims.iter().map(|&d| Dim::Value(d)).collect()));
+    pub(super) fn input(self, name: &'static str, dtype: DataType, dims: &[usize]) -> OneNode {
+        self.input_dims(name, dtype, Some(dims.iter().map(|&d| Dim::Value(d)).collect()))
+    }
+
+    /// An input with dimensions of any kind, or no shape.
+    pub(super) fn input_dims(
+        mut self,
+        name: &'static str,
+        dtype: DataType,
+        dims: Option<Vec<Dim>>,
+    ) -> OneNode {
+        self.inputs.push(Slot::Input(name, dtype, dims));
         self
     }
 
-    fn weight(
+    /// An optional input left out.
+    pub(super) fn missing(mut self) -> OneNode {
+        self.inputs.push(Slot::Missing);
+        self
+    }
+
+    pub(super) fn weight(
         mut self,
         name: &'static str,
         dtype: DataType,
         dims: &[usize],
         data: Vec<u8>,
     ) -> OneNode {
-        self.weights.push((name, dtype, dims.to_vec(), data));
+        self.inputs.push(Slot::Weight(name, dtype, dims.to_vec(), data));
         self
     }
 
-    fn int(mut self, name: &str, v: i64) -> OneNode {
+    pub(super) fn int(mut self, name: &str, v: i64) -> OneNode {
         self.attributes.push(crate::model::Attribute {
             name: name.into(),
             value: crate::model::AttrValue::Int(v),
@@ -299,53 +323,70 @@ impl OneNode {
         self
     }
 
-    fn version(mut self, v: i64) -> OneNode {
+    pub(super) fn ints(mut self, name: &str, v: &[i64]) -> OneNode {
+        self.attributes.push(crate::model::Attribute {
+            name: name.into(),
+            value: crate::model::AttrValue::Ints(v.to_vec()),
+        });
+        self
+    }
+
+    pub(super) fn version(mut self, v: i64) -> OneNode {
         self.version = v;
         self
     }
 
-    fn outputs(mut self, names: &[&'static str]) -> OneNode {
+    pub(super) fn outputs(mut self, names: &[&'static str]) -> OneNode {
         self.outputs = names.to_vec();
         self
     }
 
-    /// The inferred types of the outputs, or the failure.
-    fn infer(&self) -> Result<Vec<Option<Inferred>>, InferenceError> {
+    /// The inferred types of the outputs (`None` for one left out or untyped), or the failure.
+    pub(super) fn infer(&self) -> Result<Vec<Option<Inferred>>, InferenceError> {
         use crate::model::{Graph, Initializer, Model, Node, Opset, Value, ValueType, Weight};
         use crate::tensor::SymbolicShape;
+        let index = |values: &Vec<Value>| u32::try_from(values.len()).expect("few values");
         let mut values = Vec::new();
         let mut graph_inputs = Vec::new();
-        for (name, dtype, dims) in &self.inputs {
-            graph_inputs.push(u32::try_from(values.len()).expect("few values"));
-            let shape = SymbolicShape::new(dims.clone()).expect("a shape");
-            values.push(Value {
-                name: (*name).into(),
-                ty: Some(ValueType { dtype: *dtype, shape: Some(shape) }),
-            });
-        }
         let mut initializers = Vec::new();
         let mut weights = Vec::new();
-        for (i, (name, dtype, dims, data)) in self.weights.iter().enumerate() {
-            let value = u32::try_from(values.len()).expect("few values");
-            values.push(Value { name: (*name).into(), ty: None });
-            initializers
-                .push(Initializer { value, tensor: u32::try_from(i).expect("few weights") });
-            weights.push(Weight {
-                name: (*name).into(),
-                dtype: *dtype,
-                dims: dims.clone(),
-                data: data.clone().into(),
-            });
+        let mut node_inputs = Vec::new();
+        for slot in &self.inputs {
+            match slot {
+                Slot::Input(name, dtype, dims) => {
+                    graph_inputs.push(index(&values));
+                    node_inputs.push(Some(index(&values)));
+                    let shape = dims.clone().map(|d| SymbolicShape::new(d).expect("a shape"));
+                    values.push(Value {
+                        name: (*name).into(),
+                        ty: Some(ValueType { dtype: *dtype, shape }),
+                    });
+                }
+                Slot::Weight(name, dtype, dims, data) => {
+                    let tensor = u32::try_from(weights.len()).expect("few weights");
+                    initializers.push(Initializer { value: index(&values), tensor });
+                    node_inputs.push(Some(index(&values)));
+                    values.push(Value { name: (*name).into(), ty: None });
+                    weights.push(Weight {
+                        name: (*name).into(),
+                        dtype: *dtype,
+                        dims: dims.clone(),
+                        data: data.clone().into(),
+                    });
+                }
+                Slot::Missing => node_inputs.push(None),
+            }
         }
-        let node_inputs =
-            (0..values.len()).map(|i| Some(u32::try_from(i).expect("few values"))).collect();
         let first_output = values.len();
+        let mut node_outputs: Vec<Option<u32>> = Vec::new();
         for name in &self.outputs {
-            values.push(Value { name: (*name).into(), ty: None });
+            if name.is_empty() {
+                node_outputs.push(None);
+            } else {
+                node_outputs.push(Some(index(&values)));
+                values.push(Value { name: (*name).into(), ty: None });
+            }
         }
-        let node_outputs: Vec<Option<u32>> = (first_output..values.len())
-            .map(|i| Some(u32::try_from(i).expect("few values")))
-            .collect();
         let node = Node {
             name: String::new(),
             domain: self.domain.into(),
@@ -368,14 +409,18 @@ impl OneNode {
             Opset { domain: teseladb_names::ONNX_DOMAIN_CONTRIB.into(), version: 1 },
         ];
         let model = infer_model(&Model { opsets, graph }, &weights)?;
-        Ok(model.graph.values[first_output..]
+        debug_assert!(first_output <= model.graph.values.len());
+        Ok(node_outputs
             .iter()
-            .map(|v| v.ty.as_ref().map(|t| (t.dtype, t.shape.as_ref().map(|s| s.dims().to_vec()))))
+            .map(|o| {
+                let v = &model.graph.values[usize::try_from((*o)?).expect("an index")];
+                v.ty.as_ref().map(|t| (t.dtype, t.shape.as_ref().map(|s| s.dims().to_vec())))
+            })
             .collect())
     }
 }
 
-fn fixed(d: &[usize]) -> Option<Vec<Dim>> {
+pub(super) fn fixed(d: &[usize]) -> Option<Vec<Dim>> {
     Some(d.iter().map(|&v| Dim::Value(v)).collect())
 }
 
