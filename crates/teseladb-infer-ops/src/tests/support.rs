@@ -3,6 +3,8 @@
 //! and run as a prepared model runs it, and whose outputs are compared with the expected ones. It plays the part of the
 //! original's operator tester for the translated tests, on the CPU only. A job has one thread unless the test gives it
 //! more ([`OpTester::set_threads`]); its tasks then run in turn on the test's thread, and the tester counts them.
+//! Before the run the kernel gets each weight of the graph to reorder, as a prepared model gives it, unless the test
+//! turns that off ([`OpTester::set_pre_pack`]); the tester counts the weights it keeps.
 //!
 //! The comparison takes the same element type and shape and, element by element, equal integers and booleans, and
 //! floats within `atol + rtol * |expected|` (two NaN equal, an infinity only equal to itself). The default tolerances
@@ -112,6 +114,13 @@ pub(crate) struct OpTester {
     atol: f64,
     memory: JobMemory,
     parallel: InTurn,
+    /// Whether the kernel gets the chance to reorder its weights before the run, as a prepared model gives it (the
+    /// original's session pre-packs unless its options turn it off).
+    pre_pack: bool,
+    /// Number of weights the kernel kept, reordered, in the runs so far.
+    pre_packed: Cell<usize>,
+    /// Whether the shape inference sees the inputs' shapes (the original's `AddShapeToTensorData`).
+    shape_to_tensor_data: bool,
 }
 
 impl OpTester {
@@ -132,7 +141,29 @@ impl OpTester {
             atol: DEFAULT_ATOL,
             memory: JobMemory::new(TEST_MEMORY_BYTES),
             parallel: InTurn { threads: 1, tasks: Cell::new(0) },
+            pre_pack: true,
+            pre_packed: Cell::new(0),
+            shape_to_tensor_data: true,
         }
+    }
+
+    /// Lets the kernel reorder the weights among its inputs before the run (`true`, the default) or not, as the
+    /// original's session option that turns pre-packing off.
+    pub(crate) fn set_pre_pack(&mut self, pre_pack: bool) -> &mut Self {
+        self.pre_pack = pre_pack;
+        self
+    }
+
+    /// Number of weights the kernel kept, reordered, in the runs so far.
+    pub(crate) fn pre_packed_weights(&self) -> usize {
+        self.pre_packed.get()
+    }
+
+    /// Gives the inputs' shapes to the shape inference of the node's schema (`true`, the default) or leaves them
+    /// unknown, as the original's `AddShapeToTensorData`: without them the kernel meets a wrong shape first.
+    pub(crate) fn add_shape_to_tensor_data(&mut self, add_shape: bool) -> &mut Self {
+        self.shape_to_tensor_data = add_shape;
+        self
     }
 
     /// Gives the job `threads` threads.
@@ -287,7 +318,17 @@ impl OpTester {
         let graph = self.graph();
         let node = &graph.nodes[0];
         let kernel = registry.find(&graph, node).map_err(|e| e.to_string())?;
-        let kernel = kernel.create(node, &graph).map_err(|e| e.to_string())?;
+        let mut kernel = kernel.create(node, &graph).map_err(|e| e.to_string())?;
+        if self.pre_pack {
+            for (i, operand) in self.inputs.iter().enumerate() {
+                if operand.initializer
+                    && !operand.missing
+                    && kernel.pre_pack(i, &operand.tensor).map_err(|e| e.to_string())?
+                {
+                    self.pre_packed.set(self.pre_packed.get() + 1);
+                }
+            }
+        }
         let inputs: Vec<Option<&Tensor<'_>>> =
             self.inputs.iter().map(|t| (!t.missing).then_some(&t.tensor)).collect();
         let mut slots: Vec<KernelOutput> =
@@ -336,7 +377,8 @@ impl OpTester {
         for (i, (value, operand)) in
             graph.values.iter_mut().zip(self.inputs.iter().chain(&self.outputs)).enumerate()
         {
-            let shape = (i < given).then(|| SymbolicShape::from_fixed(operand.tensor.shape()));
+            let shape = (i < given && self.shape_to_tensor_data)
+                .then(|| SymbolicShape::from_fixed(operand.tensor.shape()));
             value.ty = Some(ValueType { dtype: operand.tensor.dtype(), shape });
         }
         graph.inputs =
@@ -437,6 +479,26 @@ impl RandomValueGenerator {
     /// `Uniform<float>(dims, min, max)`: `count` values in `[min, max)`, as `canonical * (max - min) + min`.
     pub(crate) fn uniform(&mut self, count: usize, min: f32, max: f32) -> Vec<f32> {
         (0..count).map(|_| self.canonical() * (max - min) + min).collect()
+    }
+
+    /// `Discrete(dims, candidates)`: `count` values each drawn among `candidates` by libstdc++'s
+    /// `uniform_int_distribution` over the engine, which scales the engine's range down to the candidates and draws
+    /// again past the last whole multiple.
+    pub(crate) fn discrete<T: Copy>(&mut self, count: usize, candidates: &[T]) -> Vec<T> {
+        let engine_range = MINSTD_MODULUS - 2;
+        let wanted = candidates.len() as u64;
+        let scaling = engine_range / wanted;
+        let past = wanted * scaling;
+        (0..count)
+            .map(|_| {
+                loop {
+                    let drawn = self.next() - 1;
+                    if drawn < past {
+                        break candidates[(drawn / scaling) as usize];
+                    }
+                }
+            })
+            .collect()
     }
 }
 
