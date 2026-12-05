@@ -23,8 +23,9 @@ pub(crate) const ORIGINAL_DEFAULT_OPSET: i64 = 7;
 pub(crate) const DEFAULT_RTOL: f64 = 1e-4;
 /// Absolute tolerance of a float output unless the test sets one.
 pub(crate) const DEFAULT_ATOL: f64 = 1e-5;
-/// Memory of the job a test runs in.
-const TEST_MEMORY_BYTES: usize = 1 << 24;
+/// Memory of the job a test runs in: a bound on what the job may reserve, not memory taken up front. The original's
+/// tests reach 4 GiB (Gather's output of 46341 by 46341 bytes, beyond 2^31 elements, with its expected values).
+const TEST_MEMORY_BYTES: usize = 1 << 33;
 
 /// The kernels of the CPU, registered once for every test: under Miri registering them for each run of a node would
 /// take most of the time of the tests.
@@ -43,6 +44,39 @@ struct Operand {
     initializer: bool,
     /// An optional input the node leaves out (the original's `AddOptionalInputEdge`): its tensor is not used.
     missing: bool,
+    /// An output compared after sorting both its values and the expected ones (the original's `sort_output`).
+    sorted: bool,
+}
+
+/// What a test expects of a run, as the original's `OpTester::ExpectResult`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpectResult {
+    /// The node runs and gives the expected outputs.
+    Success,
+    /// The node fails with a reason that holds the expected text.
+    Failure,
+}
+
+/// Dimensions given as the original's int64 vectors, as the tester takes them.
+pub(crate) fn dims(values: &[i64]) -> Vec<usize> {
+    values.iter().map(|&d| usize::try_from(d).expect("a dimension of the test")).collect()
+}
+
+/// The original's `ValueRange(count, start, step)`: `count` values from `start`, each one `step` above the one
+/// before, added in the element type as the original adds them.
+pub(crate) fn value_range<T: Copy + std::ops::Add<Output = T>>(
+    count: usize,
+    start: T,
+    step: T,
+) -> Vec<T> {
+    let mut value = start;
+    (0..count)
+        .map(|_| {
+            let current = value;
+            value = value + step;
+            current
+        })
+        .collect()
 }
 
 /// The split of a job with `threads` threads whose tasks run in turn on the calling thread, counted.
@@ -113,7 +147,7 @@ impl OpTester {
         let shape = TensorShape::new(dims).expect("shape of the test");
         let tensor =
             Tensor::from_vec(shape, values.to_vec(), &mut self.memory).expect("tensor of the test");
-        Operand { tensor, initializer: false, missing: false }
+        Operand { tensor, initializer: false, missing: false, sorted: false }
     }
 
     /// Leaves out an optional input of element type `T`, as the original's `AddOptionalInputEdge`.
@@ -145,6 +179,18 @@ impl OpTester {
     /// Adds an expected output of shape `dims`.
     pub(crate) fn add_output<T: Element>(&mut self, dims: &[usize], values: &[T]) -> &mut Self {
         let operand = self.operand(dims, values);
+        self.outputs.push(operand);
+        self
+    }
+
+    /// Adds an expected output of shape `dims` whose values are compared in any order, as the original's
+    /// `AddOutput(name, dims, values, sort_output = true)`: both lists are sorted before the comparison.
+    pub(crate) fn add_output_sorted<T: Element>(
+        &mut self,
+        dims: &[usize],
+        values: &[T],
+    ) -> &mut Self {
+        let operand = Operand { sorted: true, ..self.operand(dims, values) };
         self.outputs.push(operand);
         self
     }
@@ -259,9 +305,22 @@ impl OpTester {
         let got = self.outputs().unwrap_or_else(|e| panic!("{label}: {e}"));
         assert_eq!(got.len(), self.outputs.len(), "{label}: number of outputs");
         for (i, (have, want)) in got.iter().zip(&self.outputs).enumerate() {
-            if let Err(e) = compare(&want.tensor, have, self.rtol, self.atol) {
+            let result = if want.sorted {
+                compare_sorted(&want.tensor, have, self.rtol, self.atol)
+            } else {
+                compare(&want.tensor, have, self.rtol, self.atol)
+            };
+            if let Err(e) = result {
                 panic!("{label}: output {i}: {e}");
             }
+        }
+    }
+
+    /// Runs the node as the original's `Run(expect_result, expected_failure)`.
+    pub(crate) fn run_as(&mut self, expect: ExpectResult, expected_failure: &str) {
+        match expect {
+            ExpectResult::Success => self.run(),
+            ExpectResult::Failure => self.run_expect_failure(expected_failure),
         }
     }
 
@@ -285,6 +344,24 @@ pub(crate) fn uniform(seed: u64, n: usize, low: f32, high: f32) -> Vec<f32> {
             low + (high - low) * ((state >> 40) as f32 / (1u64 << 24) as f32)
         })
         .collect()
+}
+
+/// A stand-in for the original's `std::rand()` where its tests seed it from the clock (`std::srand(std::time(0))`):
+/// draws in `[0, 2^31)` from a fixed seed, so that a failure repeats.
+pub(crate) struct ClockRand(u64);
+
+impl ClockRand {
+    /// Draws from `seed`.
+    pub(crate) fn new(seed: u64) -> ClockRand {
+        ClockRand(seed)
+    }
+
+    /// The next draw, as the original's `static_cast<int64_t>(std::rand())`.
+    pub(crate) fn next(&mut self) -> i64 {
+        self.0 =
+            self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) as i64
+    }
 }
 
 /// Modulus of `std::minstd_rand0`, the `std::default_random_engine` of the C++ library the original's Linux build
@@ -381,6 +458,80 @@ pub(crate) fn compare(
         DataType::U32 => exact::<u32>(expected, got),
         DataType::I64 => exact::<i64>(expected, got),
         DataType::U64 => exact::<u64>(expected, got),
+    }
+}
+
+/// Whether `got` holds the values of `expected` in any order: the same type and shape, and the two lists equal once
+/// sorted, floats within the tolerance.
+pub(crate) fn compare_sorted(
+    expected: &Tensor<'_>,
+    got: &Tensor<'_>,
+    rtol: f64,
+    atol: f64,
+) -> Result<(), String> {
+    if got.dtype() != expected.dtype() || got.shape() != expected.shape() {
+        return compare(expected, got, rtol, atol);
+    }
+    let floats_of = |t: &Tensor<'_>| -> Result<Vec<f64>, String> {
+        match t.dtype() {
+            DataType::F32 => Ok(t
+                .to_vec::<f32>()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(f64::from)
+                .collect()),
+            _ => t.to_vec::<f64>().map_err(|e| e.to_string()),
+        }
+    };
+    let integers_of = |t: &Tensor<'_>| -> Result<Vec<i128>, String> {
+        let widen = |e: teseladb_infer::tensor::TensorError| e.to_string();
+        Ok(match t.dtype() {
+            DataType::Bool => {
+                t.to_vec::<bool>().map_err(widen)?.into_iter().map(i128::from).collect()
+            }
+            DataType::I8 => t.to_vec::<i8>().map_err(widen)?.into_iter().map(i128::from).collect(),
+            DataType::U8 => t.to_vec::<u8>().map_err(widen)?.into_iter().map(i128::from).collect(),
+            DataType::I16 => {
+                t.to_vec::<i16>().map_err(widen)?.into_iter().map(i128::from).collect()
+            }
+            DataType::U16 => {
+                t.to_vec::<u16>().map_err(widen)?.into_iter().map(i128::from).collect()
+            }
+            DataType::I32 => {
+                t.to_vec::<i32>().map_err(widen)?.into_iter().map(i128::from).collect()
+            }
+            DataType::U32 => {
+                t.to_vec::<u32>().map_err(widen)?.into_iter().map(i128::from).collect()
+            }
+            DataType::I64 => {
+                t.to_vec::<i64>().map_err(widen)?.into_iter().map(i128::from).collect()
+            }
+            DataType::U64 => {
+                t.to_vec::<u64>().map_err(widen)?.into_iter().map(i128::from).collect()
+            }
+            DataType::F32 | DataType::F64 => Vec::new(),
+        })
+    };
+    if matches!(expected.dtype(), DataType::F32 | DataType::F64) {
+        let (mut want, mut have) = (floats_of(expected)?, floats_of(got)?);
+        want.sort_by(f64::total_cmp);
+        have.sort_by(f64::total_cmp);
+        for (i, (w, h)) in want.into_iter().zip(have).enumerate() {
+            let close = (w.is_nan() && h.is_nan())
+                || w == h
+                || (w.is_finite() && h.is_finite() && (h - w).abs() <= atol + rtol * w.abs());
+            if !close {
+                return Err(format!("sorted element {i} is {h}, expected {w}"));
+            }
+        }
+        return Ok(());
+    }
+    let (mut want, mut have) = (integers_of(expected)?, integers_of(got)?);
+    want.sort_unstable();
+    have.sort_unstable();
+    match want.iter().zip(&have).position(|(w, h)| w != h) {
+        None => Ok(()),
+        Some(i) => Err(format!("sorted element {i} is {}, expected {}", have[i], want[i])),
     }
 }
 

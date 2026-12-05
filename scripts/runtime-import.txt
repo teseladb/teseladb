@@ -136,6 +136,16 @@ crates/teseladb-infer-ops/src/math/binary/num.rs
 crates/teseladb-infer-ops/src/math/binary/tests.rs
 crates/teseladb-infer-ops/src/math/unary/mod.rs
 crates/teseladb-infer-ops/src/math/unary/tests.rs
+crates/teseladb-infer-ops/src/tensor/index/tests/compress.rs
+crates/teseladb-infer-ops/src/tensor/index/tests/gather.rs
+crates/teseladb-infer-ops/src/tensor/index/tests/gather_elements.rs
+crates/teseladb-infer-ops/src/tensor/index/tests/gather_nd.rs
+crates/teseladb-infer-ops/src/tensor/index/tests/nonzero.rs
+crates/teseladb-infer-ops/src/tensor/index/tests/scatter.rs
+crates/teseladb-infer-ops/src/tensor/index/tests/scatter_nd.rs
+crates/teseladb-infer-ops/src/tensor/index/tests/tensor_scatter.rs
+crates/teseladb-infer-ops/src/tensor/index/tests/topk.rs
+crates/teseladb-infer-ops/src/tensor/index/tests/unique.rs
 crates/teseladb-infer-ops/src/tensor/layout/concat_split.rs
 crates/teseladb-infer-ops/src/tensor/layout/concat_split_tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/constant_of_shape.rs
