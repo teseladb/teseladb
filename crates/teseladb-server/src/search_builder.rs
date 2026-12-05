@@ -115,10 +115,7 @@ pub fn with_embedder(
         };
         bound.push(Bound { pin: pin.clone(), model });
     }
-    if let Some(b) = &budget {
-        b.wait_for_tokens();
-    }
-    let mut source = PinnedSource { bound: &bound, budget };
+    let mut source = PinnedSource { bound: &bound, budget, waited: false };
     apply(Some(&mut source))
 }
 
@@ -126,12 +123,21 @@ pub fn with_embedder(
 pub struct PinnedSource<'m> {
     bound: &'m [Bound],
     budget: Option<TenantBudget<'m>>,
+    /// Whether the batch waited for the tokens the tenant owes: at its first job, so that a batch that embeds nothing
+    /// (no change, and documents that wait for room under the tenant's cap) does not wait.
+    waited: bool,
 }
 
 impl<'m> EmbedSource for PinnedSource<'m> {
     type Job = DocumentJob<'m>;
 
     fn job(&mut self, field: &AutoEmbedField) -> DocumentJob<'m> {
+        if !self.waited {
+            self.waited = true;
+            if let Some(b) = &self.budget {
+                b.wait_for_tokens();
+            }
+        }
         JOBS.fetch_add(1, Ordering::Relaxed);
         let name = field.catalog_name();
         let dims = field.dimensions.and_then(|d| usize::try_from(d).ok());
@@ -156,24 +162,80 @@ impl<'m> EmbedSource for PinnedSource<'m> {
     }
 }
 
+/// `--embed-job-memory-bytes`, as the node's options set it; 0 until they do, which reads as the option's default.
+static JOB_MEMORY: AtomicU64 = AtomicU64::new(0);
+
+/// Sets `--embed-job-memory-bytes`: the memory a document's job keeps from one text to the next (026 FR-028, FR-049).
+pub fn set_job_memory(bytes: u64) {
+    JOB_MEMORY.store(bytes, Ordering::Relaxed);
+}
+
+/// `--embed-job-memory-bytes`.
+fn job_memory() -> u64 {
+    match JOB_MEMORY.load(Ordering::Relaxed) {
+        0 => crate::cli::EmbedOpts::default().job_memory_bytes,
+        bytes => bytes,
+    }
+}
+
 /// `teseladb-embed`'s static job as the indexer runs it: with the model's document prefix, and cut to the index's
-/// dimensions.
+/// dimensions. What it holds counts in `teseladb_embed_jobs_bytes` while it lives (026 FR-049): none of it grows with
+/// the text (the text is never copied, the prefix goes before it in place), and a job past `--embed-job-memory-bytes`
+/// gives the room back before its next text.
 pub struct DocumentJob<'m> {
     /// The job, and what the index asks of it; `None` for a field this source cannot embed, which gives no vector.
     inner: Option<Inner<'m>>,
 }
 
 struct Inner<'m> {
+    /// The static job, which reads the model's document prefix before each text.
     job: StaticJob<'m>,
     /// The model's tokenizer and its scratch memory, for the token counts of `chunking`.
     tokenizer: Tokenizer<'m>,
     scratch: Scratch,
-    prefix: &'m str,
-    /// The prefix and the text, made at the text's first step when the model has a prefix.
-    joined: String,
-    started: bool,
     dimensions: usize,
     normalize: bool,
+    /// Bytes this job counts now in `teseladb_embed_jobs_bytes`.
+    counted: u64,
+}
+
+impl Inner<'_> {
+    /// Bytes the job holds: the static job's and the scratch memory of the token counts.
+    fn memory_bytes(&self) -> u64 {
+        (self.job.memory_bytes() + self.scratch.bytes()) as u64
+    }
+
+    /// Counts in `teseladb_embed_jobs_bytes` what the job holds now.
+    fn count_memory(&mut self) {
+        let now = self.memory_bytes();
+        match now.cmp(&self.counted) {
+            std::cmp::Ordering::Greater => {
+                crate::embed_metrics::job_memory_taken(now - self.counted)
+            }
+            std::cmp::Ordering::Less => {
+                crate::embed_metrics::job_memory_released(self.counted - now)
+            }
+            std::cmp::Ordering::Equal => {}
+        }
+        self.counted = now;
+    }
+
+    /// Between two texts: past `--embed-job-memory-bytes`, gives back the room its buffers grew to.
+    fn keep_within_limit(&mut self) {
+        if self.memory_bytes() > job_memory() {
+            self.job.release_memory();
+            self.scratch = Scratch::new();
+        }
+        self.count_memory();
+    }
+}
+
+impl Drop for DocumentJob<'_> {
+    fn drop(&mut self) {
+        if let Some(i) = &self.inner {
+            crate::embed_metrics::job_memory_released(i.counted);
+        }
+    }
 }
 
 impl<'m> DocumentJob<'m> {
@@ -205,47 +267,34 @@ impl<'m> DocumentJob<'m> {
             )));
         }
         let normalize = table.normalize();
-        Ok(DocumentJob {
-            inner: Some(Inner {
-                job: StaticJob::new(tokenizer, table, crate::embed_query::kernel()),
-                tokenizer,
-                scratch: Scratch::new(),
-                prefix: file.document_prefix(),
-                joined: String::new(),
-                started: false,
-                dimensions,
-                normalize,
-            }),
-        })
+        let job = StaticJob::new(tokenizer, table, crate::embed_query::kernel())
+            .with_prefix(file.document_prefix());
+        let scratch = Scratch::new();
+        let mut inner = Inner { job, tokenizer, scratch, dimensions, normalize, counted: 0 };
+        inner.count_memory();
+        Ok(DocumentJob { inner: Some(inner) })
     }
 }
 
 impl EmbedJob for DocumentJob<'_> {
     fn start(&mut self) {
         if let Some(i) = &mut self.inner {
+            i.keep_within_limit();
             i.job.start();
-            i.started = false;
         }
     }
 
     fn step(&mut self, text: &str, budget: u32) -> Progress {
         let Some(i) = &mut self.inner else { return Progress::Done };
-        let text = match i.prefix.is_empty() {
-            true => text,
-            false => {
-                if !i.started {
-                    i.joined.clear();
-                    i.joined.push_str(i.prefix);
-                    i.joined.push_str(text);
-                }
-                &i.joined
-            }
-        };
-        i.started = true;
-        match i.job.step(text, budget) {
+        let progress = match i.job.step(text, budget) {
             JobProgress::More => Progress::More,
             JobProgress::Done => Progress::Done,
-        }
+        };
+        i.count_memory();
+        // A step holds the core no longer than its budget (026 FR-028): the shard's other tasks run between two steps
+        // once the engine asks for it, `/metrics` among them while a large document is embedded.
+        teseladb_io::engine::wait::yield_if_asked();
+        progress
     }
 
     fn finish(&mut self, out: &mut Vec<f32>) -> bool {
@@ -281,12 +330,16 @@ impl EmbedJob for DocumentJob<'_> {
     fn count_tokens(&mut self, text: &str) -> usize {
         let Some(i) = &mut self.inner else { return text.split_whitespace().count() };
         let mut stream = i.tokenizer.stream(text, &mut i.scratch);
-        loop {
+        let tokens = loop {
             if let TokenProgress::Done(summary) = stream.step(&i.tokenizer, usize::MAX, &mut |_| {})
             {
-                return summary.tokens;
+                break summary.tokens;
             }
-        }
+        };
+        i.count_memory();
+        // The chunker counts a piece at a time: the shard's other tasks run between two pieces as between two steps.
+        teseladb_io::engine::wait::yield_if_asked();
+        tokens
     }
 }
 

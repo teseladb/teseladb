@@ -37,7 +37,9 @@ pub enum JobProgress {
 enum Phase {
     /// A text was started and no step has read it yet.
     Fresh,
-    /// The tokenizer stands at a place of the text.
+    /// The tokenizer stands at a place of the head: the document prefix and the first bytes of the text.
+    Head(Place),
+    /// The tokenizer stands at a place of the text, past the head.
     Reading(Place),
     /// The tokenizer gave every id of the text; the carried ids may remain.
     Drained,
@@ -65,6 +67,12 @@ pub struct StaticJob<'m> {
     /// The most tokens of a text it sums: [`MAX_TOKENS`].
     cap: usize,
     error: Option<StaticModelError>,
+    /// The model's document prefix, read before each text ([`StaticJob::with_prefix`]).
+    prefix: &'m str,
+    /// The prefix and the first bytes of the text: the text itself is never copied ([`Tokenizer::fill_head`]).
+    head: String,
+    /// The byte of the text where the reading goes on past the head.
+    rest_from: usize,
 }
 
 impl<'m> StaticJob<'m> {
@@ -86,7 +94,19 @@ impl<'m> StaticJob<'m> {
             capped: false,
             cap: MAX_TOKENS,
             error: None,
+            prefix: "",
+            head: String::new(),
+            rest_from: 0,
         }
+    }
+
+    /// The job reading `prefix` before each text (a model's document prefix, 026 FR-022): the vector of a text is the
+    /// one of the prefix and the text joined, and the job copies of the text only the bytes of its head, as many
+    /// whatever the text's length.
+    #[must_use]
+    pub fn with_prefix(mut self, prefix: &'m str) -> Self {
+        self.prefix = prefix;
+        self
     }
 
     /// The job with a lower cap than [`MAX_TOKENS`], so that the tests under Miri cut a text of a few hundred tokens
@@ -115,7 +135,18 @@ impl<'m> StaticJob<'m> {
     pub fn step(&mut self, text: &str, budget: u32) -> JobProgress {
         let budget = usize::try_from(budget.max(1)).unwrap_or(usize::MAX);
         if let Phase::Fresh = self.phase {
-            self.phase = Phase::Reading(self.tokenizer.start(text, &mut self.scratch));
+            self.phase = match self.prefix.is_empty() {
+                true => {
+                    self.rest_from = 0;
+                    Phase::Reading(self.tokenizer.start(text, &mut self.scratch))
+                }
+                false => {
+                    let (prefix, scratch) = (self.prefix, &mut self.scratch);
+                    let cut = self.tokenizer.fill_head(prefix, text, scratch, &mut self.head);
+                    self.rest_from = cut.rest_from;
+                    Phase::Head(self.tokenizer.start_head(&self.head, cut, scratch))
+                }
+            };
         }
         let mut taken = 0;
         loop {
@@ -131,6 +162,7 @@ impl<'m> StaticJob<'m> {
                     return JobProgress::Done;
                 }
                 _ if taken == budget => return JobProgress::More,
+                Phase::Head(place) => self.read_head(text, place),
                 Phase::Reading(place) => self.read(text, place),
                 Phase::Fresh | Phase::Drained => {}
             }
@@ -173,14 +205,31 @@ impl<'m> StaticJob<'m> {
         self.carried.capacity() + self.batch.capacity()
     }
 
-    /// Reads about [`STEP_BYTES`] more of the text, carrying the ids that come out.
+    /// Bytes of the memory the job holds (026 FR-028, `teseladb_embed_jobs_bytes`): the ids, the accumulators, the
+    /// tokenizer's word and nodes and the head of the text. None of it grows with the text past the model's limits.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        let ids = self.held_ids() * std::mem::size_of::<u32>();
+        let accumulators = std::mem::size_of_val(self.pool.accumulators());
+        ids + accumulators + self.scratch.bytes() + self.head.capacity()
+    }
+
+    /// Gives back the room its buffers grew to over the texts it read, keeping a batch: what a job past its memory
+    /// limit does between two texts.
+    pub fn release_memory(&mut self) {
+        self.carried = Vec::new();
+        self.carried_from = 0;
+        self.batch = Vec::with_capacity(BATCH);
+        self.scratch = Scratch::new();
+        self.head = String::new();
+    }
+
+    /// Reads about [`STEP_BYTES`] more of the text past the head, carrying the ids that come out.
     fn read(&mut self, text: &str, place: Place) {
-        if self.carried_from == self.carried.len() {
-            self.carried.clear();
-            self.carried_from = 0;
-        }
+        self.reuse_carried();
+        let rest = &text[self.rest_from..];
         let carried = &mut self.carried;
-        let mut stream = self.tokenizer.resume(text, place, &mut self.scratch);
+        let mut stream = self.tokenizer.resume(rest, place, &mut self.scratch);
         let progress = stream.step(&self.tokenizer, STEP_BYTES, &mut |id| carried.push(id));
         self.phase = match progress {
             Progress::Pending => Phase::Reading(stream.park()),
@@ -189,6 +238,38 @@ impl<'m> StaticJob<'m> {
                 Phase::Drained
             }
         };
+    }
+
+    /// Reads about [`STEP_BYTES`] more of the head; where it stops, the reading goes on into the text past it.
+    fn read_head(&mut self, text: &str, place: Place) {
+        self.reuse_carried();
+        let carried = &mut self.carried;
+        let mut stream = self.tokenizer.resume(&self.head, place, &mut self.scratch);
+        let progress = stream.step(&self.tokenizer, STEP_BYTES, &mut |id| carried.push(id));
+        self.phase = match progress {
+            Progress::Pending => {
+                let place = stream.park();
+                match place.at_stop() {
+                    true => {
+                        let rest = &text[self.rest_from..];
+                        Phase::Reading(self.tokenizer.continue_into(place, &self.head, rest))
+                    }
+                    false => Phase::Head(place),
+                }
+            }
+            Progress::Done(summary) => {
+                self.truncated = summary.truncated;
+                Phase::Drained
+            }
+        };
+    }
+
+    /// Starts the carried ids again once the steps took them all.
+    fn reuse_carried(&mut self) {
+        if self.carried_from == self.carried.len() {
+            self.carried.clear();
+            self.carried_from = 0;
+        }
     }
 
     fn next_carried(&mut self) -> Option<u32> {

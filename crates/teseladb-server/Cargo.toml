@@ -77,6 +77,10 @@ name = "embed_redefine"
 harness = false
 
 [[test]]
+name = "embed_large_document"
+harness = false
+
+[[test]]
 name = "embed_split"
 harness = false
 

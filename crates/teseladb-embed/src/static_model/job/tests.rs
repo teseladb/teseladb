@@ -281,3 +281,61 @@ fn the_memory_held_between_steps_does_not_grow_with_the_text() {
         assert!(held <= HELD_IDS_BOUND, "{held} ids held");
     }
 }
+
+/// The document prefix of the tests: it ends inside a word of the hand vocabulary, which the text goes on.
+const PREFIX: &str = "hello un";
+
+/// The vector `job`, with [`PREFIX`], gives `text` read in steps of `budget` tokens, each step within its budget.
+fn prefixed(job: &mut StaticJob<'_>, text: &str, budget: u32) -> Option<Vec<f32>> {
+    job.start();
+    let mut steps = 0;
+    loop {
+        let before = job.tokens();
+        let progress = job.step(text, budget);
+        steps += 1;
+        assert!(job.tokens() - before <= u64::from(budget.max(1)), "a step read past its budget");
+        assert!(steps <= PREFIX.len() + text.len() + 2, "the job keeps asking for steps");
+        if progress == JobProgress::Done {
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    job.finish(&mut out).then_some(out)
+}
+
+/// 026 T138 (FR-022, FR-024): a job with the model's document prefix gives the vector of the prefix and the text
+/// joined, with any budget and kernel, and copies of the text only the bytes of its head: its memory is the same for a
+/// text of a few steps and for one four times as long, and a release gives the room back.
+#[test]
+fn a_prefix_is_read_before_the_text_without_copying_the_text() {
+    let vocab = keys(&WORDPIECE);
+    let added = [AddedToken { content: "[MASK]", id: 11 }];
+    let tokenizer = wordpiece(&vocab, &added, Limits::NONE);
+    let (values, weights) = table_data(WORDPIECE.len());
+    let table = StaticTableView::new(&values, &weights, DIMS, 3.5, true).unwrap();
+    let more = ["affable world".to_owned(), "affable hello world ".repeat(20)];
+    for kernel in kernels() {
+        let mut job = StaticJob::new(tokenizer, table, kernel).with_prefix(PREFIX);
+        for text in texts().map(str::to_owned).chain(more.iter().cloned()) {
+            let expected = whole(&tokenizer, &table, &format!("{PREFIX}{text}"));
+            for budget in budgets() {
+                assert_eq!(
+                    prefixed(&mut job, &text, budget),
+                    expected,
+                    "{text:?}, budget {budget}"
+                );
+            }
+        }
+    }
+    let mut job = StaticJob::new(tokenizer, table, RowSums::detect()).with_prefix(PREFIX);
+    let words = if cfg!(miri) { 40 } else { 1 << 16 };
+    prefixed(&mut job, &"hello world ".repeat(words), 1);
+    let held = job.memory_bytes();
+    prefixed(&mut job, &"hello world ".repeat(4 * words), 1);
+    assert_eq!(job.memory_bytes(), held, "the memory grew with the text");
+    assert!(held < 4 * 1024, "{held} bytes held");
+    job.release_memory();
+    assert!(job.memory_bytes() < held, "{} bytes after the release", job.memory_bytes());
+    let again = prefixed(&mut job, "hello world", 3);
+    assert_eq!(again, whole(&tokenizer, &table, "hello unhello world"));
+}
