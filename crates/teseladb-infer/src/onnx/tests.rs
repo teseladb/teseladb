@@ -872,6 +872,27 @@ fn an_attribute_whose_fields_do_not_match_its_type() {
     assert_eq!(m.graph.nodes[0].attributes[0].value, Some(AttributeValue::Int(4)));
 }
 
+/// A writer leaves out a scalar field that holds its type's default (0, 0.0, no bytes): an attribute of type INT,
+/// FLOAT or STRING with no value field is read as that default, as the original's checker and reader take it
+/// (`test_protobuf_default` of the original's inference tests).
+#[test]
+fn a_scalar_attribute_with_no_value_field_is_its_default() {
+    let cases: [(&str, i64, AttributeValue<'static>); 3] = [
+        ("axis", 2, AttributeValue::Int(0)),
+        ("alpha", 1, AttributeValue::Float(0.0)),
+        ("mode", 3, AttributeValue::String(b"")),
+    ];
+    for (name, code, expected) in cases {
+        let mut a = Writer::new();
+        a.string(1, name).int(20, code);
+        let mut n = node("X", &[], &[]);
+        n.message(5, &a);
+        let file = model(8, &[opset13()], &graph("g", &[n], &[], &[], &[])).finish();
+        let m = read(&file, &NoExternalFiles).unwrap();
+        assert_eq!(m.graph.nodes[0].attributes[0].value, Some(expected), "{name}");
+    }
+}
+
 #[test]
 fn a_graph_with_a_cycle_is_refused() {
     let g = graph(
