@@ -329,10 +329,13 @@ fn pack_blocks(
 }
 
 /// The dispatch of a level for a sign, as the original's platform fills `ConvSymU8S8Dispatch` and
-/// `ConvSymS8S8Dispatch`.
+/// `ConvSymS8S8Dispatch`. Under Miri, none on aarch64: Miri does not run the NEON instructions these kernels use
+/// (`sadalp` first), as it does not run the dot ones of the 8-bit products.
 fn dispatch_of(level: QuantChoice, input_signed: bool) -> Option<&'static Dispatch> {
     match level {
         QuantChoice::Scalar => None,
+        #[cfg(target_arch = "aarch64")]
+        _ if cfg!(miri) => None,
         #[cfg(target_arch = "aarch64")]
         QuantChoice::Neon => Some(if input_signed { &neon::S8_NEON } else { &neon::U8_NEON }),
         #[cfg(target_arch = "aarch64")]

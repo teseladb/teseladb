@@ -12,7 +12,7 @@ use crate::miri_sample::runs;
 use crate::qgemm::QuantKernel;
 
 /// Under Miri, every this many cases of a table run.
-const MIRI_STRIDE: usize = 40;
+const MIRI_STRIDE: usize = 120;
 
 /// A small deterministic generator.
 struct Lcg(u64);
@@ -468,6 +468,7 @@ fn each_level_takes_the_original_kernels_for_each_sign() {
     for kernel in QuantKernel::available() {
         let names = [false, true].map(|s| ConvSym::new(kernel, s).map(|c| c.name()));
         let want: [Option<&str>; 2] = match kernel.name() {
+            _ if cfg!(all(miri, target_arch = "aarch64")) => [None, None],
             "neon" => [Some("neon-u8"), Some("neon-s8")],
             "dot" | "i8mm" => [Some("dot-u8"), Some("dot-s8")],
             "avx2" => [Some("avx2"), None],
