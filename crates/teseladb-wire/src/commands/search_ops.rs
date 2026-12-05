@@ -216,6 +216,10 @@ impl EmbedJob for BoxedJob<'_> {
     fn clipped(&self) -> bool {
         self.0.clipped()
     }
+
+    fn count_tokens(&mut self, text: &str) -> usize {
+        self.0.count_tokens(text)
+    }
 }
 
 /// The [`EmbedSource`] the indexer takes from the [`DocumentEmbedder`] a backend gives.

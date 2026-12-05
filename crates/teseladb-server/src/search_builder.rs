@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use teseladb_embed::query::cut_dimensions;
 use teseladb_embed::static_model::job::{JobProgress, StaticJob};
+use teseladb_embed::tokenizer::stream::{Progress as TokenProgress, Scratch, Tokenizer};
 use teseladb_meta::indexes::SearchModelPin;
 use teseladb_search::definition::AutoEmbedField;
 use teseladb_search::embed_source::{EmbedJob, EmbedSource, Progress};
@@ -121,6 +122,9 @@ pub struct DocumentJob<'m> {
 
 struct Inner<'m> {
     job: StaticJob<'m>,
+    /// The model's tokenizer and its scratch memory, for the token counts of `chunking`.
+    tokenizer: Tokenizer<'m>,
+    scratch: Scratch,
     prefix: &'m str,
     /// The prefix and the text, made at the text's first step when the model has a prefix.
     joined: String,
@@ -161,6 +165,8 @@ impl<'m> DocumentJob<'m> {
         Ok(DocumentJob {
             inner: Some(Inner {
                 job: StaticJob::new(tokenizer, table, crate::embed_query::kernel()),
+                tokenizer,
+                scratch: Scratch::new(),
                 prefix: file.document_prefix(),
                 joined: String::new(),
                 started: false,
@@ -225,6 +231,19 @@ impl EmbedJob for DocumentJob<'_> {
 
     fn clipped(&self) -> bool {
         self.inner.as_ref().is_some_and(|i| i.job.clipped())
+    }
+
+    /// The tokens of `text` with the model's tokenizer, without its document prefix: `chunking`
+    /// counts a passage's own tokens (026 FR-022).
+    fn count_tokens(&mut self, text: &str) -> usize {
+        let Some(i) = &mut self.inner else { return text.split_whitespace().count() };
+        let mut stream = i.tokenizer.stream(text, &mut i.scratch);
+        loop {
+            if let TokenProgress::Done(summary) = stream.step(&i.tokenizer, usize::MAX, &mut |_| {})
+            {
+                return summary.tokens;
+            }
+        }
     }
 }
 

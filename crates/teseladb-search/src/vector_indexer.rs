@@ -25,8 +25,13 @@ use teseladb_mql::{Filter, FilterUse, MatchContext, NoExtensions};
 use teseladb_types::GroupId;
 
 use crate::analysis::ANALYZERS_VERSION;
-use crate::definition::{AutoEmbedField, VectorDefinition, VectorField};
-use crate::embed_source::{EmbedJob, EmbedSource, EmbedTally, NoJob, embed_counted, text_of};
+use teseladb_embed::chunk::{ChunkConfig, ChunkingSpec, DEFAULT_MAX_TOKENS, MIN_MAX_TOKENS};
+
+use crate::definition::{AutoEmbedField, Chunking, VectorDefinition, VectorField};
+pub use crate::embed_source::PassageVector;
+use crate::embed_source::{
+    EmbedJob, EmbedSource, EmbedTally, NoJob, embed_counted, embed_passages, text_of,
+};
 use crate::index::{DumpError, mark_name};
 use crate::indexer::{Found, SegmentFile};
 use crate::query::search::{SearchError, value_at};
@@ -34,6 +39,7 @@ use crate::query::vector_search::VectorQuery;
 use crate::segment::data::{DocEntry, Passage, SegmentData, VectorData};
 use crate::segment::file::{self, Segment as File};
 use crate::segment::hnsw::{DEFAULT_M, Hnsw};
+use crate::segment::passages::rows_of;
 use crate::vector::{self, Quantization, Similarity};
 
 /// The BSON binary subtype of a vector.
@@ -48,19 +54,38 @@ const INT8: u8 = 0x03;
 /// costs a constant number of links per change.
 const TOMBSTONE_SHARE: usize = 4;
 
-/// A document of a segment: its value, its bytes for the prefilter and its node in the graphs.
+/// A document of a segment: its value, its bytes for the prefilter, its node and, in each graph,
+/// the run of graph nodes that are its passages.
 #[derive(Clone, Debug)]
 struct Stored {
     doc: Document,
     bytes: Vec<u8>,
     node: u32,
+    /// `(first, count)` of its graph nodes, one per field: one node for a `vector` field, one per
+    /// passage for an automatic embedding field (026 FR-035).
+    spans: Vec<(u32, u32)>,
+    /// Its embedded passages, of every automatic embedding field.
+    embedded: u64,
 }
 
-/// The graph of one vector field over a segment's nodes.
+/// The graph of one vector field: a node per document of the segment for a `vector` field, a
+/// node per passage for an automatic embedding field.
 #[derive(Clone, Debug)]
 struct Graph {
     path: String,
     hnsw: Hnsw,
+    /// The document node and the passage of each graph node.
+    owners: Vec<Owner>,
+}
+
+/// What a graph node stands for: the passage `ordinal` (bytes `start..end`) of the document
+/// linked at `node`; ordinal 0 over no bytes for a `vector` field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Owner {
+    node: u32,
+    ordinal: u32,
+    start: u32,
+    end: u32,
 }
 
 /// A vector field of the definition.
@@ -72,6 +97,8 @@ struct Field {
     quantization: Quantization,
     /// The automatic embedding field whose text gives the vectors; none for a `vector` field.
     auto: Option<AutoEmbedField>,
+    /// How its text is cut into passages, when it has `chunking` (026 FR-022).
+    chunks: Option<ChunkConfig>,
 }
 
 impl Field {
@@ -90,14 +117,33 @@ impl Field {
         let dims = usize::try_from(f.dimensions?).ok()?;
         let (similarity, quantization) = auto_space(f);
         let (path, auto) = (f.source.clone(), Some(f.clone()));
-        Some(Field { path, dims, similarity, quantization, auto })
+        let chunks = f.chunking.as_ref().and_then(chunk_config);
+        Some(Field { path, dims, similarity, quantization, auto, chunks })
     }
 
-    fn graph(&self, vectors: Vec<Option<Vec<f32>>>) -> Graph {
+    fn graph(&self, vectors: Vec<Option<Vec<f32>>>, owners: Vec<Owner>) -> Graph {
         let (dims, sim, q) = (self.dims, self.similarity, self.quantization);
-        Graph { path: self.path.clone(), hnsw: Hnsw::build(dims, sim, q, DEFAULT_M, vectors) }
+        let hnsw = Hnsw::build(dims, sim, q, DEFAULT_M, vectors);
+        Graph { path: self.path.clone(), hnsw, owners }
     }
 }
+
+/// The chunker's configuration of a stored `chunking`, whose values the definition already
+/// checked against the model; none when they no longer check.
+fn chunk_config(c: &Chunking) -> Option<ChunkConfig> {
+    let max = c.max_tokens.and_then(|n| usize::try_from(n).ok());
+    let spec = ChunkingSpec {
+        strategy: c.strategy,
+        max_tokens: c.max_tokens,
+        overlap_tokens: c.overlap_tokens,
+        format: c.format,
+    };
+    spec.resolve(Some(max.unwrap_or(DEFAULT_MAX_TOKENS).max(MIN_MAX_TOKENS))).ok()
+}
+
+/// The embedded passages of a document, one list per field (empty for a `vector` field); no list
+/// at all in an index without automatic embedding fields.
+type Slots = Vec<Vec<PassageVector>>;
 
 /// The segment of one range `[start, end)` (an empty `end` has no upper bound).
 #[derive(Clone, Debug)]
@@ -105,24 +151,25 @@ struct Segment {
     start: Vec<u8>,
     end: Vec<u8>,
     docs: BTreeMap<Vec<u8>, Stored>,
-    /// The key of each node of the graphs, in the order they were linked; `None` for a
-    /// tombstone, a version deleted or replaced since.
+    /// The key of each document node, in the order they were linked; `None` for a tombstone, a
+    /// version deleted or replaced since.
     nodes: Vec<Option<Vec<u8>>>,
     /// Tombstones among the nodes.
     dead: usize,
     graphs: Vec<Graph>,
     /// Whether the segment took documents it has not linked, and has to be built again.
     stale: bool,
-    /// The embedded vectors of the documents it took from other segments, one slot per field,
-    /// until it is built again: they are not embedded twice (026 FR-035).
-    carried: BTreeMap<Vec<u8>, Vec<Option<Vec<f32>>>>,
-    /// The embedded vectors of its live documents, of every automatic embedding field (026 FR-045).
+    /// The embedded passages of the documents it took from other segments, until it is built
+    /// again: they are not embedded twice (026 FR-035).
+    carried: BTreeMap<Vec<u8>, Slots>,
+    /// The embedded passages of its live documents, of every automatic embedding field (026
+    /// FR-045).
     vectors: u64,
 }
 
 impl Segment {
     fn new(start: Vec<u8>, end: Vec<u8>, fields: &[Field]) -> Segment {
-        let graphs = fields.iter().map(|f| f.graph(Vec::new())).collect();
+        let graphs = fields.iter().map(|f| f.graph(Vec::new(), Vec::new())).collect();
         Segment {
             start,
             end,
@@ -136,87 +183,117 @@ impl Segment {
         }
     }
 
-    /// The embedded vectors of the document linked at `node`, of every automatic embedding field.
-    fn vectors_of(&self, fields: &[Field], node: u32) -> u64 {
-        let linked = |(i, f): (usize, &Field)| f.auto.is_some() && self.linked(i, node).is_some();
-        fields.iter().enumerate().filter(|&field| linked(field)).count() as u64
+    /// The embedded passages of field `i` of a document linked here as `stored`.
+    fn linked(&self, i: usize, stored: &Stored) -> Vec<PassageVector> {
+        let (Some(g), Some(&(first, count))) = (self.graphs.get(i), stored.spans.get(i)) else {
+            return Vec::new();
+        };
+        let vectors = g.hnsw.vectors();
+        (first..first + count)
+            .filter_map(|n| {
+                let o = g.owners.get(n as usize)?;
+                let vector = vectors.get(n as usize)?.clone()?;
+                Some(PassageVector { ordinal: o.ordinal, start: o.start, end: o.end, vector })
+            })
+            .collect()
     }
 
-    /// The embedded vector of field `i` of a document of this segment linked at `node`.
-    fn linked(&self, i: usize, node: u32) -> Option<&Vec<f32>> {
-        self.graphs.get(i)?.hnsw.vectors().get(node as usize)?.as_ref()
+    /// The embedded passages of field `i` of the document of `key`: those it carried from another
+    /// segment, or those linked in this one.
+    fn passages_of(&self, i: usize, key: &[u8]) -> Vec<PassageVector> {
+        match (self.carried.get(key), self.docs.get(key)) {
+            (Some(slots), _) => slots.get(i).cloned().unwrap_or_default(),
+            (None, Some(stored)) => self.linked(i, stored),
+            (None, None) => Vec::new(),
+        }
     }
 
-    /// The embedded vectors of the document at `node`, one slot per field; none without an
+    /// The embedded passages of the document of `key`, one list per field; none without an
     /// automatic embedding field.
-    fn embedded_of(&self, fields: &[Field], node: u32) -> Vec<Option<Vec<f32>>> {
+    fn embedded_of(&self, fields: &[Field], key: &[u8]) -> Slots {
         if fields.iter().all(|f| f.auto.is_none()) {
             return Vec::new();
         }
-        let slot = |(i, f): (usize, &Field)| f.auto.as_ref().and(self.linked(i, node)).cloned();
+        let slot = |(i, f): (usize, &Field)| match f.auto {
+            Some(_) => self.passages_of(i, key),
+            None => Vec::new(),
+        };
         fields.iter().enumerate().map(slot).collect()
     }
 
-    /// Builds the graphs again with one node per document, in key order. The embedded vectors
-    /// come from the graphs or, for a document taken from another segment, from what it carried.
+    /// Builds the graphs again with the documents in key order, each with its passages. The
+    /// embedded passages come from the graphs or, for a document taken from another segment, from
+    /// what it carried.
     fn rebuild(&mut self, fields: &[Field]) {
-        let carried = std::mem::take(&mut self.carried);
-        let vector_of = |i: usize, f: &Field, key: &Vec<u8>, d: &Stored| match &f.auto {
-            None => f.vector(&d.doc),
-            Some(_) => match carried.get(key) {
-                Some(slots) => slots.get(i).cloned().flatten(),
-                None => self.linked(i, d.node).cloned(),
-            },
-        };
-        let graphs = fields
+        let slots: Vec<Slots> = self.docs.keys().map(|k| self.embedded_of(fields, k)).collect();
+        self.carried.clear();
+        let mut vectors: Vec<Vec<Option<Vec<f32>>>> = vec![Vec::new(); fields.len()];
+        let mut owners: Vec<Vec<Owner>> = vec![Vec::new(); fields.len()];
+        let mut total = 0u64;
+        for ((node, stored), mut slot) in self.docs.values_mut().enumerate().zip(slots) {
+            let node = node as u32;
+            stored.node = node;
+            stored.spans.clear();
+            stored.embedded = 0;
+            for (i, f) in fields.iter().enumerate() {
+                let first = vectors[i].len() as u32;
+                let taken = slot.get_mut(i).map(std::mem::take).unwrap_or_default();
+                stored.embedded +=
+                    push_passages(f, &stored.doc, node, taken, (&mut vectors[i], &mut owners[i]));
+                stored.spans.push((first, vectors[i].len() as u32 - first));
+            }
+            total += stored.embedded;
+        }
+        self.graphs = fields
             .iter()
-            .enumerate()
-            .map(|(i, f)| f.graph(self.docs.iter().map(|(k, d)| vector_of(i, f, k, d)).collect()))
+            .zip(vectors.into_iter().zip(owners))
+            .map(|(f, (v, o))| f.graph(v, o))
             .collect();
-        self.graphs = graphs;
         self.nodes = self.docs.keys().cloned().map(Some).collect();
         self.dead = 0;
-        for (node, stored) in self.docs.values_mut().enumerate() {
-            stored.node = node as u32;
-        }
         self.stale = false;
-        let auto = fields.iter().zip(&self.graphs).filter(|(f, _)| f.auto.is_some());
-        self.vectors = auto.map(|(_, g)| g.hnsw.vectors().iter().flatten().count() as u64).sum();
+        self.vectors = total;
     }
 
-    /// Makes the node of `key`, if any, a tombstone.
-    fn bury(&mut self, fields: &[Field], key: &[u8]) -> Option<Stored> {
+    /// Makes the node of `key`, if any, a tombstone, with every passage of its version.
+    fn bury(&mut self, key: &[u8]) -> Option<Stored> {
         let old = self.docs.remove(key)?;
-        // A segment that took documents counts its vectors again when it is built.
+        // A segment that took documents counts its passages again when it is built.
         if !self.stale {
-            self.vectors = self.vectors.saturating_sub(self.vectors_of(fields, old.node));
+            self.vectors = self.vectors.saturating_sub(old.embedded);
         }
+        self.carried.remove(key);
         self.nodes[old.node as usize] = None;
         self.dead += 1;
         Some(old)
     }
 
-    /// Links `doc` as the newest version of `key`, with the vectors of its automatic embedding
-    /// fields taken from `embedded` (one slot per field; empty without such a field).
+    /// Links `doc` as the newest version of `key`, with the passages of its automatic embedding
+    /// fields taken from `embedded` (one list per field; empty without such a field).
     fn link(
         &mut self,
         fields: &[Field],
         key: Vec<u8>,
         doc: Document,
-        embedded: &mut [Option<Vec<f32>>],
+        embedded: &mut [Vec<PassageVector>],
     ) {
         let node = self.nodes.len() as u32;
+        let mut spans = Vec::with_capacity(fields.len());
+        let mut count = 0;
         for (i, (f, g)) in fields.iter().zip(&mut self.graphs).enumerate() {
-            let v = match f.auto {
-                None => f.vector(&doc),
-                Some(_) => embedded.get_mut(i).and_then(Option::take),
-            };
-            self.vectors += u64::from(f.auto.is_some() && v.is_some());
-            g.hnsw.push(v);
+            let first = g.owners.len() as u32;
+            let taken = embedded.get_mut(i).map(std::mem::take).unwrap_or_default();
+            let mut vectors = Vec::new();
+            count += push_passages(f, &doc, node, taken, (&mut vectors, &mut g.owners));
+            for v in vectors {
+                g.hnsw.push(v);
+            }
+            spans.push((first, g.owners.len() as u32 - first));
         }
+        self.vectors += count;
         self.nodes.push(Some(key.clone()));
         let bytes = doc.to_bytes().unwrap_or_default();
-        self.docs.insert(key, Stored { doc, bytes, node });
+        self.docs.insert(key, Stored { doc, bytes, node, spans, embedded: count });
     }
 
     /// Builds the segment again when it took documents or has too many tombstones.
@@ -227,27 +304,23 @@ impl Segment {
     }
 
     /// This segment as a segment file covering the versions up to `mark`: its documents in key
-    /// order and, for each automatic embedding field, a passage per document with a vector and
-    /// the vectors (026 FR-035). A `vector` field's vectors are read again from the documents.
+    /// order and, for each automatic embedding field, its passages with their vectors (026
+    /// FR-035). A `vector` field's vectors are read again from the documents.
     fn dump(&self, fields: &[Field], mark: Hlc) -> Vec<u8> {
         let mut data = SegmentData::new(GroupId(0), &mark_name(mark), ANALYZERS_VERSION);
-        for (key, stored) in &self.docs {
-            data.docs.push(DocEntry { key: key.clone(), ts: mark });
+        for stored in self.docs.values() {
             data.stored.push(Some(stored.bytes.clone()));
         }
+        data.docs = self.docs.keys().map(|key| DocEntry { key: key.clone(), ts: mark }).collect();
         for (i, f) in fields.iter().enumerate().filter(|(_, f)| f.auto.is_some()) {
             let mut rows = Vec::new();
             let mut values = Vec::new();
-            for (n, (key, stored)) in self.docs.iter().enumerate() {
-                let v = match self.carried.get(key) {
-                    Some(slots) => slots.get(i).cloned().flatten(),
-                    None => self.linked(i, stored.node).cloned(),
-                };
-                let Some(v) = v else { continue };
-                let text = text_of(value_at(&stored.doc, &f.path));
-                let end = text.map_or(0, |t| u32::try_from(t.len()).unwrap_or(u32::MAX));
-                rows.push(Passage { doc: n as u32, ordinal: 0, start: 0, end });
-                values.push(Some(v));
+            for (n, key) in self.docs.keys().enumerate() {
+                for p in self.passages_of(i, key) {
+                    let (ordinal, start, end) = (p.ordinal, p.start, p.end);
+                    rows.push(Passage { doc: n as u32, ordinal, start, end });
+                    values.push(Some(p.vector));
+                }
             }
             if rows.is_empty() {
                 continue;
@@ -261,7 +334,8 @@ impl Segment {
     }
 
     /// The segment of range `[start, end)` that file `bytes` written by [`Segment::dump`] holds,
-    /// built with the vectors it carries: none is embedded again.
+    /// built with the passages it carries: none is embedded again. A segment without a field's
+    /// `passages` section (format version 1) has one passage per document, over its whole text.
     fn load(
         fields: &[Field],
         (start, end): (&[u8], &[u8]),
@@ -270,35 +344,70 @@ impl Segment {
         crate::index::applied_of(bytes)?;
         let data = File::open(bytes)?.to_data()?;
         let corrupt = |what: &'static str| DumpError::Corrupt(what);
-        let auto = fields.iter().any(|f| f.auto.is_some());
-        let mut slots: Vec<Vec<Option<Vec<f32>>>> = match auto {
-            true => vec![vec![None; fields.len()]; data.docs.len()],
-            false => Vec::new(),
-        };
-        for (i, f) in fields.iter().enumerate().filter(|(_, f)| f.auto.is_some()) {
-            let (Some(rows), Some(v)) = (data.passages.get(&f.path), data.vectors.get(&f.path))
-            else {
-                continue;
-            };
-            for (row, vector) in rows.iter().zip(&v.values).filter(|(r, _)| r.ordinal == 0) {
-                let slot = slots.get_mut(row.doc as usize).ok_or(corrupt("segment: passage"))?;
-                slot[i].clone_from(vector);
-            }
-        }
         let mut s = Segment::new(start.to_vec(), end.to_vec(), fields);
-        let mut slots = slots.into_iter();
+        let mut docs = Vec::with_capacity(data.docs.len());
         for (entry, stored) in data.docs.iter().zip(&data.stored) {
             let bytes = stored.as_deref().ok_or(corrupt("segment: stored document"))?;
             let raw = RawDoc::from_bytes(bytes).map_err(|_| corrupt("segment: stored document"))?;
-            if let Some(slot) = slots.next() {
-                s.carried.insert(entry.key.clone(), slot);
+            docs.push((entry.key.clone(), Document::from(raw), bytes.to_vec()));
+        }
+        let auto = fields.iter().any(|f| f.auto.is_some());
+        let mut slots: Vec<Slots> = match auto {
+            true => vec![vec![Vec::new(); fields.len()]; docs.len()],
+            false => Vec::new(),
+        };
+        for (i, f) in fields.iter().enumerate().filter(|(_, f)| f.auto.is_some()) {
+            let whole = !data.passages.contains_key(&f.path);
+            for (row, vector) in rows_of(&data, &f.path) {
+                let slot = slots.get_mut(row.doc as usize).ok_or(corrupt("segment: passage"))?;
+                let Some(vector) = vector.clone() else { continue };
+                let end = match whole {
+                    true => text_len(text_of(value_at(&docs[row.doc as usize].1, &f.path))),
+                    false => row.end,
+                };
+                let (ordinal, start) = (row.ordinal, row.start);
+                slot[i].push(PassageVector { ordinal, start, end, vector });
             }
-            let stored = Stored { doc: Document::from(raw), bytes: bytes.to_vec(), node: 0 };
-            s.docs.insert(entry.key.clone(), stored);
+        }
+        let mut slots = slots.into_iter();
+        for (key, doc, bytes) in docs {
+            if let Some(slot) = slots.next() {
+                s.carried.insert(key.clone(), slot);
+            }
+            let stored = Stored { doc, bytes, node: 0, spans: Vec::new(), embedded: 0 };
+            s.docs.insert(key, stored);
         }
         s.rebuild(fields);
         Ok(s)
     }
+}
+
+/// The bytes of a text, as a passage offset.
+fn text_len(text: Option<&str>) -> u32 {
+    text.map_or(0, |t| u32::try_from(t.len()).unwrap_or(u32::MAX))
+}
+
+/// Adds the graph nodes of field `f` of document `doc`, linked at `node`, to `vectors` and
+/// `owners`: the document's own vector for a `vector` field, or one node per embedded passage of
+/// `passages`. Gives the passages added.
+fn push_passages(
+    f: &Field,
+    doc: &Document,
+    node: u32,
+    passages: Vec<PassageVector>,
+    (vectors, owners): (&mut Vec<Option<Vec<f32>>>, &mut Vec<Owner>),
+) -> u64 {
+    if f.auto.is_none() {
+        vectors.push(f.vector(doc));
+        owners.push(Owner { node, ordinal: 0, start: 0, end: 0 });
+        return 0;
+    }
+    let count = passages.len() as u64;
+    for p in passages {
+        owners.push(Owner { node, ordinal: p.ordinal, start: p.start, end: p.end });
+        vectors.push(Some(p.vector));
+    }
+    count
 }
 
 /// The segments of one `vectorSearch` index.
@@ -376,7 +485,9 @@ impl VectorIndexer {
                 VectorField::Vector { path, dimensions, similarity, quantization } => {
                     let (similarity, quantization) = space(similarity, quantization.as_deref());
                     let dims = usize::try_from(*dimensions).unwrap_or(0);
-                    Some(Field { path: path.clone(), dims, similarity, quantization, auto: None })
+                    let path = path.clone();
+                    let (auto, chunks) = (None, None);
+                    Some(Field { path, dims, similarity, quantization, auto, chunks })
                 }
                 VectorField::AutoEmbed(f) => Field::auto(f),
                 _ => None,
@@ -440,15 +551,11 @@ impl VectorIndexer {
         old.retain_mut(|s| {
             let stays = bounds.iter().any(|(a, b)| *a == s.start && *b == s.end);
             if !stays {
+                let slots: Vec<Slots> = s.docs.keys().map(|k| s.embedded_of(fields, k)).collect();
+                s.carried.clear();
                 let docs = std::mem::take(&mut s.docs);
-                let mut carried = std::mem::take(&mut s.carried);
-                moved.extend(docs.into_iter().map(|(key, stored)| {
-                    let slots = match carried.remove(&key) {
-                        Some(slots) => slots,
-                        None => s.embedded_of(fields, stored.node),
-                    };
-                    (key, stored, slots)
-                }));
+                let docs = docs.into_iter().zip(slots);
+                moved.extend(docs.map(|((key, stored), slots)| (key, stored, slots)));
             }
             stays
         });
@@ -471,16 +578,31 @@ impl VectorIndexer {
     }
 
     /// The vector of field `path` of the document of `key`, as the segment keeps it: the
-    /// document's own for a `vector` field, the embedded one for an automatic embedding field.
+    /// document's own for a `vector` field, the embedded one of its first passage for an
+    /// automatic embedding field.
     pub fn vector(&self, key: &[u8], path: &str) -> Option<&[f32]> {
         let s = self.segments.iter().find(|s| in_range(key, &s.start, &s.end))?;
         let i = self.fields.iter().position(|f| f.path == path)?;
         let stored = s.docs.get(key)?;
-        let v = match s.carried.get(key) {
-            Some(slots) => slots.get(i)?.as_ref(),
-            None => s.linked(i, stored.node),
-        };
-        v.map(Vec::as_slice)
+        if let Some(slots) = s.carried.get(key) {
+            return slots.get(i)?.first().map(|p| p.vector.as_slice());
+        }
+        let &(first, count) = stored.spans.get(i)?;
+        if count == 0 {
+            return None;
+        }
+        s.graphs.get(i)?.hnsw.vectors().get(first as usize)?.as_deref()
+    }
+
+    /// The embedded passages of automatic embedding field `path` of the document of `key`, by
+    /// ordinal (026 FR-023); none for another field or a document without them.
+    pub fn passages(&self, key: &[u8], path: &str) -> Vec<PassageVector> {
+        let found = self.segments.iter().find(|s| in_range(key, &s.start, &s.end));
+        let i = self.fields.iter().position(|f| f.path == path && f.auto.is_some());
+        match (found, i) {
+            (Some(s), Some(i)) => s.passages_of(i, key),
+            _ => Vec::new(),
+        }
     }
 
     fn segment_of(&mut self, key: &[u8]) -> Option<&mut Segment> {
@@ -559,22 +681,36 @@ impl VectorIndexer {
         budget: u32,
     ) {
         let fields = std::mem::take(&mut self.fields);
-        // One slot per field, reused for every document; none without a job.
-        let mut embedded: Vec<Option<Vec<f32>>> =
-            if jobs.is_empty() { Vec::new() } else { vec![None; fields.len()] };
+        // One list of passages per field, reused for every document; none without a job.
+        let mut embedded: Slots =
+            if jobs.is_empty() { Vec::new() } else { vec![Vec::new(); fields.len()] };
         let mut tally = self.tally;
         for (key, doc) in changes {
             let Some(s) = self.segment_of(&key) else { continue };
-            s.bury(&fields, &key);
+            // The old version goes with all its passages (026 FR-023).
+            s.bury(&key);
             let Some(doc) = doc else { continue };
             let mut failed = false;
             for ((f, job), slot) in fields.iter().zip(jobs.iter_mut()).zip(&mut embedded) {
-                *slot = job.as_mut().and_then(|job| {
-                    let text = text_of(value_at(&doc, &f.path))?;
-                    let v = embed_counted(job, text, budget, f.dims, &mut tally);
-                    failed |= v.is_none();
-                    v
-                });
+                slot.clear();
+                let Some(job) = job.as_mut() else { continue };
+                let value = value_at(&doc, &f.path);
+                match &f.chunks {
+                    Some(config) => {
+                        let shape = (budget, f.dims);
+                        failed |= !embed_passages(job, value, config, shape, &mut tally, slot);
+                    }
+                    None => {
+                        let Some(text) = text_of(value) else { continue };
+                        match embed_counted(job, text, budget, f.dims, &mut tally) {
+                            Some(vector) => {
+                                let end = text_len(Some(text));
+                                slot.push(PassageVector { ordinal: 0, start: 0, end, vector });
+                            }
+                            None => failed = true,
+                        }
+                    }
+                }
             }
             tally.documents_failed += u64::from(failed);
             s.link(&fields, key, doc, &mut embedded);
@@ -624,8 +760,10 @@ impl VectorIndexer {
         };
         for s in self.segments.iter().filter(|s| overlaps(s)) {
             let Some(graph) = s.graphs.iter().find(|g| g.path == query.path) else { continue };
-            let stored = |node: u32| {
-                let key = s.nodes.get(node as usize)?.as_ref()?;
+            // A graph node is a passage of the document linked at its owner's node.
+            let stored = |g: u32| {
+                let owner = graph.owners.get(g as usize)?;
+                let key = s.nodes.get(owner.node as usize)?.as_ref()?;
                 s.docs.get(key).map(|d| (key, d))
             };
             let keep = |node: u32| match (&filter, stored(node)) {
@@ -650,6 +788,9 @@ impl VectorIndexer {
             let mut hits: Vec<(f32, &Vec<u8>, &Stored)> =
                 hits.iter().filter_map(|h| stored(h.doc).map(|(k, d)| (h.score, k, d))).collect();
             hits.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+            // A document once, with its best passage.
+            let mut seen = std::collections::BTreeSet::new();
+            hits.retain(|h| seen.insert(h.1));
             hits.truncate(query.limit);
             for (score, key, d) in hits {
                 found.push(Found {

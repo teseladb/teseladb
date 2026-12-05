@@ -1,0 +1,156 @@
+//! 026 T132 (FR-023, FR-024, FR-031, FR-033): with `chunking` the indexer cuts the text of each
+//! version into passages, embeds them one by one in steps, and retires every passage of a version
+//! when the next one comes; splits, merges, dumps and loads keep them without embedding again.
+
+use teseladb_bson::{Document, Value};
+
+use super::{AUTO_DIMS, body, run};
+use crate::embed_source::testing::{FakeSource, fake_vector};
+use crate::query::vector_search::VectorQuery;
+use crate::vector_indexer::{PassageVector, VectorDefinition, VectorIndexer};
+
+/// The index of `super::auto_definition` with `chunking` on `body`.
+pub(super) fn chunked_definition(chunking: Document) -> VectorDefinition {
+    use crate::definition::{
+        CatalogModel, EmbedContext, MODALITY_TEXT, ModelKind, ModelLevel, ModelState,
+        TYPE_AUTO_EMBED,
+    };
+    let model = teseladb_names::MODEL_STATIC_MULTILINGUAL_1;
+    let auto = Document::new()
+        .with("type", TYPE_AUTO_EMBED)
+        .with("path", "body")
+        .with("model", model)
+        .with("modality", MODALITY_TEXT)
+        .with("numDimensions", AUTO_DIMS)
+        .with("similarity", "euclidean")
+        .with("chunking", chunking);
+    let filter = Document::new().with("type", "filter").with("path", "g");
+    let fields = Value::Array(vec![Value::Document(auto), Value::Document(filter)]);
+    let models = [CatalogModel {
+        name: model.to_owned(),
+        level: ModelLevel::Static,
+        kind: ModelKind::Embedding,
+        state: ModelState::Ready,
+        dimensions: AUTO_DIMS,
+        matryoshka_dimensions: Vec::new(),
+        max_tokens: None,
+    }];
+    let ctx = EmbedContext { models: &models, ..EmbedContext::NONE };
+    VectorDefinition::parse_with(&Document::new().with("fields", fields), &ctx).expect("valid")
+}
+
+/// `fixed` passages of at most 16 tokens (words, for the test's job) without overlap.
+pub(super) fn fixed16() -> VectorDefinition {
+    let c =
+        Document::new().with("strategy", "fixed").with("maxTokens", 16).with("overlapTokens", 0);
+    chunked_definition(c)
+}
+
+/// `n` words `w0 w1 …`.
+pub(super) fn words(n: usize) -> String {
+    (0..n).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ")
+}
+
+/// The (ordinal, start, end) of each passage of `key`.
+fn places(ix: &VectorIndexer, key: u8) -> Vec<(u32, u32, u32)> {
+    ix.passages(&[key], "body").iter().map(|p| (p.ordinal, p.start, p.end)).collect()
+}
+
+/// An exact query with the vector of `text`.
+fn exact(text: &str) -> VectorQuery {
+    let d = Document::new()
+        .with("index", "ve")
+        .with("path", "body")
+        .with("query", Document::new().with("text", text))
+        .with("exact", true)
+        .with("limit", 10);
+    let mut q = VectorQuery::parse(&d).expect("valid");
+    q.vector = fake_vector(text, AUTO_DIMS as usize);
+    q
+}
+
+#[test]
+fn chunking_embeds_each_passage_of_a_version_in_steps() {
+    let mut ix = VectorIndexer::new(fixed16());
+    let mut source = FakeSource::new(2);
+    let text = words(40);
+    ix.apply_with([body(1, text.as_str())], &mut source);
+    let got: Vec<PassageVector> = ix.passages(&[1], "body");
+    assert_eq!(got.len(), 3, "{got:?}");
+    // The passages tile the text, in order, and each has the vector of its own text.
+    let mut at = 0;
+    for (i, p) in got.iter().enumerate() {
+        assert_eq!((p.ordinal, p.start), (i as u32, at));
+        let slice = &text[p.start as usize..p.end as usize];
+        assert_eq!(p.vector, fake_vector(slice, AUTO_DIMS as usize), "{i}");
+        at = p.end;
+    }
+    assert_eq!(at as usize, text.len());
+    // One job for the field, and steps of 2 tokens: 40 words read once each, passage by passage.
+    assert_eq!(source.jobs(), 1);
+    assert_eq!(source.steps(), 20);
+    assert_eq!(ix.passages_indexed(), 3);
+    let tally = ix.take_tally();
+    assert_eq!((tally.passages, tally.tokens), (3, 40));
+    // The vector of the document as `vector` gives it is its first passage's.
+    assert_eq!(ix.vector(&[1], "body"), Some(&got[0].vector[..]));
+}
+
+#[test]
+fn a_new_version_retires_every_passage_of_the_one_before() {
+    let mut ix = VectorIndexer::new(fixed16());
+    let mut source = FakeSource::new(64);
+    let text = words(40);
+    ix.apply_with([body(1, text.as_str()), body(2, "gato")], &mut source);
+    assert_eq!(ix.passages_indexed(), 4);
+    let second = ix.passages(&[1], "body")[1].clone();
+    let slice = &text[second.start as usize..second.end as usize];
+    assert_eq!(run(&ix, &exact(slice)).first(), Some(&(1, 1.0)));
+    ix.apply_with([body(1, "perro")], &mut source);
+    assert_eq!(places(&ix, 1), [(0, 0, 5)]);
+    assert_eq!(ix.passages_indexed(), 2);
+    assert!(run(&ix, &exact(slice)).iter().all(|(_, s)| *s < 1.0));
+    // A version without text and a deletion leave no passage.
+    ix.apply_with([body(1, 7)], &mut source);
+    assert_eq!(places(&ix, 1), []);
+    ix.apply_with([(vec![2], None)], &mut source);
+    assert_eq!(ix.passages_indexed(), 0);
+}
+
+#[test]
+fn the_array_strategy_takes_each_string_as_a_passage() {
+    let mut ix = VectorIndexer::new(chunked_definition(Document::new().with("strategy", "array")));
+    let mut source = FakeSource::new(64);
+    let items = Value::Array(vec!["gato negro".into(), 5.into(), "".into(), "perro".into()]);
+    ix.apply_with([body(1, items), body(2, "solo texto")], &mut source);
+    assert_eq!(places(&ix, 1), [(0, 0, 10), (3, 0, 5)]);
+    let got = ix.passages(&[1], "body");
+    assert_eq!(got[1].vector, fake_vector("perro", AUTO_DIMS as usize));
+    // A string, not an array, is one passage.
+    assert_eq!(places(&ix, 2), [(0, 0, 10)]);
+}
+
+#[test]
+fn splits_merges_dumps_and_loads_keep_the_passages_without_embedding_again() {
+    let mut ix = VectorIndexer::new(fixed16());
+    let mut source = FakeSource::new(64);
+    let docs: Vec<_> = (0..30).map(|i| body(i, words(10 + i as usize * 3).as_str())).collect();
+    ix.apply_with(docs, &mut source);
+    let all = |ix: &VectorIndexer| (0..30u8).map(|k| ix.passages(&[k], "body")).collect::<Vec<_>>();
+    let before = all(&ix);
+    let count = ix.passages_indexed();
+    assert!(count > 30, "{count}");
+    let steps = source.steps();
+    let mark = teseladb_keys::Hlc { physical: 9, logical: 0 };
+    for bounds in [vec![(Vec::new(), vec![10]), (vec![10], Vec::new())], Vec::new()] {
+        ix.reshape(&bounds);
+        assert_eq!(all(&ix), before);
+        assert_eq!(ix.passages_indexed(), count);
+        let loaded = VectorIndexer::load(fixed16(), &ix.dump(mark)).expect("loads");
+        assert_eq!(all(&loaded), before);
+        assert_eq!(loaded.passages_indexed(), count);
+        let q = exact(&words(12));
+        assert_eq!(run(&loaded, &q), run(&ix, &q));
+    }
+    assert_eq!(source.steps(), steps);
+}

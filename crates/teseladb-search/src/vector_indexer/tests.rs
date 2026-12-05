@@ -753,3 +753,5 @@ fn a_search_within_a_span_finds_its_keys_among_those_accepted() {
         ix.search_in(&exact, (&[2], &[5]), &all).expect("runs").iter().map(|f| f.key[0]).collect();
     assert_eq!(keys, [3, 4, 2]);
 }
+
+mod passages;

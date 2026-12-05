@@ -13,6 +13,8 @@
 //! embedding field never asks for a job (FR-047).
 
 use teseladb_bson::Value;
+use teseladb_embed::chunk::stream::ChunkProgress;
+use teseladb_embed::chunk::{ChunkConfig, Chunker, Passage, Strategy, TokenCounter, chunk_array};
 
 use crate::definition::AutoEmbedField;
 
@@ -49,6 +51,98 @@ pub trait EmbedJob {
     fn clipped(&self) -> bool {
         false
     }
+
+    /// The tokens its model gives `text`, which `chunking` cuts passages by (026 FR-022). A job
+    /// without a tokenizer of its own counts the words between spaces. It does not touch the text
+    /// being embedded: the indexer counts between embeddings.
+    fn count_tokens(&mut self, text: &str) -> usize {
+        text.split_whitespace().count()
+    }
+}
+
+/// A passage of an automatic embedding field with its vector (026 FR-023): its ordinal, its byte
+/// offsets in the field's value (in the array's element, for `array`) and the vector of its text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PassageVector {
+    /// Its place among the field's passages in the document; for `array`, the element's index.
+    pub ordinal: u32,
+    /// First byte.
+    pub start: u32,
+    /// Byte after the last.
+    pub end: u32,
+    /// The vector of `text[start..end]`.
+    pub vector: Vec<f32>,
+}
+
+/// Bytes of text a step of the chunker reads for each token of the step budget.
+const CHUNK_BYTES_PER_TOKEN: usize = 4;
+
+/// A job seen as the chunker's token counter.
+struct JobCounter<'j, J>(&'j mut J);
+
+impl<J: EmbedJob> TokenCounter for JobCounter<'_, J> {
+    fn count(&mut self, text: &str) -> usize {
+        self.0.count_tokens(text)
+    }
+}
+
+/// The passages of `value` that `config` cuts, each embedded by `job` in steps of `budget` tokens
+/// as soon as the chunker closes it (026 FR-022, FR-024, FR-028), into `out`, which it clears
+/// first. A string is cut with the chunker in steps; an array, only with `array`, gives one passage
+/// per string that is not empty. False when a passage gave no vector: its document counts once
+/// in `documents_failed`, and the passages that did embed stay.
+pub(crate) fn embed_passages<J: EmbedJob>(
+    job: &mut J,
+    value: Option<&Value>,
+    config: &ChunkConfig,
+    (budget, dims): (u32, usize),
+    tally: &mut EmbedTally,
+    out: &mut Vec<PassageVector>,
+) -> bool {
+    out.clear();
+    let mut ok = true;
+    let mut embed_one = |job: &mut J, text: &str, p: Passage, out: &mut Vec<PassageVector>| {
+        let span = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        match embed_counted(job, &text[p.start..p.end], budget, dims, tally) {
+            Some(vector) => {
+                let (start, end) = (span(p.start), span(p.end));
+                out.push(PassageVector { ordinal: p.ordinal, start, end, vector });
+            }
+            None => ok = false,
+        }
+    };
+    match (config.strategy, value) {
+        (Strategy::Array, Some(Value::Array(items))) => {
+            let texts: Vec<Option<&str>> = items
+                .iter()
+                .map(|v| match v {
+                    Value::String(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect();
+            for p in chunk_array(texts.iter().copied()).passages {
+                let text = texts.get(p.ordinal as usize).copied().flatten().unwrap_or_default();
+                embed_one(job, text, p, out);
+            }
+        }
+        (_, Some(Value::String(text))) if !text.is_empty() => {
+            let bytes = (budget.max(1) as usize).saturating_mul(CHUNK_BYTES_PER_TOKEN);
+            let mut chunker = Chunker::new(text, config);
+            let mut closed = Vec::new();
+            loop {
+                let progress =
+                    chunker.step(&mut JobCounter(&mut *job), bytes, &mut |p| closed.push(p));
+                for p in closed.drain(..) {
+                    embed_one(job, text, p, out);
+                }
+                if progress == ChunkProgress::Done {
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+    ok
 }
 
 /// What the embedding of one index did since its counts were last taken (026 FR-045,
