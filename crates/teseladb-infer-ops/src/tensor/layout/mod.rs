@@ -250,6 +250,7 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
         registry.register(def("Identity", range, &[(V, &DataType::ALL)]), create_identity)?;
     }
     reshape::register(registry)?;
+    bit_cast::register(registry)?;
     concat_split::register(registry)?;
     constant_of_shape::register(registry)?;
     eye_like::register(registry)?;
@@ -260,6 +261,7 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
     Ok(())
 }
 
+mod bit_cast;
 mod concat_split;
 mod constant_of_shape;
 mod eye_like;
@@ -269,6 +271,8 @@ mod reverse_sequence;
 mod transpose;
 mod trilu;
 
+#[cfg(test)]
+mod bit_cast_tests;
 #[cfg(test)]
 mod concat_split_tests;
 #[cfg(test)]
