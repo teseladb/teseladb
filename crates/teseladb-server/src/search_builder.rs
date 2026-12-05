@@ -62,13 +62,42 @@ struct Bound {
     model: Arc<LoadedStatic>,
 }
 
-/// Runs `apply` with the source of the models `pins` names (FR-028, FR-031).
+/// The limits of the embeddings of the tenant whose index a batch belongs to (026 FR-071).
+pub struct TenantBudget<'l> {
+    /// The node's limiter, whose bucket of the tenant's tokens every core takes from.
+    pub limiter: &'l crate::tenant_limits::TenantLimiter,
+    /// The tenant.
+    pub tenant: u32,
+    /// `embedTokensPerSecond`; 0 is no limit.
+    pub rate: u64,
+    /// `maxPassagesPerIndex`, if it has one.
+    pub cap: Option<u64>,
+}
+
+impl TenantBudget<'_> {
+    /// Waits, before a batch, for the tokens the tenant owes: its embedding is held back and its writes are not
+    /// (FR-071). The wait counts in the tenant's throttled time.
+    fn wait_for_tokens(&self) {
+        if self.rate == 0 {
+            return;
+        }
+        let wait = self.limiter.embed_wait(self.tenant, self.limiter.now());
+        if wait > Duration::ZERO {
+            self.limiter.throttle(self.tenant, wait);
+            teseladb_io::engine::wait::sleep(wait);
+        }
+    }
+}
+
+/// Runs `apply` with the source of the models `pins` names (FR-028, FR-031), within the limits of the embeddings
+/// of the index's tenant, `budget` (FR-071).
 ///
 /// # Errors
 ///
 /// `EmbeddingModelNotReady` when this process does not hold the copy of a pinned model (still being made, a model of
 /// level 2 or 3, or a built-in model while the binary carries no table), and what `apply` answers.
 pub fn with_embedder(
+    budget: Option<TenantBudget<'_>>,
     pins: &[SearchModelPin],
     apply: &mut ApplyEmbedded<'_>,
 ) -> Result<(), CommandError> {
@@ -86,13 +115,17 @@ pub fn with_embedder(
         };
         bound.push(Bound { pin: pin.clone(), model });
     }
-    let mut source = PinnedSource { bound: &bound };
+    if let Some(b) = &budget {
+        b.wait_for_tokens();
+    }
+    let mut source = PinnedSource { bound: &bound, budget };
     apply(Some(&mut source))
 }
 
-/// The source of the jobs of one batch: the models the index pins, bound to their files.
+/// The source of the jobs of one batch: the models the index pins, bound to their files, and the tenant's limits.
 pub struct PinnedSource<'m> {
     bound: &'m [Bound],
+    budget: Option<TenantBudget<'m>>,
 }
 
 impl<'m> EmbedSource for PinnedSource<'m> {
@@ -110,6 +143,16 @@ impl<'m> EmbedSource for PinnedSource<'m> {
 
     fn step_tokens(&self) -> u32 {
         STEP_TOKENS
+    }
+
+    fn passage_cap(&self) -> Option<u64> {
+        self.budget.as_ref().and_then(|b| b.cap)
+    }
+
+    fn spent(&mut self, tokens: u64) {
+        if let Some(b) = &self.budget {
+            b.limiter.embed_spend(b.tenant, b.rate, tokens, b.limiter.now());
+        }
     }
 }
 

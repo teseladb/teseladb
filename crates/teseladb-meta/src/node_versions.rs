@@ -153,6 +153,10 @@ pub fn all_read_entry(sm: &Group0Sm, cmd: &Group0Command) -> bool {
         | Group0Command::SetEmbeddingProvider { .. } => all_run(sm, SNAPSHOT_VERSION),
         // The limits' last byte was a `bool`: the archive and SQL switches give it values a node
         // of the version before refuses.
+        // The limits of the embeddings follow it with format 29 (026 FR-071).
+        Group0Command::SetTenantLimits { limits, .. } if limits.limits_embedding() => {
+            all_run(sm, SNAPSHOT_VERSION)
+        }
         Group0Command::SetTenantLimits { limits, .. } if switched(limits) => {
             all_run(sm, SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS)
         }
@@ -202,11 +206,19 @@ pub fn restore_format(catalog: &Catalog, security: Option<&RestoredSecurity>) ->
             .iter()
             .any(|(id, _)| s.tenants.state(*id).is_some_and(|t| switched(&t.limits)))
     });
+    let tenants_embedding = security.is_some_and(|s| {
+        s.tenants
+            .list()
+            .iter()
+            .any(|(id, _)| s.tenants.state(*id).is_some_and(|t| t.limits.limits_embedding()))
+    });
     match (catalog.has_archive(), security) {
         // The models of the catalog of embedding models and the pins came with format 29 (026
-        // FR-018), after the cluster parameters.
-        // So did the embedding providers, after the models.
-        (_, Some(s)) if !s.models.is_empty() || !s.providers.is_empty() => Some(SNAPSHOT_VERSION),
+        // FR-018), after the cluster parameters, and so did the embedding providers, after the models, and the limits
+        // of the embeddings (FR-071).
+        (_, Some(s)) if !s.models.is_empty() || !s.providers.is_empty() || tenants_embedding => {
+            Some(SNAPSHOT_VERSION)
+        }
         // The dictionaries of field names go after the archive keys (025 lane R30): only this
         // format's nodes decode a restore that carries them.
         // So do the cluster parameters, after them.

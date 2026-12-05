@@ -339,13 +339,15 @@ impl Indexer {
         &mut self,
         changes: impl IntoIterator<Item = (Vec<u8>, Option<Document>)>,
     ) -> Result<(), IndexError> {
-        self.apply_jobs::<NoJob>(changes, &mut [], 0)
+        self.apply_jobs::<NoJob>(changes, &mut [], (0, None))
     }
 
     /// [`Indexer::apply`] with the vectors of the automatic embedding fields (026 FR-031): one
     /// job of `source` per such field embeds the text of each new version in steps of the
     /// source's token budget, on this core, and its vector goes to the segment. An index without
-    /// such a field asks `source` for nothing (FR-047).
+    /// such a field asks `source` for nothing (FR-047). With the tenant's `maxPassagesPerIndex` the
+    /// texts past it are not embedded and count as dropped, and the source hears the tokens the
+    /// batch embedded (FR-071).
     pub fn apply_with<S: EmbedSource>(
         &mut self,
         changes: impl IntoIterator<Item = (Vec<u8>, Option<Document>)>,
@@ -356,20 +358,25 @@ impl Indexer {
         }
         let mut jobs: Vec<S::Job> = self.embedded.iter().map(|e| source.job(&e.field)).collect();
         let budget = source.step_tokens();
-        self.apply_jobs(changes, &mut jobs, budget)
+        let before = self.tally.tokens;
+        let outcome = self.apply_jobs(changes, &mut jobs, (budget, source.passage_cap()));
+        source.spent(self.tally.tokens.saturating_sub(before));
+        outcome
     }
 
     /// Applies `changes`, embedding the text of the automatic embedding field `i` with `jobs[i]`
-    /// (none for no job).
+    /// (none for no job), in steps of `budget` tokens, up to `cap` passages in the index.
     fn apply_jobs<J: EmbedJob>(
         &mut self,
         changes: impl IntoIterator<Item = (Vec<u8>, Option<Document>)>,
         jobs: &mut [J],
-        budget: u32,
+        (budget, cap): (u32, Option<u64>),
     ) -> Result<(), IndexError> {
         let mut outcome = Ok(());
         let embedded = std::mem::take(&mut self.embedded);
         let mut tally = self.tally;
+        // The passages the index holds as the batch goes, against the cap.
+        let mut live = self.passages_indexed();
         for (key, doc) in changes {
             let Some(s) = self.segment_of(&key) else { continue };
             // Faulty variant (011 T018): a key the segment holds keeps its old version, and the
@@ -378,16 +385,26 @@ impl Indexer {
             if doc.is_some() && s.index.document_of(&key).is_some() {
                 continue;
             }
+            let had = s.index.embedded_count();
             match doc {
                 Some(d) => match s.index.put(&key, &d) {
                     Ok(()) => {
+                        // The old version's vectors went with it.
+                        live = live.saturating_sub(had.saturating_sub(s.index.embedded_count()));
                         let mut failed = false;
                         for (e, job) in embedded.iter().zip(jobs.iter_mut()) {
                             let Some(text) = text_of(value_at(&d, &e.field.source)) else {
                                 continue;
                             };
+                            if cap.is_some_and(|c| live >= c) {
+                                tally.passages_dropped = tally.passages_dropped.saturating_add(1);
+                                continue;
+                            }
                             match embed_counted(job, text, budget, e.dims, &mut tally) {
-                                Some(v) => s.index.put_embedded(&key, &e.path, v),
+                                Some(v) => {
+                                    s.index.put_embedded(&key, &e.path, v);
+                                    live = live.saturating_add(1);
+                                }
                                 None => failed = true,
                             }
                         }
@@ -398,7 +415,10 @@ impl Indexer {
                         outcome = Err(e);
                     }
                 },
-                None => s.index.delete(&key),
+                None => {
+                    s.index.delete(&key);
+                    live = live.saturating_sub(had.saturating_sub(s.index.embedded_count()));
+                }
             }
         }
         self.embedded = embedded;

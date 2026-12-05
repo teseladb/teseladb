@@ -90,17 +90,20 @@ impl<J: EmbedJob> TokenCounter for JobCounter<'_, J> {
 /// as soon as the chunker closes it (026 FR-022, FR-024, FR-028), into `out`, which it clears
 /// first. A string is cut with the chunker in steps; an array, only with `array`, gives one passage
 /// per string that is not empty. False when a passage gave no vector: its document counts once
-/// in `documents_failed`, and the passages that did embed stay.
+/// in `documents_failed`, and the passages that did embed stay. The passages past the cap per
+/// document, or past `room`, what is left of the index's `maxPassagesPerIndex`, are not embedded
+/// and count in `passages_dropped` (FR-024, FR-071).
 pub(crate) fn embed_passages<J: EmbedJob>(
     job: &mut J,
     value: Option<&Value>,
-    config: &ChunkConfig,
+    (config, room): (&ChunkConfig, usize),
     (budget, dims): (u32, usize),
     tally: &mut EmbedTally,
     out: &mut Vec<PassageVector>,
 ) -> bool {
     out.clear();
     let mut ok = true;
+    let mut dropped = 0usize;
     let mut embed_one = |job: &mut J, text: &str, p: Passage, out: &mut Vec<PassageVector>| {
         let span = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         match embed_counted(job, &text[p.start..p.end], budget, dims, tally) {
@@ -120,14 +123,17 @@ pub(crate) fn embed_passages<J: EmbedJob>(
                     _ => None,
                 })
                 .collect();
-            for p in chunk_array(texts.iter().copied()).passages {
+            let chunked = chunk_array(texts.iter().copied());
+            let kept = chunked.passages.len().min(room);
+            dropped = chunked.dropped + (chunked.passages.len() - kept);
+            for p in chunked.passages.into_iter().take(kept) {
                 let text = texts.get(p.ordinal as usize).copied().flatten().unwrap_or_default();
                 embed_one(job, text, p, out);
             }
         }
         (_, Some(Value::String(text))) if !text.is_empty() => {
             let bytes = (budget.max(1) as usize).saturating_mul(CHUNK_BYTES_PER_TOKEN);
-            let mut chunker = Chunker::new(text, config);
+            let mut chunker = Chunker::with_cap(text, config, room);
             let mut closed = Vec::new();
             loop {
                 let progress =
@@ -139,9 +145,11 @@ pub(crate) fn embed_passages<J: EmbedJob>(
                     break;
                 }
             }
+            dropped = chunker.dropped();
         }
         _ => {}
     }
+    tally.passages_dropped = tally.passages_dropped.saturating_add(dropped as u64);
     ok
 }
 
@@ -157,6 +165,9 @@ pub struct EmbedTally {
     pub texts_clipped: u64,
     /// Documents with a text of an automatic embedding field that gave no vector.
     pub documents_failed: u64,
+    /// Passages not indexed because their document or their index passed its cap (026 FR-024,
+    /// FR-071): `teseladb_embed_passages_dropped_total`.
+    pub passages_dropped: u64,
 }
 
 impl EmbedTally {
@@ -168,6 +179,7 @@ impl EmbedTally {
             passages: self.passages.saturating_add(other.passages),
             texts_clipped: self.texts_clipped.saturating_add(other.texts_clipped),
             documents_failed: self.documents_failed.saturating_add(other.documents_failed),
+            passages_dropped: self.passages_dropped.saturating_add(other.passages_dropped),
         }
     }
 }
@@ -182,6 +194,16 @@ pub trait EmbedSource {
 
     /// The tokens a step reads at most.
     fn step_tokens(&self) -> u32;
+
+    /// The most passages an index holds, the tenant's `maxPassagesPerIndex` (026 FR-071); `None`
+    /// for no limit.
+    fn passage_cap(&self) -> Option<u64> {
+        None
+    }
+
+    /// The tokens one batch of versions embedded, which the tenant's `embedTokensPerSecond` counts
+    /// (026 FR-071).
+    fn spent(&mut self, _tokens: u64) {}
 }
 
 /// The job of an index without automatic embedding fields: there is none, so applying a version
@@ -333,16 +355,28 @@ pub(crate) mod testing {
         }
     }
 
-    /// Hands out [`FakeJob`]s and counts the jobs and the steps.
+    /// Hands out [`FakeJob`]s and counts the jobs, the steps and the tokens it heard were spent.
     pub(crate) struct FakeSource {
         budget: u32,
         jobs: usize,
         steps: Rc<Cell<u64>>,
+        cap: Option<u64>,
+        spent: u64,
     }
 
     impl FakeSource {
         pub(crate) fn new(budget: u32) -> FakeSource {
-            FakeSource { budget, jobs: 0, steps: Rc::new(Cell::new(0)) }
+            FakeSource { budget, jobs: 0, steps: Rc::new(Cell::new(0)), cap: None, spent: 0 }
+        }
+
+        /// The same source with the tenant's `maxPassagesPerIndex` of `cap`.
+        pub(crate) fn with_passage_cap(self, cap: u64) -> FakeSource {
+            FakeSource { cap: Some(cap), ..self }
+        }
+
+        /// The tokens the indexer said it spent.
+        pub(crate) fn spent(&self) -> u64 {
+            self.spent
         }
 
         /// Jobs handed out.
@@ -367,6 +401,14 @@ pub(crate) mod testing {
 
         fn step_tokens(&self) -> u32 {
             self.budget
+        }
+
+        fn passage_cap(&self) -> Option<u64> {
+            self.cap
+        }
+
+        fn spent(&mut self, tokens: u64) {
+            self.spent += tokens;
         }
     }
 
@@ -485,7 +527,7 @@ mod tests {
         assert!(embed_counted(&mut Clipping, "largo", 8, 1, &mut tally).is_some());
         assert_eq!(
             tally,
-            EmbedTally { tokens: 10, passages: 2, texts_clipped: 1, documents_failed: 0 }
+            EmbedTally { tokens: 10, passages: 2, texts_clipped: 1, ..EmbedTally::default() }
         );
         assert_eq!(embed_counted(&mut job, "   ", 8, 4, &mut tally), None);
         assert_eq!(embed_counted(&mut NotFinite, "gato", 1, 1, &mut tally), None);
@@ -512,11 +554,29 @@ mod tests {
 
     #[test]
     fn tallies_add_up_and_stay_at_their_limit() {
-        let a = EmbedTally { tokens: u64::MAX, passages: 1, texts_clipped: 2, documents_failed: 3 };
-        let b = EmbedTally { tokens: 5, passages: 1, texts_clipped: 1, documents_failed: 1 };
+        let a = EmbedTally {
+            tokens: u64::MAX,
+            passages: 1,
+            texts_clipped: 2,
+            documents_failed: 3,
+            passages_dropped: 4,
+        };
+        let b = EmbedTally {
+            tokens: 5,
+            passages: 1,
+            texts_clipped: 1,
+            documents_failed: 1,
+            passages_dropped: u64::MAX,
+        };
         assert_eq!(
             a.plus(b),
-            EmbedTally { tokens: u64::MAX, passages: 2, texts_clipped: 3, documents_failed: 4 }
+            EmbedTally {
+                tokens: u64::MAX,
+                passages: 2,
+                texts_clipped: 3,
+                documents_failed: 4,
+                passages_dropped: u64::MAX,
+            }
         );
     }
 }

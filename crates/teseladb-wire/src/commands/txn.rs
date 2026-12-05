@@ -2024,10 +2024,11 @@ impl Backend for TxnBackend<'_> {
 
     fn embed_documents(
         &mut self,
+        tenant: u32,
         pins: &[teseladb_meta::indexes::SearchModelPin],
         apply: &mut super::ApplyEmbedded<'_>,
     ) -> Result<(), CommandError> {
-        self.inner.embed_documents(pins, apply)
+        self.inner.embed_documents(tenant, pins, apply)
     }
 
     fn voters(&mut self, start: &[u8], end: &[u8]) -> Result<usize, CommandError> {

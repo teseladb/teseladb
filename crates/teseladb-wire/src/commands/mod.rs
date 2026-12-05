@@ -351,6 +351,10 @@ pub trait DocumentEmbedder<'m> {
     ) -> Box<dyn teseladb_search::embed_source::EmbedJob + 'm>;
     /// The tokens a step reads at most.
     fn step_tokens(&self) -> u32;
+    /// The tenant's `maxPassagesPerIndex` (026 FR-071); `None` for no limit.
+    fn passage_cap(&self) -> Option<u64>;
+    /// The tokens one batch embedded, which the tenant's `embedTokensPerSecond` counts (026 FR-071).
+    fn spent(&mut self, tokens: u64);
 }
 
 impl<'m, S> DocumentEmbedder<'m> for S
@@ -367,6 +371,14 @@ where
 
     fn step_tokens(&self) -> u32 {
         teseladb_search::embed_source::EmbedSource::step_tokens(self)
+    }
+
+    fn passage_cap(&self) -> Option<u64> {
+        teseladb_search::embed_source::EmbedSource::passage_cap(self)
+    }
+
+    fn spent(&mut self, tokens: u64) {
+        teseladb_search::embed_source::EmbedSource::spent(self, tokens);
     }
 }
 
@@ -1014,11 +1026,13 @@ pub trait Backend {
             "cannot embed the query text: this node has no embedding service",
         ))
     }
-    /// Runs `apply` over one batch of versions of a search index with automatic embedding fields, with the embedder of
-    /// the models `pins` names (026 FR-028, FR-031): the server's binds each pin to its table, once per process. Only
-    /// an index with such fields comes here (FR-047). A backend without an embedder gives none.
+    /// Runs `apply` over one batch of versions of a search index with automatic embedding fields of tenant `tenant`,
+    /// with the embedder of the models `pins` names (026 FR-028, FR-031): the server's binds each pin to its table,
+    /// once per process, and holds the batch to the tenant's limits of the embeddings (FR-071). Only an index with
+    /// such fields comes here (FR-047). A backend without an embedder gives none.
     fn embed_documents(
         &mut self,
+        _tenant: u32,
         _pins: &[teseladb_meta::indexes::SearchModelPin],
         apply: &mut ApplyEmbedded<'_>,
     ) -> Result<(), CommandError> {

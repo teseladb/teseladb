@@ -705,7 +705,7 @@ fn the_index_counts_what_it_embedded_until_the_counts_are_taken() {
     let mut source = FakeSource::new(2);
     let changes = [body(1, "gato negro grande"), body(2, "perro"), body(3, "   "), body(4, 5)];
     ix.apply_with(changes, &mut source);
-    let want = EmbedTally { tokens: 4, passages: 2, texts_clipped: 0, documents_failed: 1 };
+    let want = EmbedTally { tokens: 4, passages: 2, documents_failed: 1, ..EmbedTally::default() };
     assert_eq!(ix.take_tally(), want);
     assert_eq!(ix.take_tally(), EmbedTally::default());
     ix.apply_with([body(2, "perro blanco")], &mut source);

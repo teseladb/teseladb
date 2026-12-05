@@ -2506,17 +2506,54 @@ impl Backend for ServerBackend {
         ask: &teseladb_wire::commands::QueryToEmbed<'_>,
     ) -> Result<teseladb_wire::commands::EmbeddedQuery, CommandError> {
         // Embedded here, on the core that coordinates the query, or taken from its cache (026
-        // FR-039, FR-040); the catalog of models is read only when the cache misses.
-        crate::embed_query::embed(ask, || self.embed_models().map(|v| v.models))
+        // FR-039, FR-040); the catalog of models is read only when the cache misses. On a miss, a tenant that owes
+        // the tokens of its `embedTokensPerSecond` is refused, and the tokens of a query embedded here count (FR-071).
+        let tenant = ask.tenant;
+        let rate =
+            self.routes().tenants().get(&tenant).map_or(0, |s| s.limits.embed_tokens_per_second);
+        // Only a tenant with the limit pays for the copy of the routes the check reads.
+        let routes = (rate > 0).then(|| self.routes().clone());
+        let admit = || {
+            let Some(routes) = &routes else { return Ok(()) };
+            let limiter = routes.limiter();
+            limiter.embed_query(tenant, rate, limiter.now()).map_err(|_| {
+                let name = routes.tenant_name(tenant).unwrap_or_else(|| tenant.to_string());
+                crate::tenant_limits::embed_refusal(&name, rate)
+            })
+        };
+        let embedded =
+            crate::embed_query::embed(ask, || self.embed_models().map(|v| v.models), admit)?;
+        if rate > 0 && !embedded.cache_hit {
+            let tokens = crate::embed_query::tokens_of(ask);
+            let limiter = self.routes().limiter();
+            limiter.embed_spend(tenant, rate, tokens, limiter.now());
+        }
+        Ok(embedded)
     }
 
     fn embed_documents(
         &mut self,
+        tenant: u32,
         pins: &[teseladb_meta::indexes::SearchModelPin],
         apply: &mut teseladb_wire::commands::ApplyEmbedded<'_>,
     ) -> Result<(), CommandError> {
-        // On the core that applies the versions, with this process's copies of the pinned models (026 FR-028).
-        crate::search_builder::with_embedder(pins, apply)
+        // On the core that applies the versions, with this process's copies of the pinned models (026 FR-028), within
+        // the tenant's limits of the embeddings (FR-071).
+        let limits = self
+            .routes()
+            .tenants()
+            .get(&tenant)
+            .map(|s| (s.limits.embed_tokens_per_second, s.limits.max_passages_per_index));
+        let budget = match limits {
+            Some((rate, cap)) if rate > 0 || cap > 0 => Some(crate::search_builder::TenantBudget {
+                limiter: self.routes().limiter(),
+                tenant,
+                rate,
+                cap: (cap > 0).then_some(cap),
+            }),
+            _ => None,
+        };
+        crate::search_builder::with_embedder(budget, pins, apply)
     }
 
     fn embed_models(

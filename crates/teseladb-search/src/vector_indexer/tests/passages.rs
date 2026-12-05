@@ -130,6 +130,61 @@ fn the_array_strategy_takes_each_string_as_a_passage() {
     assert_eq!(places(&ix, 2), [(0, 0, 10)]);
 }
 
+/// 026 FR-024 (`contracts/chunking.md`): past the cap of passages per document the rest of the
+/// document's passages are not indexed and count in `teseladb_embed_passages_dropped_total`.
+#[test]
+fn passages_past_the_cap_per_document_are_dropped_and_counted() {
+    use teseladb_embed::chunk::MAX_PASSAGES_PER_DOCUMENT as CAP;
+    let mut ix = VectorIndexer::new(fixed16());
+    let mut source = FakeSource::new(4096);
+    let text = words(16 * (CAP + 2));
+    ix.apply_with([body(1, text.as_str()), body(2, "gato")], &mut source);
+    assert_eq!(ix.passages(&[1], "body").len(), CAP);
+    assert_eq!(ix.passages_indexed(), CAP as u64 + 1);
+    let tally = ix.take_tally();
+    assert_eq!((tally.passages, tally.passages_dropped), (CAP as u64 + 1, 2), "{tally:?}");
+    // With `array`, one passage per string past the cap.
+    let mut ix = VectorIndexer::new(chunked_definition(Document::new().with("strategy", "array")));
+    let items: Vec<Value> = (0..CAP + 3).map(|i| Value::String(format!("w{i}"))).collect();
+    ix.apply_with([body(1, Value::Array(items))], &mut source);
+    assert_eq!(ix.passages_indexed(), CAP as u64);
+    assert_eq!(ix.take_tally().passages_dropped, 3);
+    // A document under the cap drops nothing.
+    ix.apply_with([body(2, Value::Array(vec!["gato".into()]))], &mut source);
+    assert_eq!(ix.take_tally().passages_dropped, 0);
+}
+
+/// 026 FR-071 (`contracts/chunking.md`): with the tenant's `maxPassagesPerIndex` the index holds at most that many
+/// passages; those past it are not indexed and count as dropped, and a version that frees passages makes room. The
+/// source hears the tokens each batch embedded, which `embedTokensPerSecond` counts.
+#[test]
+fn passages_past_the_tenant_cap_of_the_index_are_dropped_and_counted() {
+    let mut ix = VectorIndexer::new(fixed16());
+    let mut source = FakeSource::new(64).with_passage_cap(5);
+    // 40 words: three passages each.
+    ix.apply_with([body(1, words(40).as_str()), body(2, words(40).as_str())], &mut source);
+    assert_eq!(ix.passages_indexed(), 5);
+    assert_eq!(ix.passages(&[2], "body").len(), 2);
+    let tally = ix.take_tally();
+    assert_eq!((tally.passages, tally.passages_dropped), (5, 1), "{tally:?}");
+    assert_eq!(source.spent(), 72, "the tokens of the five passages");
+    // A field without `chunking` counts one passage per value, and the cap holds for it too.
+    let mut plain = VectorIndexer::new(super::auto_definition());
+    let mut one = FakeSource::new(64).with_passage_cap(1);
+    plain.apply_with([body(1, "gato"), body(2, "perro")], &mut one);
+    assert_eq!(plain.passages_indexed(), 1);
+    assert_eq!(plain.take_tally().passages_dropped, 1);
+    // A new version of document 1 with one passage frees two: document 3 takes them.
+    ix.apply_with([body(1, "gato"), body(3, words(40).as_str())], &mut source);
+    assert_eq!(ix.passages(&[3], "body").len(), 2);
+    assert_eq!(ix.passages_indexed(), 5);
+    assert_eq!(ix.take_tally().passages_dropped, 1);
+    // Without a cap nothing is dropped.
+    let mut free = VectorIndexer::new(fixed16());
+    free.apply_with([body(1, words(40).as_str())], &mut FakeSource::new(64));
+    assert_eq!(free.take_tally().passages_dropped, 0);
+}
+
 #[test]
 fn splits_merges_dumps_and_loads_keep_the_passages_without_embedding_again() {
     let mut ix = VectorIndexer::new(fixed16());

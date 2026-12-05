@@ -235,6 +235,14 @@ impl<'m> EmbedSource for Embedder<'_, 'm> {
     fn step_tokens(&self) -> u32 {
         self.0.step_tokens()
     }
+
+    fn passage_cap(&self) -> Option<u64> {
+        self.0.passage_cap()
+    }
+
+    fn spent(&mut self, tokens: u64) {
+        self.0.spent(tokens);
+    }
 }
 
 /// The segments of one index as this node built them.
@@ -242,6 +250,8 @@ impl<'m> EmbedSource for Embedder<'_, 'm> {
 pub struct Built {
     /// The collection.
     collection: u32,
+    /// The collection's tenant, whose limits of the embeddings its batches keep to (026 FR-071).
+    tenant: u32,
     /// The index's name.
     name: String,
     /// The definition version they serve.
@@ -965,6 +975,7 @@ fn fresh(
     let embeds = !indexer.embed_models().is_empty();
     Ok(Built {
         collection: coll.id,
+        tenant: coll.tenant,
         name: entry.name.clone(),
         version: entry.version,
         defined_ms: entry.defined_ms,
@@ -1139,7 +1150,7 @@ fn apply_changes<B: Backend + ?Sized>(
         // with the tables of the models the index pins; nothing goes to the log.
         let indexer = &mut built.indexer;
         let mut batch = Some(newest);
-        backend.embed_documents(&built.pins, &mut |embedder| {
+        backend.embed_documents(built.tenant, &built.pins, &mut |embedder| {
             let newest = batch.take().unwrap_or_default();
             match embedder {
                 Some(e) => indexer.apply_with(newest, &mut Embedder(e)),
@@ -1828,6 +1839,7 @@ mod tests {
         let def = VectorDefinition::parse(&raw).expect("valid");
         Built {
             collection: 1,
+            tenant: 0,
             name: "plain".to_owned(),
             version,
             defined_ms: 0,
@@ -2018,8 +2030,8 @@ mod tests {
             tally: teseladb_search::embed_source::EmbedTally {
                 tokens: 3,
                 passages: 2,
-                texts_clipped: 0,
                 documents_failed: 1,
+                ..teseladb_search::embed_source::EmbedTally::default()
             },
             passages_indexed: 2,
             lag_ms: 1_500,
