@@ -338,6 +338,56 @@ LayerNormalization <stash_type,epsilon,axis>(X, Scale, B) => (Y, Mean, InvStdDev
    InvStdDev = Reshape (InvStdDev2D, ReducedShape)
 }
 end
+case RMSNormalization 23 - X:1,scale:1 Y
+<
+  domain: "",
+  opset_import: ["" : 23]
+>
+RMSNormalization <stash_type,epsilon,axis>(X, scale) => (Y)
+{
+   FloatEpsilon = Constant <value: tensor = float {1e-05}> ()
+   Epsilon = Cast <to: int = 1> (FloatEpsilon)
+   XShape = Shape (X)
+   Rank = Size (XShape)
+   Axis = Constant <value: tensor = int64 {-1}> ()
+   PosAxis = Add (Rank, Axis)
+   One = Constant <value: tensor = int64 {1}> ()
+   ReduceAxes = Range (PosAxis, Rank, One)
+   XU = Cast <to: int = 1> (X)
+   XSquared = Mul (XU, XU)
+   XSquaredMean = ReduceMean (XSquared, ReduceAxes)
+   MeanSquareEpsilon = Add (XSquaredMean, Epsilon)
+   RMS = Sqrt (MeanSquareEpsilon)
+   Normalized = Div (XU, RMS)
+   NormalizedT = Cast <to: int = 1> (Normalized)
+   Y = Mul (NormalizedT, scale)
+}
+end
+case RMSNormalization 23 axis:int:1,epsilon:float:0.01,stash_type:int:11 X:1,scale:1 Y
+<
+  domain: "",
+  opset_import: ["" : 23]
+>
+RMSNormalization <stash_type,epsilon,axis>(X, scale) => (Y)
+{
+   FloatEpsilon = Constant <value: tensor = float {0.01}> ()
+   Epsilon = Cast <to: int = 11> (FloatEpsilon)
+   XShape = Shape (X)
+   Rank = Size (XShape)
+   Axis = Constant <value: tensor = int64 {1}> ()
+   PosAxis = Identity (Axis)
+   One = Constant <value: tensor = int64 {1}> ()
+   ReduceAxes = Range (PosAxis, Rank, One)
+   XU = Cast <to: int = 11> (X)
+   XSquared = Mul (XU, XU)
+   XSquaredMean = ReduceMean (XSquared, ReduceAxes)
+   MeanSquareEpsilon = Add (XSquaredMean, Epsilon)
+   RMS = Sqrt (MeanSquareEpsilon)
+   Normalized = Div (XU, RMS)
+   NormalizedT = Cast <to: int = 1> (Normalized)
+   Y = Mul (NormalizedT, scale)
+}
+end
 case ReduceL1 18 - data:1,axes:7 reduced
 <
   domain: "",

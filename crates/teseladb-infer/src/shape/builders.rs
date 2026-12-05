@@ -318,6 +318,46 @@ fn layer_normalization_18(ctx: &BuildContext<'_>) -> Option<Vec<NodeText>> {
     layer_normalization(ctx, true)
 }
 
+/// Element type codes `stash_type` of `RMSNormalization` may also take: float16 and double.
+const STASH_FLOAT16: i64 = 10;
+const STASH_DOUBLE: i64 = 11;
+
+/// `RMSNormalization` 23: the input divided by the root of the mean of its squares over the axes from `axis` on,
+/// in the type of `stash_type`, times `scale`.
+fn rms_normalization_23(ctx: &BuildContext<'_>) -> Option<Vec<NodeText>> {
+    let t = elem_code(ctx, 0)?;
+    let u = int_attr(ctx, "stash_type", STASH_FLOAT);
+    if ![STASH_FLOAT, STASH_BFLOAT16, STASH_FLOAT16, STASH_DOUBLE].contains(&u) {
+        return None;
+    }
+    let axis = int_attr(ctx, "axis", -1);
+    let epsilon = match ctx.attribute("epsilon") {
+        Some(AttrValue::Float(v)) => *v,
+        _ => LAYER_NORM_DEFAULT_EPSILON,
+    };
+    let pos_axis = if axis >= 0 { "Identity (Axis)" } else { "Add (Rank, Axis)" };
+    Some(nodes(&format!(
+        "{{
+            FloatEpsilon = Constant <value = float {{{epsilon:?}}}> ()
+            Epsilon = Cast <to = {u}> (FloatEpsilon)
+            XShape = Shape (X)
+            Rank = Size (XShape)
+            Axis = Constant <value = int64 {{{axis}}}> ()
+            PosAxis = {pos_axis}
+            One = Constant <value = int64 {{1}}> ()
+            ReduceAxes = Range(PosAxis, Rank, One)
+            XU = Cast <to = {u}> (X)
+            XSquared = Mul (XU, XU)
+            XSquaredMean = ReduceMean (XSquared, ReduceAxes)
+            MeanSquareEpsilon = Add (XSquaredMean, Epsilon)
+            RMS = Sqrt (MeanSquareEpsilon)
+            Normalized = Div (XU, RMS)
+            NormalizedT = Cast <to = {t}> (Normalized)
+            Y = Mul (NormalizedT, scale)
+        }}"
+    )))
+}
+
 const fn builder(name: &'static str, since: i64, opset: i64, build: BuildFn) -> Builder {
     Builder { name, since, opset, build }
 }
@@ -336,6 +376,7 @@ const BUILDERS: &[Builder] = &[
     builder("LayerNormalization", 17, 17, layer_normalization_17),
     builder("LayerNormalization", 17, 18, layer_normalization_18),
     builder("LogSoftmax", 13, 13, log_softmax_13),
+    builder("RMSNormalization", 23, 23, rms_normalization_23),
     builder("LogSoftmax", 13, 18, log_softmax_18),
     builder("Softmax", 13, 13, softmax_13),
     builder("Softmax", 13, 18, softmax_18),

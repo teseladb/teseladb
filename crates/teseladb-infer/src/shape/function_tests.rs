@@ -875,5 +875,5 @@ fn each_body_is_the_one_the_pinned_format_gives_the_call() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 24);
+    assert_eq!(checked, 26);
 }
