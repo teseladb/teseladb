@@ -11,6 +11,10 @@
 //!   a warning in the log when the system refuses the lock, before it announces the copy with its memory of models
 //!   left; it drops the copies of the models that retire, and deletes the loads that got no portion for
 //!   [`Keep::abandon`].
+//! - The copy of a static model is also read as a level-1 model ([`LoadedStatic`]: its tokenizer and table, checked
+//!   once) and found by its SHA-256 from any core with [`static_model`], so that a core embeds a query text with the
+//!   file alone (026 FR-039). The keeper holds it while the model is loaded; a copy that does not read as a static
+//!   model is not made, and the model does not reach `READY`.
 //! - As Group 0's leader the node moves a model to `READY` once every node has its whole copy and its executor, and
 //!   out of the catalog once a `RETIRING` one is on no node ([`due_state_change`]).
 //! - The built-in models' tables ([`BUILTIN_TABLES`]) are paged in and locked at the start, before any port takes a
@@ -20,10 +24,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use teseladb_embed::executor::{self as exec, Executor};
+use teseladb_embed::query::StaticQueryModel;
+use teseladb_embed::static_model::file::{StaticFileError, StaticModelFile};
+use teseladb_embed::static_model::kernels::RowSums;
 use teseladb_embed::weights::descriptor::{Kind, Level, ParamValue};
 use teseladb_embed::weights::model_file::ModelFile;
 use teseladb_io::engine::CoreInput;
@@ -307,11 +314,65 @@ impl Bytes {
     }
 }
 
-/// A copy the node holds.
+/// A static model this process holds: the bytes of its file and where its tokenizer and table lie in them.
+pub struct LoadedStatic {
+    bytes: Bytes,
+    model: StaticModelFile,
+}
+
+/// The static models this process holds, by the SHA-256 of their file. The keeper holds each one; a model it dropped
+/// is gone from here when no query holds it any more.
+static STATIC_MODELS: Mutex<BTreeMap<[u8; 32], Weak<LoadedStatic>>> = Mutex::new(BTreeMap::new());
+
+impl LoadedStatic {
+    /// Reads `bytes` as a static model whole and makes it findable by its SHA-256 while it lives.
+    fn new(bytes: Bytes) -> Result<Arc<LoadedStatic>, String> {
+        let model = StaticModelFile::read(bytes.bytes()).map_err(|e| e.to_string())?;
+        let loaded = Arc::new(LoadedStatic { bytes, model });
+        let mut all = STATIC_MODELS.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|_, w| w.strong_count() > 0);
+        all.insert(*loaded.model.digest(), Arc::downgrade(&loaded));
+        Ok(loaded)
+    }
+
+    /// A static model from the bytes of its file, kept in memory: what a node without a data directory holds, and
+    /// what the tests load.
+    ///
+    /// # Errors
+    ///
+    /// The reason the file is not a static model.
+    pub fn from_file(file: Vec<u8>) -> Result<Arc<LoadedStatic>, String> {
+        LoadedStatic::new(Bytes::Heap(file))
+    }
+
+    /// What was read of the file.
+    #[must_use]
+    pub fn model(&self) -> &StaticModelFile {
+        &self.model
+    }
+
+    /// The model as a query embeds with it, over the file's bytes.
+    ///
+    /// # Errors
+    ///
+    /// The reason a view of the file does not build, which a file read whole does not have.
+    pub fn query_model(&self, kernel: RowSums) -> Result<StaticQueryModel<'_>, StaticFileError> {
+        self.model.query_model(self.bytes.bytes(), kernel)
+    }
+}
+
+/// The static model of the file of SHA-256 `sha`, if this process holds it.
+#[must_use]
+pub fn static_model(sha: &[u8; 32]) -> Option<Arc<LoadedStatic>> {
+    STATIC_MODELS.lock().unwrap_or_else(PoisonError::into_inner).get(sha).and_then(Weak::upgrade)
+}
+
+/// A copy the node holds, alive while it is here: its bytes, or for a static model the model read from them.
 struct Held {
     copy: ModelCopy,
     memory: u64,
-    _bytes: Bytes,
+    _bytes: Option<Bytes>,
+    _static: Option<Arc<LoadedStatic>>,
 }
 
 /// Starts the keeper of the node of `h` in the background of shard 0.
@@ -459,7 +520,16 @@ impl Keeper {
             }
         };
         let bytes = pin(bytes, &e.name)?;
-        Ok(Some(Held { copy, memory: e.memory_bytes, _bytes: bytes }))
+        let (bytes, loaded) = match e.level {
+            // Read whole once, off the shard: the queries of every core then embed with it.
+            ModelLevel::Static => {
+                let loaded =
+                    off_shard(move || LoadedStatic::new(bytes)).map_err(|e| e.to_string())??;
+                (None, Some(loaded))
+            }
+            ModelLevel::Encoder | ModelLevel::Provider => (Some(bytes), None),
+        };
+        Ok(Some(Held { copy, memory: e.memory_bytes, _bytes: bytes, _static: loaded }))
     }
 
     /// Reads the portions of the file `sha` from the system collection in order, up to the length its header gives,

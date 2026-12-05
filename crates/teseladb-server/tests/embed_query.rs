@@ -10,11 +10,12 @@ use teseladb_meta::embedding_models::{
 use teseladb_meta::indexes::SearchModelPin;
 use teseladb_search::definition::{AutoEmbedField, AutoEmbedForm};
 use teseladb_search::query::vector_search::QueryText;
+use teseladb_server::embed_models::LoadedStatic;
 use teseladb_server::embed_query;
 use teseladb_wire::commands::QueryToEmbed;
 use teseladb_wire::error::{
-    EMBEDDING_INFERENCE_UNAVAILABLE, EMBEDDING_MODEL_NOT_FOUND, EMBEDDING_MODEL_NOT_READY,
-    EMBEDDING_PROVIDER_UNAVAILABLE,
+    BAD_VALUE, EMBEDDING_DIMENSION_MISMATCH, EMBEDDING_INFERENCE_UNAVAILABLE,
+    EMBEDDING_MODEL_NOT_FOUND, EMBEDDING_MODEL_NOT_READY, EMBEDDING_PROVIDER_UNAVAILABLE,
 };
 
 const STATIC: &str = teseladb_names::MODEL_STATIC_MULTILINGUAL_1;
@@ -92,12 +93,178 @@ fn code(models: &EmbeddingModels, pins: &[SearchModelPin], model: &str) -> (i32,
 }
 
 #[test]
-fn the_pinned_static_model_is_not_ready_for_queries_without_its_tokenizer() {
+fn a_pinned_static_model_this_node_does_not_hold_is_not_ready() {
     let models = catalog();
     let pins = [pin(&models.models.values().find(|e| e.name == STATIC).unwrap().clone())];
     let (c, msg) = code(&models, &pins, STATIC);
     assert_eq!(c, EMBEDDING_MODEL_NOT_READY.code, "{msg}");
-    assert!(msg.contains(STATIC), "{msg}");
+    assert!(msg.contains(STATIC) && msg.contains("copy"), "{msg}");
+    let mut builtin = catalog();
+    for e in builtin.models.values_mut() {
+        e.source = ModelSource::Builtin;
+    }
+    let (c, msg) = code(&builtin, &pins, STATIC);
+    assert_eq!(c, EMBEDDING_MODEL_NOT_READY.code, "{msg}");
+    assert!(msg.contains("does not carry its table"), "{msg}");
+}
+
+/// The rows of the test model: `[UNK]` (zeros), `gato`, `negro`, `perro`, `blanco`.
+const ROWS: [[i8; 4]; 5] = [[0, 0, 0, 0], [3, 4, 0, 0], [0, 0, 0, 5], [0, 0, 6, 0], [1, 0, 0, 0]];
+/// The longest input of the test model, in tokens.
+const MAX_TOKENS: u32 = 8;
+
+/// A static model file of the WordPiece pieces of [`ROWS`], four dimensions and a Matryoshka dimension of two, written
+/// by the model file's writer. `origin` makes its SHA-256 its own: the tests run in parallel in one process, which
+/// holds each static model once by that SHA-256.
+fn static_file(origin: &str) -> Vec<u8> {
+    use teseladb_embed::executor as ex;
+    use teseladb_embed::tokenizer::added::encode;
+    use teseladb_embed::tokenizer::normalize::BertNormalizer;
+    use teseladb_embed::tokenizer::settings::{Common, TokenizerSettings};
+    use teseladb_embed::tokenizer::vocab::build;
+    use teseladb_embed::weights::descriptor::{
+        Descriptor, Kind, Level, ParamValue, Parameter, Pooling,
+    };
+    use teseladb_embed::weights::format::DType;
+    use teseladb_embed::weights::model_writer::{TensorData, write_model};
+    let settings = TokenizerSettings::WordPiece {
+        common: Common { unknown_id: 0, chars_per_token: 0, drop_unknown: false },
+        normalizer: BertNormalizer::BERT,
+        continuation_prefix: "##",
+        max_word_chars: 100,
+    };
+    let d = Descriptor {
+        name: STATIC,
+        version: 1,
+        level: Level::Static,
+        kind: Kind::Embedding,
+        executor: ex::STATIC_NAME,
+        architecture: [Parameter { key: ex::PARAM_SCALE, value: ParamValue::Float(1.0) }]
+            .into_iter()
+            .chain(settings.parameters())
+            .collect(),
+        dimensions: DIMS,
+        matryoshka_dimensions: vec![2],
+        tokenizer: settings.kind(),
+        tokenizer_version: 1,
+        max_tokens: MAX_TOKENS,
+        pooling: Pooling::Mean,
+        normalize: true,
+        query_prefix: "",
+        document_prefix: "",
+        license: "MIT",
+        origin,
+    };
+    let keys: [(&[u8], u32); 5] =
+        [(b"[UNK]", 0), (b"gato", 1), (b"negro", 2), (b"perro", 3), (b"blanco", 4)];
+    let vocab = build(&keys).unwrap();
+    let rows: Vec<u8> = ROWS.iter().flatten().map(|&v| v as u8).collect();
+    let added = encode(&[]);
+    let tensors = [
+        TensorData { name: ex::TENSOR_EMBEDDINGS, dtype: DType::I8, shape: &[5, 4], bytes: &rows },
+        TensorData {
+            name: ex::TENSOR_TOKEN_WEIGHTS,
+            dtype: DType::U8,
+            shape: &[5],
+            bytes: &[1; 5],
+        },
+        TensorData {
+            name: ex::TENSOR_VOCABULARY,
+            dtype: DType::U8,
+            shape: &[vocab.len() as u64],
+            bytes: &vocab,
+        },
+        TensorData {
+            name: ex::TENSOR_ADDED_TOKENS,
+            dtype: DType::U8,
+            shape: &[added.len() as u64],
+            bytes: &added,
+        },
+    ];
+    write_model(&d, &[], &tensors).unwrap()
+}
+
+/// A catalog whose static model is the file `file`, and its pins.
+fn held_catalog(file: &[u8]) -> (EmbeddingModels, Vec<SearchModelPin>) {
+    let mut e = entry(STATIC, ModelLevel::Static, ModelState::Ready, 0);
+    e.sha256 = file[file.len() - 32..].try_into().unwrap();
+    e.matryoshka_dimensions = vec![2];
+    e.max_tokens = MAX_TOKENS;
+    let pins = vec![pin(&e)];
+    let mut models = EmbeddingModels::default();
+    models.models.insert(e.key(), e);
+    (models, pins)
+}
+
+fn embed_text(
+    models: &EmbeddingModels,
+    pins: &[SearchModelPin],
+    text: &str,
+    dims: Option<i64>,
+) -> Result<Vec<f32>, teseladb_wire::error::CommandError> {
+    let f = AutoEmbedField { dimensions: dims, ..field(STATIC) };
+    let t = QueryText { text: text.to_owned(), model: None };
+    embed_query::embed_missed(models, &QueryToEmbed { tenant: TENANT, pins, field: &f, text: &t })
+}
+
+/// The normalized sum of `rows`, in f64 and in the order of the dimensions as the static model computes it.
+fn normalized(rows: &[[i8; 4]], dims: usize) -> Vec<f32> {
+    let sum: Vec<f64> =
+        (0..dims).map(|d| rows.iter().map(|r| f64::from(r[d])).sum::<f64>()).collect();
+    let norm = sum.iter().map(|x| x * x).sum::<f64>().sqrt();
+    sum.iter().map(|x| (x / norm) as f32).collect()
+}
+
+/// 026 FR-039: a static model this node holds embeds the query text on the core with its file alone, and an index of
+/// one of its Matryoshka dimensions takes the first ones normalized again.
+#[test]
+fn a_held_static_model_embeds_the_query_text_with_its_file() {
+    let file = static_file("held");
+    let loaded = LoadedStatic::from_file(file.clone()).unwrap();
+    let (models, pins) = held_catalog(&file);
+    let whole = embed_text(&models, &pins, "Gato negro", Some(i64::from(DIMS))).unwrap();
+    assert_eq!(whole, normalized(&[ROWS[1], ROWS[2]], 4));
+    // Without numDimensions the model's own.
+    assert_eq!(embed_text(&models, &pins, "Gato negro", None).unwrap(), whole);
+    // The Matryoshka cut: the first two components of the whole float32 vector normalized again, about [0.6, 0.8]
+    // (0.59999996 in float32: the contract normalizes the float32 components, not the integer sums).
+    let cut = embed_text(&models, &pins, "Gato negro", Some(2)).unwrap();
+    assert_eq!(cut, teseladb_embed::query::cut_dimensions(whole, 2, true).unwrap());
+    assert!((cut[0] - 0.6).abs() < 1e-6 && (cut[1] - 0.8).abs() < 1e-6, "{cut:?}");
+    // Through the core's cache: the second time is a hit with the same vector.
+    let (f, t) = (field(STATIC), QueryText { text: "perro blanco".to_owned(), model: None });
+    let ask = QueryToEmbed { tenant: TENANT, pins: &pins, field: &f, text: &t };
+    let first = embed_query::embed(&ask, || Ok(models.clone())).unwrap();
+    assert_eq!(
+        (first.vector.clone(), first.cache_hit),
+        (normalized(&[ROWS[3], ROWS[4]], 4), false)
+    );
+    assert!(embed_query::embed(&ask, || Ok(models.clone())).unwrap().cache_hit);
+    drop(loaded);
+    // Once the node no longer holds the model, a query that misses the cache waits for its copy.
+    let e = embed_text(&models, &pins, "gato", None).unwrap_err();
+    assert_eq!(e.code.code, EMBEDDING_MODEL_NOT_READY.code, "{}", e.errmsg);
+}
+
+/// 026 FR-039 (R8): a query text longer than the model is refused and not cut; a text without a known token, or an
+/// index of dimensions the model does not give, gives no vector.
+#[test]
+fn a_query_the_static_model_cannot_embed_is_refused() {
+    let file = static_file("refused");
+    let _loaded = LoadedStatic::from_file(file.clone()).unwrap();
+    let (models, pins) = held_catalog(&file);
+    let long = "gato ".repeat(MAX_TOKENS as usize + 1);
+    let e = embed_text(&models, &pins, &long, None).unwrap_err();
+    assert_eq!(e.code.code, BAD_VALUE.code, "{}", e.errmsg);
+    assert!(e.errmsg.contains("longer"), "{}", e.errmsg);
+    // Exactly the longest input is taken.
+    assert!(embed_text(&models, &pins, &"gato ".repeat(MAX_TOKENS as usize), None).is_ok());
+    let e = embed_text(&models, &pins, "xyz", None).unwrap_err();
+    assert_eq!(e.code.code, BAD_VALUE.code, "{}", e.errmsg);
+    for dims in [3, 5, 0, -1] {
+        let e = embed_text(&models, &pins, "gato", Some(dims)).unwrap_err();
+        assert_eq!(e.code.code, EMBEDDING_DIMENSION_MISMATCH.code, "{dims}: {}", e.errmsg);
+    }
 }
 
 #[test]

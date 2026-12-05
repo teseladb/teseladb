@@ -676,6 +676,8 @@ fn model_file(name: &str, rows: u64) -> Vec<u8> {
     let n = usize::try_from(rows).unwrap();
     let embeddings: Vec<u8> = (0..n * 4).map(|i| (i % 251) as u8).collect();
     let weights = vec![1u8; n];
+    let pieces: [(&[u8], u32); 1] = [(b"[UNK]", 0)];
+    let vocab = teseladb_embed::tokenizer::vocab::build(&pieces).unwrap();
     let tensors = [
         TensorData {
             name: ex::TENSOR_EMBEDDINGS,
@@ -689,7 +691,12 @@ fn model_file(name: &str, rows: u64) -> Vec<u8> {
             shape: &[rows],
             bytes: &weights,
         },
-        TensorData { name: ex::TENSOR_VOCABULARY, dtype: DType::U8, shape: &[3], bytes: b"abc" },
+        TensorData {
+            name: ex::TENSOR_VOCABULARY,
+            dtype: DType::U8,
+            shape: &[vocab.len() as u64],
+            bytes: &vocab,
+        },
         TensorData { name: ex::TENSOR_ADDED_TOKENS, dtype: DType::U8, shape: &[0], bytes: &[] },
     ];
     write_model(&d, &[], &tensors).unwrap()

@@ -29,6 +29,8 @@ use teseladb_embed::tokenizer::normalize::BertNormalizer;
 #[cfg(target_os = "linux")]
 use teseladb_embed::tokenizer::settings::{Common, TokenizerSettings};
 #[cfg(target_os = "linux")]
+use teseladb_embed::tokenizer::vocab::build;
+#[cfg(target_os = "linux")]
 use teseladb_embed::weights::descriptor::{
     Descriptor, Kind, Level, ParamValue, Parameter, Pooling, TokenizerKind,
 };
@@ -162,6 +164,7 @@ fn static_file(name: &str, license: &str, salt: u8) -> Vec<u8> {
     let rows = usize::try_from(ROWS).unwrap();
     let embeddings: Vec<u8> = (0..rows * 4).map(|i| (i as u8).wrapping_add(salt)).collect();
     let weights = vec![1u8; rows];
+    let vocab = build(&PIECES).unwrap();
     let tensors = [
         TensorData {
             name: executor::TENSOR_EMBEDDINGS,
@@ -178,8 +181,8 @@ fn static_file(name: &str, license: &str, salt: u8) -> Vec<u8> {
         TensorData {
             name: executor::TENSOR_VOCABULARY,
             dtype: DType::U8,
-            shape: &[5],
-            bytes: b"abcde",
+            shape: &[vocab.len() as u64],
+            bytes: &vocab,
         },
         TensorData {
             name: executor::TENSOR_ADDED_TOKENS,
@@ -190,6 +193,10 @@ fn static_file(name: &str, license: &str, salt: u8) -> Vec<u8> {
     ];
     write_model(&descriptor, &[], &tensors).unwrap()
 }
+
+/// The pieces of the test models' vocabulary, each a row of the table.
+#[cfg(target_os = "linux")]
+const PIECES: [(&[u8], u32); 3] = [(b"[UNK]", 0), (b"gato", 1), (b"negro", 2)];
 
 /// The settings of the BERT tokenizers of the list, with the first row as the unknown token.
 #[cfg(target_os = "linux")]
