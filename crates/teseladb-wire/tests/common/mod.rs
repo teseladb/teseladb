@@ -52,6 +52,9 @@ pub struct Mem {
     pub matched: usize,
     /// Replicas: a `w` above it is unsatisfiable.
     pub replicas: u32,
+    /// The node holds no range with its data, as a node that joined before its snapshots came
+    /// (026 FR-035).
+    pub holds_no_data: bool,
     /// The next write fails with this error.
     pub fail_next: Option<CommandError>,
     /// The shares `setParameter sqlShares` handed the node, in order (025 FR-028).
@@ -1114,6 +1117,10 @@ impl Backend for Mem {
         };
         let rows = rows.into_iter().filter(|v| v.ts <= resolved).collect();
         Ok((rows, resolved))
+    }
+
+    fn holds_data_in(&mut self, _start: &[u8], _end: &[u8]) -> bool {
+        !self.holds_no_data
     }
 
     // One range: up to its resolved mark, or with `at` up to that mark as a read at it (every

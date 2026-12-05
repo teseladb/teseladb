@@ -2117,6 +2117,10 @@ impl Backend for TxnBackend<'_> {
         self.inner.range_changes(start, end, from, at)
     }
 
+    fn holds_data_in(&mut self, start: &[u8], end: &[u8]) -> bool {
+        self.inner.holds_data_in(start, end)
+    }
+
     fn txn_route(&self, key: &[u8]) -> Option<teseladb_types::GroupId> {
         self.inner.txn_route(key)
     }

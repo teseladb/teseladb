@@ -8,6 +8,12 @@
 //!
 //! A change publishes a new table, which every shard reads from its own copy without a lock (023
 //! FR-020); the changes, rare, take turns.
+//!
+//! Beside it, the ranges whose replica on this node waits for the data of a snapshot: a replica
+//! opened with nothing of its range holds no document until its snapshot is ingested. The builder
+//! of the search indexes builds over a collection only once the node holds one of its ranges with
+//! its data (026 FR-035): the snapshot brings the segments of the indexes, and a build that started
+//! before it would embed again every document the leaders already embedded.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,14 +24,35 @@ use crate::published::Published;
 /// The cores that hold each range.
 type Table = BTreeMap<GroupId, BTreeSet<u16>>;
 
-/// The node's table of which cores hold each range.
+/// The node's table of which cores hold each range, and the ranges that wait for their data.
 #[derive(Clone, Debug, Default)]
-pub struct Hosting(Published<Table>);
+pub struct Hosting(Published<Table>, Published<BTreeSet<GroupId>>);
 
 impl Hosting {
     /// Core `core` holds range `g`.
     pub fn add(&self, g: GroupId, core: u16) {
         self.0.update(|t| (t.entry(g).or_default().insert(core), ()));
+    }
+
+    /// The replica of range `g` on this node waits for the data of a snapshot.
+    pub fn await_data(&self, g: GroupId) {
+        self.1.update(|w| (w.insert(g), ()));
+    }
+
+    /// The replica of range `g` on this node holds its data: its snapshot was ingested, or it
+    /// applies its log.
+    pub fn has_data(&self, g: GroupId) {
+        self.1.update(|w| (w.remove(&g), ()));
+    }
+
+    /// The ranges whose replica on this node waits for the data of a snapshot.
+    pub fn awaiting(&self) -> std::sync::Arc<BTreeSet<GroupId>> {
+        self.1.get()
+    }
+
+    /// Whether a core of this node holds range `g` with its data.
+    pub fn holds_data(&self, g: GroupId) -> bool {
+        self.0.get().contains_key(&g) && !self.1.get().contains(&g)
     }
 
     /// Grows with every change: a core whose replicas depend on the table looks again when it
@@ -44,6 +71,10 @@ impl Hosting {
             }
             (changed, ())
         });
+        // A range no core holds any more waits for nothing here.
+        if !self.0.get().contains_key(&g) {
+            self.has_data(g);
+        }
     }
 
     /// Whether core `core` holds range `g`.
@@ -91,6 +122,25 @@ mod tests {
         h.remove(G, 3);
         assert_eq!(h.single(G), None);
         assert_eq!(h.version(), 4, "a removal of what is not there does not count");
+    }
+
+    #[test]
+    fn a_range_holds_its_data_once_its_snapshot_came_and_waits_for_nothing_once_gone() {
+        let h = Hosting::default();
+        assert!(!h.holds_data(G), "not held");
+        h.add(G, 1);
+        h.await_data(G);
+        assert!(!h.holds_data(G), "held without its data");
+        assert!(h.awaiting().contains(&G));
+        h.has_data(G);
+        assert!(h.holds_data(G));
+        // A replica removed before its snapshot came leaves nothing waiting.
+        h.await_data(G);
+        h.add(G, 2);
+        h.remove(G, 1);
+        assert!(h.awaiting().contains(&G), "core 2 still waits");
+        h.remove(G, 2);
+        assert!(h.awaiting().is_empty() && !h.holds_data(G));
     }
 
     #[test]

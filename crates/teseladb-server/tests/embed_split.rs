@@ -3,7 +3,9 @@
 //! segments inherit after a split of the range and after a merge, and the node's embedding counter
 //! (`teseladb_embed_passages_total`) does not rise. After a restart the node serves the segments of its file (011
 //! FR-012), which carry their vectors in the `passages` sections of the segment format's version 2, and embeds
-//! nothing.
+//! nothing. A node that joins builds no search index before it holds a replica of the collection with its data: it
+//! then serves the segments that came with the range's snapshot (011 FR-013) and embeds only what was written after
+//! their mark.
 
 #[cfg(target_os = "linux")]
 #[path = "common/mod.rs"]
@@ -143,5 +145,23 @@ fn ranges_search_with_the_vectors_they_inherit() {
     until("the index READY again", || index_ready(&mut c, "whole").then_some(()));
     answers(&mut c, &want);
     assert_eq!(passages_embedded(&n1, "whole"), 0, "the segments of the file embed nothing");
+
+    // A new replica: the node that joins builds nothing until it holds a range with its data, then serves the
+    // segments that came with the snapshot and embeds only the versions written after their mark.
+    let d2 = common::DataDir::new("embed-split-join");
+    let n2 = start_self("split", &[n1.peer_addr().to_string()], Some(&d2.0), &[]);
+    assert!(n2.wait_ready(common::READY));
+    let mut c2 = Client::new(&n2);
+    settle("the model READY on the new node", || model_ready(&mut c2));
+    until("the index READY on the new node", || index_ready(&mut c2, "whole").then_some(()));
+    answers(&mut c2, &want);
+    assert_eq!(passages_embedded(&n2, "whole"), 0, "a new replica embeds nothing it received");
+    insert(&mut c, vec![Document::new().with("_id", 6).with("t", "perro")]);
+    settle("the new document embedded on the new node", || {
+        let r = search(&mut c2, "whole", "gato");
+        ok(&r) && ids(&r).contains(&6)
+    });
+    assert_eq!(passages_embedded(&n2, "whole"), 1, "only the version after the snapshot's mark");
+    assert!(n2.stop().success());
     assert!(n1.stop().success());
 }

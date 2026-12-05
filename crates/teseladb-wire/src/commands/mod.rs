@@ -640,6 +640,15 @@ pub trait Backend {
         let (rows, resolved) = self.changes(start, end, from)?;
         Ok(vec![RangeBatch { start: start.to_vec(), end: end.to_vec(), rows, resolved }])
     }
+    /// Whether this node holds, with its data, a replica of a range with keys in `[start, end)`
+    /// (an empty `end`: up to the end of the keys). The builder of the search indexes builds over a
+    /// collection only then (026 FR-035): a node that joins holds no data until a snapshot brings
+    /// it, with the segments of the indexes, and a build before it would embed every document
+    /// again. A backend without ranges holds every key.
+    fn holds_data_in(&mut self, start: &[u8], end: &[u8]) -> bool {
+        let _ = (start, end);
+        true
+    }
     /// The ranges as this node's router knows them (018 FR-004, FR-006); none by default.
     fn route_entries(&mut self) -> Result<Vec<teseladb_router::table::RouteEntry>, CommandError> {
         Ok(Vec::new())

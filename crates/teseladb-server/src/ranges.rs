@@ -653,6 +653,19 @@ impl Replicas {
         self.held.remove(&g);
     }
 
+    /// Tells the node which replicas of this core that waited for the data of a snapshot hold it
+    /// now (026 FR-035): their snapshot was ingested, or they applied an entry of their log. The
+    /// segments of the search indexes that came with the snapshot were taken before.
+    pub fn note_data(&self, core: &MultiRaftCore<CoreSm>) {
+        let hosting = &self.hosting.0;
+        let awaiting = hosting.awaiting();
+        for g in awaiting.iter().filter(|g| self.open.contains(g)) {
+            if core.state_machine(*g).is_some_and(|sm| !sm.needs_snapshot()) {
+                hosting.has_data(*g);
+            }
+        }
+    }
+
     /// The replicas of range `g` this node knows of.
     pub fn nodes(&self, g: GroupId) -> Vec<NodeId> {
         self.descs.get(&g).map(RangeDesc::nodes).unwrap_or_default()
@@ -748,6 +761,8 @@ impl Replicas {
             if core.store().group(d.group).is_none_or(|log| log.snapshot_index == 0) {
                 sm.expect_snapshot();
             }
+            // Until its data comes, the node builds no search index over it (026 FR-035).
+            let waits_data = sm.needs_snapshot();
             let (start, end) = (sm.bounds().0.to_vec(), sm.bounds().1.to_vec());
             let born = sm.born();
             let role = |r: ReplicaRole| d.replicas.iter().filter(move |(_, x)| *x == r);
@@ -765,6 +780,9 @@ impl Replicas {
             };
             if created.is_err() {
                 break;
+            }
+            if waits_data {
+                self.hosting.0.await_data(d.group);
             }
             self.hosting.0.add(d.group, self.core);
             match born {
@@ -2490,6 +2508,10 @@ mod tests {
         assert!(o.r.is_open(born), "created after {PARENT_CORE_WAIT:?} with nothing of its own");
         let sm = o.core.state_machine(born).and_then(CoreSm::range).expect("created");
         assert!(sm.needs_snapshot(), "it waits for its leader's snapshot");
+        // The node holds it without its data: no search index is built over it (026 FR-035).
+        assert!(hosting.holds(born, o.r.core()) && !hosting.holds_data(born));
+        o.r.note_data(&o.core);
+        assert!(!hosting.holds_data(born), "still waiting");
     }
 
     /// The other half of the case above: the core whose replica of the parent applies the cut
@@ -2536,6 +2558,7 @@ mod tests {
         let sm = o.core.state_machine(born).and_then(CoreSm::range).expect("opened");
         assert!(sm.from_split(), "with the keys the cut wrote");
         assert!(!sm.needs_snapshot());
+        assert!(hosting.holds_data(born), "its data is here (026 FR-035)");
         // The `Relocate` of the move Group 0 completed: it stops here, to be handed over.
         let relocate = teseladb_range::command::Command::Relocate { core: 1, intent: 1 }.encode();
         let zero = teseladb_hlc::Hlc { physical: 0, logical: 0 };
