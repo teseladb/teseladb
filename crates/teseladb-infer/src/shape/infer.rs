@@ -1,6 +1,8 @@
 // Origin: 4a6e3a07afb6718a40c4775b945340cd5aae24f3b27eec96abe29574359e8e85
 // Origin: 485e77d64fc52b548eb81e5e355d3d75a5bf65af9dec18236c33eeb2beba15f0
-//! Inference over a graph (026 FR-120), from the format's shape inference implementation.
+// Origin: 332412d484f1b159f9e2019083e447f6348f344ac11b0129785e019699b8b24c
+//! Inference over a graph (026 FR-120), from the format's shape inference implementation and the runtime's
+//! `Graph::InferAndVerifyTypeMatch`.
 //!
 //! [`infer_model`] walks the nodes of the main graph in their order. Each node gets its schema for its opset, and the
 //! schema's inference function reads the types of its inputs, the data of those that are weights or `Constant`
@@ -8,6 +10,11 @@
 //! writes is checked against the type the file declares for the value (element type, rank and each fixed size must
 //! agree) and merged into it: a fixed size fills a declared name or an unknown size, a name fills an unknown size.
 //! A node whose operator has a data propagation function then propagates the data of shapes to its outputs.
+//!
+//! The element type of each output is the runtime's, which comes before what the operator's function writes: an
+//! output whose type parameter an input bound (`T` of `Abs`, `T8` of `QLinearConcat`) takes that input's type; one
+//! whose constraint allows a single type (`T` of `QEmbedLayerNormalization`, float) takes it; any other keeps the
+//! type the function wrote. A node of an operator with no inference function gets its output types this way too.
 //!
 //! The subgraphs of `If`, `Loop` and `Scan` are inferred when their node's function asks: their inputs take the
 //! types the node gives, they read the values of the graphs around them by name, and their outputs go back to the
@@ -25,7 +32,7 @@ use super::data_propagation::{DataPropagationContext, ShapeData};
 use super::symbolic::fail;
 use super::{ConstData, GraphInferencer, InferenceContext, InferenceFailure, TypeInfo};
 use crate::model::{AttrValue, Attribute, Graph, Model, Node, TensorValue, ValueType, Weight};
-use crate::schema;
+use crate::schema::{self, OpSchema};
 use crate::tensor::{DataType, Dim, SymbolicShape};
 
 /// Operator of a constant node.
@@ -215,23 +222,31 @@ impl<'a, 'd> Engine<'a, 'd> {
         let outputs = names(graph, &node.outputs)?;
         let input_types: Vec<Option<TypeInfo>> =
             inputs.iter().map(|n| n.and_then(|n| scope.types.get(n).cloned())).collect();
-        if let Some(infer) = registered.inference {
-            let data = inputs.iter().map(|n| n.and_then(|n| scope.data.get(n).cloned())).collect();
-            let symbolic =
-                inputs.iter().map(|n| n.and_then(|n| self.symbolic.get(n).cloned())).collect();
-            let mut subgraphs = Subgraphs { engine: self, outer: &scope.types };
-            let mut ctx = InferenceContext::new(node, input_types, data, symbolic, &mut subgraphs)
-                .with_names(inputs.clone());
-            infer(&mut ctx).map_err(|e| InferenceError::node(node, e.0))?;
-            for (name, inferred) in outputs.iter().zip(ctx.into_outputs()) {
-                let Some(name) = name else { continue };
-                if inferred == TypeInfo::default() {
-                    continue;
-                }
-                let slot = scope.types.entry((*name).to_string()).or_default();
-                check(&inferred, slot).map_err(|e| InferenceError::node(node, e.0))?;
-                merge(&inferred, slot);
+        let bound = bound_types(schema, &input_types);
+        let written = match registered.inference {
+            Some(infer) => {
+                let data =
+                    inputs.iter().map(|n| n.and_then(|n| scope.data.get(n).cloned())).collect();
+                let symbolic =
+                    inputs.iter().map(|n| n.and_then(|n| self.symbolic.get(n).cloned())).collect();
+                let mut subgraphs = Subgraphs { engine: self, outer: &scope.types };
+                let mut ctx =
+                    InferenceContext::new(node, input_types, data, symbolic, &mut subgraphs)
+                        .with_names(inputs.clone());
+                infer(&mut ctx).map_err(|e| InferenceError::node(node, e.0))?;
+                ctx.into_outputs()
             }
+            None => vec![TypeInfo::default(); outputs.len()],
+        };
+        for (i, (name, mut inferred)) in outputs.iter().zip(written).enumerate() {
+            let Some(name) = name else { continue };
+            inferred.elem = output_elem(schema, &bound, i).or(inferred.elem);
+            if inferred == TypeInfo::default() {
+                continue;
+            }
+            let slot = scope.types.entry((*name).to_string()).or_default();
+            check(&inferred, slot).map_err(|e| InferenceError::node(node, e.0))?;
+            merge(&inferred, slot);
         }
         if node.domain.is_empty()
             && node.op_type == CONSTANT
@@ -309,6 +324,43 @@ impl<'a, 'd> Engine<'a, 'd> {
             }
         }
         Ok(())
+    }
+}
+
+/// The element type each type parameter of a schema takes from the node's inputs, as the runtime binds them before
+/// it infers a node (`Graph::InferAndVerifyTypeMatch`): an input whose formal parameter is homogeneous binds its
+/// parameter to its type; the first binding stands. An input past the last formal one belongs to that one.
+fn bound_types(schema: &OpSchema, inputs: &[Option<TypeInfo>]) -> BTreeMap<&'static str, DataType> {
+    let mut bound = BTreeMap::new();
+    let Some(last) = schema.inputs.len().checked_sub(1) else { return bound };
+    for (k, input) in inputs.iter().enumerate() {
+        let formal = &schema.inputs[k.min(last)];
+        let Some(elem) = input.as_ref().and_then(|t| t.elem) else { continue };
+        if formal.homogeneous {
+            bound.entry(formal.type_str).or_insert(elem);
+        }
+    }
+    bound
+}
+
+/// The element type the runtime gives output `i` of a node before what the operator's inference writes: the type an
+/// input bound to the output's parameter when the output is homogeneous, or else the one type its constraint allows.
+/// `None` leaves the type the inference wrote.
+fn output_elem(
+    schema: &OpSchema,
+    bound: &BTreeMap<&'static str, DataType>,
+    i: usize,
+) -> Option<DataType> {
+    let last = schema.outputs.len().checked_sub(1)?;
+    let formal = &schema.outputs[i.min(last)];
+    if formal.homogeneous
+        && let Some(&elem) = bound.get(formal.type_str)
+    {
+        return Some(elem);
+    }
+    match schema.allowed_types(formal) {
+        [only] => DataType::from_type_string(only),
+        _ => None,
     }
 }
 
