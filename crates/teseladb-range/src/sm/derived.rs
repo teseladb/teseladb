@@ -431,6 +431,64 @@ impl RangeSm {
         Ok(Some(Delivery { delivered, ..d.clone() }))
     }
 
+    /// The passages the stored derived writes of version `version` of `document` give `index`,
+    /// running the I/O the read needs on `disk` (026 FR-071): what an indexer that lost the
+    /// passages it kept, in a restart, links again. A copy gives those of the version it names, a
+    /// «no vector» order or terms none; `None` while the version waits for its order or once
+    /// nothing of it is stored.
+    ///
+    /// # Errors
+    ///
+    /// The LSM failed, or a stored value is not one an order writes.
+    pub fn stored_passages_reading(
+        &self,
+        index: u64,
+        document: &[u8],
+        version: Hlc,
+        disk: &mut dyn teseladb_raftlog::Disk,
+    ) -> Result<Option<Vec<Passage>>, DerivedReadError> {
+        /// Copies a read follows at most: a copy names a version with its own vectors, and one
+        /// more hop covers a copy of a copy the leader proposed before the first one applied.
+        const MAX_HOPS: usize = 4;
+        let waits = |v: Hlc| {
+            self.derived
+                .pending
+                .get(&index)
+                .is_some_and(|p| p.contains_key(&(v, document.to_vec())))
+        };
+        let mut wait = |lsm: &RefCell<Lsm>| {
+            lsm.borrow_mut().run_io(disk, teseladb_types::Nanos::ZERO);
+            true
+        };
+        let mut at = version;
+        for _ in 0..MAX_HOPS {
+            if waits(at) {
+                return Ok(None);
+            }
+            let key = |o| KeyBuilder::derived(index, document, at, o).as_bytes().to_vec();
+            let span = (key(0), key(u32::MAX));
+            let pairs = scan_local(&self.lsm, span, &mut wait)
+                .map_err(DerivedReadError::Lsm)?
+                .unwrap_or_default();
+            let Some((first_key, first)) = pairs.first() else { return Ok(None) };
+            match first.get(1).copied() {
+                Some(CONTENT_PASSAGES) => {
+                    let passages = pairs.iter().map(|(k, v)| passage_of(k, v));
+                    return passages.collect::<Result<Vec<_>, _>>().map(Some);
+                }
+                Some(CONTENT_COPY) => {
+                    at = first
+                        .get(2..)
+                        .and_then(decode_hlc)
+                        .ok_or_else(|| DerivedReadError::Stored(first_key.clone()))?;
+                }
+                Some(CONTENT_NONE | CONTENT_TERMS) => return Ok(Some(Vec::new())),
+                _ => return Err(DerivedReadError::Stored(first_key.clone())),
+            }
+        }
+        Ok(None)
+    }
+
     /// `DerivedWrite` (026 FR-065): applies the order of `body` by the rules of the contract.
     pub(super) fn apply_derived(
         &mut self,

@@ -169,6 +169,31 @@ impl VectorIndexer {
         }
     }
 
+    /// The documents marked as waiting for room whose passages the indexer no longer keeps, once
+    /// the index has room (026 FR-071): a restart drops the passages it kept, and the host reads
+    /// the stored derived writes of each one's linked version back ([`VectorIndexer::read_back`]).
+    #[must_use]
+    pub fn to_read_back(&self) -> Vec<Vec<u8>> {
+        if !self.retries(self.derived.capping.cap) {
+            return Vec::new();
+        }
+        let capped = &self.derived.capping.capped;
+        let held = self.segments.iter().flat_map(|s| s.docs.iter().filter(|(_, d)| d.held));
+        held.map(|(key, _)| key).filter(|key| !capped.contains_key(*key)).cloned().collect()
+    }
+
+    /// Links document `key` again at `version` with `passages`, which the stored derived writes of
+    /// that version gave, under the tenant's cap; nothing once a later version is linked.
+    pub fn read_back(&mut self, key: Vec<u8>, version: Hlc, passages: Vec<PassageVector>) {
+        if self.derived.linked.get(&key).is_some_and(|l| *l > version) {
+            return;
+        }
+        let doc = self.segment_of(&key).and_then(|s| s.docs.get(&key)).map(|d| d.doc.clone());
+        if let Some(doc) = doc {
+            self.link_version(key, version, doc, Held::Version(passages));
+        }
+    }
+
     /// Whether `doc` has text in an automatic embedding field, so its vectors come from a derived
     /// write.
     fn needs_vectors(&self, doc: &Document) -> bool {

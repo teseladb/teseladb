@@ -590,6 +590,42 @@ fn a_committed_transaction_leaves_its_versions_waiting_at_its_commit_mark() {
     }
 }
 
+/// 026 FR-071: the passages a version's stored derived writes give, which an indexer that lost
+/// what it kept in a restart links again: a copy gives those of its origin, a «no vector» order
+/// none, and a version still waiting for its order nothing yet; also after a restart.
+#[test]
+fn the_stored_passages_of_a_version_read_back() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    r.derived(ts(11), &vectors(b"\x01b", ts(10), &[0, 1], true));
+    // Document c waits at 15: the mark stays below it and the origin of the copy is kept.
+    r.write(b"\x01c", ts(15));
+    r.write(b"\x01b", ts(20));
+    let copy = DerivedWrite {
+        header: header(b"\x01b", ts(20)),
+        first: 0,
+        last: true,
+        retired: 0,
+        content: Content::Copy(ts(10)),
+    };
+    assert_eq!(r.derived(ts(21), &copy), RangeOutput::Applied { ts: ts(21) });
+    r.write(b"\x01d", ts(31));
+    let none = DerivedWrite::no_vector(header(b"\x01d", ts(31)), Reason::Rejected, 0);
+    r.derived(ts(32), &none);
+    let mut r = reopen(r);
+    let read = |r: &mut Replica, doc: &[u8], at: Hlc| {
+        r.sm.stored_passages_reading(INDEX, doc, at, &mut r.disk).unwrap()
+    };
+    let both = Some(vec![passage(0), passage(1)]);
+    assert_eq!(read(&mut r, b"\x01b", ts(10)), both);
+    assert_eq!(read(&mut r, b"\x01b", ts(20)), both, "a copy gives its origin's passages");
+    assert_eq!(read(&mut r, b"\x01c", ts(15)), None, "still waiting for its order");
+    assert_eq!(read(&mut r, b"\x01d", ts(31)), Some(vec![]), "no vector");
+    // Once the mark passes 20 the origin's derived writes retire: the copy gives nothing.
+    r.derived(ts(33), &vectors(b"\x01c", ts(15), &[0], true));
+    assert_eq!(read(&mut r, b"\x01b", ts(20)), None);
+}
+
 /// Counts the live bytes of `spans` in `r`'s LSM as the leader does before a split.
 fn count(r: &mut Replica, spans: Vec<(Vec<u8>, Vec<u8>)>) -> u64 {
     let mut scan = crate::local_keys::LiveScan::over(&r.lsm, spans);

@@ -221,3 +221,29 @@ fn the_tenant_cap_holds_for_derived_vectors_and_room_takes_them_again() {
     assert!(finds(&ix, 2, "dos"));
     assert_eq!(ix.take_tally().passages_dropped, 0);
 }
+
+/// 026 FR-071: a document the cap left passages of out stays marked across a restart, which drops
+/// the passages the indexer kept; once the index has room the host reads its stored derived writes
+/// back and the indexer links them, as it would have from memory.
+#[test]
+fn a_held_document_takes_its_stored_passages_again_after_a_restart() {
+    let mut ix = VectorIndexer::new(auto_definition());
+    ix.set_passage_cap(Some(1));
+    ix.apply_versions([body_at(1, v(10), "uno"), body_at(2, v(11), "dos")]);
+    ix.apply_derived([vectors_of(1, v(10), "uno"), vectors_of(2, v(11), "dos")]);
+    assert!(ix.to_read_back().is_empty(), "no room and the passages still in memory");
+    let mut ix = VectorIndexer::load(auto_definition(), &ix.dump(v(12))).expect("loads");
+    ix.set_passage_cap(Some(1));
+    assert_eq!(ix.held_documents(), 1);
+    assert!(ix.to_read_back().is_empty(), "no room yet");
+    ix.set_passage_cap(None);
+    assert_eq!(ix.to_read_back(), vec![vec![2]], "room: document 2 needs its stored passages");
+    let DerivedContent::Passages(stored) = vectors_of(2, v(11), "dos").content else {
+        unreachable!()
+    };
+    ix.read_back(vec![2], v(11), stored);
+    assert_eq!(ix.held_documents(), 0);
+    assert_eq!(ix.passages_indexed(), 2);
+    assert!(finds(&ix, 2, "dos"));
+    assert!(ix.to_read_back().is_empty());
+}
