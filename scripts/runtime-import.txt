@@ -60,8 +60,10 @@ crates/teseladb-infer/src/schema/standard/tensor/inference.rs
 crates/teseladb-infer/src/schema/standard/tensor/mod.rs
 crates/teseladb-infer/src/schema/standard/tensor/schemas.rs
 crates/teseladb-infer/src/schema/tests.rs
+crates/teseladb-infer/src/shape/bodies.rs
 crates/teseladb-infer/src/shape/contrib_tests.rs
 crates/teseladb-infer/src/shape/data_propagation.rs
+crates/teseladb-infer/src/shape/function_tests.rs
 crates/teseladb-infer/src/shape/infer.rs
 crates/teseladb-infer/src/shape/mod.rs
 crates/teseladb-infer/src/shape/parser/mod.rs
