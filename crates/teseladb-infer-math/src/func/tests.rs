@@ -411,7 +411,7 @@ fn eltwise_rejects_short_buffers() {
     assert!(super::exp(FloatKernel::scalar(), &[1.0; 4], &mut out).is_err());
 }
 
-fn check_transpose<T: Copy + PartialEq + std::fmt::Debug>(make: fn(usize) -> T) {
+fn check_transpose<T: super::TransposeElement + PartialEq + std::fmt::Debug>(make: fn(usize) -> T) {
     for m in sides() {
         for n in sides() {
             let input: Vec<T> = (0..m * n).map(make).collect();
@@ -435,6 +435,10 @@ fn transpose_every_type_and_shape() {
     check_transpose::<u8>(|i| (i % 251) as u8);
     check_transpose::<f32>(|i| i as f32);
     check_transpose::<i8>(|i| (i % 127) as i8);
+    check_transpose::<i16>(|i| -(i as i16));
+    check_transpose::<i32>(|i| -(i as i32));
+    // A NaN with a payload keeps its bits: the blocks move bytes, never values.
+    check_transpose::<u32>(|i| 0x7fa0_0000 | i as u32);
 }
 
 #[test]

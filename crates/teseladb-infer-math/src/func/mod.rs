@@ -34,6 +34,7 @@ mod tests_cast;
 
 use crate::platform::FloatKernel;
 use lanes::{Lanes, Portable4};
+pub use transpose::TransposeElement;
 #[cfg(target_arch = "x86_64")]
 use wide::Wide;
 
@@ -424,7 +425,7 @@ pub fn rotary_one_row_reference(
 }
 
 /// The transpose of the `m` by `n` matrix `input` (row after row) into `output` (`n` rows of `m`).
-pub fn transpose<T: Copy>(
+pub fn transpose<T: TransposeElement>(
     input: &[T],
     output: &mut [T],
     m: usize,
