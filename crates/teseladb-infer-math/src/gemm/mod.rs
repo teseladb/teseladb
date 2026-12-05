@@ -13,8 +13,10 @@
 //! 12 rows. When `B` is small in one direction the slices grow in the other, so that the panels keep their size. A
 //! product without `K` only multiplies `C` by `beta`. An `f32` `B` can be packed once ([`PackedB`]) and used by many
 //! products. The original splits a large product among threads; here a product runs on the thread that calls it, and
-//! the executor's parallel trait (T280) splits the work above it. The original's special paths for one row (`M = 1`)
-//! are not taken: the same kernels run those products.
+//! the executor's parallel trait (T280) splits the work above it. A product of one row takes the original's kernels
+//! of one row where it has them, without packing `B` ([`single_row`]); a transposed `B` is packed with the block
+//! copies of the instruction set where the original has them. [`PackedB`] packs with the portable copy, which gives
+//! the same panels.
 
 use std::fmt;
 use std::ops::{Add, Mul, Sub};
@@ -23,6 +25,7 @@ use crate::platform::FloatKernel;
 
 mod kernels;
 mod pack;
+mod single_row;
 #[cfg(test)]
 mod tests;
 
@@ -221,6 +224,9 @@ impl<T: Element> Gemm<'_, T> {
             pack::multiply_beta(c, m, n, ldc, self.beta);
             return Ok(());
         }
+        if single_row::run(self, kernel, c, ldc) {
+            return Ok(());
+        }
         // Grow the slice of columns when K is small, or the slice of rows when N is small, but not the rows when the
         // buffer of a transposed A holds them.
         let (mut stride_n, mut stride_k) = (T::STRIDE_N, T::STRIDE_K);
@@ -259,7 +265,8 @@ impl<T: Element> Gemm<'_, T> {
                         );
                     }
                     Transpose::Yes => {
-                        pack::transpose_pack_b(
+                        <T as kernels::KernelElement>::transpose_pack_b(
+                            kernel.choice(),
                             &mut panels,
                             &self.b[k0 + n0 * self.ldb..],
                             self.ldb,

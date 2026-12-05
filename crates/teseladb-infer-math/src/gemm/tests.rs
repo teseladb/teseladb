@@ -17,8 +17,9 @@
 //! step (`alpha` and `beta`) on the two sides: on strided matrices, every transposition, every `alpha` and `beta`, and
 //! matrices that do not fit in one block. Under Miri every list keeps its smallest shapes.
 
-use super::{Element, Gemm, GemmError, PackedB, PackedGemm, Transpose};
-use crate::platform::FloatKernel;
+use super::kernels::{KernelElement, SingleRowKernel};
+use super::{Element, Gemm, GemmError, PackedB, PackedGemm, Transpose, pack, single_row};
+use crate::platform::{FloatChoice, FloatKernel};
 
 const MIRI: bool = cfg!(miri);
 
@@ -518,4 +519,162 @@ fn a_packed_b_refuses_an_a_of_another_k() {
         PackedGemm { lda: 2, ..p }.run(FloatKernel::scalar(), &mut c, 2),
         Err(GemmError::LeadingDimension)
     );
+}
+
+/// The path of the original for a product of one row, by kernel: the AVX kernels of one row on x86_64 from AVX up,
+/// the NEON vector kernel on aarch64 when `B` is not transposed, the kernels of many rows otherwise.
+fn expected_single_row(kernel: FloatKernel, tb: Transpose) -> SingleRowKernel {
+    match (kernel.choice(), tb) {
+        #[cfg(target_arch = "x86_64")]
+        (FloatChoice::Avx | FloatChoice::Fma3 | FloatChoice::Avx512F, Transpose::No) => {
+            SingleRowKernel::AvxM1
+        }
+        #[cfg(target_arch = "x86_64")]
+        (FloatChoice::Avx | FloatChoice::Fma3 | FloatChoice::Avx512F, Transpose::Yes) => {
+            SingleRowKernel::AvxM1TransposeB
+        }
+        #[cfg(target_arch = "aarch64")]
+        (FloatChoice::Neon, Transpose::No) => SingleRowKernel::NeonGemv,
+        _ => SingleRowKernel::None,
+    }
+}
+
+#[test]
+fn a_product_of_one_row_takes_the_path_of_the_original() {
+    let a = [1.0f32; 64];
+    let b = [1.0f32; 64];
+    for kernel in FloatKernel::available() {
+        for tb in [Transpose::No, Transpose::Yes] {
+            let g = gemm_of((Transpose::No, tb), [1, 4, 4], (1.0f32, 0.0), (&a, 4), (&b, 4));
+            assert_eq!(single_row::path(&g, kernel, 4), expected_single_row(kernel, tb));
+            let g1 = Gemm { beta: 1.0, ..g };
+            assert_eq!(single_row::path(&g1, kernel, 4), expected_single_row(kernel, tb));
+            // Another alpha or beta, or a transposed A, takes the kernels of many rows.
+            for other in [Gemm { alpha: 0.5, ..g }, Gemm { beta: 0.5, ..g }] {
+                assert_eq!(single_row::path(&other, kernel, 4), SingleRowKernel::None);
+            }
+            let ta = Gemm { trans_a: Transpose::Yes, ..g };
+            assert_eq!(single_row::path(&ta, kernel, 4), SingleRowKernel::None);
+            // `f64` has no path of one row in the original.
+            let (a64, b64) = ([1.0f64; 16], [1.0f64; 16]);
+            let g64 = gemm_of((Transpose::No, tb), [1, 4, 4], (1.0f64, 0.0), (&a64, 4), (&b64, 4));
+            assert_eq!(single_row::path(&g64, kernel, 4), SingleRowKernel::None);
+        }
+        // One column with contiguous B and C: the same kernels on x86_64, with A and B swapped and A's
+        // transposition flipped; never on aarch64.
+        for ta in [Transpose::No, Transpose::Yes] {
+            let g = gemm_of((ta, Transpose::No), [4, 1, 4], (1.0f32, 1.0), (&a, 4), (&b, 1));
+            let flipped = match ta {
+                Transpose::No => Transpose::Yes,
+                Transpose::Yes => Transpose::No,
+            };
+            let want = if cfg!(target_arch = "aarch64") {
+                SingleRowKernel::None
+            } else {
+                expected_single_row(kernel, flipped)
+            };
+            assert_eq!(single_row::path(&g, kernel, 1), want);
+            assert_eq!(single_row::path(&g, kernel, 2), SingleRowKernel::None);
+        }
+    }
+}
+
+/// A product of one row (or one column) against the scalar kernel within [`bound`], with the leading dimensions
+/// given, and `C` full of NaN when `beta` is 0: the original's paths of one row never read `C` then.
+fn single_row_case(
+    (ta, tb): (Transpose, Transpose),
+    [m, n, k]: [usize; 3],
+    beta: f32,
+    (lda, ldb, ldc): (usize, usize, usize),
+) {
+    let (a_rows, b_rows) =
+        (if ta == Transpose::Yes { k } else { m }, if tb == Transpose::Yes { n } else { k });
+    let a: Vec<f32> = fractions(a_rows * lda, 7 + (m * 13 + k) as u64);
+    let b: Vec<f32> = fractions(b_rows * ldb, 8 + (n * 11 + k) as u64);
+    let c0: Vec<f32> =
+        if beta == 0.0 { vec![f32::NAN; m * ldc] } else { fractions(m * ldc, 9 + n as u64) };
+    let g = gemm_of((ta, tb), [m, n, k], (1.0, beta), (&a, lda), (&b, ldb));
+    let mut scalar = c0.clone();
+    g.run(FloatKernel::scalar(), &mut scalar, ldc).expect("a valid product");
+    for kernel in FloatKernel::available() {
+        let mut c = c0.clone();
+        g.run(kernel, &mut c, ldc).expect("a valid product");
+        for row in 0..m {
+            for col in 0..n {
+                let i = row * ldc + col;
+                let start = if beta == 0.0 { 0.0 } else { c0[i] };
+                let diff = (f64::from(c[i]) - f64::from(scalar[i])).abs();
+                let limit = bound(&g, start, row, col);
+                assert!(
+                    diff <= limit,
+                    "kernel {} {ta:?}/{tb:?} M{m} N{n} K{k} beta {beta} at ({row}, {col}): {:?} against {:?}",
+                    kernel.name(),
+                    c[i],
+                    scalar[i]
+                );
+            }
+            for col in n..ldc {
+                let i = row * ldc + col;
+                assert!(
+                    c[i].to_bits() == c0[i].to_bits(),
+                    "kernel {} wrote past row {row}",
+                    kernel.name()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn products_of_one_row_or_one_column_are_within_the_tolerance_of_the_scalar_one() {
+    let sizes: &[usize] = if MIRI {
+        &[1, 3, 9, 17]
+    } else {
+        &[1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 24, 31, 33, 63, 64, 65, 100, 129, 300]
+    };
+    let depths: &[usize] = if MIRI { &[1, 6] } else { &[1, 2, 3, 4, 5, 7, 8, 9, 17, 33, 257] };
+    for &n in sizes {
+        for &k in depths {
+            for beta in [0.0, 1.0] {
+                for t in [Transpose::No, Transpose::Yes] {
+                    // One row: tight and strided leading dimensions.
+                    let ldb = if t == Transpose::Yes { k } else { n };
+                    single_row_case((Transpose::No, t), [1, n, k], beta, (k, ldb, n));
+                    single_row_case((Transpose::No, t), [1, n, k], beta, (k, ldb + 3, n + 2));
+                    // One column, `B` and `C` contiguous: `n` is the rows of A here.
+                    let lda = if t == Transpose::Yes { n } else { k };
+                    single_row_case((t, Transpose::No), [n, 1, k], beta, (lda, 1, 1));
+                    single_row_case((t, Transpose::No), [n, 1, k], beta, (lda + 1, 1, 1));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_transposed_panels_of_each_kernel_match_the_portable_copy() {
+    let cols_list: &[usize] = if MIRI { &[5, 16, 33] } else { &[1, 4, 15, 16, 17, 32, 33, 48, 70] };
+    let rows_list: &[usize] = if MIRI { &[3, 9] } else { &[1, 2, 3, 4, 5, 8, 13, 128] };
+    for &cols in cols_list {
+        for &rows in rows_list {
+            let ldb = rows + 2;
+            let b: Vec<f32> = fractions(cols * ldb, (cols * 3 + rows) as u64);
+            let len = pack::packed_len::<f32>(cols, rows);
+            let mut want = vec![f32::NAN; len + 5];
+            pack::transpose_pack_b(&mut want, &b, ldb, cols, rows);
+            for kernel in FloatKernel::available() {
+                let mut got = vec![f32::NAN; len + 5];
+                <f32 as KernelElement>::transpose_pack_b(
+                    kernel.choice(),
+                    &mut got,
+                    &b,
+                    ldb,
+                    cols,
+                    rows,
+                );
+                let same = got.iter().zip(&want).all(|(x, y)| x.to_bits() == y.to_bits());
+                assert!(same, "kernel {} cols {cols} rows {rows}", kernel.name());
+            }
+        }
+    }
 }
