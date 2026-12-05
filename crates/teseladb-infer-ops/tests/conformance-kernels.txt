@@ -84,6 +84,10 @@ ThresholdedRelu
 
 # The shape and layout operators (tensor/layout, T244).
 BitCast
+Cast
+# CastLike has no kernel: the graph expands each CastLike node into its body, a Cast, so its cases run the kernel of
+# Cast.
+CastLike
 Concat
 ConstantOfShape
 Dropout

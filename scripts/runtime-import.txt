@@ -138,6 +138,8 @@ crates/teseladb-infer-ops/src/math/unary/mod.rs
 crates/teseladb-infer-ops/src/math/unary/tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/bit_cast.rs
 crates/teseladb-infer-ops/src/tensor/layout/bit_cast_tests.rs
+crates/teseladb-infer-ops/src/tensor/layout/cast.rs
+crates/teseladb-infer-ops/src/tensor/layout/cast_tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/concat_split.rs
 crates/teseladb-infer-ops/src/tensor/layout/concat_split_tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/constant_of_shape.rs
