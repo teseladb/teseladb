@@ -72,6 +72,9 @@ const ARCHIVE: u8 = 0x10;
 /// big-endian `u64`, written by each entry that changes them. A range without it takes the number
 /// its counts' local key carries; an earlier binary does not read it.
 const INTENTS: u8 = 0x11;
+/// Local keys of the embedding mark of each search index of levels 2 and 3 (026 FR-044):
+/// `00 · range · 12 · index`, with the mark in its 12 bytes.
+const EMBED_MARK: u8 = 0x12;
 /// The mark of a range nothing was written to.
 const ZERO: Hlc = Hlc { physical: 0, logical: 0 };
 /// The newest mark: reads of local keys see their last version.
@@ -126,6 +129,18 @@ pub fn dedup_key(range: GroupId, lsid: u128, txn_number: i64, stmt_id: u32) -> V
     k.extend_from_slice(&((txn_number as u64) ^ (1 << 63)).to_be_bytes());
     k.extend_from_slice(&stmt_id.to_be_bytes());
     k
+}
+
+/// Local key of the embedding mark of search index `index` in range `range` (026 FR-044).
+pub fn embed_mark_key(range: GroupId, index: u64) -> Vec<u8> {
+    let mut k = local_key(range, EMBED_MARK);
+    k.extend_from_slice(&index.to_be_bytes());
+    k
+}
+
+/// The interval of range `range`'s embedding marks, one per search index.
+pub fn embed_mark_interval(range: GroupId) -> (Vec<u8>, Vec<u8>) {
+    (local_key(range, EMBED_MARK), local_key(range, EMBED_MARK + 1))
 }
 
 /// The interval of range `range`'s idempotence records.
@@ -188,7 +203,8 @@ pub(crate) fn encode_hlc(ts: Hlc) -> [u8; 12] {
     b
 }
 
-fn decode_hlc(b: &[u8]) -> Option<Hlc> {
+/// The mark of 12 stored bytes; `None` for any other length.
+pub(crate) fn decode_hlc(b: &[u8]) -> Option<Hlc> {
     let physical = u64::from_be_bytes(b.get(..8)?.try_into().ok()?);
     let logical = u32::from_be_bytes(b.get(8..12)?.try_into().ok()?);
     (b.len() == 12).then_some(Hlc { physical, logical })

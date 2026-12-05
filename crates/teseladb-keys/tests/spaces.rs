@@ -61,6 +61,7 @@ fn every_space_is_built_and_taken_apart() {
     for bad in [
         &[][..],
         &[0x05],
+        &[0x06],
         &[space::DATA, 0, 0],
         &[space::SYSTEM, 1],
         &[space::META, 3],
@@ -329,6 +330,66 @@ fn an_interval_of_one_collection_names_the_interval_of_its_documents() {
     assert_eq!(prefix, KeyBuilder::index_prefix(1, 7, 0).as_bytes());
     assert_eq!(space::documents_prefix(index.as_bytes()), None);
     assert_eq!(space::documents_prefix(local.as_bytes()), None);
+}
+
+/// 026 FR-066: the derived writes of a search index are in their own space, past the data of the
+/// collections, ordered by the index and then as the documents' keys, so that the interval of a
+/// range's documents gives the interval of their derived writes and a split cuts both at one key.
+#[test]
+fn derived_writes_sort_as_their_documents_past_the_data() {
+    use teseladb_keys::space::{DERIVED, DerivedKey, derived_span};
+    let doc = |id: i32| KeyBuilder::document(1, 7, RawValue::Int32(id)).as_bytes().to_vec();
+    let v = |p: u64| Hlc { physical: p, logical: 0 };
+    let key = KeyBuilder::derived(9, &doc(3), v(5), 2);
+    assert_eq!(key.as_bytes()[0], DERIVED);
+    let parts = DerivedKey::of(key.as_bytes()).unwrap();
+    assert_eq!(parts, DerivedKey { index: 9, document: &doc(3), version: v(5), ordinal: 2 });
+    assert_eq!(
+        KeyParts::of(key.as_bytes()).unwrap(),
+        KeyParts::Derived { index: 9, rest: &key.as_bytes()[9..] }
+    );
+    // Past every collection, transaction, system table and meta-range.
+    let meta = KeyBuilder::meta(2, b"\xff");
+    assert!(key > meta && key.as_bytes() > KeyBuilder::collection_end(u32::MAX, 7).as_bytes());
+
+    // Within an index: by document as the data sorts, then version, then ordinal.
+    let mut ids: Vec<i32> = vec![-40, 3, 900, 7, 0, 12_000];
+    let mut keys = Vec::new();
+    for id in &ids {
+        for (p, ord) in [(9, 0), (5, 1), (5, 0)] {
+            keys.push((doc(*id), p, ord, KeyBuilder::derived(9, &doc(*id), v(p), ord)));
+        }
+    }
+    keys.sort_by(|a, b| a.3.cmp(&b.3));
+    ids.sort_by_key(|id| doc(*id));
+    let order: Vec<(Vec<u8>, u64, u32)> = keys.iter().map(|k| (k.0.clone(), k.1, k.2)).collect();
+    let want: Vec<(Vec<u8>, u64, u32)> =
+        ids.iter().flat_map(|id| [(doc(*id), 5, 0), (doc(*id), 5, 1), (doc(*id), 9, 0)]).collect();
+    assert_eq!(order, want);
+
+    // A range's documents [start, end) give the interval of their derived writes for each index:
+    // a split at one document cuts both at that document.
+    let (start, end) = (doc(3), doc(900));
+    let (lo, hi) = derived_span(9, &start, &end);
+    for (d, _, _, k) in &keys {
+        let inside = *d >= start && *d < end;
+        assert_eq!(inside, k.as_bytes() >= lo.as_slice() && k.as_bytes() < hi.as_slice(), "{d:?}");
+    }
+    // Without an end, the rest of the index; other indexes stay out.
+    let (lo, hi) = derived_span(9, &start, &[]);
+    assert!(KeyBuilder::derived(9, &doc(12_000), v(1), 0).as_bytes() < hi.as_slice());
+    assert!(KeyBuilder::derived(10, &doc(-40), v(1), 0).as_bytes() >= hi.as_slice());
+    assert!(KeyBuilder::derived(8, &doc(12_000), v(1), 0).as_bytes() < lo.as_slice());
+    let (lo, hi) = derived_span(u64::MAX, &[], &[]);
+    assert!(KeyBuilder::derived(u64::MAX, &doc(1), v(1), 0).as_bytes() >= lo.as_slice());
+    assert_eq!(hi, vec![DERIVED + 1]);
+    // Every derived write of an index, and keys too short to be one.
+    let (lo, hi) = space::derived_index_interval(9);
+    assert!(keys.iter().all(|k| k.3.as_bytes() >= lo.as_slice() && k.3.as_bytes() < hi.as_slice()));
+    for bad in [&[DERIVED][..], &key.as_bytes()[..20], &doc(3)] {
+        assert!(DerivedKey::of(bad).is_none(), "{bad:?}");
+    }
+    assert!(KeyParts::of(&[DERIVED, 0, 0]).is_err());
 }
 
 /// The document beside an index entry (010 FR-034): the entry's key gives the collection, or
