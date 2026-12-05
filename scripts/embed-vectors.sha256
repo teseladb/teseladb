@@ -1,0 +1,7 @@
+# Pinned test data of the level-1 embeddings (026 T063, T075, FR-019, FR-026, SC-002, SC-003). One line per entry:
+# its SHA-256 and its name. A path is a file of the repository; `vectors/<record>` is the SHA-256 of the float32
+# vectors that crates/teseladb-embed/tests/vectors.rs computes for the seeded texts with that tokenizer and its test
+# table, the same with every kernel of the static model (scripts/test-linux.sh and scripts/test-x86_64.sh force each).
+# tokenizer_ids.bin holds the ids that the reference gives 20,000 seeded texts with each tokenizer of the list; it is
+# written by embed/differential/tokenizer/ids_bin.py of the compatibility repository.
+2c1cc1fbdf3c486074ac66097f99f68e27385c980bd9207e6be2259850bc93cb crates/teseladb-embed/tests/data/tokenizer_ids.bin
