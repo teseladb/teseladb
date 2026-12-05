@@ -4,13 +4,14 @@
 //! that mix other types are `Utf8` when all are texts or numbers; otherwise the field has no column and is read
 //! through `_doc`. A field whose values are all subdocuments is a `Struct` of their fields, sampled the same way,
 //! and one whose values are all arrays a `List` of their elements, taken together as the values of one field. A
-//! field with no value that is not null has no type to take and has no column either.
+//! field with no value that is not null has no type to take and has no column either. A field of BSON vectors (binary
+//! subtype 9) is `VECTOR`, a list of Float32 of any length (026 FR-050).
 
 use teseladb_bson::{Document, Value};
 use teseladb_columns::datatypes::{DataType, Field, Fields};
 
 use crate::schema::{Source, SqlSchema};
-use crate::types::{column_type, is_number};
+use crate::types::{VECTOR_SUBTYPE, column_type, is_number, variable_vector_type};
 
 /// What the sample showed of one field.
 #[derive(Debug, Default)]
@@ -42,6 +43,13 @@ impl Seen {
                 elements.iter().for_each(|element| seen.add(element));
             }
             Value::Decimal128(_) => self.decimal = true,
+            // 026 FR-050: a BSON vector is `VECTOR`; its dimensions come from an index or `sqlSetSchema`.
+            Value::Binary { subtype: VECTOR_SUBTYPE, .. } => {
+                let vector = variable_vector_type();
+                if !self.scalars.contains(&vector) {
+                    self.scalars.push(vector);
+                }
+            }
             other => match column_type(other.element_type()) {
                 Some(data_type) if !self.scalars.contains(&data_type) => {
                     self.scalars.push(data_type)

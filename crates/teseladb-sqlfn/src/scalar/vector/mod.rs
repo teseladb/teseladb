@@ -7,6 +7,34 @@
 use std::rc::Rc;
 
 use teseladb_columns::datatypes::{DataType, Field, FieldRef};
+use teseladb_sqlparse::ast::DataType as SqlType;
+use teseladb_sqlplan::common::Result;
+use teseladb_sqlplan::expr::planner::TypePlanner;
+use teseladb_sqlplan::plan_err;
+
+/// The types of SQL the node adds to those of the planner: `VECTOR(n)` and `VECTOR`, in any case, as in
+/// `CAST('[1, 2]' AS VECTOR(2))`.
+#[derive(Debug, Default)]
+pub struct VectorTypePlanner;
+
+impl TypePlanner for VectorTypePlanner {
+    fn plan_type_field(&self, sql_type: &SqlType) -> Result<Option<FieldRef>> {
+        let SqlType::Custom(name, modifiers) = sql_type else { return Ok(None) };
+        let [part] = name.0.as_slice() else { return Ok(None) };
+        if !part.as_ident().value.eq_ignore_ascii_case(VECTOR_TYPE_NAME) {
+            return Ok(None);
+        }
+        let data_type = match modifiers.as_slice() {
+            [] => variable_vector_type(),
+            [n] => match n.trim().parse::<i32>() {
+                Ok(n) if n > 0 => vector_type(n),
+                _ => return plan_err!("the dimensions of VECTOR are a positive number, not {n}"),
+            },
+            _ => return plan_err!("VECTOR takes one number of dimensions, not {modifiers:?}"),
+        };
+        Ok(Some(Rc::new(Field::new("", data_type, true))))
+    }
+}
 
 /// The name of the vector type in SQL.
 pub const VECTOR_TYPE_NAME: &str = "VECTOR";
