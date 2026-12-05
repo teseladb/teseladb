@@ -150,6 +150,14 @@ impl Segments {
         }
     }
 
+    /// The passages the segments hold now (026 FR-071).
+    fn passages_indexed(&self) -> u64 {
+        match self {
+            Segments::Search(ix) => ix.passages_indexed(),
+            Segments::Vector(ix) => ix.passages_indexed(),
+        }
+    }
+
     fn apply(&mut self, newest: BTreeMap<Vec<u8>, Option<Document>>) -> Result<(), CommandError> {
         match self {
             Segments::Search(ix) => ix.apply(newest).map_err(index_error),
@@ -203,6 +211,8 @@ pub struct EmbedIndexState {
     pub models: Vec<String>,
     /// What its jobs embedded on this node since it started serving the index.
     pub tally: EmbedTally,
+    /// The passages its segments held when last given back (026 FR-071).
+    pub passages_indexed: u64,
     /// How far behind the read's mark its segments were when last brought up to date, in ms.
     pub lag_ms: u64,
     /// The documents written since the update before, which that update applied.
@@ -373,11 +383,13 @@ impl SearchIndexes {
             index: built.name.clone(),
             models: Vec::new(),
             tally: EmbedTally::default(),
+            passages_indexed: 0,
             lag_ms: 0,
             lag_documents: 0,
         });
         state.models = models;
         state.tally = state.tally.plus(tally);
+        state.passages_indexed = built.indexer.passages_indexed();
         (state.lag_ms, state.lag_documents) = (built.lag_ms, built.lag_documents);
     }
 
@@ -1553,6 +1565,7 @@ mod tests {
                 texts_clipped: 0,
                 documents_failed: 1,
             },
+            passages_indexed: 2,
             lag_ms: 1_500,
             lag_documents: 2,
         };

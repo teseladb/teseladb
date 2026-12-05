@@ -112,6 +112,8 @@ struct Segment {
     /// The embedded vectors of the documents it took from other segments, one slot per field,
     /// until it is built again: they are not embedded twice (026 FR-035).
     carried: BTreeMap<Vec<u8>, Vec<Option<Vec<f32>>>>,
+    /// The embedded vectors of its live documents, of every automatic embedding field (026 FR-045).
+    vectors: u64,
 }
 
 impl Segment {
@@ -126,7 +128,14 @@ impl Segment {
             graphs,
             stale: false,
             carried: BTreeMap::new(),
+            vectors: 0,
         }
+    }
+
+    /// The embedded vectors of the document linked at `node`, of every automatic embedding field.
+    fn vectors_of(&self, fields: &[Field], node: u32) -> u64 {
+        let linked = |(i, f): (usize, &Field)| f.auto.is_some() && self.linked(i, node).is_some();
+        fields.iter().enumerate().filter(|&field| linked(field)).count() as u64
     }
 
     /// The embedded vector of field `i` of a document of this segment linked at `node`.
@@ -167,11 +176,17 @@ impl Segment {
             stored.node = node as u32;
         }
         self.stale = false;
+        let auto = fields.iter().zip(&self.graphs).filter(|(f, _)| f.auto.is_some());
+        self.vectors = auto.map(|(_, g)| g.hnsw.vectors().iter().flatten().count() as u64).sum();
     }
 
     /// Makes the node of `key`, if any, a tombstone.
-    fn bury(&mut self, key: &[u8]) -> Option<Stored> {
+    fn bury(&mut self, fields: &[Field], key: &[u8]) -> Option<Stored> {
         let old = self.docs.remove(key)?;
+        // A segment that took documents counts its vectors again when it is built.
+        if !self.stale {
+            self.vectors = self.vectors.saturating_sub(self.vectors_of(fields, old.node));
+        }
         self.nodes[old.node as usize] = None;
         self.dead += 1;
         Some(old)
@@ -192,6 +207,7 @@ impl Segment {
                 None => f.vector(&doc),
                 Some(_) => embedded.get_mut(i).and_then(Option::take),
             };
+            self.vectors += u64::from(f.auto.is_some() && v.is_some());
             g.hnsw.push(v);
         }
         self.nodes.push(Some(key.clone()));
@@ -304,6 +320,11 @@ impl VectorIndexer {
     /// What its jobs embedded since the last call, which starts the counts again (026 FR-045).
     pub fn take_tally(&mut self) -> EmbedTally {
         std::mem::take(&mut self.tally)
+    }
+
+    /// The passages its segments hold now: one per embedded field value until `chunking` (026 FR-045, FR-071).
+    pub fn passages_indexed(&self) -> u64 {
+        self.segments.iter().map(|s| s.vectors).sum()
     }
 
     /// Number of segments.
@@ -420,7 +441,7 @@ impl VectorIndexer {
         let mut tally = self.tally;
         for (key, doc) in changes {
             let Some(s) = self.segment_of(&key) else { continue };
-            s.bury(&key);
+            s.bury(&fields, &key);
             let Some(doc) = doc else { continue };
             let mut failed = false;
             for ((f, job), slot) in fields.iter().zip(jobs.iter_mut()).zip(&mut embedded) {

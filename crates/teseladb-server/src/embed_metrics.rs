@@ -219,6 +219,7 @@ pub fn series_of(
                     passages: s.tally.passages,
                     texts_clipped: s.tally.texts_clipped,
                     documents_failed: s.tally.documents_failed,
+                    passages_indexed: s.passages_indexed,
                 },
             })
         })
@@ -330,6 +331,13 @@ fn index_series(out: &mut String, indexes: &[EmbedIndexSeries]) {
         let n = s.metrics.documents_failed;
         let _ = writeln!(out, "{name}{{{l},reason=\"{FAILED_BY_MODEL}\"}} {n}");
     }
+    // What `maxPassagesPerIndex` of 021 `quotas.md` reads: each node that serves the index holds all its passages.
+    let name = "teseladb_embed_passages_indexed";
+    let _ = writeln!(out, "# HELP {name} Passages the index holds now on this node.");
+    let _ = writeln!(out, "# TYPE {name} gauge");
+    for (l, s) in &named {
+        let _ = writeln!(out, "{name}{{{l}}} {}", s.metrics.passages_indexed);
+    }
 }
 
 #[cfg(test)]
@@ -352,6 +360,7 @@ mod tests {
                 passages: 9,
                 texts_clipped: 2,
                 documents_failed: 3,
+                passages_indexed: 8,
             },
         }
     }
@@ -374,6 +383,7 @@ mod tests {
             "teseladb_embed_passages_total counter",
             "teseladb_embed_texts_clipped_total counter",
             "teseladb_embed_documents_failed_total counter",
+            "teseladb_embed_passages_indexed gauge",
             "teseladb_embed_text_seconds histogram",
             "teseladb_embed_query_cache_hits_total counter",
             "teseladb_embed_query_cache_bytes gauge",
@@ -414,6 +424,7 @@ mod tests {
             format!(
                 "teseladb_embed_documents_failed_total{{{labels},reason=\"{FAILED_BY_MODEL}\"}} 3"
             ),
+            format!("teseladb_embed_passages_indexed{{{labels}}} 8"),
         ] {
             assert!(out.lines().any(|l| l == line), "{line} in {out}");
         }
@@ -427,6 +438,7 @@ mod tests {
             index: index.to_owned(),
             models: vec![model.to_owned(), "other/model".to_owned()],
             tally: EmbedTally { tokens: 40, passages: 4, texts_clipped: 1, documents_failed: 2 },
+            passages_indexed: 3,
             lag_ms: 250,
             lag_documents: 6,
         };
@@ -467,6 +479,7 @@ mod tests {
             passages: 4,
             texts_clipped: 1,
             documents_failed: 2,
+            passages_indexed: 3,
         };
         let series = |tenant: &str, db: &str, coll: &str, index: &str, level| EmbedIndexSeries {
             tenant: tenant.to_owned(),
@@ -548,6 +561,7 @@ mod tests {
             "teseladb_embed_tokens_total",
             "teseladb_embed_passages_total",
             "teseladb_embed_texts_clipped_total",
+            "teseladb_embed_passages_indexed",
         ] {
             assert_eq!(count(name), all.len(), "{name} for every index: {out}");
         }

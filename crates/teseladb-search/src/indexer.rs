@@ -149,6 +149,11 @@ impl Indexer {
         std::mem::take(&mut self.tally)
     }
 
+    /// The passages its segments hold now: one per embedded field value until `chunking` (026 FR-045, FR-071).
+    pub fn passages_indexed(&self) -> u64 {
+        self.segments.iter().map(|s| s.index.embedded_count()).sum()
+    }
+
     /// The version of the analyzers that make the terms of every segment: each replica analyzes
     /// the documents itself, and replicas of one version make the same segments (FR-011).
     pub fn analyzers_version(&self) -> u32 {

@@ -47,6 +47,8 @@ pub struct EmbedIndexMetrics {
     pub texts_clipped: u64,
     /// `teseladb_embed_documents_failed_total`: the documents with a text that gave no vector.
     pub documents_failed: u64,
+    /// `teseladb_embed_passages_indexed`: the passages the index holds now.
+    pub passages_indexed: u64,
 }
 
 impl EmbedIndexMetrics {
@@ -61,6 +63,7 @@ impl EmbedIndexMetrics {
             passages: self.passages.saturating_add(other.passages),
             texts_clipped: self.texts_clipped.saturating_add(other.texts_clipped),
             documents_failed: self.documents_failed.saturating_add(other.documents_failed),
+            passages_indexed: self.passages_indexed.saturating_add(other.passages_indexed),
         }
     }
 }
@@ -133,6 +136,7 @@ mod tests {
                 passages: 2 * n,
                 texts_clipped: n,
                 documents_failed: n,
+                passages_indexed: 4 * n,
             },
         }
     }
@@ -155,7 +159,8 @@ mod tests {
                 tokens: 30,
                 passages: 6,
                 texts_clipped: 3,
-                documents_failed: 3
+                documents_failed: 3,
+                passages_indexed: 12
             }
         );
     }

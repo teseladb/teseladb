@@ -609,6 +609,30 @@ fn an_index_without_auto_embed_runs_no_embedding_code() {
     assert_eq!(run(&with, &query(|_| {})), run(&plain, &query(|_| {})));
 }
 
+/// 026 FR-045, FR-071: the index knows the passages it holds now, one per embedded text until `chunking`: a new
+/// version or a deletion takes its document's away, a text that gives no vector adds none, and rebuilding segments,
+/// splitting and merging ranges keep the count.
+#[test]
+fn the_index_knows_the_passages_it_holds() {
+    let mut ix = VectorIndexer::new(auto_definition());
+    let mut source = FakeSource::new(64);
+    assert_eq!(ix.passages_indexed(), 0);
+    let texts: Vec<String> = (0..40).map(|i| format!("texto {i}")).collect();
+    ix.apply_with(texts.iter().enumerate().map(|(i, t)| body(i as i32, t.as_str())), &mut source);
+    ix.apply_with([body(40, "   "), body(41, 7)], &mut source);
+    assert_eq!(ix.passages_indexed(), 40);
+    ix.apply_with([body(0, "otro texto"), body(1, 9)], &mut source);
+    assert_eq!(ix.passages_indexed(), 39, "a version without text takes its passage away");
+    ix.reshape(&[(Vec::new(), vec![20]), (vec![20], Vec::new())]);
+    assert_eq!(ix.passages_indexed(), 39);
+    // Deleting most documents rebuilds the segments with many tombstones.
+    ix.apply_with((2..32).map(|i| (vec![i as u8], None)), &mut source);
+    assert_eq!(ix.passages_indexed(), 9);
+    ix.reshape(&[]);
+    assert_eq!(ix.passages_indexed(), 9);
+    assert_eq!(VectorIndexer::new(definition("euclidean")).passages_indexed(), 0);
+}
+
 /// 026 FR-045: the index counts what it embedded, for the metrics of its index: the tokens its jobs read, a passage
 /// per text with its vector and a document whose text gave no vector. Taking the counts leaves them at zero, and a
 /// version without text counts nothing.

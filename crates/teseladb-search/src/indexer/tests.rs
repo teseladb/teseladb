@@ -376,6 +376,26 @@ fn reshaping_keeps_the_vectors_without_embedding_again() {
     }
 }
 
+/// 026 FR-045, FR-071: the index knows the passages it holds now, one per embedded field value until `chunking`: a new
+/// version or a deletion takes its document's away, and splitting and merging ranges keep the count.
+#[test]
+fn the_index_knows_the_passages_it_holds() {
+    let mut ix = Indexer::new(auto_definition());
+    let mut source = FakeSource::new(64);
+    let all: Vec<_> =
+        (0..8u8).map(|i| texts(i, format!("gato {i}"), format!("perro {i}"))).collect();
+    ix.apply_with(all, &mut source).expect("applied");
+    ix.apply_with([texts(8, " ", 3)], &mut source).expect("applied");
+    assert_eq!(ix.passages_indexed(), 16);
+    ix.apply_with([texts(0, "gato", 9), (vec![1], None)], &mut source).expect("applied");
+    assert_eq!(ix.passages_indexed(), 13);
+    ix.reshape(&bounds(&[3, 6])).expect("split");
+    assert_eq!(ix.passages_indexed(), 13);
+    ix.reshape(&bounds(&[])).expect("merged");
+    assert_eq!(ix.passages_indexed(), 13);
+    assert_eq!(Indexer::new(definition()).passages_indexed(), 0);
+}
+
 /// 026 FR-045: the index counts what it embedded, for the metrics of its index: the tokens its jobs read, a passage
 /// per field value with its vector, and once a document with a text of a field that gave no vector. Taking the counts
 /// leaves them at zero.
