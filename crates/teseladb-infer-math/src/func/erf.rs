@@ -11,11 +11,11 @@
 use super::lanes::{Lanes, LanesInt};
 use super::{map, map_in_place};
 
-const UPPER_ABS_RANGE: f32 = 3.925;
-const SPLIT_BOUNDARY: f32 = 0.921_875;
-const SMALL: [f32; 6] =
+pub(super) const UPPER_ABS_RANGE: f32 = 3.925;
+pub(super) const SPLIT_BOUNDARY: f32 = 0.921_875;
+pub(super) const SMALL: [f32; 6] =
     [-0.000_599_104_97, 0.004_993_396, -0.026_766_734, 0.112_818_025, -0.376_124_86, 0.128_379_15];
-const BIG: [f32; 7] = [
+pub(super) const BIG: [f32; 7] = [
     1.729_489_3e-5,
     -0.000_383_208_68,
     0.003_883_934_3,
@@ -26,17 +26,17 @@ const BIG: [f32; 7] = [
 ];
 const NEG_ZERO: f32 = -0.0;
 const ONE: f32 = 1.0;
-const EXP_LOWER_RANGE: f32 = -88.376_26;
-const EXP_LOG2_RECIPROCAL: f32 = std::f32::consts::LOG2_E;
-const EXP_LOG2_HI: f32 = -0.693_145_75;
-const EXP_LOG2_LO: f32 = -1.428_606_8e-6;
-const EXP_P: [f32; 7] =
+pub(super) const EXP_LOWER_RANGE: f32 = -88.376_26;
+pub(super) const EXP_LOG2_RECIPROCAL: f32 = std::f32::consts::LOG2_E;
+pub(super) const EXP_LOG2_HI: f32 = -0.693_145_75;
+pub(super) const EXP_LOG2_LO: f32 = -1.428_606_8e-6;
+pub(super) const EXP_P: [f32; 7] =
     [0.001_383_198_1, 0.008_375_5, 0.041_668_95, 0.166_664_47, 0.499_999_85, 1.0, 1.0];
-const EXP_C: f32 = 12_582_912.0;
+pub(super) const EXP_C: f32 = 12_582_912.0;
 const EXP_X7F: i32 = 127;
 
 /// `1 / sqrt(2)`, the scale of GELU's argument.
-const INV_SQRT2: f32 = 0.707_106_77;
+pub(super) const INV_SQRT2: f32 = 0.707_106_77;
 
 /// The error function of each lane.
 #[inline(always)]

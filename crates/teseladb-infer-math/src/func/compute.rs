@@ -14,20 +14,20 @@
 
 use super::lanes::{Lanes, LanesInt};
 
-const LOWER_RANGE: f32 = -103.972_084;
+pub(super) const LOWER_RANGE: f32 = -103.972_084;
 const UPPER_RANGE: f32 = 88.776_26;
 const LOWER_RANGE_SUM_EXP: f32 = -88.376_26;
-const ROUNDING_BIAS: f32 = 12_582_912.0;
-const LOG2_RECIPROCAL: f32 = std::f32::consts::LOG2_E;
-const LOG2_HIGH: f32 = -0.693_145_75;
-const LOG2_LOW: f32 = -1.428_606_8e-6;
+pub(super) const ROUNDING_BIAS: f32 = 12_582_912.0;
+pub(super) const LOG2_RECIPROCAL: f32 = std::f32::consts::LOG2_E;
+pub(super) const LOG2_HIGH: f32 = -0.693_145_75;
+pub(super) const LOG2_LOW: f32 = -1.428_606_8e-6;
 /// `0x1.694000p-10`, `0x1.125edcp-7`, `0x1.555b5ap-5`, `0x1.555450p-3`, `0x1.fffff6p-2` and `0x1.000000p+0`.
 const POLY: [u32; 6] =
     [0x3ab4_a000, 0x3c09_2f6e, 0x3d2a_adad, 0x3e2a_aa28, 0x3eff_fffb, 0x3f80_0000];
 const MINIMUM_EXPONENT: i32 = 0xc100_0000_u32 as i32;
 const MAXIMUM_EXPONENT: i32 = 0x3f80_0000;
 
-fn poly(i: usize) -> f32 {
+pub(super) fn poly(i: usize) -> f32 {
     f32::from_bits(POLY[i])
 }
 

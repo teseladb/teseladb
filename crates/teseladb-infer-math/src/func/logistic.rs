@@ -8,12 +8,13 @@
 use super::lanes::Lanes;
 use super::map_in_place;
 
-const LOWER_RANGE: f32 = -18.0;
-const UPPER_RANGE: f32 = 18.0;
-const ALPHA: [f32; 5] = [4.370_31e-11, 1.156_273_2e-7, 6.085_749e-5, 0.008_513_771, 0.248_287_95];
-const BETA: [f32; 6] =
+pub(super) const LOWER_RANGE: f32 = -18.0;
+pub(super) const UPPER_RANGE: f32 = 18.0;
+pub(super) const ALPHA: [f32; 5] =
+    [4.370_31e-11, 1.156_273_2e-7, 6.085_749e-5, 0.008_513_771, 0.248_287_95];
+pub(super) const BETA: [f32; 6] =
     [6.102_473_7e-13, 5.761_021_4e-9, 6.291_068e-6, 0.001_701_988_2, 0.116_817_65, 0.993_151_9];
-const ONE_HALF: f32 = 0.5;
+pub(super) const ONE_HALF: f32 = 0.5;
 
 /// The logistic function of each lane.
 #[inline(always)]

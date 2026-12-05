@@ -21,12 +21,12 @@ use crate::platform::FloatKernel;
 const MIRI: bool = cfg!(miri);
 
 /// The lengths of the original's loops, 1 to 127, or their sample under Miri.
-fn lengths() -> Vec<usize> {
+pub(super) fn lengths() -> Vec<usize> {
     if MIRI { vec![1, 9, 17] } else { (1..128).collect() }
 }
 
 /// The sides of the original's transposes, 1 to 32, or their sample under Miri.
-fn sides() -> Vec<usize> {
+pub(super) fn sides() -> Vec<usize> {
     if MIRI { vec![1, 5, 9] } else { (1..=32).collect() }
 }
 
@@ -43,7 +43,7 @@ const MAX_FROM_SCALAR: f32 = 5e-7;
 const MAX_FROM_SCALAR_ABS: f32 = TOLERANCE;
 
 /// Whether a SIMD kernel's `got` is within the bound of the scalar kernel's `scalar`, or both are NaN.
-fn near_scalar(got: f32, scalar: f32) -> bool {
+pub(super) fn near_scalar(got: f32, scalar: f32) -> bool {
     let diff = (got - scalar).abs();
     diff <= MAX_FROM_SCALAR_ABS
         || diff <= scalar.abs() * MAX_FROM_SCALAR
@@ -51,12 +51,12 @@ fn near_scalar(got: f32, scalar: f32) -> bool {
 }
 
 /// The original's random engine: `minstd_rand0` and the uniform `float` distribution over it.
-struct Lcg(u64);
+pub(super) struct Lcg(u64);
 
 impl Lcg {
     const MODULUS: u64 = 2_147_483_647;
 
-    fn new(seed: usize) -> Lcg {
+    pub(super) fn new(seed: usize) -> Lcg {
         let s = (seed as u64) % Lcg::MODULUS;
         Lcg(if s == 0 { 1 } else { s })
     }
@@ -67,7 +67,7 @@ impl Lcg {
     }
 
     /// A draw in `[low, high)`, as `generate_canonical<float, 24>` over one value of the engine.
-    fn uniform(&mut self, low: f32, high: f32) -> f32 {
+    pub(super) fn uniform(&mut self, low: f32, high: f32) -> f32 {
         let range = (Lcg::MODULUS - 1) as f32;
         let mut unit = (self.next() - 1) as f32 / range;
         if unit >= 1.0 {
@@ -76,12 +76,12 @@ impl Lcg {
         low + (high - low) * unit
     }
 
-    fn fill(&mut self, n: usize, low: f32, high: f32) -> Vec<f32> {
+    pub(super) fn fill(&mut self, n: usize, low: f32, high: f32) -> Vec<f32> {
         (0..n).map(|_| self.uniform(low, high)).collect()
     }
 }
 
-fn close(got: f32, expected: f32) -> bool {
+pub(super) fn close(got: f32, expected: f32) -> bool {
     let diff = (got - expected).abs();
     diff <= TOLERANCE || diff <= expected.abs() * TOLERANCE || (got.is_nan() && expected.is_nan())
 }
@@ -92,7 +92,7 @@ fn kernels() -> Vec<FloatKernel> {
 
 /// The error function in `f64`: its power series up to 4, where it converges with room to spare, and 1 past it,
 /// where `erfc` is below half a unit of the last place of 1 in `f32`.
-fn erf_reference(x: f64) -> f64 {
+pub(super) fn erf_reference(x: f64) -> f64 {
     if x.abs() >= 4.0 {
         return x.signum();
     }
@@ -111,7 +111,7 @@ fn erf_reference(x: f64) -> f64 {
 }
 
 /// A function of one buffer into another, as [`super::exp`].
-type Unary = fn(FloatKernel, &[f32], &mut [f32]) -> Result<(), FuncError>;
+pub(super) type Unary = fn(FloatKernel, &[f32], &mut [f32]) -> Result<(), FuncError>;
 
 /// How the absolute part of the tolerances grows with the input.
 #[derive(Clone, Copy, PartialEq)]
