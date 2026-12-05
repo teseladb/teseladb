@@ -26,7 +26,13 @@ fn system_l2_cache_size() -> usize {
         .iter()
         .map(|(level, cache_type, size)| SysfsCache { level, cache_type, size })
         .collect();
-    l2_from_sysfs(&caches)
+    let size = l2_from_sysfs(&caches);
+    // A system that lists a second-level cache gives its size; a virtual machine may list no cache at all (the
+    // Linux of Docker on macOS has no `cache` folders), and then the size is unknown, as for the original.
+    if caches.iter().any(|c| c.level.trim() == "2") {
+        assert!(size > 0, "sysfs lists a second-level cache and its size reads as 0");
+    }
+    size
 }
 
 /// `sysctl -n hw.l2cachesize`, the name of `{CTL_HW, HW_L2CACHESIZE}`.
@@ -43,7 +49,8 @@ fn system_l2_cache_size() -> usize {
 #[test]
 fn the_system_reports_its_second_level_cache() {
     let size = system_l2_cache_size();
-    assert!(size > 0, "the system reports no second-level cache");
+    // macOS always reports it.
+    assert!(!cfg!(target_os = "macos") || size > 0, "the system reports no second-level cache");
     // On x86 the identification words give one too, as glibc's sysconf does; elsewhere they give none.
     let identified = l2_cache_size();
     assert!(cfg!(any(target_arch = "x86", target_arch = "x86_64")) || identified == 0);
