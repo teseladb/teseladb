@@ -1083,6 +1083,8 @@ mod knn;
 mod more_like;
 mod pattern;
 mod query_string;
+mod query_texts;
+pub use query_texts::{OperatorText, query_texts, with_query_vectors};
 mod sloppy;
 mod span;
 mod synonyms;
@@ -1096,6 +1098,8 @@ mod geo_tests;
 mod m10_tests;
 #[cfg(test)]
 mod pattern_tests;
+#[cfg(test)]
+mod query_texts_tests;
 #[cfg(test)]
 mod similarity_tests;
 #[cfg(test)]

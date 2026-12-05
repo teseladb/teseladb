@@ -471,6 +471,7 @@ dependencies = [
  "teseladb-range",
  "teseladb-rest",
  "teseladb-router",
+ "teseladb-search",
  "teseladb-session",
  "teseladb-sql",
  "teseladb-sqlexec",

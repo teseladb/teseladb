@@ -2497,6 +2497,15 @@ impl Backend for ServerBackend {
         }
     }
 
+    fn embed_query(
+        &mut self,
+        ask: &teseladb_wire::commands::QueryToEmbed<'_>,
+    ) -> Result<teseladb_wire::commands::EmbeddedQuery, CommandError> {
+        // Embedded here, on the core that coordinates the query, or taken from its cache (026
+        // FR-039, FR-040); the catalog of models is read only when the cache misses.
+        crate::embed_query::embed(ask, || self.embed_models().map(|v| v.models))
+    }
+
     fn embed_models(
         &mut self,
     ) -> Result<teseladb_wire::commands::embedding_models::EmbedModelsView, CommandError> {

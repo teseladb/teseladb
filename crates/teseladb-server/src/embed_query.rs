@@ -1,0 +1,220 @@
+//! The embedding of a query text on the coordinator (026 FR-039, `contracts/embed-index.md`, «Consulta»).
+//!
+//! `$vectorSearch` with `query` and the `vectorSearch` operator of `$search` with text hand their text here once, on
+//! the core that coordinates the query, and the vector goes to the ranges with the query (011 FR-017). The model is
+//! the one the index pins for the field (FR-017): the pin names its version and the SHA-256 of its file, and this
+//! node's copy of Group 0 has to have that model `READY` with that file.
+//!
+//! What each level does on this node:
+//!
+//! - Level 1, the static model, runs on the core itself with [`teseladb_embed::query`], microseconds per text, and
+//!   refuses a text longer than the model instead of cutting it. The core needs the model's tokenizer, and the file
+//!   of a static model keeps its vocabulary but not the rest of its tokenizer (the Unigram scores and character map,
+//!   the WordPiece settings; `contracts/model-catalog.md`, «Fichero de modelo»): until the file carries them (026
+//!   T060, T076, T093) the query answers `EmbeddingModelNotReady`.
+//! - Level 2 answers `EmbeddingInferenceUnavailable` until the inference threads of phase 4 run encoders (T316).
+//! - Level 3 answers `EmbeddingProviderUnavailable` until the provider's client of phase 5 sends texts (T187).
+//!
+//! Each core keeps the vectors it embedded in its own [`QueryCache`] (FR-040, T103), keyed by the tenant, the pinned
+//! model's identity (name, version and SHA-256 of its file), the dimensions, the query mode and the SHA-256 of the
+//! text, so that the same query on the same core does not embed again and a tenant never hits another's entry. The
+//! cache lives in the core's thread and is bounded by `--embed-query-cache-bytes` ([`set_capacity`]); its hits and
+//! bytes go to `teseladb_embed_query_cache_hits_total` and `teseladb_embed_query_cache_bytes`. A failed embedding is
+//! not kept. A model of a provider has no key: its identity needs the version of the provider's configuration, which
+//! the pins do not carry, and the provider's client (T187) brings it.
+
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use teseladb_embed::cache::{EmbedMode, ModelIdentity, QueryCache, QueryKey};
+use teseladb_meta::embedding_models::{
+    EmbeddingModels, ModelEntry, ModelKey, ModelLevel, ModelState,
+};
+use teseladb_meta::indexes::SearchModelPin;
+use teseladb_wire::commands::{EmbeddedQuery, QueryToEmbed};
+use teseladb_wire::error::{
+    CommandError, EMBEDDING_INFERENCE_UNAVAILABLE, EMBEDDING_MODEL_NOT_FOUND,
+    EMBEDDING_MODEL_NOT_READY, EMBEDDING_PROVIDER_UNAVAILABLE,
+};
+
+use crate::embed_metrics;
+
+/// `--embed-query-cache-bytes` by default: 16 MiB per core (`contracts/options-metrics.md`).
+const DEFAULT_CAPACITY: u64 = 16 << 20;
+
+/// The bytes of each core's cache, `--embed-query-cache-bytes`.
+static CAPACITY: AtomicU64 = AtomicU64::new(DEFAULT_CAPACITY);
+
+thread_local! {
+    /// The cache of the core whose thread this is, made at its first query.
+    static CACHE: RefCell<Option<QueryCache>> = const { RefCell::new(None) };
+}
+
+/// Sets the bytes of each core's cache (`--embed-query-cache-bytes`); a core's cache takes it at its next query.
+pub fn set_capacity(bytes: u64) {
+    CAPACITY.store(bytes, Ordering::Relaxed);
+}
+
+/// The core this thread is, for the series of its cache; 0 on a thread that is not a shard's.
+fn core() -> usize {
+    teseladb_io::engine::wait::this_shard().map_or(0, |s| s as usize)
+}
+
+/// The key of `ask` in a core's cache: `None` for a model the index does not pin, a provider's.
+#[must_use]
+pub fn key_of(ask: &QueryToEmbed<'_>) -> Option<QueryKey> {
+    let pin = pin_of(ask)?;
+    let model =
+        ModelIdentity::Cluster { name: pin.name.clone(), version: pin.version, sha256: pin.sha256 };
+    // A field without `numDimensions` takes the model's: 0 names them in the key.
+    let dimensions = ask.field.dimensions.and_then(|d| u32::try_from(d).ok()).unwrap_or(0);
+    Some(QueryKey::new(ask.tenant, model, dimensions, EmbedMode::Query, &ask.text.text))
+}
+
+/// The vector of `key` from this core's cache, or the one `embed` gives, kept for the next query, in a cache of
+/// `--embed-query-cache-bytes`.
+///
+/// # Errors
+///
+/// What `embed` answers; the error is not kept.
+pub fn cached(
+    key: QueryKey,
+    embed: impl FnOnce() -> Result<Vec<f32>, CommandError>,
+) -> Result<EmbeddedQuery, CommandError> {
+    cached_with(CAPACITY.load(Ordering::Relaxed), key, embed)
+}
+
+/// [`cached`] in a cache of `capacity` bytes.
+///
+/// # Errors
+///
+/// What `embed` answers.
+pub fn cached_with(
+    capacity: u64,
+    key: QueryKey,
+    embed: impl FnOnce() -> Result<Vec<f32>, CommandError>,
+) -> Result<EmbeddedQuery, CommandError> {
+    let core = core();
+    let hit = CACHE.with_borrow_mut(|c| {
+        let cache = c.get_or_insert_with(|| QueryCache::new(capacity));
+        if cache.capacity() != capacity {
+            cache.set_capacity(capacity);
+        }
+        cache.get(&key).map(<[f32]>::to_vec)
+    });
+    if let Some(vector) = hit {
+        embed_metrics::query_cache_hit(core);
+        return Ok(EmbeddedQuery { vector, cache_hit: true });
+    }
+    // Outside the borrow: embedding a query may wait for core 0, and another query of this core may run meanwhile.
+    let vector = embed()?;
+    let bytes = CACHE.with_borrow_mut(|c| {
+        let cache = c.get_or_insert_with(|| QueryCache::new(capacity));
+        cache.insert(key, vector.clone());
+        cache.bytes()
+    });
+    embed_metrics::set_query_cache_bytes(core, bytes);
+    Ok(EmbeddedQuery { vector, cache_hit: false })
+}
+
+/// The entries and bytes this core's cache holds.
+#[must_use]
+pub fn held() -> (usize, u64) {
+    CACHE.with_borrow(|c| c.as_ref().map_or((0, 0), |c| (c.len(), c.bytes())))
+}
+
+/// The vector of `ask`: from this core's cache, or embedded with the catalog `models` gives and kept there.
+///
+/// # Errors
+///
+/// What [`embed_missed`] answers, and an error of `models`.
+pub fn embed(
+    ask: &QueryToEmbed<'_>,
+    models: impl FnOnce() -> Result<EmbeddingModels, CommandError>,
+) -> Result<EmbeddedQuery, CommandError> {
+    let missed = || embed_missed(&models()?, ask);
+    match key_of(ask) {
+        Some(key) => cached(key, missed),
+        None => missed().map(|vector| EmbeddedQuery { vector, cache_hit: false }),
+    }
+}
+
+/// The pin of the model of `ask`'s field among the index's: the default model's alias reads the static model's.
+#[must_use]
+pub fn pin_of<'a>(ask: &QueryToEmbed<'a>) -> Option<&'a SearchModelPin> {
+    let name = ask.field.catalog_name();
+    ask.pins.iter().find(|p| p.name == name)
+}
+
+/// The vector of `ask` when the core's cache does not have it, with the catalog `models` of this node's copy of
+/// Group 0.
+///
+/// # Errors
+///
+/// `EmbeddingModelNotFound` when the index pins no model for the field or the catalog lost the pinned one,
+/// `EmbeddingModelNotReady` when it is not `READY` or this node cannot run its tokenizer, and the errors of the levels
+/// that do not run on this node yet.
+pub fn embed_missed(
+    models: &EmbeddingModels,
+    ask: &QueryToEmbed<'_>,
+) -> Result<Vec<f32>, CommandError> {
+    let name = ask.field.catalog_name();
+    let Some(pin) = pin_of(ask) else {
+        let provided = models.provider_models.get(&ask.tenant).is_some_and(|n| n.contains(name));
+        return Err(match provided {
+            true => provider_unavailable(name),
+            false => CommandError::new(
+                EMBEDDING_MODEL_NOT_FOUND,
+                format!("the index pins no embedding model {name} for field {}", ask.field.source),
+            ),
+        });
+    };
+    let entry = pinned_entry(models, pin)?;
+    match entry.level {
+        ModelLevel::Static => Err(CommandError::new(
+            EMBEDDING_MODEL_NOT_READY,
+            format!(
+                "embedding model {} cannot embed queries on this node: its model file does not carry its tokenizer",
+                entry.name
+            ),
+        )),
+        ModelLevel::Encoder => Err(CommandError::new(
+            EMBEDDING_INFERENCE_UNAVAILABLE,
+            format!(
+                "embedding model {} needs inference threads, which this node does not run",
+                entry.name
+            ),
+        )),
+        ModelLevel::Provider => Err(provider_unavailable(&entry.name)),
+    }
+}
+
+/// The catalog's entry of the model `pin` names, `READY` and with the pinned file.
+fn pinned_entry<'m>(
+    models: &'m EmbeddingModels,
+    pin: &SearchModelPin,
+) -> Result<&'m ModelEntry, CommandError> {
+    let key = ModelKey { name: pin.name.clone(), version: pin.version };
+    let entry = models.get(&key).filter(|e| e.sha256 == pin.sha256).ok_or_else(|| {
+        CommandError::new(
+            EMBEDDING_MODEL_NOT_FOUND,
+            format!("embedding model {} version {} is not in the catalog", pin.name, pin.version),
+        )
+    })?;
+    if entry.state != ModelState::Ready {
+        return Err(CommandError::new(
+            EMBEDDING_MODEL_NOT_READY,
+            format!("embedding model {} version {} is not ready", pin.name, pin.version),
+        ));
+    }
+    Ok(entry)
+}
+
+fn provider_unavailable(name: &str) -> CommandError {
+    CommandError::new(
+        EMBEDDING_PROVIDER_UNAVAILABLE,
+        format!(
+            "embedding model {name} is a provider's, and this node does not send texts to providers"
+        ),
+    )
+}

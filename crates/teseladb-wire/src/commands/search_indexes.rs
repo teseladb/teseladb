@@ -8,8 +8,10 @@
 use teseladb_bson::{Document, RawValue, Value};
 use teseladb_meta::catalog::{CollectionEntry, Namespace};
 use teseladb_meta::indexes::{
-    IndexCommand, SearchIndexEntry, SearchIndexKind, SearchIndexStatus, SearchModelPin,
+    EmbeddingProgress, EmbeddingStatus, IndexCommand, SearchIndexEntry, SearchIndexKind,
+    SearchIndexStatus, SearchModelPin,
 };
+use teseladb_plan::stages::{EMBEDDING, embedding_document};
 
 use teseladb_search::definition::{
     Definition, DefinitionError, EmbedContext, FieldMapping, Mapping, VectorDefinition, VectorField,
@@ -583,11 +585,15 @@ fn queryable(e: &SearchIndexEntry) -> bool {
 /// node `host` serves of it: `READY` when it serves the latest definition, `BUILDING` (and still
 /// queryable) while it serves an older one, and the catalog's status with no `statusDetail` when
 /// it serves none.
+///
+/// An `autoEmbed` index adds its `embedding` document (026 FR-037, `contracts/embed-index.md`,
+/// «Estados») when `embedding` gives it.
 pub fn described(
     e: &SearchIndexEntry,
     host: u64,
     served: Option<&Served>,
     building: Option<&Served>,
+    embedding: Option<&EmbeddingStatus>,
 ) -> Result<Document, CommandError> {
     // `createdAt` keeps whole seconds (measured).
     let created = e.defined_ms - e.defined_ms.rem_euclid(1000);
@@ -616,14 +622,33 @@ pub fn described(
             None => (status_name(e.status), queryable(e), Vec::new()),
         },
     };
-    Ok(Document::new()
+    let d = Document::new()
         .with(ID, hex_id(&e.id))
         .with(NAME, e.name.clone())
         .with("status", status)
         .with("queryable", queryable)
         .with("latestDefinitionVersion", version)
         .with("latestDefinition", split_definition(&e.definition)?.0)
-        .with("statusDetail", detail))
+        .with("statusDetail", detail);
+    Ok(match embedding {
+        Some(s) => d.with(EMBEDDING, embedding_document(s)),
+        None => d,
+    })
+}
+
+/// What the node that serves index `id` reports of its embedding: the lag of its last update and
+/// the documents its jobs left without a vector (026 FR-037, FR-045).
+fn embedding_progress(shared: &Shared, id: &[u8; 12]) -> EmbeddingProgress {
+    let indexes = lock(shared);
+    match indexes.search.embedding_state(id) {
+        Some(s) => EmbeddingProgress {
+            lag_millis: s.lag_ms,
+            lag_documents: s.lag_documents,
+            failed_documents: s.tally.documents_failed,
+            last_error: None,
+        },
+        None => EmbeddingProgress::default(),
+    }
 }
 
 /// The indexes of `coll` that `id` or `name` of `filter` pick, described.
@@ -637,14 +662,25 @@ pub fn listed<B: Backend + ?Sized>(
     // In the order they were created (measured), which is their identifiers' order.
     all.sort_by_key(|e| e.id);
     let host = backend.node();
-    all.iter()
-        .filter(|e| which.is_none_or(|w| matches(e, w)))
+    let picked: Vec<&SearchIndexEntry> =
+        all.iter().filter(|e| which.is_none_or(|w| matches(e, w))).collect();
+    // The catalog of models, read only when an index listed pins one (026 FR-037).
+    let models = match picked.iter().any(|e| !e.models.is_empty()) {
+        true => Some(backend.embed_models()?.models),
+        false => None,
+    };
+    picked
+        .into_iter()
         .map(|e| {
             let (served, building) = {
                 let indexes = lock(shared);
                 (indexes.search.served(&e.id), indexes.search.building(&e.id))
             };
-            described(e, host, served.as_ref(), building.as_ref()).map(Value::from)
+            let embedding = models
+                .as_ref()
+                .and_then(|m| e.embedding_status(m, embedding_progress(shared, &e.id)));
+            described(e, host, served.as_ref(), building.as_ref(), embedding.as_ref())
+                .map(Value::from)
         })
         .collect()
 }
@@ -780,7 +816,7 @@ mod tests {
             definition: completed.clone(),
             failure: None,
         };
-        let d = described(&e, 1, None, Some(&building)).expect("described");
+        let d = described(&e, 1, None, Some(&building), None).expect("described");
         let version = Document::new()
             .with("version", 0)
             .with("createdAt", Value::DateTime(1_793_559_095_000));
@@ -804,7 +840,7 @@ mod tests {
             .with("statusDetail", Value::Array(vec![Value::Document(detail)]));
         assert_eq!(d, want);
         // Before the builder takes it, the catalog's `PENDING` with no `statusDetail`.
-        let pending = described(&e, 1, None, None).expect("described");
+        let pending = described(&e, 1, None, None, None).expect("described");
         assert_eq!(pending.get("status"), Some(&Value::from("PENDING")));
         assert_eq!(pending.get("statusDetail"), Some(&Value::Array(Vec::new())));
     }

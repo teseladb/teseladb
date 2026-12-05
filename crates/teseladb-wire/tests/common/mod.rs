@@ -381,6 +381,10 @@ pub struct Mem {
     /// What an embedding of a query text answers on a node with an embedder: the vector and the
     /// milliseconds the clock moves while it embeds. `None`: the node has no embedder.
     pub embed_answer: Option<(Vec<f32>, u64)>,
+    /// The tenant and the pins of the index of each query text asked to be embedded.
+    pub embed_asked: Vec<(u32, Vec<teseladb_meta::indexes::SearchModelPin>)>,
+    /// Whether the node's cache of embedded queries answers.
+    pub embed_cache_hit: bool,
 }
 
 /// The error of the test node, which has no embedder, to a query text.
@@ -1167,15 +1171,15 @@ impl Backend for Mem {
 
     fn embed_query(
         &mut self,
-        field: &teseladb_search::definition::AutoEmbedField,
-        query: &teseladb_search::query::vector_search::QueryText,
-    ) -> Result<Vec<f32>, CommandError> {
-        self.embedded.push((field.model.clone(), query.text.clone()));
+        ask: &teseladb_wire::commands::QueryToEmbed<'_>,
+    ) -> Result<teseladb_wire::commands::EmbeddedQuery, CommandError> {
+        self.embedded.push((ask.field.model.clone(), ask.text.text.clone()));
+        self.embed_asked.push((ask.tenant, ask.pins.to_vec()));
         let Some((vector, ms)) = self.embed_answer.clone() else {
             return Err(CommandError::new(teseladb_wire::error::INTERNAL_ERROR, NO_EMBEDDER));
         };
         self.mono = Some(self.mono.unwrap_or(self.now).saturating_add(ms));
-        Ok(vector)
+        Ok(teseladb_wire::commands::EmbeddedQuery { vector, cache_hit: self.embed_cache_hit })
     }
 
     fn archive_state(&mut self, collection: u32) -> Option<teseladb_meta::archive::ArchiveState> {

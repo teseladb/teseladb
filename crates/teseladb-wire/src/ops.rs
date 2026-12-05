@@ -896,10 +896,11 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
 
     fn embed_query(
         &mut self,
-        field: &teseladb_search::definition::AutoEmbedField,
-        query: &teseladb_search::query::vector_search::QueryText,
-    ) -> Result<Vec<f32>, CommandError> {
-        self.call(|b| b.embed_query(field, query))
+        ask: &crate::commands::QueryToEmbed<'_>,
+    ) -> Result<crate::commands::EmbeddedQuery, CommandError> {
+        // The command's own tenant, whatever the caller names (FR-040: no hit across tenants).
+        let ask = crate::commands::QueryToEmbed { tenant: self.tenant, ..*ask };
+        self.call(|b| b.embed_query(&ask))
     }
 
     fn voters(&mut self, start: &[u8], end: &[u8]) -> Result<usize, CommandError> {

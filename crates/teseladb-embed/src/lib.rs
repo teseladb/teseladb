@@ -32,6 +32,7 @@ pub mod encoder;
 pub mod executor;
 pub mod import;
 pub mod provider;
+pub mod query;
 pub mod queue;
 pub mod sparse;
 pub mod static_model;
