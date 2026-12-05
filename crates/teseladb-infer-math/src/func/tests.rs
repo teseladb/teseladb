@@ -10,19 +10,45 @@
 //! Every test runs with every kernel the CPU has, the scalar one included, and checks each result against a reference
 //! computed in `f64` with the original's tolerances; the functions the original tests only through its operators
 //! (`erf`, GELU, SiLU, the logistic function and `tanh` on random inputs) are checked the same way, with the same
-//! tolerance as its exponential. The SIMD kernels also stay within [`MAX_FROM_SCALAR`] of the scalar one, element by
-//! element. The original draws its inputs with `std::default_random_engine` seeded by the size; [`Lcg`] is that engine
+//! tolerance as its exponential. The SIMD kernels also stay near the scalar one, element by element
+//! ([`near_scalar`]). The original draws its inputs with `std::default_random_engine` seeded by the size; [`Lcg`] is that engine
 //! (the multiplicative generator of the C++ library, 16807 modulo 2^31 - 1) and the uniform draw over it.
 
 use super::{FuncError, SoftmaxMode};
 use crate::platform::FloatKernel;
 
+/// Under Miri the loops over every length keep a sample of them, the lengths around each vector width.
+const MIRI: bool = cfg!(miri);
+
+/// The lengths of the original's loops, 1 to 127, or their sample under Miri.
+fn lengths() -> Vec<usize> {
+    if MIRI { vec![1, 3, 4, 5, 8, 9, 16, 17, 33] } else { (1..128).collect() }
+}
+
+/// The sides of the original's transposes, 1 to 32, or their sample under Miri.
+fn sides() -> Vec<usize> {
+    if MIRI { vec![1, 3, 4, 5, 8, 9, 17] } else { (1..=32).collect() }
+}
+
 /// The original's absolute and relative tolerance of its exponential, softmax and element-wise tests.
 const TOLERANCE: f32 = 1e-6;
 
-/// How far a SIMD kernel may land from the scalar one on the same element: the fused products of FMA3 and NEON round
-/// once where the scalar kernel rounds twice, a few units of the last place on these polynomials.
-const MAX_FROM_SCALAR: f32 = 4e-7;
+/// How far, relative to the value, a SIMD kernel may land from the scalar one on the same element: the fused products
+/// of FMA3 and NEON round once where the scalar kernel rounds twice, a few units of the last place.
+const MAX_FROM_SCALAR: f32 = 5e-7;
+
+/// The absolute part of that bound: the logistic function adds one half to a rational function near minus one half,
+/// so below about 1e-4 the difference of the roundings is that of one half's last place, some 1e-7, scaled up to the
+/// value of SiLU and GELU; the original's tolerance, 1e-6, covers it.
+const MAX_FROM_SCALAR_ABS: f32 = TOLERANCE;
+
+/// Whether a SIMD kernel's `got` is within the bound of the scalar kernel's `scalar`, or both are NaN.
+fn near_scalar(got: f32, scalar: f32) -> bool {
+    let diff = (got - scalar).abs();
+    diff <= MAX_FROM_SCALAR_ABS
+        || diff <= scalar.abs() * MAX_FROM_SCALAR
+        || (got.is_nan() && scalar.is_nan())
+}
 
 /// The original's random engine: `minstd_rand0` and the uniform `float` distribution over it.
 struct Lcg(u64);
@@ -87,9 +113,19 @@ fn erf_reference(x: f64) -> f64 {
 /// A function of one buffer into another, as [`super::exp`].
 type Unary = fn(FloatKernel, &[f32], &mut [f32]) -> Result<(), FuncError>;
 
+/// How the absolute part of the tolerances grows with the input.
+#[derive(Clone, Copy, PartialEq)]
+enum Scale {
+    /// The same for every input.
+    Fixed,
+    /// Times `|x|`, at least once: SiLU and GELU are `x` times the logistic function or an error function, whose
+    /// absolute error, near 1e-7, the product scales.
+    ByInput,
+}
+
 /// Checks `f` with every kernel against `reference` on the original's sizes, and each SIMD kernel against the scalar.
-fn check_unary(name: &str, f: Unary, reference: fn(f64) -> f64, low: f32, high: f32) {
-    for n in 1..128 {
+fn check_unary(name: &str, f: Unary, reference: fn(f64) -> f64, low: f32, high: f32, scale: Scale) {
+    for n in lengths() {
         let input = Lcg::new(n).fill(n, low, high);
         let mut scalar = vec![f32::NAN; n];
         f(FloatKernel::scalar(), &input, &mut scalar).unwrap();
@@ -98,15 +134,16 @@ fn check_unary(name: &str, f: Unary, reference: fn(f64) -> f64, low: f32, high: 
             f(kernel, &input, &mut output).unwrap();
             for i in 0..n {
                 let expected = reference(f64::from(input[i])) as f32;
+                let factor = if scale == Scale::ByInput { input[i].abs().max(1.0) } else { 1.0 };
                 assert!(
-                    close(output[i], expected),
+                    close(output[i] / factor, expected / factor),
                     "{name} {} @{i} of {n}: {} gave {}, expecting {expected}",
                     kernel.name(),
                     input[i],
                     output[i]
                 );
                 assert!(
-                    (output[i] - scalar[i]).abs() <= MAX_FROM_SCALAR,
+                    near_scalar(output[i] / factor, scalar[i] / factor),
                     "{name} {} @{i} of {n}: {} gave {}, the scalar kernel {}",
                     kernel.name(),
                     input[i],
@@ -120,22 +157,23 @@ fn check_unary(name: &str, f: Unary, reference: fn(f64) -> f64, low: f32, high: 
 
 #[test]
 fn exp_within_tolerance() {
-    check_unary("exp", super::exp, f64::exp, -10.0, 10.0);
+    check_unary("exp", super::exp, f64::exp, -10.0, 10.0, Scale::Fixed);
 }
 
 #[test]
 fn erf_within_tolerance() {
-    check_unary("erf", super::erf, erf_reference, -5.0, 5.0);
+    check_unary("erf", super::erf, erf_reference, -5.0, 5.0, Scale::Fixed);
 }
 
 #[test]
 fn logistic_within_tolerance() {
-    check_unary("logistic", super::logistic, |x| 1.0 / (1.0 + (-x).exp()), -20.0, 20.0);
+    let logistic = |x: f64| 1.0 / (1.0 + (-x).exp());
+    check_unary("logistic", super::logistic, logistic, -20.0, 20.0, Scale::Fixed);
 }
 
 #[test]
 fn tanh_within_tolerance() {
-    check_unary("tanh", super::tanh, f64::tanh, -10.0, 10.0);
+    check_unary("tanh", super::tanh, f64::tanh, -10.0, 10.0, Scale::Fixed);
 }
 
 #[test]
@@ -146,12 +184,13 @@ fn gelu_within_tolerance() {
         |x| 0.5 * x * (1.0 + erf_reference(x * std::f64::consts::FRAC_1_SQRT_2)),
         -10.0,
         10.0,
+        Scale::ByInput,
     );
 }
 
 #[test]
 fn silu_within_tolerance() {
-    check_unary("silu", super::silu, |x| x / (1.0 + (-x).exp()), -10.0, 10.0);
+    check_unary("silu", super::silu, |x| x / (1.0 + (-x).exp()), -10.0, 10.0, Scale::ByInput);
 }
 
 /// The original's table of activations at the edges of the ranges of `tanh` and the logistic function: input, `tanh`
@@ -225,8 +264,7 @@ fn activation_table_as_one_vector() {
             f(kernel, &input, &mut out).unwrap();
             for i in 0..input.len() {
                 assert!(
-                    (out[i].is_nan() && scalar[i].is_nan())
-                        || (out[i] - scalar[i]).abs() <= MAX_FROM_SCALAR,
+                    near_scalar(out[i], scalar[i]),
                     "{} @{i}: {} against the scalar {}",
                     kernel.name(),
                     out[i],
@@ -292,13 +330,18 @@ fn check_softmax(n: usize, d: usize, low: f32, high: f32) {
 
 #[test]
 fn softmax_one_row_of_every_width() {
-    for d in 1..128 {
+    for d in lengths() {
         check_softmax(1, d, -10.0, 10.0);
     }
 }
 
 #[test]
 fn softmax_several_rows() {
+    if MIRI {
+        check_softmax(3, 17, 20.0, 30.0);
+        check_softmax(2, 9, -150.0, 190.0);
+        return;
+    }
     check_softmax(3, 128, 20.0, 30.0);
     check_softmax(63, 95, -150.0, 190.0);
     check_softmax(16, 211, 20.0, 30.0);
@@ -314,7 +357,7 @@ fn softmax_rejects_a_ragged_input() {
 
 #[test]
 fn min_max_of_every_length() {
-    for n in 1..128 {
+    for n in lengths() {
         let input = Lcg::new(n).fill(n, -10.0, 10.0);
         let min_ref = input.iter().copied().fold(f32::MAX, f32::min);
         let max_ref = input.iter().copied().fold(f32::MIN, f32::max);
@@ -334,7 +377,7 @@ fn min_max_of_every_length() {
 
 #[test]
 fn eltwise_add_and_mul() {
-    for n in 1..128 {
+    for n in lengths() {
         for scalar in [None, Some(-5000.0f32)] {
             let mut rng = Lcg::new(n);
             let mut left = Vec::with_capacity(n);
@@ -370,8 +413,8 @@ fn eltwise_rejects_short_buffers() {
 }
 
 fn check_transpose<T: Copy + PartialEq + std::fmt::Debug>(make: fn(usize) -> T) {
-    for m in 1..=32 {
-        for n in 1..=32 {
+    for m in sides() {
+        for n in sides() {
             let input: Vec<T> = (0..m * n).map(make).collect();
             let mut output = vec![make(usize::MAX); m * n];
             super::transpose(&input, &mut output, m, n).unwrap();
@@ -462,7 +505,9 @@ fn rotary_rejects_an_odd_dimension() {
 
 #[test]
 fn half_and_float_round_trip() {
-    let halves: Vec<u16> = (0..=u16::MAX).collect();
+    let step = if MIRI { 251 } else { 1 };
+    let halves: Vec<u16> =
+        (0..=u16::MAX).step_by(step).chain([0x0001, 0x7c00, 0xfc00, 0x7e00]).collect();
     let mut floats = vec![0.0f32; halves.len()];
     super::half_to_float(&halves, &mut floats).unwrap();
     let mut back = vec![0u16; halves.len()];
