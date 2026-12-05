@@ -11,7 +11,7 @@ use teseladb_server::node::NodeConfig;
 use teseladb_server::procs::{NodeArgs, NodeProc, log_path, run_node_process};
 
 use crate::client::{program_dir, text};
-use crate::scenarios::{disk_usage, embed, noisy_tenant, rest, spill};
+use crate::scenarios::{disk_usage, embed, noisy_tenant, rest, spill, sql};
 
 pub use teseladb_server::procs::NODE_PROCESS;
 
@@ -30,6 +30,7 @@ const RECIPES: &[(&str, Recipe)] = &[
     (disk_usage::RECIPE, disk_usage::node_config),
     (spill::RECIPE, spill::node_config),
     (embed::RECIPE, embed::node_config),
+    (sql::VECTOR_SQL_RECIPE, sql::vector_sql_node),
 ];
 
 /// The configuration of recipe `a.recipe`.
@@ -123,6 +124,9 @@ mod tests {
         let sealed = config(&args(spill::RECIPE, &["memory=1048576", "encrypt=gcm"])).unwrap();
         assert!(sealed.storage.encryption.is_some(), "encryption at rest");
         assert_eq!(sealed.memory_limit, Some(1 << 20));
+        let vectors = config(&args(sql::VECTOR_SQL_RECIPE, &[])).unwrap();
+        assert_eq!(vectors.cores, Some(2));
+        assert!(vectors.client.is_some());
     }
 
     #[test]
