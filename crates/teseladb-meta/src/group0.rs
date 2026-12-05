@@ -1118,6 +1118,19 @@ impl Group0Sm {
             .embedding_models
             .restored(backup_models, indexes)
             .map_err(Group0Error::EmbeddingModel)?;
+        // A provider's model an index pins is a model of the backup's provider of the tenant of the index's collection
+        // (026 FR-062), as when the index was created.
+        let providers = security.map(|s| &s.providers);
+        for s in indexes.search.values() {
+            let tenant =
+                catalog.by_number(s.collection).map(|(ns, _)| crate::tenants::split_db(&ns.db).0);
+            let unprovided = s.models.iter().filter(|p| p.is_provider()).any(|p| {
+                !tenant.zip(providers).is_some_and(|(t, all)| all.with_model(t, &p.name).is_some())
+            });
+            if unprovided {
+                return Err(Group0Error::EmbeddingModel(ModelError::NotFound));
+            }
+        }
         let mut restored = (*self.embedding_models).clone();
         restored.models = models;
         // The backup's embedding providers in place of the cluster's (026 FR-018), their models in the catalog as

@@ -618,6 +618,7 @@ fn embed_texts(
         mode: Mode::Document,
     };
     let rings = backend.provider_rings();
+    crate::embed_providers::take_for(backend, rings.as_ref(), config)?;
     let keys = rings.as_ref().map(|r| &r.keys);
     let deadline = Some(Duration::from_millis(u64::from(config.timeout_ms)));
     Ok(match crate::embed_provider::embed(keys, &ask, texts, deadline) {

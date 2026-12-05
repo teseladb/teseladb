@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use teseladb_bson::Document;
 use teseladb_crypto::at_rest::{CipherMode, KeyRing};
+use teseladb_meta::catalog::{CatalogCommand, Namespace};
 use teseladb_meta::command::{Group0Command, NodeAddrs, RestoredSecurity};
 use teseladb_meta::embedding_models::{
     ModelEntry, ModelError, ModelKind, ModelLevel, ModelSource, ModelState,
@@ -16,7 +17,9 @@ use teseladb_meta::embedding_providers::{
     seal_secret, secret_aad,
 };
 use teseladb_meta::group0::{Group0Error, Group0Result, Group0Sm, SNAPSHOT_VERSION};
+use teseladb_meta::indexes::{IndexCommand, SearchIndexKind, SearchModelPin};
 use teseladb_meta::node_versions::{FORMAT, key as node_key, restore_format};
+use teseladb_meta::tenants::qualified_db;
 use teseladb_types::{Decoder, Encoder, NodeId};
 
 const ENDPOINT: &str = "https://embeddings.example.net";
@@ -207,6 +210,64 @@ fn a_restore_replaces_the_clusters_providers_with_versions_it_never_gave() {
     assert!(restored > seen && restored > original, "{restored} after {seen} and {original}");
     let names = dst.embedding_models.provider_models.get(&1).unwrap();
     assert!(names.contains(MODEL) && !names.contains("own-model"));
+}
+
+const INDEX: [u8; 12] = [6; 12];
+
+/// [`source`] with a collection of tenant 1 whose search index embeds with the provider's [`MODEL`].
+fn source_with_index() -> Group0Sm {
+    let mut sm = source();
+    let ns = Namespace { db: qualified_db(1, "shop"), coll: "pets".into() };
+    let options = Document::new().to_bytes().unwrap();
+    let create = CatalogCommand::Create { ns, uuid: [9; 16], options, if_absent: false };
+    let Group0Result::Collection(c) = run(&mut sm, &Group0Command::Catalog(create)) else {
+        panic!("collection")
+    };
+    let pin = SearchModelPin {
+        name: MODEL.to_owned(),
+        version: 0,
+        sha256: [0; 32],
+        tokenizer_version: 0,
+        chunker_version: 1,
+    };
+    assert!(pin.is_provider());
+    let index = IndexCommand::CreateSearch {
+        id: INDEX,
+        at_ms: 1_000,
+        collection: c.id,
+        name: "ae".into(),
+        kind: SearchIndexKind::VectorSearch,
+        definition: vec![1],
+        models: vec![pin],
+    };
+    assert_eq!(run(&mut sm, &Group0Command::Indexes(index)), Group0Result::Ok);
+    sm
+}
+
+#[test]
+fn a_restore_brings_back_an_index_that_embeds_with_a_providers_model() {
+    let src = source_with_index();
+    let mut dst = cluster(false);
+    assert_eq!(run(&mut dst, &backup_of(&src)), Group0Result::Ok);
+    assert_eq!(dst.indexes.search.len(), 1, "the provider's index comes back");
+    assert!(dst.embedding_providers.with_model(1, MODEL).is_some());
+}
+
+#[test]
+fn an_index_whose_providers_model_the_backup_lacks_refuses_the_restore() {
+    let src = source_with_index();
+    let Group0Command::RestoreCatalog { catalog, indexes, security } = backup_of(&src) else {
+        unreachable!()
+    };
+    let mut security = security.expect("a backup carries its security");
+    security.providers = Default::default();
+    let cmd = Group0Command::RestoreCatalog { catalog, indexes, security: Some(security) };
+    let mut dst = cluster(false);
+    assert_eq!(
+        run(&mut dst, &cmd),
+        Group0Result::Err(Group0Error::EmbeddingModel(ModelError::NotFound))
+    );
+    assert!(dst.indexes.search.is_empty() && dst.embedding_providers.is_empty());
 }
 
 fn entry(name: &str) -> ModelEntry {

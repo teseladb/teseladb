@@ -562,7 +562,10 @@ impl EmbeddingModels {
                 }
             }
         }
-        for (s, p) in indexes.search.values().flat_map(|s| s.models.iter().map(move |p| (s, p))) {
+        // A provider's model is no entry of the catalog: the restore checks it against the
+        // backup's providers.
+        let pins = indexes.search.values().flat_map(|s| s.models.iter().map(move |p| (s, p)));
+        for (s, p) in pins.filter(|(_, p)| !p.is_provider()) {
             let key = ModelKey { name: p.name.clone(), version: p.version };
             let e = models.get_mut(&key).ok_or(ModelError::NotFound)?;
             if e.sha256 != p.sha256 || e.tokenizer_version != p.tokenizer_version {
