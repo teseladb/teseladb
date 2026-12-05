@@ -33,9 +33,10 @@ use crate::embed_source::{
     EmbedJob, EmbedSource, EmbedTally, NoJob, embed_counted, embed_passages, text_of,
 };
 use crate::index::{DumpError, mark_name};
-use crate::indexer::{Found, SegmentFile};
+use crate::indexer::{Found, FoundPassage, SegmentFile};
 use crate::query::search::{SearchError, value_at};
 use crate::query::vector_search::VectorQuery;
+use crate::query::vector_search::passages::{Candidate, Grouped, group};
 use crate::segment::data::{DocEntry, Passage, SegmentData, VectorData};
 use crate::segment::file::{self, Segment as File};
 use crate::segment::hnsw::{DEFAULT_M, Hnsw};
@@ -776,23 +777,35 @@ impl VectorIndexer {
             };
             // Every candidate comes back, so that equal scores go in key order below whatever
             // order the nodes were linked in.
+            let by_passage = self.fields.iter().any(|f| f.path == query.path && f.auto.is_some());
             let hits = match query.exact {
                 true => {
                     vector::exact(graph.hnsw.vectors(), &query.vector, similarity, usize::MAX, keep)
                 }
-                false => {
-                    let candidates = query.num_candidates.max(query.limit);
-                    graph.hnsw.candidates(&query.vector, candidates, keep)
-                }
+                false => candidates_by_document(graph, query, by_passage, keep),
             };
-            let mut hits: Vec<(f32, &Vec<u8>, &Stored)> =
-                hits.iter().filter_map(|h| stored(h.doc).map(|(k, d)| (h.score, k, d))).collect();
-            hits.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-            // A document once, with its best passage.
-            let mut seen = std::collections::BTreeSet::new();
-            hits.retain(|h| seen.insert(h.1));
-            hits.truncate(query.limit);
-            for (score, key, d) in hits {
+            let candidates: Vec<Candidate<&Vec<u8>, (Owner, &Stored)>> = hits
+                .iter()
+                .filter_map(|h| {
+                    let (key, d) = stored(h.doc)?;
+                    let owner = *graph.owners.get(h.doc as usize)?;
+                    Some(Candidate { doc: key, score: h.score, passage: (owner, d) })
+                })
+                .collect();
+            // `numCandidates` and `limit` count documents (026 FR-041).
+            let documents = match query.exact {
+                true => usize::MAX,
+                false => query.num_candidates.max(query.limit),
+            };
+            let mut grouped = group(candidates, documents, query.score_mode);
+            grouped.truncate(query.limit);
+            for Grouped { doc: key, score, best: (owner, d) } in grouped {
+                let passage = by_passage.then(|| FoundPassage {
+                    path: query.path.clone(),
+                    ordinal: owner.ordinal,
+                    start: owner.start,
+                    end: owner.end,
+                });
                 found.push(Found {
                     key: key.clone(),
                     score,
@@ -800,12 +813,38 @@ impl VectorIndexer {
                     token: None,
                     details: None,
                     highlights: None,
+                    passage,
                 });
             }
         }
         found.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| id_order(&a.doc, &b.doc)));
         found.truncate(query.limit);
         Ok(found)
+    }
+}
+
+/// The candidate graph nodes of an approximate `query` over `graph`: `numCandidates` of them, or,
+/// over the passages of an automatic embedding field, as many as give `numCandidates` documents,
+/// doubling the passages asked for until they do or the graph has no more (026 FR-041).
+fn candidates_by_document(
+    graph: &Graph,
+    query: &VectorQuery,
+    by_passage: bool,
+    keep: impl Fn(u32) -> bool,
+) -> Vec<vector::Scored> {
+    let want = query.num_candidates.max(query.limit);
+    let mut asked = want;
+    loop {
+        let hits = graph.hnsw.candidates(&query.vector, asked, &keep);
+        if !by_passage || hits.len() < asked || asked >= graph.owners.len() {
+            return hits;
+        }
+        let documents: std::collections::BTreeSet<u32> =
+            hits.iter().filter_map(|h| graph.owners.get(h.doc as usize).map(|o| o.node)).collect();
+        if documents.len() >= want {
+            return hits;
+        }
+        asked = asked.saturating_mul(2).min(graph.owners.len());
     }
 }
 
