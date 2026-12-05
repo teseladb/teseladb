@@ -11,8 +11,9 @@ use teseladb_bson::{Document, Value};
 /// What one operator did, in one fragment or partition or summed over all of them: what the driver counts.
 pub use teseladb_sqlexec::driver::OperatorStats as OperatorCounters;
 use teseladb_sqlexec::driver::PlanStats;
-use teseladb_sqlexec::physical_planner::PhysicalPlan;
+use teseladb_sqlexec::physical_planner::{OperatorSpec, PhysicalPlan, VectorScan};
 use teseladb_sqlexec::stage::{Exchange, ExchangeKind, Stage, StageId, StageKind, StagedPlan};
+use teseladb_sqlexec::vector_search::orders_by_distance;
 use teseladb_sqlplan::expr::LogicalPlan;
 
 /// The stages of `plan` run whole on one shard: one stage at the coordinator with every operator of the plan, each
@@ -40,9 +41,21 @@ pub struct AnalyzeCounters {
     by_operator: BTreeMap<(StageId, usize), OperatorCounters>,
     /// The most memory one fragment, partition or the coordinator of each stage held at once.
     peaks: BTreeMap<StageId, u64>,
+    /// The microseconds the embedding of the query of a vector search took (026 FR-058), when it was embedded.
+    query_embedding_micros: Option<u64>,
 }
 
 impl AnalyzeCounters {
+    /// Keeps `micros`, the time the query of the statement's vector search took to embed.
+    pub fn record_query_embedding(&mut self, micros: u64) {
+        self.query_embedding_micros = Some(micros);
+    }
+
+    /// The time the query of the statement's vector search took to embed, when it was embedded.
+    pub fn query_embedding_micros(&self) -> Option<u64> {
+        self.query_embedding_micros
+    }
+
     /// Keeps `bytes`, the most memory one fragment or partition of stage `stage` held at once, when it is above the
     /// peak kept for the stage.
     pub fn record_peak(&mut self, stage: StageId, bytes: u64) {
@@ -88,6 +101,84 @@ pub const EXPLAIN_ARCHIVE_LINE: &str = "archive: each fragment reads its range, 
 /// fragments may answer from statistics (025 T240).
 pub const EXPLAIN_ARCHIVE_STATISTICS_LINE: &str = "statistics: the row groups of the released files a fragment takes whole answer from their statistics; its range and the other row groups are read";
 
+/// The line `EXPLAIN` gives a stage whose order by a vector distance searches no index (026 FR-058).
+pub const EXPLAIN_EXACT_VECTOR_LINE: &str =
+    "vector search: exact, without an index: the distance of every row is computed";
+
+/// The line `EXPLAIN ANALYZE` gives a vector search whose query is a vector, which nothing embeds (026 FR-058).
+pub const EXPLAIN_QUERY_VECTOR_LINE: &str = "query embedding: none, the query is a vector";
+
+/// What a stage says of a vector search: the search of an index by its scan, or an order by a distance computed over
+/// every row when the plan searches no index.
+enum VectorLine<'a> {
+    Index(&'a VectorScan),
+    Exact,
+}
+
+/// The vector search `stage` holds, if any; `searched` tells whether any stage of the plan searches an index.
+fn vector_line(stage: &Stage, searched: bool) -> Option<VectorLine<'_>> {
+    stage.operators.iter().find_map(|op| match op {
+        OperatorSpec::Scan(scan) => scan.vector.as_ref().map(VectorLine::Index),
+        op if !searched && orders_by_distance(op) => Some(VectorLine::Exact),
+        _ => None,
+    })
+}
+
+/// Whether a stage of `physical` reads a range by the search of a vector index.
+fn searches_index(physical: &StagedPlan) -> bool {
+    physical
+        .stages
+        .iter()
+        .flat_map(|stage| &stage.operators)
+        .any(|op| matches!(op, OperatorSpec::Scan(scan) if scan.vector.is_some()))
+}
+
+fn index_text(search: &VectorScan) -> String {
+    format!(
+        "vector search: index {} on {} ({}), {} candidates per range, the {} nearest, {}",
+        search.index,
+        search.column,
+        search.similarity.name(),
+        search.candidates,
+        search.k,
+        if search.exact { "exact" } else { "approximate" }
+    )
+}
+
+/// The lines of a stage's vector search, and with `counters` the time of the query's embedding.
+fn vector_text(line: &VectorLine<'_>, counters: Option<&AnalyzeCounters>) -> Vec<String> {
+    let mut lines = vec![match line {
+        VectorLine::Index(search) => index_text(search),
+        VectorLine::Exact => EXPLAIN_EXACT_VECTOR_LINE.to_owned(),
+    }];
+    if let Some(counters) = counters {
+        lines.push(match counters.query_embedding_micros {
+            Some(micros) => format!("query embedding: {micros}us"),
+            None => EXPLAIN_QUERY_VECTOR_LINE.to_owned(),
+        });
+    }
+    lines
+}
+
+/// The document of a stage's vector search: `index`, `column`, `similarity`, `candidatesPerRange`, `k` and `exact`, or
+/// only `exact: true` without an index; with `counters`, `queryEmbeddingMicros` when the query was embedded.
+fn vector_document(line: &VectorLine<'_>, counters: Option<&AnalyzeCounters>) -> Document {
+    let mut doc = match line {
+        VectorLine::Index(search) => Document::new()
+            .with("index", search.index.as_str())
+            .with("column", search.column.as_str())
+            .with("similarity", search.similarity.name())
+            .with("candidatesPerRange", count(search.candidates))
+            .with("k", count(search.k))
+            .with("exact", search.exact),
+        VectorLine::Exact => Document::new().with("exact", true),
+    };
+    if let Some(micros) = counters.and_then(|counters| counters.query_embedding_micros) {
+        doc = doc.with("queryEmbeddingMicros", count(micros));
+    }
+    doc
+}
+
 /// [`explain_text`] where `archived` says which collections (`database.collection`) released windows to the cold
 /// tier: their leaf stages show what they read of the files.
 pub fn explain_text_with(
@@ -101,8 +192,14 @@ pub fn explain_text_with(
         let _ = writeln!(out, "  {line}");
     }
     out.push_str("Physical plan:\n");
+    let searched = searches_index(physical);
     for stage in &physical.stages {
         let _ = writeln!(out, "Stage {}: {}", stage.id, place(stage));
+        if let Some(line) = vector_line(stage, searched) {
+            for text in vector_text(&line, counters) {
+                let _ = writeln!(out, "  {text}");
+            }
+        }
         if let StageKind::Leaf { fragments, collection, .. } = &stage.kind {
             for range in fragments {
                 let _ = writeln!(
@@ -180,10 +277,17 @@ pub fn explain_document_with(
     counters: Option<&AnalyzeCounters>,
     archived: &dyn Fn(&str) -> bool,
 ) -> Document {
+    let searched = searches_index(physical);
     let stages: Vec<Value> = physical
         .stages
         .iter()
-        .map(|stage| Value::Document(stage_document(physical, stage, counters, archived)))
+        .map(|stage| {
+            let mut doc = stage_document(physical, stage, counters, archived);
+            if let Some(line) = vector_line(stage, searched) {
+                doc = doc.with("vectorSearch", vector_document(&line, counters));
+            }
+            Value::Document(doc)
+        })
         .collect();
     Document::new().with("logical", logical.display_indent().to_string()).with("stages", stages)
 }
