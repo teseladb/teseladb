@@ -11,10 +11,12 @@
 //!
 //! - [`cpu`], the detection of the instructions.
 //! - [`cores`], the aarch64 cores with narrow loads.
+//! - [`cache`], the size of the second-level cache, which sizes the blocks of the attention by blocks.
 //! - [`FloatKernel`], the kernels of the `f32` and `f64` matrix products, in the original's order: on x86_64 SSE2,
 //!   then AVX if the system saves its registers, then FMA3 if the CPU also has AVX2, then AVX-512F inside the FMA3
 //!   step; on aarch64 NEON.
 
+pub mod cache;
 pub mod cores;
 pub mod cpu;
 

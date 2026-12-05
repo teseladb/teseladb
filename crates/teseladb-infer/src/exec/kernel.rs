@@ -400,6 +400,9 @@ pub struct KernelContext<'a> {
     outputs: &'a mut [KernelOutput],
     memory: &'a mut JobMemory,
     parallel: &'a dyn Parallel,
+    /// The bytes of the second-level cache of the machine, as the program read them from its system; 0 when it gave
+    /// none.
+    l2_cache_size: usize,
 }
 
 impl fmt::Debug for KernelContext<'_> {
@@ -425,7 +428,22 @@ impl<'a> KernelContext<'a> {
         memory: &'a mut JobMemory,
         parallel: &'a dyn Parallel,
     ) -> KernelContext<'a> {
-        KernelContext { node, inputs, outputs, memory, parallel }
+        KernelContext { node, inputs, outputs, memory, parallel, l2_cache_size: 0 }
+    }
+
+    /// The context with the size in bytes of the machine's second-level cache, which the program reads from its
+    /// system (sysfs on Linux, `hw.l2cachesize` on macOS) as the original's environment does; the kernels that size
+    /// their blocks to it (MultiHeadAttention) read it, the crate reads no file.
+    #[must_use]
+    pub fn with_l2_cache_size(mut self, bytes: usize) -> KernelContext<'a> {
+        self.l2_cache_size = bytes;
+        self
+    }
+
+    /// The size in bytes of the machine's second-level cache the program gave, 0 when it gave none.
+    #[must_use]
+    pub fn l2_cache_size(&self) -> usize {
+        self.l2_cache_size
     }
 
     /// The node.

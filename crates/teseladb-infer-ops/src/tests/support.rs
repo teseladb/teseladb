@@ -125,6 +125,11 @@ pub(crate) struct OpTester {
     pre_packed: Cell<usize>,
     /// Whether the shape inference sees the inputs' shapes (the original's `AddShapeToTensorData`).
     shape_to_tensor_data: bool,
+    /// The kernels the node is looked up in: those of the CPU unless a test gives its own, as the original's tests
+    /// that run a kernel with a variable of its environment set.
+    registry: Option<&'static KernelRegistry>,
+    /// The bytes of the second-level cache the runs give the kernel, 0 for none.
+    l2_cache_size: usize,
 }
 
 impl OpTester {
@@ -160,7 +165,21 @@ impl OpTester {
             pre_pack: true,
             pre_packed: Cell::new(0),
             shape_to_tensor_data: true,
+            registry: None,
+            l2_cache_size: 0,
         }
+    }
+
+    /// Gives the runs a second-level cache of `bytes`, as the program gives the size it read from its system.
+    pub(crate) fn set_l2_cache_size(&mut self, bytes: usize) -> &mut Self {
+        self.l2_cache_size = bytes;
+        self
+    }
+
+    /// Looks the node up in `registry` and not in the kernels of the CPU.
+    pub(crate) fn set_registry(&mut self, registry: &'static KernelRegistry) -> &mut Self {
+        self.registry = Some(registry);
+        self
     }
 
     /// Gives the test's tensors and the node's job `bytes` of memory each, for a test whose shapes need more than
@@ -351,7 +370,10 @@ impl OpTester {
 
     /// Runs the node and gives its outputs, or the reason it does not run; a left-out output is `None`.
     fn produced(&mut self) -> Result<Vec<Option<Tensor<'static>>>, String> {
-        let registry = registry()?;
+        let registry = match self.registry {
+            Some(registry) => registry,
+            None => registry()?,
+        };
         let graph = self.graph();
         let node = &graph.nodes[0];
         let kernel = registry.find(&graph, node).map_err(|e| e.to_string())?;
@@ -376,7 +398,8 @@ impl OpTester {
             })
             .collect();
         let mut memory = JobMemory::new(self.memory_limit);
-        let mut ctx = KernelContext::new(node, &inputs, &mut slots, &mut memory, &self.parallel);
+        let mut ctx = KernelContext::new(node, &inputs, &mut slots, &mut memory, &self.parallel)
+            .with_l2_cache_size(self.l2_cache_size);
         kernel.compute(&mut ctx).map_err(|e| e.to_string())?;
         slots
             .iter_mut()

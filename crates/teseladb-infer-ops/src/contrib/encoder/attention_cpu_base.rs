@@ -4,8 +4,8 @@
 //! and its helpers (`attention_helper.h`): the scores `Q·Kᵀ` scaled, plus the mask and the attention bias, through a
 //! softmax, times `V`. The past keys and values go before the new ones in the present state. The products are those of
 //! `teseladb-infer-math` and the softmax its function; the work goes over the job's threads by head as the original's
-//! thread pool splits it. The beam search of `ApplyAttentionWithBeams` belongs to an operator this kernel family does
-//! not register (DecoderMaskedMultiHeadAttention) and is not translated.
+//! thread pool splits it. [`apply_attention_with_beams`] is the original's `ApplyAttentionWithBeams`, which
+//! MultiHeadAttention runs for one new token over a past shared with the present and a cache of beams.
 
 use teseladb_infer::exec::{KernelError, Parallel};
 use teseladb_infer_math::func::{self, SoftmaxMode};
@@ -397,6 +397,197 @@ pub(super) fn apply_attention(
             let dest = (batch_index * s + j) * a.v_hidden_size + head_index * hv;
             o.output[dest..dest + hv].copy_from_slice(row);
         }
+    }
+    Ok(())
+}
+
+/// The inputs of [`apply_attention_with_beams`]: `Q`, `K` and `V` of the new token, `(B, N, 1, H)` and
+/// `(B, N, 1, H_v)`; the past keys and values `(B, N, M, H)` shared with the present, of which the first `P` positions
+/// are filled; and the cache of beams `(B / W, W, M)`, the beam each past position of each sequence reads.
+pub(super) struct BeamInputs<'a> {
+    pub(super) q: &'a [f32],
+    pub(super) k: &'a [f32],
+    pub(super) v: &'a [f32],
+    /// A mask of `(B, P + 1)`.
+    pub(super) mask_index: Option<&'a [i32]>,
+    pub(super) past_key: Option<&'a [f32]>,
+    pub(super) past_value: Option<&'a [f32]>,
+    pub(super) attention_bias: Option<&'a [f32]>,
+    pub(super) broadcast_attn_bias_dim_0: bool,
+    pub(super) broadcast_attn_bias_dim_1: bool,
+    pub(super) cache_indirection: &'a [i32],
+    pub(super) batch_size: usize,
+    pub(super) past_sequence_length: usize,
+    pub(super) max_sequence_length: usize,
+    pub(super) head_size: usize,
+    pub(super) v_head_size: usize,
+    pub(super) beam_width: usize,
+}
+
+/// The outputs of [`apply_attention_with_beams`]: the output `(B, 1, N·H_v)`, the present keys and values
+/// `(B, N, M, H)` and `(B, N, M, H_v)` with the past already in them, and the scores before the softmax `(B, N, 1, T)`.
+pub(super) struct BeamOutputs<'a> {
+    pub(super) output: &'a mut [f32],
+    pub(super) present_key: &'a mut [f32],
+    pub(super) present_value: &'a mut [f32],
+    pub(super) output_qk: Option<&'a mut [f32]>,
+}
+
+fn beam_error(message: &str) -> KernelError {
+    KernelError::Invalid(message.to_string())
+}
+
+/// The original's `ValidateCacheIndirectionValues`: every beam the first `P` positions of each sequence read is one of
+/// the `W` beams.
+fn validate_cache_indirection_values(a: &BeamInputs<'_>) -> Result<(), KernelError> {
+    if a.beam_width == 0 || a.past_sequence_length == 0 {
+        return Ok(());
+    }
+    for batch_beam_index in 0..a.batch_size {
+        for position in 0..a.past_sequence_length {
+            let at = batch_beam_index * a.max_sequence_length + position;
+            let beam_index = *a
+                .cache_indirection
+                .get(at)
+                .ok_or_else(|| beam_error("cache_indirection is shorter than its positions"))?;
+            if usize::try_from(beam_index).map_or(true, |beam| beam >= a.beam_width) {
+                return Err(KernelError::Invalid(format!(
+                    "cache_indirection beam index out of range. Expected [0, {}), got {beam_index} at flattened \
+                     batch_beam index {batch_beam_index}, sequence position {position}",
+                    a.beam_width
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The beam position `j` of sequence `batch_index` reads, as an offset into the past of `(B, N, M, size)` for head
+/// `head_index`: the original's `beam_offset + beam_batch_offset + j · size`.
+fn beam_past_offset(
+    a: &BeamInputs<'_>,
+    n: usize,
+    (batch_index, head_index, j): (usize, usize, usize),
+    size: usize,
+) -> usize {
+    let beam = a.cache_indirection[batch_index * a.max_sequence_length + j] as usize;
+    let beam_batch_index = batch_index / a.beam_width;
+    let beam_offset = beam * n * a.max_sequence_length * size;
+    let beam_batch_offset =
+        (beam_batch_index * a.beam_width * n + head_index) * a.max_sequence_length * size;
+    beam_offset + beam_batch_offset + j * size
+}
+
+fn dot(x: &[f32], y: &[f32]) -> f32 {
+    x.iter().zip(y).map(|(a, b)| a * b).sum()
+}
+
+/// The original's `ComputeAttentionProbsWithBeams`: the scores of the new token against the past keys of the beams its
+/// cache names and against its own key, scaled, plus the attention bias and the mask.
+fn attention_probs_with_beams(
+    base: &AttentionBase,
+    parallel: &dyn Parallel,
+    a: &BeamInputs<'_>,
+    past_key: &[f32],
+    probs: &mut [f32],
+) -> Result<(), KernelError> {
+    let (n, p, h) = (base.num_heads, a.past_sequence_length, a.head_size);
+    let t = p + 1;
+    let scale = if base.scale == 0.0 { 1.0 / (h as f32).sqrt() } else { base.scale };
+    for_each_chunk(parallel, probs, t, &|i, row| {
+        let (batch_index, head_index) = (i / n, i % n);
+        let beam_batch_index = batch_index / a.beam_width;
+        let bias_base = ((if a.broadcast_attn_bias_dim_0 { 0 } else { beam_batch_index * n })
+            + (if a.broadcast_attn_bias_dim_1 { 0 } else { head_index }))
+            * t;
+        let q_vec = &a.q[i * h..(i + 1) * h];
+        let masked = |position: usize| {
+            a.mask_index.is_some_and(|mask| mask[batch_index * t + position] == 0)
+        };
+        let mut finish = |position: usize, score: f32| {
+            let mut score = score * scale;
+            if let Some(bias) = a.attention_bias {
+                score += bias[bias_base + position];
+            }
+            if masked(position) {
+                score += base.mask_filter_value;
+            }
+            row[position] = score;
+        };
+        finish(p, dot(q_vec, &a.k[i * h..(i + 1) * h]));
+        for j in 0..p {
+            let offset = beam_past_offset(a, n, (batch_index, head_index, j), h);
+            finish(j, dot(q_vec, &past_key[offset..offset + h]));
+        }
+        Ok(())
+    })
+}
+
+/// The original's `ApplyAttentionWithBeams`, for one new token (`S = 1`, `T = P + 1`).
+///
+/// # Errors
+///
+/// [`KernelError::Invalid`] for a beam of the cache outside `[0, W)`, as the original, and for a past that is missing
+/// or does not hold its positions, which the original reads without a check.
+pub(super) fn apply_attention_with_beams(
+    base: &AttentionBase,
+    kernel: FloatKernel,
+    parallel: &dyn Parallel,
+    a: &BeamInputs<'_>,
+    o: BeamOutputs<'_>,
+) -> Result<(), KernelError> {
+    validate_cache_indirection_values(a)?;
+    let (n, p, m) = (base.num_heads, a.past_sequence_length, a.max_sequence_length);
+    let (h, hv) = (a.head_size, a.v_head_size);
+    let t = p + 1;
+    let bh = a.batch_size * n;
+    let (past_key, past_value) = match (a.past_key, a.past_value) {
+        (Some(k), Some(v)) => (k, v),
+        _ if p == 0 => (&[][..], &[][..]),
+        _ => return Err(beam_error("the beams read a past that is not given")),
+    };
+    if t > m
+        || a.beam_width == 0
+        || o.present_key.len() < bh * m * h
+        || o.present_value.len() < bh * m * hv
+        || (p > 0 && (past_key.len() < bh * m * h || past_value.len() < bh * m * hv))
+    {
+        return Err(beam_error("the past and present of the beams do not hold their positions"));
+    }
+
+    // attention_probs(B, N, 1, T) = scale · Q × K'ᵀ + attention bias + mask, then the softmax.
+    let mut probs = vec![0.0f32; bh * t];
+    attention_probs_with_beams(base, parallel, a, past_key, &mut probs)?;
+    // Append the current key to the present key (the past and the present share their buffer).
+    for i in 0..bh {
+        let at = (i * m + p) * h;
+        o.present_key[at..at + h].copy_from_slice(&a.k[i * h..(i + 1) * h]);
+    }
+    if let Some(output_qk) = o.output_qk {
+        output_qk.copy_from_slice(&probs);
+    }
+    for_each_chunk(parallel, &mut probs, t, &|_, row| softmax_in_place(kernel, row, t))?;
+
+    // out(B, N, 1, H_v) = attention_probs(B, N, 1, T) × V(B, N, T, H_v), the past values of the cache's beams.
+    let probs = &probs;
+    for_each_chunk(parallel, o.output, hv, &|i, out| {
+        let (batch_index, head_index) = (i / n, i % n);
+        let row = &probs[i * t..(i + 1) * t];
+        for (x, &v) in out.iter_mut().zip(&a.v[i * hv..(i + 1) * hv]) {
+            *x = row[p] * v;
+        }
+        for (j, &weight) in row.iter().enumerate().take(p) {
+            let offset = beam_past_offset(a, n, (batch_index, head_index, j), hv);
+            for (x, &v) in out.iter_mut().zip(&past_value[offset..offset + hv]) {
+                *x += weight * v;
+            }
+        }
+        Ok(())
+    })?;
+    // Append the current value to the present value.
+    for i in 0..bh {
+        let at = (i * m + p) * hv;
+        o.present_value[at..at + hv].copy_from_slice(&a.v[i * hv..(i + 1) * hv]);
     }
     Ok(())
 }

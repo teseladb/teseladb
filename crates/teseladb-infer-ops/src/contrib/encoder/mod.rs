@@ -28,6 +28,7 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
     attention::register(registry)?;
     embed_layer_norm::register(registry)?;
     mrotary_embedding::register(registry)?;
+    multihead_attention::register(registry)?;
     rotary_embedding::register(registry)?;
     simplified_layer_norm::register(registry)?;
     skip_layer_norm::register(registry)
@@ -38,6 +39,7 @@ mod attention_base;
 mod attention_cpu_base;
 mod embed_layer_norm;
 mod mrotary_embedding;
+mod multihead_attention;
 mod multihead_attention_helper;
 mod rotary_embedding;
 mod simplified_layer_norm;
@@ -49,6 +51,8 @@ mod attention_tests;
 mod embed_layer_norm_tests;
 #[cfg(test)]
 mod mrotary_embedding_tests;
+#[cfg(test)]
+mod multihead_attention_tests;
 #[cfg(test)]
 mod rotary_embedding_tests;
 #[cfg(test)]
