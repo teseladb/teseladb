@@ -53,6 +53,10 @@ fn main() {
                 "reading_or_searching_a_vector_by_sql_needs_find_on_its_collection",
                 reading_or_searching_a_vector_by_sql_needs_find_on_its_collection,
             ),
+            (
+                "the_examples_of_the_native_sql_page_run_on_a_node",
+                the_examples_of_the_native_sql_page_run_on_a_node,
+            ),
         ],
         &[("node", |a| config(a.join.clone())), ("secured", |a| secured::config(a.join.clone()))],
     );
@@ -759,6 +763,103 @@ fn reading_or_searching_a_vector_by_sql_needs_find_on_its_collection() {
             } else {
                 assert_eq!(code(&r), Some(UNAUTHORIZED), "{name}: {sql}: {r:?}");
             }
+        }
+    }
+    node.stop();
+}
+
+/// The statements of the `sql` blocks of the section `## Vectors` of `docs/native-sql.md`, in order: each ends with a
+/// `;` at the end of its line.
+#[cfg(target_os = "linux")]
+fn page_examples() -> Vec<String> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/native-sql.md");
+    let page = std::fs::read_to_string(path).expect("the page");
+    let start = page.find("\n## Vectors\n").expect("the section");
+    let section = &page[start + 1..];
+    let section = &section[..section[3..].find("\n## ").map_or(section.len(), |end| end + 3)];
+    let mut statements = Vec::new();
+    let mut in_block = false;
+    let mut statement = String::new();
+    for line in section.lines() {
+        match (in_block, line.trim()) {
+            (false, "```sql") => in_block = true,
+            (true, "```") => in_block = false,
+            (true, text) => {
+                statement.push_str(text);
+                statement.push('\n');
+                if text.ends_with(';') {
+                    statements.push(statement.trim().trim_end_matches(';').to_owned());
+                    statement.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(statement.is_empty(), "a statement without its `;`: {statement}");
+    statements
+}
+
+/// 026 FR-053 (T164): every example of the section on vectors of `docs/native-sql.md` runs on a node, over the
+/// collection the section describes; an order by a distance it says searches the index does.
+#[cfg(target_os = "linux")]
+fn the_examples_of_the_native_sql_page_run_on_a_node() {
+    let node =
+        Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
+            .expect("a node");
+    assert!(node.wait_ready(READY));
+    assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
+    let mut c = Client::new(&node);
+    let rows: Vec<Value> = (1..=6)
+        .map(|i: i32| {
+            let v = [f64::from(i) / 10.0, f64::from(i) / 5.0, 0.3];
+            Value::Document(
+                Document::new().with("_id", i).with("emb", array(&v)).with("cat", i % 2),
+            )
+        })
+        .collect();
+    let r = c.run(DB, Document::new().with("insert", "docs").with("documents", rows));
+    assert!(ok(&r), "{r:?}");
+    let field = |kind: &str, path: &str| Document::new().with("type", kind).with("path", path);
+    let emb = field("vector", "emb").with("numDimensions", 3).with("similarity", "euclidean");
+    let fields = vec![Value::Document(emb), Value::Document(field("filter", "cat"))];
+    let index = Document::new()
+        .with("name", "by_emb")
+        .with("type", "vectorSearch")
+        .with("definition", Document::new().with("fields", Value::Array(fields)));
+    let r = c.run(
+        DB,
+        Document::new()
+            .with("createSearchIndexes", "docs")
+            .with("indexes", Value::Array(vec![Value::Document(index)])),
+    );
+    assert!(ok(&r), "{r:?}");
+    until("a queryable vector index", || {
+        let r = c.run(DB, Document::new().with("listSearchIndexes", "docs"));
+        let ready = batch(&r, "firstBatch").iter().any(|i| {
+            matches!(i, Value::Document(d) if d.get("queryable") == Some(&Value::Boolean(true)))
+        });
+        ready.then_some(())
+    });
+    let examples = page_examples();
+    assert!(examples.len() >= 10, "{examples:?}");
+    // An order by a distance searches the index while `vector_index_scan` is on, and is exact while it is off.
+    let mut scan_on = true;
+    for sql in &examples {
+        let before = vector_searches();
+        let r = run(&mut c, sql, 7);
+        assert!(ok(&r), "{sql}: {r:?}");
+        if let Some(value) = sql.strip_prefix("SET vector_index_scan = ") {
+            scan_on = value == "on";
+        }
+        if !sql.contains("ORDER BY") || sql.starts_with("EXPLAIN") {
+            continue;
+        }
+        let searched = vector_searches() > before;
+        if searched != scan_on {
+            let explained = run(&mut c, &format!("EXPLAIN {sql}"), 7);
+            panic!(
+                "{sql}: searched the index {searched}, vector_index_scan on {scan_on}; {explained:?}"
+            );
         }
     }
     node.stop();
