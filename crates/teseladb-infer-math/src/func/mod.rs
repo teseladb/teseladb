@@ -18,6 +18,7 @@ mod compute;
 mod eltwise;
 mod erf;
 mod flashattn;
+mod flashattn_gqa;
 mod lanes;
 mod logistic;
 mod rotary;
@@ -34,10 +35,13 @@ mod tests_avx512;
 mod tests_cast;
 #[cfg(test)]
 mod tests_flashattn;
+#[cfg(test)]
+mod tests_flashattn_gqa;
 
 use crate::gemm::GemmError;
 use crate::platform::FloatKernel;
 pub use flashattn::FlashAttention;
+pub use flashattn_gqa::{FlashAttentionGqa, GqaAttentionBias};
 use lanes::{Lanes, Portable4};
 pub use transpose::TransposeElement;
 #[cfg(target_arch = "x86_64")]
@@ -61,6 +65,13 @@ pub enum FuncError {
     BlockSize,
     /// A batch past the last one of the attention by blocks.
     Batch(usize),
+    /// Query heads that the key-value heads do not divide into groups.
+    Heads {
+        /// The query heads.
+        num_heads: usize,
+        /// The key-value heads.
+        kv_num_heads: usize,
+    },
     /// A product of the attention by blocks was refused.
     Product(GemmError),
 }
@@ -75,6 +86,10 @@ impl std::fmt::Display for FuncError {
             FuncError::RotaryDim(d) => write!(f, "a rotary dimension of {d}, which is not even"),
             FuncError::BlockSize => f.write_str("a block of the attention with no rows"),
             FuncError::Batch(b) => write!(f, "batch {b} is past the last one of the attention"),
+            FuncError::Heads { num_heads, kv_num_heads } => write!(
+                f,
+                "{num_heads} query heads do not split into groups of {kv_num_heads} key-value heads"
+            ),
             FuncError::Product(e) => write!(f, "a product of the attention: {e}"),
         }
     }

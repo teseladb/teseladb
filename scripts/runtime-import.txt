@@ -128,6 +128,7 @@ crates/teseladb-infer-math/src/func/compute.rs
 crates/teseladb-infer-math/src/func/eltwise.rs
 crates/teseladb-infer-math/src/func/erf.rs
 crates/teseladb-infer-math/src/func/flashattn.rs
+crates/teseladb-infer-math/src/func/flashattn_gqa.rs
 crates/teseladb-infer-math/src/func/lanes.rs
 crates/teseladb-infer-math/src/func/lanes_x86.rs
 crates/teseladb-infer-math/src/func/logistic.rs
