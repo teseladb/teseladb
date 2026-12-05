@@ -2521,8 +2521,18 @@ impl Backend for ServerBackend {
                 crate::tenant_limits::embed_refusal(&name, rate)
             })
         };
-        let embedded =
-            crate::embed_query::embed(ask, || self.embed_models().map(|v| v.models), admit)?;
+        let embedded = if crate::embed_query::is_provided(ask) {
+            // A model of the tenant's provider: its configuration names the key of the cache (FR-072).
+            let view = self.embed_models()?;
+            let rings = self.h.routes.provider_keys();
+            let keys = rings.as_ref().map(|r| &r.keys);
+            let provider = view.providers.with_model(tenant, ask.field.catalog_name());
+            crate::embed_query::embed_provided(ask, provider, admit, |p, text| {
+                crate::embed_provider::query(keys, p, text)
+            })?
+        } else {
+            crate::embed_query::embed(ask, || self.embed_models().map(|v| v.models), admit)?
+        };
         if rate > 0 && !embedded.cache_hit {
             let tokens = crate::embed_query::tokens_of(ask);
             let limiter = self.routes().limiter();

@@ -15,7 +15,8 @@ use teseladb_bson::{Document, Value};
 pub use analyzers::CustomAnalyzer;
 pub use auto_embed::{
     AutoEmbedField, AutoEmbedForm, CatalogModel, EmbedContext, MODALITY_TEXT, ModelKind,
-    ModelLevel, ModelState, Quantization, TYPE_AUTO_EMBED, TYPE_AUTO_EMBED_VECTOR, TYPE_TEXT,
+    ModelLevel, ModelState, PROVIDER_DEFAULT_DIMENSIONS, Quantization, TYPE_AUTO_EMBED,
+    TYPE_AUTO_EMBED_VECTOR, TYPE_TEXT,
 };
 pub use chunking::{Chunking, pin_chunker_version};
 pub use fields::{Dynamic, FieldMapping, Mapping, StringField};

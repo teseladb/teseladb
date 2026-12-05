@@ -15,27 +15,35 @@
 //!   is `EmbeddingDimensionMismatch`. A node that does not hold the copy yet answers `EmbeddingModelNotReady`, and so
 //!   does a built-in model while the binary carries no table (026 T061).
 //! - Level 2 answers `EmbeddingInferenceUnavailable` until the inference threads of phase 4 run encoders (T316).
-//! - Level 3 answers `EmbeddingProviderUnavailable` until the provider's client of phase 5 sends texts (T187).
+//! - Level 3, a model of the tenant's provider that the index pins by name, asks the provider with its `queryKey`
+//!   and the query mode ([`embed_provided`], [`crate::embed_provider`]); a tenant without a provider of the model,
+//!   or a provider that does not answer, gives `EmbeddingProviderUnavailable` with the reason.
 //!
 //! Each core keeps the vectors it embedded in its own [`QueryCache`] (FR-040, T103), keyed by the tenant, the pinned
 //! model's identity (name, version and SHA-256 of its file), the dimensions, the query mode and the SHA-256 of the
 //! text, so that the same query on the same core does not embed again and a tenant never hits another's entry. The
 //! cache lives in the core's thread and is bounded by `--embed-query-cache-bytes` ([`set_capacity`]); its hits and
 //! bytes go to `teseladb_embed_query_cache_hits_total` and `teseladb_embed_query_cache_bytes`. A failed embedding is
-//! not kept. A model of a provider has no key: its identity needs the version of the provider's configuration, which
-//! the pins do not carry, and the provider's client (T187) brings it.
+//! not kept. The key of a provider's model names the provider, the model and the version of the provider's
+//! configuration, which Group 0 raises with every change, so [`key_of`] gives none for it and [`embed_provided`]
+//! makes it from the configuration it reads.
 
 use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use teseladb_embed::cache::{EmbedMode, ModelIdentity, QueryCache, QueryKey};
+use teseladb_embed::provider::Mode;
 use teseladb_embed::query::{QueryEmbedError, QueryScratch};
 use teseladb_embed::static_model::kernels::RowSums;
 use teseladb_meta::embedding_models::{
     EmbeddingModels, ModelEntry, ModelKey, ModelLevel, ModelSource, ModelState,
 };
+#[cfg(doc)]
+use teseladb_meta::embedding_providers::EmbeddingProviders;
+use teseladb_meta::embedding_providers::ProviderConfig;
 use teseladb_meta::indexes::SearchModelPin;
+use teseladb_search::definition::PROVIDER_DEFAULT_DIMENSIONS;
 use teseladb_wire::commands::{EmbeddedQuery, QueryToEmbed};
 use teseladb_wire::error::{
     BAD_VALUE, CommandError, EMBEDDING_DIMENSION_MISMATCH, EMBEDDING_INFERENCE_UNAVAILABLE,
@@ -43,6 +51,7 @@ use teseladb_wire::error::{
     EMBEDDING_PROVIDER_UNAVAILABLE,
 };
 
+use crate::embed_provider::ProviderAsk;
 use crate::{embed_metrics, embed_models};
 
 /// `--embed-query-cache-bytes` by default: 16 MiB per core (`contracts/options-metrics.md`).
@@ -69,7 +78,7 @@ fn core() -> usize {
 /// The key of `ask` in a core's cache: `None` for a model the index does not pin, a provider's.
 #[must_use]
 pub fn key_of(ask: &QueryToEmbed<'_>) -> Option<QueryKey> {
-    let pin = pin_of(ask)?;
+    let pin = pin_of(ask).filter(|p| !p.is_provider())?;
     let model =
         ModelIdentity::Cluster { name: pin.name.clone(), version: pin.version, sha256: pin.sha256 };
     // A field without `numDimensions` takes the model's: 0 names them in the key.
@@ -150,6 +159,53 @@ pub fn embed(
     }
 }
 
+/// Whether the model of `ask`'s field is one of its tenant's provider ([`SearchModelPin::provider`]), which
+/// [`embed_provided`] embeds.
+#[must_use]
+pub fn is_provided(ask: &QueryToEmbed<'_>) -> bool {
+    pin_of(ask).is_some_and(SearchModelPin::is_provider)
+}
+
+/// The dimensions a provider's vector of `ask` takes: the field's, or the default of a provider's model.
+fn provider_dimensions(ask: &QueryToEmbed<'_>) -> u32 {
+    let asked = ask.field.dimensions.unwrap_or(PROVIDER_DEFAULT_DIMENSIONS);
+    u32::try_from(asked).unwrap_or(0)
+}
+
+/// The vector of `ask`, whose model is one of its tenant's provider (026 FR-039, FR-072): from this core's cache, or
+/// asked of `provider`, the tenant's provider that has the model, by `send`, in the query mode, once `admit` lets it
+/// ([`EmbeddingProviders::with_model`] finds it). The key
+/// of the cache names the provider, the model and the version of the provider's configuration, so a configuration that
+/// changes never answers with a vector of the one before.
+///
+/// # Errors
+///
+/// `EmbeddingProviderUnavailable` when the tenant has no provider of the model, and what `admit` and `send` answer.
+pub fn embed_provided(
+    ask: &QueryToEmbed<'_>,
+    provider: Option<&ProviderConfig>,
+    admit: impl FnOnce() -> Result<(), CommandError>,
+    send: impl FnOnce(&ProviderAsk<'_>, &str) -> Result<Vec<f32>, CommandError>,
+) -> Result<EmbeddedQuery, CommandError> {
+    let name = ask.field.catalog_name();
+    let Some(config) = provider else {
+        return Err(provider_unavailable(name));
+    };
+    let dimensions = provider_dimensions(ask);
+    let model = ModelIdentity::Provider {
+        provider: config.name.clone(),
+        model: name.to_owned(),
+        config_version: config.version,
+    };
+    let key = QueryKey::new(ask.tenant, model, dimensions, EmbedMode::Query, &ask.text.text);
+    let provider =
+        ProviderAsk { tenant: ask.tenant, config, model: name, dimensions, mode: Mode::Query };
+    cached(key, || {
+        admit()?;
+        send(&provider, &ask.text.text)
+    })
+}
+
 /// The tokens of `ask`'s text, which its tenant's `embedTokensPerSecond` counts (026 FR-071): with the tokenizer of
 /// the pinned model's copy on this node, or the words between spaces without one.
 #[must_use]
@@ -201,6 +257,10 @@ pub fn embed_missed(
             ),
         });
     };
+    if pin.is_provider() {
+        // A provider's model is asked of the provider ([`embed_provided`]), never of the catalog.
+        return Err(provider_unavailable(name));
+    }
     let entry = pinned_entry(models, pin)?;
     match entry.level {
         ModelLevel::Static => embed_static(entry, ask),

@@ -258,9 +258,9 @@ impl ProviderOutbound {
         Ok(ProviderOutbound { tls: Arc::new(out.tls.as_ref().clone().fips()), ..out })
     }
 
-    /// The client trusting `trust`: [`ProviderOutbound::new`] gives it the system's authorities, and only this
-    /// module's tests another one.
-    fn with_trust(trust: Trust, allowed: Vec<Network>) -> ProviderOutbound {
+    /// The client trusting `trust`: [`ProviderOutbound::new`] gives it the system's authorities, and only the tests
+    /// another one (`embed_provider::trust_for_tests`).
+    pub(crate) fn with_trust(trust: Trust, allowed: Vec<Network>) -> ProviderOutbound {
         let mut config = ClientConfig::new(trust);
         config.min_version = teseladb_tls::Version::Tls12;
         ProviderOutbound { tls: Arc::new(config), allowed, caps: Rc::default() }
@@ -401,7 +401,7 @@ fn request_bytes(
 }
 
 /// Milliseconds of the process's monotonic clock, the time the jobs take as data.
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     let ms = START.get_or_init(Instant::now).elapsed().as_millis();
     u64::try_from(ms).unwrap_or(u64::MAX)
@@ -468,4 +468,4 @@ async fn drive(
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
-mod tests;
+pub(crate) mod tests;
