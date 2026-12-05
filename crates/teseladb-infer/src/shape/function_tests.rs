@@ -810,11 +810,14 @@ fn case_call(header: &str) -> (Node, Vec<Option<ValueType>>) {
     }
     let mut types = Vec::new();
     for (k, input) in list(parts[4]).iter().enumerate() {
-        let (name, code) = input.split_once(':').expect("name:type");
+        let (name, ty) = input.split_once(':').expect("name:type");
         node.inputs.push((!name.is_empty()).then_some(k as u32));
-        types.push(
-            code.parse().ok().and_then(|c| DataType::from_format_code(c).ok()).and_then(typed_any),
-        );
+        let (code, rank) = match ty.split_once(':') {
+            Some((code, rank)) => (code, Some(rank.parse::<usize>().expect("a rank"))),
+            None => (ty, None),
+        };
+        let dtype = code.parse().ok().and_then(|c| DataType::from_format_code(c).ok());
+        types.push(dtype.map(|dtype| ValueType { dtype, shape: rank.map(unknown_shape) }));
     }
     node.outputs = list(parts[5])
         .iter()
@@ -824,8 +827,10 @@ fn case_call(header: &str) -> (Node, Vec<Option<ValueType>>) {
     (node, types)
 }
 
-fn typed_any(dtype: crate::tensor::DataType) -> Option<ValueType> {
-    typed(dtype)
+/// A shape of `rank` dimensions of no known size.
+fn unknown_shape(rank: usize) -> crate::tensor::SymbolicShape {
+    use crate::tensor::{Dim, SymbolicShape};
+    SymbolicShape::new(vec![Dim::Unknown; rank]).expect("a shape")
 }
 
 /// A node with each attribute keeping only the field of its type. The reference is printed and read back, and the
@@ -875,5 +880,5 @@ fn each_body_is_the_one_the_pinned_format_gives_the_call() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 26);
+    assert_eq!(checked, 35);
 }
