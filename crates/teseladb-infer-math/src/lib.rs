@@ -11,6 +11,7 @@
 //! - [`qgemm`], quantized matrix multiplication.
 //! - [`gemm`], floating-point matrix multiplication.
 //! - [`conv`], convolution.
+//! - [`pool`], pooling.
 //! - [`func`], vectorized functions.
 //! - [`quant`], quantization and dequantization of buffers.
 #![deny(unsafe_code)]
@@ -18,6 +19,9 @@
 pub mod conv;
 pub mod func;
 pub mod gemm;
+#[cfg(test)]
+mod miri_sample;
 pub mod platform;
+pub mod pool;
 pub mod qgemm;
 pub mod quant;

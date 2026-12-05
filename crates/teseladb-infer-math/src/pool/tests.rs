@@ -1,0 +1,380 @@
+// Origin: cb82b1972809f0874a6a8087a81dd817ab9695c6190c22d7af67fdfea00df1dc
+// Origin: 4b1b393f821502912bfcd2e9b08c9696af383f73c733f14e535114e30e1414f6
+// Origin: ebb85882f45b5cbabdc55cfc6b3280e21d6ae47c3529192950e5653b848f3c0c
+// Origin: c92b1d717978ac6c478114d694b933ba75caeb10f7f1fd097a0ef7137767a079
+// Origin: d39aa3d3f3795f7e83f869a722c1ce229622dc874f1e14805c57043af9e4fea2
+// Origin: ce571768bc411a2cd1446db94fb03471d7510e62e26c72a4acdc50b90582fdf7
+//! Pooling (026 T227, FR-081, FR-128), from the original's tests of its 2D and 3D pooling: maximum, average with
+//! and without the padding counted, and global, each against the plain loop of the original's reference with the
+//! same bits (`memcmp`), on the original's fill (whole numbers from 21 to 63, so that every sum is exact).
+//!
+//! The original's short lists are kept whole. Its long lists run every input size of their list with every kernel
+//! size, stride and padding up to the kernel size, a few million shapes; here every input size, kernel size and
+//! stride stays, with the padding before and after each axis taken from 0, 1 and the kernel size less one. Under Miri
+//! a fixed sample of the cases runs ([`crate::miri_sample`]). Beyond the original: one dimension, the shapes the
+//! original's driver refuses, and slices shorter than the shapes.
+
+use super::{Pool, PoolError, PoolKind};
+use crate::miri_sample;
+
+const KINDS: [PoolKind; 3] =
+    [PoolKind::Maximum, PoolKind::AverageExcludePad, PoolKind::AverageIncludePad];
+
+/// The original's fill: whole numbers from 21 to 63, in steps of 7 modulo 43.
+fn original_fill(len: usize) -> Vec<f32> {
+    let mut value = 11.0f32;
+    (0..len)
+        .map(|_| {
+            let out = value + 21.0;
+            value += 7.0;
+            if value >= 43.0 {
+                value -= 43.0;
+            }
+            out
+        })
+        .collect()
+}
+
+/// One pooling shape: batch, channels, and per spatial axis the input, kernel, padding before and after, stride.
+#[derive(Clone, Debug)]
+struct Shape {
+    batch: usize,
+    channels: usize,
+    input: Vec<usize>,
+    kernel: Vec<usize>,
+    pad_before: Vec<usize>,
+    pad_after: Vec<usize>,
+    stride: Vec<usize>,
+}
+
+impl Shape {
+    /// The output size of each axis, or `None` if one is not positive (the original's test then does nothing).
+    fn output(&self) -> Option<Vec<usize>> {
+        (0..self.input.len())
+            .map(|d| {
+                let span = self.input[d] + self.pad_before[d] + self.pad_after[d];
+                (span >= self.kernel[d]).then(|| (span - self.kernel[d]) / self.stride[d] + 1)
+            })
+            .collect()
+    }
+}
+
+/// The original's reference: for each output, the plain loop over the window inside the input, divided by the window
+/// with or without the padding.
+fn reference(kind: PoolKind, s: &Shape, out_dims: &[usize], input: &[f32]) -> Vec<f32> {
+    let dims = s.input.len();
+    let in_size: usize = s.input.iter().product();
+    let out_size: usize = out_dims.iter().product();
+    let mut out = Vec::with_capacity(s.batch * s.channels * out_size);
+    for c in 0..s.batch * s.channels {
+        let plane = &input[c * in_size..(c + 1) * in_size];
+        for o in 0..out_size {
+            let mut rest = o;
+            let mut ranges = vec![(0usize, 0usize); dims];
+            for d in (0..dims).rev() {
+                let p = rest % out_dims[d];
+                rest /= out_dims[d];
+                let start = (p * s.stride[d]) as i64 - s.pad_before[d] as i64;
+                let end = start + s.kernel[d] as i64;
+                ranges[d] = (start.max(0) as usize, end.min(s.input[d] as i64) as usize);
+            }
+            let mut acc = if kind == PoolKind::Maximum { f32::MIN } else { 0.0 };
+            let mut count = 0usize;
+            let mut idx = vec![0usize; dims];
+            visit(&ranges, 0, &mut idx, &mut |idx| {
+                let flat = idx.iter().zip(&s.input).fold(0, |f, (&i, &n)| f * n + i);
+                let v = plane[flat];
+                acc = if kind == PoolKind::Maximum { acc.max(v) } else { acc + v };
+                count += 1;
+            });
+            out.push(match kind {
+                PoolKind::Maximum => acc,
+                PoolKind::AverageExcludePad => acc / count as f32,
+                PoolKind::AverageIncludePad => acc / s.kernel.iter().product::<usize>() as f32,
+            });
+        }
+    }
+    out
+}
+
+/// Calls `f` with every index of the box `ranges`, the last axis fastest.
+fn visit(ranges: &[(usize, usize)], d: usize, idx: &mut [usize], f: &mut dyn FnMut(&[usize])) {
+    if d == ranges.len() {
+        f(idx);
+        return;
+    }
+    for i in ranges[d].0..ranges[d].1 {
+        idx[d] = i;
+        visit(ranges, d + 1, idx, f);
+    }
+}
+
+/// One case of the original's `Test` for every kind: the bits of the reference, or nothing if the output is empty.
+fn case(s: &Shape) {
+    let Some(out_dims) = s.output() else { return };
+    let mut input_shape = vec![s.batch, s.channels];
+    input_shape.extend(&s.input);
+    let mut output_shape = vec![s.batch, s.channels];
+    output_shape.extend(&out_dims);
+    let padding: Vec<usize> = s.pad_before.iter().chain(&s.pad_after).copied().collect();
+    let input = original_fill(input_shape.iter().product());
+    for kind in KINDS {
+        let want = reference(kind, s, &out_dims, &input);
+        let mut got = vec![-1.0f32; want.len()];
+        let pool = Pool {
+            kind,
+            input_shape: &input_shape,
+            kernel_shape: Some(&s.kernel),
+            padding: Some(&padding),
+            strides: Some(&s.stride),
+            output_shape: &output_shape,
+        };
+        pool.run(&input, &mut got).expect("a valid pooling");
+        let same = got.iter().zip(&want).all(|(x, y)| x.to_bits() == y.to_bits());
+        assert!(
+            same,
+            "{kind:?} {s:?}: first difference at {:?}",
+            got.iter().zip(&want).position(|(x, y)| x.to_bits() != y.to_bits())
+        );
+    }
+}
+
+fn shape2(
+    [batch, channels, h, w]: [usize; 4],
+    [kh, kw]: [usize; 2],
+    [p0, p1, p2, p3]: [usize; 4],
+    [sh, sw]: [usize; 2],
+) -> Shape {
+    Shape {
+        batch,
+        channels,
+        input: vec![h, w],
+        kernel: vec![kh, kw],
+        pad_before: vec![p0, p1],
+        pad_after: vec![p2, p3],
+        stride: vec![sh, sw],
+    }
+}
+
+fn shape3(io: [usize; 5], k: [usize; 3], p: [usize; 6], st: [usize; 3]) -> Shape {
+    Shape {
+        batch: io[0],
+        channels: io[1],
+        input: io[2..].to_vec(),
+        kernel: k.to_vec(),
+        pad_before: p[..3].to_vec(),
+        pad_after: p[3..].to_vec(),
+        stride: st.to_vec(),
+    }
+}
+
+/// The paddings of one axis of kernel `k` the bounded long lists take: 0, 1 and `k - 1`.
+fn pads(k: usize) -> Vec<usize> {
+    let mut out = vec![0, 1.min(k - 1), k - 1];
+    out.dedup();
+    out
+}
+
+#[test]
+fn the_short_list_of_the_original_in_two_dimensions_gives_the_reference_bits() {
+    let mut cases = Vec::new();
+    for i in (0..8).map(|e| 1usize << e) {
+        cases.push(shape2([1, 16, i, i], [3, 3], [0; 4], [1, 1]));
+        cases.push(shape2([1, 16, i, i], [3, 3], [0; 4], [2, 2]));
+        cases.push(shape2([1, 16, i, i], [3, 3], [1; 4], [1, 1]));
+        cases.push(shape2([1, 16, i, i], [1, 1], [0; 4], [1, 1]));
+        cases.push(shape2([1, 16, i, i], [i, 1], [0; 4], [1, 1]));
+        cases.push(shape2([1, 16, i, i], [1, i], [0; 4], [1, 1]));
+    }
+    for s in miri_sample::sample(cases, 5) {
+        case(&s);
+    }
+}
+
+#[test]
+fn the_short_list_of_the_original_in_three_dimensions_gives_the_reference_bits() {
+    let mut cases = Vec::new();
+    for i in (0..6).map(|e| 1usize << e) {
+        cases.push(shape3([1, 16, i, i, i], [3, 3, 3], [0; 6], [1, 1, 1]));
+        cases.push(shape3([1, 16, i, i, i], [3, 3, 3], [0; 6], [2, 2, 2]));
+        cases.push(shape3([1, 16, i, i, i], [3, 3, 3], [1; 6], [1, 1, 1]));
+        cases.push(shape3([1, 16, i, i, i], [1, 1, 1], [0; 6], [1, 1, 1]));
+        cases.push(shape3([1, 16, i, i, i], [1, i, 1], [0; 6], [1, 1, 1]));
+        cases.push(shape3([1, 16, i, i, i], [1, 1, i], [0; 6], [1, 1, 1]));
+    }
+    let cases = cases.into_iter().filter(|s| !cfg!(miri) || s.input[0] <= 8);
+    for s in miri_sample::sample(cases, 5) {
+        case(&s);
+    }
+}
+
+#[test]
+fn the_long_list_of_the_original_in_two_dimensions_gives_the_reference_bits() {
+    for i in miri_sample::sample(1..2058, 97) {
+        case(&shape2([1, 1, 4, i], [2, 4], [0, 2, 0, 1], [1, 1]));
+    }
+    const SIZES: [usize; 8] = [53, 17, 11, 5, 4, 3, 2, 1];
+    let mut cases = Vec::new();
+    for h in SIZES {
+        for w in SIZES {
+            cases.push(shape2([1, 1, h, w], [h, w], [0; 4], [1, 1]));
+            cases.push(shape2([1, 1, h, w], [h, 1], [0; 4], [1, 1]));
+            cases.push(shape2([1, 1, h, w], [1, w], [0; 4], [1, 1]));
+            for kh in (1..=5).take_while(|&k| k <= h) {
+                for kw in (1..=5).take_while(|&k| k <= w) {
+                    for (sh, sw) in (1..=3).flat_map(|a| (1..=3).map(move |b| (a, b))) {
+                        for p0 in pads(kh) {
+                            for p1 in pads(kw) {
+                                cases.push(shape2(
+                                    [5, 3, h, w],
+                                    [kh, kw],
+                                    [p0, p1, kh - 1 - p0, kw - 1 - p1],
+                                    [sh, sw],
+                                ));
+                                cases.push(shape2(
+                                    [5, 3, h, w],
+                                    [kh, kw],
+                                    [p0, p1, p0, p1],
+                                    [sh, sw],
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let cases = cases.into_iter().filter(|s| !cfg!(miri) || s.input[0] * s.input[1] <= 64);
+    for s in miri_sample::sample(cases, 211) {
+        case(&s);
+    }
+}
+
+#[test]
+fn the_long_list_of_the_original_in_three_dimensions_gives_the_reference_bits() {
+    const SIZES: [usize; 4] = [11, 5, 4, 1];
+    let mut cases = Vec::new();
+    for d in SIZES {
+        for h in SIZES {
+            for w in SIZES {
+                cases.push(shape3([1, 1, d, h, w], [d, h, w], [0; 6], [1, 1, 1]));
+                for (kd, kh, kw) in [(1, 1, 1), (2, 3, 4), (4, 2, 3), (3, 4, 2)] {
+                    if kd > d || kh > h || kw > w {
+                        continue;
+                    }
+                    for st in [[1, 1, 1], [2, 3, 1], [3, 1, 2]] {
+                        for (a, b, c) in
+                            [(0, 0, 0), (kd - 1, kh - 1, kw - 1), (1.min(kd - 1), 0, 1.min(kw - 1))]
+                        {
+                            cases.push(shape3(
+                                [1, 1, d, h, w],
+                                [kd, kh, kw],
+                                [a, b, c, kd - 1 - a, kh - 1 - b, c],
+                                st,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let cases =
+        cases.into_iter().filter(|s| !cfg!(miri) || s.input.iter().product::<usize>() <= 100);
+    for s in miri_sample::sample(cases, 23) {
+        case(&s);
+    }
+}
+
+#[test]
+fn one_dimension_gives_the_reference_bits() {
+    for w in [1, 3, 4, 7, 16, 33] {
+        for k in (1..=4).filter(|&k| k <= w) {
+            for stride in 1..=3 {
+                for p in pads(k) {
+                    case(&Shape {
+                        batch: 2,
+                        channels: 3,
+                        input: vec![w],
+                        kernel: vec![k],
+                        pad_before: vec![p],
+                        pad_after: vec![k - 1 - p],
+                        stride: vec![stride],
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn global_pooling_without_a_kernel_takes_the_whole_plane() {
+    for dims in [vec![7], vec![5, 9], vec![3, 4, 5]] {
+        let size: usize = dims.iter().product();
+        let mut input_shape = vec![2, 3];
+        input_shape.extend(&dims);
+        let mut output_shape = vec![2, 3];
+        output_shape.extend(dims.iter().map(|_| 1));
+        let input = original_fill(6 * size);
+        for kind in KINDS {
+            let mut got = vec![0.0f32; 6];
+            let pool = Pool {
+                kind,
+                input_shape: &input_shape,
+                kernel_shape: None,
+                padding: None,
+                strides: None,
+                output_shape: &output_shape,
+            };
+            pool.run(&input, &mut got).expect("a valid pooling");
+            for (c, g) in got.iter().enumerate() {
+                let plane = &input[c * size..(c + 1) * size];
+                let want = match kind {
+                    PoolKind::Maximum => plane.iter().copied().fold(f32::MIN, f32::max),
+                    _ => plane.iter().sum::<f32>() / size as f32,
+                };
+                assert_eq!(g.to_bits(), want.to_bits(), "{kind:?} {dims:?} channel {c}");
+            }
+        }
+    }
+}
+
+#[test]
+fn shapes_the_original_refuses_and_short_slices_are_refused() {
+    let input = original_fill(64);
+    let mut out = vec![0.0f32; 64];
+    let run = |input_shape: &[usize],
+               kernel: &[usize],
+               strides: &[usize],
+               output_shape: &[usize],
+               len: usize| {
+        let mut out = vec![0.0f32; len];
+        Pool {
+            kind: PoolKind::Maximum,
+            input_shape,
+            kernel_shape: Some(kernel),
+            padding: None,
+            strides: Some(strides),
+            output_shape,
+        }
+        .run(&input, &mut out)
+    };
+    assert_eq!(run(&[1, 1, 1, 1, 1, 1], &[1; 4], &[1; 4], &[1; 6], 1), Err(PoolError::Dimensions));
+    assert_eq!(run(&[1, 1], &[], &[], &[1, 1], 1), Err(PoolError::Dimensions));
+    assert_eq!(run(&[1, 1, 8], &[2, 2], &[1], &[1, 1, 7], 7), Err(PoolError::ShapeMismatch));
+    assert_eq!(run(&[1, 1, 8], &[2], &[0], &[1, 1, 7], 7), Err(PoolError::ZeroStride));
+    assert_eq!(run(&[1, 1, 8], &[0], &[1], &[1, 1, 9], 9), Err(PoolError::ZeroKernel));
+    assert_eq!(run(&[1, 1, 65], &[2], &[1], &[1, 1, 64], 64), Err(PoolError::ShortInput));
+    assert_eq!(run(&[1, 1, 8], &[2], &[1], &[1, 1, 7], 6), Err(PoolError::ShortOutput));
+    assert_eq!(run(&[1, 1, 8], &[2], &[1], &[1, 1, 8], 8), Err(PoolError::ShapeMismatch));
+    let ok = Pool {
+        kind: PoolKind::AverageIncludePad,
+        input_shape: &[1, 1, 8],
+        kernel_shape: Some(&[2]),
+        padding: Some(&[1, 2]),
+        strides: Some(&[3]),
+        output_shape: &[1, 1, 4],
+    };
+    assert_eq!(ok.run(&input, &mut out), Ok(()));
+    let bad_padding = Pool { padding: Some(&[1]), ..ok };
+    assert_eq!(bad_padding.run(&input, &mut out), Err(PoolError::ShapeMismatch));
+}
