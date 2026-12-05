@@ -117,9 +117,15 @@ fn unique_fails_with_an_axis_outside_the_rank() {
 /// A version range as the original registers it, closed or open at its end.
 type Range = (i64, Option<i64>);
 
+/// The first opset of the standard domain whose schemas the executor has: a range that starts before it runs from it.
+const FIRST_SCHEMA_OPSET: i64 = 7;
+
 /// The first and the last opset of each range.
 fn opsets(ranges: &[Range]) -> Vec<i64> {
-    ranges.iter().flat_map(|&(since, until)| [since, until.unwrap_or(LATEST_OPSET)]).collect()
+    ranges
+        .iter()
+        .flat_map(|&(since, until)| [since.max(FIRST_SCHEMA_OPSET), until.unwrap_or(LATEST_OPSET)])
+        .collect()
 }
 
 /// Runs `$case::<T>(opset, conversion)` for each element type, with the conversion of a small integer to it.

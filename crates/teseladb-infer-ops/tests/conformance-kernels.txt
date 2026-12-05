@@ -94,3 +94,16 @@ Split
 Squeeze
 Transpose
 Unsqueeze
+
+# The index-selection operators (tensor/index, T246).
+Compress
+Gather
+GatherElements
+GatherND
+NonZero
+Scatter
+ScatterElements
+ScatterND
+TensorScatter
+TopK
+Unique

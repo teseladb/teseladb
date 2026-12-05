@@ -12,8 +12,11 @@ use std::cell::Cell;
 use std::sync::OnceLock;
 
 use teseladb_infer::exec::{KernelContext, KernelOutput, KernelRegistry, Parallel};
-use teseladb_infer::model::{AttrValue, Attribute, Graph, Initializer, Node, Value, ValueType};
-use teseladb_infer::tensor::{DataType, Element, JobMemory, Tensor, TensorShape};
+use teseladb_infer::model::{
+    AttrValue, Attribute, Graph, Initializer, Model, Node, Opset, Value, ValueType,
+};
+use teseladb_infer::shape::infer_model;
+use teseladb_infer::tensor::{DataType, Element, JobMemory, SymbolicShape, Tensor, TensorShape};
 
 /// The opset version of the standard domain a test runs at unless it names one: the last the executor loads.
 pub(crate) const LATEST_OPSET: i64 = 26;
@@ -324,8 +327,41 @@ impl OpTester {
         }
     }
 
-    /// Runs the node and fails unless it fails with a reason that holds `expected`.
+    /// The reason the shape inference of the node's schema refuses it, given the shapes of its inputs, as the
+    /// original's tester resolves its graph before it runs the kernel; `None` when inference takes it. Weights are
+    /// given as inputs, so inference sees their shapes and not their values.
+    fn inference_failure(&self) -> Option<String> {
+        let mut graph = self.graph();
+        let given = self.inputs.len();
+        for (i, (value, operand)) in
+            graph.values.iter_mut().zip(self.inputs.iter().chain(&self.outputs)).enumerate()
+        {
+            let shape = (i < given).then(|| SymbolicShape::from_fixed(operand.tensor.shape()));
+            value.ty = Some(ValueType { dtype: operand.tensor.dtype(), shape });
+        }
+        graph.inputs =
+            (0..given as u32).filter(|&i| !self.inputs[i as usize].missing).collect::<Vec<u32>>();
+        graph.initializers = Vec::new();
+        let opsets = vec![Opset { domain: String::new(), version: self.version }];
+        infer_model(&Model { opsets, graph, functions: Vec::new() }, &[])
+            .err()
+            .map(|e| e.to_string())
+    }
+
+    /// Runs the node and fails unless it fails with a reason that holds `expected`: the reason of the shape
+    /// inference of its schema, which the original meets first, or else that of its kernel.
     pub(crate) fn run_expect_failure(&mut self, expected: &str) {
+        // The executor's inference gives its reasons without the kind the original puts before them
+        // (`[ShapeInferenceError] `, `[TypeInferenceError] `).
+        let mut reason = expected;
+        while let Some(rest) =
+            reason.strip_prefix('[').and_then(|r| r.split_once("] ")).map(|(_, r)| r)
+        {
+            reason = rest;
+        }
+        if self.inference_failure().is_some_and(|e| e.contains(reason)) {
+            return;
+        }
         match self.outputs() {
             Ok(_) => panic!("{} at opset {}: ran, expected a failure", self.op_type, self.version),
             Err(e) => assert!(e.contains(expected), "{e}"),
