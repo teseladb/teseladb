@@ -122,6 +122,13 @@ pub trait ProviderTexts {
     /// Group 0 does not answer.
     fn dimensions(&mut self, name: &str) -> Result<Option<usize>, CommandError>;
 
+    /// The name of the tenant's provider of model `name`; `None` when none of them has it.
+    ///
+    /// # Errors
+    ///
+    /// Group 0 does not answer.
+    fn provider_name(&mut self, name: &str) -> Result<Option<String>, CommandError>;
+
     /// The vectors of `texts` from the tenant's provider of model `name` in `mode`, with the provider's `queryKey`,
     /// one after the other in `out`.
     ///
@@ -197,6 +204,10 @@ fn no_provider(name: &str) -> CommandError {
 impl ProviderTexts for NodeProviders {
     fn dimensions(&mut self, name: &str) -> Result<Option<usize>, CommandError> {
         Ok(self.config(name)?.and_then(|c| provider_dimensions(&c, name)))
+    }
+
+    fn provider_name(&mut self, name: &str) -> Result<Option<String>, CommandError> {
+        Ok(self.config(name)?.map(|c| c.name))
     }
 
     fn embed(
@@ -496,6 +507,13 @@ impl SqlEmbedder for NodeEmbedder {
             self.account.spend(tokens);
         }
         Ok(())
+    }
+
+    fn provider_of(&mut self, name: &str) -> Option<String> {
+        if !self.provided(name).ok()? {
+            return None;
+        }
+        self.providers.provider_name(catalog_name(name)).ok().flatten()
     }
 }
 

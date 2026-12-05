@@ -202,6 +202,69 @@ fn a_statement_goes_with_its_user_and_its_transport() {
     assert_eq!(audit_param::auth_check_ns("shop", &sql), "shop");
 }
 
+/// 026 FR-078 (T191, 013 `contracts/audit-log.md`): the change of a provider, the change of an index that sends text
+/// out of the cluster and the use of a provider's model outside an index each leave their line, with the model and the
+/// number of texts, never a text or a key.
+#[test]
+fn the_embeddings_that_leave_the_cluster_leave_their_lines() {
+    let a = file_json(None);
+    let admin = client(&[("ops", "admin")], &[("root", "admin")]);
+    let param = audit_param::embedding_provider("", "remote", "https://e.example", &["queryKey"]);
+    let got = line(&a, AuditType::SetEmbeddingProvider, param, 0, &admin);
+    assert!(got.starts_with(&header("setEmbeddingProvider")), "{got}");
+    assert!(
+        got.contains(concat!(
+            r#""param" : { "tenant" : "", "name" : "remote", "endpoint" : "https://e.example", "#,
+            r#""changed" : [ "queryKey" ] }"#
+        )),
+        "{got}"
+    );
+    for (op, name) in [
+        (audit_param::IndexChange::Create, "create"),
+        (audit_param::IndexChange::Update, "update"),
+        (audit_param::IndexChange::Drop, "drop"),
+    ] {
+        let param =
+            audit_param::embedding_index_change("shop.pets", "ae", op, "gen-test", "remote");
+        let got = line(&a, AuditType::EmbeddingIndexChange, param, 0, &admin);
+        assert!(got.starts_with(&header("embeddingIndexChange")), "{got}");
+        let want = format!(
+            r#""param" : {{ "ns" : "shop.pets", "indexName" : "ae", "operation" : "{name}", "model" : "gen-test", "provider" : "remote" }}"#
+        );
+        assert!(got.contains(&want), "{got}");
+    }
+    let param = audit_param::embedding_model_use(
+        audit_param::ModelUseSource::Embed,
+        "gen-test",
+        Some("remote"),
+        3,
+    );
+    let got = line(&a, AuditType::EmbeddingModelUse, param, 0, &admin);
+    assert!(got.starts_with(&header("embeddingModelUse")), "{got}");
+    assert!(
+        got.contains(concat!(
+            r#""param" : { "source" : "embed", "model" : "gen-test", "provider" : "remote", "#,
+            r#""texts" : 3 }"#
+        )),
+        "{got}"
+    );
+    // A model of the cluster names no provider.
+    let param = audit_param::embedding_model_use(
+        audit_param::ModelUseSource::Embeddings,
+        "teseladb/default",
+        None,
+        1,
+    );
+    let got = line(&a, AuditType::EmbeddingModelUse, param, 0, &admin);
+    assert!(
+        got.contains(r#""param" : { "source" : "/v1/embeddings", "model" : "teseladb/default", "texts" : 1 }"#),
+        "{got}"
+    );
+    for name in ["embeddingIndexChange", "embeddingModelUse"] {
+        assert_eq!(AuditType::from_name(name).map(AuditType::name), Some(name));
+    }
+}
+
 #[test]
 fn denied_commands_keep_no_password_and_no_document_value() {
     let a = file_json(None);

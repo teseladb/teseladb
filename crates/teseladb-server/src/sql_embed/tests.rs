@@ -94,6 +94,10 @@ impl ProviderTexts for Remote {
         Ok(self.dimensions.get(name).copied())
     }
 
+    fn provider_name(&mut self, name: &str) -> Result<Option<String>, CommandError> {
+        Ok(self.dimensions.contains_key(name).then(|| "remote".to_owned()))
+    }
+
     fn embed(
         &mut self,
         name: &str,
@@ -166,6 +170,7 @@ fn a_providers_model_embeds_with_its_provider_within_the_tenants_limit() {
     let (mut e, _, ledger, sent) = embedder_with(Vec::new(), Some(vec![on_db]), dims);
     let m = e.model("acme/listed").expect("a provider's model");
     assert_eq!((m.dimensions, m.at_planning, m.rows_per_statement), (3, false, Some(1_000)));
+    assert_eq!(e.provider_of("acme/listed").as_deref(), Some("remote"), "for the audit");
     ledger.limited.set(true);
     let mut out = Vec::new();
     e.embed("acme/listed", EmbedMode::Query, &["cat", "dog dog"], &mut out).unwrap();

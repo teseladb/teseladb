@@ -345,6 +345,90 @@ pub fn embedding_provider(tenant: &str, name: &str, endpoint: &str, changed: &[&
         .with("changed", Value::Array(changed.iter().map(|c| Value::from(*c)).collect()))
 }
 
+/// What happened to an index that sends text out of the cluster (`embeddingIndexChange`'s `operation`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexChange {
+    /// Created.
+    Create,
+    /// Its definition changed.
+    Update,
+    /// Dropped.
+    Drop,
+}
+
+impl IndexChange {
+    /// Its name in the message.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            IndexChange::Create => "create",
+            IndexChange::Update => "update",
+            IndexChange::Drop => "drop",
+        }
+    }
+}
+
+/// `embeddingIndexChange` (026 FR-078, 013 `contracts/audit-log.md`): the index's namespace and name, what happened to
+/// it, the provider's model it embeds with and the provider; only for an index whose texts leave the cluster.
+#[must_use]
+pub fn embedding_index_change(
+    ns: &str,
+    index: &str,
+    operation: IndexChange,
+    model: &str,
+    provider: &str,
+) -> Document {
+    Document::new()
+        .with("ns", ns)
+        .with("indexName", index)
+        .with("operation", operation.name())
+        .with("model", model)
+        .with("provider", provider)
+}
+
+/// Where a model was used outside an index (`embeddingModelUse`'s `source`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelUseSource {
+    /// `POST /v1/embeddings`.
+    Embeddings,
+    /// The `$rerank` stage.
+    RerankStage,
+    /// `rerank()` of the SQL.
+    Rerank,
+    /// `embed()` of the SQL.
+    Embed,
+}
+
+impl ModelUseSource {
+    /// Its name in the message.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            ModelUseSource::Embeddings => "/v1/embeddings",
+            ModelUseSource::RerankStage => "$rerank",
+            ModelUseSource::Rerank => "rerank",
+            ModelUseSource::Embed => "embed",
+        }
+    }
+}
+
+/// `embeddingModelUse` (026 FR-078, 013 `contracts/audit-log.md`): where the model was used, the model, its provider
+/// when it has one and the number of texts; never the texts.
+#[must_use]
+pub fn embedding_model_use(
+    source: ModelUseSource,
+    model: &str,
+    provider: Option<&str>,
+    texts: usize,
+) -> Document {
+    let d = Document::new().with("source", source.name()).with("model", model);
+    let d = match provider {
+        Some(p) => d.with("provider", p),
+        None => d,
+    };
+    d.with("texts", Value::Int32(i32::try_from(texts).unwrap_or(i32::MAX)))
+}
+
 /// `shutdown`: nothing.
 pub fn shutdown() -> Document {
     Document::new()

@@ -127,6 +127,8 @@ pub enum Source {
         rows: super::sql::SqlRows,
         /// What each refill asks of it.
         want: super::sql::SqlWant,
+        /// The audit lines of its texts sent to a provider (026 FR-078), written by the operation that computed them.
+        uses: super::sql::embed_audit::EmbedUses,
     },
     /// Everything is in the buffer.
     Done,
@@ -857,9 +859,12 @@ impl QueryCursor {
         if let Source::Index { .. } = &self.source {
             return self.refill_index(backend);
         }
-        if let Source::Sql { rows, want } = &self.source {
-            let (rows, want) = (rows.clone(), *want);
-            let part = backend.sql_more(&rows, want, super::sql::SqlLimits::default())?;
+        if let Source::Sql { rows, want, uses } = &self.source {
+            let (rows, want, uses) = (rows.clone(), *want, uses.clone());
+            let part = backend.sql_more(&rows, want, super::sql::SqlLimits::default());
+            // The texts the rows of this batch sent to a provider, with the operation that asked for them.
+            uses.write(backend);
+            let part = part?;
             self.buffered.extend(part.documents);
             if part.done {
                 // Dropping the statement ends it in its shard.

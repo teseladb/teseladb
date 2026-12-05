@@ -82,6 +82,12 @@ pub trait SqlEmbedder {
         texts: &[&str],
         out: &mut Vec<f32>,
     ) -> Result<()>;
+
+    /// The provider whose model `name` is, for the audit of the texts sent out of the cluster (026 FR-078); `None`
+    /// for a model of the cluster.
+    fn provider_of(&mut self, _name: &str) -> Option<String> {
+        None
+    }
 }
 
 /// `embed` with the models of `embedder`, a statement's.

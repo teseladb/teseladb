@@ -499,6 +499,7 @@ pub fn create<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
     for (w, definition) in new {
         let id = super::new_object_id(ctx.backend, ctx.shared);
         let at_ms = i64::try_from(ctx.backend.now_ms()).unwrap_or(i64::MAX);
+        let pins = w.models.clone();
         let cmd = IndexCommand::CreateSearch {
             id,
             at_ms,
@@ -509,6 +510,8 @@ pub fn create<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
             definition,
         };
         ctx.backend.index_write(cmd)?;
+        let create = (w.name.as_str(), teseladb_auth::audit_param::IndexChange::Create);
+        audit_provider_index(ctx.backend, &t.ns, create, &pins)?;
         created.push((id, w.name));
     }
     build(ctx, &t.ns, &t.coll)?;
@@ -517,6 +520,36 @@ pub fn create<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
         .map(|(id, name)| Document::new().with(ID, hex_id(&id)).with(NAME, name).into())
         .collect();
     Ok(Document::new().with("indexesCreated", list).with("ok", 1.0))
+}
+
+/// The `embeddingIndexChange` lines of index `index` of `ns`, which embeds with the models `pins` (026 FR-078, 013
+/// `contracts/audit-log.md`): one per model of the tenant's providers among them, with its provider; none for an
+/// index whose texts stay in the cluster.
+fn audit_provider_index<B: Backend + ?Sized>(
+    backend: &mut B,
+    ns: &Namespace,
+    (index, operation): (&str, teseladb_auth::audit_param::IndexChange),
+    pins: &[SearchModelPin],
+) -> Result<(), CommandError> {
+    let provided: Vec<&SearchModelPin> = pins.iter().filter(|p| p.is_provider()).collect();
+    if provided.is_empty() {
+        return Ok(());
+    }
+    let view = backend.embed_models()?;
+    let tenant = backend.tenant();
+    let ns = format!("{}.{}", ns.db, ns.coll);
+    for pin in provided {
+        let provider = view.providers.with_model(tenant, &pin.name).map(|c| c.name.clone());
+        let param = teseladb_auth::audit_param::embedding_index_change(
+            &ns,
+            index,
+            operation,
+            &pin.name,
+            provider.as_deref().unwrap_or_default(),
+        );
+        backend.audit_event(teseladb_auth::audit::AuditType::EmbeddingIndexChange, param);
+    }
+    Ok(())
 }
 
 /// Builds this node's segments of the search indexes of `coll` whose definition version it
@@ -754,6 +787,9 @@ pub fn update<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
     };
     let definition = checks.pinned(e.kind, definition);
     let at_ms = i64::try_from(ctx.backend.now_ms()).unwrap_or(i64::MAX);
+    // The models before and after: an index that sent text out, or sends it now, leaves its line.
+    let pins: Vec<SearchModelPin> = e.models.iter().chain(&models).cloned().collect();
+    let name = e.name.clone();
     ctx.backend.index_write(IndexCommand::UpdateSearch {
         at_ms,
         collection: t.coll.id,
@@ -761,6 +797,11 @@ pub fn update<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
         models,
         name: e.name,
     })?;
+    let mut provided = pins;
+    provided.sort_by(|a, b| a.name.cmp(&b.name));
+    provided.dedup_by(|a, b| a.name == b.name);
+    let update = (name.as_str(), teseladb_auth::audit_param::IndexChange::Update);
+    audit_provider_index(ctx.backend, &t.ns, update, &provided)?;
     build(ctx, &t.ns, &t.coll)?;
     Ok(Document::new().with("ok", 1.0))
 }
@@ -773,7 +814,10 @@ pub fn drop<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Comma
         CommandError::new(UNKNOWN_ERROR, "\"userCommand\" one of [id, name] must be present")
     })?;
     let e = find(ctx.backend, &t, &which)?;
+    let drop = (e.name.clone(), e.models.clone());
     ctx.backend.index_write(IndexCommand::DropSearch { collection: t.coll.id, name: e.name })?;
+    let dropped = (drop.0.as_str(), teseladb_auth::audit_param::IndexChange::Drop);
+    audit_provider_index(ctx.backend, &t.ns, dropped, &drop.1)?;
     lock(ctx.shared).search.forget(&e.id).map_err(|e| {
         CommandError::new(INTERNAL_ERROR, format!("cannot remove a search segment: {e}"))
     })?;
