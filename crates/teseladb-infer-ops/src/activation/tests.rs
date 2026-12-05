@@ -424,74 +424,10 @@ fn shrink_of_each_type() {
     shrink_unsigned!(u64);
 }
 
-// Softmax, LogSoftmax and Hardmax.
+// Softmax, LogSoftmax and Hardmax: the original's tests on its tables are in softmax_tests.rs.
 
-/// The original's 60 input values of shape 3x4x5.
-const INPUT_60: [f32; 60] = [
-    1.0856307,
-    0.99734545,
-    0.2829785,
-    1.5062947,
-    0.5786002,
-    1.6514366,
-    2.4266791,
-    0.42891264,
-    1.2659363,
-    0.8667404,
-    0.6788862,
-    0.09470897,
-    1.4913896,
-    0.638902,
-    0.44398195,
-    0.43435127,
-    2.20593,
-    2.1867862,
-    1.004054,
-    0.3861864,
-    0.7373686,
-    1.4907321,
-    0.9358339,
-    1.175829,
-    1.2538806,
-    0.6377515,
-    0.9071052,
-    1.4286807,
-    0.14006872,
-    0.8617549,
-    0.25561938,
-    2.798589,
-    1.7715331,
-    0.69987726,
-    0.92746246,
-    0.17363568,
-    0.002845916,
-    0.6882227,
-    0.87953633,
-    0.28362733,
-    0.8053665,
-    1.7276695,
-    0.3908998,
-    0.57380587,
-    0.33858904,
-    0.011830495,
-    2.3923652,
-    0.41291216,
-    0.978736,
-    2.2381434,
-    1.2940853,
-    1.0387882,
-    1.7437122,
-    0.79806274,
-    0.02968323,
-    1.0693159,
-    0.8907064,
-    1.7548862,
-    1.4956441,
-    1.0693927,
-];
-
-/// The reference of `op` (Softmax, LogSoftmax or Hardmax) in double over `x` of `dims`: before opset 13 over the rows
-/// of the 2-D view whose rows start at `axis`, from opset 13 along `axis` alone.
+/// The reference of `op` (Softmax, LogSoftmax or Hardmax) in double over `x` of `dims`, for the sweep of every kernel:
+/// before opset 13 over the rows of the 2-D view whose rows start at `axis`, from opset 13 along `axis` alone.
 fn reference(op: &str, opset: i64, x: &[f32], dims: &[usize], axis: usize) -> Vec<f32> {
     let (outer, inner) = if opset < 13 {
         (dims[..axis].iter().product::<usize>(), 1)
@@ -519,88 +455,7 @@ fn reference(op: &str, opset: i64, x: &[f32], dims: &[usize], axis: usize) -> Ve
     y
 }
 
-/// Runs `op` at `opset` on `x` of `dims` with `axis` set when it is given, against the reference along `along`.
-fn run_softmax(
-    op: &'static str,
-    opset: i64,
-    x: &[f32],
-    dims: &[usize],
-    axis: Option<i64>,
-    along: usize,
-) {
-    let mut test = OpTester::with_opset(op, opset);
-    if let Some(axis) = axis {
-        test.add_attribute_int("axis", axis);
-    }
-    test.add_input::<f32>(dims, x).add_output::<f32>(dims, &reference(op, opset, x, dims, along));
-    test.run();
-}
-
 const SOFTMAX_FAMILY: [&str; 3] = ["Softmax", "LogSoftmax", "Hardmax"];
-
-#[test]
-fn simple_and_large_numbers() {
-    let mut test = OpTester::with_opset("Softmax", 7);
-    test.add_input::<f32>(&[1, 3], &[-1.0, 0.0, 1.0]);
-    test.add_output::<f32>(&[1, 3], &[0.09003058, 0.24472848, 0.66524094]);
-    test.run();
-    let x = [0.0, 1.0, 2.0, 3.0, 10000.0, 10001.0, 10002.0, 10003.0];
-    let y = [
-        0.0320586,
-        0.08714432,
-        0.23688284,
-        0.643_914_3,
-        0.0320586,
-        0.08714432,
-        0.23688284,
-        0.643_914_3,
-    ];
-    let mut test = OpTester::with_opset("Softmax", 7);
-    test.add_input::<f32>(&[2, 4], &x).add_output::<f32>(&[2, 4], &y);
-    test.run();
-    for op in SOFTMAX_FAMILY {
-        run_softmax(op, 7, &x, &[2, 4], None, 1);
-    }
-}
-
-#[test]
-fn three_and_four_dims_on_each_axis() {
-    for op in SOFTMAX_FAMILY {
-        for opset in [7, 12] {
-            for axis in 0..3 {
-                run_softmax(op, opset, &INPUT_60, &[3, 4, 5], Some(axis as i64), axis);
-                run_softmax(op, opset, &INPUT_60, &[1, 3, 4, 5], Some(axis as i64 + 1), axis + 1);
-            }
-            run_softmax(op, opset, &INPUT_60, &[3, 4, 5], Some(-1), 2);
-            run_softmax(op, opset, &INPUT_60, &[3, 4, 5], None, 1);
-        }
-        for opset in [13, LATEST_OPSET] {
-            for axis in 0..3 {
-                run_softmax(op, opset, &INPUT_60, &[3, 4, 5], Some(axis as i64), axis);
-                run_softmax(op, opset, &INPUT_60, &[1, 3, 4, 5], Some(axis as i64 + 1), axis + 1);
-            }
-            run_softmax(op, opset, &INPUT_60, &[3, 4, 5], None, 2);
-            run_softmax(op, opset, &INPUT_60, &[1, 3, 4, 5], Some(-3), 1);
-        }
-    }
-}
-
-#[test]
-fn softmax_and_log_softmax_of_double() {
-    let x: Vec<f64> = INPUT_60.iter().map(|&v| f64::from(v)).collect();
-    for (op, opset, axis, along) in [("Softmax", 7, None, 1), ("LogSoftmax", 13, Some(1), 1)] {
-        let y: Vec<f64> = reference(op, opset, &INPUT_60, &[3, 4, 5], along)
-            .iter()
-            .map(|&v| f64::from(v))
-            .collect();
-        let mut test = OpTester::with_opset(op, opset);
-        if let Some(axis) = axis {
-            test.add_attribute_int("axis", axis);
-        }
-        test.add_input::<f64>(&[3, 4, 5], &x).add_output::<f64>(&[3, 4, 5], &y);
-        test.run();
-    }
-}
 
 #[test]
 fn hardmax_takes_the_first_of_equal_maxima() {
@@ -628,14 +483,6 @@ fn softmax_of_a_dimension_of_zero() {
         test.add_input::<f32>(&[3, 0], &[]).add_output::<f32>(&[3, 0], &[]);
         test.run();
     }
-}
-
-#[test]
-fn softmax_of_a_row_of_1025() {
-    let mut test = OpTester::with_opset("Softmax", 13);
-    test.add_input::<f32>(&[1, 1025], &[0.0; 1025]);
-    test.add_output::<f32>(&[1, 1025], &[1.0 / 1025.0; 1025]);
-    test.run();
 }
 
 // Every kernel of the family in import/runtime-ops.tsv, each version range at its first and last opset (7 at least,

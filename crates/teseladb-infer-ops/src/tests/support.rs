@@ -165,6 +165,12 @@ impl OpTester {
         self
     }
 
+    /// Sets the absolute tolerance of the float outputs, as the original's `SetOutputAbsErr`.
+    pub(crate) fn set_output_abs_err(&mut self, atol: f64) -> &mut Self {
+        self.atol = atol;
+        self
+    }
+
     /// The graph of the node: its inputs, then its outputs. A weight's tensor is its place among the weights.
     fn graph(&self) -> Graph {
         let typed = |i: usize, t: &Operand| Value {
