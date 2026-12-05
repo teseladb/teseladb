@@ -79,5 +79,7 @@ crates/teseladb-infer/src/tensor/dtype.rs
 crates/teseladb-infer/src/tensor/shape.rs
 crates/teseladb-infer/src/tensor/tensor.rs
 crates/teseladb-infer/src/tensor/tests.rs
+crates/teseladb-infer-math/src/gemm/mod.rs
+crates/teseladb-infer-math/src/gemm/tests.rs
 crates/teseladb-infer-math/src/platform/cpu.rs
 crates/teseladb-infer-math/src/platform/mod.rs
