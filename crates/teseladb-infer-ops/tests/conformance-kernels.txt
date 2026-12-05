@@ -94,3 +94,32 @@ Split
 Squeeze
 Transpose
 Unsqueeze
+
+# The index-selection operators (tensor/index, T246).
+Compress
+Gather
+GatherElements
+GatherND
+NonZero
+Scatter
+ScatterElements
+ScatterND
+TensorScatter
+TopK
+Unique
+
+# The reductions and the cumulative operators (reduction, T248).
+ArgMax
+ArgMin
+CumProd
+CumSum
+ReduceL1
+ReduceL2
+ReduceLogSum
+ReduceLogSumExp
+ReduceMax
+ReduceMean
+ReduceMin
+ReduceProd
+ReduceSum
+ReduceSumSquare
