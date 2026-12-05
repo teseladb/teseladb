@@ -2,7 +2,7 @@
 // Origin: 8127a0abd4f9f909dde2a74bafefe6752380a98a4ec7573e1a8ceab12d544d6e
 //! The family `rnn`: its schemas and the inference functions of its operators.
 
-mod inference;
+pub(crate) mod inference;
 mod schemas;
 
 use crate::schema::Registered;

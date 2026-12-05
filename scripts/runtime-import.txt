@@ -14,6 +14,7 @@ crates/teseladb-infer/src/onnx/proto.rs
 crates/teseladb-infer/src/onnx/tensor_proto.rs
 crates/teseladb-infer/src/onnx/tests.rs
 crates/teseladb-infer/src/onnx/wire.rs
+crates/teseladb-infer/src/schema/contrib/bert/inference.rs
 crates/teseladb-infer/src/schema/contrib/bert/mod.rs
 crates/teseladb-infer/src/schema/contrib/bert/schemas.rs
 crates/teseladb-infer/src/schema/contrib/general/inference.rs
@@ -22,6 +23,7 @@ crates/teseladb-infer/src/schema/contrib/general/schemas.rs
 crates/teseladb-infer/src/schema/contrib/nhwc/inference.rs
 crates/teseladb-infer/src/schema/contrib/nhwc/mod.rs
 crates/teseladb-infer/src/schema/contrib/nhwc/schemas.rs
+crates/teseladb-infer/src/schema/contrib/quantization/inference.rs
 crates/teseladb-infer/src/schema/contrib/quantization/mod.rs
 crates/teseladb-infer/src/schema/contrib/quantization/schemas.rs
 crates/teseladb-infer/src/schema/mod.rs
@@ -58,6 +60,7 @@ crates/teseladb-infer/src/schema/standard/tensor/inference.rs
 crates/teseladb-infer/src/schema/standard/tensor/mod.rs
 crates/teseladb-infer/src/schema/standard/tensor/schemas.rs
 crates/teseladb-infer/src/schema/tests.rs
+crates/teseladb-infer/src/shape/contrib_tests.rs
 crates/teseladb-infer/src/shape/data_propagation.rs
 crates/teseladb-infer/src/shape/infer.rs
 crates/teseladb-infer/src/shape/mod.rs

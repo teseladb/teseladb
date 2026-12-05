@@ -377,7 +377,30 @@ fn axes(ctx: &DataPropagationContext<'_>) -> Option<Vec<i64>> {
     d.dims.iter().map(ShapeValue::value).collect()
 }
 
-/// `Squeeze`: a list of one element squeezed on its axis gives a scalar.
+/// The sizes of a list of several elements, all known, and its axes normalized to its length, as the original's own
+/// propagation of `Squeeze` and `Unsqueeze` reads them; `None` when it declines.
+fn known_list_and_axes(
+    ctx: &DataPropagationContext<'_>,
+    data: &ShapeData,
+) -> Option<(Vec<i64>, Vec<usize>)> {
+    if data.scalar || data.dims.len() < 2 {
+        return None;
+    }
+    let values: Vec<i64> = data.dims.iter().map(ShapeValue::value).collect::<Option<_>>()?;
+    let rank = i64::try_from(values.len()).ok()?;
+    let axes = axes(ctx)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| {
+            let a = if a < 0 { a + rank } else { a };
+            if (0..rank).contains(&a) { usize::try_from(a).ok() } else { None }
+        })
+        .collect::<Option<Vec<usize>>>()?;
+    Some((values, axes))
+}
+
+/// `Squeeze`: a list of one element squeezed on its axis gives a scalar; a list of several known sizes loses the
+/// elements at its axes, or its ones when it has none, as the original's own propagation does.
 ///
 /// # Errors
 ///
@@ -386,6 +409,16 @@ pub fn squeeze(ctx: &mut DataPropagationContext<'_>) -> Result<(), InferenceFail
     let Some(data) = ctx.input_data(0).cloned() else { return Ok(()) };
     if data.scalar {
         ctx.write(0, data);
+        return Ok(());
+    }
+    if let Some((values, axes)) = known_list_and_axes(ctx, &data) {
+        let kept = values
+            .iter()
+            .enumerate()
+            .filter(|&(i, &v)| if axes.is_empty() { v != 1 } else { !axes.contains(&i) })
+            .map(|(_, &v)| ShapeValue::Value(v))
+            .collect();
+        ctx.write(0, ShapeData::list(kept));
         return Ok(());
     }
     let squeezes = match axes(ctx) {
@@ -400,8 +433,8 @@ pub fn squeeze(ctx: &mut DataPropagationContext<'_>) -> Result<(), InferenceFail
     Ok(())
 }
 
-/// `Unsqueeze`: a scalar unsqueezed on axis 0 gives a list of one element; a list would give two dimensions and
-/// declines.
+/// `Unsqueeze`: a scalar unsqueezed on axis 0 gives a list of one element; a list of one element declines; a list of
+/// several known sizes takes a 1 before each element at its axes, as the original's own propagation does.
 ///
 /// # Errors
 ///
@@ -410,6 +443,17 @@ pub fn unsqueeze(ctx: &mut DataPropagationContext<'_>) -> Result<(), InferenceFa
     let Some(data) = ctx.input_data(0).cloned() else { return Ok(()) };
     if data.scalar && axes(ctx).is_some_and(|a| a.len() == 1 && (a[0] == 0 || a[0] == -1)) {
         ctx.write(0, ShapeData::list(data.dims));
+    } else if let Some((values, axes)) = known_list_and_axes(ctx, &data)
+        && !axes.is_empty()
+    {
+        let mut out = Vec::with_capacity(values.len() + axes.len());
+        for (i, v) in values.into_iter().enumerate() {
+            if axes.contains(&i) {
+                out.push(ShapeValue::Value(1));
+            }
+            out.push(ShapeValue::Value(v));
+        }
+        ctx.write(0, ShapeData::list(out));
     }
     Ok(())
 }

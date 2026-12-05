@@ -803,11 +803,16 @@ fn attribute_value(a: RawAttribute<'_>) -> Result<Attribute<'_>, OnnxError> {
         return Err(mismatch());
     }
     // A reference to a function's attribute carries no value; a value of its type is required otherwise, except for
-    // the repeated types, where no element is an empty list.
+    // the repeated types, where no element is an empty list, and the scalar types, whose field a writer leaves out
+    // when it holds the default (0, 0.0, no bytes): the original's checker allows no value field for them and its
+    // reader takes the default.
     let has_value = a.seen.contains(&kind);
-    let repeated = matches!(
+    let defaults_when_absent = matches!(
         kind,
-        AttributeKind::Floats
+        AttributeKind::Float
+            | AttributeKind::Int
+            | AttributeKind::String
+            | AttributeKind::Floats
             | AttributeKind::Ints
             | AttributeKind::Strings
             | AttributeKind::Tensors
@@ -817,7 +822,7 @@ fn attribute_value(a: RawAttribute<'_>) -> Result<Attribute<'_>, OnnxError> {
     if !has_value && a.ref_attr_name.is_some() {
         return Ok(Attribute { name, ref_attr_name: a.ref_attr_name, kind, value: None });
     }
-    if !has_value && !repeated {
+    if !has_value && !defaults_when_absent {
         return Err(mismatch());
     }
     let value = match kind {
