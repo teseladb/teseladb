@@ -44,9 +44,11 @@ use cli::{backed_up, restored, shown, sizes_of};
 /// The first key a backup copies: documents and index entries (`01`) and transaction records
 /// (`02`), whose intents the documents may still carry.
 pub const BACKUP_START: [u8; 1] = [teseladb_keys::space::DATA];
-/// The first key past what a backup copies: the system tables (`03`) belong to the cluster that
-/// holds them.
-pub const BACKUP_END: [u8; 1] = [teseladb_keys::space::SYSTEM];
+/// The first key past what a backup copies: past the system table of the weights of the loaded
+/// embedding models (`03 · tenant 0 · table 0`, [`teseladb_keys::space::EMBEDDING_WEIGHTS`], 026
+/// FR-018), so that a restore brings the models back without loading them again; the other system
+/// tables belong to the cluster that holds them.
+pub const BACKUP_END: [u8; 9] = [teseladb_keys::space::SYSTEM, 0, 0, 0, 0, 0, 0, 0, 1];
 /// Path of the port that starts a backup.
 pub const BACKUP: &str = "/admin/backup";
 /// Path of the port under which a restore goes.
@@ -573,6 +575,8 @@ pub(crate) fn dump(sm: &teseladb_meta::group0::Group0Sm, at: Option<Hlc>) -> Cat
         archive_keys: sm.archive_keys.shared_only(),
         // The cluster parameters (decision of 30-11-2026).
         parameters: teseladb_meta::command::restorable_parameters(&sm.settings),
+        // The catalog of embedding models, whose pins the indexes carry (026 FR-018).
+        models: sm.embedding_models.models.values().cloned().collect(),
     };
     let mut e = teseladb_types::Encoder::new();
     teseladb_meta::command::encode_restore(&mut e, &catalog, &indexes, Some(&security));
@@ -884,6 +888,48 @@ mod tests {
         assert!(matches!(restore_catalog(&e.finish()), Ok(Group0Command::RestoreCatalog { .. })));
         assert!(restore_catalog(&[9]).unwrap_err().message.contains("does not read"));
         assert_eq!(debug_text(1), "1");
+    }
+
+    /// 026 T111 (FR-018): a backup's catalog carries the catalog of embedding models, which a
+    /// restore puts back.
+    #[test]
+    fn a_backups_catalog_carries_the_models_of_the_catalog_of_embedding_models() {
+        use teseladb_meta::embedding_models::{
+            ModelEntry, ModelKind, ModelLevel, ModelSource, ModelState,
+        };
+        let model = ModelEntry {
+            name: "acme/m".to_owned(),
+            version: 1,
+            level: ModelLevel::Static,
+            kind: ModelKind::Embedding,
+            executor: "static".to_owned(),
+            architecture: Vec::new(),
+            sha256: [3; 32],
+            dimensions: 64,
+            matryoshka_dimensions: Vec::new(),
+            tokenizer: 0,
+            tokenizer_version: 1,
+            max_tokens: 128,
+            pooling: 1,
+            normalize: true,
+            query_prefix: String::new(),
+            document_prefix: String::new(),
+            license: "MIT".to_owned(),
+            origin: "origin@1".to_owned(),
+            source: ModelSource::Custom,
+            state: ModelState::Ready,
+            pinned_by: std::collections::BTreeMap::new(),
+            memory_bytes: 1 << 16,
+            operator_set: 0,
+        };
+        let mut sm = teseladb_meta::group0::Group0Sm::default();
+        sm.embedding_models.models.insert(model.key(), model.clone());
+        let CatalogAnswer::Dump(bytes) = dump(&sm, None) else { panic!("a dump") };
+        let Ok(Group0Command::RestoreCatalog { security: Some(s), .. }) = restore_catalog(&bytes)
+        else {
+            panic!("a restore with its security")
+        };
+        assert_eq!(s.models, vec![model]);
     }
 
     fn empty_catalog() -> (teseladb_meta::catalog::Catalog, teseladb_meta::indexes::Indexes) {

@@ -875,9 +875,15 @@ impl DataCore {
     }
 
     /// Backups and restores with their files under `dir`; `nonce` tells this life's file names
-    /// from an earlier one's (007 FR-021).
-    pub fn with_backups(mut self, dir: PathBuf, nonce: u64) -> DataCore {
-        self.backups = Backups::new(dir, nonce);
+    /// from an earlier one's (007 FR-021). They carry the segment files of `segments`, the
+    /// node's search indexes (026 FR-018).
+    pub fn with_backups(
+        mut self,
+        dir: PathBuf,
+        nonce: u64,
+        segments: std::sync::Arc<dyn crate::transfer::SegmentExchange>,
+    ) -> DataCore {
+        self.backups = Backups::new(dir, nonce).with_segments(segments);
         self
     }
 

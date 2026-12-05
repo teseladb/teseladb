@@ -728,7 +728,7 @@ fn open_data<D: Disk>(spec: &CoreSpec, disk: &mut D) -> Result<DataCore, NodeErr
     let clock = spec.clock.clone();
     let data = DataCore::new(spec.node_id, spec.core, lsm, clock, transfers, spec.split_bytes)
         .with_cores(spec.node_cores);
-    let data = data.with_backups(dir.join("backup"), random_u64());
+    let data = data.with_backups(dir.join("backup"), random_u64(), spec.search.clone());
     let data = data.with_views(spec.views.clone()).with_pressure(spec.pressure.clone());
     Ok(data.with_relocations(dir.join("relocate"), spec.hosting.clone(), spec.shared_files))
 }

@@ -531,6 +531,49 @@ impl EmbeddingModels {
         Ok(())
     }
 
+    /// The models after a restore of the models `backup` and the search indexes `indexes` of a backup (FR-018),
+    /// leaving this catalog as it is: a loaded or custom model of the backup the cluster does not have enters in
+    /// `REGISTERING`, and goes to `READY` when every node announces the copy it rebuilds from the restored weights;
+    /// one the cluster has, and a built-in one, keep the cluster's entry; a model that was retiring stays out. Each
+    /// restored index pins its model. A model the cluster has with another SHA-256 or tokenizer version, or a pin of
+    /// a model neither has, refuses the restore.
+    pub fn restored(
+        &self,
+        backup: &[ModelEntry],
+        indexes: &crate::indexes::Indexes,
+    ) -> Result<BTreeMap<ModelKey, ModelEntry>, ModelError> {
+        let mut models = self.models.clone();
+        for m in backup {
+            match models.get(&m.key()) {
+                Some(own)
+                    if own.sha256 != m.sha256 || own.tokenizer_version != m.tokenizer_version =>
+                {
+                    return Err(ModelError::ShaMismatch);
+                }
+                Some(_) => {}
+                None if m.source == ModelSource::Builtin || m.state == ModelState::Retiring => {}
+                None => {
+                    let entry = ModelEntry {
+                        state: ModelState::Registering,
+                        pinned_by: BTreeMap::new(),
+                        ..m.clone()
+                    };
+                    models.insert(m.key(), entry);
+                }
+            }
+        }
+        for s in indexes.search.values() {
+            let Some(p) = &s.model else { continue };
+            let key = ModelKey { name: p.name.clone(), version: p.version };
+            let e = models.get_mut(&key).ok_or(ModelError::NotFound)?;
+            if e.sha256 != p.sha256 || e.tokenizer_version != p.tokenizer_version {
+                return Err(ModelError::ShaMismatch);
+            }
+            e.pinned_by.insert(s.id, IndexPin { chunker_version: p.chunker_version });
+        }
+        Ok(models)
+    }
+
     /// Search index `index` no longer pins any model.
     pub fn unpin(&mut self, index: IndexId) {
         for e in self.models.values_mut() {

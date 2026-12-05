@@ -31,6 +31,11 @@ pub const SYSTEM: u8 = 0x03;
 /// Range descriptors in the meta-ranges (007).
 pub const META: u8 = 0x04;
 
+/// The system table of tenant 0 that holds the portions of the weights of the loaded embedding
+/// models (026 FR-014, FR-018), the first of the system space: a backup's interval reaches it and
+/// no other system table.
+pub const EMBEDDING_WEIGHTS: u32 = 0;
+
 /// The index number of a collection's documents.
 pub const DOCUMENTS: u32 = 0;
 

@@ -160,6 +160,7 @@ fn secured_restore_of(sm: &Group0Sm) -> Group0Command {
             security: sm.security.clone(),
             archive_keys: sm.archive_keys.shared_only(),
             parameters: teseladb_meta::command::restorable_parameters(&sm.settings),
+            models: Vec::new(),
         })),
     }
 }
@@ -346,6 +347,7 @@ fn a_backup_carries_the_cluster_parameters_and_a_restore_sets_them() {
         security: src.security.clone(),
         archive_keys: src.archive_keys.shared_only(),
         parameters: carried.clone(),
+        models: Vec::new(),
     };
     let mut e = teseladb_types::Encoder::new();
     encode_restore(&mut e, &src.catalog, &src.indexes, Some(&security));

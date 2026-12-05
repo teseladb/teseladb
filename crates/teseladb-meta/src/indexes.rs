@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 use teseladb_types::{DecodeError, Decoder, Encoder};
 
 use crate::catalog::CatalogError;
-use crate::embedding_models::{EmbeddingModels, IndexPin, ModelError, ModelKey, ModelState};
+use crate::embedding_models::{
+    EmbeddingModels, IndexPin, ModelError, ModelKey, ModelLevel, ModelState,
+};
 
 /// State of a secondary index (data model §1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,6 +234,68 @@ pub struct SearchIndexEntry {
     /// The models of the catalog of embedding models its definition pins, one per distinct model its `autoEmbed`
     /// fields use (026 FR-017); empty without one.
     pub models: Vec<SearchModelPin>,
+}
+
+/// What the node serving an `autoEmbed` index reports of its embedding (026 FR-037, `contracts/embed-index.md`,
+/// «Estados»). Until a task feeds a field it stays 0 or `None`: the lag comes from the indexer's embedding mark
+/// (026 T093 and T094, the same values as `teseladb_embed_lag_seconds` and `teseladb_embed_lag_documents`), and the
+/// documents without a vector and the last error from the provider's and the encoder's refusals (026 T174, T187 and
+/// T317); a level 1 model never refuses a text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EmbeddingProgress {
+    /// How far behind the last committed version the embedding mark is, in milliseconds (`lagMillis`).
+    pub lag_millis: u64,
+    /// Committed versions not embedded yet (`lagDocuments`).
+    pub lag_documents: u64,
+    /// Versions of documents left without a vector because their text was refused (`failedDocuments`).
+    pub failed_documents: u64,
+    /// The last error of the index, with the provider's status code and at most 256 bytes of its message
+    /// (`lastError`).
+    pub last_error: Option<String>,
+}
+
+/// The embedding of an `autoEmbed` index as `$listSearchIndexes` shows it (026 FR-037).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmbeddingStatus {
+    /// Name of the pinned model.
+    pub model: String,
+    /// Its version.
+    pub version: u32,
+    /// Its level.
+    pub level: ModelLevel,
+    /// Whether the index sends the text of its documents out of the cluster: a level 3 model, a tenant's provider.
+    pub sends_text_outside: bool,
+    /// What the node serving it reports.
+    pub progress: EmbeddingProgress,
+}
+
+impl SearchIndexEntry {
+    /// The embedding `$listSearchIndexes` shows of the index (026 FR-037): its pinned model with the version and the
+    /// level the catalog gives, with `progress`. `None` for an index that pins no model, or one whose model neither
+    /// the cluster's catalog nor a tenant's provider names.
+    #[must_use]
+    pub fn embedding_status(
+        &self,
+        models: &EmbeddingModels,
+        progress: EmbeddingProgress,
+    ) -> Option<EmbeddingStatus> {
+        let pin = self.model.as_ref()?;
+        let key = ModelKey { name: pin.name.clone(), version: pin.version };
+        let level = match models.get(&key) {
+            Some(e) => e.level,
+            None if models.provider_models.values().any(|names| names.contains(&pin.name)) => {
+                ModelLevel::Provider
+            }
+            None => return None,
+        };
+        Some(EmbeddingStatus {
+            model: pin.name.clone(),
+            version: pin.version,
+            level,
+            sends_text_outside: level == ModelLevel::Provider,
+            progress,
+        })
+    }
 }
 
 /// A command on the indexes of the catalog.
