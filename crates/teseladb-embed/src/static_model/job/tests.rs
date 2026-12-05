@@ -313,7 +313,11 @@ fn a_prefix_is_read_before_the_text_without_copying_the_text() {
     let tokenizer = wordpiece(&vocab, &added, Limits::NONE);
     let (values, weights) = table_data(WORDPIECE.len());
     let table = StaticTableView::new(&values, &weights, DIMS, 3.5, true).unwrap();
-    let more = ["affable world".to_owned(), "affable hello world ".repeat(20)];
+    // Under Miri, which interprets every step, the long text is shorter; native runs read it whole.
+    let more = [
+        "affable world".to_owned(),
+        "affable hello world ".repeat(if cfg!(miri) { 3 } else { 20 }),
+    ];
     for kernel in kernels() {
         let mut job = StaticJob::new(tokenizer, table, kernel).with_prefix(PREFIX);
         for text in texts().map(str::to_owned).chain(more.iter().cloned()) {
