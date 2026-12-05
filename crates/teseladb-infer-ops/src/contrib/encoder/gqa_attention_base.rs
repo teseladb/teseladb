@@ -306,77 +306,83 @@ impl GqaAttentionBase {
         probs: &mut [f32],
         output_qk: Option<&mut [f32]>,
     ) -> Result<(), KernelError> {
+        let (s, m) = (run.p.sequence_length, run.present_buffer);
+        let Some(output_qk) = output_qk else {
+            return for_each_chunk(parallel, probs, s * m, &|i, out| {
+                self.head_probs(run, a, present_key, i, out, None)
+            });
+        };
+        // With the scores written out each head has two outputs: the heads go in turn.
+        let qk_len = s * run.p.total_sequence_length;
+        for (i, (out, qk)) in probs.chunks_mut(s * m).zip(output_qk.chunks_mut(qk_len)).enumerate()
+        {
+            self.head_probs(run, a, present_key, i, out, Some(qk))?;
+        }
+        Ok(())
+    }
+
+    /// The probabilities of head `i` (batch by head) into `out` `(S, M)`, and its scores into `qk` `(S, T)` when
+    /// the node asks for them.
+    fn head_probs(
+        &self,
+        run: &Run<'_>,
+        a: &AttentionInputs<'_>,
+        present_key: &[f32],
+        i: usize,
+        out: &mut [f32],
+        qk: Option<&mut [f32]>,
+    ) -> Result<(), KernelError> {
         let p = run.p;
         let (s, h, m) = (p.sequence_length, p.head_size, run.present_buffer);
         let factor = self.num_heads / self.kv_num_heads;
         let alpha = if self.scale == 0.0 { 1.0 / (h as f32).sqrt() } else { self.scale };
-        let qk_kind = self.qk_output_kind();
-        let qk_rows = std::sync::Mutex::new(output_qk);
-        for_each_chunk(parallel, probs, s * m, &|i, out| {
-            let (batch_index, head_index) = (i / self.num_heads, i % self.num_heads);
-            let total_seqlen = run.total_seqlen(batch_index)?;
-            let causal_past_seqlen = run.past_lengths(batch_index)?.1;
-            let kv_head = batch_index * self.kv_num_heads + head_index / factor;
-            let k = &present_key[kv_head * m * h..][..total_seqlen * h];
-            let q_start = if p.is_packed_qkv {
-                run.packed_batch_stride() * batch_index + s * h * head_index
-            } else {
-                s * h * i
-            };
-            Gemm {
-                trans_a: Transpose::No,
-                trans_b: Transpose::Yes,
-                m: s,
-                n: total_seqlen,
-                k: h,
-                alpha,
-                a: &a.q[q_start..q_start + s * h],
-                lda: h,
-                b: k,
-                ldb: h,
-                beta: 0.0,
-            }
-            .run(run.kernel, out, m)
-            .map_err(math_error)?;
-            let mut head_qk =
-                vec![
-                    0.0f32;
-                    if qk_kind == QkOutput::None { 0 } else { s * p.total_sequence_length }
-                ];
-            for (seq, row) in out.chunks_mut(m).enumerate() {
-                let bias = a.attention_bias.as_ref().map(|bias| {
-                    let t = bias.dims[3];
-                    let mut offset = seq * t;
-                    if bias.dims[0] != 1 {
-                        offset += batch_index * bias.dims[1] * s * t;
-                    }
-                    if bias.dims[1] != 1 {
-                        offset += head_index * s * t;
-                    }
-                    &bias.data[offset..offset + t]
-                });
-                let sink = a.head_sink.map(|sink| sink[head_index]);
-                let qk_row = (!head_qk.is_empty()).then(|| {
-                    &mut head_qk[seq * p.total_sequence_length..][..p.total_sequence_length]
-                });
-                let row_run = RowRun {
-                    causal_length: causal_past_seqlen + seq + 1,
-                    total_seqlen,
-                    bias,
-                    sink,
-                };
-                self.softmax_row(run.kernel, &mut row[..total_seqlen], &row_run, qk_kind, qk_row)?;
-            }
-            if !head_qk.is_empty() {
-                let mut rows =
-                    qk_rows.lock().map_err(|_| invalid("GroupQueryAttention: output_qk lock"))?;
-                if let Some(dest) = rows.as_deref_mut() {
-                    let at = i * s * p.total_sequence_length;
-                    dest[at..at + head_qk.len()].copy_from_slice(&head_qk);
+        let qk_kind = if qk.is_some() { self.qk_output_kind() } else { QkOutput::None };
+        let (batch_index, head_index) = (i / self.num_heads, i % self.num_heads);
+        let total_seqlen = run.total_seqlen(batch_index)?;
+        let causal_past_seqlen = run.past_lengths(batch_index)?.1;
+        let kv_head = batch_index * self.kv_num_heads + head_index / factor;
+        let k = &present_key[kv_head * m * h..][..total_seqlen * h];
+        let q_start = if p.is_packed_qkv {
+            run.packed_batch_stride() * batch_index + s * h * head_index
+        } else {
+            s * h * i
+        };
+        Gemm {
+            trans_a: Transpose::No,
+            trans_b: Transpose::Yes,
+            m: s,
+            n: total_seqlen,
+            k: h,
+            alpha,
+            a: &a.q[q_start..q_start + s * h],
+            lda: h,
+            b: k,
+            ldb: h,
+            beta: 0.0,
+        }
+        .run(run.kernel, out, m)
+        .map_err(math_error)?;
+        let t = p.total_sequence_length;
+        let mut qk = qk;
+        for (seq, row) in out.chunks_mut(m).enumerate() {
+            let bias = a.attention_bias.as_ref().map(|bias| {
+                let bt = bias.dims[3];
+                let mut offset = seq * bt;
+                if bias.dims[0] != 1 {
+                    offset += batch_index * bias.dims[1] * s * bt;
                 }
-            }
-            Ok(())
-        })
+                if bias.dims[1] != 1 {
+                    offset += head_index * s * bt;
+                }
+                &bias.data[offset..offset + bt]
+            });
+            let sink = a.head_sink.map(|sink| sink[head_index]);
+            let qk_row = qk.as_deref_mut().map(|qk| &mut qk[seq * t..(seq + 1) * t]);
+            let row_run =
+                RowRun { causal_length: causal_past_seqlen + seq + 1, total_seqlen, bias, sink };
+            self.softmax_row(run.kernel, &mut row[..total_seqlen], &row_run, qk_kind, qk_row)?;
+        }
+        Ok(())
     }
 
     /// One row of scores of [`GqaAttentionBase::compute_attention_probs`]: the local window, the softcap, the bias,
