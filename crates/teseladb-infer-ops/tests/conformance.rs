@@ -225,6 +225,7 @@ operators! {
     trilu => "Trilu",
     unique => "Unique",
     unsqueeze => "Unsqueeze",
+    where_ => "Where",
     xor => "Xor",
 }
 

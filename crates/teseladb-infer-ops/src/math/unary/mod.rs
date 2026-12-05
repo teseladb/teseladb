@@ -59,7 +59,9 @@ pub trait UnaryFn: 'static {
 struct Unary<F>(PhantomData<fn() -> F>);
 
 /// The elements of a tensor: borrowed from an owned one, copied from one over borrowed bytes (a weight).
-fn elements<'t, E: Element>(tensor: &'t Tensor<'_>) -> Result<Cow<'t, [E]>, KernelError> {
+pub(crate) fn elements<'t, E: Element>(
+    tensor: &'t Tensor<'_>,
+) -> Result<Cow<'t, [E]>, KernelError> {
     match tensor.as_slice::<E>() {
         Ok(values) => Ok(Cow::Borrowed(values)),
         Err(TensorError::Borrowed) => Ok(Cow::Owned(tensor.to_vec::<E>()?)),
@@ -364,10 +366,14 @@ fn create_is_inf(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError
 }
 
 /// A version range as the original registers it: closed, or open at its end (`None`).
-type Range = (i64, Option<i64>);
+pub(crate) type Range = (i64, Option<i64>);
 
 /// The definition of a kernel of `op` for `range`, with `constraints`.
-fn def(op: &'static str, range: Range, constraints: &[(&'static str, &[DataType])]) -> KernelDef {
+pub(crate) fn def(
+    op: &'static str,
+    range: Range,
+    constraints: &[(&'static str, &[DataType])],
+) -> KernelDef {
     let builder = KernelDef::builder(op);
     let builder = match range {
         (start, Some(end)) => builder.since_versions(start, end),
