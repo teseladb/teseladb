@@ -3,11 +3,15 @@
 //! index created over a collection that already has documents goes through the states of 011 FR-008 while the
 //! builder embeds them at a mark, shows its embedding in `$listSearchIndexes`, and `$vectorSearch` with a text finds
 //! the documents in the order of their vectors, also in a Matryoshka dimension. A write after the build is embedded as
-//! it is applied, and after a restart the node builds the index again from its copy of the model.
+//! it is applied, and after a restart the node serves the index again with its copy of the model. A build shows its
+//! progress while it runs, and a restart in the middle of it goes on from the segments it wrote.
 
 #[cfg(target_os = "linux")]
 #[path = "common/mod.rs"]
 mod common;
+#[cfg(target_os = "linux")]
+#[path = "common/embed.rs"]
+mod embed;
 #[cfg(target_os = "linux")]
 #[path = "common/procs.rs"]
 mod procs;
@@ -16,27 +20,32 @@ mod procs;
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
-use common::{Client, batch, ok, until};
+use common::{Client, batch, until};
+#[cfg(target_os = "linux")]
+use embed::{
+    MEMORY, MODEL, create, embedding, found, index_ready, insert, listed, load, long,
+    passages_embedded, static_file, status, texts, top_two,
+};
 #[cfg(target_os = "linux")]
 use teseladb_bson::{Document, Value};
-#[cfg(target_os = "linux")]
-use teseladb_embed::executor as ex;
 #[cfg(target_os = "linux")]
 use teseladb_server::node::NodeConfig;
 #[cfg(target_os = "linux")]
 use teseladb_server::procs::{NodeArgs, start_self};
-#[cfg(target_os = "linux")]
-use teseladb_wire::commands::embedding_models::{
-    LIST_EMBEDDING_MODELS, LOAD_EMBEDDING_MODEL, MODELS_DB,
-};
 
 #[cfg(target_os = "linux")]
 fn main() {
     procs::main(
-        &[(
-            "an_auto_embed_index_is_built_over_the_collection_and_found_by_text",
-            an_auto_embed_index_is_built_over_the_collection_and_found_by_text,
-        )],
+        &[
+            (
+                "an_auto_embed_index_is_built_over_the_collection_and_found_by_text",
+                an_auto_embed_index_is_built_over_the_collection_and_found_by_text,
+            ),
+            (
+                "a_restart_in_the_middle_of_a_build_resumes_it",
+                a_restart_in_the_middle_of_a_build_resumes_it,
+            ),
+        ],
         &[("one", node)],
     );
 }
@@ -45,18 +54,7 @@ fn main() {
 #[cfg(not(target_os = "linux"))]
 fn main() {}
 
-#[cfg(target_os = "linux")]
-const MODEL: &str = "acme/static-small";
-/// The memory of models of the node.
-#[cfg(target_os = "linux")]
-const MEMORY: u64 = 64 * 1024 * 1024;
-/// Bytes of each portion of the load.
-#[cfg(target_os = "linux")]
-const PORTION: usize = 512;
-/// How long the model takes to be `READY` and an index to be built.
-#[cfg(target_os = "linux")]
-const SETTLE: Duration = Duration::from_secs(60);
-/// Documents of the collection besides the four of [`TEXTS`], so that the build takes several windows.
+/// Documents of the collection besides the five of [`embed::TEXTS`], so that the build takes several windows.
 #[cfg(target_os = "linux")]
 const FILLER: i32 = 3000;
 
@@ -71,221 +69,6 @@ fn node(a: &NodeArgs) -> NodeConfig {
     }
 }
 
-/// The rows of the test model: `[UNK]` (zeros), `gato`, `negro`, `perro`, `blanco`.
-#[cfg(target_os = "linux")]
-const ROWS: [[i8; 4]; 5] = [[0, 0, 0, 0], [3, 4, 0, 0], [0, 0, 0, 5], [0, 0, 6, 0], [1, 0, 0, 0]];
-
-/// The model file: WordPiece over the pieces of [`ROWS`], four dimensions and a Matryoshka dimension of two.
-#[cfg(target_os = "linux")]
-fn static_file() -> Vec<u8> {
-    use teseladb_embed::tokenizer::added::encode;
-    use teseladb_embed::tokenizer::normalize::BertNormalizer;
-    use teseladb_embed::tokenizer::settings::{Common, TokenizerSettings};
-    use teseladb_embed::tokenizer::vocab::build;
-    use teseladb_embed::weights::descriptor::{
-        Descriptor, Kind, Level, ParamValue, Parameter, Pooling,
-    };
-    use teseladb_embed::weights::format::DType;
-    use teseladb_embed::weights::model_writer::{TensorData, write_model};
-    let settings = TokenizerSettings::WordPiece {
-        common: Common { unknown_id: 0, chars_per_token: 0, drop_unknown: false },
-        normalizer: BertNormalizer::BERT,
-        continuation_prefix: "##",
-        max_word_chars: 100,
-    };
-    let d = Descriptor {
-        name: MODEL,
-        version: 1,
-        level: Level::Static,
-        kind: Kind::Embedding,
-        executor: ex::STATIC_NAME,
-        architecture: [Parameter { key: ex::PARAM_SCALE, value: ParamValue::Float(1.0) }]
-            .into_iter()
-            .chain(settings.parameters())
-            .collect(),
-        dimensions: 4,
-        matryoshka_dimensions: vec![2],
-        tokenizer: settings.kind(),
-        tokenizer_version: 1,
-        max_tokens: 64,
-        pooling: Pooling::Mean,
-        normalize: true,
-        query_prefix: "",
-        document_prefix: "",
-        license: "MIT",
-        origin: "test origin at revision 0",
-    };
-    let keys: [(&[u8], u32); 5] =
-        [(b"[UNK]", 0), (b"gato", 1), (b"negro", 2), (b"perro", 3), (b"blanco", 4)];
-    let vocab = build(&keys).unwrap();
-    let rows: Vec<u8> = ROWS.iter().flatten().map(|&v| v as u8).collect();
-    let added = encode(&[]);
-    let tensors = [
-        TensorData { name: ex::TENSOR_EMBEDDINGS, dtype: DType::I8, shape: &[5, 4], bytes: &rows },
-        TensorData {
-            name: ex::TENSOR_TOKEN_WEIGHTS,
-            dtype: DType::U8,
-            shape: &[5],
-            bytes: &[1; 5],
-        },
-        TensorData {
-            name: ex::TENSOR_VOCABULARY,
-            dtype: DType::U8,
-            shape: &[vocab.len() as u64],
-            bytes: &vocab,
-        },
-        TensorData {
-            name: ex::TENSOR_ADDED_TOKENS,
-            dtype: DType::U8,
-            shape: &[added.len() as u64],
-            bytes: &added,
-        },
-    ];
-    write_model(&d, &[], &tensors).unwrap()
-}
-
-/// Loads `file` by portions and waits until the model is `READY`.
-#[cfg(target_os = "linux")]
-fn load(c: &mut Client, file: &[u8]) {
-    let sha = file[file.len() - 32..].to_vec();
-    let mut at = 0;
-    while at < file.len() {
-        let end = (at + PORTION).min(file.len());
-        let portion = Document::new()
-            .with(LOAD_EMBEDDING_MODEL, MODEL)
-            .with("offset", Value::Int64(at as i64))
-            .with("totalBytes", Value::Int64(file.len() as i64))
-            .with("sha256", Value::Binary { subtype: 0, bytes: sha.clone() })
-            .with("memoryBytes", Value::Int64(file.len() as i64))
-            .with("data", Value::Binary { subtype: 0, bytes: file[at..end].to_vec() });
-        let r = c.run(MODELS_DB, portion);
-        assert!(ok(&r), "{r:?}");
-        at = end;
-    }
-    settle("the model READY", || {
-        let r = c.run(MODELS_DB, Document::new().with(LIST_EMBEDDING_MODELS, 1));
-        let Some(Value::Array(models)) = r.get("models") else { return false };
-        models.iter().any(|m| {
-            matches!(m, Value::Document(d) if d.get("name") == Some(&Value::from(MODEL))
-                && d.get("state") == Some(&Value::from("READY")))
-        })
-    });
-}
-
-#[cfg(target_os = "linux")]
-fn settle(what: &str, mut f: impl FnMut() -> bool) {
-    let end = std::time::Instant::now() + SETTLE;
-    while !f() {
-        assert!(std::time::Instant::now() < end, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// The texts of the documents 1 to 5: the first four have vectors, the fifth has no token the model knows.
-#[cfg(target_os = "linux")]
-const TEXTS: [&str; 5] = ["gato negro", "perro blanco", "gato", "perro", "xyz"];
-
-/// An `autoEmbed` index named `name` over `t` of [`MODEL`], of `dims` dimensions.
-#[cfg(target_os = "linux")]
-fn create(c: &mut Client, name: &str, dims: i32) {
-    let field = Document::new()
-        .with("type", "autoEmbed")
-        .with("path", "t")
-        .with("model", MODEL)
-        .with("modality", "text")
-        .with("numDimensions", dims);
-    let def = Document::new().with("fields", Value::Array(vec![Value::Document(field)]));
-    let spec =
-        Document::new().with("name", name).with("type", "vectorSearch").with("definition", def);
-    let r = c.run(
-        "db",
-        Document::new()
-            .with("createSearchIndexes", "c")
-            .with("indexes", Value::Array(vec![Value::Document(spec)])),
-    );
-    assert!(ok(&r), "{r:?}");
-}
-
-/// The listing of index `name`.
-#[cfg(target_os = "linux")]
-fn listed(c: &mut Client, name: &str) -> Document {
-    let r = c.run("db", Document::new().with("listSearchIndexes", "c"));
-    assert!(ok(&r), "{r:?}");
-    batch(&r, "firstBatch")
-        .into_iter()
-        .find_map(|i| match i {
-            Value::Document(d) if d.get("name") == Some(&Value::from(name)) => Some(d),
-            _ => None,
-        })
-        .expect("the index is listed")
-}
-
-#[cfg(target_os = "linux")]
-fn status(d: &Document) -> String {
-    match d.get("status") {
-        Some(Value::String(s)) => s.clone(),
-        other => panic!("status: {other:?}"),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn long(d: &Document, field: &str) -> i64 {
-    match d.get(field) {
-        Some(Value::Int64(v)) => *v,
-        Some(Value::Int32(v)) => i64::from(*v),
-        other => panic!("{field}: {other:?} in {d:?}"),
-    }
-}
-
-/// The `_id`s `$vectorSearch` with text `q` gives over index `name`.
-#[cfg(target_os = "linux")]
-fn found(c: &mut Client, name: &str, q: &str) -> Vec<i32> {
-    let spec = Document::new()
-        .with("index", name)
-        .with("path", "t")
-        .with("query", Document::new().with("text", q))
-        .with("numCandidates", 100)
-        .with("limit", 10);
-    let r = c.run(
-        "db",
-        Document::new()
-            .with("aggregate", "c")
-            .with(
-                "pipeline",
-                Value::Array(vec![Value::Document(Document::new().with("$vectorSearch", spec))]),
-            )
-            .with("cursor", Document::new())
-            .with("maxTimeMS", 20_000),
-    );
-    assert!(ok(&r), "{r:?}");
-    batch(&r, "firstBatch")
-        .iter()
-        .map(|d| match d {
-            Value::Document(d) => match d.get("_id") {
-                Some(Value::Int32(id)) => *id,
-                other => panic!("_id: {other:?}"),
-            },
-            other => panic!("{other:?}"),
-        })
-        .collect()
-}
-
-/// The first two of `ids`, in increasing order: two documents of the same score come in either order.
-#[cfg(target_os = "linux")]
-fn top_two(ids: &[i32]) -> [i32; 2] {
-    let mut two = [ids[0], ids[1]];
-    two.sort_unstable();
-    two
-}
-
-#[cfg(target_os = "linux")]
-fn insert(c: &mut Client, docs: Vec<Document>) {
-    let n = docs.len();
-    let docs = Value::Array(docs.into_iter().map(Value::Document).collect());
-    let r = c.run("db", Document::new().with("insert", "c").with("documents", docs));
-    assert_eq!(r.get("n"), Some(&Value::Int32(i32::try_from(n).unwrap())), "{r:?}");
-}
-
 #[cfg(target_os = "linux")]
 fn an_auto_embed_index_is_built_over_the_collection_and_found_by_text() {
     let d = common::DataDir::new("embed-build");
@@ -294,11 +77,7 @@ fn an_auto_embed_index_is_built_over_the_collection_and_found_by_text() {
     let mut c = Client::new(&n);
     load(&mut c, &static_file());
     // The collection has its documents before the index exists.
-    let texts = TEXTS.iter().enumerate();
-    insert(
-        &mut c,
-        texts.map(|(i, t)| Document::new().with("_id", i as i32 + 1).with("t", *t)).collect(),
-    );
+    insert(&mut c, texts());
     for chunk in (100..100 + FILLER).collect::<Vec<_>>().chunks(500) {
         insert(
             &mut c,
@@ -371,8 +150,58 @@ fn an_auto_embed_index_is_built_over_the_collection_and_found_by_text() {
     n.restart().unwrap();
     assert!(n.wait_ready(common::READY));
     let mut c = Client::new(&n);
-    until("the index READY again", || (status(&listed(&mut c, "whole")) == "READY").then_some(()));
+    until("the index READY again", || index_ready(&mut c, "whole").then_some(()));
     let again = found(&mut c, "whole", "gato");
     assert_eq!((top_two(&again), &again[2..]), ([3, 6], &[1, 2, 4][..]));
+    assert!(n.stop().success());
+}
+
+/// Documents of the collection of [`a_restart_in_the_middle_of_a_build_resumes_it`], each with a text: enough for
+/// the build to write its segments more than once before it ends.
+#[cfg(target_os = "linux")]
+const MANY: i32 = 30_000;
+/// Times «gato perro » repeats in each text: about 1 KiB a document, so that the build reads the collection in several
+/// windows of changes (an answer carries at most `teseladb_range::changes::ANSWER_BYTES`).
+#[cfg(target_os = "linux")]
+const REPEATS: usize = 90;
+
+/// The segment files under the data directory `dir` (`search/*.seg`).
+#[cfg(target_os = "linux")]
+fn segment_files(dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir.join("search")) else { return 0 };
+    entries.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "seg")).count()
+}
+
+/// 026 FR-032 (T094): while the initial build runs, `$listSearchIndexes` shows it `BUILDING` with the documents it
+/// applied so far, and its segments reach their file before it ends; a restart in the middle takes that file and goes
+/// on from its mark instead of starting over, so the node embeds fewer passages than the collection has.
+#[cfg(target_os = "linux")]
+fn a_restart_in_the_middle_of_a_build_resumes_it() {
+    let d = common::DataDir::new("embed-resume");
+    let mut n = start_self("one", &[], Some(&d.0), &[]);
+    assert!(n.wait_ready(common::READY));
+    let mut c = Client::new(&n);
+    load(&mut c, &static_file());
+    let text = "gato perro ".repeat(REPEATS);
+    for chunk in (1..=MANY).collect::<Vec<_>>().chunks(1_000) {
+        let docs = chunk.iter().map(|&i| Document::new().with("_id", i).with("t", text.as_str()));
+        insert(&mut c, docs.collect());
+    }
+    create(&mut c, "big", 4);
+    let seen = until("the build's progress and its first file", || {
+        let l = listed(&mut c, "big");
+        assert_ne!(status(&l), "READY", "the build ended before its progress was seen: {l:?}");
+        let applied = embedding(&l).map_or(0, |e| long(&e, "lagDocuments"));
+        (status(&l) == "BUILDING" && applied > 0 && segment_files(&d.0) > 0).then_some(applied)
+    });
+    assert!(seen < i64::from(MANY), "{seen}");
+    n.terminate();
+    n.restart().unwrap();
+    assert!(n.wait_ready(common::READY));
+    let mut c = Client::new(&n);
+    until("the index READY after the restart", || index_ready(&mut c, "big").then_some(()));
+    let embedded = passages_embedded(&n, "big");
+    assert!(embedded < MANY as u64, "the build went on from its file: {embedded} of {MANY}");
+    assert_eq!(found(&mut c, "big", "gato").len(), 10);
     assert!(n.stop().success());
 }

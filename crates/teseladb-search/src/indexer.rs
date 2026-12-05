@@ -77,14 +77,14 @@ pub struct Indexer {
 /// An automatic embedding field of the mappings: the path a query names and the field, whose
 /// `source` is the path of its text.
 #[derive(Clone, Debug)]
-struct Embedded {
-    path: String,
-    field: AutoEmbedField,
-    dims: usize,
+pub(crate) struct Embedded {
+    pub(crate) path: String,
+    pub(crate) field: AutoEmbedField,
+    pub(crate) dims: usize,
 }
 
 /// The automatic embedding fields of `m` under `prefix` whose dimensions are known, into `out`.
-fn embedded_fields(m: &Mapping, prefix: &str, out: &mut Vec<Embedded>) {
+pub(crate) fn embedded_fields(m: &Mapping, prefix: &str, out: &mut Vec<Embedded>) {
     for (name, types) in &m.fields {
         let path = join(prefix, name);
         for t in types {

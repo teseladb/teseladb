@@ -20,13 +20,19 @@
 use std::collections::BTreeMap;
 
 use teseladb_bson::{Document, RawDoc, Value};
+use teseladb_keys::Hlc;
 use teseladb_mql::{Filter, FilterUse, MatchContext, NoExtensions};
+use teseladb_types::GroupId;
 
+use crate::analysis::ANALYZERS_VERSION;
 use crate::definition::{AutoEmbedField, VectorDefinition, VectorField};
 use crate::embed_source::{EmbedJob, EmbedSource, EmbedTally, NoJob, embed_counted, text_of};
-use crate::indexer::Found;
+use crate::index::{DumpError, mark_name};
+use crate::indexer::{Found, SegmentFile};
 use crate::query::search::{SearchError, value_at};
 use crate::query::vector_search::VectorQuery;
+use crate::segment::data::{DocEntry, Passage, SegmentData, VectorData};
+use crate::segment::file::{self, Segment as File};
 use crate::segment::hnsw::{DEFAULT_M, Hnsw};
 use crate::vector::{self, Quantization, Similarity};
 
@@ -82,9 +88,7 @@ impl Field {
     /// An `autoEmbed` or `text` field with its dimensions known: its graph is over its path.
     fn auto(f: &AutoEmbedField) -> Option<Field> {
         let dims = usize::try_from(f.dimensions?).ok()?;
-        let quantization = f.quantization.unwrap_or(crate::definition::Quantization::Float);
-        let similarity = f.similarity.as_deref().unwrap_or(quantization.default_similarity());
-        let (similarity, quantization) = space(similarity, Some(auto_quantization(quantization)));
+        let (similarity, quantization) = auto_space(f);
         let (path, auto) = (f.source.clone(), Some(f.clone()));
         Some(Field { path, dims, similarity, quantization, auto })
     }
@@ -221,6 +225,80 @@ impl Segment {
             self.rebuild(fields);
         }
     }
+
+    /// This segment as a segment file covering the versions up to `mark`: its documents in key
+    /// order and, for each automatic embedding field, a passage per document with a vector and
+    /// the vectors (026 FR-035). A `vector` field's vectors are read again from the documents.
+    fn dump(&self, fields: &[Field], mark: Hlc) -> Vec<u8> {
+        let mut data = SegmentData::new(GroupId(0), &mark_name(mark), ANALYZERS_VERSION);
+        for (key, stored) in &self.docs {
+            data.docs.push(DocEntry { key: key.clone(), ts: mark });
+            data.stored.push(Some(stored.bytes.clone()));
+        }
+        for (i, f) in fields.iter().enumerate().filter(|(_, f)| f.auto.is_some()) {
+            let mut rows = Vec::new();
+            let mut values = Vec::new();
+            for (n, (key, stored)) in self.docs.iter().enumerate() {
+                let v = match self.carried.get(key) {
+                    Some(slots) => slots.get(i).cloned().flatten(),
+                    None => self.linked(i, stored.node).cloned(),
+                };
+                let Some(v) = v else { continue };
+                let text = text_of(value_at(&stored.doc, &f.path));
+                let end = text.map_or(0, |t| u32::try_from(t.len()).unwrap_or(u32::MAX));
+                rows.push(Passage { doc: n as u32, ordinal: 0, start: 0, end });
+                values.push(Some(v));
+            }
+            if rows.is_empty() {
+                continue;
+            }
+            let (dims, similarity, quantization) = (f.dims, f.similarity, f.quantization);
+            data.vectors
+                .insert(f.path.clone(), VectorData { dims, similarity, quantization, values });
+            data.passages.insert(f.path.clone(), rows);
+        }
+        file::build(&data)
+    }
+
+    /// The segment of range `[start, end)` that file `bytes` written by [`Segment::dump`] holds,
+    /// built with the vectors it carries: none is embedded again.
+    fn load(
+        fields: &[Field],
+        (start, end): (&[u8], &[u8]),
+        bytes: &[u8],
+    ) -> Result<Segment, DumpError> {
+        crate::index::applied_of(bytes)?;
+        let data = File::open(bytes)?.to_data()?;
+        let corrupt = |what: &'static str| DumpError::Corrupt(what);
+        let auto = fields.iter().any(|f| f.auto.is_some());
+        let mut slots: Vec<Vec<Option<Vec<f32>>>> = match auto {
+            true => vec![vec![None; fields.len()]; data.docs.len()],
+            false => Vec::new(),
+        };
+        for (i, f) in fields.iter().enumerate().filter(|(_, f)| f.auto.is_some()) {
+            let (Some(rows), Some(v)) = (data.passages.get(&f.path), data.vectors.get(&f.path))
+            else {
+                continue;
+            };
+            for (row, vector) in rows.iter().zip(&v.values).filter(|(r, _)| r.ordinal == 0) {
+                let slot = slots.get_mut(row.doc as usize).ok_or(corrupt("segment: passage"))?;
+                slot[i].clone_from(vector);
+            }
+        }
+        let mut s = Segment::new(start.to_vec(), end.to_vec(), fields);
+        let mut slots = slots.into_iter();
+        for (entry, stored) in data.docs.iter().zip(&data.stored) {
+            let bytes = stored.as_deref().ok_or(corrupt("segment: stored document"))?;
+            let raw = RawDoc::from_bytes(bytes).map_err(|_| corrupt("segment: stored document"))?;
+            if let Some(slot) = slots.next() {
+                s.carried.insert(entry.key.clone(), slot);
+            }
+            let stored = Stored { doc: Document::from(raw), bytes: bytes.to_vec(), node: 0 };
+            s.docs.insert(entry.key.clone(), stored);
+        }
+        s.rebuild(fields);
+        Ok(s)
+    }
 }
 
 /// The segments of one `vectorSearch` index.
@@ -267,6 +345,14 @@ fn space(similarity: &str, quantization: Option<&str>) -> (Similarity, Quantizat
         Similarity::by_name(similarity).unwrap_or(Similarity::Euclidean),
         quantization.and_then(Quantization::by_name).unwrap_or(Quantization::None),
     )
+}
+
+/// The similarity and quantization of the vectors of automatic embedding field `f`, its own or
+/// those its quantization implies.
+pub(crate) fn auto_space(f: &AutoEmbedField) -> (Similarity, Quantization) {
+    let quantization = f.quantization.unwrap_or(crate::definition::Quantization::Float);
+    let similarity = f.similarity.as_deref().unwrap_or(quantization.default_similarity());
+    space(similarity, Some(auto_quantization(quantization)))
 }
 
 /// The segment's name of the quantization of an automatic embedding field: `float` keeps the
@@ -399,6 +485,44 @@ impl VectorIndexer {
 
     fn segment_of(&mut self, key: &[u8]) -> Option<&mut Segment> {
         self.segments.iter_mut().find(|s| in_range(key, &s.start, &s.end))
+    }
+
+    /// Every segment as an immutable file covering the versions up to `mark`, in key order, with
+    /// the vectors of its automatic embedding fields (026 FR-035): what a node keeps, what a new
+    /// replica receives with the SST files of the ranges and what a backup carries (011 FR-012,
+    /// FR-013; 026 FR-018).
+    pub fn dump(&self, mark: Hlc) -> Vec<SegmentFile> {
+        let file = |s: &Segment| SegmentFile {
+            start: s.start.clone(),
+            end: s.end.clone(),
+            bytes: s.dump(&self.fields, mark),
+        };
+        self.segments.iter().map(file).collect()
+    }
+
+    /// The index of `definition` that the files of [`VectorIndexer::dump`] hold, without
+    /// embedding any text again; no file gives one empty segment over every key.
+    pub fn load(
+        definition: VectorDefinition,
+        files: &[SegmentFile],
+    ) -> Result<VectorIndexer, DumpError> {
+        let mut ix = VectorIndexer::new(definition);
+        if files.is_empty() {
+            return Ok(ix);
+        }
+        let chained = files.windows(2).all(|w| w[0].end == w[1].start && !w[0].end.is_empty());
+        if !chained {
+            return Err(DumpError::Ranges);
+        }
+        let segments: Result<Vec<Segment>, DumpError> =
+            files.iter().map(|f| Segment::load(&ix.fields, (&f.start, &f.end), &f.bytes)).collect();
+        ix.segments = segments?;
+        Ok(ix)
+    }
+
+    /// The mark the segment file `bytes` covers.
+    pub fn applied_of(bytes: &[u8]) -> Result<Hlc, DumpError> {
+        crate::index::applied_of(bytes)
     }
 
     /// Applies the newest version of some keys: a document replaces the key's, `None` deletes

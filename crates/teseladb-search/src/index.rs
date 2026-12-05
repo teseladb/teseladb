@@ -1338,6 +1338,7 @@ mod explain;
 mod phrases;
 mod synonyms;
 mod table;
+pub(crate) use dump::mark_name;
 pub use dump::{DumpError, applied_of};
 pub use explain::Explanation;
 pub(crate) use explain::{FreqKind, Weight, java_double, java_float};
