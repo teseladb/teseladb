@@ -681,7 +681,31 @@ impl Part {
     }
 }
 
+impl State {
+    /// The bytes of the one value the state keeps: the extreme of `$max` and `$min`, the value of
+    /// `$first` and `$last`, the state of `$accumulator`. A group holds them beside its key until
+    /// it finishes; the values of `$push` and the like count as they come ([`State::Many`]).
+    pub(crate) fn kept_value_bytes(&self) -> usize {
+        let size = crate::pipeline::errors::value_size;
+        match self {
+            State::Extreme(e) => e.best().map_or(0, size),
+            State::One(Some(v)) | State::Js(Some((v, _))) => size(v),
+            _ => 0,
+        }
+    }
+}
+
 impl Part {
+    /// The bytes of the one value the part keeps ([`State::kept_value_bytes`]).
+    pub(crate) fn kept_value_bytes(&self) -> usize {
+        let size = crate::pipeline::errors::value_size;
+        match self {
+            Part::Extreme(e) => e.best().map_or(0, size),
+            Part::One(Some(v)) => size(v),
+            _ => 0,
+        }
+    }
+
     /// The part of state `st`; `None` for a state that does not merge.
     pub(crate) fn of(st: State) -> Option<Part> {
         Some(match st {
