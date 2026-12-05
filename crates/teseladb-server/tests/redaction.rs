@@ -1,6 +1,8 @@
 //! `redactClientLogData` end to end (013 T038, FR-027): a node started with `--redactClientLogData`
 //! writes the validation line of a document without its values, and neither its log file nor what
-//! `getLog`, `serverStatus` and `currentOp` answer holds a value of the documents written.
+//! `getLog`, `serverStatus` and `currentOp` answer holds a value of the documents written. Nor do
+//! they hold the query text or the vectors of a search logged as slow, and no vector reaches the
+//! diagnostic data, by `getDiagnosticData` or in `diagnostic.data` (026 FR-108, T108).
 //! Alone in its test binary: the node's logger is the process's.
 #![cfg(target_os = "linux")]
 
@@ -93,20 +95,25 @@ fn start(data: &Path, log: &Path, extra: &[&str]) -> Started {
     Started { stop, thread: Some(thread), port }
 }
 
+/// One command on a connection of its own, answered once.
+fn once(port: u16, db: &str, cmd: &Document) -> Document {
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let bytes = OpMsg::encode(1, 0, 0, &cmd.clone().with("$db", db).to_bytes().unwrap());
+    sock.write_all(&bytes).unwrap();
+    let mut reply = vec![0u8; HEADER_LEN];
+    sock.read_exact(&mut reply).unwrap();
+    let len = usize::try_from(i32::from_le_bytes(reply[..4].try_into().unwrap())).unwrap();
+    reply.resize(len, 0);
+    sock.read_exact(&mut reply[HEADER_LEN..]).unwrap();
+    OpMsg::parse(&reply).unwrap().body.unwrap()
+}
+
 /// One command on a connection of its own; waits while the node is not ready to write.
 fn command(port: u16, db: &str, cmd: &Document) -> Document {
     let until = Instant::now() + READY_WAIT;
     loop {
-        let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let bytes = OpMsg::encode(1, 0, 0, &cmd.clone().with("$db", db).to_bytes().unwrap());
-        sock.write_all(&bytes).unwrap();
-        let mut reply = vec![0u8; HEADER_LEN];
-        sock.read_exact(&mut reply).unwrap();
-        let len = usize::try_from(i32::from_le_bytes(reply[..4].try_into().unwrap())).unwrap();
-        reply.resize(len, 0);
-        sock.read_exact(&mut reply[HEADER_LEN..]).unwrap();
-        let d = OpMsg::parse(&reply).unwrap().body.unwrap();
+        let d = once(port, db, cmd);
         if d.get("ok") == Some(&Value::Double(1.0)) || Instant::now() >= until {
             return d;
         }
@@ -159,6 +166,7 @@ fn a_redacting_node_logs_and_reports_no_value_of_the_documents() {
         assert_eq!(answer.get("ok"), Some(&Value::Double(1.0)), "{answer:?}");
         reported += &format!("{answer:?}");
     }
+    reported += &search_with_vectors(p);
     // Off at runtime: the next line has its values again.
     let off = Document::new().with("setParameter", 1).with("redactClientLogData", false);
     assert_eq!(command(p, "admin", &off).get("was"), Some(&Value::Boolean(true)));
@@ -170,4 +178,87 @@ fn a_redacting_node_logs_and_reports_no_value_of_the_documents() {
     assert!(!text.contains(SECRET), "{text}");
     assert!(!reported.contains(SECRET), "{reported}");
     assert!(text.contains(OTHER_SECRET), "{text}");
+    // 026 FR-108: the search was logged as slow, without its text and its vectors.
+    assert!(text.contains("$vectorSearch"), "{text}");
+    for (what, shown) in [("query text", QUERY_TEXT.to_owned())].into_iter().chain(vector_shown()) {
+        assert!(!text.contains(&shown), "the {what} is in the log: {text}");
+        assert!(!reported.contains(&shown), "the {what} is in the diagnostics: {reported}");
+    }
+    // Nor are they in the diagnostic data the node wrote each second.
+    let dump = diagnostic_files(&d.0.join("data").join("diagnostic.data"));
+    assert!(!dump.is_empty(), "no diagnostic data");
+    let mut secrets = vec![("query text", QUERY_TEXT.as_bytes().to_vec())];
+    secrets.extend(VECTOR.iter().map(|x| ("vector", x.to_le_bytes().to_vec())));
+    for (what, bytes) in secrets {
+        assert!(!dump.windows(bytes.len()).any(|w| w == bytes), "the {what} is in the dump");
+    }
+}
+
+/// A query text the log and the diagnostics must not hold (026 FR-108).
+const QUERY_TEXT: &str = "secret-query-text-of-a-client";
+/// A vector they must not hold.
+const VECTOR: [f64; 3] = [0.314_159_265_3, 0.271_828_182_8, 0.141_421_356_2];
+
+/// How a component of [`VECTOR`] reads in a line of the log or a reply.
+fn vector_shown() -> Vec<(&'static str, String)> {
+    VECTOR.iter().map(|x| ("vector", format!("{x}"))).collect()
+}
+
+/// Logs every command of `redact_t` as slow, writes a document with [`VECTOR`] in an indexed
+/// vector field, searches by that vector once the index answers and by [`QUERY_TEXT`], and
+/// gives what `getDiagnosticData` answers then.
+fn search_with_vectors(p: u16) -> String {
+    let slow = Document::new().with("profile", 0).with("slowms", -1);
+    assert_eq!(command(p, "redact_t", &slow).get("ok"), Some(&Value::Double(1.0)));
+    let vector = || Value::Array(VECTOR.iter().map(|x| Value::Double(*x)).collect());
+    let field = Document::new()
+        .with("type", "vector")
+        .with("path", "v")
+        .with("numDimensions", 3)
+        .with("similarity", "euclidean");
+    let index = Document::new()
+        .with("name", "vs")
+        .with("type", "vectorSearch")
+        .with("definition", Document::new().with("fields", docs(vec![field])));
+    let made = Document::new().with("createSearchIndexes", "c").with("indexes", docs(vec![index]));
+    assert_eq!(command(p, "redact_t", &made).get("ok"), Some(&Value::Double(1.0)));
+    let one = Document::new().with("_id", 3).with("v", vector());
+    let insert = Document::new().with("insert", "c").with("documents", docs(vec![one]));
+    assert_eq!(command(p, "redact_t", &insert).get("n"), Some(&Value::Int32(1)));
+    let search = |query: (&str, Value)| {
+        let spec = Document::new()
+            .with("index", "vs")
+            .with("path", "v")
+            .with(query.0, query.1)
+            .with("numCandidates", 10)
+            .with("limit", 5);
+        Document::new()
+            .with("aggregate", "c")
+            .with("pipeline", docs(vec![Document::new().with("$vectorSearch", spec)]))
+            .with("cursor", Document::new())
+    };
+    // The index answers once built: the command retries until then.
+    let r = command(p, "redact_t", &search(("queryVector", vector())));
+    let Some(Value::Document(cursor)) = r.get("cursor") else { panic!("{r:?}") };
+    assert!(matches!(cursor.get("firstBatch"), Some(Value::Array(b)) if b.len() == 1), "{r:?}");
+    // A text over a `vector` field: the search refuses it, after the log has it.
+    let text = Value::Document(Document::new().with("text", QUERY_TEXT));
+    let r = once(p, "redact_t", &search(("query", text)));
+    assert_eq!(r.get("ok"), Some(&Value::Double(0.0)), "{r:?}");
+    let diag = command(p, "admin", &Document::new().with("getDiagnosticData", 1));
+    assert_eq!(diag.get("ok"), Some(&Value::Double(1.0)), "{diag:?}");
+    format!("{diag:?}")
+}
+
+fn docs(items: Vec<Document>) -> Value {
+    Value::Array(items.into_iter().map(Value::Document).collect())
+}
+
+/// The bytes of every file of the node's diagnostic data directory.
+fn diagnostic_files(dir: &Path) -> Vec<u8> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        out.extend(std::fs::read(entry.unwrap().path()).unwrap());
+    }
+    out
 }

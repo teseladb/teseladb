@@ -108,6 +108,27 @@ pub fn sql_command(cmd: &Document, redact: bool) -> Document {
     out
 }
 
+/// The command `cmd` as the slow query log and `currentOp` show it (013 FR-027): with `redact`, a `sql` command as
+/// [`sql_command`] writes it and any other with its values as [`value`] writes them, its name's value (the
+/// collection) and `$db` kept, so that no value of a document, no query text and no vector of a search (026 FR-108)
+/// reaches them; without `redact`, as it came.
+#[must_use]
+pub fn command(cmd: &Document, redact: bool) -> Document {
+    if !redact {
+        return cmd.clone();
+    }
+    let Some((name, _)) = cmd.iter().next() else { return Document::new() };
+    if name == "sql" {
+        return sql_command(cmd, true);
+    }
+    let mut out = Document::new();
+    for (i, (k, v)) in cmd.iter().enumerate() {
+        let shown = if i == 0 || k == "$db" { v.clone() } else { value(v) };
+        out.push(k, shown);
+    }
+    out
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
@@ -166,6 +187,44 @@ mod tests {
         assert_eq!(sql_command(&cmd, false), cmd);
         let find = Document::new().with("find", "t").with("filter", Document::new().with("a", 1));
         assert_eq!(sql_command(&find, true), find, "other commands keep their own rules");
+    }
+
+    /// 026 FR-108 (T108): the query text and the vectors of a search are client data.
+    #[test]
+    fn a_command_under_redaction_shows_no_query_text_nor_vector() {
+        let spec = Document::new()
+            .with("index", "vs")
+            .with("path", "v")
+            .with("query", Document::new().with("text", "secret query text"))
+            .with("numCandidates", 10)
+            .with("limit", 5);
+        let pipeline = Value::Array(vec![
+            Value::Document(Document::new().with("$vectorSearch", spec)),
+            Value::Document(Document::new().with(
+                "$match",
+                Document::new().with("v", Value::Array(vec![Value::Double(0.25)])),
+            )),
+        ]);
+        let cmd = Document::new()
+            .with("aggregate", "c")
+            .with("pipeline", pipeline)
+            .with("cursor", Document::new())
+            .with("$db", "shop");
+        let shown = command(&cmd, true);
+        let text = format!("{shown:?}");
+        assert!(!text.contains("secret query text") && !text.contains("0.25"), "{text}");
+        let Some(Value::Array(stages)) = shown.get("pipeline") else { panic!("{shown:?}") };
+        let Some(Value::Document(first)) = stages.first() else { panic!("{shown:?}") };
+        let Some(Value::Document(spec)) = first.get("$vectorSearch") else { panic!("{shown:?}") };
+        assert_eq!(
+            spec.get("query"),
+            Some(&Value::Document(Document::new().with("text", REDACTED)))
+        );
+        assert_eq!(shown.get("aggregate"), Some(&Value::from("c")), "the collection stays");
+        assert_eq!(shown.get("$db"), Some(&Value::from("shop")));
+        assert_eq!(command(&cmd, false), cmd);
+        let sql = Document::new().with("sql", "SELECT 1 FROM t WHERE s = 'x'");
+        assert_eq!(command(&sql, true), sql_command(&sql, true), "a statement keeps its rule");
     }
 
     #[test]
