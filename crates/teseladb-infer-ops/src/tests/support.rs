@@ -130,6 +130,15 @@ impl OpTester {
         self
     }
 
+    /// Adds a string attribute.
+    pub(crate) fn add_attribute_string(&mut self, name: &str, value: &str) -> &mut Self {
+        self.attributes.push(Attribute {
+            name: name.to_string(),
+            value: AttrValue::String(value.as_bytes().to_vec()),
+        });
+        self
+    }
+
     /// Sets the relative tolerance of the float outputs.
     pub(crate) fn set_output_rel_err(&mut self, rtol: f64) -> &mut Self {
         self.rtol = rtol;
