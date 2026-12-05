@@ -52,16 +52,20 @@ impl Lcg {
     }
 }
 
-/// The kernels of the CPU, the scalar one first.
+/// The kernels of the CPU, the scalar one first. Miri has no NEON minimum, maximum or conversion to integer
+/// (`fmaxnm`, `fcvtns`), so under Miri on aarch64 the NEON kernels are left to the native runs, as the symmetric
+/// convolution's are; their loads and stores take slices cut to the vector, which bounds-check every access. Miri
+/// checks the SSE2 and AVX2 kernels on x86_64.
 fn kernels() -> Vec<FloatKernel> {
-    FloatKernel::available()
+    let neon_under_miri = |k: &FloatKernel| cfg!(miri) && k.name() == "neon";
+    FloatKernel::available().into_iter().filter(|k| !neon_under_miri(k)).collect()
 }
 
 #[test]
 fn the_tests_run_the_vector_kernels_of_the_architecture() {
     let names: Vec<&str> = kernels().iter().map(|k| k.name()).collect();
     assert_eq!(names[0], "scalar");
-    if cfg!(target_arch = "aarch64") {
+    if cfg!(all(target_arch = "aarch64", not(miri))) {
         assert!(names.contains(&"neon"), "{names:?}");
     }
     if cfg!(target_arch = "x86_64") {
@@ -644,7 +648,7 @@ fn gavgpool_grid<T: QuantByte>(zero_points: &[i32]) {
     const STRIDE: [usize; 4] = [7, 8, 63, 256];
     const IMAGE: [usize; 3] = [7, 8, 64];
     for kernel in kernels() {
-        walk(MIRI_STRIDE * 3, |w| {
+        walk(MIRI_STRIDE * 12, |w| {
             for channel_last in [false, true] {
                 for &b in &BATCH {
                     for &xzp in zero_points {
@@ -804,7 +808,7 @@ fn depthwise_sums_exactly_with_every_sign_on_every_kernel() {
                 for outputs in [1, 3] {
                     for signs in [(false, false), (false, true), (true, false), (true, true)] {
                         case += 1;
-                        if runs(case, 13) {
+                        if runs(case, 29) {
                             depthwise_case(kernel, &mut g, (channels, kernel_size, outputs), signs);
                         }
                     }
