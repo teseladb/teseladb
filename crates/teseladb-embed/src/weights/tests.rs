@@ -4,7 +4,7 @@
 //! and the reader does not hide. Every rejection case starts from a valid file and breaks one thing, with the closing
 //! SHA-256 recomputed unless the case is the SHA-256 itself.
 
-use super::descriptor::{Kind, Level, Pooling, TokenizerKind};
+use super::descriptor::{Kind, Level, ParamValue, Pooling, TokenizerKind};
 use super::format::{DType, HEADER_LEN};
 use super::model_file::{ModelFile, ModelFileError};
 use super::safetensors::{SafeDType, SafeTensors, SafetensorsError};
@@ -60,7 +60,18 @@ impl Desc {
             level: Level::Static.code(),
             kind: Kind::Embedding.code(),
             executor: executor::STATIC_NAME,
-            params: vec![(executor::PARAM_SCALE, P::F(0.5))],
+            params: vec![
+                (executor::PARAM_SCALE, P::F(0.5)),
+                (executor::PARAM_TOKENIZER_UNKNOWN_ID, P::U(1)),
+                (executor::PARAM_TOKENIZER_CHARS_PER_TOKEN, P::U(0)),
+                (executor::PARAM_TOKENIZER_DROP_UNKNOWN, P::U(0)),
+                (executor::PARAM_TOKENIZER_LOWERCASE, P::U(1)),
+                (executor::PARAM_TOKENIZER_STRIP_ACCENTS, P::U(1)),
+                (executor::PARAM_TOKENIZER_CLEAN_TEXT, P::U(1)),
+                (executor::PARAM_TOKENIZER_CHINESE_CHARS, P::U(1)),
+                (executor::PARAM_TOKENIZER_CONTINUATION_PREFIX, P::T("##")),
+                (executor::PARAM_TOKENIZER_MAX_WORD_CHARS, P::U(100)),
+            ],
             dimensions: 4,
             matryoshka: vec![2, 4],
             tokenizer: TokenizerKind::WordPiece.code(),
@@ -72,6 +83,21 @@ impl Desc {
             document_prefix: "",
             license: "Apache-2.0",
             origin: "test origin at revision 0",
+        }
+    }
+
+    fn unigram_model() -> Desc {
+        Desc {
+            params: vec![
+                (executor::PARAM_SCALE, P::F(0.5)),
+                (executor::PARAM_TOKENIZER_UNKNOWN_ID, P::U(1)),
+                (executor::PARAM_TOKENIZER_CHARS_PER_TOKEN, P::U(7)),
+                (executor::PARAM_TOKENIZER_DROP_UNKNOWN, P::U(1)),
+                (executor::PARAM_TOKENIZER_SPACED_ASCII, P::T("!,.?")),
+                (executor::PARAM_TOKENIZER_COLLAPSE_WHITESPACE, P::U(1)),
+            ],
+            tokenizer: TokenizerKind::Unigram.code(),
+            ..Desc::static_model()
         }
     }
 
@@ -196,10 +222,25 @@ impl Raw {
                 ),
                 tensor(executor::TENSOR_TOKEN_WEIGHTS, DType::U8, &[3], vec![1, 1, 2]),
                 tensor(executor::TENSOR_VOCABULARY, DType::U8, &[5], b"abcde".to_vec()),
+                tensor(executor::TENSOR_ADDED_TOKENS, DType::U8, &[4], vec![0; 4]),
             ],
             tensor_count: None,
             tail: vec![],
         }
+    }
+
+    pub(super) fn unigram_model() -> Raw {
+        let scores: Vec<u8> = [-1.5f64, -2.0, -3.25].iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mut raw = Raw::static_model();
+        raw.desc = Desc::unigram_model();
+        raw.tensors.push(tensor(executor::TENSOR_UNIGRAM_SCORES, DType::F64, &[3], scores));
+        raw.tensors.push(tensor(
+            executor::TENSOR_CHARSMAP,
+            DType::U8,
+            &[6],
+            b"\x04\0\0\0ab".to_vec(),
+        ));
+        raw
     }
 
     pub(super) fn graph_model() -> Raw {
@@ -323,7 +364,7 @@ fn reads_a_static_model_file_without_copying_its_tensors() {
     assert_eq!(d.origin, "test origin at revision 0");
     assert_eq!(d.parameter(executor::PARAM_SCALE).and_then(|v| v.as_f32()), Some(0.5));
     assert!(model.graph().is_empty());
-    assert_eq!(model.tensors().len(), 3);
+    assert_eq!(model.tensors().len(), 4);
     let range = file.as_ptr_range();
     for t in model.tensors() {
         assert!(range.contains(&t.bytes().as_ptr()), "{} is not a view of the file", t.name());
@@ -797,10 +838,10 @@ fn rejects_a_tensor_that_leaves_the_file() {
 fn rejects_a_tensor_over_the_closing_digest() {
     let mut raw = Raw::static_model();
     // The last tensor ends at the start of the digest; one byte more reaches into it.
-    raw.tensors[2].len = Some(6);
-    raw.tensors[2].dims = vec![6];
+    raw.tensors[3].len = Some(5);
+    raw.tensors[3].dims = vec![5];
     assert!(
-        matches!(reject_raw(&raw), ModelFileError::TensorOutOfBounds(n) if n == executor::TENSOR_VOCABULARY)
+        matches!(reject_raw(&raw), ModelFileError::TensorOutOfBounds(n) if n == executor::TENSOR_ADDED_TOKENS)
     );
 }
 
@@ -868,6 +909,211 @@ fn rejects_a_tensor_its_executor_does_not_define() {
     assert!(
         matches!(reject_raw(&raw), ModelFileError::UnexpectedTensor(n) if n == executor::TENSOR_EMBEDDINGS)
     );
+}
+
+// The tokenizer of a static model (`contracts/model-catalog.md`, «Tensores de cada ejecutor»).
+
+fn without_tensor(mut raw: Raw, name: &str) -> Raw {
+    raw.tensors.retain(|t| t.name != name);
+    raw
+}
+
+fn without_param(mut raw: Raw, key: &str) -> Raw {
+    raw.desc.params.retain(|(k, _)| *k != key);
+    raw
+}
+
+fn with_param(mut raw: Raw, key: &str, value: P) -> Raw {
+    let at = param(&raw, key);
+    raw.desc.params[at].1 = value;
+    raw
+}
+
+#[test]
+fn reads_a_static_model_with_a_unigram_tokenizer() {
+    let file = Raw::unigram_model().build();
+    let model = ModelFile::parse(&file).unwrap();
+    assert_eq!(model.descriptor().tokenizer, TokenizerKind::Unigram);
+    let scores = model.tensor(executor::TENSOR_UNIGRAM_SCORES).unwrap();
+    assert_eq!(scores.dtype(), DType::F64);
+    assert_eq!(scores.bytes()[..8], (-1.5f64).to_le_bytes());
+    assert_eq!(model.tensor(executor::TENSOR_CHARSMAP).unwrap().bytes(), b"\x04\0\0\0ab");
+    assert_eq!(
+        model.descriptor().parameter(executor::PARAM_TOKENIZER_SPACED_ASCII),
+        Some(ParamValue::Text("!,.?"))
+    );
+}
+
+#[test]
+fn a_static_model_needs_the_tensors_of_its_tokenizer_and_no_other() {
+    for (raw, name) in [
+        (Raw::static_model(), executor::TENSOR_ADDED_TOKENS),
+        (Raw::unigram_model(), executor::TENSOR_ADDED_TOKENS),
+        (Raw::unigram_model(), executor::TENSOR_UNIGRAM_SCORES),
+        (Raw::unigram_model(), executor::TENSOR_CHARSMAP),
+    ] {
+        let raw = without_tensor(raw, name);
+        assert!(
+            matches!(reject_raw(&raw), ModelFileError::MissingTensor(n) if n == name),
+            "{name}"
+        );
+    }
+    let unigram = Raw::unigram_model();
+    for name in [executor::TENSOR_UNIGRAM_SCORES, executor::TENSOR_CHARSMAP] {
+        let mut raw = Raw::static_model();
+        raw.tensors.push(unigram.tensors.iter().find(|t| t.name == name).unwrap().clone());
+        assert!(
+            matches!(reject_raw(&raw), ModelFileError::UnexpectedTensor(n) if n == name),
+            "{name}"
+        );
+    }
+    // A graph model's tokenizer is not in tensors of these names.
+    let mut raw = Raw::graph_model();
+    raw.tensors.push(tensor(executor::TENSOR_ADDED_TOKENS, DType::U8, &[4], vec![0; 4]));
+    assert!(matches!(
+        reject_raw(&raw),
+        ModelFileError::UnexpectedTensor(n) if n == executor::TENSOR_ADDED_TOKENS
+    ));
+}
+
+#[test]
+fn the_tokenizer_tensors_have_their_type_and_shape() {
+    let at = |raw: &Raw, name: &str| raw.tensors.iter().position(|t| t.name == name).unwrap();
+    let mut raw = Raw::unigram_model();
+    let i = at(&raw, executor::TENSOR_UNIGRAM_SCORES);
+    raw.tensors[i] = tensor(executor::TENSOR_UNIGRAM_SCORES, DType::F32, &[3], vec![0; 12]);
+    assert!(matches!(
+        reject_raw(&raw),
+        ModelFileError::TensorTypeMismatch(n) if n == executor::TENSOR_UNIGRAM_SCORES
+    ));
+    // One score per row of the table.
+    let mut raw = Raw::unigram_model();
+    let i = at(&raw, executor::TENSOR_UNIGRAM_SCORES);
+    raw.tensors[i] = tensor(executor::TENSOR_UNIGRAM_SCORES, DType::F64, &[2], vec![0; 16]);
+    assert!(matches!(
+        reject_raw(&raw),
+        ModelFileError::TensorShapeMismatch(n) if n == executor::TENSOR_UNIGRAM_SCORES
+    ));
+    let mut raw = Raw::unigram_model();
+    let i = at(&raw, executor::TENSOR_CHARSMAP);
+    raw.tensors[i] = tensor(executor::TENSOR_CHARSMAP, DType::U8, &[2, 3], vec![0; 6]);
+    assert!(matches!(
+        reject_raw(&raw),
+        ModelFileError::TensorShapeMismatch(n) if n == executor::TENSOR_CHARSMAP
+    ));
+    let mut raw = Raw::static_model();
+    raw.tensors[3] = tensor(executor::TENSOR_ADDED_TOKENS, DType::I8, &[4], vec![0; 4]);
+    assert!(matches!(
+        reject_raw(&raw),
+        ModelFileError::TensorTypeMismatch(n) if n == executor::TENSOR_ADDED_TOKENS
+    ));
+    // An empty charsmap and an empty list of added tokens are what a tokenizer without them carries.
+    let mut raw = Raw::unigram_model();
+    let i = at(&raw, executor::TENSOR_CHARSMAP);
+    raw.tensors[i] = tensor(executor::TENSOR_CHARSMAP, DType::U8, &[0], vec![]);
+    raw.tensors[3] = tensor(executor::TENSOR_ADDED_TOKENS, DType::U8, &[0], vec![]);
+    ModelFile::parse(&raw.build()).unwrap();
+}
+
+#[test]
+fn a_static_model_needs_the_settings_of_its_tokenizer_and_no_other() {
+    let wordpiece = [
+        executor::PARAM_TOKENIZER_UNKNOWN_ID,
+        executor::PARAM_TOKENIZER_CHARS_PER_TOKEN,
+        executor::PARAM_TOKENIZER_DROP_UNKNOWN,
+        executor::PARAM_TOKENIZER_LOWERCASE,
+        executor::PARAM_TOKENIZER_STRIP_ACCENTS,
+        executor::PARAM_TOKENIZER_CLEAN_TEXT,
+        executor::PARAM_TOKENIZER_CHINESE_CHARS,
+        executor::PARAM_TOKENIZER_CONTINUATION_PREFIX,
+        executor::PARAM_TOKENIZER_MAX_WORD_CHARS,
+    ];
+    for key in wordpiece {
+        let raw = without_param(Raw::static_model(), key);
+        assert!(
+            matches!(reject_raw(&raw), ModelFileError::MissingParameter(k) if k == key),
+            "{key}"
+        );
+    }
+    let unigram = [
+        executor::PARAM_TOKENIZER_UNKNOWN_ID,
+        executor::PARAM_TOKENIZER_CHARS_PER_TOKEN,
+        executor::PARAM_TOKENIZER_DROP_UNKNOWN,
+        executor::PARAM_TOKENIZER_SPACED_ASCII,
+        executor::PARAM_TOKENIZER_COLLAPSE_WHITESPACE,
+    ];
+    for key in unigram {
+        let raw = without_param(Raw::unigram_model(), key);
+        assert!(
+            matches!(reject_raw(&raw), ModelFileError::MissingParameter(k) if k == key),
+            "{key}"
+        );
+    }
+    // A setting of the other tokenizer, or one no tokenizer has.
+    let mut raw = Raw::unigram_model();
+    raw.desc.params.push((executor::PARAM_TOKENIZER_LOWERCASE, P::U(1)));
+    assert!(matches!(
+        reject_raw(&raw),
+        ModelFileError::UnexpectedParameter(k) if k == executor::PARAM_TOKENIZER_LOWERCASE
+    ));
+    let mut raw = Raw::static_model();
+    raw.desc.params.push((executor::PARAM_TOKENIZER_SPACED_ASCII, P::T("")));
+    assert!(matches!(
+        reject_raw(&raw),
+        ModelFileError::UnexpectedParameter(k) if k == executor::PARAM_TOKENIZER_SPACED_ASCII
+    ));
+    let mut raw = Raw::static_model();
+    raw.desc.params.push(("tokenizer.other", P::U(1)));
+    assert!(
+        matches!(reject_raw(&raw), ModelFileError::UnexpectedParameter(k) if k == "tokenizer.other")
+    );
+    // A graph model reads none of them.
+    let mut raw = Raw::graph_model();
+    raw.desc.params.push((executor::PARAM_TOKENIZER_UNKNOWN_ID, P::U(0)));
+    assert!(matches!(
+        reject_raw(&raw),
+        ModelFileError::UnexpectedParameter(k) if k == executor::PARAM_TOKENIZER_UNKNOWN_ID
+    ));
+}
+
+#[test]
+fn rejects_tokenizer_settings_of_a_wrong_type_or_value() {
+    let cases = [
+        (Raw::static_model(), executor::PARAM_TOKENIZER_UNKNOWN_ID, P::U(3)),
+        (Raw::static_model(), executor::PARAM_TOKENIZER_UNKNOWN_ID, P::T("1")),
+        (Raw::static_model(), executor::PARAM_TOKENIZER_LOWERCASE, P::U(2)),
+        (Raw::static_model(), executor::PARAM_TOKENIZER_STRIP_ACCENTS, P::F(1.0)),
+        (Raw::static_model(), executor::PARAM_TOKENIZER_CLEAN_TEXT, P::U(7)),
+        (Raw::static_model(), executor::PARAM_TOKENIZER_CHINESE_CHARS, P::T("yes")),
+        (Raw::static_model(), executor::PARAM_TOKENIZER_DROP_UNKNOWN, P::U(2)),
+        (Raw::static_model(), executor::PARAM_TOKENIZER_CONTINUATION_PREFIX, P::T("")),
+        (Raw::static_model(), executor::PARAM_TOKENIZER_MAX_WORD_CHARS, P::U(0)),
+        (Raw::static_model(), executor::PARAM_TOKENIZER_CHARS_PER_TOKEN, P::U(65)),
+        (Raw::unigram_model(), executor::PARAM_TOKENIZER_UNKNOWN_ID, P::U(3)),
+        (Raw::unigram_model(), executor::PARAM_TOKENIZER_SPACED_ASCII, P::T("é")),
+        (Raw::unigram_model(), executor::PARAM_TOKENIZER_SPACED_ASCII, P::T("..")),
+        (Raw::unigram_model(), executor::PARAM_TOKENIZER_COLLAPSE_WHITESPACE, P::U(2)),
+        // A Unigram model needs the cut in characters that bounds its words.
+        (Raw::unigram_model(), executor::PARAM_TOKENIZER_CHARS_PER_TOKEN, P::U(0)),
+    ];
+    for (raw, key, bad) in cases {
+        let raw = with_param(raw, key, bad);
+        assert!(
+            matches!(reject_raw(&raw), ModelFileError::InvalidParameter(k) if k == key),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn a_static_model_runs_a_wordpiece_or_unigram_tokenizer_only() {
+    let mut raw = Raw::static_model();
+    raw.desc.tokenizer = TokenizerKind::Bpe.code();
+    assert!(matches!(
+        reject_raw(&raw),
+        ModelFileError::TokenizerNotRun { executor: e, tokenizer } if e == executor::STATIC_NAME
+            && tokenizer == TokenizerKind::Bpe.code()
+    ));
 }
 
 #[test]

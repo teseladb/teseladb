@@ -113,6 +113,13 @@ pub enum ModelFileError {
         /// Code of the kind of the descriptor.
         kind: u8,
     },
+    /// The executor does not run the tokenizer of the descriptor.
+    TokenizerNotRun {
+        /// The executor.
+        executor: &'static str,
+        /// Code of the tokenizer of the descriptor.
+        tokenizer: u8,
+    },
     /// A graph section in a model whose executor has none.
     GraphSectionUnexpected,
     /// A model of the executor `graph` without its graph section.
@@ -243,6 +250,9 @@ impl fmt::Display for ModelFileError {
             }
             ModelFileError::KindNotRun { executor, kind } => {
                 write!(f, "executor {executor} does not produce models of kind code {kind}")
+            }
+            ModelFileError::TokenizerNotRun { executor, tokenizer } => {
+                write!(f, "executor {executor} does not run the tokenizer of code {tokenizer}")
             }
             ModelFileError::GraphSectionUnexpected => {
                 f.write_str("a graph section in a model whose executor has none")

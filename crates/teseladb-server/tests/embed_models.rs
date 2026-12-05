@@ -25,6 +25,10 @@ use teseladb_bson::{Document, Value};
 #[cfg(target_os = "linux")]
 use teseladb_embed::executor;
 #[cfg(target_os = "linux")]
+use teseladb_embed::tokenizer::normalize::BertNormalizer;
+#[cfg(target_os = "linux")]
+use teseladb_embed::tokenizer::settings::{Common, TokenizerSettings};
+#[cfg(target_os = "linux")]
 use teseladb_embed::weights::descriptor::{
     Descriptor, Kind, Level, ParamValue, Parameter, Pooling, TokenizerKind,
 };
@@ -139,7 +143,10 @@ fn static_file(name: &str, license: &str, salt: u8) -> Vec<u8> {
         level: Level::Static,
         kind: Kind::Embedding,
         executor: executor::STATIC_NAME,
-        architecture: vec![Parameter { key: executor::PARAM_SCALE, value: ParamValue::Float(0.5) }],
+        architecture: [Parameter { key: executor::PARAM_SCALE, value: ParamValue::Float(0.5) }]
+            .into_iter()
+            .chain(wordpiece_settings().parameters())
+            .collect(),
         dimensions: 4,
         matryoshka_dimensions: vec![],
         tokenizer: TokenizerKind::WordPiece,
@@ -174,8 +181,25 @@ fn static_file(name: &str, license: &str, salt: u8) -> Vec<u8> {
             shape: &[5],
             bytes: b"abcde",
         },
+        TensorData {
+            name: executor::TENSOR_ADDED_TOKENS,
+            dtype: DType::U8,
+            shape: &[0],
+            bytes: &[],
+        },
     ];
     write_model(&descriptor, &[], &tensors).unwrap()
+}
+
+/// The settings of the BERT tokenizers of the list, with the first row as the unknown token.
+#[cfg(target_os = "linux")]
+fn wordpiece_settings() -> TokenizerSettings<'static> {
+    TokenizerSettings::WordPiece {
+        common: Common { unknown_id: 0, chars_per_token: 0, drop_unknown: false },
+        normalizer: BertNormalizer::BERT,
+        continuation_prefix: "##",
+        max_word_chars: 100,
+    }
 }
 
 /// A model file of the executor `graph`, which a node without it cannot run.
