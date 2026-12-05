@@ -147,7 +147,11 @@ crates/teseladb-infer-ops/src/contrib/encoder/attention_cpu_base.rs
 crates/teseladb-infer-ops/src/contrib/encoder/attention_tests.rs
 crates/teseladb-infer-ops/src/contrib/encoder/embed_layer_norm.rs
 crates/teseladb-infer-ops/src/contrib/encoder/embed_layer_norm_tests.rs
+crates/teseladb-infer-ops/src/contrib/encoder/gqa_attention_base.rs
+crates/teseladb-infer-ops/src/contrib/encoder/group_query_attention.rs
+crates/teseladb-infer-ops/src/contrib/encoder/group_query_attention_helper.rs
 crates/teseladb-infer-ops/src/contrib/encoder/group_query_attention_tests.rs
+crates/teseladb-infer-ops/src/contrib/encoder/group_query_attention_window.rs
 crates/teseladb-infer-ops/src/contrib/encoder/linear_attention.rs
 crates/teseladb-infer-ops/src/contrib/encoder/linear_attention_tests.rs
 crates/teseladb-infer-ops/src/contrib/encoder/mrotary_embedding.rs
