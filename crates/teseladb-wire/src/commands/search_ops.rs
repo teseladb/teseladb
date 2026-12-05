@@ -554,17 +554,38 @@ impl SearchIndexes {
         true
     }
 
-    /// The segment files a snapshot of a range over `intervals` carries with its SST files
-    /// (FR-013), each as [`Shipped::encode`] makes it: those of every index this node built
-    /// with a segment over one of the intervals. An empty end has no bound.
+    /// The segment files in memory that a snapshot of a range over `intervals` carries with its
+    /// SST files (FR-013, 026 FR-035), each as [`Shipped::encode`] makes it: those of every index
+    /// this node built, and those it received and serves no version of yet, with a segment over
+    /// one of the intervals. An empty end has no bound. The files of the indexes not in memory
+    /// come from the store ([`SearchIndexes::stored_over`]).
     pub fn ship_over(&self, intervals: &[(Vec<u8>, Vec<u8>)]) -> Vec<Vec<u8>> {
-        let overlaps = |f: &SegmentFile| {
-            intervals.iter().any(|(start, end)| {
-                (f.end.is_empty() || *start < f.end) && (end.is_empty() || f.start < *end)
-            })
-        };
-        let shipped = self.built.keys().filter_map(|id| Some((id, self.ship(id)?)));
-        shipped.filter(|(_, s)| s.files.iter().any(overlaps)).map(|(id, s)| s.encode(id)).collect()
+        let built = self.built.iter().filter_map(|(id, b)| Some((id, b.shipped()?)));
+        let mut files: Vec<Vec<u8>> =
+            built.filter(|(_, s)| over(intervals, &s.files)).map(|(id, s)| s.encode(id)).collect();
+        let received = self
+            .received
+            .iter()
+            .filter(|(id, s)| !self.built.contains_key(*id) && over(intervals, &s.files));
+        files.extend(received.map(|(id, s)| s.encode(id)));
+        files
+    }
+
+    /// The segment files a snapshot of a range over `intervals` takes from the node's store (026
+    /// FR-035): those of the indexes whose segments are not in memory now, written out to keep
+    /// within the memory part (012 FR-013) or held by an operation, whose file holds them as they
+    /// were last written, whole at the mark it covers. `None` without a store or such an index.
+    pub fn stored_over(&self, intervals: &[(Vec<u8>, Vec<u8>)]) -> Option<StoredSegments> {
+        let store = self.store.as_ref()?;
+        let elsewhere =
+            |id: &&[u8; 12]| !self.built.contains_key(*id) && !self.received.contains_key(*id);
+        let ids: std::collections::BTreeSet<[u8; 12]> =
+            self.out.keys().chain(self.borrowed.keys()).filter(elsewhere).copied().collect();
+        (!ids.is_empty()).then(|| StoredSegments {
+            store: std::sync::Arc::clone(store),
+            ids: ids.into_iter().collect(),
+            intervals: intervals.to_vec(),
+        })
     }
 
     /// Writes the segments of index `id` to the store, replacing its previous file.
@@ -587,6 +608,38 @@ impl SearchIndexes {
         self.built.remove(&id);
         self.received.insert(id, shipped);
     }
+}
+
+/// The segment files of a range snapshot that wait in the node's store (026 FR-035, 011 FR-013): the caller reads
+/// them with [`StoredSegments::read`] without the lock of the node's sessions, since a read may wait for the disk.
+#[derive(Clone, Debug)]
+pub struct StoredSegments {
+    store: std::sync::Arc<dyn SegmentStore>,
+    ids: Vec<[u8; 12]>,
+    intervals: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl StoredSegments {
+    /// The files of the indexes with a segment over the snapshot's intervals, each as
+    /// [`Shipped::encode`] made it. A file gone meanwhile (its index dropped) or that cannot be
+    /// read is left out: the node that receives the range builds that index from the documents.
+    pub fn read(&self) -> Vec<Vec<u8>> {
+        let carried = |id: &[u8; 12]| {
+            let bytes = self.store.get(id).ok()??;
+            let (got, shipped) = Shipped::decode(&bytes).ok()?;
+            (got == *id && over(&self.intervals, &shipped.files)).then_some(bytes)
+        };
+        self.ids.iter().filter_map(carried).collect()
+    }
+}
+
+/// Whether one of `files` has keys in one of `intervals`; an empty end has no bound.
+fn over(intervals: &[(Vec<u8>, Vec<u8>)], files: &[SegmentFile]) -> bool {
+    files.iter().any(|f| {
+        intervals.iter().any(|(start, end)| {
+            (f.end.is_empty() || *start < f.end) && (end.is_empty() || f.start < *end)
+        })
+    })
 }
 
 impl Shipped {
@@ -1825,6 +1878,15 @@ mod tests {
     /// The segments of an index named `semantic` with an `autoEmbed` field over `body` of the static model, over
     /// collection 1.
     fn auto_built() -> Built {
+        Built {
+            name: "semantic".to_owned(),
+            indexer: Segments::Vector(VectorIndexer::new(auto_definition())),
+            ..built(0)
+        }
+    }
+
+    /// The definition of [`auto_built`]'s index.
+    fn auto_definition() -> VectorDefinition {
         use teseladb_search::definition::{
             CatalogModel, EmbedContext, MODALITY_TEXT, ModelKind, ModelLevel, ModelState,
             TYPE_AUTO_EMBED,
@@ -1847,12 +1909,58 @@ mod tests {
         }];
         let ctx = EmbedContext { models: &models, ..EmbedContext::NONE };
         let raw = Document::new().with("fields", Value::Array(vec![Value::Document(auto)]));
-        let def = VectorDefinition::parse_with(&raw, &ctx).expect("valid");
-        Built {
-            name: "semantic".to_owned(),
-            indexer: Segments::Vector(VectorIndexer::new(def)),
-            ..built(0)
+        VectorDefinition::parse_with(&raw, &ctx).expect("valid")
+    }
+
+    /// Segment files kept in memory, as the server keeps them in `<dbpath>/search`.
+    #[derive(Debug, Default)]
+    struct Files(std::sync::Mutex<BTreeMap<[u8; 12], Vec<u8>>>);
+
+    impl SegmentStore for Files {
+        fn put(&self, id: &[u8; 12], bytes: &[u8]) -> Result<(), String> {
+            self.0.lock().expect("files").insert(*id, bytes.to_vec());
+            Ok(())
         }
+        fn get(&self, id: &[u8; 12]) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.0.lock().expect("files").get(id).cloned())
+        }
+        fn remove(&self, id: &[u8; 12]) -> Result<(), String> {
+            self.0.lock().expect("files").remove(id);
+            Ok(())
+        }
+    }
+
+    /// 026 FR-035: a range snapshot taken while a query holds the segments of an index with automatic embedding
+    /// fields carries the index's file from the node's store, whole at the mark it was written at; the node that
+    /// receives it loads the vectors without embedding any text. Once the query gives the segments back they travel
+    /// from memory again.
+    #[test]
+    fn a_snapshot_carries_the_file_of_an_index_a_query_holds() {
+        let shared = Shared::default();
+        lock(&shared).search.set_store(std::sync::Arc::new(Files::default()));
+        let id = [8; 12];
+        let mut b = Built { embeds: true, ..auto_built() };
+        embed_into(&mut b, &[(1, "gato negro"), (2, "perro")]);
+        give_back(&shared, id, b, true).expect("given back and written");
+        let all = [(Vec::new(), Vec::new())];
+        let written = lock(&shared).search.ship_over(&all);
+        assert_eq!(written.len(), 1);
+
+        let held = take(&shared, &id).expect("free").expect("built");
+        assert!(lock(&shared).search.ship_over(&all).is_empty(), "not in memory");
+        let stored = lock(&shared).search.stored_over(&all).expect("held, with a file");
+        assert_eq!(stored.read(), written, "the file as it was written");
+
+        let (got, shipped) = Shipped::decode(&written[0]).expect("a segment file");
+        assert_eq!(got, id);
+        let mut loaded =
+            Segments::Vector(VectorIndexer::load(auto_definition(), &shipped.files).expect("load"));
+        assert_eq!(loaded.passages_indexed(), 2);
+        assert_eq!(loaded.take_tally().passages, 0, "the vectors came with the file");
+
+        give_back(&shared, id, held, false).expect("given back");
+        assert!(lock(&shared).search.stored_over(&all).is_none());
+        assert_eq!(lock(&shared).search.ship_over(&all), written);
     }
 
     fn embed_into(built: &mut Built, texts: &[(u8, &str)]) {

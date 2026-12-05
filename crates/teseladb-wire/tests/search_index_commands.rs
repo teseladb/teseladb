@@ -1964,6 +1964,65 @@ fn the_segments_of_an_auto_embed_index_carry_their_vectors() {
     assert!(lock(&m.shared).search.ship(&plain).is_none());
 }
 
+/// The segment files a snapshot over every key takes from the search indexes of `shared`: those in memory and those
+/// read from the node's store (026 FR-035, 011 FR-013).
+fn snapshot_segments(shared: &teseladb_wire::commands::Shared) -> Vec<Vec<u8>> {
+    let everything = [(Vec::new(), Vec::new())];
+    let (mut files, stored) = {
+        let indexes = teseladb_wire::commands::lock(shared);
+        (indexes.search.ship_over(&everything), indexes.search.stored_over(&everything))
+    };
+    files.extend(stored.map(|s| s.read()).unwrap_or_default());
+    files
+}
+
+/// A node that joins: its search indexes take only the segment files `carried` came with a range snapshot.
+fn joins_with(m: &mut Mem, carried: &[Vec<u8>]) {
+    use teseladb_wire::commands::lock;
+    use teseladb_wire::commands::search_ops::SearchIndexes;
+    let mut fresh = SearchIndexes::default();
+    for file in carried {
+        assert!(fresh.restore(file));
+    }
+    lock(&m.shared).search = fresh;
+}
+
+/// 026 FR-035: a range snapshot carries the segment files of an index written out of memory to keep within the
+/// node's part for segments (012 FR-013): it takes them from the node's store as they were written, and the node that
+/// receives them serves the same answer from them. Only a `search` index leaves memory: the segments of a
+/// `vectorSearch` index stay out of the memory part.
+#[test]
+fn a_snapshot_carries_the_segments_of_an_index_out_of_memory() {
+    use std::sync::Arc;
+    use teseladb_wire::commands::lock;
+    let mut m = with_collection();
+    lock(&m.shared).search.set_store(Arc::new(MemStore::default()));
+    let reply = create(&mut m, "c", vec![index("a", dynamic(true)), index("b", dynamic(true))]);
+    let a = id_bytes(&id_of(&reply, 0));
+    let on = |name: &str| {
+        let q = text("mundo").with("index", name);
+        vec![Document::new().with("$search", q), scored()]
+    };
+    let before = batch(&agg(&mut m, "c".into(), on("a")));
+    assert!(!before.is_empty());
+    batch(&agg(&mut m, "c".into(), on("b")));
+    let in_memory = lock(&m.shared).search.ship(&a).expect("built").encode(&a);
+    // A part of one byte: using `b` writes `a` out of memory, to its file.
+    lock(&m.shared).search.set_memory_limit(Some(1));
+    batch(&agg(&mut m, "c".into(), on("b")));
+    assert!(!lock(&m.shared).search.in_memory(&a), "out of memory");
+    let carried = snapshot_segments(&m.shared);
+    assert_eq!(carried.len(), 2, "both indexes travel, in memory or not");
+    assert!(carried.contains(&in_memory), "the file of `a` as it left memory");
+    // Intervals past every segment carry nothing from the store either.
+    let past = [(vec![0xff; 16], Vec::new())];
+    let stored = lock(&m.shared).search.stored_over(&past);
+    assert!(stored.is_none_or(|s| s.read().is_empty()));
+
+    joins_with(&mut m, &carried);
+    assert_eq!(batch(&agg(&mut m, "c".into(), on("a"))), before);
+}
+
 /// The catalog entry of `name` that [`pin_of`] pins with `seed`, of `level`.
 fn model_entry(
     name: &str,
