@@ -89,8 +89,8 @@ fn what_cannot_be_a_vocabulary_is_refused() {
         Err(VocabError::DuplicateKey { index: 2 })
     );
     assert_eq!(build(&[(b"a", 1 << 31)]), Err(VocabError::IdTooLarge { index: 0 }));
-    let many: Vec<Vec<u8>> = (0..=MAX_ENTRIES).map(|i| i.to_string().into_bytes()).collect();
-    let entries: Vec<(&[u8], u32)> = many.iter().map(|k| (k.as_slice(), 0)).collect();
+    // The count is checked before any key, so one key repeated is enough (and cheap under Miri).
+    let entries: Vec<(&[u8], u32)> = vec![(b"k", 0); MAX_ENTRIES + 1];
     assert_eq!(build(&entries), Err(VocabError::TooManyEntries));
     // The empty vocabulary is a vocabulary: it finds nothing.
     let bytes = build(&[]).unwrap();
