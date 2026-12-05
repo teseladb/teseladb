@@ -12,7 +12,7 @@ use std::cell::Cell;
 use std::sync::OnceLock;
 
 use teseladb_infer::exec::{KernelContext, KernelOutput, KernelRegistry, Parallel};
-use teseladb_infer::model::{AttrValue, Attribute, Graph, Node, Value, ValueType};
+use teseladb_infer::model::{AttrValue, Attribute, Graph, Initializer, Node, Value, ValueType};
 use teseladb_infer::tensor::{DataType, Element, JobMemory, Tensor, TensorShape};
 
 /// The opset version of the standard domain a test runs at unless it names one: the last the executor loads.
@@ -37,6 +37,8 @@ fn registry() -> Result<&'static KernelRegistry, String> {
 /// One input or expected output.
 struct Operand {
     tensor: Tensor<'static>,
+    /// An input that is a weight of the graph (the original's constant initializer), not one of its inputs.
+    initializer: bool,
 }
 
 /// The split of a job with `threads` threads whose tasks run in turn on the calling thread, counted.
@@ -107,12 +109,24 @@ impl OpTester {
         let shape = TensorShape::new(dims).expect("shape of the test");
         let tensor =
             Tensor::from_vec(shape, values.to_vec(), &mut self.memory).expect("tensor of the test");
-        Operand { tensor }
+        Operand { tensor, initializer: false }
     }
 
     /// Adds an input of shape `dims`.
     pub(crate) fn add_input<T: Element>(&mut self, dims: &[usize], values: &[T]) -> &mut Self {
-        let operand = self.operand(dims, values);
+        self.add_input_initializer(dims, values, false)
+    }
+
+    /// Adds an input of shape `dims` that is a weight of the graph when `is_initializer` holds, as the original's
+    /// `AddInput(name, dims, values, is_initializer)`: the graph lists it among its weights and not among its inputs,
+    /// and the node reads it as it reads any input.
+    pub(crate) fn add_input_initializer<T: Element>(
+        &mut self,
+        dims: &[usize],
+        values: &[T],
+        is_initializer: bool,
+    ) -> &mut Self {
+        let operand = Operand { initializer: is_initializer, ..self.operand(dims, values) };
         self.inputs.push(operand);
         self
     }
@@ -151,7 +165,7 @@ impl OpTester {
         self
     }
 
-    /// The graph of the node: its inputs, then its outputs.
+    /// The graph of the node: its inputs, then its outputs. A weight's tensor is its place among the weights.
     fn graph(&self) -> Graph {
         let typed = |i: usize, t: &Operand| Value {
             name: format!("v{i}"),
@@ -171,12 +185,18 @@ impl OpTester {
             outputs: (inputs..count).map(Some).collect(),
             attributes: self.attributes.clone(),
         };
+        let weight = |i: &u32| self.inputs[*i as usize].initializer;
+        let initializers = (0..inputs)
+            .filter(weight)
+            .zip(0u32..)
+            .map(|(value, tensor)| Initializer { value, tensor })
+            .collect();
         Graph {
             name: String::new(),
             values,
-            inputs: (0..inputs).collect(),
+            inputs: (0..inputs).filter(|i| !weight(i)).collect(),
             outputs: (inputs..count).collect(),
-            initializers: Vec::new(),
+            initializers,
             nodes: vec![node],
         }
     }
@@ -321,4 +341,22 @@ fn exact<T: Element>(expected: &Tensor<'_>, got: &Tensor<'_>) -> Result<(), Stri
         None => Ok(()),
         Some(i) => Err(format!("element {i} is {:?}, expected {:?}", have[i], want[i])),
     }
+}
+
+#[test]
+fn an_initializer_is_a_weight_of_the_graph_and_not_one_of_its_inputs() {
+    let mut test = OpTester::new("Add");
+    test.add_input::<f32>(&[1], &[1.0]);
+    test.add_input_initializer::<f32>(&[1], &[2.0], true);
+    test.add_input_initializer::<f32>(&[1], &[3.0], false);
+    test.add_input_initializer::<f32>(&[1], &[4.0], true);
+    test.add_output::<f32>(&[1], &[0.0]);
+    let graph = test.graph();
+    assert_eq!(graph.inputs, [0, 2]);
+    assert_eq!(
+        graph.initializers,
+        [Initializer { value: 1, tensor: 0 }, Initializer { value: 3, tensor: 1 }]
+    );
+    assert_eq!(graph.nodes[0].inputs, [Some(0), Some(1), Some(2), Some(3)]);
+    assert_eq!(graph.outputs, [4]);
 }

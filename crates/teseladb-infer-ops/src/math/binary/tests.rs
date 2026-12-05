@@ -287,8 +287,20 @@ fn div_integers() {
     run2::<u64, u64, u64>("Div", L, (&[3], &[4, 8, 8]), (&[3], &[2, 3, 4]), (&[3], &[2, 2, 2]));
 }
 
-// The original's Div_int32_by_zero_constant_initializer checks the divisor when the kernel is built; the tester here
-// has no weights, and the run gives the same failure.
+/// Runs `op` on `x` and on `y` given as a weight of the graph, and expects a failure whose reason holds `reason`.
+fn fail_by_constant_initializer(op: &'static str, opset: i64, reason: &str) {
+    let mut test = OpTester::with_opset(op, opset);
+    test.add_input::<i32>(&[3], &[4, 8, 8]);
+    test.add_input_initializer::<i32>(&[3], &[1, 0, 2], true);
+    test.add_output::<i32>(&[3], &[0, 0, 0]);
+    test.run_expect_failure(reason);
+}
+
+#[test]
+fn div_int32_by_zero_constant_initializer() {
+    fail_by_constant_initializer("Div", L, "Integer division by zero");
+}
+
 #[test]
 fn div_integers_by_zero() {
     let reason = "Integer division by zero";
@@ -876,6 +888,11 @@ fn mod_integers_by_zero() {
 }
 
 #[test]
+fn mod_int32_by_zero_constant_initializer() {
+    fail_by_constant_initializer("Mod", 10, "Integer modulo by zero");
+}
+
+#[test]
 fn mod_of_floats_needs_fmod() {
     fail2::<f32, f32, f32>(
         "Mod",
@@ -1050,14 +1067,30 @@ fn prelu(x: f32, slope: f32) -> f32 {
     if x < 0.0 { slope * x } else { x }
 }
 
+/// Runs PRelu on `x` and `slope`, the slope a weight of the graph when `slope_is_initializer` holds, against `y`.
+fn run_prelu(x: Operand<'_, f32>, slope: Operand<'_, f32>, y: &[f32], slope_is_initializer: bool) {
+    let mut test = OpTester::new("PRelu");
+    test.add_input::<f32>(x.0, x.1);
+    test.add_input_initializer::<f32>(slope.0, slope.1, slope_is_initializer);
+    test.add_output::<f32>(x.0, y);
+    test.run();
+}
+
 #[test]
-fn prelu_same_shape_single_slope_and_channels() {
+fn prelu_single_slope() {
+    let x = [1.0, 2.0, -4.0, 3.0, 0.0, 5.0, -9.0, 8.0];
+    let y: Vec<f32> = x.iter().map(|&a| prelu(a, 1.5)).collect();
+    for slope_is_initializer in [true, false] {
+        run_prelu((&[2, 2, 2], &x), (&[], &[1.5]), &y, slope_is_initializer);
+    }
+}
+
+#[test]
+fn prelu_same_shape_and_channels() {
     let (x, s) = ([1.0, -4.0, 0.0, -9.0], [1.0, -2.0, 3.0, -4.0]);
     let y: Vec<f32> = x.iter().zip(&s).map(|(&a, &b)| prelu(a, b)).collect();
     run2::<f32, f32, f32>("PRelu", L, (&[2, 2], &x), (&[2, 2], &s), (&[2, 2], &y));
     let x = [1.0, 2.0, -4.0, 3.0, 0.0, 5.0, -9.0, 8.0];
-    let y: Vec<f32> = x.iter().map(|&a| prelu(a, 1.5)).collect();
-    run2::<f32, f32, f32>("PRelu", L, (&[2, 2, 2], &x), (&[], &[1.5]), (&[2, 2, 2], &y));
     let s = [1.0, -2.0];
     let y: Vec<f32> = x.iter().enumerate().map(|(i, &a)| prelu(a, s[i / 2 % 2])).collect();
     run2::<f32, f32, f32>("PRelu", L, (&[2, 2, 2], &x), (&[2, 1], &s), (&[2, 2, 2], &y));
@@ -1066,18 +1099,14 @@ fn prelu_same_shape_single_slope_and_channels() {
 // The original's PRelu_MultiChannel4D draws its values at random; here a fixed sequence over the same range.
 #[test]
 fn prelu_multi_channel_4d() {
-    for (n, c, h, w) in [(5, 4, 3, 2), (3, 1, 1, 1)] {
+    for (slope_is_initializer, n, c, h, w) in
+        [(true, 5, 4, 3, 2), (false, 5, 4, 3, 2), (true, 3, 1, 1, 1), (false, 3, 1, 1, 1)]
+    {
         let len = n * c * h * w;
         let x: Vec<f32> = (0..len).map(|i| ((i * 7919) % 320) as f32 / 10.0 - 16.0).collect();
         let s: Vec<f32> = (0..c).map(|i| ((i * 37) % 20) as f32 / 10.0 - 1.0).collect();
         let y: Vec<f32> = (0..len).map(|i| prelu(x[i], s[i / (h * w) % c])).collect();
-        run2::<f32, f32, f32>(
-            "PRelu",
-            L,
-            (&[n, c, h, w], &x),
-            (&[c, 1, 1], &s),
-            (&[n, c, h, w], &y),
-        );
+        run_prelu((&[n, c, h, w], &x), (&[c, 1, 1], &s), &y, slope_is_initializer);
     }
 }
 
