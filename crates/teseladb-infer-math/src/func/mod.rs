@@ -6,10 +6,13 @@
 //! Each function takes the [`FloatKernel`] to run with and picks the original's kernel for it, as its platform table
 //! does on that CPU: on x86_64, SSE2 and AVX run the generic kernels of four lanes and FMA3 the assembler kernels of
 //! eight lanes with fused products, and the softmax's maximum and last step run the AVX kernels of eight lanes on
-//! AVX and above; AArch64 runs the NEON kernels; the scalar kernel runs the same code on four plain lanes. The
-//! AVX-512F kernels of these functions are not translated: a CPU with AVX-512F runs the FMA3 ones. The original's
-//! threaded softmax and transpose run on the caller's thread here.
+//! AVX and above; AVX-512F runs its kernels of sixteen lanes for the exponential, the softmax's sum of exponentials
+//! and maximum, GELU and SiLU, and the FMA3 and AVX ones for the rest; AArch64 runs the NEON kernels; the scalar
+//! kernel runs the same code on four plain lanes. The original's threaded softmax and transpose run on the caller's
+//! thread here.
 
+#[cfg(any(target_arch = "x86_64", test))]
+mod avx512;
 mod cast;
 mod compute;
 mod eltwise;
@@ -19,12 +22,21 @@ mod logistic;
 mod rotary;
 mod tanh;
 mod transpose;
+#[cfg(any(target_arch = "x86_64", test))]
+mod wide;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_avx512;
+#[cfg(test)]
+mod tests_cast;
 
 use crate::platform::FloatKernel;
 use lanes::{Lanes, Portable4};
+pub use transpose::TransposeElement;
+#[cfg(target_arch = "x86_64")]
+use wide::Wide;
 
 /// Why a function did not run: the buffers do not match what it was asked to compute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +216,11 @@ fn same_length(expected: usize, found: usize) -> Result<(), FuncError> {
 /// The exponential of each element of `input` into `output`, of the same length.
 pub fn exp(kernel: FloatKernel, input: &[f32], output: &mut [f32]) -> Result<(), FuncError> {
     same_length(input.len(), output.len())?;
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = wide::Avx512F::new(kernel) {
+        t.run(|w| avx512::exp(w, input, output));
+        return Ok(());
+    }
     output.copy_from_slice(input);
     with_int_lanes!(kernel, v => compute::exp(v, output));
     Ok(())
@@ -235,6 +252,11 @@ pub fn tanh(kernel: FloatKernel, input: &[f32], output: &mut [f32]) -> Result<()
 /// GELU with the error function, `0.5 * x * (1 + erf(x / sqrt(2)))`, of each element.
 pub fn gelu_erf(kernel: FloatKernel, input: &[f32], output: &mut [f32]) -> Result<(), FuncError> {
     same_length(input.len(), output.len())?;
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = wide::Avx512F::new(kernel) {
+        t.run(|w| avx512::gelu(w, input, output));
+        return Ok(());
+    }
     with_int_lanes!(kernel, v => erf::gelu(v, input, output));
     Ok(())
 }
@@ -242,6 +264,11 @@ pub fn gelu_erf(kernel: FloatKernel, input: &[f32], output: &mut [f32]) -> Resul
 /// SiLU, `x * logistic(x)`, of each element.
 pub fn silu(kernel: FloatKernel, input: &[f32], output: &mut [f32]) -> Result<(), FuncError> {
     same_length(input.len(), output.len())?;
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = wide::Avx512F::new(kernel) {
+        t.run(|w| avx512::silu(w, input, output));
+        return Ok(());
+    }
     with_int_lanes!(kernel, v => logistic::silu(v, input, output));
     Ok(())
 }
@@ -265,8 +292,7 @@ pub fn softmax(
         }
         let negative_maximum = -maximum;
         let temp = if mode.log { None } else { Some(&mut *out) };
-        let mut sum =
-            with_int_lanes!(kernel, v => compute::sum_exp(v, row, temp, negative_maximum));
+        let mut sum = sum_exp(kernel, row, temp, negative_maximum);
         if mode.smooth {
             sum += (mode.sink + negative_maximum).exp();
         }
@@ -281,9 +307,27 @@ pub fn softmax(
     Ok(())
 }
 
+/// The sum of `exp(x + negative_maximum)` over `input`, each term into `output` when there is one.
+fn sum_exp(
+    kernel: FloatKernel,
+    input: &[f32],
+    output: Option<&mut [f32]>,
+    negative_maximum: f32,
+) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = wide::Avx512F::new(kernel) {
+        return t.run(|w| avx512::sum_exp(w, input, output, negative_maximum));
+    }
+    with_int_lanes!(kernel, v => compute::sum_exp(v, input, output, negative_maximum))
+}
+
 /// The largest element of `input`, or the lowest `f32` when it is empty.
 #[must_use]
 pub fn reduce_max(kernel: FloatKernel, input: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = wide::Avx512F::new(kernel) {
+        return t.run(|w| avx512::reduce_max(w, input));
+    }
     with_float_lanes!(kernel, v => compute::reduce_max(v, input))
 }
 
@@ -381,7 +425,7 @@ pub fn rotary_one_row_reference(
 }
 
 /// The transpose of the `m` by `n` matrix `input` (row after row) into `output` (`n` rows of `m`).
-pub fn transpose<T: Copy>(
+pub fn transpose<T: TransposeElement>(
     input: &[T],
     output: &mut [T],
     m: usize,
@@ -395,20 +439,25 @@ pub fn transpose<T: Copy>(
     Ok(())
 }
 
-/// 16-bit floats (their bits) to `f32`, exactly.
-pub fn half_to_float(input: &[u16], output: &mut [f32]) -> Result<(), FuncError> {
+/// 16-bit floats (their bits) to `f32`, exactly; the kernels with a conversion instruction (NEON, and F16C with
+/// FMA3 and above) turn a signaling NaN into a quiet one, as the instruction does.
+pub fn half_to_float(
+    kernel: FloatKernel,
+    input: &[u16],
+    output: &mut [f32],
+) -> Result<(), FuncError> {
     same_length(input.len(), output.len())?;
-    for (o, &h) in output.iter_mut().zip(input) {
-        *o = cast::half_to_float(h);
-    }
+    cast::halves_to_floats(kernel, input, output);
     Ok(())
 }
 
 /// `f32` to 16-bit floats (their bits), rounded to the nearest even.
-pub fn float_to_half(input: &[f32], output: &mut [u16]) -> Result<(), FuncError> {
+pub fn float_to_half(
+    kernel: FloatKernel,
+    input: &[f32],
+    output: &mut [u16],
+) -> Result<(), FuncError> {
     same_length(input.len(), output.len())?;
-    for (o, &f) in output.iter_mut().zip(input) {
-        *o = cast::float_to_half(f);
-    }
+    cast::floats_to_halves(kernel, input, output);
     Ok(())
 }

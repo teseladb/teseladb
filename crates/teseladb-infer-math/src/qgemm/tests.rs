@@ -221,7 +221,9 @@ fn every_small_shape_gives_the_reference_bits() {
             (1..limit).flat_map(move |n| ks.iter().map(move |&k| (signs, [m, n, k, 1])))
         })
     });
-    for (signs, dims) in miri_sample::sample(shapes, 3) {
+    // Under Miri one shape in five: five is prime to the four depths, the four rows and the four columns, so the
+    // sample still holds every sign, row count, column count and depth.
+    for (signs, dims) in miri_sample::sample(shapes, 5) {
         fill_case(signs, dims, (18, Some(24)), 0);
     }
 }
@@ -247,7 +249,8 @@ fn every_alignment_of_the_rows_gives_the_reference_bits() {
             [[5, 19, 13], [2, 16, 31]].into_iter().map(move |mnk| (signs, mnk, pad))
         })
     });
-    for (signs, [m, n, k], pad) in miri_sample::sample(shapes, 2) {
+    // Under Miri one case in three of the sixteen: every sign and every pair of a pad and a shape stays in the sample.
+    for (signs, [m, n, k], pad) in miri_sample::sample(shapes, 3) {
         fill_case(signs, [m, n, k, 2], (75, Some(231)), pad);
     }
 }

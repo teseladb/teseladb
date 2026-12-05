@@ -21,12 +21,12 @@ use crate::platform::FloatKernel;
 const MIRI: bool = cfg!(miri);
 
 /// The lengths of the original's loops, 1 to 127, or their sample under Miri.
-fn lengths() -> Vec<usize> {
+pub(super) fn lengths() -> Vec<usize> {
     if MIRI { vec![1, 9, 17] } else { (1..128).collect() }
 }
 
 /// The sides of the original's transposes, 1 to 32, or their sample under Miri.
-fn sides() -> Vec<usize> {
+pub(super) fn sides() -> Vec<usize> {
     if MIRI { vec![1, 5, 9] } else { (1..=32).collect() }
 }
 
@@ -43,7 +43,7 @@ const MAX_FROM_SCALAR: f32 = 5e-7;
 const MAX_FROM_SCALAR_ABS: f32 = TOLERANCE;
 
 /// Whether a SIMD kernel's `got` is within the bound of the scalar kernel's `scalar`, or both are NaN.
-fn near_scalar(got: f32, scalar: f32) -> bool {
+pub(super) fn near_scalar(got: f32, scalar: f32) -> bool {
     let diff = (got - scalar).abs();
     diff <= MAX_FROM_SCALAR_ABS
         || diff <= scalar.abs() * MAX_FROM_SCALAR
@@ -51,12 +51,12 @@ fn near_scalar(got: f32, scalar: f32) -> bool {
 }
 
 /// The original's random engine: `minstd_rand0` and the uniform `float` distribution over it.
-struct Lcg(u64);
+pub(super) struct Lcg(u64);
 
 impl Lcg {
     const MODULUS: u64 = 2_147_483_647;
 
-    fn new(seed: usize) -> Lcg {
+    pub(super) fn new(seed: usize) -> Lcg {
         let s = (seed as u64) % Lcg::MODULUS;
         Lcg(if s == 0 { 1 } else { s })
     }
@@ -67,7 +67,7 @@ impl Lcg {
     }
 
     /// A draw in `[low, high)`, as `generate_canonical<float, 24>` over one value of the engine.
-    fn uniform(&mut self, low: f32, high: f32) -> f32 {
+    pub(super) fn uniform(&mut self, low: f32, high: f32) -> f32 {
         let range = (Lcg::MODULUS - 1) as f32;
         let mut unit = (self.next() - 1) as f32 / range;
         if unit >= 1.0 {
@@ -76,12 +76,12 @@ impl Lcg {
         low + (high - low) * unit
     }
 
-    fn fill(&mut self, n: usize, low: f32, high: f32) -> Vec<f32> {
+    pub(super) fn fill(&mut self, n: usize, low: f32, high: f32) -> Vec<f32> {
         (0..n).map(|_| self.uniform(low, high)).collect()
     }
 }
 
-fn close(got: f32, expected: f32) -> bool {
+pub(super) fn close(got: f32, expected: f32) -> bool {
     let diff = (got - expected).abs();
     diff <= TOLERANCE || diff <= expected.abs() * TOLERANCE || (got.is_nan() && expected.is_nan())
 }
@@ -92,7 +92,7 @@ fn kernels() -> Vec<FloatKernel> {
 
 /// The error function in `f64`: its power series up to 4, where it converges with room to spare, and 1 past it,
 /// where `erfc` is below half a unit of the last place of 1 in `f32`.
-fn erf_reference(x: f64) -> f64 {
+pub(super) fn erf_reference(x: f64) -> f64 {
     if x.abs() >= 4.0 {
         return x.signum();
     }
@@ -111,7 +111,7 @@ fn erf_reference(x: f64) -> f64 {
 }
 
 /// A function of one buffer into another, as [`super::exp`].
-type Unary = fn(FloatKernel, &[f32], &mut [f32]) -> Result<(), FuncError>;
+pub(super) type Unary = fn(FloatKernel, &[f32], &mut [f32]) -> Result<(), FuncError>;
 
 /// How the absolute part of the tolerances grows with the input.
 #[derive(Clone, Copy, PartialEq)]
@@ -411,7 +411,7 @@ fn eltwise_rejects_short_buffers() {
     assert!(super::exp(FloatKernel::scalar(), &[1.0; 4], &mut out).is_err());
 }
 
-fn check_transpose<T: Copy + PartialEq + std::fmt::Debug>(make: fn(usize) -> T) {
+fn check_transpose<T: super::TransposeElement + PartialEq + std::fmt::Debug>(make: fn(usize) -> T) {
     for m in sides() {
         for n in sides() {
             let input: Vec<T> = (0..m * n).map(make).collect();
@@ -435,6 +435,10 @@ fn transpose_every_type_and_shape() {
     check_transpose::<u8>(|i| (i % 251) as u8);
     check_transpose::<f32>(|i| i as f32);
     check_transpose::<i8>(|i| (i % 127) as i8);
+    check_transpose::<i16>(|i| -(i as i16));
+    check_transpose::<i32>(|i| -(i as i32));
+    // A NaN with a payload keeps its bits: the blocks move bytes, never values.
+    check_transpose::<u32>(|i| 0x7fa0_0000 | i as u32);
 }
 
 #[test]
@@ -509,9 +513,9 @@ fn half_and_float_round_trip() {
     let halves: Vec<u16> =
         (0..=u16::MAX).step_by(step).chain([0x0001, 0x7c00, 0xfc00, 0x7e00]).collect();
     let mut floats = vec![0.0f32; halves.len()];
-    super::half_to_float(&halves, &mut floats).unwrap();
+    super::half_to_float(FloatKernel::scalar(), &halves, &mut floats).unwrap();
     let mut back = vec![0u16; halves.len()];
-    super::float_to_half(&floats, &mut back).unwrap();
+    super::float_to_half(FloatKernel::scalar(), &floats, &mut back).unwrap();
     for (i, (&h, &b)) in halves.iter().zip(&back).enumerate() {
         if floats[i].is_nan() {
             assert!(b & 0x7c00 == 0x7c00 && b & 0x03ff != 0, "NaN {h:04x} came back as {b:04x}");
@@ -520,10 +524,15 @@ fn half_and_float_round_trip() {
         }
     }
     let mut known = [0u16; 6];
-    super::float_to_half(&[1.0, -2.0, 65504.0, 1e-8, 70000.0, 0.333_333_34], &mut known).unwrap();
+    super::float_to_half(
+        FloatKernel::scalar(),
+        &[1.0, -2.0, 65504.0, 1e-8, 70000.0, 0.333_333_34],
+        &mut known,
+    )
+    .unwrap();
     assert_eq!(known, [0x3c00, 0xc000, 0x7bff, 0x0000, 0x7c00, 0x3555]);
     let mut smallest = [0.0f32; 1];
-    super::half_to_float(&[0x0001], &mut smallest).unwrap();
+    super::half_to_float(FloatKernel::scalar(), &[0x0001], &mut smallest).unwrap();
     // 2^-24, written by its bits: Miri gives `powi` a random error of a few units of the last place.
     assert_eq!(smallest[0], f32::from_bits(0x3380_0000));
 }
