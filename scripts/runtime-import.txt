@@ -136,11 +136,14 @@ crates/teseladb-infer-ops/src/math/binary/num.rs
 crates/teseladb-infer-ops/src/math/binary/tests.rs
 crates/teseladb-infer-ops/src/math/unary/mod.rs
 crates/teseladb-infer-ops/src/math/unary/tests.rs
+crates/teseladb-infer-ops/src/reduction/aggregate.rs
+crates/teseladb-infer-ops/src/reduction/cumulative.rs
 crates/teseladb-infer-ops/src/reduction/mod.rs
 crates/teseladb-infer-ops/src/reduction/tests/cumprod.rs
 crates/teseladb-infer-ops/src/reduction/tests/cumsum.rs
 crates/teseladb-infer-ops/src/reduction/tests/reduction.rs
 crates/teseladb-infer-ops/src/reduction/tests/variation.rs
+crates/teseladb-infer-ops/src/reduction/value.rs
 crates/teseladb-infer-ops/src/tensor/index/gather.rs
 crates/teseladb-infer-ops/src/tensor/index/scatter.rs
 crates/teseladb-infer-ops/src/tensor/index/select.rs

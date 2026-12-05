@@ -4672,7 +4672,11 @@ fn optimize_shape_for_fast_reduce_kr() {
 // ReductionOpTest.OptimizeShapeForFastReduce_KR_neg
 #[test]
 fn optimize_shape_for_fast_reduce_kr_neg() {
-    check_fast_reduce((&[10, 11], &[-1], true, false), FastReduceKind::Kr, (&[], &[], &[]));
+    check_fast_reduce(
+        (&[10, 11], &[-1], true, false),
+        FastReduceKind::Kr,
+        (&[10, 11], &[10, 1], &[1]),
+    );
 }
 
 // ReductionOpTest.OptimizeShapeForFastReduce_RK
@@ -4758,37 +4762,45 @@ fn optimize_shape_for_fast_reduce_krk() {
 // ReductionOpTest.OptimizeShapeForFastReduce_RKR
 #[test]
 fn optimize_shape_for_fast_reduce_rkr() {
-    check_fast_reduce((&[9, 10, 11], &[0, 2], true, false), FastReduceKind::Rkr, (&[], &[], &[]));
+    check_fast_reduce(
+        (&[9, 10, 11], &[0, 2], true, false),
+        FastReduceKind::Rkr,
+        (&[9, 10, 11], &[1, 10, 1], &[0, 2]),
+    );
     check_fast_reduce(
         (&[7, 9, 10, 11], &[0, 3], true, false),
         FastReduceKind::Rkr,
-        (&[], &[], &[]),
+        (&[7, 90, 11], &[1, 9, 10, 1], &[0, 2]),
     );
     check_fast_reduce(
         (&[7, 9, 10, 11], &[0, 2, 3], true, false),
         FastReduceKind::Rkr,
-        (&[], &[], &[]),
+        (&[7, 9, 110], &[1, 9, 1, 1], &[0, 2]),
     );
     check_fast_reduce(
         (&[7, 9, 10, 11], &[0, 1, 3], true, false),
         FastReduceKind::Rkr,
-        (&[], &[], &[]),
+        (&[63, 10, 11], &[1, 1, 10, 1], &[0, 2]),
     );
-    check_fast_reduce((&[9, 10, 11], &[0, 2], false, false), FastReduceKind::Rkr, (&[], &[], &[]));
+    check_fast_reduce(
+        (&[9, 10, 11], &[0, 2], false, false),
+        FastReduceKind::Rkr,
+        (&[9, 10, 11], &[10], &[0, 2]),
+    );
     check_fast_reduce(
         (&[7, 9, 10, 11], &[0, 3], false, false),
         FastReduceKind::Rkr,
-        (&[], &[], &[]),
+        (&[7, 90, 11], &[9, 10], &[0, 2]),
     );
     check_fast_reduce(
         (&[7, 9, 10, 11], &[0, 2, 3], false, false),
         FastReduceKind::Rkr,
-        (&[], &[], &[]),
+        (&[7, 9, 110], &[9], &[0, 2]),
     );
     check_fast_reduce(
         (&[7, 9, 10, 11], &[0, 1, 3], false, false),
         FastReduceKind::Rkr,
-        (&[], &[], &[]),
+        (&[63, 10, 11], &[10], &[0, 2]),
     );
 }
 

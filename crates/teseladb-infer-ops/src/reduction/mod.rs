@@ -11,10 +11,27 @@
 //! `aggall`, the others group by group in the order of the elements. An empty input gives the value of an empty set
 //! for each output element; reducing a dimension of 0 without `keepdims` is refused unless it is the only element.
 
-use teseladb_infer::exec::{KernelRegistry, KernelRegistryError};
+use teseladb_infer::exec::{
+    KernelContext, KernelDef, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
+    OpKernel,
+};
+use teseladb_infer::tensor::{DataType, Tensor, TensorError, TensorShape};
+
+use aggregate::{Aggregator, Op};
+use value::Value;
+
+mod aggregate;
+mod cumulative;
+mod value;
 
 #[cfg(test)]
 mod tests;
+
+/// A version range as the original registers it: closed, or open at its end (`None`).
+type Range = (i64, Option<i64>);
+
+/// The type constraint of the data input.
+const T: &str = "T";
 
 /// How the original's `OptimizeShapeForFastReduce` folds a reduction: `R` a reduced run, `K` a kept one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,11 +150,339 @@ pub fn optimize_shape_for_fast_reduce(
     FastReduce { kind, shape, output_shape, axes }
 }
 
+/// The shape of `dims`.
+fn shape_of(dims: &[usize]) -> Result<TensorShape, KernelError> {
+    TensorShape::new(dims).map_err(|e| KernelError::from(TensorError::from(e)))
+}
+
+/// The original's `HandleNegativeAxis`, refusing an axis outside `[-rank, rank)`.
+fn handle_negative_axis(axis: i64, rank: usize) -> Result<usize, KernelError> {
+    let rank = rank as i64;
+    if axis < -rank || axis > rank - 1 {
+        return Err(KernelError::Invalid(format!(
+            "axis {axis} is not in valid range [-{rank},{}]",
+            rank - 1
+        )));
+    }
+    Ok((if axis < 0 { axis + rank } else { axis }) as usize)
+}
+
+/// `dims` as the original prints a shape: `{d0,d1,...}`.
+fn shape_text(dims: &[usize]) -> String {
+    let dims: Vec<String> = dims.iter().map(ToString::to_string).collect();
+    format!("{{{}}}", dims.join(","))
+}
+
+/// The kernel of a reduction: its operator and attributes.
+struct Reduce {
+    op: Op,
+    axes: Vec<i64>,
+    keepdims: bool,
+    noop_with_empty_axes: bool,
+    /// Whether the axes come from the second input (opset 18, 13 for ReduceSum).
+    axes_input: bool,
+}
+
+/// The output of an ArgMax or ArgMin, or of another reduction.
+enum Out<'a, T> {
+    Values(&'a mut [T]),
+    Indices(&'a mut [i64]),
+}
+
+impl<T: Value> Out<'_, T> {
+    fn set(&mut self, at: usize, agg: &Aggregator<T>) {
+        match self {
+            Out::Values(v) => v[at] = agg.value(),
+            Out::Indices(i) => i[at] = agg.arg(),
+        }
+    }
+}
+
+impl Reduce {
+    fn is_arg(&self) -> bool {
+        matches!(self.op, Op::ArgMax { .. } | Op::ArgMin { .. })
+    }
+
+    /// The axes of the reduction: the second input when the node takes it and gives it, else the attribute.
+    fn axes(&self, ctx: &KernelContext<'_>) -> Result<Vec<i64>, KernelError> {
+        if self.axes_input
+            && let Some(t) = ctx.input(1)
+        {
+            if t.shape().dims().len() != 1 {
+                return Err(KernelError::Invalid("An axes tensor must be a vector tensor.".into()));
+            }
+            return Ok(t.as_slice::<i64>()?.to_vec());
+        }
+        Ok(self.axes.clone())
+    }
+
+    fn run<V: Value>(
+        &self,
+        ctx: &mut KernelContext<'_>,
+        input: &Tensor<'_>,
+    ) -> Result<(), KernelError> {
+        let dims = input.shape().dims();
+        let axes = self.axes(ctx)?;
+        for &a in &axes {
+            handle_negative_axis(a, dims.len().max(1))?;
+        }
+        let x = input.as_slice::<V>()?;
+        if x.is_empty() {
+            return self.empty_set::<V>(ctx, dims, &axes);
+        }
+        if axes.is_empty() && self.noop_with_empty_axes && !self.is_arg() {
+            let out = ctx.required_output(0, *input.shape())?.as_mut_slice::<V>()?;
+            for (y, &v) in out.iter_mut().zip(x) {
+                let mut agg = Aggregator::new(self.op, 1, v);
+                agg.update0(v);
+                agg.update(v);
+                *y = agg.value();
+            }
+            return Ok(());
+        }
+        let shape: Vec<i64> = dims.iter().map(|&d| d as i64).collect();
+        let fast =
+            optimize_shape_for_fast_reduce(&shape, &axes, self.keepdims, self.noop_with_empty_axes);
+        let out_dims: Vec<usize> = fast.output_shape.iter().map(|&d| d as usize).collect();
+        let shape = shape_of(&out_dims)?;
+        let mut out = if self.is_arg() {
+            Out::Indices(ctx.required_output(0, shape)?.as_mut_slice::<i64>()?)
+        } else {
+            Out::Values(ctx.required_output(0, shape)?.as_mut_slice::<V>()?)
+        };
+        if fast.kind == FastReduceKind::Empty {
+            // A scalar input: its one element.
+            let mut agg = Aggregator::new(self.op, 1, x[0]);
+            agg.update0(x[0]);
+            agg.update(x[0]);
+            out.set(0, &agg);
+            return Ok(());
+        }
+        let folded: Vec<usize> = fast.shape.iter().map(|&d| d as usize).collect();
+        if fast.axes.len() == folded.len() && !self.is_arg() {
+            if let Out::Values(v) = &mut out {
+                v[0] = Aggregator::aggall(self.op, x);
+            }
+            return Ok(());
+        }
+        self.groups(x, &folded, &fast.axes, &mut out);
+        Ok(())
+    }
+
+    /// Reduces each group of the folded shape `folded`, whose axes `axes` are reduced, in the order of the elements.
+    fn groups<V: Value>(&self, x: &[V], folded: &[usize], axes: &[i64], out: &mut Out<'_, V>) {
+        let reduced: Vec<bool> = (0..folded.len()).map(|d| axes.contains(&(d as i64))).collect();
+        let mut strides = vec![1usize; folded.len()];
+        for d in (1..folded.len()).rev() {
+            strides[d - 1] = strides[d] * folded[d];
+        }
+        // The offsets of the kept positions (`keep`) or of the reduced ones within a group, in row-major order.
+        let offsets = |keep: bool| -> Vec<usize> {
+            let mut offsets = vec![0usize];
+            for d in 0..folded.len() {
+                if reduced[d] != keep {
+                    let stride = strides[d];
+                    offsets = offsets
+                        .iter()
+                        .flat_map(|&o| (0..folded[d]).map(move |i| o + i * stride))
+                        .collect();
+                }
+            }
+            offsets
+        };
+        let (bases, within) = (offsets(true), offsets(false));
+        for (at, &base) in bases.iter().enumerate() {
+            let mut agg = Aggregator::new(self.op, within.len(), x[base + within[0]]);
+            if self.op.two_passes() {
+                for &w in &within {
+                    agg.update0(x[base + w]);
+                }
+            }
+            for &w in &within {
+                agg.update(x[base + w]);
+            }
+            out.set(at, &agg);
+        }
+    }
+
+    /// The original's `check_and_reduce_empty_set_input`: an output of the value of an empty set.
+    fn empty_set<V: Value>(
+        &self,
+        ctx: &mut KernelContext<'_>,
+        dims: &[usize],
+        axes: &[i64],
+    ) -> Result<(), KernelError> {
+        let out_dims: Vec<usize> = dims
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &d)| {
+                if axes.is_empty() || axes.contains(&(i as i64)) {
+                    self.keepdims.then_some(1)
+                } else {
+                    Some(d)
+                }
+            })
+            .collect();
+        let count: usize = out_dims.iter().product();
+        let shape = shape_of(&out_dims)?;
+        if self.is_arg() {
+            ctx.required_output(0, shape)?;
+            if count != 0 {
+                return Err(KernelError::Invalid(format!(
+                    "{:?}: an empty input has no index to give, input shape: {}",
+                    self.op,
+                    shape_text(dims)
+                )));
+            }
+            return Ok(());
+        }
+        let fill = self.op.empty::<V>().unwrap_or_else(V::zero);
+        ctx.required_output(0, shape)?.as_mut_slice::<V>()?.fill(fill);
+        Ok(())
+    }
+}
+
+impl OpKernel for Reduce {
+    fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
+        let input = ctx.required_input(0)?;
+        match input.dtype() {
+            DataType::F32 => self.run::<f32>(ctx, input),
+            DataType::F64 => self.run::<f64>(ctx, input),
+            DataType::I32 => self.run::<i32>(ctx, input),
+            DataType::I64 => self.run::<i64>(ctx, input),
+            DataType::I8 => self.run::<i8>(ctx, input),
+            DataType::U8 => self.run::<u8>(ctx, input),
+            DataType::Bool => self.run::<bool>(ctx, input),
+            other => {
+                Err(KernelError::Invalid(format!("{:?}: type {other} is not supported", self.op)))
+            }
+        }
+    }
+}
+
+/// The definition of a kernel of `op` for `range`, with the element types `types`.
+fn def(op: &'static str, range: Range, types: &[DataType]) -> KernelDef {
+    let builder = KernelDef::builder(op);
+    let builder = match range {
+        (start, Some(end)) => builder.since_versions(start, end),
+        (start, None) => builder.since_version(start),
+    };
+    builder.type_constraint(T, types).build()
+}
+
+/// The reduction of operator `name`.
+fn op_of(name: &str, info: &KernelInfo<'_>) -> Result<Op, KernelError> {
+    let last = info.attr_int_or("select_last_index", 0)? == 1;
+    Ok(match name {
+        "ReduceL1" => Op::L1,
+        "ReduceL2" => Op::L2,
+        "ReduceLogSum" => Op::LogSum,
+        "ReduceLogSumExp" => Op::LogSumExp,
+        "ReduceMax" => Op::Max,
+        "ReduceMean" => Op::Mean,
+        "ReduceMin" => Op::Min,
+        "ReduceProd" => Op::Prod,
+        "ReduceSum" => Op::Sum,
+        "ReduceSumSquare" => Op::SumSquare,
+        "ArgMax" => Op::ArgMax { last },
+        "ArgMin" => Op::ArgMin { last },
+        other => return Err(KernelError::Invalid(format!("{other} is not a reduction"))),
+    })
+}
+
+fn create_reduce(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    let node = info.node();
+    let op = op_of(&node.op_type, info)?;
+    let version = node.version;
+    let axes_since = if op == Op::Sum { 13 } else { 18 };
+    let axes = match op {
+        Op::ArgMax { .. } | Op::ArgMin { .. } => vec![info.attr_int_or("axis", 0)?],
+        _ if info.attribute("axes").is_some() => info.attr_ints("axes")?.to_vec(),
+        _ => Vec::new(),
+    };
+    Ok(Box::new(Reduce {
+        op,
+        axes,
+        keepdims: info.attr_int_or("keepdims", 1)? == 1,
+        noop_with_empty_axes: info.attr_int_or("noop_with_empty_axes", 0)? == 1,
+        axes_input: version >= axes_since,
+    }))
+}
+
+const F_I: &[DataType] = &[DataType::F32, DataType::F64, DataType::I32, DataType::I64];
+const F_I_8: &[DataType] =
+    &[DataType::F32, DataType::F64, DataType::I32, DataType::I64, DataType::I8, DataType::U8];
+const F_I_8_B: &[DataType] = &[
+    DataType::Bool,
+    DataType::F32,
+    DataType::F64,
+    DataType::I32,
+    DataType::I64,
+    DataType::I8,
+    DataType::U8,
+];
+
+/// The kernels of the reductions: operator, version range and element types, as the original registers them.
+const KERNELS: &[(&str, Range, &[DataType])] = &[
+    ("ReduceL1", (1, Some(10)), F_I),
+    ("ReduceL1", (11, Some(12)), F_I),
+    ("ReduceL1", (13, Some(17)), F_I),
+    ("ReduceL1", (18, None), F_I),
+    ("ReduceL2", (1, Some(10)), F_I),
+    ("ReduceL2", (11, Some(12)), F_I),
+    ("ReduceL2", (13, Some(17)), F_I),
+    ("ReduceL2", (18, None), F_I),
+    ("ReduceLogSum", (1, Some(10)), F_I),
+    ("ReduceLogSum", (11, Some(12)), F_I),
+    ("ReduceLogSum", (13, Some(17)), F_I),
+    ("ReduceLogSum", (18, None), F_I),
+    ("ReduceLogSumExp", (1, Some(10)), F_I),
+    ("ReduceLogSumExp", (11, Some(12)), F_I),
+    ("ReduceLogSumExp", (13, Some(17)), F_I),
+    ("ReduceLogSumExp", (18, None), F_I),
+    ("ReduceMax", (1, Some(10)), F_I),
+    ("ReduceMax", (11, Some(11)), F_I),
+    ("ReduceMax", (12, Some(12)), F_I_8),
+    ("ReduceMax", (13, Some(17)), F_I_8),
+    ("ReduceMax", (18, Some(19)), F_I_8),
+    ("ReduceMax", (20, None), F_I_8_B),
+    ("ReduceMean", (1, Some(10)), F_I),
+    ("ReduceMean", (11, Some(12)), F_I),
+    ("ReduceMean", (13, Some(17)), F_I),
+    ("ReduceMean", (18, None), F_I),
+    ("ReduceMin", (1, Some(10)), F_I),
+    ("ReduceMin", (11, Some(11)), F_I),
+    ("ReduceMin", (12, Some(12)), F_I_8),
+    ("ReduceMin", (13, Some(17)), F_I_8),
+    ("ReduceMin", (18, Some(19)), F_I_8),
+    ("ReduceMin", (20, None), F_I_8_B),
+    ("ReduceProd", (1, Some(10)), F_I),
+    ("ReduceProd", (11, Some(12)), F_I),
+    ("ReduceProd", (13, Some(17)), F_I),
+    ("ReduceProd", (18, None), F_I),
+    ("ReduceSum", (1, Some(10)), F_I),
+    ("ReduceSum", (11, Some(12)), F_I),
+    ("ReduceSum", (13, None), F_I),
+    ("ReduceSumSquare", (1, Some(10)), F_I),
+    ("ReduceSumSquare", (11, Some(12)), F_I),
+    ("ReduceSumSquare", (13, Some(17)), F_I),
+    ("ReduceSumSquare", (18, None), F_I),
+    ("ArgMax", (1, Some(10)), F_I_8),
+    ("ArgMax", (11, Some(12)), F_I_8),
+    ("ArgMax", (13, None), F_I_8),
+    ("ArgMin", (1, Some(10)), F_I_8),
+    ("ArgMin", (11, Some(12)), F_I_8),
+    ("ArgMin", (13, None), F_I_8),
+];
+
 /// Registers the kernels of the family.
 ///
 /// # Errors
 ///
 /// Those of [`KernelRegistry::register`].
-pub fn register(_registry: &mut KernelRegistry) -> Result<(), KernelRegistryError> {
-    Ok(())
+pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError> {
+    for &(op, range, types) in KERNELS {
+        registry.register(def(op, range, types), create_reduce)?;
+    }
+    cumulative::register(registry)
 }
