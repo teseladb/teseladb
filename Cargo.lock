@@ -298,6 +298,7 @@ name = "teseladb-meta"
 version = "0.1.0"
 dependencies = [
  "teseladb-bson",
+ "teseladb-crypto",
  "teseladb-hlc",
  "teseladb-keys",
  "teseladb-multiraft",

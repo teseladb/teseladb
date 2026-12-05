@@ -25,6 +25,7 @@ pub mod ddl_log;
 pub mod descriptors;
 pub mod drain;
 pub mod embedding_models;
+pub mod embedding_providers;
 pub mod enroll_tokens;
 pub mod group0;
 pub mod indexes;

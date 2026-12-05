@@ -160,14 +160,22 @@ fn error_code(e: Group0Error) -> u8 {
         Group0Error::NotEveryNodeRunsIt => 37,
         // From format 29 (026): after the errors above, those of the catalog of embedding models.
         Group0Error::EmbeddingModel(m) => FIRST_MODEL_ERROR + m.code(),
+        // Then those of the embedding providers (026 FR-062).
+        Group0Error::EmbeddingProvider(p) => FIRST_PROVIDER_ERROR + p.code(),
     }
 }
 
 /// The code of the first error of the catalog of embedding models.
 const FIRST_MODEL_ERROR: u8 = ERRORS.len() as u8;
+/// The code of the first error of the embedding providers.
+const FIRST_PROVIDER_ERROR: u8 = FIRST_MODEL_ERROR + ModelError::ALL.len() as u8;
 
 /// The error of code `c`.
 fn error_of(c: u8) -> Option<Group0Error> {
+    if let Some(p) = c.checked_sub(FIRST_PROVIDER_ERROR) {
+        return crate::embedding_providers::ProviderError::from_code(p)
+            .map(Group0Error::EmbeddingProvider);
+    }
     match c.checked_sub(FIRST_MODEL_ERROR) {
         None => ERRORS.get(usize::from(c)).copied(),
         Some(m) => ModelError::ALL.get(usize::from(m)).map(|m| Group0Error::EmbeddingModel(*m)),

@@ -265,6 +265,8 @@ pub enum Group0Error {
     NotEveryNodeRunsIt,
     /// The catalog of embedding models refused the change (026 FR-011).
     EmbeddingModel(ModelError),
+    /// The embedding providers refused the change (026 FR-062).
+    EmbeddingProvider(crate::embedding_providers::ProviderError),
 }
 
 /// Result of applying a Group 0 command.
@@ -357,6 +359,8 @@ pub struct Group0Sm {
     /// The catalog of embedding models with what each node announces of its inference (026 FR-011), boxed for the
     /// same reason.
     pub embedding_models: Box<EmbeddingModels>,
+    /// The embedding providers of each tenant (026 FR-062), boxed for the same reason.
+    pub embedding_providers: Box<crate::embedding_providers::EmbeddingProviders>,
 }
 
 /// The Group 0 index of the last change of the secondary indexes of each collection that this node applied since it
@@ -923,13 +927,17 @@ impl Group0Sm {
             {
                 Err(Group0Error::NotEveryNodeRunsIt)
             }
-            // A node of format 28 does not decode kinds 57, 58 and 60 (026 FR-012): their proposer asks first.
+            // A node of format 28 does not decode kinds 57 to 60 (026 FR-012, FR-062): their proposer asks first.
             Group0Command::RegisterEmbeddingModel(_)
             | Group0Command::SetEmbeddingModelState { .. }
             | Group0Command::SetNodeInference { .. }
+            | Group0Command::SetEmbeddingProvider { .. }
                 if !crate::node_versions::all_run(self, SNAPSHOT_VERSION) =>
             {
                 Err(Group0Error::NotEveryNodeRunsIt)
+            }
+            Group0Command::SetEmbeddingProvider { tenant, change } => {
+                self.set_embedding_provider(*tenant, change)
             }
             Group0Command::RegisterEmbeddingModel(entry) => {
                 let live = self.live_nodes();
