@@ -146,6 +146,16 @@ pub fn due_state_change(sm: &Group0Sm) -> Option<Group0Command> {
 pub fn entry_of(file: &[u8]) -> Result<ModelEntry, String> {
     let m = ModelFile::parse(file).map_err(|e| e.to_string())?;
     let d = m.descriptor();
+    // A static model is tokenized by the node's own code: a tokenizer, or a version of it, the node does not run is
+    // refused as an executor it does not have is (`contracts/model-catalog.md`, «Ejecutores»).
+    let tokenizer = (d.tokenizer.code(), d.tokenizer_version);
+    let runs = crate::node_versions::TOKENIZERS.contains(&tokenizer);
+    if matches!(m.executor(), Executor::Static) && !runs {
+        return Err(format!(
+            "tokenizer {:?} version {} is not in this node",
+            d.tokenizer, d.tokenizer_version
+        ));
+    }
     let param = |k: &str| d.parameter(k).and_then(ParamValue::as_uint);
     let memory_bytes = match m.executor() {
         Executor::Static => file.len() as u64,

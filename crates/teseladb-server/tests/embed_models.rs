@@ -69,6 +69,10 @@ fn main() {
                 each_node_must_run_the_executor_and_fit_the_memory,
             ),
             (
+                "a_static_model_with_a_tokenizer_the_node_does_not_run_is_refused",
+                a_static_model_with_a_tokenizer_the_node_does_not_run_is_refused,
+            ),
+            (
                 "a_model_is_ready_once_every_node_has_its_whole_copy",
                 a_model_is_ready_once_every_node_has_its_whole_copy,
             ),
@@ -133,6 +137,17 @@ fn node(a: &NodeArgs, inference: NodeInference) -> NodeConfig {
 /// A static model file named `name` with `license`; `salt` changes its weights and so its SHA-256.
 #[cfg(target_os = "linux")]
 fn static_file(name: &str, license: &str, salt: u8) -> Vec<u8> {
+    static_file_with(name, license, salt, (TokenizerKind::WordPiece, 1))
+}
+
+/// [`static_file`] whose descriptor names `tokenizer` with its version.
+#[cfg(target_os = "linux")]
+fn static_file_with(
+    name: &str,
+    license: &str,
+    salt: u8,
+    tokenizer: (TokenizerKind, u32),
+) -> Vec<u8> {
     let descriptor = Descriptor {
         name,
         version: 1,
@@ -142,8 +157,8 @@ fn static_file(name: &str, license: &str, salt: u8) -> Vec<u8> {
         architecture: vec![Parameter { key: executor::PARAM_SCALE, value: ParamValue::Float(0.5) }],
         dimensions: 4,
         matryoshka_dimensions: vec![],
-        tokenizer: TokenizerKind::WordPiece,
-        tokenizer_version: 1,
+        tokenizer: tokenizer.0,
+        tokenizer_version: tokenizer.1,
         max_tokens: 512,
         pooling: Pooling::Mean,
         normalize: true,
@@ -571,6 +586,28 @@ fn each_node_must_run_the_executor_and_fit_the_memory() {
     refused(&load(&mut c, "acme/graph", &g), EMBEDDING_MODEL_REJECTED, "executor");
     assert!(model(&mut c, "acme/graph").is_none());
     small.stop();
+    one.stop();
+}
+
+/// The last portion of a static model whose tokenizer, or its version, is not among those this node runs
+/// (`node_versions::TOKENIZERS`) is refused as a file of an executor the node does not have, and the model does not
+/// enter the catalog.
+#[cfg(target_os = "linux")]
+fn a_static_model_with_a_tokenizer_the_node_does_not_run_is_refused() {
+    let one = start_self("one", &[], None, &[]);
+    assert!(one.wait_ready(common::READY));
+    let mut c = Client::new(&one);
+    let later = teseladb_embed::tokenizer::WORDPIECE_VERSION + 1;
+    for (name, tokenizer) in
+        [("acme/later", (TokenizerKind::WordPiece, later)), ("acme/bpe", (TokenizerKind::Bpe, 1))]
+    {
+        let file = static_file_with(name, "MIT", 9, tokenizer);
+        refused(&load(&mut c, name, &file), EMBEDDING_MODEL_REJECTED, "tokenizer");
+        assert!(model(&mut c, name).is_none(), "{name} stays out of the catalog");
+    }
+    // The node's own version passes (the other tests load WordPiece 1 too).
+    let file = static_file_with("acme/own", "MIT", 9, (TokenizerKind::WordPiece, 1));
+    assert!(common::ok(&load(&mut c, "acme/own", &file)));
     one.stop();
 }
 
