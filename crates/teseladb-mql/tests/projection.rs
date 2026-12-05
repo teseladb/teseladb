@@ -447,3 +447,16 @@ fn sort_key_and_metadata_checks() {
     );
     assert_eq!(check(r#"{"s": {"$meta": "randVal"}}"#, false, false, false), Ok(()));
 }
+
+/// 026 T135 (FR-041): `{$meta: "vectorSearchPassage"}` is a `$meta` name a projection takes, and a
+/// `find`, which runs no `$vectorSearch`, cannot give it.
+#[test]
+fn vector_search_passage_is_a_meta_only_vector_search_gives() {
+    let s = bytes(r#"{"p": {"$meta": "vectorSearchPassage"}, "a": 1}"#);
+    let p = Projection::parse(raw(&s)).expect("a known $meta");
+    let unavailable =
+        (40218, "query requires $vectorSearch passage metadata, but it is not available");
+    let got = p.check_metadata(true, true, true).map_err(|e| (e.code.code, e.message));
+    assert_eq!(got, Err((unavailable.0, unavailable.1.to_owned())));
+    assert!(teseladb_mql::projection::META_NAMES.contains(&"vectorSearchPassage"));
+}

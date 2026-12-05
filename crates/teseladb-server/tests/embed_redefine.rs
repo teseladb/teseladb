@@ -86,6 +86,39 @@ fn max_tokens(l: &Document) -> Option<i32> {
     }
 }
 
+/// The `vectorSearchPassage` of the first result of `$vectorSearch` with text `q` over index `ix`.
+#[cfg(target_os = "linux")]
+fn best_passage(c: &mut Client, q: &str) -> Document {
+    let spec = Document::new()
+        .with("index", "ix")
+        .with("path", "t")
+        .with("query", Document::new().with("text", q))
+        .with("numCandidates", 10)
+        .with("limit", 1);
+    let project = Document::new()
+        .with("_id", 0)
+        .with("p", Document::new().with("$meta", "vectorSearchPassage"));
+    let pipeline = vec![
+        Value::Document(Document::new().with("$vectorSearch", spec)),
+        Value::Document(Document::new().with("$project", project)),
+    ];
+    let r = c.run(
+        "db",
+        Document::new()
+            .with("aggregate", "c")
+            .with("pipeline", Value::Array(pipeline))
+            .with("cursor", Document::new())
+            .with("maxTimeMS", 20_000),
+    );
+    match common::batch(&r, "firstBatch").first() {
+        Some(Value::Document(d)) => match d.get("p") {
+            Some(Value::Document(p)) => p.clone(),
+            other => panic!("{other:?} in {r:?}"),
+        },
+        other => panic!("{other:?} in {r:?}"),
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn chunking_embeds_passages_and_a_new_chunking_builds_while_the_old_answers() {
     let d = common::DataDir::new("embed-redefine");
@@ -121,6 +154,29 @@ fn chunking_embeds_passages_and_a_new_chunking_builds_while_the_old_answers() {
     let perro = found(&mut c, "ix", "perro");
     assert_eq!(perro.first(), Some(&1), "{perro:?}");
     assert_eq!(perro.iter().filter(|&&id| id == 1).count(), 1, "{perro:?}");
+    // 026 T135: `{$meta: "vectorSearchPassage"}` gives that passage, its text read from the document.
+    let start = 32 * "gato ".len();
+    let want = Document::new()
+        .with("ordinal", 2)
+        .with("start", start as i32)
+        .with("end", long.len() as i32)
+        .with("text", &long[start..]);
+    assert_eq!(best_passage(&mut c, "perro"), want);
+    // And the passage columns of `vector_search()` in SQL carry it too.
+    let q = "SELECT _id, passage_ordinal, passage_start, passage_end, passage_text \
+             FROM vector_search('c', 'ix', 'perro', 1)";
+    let r = c.run("db", Document::new().with("sql", q).with("maxTimeMS", 20_000));
+    let row = match common::batch(&r, "firstBatch").first() {
+        Some(Value::Document(row)) => row.clone(),
+        other => panic!("{other:?} in {r:?}"),
+    };
+    let want = Document::new()
+        .with("_id", Value::Int64(1))
+        .with("passage_ordinal", Value::Int64(2))
+        .with("passage_start", Value::Int64(start as i64))
+        .with("passage_end", Value::Int64(long.len() as i64))
+        .with("passage_text", &long[start..]);
+    assert_eq!(row, want, "{r:?}");
     // A new version retires every passage of the old one: document 1 is now one «gato» passage.
     let r = c.run(
         "db",

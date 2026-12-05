@@ -35,6 +35,8 @@ pub const SEARCH_SCORE: &str = "searchScore";
 pub const TEXT_SCORE: &str = "textScore";
 /// The score `$vectorSearch` gives each document.
 pub const VECTOR_SEARCH_SCORE: &str = "vectorSearchScore";
+/// The best passage `$vectorSearch` gives a document of an index with passages (026 FR-041).
+pub const VECTOR_SEARCH_PASSAGE: &str = "vectorSearchPassage";
 
 /// The score metadata search stage `name` gives, if it scores documents.
 pub fn search_score_of(name: &str) -> Option<&'static str> {
@@ -529,7 +531,7 @@ fn given_by(name: &str, arg: RawValue<'_>) -> Vec<&'static str> {
         // `searchRootDocumentId` needs `returnScope`, which no stage of this engine runs
         // (measured on 9.0.4: 40218 after `$search`).
         "$search" => vec![SEARCH_SCORE, SCORE],
-        "$vectorSearch" => vec![VECTOR_SEARCH_SCORE, SCORE],
+        "$vectorSearch" => vec![VECTOR_SEARCH_SCORE, VECTOR_SEARCH_PASSAGE, SCORE],
         "$geoNear" => vec!["geoNearDistance", "geoNearPoint"],
         "$match" if matches!(arg, RawValue::Document(m) if super::has_text(m)) => {
             vec!["textScore", SCORE]

@@ -110,6 +110,38 @@ pub fn group<K: Ord + Clone, P: Clone>(
     order
 }
 
+/// The `$meta` name of a result's best passage.
+pub const VECTOR_SEARCH_PASSAGE: &str = "vectorSearchPassage";
+/// Field of the passage document: its ordinal.
+pub const PASSAGE_ORDINAL: &str = "ordinal";
+/// Field of the passage document: its first byte.
+pub const PASSAGE_START: &str = "start";
+/// Field of the passage document: the byte after its last.
+pub const PASSAGE_END: &str = "end";
+/// Field of the passage document: its text.
+pub const PASSAGE_TEXT: &str = "text";
+
+/// What `{$meta: "vectorSearchPassage"}` gives for passage `p` of `doc`: its ordinal, its offsets
+/// and its text, read from the document as the query reads it (026 FR-041). For `array` the text is
+/// in the element of index `ordinal`. Offsets that do not fall on the text's characters give a
+/// `null` text.
+pub fn passage_meta(doc: &Document, p: &crate::indexer::FoundPassage) -> Document {
+    let value = match crate::query::search::value_at(doc, &p.path) {
+        Some(Value::Array(items)) => items.get(p.ordinal as usize),
+        other => other,
+    };
+    let text = match value {
+        Some(Value::String(s)) => s.get(p.start as usize..p.end as usize),
+        _ => None,
+    };
+    let int = |n: u32| i32::try_from(n).map_or(Value::Int64(i64::from(n)), Value::Int32);
+    let d = Document::new()
+        .with(PASSAGE_ORDINAL, int(p.ordinal))
+        .with(PASSAGE_START, int(p.start))
+        .with(PASSAGE_END, int(p.end));
+    d.with(PASSAGE_TEXT, text.map_or(Value::Null, Value::from))
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
@@ -131,5 +163,41 @@ mod tests {
         // Two documents: the passages of a third do not count.
         assert_eq!(group(all, 2, ScoreMode::Max).len(), 2);
         assert!(group(Vec::<Candidate<u8, u32>>::new(), 5, ScoreMode::Avg).is_empty());
+    }
+
+    /// 026 T135 (FR-041): the passage of `{$meta: "vectorSearchPassage"}` is read from the
+    /// document: the bytes of the field's string, or of the array's element for `array`.
+    #[test]
+    fn the_passage_text_is_read_from_the_document() {
+        use crate::indexer::FoundPassage;
+        let p = |path: &str, ordinal, start, end| FoundPassage {
+            path: path.to_owned(),
+            ordinal,
+            start,
+            end,
+        };
+        let doc = Document::new()
+            .with("_id", 1)
+            .with("t", "el gato negro")
+            .with("a", Value::Array(vec!["uno".into(), 5.into(), "tres cuatro".into()]))
+            .with("n", Document::new().with("t", "año nuevo"));
+        let meta = |f: FoundPassage| passage_meta(&doc, &f);
+        let want = |ordinal: i32, start: i32, end: i32, text: Option<&str>| {
+            let d = Document::new()
+                .with(PASSAGE_ORDINAL, ordinal)
+                .with(PASSAGE_START, start)
+                .with(PASSAGE_END, end);
+            match text {
+                Some(t) => d.with(PASSAGE_TEXT, t),
+                None => d.with(PASSAGE_TEXT, Value::Null),
+            }
+        };
+        assert_eq!(meta(p("t", 1, 3, 13)), want(1, 3, 13, Some("gato negro")));
+        assert_eq!(meta(p("a", 2, 5, 11)), want(2, 5, 11, Some("cuatro")));
+        assert_eq!(meta(p("n.t", 0, 0, 4)), want(0, 0, 4, Some("año")));
+        // A document whose text no longer has those bytes gives no text.
+        assert_eq!(meta(p("t", 0, 3, 40)), want(0, 3, 40, None));
+        assert_eq!(meta(p("n.t", 0, 0, 2)), want(0, 0, 2, None), "inside a character");
+        assert_eq!(meta(p("a", 1, 0, 1)), want(1, 0, 1, None), "not a string");
     }
 }

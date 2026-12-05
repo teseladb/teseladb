@@ -29,7 +29,7 @@ use teseladb_search::embed_source::{EmbedJob, EmbedSource, Progress};
 use teseladb_search::index::MemIndex;
 use teseladb_search::indexer::{Found, Indexer, SegmentFile};
 use teseladb_search::query::search::SearchError;
-use teseladb_search::query::vector_search::{self, QueryText, VectorQuery};
+use teseladb_search::query::vector_search::{self, QueryText, VectorQuery, passages};
 use teseladb_search::vector_indexer::VectorIndexer;
 
 use super::query::documents_of;
@@ -1723,6 +1723,11 @@ fn scored(found: Vec<Found>, name: &str) -> Vec<Scored> {
             }
             if let Some(h) = f.highlights {
                 meta.insert(HIGHLIGHTS.to_owned(), h);
+            }
+            // The best passage, its text read from the document as the query reads it (026 FR-041).
+            if let Some(p) = &f.passage {
+                let passage = Value::Document(passages::passage_meta(&f.doc, p));
+                meta.insert(passages::VECTOR_SEARCH_PASSAGE.to_owned(), passage);
             }
             Scored { doc: f.doc, meta }
         })
