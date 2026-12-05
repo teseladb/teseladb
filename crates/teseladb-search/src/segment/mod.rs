@@ -17,3 +17,7 @@ mod varint;
 /// A segment part that fails its checks: bytes out of bounds, a bad tag or a broken invariant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Corrupt(pub &'static str);
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests;
