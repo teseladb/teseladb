@@ -17,6 +17,8 @@ use teseladb_infer::tensor::{DataType, Element, JobMemory, Tensor, TensorShape};
 
 /// The opset version of the standard domain a test runs at unless it names one: the last the executor loads.
 pub(crate) const LATEST_OPSET: i64 = 26;
+/// The opset of the original's `OpTester` when a test names none (`op_tester.h`, `opset_version = 7`).
+pub(crate) const ORIGINAL_DEFAULT_OPSET: i64 = 7;
 /// Relative tolerance of a float output unless the test sets one.
 pub(crate) const DEFAULT_RTOL: f64 = 1e-4;
 /// Absolute tolerance of a float output unless the test sets one.

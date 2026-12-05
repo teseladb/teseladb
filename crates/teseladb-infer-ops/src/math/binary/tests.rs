@@ -9,7 +9,7 @@
 
 use teseladb_infer::tensor::{DataType, Element};
 
-use crate::tests::support::{LATEST_OPSET, OpTester, RandomValueGenerator};
+use crate::tests::support::{LATEST_OPSET, ORIGINAL_DEFAULT_OPSET, OpTester, RandomValueGenerator};
 
 /// An input or an output of a test: its shape and its elements.
 type Operand<'a, T> = (&'a [usize], &'a [T]);
@@ -298,7 +298,7 @@ fn fail_by_constant_initializer(op: &'static str, opset: i64, reason: &str) {
 
 #[test]
 fn div_int32_by_zero_constant_initializer() {
-    fail_by_constant_initializer("Div", L, "Integer division by zero");
+    fail_by_constant_initializer("Div", ORIGINAL_DEFAULT_OPSET, "Integer division by zero");
 }
 
 #[test]
@@ -1069,7 +1069,7 @@ fn prelu(x: f32, slope: f32) -> f32 {
 
 /// Runs PRelu on `x` and `slope`, the slope a weight of the graph when `slope_is_initializer` holds, against `y`.
 fn run_prelu(x: Operand<'_, f32>, slope: Operand<'_, f32>, y: &[f32], slope_is_initializer: bool) {
-    let mut test = OpTester::new("PRelu");
+    let mut test = OpTester::with_opset("PRelu", ORIGINAL_DEFAULT_OPSET);
     test.add_input::<f32>(x.0, x.1);
     test.add_input_initializer::<f32>(slope.0, slope.1, slope_is_initializer);
     test.add_output::<f32>(x.0, y);

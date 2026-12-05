@@ -11,16 +11,16 @@
 
 use teseladb_infer::tensor::{DataType, Element};
 
-use crate::tests::support::{LATEST_OPSET, OpTester};
+use crate::tests::support::{LATEST_OPSET, ORIGINAL_DEFAULT_OPSET, OpTester};
 
-/// The original's opset when a test names none: the last the executor loads.
+/// The last opset the executor loads, the end of an open version range in the sweep.
 const L: i64 = LATEST_OPSET;
 
 // Shape.
 
 /// The original's TestShape: Shape of `data` of shape `shape` is `shape`.
 fn test_shape<T: Element>(data: &[T], shape: &[usize]) {
-    let mut test = OpTester::new("Shape");
+    let mut test = OpTester::with_opset("Shape", ORIGINAL_DEFAULT_OPSET);
     test.add_input::<T>(shape, data);
     let dims: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
     test.add_output::<i64>(&[shape.len()], &dims);
@@ -90,7 +90,7 @@ fn shape_opset15_start_and_end() {
 /// The original's TestSizeOp: Size of a tensor of `dims` is a scalar, the product of `dims`.
 fn test_size<T: Element + Default>(dims: &[usize]) {
     let count: usize = dims.iter().product();
-    let mut test = OpTester::new("Size");
+    let mut test = OpTester::with_opset("Size", ORIGINAL_DEFAULT_OPSET);
     test.add_input::<T>(dims, &vec![T::default(); count]);
     test.add_output::<i64>(&[], &[count as i64]);
     test.run();
