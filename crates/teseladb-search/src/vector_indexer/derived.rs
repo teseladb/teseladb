@@ -162,7 +162,9 @@ impl VectorIndexer {
         slots.resize(fields.len(), Vec::new());
         if let Some(s) = self.segment_of(&key) {
             s.bury(&key);
-            s.link(&fields, key.clone(), doc, &mut slots);
+            // The tenant's cap on passages per index is not applied to vectors that come in derived writes yet
+            // (026 FR-071): nothing is held back here.
+            s.link(&fields, (key.clone(), doc), &mut slots, false);
         }
         self.fields = fields;
         self.derived.held.retain(|(k, v), _| *k != key || *v > version);
