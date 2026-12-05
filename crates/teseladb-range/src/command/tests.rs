@@ -153,6 +153,7 @@ fn vectors(document: &[u8], version: Hlc, ordinals: &[u32], last: bool) -> Deriv
         header: header(document, version),
         first: ordinals.first().copied().unwrap_or(0),
         last,
+        retired: 0,
         content: Content::Passages(ordinals.iter().map(|o| passage(*o)).collect()),
     }
 }
@@ -242,13 +243,13 @@ fn a_copy_without_its_origin_is_discarded() {
     r.write(b"\x01b", ts(10));
     r.write(b"\x01b", ts(20));
     // The origin has no vectors applied yet.
-    let copy = DerivedWrite::copy(header(b"\x01b", ts(20)), ts(10));
+    let copy = DerivedWrite::copy(header(b"\x01b", ts(20)), ts(10), 0);
     assert_eq!(r.derived(ts(30), &copy), RangeOutput::DerivedDiscarded);
     assert_eq!(r.sm.take_derived().unwrap(), vec![]);
     // Once the origin has them, the copy applies and hands the origin's version to the indexer.
     r.derived(ts(31), &vectors(b"\x01b", ts(10), &[0], true));
     r.take_and_forget();
-    let copy = DerivedWrite::copy(header(b"\x01b", ts(20)), ts(10));
+    let copy = DerivedWrite::copy(header(b"\x01b", ts(20)), ts(10), 0);
     assert_eq!(r.derived(ts(32), &copy), RangeOutput::Applied { ts: ts(32) });
     let got = r.sm.take_derived().unwrap();
     assert_eq!(got[0].version, ts(20));
@@ -277,7 +278,7 @@ fn an_order_of_a_dropped_index_or_of_another_definition_is_discarded() {
 fn a_no_vector_order_keeps_its_reason_and_moves_the_mark() {
     let mut r = Replica::new();
     r.write(b"\x01b", ts(10));
-    let none = DerivedWrite::no_vector(header(b"\x01b", ts(10)), Reason::Rejected);
+    let none = DerivedWrite::no_vector(header(b"\x01b", ts(10)), Reason::Rejected, 0);
     assert_eq!(r.derived(ts(20), &none), RangeOutput::Applied { ts: ts(20) });
     let got = r.sm.take_derived().unwrap();
     assert_eq!(got[0].delivered, Delivered::NoVector(Reason::Rejected));
@@ -421,47 +422,101 @@ fn a_successor_applied_first_retires_its_predecessor_when_the_mark_passes_it() {
     assert!(s.get(old.as_bytes()).is_none());
 }
 
-/// 026 T172 (FR-066): a deletion needs no order; once the mark passes it, the derived writes of
-/// the version it replaced retire.
+/// Closes `r` and opens its range again from the LSM, as after a restart.
+fn reopen(r: Replica) -> Replica {
+    let Replica { mut disk, lsm, index, .. } = r;
+    lsm.borrow_mut().flush();
+    lsm.borrow_mut().run_io(&mut disk, Nanos::ZERO);
+    let mut sm = RangeSm::open(G, START.to_vec(), END.to_vec(), lsm.clone(), &mut disk).unwrap();
+    let shape = Some(IndexShape { definition: DEFINITION, dims: DIMS });
+    sm.set_embed_catalog(Rc::new(Catalog { shape }));
+    Replica { disk, lsm, sm, index }
+}
+
+/// Bytes the passages `ordinals` of `document` at `version` take in the derived space: key and
+/// stored value (type, content, start, end and a vector of [`DIMS`] floats).
+fn passages_size(document: &[u8], version: Hlc, ordinals: &[u32]) -> u64 {
+    let key = |o| teseladb_keys::KeyBuilder::derived(INDEX, document, version, o).as_bytes().len();
+    ordinals.iter().map(|o| (key(*o) + 2 + 8 + 4 * DIMS) as u64).sum()
+}
+
+/// Bytes the key of a «no vector» order of `document` at `version` takes with its reason.
+fn no_vector_size(document: &[u8], version: Hlc) -> u64 {
+    let key = teseladb_keys::KeyBuilder::derived(INDEX, document, version, 0);
+    (key.as_bytes().len() + 3) as u64
+}
+
+/// 026 T172 (FR-066, `derived-writes.md` «Bytes retirados»): an order adds what it stores to the
+/// range's live bytes, which `storageBytes` reads; the first order of a version carries the bytes
+/// of the version it replaces, the range keeps them with the version in local key `13`, also
+/// across a restart, and takes them off once the mark passes the version.
 #[test]
-fn a_deletion_retires_the_derived_writes_of_the_version_it_replaced() {
+fn an_order_counts_what_it_stores_and_the_retired_bytes_leave_once_the_mark_passes() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    r.derived(ts(11), &vectors(b"\x01b", ts(10), &[0, 1], true));
+    let first = passages_size(b"\x01b", ts(10), &[0, 1]);
+    assert_eq!(r.sm.live_bytes(), first);
+    r.write(b"\x01c", ts(15));
+    r.write(b"\x01b", ts(20));
+    let mut head = vectors(b"\x01b", ts(20), &[0], false);
+    head.retired = first;
+    r.derived(ts(22), &head);
+    let mut r = reopen(r);
+    r.derived(ts(23), &vectors(b"\x01b", ts(20), &[1, 2], true));
+    let second = passages_size(b"\x01b", ts(20), &[0, 1, 2]);
+    assert_eq!(r.sm.live_bytes(), first + second, "the mark has not passed 20: 15 waits");
+    r.derived(ts(24), &vectors(b"\x01c", ts(15), &[0], true));
+    let other = passages_size(b"\x01c", ts(15), &[0]);
+    assert_eq!(r.sm.live_bytes(), second + other, "the mark passed 20: the bytes of 10 left");
+    let old = teseladb_keys::KeyBuilder::derived(INDEX, b"\x01b", ts(10), 1);
+    assert!(r.get(old.as_bytes()).is_none());
+}
+
+/// 026 T172 (FR-066): a deletion waits for its «no vector» order of reason 5, which carries the
+/// bytes of the version it replaced; once it applies and the mark passes it, those derived writes
+/// retire and their bytes leave the range's live bytes.
+#[test]
+fn a_deletion_waits_for_its_reason_5_order_and_then_retires_the_version_it_replaced() {
     let mut r = Replica::new();
     r.write(b"\x01b", ts(10));
     r.derived(ts(20), &vectors(b"\x01b", ts(10), &[0], true));
     let old = teseladb_keys::KeyBuilder::derived(INDEX, b"\x01b", ts(10), 0);
     r.delete(b"\x01b", ts(30));
-    assert!(r.get(old.as_bytes()).is_none(), "nothing waits: retired with the deletion");
-    assert!(r.get_at(old.as_bytes(), ts(29)).is_some(), "an older read still sees it");
-    assert_eq!(r.sm.embed_mark(INDEX), ts(30));
+    assert_eq!(r.sm.embed_mark(INDEX), below(ts(30)), "the deletion waits for its order");
+    assert!(r.get(old.as_bytes()).is_some());
+    let retired = passages_size(b"\x01b", ts(10), &[0]);
+    let gone = DerivedWrite::no_vector(header(b"\x01b", ts(30)), Reason::Deleted, retired);
+    assert_eq!(r.derived(ts(31), &gone), RangeOutput::Applied { ts: ts(31) });
+    assert!(r.get(old.as_bytes()).is_none(), "retired once the mark passed the deletion");
+    assert!(r.get_at(old.as_bytes(), ts(30)).is_some(), "an older read still sees it");
+    assert_eq!(r.sm.embed_mark(INDEX), ts(31));
+    assert_eq!(r.sm.live_bytes(), no_vector_size(b"\x01b", ts(30)));
+    let got = r.sm.take_derived().unwrap();
+    assert_eq!(got.last().map(|d| d.delivered.clone()), Some(Delivered::NoVector(Reason::Deleted)));
 }
 
-/// A version without text needs no order either; while the version it replaced waits for its
-/// own, its derived writes retire when the mark passes the replacement, also across a restart.
+/// A version without text waits for its reason-5 order too; while the version it replaced waits
+/// for its own, the derived writes retire when the mark passes the replacement, also across a
+/// restart.
 #[test]
 fn a_version_without_text_retires_its_predecessor_once_the_mark_passes_it() {
     for restart in [false, true] {
         let mut r = Replica::new();
         r.write(b"\x01b", ts(10));
         r.write_typed(b"\x01b", PLAIN_TYPE, ts(20));
+        let retired = passages_size(b"\x01b", ts(10), &[0]);
+        let gone = DerivedWrite::no_vector(header(b"\x01b", ts(20)), Reason::Deleted, retired);
+        r.derived(ts(30), &gone);
         if restart {
-            let Replica { mut disk, lsm, .. } = r;
-            lsm.borrow_mut().flush();
-            lsm.borrow_mut().run_io(&mut disk, Nanos::ZERO);
-            let mut sm =
-                RangeSm::open(G, START.to_vec(), END.to_vec(), lsm.clone(), &mut disk).unwrap();
-            let shape = Some(IndexShape { definition: DEFINITION, dims: DIMS });
-            sm.set_embed_catalog(Rc::new(Catalog { shape }));
-            r = Replica { disk, lsm, sm, index: 2 };
+            r = reopen(r);
         }
-        r.derived(ts(30), &vectors(b"\x01b", ts(10), &[0], true));
+        assert_eq!(r.sm.embed_mark(INDEX), below(ts(10)), "restart {restart}");
+        r.derived(ts(31), &vectors(b"\x01b", ts(10), &[0], true));
         let old = teseladb_keys::KeyBuilder::derived(INDEX, b"\x01b", ts(10), 0);
         assert!(r.get(old.as_bytes()).is_none(), "restart {restart}: retired");
-        assert_eq!(r.sm.embed_mark(INDEX), ts(30));
-        assert_eq!(
-            r.sm.take_derived().unwrap().len(),
-            1,
-            "restart {restart}: delivered all the same"
-        );
+        assert_eq!(r.sm.embed_mark(INDEX), ts(31));
+        assert_eq!(r.sm.live_bytes(), no_vector_size(b"\x01b", ts(20)), "restart {restart}");
     }
 }
 
@@ -501,11 +556,16 @@ fn a_merge_carries_the_right_ranges_halfway_versions_with_their_next_ordinal() {
     r.write(b"\x01n", ts(11));
     let mut right = split_in_two(&mut r, ts(12));
     // The right range applies the first chunk of its version and waits for ordinal 2.
-    let chunk = Command::DerivedWrite { body: vectors(b"\x01n", ts(11), &[0, 1], false).encode() };
+    let mut head = vectors(b"\x01n", ts(11), &[0, 1], false);
+    head.retired = 33;
+    let chunk = Command::DerivedWrite { body: head.encode() };
     let ctx = ApplyCtx { group: RIGHT, index: 1, term: 1, ts: ts(13) };
     assert_eq!(right.apply(&chunk.encode(), &ctx).unwrap(), RangeOutput::Applied { ts: ts(13) });
     r.derived(ts(14), &vectors(b"\x01b", ts(10), &[0], true));
     assert_eq!(r.sm.embed_mark(INDEX), ts(14));
+    // The version keeps the retired bytes its first chunk brought on its way to the left range.
+    let halfway: Vec<u64> = right.absorbed_embed().halfway.iter().map(|h| h.retired).collect();
+    assert_eq!(halfway, vec![33]);
 
     let merge = merge_of(&right, ts(13));
     assert_eq!(merge.kind(), crate::command::KIND_MERGE_DERIVED);

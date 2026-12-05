@@ -4,7 +4,8 @@
 //!
 //! The range learns which versions need an order from its host's [`EmbedCatalog`] when it applies
 //! a write: each such version is pending under local key `13 · index · version · document`, whose
-//! value is the next ordinal the version waits for, until the last order of the version applies.
+//! value is the next ordinal the version waits for and the retired bytes its first order brought,
+//! until the last order of the version applies.
 //! The embedding mark of an index is just below the oldest pending version, or the range's last
 //! mark when none is pending: it only goes up to the oldest committed version that lacks its
 //! order, and it counts a version another one replaced. Applying reads nothing from the disk, so
@@ -19,10 +20,13 @@
 //! The vectors of a version reach the indexer with their version once its last chunk applies
 //! ([`RangeSm::take_derived`]).
 //!
-//! A version that needs no order (a deletion, or one without text in the index's fields) of a
-//! document of an index's collection still retires the derived writes of the versions before it
-//! once the mark passes it: at once when nothing older waits, or under local key `13` with
-//! [`RETIRING`] until then. A range with no index of levels 2 and 3 writes nothing more.
+//! A deletion, or a version without text in the index's fields, of a document of an index's
+//! collection waits for a «no vector» order of reason 5 too, which carries the bytes of the
+//! derived writes of the version before it. Once the last order of a version applied, it stays
+//! under local key `13` with [`RETIRING`] until the mark passes it; then the derived writes of the
+//! versions before it retire and the retired bytes leave the range's live bytes, which
+//! `storageBytes` reads, as what each order stores entered them. A range with no index of levels 2
+//! and 3 writes nothing more.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,14 +48,44 @@ use super::{
 };
 
 /// Local keys of the versions waiting for their derived write (026 FR-069):
-/// `00 · range · 13 · index · version · document`, with the next ordinal the version waits for.
+/// `00 · range · 13 · index · version · document`, with the next ordinal the version waits for
+/// (u32) and the retired bytes its first order brought (u64), both big-endian.
 const PENDING: u8 = 0x13;
 
 /// The next ordinal of a version whose last order applied before the mark passed it: once the
 /// mark does, the derived writes of the versions it replaced retire (026 FR-066).
 const RETIRING: u32 = u32::MAX;
-/// [`RETIRING`] as the stored value of its local key.
-pub(super) const RETIRING_VALUE: [u8; 4] = RETIRING.to_be_bytes();
+
+/// What the range keeps of a version it tracks: the next ordinal it waits for ([`RETIRING`] once
+/// its last order applied) and the retired bytes its first order brought.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Track {
+    next: u32,
+    retired: u64,
+}
+
+impl Track {
+    /// The value of the version's local key `13`.
+    fn value(self) -> [u8; 12] {
+        let mut v = [0; 12];
+        v[..4].copy_from_slice(&self.next.to_be_bytes());
+        v[4..].copy_from_slice(&self.retired.to_be_bytes());
+        v
+    }
+
+    /// The track a value of local key `13` holds.
+    fn of(value: &[u8]) -> Option<Track> {
+        let next = u32::from_be_bytes(value.get(..4)?.try_into().ok()?);
+        let retired = u64::from_be_bytes(value.get(4..)?.try_into().ok()?);
+        Some(Track { next, retired })
+    }
+}
+
+/// The bytes a stored derived write takes: its key and its value, whose first byte is its type.
+#[must_use]
+pub fn derived_size(key: &[u8], value: &[u8]) -> u64 {
+    (key.len() + value.len()) as u64
+}
 
 /// The first byte of a derived write's stored value: under the data spaces the first byte of a
 /// value is its type, and no other value of the storage takes this one.
@@ -106,18 +140,15 @@ pub struct Delivery {
 /// A version waiting for its order: its mark and document.
 type Waiting = (Hlc, Vec<u8>);
 
-/// The documents of an entry, with their index, whose version needs no order.
-pub(super) type Replaced = Vec<(u64, Vec<u8>)>;
-
 /// What a range keeps of its derived writes.
 #[derive(Default)]
 pub(crate) struct Derived {
     catalog: Option<Rc<dyn EmbedCatalog>>,
-    /// Per index, the versions waiting for their order and the next ordinal each waits for.
-    pending: BTreeMap<u64, BTreeMap<Waiting, u32>>,
-    /// Per index, the versions whose last order applied and that the mark has not passed: once
-    /// it does, the derived writes of the versions they replaced retire.
-    retiring: BTreeMap<u64, BTreeSet<Waiting>>,
+    /// Per index, the versions waiting for their order, with the next ordinal each waits for.
+    pending: BTreeMap<u64, BTreeMap<Waiting, Track>>,
+    /// Per index, the versions whose last order applied and that the mark has not passed, with
+    /// their retired bytes: once it does, the derived writes of the versions they replaced retire.
+    retiring: BTreeMap<u64, BTreeMap<Waiting, u64>>,
     /// The indexes the range has a mark for.
     marks: BTreeMap<u64, Hlc>,
     /// What the indexer has not taken yet.
@@ -223,12 +254,12 @@ impl Derived {
         };
         let mut d = Derived::default();
         for (key, value) in waiting {
-            let (Some((index, version, document)), Ok(next)) =
-                (pending_of(&key), <[u8; 4]>::try_from(value.as_slice()))
+            let (Some((index, version, document)), Some(track)) =
+                (pending_of(&key), Track::of(&value))
             else {
                 continue;
             };
-            d.note(index, (version, document), u32::from_be_bytes(next));
+            d.note(index, (version, document), track);
         }
         for (key, value) in marked {
             if let Some(m) = crate::local_keys::embed_mark_of(&key, &value) {
@@ -238,55 +269,53 @@ impl Derived {
         Ok(Some(d))
     }
 
-    /// The local keys and values of the versions of `puts` that need an order, at `version`, and
-    /// the versions of `puts` and `deletes` that replace a document of an index without one: a
-    /// deletion, or a version without text in the index's fields (026 FR-066).
+    /// The index, document and local key of each version of `puts` and `deletes` at `version`
+    /// that waits for an order: a version with text in an index's fields, and a deletion or a
+    /// version without that text of a document of an index's collection, whose order of reason 5
+    /// retires the version before it (026 FR-066, FR-069).
     pub(super) fn pending_writes<'a>(
         &self,
         range: GroupId,
         version: Hlc,
         puts: impl Iterator<Item = (&'a [u8], u8, &'a [u8])>,
         deletes: &[Vec<u8>],
-    ) -> (Vec<(u64, Vec<u8>, Vec<u8>)>, Replaced) {
-        let Some(catalog) = &self.catalog else { return (Vec::new(), Vec::new()) };
-        let (mut out, mut replaced) = (Vec::new(), Vec::new());
-        let (mut indexes, mut over) = (Vec::new(), Vec::new());
-        for (key, value_type, value) in puts {
-            indexes.clear();
+    ) -> Vec<(u64, Vec<u8>, Vec<u8>)> {
+        let Some(catalog) = &self.catalog else { return Vec::new() };
+        let mut out = Vec::new();
+        let mut over = Vec::new();
+        // A version that only serves the history (014) is not a version of the document.
+        let live = puts.filter(|(_, value_type, _)| *value_type != crate::HISTORY_VALUE);
+        let keys = live.map(|(key, _, _)| key).chain(deletes.iter().map(Vec::as_slice));
+        for key in keys {
             over.clear();
-            catalog.embeds(key, value_type, value, &mut indexes);
             catalog.indexes_of(key, &mut over);
-            for index in &indexes {
+            over.sort_unstable();
+            over.dedup();
+            for index in &over {
                 out.push((*index, key.to_vec(), pending_key(range, *index, version, key)));
             }
-            let plain = over.iter().filter(|i| !indexes.contains(i));
-            replaced.extend(plain.map(|i| (*i, key.to_vec())));
         }
-        for key in deletes {
-            over.clear();
-            catalog.indexes_of(key, &mut over);
-            replaced.extend(over.iter().map(|i| (*i, key.clone())));
-        }
-        (out, replaced)
+        out
     }
 
-    /// Every version the range tracks with its index and its local key's value: the next ordinal
+    /// Every version the range tracks with its index and its local key's track: the next ordinal
     /// of a pending one, [`RETIRING`] for a retiring one.
-    fn tracked(&self) -> impl Iterator<Item = (u64, &Waiting, u32)> {
-        let pending = self.pending.iter().flat_map(|(i, w)| w.iter().map(|(id, n)| (*i, id, *n)));
-        let retiring =
-            self.retiring.iter().flat_map(|(i, r)| r.iter().map(|id| (*i, id, RETIRING)));
+    fn tracked(&self) -> impl Iterator<Item = (u64, &Waiting, Track)> {
+        let pending = self.pending.iter().flat_map(|(i, w)| w.iter().map(|(id, t)| (*i, id, *t)));
+        let retiring = self.retiring.iter().flat_map(|(i, r)| {
+            r.iter().map(|(id, retired)| (*i, id, Track { next: RETIRING, retired: *retired }))
+        });
         pending.chain(retiring)
     }
 
     /// Notes a version of `index` with the next ordinal it waits for, or as retiring.
-    fn note(&mut self, index: u64, id: Waiting, next: u32) {
-        match next {
+    fn note(&mut self, index: u64, id: Waiting, track: Track) {
+        match track.next {
             RETIRING => {
-                self.retiring.entry(index).or_default().insert(id);
+                self.retiring.entry(index).or_default().insert(id, track.retired);
             }
             _ => {
-                self.pending.entry(index).or_default().insert(id, next);
+                self.pending.entry(index).or_default().insert(id, track);
             }
         }
     }
@@ -294,55 +323,15 @@ impl Derived {
     /// Notes the versions [`Derived::pending_writes`] gave as pending.
     pub(super) fn note_pending(&mut self, version: Hlc, added: Vec<(u64, Vec<u8>, Vec<u8>)>) {
         for (index, document, _) in added {
-            self.pending.entry(index).or_default().insert((version, document), 0);
+            self.pending.entry(index).or_default().insert((version, document), Track::default());
         }
     }
 }
 
-/// Zero bytes: the value of a version that waits for its first ordinal.
-pub(super) const FIRST_ORDINAL: [u8; 4] = [0; 4];
+/// Zero bytes: the value of a version that waits for its first ordinal, with no retired bytes.
+pub(super) const FIRST_ORDINAL: [u8; 12] = [0; 12];
 
 impl RangeSm {
-    /// Whether a version of `index` at `version` that needs no order waits for the mark: an older
-    /// version of the index still lacks its order.
-    fn replaced_waits(&self, index: u64, version: Hlc) -> bool {
-        self.derived
-            .pending
-            .get(&index)
-            .and_then(|p| p.keys().next())
-            .is_some_and(|(v, _)| *v < version)
-    }
-
-    /// The local keys, with [`RETIRING`] as value, of the versions of `replaced` at `version` that
-    /// wait for the mark to pass them before the versions they replaced retire.
-    pub(super) fn replaced_keys(&self, version: Hlc, replaced: &Replaced) -> Vec<Vec<u8>> {
-        replaced
-            .iter()
-            .filter(|(index, _)| self.replaced_waits(*index, version))
-            .map(|(index, document)| pending_key(self.range, *index, version, document))
-            .collect()
-    }
-
-    /// After the entry at `ctx` wrote [`RangeSm::replaced_keys`]: a version of `replaced` the mark
-    /// already passes retires the derived writes of the versions before it under a range tombstone
-    /// at once; any other one retires them when the mark passes it (026 FR-066).
-    pub(super) fn settle_replaced(
-        &mut self,
-        replaced: Replaced,
-        ctx: &ApplyCtx,
-    ) -> Result<(), ApplyError> {
-        for (index, document) in replaced {
-            let id = (ctx.ts, document);
-            match self.replaced_waits(index, ctx.ts) {
-                true => {
-                    self.derived.retiring.entry(index).or_default().insert(id);
-                }
-                false => self.retire_before(index, &[id], ctx)?,
-            }
-        }
-        Ok(())
-    }
-
     /// Sets the catalog the range asks which versions need an order and which indexes exist.
     pub fn set_embed_catalog(&mut self, catalog: Rc<dyn EmbedCatalog>) {
         self.derived.catalog = Some(catalog);
@@ -457,7 +446,8 @@ impl RangeSm {
         };
         let w = DerivedWrite::decode(body, shape.dims).map_err(|e| fail(&e))?;
         let id = (h.version, h.document.clone());
-        let Some(next) = self.derived.pending.get(&h.index).and_then(|p| p.get(&id)).copied()
+        let Some(Track { next, .. }) =
+            self.derived.pending.get(&h.index).and_then(|p| p.get(&id)).copied()
         else {
             return Ok(RangeOutput::DerivedDiscarded);
         };
@@ -487,9 +477,9 @@ impl RangeSm {
             .map(|(ordinal, _)| KeyBuilder::derived(h.index, &h.document, h.version, *ordinal))
             .map(|k| k.as_bytes().to_vec())
             .collect();
+        let added: u64 = keys.iter().zip(&stored).map(|(k, (_, v))| derived_size(k, v)).sum();
         let next = stored.iter().map(|(o, _)| o.saturating_add(1)).max().unwrap_or(0);
         let waiting = pending_key(self.range, h.index, h.version, &h.document);
-        let next_value = next.to_be_bytes();
         let mut writes: Vec<EntryWrite<'_>> = keys
             .iter()
             .zip(&stored)
@@ -498,36 +488,49 @@ impl RangeSm {
         let id = (h.version, h.document.clone());
         let mut after = self.derived.pending.get(&h.index).cloned().unwrap_or_default();
         let mut retiring = self.derived.retiring.get(&h.index).cloned().unwrap_or_default();
+        // The first order of a version brings its retired bytes; the later ones keep them.
+        let track = after.get(&id).copied().unwrap_or_default();
+        let retired_bytes = if track.next == 0 { w.retired } else { track.retired };
         match w.last {
             true => {
                 after.remove(&id);
-                retiring.insert(id.clone());
+                retiring.insert(id.clone(), retired_bytes);
             }
             false => {
-                after.insert(id.clone(), next);
+                after.insert(id.clone(), Track { next, retired: retired_bytes });
             }
         }
         let mark = after.keys().next().map_or(ctx.ts.max(self.last_mark), |(v, _)| below(*v));
         // The versions the mark passed retire what they replaced (026 FR-066).
-        let retired: Vec<Waiting> =
-            retiring.iter().take_while(|(v, _)| *v <= mark).cloned().collect();
-        retiring.retain(|(v, _)| *v > mark);
+        let passed: Vec<(Waiting, u64)> = retiring
+            .iter()
+            .take_while(|((v, _), _)| *v <= mark)
+            .map(|(id, bytes)| (id.clone(), *bytes))
+            .collect();
+        retiring.retain(|(v, _), _| *v > mark);
+        let retired: Vec<Waiting> = passed.iter().map(|(id, _)| id.clone()).collect();
         let retired_keys: Vec<Vec<u8>> = retired
             .iter()
             .filter(|r| **r != id)
             .map(|(v, d)| pending_key(self.range, h.index, *v, d))
             .collect();
-        let own = match (w.last, retiring.contains(&id)) {
-            (false, _) => EntryWrite { key: &waiting, kind: Kind::Put, value: &next_value },
-            (true, true) => EntryWrite { key: &waiting, kind: Kind::Put, value: &RETIRING_VALUE },
-            (true, false) => EntryWrite { key: &waiting, kind: Kind::Delete, value: &[] },
+        let own_value = match (w.last, retiring.get(&id)) {
+            (false, _) => Some(Track { next, retired: retired_bytes }.value()),
+            (true, Some(bytes)) => Some(Track { next: RETIRING, retired: *bytes }.value()),
+            (true, None) => None,
         };
-        writes.push(own);
+        writes.push(match &own_value {
+            Some(v) => EntryWrite { key: &waiting, kind: Kind::Put, value: v },
+            None => EntryWrite { key: &waiting, kind: Kind::Delete, value: &[] },
+        });
         writes.extend(retired_keys.iter().map(|k| EntryWrite {
             key: k,
             kind: Kind::Delete,
             value: &[],
         }));
+        let live = self.live_after_derived(ctx, added, passed.iter().map(|(_, b)| *b).sum());
+        let (live_key, live_value) = (super::live_key(self.range), live.to_be_bytes());
+        writes.push(EntryWrite { key: &live_key, kind: Kind::Put, value: &live_value });
         let (mark_key, mark_value) = (embed_mark_key(self.range, h.index), encode_hlc(mark));
         let (last_key, last_value) = (last_mark_key(self.range), encode_hlc(ctx.ts));
         writes.push(EntryWrite { key: &mark_key, kind: Kind::Put, value: &mark_value });
@@ -535,11 +538,22 @@ impl RangeSm {
         self.write(ctx.index, ctx.ts, &writes)?;
         self.retire_before(h.index, &retired, ctx)?;
         self.last_mark = self.last_mark.max(ctx.ts);
+        self.live = live;
         self.derived.pending.insert(h.index, after);
         self.derived.retiring.insert(h.index, retiring);
         self.derived.marks.insert(h.index, mark);
         self.deliver(w, id);
         Ok(())
+    }
+
+    /// The range's live bytes after an order at `ctx` that stores `added` bytes and whose mark
+    /// passes versions that retire `retired` bytes (026 FR-066): what `storageBytes` reads. An
+    /// entry the LSM held when the range opened is in the live bytes it opened with.
+    fn live_after_derived(&self, ctx: &ApplyCtx, added: u64, retired: u64) -> u64 {
+        if ctx.ts <= self.held_mark {
+            return self.live;
+        }
+        self.live.saturating_add(added).saturating_sub(retired)
     }
 
     /// Puts the derived writes of every version before each of `retired` under a range tombstone
@@ -598,14 +612,14 @@ impl RangeSm {
         new_range: GroupId,
     ) -> Vec<(Vec<u8>, Kind, Vec<u8>)> {
         let mut out = Vec::new();
-        for (index, (version, document), next) in self.derived.tracked() {
+        for (index, (version, document), track) in self.derived.tracked() {
             if document.as_slice() < at {
                 continue;
             }
             let own = pending_key(self.range, index, *version, document);
             out.push((own, Kind::Delete, Vec::new()));
             let moved = pending_key(new_range, index, *version, document);
-            out.push((moved, Kind::Put, next.to_be_bytes().to_vec()));
+            out.push((moved, Kind::Put, track.value().to_vec()));
         }
         out.extend(
             crate::local_keys::embed_mark_writes(new_range, &self.own_embed_marks())
@@ -621,7 +635,7 @@ impl RangeSm {
             waiting.retain(|(_, document), _| document.as_slice() < at);
         }
         for retiring in self.derived.retiring.values_mut() {
-            retiring.retain(|(_, document)| document.as_slice() < at);
+            retiring.retain(|(_, document), _| document.as_slice() < at);
         }
     }
 
@@ -641,11 +655,12 @@ impl RangeSm {
         let halfway = self
             .derived
             .tracked()
-            .map(|(index, (version, document), next)| crate::command::Halfway {
+            .map(|(index, (version, document), track)| crate::command::Halfway {
                 index,
                 version: *version,
                 document: document.clone(),
-                next,
+                next: track.next,
+                retired: track.retired,
             })
             .collect();
         crate::command::AbsorbedEmbed { marks: self.own_embed_marks(), halfway }
@@ -661,7 +676,7 @@ impl RangeSm {
         let mut writes = crate::local_keys::embed_mark_writes(self.range, &marks);
         for h in &right.halfway {
             let key = pending_key(self.range, h.index, h.version, &h.document);
-            writes.push((key, h.next.to_be_bytes().to_vec()));
+            writes.push((key, Track { next: h.next, retired: h.retired }.value().to_vec()));
         }
         (marks, writes)
     }
@@ -673,7 +688,8 @@ impl RangeSm {
         right: &crate::command::AbsorbedEmbed,
     ) {
         for h in &right.halfway {
-            self.derived.note(h.index, (h.version, h.document.clone()), h.next);
+            let track = Track { next: h.next, retired: h.retired };
+            self.derived.note(h.index, (h.version, h.document.clone()), track);
         }
         self.derived.marks = marks.into_iter().map(|m| (m.index, m.mark)).collect();
     }
@@ -802,6 +818,7 @@ mod tests {
             header: header(),
             first: 3,
             last: true,
+            retired: 0,
             content: Content::Passages(vec![p.clone()]),
         };
         let (o, v) = &stored_values(&w)[0];
@@ -816,6 +833,7 @@ mod tests {
             header: header(),
             first: 1,
             last: true,
+            retired: 0,
             content: Content::Terms(vec![p.clone()]),
         };
         let (o, v) = &stored_values(&w)[0];

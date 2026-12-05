@@ -7,9 +7,12 @@
 //! [`EmbedLeader`] holds the state and makes the orders; [`embed_batch`] asks the provider through
 //! [`crate::embed_outbound`], and [`deliver`] hands the vectors of the orders the range applied to
 //! the vector indexer. A version gives one passage per text: its ordinal 0, its bytes the whole
-//! text. A text the provider rejects gives a «no vector» order with [`Reason::Rejected`], and a
+//! text. A text the provider rejects gives a «no vector» order with [`Reason::Rejected`], a
 //! replaced version whose successor is already under the range's GC threshold gets one with
-//! [`Reason::Replaced`] without asking for anything. Taking the leadership ([`EmbedLeader::assume`])
+//! [`Reason::Replaced`] and a deletion or a version without text one with [`Reason::Deleted`],
+//! both without asking for anything. The first order of a version carries the bytes of the
+//! derived writes of the version it replaces, which the caller reads off the apply path (026
+//! FR-066). Taking the leadership ([`EmbedLeader::assume`])
 //! rebuilds the queue from the embedding mark, with the next ordinal of a version halfway, and
 //! losing it ([`EmbedLeader::lose`]) drops what was in flight: an answer that comes after makes no
 //! order. The key of a request is opened by the caller's `open_key` just before the request and
@@ -41,19 +44,23 @@ pub struct Shape {
     pub dims: usize,
 }
 
-/// A committed version of a document with text in the index's field.
+/// A committed version of a document of the index's collection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Committed {
     /// The document's key.
     pub document: Vec<u8>,
     /// The version: its commit mark.
     pub version: Hlc,
-    /// The text to embed.
-    pub text: String,
+    /// The text to embed; `None` for a deletion or a version without text in the index's fields,
+    /// which gets a «no vector» order of reason 5.
+    pub text: Option<String>,
     /// The version that replaced it, if one did.
     pub successor: Option<Hlc>,
     /// The next ordinal the range waits for: above 0 for a version halfway.
     pub next: u32,
+    /// The bytes the derived writes of the version it replaces take, as the caller read them:
+    /// the first order of the version carries them (026 FR-066).
+    pub retired: u64,
 }
 
 /// What the leader knows of a version in its queue besides its text.
@@ -61,6 +68,15 @@ pub struct Committed {
 struct Known {
     successor: Option<Hlc>,
     next: u32,
+    has_text: bool,
+    retired: u64,
+}
+
+impl Known {
+    /// The retired bytes the next order of the version carries: none once its first applied.
+    fn retired_now(self) -> u64 {
+        if self.next == 0 { self.retired } else { 0 }
+    }
 }
 
 /// The leader's state of one queue.
@@ -134,13 +150,15 @@ impl EmbedLeader {
 
     /// Offers the next committed version of queue `id`, in commit order.
     pub fn offer(&mut self, id: QueueId, c: Committed) -> Offer {
-        let Committed { document, version, text, successor, next } = c;
-        let pending = Pending { document: document.clone(), version, text: text.into_bytes() };
+        let Committed { document, version, text, successor, next, retired } = c;
+        let has_text = text.is_some();
+        let text = text.map(String::into_bytes).unwrap_or_default();
+        let pending = Pending { document: document.clone(), version, text };
         let got = self.queue.offer(id, pending);
         if got == Offer::Taken
             && let Some(led) = self.led.get_mut(&id)
         {
-            led.known.insert((document, version), Known { successor, next });
+            led.known.insert((document, version), Known { successor, next, has_text, retired });
         }
         got
     }
@@ -169,7 +187,7 @@ impl EmbedLeader {
 
     /// Takes up to `n` versions of queue `id` in commit order: the ones to ask the provider for,
     /// and the «no vector» orders of the replaced versions whose successor is under the GC
-    /// threshold.
+    /// threshold and of the deletions and versions without text, which ask for nothing either.
     pub fn next_batch(&mut self, id: QueueId, n: usize) -> Batch {
         let taken = self.queue.take(id, n);
         let Some(led) = self.led.get(&id) else {
@@ -177,11 +195,20 @@ impl EmbedLeader {
         };
         let (mut requests, mut settled) = (Vec::new(), Vec::new());
         for p in taken {
-            let known = led.known.get(&(p.document.clone(), p.version));
-            match known.and_then(|k| k.successor).filter(|s| *s <= led.gc) {
-                Some(_) => {
+            let Some(known) = led.known.get(&(p.document.clone(), p.version)).copied() else {
+                requests.push(p);
+                continue;
+            };
+            let under_gc = known.successor.is_some_and(|s| s <= led.gc);
+            let reason = match (known.has_text, under_gc) {
+                (false, _) => Some(Reason::Deleted),
+                (true, true) => Some(Reason::Replaced),
+                (true, false) => None,
+            };
+            match reason {
+                Some(reason) => {
                     let header = header_of(id, led.shape, &p);
-                    settled.push(DerivedWrite::no_vector(header, Reason::Replaced));
+                    settled.push(DerivedWrite::no_vector(header, reason, known.retired_now()));
                 }
                 None => requests.push(p),
             }
@@ -211,15 +238,18 @@ impl EmbedLeader {
         let mut out = Vec::new();
         for (p, result) in batch.requests.iter().zip(results) {
             let header = header_of(id, led.shape, p);
-            let next = led.known.get(&(p.document.clone(), p.version)).map_or(0, |k| k.next);
+            let known = led.known.get(&(p.document.clone(), p.version)).copied();
+            let next = known.map_or(0, |k| k.next);
+            let retired = known.map_or(0, Known::retired_now);
             match result {
                 TextResult::Rejected(_) => {
-                    out.push(DerivedWrite::no_vector(header, Reason::Rejected));
+                    out.push(DerivedWrite::no_vector(header, Reason::Rejected, retired));
                 }
                 TextResult::Vector(vector) => {
                     let end = u32::try_from(p.text.len()).unwrap_or(u32::MAX);
                     let passage = Passage { ordinal: 0, start: 0, end, vector: vector.clone() };
-                    out.extend(passage_orders(header, led.shape.dims, vec![passage], next)?);
+                    let dims = led.shape.dims;
+                    out.extend(passage_orders(header, dims, vec![passage], next, retired)?);
                 }
             }
         }
@@ -247,20 +277,22 @@ fn header_of(id: QueueId, shape: Shape, p: &Pending) -> Header {
 }
 
 /// The orders of a version's `passages` from ordinal `next` on: those before it were applied
-/// already. A version with nothing left past `next` gets its last order without passages.
+/// already. A version with nothing left past `next` gets its last order without passages. The
+/// first order carries the `retired` bytes.
 fn passage_orders(
     header: Header,
     dims: usize,
     passages: Vec<Passage>,
     next: u32,
+    retired: u64,
 ) -> Result<Vec<DerivedWrite>, LeaderError> {
     let missing: Vec<Passage> = passages.into_iter().filter(|p| p.ordinal >= next).collect();
     if missing.is_empty() && next > 0 {
-        let last =
-            DerivedWrite { header, first: next, last: true, content: Content::Passages(vec![]) };
+        let content = Content::Passages(vec![]);
+        let last = DerivedWrite { header, first: next, last: true, retired, content };
         return Ok(vec![last]);
     }
-    cut_version(&header, dims, missing).map_err(LeaderError::Order)
+    cut_version(&header, dims, missing, retired).map_err(LeaderError::Order)
 }
 
 /// Why the leader made no orders for a batch.

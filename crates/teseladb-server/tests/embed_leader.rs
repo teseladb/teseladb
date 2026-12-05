@@ -120,10 +120,30 @@ fn committed(document: u8, version: u64, text: &str) -> Committed {
     Committed {
         document: vec![document],
         version: v(version),
-        text: text.to_owned(),
+        text: Some(text.to_owned()),
         successor: None,
         next: 0,
+        retired: 0,
     }
+}
+
+/// 026 T172 (FR-066, «Bytes retirados»): a deletion, or a version without text in the index's
+/// fields, gets a «no vector» order of reason 5 without a request, with the bytes of the derived
+/// writes it makes stale; the first order of a version with vectors carries its own.
+#[test]
+fn a_deletion_gets_a_reason_5_order_and_every_first_order_carries_the_retired_bytes() {
+    let mut leader = EmbedLeader::new(CAP);
+    let gone = Committed { text: None, retired: 120, ..committed(1, 20, "") };
+    let new = Committed { retired: 64, ..committed(2, 21, "gato") };
+    leader.assume(ID, SHAPE, v(9), v(0), [gone, new]);
+    let batch = leader.next_batch(ID, 16);
+    assert_eq!(batch.texts(), vec!["gato"], "nothing is asked for the deletion");
+    assert_eq!(batch.settled.len(), 1);
+    assert_eq!(batch.settled[0].content, Content::NoVector(Reason::Deleted));
+    assert_eq!(batch.settled[0].retired, 120);
+    let (outcome, _) = embed(batch.texts());
+    let orders = leader.orders(ID, &batch, &outcome).unwrap();
+    assert_eq!(orders[0].retired, 64);
 }
 
 #[test]
@@ -225,7 +245,7 @@ fn a_version_halfway_proposes_only_the_chunks_that_are_missing() {
     let mut leader = EmbedLeader::new(CAP);
     // The first chunk of version 10 applied: the leader proposes from ordinal 1 on, which a
     // version of one passage does not have, so it proposes nothing but the last chunk's mark.
-    let halfway = Committed { next: 1, ..committed(1, 10, "gato") };
+    let halfway = Committed { next: 1, retired: 50, ..committed(1, 10, "gato") };
     leader.assume(ID, SHAPE, v(9), v(0), [halfway]);
     let batch = leader.next_batch(ID, 16);
     let (outcome, _) = embed(batch.texts());
@@ -234,6 +254,7 @@ fn a_version_halfway_proposes_only_the_chunks_that_are_missing() {
     assert!(orders[0].last);
     assert_eq!(orders[0].first, 1);
     assert_eq!(orders[0].content, Content::Passages(vec![]));
+    assert_eq!(orders[0].retired, 0, "the first chunk carried the retired bytes");
 }
 
 #[test]

@@ -109,8 +109,8 @@ fn get_reaches(d: &mut Decoder<'_>, records: &mut [CopiedRecord]) -> Result<(), 
 
 /// The right range's embedding marks and versions waiting for their order (026 FR-066): `var`
 /// with the number of marks and, per mark, its index (u64) and mark; `var` with the number of
-/// versions and, per version, its index (u64), version, document with its length and next ordinal
-/// (u32).
+/// versions and, per version, its index (u64), version, document with its length, next ordinal
+/// (u32) and the retired bytes its first order brought (u64).
 fn put_embed(e: &mut Encoder, embed: &AbsorbedEmbed) {
     e.var(embed.marks.len() as u64);
     for m in &embed.marks {
@@ -121,7 +121,7 @@ fn put_embed(e: &mut Encoder, embed: &AbsorbedEmbed) {
     for h in &embed.halfway {
         e.u64(h.index);
         put_hlc(e, h.version);
-        e.bytes(&h.document).u32(h.next);
+        e.bytes(&h.document).u32(h.next).u64(h.retired);
     }
 }
 
@@ -133,8 +133,8 @@ fn get_embed(d: &mut Decoder<'_>) -> Result<AbsorbedEmbed, DecodeError> {
     }
     for _ in 0..d.var()? {
         let (index, version) = (d.u64()?, get_hlc(d)?);
-        let (document, next) = (d.bytes()?.to_vec(), d.u32()?);
-        embed.halfway.push(Halfway { index, version, document, next });
+        let (document, next, retired) = (d.bytes()?.to_vec(), d.u32()?, d.u64()?);
+        embed.halfway.push(Halfway { index, version, document, next, retired });
     }
     Ok(embed)
 }

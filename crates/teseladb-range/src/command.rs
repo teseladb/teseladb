@@ -219,6 +219,8 @@ pub struct Halfway {
     pub document: Vec<u8>,
     /// The next ordinal it waits for; 0 before its first order.
     pub next: u32,
+    /// The retired bytes its first order brought (026 FR-066).
+    pub retired: u64,
 }
 
 /// The embedding state of the right range a [`Command::Merge`] takes: per index its mark, and the
