@@ -1,5 +1,7 @@
 //! The engine work of the node's outbound clients (023 FR-024, FR-025): the LDAP, KMIP and HTTPS
-//! clients talk to their servers over engine connections, with futures, on a shard. A shard awaits
+//! clients and the client of the embedding providers (026 FR-064, [`crate::embed_outbound`]) talk
+//! to their servers over engine connections, with futures, on a shard, each shard under its own
+//! [`ConnectionCap`] where the client has one. A shard awaits
 //! their futures; a thread that is not a shard (the node's start-up, a command that still runs on
 //! a thread of its own) hands the work to the node's engine with [`call`] and waits for its
 //! result, and starts background work with [`spawn`].
@@ -161,6 +163,57 @@ pub fn future<T: 'static>(
     work: impl std::future::Future<Output = Result<T, String>> + 'static,
 ) -> Future<T> {
     make_coroutine(async move { work.await.map_err(fail) })
+}
+
+/// The most connections a client opens at once to one server from one shard (the embedding providers'
+/// `maxConnections`, 026 FR-064). It lives on its shard: a connection takes a [`Permit`] before it opens and gives it
+/// back when the permit goes.
+#[derive(Clone, Debug)]
+pub struct ConnectionCap {
+    open: std::rc::Rc<std::cell::Cell<usize>>,
+    max: usize,
+}
+
+/// One connection [`ConnectionCap::try_take`] let open.
+#[derive(Debug)]
+pub struct Permit {
+    open: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.open.set(self.open.get().saturating_sub(1));
+    }
+}
+
+impl ConnectionCap {
+    /// A cap of `max` connections, at least one.
+    #[must_use]
+    pub fn new(max: usize) -> ConnectionCap {
+        ConnectionCap { open: std::rc::Rc::default(), max: max.max(1) }
+    }
+
+    /// The cap.
+    #[must_use]
+    pub fn max(&self) -> usize {
+        self.max
+    }
+
+    /// The connections open now.
+    #[must_use]
+    pub fn open(&self) -> usize {
+        self.open.get()
+    }
+
+    /// A permit for one more connection; `None` when the cap is reached.
+    #[must_use]
+    pub fn try_take(&self) -> Option<Permit> {
+        if self.open.get() >= self.max {
+            return None;
+        }
+        self.open.set(self.open.get() + 1);
+        Some(Permit { open: self.open.clone() })
+    }
 }
 
 /// Background work started by [`spawn`].

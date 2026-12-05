@@ -436,7 +436,7 @@ fn reshaping_builds_the_segments_that_take_documents() {
 }
 
 /// Dimensions of the `autoEmbed` field of [`auto_definition`].
-const AUTO_DIMS: i64 = 4;
+pub(crate) const AUTO_DIMS: i64 = 4;
 
 /// A `vectorSearch` index with an `autoEmbed` field over `body` (euclidean, so that a vector
 /// equal to the query scores 1) and a `vector` field `v`, checked against a catalog with the
@@ -705,7 +705,7 @@ fn the_index_counts_what_it_embedded_until_the_counts_are_taken() {
     let mut source = FakeSource::new(2);
     let changes = [body(1, "gato negro grande"), body(2, "perro"), body(3, "   "), body(4, 5)];
     ix.apply_with(changes, &mut source);
-    let want = EmbedTally { tokens: 4, passages: 2, texts_clipped: 0, documents_failed: 1 };
+    let want = EmbedTally { tokens: 4, passages: 2, documents_failed: 1, ..EmbedTally::default() };
     assert_eq!(ix.take_tally(), want);
     assert_eq!(ix.take_tally(), EmbedTally::default());
     ix.apply_with([body(2, "perro blanco")], &mut source);
@@ -753,3 +753,5 @@ fn a_search_within_a_span_finds_its_keys_among_those_accepted() {
         ix.search_in(&exact, (&[2], &[5]), &all).expect("runs").iter().map(|f| f.key[0]).collect();
     assert_eq!(keys, [3, 4, 2]);
 }
+
+pub(crate) mod passages;

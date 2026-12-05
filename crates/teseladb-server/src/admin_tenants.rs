@@ -83,7 +83,7 @@ pub fn route(path: &str, req: &HttpRequest, b: &dyn AdminBackend) -> Option<Http
 }
 
 /// The options of `tenant limits`, as the command line names them.
-pub const LIMIT_OPTIONS: [&str; 15] = [
+pub const LIMIT_OPTIONS: [&str; 17] = [
     "storage-bytes",
     "max-connections",
     "ops-per-second",
@@ -98,6 +98,8 @@ pub const LIMIT_OPTIONS: [&str; 15] = [
     "http",
     "mcp",
     "archive",
+    "embed-tokens-per-second",
+    "max-passages-per-index",
     "service-user",
 ];
 /// The options of `tenant access`.
@@ -161,6 +163,8 @@ fn limits_body(set: &[(String, String)]) -> Result<Document, String> {
             }
             "max-databases" => (f::MAX_DATABASES, Value::Int64(number()?)),
             "max-collections" => (f::MAX_COLLECTIONS, Value::Int64(number()?)),
+            "embed-tokens-per-second" => (f::EMBED_TOKENS_PER_SECOND, Value::Int64(number()?)),
+            "max-passages-per-index" => (f::MAX_PASSAGES_PER_INDEX, Value::Int64(number()?)),
             _ => (f::MAX_SEARCH_INDEXES, Value::Int64(number()?)),
         };
         d.push(field, value);
@@ -516,6 +520,8 @@ mod tests {
             opt("http", "off"),
             opt("mcp", "on"),
             opt("archive", "on"),
+            opt("embed-tokens-per-second", "2000"),
+            opt("max-passages-per-index", "50000"),
             opt("service-user", "svc.x"),
         ];
         let limits = parse(&["tenant", "limits", "acme"], &set).unwrap().unwrap();
@@ -529,6 +535,8 @@ mod tests {
         // The SQL of a tenant is on unless support turns it off (025 FR-079).
         assert!(!l.sql_enabled);
         assert!(l.archive_enabled, "--archive goes with tenant limits");
+        // The two limits of the embeddings (026 FR-071).
+        assert_eq!((l.embed_tokens_per_second, l.max_passages_per_index), (2000, 50000));
         assert!(state_words(&crate::admin_tenant_state::limits_doc(&l)).contains("sqlEnabled=off"));
         let show = TenantAction::Limits { name: "acme".into(), set: Vec::new() };
         assert_eq!(request(&show).unwrap().0, Method::Get);

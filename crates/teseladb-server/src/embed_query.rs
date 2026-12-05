@@ -129,19 +129,45 @@ pub fn held() -> (usize, u64) {
     CACHE.with_borrow(|c| c.as_ref().map_or((0, 0), |c| (c.len(), c.bytes())))
 }
 
-/// The vector of `ask`: from this core's cache, or embedded with the catalog `models` gives and kept there.
+/// The vector of `ask`: from this core's cache, or embedded with the catalog `models` gives and kept there once
+/// `admit` lets it (the tenant's `embedTokensPerSecond`, 026 FR-071): a vector the cache has costs no tokens.
 ///
 /// # Errors
 ///
-/// What [`embed_missed`] answers, and an error of `models`.
+/// What [`embed_missed`] and `admit` answer, and an error of `models`.
 pub fn embed(
     ask: &QueryToEmbed<'_>,
     models: impl FnOnce() -> Result<EmbeddingModels, CommandError>,
+    admit: impl FnOnce() -> Result<(), CommandError>,
 ) -> Result<EmbeddedQuery, CommandError> {
-    let missed = || embed_missed(&models()?, ask);
+    let missed = || {
+        admit()?;
+        embed_missed(&models()?, ask)
+    };
     match key_of(ask) {
         Some(key) => cached(key, missed),
         None => missed().map(|vector| EmbeddedQuery { vector, cache_hit: false }),
+    }
+}
+
+/// The tokens of `ask`'s text, which its tenant's `embedTokensPerSecond` counts (026 FR-071): with the tokenizer of
+/// the pinned model's copy on this node, or the words between spaces without one.
+#[must_use]
+pub fn tokens_of(ask: &QueryToEmbed<'_>) -> u64 {
+    let text = &ask.text.text;
+    let words = || text.split_whitespace().count() as u64;
+    let Some(loaded) = pin_of(ask).and_then(|p| embed_models::static_model(&p.sha256)) else {
+        return words();
+    };
+    let Ok(tokenizer) = loaded.model().tokenizer(loaded.bytes()) else { return words() };
+    let mut scratch = teseladb_embed::tokenizer::stream::Scratch::new();
+    let mut stream = tokenizer.stream(text, &mut scratch);
+    loop {
+        if let teseladb_embed::tokenizer::stream::Progress::Done(summary) =
+            stream.step(&tokenizer, usize::MAX, &mut |_| {})
+        {
+            return summary.tokens as u64;
+        }
     }
 }
 

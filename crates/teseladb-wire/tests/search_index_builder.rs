@@ -146,6 +146,32 @@ fn an_update_serves_the_old_version_until_the_new_one_is_built() {
     assert_eq!(found(&search(&mut m, "mundo")), 0);
 }
 
+/// A pass of the builder that runs out of time keeps what it applied: the next pass goes on from
+/// that mark and reads no document again (026 FR-032). Before, the pass dropped its segments and
+/// the file a restart had left, so a build longer than a pass started over at every pass and never
+/// ended (`embed_build`'s restart test, one run in two on Linux).
+#[test]
+fn a_pass_that_runs_out_of_time_keeps_what_it_built() {
+    let mut m = with_builder();
+    m.now += 1_000;
+    create(&mut m, dynamic(true));
+    // The ranges resolve just below what the pass asks, and the pass has no time to wait.
+    m.changes_lag = 1_000;
+    m.pauses_left = 0;
+    let shared = std::mem::take(&mut m.shared);
+    let r = build_pending(&mut m, &shared);
+    m.shared = shared;
+    assert!(r.is_err(), "{r:?}");
+    let read = m.change_rows;
+    assert!(read >= 2, "the pass read both documents: {read}");
+    m.changes_lag = 0;
+    m.pauses_left = 100;
+    assert_eq!(build(&mut m), 1);
+    assert_eq!(m.change_rows, read, "the next pass went on from the first one's mark");
+    assert_eq!(listed(&mut m).get("status"), Some(&Value::from("READY")));
+    assert_eq!(found(&search(&mut m, "mundo")), 2);
+}
+
 /// A custom analyzer with `nGram` `minGram: 0` fails when it first analyzes a text (measured:
 /// `FAILED`); the builder leaves it so and does not try it again.
 #[test]

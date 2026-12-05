@@ -465,6 +465,28 @@ impl EmbeddingProviders {
         self.tenants.is_empty()
     }
 
+    /// The names of the models of the providers of each tenant that has some, as the catalog of models takes them.
+    #[must_use]
+    pub fn model_names(&self) -> BTreeMap<u32, BTreeSet<String>> {
+        let names = |p: &BTreeMap<String, ProviderConfig>| {
+            p.values().flat_map(ProviderConfig::model_names).collect::<BTreeSet<_>>()
+        };
+        self.tenants.iter().map(|(t, p)| (*t, names(p))).collect()
+    }
+
+    /// The providers of a restored backup in place of these (026 FR-018), each with a version past every version both
+    /// gave, so that no query cache holds a vector under a version a restored provider takes.
+    pub(crate) fn restore_from(&mut self, backup: &EmbeddingProviders) {
+        let mut last = self.last_version.max(backup.last_version);
+        let mut tenants = backup.tenants.clone();
+        for p in tenants.values_mut().flat_map(BTreeMap::values_mut) {
+            last += 1;
+            p.version = last;
+        }
+        self.tenants = tenants;
+        self.last_version = last;
+    }
+
     /// Takes out the providers of a tenant that goes.
     pub(crate) fn forget_tenant(&mut self, tenant: u32) {
         self.tenants.remove(&tenant);

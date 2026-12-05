@@ -338,6 +338,8 @@ pub struct Mem {
     pub pause_ms: u64,
     /// The change stream reads of ranges so far (014 FR-012).
     pub change_reads: usize,
+    /// The versions the reads of the ranges' changes gave so far (`range_changes`).
+    pub change_rows: usize,
     /// The documents of `config.settings` Group 0 keeps (007 FR-017), if the node is part of a
     /// cluster that keeps them (`None`: it refuses, as a node alone does).
     pub settings: Option<Vec<Document>>,
@@ -1156,6 +1158,7 @@ impl Backend for Mem {
             }
             None => (rows, resolved),
         };
+        self.change_rows += rows.len();
         Ok(vec![teseladb_wire::commands::RangeBatch {
             start: start.to_vec(),
             end: end.to_vec(),
@@ -1305,6 +1308,7 @@ impl Backend for Mem {
 
     fn embed_documents(
         &mut self,
+        _tenant: u32,
         pins: &[teseladb_meta::indexes::SearchModelPin],
         apply: &mut teseladb_wire::commands::ApplyEmbedded<'_>,
     ) -> Result<(), CommandError> {

@@ -95,7 +95,12 @@ crates/teseladb-infer-math/src/gemm/kernels/sse2.rs
 crates/teseladb-infer-math/src/gemm/mod.rs
 crates/teseladb-infer-math/src/gemm/pack.rs
 crates/teseladb-infer-math/src/gemm/single_row.rs
+crates/teseladb-infer-math/src/pool/kernels.rs
+crates/teseladb-infer-math/src/pool/mod.rs
+crates/teseladb-infer-math/src/pool/tests.rs
+crates/teseladb-infer-math/src/qgemm/dispatch_tests.rs
 crates/teseladb-infer-math/src/qgemm/kernel.rs
+crates/teseladb-infer-math/src/qgemm/kernels/amx.rs
 crates/teseladb-infer-math/src/qgemm/kernels/i8mm.rs
 crates/teseladb-infer-math/src/qgemm/kernels/mod.rs
 crates/teseladb-infer-math/src/qgemm/kernels/neon.rs

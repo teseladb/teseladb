@@ -922,10 +922,11 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
 
     fn embed_documents(
         &mut self,
+        tenant: u32,
         pins: &[teseladb_meta::indexes::SearchModelPin],
         apply: &mut crate::commands::ApplyEmbedded<'_>,
     ) -> Result<(), CommandError> {
-        self.call(|b| b.embed_documents(pins, apply))
+        self.call(|b| b.embed_documents(tenant, pins, apply))
     }
 
     fn voters(&mut self, start: &[u8], end: &[u8]) -> Result<usize, CommandError> {

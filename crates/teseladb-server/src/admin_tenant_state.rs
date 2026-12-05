@@ -57,6 +57,10 @@ pub mod field {
     pub const MCP_ENABLED: &str = "mcpEnabled";
     /// The switch that lets the tenant's users set archive rules (025 FR-079).
     pub const ARCHIVE_ENABLED: &str = "archiveEnabled";
+    /// Tokens the tenant's embeddings take per second on each node (026 FR-071).
+    pub const EMBED_TOKENS_PER_SECOND: &str = "embedTokensPerSecond";
+    /// Passages each search index of the tenant holds (026 FR-071).
+    pub const MAX_PASSAGES_PER_INDEX: &str = "maxPassagesPerIndex";
     /// The service user, `{user, db}`; `null` takes it away.
     pub const SERVICE_USER: &str = "serviceUser";
     /// The access list.
@@ -118,6 +122,8 @@ pub fn limits_doc(l: &TenantLimits) -> Document {
         .with(field::HTTP_ENABLED, l.http_enabled)
         .with(field::MCP_ENABLED, l.mcp_enabled)
         .with(field::ARCHIVE_ENABLED, l.archive_enabled)
+        .with(field::EMBED_TOKENS_PER_SECOND, as_i64(l.embed_tokens_per_second))
+        .with(field::MAX_PASSAGES_PER_INDEX, as_i64(l.max_passages_per_index))
         .with(field::SERVICE_USER, service)
 }
 
@@ -191,6 +197,8 @@ pub fn merge(current: &TenantLimits, body: &Document) -> Result<TenantLimits, Ad
             field::HTTP_ENABLED => l.http_enabled = switch(k, v)?,
             field::MCP_ENABLED => l.mcp_enabled = switch(k, v)?,
             field::ARCHIVE_ENABLED => l.archive_enabled = switch(k, v)?,
+            field::EMBED_TOKENS_PER_SECOND => l.embed_tokens_per_second = count(k, v, big)?,
+            field::MAX_PASSAGES_PER_INDEX => l.max_passages_per_index = count(k, v, big)?,
             field::SERVICE_USER => l.service_user = service_user(v)?,
             other => return Err(AdminError::bad(format!("unknown limit {other}"))),
         }
@@ -344,7 +352,20 @@ mod tests {
         let on = merge(&l, &Document::new().with(field::ARCHIVE_ENABLED, true)).unwrap();
         assert!(on.archive_enabled);
         assert_eq!(merge(&TenantLimits::default(), &limits_doc(&on)).unwrap(), on);
+        // The two limits of the embeddings (026 FR-071), 0 by default.
+        assert_eq!((l.embed_tokens_per_second, l.max_passages_per_index), (0, 0));
+        let embed = Document::new()
+            .with(field::EMBED_TOKENS_PER_SECOND, 2_000)
+            .with(field::MAX_PASSAGES_PER_INDEX, 50_000_i64);
+        let capped = merge(&l, &embed).unwrap();
+        assert_eq!(
+            (capped.embed_tokens_per_second, capped.max_passages_per_index),
+            (2_000, 50_000)
+        );
+        assert_eq!(merge(&TenantLimits::default(), &limits_doc(&capped)).unwrap(), capped);
         for bad in [
+            Document::new().with(field::EMBED_TOKENS_PER_SECOND, -1),
+            Document::new().with(field::MAX_PASSAGES_PER_INDEX, "5"),
             Document::new().with(field::MAX_CONNECTIONS, -1),
             Document::new().with(field::MAX_CONNECTIONS, 1_i64 << 40),
             Document::new().with(field::MAX_CONNECTIONS, 1.5),

@@ -68,6 +68,23 @@ impl Bucket {
             }
         }
     }
+
+    /// Takes `cost` at `now` from a bucket of `rate` per second whatever it holds: what it lacks
+    /// stays owed, and [`Bucket::owed`] says how long until it is paid. The embeddings spend this
+    /// way, since their tokens are known only once embedded (026 FR-071).
+    pub fn spend(&self, rate: f64, cost: f64, now: Duration) {
+        let now_ns = nanos(now);
+        let cost_ns = nanos(Duration::from_secs_f64(cost / rate));
+        let _ = self.full_at.fetch_update(Ordering::AcqRel, Ordering::Acquire, |seen| {
+            Some(seen.max(now_ns).saturating_add(cost_ns))
+        });
+    }
+
+    /// How long from `now` until the bucket owes nothing past the second it holds.
+    pub fn owed(&self, now: Duration) -> Duration {
+        let full_at = self.full_at.load(Ordering::Acquire);
+        Duration::from_nanos(full_at.saturating_sub(nanos(BUCKET_SPAN)).saturating_sub(nanos(now)))
+    }
 }
 
 /// What a node counts of a tenant (FR-033).
@@ -107,6 +124,8 @@ struct Tenant {
     last_auth_ms: AtomicU64,
     ops: Bucket,
     bytes: Bucket,
+    /// The tokens its embeddings took on this node (026 FR-071): every core takes from it.
+    embed: Bucket,
     /// The bytes this node let the tenant write since the last read of its data (FR-031): only
     /// the writes of a tenant with a storage quota take it.
     window: Mutex<QuotaWindow>,
@@ -120,6 +139,7 @@ impl Tenant {
             last_auth_ms: AtomicU64::new(0),
             ops: Bucket::default(),
             bytes: Bucket::default(),
+            embed: Bucket::default(),
             window: Mutex::new(QuotaWindow::default()),
         }
     }
@@ -182,6 +202,8 @@ pub enum Refused {
     Concurrent,
     /// Past its bytes written per second.
     Bytes,
+    /// Past its tokens embedded per second (026 FR-071).
+    EmbedTokens,
 }
 
 /// The limits of every tenant on this node.
@@ -329,6 +351,29 @@ impl TenantLimiter {
         self.tenant(tenant).throttle(wait);
     }
 
+    /// Counts `tokens` that `tenant` embedded at `now` against its `embedTokensPerSecond` of
+    /// `rate` (026 FR-071); 0 is no limit. The tokens spent past the bucket stay owed.
+    pub fn embed_spend(&self, tenant: u32, rate: u64, tokens: u64, now: Duration) {
+        if rate > 0 && tokens > 0 {
+            self.tenant(tenant).embed.spend(rate as f64, tokens as f64, now);
+        }
+    }
+
+    /// How long the embedding of `tenant`'s documents waits at `now` for the tokens it owes.
+    pub fn embed_wait(&self, tenant: u32, now: Duration) -> Duration {
+        self.tenant(tenant).embed.owed(now)
+    }
+
+    /// Whether `tenant` may embed a query at `now` under an `embedTokensPerSecond` of `rate`: not
+    /// while it owes more than [`MAX_WAIT`] of tokens (026 FR-071).
+    pub fn embed_query(&self, tenant: u32, rate: u64, now: Duration) -> Result<(), Refused> {
+        if rate == 0 || self.embed_wait(tenant, now) <= MAX_WAIT {
+            return Ok(());
+        }
+        self.tenant(tenant).throttle(MAX_WAIT);
+        Err(Refused::EmbedTokens)
+    }
+
     /// A command [`TenantLimiter::begin`] let run ended (on the shard where it began).
     pub fn end(&self, tenant: u32) {
         decrement(&self.tenant(tenant).here().running);
@@ -360,6 +405,7 @@ pub fn refusal(why: Refused) -> teseladb_wire::error::CommandError {
         Refused::Ops => "commands per second",
         Refused::Concurrent => "commands at once",
         Refused::Bytes => "bytes written per second",
+        Refused::EmbedTokens => "tokens embedded per second",
     };
     teseladb_wire::error::CommandError::new(
         teseladb_wire::error::INGRESS_REQUEST_RATE_LIMIT_EXCEEDED,
@@ -367,6 +413,15 @@ pub fn refusal(why: Refused) -> teseladb_wire::error::CommandError {
     )
     .with_label(SYSTEM_OVERLOADED)
     .with_label(RETRYABLE)
+}
+
+/// The error of the embedding of a query of tenant `name` past its `embedTokensPerSecond` of
+/// `rate` (026 FR-071, `EmbeddingQuotaExceeded`).
+pub fn embed_refusal(name: &str, rate: u64) -> teseladb_wire::error::CommandError {
+    teseladb_wire::error::CommandError::new(
+        teseladb_wire::error::EMBEDDING_QUOTA_EXCEEDED,
+        format!("tenant {name} is over its embedTokensPerSecond of {rate} on this node"),
+    )
 }
 
 /// The labels of [`refusal`].
@@ -731,6 +786,30 @@ mod tests {
         let e = begin(&routes, 1, &user, (1, true), &mut || Some(1000)).unwrap_err();
         assert_eq!(e.code, teseladb_wire::error::OUT_OF_DISK_SPACE);
         assert!(e.errmsg.contains("1000 of 1000"), "{e:?}");
+    }
+
+    /// 026 FR-071: the tokens a tenant embeds go into a bucket of `embedTokensPerSecond` on the node, which every core
+    /// takes from; past the second it holds, what follows waits until the tokens spent are paid back.
+    #[test]
+    fn embedded_tokens_hold_the_tenant_back_until_they_are_paid() {
+        let l = TenantLimiter::default();
+        let t0 = Duration::from_secs(1);
+        assert_eq!(l.embed_wait(1, t0), Duration::ZERO);
+        // 20 tokens at 2 a second: the bucket held one second of them, the other nine are owed.
+        l.embed_spend(1, 2, 20, t0);
+        assert_eq!(l.embed_wait(1, t0), Duration::from_secs(9));
+        assert_eq!(l.embed_wait(1, t0 + Duration::from_secs(4)), Duration::from_secs(5));
+        assert_eq!(l.embed_wait(1, t0 + Duration::from_secs(9)), Duration::ZERO);
+        // Without a limit nothing is owed, and another tenant has its own bucket.
+        l.embed_spend(2, 0, 1_000, t0);
+        assert_eq!(l.embed_wait(2, t0), Duration::ZERO);
+        // A query is refused while the tenant owes more than the longest wait, and lets the tokens through after.
+        assert!(l.embed_query(1, 2, t0).is_err());
+        assert!(l.embed_query(1, 2, t0 + Duration::from_secs(9)).is_ok());
+        assert!(l.embed_query(1, 0, t0).is_ok(), "0 is no limit");
+        let e = embed_refusal("acme", 2);
+        assert_eq!(e.code, teseladb_wire::error::EMBEDDING_QUOTA_EXCEEDED);
+        assert!(e.errmsg.contains("acme") && e.errmsg.contains("embedTokensPerSecond"), "{e:?}");
     }
 
     #[test]

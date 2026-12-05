@@ -19,12 +19,16 @@
 
 use super::kernels::{KernelElement, SingleRowKernel};
 use super::{Element, Gemm, GemmError, PackedB, PackedGemm, Transpose, pack, single_row};
+use crate::miri_sample;
 use crate::platform::{FloatChoice, FloatKernel};
 
 const MIRI: bool = cfg!(miri);
 
 /// The original's `alpha` and `beta` list of its long tests.
 const MULTIPLIERS: [f32; 6] = [0.0, -0.0, 0.25, -0.5, 1.0, -1.0];
+
+/// Under Miri, the long list runs one pair of `alpha` and `beta` in this many on each edge shape.
+const MIRI_PAIR_STRIDE: usize = 9;
 
 const NN: (Transpose, Transpose) = (Transpose::No, Transpose::No);
 
@@ -242,15 +246,19 @@ fn short_list<T: Element + PackedPath>() {
 fn long_list<T: Element + PackedPath>() {
     let edges: &[usize] =
         if MIRI { &[1, 5] } else { &[1, 2, 3, 5, 8, 15, 16, 17, 31, 33, 64, 127] };
+    let mut shape = 0;
     for &n in edges {
         for &k in edges {
-            for alpha in MULTIPLIERS {
-                for beta in MULTIPLIERS {
+            let pairs = MULTIPLIERS.iter().flat_map(|&a| MULTIPLIERS.iter().map(move |&b| (a, b)));
+            // Under Miri, one pair of `alpha` and `beta` in `MIRI_PAIR_STRIDE`, shifted by one per shape.
+            for (i, (alpha, beta)) in pairs.enumerate() {
+                if miri_sample::runs(i + shape, MIRI_PAIR_STRIDE) {
                     exact_all::<T>([1, n, k, 1], alpha, beta);
                     exact_all::<T>([n, 1, k, 1], alpha, beta);
                     exact_all::<T>([1, n, k, 3], alpha, beta);
                 }
             }
+            shape += 1;
         }
     }
     if MIRI {

@@ -892,6 +892,13 @@ impl Group0Sm {
             {
                 Err(Group0Error::NotEveryNodeRunsIt)
             }
+            // The limits of the embeddings came with format 29 (026 FR-071).
+            Group0Command::SetTenantLimits { limits, .. }
+                if limits.limits_embedding()
+                    && !crate::node_versions::all_run(self, SNAPSHOT_VERSION) =>
+            {
+                Err(Group0Error::NotEveryNodeRunsIt)
+            }
             Group0Command::SetTenantLimits { tenant, limits } => {
                 self.change_tenant(*tenant, |s| s.limits = limits.clone())
             }
@@ -1095,7 +1102,18 @@ impl Group0Sm {
             .embedding_models
             .restored(backup_models, indexes)
             .map_err(Group0Error::EmbeddingModel)?;
-        self.embedding_models.models = models;
+        let mut restored = (*self.embedding_models).clone();
+        restored.models = models;
+        // The backup's embedding providers in place of the cluster's (026 FR-018), their models in the catalog as
+        // models of level 3 of their tenant, checked against the restored models before anything changes.
+        if let Some(s) = security {
+            restored.provider_models.clear();
+            for (tenant, names) in s.providers.model_names() {
+                restored.set_provider_models(tenant, names).map_err(Group0Error::EmbeddingModel)?;
+            }
+            self.embedding_providers.restore_from(&s.providers);
+        }
+        *self.embedding_models = restored;
         let mut catalog = catalog.clone();
         catalog.mark_archive_foreign();
         self.catalog = Arc::new(catalog);
@@ -1209,7 +1227,9 @@ impl Group0Sm {
         }
         if version > SNAPSHOT_VERSION_WITHOUT_TENANTS {
             let state = version > SNAPSHOT_VERSION_WITHOUT_TENANT_STATE;
-            self.tenants.encode_as(&mut e, state, version > SNAPSHOT_VERSION_WITHOUT_ARCHIVE);
+            let archive = version > SNAPSHOT_VERSION_WITHOUT_ARCHIVE;
+            let embed = version > SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS;
+            self.tenants.encode_as(&mut e, state, archive, embed);
         }
         if version > SNAPSHOT_VERSION_WITHOUT_API_KEYS {
             self.security.encode_keys(&mut e);

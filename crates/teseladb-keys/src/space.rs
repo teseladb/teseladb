@@ -9,6 +9,10 @@
 //!   `· [bucket] · enc(values) · primary key`, and an entry of a unique index `· [bucket] ·
 //!   enc(values)` with the primary key in its value.
 //! - `02` transaction records, `03` system tables, `04` range descriptors of the meta-ranges.
+//! - `05` derived writes of the search indexes of levels 2 and 3 (026 FR-066): `05 · index ·
+//!   document key · version · ordinal`, past the data, and per index in the order of the
+//!   documents' keys, so that a range's documents `[start, end)` have their derived writes in
+//!   [`derived_span`] and a split cuts both at the same key.
 
 use teseladb_bson::{Collator, RawValue};
 
@@ -30,6 +34,69 @@ pub const TXN: u8 = 0x02;
 pub const SYSTEM: u8 = 0x03;
 /// Range descriptors in the meta-ranges (007).
 pub const META: u8 = 0x04;
+/// Derived writes of the search indexes (026 FR-066).
+pub const DERIVED: u8 = 0x05;
+
+/// Bytes of a derived write's key before its document's key: the space and the index.
+const DERIVED_PREFIX: usize = 9;
+/// Bytes of a derived write's key after its document's key: the version and the ordinal.
+const DERIVED_TAIL: usize = crate::version::VERSION_LEN + 4;
+
+/// A derived write's key taken apart (026 FR-066).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DerivedKey<'a> {
+    /// The search index.
+    pub index: u64,
+    /// The key of the document the vectors come from.
+    pub document: &'a [u8],
+    /// The version of the document: its commit mark.
+    pub version: Hlc,
+    /// The ordinal of the passage.
+    pub ordinal: u32,
+}
+
+impl<'a> DerivedKey<'a> {
+    /// Takes a derived write's key apart; `None` for a key of another space or cut short.
+    pub fn of(key: &'a [u8]) -> Option<DerivedKey<'a>> {
+        if key.first() != Some(&DERIVED) || key.len() < DERIVED_PREFIX + DERIVED_TAIL {
+            return None;
+        }
+        let index = u64::from_be_bytes(key[1..DERIVED_PREFIX].try_into().ok()?);
+        let tail = key.len() - DERIVED_TAIL;
+        let version = Hlc::from_be_bytes(key[tail..tail + 12].try_into().ok()?);
+        let ordinal = u32::from_be_bytes(key[tail + 12..].try_into().ok()?);
+        Some(DerivedKey { index, document: &key[DERIVED_PREFIX..tail], version, ordinal })
+    }
+}
+
+/// `05 · index`: what every derived write of `index` starts with.
+fn derived_prefix(index: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(KEY_CAPACITY);
+    out.push(DERIVED);
+    out.extend_from_slice(&index.to_be_bytes());
+    out
+}
+
+/// The interval of the derived writes of `index`'s documents in `[start, end)` (`end` empty: no
+/// end): the derived writes a range with those bounds holds for the index.
+#[must_use]
+pub fn derived_span(index: u64, start: &[u8], end: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let lo = [derived_prefix(index).as_slice(), start].concat();
+    let hi = if end.is_empty() {
+        derived_index_interval(index).1
+    } else {
+        [derived_prefix(index).as_slice(), end].concat()
+    };
+    (lo, hi)
+}
+
+/// The interval of every derived write of `index`: what dropping the index retires.
+#[must_use]
+pub fn derived_index_interval(index: u64) -> (Vec<u8>, Vec<u8>) {
+    let lo = derived_prefix(index);
+    let hi = next_prefix(&lo).unwrap_or_else(|| vec![DERIVED + 1]);
+    (lo, hi)
+}
 
 /// The system table of tenant 0 that holds the portions of the weights of the loaded embedding
 /// models (026 FR-014, FR-018), the first of the system space: a backup's interval reaches it and
@@ -316,6 +383,16 @@ impl KeyBuilder {
         Key(out)
     }
 
+    /// A derived write of search index `index` (026 FR-066): passage `ordinal` of version
+    /// `version` of the document of key `document`, `05 · index · document · version · ordinal`.
+    pub fn derived(index: u64, document: &[u8], version: Hlc, ordinal: u32) -> Key {
+        let mut out = derived_prefix(index);
+        out.extend_from_slice(document);
+        out.extend_from_slice(&version.to_be_bytes());
+        out.extend_from_slice(&ordinal.to_be_bytes());
+        Key(out)
+    }
+
     /// A range descriptor in a meta-range of level 1 or 2, by the range's end (007).
     pub fn meta(level: u8, range_end: &[u8]) -> Key {
         assert!(level == 1 || level == 2, "meta-ranges have two levels");
@@ -414,6 +491,13 @@ pub enum KeyParts<'a> {
         /// The range's end.
         end: &'a [u8],
     },
+    /// A derived write of a search index ([`DerivedKey`] takes its rest apart).
+    Derived {
+        /// The search index.
+        index: u64,
+        /// The rest: document key, version and ordinal.
+        rest: &'a [u8],
+    },
 }
 
 impl<'a> KeyParts<'a> {
@@ -452,6 +536,10 @@ impl<'a> KeyParts<'a> {
                 Some((&level @ (1 | 2), end)) => Ok(KeyParts::Meta { level, end }),
                 _ => Err(KeyError("meta-range key without level 1 or 2")),
             },
+            DERIVED => {
+                let (index, rest) = take::<8>(rest)?;
+                Ok(KeyParts::Derived { index: u64::from_be_bytes(index), rest })
+            }
             _ => Err(KeyError("unknown key space")),
         }
     }

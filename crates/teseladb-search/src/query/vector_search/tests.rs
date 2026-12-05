@@ -407,3 +407,158 @@ fn checks_against_the_index() {
     assert_eq!(not_vector("v").0, "v must be indexed as \"vector\".");
     assert_eq!(not_search("ve").0, "Cannot execute $search over vectorSearch index 've'");
 }
+
+/// 026 T133 (FR-041): a search over passages. Each document is a key of one byte with `body`
+/// cut by `fixed` passages of 16 words and a filter field `g`.
+mod over_passages {
+    use teseladb_bson::Document;
+
+    use super::super::passages::ScoreMode;
+    use super::super::*;
+    use crate::embed_source::testing::{FakeSource, fake_vector};
+    use crate::vector_indexer::VectorIndexer;
+    use crate::vector_indexer::tests::AUTO_DIMS;
+    use crate::vector_indexer::tests::passages::fixed16;
+
+    /// 16 words `{prefix}0 … {prefix}15`, one passage.
+    fn block(prefix: &str) -> String {
+        (0..16).map(|i| format!("{prefix}{i}")).collect::<Vec<_>>().join(" ")
+    }
+
+    /// The index over `(id, group, text)`.
+    fn index(docs: &[(u8, &str, String)]) -> VectorIndexer {
+        let mut ix = VectorIndexer::new(fixed16());
+        let changes = docs.iter().map(|(id, g, text)| {
+            let doc = Document::new()
+                .with("_id", i32::from(*id))
+                .with("g", *g)
+                .with("body", text.as_str());
+            (vec![*id], Some(doc))
+        });
+        ix.apply_with(changes, &mut FakeSource::new(64));
+        ix
+    }
+
+    /// A query with the vector of `text`, changed by `edit`.
+    fn query(text: &str, edit: impl FnOnce(&mut Document)) -> VectorQuery {
+        let mut d = Document::new()
+            .with("index", "ve")
+            .with("path", "body")
+            .with("query", Document::new().with("text", text))
+            .with("exact", true)
+            .with("limit", 10);
+        edit(&mut d);
+        let mut q = VectorQuery::parse(&d).expect("valid");
+        q.vector = fake_vector(text, AUTO_DIMS as usize);
+        q
+    }
+
+    fn approximate(d: &mut Document, candidates: i32, limit: i32) {
+        d.remove("exact");
+        d.remove("limit");
+        d.push("numCandidates", candidates);
+        d.push("limit", limit);
+    }
+
+    fn score_mode(d: &mut Document, mode: &str) {
+        d.push("nestedOptions", Document::new().with("scoreMode", mode));
+    }
+
+    /// `(id, score)` of what `q` finds.
+    fn found(ix: &VectorIndexer, q: &VectorQuery) -> Vec<(u8, f32)> {
+        ix.search(q).expect("runs").iter().map(|f| (f.key[0], f.score)).collect()
+    }
+
+    /// Document 1: a passage of `x` words and one of `y` words; document 2: `z` words; document
+    /// 3: the `y` passage alone.
+    fn three() -> VectorIndexer {
+        let two = format!("{} {}", block("x"), block("y"));
+        index(&[(1, "a", two), (2, "b", block("z")), (3, "a", block("y"))])
+    }
+
+    #[test]
+    fn two_passages_of_one_document_give_one_result() {
+        let ix = three();
+        for q in [query(&block("x"), |_| {}), query(&block("x"), |d| approximate(d, 10, 10))] {
+            let got = found(&ix, &q);
+            assert_eq!(got.iter().filter(|(id, _)| *id == 1).count(), 1, "{got:?}");
+            assert_eq!(got.first(), Some(&(1, 1.0)));
+            assert_eq!(got.len(), 3, "{got:?}");
+        }
+        // The best passage also when it is not the first one.
+        let got = found(&ix, &query(&block("y"), |_| {}));
+        assert_eq!(got.iter().filter(|(_, s)| *s == 1.0).count(), 2, "{got:?}");
+    }
+
+    #[test]
+    fn score_mode_takes_the_best_passage_or_the_mean() {
+        let ix = three();
+        let x = block("x");
+        let max = found(&ix, &query(&x, |d| score_mode(d, "max")));
+        assert_eq!(max, found(&ix, &query(&x, |_| {})), "max is the default");
+        let avg = found(&ix, &query(&x, |d| score_mode(d, "avg")));
+        let of = |got: &[(u8, f32)], id: u8| got.iter().find(|(i, _)| *i == id).expect("found").1;
+        // Document 3 is document 1's `y` passage alone: its score is that passage's.
+        let mean = (1.0 + of(&avg, 3)) / 2.0;
+        assert!((of(&avg, 1) - mean).abs() < 1e-6, "{avg:?}");
+        assert_eq!((of(&max, 1), of(&avg, 2)), (1.0, of(&max, 2)));
+        // With the mean, document 1 is no longer first for `y`: document 3 scores 1.
+        let avg_y = found(&ix, &query(&block("y"), |d| score_mode(d, "avg")));
+        assert_eq!(avg_y.first(), Some(&(3, 1.0)), "{avg_y:?}");
+    }
+
+    #[test]
+    fn num_candidates_and_limit_count_documents() {
+        // Ten documents of three equal passages each, ever farther from the query.
+        let docs: Vec<(u8, &str, String)> = (0..10u8)
+            .map(|i| {
+                let one = format!("{} {}", block("q"), "far ".repeat(usize::from(i)));
+                let words: Vec<&str> = one.split_whitespace().take(16).collect();
+                let text = [words.join(" "), words.join(" "), words.join(" ")].join(" ");
+                (i, "a", text)
+            })
+            .collect();
+        let ix = index(&docs);
+        let q = |c, l| query(&block("q"), |d| approximate(d, c, l));
+        let got = found(&ix, &q(4, 4));
+        assert_eq!(got.len(), 4, "four documents, not four passages: {got:?}");
+        let ids: std::collections::BTreeSet<u8> = got.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids.len(), 4, "{got:?}");
+        assert_eq!(found(&ix, &q(6, 3)).len(), 3);
+        assert_eq!(found(&ix, &query(&block("q"), |d| super::set(d, "limit", 5))).len(), 5);
+    }
+
+    #[test]
+    fn a_prefilter_reads_the_fields_of_the_document() {
+        let ix = three();
+        let a = Document::new().with("g", "a");
+        let got = found(&ix, &query(&block("y"), |d| d.push("filter", a)));
+        let ids: Vec<u8> = got.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids.len(), 2, "{got:?}");
+        assert!(ids.contains(&1) && ids.contains(&3), "{got:?}");
+    }
+
+    #[test]
+    fn nested_options_are_read() {
+        let base = || query(&block("x"), |_| {});
+        assert_eq!(base().score_mode, ScoreMode::Max);
+        assert_eq!(query(&block("x"), |d| score_mode(d, "avg")).score_mode, ScoreMode::Avg);
+        let parse = |edit: &dyn Fn(&mut Document)| {
+            let mut d = Document::new()
+                .with("index", "ve")
+                .with("path", "body")
+                .with("query", "gato")
+                .with("exact", true)
+                .with("limit", 10);
+            edit(&mut d);
+            VectorQuery::parse(&d).map(|q| q.score_mode).map_err(|e| e.0)
+        };
+        let bad = parse(&|d| score_mode(d, "sum")).expect_err("refused");
+        assert!(bad.contains("nestedOptions.scoreMode"), "{bad}");
+        let other = parse(&|d| d.push("nestedOptions", Document::new().with("x", 1)));
+        assert!(other.expect_err("refused").contains("nestedOptions"));
+        let shape = parse(&|d| d.push("nestedOptions", 5)).expect_err("refused");
+        assert!(shape.contains("nestedOptions"), "{shape}");
+        assert_eq!(parse(&|d| d.push("nestedOptions", Document::new())), Ok(ScoreMode::Max));
+    }
+}

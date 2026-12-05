@@ -973,6 +973,9 @@ pub struct RestoredSecurity {
     /// The models of the catalog of embedding models (026 FR-018), whose pins the search indexes of the backup
     /// carry; their weights are in the system collection the ranges' files copy. Empty in a backup made before them.
     pub models: Vec<crate::embedding_models::ModelEntry>,
+    /// The embedding providers of every tenant with their keys sealed with the cluster's archive keys (026 FR-018),
+    /// never in clear. Empty in a backup made before them.
+    pub providers: crate::embedding_providers::EmbeddingProviders,
 }
 
 /// Prefix of the Group 0 settings that hold the cluster parameters (`setClusterParameter`).
@@ -1048,9 +1051,14 @@ pub fn encode_restore(
         // written even empty: the stored tables name their dictionary, and a restore that kept
         // the documents without it would make a new one under another identifier.
         // The cluster parameters after the dictionaries, which are then written even empty.
-        // The models of the catalog of embedding models and the pins of the search indexes last
+        // The models of the catalog of embedding models and the pins of the search indexes
         // (026 FR-018), after the parameters, which are then written even empty.
-        let models = !s.models.is_empty() || indexes.search.values().any(|x| !x.models.is_empty());
+        // The embedding providers with their keys sealed last, after the models, which are then
+        // written even empty.
+        let providers = !s.providers.is_empty();
+        let models = !s.models.is_empty()
+            || indexes.search.values().any(|x| !x.models.is_empty())
+            || providers;
         let parameters = !s.parameters.is_empty() || models;
         let fields = !catalog.fields.is_empty() || parameters;
         let keys = !s.archive_keys.is_empty() || fields;
@@ -1079,6 +1087,9 @@ pub fn encode_restore(
             for m in &s.models {
                 crate::embedding_models::put_entry(e, m);
             }
+        }
+        if providers {
+            s.providers.encode(e);
         }
     }
 }
@@ -1124,6 +1135,11 @@ pub fn decode_restore(
             models.push(crate::embedding_models::get_entry(d)?);
         }
     }
-    let security = RestoredSecurity { tenants, security, archive_keys, parameters, models };
+    let providers = match d.remaining() {
+        0 => crate::embedding_providers::EmbeddingProviders::default(),
+        _ => crate::embedding_providers::EmbeddingProviders::decode(d)?,
+    };
+    let security =
+        RestoredSecurity { tenants, security, archive_keys, parameters, models, providers };
     Ok((catalog, indexes, Some(security)))
 }

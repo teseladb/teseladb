@@ -29,7 +29,7 @@ use teseladb_search::embed_source::{EmbedJob, EmbedSource, Progress};
 use teseladb_search::index::MemIndex;
 use teseladb_search::indexer::{Found, Indexer, SegmentFile};
 use teseladb_search::query::search::SearchError;
-use teseladb_search::query::vector_search::{self, QueryText, VectorQuery};
+use teseladb_search::query::vector_search::{self, QueryText, VectorQuery, passages};
 use teseladb_search::vector_indexer::VectorIndexer;
 
 use super::query::documents_of;
@@ -216,6 +216,10 @@ impl EmbedJob for BoxedJob<'_> {
     fn clipped(&self) -> bool {
         self.0.clipped()
     }
+
+    fn count_tokens(&mut self, text: &str) -> usize {
+        self.0.count_tokens(text)
+    }
 }
 
 /// The [`EmbedSource`] the indexer takes from the [`DocumentEmbedder`] a backend gives.
@@ -231,6 +235,14 @@ impl<'m> EmbedSource for Embedder<'_, 'm> {
     fn step_tokens(&self) -> u32 {
         self.0.step_tokens()
     }
+
+    fn passage_cap(&self) -> Option<u64> {
+        self.0.passage_cap()
+    }
+
+    fn spent(&mut self, tokens: u64) {
+        self.0.spent(tokens);
+    }
 }
 
 /// The segments of one index as this node built them.
@@ -238,6 +250,8 @@ impl<'m> EmbedSource for Embedder<'_, 'm> {
 pub struct Built {
     /// The collection.
     collection: u32,
+    /// The collection's tenant, whose limits of the embeddings its batches keep to (026 FR-071).
+    tenant: u32,
     /// The index's name.
     name: String,
     /// The definition version they serve.
@@ -363,6 +377,10 @@ pub struct SearchIndexes {
     background: bool,
     /// The definition each index the builder is filling for the first time will serve.
     building: BTreeMap<[u8; 12], Served>,
+    /// The segments of a build whose pass ended before it did (its time ran out, a range had no
+    /// leader): the next pass goes on from their mark instead of reading and embedding every
+    /// document again (026 FR-032).
+    unfinished: BTreeMap<[u8; 12], Built>,
     /// The indexes whose segments a query holds now, with what they serve: they are still
     /// served, so the builder does not build them again and the listing keeps their status.
     borrowed: BTreeMap<[u8; 12], Served>,
@@ -460,6 +478,7 @@ impl SearchIndexes {
     /// Forgets index `id` (dropped), and its file.
     pub fn forget(&mut self, id: &[u8; 12]) -> Result<(), String> {
         self.building.remove(id);
+        self.unfinished.remove(id);
         self.built.remove(id);
         self.failed.remove(id);
         self.received.remove(id);
@@ -554,17 +573,38 @@ impl SearchIndexes {
         true
     }
 
-    /// The segment files a snapshot of a range over `intervals` carries with its SST files
-    /// (FR-013), each as [`Shipped::encode`] makes it: those of every index this node built
-    /// with a segment over one of the intervals. An empty end has no bound.
+    /// The segment files in memory that a snapshot of a range over `intervals` carries with its
+    /// SST files (FR-013, 026 FR-035), each as [`Shipped::encode`] makes it: those of every index
+    /// this node built, and those it received and serves no version of yet, with a segment over
+    /// one of the intervals. An empty end has no bound. The files of the indexes not in memory
+    /// come from the store ([`SearchIndexes::stored_over`]).
     pub fn ship_over(&self, intervals: &[(Vec<u8>, Vec<u8>)]) -> Vec<Vec<u8>> {
-        let overlaps = |f: &SegmentFile| {
-            intervals.iter().any(|(start, end)| {
-                (f.end.is_empty() || *start < f.end) && (end.is_empty() || f.start < *end)
-            })
-        };
-        let shipped = self.built.keys().filter_map(|id| Some((id, self.ship(id)?)));
-        shipped.filter(|(_, s)| s.files.iter().any(overlaps)).map(|(id, s)| s.encode(id)).collect()
+        let built = self.built.iter().filter_map(|(id, b)| Some((id, b.shipped()?)));
+        let mut files: Vec<Vec<u8>> =
+            built.filter(|(_, s)| over(intervals, &s.files)).map(|(id, s)| s.encode(id)).collect();
+        let received = self
+            .received
+            .iter()
+            .filter(|(id, s)| !self.built.contains_key(*id) && over(intervals, &s.files));
+        files.extend(received.map(|(id, s)| s.encode(id)));
+        files
+    }
+
+    /// The segment files a snapshot of a range over `intervals` takes from the node's store (026
+    /// FR-035): those of the indexes whose segments are not in memory now, written out to keep
+    /// within the memory part (012 FR-013) or held by an operation, whose file holds them as they
+    /// were last written, whole at the mark it covers. `None` without a store or such an index.
+    pub fn stored_over(&self, intervals: &[(Vec<u8>, Vec<u8>)]) -> Option<StoredSegments> {
+        let store = self.store.as_ref()?;
+        let elsewhere =
+            |id: &&[u8; 12]| !self.built.contains_key(*id) && !self.received.contains_key(*id);
+        let ids: std::collections::BTreeSet<[u8; 12]> =
+            self.out.keys().chain(self.borrowed.keys()).filter(elsewhere).copied().collect();
+        (!ids.is_empty()).then(|| StoredSegments {
+            store: std::sync::Arc::clone(store),
+            ids: ids.into_iter().collect(),
+            intervals: intervals.to_vec(),
+        })
     }
 
     /// Writes the segments of index `id` to the store, replacing its previous file.
@@ -587,6 +627,38 @@ impl SearchIndexes {
         self.built.remove(&id);
         self.received.insert(id, shipped);
     }
+}
+
+/// The segment files of a range snapshot that wait in the node's store (026 FR-035, 011 FR-013): the caller reads
+/// them with [`StoredSegments::read`] without the lock of the node's sessions, since a read may wait for the disk.
+#[derive(Clone, Debug)]
+pub struct StoredSegments {
+    store: std::sync::Arc<dyn SegmentStore>,
+    ids: Vec<[u8; 12]>,
+    intervals: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl StoredSegments {
+    /// The files of the indexes with a segment over the snapshot's intervals, each as
+    /// [`Shipped::encode`] made it. A file gone meanwhile (its index dropped) or that cannot be
+    /// read is left out: the node that receives the range builds that index from the documents.
+    pub fn read(&self) -> Vec<Vec<u8>> {
+        let carried = |id: &[u8; 12]| {
+            let bytes = self.store.get(id).ok()??;
+            let (got, shipped) = Shipped::decode(&bytes).ok()?;
+            (got == *id && over(&self.intervals, &shipped.files)).then_some(bytes)
+        };
+        self.ids.iter().filter_map(carried).collect()
+    }
+}
+
+/// Whether one of `files` has keys in one of `intervals`; an empty end has no bound.
+fn over(intervals: &[(Vec<u8>, Vec<u8>)], files: &[SegmentFile]) -> bool {
+    files.iter().any(|f| {
+        intervals.iter().any(|(start, end)| {
+            (f.end.is_empty() || *start < f.end) && (end.is_empty() || f.start < *end)
+        })
+    })
 }
 
 impl Shipped {
@@ -752,8 +824,16 @@ pub fn build_index<B: Backend + ?Sized>(
     coll: &CollectionEntry,
     entry: &SearchIndexEntry,
 ) -> Result<(), CommandError> {
-    let received = lock(shared).search.received.remove(&entry.id);
-    let mut built = fresh(coll, entry, received)?;
+    let (unfinished, received) = {
+        let mut indexes = lock(shared);
+        let unfinished = indexes.search.unfinished.remove(&entry.id);
+        (unfinished, indexes.search.received.remove(&entry.id))
+    };
+    // A file that came after the unfinished build (a range's snapshot) is newer than it.
+    let mut built = match (unfinished, received) {
+        (Some(b), None) if b.version == entry.version => b,
+        (_, received) => fresh(coll, entry, received)?,
+    };
     let serving = Served {
         version: built.version,
         defined_ms: built.defined_ms,
@@ -895,6 +975,7 @@ fn fresh(
     let embeds = !indexer.embed_models().is_empty();
     Ok(Built {
         collection: coll.id,
+        tenant: coll.tenant,
         name: entry.name.clone(),
         version: entry.version,
         defined_ms: entry.defined_ms,
@@ -917,6 +998,9 @@ fn fail(shared: &Shared, entry: &SearchIndexEntry, mut built: Built, e: &Command
     // What it embedded before the failure counts too.
     lock(shared).search.note_embedding(entry.id, &mut built);
     if e.code != UNKNOWN_ERROR {
+        // The pass ended before the build (its time ran out, a range had no leader): the next
+        // one goes on from what this one applied. Its segments are whole up to their mark.
+        lock(shared).search.unfinished.insert(entry.id, built);
         return;
     }
     let failed = Served {
@@ -1066,7 +1150,7 @@ fn apply_changes<B: Backend + ?Sized>(
         // with the tables of the models the index pins; nothing goes to the log.
         let indexer = &mut built.indexer;
         let mut batch = Some(newest);
-        backend.embed_documents(&built.pins, &mut |embedder| {
+        backend.embed_documents(built.tenant, &built.pins, &mut |embedder| {
             let newest = batch.take().unwrap_or_default();
             match embedder {
                 Some(e) => indexer.apply_with(newest, &mut Embedder(e)),
@@ -1667,6 +1751,11 @@ fn scored(found: Vec<Found>, name: &str) -> Vec<Scored> {
             if let Some(h) = f.highlights {
                 meta.insert(HIGHLIGHTS.to_owned(), h);
             }
+            // The best passage, its text read from the document as the query reads it (026 FR-041).
+            if let Some(p) = &f.passage {
+                let passage = Value::Document(passages::passage_meta(&f.doc, p));
+                meta.insert(passages::VECTOR_SEARCH_PASSAGE.to_owned(), passage);
+            }
             Scored { doc: f.doc, meta }
         })
         .collect()
@@ -1750,6 +1839,7 @@ mod tests {
         let def = VectorDefinition::parse(&raw).expect("valid");
         Built {
             collection: 1,
+            tenant: 0,
             name: "plain".to_owned(),
             version,
             defined_ms: 0,
@@ -1825,6 +1915,15 @@ mod tests {
     /// The segments of an index named `semantic` with an `autoEmbed` field over `body` of the static model, over
     /// collection 1.
     fn auto_built() -> Built {
+        Built {
+            name: "semantic".to_owned(),
+            indexer: Segments::Vector(VectorIndexer::new(auto_definition())),
+            ..built(0)
+        }
+    }
+
+    /// The definition of [`auto_built`]'s index.
+    fn auto_definition() -> VectorDefinition {
         use teseladb_search::definition::{
             CatalogModel, EmbedContext, MODALITY_TEXT, ModelKind, ModelLevel, ModelState,
             TYPE_AUTO_EMBED,
@@ -1847,12 +1946,58 @@ mod tests {
         }];
         let ctx = EmbedContext { models: &models, ..EmbedContext::NONE };
         let raw = Document::new().with("fields", Value::Array(vec![Value::Document(auto)]));
-        let def = VectorDefinition::parse_with(&raw, &ctx).expect("valid");
-        Built {
-            name: "semantic".to_owned(),
-            indexer: Segments::Vector(VectorIndexer::new(def)),
-            ..built(0)
+        VectorDefinition::parse_with(&raw, &ctx).expect("valid")
+    }
+
+    /// Segment files kept in memory, as the server keeps them in `<dbpath>/search`.
+    #[derive(Debug, Default)]
+    struct Files(std::sync::Mutex<BTreeMap<[u8; 12], Vec<u8>>>);
+
+    impl SegmentStore for Files {
+        fn put(&self, id: &[u8; 12], bytes: &[u8]) -> Result<(), String> {
+            self.0.lock().expect("files").insert(*id, bytes.to_vec());
+            Ok(())
         }
+        fn get(&self, id: &[u8; 12]) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.0.lock().expect("files").get(id).cloned())
+        }
+        fn remove(&self, id: &[u8; 12]) -> Result<(), String> {
+            self.0.lock().expect("files").remove(id);
+            Ok(())
+        }
+    }
+
+    /// 026 FR-035: a range snapshot taken while a query holds the segments of an index with automatic embedding
+    /// fields carries the index's file from the node's store, whole at the mark it was written at; the node that
+    /// receives it loads the vectors without embedding any text. Once the query gives the segments back they travel
+    /// from memory again.
+    #[test]
+    fn a_snapshot_carries_the_file_of_an_index_a_query_holds() {
+        let shared = Shared::default();
+        lock(&shared).search.set_store(std::sync::Arc::new(Files::default()));
+        let id = [8; 12];
+        let mut b = Built { embeds: true, ..auto_built() };
+        embed_into(&mut b, &[(1, "gato negro"), (2, "perro")]);
+        give_back(&shared, id, b, true).expect("given back and written");
+        let all = [(Vec::new(), Vec::new())];
+        let written = lock(&shared).search.ship_over(&all);
+        assert_eq!(written.len(), 1);
+
+        let held = take(&shared, &id).expect("free").expect("built");
+        assert!(lock(&shared).search.ship_over(&all).is_empty(), "not in memory");
+        let stored = lock(&shared).search.stored_over(&all).expect("held, with a file");
+        assert_eq!(stored.read(), written, "the file as it was written");
+
+        let (got, shipped) = Shipped::decode(&written[0]).expect("a segment file");
+        assert_eq!(got, id);
+        let mut loaded =
+            Segments::Vector(VectorIndexer::load(auto_definition(), &shipped.files).expect("load"));
+        assert_eq!(loaded.passages_indexed(), 2);
+        assert_eq!(loaded.take_tally().passages, 0, "the vectors came with the file");
+
+        give_back(&shared, id, held, false).expect("given back");
+        assert!(lock(&shared).search.stored_over(&all).is_none());
+        assert_eq!(lock(&shared).search.ship_over(&all), written);
     }
 
     fn embed_into(built: &mut Built, texts: &[(u8, &str)]) {
@@ -1885,8 +2030,8 @@ mod tests {
             tally: teseladb_search::embed_source::EmbedTally {
                 tokens: 3,
                 passages: 2,
-                texts_clipped: 0,
                 documents_failed: 1,
+                ..teseladb_search::embed_source::EmbedTally::default()
             },
             passages_indexed: 2,
             lag_ms: 1_500,
