@@ -207,6 +207,14 @@ pub fn render(out: &mut String, cores: usize, indexes: &[EmbedIndexSeries]) {
     }
 }
 
+/// The four labels that name the index of `s`: `tenant`, `db`, `coll` and `index`, escaped.
+fn index_labels(s: &EmbedIndexSeries) -> String {
+    use crate::sql::metrics::escape;
+    let (tenant, db, coll, index) =
+        (escape(&s.tenant), escape(&s.db), escape(&s.coll), escape(&s.index));
+    format!("tenant=\"{tenant}\",db=\"{db}\",coll=\"{coll}\",index=\"{index}\"")
+}
+
 /// The series of each index, at most [`crate::archive_metrics::MOST_COLLECTIONS`] of them, the most behind first.
 #[expect(
     clippy::cast_precision_loss,
@@ -215,20 +223,10 @@ pub fn render(out: &mut String, cores: usize, indexes: &[EmbedIndexSeries]) {
 fn index_series(out: &mut String, indexes: &[EmbedIndexSeries]) {
     let mut named: Vec<&EmbedIndexSeries> = indexes.iter().collect();
     named.sort_by(|a, b| {
-        b.metrics
-            .lag_ms
-            .cmp(&a.metrics.lag_ms)
-            .then_with(|| (&a.ns, &a.index).cmp(&(&b.ns, &b.index)))
+        b.metrics.lag_ms.cmp(&a.metrics.lag_ms).then_with(|| index_labels(a).cmp(&index_labels(b)))
     });
     named.truncate(crate::archive_metrics::MOST_COLLECTIONS);
-    let labels: Vec<String> = named
-        .iter()
-        .map(|s| {
-            let (ns, index) =
-                (crate::sql::metrics::escape(&s.ns), crate::sql::metrics::escape(&s.index));
-            format!("ns=\"{ns}\",index=\"{index}\"")
-        })
-        .collect();
+    let labels: Vec<String> = named.iter().map(|s| index_labels(s)).collect();
     let name = "teseladb_embed_lag_seconds";
     let _ = writeln!(out, "# HELP {name} How far behind its writes the embedding of the index is.");
     let _ = writeln!(out, "# TYPE {name} gauge");
@@ -269,8 +267,11 @@ mod tests {
     use teseladb_range::metrics::EmbedIndexMetrics;
 
     fn index(ns: &str, name: &str, level: ModelLevel, lag_ms: u64) -> EmbedIndexSeries {
+        let (db, coll) = ns.split_once('.').expect("db.coll");
         EmbedIndexSeries {
-            ns: ns.to_owned(),
+            tenant: "acme".to_owned(),
+            db: db.to_owned(),
+            coll: coll.to_owned(),
             index: name.to_owned(),
             level,
             metrics: EmbedIndexMetrics {
@@ -330,7 +331,7 @@ mod tests {
     #[test]
     fn each_index_has_its_lag_in_seconds_and_its_counts_by_level() {
         let out = rendered(1, &[index("app.docs", "semantic", ModelLevel::Static, 1_500)]);
-        let labels = "ns=\"app.docs\",index=\"semantic\"";
+        let labels = "tenant=\"acme\",db=\"app\",coll=\"docs\",index=\"semantic\"";
         for line in [
             format!("teseladb_embed_lag_seconds{{{labels}}} 1.5"),
             format!("teseladb_embed_lag_documents{{{labels}}} 7"),
@@ -344,8 +345,21 @@ mod tests {
 
     #[test]
     fn the_labels_of_an_index_are_escaped() {
-        let out = rendered(1, &[index("a\"b.c\\d", "x\ny", ModelLevel::Provider, 0)]);
-        let line = "teseladb_embed_lag_documents{ns=\"a\\\"b.c\\\\d\",index=\"x\\ny\"} 7";
+        let mut odd = index("a\"b.c\\d", "x\ny", ModelLevel::Provider, 0);
+        odd.tenant = "t\"1".to_owned();
+        let out = rendered(1, &[odd]);
+        let labels = "tenant=\"t\\\"1\",db=\"a\\\"b\",coll=\"c\\\\d\",index=\"x\\ny\"";
+        let line = format!("teseladb_embed_lag_documents{{{labels}}} 7");
+        assert!(out.lines().any(|l| l == line), "{line} in {out}");
+    }
+
+    /// The default tenant has no name: its indexes carry the label `tenant` empty.
+    #[test]
+    fn an_index_of_the_default_tenant_has_an_empty_tenant() {
+        let mut own = index("app.docs", "semantic", ModelLevel::Static, 0);
+        own.tenant = String::new();
+        let out = rendered(1, &[own]);
+        let line = "teseladb_embed_tokens_total{tenant=\"\",db=\"app\",coll=\"docs\",index=\"semantic\",level=\"1\"} 1200";
         assert!(out.lines().any(|l| l == line), "{line} in {out}");
     }
 

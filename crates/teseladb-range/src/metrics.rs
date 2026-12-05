@@ -62,11 +62,17 @@ impl EmbedIndexMetrics {
     }
 }
 
-/// The embedding metrics of one index of one range, with the labels of its series.
+/// The embedding metrics of one index of one range, with the labels of its series
+/// (`contracts/options-metrics.md` of 026).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmbedIndexSeries {
-    /// The namespace of the index's collection, `db.collection`.
-    pub ns: String,
+    /// The name of the collection's tenant, as the `teseladb_tenant_*` series name it (007
+    /// FR-033); empty for the default tenant, which has none.
+    pub tenant: String,
+    /// The collection's database, without the tenant's prefix.
+    pub db: String,
+    /// The collection.
+    pub coll: String,
     /// The index's name.
     pub index: String,
     /// The level of the model the index pins.
@@ -88,13 +94,21 @@ pub fn level_label(level: ModelLevel) -> &'static str {
 /// The series of every range of the node, one per index and level, in the order of their labels.
 #[must_use]
 pub fn by_index(series: impl IntoIterator<Item = EmbedIndexSeries>) -> Vec<EmbedIndexSeries> {
-    let mut all: BTreeMap<(String, String, ModelLevel), EmbedIndexMetrics> = BTreeMap::new();
+    type Labels = (String, String, String, String, ModelLevel);
+    let mut all: BTreeMap<Labels, EmbedIndexMetrics> = BTreeMap::new();
     for s in series {
-        let slot = all.entry((s.ns, s.index, s.level)).or_default();
+        let slot = all.entry((s.tenant, s.db, s.coll, s.index, s.level)).or_default();
         *slot = slot.merge(s.metrics);
     }
     all.into_iter()
-        .map(|((ns, index, level), metrics)| EmbedIndexSeries { ns, index, level, metrics })
+        .map(|((tenant, db, coll, index, level), metrics)| EmbedIndexSeries {
+            tenant,
+            db,
+            coll,
+            index,
+            level,
+            metrics,
+        })
         .collect()
 }
 
@@ -104,7 +118,9 @@ mod tests {
 
     fn series(index: &str, level: ModelLevel, lag_ms: u64, n: u64) -> EmbedIndexSeries {
         EmbedIndexSeries {
-            ns: "app.docs".to_owned(),
+            tenant: "acme".to_owned(),
+            db: "app".to_owned(),
+            coll: "docs".to_owned(),
             index: index.to_owned(),
             level,
             metrics: EmbedIndexMetrics {
@@ -137,6 +153,21 @@ mod tests {
                 texts_clipped: 3
             }
         );
+    }
+
+    /// An index of the same name in another tenant, database or collection is another series.
+    #[test]
+    fn indexes_of_the_same_name_elsewhere_stay_apart() {
+        let other_tenant =
+            EmbedIndexSeries { tenant: "beta".to_owned(), ..series("a", ModelLevel::Static, 1, 1) };
+        let other_db =
+            EmbedIndexSeries { db: "app2".to_owned(), ..series("a", ModelLevel::Static, 1, 1) };
+        let other_coll =
+            EmbedIndexSeries { coll: "notes".to_owned(), ..series("a", ModelLevel::Static, 1, 1) };
+        let all =
+            by_index([series("a", ModelLevel::Static, 1, 1), other_tenant, other_db, other_coll]);
+        assert_eq!(all.len(), 4, "{all:?}");
+        assert!(all.iter().all(|s| s.metrics.tokens == 10), "{all:?}");
     }
 
     #[test]
