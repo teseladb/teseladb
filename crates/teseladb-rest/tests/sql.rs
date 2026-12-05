@@ -326,6 +326,31 @@ fn a_statement_error_is_a_problem_with_its_sqlstate() {
     assert_eq!(post(&mut f, r#"{"sql":"SELECT 1","maxTimeMS":1}"#).status, 504);
 }
 
+/// 026 FR-061, FR-107: a statement with the vector functions and a vector parameter (an array of numbers or a BSON
+/// vector) is the `sql` command as it is, run with the request's credential, so it takes the command's privileges: the
+/// node's `Unauthorized` for a collection the credential cannot `find` is the route's 403.
+#[test]
+fn a_vector_statement_takes_the_privileges_of_the_command() {
+    let mut f = Fake::default();
+    let statement = "SELECT _id FROM docs ORDER BY vec_l2_distance(emb, $1) LIMIT 3";
+    let bson_vector = r#"{"$binary":{"base64":"JwAAAIA/AAAAQA==","subType":"09"}}"#;
+    for parameter in ["[1, 2]", bson_vector] {
+        f.replies
+            .push(doc(r#"{"ok":0,"code":13,"codeName":"Unauthorized","errmsg":"not authorized"}"#));
+        let body =
+            format!(r#"{{"sql":"{statement}","parameters":[{parameter}],"database":"shop"}}"#);
+        let r = post(&mut f, &body);
+        assert_eq!(r.status, 403, "{parameter}");
+        let expected = doc(&format!(r#"{{"sql":"{statement}","parameters":[{parameter}]}}"#));
+        assert_eq!(f.ran.last(), Some(&("shop".to_owned(), expected)), "{parameter}");
+    }
+    let search = "SELECT _id, score FROM vector_search('docs', 'vi', '[1, 2]', 3)";
+    f.replies
+        .push(doc(r#"{"ok":0,"code":13,"codeName":"Unauthorized","errmsg":"not authorized"}"#));
+    let r = post(&mut f, &format!(r#"{{"sql":"{search}","database":"shop"}}"#));
+    assert_eq!(r.status, 403);
+}
+
 #[test]
 fn with_sql_disabled_the_route_answers_59() {
     let mut f = Fake::default();

@@ -10,6 +10,8 @@ mod common;
 #[cfg(target_os = "linux")]
 #[path = "common/procs.rs"]
 mod procs;
+#[cfg(target_os = "linux")]
+mod secured;
 
 #[cfg(target_os = "linux")]
 use common::{Client, READY, batch, config, ok, until};
@@ -47,8 +49,12 @@ fn main() {
                 "a_vector_goes_out_as_a_bson_vector_and_comes_in_as_each_protocol_sends_it",
                 a_vector_goes_out_as_a_bson_vector_and_comes_in_as_each_protocol_sends_it,
             ),
+            (
+                "reading_or_searching_a_vector_by_sql_needs_find_on_its_collection",
+                reading_or_searching_a_vector_by_sql_needs_find_on_its_collection,
+            ),
         ],
-        &[("node", |a| config(a.join.clone()))],
+        &[("node", |a| config(a.join.clone())), ("secured", |a| secured::config(a.join.clone()))],
     );
 }
 
@@ -640,6 +646,121 @@ fn a_vector_goes_out_as_a_bson_vector_and_comes_in_as_each_protocol_sends_it() {
         })
         .collect();
     assert_eq!(types, vec![format!("VECTOR({DIMS})")], "{r:?}");
+    node.stop();
+}
+
+/// The code of a reply that failed.
+#[cfg(target_os = "linux")]
+fn code(r: &Document) -> Option<i32> {
+    match r.get("code") {
+        Some(Value::Int32(c)) => Some(*c),
+        _ => None,
+    }
+}
+
+/// `Unauthorized`.
+#[cfg(target_os = "linux")]
+const UNAUTHORIZED: i32 = 13;
+
+/// 026 FR-061, FR-107 (T161): the vector functions and the search functions take the privileges of the `sql` command,
+/// the ones `POST /v1/sql` and the MCP `sql` tool run with: a user with `find` on the collection reads its vectors,
+/// orders by their distance and searches its index; one without it gets `Unauthorized` for each, also with only
+/// `find` on another collection or only writes on this one.
+#[cfg(target_os = "linux")]
+fn reading_or_searching_a_vector_by_sql_needs_find_on_its_collection() {
+    use secured::{PASSWORD, ROOT_PASSWORD, login};
+
+    let node = secured::secured(Vec::new());
+    let mut root = Client::new(&node);
+    assert!(ok(&login(&mut root, "root", ROOT_PASSWORD)));
+    until("the SQL gates of the node", || ok(&run(&mut root, "SELECT 1", 6)).then_some(()));
+    let rows: Vec<Value> = (0..3).map(|i| row(i, &vector(i as u64))).collect();
+    let r = root.run(DB, Document::new().with("insert", TABLE).with("documents", rows));
+    assert!(ok(&r), "{r:?}");
+    let r = root.run(
+        DB,
+        Document::new().with("insert", "other").with("documents", vec![row(9, &vector(9))]),
+    );
+    assert!(ok(&r), "{r:?}");
+    let emb = Document::new()
+        .with("type", "vector")
+        .with("path", "emb")
+        .with("numDimensions", i32::try_from(DIMS).expect("dims"))
+        .with("similarity", "euclidean");
+    let index = Document::new().with("name", INDEX).with("type", "vectorSearch").with(
+        "definition",
+        Document::new().with("fields", Value::Array(vec![Value::Document(emb)])),
+    );
+    let r = root.run(
+        DB,
+        Document::new()
+            .with("createSearchIndexes", TABLE)
+            .with("indexes", Value::Array(vec![Value::Document(index)])),
+    );
+    assert!(ok(&r), "{r:?}");
+    until("a queryable vector index", || {
+        let r = root.run(DB, Document::new().with("listSearchIndexes", TABLE));
+        let ready = batch(&r, "firstBatch").iter().any(|i| {
+            matches!(i, Value::Document(d) if d.get("queryable") == Some(&Value::Boolean(true)))
+        });
+        ready.then_some(())
+    });
+    let role = |name: &str, collection: &str, actions: &[&str]| {
+        let resource = Document::new().with("db", DB).with("collection", collection);
+        let actions = Value::Array(actions.iter().map(|a| Value::from(*a)).collect());
+        let privilege = Document::new().with("resource", resource).with("actions", actions);
+        Document::new()
+            .with("createRole", name)
+            .with("privileges", Value::Array(vec![Value::Document(privilege)]))
+            .with("roles", Value::Array(Vec::new()))
+    };
+    for (name, collection, actions) in [
+        ("readsVectors", TABLE, &["find"][..]),
+        ("readsOther", "other", &["find"][..]),
+        ("writesVectors", TABLE, &["insert", "update", "remove"][..]),
+    ] {
+        let r = root.run("admin", role(name, collection, actions));
+        assert!(ok(&r), "{name}: {r:?}");
+        let user = Document::new()
+            .with("createUser", format!("u-{name}"))
+            .with("pwd", PASSWORD)
+            .with(
+                "roles",
+                Value::Array(vec![Value::Document(
+                    Document::new().with("role", name).with("db", "admin"),
+                )]),
+            )
+            .with("mechanisms", Value::Array(vec![Value::from("SCRAM-SHA-256")]));
+        let r = root.run("admin", user);
+        assert!(ok(&r), "{name}: {r:?}");
+    }
+    let q = vector(3_333_333);
+    let statements = [
+        (format!("SELECT emb FROM {TABLE}"), Vec::new()),
+        (format!("SELECT vec_l2_distance(emb, $1) AS d FROM {TABLE}"), vec![bson_vector(&q)]),
+        (
+            format!("SELECT _id FROM {TABLE} ORDER BY vec_cosine_distance(emb, $1) LIMIT 2"),
+            vec![array(&q)],
+        ),
+        (
+            format!("SELECT _id FROM vector_search('{TABLE}', '{INDEX}', {}, 2)", literal(&q)),
+            Vec::new(),
+        ),
+    ];
+    for (name, reads) in [("readsVectors", true), ("readsOther", false), ("writesVectors", false)] {
+        let mut c = Client::new(&node);
+        let r = login(&mut c, &format!("u-{name}"), PASSWORD);
+        assert!(ok(&r), "{name}: {r:?}");
+        for (sql, parameters) in &statements {
+            let r = run_with(&mut c, sql, parameters.clone(), 6);
+            if reads {
+                assert!(ok(&r), "{name}: {sql}: {r:?}");
+                assert!(!batch(&r, "firstBatch").is_empty(), "{name}: {sql}: {r:?}");
+            } else {
+                assert_eq!(code(&r), Some(UNAUTHORIZED), "{name}: {sql}: {r:?}");
+            }
+        }
+    }
     node.stop();
 }
 
