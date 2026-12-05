@@ -5,7 +5,7 @@
 
 use teseladb_infer::tensor::Element;
 
-use crate::tests::support::{ExpectResult, OpTester};
+use crate::tests::support::{ExpectResult, OpTester, dims};
 
 // BatchNormTest.PositiveTestCase
 #[test]
@@ -1714,4 +1714,112 @@ fn test_batch_norm<T: Element>(
     }
     test.add_output::<T>(expected_output_shape, expected_output);
     test.run_as(expect_result, err_str);
+}
+
+// BatchNormTest.ForwardTrainingTestWithSavedOutputsOpset9
+#[test]
+fn forward_training_test_with_saved_outputs_opset9() {
+    let mut test = OpTester::with_opset("BatchNormalization", 9);
+    let epsilon: f32 = 1.0e-5;
+    let momentum: f32 = 0.1;
+    test.add_attribute_float("epsilon", epsilon);
+    test.add_attribute_float("momentum", momentum);
+    let input_output_dims: Vec<i64> = vec![2, 2, 2, 2];
+    let channel_dims: Vec<i64> = vec![2];
+    test.add_input::<f32>(
+        &dims(&input_output_dims),
+        &[
+            -0.2953, 0.118, 1.0973, -0.1931, -0.1999, -0.0237, 1.5181, 0.0076, -1.083, -1.5433,
+            0.4327, -0.9813, 0.7875, -0.408, -2.3144, 1.5493,
+        ],
+    );
+    test.add_input::<f32>(&dims(&channel_dims), &[1.0, 1.0]);
+    test.add_input::<f32>(&dims(&channel_dims), &[0.0, 0.0]);
+    test.add_input::<f32>(&dims(&channel_dims), &[1.0, 2.0]);
+    test.add_input::<f32>(&dims(&channel_dims), &[1.0, 2.0]);
+    test.add_output::<f32>(
+        &dims(&input_output_dims),
+        &[
+            0.0131, 0.521, 1.7244, 0.1387, -0.2708, -0.1191, 1.2089, -0.0922, -0.9548, -1.5203,
+            0.9077, -0.8298, 0.5796, -0.4501, -2.0921, 1.2358,
+        ],
+    );
+    test.add_output::<f32>(&dims(&channel_dims), &[-0.1754, 0.303106]);
+    test.add_output::<f32>(&dims(&channel_dims), &[0.696052, 1.41316]);
+    test.add_output::<f32>(&dims(&channel_dims), &[-0.306, 0.114562]);
+    test.add_output::<f32>(&dims(&channel_dims), &[1.2288, 0.861317]);
+    test.set_output_abs_err(0.0001f32 as f64);
+    test.run();
+}
+
+// BatchNormTest.ForwardTrainingTestOpset14
+#[test]
+fn forward_training_test_opset14() {
+    let mut test = OpTester::with_opset("BatchNormalization", 14);
+    let epsilon: f32 = 1.0e-5;
+    let momentum: f32 = 0.1;
+    let training_mode: i64 = 1;
+    test.add_attribute_float("epsilon", epsilon);
+    test.add_attribute_float("momentum", momentum);
+    test.add_attribute_int("training_mode", training_mode);
+    let input_output_dims: Vec<i64> = vec![2, 2, 2, 2];
+    let channel_dims: Vec<i64> = vec![2];
+    test.add_input::<f32>(
+        &dims(&input_output_dims),
+        &[
+            -0.2953, 0.118, 1.0973, -0.1931, -0.1999, -0.0237, 1.5181, 0.0076, -1.083, -1.5433,
+            0.4327, -0.9813, 0.7875, -0.408, -2.3144, 1.5493,
+        ],
+    );
+    test.add_input::<f32>(&dims(&channel_dims), &[1.0, 1.0]);
+    test.add_input::<f32>(&dims(&channel_dims), &[0.0, 0.0]);
+    test.add_input::<f32>(&dims(&channel_dims), &[1.0, 2.0]);
+    test.add_input::<f32>(&dims(&channel_dims), &[1.0, 2.0]);
+    test.add_output::<f32>(
+        &dims(&input_output_dims),
+        &[
+            0.0131, 0.521, 1.7244, 0.1387, -0.2708, -0.1191, 1.2089, -0.0922, -0.9548, -1.5203,
+            0.9077, -0.8298, 0.5796, -0.4501, -2.0921, 1.2358,
+        ],
+    );
+    test.add_output::<f32>(&dims(&channel_dims), &[-0.1754, 0.303106]);
+    test.add_output::<f32>(&dims(&channel_dims), &[0.696052, 1.41316]);
+    test.set_output_abs_err(0.0001f32 as f64);
+    test.run();
+}
+
+// BatchNormTest.ForwardTrainingTestOpset15
+#[test]
+fn forward_training_test_opset15() {
+    let mut test = OpTester::with_opset("BatchNormalization", 15);
+    let epsilon: f32 = 1.0e-5;
+    let momentum: f32 = 0.1;
+    let training_mode: i64 = 1;
+    test.add_attribute_float("epsilon", epsilon);
+    test.add_attribute_float("momentum", momentum);
+    test.add_attribute_int("training_mode", training_mode);
+    let input_output_dims: Vec<i64> = vec![2, 2, 2, 2];
+    let channel_dims: Vec<i64> = vec![2];
+    test.add_input::<f32>(
+        &dims(&input_output_dims),
+        &[
+            -0.2953, 0.118, 1.0973, -0.1931, -0.1999, -0.0237, 1.5181, 0.0076, -1.083, -1.5433,
+            0.4327, -0.9813, 0.7875, -0.408, -2.3144, 1.5493,
+        ],
+    );
+    test.add_input::<f32>(&dims(&channel_dims), &[1.0, 1.0]);
+    test.add_input::<f32>(&dims(&channel_dims), &[0.0, 0.0]);
+    test.add_input::<f32>(&dims(&channel_dims), &[1.0, 2.0]);
+    test.add_input::<f32>(&dims(&channel_dims), &[1.0, 2.0]);
+    test.add_output::<f32>(
+        &dims(&input_output_dims),
+        &[
+            0.0131, 0.521, 1.7244, 0.1387, -0.2708, -0.1191, 1.2089, -0.0922, -0.9548, -1.5203,
+            0.9077, -0.8298, 0.5796, -0.4501, -2.0921, 1.2358,
+        ],
+    );
+    test.add_output::<f32>(&dims(&channel_dims), &[-0.1754, 0.303106]);
+    test.add_output::<f32>(&dims(&channel_dims), &[0.696052, 1.41316]);
+    test.set_output_abs_err(0.0001f32 as f64);
+    test.run();
 }
