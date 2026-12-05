@@ -38,6 +38,10 @@ fn main() {
                 under_indexed_the_statement_reads_where_the_index_embedded,
             ),
             ("the_vector_file_passes_on_a_node", the_vector_file_passes_on_a_node),
+            (
+                "the_search_functions_give_the_rows_of_their_stages",
+                the_search_functions_give_the_rows_of_their_stages,
+            ),
         ],
         &[("node", |a| config(a.join.clone()))],
     );
@@ -87,10 +91,19 @@ fn array(v: &[f64]) -> Value {
 
 #[cfg(target_os = "linux")]
 fn row(id: i32, v: &[f64]) -> Value {
+    let colour = COLOURS[usize::try_from(id % CATEGORIES).expect("a category")];
     Value::Document(
-        Document::new().with("_id", id).with("emb", array(v)).with("cat", id % CATEGORIES),
+        Document::new()
+            .with("_id", id)
+            .with("emb", array(v))
+            .with("cat", id % CATEGORIES)
+            .with("t", format!("gato {colour} número {id}")),
     )
 }
+
+/// The words of the text of each category, which `text_search()` finds.
+#[cfg(target_os = "linux")]
+const COLOURS: [&str; 4] = ["rojo", "verde", "azul", "negro"];
 
 /// The SQL text of `v` as a `VECTOR(DIMS)`.
 #[cfg(target_os = "linux")]
@@ -369,6 +382,195 @@ fn the_vector_file_passes_on_a_node() {
             .collect())
     });
     assert!(failures.is_empty(), "{failures:#?}");
+    node.stop();
+}
+
+/// The `_id` and the `score` of every row of `reply`, in order.
+#[cfg(target_os = "linux")]
+fn scored(reply: &Document) -> Vec<(i64, f64)> {
+    assert!(ok(reply), "{reply:?}");
+    batch(reply, "firstBatch")
+        .iter()
+        .map(|row| {
+            let Value::Document(d) = row else { panic!("a row: {row:?}") };
+            let score = match d.get("score") {
+                Some(Value::Double(s)) => *s,
+                other => panic!("a score: {other:?}"),
+            };
+            (id_of(row), score)
+        })
+        .collect()
+}
+
+/// The reply of an aggregation of `TABLE` with `stages`.
+#[cfg(target_os = "linux")]
+fn aggregate(c: &mut Client, stages: Vec<Document>) -> Document {
+    let pipeline = stages.into_iter().map(Value::Document).collect();
+    c.run(
+        DB,
+        Document::new()
+            .with("aggregate", TABLE)
+            .with("pipeline", Value::Array(pipeline))
+            .with("cursor", Document::new()),
+    )
+}
+
+/// The `$project` that keeps `_id` and the score of the stage's metadata `meta` as `score`.
+#[cfg(target_os = "linux")]
+fn keep_score(meta: &str) -> Document {
+    let score = Document::new().with("$meta", meta);
+    Document::new().with("$project", Document::new().with("_id", 1).with("score", score))
+}
+
+/// The error message of `reply`.
+#[cfg(target_os = "linux")]
+fn errmsg(reply: &Document) -> String {
+    assert!(!ok(reply), "an error: {reply:?}");
+    match reply.get("errmsg") {
+        Some(Value::String(m)) => m.clone(),
+        _ => format!("{reply:?}"),
+    }
+}
+
+/// Whether two lists of rows have the same `_id` in the same order and scores within float rounding.
+#[cfg(target_os = "linux")]
+fn same_rows(a: &[(i64, f64)], b: &[(i64, f64)]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((x, s), (y, t))| x == y && (s - t).abs() <= 1e-6 * s.abs().max(1.0))
+}
+
+/// 026 FR-054, FR-055: `vector_search()`, `text_search()` and `hybrid_search()` give the rows of `$vectorSearch`, of
+/// `$search` and of their fusion, with the same scores, and their errors; their rows join the table by `_id`.
+#[cfg(target_os = "linux")]
+fn the_search_functions_give_the_rows_of_their_stages() {
+    let node = loaded();
+    let mut c = Client::new(&node);
+    let mappings = Document::new().with("mappings", Document::new().with("dynamic", true));
+    let text_index = Document::new().with("name", "ti").with("definition", mappings);
+    let r = c.run(
+        DB,
+        Document::new()
+            .with("createSearchIndexes", TABLE)
+            .with("indexes", Value::Array(vec![Value::Document(text_index)])),
+    );
+    assert!(ok(&r), "{r:?}");
+    until("two queryable search indexes", || {
+        let r = c.run(DB, Document::new().with("listSearchIndexes", TABLE));
+        let all = batch(&r, "firstBatch");
+        let ready = all.len() == 2
+            && all.iter().all(|i| {
+                matches!(i, Value::Document(d) if d.get("queryable") == Some(&Value::Boolean(true)))
+            });
+        ready.then_some(())
+    });
+    let q = vector(5_555_555);
+    let stage = |filter: Option<Document>, exact: bool| {
+        let mut spec = Document::new()
+            .with("index", INDEX)
+            .with("path", "emb")
+            .with("queryVector", array(&q))
+            .with("limit", i32::try_from(K).expect("k"));
+        spec = match exact {
+            true => spec.with("exact", true),
+            false => spec.with("numCandidates", i32::try_from(CANDIDATES).expect("candidates")),
+        };
+        if let Some(filter) = filter {
+            spec = spec.with("filter", filter);
+        }
+        vec![Document::new().with("$vectorSearch", spec), keep_score("vectorSearchScore")]
+    };
+    // A vector, with the candidates of the stage.
+    let sql =
+        format!("SELECT _id, score FROM vector_search('{TABLE}', '{INDEX}', {}, {K})", literal(&q));
+    let found = scored(&run(&mut c, &sql, 4));
+    let by_stage = scored(&aggregate(&mut c, stage(None, false)));
+    assert_eq!(found.len(), K);
+    assert!(same_rows(&found, &by_stage), "{found:?} {by_stage:?}");
+    // `filter` as JSON text, and `exact`.
+    let sql = format!(
+        "SELECT _id, score FROM vector_search('{TABLE}', '{INDEX}', {}, {K}, '{{\"cat\": 2}}', {CANDIDATES})",
+        literal(&q)
+    );
+    let found = scored(&run(&mut c, &sql, 4));
+    let by_stage = scored(&aggregate(&mut c, stage(Some(Document::new().with("cat", 2)), false)));
+    assert!(found.iter().all(|(id, _)| id % i64::from(CATEGORIES) == 2), "{found:?}");
+    assert!(same_rows(&found, &by_stage), "{found:?} {by_stage:?}");
+    let sql = format!(
+        "SELECT _id, score FROM vector_search('{TABLE}', '{INDEX}', {}, {K}, NULL, NULL, true)",
+        literal(&q)
+    );
+    let found = scored(&run(&mut c, &sql, 4));
+    assert!(same_rows(&found, &scored(&aggregate(&mut c, stage(None, true)))), "{found:?}");
+    // A filter that is no JSON document.
+    let sql =
+        format!("SELECT * FROM vector_search('{TABLE}', '{INDEX}', {}, {K}, '{{cat')", literal(&q));
+    assert!(errmsg(&run(&mut c, &sql, 4)).contains("filter"));
+    // An index that does not exist finds nothing, as the stage; one of the other type fails as the stage fails.
+    let sql = format!("SELECT * FROM vector_search('{TABLE}', 'nope', {}, {K})", literal(&q));
+    assert!(ids(&run(&mut c, &sql, 4)).is_empty());
+    let sql = format!("SELECT * FROM vector_search('{TABLE}', 'ti', {}, {K})", literal(&q));
+    let refused = errmsg(&run(&mut c, &sql, 4));
+    assert!(refused.contains("must be indexed as \"vector\""), "{refused}");
+    // The rows join the table by `_id`.
+    let sql = format!(
+        "SELECT v.cat AS cat, s._id AS id FROM vector_search('{TABLE}', '{INDEX}', {}, {K}) AS s \
+         JOIN {TABLE} AS v ON v._id = s._id",
+        literal(&q)
+    );
+    let joined = run(&mut c, &sql, 4);
+    assert!(ok(&joined), "{joined:?}");
+    let rows = batch(&joined, "firstBatch");
+    assert_eq!(rows.len(), K, "{joined:?}");
+    for row in &rows {
+        let Value::Document(d) = row else { panic!("a row") };
+        let cat = match d.get("cat") {
+            Some(Value::Int32(n)) => i64::from(*n),
+            Some(Value::Int64(n)) => *n,
+            other => panic!("a cat: {other:?}"),
+        };
+        let id = match d.get("id") {
+            Some(Value::Int32(n)) => i64::from(*n),
+            Some(Value::Int64(n)) => *n,
+            other => panic!("an id: {other:?}"),
+        };
+        assert_eq!(cat, id % i64::from(CATEGORIES), "{row:?}");
+    }
+    // `text_search()` gives the first k of `$search` with their scores.
+    let text =
+        Document::new().with("query", "azul").with("path", Document::new().with("wildcard", "*"));
+    let search = Document::new().with("index", "ti").with("text", text);
+    let by_stage = scored(&aggregate(
+        &mut c,
+        vec![
+            Document::new().with("$search", search),
+            Document::new().with("$limit", 5),
+            keep_score("searchScore"),
+        ],
+    ));
+    let found = scored(&run(
+        &mut c,
+        &format!("SELECT _id, score FROM text_search('{TABLE}', 'ti', 'azul', 5)"),
+        4,
+    ));
+    assert_eq!(found.len(), 5);
+    assert!(found.iter().all(|(id, _)| id % i64::from(CATEGORIES) == 2), "{found:?}");
+    assert!(same_rows(&found, &by_stage), "{found:?} {by_stage:?}");
+    // `hybrid_search()` embeds its text for the vector index as `$vectorSearch` does with a text query: over a field
+    // that is no `autoEmbed` field it fails as the stage fails.
+    let text_query = Document::new()
+        .with("index", INDEX)
+        .with("path", "emb")
+        .with("query", Document::new().with("text", "azul"))
+        .with("numCandidates", 100)
+        .with("limit", 5);
+    let stage_error =
+        errmsg(&aggregate(&mut c, vec![Document::new().with("$vectorSearch", text_query)]));
+    let sql = format!("SELECT * FROM hybrid_search('{TABLE}', '{INDEX}', 'ti', 'azul', 5)");
+    let hybrid_error = errmsg(&run(&mut c, &sql, 4));
+    assert!(stage_error.contains("is not indexed as autoEmbed"), "{stage_error}");
+    assert!(hybrid_error.contains("is not indexed as autoEmbed"), "{hybrid_error}");
     node.stop();
 }
 
