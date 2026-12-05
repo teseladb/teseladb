@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use teseladb_embed::chunk::sentences;
 use teseladb_embed::tokenizer::grapheme::next_boundary;
 use teseladb_embed::tokenizer::tables;
 use teseladb_embed::tokenizer::unicode;
@@ -75,6 +76,61 @@ fn a_grapheme_cluster_never_holds_more_than_its_rules_join() {
     let text = "ab\u{301}c";
     assert_eq!(next_boundary(text, 1), 4);
     assert_eq!(next_boundary(text, text.len()), text.len());
+}
+
+/// The sentence boundaries of `text`, as byte offsets, from 0 to its length.
+fn sentence_boundaries(text: &str) -> Vec<usize> {
+    let mut out = vec![0];
+    let mut at = 0;
+    while at < text.len() {
+        let next = sentences::next_break(text, at);
+        assert!(next > at && text.is_char_boundary(next), "{text:?} at {at}: {next}");
+        out.push(next);
+        at = next;
+    }
+    out
+}
+
+#[test]
+fn sentences_pass_the_conformance_test_of_unicode_17() {
+    let data = pinned("17.0.0/ucd/auxiliary/SentenceBreakTest.txt");
+    let mut cases = 0;
+    for (n, line) in data.lines().enumerate() {
+        let rule = line.split('#').next().unwrap().trim();
+        if rule.is_empty() {
+            continue;
+        }
+        let mut text = String::new();
+        let mut expected = Vec::new();
+        for token in rule.split_whitespace() {
+            match token {
+                "÷" => expected.push(text.len()),
+                "×" => {}
+                cp => text.push(hex(cp)),
+            }
+        }
+        assert_eq!(sentence_boundaries(&text), expected, "SentenceBreakTest.txt:{}: {line}", n + 1);
+        cases += 1;
+    }
+    assert_eq!(cases, 512);
+}
+
+#[test]
+fn sentences_end_at_their_terminators() {
+    assert_eq!(sentence_boundaries(""), vec![0]);
+    let text = "Hola. ¿Qué tal? Bien.\n\nOtra";
+    // A paragraph separator ends a sentence, and each one after it is a sentence of its own.
+    assert_eq!(sentence_boundaries(text), vec![0, 6, 18, 24, 25, text.len()]);
+    // An abbreviation followed by a lowercase word does not end a sentence (SB8), nor a decimal point (SB6).
+    assert_eq!(sentence_boundaries("Mide 3.5 m. o más. Fin"), vec![0, 20, 23]);
+    // Ideographic full stop.
+    assert_eq!(sentence_boundaries("東京。大阪。"), vec![0, 9, 18]);
+    assert_eq!(unicode::sentence_break('.'), tables::SB_ATERM);
+    // SB8 looks ahead at most LOOKAHEAD_BYTES for the lowercase letter.
+    let near = format!("Fin. {} x", "1".repeat(100));
+    assert_eq!(sentence_boundaries(&near), vec![0, near.len()]);
+    let far = format!("Fin. {} x", "1".repeat(sentences::LOOKAHEAD_BYTES));
+    assert_eq!(sentence_boundaries(&far), vec![0, 5, far.len()]);
 }
 
 /// NFD by the tables: full canonical decompositions, then the canonical ordering of the combining marks.
