@@ -1,0 +1,8 @@
+# The operators of the node conformance cases whose cases pass with the kernels of the CPU (026 FR-128, SC-019), one
+# per line as the cases name them. tests/conformance.rs requires every case of a listed operator to pass, and an
+# operator that is not listed must have no kernel in teseladb_infer_ops::cpu_kernels(): a kernel that lands without
+# its line fails, and so does a listed operator whose cases stop passing. A family of kernels adds its operators here
+# in the commit whose cases make them pass.
+#
+# Constant has no kernel: the graph turns each Constant node into a weight when it loads.
+Constant
