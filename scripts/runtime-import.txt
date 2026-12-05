@@ -143,6 +143,8 @@ crates/teseladb-infer-ops/src/tensor/layout/constant_of_shape_tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/eye_like.rs
 crates/teseladb-infer-ops/src/tensor/layout/eye_like_tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/mod.rs
+crates/teseladb-infer-ops/src/tensor/layout/range.rs
+crates/teseladb-infer-ops/src/tensor/layout/range_tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/reshape.rs
 crates/teseladb-infer-ops/src/tensor/layout/reshape_tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/reverse_sequence.rs

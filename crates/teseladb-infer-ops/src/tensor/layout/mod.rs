@@ -253,6 +253,7 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
     concat_split::register(registry)?;
     constant_of_shape::register(registry)?;
     eye_like::register(registry)?;
+    range::register(registry)?;
     reverse_sequence::register(registry)?;
     transpose::register(registry)?;
     trilu::register(registry)?;
@@ -262,6 +263,7 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
 mod concat_split;
 mod constant_of_shape;
 mod eye_like;
+mod range;
 mod reshape;
 mod reverse_sequence;
 mod transpose;
@@ -273,6 +275,8 @@ mod concat_split_tests;
 mod constant_of_shape_tests;
 #[cfg(test)]
 mod eye_like_tests;
+#[cfg(test)]
+mod range_tests;
 #[cfg(test)]
 mod reshape_tests;
 #[cfg(test)]
