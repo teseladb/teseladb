@@ -129,3 +129,11 @@ Det
 Einsum
 Gemm
 MatMul
+
+# The normalizations (nn/norm, T252).
+BatchNormalization
+InstanceNormalization
+LayerNormalization
+LpNormalization
+MeanVarianceNormalization
+RMSNormalization

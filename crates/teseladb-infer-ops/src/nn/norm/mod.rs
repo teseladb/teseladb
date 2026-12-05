@@ -1,8 +1,152 @@
 //! Normalization operators (026 FR-117): LayerNormalization, BatchNormalization, InstanceNormalization,
 //! MeanVarianceNormalization, LpNormalization and RMSNormalization, from the original's kernels on the CPU
 //! (`core/providers/cpu/nn` and `core/providers/cpu/tensor`).
+//!
+//! - [`layer_norm`], LayerNormalization and RMSNormalization.
+//! - [`batch_norm`], BatchNormalization for inference.
+//! - [`instance_norm`], InstanceNormalization.
+//! - [`lp_norm`], LpNormalization.
+//! - [`mean_variance_normalization`], MeanVarianceNormalization.
 
-use teseladb_infer::exec::{KernelRegistry, KernelRegistryError};
+use std::ops::{Add, Div, Mul, Sub};
+
+use teseladb_infer::exec::{KernelDef, KernelError, KernelRegistry, KernelRegistryError, Parallel};
+use teseladb_infer::tensor::{DataType, Element};
+
+pub mod batch_norm;
+pub mod instance_norm;
+pub mod layer_norm;
+pub mod lp_norm;
+pub mod mean_variance_normalization;
+
+/// A range of opsets, the last one included; `None` for a range still open.
+type Range = (i64, Option<i64>);
+/// The fewest elements of rows given to a thread of its own.
+const MIN_ELEMENTS_PER_TASK: usize = 1 << 14;
+
+/// The floats of the family: `f32` and `f64`, with the arithmetic of their type.
+trait Float:
+    Element
+    + Copy
+    + Default
+    + Send
+    + Sync
+    + PartialOrd
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<Output = Self>
+    + Div<Output = Self>
+{
+    fn from_f64(v: f64) -> Self;
+    fn to_f64(self) -> f64;
+    fn from_usize(v: usize) -> Self;
+    fn sqrt(self) -> Self;
+    fn abs(self) -> Self;
+}
+
+impl Float for f32 {
+    fn from_f64(v: f64) -> f32 {
+        v as f32
+    }
+    fn to_f64(self) -> f64 {
+        f64::from(self)
+    }
+    fn from_usize(v: usize) -> f32 {
+        v as f32
+    }
+    fn sqrt(self) -> f32 {
+        f32::sqrt(self)
+    }
+    fn abs(self) -> f32 {
+        f32::abs(self)
+    }
+}
+
+impl Float for f64 {
+    fn from_f64(v: f64) -> f64 {
+        v
+    }
+    fn to_f64(self) -> f64 {
+        self
+    }
+    fn from_usize(v: usize) -> f64 {
+        v as f64
+    }
+    fn sqrt(self) -> f64 {
+        f64::sqrt(self)
+    }
+    fn abs(self) -> f64 {
+        f64::abs(self)
+    }
+}
+
+/// The definition of a kernel of `op` for `range` with `constraints`.
+fn def_with(
+    op: &'static str,
+    range: Range,
+    constraints: &[(&'static str, &[DataType])],
+) -> KernelDef {
+    let builder = KernelDef::builder(op);
+    let mut builder = match range {
+        (start, Some(end)) => builder.since_versions(start, end),
+        (start, None) => builder.since_version(start),
+    };
+    for &(name, types) in constraints {
+        builder = builder.type_constraint(name, types);
+    }
+    builder.build()
+}
+
+/// The original's `HandleNegativeAxis`.
+fn handle_negative_axis(axis: i64, rank: usize) -> Result<usize, KernelError> {
+    let r = i64::try_from(rank).unwrap_or(i64::MAX);
+    if axis < -r || axis >= r.max(1) {
+        return Err(KernelError::Invalid(format!(
+            "axis {axis} is not in valid range [-{r},{}]",
+            r - 1
+        )));
+    }
+    usize::try_from(if axis < 0 { axis + r } else { axis })
+        .map_err(|_| KernelError::Invalid(format!("axis {axis} is out of range")))
+}
+
+/// Runs `f` on each row of `width` elements of `y` with its index, keeping what it returns in `stats`, the rows in
+/// stretches over the job's threads.
+fn for_each_row<V: Send, S: Send>(
+    parallel: &dyn Parallel,
+    y: &mut [V],
+    width: usize,
+    stats: &mut [S],
+    f: &(dyn Fn(usize, &mut [V]) -> S + Sync),
+) {
+    if width == 0 {
+        return;
+    }
+    let rows_per_task = (MIN_ELEMENTS_PER_TASK / width).max(1);
+    if parallel.degree_of_parallelism() <= 1 || stats.len() <= rows_per_task {
+        for (row, (out, stat)) in y.chunks_mut(width).zip(stats.iter_mut()).enumerate() {
+            *stat = f(row, out);
+        }
+        return;
+    }
+    let mut tasks: Vec<_> = y
+        .chunks_mut(width * rows_per_task)
+        .zip(stats.chunks_mut(rows_per_task))
+        .enumerate()
+        .map(|(task, (block, block_stats))| {
+            move || {
+                for (i, (out, stat)) in
+                    block.chunks_mut(width).zip(block_stats.iter_mut()).enumerate()
+                {
+                    *stat = f(task * rows_per_task + i, out);
+                }
+            }
+        })
+        .collect();
+    let mut refs: Vec<&mut (dyn FnMut() + Send)> =
+        tasks.iter_mut().map(|t| t as &mut (dyn FnMut() + Send)).collect();
+    parallel.run(&mut refs);
+}
 
 /// Registers the kernels of the normalization operators.
 ///
@@ -10,7 +154,11 @@ use teseladb_infer::exec::{KernelRegistry, KernelRegistryError};
 ///
 /// Those of [`KernelRegistry::register`].
 pub(crate) fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError> {
-    let _ = registry;
+    layer_norm::register(registry)?;
+    batch_norm::register(registry)?;
+    instance_norm::register(registry)?;
+    lp_norm::register(registry)?;
+    mean_variance_normalization::register(registry)?;
     Ok(())
 }
 
