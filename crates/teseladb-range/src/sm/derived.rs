@@ -3,7 +3,8 @@
 //! embedding mark of each index (local key `12`) and the versions still waiting for their order.
 //!
 //! The range learns which versions need an order from its host's [`EmbedCatalog`] when it applies
-//! a write: each such version is pending under local key `13 · index · version · document`, whose
+//! a write, or the resolution of a committed transaction's intents, whose versions wait at the
+//! transaction's commit mark: each such version is pending under local key `13 · index · version · document`, whose
 //! value is the next ordinal the version waits for and the retired bytes its first order brought,
 //! until the last order of the version applies.
 //! The embedding mark of an index is just below the oldest pending version, or the range's last

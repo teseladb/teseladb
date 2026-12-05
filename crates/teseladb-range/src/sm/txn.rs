@@ -209,6 +209,32 @@ impl RangeSm {
                 versions.push(VersionWrite { key: &r.key, ts: commit_ts, kind: *kind, value });
             }
         }
+        // The versions a commit gives the documents of an index's collection wait for their
+        // derived write at the commit mark, a deletion too (026 FR-068, FR-069).
+        let pending = if committed {
+            let committed_puts = resolutions.iter().filter_map(|r| match &r.commit {
+                Some(IntentOp::Put { value_type, value }) => {
+                    Some((r.key.as_slice(), *value_type, value.as_slice()))
+                }
+                _ => None,
+            });
+            let deletes: Vec<Vec<u8>> = resolutions
+                .iter()
+                .filter(|r| matches!(r.commit, Some(IntentOp::Delete)))
+                .map(|r| r.key.clone())
+                .collect();
+            self.derived.pending_writes(self.range, commit_ts, committed_puts, &deletes)
+        } else {
+            Vec::new()
+        };
+        for (_, _, key) in &pending {
+            versions.push(VersionWrite {
+                key,
+                ts: ctx.ts,
+                kind: Kind::Put,
+                value: &super::derived::FIRST_ORDINAL,
+            });
+        }
         // The counter never goes below zero: a delta the leader got wrong cannot wrap it.
         let live = self.live.saturating_add_signed(live_delta);
         // Before the versions: a scan outside the core that reads any of them, or misses an
@@ -216,7 +242,9 @@ impl RangeSm {
         self.resolved.fetch_max(ctx.index, std::sync::atomic::Ordering::SeqCst);
         // Each resolution takes the intent of its key away, committed or aborted.
         let resolved = -documents(resolutions.iter().map(|r| &r.key));
-        self.write_txn_entry(versions, (Some(live), docs), resolved, ctx)
+        self.write_txn_entry(versions, (Some(live), docs), resolved, ctx)?;
+        self.derived.note_pending(commit_ts, pending);
+        Ok(())
     }
 }
 

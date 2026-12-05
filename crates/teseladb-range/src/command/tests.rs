@@ -534,6 +534,62 @@ fn split_in_two(r: &mut Replica, at: Hlc) -> RangeSm {
 
 const RIGHT: GroupId = GroupId(8);
 
+/// 026 T175 (FR-068, FR-070): the versions a transaction commits wait for their derived write at
+/// its commit mark, a deletion too, once the range resolves the transaction's intents; an aborted
+/// transaction leaves nothing waiting.
+#[test]
+fn a_committed_transaction_leaves_its_versions_waiting_at_its_commit_mark() {
+    use crate::command::{IntentPut, Resolution};
+    use crate::intents::{IntentOp, TxnId, TxnStatus, record_key};
+    let put = || IntentOp::Put { value_type: DOCUMENT_TYPE, value: b"text".to_vec() };
+    for status in [TxnStatus::Committed, TxnStatus::Aborted] {
+        let mut r = Replica::new();
+        r.write(b"\x01c", ts(5));
+        r.derived(ts(6), &vectors(b"\x01c", ts(5), &[0], true));
+        let txn = TxnId(0x75);
+        let intents = Command::PutIntents {
+            txn,
+            record_key: record_key(txn),
+            intents: vec![
+                IntentPut { key: b"\x01b".to_vec(), op: put(), replaces: None },
+                IntentPut { key: b"\x01c".to_vec(), op: IntentOp::Delete, replaces: None },
+            ],
+        };
+        r.apply(ts(10), &intents);
+        assert_eq!(r.sm.embed_mark(INDEX), ts(10), "an intent waits for nothing");
+        let committed = status == TxnStatus::Committed;
+        let commit = |op: IntentOp| committed.then_some(op);
+        let resolve = Command::ResolveIntents {
+            txn,
+            status,
+            commit_ts: if committed { ts(12) } else { Hlc { physical: 0, logical: 0 } },
+            resolutions: vec![
+                Resolution { key: b"\x01b".to_vec(), intent_ts: ts(10), commit: commit(put()) },
+                Resolution {
+                    key: b"\x01c".to_vec(),
+                    intent_ts: ts(10),
+                    commit: commit(IntentOp::Delete),
+                },
+            ],
+            live_delta: 0,
+            docs: None,
+        };
+        r.apply(ts(14), &resolve);
+        if !committed {
+            assert_eq!(r.sm.embed_mark(INDEX), ts(14), "an abort leaves nothing waiting");
+            continue;
+        }
+        assert_eq!(r.sm.embed_mark(INDEX), below(ts(12)), "both versions wait at the commit");
+        let mut r = reopen(r);
+        assert_eq!(r.sm.embed_mark(INDEX), below(ts(12)), "also after a restart");
+        r.derived(ts(15), &vectors(b"\x01b", ts(12), &[0], true));
+        let retired = passages_size(b"\x01c", ts(5), &[0]);
+        let gone = DerivedWrite::no_vector(header(b"\x01c", ts(12)), Reason::Deleted, retired);
+        assert_eq!(r.derived(ts(16), &gone), RangeOutput::Applied { ts: ts(16) });
+        assert_eq!(r.sm.embed_mark(INDEX), ts(16));
+    }
+}
+
 /// Counts the live bytes of `spans` in `r`'s LSM as the leader does before a split.
 fn count(r: &mut Replica, spans: Vec<(Vec<u8>, Vec<u8>)>) -> u64 {
     let mut scan = crate::local_keys::LiveScan::over(&r.lsm, spans);
