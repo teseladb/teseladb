@@ -26,6 +26,9 @@ pub mod reduction;
 pub mod rnn;
 pub mod tensor;
 
+#[cfg(test)]
+mod tests;
+
 use teseladb_infer::exec::{KernelRegistry, KernelRegistryError};
 
 /// The kernels of the CPU, every family's, in one registry: the one a prepared model finds its kernels in, as the
@@ -36,5 +39,7 @@ use teseladb_infer::exec::{KernelRegistry, KernelRegistryError};
 ///
 /// [`KernelRegistryError::Conflict`] for two kernels that cannot be told apart.
 pub fn cpu_kernels() -> Result<KernelRegistry, KernelRegistryError> {
-    Ok(KernelRegistry::new())
+    let mut registry = KernelRegistry::new();
+    math::unary::register(&mut registry)?;
+    Ok(registry)
 }

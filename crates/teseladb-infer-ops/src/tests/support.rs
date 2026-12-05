@@ -1,0 +1,225 @@
+//! The operator tester of the kernel tests (026 FR-117, FR-128): a graph of one node built from the operator, its opset
+//! version, its attributes and its inputs and expected outputs, whose kernel is found in [`crate::cpu_kernels`], built
+//! and run on one thread as a prepared model runs it, and whose outputs are compared with the expected ones. It plays
+//! the part of the original's operator tester for the translated tests, on the CPU only.
+//!
+//! The comparison takes the same element type and shape and, element by element, equal integers and booleans, and
+//! floats within `atol + rtol * |expected|` (two NaN equal, an infinity only equal to itself). The default tolerances
+//! are those of [`DEFAULT_RTOL`] and [`DEFAULT_ATOL`]; a test may set its own, as the original's tests do.
+
+use teseladb_infer::exec::{KernelContext, KernelOutput, Sequential};
+use teseladb_infer::model::{AttrValue, Attribute, Graph, Node, Value, ValueType};
+use teseladb_infer::tensor::{DataType, Element, JobMemory, Tensor, TensorShape};
+
+/// The opset version of the standard domain a test runs at unless it names one: the last the executor loads.
+pub(crate) const LATEST_OPSET: i64 = 26;
+/// Relative tolerance of a float output unless the test sets one.
+pub(crate) const DEFAULT_RTOL: f64 = 1e-4;
+/// Absolute tolerance of a float output unless the test sets one.
+pub(crate) const DEFAULT_ATOL: f64 = 1e-5;
+/// Memory of the job a test runs in.
+const TEST_MEMORY_BYTES: usize = 1 << 24;
+
+/// One input or expected output.
+struct Operand {
+    tensor: Tensor<'static>,
+}
+
+/// A test of one operator: a node and its data.
+pub(crate) struct OpTester {
+    op_type: &'static str,
+    version: i64,
+    attributes: Vec<Attribute>,
+    inputs: Vec<Operand>,
+    outputs: Vec<Operand>,
+    rtol: f64,
+    atol: f64,
+    memory: JobMemory,
+}
+
+impl OpTester {
+    /// A test of standard operator `op_type` at the last opset the executor loads.
+    pub(crate) fn new(op_type: &'static str) -> OpTester {
+        OpTester::with_opset(op_type, LATEST_OPSET)
+    }
+
+    /// A test of standard operator `op_type` at opset `version`.
+    pub(crate) fn with_opset(op_type: &'static str, version: i64) -> OpTester {
+        OpTester {
+            op_type,
+            version,
+            attributes: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            rtol: DEFAULT_RTOL,
+            atol: DEFAULT_ATOL,
+            memory: JobMemory::new(TEST_MEMORY_BYTES),
+        }
+    }
+
+    fn operand<T: Element>(&mut self, dims: &[usize], values: &[T]) -> Operand {
+        let shape = TensorShape::new(dims).expect("shape of the test");
+        let tensor =
+            Tensor::from_vec(shape, values.to_vec(), &mut self.memory).expect("tensor of the test");
+        Operand { tensor }
+    }
+
+    /// Adds an input of shape `dims`.
+    pub(crate) fn add_input<T: Element>(&mut self, dims: &[usize], values: &[T]) -> &mut Self {
+        let operand = self.operand(dims, values);
+        self.inputs.push(operand);
+        self
+    }
+
+    /// Adds an expected output of shape `dims`.
+    pub(crate) fn add_output<T: Element>(&mut self, dims: &[usize], values: &[T]) -> &mut Self {
+        let operand = self.operand(dims, values);
+        self.outputs.push(operand);
+        self
+    }
+
+    /// Adds an integer attribute.
+    pub(crate) fn add_attribute_int(&mut self, name: &str, value: i64) -> &mut Self {
+        self.attributes.push(Attribute { name: name.to_string(), value: AttrValue::Int(value) });
+        self
+    }
+
+    /// Sets the relative tolerance of the float outputs.
+    pub(crate) fn set_output_rel_err(&mut self, rtol: f64) -> &mut Self {
+        self.rtol = rtol;
+        self
+    }
+
+    /// The graph of the node: its inputs, then its outputs.
+    fn graph(&self) -> Graph {
+        let typed = |i: usize, t: &Operand| Value {
+            name: format!("v{i}"),
+            ty: Some(ValueType { dtype: t.tensor.dtype(), shape: None }),
+        };
+        let values: Vec<Value> =
+            self.inputs.iter().chain(&self.outputs).enumerate().map(|(i, t)| typed(i, t)).collect();
+        let count = values.len() as u32;
+        let inputs = self.inputs.len() as u32;
+        let node = Node {
+            name: String::new(),
+            domain: String::new(),
+            op_type: self.op_type.to_string(),
+            overload: String::new(),
+            version: self.version,
+            inputs: (0..inputs).map(Some).collect(),
+            outputs: (inputs..count).map(Some).collect(),
+            attributes: self.attributes.clone(),
+        };
+        Graph {
+            name: String::new(),
+            values,
+            inputs: (0..inputs).collect(),
+            outputs: (inputs..count).collect(),
+            initializers: Vec::new(),
+            nodes: vec![node],
+        }
+    }
+
+    /// Runs the node and gives its outputs, or the reason it does not run.
+    pub(crate) fn outputs(&mut self) -> Result<Vec<Tensor<'static>>, String> {
+        let registry = crate::cpu_kernels().map_err(|e| e.to_string())?;
+        let graph = self.graph();
+        let node = &graph.nodes[0];
+        let kernel = registry.find(&graph, node).map_err(|e| e.to_string())?;
+        let kernel = kernel.create(node, &graph).map_err(|e| e.to_string())?;
+        let inputs: Vec<Option<&Tensor<'_>>> =
+            self.inputs.iter().map(|t| Some(&t.tensor)).collect();
+        let mut slots: Vec<KernelOutput> =
+            self.outputs.iter().map(|t| KernelOutput::new(t.tensor.dtype())).collect();
+        let mut memory = JobMemory::new(TEST_MEMORY_BYTES);
+        let mut ctx = KernelContext::new(node, &inputs, &mut slots, &mut memory, &Sequential);
+        kernel.compute(&mut ctx).map_err(|e| e.to_string())?;
+        slots
+            .iter_mut()
+            .enumerate()
+            .map(|(i, s)| s.take().ok_or_else(|| format!("output {i} not produced")))
+            .collect()
+    }
+
+    /// Runs the node and fails unless every output is the expected one.
+    pub(crate) fn run(&mut self) {
+        let label = format!("{} at opset {}", self.op_type, self.version);
+        let got = self.outputs().unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(got.len(), self.outputs.len(), "{label}: number of outputs");
+        for (i, (have, want)) in got.iter().zip(&self.outputs).enumerate() {
+            if let Err(e) = compare(&want.tensor, have, self.rtol, self.atol) {
+                panic!("{label}: output {i}: {e}");
+            }
+        }
+    }
+
+    /// Runs the node and fails unless it fails with a reason that holds `expected`.
+    pub(crate) fn run_expect_failure(&mut self, expected: &str) {
+        match self.outputs() {
+            Ok(_) => panic!("{} at opset {}: ran, expected a failure", self.op_type, self.version),
+            Err(e) => assert!(e.contains(expected), "{e}"),
+        }
+    }
+}
+
+/// Whether `got` is `expected`: the same type and shape and each element equal, floats within the tolerance.
+pub(crate) fn compare(
+    expected: &Tensor<'_>,
+    got: &Tensor<'_>,
+    rtol: f64,
+    atol: f64,
+) -> Result<(), String> {
+    if got.dtype() != expected.dtype() {
+        return Err(format!("type {}, expected {}", got.dtype(), expected.dtype()));
+    }
+    if got.shape() != expected.shape() {
+        return Err(format!(
+            "shape {:?}, expected {:?}",
+            got.shape().dims(),
+            expected.shape().dims()
+        ));
+    }
+    match expected.dtype() {
+        DataType::F32 => floats(expected, got, |v: f32| f64::from(v), rtol, atol),
+        DataType::F64 => floats(expected, got, |v: f64| v, rtol, atol),
+        DataType::Bool => exact::<bool>(expected, got),
+        DataType::I8 => exact::<i8>(expected, got),
+        DataType::U8 => exact::<u8>(expected, got),
+        DataType::I16 => exact::<i16>(expected, got),
+        DataType::U16 => exact::<u16>(expected, got),
+        DataType::I32 => exact::<i32>(expected, got),
+        DataType::U32 => exact::<u32>(expected, got),
+        DataType::I64 => exact::<i64>(expected, got),
+        DataType::U64 => exact::<u64>(expected, got),
+    }
+}
+
+fn floats<T: Element>(
+    expected: &Tensor<'_>,
+    got: &Tensor<'_>,
+    to: impl Fn(T) -> f64,
+    rtol: f64,
+    atol: f64,
+) -> Result<(), String> {
+    let want = expected.to_vec::<T>().map_err(|e| e.to_string())?;
+    let have = got.to_vec::<T>().map_err(|e| e.to_string())?;
+    for (i, (w, h)) in want.into_iter().zip(have).enumerate() {
+        let (w, h) = (to(w), to(h));
+        let close = (w.is_nan() && h.is_nan())
+            || w == h
+            || (w.is_finite() && h.is_finite() && (h - w).abs() <= atol + rtol * w.abs());
+        if !close {
+            return Err(format!("element {i} is {h}, expected {w} (rtol {rtol}, atol {atol})"));
+        }
+    }
+    Ok(())
+}
+
+fn exact<T: Element>(expected: &Tensor<'_>, got: &Tensor<'_>) -> Result<(), String> {
+    let want = expected.to_vec::<T>().map_err(|e| e.to_string())?;
+    let have = got.to_vec::<T>().map_err(|e| e.to_string())?;
+    match want.iter().zip(&have).position(|(w, h)| w != h) {
+        None => Ok(()),
+        Some(i) => Err(format!("element {i} is {:?}, expected {:?}", have[i], want[i])),
+    }
+}
