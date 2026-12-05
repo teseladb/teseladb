@@ -259,6 +259,7 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
     one_hot::register(registry)?;
     range::register(registry)?;
     reverse_sequence::register(registry)?;
+    slice::register(registry)?;
     tile::register(registry)?;
     transpose::register(registry)?;
     trilu::register(registry)?;
@@ -275,6 +276,7 @@ mod one_hot;
 mod range;
 mod reshape;
 mod reverse_sequence;
+mod slice;
 mod tile;
 mod transpose;
 mod trilu;
@@ -299,6 +301,8 @@ mod range_tests;
 mod reshape_tests;
 #[cfg(test)]
 mod reverse_sequence_tests;
+#[cfg(test)]
+mod slice_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

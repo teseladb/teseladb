@@ -96,6 +96,7 @@ Reshape
 ReverseSequence
 Shape
 Size
+Slice
 Split
 Squeeze
 Tile

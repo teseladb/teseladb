@@ -157,6 +157,8 @@ crates/teseladb-infer-ops/src/tensor/layout/reshape.rs
 crates/teseladb-infer-ops/src/tensor/layout/reshape_tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/reverse_sequence.rs
 crates/teseladb-infer-ops/src/tensor/layout/reverse_sequence_tests.rs
+crates/teseladb-infer-ops/src/tensor/layout/slice.rs
+crates/teseladb-infer-ops/src/tensor/layout/slice_tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/tests.rs
 crates/teseladb-infer-ops/src/tensor/layout/tile.rs
 crates/teseladb-infer-ops/src/tensor/layout/tile_tests.rs
