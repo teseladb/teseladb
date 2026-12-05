@@ -19,6 +19,8 @@
 //!   counts it (`saturation_check`); so do these kernels.
 //! - AVX-VNNI and AVX-512 VNNI with `vpdpbusd` (`MlasGemmU8S8KernelAvxVnni`, `MlasGemmU8S8KernelAvx512Vnni`): the 4
 //!   products of each column added into its lane in 32 bits, without saturation.
+//! - AVX-512 with 16-bit products of two unsigned operands (`MlasGemmU8U8KernelAvx512Core`), and AVX-VNNI-INT8 with
+//!   `vpdpbuud`, `vpdpbssd` and `vpdpbsud`, which take `A` and `B` in their own signs (also a signed `A`).
 //!
 //! One vector holds 4, 8 or 16 columns. `unsafe`: the loads and stores through raw pointers, inside the bounds that
 //! [`super::run`] checks.
@@ -185,6 +187,74 @@ pub(super) mod avx512_maddubs {
 
     group4_kernel!(feature = "avx512f,avx512bw", acc = __m512i, bvec = __m512i, lanes = 16);
 }
+
+/// AVX-512, 16-bit products of two unsigned operands (`MlasGemmU8U8KernelAvx512Core`): each half of the vector of
+/// `B` widened, multiplied by `A` and added in pairs into 32 bits, then the two pairs of each column added.
+pub(super) mod avx512_widen {
+    use std::arch::x86_64::{
+        __m512i, _mm256_set1_epi32, _mm512_add_epi32, _mm512_castsi512_si256, _mm512_cvtepu8_epi16,
+        _mm512_extracti64x4_epi64, _mm512_loadu_si512, _mm512_madd_epi16,
+        _mm512_permutex2var_epi32, _mm512_setr_epi32, _mm512_setzero_si512, _mm512_storeu_si512,
+    };
+
+    x86_vector_ops!(
+        "avx512f,avx512bw",
+        __m512i,
+        _mm512_setzero_si512,
+        _mm512_loadu_si512,
+        _mm512_storeu_si512
+    );
+
+    #[target_feature(enable = "avx512f,avx512bw")]
+    fn dot4(acc: __m512i, a4: u32, b: __m512i) -> __m512i {
+        let a16 = _mm512_cvtepu8_epi16(_mm256_set1_epi32(a4 as i32));
+        // Lanes 2j and 2j + 1 of `lo` are the two pairs of column j, those of `hi` of column 8 + j.
+        let lo = _mm512_madd_epi16(_mm512_cvtepu8_epi16(_mm512_castsi512_si256(b)), a16);
+        let hi = _mm512_madd_epi16(_mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64::<1>(b)), a16);
+        let even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+        let odd = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+        let sums = _mm512_add_epi32(
+            _mm512_permutex2var_epi32(lo, even, hi),
+            _mm512_permutex2var_epi32(lo, odd, hi),
+        );
+        _mm512_add_epi32(acc, sums)
+    }
+
+    group4_kernel!(feature = "avx512f,avx512bw", acc = __m512i, bvec = __m512i, lanes = 16);
+}
+
+/// Writes the module of one AVX-VNNI-INT8 kernel (`MlasGemmU8U8KernelAvx2Vnni`, `MlasGemmS8S8KernelAvx2Vnni`,
+/// `MlasGemmS8U8KernelAvx2Vnni`): the 4 products of each column added into its lane in 32 bits, without saturation,
+/// by `$dot` with the bytes of `A` as its first operand.
+macro_rules! vnni_int8_kernel {
+    ($name:ident, $dot:ident) => {
+        pub(super) mod $name {
+            use std::arch::x86_64::{
+                __m256i, _mm256_loadu_si256, _mm256_set1_epi32, _mm256_setzero_si256,
+                _mm256_storeu_si256, $dot,
+            };
+
+            x86_vector_ops!(
+                "avx2,avxvnniint8",
+                __m256i,
+                _mm256_setzero_si256,
+                _mm256_loadu_si256,
+                _mm256_storeu_si256
+            );
+
+            #[target_feature(enable = "avx2,avxvnniint8")]
+            fn dot4(acc: __m256i, a4: u32, b: __m256i) -> __m256i {
+                $dot(acc, _mm256_set1_epi32(a4 as i32), b)
+            }
+
+            group4_kernel!(feature = "avx2,avxvnniint8", acc = __m256i, bvec = __m256i, lanes = 8);
+        }
+    };
+}
+
+vnni_int8_kernel!(vnni_int8_uu, _mm256_dpbuud_epi32);
+vnni_int8_kernel!(vnni_int8_ss, _mm256_dpbssd_epi32);
+vnni_int8_kernel!(vnni_int8_su, _mm256_dpbsud_epi32);
 
 /// AVX-512 `vpdpbusd`: unsigned `A` by signed `B`.
 pub(super) mod avx512_vnni {
