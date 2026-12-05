@@ -731,6 +731,9 @@ pub struct RangeHost {
     /// The released windows last handed to the LSM, by range (025 FR-065).
     pub(crate) released_handed:
         std::collections::BTreeMap<GroupId, Vec<teseladb_lsm::ReleasedDrop>>,
+    /// The spans of the derived writes of dropped search indexes last handed to the LSM (026
+    /// FR-066).
+    pub(crate) dropped_handed: Vec<(Vec<u8>, Vec<u8>)>,
     /// This replica's sums for the leaders (FR-014).
     pub(crate) reports: Vec<Report>,
     /// The replicas this leader marked for rebuild.
@@ -834,6 +837,7 @@ impl RangeHost {
             now: Nanos::ZERO,
             gc_handed: None,
             released_handed: std::collections::BTreeMap::new(),
+            dropped_handed: Vec::new(),
             reports: Vec::new(),
             rebuilds: Vec::new(),
             load_split_ops: crate::load::LOAD_SPLIT_OPS,

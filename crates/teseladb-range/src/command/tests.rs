@@ -352,6 +352,19 @@ fn the_gc_threshold_covers_the_derived_writes_of_each_index() {
     assert_eq!(r.sm.embed_gc_intervals(), vec![span]);
 }
 
+/// Dropping the index retires all of its derived writes: the range hands their span for the
+/// compaction to drop whole (026 FR-066).
+#[test]
+fn a_dropped_index_hands_its_derived_writes_to_go_whole() {
+    use crate::sm::RangeState;
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    assert_eq!(r.sm.embed_dropped_spans(), vec![]);
+    r.sm.set_embed_catalog(Rc::new(Catalog { shape: None }));
+    let span = teseladb_keys::space::derived_span(INDEX, START, END);
+    assert_eq!(r.sm.embed_dropped_spans(), vec![span]);
+}
+
 #[test]
 fn a_successor_applied_first_retires_its_predecessor_when_the_mark_passes_it() {
     let mut r = Replica::new();

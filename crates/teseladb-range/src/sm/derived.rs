@@ -528,6 +528,17 @@ impl RangeSm {
             .map(|index| teseladb_keys::space::derived_span(index, &self.start, &self.end))
             .collect()
     }
+
+    /// The intervals of the derived writes of the indexes the range knows and its catalog no
+    /// longer holds: dropping an index retires all of its derived writes (026 FR-066).
+    pub(super) fn dropped_intervals(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let Some(catalog) = &self.derived.catalog else { return Vec::new() };
+        self.embed_indexes()
+            .into_iter()
+            .filter(|index| catalog.shape(*index).is_none())
+            .map(|index| teseladb_keys::space::derived_span(index, &self.start, &self.end))
+            .collect()
+    }
 }
 
 /// The ordinal and stored value of each key an order writes: one per passage, or ordinal 0 for a

@@ -150,6 +150,10 @@ impl RangeState for CoreSm {
         self.range().map(RangeState::embed_gc_intervals).unwrap_or_default()
     }
 
+    fn embed_dropped_spans(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.range().map(RangeState::embed_dropped_spans).unwrap_or_default()
+    }
+
     fn shared_archive(&self) -> Option<std::sync::Arc<teseladb_range::archive::Archive>> {
         self.range().and_then(RangeState::shared_archive)
     }

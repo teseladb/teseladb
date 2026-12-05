@@ -324,6 +324,11 @@ pub trait RangeState {
     /// retire. Without a default, so a wrapping state machine hands them on.
     fn embed_gc_intervals(&self) -> Vec<(Vec<u8>, Vec<u8>)>;
 
+    /// The intervals of the range's derived writes of the search indexes its catalog dropped
+    /// (026 FR-066): the compaction drops them whole. Without a default, so a wrapping state
+    /// machine hands them on.
+    fn embed_dropped_spans(&self) -> Vec<(Vec<u8>, Vec<u8>)>;
+
     /// The cold tier's state, for the published view and the leader's evaluation of a write, when
     /// the range has a cut (025 FR-065). Without a default, so a wrapping state machine hands it
     /// on: with a default the node's machine gave none, and its writes neither saw the cut over
@@ -1682,6 +1687,10 @@ impl RangeState for RangeSm {
 
     fn embed_gc_intervals(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
         self.derived_intervals()
+    }
+
+    fn embed_dropped_spans(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.dropped_intervals()
     }
 
     fn released_drops(&self) -> Vec<teseladb_lsm::ReleasedDrop> {

@@ -60,13 +60,31 @@ fn date_at(doc: &[u8], field: &str) -> Option<i64> {
 pub struct GcTable {
     ranges: Vec<(Vec<u8>, Vec<u8>, Hlc)>,
     released: Vec<ReleasedDrop>,
+    /// Spans whose keys go whole: the derived writes of a dropped search index (026 FR-066).
+    dropped: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl GcTable {
     /// A table from `(start, end, threshold)` entries over disjoint ranges.
     pub fn new(mut ranges: Vec<(Vec<u8>, Vec<u8>, Hlc)>) -> GcTable {
         ranges.sort_by(|a, b| a.0.cmp(&b.0));
-        GcTable { ranges, released: Vec::new() }
+        GcTable { ranges, released: Vec::new(), dropped: Vec::new() }
+    }
+
+    /// This table with `spans` as the spans whose keys go whole, those of the derived writes of
+    /// the search indexes the ranges' catalog dropped (026 FR-066), in place of those it had. A
+    /// compaction drops their keys where nothing older is left below.
+    #[must_use]
+    pub fn with_dropped(&self, spans: Vec<(Vec<u8>, Vec<u8>)>) -> GcTable {
+        let mut dropped: Vec<(Vec<u8>, Vec<u8>)> =
+            spans.into_iter().filter(|(s, e)| s < e).collect();
+        dropped.sort();
+        GcTable { dropped, ..self.clone() }
+    }
+
+    /// Whether `key` is in a span that goes whole.
+    pub(crate) fn dropped(&self, key: &[u8]) -> bool {
+        self.dropped.iter().any(|(s, e)| s.as_slice() <= key && key < e.as_slice())
     }
 
     /// This table with `drops` as the released windows of the range whose keys are `within`,
@@ -82,7 +100,7 @@ impl GcTable {
             .collect();
         released.extend(drops);
         released.sort_by(|a, b| (&a.start, a.low).cmp(&(&b.start, b.low)));
-        GcTable { ranges: self.ranges.clone(), released }
+        GcTable { released, ..self.clone() }
     }
 
     /// The released windows handed.
@@ -149,7 +167,11 @@ impl GcTable {
         ranges.extend(
             intervals.iter().filter(|(s, e)| s < e).map(|(s, e)| (s.clone(), e.clone(), ts)),
         );
-        GcTable { released: self.released.clone(), ..GcTable::new(ranges) }
+        GcTable {
+            released: self.released.clone(),
+            dropped: self.dropped.clone(),
+            ..GcTable::new(ranges)
+        }
     }
 
     /// The lowest threshold of the table, if it has any.

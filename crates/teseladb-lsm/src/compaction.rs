@@ -950,6 +950,11 @@ impl CompactJob {
                 .collect(),
             // A key of a clearing's interval goes with every version (005 FR-012).
             None if self.plan.clears_key(&key) => vec![false; cands.len()],
+            // The derived writes of a dropped search index (026 FR-066), where no older version
+            // below would show again.
+            None if self.gc.dropped(&key) && self.plan.nothing_below(&key) => {
+                vec![false; cands.len()]
+            }
             None => {
                 let mut keep = gc::keep(
                     &key,

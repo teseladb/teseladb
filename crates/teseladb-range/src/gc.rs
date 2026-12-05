@@ -140,6 +140,18 @@ impl RangeHost {
             self.released_handed.insert(*g, drops);
             moved = true;
         }
+        // The derived writes of the search indexes the catalog dropped go whole (026 FR-066).
+        let dropped: Vec<(Vec<u8>, Vec<u8>)> = self
+            .ranges
+            .keys()
+            .filter_map(|g| core.state_machine(*g))
+            .flat_map(|s| s.embed_dropped_spans())
+            .collect();
+        if dropped != self.dropped_handed {
+            lsm.set_dropped(dropped.clone());
+            self.dropped_handed = dropped;
+            moved = true;
+        }
         drop(lsm);
         self.gc_handed = Some(marks);
         moved

@@ -119,6 +119,14 @@ impl Lsm {
         self.refresh_gc();
     }
 
+    /// Hands the spans of the derived writes of the search indexes the core's ranges know and
+    /// their catalog dropped (026 FR-066), in place of those handed before: compactions drop their
+    /// keys from now on.
+    pub fn set_dropped(&mut self, spans: Vec<(Vec<u8>, Vec<u8>)>) {
+        self.gc_handed = self.gc_handed.with_dropped(spans);
+        self.refresh_gc();
+    }
+
     /// Sets `threshold` as the GC threshold of one range's `intervals`, leaving the thresholds
     /// handed for other keys as they are; like [`Lsm::set_gc_thresholds`], it waits for the
     /// ingestion over the intervals of a clearing.
