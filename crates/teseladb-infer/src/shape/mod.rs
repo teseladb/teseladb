@@ -11,6 +11,7 @@
 //! the operators that compute shapes, and [`symbolic`] has the arithmetic of named dimensions.
 
 pub mod bodies;
+pub mod builders;
 pub mod data_propagation;
 pub mod function;
 pub mod infer;

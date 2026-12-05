@@ -11,14 +11,16 @@ use std::collections::BTreeMap;
 
 use teseladb_names::ONNX_DOMAIN_DEFAULT as STD;
 
-use super::bodies::{function_body, has_function};
+use super::bodies::{function_body, has_function, schema_body};
 use super::function::{
     FunctionError, FunctionSource, MAX_FUNCTION_DEPTH, body_graph, expand, expand_model,
 };
 use super::parser::Parser;
 use super::parser::proto::FunctionText;
 use crate::model::section::write_section;
-use crate::model::{AttrValue, Attribute, Graph, GraphError, Model, Node, Opset, TensorValue};
+use crate::model::{
+    AttrValue, Attribute, Graph, GraphError, Model, Node, Opset, TensorValue, ValueType,
+};
 use crate::schema::{self, OpSchema};
 
 fn op(name: &str, since: i64) -> &'static OpSchema {
@@ -129,12 +131,11 @@ fn the_function_lists_the_schema_attributes_and_keeps_their_references() {
 struct Source(BTreeMap<String, FunctionText>);
 
 impl FunctionSource for Source {
-    fn body(&self, node: &Node) -> Option<FunctionText> {
+    fn body(&self, node: &Node, input_types: &[Option<ValueType>]) -> Option<FunctionText> {
         if node.domain == TEST {
             return self.0.get(&node.op_type).cloned();
         }
-        let s = schema::schema(&node.op_type, node.version, &node.domain)?.schema;
-        function_body(s, Some(node.version))
+        schema_body(node, input_types)
     }
 }
 
@@ -645,4 +646,73 @@ fn a_loaded_model_carries_its_functions_until_they_are_expanded() {
     assert_eq!(ops(&out.graph), ["Constant", "CastLike", "Add"]);
     assert_eq!(out.graph.nodes[0].attributes[0].value, AttrValue::Float(1.0));
     assert!(write_section(&out).is_ok());
+}
+
+// CastLike: a schema whose body the format builds for each call, a `Cast` to the element type of `target_type`.
+
+fn typed(dtype: crate::tensor::DataType) -> Option<ValueType> {
+    Some(ValueType { dtype, shape: None })
+}
+
+fn cast_like_call(version: i64) -> Node {
+    Node {
+        op_type: "CastLike".into(),
+        version,
+        inputs: vec![Some(0), Some(1)],
+        outputs: vec![Some(2)],
+        ..call_of_nothing()
+    }
+}
+
+#[test]
+fn cast_like_resolves_and_builds_a_cast_to_the_target_type() {
+    use super::builders::{BuildContext, context_body, has_context_function};
+    use crate::tensor::DataType;
+    let versions = [(15, 15), (18, 15), (19, 19), (20, 19), (21, 21), (23, 23), (24, 24), (26, 25)];
+    for (opset, since) in versions {
+        let r = schema::schema("CastLike", opset, STD).expect("in scope");
+        assert_eq!(r.schema.since_version, since, "opset {opset}");
+        assert!(has_context_function(r.schema) && r.inference.is_some(), "opset {opset}");
+    }
+    let types = [None, typed(DataType::I64)];
+    let s19 = schema::schema("CastLike", 19, STD).expect("19").schema;
+    let call = cast_like_call(20);
+    let f = context_body(s19, Some(20), &BuildContext::new(&call, &types)).expect("a body");
+    assert_eq!(
+        (f.inputs.as_slice(), f.outputs.as_slice()),
+        (&["input".to_string(), "target_type".into()][..], &["output".to_string()][..])
+    );
+    assert_eq!(f.opset_import[0].version, 20, "the opset requested");
+    assert_eq!(f.nodes.len(), 1);
+    let cast = &f.nodes[0];
+    assert_eq!(
+        (cast.op_type.as_str(), cast.inputs.as_slice()),
+        ("Cast", &["input".to_string()][..])
+    );
+    assert_eq!((cast.attributes[0].name.as_str(), cast.attributes[0].i), ("to", 7));
+    assert_eq!(cast.attributes[1].ref_attr_name.as_deref(), Some("saturate"));
+    let s15 = schema::schema("CastLike", 15, STD).expect("15").schema;
+    let f = context_body(s15, Some(15), &BuildContext::new(&call, &types)).expect("a body");
+    assert_eq!(f.nodes[0].attributes.len(), 1, "no saturate at 15");
+    // With the target's type unknown there is no body.
+    assert!(context_body(s19, Some(19), &BuildContext::new(&call, &[None, None])).is_none());
+}
+
+#[test]
+fn a_body_that_uses_cast_like_expands_to_operators_in_scope() {
+    use super::function::SchemaFunctions;
+    use crate::tensor::DataType;
+    let mut g = main_graph("y = Elu (x)");
+    let x = g.value_id("x").expect("x") as usize;
+    g.values[x].ty = typed(DataType::F32);
+    let source = SchemaFunctions(|n: &Node| n.op_type == "Elu" || n.op_type == "CastLike");
+    let out = expand(&g, &source).expect("expands");
+    assert_eq!(ops(&out).iter().filter(|op| **op == "Cast").count(), 3, "{:?}", ops(&out));
+    assert!(!ops(&out).contains(&"CastLike") && !ops(&out).contains(&"Elu"));
+    for n in &out.nodes {
+        assert!(schema::resolve(n).is_ok(), "{} {} in scope", n.op_type, n.version);
+        if n.op_type == "Cast" {
+            assert_eq!(n.attribute("to").map(|a| &a.value), Some(&AttrValue::Int(1)));
+        }
+    }
 }

@@ -24,8 +24,10 @@
 
 use teseladb_names::{ONNX_DOMAIN_DEFAULT, ONNX_DOMAIN_STANDARD};
 
+use super::builders::{self, BuildContext};
 use super::parser::Parser;
 use super::parser::proto::{FunctionText, OpsetText};
+use crate::model::{Node, ValueType};
 use crate::schema::{self, OpSchema};
 
 /// A body of a schema for the opsets from `opset` on.
@@ -289,6 +291,21 @@ pub fn function_body(s: &OpSchema, requested: Option<i64>) -> Option<FunctionTex
         }
     };
     Some(parse_body(s, chosen))
+}
+
+/// The body of a node from its schema, as the original's `Node::TryGetFunctionProto` takes it: the one the schema
+/// builds for the call when it has a builder, else the one written in the text syntax for the node's opset.
+#[must_use]
+pub fn schema_body(node: &Node, input_types: &[Option<ValueType>]) -> Option<FunctionText> {
+    let s = schema::schema(&node.op_type, node.version, &node.domain)?.schema;
+    if builders::has_context_function(s) {
+        return builders::context_body(
+            s,
+            Some(node.version),
+            &BuildContext::new(node, input_types),
+        );
+    }
+    function_body(s, Some(node.version))
 }
 
 fn parse_body(s: &OpSchema, b: &Body) -> FunctionText {

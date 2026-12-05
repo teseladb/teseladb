@@ -18,6 +18,7 @@ type Res = Result<(), InferenceFailure>;
 pub(super) fn inference(name: &str, since: i64) -> Option<InferenceFn> {
     let f: InferenceFn = match (name, since) {
         ("Cast", _) => cast,
+        ("CastLike", _) => cast_like,
         ("Identity", _) => identity,
         ("Reshape", 5 | 13) => reshape_5,
         ("Reshape", _) => reshape_14,
@@ -1023,6 +1024,15 @@ pub(super) fn data_propagation(name: &str, since: i64) -> Option<DataPropagation
 
 fn cast(ctx: Ctx<'_, '_, '_>) -> Res {
     ctx.elem_from_attribute("to", 0, None)?;
+    if ctx.has_n_input_shapes(1) {
+        ctx.propagate_shape(0, 0);
+    }
+    Ok(())
+}
+
+/// `CastLike`, every version: the element type of `target_type` and the shape of `input`.
+fn cast_like(ctx: Ctx<'_, '_, '_>) -> Res {
+    ctx.propagate_elem(1, 0)?;
     if ctx.has_n_input_shapes(1) {
         ctx.propagate_shape(0, 0);
     }

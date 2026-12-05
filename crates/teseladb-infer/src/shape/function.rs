@@ -24,7 +24,7 @@ use std::fmt;
 use teseladb_names::{ONNX_DOMAIN_DEFAULT, ONNX_DOMAIN_STANDARD};
 
 use super::parser::proto::{AttrText, FunctionText, GraphText, NodeText, TensorText, code};
-use crate::model::{AttrValue, Attribute, Graph, Model, Node, TensorValue, Value};
+use crate::model::{AttrValue, Attribute, Graph, Model, Node, TensorValue, Value, ValueType};
 use crate::schema::AttrType;
 use crate::tensor::DataType;
 
@@ -88,8 +88,18 @@ impl std::error::Error for FunctionError {}
 
 /// The bodies to expand.
 pub trait FunctionSource {
-    /// The body of a node, or `None` to keep the node.
-    fn body(&self, node: &Node) -> Option<FunctionText>;
+    /// The body of a node whose inputs have these types (`None` for a missing input or one of unknown type), or
+    /// `None` to keep the node.
+    fn body(&self, node: &Node, input_types: &[Option<ValueType>]) -> Option<FunctionText>;
+}
+
+/// The bodies of the schemas, for the nodes whose operator a filter takes ([`super::bodies::schema_body`]).
+pub struct SchemaFunctions<F: Fn(&Node) -> bool>(pub F);
+
+impl<F: Fn(&Node) -> bool> FunctionSource for SchemaFunctions<F> {
+    fn body(&self, node: &Node, input_types: &[Option<ValueType>]) -> Option<FunctionText> {
+        (self.0)(node).then(|| super::bodies::schema_body(node, input_types)).flatten()
+    }
 }
 
 /// A function being expanded, for the check of recursion: its domain, operator and overload.
@@ -100,7 +110,7 @@ type FunctionKey = (String, String, String);
 pub struct ModelFunctions<'m>(pub &'m [FunctionText]);
 
 impl FunctionSource for ModelFunctions<'_> {
-    fn body(&self, node: &Node) -> Option<FunctionText> {
+    fn body(&self, node: &Node, _input_types: &[Option<ValueType>]) -> Option<FunctionText> {
         let domain = normalized(&node.domain);
         self.0
             .iter()
@@ -297,7 +307,12 @@ impl Builder {
         source: &dyn FunctionSource,
         active: &mut Vec<FunctionKey>,
     ) -> Result<(), FunctionError> {
-        let Some(mut body) = source.body(&node) else {
+        let input_types: Vec<Option<ValueType>> = node
+            .inputs
+            .iter()
+            .map(|&i| i.and_then(|i| self.graph.value(i)).and_then(|v| v.ty.clone()))
+            .collect();
+        let Some(mut body) = source.body(&node, &input_types) else {
             let node = expand_subgraphs(node, source, active)?;
             self.graph.nodes.push(node);
             return Ok(());
