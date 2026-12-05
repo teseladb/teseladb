@@ -51,7 +51,7 @@ pub(crate) fn in_api_v1(name: &str) -> bool {
 const T: bool = true;
 const F: bool = false;
 
-pub(super) const COMMANDS: [CommandInfo; 168] = [
+pub(super) const COMMANDS: [CommandInfo; 171] = [
     c("_mergeAuthzCollections", "no help defined", [T, T, F, T, F, F]),
     c(
         "abortMoveCollection",
@@ -171,6 +171,11 @@ pub(super) const COMMANDS: [CommandInfo; 168] = [
     c("dropAllUsersFromDatabase", "no help defined", [T, T, F, F, F, F]),
     c("dropConnections", "Drop egress connections to specified host and port", [T, T, T, T, F, F]),
     c("dropDatabase", "no help defined", [T, T, T, F, F, T]),
+    c(
+        "dropEmbeddingModel",
+        "retire a loaded embedding model that no search index pins, with its weights",
+        [T, T, F, T, F, F],
+    ),
     c("dropIndexes", "no help defined", [T, T, F, F, F, T]),
     c("dropRole", "no help defined", [T, T, F, F, F, F]),
     c("dropSearchIndex", teseladb_names::HELP_DROP_SEARCH_INDEX, [T, T, F, F, F, F]),
@@ -242,9 +247,19 @@ pub(super) const COMMANDS: [CommandInfo; 168] = [
     c("listCollections", "no help defined", [T, T, T, F, F, T]),
     c("listCommands", "get a list of all db commands", [F, F, T, F, F, F]),
     c("listDatabases", "no help defined", [T, T, T, T, F, T]),
+    c(
+        "listEmbeddingModels",
+        "list the embedding models with their state, the nodes without a copy and the loads in progress",
+        [T, T, T, T, F, F],
+    ),
     c("listIndexes", "no help defined", [T, T, T, F, F, T]),
     c("listSearchIndexes", teseladb_names::HELP_LIST_SEARCH_INDEXES, [T, T, F, F, F, F]),
     c("listShards", "list all shards of the system", [T, T, T, T, F, F]),
+    c(
+        "loadEmbeddingModel",
+        "load a portion of a model file of an embedding model; the answer says where the next one starts",
+        [T, T, F, T, F, F],
+    ),
     c("lockInfo", "no help defined", [T, T, T, T, F, F]),
     c("logApplicationMessage", "no help defined", [T, T, T, F, F, F]),
     c("logRotate", "no help defined", [T, T, T, T, F, F]),

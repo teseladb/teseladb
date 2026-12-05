@@ -165,6 +165,9 @@ pub trait AdminBackend: Send + Sync {
     /// FR-016) with the port's authority, audited with `caller`, the port's user (`None`: a node
     /// of the cluster or without TLS).
     fn api_keys(&self, cmd: &Document, caller: Option<&UserName>) -> Answer;
+    /// Runs a command of the catalog of embedding models (`loadEmbeddingModel`, `listEmbeddingModels`,
+    /// `dropEmbeddingModel`, 026 FR-014, FR-101) with the port's authority, audited with `caller`.
+    fn embedding_models(&self, cmd: &Document, caller: Option<&UserName>) -> Answer;
 }
 
 /// The built-in role whose privileges `/metrics` asks for (013 FR-017).
@@ -283,6 +286,9 @@ pub fn route_as(
                 return answer;
             }
             if let Some(answer) = crate::admin_apikeys::route(path, req, b, caller) {
+                return answer;
+            }
+            if let Some(answer) = crate::admin_models::route(path, req, b, caller) {
                 return answer;
             }
             if let Some(rest) = path.strip_prefix(RANGE) {
@@ -1583,6 +1589,10 @@ impl AdminBackend for NodeAdmin {
         self.command_as(cmd, caller)
     }
 
+    fn embedding_models(&self, cmd: &Document, caller: Option<&UserName>) -> Answer {
+        self.command_as(cmd, caller)
+    }
+
     fn drop_tenant(&self, name: &str) -> Answer {
         crate::admin_tenants::drop(self, name)
     }
@@ -1787,6 +1797,8 @@ pub enum AdminAction {
     Tenant(crate::admin_tenants::TenantAction),
     /// `apikey create|list|revoke` (019 FR-016).
     ApiKey(crate::admin_apikeys::ApiKeyAction),
+    /// `model list|load|drop` (026 FR-014, FR-101).
+    Model(crate::admin_models::ModelAction),
 }
 
 /// Options of `teseladb admin`.
@@ -1992,10 +2004,12 @@ pub fn parse(args: &[String]) -> Result<AdminOpts, String> {
             match (
                 crate::admin_tenants::parse(words, &opts),
                 crate::admin_apikeys::parse(words, &opts),
+                crate::admin_models::parse(words, &opts),
             ) {
-                (Some(t), _) => AdminAction::Tenant(t?),
-                (None, Some(k)) => AdminAction::ApiKey(k?),
-                (None, None) => return Err((*ADMIN_USAGE).to_owned()),
+                (Some(t), _, _) => AdminAction::Tenant(t?),
+                (None, Some(k), _) => AdminAction::ApiKey(k?),
+                (None, None, Some(m)) => AdminAction::Model(m?),
+                (None, None, None) => return Err((*ADMIN_USAGE).to_owned()),
             }
         }
     };
@@ -2128,6 +2142,8 @@ pub fn run(o: &AdminOpts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 return 1;
             }
         },
+        // A load takes one request per portion.
+        AdminAction::Model(m) => return crate::admin_models::run(o, m, out, err),
     };
     let tls = match o.tls.client() {
         Ok(t) => t,
@@ -2254,6 +2270,7 @@ fn text(action: &AdminAction, doc: Option<&Document>, raw: &[u8]) -> String {
         AdminAction::Tenant(t) => out.push_str(&crate::admin_tenants::text(t, doc)),
         AdminAction::Metrics => out.push_str(&String::from_utf8_lossy(raw)),
         AdminAction::ApiKey(k) => out.push_str(&crate::admin_apikeys::text(k, doc)),
+        AdminAction::Model(m) => out.push_str(&crate::admin_models::text(m, doc)),
         AdminAction::Split { .. }
         | AdminAction::Merge { .. }
         | AdminAction::Relocate { .. }
@@ -2593,6 +2610,10 @@ mod tests {
         fn api_keys(&self, cmd: &Document, caller: Option<&UserName>) -> Answer {
             self.callers.lock().unwrap().push(caller.map(|u| u.user.clone()));
             self.called(format!("apikeys {}", cmd.iter().next().map_or("", |(k, _)| k)))
+        }
+        fn embedding_models(&self, cmd: &Document, caller: Option<&UserName>) -> Answer {
+            self.callers.lock().unwrap().push(caller.map(|u| u.user.clone()));
+            self.called(format!("models {}", cmd.iter().next().map_or("", |(k, _)| k)))
         }
         fn tenants(&self) -> Answer {
             self.called("tenants".into())

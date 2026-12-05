@@ -971,8 +971,10 @@ impl NodeLogic {
 
     /// As Group 0's leader, registers a built-in model of this binary once every node announces it with the same
     /// version and SHA-256 (026 FR-012); one at a time.
+    /// As Group 0's leader, also moves a loaded model to `READY` once every node has its whole copy, and out of the
+    /// catalog once a `RETIRING` one is on no node (026 FR-014, FR-015).
     fn register_builtins(&mut self) {
-        if self.builtins.is_empty() || self.builtin_op.is_some() || !self.is_leader() {
+        if self.builtin_op.is_some() || !self.is_leader() {
             return;
         }
         let next = self
@@ -981,6 +983,11 @@ impl NodeLogic {
         if let Some(entry) = next {
             self.builtin_op =
                 self.send_group0(Group0Command::RegisterEmbeddingModel(Box::new(entry)));
+            return;
+        }
+        let change = self.group0().and_then(crate::embed_models::due_state_change);
+        if let Some(cmd) = change {
+            self.builtin_op = self.send_group0(cmd);
         }
     }
 
@@ -1617,6 +1624,22 @@ impl NodeLogic {
                     Some(_) | None => CatalogAnswer::Unavailable,
                 };
                 let _ = reply.send(a);
+            }
+            CatalogReq::EmbedModels => {
+                let a = match self.group0() {
+                    Some(sm) if sm.bootstrapped() => {
+                        CatalogAnswer::EmbedModels(Box::new(crate::embed_models::view_of(sm)))
+                    }
+                    Some(_) | None => CatalogAnswer::Unavailable,
+                };
+                let _ = reply.send(a);
+            }
+            // What the keeper of the copies has now goes in the next announcement (026 FR-014).
+            CatalogReq::EmbedCopies { copies, free } => {
+                self.inference.copies = copies;
+                self.inference.model_memory_free = free;
+                self.announce_inference();
+                let _ = reply.send(CatalogAnswer::Done(None));
             }
             CatalogReq::Principal { kind, db, name } => {
                 let a = match self.group0() {

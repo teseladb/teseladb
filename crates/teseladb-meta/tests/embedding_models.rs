@@ -193,3 +193,20 @@ fn a_snapshot_of_format_28_restores_with_an_empty_catalog() {
     assert_eq!(old.catalog, sm.catalog);
     assert_eq!(old.split_cores, sm.split_cores);
 }
+
+/// 026 T084 (FR-014): a node without the whole copy of a `READY` loaded model, one that joined or lost it, takes no
+/// replica until it announces the copy; a model in `REGISTERING` holds no node back.
+#[test]
+fn a_node_without_the_copy_of_a_ready_model_takes_no_replica() {
+    let mut sm = cluster(SNAPSHOT_VERSION);
+    assert_eq!(sm.apply_command(10, &register()), Group0Result::Ok);
+    let models = &mut sm.embedding_models;
+    assert!(models.holds_ready_copies(NodeId(1)) && models.holds_ready_copies(NodeId(9)));
+    models.announce(NodeId(1), inference(true));
+    models.announce(NodeId(2), inference(true));
+    assert!(models.set_state(&key(), StateChange::Ready, &[NodeId(1), NodeId(2)]).is_ok());
+    assert!(models.holds_ready_copies(NodeId(1)));
+    models.announce(NodeId(2), inference(false));
+    assert!(!models.holds_ready_copies(NodeId(2)), "it lost its copy");
+    assert!(!models.holds_ready_copies(NodeId(9)), "it announced nothing yet");
+}

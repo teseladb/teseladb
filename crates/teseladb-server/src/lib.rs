@@ -12,6 +12,7 @@ pub const USER_AGENT: &str = "teseladb";
 
 pub mod admin;
 pub mod admin_apikeys;
+pub mod admin_models;
 pub mod admin_http;
 pub mod admin_tenant_state;
 pub mod admin_tenants;
@@ -47,6 +48,7 @@ pub mod diag;
 pub mod diagnostic_capture;
 pub mod embed_catalog;
 pub mod embed_metrics;
+pub mod embed_models;
 pub mod engine_jobs;
 pub mod enroll;
 pub mod fold_pool;

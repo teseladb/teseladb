@@ -16,6 +16,8 @@ pub mod deep_stack;
 pub mod dma;
 pub mod host;
 mod linux;
+/// Model files mapped read-only, paged in and locked in memory (026 FR-014).
+pub mod model_map;
 /// Network namespaces and `veth` pairs, for the tests of AF_XDP (012 FR-033).
 pub use linux::netns;
 /// AF_XDP and its XDP program (012 FR-033).

@@ -634,3 +634,117 @@ fn the_tenant_subcommands_take_every_option_as_text_and_json() {
     assert!(err.contains("nobody"), "{err}");
     node.stop();
 }
+
+/// A static model file of `rows` rows named `name`, of a few portions of the administration port.
+fn model_file(name: &str, rows: u64) -> Vec<u8> {
+    use teseladb_embed::executor as ex;
+    use teseladb_embed::weights::descriptor::{
+        Descriptor, Kind, Level, ParamValue, Parameter, Pooling, TokenizerKind,
+    };
+    use teseladb_embed::weights::format::DType;
+    use teseladb_embed::weights::model_writer::{TensorData, write_model};
+    let d = Descriptor {
+        name,
+        version: 1,
+        level: Level::Static,
+        kind: Kind::Embedding,
+        executor: ex::STATIC_NAME,
+        architecture: vec![Parameter { key: ex::PARAM_SCALE, value: ParamValue::Float(0.5) }],
+        dimensions: 4,
+        matryoshka_dimensions: vec![],
+        tokenizer: TokenizerKind::WordPiece,
+        tokenizer_version: 1,
+        max_tokens: 512,
+        pooling: Pooling::Mean,
+        normalize: true,
+        query_prefix: "",
+        document_prefix: "",
+        license: "MIT",
+        origin: "test origin at revision 0",
+    };
+    let n = usize::try_from(rows).unwrap();
+    let embeddings: Vec<u8> = (0..n * 4).map(|i| (i % 251) as u8).collect();
+    let weights = vec![1u8; n];
+    let tensors = [
+        TensorData {
+            name: ex::TENSOR_EMBEDDINGS,
+            dtype: DType::I8,
+            shape: &[rows, 4],
+            bytes: &embeddings,
+        },
+        TensorData {
+            name: ex::TENSOR_TOKEN_WEIGHTS,
+            dtype: DType::U8,
+            shape: &[rows],
+            bytes: &weights,
+        },
+        TensorData { name: ex::TENSOR_VOCABULARY, dtype: DType::U8, shape: &[3], bytes: b"abc" },
+    ];
+    write_model(&d, &[], &tensors).unwrap()
+}
+
+/// 026 T085 (FR-014, FR-101): `teseladb admin model list|load|drop` by the routes `/admin/models…` of `admin-cli.md`.
+/// A load goes by portions under the port's 1 MiB body cap and goes on from the `nextOffset` of a load an earlier
+/// run left half done; `--from` says what it waits for and sends nothing.
+#[test]
+fn the_model_subcommands_load_list_and_drop_by_portions() {
+    use std::net::SocketAddr;
+    use teseladb_bson::Value;
+    use teseladb_server::admin_http::{Method, request_with};
+    use teseladb_server::admin_models::{LOAD, MODELS, PORTION};
+    use teseladb_server::node::{Node, NodeConfig};
+    let cfg = NodeConfig {
+        cores: Some(1),
+        admin_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+        ..NodeConfig::default()
+    };
+    let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(std::time::Duration::from_secs(30)));
+    let at = node.admin_addr().unwrap().to_string();
+    let file = model_file("acme/cli", 300_000);
+    assert!(file.len() > 2 * PORTION, "three portions");
+    let path = std::env::temp_dir().join(format!("teseladb-cli-model-{}", std::process::id()));
+    std::fs::write(&path, &file).unwrap();
+    // An earlier run sent the first portion and stopped.
+    let sha: [u8; 32] = file[file.len() - 32..].try_into().unwrap();
+    let first = teseladb_bson::Document::new()
+        .with("name", "acme/cli")
+        .with("offset", Value::Int64(0))
+        .with("totalBytes", Value::Int64(file.len() as i64))
+        .with("sha256", Value::Binary { subtype: 0, bytes: sha.to_vec() })
+        .with("memoryBytes", Value::Int64(file.len() as i64))
+        .with("data", Value::Binary { subtype: 0, bytes: file[..PORTION].to_vec() });
+    let body = teseladb_rest::media::encode(&first, teseladb_rest::media::Format::Relaxed).unwrap();
+    let (status, _) =
+        request_with(&at, None, Method::Post, &format!("{MODELS}/{LOAD}"), &body).unwrap();
+    assert_eq!(status, 200);
+    let list = admin_ok(&at, &["model", "list"]);
+    assert!(list.contains(&format!("load\tacme/cli\t{PORTION}/{}", file.len())), "{list}");
+    let out = admin_ok(&at, &["model", "load", path.to_str().unwrap()]);
+    assert_eq!(out, "model acme/cli REGISTERING\n");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let list = admin_ok(&at, &["model", "list"]);
+        if list.contains("acme/cli\t1\tREADY\tcustom") {
+            assert!(list.contains(&format!("memoryBytes={}", file.len())), "{list}");
+            assert!(!list.contains("load\t"), "{list}");
+            break;
+        }
+        assert!(std::time::Instant::now() < end, "never READY: {list}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let json = admin_ok(&at, &["model", "list", "--format", "json"]);
+    assert!(json.contains("\"missingOn\""), "{json}");
+    assert_eq!(admin_ok(&at, &["model", "drop", "acme/cli"]), "model acme/cli dropped\n");
+    let (code, _, err) = admin(&at, &["model", "drop", "acme/none"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("acme/none"), "{err}");
+    let (code, _, err) =
+        admin(&at, &["model", "load", "teseladb/static-en-1", "--from", "/originals"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("tokenizer"), "{err}");
+    let (code, _, err) = admin(&at, &["model", "load"]);
+    assert_eq!(code, 2, "{err}");
+    let _ = std::fs::remove_file(&path);
+    node.stop();
+}

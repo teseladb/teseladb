@@ -363,6 +363,9 @@ pub struct NodeConfig {
     /// The built-in models of this binary with the fields of their descriptors (026 FR-012): as Group 0's leader, the
     /// node registers each once every node announces it.
     pub builtin_models: Vec<teseladb_meta::embedding_models::ModelEntry>,
+    /// How long a load of an embedding model waits for its next portion before it is deleted with its portions (026
+    /// FR-014): an hour; the tests shorten it.
+    pub embed_load_abandon: Duration,
 }
 
 impl Default for NodeConfig {
@@ -421,6 +424,9 @@ impl Default for NodeConfig {
                 crate::cli::EmbedOpts::default().model_memory_bytes,
             ),
             builtin_models: Vec::new(),
+            embed_load_abandon: Duration::from_millis(
+                teseladb_wire::commands::embedding_models::ABANDON_MS,
+            ),
         }
     }
 }
@@ -849,6 +855,8 @@ pub struct Node {
     client: Option<ClientListener>,
     /// What opens and closes the replica set port as Group 0 says (018 FR-016).
     replica_port: Option<crate::replica_port::PortKeeper>,
+    /// The keeper of this node's copies of the loaded embedding models (026 FR-014).
+    embed_models: Option<crate::client_tasks::Task>,
     /// The administration port (007 FR-020).
     admin: Option<crate::node_ports::AdminPort>,
     http: Option<crate::node_ports::HttpPort>,
@@ -1557,6 +1565,30 @@ impl Node {
             fold_pieces,
             fold_spans,
         });
+        // The built-in models' tables are paged in and locked before any port takes a client, and the copies of the
+        // loaded models have their keeper (026 FR-014).
+        crate::embed_models::pin_builtin_tables(crate::embed_models::BUILTIN_TABLES);
+        let embed_models = crate::embed_models::spawn(
+            NodeHandle {
+                node: node_id,
+                senders: senders.iter().map(CoreSender::senders).collect(),
+                clock: clock.clone(),
+                sessions: sessions.clone(),
+                routes: routes.clone(),
+                auth: auth.clone(),
+                shutdown: shutdown.clone(),
+                views: views.clone(),
+                origin,
+                data_dir: cfg.data_dir.clone(),
+                folds: folds.clone(),
+                fold_pieces,
+                fold_spans,
+            },
+            crate::embed_models::Keep {
+                budget: cfg.inference.model_memory_free,
+                abandon: cfg.embed_load_abandon,
+            },
+        );
         let client = match &cfg.client {
             None => None,
             Some(c) => {
@@ -1863,6 +1895,7 @@ impl Node {
             cores_run: threads,
             client,
             replica_port,
+            embed_models,
             admin,
             http,
             sql,
@@ -2151,6 +2184,9 @@ impl Node {
         let Some(engine) = self.engine.take() else { return };
         if let Some(p) = self.replica_port.take() {
             p.stop();
+        }
+        if let Some(t) = self.embed_models.take() {
+            t.stop();
         }
         // A command still running keeps its connection's task, and so the stop of the clients' port, waiting: a SQL
         // statement whose fragments never answer (a test that held them and failed before it let them go) waited

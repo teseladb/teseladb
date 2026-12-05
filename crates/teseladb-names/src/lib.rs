@@ -292,6 +292,10 @@ pub const CATALOG_MODELS: [&str; 9] = [
     MODEL_SPARSE_MULTILINGUAL_1,
 ];
 
+/// The licences a loaded model's file may carry (constitution 4.4.0, principle V; 026 FR-014): any other one is
+/// refused when the last portion of `loadEmbeddingModel` arrives.
+pub const MODEL_LICENSES: [&str; 4] = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause"];
+
 /// The `api` of a provider whose API embeds with a mode (`query` or `document`) and reranks
 /// (`contracts/provider.md`), as `setEmbeddingProvider` takes it.
 pub const PROVIDER_API_WITH_RERANK: &str = "voyage";

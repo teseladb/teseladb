@@ -31,6 +31,7 @@ pub mod chunks;
 pub mod cluster_admin;
 pub mod coll_mod_kinds;
 mod command_list;
+pub mod embedding_models;
 mod min_max;
 pub(crate) use command_list::in_api_v1;
 mod coll_stats_shards;
@@ -949,6 +950,44 @@ pub trait Backend {
             "cannot embed the query text: this node has no embedding service",
         ))
     }
+    /// The catalog of embedding models of this node's copy of Group 0, with the nodes that are not removed and the
+    /// names of the search indexes that pin a model (026 FR-014, FR-015). A backend without a catalog refuses it.
+    fn embed_models(&mut self) -> Result<embedding_models::EmbedModelsView, CommandError> {
+        Err(CommandError::new(
+            crate::error::ILLEGAL_OPERATION,
+            "this node has no catalog of embedding models",
+        ))
+    }
+    /// Proposes a change of the catalog of embedding models (kinds 57 and 58) and waits until this node's copy applied
+    /// it: what Group 0 refused, if it refused it.
+    fn embed_model_change(
+        &mut self,
+        _cmd: teseladb_meta::command::Group0Command,
+    ) -> Result<Result<(), teseladb_meta::embedding_models::ModelError>, CommandError> {
+        Err(CommandError::new(
+            crate::error::ILLEGAL_OPERATION,
+            "this node has no catalog of embedding models",
+        ))
+    }
+    /// Writes the bytes of the model file `sha` at `offset` into this node's copy, as `loadEmbeddingModel` reads its
+    /// portions back from the system collection (026 FR-014).
+    fn embed_copy_put(
+        &mut self,
+        _sha: &[u8; 32],
+        _offset: u64,
+        _bytes: &[u8],
+    ) -> Result<(), CommandError> {
+        Ok(())
+    }
+    /// Checks this node's whole copy of the model file `sha` of `total` bytes: the catalog entry its descriptor gives,
+    /// or why the file is refused. A backend that checks no model file refuses every one.
+    fn embed_copy_check(
+        &mut self,
+        _sha: &[u8; 32],
+        _total: u64,
+    ) -> Result<Result<teseladb_meta::embedding_models::ModelEntry, String>, CommandError> {
+        Ok(Err("this node does not check model files".to_owned()))
+    }
     /// The highest feature compatibility version every node of the cluster runs (007 FR-027),
     /// if one runs less than this binary's latest.
     fn fcv_limit(&mut self) -> Result<Option<String>, CommandError> {
@@ -1730,6 +1769,7 @@ pub fn data_command_names() -> impl Iterator<Item = &'static str> {
         .chain(&users::NAMES)
         .chain(&roles::NAMES)
         .chain(&api_keys::NAMES)
+        .chain(&embedding_models::NAMES)
         .chain(&replset::NAMES)
         .copied()
 }
@@ -2165,6 +2205,10 @@ fn dispatch<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Comma
         other if api_keys::NAMES.contains(&other) => {
             let name = other.to_owned();
             api_keys::run(ctx).unwrap_or_else(|| Err(not_found_error(&name)))
+        }
+        other if embedding_models::NAMES.contains(&other) => {
+            let name = other.to_owned();
+            embedding_models::run(ctx).unwrap_or_else(|| Err(not_found_error(&name)))
         }
         other if replset::NAMES.contains(&other) => {
             let name = other.to_owned();

@@ -198,6 +198,13 @@ pub struct Mem {
     pub next_local: u32,
     pub unnumbered: bool,
     pub one_phase: usize,
+    /// The catalog of embedding models of Group 0 with its live nodes (026 FR-014).
+    pub embed_models: teseladb_wire::commands::embedding_models::EmbedModelsView,
+    /// What the node's check of a whole model file gives, by its SHA-256.
+    pub embed_files:
+        BTreeMap<[u8; 32], Result<teseladb_meta::embedding_models::ModelEntry, String>>,
+    /// The node's copies of model files, as `loadEmbeddingModel` wrote them.
+    pub embed_copies: BTreeMap<[u8; 32], Vec<u8>>,
     /// The one-phase commits of client transactions, by session and number, with their marks
     /// (008 FR-022), and those a recovery refused.
     pub decided: BTreeMap<(u128, i64), Hlc>,
@@ -1110,6 +1117,52 @@ impl Backend for Mem {
     ) -> Result<teseladb_wire::commands::search_indexes::EmbedCatalog, CommandError> {
         self.embed_catalog_asked.push(tenant);
         Ok(self.embed_catalog.clone())
+    }
+
+    fn embed_models(
+        &mut self,
+    ) -> Result<teseladb_wire::commands::embedding_models::EmbedModelsView, CommandError> {
+        Ok(self.embed_models.clone())
+    }
+
+    fn embed_model_change(
+        &mut self,
+        cmd: teseladb_meta::command::Group0Command,
+    ) -> Result<Result<(), teseladb_meta::embedding_models::ModelError>, CommandError> {
+        use teseladb_meta::command::Group0Command as C;
+        let live = self.embed_models.live.clone();
+        let m = &mut self.embed_models.models;
+        Ok(match cmd {
+            C::RegisterEmbeddingModel(e) => m.register(&e, &live),
+            C::SetEmbeddingModelState { model, change } => m.set_state(&model, change, &live),
+            other => panic!("not a change of the catalog of models: {other:?}"),
+        })
+    }
+
+    fn embed_copy_put(
+        &mut self,
+        sha: &[u8; 32],
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), CommandError> {
+        let copy = self.embed_copies.entry(*sha).or_default();
+        let at = usize::try_from(offset).unwrap();
+        copy.truncate(at);
+        copy.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn embed_copy_check(
+        &mut self,
+        sha: &[u8; 32],
+        total: u64,
+    ) -> Result<Result<teseladb_meta::embedding_models::ModelEntry, String>, CommandError> {
+        let whole = self.embed_copies.get(sha).is_some_and(|c| c.len() as u64 == total);
+        Ok(match self.embed_files.get(sha) {
+            Some(r) if whole => r.clone(),
+            Some(_) => Err("the copy is not whole".to_owned()),
+            None => Err("not a model file".to_owned()),
+        })
     }
 
     fn embed_query(
