@@ -4,8 +4,8 @@
 //!
 //! The planner reads a call's arguments as constants and checks them ([`search_call`]) before anything is searched;
 //! the node's [`TableSearcher`] runs the search once per call, at the statement's mark, and its rows become the table
-//! of the call: `_id` and `score`, and for `vector_search()` the columns of the passage, which stay `NULL` until the
-//! index scores passages (026 FR-041). A catalogue without a searcher (a statement planned without a node) refuses
+//! of the call: `_id` and `score`, and for `vector_search()` the columns of the best passage of each document, `NULL`
+//! over a `vector` field, which has no passages (026 FR-041). A catalogue without a searcher (a statement planned without a node) refuses
 //! the functions.
 
 use std::borrow::Cow;

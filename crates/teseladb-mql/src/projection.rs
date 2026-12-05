@@ -16,7 +16,7 @@ use crate::value::{OwnedValue, is_number, truncate_i64, truthy};
 use crate::vm::project::Projector;
 
 /// `$meta` names the reference server accepts.
-pub const META_NAMES: [&str; 14] = [
+pub const META_NAMES: [&str; 15] = [
     "textScore",
     "indexKey",
     "recordId",
@@ -27,6 +27,8 @@ pub const META_NAMES: [&str; 14] = [
     "searchScoreDetails",
     "searchSequenceToken",
     "vectorSearchScore",
+    // TeselaDB's own (026 FR-041): the best passage of a `$vectorSearch` result.
+    "vectorSearchPassage",
     "score",
     "scoreDetails",
     "geoNearDistance",
@@ -487,6 +489,7 @@ impl Projection {
         for (name, what) in [
             ("searchScore", "$search score"),
             ("vectorSearchScore", "$vectorSearch score"),
+            ("vectorSearchPassage", "$vectorSearch passage"),
             ("score", "score"),
             ("scoreDetails", "scoreDetails"),
         ] {

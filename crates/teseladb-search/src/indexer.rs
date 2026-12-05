@@ -46,6 +46,22 @@ pub struct Found {
     pub details: Option<crate::index::Explanation>,
     /// Its highlights, when the query asks for `highlight`.
     pub highlights: Option<teseladb_bson::Value>,
+    /// Its best passage, when `$vectorSearch` reads an automatic embedding field (026 FR-041).
+    pub passage: Option<FoundPassage>,
+}
+
+/// The passage of a document that scored it (026 FR-041): where its text is in the document, for
+/// `{$meta: "vectorSearchPassage"}`, which reads the text from the document itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundPassage {
+    /// The path of the field.
+    pub path: String,
+    /// Its ordinal; for `array`, the element's index.
+    pub ordinal: u32,
+    /// First byte in the field's value (in the element, for `array`).
+    pub start: u32,
+    /// Byte after the last.
+    pub end: u32,
 }
 
 /// A segment written as an immutable file (FR-012): its range `[start, end)` and the bytes.
@@ -466,6 +482,7 @@ impl Indexer {
                         token: None,
                         details,
                         highlights: None,
+                        passage: None,
                     });
                 }
             }

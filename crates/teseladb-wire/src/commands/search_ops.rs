@@ -29,7 +29,7 @@ use teseladb_search::embed_source::{EmbedJob, EmbedSource, Progress};
 use teseladb_search::index::MemIndex;
 use teseladb_search::indexer::{Found, Indexer, SegmentFile};
 use teseladb_search::query::search::SearchError;
-use teseladb_search::query::vector_search::{self, QueryText, VectorQuery};
+use teseladb_search::query::vector_search::{self, QueryText, VectorQuery, passages};
 use teseladb_search::vector_indexer::VectorIndexer;
 
 use super::query::documents_of;
@@ -216,6 +216,10 @@ impl EmbedJob for BoxedJob<'_> {
     fn clipped(&self) -> bool {
         self.0.clipped()
     }
+
+    fn count_tokens(&mut self, text: &str) -> usize {
+        self.0.count_tokens(text)
+    }
 }
 
 /// The [`EmbedSource`] the indexer takes from the [`DocumentEmbedder`] a backend gives.
@@ -363,6 +367,10 @@ pub struct SearchIndexes {
     background: bool,
     /// The definition each index the builder is filling for the first time will serve.
     building: BTreeMap<[u8; 12], Served>,
+    /// The segments of a build whose pass ended before it did (its time ran out, a range had no
+    /// leader): the next pass goes on from their mark instead of reading and embedding every
+    /// document again (026 FR-032).
+    unfinished: BTreeMap<[u8; 12], Built>,
     /// The indexes whose segments a query holds now, with what they serve: they are still
     /// served, so the builder does not build them again and the listing keeps their status.
     borrowed: BTreeMap<[u8; 12], Served>,
@@ -460,6 +468,7 @@ impl SearchIndexes {
     /// Forgets index `id` (dropped), and its file.
     pub fn forget(&mut self, id: &[u8; 12]) -> Result<(), String> {
         self.building.remove(id);
+        self.unfinished.remove(id);
         self.built.remove(id);
         self.failed.remove(id);
         self.received.remove(id);
@@ -805,8 +814,16 @@ pub fn build_index<B: Backend + ?Sized>(
     coll: &CollectionEntry,
     entry: &SearchIndexEntry,
 ) -> Result<(), CommandError> {
-    let received = lock(shared).search.received.remove(&entry.id);
-    let mut built = fresh(coll, entry, received)?;
+    let (unfinished, received) = {
+        let mut indexes = lock(shared);
+        let unfinished = indexes.search.unfinished.remove(&entry.id);
+        (unfinished, indexes.search.received.remove(&entry.id))
+    };
+    // A file that came after the unfinished build (a range's snapshot) is newer than it.
+    let mut built = match (unfinished, received) {
+        (Some(b), None) if b.version == entry.version => b,
+        (_, received) => fresh(coll, entry, received)?,
+    };
     let serving = Served {
         version: built.version,
         defined_ms: built.defined_ms,
@@ -970,6 +987,9 @@ fn fail(shared: &Shared, entry: &SearchIndexEntry, mut built: Built, e: &Command
     // What it embedded before the failure counts too.
     lock(shared).search.note_embedding(entry.id, &mut built);
     if e.code != UNKNOWN_ERROR {
+        // The pass ended before the build (its time ran out, a range had no leader): the next
+        // one goes on from what this one applied. Its segments are whole up to their mark.
+        lock(shared).search.unfinished.insert(entry.id, built);
         return;
     }
     let failed = Served {
@@ -1719,6 +1739,11 @@ fn scored(found: Vec<Found>, name: &str) -> Vec<Scored> {
             }
             if let Some(h) = f.highlights {
                 meta.insert(HIGHLIGHTS.to_owned(), h);
+            }
+            // The best passage, its text read from the document as the query reads it (026 FR-041).
+            if let Some(p) = &f.passage {
+                let passage = Value::Document(passages::passage_meta(&f.doc, p));
+                meta.insert(passages::VECTOR_SEARCH_PASSAGE.to_owned(), passage);
             }
             Scored { doc: f.doc, meta }
         })

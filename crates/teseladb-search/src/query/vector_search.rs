@@ -15,6 +15,10 @@ use teseladb_bson::{Document, Value};
 use super::search::SearchError;
 use crate::definition::{AutoEmbedField, Quantization, VectorDefinition, VectorField};
 
+pub mod passages;
+
+pub use passages::ScoreMode;
+
 /// The highest `numCandidates`.
 pub const MAX_CANDIDATES: i64 = 10_000;
 
@@ -50,6 +54,8 @@ pub struct VectorQuery {
     pub filter: Option<Document>,
     /// The paths the prefilter reads, in the order given.
     pub filter_paths: Vec<String>,
+    /// `nestedOptions.scoreMode`: how the passages of a document score it (026 FR-041).
+    pub score_mode: ScoreMode,
 }
 
 /// The text of a query that the coordinator embeds with the model of the index's field (026
@@ -375,6 +381,7 @@ impl VectorQuery {
             }
             Some(_) => return Err(shape("filter", FILTER_TYPES)),
         };
+        let score_mode = ScoreMode::parse(spec)?;
         Ok(VectorQuery {
             index,
             path,
@@ -385,6 +392,7 @@ impl VectorQuery {
             text,
             filter,
             filter_paths,
+            score_mode,
         })
     }
 

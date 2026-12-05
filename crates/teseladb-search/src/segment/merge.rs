@@ -16,6 +16,7 @@ use teseladb_keys::Hlc;
 
 use crate::segment::data::{FieldData, Passage, SegmentData, VectorData};
 use crate::segment::manifest::ModelPin;
+use crate::segment::passages::rows_of;
 
 /// Why segments do not merge.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,7 +138,8 @@ pub fn merge(
                 values: Vec::new(),
             });
             let rows = out.passages.entry(name.clone()).or_default();
-            for (row, vector) in passages_of(seg, name, v) {
+            // A segment without the field's passages (version 1) gives one per document.
+            for (row, vector) in rows_of(seg, name) {
                 if let Some(doc) = renumber[row.doc as usize] {
                     rows.push(Passage { doc, ..row });
                     o.values.push(vector.clone());
@@ -174,24 +176,6 @@ pub fn merge(
         f.terms.retain(|_, list| !list.is_empty());
     }
     Ok((out, deletes, model.clone()))
-}
-
-/// The passages of field `name` of `seg` with their vectors `v`: its `passages` section, or, in
-/// a segment without one, a passage for each document with a vector, as a version 1 segment reads
-/// (026 FR-035), with no offsets.
-fn passages_of<'a>(
-    seg: &'a SegmentData,
-    name: &str,
-    v: &'a VectorData,
-) -> Vec<(Passage, &'a Option<Vec<f32>>)> {
-    match seg.passages.get(name) {
-        Some(rows) => rows.iter().copied().zip(&v.values).collect(),
-        None => (0..)
-            .zip(&v.values)
-            .filter(|(_, vector)| vector.is_some())
-            .map(|(doc, vector)| (Passage { doc, ..Passage::default() }, vector))
-            .collect(),
-    }
 }
 
 #[cfg(test)]

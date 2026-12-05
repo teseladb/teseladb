@@ -73,6 +73,10 @@ name = "embed_build"
 harness = false
 
 [[test]]
+name = "embed_redefine"
+harness = false
+
+[[test]]
 name = "embed_split"
 harness = false
 

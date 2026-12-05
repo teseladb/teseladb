@@ -8,9 +8,11 @@ use std::sync::Arc;
 use teseladb_bson::{Document, RawDoc, Value};
 use teseladb_exec::pipeline::search::Scored;
 use teseladb_meta::catalog::Namespace;
+use teseladb_search::query::vector_search::passages;
 use teseladb_sql::catalog::TableName;
 use teseladb_sql::table_search::{
-    Fusion, ID_COLUMN, SCORE_COLUMN, SearchCall, SearchFunction, SearchQuery, TableSearcher,
+    Fusion, ID_COLUMN, PASSAGE_COLUMNS, SCORE_COLUMN, SearchCall, SearchFunction, SearchQuery,
+    TableSearcher,
 };
 use teseladb_sqlexec::error::CodedError;
 use teseladb_sqlplan::common::{Result as PlanResult, SqlError};
@@ -170,16 +172,36 @@ fn sql_error(error: &CommandError) -> SqlError {
     }))
 }
 
-/// The rows of `found`: each document's `_id` and its score, the metadata `meta`.
+/// The rows of `found`: each document's `_id` and its score, the metadata `meta`, and the columns of its best
+/// passage when the search gave one (026 FR-041); a column a row lacks reads as `NULL`.
 fn rows(found: Vec<Scored>, meta: &str) -> Vec<Document> {
     found
         .into_iter()
         .map(|s| {
             let id = s.doc.get(ID_COLUMN).cloned().unwrap_or(Value::Null);
             let score = s.meta.get(meta).cloned().unwrap_or(Value::Null);
-            Document::new().with(ID_COLUMN, id).with(SCORE_COLUMN, score)
+            let row = Document::new().with(ID_COLUMN, id).with(SCORE_COLUMN, score);
+            match s.meta.get(passages::VECTOR_SEARCH_PASSAGE) {
+                Some(Value::Document(p)) => with_passage(row, p),
+                _ => row,
+            }
         })
         .collect()
+}
+
+/// `row` with the passage columns of the passage metadata `p`: its offsets as `Int64`, its text as it is.
+fn with_passage(mut row: Document, p: &Document) -> Document {
+    let [ordinal, start, end, text] = PASSAGE_COLUMNS;
+    let whole = |v: Option<&Value>| match v {
+        Some(Value::Int32(n)) => Value::Int64(i64::from(*n)),
+        Some(Value::Int64(n)) => Value::Int64(*n),
+        _ => Value::Null,
+    };
+    row.push(ordinal, whole(p.get(passages::PASSAGE_ORDINAL)));
+    row.push(start, whole(p.get(passages::PASSAGE_START)));
+    row.push(end, whole(p.get(passages::PASSAGE_END)));
+    row.push(text, p.get(passages::PASSAGE_TEXT).cloned().unwrap_or(Value::Null));
+    row
 }
 
 /// The score of `s`, its metadata `meta`, as a number.
@@ -307,5 +329,29 @@ mod tests {
     fn the_rows_of_a_search_are_the_id_and_the_score_of_its_stage() {
         let rows = rows(list(&[5, 6], "vectorSearchScore", &[0.75, 0.5]), VECTOR_SEARCH_SCORE);
         assert_eq!(fused(&rows), [(5, 0.75), (6, 0.5)]);
+    }
+
+    /// 026 FR-041: the passage columns of `vector_search()` carry the best passage of each document, and stay out
+    /// of a row whose document has none.
+    #[test]
+    fn the_rows_of_a_vector_search_carry_the_best_passage() {
+        let mut found = list(&[5, 6], "vectorSearchScore", &[0.75, 0.5]);
+        let passage = Document::new()
+            .with("ordinal", 2)
+            .with("start", 10)
+            .with("end", 15)
+            .with("text", "perro");
+        found[0].meta.insert("vectorSearchPassage".to_owned(), Value::Document(passage));
+        let rows = rows(found, VECTOR_SEARCH_SCORE);
+        let [ordinal, start, end, text] = teseladb_sql::table_search::PASSAGE_COLUMNS;
+        let want = Document::new()
+            .with(ID_COLUMN, 5)
+            .with(SCORE_COLUMN, 0.75)
+            .with(ordinal, Value::Int64(2))
+            .with(start, Value::Int64(10))
+            .with(end, Value::Int64(15))
+            .with(text, "perro");
+        assert_eq!(rows[0], want);
+        assert_eq!(rows[1], Document::new().with(ID_COLUMN, 6).with(SCORE_COLUMN, 0.5));
     }
 }

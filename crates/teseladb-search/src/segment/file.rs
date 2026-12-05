@@ -132,6 +132,17 @@ pub fn build(data: &SegmentData) -> Vec<u8> {
     assemble(header, &sections, applied, min, max, None)
 }
 
+/// Writes `data`, which has no passages, as a segment of format version 1: what a node wrote
+/// before the `passages` section (026 FR-035), for the tests of the readers.
+#[cfg(test)]
+pub(crate) fn build_version_1(data: &SegmentData) -> Vec<u8> {
+    assert!(data.passages.is_empty(), "version 1 has no passages");
+    let (mut header, sections, applied, min, max) = parts(data);
+    let at = MAGIC.len();
+    header[at..at + 4].copy_from_slice(&OLDEST_VERSION.to_le_bytes());
+    assemble(header, &sections, applied, min, max, None)
+}
+
 /// Writes `data` as a segment file sealed with a new data key of `ring` (013 FR-015).
 pub fn build_sealed(data: &SegmentData, ring: &KeyRing) -> Result<Vec<u8>, AtRestError> {
     let (header, sections, applied, min, max) = parts(data);
@@ -683,6 +694,17 @@ impl<'a> Segment<'a> {
     /// FR-035); none in a version 1 segment.
     pub fn passages(&self, path: &str) -> Option<&[Passage]> {
         self.passages.get(path).map(Vec::as_slice)
+    }
+
+    /// The passages of the vector field at `path`: its `passages` section or, without one (a
+    /// version 1 segment), a passage of ordinal 0 for each document with a vector. `None` when
+    /// the field has no vectors here.
+    pub fn passage_rows(&self, path: &str) -> Option<Vec<Passage>> {
+        if let Some(rows) = self.passages.get(path) {
+            return Some(rows.clone());
+        }
+        let graph = self.vectors(path)?;
+        Some(crate::segment::passages::whole_documents(graph.vectors()).collect())
     }
 
     /// The `storedSource` of `doc`.

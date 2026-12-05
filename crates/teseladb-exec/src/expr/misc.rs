@@ -349,12 +349,13 @@ const META_OPTIONAL: [&str; 10] = [
     "sortKey",
     "changeStreamControlEvent",
 ];
-const META_REQUIRED: [(&str, &str); 8] = [
+const META_REQUIRED: [(&str, &str); 9] = [
     ("textScore", "text score"),
     ("searchScore", "$search score"),
     ("geoNearDistance", "$geoNear distance"),
     ("geoNearPoint", "$geoNear point"),
     ("vectorSearchScore", "$vectorSearch score"),
+    ("vectorSearchPassage", "$vectorSearch passage"),
     ("score", "score"),
     ("scoreDetails", "scoreDetails"),
     ("searchRootDocumentId", "$search root document id"),
