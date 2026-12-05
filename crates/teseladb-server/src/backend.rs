@@ -3138,6 +3138,16 @@ impl Backend for ServerBackend {
         let (h, seed, max_until) = (self.h.clone(), self.random(), self.max_until);
         let caller = crate::sql_embed::Caller { tenant, database: database.to_owned(), privileges };
         let account = crate::sql_embed::TenantAccount::new(self.routes().clone(), tenant);
+        let (h2, seed2) = (h.clone(), seed.wrapping_add(1));
+        // The tenant's providers, for a provider's model: a backend of their own, made at the first one.
+        let providers = crate::sql_embed::NodeProviders::new(
+            tenant,
+            Box::new(move || {
+                let mut b = ServerBackend::new(h2.clone(), seed2);
+                b.max_until = max_until;
+                b
+            }),
+        );
         Some(Box::new(crate::sql_embed::NodeEmbedder::new(
             Box::new(move || {
                 let mut catalog = ServerBackend::new(h.clone(), seed);
@@ -3148,6 +3158,7 @@ impl Backend for ServerBackend {
             }),
             Box::new(account),
             caller,
+            Box::new(providers),
         )))
     }
 

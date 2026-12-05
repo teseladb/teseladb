@@ -11,12 +11,15 @@
 //!   does not hold the copy yet answers `EmbeddingModelNotReady`, and so does a built-in model while the binary carries
 //!   no table (026 T061).
 //! - Level 2 answers `EmbeddingInferenceUnavailable` until the inference threads run encoders (T316).
-//! - Level 3, a provider's model, needs the `embed` privilege on the statement's database (`Unauthorized` without it),
-//!   and then answers `EmbeddingProviderUnavailable` until the provider's client sends texts (T187).
+//! - Level 3, a model of one of the tenant's providers, needs the `embed` privilege on the statement's database
+//!   (`Unauthorized` without it). Its texts go to the provider when the statement runs, in the statement's mode and
+//!   with the provider's `queryKey` (`contracts/provider.md`), at most [`ROWS_PER_STATEMENT`] a statement
+//!   (`contracts/sql-vector.md`); a tenant without a provider of the model, or a provider that does not answer, gives
+//!   `EmbeddingProviderUnavailable` with the reason.
 //!
 //! Each batch of texts is admitted by the tenant's account of `embedTokensPerSecond` before it is embedded, and its
-//! tokens, counted with the model's tokenizer, are spent after (FR-071): a tenant past its limit gets
-//! `EmbeddingQuotaExceeded`.
+//! tokens, counted with the model's tokenizer (a provider's as its client estimates them), are spent after (FR-071): a
+//! tenant past its limit gets `EmbeddingQuotaExceeded`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -30,12 +33,15 @@ use teseladb_embed::tokenizer::stream::{Progress as TokenProgress, Scratch};
 use teseladb_meta::embedding_models::{
     EmbeddingModels, ModelKind, ModelLevel, ModelSource, ModelState,
 };
+use teseladb_meta::embedding_providers::EmbeddingProviders;
 use teseladb_search::embed_source::{EmbedJob, Progress};
-use teseladb_sql::embed::{EMBED, SqlEmbedder, SqlModel};
+use teseladb_sql::embed::{EMBED, ROWS_PER_STATEMENT, SqlEmbedder, SqlModel};
 use teseladb_sqlplan::common::Result as PlanResult;
+use teseladb_wire::commands::Backend as _;
 use teseladb_wire::error::{
     BAD_VALUE, CommandError, EMBEDDING_INFERENCE_UNAVAILABLE, EMBEDDING_MODEL_KIND_MISMATCH,
-    EMBEDDING_MODEL_NOT_FOUND, EMBEDDING_MODEL_NOT_READY, EMBEDDING_MODEL_REJECTED, UNAUTHORIZED,
+    EMBEDDING_MODEL_NOT_FOUND, EMBEDDING_MODEL_NOT_READY, EMBEDDING_MODEL_REJECTED,
+    EMBEDDING_PROVIDER_UNAVAILABLE, UNAUTHORIZED,
 };
 
 use crate::embed_models::{self, LoadedStatic};
@@ -107,6 +113,119 @@ impl TokenAccount for TenantAccount {
     }
 }
 
+/// The tenant's embedding providers, to which `embed()` sends the texts of a provider's model (026 FR-056).
+pub trait ProviderTexts {
+    /// The dimensions of model `name` of the tenant's providers; `None` when none of them has it.
+    ///
+    /// # Errors
+    ///
+    /// Group 0 does not answer.
+    fn dimensions(&mut self, name: &str) -> Result<Option<usize>, CommandError>;
+
+    /// The vectors of `texts` from the tenant's provider of model `name` in `mode`, with the provider's `queryKey`,
+    /// one after the other in `out`.
+    ///
+    /// # Errors
+    ///
+    /// `EmbeddingProviderUnavailable` with the reason, or `BadValue` for a text the provider refuses.
+    fn embed(
+        &mut self,
+        name: &str,
+        mode: EmbedMode,
+        texts: &[&str],
+        out: &mut Vec<f32>,
+    ) -> Result<(), CommandError>;
+}
+
+/// The providers of `tenant` on this node, read from Group 0 at the statement's first provider's model, with a
+/// backend of the statement's own made then.
+pub struct NodeProviders {
+    make: Box<dyn FnMut() -> crate::backend::ServerBackend>,
+    backend: Option<crate::backend::ServerBackend>,
+    tenant: u32,
+    providers: Option<EmbeddingProviders>,
+}
+
+impl NodeProviders {
+    /// The providers of `tenant`, asked through the backend `make` gives.
+    #[must_use]
+    pub fn new(
+        tenant: u32,
+        make: Box<dyn FnMut() -> crate::backend::ServerBackend>,
+    ) -> NodeProviders {
+        NodeProviders { make, backend: None, tenant, providers: None }
+    }
+
+    fn backend(&mut self) -> &mut crate::backend::ServerBackend {
+        let make = &mut self.make;
+        self.backend.get_or_insert_with(make)
+    }
+
+    /// The configuration of the tenant's provider of model `name`.
+    fn config(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<teseladb_meta::embedding_providers::ProviderConfig>, CommandError> {
+        if self.providers.is_none() {
+            let backend = self.backend();
+            let view = backend.embed_models();
+            backend.end_operation();
+            self.providers = Some(view?.providers);
+        }
+        let providers = self.providers.as_ref().expect("read above");
+        Ok(providers.with_model(self.tenant, name).cloned())
+    }
+}
+
+/// The dimensions of model `name` of `config`.
+fn provider_dimensions(
+    config: &teseladb_meta::embedding_providers::ProviderConfig,
+    name: &str,
+) -> Option<usize> {
+    let model = config.models.iter().find(|m| m.name == name)?;
+    usize::try_from(model.dimensions).ok()
+}
+
+/// The answer for a model of the tenant's providers that none of them has now.
+fn no_provider(name: &str) -> CommandError {
+    CommandError::new(
+        EMBEDDING_PROVIDER_UNAVAILABLE,
+        format!("embedding model {name} has no provider in the tenant"),
+    )
+}
+
+impl ProviderTexts for NodeProviders {
+    fn dimensions(&mut self, name: &str) -> Result<Option<usize>, CommandError> {
+        Ok(self.config(name)?.and_then(|c| provider_dimensions(&c, name)))
+    }
+
+    fn embed(
+        &mut self,
+        name: &str,
+        mode: EmbedMode,
+        texts: &[&str],
+        out: &mut Vec<f32>,
+    ) -> Result<(), CommandError> {
+        let config = self.config(name)?.ok_or_else(|| no_provider(name))?;
+        let dimensions = provider_dimensions(&config, name).ok_or_else(|| no_provider(name))?;
+        let tenant = self.tenant;
+        let backend = self.backend();
+        let rings = backend.provider_rings();
+        crate::embed_providers::take_for(backend, rings.as_ref(), &config)?;
+        let ask = crate::embed_provider::ProviderAsk {
+            tenant,
+            config: &config,
+            model: name,
+            dimensions: u32::try_from(dimensions).unwrap_or(u32::MAX),
+            mode: match mode {
+                EmbedMode::Query => teseladb_embed::provider::Mode::Query,
+                EmbedMode::Document => teseladb_embed::provider::Mode::Document,
+            },
+        };
+        crate::embed_provider::statement(rings.as_ref().map(|r| &r.keys), &ask, texts, out)
+    }
+}
+
 /// Who runs the statement: its tenant, its database and the user's privileges (`None` without authorization).
 pub struct Caller {
     /// The tenant, whose provider models the catalog lists.
@@ -131,6 +250,7 @@ pub struct NodeEmbedder {
     catalog: CatalogOf,
     account: Box<dyn TokenAccount>,
     caller: Caller,
+    providers: Box<dyn ProviderTexts>,
     models: Option<EmbeddingModels>,
     resolved: BTreeMap<String, Arc<LoadedStatic>>,
     scratch: QueryScratch,
@@ -138,18 +258,52 @@ pub struct NodeEmbedder {
 }
 
 impl NodeEmbedder {
-    /// The models of a statement of `caller`, with the catalog `catalog` gives and the tenant's `account`.
+    /// The models of a statement of `caller`, with the catalog `catalog` gives, the tenant's `account` and its
+    /// `providers`.
     #[must_use]
-    pub fn new(catalog: CatalogOf, account: Box<dyn TokenAccount>, caller: Caller) -> NodeEmbedder {
+    pub fn new(
+        catalog: CatalogOf,
+        account: Box<dyn TokenAccount>,
+        caller: Caller,
+        providers: Box<dyn ProviderTexts>,
+    ) -> NodeEmbedder {
         NodeEmbedder {
             catalog,
             account,
             caller,
+            providers,
             models: None,
             resolved: BTreeMap::new(),
             scratch: QueryScratch::default(),
             tokens: Scratch::new(),
         }
+    }
+
+    /// Whether `asked` names a model of the tenant's providers, or one of level 3 of the catalog; then the user needs
+    /// the `embed` privilege on the statement's database.
+    fn provided(&mut self, asked: &str) -> Result<bool, CommandError> {
+        if self.models.is_none() {
+            self.models = Some((self.catalog)()?);
+        }
+        let models = self.models.as_ref().expect("read above");
+        let shown = catalog_name(asked);
+        let listed =
+            models.provider_models.get(&self.caller.tenant).is_some_and(|n| n.contains(shown));
+        let level3 = entry_of(models, shown).is_some_and(|e| e.level == ModelLevel::Provider);
+        if (listed || level3) && !self.caller.may_embed() {
+            return Err(unauthorized(asked, &self.caller));
+        }
+        Ok(listed || level3)
+    }
+
+    /// The model of the tenant's provider `name` as the function plans it.
+    fn provider_model(&mut self, name: &str) -> Result<SqlModel, CommandError> {
+        let dimensions = self.providers.dimensions(name)?.ok_or_else(|| no_provider(name))?;
+        Ok(SqlModel {
+            dimensions,
+            at_planning: false,
+            rows_per_statement: Some(ROWS_PER_STATEMENT),
+        })
     }
 
     /// This process's copy of the static model `asked` names.
@@ -291,20 +445,27 @@ fn resolve(
     }
 }
 
-/// The answer for a provider's model `name`: `Unauthorized` without the `embed` privilege on the statement's database,
-/// `EmbeddingProviderUnavailable` with it until this node sends texts to providers (T187).
+/// `Unauthorized` for a provider's model `name` without the `embed` privilege on the statement's database.
+fn unauthorized(name: &str, caller: &Caller) -> CommandError {
+    CommandError::new(
+        UNAUTHORIZED,
+        format!("not authorized on {} to embed with provider model {name}", caller.database),
+    )
+}
+
+/// The answer for a provider's model `name` the catalog lists without any provider of the tenant having it.
 fn provider(name: &str, caller: &Caller) -> CommandError {
-    if !caller.may_embed() {
-        return CommandError::new(
-            UNAUTHORIZED,
-            format!("not authorized on {} to embed with provider model {name}", caller.database),
-        );
+    match caller.may_embed() {
+        true => no_provider(name),
+        false => unauthorized(name, caller),
     }
-    crate::embed_query::provider_unavailable(name)
 }
 
 impl SqlEmbedder for NodeEmbedder {
     fn model(&mut self, name: &str) -> PlanResult<SqlModel> {
+        if self.provided(name).map_err(from_command)? {
+            return self.provider_model(catalog_name(name)).map_err(from_command);
+        }
         let loaded = self.resolve(name).map_err(from_command)?;
         let dimensions = loaded.model().dimensions();
         Ok(SqlModel { dimensions, at_planning: true, rows_per_statement: None })
@@ -317,6 +478,16 @@ impl SqlEmbedder for NodeEmbedder {
         texts: &[&str],
         out: &mut Vec<f32>,
     ) -> PlanResult<()> {
+        if self.provided(name).map_err(from_command)? {
+            self.account.admit().map_err(from_command)?;
+            self.providers.embed(catalog_name(name), mode, texts, out).map_err(from_command)?;
+            if self.account.limited() {
+                let tokens =
+                    texts.iter().map(|t| teseladb_embed::provider::estimate_tokens(t)).sum();
+                self.account.spend(tokens);
+            }
+            return Ok(());
+        }
         let loaded = self.resolve(name).map_err(from_command)?;
         self.account.admit().map_err(from_command)?;
         self.vectors(name, &loaded, mode, texts, out).map_err(from_command)?;

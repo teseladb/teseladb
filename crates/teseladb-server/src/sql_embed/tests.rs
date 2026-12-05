@@ -17,7 +17,7 @@ use teseladb_wire::error::{
     EMBEDDING_QUOTA_EXCEEDED, UNAUTHORIZED,
 };
 
-use super::{Caller, NodeEmbedder, TokenAccount};
+use super::{Caller, NodeEmbedder, ProviderTexts, TokenAccount};
 use crate::embed_models::LoadedStatic;
 use crate::search_builder::tests::{NAME, static_file};
 
@@ -79,12 +79,58 @@ impl TokenAccount for Account {
     }
 }
 
+/// What the tenant's providers of the tests were asked: the model, the mode and the texts.
+type Sent = Rc<RefCell<Vec<(String, EmbedMode, Vec<String>)>>>;
+
+/// The tenant's providers of the tests: the models in `dimensions` with their dimensions, each text's vector its
+/// length in the first component.
+struct Remote {
+    dimensions: BTreeMap<String, usize>,
+    sent: Sent,
+}
+
+impl ProviderTexts for Remote {
+    fn dimensions(&mut self, name: &str) -> Result<Option<usize>, CommandError> {
+        Ok(self.dimensions.get(name).copied())
+    }
+
+    fn embed(
+        &mut self,
+        name: &str,
+        mode: EmbedMode,
+        texts: &[&str],
+        out: &mut Vec<f32>,
+    ) -> Result<(), CommandError> {
+        let dims = self.dimensions[name];
+        self.sent.borrow_mut().push((
+            name.to_owned(),
+            mode,
+            texts.iter().map(|t| (*t).to_owned()).collect(),
+        ));
+        for t in texts {
+            out.push(t.len() as f32);
+            out.resize(out.len() + dims - 1, 0.0);
+        }
+        Ok(())
+    }
+}
+
 /// The models of a statement of `caller` over a catalog of `entries` (and the tenant's provider model `acme/listed`),
 /// with the number of times the catalog was read and the account's ledger.
 fn embedder(
     entries: Vec<ModelEntry>,
     privileges: Option<Vec<Privilege>>,
 ) -> (NodeEmbedder, Rc<Cell<u32>>, Rc<Ledger>) {
+    let (e, reads, ledger, _) = embedder_with(entries, privileges, BTreeMap::new());
+    (e, reads, ledger)
+}
+
+/// [`embedder`] with the tenant's providers having the models of `dimensions`, and what they were sent.
+fn embedder_with(
+    entries: Vec<ModelEntry>,
+    privileges: Option<Vec<Privilege>>,
+    dimensions: BTreeMap<String, usize>,
+) -> (NodeEmbedder, Rc<Cell<u32>>, Rc<Ledger>, Sent) {
     let mut models = EmbeddingModels::default();
     for e in entries {
         models.models.insert(e.key(), e);
@@ -94,6 +140,7 @@ fn embedder(
     let counted = Rc::clone(&reads);
     let ledger = Rc::new(Ledger::default());
     let caller = Caller { tenant: TENANT, database: DB.to_owned(), privileges };
+    let sent = Sent::default();
     let e = NodeEmbedder::new(
         Box::new(move || {
             counted.set(counted.get() + 1);
@@ -101,8 +148,38 @@ fn embedder(
         }),
         Box::new(Account(Rc::clone(&ledger))),
         caller,
+        Box::new(Remote { dimensions, sent: Rc::clone(&sent) }),
     );
-    (e, reads, ledger)
+    (e, reads, ledger, sent)
+}
+
+/// A model of the tenant's provider is planned with the provider's dimensions, runs when the statement does, at most
+/// 1,000 rows a statement, and sends its texts to the provider in the statement's mode; its tokens, as the provider's
+/// client estimates them, count against the tenant's limit, which refuses a batch past it.
+#[test]
+fn a_providers_model_embeds_with_its_provider_within_the_tenants_limit() {
+    let on_db = Privilege {
+        resource: Resource::Ns { db: DB.to_owned(), collection: String::new() },
+        actions: vec![ActionType::Embed],
+    };
+    let dims = BTreeMap::from([("acme/listed".to_owned(), 3)]);
+    let (mut e, _, ledger, sent) = embedder_with(Vec::new(), Some(vec![on_db]), dims);
+    let m = e.model("acme/listed").expect("a provider's model");
+    assert_eq!((m.dimensions, m.at_planning, m.rows_per_statement), (3, false, Some(1_000)));
+    ledger.limited.set(true);
+    let mut out = Vec::new();
+    e.embed("acme/listed", EmbedMode::Query, &["cat", "dog dog"], &mut out).unwrap();
+    assert_eq!(out, [3.0, 0.0, 0.0, 7.0, 0.0, 0.0]);
+    e.embed("acme/listed", EmbedMode::Document, &["car"], &mut out).unwrap();
+    let modes: Vec<EmbedMode> = sent.borrow().iter().map(|s| s.1).collect();
+    assert_eq!(modes, [EmbedMode::Query, EmbedMode::Document]);
+    assert_eq!(sent.borrow()[0].2, ["cat", "dog dog"]);
+    // Three bytes a token, rounded up.
+    assert_eq!(*ledger.spent.borrow(), [4, 1]);
+    ledger.refuse.set(true);
+    let error = e.embed("acme/listed", EmbedMode::Query, &["cat"], &mut out).unwrap_err();
+    assert_eq!(coded(error).0, EMBEDDING_QUOTA_EXCEEDED.code);
+    assert_eq!(sent.borrow().len(), 2, "a refused batch goes to no provider");
 }
 
 /// The code and message of an error of the function.
@@ -212,8 +289,8 @@ fn the_models_it_cannot_embed_with_answer_their_errors() {
         (teseladb_names::MODEL_DEFAULT, EMBEDDING_MODEL_NOT_READY.code, "table"),
         ("acme/encoder", EMBEDDING_INFERENCE_UNAVAILABLE.code, "inference threads"),
         ("acme/reranker", EMBEDDING_MODEL_KIND_MISMATCH.code, "embedding model"),
-        ("acme/provided", EMBEDDING_PROVIDER_UNAVAILABLE.code, "providers"),
-        ("acme/listed", EMBEDDING_PROVIDER_UNAVAILABLE.code, "providers"),
+        ("acme/provided", EMBEDDING_PROVIDER_UNAVAILABLE.code, "no provider"),
+        ("acme/listed", EMBEDDING_PROVIDER_UNAVAILABLE.code, "no provider"),
     ] {
         let (got, message) = refused(&mut e, name);
         assert_eq!(got, code, "{name}: {message}");

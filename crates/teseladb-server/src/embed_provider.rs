@@ -144,11 +144,37 @@ pub fn embed(
     texts: Vec<String>,
     deadline: Option<Duration>,
 ) -> Result<Vec<TextResult>, IndexError> {
+    embed_keyed(keys, ask, texts, deadline, None)
+}
+
+/// [`embed`] with the provider's `queryKey` whatever the mode: the texts of `embed()` of the SQL, which go out in
+/// the mode the statement names (`contracts/provider.md`, «Formas de la API»).
+///
+/// # Errors
+///
+/// What [`embed`] answers.
+pub fn embed_with_query_key(
+    keys: Option<&KeyCell>,
+    ask: &ProviderAsk<'_>,
+    texts: Vec<String>,
+    deadline: Option<Duration>,
+) -> Result<Vec<TextResult>, IndexError> {
+    embed_keyed(keys, ask, texts, deadline, Some(KeyChoice::Query))
+}
+
+/// [`embed`] with the key `fixed` names, or without it the one each request's mode takes.
+fn embed_keyed(
+    keys: Option<&KeyCell>,
+    ask: &ProviderAsk<'_>,
+    texts: Vec<String>,
+    deadline: Option<Duration>,
+    fixed: Option<KeyChoice>,
+) -> Result<Vec<TextResult>, IndexError> {
     let (tenant, provider) = (ask.tenant, ask.config.name.clone());
     let sealed = (ask.config.indexing_key.clone(), ask.config.query_key.clone());
     let keys = keys.cloned();
     let open = move |k: KeyChoice| {
-        let (sealed, using) = match k {
+        let (sealed, using) = match fixed.unwrap_or(k) {
             KeyChoice::Indexing => (&sealed.0, KeyUse::Indexing),
             KeyChoice::Query => (&sealed.1, KeyUse::Query),
         };
@@ -216,6 +242,50 @@ pub fn query(
         )),
         None => Err(unavailable("no vector came back".to_owned())),
     }
+}
+
+/// The vectors of the texts of `embed()` of a statement from the provider of `ask` (026 FR-056), in the mode of `ask`
+/// with the provider's `queryKey`, within its `timeoutMillis`: one after the other in `out`.
+///
+/// # Errors
+///
+/// `EmbeddingProviderUnavailable` with the reason when the job fails or a vector is missing, `BadValue` when the
+/// provider refuses a text.
+pub fn statement(
+    keys: Option<&KeyCell>,
+    ask: &ProviderAsk<'_>,
+    texts: &[&str],
+    out: &mut Vec<f32>,
+) -> Result<(), CommandError> {
+    let deadline = Duration::from_millis(u64::from(ask.config.timeout_ms));
+    let unavailable = |why: String| {
+        CommandError::new(
+            EMBEDDING_PROVIDER_UNAVAILABLE,
+            format!("embedding model {} of provider {}: {why}", ask.model, ask.config.name),
+        )
+    };
+    let owned = texts.iter().map(|t| (*t).to_owned()).collect();
+    let results = embed_with_query_key(keys, ask, owned, Some(deadline))
+        .map_err(|e| unavailable(describe(&e)))?;
+    if results.len() != texts.len() {
+        return Err(unavailable(format!(
+            "{} vectors came back for {} texts",
+            results.len(),
+            texts.len()
+        )));
+    }
+    for r in results {
+        match r {
+            TextResult::Vector(v) => out.extend_from_slice(&v),
+            TextResult::Rejected(why) => {
+                return Err(CommandError::new(
+                    BAD_VALUE,
+                    format!("embedding model {} refused a text: {why}", ask.model),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The text of `e` for a client: the provider's status and detail, never a request or a key.
