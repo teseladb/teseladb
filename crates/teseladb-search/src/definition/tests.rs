@@ -553,6 +553,11 @@ use teseladb_names::{
 
 const STATIC_DIMENSIONS: i32 = 256;
 const ENCODER_DIMENSIONS: i32 = 384;
+/// The maximum length of the catalog's models in these tests; a provider's model has none.
+const MODEL_MAX_TOKENS: usize = 512;
+
+#[path = "chunking_tests.rs"]
+mod chunking;
 
 fn catalog_model(
     name: &str,
@@ -569,6 +574,7 @@ fn catalog_model(
         state,
         dimensions,
         matryoshka_dimensions: matryoshka.to_vec(),
+        max_tokens: (level != ModelLevel::Provider).then_some(MODEL_MAX_TOKENS),
     }
 }
 

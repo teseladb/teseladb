@@ -15,8 +15,10 @@
 
 use super::{Format, MAX_NESTING};
 
-/// The most bytes of a block given at once; a longer block comes in pieces.
-pub const BLOCK_SCAN_BYTES: usize = 64 * 1024;
+/// The most bytes of a block given at once; a longer block comes in pieces. Under Miri, which interprets the tests one
+/// instruction at a time and takes milliseconds per character, 1 KiB, so that a test of a block past the scan reads a
+/// kilobyte or two and not the 64 KiB of a build.
+pub const BLOCK_SCAN_BYTES: usize = if cfg!(miri) { 1024 } else { 64 * 1024 };
 
 /// A block of a text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

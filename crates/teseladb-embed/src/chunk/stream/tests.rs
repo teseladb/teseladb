@@ -21,6 +21,10 @@ fn config(strategy: Strategy, max: i64, overlap: i64) -> ChunkConfig {
         .unwrap()
 }
 
+/// Bytes of a run of white space in [`document`]: three units natively, and under Miri, which takes milliseconds per
+/// byte, one unit and one byte, still more than a unit holds.
+const WHITE_RUN: usize = if cfg!(miri) { fixed::UNIT_BYTES + 1 } else { 3 * fixed::UNIT_BYTES };
+
 /// A document of headings, paragraphs of sentences, lists and long runs of white space, about `bytes` long.
 fn document(bytes: usize) -> String {
     let mut text = String::new();
@@ -31,7 +35,7 @@ fn document(bytes: usize) -> String {
         ));
         text.push_str("- uno\n- dos\n\n");
         if i % 7 == 0 {
-            text.push_str(&" ".repeat(3 * fixed::UNIT_BYTES));
+            text.push_str(&" ".repeat(WHITE_RUN));
             text.push('\n');
         }
         i += 1;
@@ -65,7 +69,7 @@ const STRATEGIES: [Strategy; 3] = [Strategy::Fixed, Strategy::Sentence, Strategy
 
 #[test]
 fn the_passages_do_not_depend_on_where_the_steps_cut() {
-    let text = document(if cfg!(miri) { 2_000 } else { 40_000 });
+    let text = document(if cfg!(miri) { 700 } else { 40_000 });
     let mut seed = 2026u64;
     for strategy in STRATEGIES {
         let c = config(strategy, 24, 6);
@@ -83,7 +87,7 @@ fn the_passages_do_not_depend_on_where_the_steps_cut() {
 
 #[test]
 fn a_step_reads_about_its_budget_and_holds_what_a_window_holds() {
-    let text = document(if cfg!(miri) { 4_000 } else { 4 << 20 });
+    let text = document(if cfg!(miri) { 1_200 } else { 4 << 20 });
     for strategy in STRATEGIES {
         let c = config(strategy, 32, 8);
         let (_, moved, held) = stepped(&text, &c, || 64);

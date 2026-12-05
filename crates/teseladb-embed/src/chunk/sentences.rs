@@ -15,8 +15,10 @@ use crate::tokenizer::tables::{
 };
 use crate::tokenizer::unicode::sentence_break;
 
-/// The most bytes SB8 reads ahead for a lowercase letter.
-pub const LOOKAHEAD_BYTES: usize = 4096;
+/// The most bytes SB8 reads ahead for a lowercase letter. Under Miri, which interprets the tests one instruction at a
+/// time and takes milliseconds per character, 512, so that a test of a text past the look-ahead reads half a kilobyte
+/// and not the 4 KiB of a build.
+pub const LOOKAHEAD_BYTES: usize = if cfg!(miri) { 512 } else { 4096 };
 
 /// What follows the terminator of a sentence that may end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

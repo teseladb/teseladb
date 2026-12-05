@@ -467,6 +467,7 @@ fn auto_definition() -> VectorDefinition {
         state: ModelState::Ready,
         dimensions: AUTO_DIMS,
         matryoshka_dimensions: Vec::new(),
+        max_tokens: None,
     }];
     let ctx = EmbedContext { models: &models, ..EmbedContext::NONE };
     VectorDefinition::parse_with(&Document::new().with("fields", fields), &ctx).expect("valid")

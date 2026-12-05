@@ -89,9 +89,12 @@ fn what_cannot_be_a_vocabulary_is_refused() {
         Err(VocabError::DuplicateKey { index: 2 })
     );
     assert_eq!(build(&[(b"a", 1 << 31)]), Err(VocabError::IdTooLarge { index: 0 }));
-    // The count is checked before any key, so one key repeated is enough (and cheap under Miri).
-    let entries: Vec<(&[u8], u32)> = vec![(b"k", 0); MAX_ENTRIES + 1];
-    assert_eq!(build(&entries), Err(VocabError::TooManyEntries));
+    // The count is checked before any key, so one key repeated is enough. Natively only: Miri takes a minute to write
+    // the million entries, and the check is a comparison of the length.
+    if !cfg!(miri) {
+        let entries: Vec<(&[u8], u32)> = vec![(b"k", 0); MAX_ENTRIES + 1];
+        assert_eq!(build(&entries), Err(VocabError::TooManyEntries));
+    }
     // The empty vocabulary is a vocabulary: it finds nothing.
     let bytes = build(&[]).unwrap();
     let vocab = Vocab::from_bytes(&bytes).unwrap();
@@ -183,8 +186,9 @@ fn key(rng: &mut Lcg, max: usize) -> String {
 const ROUNDS: u32 = if cfg!(miri) { 1 } else { 20 };
 const MAX_SIZE: usize = if cfg!(miri) { 100 } else { 3_000 };
 const QUERIES: usize = if cfg!(miri) { 20 } else { 500 };
-/// Pieces of the largest vocabulary of the list, and under Miri a vocabulary of a few blocks.
-const LARGE: usize = if cfg!(miri) { 400 } else { 500_000 };
+/// Pieces of the largest vocabulary of the list, and under Miri a vocabulary of six blocks: 136 keys of this seed fill
+/// their last block within the 10 % the test allows, which fewer keys, spread over fewer blocks, do not.
+const LARGE: usize = if cfg!(miri) { 136 } else { 500_000 };
 /// Keys of the vocabulary that is damaged, and the damaged copies queried.
 const DAMAGED_KEYS: usize = if cfg!(miri) { 200 } else { 2_000 };
 const DAMAGED_ROUNDS: usize = if cfg!(miri) { 4 } else { 200 };
