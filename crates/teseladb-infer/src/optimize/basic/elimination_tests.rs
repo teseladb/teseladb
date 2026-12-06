@@ -11,10 +11,14 @@ use super::elimination::{
     PreShapeNodeElimination, UnsqueezeElimination,
 };
 use crate::model::check::{GraphLimits, check_model};
-use crate::model::{AttrValue, Graph, Model, Node, Opset, Weight, load};
-use crate::onnx::{Limits, NoExternalFiles};
+use std::borrow::Cow;
+
+use crate::model::{AttrValue, Graph, Model, Node, Opset, Weight, from_onnx, load};
+use crate::onnx::{self, ElemType, Limits, NoExternalFiles};
 use crate::optimize::graph_edit::weight_f64s;
-use crate::optimize::rule::{GraphTransformer, RewriteRule, RuleBasedTransformer, apply_transformers};
+use crate::optimize::rule::{
+    GraphTransformer, RewriteRule, RuleBasedTransformer, apply_transformers,
+};
 use crate::optimize::tests::{Builder, ty};
 use crate::shape::infer_model;
 use crate::tensor::{DataType, Dim};
@@ -31,6 +35,85 @@ macro_rules! graph_file {
 /// A graph of the original's test data, loaded and with its types inferred, as the original's `Model::Load`.
 fn load_graph(bytes: &'static [u8]) -> (Graph, Vec<Weight<'static>>) {
     let loaded = load(bytes, &Limits::default(), &NoExternalFiles).expect("the model loads");
+    let model = infer_model(&loaded.model, &loaded.weights).expect("the types are inferred");
+    (model.graph, loaded.weights)
+}
+
+/// A graph of the original's test data with the types the file declares: the file declares a shape that its node
+/// does not give, which the original's inference lets through with a warning and the executor's refuses.
+fn load_declared(bytes: &'static [u8]) -> (Graph, Vec<Weight<'static>>) {
+    let loaded = load(bytes, &Limits::default(), &NoExternalFiles).expect("the model loads");
+    (loaded.model.graph, loaded.weights)
+}
+
+/// The element of half precision of `bits` in single precision.
+fn half_to_f32(bits: u16) -> f32 {
+    let negative = bits >> 15 == 1;
+    let exponent = (bits >> 10) & 0x1f;
+    let mantissa = u32::from(bits & 0x3ff);
+    let magnitude = match exponent {
+        0 => f32::from(u16::try_from(mantissa).unwrap_or(0)) * 2f32.powi(-24),
+        0x1f => f32::from_bits(0x7f80_0000 | (mantissa << 13)),
+        _ => f32::from_bits(((u32::from(exponent) + 112) << 23) | (mantissa << 13)),
+    };
+    if negative { -magnitude } else { magnitude }
+}
+
+const FLOAT16_CODE: i64 = 10;
+
+fn single_tensor(t: &mut onnx::TensorProto<'_>) {
+    if t.elem == ElemType::Float16 {
+        let data = t
+            .data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|c| half_to_f32(u16::from_le_bytes(*c)).to_le_bytes())
+            .collect();
+        t.data = Cow::Owned(data);
+        t.elem = ElemType::Tensor(DataType::F32);
+    }
+}
+
+fn single_types(values: &mut [onnx::ValueInfo<'_>]) {
+    for v in values {
+        if let Some(t) = v.ty.as_mut()
+            && t.elem == ElemType::Float16
+        {
+            t.elem = ElemType::Tensor(DataType::F32);
+        }
+    }
+}
+
+/// The graph with its half precision turned into single precision, as the importer does before it optimizes.
+fn single_precision(g: &mut onnx::Graph<'_>) {
+    single_types(&mut g.inputs);
+    single_types(&mut g.outputs);
+    single_types(&mut g.value_info);
+    g.initializers.iter_mut().for_each(single_tensor);
+    for node in &mut g.nodes {
+        let cast = node.op_type == "Cast";
+        for a in &mut node.attributes {
+            match a.value.as_mut() {
+                Some(onnx::AttributeValue::Tensor(t)) => single_tensor(t),
+                Some(onnx::AttributeValue::Int(to))
+                    if cast && a.name == "to" && *to == FLOAT16_CODE =>
+                {
+                    *to = i64::from(DataType::F32.format_code());
+                }
+                Some(onnx::AttributeValue::Graph(sub)) => single_precision(sub),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A graph of the original's test data of half precision, in single precision and with its types inferred.
+fn load_single(bytes: &'static [u8]) -> (Graph, Vec<Weight<'static>>) {
+    let mut model =
+        onnx::read_model(bytes, &Limits::default(), &NoExternalFiles).expect("the model reads");
+    single_precision(&mut model.graph);
+    let loaded = from_onnx(model).expect("the model loads");
     let model = infer_model(&loaded.model, &loaded.weights).expect("the types are inferred");
     (model.graph, loaded.weights)
 }
@@ -65,7 +148,8 @@ fn rules(rule: Box<dyn RewriteRule>) -> RuleBasedTransformer {
 fn run(transformers: &[&dyn GraphTransformer], graph: &mut Graph, weights: &mut Vec<Weight<'_>>) {
     apply_transformers(transformers, graph, weights, STEPS).expect("the transformers apply");
     let model = Model { opsets: Vec::new(), graph: graph.clone(), functions: Vec::new() };
-    check_model(&model, weights.len(), &GraphLimits::default()).expect("the graph passes its checks");
+    check_model(&model, weights.len(), &GraphLimits::default())
+        .expect("the graph passes its checks");
 }
 
 fn run_rule(rule: Box<dyn RewriteRule>, graph: &mut Graph, weights: &mut Vec<Weight<'_>>) {
@@ -107,7 +191,7 @@ fn identity_with_shared_node_arg_not_eliminated() {
 
 #[test]
 fn identity_input_is_graph_output_not_eliminated() {
-    let (mut g, mut w) = load_graph(graph_file!("scan9_sum"));
+    let (mut g, mut w) = load_declared(graph_file!("scan9_sum"));
     assert_eq!(count(&g, "Identity"), 1);
     run_rule(Box::new(EliminateIdentity), &mut g, &mut w);
     // The input of the Identity in the subgraph is also a graph output.
@@ -116,7 +200,7 @@ fn identity_input_is_graph_output_not_eliminated() {
 
 #[test]
 fn noop_elimination() {
-    let (mut g, mut w) = load_graph(graph_file!("noop-add"));
+    let (mut g, mut w) = load_single(graph_file!("noop-add"));
     assert_eq!(count(&g, "Add"), 5);
     run_rule(Box::new(NoopElimination), &mut g, &mut w);
     // Three Adds of a scalar or one-element zero go; the one whose weight has more dimensions than the other input
@@ -154,7 +238,8 @@ fn noop_case(case: &NoopCase) {
     let data = (0..size).flat_map(|_| element_bytes(case.dtype, case.value)).collect();
     b.weight("init", case.dtype, case.dims, data);
     b.node("matmul", "MatMul", &["input1", "input2"], &["matmul_out"]);
-    let inputs: [&str; 2] = if case.weight_first { ["init", "matmul_out"] } else { ["matmul_out", "init"] };
+    let inputs: [&str; 2] =
+        if case.weight_first { ["init", "matmul_out"] } else { ["matmul_out", "init"] };
     b.node("op", case.op, &inputs, &["op_out"]);
     if case.graph_output {
         b.output("op_out");
@@ -172,26 +257,130 @@ fn noop_case(case: &NoopCase) {
 fn noop_elimination_built_graphs() {
     // The original's half-precision cases run in single precision: the importer turns half precision into it.
     let cases = [
-        NoopCase { dtype: DataType::F32, dims: &[], value: 0.0, op: "Add", weight_first: false, graph_output: false, removed: true },
-        NoopCase { dtype: DataType::F32, dims: &[1], value: 0.0, op: "Add", weight_first: true, graph_output: false, removed: true },
-        NoopCase { dtype: DataType::F64, dims: &[1, 1], value: 0.0, op: "Sub", weight_first: false, graph_output: false, removed: true },
-        NoopCase { dtype: DataType::I32, dims: &[1, 1, 1], value: 1.0, op: "Mul", weight_first: false, graph_output: false, removed: true },
-        NoopCase { dtype: DataType::I64, dims: &[1, 1, 1, 1], value: 1.0, op: "Mul", weight_first: true, graph_output: false, removed: true },
-        NoopCase { dtype: DataType::F32, dims: &[], value: 1.0, op: "Div", weight_first: false, graph_output: false, removed: true },
+        NoopCase {
+            dtype: DataType::F32,
+            dims: &[],
+            value: 0.0,
+            op: "Add",
+            weight_first: false,
+            graph_output: false,
+            removed: true,
+        },
+        NoopCase {
+            dtype: DataType::F32,
+            dims: &[1],
+            value: 0.0,
+            op: "Add",
+            weight_first: true,
+            graph_output: false,
+            removed: true,
+        },
+        NoopCase {
+            dtype: DataType::F64,
+            dims: &[1, 1],
+            value: 0.0,
+            op: "Sub",
+            weight_first: false,
+            graph_output: false,
+            removed: true,
+        },
+        NoopCase {
+            dtype: DataType::I32,
+            dims: &[1, 1, 1],
+            value: 1.0,
+            op: "Mul",
+            weight_first: false,
+            graph_output: false,
+            removed: true,
+        },
+        NoopCase {
+            dtype: DataType::I64,
+            dims: &[1, 1, 1, 1],
+            value: 1.0,
+            op: "Mul",
+            weight_first: true,
+            graph_output: false,
+            removed: true,
+        },
+        NoopCase {
+            dtype: DataType::F32,
+            dims: &[],
+            value: 1.0,
+            op: "Div",
+            weight_first: false,
+            graph_output: false,
+            removed: true,
+        },
         // x+1.
-        NoopCase { dtype: DataType::F32, dims: &[], value: 1.0, op: "Add", weight_first: false, graph_output: false, removed: false },
+        NoopCase {
+            dtype: DataType::F32,
+            dims: &[],
+            value: 1.0,
+            op: "Add",
+            weight_first: false,
+            graph_output: false,
+            removed: false,
+        },
         // The weight has more dimensions.
-        NoopCase { dtype: DataType::F32, dims: &[1, 1, 1, 1, 1], value: 0.0, op: "Add", weight_first: true, graph_output: false, removed: false },
+        NoopCase {
+            dtype: DataType::F32,
+            dims: &[1, 1, 1, 1, 1],
+            value: 0.0,
+            op: "Add",
+            weight_first: true,
+            graph_output: false,
+            removed: false,
+        },
         // 0-x.
-        NoopCase { dtype: DataType::F64, dims: &[1, 1], value: 0.0, op: "Sub", weight_first: true, graph_output: false, removed: false },
+        NoopCase {
+            dtype: DataType::F64,
+            dims: &[1, 1],
+            value: 0.0,
+            op: "Sub",
+            weight_first: true,
+            graph_output: false,
+            removed: false,
+        },
         // x-1.
-        NoopCase { dtype: DataType::F64, dims: &[1, 1], value: 1.0, op: "Sub", weight_first: false, graph_output: false, removed: false },
+        NoopCase {
+            dtype: DataType::F64,
+            dims: &[1, 1],
+            value: 1.0,
+            op: "Sub",
+            weight_first: false,
+            graph_output: false,
+            removed: false,
+        },
         // 0*x.
-        NoopCase { dtype: DataType::I32, dims: &[1, 1, 1], value: 0.0, op: "Mul", weight_first: true, graph_output: false, removed: false },
+        NoopCase {
+            dtype: DataType::I32,
+            dims: &[1, 1, 1],
+            value: 0.0,
+            op: "Mul",
+            weight_first: true,
+            graph_output: false,
+            removed: false,
+        },
         // The output is a graph output.
-        NoopCase { dtype: DataType::I64, dims: &[1, 1, 1, 1], value: 1.0, op: "Mul", weight_first: true, graph_output: true, removed: false },
+        NoopCase {
+            dtype: DataType::I64,
+            dims: &[1, 1, 1, 1],
+            value: 1.0,
+            op: "Mul",
+            weight_first: true,
+            graph_output: true,
+            removed: false,
+        },
         // 1/x.
-        NoopCase { dtype: DataType::F32, dims: &[], value: 1.0, op: "Div", weight_first: true, graph_output: false, removed: false },
+        NoopCase {
+            dtype: DataType::F32,
+            dims: &[],
+            value: 1.0,
+            op: "Div",
+            weight_first: true,
+            graph_output: false,
+            removed: false,
+        },
     ];
     for case in &cases {
         noop_case(case);
@@ -257,7 +446,9 @@ fn slice_elimination() {
 fn unsqueeze_case(dtype: DataType, dims: &[usize], axes: &[i64], expected: Option<&[usize]>) {
     let mut b = Builder::named("unsqueeze");
     let size: usize = dims.iter().product();
-    let data = (0..size).flat_map(|i| element_bytes(dtype, f64::from(u32::try_from(i).expect("small")))).collect();
+    let data = (0..size)
+        .flat_map(|i| element_bytes(dtype, f64::from(u32::try_from(i).expect("small"))))
+        .collect();
     b.weight("init", dtype, dims, data);
     let node = b.node_in("", 12, "unsqueeze", "Unsqueeze", &["init"], &["unsqueeze_out"]);
     b.attribute(node, "axes", AttrValue::Ints(axes.to_vec()));
@@ -273,7 +464,8 @@ fn unsqueeze_case(dtype: DataType, dims: &[usize], axes: &[i64], expected: Optio
         let dims: Vec<Dim> = shape.iter().map(|&d| Dim::Value(d)).collect();
         let got = input.ty.as_ref().and_then(|t| t.shape.as_ref()).expect("a shape");
         assert_eq!(got.dims(), dims.as_slice(), "axes {axes:?}");
-        let tensor = g.initializers.iter().find(|i| Some(i.value) == identity.inputs[0]).expect("a weight");
+        let tensor =
+            g.initializers.iter().find(|i| Some(i.value) == identity.inputs[0]).expect("a weight");
         assert_eq!(w[tensor.tensor as usize].dims, shape);
     }
 }
@@ -379,7 +571,7 @@ fn cast_elimination_simple() {
 
 #[test]
 fn cast_chain_elimination_repeated_pattern() {
-    let (mut g, mut w) = load_graph(graph_file!("cast_elimination_complex"));
+    let (mut g, mut w) = load_single(graph_file!("cast_elimination_complex"));
     assert_eq!(count(&g, "Cast"), 7);
     run_rule(Box::new(CastChainElimination), &mut g, &mut w);
     assert_eq!(count(&g, "Cast"), 3);
@@ -387,7 +579,7 @@ fn cast_chain_elimination_repeated_pattern() {
 
 #[test]
 fn pre_shape_node_elimination() {
-    let (mut g, mut w) = load_graph(graph_file!("pre_shape_node_elimination"));
+    let (mut g, mut w) = load_declared(graph_file!("pre_shape_node_elimination"));
     assert_eq!(count(&g, "Cast"), 3);
     run_rule(Box::new(PreShapeNodeElimination), &mut g, &mut w);
     assert_eq!(count(&g, "Cast"), 2);
@@ -416,8 +608,14 @@ fn constant_sharing_int(opset: i64, adder: i64, suber: i32, muler: i32) {
         b.weight(&format!("add_init_{i}"), DataType::I64, &[], adder.to_le_bytes().to_vec());
         b.weight(&format!("clip_min_{i}"), DataType::I64, &[], 0i64.to_le_bytes().to_vec());
         b.weight(&format!("clip_max_{i}"), DataType::I64, &[], 511i64.to_le_bytes().to_vec());
-        b.node(&format!("add_{i}"), "Add", &["neg_out", &format!("add_init_{i}")], &[&format!("add_out_{i}")]);
-        let clip_inputs = [format!("add_out_{i}"), format!("clip_min_{i}"), format!("clip_max_{i}")];
+        b.node(
+            &format!("add_{i}"),
+            "Add",
+            &["neg_out", &format!("add_init_{i}")],
+            &[&format!("add_out_{i}")],
+        );
+        let clip_inputs =
+            [format!("add_out_{i}"), format!("clip_min_{i}"), format!("clip_max_{i}")];
         let clip_inputs: Vec<&str> = clip_inputs.iter().map(String::as_str).collect();
         b.node(&format!("clip_{i}"), "Clip", &clip_inputs, &[&format!("clip_out_{i}")]);
         b.output(&format!("clip_out_{i}"));
@@ -426,12 +624,22 @@ fn constant_sharing_int(opset: i64, adder: i64, suber: i32, muler: i32) {
     b.attribute(cast, "to", AttrValue::Int(i64::from(DataType::I32.format_code())));
     for i in 0..3 {
         b.weight(&format!("sub_init_{i}"), DataType::I32, &[], suber.to_le_bytes().to_vec());
-        b.node(&format!("sub_{i}"), "Sub", &["cast_out", &format!("sub_init_{i}")], &[&format!("sub_out_{i}")]);
+        b.node(
+            &format!("sub_{i}"),
+            "Sub",
+            &["cast_out", &format!("sub_init_{i}")],
+            &[&format!("sub_out_{i}")],
+        );
         b.output(&format!("sub_out_{i}"));
     }
     for i in 0..3 {
         b.weight(&format!("mul_init_{i}"), DataType::I32, &[1], muler.to_le_bytes().to_vec());
-        b.node(&format!("mul_{i}"), "Mul", &["cast_out", &format!("mul_init_{i}")], &[&format!("mul_out_{i}")]);
+        b.node(
+            &format!("mul_{i}"),
+            "Mul",
+            &["cast_out", &format!("mul_init_{i}")],
+            &[&format!("mul_out_{i}")],
+        );
         b.output(&format!("mul_out_{i}"));
     }
     for n in &mut b.graph.nodes {
@@ -486,7 +694,12 @@ fn constant_sharing_share_float_typed_initializer() {
     b.node("div", "Div", &["input0", "input1"], &["div_out"]);
     for i in 0..12 {
         b.f32_weight(&format!("mul_init_{i}"), &[], &[1.0]);
-        b.node(&format!("mul_{i}"), "Mul", &["div_out", &format!("mul_init_{i}")], &[&format!("mul_out_{i}")]);
+        b.node(
+            &format!("mul_{i}"),
+            "Mul",
+            &["div_out", &format!("mul_init_{i}")],
+            &[&format!("mul_out_{i}")],
+        );
         b.output(&format!("mul_out_{i}"));
     }
     let (mut g, mut w) = infer(b, 13);
@@ -507,10 +720,20 @@ fn constant_sharing_share_int_max_or_float_infinity_initializer() {
     b.attribute(cast, "to", AttrValue::Int(i64::from(DataType::I64.format_code())));
     for i in 0..12 {
         b.weight(&format!("mul_init_{i}"), DataType::I64, &[], i64::MAX.to_le_bytes().to_vec());
-        b.node(&format!("mul_{i}"), "Mul", &["cast_out", &format!("mul_init_{i}")], &[&format!("mul_out_{i}")]);
+        b.node(
+            &format!("mul_{i}"),
+            "Mul",
+            &["cast_out", &format!("mul_init_{i}")],
+            &[&format!("mul_out_{i}")],
+        );
         b.output(&format!("mul_out_{i}"));
         b.f32_weight(&format!("sub_init_{i}"), &[], &[f32::INFINITY]);
-        b.node(&format!("sub_{i}"), "Sub", &["div_out", &format!("sub_init_{i}")], &[&format!("sub_out_{i}")]);
+        b.node(
+            &format!("sub_{i}"),
+            "Sub",
+            &["div_out", &format!("sub_init_{i}")],
+            &[&format!("sub_out_{i}")],
+        );
         b.output(&format!("sub_out_{i}"));
     }
     let (mut g, mut w) = infer(b, 13);

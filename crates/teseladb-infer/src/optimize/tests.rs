@@ -69,7 +69,13 @@ impl Builder {
         self.graph.outputs.push(id);
     }
 
-    pub(crate) fn weight(&mut self, name: &str, dtype: DataType, dims: &[usize], data: Vec<u8>) -> u32 {
+    pub(crate) fn weight(
+        &mut self,
+        name: &str,
+        dtype: DataType,
+        dims: &[usize],
+        data: Vec<u8>,
+    ) -> u32 {
         let id = self.typed(name, ty(dtype, dims));
         let tensor = u32::try_from(self.weights.len()).expect("an index");
         self.weights.push(Weight {
@@ -91,7 +97,13 @@ impl Builder {
         self.weight(name, DataType::U8, &[], vec![value])
     }
 
-    pub(crate) fn node(&mut self, name: &str, op: &str, inputs: &[&str], outputs: &[&str]) -> usize {
+    pub(crate) fn node(
+        &mut self,
+        name: &str,
+        op: &str,
+        inputs: &[&str],
+        outputs: &[&str],
+    ) -> usize {
         self.node_in("", 13, name, op, inputs, outputs)
     }
 

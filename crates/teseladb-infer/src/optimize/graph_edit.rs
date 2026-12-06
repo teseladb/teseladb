@@ -281,7 +281,9 @@ impl Editor {
         self.values.get(id as usize)
     }
 
-    fn value_name(&self, id: u32) -> &str {
+    /// The name of a value; empty for an index outside the graph.
+    #[must_use]
+    pub fn value_name(&self, id: u32) -> &str {
         self.value(id).map_or("", |v| v.name.as_str())
     }
 
@@ -792,6 +794,39 @@ pub fn output_index(node: &Node, value: u32) -> Option<usize> {
 #[must_use]
 pub fn input_index(node: &Node, value: u32) -> Option<usize> {
     node.inputs.iter().position(|o| *o == Some(value))
+}
+
+/// The standard operators whose result is not a function of their inputs.
+const NON_DETERMINISTIC_STANDARD_OPS: [&str; 6] = [
+    "RandomUniform",
+    "RandomNormal",
+    "RandomUniformLike",
+    "RandomNormalLike",
+    "Multinomial",
+    "Dropout",
+];
+/// The operators of the original's own domain whose result is a function of their inputs.
+const DETERMINISTIC_CONTRIB_OPS: [&str; 2] = ["QuantizeLinear", "DequantizeLinear"];
+
+/// Whether an operator's result is a function of its inputs alone; an operator of another domain is taken as not.
+#[must_use]
+pub fn is_operation_deterministic(domain: &str, op_type: &str) -> bool {
+    let domain = normalize_domain(domain);
+    if domain == normalize_domain(teseladb_names::ONNX_DOMAIN_DEFAULT) {
+        return !NON_DETERMINISTIC_STANDARD_OPS.contains(&op_type);
+    }
+    if domain == normalize_domain(teseladb_names::ONNX_DOMAIN_CONTRIB) {
+        return DETERMINISTIC_CONTRIB_OPS.contains(&op_type);
+    }
+    false
+}
+
+impl Editor {
+    /// Whether a node writes no graph output and has `expected` edges out, as the original's `CheckOutputEdges`.
+    #[must_use]
+    pub fn check_output_edges(&self, index: usize, expected: usize) -> bool {
+        !self.node_produces_graph_output(index) && self.output_edges(index).len() == expected
+    }
 }
 
 /// Whether a value is a scalar: of no dimension, or of one dimension of size 1.
