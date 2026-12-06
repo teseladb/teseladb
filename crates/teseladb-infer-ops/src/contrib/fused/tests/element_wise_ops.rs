@@ -55,6 +55,16 @@ fn bias_gelu_float() {
     run_bias_gelu_test_float(&[2, 2333], &[2333]);
 }
 
+// BiasGeluTest.ZeroLengthBiasIsNoOp (fix between 1.29.0 and 1.31.1, 026 T338)
+#[test]
+fn bias_gelu_zero_length_bias_is_no_op() {
+    let mut tester = OpTester::with_domain("BiasGelu", 1, ONNX_DOMAIN_CONTRIB);
+    tester.add_input::<f32>(&[2, 0], &[]);
+    tester.add_input::<f32>(&[0], &[]);
+    tester.add_output::<f32>(&[2, 0], &[]);
+    tester.run();
+}
+
 // MathOpTest.AffineDefaultAttributes
 #[test]
 fn affine_default_attributes() {

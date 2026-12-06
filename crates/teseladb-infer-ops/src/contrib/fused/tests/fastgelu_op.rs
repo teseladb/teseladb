@@ -78,6 +78,16 @@ fn fast_gelu_with_null_input() {
     run_fast_gelu_test(&input_data, &bias_data, 1, 0, 4);
 }
 
+// FastGeluTest.ZeroLengthBiasIsNoOp (fix between 1.29.0 and 1.31.1, 026 T338)
+#[test]
+fn zero_length_bias_is_no_op() {
+    let mut tester = OpTester::with_domain("FastGelu", 1, ONNX_DOMAIN_CONTRIB);
+    tester.add_input::<f32>(&[2, 0], &[]);
+    tester.add_input::<f32>(&[0], &[]);
+    tester.add_output::<f32>(&[2, 0], &[]);
+    tester.run();
+}
+
 // FastGeluTest.FastGeluWithBiasFloat32
 #[test]
 fn fast_gelu_with_bias_float32() {
