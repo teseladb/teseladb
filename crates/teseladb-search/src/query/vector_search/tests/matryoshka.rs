@@ -80,6 +80,7 @@ fn index(short: Option<i32>, texts: &[&str]) -> VectorIndexer {
         dimensions: DIMS as i64,
         matryoshka_dimensions: vec![SHORT as i64],
         max_tokens: None,
+        normalized: false,
     }];
     let ctx = EmbedContext { models: &models, ..EmbedContext::NONE };
     let fields = Value::Array(vec![Value::Document(auto)]);

@@ -159,6 +159,7 @@ fn queries_with_text_are_embedded_with_the_pinned_model() {
         dimensions: 256,
         matryoshka_dimensions: Vec::new(),
         max_tokens: Some(512),
+        normalized: false,
     };
     m.embed_catalog = EmbedCatalog {
         models: vec![model(MODEL_STATIC_MULTILINGUAL_1)],

@@ -22,6 +22,7 @@ fn model(name: &str, matryoshka: &[i64]) -> CatalogModel {
         dimensions: 256,
         matryoshka_dimensions: matryoshka.to_vec(),
         max_tokens: None,
+        normalized: false,
     }
 }
 
