@@ -11,6 +11,7 @@
 
 use teseladb_infer::tensor::{DataType, Element};
 
+use crate::tests::miri_sample::Sample;
 use crate::tests::support::{LATEST_OPSET, ORIGINAL_DEFAULT_OPSET, OpTester};
 
 /// The last opset the executor loads, the end of an open version range in the sweep.
@@ -200,14 +201,18 @@ fn sweep_bool(op: &'static str, opset: i64) {
     test.run();
 }
 
+/// Under Miri, every this many kernels of the sweep run.
+const SWEEP_MIRI_STRIDE: usize = 41;
+
 #[test]
 fn every_kernel_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
+    let mut cases = Sample::new(SWEEP_MIRI_STRIDE);
     for &(op, ranges) in ROWS {
         for &(since, until) in ranges {
             let first = since.max(FIRST_OPSET);
             let last = until.unwrap_or(L);
             for opset in [first, last] {
-                for dtype in DataType::ALL {
+                for dtype in DataType::ALL.into_iter().filter(|_| cases.next()) {
                     match dtype {
                         DataType::F32 => sweep::<f32>(op, opset),
                         DataType::F64 => sweep::<f64>(op, opset),
@@ -225,4 +230,6 @@ fn every_kernel_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
             }
         }
     }
+    let ranges: usize = ROWS.iter().map(|(_, ranges)| ranges.len()).sum();
+    assert_eq!(cases.offered(), ranges * 2 * DataType::ALL.len());
 }

@@ -6,6 +6,7 @@
 
 use teseladb_infer::tensor::Element;
 
+use crate::tests::miri_sample::Sample;
 use crate::tests::support::{LATEST_OPSET, OpTester};
 
 /// The first opset of the standard domain whose schemas the executor has: a range that starts before it runs from it.
@@ -64,40 +65,66 @@ fn rms_norm_case<T: Element>(opset: i64, of: fn(f64) -> T) {
     test.add_output::<T>(&[1, 2], &[of(3.0 / rms), of(4.0 / rms)]).run();
 }
 
+/// Under Miri, every this many kernels of the sweep run.
+const SWEEP_MIRI_STRIDE: usize = 4;
+
 #[test]
 fn every_kernel_of_the_family_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
+    let mut cases = Sample::new(SWEEP_MIRI_STRIDE);
     for (since, until) in [(7, Some(8)), (9, Some(13)), (14, Some(14)), (15, None)] {
         for opset in opsets(since, until) {
-            batch_norm_case::<f32>(opset, |v| v as f32);
-            batch_norm_case::<f64>(opset, |v| v);
+            if cases.next() {
+                batch_norm_case::<f32>(opset, |v| v as f32);
+            }
+            if cases.next() {
+                batch_norm_case::<f64>(opset, |v| v);
+            }
         }
     }
     for (since, until) in [(6, Some(21)), (22, None)] {
         for opset in opsets(since, until) {
-            instance_norm_case(opset);
+            if cases.next() {
+                instance_norm_case(opset);
+            }
         }
     }
     for (since, until) in [(1, Some(21)), (22, None)] {
         for opset in opsets(since, until) {
-            lp_norm_case::<f32>(opset, |v| v as f32);
-            lp_norm_case::<f64>(opset, |v| v);
+            if cases.next() {
+                lp_norm_case::<f32>(opset, |v| v as f32);
+            }
+            if cases.next() {
+                lp_norm_case::<f64>(opset, |v| v);
+            }
         }
     }
     for (since, until) in [(1, Some(8)), (9, Some(12)), (13, None)] {
         for opset in opsets(since, until) {
-            mean_variance_normalization_case(opset);
+            if cases.next() {
+                mean_variance_normalization_case(opset);
+            }
         }
     }
     for (since, until) in [(1, Some(16)), (17, None)] {
         for opset in opsets(since, until) {
-            layer_norm_case::<f32>(opset, |v| v as f32);
-            layer_norm_case::<f64>(opset, |v| v);
+            if cases.next() {
+                layer_norm_case::<f32>(opset, |v| v as f32);
+            }
+            if cases.next() {
+                layer_norm_case::<f64>(opset, |v| v);
+            }
         }
     }
     for opset in opsets(23, None) {
-        rms_norm_case::<f32>(opset, |v| v as f32);
-        rms_norm_case::<f64>(opset, |v| v);
+        if cases.next() {
+            rms_norm_case::<f32>(opset, |v| v as f32);
+        }
+        if cases.next() {
+            rms_norm_case::<f64>(opset, |v| v);
+        }
     }
+    // The runs of the sweep: one per kernel, opset and type.
+    assert_eq!(cases.offered(), 16 + 4 + 8 + 6 + 8 + 4);
 }
 
 mod batch_norm;

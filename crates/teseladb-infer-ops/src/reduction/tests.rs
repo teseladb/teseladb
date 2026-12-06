@@ -5,6 +5,7 @@
 
 use teseladb_infer::tensor::Element;
 
+use crate::tests::miri_sample::Sample;
 use crate::tests::support::{LATEST_OPSET, OpTester};
 
 /// The first opset of the standard domain whose schemas the executor has: a range that starts before it runs from it.
@@ -94,21 +95,37 @@ fn ranges(op: &str) -> Vec<(i64, Option<i64>)> {
     }
 }
 
+/// Under Miri, every this many kernels of the sweep run.
+const SWEEP_MIRI_STRIDE: usize = 23;
+
 #[test]
 fn every_kernel_of_the_family_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
+    let mut cases = Sample::new(SWEEP_MIRI_STRIDE);
     for &(op, ints) in INTEGER_RESULTS {
         let floats = float_results(op);
         for (since, until) in ranges(op) {
             for opset in opsets(since, until) {
-                reduce_case::<f32>(op, opset, |v| v as f32, floats.map(|v| v as f32));
-                reduce_case::<f64>(op, opset, |v| v as f64, floats);
-                reduce_case::<i32>(op, opset, |v| v as i32, ints.map(|v| v as i32));
-                reduce_case::<i64>(op, opset, |v| v, ints);
-                if (op == "ReduceMax" || op == "ReduceMin") && since >= 12 {
-                    reduce_case::<i8>(op, opset, |v| v as i8, ints.map(|v| v as i8));
-                    reduce_case::<u8>(op, opset, |v| v as u8, ints.map(|v| v as u8));
+                if cases.next() {
+                    reduce_case::<f32>(op, opset, |v| v as f32, floats.map(|v| v as f32));
                 }
-                if (op == "ReduceMax" || op == "ReduceMin") && since >= 20 {
+                if cases.next() {
+                    reduce_case::<f64>(op, opset, |v| v as f64, floats);
+                }
+                if cases.next() {
+                    reduce_case::<i32>(op, opset, |v| v as i32, ints.map(|v| v as i32));
+                }
+                if cases.next() {
+                    reduce_case::<i64>(op, opset, |v| v, ints);
+                }
+                if (op == "ReduceMax" || op == "ReduceMin") && since >= 12 {
+                    if cases.next() {
+                        reduce_case::<i8>(op, opset, |v| v as i8, ints.map(|v| v as i8));
+                    }
+                    if cases.next() {
+                        reduce_case::<u8>(op, opset, |v| v as u8, ints.map(|v| v as u8));
+                    }
+                }
+                if (op == "ReduceMax" || op == "ReduceMin") && since >= 20 && cases.next() {
                     let expected = if op == "ReduceMax" { [true, true] } else { [false, true] };
                     reduce_case::<bool>(op, opset, |v| v != 1, expected);
                 }
@@ -118,31 +135,65 @@ fn every_kernel_of_the_family_runs_at_the_first_and_last_opset_of_its_range_for_
     for op in ["ArgMax", "ArgMin"] {
         for (since, until) in [(1, Some(10)), (11, Some(12)), (13, None)] {
             for opset in opsets(since, until) {
-                arg_case::<f32>(op, opset, |v| v as f32);
-                arg_case::<f64>(op, opset, |v| v as f64);
-                arg_case::<i8>(op, opset, |v| v as i8);
-                arg_case::<u8>(op, opset, |v| v as u8);
-                arg_case::<i32>(op, opset, |v| v as i32);
-                arg_case::<i64>(op, opset, |v| v);
+                if cases.next() {
+                    arg_case::<f32>(op, opset, |v| v as f32);
+                }
+                if cases.next() {
+                    arg_case::<f64>(op, opset, |v| v as f64);
+                }
+                if cases.next() {
+                    arg_case::<i8>(op, opset, |v| v as i8);
+                }
+                if cases.next() {
+                    arg_case::<u8>(op, opset, |v| v as u8);
+                }
+                if cases.next() {
+                    arg_case::<i32>(op, opset, |v| v as i32);
+                }
+                if cases.next() {
+                    arg_case::<i64>(op, opset, |v| v);
+                }
             }
         }
     }
     for (since, until) in [(11, Some(13)), (14, None)] {
         for opset in opsets(since, until) {
-            cumulative_case::<f32>("CumSum", opset, |v| v as f32);
-            cumulative_case::<f64>("CumSum", opset, |v| v as f64);
-            cumulative_case::<i32>("CumSum", opset, |v| v as i32);
-            cumulative_case::<i64>("CumSum", opset, |v| v);
+            if cases.next() {
+                cumulative_case::<f32>("CumSum", opset, |v| v as f32);
+            }
+            if cases.next() {
+                cumulative_case::<f64>("CumSum", opset, |v| v as f64);
+            }
+            if cases.next() {
+                cumulative_case::<i32>("CumSum", opset, |v| v as i32);
+            }
+            if cases.next() {
+                cumulative_case::<i64>("CumSum", opset, |v| v);
+            }
         }
     }
     for opset in opsets(26, None) {
-        cumulative_case::<f32>("CumProd", opset, |v| v as f32);
-        cumulative_case::<f64>("CumProd", opset, |v| v as f64);
-        cumulative_case::<i32>("CumProd", opset, |v| v as i32);
-        cumulative_case::<i64>("CumProd", opset, |v| v);
-        cumulative_case::<u32>("CumProd", opset, |v| v as u32);
-        cumulative_case::<u64>("CumProd", opset, |v| v as u64);
+        if cases.next() {
+            cumulative_case::<f32>("CumProd", opset, |v| v as f32);
+        }
+        if cases.next() {
+            cumulative_case::<f64>("CumProd", opset, |v| v as f64);
+        }
+        if cases.next() {
+            cumulative_case::<i32>("CumProd", opset, |v| v as i32);
+        }
+        if cases.next() {
+            cumulative_case::<i64>("CumProd", opset, |v| v);
+        }
+        if cases.next() {
+            cumulative_case::<u32>("CumProd", opset, |v| v as u32);
+        }
+        if cases.next() {
+            cumulative_case::<u64>("CumProd", opset, |v| v as u64);
+        }
     }
+    // The runs of the sweep: one per kernel, opset and type.
+    assert_eq!(cases.offered(), 480);
 }
 
 #[test]

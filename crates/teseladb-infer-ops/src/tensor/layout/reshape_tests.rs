@@ -11,6 +11,7 @@
 
 use teseladb_infer::tensor::{DataType, Element};
 
+use crate::tests::miri_sample::Sample;
 use crate::tests::support::{LATEST_OPSET, ORIGINAL_DEFAULT_OPSET, OpTester};
 
 /// The opset of the original's tests that name none.
@@ -357,8 +358,8 @@ fn small<T: Element + TryFrom<u8>>() -> Vec<T> {
     (0..6u8).map(|v| T::try_from(v).ok().expect("a small value fits every numeric type")).collect()
 }
 
-fn sweep_types(op: &'static str, opset: i64) {
-    for dtype in DataType::ALL {
+fn sweep_types(op: &'static str, opset: i64, cases: &mut Sample) {
+    for dtype in DataType::ALL.into_iter().filter(|_| cases.next()) {
         match dtype {
             DataType::F32 => sweep::<f32>(op, opset, &small::<f32>()),
             DataType::F64 => sweep::<f64>(op, opset, &small::<f64>()),
@@ -385,11 +386,17 @@ fn every_kernel_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
         ("Unsqueeze", SQUEEZE),
         ("Unsqueeze", SQUEEZE_LAST),
     ];
+    let mut cases = Sample::new(SWEEP_MIRI_STRIDE);
     for (op, ranges) in rows {
         for &(since, until) in ranges {
             for opset in [since.max(FIRST_OPSET), until.unwrap_or(LATEST_OPSET)] {
-                sweep_types(op, opset);
+                sweep_types(op, opset, &mut cases);
             }
         }
     }
+    let ranges: usize = rows.iter().map(|(_, ranges)| ranges.len()).sum();
+    assert_eq!(cases.offered(), ranges * 2 * DataType::ALL.len());
 }
+
+/// Under Miri, every this many kernels of the sweep run.
+const SWEEP_MIRI_STRIDE: usize = 41;

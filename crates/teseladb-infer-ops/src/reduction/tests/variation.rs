@@ -4,7 +4,11 @@
 //! at opsets 7 and 11 as the original's `TestReduceOp`: ArgMax and ArgMin with `axis` the first of the axes and
 //! their expected values as int64, the other operators with `axes`.
 
+use crate::tests::miri_sample::sample;
 use crate::tests::support::OpTester;
+
+/// Under Miri, every this many cases of the map run.
+const MIRI_STRIDE: usize = 12;
 
 /// The input of every case.
 const INPUT_DATA: [f32; 72] = [
@@ -1703,7 +1707,7 @@ fn test_reduce_op(opset: i64, &(op, axes, keepdims, dims, values): &Case) {
 // ReductionOpTest.ReductionVariationTest
 #[test]
 fn reduction_variation_test() {
-    for case in CASES {
+    for case in sample(CASES, MIRI_STRIDE) {
         test_reduce_op(7, case);
         test_reduce_op(11, case);
     }

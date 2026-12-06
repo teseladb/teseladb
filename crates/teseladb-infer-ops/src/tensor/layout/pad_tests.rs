@@ -9,6 +9,7 @@
 use teseladb_infer::tensor::{DataType, Element};
 
 use crate::math::binary::num::Num;
+use crate::tests::miri_sample::Sample;
 use crate::tests::support::{LATEST_OPSET, OpTester};
 
 /// A case of the original's typed tests, its values written as numbers of any of its types.
@@ -54,28 +55,70 @@ fn run_all_of<T: Num>(mode: &str, case: &Case<'_>, failure: Option<&str>) {
     run_opset::<T>(13, mode, case, failure);
 }
 
+/// Under Miri, every this many types of `PadTypes` run a case.
+const TYPES_MIRI_STRIDE: usize = 4;
+
+/// The types of the original's `PadTypes`.
+const PAD_TYPES: usize = 8;
+
 /// The original's typed test: `run_all_of` for each type of its `PadTypes`.
 fn run_all(mode: &str, case: &Case<'_>, failure: Option<&str>) {
-    run_all_of::<f32>(mode, case, failure);
-    run_all_of::<f64>(mode, case, failure);
-    run_all_of::<i8>(mode, case, failure);
-    run_all_of::<i32>(mode, case, failure);
-    run_all_of::<i64>(mode, case, failure);
-    run_all_of::<u8>(mode, case, failure);
-    run_all_of::<u32>(mode, case, failure);
-    run_all_of::<u64>(mode, case, failure);
+    let mut types = Sample::new(TYPES_MIRI_STRIDE);
+    if types.next() {
+        run_all_of::<f32>(mode, case, failure);
+    }
+    if types.next() {
+        run_all_of::<f64>(mode, case, failure);
+    }
+    if types.next() {
+        run_all_of::<i8>(mode, case, failure);
+    }
+    if types.next() {
+        run_all_of::<i32>(mode, case, failure);
+    }
+    if types.next() {
+        run_all_of::<i64>(mode, case, failure);
+    }
+    if types.next() {
+        run_all_of::<u8>(mode, case, failure);
+    }
+    if types.next() {
+        run_all_of::<u32>(mode, case, failure);
+    }
+    if types.next() {
+        run_all_of::<u64>(mode, case, failure);
+    }
+    assert_eq!(types.offered(), PAD_TYPES);
 }
 
 /// `run_opset` at opset 19 for each type of `PadTypes` (the original's wrap tests).
 fn run_19(mode: &str, case: &Case<'_>) {
-    run_opset::<f32>(19, mode, case, None);
-    run_opset::<f64>(19, mode, case, None);
-    run_opset::<i8>(19, mode, case, None);
-    run_opset::<i32>(19, mode, case, None);
-    run_opset::<i64>(19, mode, case, None);
-    run_opset::<u8>(19, mode, case, None);
-    run_opset::<u32>(19, mode, case, None);
-    run_opset::<u64>(19, mode, case, None);
+    let mut types = Sample::new(TYPES_MIRI_STRIDE);
+    if types.next() {
+        run_opset::<f32>(19, mode, case, None);
+    }
+    if types.next() {
+        run_opset::<f64>(19, mode, case, None);
+    }
+    if types.next() {
+        run_opset::<i8>(19, mode, case, None);
+    }
+    if types.next() {
+        run_opset::<i32>(19, mode, case, None);
+    }
+    if types.next() {
+        run_opset::<i64>(19, mode, case, None);
+    }
+    if types.next() {
+        run_opset::<u8>(19, mode, case, None);
+    }
+    if types.next() {
+        run_opset::<u32>(19, mode, case, None);
+    }
+    if types.next() {
+        run_opset::<u64>(19, mode, case, None);
+    }
+    assert_eq!(types.offered(), PAD_TYPES);
 }
 
 fn ok(mode: &str, case: Case<'_>) {
@@ -466,30 +509,35 @@ fn pad_reflect_pads_beyond_the_extent() {
 // 24 and from 25) at its first and last opset (7 at least, the first the executor loads), for each element type of
 // its registration.
 
-fn sweep<T: Num>(opsets: &[i64]) {
+fn sweep<T: Num>(opsets: &[i64], cases: &mut Sample) {
     let (x, y) = ([1.0, 2.0, 3.0, 4.0], [9.0, 1.0, 2.0, 9.0, 3.0, 4.0]);
     let case = Case { dims: &[2, 2], x: &x, pads: &[0, 1, 0, 0], value: 9.0, out: &[2, 3], y: &y };
-    for &opset in opsets {
+    for &opset in opsets.iter().filter(|_| cases.next()) {
         run_opset::<T>(opset, "constant", &case, None);
     }
 }
 
+/// Under Miri, every this many kernels of the sweep run.
+const SWEEP_MIRI_STRIDE: usize = 23;
+
 #[test]
 fn every_kernel_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
     let dynamic = [11, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 25, LATEST_OPSET];
-    sweep::<f32>(&[7, 10]);
-    sweep::<f64>(&[7, 10]);
-    sweep::<f32>(&dynamic);
-    sweep::<f64>(&dynamic);
-    sweep::<i8>(&dynamic);
-    sweep::<i32>(&dynamic);
-    sweep::<i64>(&dynamic);
-    sweep::<u8>(&dynamic);
-    sweep::<u32>(&dynamic);
-    sweep::<u64>(&dynamic);
-    for opset in &dynamic[2..] {
+    let mut cases = Sample::new(SWEEP_MIRI_STRIDE);
+    sweep::<f32>(&[7, 10], &mut cases);
+    sweep::<f64>(&[7, 10], &mut cases);
+    sweep::<f32>(&dynamic, &mut cases);
+    sweep::<f64>(&dynamic, &mut cases);
+    sweep::<i8>(&dynamic, &mut cases);
+    sweep::<i32>(&dynamic, &mut cases);
+    sweep::<i64>(&dynamic, &mut cases);
+    sweep::<u8>(&dynamic, &mut cases);
+    sweep::<u32>(&dynamic, &mut cases);
+    sweep::<u64>(&dynamic, &mut cases);
+    for opset in dynamic[2..].iter().filter(|_| cases.next()) {
         let mut test = OpTester::with_opset("Pad", *opset);
         test.add_input::<bool>(&[2], &[true, true]).add_input::<i64>(&[2], &[1, 0]);
         test.add_input::<bool>(&[], &[false]).add_output::<bool>(&[3], &[false, true, true]).run();
     }
+    assert_eq!(cases.offered(), 2 * 2 + 8 * dynamic.len() + dynamic.len() - 2);
 }

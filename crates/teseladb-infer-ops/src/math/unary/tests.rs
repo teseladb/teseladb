@@ -10,6 +10,7 @@
 //! those of 16-bit floats and of other providers stay out with their kernels. After them, one test runs every kernel
 //! of `import/runtime-ops.tsv` of the family, each version range at its first and last opset and each element type.
 
+use crate::tests::miri_sample::Sample;
 use crate::tests::support::{
     LATEST_OPSET, ORIGINAL_DEFAULT_OPSET, OpTester, activation_inputs_f32, uniform,
 };
@@ -883,16 +884,23 @@ fn run_types(op: &'static str, opset: i64, types: Types) {
     }
 }
 
+/// Under Miri, every this many ranges' opsets of the sweep run their kernels.
+const SWEEP_MIRI_STRIDE: usize = 5;
+
 #[test]
 fn every_kernel_of_the_family_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
+    let mut cases = Sample::new(SWEEP_MIRI_STRIDE);
+    let mut opsets = 0;
     for &(op, ranges, types) in ROWS {
         for &(start, end) in ranges {
             let end = end.unwrap_or(LATEST_OPSET);
-            for opset in [start.max(FIRST_OPSET), end] {
+            opsets += 2;
+            for opset in [start.max(FIRST_OPSET), end].into_iter().filter(|_| cases.next()) {
                 run_types(op, opset, types);
             }
         }
     }
+    assert_eq!(cases.offered(), opsets);
 }
 
 // Not in the original's tests: the split of the work over the job's threads, and a weight as input.

@@ -6,6 +6,7 @@
 //! element divided by `1 - ratio`. Last, one test runs every kernel of `import/runtime-ops.tsv` of the operator.
 
 use crate::math::binary::num::Num;
+use crate::tests::miri_sample::sample;
 use crate::tests::support::{LATEST_OPSET, OpTester, RandomValueGenerator};
 
 #[test]
@@ -113,11 +114,12 @@ fn pairs_at(opset: i64) {
 
 #[test]
 fn every_kernel_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
-    for opset in [7, 9, 10, 11] {
+    // Under Miri, the kernels of every third opset run.
+    for opset in sample([7, 9, 10, 11], 3) {
         copy_at::<f32>(opset);
         copy_at::<f64>(opset);
     }
-    for opset in [12, 13, 21, 22, LATEST_OPSET] {
+    for opset in sample([12, 13, 21, 22, LATEST_OPSET], 3) {
         pairs_at(opset);
     }
 }

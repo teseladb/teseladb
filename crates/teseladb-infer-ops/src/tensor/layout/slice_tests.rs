@@ -8,6 +8,7 @@
 
 use teseladb_infer::tensor::Element;
 
+use crate::tests::miri_sample::Sample;
 use crate::tests::support::{LATEST_OPSET, OpTester};
 
 /// The starts, ends, axes and steps of a case; empty axes or steps are left out.
@@ -287,15 +288,24 @@ fn every_index_a_plan_reads_is_checked_against_its_axis() {
 // opset (7 at least, the first the executor loads), for each element type of its registration and both types of the
 // bounds (strings stay out).
 
-fn sweep<T: Element>(x: [T; 6]) {
+fn sweep<T: Element>(x: [T; 6], cases: &mut Sample) {
     let y = [x[4], x[2]];
     let bounds = (&[1, -2][..], &[0, 0][..], &[0, 1][..], &[-1, -2][..]);
-    run_v9::<T>(&[2, 3], &x, (&[1, 0], &[2, 3], &[0, 1], &[]), &[1, 3], &x[3..]);
+    if cases.next() {
+        run_v9::<T>(&[2, 3], &x, (&[1, 0], &[2, 3], &[0, 1], &[]), &[1, 3], &x[3..]);
+    }
     for opset in [10, 11, 12, 13, LATEST_OPSET] {
-        run_dynamic::<T, i64>(opset, &[2, 3], &x, bounds, &[1, 1], &y[..1]);
-        run_dynamic::<T, i32>(opset, &[2, 3], &x, bounds, &[1, 1], &y[..1]);
+        if cases.next() {
+            run_dynamic::<T, i64>(opset, &[2, 3], &x, bounds, &[1, 1], &y[..1]);
+        }
+        if cases.next() {
+            run_dynamic::<T, i32>(opset, &[2, 3], &x, bounds, &[1, 1], &y[..1]);
+        }
     }
 }
+
+/// Under Miri, every this many kernels of the sweep run.
+const SWEEP_MIRI_STRIDE: usize = 23;
 
 #[test]
 fn every_kernel_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
@@ -304,15 +314,17 @@ fn every_kernel_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
         test.add_attribute_ints("starts", &[1]).add_attribute_ints("ends", &[3]);
         test.add_input::<f32>(&[4], &FOUR).add_output::<f32>(&[2], &[2.0, 3.0]).run();
     }
-    sweep::<f32>([0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
-    sweep::<f64>([0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
-    sweep::<i8>([0, 1, 2, 3, 4, 5]);
-    sweep::<i16>([0, 1, 2, 3, 4, 5]);
-    sweep::<i32>([0, 1, 2, 3, 4, 5]);
-    sweep::<i64>([0, 1, 2, 3, 4, 5]);
-    sweep::<u8>([0, 1, 2, 3, 4, 5]);
-    sweep::<u16>([0, 1, 2, 3, 4, 5]);
-    sweep::<u32>([0, 1, 2, 3, 4, 5]);
-    sweep::<u64>([0, 1, 2, 3, 4, 5]);
-    sweep::<bool>([true, false, false, true, true, false]);
+    let mut cases = Sample::new(SWEEP_MIRI_STRIDE);
+    sweep::<f32>([0.0, 1.0, 2.0, 3.0, 4.0, 5.0], &mut cases);
+    sweep::<f64>([0.0, 1.0, 2.0, 3.0, 4.0, 5.0], &mut cases);
+    sweep::<i8>([0, 1, 2, 3, 4, 5], &mut cases);
+    sweep::<i16>([0, 1, 2, 3, 4, 5], &mut cases);
+    sweep::<i32>([0, 1, 2, 3, 4, 5], &mut cases);
+    sweep::<i64>([0, 1, 2, 3, 4, 5], &mut cases);
+    sweep::<u8>([0, 1, 2, 3, 4, 5], &mut cases);
+    sweep::<u16>([0, 1, 2, 3, 4, 5], &mut cases);
+    sweep::<u32>([0, 1, 2, 3, 4, 5], &mut cases);
+    sweep::<u64>([0, 1, 2, 3, 4, 5], &mut cases);
+    sweep::<bool>([true, false, false, true, true, false], &mut cases);
+    assert_eq!(cases.offered(), 11 * 11);
 }

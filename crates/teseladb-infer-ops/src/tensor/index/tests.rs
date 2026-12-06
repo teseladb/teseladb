@@ -5,6 +5,7 @@
 
 use teseladb_infer::tensor::Element;
 
+use crate::tests::miri_sample::Sample;
 use crate::tests::support::{LATEST_OPSET, OpTester};
 
 #[test]
@@ -128,16 +129,24 @@ fn opsets(ranges: &[Range]) -> Vec<i64> {
         .collect()
 }
 
-/// Runs `$case::<T>(opset, conversion)` for each element type, with the conversion of a small integer to it.
+/// Runs `$case::<T>(opset, conversion)` for each element type, with the conversion of a small integer to it, each one
+/// a case of the sweep `$cases` ([`Sample`]).
 macro_rules! every_type {
-    ($case:ident, $opset:expr, bool $(, $t:ty)*) => {
-        $case::<bool>($opset, |v| v % 2 != 0);
-        every_type!($case, $opset $(, $t)*);
+    ($cases:ident, $case:ident, $opset:expr, bool $(, $t:ty)*) => {
+        if $cases.next() {
+            $case::<bool>($opset, |v| v % 2 != 0);
+        }
+        every_type!($cases, $case, $opset $(, $t)*);
     };
-    ($case:ident, $opset:expr $(, $t:ty)*) => {
-        $($case::<$t>($opset, |v| v as $t);)*
+    ($cases:ident, $case:ident, $opset:expr $(, $t:ty)*) => {
+        $(if $cases.next() {
+            $case::<$t>($opset, |v| v as $t);
+        })*
     };
 }
+
+/// Under Miri, every this many kernels of the sweep run.
+const SWEEP_MIRI_STRIDE: usize = 23;
 
 fn gather_case<T: Element>(opset: i64, of: fn(i64) -> T) {
     let data: Vec<T> = (0..6).map(of).collect();
@@ -226,11 +235,28 @@ fn unique_case<T: Element>(opset: i64, of: fn(i64) -> T) {
 
 #[test]
 fn every_kernel_of_the_family_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
+    let mut cases = Sample::new(SWEEP_MIRI_STRIDE);
     for opset in opsets(&[(1, Some(10)), (11, Some(12)), (13, None)]) {
-        every_type!(gather_case, opset, bool, f32, f64, i8, u8, i16, u16, i32, u32, i64, u64);
+        every_type!(
+            cases,
+            gather_case,
+            opset,
+            bool,
+            f32,
+            f64,
+            i8,
+            u8,
+            i16,
+            u16,
+            i32,
+            u32,
+            i64,
+            u64
+        );
     }
     for opset in opsets(&[(11, Some(12)), (13, None)]) {
         every_type!(
+            cases,
             gather_elements_case,
             opset,
             bool,
@@ -247,24 +273,63 @@ fn every_kernel_of_the_family_runs_at_the_first_and_last_opset_of_its_range_for_
         );
     }
     for opset in opsets(&[(11, Some(11)), (12, Some(12)), (13, None)]) {
-        every_type!(gather_nd_case, opset, bool, f32, f64, i8, u8, i16, u16, i32, u32, i64, u64);
+        every_type!(
+            cases,
+            gather_nd_case,
+            opset,
+            bool,
+            f32,
+            f64,
+            i8,
+            u8,
+            i16,
+            u16,
+            i32,
+            u32,
+            i64,
+            u64
+        );
     }
-    for opset in opsets(&[(9, Some(10))]) {
-        let scatter = |op, o| scatter_case::<bool>(op, o, |v| v % 2 != 0);
-        scatter("Scatter", opset);
-        macro_rules! typed { ($($t:ty),*) => { $(scatter_case::<$t>("Scatter", opset, |v| v as $t);)* }; }
-        typed!(f32, f64, i8, u8, i16, u16, i32, u32, i64, u64);
+    let scatter_ops = [
+        ("Scatter", opsets(&[(9, Some(10))])),
+        ("ScatterElements", opsets(&[(11, Some(12)), (13, Some(15)), (16, Some(17)), (18, None)])),
+    ];
+    for (op, op_opsets) in scatter_ops {
+        for opset in op_opsets {
+            if cases.next() {
+                scatter_case::<bool>(op, opset, |v| v % 2 != 0);
+            }
+            macro_rules! typed {
+                ($($t:ty),*) => {
+                    $(if cases.next() {
+                        scatter_case::<$t>(op, opset, |v| v as $t);
+                    })*
+                };
+            }
+            typed!(f32, f64, i8, u8, i16, u16, i32, u32, i64, u64);
+        }
     }
     for opset in opsets(&[(11, Some(12)), (13, Some(15)), (16, Some(17)), (18, None)]) {
-        scatter_case::<bool>("ScatterElements", opset, |v| v % 2 != 0);
-        macro_rules! typed {
-            ($($t:ty),*) => { $(scatter_case::<$t>("ScatterElements", opset, |v| v as $t);)* };
-        }
-        typed!(f32, f64, i8, u8, i16, u16, i32, u32, i64, u64);
-        every_type!(scatter_nd_case, opset, bool, f32, f64, i8, u8, i16, u16, i32, u32, i64, u64);
+        every_type!(
+            cases,
+            scatter_nd_case,
+            opset,
+            bool,
+            f32,
+            f64,
+            i8,
+            u8,
+            i16,
+            u16,
+            i32,
+            u32,
+            i64,
+            u64
+        );
     }
     for opset in opsets(&[(24, None)]) {
         every_type!(
+            cases,
             tensor_scatter_case,
             opset,
             bool,
@@ -281,20 +346,37 @@ fn every_kernel_of_the_family_runs_at_the_first_and_last_opset_of_its_range_for_
         );
     }
     for opset in opsets(&[(9, Some(10)), (11, None)]) {
-        every_type!(compress_case, opset, bool, f32, f64, i8, u8, i16, u16, i32, u32, i64, u64);
+        every_type!(
+            cases,
+            compress_case,
+            opset,
+            bool,
+            f32,
+            f64,
+            i8,
+            u8,
+            i16,
+            u16,
+            i32,
+            u32,
+            i64,
+            u64
+        );
     }
     for opset in opsets(&[(9, Some(12)), (13, None)]) {
-        every_type!(non_zero_case, opset, bool, f32, i32, i64, u8);
+        every_type!(cases, non_zero_case, opset, bool, f32, i32, i64, u8);
     }
     for opset in opsets(&[(1, Some(9)), (10, Some(10))]) {
-        every_type!(top_k_case, opset, f32, f64);
+        every_type!(cases, top_k_case, opset, f32, f64);
     }
     for opset in opsets(&[(11, Some(23)), (24, None)]) {
-        every_type!(top_k_case, opset, f32, f64, i64, i32, i8, i16, u8);
+        every_type!(cases, top_k_case, opset, f32, f64, i64, i32, i8, i16, u8);
     }
     for opset in opsets(&[(11, None)]) {
-        every_type!(unique_case, opset, f32, f64, i8, i64);
+        every_type!(cases, unique_case, opset, f32, f64, i8, i64);
     }
+    // The runs of the sweep: one per kernel, opset and type.
+    assert_eq!(cases.offered(), 504);
 }
 
 mod compress;

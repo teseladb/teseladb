@@ -7,7 +7,11 @@
 
 use teseladb_infer::tensor::Element;
 
+use crate::tests::miri_sample::{sample, size};
 use crate::tests::support::{ORIGINAL_DEFAULT_OPSET, OpTester, value_range};
+
+/// Under Miri, every this many cases of the original's `GenerateTestCases` run.
+const CASES_MIRI_STRIDE: usize = 5;
 
 /// The original's `GenerateTestCases` of a CPU build: name, shapes of A, B and Y, and Y's values as integers, which
 /// each type takes as its own (`real_expected_vals`).
@@ -73,7 +77,7 @@ fn run_mat_mul_test<T: Element + std::ops::Add<Output = T>>(
     is_b_constant: bool,
     of: fn(i32) -> T,
 ) {
-    for &(_name, a_dims, b_dims, y_dims, expected) in MAT_MUL_CASES {
+    for &(_name, a_dims, b_dims, y_dims, expected) in sample(MAT_MUL_CASES, CASES_MIRI_STRIDE) {
         let mut test = OpTester::with_opset("MatMul", opset);
         let a = value_range::<T>(a_dims.iter().product(), of(0), of(1));
         test.add_input_initializer::<T>(a_dims, &a, is_a_constant);
@@ -176,25 +180,27 @@ fn mat_mul_shared_prepacked_weights() {
 fn mat_mul_batched_split_k() {
     const BATCH: usize = 2;
     const M: usize = 4;
-    const K: usize = 768;
-    const N: usize = 64;
-    let a_data: Vec<f32> = (0..BATCH * M * K).map(|i| ((i % 11) as f32 - 5.0) * 0.01).collect();
-    let b_data: Vec<f32> = (0..BATCH * K * N).map(|i| ((i % 13) as f32 - 6.0) * 0.01).collect();
-    let mut expected = vec![0.0f32; BATCH * M * N];
+    // A depth of 768 by 64 columns, 32 by 2 under Miri.
+    let (depth, cols) = (size(768, 32), size(64, 2));
+    let a_data: Vec<f32> = (0..BATCH * M * depth).map(|i| ((i % 11) as f32 - 5.0) * 0.01).collect();
+    let b_data: Vec<f32> =
+        (0..BATCH * depth * cols).map(|i| ((i % 13) as f32 - 6.0) * 0.01).collect();
+    let mut expected = vec![0.0f32; BATCH * M * cols];
     for b_idx in 0..BATCH {
         for m in 0..M {
-            for n in 0..N {
+            for n in 0..cols {
                 let mut sum = 0.0f32;
-                for k in 0..K {
-                    sum += a_data[b_idx * M * K + m * K + k] * b_data[b_idx * K * N + k * N + n];
+                for k in 0..depth {
+                    sum += a_data[b_idx * M * depth + m * depth + k]
+                        * b_data[b_idx * depth * cols + k * cols + n];
                 }
-                expected[b_idx * M * N + m * N + n] = sum;
+                expected[b_idx * M * cols + m * cols + n] = sum;
             }
         }
     }
     let mut test = OpTester::with_opset("MatMul", 13);
-    test.add_input::<f32>(&[BATCH, M, K], &a_data);
-    test.add_input::<f32>(&[BATCH, K, N], &b_data);
-    test.add_output::<f32>(&[BATCH, M, N], &expected);
+    test.add_input::<f32>(&[BATCH, M, depth], &a_data);
+    test.add_input::<f32>(&[BATCH, depth, cols], &b_data);
+    test.add_output::<f32>(&[BATCH, M, cols], &expected);
     test.run();
 }

@@ -9,6 +9,7 @@
 
 use teseladb_infer::tensor::{DataType, Element};
 
+use crate::tests::miri_sample;
 use crate::tests::support::{LATEST_OPSET, ORIGINAL_DEFAULT_OPSET, OpTester, RandomValueGenerator};
 
 /// An input or an output of a test: its shape and its elements.
@@ -1416,13 +1417,19 @@ macro_rules! by_type {
     };
 }
 
+/// Under Miri, every this many kernels of the sweep run.
+const SWEEP_MIRI_STRIDE: usize = 23;
+
 #[test]
 fn every_kernel_of_the_family_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
+    let mut cases = miri_sample::Sample::new(SWEEP_MIRI_STRIDE);
+    let mut kernels = 0;
     for &(op, ranges) in ROWS {
         for &((start, end), types) in ranges {
             let end = end.unwrap_or(LATEST_OPSET);
+            kernels += 2 * types.len();
             for opset in [start.max(FIRST_OPSET), end] {
-                for &dtype in types {
+                for &dtype in types.iter().filter(|_| cases.next()) {
                     match (op, dtype) {
                         (_, DataType::Bool) => sweep_bool(op, opset),
                         ("Where", _) => by_type!(dtype, sweep_where(opset)),
@@ -1432,6 +1439,7 @@ fn every_kernel_of_the_family_runs_at_the_first_and_last_opset_of_its_range_for_
             }
         }
     }
+    assert_eq!(cases.offered(), kernels);
 }
 
 /// Runs Pow at `opset` with base type `B` and exponent type `E`.
@@ -1457,7 +1465,7 @@ fn every_kernel_of_pow_runs_for_each_base_and_exponent_type() {
         sweep_pow::<f32, f32>(opset);
         sweep_pow::<f64, f64>(opset);
     }
-    for opset in [12, 13, 14, 15, LATEST_OPSET] {
+    for opset in miri_sample::sample([12, 13, 14, 15, LATEST_OPSET], 2) {
         pow_exponents!(i32, opset);
         pow_exponents!(i64, opset);
         pow_exponents!(f32, opset);

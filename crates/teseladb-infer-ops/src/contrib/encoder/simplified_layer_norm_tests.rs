@@ -6,6 +6,7 @@
 //! relative of the original's comparison), with the operator's definition computed in `f64` on the same inputs. The
 //! original draws with a seed of the process; the seed here is fixed.
 
+use crate::tests::miri_sample::size;
 use crate::tests::support::{OpTester, RandomValueGenerator};
 
 const EPSILON_DEFAULT: f32 = 1e-5;
@@ -73,12 +74,24 @@ fn reference(
     (y, means, inv_std_devs)
 }
 
-/// The original's `TestLayerNorm`.
+/// Under Miri, the most rows of a case in each dimension before the axis.
+const MIRI_ROWS: usize = 2;
+/// Under Miri, the most elements of a normalized row in each dimension from the axis.
+const MIRI_ROW_ELEMENTS: usize = 64;
+
+/// The original's `TestLayerNorm`. Under Miri the case keeps its rank and axis on a few short rows
+/// ([`MIRI_ROWS`], [`MIRI_ROW_ELEMENTS`]).
 fn test_layer_norm(c: &Case<'_>) {
     let rank = c.x_dims.len();
     let axis = usize::try_from(if c.axis < 0 { c.axis + rank as i64 } else { c.axis })
         .expect("axis of the test");
-    let (n_dims, m_dims) = c.x_dims.split_at(axis);
+    let x_dims: Vec<usize> = c
+        .x_dims
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| size(d, d.min(if i < axis { MIRI_ROWS } else { MIRI_ROW_ELEMENTS })))
+        .collect();
+    let (n_dims, m_dims) = x_dims.split_at(axis);
     let mut n_and_ones_dims = n_dims.to_vec();
     n_and_ones_dims.resize(rank, 1);
     assert_ne!(c.keep_dims, 0);
@@ -90,20 +103,20 @@ fn test_layer_norm(c: &Case<'_>) {
     test.add_attribute_float("epsilon", c.epsilon);
 
     let mut random = RandomValueGenerator::new(SEED);
-    let x = random.uniform(c.x_dims.iter().product(), RANDOM_DATA_MIN, RANDOM_DATA_MAX);
+    let x = random.uniform(x_dims.iter().product(), RANDOM_DATA_MIN, RANDOM_DATA_MAX);
     let m_size = m_dims.iter().product();
     let scale = random.uniform(m_size, RANDOM_DATA_MIN, RANDOM_DATA_MAX);
     let bias = random.uniform(m_size, RANDOM_DATA_MIN, RANDOM_DATA_MAX);
     let with_bias = !simplified && !c.no_bias;
 
-    test.add_input::<f32>(c.x_dims, &x);
+    test.add_input::<f32>(&x_dims, &x);
     test.add_input_initializer::<f32>(m_dims, &scale, true);
     if with_bias {
         test.add_input_initializer::<f32>(m_dims, &bias, true);
     }
     let (y, means, inv_std_devs) =
         reference(&x, &scale, with_bias.then_some(&bias[..]), m_size, c.epsilon, simplified);
-    test.add_output::<f32>(c.x_dims, &y);
+    test.add_output::<f32>(&x_dims, &y);
     if !simplified {
         test.add_output::<f32>(&n_and_ones_dims, &means);
     }

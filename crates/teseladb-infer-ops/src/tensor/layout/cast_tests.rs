@@ -8,6 +8,7 @@
 
 use teseladb_infer::tensor::Element;
 
+use crate::tests::miri_sample::{Sample, size};
 use crate::tests::support::{LATEST_OPSET, OpTester};
 
 /// The opset of the original's `TestCastOp` unless a test names one.
@@ -68,39 +69,46 @@ fn non_string<S: FromInt, D: FromInt>() {
     cast::<S, D>(&[2, 3, 2, 2], &input, &output);
 }
 
-macro_rules! non_string_types {
-    ($($s:ty),*) => {
+/// Runs `$run::<S, D>$args` for each destination type of every source type `S`, each pair a case of the walk
+/// `$cases` ([`Sample`]).
+macro_rules! each_pair {
+    ($cases:ident, $run:ident $args:tt; $($s:ty),*) => {
         $(
-            non_string::<$s, bool>();
-            non_string::<$s, f32>();
-            non_string::<$s, f64>();
-            non_string::<$s, u8>();
-            non_string::<$s, u16>();
-            non_string::<$s, u32>();
-            non_string::<$s, u64>();
-            non_string::<$s, i8>();
-            non_string::<$s, i16>();
-            non_string::<$s, i32>();
-            non_string::<$s, i64>();
+            each_pair!(@to $cases, $run $args, $s; bool, f32, f64, u8, u16, u32, u64, i8, i16, i32, i64);
         )*
+    };
+    (@to $cases:ident, $run:ident $args:tt, $s:ty; $($d:ty),*) => {
+        $(if $cases.next() {
+            $run::<$s, $d> $args;
+        })*
     };
 }
 
+/// The element types of the executor, each one a source and a destination of a cast.
+const TYPES: usize = 11;
+/// Under Miri, every this many pairs of types run.
+const PAIRS_MIRI_STRIDE: usize = 11;
+/// Under Miri, every this many pairs of types and opsets of the sweep run.
+const SWEEP_MIRI_STRIDE: usize = 97;
+
 #[test]
 fn cast_non_string_types() {
-    non_string_types!(bool, f32, f64, u8, u16, u32, u64, i8, i16, i32, i64);
+    let mut cases = Sample::new(PAIRS_MIRI_STRIDE);
+    each_pair!(cases, non_string(); bool, f32, f64, u8, u16, u32, u64, i8, i16, i32, i64);
+    assert_eq!(cases.offered(), TYPES * TYPES);
 }
 
 #[test]
 fn cast_kernel_correctness_moderate_size() {
-    const ELEMENTS: usize = 1 << 24;
-    let input: Vec<f32> = (0..ELEMENTS).map(|i| (i % 1000) as f32).collect();
-    let expected: Vec<i32> = (0..ELEMENTS).map(|i| (i % 1000) as i32).collect();
+    // 2^24 elements, 2^10 under Miri.
+    let elements = size(1 << 24, 1 << 10);
+    let input: Vec<f32> = (0..elements).map(|i| (i % 1000) as f32).collect();
+    let expected: Vec<i32> = (0..elements).map(|i| (i % 1000) as i32).collect();
     let mut test = OpTester::with_opset("Cast", OPSET);
     // The input, the expected output and the output, of four bytes each.
-    test.set_job_memory(3 * 4 * ELEMENTS);
+    test.set_job_memory(3 * 4 * elements);
     test.add_attribute_int("to", i64::from(i32::DATA_TYPE.format_code()));
-    test.add_input::<f32>(&[ELEMENTS], &input).add_output::<i32>(&[ELEMENTS], &expected).run();
+    test.add_input::<f32>(&[elements], &input).add_output::<i32>(&[elements], &expected).run();
 }
 
 #[test]
@@ -197,27 +205,12 @@ fn sweep<S: FromInt, D: FromInt>(opset: i64) {
     cast_at::<S, D>(opset, &[2, 2], &input, &output).run();
 }
 
-macro_rules! sweep_types {
-    ($opset:expr; $($s:ty),*) => {
-        $(
-            sweep::<$s, bool>($opset);
-            sweep::<$s, f32>($opset);
-            sweep::<$s, f64>($opset);
-            sweep::<$s, u8>($opset);
-            sweep::<$s, u16>($opset);
-            sweep::<$s, u32>($opset);
-            sweep::<$s, u64>($opset);
-            sweep::<$s, i8>($opset);
-            sweep::<$s, i16>($opset);
-            sweep::<$s, i32>($opset);
-            sweep::<$s, i64>($opset);
-        )*
-    };
-}
-
 #[test]
 fn every_kernel_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
-    for opset in [7, 12, 13, 18, 19, 20, 21, 22, 23, 24, 25, LATEST_OPSET] {
-        sweep_types!(opset; bool, f32, f64, u8, u16, u32, u64, i8, i16, i32, i64);
+    let opsets = [7, 12, 13, 18, 19, 20, 21, 22, 23, 24, 25, LATEST_OPSET];
+    let mut cases = Sample::new(SWEEP_MIRI_STRIDE);
+    for opset in opsets {
+        each_pair!(cases, sweep(opset); bool, f32, f64, u8, u16, u32, u64, i8, i16, i32, i64);
     }
+    assert_eq!(cases.offered(), opsets.len() * TYPES * TYPES);
 }

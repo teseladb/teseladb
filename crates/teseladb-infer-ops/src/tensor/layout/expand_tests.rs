@@ -8,6 +8,7 @@
 
 use teseladb_infer::tensor::Element;
 
+use crate::tests::miri_sample::sample;
 use crate::tests::support::{LATEST_OPSET, OpTester};
 
 /// The output shape of Expand of `dims` to `shape`, and the input index of each output element.
@@ -151,7 +152,8 @@ fn sweep<T: Element>(opset: i64, a: T, b: T) {
 
 #[test]
 fn every_kernel_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
-    for opset in [8, 12, 13, LATEST_OPSET] {
+    // Under Miri, the kernels of every fourth opset (the first) run.
+    for opset in sample([8, 12, 13, LATEST_OPSET], 4) {
         sweep(opset, 1.0f32, 2.0);
         sweep(opset, 1.0f64, 2.0);
         sweep(opset, 1i8, 2);
