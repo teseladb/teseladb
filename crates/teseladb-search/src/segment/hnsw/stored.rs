@@ -6,10 +6,11 @@
 //! - `prefix · 0x00`: the header, as the section's ([`Hnsw::encode`]) up to the documents: `u32` dimensions,
 //!   `u8` similarity, `u8` quantization, `u16` M, the range of the scalar quantization, the centroid of RaBitQ;
 //!   then the `u32` documents, the `u32` entry point (`u32::MAX` for none), the `u16` candidates kept while
-//!   building and a `u8` 1 for a flat field, else 0.
+//!   building and the `u8` flags of the section (1 for a flat field, 2 when the nodes keep their codes), 0 for none.
 //! - `prefix · 0x01 · u32 big-endian document`: the node, as the section keeps it: a `u8` flag (1 with a
 //!   vector), the `u32` count and `f32` components of the vector, then the `u32` levels and per level the `u32`
-//!   count and numbers of its neighbours.
+//!   count and numbers of its neighbours; with the codes, last the packed code of its view as the section keeps
+//!   it (026 FR-094), so that reading a node costs no quantization.
 //!
 //! [`Hnsw::from_records`] reads every record back into the graph the section gives, and [`StoredGraph`] searches
 //! the records without reading them all: the campaign of T352 gives it the store's read path ([`GraphStore`]) and
@@ -20,6 +21,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
+use super::view::{EMPTY, View};
 use super::walk::{self, FilterWalk, Nodes};
 use super::{BAD, Hnsw, Reader, Rerank, Space, read_head};
 use crate::segment::Corrupt;
@@ -80,6 +82,8 @@ struct Header {
     entry: Option<u32>,
     ef_construction: u16,
     flat: bool,
+    /// Whether each node's record ends with the packed code of its view.
+    codes: bool,
     /// The bytes of the section's header, up to the documents.
     section: Vec<u8>,
 }
@@ -92,15 +96,13 @@ impl Header {
         let docs = r.u32()?;
         let entry = Some(r.u32()?).filter(|&e| e != u32::MAX && e < docs);
         let ef_construction = r.u16()?;
-        let flat = match r.u8()? {
-            0 => false,
-            1 => true,
-            _ => return Err(BAD),
-        };
-        if r.at != bytes.len() {
+        let flags = r.u8()?;
+        let (flat, codes) = (flags & 1 == 1, flags & 2 == 2);
+        if flags > 3 || r.at != bytes.len() || codes != super::view::codes_in_section(&space) {
             return Err(BAD);
         }
-        Ok(Header { dims, m: m.max(2), space, docs, entry, ef_construction, flat, section })
+        let m = m.max(2);
+        Ok(Header { dims, m, space, docs, entry, ef_construction, flat, codes, section })
     }
 }
 
@@ -116,12 +118,17 @@ impl Hnsw {
         header.extend_from_slice(
             &u16::try_from(self.ef_construction).unwrap_or(u16::MAX).to_le_bytes(),
         );
-        header.push(u8::from(self.flat));
+        let codes = super::view::codes_in_section(&self.space);
+        header.push(u8::from(self.flat) | u8::from(codes) << 1);
         let mut out = vec![(header_key(prefix), header)];
-        for (doc, (v, levels)) in self.vectors.iter().zip(&self.links).enumerate() {
+        let nodes = self.vectors.iter().zip(&self.links).zip(&self.views);
+        for (doc, ((v, levels), view)) in nodes.enumerate() {
             let mut value = Vec::new();
             vector_bytes(v, &mut value);
             links_bytes(levels, &mut value);
+            if codes {
+                super::view::encode(view.as_ref(), &mut value);
+            }
             out.push((node_key(prefix, doc as u32), value));
         }
         out
@@ -134,35 +141,47 @@ impl Hnsw {
         let mut vectors = header.section.clone();
         vectors.extend_from_slice(&header.docs.to_le_bytes());
         let mut links = header.entry.unwrap_or(u32::MAX).to_le_bytes().to_vec();
+        let mut codes = Vec::new();
         for doc in 0..header.docs {
             let record = store.get(&node_key(prefix, doc)).ok_or(BAD)?;
-            let split = vector_len(&record)?;
-            vectors.extend_from_slice(&record[..split]);
-            links.extend_from_slice(&record[split..]);
+            let (vector_end, links_end) = split(&record)?;
+            if !header.codes && links_end != record.len() {
+                return Err(BAD);
+            }
+            vectors.extend_from_slice(&record[..vector_end]);
+            links.extend_from_slice(&record[vector_end..links_end]);
+            codes.extend_from_slice(&record[links_end..]);
         }
         vectors.extend_from_slice(&links);
         vectors.extend_from_slice(&header.ef_construction.to_le_bytes());
-        if header.flat {
-            vectors.push(1);
+        let flags = u8::from(header.flat) | u8::from(header.codes) << 1;
+        if flags != 0 {
+            vectors.push(flags);
         }
+        vectors.extend_from_slice(&codes);
         Hnsw::decode(&vectors)
     }
 }
 
-/// The length of the vector part of a node's record.
-fn vector_len(record: &[u8]) -> Result<usize, Corrupt> {
+/// Where the vector part and the links part of a node's record end.
+fn split(record: &[u8]) -> Result<(usize, usize), Corrupt> {
     let mut r = Reader { bytes: record, at: 0 };
     if r.u8()? != 0 {
         let n = r.u32()? as usize;
         r.take(n.checked_mul(4).ok_or(BAD)?)?;
     }
-    Ok(r.at)
+    let vector_end = r.at;
+    for _ in 0..r.u32()? {
+        let n = r.u32()? as usize;
+        r.take(n.checked_mul(4).ok_or(BAD)?)?;
+    }
+    Ok((vector_end, r.at))
 }
 
 /// A node read from the store.
 struct StoredNode {
     vector: Option<Vec<f32>>,
-    view: Vec<f32>,
+    view: Option<View>,
     links: Vec<Vec<u32>>,
 }
 
@@ -197,12 +216,8 @@ impl<'s, S: GraphStore> StoredGraph<'s, S> {
         let node = self
             .store
             .get(&node_key(&self.prefix, doc))
-            .and_then(|record| parse_node(&record).ok())
-            .map(|(vector, links)| {
-                let view = vector.as_deref().map_or_else(Vec::new, |v| self.header.space.view(v));
-                StoredNode { vector, view, links }
-            })
-            .unwrap_or(StoredNode { vector: None, view: Vec::new(), links: Vec::new() });
+            .and_then(|record| parse_node(&record, &self.header).ok())
+            .unwrap_or(StoredNode { vector: None, view: None, links: Vec::new() });
         let node = Rc::new(node);
         self.read.borrow_mut().insert(doc, Rc::clone(&node));
         node
@@ -248,8 +263,8 @@ impl<'s, S: GraphStore> StoredGraph<'s, S> {
     }
 }
 
-/// A node's record: its vector and its links.
-fn parse_node(record: &[u8]) -> Result<(Option<Vec<f32>>, Vec<Vec<u32>>), Corrupt> {
+/// A node's record: its vector, its links and its view, read from the record when it keeps its code.
+fn parse_node(record: &[u8], header: &Header) -> Result<StoredNode, Corrupt> {
     let mut r = Reader { bytes: record, at: 0 };
     let vector = match r.u8()? {
         0 => None,
@@ -264,10 +279,14 @@ fn parse_node(record: &[u8]) -> Result<(Option<Vec<f32>>, Vec<Vec<u32>>), Corrup
         let n = r.u32()? as usize;
         links.push((0..n).map(|_| r.u32()).collect::<Result<_, _>>()?);
     }
+    let view = match header.codes {
+        true => super::view::read(&mut r, &header.space, vector.as_deref())?,
+        false => vector.as_deref().and_then(|v| header.space.view(v)),
+    };
     if r.at != record.len() {
         return Err(BAD);
     }
-    Ok((vector, links))
+    Ok(StoredNode { vector, view, links })
 }
 
 impl<S: GraphStore> Nodes for StoredGraph<'_, S> {
@@ -275,8 +294,8 @@ impl<S: GraphStore> Nodes for StoredGraph<'_, S> {
         &self.header.space
     }
 
-    fn view_of(&self, n: u32) -> Cow<'_, [f32]> {
-        Cow::Owned(self.node(n).view.clone())
+    fn view_of(&self, n: u32) -> Cow<'_, View> {
+        Cow::Owned(self.node(n).view.clone().unwrap_or_else(|| EMPTY.clone()))
     }
 
     fn links_of(&self, n: u32, l: usize) -> Cow<'_, [u32]> {

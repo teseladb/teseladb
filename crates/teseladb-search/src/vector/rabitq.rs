@@ -4,34 +4,44 @@
 //!
 //! Each vector `o_r` is taken relative to the centroid `c` of the segment's vectors and normalized,
 //! `o = (o_r − c) / ‖o_r − c‖`, and turned by a fixed random rotation `P⁻¹`. Its code keeps one bit per
-//! dimension, the sign of each rotated component: the quantized vector is `x̄ = ±1/√D` per dimension. With the code
-//! go three scalars of correction: `‖o_r − c‖`, `⟨ō, o⟩ = Σ|(P⁻¹o)ᵢ| / √D` and `⟨o_r − c, c⟩`. A query is turned
-//! by the same rotation and kept in full precision (the paper also quantizes it to four bits, which only adds
-//! error). The estimator of `⟨o, q⟩` is `⟨ō, q⟩ / ⟨ō, o⟩`, unbiased, and with probability at least
+//! dimension, the sign of each rotated component, packed 64 to a word ([`super::bits`]): the quantized vector is
+//! `x̄ = (2b − 1)/√D`. With the bits go three scalars of correction: `‖o_r − c‖`, `⟨ō, o⟩ = Σ|(P⁻¹o)ᵢ| / √D` and
+//! `⟨o_r − c, c⟩`. The estimator of `⟨o, q⟩` is `⟨ō, q⟩ / ⟨ō, o⟩`, unbiased, and with probability at least
 //! `1 − exp(−c₀ε₀²)` its error is under `√((1 − ⟨ō, o⟩²) / ⟨ō, o⟩²) · ε₀ / √(D − 1)` (theorem 3.2); the paper
 //! takes `ε₀ = 1.9`. From it come the squared distance `‖o_r − q_r‖² = ‖o_r − c‖² + ‖q_r − c‖² −
 //! 2‖o_r − c‖‖q_r − c‖⟨o, q⟩` and the inner product `⟨o_r, q_r⟩ = ‖o_r − c‖‖q_r − c‖⟨o, q⟩ + ⟨o_r − c, c⟩ +
 //! ⟨q_r − c, c⟩ + ‖c‖²`.
 //!
+//! The query is turned by the same rotation and quantized as in section 3.3 of the paper to [`QUERY_BITS`] bits
+//! per dimension, `q̄ᵢ = Δ·uᵢ + v_l` with `uᵢ = ⌊(q'ᵢ − v_l)/Δ + dᵢ⌋`, where `v_l` and `v_r` are its lowest and
+//! highest rotated component, `Δ = (v_r − v_l)/(2^B − 1)` and `dᵢ` a fixed dither in `[0, 1)` per dimension (the
+//! paper's randomized rounding, from a fixed seed so that every replica ranks alike). Each bit of the `uᵢ` makes a
+//! plane of packed bits, and `⟨x̄, q̄⟩ = (2Δ/√D)·Σⱼ 2ʲ·popcount(b ∧ uʲ) + (2v_l/√D)·popcount(b) − (Δ/√D)·Σuᵢ −
+//! √D·v_l`: the walk compares a probe with a code with population counts only. The paper takes `B = 4`, whose error
+//! it shows negligible in high dimensions; with 16 dimensions it already moved the estimates of a search without
+//! the second pass past what the graph's tests accept, so `B = 8`, at twice the population counts.
+//!
 //! The rotation is three rounds of random signs and a normalized fast Walsh-Hadamard transform over the dimensions
 //! padded with zeros to a power of two `D`, an orthogonal transform as the paper's random orthogonal matrix and
 //! `O(D log D)` to apply. Its signs come from a fixed seed: every replica turns the same vectors the same way
 //! (D-019).
-//!
-//! A code is kept as `f32` values like the other quantizations' views: the three scalars, then `D` components of
-//! `±1/√D`. A probe, the query as the walk compares it, is `‖q_r − c‖`, `⟨q_r − c, c⟩ + ‖c‖²` and the `D` rotated
-//! components of `q`.
+
+use super::bits::{WORD_BITS, ones, ones_and, pack, words_for};
 
 /// The `ε₀` of the paper's experiments: about 94 % of the estimates fall within the bound.
 pub const EPSILON0: f32 = 1.9;
+/// Bits per dimension of a quantized query, the paper's `B_q`.
+pub const QUERY_BITS: usize = 8;
+/// The highest value of a quantized query component.
+const QUERY_TOP: f32 = ((1 << QUERY_BITS) - 1) as f32;
 /// Rounds of signs and transform of the rotation.
 const ROUNDS: usize = 3;
 /// The seed of the rotation's signs.
 const SEED: u64 = 0x5241_4249_5451_0001;
-/// Scalars before the components of a code.
-const CODE_HEADER: usize = 3;
-/// Scalars before the components of a probe.
-const PROBE_HEADER: usize = 2;
+/// The seed of the dither of the query's quantization.
+const DITHER_SEED: u64 = 0x5241_4249_5451_0002;
+/// Scalars of correction of a code in a section.
+pub const CODE_SCALARS: usize = 3;
 
 /// The quantizer of one vector field: its centroid and its rotation.
 #[derive(Clone, Debug, PartialEq)]
@@ -43,6 +53,37 @@ pub struct Rabitq {
     padded: usize,
     /// `ROUNDS × padded` signs of the rotation.
     signs: Vec<f32>,
+}
+
+/// The code of a vector: its packed bits and its scalars of correction.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Code {
+    /// `‖o_r − c‖`.
+    norm: f32,
+    /// `⟨ō, o⟩`.
+    ip: f32,
+    /// `⟨o_r − c, c⟩`.
+    along: f32,
+    /// The signs of the rotated unit residual, `D` bits.
+    bits: Vec<u64>,
+}
+
+/// A query as the walk compares it with the codes: its rotated components quantized to [`QUERY_BITS`] bits and
+/// kept as planes of packed bits, with the scalars of the estimates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Probe {
+    /// `‖q_r − c‖`.
+    norm: f32,
+    /// `⟨q_r − c, c⟩ + ‖c‖²`.
+    offset: f32,
+    /// `v_l`.
+    low: f32,
+    /// `Δ`.
+    delta: f32,
+    /// `Σuᵢ`.
+    sum: u32,
+    /// Plane `j` (bit `j` of every `uᵢ`) in the words `j·W..(j+1)·W`.
+    planes: Vec<u64>,
 }
 
 /// SplitMix64 of `x`.
@@ -73,6 +114,27 @@ fn hadamard(v: &mut [f32]) {
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// The dither of dimension `i` of a quantized query, in `[0, 1)`.
+fn dither(i: usize) -> f32 {
+    (mix(DITHER_SEED ^ i as u64) >> 40) as f32 / (1u64 << 24) as f32
+}
+
+/// The quantization of the rotated query `turned`: `v_l`, `Δ` and the `uᵢ`.
+fn quantize(turned: &[f32]) -> (f32, f32, Vec<u8>) {
+    let low = turned.iter().copied().fold(f32::INFINITY, f32::min);
+    let high = turned.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let delta = if high > low { (high - low) / QUERY_TOP } else { 0.0 };
+    let u = turned
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| match delta > 0.0 {
+            true => ((x - low) / delta + dither(i)).floor().clamp(0.0, QUERY_TOP) as u8,
+            false => 0,
+        })
+        .collect();
+    (low, delta, u)
 }
 
 impl Rabitq {
@@ -109,6 +171,11 @@ impl Rabitq {
         self.padded
     }
 
+    /// The words of a code's bits.
+    pub fn words(&self) -> usize {
+        words_for(self.padded)
+    }
+
     /// `v − c` and its norm, or none when `v` has other dimensions than the centroid.
     fn residual(&self, v: &[f32]) -> Option<(Vec<f32>, f32)> {
         if v.len() != self.centroid.len() {
@@ -142,63 +209,117 @@ impl Rabitq {
         Some((self.rotate(&unit), norm, along))
     }
 
-    /// The code of `v`: empty for a vector of other dimensions.
-    pub fn code(&self, v: &[f32]) -> Vec<f32> {
-        let Some((turned, norm, along)) = self.turned(v) else { return Vec::new() };
-        let unit = 1.0 / (self.padded as f32).sqrt();
-        let ip = turned.iter().map(|x| x.abs()).sum::<f32>() * unit;
-        let mut out = Vec::with_capacity(CODE_HEADER + self.padded);
-        out.extend([norm, ip, along]);
-        out.extend(turned.iter().map(|&x| if x >= 0.0 { unit } else { -unit }));
-        out
+    /// The code of `v`: none for a vector of other dimensions.
+    pub fn code(&self, v: &[f32]) -> Option<Code> {
+        let (turned, norm, along) = self.turned(v)?;
+        let ip = turned.iter().map(|x| x.abs()).sum::<f32>() / (self.padded as f32).sqrt();
+        let bits = pack(self.padded, |i| turned[i] >= 0.0);
+        Some(Code { norm, ip, along, bits })
     }
 
-    /// The probe of the query `q`: empty for a query of other dimensions.
-    pub fn probe(&self, q: &[f32]) -> Vec<f32> {
-        let Some((turned, norm, along)) = self.turned(q) else { return Vec::new() };
-        let mut out = Vec::with_capacity(PROBE_HEADER + self.padded);
-        out.extend([norm, along + self.centroid_norm2]);
-        out.extend(turned);
-        out
+    /// The code of a section: its scalars and words, or none when the words are not as many as a code has or a bit
+    /// past the last dimension is set.
+    pub fn code_from_parts(&self, [norm, ip, along]: [f32; 3], bits: Vec<u64>) -> Option<Code> {
+        let tail = self.padded % WORD_BITS;
+        let clean = tail == 0 || bits.last().is_some_and(|w| w >> tail == 0);
+        (bits.len() == self.words() && clean).then_some(Code { norm, ip, along, bits })
     }
 
-    /// The estimate of `⟨o, q⟩` of the unit residuals: `⟨ō, q⟩ / ⟨ō, o⟩`.
-    pub fn unit_dot(probe: &[f32], code: &[f32]) -> Option<f32> {
-        let (p, c) = (probe.get(PROBE_HEADER..)?, code.get(CODE_HEADER..)?);
-        if p.len() != c.len() {
+    /// The probe of the query `q`: none for a query of other dimensions.
+    pub fn probe(&self, q: &[f32]) -> Option<Probe> {
+        let (turned, norm, along) = self.turned(q)?;
+        let (low, delta, u) = quantize(&turned);
+        let words = self.words();
+        let mut planes = Vec::with_capacity(QUERY_BITS * words);
+        for j in 0..QUERY_BITS {
+            planes.extend(pack(self.padded, |i| u[i] >> j & 1 == 1));
+        }
+        let sum = u.iter().map(|&x| u32::from(x)).sum();
+        Some(Probe { norm, offset: along + self.centroid_norm2, low, delta, sum, planes })
+    }
+
+    /// `⟨x̄, q̄⟩` from the integer sums `Σbᵢuᵢ`, `Σbᵢ` and `Σuᵢ`.
+    fn quantized_dot(&self, probe: &Probe, bu: u32, b: u32, u: u32) -> f32 {
+        let root = (self.padded as f32).sqrt();
+        let (low, delta) = (probe.low, probe.delta);
+        (2.0 * delta * bu as f32 + 2.0 * low * b as f32 - delta * u as f32) / root - root * low
+    }
+
+    /// `⟨x̄, q̄⟩ / ⟨ō, o⟩` from the integer sums of [`Rabitq::quantized_dot`].
+    fn estimate(&self, probe: &Probe, code: &Code, (bu, b, u): (u32, u32, u32)) -> f32 {
+        match code.ip > 0.0 {
+            true => self.quantized_dot(probe, bu, b, u) / code.ip,
+            false => 0.0,
+        }
+    }
+
+    /// The estimate of `⟨o, q⟩` of the unit residuals, `⟨x̄, q̄⟩ / ⟨ō, o⟩`, from population counts over the packed
+    /// words; none when the probe or the code is not of this quantizer's dimensions.
+    pub fn unit_dot(&self, probe: &Probe, code: &Code) -> Option<f32> {
+        let words = self.words();
+        if code.bits.len() != words || probe.planes.len() != QUERY_BITS * words {
             return None;
         }
-        let ip = code[1];
-        Some(if ip > 0.0 { dot(p, c) / ip } else { 0.0 })
+        let bu = (0..QUERY_BITS)
+            .map(|j| ones_and(&code.bits, &probe.planes[j * words..(j + 1) * words]) << j)
+            .sum();
+        Some(self.estimate(probe, code, (bu, ones(&code.bits), probe.sum)))
     }
 
     /// The bound of theorem 3.2 on the error of [`Rabitq::unit_dot`] for `code`, at `epsilon0`.
-    pub fn error_bound(code: &[f32], epsilon0: f32) -> f32 {
-        let dims = code.len().saturating_sub(CODE_HEADER) as f32;
-        let ip = code.get(1).copied().unwrap_or(0.0);
-        if ip <= 0.0 || dims < 2.0 {
+    pub fn error_bound(&self, code: &Code, epsilon0: f32) -> f32 {
+        let dims = self.padded as f32;
+        if code.ip <= 0.0 || dims < 2.0 {
             return f32::INFINITY;
         }
-        ((1.0 - ip * ip).max(0.0) / (ip * ip)).sqrt() * epsilon0 / (dims - 1.0).sqrt()
+        ((1.0 - code.ip * code.ip).max(0.0) / (code.ip * code.ip)).sqrt() * epsilon0
+            / (dims - 1.0).sqrt()
     }
 
     /// The estimate of the squared distance between the query of `probe` and the vector of `code`.
-    pub fn squared_distance(probe: &[f32], code: &[f32]) -> f32 {
-        let Some(e) = Rabitq::unit_dot(probe, code) else { return f32::INFINITY };
-        let (rq, ro) = (probe[0], code[0]);
+    pub fn squared_distance(&self, probe: &Probe, code: &Code) -> f32 {
+        let Some(e) = self.unit_dot(probe, code) else { return f32::INFINITY };
+        let (rq, ro) = (probe.norm, code.norm);
         (ro * ro + rq * rq - 2.0 * ro * rq * e).max(0.0)
     }
 
     /// The estimate of the inner product of the query of `probe` and the vector of `code`.
-    pub fn inner_product(probe: &[f32], code: &[f32]) -> f32 {
-        let Some(e) = Rabitq::unit_dot(probe, code) else { return f32::NEG_INFINITY };
-        probe[0] * code[0] * e + code[2] + probe[1]
+    pub fn inner_product(&self, probe: &Probe, code: &Code) -> f32 {
+        let Some(e) = self.unit_dot(probe, code) else { return f32::NEG_INFINITY };
+        probe.norm * code.norm * e + code.along + probe.offset
     }
 
     /// The section bytes of the centroid: its `u32` length and its components.
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&(self.centroid.len() as u32).to_le_bytes());
         self.centroid.iter().for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
+    }
+
+    /// The bytes a code takes in memory past its header.
+    pub fn code_heap_bytes(&self) -> usize {
+        self.words() * std::mem::size_of::<u64>()
+    }
+}
+
+impl Code {
+    /// `‖o_r − c‖`.
+    pub fn norm(&self) -> f32 {
+        self.norm
+    }
+
+    /// The section bytes of the code: its three scalars, then its words.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        [self.norm, self.ip, self.along]
+            .iter()
+            .for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
+        self.bits.iter().for_each(|w| out.extend_from_slice(&w.to_le_bytes()));
+    }
+}
+
+impl Probe {
+    /// `‖q_r − c‖`.
+    pub fn norm(&self) -> f32 {
+        self.norm
     }
 }
 

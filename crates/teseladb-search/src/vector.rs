@@ -13,6 +13,7 @@
 use teseladb_embed::distance::cosine;
 pub use teseladb_embed::distance::{dot, squared_distance};
 
+pub mod bits;
 pub mod rabitq;
 
 /// The similarity of a `vector` field.

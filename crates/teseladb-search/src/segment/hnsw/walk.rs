@@ -5,7 +5,8 @@
 use std::borrow::Cow;
 use std::collections::{BinaryHeap, HashSet};
 
-use super::{Hnsw, Near, Rerank, Space};
+use super::view::View;
+use super::{Hnsw, Near, Probe, Rerank, Space};
 use crate::vector::{Scored, sort_best_first};
 
 /// How a search with a filter walks level 0 of the graph (026 FR-097).
@@ -32,7 +33,7 @@ pub(super) trait Nodes {
     /// How it compares vectors.
     fn space(&self) -> &Space;
     /// The view of node `n`.
-    fn view_of(&self, n: u32) -> Cow<'_, [f32]>;
+    fn view_of(&self, n: u32) -> Cow<'_, View>;
     /// The neighbours of node `n` on level `l`.
     fn links_of(&self, n: u32, l: usize) -> Cow<'_, [u32]>;
     /// The whole vector of node `n`.
@@ -46,7 +47,7 @@ impl Nodes for Hnsw {
         &self.space
     }
 
-    fn view_of(&self, n: u32) -> Cow<'_, [f32]> {
+    fn view_of(&self, n: u32) -> Cow<'_, View> {
         Cow::Borrowed(self.view(n))
     }
 
@@ -95,7 +96,7 @@ fn in_graph<N: Nodes + ?Sized>(
 /// first, among those `keep` accepts, walked as `walk` says.
 pub(super) fn search_layer<N: Nodes + ?Sized>(
     g: &N,
-    q: &[f32],
+    q: &Probe<'_>,
     (ep, ef, l): (&[u32], usize, usize),
     keep: &dyn Fn(u32) -> bool,
     walk: FilterWalk,
@@ -158,7 +159,7 @@ pub(super) fn rank<N: Nodes + ?Sized>(
     (rescore, walk): (bool, FilterWalk),
 ) -> Vec<Scored> {
     let space = g.space();
-    let q = space.probe(query);
+    let Some(q) = space.probe(query) else { return Vec::new() };
     let mut ep = vec![entry];
     for l in (1..=top).rev() {
         let best = search_layer(g, &q, (&ep, 1, l), &|_| true, FilterWalk::Prefilter);
