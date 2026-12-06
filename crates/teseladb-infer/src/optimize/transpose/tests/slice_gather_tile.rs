@@ -437,6 +437,28 @@ fn gather_nonconst_indices_no_opt() {
     }
 }
 
+/// The original's `TestSliceUnexpectedAxesTypeNoOpt`: the axes become a weight of 8-bit integers after the inference.
+#[test]
+fn slice_unexpected_axes_type_no_opt() {
+    let mut b = TestBuilder::new(18);
+    let input = b.input(DataType::F32, Some(&[2, 4, 6, 5]));
+    b.feed_range(input, &[2, 4, 6, 5], 0.0, 1.0);
+    let starts = b.init_i64(&[1], &[1]);
+    let ends = b.init_i64(&[1], &[-1]);
+    let axes = b.init_i64(&[1], &[2]);
+    let transpose_out = b.intermediate();
+    let slice_out = b.intermediate();
+    let output = b.output();
+    let transpose = b.node("Transpose", &[input], &[transpose_out]);
+    b.ints(transpose, "perm", &[0, 3, 1, 2]);
+    b.node("Slice", &[transpose_out, starts, ends, axes], &[slice_out]);
+    let output_transpose = b.node("Transpose", &[slice_out], &[output]);
+    b.ints(output_transpose, "perm", &[0, 2, 3, 1]);
+    check_with_int8_weight(b, axes, 1, |g| {
+        assert_eq!(count(g, "Transpose"), 2);
+    });
+}
+
 /// The original's `TestSliceDefaultAxesStartsLengthExceedsRankNoOpt`: 3 starts for a Transpose of rank 2.
 #[test]
 fn slice_default_axes_starts_length_exceeds_rank_no_opt() {

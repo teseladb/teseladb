@@ -138,19 +138,31 @@ pub const ARG_MIN_MAX_HANDLER: HandlerInfo = HandlerInfo {
     transposes_outputs: true,
 };
 
-/// A weight of 32-bit integers when `dtype` is, of 64-bit ones otherwise.
+/// A weight of 32-bit or 64-bit integers as `dtype` is; `None` for another type, as the original's
+/// `AddIntInitializerMatchingDtype`.
 fn add_int_initializer_matching_dtype(
     api: &mut Api<'_, '_, '_>,
     values: &[i64],
     dtype: Option<DataType>,
-) -> u32 {
+) -> Option<u32> {
     let shape = [to_i64(values.len())];
-    if dtype == Some(DataType::I32) {
-        let narrow: Vec<i32> =
-            values.iter().map(|&v| i32::try_from(v).unwrap_or(i32::MAX)).collect();
-        return api.add_initializer_i32(&shape, &narrow);
+    match dtype? {
+        DataType::I32 => {
+            let narrow: Vec<i32> =
+                values.iter().map(|&v| i32::try_from(v).unwrap_or(i32::MAX)).collect();
+            Some(api.add_initializer_i32(&shape, &narrow))
+        }
+        DataType::I64 => Some(api.add_initializer_i64(&shape, values)),
+        _ => None,
     }
-    api.add_initializer_i64(&shape, values)
+}
+
+/// The integers of a constant of 32-bit or 64-bit integers, as the original's `TensorIntData`.
+fn tensor_int_data(tensor: &super::api::Tensor) -> Option<Vec<i64>> {
+    match tensor.dtype {
+        DataType::I32 => Some(tensor.data_i32()?.into_iter().map(i64::from).collect()),
+        _ => tensor.data_i64(),
+    }
 }
 
 fn handle_slice(ctx: &mut Ctx<'_, '_, '_>, args: &mut HandlerArgs) -> bool {
@@ -180,28 +192,35 @@ fn handle_slice(ctx: &mut Ctx<'_, '_, '_>, args: &mut HandlerArgs) -> bool {
             let Some(starts) = inputs.get(1).copied().flatten() else { return false };
             let dtype = ctx.api.dtype(starts);
             let Some(shape) = ctx.api.shape(starts) else { return false };
-            if shape.len() != 1 || shape[0] < 0 || to_usize(shape[0]) > rank {
+            if !matches!(dtype, Some(DataType::I32 | DataType::I64))
+                || shape.len() != 1
+                || shape[0] < 0
+                || to_usize(shape[0]) > rank
+            {
                 return false;
             }
             let new_axes: Vec<i64> = args.perm[..to_usize(shape[0])].to_vec();
-            let new_axes_const = add_int_initializer_matching_dtype(&mut ctx.api, &new_axes, dtype);
+            let Some(new_axes_const) =
+                add_int_initializer_matching_dtype(&mut ctx.api, &new_axes, dtype)
+            else {
+                return false;
+            };
             ctx.api.set_input(args.node, 3, Some(new_axes_const));
         }
         Some(axes_input) => {
             let Some(axes_const) = ctx.api.get_constant(Some(axes_input)) else { return false };
             let dtype = axes_const.dtype;
-            let mut axes = if dtype == DataType::I32 {
-                axes_const.data_i32().into_iter().map(i64::from).collect()
-            } else {
-                axes_const.data_i64()
-            };
+            let Some(mut axes) = tensor_int_data(&axes_const) else { return false };
             if !normalize_and_validate_axes(&mut axes, rank) {
                 return false;
             }
             // The order stays: it lines up with the starts, ends and steps.
             let new_axes = axes_for_transposed_input(&axes, &args.perm);
-            let new_axes_const =
-                add_int_initializer_matching_dtype(&mut ctx.api, &new_axes, Some(dtype));
+            let Some(new_axes_const) =
+                add_int_initializer_matching_dtype(&mut ctx.api, &new_axes, Some(dtype))
+            else {
+                return false;
+            };
             ctx.api.set_input(args.node, 3, Some(new_axes_const));
             if !ctx.api.has_value_consumers(axes_input) {
                 ctx.api.remove_initializer(axes_input);
@@ -254,7 +273,7 @@ fn handle_tile(ctx: &mut Ctx<'_, '_, '_>, args: &mut HandlerArgs) -> bool {
     };
     let api = &mut ctx.api;
     if let Some(repeats_const) = api.get_constant(Some(repeats_input)) {
-        let repeats = repeats_const.data_i64();
+        let Some(repeats) = repeats_const.data_i64() else { return false };
         // Tile takes one repeat per dimension; the inference of shapes may not have checked it.
         if repeats.len() != args.perm.len() {
             return false;

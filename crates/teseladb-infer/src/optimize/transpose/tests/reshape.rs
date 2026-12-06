@@ -56,6 +56,29 @@ fn reshape_as_transpose_graph_output() {
     }
 }
 
+/// The original's `TestReshapeUnexpectedShapeTypeNoOpt`: the shape becomes a weight of 8-bit integers after the
+/// inference; the Reshape stays after the Transpose.
+#[test]
+fn reshape_unexpected_shape_type_no_opt() {
+    let mut b = TestBuilder::new(18);
+    let input = b.input(DataType::F32, Some(&[1, 12, 20, 24]));
+    b.feed_range(input, &[1, 12, 20, 24], 0.0, 1.0);
+    let shape = b.init_i64(&[5], &[1, 3, 8, 12, 20]);
+    let transpose_out = b.intermediate();
+    let reshape_out = b.intermediate();
+    let output = b.output();
+    let transpose = b.node("Transpose", &[input], &[transpose_out]);
+    b.ints(transpose, "perm", &[0, 3, 1, 2]);
+    b.node("Reshape", &[transpose_out, shape], &[reshape_out]);
+    b.node("Identity", &[reshape_out], &[output]);
+    check_with_int8_weight(b, shape, 5, |g| {
+        assert_eq!((count(g, "Transpose"), count(g, "Reshape")), (1, 1));
+        let transpose = g.nodes.iter().find(|n| n.op_type == "Transpose").expect("the Transpose");
+        let reshape = g.nodes.iter().find(|n| n.op_type == "Reshape").expect("the Reshape");
+        assert_eq!(reshape.inputs[0], transpose.outputs[0]);
+    });
+}
+
 /// The original's `TestReshapeCanMerge`.
 #[test]
 fn reshape_can_merge() {

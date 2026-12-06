@@ -248,6 +248,25 @@ fn check(b: TestBuilder, check: impl Fn(&Graph)) {
     check(&graph);
 }
 
+/// As [`check`], with the weight `weight` turned into `count` zeros of 8-bit integers once the types are inferred, as
+/// the original's `ReplaceInitializerWithInt8`; the graph is then checked by `check` alone, since such a weight no
+/// longer passes the inference of the node that reads it.
+fn check_with_int8_weight(b: TestBuilder, weight: u32, count: usize, check: impl Fn(&Graph)) {
+    b.check_feeds();
+    let opset = b.opset;
+    let mut weights: Vec<Weight<'static>> = b.b.weights;
+    let mut graph = inferred(b.b.graph, &weights, opset);
+    let tensor = graph.initializers.iter().find(|i| i.value == weight).expect("the weight").tensor;
+    let w = &mut weights[tensor as usize];
+    w.dtype = DataType::I8;
+    w.data = std::borrow::Cow::Owned(vec![0; count]);
+    if let Some(ty) = graph.values[weight as usize].ty.as_mut() {
+        ty.dtype = DataType::I8;
+    }
+    optimize(&mut graph, &mut weights);
+    check(&graph);
+}
+
 /// Runs the transpose optimizer on a graph.
 fn optimize(graph: &mut Graph, weights: &mut Vec<Weight<'_>>) {
     let optimizer = TransposeOptimizer::basic();

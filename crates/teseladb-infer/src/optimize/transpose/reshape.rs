@@ -7,6 +7,7 @@ use super::quant::replace_value_references;
 use super::util::{
     compose_perm, invert_perm, is_identity_perm, perm_attr_if_valid, to_i64, to_usize,
 };
+use crate::tensor::DataType;
 
 /// Removes a transpose and the node after it, a transpose or a reshape, whose effects cancel.
 fn remove_canceling_transpose_nodes(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs) {
@@ -142,7 +143,7 @@ fn handle_reshape_as_transpose(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs) ->
     let Some(requested) = api.get_constant(shape_input).filter(|c| !c.data.is_empty()) else {
         return false;
     };
-    let requested = requested.data_i64();
+    let Some(requested) = requested.data_i64() else { return false };
     if input_shape.len() != requested.len() {
         return false;
     }
@@ -211,7 +212,10 @@ fn handle_reshape_split(ctx: &mut Ctx<'_, '_, '_>, args: &HandlerArgs) -> bool {
     }
     let transposed: Vec<i64> = args.perm.iter().map(|&p| input_shape[to_usize(p)]).collect();
     let Some(old_shape) = api.inputs(args.node).get(1).copied().flatten() else { return false };
-    if api.get_constant(Some(old_shape)).is_none_or(|c| c.data.is_empty()) {
+    if api
+        .get_constant(Some(old_shape))
+        .is_none_or(|c| c.dtype != DataType::I64 || c.data.is_empty())
+    {
         return false;
     }
     let Some(requested) = api.outputs(args.node)[0].and_then(|v| api.shape(v)) else {

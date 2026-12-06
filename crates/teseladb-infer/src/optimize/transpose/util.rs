@@ -73,7 +73,7 @@ pub fn normalize_and_validate_axes(axes: &mut [i64], rank: usize) -> bool {
     true
 }
 
-/// The 64-bit integers of the constant input `index` of a node.
+/// The 64-bit integers of the constant input `index` of a node; `None` for a constant of another element type.
 #[must_use]
 pub fn read_int64s_from_input(
     api: &Api<'_, '_, '_>,
@@ -81,7 +81,7 @@ pub fn read_int64s_from_input(
     index: usize,
 ) -> Option<Vec<i64>> {
     let input = api.inputs(node).get(index).copied().flatten()?;
-    Some(api.get_constant(Some(input))?.data_i64())
+    api.get_constant(Some(input))?.data_i64()
 }
 
 /// The integers of attribute `attr` before opset `opset_with_input` of the node's domain, and of the constant input
