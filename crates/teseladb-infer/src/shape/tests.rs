@@ -598,6 +598,18 @@ macro_rules! propagation_model {
 /// The inferred graph outputs of a model, after its named input dimensions take the given sizes, as the original's
 /// session option `AddFreeDimensionOverrideByName` makes them.
 fn propagated_outputs(bytes: &[u8], overrides: &[(&str, usize)]) -> Vec<Option<Vec<Dim>>> {
+    outputs_inferred_by(bytes, overrides, infer_model)
+}
+
+/// [`propagated_outputs`] with the inference `infer`.
+fn outputs_inferred_by(
+    bytes: &[u8],
+    overrides: &[(&str, usize)],
+    infer: fn(
+        &crate::model::Model,
+        &[crate::model::Weight<'_>],
+    ) -> Result<crate::model::Model, InferenceError>,
+) -> Vec<Option<Vec<Dim>>> {
     let mut loaded = load(bytes, &Limits::default(), &NoExternalFiles).expect("the model loads");
     let graph = &mut loaded.model.graph;
     for &input in &graph.inputs.clone() {
@@ -619,7 +631,7 @@ fn propagated_outputs(bytes: &[u8], overrides: &[(&str, usize)]) -> Vec<Option<V
             ty.shape = Some(crate::tensor::SymbolicShape::new(dims).expect("a shape"));
         }
     }
-    let model = infer_model(&loaded.model, &loaded.weights).expect("infers");
+    let model = infer(&loaded.model, &loaded.weights).expect("infers");
     model
         .graph
         .outputs
@@ -657,6 +669,40 @@ fn partial_data_propagation_reaches_reshape() {
         ),
         "{refused:?}"
     );
+}
+
+/// The format's inference of a file with its symbol table and without data propagation (`infer_shapes_path`, as the
+/// original's quantization tool runs it): the shape `Shape` and `Concat` compute does not reach `Reshape`, and each
+/// size the inference leaves unknown takes a fresh name `unk__N` that no declared size of the graph has.
+#[test]
+fn inference_with_symbols_names_each_unknown_size_and_propagates_no_data() {
+    let free = [("batch", 1), ("width", 64), ("height", 64)];
+    let bytes = propagation_model!("with_shape_related_nodes");
+    let outputs = outputs_inferred_by(bytes, &free, super::infer_model_with_symbols);
+    let dims = outputs[0].clone().expect("a shape");
+    assert_eq!(dims.len(), 4, "{dims:?}");
+    let mut names: Vec<&str> = dims
+        .iter()
+        .map(|d| match d {
+            Dim::Param(p) if p.starts_with("unk__") => p.as_str(),
+            other => panic!("a size {other:?} that is not a fresh name"),
+        })
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), 4, "four different names: {dims:?}");
+    // The same file inferred with data propagation gives the fixed sizes.
+    assert_eq!(propagated_outputs(bytes, &free), vec![fixed(&[1, 3, 64, 64])]);
+}
+
+/// A fresh name skips the names the graph's declared sizes already use, as the format's `SymbolTableImpl` does.
+#[test]
+fn a_fresh_name_skips_a_declared_one() {
+    let mut table = super::infer::SymbolTable::default();
+    table.add_existing("unk__0");
+    table.add_existing("unk__2");
+    let names: Vec<String> = (0..3).map(|_| table.create_new()).collect();
+    assert_eq!(names, ["unk__1", "unk__3", "unk__4"]);
 }
 
 /// `GatherToTopKRankPreservationTest`, `GatherMulToTopKRankPreservationTest`, `ShapeMulMultiElementNoScalarCollapseTest`

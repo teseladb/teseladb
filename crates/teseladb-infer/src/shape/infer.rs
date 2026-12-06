@@ -27,10 +27,11 @@
 //! inference fails is refused.
 //!
 //! The original gives a fresh name (`unk__N`) to each unknown size of a subgraph input; here an unknown size stays
-//! unknown, which the model file writes the same way.
+//! unknown, which the model file writes the same way. [`infer_model_with_symbols`] is the format's tool's inference of
+//! a file, which names every unknown size of an inferred type and propagates no data of shapes.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use super::bodies;
@@ -128,12 +129,99 @@ pub fn infer_model(model: &Model, weights: &[Weight<'_>]) -> Result<Model, Infer
         symbolic: BTreeMap::new(),
         inferred: HashMap::new(),
         depth: 0,
+        symbols: None,
+        propagation: true,
     };
     engine.graph(&model.graph, &BTreeMap::new(), None)?;
     let mut out = model.clone();
     apply(&engine.inferred, &model.graph, &mut out.graph)?;
     add_default_attributes(&mut out.graph);
     Ok(out)
+}
+
+/// The format's inference of a file as its tool runs it (`infer_shapes_path`: a symbol table, no data propagation),
+/// which the original's quantization tool runs on a model before it quantizes it: each size an inferred type leaves
+/// unknown takes a fresh name `unk__N` before it merges into the value's type, the names the graph's declared sizes
+/// use skipped; the data of shapes does not propagate. The names reach the quantized graph, whose optimizers compare
+/// sizes by them.
+///
+/// # Errors
+///
+/// [`InferenceError`] as [`infer_model`].
+pub fn infer_model_with_symbols(
+    model: &Model,
+    weights: &[Weight<'_>],
+) -> Result<Model, InferenceError> {
+    let mut symbols = SymbolTable::default();
+    symbols.add_from_graph(&model.graph);
+    let mut engine = Engine {
+        weights,
+        functions: &model.functions,
+        symbolic: BTreeMap::new(),
+        inferred: HashMap::new(),
+        depth: 0,
+        symbols: Some(symbols),
+        propagation: false,
+    };
+    engine.graph(&model.graph, &BTreeMap::new(), None)?;
+    let mut out = model.clone();
+    apply(&engine.inferred, &model.graph, &mut out.graph)?;
+    add_default_attributes(&mut out.graph);
+    Ok(out)
+}
+
+/// The prefix of a fresh name.
+const SYMBOL_PREFIX: &str = "unk__";
+
+/// The format's `SymbolTableImpl`: the names of sizes in use, and the next number of a fresh one.
+#[derive(Debug, Default)]
+pub(crate) struct SymbolTable {
+    index: u64,
+    existing: BTreeSet<String>,
+}
+
+impl SymbolTable {
+    /// Takes `name` as in use.
+    pub(crate) fn add_existing(&mut self, name: &str) {
+        self.existing.insert(name.to_string());
+    }
+
+    /// The names of the declared sizes of a graph and of its subgraphs (`TraverseGraphsToAddExistingSymbols`).
+    fn add_from_graph(&mut self, graph: &Graph) {
+        for value in &graph.values {
+            let dims = value.ty.as_ref().and_then(|t| t.shape.as_ref()).map(SymbolicShape::dims);
+            for dim in dims.unwrap_or_default() {
+                if let Dim::Param(p) = dim {
+                    self.add_existing(p);
+                }
+            }
+        }
+        for node in &graph.nodes {
+            for sub in node.subgraphs() {
+                self.add_from_graph(sub);
+            }
+        }
+    }
+
+    /// A name no size has yet (`createNew`).
+    pub(crate) fn create_new(&mut self) -> String {
+        loop {
+            let name = format!("{SYMBOL_PREFIX}{}", self.index);
+            self.index += 1;
+            if self.existing.insert(name.clone()) {
+                return name;
+            }
+        }
+    }
+
+    /// Each unknown size of a type takes a fresh name (`MaterializeSymbolicShape`).
+    fn materialize(&mut self, ty: &mut TypeInfo) {
+        for dim in ty.shape.iter_mut().flatten() {
+            if *dim == Dim::Unknown {
+                *dim = Dim::Param(self.create_new());
+            }
+        }
+    }
 }
 
 /// Infers the types and shapes of the values of a graph of no model functions, and returns the graph with them; the
@@ -149,6 +237,8 @@ pub(crate) fn infer_graph(graph: &Graph, weights: &[Weight<'_>]) -> Result<Graph
         symbolic: BTreeMap::new(),
         inferred: HashMap::new(),
         depth: 0,
+        symbols: None,
+        propagation: true,
     };
     engine.graph(graph, &BTreeMap::new(), None)?;
     let mut out = graph.clone();
@@ -194,6 +284,10 @@ struct Engine<'a, 'd> {
     inferred: Inferred,
     /// Function bodies this inference runs inside of.
     depth: usize,
+    /// The symbol table that names the unknown sizes of each inferred type, when the inference has one.
+    symbols: Option<SymbolTable>,
+    /// Whether the data of shapes propagates.
+    propagation: bool,
 }
 
 /// The values a graph reads while it is inferred: their types, those of the graphs around it included, and the data
@@ -269,7 +363,7 @@ impl<'a, 'd> Engine<'a, 'd> {
 
     /// Gives the inputs of a subgraph the types its node passes.
     fn bind_inputs(
-        &self,
+        &mut self,
         graph: &Graph,
         scope: &mut Scope<'_>,
         inputs: &[Option<TypeInfo>],
@@ -283,6 +377,11 @@ impl<'a, 'd> Engine<'a, 'd> {
         }
         for (&id, given) in graph.inputs.iter().zip(inputs) {
             let Some(given) = given else { continue };
+            let mut given = given.clone();
+            if let Some(symbols) = self.symbols.as_mut() {
+                symbols.materialize(&mut given);
+            }
+            let given = &given;
             let name = value_name(graph, id)?;
             if graph.initializers.iter().any(|i| i.value == id) {
                 return Err(InferenceError::graph_failure(fail(format!(
@@ -361,6 +460,9 @@ impl<'a, 'd> Engine<'a, 'd> {
             if inferred == TypeInfo::default() {
                 continue;
             }
+            if let Some(symbols) = self.symbols.as_mut() {
+                symbols.materialize(&mut inferred);
+            }
             let slot = scope.types.entry((*name).to_string()).or_default();
             check(&inferred, slot).map_err(|e| InferenceError::node_failure(node, e))?;
             merge(&inferred, slot);
@@ -371,7 +473,7 @@ impl<'a, 'd> Engine<'a, 'd> {
         {
             scope.data.insert((*name).to_string(), data);
         }
-        if let Some(propagate) = registered.data_propagation {
+        if let Some(propagate) = registered.data_propagation.filter(|_| self.propagation) {
             self.propagate(node, &inputs, &outputs, scope, propagate)?;
         }
         Ok(())
@@ -401,6 +503,8 @@ impl<'a, 'd> Engine<'a, 'd> {
             symbolic: BTreeMap::new(),
             inferred: HashMap::new(),
             depth: self.depth + 1,
+            symbols: None,
+            propagation: self.propagation,
         };
         let mut types = Vec::with_capacity(graph.inputs.len());
         let mut data = BTreeMap::new();
@@ -441,10 +545,13 @@ impl<'a, 'd> Engine<'a, 'd> {
         let inputs = names(graph, &node.inputs)?;
         let outputs = names(graph, &node.outputs)?;
         let written = self.infer_call(node, body, &inputs, &outputs, scope)?;
-        for (name, inferred) in outputs.iter().zip(written) {
+        for (name, mut inferred) in outputs.iter().zip(written) {
             let Some(name) = name else { continue };
             if inferred == TypeInfo::default() {
                 continue;
+            }
+            if let Some(symbols) = self.symbols.as_mut() {
+                symbols.materialize(&mut inferred);
             }
             let slot = scope.types.entry((*name).to_string()).or_default();
             check(&inferred, slot).map_err(|e| InferenceError::node_failure(node, e))?;

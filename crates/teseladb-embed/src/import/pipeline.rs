@@ -10,11 +10,13 @@
 //!    their inputs; the Constant nodes of their bodies become weights.
 //! 5. Infers the types and shapes of every value, a declared shape the inference contradicts replaced with a warning
 //!    ([`super::graph_edit::infer_types`]).
-//! 6. Keeps the output the descriptor reads and applies the optimization pipeline of the executor's crate, then infers
-//!    again; a node the optimizers fuse into an operator of the original's own domain brings the import of that
-//!    domain into the model.
-//! 7. With `--quantize dynamic`, quantizes, refusing an opset of 9 or older, and infers again: the values the
-//!    quantization adds come without a type.
+//! 6. Keeps the output the descriptor reads. With `--quantize dynamic`, quantizes, refusing an opset of 9 or older,
+//!    and infers again: the values the quantization adds come without a type. The quantization reads the types the
+//!    format's tool infers from the file ([`super::graph_edit::infer_file_types`]), as the original's tool does.
+//! 7. Applies the optimization pipeline of the executor's crate, then infers again; a node the optimizers fuse into
+//!    an operator of the original's own domain brings the import of that domain into the model. The original
+//!    quantizes the graph as read and optimizes the quantized graph when a session loads it, so the optimizers come
+//!    after the quantization.
 //! 8. Checks the inputs and the output against the kind of output and the limits, and works out the set of operators
 //!    and the memory bound of the prepared model (`plan::memory_bound`).
 //! 9. Runs the result on the fixed set of texts ([`super::selftest`]).
@@ -42,7 +44,7 @@ use super::descriptor::{
     DescriptorParts, MAX_TOKENS, build_descriptor, check_interface, interface, output_rank,
     tensors, weight_names, weight_shapes,
 };
-use super::graph_edit::{compact_weights, infer_types, keep_output};
+use super::graph_edit::{compact_weights, infer_file_types, infer_types, keep_output};
 use super::selftest::self_test;
 use super::sparse::{QUERY_WEIGHTS_OPTION, SPARSE_ACTIVATION_OPTION};
 use super::{ImportError, ImportOptions, ImportTokenizer, Quantize, halfs, scope};
@@ -67,10 +69,10 @@ pub enum Step {
     ExpandFunctions,
     /// 5, the inference of types and shapes.
     InferTypes,
-    /// 6, the optimizers.
-    Optimize,
-    /// 7, the dynamic quantization.
+    /// 6, the dynamic quantization.
     Quantize,
+    /// 7, the optimizers.
+    Optimize,
     /// 8, the inputs, the output and the descriptor's figures.
     Descriptor,
     /// 9, the run on the fixed set of texts.
@@ -149,16 +151,15 @@ pub fn import_onnx<'a>(
 
     let iface = interface(&typed.graph, options)?;
     let mut model = keep_output(&typed, &iface.output);
-    optimize(&mut model.graph, &mut weights, &PipelineOptions::default(), registry)
-        .map_err(ImportError::Optimize)?;
-    import_fused_domain(&mut model);
-    let (mut model, found) = infer_types(&model, &weights).map_err(ImportError::Inference)?;
-    warnings.extend(found);
-    steps.push(Step::Optimize);
-
+    // The original quantizes the graph as it is read and optimizes the quantized graph when a session loads it; the
+    // fusions it finds then (a product with its scale, a sum with its normalization) round as its kernels do only in
+    // that order. Its tool quantizes the types the format's tool infers from the file, whose names for unknown sizes
+    // decide which sums the session fuses with their normalization.
     if options.quantize == Quantize::Dynamic {
+        let file_types = infer_file_types(&model, &loaded.model.graph, &weights)
+            .map_err(ImportError::Inference)?;
         let (quantized, table) =
-            quantize_dynamic(&model, &weights, &constants, &DynamicOptions::default())
+            quantize_dynamic(&file_types, &weights, &constants, &DynamicOptions::default())
                 .map_err(ImportError::Quantize)?;
         let (typed, found) = infer_types(&quantized, &table).map_err(ImportError::Inference)?;
         warnings.extend(found);
@@ -166,6 +167,13 @@ pub fn import_onnx<'a>(
         weights = table;
         steps.push(Step::Quantize);
     }
+
+    optimize(&mut model.graph, &mut weights, &PipelineOptions::default(), registry)
+        .map_err(ImportError::Optimize)?;
+    import_fused_domain(&mut model);
+    let (model, found) = infer_types(&model, &weights).map_err(ImportError::Inference)?;
+    warnings.extend(found);
+    steps.push(Step::Optimize);
 
     let (model, weights) = compact_weights(&model, &weights);
     check_interface(&model.graph, &iface, options)?;

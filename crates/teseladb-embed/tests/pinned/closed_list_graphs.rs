@@ -56,6 +56,15 @@ fn the_list_has_the_level_two_models_with_their_graph() {
 #[test]
 fn each_level_two_model_imports_to_the_same_bytes_and_the_sha256_of_the_list() {
     assert!(!level_two().is_empty(), "the list has no level-2 model");
+    // Every row whose import gives another SHA-256 than the list's, with the one it gives, before any other check.
+    let other: Vec<String> = level_two()
+        .iter()
+        .filter_map(|row| {
+            let got = convert(row, &mut reader(row)).expect(row.name).sha256;
+            (got != row.sha256).then(|| format!("{} gives {}", row.name, hex(&got)))
+        })
+        .collect();
+    assert_eq!(other, Vec::<String>::new(), "rows whose import is not the list's");
     for row in level_two() {
         let first = convert_checked(row, &mut reader(row)).unwrap_or_else(|e| panic!("{e}"));
         let second = convert(row, &mut reader(row)).expect(row.name);

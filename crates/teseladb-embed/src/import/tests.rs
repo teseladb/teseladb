@@ -223,8 +223,9 @@ fn runs_the_ten_steps_of_the_contract_in_order() {
             Step::ConvertTypes,
             Step::ExpandFunctions,
             Step::InferTypes,
-            Step::Optimize,
+            // The original quantizes the graph as read and optimizes the quantized one when a session loads it.
             Step::Quantize,
+            Step::Optimize,
             Step::Descriptor,
             Step::SelfTest,
             Step::Write,
@@ -244,7 +245,7 @@ fn runs_the_ten_steps_of_the_contract_in_order() {
 }
 
 #[test]
-fn without_quantization_the_graph_keeps_its_types_and_skips_step_seven() {
+fn without_quantization_the_graph_keeps_its_types_and_skips_step_six() {
     let imported = run(&model_of(&embedding_graph()), &options(Kind::Embedding)).unwrap();
     assert!(!imported.steps.contains(&Step::Quantize));
     assert_eq!(imported.steps.len(), 9);

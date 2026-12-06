@@ -62,7 +62,7 @@ pub const CLOSED_LIST: &[ListedModel] = &[
         score_activation: ScoreActivation::Identity,
         quantize: Quantize::Dynamic,
         original_sha256: digest("9546f40fdbf194103951b7dd3bbf82a14489cab8cc55e9540c13f1dce957573f"),
-        sha256: digest("b808fa5a1601c661d7e03e74da15c153da16e6fb3ddbb7ba9a43913de54f63ff"),
+        sha256: digest("9167aba141bee0b1353e2a2a1cc84caa9ac22b8cdad79dd7c69a5c9b0dcd845f"),
     },
     ListedModel {
         name: "teseladb/encoder-en-2",
@@ -81,7 +81,7 @@ pub const CLOSED_LIST: &[ListedModel] = &[
         score_activation: ScoreActivation::Identity,
         quantize: Quantize::Dynamic,
         original_sha256: digest("a3baf4329593c418e720da8634d67ec4eb75a929e9cb197ab3463941a2bd4a39"),
-        sha256: digest("1df49dc61bc15703107f56bf7df79ae0f9a3b5acb075cccdb1e2327bfb0c9f24"),
+        sha256: digest("89f96ee370844d34d74563aaa35e1a575f7826ee73869d8954abfe0cbd1b648a"),
     },
     ListedModel {
         name: "teseladb/encoder-multilingual-1",
@@ -100,7 +100,7 @@ pub const CLOSED_LIST: &[ListedModel] = &[
         score_activation: ScoreActivation::Identity,
         quantize: Quantize::Dynamic,
         original_sha256: digest("68e592b160673d30250824c1116bc6ab33f70efb22b97c9e1d7ce1e69c1c9d70"),
-        sha256: digest("a91ced0e09cb813d7ca51e33cf8b43ce17b0585388ca3debd84887f994663dba"),
+        sha256: digest("8826b46d4b1d36b2cb4d2b443ea12946999f9b1ce8f6ea1f3e0983c495290e5e"),
     },
     ListedModel {
         name: "teseladb/cross-encoder-en-1",
@@ -119,7 +119,7 @@ pub const CLOSED_LIST: &[ListedModel] = &[
         score_activation: ScoreActivation::Identity,
         quantize: Quantize::Dynamic,
         original_sha256: digest("5d3e70fd0c9ff14b9b5169a51e957b7a9c74897afd0a35ce4bd318150c1d4d4a"),
-        sha256: digest("6da7608ea7c3a61dfe69581f6d1eed190cb6a38c6c8fd517c00fddbe3d1123ef"),
+        sha256: digest("dcc026bcabc781b4a8dcaa727c8ff04169e8f8e010c984c51c6da7a8494790cc"),
     },
     ListedModel {
         name: "teseladb/cross-encoder-multilingual-1",
@@ -138,7 +138,7 @@ pub const CLOSED_LIST: &[ListedModel] = &[
         score_activation: ScoreActivation::Identity,
         quantize: Quantize::Dynamic,
         original_sha256: digest("3e9a03ed1e966f7c5288dd4230e3d6a9bf5e3a170a06f1f4241c5bca12c6487c"),
-        sha256: digest("d0f7191167fdaf8dfb08416e1ae51885bcd785efa158eb0057cae18f2f73b9b6"),
+        sha256: digest("dca91f888ea801d1ef1a5bc424cd7f323e8b3bbec71af96dcc97125a46d23fa1"),
     },
     ListedModel {
         name: "teseladb/sparse-en-1",
@@ -157,7 +157,7 @@ pub const CLOSED_LIST: &[ListedModel] = &[
         score_activation: ScoreActivation::Identity,
         quantize: Quantize::Dynamic,
         original_sha256: digest("21ea1b0cda6b4f35b9597110373023910dd40fdd36d0fbf585513e90b383532c"),
-        sha256: digest("90d76b61b74c64b88d9f8faf23027e3b0f8ed87ceabc7173d9e39c1971a2cc38"),
+        sha256: digest("bc4bce37edddffe2210f6cd461eb4eeb541c4442e09688a924489809c3263209"),
     },
     ListedModel {
         name: "teseladb/sparse-multilingual-1",
@@ -176,6 +176,6 @@ pub const CLOSED_LIST: &[ListedModel] = &[
         score_activation: ScoreActivation::Identity,
         quantize: Quantize::Dynamic,
         original_sha256: digest("4bf342e40fbc1c1444adfa994fdeb2dc94c6034d0016eb5fb3fab457f32527df"),
-        sha256: digest("4678a1f7fe1fa2cc2d87d5701d2e95270af2fc70b087a0991b1c896e00073759"),
+        sha256: digest("a21762428ff1ee721dc38caeb2bfc5862c84feb0a3ea96fbba7d9625c0907748"),
     },
 ];
