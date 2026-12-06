@@ -101,6 +101,12 @@ impl<S: StateMachine> MultiRaftCore<S> {
         if index < log.snapshot_index || index > log.last_index() {
             return Err(OpError::Unavailable);
         }
+        // A snapshot kept without its data (`reject_awaited`, or its own after a restart) is
+        // the log's while the state machine and the terms are those from before it: the log has
+        // none of the entries between the two, and the state goes nowhere until it is restored.
+        if grp.own.is_some() || grp.terms.upto() < log.snapshot_index {
+            return Err(OpError::Unavailable);
+        }
         // The terms of the entries since the last snapshot join those below it, as in a snapshot
         // the core takes: the log has every entry above its snapshot.
         let mut terms = grp.terms.clone();

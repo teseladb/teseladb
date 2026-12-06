@@ -24,6 +24,11 @@ impl TermRuns {
         after.checked_sub(1).map(|k| self.runs[k].1)
     }
 
+    /// The last index the runs cover.
+    pub(crate) fn upto(&self) -> u64 {
+        self.upto
+    }
+
     /// Covers the indexes up to `to` with the terms `term` gives for `upto + 1..=to` (the log's
     /// entries above the runs), searching each change of term.
     pub(crate) fn extend(&mut self, to: u64, term: impl Fn(u64) -> u64) {
