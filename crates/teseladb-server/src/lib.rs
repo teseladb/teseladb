@@ -53,6 +53,7 @@ pub mod embed_leader;
 pub mod embed_metrics;
 pub mod embed_models;
 pub mod embed_outbound;
+pub mod embed_prepare;
 pub mod embed_provider;
 pub mod embed_providers;
 pub mod embed_query;

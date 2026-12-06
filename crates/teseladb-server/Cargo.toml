@@ -99,6 +99,10 @@ name = "embed_models"
 harness = false
 
 [[test]]
+name = "embed_graph_model"
+harness = false
+
+[[test]]
 name = "embed_providers"
 harness = false
 
@@ -334,6 +338,10 @@ teseladb = { path = "../teseladb-engine", default-features = false }
 teseladb-multiraft = { path = "../teseladb-multiraft" }
 teseladb-meta = { path = "../teseladb-meta" }
 teseladb-embed = { path = "../teseladb-embed" }
+# The graph executor of level 2: the node prepares each `graph` model for its CPU with the kernels of the binary
+# (026 FR-121).
+teseladb-infer = { path = "../teseladb-infer" }
+teseladb-infer-ops = { path = "../teseladb-infer-ops" }
 teseladb-router = { path = "../teseladb-router" }
 teseladb-lsm = { path = "../teseladb-lsm" }
 teseladb-range = { path = "../teseladb-range" }
