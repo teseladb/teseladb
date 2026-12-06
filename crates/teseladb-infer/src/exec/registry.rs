@@ -26,6 +26,7 @@ use std::fmt;
 use super::kernel::{KernelError, KernelInfo, OpKernel};
 use crate::model::{Graph, Node};
 use crate::onnx::normalize_domain;
+use crate::plan::cpu_adjust::CpuTarget;
 use crate::schema::{FormalParameter, OpSchema, SchemaError, registry as schemas};
 use crate::tensor::DataType;
 
@@ -236,6 +237,20 @@ impl KernelCreateInfo {
     /// The [`KernelError`] of a node the kernel refuses, an attribute for instance.
     pub fn create(&self, node: &Node, graph: &Graph) -> Result<Box<dyn OpKernel>, KernelError> {
         (self.create)(&KernelInfo::new(node, graph, &self.def))
+    }
+
+    /// Builds the kernel of `node` of `graph` for the math kernels of `cpu`.
+    ///
+    /// # Errors
+    ///
+    /// The [`KernelError`] of a node the kernel refuses.
+    pub fn create_for(
+        &self,
+        node: &Node,
+        graph: &Graph,
+        cpu: CpuTarget,
+    ) -> Result<Box<dyn OpKernel>, KernelError> {
+        (self.create)(&KernelInfo::new(node, graph, &self.def).with_cpu(cpu))
     }
 }
 

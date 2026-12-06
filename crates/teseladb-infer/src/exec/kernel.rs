@@ -24,6 +24,7 @@ use std::fmt;
 
 use super::registry::KernelDef;
 use crate::model::{AttrValue, Graph, Node};
+use crate::plan::cpu_adjust::CpuTarget;
 use crate::schema::AttrType;
 use crate::tensor::{DataType, JobMemory, Tensor, TensorError, TensorShape};
 
@@ -127,21 +128,49 @@ pub trait OpKernel: Send + Sync {
         let _ = (input, weight);
         Ok(false)
     }
+
+    /// The bytes of the weights the kernel keeps after [`OpKernel::pre_pack`], which count in the memory of the
+    /// prepared model; 0 for a kernel that kept none.
+    fn packed_bytes(&self) -> usize {
+        0
+    }
+
+    /// The bytes [`OpKernel::pre_pack`] would keep for the constant weight of input `input`, with the math kernel that
+    /// takes the most among those of every instruction set, whatever the CPU this runs on: the importer works out the
+    /// bound of the prepared model's memory with it. `None` for an input the kernel does not pack.
+    fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
+        let _ = (input, weight);
+        None
+    }
 }
 
-/// What a kernel is built from: its node, the graph that holds it and its definition.
+/// What a kernel is built from: its node, the graph that holds it, its definition and the CPU it runs on.
 #[derive(Clone, Copy, Debug)]
 pub struct KernelInfo<'a> {
     node: &'a Node,
     graph: &'a Graph,
     def: &'a KernelDef,
+    cpu: CpuTarget,
 }
 
 impl<'a> KernelInfo<'a> {
-    /// The information of `node` of `graph`, for the kernel of `def`.
+    /// The information of `node` of `graph`, for the kernel of `def`, on the portable math kernels.
     #[must_use]
     pub fn new(node: &'a Node, graph: &'a Graph, def: &'a KernelDef) -> KernelInfo<'a> {
-        KernelInfo { node, graph, def }
+        KernelInfo { node, graph, def, cpu: CpuTarget::portable() }
+    }
+
+    /// The information for a kernel that runs on `cpu`.
+    #[must_use]
+    pub fn with_cpu(mut self, cpu: CpuTarget) -> KernelInfo<'a> {
+        self.cpu = cpu;
+        self
+    }
+
+    /// The math kernels of the CPU the kernel runs on, which choose the layout of the weights it packs (FR-081).
+    #[must_use]
+    pub fn cpu(&self) -> CpuTarget {
+        self.cpu
     }
 
     /// The node.
