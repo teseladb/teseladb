@@ -25,8 +25,8 @@ use std::time::Duration;
 use common::{Client, until};
 #[cfg(target_os = "linux")]
 use embed::{
-    MEMORY, MODEL, ROWS, found, insert, listed, listing, load, load_of, passages_embedded, static_file,
-    static_file_of, status,
+    MEMORY, MODEL, ROWS, found, insert, listed, listing, load, load_of, passages_embedded,
+    static_file, static_file_of, status,
 };
 #[cfg(target_os = "linux")]
 use teseladb_bson::{Document, Value};

@@ -20,6 +20,10 @@ pub const CONFIGURE_FAIL_POINT: &str = "configureFailPoint";
 pub const FAIL_COMMAND: &str = "failCommand";
 /// The failpoint that fails a `getMore` once its cursor was taken.
 pub const FAIL_GET_MORE: &str = "failGetMoreAfterCursorCheckout";
+/// The failpoint that holds the node's search indexer back (026 T104, 011 FR-010): while it is on, the segments of
+/// the search indexes apply no new change, so a search after a write waits for them until its `maxTimeMS` and fails
+/// as a search whose index is behind its read. A test turns it on with `alwaysOn` and off with `off`.
+pub const HOLD_SEARCH_INDEXER: &str = "holdSearchIndexer";
 /// `errmsg` of a `getMore` that failpoint fails.
 const GET_MORE_MESSAGE: &str = "Hit the 'failGetMoreAfterCursorCheckout' failpoint";
 /// `errmsg` of an injected error.
@@ -192,6 +196,7 @@ impl FailPoint {
         let get_more = match cmd.get(CONFIGURE_FAIL_POINT) {
             Some(Value::String(n)) if n == FAIL_COMMAND => false,
             Some(Value::String(n)) if n == FAIL_GET_MORE => true,
+            Some(Value::String(n)) if n == HOLD_SEARCH_INDEXER => return hold_indexer(cmd),
             Some(Value::String(n)) => {
                 return Err(CommandError::new(FAIL_POINT_SET_FAILED, format!("{n} not found")));
             }
@@ -308,6 +313,19 @@ impl FailPoint {
         self.entered = self.entered.saturating_add(1);
         Some(fault)
     }
+}
+
+/// `configureFailPoint` of [`HOLD_SEARCH_INDEXER`]: `off` lets the indexer go, any other mode holds it back.
+fn hold_indexer(cmd: &Document) -> Result<Document, CommandError> {
+    let Some(m) = cmd.get("mode") else {
+        return Err(CommandError::new(
+            ILLEGAL_OPERATION,
+            "When setting a failpoint, you must supply a 'mode'",
+        ));
+    };
+    let held = mode(m)? != Mode::Off;
+    let was = crate::commands::search_ops::hold_indexer(held);
+    Ok(Document::new().with("count", i32::from(was)).with("ok", 1.0))
 }
 
 /// Whether a failpoint in `mode` fires now; `rng` draws the coin of a probability.

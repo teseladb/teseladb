@@ -14,7 +14,7 @@
 //! server's message with code 8.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use teseladb_bson::{Document, RawDoc, Value};
 use teseladb_changestream::changes::{Versioned, changes};
@@ -59,6 +59,14 @@ static QUERIES: AtomicU64 = AtomicU64::new(0);
 static QUERY_MICROS: AtomicU64 = AtomicU64::new(0);
 /// How far behind the mark of the read the last index brought up to date was, in ms.
 static INDEXER_LAG_MS: AtomicU64 = AtomicU64::new(0);
+/// Whether the failpoint [`crate::failpoint::HOLD_SEARCH_INDEXER`] holds the indexer back: only a node started with
+/// `enableTestCommands` answers `configureFailPoint`, and nothing else sets it (026 T104).
+static INDEXER_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Holds the node's search indexer back (`held`) or lets it go; whether it was held.
+pub fn hold_indexer(held: bool) -> bool {
+    INDEXER_HELD.swap(held, Ordering::SeqCst)
+}
 
 /// The search metrics of the node (011 FR-026).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1178,6 +1186,16 @@ fn catch_up_with<B: Backend + ?Sized>(
     built.lag_documents = 0;
     loop {
         let before = built.applied;
+        // Held back by a test's failpoint: the segments apply nothing until it lets go or the time runs out.
+        if INDEXER_HELD.load(Ordering::Relaxed) {
+            if !backend.pause() {
+                return Err(CommandError::new(
+                    MAX_TIME_MS_EXPIRED,
+                    "operation exceeded time limit",
+                ));
+            }
+            continue;
+        }
         let mut ranges = Vec::new();
         for (start, end) in &spans {
             ranges.extend(backend.range_changes(start, end, built.applied, Some(target))?);
