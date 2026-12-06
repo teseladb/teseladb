@@ -175,3 +175,7 @@ DequantizeLinear
 MatMulInteger
 QLinearConv
 QLinearMatMul
+# The recurrent operators (rnn, T256).
+GRU
+LSTM
+RNN

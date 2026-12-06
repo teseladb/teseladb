@@ -336,6 +336,21 @@ impl OpTester {
         self
     }
 
+    /// Adds an attribute of floats.
+    pub(crate) fn add_attribute_floats(&mut self, name: &str, values: &[f32]) -> &mut Self {
+        self.attributes
+            .push(Attribute { name: name.to_string(), value: AttrValue::Floats(values.to_vec()) });
+        self
+    }
+
+    /// Adds an attribute of strings.
+    pub(crate) fn add_attribute_strings(&mut self, name: &str, values: &[&str]) -> &mut Self {
+        let values = values.iter().map(|v| v.as_bytes().to_vec()).collect();
+        self.attributes
+            .push(Attribute { name: name.to_string(), value: AttrValue::Strings(values) });
+        self
+    }
+
     /// Adds a string attribute.
     pub(crate) fn add_attribute_string(&mut self, name: &str, value: &str) -> &mut Self {
         self.attributes.push(Attribute {
@@ -512,11 +527,13 @@ impl OpTester {
             return None;
         }
         let inferred = model.graph.values.iter().skip(given).map(|v| v.ty.as_ref());
-        self.outputs.iter().zip(inferred).find_map(|(want, ty)| {
-            let source = ty.and_then(|t| t.shape.as_ref())?;
-            let mut target = SymbolicShape::from_fixed(want.tensor.shape()).dims().to_vec();
-            merge_shape(source.dims(), &mut target).err().map(|e| e.to_string())
-        })
+        self.outputs.iter().zip(inferred).filter(|(want, _)| !want.missing).find_map(
+            |(want, ty)| {
+                let source = ty.and_then(|t| t.shape.as_ref())?;
+                let mut target = SymbolicShape::from_fixed(want.tensor.shape()).dims().to_vec();
+                merge_shape(source.dims(), &mut target).err().map(|e| e.to_string())
+            },
+        )
     }
 
     /// Runs the node and fails unless it fails with a reason that holds `expected`: the reason of the shape

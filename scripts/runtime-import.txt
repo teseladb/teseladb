@@ -265,6 +265,15 @@ crates/teseladb-infer-ops/src/reduction/tests/cumsum.rs
 crates/teseladb-infer-ops/src/reduction/tests/reduction.rs
 crates/teseladb-infer-ops/src/reduction/tests/variation.rs
 crates/teseladb-infer-ops/src/reduction/value.rs
+crates/teseladb-infer-ops/src/rnn/activation.rs
+crates/teseladb-infer-ops/src/rnn/deepcpu.rs
+crates/teseladb-infer-ops/src/rnn/gru.rs
+crates/teseladb-infer-ops/src/rnn/helpers.rs
+crates/teseladb-infer-ops/src/rnn/lstm.rs
+crates/teseladb-infer-ops/src/rnn/simple_rnn.rs
+crates/teseladb-infer-ops/src/rnn/tests/deep_cpu_gru_op.rs
+crates/teseladb-infer-ops/src/rnn/tests/deep_cpu_lstm_op.rs
+crates/teseladb-infer-ops/src/rnn/tests/rnn_op.rs
 crates/teseladb-infer-ops/src/tensor/index/gather.rs
 crates/teseladb-infer-ops/src/tensor/index/scatter.rs
 crates/teseladb-infer-ops/src/tensor/index/select.rs
