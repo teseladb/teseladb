@@ -13,9 +13,10 @@ pub mod node_unit;
 pub mod qdq;
 pub mod rule;
 pub mod selector_action;
+pub mod transpose;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::fmt;
 

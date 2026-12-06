@@ -11,7 +11,6 @@ use crate::optimize::graph_edit::{
     Editor, is_supported_optype_version_and_domain, since_version, weight_i64s,
 };
 use crate::optimize::rule::{RewriteRule, RuleEffect};
-use crate::schema::{AttrDefault, resolve};
 
 const PAD_VERSIONS: [i64; 10] = [1, 2, 11, 13, 18, 19, 21, 23, 24, 25];
 const CAST_VERSIONS: [i64; 9] = [1, 6, 9, 13, 19, 21, 23, 24, 25];
@@ -29,42 +28,6 @@ pub struct PadFusion;
 
 fn ints(node: &Node, name: &str) -> Option<Vec<i64>> {
     node.attribute(name).and_then(Attribute::as_ints).map(<[i64]>::to_vec)
-}
-
-/// The default the schema of a node gives an attribute the node leaves out: the original's graph writes those
-/// defaults into its nodes when it resolves, so its rules read them as given.
-fn schema_default(node: &Node, name: &str) -> Option<AttrDefault> {
-    resolve(node).ok()?.schema.attribute(name)?.default
-}
-
-fn int_attribute(node: &Node, name: &str) -> Option<i64> {
-    match node.attribute(name) {
-        Some(a) => a.as_int(),
-        None => match schema_default(node, name)? {
-            AttrDefault::Int(v) => Some(v),
-            _ => None,
-        },
-    }
-}
-
-fn float_attribute(node: &Node, name: &str) -> Option<f32> {
-    match node.attribute(name) {
-        Some(a) => a.as_float(),
-        None => match schema_default(node, name)? {
-            AttrDefault::Float(v) => Some(v),
-            _ => None,
-        },
-    }
-}
-
-fn string_attribute(node: &Node, name: &str) -> Option<Vec<u8>> {
-    match node.attribute(name) {
-        Some(a) => a.as_string().map(<[u8]>::to_vec),
-        None => match schema_default(node, name)? {
-            AttrDefault::String(v) => Some(v.as_bytes().to_vec()),
-            _ => None,
-        },
-    }
 }
 
 fn reads_pads_as_inputs(pad: &Node) -> bool {
@@ -85,12 +48,12 @@ fn verify_not_cast_child(child: &Node) -> bool {
     if !takes || child.outputs.len() > 1 {
         return false;
     }
-    if string_attribute(child, "auto_pad").is_some_and(|s| s != b"NOTSET") {
+    if child.attribute("auto_pad").and_then(Attribute::as_string).is_some_and(|s| s != b"NOTSET") {
         return false;
     }
     if child.op_type == "AveragePool" {
         let has_pad = ints(child, "pads").is_some_and(|p| p.iter().any(|&v| v != 0));
-        let excluded = int_attribute(child, "count_include_pad") == Some(0);
+        let excluded = child.attribute("count_include_pad").and_then(Attribute::as_int) == Some(0);
         if has_pad && excluded {
             return false;
         }
@@ -162,7 +125,7 @@ impl RewriteRule for PadFusion {
         {
             return false;
         }
-        if string_attribute(pad, "mode").is_some_and(|m| m != b"constant") {
+        if pad.attribute("mode").and_then(Attribute::as_string).is_some_and(|m| m != b"constant") {
             return false;
         }
         if reads_pads_as_inputs(pad) {
@@ -176,7 +139,7 @@ impl RewriteRule for PadFusion {
                     _ => return false,
                 }
             }
-        } else if float_attribute(pad, "value").is_some_and(|v| v != 0.0) {
+        } else if pad.attribute("value").and_then(Attribute::as_float).is_some_and(|v| v != 0.0) {
             return false;
         }
         let child_index = edges[0].dst;
