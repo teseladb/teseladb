@@ -41,9 +41,14 @@ trait Float:
     fn from_usize(v: usize) -> Self;
     fn sqrt(self) -> Self;
     fn abs(self) -> Self;
+    /// `self * a + b` with one rounding, as the original's compiler contracts that expression on the nodes' CPU.
+    fn mul_add(self, a: Self, b: Self) -> Self;
 }
 
 impl Float for f32 {
+    fn mul_add(self, a: f32, b: f32) -> f32 {
+        f32::mul_add(self, a, b)
+    }
     fn from_f64(v: f64) -> f32 {
         v as f32
     }
@@ -62,6 +67,9 @@ impl Float for f32 {
 }
 
 impl Float for f64 {
+    fn mul_add(self, a: f64, b: f64) -> f64 {
+        f64::mul_add(self, a, b)
+    }
     fn from_f64(v: f64) -> f64 {
         v
     }
