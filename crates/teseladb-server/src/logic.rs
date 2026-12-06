@@ -210,6 +210,9 @@ pub enum NodeMsg {
     /// A frame another core of the node received for a range this core runs (007 FR-011: the
     /// range moved between cores), with the node that sent it.
     Stray(NodeId, PeerFrame),
+    /// The leader of a range told another core of the node that this node left the range (007
+    /// FR-041): the core that has a replica of it lets go of it.
+    RangeRetire(GroupId),
     /// A request of node `.0.0` (its number `.0.1`) for a piece of the export of a range this
     /// core runs, which core `.2` of the node received without running it (007 FR-011): the
     /// answers go back through that core ([`NodeMsg::FetchAnswer`]).
@@ -1396,6 +1399,29 @@ impl NodeLogic {
         }
     }
 
+    /// The leader of range `g` told this node that it left the range (007 FR-041): every core
+    /// hears it, and the one with a replica of the range lets go of it.
+    fn retire_range(&mut self, g: GroupId) {
+        let own = usize::from(self.core.core_index());
+        for (_, tx) in self.cores.iter().enumerate().filter(|(i, _)| *i != own) {
+            // A full mailbox drops it: the leader tells it again while the replica campaigns.
+            let _ = tx.send(CoreInput::App(NodeMsg::RangeRetire(g)));
+        }
+        if let Some(data) = &mut self.data {
+            data.on_retire(g);
+        }
+        self.data_step();
+    }
+
+    /// The leaders of this core's ranges tell each node that reached one of them and left it that
+    /// it left (007 FR-041).
+    fn tell_retired(&mut self) {
+        let Some(data) = &mut self.data else { return };
+        for (to, group) in data.take_retires(&mut self.core, self.now) {
+            self.outbound.push((to, PeerMsg::RangeRetire { group }));
+        }
+    }
+
     /// The data range's Group 0 commands go to Group 0: from here on core 0, or through core 0.
     fn forward_group0(&mut self) {
         let Some(data) = &mut self.data else { return };
@@ -1449,6 +1475,7 @@ impl NodeLogic {
         if let Some(data) = &mut self.data {
             data.poll(&mut self.core, (self.now, self.wall_ms));
         }
+        self.tell_retired();
         self.pump();
         self.send_folds_due();
         self.forward_group0();
@@ -2565,6 +2592,7 @@ impl CoreLogic for NodeLogic {
         // The native SQL's frames go to their statement's endpoints, on whichever shard they run (025 FR-046).
         let msg = match msg {
             PeerMsg::Sql(frame) => return crate::sql_exchange::deliver(from, frame),
+            PeerMsg::RangeRetire { group } => return self.retire_range(group),
             other => other,
         };
         let msg = match &self.me {
@@ -2718,6 +2746,11 @@ impl CoreLogic for NodeLogic {
                 }
             }
             NodeMsg::Stray(from, frame) => self.core.on_stray(from, frame, now),
+            NodeMsg::RangeRetire(g) => {
+                if let Some(data) = &mut self.data {
+                    data.on_retire(g);
+                }
+            }
             NodeMsg::FetchFor(from, fetch, via) => match &mut self.data {
                 Some(data) => data.on_fetch_for(&mut self.core, from, (fetch, via), now),
                 None => {

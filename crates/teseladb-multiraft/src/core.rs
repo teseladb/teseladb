@@ -512,9 +512,18 @@ pub struct MultiRaftCore<S: StateMachine> {
     from_core: bool,
     /// Permanent learners of the cluster (sorted), given to every group (025 FR-080).
     permanent: Vec<NodeId>,
+    /// The nodes that sent a group this core leads a message while its configuration does not
+    /// have them, since [`MultiRaftCore::take_outsiders`].
+    outsiders: BTreeSet<(GroupId, NodeId)>,
 }
 
 impl<S: StateMachine> MultiRaftCore<S> {
+    /// The groups this core leads that heard from a node their configuration does not have, with
+    /// that node, since the last call: a replica removed from the group that never learnt it.
+    pub fn take_outsiders(&mut self) -> BTreeSet<(GroupId, NodeId)> {
+        std::mem::take(&mut self.outsiders)
+    }
+
     /// Core over a freshly recovered store. Its groups stay closed until the layer above gives
     /// each one its state machine ([`MultiRaftCore::recovered_groups`],
     /// [`MultiRaftCore::create_group`]).
@@ -563,6 +572,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
             strays: Vec::new(),
             from_core: false,
             permanent: Vec::new(),
+            outsiders: BTreeSet::new(),
         }
     }
 
@@ -1496,6 +1506,16 @@ impl<S: StateMachine> MultiRaftCore<S> {
         let Some(grp) = self.groups.get_mut(&g) else { return };
         if grp.stopped {
             return;
+        }
+        // A leader hears from a node its configuration no longer has: a replica removed from the
+        // group that never learnt it (it campaigns, it answers), which the layer above tells.
+        let conf = grp.raw.conf();
+        if grp.raw.role() == Role::Leader
+            && m.from != self.cfg.node_id
+            && !conf.voters.contains(&m.from)
+            && !conf.learners.contains(&m.from)
+        {
+            self.outsiders.insert((g, m.from));
         }
         // A replica whose snapshot waits for its data takes nothing but a newer snapshot: an
         // entry appended past the parked one would leave the log behind it with a gap if a newer

@@ -100,6 +100,7 @@ pub mod published;
 pub mod pushed;
 pub mod ranges;
 pub mod relocations;
+pub mod removals;
 pub mod replica_port;
 pub mod replicas;
 pub mod rest_executor;

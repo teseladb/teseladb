@@ -252,6 +252,9 @@ pub struct Relocations {
     /// comes, by range: the clearing while it runs, `None` once it ended
     /// ([`Relocations::clear_ahead`]).
     clearing_ahead: BTreeMap<GroupId, Option<u64>>,
+    /// The groups whose removal reached the disk that no move between cores asked for: those of
+    /// replicas removed from their range (FR-041), for [`Relocations::take_removed`].
+    removed: Vec<GroupId>,
 }
 
 /// The times of `jobs` in a log attribute: per job, milliseconds queued behind other requests,
@@ -326,7 +329,25 @@ impl Relocations {
             times: BTreeMap::new(),
             export_times: BTreeMap::new(),
             clearing_ahead: BTreeMap::new(),
+            removed: Vec::new(),
         }
+    }
+
+    /// The groups whose removal reached the disk that no move between cores asked for, since the
+    /// last call.
+    pub fn take_removed(&mut self) -> Vec<GroupId> {
+        std::mem::take(&mut self.removed)
+    }
+
+    /// Whether a move between cores of range `g` involves this core: its export, hand-over,
+    /// import or clearing.
+    pub fn handles(&self, g: GroupId) -> bool {
+        self.out.contains_key(&g)
+            || self.inbound.contains_key(&g)
+            || self.ahead.contains_key(&g)
+            || self.born.contains_key(&g)
+            || self.born_sent.contains_key(&g)
+            || self.clearing_ahead.contains_key(&g)
     }
 
     /// Keeps the times of the LSM's requests that ended, for the steps that tell them; those of
@@ -791,6 +812,8 @@ impl Relocations {
                     Some(other) => {
                         self.out.insert(g, other);
                     }
+                    // Not a move between cores: a replica removed from its range (FR-041).
+                    None if !self.inbound.contains_key(&g) => self.removed.push(g),
                     None => {}
                 }
                 if let Some(In::Dropping(h)) = self.inbound.remove(&g) {

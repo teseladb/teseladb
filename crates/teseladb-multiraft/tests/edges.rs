@@ -413,6 +413,31 @@ fn a_new_group_with_an_invalid_configuration_is_refused_before_it_is_stored() {
 }
 
 #[test]
+fn a_leader_names_the_nodes_outside_its_configuration_that_reach_its_group() {
+    let mut c = Cluster::new(3);
+    let l = c.elect();
+    let f = c.others(l)[0];
+    let now = c.now;
+    let term = c.nodes[&l].core.status(G).unwrap().hard_state.term;
+    let frame = |from: NodeId, to: NodeId| PeerFrame::Raft {
+        wall_ms: 0,
+        hlc: NO_HLC,
+        msgs: vec![(G, Message::new(MessageType::PreVoteReq, from, to, term + 1))],
+    };
+    // A removed replica that never learnt it campaigns at the leader: the leader names it once.
+    let leader = &mut c.nodes.get_mut(&l).unwrap().core;
+    leader.on_peer_message(id(9), frame(id(9), l), now);
+    leader.on_peer_message(id(9), frame(id(9), l), now);
+    leader.on_peer_message(f, frame(f, l), now);
+    assert_eq!(leader.take_outsiders().into_iter().collect::<Vec<_>>(), vec![(G, id(9))]);
+    assert!(leader.take_outsiders().is_empty(), "taken");
+    // A follower names no one: only the leader knows the configuration in force.
+    let follower = &mut c.nodes.get_mut(&f).unwrap().core;
+    follower.on_peer_message(id(9), frame(id(9), f), now);
+    assert!(follower.take_outsiders().is_empty());
+}
+
+#[test]
 fn removing_a_group_leaves_forwarded_requests_running() {
     let mut c = Cluster::new(2);
     let now = c.now;
