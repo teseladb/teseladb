@@ -42,7 +42,7 @@ fixture() { # <name>
   mkdir -p "$dir/scripts" "$root/teseladb-specs/scripts" "$root/bin"
   cp "$SCRIPT" scripts/specs-dir.sh "$dir/scripts/"
   for gate in check-deps.sh check-embed-import.sh check-runtime-import.sh check-sql-import.sh miri-embed.sh \
-    miri-infer.sh fetch-pinned.sh test-x86_64.sh test-linux.sh tlc.sh; do
+    miri-infer.sh fetch-pinned.sh check-pinned-present.sh test-x86_64.sh test-linux.sh tlc.sh; do
     recorder "$dir/scripts/$gate"
   done
   recorder "$root/teseladb-specs/scripts/check-traceability.sh"
@@ -125,8 +125,35 @@ expect_gates() { # <task> <wanted call>...
   done
 }
 expect_gates T053 "fetch-pinned.sh scripts/runtime-origin.sha256" "fetch-pinned.sh scripts/embed-weights.sha256" \
-  "fetch-pinned.sh scripts/embed-exported.sha256" "check-embed-import.sh" "check-runtime-import.sh" \
-  "check-traceability.sh"
+  "fetch-pinned.sh scripts/embed-exported.sha256" "check-pinned-present.sh scripts/embed-exported.sha256" \
+  "check-embed-import.sh" "check-runtime-import.sh" "check-traceability.sh"
+
+# The exported graphs at the close of phase 0: fetch-pinned.sh skips a local list whose files were not made, so the
+# close checks the files themselves and fails, with the way to produce them, until they are there with their SHA-256.
+d=$(fixture exported)
+cp scripts/check-pinned-present.sh "$d/scripts/"
+graph=$WORK/graph.onnx
+printf 'graph bytes\n' >"$graph"
+graph_sha=$(shasum -a 256 "$graph" | cut -d' ' -f1)
+printf '%s\n' '# local exported by a tool of the compat checkout' '# source compat:exported' \
+  '# dest .tools/embed-exported' "$graph_sha  m/onnx/model.onnx" >"$d/scripts/embed-exported.sha256"
+git -C "$d" add -A
+git -C "$d" -c user.name=t -c user.email=t@t commit -q -m list
+out=$(run "$d" T053 2>&1) && rc=0 || rc=$?
+check "T053 fails while the exported graphs are not there (exit $rc)" "$(holds test "$rc" -eq 1)" "$out"
+check "the failed gate names the missing graph" \
+  "$(holds grep -q 'embed-exported-present FAILED' <<<"$out")" "$out"
+check "the failure says how the graphs are produced" \
+  "$(holds grep -q 'produced on this machine (exported by a tool of the compat checkout)' <<<"$out")" "$out"
+mkdir -p "$d/.tools/embed-exported/m/onnx"
+printf 'other bytes\n' >"$d/.tools/embed-exported/m/onnx/model.onnx"
+out=$(run "$d" T053 2>&1) && rc=0 || rc=$?
+check "T053 fails on a graph with other bytes (exit $rc)" "$(holds test "$rc" -eq 1)" "$out"
+check "the failure names the SHA-256 of the list" "$(holds grep -q "does not have the SHA-256.*$graph_sha" <<<"$out")" \
+  "$out"
+cp "$graph" "$d/.tools/embed-exported/m/onnx/model.onnx"
+out=$(run "$d" T053 2>&1) && rc=0 || rc=$?
+check "T053 passes once the graphs match their list (exit $rc)" "$rc" "$out"
 expect_gates T143 "cargo run -q --offline --release -p teseladb-sim -- --seeds 500 --workload embed"
 expect_gates T166 "check-sql-import.sh" "cargo run -q --offline --release -p teseladb-sim -- --seeds 500 --workload sql"
 expect_gates T206 "tlc.sh spec/tla/EmbedDerived.tla" \
