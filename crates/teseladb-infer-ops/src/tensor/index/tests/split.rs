@@ -1,5 +1,6 @@
-//! The split of the indexing kernels over the job's threads as the original's (026 T280, FR-124): the tasks of
-//! Gather, GatherElements, GatherND, ScatterND, TopK and Expand at 4 threads, with the same outputs as on one thread.
+//! The split of the indexing kernels and their neighbours over the job's threads as the original's (026 T280,
+//! FR-124): the tasks of Gather, GatherElements, GatherND, ScatterND, TopK, CumProd and Expand at 4 threads, with the
+//! same outputs as on one thread.
 
 use teseladb_infer::exec::parallel::{TensorOpCost, blocks};
 use teseladb_infer::tensor::Element;
@@ -118,6 +119,24 @@ fn top_k_takes_threads_by_its_work() {
     };
     assert_eq!(tasks_at_four::<f32>(&build(4)), 4);
     assert_eq!(tasks_at_four::<f32>(&build(1)), 2);
+}
+
+/// `cumprod.cc:153-240`: `TryBatchParallelFor` over the 8 slices before the axis, one batch per thread; CumSum does
+/// not split.
+#[test]
+fn cum_prod_splits_its_slices_into_one_batch_per_thread() {
+    let build = |op: &'static str| {
+        move || {
+            let mut t = OpTester::new(op);
+            let x: Vec<f32> = (0..8 * 64).map(|i| 1.0 + (i % 5) as f32 * 0.01).collect();
+            t.add_input::<f32>(&[8, 64], &x);
+            t.add_input::<i64>(&[], &[1]);
+            t.add_output::<f32>(&[8, 64], &[0.0; 8 * 64]);
+            t
+        }
+    };
+    assert_eq!(tasks_at_four::<f32>(&build("CumProd")), 4);
+    assert_eq!(tasks_at_four::<f32>(&build("CumSum")), 0);
 }
 
 /// `expand.cc:133-184`: 256 runs of 256 floats, 64 a thread: the first copy (more than 4 a thread) and the doubling
