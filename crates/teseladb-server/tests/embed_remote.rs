@@ -141,7 +141,18 @@ fn load(c: &mut Client, file: &[u8]) {
             .with("sha256", Value::Binary { subtype: 0, bytes: sha.clone() })
             .with("memoryBytes", Value::Int64(memory as i64))
             .with("data", Value::Binary { subtype: 0, bytes: file[at..end].to_vec() });
-        let r = c.run(MODELS_DB, portion);
+        // A node that has just joined is live before its inference reaches Group 0 (`SetNodeInference` follows the
+        // join): until then the load counts no memory of models on it and refuses the first portion, which leaves
+        // nothing behind, so the first portion goes again.
+        let r = match at {
+            0 => common::until("the first portion taken", || {
+                let r = c.run(MODELS_DB, portion.clone());
+                let unannounced = !common::ok(&r)
+                    && matches!(r.get("errmsg"), Some(Value::String(m)) if m.contains("has 0 left"));
+                (!unannounced).then_some(r)
+            }),
+            _ => c.run(MODELS_DB, portion),
+        };
         assert!(common::ok(&r), "{r:?}");
         at = end;
     }
