@@ -10,6 +10,11 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The experiments of 026 phase 6 the measurement campaign (026 T352) builds a server with, against a server
+# without them: `rabitq`, RaBitQ for the fields with `quantization: "binary"` (FR-094).
+rabitq = []
+
 [dependencies]
 teseladb-names = { workspace = true }
 teseladb-bson = { workspace = true }

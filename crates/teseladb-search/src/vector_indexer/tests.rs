@@ -760,5 +760,6 @@ mod memory;
 mod nested;
 mod options;
 pub(crate) mod passages;
+mod rabitq;
 mod stored;
 mod trace;

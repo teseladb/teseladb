@@ -13,6 +13,8 @@
 use teseladb_embed::distance::cosine;
 pub use teseladb_embed::distance::{dot, squared_distance};
 
+pub mod rabitq;
+
 /// The similarity of a `vector` field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Similarity {
@@ -61,14 +63,24 @@ pub enum Quantization {
     Scalar,
     /// `binary`: each component as its sign bit; candidates are scored again on full vectors.
     Binary,
+    /// RaBitQ (026 FR-094, [`rabitq`]): one bit per dimension of the rotated vector with its scalars of
+    /// correction. No definition names it: a build with the `rabitq` feature gives it to the fields with
+    /// `quantization: "binary"` ([`BINARY_BUILDS`]), so that the campaign of 026 T352 compares both.
+    Rabitq,
 }
 
-/// The names of the quantizations in index definitions.
+/// The quantizations by name; the position is the byte of a segment's vector section.
 pub const QUANTIZATIONS: &[(Quantization, &str)] = &[
     (Quantization::None, "none"),
     (Quantization::Scalar, "scalar"),
     (Quantization::Binary, "binary"),
+    (Quantization::Rabitq, "rabitq"),
 ];
+
+/// What a field with `quantization: "binary"` builds: RaBitQ with the `rabitq` feature, the switch the campaign
+/// of 026 T352 builds its two servers with, and the sign bits without it.
+pub const BINARY_BUILDS: Quantization =
+    if cfg!(feature = "rabitq") { Quantization::Rabitq } else { Quantization::Binary };
 
 impl Quantization {
     /// The quantization called `name`.

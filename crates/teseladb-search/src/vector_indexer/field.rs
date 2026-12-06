@@ -191,7 +191,10 @@ pub(super) fn vector_of(v: &Value) -> Option<Vec<f32>> {
 pub(super) fn space(similarity: &str, quantization: Option<&str>) -> (Similarity, Quantization) {
     (
         Similarity::by_name(similarity).unwrap_or(Similarity::Euclidean),
-        quantization.and_then(Quantization::by_name).unwrap_or(Quantization::None),
+        match quantization.and_then(Quantization::by_name) {
+            Some(Quantization::Binary) => crate::vector::BINARY_BUILDS,
+            q => q.unwrap_or(Quantization::None),
+        },
     )
 }
 
