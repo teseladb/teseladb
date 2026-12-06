@@ -32,6 +32,26 @@ fn trilu<T: Element>(
 const K1: &[usize] = &[1];
 const SCALAR: &[usize] = &[];
 
+/// The original's `TestExtremeDiagonal`: a 2 x 2 float matrix with `k` at an end of int64 (fix between 1.29.0 and
+/// 1.31.1, 026 T338).
+fn extreme_diagonal(upper: bool, k: i64, expected: &[f32]) {
+    trilu(Some(i64::from(upper)), &[2, 2], &[4.0f32, 7.0, 2.0, 6.0], Some((SCALAR, k)), expected);
+}
+
+// TriluOpTest.ExtremeNegativeDiagonal
+#[test]
+fn extreme_negative_diagonal() {
+    extreme_diagonal(true, i64::MIN, &[4.0, 7.0, 2.0, 6.0]);
+    extreme_diagonal(false, i64::MIN, &[0.0, 0.0, 0.0, 0.0]);
+}
+
+// TriluOpTest.ExtremePositiveDiagonal
+#[test]
+fn extreme_positive_diagonal() {
+    extreme_diagonal(true, i64::MAX, &[0.0, 0.0, 0.0, 0.0]);
+    extreme_diagonal(false, i64::MAX, &[4.0, 7.0, 2.0, 6.0]);
+}
+
 #[test]
 fn two_by_two_float_upper_and_lower() {
     trilu(Some(1), &[2, 2], &[4.0f32, 7.0, 2.0, 6.0], None, &[4.0, 7.0, 0.0, 6.0]);
