@@ -4,20 +4,20 @@
 //! `teseladb-infer-math`. The import's inventory lists no file of `core/util`: these are the parts the convolutions
 //! of `conv.cc` and `conv_transpose.cc` reach.
 
-use teseladb_infer::exec::KernelError;
-use teseladb_infer_math::gemm::{Gemm, Transpose};
+use teseladb_infer::exec::{KernelError, Parallel};
+use teseladb_infer_math::gemm::{Gemm, Transpose, gemm_batch};
 use teseladb_infer_math::platform::FloatKernel;
 
 use super::conv_attributes::invalid;
 
-/// The original's `math::Gemm<float>`: `C = alpha · op(A) · op(B) + beta · C` of `m × n` by `k`, with the leading
-/// dimensions of matrices stored without gaps.
+/// The original's `math::Gemm<float>` with the job's threads: `C = alpha · op(A) · op(B) + beta · C` of `m × n` by
+/// `k`, with the leading dimensions of matrices stored without gaps, split over the threads as its `MlasGemm`.
 ///
 /// # Errors
 ///
 /// [`KernelError`] when a slice is shorter than its matrix.
 pub(crate) fn gemm(
-    kernel: FloatKernel,
+    (parallel, kernel): (&dyn Parallel, FloatKernel),
     (trans_a, trans_b): (Transpose, Transpose),
     (m, n, k): (usize, usize, usize),
     (a, b): (&[f32], &[f32]),
@@ -26,9 +26,8 @@ pub(crate) fn gemm(
 ) -> Result<(), KernelError> {
     let lda = if trans_a == Transpose::No { k } else { m };
     let ldb = if trans_b == Transpose::No { n } else { k };
-    Gemm { trans_a, trans_b, m, n, k, alpha: 1.0, a, lda, b, ldb, beta }
-        .run(kernel, c, n)
-        .map_err(|e| invalid(e.to_string()))
+    let product = Gemm { trans_a, trans_b, m, n, k, alpha: 1.0, a, lda, b, ldb, beta };
+    gemm_batch(parallel, kernel, &[product], vec![c], n).map_err(|e| invalid(e.to_string()))
 }
 
 /// The original's `NextPosition`: the next index of `shape`, counting from the last axis; false after the last one.

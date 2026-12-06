@@ -407,3 +407,29 @@ fn shapes_the_original_refuses_and_short_slices_are_refused() {
     let bad_padding = Pool { padding: Some(&[1]), ..ok };
     assert_eq!(bad_padding.run(&input, &mut out), Err(PoolError::ShapeMismatch));
 }
+
+/// The original's `MlasPool` hands its channels to `TryBatchParallelFor` with 0 batches (`pooling.cpp:1284-1286`):
+/// one batch per thread, no more than the channels; the output is the one of the calling thread.
+#[test]
+fn channels_are_shared_one_batch_per_thread() {
+    use crate::parallel::testing::Counting;
+    for (channels, threads, tasks) in [(10, 4, 4), (3, 8, 3), (1, 8, 0), (10, 1, 0)] {
+        let input: Vec<f32> = (0..channels * 64).map(|i| (i % 13) as f32).collect();
+        let output_shape = [1, channels, 4, 4];
+        let pool = Pool {
+            kind: PoolKind::Maximum,
+            input_shape: &[1, channels, 8, 8],
+            kernel_shape: Some(&[2, 2]),
+            padding: Some(&[0, 0, 0, 0]),
+            strides: Some(&[2, 2]),
+            output_shape: &output_shape,
+        };
+        let mut whole = vec![0.0; channels * 16];
+        pool.run(&input, &mut whole).unwrap();
+        let parallel = Counting::new(threads);
+        let mut split = vec![0.0; channels * 16];
+        pool.run_threaded(&parallel, &input, &mut split).unwrap();
+        assert_eq!(whole, split);
+        assert_eq!(parallel.tasks.get(), tasks);
+    }
+}
