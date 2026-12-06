@@ -163,8 +163,9 @@ pub struct KernelInfo<'a> {
     node: &'a Node,
     graph: &'a Graph,
     def: &'a KernelDef,
-    /// The original's `constant_initialized_tensors_`: the value of each constant of the graph and its tensor.
-    constants: &'a [(u32, Tensor<'a>)],
+    /// The original's `constant_initialized_tensors_`: the value of each constant of the graph and its tensor, borrowed
+    /// from whoever holds the constants (the prepared model, over the bytes of the model file or its own copies).
+    constants: &'a [(u32, &'a Tensor<'a>)],
     cpu: CpuTarget,
 }
 
@@ -191,7 +192,7 @@ impl<'a> KernelInfo<'a> {
     /// The same information with the constant tensors of the graph, each by its value: the initializers the executor
     /// holds and a graph input cannot replace.
     #[must_use]
-    pub fn with_constant_inputs(self, constants: &'a [(u32, Tensor<'a>)]) -> KernelInfo<'a> {
+    pub fn with_constant_inputs(self, constants: &'a [(u32, &'a Tensor<'a>)]) -> KernelInfo<'a> {
         KernelInfo { constants, ..self }
     }
 
@@ -201,7 +202,7 @@ impl<'a> KernelInfo<'a> {
     #[must_use]
     pub fn try_get_constant_input(&self, index: usize) -> Option<&'a Tensor<'a>> {
         let value = (*self.node.inputs.get(index)?)?;
-        self.constants.iter().find(|(v, _)| *v == value).map(|(_, t)| t)
+        self.constants.iter().find(|(v, _)| *v == value).map(|(_, t)| *t)
     }
 
     /// The node.

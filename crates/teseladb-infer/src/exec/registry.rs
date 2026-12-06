@@ -249,7 +249,7 @@ impl KernelCreateInfo {
         &self,
         node: &Node,
         graph: &Graph,
-        constants: &[(u32, Tensor<'_>)],
+        constants: &[(u32, &Tensor<'_>)],
     ) -> Result<Box<dyn OpKernel>, KernelError> {
         (self.create)(&KernelInfo::new(node, graph, &self.def).with_constant_inputs(constants))
     }
@@ -279,7 +279,7 @@ impl KernelCreateInfo {
         node: &Node,
         graph: &Graph,
         cpu: CpuTarget,
-        constants: &[(u32, Tensor<'_>)],
+        constants: &[(u32, &Tensor<'_>)],
     ) -> Result<Box<dyn OpKernel>, KernelError> {
         (self.create)(
             &KernelInfo::new(node, graph, &self.def).with_cpu(cpu).with_constant_inputs(constants),

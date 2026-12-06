@@ -4,7 +4,7 @@
 //! The descriptor declares it, and with it `loadEmbeddingModel` checks that the model fits in every node before it
 //! accepts the first slice; the node refuses a model that takes more once prepared. The importer does not know the
 //! CPU of the nodes, so the bound holds on all of them: the same pass as the preparation ([`super::prepare`]), with
-//! the kernels built for the portable math kernels, where
+//! the kernels built for the portable math kernels and with the constants their nodes read, where
 //!
 //! - every `i8` weight that some CPU turns into `u8` is turned, whatever its values: a copy never takes less than the
 //!   weight it replaces, so this is the most the adjustment can take;
@@ -35,7 +35,7 @@ pub fn memory_bound(
     let mut model = model.clone();
     let cpu = CpuTarget::portable();
     let mut constants = adjusted_constants(&mut model, weights, cpu, true)?;
-    let mut kernels = build_kernels(&model.graph, registry, cpu)?;
+    let mut kernels = build_kernels(&mut Vec::new(), &model.graph, &constants, registry, cpu)?;
     constants.pack(&mut Vec::new(), &model.graph, &mut kernels, PackPass::Bound)?;
     Ok(constants.kept_bytes().saturating_add(constants.bound_bytes()))
 }

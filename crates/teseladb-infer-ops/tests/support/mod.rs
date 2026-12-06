@@ -525,6 +525,7 @@ fn run_graph(
         values[id as usize] = Some(tensor);
     }
     let mut memory = JobMemory::new(CASE_MEMORY_BYTES);
+    let constants: Vec<(u32, &Tensor<'static>)> = weights.iter().map(|(v, t)| (*v, t)).collect();
     for node in &graph.nodes {
         let kernel = registry.find(graph, node).map_err(|e| e.to_string())?;
         // The fastest math kernels of this CPU, those the node prepares its models for; the weights are the graph's
@@ -534,7 +535,7 @@ fn run_graph(
                 node,
                 graph,
                 teseladb_infer_ops::cpu::detected_cpu(),
-                weights,
+                &constants,
             )
             .map_err(|e| format!("node '{}': {e}", node.label()))?;
         let mut outputs = node

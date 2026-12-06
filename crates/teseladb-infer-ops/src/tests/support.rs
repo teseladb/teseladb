@@ -546,11 +546,11 @@ impl OpTester {
 
     /// The weights are the graph's constants, which the kernel may read when it is built (the original's tester makes
     /// an input added as an initializer a constant initializer of the session).
-    fn constants(&self, graph: &Graph) -> Vec<(u32, Tensor<'static>)> {
+    fn constants(&self, graph: &Graph) -> Vec<(u32, &Tensor<'static>)> {
         graph
             .initializers
             .iter()
-            .map(|init| (init.value, self.inputs[init.value as usize].tensor.clone()))
+            .map(|init| (init.value, &self.inputs[init.value as usize].tensor))
             .collect()
     }
 

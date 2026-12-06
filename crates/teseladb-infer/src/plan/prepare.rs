@@ -9,7 +9,9 @@
 //! 1. The adjustment to the CPU ([`super::cpu_adjust`]): on x86_64 where the 8-bit products saturate, their `i8`
 //!    weights turn into `u8`.
 //! 2. The kernels: each node of the graph and of its subgraphs gets the kernel the registry has for it, built for the
-//!    math kernels of the CPU ([`crate::exec::kernel::KernelInfo::cpu`]). A node without one refuses the model.
+//!    math kernels of the CPU ([`crate::exec::kernel::KernelInfo::cpu`]) and seeing the constants its node reads
+//!    ([`crate::exec::kernel::KernelInfo::try_get_constant_input`]), borrowed from the constants of step 1. A node
+//!    without one, or whose kernel refuses a constant (an integer divisor of 0), refuses the model.
 //! 3. The packing ([`super::prepack`]): each kernel keeps the constant weights it reads in the layout of its math
 //!    kernel, once, and a weight every reader packed is released.
 //! 4. The memory: the constants still read, those of the file and the copies, plus what the kernels keep. A model
@@ -245,26 +247,39 @@ impl<'w> PreparedModel<'w> {
     }
 }
 
-/// Builds the kernel of each node of `graph` and of its subgraphs for `cpu`.
-pub(crate) fn build_kernels(
-    graph: &Graph,
+/// Builds the kernel of each node of `graph` and of its subgraphs for `cpu`. Each kernel sees, while it is built, the
+/// constants its node reads ([`crate::exec::kernel::KernelInfo::try_get_constant_input`]): those of its graph and
+/// those of the graphs around it that it reads by name, borrowed from `constants` (the original's session state hands
+/// its kernels the constant initializers of their graph, augmented with those of the outer scopes in a subgraph).
+pub(crate) fn build_kernels<'g>(
+    scopes: &mut Vec<&'g Graph>,
+    graph: &'g Graph,
+    constants: &Constants<'_>,
     registry: &KernelRegistry,
     cpu: CpuTarget,
 ) -> Result<GraphKernels, PrepareError> {
+    scopes.push(graph);
     let mut kernels = Vec::with_capacity(graph.nodes.len());
     let mut subgraphs = Vec::with_capacity(graph.nodes.len());
     for node in &graph.nodes {
         let info = registry.find(graph, node).map_err(PrepareError::Kernel)?;
+        let read: Vec<(u32, &Tensor<'_>)> = node
+            .inputs
+            .iter()
+            .flatten()
+            .filter_map(|&v| Some((v, constants.get(constant_of(scopes, v)?)?)))
+            .collect();
         let kernel = info
-            .create_for(node, graph, cpu)
+            .create_for_with_constants(node, graph, cpu, &read)
             .map_err(|error| PrepareError::Create { node: node.label().to_string(), error })?;
         kernels.push(kernel);
         let subs = node
             .subgraphs()
-            .map(|sub| build_kernels(sub, registry, cpu))
+            .map(|sub| build_kernels(scopes, sub, constants, registry, cpu))
             .collect::<Result<Vec<_>, _>>()?;
         subgraphs.push(subs);
     }
+    scopes.pop();
     Ok(GraphKernels { kernels, subgraphs })
 }
 
@@ -302,7 +317,7 @@ pub fn prepare<'w>(
     bound: usize,
 ) -> Result<PreparedModel<'w>, PrepareError> {
     let mut constants = adjusted_constants(&mut model, weights, cpu, false)?;
-    let mut kernels = build_kernels(&model.graph, registry, cpu)?;
+    let mut kernels = build_kernels(&mut Vec::new(), &model.graph, &constants, registry, cpu)?;
     constants.pack(&mut Vec::new(), &model.graph, &mut kernels, PackPass::Pack)?;
     let needed = constants.kept_bytes().saturating_add(kernels.packed_bytes());
     if needed > bound {

@@ -73,8 +73,10 @@ impl OpKernel for Probe {
 /// The probe stands for the kernel of Div; If holds the subgraphs.
 fn registry() -> KernelRegistry {
     let mut r = KernelRegistry::new();
-    let probe =
-        KernelDef::builder("Div").since_version(SINCE).type_constraint("T", &[DataType::I32]).build();
+    let probe = KernelDef::builder("Div")
+        .since_version(SINCE)
+        .type_constraint("T", &[DataType::I32])
+        .build();
     r.register(probe, Probe::create).expect("registered");
     crate::exec::controlflow::register(&mut r).expect("If registered");
     r

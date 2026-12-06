@@ -570,14 +570,16 @@ fn a_kernel_reads_the_constant_inputs_of_its_node() {
 
     let mut memory = JobMemory::new(64);
     let input_value = graph.nodes[0].inputs[0].expect("input 0");
-    let constants = [(input_value, vector(&[2.0], &mut memory))];
+    let two = vector(&[2.0], &mut memory);
+    let constants = [(input_value, &two)];
     let info = KernelInfo::new(&graph.nodes[0], &graph, &def).with_constant_inputs(&constants);
     assert_eq!(info.try_get_constant_input(0).map(|t| t.to_vec::<f32>()), Some(Ok(vec![2.0])));
     // An index past the node's inputs, as the original's bounds check.
     assert!(info.try_get_constant_input(1).is_none());
 
     // A constant of another value of the graph is not this input's.
-    let other = [(input_value + 7, vector(&[3.0], &mut memory))];
+    let three = vector(&[3.0], &mut memory);
+    let other = [(input_value + 7, &three)];
     let info = KernelInfo::new(&graph.nodes[0], &graph, &def).with_constant_inputs(&other);
     assert!(info.try_get_constant_input(0).is_none());
 }
