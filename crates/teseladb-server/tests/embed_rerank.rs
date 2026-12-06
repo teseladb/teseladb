@@ -201,6 +201,8 @@ fn the_tenants_tokens_are_checked_before_and_counted_after() {
         limiter.embed_wait(TENANT, limiter.now()) > Duration::from_secs(1),
         "the tokens counted"
     );
+    // The job answers before its thread counts it: the count is read once the pool is at rest.
+    quiet(&p);
     let jobs = p.jobs(MODEL, QueueKind::Query);
     let e = score_within_quota(&p, TENANT, &model(), pairs, &limits(None), &quota)
         .expect_err("a tenant that owes tokens");
