@@ -2535,7 +2535,14 @@ impl Backend for ServerBackend {
                 crate::embed_provider::query(keys, p, text)
             })?
         } else {
-            crate::embed_query::embed(ask, || self.embed_models().map(|v| v.models), admit)?
+            // A model of level 2 waits for the inference threads within the operation's deadline (FR-085).
+            let deadline = self.max_until.unwrap_or_else(|| Instant::now() + self.deadline);
+            crate::embed_query::embed_until(
+                ask,
+                || self.embed_models().map(|v| v.models),
+                admit,
+                deadline,
+            )?
         };
         if rate > 0 && !embedded.cache_hit {
             let tokens = crate::embed_query::tokens_of(ask);
@@ -3148,18 +3155,21 @@ impl Backend for ServerBackend {
                 b
             }),
         );
-        Some(Box::new(crate::sql_embed::NodeEmbedder::new(
-            Box::new(move || {
-                let mut catalog = ServerBackend::new(h.clone(), seed);
-                catalog.max_until = max_until;
-                let models = catalog.embed_models().map(|v| v.models);
-                catalog.end_operation();
-                models
-            }),
-            Box::new(account),
-            caller,
-            Box::new(providers),
-        )))
+        Some(Box::new(
+            crate::sql_embed::NodeEmbedder::new(
+                Box::new(move || {
+                    let mut catalog = ServerBackend::new(h.clone(), seed);
+                    catalog.max_until = max_until;
+                    let models = catalog.embed_models().map(|v| v.models);
+                    catalog.end_operation();
+                    models
+                }),
+                Box::new(account),
+                caller,
+                Box::new(providers),
+            )
+            .with_deadline(max_until),
+        ))
     }
 
     fn sql_searcher(&mut self) -> Option<Box<dyn teseladb_sql::table_search::TableSearcher>> {

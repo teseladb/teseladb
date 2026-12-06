@@ -298,5 +298,54 @@ fn an_index_of_level_two_gets_its_vectors_and_a_failing_text_none() {
         std::thread::sleep(Duration::from_millis(200));
     }
 
+    // 026 T318 (FR-085): the text of a query embeds on the coordinator's threads; the document whose text is the
+    // query's has the same vector and comes first, and the broken one, without a vector, never comes.
+    let ids = common::until("the query by its text", || search(&mut c, "gato negro"));
+    assert_eq!(ids.first(), Some(&1), "{ids:?}");
+    assert!(!ids.contains(&3), "{ids:?}");
+    assert_eq!(
+        search(&mut c, "gato negro"),
+        Some(ids),
+        "the same query again, from the core's cache"
+    );
+    // `embed()` with the model of level 2, on the same threads.
+    let sql = format!("SELECT embed('{MODEL}', 'gato negro') AS v");
+    let r = c.run("db", Document::new().with("sql", sql).with("maxTimeMS", 30_000));
+    assert!(common::ok(&r), "{r:?}");
     node.stop();
+}
+
+/// The `_id`s `$vectorSearch` gives for `text` on index `ae`; `None` while it refuses the query.
+#[cfg(target_os = "linux")]
+fn search(c: &mut Client, text: &str) -> Option<Vec<i32>> {
+    let stage = Document::new().with(
+        "$vectorSearch",
+        Document::new()
+            .with("index", "ae")
+            .with("path", "t")
+            .with("query", text)
+            .with("numCandidates", 10)
+            .with("limit", 3),
+    );
+    let cmd = Document::new()
+        .with("aggregate", "c")
+        .with("pipeline", Value::Array(vec![Value::Document(stage)]))
+        .with("cursor", Document::new());
+    let r = c.run("db", cmd);
+    if !common::ok(&r) {
+        return None;
+    }
+    let Some(Value::Document(cursor)) = r.get("cursor") else { return None };
+    let Some(Value::Array(batch)) = cursor.get("firstBatch") else { return None };
+    let ids: Vec<i32> = batch
+        .iter()
+        .filter_map(|d| match d {
+            Value::Document(d) => match d.get("_id") {
+                Some(Value::Int32(id)) => Some(*id),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    (!ids.is_empty()).then_some(ids)
 }
