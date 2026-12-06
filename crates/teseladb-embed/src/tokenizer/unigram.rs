@@ -10,7 +10,10 @@
 //! The stream gives this one word at a time, cut before each «▁» (R6: no piece of the list's vocabularies holds «▁»
 //! past its start, so every path crosses each «▁» at a node boundary), and carries the best score at the cut into the
 //! next word as `base`: the sums are then the very additions the reference makes over the whole string, and so are
-//! its comparisons.
+//! its comparisons. A tokenizer that splits the text on white space before Metaspace hands the reference each word
+//! as a string of its own, whose paths start at score 0: with [`Unigram::with_words_apart`] each word starts there
+//! too and `base` is not read. The scores are close enough that the rounding of a sum decides between two cuts of
+//! the same pieces, so the starting score changes ids.
 
 use std::fmt;
 
@@ -95,6 +98,7 @@ pub struct Unigram<'a> {
     scores: Scores<'a>,
     unk_id: u32,
     unk_score: f64,
+    words_apart: bool,
 }
 
 /// The best path that ends at a byte of the word: its score, where its last piece starts and that piece's id; and,
@@ -150,7 +154,19 @@ impl<'a> Unigram<'a> {
         if scores.get(unk_id).is_none() {
             return Err(UnigramError::UnkOutOfRange);
         }
-        Ok(Self { vocab, scores, unk_id, unk_score: min - UNK_PENALTY })
+        Ok(Self { vocab, scores, unk_id, unk_score: min - UNK_PENALTY, words_apart: false })
+    }
+
+    /// The model with each word cut on its own, its paths starting at score 0 whatever `base` it is given, as the
+    /// reference cuts the words of a split on white space (`words_apart`), or carrying `base` (the default).
+    #[must_use]
+    pub fn with_words_apart(self, words_apart: bool) -> Self {
+        Self { words_apart, ..self }
+    }
+
+    /// Whether each word is cut on its own.
+    pub fn words_apart(&self) -> bool {
+        self.words_apart
     }
 
     /// The id of the unknown token.
@@ -158,8 +174,8 @@ impl<'a> Unigram<'a> {
         self.unk_id
     }
 
-    /// Gives the ids of `word` to `emit`, its paths starting from the score `base`, and returns the best score at
-    /// its end, the `base` of the next word of the same text.
+    /// Gives the ids of `word` to `emit`, its paths starting from the score `base` (from 0 for a model with its
+    /// words apart), and returns the best score at its end, the `base` of the next word of the same text.
     pub fn tokenize_word(
         &self,
         word: &str,
@@ -172,7 +188,7 @@ impl<'a> Unigram<'a> {
         let nodes = &mut lattice.nodes;
         nodes.clear();
         nodes.resize(size + 1, Node { score: 0.0, start: NONE, id: 0, next: NONE });
-        nodes[0].score = base;
+        nodes[0].score = if self.words_apart { 0.0 } else { base };
         for (start, c) in word.char_indices() {
             let till_here = nodes[start].score;
             let char_len = c.len_utf8();

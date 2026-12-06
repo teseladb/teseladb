@@ -137,7 +137,7 @@ fn stream_tokenizer<'a>(
                 max_input_chars_per_word: *max_word_chars as usize,
             },
         },
-        TokenizerSettings::Unigram { spaced_ascii, collapse_whitespace, .. } => {
+        TokenizerSettings::Unigram { spaced_ascii, collapse_whitespace, words_apart, .. } => {
             let scores =
                 tensors.unigram_scores.ok_or(GraphTokenizerError::Missing("unigram_scores"))?;
             let scores = Scores::from_bytes(scores).map_err(GraphTokenizerError::Unigram)?;
@@ -158,7 +158,8 @@ fn stream_tokenizer<'a>(
                     collapse_whitespace: *collapse_whitespace,
                 },
                 model: Unigram::with_min_score(vocab, scores, common.unknown_id, min_score)
-                    .map_err(GraphTokenizerError::Unigram)?,
+                    .map_err(GraphTokenizerError::Unigram)?
+                    .with_words_apart(*words_apart),
             }
         }
     };

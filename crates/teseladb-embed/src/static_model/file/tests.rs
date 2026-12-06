@@ -159,6 +159,7 @@ fn reference_parts(data: &Data) -> (Parts, Vec<u32>) {
             common,
             spaced_ascii: ascii_punctuation(),
             collapse_whitespace: true,
+            words_apart: false,
         }
     } else {
         TokenizerSettings::WordPiece {

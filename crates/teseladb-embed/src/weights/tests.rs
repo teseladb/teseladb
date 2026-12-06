@@ -9,6 +9,7 @@ use super::format::{DType, HEADER_LEN};
 use super::model_file::{ModelFile, ModelFileError};
 use super::safetensors::{SafeDType, SafeTensors, SafetensorsError};
 use crate::executor::{self, Executor};
+use crate::tokenizer::settings::TokenizerSettings;
 
 // The builder of raw model files.
 
@@ -1158,6 +1159,27 @@ fn rejects_tokenizer_settings_of_a_wrong_type_or_value() {
             "{key}"
         );
     }
+}
+
+#[test]
+fn a_unigram_model_may_cut_each_word_on_its_own() {
+    let mut raw = Raw::unigram_model();
+    raw.desc.params.push((executor::PARAM_TOKENIZER_WORDS_APART, P::U(1)));
+    let file = raw.build();
+    let model = ModelFile::parse(&file).unwrap();
+    assert!(matches!(
+        TokenizerSettings::from_descriptor(model.descriptor()).unwrap(),
+        TokenizerSettings::Unigram { words_apart: true, .. }
+    ));
+    let mut raw = Raw::unigram_model();
+    raw.desc.params.push((executor::PARAM_TOKENIZER_WORDS_APART, P::U(2)));
+    assert!(matches!(
+        reject_raw(&raw),
+        ModelFileError::InvalidParameter(k) if k == executor::PARAM_TOKENIZER_WORDS_APART
+    ));
+    let mut raw = Raw::static_model();
+    raw.desc.params.push((executor::PARAM_TOKENIZER_WORDS_APART, P::U(1)));
+    assert!(matches!(reject_raw(&raw), ModelFileError::UnexpectedParameter(_)));
 }
 
 #[test]

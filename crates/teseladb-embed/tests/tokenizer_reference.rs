@@ -258,6 +258,23 @@ mod graph {
         }
     }
 
+    /// The ids and cut of each of `texts` with the tokenizer of `record`.
+    pub fn encode_all(record: &str, texts: &[&str]) -> Vec<(Vec<u32>, bool)> {
+        let r = file().records.iter().find(|r| r.name == record).unwrap();
+        let json = pinned_tokenizer(&r.sha256);
+        let config = TokenizerConfig::from_json(&json, Cap::Graph).expect("the importer reads it");
+        let tokenizer = config.tokenizer(r.max_tokens).expect("the tokenizer builds");
+        let mut scratch = GraphScratch::new();
+        texts
+            .iter()
+            .map(|text| {
+                let mut ids = Vec::new();
+                let summary = tokenizer.encode(text, &mut scratch, &mut ids);
+                (ids, summary.truncated)
+            })
+            .collect()
+    }
+
     /// Every text gives the reference's ids and cut with the tokenizer of `record`.
     pub fn matches_the_reference(record: &str) {
         let r = file().records.iter().find(|r| r.name == record).unwrap();
@@ -313,4 +330,13 @@ fn graph_unigram_multilingual_gives_the_reference_ids() {
 #[test]
 fn graph_bpe_multilingual_gives_the_reference_ids() {
     graph::matches_the_reference(graph::RECORDS[5]);
+}
+
+/// A tokenizer that splits on white space before Metaspace cuts each word on its own, its paths starting at score 0
+/// as the reference's are: carrying the previous word's best score changes the rounding of the sums, and with it
+/// which of two cuts of equal pieces wins (the first text the full differential found to differ, reduced).
+#[test]
+fn graph_unigram_multilingual_cuts_each_word_from_zero() {
+    let got = graph::encode_all(graph::RECORDS[4], &["i badan---------------"]);
+    assert_eq!(got, [(vec![0, 17, 4407, 106115, 9, 195626, 2], false)]);
 }

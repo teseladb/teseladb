@@ -100,6 +100,6 @@ pub const CLOSED_LIST: &[ListedModel] = &[
         score_activation: ScoreActivation::Identity,
         quantize: Quantize::Dynamic,
         original_sha256: digest("3e9a03ed1e966f7c5288dd4230e3d6a9bf5e3a170a06f1f4241c5bca12c6487c"),
-        sha256: digest("d0f7191167fdaf8dfb08416e1ae51885bcd785efa158eb0057cae18f2f73b9b6"),
+        sha256: digest("ce0c8c8b10a274589fa3873894710716be8d3f0abadf5e14a5fe3da31f6c09f9"),
     },
 ];

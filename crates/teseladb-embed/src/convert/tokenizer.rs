@@ -107,8 +107,18 @@ impl std::error::Error for TokenizerJsonError {}
 /// The tokenizer's part that differs by kind.
 #[derive(Debug, Clone, PartialEq)]
 enum Kind {
-    WordPiece { normalizer: BertNormalizer, prefix: String, max_word_chars: u32 },
-    Unigram { scores: Vec<u8>, charsmap: Vec<u8>, spaced_ascii: String, collapse_whitespace: bool },
+    WordPiece {
+        normalizer: BertNormalizer,
+        prefix: String,
+        max_word_chars: u32,
+    },
+    Unigram {
+        scores: Vec<u8>,
+        charsmap: Vec<u8>,
+        spaced_ascii: String,
+        collapse_whitespace: bool,
+        words_apart: bool,
+    },
 }
 
 /// The tokenizer of a static model, converted: what its model file carries.
@@ -252,11 +262,14 @@ impl ConvertedTokenizer {
                     max_word_chars: *max_word_chars,
                 }
             }
-            Kind::Unigram { spaced_ascii, collapse_whitespace, .. } => TokenizerSettings::Unigram {
-                common: self.common,
-                spaced_ascii,
-                collapse_whitespace: *collapse_whitespace,
-            },
+            Kind::Unigram { spaced_ascii, collapse_whitespace, words_apart, .. } => {
+                TokenizerSettings::Unigram {
+                    common: self.common,
+                    spaced_ascii,
+                    collapse_whitespace: *collapse_whitespace,
+                    words_apart: *words_apart,
+                }
+            }
         }
     }
 
@@ -328,7 +341,7 @@ impl ConvertedTokenizer {
                     max_input_chars_per_word: *max_word_chars as usize,
                 },
             },
-            Kind::Unigram { scores, charsmap, spaced_ascii, collapse_whitespace } => {
+            Kind::Unigram { scores, charsmap, spaced_ascii, collapse_whitespace, words_apart } => {
                 let scores = Scores::from_bytes(scores).map_err(|e| unsupported(e.to_string()))?;
                 let charsmap = if charsmap.is_empty() {
                     None
@@ -351,7 +364,8 @@ impl ConvertedTokenizer {
                         self.common.unknown_id,
                         min_score,
                     )
-                    .map_err(|e| unsupported(e.to_string()))?,
+                    .map_err(|e| unsupported(e.to_string()))?
+                    .with_words_apart(*words_apart),
                 }
             }
         };
@@ -449,8 +463,9 @@ fn unigram(root: &Value, model: &Value) -> Result<Converted, TokenizerJsonError>
     let (charsmap, spaced_ascii, collapse_whitespace) =
         metaspace_normalizer(field(root, "normalizer")?)?;
     // Splitting on white space before Metaspace drops every white space and marks each word: the folding of white
-    // space with its strip gives the same pieces.
+    // space with its strip gives the same pieces, and each word is cut on its own, from score 0.
     let collapse_whitespace = collapse_whitespace || words_first;
+    let words_apart = words_first;
     let vocab = field(model, "vocab")?.as_array().ok_or(TokenizerJsonError::Field("vocab"))?;
     let mut entries = Vec::with_capacity(vocab.len());
     let mut scores = Vec::with_capacity(vocab.len() * 8);
@@ -470,7 +485,7 @@ fn unigram(root: &Value, model: &Value) -> Result<Converted, TokenizerJsonError>
     if unknown_id as usize >= entries.len() {
         return Err(TokenizerJsonError::UnknownToken);
     }
-    let kind = Kind::Unigram { scores, charsmap, spaced_ascii, collapse_whitespace };
+    let kind = Kind::Unigram { scores, charsmap, spaced_ascii, collapse_whitespace, words_apart };
     Ok((entries, unknown_id, kind))
 }
 
