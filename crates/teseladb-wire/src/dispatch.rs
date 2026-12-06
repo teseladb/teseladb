@@ -159,6 +159,10 @@ fn run_message<B: Backend + ?Sized>(
     };
     // The cluster time after the command: a write's is at or above its own mark (008
     // FR-013).
+    // The mark a search under `readAt: "indexed"` read at, which a causal session gets as its
+    // `operationTime` (026 FR-043); taken whatever the reply, so that it never reaches another command.
+    let read_at = crate::commands::search_read_at::take_read_mark()
+        .filter(|_| req.command.get("lsid").is_some());
     let action = match (action, cmds.as_ref()) {
         (Action::Reply(d), Some((b, _))) => {
             let d = restamp(d, node, b.cluster_mark());
@@ -166,7 +170,7 @@ fn run_message<B: Backend + ?Sized>(
             // `operationTime`, the optime of a write (measured on the reference router 9.0.4: a
             // change stream that starts at it includes the write).
             let wrote = b.last_commit().filter(|c| Some(*c) > committed_before);
-            Action::Reply(match wrote {
+            Action::Reply(match wrote.or(read_at) {
                 Some(c) => with_operation_time(d, c),
                 None => d,
             })

@@ -100,6 +100,7 @@ pub mod roles;
 pub mod router_info;
 pub mod search_indexes;
 pub mod search_ops;
+pub mod search_read_at;
 pub mod server_params;
 pub mod session;
 pub mod shard_key_analysis;

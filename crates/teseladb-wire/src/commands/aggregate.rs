@@ -1048,7 +1048,17 @@ fn check_write_stage_concern(cmd: &Document, stages: &[RawValue<'_>]) -> Result<
 
 /// `aggregate`.
 pub fn aggregate<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, CommandError> {
-    aggregate_from(ctx, false)
+    // `readAt` of the search stages is the node's, not the stages' parsers' (026 FR-043).
+    let Some(stripped) = super::search_read_at::strip(ctx.cmd)? else {
+        return aggregate_from(ctx, false);
+    };
+    let mut inner =
+        Ctx { backend: &mut *ctx.backend, shared: ctx.shared, db: ctx.db, cmd: &stripped.cmd };
+    if !stripped.indexed.is_empty() {
+        super::search_read_at::check(inner.cmd)?;
+        super::search_read_at::read_at_indexed(&mut inner, &stripped.indexed);
+    }
+    aggregate_from(&mut inner, false)
 }
 
 /// [`aggregate`]; with `find`, the command is a `find` run as a pipeline, whose `$match` may hold
