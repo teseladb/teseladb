@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use super::OptimizeError;
 use super::graph_edit::Editor;
 use crate::model::{AttrValue, Graph, Weight};
+use crate::shape::add_default_attributes;
 
 /// What a rule did to the graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,7 +94,8 @@ pub trait GraphTransformer {
 }
 
 /// Runs a transformer on a graph and resolves the graph when it changed it, as the original's
-/// `GraphTransformer::Apply`; whether it changed it.
+/// `GraphTransformer::Apply`: the nodes get the defaults of their schemas for the attributes they leave out. Whether
+/// it changed it.
 ///
 /// # Errors
 ///
@@ -106,6 +108,9 @@ pub fn apply_transformer(
     let mut editor = Editor::new(std::mem::take(graph));
     let result = transformer.apply_impl(&mut editor, weights, 0);
     *graph = editor.into_graph();
+    if matches!(result, Ok(true)) {
+        add_default_attributes(graph);
+    }
     result
 }
 

@@ -132,7 +132,34 @@ pub fn infer_model(model: &Model, weights: &[Weight<'_>]) -> Result<Model, Infer
     engine.graph(&model.graph, &BTreeMap::new(), None)?;
     let mut out = model.clone();
     apply(&engine.inferred, &model.graph, &mut out.graph)?;
+    add_default_attributes(&mut out.graph);
     Ok(out)
+}
+
+/// Gives every node of a graph and of its subgraphs the attributes it leaves out that its schema gives a default, as
+/// the original's graph does each time it resolves (`Graph::VerifyNodeAndOpMatch`), so that whatever reads the node
+/// afterwards (an optimizer, a kernel) reads them as given. A node of an operator no schema has, a function of the
+/// model, keeps its attributes; one the schema has without a default stays out.
+pub fn add_default_attributes(graph: &mut Graph) {
+    for node in &mut graph.nodes {
+        if let Ok(registered) = schema::resolve(node) {
+            for attr in registered.schema.attributes {
+                let Some(default) = attr.default else { continue };
+                if attr.required || node.attribute(attr.name).is_some() {
+                    continue;
+                }
+                node.attributes
+                    .push(Attribute { name: attr.name.to_string(), value: default.value() });
+            }
+        }
+        for attr in &mut node.attributes {
+            match &mut attr.value {
+                AttrValue::Graph(g) => add_default_attributes(g),
+                AttrValue::Graphs(gs) => gs.iter_mut().for_each(add_default_attributes),
+                _ => {}
+            }
+        }
+    }
 }
 
 /// The types inferred for the values of each graph, by the graph's address in the model being inferred.

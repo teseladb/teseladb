@@ -29,7 +29,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 pub use data_propagation::{DataPropagationContext, ShapeData, ShapeValue};
-pub use infer::{InferenceError, infer_model};
+pub use infer::{InferenceError, add_default_attributes, infer_model};
 pub use symbolic::{broadcast, merge_shape};
 use symbolic::{fail, fail_type};
 

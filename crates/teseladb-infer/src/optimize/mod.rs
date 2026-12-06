@@ -14,7 +14,7 @@ pub mod selector_action;
 pub mod transpose;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::fmt;
 
