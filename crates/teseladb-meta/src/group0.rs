@@ -1358,9 +1358,9 @@ impl Group0Sm {
             self.embedding_models.encode(&mut e);
             // The models the search indexes pin (026 FR-017).
             self.indexes.encode_models(&mut e);
-            // The embedding providers (026 FR-062); a format-29 snapshot written before them ends without them.
+            // The embedding providers (026 FR-062).
             self.embedding_providers.encode(&mut e);
-            // What the nodes reported of the builds last (FR-033); a format-29 snapshot written before ends without it.
+            // What the nodes reported of the builds last (FR-033).
             self.indexes.encode_builds(&mut e);
         }
         e.finish()
@@ -1496,13 +1496,11 @@ impl Group0Sm {
         if version > SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS {
             sm.embedding_models = Box::new(EmbeddingModels::decode(&mut d)?);
             sm.indexes.decode_models(&mut d)?;
-            if d.remaining() > 0 {
-                sm.embedding_providers =
-                    Box::new(crate::embedding_providers::EmbeddingProviders::decode(&mut d)?);
-            }
-            if d.remaining() > 0 {
-                sm.indexes.decode_builds(&mut d)?;
-            }
+            // Format 29 is not in any release yet: its providers and builds are always there, so a snapshot cut
+            // short at either fails instead of reading as one without them.
+            sm.embedding_providers =
+                Box::new(crate::embedding_providers::EmbeddingProviders::decode(&mut d)?);
+            sm.indexes.decode_builds(&mut d)?;
         }
         d.finish()?;
         Ok(sm)
