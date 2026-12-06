@@ -13,6 +13,8 @@ mod ensure_unique_dq;
 mod final_cleanup;
 mod matmul_fusion;
 mod propagation;
+mod qlinear;
+mod qlinear_ops;
 mod quant_fusion;
 mod s8_to_u8;
 mod selectors;
@@ -380,6 +382,15 @@ pub(super) fn level1(
     if !extra.is_empty() {
         run(extra, graph, weights);
     }
+}
+
+/// A built graph after [`level1`] with `QDQSelectorActionTransformer` registered, as the original's tester runs it
+/// when given that transformer; `int8` is the value of the original's `QDQIsInt8Allowed`.
+pub(super) fn with_selector_actions(t: QdqBuilder, int8: bool) -> Graph {
+    let (mut g, mut w) = t.build();
+    let transformer = super::QdqSelectorActionTransformer::new(int8);
+    level1(&mut g, &mut w, Options::default(), &[&transformer]);
+    g
 }
 
 /// The level 1 of [`level1`] and the optimizers of quantization of the original's level 2 that these cases reach:

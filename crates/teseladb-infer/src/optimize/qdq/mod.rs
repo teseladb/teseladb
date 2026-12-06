@@ -12,8 +12,12 @@
 //! - [`ClipQuantFusion`] and [`ReluQuantFusion`] remove a Clip or a Relu that the Q after it makes useless.
 //! - [`MatMulIntegerToFloatFusion`] and [`DynamicQuantizeMatMulFusion`] fuse an integer matrix product with the nodes
 //!   around it.
+//! - [`QdqSelectorActionTransformer`] replaces Q/DQ groups by the operators of quantized values that compute them,
+//!   with the selectors of groups ([`NodeGroupSelector`], [`SelectorManager`]) and their actions
+//!   ([`QdqReplaceAction`]).
 //! - [`QdqFinalCleanup`] removes the Q and DQ nodes left that undo each other.
 
+mod actions;
 mod double_qdq;
 mod ensure_unique_dq;
 mod final_cleanup;
@@ -21,6 +25,7 @@ mod integer_matmul;
 mod propagation;
 mod quant_fusion;
 mod s8_to_u8;
+mod selector_action;
 mod selector_kinds;
 mod selector_manager;
 mod selectors;
@@ -31,6 +36,7 @@ mod where_dummy_dq;
 #[cfg(test)]
 mod tests;
 
+pub use actions::QdqReplaceAction;
 pub use double_qdq::DoubleQdqPairsRemover;
 pub use ensure_unique_dq::EnsureUniqueDqForNodeUnit;
 pub use final_cleanup::QdqFinalCleanup;
@@ -38,6 +44,7 @@ pub use integer_matmul::{DynamicQuantizeMatMulFusion, MatMulIntegerToFloatFusion
 pub use propagation::QdqPropagationTransformer;
 pub use quant_fusion::{ClipQuantFusion, ReluQuantFusion};
 pub use s8_to_u8::QdqS8ToU8Transformer;
+pub use selector_action::QdqSelectorActionTransformer;
 pub use selector_kinds::{
     BatchNormalizationNodeGroupSelector, ClipNodeGroupSelector, CumSumNodeGroupSelector,
     EinsumNodeGroupSelector, InstanceAndLayerNormalizationNodeGroupSelector,
