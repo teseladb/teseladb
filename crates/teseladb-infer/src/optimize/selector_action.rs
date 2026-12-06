@@ -101,6 +101,14 @@ impl NodesToOptimize {
         }
     }
 
+    /// The group with `node` after its outputs: no input or output, but removed with the group, as the original's
+    /// selector appends a redundant Clip or Relu.
+    #[must_use]
+    pub fn with_trailing(mut self, node: usize) -> NodesToOptimize {
+        self.nodes.push(Some(node));
+        self
+    }
+
     /// Whether the last input is variadic.
     #[must_use]
     pub fn has_variadic_input(&self) -> bool {

@@ -717,6 +717,11 @@ impl NodeSelector for BaseSelector {
         }
         let num_input_defs = (self.update == BuilderUpdate::VariadicInput).then_some(1);
         let num_output_defs = (self.update == BuilderUpdate::VariadicOutput).then_some(1);
-        Some(NodesToOptimize::new(&inputs, node, &outputs, num_input_defs, num_output_defs))
+        let nodes = NodesToOptimize::new(&inputs, node, &outputs, num_input_defs, num_output_defs);
+        // The redundant Clip or Relu goes with the group: else the target stays, read by it, beside its replacement.
+        Some(match group.redundant_clip {
+            Some(clip) => nodes.with_trailing(clip),
+            None => nodes,
+        })
     }
 }
