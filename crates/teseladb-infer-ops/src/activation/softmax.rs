@@ -6,14 +6,14 @@
 //! version 13 a row runs along axis `axis` alone (the last by default), which the original reaches by moving that
 //! axis last, computing, and moving it back, and which here reads and writes each row at its stride.
 //!
-//! The rows of float go to the softmax of `teseladb-infer-math`, as the original's go to its math library; those of
-//! double follow the original's own loop: the row's maximum, the exponentials of the differences and their sum, then
+//! The rows of float go with the job's threads to the softmax of `teseladb-infer-math`, which splits them as the
+//! original's `MlasComputeSoftmax` (T280); those of double follow the original's own loop on the calling thread: the row's maximum, the exponentials of the differences and their sum, then
 //! the quotient or, for the logarithm, the difference less the logarithm of the sum (at least 1e-20). Hardmax puts 1
 //! at the first element equal to the row's maximum and 0 elsewhere.
 
 use teseladb_infer::exec::{
     KernelContext, KernelCreateFn, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
-    OpKernel,
+    OpKernel, Parallel,
 };
 use teseladb_infer::tensor::{DataType, Element};
 use teseladb_infer_math::func::{self, SoftmaxMode};
@@ -98,6 +98,7 @@ impl RowKernel {
         let input = ctx.required_input(0)?;
         let rows = self.rows(input.shape().dims())?;
         let x = elements::<E>(input)?;
+        let parallel = ctx.parallel();
         let y = ctx.required_output(0, *input.shape())?.as_mut_slice::<E>()?;
         if x.is_empty() {
             return Ok(());
@@ -109,7 +110,7 @@ impl RowKernel {
                 Ok(())
             }
             Kind::Softmax | Kind::LogSoftmax => {
-                E::softmax(kernel, x, y, width, kind == Kind::LogSoftmax)
+                E::softmax(parallel, kernel, x, y, width, kind == Kind::LogSoftmax)
             }
         })
     }
@@ -131,6 +132,7 @@ trait RowFloat: Element + PartialOrd + Sync + Send {
     const ONE: Self;
     /// The softmax, or its logarithm, of each row of `width` elements of `x` into `y`.
     fn softmax(
+        parallel: &dyn Parallel,
         kernel: FloatKernel,
         x: &[Self],
         y: &mut [Self],
@@ -142,13 +144,15 @@ trait RowFloat: Element + PartialOrd + Sync + Send {
 impl RowFloat for f32 {
     const ONE: f32 = 1.0;
     fn softmax(
+        parallel: &dyn Parallel,
         kernel: FloatKernel,
         x: &[f32],
         y: &mut [f32],
         width: usize,
         log: bool,
     ) -> Result<(), KernelError> {
-        func::softmax(kernel, x, y, width, SoftmaxMode { log, smooth: false, sink: 0.0 })
+        let mode = SoftmaxMode { log, smooth: false, sink: 0.0 };
+        func::softmax_threaded(parallel, kernel, x, y, width, mode)
             .map_err(|e| KernelError::Invalid(e.to_string()))
     }
 }
@@ -156,6 +160,7 @@ impl RowFloat for f32 {
 impl RowFloat for f64 {
     const ONE: f64 = 1.0;
     fn softmax(
+        _parallel: &dyn Parallel,
         _kernel: FloatKernel,
         x: &[f64],
         y: &mut [f64],

@@ -364,19 +364,14 @@ fn as_string(value: &AttrValue) -> Option<&[u8]> {
 }
 
 /// The split of a kernel's work over the inference threads of its job (FR-124). The server implements it over the
-/// node's inference threads; [`Sequential`] runs everything on the calling thread.
+/// node's inference threads; [`Sequential`] runs everything on the calling thread. It is the trait of the math crate,
+/// so a kernel hands the same threads to the math library, as the original's kernels hand their thread pool to theirs.
 ///
 /// The crate shares nothing between threads outside its tests (FR-130), so a kernel splits its work into tasks that
 /// each own their part: a stretch of the output borrowed apart from the others (`chunks_mut`), and the inputs read
 /// through shared references. The tasks run at once on the job's threads and [`Parallel::run`] returns when every one
 /// is done, so their borrows end there.
-pub trait Parallel {
-    /// Number of threads the job has, 1 or more.
-    fn degree_of_parallelism(&self) -> usize;
-
-    /// Runs every task once, on the job's threads, and returns when all of them are done.
-    fn run(&self, tasks: &mut [&mut (dyn FnMut() + Send)]);
-}
+pub use teseladb_infer_math::parallel::Parallel;
 
 /// The split of a job that has one thread: every task in turn, on the calling thread.
 #[derive(Clone, Copy, Debug, Default)]

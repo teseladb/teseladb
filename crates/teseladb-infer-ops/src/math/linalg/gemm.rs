@@ -9,16 +9,17 @@
 //! `M × N` ([`GemmHelper`]). As the original, C is first copied into Y and the product then runs with `beta` on Y;
 //! with no C, or `beta` 0, the product overwrites Y. With `K` 0 Y keeps C as it is broadcast, without `beta`, or zeros.
 //! An `f32` B that is a weight of the graph is packed once before the first run, as the original's `PrePack`. The
-//! original's thread pool splits the product; here blocks of rows of Y go to the job's threads (D-237, T280).
+//! product goes with the job's threads to the math library, which splits it as the original's `MlasGemm` does (T280).
 
 use teseladb_infer::exec::{
     KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
 };
 use teseladb_infer::tensor::{DataType, Element, Tensor, TensorShape};
-use teseladb_infer_math::gemm::{Gemm as Product, PackedB, PackedGemm, Transpose};
+use teseladb_infer_math::gemm::{
+    Gemm as Product, PackedB, PackedGemm, Transpose, gemm_batch, packed_gemm_batch,
+};
 use teseladb_infer_math::platform::FloatKernel;
 
-use super::matmul::for_each_block;
 use super::{Range, T, def_with, gemm_error};
 use crate::activation::Activation;
 use crate::cpu::float_kernel;
@@ -205,22 +206,20 @@ impl Gemm {
         let (a, b) = (a.as_slice::<F>()?, b.as_slice::<F>()?);
         let lda = if self.trans_a { p.m } else { p.k };
         let ldb = if self.trans_b { p.k } else { p.n };
-        for_each_block(parallel, y, (1, p.m, p.n), &|block, out| {
-            let gemm = Product {
-                trans_a: transpose(self.trans_a),
-                trans_b: transpose(self.trans_b),
-                m: block.rows,
-                n: p.n,
-                k: p.k,
-                alpha,
-                a: &a[if self.trans_a { block.row } else { block.row * lda }..],
-                lda,
-                b,
-                ldb,
-                beta,
-            };
-            gemm.run(self.kernel, out, p.n).map_err(gemm_error)
-        })?;
+        let gemm = Product {
+            trans_a: transpose(self.trans_a),
+            trans_b: transpose(self.trans_b),
+            m: p.m,
+            n: p.n,
+            k: p.k,
+            alpha,
+            a,
+            lda,
+            b,
+            ldb,
+            beta,
+        };
+        gemm_batch(parallel, self.kernel, &[gemm], vec![&mut *y], p.n).map_err(gemm_error)?;
         self.activate(y);
         Ok(())
     }
@@ -241,18 +240,17 @@ impl Gemm {
         };
         let a = a.as_slice::<f32>()?;
         let lda = if self.trans_a { p.m } else { p.k };
-        for_each_block(parallel, y, (1, p.m, p.n), &|block, out| {
-            let gemm = PackedGemm {
-                trans_a: transpose(self.trans_a),
-                m: block.rows,
-                alpha: self.alpha,
-                a: &a[if self.trans_a { block.row } else { block.row * lda }..],
-                lda,
-                b: &packed.0,
-                beta,
-            };
-            gemm.run(self.kernel, out, p.n).map_err(gemm_error)
-        })?;
+        let gemm = PackedGemm {
+            trans_a: transpose(self.trans_a),
+            m: p.m,
+            alpha: self.alpha,
+            a,
+            lda,
+            b: &packed.0,
+            beta,
+        };
+        packed_gemm_batch(parallel, self.kernel, &[gemm], vec![&mut *y], p.n)
+            .map_err(gemm_error)?;
         self.activate(y);
         Ok(())
     }

@@ -12,22 +12,26 @@
 //! [`FloatKernel`] on the rows of `A` until all are done ([`kernels`]); a transposed `A` goes first through a buffer of
 //! 12 rows. When `B` is small in one direction the slices grow in the other, so that the panels keep their size. A
 //! product without `K` only multiplies `C` by `beta`. An `f32` `B` can be packed once ([`PackedB`]) and used by many
-//! products. The original splits a large product among threads; here a product runs on the thread that calls it, and
-//! the executor's parallel trait (T280) splits the work above it. A product of one row takes the original's kernels
+//! products. [`Gemm::run`] and [`PackedGemm::run`] run on the thread that calls them; [`gemm_batch`] and
+//! [`packed_gemm_batch`] split a batch over the threads of the caller's [`Parallel`](crate::parallel::Parallel) as the
+//! original's `MlasGemmBatch` does ([`batch_split`]). A product of one row takes the original's kernels
 //! of one row where it has them, without packing `B` ([`single_row`]); a transposed `B` is packed with the block
 //! copies of the instruction set where the original has them. [`PackedB`] packs with the portable copy, which gives
 //! the same panels.
 
 use std::fmt;
-use std::ops::{Add, Mul, Sub};
+use std::ops::{Add, Mul, Range, Sub};
 
 use crate::platform::FloatKernel;
 
+mod batch;
 mod kernels;
 mod pack;
 mod single_row;
 #[cfg(test)]
 mod tests;
+
+pub use batch::{BatchSplit, batch_split, gemm_batch, packed_gemm_batch};
 
 /// The rows of a transposed `A` copied at once (`MLAS_SGEMM_TRANSA_ROWS`).
 const TRANSA_ROWS: usize = 12;
@@ -56,6 +60,8 @@ pub enum GemmError {
     ShortC,
     /// The shape does not fit in the address space.
     TooLarge,
+    /// A product of a batch has another shape than the first, or the batch has another number of outputs.
+    BatchShape,
 }
 
 impl fmt::Display for GemmError {
@@ -66,6 +72,9 @@ impl fmt::Display for GemmError {
             GemmError::ShortB => "matrix B ends before its last row",
             GemmError::ShortC => "matrix C ends before its last row",
             GemmError::TooLarge => "the shape of the product does not fit in memory",
+            GemmError::BatchShape => {
+                "the products of a batch differ in shape or in number from their outputs"
+            }
         })
     }
 }
@@ -80,16 +89,25 @@ mod sealed {
         const STRIDE_N: usize;
         /// Rows of one slice of `B`.
         const STRIDE_K: usize;
+        /// The columns a thread's share of a product is a multiple of (`MLAS_SGEMM_STRIDEN_THREAD_ALIGN`).
+        const THREAD_ALIGN_N: usize;
+        /// The threads of the platform that cap a large product before the pool's (`MaximumThreadCount` of the
+        /// platform in `dgemm.cpp`), none for `sgemm.cpp`.
+        const PLATFORM_THREADS: Option<usize>;
     }
 
     impl Sealed for f32 {
         const STRIDE_N: usize = 128;
         const STRIDE_K: usize = 128;
+        const THREAD_ALIGN_N: usize = 16;
+        const PLATFORM_THREADS: Option<usize> = None;
     }
 
     impl Sealed for f64 {
         const STRIDE_N: usize = 64;
         const STRIDE_K: usize = 128;
+        const THREAD_ALIGN_N: usize = 8;
+        const PLATFORM_THREADS: Option<usize> = Some(16);
     }
 }
 
@@ -478,22 +496,35 @@ impl PackedGemm<'_> {
     ///
     /// [`GemmError`] if a leading dimension or a slice is too short for the shape; `C` is then untouched.
     pub fn run(&self, kernel: FloatKernel, c: &mut [f32], ldc: usize) -> Result<(), GemmError> {
+        self.check(c, ldc)?;
+        self.run_columns(kernel, c, ldc, 0..self.b.n);
+        Ok(())
+    }
+
+    /// Checks `A` and `C` against the shape.
+    fn check(&self, c: &[f32], ldc: usize) -> Result<(), GemmError> {
         let (m, n, k) = (self.m, self.b.n, self.b.k);
         check(self.a, self.trans_a, (m, k), self.lda, GemmError::ShortA)?;
-        check(c, Transpose::No, (m, n), ldc, GemmError::ShortC)?;
-        if m == 0 || n == 0 {
-            return Ok(());
+        check(c, Transpose::No, (m, n), ldc, GemmError::ShortC)
+    }
+
+    /// The columns `columns` of the product into `C`, whose first column is the first of `columns`, as the original's
+    /// `MlasSgemmPackedOperation` with its start and count of columns; the operands were checked against the shape.
+    fn run_columns(&self, kernel: FloatKernel, c: &mut [f32], ldc: usize, columns: Range<usize>) {
+        let (m, k) = (self.m, self.b.k);
+        if m == 0 || columns.is_empty() {
+            return;
         }
         if k == 0 {
-            pack::multiply_beta(c, m, n, ldc, self.beta);
-            return Ok(());
+            pack::multiply_beta(c, m, columns.len(), ldc, self.beta);
+            return;
         }
         let mut panel_a = transposed_a_buffer::<f32>(self.trans_a, PACKED_STRIDE_K);
         let rows =
             Rows { kernel, trans_a: self.trans_a, a: self.a, lda: self.lda, m, alpha: self.alpha };
-        for n0 in (0..n).step_by(PACKED_STRIDE_N) {
-            let count_n = (n - n0).min(PACKED_STRIDE_N);
-            let c_cols = &mut c[n0..];
+        for n0 in columns.clone().step_by(PACKED_STRIDE_N) {
+            let count_n = (columns.end - n0).min(PACKED_STRIDE_N);
+            let c_cols = &mut c[n0 - columns.start..];
             if self.beta != 0.0 && self.beta != 1.0 {
                 pack::multiply_beta(c_cols, m, count_n, ldc, self.beta);
             }
@@ -506,6 +537,5 @@ impl PackedGemm<'_> {
                 zero_mode = false;
             }
         }
-        Ok(())
     }
 }

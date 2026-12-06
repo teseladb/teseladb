@@ -13,18 +13,21 @@
 //!
 //! The attributes `transA`, `transB`, `alpha`, `transBatchA` and `transBatchB` are those the original's kernel reads
 //! for its fused form in another domain; the standard operator has none of them, so they take their defaults.
-//! The original's thread pool splits each batch of products; here the matrices of the output, in blocks of rows, go
-//! to the job's threads (D-237, T280).
+//! The products go with the job's threads to the math library, which splits them as the original's do (T280): the
+//! `f32` matrices in one `MlasGemmBatch`, the `f64` ones one `MlasGemm` each; the integers, Eigen's in the original,
+//! stay on the calling thread.
 
 use teseladb_infer::exec::{
-    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel, Parallel,
+    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
 };
 use teseladb_infer::tensor::{DataType, Element, Tensor, TensorShape};
-use teseladb_infer_math::gemm::{Gemm, PackedB, PackedGemm, Transpose};
+use teseladb_infer_math::gemm::{
+    Gemm, PackedB, PackedGemm, Transpose, gemm_batch, packed_gemm_batch,
+};
 use teseladb_infer_math::platform::FloatKernel;
 
 use super::matmul_helper::MatMulComputeHelper;
-use super::{Range, T, def_with, gemm_error, rows_per_task};
+use super::{Range, T, def_with, gemm_each, gemm_error};
 use crate::cpu::float_kernel;
 use crate::math::unary::elements;
 
@@ -86,44 +89,6 @@ pub(crate) fn integer_mat_mul<V: Integer>(
     }
 }
 
-/// One block of rows of one matrix of the output: its batch, its first row and its rows.
-#[derive(Clone, Copy)]
-pub(crate) struct Block {
-    pub(crate) batch: usize,
-    pub(crate) row: usize,
-    pub(crate) rows: usize,
-}
-
-/// Runs `f` on every block of rows of the `batches` matrices of `m × n` of `y`, over the job's threads.
-pub(crate) fn for_each_block<V: Send>(
-    parallel: &dyn Parallel,
-    y: &mut [V],
-    (batches, m, n): (usize, usize, usize),
-    f: &(dyn Fn(Block, &mut [V]) -> Result<(), KernelError> + Sync),
-) -> Result<(), KernelError> {
-    let rows = rows_per_task(parallel, batches, m, n);
-    let mut blocks = Vec::new();
-    for (batch, matrix) in y.chunks_mut(m * n).take(batches).enumerate() {
-        for (i, chunk) in matrix.chunks_mut(rows * n).enumerate() {
-            blocks.push((Block { batch, row: i * rows, rows: chunk.len() / n }, chunk));
-        }
-    }
-    if blocks.len() <= 1 || parallel.degree_of_parallelism() <= 1 {
-        return blocks.into_iter().try_for_each(|(block, chunk)| f(block, chunk));
-    }
-    let mut results = vec![Ok(()); blocks.len()];
-    let mut tasks: Vec<_> = blocks
-        .into_iter()
-        .zip(results.iter_mut())
-        .map(|((block, chunk), result)| move || *result = f(block, chunk))
-        .collect();
-    let mut refs: Vec<&mut (dyn FnMut() + Send)> =
-        tasks.iter_mut().map(|t| t as &mut (dyn FnMut() + Send)).collect();
-    parallel.run(&mut refs);
-    drop(tasks);
-    results.into_iter().collect()
-}
-
 fn transpose(t: bool) -> Transpose {
     if t { Transpose::Yes } else { Transpose::No }
 }
@@ -146,7 +111,14 @@ impl MatMul {
         Ok((helper, trans_a, trans_b))
     }
 
-    fn compute_float<F>(&self, ctx: &mut KernelContext<'_>, alpha: F) -> Result<(), KernelError>
+    /// The floats: one batch of every matrix for `f32` (the original's `MlasGemmBatch`), one product per matrix for
+    /// `f64` (its loop of `GemmEx`), split over the job's threads by the math library.
+    fn compute_float<F>(
+        &self,
+        ctx: &mut KernelContext<'_>,
+        alpha: F,
+        one_per_matrix: bool,
+    ) -> Result<(), KernelError>
     where
         F: teseladb_infer_math::gemm::Element + Element + Send + Sync,
     {
@@ -161,26 +133,30 @@ impl MatMul {
         let (a, b) = (a.as_slice::<F>()?, b.as_slice::<F>()?);
         let (m, n, k) = (helper.m(), helper.n(), helper.k());
         let (lda, ldb) = (helper.lda(trans_a), helper.ldb(trans_b));
-        let batches = helper.output_offsets().len();
-        let kernel = self.kernel;
-        for_each_block(parallel, y.as_mut_slice::<F>()?, (batches, m, n), &|block, c| {
-            let left = helper.left_offsets()[block.batch];
-            let first = if trans_a { block.row } else { block.row * lda };
-            let gemm = Gemm {
+        let products: Vec<Gemm<'_, F>> = helper
+            .left_offsets()
+            .iter()
+            .zip(helper.right_offsets())
+            .map(|(&left, &right)| Gemm {
                 trans_a: transpose(trans_a),
                 trans_b: transpose(trans_b),
-                m: block.rows,
+                m,
                 n,
                 k,
                 alpha,
-                a: &a[left + first..],
+                a: &a[left..],
                 lda,
-                b: &b[helper.right_offsets()[block.batch]..],
+                b: &b[right..],
                 ldb,
                 beta: F::default(),
-            };
-            gemm.run(kernel, c, n).map_err(gemm_error)
-        })
+            })
+            .collect();
+        let y = y.as_mut_slice::<F>()?;
+        if one_per_matrix {
+            return gemm_each(parallel, self.kernel, &products, y, (m, n));
+        }
+        let outputs = y.chunks_mut(m * n).take(products.len()).collect();
+        gemm_batch(parallel, self.kernel, &products, outputs, n).map_err(gemm_error)
     }
 
     fn compute_packed(
@@ -198,22 +174,22 @@ impl MatMul {
         let a = a.as_slice::<f32>()?;
         let (m, n) = (helper.m(), helper.n());
         let lda = helper.lda(trans_a);
-        let batches = helper.output_offsets().len();
         let (kernel, alpha) = (self.kernel, self.alpha);
-        for_each_block(parallel, y.as_mut_slice::<f32>()?, (batches, m, n), &|block, c| {
-            let left = helper.left_offsets()[block.batch];
-            let first = if trans_a { block.row } else { block.row * lda };
-            let gemm = PackedGemm {
+        let products: Vec<PackedGemm<'_>> = helper
+            .left_offsets()
+            .iter()
+            .map(|&left| PackedGemm {
                 trans_a: transpose(trans_a),
-                m: block.rows,
+                m: helper.m(),
                 alpha,
-                a: &a[left + first..],
+                a: &a[left..],
                 lda,
                 b: &packed.b,
                 beta: 0.0,
-            };
-            gemm.run(kernel, c, n).map_err(gemm_error)
-        })
+            })
+            .collect();
+        let outputs = y.as_mut_slice::<f32>()?.chunks_mut(m * n).take(products.len()).collect();
+        packed_gemm_batch(parallel, kernel, &products, outputs, n).map_err(gemm_error)
     }
 
     fn compute_integer<V: Integer>(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
@@ -221,20 +197,17 @@ impl MatMul {
         let b = ctx.required_input(1)?;
         let helper =
             MatMulComputeHelper::compute(a.shape(), b.shape(), (false, false), (false, false))?;
-        let parallel = ctx.parallel();
         let y = ctx.required_output(0, helper.output_shape()?)?;
         if y.is_empty() || helper.k() == 0 {
             return Ok(());
         }
         let (a, b) = (a.as_slice::<V>()?, b.as_slice::<V>()?);
         let (m, n, k) = (helper.m(), helper.n(), helper.k());
-        let batches = helper.output_offsets().len();
-        for_each_block(parallel, y.as_mut_slice::<V>()?, (batches, m, n), &|block, c| {
-            let left = helper.left_offsets()[block.batch] + block.row * k;
-            let right = helper.right_offsets()[block.batch];
-            integer_mat_mul(&a[left..], &b[right..], c, (block.rows, n, k));
-            Ok(())
-        })
+        let outputs = y.as_mut_slice::<V>()?.chunks_mut(m * n);
+        for ((c, &left), &right) in outputs.zip(helper.left_offsets()).zip(helper.right_offsets()) {
+            integer_mat_mul(&a[left..], &b[right..], c, (m, n, k));
+        }
+        Ok(())
     }
 }
 
@@ -243,9 +216,9 @@ impl OpKernel for MatMul {
         match ctx.required_input(0)?.dtype() {
             DataType::F32 => match &self.packed {
                 Some(packed) => self.compute_packed(ctx, packed),
-                None => self.compute_float::<f32>(ctx, self.alpha),
+                None => self.compute_float::<f32>(ctx, self.alpha, false),
             },
-            DataType::F64 => self.compute_float::<f64>(ctx, f64::from(self.alpha)),
+            DataType::F64 => self.compute_float::<f64>(ctx, f64::from(self.alpha), true),
             DataType::I32 => self.compute_integer::<i32>(ctx),
             DataType::U32 => self.compute_integer::<u32>(ctx),
             DataType::I64 => self.compute_integer::<i64>(ctx),
