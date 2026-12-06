@@ -53,9 +53,9 @@ mod simplified_layer_norm;
 mod skip_layer_norm;
 
 #[cfg(test)]
-mod attention_tests;
+pub(crate) mod attention_tests;
 #[cfg(test)]
-mod embed_layer_norm_tests;
+pub(crate) mod embed_layer_norm_tests;
 #[cfg(test)]
 mod group_query_attention_flash_tests;
 #[cfg(test)]
