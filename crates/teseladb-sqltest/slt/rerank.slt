@@ -1,0 +1,39 @@
+# rerank(model, query, text) of SQL (026 FR-087, FR-088, contracts/rerank.md).
+# It runs over the rerank model of teseladb-sql/tests/rerank_function.rs, `acme/words`, whose score is the number of
+# words of the text that are in the query.
+
+# A constant pair.
+query R
+SELECT rerank('acme/words', 'gato negro', 'un gato negro')
+----
+2
+
+# A score a row, NULL for a NULL text.
+query IR
+SELECT n, rerank('acme/words', 'gato negro', t) FROM (VALUES (1, 'gato'), (2, NULL), (3, 'perro')) AS w(n, t) ORDER BY n
+----
+1 1
+2 NULL
+3 0
+
+# The query may be a column too.
+query IR
+SELECT n, rerank('acme/words', q, 'hola mundo') FROM (VALUES (1, 'hola'), (2, 'mundo hola'), (3, NULL)) AS w(n, q) ORDER BY n
+----
+1 1
+2 2
+3 NULL
+
+# A model the node does not have.
+query error rerank model not found: acme/gone
+SELECT rerank('acme/gone', 'a', 'b')
+
+# The arguments it does not take.
+query error 2 arguments
+SELECT rerank('acme/words', 'a')
+
+query error rerank takes texts
+SELECT rerank('acme/words', 'a', 1)
+
+query error the model is a constant text
+SELECT rerank(m, 'a', 'b') FROM (VALUES ('acme/words')) AS w(m)

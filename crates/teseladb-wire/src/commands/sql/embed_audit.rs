@@ -1,6 +1,6 @@
-//! The audit of `embed()` with a provider's model (026 FR-078, 013 `contracts/audit-log.md`): the statement's
-//! embedder is wrapped, and each batch of texts it sends to a provider leaves an `embeddingModelUse` with the model, the
-//! provider and the number of texts, never the texts. The operation that computed the batch writes its lines: the `sql`
+//! The audit of `embed()` and `rerank()` with a provider's model (026 FR-078, 013 `contracts/audit-log.md`): the
+//! statement's embedder is wrapped, and each batch of texts it sends to a provider leaves an `embeddingModelUse` with
+//! the source of the function, the model, the provider and the number of texts, never the texts. The operation that computed the batch writes its lines: the `sql`
 //! command for the rows of its first batch, each `getMore` for those it asks.
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -75,6 +75,27 @@ impl SqlEmbedder for Audited {
     fn provider_of(&mut self, name: &str) -> Option<String> {
         self.inner.provider_of(name)
     }
+
+    fn rerank_model(&mut self, name: &str) -> PlanResult<()> {
+        self.inner.rerank_model(name)
+    }
+
+    /// `rerank()` with a provider's model leaves its line as `embed()` does, with the source of `rerank()`.
+    fn rerank(
+        &mut self,
+        name: &str,
+        query: &str,
+        texts: &[&str],
+        out: &mut Vec<f64>,
+    ) -> PlanResult<()> {
+        self.inner.rerank(name, query, texts, out)?;
+        if let Some(provider) = self.inner.provider_of(name) {
+            let line =
+                embedding_model_use(ModelUseSource::Rerank, name, Some(&provider), texts.len());
+            self.uses.push(line);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -102,8 +123,40 @@ mod tests {
         }
 
         fn provider_of(&mut self, name: &str) -> Option<String> {
-            (name == "remote/m").then(|| "remote".to_owned())
+            (name == "remote/m" || name == "remote/r").then(|| "remote".to_owned())
         }
+
+        fn rerank_model(&mut self, _name: &str) -> PlanResult<()> {
+            Ok(())
+        }
+
+        fn rerank(
+            &mut self,
+            _name: &str,
+            _query: &str,
+            texts: &[&str],
+            out: &mut Vec<f64>,
+        ) -> PlanResult<()> {
+            out.extend(texts.iter().map(|_| 0.5));
+            Ok(())
+        }
+    }
+
+    /// 026 T327 (FR-078): each batch `rerank()` sends to a provider leaves a line of the source of `rerank()`, with the
+    /// model, the provider and the number of texts, never the texts; a cross encoder of the cluster leaves none.
+    #[test]
+    fn each_rerank_batch_sent_to_a_provider_leaves_a_line_without_its_texts() {
+        let uses = EmbedUses::default();
+        let mut e = Audited::new(Box::new(Models), uses.clone());
+        let mut out = Vec::new();
+        e.rerank("remote/r", "secret query", &["secret one", "secret two"], &mut out).unwrap();
+        e.rerank("local/cross", "q", &["stays"], &mut out).unwrap();
+        assert_eq!(out, [0.5, 0.5, 0.5]);
+        assert!(e.rerank_model("remote/r").is_ok());
+        let lines = std::mem::take(&mut *uses.0.lock().unwrap());
+        let want = embedding_model_use(ModelUseSource::Rerank, "remote/r", Some("remote"), 2);
+        assert_eq!(lines, [want]);
+        assert!(!format!("{lines:?}").contains("secret"));
     }
 
     #[test]

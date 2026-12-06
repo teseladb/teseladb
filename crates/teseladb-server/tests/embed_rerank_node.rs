@@ -3,6 +3,7 @@
 //! tokenizer the node reads from that file.
 //!
 //! - `$rerank` gives the documents in the order of the model's score, each with its score in `{$meta: "score"}`.
+//! - `rerank()` of the SQL gives the same score for each row, and refuses a model the catalog does not have.
 //!
 //! The ids each pair should get are written by hand from the vocabulary of the test tokenizer, so that the node's
 //! reading of the file is checked against the tokenizer the import read, not against itself.
@@ -43,6 +44,9 @@ use teseladb_wire::commands::embedding_models::{
 };
 
 #[cfg(target_os = "linux")]
+use teseladb_wire::error::EMBEDDING_MODEL_NOT_FOUND;
+
+#[cfg(target_os = "linux")]
 use common::Client;
 #[cfg(target_os = "linux")]
 use graph_model::{CLS, SEP};
@@ -50,10 +54,16 @@ use graph_model::{CLS, SEP};
 #[cfg(target_os = "linux")]
 fn main() {
     procs::main(
-        &[(
-            "rerank_scores_with_the_tokenizer_of_the_model_file",
-            rerank_scores_with_the_tokenizer_of_the_model_file,
-        )],
+        &[
+            (
+                "rerank_scores_with_the_tokenizer_of_the_model_file",
+                rerank_scores_with_the_tokenizer_of_the_model_file,
+            ),
+            (
+                "sql_rerank_scores_each_row_with_the_cross_encoder",
+                sql_rerank_scores_each_row_with_the_cross_encoder,
+            ),
+        ],
         &[("two", |a| config(a, 2))],
     );
 }
@@ -222,5 +232,40 @@ fn rerank_scores_with_the_tokenizer_of_the_model_file() {
         assert_eq!(gid, wid, "{got:?} against {want:?}");
         assert!(close(*gs, *ws), "{gid}: {gs} against {ws}");
     }
+    node.stop();
+}
+
+/// The reply of `sql` over database `db`.
+#[cfg(target_os = "linux")]
+fn run_sql(c: &mut Client, sql: &str) -> Document {
+    let cmd = Document::new().with("sql", sql).with("batchSize", 1000).with("maxTimeMS", 60_000);
+    c.run("db", cmd)
+}
+
+#[cfg(target_os = "linux")]
+fn sql_rerank_scores_each_row_with_the_cross_encoder() {
+    let (node, mut c) = setup();
+    assert!(node.wait_sql_ready(common::READY), "the SQL gates of the node never opened");
+    let sql = format!("SELECT _id, rerank('{MODEL}', '{QUERY}', t) AS s FROM c ORDER BY _id");
+    let r = run_sql(&mut c, &sql);
+    assert!(common::ok(&r), "{r:?}");
+    let rows = common::batch(&r, "firstBatch");
+    assert_eq!(rows.len(), TEXTS.len(), "{r:?}");
+    for (row, (id, _, ids)) in rows.iter().zip(TEXTS) {
+        let Value::Document(row) = row else { panic!("{row:?}") };
+        // The SQL reads the `_id` of the documents as a BIGINT.
+        assert_eq!(row.get("_id"), Some(&Value::Int64(i64::from(id))), "{r:?}");
+        let s = number(row.get("s"));
+        assert!(close(s, expected(ids)), "{id}: {s} against {}", expected(ids));
+    }
+    // A constant text gives the same score.
+    let r = run_sql(&mut c, &format!("SELECT rerank('{MODEL}', '{QUERY}', 'perro') AS s"));
+    assert!(common::ok(&r), "{r:?}");
+    let first = common::batch(&r, "firstBatch");
+    let Some(Value::Document(row)) = first.first() else { panic!("{r:?}") };
+    assert!(close(number(row.get("s")), expected(&[9])), "{r:?}");
+    // A model neither the catalog nor a provider of the tenant has.
+    let r = run_sql(&mut c, "SELECT rerank('acme/none', 'hola', 'perro') AS s");
+    assert_eq!(r.get("code"), Some(&Value::Int32(EMBEDDING_MODEL_NOT_FOUND.code)), "{r:?}");
     node.stop();
 }

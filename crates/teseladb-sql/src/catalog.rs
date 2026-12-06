@@ -366,9 +366,13 @@ impl StatementCatalog {
         }
     }
 
-    /// Embeds the texts of `embed()` with the models of `embedder`, the node's (026 FR-056).
+    /// Embeds the texts of `embed()` and scores the pairs of `rerank()` with the models of `embedder`, the node's,
+    /// which both functions share (026 FR-056, FR-087).
     pub fn with_embedder(self, embedder: Box<dyn crate::embed::SqlEmbedder>) -> Self {
-        self.with_function(Rc::new(crate::embed::embed_function(embedder)))
+        let shared: crate::embed::SharedEmbedder = Rc::new(std::cell::RefCell::new(embedder));
+        let rerank = crate::rerank::rerank_function(Rc::clone(&shared));
+        self.with_function(Rc::new(crate::embed::embed_function_shared(shared)))
+            .with_function(Rc::new(rerank))
     }
 
     /// Counts the tokens of `chunks()` with `model` alone; a call that names a model is refused (026 FR-057).

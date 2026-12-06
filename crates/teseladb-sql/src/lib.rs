@@ -21,3 +21,5 @@ pub mod vars;
 
 /// `embed(model, text [, mode])` and the models a node gives it (026 FR-056).
 pub use teseladb_sqlfn::scalar::vector::embed;
+/// `rerank(model, query, text)`, which scores with the models `embed` has (026 FR-087).
+pub use teseladb_sqlfn::scalar::vector::rerank;

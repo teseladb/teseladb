@@ -1289,14 +1289,16 @@ impl ServerBackend {
 impl ServerBackend {
     /// The scores the provider of `config` gives the texts of `ask`: the tenant's `embedTokensPerSecond` checked
     /// before and the tokens the answers declare counted after, the request within the provider's `timeoutMillis` and
-    /// the operation's `maxTimeMS`, and an `embeddingModelUse` line in the audit for the texts that leave.
+    /// the operation's `maxTimeMS`, and, with `audit`, an `embeddingModelUse` line of that source in the audit for the
+    /// texts that leave (`rerank()` of the SQL leaves its line through the statement's audited embedder instead).
     fn provider_rerank(
         &mut self,
         tenant: u32,
         config: &teseladb_meta::embedding_providers::ProviderConfig,
         ask: &teseladb_exec::pipeline::rerank::RerankAsk<'_>,
+        audit: Option<teseladb_auth::audit_param::ModelUseSource>,
     ) -> Result<Vec<f64>, CommandError> {
-        use teseladb_auth::audit_param::{ModelUseSource, embedding_model_use};
+        use teseladb_auth::audit_param::embedding_model_use;
         let rings = self.h.routes.provider_keys();
         crate::embed_providers::take_for(self, rings.as_ref(), config)?;
         let keys = rings.as_ref().map(|r| &r.keys);
@@ -1312,13 +1314,10 @@ impl ServerBackend {
         if let Some(m) = self.max_until {
             deadline = deadline.min(m.saturating_duration_since(Instant::now()));
         }
-        let line = embedding_model_use(
-            ModelUseSource::RerankStage,
-            ask.model,
-            Some(&config.name),
-            ask.texts.len(),
-        );
-        self.audit_event(teseladb_auth::audit::AuditType::EmbeddingModelUse, line);
+        if let Some(source) = audit {
+            let line = embedding_model_use(source, ask.model, Some(&config.name), ask.texts.len());
+            self.audit_event(teseladb_auth::audit::AuditType::EmbeddingModelUse, line);
+        }
         let provider = crate::embed_provider::ProviderAsk {
             tenant,
             config,
@@ -1329,6 +1328,50 @@ impl ServerBackend {
         let got = crate::embed_provider::rerank(keys, &provider, ask.query, ask.texts, deadline)?;
         limiter.embed_spend(tenant, rate, got.tokens, limiter.now());
         Ok(got.scores)
+    }
+
+    /// The scores of the texts of `ask` for `tenant`: with the tenant's provider of a rerank model ([`Self::provider_rerank`],
+    /// its audit line of `audit`), or with a cross encoder of the catalog on this node's inference threads, within the
+    /// operation's `maxTimeMS` and the tenant's `embedTokensPerSecond` (026 FR-086, FR-087, FR-088). `$rerank` and
+    /// `rerank()` of the SQL ([`crate::sql_rerank`]) both score here.
+    pub(crate) fn rerank_pairs(
+        &mut self,
+        tenant: u32,
+        ask: &teseladb_exec::pipeline::rerank::RerankAsk<'_>,
+        audit: Option<teseladb_auth::audit_param::ModelUseSource>,
+    ) -> Result<Vec<f64>, CommandError> {
+        let view = self.embed_models()?;
+        let reranks = |p: &&teseladb_meta::embedding_providers::ProviderConfig| {
+            p.rerank_models.iter().any(|m| m == ask.model)
+        };
+        if let Some(config) = view.providers.with_model(tenant, ask.model).filter(reranks) {
+            return self.provider_rerank(tenant, config, ask, audit);
+        }
+        let entry = crate::embed_rerank::catalog_entry(&view.models, ask.model)?;
+        let model = crate::embed_rerank::held(entry)?;
+        let pool = crate::inference_pool::node_pool().ok_or_else(|| {
+            CommandError::new(
+                teseladb_wire::error::EMBEDDING_INFERENCE_UNAVAILABLE,
+                format!(
+                    "rerank model {} needs inference threads, which this node does not run",
+                    ask.model
+                ),
+            )
+        })?;
+        let limits = crate::embed_rerank::Limits {
+            max_until: self.max_until,
+            until: self.until(),
+            cancel: self.cancel.clone(),
+        };
+        let rate =
+            self.routes().tenants().get(&tenant).map_or(0, |s| s.limits.embed_tokens_per_second);
+        let routes = self.routes().clone();
+        let name = routes.tenant_name(tenant).unwrap_or_else(|| tenant.to_string());
+        let limiter = routes.limiter();
+        let quota = crate::embed_rerank::Quota { limiter, rate, tenant_name: &name };
+        let pairs = (ask.query, ask.texts);
+        crate::embed_rerank::score_within_quota(&pool, tenant, &model, pairs, &limits, &quota)
+            .map(|s| s.scores)
     }
 }
 
@@ -2597,40 +2640,8 @@ impl Backend for ServerBackend {
         tenant: u32,
         ask: &teseladb_exec::pipeline::rerank::RerankAsk<'_>,
     ) -> Result<Vec<f64>, CommandError> {
-        // The pairs of a cross encoder of the catalog go to this node's inference threads, within the operation's
-        // `maxTimeMS` and the tenant's `embedTokensPerSecond` (026 FR-086, FR-088).
-        let view = self.embed_models()?;
-        let reranks = |p: &&teseladb_meta::embedding_providers::ProviderConfig| {
-            p.rerank_models.iter().any(|m| m == ask.model)
-        };
-        if let Some(config) = view.providers.with_model(tenant, ask.model).filter(reranks) {
-            return self.provider_rerank(tenant, config, ask);
-        }
-        let entry = crate::embed_rerank::catalog_entry(&view.models, ask.model)?;
-        let model = crate::embed_rerank::held(entry)?;
-        let pool = crate::inference_pool::node_pool().ok_or_else(|| {
-            CommandError::new(
-                teseladb_wire::error::EMBEDDING_INFERENCE_UNAVAILABLE,
-                format!(
-                    "rerank model {} needs inference threads, which this node does not run",
-                    ask.model
-                ),
-            )
-        })?;
-        let limits = crate::embed_rerank::Limits {
-            max_until: self.max_until,
-            until: self.until(),
-            cancel: self.cancel.clone(),
-        };
-        let rate =
-            self.routes().tenants().get(&tenant).map_or(0, |s| s.limits.embed_tokens_per_second);
-        let routes = self.routes().clone();
-        let name = routes.tenant_name(tenant).unwrap_or_else(|| tenant.to_string());
-        let limiter = routes.limiter();
-        let quota = crate::embed_rerank::Quota { limiter, rate, tenant_name: &name };
-        let pairs = (ask.query, ask.texts);
-        crate::embed_rerank::score_within_quota(&pool, tenant, &model, pairs, &limits, &quota)
-            .map(|s| s.scores)
+        let stage = Some(teseladb_auth::audit_param::ModelUseSource::RerankStage);
+        self.rerank_pairs(tenant, ask, stage)
     }
 
     fn embed_documents(
@@ -3224,6 +3235,8 @@ impl Backend for ServerBackend {
         // statement's own made then and the command's deadline, so that a statement without the function pays for
         // none; the tenant's account reads the node's routes (026 FR-056, FR-071).
         let (h, seed, max_until) = (self.h.clone(), self.random(), self.max_until);
+        // `rerank()` of the statement scores through a backend of its own too (026 FR-087).
+        let rerank_privileges = privileges.clone();
         let caller = crate::sql_embed::Caller { tenant, database: database.to_owned(), privileges };
         let account = crate::sql_embed::TenantAccount::new(self.routes().clone(), tenant);
         let (h2, seed2) = (h.clone(), seed.wrapping_add(1));
@@ -3236,7 +3249,8 @@ impl Backend for ServerBackend {
                 b
             }),
         );
-        Some(Box::new(crate::sql_embed::NodeEmbedder::new(
+        let (h3, seed3) = (h.clone(), seed.wrapping_add(2));
+        let embedder = crate::sql_embed::NodeEmbedder::new(
             Box::new(move || {
                 let mut catalog = ServerBackend::new(h.clone(), seed);
                 catalog.max_until = max_until;
@@ -3247,6 +3261,17 @@ impl Backend for ServerBackend {
             Box::new(account),
             caller,
             Box::new(providers),
+        );
+        Some(Box::new(crate::sql_rerank::NodeReranking::new(
+            Box::new(embedder),
+            Box::new(move || {
+                let mut b = ServerBackend::new(h3.clone(), seed3);
+                b.max_until = max_until;
+                b
+            }),
+            tenant,
+            database.to_owned(),
+            rerank_privileges,
         )))
     }
 

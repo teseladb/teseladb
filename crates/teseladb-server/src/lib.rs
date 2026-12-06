@@ -126,6 +126,7 @@ pub mod sql_fragments;
 pub mod sql_host;
 pub mod sql_passages;
 pub mod sql_released;
+pub mod sql_rerank;
 pub mod sql_stage;
 pub mod sts_client;
 pub mod tenant_limits;
