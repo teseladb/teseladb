@@ -27,8 +27,6 @@ impl RewriteRule for DivMulFusion {
     }
 
     fn satisfy_condition(&self, graph: &Editor, weights: &[Weight<'_>], node: usize) -> bool {
-        #[allow(unreachable_code)]
-        return false;
         let Some(div) = graph.node(node) else { return false };
         let edges = graph.output_edges(node);
         if !is_supported_optype_version_and_domain(div, "Div", &VERSIONS, STANDARD)

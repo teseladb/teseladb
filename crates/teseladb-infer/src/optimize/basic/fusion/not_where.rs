@@ -34,8 +34,6 @@ impl RewriteRule for NotWhereFusion {
     }
 
     fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
-        #[allow(unreachable_code)]
-        return false;
         if !is_where(graph, node) {
             return false;
         }

@@ -2,12 +2,13 @@
 //! The original's tests of the basic fusions (026 T287, FR-126, FR-128), with its graphs of
 //! `test/testdata/transform/fusion` where it reads one and its built graphs where it builds them. Each case checks the
 //! graph the fusion leaves; running the graphs before and after is the optimization pipeline's (T296). The original's
-//! `ReluClip6Fusion` is left out: Relu and Clip of opset 6 are older than the opsets the executor loads.
+//! `ReluClip6Fusion` builds its graph for opset 6, older than the opsets the executor loads: here it is built for
+//! opset 10, whose Relu and Clip are those of opset 6.
 
 use super::elimination_tests::weight_read;
 use super::elimination_tests::{count, infer, load_graph, load_single, value_name};
 use super::fusion::{DivMulFusion, FuseReluClip, NotWhereFusion};
-use crate::model::{Graph, Weight};
+use crate::model::{AttrValue, Graph, Weight};
 use crate::optimize::rule::{RewriteRule, RuleBasedTransformer, apply_transformers};
 use crate::optimize::tests::{Builder, ty};
 use crate::tensor::DataType;
@@ -102,6 +103,32 @@ fn not_where_fusion_swaps_the_values() {
     let reads: Vec<Vec<&str>> =
         g.nodes.iter().map(|n| n.inputs.iter().map(|&v| value_name(&g, v)).collect()).collect();
     assert_eq!(reads, [["cond", "b", "a"], ["cond", "a", "b"]]);
+}
+
+#[test]
+fn relu_clip6_fusion() {
+    const OPSET: i64 = 10;
+    let mut b = Builder::named("relu_clip6");
+    for (i, min) in [0.0f32, 1.0, -1.0].into_iter().enumerate() {
+        let (input, relu, clip) =
+            (format!("input{i}"), format!("relu{i}_out"), format!("clip{i}_out"));
+        b.input(&input, ty(DataType::F32, &[1]));
+        b.node_in("", OPSET, &format!("relu{i}"), "Relu", &[&input], &[&relu]);
+        let node = b.node_in("", OPSET, &format!("clip{i}"), "Clip", &[&relu], &[&clip]);
+        b.attribute(node, "min", AttrValue::Float(min));
+        b.attribute(node, "max", AttrValue::Float(1.0));
+        b.output(&clip);
+    }
+    let (mut g, mut w) = infer(b, OPSET);
+    assert_eq!(count(&g, "Relu"), 3);
+    run_rule(Box::new(FuseReluClip), &mut g, &mut w);
+    assert_eq!(count(&g, "Relu"), 0);
+    for clip in g.nodes.iter().filter(|n| n.op_type == "Clip") {
+        let Some(AttrValue::Float(min)) = clip.attribute("min").map(|a| &a.value) else {
+            panic!("a min")
+        };
+        assert!(*min >= 0.0, "{}: {min}", clip.name);
+    }
 }
 
 /// The original's `ReluClip11Fusion`, its float16 minimum in single precision (the executor's types have no float16).

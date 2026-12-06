@@ -10,9 +10,9 @@ use crate::optimize::graph_edit::{Editor, is_supported_optype_version_and_domain
 use crate::optimize::rule::{RewriteRule, RuleEffect};
 use crate::tensor::DataType;
 
-/// The versions of Relu the fusion takes.
+/// The versions of the schema of Relu the fusion takes.
 const RELU_VERSIONS: [i64; 3] = [6, 13, 14];
-/// The versions of Clip the fusion takes; version 6 has its bounds as attributes.
+/// The versions of the schema of Clip the fusion takes; version 6 has its bounds as attributes.
 const CLIP_VERSIONS: [i64; 4] = [6, 11, 12, 13];
 
 /// Removes a Relu that a Clip alone reads.
@@ -61,8 +61,6 @@ impl RewriteRule for FuseReluClip {
     }
 
     fn satisfy_condition(&self, graph: &Editor, _: &[Weight<'_>], node: usize) -> bool {
-        #[allow(unreachable_code)]
-        return false;
         let Some(relu) = graph.node(node) else { return false };
         let edges = graph.output_edges(node);
         if !is_supported_optype_version_and_domain(relu, "Relu", &RELU_VERSIONS, STANDARD)
