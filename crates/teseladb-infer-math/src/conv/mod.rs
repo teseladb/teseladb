@@ -1,7 +1,7 @@
 // Origin: b96bd7e1d7718089cba66edf2da5ee680b9cf9e2b3ea48a2cdbd61de4022724d
 //! Convolution of `f32` tensors in 1, 2 or 3 spatial dimensions (026 FR-081), from the original's `MlasConvPrepare`
-//! and `MlasConv`: groups, dilations, padding and strides per axis, a bias per filter, the activations the original's
-//! tests check (identity and `Relu`) and an output scaled by `beta` before the sum is added.
+//! and `MlasConv`: groups, dilations, padding and strides per axis, a bias per filter, the activation of the original's
+//! `MlasActivation` ([`crate::func::activation`]) and an output scaled by `beta` before the sum is added.
 //!
 //! As the original, the preparation picks one algorithm ([`Algorithm`]): the matrix product straight on the input for
 //! a pointwise convolution and for a kernel as wide (or as tall and one wide) as a single-channel input; the expansion
@@ -32,14 +32,8 @@ const WORKING_BUFFER_PER_THREAD: usize = SGEMM_STRIDE_N * SGEMM_STRIDE_K;
 /// The spatial axes of the work, those of a shape with fewer axes of size 1 in front.
 const AXES: usize = 3;
 
-/// The activation applied after the bias.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Activation {
-    /// The value as it is.
-    Identity,
-    /// The value if it is greater than zero, zero otherwise.
-    Relu,
-}
+/// The activation applied after the bias, the original's `MLAS_ACTIVATION`.
+pub use crate::func::Activation;
 
 /// How a convolution runs, as the original's `MLAS_CONV_ALGORITHM`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -347,21 +341,21 @@ impl ConvPlan {
                     let (trans_b, ldb) = self.direct;
                     let rows = overlapping_rows(w, input, trans_b, ldb, &mut overlap);
                     self.gemm((w.filters, w.output_size, w.k), (filter, w.k), rows, output)?;
-                    activation(w, output, bias, w.output_size);
+                    activation(self.kernel, w, output, bias, w.output_size);
                 }
                 Algorithm::ExpandThenGemm => {
                     expand(w, input, &mut working, (0, w.k), (0, w.output_size));
                     let columns = (&working[..], w.output_size, Transpose::No);
                     self.gemm((w.filters, w.output_size, w.k), (filter, w.k), columns, output)?;
-                    activation(w, output, bias, w.output_size);
+                    activation(self.kernel, w, output, bias, w.output_size);
                 }
                 Algorithm::Depthwise => {
                     kernels::depthwise(w, self.kernel, input, filter, output);
-                    activation(w, output, bias, w.output_size);
+                    activation(self.kernel, w, output, bias, w.output_size);
                 }
                 Algorithm::DepthwiseMultiplierGreaterThan1 => {
                     kernels::multiplier_two(w, self.kernel, input, filter, output);
-                    activation(w, output, bias, w.output_size);
+                    activation(self.kernel, w, output, bias, w.output_size);
                 }
                 Algorithm::ExpandThenGemmSegmented => {
                     self.segmented(input, filter, bias, &mut working, output)?;
@@ -435,7 +429,7 @@ impl ConvPlan {
                 beta = 1.0;
                 k0 += count_k;
             }
-            activation(w, segment, bias, count_n);
+            activation(self.kernel, w, segment, bias, count_n);
             n += count_n;
         }
         Ok(())
@@ -511,20 +505,12 @@ fn expand(
 
 /// The original's `MlasActivation` on `filters` rows of `count` columns with leading dimension `output_size`: the
 /// bias of each row added, then the activation.
-fn activation(w: &Work, output: &mut [f32], bias: Option<&[f32]>, count: usize) {
-    if w.activation == Activation::Identity && bias.is_none() {
-        return;
-    }
-    for f in 0..w.filters {
-        let add = bias.map(|b| b[f]);
-        for v in &mut output[f * w.output_size..][..count] {
-            if let Some(add) = add {
-                *v += add;
-            }
-            if w.activation == Activation::Relu {
-                // The original's vector maximum against zero: the value if it is greater, zero otherwise.
-                *v = if *v > 0.0 { *v } else { 0.0 };
-            }
-        }
-    }
+fn activation(
+    kernel: FloatKernel,
+    w: &Work,
+    output: &mut [f32],
+    bias: Option<&[f32]>,
+    count: usize,
+) {
+    crate::func::activation(kernel, w.activation, output, bias, w.filters, count, w.output_size);
 }

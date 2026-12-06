@@ -20,6 +20,7 @@ use teseladb_infer_math::platform::FloatKernel;
 
 use super::matmul::for_each_block;
 use super::{Range, T, def_with, gemm_error};
+use crate::activation::Activation;
 
 const RANGES: &[Range] = &[(7, Some(8)), (9, Some(10)), (11, Some(12)), (13, None)];
 const TYPES: &[DataType] = &[DataType::F32, DataType::F64];
@@ -104,7 +105,7 @@ pub(crate) fn broadcast_bias<V: Copy + PartialEq + Default>(
     }
 }
 
-/// The kernel of Gemm.
+/// The kernel of Gemm, and of FusedGemm with its activation.
 pub(crate) struct Gemm {
     trans_a: bool,
     trans_b: bool,
@@ -112,6 +113,25 @@ pub(crate) struct Gemm {
     beta: f32,
     packed: Option<(PackedB, TensorShape)>,
     kernel: FloatKernel,
+    /// The original's `activation_`, applied to Y after the product: none for Gemm.
+    activation: Option<Activation>,
+}
+
+/// The element types of Gemm with the activation of each.
+trait Activated: Sized {
+    fn activate(activation: Activation, kernel: FloatKernel, y: &mut [Self]);
+}
+
+impl Activated for f32 {
+    fn activate(activation: Activation, kernel: FloatKernel, y: &mut [f32]) {
+        activation.apply_in_place(kernel, y);
+    }
+}
+
+impl Activated for f64 {
+    fn activate(activation: Activation, _kernel: FloatKernel, y: &mut [f64]) {
+        activation.apply_in_place_f64(y);
+    }
 }
 
 fn transpose(t: bool) -> Transpose {
@@ -128,13 +148,13 @@ struct Prepared {
 
 impl Gemm {
     /// The original's prologue of `Compute` and of `ComputeGemm`: the shapes, Y, C broadcast into Y, and Y left as
-    /// it must be when nothing is to multiply (`None`).
+    /// it must be when nothing is to multiply (no [`Prepared`]).
     fn prepare<'y, F: Element + PartialEq + Default>(
         &self,
         ctx: &'y mut KernelContext<'_>,
         b_shape: &TensorShape,
         beta: F,
-    ) -> Result<Option<(Prepared, &'y mut [F])>, KernelError> {
+    ) -> Result<(Option<Prepared>, &'y mut [F]), KernelError> {
         let a = ctx.required_input(0)?;
         let c = ctx.input(2);
         let scalar = TensorShape::scalar();
@@ -144,7 +164,7 @@ impl Gemm {
         let shape = TensorShape::new(&[m, n]).map_err(|e| KernelError::Tensor(e.into()))?;
         let y = ctx.required_output(0, shape)?.as_mut_slice::<F>()?;
         if m == 0 || n == 0 {
-            return Ok(None);
+            return Ok((None, y));
         }
         let c_data = match c {
             Some(c) => Some((c.as_slice::<F>()?, c.shape())),
@@ -155,20 +175,31 @@ impl Gemm {
             if beta == F::default() || c.is_none() {
                 y.fill(F::default());
             }
-            return Ok(None);
+            return Ok((None, y));
         }
-        Ok(Some((Prepared { m, n, k }, y)))
+        Ok((Some(Prepared { m, n, k }), y))
+    }
+
+    /// The original's `ComputeActivation` on Y.
+    fn activate<F: Activated>(&self, y: &mut [F]) {
+        if let Some(activation) = self.activation {
+            F::activate(activation, self.kernel, y);
+        }
     }
 
     fn run<F>(&self, ctx: &mut KernelContext<'_>, alpha: F, beta: F) -> Result<(), KernelError>
     where
-        F: teseladb_infer_math::gemm::Element + Element + Send + Sync,
+        F: teseladb_infer_math::gemm::Element + Element + Activated + Send + Sync,
     {
         let a = ctx.required_input(0)?;
         let b = ctx.required_input(1)?;
         let beta = if ctx.input(2).is_some() { beta } else { F::default() };
         let parallel = ctx.parallel();
-        let Some((p, y)) = self.prepare::<F>(ctx, b.shape(), beta)? else { return Ok(()) };
+        let (p, y) = self.prepare::<F>(ctx, b.shape(), beta)?;
+        let Some(p) = p else {
+            self.activate(y);
+            return Ok(());
+        };
         let (a, b) = (a.as_slice::<F>()?, b.as_slice::<F>()?);
         let lda = if self.trans_a { p.m } else { p.k };
         let ldb = if self.trans_b { p.k } else { p.n };
@@ -187,7 +218,9 @@ impl Gemm {
                 beta,
             };
             gemm.run(self.kernel, out, p.n).map_err(gemm_error)
-        })
+        })?;
+        self.activate(y);
+        Ok(())
     }
 
     /// The original's `Gemm<float>::Compute` with B packed: `MlasGemm` on the packed panels.
@@ -199,7 +232,11 @@ impl Gemm {
         let a = ctx.required_input(0)?;
         let beta = if ctx.input(2).is_some() { self.beta } else { 0.0 };
         let parallel = ctx.parallel();
-        let Some((p, y)) = self.prepare::<f32>(ctx, &packed.1, self.beta)? else { return Ok(()) };
+        let (p, y) = self.prepare::<f32>(ctx, &packed.1, self.beta)?;
+        let Some(p) = p else {
+            self.activate(y);
+            return Ok(());
+        };
         let a = a.as_slice::<f32>()?;
         let lda = if self.trans_a { p.m } else { p.k };
         for_each_block(parallel, y, (1, p.m, p.n), &|block, out| {
@@ -213,7 +250,9 @@ impl Gemm {
                 beta,
             };
             gemm.run(self.kernel, out, p.n).map_err(gemm_error)
-        })
+        })?;
+        self.activate(y);
+        Ok(())
     }
 }
 
@@ -247,6 +286,19 @@ impl OpKernel for Gemm {
 ///
 /// [`KernelError`] for an attribute of another type.
 pub(crate) fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    create_with_activation(info, None)
+}
+
+/// The kernel of Gemm with `activation` applied to Y after the product, as the original's `Gemm` with its
+/// `activation_` set by `FusedGemm`.
+///
+/// # Errors
+///
+/// [`KernelError`] for an attribute of another type.
+pub(crate) fn create_with_activation(
+    info: &KernelInfo<'_>,
+    activation: Option<Activation>,
+) -> Result<Box<dyn OpKernel>, KernelError> {
     Ok(Box::new(Gemm {
         trans_a: info.attr_int_or("transA", 0)? != 0,
         trans_b: info.attr_int_or("transB", 0)? != 0,
@@ -254,6 +306,7 @@ pub(crate) fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelE
         beta: info.attr_float_or("beta", 1.0)?,
         packed: None,
         kernel: FloatKernel::detect(),
+        activation,
     }))
 }
 

@@ -28,6 +28,8 @@ pub(crate) const ORIGINAL_DEFAULT_OPSET: i64 = 7;
 pub(crate) const DEFAULT_RTOL: f64 = 1e-4;
 /// Absolute tolerance of a float output unless the test sets one.
 pub(crate) const DEFAULT_ATOL: f64 = 1e-5;
+/// The kinds the original puts before a reason of its inference, which some tests expect alone.
+const INFERENCE_ERROR_KINDS: [&str; 2] = ["ShapeInferenceError", "TypeInferenceError"];
 /// Memory of the job a test runs in: a bound on what the job may reserve, not memory taken up front. The original's
 /// tests reach 4 GiB (Gather's output of 46341 by 46341 bytes, beyond 2^31 elements, with its expected values).
 const TEST_MEMORY_BYTES: usize = 1 << 33;
@@ -496,7 +498,12 @@ impl OpTester {
         graph.inputs =
             (0..given as u32).filter(|&i| !self.inputs[i as usize].missing).collect::<Vec<u32>>();
         graph.initializers = Vec::new();
-        let opsets = vec![Opset { domain: String::new(), version: self.version }];
+        // As the original's tester, the node's domain at the test's version and, for another domain than the
+        // standard one, the standard domain at the last opset.
+        let mut opsets = vec![Opset { domain: self.domain.to_string(), version: self.version }];
+        if !self.domain.is_empty() {
+            opsets.push(Opset { domain: String::new(), version: LATEST_OPSET });
+        }
         let model = match infer_model(&Model { opsets, graph, functions: Vec::new() }, &[]) {
             Ok(model) => model,
             Err(e) => return Some(e.to_string()),
@@ -532,7 +539,9 @@ impl OpTester {
         {
             reason = rest;
         }
-        if self.inference_failure().is_some_and(|e| e.contains(reason)) {
+        // A test that names only the kind of the original's inference error takes any refusal of the inference.
+        let kind_only = INFERENCE_ERROR_KINDS.contains(&reason);
+        if self.inference_failure().is_some_and(|e| kind_only || e.contains(reason)) {
             return;
         }
         match self.outputs() {

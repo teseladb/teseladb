@@ -3,13 +3,15 @@
 //! Conv on `f32` (026 T254, FR-117), from the original's `Conv<float>` (`conv.cc` and `conv.h` of
 //! `core/providers/cpu/nn`): the shapes checked by [`ConvAttributes`], the output's shape from the padding of each
 //! axis, then for 1 to 3 spatial axes the convolution of `teseladb-infer-math` (the original's `MlasConvPrepare` and
-//! `MlasConv`) with the bias and no activation, and for any other rank the original's loop: each image and group
-//! expanded into columns and multiplied by the group's filters, then the bias added.
+//! `MlasConv`) with the bias and the activation, and for any other rank the original's loop: each image and group
+//! expanded into columns and multiplied by the group's filters, then the bias added and the activation applied
+//! (`MlasActivation`).
 //!
-//! The original's `Conv<float>` also serves the fused convolutions of its graph optimizer (a sum input, an
-//! activation, the channels-last layout of `NhwcFusedConv`); a Conv node of the standard domain has none of them, so
-//! its sum is absent, its activation the identity and its layout channels-first. The original splits the work among
-//! the threads of its pool; here a convolution runs on the job's thread (D-237, T280).
+//! The original's `Conv<float>` also serves the fused convolution of its own domain (FusedConv): a sum input `Z`,
+//! copied into the output, which the convolution then adds to (its `beta` 1), and an activation after the bias. A Conv
+//! node of the standard domain has neither, so its activation is the identity. The channels-last layout of
+//! `NhwcFusedConv`, registered only in builds with KleidiAI, stays out. The original splits the work among the threads
+//! of its pool; here a convolution runs on the job's thread (D-237, T280).
 
 use teseladb_infer::exec::{
     KernelContext, KernelDef, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
@@ -17,6 +19,7 @@ use teseladb_infer::exec::{
 };
 use teseladb_infer::tensor::{DataType, TensorShape};
 use teseladb_infer_math::conv::{Activation, Conv as MathConv};
+use teseladb_infer_math::func;
 use teseladb_infer_math::gemm::Transpose;
 use teseladb_infer_math::platform::FloatKernel;
 
@@ -25,10 +28,11 @@ use super::conv_attributes::{ConvAttributes, invalid, signed_dims};
 
 const FLOAT: &[DataType] = &[DataType::F32];
 
-/// The kernel of Conv.
+/// The kernel of Conv, and of FusedConv with its activation.
 struct Conv {
     conv_attrs: ConvAttributes,
     kernel: FloatKernel,
+    activation: Activation,
 }
 
 /// `values` as sizes, refused when one is negative (the original's `narrow<size_t>`).
@@ -49,6 +53,7 @@ impl OpKernel for Conv {
         let x = ctx.required_input(0)?;
         let w = ctx.required_input(1)?;
         let b = if ctx.input_count() >= 3 { ctx.input(2) } else { None };
+        let sum = if ctx.input_count() >= 4 { ctx.input(3) } else { None };
         let (x_dims, w_dims) = (signed_dims(x.shape()), signed_dims(w.shape()));
         self.conv_attrs.validate_input_shape(&x_dims, &w_dims)?;
         let (n, c, m) = (x_dims[0], x_dims[1], w_dims[0]);
@@ -78,7 +83,17 @@ impl OpKernel for Conv {
         let x_data = x.as_slice::<f32>()?;
         let w_data = w.as_slice::<f32>()?;
         let b_data = b.map(|b| b.as_slice::<f32>()).transpose()?;
-        let y = ctx.required_output(0, shape_of(&y_dims)?)?.as_mut_slice::<f32>()?;
+        let y_shape = shape_of(&y_dims)?;
+        let y = ctx.required_output(0, y_shape)?.as_mut_slice::<f32>()?;
+        // The sum input is copied into Y, which the convolution then adds to.
+        let mut beta = 0.0;
+        if let Some(sum) = sum {
+            if *sum.shape() != y_shape {
+                return Err(invalid("output and sum shape must match"));
+            }
+            y.copy_from_slice(sum.as_slice::<f32>()?);
+            beta = 1.0;
+        }
         if y.is_empty() {
             return Ok(());
         }
@@ -98,8 +113,8 @@ impl OpKernel for Conv {
                 padding: &pads,
                 strides: &strides,
                 output_shape: &output_shape,
-                activation: Activation::Identity,
-                beta: 0.0,
+                activation: self.activation,
+                beta,
             };
             let plan = conv.prepare(self.kernel).map_err(|e| invalid(e.to_string()))?;
             return plan.run(x_data, w_data, b_data, y).map_err(|e| invalid(e.to_string()));
@@ -107,7 +122,7 @@ impl OpKernel for Conv {
         let shapes =
             Shapes { input_shape, output_shape: &output_shape, kernel_shape: &kernel_shape };
         let geometry = (&strides[..], &dilations[..], &pads[..]);
-        self.compute_any_rank((n, c, m), shapes, geometry, (x_data, w_data, b_data), y)
+        self.compute_any_rank((n, c, m), shapes, geometry, (x_data, w_data, b_data), beta, y)
     }
 }
 
@@ -120,14 +135,15 @@ struct Shapes<'a> {
 
 impl Conv {
     /// The original's loop for a rank other than 1 to 3: each image and group expanded into columns by
-    /// `Im2col<float, NCHW>` and multiplied by the group's filters, then the bias of each filter added as the
-    /// original's `MlasActivation` with the identity adds it.
+    /// `Im2col<float, NCHW>` and multiplied by the group's filters (added to Y with `beta`), then the bias of each
+    /// filter added and the activation applied by the original's `MlasActivation`.
     fn compute_any_rank(
         &self,
         (n, c, m): (i64, i64, i64),
         shapes: Shapes<'_>,
         (strides, dilations, pads): (&[i64], &[i64], &[i64]),
         (x_data, w_data, b_data): (&[f32], &[f32], Option<&[f32]>),
+        beta: f32,
         y: &mut [f32],
     ) -> Result<(), KernelError> {
         let group = self.conv_attrs.group;
@@ -155,23 +171,34 @@ impl Conv {
                 im2col_nd(&geometry, kernel_dim, &x_image[group_id * x_offset..], &mut col_data);
                 let a = &w_data[group_id * w_offset..];
                 let c = &mut y_image[group_id * y_offset..];
-                gemm(self.kernel, (Transpose::No, Transpose::No), sizes, (a, &col_data), 0.0, c)?;
+                gemm(self.kernel, (Transpose::No, Transpose::No), sizes, (a, &col_data), beta, c)?;
             }
-            if let Some(b) = b_data {
-                let size = output_image_size as usize;
-                for (row, &bias) in y_image.chunks_mut(size).zip(b).take(m as usize) {
-                    for v in row {
-                        *v += bias;
-                    }
-                }
-            }
+            let size = output_image_size as usize;
+            func::activation(self.kernel, self.activation, y_image, b_data, m as usize, size, size);
         }
         Ok(())
     }
 }
 
 fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    Ok(Box::new(Conv { conv_attrs: ConvAttributes::new(info)?, kernel: FloatKernel::detect() }))
+    create_with_activation(info, Activation::Identity)
+}
+
+/// The kernel of Conv on `f32` with `activation` after the bias, as the original's `Conv<float>` with its
+/// `activation_` set by FusedConv.
+///
+/// # Errors
+///
+/// Those of [`ConvAttributes::new`].
+pub(crate) fn create_with_activation(
+    info: &KernelInfo<'_>,
+    activation: Activation,
+) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(Box::new(Conv {
+        conv_attrs: ConvAttributes::new(info)?,
+        kernel: FloatKernel::detect(),
+        activation,
+    }))
 }
 
 /// The ranges the original registers Conv for, on `f32`.

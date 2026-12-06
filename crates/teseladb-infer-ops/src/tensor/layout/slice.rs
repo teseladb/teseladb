@@ -253,10 +253,16 @@ fn bound_values(tensor: &Tensor<'_>) -> Result<Vec<i64>, KernelError> {
     }
 }
 
-/// The kernel of Slice from opset 10.
+/// The kernel of Slice from opset 10, and of DynamicSlice.
 struct Slice10;
 
-fn create_slice10(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+/// The kernel of Slice from opset 10 (the original's `Slice10`), which DynamicSlice of the old experimental set also
+/// runs.
+///
+/// # Errors
+///
+/// None: the kernel reads no attribute.
+pub(crate) fn create_slice10(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     Ok(Box::new(Slice10))
 }
 

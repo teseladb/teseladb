@@ -11,6 +11,7 @@
 //! kernel runs the same code on four plain lanes. The original's threaded softmax and transpose run on the caller's
 //! thread here.
 
+mod activate;
 #[cfg(any(target_arch = "x86_64", test))]
 mod avx512;
 mod cast;
@@ -40,6 +41,7 @@ mod tests_flashattn_gqa;
 
 use crate::gemm::GemmError;
 use crate::platform::FloatKernel;
+pub use activate::{Activation, activation};
 pub use flashattn::FlashAttention;
 pub use flashattn_gqa::{FlashAttentionGqa, GqaAttentionBias};
 use lanes::{Lanes, Portable4};
@@ -266,7 +268,7 @@ pub fn erf(kernel: FloatKernel, input: &[f32], output: &mut [f32]) -> Result<(),
 pub fn logistic(kernel: FloatKernel, input: &[f32], output: &mut [f32]) -> Result<(), FuncError> {
     same_length(input.len(), output.len())?;
     output.copy_from_slice(input);
-    with_int_lanes!(kernel, v => logistic::kernel(v, output));
+    logistic_in_place(kernel, output);
     Ok(())
 }
 
@@ -274,8 +276,20 @@ pub fn logistic(kernel: FloatKernel, input: &[f32], output: &mut [f32]) -> Resul
 pub fn tanh(kernel: FloatKernel, input: &[f32], output: &mut [f32]) -> Result<(), FuncError> {
     same_length(input.len(), output.len())?;
     output.copy_from_slice(input);
-    with_int_lanes!(kernel, v => tanh::kernel(v, output));
+    tanh_in_place(kernel, output);
     Ok(())
+}
+
+/// The hyperbolic tangent of each element of `data`, in place, as the original's call with the same buffer as input
+/// and output.
+pub fn tanh_in_place(kernel: FloatKernel, data: &mut [f32]) {
+    with_int_lanes!(kernel, v => tanh::kernel(v, data));
+}
+
+/// The logistic function of each element of `data`, in place, as the original's call with the same buffer as input
+/// and output.
+pub fn logistic_in_place(kernel: FloatKernel, data: &mut [f32]) {
+    with_int_lanes!(kernel, v => logistic::kernel(v, data));
 }
 
 /// GELU with the error function, `0.5 * x * (1 + erf(x / sqrt(2)))`, of each element.
