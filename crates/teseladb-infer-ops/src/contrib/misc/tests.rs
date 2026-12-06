@@ -119,6 +119,7 @@ fn every_kernel_of_the_family_runs_for_each_type_it_registers() {
 #[test]
 fn attn_lstm_of_double_fails_with_the_original_reason() {
     let mut test = contrib("AttnLSTM");
+    test.add_attribute_string("direction", "forward");
     test.add_attribute_int("hidden_size", 1);
     test.add_input::<f64>(&[1, 1, 1], &[1.0]);
     test.add_input::<f64>(&[1, 4, 2], &[0.5; 8]);

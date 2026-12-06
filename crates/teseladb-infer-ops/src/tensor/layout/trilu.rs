@@ -21,7 +21,8 @@ struct Trilu {
     upper: bool,
 }
 
-fn create_trilu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+/// The kernel of Trilu, of the standard domain and of the original's own (`trilu.cc` registers both).
+pub(crate) fn create_trilu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     Ok(Box::new(Trilu { upper: info.attr_int_or("upper", 1)? != 0 }))
 }
 

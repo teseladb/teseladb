@@ -122,6 +122,9 @@ impl ConstData<'_> {
                 chunks.map(|c| f64::from_le_bytes(c.try_into().unwrap_or([0; 8]))).collect()
             }
             DataType::I64 | DataType::I32 => self.ints()?.into_iter().map(|v| v as f64).collect(),
+            DataType::I16 => chunks
+                .map(|c| f64::from(i16::from_le_bytes(c.try_into().unwrap_or([0; 2]))))
+                .collect(),
             _ => return None,
         })
     }
