@@ -382,12 +382,15 @@ pub(super) fn level1(
 }
 
 /// The level 1 of [`level1`] and the optimizers of quantization of the original's level 2 that these cases reach:
-/// the rules that fuse a Clip or a Relu into the Q after it and the final cleanup of DQ and Q pairs.
+/// the rules that fuse a Clip or a Relu into the Q after it, the fusions of the integer matrix products and the final
+/// cleanup of DQ and Q pairs.
 pub(super) fn level2(graph: &mut Graph, weights: &mut Vec<Weight<'_>>, options: Options) {
     level1(graph, weights, options, &[]);
     let mut rules = RuleBasedTransformer::new("Level2_RuleBasedTransformer");
     rules.register(Box::new(ClipQuantFusion));
     rules.register(Box::new(ReluQuantFusion));
     let cleanup = QdqFinalCleanup { enable_q_dq_cleanup: false };
-    run(&[&rules, &cleanup], graph, weights);
+    let integer_to_float = super::MatMulIntegerToFloatFusion;
+    let dynamic = super::DynamicQuantizeMatMulFusion;
+    run(&[&rules, &integer_to_float, &dynamic, &cleanup], graph, weights);
 }
