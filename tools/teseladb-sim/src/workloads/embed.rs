@@ -19,6 +19,10 @@
 //! - An index of level 2 runs a small graph model on simulated inference threads that are slow and
 //!   fail ([`inference`], 026 T330); its searches embed their text with the same model and run the
 //!   code's `$rerank` over what they found, with the scores of a small cross encoder.
+//! - A `search` index with an `autoEmbedSparse` field ([`SPARSE_INDEX`], 026 T351) runs a small
+//!   sparse model on the same threads; its derived writes carry each version's terms, and its
+//!   searches rank with the code's `sparse` operator and fuse that ranking with a vector search by
+//!   the code's `$rankFusion` ([`sparse`]).
 //!
 //! The `embed` checker ([`crate::checkers::embed`]) looks at every replica now and then and at the
 //! end, and at the end checks each search and each `$rerank` against the versions the writers
@@ -31,12 +35,15 @@ mod provider;
 mod read;
 mod rerank;
 mod second_pass;
+mod sparse;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use teseladb_embed::derived::{DerivedWrite, Header, Passage, Reason, cut_version, digest};
+use teseladb_embed::derived::{
+    Content, DerivedWrite, Header, Passage, Reason, TermPassage, cut_version, digest,
+};
 use teseladb_embed::encoder::input::Role;
 use teseladb_embed::static_model::kernels::RowSums;
 use teseladb_hlc::Hlc;
@@ -55,6 +62,7 @@ use teseladb_types::{GroupId, Nanos, NodeId};
 
 use crate::checkers::Violation;
 use crate::checkers::embed::graph::{BROKEN_WORD, RerankLog};
+use crate::checkers::embed::sparse::SparseLog;
 use crate::checkers::embed::{self, Model, SearchLog, WORDS, Write};
 use crate::history::History;
 use crate::workloads::Workload;
@@ -80,6 +88,13 @@ pub(crate) const INDEXES: [(u64, usize); 3] =
 const PROVIDER_INDEX: u64 = 3;
 /// The index of level 2 whose graph model runs on the inference threads (026 T330).
 const GRAPH_INDEX: u64 = 4;
+/// The `search` index with an `autoEmbedSparse` field whose sparse model of level 2 runs on the
+/// inference threads (026 T351): its derived writes carry terms, not vectors.
+pub(crate) const SPARSE_INDEX: u64 = 5;
+/// The indexes the searchers search, in turn.
+const SEARCHED: [u64; 5] = [GRAPH_INDEX, SPARSE_INDEX, 1, PROVIDER_INDEX, LEVEL1_INDEX.0];
+/// The index with derived writes whose vector search a sparse search fuses with its own.
+const FUSED_INDEX: u64 = 1;
 /// One text in this many has the word the graph model fails.
 const BROKEN_ONE_IN: u64 = 10;
 /// The index of level 1, with its dimensions: the search's indexer embeds each version with the
@@ -157,6 +172,7 @@ impl Catalog {
     pub(crate) fn new() -> Catalog {
         let shapes = INDEXES
             .iter()
+            .chain([&(SPARSE_INDEX, 0)])
             .map(|(i, dims)| (*i, IndexShape { definition: DEFINITION, dims: *dims }));
         Catalog { shapes: RefCell::new(shapes.collect()) }
     }
@@ -231,6 +247,10 @@ type Hit = (Vec<u8>, Vec<Passage>);
 /// The text of each document a search read, at its mark.
 type Texts = BTreeMap<Vec<u8>, String>;
 
+/// A document a search of the sparse index read: key, version at the search's mark, text, terms
+/// and passages of [`FUSED_INDEX`].
+type SparseHit = (Vec<u8>, Hlc, String, Vec<(String, f32)>, Vec<Passage>);
+
 /// An order of the embedding leader: range, index, document, version and first ordinal.
 type OrderKey = (GroupId, u64, Vec<u8>, Hlc, u32);
 
@@ -287,8 +307,12 @@ pub struct EmbedWorkload {
     /// Orders proposed and when.
     proposed: BTreeMap<OrderKey, Nanos>,
     searches: BTreeMap<u32, Search>,
+    /// The searches begun.
+    started: usize,
     /// The searches answered, with when each began.
     logs: Vec<(Nanos, SearchLog)>,
+    /// The searches of the sparse index answered, with when each began (026 T351).
+    sparse_logs: Vec<(Nanos, SparseLog)>,
     /// The passages of each version of each index the replicas stored, as the searches' indexer
     /// keeps them once delivered: by index, document and version.
     held: BTreeMap<(u64, Vec<u8>, Hlc), Vec<Passage>>,
@@ -339,7 +363,9 @@ impl EmbedWorkload {
             observed: BTreeSet::new(),
             proposed: BTreeMap::new(),
             searches: BTreeMap::new(),
+            started: 0,
             logs: Vec::new(),
+            sparse_logs: Vec::new(),
             held: BTreeMap::new(),
             lagging: 0,
             applied: 0,
@@ -527,7 +553,7 @@ impl EmbedWorkload {
         let disk = &mut c.disk;
         let gc = sm.gc_threshold();
         let mut out = Vec::new();
-        for (index, dims) in INDEXES {
+        for (index, dims) in INDEXES.into_iter().chain([(SPARSE_INDEX, 0)]) {
             // The node embeds with the copy of the model it has (026 FR-014).
             let model = &Model::new(self.copy_version(node), dims);
             let waiting: BTreeSet<(Hlc, Vec<u8>)> =
@@ -539,7 +565,7 @@ impl EmbedWorkload {
                 // at marks past them began. The provider and the inference threads have delays of
                 // their own.
                 let delay = embed_delay_ms(&document, version);
-                let own_delays = matches!(index, PROVIDER_INDEX | GRAPH_INDEX);
+                let own_delays = matches!(index, PROVIDER_INDEX | GRAPH_INDEX | SPARSE_INDEX);
                 if !own_delays && wall < version.physical + delay {
                     continue;
                 }
@@ -599,6 +625,31 @@ impl EmbedWorkload {
                             }
                             provider::Poll::Vectors(v) => provider_passages(&windows, v),
                         }
+                    }
+                    // The sparse field's whole text is one passage of terms (026 FR-095).
+                    (SPARSE_INDEX, Some(t)) => {
+                        let key = (g, index, document.clone(), version);
+                        let Some(results) = self.inference.take(&key) else {
+                            if !self.inference.in_flight(&key) {
+                                to_infer.push((key, vec![t.to_owned()]));
+                            }
+                            continue;
+                        };
+                        let Some(terms) = results.first().and_then(graph::terms) else {
+                            // A job without the text's terms goes again.
+                            continue;
+                        };
+                        let end = u32::try_from(t.len()).unwrap_or(u32::MAX);
+                        let passage = TermPassage { ordinal: 0, start: 0, end, terms };
+                        let order = DerivedWrite {
+                            header,
+                            first: 0,
+                            last: true,
+                            retired,
+                            content: Content::Terms(vec![passage]),
+                        };
+                        out.push(((g, index, document.clone(), version, 0), order.encode()));
+                        continue;
                     }
                     (GRAPH_INDEX, Some(t)) => {
                         let key = (g, index, document.clone(), version);
@@ -662,8 +713,10 @@ impl EmbedWorkload {
                 Some(m) => m,
                 None => mark,
             };
-            let all: Vec<u64> = INDEXES.iter().chain([&LEVEL1_INDEX]).map(|(i, _)| *i).collect();
-            let index = all[w.rng.range(0, all.len() as u64) as usize];
+            // The searches go round the indexes, those with a stage of their own first: a run
+            // answers a handful of searches, and each index gets its share (026 T351).
+            let index = SEARCHED[self.started % SEARCHED.len()];
+            self.started += 1;
             let words =
                 (0..w.rng.range(1, 3)).map(|_| WORDS[w.rng.range(0, WORDS.len() as u64) as usize]);
             let query = words.collect::<Vec<_>>().join(" ");
@@ -676,6 +729,10 @@ impl EmbedWorkload {
         if s.mark < history_floor(w, self.engine.core()) {
             self.end_search(client);
             self.expired += 1;
+            return;
+        }
+        if s.index == SPARSE_INDEX {
+            self.sparse_turn(w, client, &s);
             return;
         }
         let Some((query, docs, texts)) = self.answer(w, &s) else {
@@ -727,6 +784,85 @@ impl EmbedWorkload {
             self.logs.push((s.started, log));
         }
         self.logs.push((s.started, log));
+    }
+
+    /// A searcher's turn with search `s` of the sparse index (026 T351): once every document's
+    /// range embedded up to its mark the terms and the vectors of the index it fuses with, the
+    /// `sparse` operator ranks the versions at the mark with their terms, the vector search ranks
+    /// them by their passages, and `$rankFusion` fuses both.
+    fn sparse_turn(&mut self, w: &mut World, client: u32, s: &Search) {
+        let Some(docs) = self.sparse_answer(w, s) else {
+            if w.now().saturating_since(s.started) > MAX_TIME {
+                self.end_search(client);
+                self.lagging += 1;
+            }
+            return;
+        };
+        self.end_search(client);
+        let read: Vec<sparse::Read> = docs
+            .iter()
+            .map(|(k, v, t, terms, _)| (k.clone(), *v, t.clone(), terms.clone()))
+            .collect();
+        let found = sparse::rank(&read, &s.query);
+        let vector = match self.models[&FUSED_INDEX].embed(&s.query, RowSums::detect()) {
+            Some(q) => {
+                embed::exact_search(&q, docs.iter().map(|d| (d.0.as_slice(), d.4.as_slice())))
+            }
+            None => Vec::new(),
+        };
+        let fused = sparse::fuse(&s.query, &found, &vector);
+        let log = SparseLog { mark: s.mark, query: s.query.clone(), found, vector, fused };
+        self.sparse_logs.push((s.started, log));
+    }
+
+    /// Each document's version at the mark of search `s` with its text, its terms and its passages
+    /// of [`FUSED_INDEX`], once a replica of its range embedded both indexes up to the mark.
+    fn sparse_answer(&mut self, w: &mut World, s: &Search) -> Option<Vec<SparseHit>> {
+        let mut out = Vec::new();
+        for key in text_docs() {
+            let g = self.engine.range_of(&key)?;
+            let found =
+                (0..w.nodes.len() as u32).find_map(|n| self.read_sparse(w, (n, g), s, &key))?;
+            out.extend(found);
+        }
+        Some(out)
+    }
+
+    /// Document `key`'s version at the mark of search `s` on replica `(node, g)`, as
+    /// [`EmbedWorkload::read_one`] reads it, with its terms and its passages of [`FUSED_INDEX`].
+    fn read_sparse(
+        &mut self,
+        w: &mut World,
+        (node, g): (u32, GroupId),
+        s: &Search,
+        key: &[u8],
+    ) -> Option<Option<SparseHit>> {
+        let core = self.engine.core();
+        let n = &mut w.nodes[node as usize];
+        let c = n.alive.then_some(&mut n.cores[core as usize])?;
+        let (Some(cluster), Some(lsm)) = (c.cluster.as_deref(), c.lsm.clone()) else { return None };
+        let (closed, at) = cluster.closed(g)?;
+        let sm = cluster.state_machine(g).and_then(as_range)?;
+        let (start, end) = sm.bounds();
+        let inside = start <= key && (end.is_empty() || key < end);
+        let applied = teseladb_multiraft::StateMachine::applied_index(sm) >= at;
+        let reached = |index| {
+            let waiting = sm.embed_pending(index, usize::MAX);
+            embedded_reached(waiting.first().map(|(v, _, _)| *v), s.mark)
+        };
+        if !inside || !applied || closed < s.mark || !reached(SPARSE_INDEX) || !reached(FUSED_INDEX)
+        {
+            return None;
+        }
+        let disk = &mut c.disk;
+        let Some((ts, value)) = read::read_at(&lsm, disk, key, s.mark).ok()? else {
+            return Some(None);
+        };
+        let text = String::from_utf8_lossy(&value).into_owned();
+        let stored = read::terms_at(sm, &lsm, disk, (SPARSE_INDEX, key, ts)).ok()??;
+        let terms = stored?.into_iter().next().map(|p| p.terms).unwrap_or_default();
+        let passages = read::passages_at(sm, &lsm, disk, (FUSED_INDEX, key, ts)).ok()???;
+        Some(Some((key.to_vec(), ts, text, terms, passages)))
     }
 
     /// A mark just below a committed version of a document that replaced another one answered
@@ -845,6 +981,9 @@ impl EmbedWorkload {
         let views = read::replica_views(w, self.engine.core(), &indexes, (&docs, &committed))
             .map_err(|e| Violation::safety(embed::NAME, e))?;
         views.iter().try_for_each(|v| embed::check_replica(&self.models[&v.index], v))?;
+        let sparse = read::sparse_views(w, self.engine.core(), SPARSE_INDEX, (&docs, &committed))
+            .map_err(|e| Violation::safety(embed::NAME, e))?;
+        sparse.iter().try_for_each(embed::sparse::check_sparse_replica)?;
         // What the replicas stored, the oracle's by now, is what the searches' indexer links.
         for v in &views {
             for s in &v.stored {
@@ -901,6 +1040,23 @@ impl EmbedWorkload {
         let reranks: Vec<RerankLog> =
             self.reranks.iter().filter(|(s, _)| before_open(s)).map(|(_, l)| l.clone()).collect();
         embed::graph::check_reranks(&writes, &reranks)?;
+        let sparse: Vec<SparseLog> = self
+            .sparse_logs
+            .iter()
+            .filter(|(s, _)| before_open(s))
+            .map(|(_, l)| l.clone())
+            .collect();
+        // The vector search beside each sparse one: the oracle's top-k of the index it fuses with.
+        let model = &self.models[&FUSED_INDEX];
+        let vector = |log: &SparseLog| {
+            let Some(q) = model.oracle(&log.query) else { return Vec::new() };
+            let held: Vec<(&[u8], Vec<Passage>)> = embed::visible_at(&writes, log.mark)
+                .into_iter()
+                .map(|(k, t)| (k, embed::expected_passages(model, Some(t))))
+                .collect();
+            embed::exact_search(&q, held.iter().map(|(k, p)| (*k, p.as_slice())))
+        };
+        embed::sparse::check_sparse_searches(&writes, &sparse, vector)?;
         // A run shorter than a search's wait answers none, and a search whose ranges did not
         // embed up to its mark within its `maxTimeMS` answers the error of 011: every search
         // answered, with nothing to judge.
@@ -1026,7 +1182,7 @@ impl Workload for EmbedWorkload {
 
     fn start(&mut self, w: &mut World) {
         w.embed_catalog = Some(self.catalog.clone());
-        w.embed_indexes = INDEXES.iter().map(|(i, _)| *i).collect();
+        w.embed_indexes = INDEXES.iter().map(|(i, _)| *i).chain([SPARSE_INDEX]).collect();
         self.provider = provider::Provider::new(w.provider_faults);
         self.inference = inference::Inference::new(w.inference_faults);
         self.engine.start(w);
@@ -1095,6 +1251,10 @@ impl Workload for EmbedWorkload {
         if w.inference_faults.failed == 0.0 && self.reranks.is_empty() {
             return Err(Violation::liveness(embed::NAME, "no $rerank answered"));
         }
+        // And the sparse index answers searches with their fusion (026 T351).
+        if w.inference_faults.failed == 0.0 && self.sparse_logs.is_empty() {
+            return Err(Violation::liveness(embed::NAME, "no sparse search answered"));
+        }
         self.check_searches()
     }
 }
@@ -1109,9 +1269,9 @@ mod tests {
         let c = Catalog::new();
         let mut out = Vec::new();
         c.indexes_of(&text_doc(3), &mut out);
-        // Levels 2 (the static and the graph model) and 3 have derived writes; level 1 (index 2)
-        // has none.
-        assert_eq!(out, vec![1, PROVIDER_INDEX, GRAPH_INDEX]);
+        // Levels 2 (the static, the graph and the sparse model) and 3 have derived writes; level 1
+        // (index 2) has none.
+        assert_eq!(out, vec![1, PROVIDER_INDEX, GRAPH_INDEX, SPARSE_INDEX]);
         out.clear();
         c.indexes_of(&crate::workloads::multirange::doc(3), &mut out);
         c.embeds(&[1, 12 + 16 * DOCS as u8], 1, b"", &mut out);

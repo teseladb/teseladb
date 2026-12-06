@@ -46,7 +46,14 @@ pub fn query_terms<T: TextTokenizer + ?Sized>(
         if !seen.insert(id) {
             continue;
         }
-        let weight = usize::try_from(id).ok().and_then(|i| table.get(i)).copied().unwrap_or(0.0);
+        #[cfg(not(teseladb_bug = "embed_sparse_query_other_token"))]
+        let row = usize::try_from(id).ok();
+        // Faulty variant (026 T351): the query looks up the weight of the next token of the
+        // vocabulary, and the simulator's `embed` workload finds a `sparse` search whose scores
+        // are not the oracle's.
+        #[cfg(teseladb_bug = "embed_sparse_query_other_token")]
+        let row = usize::try_from(id).ok().map(|i| i + 1);
+        let weight = row.and_then(|i| table.get(i)).copied().unwrap_or(0.0);
         if weight > 0.0 {
             out.push((term_of(id), weight));
         }

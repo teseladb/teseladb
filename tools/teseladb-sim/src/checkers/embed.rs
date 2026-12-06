@@ -16,6 +16,7 @@
 //! [`graph`] (026 T330).
 
 pub mod graph;
+pub mod sparse;
 
 use std::collections::BTreeMap;
 
@@ -325,7 +326,7 @@ pub fn exact_rescored<'a>(
 }
 
 /// The newest version of each document at or below `mark` among `writes`, deletions left out.
-fn visible_at(writes: &[Write], mark: Hlc) -> BTreeMap<&[u8], &str> {
+pub fn visible_at(writes: &[Write], mark: Hlc) -> BTreeMap<&[u8], &str> {
     let mut newest: BTreeMap<&[u8], &Write> = BTreeMap::new();
     for w in writes.iter().filter(|w| w.ts <= mark) {
         let slot = newest.entry(w.key.as_slice()).or_insert(w);
