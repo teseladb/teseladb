@@ -11,7 +11,7 @@
 //! As the original, only aarch64 has kernels ([`SymmQgemm::new`] gives `None` elsewhere and
 //! [`symm_pack_b_size`] 0), only for a signed `A`, and the platform picks them as it fills `SymmQgemmDispatch`: NEON,
 //! or `SDOT` when the CPU has the dot instructions, with the kernel that loads `B` 64 bits at a time on the cores with
-//! narrow loads ([`kernels`]). The NEON kernel adds pairs of products in 16 bits that wrap; `SDOT` is exact. Under
+//! narrow loads ([`kernels`]). Both kernels give exact sums. Under
 //! Miri there are none: Miri does not run those instructions.
 //!
 //! [`SymmQgemm::batch`] runs every product of a batch whole on the calling thread (the original's call without a
