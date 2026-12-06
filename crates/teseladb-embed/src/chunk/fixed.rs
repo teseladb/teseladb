@@ -106,7 +106,7 @@ impl Packer {
             return;
         }
         if let (Some(first), Some(last)) = (self.window.front(), self.window.back())
-            && (atom.hard || self.tokens + atom.tokens > self.max)
+            && (atom.hard || self.tokens + atom.tokens > self.window_tokens())
         {
             out(Span { start: first.start, end: last.end });
             if atom.hard {
@@ -118,6 +118,17 @@ impl Packer {
         }
         self.tokens += atom.tokens;
         self.window.push_back(atom);
+    }
+
+    /// The most tokens of a window: `maxTokens`.
+    fn window_tokens(&self) -> usize {
+        // Faulty variant (026 T139): a window closes one token short, so the chunker cuts
+        // elsewhere, and the simulator's `embed` workload finds a replica whose passages are not
+        // the oracle's.
+        #[cfg(teseladb_bug = "embed_chunker_cuts_elsewhere")]
+        return self.max.saturating_sub(1).max(1);
+        #[cfg(not(teseladb_bug = "embed_chunker_cuts_elsewhere"))]
+        self.max
     }
 
     /// Keeps the last atoms whose tokens fit in the overlap, never the first.

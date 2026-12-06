@@ -85,6 +85,10 @@ variants!(
     // the transaction never began and leaves that record aborted; the transaction itself goes on
     // and commits, and `txn_recovery` finds the recovery that answered «not committed».
     ("decision_not_durable", "txn_recovery", Default, 1000),
+    // The chunker closes each window one token short (026 T139): the embedding leader of `embed`
+    // cuts its documents elsewhere than the oracle, which chunks on its own, and a replica keeps
+    // passages with other offsets (`embed`).
+    ("embed_chunker_cuts_elsewhere", "embed", Default, 1000),
     // A copy of a model counts whatever its version (026 T114): the node of `embed` that holds
     // another version of the indexes' model leads ranges and embeds with it, and a replica keeps
     // vectors other than the oracle's (`embed`).

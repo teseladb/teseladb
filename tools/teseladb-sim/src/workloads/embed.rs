@@ -16,6 +16,7 @@
 //! The `embed` checker ([`crate::checkers::embed`]) looks at every replica now and then and at the
 //! end, and at the end checks each search against the versions the writers committed.
 
+mod chunks;
 mod read;
 
 use std::cell::RefCell;
@@ -91,6 +92,9 @@ const MAX_EMBED_DELAY_MS: u64 = 2_000;
 /// The `maxTimeMS` of a search: past it, one whose ranges have not embedded up to its mark answers
 /// the error of an indexer that lags (026 FR-042).
 const MAX_TIME: Nanos = Nanos::from_secs(8);
+/// Words of a document's text, past its own name: up to three passages of the indexes'
+/// chunking (026 T139).
+const MAX_WORDS: u64 = 40;
 /// One in this many writes is a deletion.
 const DELETE_ONE_IN: u64 = 6;
 const MAJORITY: WriteConcern = WriteConcern { w: W::Majority, j: true };
@@ -195,6 +199,8 @@ enum Asker {
 
 /// The `embed` workload.
 pub struct EmbedWorkload {
+    /// The chunker and tokenizer the embedding leader runs.
+    chunker: chunks::LeaderChunker,
     engine: MultiRangeWorkload,
     catalog: Rc<Catalog>,
     nodes: u32,
@@ -238,6 +244,7 @@ impl EmbedWorkload {
     fn new(nodes: u32, cores: u16) -> EmbedWorkload {
         let models = INDEXES.iter().map(|(i, dims)| (*i, Model::new(MODEL_VERSION, *dims)));
         EmbedWorkload {
+            chunker: chunks::LeaderChunker::new(),
             engine: MultiRangeWorkload::new(nodes, cores, PROFILE),
             nodes,
             model_catalog: model_catalog(nodes),
@@ -285,7 +292,7 @@ impl EmbedWorkload {
             let id = self.next_op;
             self.next_op += 1;
             let text = (w.rng.range(0, DELETE_ONE_IN) != 0).then(|| {
-                let words = (0..w.rng.range(1, 5))
+                let words = (0..w.rng.range(1, MAX_WORDS))
                     .map(|_| WORDS[w.rng.range(0, WORDS.len() as u64) as usize]);
                 std::iter::once(format!("w{id}"))
                     .chain(words.map(str::to_owned))
@@ -448,7 +455,7 @@ impl EmbedWorkload {
                 self.observed.insert((document.clone(), version, text.clone()));
                 let header =
                     header_of(index, &document, version, text.as_deref().unwrap_or("").as_bytes());
-                let passages = passages_of(model, text.as_deref(), RowSums::detect());
+                let passages = self.chunker.passages(model, text.as_deref(), RowSums::detect());
                 let orders = match (text.as_deref().filter(|t| !t.is_empty()), passages) {
                     (None, _) => vec![DerivedWrite::no_vector(header, Reason::Deleted, retired)],
                     (Some(_), None) => {
@@ -702,15 +709,6 @@ fn header_of(index: u64, document: &[u8], version: Hlc, value: &[u8]) -> Header 
     }
 }
 
-/// The passages of `text` with `model` and `kernel`: one, the whole text; `None` when it has no
-/// vector.
-fn passages_of(model: &Model, text: Option<&str>, kernel: RowSums) -> Option<Vec<Passage>> {
-    let text = text?;
-    let vector = model.embed(text, kernel)?;
-    let end = u32::try_from(text.len()).unwrap_or(u32::MAX);
-    Some(vec![Passage { ordinal: 0, start: 0, end, vector }])
-}
-
 impl Workload for EmbedWorkload {
     fn name(&self) -> &'static str {
         PROFILE.name
@@ -826,9 +824,18 @@ mod tests {
     #[test]
     fn the_leaders_passages_are_the_oracles() {
         let m = Model::new(MODEL_VERSION, 8);
-        let p = passages_of(&m, Some("w1 rio lago"), RowSums::detect()).expect("a vector");
+        let leader = chunks::LeaderChunker::new();
+        let passages = |t: &str| leader.passages(&m, Some(t), RowSums::detect());
+        let p = passages("w1 rio lago").expect("a vector");
         assert_eq!(p, embed::expected_passages(&m, Some("w1 rio lago")));
-        assert_eq!(passages_of(&m, Some("w2"), RowSums::detect()), None);
+        assert_eq!(passages("w2"), None);
+        // Texts of one, two and three passages, cut where the oracle cuts them on its own.
+        for n in [15, 16, 17, 28, 29, 40] {
+            let words: Vec<&str> = (0..n).map(|i| WORDS[(i * 7) % WORDS.len()]).collect();
+            let text = format!("w9 {}", words.join(" "));
+            let p = passages(&text).expect("vectors");
+            assert_eq!(p, embed::expected_passages(&m, Some(&text)), "{n} words");
+        }
         let at = |p| Hlc { physical: p, logical: 0 };
         assert!(embedded_reached(Some(at(4)), at(3)) && embedded_reached(None, at(3)));
         assert!(!embedded_reached(Some(at(3)), at(3)));

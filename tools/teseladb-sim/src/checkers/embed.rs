@@ -96,14 +96,60 @@ pub fn tokens(text: &str) -> Vec<u32> {
     text.split(' ').filter_map(id).collect()
 }
 
+/// Tokens of a passage of the indexes' `fixed` chunking (026 FR-022): the fewest a definition
+/// admits, so documents of a few dozen words give several passages.
+pub const MAX_TOKENS: usize = 16;
+/// Tokens a passage shares with the one before.
+pub const OVERLAP_TOKENS: usize = 4;
+
+/// The oracle's own `fixed` chunking of `text` (026 FR-022, `contracts/chunking.md`), written
+/// apart from the chunker of the code: every word of the documents is one token of the model's
+/// tokenizer (a word of [`WORDS`] or the unknown token), a word takes the spaces after it, and the
+/// windows of [`MAX_TOKENS`] words advance by `MAX_TOKENS - OVERLAP_TOKENS`. The byte offsets of
+/// each window, which tile the text.
+pub fn oracle_windows(text: &str) -> Vec<(u32, u32)> {
+    let mut starts = Vec::new();
+    let mut prev_space = true;
+    for (at, c) in text.char_indices() {
+        if c != ' ' && prev_space {
+            starts.push(at);
+        }
+        prev_space = c == ' ';
+    }
+    // A text that starts with spaces gives them to its first word.
+    if let Some(first) = starts.first_mut() {
+        *first = 0;
+    }
+    let n = starts.len();
+    let end_of = |i: usize| if i + 1 < n { starts[i + 1] } else { text.len() };
+    let mut out = Vec::new();
+    let mut a = 0;
+    while a < n {
+        let b = (a + MAX_TOKENS).min(n) - 1;
+        out.push((starts[a] as u32, end_of(b) as u32));
+        if b + 1 == n {
+            break;
+        }
+        a = b + 1 - OVERLAP_TOKENS;
+    }
+    out
+}
+
 /// The passages the oracle gives a version whose embedded field holds `text` (`None`: a
-/// deletion, or no text): one passage, the whole text, with its vector; none without text or
-/// without a vector.
+/// deletion, or no text): one per window of [`oracle_windows`], with the vector of its text;
+/// none without text, or when a window has no vector (the leader proposes «no vector» then).
 pub fn expected_passages(model: &Model, text: Option<&str>) -> Vec<Passage> {
     let Some(text) = text.filter(|t| !t.is_empty()) else { return Vec::new() };
-    let Some(vector) = model.oracle(text) else { return Vec::new() };
-    let end = u32::try_from(text.len()).unwrap_or(u32::MAX);
-    vec![Passage { ordinal: 0, start: 0, end, vector }]
+    let windows = oracle_windows(text);
+    let passages: Option<Vec<Passage>> = windows
+        .iter()
+        .enumerate()
+        .map(|(i, (start, end))| {
+            let vector = model.oracle(&text[*start as usize..*end as usize])?;
+            Some(Passage { ordinal: i as u32, start: *start, end: *end, vector })
+        })
+        .collect();
+    passages.unwrap_or_default()
 }
 
 /// Whether two lists of passages are the same, vector bits included.
@@ -312,6 +358,21 @@ mod tests {
         assert_eq!(Some(p[0].vector.clone()), m.oracle("w3 lago isla"));
         assert!(expected_passages(&m, None).is_empty());
         assert!(expected_passages(&m, Some("w3")).is_empty());
+    }
+
+    #[test]
+    fn the_oracle_cuts_windows_of_sixteen_words_that_share_four() {
+        let words: Vec<String> = (0..20).map(|i| WORDS[i % WORDS.len()].to_owned()).collect();
+        let text = words.join(" ");
+        let start = |i: usize| words[..i].iter().map(|w| w.len() + 1).sum::<usize>() as u32;
+        let windows = oracle_windows(&text);
+        assert_eq!(windows, vec![(0, start(16)), (start(12), text.len() as u32)]);
+        assert_eq!(oracle_windows("w1 rio"), vec![(0, 6)]);
+        assert_eq!(oracle_windows("  rio  lago"), vec![(0, 11)]);
+        let m = Model::new(1, 4);
+        let p = expected_passages(&m, Some(&text));
+        assert_eq!(p.len(), 2);
+        assert_eq!(Some(p[1].vector.clone()), m.oracle(&text[start(12) as usize..]));
     }
 
     #[test]
