@@ -1285,6 +1285,53 @@ impl ServerBackend {
     }
 }
 
+/// `$rerank` with a rerank model of the tenant's provider (026 FR-078, FR-086, FR-088, `contracts/rerank.md`).
+impl ServerBackend {
+    /// The scores the provider of `config` gives the texts of `ask`: the tenant's `embedTokensPerSecond` checked
+    /// before and the tokens the answers declare counted after, the request within the provider's `timeoutMillis` and
+    /// the operation's `maxTimeMS`, and an `embeddingModelUse` line in the audit for the texts that leave.
+    fn provider_rerank(
+        &mut self,
+        tenant: u32,
+        config: &teseladb_meta::embedding_providers::ProviderConfig,
+        ask: &teseladb_exec::pipeline::rerank::RerankAsk<'_>,
+    ) -> Result<Vec<f64>, CommandError> {
+        use teseladb_auth::audit_param::{ModelUseSource, embedding_model_use};
+        let rings = self.h.routes.provider_keys();
+        crate::embed_providers::take_for(self, rings.as_ref(), config)?;
+        let keys = rings.as_ref().map(|r| &r.keys);
+        let rate =
+            self.routes().tenants().get(&tenant).map_or(0, |s| s.limits.embed_tokens_per_second);
+        let routes = self.routes().clone();
+        let limiter = routes.limiter();
+        if limiter.embed_query(tenant, rate, limiter.now()).is_err() {
+            let name = routes.tenant_name(tenant).unwrap_or_else(|| tenant.to_string());
+            return Err(crate::tenant_limits::embed_refusal(&name, rate));
+        }
+        let mut deadline = Duration::from_millis(u64::from(config.timeout_ms));
+        if let Some(m) = self.max_until {
+            deadline = deadline.min(m.saturating_duration_since(Instant::now()));
+        }
+        let line = embedding_model_use(
+            ModelUseSource::RerankStage,
+            ask.model,
+            Some(&config.name),
+            ask.texts.len(),
+        );
+        self.audit_event(teseladb_auth::audit::AuditType::EmbeddingModelUse, line);
+        let provider = crate::embed_provider::ProviderAsk {
+            tenant,
+            config,
+            model: ask.model,
+            dimensions: 1,
+            mode: teseladb_embed::provider::Mode::Query,
+        };
+        let got = crate::embed_provider::rerank(keys, &provider, ask.query, ask.texts, deadline)?;
+        limiter.embed_spend(tenant, rate, got.tokens, limiter.now());
+        Ok(got.scores)
+    }
+}
+
 /// The reads of documents as the node stores them: the trait's methods hand the commands their
 /// BSON (003 FR-021), cut from the table of offsets each stored document carries.
 impl ServerBackend {
@@ -2553,6 +2600,12 @@ impl Backend for ServerBackend {
         // The pairs of a cross encoder of the catalog go to this node's inference threads, within the operation's
         // `maxTimeMS` and the tenant's `embedTokensPerSecond` (026 FR-086, FR-088).
         let view = self.embed_models()?;
+        let reranks = |p: &&teseladb_meta::embedding_providers::ProviderConfig| {
+            p.rerank_models.iter().any(|m| m == ask.model)
+        };
+        if let Some(config) = view.providers.with_model(tenant, ask.model).filter(reranks) {
+            return self.provider_rerank(tenant, config, ask);
+        }
         let entry = crate::embed_rerank::catalog_entry(&view.models, ask.model)?;
         let model = crate::embed_rerank::held(entry)?;
         let pool = crate::inference_pool::node_pool().ok_or_else(|| {
