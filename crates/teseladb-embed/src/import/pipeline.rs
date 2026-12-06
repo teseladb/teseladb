@@ -179,7 +179,8 @@ pub fn import_onnx<'a>(
             origin: &origin,
         },
     );
-    let table = tensors(&weights, &names, &shapes, vocabulary, &vocabulary_shape);
+    let table =
+        tensors(&weights, &names, &shapes, tokenizer.tensors(), vocabulary, &vocabulary_shape);
     let file = write_model(&descriptor, &section, &table).map_err(ImportError::Write)?;
     let inputs = iface.inputs();
     let check = ModelInterface {

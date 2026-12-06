@@ -9,8 +9,12 @@
 //! `graph` runs the
 //! graph of operators of the file between the native input and output steps of `contracts/encoder.md`: its tensors
 //! are the vocabulary and the weights of the graph, named `graph/…` and referenced by index from the graph section,
-//! and its parameters are those of `contracts/encoder.md`. Adding an executor is adding a variant here with its code.
+//! and its parameters are those of `contracts/encoder.md`. It carries its whole tokenizer too: the tensors and
+//! settings of a static model's for WordPiece and Unigram, the merges, added tokens and settings of a BPE tokenizer,
+//! which only `graph` runs, and for any of them the special tokens, the pair template, the truncation and the padding.
+//! Adding an executor is adding a variant here with its code.
 
+use crate::tokenizer::graph_settings::PairTemplate;
 use crate::tokenizer::settings::ascii_mask;
 use crate::weights::descriptor::{Descriptor, Kind, Level, ParamValue, TokenizerKind};
 use crate::weights::format::DType;
@@ -65,6 +69,43 @@ pub const PARAM_TOKENIZER_MAX_WORD_CHARS: &str = "tokenizer.maxWordChars";
 pub const PARAM_TOKENIZER_SPACED_ASCII: &str = "tokenizer.spacedAscii";
 /// Unigram: fold each run of white space into one space and strip the ends (1) or not (0).
 pub const PARAM_TOKENIZER_COLLAPSE_WHITESPACE: &str = "tokenizer.collapseWhitespace";
+/// BPE: the pieces are the bytes of the text written as characters (1) or its characters (0).
+pub const PARAM_TOKENIZER_BYTE_LEVEL: &str = "tokenizer.byteLevel";
+/// BPE: a space is put before the text (1) or not (0).
+pub const PARAM_TOKENIZER_ADD_PREFIX_SPACE: &str = "tokenizer.addPrefixSpace";
+/// BPE: the prefix of a piece that continues a word, empty without one.
+pub const PARAM_TOKENIZER_CONTINUING_SUBWORD_PREFIX: &str = "tokenizer.continuingSubwordPrefix";
+/// BPE: a word that is a piece of the vocabulary is that piece without merging (1), or is always merged (0).
+pub const PARAM_TOKENIZER_IGNORE_MERGES: &str = "tokenizer.ignoreMerges";
+/// BPE: the expression that splits the text into words before the merges, one of [`SPLIT_PATTERNS`], empty for
+/// none.
+pub const PARAM_TOKENIZER_SPLIT_PATTERN: &str = "tokenizer.splitPattern";
+/// Graph: the id of the special token before a text, [`NO_TOKEN`] without one.
+pub const PARAM_TOKENIZER_CLS_ID: &str = "tokenizer.clsId";
+/// Graph: the id of the special token after a text, [`NO_TOKEN`] without one.
+pub const PARAM_TOKENIZER_SEP_ID: &str = "tokenizer.sepId";
+/// Graph: the id of the padding token.
+pub const PARAM_TOKENIZER_PAD_ID: &str = "tokenizer.padId";
+/// Graph: the template of a pair of texts (`crate::tokenizer::graph_settings::PairTemplate`).
+pub const PARAM_TOKENIZER_PAIR_TEMPLATE: &str = "tokenizer.pairTemplate";
+/// Graph: the truncation of the original's tokenizer in tokens, 0 without one.
+pub const PARAM_TOKENIZER_MAX_TOKENS: &str = "tokenizer.maxTokens";
+/// Graph: the side the padding goes on, [`PADDING_RIGHT`] or [`PADDING_LEFT`].
+pub const PARAM_TOKENIZER_PADDING_SIDE: &str = "tokenizer.paddingSide";
+
+/// The value of `tokenizer.clsId` and `tokenizer.sepId` of a tokenizer without that special token: no id of a
+/// vocabulary of the limits is this large.
+pub const NO_TOKEN: u64 = u32::MAX as u64;
+/// Padding after the ids.
+pub const PADDING_RIGHT: &str = "right";
+/// Padding before the ids.
+pub const PADDING_LEFT: &str = "left";
+/// The split of a text into words this binary runs before the BPE merges, by its expression as the original writes
+/// it: letters with their case and marks and an English contraction, runs of up to three digits, punctuation with a
+/// space before it and line breaks after it, and white space.
+pub const SPLIT_LETTERS_DIGITS_PUNCTUATION: &str = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+/// The splits before the merges this binary runs; the empty text is no split.
+pub const SPLIT_PATTERNS: [&str; 2] = ["", SPLIT_LETTERS_DIGITS_PUNCTUATION];
 
 /// The score of a cross encoder as the graph gives it.
 pub const ACTIVATION_IDENTITY: &str = "identity";
@@ -83,6 +124,8 @@ pub const TENSOR_UNIGRAM_SCORES: &str = "unigram_scores";
 pub const TENSOR_CHARSMAP: &str = "charsmap";
 /// The added tokens of the tokenizer, each with its id and its flags; empty without any.
 pub const TENSOR_ADDED_TOKENS: &str = "added_tokens";
+/// The merges of a BPE tokenizer in their order of priority: a u32 count, then the ids of the two pieces of each.
+pub const TENSOR_BPE_MERGES: &str = "bpe_merges";
 /// Prefix of the names of the weights of a graph.
 pub const GRAPH_WEIGHT_PREFIX: &str = "graph/";
 
@@ -122,7 +165,27 @@ const UNIGRAM_TENSORS: &[TensorSpec] = &[
     ADDED_TOKENS,
 ];
 
+const BPE_TENSORS: &[TensorSpec] =
+    &[TensorSpec { name: TENSOR_BPE_MERGES, dtype: DType::U8, rank: 1 }, ADDED_TOKENS];
+
 const STATIC_PARAMETERS: &[&str] = &[PARAM_SCALE];
+
+const BPE_PARAMETERS: &[&str] = &[
+    PARAM_TOKENIZER_BYTE_LEVEL,
+    PARAM_TOKENIZER_ADD_PREFIX_SPACE,
+    PARAM_TOKENIZER_CONTINUING_SUBWORD_PREFIX,
+    PARAM_TOKENIZER_IGNORE_MERGES,
+    PARAM_TOKENIZER_SPLIT_PATTERN,
+];
+/// The special tokens, the truncation and the padding every tokenizer of a graph model has.
+const GRAPH_TOKENIZER_PARAMETERS: &[&str] = &[
+    PARAM_TOKENIZER_CLS_ID,
+    PARAM_TOKENIZER_SEP_ID,
+    PARAM_TOKENIZER_PAD_ID,
+    PARAM_TOKENIZER_PAIR_TEMPLATE,
+    PARAM_TOKENIZER_MAX_TOKENS,
+    PARAM_TOKENIZER_PADDING_SIDE,
+];
 
 /// The settings every tokenizer of a static model has.
 const TOKENIZER_PARAMETERS: [&str; 3] =
@@ -225,27 +288,39 @@ impl Executor {
         }
     }
 
-    /// The tensors of a tokenizer of `kind` in a file of this executor, beside [`Executor::tensors`]: a static model
-    /// carries what its tokenizer needs to cut like the original, a graph model none.
+    /// The tensors of a tokenizer of `kind` in a file of this executor, beside [`Executor::tensors`]: what the
+    /// tokenizer needs to cut like the original, the same for WordPiece and Unigram in both executors, and the merges
+    /// and added tokens of a BPE tokenizer, which only `graph` runs.
     #[must_use]
     pub const fn tokenizer_tensors(self, kind: TokenizerKind) -> &'static [TensorSpec] {
         match (self, kind) {
-            (Executor::Static, TokenizerKind::WordPiece) => WORDPIECE_TENSORS,
-            (Executor::Static, TokenizerKind::Unigram) => UNIGRAM_TENSORS,
-            (Executor::Static, TokenizerKind::Bpe) | (Executor::Graph, _) => &[],
+            (_, TokenizerKind::WordPiece) => WORDPIECE_TENSORS,
+            (_, TokenizerKind::Unigram) => UNIGRAM_TENSORS,
+            (Executor::Graph, TokenizerKind::Bpe) => BPE_TENSORS,
+            (Executor::Static, TokenizerKind::Bpe) => &[],
         }
     }
 
     /// The settings of `architecture` of a tokenizer of `kind` in a file of this executor, beside
-    /// [`Executor::parameters`].
+    /// [`Executor::parameters`]: those of its kind and, in a `graph` file, its special tokens, truncation and padding.
     #[must_use]
     pub fn tokenizer_parameters(self, kind: TokenizerKind) -> Vec<&'static str> {
-        let own: &[&str] = match (self, kind) {
-            (Executor::Static, TokenizerKind::WordPiece) => WORDPIECE_PARAMETERS,
-            (Executor::Static, TokenizerKind::Unigram) => UNIGRAM_PARAMETERS,
-            (Executor::Static, TokenizerKind::Bpe) | (Executor::Graph, _) => return Vec::new(),
+        let own: Vec<&str> = match kind {
+            TokenizerKind::WordPiece => {
+                TOKENIZER_PARAMETERS.iter().chain(WORDPIECE_PARAMETERS).copied().collect()
+            }
+            TokenizerKind::Unigram => {
+                TOKENIZER_PARAMETERS.iter().chain(UNIGRAM_PARAMETERS).copied().collect()
+            }
+            TokenizerKind::Bpe if self == Executor::Graph => BPE_PARAMETERS.to_vec(),
+            TokenizerKind::Bpe => return Vec::new(),
         };
-        TOKENIZER_PARAMETERS.iter().chain(own).copied().collect()
+        match self {
+            Executor::Static => own,
+            Executor::Graph => {
+                own.into_iter().chain(GRAPH_TOKENIZER_PARAMETERS.iter().copied()).collect()
+            }
+        }
     }
 
     /// Whether this executor runs a tokenizer of `kind`.
@@ -349,6 +424,7 @@ impl Executor {
                 if required_uint(d, PARAM_MEMORY_BYTES)? == 0 {
                     return Err(ModelFileError::InvalidParameter(PARAM_MEMORY_BYTES));
                 }
+                check_graph_tokenizer(d)?;
             }
         }
         Ok(())
@@ -419,6 +495,62 @@ fn check_static_shapes(d: &Descriptor<'_>, tensors: &[Entry<'_>]) -> Result<(), 
         return Err(ModelFileError::InvalidParameter(PARAM_TOKENIZER_UNKNOWN_ID));
     }
     Ok(())
+}
+
+/// The scalar settings of a graph model's tokenizer: those of its kind, as a static model's for WordPiece and
+/// Unigram, and its special tokens, truncation and padding.
+fn check_graph_tokenizer(d: &Descriptor<'_>) -> Result<(), ModelFileError> {
+    match d.tokenizer {
+        TokenizerKind::WordPiece | TokenizerKind::Unigram => check_static_tokenizer(d)?,
+        TokenizerKind::Bpe => {
+            for key in [
+                PARAM_TOKENIZER_BYTE_LEVEL,
+                PARAM_TOKENIZER_ADD_PREFIX_SPACE,
+                PARAM_TOKENIZER_IGNORE_MERGES,
+            ] {
+                required_flag(d, key)?;
+            }
+            required(d, PARAM_TOKENIZER_CONTINUING_SUBWORD_PREFIX)?.as_text().ok_or(
+                ModelFileError::InvalidParameter(PARAM_TOKENIZER_CONTINUING_SUBWORD_PREFIX),
+            )?;
+            split_pattern(d)?;
+        }
+    }
+    for key in [PARAM_TOKENIZER_CLS_ID, PARAM_TOKENIZER_SEP_ID] {
+        if required_uint(d, key)? > NO_TOKEN {
+            return Err(ModelFileError::InvalidParameter(key));
+        }
+    }
+    if required_uint(d, PARAM_TOKENIZER_PAD_ID)? >= NO_TOKEN {
+        return Err(ModelFileError::InvalidParameter(PARAM_TOKENIZER_PAD_ID));
+    }
+    let template = required(d, PARAM_TOKENIZER_PAIR_TEMPLATE)?
+        .as_text()
+        .ok_or(ModelFileError::InvalidParameter(PARAM_TOKENIZER_PAIR_TEMPLATE))?;
+    PairTemplate::parse(template)
+        .ok_or(ModelFileError::InvalidParameter(PARAM_TOKENIZER_PAIR_TEMPLATE))?;
+    if required_uint(d, PARAM_TOKENIZER_MAX_TOKENS)? > u64::from(u32::MAX) {
+        return Err(ModelFileError::InvalidParameter(PARAM_TOKENIZER_MAX_TOKENS));
+    }
+    let side = required(d, PARAM_TOKENIZER_PADDING_SIDE)?.as_text();
+    if !matches!(side, Some(PADDING_RIGHT | PADDING_LEFT)) {
+        return Err(ModelFileError::InvalidParameter(PARAM_TOKENIZER_PADDING_SIDE));
+    }
+    Ok(())
+}
+
+/// The text of `tokenizer.splitPattern`, checked: one of [`SPLIT_PATTERNS`].
+///
+/// # Errors
+///
+/// [`ModelFileError::MissingParameter`] or [`ModelFileError::InvalidParameter`].
+pub fn split_pattern<'a>(d: &Descriptor<'a>) -> Result<&'a str, ModelFileError> {
+    let invalid = || ModelFileError::InvalidParameter(PARAM_TOKENIZER_SPLIT_PATTERN);
+    let text = required(d, PARAM_TOKENIZER_SPLIT_PATTERN)?.as_text().ok_or_else(invalid)?;
+    if !SPLIT_PATTERNS.contains(&text) {
+        return Err(invalid());
+    }
+    Ok(text)
 }
 
 /// The scalar settings of a static model's tokenizer (`contracts/model-catalog.md`, «Tensores de cada ejecutor»):

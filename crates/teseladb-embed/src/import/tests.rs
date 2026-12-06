@@ -3,6 +3,7 @@
 //! the inference that replaces a declared shape it contradicts, the expansion of functions, the quantization and the
 //! memory bound the descriptor declares. The rejections of the contract's table are in [`rejections`].
 
+mod graph_tokenizer;
 mod onnx;
 mod rejections;
 mod static_import;
@@ -23,13 +24,17 @@ use self::onnx::{D, FLOAT, INT64, attr_int, attr_ints, floats, ints, node, value
 use super::halfs::{bf16_to_f32, f16_to_f32};
 use super::{ImportError, ImportOptions, ImportTokenizer, Imported, Quantize, Step, import_onnx};
 use crate::executor::{
-    GRAPH_NAME, GRAPH_OPERATOR_SET, PARAM_ATTENTION_MASK, PARAM_INPUT_IDS, PARAM_MEMORY_BYTES,
-    PARAM_OPERATOR_SET, PARAM_OUTPUT, PARAM_PADDING_TOKEN, PARAM_SCORE_ACTIVATION,
-    PARAM_TOKEN_TYPE_IDS, TENSOR_VOCABULARY,
+    GRAPH_NAME, GRAPH_OPERATOR_SET, GRAPH_WEIGHT_PREFIX, PADDING_RIGHT, PARAM_ATTENTION_MASK,
+    PARAM_INPUT_IDS, PARAM_MEMORY_BYTES, PARAM_OPERATOR_SET, PARAM_OUTPUT, PARAM_PADDING_TOKEN,
+    PARAM_SCORE_ACTIVATION, PARAM_TOKEN_TYPE_IDS, TENSOR_ADDED_TOKENS, TENSOR_VOCABULARY,
 };
+use crate::tokenizer::graph_settings::{GraphTokenizerSettings, ModelSettings, PostSettings};
+use crate::tokenizer::normalize::BertNormalizer;
+use crate::tokenizer::settings::{Common, TokenizerSettings};
 use crate::weights::descriptor::{Kind, Level, ParamValue, Pooling, TokenizerKind};
 use crate::weights::format::DType;
 use crate::weights::model_file::ModelFile;
+use crate::weights::model_writer::TensorData;
 
 /// Tokens of the vocabulary of the test tokenizer.
 pub(super) const VOCABULARY: i64 = 100;
@@ -70,6 +75,43 @@ impl ImportTokenizer for TestTokenizer {
         ids.push(2);
         ids.truncate(max_tokens);
         ids
+    }
+
+    fn settings(&self) -> GraphTokenizerSettings<'_> {
+        test_settings()
+    }
+
+    fn tensors(&self) -> Vec<TensorData<'_>> {
+        vec![TensorData {
+            name: TENSOR_ADDED_TOKENS,
+            dtype: DType::U8,
+            shape: &NO_ADDED_SHAPE,
+            bytes: &NO_ADDED,
+        }]
+    }
+}
+
+/// An empty list of added tokens: its count, 0.
+const NO_ADDED: [u8; 4] = [0; 4];
+const NO_ADDED_SHAPE: [u64; 1] = [NO_ADDED.len() as u64];
+
+/// The settings of the test tokenizer: a WordPiece one between a start and an end token.
+pub(super) fn test_settings() -> GraphTokenizerSettings<'static> {
+    GraphTokenizerSettings {
+        model: ModelSettings::Static(TokenizerSettings::WordPiece {
+            common: Common { unknown_id: 3, chars_per_token: 0, drop_unknown: false },
+            normalizer: BertNormalizer::BERT,
+            continuation_prefix: "##",
+            max_word_chars: 100,
+        }),
+        post: PostSettings {
+            cls_id: Some(1),
+            sep_id: Some(2),
+            pad_id: 0,
+            pair_template: "CLS A SEP B:1 SEP:1",
+            max_tokens: 0,
+            padding_side: PADDING_RIGHT,
+        },
     }
 }
 
@@ -128,7 +170,7 @@ fn read_back(file: &ModelFile<'_>) -> (Model, Vec<Weight<'static>>) {
     let weights: Vec<Weight<'static>> = file
         .tensors()
         .iter()
-        .filter(|t| t.name() != TENSOR_VOCABULARY)
+        .filter(|t| t.name().starts_with(GRAPH_WEIGHT_PREFIX))
         .map(|t| Weight {
             name: t.name().to_string(),
             dtype: data_type(t.dtype()),
@@ -206,7 +248,7 @@ fn without_quantization_the_graph_keeps_its_types_and_skips_step_seven() {
     let graph: Vec<DType> = file
         .tensors()
         .iter()
-        .filter(|t| t.name() != TENSOR_VOCABULARY)
+        .filter(|t| t.name().starts_with(GRAPH_WEIGHT_PREFIX))
         .map(|t| t.dtype())
         .collect();
     assert!(graph.contains(&DType::F32));

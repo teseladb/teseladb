@@ -9,6 +9,7 @@ use crate::executor::{
 };
 use crate::static_model;
 use crate::tokenizer::added::{AddedTokenEntry, FLAG_NORMALIZED, FLAG_SPECIAL, encode};
+use crate::tokenizer::graph_settings::{GraphTokenizerSettings, ModelSettings, PostSettings};
 use crate::tokenizer::settings::Common;
 use crate::tokenizer::stream::Scratch;
 use crate::tokenizer::tests::{Data, charsmap_blob, load};
@@ -343,19 +344,47 @@ fn a_graph_model_is_not_a_static_one() {
         (PARAM_MEMORY_BYTES, ParamValue::UInt(4096)),
     ];
     let parts = small_parts();
+    let tokenizer = GraphTokenizerSettings {
+        model: ModelSettings::Static(TokenizerSettings::WordPiece {
+            common: Common { unknown_id: 1, chars_per_token: 0, drop_unknown: false },
+            normalizer: BertNormalizer::BERT,
+            continuation_prefix: "##",
+            max_word_chars: 100,
+        }),
+        post: PostSettings {
+            cls_id: None,
+            sep_id: None,
+            pad_id: 0,
+            pair_template: "A B",
+            max_tokens: 0,
+            padding_side: executor::PADDING_RIGHT,
+        },
+    };
+    let mut architecture: Vec<Parameter<'_>> =
+        params.iter().map(|&(key, value)| Parameter { key, value }).collect();
+    architecture.extend(tokenizer.parameters());
     let d = Descriptor {
         level: Level::Encoder,
         executor: executor::GRAPH_NAME,
-        architecture: params.iter().map(|&(key, value)| Parameter { key, value }).collect(),
+        architecture,
         matryoshka_dimensions: vec![],
+        tokenizer: TokenizerKind::WordPiece,
         ..descriptor(&parts)
     };
-    let vocab = [TensorData {
-        name: executor::TENSOR_VOCABULARY,
-        dtype: DType::U8,
-        shape: &[4],
-        bytes: b"wxyz",
-    }];
+    let vocab = [
+        TensorData {
+            name: executor::TENSOR_VOCABULARY,
+            dtype: DType::U8,
+            shape: &[4],
+            bytes: b"wxyz",
+        },
+        TensorData {
+            name: executor::TENSOR_ADDED_TOKENS,
+            dtype: DType::U8,
+            shape: &[4],
+            bytes: &[0; 4],
+        },
+    ];
     let file = write_model(&d, b"graph", &vocab).unwrap();
     assert_eq!(
         StaticModelFile::read(&file).unwrap_err(),
