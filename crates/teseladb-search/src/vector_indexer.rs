@@ -848,8 +848,20 @@ impl VectorIndexer {
     pub fn search_in(
         &self,
         query: &VectorQuery,
+        span: (&[u8], &[u8]),
+        accept: &dyn Fn(&[u8]) -> bool,
+    ) -> Result<Vec<Found>, SearchError> {
+        self.search_reached(query, span, accept, &mut None)
+    }
+
+    /// [`VectorIndexer::search_in`], with the keys of every document among the candidates put in
+    /// `reached` when it is given (026 FR-075).
+    fn search_reached(
+        &self,
+        query: &VectorQuery,
         (start, end): (&[u8], &[u8]),
         accept: &dyn Fn(&[u8]) -> bool,
+        reached: &mut Option<std::collections::BTreeSet<Vec<u8>>>,
     ) -> Result<Vec<Found>, SearchError> {
         let (_, similarity, quantization) = query.check(&self.definition)?;
         let (similarity, _) = space(&similarity, quantization.as_deref());
@@ -891,6 +903,9 @@ impl VectorIndexer {
                 }
                 false => candidates_by_document(graph, query, by_passage, keep),
             };
+            if let Some(reached) = reached.as_mut() {
+                reached.extend(hits.iter().filter_map(|h| stored(h.doc)).map(|(k, _)| k.clone()));
+            }
             let candidates: Vec<Candidate<&Vec<u8>, (Owner, &Stored)>> = hits
                 .iter()
                 .filter_map(|h| {
@@ -981,3 +996,4 @@ fn id_order(a: &Document, b: &Document) -> std::cmp::Ordering {
 mod held;
 #[cfg(test)]
 pub(crate) mod tests;
+mod trace;

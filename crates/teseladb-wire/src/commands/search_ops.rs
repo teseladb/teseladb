@@ -1908,6 +1908,32 @@ pub fn explained_embedding<B: Backend + ?Sized>(
     Ok(Some(shown))
 }
 
+/// What `explain` shows as `vectorTracing` for `$vectorSearch` `spec` on `ns` (026 FR-075): one
+/// document per `_id` of `explainOptions.traceDocumentIds`, from the search run again as the query
+/// runs it (its text embedded again). `None` without ids, or when the query finds no index.
+pub fn explained_trace<B: Backend + ?Sized>(
+    backend: &mut B,
+    shared: &Shared,
+    ns: &Namespace,
+    spec: &Document,
+) -> Result<Option<Value>, CommandError> {
+    let mut query = VectorQuery::parse(spec).map_err(|e| query_error(e.0))?;
+    if query.trace_ids.is_empty() {
+        return Ok(None);
+    }
+    let Some((coll, _, entry)) = vector_index(backend, ns, &query)? else { return Ok(None) };
+    if let Some(text) = &query.text {
+        let field = text_field(&entry, &query)?;
+        query.vector = embed_text(backend, &entry, &field, text)?.vector;
+    }
+    let traced = with_index(backend, shared, ns, &coll, &entry, &[], |ix, _| match ix {
+        Segments::Vector(ix) => ix.trace(&query),
+        Segments::Search(_) => Err(vector_search::not_vector(&query.path)),
+    })?;
+    let traced = traced.map_err(|e: SearchError| query_error(e.0))?;
+    Ok(Some(Value::Array(traced.into_iter().map(Value::Document).collect())))
+}
+
 /// The documents found, with their score as metadata `name` and their sequence token.
 fn scored(found: Vec<Found>, name: &str) -> Vec<Scored> {
     found

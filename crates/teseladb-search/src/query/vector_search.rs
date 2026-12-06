@@ -61,10 +61,69 @@ pub struct VectorQuery {
     /// `returnStoredSource`: the documents come back as the index's `storedSource` keeps them
     /// (026 FR-076).
     pub return_stored_source: bool,
+    /// `explainOptions.traceDocumentIds`: the `_id` values `explain` traces (026 FR-075).
+    pub trace_ids: Vec<Value>,
+    /// `searchNodePreference.key`, accepted and without effect (DV-124).
+    pub node_preference: Option<String>,
 }
 
 /// The option of `$vectorSearch` that returns what the index keeps (026 FR-076).
 pub const RETURN_STORED_SOURCE: &str = "returnStoredSource";
+/// The options `explain` reads (026 FR-075).
+pub const EXPLAIN_OPTIONS: &str = "explainOptions";
+/// The documents `explain` traces.
+pub const TRACE_DOCUMENT_IDS: &str = "traceDocumentIds";
+/// Which search node answers; every node of TeselaDB answers alike (DV-124).
+pub const SEARCH_NODE_PREFERENCE: &str = "searchNodePreference";
+/// Why a traced document did not come back: the prefilter left it out.
+pub const DROP_FILTER: &str = "FILTER";
+/// It was scored, past `limit`.
+pub const DROP_LIMIT: &str = "LIMIT";
+/// The search did not reach it among its candidates.
+pub const DROP_NOT_CANDIDATE: &str = "NOT_CANDIDATE";
+/// It has no vector the index takes at the path.
+pub const DROP_NO_VECTOR: &str = "NO_VECTOR";
+/// The index has no document with that `_id`.
+pub const DROP_NOT_FOUND: &str = "NOT_FOUND";
+
+/// `explainOptions.traceDocumentIds` of `spec`: the `_id` values to trace, in the order given.
+fn trace_ids(spec: &Document) -> Result<Vec<Value>, SearchError> {
+    let options = match spec.get(EXPLAIN_OPTIONS) {
+        None => return Ok(Vec::new()),
+        Some(Value::Document(d)) => d,
+        Some(_) => return Err(shape(EXPLAIN_OPTIONS, "must be a document")),
+    };
+    if let Some((k, _)) = options.iter().find(|(k, _)| *k != TRACE_DOCUMENT_IDS) {
+        return Err(SearchError(format!("\"{EXPLAIN_OPTIONS}\" unrecognized field \"{k}\"")));
+    }
+    match options.get(TRACE_DOCUMENT_IDS) {
+        None => Ok(Vec::new()),
+        Some(Value::Array(ids)) => Ok(ids.clone()),
+        Some(_) => {
+            Err(shape(&format!("{EXPLAIN_OPTIONS}.{TRACE_DOCUMENT_IDS}"), "must be an array"))
+        }
+    }
+}
+
+/// `searchNodePreference.key` of `spec`, read and kept: every node of TeselaDB answers alike.
+fn node_preference(spec: &Document) -> Result<Option<String>, SearchError> {
+    let pref = match spec.get(SEARCH_NODE_PREFERENCE) {
+        None => return Ok(None),
+        Some(Value::Document(d)) => d,
+        Some(_) => return Err(shape(SEARCH_NODE_PREFERENCE, "must be a document")),
+    };
+    if let Some((k, _)) = pref.iter().find(|(k, _)| *k != "key") {
+        return Err(SearchError(format!(
+            "\"{SEARCH_NODE_PREFERENCE}\" unrecognized field \"{k}\""
+        )));
+    }
+    let at = format!("{SEARCH_NODE_PREFERENCE}.key");
+    match pref.get("key") {
+        None => Err(shape(&at, "is required")),
+        Some(Value::String(k)) => Ok(Some(k.clone())),
+        Some(_) => Err(shape(&at, "must be a string")),
+    }
+}
 
 /// The text of a query that the coordinator embeds with the model of the index's field (026
 /// FR-038, FR-039), and the model the query names, if it names one.
@@ -395,8 +454,11 @@ impl VectorQuery {
             Some(Value::Boolean(b)) => *b,
             Some(_) => return Err(shape(RETURN_STORED_SOURCE, "must be a boolean")),
         };
+        let (trace_ids, node_preference) = (trace_ids(spec)?, node_preference(spec)?);
         Ok(VectorQuery {
             return_stored_source,
+            trace_ids,
+            node_preference,
             index,
             path,
             exact,

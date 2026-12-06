@@ -133,6 +133,60 @@ fn return_stored_source_of_an_index_on_a_view_is_the_view_document() {
     assert_eq!(batch(&r), want, "{r:?}");
 }
 
+/// `explain` of `aggregate` on `c` with `stage` first, at `verbosity`.
+fn explain(m: &mut Mem, stage: Document, verbosity: &str) -> Document {
+    let aggregate = Document::new()
+        .with("aggregate", "c")
+        .with("pipeline", arr(vec![Document::new().with("$vectorSearch", stage)]))
+        .with("cursor", Document::new());
+    let r = m.run(DB, Document::new().with("explain", aggregate).with("verbosity", verbosity));
+    assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
+    r
+}
+
+/// The value of `name` anywhere in `r`.
+fn find(r: &Value, name: &str) -> Option<Value> {
+    match r {
+        Value::Document(d) => {
+            d.get(name).cloned().or_else(|| d.iter().find_map(|(_, v)| find(v, name)))
+        }
+        Value::Array(items) => items.iter().find_map(|v| find(v, name)),
+        _ => None,
+    }
+}
+
+#[test]
+fn explain_traces_the_documents_it_is_asked_for() {
+    let mut m = node(plain_docs(), Document::new().with("fields", arr(vec![vector_field()])));
+    let ids = Value::Array(vec![1.into(), 4.into(), 99.into()]);
+    let stage = search(|d| d.with("explainOptions", Document::new().with("traceDocumentIds", ids)));
+    let r = explain(&mut m, stage.clone(), "executionStats");
+    let Some(Value::Array(trace)) = find(&Value::Document(r.clone()), "vectorTracing") else {
+        panic!("no vectorTracing: {r:?}")
+    };
+    let of = |i: usize, k: &str| match &trace[i] {
+        Value::Document(d) => d.get(k).cloned(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(of(0, "documentId"), Some(Value::Int32(1)));
+    assert_eq!(of(0, "returned"), Some(Value::Boolean(true)));
+    assert_eq!(of(0, "rank"), Some(Value::Int32(1)));
+    assert_eq!(of(1, "dropReason"), Some(Value::from("LIMIT")));
+    assert_eq!(of(2, "dropReason"), Some(Value::from("NOT_FOUND")));
+    // `queryPlanner` runs nothing and traces nothing.
+    let planned = explain(&mut m, stage, "queryPlanner");
+    assert!(find(&Value::Document(planned), "vectorTracing").is_none());
+}
+
+#[test]
+fn search_node_preference_is_accepted_and_changes_nothing() {
+    let mut m = node(plain_docs(), Document::new().with("fields", arr(vec![vector_field()])));
+    let plain = batch(&aggregate(&mut m, search(|d| d)));
+    let pref = Document::new().with("key", "node-b");
+    let with = batch(&aggregate(&mut m, search(|d| d.with("searchNodePreference", pref))));
+    assert_eq!(with, plain);
+}
+
 #[test]
 fn return_stored_source_on_an_index_without_it_is_refused() {
     let mut m = node(plain_docs(), Document::new().with("fields", arr(vec![vector_field()])));

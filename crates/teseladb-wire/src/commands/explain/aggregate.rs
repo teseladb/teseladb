@@ -388,6 +388,14 @@ pub(super) fn aggregate<B: Backend + ?Sized>(
                 if let Some(shown) = shown {
                     d.push("embedding", shown);
                 }
+                // The documents `explainOptions.traceDocumentIds` names, run (026 FR-075).
+                let traced = match run {
+                    true => search_ops::explained_trace(&mut *ctx.backend, ctx.shared, ns, &spec)?,
+                    false => None,
+                };
+                if let Some(traced) = traced {
+                    d.push("vectorTracing", traced);
+                }
             }
             if run {
                 let before = upto.clone();
