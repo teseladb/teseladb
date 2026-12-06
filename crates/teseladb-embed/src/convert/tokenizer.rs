@@ -27,11 +27,13 @@ use crate::tokenizer::added::{
     AddedTokenEntry, AddedTokenError, AddedTokens, FLAG_LSTRIP, FLAG_NORMALIZED, FLAG_RSTRIP,
     FLAG_SINGLE_WORD, FLAG_SPECIAL, encode,
 };
-use crate::tokenizer::max_length::median_piece_chars;
-use crate::tokenizer::normalize::BertNormalizer;
-use crate::tokenizer::settings::{Common, TokenizerSettings};
-use crate::tokenizer::stream::METASPACE;
-use crate::tokenizer::vocab::{VocabError, build};
+use crate::tokenizer::max_length::{Limits, median_piece_chars};
+use crate::tokenizer::normalize::{BertNormalizer, Charsmap, MetaspaceNormalizer};
+use crate::tokenizer::settings::{Common, TokenizerSettings, ascii_mask};
+use crate::tokenizer::stream::{METASPACE, Pipeline, Tokenizer};
+use crate::tokenizer::unigram::{Scores, Unigram};
+use crate::tokenizer::vocab::{Vocab, VocabError, build};
+use crate::tokenizer::wordpiece::WordPiece;
 use crate::weights::format::DType;
 use crate::weights::model_writer::TensorData;
 
@@ -160,15 +162,25 @@ impl ConvertedTokenizer {
                 return Err(unsupported(part));
             }
         }
-        let model = field(&root, "model")?;
+        ConvertedTokenizer::from_parts(&root, cap)
+    }
+
+    /// Converts the normalizer, the pre-tokenizer, the model and the added tokens of a `tokenizer.json` already read,
+    /// run with `cap`. Its truncation, padding and post-processor are for whoever calls it to read.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenizerJsonError`]: the first part that is missing, of another type or not run the same way.
+    pub fn from_parts(root: &Value, cap: Cap) -> Result<ConvertedTokenizer, TokenizerJsonError> {
+        let model = field(root, "model")?;
         let (entries, unknown_id, kind) = match text(model, "type")? {
-            "WordPiece" => wordpiece(&root, model)?,
-            "Unigram" => unigram(&root, model)?,
+            "WordPiece" => wordpiece(root, model)?,
+            "Unigram" => unigram(root, model)?,
             other => return Err(unsupported(format!("the model {other}"))),
         };
         let keys: Vec<(&[u8], u32)> = entries.iter().map(|(p, i)| (p.as_bytes(), *i)).collect();
         let vocabulary = build(&keys).map_err(TokenizerJsonError::Vocab)?;
-        let added = added_tokens(&root)?;
+        let added = added_tokens(root)?;
         let added_tokens = encode(&added);
         AddedTokens::from_bytes(&added_tokens).map_err(TokenizerJsonError::AddedTokens)?;
         if added.iter().any(|t| t.id as usize >= entries.len()) {
@@ -268,6 +280,70 @@ impl ConvertedTokenizer {
             });
         }
         out
+    }
+
+    /// The vocabulary already indexed, as the model file carries it.
+    #[must_use]
+    pub fn vocabulary(&self) -> &[u8] {
+        &self.vocabulary
+    }
+
+    /// The added tokens, each with its id.
+    ///
+    /// # Errors
+    ///
+    /// None for a converted tokenizer: its list was read back when it was converted.
+    pub fn added_tokens(&self) -> Result<AddedTokens<'_>, TokenizerJsonError> {
+        AddedTokens::from_bytes(&self.added_tokens).map_err(TokenizerJsonError::AddedTokens)
+    }
+
+    /// The tokenizer over the converted parts, with `limits` as its caps.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenizerJsonError::Unsupported`] for a Unigram tokenizer without a cut in characters, which the node cannot
+    /// bound, and the error of a reader of the parts, which a converted tokenizer does not give.
+    pub fn tokenizer(&self, limits: Limits) -> Result<Tokenizer<'_>, TokenizerJsonError> {
+        let vocab = Vocab::from_bytes(&self.vocabulary).map_err(TokenizerJsonError::Vocab)?;
+        let pipeline = match &self.kind {
+            Kind::WordPiece { normalizer, prefix, max_word_chars } => Pipeline::WordPiece {
+                normalizer: *normalizer,
+                model: WordPiece {
+                    vocab,
+                    unk_id: self.common.unknown_id,
+                    prefix: prefix.as_bytes(),
+                    max_input_chars_per_word: *max_word_chars as usize,
+                },
+            },
+            Kind::Unigram { scores, charsmap, spaced_ascii, collapse_whitespace } => {
+                let scores = Scores::from_bytes(scores).map_err(|e| unsupported(e.to_string()))?;
+                let charsmap = if charsmap.is_empty() {
+                    None
+                } else {
+                    Some(Charsmap::from_bytes(charsmap).map_err(|e| unsupported(e.to_string()))?)
+                };
+                let spaced_ascii = ascii_mask(spaced_ascii).ok_or_else(|| {
+                    unsupported(format!("the spaced characters {spaced_ascii:?}"))
+                })?;
+                let min_score = scores.min();
+                Pipeline::Unigram {
+                    normalizer: MetaspaceNormalizer {
+                        charsmap,
+                        spaced_ascii,
+                        collapse_whitespace: *collapse_whitespace,
+                    },
+                    model: Unigram::with_min_score(
+                        vocab,
+                        scores,
+                        self.common.unknown_id,
+                        min_score,
+                    )
+                    .map_err(|e| unsupported(e.to_string()))?,
+                }
+            }
+        };
+        Tokenizer::new(pipeline, self.added_tokens()?, limits)
+            .map_err(|e| unsupported(e.to_string()))
     }
 }
 

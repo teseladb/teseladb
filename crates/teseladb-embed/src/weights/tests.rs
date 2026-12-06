@@ -569,6 +569,28 @@ fn rejects_dimensions_out_of_range_and_a_wrong_matryoshka_list() {
 }
 
 #[test]
+fn a_sparse_model_has_the_vocabulary_limit_and_a_dense_one_the_dimension_limit() {
+    // A sparse model gives one weight per term: its dimensions are its vocabulary.
+    for dimensions in [30_522, 300_000] {
+        let mut raw = Raw::graph_model();
+        raw.desc.kind = Kind::Sparse.code();
+        raw.desc.dimensions = dimensions;
+        let file = raw.build();
+        assert_eq!(ModelFile::parse(&file).unwrap().descriptor().dimensions, dimensions);
+    }
+    let mut raw = Raw::graph_model();
+    raw.desc.kind = Kind::Sparse.code();
+    raw.desc.dimensions = 300_001;
+    assert!(matches!(reject_raw(&raw), ModelFileError::DimensionsOutOfRange(300_001)));
+    for kind in [Kind::Embedding, Kind::CrossEncoder] {
+        let mut raw = Raw::graph_model();
+        raw.desc.kind = kind.code();
+        raw.desc.dimensions = 4097;
+        assert!(matches!(reject_raw(&raw), ModelFileError::DimensionsOutOfRange(4097)));
+    }
+}
+
+#[test]
 fn rejects_a_max_length_out_of_the_executors_range() {
     let mut raw = Raw::static_model();
     raw.desc.max_tokens = 0;

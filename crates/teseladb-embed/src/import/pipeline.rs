@@ -42,11 +42,11 @@ use super::descriptor::{
 use super::graph_edit::{compact_weights, infer_types, keep_output};
 use super::selftest::self_test;
 use super::{ImportError, ImportOptions, ImportTokenizer, Quantize, halfs, scope};
-use crate::weights::format::DIGEST_LEN;
+use crate::weights::format::{DIGEST_LEN, MAX_GRAPH_VOCABULARY};
 use crate::weights::model_writer::write_model;
 
 /// Largest vocabulary of a model of level 2 (`contracts/encoder.md`, «Límites de un modelo»).
-pub const MAX_VOCABULARY: u64 = 300_000;
+pub const MAX_VOCABULARY: u64 = MAX_GRAPH_VOCABULARY as u64;
 
 /// A step of the pipeline, in the order the importer runs them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,7 +250,7 @@ fn out_of_scope(e: SchemaError) -> ImportError {
 }
 
 /// The origin the descriptor gives a model of one's own: the SHA-256 of the file it was imported from.
-fn origin_of(bytes: &[u8]) -> String {
+pub(crate) fn origin_of(bytes: &[u8]) -> String {
     let digest = teseladb_hash::sha256(bytes);
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     format!("sha256:{hex}")

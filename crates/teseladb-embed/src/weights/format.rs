@@ -30,6 +30,9 @@ pub const MAX_TENSORS: u32 = 100_000;
 pub const MAX_RANK: usize = 8;
 /// Most dimensions of the output of a model (`contracts/model-catalog.md`, «Límites»).
 pub const MAX_DIMENSIONS: u32 = 4096;
+/// Most terms of the vocabulary of a graph model (`contracts/encoder.md`, «Límites»). A sparse model gives one weight
+/// per term, so its dimensions are its vocabulary and this is their limit (`data-model.md` §1).
+pub const MAX_GRAPH_VOCABULARY: u32 = 300_000;
 /// Longest tensor name, in bytes.
 pub const MAX_TENSOR_NAME_LEN: usize = 1024;
 

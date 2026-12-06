@@ -16,8 +16,7 @@ use teseladb_infer::tensor::{DataType, JobMemory, Tensor, TensorShape};
 
 use super::descriptor::{Interface, output_rank};
 use super::{ImportError, ImportOptions, ImportTokenizer};
-use crate::weights::descriptor::Kind;
-use crate::weights::format::MAX_DIMENSIONS;
+use crate::weights::descriptor::{Kind, dimension_limit};
 
 /// The texts of the run: several scripts, punctuation, digits and a symbol outside the basic plane.
 pub const SELF_TEST_TEXTS: [&str; 6] = [
@@ -105,10 +104,11 @@ pub fn self_test(
         dimension = Some(last);
     }
     let dimension = dimension.unwrap_or(0);
-    u32::try_from(dimension).ok().filter(|&d| d <= MAX_DIMENSIONS).ok_or(ImportError::Limit {
+    let limit = dimension_limit(options.kind);
+    u32::try_from(dimension).ok().filter(|&d| d <= limit).ok_or(ImportError::Limit {
         what: "the last dimension of the output",
         value: dimension as u64,
-        limit: u64::from(MAX_DIMENSIONS),
+        limit: u64::from(limit),
     })
 }
 
