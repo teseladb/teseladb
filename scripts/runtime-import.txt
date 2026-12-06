@@ -135,6 +135,7 @@ crates/teseladb-infer/src/optimize/transpose/tests/arg_softmax.rs
 crates/teseladb-infer/src/optimize/transpose/tests/broadcast.rs
 crates/teseladb-infer/src/optimize/transpose/tests/by_hand.rs
 crates/teseladb-infer/src/optimize/transpose/tests/cancel.rs
+crates/teseladb-infer/src/optimize/transpose/tests/graph_files.rs
 crates/teseladb-infer/src/optimize/transpose/tests/quantize.rs
 crates/teseladb-infer/src/optimize/transpose/tests/reduce.rs
 crates/teseladb-infer/src/optimize/transpose/tests/reshape.rs

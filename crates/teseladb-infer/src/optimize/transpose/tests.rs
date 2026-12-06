@@ -22,6 +22,7 @@ mod arg_softmax;
 mod broadcast;
 mod by_hand;
 mod cancel;
+mod graph_files;
 mod quantize;
 mod reduce;
 mod reshape;
