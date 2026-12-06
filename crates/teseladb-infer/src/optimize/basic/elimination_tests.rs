@@ -33,7 +33,7 @@ macro_rules! graph_file {
 }
 
 /// A graph of the original's test data, loaded and with its types inferred, as the original's `Model::Load`.
-fn load_graph(bytes: &'static [u8]) -> (Graph, Vec<Weight<'static>>) {
+pub(super) fn load_graph(bytes: &'static [u8]) -> (Graph, Vec<Weight<'static>>) {
     let loaded = load(bytes, &Limits::default(), &NoExternalFiles).expect("the model loads");
     let model = infer_model(&loaded.model, &loaded.weights).expect("the types are inferred");
     (model.graph, loaded.weights)
@@ -41,7 +41,7 @@ fn load_graph(bytes: &'static [u8]) -> (Graph, Vec<Weight<'static>>) {
 
 /// A graph of the original's test data with the types the file declares: the file declares a shape that its node
 /// does not give, which the original's inference lets through with a warning and the executor's refuses.
-fn load_declared(bytes: &'static [u8]) -> (Graph, Vec<Weight<'static>>) {
+pub(super) fn load_declared(bytes: &'static [u8]) -> (Graph, Vec<Weight<'static>>) {
     let loaded = load(bytes, &Limits::default(), &NoExternalFiles).expect("the model loads");
     (loaded.model.graph, loaded.weights)
 }
@@ -119,7 +119,7 @@ fn load_single(bytes: &'static [u8]) -> (Graph, Vec<Weight<'static>>) {
 }
 
 /// A built graph with its types inferred for the standard opset `opset`.
-fn infer(b: Builder, opset: i64) -> (Graph, Vec<Weight<'static>>) {
+pub(super) fn infer(b: Builder, opset: i64) -> (Graph, Vec<Weight<'static>>) {
     let model = Model {
         opsets: vec![Opset { domain: String::new(), version: opset }],
         graph: b.graph,
@@ -131,7 +131,7 @@ fn infer(b: Builder, opset: i64) -> (Graph, Vec<Weight<'static>>) {
 
 /// How many nodes of an operator the graph has, those of its subgraphs included, as the original's
 /// `CountOpsInGraph`.
-fn count(graph: &Graph, op: &str) -> usize {
+pub(super) fn count(graph: &Graph, op: &str) -> usize {
     graph
         .nodes
         .iter()
@@ -156,7 +156,7 @@ fn run_rule(rule: Box<dyn RewriteRule>, graph: &mut Graph, weights: &mut Vec<Wei
     run(&[&rules(rule)], graph, weights);
 }
 
-fn value_name(graph: &Graph, id: Option<u32>) -> &str {
+pub(super) fn value_name(graph: &Graph, id: Option<u32>) -> &str {
     graph.value(id.expect("a value")).map_or("", |v| v.name.as_str())
 }
 
@@ -588,7 +588,7 @@ fn pre_shape_node_elimination() {
 }
 
 /// The value a node reads at `input`, its weight and the elements of the weight.
-fn weight_read<'g>(
+pub(super) fn weight_read<'g>(
     g: &'g Graph,
     w: &[Weight<'_>],
     node: &Node,
@@ -796,7 +796,7 @@ fn constant_sharing_share_2d_float_typed_initializer() {
 }
 
 /// The names of `values` of `graph`, sorted, as the original's `GetSortedNames`.
-fn sorted_names(graph: &Graph, values: &[u32]) -> Vec<String> {
+pub(super) fn sorted_names(graph: &Graph, values: &[u32]) -> Vec<String> {
     let mut names: Vec<String> =
         values.iter().map(|&v| value_name(graph, Some(v)).to_string()).collect();
     names.sort();
