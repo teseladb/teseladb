@@ -47,6 +47,10 @@ fn main() {
                 "a_validator_set_on_one_node_holds_for_the_next_write_on_another",
                 a_validator_set_on_one_node_holds_for_the_next_write_on_another,
             ),
+            (
+                "writes_answer_at_once_while_their_ranges_change_cores_on_every_node",
+                writes_answer_at_once_while_their_ranges_change_cores_on_every_node,
+            ),
         ],
         &[("node", |a| config(a.join.clone()))],
     );
@@ -275,6 +279,128 @@ fn a_validator_set_on_one_node_holds_for_the_next_write_on_another() {
         );
     }
     drop(clients);
+    assert!(nodes.into_iter().map(NodeProc::stop).all(|s| s.success()));
+}
+
+/// The ranges of the cluster as `teseladb admin ranges` gives them on `at`: identifier and core.
+#[cfg(target_os = "linux")]
+fn range_cores(at: &str) -> Vec<(u64, u16)> {
+    let argv: Vec<String> =
+        ["admin", "--node", at, "--format", "json", "ranges"].map(str::to_owned).to_vec();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    if teseladb_server::run(&argv, &mut out, &mut err, &|| true) != 0 {
+        return Vec::new();
+    }
+    let compact: String =
+        String::from_utf8_lossy(&out).chars().filter(|c| !c.is_whitespace()).collect();
+    let digits =
+        |s: &str| s.split(|c: char| !c.is_ascii_digit()).next().and_then(|d| d.parse().ok());
+    compact
+        .split("\"_id\":")
+        .skip(1)
+        .filter_map(|chunk| {
+            let id = digits(chunk)?;
+            let core =
+                chunk.find("\"core\":").and_then(|k| digits(&chunk[k + "\"core\":".len()..]))?;
+            Some((id, u16::try_from(core).ok()?))
+        })
+        .collect()
+}
+
+/// Asks the cluster through `at` to move range `g` to `core`; whether it took the move.
+#[cfg(target_os = "linux")]
+fn relocate(at: &str, g: u64, core: u16) -> bool {
+    let (g, core) = (g.to_string(), core.to_string());
+    let argv: Vec<String> = ["admin", "--node", at, "range", "relocate", &g, "--core", &core]
+        .map(str::to_owned)
+        .to_vec();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    teseladb_server::run(&argv, &mut out, &mut err, &|| true) == 0
+}
+
+/// How long a write may take while its range changes cores: well under the 10 to 30 s seen.
+#[cfg(target_os = "linux")]
+const MOVE_WRITE: Duration = Duration::from_secs(3);
+
+/// Writes keep answering at once while their ranges change cores on every node of a cluster (007
+/// FR-011): in the drivers' runs a write proposed on a range's leader right after the range
+/// arrived on its new core went unanswered for 10 to 30 s (ranges 43 and 268), while the range
+/// cut in 50 ms a moment later.
+#[cfg(target_os = "linux")]
+fn writes_answer_at_once_while_their_ranges_change_cores_on_every_node() {
+    let opts = DevOpts { nodes: 3, cores: 2, port: 0, test_commands: false };
+    let nodes = teseladb_server::dev::start(
+        std::path::Path::new(env!("CARGO_BIN_EXE_teseladb")),
+        &opts,
+        None,
+    )
+    .unwrap();
+    changes_on_every_node(&nodes);
+    // The drivers' runs had the machine busy: the moves then take longer, and writes land in them.
+    let _load = Load::start();
+    let at = nodes[0].admin_addr().expect("an administration port").to_string();
+    let mut c = Client::new(&nodes[0]);
+    prompt(&mut c, Document::new().with("insert", "m").with("documents", docs(0..20)));
+    // Each write has a document and an index entry, as the drivers' writes of two keys.
+    prompt(&mut c, Document::new().with("createIndexes", "m").with("indexes", index("v")));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (0..6)
+        .map(|k| {
+            let stop = stop.clone();
+            let mut w = Client::new(&nodes[k % 3]);
+            std::thread::spawn(move || {
+                let mut slow = Vec::new();
+                let mut id = 1_000 + i32::try_from(k).unwrap() * 100_000;
+                while !stop.load(Ordering::Acquire) {
+                    let one =
+                        Document::new().with("insert", "m").with("documents", docs(id..id + 1));
+                    let t = Instant::now();
+                    let r = w.run("fresh", one);
+                    if !ok(&r) || t.elapsed() > MOVE_WRITE {
+                        slow.push(format!("{id} after {:?}: {r:?}", t.elapsed()));
+                    }
+                    id += 1;
+                }
+                slow
+            })
+        })
+        .collect();
+    let mut moved = 0;
+    for round in 0..12 {
+        // A collection made now is cut at its partitions, its halves born for their cores
+        // (FR-040), and moved again below while they are born: the drivers' runs saw halves moved
+        // to a core and back within 5 s, and writes and statistics wait on them for minutes.
+        let coll = format!("p{round}");
+        let rows = docs(0..30);
+        prompt(&mut c, Document::new().with("insert", coll.as_str()).with("documents", rows));
+        for (g, core) in range_cores(&at) {
+            // Group 0's own range and a range busy with a cut or a move are left alone.
+            if g > 0 && relocate(&at, g, 1 - core) {
+                moved += 1;
+            }
+        }
+        // A unique index over the new collection's documents, as the suites build right after.
+        let unique = Value::Array(vec![Value::Document(
+            Document::new()
+                .with("key", Document::new().with("v", 1))
+                .with("name", "v_1")
+                .with("unique", true),
+        )]);
+        prompt(
+            &mut c,
+            Document::new().with("createIndexes", coll.as_str()).with("indexes", unique),
+        );
+        let more = docs(30..60);
+        prompt(&mut c, Document::new().with("insert", coll.as_str()).with("documents", more));
+        // The moves of the round run while the writers write.
+        std::thread::sleep(Duration::from_secs(1 + round % 2));
+    }
+    std::thread::sleep(Duration::from_secs(5));
+    stop.store(true, Ordering::Release);
+    let slow: Vec<String> = writers.into_iter().flat_map(|w| w.join().unwrap()).collect();
+    assert!(moved > 6, "only {moved} moves taken");
+    eprintln!("{moved} moves taken");
+    assert!(slow.is_empty(), "{} slow or failed writes: {:?}", slow.len(), slow.first());
     assert!(nodes.into_iter().map(NodeProc::stop).all(|s| s.success()));
 }
 
