@@ -6,12 +6,15 @@
 //! - [`fast_gelu_fusion`], the Gelu subgraph of the hyperbolic tangent into `FastGelu`.
 //! - [`quick_gelu_fusion`], `x * Sigmoid(alpha * x)` into `QuickGelu`.
 //! - [`gelu_approximation`], `Gelu` and `BiasGelu` into `FastGelu` when the session asks for it.
+//! - [`layer_norm_fusion`], the layer normalization into `LayerNormalization` and the root mean square normalization
+//!   into `SimplifiedLayerNormalization`.
 //! - [`utils`], the helpers they share.
 
 pub mod bias_gelu_fusion;
 pub mod fast_gelu_fusion;
 pub mod gelu_approximation;
 pub mod gelu_fusion;
+pub mod layer_norm_fusion;
 pub mod quick_gelu_fusion;
 pub mod utils;
 
@@ -22,6 +25,7 @@ pub use bias_gelu_fusion::BiasGeluFusion;
 pub use fast_gelu_fusion::FastGeluFusion;
 pub use gelu_approximation::GeluApproximation;
 pub use gelu_fusion::GeluFusion;
+pub use layer_norm_fusion::{LayerNormFusion, SimplifiedLayerNormFusion};
 pub use quick_gelu_fusion::QuickGeluFusion;
 
 /// The level a transformer is registered at, as the original's `TransformerLevel`: level 1 holds the rewrites to

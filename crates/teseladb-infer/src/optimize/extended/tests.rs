@@ -13,8 +13,10 @@ use super::{
     QuickGeluFusion, SimplifiedLayerNormFusion,
 };
 use crate::model::check::{GraphLimits, check_model};
-use crate::model::{AttrValue, Graph, Model, Opset, ValueType, Weight, load};
-use crate::onnx::{Limits, MAX_STANDARD_OPSET, NoExternalFiles};
+use std::borrow::Cow;
+
+use crate::model::{AttrValue, Graph, Model, Opset, ValueType, Weight, from_onnx};
+use crate::onnx::{self, ElemType, Limits, MAX_STANDARD_OPSET, NoExternalFiles};
 use crate::optimize::basic::elimination::CommonSubexpressionElimination;
 use crate::optimize::rule::{GraphTransformer, apply_transformers};
 use crate::optimize::tests::{Builder, ty};
@@ -30,9 +32,76 @@ macro_rules! graph_file {
     };
 }
 
-/// A graph of the original's test data, loaded and with its types inferred, as the original's `Model::Load`.
+/// The element of half precision of `bits` in single precision.
+fn half_to_f32(bits: u16) -> f32 {
+    let negative = bits >> 15 == 1;
+    let exponent = (bits >> 10) & 0x1f;
+    let mantissa = u32::from(bits & 0x3ff);
+    let magnitude = match exponent {
+        0 => f32::from(u16::try_from(mantissa).unwrap_or(0)) * 2f32.powi(-24),
+        0x1f => f32::from_bits(0x7f80_0000 | (mantissa << 13)),
+        _ => f32::from_bits(((u32::from(exponent) + 112) << 23) | (mantissa << 13)),
+    };
+    if negative { -magnitude } else { magnitude }
+}
+
+/// The code of half precision in the `to` of a `Cast`.
+const FLOAT16_CODE: i64 = 10;
+
+fn single_tensor(t: &mut onnx::TensorProto<'_>) {
+    if t.elem == ElemType::Float16 {
+        let data = t
+            .data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|c| half_to_f32(u16::from_le_bytes(*c)).to_le_bytes())
+            .collect();
+        t.data = Cow::Owned(data);
+        t.elem = ElemType::Tensor(DataType::F32);
+    }
+}
+
+fn single_types(values: &mut [onnx::ValueInfo<'_>]) {
+    for v in values {
+        if let Some(t) = v.ty.as_mut()
+            && t.elem == ElemType::Float16
+        {
+            t.elem = ElemType::Tensor(DataType::F32);
+        }
+    }
+}
+
+/// The graph with its half precision turned into single precision, as the importer does before it optimizes.
+fn single_precision(g: &mut onnx::Graph<'_>) {
+    single_types(&mut g.inputs);
+    single_types(&mut g.outputs);
+    single_types(&mut g.value_info);
+    g.initializers.iter_mut().for_each(single_tensor);
+    for node in &mut g.nodes {
+        let cast = node.op_type == "Cast";
+        for a in &mut node.attributes {
+            match a.value.as_mut() {
+                Some(onnx::AttributeValue::Tensor(t)) => single_tensor(t),
+                Some(onnx::AttributeValue::Int(to))
+                    if cast && a.name == "to" && *to == FLOAT16_CODE =>
+                {
+                    *to = i64::from(DataType::F32.format_code());
+                }
+                Some(onnx::AttributeValue::Graph(sub)) => single_precision(sub),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A graph of the original's test data, loaded and with its types inferred, as the original's `Model::Load`; a graph
+/// of half precision is turned into single precision first, as the importer does before it optimizes.
 fn load_graph(bytes: &'static [u8]) -> (Graph, Vec<Weight<'static>>) {
-    let loaded = load(bytes, &Limits::default(), &NoExternalFiles).expect("the model loads");
+    let mut model =
+        onnx::read_model(bytes, &Limits::default(), &NoExternalFiles).expect("the model reads");
+    single_precision(&mut model.graph);
+    let loaded = from_onnx(model).expect("the model loads");
     let model = infer_model(&loaded.model, &loaded.weights).expect("the types are inferred");
     (model.graph, loaded.weights)
 }

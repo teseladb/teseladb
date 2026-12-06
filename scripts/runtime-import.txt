@@ -94,6 +94,7 @@ crates/teseladb-infer/src/optimize/extended/bias_gelu_fusion.rs
 crates/teseladb-infer/src/optimize/extended/fast_gelu_fusion.rs
 crates/teseladb-infer/src/optimize/extended/gelu_approximation.rs
 crates/teseladb-infer/src/optimize/extended/gelu_fusion.rs
+crates/teseladb-infer/src/optimize/extended/layer_norm_fusion.rs
 crates/teseladb-infer/src/optimize/extended/quick_gelu_fusion.rs
 crates/teseladb-infer/src/optimize/extended/tests.rs
 crates/teseladb-infer/src/optimize/extended/utils.rs
