@@ -24,14 +24,13 @@
 //! The work is split over the job's threads in stretches of [`ELEMENTS_PER_TASK`] elements, as the original splits
 //! its element-wise work over its thread pool.
 
-use std::borrow::Cow;
 use std::marker::PhantomData;
 
 use teseladb_infer::exec::{
     KernelContext, KernelDef, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
     OpKernel, Parallel,
 };
-use teseladb_infer::tensor::{DataType, Element, Tensor, TensorError};
+use teseladb_infer::tensor::{DataType, Element, Tensor};
 use teseladb_infer_math::func::{self, FuncError};
 use teseladb_infer_math::platform::FloatKernel;
 
@@ -58,15 +57,9 @@ pub trait UnaryFn: 'static {
 /// The kernel of an element-wise function.
 struct Unary<F>(PhantomData<fn() -> F>);
 
-/// The elements of a tensor: borrowed from an owned one, copied from one over borrowed bytes (a weight).
-pub(crate) fn elements<'t, E: Element>(
-    tensor: &'t Tensor<'_>,
-) -> Result<Cow<'t, [E]>, KernelError> {
-    match tensor.as_slice::<E>() {
-        Ok(values) => Ok(Cow::Borrowed(values)),
-        Err(TensorError::Borrowed) => Ok(Cow::Owned(tensor.to_vec::<E>()?)),
-        Err(e) => Err(e.into()),
-    }
+/// The elements of a tensor, read where they lie: an owned buffer or a weight over the bytes of the model file.
+pub(crate) fn elements<'t, E: Element>(tensor: &'t Tensor<'_>) -> Result<&'t [E], KernelError> {
+    Ok(tensor.as_slice::<E>()?)
 }
 
 /// Writes `f` of each element of `x` to `y`, in stretches of [`ELEMENTS_PER_TASK`] over the job's threads.
@@ -104,7 +97,7 @@ fn compute_with<I: Element + Sync, O: Element + Send>(
     let parallel = ctx.parallel();
     let x = elements::<I>(input)?;
     let y = ctx.required_output(0, *input.shape())?;
-    map(parallel, &x, y.as_mut_slice::<O>()?, f);
+    map(parallel, x, y.as_mut_slice::<O>()?, f);
     Ok(())
 }
 
@@ -142,7 +135,7 @@ impl OpKernel for Vectorized {
         let y = y.as_mut_slice::<f32>()?;
         let (f, kernel) = (self.f, self.kernel);
         if parallel.degree_of_parallelism() <= 1 || x.len() <= ELEMENTS_PER_TASK {
-            return f(kernel, &x, y).map_err(func_error);
+            return f(kernel, x, y).map_err(func_error);
         }
         let mut results: Vec<Result<(), FuncError>> =
             vec![Ok(()); x.len().div_ceil(ELEMENTS_PER_TASK)];

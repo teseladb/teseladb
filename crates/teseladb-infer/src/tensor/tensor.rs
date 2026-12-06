@@ -12,9 +12,10 @@
 //! made: their length, their alignment to the element size and, for bools, that each byte is 0 or 1. The original has
 //! no check of a bool byte; the format writes bools as 0 or 1, and the executor refuses a weight that does not.
 //!
-//! The crate has no unsafe code (FR-130), so a borrowed tensor is read element by element ([`Tensor::get`],
-//! [`Tensor::to_vec`]) or handed whole as bytes ([`Tensor::borrowed_bytes`]) to a kernel of `teseladb-infer-math`,
-//! which views them as its type. An owned tensor is a typed slice.
+//! The crate has no unsafe code (FR-130): a borrowed tensor's typed slice ([`Tensor::as_slice`]) is the view of its
+//! bytes that `teseladb-infer-math` gives ([`teseladb_infer_math::plain::view`]), read in place, so a kernel reads a
+//! weight of the file as it reads any tensor. Bytes the preparation finds not aligned are copied once into a buffer the
+//! prepared model owns. An owned tensor is a typed slice of its buffer.
 
 use std::fmt;
 
@@ -66,7 +67,8 @@ pub enum TensorError {
         /// Type of the tensor.
         actual: DataType,
     },
-    /// A typed slice asked of a tensor over borrowed bytes.
+    /// A slice to write asked of a tensor over borrowed bytes, or a typed slice of borrowed bytes the CPU cannot read in
+    /// place.
     Borrowed,
     /// An element past the end of the tensor.
     IndexOutOfRange {
@@ -98,7 +100,9 @@ impl fmt::Display for TensorError {
             TensorError::TypeMismatch { expected, actual } => {
                 write!(f, "a tensor of {actual} read as {expected}")
             }
-            TensorError::Borrowed => f.write_str("a tensor over borrowed bytes has no typed slice"),
+            TensorError::Borrowed => {
+                f.write_str("the borrowed bytes of the tensor cannot be viewed as that slice")
+            }
             TensorError::IndexOutOfRange { index, len } => {
                 write!(f, "element {index} of a tensor of {len}")
             }
@@ -382,16 +386,20 @@ impl Tensor<'_> {
         }
     }
 
-    /// The elements of an owned tensor.
+    /// The elements, read where they lie: an owned tensor's buffer, or the borrowed bytes viewed as the element type
+    /// ([`teseladb_infer_math::plain::view`]), which [`Tensor::borrowed`] checked to be aligned and whole.
     ///
     /// # Errors
     ///
-    /// [`TensorError::TypeMismatch`] for another type and [`TensorError::Borrowed`] for a tensor over borrowed bytes.
+    /// [`TensorError::TypeMismatch`] for another type, and [`TensorError::Borrowed`] for borrowed bytes the CPU cannot
+    /// read in place (a big-endian one).
     pub fn as_slice<T: Element>(&self) -> Result<&[T], TensorError> {
         self.check_type::<T>()?;
         match &self.data {
             Data::Owned(buffer) => T::view(buffer).ok_or(TensorError::Borrowed),
-            Data::Borrowed(_) => Err(TensorError::Borrowed),
+            Data::Borrowed(bytes) => {
+                teseladb_infer_math::plain::view::<T>(bytes).ok_or(TensorError::Borrowed)
+            }
         }
     }
 
@@ -399,7 +407,8 @@ impl Tensor<'_> {
     ///
     /// # Errors
     ///
-    /// As [`Tensor::as_slice`].
+    /// [`TensorError::TypeMismatch`] for another type and [`TensorError::Borrowed`] for a tensor over borrowed bytes,
+    /// which are the model file's and never written.
     pub fn as_mut_slice<T: Element>(&mut self) -> Result<&mut [T], TensorError> {
         self.check_type::<T>()?;
         match &mut self.data {

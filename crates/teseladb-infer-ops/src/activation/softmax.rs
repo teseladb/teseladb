@@ -103,7 +103,7 @@ impl RowKernel {
             return Ok(());
         }
         let (kind, kernel, width) = (self.kind, self.kernel, rows.width);
-        Self::by_rows(&rows, &x, y, |x, y| match kind {
+        Self::by_rows(&rows, x, y, |x, y| match kind {
             Kind::Hardmax => {
                 hardmax(x, y, width);
                 Ok(())

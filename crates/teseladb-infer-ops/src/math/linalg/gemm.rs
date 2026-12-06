@@ -277,8 +277,7 @@ impl OpKernel for Gemm {
         let (k, n) = if self.trans_b { (dims[1], dims[0]) } else { (dims[0], dims[1]) };
         // A weight of the file is borrowed: its elements are read, not viewed.
         let values = elements::<f32>(weight)?;
-        let b =
-            PackedB::new(transpose(self.trans_b), n, k, &values, dims[1]).map_err(gemm_error)?;
+        let b = PackedB::new(transpose(self.trans_b), n, k, values, dims[1]).map_err(gemm_error)?;
         self.packed = Some((b, *weight.shape()));
         Ok(true)
     }

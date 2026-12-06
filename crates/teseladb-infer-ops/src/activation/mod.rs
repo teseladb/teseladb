@@ -71,7 +71,7 @@ fn unary<E: Element + Sync + Send>(
     let parallel = ctx.parallel();
     let x = elements::<E>(input)?;
     let y = ctx.required_output(0, *input.shape())?;
-    map(parallel, &x, y.as_mut_slice::<E>()?, f);
+    map(parallel, x, y.as_mut_slice::<E>()?, f);
     Ok(())
 }
 
@@ -117,9 +117,9 @@ pub(crate) fn vectorized(
     let x = elements::<f32>(input)?;
     let y = ctx.required_output(0, *input.shape())?.as_mut_slice::<f32>()?;
     if parallel.degree_of_parallelism() <= 1 {
-        return f(&x, y).map_err(func_error);
+        return f(x, y).map_err(func_error);
     }
-    stretches(parallel, &x, y, ELEMENTS_PER_TASK, f).map_err(func_error)
+    stretches(parallel, x, y, ELEMENTS_PER_TASK, f).map_err(func_error)
 }
 
 /// The floats of the family, with the functions of Eigen's array expressions.

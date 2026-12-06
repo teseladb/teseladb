@@ -14,6 +14,7 @@
 //! - [`pool`], pooling.
 //! - [`func`], vectorized functions.
 //! - [`quant`], quantization and dequantization of buffers.
+//! - [`plain`], the elements of a weight read where the model file holds them.
 #![deny(unsafe_code)]
 
 pub mod conv;
@@ -21,6 +22,7 @@ pub mod func;
 pub mod gemm;
 #[cfg(test)]
 mod miri_sample;
+pub mod plain;
 pub mod platform;
 pub mod pool;
 pub mod qgemm;

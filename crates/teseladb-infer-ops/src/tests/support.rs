@@ -6,7 +6,8 @@
 //! Before the run the kernel gets each weight of the graph to reorder, as a prepared model gives it, unless the test
 //! turns that off ([`OpTester::set_pre_pack`]); the tester counts the weights it keeps, and checks that a kernel that
 //! keeps one counts its bytes and that the bound it gave beforehand covers them, and that one that keeps none gave none
-//! (026 FR-121: the memory of a prepared model and the bound the importer works out).
+//! (026 FR-121: the memory of a prepared model and the bound the importer works out). A weight reaches the kernel, to
+//! reorder and to compute, as a prepared model gives it: a tensor over the bytes of the model file, not one it owns.
 //!
 //! The comparison takes the same element type and shape and, element by element, equal integers and booleans, and
 //! floats within `atol + rtol * |expected|` (two NaN equal, an infinity only equal to itself). The default tolerances
@@ -60,6 +61,52 @@ fn registry() -> Result<&'static KernelRegistry, String> {
         .get_or_init(|| crate::cpu_kernels().map_err(|e| e.to_string()))
         .as_ref()
         .map_err(Clone::clone)
+}
+
+/// Alignment of a weight in the tester's model file: that of a page's cache line, above every element's size.
+const FILE_ALIGN: usize = 64;
+
+/// The bytes of a weight as a model file holds them: its elements little-endian, from an address aligned to
+/// [`FILE_ALIGN`].
+struct FileBytes {
+    raw: Vec<u8>,
+    start: usize,
+    len: usize,
+}
+
+impl FileBytes {
+    /// The bytes of `tensor`'s elements.
+    fn of(tensor: &Tensor<'_>) -> FileBytes {
+        fn write<T: Element>(tensor: &Tensor<'_>, out: &mut [u8]) {
+            let size = T::DATA_TYPE.size();
+            let values = tensor.to_vec::<T>().expect("elements of the weight");
+            for (value, place) in values.into_iter().zip(out.chunks_exact_mut(size)) {
+                value.write_le(place);
+            }
+        }
+        let len = tensor.size_in_bytes();
+        let mut raw = vec![0u8; len + FILE_ALIGN];
+        let start = raw.as_ptr().align_offset(FILE_ALIGN);
+        let out = &mut raw[start..start + len];
+        match tensor.dtype() {
+            DataType::Bool => write::<bool>(tensor, out),
+            DataType::I8 => write::<i8>(tensor, out),
+            DataType::U8 => write::<u8>(tensor, out),
+            DataType::I16 => write::<i16>(tensor, out),
+            DataType::U16 => write::<u16>(tensor, out),
+            DataType::I32 => write::<i32>(tensor, out),
+            DataType::U32 => write::<u32>(tensor, out),
+            DataType::I64 => write::<i64>(tensor, out),
+            DataType::U64 => write::<u64>(tensor, out),
+            DataType::F32 => write::<f32>(tensor, out),
+            DataType::F64 => write::<f64>(tensor, out),
+        }
+        FileBytes { raw, start, len }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.raw[self.start..self.start + self.len]
+    }
 }
 
 /// One input or expected output.
@@ -426,22 +473,44 @@ impl OpTester {
         let mut kernel = kernel
             .create_for(node, &graph, crate::cpu::detected_cpu())
             .map_err(|e| e.to_string())?;
+        // A weight reaches the kernel as a prepared model gives it: a tensor over the bytes of the model file.
+        let files: Vec<Option<FileBytes>> = self
+            .inputs
+            .iter()
+            .map(|t| (t.initializer && !t.missing).then(|| FileBytes::of(&t.tensor)))
+            .collect();
+        let weights: Vec<Option<Tensor<'_>>> = self
+            .inputs
+            .iter()
+            .zip(&files)
+            .map(|(t, file)| {
+                file.as_ref().map(|f| {
+                    Tensor::borrowed(t.tensor.dtype(), *t.tensor.shape(), f.bytes())
+                        .expect("a weight over the bytes of the file")
+                })
+            })
+            .collect();
         if self.pre_pack {
-            for (i, operand) in self.inputs.iter().enumerate() {
-                if !operand.initializer || operand.missing {
-                    continue;
-                }
-                let bound = kernel.pre_pack_bound(i, &operand.tensor);
+            for (i, weight) in weights.iter().enumerate() {
+                let Some(weight) = weight else { continue };
+                let bound = kernel.pre_pack_bound(i, weight);
                 let before = kernel.packed_bytes();
-                let packed = kernel.pre_pack(i, &operand.tensor).map_err(|e| e.to_string())?;
+                let packed = kernel.pre_pack(i, weight).map_err(|e| e.to_string())?;
                 check_packed_bytes(i, packed, bound, kernel.packed_bytes() - before)?;
                 if packed {
                     self.pre_packed.set(self.pre_packed.get() + 1);
                 }
             }
         }
-        let inputs: Vec<Option<&Tensor<'_>>> =
-            self.inputs.iter().map(|t| (!t.missing).then_some(&t.tensor)).collect();
+        let inputs: Vec<Option<&Tensor<'_>>> = self
+            .inputs
+            .iter()
+            .zip(&weights)
+            .map(|(t, weight)| match weight {
+                Some(weight) => Some(weight),
+                None => (!t.missing).then_some(&t.tensor),
+            })
+            .collect();
         let mut slots: Vec<KernelOutput> = self
             .outputs
             .iter()

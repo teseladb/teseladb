@@ -925,7 +925,7 @@ fn the_elements_of_a_weight_over_borrowed_bytes_are_read() {
     let bytes = [1u8, 0, 1];
     let weight = Tensor::borrowed(DataType::Bool, TensorShape::new(&[3]).expect("shape"), &bytes)
         .expect("weight");
-    assert_eq!(&*super::elements::<bool>(&weight).expect("elements"), &[true, false, true]);
+    assert_eq!(super::elements::<bool>(&weight).expect("elements"), &[true, false, true]);
     assert!(super::elements::<u8>(&weight).is_err());
 }
 
