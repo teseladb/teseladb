@@ -688,6 +688,53 @@ fn quick_gelu_fusion_current_opset_test() {
     assert_eq!(count(&g, "Sigmoid"), 0);
 }
 
+/// The original's `BuildQuickGeluGraph<T>`: `x * Sigmoid(1.702 * x)` of `dtype`.
+fn quick_gelu_of(dtype: DataType) -> (Graph, Vec<Weight<'static>>) {
+    let mut b = Builder::named("quick_gelu");
+    b.input("input", ty(dtype, &[2, 3]));
+    let alpha = if dtype == DataType::F64 {
+        1.702f64.to_le_bytes().to_vec()
+    } else {
+        1.702f32.to_le_bytes().to_vec()
+    };
+    b.weight("alpha", dtype, &[], alpha);
+    b.node("mul1", "Mul", &["input", "alpha"], &["scaled"]);
+    b.node("sigmoid", "Sigmoid", &["scaled"], &["sigmoid_out"]);
+    b.node("mul2", "Mul", &["input", "sigmoid_out"], &["output"]);
+    b.output("output");
+    infer(b, 13)
+}
+
+// QuickGeluFusionTest.CpuFloatIsFused
+#[test]
+fn quick_gelu_fusion_cpu_float_is_fused() {
+    let (mut g, mut w) = quick_gelu_of(DataType::F32);
+    run_levels(&mut g, &mut w, &[&[&QuickGeluFusion]]);
+    assert_eq!((count(&g, &contrib("QuickGelu")), count(&g, "Sigmoid")), (1, 0));
+}
+
+// QuickGeluFusionTest.CpuDoubleIsNotFused: the kernel takes single precision only.
+#[test]
+fn quick_gelu_fusion_cpu_double_is_not_fused() {
+    let (mut g, mut w) = quick_gelu_of(DataType::F64);
+    run_levels(&mut g, &mut w, &[&[&QuickGeluFusion]]);
+    assert_eq!((count(&g, &contrib("QuickGelu")), count(&g, "Sigmoid")), (0, 1));
+}
+
+// QuickGeluFusionTest.CpuNodeWithEmptyOptionalInputDoesNotCrash, with a Clip whose min is an empty input in place of
+// the original's Resize, which is out of the port.
+#[test]
+fn quick_gelu_fusion_cpu_node_with_empty_optional_input_does_not_crash() {
+    let mut b = Builder::named("clip");
+    b.input("input", ty(DataType::F32, &[1, 1, 2, 2]));
+    b.f32_weight("max", &[], &[3.0]);
+    b.node("clip", "Clip", &["input", "", "max"], &["output"]);
+    b.output("output");
+    let (mut g, mut w) = infer(b, 13);
+    run_levels(&mut g, &mut w, &[&[&QuickGeluFusion]]);
+    assert_eq!((count(&g, "Clip"), count(&g, &contrib("QuickGelu"))), (1, 0));
+}
+
 #[test]
 fn gelu_approximation_is_not_in_the_default_levels() {
     // The original's `GeluApproximation_SessionOptionConfig`: the approximation runs only when the session asks for
