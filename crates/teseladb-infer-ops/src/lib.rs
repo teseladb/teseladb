@@ -14,10 +14,12 @@
 //! - [`llm`], operators of attention and of the layers of language models.
 //! - [`quantization`], quantization and dequantization operators.
 //! - [`contrib`], operators outside the standard domain.
+//! - [`cpu`], the math kernels a kernel computes with, those of the CPU the model is prepared for.
 #![forbid(unsafe_code)]
 
 pub mod activation;
 pub mod contrib;
+pub mod cpu;
 pub mod llm;
 pub mod math;
 pub mod nn;

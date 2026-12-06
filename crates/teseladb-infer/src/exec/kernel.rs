@@ -142,6 +142,13 @@ pub trait OpKernel: Send + Sync {
         let _ = (input, weight);
         None
     }
+
+    /// The math kernels the kernel computes with, by the names the math crate gives them: that of the floating-point
+    /// products and that of the 8-bit products, each `None` for a family it does not use. A kernel that chooses one
+    /// takes it from [`KernelInfo::cpu`], so that the prepared model, the bound of its memory and its kernels agree.
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (None, None)
+    }
 }
 
 /// What a kernel is built from: its node, the graph that holds it, its definition and the CPU it runs on.

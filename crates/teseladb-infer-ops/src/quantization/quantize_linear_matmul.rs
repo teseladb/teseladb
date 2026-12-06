@@ -166,12 +166,16 @@ impl OpKernel for QLinearMatMul {
             _ => self.requantize::<u8>(&sums, y, offsets, (m, n), params),
         }
     }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.float_kernel.name()), Some(self.base.kernel.name()))
+    }
 }
 
 fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     Ok(Box::new(QLinearMatMul {
         base: MatMulIntegerBase::new(info, IN_B),
-        float_kernel: FloatKernel::detect(),
+        float_kernel: crate::cpu::float_kernel(info),
     }))
 }
 

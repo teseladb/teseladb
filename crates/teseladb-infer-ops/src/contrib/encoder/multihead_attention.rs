@@ -454,6 +454,10 @@ impl OpKernel for MultiHeadAttention {
             .copy_from_slice(&output);
         Ok(())
     }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
+    }
 }
 
 /// The kernel with `options`, which the tests set as the original's tests set its environment.
@@ -464,7 +468,7 @@ pub(super) fn create_with(
     Ok(Box::new(MultiHeadAttention {
         base: AttentionBase::new(info, false)?,
         options,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
     }))
 }
 

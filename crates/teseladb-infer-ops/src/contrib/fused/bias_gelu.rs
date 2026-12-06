@@ -131,12 +131,16 @@ impl OpKernel for BiasGelu {
             self.add_bias_gelu(input, bias, output).map_err(func_error)
         })
     }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
+    }
 }
 
-pub(super) fn create_bias_gelu(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    Ok(Box::new(BiasGelu { use_approximation: false, kernel: FloatKernel::detect() }))
+pub(super) fn create_bias_gelu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(Box::new(BiasGelu { use_approximation: false, kernel: crate::cpu::float_kernel(info) }))
 }
 
-pub(super) fn create_fast_gelu(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    Ok(Box::new(BiasGelu { use_approximation: true, kernel: FloatKernel::detect() }))
+pub(super) fn create_fast_gelu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(Box::new(BiasGelu { use_approximation: true, kernel: crate::cpu::float_kernel(info) }))
 }

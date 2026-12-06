@@ -122,8 +122,8 @@ fn create<F: UnaryFn>(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, Kerne
 /// A vectorized function of `teseladb-infer-math` from one buffer of `f32` into another of the same length.
 type VectorFn = fn(FloatKernel, &[f32], &mut [f32]) -> Result<(), FuncError>;
 
-/// The float kernel of Exp, Erf or Tanh: the vectorized function on the CPU's fastest kernel, chosen when the kernel
-/// is built, over stretches of [`ELEMENTS_PER_TASK`] on the job's threads.
+/// The float kernel of Exp, Erf or Tanh: the vectorized function on the float kernel of the CPU the model is prepared
+/// for, chosen when the kernel is built, over stretches of [`ELEMENTS_PER_TASK`] on the job's threads.
 struct Vectorized {
     f: VectorFn,
     kernel: FloatKernel,
@@ -158,23 +158,27 @@ impl OpKernel for Vectorized {
         drop(tasks);
         results.into_iter().collect::<Result<(), FuncError>>().map_err(func_error)
     }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
+    }
 }
 
-/// Builds the float kernel of `f`.
-fn create_vectorized(f: VectorFn) -> Box<dyn OpKernel> {
-    Box::new(Vectorized { f, kernel: FloatKernel::detect() })
+/// Builds the float kernel of `f` on the float kernel of the CPU of `info`.
+fn create_vectorized(info: &KernelInfo<'_>, f: VectorFn) -> Box<dyn OpKernel> {
+    Box::new(Vectorized { f, kernel: crate::cpu::float_kernel(info) })
 }
 
-fn create_exp(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    Ok(create_vectorized(func::exp))
+fn create_exp(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(create_vectorized(info, func::exp))
 }
 
-fn create_erf(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    Ok(create_vectorized(func::erf))
+fn create_erf(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(create_vectorized(info, func::erf))
 }
 
-fn create_tanh(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    Ok(create_vectorized(func::tanh))
+fn create_tanh(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(create_vectorized(info, func::tanh))
 }
 
 /// Declares an element-wise function per element type: `name<type> = |x| expression`.

@@ -353,7 +353,7 @@ fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
         num_heads: int_attr(info, "num_heads")?,
         rotary_embedding_dim: int_attr(info, "rotary_embedding_dim")?,
         interleaved: info.attr_int_or("interleaved", 0)? == 1,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
     }))
 }
 
@@ -389,6 +389,10 @@ impl OpKernel for RotaryEmbedding {
             (input.as_slice::<f32>()?, cos_cache.as_slice::<f32>()?, sin_cache.as_slice::<f32>()?);
         let y = ctx.required_output(0, *input.shape())?.as_mut_slice::<f32>()?;
         run_rotary_embedding(self.kernel, &p, x, ids, cos, sin, y, self.interleaved)
+    }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
     }
 }
 

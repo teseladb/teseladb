@@ -469,8 +469,10 @@ fn run_graph(
     let mut memory = JobMemory::new(CASE_MEMORY_BYTES);
     for node in &graph.nodes {
         let kernel = registry.find(graph, node).map_err(|e| e.to_string())?;
-        let kernel =
-            kernel.create(node, graph).map_err(|e| format!("node '{}': {e}", node.label()))?;
+        // The fastest math kernels of this CPU, those the node prepares its models for.
+        let kernel = kernel
+            .create_for(node, graph, teseladb_infer_ops::cpu::detected_cpu())
+            .map_err(|e| format!("node '{}': {e}", node.label()))?;
         let mut outputs = node
             .outputs
             .iter()

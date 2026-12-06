@@ -299,13 +299,17 @@ impl OpKernel for Attention {
         });
         Some(bytes.unwrap_or(usize::MAX))
     }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
+    }
 }
 
 fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     Ok(Box::new(Attention {
         base: AttentionBase::new(info, false)?,
         packed: None,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
     }))
 }
 

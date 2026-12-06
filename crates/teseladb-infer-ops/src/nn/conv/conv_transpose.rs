@@ -22,6 +22,7 @@ use super::columns::{Geometry, col2im, col2im_nd, gemm};
 use super::conv_attributes::signed_dims;
 use super::conv_transpose_attributes::{ConvTransposeAttributes, Prepare};
 use super::convolution::{def, shape_of};
+use crate::math::unary::elements;
 
 /// The kernel of ConvTranspose.
 struct ConvTranspose {
@@ -61,7 +62,8 @@ impl OpKernel for ConvTranspose {
     fn pre_pack(&mut self, input: usize, weight: &Tensor<'_>) -> Result<bool, KernelError> {
         let Some((k, n, group)) = self.packing(input, weight) else { return Ok(false) };
         let dims = signed_dims(weight.shape());
-        let data = weight.as_slice::<f32>()?;
+        // A weight of the file is borrowed: its elements are read, not viewed.
+        let data = elements::<f32>(weight)?;
         let per_group = n * k;
         let mut packed = vec![0.0f32; per_group * group];
         for (src, dst) in data.chunks_exact(per_group).zip(packed.chunks_exact_mut(per_group)) {
@@ -78,6 +80,10 @@ impl OpKernel for ConvTranspose {
 
     fn packed_bytes(&self) -> usize {
         self.transposed_filter.as_ref().map_or(0, |(data, _)| data.len() * size_of::<f32>())
+    }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
     }
 
     /// The transposed filter has as many values as the filter, with every kernel.
@@ -180,7 +186,7 @@ impl ConvTranspose {
 fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     Ok(Box::new(ConvTranspose {
         attrs: ConvTransposeAttributes::new(info)?,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
         transposed_filter: None,
     }))
 }

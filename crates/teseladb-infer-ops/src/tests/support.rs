@@ -422,7 +422,10 @@ impl OpTester {
         let graph = self.graph();
         let node = &graph.nodes[0];
         let kernel = registry.find(&graph, node).map_err(|e| e.to_string())?;
-        let mut kernel = kernel.create(node, &graph).map_err(|e| e.to_string())?;
+        // The node's math kernels are the fastest of this CPU, those the node prepares its models for.
+        let mut kernel = kernel
+            .create_for(node, &graph, crate::cpu::detected_cpu())
+            .map_err(|e| e.to_string())?;
         if self.pre_pack {
             for (i, operand) in self.inputs.iter().enumerate() {
                 if !operand.initializer || operand.missing {

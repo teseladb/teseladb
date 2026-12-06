@@ -46,7 +46,7 @@ pub(crate) struct MatMulIntegerBase {
 impl MatMulIntegerBase {
     pub(crate) fn new(info: &KernelInfo<'_>, b_index: usize) -> MatMulIntegerBase {
         MatMulIntegerBase {
-            kernel: QuantKernel::detect(),
+            kernel: crate::cpu::quant_kernel(info),
             a_signed: info.input_type(0) == Some(DataType::I8),
             b_index,
             packed_b: None,
@@ -208,6 +208,10 @@ impl OpKernel for MatMulInteger {
             )?;
         }
         Ok(())
+    }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (None, Some(self.base.kernel.name()))
     }
 }
 

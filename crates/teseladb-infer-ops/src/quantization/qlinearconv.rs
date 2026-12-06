@@ -351,13 +351,17 @@ impl OpKernel for QLinearConv {
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
         if self.act_signed { self.run::<i8>(ctx) } else { self.run::<u8>(ctx) }
     }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.float_kernel.name()), Some(self.kernel.name()))
+    }
 }
 
 fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     Ok(Box::new(QLinearConv {
         conv_attrs: ConvAttributes::new(info)?,
-        kernel: QuantKernel::detect(),
-        float_kernel: FloatKernel::detect(),
+        kernel: crate::cpu::quant_kernel(info),
+        float_kernel: crate::cpu::float_kernel(info),
         act_signed: info.input_type(IN_X) == Some(DataType::I8),
         packed_w: None,
     }))

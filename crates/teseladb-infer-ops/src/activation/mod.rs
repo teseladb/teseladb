@@ -353,34 +353,44 @@ impl OpKernel for ActivationKernel {
             other => Err(KernelError::Invalid(format!("{} of {other}", ctx.op_type()))),
         }
     }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
+    }
 }
 
 /// The kernel of an element-wise activation.
-pub(crate) fn boxed(activation: Activation) -> Result<Box<dyn OpKernel>, KernelError> {
-    Ok(Box::new(ActivationKernel { activation, kernel: FloatKernel::detect() }))
+pub(crate) fn boxed(
+    info: &KernelInfo<'_>,
+    activation: Activation,
+) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(Box::new(ActivationKernel { activation, kernel: crate::cpu::float_kernel(info) }))
 }
 
 fn create_celu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::Celu { alpha: info.attr_float_or("alpha", 1.0)? })
+    boxed(info, Activation::Celu { alpha: info.attr_float_or("alpha", 1.0)? })
 }
 
 fn create_elu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::Elu { alpha: info.attr_float_or("alpha", 1.0)? })
+    boxed(info, Activation::Elu { alpha: info.attr_float_or("alpha", 1.0)? })
 }
 
 fn create_hard_sigmoid(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::HardSigmoid {
-        alpha: info.attr_float_or("alpha", 0.2)?,
-        beta: info.attr_float_or("beta", 0.5)?,
-    })
+    boxed(
+        info,
+        Activation::HardSigmoid {
+            alpha: info.attr_float_or("alpha", 0.2)?,
+            beta: info.attr_float_or("beta", 0.5)?,
+        },
+    )
 }
 
 fn create_leaky_relu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::LeakyRelu { alpha: info.attr_float_or("alpha", 0.01)? })
+    boxed(info, Activation::LeakyRelu { alpha: info.attr_float_or("alpha", 0.01)? })
 }
 
-fn create_relu(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::Relu)
+fn create_relu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    boxed(info, Activation::Relu)
 }
 
 /// The defaults of Selu's attributes in the operator's schema.
@@ -388,26 +398,29 @@ const SELU_ALPHA: f32 = 1.673_263_2;
 const SELU_GAMMA: f32 = 1.050_701;
 
 fn create_selu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::Selu {
-        alpha: info.attr_float_or("alpha", SELU_ALPHA)?,
-        gamma: info.attr_float_or("gamma", SELU_GAMMA)?,
-    })
+    boxed(
+        info,
+        Activation::Selu {
+            alpha: info.attr_float_or("alpha", SELU_ALPHA)?,
+            gamma: info.attr_float_or("gamma", SELU_GAMMA)?,
+        },
+    )
 }
 
-fn create_sigmoid(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::Sigmoid)
+fn create_sigmoid(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    boxed(info, Activation::Sigmoid)
 }
 
-fn create_softplus(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::Softplus)
+fn create_softplus(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    boxed(info, Activation::Softplus)
 }
 
-fn create_softsign(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::Softsign)
+fn create_softsign(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    boxed(info, Activation::Softsign)
 }
 
 fn create_thresholded_relu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::ThresholdedRelu { alpha: info.attr_float_or("alpha", 1.0)? })
+    boxed(info, Activation::ThresholdedRelu { alpha: info.attr_float_or("alpha", 1.0)? })
 }
 
 /// The kernel of Gelu over floats: with the error function, or with its approximation by the hyperbolic tangent.
@@ -438,6 +451,10 @@ impl OpKernel for Gelu {
             Ok(())
         })
     }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
+    }
 }
 
 /// The kernel of Gelu, of the standard domain and of the original's own (`gelu.cc` registers both).
@@ -453,7 +470,7 @@ pub(crate) fn create_gelu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, Ke
             )));
         }
     };
-    Ok(Box::new(Gelu { tanh, kernel: FloatKernel::detect() }))
+    Ok(Box::new(Gelu { tanh, kernel: crate::cpu::float_kernel(info) }))
 }
 
 /// The kernel of Clip before version 11, its bounds in attributes.

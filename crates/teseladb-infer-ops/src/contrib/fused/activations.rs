@@ -19,7 +19,7 @@ const QUICK_GELU_ALPHA: f32 = 1.702;
 
 /// The functor `kind` of the node's attributes, as the original's `ElementWiseKernel` builds it.
 fn element_wise(kind: &str, info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::create(kind, &|name| info.attribute(name))?)
+    boxed(info, Activation::create(kind, &|name| info.attribute(name))?)
 }
 
 pub(super) fn create_scaled_tanh(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
@@ -55,11 +55,15 @@ impl OpKernel for QuickGelu {
             Ok(())
         })
     }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
+    }
 }
 
 pub(super) fn create_quick_gelu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     Ok(Box::new(QuickGelu {
         alpha: info.attr_float_or("alpha", QUICK_GELU_ALPHA)?,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
     }))
 }

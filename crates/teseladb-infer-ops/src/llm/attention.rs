@@ -529,7 +529,7 @@ fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
         qk_matmul_output_mode,
         scale,
         softcap: info.attr_float_or("softcap", 0.0)?,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
     }))
 }
 
@@ -611,6 +611,10 @@ impl OpKernel for Attention {
             results.present_value.as_deref(),
         )?;
         write_output(ctx, OUTPUT_QK, &shapes.output_qk, results.output_qk.as_deref())
+    }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
     }
 }
 
