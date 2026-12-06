@@ -84,6 +84,8 @@ const BATCH: usize = 8;
 const RESEND: Nanos = Nanos::from_millis(400);
 /// How often a node without the model's copy hands a range's leadership over.
 const TRANSFER_EVERY: Nanos = Nanos::from_secs(1);
+/// How long a node takes to bring the model's copy from the system collection.
+const COPY_FETCH: Nanos = Nanos::from_secs(3);
 /// The longest the encoder takes with a text.
 const MAX_EMBED_DELAY_MS: u64 = 2_000;
 /// The `maxTimeMS` of a search: past it, one whose ranges have not embedded up to its mark answers
@@ -200,6 +202,8 @@ pub struct EmbedWorkload {
     model_catalog: EmbeddingModels,
     /// When each range's leadership was last handed over by a node without the model's copy.
     transferred: BTreeMap<GroupId, Nanos>,
+    /// The nodes taking the model's copy from the system collection, since when.
+    fetching: BTreeMap<u32, Nanos>,
     /// The model of each index, the oracle's.
     models: BTreeMap<u64, Model>,
     pending: BTreeMap<(u32, ReqId), Asker>,
@@ -238,6 +242,7 @@ impl EmbedWorkload {
             nodes,
             model_catalog: model_catalog(nodes),
             transferred: BTreeMap::new(),
+            fetching: BTreeMap::new(),
             catalog: Rc::new(Catalog::new()),
             models: models.collect(),
             pending: BTreeMap::new(),
@@ -334,10 +339,17 @@ impl EmbedWorkload {
     /// The embedding leader's turn: for each range, the versions its leader's replica waits for
     /// get their orders.
     fn embed_turn(&mut self, w: &mut World) {
+        for node in 0..self.nodes {
+            let lacks = !self.model_catalog.holds_ready_copies(NodeId(u64::from(node) + 1));
+            if lacks && w.nodes[node as usize].alive {
+                self.fetch_copy(w.now(), node);
+            }
+        }
         for g in self.engine.ranges() {
             let Some(node) = self.hosted_leader(w, g) else { continue };
             // A node without the whole copy of every ready model leads no range (026 FR-014):
-            // its leadership goes to the next node.
+            // its leadership goes to the next node while it takes the copy from the system
+            // collection.
             if !self.model_catalog.holds_ready_copies(NodeId(u64::from(node) + 1)) {
                 let to = (0..self.nodes).map(|i| (node + 1 + i) % self.nodes).find(|n| {
                     *n != node
@@ -376,6 +388,22 @@ impl EmbedWorkload {
             self.engine.pump(w, node);
             w.settle(node, core);
         }
+    }
+
+    /// `node`, alive and without a whole copy of the indexes' model at `now`, takes it from the
+    /// system collection (026 FR-014): [`COPY_FETCH`] after the first turn that found it without
+    /// one, it announces the copy of the model's version.
+    fn fetch_copy(&mut self, now: Nanos, node: u32) {
+        let since = *self.fetching.entry(node).or_insert(now);
+        if now.saturating_since(since) < COPY_FETCH {
+            return;
+        }
+        let version = MODEL_VERSION;
+        let copy = ModelCopy { name: MODEL_NAME.into(), version, sha256: model_sha(version) };
+        let inference =
+            NodeInference { copies: BTreeSet::from([copy]), ..NodeInference::default() };
+        self.model_catalog.announce(NodeId(u64::from(node) + 1), inference);
+        self.fetching.remove(&node);
     }
 
     /// The orders of the versions range `g` waits for on `node`, each with its key in
@@ -616,10 +644,16 @@ fn embed_delay_ms(document: &[u8], version: Hlc) -> u64 {
     if h % 8 == 0 { (h >> 8) % MAX_EMBED_DELAY_MS } else { 0 }
 }
 
+/// The SHA-256 of the file of the model's `version`.
+fn model_sha(version: u32) -> [u8; 32] {
+    teseladb_embed::derived::digest(&version.to_be_bytes())
+}
+
 /// The catalog of models of `nodes` nodes: the indexes' model, loaded and ready, whose copy every
-/// node announced at its version but the last node, which holds another version of it.
+/// node announced at its version but the last node, which holds another version of it until it
+/// takes the right one (026 FR-014).
 fn model_catalog(nodes: u32) -> EmbeddingModels {
-    let sha = |version: u32| teseladb_embed::derived::digest(&version.to_be_bytes());
+    let sha = model_sha;
     let entry = ModelEntry {
         name: MODEL_NAME.into(),
         version: MODEL_VERSION,
@@ -770,6 +804,23 @@ mod tests {
         assert!(out.is_empty());
         assert_eq!(c.shape(2), Some(IndexShape { definition: DEFINITION, dims: 4 }));
         assert_eq!(c.shape(9), None);
+    }
+
+    /// Seed 1 with a slow encoder: the last node held another version of the model and never took
+    /// the right one, so with another node lost no range had a leader that could embed. A node
+    /// without the copy takes it from the system collection (026 FR-014).
+    #[test]
+    fn a_node_without_the_models_copy_takes_it_after_a_while() {
+        let mut wl = EmbedWorkload::new(3, 1);
+        let last = NodeId(3);
+        assert!(!wl.model_catalog.holds_ready_copies(last));
+        assert_eq!(wl.copy_version(2), MODEL_VERSION + 1);
+        let start = Nanos::from_millis(500);
+        wl.fetch_copy(start, 2);
+        assert!(!wl.model_catalog.holds_ready_copies(last), "the copy takes its time");
+        wl.fetch_copy(start + COPY_FETCH, 2);
+        assert!(wl.model_catalog.holds_ready_copies(last));
+        assert_eq!(wl.copy_version(2), MODEL_VERSION, "it embeds with the right version");
     }
 
     #[test]
