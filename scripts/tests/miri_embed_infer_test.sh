@@ -3,7 +3,7 @@
 # calls: each script builds once for every target and set of crates before its stretches and runs every stretch once,
 # never more than MIRI_PROCESSES (two by default) at a time; every crate of the script runs on the host and no call
 # names another crate; the crates with SIMD kernels also run in both x86_64 stretches, which name the Linux target the
-# gate's container has; the host stretch runs the unit tests and those outside the crates with the host's kernels,
+# gate's container has; every call has Miri's flags (isolation off, floats deterministic); the host stretch runs the unit tests and those outside the crates with the host's kernels,
 # through `--tests` and not a pattern of test names, which fails on a crate without tests/ (the operators' conformance
 # cases, in tests/ of teseladb-infer-ops, are the one pattern, in two stretches of their own split by operator, beside
 # two of the operators' unit tests, split by module); teseladb-infer runs on the host alone and in no x86_64 stretch,
@@ -31,13 +31,15 @@ check() { # <name> <0 when it holds> [<what to show when it does not>]
 }
 holds() { if "$@"; then echo 0; else echo 1; fi; }
 
-# The cargo of the test: one line for each call, with the two variables a stretch may set and its arguments. It fails
+# The cargo of the test: one line for each call, with the two variables a stretch may set and its arguments, and the
+# call's MIRIFLAGS in FAKE_RECORD.flags. It fails
 # when its arguments hold the text of FAKE_FAIL. A stretch (a call that is not a build) leaves a file in
 # FAKE_RUNNING while it lasts and records in FAKE_RECORD.running how many such files it saw.
 FAKE=$WORK/cargo
 # shellcheck disable=SC2016 # the lines are the fake's own code: they expand when it runs.
 printf '%s\n' '#!/usr/bin/env bash' \
   'echo "rustflags=${RUSTFLAGS-} target_dir=${CARGO_TARGET_DIR-} args=$*" >>"$FAKE_RECORD"' \
+  'echo "${MIRIFLAGS-}" >>"$FAKE_RECORD.flags"' \
   'if [[ " $* " != *" --no-run "* ]]; then' \
   '  mkdir -p "$FAKE_RUNNING"; touch "$FAKE_RUNNING/$$"; sleep 0.3' \
   '  running=("$FAKE_RUNNING"/*); echo "${#running[@]}" >>"$FAKE_RECORD.running"' \
@@ -66,6 +68,9 @@ for case in "miri-embed.sh|miri-embed|teseladb-embed|teseladb-embed|4" \
   calls=$(grep -c . "$record-all")
   check "$script: one call for each of its $stretches stretches after its builds (made $calls, $builds builds)" \
     "$(holds test "$calls" -eq $((stretches + builds)))"
+  flagged=$(grep -c -- '^-Zmiri-disable-isolation -Zmiri-deterministic-floats$' "$record-all.flags" || true)
+  check "$script: every call has Miri's flags, isolation off and floats deterministic ($flagged of $calls)" \
+    "$(holds test "$flagged" -eq "$calls")" "$(sort -u "$record-all.flags")"
   check "$script: the builds come first" \
     "$(holds test "$(head -"$builds" "$record-all" | grep -c -- '--no-run')" -eq "$builds")"
   oks=$(grep -c "^$label: .* OK$" <<<"$out" || true)
