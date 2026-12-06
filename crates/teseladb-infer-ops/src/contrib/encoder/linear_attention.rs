@@ -12,6 +12,7 @@
 //! by loops below; the pairs of batch and head go over the job's threads. The kernel is that of float, the one type
 //! the original registers.
 
+use teseladb_infer::exec::parallel::TensorOpCost;
 use teseladb_infer::exec::{
     KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
 };
@@ -19,8 +20,14 @@ use teseladb_infer::tensor::{DataType, Tensor, TensorShape};
 use teseladb_infer_math::gemm::{Gemm, Transpose};
 use teseladb_infer_math::platform::FloatKernel;
 
-use super::attention_cpu_base::{for_each_chunk, math_error};
+use super::attention_cpu_base::{ChunkSplit, for_each_chunk_split, math_error};
 use super::def;
+
+/// The cost of one task, a batch and head of the values (`linear_attention.cc:476-477`): about `3 · d_k · d_v`
+/// operations for each of the `L` tokens.
+pub(super) fn task_cost(seq_len: usize, d_k: usize, d_v: usize) -> TensorOpCost {
+    TensorOpCost::cycles(seq_len as f64 * (d_k * d_v) as f64 * 3.0)
+}
 
 const LINEAR_ATTENTION: &str = "LinearAttention";
 const QUERY: usize = 0;
@@ -427,10 +434,18 @@ impl OpKernel for LinearAttention {
                 task[..state_len].copy_from_slice(state);
             }
         }
-        for_each_chunk(ctx.parallel(), &mut work, width, &|task, buffer| {
-            let (s, out) = buffer.split_at_mut(state_len);
-            kernel.process_head((s, out), x, gates, d, (task / kv_num, task % kv_num))
-        })?;
+        // `linear_attention.cc:474-504`: `TryParallelFor` over the tasks at `3 · L · d_k · d_v` cycles each.
+        let split = ChunkSplit::Cost(task_cost(seq_len, d_k, d_v));
+        for_each_chunk_split(
+            ctx.parallel(),
+            (&mut work, None),
+            width,
+            &split,
+            &|task, buffer, _| {
+                let (s, out) = buffer.split_at_mut(state_len);
+                kernel.process_head((s, out), x, gates, d, (task / kv_num, task % kv_num))
+            },
+        )?;
 
         let mut output = vec![0.0f32; batch_size * seq_len * d.output_hidden];
         let mut state = vec![0.0f32; tasks * state_len];

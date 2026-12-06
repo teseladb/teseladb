@@ -73,8 +73,19 @@ pub(super) type ChunkWork<'a> =
 /// is one, the chunks split over the job's threads by `split`.
 pub(super) fn for_each_chunk_split(
     parallel: &dyn Parallel,
-    (data, extra): (&mut [f32], Option<&mut [f32]>),
+    chunks: (&mut [f32], Option<&mut [f32]>),
     width: usize,
+    split: &ChunkSplit,
+    f: &ChunkWork<'_>,
+) -> Result<(), KernelError> {
+    for_each_chunk_split_widths(parallel, chunks, (width, width), split, f)
+}
+
+/// [`for_each_chunk_split`] with chunks of `extra_width` elements in the extra output.
+pub(super) fn for_each_chunk_split_widths(
+    parallel: &dyn Parallel,
+    (data, extra): (&mut [f32], Option<&mut [f32]>),
+    (width, extra_width): (usize, usize),
     split: &ChunkSplit,
     f: &ChunkWork<'_>,
 ) -> Result<(), KernelError> {
@@ -88,7 +99,7 @@ pub(super) fn for_each_chunk_split(
     };
     let run = |first: usize, block: &mut [f32], mut extra: Option<&mut [f32]>| {
         block.chunks_mut(width).enumerate().try_for_each(|(i, c)| {
-            let e = extra.as_deref_mut().map(|e| &mut e[i * width..(i + 1) * width]);
+            let e = extra.as_deref_mut().map(|e| &mut e[i * extra_width..(i + 1) * extra_width]);
             f(first + i, c, e)
         })
     };
@@ -103,7 +114,7 @@ pub(super) fn for_each_chunk_split(
         rest = tail;
         let mut extra_block = match extra_rest.take() {
             Some(e) => {
-                let (head, tail) = e.split_at_mut(range.len() * width);
+                let (head, tail) = e.split_at_mut(range.len() * extra_width);
                 extra_rest = Some(tail);
                 Some(head)
             }

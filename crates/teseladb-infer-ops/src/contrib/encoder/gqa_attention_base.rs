@@ -18,7 +18,9 @@ use teseladb_infer_math::func::{self, FlashAttentionGqa, GqaAttentionBias, Softm
 use teseladb_infer_math::gemm::{Gemm, Transpose};
 use teseladb_infer_math::platform::FloatKernel;
 
-use super::attention_cpu_base::{ChunkSplit, for_each_chunk, for_each_chunk_split, math_error};
+use super::attention_cpu_base::{
+    ChunkSplit, for_each_chunk_split, for_each_chunk_split_widths, math_error,
+};
 use super::group_query_attention_helper::{GqaParameters, QK_OUTPUT_TYPES};
 
 /// The bytes of a float, which the original's sizes of blocks count in.
@@ -213,30 +215,47 @@ impl Run<'_> {
         &self,
         past: Option<&[f32]>,
         past_buffer: usize,
-        (new, new_offset): (&[f32], usize),
+        new: (&[f32], usize),
         present: &mut [f32],
+    ) -> Result<(), KernelError> {
+        let width = self.present_buffer * self.p.head_size;
+        if width == 0 {
+            return Ok(());
+        }
+        for (i, chunk) in present.chunks_mut(width).enumerate() {
+            self.concat_chunk(i, past, past_buffer, new, chunk)?;
+        }
+        Ok(())
+    }
+
+    /// The original's `ConcatStateChunkGQA` of key-value head `i` (batch by head) into its `chunk` of the present.
+    fn concat_chunk(
+        &self,
+        i: usize,
+        past: Option<&[f32]>,
+        past_buffer: usize,
+        (new, new_offset): (&[f32], usize),
+        chunk: &mut [f32],
     ) -> Result<(), KernelError> {
         let p = self.p;
         let (h, l) = (p.head_size, p.kv_sequence_length);
         let out_of_range =
             || invalid("GroupQueryAttention: the key-value caches are shorter than the run reads");
-        for (i, chunk) in present.chunks_mut(self.present_buffer * h).enumerate() {
-            let batch_index = i / p.kv_num_heads;
-            let past_chunk = self.past_lengths(batch_index)?.0 * h;
-            if let Some(past) = past {
-                let from = i * past_buffer * h;
-                let src = past.get(from..from + past_chunk).ok_or_else(out_of_range)?;
-                chunk.get_mut(..past_chunk).ok_or_else(out_of_range)?.copy_from_slice(src);
-            }
-            let start = if p.is_packed_qkv {
-                self.packed_batch_stride() * batch_index + new_offset + l * h * (i % p.kv_num_heads)
-            } else {
-                l * h * i
-            };
-            let src = new.get(start..start + l * h).ok_or_else(out_of_range)?;
-            let dest = chunk.get_mut(past_chunk..past_chunk + l * h).ok_or_else(out_of_range)?;
-            dest.copy_from_slice(src);
+        let batch_index = i / p.kv_num_heads;
+        let past_chunk = self.past_lengths(batch_index)?.0 * h;
+        if let Some(past) = past {
+            let from = i * past_buffer * h;
+            let src = past.get(from..from + past_chunk).ok_or_else(out_of_range)?;
+            chunk.get_mut(..past_chunk).ok_or_else(out_of_range)?.copy_from_slice(src);
         }
+        let start = if p.is_packed_qkv {
+            self.packed_batch_stride() * batch_index + new_offset + l * h * (i % p.kv_num_heads)
+        } else {
+            l * h * i
+        };
+        let src = new.get(start..start + l * h).ok_or_else(out_of_range)?;
+        let dest = chunk.get_mut(past_chunk..past_chunk + l * h).ok_or_else(out_of_range)?;
+        dest.copy_from_slice(src);
         Ok(())
     }
 }
@@ -340,8 +359,25 @@ impl GqaAttentionBase {
             (a.k.unwrap_or(&[]), a.v.unwrap_or(&[]), 0, 0)
         };
         let (past_k, past_v) = (caches.past.map(|(k, _)| k), caches.past.map(|(_, v)| v));
-        run.concat_state(past_k, past_buffer, (new_k, k_offset), caches.present_key)?;
-        run.concat_state(past_v, past_buffer, (new_v, v_offset), caches.present_value)?;
+        // `gqa_attention_base.h:1058-1111`: `TryParallelFor` over the key-value heads of every batch, each unit
+        // copying its keys and its values.
+        let past_rows = if caches.has_past { past_buffer } else { 0 };
+        let split = ChunkSplit::Cost(concat_cost(p, past_rows, run.present_buffer));
+        for_each_chunk_split(
+            parallel,
+            (caches.present_key, Some(caches.present_value)),
+            run.present_buffer * h,
+            &split,
+            &|i, key, value| {
+                run.concat_chunk(i, past_k, past_buffer, (new_k, k_offset), key)?;
+                match value {
+                    Some(value) => {
+                        run.concat_chunk(i, past_v, past_buffer, (new_v, v_offset), value)
+                    }
+                    None => Ok(()),
+                }
+            },
+        )?;
         let (present_key, present_value): (&[f32], &[f32]) =
             (caches.present_key, caches.present_value);
         if output.is_empty() {
@@ -401,13 +437,12 @@ impl GqaAttentionBase {
         };
         let batch_len = s * p.hidden_size;
         if common_past_seqlen.is_some() {
-            return for_each_chunk(parallel, output, batch_len, &|batch, out| {
-                args.run_batch(kernel, batch, out).map_err(math_error)
-            });
+            return args.run_threaded(parallel, kernel, output).map_err(math_error);
         }
-        // Batch by batch, each with its own total sequence and past, as the original's fallback.
+        // Batch by batch on the calling thread, each with its own total sequence and past and its tasks split over
+        // the threads, as the original's fallback (`gqa_attention_base.h:1232-1287`).
         let cache_len = self.kv_num_heads * run.present_buffer * h;
-        for_each_chunk(parallel, output, batch_len, &|batch, out| {
+        output.chunks_mut(batch_len).enumerate().try_for_each(|(batch, out)| {
             let total = totals[batch];
             let past = if !caches.has_past || is_prompt { 0 } else { total.saturating_sub(s) };
             let one = FlashAttentionGqa {
@@ -446,20 +481,17 @@ impl GqaAttentionBase {
         output_qk: Option<&mut [f32]>,
     ) -> Result<(), KernelError> {
         let (s, m) = (run.p.sequence_length, run.present_buffer);
-        let Some(output_qk) = output_qk else {
-            // `bert/gqa_attention_base.h:1338-1356`: `TryParallelFor` over the heads with the cost of one.
-            let split = ChunkSplit::Cost(probs_cost(s, run.p.head_size, m));
-            return for_each_chunk_split(parallel, (probs, None), s * m, &split, &|i, out, _| {
-                self.head_probs(run, a, present_key, i, out, None)
-            });
-        };
-        // With the scores written out each head has two outputs: the heads go in turn.
+        // `bert/gqa_attention_base.h:1338-1356`: `TryParallelFor` over the heads with the cost of one; with the
+        // scores written out each head also writes its `(S, T)` of them.
+        let split = ChunkSplit::Cost(probs_cost(s, run.p.head_size, m));
         let qk_len = s * run.p.total_sequence_length;
-        for (i, (out, qk)) in probs.chunks_mut(s * m).zip(output_qk.chunks_mut(qk_len)).enumerate()
-        {
-            self.head_probs(run, a, present_key, i, out, Some(qk))?;
-        }
-        Ok(())
+        for_each_chunk_split_widths(
+            parallel,
+            (probs, output_qk),
+            (s * m, qk_len),
+            &split,
+            &|i, out, qk| self.head_probs(run, a, present_key, i, out, qk),
+        )
     }
 
     /// The probabilities of head `i` (batch by head) into `out` `(S, M)`, and its scores into `qk` `(S, T)` when
@@ -654,6 +686,22 @@ pub(super) fn probs_cost(s: usize, h: usize, m: usize) -> TensorOpCost {
         compute_cycles: 2.0 * s * h * m,
         bytes_loaded: (s + m) * h * F32_BYTES + probs + key,
         bytes_stored: probs + probs + key,
+    }
+}
+
+/// The cost of copying one key-value head into the present caches before the attention by blocks
+/// (`bert/gqa_attention_base.h:1060-1064`): `L·H` cycles, the past buffer's and the new rows read, the present
+/// buffer's rows written.
+pub(super) fn concat_cost(
+    p: &GqaParameters,
+    past_rows: usize,
+    present_rows: usize,
+) -> TensorOpCost {
+    let (l, h) = (p.kv_sequence_length as f64, p.head_size as f64);
+    TensorOpCost {
+        compute_cycles: l * h,
+        bytes_loaded: (past_rows as f64 * h + l * h) * F32_BYTES,
+        bytes_stored: present_rows as f64 * h * F32_BYTES,
     }
 }
 

@@ -63,7 +63,7 @@ fn standard_registry() -> &'static KernelRegistry {
 }
 
 /// A tester of the operator set for `path`.
-fn tester_for(path: Path) -> OpTester {
+pub(super) fn tester_for(path: Path) -> OpTester {
     let mut tester =
         OpTester::with_domain(GROUP_QUERY_ATTENTION, CONTRIB_VERSION, ONNX_DOMAIN_CONTRIB);
     match path {

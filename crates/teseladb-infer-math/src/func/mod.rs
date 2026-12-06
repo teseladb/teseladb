@@ -18,6 +18,7 @@ mod cast;
 mod compute;
 mod eltwise;
 mod erf;
+mod flash_split;
 mod flashattn;
 mod flashattn_gqa;
 mod lanes;
