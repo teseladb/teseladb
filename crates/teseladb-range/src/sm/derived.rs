@@ -329,6 +329,16 @@ impl Derived {
         }
     }
 
+    /// Takes the versions, marks and builds of `loaded`, read from the LSM after a snapshot's data
+    /// came, keeping the catalog, how the host takes the vectors and what the indexer has not
+    /// taken yet.
+    pub(super) fn reload(&mut self, loaded: Derived) {
+        self.pending = loaded.pending;
+        self.retiring = loaded.retiring;
+        self.marks = loaded.marks;
+        self.backfilled = loaded.backfilled;
+    }
+
     /// Notes the versions [`Derived::pending_writes`] gave as pending.
     pub(super) fn note_pending(&mut self, version: Hlc, added: Vec<(u64, Vec<u8>, Vec<u8>)>) {
         for (index, document, _) in added {

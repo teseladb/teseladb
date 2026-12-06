@@ -219,6 +219,55 @@ fn ship(from: &mut Replica, to: &mut Replica, index: u64) {
     assert_eq!(to.run_io().ingested, vec![(id, Ok(()))]);
 }
 
+/// One search index of level 2 over every document (026 FR-065).
+struct OneIndex;
+
+impl teseladb_range::sm::EmbedCatalog for OneIndex {
+    fn shape(&self, index: u64) -> Option<teseladb_range::sm::IndexShape> {
+        (index == 1).then_some(teseladb_range::sm::IndexShape { definition: 0, dims: 2 })
+    }
+
+    fn embeds(&self, key: &[u8], _: u8, _: &[u8], out: &mut Vec<u64>) {
+        self.indexes_of(key, out);
+    }
+
+    fn indexes_of(&self, key: &[u8], out: &mut Vec<u64>) {
+        if key.starts_with(&[1]) {
+            out.push(1);
+        }
+    }
+}
+
+/// A replica restored from a snapshot waits for the derived writes of the versions the snapshot's
+/// data waits for, as the replica that served it does, and not for those it waited for before
+/// (026 FR-068, FR-069): its embedding mark is the served one's. Seed 2 of the simulator's `embed`
+/// (`default` plan) restored a replica that kept its own list and passed a version without its
+/// derived write.
+#[test]
+fn a_restored_replica_waits_for_the_derived_writes_its_snapshot_waits_for() {
+    let mut a = Replica::new();
+    let mut b = Replica::new();
+    for r in [&mut a, &mut b] {
+        r.sm.set_embed_catalog(Rc::new(OneIndex));
+    }
+    apply(&mut a.sm, 1, &counted(b"a"));
+    apply(&mut a.sm, 2, &counted(b"b"));
+    let (snap, index) = (a.sm.snapshot(), a.sm.applied_index());
+    assert_eq!(a.sm.embed_pending(1, 8).len(), 2);
+    ship(&mut a, &mut b, index);
+    let mut restored = b.sm.restore(&snap);
+    for _ in 0..MAX_ROUNDS {
+        if restored.is_ok() {
+            break;
+        }
+        b.run_io();
+        restored = b.sm.restore(&snap);
+    }
+    restored.unwrap();
+    assert_eq!(b.sm.embed_pending(1, 8), a.sm.embed_pending(1, 8));
+    assert_eq!(b.sm.embed_mark(1), a.sm.embed_mark(1));
+}
+
 /// The replica that serves a snapshot's data exports it at the newest versions: when it has
 /// applied entries past the snapshot's index, the replica that ingests it holds their versions,
 /// the range's local keys among them, with the snapshot's index as its flushed index. Restarted

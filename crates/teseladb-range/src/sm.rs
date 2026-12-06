@@ -1993,6 +1993,19 @@ impl StateMachine for RangeSm {
                 self.range.0
             )));
         }
+        // The versions waiting for their derived writes and the embedding marks are local keys of
+        // the data that came with the snapshot (026 FR-068, FR-069), not what this replica waited
+        // for before. A block they need that is not in memory is read by the core's I/O, and the
+        // restore goes again, as with data that has not arrived.
+        let embed = derived::Derived::load(&self.lsm, self.range, &mut |_| false)
+            .map_err(|e| RestoreError(format!("range {}: {e}", self.range.0)))?
+            .ok_or_else(|| {
+                RestoreError(format!(
+                    "range {}: the derived writes' local keys wait for a block",
+                    self.range.0
+                ))
+            })?;
+        self.derived.reload(embed);
         // A snapshot may bring records: the reaper reads the range again (H-040).
         self.txn_mark = applied;
         self.applied = applied;
