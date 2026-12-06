@@ -152,6 +152,10 @@ LpNormalization
 MeanVarianceNormalization
 RMSNormalization
 
+# Attention and the rotary positions of the standard domain (llm, T258).
+Attention
+RotaryEmbedding
+
 # The poolings (nn/conv, T254).
 AveragePool
 GlobalAveragePool

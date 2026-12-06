@@ -51,6 +51,8 @@ struct Operand {
     missing: bool,
     /// An output compared after sorting both its values and the expected ones (the original's `sort_output`).
     sorted: bool,
+    /// The relative and absolute tolerance of this output alone, each `None` for the test's.
+    tolerance: (Option<f64>, Option<f64>),
 }
 
 /// What a test expects of a run, as the original's `OpTester::ExpectResult`.
@@ -125,6 +127,11 @@ pub(crate) struct OpTester {
     pre_packed: Cell<usize>,
     /// Whether the shape inference sees the inputs' shapes (the original's `AddShapeToTensorData`).
     shape_to_tensor_data: bool,
+    /// The kernels the node is looked up in: those of the CPU unless a test gives its own, as the original's tests
+    /// that run a kernel with a variable of its environment set.
+    registry: Option<&'static KernelRegistry>,
+    /// The bytes of the second-level cache the runs give the kernel, 0 for none.
+    l2_cache_size: usize,
 }
 
 impl OpTester {
@@ -160,7 +167,21 @@ impl OpTester {
             pre_pack: true,
             pre_packed: Cell::new(0),
             shape_to_tensor_data: true,
+            registry: None,
+            l2_cache_size: 0,
         }
+    }
+
+    /// Gives the runs a second-level cache of `bytes`, as the program gives the size it read from its system.
+    pub(crate) fn set_l2_cache_size(&mut self, bytes: usize) -> &mut Self {
+        self.l2_cache_size = bytes;
+        self
+    }
+
+    /// Looks the node up in `registry` and not in the kernels of the CPU.
+    pub(crate) fn set_registry(&mut self, registry: &'static KernelRegistry) -> &mut Self {
+        self.registry = Some(registry);
+        self
     }
 
     /// Gives the test's tensors and the node's job `bytes` of memory each, for a test whose shapes need more than
@@ -209,7 +230,13 @@ impl OpTester {
         let shape = TensorShape::new(dims).expect("shape of the test");
         let tensor =
             Tensor::from_vec(shape, values.to_vec(), &mut self.memory).expect("tensor of the test");
-        Operand { tensor, initializer: false, missing: false, sorted: false }
+        Operand {
+            tensor,
+            initializer: false,
+            missing: false,
+            sorted: false,
+            tolerance: (None, None),
+        }
     }
 
     /// Leaves out an optional input of element type `T`, as the original's `AddOptionalInputEdge`.
@@ -249,6 +276,23 @@ impl OpTester {
     /// Adds an expected output of shape `dims`.
     pub(crate) fn add_output<T: Element>(&mut self, dims: &[usize], values: &[T]) -> &mut Self {
         let operand = self.operand(dims, values);
+        self.outputs.push(operand);
+        self
+    }
+
+    /// Adds an expected output of shape `dims` with tolerances of its own, as the original's
+    /// `AddOutput(name, dims, values, sort_output = false, rel_error, abs_error)`: a tolerance of 0 leaves that kind at
+    /// the test's.
+    pub(crate) fn add_output_with_tolerance<T: Element>(
+        &mut self,
+        dims: &[usize],
+        values: &[T],
+        rel_error: f64,
+        abs_error: f64,
+    ) -> &mut Self {
+        let own = |v: f64| (v != 0.0).then_some(v);
+        let operand =
+            Operand { tolerance: (own(rel_error), own(abs_error)), ..self.operand(dims, values) };
         self.outputs.push(operand);
         self
     }
@@ -351,7 +395,10 @@ impl OpTester {
 
     /// Runs the node and gives its outputs, or the reason it does not run; a left-out output is `None`.
     fn produced(&mut self) -> Result<Vec<Option<Tensor<'static>>>, String> {
-        let registry = registry()?;
+        let registry = match self.registry {
+            Some(registry) => registry,
+            None => registry()?,
+        };
         let graph = self.graph();
         let node = &graph.nodes[0];
         let kernel = registry.find(&graph, node).map_err(|e| e.to_string())?;
@@ -376,7 +423,8 @@ impl OpTester {
             })
             .collect();
         let mut memory = JobMemory::new(self.memory_limit);
-        let mut ctx = KernelContext::new(node, &inputs, &mut slots, &mut memory, &self.parallel);
+        let mut ctx = KernelContext::new(node, &inputs, &mut slots, &mut memory, &self.parallel)
+            .with_l2_cache_size(self.l2_cache_size);
         kernel.compute(&mut ctx).map_err(|e| e.to_string())?;
         slots
             .iter_mut()
@@ -397,20 +445,29 @@ impl OpTester {
 
     /// Runs the node and fails unless every output it produces is the expected one.
     pub(crate) fn run(&mut self) {
+        self.run_and_fetch();
+    }
+
+    /// Runs the node as [`OpTester::run`] does and gives the outputs it produced, as the original's `Run` followed
+    /// by `GetFetches`; a left-out output is `None`.
+    pub(crate) fn run_and_fetch(&mut self) -> Vec<Option<Tensor<'static>>> {
         let label = format!("{} at opset {}", self.op_type, self.version);
         let got = self.produced().unwrap_or_else(|e| panic!("{label}: {e}"));
         assert_eq!(got.len(), self.outputs.len(), "{label}: number of outputs");
         for (i, (have, want)) in got.iter().zip(&self.outputs).enumerate() {
             let Some(have) = have else { continue };
+            let rtol = want.tolerance.0.unwrap_or(self.rtol);
+            let atol = want.tolerance.1.unwrap_or(self.atol);
             let result = if want.sorted {
-                compare_sorted(&want.tensor, have, self.rtol, self.atol)
+                compare_sorted(&want.tensor, have, rtol, atol)
             } else {
-                compare(&want.tensor, have, self.rtol, self.atol)
+                compare(&want.tensor, have, rtol, atol)
             };
             if let Err(e) = result {
                 panic!("{label}: output {i}: {e}");
             }
         }
+        got
     }
 
     /// Runs the node as the original's `Run(expect_result, expected_failure)`.
