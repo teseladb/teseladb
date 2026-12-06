@@ -2240,6 +2240,10 @@ impl Backend for ServerBackend {
         self.h.routes.holds_data_in(start, end)
     }
 
+    fn data_nodes_in(&mut self, start: &[u8], end: &[u8]) -> Vec<u64> {
+        self.h.routes.data_nodes_in(start, end).into_iter().map(|n| n.0).collect()
+    }
+
     fn range_changes(
         &mut self,
         start: &[u8],

@@ -410,6 +410,8 @@ pub struct SearchIndexes {
     /// The mark each index's segments applied every write up to when last given back: what a SQL statement under
     /// `vector_read_at = 'indexed'` reads at (026 FR-043).
     embedded: BTreeMap<[u8; 12], Hlc>,
+    /// The definition version of each index this node told Group 0 it built over an older one (026 FR-033).
+    reported: BTreeMap<[u8; 12], u32>,
 }
 
 /// An estimate of the bytes `built`'s segments take: those of a `vectorSearch` index too (026 T138), whose documents
@@ -492,6 +494,16 @@ impl SearchIndexes {
     /// Whether a builder fills new indexes outside the commands.
     pub fn has_builder(&self) -> bool {
         self.background
+    }
+
+    /// Whether this node told Group 0 that it built version `version` of index `id` (026 FR-033).
+    pub fn reported(&self, id: &[u8; 12], version: u32) -> bool {
+        self.reported.get(id) == Some(&version)
+    }
+
+    /// This node told Group 0 that it built version `version` of index `id`.
+    pub fn note_reported(&mut self, id: [u8; 12], version: u32) {
+        self.reported.insert(id, version);
     }
 
     /// The mark the segments of index `id` on this node applied every write up to when an operation last gave them

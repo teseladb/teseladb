@@ -4,7 +4,9 @@
 //!
 //! 026 T095 (FR-033): a change of `model`, `numDimensions` or `quantization` builds the new index while the old one
 //! answers, a query's text embedding with the model and dimensions of the segments it reads, replaces it at the end,
-//! and only then lets go of the pin of the model before, which cannot be dropped until then.
+//! and only then lets go of the pin of the model before, which cannot be dropped until then. On three nodes the pin
+//! goes only once every node that serves the index built the new definition: a node that finishes late keeps the
+//! model before (`contracts/model-catalog.md`, «Modelo que fija un índice»).
 
 #[cfg(target_os = "linux")]
 #[path = "common/mod.rs"]
@@ -23,7 +25,7 @@ use std::time::Duration;
 use common::{Client, until};
 #[cfg(target_os = "linux")]
 use embed::{
-    MEMORY, MODEL, ROWS, found, insert, listed, load, load_of, passages_embedded, static_file,
+    MEMORY, MODEL, ROWS, found, insert, listed, listing, load, load_of, passages_embedded, static_file,
     static_file_of, status,
 };
 #[cfg(target_os = "linux")]
@@ -48,6 +50,10 @@ fn main() {
             (
                 "a_new_model_dimensions_or_quantization_builds_while_the_old_answers",
                 a_new_model_dimensions_or_quantization_builds_while_the_old_answers,
+            ),
+            (
+                "the_model_before_stays_pinned_until_every_node_built_the_new_definition",
+                the_model_before_stays_pinned_until_every_node_built_the_new_definition,
             ),
         ],
         &[("one", node)],
@@ -273,10 +279,11 @@ fn latest_field(l: &Document) -> Document {
     }
 }
 
-/// Whether index `ix` is `READY` with the definition `want` (model, dimensions, quantization).
+/// Whether index `ix` is `READY` with the definition `want` (model, dimensions, quantization); `false` on a node that
+/// does not list it yet, one that has just started or joined.
 #[cfg(target_os = "linux")]
 fn ready_with(c: &mut Client, want: &Document) -> bool {
-    let l = listed(c, "ix");
+    let Some(l) = listing(c, "ix") else { return false };
     let f = latest_field(&l);
     let same = ["model", "numDimensions", "quantization"].iter().all(|k| f.get(k) == want.get(k));
     status(&l) == "READY" && same
@@ -387,4 +394,91 @@ fn a_new_model_dimensions_or_quantization_builds_while_the_old_answers() {
     let r = drop_model(&mut c, OTHER);
     assert_eq!(code(&r), Some(EMBEDDING_MODEL_IN_USE.code), "the index still uses it: {r:?}");
     assert!(n.stop().success());
+}
+
+/// How long the model before is checked to stay pinned while the third node is down.
+#[cfg(target_os = "linux")]
+const KEPT: Duration = Duration::from_secs(3);
+
+#[cfg(target_os = "linux")]
+fn the_model_before_stays_pinned_until_every_node_built_the_new_definition() {
+    let (d1, d2, d3) = (
+        common::DataDir::new("embed-redefine-r1"),
+        common::DataDir::new("embed-redefine-r2"),
+        common::DataDir::new("embed-redefine-r3"),
+    );
+    let n1 = start_self("one", &[], Some(&d1.0), &[]);
+    assert!(n1.wait_ready(common::READY));
+    let seed = [n1.peer_addr().to_string()];
+    let n2 = start_self("one", &seed, Some(&d2.0), &[]);
+    assert!(n2.wait_ready(common::READY));
+    let mut n3 = start_self("one", &seed, Some(&d3.0), &[]);
+    assert!(n3.wait_ready(common::READY));
+    let mut c1 = Client::new(&n1);
+    let mut c2 = Client::new(&n2);
+    load(&mut c1, &static_file());
+    let swapped = [ROWS[0], ROWS[3], ROWS[2], ROWS[1], ROWS[4]];
+    load_of(&mut c1, OTHER, &static_file_of(OTHER, &swapped));
+    insert(&mut c1, embed::texts());
+    let spec = Document::new()
+        .with("name", "ix")
+        .with("type", "vectorSearch")
+        .with("definition", defined(MODEL, 4, "float"));
+    let r = c1.run(
+        "db",
+        Document::new()
+            .with("createSearchIndexes", "c")
+            .with("indexes", Value::Array(vec![Value::Document(spec)])),
+    );
+    assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
+    let first = defined(MODEL, 4, "float");
+    let Some(Value::Array(fields)) = first.get("fields") else { panic!() };
+    let Some(Value::Document(first)) = fields.first() else { panic!() };
+    // Every node holds the collection and serves the index.
+    {
+        let mut c3 = Client::new(&n3);
+        until("the index READY on the three nodes", || {
+            [&mut c1, &mut c2, &mut c3].into_iter().all(|c| ready_with(c, first)).then_some(())
+        });
+    }
+
+    // The third node goes down: the first two build the new definition, and the model before stays pinned because
+    // the third has not built it yet.
+    n3.terminate();
+    let to_other = defined(OTHER, 4, "float");
+    let r = c1.run(
+        "db",
+        Document::new()
+            .with("updateSearchIndex", "c")
+            .with("name", "ix")
+            .with("definition", to_other.clone()),
+    );
+    assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
+    let Some(Value::Array(fields)) = to_other.get("fields") else { panic!() };
+    let Some(Value::Document(want)) = fields.first() else { panic!() };
+    until("the new definition READY on the two live nodes", || {
+        (ready_with(&mut c1, want) && ready_with(&mut c2, want)).then_some(())
+    });
+    let end = std::time::Instant::now() + KEPT;
+    while std::time::Instant::now() < end {
+        let r = drop_model(&mut c1, MODEL);
+        assert_eq!(
+            code(&r),
+            Some(EMBEDDING_MODEL_IN_USE.code),
+            "the model before let go while a node that serves the index has not built the new definition: {r:?}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // Back, the third node builds the new definition and the pin of the model before goes.
+    n3.restart().unwrap();
+    assert!(n3.wait_ready(common::READY));
+    let mut c3 = Client::new(&n3);
+    until("the new definition READY on the third node", || ready_with(&mut c3, want).then_some(()));
+    until("the model before let go", || common::ok(&drop_model(&mut c1, MODEL)).then_some(()));
+    let r = drop_model(&mut c1, OTHER);
+    assert_eq!(code(&r), Some(EMBEDDING_MODEL_IN_USE.code), "the index still uses it: {r:?}");
+    assert!(n3.stop().success());
+    assert!(n2.stop().success());
+    assert!(n1.stop().success());
 }

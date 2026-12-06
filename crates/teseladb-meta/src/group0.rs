@@ -775,15 +775,10 @@ impl Group0Sm {
                     collection,
                     name,
                     status: SearchIndexStatus::Ready,
-                } => {
-                    if let Some(s) = self.indexes.search.get(&(*collection, name.clone())) {
-                        let keep: Vec<ModelKey> = s
-                            .models
-                            .iter()
-                            .map(|p| ModelKey { name: p.name.clone(), version: p.version })
-                            .collect();
-                        self.embedding_models.retain_pins(s.id, &keep);
-                    }
+                } => self.release_replaced(*collection, name),
+                // A node built the new definition: once every node that serves the index did, it is `Ready`.
+                IndexCommand::SearchBuilt { collection, name, .. } => {
+                    self.built_everywhere(*collection, name);
                 }
                 _ => {}
             }
@@ -804,6 +799,39 @@ impl Group0Sm {
         }
         self.record_ddl(mark, &r, ddl);
         r
+    }
+
+    /// Search index `name` of collection `collection` serves its latest definition: the pins of the models only the
+    /// definition it replaced used go (026 FR-033).
+    fn release_replaced(&mut self, collection: u32, name: &str) {
+        if let Some(s) = self.indexes.search.get(&(collection, name.to_owned())) {
+            let keep: Vec<ModelKey> = s
+                .models
+                .iter()
+                .map(|p| ModelKey { name: p.name.clone(), version: p.version })
+                .collect();
+            self.embedding_models.retain_pins(s.id, &keep);
+        }
+    }
+
+    /// After a node reported that it built search index `name`'s latest definition: when every node that serves the
+    /// index and is still in the cluster reported it, the index becomes `Ready` and the models only the definition
+    /// before pinned are let go (026 FR-033, `contracts/model-catalog.md`, «Modelo que fija un índice»). A node that
+    /// still serves the definition before keeps its models until then.
+    fn built_everywhere(&mut self, collection: u32, name: &str) {
+        let nodes = &self.nodes;
+        let live = |n: u64| nodes.get(&NodeId(n)).is_some_and(|i| i.state != NodeState::Removed);
+        let done =
+            self.indexes.builds_of(collection, name).is_some_and(|b| b.missing(live).is_empty());
+        if !done {
+            return;
+        }
+        let key = (collection, name.to_owned());
+        if let Some(s) = self.indexes.search.get_mut(&key) {
+            s.status = SearchIndexStatus::Ready;
+        }
+        self.indexes.builds.remove(&key);
+        self.release_replaced(collection, name);
     }
 
     /// `CreateTenant`: a valid name no tenant has, with the next number.
@@ -880,6 +908,12 @@ impl Group0Sm {
                     // A removed node's inference holds no model back (026 FR-012).
                     if *state == NodeState::Removed {
                         self.embedding_models.forget(*node);
+                        // Nor does it hold back a definition the other nodes built (FR-033).
+                        let pending: Vec<(u32, String)> =
+                            self.indexes.builds.keys().cloned().collect();
+                        for (collection, name) in pending {
+                            self.built_everywhere(collection, &name);
+                        }
                     }
                     Ok(Group0Result::Ok)
                 }
@@ -1324,8 +1358,10 @@ impl Group0Sm {
             self.embedding_models.encode(&mut e);
             // The models the search indexes pin (026 FR-017).
             self.indexes.encode_models(&mut e);
-            // The embedding providers last (026 FR-062); a format-29 snapshot written before them ends without them.
+            // The embedding providers (026 FR-062); a format-29 snapshot written before them ends without them.
             self.embedding_providers.encode(&mut e);
+            // What the nodes reported of the builds last (FR-033); a format-29 snapshot written before ends without it.
+            self.indexes.encode_builds(&mut e);
         }
         e.finish()
     }
@@ -1463,6 +1499,9 @@ impl Group0Sm {
             if d.remaining() > 0 {
                 sm.embedding_providers =
                     Box::new(crate::embedding_providers::EmbeddingProviders::decode(&mut d)?);
+            }
+            if d.remaining() > 0 {
+                sm.indexes.decode_builds(&mut d)?;
             }
         }
         d.finish()?;

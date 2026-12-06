@@ -1042,6 +1042,10 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.inner.holds_data_in(start, end)
     }
 
+    fn data_nodes_in(&mut self, start: &[u8], end: &[u8]) -> Vec<u64> {
+        self.inner.data_nodes_in(start, end)
+    }
+
     fn set_read_preference(&mut self, pref: Option<teseladb_router::read_pref::ReadPreference>) {
         self.inner.set_read_preference(pref);
     }

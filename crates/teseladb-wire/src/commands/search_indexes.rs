@@ -591,6 +591,8 @@ pub fn build_pending<B: Backend + ?Sized>(
         let mut held = None;
         for e in backend.search_indexes(coll.id)? {
             if lock(shared).search.served(&e.id).is_some_and(|s| s.version == e.version) {
+                // Built before a restart, or a report that failed: told again until Group 0 has it.
+                replaced(backend, shared, &coll, &e)?;
                 continue;
             }
             if !*held.get_or_insert_with(|| search_ops::holds_collection(backend, &coll)) {
@@ -599,7 +601,7 @@ pub fn build_pending<B: Backend + ?Sized>(
             match search_ops::build_index(backend, shared, &coll, &e) {
                 Ok(()) => {
                     built += 1;
-                    replaced(backend, &coll, &e)?;
+                    replaced(backend, shared, &coll, &e)?;
                 }
                 Err(err) if err.code == UNKNOWN_ERROR => {}
                 Err(err) => return Err(err),
@@ -609,28 +611,43 @@ pub fn build_pending<B: Backend + ?Sized>(
     Ok(built)
 }
 
-/// After this node built a new definition of `e` over one it replaces, tells Group 0 that the index is `Ready`, which
-/// lets go of the models only the definition before pinned (026 FR-033). A first definition replaces nothing, and one
-/// already `Ready` was told before.
+/// After this node built a new definition of `e` over one it replaces, tells Group 0, with the nodes that serve the
+/// index; once each of them told it, the index is `Ready` and the models only the definition before pinned are let go
+/// (026 FR-033, `contracts/model-catalog.md`, «Modelo que fija un índice»). A first definition replaces nothing, one
+/// already `Ready` needs no report, and this node tells each version once.
 fn replaced<B: Backend + ?Sized>(
     backend: &mut B,
+    shared: &Shared,
     coll: &CollectionEntry,
     e: &SearchIndexEntry,
 ) -> Result<(), CommandError> {
-    if e.version == 0 || e.status == SearchIndexStatus::Ready {
+    if e.version == 0
+        || e.status == SearchIndexStatus::Ready
+        || lock(shared).search.reported(&e.id, e.version)
+    {
         return Ok(());
     }
-    // A change that came during the build is not built yet: its status stays.
+    // A change that came during the build is not built yet: it is told when it is.
     let now = backend.search_indexes(coll.id)?.into_iter().find(|n| n.id == e.id);
     if now.is_none_or(|n| n.version != e.version) {
         return Ok(());
     }
-    let ready = IndexCommand::SetSearchStatus {
+    let (start, end) = super::query::documents_of(coll);
+    let spans = super::partition_spans(backend, &start, &end).unwrap_or_else(|| vec![(start, end)]);
+    let mut serving = std::collections::BTreeSet::new();
+    for (start, end) in &spans {
+        serving.extend(backend.data_nodes_in(start, end));
+    }
+    let built = IndexCommand::SearchBuilt {
         collection: coll.id,
         name: e.name.clone(),
-        status: SearchIndexStatus::Ready,
+        version: e.version,
+        node: backend.node(),
+        serving: serving.into_iter().collect(),
     };
-    backend.index_write(ready)
+    backend.index_write(built)?;
+    lock(shared).search.note_reported(e.id, e.version);
+    Ok(())
 }
 
 /// The status name `$listSearchIndexes` shows.

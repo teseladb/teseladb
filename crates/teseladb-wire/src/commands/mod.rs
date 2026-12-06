@@ -664,6 +664,13 @@ pub trait Backend {
         let _ = (start, end);
         true
     }
+    /// The nodes with a replica of a range with keys in `[start, end)` (an empty `end`: up to the end of the keys), as
+    /// this node's routes know them: those that serve the search indexes over those keys (026 FR-033). A backend
+    /// without ranges is the only node that serves them.
+    fn data_nodes_in(&mut self, start: &[u8], end: &[u8]) -> Vec<u64> {
+        let _ = (start, end);
+        vec![self.node()]
+    }
     /// The ranges as this node's router knows them (018 FR-004, FR-006); none by default.
     fn route_entries(&mut self) -> Result<Vec<teseladb_router::table::RouteEntry>, CommandError> {
         Ok(Vec::new())

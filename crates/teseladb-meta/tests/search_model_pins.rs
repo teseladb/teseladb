@@ -285,6 +285,71 @@ fn a_change_keeps_the_models_it_still_uses_and_lets_the_others_go() {
     assert!(pins(&sm, FIRST).is_empty() && pins(&sm, SECOND).is_empty(), "a drop lets both go");
 }
 
+/// Node `node` built version `version` of the index, with the nodes that serve it.
+fn built(collection: u32, version: u32, node: u64, serving: &[u64]) -> Group0Command {
+    Group0Command::Indexes(IndexCommand::SearchBuilt {
+        collection,
+        name: "vec".into(),
+        version,
+        node,
+        serving: serving.to_vec(),
+    })
+}
+
+/// 026 T095 (FR-033, `contracts/model-catalog.md`, «Modelo que fija un índice»): the pins of the definition before go
+/// only once every node that serves the index reported the new definition built; a node removed holds nothing back,
+/// and the reports travel in the snapshot.
+#[test]
+fn the_pins_before_go_once_every_node_that_serves_the_index_built_the_new_definition() {
+    let (mut sm, c) = cluster(SNAPSHOT_VERSION);
+    for (at, name) in [(20, b"n2".to_vec()), (21, b"n3".to_vec())] {
+        let add = Group0Command::AddNode {
+            node: NodeAddrs {
+                peer_addr: [b"p-".as_slice(), &name].concat(),
+                http_addr: [b"h-".as_slice(), &name].concat(),
+                native_addr: [b"c-".as_slice(), &name].concat(),
+                name,
+                cores: 2,
+            },
+            cert_fingerprint: [at as u8; 32],
+        };
+        assert!(matches!(sm.apply_command(at, &add), Group0Result::Node(_)));
+    }
+    let report = built(3, 1, 2, &[1, 2, 3]);
+    assert_eq!(Group0Command::decode(&report.encode()), Ok(report));
+    assert_eq!(sm.apply_command(22, &create(c, Some(pin(FIRST)))), Group0Result::Ok);
+    assert_eq!(sm.apply_command(23, &update(c, Some(pin(SECOND)))), Group0Result::Ok);
+    // A report of the definition before changes nothing.
+    assert_eq!(sm.apply_command(24, &built(c, 0, 1, &[1, 2, 3])), Group0Result::Ok);
+    assert!(sm.indexes.builds_of(c, "vec").is_none());
+    // Two of the three nodes built it: the model before stays pinned.
+    assert_eq!(sm.apply_command(25, &built(c, 1, 1, &[1, 2, 3])), Group0Result::Ok);
+    assert_eq!(sm.apply_command(26, &built(c, 1, 2, &[1, 2, 3])), Group0Result::Ok);
+    assert_eq!(pins(&sm, FIRST).len(), 1, "the third node still serves the definition before");
+    assert_eq!(sm.indexes.search[&(c, "vec".to_owned())].status, SearchIndexStatus::Pending);
+    let mut copy = Group0Sm::default();
+    copy.restore(&sm.snapshot()).expect("restores");
+    assert_eq!(copy.indexes, sm.indexes, "the reports travel in the snapshot");
+    // The third one too: `Ready`, and the model before goes.
+    assert_eq!(sm.apply_command(27, &built(c, 1, 3, &[1, 2, 3])), Group0Result::Ok);
+    assert!(pins(&sm, FIRST).is_empty());
+    assert_eq!(pins(&sm, SECOND).len(), 1);
+    assert_eq!(sm.indexes.search[&(c, "vec".to_owned())].status, SearchIndexStatus::Ready);
+    assert!(sm.indexes.builds_of(c, "vec").is_none());
+
+    // A node removed before it reported holds nothing back.
+    assert_eq!(sm.apply_command(28, &update(c, Some(pin(FIRST)))), Group0Result::Ok);
+    assert_eq!(sm.apply_command(29, &built(c, 2, 1, &[1, 3])), Group0Result::Ok);
+    assert_eq!(pins(&sm, SECOND).len(), 1);
+    let remove = Group0Command::SetNodeState {
+        node: NodeId(3),
+        state: teseladb_meta::command::NodeState::Removed,
+    };
+    assert_eq!(sm.apply_command(30, &remove), Group0Result::Ok);
+    assert!(pins(&sm, SECOND).is_empty(), "the only node left that serves it built it");
+    assert_eq!(pins(&sm, FIRST).len(), 1);
+}
+
 #[test]
 fn an_index_is_not_created_with_a_model_it_cannot_pin() {
     let (mut sm, c) = cluster(SNAPSHOT_VERSION);

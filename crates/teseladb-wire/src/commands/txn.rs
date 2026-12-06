@@ -2147,6 +2147,10 @@ impl Backend for TxnBackend<'_> {
         self.inner.holds_data_in(start, end)
     }
 
+    fn data_nodes_in(&mut self, start: &[u8], end: &[u8]) -> Vec<u64> {
+        self.inner.data_nodes_in(start, end)
+    }
+
     fn txn_route(&self, key: &[u8]) -> Option<teseladb_types::GroupId> {
         self.inner.txn_route(key)
     }
