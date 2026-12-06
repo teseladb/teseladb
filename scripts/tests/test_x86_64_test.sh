@@ -17,7 +17,7 @@ mkdir -p "$WORK/bin" "$WORK/crate"
 # cargo prints two test binaries of one crate and a plain binary that is not a test.
 cat >"$WORK/bin/cargo" <<EOF
 #!/usr/bin/env bash
-echo "cargo \$*" >>"\$CALLS"
+echo "cargo jobs=\${CARGO_BUILD_JOBS:-unset} \$*" >>"\$CALLS"
 echo '{"profile":{"test":true},"manifest_path":"$WORK/crate/Cargo.toml","executable":"$WORK/crate/unit-a"}'
 echo '{"profile":{"test":true},"manifest_path":"$WORK/crate/Cargo.toml","executable":"$WORK/crate/unit-b"}'
 echo '{"profile":{"test":false},"manifest_path":"$WORK/crate/Cargo.toml","executable":"$WORK/crate/plain"}'
@@ -58,7 +58,8 @@ check() {
   while [[ $# -gt 0 && $1 != -- ]]; do vars+=("$1"); shift; done
   [[ ${1:-} == -- ]] && { shift; args=("$@"); }
   : >"$WORK/calls"
-  env -u RUST_TEST_THREADS -u TESELADB_INFER_FLOAT_KERNEL -u TESELADB_INFER_QUANT_KERNEL PATH="$WORK/bin:$PATH" CALLS="$WORK/calls" ${vars[@]+"${vars[@]}"} \
+  env -u RUST_TEST_THREADS -u TESELADB_INFER_FLOAT_KERNEL -u TESELADB_INFER_QUANT_KERNEL -u TESELADB_X86_CPUS \
+    -u CARGO_BUILD_JOBS PATH="$WORK/bin:$PATH" CALLS="$WORK/calls" ${vars[@]+"${vars[@]}"} \
     "$SCRIPT" ${args[@]+"${args[@]}"} >"$WORK/out" 2>&1 || status=$?
   if [[ $status -eq $want ]] && grep -qF -- "$text" "$WORK/calls"; then
     passed=$((passed + 1))
@@ -86,6 +87,37 @@ check "a forced floating-point kernel reaches every binary" 0 "qemu unit-b threa
 check "a forced 8-bit kernel reaches every binary" 0 "qemu unit-a threads=unset float=unset quant=sse41 args=[]" \
   TESELADB_INFER_QUANT_KERNEL=sse41 -- teseladb-infer-ops
 check "the crate is still the package" 0 "-p teseladb-infer-math" -- teseladb-infer-math -- --skip x
+# TESELADB_X86_CPUS pins the container to a cpuset, as TESELADB_LINUX_CPUS does for scripts/test-linux.sh, and limits
+# the build's jobs and the binaries' test threads to the set's size, so that the emulator does not take every core.
+check "the cpuset reaches docker" 0 "--cpuset-cpus 8-11" TESELADB_X86_CPUS=8-11 -- teseladb-infer-math
+check "the set's size limits the test threads" 0 "qemu unit-a threads=4 " TESELADB_X86_CPUS=8-11 -- teseladb-infer-math
+check "the set's size limits more test threads" 0 "qemu unit-b threads=3 " TESELADB_X86_CPUS=0,2,5 \
+  RUST_TEST_THREADS=8 -- teseladb-infer-math
+check "fewer test threads than the set stay" 0 "qemu unit-a threads=2 " TESELADB_X86_CPUS=8-11 RUST_TEST_THREADS=2 \
+  -- teseladb-infer-math
+check "the set's size limits the build jobs" 0 "cargo jobs=4 " TESELADB_X86_CPUS=8-11 CARGO_BUILD_JOBS=12 \
+  -- teseladb-infer-math
+check "fewer build jobs than the set stay" 0 "cargo jobs=2 " TESELADB_X86_CPUS=4-5,8-11 CARGO_BUILD_JOBS=2 \
+  -- teseladb-infer-math
+check "a set of ranges counts every CPU" 0 "qemu unit-a threads=6 " TESELADB_X86_CPUS=4-5,8-11 -- teseladb-infer-math
+# A wrong set stops the script with 2 before it builds or runs anything.
+for set in 8-x 11-8 "," "8-11," a; do
+  : >"$WORK/calls"
+  status=0
+  env -u RUST_TEST_THREADS -u CARGO_BUILD_JOBS PATH="$WORK/bin:$PATH" CALLS="$WORK/calls" TESELADB_X86_CPUS="$set" \
+    "$SCRIPT" teseladb-infer-math >"$WORK/out" 2>&1 || status=$?
+  if [[ $status -eq 2 && ! -s $WORK/calls ]] && grep -q 'TESELADB_X86_CPUS' "$WORK/out"; then
+    passed=$((passed + 1))
+  else
+    failed=$((failed + 1)); echo "FAIL the wrong set «$set» was not refused (status $status)" >&2
+  fi
+done
+check "without a set there is no cpuset" 0 "cargo jobs=unset " -- teseladb-infer-math
+if grep -q 'cpuset' "$WORK/calls"; then
+  failed=$((failed + 1)); echo "FAIL a cpuset without TESELADB_X86_CPUS" >&2
+else
+  passed=$((passed + 1))
+fi
 if grep -q 'qemu plain' "$WORK/calls"; then
   failed=$((failed + 1)); echo "FAIL a plain binary ran as a test" >&2
 else
