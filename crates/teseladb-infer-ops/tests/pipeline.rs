@@ -275,10 +275,6 @@ const NOT_RUNNABLE: &[(&str, &str)] = &[
         "basic/testdata/constant_folding_remove_dangling_inputs.onnx",
         "RandomUniform, outside the operator set",
     ),
-    (
-        "basic/testdata/constant_folding_transpose_empty_initializer.onnx",
-        "the executor refuses the Transpose of an empty weight (borrowed bytes of an empty tensor)",
-    ),
     ("basic/testdata/cse_random.onnx", "RandomUniform, outside the operator set"),
     (
         "basic/testdata/div_mul.onnx",
