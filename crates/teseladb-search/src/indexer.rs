@@ -18,6 +18,7 @@ use crate::analysis::ANALYZERS_VERSION;
 use crate::definition::{AutoEmbedField, Definition, FieldMapping, Mapping, join};
 use crate::embed_source::{EmbedJob, EmbedSource, EmbedTally, NoJob, embed_counted, text_of};
 pub use crate::index::DumpError;
+use crate::index::sparse::sparse_fields;
 use crate::index::{Contents, IndexError, MemIndex, Stats};
 use crate::query::search::{self, SearchError, value_at};
 use teseladb_keys::Hlc;
@@ -92,6 +93,10 @@ pub struct Indexer {
     /// again once the cap leaves room (026 FR-071): a node that applied them under a cap since raised or taken away
     /// does not keep the index short for good.
     held: BTreeSet<Vec<u8>>,
+    /// The `autoEmbedSparse` fields of the mappings, by the path a query names (026 FR-095).
+    sparse: Vec<(String, AutoEmbedField)>,
+    /// The version of each document with text in an `autoEmbedSparse` field, and whether it waits for its terms.
+    sparse_versions: BTreeMap<Vec<u8>, (Hlc, bool)>,
 }
 
 /// An automatic embedding field of the mappings: the path a query names and the field, whose
@@ -137,7 +142,11 @@ impl Indexer {
         let index = MemIndex::new(definition.clone());
         let mut embedded = Vec::new();
         embedded_fields(&definition.mappings, "", &mut embedded);
+        let mut sparse = Vec::new();
+        sparse_fields(&definition.mappings, "", &mut sparse);
         Indexer {
+            sparse,
+            sparse_versions: BTreeMap::new(),
             definition,
             segments: vec![Segment { start: Vec::new(), end: Vec::new(), index }],
             merges: 0,
@@ -157,7 +166,8 @@ impl Indexer {
     /// the order of the fields; empty without such a field.
     pub fn embed_models(&self) -> Vec<&str> {
         let mut models: Vec<&str> = Vec::new();
-        for name in self.embedded.iter().map(|e| e.field.catalog_name()) {
+        let dense = self.embedded.iter().map(|e| e.field.catalog_name());
+        for name in dense.chain(self.sparse.iter().map(|(_, f)| f.catalog_name())) {
             if !models.contains(&name) {
                 models.push(name);
             }
@@ -228,8 +238,11 @@ impl Indexer {
         // The embedded vectors of the documents that move, by key and path: they are not
         // embedded again (026 FR-035).
         let mut vectors: Vec<(Vec<u8>, String, Vec<f32>)> = Vec::new();
+        // Their terms of the `autoEmbedSparse` fields, likewise (026 FR-095).
+        let mut terms: Vec<(Vec<u8>, String, Vec<(String, f32)>)> = Vec::new();
         let before = old.len();
         let embedded = &self.embedded;
+        let sparse = &self.sparse;
         old.retain(|s| {
             let stays = bounds.iter().any(|(a, b)| *a == s.start && *b == s.end);
             if !stays {
@@ -237,6 +250,11 @@ impl Indexer {
                     for e in embedded {
                         if let Some(v) = s.index.embedded_vector(k, &e.path) {
                             vectors.push((k.to_vec(), e.path.clone(), v.to_vec()));
+                        }
+                    }
+                    for (path, _) in sparse {
+                        if let Some(t) = s.index.terms_of(k, path) {
+                            terms.push((k.to_vec(), path.clone(), t.to_vec()));
                         }
                     }
                     moved.push((k.to_vec(), d.clone()));
@@ -263,6 +281,11 @@ impl Indexer {
         for (key, path, v) in vectors {
             if let Some(s) = self.segments.iter_mut().find(|s| in_range(&key, &s.start, &s.end)) {
                 s.index.put_embedded(&key, &path, v);
+            }
+        }
+        for (key, path, t) in terms {
+            if let Some(s) = self.segment_of(&key) {
+                s.index.put_terms(&key, &path, t);
             }
         }
         self.refresh_stats();
@@ -331,7 +354,20 @@ impl Indexer {
         let mut embedded = Vec::new();
         embedded_fields(&definition.mappings, "", &mut embedded);
         let tally = EmbedTally::default();
-        let mut ix = Indexer { definition, segments, merges: 0, synonyms, embedded, tally, held };
+        let mut sparse = Vec::new();
+        sparse_fields(&definition.mappings, "", &mut sparse);
+        let sparse_versions = BTreeMap::new();
+        let mut ix = Indexer {
+            definition,
+            segments,
+            merges: 0,
+            synonyms,
+            embedded,
+            tally,
+            held,
+            sparse,
+            sparse_versions,
+        };
         ix.refresh_stats();
         Ok(ix)
     }
@@ -577,6 +613,9 @@ impl Indexer {
         search::meta_finish(first, spec, &partial)
     }
 }
+
+mod sparse;
+pub use sparse::{DerivedTerms, TermsPassage};
 
 #[cfg(test)]
 mod tests;

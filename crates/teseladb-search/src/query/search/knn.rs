@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use teseladb_bson::{Document, Value};
 
 use super::{Operator, Score, SearchError, parse_root, parse_score, shape, value_at};
-use crate::definition::{FieldMapping, Quantization};
+use crate::definition::{AutoEmbedForm, FieldMapping, Quantization};
 use crate::index::MemIndex;
 use crate::query::vector_search::{
     EXACTLY_ONE, QueryText, not_auto_embed, not_embedded, read_query_text,
@@ -131,7 +131,7 @@ pub(super) fn parse_vector_search(
         None => Ok(Operator::Knn(knn)),
         Some(text) => {
             let types = super::values::types_at(index.definition(), &knn.path);
-            if !types.iter().any(|t| matches!(t, FieldMapping::AutoEmbed(_))) {
+            if !types.iter().any(|t| matches!(t, FieldMapping::AutoEmbed(f) if f.form != AutoEmbedForm::SearchAutoEmbedSparse)) {
                 return Err(not_auto_embed(&knn.path));
             }
             Ok(Operator::Knn(Knn { text: Some(text), ..knn }))
@@ -214,7 +214,7 @@ fn read_field(t: &FieldMapping, queried: usize) -> Option<ReadField> {
             dimensions: *dimensions,
             similarity: similarity.clone(),
         }),
-        FieldMapping::AutoEmbed(f) => {
+        FieldMapping::AutoEmbed(f) if f.form != AutoEmbedForm::SearchAutoEmbedSparse => {
             let quantization = f.quantization.unwrap_or(Quantization::Float);
             Some(ReadField {
                 kind: AUTO_EMBED,

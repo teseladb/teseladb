@@ -137,6 +137,8 @@ pub struct MemIndex {
     synonyms: BTreeMap<String, synonyms::SynonymMap>,
     /// The vectors of the automatic embedding fields (026 FR-031), by mapped path and document.
     embedded: BTreeMap<String, BTreeMap<u32, Vec<f32>>>,
+    /// The terms of the `autoEmbedSparse` fields with their impacts (026 FR-095), by mapped path.
+    sparse: BTreeMap<String, sparse::SparseField>,
 }
 
 /// What the scores of a string field depend on: its number of documents, the sum of their
@@ -219,7 +221,26 @@ impl MemIndex {
             element_global: BTreeMap::new(),
             synonyms: BTreeMap::new(),
             embedded: BTreeMap::new(),
+            sparse: BTreeMap::new(),
         }
+    }
+
+    /// Gives the document of `key` the terms `terms` of its `autoEmbedSparse` field at `path`, in place of those it
+    /// had; a key the index does not hold takes none.
+    pub(crate) fn put_terms(&mut self, key: &[u8], path: &str, terms: Vec<(String, f32)>) {
+        let Some(&id) = self.by_key.get(key) else { return };
+        self.sparse.entry(path.to_owned()).or_default().put(id, terms);
+    }
+
+    /// The terms of the `autoEmbedSparse` field at `path` of the document of `key`.
+    pub fn terms_of(&self, key: &[u8], path: &str) -> Option<&[(String, f32)]> {
+        let id = self.by_key.get(key)?;
+        self.sparse.get(path)?.terms(*id)
+    }
+
+    /// The terms of the `autoEmbedSparse` field at `path`.
+    pub(crate) fn sparse_field(&self, path: &str) -> Option<&sparse::SparseField> {
+        self.sparse.get(path)
     }
 
     /// Gives the document of `key` the vector of its automatic embedding field at `path`; a key
@@ -557,6 +578,9 @@ impl MemIndex {
         for by_doc in self.embedded.values_mut() {
             by_doc.remove(&id);
         }
+        for field in self.sparse.values_mut() {
+            field.remove(id);
+        }
     }
 
     /// Number of documents indexed.
@@ -752,7 +776,8 @@ impl MemIndex {
                 name.len() + by_doc.values().map(|v| 4 + 4 * v.len()).sum::<usize>()
             })
             .sum();
-        (docs + postings + vectors) as u64
+        let terms: usize = self.sparse.iter().map(|(name, f)| name.len() + f.memory_bytes()).sum();
+        (docs + postings + vectors + terms) as u64
     }
 
     /// The number of the document of `key`.
@@ -1336,6 +1361,7 @@ fn phrase_freq(places: &[Vec<i64>], slop: i64) -> f32 {
 mod dump;
 mod explain;
 mod phrases;
+pub(crate) mod sparse;
 mod synonyms;
 mod table;
 pub(crate) use dump::mark_name;

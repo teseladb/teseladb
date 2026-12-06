@@ -156,6 +156,39 @@ pub fn read_all(bytes: &[u8]) -> Result<Vec<PostingEntry>, Corrupt> {
     Ok(out)
 }
 
+/// Appends the terms of one document of a learned sparse vector (026 FR-095), the impacts its posting lists are
+/// built from on load: their number, then each term's length and bytes and its weight as a little-endian float.
+pub fn write_impacts(out: &mut Vec<u8>, terms: &[(String, f32)]) {
+    varint::put(out, terms.len() as u64);
+    for (term, weight) in terms {
+        varint::put(out, term.len() as u64);
+        out.extend_from_slice(term.as_bytes());
+        out.extend_from_slice(&weight.to_le_bytes());
+    }
+}
+
+/// The terms [`write_impacts`] wrote, with nothing after them.
+pub fn read_impacts(bytes: &[u8]) -> Result<Vec<(String, f32)>, Corrupt> {
+    let bad = || Corrupt("impacts");
+    let mut pos = 0;
+    let n = varint::get(bytes, &mut pos).ok_or_else(bad)?;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let len =
+            usize::try_from(varint::get(bytes, &mut pos).ok_or_else(bad)?).map_err(|_| bad())?;
+        let term = bytes.get(pos..pos.checked_add(len).ok_or_else(bad)?).ok_or_else(bad)?;
+        let term = String::from_utf8(term.to_vec()).map_err(|_| bad())?;
+        pos += len;
+        let weight = bytes.get(pos..pos + 4).ok_or_else(bad)?;
+        out.push((term, f32::from_le_bytes([weight[0], weight[1], weight[2], weight[3]])));
+        pos += 4;
+    }
+    if pos != bytes.len() {
+        return Err(bad());
+    }
+    Ok(out)
+}
+
 /// A [`Cursor`] over postings on disk: it reads the block headers once and a block's body only
 /// when a document of it is needed. A body that fails its checks ends the cursor and sets
 /// [`DiskCursor::corrupt`].

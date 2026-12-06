@@ -10,7 +10,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use crate::query::postings::END;
+use crate::query::postings::{BLOCK, END};
 
 /// Relative slack on the bounds: a sum of bounds may round differently from the score it bounds,
 /// so a bound only discards a document when it is clearly below the threshold.
@@ -141,6 +141,63 @@ fn offer(heap: &mut BinaryHeap<Worst>, k: usize, hit: Hit) {
     } else if heap.peek().is_some_and(|w| Worst(hit) < *w) {
         heap.pop();
         heap.push(Worst(hit));
+    }
+}
+
+/// The impact list of one term of a learned sparse vector (026 FR-095): each document with its impact, the weight the
+/// model gave the term in it, scored as the query's weight of the term times the impact. The list goes in blocks of
+/// [`BLOCK`] documents, each with its highest impact, for the block bounds of Block-Max WAND.
+#[derive(Clone, Debug)]
+pub struct ImpactCursor {
+    docs: Vec<u32>,
+    impacts: Vec<f32>,
+    /// The query's weight of the term, above 0.
+    weight: f64,
+    /// The highest impact of each block, times the weight.
+    block_max: Vec<f64>,
+    max: f64,
+    at: usize,
+}
+
+impl ImpactCursor {
+    /// The cursor of the impacts `list`, in rising document order, for a query weight `weight` above 0.
+    pub fn new(list: impl IntoIterator<Item = (u32, f32)>, weight: f64) -> ImpactCursor {
+        let (docs, impacts): (Vec<u32>, Vec<f32>) = list.into_iter().unzip();
+        let block_max: Vec<f64> = impacts
+            .chunks(BLOCK)
+            .map(|b| b.iter().map(|&x| weight * f64::from(x)).fold(0.0, f64::max))
+            .collect();
+        let max = block_max.iter().copied().fold(0.0, f64::max);
+        ImpactCursor { docs, impacts, weight, block_max, max, at: 0 }
+    }
+}
+
+impl Cursor for ImpactCursor {
+    fn doc(&self) -> u32 {
+        self.docs.get(self.at).copied().unwrap_or(END)
+    }
+
+    fn advance(&mut self, target: u32) {
+        let rest = self.docs.get(self.at..).unwrap_or_default();
+        self.at += rest.partition_point(|&d| d < target);
+    }
+
+    fn score(&self) -> f64 {
+        self.weight * f64::from(self.impacts[self.at])
+    }
+
+    fn max_score(&self) -> f64 {
+        self.max
+    }
+
+    fn block_bound(&mut self, target: u32) -> Option<(f64, u32)> {
+        let pos = self.docs.partition_point(|&d| d < target);
+        if pos >= self.docs.len() {
+            return None;
+        }
+        let block = pos / BLOCK;
+        let last = ((block + 1) * BLOCK).min(self.docs.len()) - 1;
+        Some((self.block_max[block], self.docs[last]))
     }
 }
 
@@ -277,5 +334,48 @@ mod tests {
         assert!(b > a && c > b);
         assert_eq!(a.partial_cmp(&a), Some(Ordering::Equal));
         assert!(a == Worst(Hit { doc: 1, score: 2.0 }));
+    }
+
+    /// The impact lists of a learned sparse vector (026 FR-095): Block-Max WAND over them gives the `k` best of
+    /// scoring every document, bit for bit, the weights times the impacts added in query order.
+    #[test]
+    fn impact_cursors_give_the_k_best_of_scoring_every_document() {
+        let mut rng = Rng(0x5eed_1234_abcd);
+        let weights = [0.5, 1.0, 2.0, 0.25];
+        for _ in 0..10 {
+            let mut lists: Vec<Vec<(u32, f32)>> = Vec::new();
+            for _ in weights {
+                let mut list = Vec::new();
+                for d in 0..3000u32 {
+                    if rng.below(100) < 15 {
+                        list.push((d, (1 + rng.below(1000)) as f32 / 100.0));
+                    }
+                }
+                lists.push(list);
+            }
+            let make = || -> Vec<ImpactCursor> {
+                lists
+                    .iter()
+                    .zip(weights)
+                    .map(|(l, w)| ImpactCursor::new(l.iter().copied(), w))
+                    .collect()
+            };
+            let mut sums: std::collections::BTreeMap<u32, f64> = std::collections::BTreeMap::new();
+            for (l, w) in lists.iter().zip(weights) {
+                for &(d, x) in l {
+                    *sums.entry(d).or_insert(0.0) += w * f64::from(x);
+                }
+            }
+            let mut oracle: Vec<Hit> =
+                sums.into_iter().map(|(doc, score)| Hit { doc, score }).collect();
+            oracle.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.doc.cmp(&b.doc)));
+            for k in [1, 10, 100, oracle.len()] {
+                assert_eq!(top_k(&mut make(), k), oracle[..k].to_vec());
+            }
+        }
+        // An empty list ends at once and bounds nothing.
+        let mut empty = ImpactCursor::new([], 1.0);
+        assert_eq!(empty.doc(), END);
+        assert_eq!(empty.block_bound(0), None);
     }
 }

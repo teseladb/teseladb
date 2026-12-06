@@ -80,7 +80,10 @@ fn indexed() -> Indexer {
     let mut ix = Indexer::new(definition());
     let versions = (1..=3u8).map(|i| (vec![i], at(10), Some(doc(i, "gato perro"))));
     ix.apply_versions(versions).expect("applied");
-    ix.apply_terms([delivered(1, 10, &[("10", 1.5), ("20", 0.5)]), delivered(2, 10, &[("20", 2.0)])]);
+    ix.apply_terms([
+        delivered(1, 10, &[("10", 1.5), ("20", 0.5)]),
+        delivered(2, 10, &[("20", 2.0)]),
+    ]);
     ix
 }
 
@@ -93,7 +96,10 @@ fn a_sparse_field_keeps_the_terms_of_each_version_with_their_weights() {
     // Each version with text waits for the leader's terms.
     let all: Vec<(Vec<u8>, Hlc)> = (1..=3u8).map(|i| (vec![i], at(10))).collect();
     assert_eq!(ix.waiting_terms(), all);
-    ix.apply_terms([delivered(1, 10, &[("10", 1.5), ("20", 0.5)]), delivered(2, 10, &[("20", 2.0)])]);
+    ix.apply_terms([
+        delivered(1, 10, &[("10", 1.5), ("20", 0.5)]),
+        delivered(2, 10, &[("20", 2.0)]),
+    ]);
     assert_eq!(ix.waiting_terms(), vec![(vec![3], at(10))]);
     assert_eq!(ix.terms_of(&[1], TERMS), Some(terms(&[("10", 1.5), ("20", 0.5)]).as_slice()));
     // Terms of a version the index no longer holds are left out; a new version waits for its own.
@@ -124,10 +130,8 @@ fn the_sparse_operator_scores_the_query_weights_by_the_impacts_of_each_document(
         ix.rank(&spec, Some(1)).expect("ranked").iter().map(|f| (f.key[0], f.score)).collect();
     assert_eq!(top, vec![(1, 3.5)]);
     // Inside a compound, like any operator.
-    let compound = Document::new().with(
-        "compound",
-        Document::new().with("should", Value::Array(vec![spec.into()])),
-    );
+    let compound = Document::new()
+        .with("compound", Document::new().with("should", Value::Array(vec![spec.into()])));
     assert_eq!(ranked(&ix, &compound), vec![(1, 3.5), (2, 2.0)]);
 }
 

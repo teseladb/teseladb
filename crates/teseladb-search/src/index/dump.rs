@@ -33,12 +33,15 @@ use crate::segment::data::{
 };
 use crate::segment::file::{self, Segment};
 use crate::segment::passages::{is_held, write_held};
+use crate::segment::postings;
 use crate::vector_indexer::auto_space;
 
 /// Prefix of the column with each document's number of tokens in a field.
 const TOKENS: &str = "\0tokens\0";
 /// Prefix of the column with a field's query analyzer.
 const SEARCH: &str = "\0search\0";
+/// Prefix of the column with each document's terms of an `autoEmbedSparse` field and their weights (026 FR-095).
+const SPARSE: &str = "\0sparse\0";
 
 /// Why a segment file cannot be served.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +144,16 @@ impl MemIndex {
             data.columns.insert(format!("{SEARCH}{path}"), search);
         }
         self.dump_embedded(&live, &mut data);
+        for (path, field) in &self.sparse {
+            let mut column = vec![None; live.len()];
+            for (id, terms) in field.documents() {
+                let Some(&n) = number.get(&id) else { continue };
+                let mut bytes = Vec::new();
+                postings::write_impacts(&mut bytes, terms);
+                column[n as usize] = Some(bytes);
+            }
+            data.columns.insert(format!("{SPARSE}{path}"), column);
+        }
         let marks: Vec<bool> = data.docs.iter().map(|d| held(&d.key)).collect();
         write_held(marks.into_iter(), &mut data);
         file::build(&data)
@@ -253,6 +266,14 @@ impl MemIndex {
             index.fields.insert(path.clone(), f);
         }
         index.load_embedded(&data)?;
+        for (name, column) in &data.columns {
+            let Some(path) = name.strip_prefix(SPARSE) else { continue };
+            for (id, bytes) in column.iter().enumerate() {
+                let Some(bytes) = bytes else { continue };
+                let terms = postings::read_impacts(bytes)?;
+                index.sparse.entry(path.to_owned()).or_default().put(id as u32, terms);
+            }
+        }
         let held = (data.docs.iter().enumerate())
             .filter(|(n, _)| is_held(&data, *n))
             .map(|(_, d)| d.key.clone())
