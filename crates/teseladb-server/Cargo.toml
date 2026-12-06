@@ -82,6 +82,10 @@ name = "embed_redefine"
 harness = false
 
 [[test]]
+name = "rest_embeddings"
+harness = false
+
+[[test]]
 name = "embed_views"
 harness = false
 

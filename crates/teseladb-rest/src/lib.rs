@@ -25,3 +25,6 @@ pub mod problem;
 pub mod routes;
 pub mod sql;
 pub mod txn;
+
+#[cfg(test)]
+mod tests;
