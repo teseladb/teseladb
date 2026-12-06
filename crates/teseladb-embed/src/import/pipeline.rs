@@ -42,11 +42,11 @@ use super::descriptor::{
 use super::graph_edit::{compact_weights, infer_types, keep_output};
 use super::selftest::self_test;
 use super::{ImportError, ImportOptions, ImportTokenizer, Quantize, halfs, scope};
-use crate::weights::format::DIGEST_LEN;
+use crate::weights::format::{DIGEST_LEN, MAX_GRAPH_VOCABULARY};
 use crate::weights::model_writer::write_model;
 
 /// Largest vocabulary of a model of level 2 (`contracts/encoder.md`, «Límites de un modelo»).
-pub const MAX_VOCABULARY: u64 = 300_000;
+pub const MAX_VOCABULARY: u64 = MAX_GRAPH_VOCABULARY as u64;
 
 /// A step of the pipeline, in the order the importer runs them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

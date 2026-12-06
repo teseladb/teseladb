@@ -8,7 +8,7 @@
 //! dimensions (u32), Matryoshka dimensions (u16 count of u32), tokenizer, tokenizer version (u32), maximum length
 //! (u32), pooling, normalize, query prefix, document prefix, license and origin.
 
-use super::format::{Cursor, MAX_DIMENSIONS};
+use super::format::{Cursor, MAX_DIMENSIONS, MAX_GRAPH_VOCABULARY};
 use super::model_file::ModelFileError;
 
 /// Longest text of the descriptor, in bytes.
@@ -209,7 +209,7 @@ impl<'a> Descriptor<'a> {
         let executor = text(&mut c)?;
         let architecture = parameters(&mut c)?;
         let dimensions = num(c.u32())?;
-        if dimensions == 0 || dimensions > MAX_DIMENSIONS {
+        if dimensions == 0 || dimensions > dimension_limit(kind) {
             return Err(ModelFileError::DimensionsOutOfRange(dimensions));
         }
         let matryoshka_dimensions = matryoshka(&mut c, dimensions)?;
@@ -253,6 +253,16 @@ impl<'a> Descriptor<'a> {
             license,
             origin,
         })
+    }
+}
+
+/// The most dimensions a model of `kind` may have: the vocabulary limit for a sparse model, whose dimensions are its
+/// vocabulary, and the dimension limit for a dense one (`data-model.md` §1).
+#[must_use]
+pub const fn dimension_limit(kind: Kind) -> u32 {
+    match kind {
+        Kind::Sparse => MAX_GRAPH_VOCABULARY,
+        Kind::Embedding | Kind::CrossEncoder => MAX_DIMENSIONS,
     }
 }
 

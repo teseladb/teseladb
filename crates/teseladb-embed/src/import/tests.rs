@@ -423,6 +423,42 @@ fn checks_the_inputs_and_the_output_against_each_kind_of_output() {
     assert_eq!(text(&file, PARAM_TOKEN_TYPE_IDS), Some("token_type_ids"));
 }
 
+/// A sparse model over a vocabulary of `terms`: the masked rows times a head of one column per term.
+fn sparse_graph(terms: i64) -> onnx::Graph {
+    let mut g = embedding_graph();
+    g.nodes[4] = node("MatMul", "", "terms", &["masked", "head"], &["logits"], &[]);
+    let head: Vec<f32> = (0..WIDTH * terms).map(|i| (i % 7) as f32 / 8.0).collect();
+    g.initializers[2] = floats("head", &[WIDTH, terms], &head);
+    g.outputs = vec![value("logits", FLOAT, &[D::P("batch"), D::P("tokens"), D::V(terms)])];
+    g
+}
+
+#[test]
+fn a_sparse_model_takes_the_vocabulary_limit_and_a_dense_one_the_dimension_limit() {
+    // A sparse model's dimensions are its vocabulary, over the dimension limit and under the vocabulary limit.
+    let terms = 30_522;
+    let imported = import_onnx(
+        &model_of(&sparse_graph(terms)),
+        &NoExternalFiles,
+        &TestTokenizer { size: terms as usize },
+        &options_with_pooling(Kind::Sparse, Pooling::None),
+        &registry(),
+    )
+    .unwrap();
+    let file = ModelFile::parse(&imported.file).unwrap();
+    assert_eq!(file.descriptor().kind, Kind::Sparse);
+    assert_eq!(file.descriptor().dimensions, terms as u32);
+
+    // A dense model of 4,097 dimensions is still refused with the dimension limit.
+    let mut g = embedding_graph();
+    g.nodes[4] = node("MatMul", "", "mm", &["masked", "wide"], &["last_hidden_state"], &[]);
+    g.initializers[2] = floats("wide", &[WIDTH, 4097], &vec![0.25; (WIDTH * 4097) as usize]);
+    g.outputs =
+        vec![value("last_hidden_state", FLOAT, &[D::P("batch"), D::P("tokens"), D::V(4097)])];
+    let error = run(&model_of(&g), &options(Kind::Embedding)).unwrap_err();
+    assert!(matches!(error, ImportError::Limit { value: 4097, limit: 4096, .. }), "{error}");
+}
+
 pub(super) fn options_with_pooling(kind: Kind, pooling: Pooling) -> ImportOptions {
     ImportOptions { pooling, ..options(kind) }
 }
