@@ -450,21 +450,30 @@ fn optimized<'w>(
     optimize(&mut graph, &mut weights, options, registry).map(|_| (graph, weights))
 }
 
-/// The pinned graphs a second pass of the pipeline still changes, with what changes: defects the test keeps in view,
-/// failing when one of them stops changing.
+/// The pinned graphs a second pass of the pipeline changes, as a second optimization of the original changes them: the
+/// original's session runs level 1 once, before level 2, and never again ("We do not run Level 1 again",
+/// `InferenceSession::TransformGraph`), and its manager skips ConstantSharing after the first step of level 1, where
+/// the TransposeOptimizer runs last (`GenerateTransformers`, `GraphTransformerManager::ApplyTransformers`). So what
+/// level 2 leaves for level 1, and the equal constants the TransposeOptimizer adds, stay until the next optimization.
+/// The test fails when one of them stops changing.
 const SECOND_PASS_CHANGES: &[(&str, &str)] = &[
     (
         "basic/testdata/matmul_add_from_attention.onnx",
-        "the level 1 optimizers of the second pass remove 8 of the 63 nodes the level 2 fusions left",
+        "ReshapeFusion (level 1) joins the Reshapes the MatMulAddFusion of level 2 put around each Gemm: 63 to 55 nodes",
     ),
     (
         "basic/testdata/transpose_matmul_2d_fusion_with_preserved_transpose.onnx",
-        "the second pass removes the Transpose MatmulTransposeFusion kept for its other reader",
+        "the Identity after the Transpose, which the MatMul also read until MatmulTransposeFusion (level 2), goes \
+         (level 1)",
     ),
-    ("transpose/testdata/gh_issue_9671.onnx", "the transpose optimizer rewires a ReduceSum again"),
+    (
+        "transpose/testdata/gh_issue_9671.onnx",
+        "ConstantSharing (level 1, first step only) shares the axes constant the TransposeOptimizer added after it",
+    ),
     (
         "transpose/testdata/transpose_optimizer_shared_initializers_broadcast2.onnx",
-        "the transpose optimizer rewires an Unsqueeze of a shared weight again",
+        "ConstantSharing (level 1, first step only) shares the Unsqueeze axes constant the TransposeOptimizer added \
+         after it",
     ),
 ];
 
