@@ -396,38 +396,46 @@ impl OpKernel for TensorScatter {
                 )
             })?;
         }
-        let positions = match write_indices {
+        // As the original of 1.31.1, every write index is checked before anything is written, also when the prefix or
+        // the update is empty, and no vector of the batch size is built without them.
+        let positions: &[i64] = match write_indices {
             Some(w) => {
                 enforce(w.shape().dims() == [dims[0]], || {
                     "TensorScatter: write_indices must have shape [batch_size]".into()
                 })?;
-                w.as_slice::<i64>()?.to_vec()
+                w.as_slice::<i64>()?
             }
-            None => vec![0; dims[0]],
+            None => &[],
         };
+        for (batch, &wi) in positions.iter().enumerate() {
+            enforce(wi >= 0, || {
+                format!("TensorScatter: write_indices[{batch}] = {wi} is negative")
+            })?;
+            // `wi` is not negative and `max_len - len` does not underflow (`len <= max_len` above).
+            enforce(self.circular || wi as u64 <= (max_len - len) as u64, || {
+                format!(
+                    "TensorScatter linear mode: write_indices[{batch}] + sequence_length ({wi} + {len}) exceeds \
+                     max_sequence_length ({max_len})"
+                )
+            })?;
+        }
         let output = ctx.required_output(0, *cache.shape())?;
         layout_copy(cache, output)?;
+        if len == 0 {
+            return Ok(());
+        }
         let prefix: usize = dims[..axis].iter().product();
         let suffix: usize = dims[axis + 1..].iter().product();
         let per_batch: usize = dims[1..axis].iter().product();
         let mut runs = Vec::with_capacity(prefix * len);
         for p in 0..prefix {
             let batch = p / per_batch.max(1);
-            let wi = positions[batch];
-            enforce(wi >= 0, || {
-                format!("TensorScatter: write_indices[{batch}] = {wi} is negative")
-            })?;
-            let wi = wi as usize;
-            if !self.circular {
-                enforce(wi + len <= max_len, || {
-                    format!(
-                        "TensorScatter linear mode: write_indices[{batch}] + sequence_length ({wi} + {len}) exceeds \
-                         max_sequence_length ({max_len})"
-                    )
-                })?;
-            }
+            // Checked above: not negative, and within the cache in linear mode.
+            let wi = positions.get(batch).map_or(0, |&wi| wi as usize);
+            // In circular mode the start wraps first, so no sum below passes `2 * max_len`.
+            let start = if self.circular { wi % max_len } else { wi };
             for s in 0..len {
-                let position = if self.circular { (wi + s) % max_len } else { wi + s };
+                let position = if self.circular { (start + s) % max_len } else { start + s };
                 runs.push(((p * max_len + position) * suffix, (p * len + s) * suffix));
             }
         }
