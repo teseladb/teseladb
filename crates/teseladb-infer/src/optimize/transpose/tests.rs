@@ -281,3 +281,144 @@ fn check_graph(graph: &Graph, weights: &[Weight<'_>], opset: i64) {
         .expect("the graph passes its checks");
     inferred(graph.clone(), weights, opset);
 }
+
+// -------------------------------------------------------------------------------------------------------------------
+// Cases the original checks on the optimized graph only (`TestGraphTransformer`), whose graph does not run: they
+// stay out of the files the pipeline tests share, which run each graph.
+
+/// The original's `TestSliceUnexpectedAxesTypeNoOpt`: the axes become a weight of 8-bit integers after the inference.
+#[test]
+fn slice_unexpected_axes_type_no_opt() {
+    let mut b = TestBuilder::new(18);
+    let input = b.input(DataType::F32, Some(&[2, 4, 6, 5]));
+    b.feed_range(input, &[2, 4, 6, 5], 0.0, 1.0);
+    let starts = b.init_i64(&[1], &[1]);
+    let ends = b.init_i64(&[1], &[-1]);
+    let axes = b.init_i64(&[1], &[2]);
+    let transpose_out = b.intermediate();
+    let slice_out = b.intermediate();
+    let output = b.output();
+    let transpose = b.node("Transpose", &[input], &[transpose_out]);
+    b.ints(transpose, "perm", &[0, 3, 1, 2]);
+    b.node("Slice", &[transpose_out, starts, ends, axes], &[slice_out]);
+    let output_transpose = b.node("Transpose", &[slice_out], &[output]);
+    b.ints(output_transpose, "perm", &[0, 2, 3, 1]);
+    check_with_int8_weight(b, axes, 1, |g| {
+        assert_eq!(count(g, "Transpose"), 2);
+    });
+}
+
+/// The original's `TestSliceDefaultAxesStartsLengthExceedsRankNoOpt`: 3 starts for a Transpose of rank 2.
+#[test]
+fn slice_default_axes_starts_length_exceeds_rank_no_opt() {
+    let mut b = TestBuilder::new(18);
+    let input0_arg = b.input(DataType::F32, None);
+    b.feed_range(input0_arg, &[2, 4], 0.0, 1.0);
+    let input1_arg = b.input(DataType::I64, Some(&[3]));
+    b.feed_values(input1_arg, &[3], &[0.0, 0.0, 0.0]);
+    let input2_arg = b.input(DataType::I64, Some(&[3]));
+    b.feed_values(input2_arg, &[3], &[1.0, 1.0, 1.0]);
+    let transpose_1_out_0 = b.intermediate();
+    let slice_1_out_0 = b.intermediate();
+    let transpose_2_out_0 = b.output();
+    let transpose_1 = b.node("Transpose", &[input0_arg], &[transpose_1_out_0]);
+    b.ints(transpose_1, "perm", &[1, 0]);
+    b.node("Slice", &[transpose_1_out_0, input1_arg, input2_arg], &[slice_1_out_0]);
+    let transpose_2 = b.node("Transpose", &[slice_1_out_0], &[transpose_2_out_0]);
+    b.ints(transpose_2, "perm", &[1, 0]);
+    check(b, |g| {
+        assert_eq!(count(g, "Transpose"), 2);
+    });
+}
+
+/// The original's `TestTileRepeatsRankMismatchNoOpt` with constant repeats of `repeats` values for a Transpose of rank
+/// 4 and an input of no shape: the handler leaves both Transposes.
+fn tile_repeats_rank_mismatch(repeats: &[i64]) {
+    let mut b = TestBuilder::new(18);
+    let input0_arg = b.input(DataType::F32, None);
+    b.feed_range(input0_arg, &[2, 4, 6, 3], 0.0, 1.0);
+    let const_1 = b.init_i64(&[repeats.len()], repeats);
+    let transpose_1_out_0 = b.intermediate();
+    let tile_1_out_0 = b.intermediate();
+    let transpose_2_out_0 = b.output();
+    let transpose_1 = b.node("Transpose", &[input0_arg], &[transpose_1_out_0]);
+    b.ints(transpose_1, "perm", &[0, 3, 1, 2]);
+    b.node("Tile", &[transpose_1_out_0, const_1], &[tile_1_out_0]);
+    let transpose_2 = b.node("Transpose", &[tile_1_out_0], &[transpose_2_out_0]);
+    b.ints(transpose_2, "perm", &[0, 2, 3, 1]);
+    check(b, |g| {
+        assert_eq!((count(g, "Transpose"), count(g, "Tile")), (2, 1), "repeats {repeats:?}");
+    });
+}
+
+/// The original's `TestTileRepeatsRankMismatchNoOpt`: 2 repeats.
+#[test]
+fn tile_repeats_rank_mismatch_no_opt() {
+    tile_repeats_rank_mismatch(&[1, 2]);
+}
+
+/// Its other half: 5 repeats, more than the rank, which the handler would cut to 4 and so change the result.
+#[test]
+fn tile_repeats_longer_than_rank_no_opt() {
+    tile_repeats_rank_mismatch(&[1, 2, 1, 3, 1]);
+}
+
+/// The original's `TestReshapeUnexpectedShapeTypeNoOpt`: the shape becomes a weight of 8-bit integers after the
+/// inference; the Reshape stays after the Transpose.
+#[test]
+fn reshape_unexpected_shape_type_no_opt() {
+    let mut b = TestBuilder::new(18);
+    let input = b.input(DataType::F32, Some(&[1, 12, 20, 24]));
+    b.feed_range(input, &[1, 12, 20, 24], 0.0, 1.0);
+    let shape = b.init_i64(&[5], &[1, 3, 8, 12, 20]);
+    let transpose_out = b.intermediate();
+    let reshape_out = b.intermediate();
+    let output = b.output();
+    let transpose = b.node("Transpose", &[input], &[transpose_out]);
+    b.ints(transpose, "perm", &[0, 3, 1, 2]);
+    b.node("Reshape", &[transpose_out, shape], &[reshape_out]);
+    b.node("Identity", &[reshape_out], &[output]);
+    check_with_int8_weight(b, shape, 5, |g| {
+        assert_eq!((count(g, "Transpose"), count(g, "Reshape")), (1, 1));
+        let transpose = g.nodes.iter().find(|n| n.op_type == "Transpose").expect("the Transpose");
+        let reshape = g.nodes.iter().find(|n| n.op_type == "Reshape").expect("the Reshape");
+        assert_eq!(reshape.inputs[0], transpose.outputs[0]);
+    });
+}
+
+/// The original's `PerAxisQAxisExceedsTransposePermNoOpt`: a QuantizeLinear of axis 4 after a Transpose of perm
+/// `[1, 0]` whose output is declared of rank 5; the optimizer leaves the Transpose before the Q.
+#[test]
+fn per_axis_q_axis_exceeds_transpose_perm_no_opt() {
+    let mut b = TestBuilder::new(18);
+    let input = b.input(DataType::F32, None);
+    b.feed_range(input, &[1, 1], 0.0, 1.0);
+    let identity_out = b.intermediate();
+    let transpose_out = b.intermediate();
+    b.b.graph.values[transpose_out as usize].ty = Some(ValueType {
+        dtype: DataType::F32,
+        shape: Some(SymbolicShape::new(vec![Dim::Unknown; 5]).expect("a shape")),
+    });
+    let output = b.output();
+    let dq_input = b.input(DataType::U8, Some(&[1]));
+    b.feed_values(dq_input, &[1], &[1.0]);
+    let dq_output = b.output();
+    b.node("Identity", &[input], &[identity_out]);
+    let transpose = b.node("Transpose", &[identity_out], &[transpose_out]);
+    b.ints(transpose, "perm", &[1, 0]);
+    let q_scale = b.init_f32(&[3], &[0.05; 3]);
+    let q_zero_point = b.init_u8(&[3], &[0; 3]);
+    let quantize = b.node("QuantizeLinear", &[transpose_out, q_scale, q_zero_point], &[output]);
+    b.int(quantize, "axis", 4);
+    let dq_scale = b.init_f32(&[], &[0.05]);
+    let dq_zero_point = b.init_u8(&[], &[0]);
+    b.node("DequantizeLinear", &[dq_input, dq_scale, dq_zero_point], &[dq_output]);
+    check(b, |g| {
+        assert_eq!(count(g, "Transpose"), 1);
+        assert_eq!(count(g, "QuantizeLinear"), 1);
+        assert_eq!(count(g, "DequantizeLinear"), 1);
+        let q = g.nodes.iter().find(|n| n.op_type == "QuantizeLinear").expect("the Q");
+        let producer = g.nodes.iter().find(|n| n.outputs.contains(&q.inputs[0]));
+        assert_eq!(producer.map(|n| n.op_type.as_str()), Some("Transpose"));
+    });
+}

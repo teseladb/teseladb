@@ -403,6 +403,14 @@ const NOT_RUNNABLE: &[(&str, &str)] = &[
         "qdq/testdata/qdq_with_multi_consumer_dq_nodes.onnx",
         "the blocked-layout domain, outside the operator set",
     ),
+    (
+        "extended/testdata/fusion/attention_public_past_key_transpose.onnx",
+        "imports the blocked-layout domain, outside the operator set; the optimizer test loads it without that import",
+    ),
+    (
+        "extended/testdata/fusion/gather_to_slice_public_range.onnx",
+        "its Range reads a delta the feeds of this test make zero; the original only initializes its session",
+    ),
 ];
 
 /// The pinned graphs the pipeline does not keep equal, with why; each one is a defect of the pipeline or of the original
@@ -490,6 +498,11 @@ const SECOND_PASS_CHANGES: &[(&str, &str)] = &[
         "transpose/testdata/transpose_optimizer_shared_initializers_broadcast2.onnx",
         "ConstantSharing (level 1, first step only) shares the Unsqueeze axes constant the TransposeOptimizer added \
          after it",
+    ),
+    (
+        "extended/testdata/fusion/fast_gelu_public_entry.onnx",
+        "the second pass keeps 63 nodes and changes the names of values; the original only initializes its session \
+         with this graph (5d049681), and the cause is not traced yet",
     ),
 ];
 
