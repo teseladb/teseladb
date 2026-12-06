@@ -10,7 +10,11 @@ use teseladb_infer::quantize::QuantizeError;
 use teseladb_infer::shape::InferenceError;
 use teseladb_infer::shape::function::FunctionError;
 
+use crate::convert::static_table::ConvertError;
+use crate::convert::tokenizer::TokenizerJsonError;
+use crate::static_model::file::StaticFileError;
 use crate::weights::model_writer::WriteError;
+use crate::weights::safetensors::SafetensorsError;
 
 /// An import the importer refuses.
 #[derive(Clone, Debug, PartialEq)]
@@ -98,6 +102,18 @@ pub enum ImportError {
     Write(WriteError),
     /// The strict check of load on the file written.
     Load(LoadError),
+    /// The tokenizer's `tokenizer.json`: a component or a parameter the node does not run, named.
+    Tokenizer(TokenizerJsonError),
+    /// The `config.json` of a static model, with what fails.
+    Config(String),
+    /// The `model.safetensors` of a static model.
+    Weights(SafetensorsError),
+    /// The table of a static model.
+    Table(ConvertError),
+    /// What a static model cannot be: another kind or pooling, or parts that do not match one another.
+    NotStatic(String),
+    /// The check of the static model file written.
+    StaticFile(StaticFileError),
 }
 
 impl fmt::Display for ImportError {
@@ -140,6 +156,12 @@ impl fmt::Display for ImportError {
             ImportError::Section(e) => write!(f, "graph section: {e}"),
             ImportError::Write(e) => write!(f, "{e}"),
             ImportError::Load(e) => write!(f, "the model file fails its load check: {e}"),
+            ImportError::Tokenizer(e) => write!(f, "{e}"),
+            ImportError::Config(reason) => write!(f, "config.json: {reason}"),
+            ImportError::Weights(e) => write!(f, "model.safetensors: {e}"),
+            ImportError::Table(e) => write!(f, "model.safetensors: the table: {e}"),
+            ImportError::NotStatic(reason) => write!(f, "static model: {reason}"),
+            ImportError::StaticFile(e) => write!(f, "the static model file fails its check: {e}"),
         }
     }
 }

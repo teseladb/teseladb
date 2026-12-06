@@ -247,7 +247,7 @@ fn out_of_scope(e: SchemaError) -> ImportError {
 }
 
 /// The origin the descriptor gives a model of one's own: the SHA-256 of the file it was imported from.
-fn origin_of(bytes: &[u8]) -> String {
+pub(crate) fn origin_of(bytes: &[u8]) -> String {
     let digest = teseladb_hash::sha256(bytes);
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     format!("sha256:{hex}")

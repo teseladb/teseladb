@@ -5,6 +5,8 @@
 
 mod onnx;
 mod rejections;
+mod static_import;
+mod tokenizer_config;
 
 use std::borrow::Cow;
 

@@ -7,12 +7,14 @@
 //!   read and the compaction of the table of weights.
 //! - [`descriptor`], the inputs and the output against the kind of output, and the descriptor with its `architecture`
 //!   parameters; [`selftest`], the run of the result on the fixed set of texts.
+//! - [`tokenizer_config`], the tokenizer read from `tokenizer.json`, which an import from ONNX takes through
+//!   [`ImportTokenizer`]; [`config`], the import of a static model from safetensors with its `config.json`.
 //! - [`error`], why an import is refused.
 //!
-//! The importer runs outside the node and reads no file: the bytes of the model and its files of external data come
-//! from whoever calls it (the server's admin command), and so does the tokenizer, already read from `tokenizer.json`
-//! ([`ImportTokenizer`]).
+//! The importer runs outside the node and reads no file: the bytes of the model, of its files of external data and of
+//! its `tokenizer.json` and `config.json` come from whoever calls it (the server's admin command).
 
+pub mod config;
 pub mod descriptor;
 pub mod error;
 pub mod graph_edit;
@@ -20,12 +22,15 @@ pub mod halfs;
 pub mod pipeline;
 pub mod scope;
 pub mod selftest;
+pub mod tokenizer_config;
 
 #[cfg(test)]
 mod tests;
 
+pub use config::{StaticConfig, StaticSources, import_static, read_config};
 pub use error::ImportError;
 pub use pipeline::{Imported, Step, import_onnx};
+pub use tokenizer_config::TokenizerConfig;
 
 use crate::executor::{ACTIVATION_IDENTITY, ACTIVATION_SIGMOID};
 use crate::weights::descriptor::{Kind, Pooling, TokenizerKind};
