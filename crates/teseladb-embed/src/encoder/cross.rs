@@ -59,7 +59,8 @@ impl std::error::Error for PairError {}
 /// A pair as the input step wrote it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PairIds {
-    /// Where the text starts: the first token of type 1.
+    /// The first token of type 1: where the text starts by default ([`TextTokenizer::second_type_from`]), the length
+    /// of the pair for a template without tokens of type 1.
     pub second: usize,
     /// Whether the query or the text was cut.
     pub truncated: bool,
@@ -158,14 +159,15 @@ pub fn encode_pair(
     let (n1, n2) = pair_lengths(first.len(), second.len(), room, input.truncation)?;
     out.extend_from_slice(before);
     out.extend_from_slice(&first[..n1]);
+    let separator_at = out.len();
     out.extend_from_slice(separator);
-    let start = out.len();
     out.extend_from_slice(&second[..n2]);
     out.extend_from_slice(after);
     let over = out.len() > input.max_tokens;
     out.truncate(input.max_tokens);
+    let type_one = tokenizer.second_type_from().map_or(out.len(), |k| separator_at + k);
     Ok(PairIds {
-        second: start.min(out.len()),
+        second: type_one.min(out.len()),
         truncated: n1 < first.len() || n2 < second.len() || over,
     })
 }

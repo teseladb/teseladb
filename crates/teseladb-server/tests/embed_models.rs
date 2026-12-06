@@ -237,52 +237,21 @@ fn wordpiece_settings() -> TokenizerSettings<'static> {
     }
 }
 
-/// A model file of the executor `graph` whose descriptor gives `max_tokens`, for the limits checked before the graph.
+/// The graph model file of `name` ([`graph_model::graph_file`]) written again with a descriptor that gives
+/// `max_tokens`, for the limits checked before the graph.
 #[cfg(target_os = "linux")]
 fn graph_file_with(name: &str, max_tokens: u32) -> Vec<u8> {
-    let descriptor = Descriptor {
-        name,
-        version: 1,
-        level: Level::Encoder,
-        kind: Kind::Embedding,
-        executor: executor::GRAPH_NAME,
-        architecture: vec![
-            Parameter { key: executor::PARAM_INPUT_IDS, value: ParamValue::Text("input_ids") },
-            Parameter {
-                key: executor::PARAM_ATTENTION_MASK,
-                value: ParamValue::Text("attention_mask"),
-            },
-            Parameter { key: executor::PARAM_OUTPUT, value: ParamValue::Text("last_hidden_state") },
-            Parameter { key: executor::PARAM_PADDING_TOKEN, value: ParamValue::UInt(0) },
-            Parameter {
-                key: executor::PARAM_OPERATOR_SET,
-                value: ParamValue::UInt(u64::from(executor::GRAPH_OPERATOR_SET)),
-            },
-            Parameter { key: executor::PARAM_MEMORY_BYTES, value: ParamValue::UInt(GRAPH_MEMORY) },
-        ],
-        dimensions: 2,
-        matryoshka_dimensions: vec![],
-        tokenizer: TokenizerKind::WordPiece,
-        tokenizer_version: 1,
-        max_tokens,
-        pooling: Pooling::Mean,
-        normalize: true,
-        query_prefix: "",
-        document_prefix: "",
-        license: "Apache-2.0",
-        origin: "test origin at revision 0",
-    };
-    let weight: Vec<u8> = [1.0f32, -2.0, 0.5, 4.0].iter().flat_map(|f| f.to_le_bytes()).collect();
-    let tensors = [
-        TensorData {
-            name: executor::TENSOR_VOCABULARY,
-            dtype: DType::U8,
-            shape: &[4],
-            bytes: b"wxyz",
-        },
-        TensorData { name: "graph/0", dtype: DType::F32, shape: &[2, 2], bytes: &weight },
-    ];
-    write_model(&descriptor, b"an opaque graph section", &tensors).unwrap()
+    let file = graph_model::graph_file(name);
+    let model = teseladb_embed::weights::model_file::ModelFile::parse(&file).unwrap();
+    let descriptor = Descriptor { max_tokens, ..model.descriptor().clone() };
+    let shapes: Vec<Vec<u64>> = model.tensors().iter().map(|t| t.shape().dims().to_vec()).collect();
+    let tensors: Vec<TensorData<'_>> = model
+        .tensors()
+        .iter()
+        .zip(&shapes)
+        .map(|(t, shape)| TensorData { name: t.name(), dtype: t.dtype(), shape, bytes: t.bytes() })
+        .collect();
+    write_model(&descriptor, model.graph(), &tensors).unwrap()
 }
 
 /// The SHA-256 of a model file: its closing digest, the one the catalog keeps.

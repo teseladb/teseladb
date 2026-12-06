@@ -11,7 +11,9 @@ use std::fmt;
 
 use super::added::{AddedTokenError, AddedTokens};
 use super::bpe::{Bpe, BpeScratch, Merges, MergesError};
-use super::graph_settings::{GraphTokenizerSettings, ModelSettings};
+use super::graph_settings::{
+    GraphTokenizerSettings, ModelSettings, PairTemplate, PostSettings, TemplatePart,
+};
 use super::max_length::{Counter, Limits, Offer};
 use super::normalize::{Charsmap, CharsmapError, MetaspaceNormalizer};
 use super::settings::{TokenizerSettings, ascii_mask};
@@ -20,6 +22,13 @@ use super::stream::{Pipeline, Scratch, Summary, Tokenizer, TokenizerError};
 use super::unigram::{Scores, Unigram, UnigramError};
 use super::vocab::{Vocab, VocabError};
 use super::wordpiece::WordPiece;
+use crate::encoder::input::TextTokenizer;
+use crate::executor::{
+    TENSOR_ADDED_TOKENS, TENSOR_BPE_MERGES, TENSOR_CHARSMAP, TENSOR_UNIGRAM_SCORES,
+    TENSOR_VOCABULARY,
+};
+use crate::weights::descriptor::TokenizerKind;
+use crate::weights::model_file::{ModelFile, ModelFileError};
 
 /// Why a graph model's tokenizer does not build.
 #[derive(Debug, Clone, PartialEq)]
@@ -89,6 +98,70 @@ struct BpeModel<'a> {
     add_prefix_space: bool,
 }
 
+/// The most special tokens between the two texts of a pair template.
+const MAX_SEPARATOR: usize = 4;
+
+/// The special tokens between the two texts of a pair template.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Separator {
+    ids: [u32; MAX_SEPARATOR],
+    len: usize,
+}
+
+impl Separator {
+    fn push(&mut self, id: u32) -> Result<(), GraphTokenizerError> {
+        let slot = self.ids.get_mut(self.len).ok_or(PAIR_TEMPLATE)?;
+        *slot = id;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        &self.ids[..self.len]
+    }
+}
+
+/// The error of a pair template the input step cannot write.
+const PAIR_TEMPLATE: GraphTokenizerError =
+    GraphTokenizerError::Setting(crate::executor::PARAM_TOKENIZER_PAIR_TEMPLATE);
+
+/// What the input of a pair takes from the template: the special tokens between the two texts and where the tokens of
+/// type 1 start, counted from the first of them. The input step puts the special tokens of a single text around the
+/// pair, so the template has those before the first text and after the second; the token types go from 0 to 1 once.
+fn pair_parts(post: &PostSettings<'_>) -> Result<(Separator, Option<usize>), GraphTokenizerError> {
+    let template = PairTemplate::parse(post.pair_template).ok_or(PAIR_TEMPLATE)?;
+    let id = |part| match part {
+        TemplatePart::Cls => post.cls_id.ok_or(PAIR_TEMPLATE),
+        TemplatePart::Sep => post.sep_id.ok_or(PAIR_TEMPLATE),
+        TemplatePart::A | TemplatePart::B => Err(PAIR_TEMPLATE),
+    };
+    let (mut before, mut separator, mut after) = (Vec::new(), Separator::default(), Vec::new());
+    let (mut phase, mut type_one) = (0, None);
+    for item in &template.0 {
+        if item.type_id == 1 && type_one.is_none() {
+            // Type 1 starts between the texts or on the second one, never before or after it.
+            if phase != 1 {
+                return Err(PAIR_TEMPLATE);
+            }
+            type_one = Some(separator.len);
+        }
+        if item.type_id == 0 && type_one.is_some() {
+            return Err(PAIR_TEMPLATE);
+        }
+        match (item.part, phase) {
+            (TemplatePart::A, _) => phase = 1,
+            (TemplatePart::B, _) => phase = 2,
+            (part, 0) => before.push(id(part)?),
+            (part, 1) => separator.push(id(part)?)?,
+            (part, _) => after.push(id(part)?),
+        }
+    }
+    if before[..] != *post.cls_id.as_slice() || after[..] != *post.sep_id.as_slice() {
+        return Err(PAIR_TEMPLATE);
+    }
+    Ok((separator, type_one))
+}
+
 /// A graph model's tokenizer.
 #[derive(Debug, Clone, Copy)]
 pub struct GraphTokenizer<'a> {
@@ -97,6 +170,10 @@ pub struct GraphTokenizer<'a> {
     sep: Option<u32>,
     /// The ids of the text at most.
     room: usize,
+    /// The special tokens between the two texts of a pair.
+    separator: Separator,
+    /// Where the tokens of type 1 of a pair start, from the separator.
+    type_one: Option<usize>,
 }
 
 /// The memory of a graph tokenizer, reused from text to text.
@@ -210,7 +287,33 @@ impl<'a> GraphTokenizer<'a> {
                 })
             }
         };
-        Ok(GraphTokenizer { model, cls: post.cls_id, sep: post.sep_id, room })
+        let (separator, type_one) = pair_parts(post)?;
+        Ok(GraphTokenizer { model, cls: post.cls_id, sep: post.sep_id, room, separator, type_one })
+    }
+
+    /// The tokenizer a graph model file carries, for the model's maximum length, with the merges [`file_merges`]
+    /// read from the same file.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphTokenizerError`] for a setting or a tensor the tokenizer does not read.
+    pub fn of_file(
+        file: &ModelFile<'a>,
+        merges: Option<&'a Merges>,
+    ) -> Result<GraphTokenizer<'a>, GraphTokenizerError> {
+        let d = file.descriptor();
+        let settings = GraphTokenizerSettings::from_descriptor(d).map_err(file_error)?;
+        let bytes = |name: &'static str| file.tensor(name).map(|t| t.bytes());
+        let tensors = TokenizerTensors {
+            vocabulary: bytes(TENSOR_VOCABULARY)
+                .ok_or(GraphTokenizerError::Missing(TENSOR_VOCABULARY))?,
+            added_tokens: bytes(TENSOR_ADDED_TOKENS)
+                .ok_or(GraphTokenizerError::Missing(TENSOR_ADDED_TOKENS))?,
+            unigram_scores: bytes(TENSOR_UNIGRAM_SCORES),
+            charsmap: bytes(TENSOR_CHARSMAP),
+            merges,
+        };
+        GraphTokenizer::new(&settings, d.max_tokens, tensors)
     }
 
     /// Appends the ids of `text` with its special tokens to `out`: what the graph receives.
@@ -270,6 +373,69 @@ impl BpeModel<'_> {
             pos = next + len;
         }
         Summary { tokens: counter.kept(), truncated: counter.is_full() }
+    }
+}
+
+/// A setting of the file the reader accepted that the tokenizer still cannot take.
+fn file_error(e: ModelFileError) -> GraphTokenizerError {
+    match e {
+        ModelFileError::MissingParameter(key) | ModelFileError::InvalidParameter(key) => {
+            GraphTokenizerError::Setting(key)
+        }
+        _ => PAIR_TEMPLATE,
+    }
+}
+
+/// The merges of the BPE tokenizer a graph model file carries, read once; `None` for another tokenizer.
+///
+/// # Errors
+///
+/// [`GraphTokenizerError`] for a vocabulary or merges the tokenizer does not read.
+pub fn file_merges(file: &ModelFile<'_>) -> Result<Option<Merges>, GraphTokenizerError> {
+    if file.descriptor().tokenizer != TokenizerKind::Bpe {
+        return Ok(None);
+    }
+    let bytes = |name: &'static str| {
+        file.tensor(name).map(|t| t.bytes()).ok_or(GraphTokenizerError::Missing(name))
+    };
+    let pieces =
+        Vocab::from_bytes(bytes(TENSOR_VOCABULARY)?).map_err(GraphTokenizerError::Vocab)?;
+    Merges::from_bytes(bytes(TENSOR_BPE_MERGES)?, pieces.len())
+        .map(Some)
+        .map_err(GraphTokenizerError::Merges)
+}
+
+/// The input step of an encoder of level 2 ([`crate::encoder::input`]): the ids of a text without its special tokens,
+/// the special tokens of a single text, and those between the two texts of a pair and their token types, as the
+/// model's pair template gives them.
+impl TextTokenizer for GraphTokenizer<'_> {
+    fn encode(
+        &self,
+        text: &str,
+        max_tokens: usize,
+        scratch: &mut Scratch,
+        out: &mut Vec<u32>,
+    ) -> bool {
+        let start = out.len();
+        let summary = match &self.model {
+            Model::Stream(t) => t.encode(text, scratch, out),
+            Model::Bpe(m) => m.encode(self.room, text, &mut GraphScratch::new(), out),
+        };
+        let over = out.len() - start > max_tokens;
+        out.truncate(start + max_tokens);
+        summary.truncated || over
+    }
+
+    fn special_tokens(&self) -> (&[u32], &[u32]) {
+        (self.cls.as_slice(), self.sep.as_slice())
+    }
+
+    fn pair_separator(&self) -> &[u32] {
+        self.separator.as_slice()
+    }
+
+    fn second_type_from(&self) -> Option<usize> {
+        self.type_one
     }
 }
 

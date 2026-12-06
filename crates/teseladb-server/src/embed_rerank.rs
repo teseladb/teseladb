@@ -18,6 +18,7 @@ use std::time::Instant;
 
 use teseladb_embed::encoder::input::TextTokenizer;
 use teseladb_embed::encoder::job::{Embedding, JobError, ScoreRequest, TextOutput};
+use teseladb_embed::tokenizer::stream::Scratch;
 use teseladb_infer::exec::{Budget, Cancellation, Deadline};
 use teseladb_meta::embedding_models::{
     EmbeddingModels, ModelEntry, ModelKind, ModelLevel, ModelState,
@@ -104,12 +105,12 @@ pub fn catalog_entry<'m>(
     Ok(entry)
 }
 
-/// The cross encoder of `entry` as this node holds it: the model its keeper prepared and its tokenizer.
+/// The cross encoder of `entry` as this node holds it: the model its keeper prepared and the tokenizer its file
+/// carries.
 ///
 /// # Errors
 ///
-/// `EmbeddingInferenceUnavailable` when this node holds no prepared copy of the file; `EmbeddingModelNotReady` when
-/// it cannot read the model's tokenizer.
+/// `EmbeddingInferenceUnavailable` when this node holds no prepared copy of the file.
 pub fn held(entry: &ModelEntry) -> Result<CrossEncoder, CommandError> {
     let prepared = embed_prepare::prepared(&entry.sha256).ok_or_else(|| {
         CommandError::new(
@@ -117,25 +118,57 @@ pub fn held(entry: &ModelEntry) -> Result<CrossEncoder, CommandError> {
             format!("this node holds no prepared copy of rerank model {}", entry.name),
         )
     })?;
-    let tokenizer = graph_tokenizer(&prepared).map_err(|why| {
-        CommandError::new(
-            EMBEDDING_MODEL_NOT_READY,
-            format!("rerank model {} is not ready on this node: {why}", entry.name),
-        )
-    })?;
+    let tokenizer = file_tokenizer(&prepared);
     Ok(CrossEncoder { name: entry.name.clone(), prepared, tokenizer })
 }
 
-/// The tokenizer of a graph model. A graph file carries no tensors of its tokenizer
-/// ([`teseladb_embed::executor::Executor::tokenizer_tensors`]): the node reads it with the tokenizers of level 2,
-/// which this binary does not have yet.
-fn graph_tokenizer(prepared: &PreparedGraph) -> Result<SharedTokenizer, String> {
-    Err(prepared.with_model(|m| {
-        format!(
-            "this node does not read the tokenizer of the graph model of {} tokens",
-            m.max_tokens()
-        )
-    }))
+/// The tokenizer a graph model file carries (`contracts/model-catalog.md`, «Tensores de cada ejecutor»), which the
+/// keeper built with the prepared model: the texts go through it, and its special tokens are copied once.
+struct FileTokenizer {
+    prepared: Arc<PreparedGraph>,
+    before: Vec<u32>,
+    after: Vec<u32>,
+    separator: Vec<u32>,
+    second_type: Option<usize>,
+}
+
+impl TextTokenizer for FileTokenizer {
+    fn encode(
+        &self,
+        text: &str,
+        max_tokens: usize,
+        scratch: &mut Scratch,
+        out: &mut Vec<u32>,
+    ) -> bool {
+        self.prepared.with_tokenizer(|t| TextTokenizer::encode(t, text, max_tokens, scratch, out))
+    }
+
+    fn special_tokens(&self) -> (&[u32], &[u32]) {
+        (&self.before, &self.after)
+    }
+
+    fn pair_separator(&self) -> &[u32] {
+        &self.separator
+    }
+
+    fn second_type_from(&self) -> Option<usize> {
+        self.second_type
+    }
+}
+
+/// The tokenizer of the model `prepared` holds.
+fn file_tokenizer(prepared: &Arc<PreparedGraph>) -> SharedTokenizer {
+    let (before, after, separator, second_type) = prepared.with_tokenizer(|t| {
+        let (before, after) = TextTokenizer::special_tokens(t);
+        (before.to_vec(), after.to_vec(), t.pair_separator().to_vec(), t.second_type_from())
+    });
+    Arc::new(FileTokenizer {
+        prepared: Arc::clone(prepared),
+        before,
+        after,
+        separator,
+        second_type,
+    })
 }
 
 /// The `embedTokensPerSecond` of the tenant of a call (026 FR-071, FR-088).

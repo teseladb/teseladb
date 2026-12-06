@@ -37,6 +37,13 @@ pub trait TextTokenizer {
     fn pair_separator(&self) -> &[u32] {
         self.special_tokens().1
     }
+
+    /// Where the tokens of type 1 of a pair start, counted from the first token of [`TextTokenizer::pair_separator`]:
+    /// by default after it, on the second text, as `[CLS] A [SEP] B:1 [SEP]:1` gives them; `None` for a template whose
+    /// tokens are all of type 0.
+    fn second_type_from(&self) -> Option<usize> {
+        Some(self.pair_separator().len())
+    }
 }
 
 /// The stream tokenizer, whose template has no special tokens: the caps it was built with cut first, then
