@@ -2173,6 +2173,50 @@ mod tests {
         assert!(!out.iter().any(|c| matches!(c, Group0Command::RelocateRange { .. })), "{out:?}");
     }
 
+    /// 026 T192 (C# driver, 30 s timeouts on `drop` and on writes): the vacant ranges the dropped
+    /// collections of a run left lay one after the other, each partition on another core. Each one
+    /// moved to the core of its left neighbour while that neighbour, vacant too, moved to the core
+    /// of its own: range 549 went from core 1 to 0 and back within 20 s, and the exports of those
+    /// moves waited up to 17 s behind each other in the cores' storage. A vacant range whose left
+    /// neighbour is vacant on another core waits for it to merge into its own left neighbour.
+    #[test]
+    fn a_vacant_range_waits_for_a_vacant_left_neighbour_on_another_core() {
+        use crate::merges::Merges;
+        use teseladb_keys::KeyBuilder;
+        use teseladb_keys::partition::Partitions;
+        let edge = |n: u32| KeyBuilder::collection_start(0, n).as_bytes().to_vec();
+        let mut o = One::new();
+        let descs = || vec![desc(1, &edge(10), &edge(13)), desc(2, &edge(13), &edge(16))];
+        let ranges = |descs: Vec<RangeDesc>, live: u32| Ranges {
+            descs,
+            occupied: Occupied::of([(0, Partitions::single(live))].into_iter(), &BTreeSet::new()),
+            ..Ranges::default()
+        };
+        o.r.set(&ranges(descs(), 10));
+        let lsm = o.lsm.clone();
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        o.run(50);
+        let ask = |o: &mut One| {
+            let lsm = o.lsm.clone();
+            let mut m = Merges::new(ME, 1, Nanos::from_secs(600));
+            m.step(&mut o.core, &mut o.host, &mut o.r, &lsm, o.now)
+        };
+        let moves = |out: &[Group0Command]| {
+            out.iter().any(|c| matches!(c, Group0Command::RelocateRange { group: GroupId(2), .. }))
+        };
+        let mut far = descs();
+        far[0].core = 2;
+        // Range 1 holds the live collection 10 on core 2: the vacant range 2 moves there.
+        o.r.set(&ranges(far.clone(), 10));
+        let out = ask(&mut o);
+        assert!(moves(&out), "{out:?}");
+        // Range 1 holds only the numbers of dropped collections too (collection 20 lives on): it
+        // goes to the core of its own left neighbour first, and range 2 waits.
+        o.r.set(&ranges(far, 20));
+        let out = ask(&mut o);
+        assert!(!moves(&out), "{out:?}");
+    }
+
     #[test]
     fn neighbours_ask_to_merge_only_when_paired_free_small_and_cold() {
         use crate::merges::Merges;
