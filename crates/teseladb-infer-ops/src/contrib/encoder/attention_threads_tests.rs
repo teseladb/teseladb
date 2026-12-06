@@ -33,19 +33,35 @@ fn tasks_at_four(build: &dyn Fn() -> OpTester) -> usize {
     tasks
 }
 
+/// Tokens of each batch of [`gqa`].
+const GQA_TOKENS: usize = 256;
+/// Head size of [`gqa`].
+const GQA_HEAD_SIZE: usize = 64;
+
 /// A prompt of GroupQueryAttention: 2 batches of 256 tokens, 8 heads over 4 key-value heads of 64.
 fn gqa(path: Path, output_qk: bool) -> OpTester {
-    let (b, s, n, kv, h) = (2, 256, 8, 4, 64);
+    gqa_case(path, output_qk, false, [GQA_TOKENS as i32 - 1; 2])
+}
+
+/// [`gqa`] with the rotary embedding when `rotary`, and `seqlens_k` per batch (a batch shorter than the prompt is
+/// padded on the right).
+fn gqa_case(path: Path, output_qk: bool, rotary: bool, seqlens_k: [i32; 2]) -> OpTester {
+    let (b, s, n, kv, h) = (2, GQA_TOKENS, 8, 4, GQA_HEAD_SIZE);
     let mut t = tester_for(path);
     t.add_attribute_int("num_heads", n as i64).add_attribute_int("kv_num_heads", kv as i64);
     t.add_input::<f32>(&[b, s, n * h], &uniform(1, b * s * n * h, -1.0, 1.0));
     t.add_input::<f32>(&[b, s, kv * h], &uniform(2, b * s * kv * h, -1.0, 1.0));
     t.add_input::<f32>(&[b, s, kv * h], &uniform(3, b * s * kv * h, -1.0, 1.0));
     t.add_optional_input_edge::<f32>().add_optional_input_edge::<f32>();
-    t.add_input::<i32>(&[b], &[s as i32 - 1; 2]).add_input::<i32>(&[1], &[s as i32]);
-    for _ in 0..3 {
-        t.add_optional_input_edge::<f32>();
+    t.add_input::<i32>(&[b], &seqlens_k).add_input::<i32>(&[1], &[s as i32]);
+    if rotary {
+        t.add_attribute_int("do_rotary", 1);
+        t.add_input::<f32>(&[s, h / 2], &uniform(4, s * h / 2, -1.0, 1.0));
+        t.add_input::<f32>(&[s, h / 2], &uniform(5, s * h / 2, -1.0, 1.0));
+    } else {
+        t.add_optional_input_edge::<f32>().add_optional_input_edge::<f32>();
     }
+    t.add_optional_input_edge::<f32>();
     t.add_optional_input_edge::<f32>().add_optional_input_edge::<f32>();
     t.add_output::<f32>(&[b, s, n * h], &vec![0.0; b * s * n * h]);
     t.add_output::<f32>(&[b, kv, s, h], &vec![0.0; b * kv * s * h]);
@@ -63,6 +79,29 @@ fn gqa(path: Path, output_qk: bool) -> OpTester {
 #[test]
 fn group_query_attention_by_blocks_copies_by_cost_and_splits_its_tasks_by_thread() {
     assert_eq!(tasks_at_four(&|| gqa(Path::Registered, false)), 8 + 4);
+}
+
+/// `gqa_attention_base.h:1232-1287`: batches of different lengths run one after the other, each through
+/// `MlasFlashAttentionGQA` with the pool, one task per thread each, after the same copy into the caches.
+#[test]
+fn ragged_batches_each_split_their_tasks_by_thread() {
+    let ragged = || gqa_case(Path::Registered, false, false, [GQA_TOKENS as i32 - 1, 200]);
+    assert_eq!(tasks_at_four(&ragged), 8 + 2 * 4);
+}
+
+/// `group_query_attention.cc`: the rotary embedding of the query and of the key goes through `RunRotaryEmbedding`
+/// with the pool, `TryParallelFor` over the heads of every token at `2 · 64 · 4 + 32 · 64` cycles each.
+#[test]
+fn group_query_attention_rotates_its_heads_with_the_pool() {
+    let cost = teseladb_infer::exec::parallel::TensorOpCost::cycles(2560.0);
+    let rotary_blocks = |heads: usize| {
+        teseladb_infer::exec::parallel::blocks(2 * GQA_TOKENS * heads, &cost, 4).len()
+    };
+    let with =
+        tasks_at_four(&|| gqa_case(Path::Registered, false, true, [GQA_TOKENS as i32 - 1; 2]));
+    let without = tasks_at_four(&|| gqa(Path::Registered, false));
+    assert!(rotary_blocks(4) > 1);
+    assert_eq!(with, without + rotary_blocks(8) + rotary_blocks(4));
 }
 
 /// `gqa_attention_base.h:1356`: with the scores written out the heads go to the same `TryParallelFor`, each writing

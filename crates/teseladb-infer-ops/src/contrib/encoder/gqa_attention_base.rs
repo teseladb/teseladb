@@ -439,8 +439,8 @@ impl GqaAttentionBase {
         if common_past_seqlen.is_some() {
             return args.run_threaded(parallel, kernel, output).map_err(math_error);
         }
-        // Batch by batch on the calling thread, each with its own total sequence and past and its tasks split over
-        // the threads, as the original's fallback (`gqa_attention_base.h:1232-1287`).
+        // Batch by batch, each with its own total sequence and past and its tasks split over the threads, as the
+        // original's fallback (`gqa_attention_base.h:1232-1287`).
         let cache_len = self.kv_num_heads * run.present_buffer * h;
         output.chunks_mut(batch_len).enumerate().try_for_each(|(batch, out)| {
             let total = totals[batch];
@@ -465,7 +465,7 @@ impl GqaAttentionBase {
                 flash_decoding: false,
                 ..args
             };
-            one.run_batch(kernel, 0, out).map_err(math_error)
+            one.run_threaded(parallel, kernel, out).map_err(math_error)
         })
     }
 
