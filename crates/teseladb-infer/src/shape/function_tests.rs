@@ -556,6 +556,22 @@ fn function_test_rejects_recursive_local_functions() {
     assert_eq!(e, FunctionError::Recursive { op: "recursive_if".into() });
 }
 
+/// The original's `FunctionTest.RejectsZeroInputFunctionCalledWithInput`: a call may not give inputs to a function
+/// that declares none. The expansion refuses more actual than formal inputs, with its own message.
+#[test]
+fn function_test_rejects_zero_input_function_called_with_input() {
+    let main =
+        r#"<opset_import: [ "" : 16, "local" : 1 ]> agraph (x) => (y) { y = local.zerofun (x) }"#;
+    let zerofun = r#"<opset_import: [ "" : 16 ], domain: "local"> zerofun () => (ly) {
+        ly = Constant <value = float[1] {2.0}> ()
+    }"#;
+    let e = expand_model(&local_model(main, &[zerofun])).expect_err("refused");
+    assert!(
+        e.to_string().contains("cannot exceed number of formal parameters in a call of 'zerofun'"),
+        "{e}"
+    );
+}
+
 #[test]
 fn function_test_attr_name() {
     let main = r#"<opset_import: [ "" : 16, "local" : 1 ]> agraph (x) => (y) {
