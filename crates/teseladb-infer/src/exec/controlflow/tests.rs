@@ -1719,6 +1719,36 @@ fn scan8_invalid_input() {
     invalid_input(true);
 }
 
+/// The original's `Scan8.NumScanInputs*` (fix between 1.29.0 and 1.31.1, 026 T338): the opset 8 Scan of
+/// `RunTest_v8` with `num_scan_inputs` set to `value`, which must fail with `message`.
+fn scan8_num_scan_inputs_fails(value: i64, message: &str) {
+    let model = scan_model(
+        scan_subgraph(ScanOptions { is_v8: true, ..ScanOptions::default() }),
+        8,
+        &["", "scan_loop_state_in_0", "scan_input_0", "scan_input_1"],
+        &SCAN_OUTPUTS,
+        vec![int("num_scan_inputs", value)],
+    );
+    let inputs = [
+        input_f32(&[1, 1], &[0.0]),
+        input_f32(&[1, 2, 2], &[1.0, 2.0, 3.0, 4.0]),
+        input_f32(&[1, 2, 2], &[-1.0, -2.0, -3.0, -4.0]),
+    ];
+    let failure =
+        run_with(model, &scan_weights(false), &inputs, &Run::default()).expect_err("it fails");
+    assert!(failure.message().contains(message), "{} does not say {message}", failure.message());
+}
+
+// Scan8.NumScanInputsExceedsVariadicInputs and Scan8.NumScanInputsIsZero
+#[test]
+fn scan8_num_scan_inputs_out_of_range() {
+    scan8_num_scan_inputs_fails(
+        10,
+        "Invalid 'num_scan_inputs' of 10. Value must be between 1 and 3",
+    );
+    scan8_num_scan_inputs_fails(0, "Invalid 'num_scan_inputs' of 0. Value must be between 1 and 3");
+}
+
 #[test]
 fn scan9_invalid_input() {
     invalid_input(false);

@@ -93,12 +93,17 @@ fn read_axes(info: &KernelInfo<'_>, name: &str, count: usize) -> Result<Vec<i64>
 pub fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     info_subgraph(info, BODY)?;
     let v8 = info.def().since_version().0 < FIRST_VERSION_WITHOUT_BATCH;
-    let scan_inputs = usize::try_from(info.attr_int("num_scan_inputs")?)
+    let value = info.attr_int("num_scan_inputs")?;
+    let scan_inputs = usize::try_from(value)
         .map_err(|_| KernelError::Invalid("a negative num_scan_inputs".into()))?;
     let variadic = info.input_count().saturating_sub(usize::from(v8));
-    let state = variadic.checked_sub(scan_inputs).ok_or_else(|| {
-        KernelError::Invalid("num_scan_inputs is over the inputs of the node".into())
-    })?;
+    // The original's `ValidateNumScanInputs` of 1.31.1: one scan input at least, and no more than the inputs.
+    if scan_inputs == 0 || scan_inputs > variadic {
+        return Err(KernelError::Invalid(format!(
+            "Invalid 'num_scan_inputs' of {value}. Value must be between 1 and {variadic}"
+        )));
+    }
+    let state = variadic - scan_inputs;
     let scan_outputs = info.output_count().checked_sub(state).ok_or_else(|| {
         KernelError::Invalid("the node has fewer outputs than loop state values".into())
     })?;
