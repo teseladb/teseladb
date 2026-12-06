@@ -9,8 +9,8 @@
 //! A Cast between the Transpose and the MatMul is moved before the Transpose first. A Transpose that other nodes
 //! still read stays.
 //!
-//! The FusedMatMul flags and `alpha` of an existing FusedMatMul are read as the attributes the node has, an absent
-//! one as the schema's default (0 for the flags, 1 for `alpha`), which the model's resolution writes in the original.
+//! The flags and `alpha` of an existing FusedMatMul are read as the node has them: the resolution of the graph
+//! writes the schema's defaults into it.
 
 use std::collections::BTreeMap;
 
@@ -25,7 +25,7 @@ use crate::tensor::DataType;
 const CONTRIB: &str = teseladb_names::ONNX_DOMAIN_CONTRIB;
 /// The version of the FusedMatMul schema of the original's own domain.
 const FUSED_MATMUL_VERSION: i64 = 1;
-/// The `alpha` of the FusedMatMul schema.
+/// The `alpha` of a FusedMatMul made from a MatMul, as the original.
 const DEFAULT_ALPHA: f32 = 1.0;
 
 /// Fuses a MatMul and the Transposes before it into a FusedMatMul.
@@ -225,7 +225,9 @@ impl Pass {
             trans_b.trans ^= flag(&node, "transB");
             trans_a.batch ^= flag(&node, "transBatchA");
             trans_b.batch ^= flag(&node, "transBatchB");
-            alpha = node.attribute("alpha").and_then(Attribute::as_float).unwrap_or(DEFAULT_ALPHA);
+            if let Some(a) = node.attribute("alpha").and_then(Attribute::as_float) {
+                alpha = a;
+            }
         }
         let int = |name: &str, v: bool| Attribute {
             name: name.to_string(),
