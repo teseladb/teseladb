@@ -7,6 +7,8 @@
 //!   caps of a batch.
 //! - [`pooling`] and [`output`], the native output: the pooling of the vectors of the tokens, the Matryoshka cut and
 //!   the normalization in the reference's order, and the weight per term of a sparse model.
+//! - [`cross`], the cross encoder: the pair of query and text in the model's template, cut as the reference tokenizer
+//!   cuts a pair, and the score of the graph's output through `scoreActivation` (FR-086).
 //! - [`graph_model`], the model of the `graph` executor loaded from its model file: checked against its descriptor and
 //!   prepared for the node's CPU.
 //! - [`job`], the embedding job: native input, the graph within its budget and native output, batch by batch, with

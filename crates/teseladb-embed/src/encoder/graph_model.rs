@@ -3,8 +3,8 @@
 //!
 //! 1. The weights of the graph are the tensors `graph/0`, `graph/1`… of the file, in the order of their index, which
 //!    the graph section refers to; they stay borrowed from the file's pages ([`graph_weights`]).
-//! 2. The parameters of `architecture` give the token inputs, the output, the padding token, the operator set and the
-//!    bound of memory. The load check of `teseladb-infer` reads the graph section within its limits and checks the
+//! 2. The parameters of `architecture` give the token inputs, the output, the padding token, the operator set, the
+//!    bound of memory and the activation of a cross encoder's score. The load check of `teseladb-infer` reads the graph section within its limits and checks the
 //!    weights, each node against its operator, the inference redone over the whole graph, and the inputs and the
 //!    output against the descriptor: the inputs it names, of `i64` or `i32` and rank 2, and the output of `f32` with
 //!    the rank of the kind of output. A fixed last dimension of the output is then checked against the descriptor's
@@ -29,8 +29,9 @@ use teseladb_infer::tensor::{DataType, Dim};
 
 use super::input::{GraphInput, Prefixes, TokenInput};
 use crate::executor::{
-    Executor, GRAPH_WEIGHT_PREFIX, PARAM_ATTENTION_MASK, PARAM_INPUT_IDS, PARAM_MEMORY_BYTES,
-    PARAM_OPERATOR_SET, PARAM_OUTPUT, PARAM_PADDING_TOKEN, PARAM_TOKEN_TYPE_IDS,
+    ACTIVATION_IDENTITY, ACTIVATION_SIGMOID, Executor, GRAPH_WEIGHT_PREFIX, PARAM_ATTENTION_MASK,
+    PARAM_INPUT_IDS, PARAM_MEMORY_BYTES, PARAM_OPERATOR_SET, PARAM_OUTPUT, PARAM_PADDING_TOKEN,
+    PARAM_SCORE_ACTIVATION, PARAM_TOKEN_TYPE_IDS,
 };
 use crate::import::ScoreActivation;
 use crate::weights::descriptor::{Descriptor, Kind, Pooling};
@@ -149,6 +150,7 @@ struct Architecture<'a> {
     padding_token: u32,
     operator_set: u32,
     memory_bytes: usize,
+    score_activation: ScoreActivation,
 }
 
 impl<'a> Architecture<'a> {
@@ -158,7 +160,17 @@ impl<'a> Architecture<'a> {
         let uint =
             |key| d.parameter(key).and_then(|v| v.as_uint()).ok_or(GraphModelError::Parameter(key));
         let narrow = |key, v: u64| u32::try_from(v).map_err(|_| GraphModelError::Parameter(key));
+        // The reader of the model file requires it of a cross encoder alone, with one of the two names.
+        let score_activation = match d.kind {
+            Kind::CrossEncoder => match text(PARAM_SCORE_ACTIVATION)? {
+                ACTIVATION_IDENTITY => ScoreActivation::Identity,
+                ACTIVATION_SIGMOID => ScoreActivation::Sigmoid,
+                _ => return Err(GraphModelError::Parameter(PARAM_SCORE_ACTIVATION)),
+            },
+            Kind::Embedding | Kind::Sparse => ScoreActivation::Identity,
+        };
         Ok(Architecture {
+            score_activation,
             input_ids: text(PARAM_INPUT_IDS)?,
             attention_mask: text(PARAM_ATTENTION_MASK)?,
             token_type_ids: d.parameter(PARAM_TOKEN_TYPE_IDS).and_then(|v| v.as_text()),
@@ -198,6 +210,7 @@ pub struct GraphModel<'w> {
     max_tokens: u32,
     padding_token: u32,
     prefixes: Prefixes<'w>,
+    score_activation: ScoreActivation,
 }
 
 impl<'w> GraphModel<'w> {
@@ -262,6 +275,7 @@ impl<'w> GraphModel<'w> {
             max_tokens: d.max_tokens,
             padding_token: arch.padding_token,
             prefixes: Prefixes { query: d.query_prefix, document: d.document_prefix },
+            score_activation: arch.score_activation,
         })
     }
 
@@ -337,10 +351,10 @@ impl<'w> GraphModel<'w> {
         self.prefixes
     }
 
-    /// The activation of the score of a cross encoder (stub).
+    /// The activation of the score of a cross encoder; `identity` for the other kinds.
     #[must_use]
     pub fn score_activation(&self) -> ScoreActivation {
-        ScoreActivation::Identity
+        self.score_activation
     }
 }
 

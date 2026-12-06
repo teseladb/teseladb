@@ -9,7 +9,7 @@
 //!
 //! The token tensors of a batch are `(texts, tokens)` in the type each input of the graph declares, `i64` or `i32`:
 //! the ids with the padding token after each text, the mask at 1 on the tokens and 0 on the padding, and the token
-//! types at 0 when the graph takes them. Their memory is reserved from the job's ([`JobMemory`]): a batch that does
+//! types when the graph takes them: 0, and 1 on the second text of a pair of a cross encoder ([`super::cross`]). Their memory is reserved from the job's ([`JobMemory`]): a batch that does
 //! not fit reserves nothing.
 
 use std::fmt;
@@ -193,29 +193,39 @@ impl fmt::Display for InputError {
 
 impl std::error::Error for InputError {}
 
-/// The value of input `role` at token `i` of `text`.
-fn value(role: TokenInput, text: &[u32], i: usize, padding: u32) -> i64 {
+/// The texts of a batch as the token tensors take them.
+struct TokenBatch<'b> {
+    texts: &'b [&'b [u32]],
+    /// Where the second text of each pair starts; empty for single texts.
+    seconds: &'b [usize],
+    tokens: usize,
+    padding: u32,
+}
+
+/// The value of input `role` at token `i` of `text`, whose tokens from `second` on are of type 1.
+fn value(role: TokenInput, text: &[u32], second: usize, i: usize, padding: u32) -> i64 {
     match (role, text.get(i)) {
         (TokenInput::Ids, Some(&id)) => i64::from(id),
         (TokenInput::Ids, None) => i64::from(padding),
         (TokenInput::Mask, token) => i64::from(token.is_some()),
-        (TokenInput::TokenTypes, _) => 0,
+        (TokenInput::TokenTypes, token) => i64::from(token.is_some() && i >= second),
     }
 }
 
 /// The tensor of one input: `(texts, tokens)`.
 fn input_tensor(
     input: GraphInput,
-    texts: &[&[u32]],
-    tokens: usize,
-    padding: u32,
+    batch: &TokenBatch<'_>,
     memory: &mut JobMemory,
 ) -> Result<Tensor<'static>, InputError> {
-    let shape = TensorShape::new(&[texts.len(), tokens]).map_err(InputError::Shape)?;
+    let (tokens, padding) = (batch.tokens, batch.padding);
+    let shape = TensorShape::new(&[batch.texts.len(), tokens]).map_err(InputError::Shape)?;
     let bytes = shape.size().map_err(InputError::Shape)?.saturating_mul(input.dtype.size());
     memory.check(bytes).map_err(InputError::Tensor)?;
-    let values =
-        texts.iter().flat_map(|t| (0..tokens).map(move |i| value(input.role, t, i, padding)));
+    let values = batch.texts.iter().enumerate().flat_map(|(row, t)| {
+        let second = batch.seconds.get(row).copied().unwrap_or(usize::MAX);
+        (0..tokens).map(move |i| value(input.role, t, second, i, padding))
+    });
     let tensor = match input.dtype {
         DataType::I64 => Tensor::from_vec(shape, values.collect(), memory),
         DataType::I32 => {
@@ -243,7 +253,7 @@ pub fn batch_tensors(
     padding: u32,
     memory: &mut JobMemory,
 ) -> Result<Vec<Tensor<'static>>, InputError> {
-    batch_tensors_stub(inputs, texts, tokens, padding, memory)
+    tensors_of(inputs, &TokenBatch { texts, seconds: &[], tokens, padding }, memory)
 }
 
 /// The token tensors of a batch of pairs: as [`batch_tensors`], with the token types at 1 from `seconds[i]`, where the
@@ -255,24 +265,23 @@ pub fn batch_tensors(
 pub fn pair_batch_tensors(
     inputs: &[GraphInput],
     texts: &[&[u32]],
-    _seconds: &[usize],
+    seconds: &[usize],
     tokens: usize,
     padding: u32,
     memory: &mut JobMemory,
 ) -> Result<Vec<Tensor<'static>>, InputError> {
-    batch_tensors_stub(inputs, texts, tokens, padding, memory)
+    tensors_of(inputs, &TokenBatch { texts, seconds, tokens, padding }, memory)
 }
 
-fn batch_tensors_stub(
+/// The tensors of `inputs` for `batch`; nothing stays reserved when one fails.
+fn tensors_of(
     inputs: &[GraphInput],
-    texts: &[&[u32]],
-    tokens: usize,
-    padding: u32,
+    batch: &TokenBatch<'_>,
     memory: &mut JobMemory,
 ) -> Result<Vec<Tensor<'static>>, InputError> {
     let mut out = Vec::with_capacity(inputs.len());
     for &input in inputs {
-        match input_tensor(input, texts, tokens, padding, memory) {
+        match input_tensor(input, batch, memory) {
             Ok(t) => out.push(t),
             Err(e) => {
                 for t in out {
