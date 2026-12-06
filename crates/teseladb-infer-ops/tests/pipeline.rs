@@ -18,6 +18,13 @@ use teseladb_infer::plan::prepare::prepare;
 use teseladb_infer::shape::infer::infer_model;
 use teseladb_infer::tensor::{DataType, Dim, Element, JobMemory, Tensor, TensorShape};
 
+#[path = "pipeline/builder.rs"]
+mod builder;
+#[path = "pipeline/cases.rs"]
+mod cases;
+#[path = "pipeline/fusion_cases.rs"]
+mod fusion_cases;
+
 /// The folder of the optimizers, whose `testdata` folders hold the pinned graphs.
 const OPTIMIZE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../teseladb-infer/src/optimize");
 /// The size a dimension without a fixed size runs at.
@@ -221,6 +228,12 @@ fn run(
         .map_err(|e| e.to_string())
 }
 
+/// The pipeline's options for a model: the defaults, with the version of the standard domain it imports.
+fn options_of(model: &Model) -> PipelineOptions {
+    let standard_opset = model.opsets.iter().find(|o| o.domain.is_empty()).map(|o| o.version);
+    PipelineOptions { standard_opset, ..PipelineOptions::default() }
+}
+
 /// What a pinned graph gives: the outputs as loaded and once optimized, or why the graph as loaded does not run.
 enum Outcome {
     Compared(Result<(), String>),
@@ -248,7 +261,7 @@ fn check_file(registry: &KernelRegistry, path: &Path) -> Outcome {
     };
     let mut graph = model.graph.clone();
     let mut weights = loaded.weights.clone();
-    let result = optimize(&mut graph, &mut weights, &PipelineOptions::default(), registry)
+    let result = optimize(&mut graph, &mut weights, &options_of(&model), registry)
         .map_err(|e| format!("optimize: {e}"))
         .and_then(|_| {
             let optimized = Model { graph, ..model };
@@ -482,7 +495,6 @@ const SECOND_PASS_CHANGES: &[(&str, &str)] = &[
 #[test]
 fn each_test_graph_gives_the_same_graph_in_two_runs_and_a_second_pass_changes_nothing() {
     let registry = teseladb_infer_ops::cpu_kernels().expect("the registry");
-    let options = PipelineOptions::default();
     let mut failures = Vec::new();
     for path in graph_files() {
         let name = path.strip_prefix(OPTIMIZE_DIR).unwrap_or(&path).display().to_string();
@@ -491,6 +503,7 @@ fn each_test_graph_gives_the_same_graph_in_two_runs_and_a_second_pass_changes_no
             continue;
         };
         let Ok(model) = infer_model(&loaded.model, &loaded.weights) else { continue };
+        let options = options_of(&model);
         let (Ok(first), Ok(second)) = (
             optimized(&registry, &options, &model.graph, &loaded.weights),
             optimized(&registry, &options, &model.graph, &loaded.weights),
