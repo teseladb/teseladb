@@ -11,7 +11,8 @@
 # `teseladb-linux-target`) under `TESELADB_LINUX_TARGET_DIR`, and the crates come from the host's
 # Cargo registry (offline). `TESELADB_LINUX_CPUS` pins the container to a cpuset, and
 # `TESELADB_LINUX_FREE_GIB` (50) is the room a build of tests wants on the volume's disk and
-# `TESELADB_LINUX_DEBUG` the debug information of the tests' build (none). Every other
+# `TESELADB_LINUX_DEBUG` the debug information of the tests' build (none). `TESELADB_LINUX_TIMEOUT`, in
+# seconds, ends each test program that runs longer (it then fails), so that a hang ends the run. Every other
 # `TESELADB_*` variable of the caller (`TESELADB_KILL_ROUNDS`…) reaches the tests.
 # The container is privileged (io_uring, the engine's huge pages and NUMA binding, and the tests of
 # the port on AF_XDP, 012 FR-033, which make `veth` pairs and namespaces inside it, load the XDP
@@ -136,6 +137,7 @@ fi
 docker run --rm -i --privileged --dns 127.0.0.1 ${cpuset[@]+"${cpuset[@]}"} \
   --tmpfs /full:rw,size=1m --ulimit memlock=-1 -e TESELADB_FULL_DIR=/full \
   ${passed_env[@]+"${passed_env[@]}"} -e MODE="$mode" -e FREE_GIB="$FREE_GIB" -e TEST_FILTER="$filter" \
+  -e TEST_TIMEOUT="${TESELADB_LINUX_TIMEOUT:-}" \
   -e CARGO_HOME=/cargo-home -e CARGO_TARGET_DIR="$TARGET_DIR" -e TARGET="$TARGET" \
   -e CARGO_PROFILE_DEV_DEBUG="$TEST_DEBUG" -e RUSTC_WRAPPER=sccache -e CARGO_INCREMENTAL=0 -e SCCACHE_DIR=/target/sccache \
   -e SCCACHE_BASEDIRS="$PWD" -e SCCACHE_CACHE_SIZE="${TESELADB_LINUX_SCCACHE_SIZE:-30G}" \
@@ -197,7 +199,10 @@ for run in "${runs[@]}"; do
     rest_api_httpd-*) cmd=(python3 tests/data/json2code_test.py --rest-api-httpd "$bin") ;;
     *) cmd=("$bin" ${TEST_FILTER:+"$TEST_FILTER"}) ;;
   esac
-  if out=$(cd "$dir" && "${cmd[@]}" 2>&1); then
+  # A program past its time is ended (TERM, then KILL 10 s later) and fails with the code 124 or 137.
+  limit=()
+  [[ -n $TEST_TIMEOUT ]] && limit=(timeout -k 10 "$TEST_TIMEOUT")
+  if out=$(cd "$dir" && ${limit[@]+"${limit[@]}"} "${cmd[@]}" 2>&1); then
     # A program with its own `main` may print neither kind of line: its name alone says it ran.
     shown=$(echo "$out" | grep -E "^test result|^[a-z_]+: ok" | sed "s|^|$name: |")
     echo "${shown:-$name: ok}"

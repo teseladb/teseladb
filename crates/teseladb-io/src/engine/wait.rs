@@ -133,6 +133,12 @@ pub(crate) fn cancel_park(p: Parking) {
     rt::cancel_park(p);
 }
 
+/// Marks, on a shard, that the process's engine has the queues a thread that is not a shard posts
+/// to ([`post`]): whoever started the engine, a shard that runs means its reactors gave them.
+pub(crate) fn mark_queues_ready() {
+    rt::mark_queues_ready();
+}
+
 /// Wakes the engine thread of this shard parked as `id`, if it still is.
 pub(crate) fn wake_parked(id: u64) {
     rt::wake_parked(id);
@@ -249,7 +255,13 @@ mod rt {
         wake: Rc<Wake>,
     }
 
+    pub(super) fn mark_queues_ready() {
+        super::super::node_engine::mark_queues_ready();
+    }
+
     pub(super) fn begin_park() -> Parking {
+        // A notification from a thread that is not a shard is posted to this shard.
+        mark_queues_ready();
         let wake = Rc::new(Wake::default());
         let id = PARKED.with(|p| {
             let mut p = p.borrow_mut();
@@ -339,6 +351,8 @@ mod rt {
     }
 
     pub(super) fn wake_parked(_id: u64) {}
+
+    pub(super) fn mark_queues_ready() {}
 
     pub(super) fn cancel_park(_p: Parking) {}
 

@@ -62,6 +62,30 @@ teseladb::engine_test_case!(answers_from_anywhere_reach_the_shard_that_asked, {
     })
 });
 
+// An answer from a thread that is not a shard reaches the engine thread that waits, and the
+// sender's going closes the channel, in an engine that is not a node's (the tests' runner): the
+// queues of the process's engine are ready once one of its shards runs, whoever started it. Before,
+// only a node's engine said its queues were ready, so here the answer was dropped and the receiver
+// waited for its whole limit to see the channel closed.
+teseladb::engine_test_case!(an_answer_from_a_thread_that_is_not_a_shard_wakes_the_engine_thread, {
+    make_coroutine(async move {
+        stacks::run(Box::new(move || {
+            let (tx, rx) = answer::channel::<u32>();
+            let t = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                tx.send(5).unwrap();
+            });
+            let start = Instant::now();
+            assert_eq!(rx.recv_timeout(T), Ok(5));
+            assert!(start.elapsed() < T / 2, "woken by the answer, not by the deadline");
+            t.join().unwrap();
+            assert_eq!(rx.recv_timeout(T), Err(RecvTimeoutError::Disconnected));
+            assert!(start.elapsed() < T / 2, "woken by the sender's going");
+        }))
+        .await
+    })
+});
+
 // A receiver parked with no limit wakes when its last sender goes on another shard without
 // sending: it learns at once that nothing comes.
 teseladb::engine_test_case!(a_parked_receiver_wakes_when_its_last_sender_goes, {
