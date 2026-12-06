@@ -1,5 +1,35 @@
 //! The extended optimizers of the original (026 FR-126): they fuse the subgraphs of an encoder into the operators of
 //! the original's own domain.
+//!
+//! - [`gelu_fusion`], the Gelu subgraph of the error function into `Gelu`.
+//! - [`bias_gelu_fusion`], an `Add` of a bias and its `Gelu` into `BiasGelu` or `FastGelu`.
+//! - [`fast_gelu_fusion`], the Gelu subgraph of the hyperbolic tangent into `FastGelu`.
+//! - [`quick_gelu_fusion`], `x * Sigmoid(alpha * x)` into `QuickGelu`.
+//! - [`gelu_approximation`], `Gelu` and `BiasGelu` into `FastGelu` when the session asks for it.
+//! - [`utils`], the helpers they share.
+
+pub mod bias_gelu_fusion;
+pub mod fast_gelu_fusion;
+pub mod gelu_approximation;
+pub mod gelu_fusion;
+pub mod quick_gelu_fusion;
+pub mod utils;
 
 #[cfg(test)]
 mod tests;
+
+pub use bias_gelu_fusion::BiasGeluFusion;
+pub use fast_gelu_fusion::FastGeluFusion;
+pub use gelu_approximation::GeluApproximation;
+pub use gelu_fusion::GeluFusion;
+pub use quick_gelu_fusion::QuickGeluFusion;
+
+/// The level a transformer is registered at, as the original's `TransformerLevel`: level 1 holds the rewrites to
+/// standard operators, level 2 those to the operators of the original's own domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    /// Level 1, the basic one.
+    L1,
+    /// Level 2, the extended one.
+    L2,
+}

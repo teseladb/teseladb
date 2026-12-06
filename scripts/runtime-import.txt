@@ -90,7 +90,13 @@ crates/teseladb-infer/src/optimize/basic/elimination/cse.rs
 crates/teseladb-infer/src/optimize/basic/elimination/remove.rs
 crates/teseladb-infer/src/optimize/basic/elimination/unsqueeze.rs
 crates/teseladb-infer/src/optimize/basic/elimination_tests.rs
+crates/teseladb-infer/src/optimize/extended/bias_gelu_fusion.rs
+crates/teseladb-infer/src/optimize/extended/fast_gelu_fusion.rs
+crates/teseladb-infer/src/optimize/extended/gelu_approximation.rs
+crates/teseladb-infer/src/optimize/extended/gelu_fusion.rs
+crates/teseladb-infer/src/optimize/extended/quick_gelu_fusion.rs
 crates/teseladb-infer/src/optimize/extended/tests.rs
+crates/teseladb-infer/src/optimize/extended/utils.rs
 crates/teseladb-infer/src/optimize/graph_edit.rs
 crates/teseladb-infer/src/optimize/node_unit.rs
 crates/teseladb-infer/src/optimize/rule.rs

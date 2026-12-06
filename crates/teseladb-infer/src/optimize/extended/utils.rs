@@ -1,0 +1,167 @@
+// Origin: 75cf34a4ecae6d4f729d32d3ba1a20e19c053eb863e7b170d83380acbbc5e1f6
+// Origin: b47728faa27ad057847734c73689fba1925174d80f575cb05fb45ace88212b6b
+//! The helpers of the original's optimizer and graph utilities that the encoder fusions use (026 FR-126): constant
+//! scalars of an expected value, the element types of the inputs of a node, its first parent or child of an operator
+//! and the shapes of its values.
+
+use crate::model::{Node, Weight};
+use crate::optimize::graph_edit::{Editor, is_scalar, weight_f64s};
+use crate::tensor::{DataType, Dim};
+
+/// The absolute tolerance of [`is_initializer_with_expected_value`].
+const ATOL: f64 = 1e-8;
+/// Its relative tolerance.
+const RTOL: f64 = 1e-5;
+
+/// The constant weight a value is, by the original's `GetConstantInitializer`.
+pub fn constant_weight<'a, 'w>(
+    graph: &Editor,
+    weights: &'a [Weight<'w>],
+    value: Option<u32>,
+) -> Option<&'a Weight<'w>> {
+    let tensor = graph.constant_value(value)?;
+    weights.get(tensor as usize)
+}
+
+/// Whether a value is a constant scalar of a floating type equal to `expected` within the original's tolerance, as
+/// its `IsInitializerWithExpectedValue` of a float; a value of half precision reaches here in single precision.
+#[must_use]
+pub fn is_initializer_with_expected_value(
+    graph: &Editor,
+    weights: &[Weight<'_>],
+    value: Option<u32>,
+    expected: f32,
+) -> bool {
+    let Some(v) = value.and_then(|v| graph.value(v)) else { return false };
+    if !is_scalar(v) {
+        return false;
+    }
+    let Some(weight) = constant_weight(graph, weights, value) else { return false };
+    let Some(&first) = weight_f64s(weight).first() else { return false };
+    let expected = f64::from(expected);
+    match weight.dtype {
+        DataType::F32 => {
+            if first.is_nan() || first.is_infinite() {
+                return first.is_infinite()
+                    && expected.is_infinite()
+                    && first.is_sign_negative() == expected.is_sign_negative();
+            }
+            (first - expected).abs() <= ATOL + RTOL * expected.abs()
+        }
+        DataType::F64 => {
+            !first.is_nan()
+                && !first.is_infinite()
+                && (first - expected).abs() <= ATOL + RTOL * expected.abs()
+        }
+        _ => false,
+    }
+}
+
+/// The element type of a value, if it is known.
+#[must_use]
+pub fn value_dtype(graph: &Editor, value: Option<u32>) -> Option<DataType> {
+    value.and_then(|v| graph.value(v)).and_then(|v| v.ty.as_ref()).map(|t| t.dtype)
+}
+
+/// The dimensions of a value, if its shape is known.
+#[must_use]
+pub fn value_dims(graph: &Editor, value: Option<u32>) -> Option<Vec<Dim>> {
+    let ty = value.and_then(|v| graph.value(v)).and_then(|v| v.ty.as_ref())?;
+    ty.shape.as_ref().map(|s| s.dims().to_vec())
+}
+
+/// Whether every input of a node is of one of `types`, as the original's `IsSupportedDataType`.
+#[must_use]
+pub fn is_supported_data_type(graph: &Editor, node: usize, types: &[DataType]) -> bool {
+    graph.node(node).is_some_and(|n| {
+        n.inputs.iter().all(|&v| value_dtype(graph, v).is_some_and(|t| types.contains(&t)))
+    })
+}
+
+/// The input of a node that reads a value, as the original's `IndexOfNodeInput`.
+#[must_use]
+pub fn index_of_node_input(node: &Node, value: Option<u32>) -> Option<usize> {
+    value.and_then(|v| node.inputs.iter().position(|i| *i == Some(v)))
+}
+
+/// How many edges leave a node, as the original's `GetOutputEdgesCount`.
+#[must_use]
+pub fn output_edges_count(graph: &Editor, node: usize) -> usize {
+    graph.output_edges(node).len()
+}
+
+/// The node at the end of the first edge that leaves a node, as the original's `OutputNodesBegin`.
+#[must_use]
+pub fn first_output_node(graph: &Editor, node: usize) -> Option<usize> {
+    graph.output_edges(node).first().map(|e| e.dst)
+}
+
+/// The first node of operator `op_type` that writes an input of a node, as the original's `FirstParentByType`.
+#[must_use]
+pub fn first_parent_by_type(graph: &Editor, node: usize, op_type: &str) -> Option<usize> {
+    graph
+        .input_edges(node)
+        .iter()
+        .map(|e| e.src)
+        .find(|&s| graph.node(s).is_some_and(|n| n.op_type == op_type))
+}
+
+/// The first node of operator `op_type` that reads an output of a node, as the original's `FirstChildByType`.
+#[must_use]
+pub fn first_child_by_type(graph: &Editor, node: usize, op_type: &str) -> Option<usize> {
+    graph
+        .output_edges(node)
+        .iter()
+        .map(|e| e.dst)
+        .find(|&d| graph.node(d).is_some_and(|n| n.op_type == op_type))
+}
+
+/// The output of a node, the first one.
+#[must_use]
+pub fn output0(graph: &Editor, node: usize) -> Option<u32> {
+    graph.node(node).and_then(|n| n.outputs.first().copied().flatten())
+}
+
+/// Input `input` of a node.
+#[must_use]
+pub fn input_at(graph: &Editor, node: usize, input: usize) -> Option<u32> {
+    graph.node(node).and_then(|n| n.inputs.get(input).copied().flatten())
+}
+
+/// A node of the original's own domain or of the standard one, with no outputs yet, as the original's `AddNode`
+/// before `FinalizeNodeFusion` gives it the outputs of the nodes it replaces.
+#[must_use]
+pub fn new_node(
+    name: String,
+    domain: &str,
+    version: i64,
+    op_type: &str,
+    inputs: Vec<Option<u32>>,
+) -> Node {
+    Node {
+        name,
+        domain: domain.to_string(),
+        op_type: op_type.to_string(),
+        overload: String::new(),
+        version,
+        inputs,
+        outputs: Vec::new(),
+        attributes: Vec::new(),
+    }
+}
+
+/// The version of the standard opset the nodes of a graph were written for; 0 when it has none.
+#[must_use]
+pub fn standard_opset(graph: &Editor) -> i64 {
+    graph
+        .node_indices()
+        .iter()
+        .filter_map(|&i| graph.node(i))
+        .filter(|n| {
+            crate::onnx::normalize_domain(&n.domain)
+                == crate::onnx::normalize_domain(teseladb_names::ONNX_DOMAIN_DEFAULT)
+        })
+        .map(|n| n.version)
+        .max()
+        .unwrap_or(0)
+}

@@ -142,8 +142,13 @@ fn gelu_fusion_test_format2_graph_input() {
 
 #[test]
 fn gelu_fusion_test_format2_graph_output() {
-    let (mut g, mut w) = load_graph(graph_file!("fusion/gelu_format2_0_with_bias_use_graph_output"));
-    run_levels(&mut g, &mut w, &[&[&GeluFusion::new(Level::L1)], &[&GeluFusion::new(Level::L2), &BiasGeluFusion]]);
+    let (mut g, mut w) =
+        load_graph(graph_file!("fusion/gelu_format2_0_with_bias_use_graph_output"));
+    run_levels(
+        &mut g,
+        &mut w,
+        &[&[&GeluFusion::new(Level::L1)], &[&GeluFusion::new(Level::L2), &BiasGeluFusion]],
+    );
     assert_eq!(count(&g, &contrib("Gelu")), 0);
     assert_eq!(count(&g, &contrib("BiasGelu")), 0);
 }
@@ -151,7 +156,11 @@ fn gelu_fusion_test_format2_graph_output() {
 #[test]
 fn bias_gelu_test() {
     let (mut g, mut w) = load_graph(graph_file!("fusion/bias_gelu_fusion"));
-    run_levels(&mut g, &mut w, &[&[&GeluFusion::new(Level::L1)], &[&GeluFusion::new(Level::L2), &BiasGeluFusion]]);
+    run_levels(
+        &mut g,
+        &mut w,
+        &[&[&GeluFusion::new(Level::L1)], &[&GeluFusion::new(Level::L2), &BiasGeluFusion]],
+    );
     assert_eq!(count(&g, "Div"), 0);
     assert_eq!(count(&g, "Add"), 0);
     assert_eq!(count(&g, "Erf"), 0);
@@ -288,7 +297,10 @@ fn fast_gelu_with_bias_use_graph_input_fusion_test2() {
 
 /// A shape of fixed and named sizes: a number is a fixed size, a name a named one.
 fn symbolic(dims: &[&str]) -> ValueType {
-    let dims = dims.iter().map(|d| d.parse().map_or_else(|_| Dim::Param((*d).to_string()), Dim::Value)).collect();
+    let dims = dims
+        .iter()
+        .map(|d| d.parse().map_or_else(|_| Dim::Param((*d).to_string()), Dim::Value))
+        .collect();
     ValueType { dtype: DataType::F32, shape: Some(SymbolicShape::new(dims).expect("a shape")) }
 }
 
@@ -358,7 +370,8 @@ fn quick_gelu_graph(alpha: f32, alpha_first: bool, extra: QuickGeluExtra) -> Bui
     let mul0_inputs: &[&str] = if alpha_first { &["alpha", "x"] } else { &["x", "alpha"] };
     b.node("mul0", "Mul", mul0_inputs, &["mul_out_0"]);
     b.node("sigmoid", "Sigmoid", &["mul_out_0"], &["sigmoid_out"]);
-    let mul1_inputs: &[&str] = if alpha_first { &["x", "sigmoid_out"] } else { &["sigmoid_out", "x"] };
+    let mul1_inputs: &[&str] =
+        if alpha_first { &["x", "sigmoid_out"] } else { &["sigmoid_out", "x"] };
     b.node("mul1", "Mul", mul1_inputs, &["mul_out_1"]);
     match extra {
         QuickGeluExtra::None => {}
@@ -418,7 +431,7 @@ fn standard(b: &mut Builder, name: &str, op: &str, inputs: &[&str], outputs: &[&
 fn gelu_fusion_current_opset_test() {
     let mut b = Builder::named("gelu");
     current_opset_input(&mut b);
-    b.f32_weight("sqrt2", &[], &[1.414_213_5]);
+    b.f32_weight("sqrt2", &[], &[std::f32::consts::SQRT_2]);
     b.f32_weight("one", &[], &[1.0]);
     b.f32_weight("half", &[], &[0.5]);
     standard(&mut b, "div", "Div", &["input", "sqrt2"], &["div_out"]);
