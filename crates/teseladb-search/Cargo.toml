@@ -14,6 +14,8 @@ workspace = true
 # The experiments of 026 phase 6 the measurement campaign (026 T352) builds a server with, against a server
 # without them: `rabitq`, RaBitQ for the fields with `quantization: "binary"` (FR-094).
 rabitq = []
+# `graph-filter`, the filter of a search inside the graph in place of the prefilter of 011 (FR-097).
+graph-filter = []
 
 [dependencies]
 teseladb-names = { workspace = true }

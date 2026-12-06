@@ -8,7 +8,9 @@
 //! build the same graph. Level 0 keeps up to `2M` neighbours per node and the
 //! upper levels `M`; a node's neighbours are chosen with the heuristic of algorithm 4, and a
 //! search walks greedily down the upper levels and then keeps `ef` candidates on level 0. The
-//! prefilter is applied on level 0: rejected nodes are still walked but never returned.
+//! prefilter is applied on level 0: rejected nodes are still walked but never returned. The
+//! experiments of 026 FR-097 walk level 0 with the filter inside the graph ([`FilterWalk`]) and
+//! search the graph kept as records of the store ([`stored`]).
 //!
 //! The graph compares vectors through a [`Space`]: the full vectors, or their scalar, binary or
 //! RaBitQ quantization; with a quantization, the candidates are scored again on the full vectors.
@@ -28,15 +30,17 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
 
 use crate::segment::Corrupt;
 use crate::vector::rabitq::Rabitq;
 use crate::vector::{
-    QUANTIZATIONS, Quantization, SIMILARITIES, Scored, Similarity, sort_best_first,
-    squared_distance,
+    QUANTIZATIONS, Quantization, SIMILARITIES, Scored, Similarity, squared_distance,
 };
 
+pub mod stored;
+mod walk;
+
+pub use walk::{FILTER_WALK, FilterWalk};
 
 /// The default number of neighbours per node on the upper levels.
 pub const DEFAULT_M: usize = 16;
@@ -535,41 +539,7 @@ impl Hnsw {
         l: usize,
         keep: &dyn Fn(u32) -> bool,
     ) -> Vec<Near> {
-        let mut visited: HashSet<u32> = ep.iter().copied().collect();
-        let mut frontier: BinaryHeap<Near> = BinaryHeap::new();
-        let mut found: BinaryHeap<std::cmp::Reverse<Near>> = BinaryHeap::new();
-        for &e in ep {
-            let near = Near(self.space.nearness(q, self.view(e)), e);
-            frontier.push(near);
-            if keep(e) {
-                found.push(std::cmp::Reverse(near));
-            }
-        }
-        while let Some(c) = frontier.pop() {
-            let worst = found.peek().map(|r| r.0);
-            if found.len() >= ef && worst.is_some_and(|w| c < w) {
-                break;
-            }
-            for &n in self.links[c.1 as usize].get(l).map_or(&[][..], |v| &v[..]) {
-                if !visited.insert(n) {
-                    continue;
-                }
-                let near = Near(self.space.nearness(q, self.view(n)), n);
-                let worst = found.peek().map(|r| r.0);
-                if found.len() < ef || worst.is_some_and(|w| near > w) {
-                    frontier.push(near);
-                    if keep(n) {
-                        found.push(std::cmp::Reverse(near));
-                        if found.len() > ef {
-                            found.pop();
-                        }
-                    }
-                }
-            }
-        }
-        let mut out: Vec<Near> = found.into_iter().map(|r| r.0).collect();
-        out.sort_by(|a, b| b.cmp(a));
-        out
+        walk::search_layer(self, q, (ep, ef, l), keep, FilterWalk::Prefilter)
     }
 
     /// Algorithm 5: the `limit` documents nearest to `query` among `num_candidates` candidates,
@@ -610,33 +580,27 @@ impl Hnsw {
         keep: impl Fn(u32) -> bool,
         rerank: Rerank,
     ) -> Vec<Scored> {
+        self.candidates_walk(query, num_candidates, keep, (rerank, FILTER_WALK))
+    }
+
+    /// [`Hnsw::candidates_with`] walking level 0 as `walk` says (026 FR-097): the prefilter of 011 or the filter
+    /// inside the graph.
+    pub fn candidates_walk(
+        &self,
+        query: &[f32],
+        num_candidates: usize,
+        keep: impl Fn(u32) -> bool,
+        (rerank, walk): (Rerank, FilterWalk),
+    ) -> Vec<Scored> {
         if self.flat {
             return super::flat::scan(&self.vectors, query, self.space.similarity, keep);
         }
         let Some(entry) = self.entry.filter(|_| query.len() == self.dims) else {
             return Vec::new();
         };
-        let q = self.space.probe(query);
-        let mut ep = vec![entry];
-        for l in (1..=self.top()).rev() {
-            ep = vec![self.search_layer(&q, &ep, 1, l, &|_| true)[0].1];
-        }
         // With sign bits the graph only ranks coarsely: more candidates are scored again.
-        let ef = num_candidates.saturating_mul(rerank.oversampling.max(1));
-        let found = self.search_layer(&q, &ep, ef, 0, &keep);
-        let similarity = self.space.similarity;
-        let mut scored: Vec<Scored> = found
-            .iter()
-            .filter_map(|n| {
-                let score = match rerank.rescore {
-                    true => similarity.score(self.vectors[n.1 as usize].as_deref()?, query),
-                    false => self.space.view_score(&q, self.views[n.1 as usize].as_deref()?),
-                };
-                Some(Scored { score, doc: n.1 })
-            })
-            .collect();
-        sort_best_first(&mut scored);
-        scored
+        let ef = walk::ef_of(num_candidates, rerank);
+        walk::rank(self, query, (entry, self.top(), ef), &keep, (rerank.rescore, walk))
     }
 
     /// The section payload.
