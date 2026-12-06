@@ -12,6 +12,7 @@ crates/teseladb-infer/src/exec/executor.rs
 crates/teseladb-infer/src/exec/frame.rs
 crates/teseladb-infer/src/exec/kernel.rs
 crates/teseladb-infer/src/exec/kernel_tests.rs
+crates/teseladb-infer/src/exec/parallel.rs
 crates/teseladb-infer/src/exec/parallel_tests.rs
 crates/teseladb-infer/src/exec/registry.rs
 crates/teseladb-infer/src/exec/tests.rs

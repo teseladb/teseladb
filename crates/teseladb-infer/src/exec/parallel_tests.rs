@@ -2,15 +2,17 @@
 // Origin: 3a8a229d7e214b4727390b193a6158298bb361c4ab591ac3789760c05aa3bce8
 //! The split of an operator's work over the threads of its job (026 FR-124, T279), with the interface of the
 //! original's `threadpool.h`: `PartitionWork`, `TryParallelFor` with the cost of one unit of work, and
-//! `TryBatchParallelFor`. Its thread pool is not translated (D-237); here the job's threads are a test implementation
-//! of [`Parallel`] over scoped threads, as the server's is over the node's inference threads.
+//! `TryBatchParallelFor`. Its thread pool is not translated (D-237), and the crate shares nothing between threads
+//! (FR-130): here a job of several threads is a test implementation of [`Parallel`] that runs its tasks one after
+//! the other in reverse order, so a result that depended on the order of the tasks or on two tasks sharing a
+//! stretch would differ; the server's runs them at once on the node's inference threads.
 //!
 //! The same result with 1 and with several threads, exactly in an integer kernel and within the tolerance in a
 //! floating-point one; blocks that cover the work whole without overlapping; no split under the cost that pays a
 //! thread, and none with one thread.
 
+use std::cell::Cell;
 use std::ops::Range;
-use std::sync::Mutex;
 
 use super::kernel::{Parallel, Sequential};
 use super::parallel::{
@@ -18,20 +20,19 @@ use super::parallel::{
     try_batch_parallel_for, try_parallel_for,
 };
 
-/// A job with `threads` threads: its tasks run at once on scoped threads, `threads` at a time, and each task it ran
-/// is counted.
+/// A job with `threads` threads: its tasks run in reverse order, and each task it ran is counted.
 struct Threads {
     threads: usize,
-    tasks: Mutex<usize>,
+    tasks: Cell<usize>,
 }
 
 impl Threads {
     fn new(threads: usize) -> Threads {
-        Threads { threads, tasks: Mutex::new(0) }
+        Threads { threads, tasks: Cell::new(0) }
     }
 
     fn tasks(&self) -> usize {
-        *self.tasks.lock().expect("the count")
+        self.tasks.get()
     }
 }
 
@@ -41,13 +42,9 @@ impl Parallel for Threads {
     }
 
     fn run(&self, tasks: &mut [&mut (dyn FnMut() + Send)]) {
-        *self.tasks.lock().expect("the count") += tasks.len();
-        for group in tasks.chunks_mut(self.threads.max(1)) {
-            std::thread::scope(|s| {
-                for task in group.iter_mut() {
-                    s.spawn(move || task());
-                }
-            });
+        self.tasks.set(self.tasks.get() + tasks.len());
+        for task in tasks.iter_mut().rev() {
+            task();
         }
     }
 }
@@ -100,7 +97,7 @@ fn blocks_cover_the_work_without_overlapping() {
 #[test]
 fn work_under_the_cost_of_a_thread_is_not_split() {
     assert_eq!(num_threads(100, &cheap(), 8), 1);
-    assert_eq!(blocks(100, &cheap(), 8), vec![0..100]);
+    assert_eq!(blocks(100, &cheap(), 8), std::slice::from_ref(&(0..100)));
     let threads = Threads::new(8);
     let mut out = vec![0u32; 100];
     try_parallel_for(&threads, &mut out, 1, &cheap(), |range, chunk| {
@@ -126,13 +123,13 @@ fn expensive_work_is_split_over_every_thread() {
 fn one_thread_never_splits() {
     assert!(!should_parallelize(&Sequential));
     assert_eq!(degree_of_parallelism(&Sequential), 1);
-    assert_eq!(blocks(1_000, &expensive(), 1), vec![0..1_000]);
-    let calls = Mutex::new(Vec::new());
-    let mut out = vec![0u8; 1_000];
-    try_parallel_for(&Sequential, &mut out, 1, &expensive(), |range, _| {
-        calls.lock().expect("the calls").push(range);
+    assert_eq!(blocks(1_000, &expensive(), 1), std::slice::from_ref(&(0..1_000)));
+    // Each call writes where its block starts and how long it is: one call over the whole work leaves 0 and 1 000.
+    let mut out = vec![(usize::MAX, 0usize); 1_000];
+    try_parallel_for(&Sequential, &mut out, 1, &expensive(), |range, chunk| {
+        chunk.fill((range.start, range.len()));
     });
-    assert_eq!(calls.into_inner().expect("the calls"), vec![0..1_000]);
+    assert_eq!(out, vec![(0, 1_000); 1_000]);
 }
 
 /// `TryBatchParallelFor`: each batch gets the units of `PartitionWork`, one task per batch, none with one thread.
