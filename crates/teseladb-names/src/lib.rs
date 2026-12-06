@@ -102,6 +102,16 @@ pub const MCP_RESOURCE_DEBUG_NAME: &str = "debug-mongodb";
 /// The stage `explain` shows for `$search`.
 pub const STAGE_INTERNAL_SEARCH_REMOTE: &str = "$_internalSearchMongotRemote";
 
+/// The stage that reorders the documents it receives by the score of a rerank model (026 FR-086).
+pub const STAGE_RERANK: &str = "$rerank";
+
+/// The field of [`STAGE_RERANK`] with how many of its documents it scores.
+pub const RERANK_NUM_DOCS: &str = "numDocsToRerank";
+
+/// What `explain` with `executionStats` adds to [`STAGE_RERANK`]: its model, the documents it scored and the
+/// milliseconds it took (026 FR-086).
+pub const RERANK_EXPLAIN: &str = "rerank";
+
 /// The error of a search stage without a search index service.
 pub const ERR_SEARCH_NOT_CONFIGURED: &str = "Using $search and $vectorSearch aggregation stages requires additional configuration. Please connect to Atlas or an AtlasCLI local deployment to enable.For more information on how to connect, see https://dochub.mongodb.org/core/atlas-cli-deploy-local-reqs.";
 
@@ -427,6 +437,9 @@ pub const ALL: &[(&str, &str)] = &[
     ("ONNX_DOMAIN_STANDARD", ONNX_DOMAIN_STANDARD),
     ("ONNX_DOMAIN_ML", ONNX_DOMAIN_ML),
     ("ONNX_DOMAIN_CONTRIB", ONNX_DOMAIN_CONTRIB),
+    ("STAGE_RERANK", STAGE_RERANK),
+    ("RERANK_NUM_DOCS", RERANK_NUM_DOCS),
+    ("RERANK_EXPLAIN", RERANK_EXPLAIN),
 ];
 
 /// A mark `${name:X}` whose `X` is not a constant of this crate.

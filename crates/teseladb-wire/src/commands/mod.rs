@@ -1027,6 +1027,24 @@ pub trait Backend {
             "cannot embed the query text: this node has no embedding service",
         ))
     }
+    /// The score of each text of `ask` against its query with the rerank model it names, for tenant `tenant` (026
+    /// FR-086, FR-088): the model is one the tenant's catalog lists as a `READY` cross encoder, checked before. The
+    /// backend admits the pairs to the tenant's `embedTokensPerSecond` (`EmbeddingQuotaExceeded` past it), scores them
+    /// on its inference threads, or with the tenant's provider for a provider's model, and counts their tokens. A
+    /// backend without inference threads refuses it.
+    fn rerank(
+        &mut self,
+        _tenant: u32,
+        ask: &teseladb_exec::pipeline::rerank::RerankAsk<'_>,
+    ) -> Result<Vec<f64>, CommandError> {
+        Err(CommandError::new(
+            crate::error::EMBEDDING_INFERENCE_UNAVAILABLE,
+            format!(
+                "rerank model {} needs inference threads, which this node does not run",
+                ask.model
+            ),
+        ))
+    }
     /// Runs `apply` over one batch of versions of a search index with automatic embedding fields of tenant `tenant`,
     /// with the embedder of the models `pins` names (026 FR-028, FR-031): the server's binds each pin to its table,
     /// once per process, and holds the batch to the tenant's limits of the embeddings (FR-071). Only an index with

@@ -2022,6 +2022,14 @@ impl Backend for TxnBackend<'_> {
         self.inner.embed_query(ask)
     }
 
+    fn rerank(
+        &mut self,
+        tenant: u32,
+        ask: &teseladb_exec::pipeline::rerank::RerankAsk<'_>,
+    ) -> Result<Vec<f64>, CommandError> {
+        self.inner.rerank(tenant, ask)
+    }
+
     fn embed_documents(
         &mut self,
         tenant: u32,

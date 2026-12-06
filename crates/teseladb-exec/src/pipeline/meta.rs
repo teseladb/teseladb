@@ -110,6 +110,10 @@ impl Env for RequiredEnv<'_> {
         self.vars.or_else(|| self.inner.vars())
     }
 
+    fn rerank(&self, ask: &super::rerank::RerankAsk<'_>) -> Result<Vec<f64>, MqlError> {
+        self.inner.rerank(ask)
+    }
+
     fn collection_matching(
         &self,
         name: &str,
@@ -226,6 +230,10 @@ impl Env for MetaEnv<'_> {
 
     fn interrupted(&self) -> Result<(), MqlError> {
         self.inner.interrupted()
+    }
+
+    fn rerank(&self, ask: &super::rerank::RerankAsk<'_>) -> Result<Vec<f64>, MqlError> {
+        self.inner.rerank(ask)
     }
 
     fn joined_text_source(
@@ -527,7 +535,7 @@ fn given_by(name: &str, arg: RawValue<'_>) -> Vec<&'static str> {
     let details = matches!(arg, RawValue::Document(s)
         if s.get("scoreDetails").is_some_and(|v| crate::expr::truthy(&Some(Value::from(v)))));
     let mut given = match name {
-        "$score" | "$rankFusion" | "$scoreFusion" => vec![SCORE],
+        "$score" | "$rankFusion" | "$scoreFusion" | teseladb_names::STAGE_RERANK => vec![SCORE],
         // `searchRootDocumentId` needs `returnScope`, which no stage of this engine runs
         // (measured on 9.0.4: 40218 after `$search`).
         "$search" => vec![SEARCH_SCORE, SCORE],

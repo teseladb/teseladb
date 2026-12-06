@@ -46,6 +46,10 @@ impl Env for WithVars<'_> {
         Some(&self.vars.set)
     }
 
+    fn rerank(&self, ask: &super::rerank::RerankAsk<'_>) -> Result<Vec<f64>, MqlError> {
+        self.inner.rerank(ask)
+    }
+
     fn scope(&self, doc: &Document) -> Scope {
         self.vars.scope(doc).with_collation(self.inner.collation()).with_js(self.inner.js())
     }
@@ -107,6 +111,10 @@ impl Env for Joined<'_> {
 
     fn vars(&self) -> Option<&Document> {
         self.inner.vars()
+    }
+
+    fn rerank(&self, ask: &super::rerank::RerankAsk<'_>) -> Result<Vec<f64>, MqlError> {
+        self.inner.rerank(ask)
     }
 
     fn collection(&self, name: &str) -> Result<Vec<Document>, MqlError> {

@@ -920,6 +920,16 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.call(|b| b.embed_query(&ask))
     }
 
+    fn rerank(
+        &mut self,
+        _tenant: u32,
+        ask: &teseladb_exec::pipeline::rerank::RerankAsk<'_>,
+    ) -> Result<Vec<f64>, CommandError> {
+        // The command's own tenant, whose `embedTokensPerSecond` the pairs count against (026 FR-088).
+        let tenant = self.tenant;
+        self.call(|b| b.rerank(tenant, ask))
+    }
+
     fn embed_documents(
         &mut self,
         tenant: u32,
