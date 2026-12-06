@@ -324,6 +324,31 @@ fn a_model_that_does_not_fit_some_node_is_refused() {
 }
 
 #[test]
+fn a_loaded_model_counts_the_nodes_that_announced_and_needs_one() {
+    // Node 2 has just joined and announced nothing yet: the loaded model checks node 1 alone.
+    let mut m = EmbeddingModels::default();
+    m.announce(NodeId(1), node());
+    let mut listed = m.clone();
+    let loaded = entry(MODEL_STATIC_EN_1, ModelSource::Loaded, STATIC);
+    assert_eq!(listed.register(&loaded, &live()), Ok(()));
+    assert_eq!(m.register(&entry(CUSTOM, ModelSource::Custom, STATIC), &live()), Ok(()));
+    // It is READY only with the copy of every live node, the late one too.
+    let k = key(CUSTOM);
+    m.announce(NodeId(1), with_copy(node(), &k, SHA_A));
+    assert_eq!(m.set_state(&k, StateChange::Ready, &live()), Err(ModelError::ExecutorMissing));
+    m.announce(NodeId(2), node());
+    assert_eq!(m.set_state(&k, StateChange::Ready, &live()), Err(ModelError::CopyMissing));
+    m.announce(NodeId(2), with_copy(node(), &k, SHA_A));
+    assert_eq!(m.set_state(&k, StateChange::Ready, &live()), Ok(()));
+    // With no node announced, nothing fits.
+    let mut none = EmbeddingModels::default();
+    assert_eq!(
+        none.register(&entry(CUSTOM, ModelSource::Custom, STATIC), &live()),
+        Err(ModelError::ExecutorMissing)
+    );
+}
+
+#[test]
 fn the_cluster_holds_at_most_sixty_four_loaded_models() {
     let mut m = cluster();
     let mut big = node();

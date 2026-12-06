@@ -336,6 +336,10 @@ pub struct Mem {
     pub changes_window_ms: u64,
     /// Milliseconds the clock moves on at each pause of a waiting command.
     pub pause_ms: u64,
+    /// What a node announces of its inference during the next pause of a waiting command, as a node that has just
+    /// joined does once its announcement reaches Group 0 (026 FR-014).
+    pub announce_on_pause:
+        Option<(teseladb_types::NodeId, teseladb_meta::embedding_models::NodeInference)>,
     /// The change stream reads of ranges so far (014 FR-012).
     pub change_reads: usize,
     /// The versions the reads of the ranges' changes gave so far (`range_changes`).
@@ -1080,6 +1084,9 @@ impl Backend for Mem {
     fn pause(&mut self) -> bool {
         if self.lease_back_on_pause {
             self.lease_lost = false;
+        }
+        if let Some((node, inference)) = self.announce_on_pause.take() {
+            self.embed_models.models.announce(node, inference);
         }
         // The critical section ends during the pause: the fences go.
         if self.lift_on_pause && !self.fences.is_empty() {

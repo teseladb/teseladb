@@ -6,7 +6,8 @@
 //!   any other; the load in progress is a document of [`LOADS_COLL`]. The answer's `nextOffset` says which portion
 //!   goes next: a portion that is not that one changes nothing, so an interrupted load starts again at offset 0 and
 //!   goes on where the answer says. The first portion checks the name, the size and the memory the model declares
-//!   against what every node announces; the last one has the node check the whole file (its copy) and registers the
+//!   against what every node announces, after waiting for the live nodes that have not announced yet up to its
+//!   `maxTimeMS` or [`ANNOUNCE_WAIT_MS`] (then it counts those that did); the last one has the node check the whole file (its copy) and registers the
 //!   model `REGISTERING` in Group 0. A refused file leaves neither its load nor its portions.
 //! - `{listEmbeddingModels: 1}` gives the models with `missingOn` and `memoryBytes`, those of the tenant's providers,
 //!   the loads in progress with `receivedBytes` and `totalBytes`, and what each node has left of its memory of models.
@@ -250,7 +251,13 @@ fn load<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, CommandEr
                 p.name
             )));
         }
-        None => start(&view, &p, now)?,
+        None => {
+            let wait = match super::args::int(cmd, LOAD_EMBEDDING_MODEL, "maxTimeMS")? {
+                Some(ms) if ms > 0 => ms.unsigned_abs(),
+                _ => ANNOUNCE_WAIT_MS,
+            };
+            start(&announced(&mut *ctx.backend, wait)?, &p, now)?
+        }
     };
     put(&mut *ctx.backend, shared, WEIGHTS_COLL, portion_id(&p.sha256, p.offset), |id| {
         Document::new()
@@ -282,6 +289,32 @@ fn load<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, CommandEr
         Err(e) => {
             forget(&mut *ctx.backend, shared, &rec.sha256)?;
             Err(e)
+        }
+    }
+}
+
+/// How long a first portion without `maxTimeMS` waits for the live nodes that have not announced their inference.
+pub const ANNOUNCE_WAIT_MS: u64 = 30_000;
+
+/// The view a first portion checks (`contracts/model-catalog.md`, «Carga»): a node that has just joined is live before
+/// what it announces of its inference reaches Group 0, so the portion waits for every live node's announcement up to
+/// `wait_ms`, then counts the nodes that announced. With none announced it counts them all, and nothing fits.
+fn announced<B: Backend + ?Sized>(
+    backend: &mut B,
+    wait_ms: u64,
+) -> Result<EmbedModelsView, CommandError> {
+    let until = backend.wall_ms().saturating_add(wait_ms);
+    loop {
+        let view = backend.embed_models()?;
+        let silent = view.live.iter().any(|n| !view.models.nodes.contains_key(n));
+        if !silent || backend.wall_ms() >= until || !backend.pause() {
+            let reported: Vec<NodeId> =
+                view.live.iter().copied().filter(|n| view.models.nodes.contains_key(n)).collect();
+            return Ok(if reported.is_empty() {
+                view
+            } else {
+                EmbedModelsView { live: reported, ..view }
+            });
         }
     }
 }
@@ -397,7 +430,7 @@ fn finish<B: Backend + ?Sized>(
             entry.memory_bytes, rec.memory
         )));
     }
-    let view = backend.embed_models()?;
+    let view = announced(backend, 0)?;
     let source = check_name(&view, &rec.name, &rec.sha256)?;
     // A model of the list carries one of the licences of its weights (constitution, principle V); one of the user's
     // own, the licence whoever loads it declares (FR-091), which TeselaDB does not distribute.

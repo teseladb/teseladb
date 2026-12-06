@@ -241,6 +241,70 @@ fn the_last_portion_checks_the_whole_file() {
     assert!(array(&list(&mut m), "models").is_empty());
 }
 
+/// [`node`] with node 2 live but not announced yet, as a node that has just joined; each pause of a waiting command
+/// moves the clock a second.
+fn joined(f: &[u8]) -> Mem {
+    let mut m = node(f);
+    m.embed_models.models.forget(NodeId(2));
+    m.pauses_left = 1_000;
+    m.pause_ms = 1_000;
+    m
+}
+
+#[test]
+fn the_first_portion_waits_for_a_node_that_has_not_announced_its_inference() {
+    let f = file(10);
+    let mut m = joined(&f);
+    // Node 2 announces during the wait, with less memory of models than the file declares: its own check refuses.
+    let small =
+        NodeInference { model_memory_free: 50, ..m.embed_models.models.nodes[&NodeId(1)].clone() };
+    m.announce_on_pause = Some((NodeId(2), small));
+    let r = m.run(MODELS_DB, portion("acme/m", &f, sha(&f), 0, 30));
+    refused(&r, EMBEDDING_MODEL_REJECTED, "node 2 has 50 left");
+    assert_eq!(count(&mut m, LOADS_COLL), 0);
+}
+
+#[test]
+fn past_its_deadline_the_load_goes_on_with_the_nodes_that_announced() {
+    let f = file(11);
+    let mut m = joined(&f);
+    m.embed_files.insert(sha(&f), Ok(entry(LISTED, &f, "Apache-2.0")));
+    // Without maxTimeMS the first portion waits 30 s, then checks node 1 alone; Group 0 registers with node 1.
+    let start = m.now;
+    let r = m.run(MODELS_DB, portion(LISTED, &f, sha(&f), 0, 30));
+    assert_eq!(int(&r, "nextOffset"), 30, "{r:?}");
+    let waited = m.now - start;
+    assert!((30_000..32_000).contains(&waited), "waited {waited} ms");
+    let r = load(&mut m, LISTED, &f);
+    assert!(ok(&r), "{r:?}");
+    assert_eq!(r.get("state"), Some(&Value::from("REGISTERING")));
+    // The node that announced nothing still lacks its copy.
+    let models = array(&list(&mut m), "models");
+    assert_eq!(
+        models[0].get("missingOn"),
+        Some(&Value::Array(vec![Value::Int64(1), Value::Int64(2)]))
+    );
+    // With maxTimeMS the wait is the load's own time limit.
+    let g = file(12);
+    let start = m.now;
+    let mut first = portion("acme/n", &g, sha(&g), 0, 30);
+    first.insert("maxTimeMS", Value::Int32(5_000));
+    let r = m.run(MODELS_DB, first);
+    assert_eq!(int(&r, "nextOffset"), 30, "{r:?}");
+    let waited = m.now - start;
+    assert!((5_000..7_000).contains(&waited), "waited {waited} ms");
+}
+
+#[test]
+fn a_load_no_node_announced_for_is_refused() {
+    let f = file(13);
+    let mut m = joined(&f);
+    m.embed_models.models.forget(NodeId(1));
+    let r = m.run(MODELS_DB, portion("acme/m", &f, sha(&f), 0, 30));
+    refused(&r, EMBEDDING_MODEL_REJECTED, "memory of models");
+    assert_eq!(count(&mut m, LOADS_COLL), 0);
+}
+
 #[test]
 fn a_drop_retires_what_no_index_pins() {
     let f = file(9);

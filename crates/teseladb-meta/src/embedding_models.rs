@@ -456,9 +456,21 @@ impl EmbeddingModels {
         self.announced(live).filter(|(_, i)| !i.has(e)).map(|(n, _)| n).collect()
     }
 
+    /// The nodes of `live` that announced their inference; all of `live` if none did, so that nothing fits.
+    fn reporting(&self, live: &[NodeId]) -> Vec<NodeId> {
+        let reported: Vec<NodeId> =
+            live.iter().copied().filter(|n| self.nodes.contains_key(n)).collect();
+        if reported.is_empty() { live.to_vec() } else { reported }
+    }
+
     /// `RegisterEmbeddingModel` (kind 57) of `entry` with the nodes `live` that are not removed: a built-in model
-    /// enters `READY`, a loaded or custom one `REGISTERING`. The same entry again changes nothing.
+    /// enters `READY`, a loaded or custom one `REGISTERING`. The same entry again changes nothing. A loaded or custom
+    /// model counts the nodes that announced their inference (`contracts/model-catalog.md`, «Carga»): a node that has
+    /// just joined is live before its announcement arrives, and it holds the model back from `READY` until it has its
+    /// copy. A built-in model needs every node's announcement.
     pub fn register(&mut self, entry: &ModelEntry, live: &[NodeId]) -> Result<(), ModelError> {
+        let counted = if entry.loaded() { self.reporting(live) } else { live.to_vec() };
+        let live = counted.as_slice();
         // A model of the user's own carries the licence whoever loads it declares (FR-091): any one, but one.
         if entry.level == ModelLevel::Provider
             || (entry.source == ModelSource::Custom && entry.license.is_empty())
