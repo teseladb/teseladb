@@ -11,7 +11,8 @@
 # do not (026 FR-081), and `TESELADB_EXPECT_QUANT_KERNELS` its SSE2, SSE4.1 and AVX2 8-bit product kernels
 # (026 T224). The emulator has no AVX-512, so that kernel runs only on a CPU that has it.
 # The arguments after `--` (test filters, `--skip`) go to every test binary, and RUST_TEST_THREADS, when it is
-# set, reaches the binaries inside the container.
+# set, reaches the binaries inside the container, as do TESELADB_INFER_FLOAT_KERNEL and TESELADB_INFER_QUANT_KERNEL,
+# the kernels that scripts/infer-conformance.sh forces, so that each x86_64 kernel runs alone under the emulator.
 #   scripts/test-x86_64.sh [crate...] [-- test-args...]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -24,8 +25,10 @@ crates=()
 while [[ $# -gt 0 && $1 != -- ]]; do crates+=("$1"); shift; done
 [[ ${1:-} == -- ]] && shift
 test_args=("$@")
-threads=()
-[[ -n ${RUST_TEST_THREADS:-} ]] && threads=(-e "RUST_TEST_THREADS=$RUST_TEST_THREADS")
+passed_env=()
+for var in RUST_TEST_THREADS TESELADB_INFER_FLOAT_KERNEL TESELADB_INFER_QUANT_KERNEL; do
+  [[ -n ${!var:-} ]] && passed_env+=(-e "$var=${!var}")
+done
 if [[ ${#crates[@]} -eq 0 ]]; then
   for d in crates/*/; do
     c=$(basename "$d")
@@ -54,7 +57,7 @@ while IFS= read -r run; do runs+=("$run"); done < <(
 run_lines=$(printf '%s\n' "${runs[@]}")
 docker run --rm -i -e TESELADB_EXPECT_ACCEL=crc32c,sha1,sha256,adler32 -e TESELADB_EXPECT_ROW_SUMS=sse2,avx2 \
   -e TESELADB_EXPECT_MATH_KERNELS=sse2,avx,fma3 -e TESELADB_EXPECT_QUANT_KERNELS=sse2,sse41,avx2 \
-  ${threads[@]+"${threads[@]}"} -v "$PWD:$PWD" -w "$PWD" \
+  ${passed_env[@]+"${passed_env[@]}"} -v "$PWD:$PWD" -w "$PWD" \
   "$IMAGE" sh -s -- "$run_lines" ${test_args[@]+"${test_args[@]}"} <<'EOF'
 fail=0
 runs=$1

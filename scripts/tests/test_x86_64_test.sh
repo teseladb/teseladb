@@ -45,7 +45,7 @@ cat >"$WORK/bin/qemu-x86_64" <<'EOF'
 shift 2
 bin=$1
 shift
-echo "qemu $(basename "$bin") threads=${RUST_TEST_THREADS:-unset} args=[$*]" >>"$CALLS"
+echo "qemu $(basename "$bin") threads=${RUST_TEST_THREADS:-unset} float=${TESELADB_INFER_FLOAT_KERNEL:-unset} quant=${TESELADB_INFER_QUANT_KERNEL:-unset} args=[$*]" >>"$CALLS"
 echo "test result: ok. 1 passed"
 EOF
 chmod +x "$WORK/bin/cargo" "$WORK/bin/docker" "$WORK/bin/qemu-x86_64"
@@ -58,7 +58,7 @@ check() {
   while [[ $# -gt 0 && $1 != -- ]]; do vars+=("$1"); shift; done
   [[ ${1:-} == -- ]] && { shift; args=("$@"); }
   : >"$WORK/calls"
-  env -u RUST_TEST_THREADS PATH="$WORK/bin:$PATH" CALLS="$WORK/calls" ${vars[@]+"${vars[@]}"} \
+  env -u RUST_TEST_THREADS -u TESELADB_INFER_FLOAT_KERNEL -u TESELADB_INFER_QUANT_KERNEL PATH="$WORK/bin:$PATH" CALLS="$WORK/calls" ${vars[@]+"${vars[@]}"} \
     "$SCRIPT" ${args[@]+"${args[@]}"} >"$WORK/out" 2>&1 || status=$?
   if [[ $status -eq $want ]] && grep -qF -- "$text" "$WORK/calls"; then
     passed=$((passed + 1))
@@ -69,14 +69,22 @@ check() {
   fi
 }
 
-check "no threads and no arguments" 0 "qemu unit-a threads=unset args=[]" -- teseladb-infer-math
-check "the second binary also runs" 0 "qemu unit-b threads=unset args=[]" -- teseladb-infer-math
-check "the threads reach the binaries" 0 "qemu unit-a threads=4 args=[]" RUST_TEST_THREADS=4 -- teseladb-infer-math
-check "the threads reach every binary" 0 "qemu unit-b threads=4 args=[]" RUST_TEST_THREADS=4 -- teseladb-infer-math
-check "a skip reaches the binaries" 0 "qemu unit-a threads=4 args=[--skip the_long_list]" RUST_TEST_THREADS=4 \
-  -- teseladb-infer-math -- --skip the_long_list
-check "a filter with a space reaches every binary" 0 "qemu unit-b threads=unset args=[conv one two]" \
+check "no threads and no arguments" 0 "qemu unit-a threads=unset float=unset quant=unset args=[]" -- teseladb-infer-math
+check "the second binary also runs" 0 "qemu unit-b threads=unset float=unset quant=unset args=[]" -- teseladb-infer-math
+check "the threads reach the binaries" 0 "qemu unit-a threads=4 float=unset quant=unset args=[]" RUST_TEST_THREADS=4 \
+  -- teseladb-infer-math
+check "the threads reach every binary" 0 "qemu unit-b threads=4 float=unset quant=unset args=[]" RUST_TEST_THREADS=4 \
+  -- teseladb-infer-math
+check "a skip reaches the binaries" 0 "qemu unit-a threads=4 float=unset quant=unset args=[--skip the_long_list]" \
+  RUST_TEST_THREADS=4 -- teseladb-infer-math -- --skip the_long_list
+check "a filter with a space reaches every binary" 0 "qemu unit-b threads=unset float=unset quant=unset args=[conv one two]" \
   -- teseladb-infer-math -- conv "one two"
+# The forced kernels of the executor (scripts/infer-conformance.sh) reach the binaries, so that the x86_64 kernels can
+# be forced one at a time under the emulator.
+check "a forced floating-point kernel reaches every binary" 0 "qemu unit-b threads=unset float=avx quant=unset args=[]" \
+  TESELADB_INFER_FLOAT_KERNEL=avx -- teseladb-infer-ops
+check "a forced 8-bit kernel reaches every binary" 0 "qemu unit-a threads=unset float=unset quant=sse41 args=[]" \
+  TESELADB_INFER_QUANT_KERNEL=sse41 -- teseladb-infer-ops
 check "the crate is still the package" 0 "-p teseladb-infer-math" -- teseladb-infer-math -- --skip x
 if grep -q 'qemu plain' "$WORK/calls"; then
   failed=$((failed + 1)); echo "FAIL a plain binary ran as a test" >&2
