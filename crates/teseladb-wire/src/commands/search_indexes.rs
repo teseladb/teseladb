@@ -718,9 +718,15 @@ pub fn described(
             None => (status_name(e.status), queryable(e), Vec::new()),
         },
     };
+    // Every index carries its type after its name, as the reference lists it.
+    let kind = match e.kind {
+        SearchIndexKind::Search => SEARCH,
+        SearchIndexKind::VectorSearch => VECTOR_SEARCH,
+    };
     let d = Document::new()
         .with(ID, hex_id(&e.id))
         .with(NAME, e.name.clone())
+        .with(TYPE, kind)
         .with("status", status)
         .with("queryable", queryable)
         .with("latestDefinitionVersion", version)
@@ -949,12 +955,17 @@ mod tests {
         let want = Document::new()
             .with("id", "070707070707070707070707")
             .with("name", "default")
+            .with("type", SEARCH)
             .with("status", "BUILDING")
             .with("queryable", false)
             .with("latestDefinitionVersion", version)
             .with("latestDefinition", definition)
             .with("statusDetail", Value::Array(vec![Value::Document(detail)]));
         assert_eq!(d, want);
+        // Every index carries its type, as the reference lists it: `vectorSearch` for a vector one.
+        let vector = SearchIndexEntry { kind: SearchIndexKind::VectorSearch, ..e.clone() };
+        let listed = described(&vector, 1, None, None, None).expect("described");
+        assert_eq!(listed.get("type"), Some(&Value::from(VECTOR_SEARCH)));
         // Before the builder takes it, the catalog's `PENDING` with no `statusDetail`.
         let pending = described(&e, 1, None, None, None).expect("described");
         assert_eq!(pending.get("status"), Some(&Value::from("PENDING")));

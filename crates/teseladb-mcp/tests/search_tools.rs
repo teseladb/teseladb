@@ -83,10 +83,10 @@ fn run(
     (out, f.ran)
 }
 
-/// The reply of `$listSearchIndexes` for the `autoEmbed` index `vi` on field `body`, as the node lists it: without its
-/// type, a definition with `fields`.
+/// The reply of `$listSearchIndexes` for the `autoEmbed` index `vi` on field `body`, as the node lists it, with its
+/// type.
 fn indexes() -> Document {
-    d(r#"{"cursor":{"id":0,"ns":"shop.docs","firstBatch":[{"name":"vi","status":"READY",
+    d(r#"{"cursor":{"id":0,"ns":"shop.docs","firstBatch":[{"name":"vi","type":"vectorSearch",
         "latestDefinition":{"fields":[{"type":"filter","path":"lang"},
             {"type":"autoEmbed","path":"body","model":"teseladb/default"}]}}]},"ok":1.0}"#)
 }

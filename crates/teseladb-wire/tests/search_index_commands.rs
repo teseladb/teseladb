@@ -113,6 +113,7 @@ fn indexes_are_created_listed_and_given_back_when_asked_again() {
     let want = Document::new()
         .with("id", id.clone())
         .with("name", "i1")
+        .with("type", "search")
         .with("status", "READY")
         .with("queryable", true)
         .with("latestDefinitionVersion", version)

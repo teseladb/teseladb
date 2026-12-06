@@ -15,6 +15,8 @@ use super::{Ctx, Failure, Output, arg_doc, arg_str, int, obj};
 const CANDIDATES_PER_ROW: i64 = 10;
 /// The most candidates `$vectorSearch` takes.
 const MAX_CANDIDATES: i64 = 10_000;
+/// `type` of a vector search index in `$listSearchIndexes`.
+const VECTOR_SEARCH: &str = "vectorSearch";
 /// `type` of the field an `autoEmbed` index embeds.
 const AUTO_EMBED: &str = "autoEmbed";
 /// `type` of a field of vectors.
@@ -88,9 +90,10 @@ fn vector_path<E: Executor + ?Sized>(
         .with("cursor", Document::new());
     let reply = c.run(db, command, true)?;
     let found = c.drain(db, reply, usize::MAX)?;
-    // The listing gives no type: a vector search index is the one whose definition has `fields`, where a search
-    // index has `mappings`.
-    let entry = found.iter().find(|e| e.get("name") == Some(&Bson::from(index)));
+    let entry = found.iter().find(|e| {
+        e.get("name") == Some(&Bson::from(index))
+            && e.get("type") == Some(&Bson::from(VECTOR_SEARCH))
+    });
     let fields = entry
         .and_then(|e| e.get("latestDefinition"))
         .and_then(Bson::as_document)
