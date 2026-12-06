@@ -11,7 +11,8 @@
 //!
 //! A static model gives embeddings pooled by the mean, so another kind or pooling is refused, and so are the limits of
 //! `contracts/model-catalog.md` that the importer of graphs also checks: the dimensions, the vocabulary and the
-//! maximum length. The table becomes int8 with the default scale ([`quantize`]); every token weighs the same. The
+//! maximum length. The table keeps the first columns the options give (all without them) and becomes int8 with the
+//! default scale of those columns ([`quantize`]); every token weighs the same. The
 //! file written is read back as the node reads a static model before it is handed out, and the memory it declares is
 //! its length.
 
@@ -137,7 +138,8 @@ pub fn import_static(
             converted.pieces()
         )));
     }
-    let quantized = quantize(&table, table.columns(), None).map_err(ImportError::Table)?;
+    let dimensions = options.dimensions.map_or(table.columns(), |d| d as usize);
+    let quantized = quantize(&table, dimensions, None).map_err(ImportError::Table)?;
     let weights = token_weights(None, table.rows()).map_err(ImportError::Table)?;
     let normalize = config.and_then(|c| c.normalize).unwrap_or(options.normalize);
     let file = write_static(
@@ -146,7 +148,7 @@ pub fn import_static(
         &StaticTensors {
             rows: quantized.rows(),
             scale: quantized.scale(),
-            dimensions: table.columns(),
+            dimensions,
             weights: &weights,
             normalize,
             origin: &origin_of(sources.weights),

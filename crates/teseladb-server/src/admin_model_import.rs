@@ -12,8 +12,6 @@
 //! Every file is read with [`read_regular`]: a link, a folder or another file that is not regular is refused, and the
 //! file opened is checked to be the one looked at, so a link put in its place between the two is refused too.
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -23,11 +21,10 @@ use teseladb_embed::import::{
     ImportOptions, Imported, Quantize, ScoreActivation, StaticSources, TokenizerConfig,
     import_onnx, import_static,
 };
+use teseladb_embed::listed::{self, ExternalMap, ListedModel};
 use teseladb_embed::weights::descriptor::{Kind, Pooling};
-use teseladb_infer::onnx::{self, ExternalFiles, ExternalRefusal, Limits};
 use teseladb_names::{MODEL_DEFAULT, MODEL_PREFIX};
 use teseladb_types::ModelKind;
-use teseladb_wire::commands::embedding_models::hex;
 
 /// The table of a static model in its folder.
 pub const MODEL_SAFETENSORS: &str = "model.safetensors";
@@ -38,49 +35,9 @@ pub const CONFIG_JSON: &str = "config.json";
 /// Most bytes of a file read: the length of a model file (`contracts/model-catalog.md`, «Límites»).
 const MAX_FILE: u64 = teseladb_embed::weights::format::MAX_FILE_LEN;
 
-/// A row of the closed list with what its conversion needs: the options its originals do not give and the SHA-256 of
-/// the model file the conversion has to give.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ListedRow {
-    /// Name, with the prefix `teseladb/`.
-    pub name: &'static str,
-    /// Version.
-    pub version: u32,
-    /// Licence read on the model's card.
-    pub license: &'static str,
-    /// Maximum length in tokens.
-    pub max_tokens: u32,
-    /// Whether the output is normalized, when the originals have no `config.json` that says.
-    pub normalize: bool,
-    /// Prefix of a query.
-    pub query_prefix: &'static str,
-    /// Prefix of a document.
-    pub document_prefix: &'static str,
-    /// Matryoshka dimensions.
-    pub matryoshka_dimensions: &'static [u32],
-    /// SHA-256 of the model file.
-    pub sha256: [u8; 32],
-}
-
-impl ListedRow {
-    /// The options of its conversion.
-    #[must_use]
-    pub fn options(&self) -> ImportOptions {
-        ImportOptions {
-            version: self.version,
-            max_tokens: self.max_tokens,
-            normalize: self.normalize,
-            query_prefix: self.query_prefix.to_owned(),
-            document_prefix: self.document_prefix.to_owned(),
-            matryoshka_dimensions: self.matryoshka_dimensions.to_vec(),
-            ..ImportOptions::new(self.name, self.license, Kind::Embedding)
-        }
-    }
-}
-
-/// The rows of the closed list the binary converts from their originals. Its static models come with their SHA-256
-/// from `tools/teseladb-embedgen` (026 T060, `builtin_list.rs`), which fixes them from the measures of T038 and T040.
-pub const CLOSED_LIST: &[ListedRow] = &[];
+/// The rows of the closed list the binary converts from their originals: the one list of `teseladb-embed`, which
+/// `tools/teseladb-embedgen` writes (026 T060, T305).
+pub const CLOSED_LIST: &[ListedModel] = teseladb_embed::builtin_list::CLOSED_LIST;
 
 /// The bytes of the regular file at `path`, not followed if it is a link.
 ///
@@ -139,27 +96,20 @@ pub fn import_static_dir(
         .map_err(|e| format!("the import of {} is refused: {e}", dir.display()))
 }
 
-/// Converts the originals of the model `name` of `rows` in the folder `dir`.
+/// Converts the originals of the model `name` of `rows` in the folder `dir`, the folder of the model at its pinned
+/// revision: a static model from its table, a level-2 model from its graph with the options its row fixes (output,
+/// pooling, prefixes and quantization).
 ///
 /// # Errors
 ///
-/// A name that is not a row, an original that is not read or not converted, and a result whose SHA-256 is not the
-/// row's.
-pub fn convert_listed(name: &str, dir: &Path, rows: &[ListedRow]) -> Result<Imported, String> {
-    let row = rows.iter().find(|r| r.name == name).ok_or_else(|| {
+/// A name that is not a row, an original that is not read, not the pinned one or not converted, and a result whose
+/// SHA-256 is not the row's.
+pub fn convert_listed(name: &str, dir: &Path, rows: &[ListedModel]) -> Result<Imported, String> {
+    let row = listed::find(name, rows).ok_or_else(|| {
         format!("{name} is not a model of the closed list this binary converts from its originals")
     })?;
-    let imported = import_static_dir(dir, None, &row.options())?;
-    if imported.sha256 != row.sha256 {
-        return Err(format!(
-            "the originals of {} give a model file of SHA-256 {}, and the closed list gives {name} {}: they are not \
-             the pinned originals",
-            dir.display(),
-            hex(&imported.sha256),
-            hex(&row.sha256)
-        ));
-    }
-    Ok(imported)
+    listed::convert_checked(row, &mut |path: &str| read_regular(&dir.join(path)))
+        .map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 /// The options of `model import` and `model load --from-onnx` that take a value (`contracts/onnx-import.md`,
@@ -306,43 +256,6 @@ pub fn request(opts: &[(String, String)]) -> Result<ImportRequest, String> {
     Ok(ImportRequest { source, tokenizer: one("tokenizer").map(PathBuf::from), options: o })
 }
 
-/// The files of external data of a model: read once each from its folder, by [`read_regular`].
-struct Externals<'m> {
-    files: &'m BTreeMap<String, Vec<u8>>,
-    /// The first name asked that is not read yet.
-    asked: RefCell<Option<String>>,
-}
-
-impl<'m> ExternalFiles<'m> for Externals<'m> {
-    fn file(&self, name: &str) -> Result<&'m [u8], ExternalRefusal> {
-        if let Some(bytes) = self.files.get(name) {
-            return Ok(bytes);
-        }
-        self.asked.borrow_mut().get_or_insert_with(|| name.to_owned());
-        Err(ExternalRefusal::Missing)
-    }
-}
-
-/// The files of external data the model `bytes` names, read from the folder `dir`: the reader is run until it asks
-/// for no file that is not read yet, one more file each time. The reader checks each name (no path separator, no
-/// `..`) before it asks.
-fn external_files(bytes: &[u8], dir: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    let mut files = BTreeMap::new();
-    loop {
-        let asked = {
-            let view = Externals { files: &files, asked: RefCell::new(None) };
-            let read = onnx::read_model(bytes, &Limits::default(), &view);
-            match (read, view.asked.into_inner()) {
-                (Err(_), Some(name)) => name,
-                _ => return Ok(files),
-            }
-        };
-        let data = read_regular(&dir.join(&asked))
-            .map_err(|e| format!("the file of external data {asked} is refused: {e}"))?;
-        files.insert(asked, data);
-    }
-}
-
 /// Imports the model of `req` on this machine.
 ///
 /// # Errors
@@ -361,8 +274,9 @@ pub fn import(req: &ImportRequest) -> Result<Imported, String> {
     let json = read_regular(&tokenizer_path)?;
     let tokenizer = TokenizerConfig::from_json(&json, Cap::None)
         .map_err(|e| format!("{}: {e}", tokenizer_path.display()))?;
-    let files = external_files(&bytes, dir)?;
-    let view = Externals { files: &files, asked: RefCell::new(None) };
+    // The reader checks each name (no path separator, no `..`) before it asks for the file.
+    let files = listed::external_files(&bytes, &mut |name: &str| read_regular(&dir.join(name)))?;
+    let view = ExternalMap::new(&files);
     let registry = teseladb_infer_ops::cpu_kernels()
         .map_err(|e| format!("the kernels of the binary: {e:?}"))?;
     import_onnx(&bytes, &view, &tokenizer, &req.options, &registry)

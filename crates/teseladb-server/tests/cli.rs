@@ -818,23 +818,35 @@ fn fresh_dir(name: &str) -> PathBuf {
 /// followed and nothing is downloaded.
 #[test]
 fn a_load_from_the_originals_converts_them_and_checks_their_sha256() {
-    use teseladb_embed::import::{StaticSources, import_static};
+    use teseladb_embed::import::{Quantize, ScoreActivation, StaticSources, import_static};
+    use teseladb_embed::listed::{ListedModel, ListedSource};
+    use teseladb_embed::weights::descriptor::{Kind, Pooling};
     use teseladb_embed::weights::model_file::ModelFile;
-    use teseladb_server::admin_model_import::{
-        ListedRow, MODEL_SAFETENSORS, TOKENIZER_JSON, convert_listed,
-    };
+    use teseladb_server::admin_model_import::{MODEL_SAFETENSORS, TOKENIZER_JSON, convert_listed};
     let dir = fresh_dir("originals");
     std::fs::write(dir.join(MODEL_SAFETENSORS), original_table()).unwrap();
     std::fs::write(dir.join(TOKENIZER_JSON), ORIGINAL_TOKENIZER).unwrap();
-    let row = ListedRow {
+    let row = ListedModel {
         name: teseladb_names::MODEL_STATIC_EN_1,
         version: 1,
         license: "Apache-2.0",
-        max_tokens: 256,
+        source: ListedSource::Static {
+            table: MODEL_SAFETENSORS,
+            tokenizer: TOKENIZER_JSON,
+            config: None,
+        },
+        kind: Kind::Embedding,
+        pooling: Pooling::Mean,
         normalize: true,
+        max_tokens: 256,
         query_prefix: "query: ",
         document_prefix: "",
         matryoshka_dimensions: &[],
+        dimensions: None,
+        output: None,
+        score_activation: ScoreActivation::Identity,
+        quantize: Quantize::None,
+        original_sha256: teseladb_hash::sha256(&original_table()),
         sha256: [0; 32],
     };
     let sources = StaticSources {
@@ -843,7 +855,7 @@ fn a_load_from_the_originals_converts_them_and_checks_their_sha256() {
         tokenizer: ORIGINAL_TOKENIZER.as_bytes(),
     };
     let expected = import_static(&sources, &row.options()).unwrap();
-    let pinned = ListedRow { sha256: expected.sha256, ..row };
+    let pinned = ListedModel { sha256: expected.sha256, ..row };
     let got = convert_listed(row.name, &dir, &[pinned]).unwrap();
     assert_eq!(got.file, expected.file);
     let parsed = ModelFile::parse(&got.file).unwrap();

@@ -103,6 +103,11 @@ pub fn import_onnx<'a>(
 ) -> Result<Imported, ImportError> {
     let mut steps = Vec::new();
     let mut warnings = Vec::new();
+    if options.dimensions.is_some() {
+        warnings.push(
+            "the dimensions cut only the table of a static model; a graph keeps its output".into(),
+        );
+    }
     let read = onnx::read_model(bytes, &Limits::default(), files)
         .map_err(|e| ImportError::Read(e.into()))?;
     steps.push(Step::Read);

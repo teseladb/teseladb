@@ -1,0 +1,266 @@
+//! The generator of the closed list of embedding models the binary carries (026 T060, T305; FR-002, FR-013, FR-014,
+//! FR-080, FR-127).
+//!
+//! [`RECIPES`] are the rows of `contracts/model-catalog.md` with the options of their conversion; [`generate`]
+//! converts each from the originals that `scripts/fetch-pinned.sh scripts/embed-weights.sha256` brought to
+//! `.tools/embed/`, after checking that every file it reads has the SHA-256 the pinned list gives, and fills in the
+//! SHA-256 of each model file. [`render`] writes the rows as `crates/teseladb-embed/src/builtin_list.rs`, and the
+//! default model's file goes to `crates/teseladb-embed-default/data/default.tmodel`. With `--check` nothing is
+//! written and any difference from the committed files fails.
+//!
+//! A model is found in the pinned list by the SHA-256 of its table or graph, so its origin is named only there
+//! (D-218, D-170).
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use teseladb_embed::executor::STATIC_MAX_TOKENS;
+use teseladb_embed::import::{Quantize, ScoreActivation};
+use teseladb_embed::listed::{ListedModel, ListedSource, convert, digest, folder_in_list, hex};
+use teseladb_embed::weights::descriptor::{Kind, Pooling};
+
+/// The generated list, under the repository.
+pub const LIST_RS: &str = "crates/teseladb-embed/src/builtin_list.rs";
+/// The default model's file, under the repository.
+pub const DEFAULT_TMODEL: &str = "crates/teseladb-embed-default/data/default.tmodel";
+/// The pinned list of the originals, under the repository.
+pub const WEIGHTS_LIST: &str = "scripts/embed-weights.sha256";
+/// Where `scripts/fetch-pinned.sh` leaves the originals, under the repository.
+pub const WEIGHTS_DIR: &str = ".tools/embed";
+/// The row the binary carries as its default model (`teseladb/default` stands for it).
+pub const DEFAULT_MODEL: &str = teseladb_names::MODEL_STATIC_MULTILINGUAL_1;
+
+/// The table and tokenizer of a static model that keeps them in its first module's folder.
+const STATIC_MODULE: ListedSource = ListedSource::Static {
+    table: "0_StaticEmbedding/model.safetensors",
+    tokenizer: "0_StaticEmbedding/tokenizer.json",
+    config: None,
+};
+
+/// The rows of the list with what their conversion takes; [`generate`] fills in each `sha256`.
+///
+/// The two static models are the recommended ones of `research.md` R2 until T038 and T040 measure them: the
+/// multilingual one with Matryoshka cut to 256 dimensions, whose 27.1 MB in int8 set the 30 MB budget of FR-005, and
+/// the English one with Matryoshka at its 1,024 dimensions. Their reference runs the plain tokenizer, without a cap.
+pub const RECIPES: [ListedModel; 2] = [
+    ListedModel {
+        name: teseladb_names::MODEL_STATIC_MULTILINGUAL_1,
+        version: 1,
+        license: "Apache-2.0",
+        source: STATIC_MODULE,
+        kind: Kind::Embedding,
+        pooling: Pooling::Mean,
+        normalize: false,
+        max_tokens: STATIC_MAX_TOKENS,
+        query_prefix: "",
+        document_prefix: "",
+        matryoshka_dimensions: &[32, 64, 128, 256],
+        dimensions: Some(256),
+        output: None,
+        score_activation: ScoreActivation::Identity,
+        quantize: Quantize::None,
+        original_sha256: digest("8245ab78ee71dded845a82d2270fcb9e785b29dad0e1619f69d5390c47d9ba00"),
+        sha256: [0; 32],
+    },
+    ListedModel {
+        name: teseladb_names::MODEL_STATIC_EN_1,
+        version: 1,
+        license: "Apache-2.0",
+        source: STATIC_MODULE,
+        kind: Kind::Embedding,
+        pooling: Pooling::Mean,
+        normalize: false,
+        max_tokens: STATIC_MAX_TOKENS,
+        query_prefix: "",
+        document_prefix: "",
+        matryoshka_dimensions: &[32, 64, 128, 256, 512, 1024],
+        dimensions: None,
+        output: None,
+        score_activation: ScoreActivation::Identity,
+        quantize: Quantize::None,
+        original_sha256: digest("164fc63ee9f9267be7378fcbd7df99d09788a2f45244c92aa99ae5a574925716"),
+        sha256: [0; 32],
+    },
+];
+
+/// What [`generate`] makes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Generated {
+    /// The rows with their SHA-256.
+    pub rows: Vec<ListedModel>,
+    /// The default model's file.
+    pub default_model: Vec<u8>,
+}
+
+/// The SHA-256 of each file of the pinned list, by its path.
+///
+/// # Errors
+///
+/// A line that is not a SHA-256 and a path.
+pub fn pinned_digests(list: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for line in list.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+        let (sha, path) = line
+            .split_once("  ")
+            .filter(|(sha, _)| sha.len() == 64)
+            .ok_or_else(|| format!("{WEIGHTS_LIST}: not a pinned line: {line}"))?;
+        out.insert(path.trim().to_owned(), sha.to_owned());
+    }
+    Ok(out)
+}
+
+/// Converts each recipe from the originals under `root`, checking every file it reads against the pinned list.
+///
+/// # Errors
+///
+/// A model whose original is not in the list, a file that is not read or whose SHA-256 is not the list's, and the
+/// importer's refusal.
+pub fn generate(root: &Path, recipes: &[ListedModel]) -> Result<Generated, String> {
+    let list = std::fs::read_to_string(root.join(WEIGHTS_LIST))
+        .map_err(|e| format!("{WEIGHTS_LIST}: {e}"))?;
+    let pinned = pinned_digests(&list)?;
+    let mut rows = Vec::with_capacity(recipes.len());
+    let mut default_model = None;
+    for recipe in recipes {
+        let folder = folder_in_list(&list, recipe).ok_or_else(|| {
+            format!(
+                "{}: its original {} is not in {WEIGHTS_LIST}",
+                recipe.name,
+                hex(&recipe.original_sha256)
+            )
+        })?;
+        let mut read = |path: &str| read_pinned(root, &pinned, &format!("{folder}/{path}"));
+        let imported = convert(recipe, &mut read)?;
+        rows.push(ListedModel { sha256: imported.sha256, ..*recipe });
+        if recipe.name == DEFAULT_MODEL {
+            default_model = Some(imported.file);
+        }
+    }
+    let default_model =
+        default_model.ok_or_else(|| format!("the recipes have no row {DEFAULT_MODEL}"))?;
+    Ok(Generated { rows, default_model })
+}
+
+/// The bytes of the pinned file `path` (relative to the list's destination), checked against its SHA-256 in the list.
+///
+/// # Errors
+///
+/// A path that is not in the list, a file that is not read and a SHA-256 that is not the list's.
+pub fn read_pinned(
+    root: &Path,
+    pinned: &BTreeMap<String, String>,
+    path: &str,
+) -> Result<Vec<u8>, String> {
+    let expected = pinned.get(path).ok_or_else(|| format!("{path} is not in {WEIGHTS_LIST}"))?;
+    let full = root.join(WEIGHTS_DIR).join(path);
+    let bytes = std::fs::read(&full).map_err(|e| {
+        format!("{}: {e}; fetch it with scripts/fetch-pinned.sh {WEIGHTS_LIST}", full.display())
+    })?;
+    let got = hex(&teseladb_hash::sha256(&bytes));
+    if &got != expected {
+        return Err(format!("{path} has SHA-256 {got}, and {WEIGHTS_LIST} pins {expected}"));
+    }
+    Ok(bytes)
+}
+
+fn text(value: &str) -> String {
+    format!("{value:?}")
+}
+
+fn source(s: &ListedSource) -> String {
+    match s {
+        ListedSource::Static { table, tokenizer, config } => format!(
+            "ListedSource::Static {{ table: {}, tokenizer: {}, config: {} }}",
+            text(table),
+            text(tokenizer),
+            config.map_or("None".to_owned(), |c| format!("Some({})", text(c)))
+        ),
+        ListedSource::Onnx { graph, tokenizer } => format!(
+            "ListedSource::Onnx {{ graph: {}, tokenizer: {} }}",
+            text(graph),
+            text(tokenizer)
+        ),
+    }
+}
+
+fn row(r: &ListedModel) -> String {
+    let dims: Vec<String> = r.matryoshka_dimensions.iter().map(u32::to_string).collect();
+    let fields = [
+        format!("name: {}", text(r.name)),
+        format!("version: {}", r.version),
+        format!("license: {}", text(r.license)),
+        format!("source: {}", source(&r.source)),
+        format!("kind: Kind::{:?}", r.kind),
+        format!("pooling: Pooling::{:?}", r.pooling),
+        format!("normalize: {}", r.normalize),
+        format!("max_tokens: {}", r.max_tokens),
+        format!("query_prefix: {}", text(r.query_prefix)),
+        format!("document_prefix: {}", text(r.document_prefix)),
+        format!("matryoshka_dimensions: &[{}]", dims.join(", ")),
+        format!("dimensions: {}", r.dimensions.map_or("None".to_owned(), |d| format!("Some({d})"))),
+        format!("output: {}", r.output.map_or("None".to_owned(), |o| format!("Some({})", text(o)))),
+        format!("score_activation: ScoreActivation::{:?}", r.score_activation),
+        format!("quantize: Quantize::{:?}", r.quantize),
+        format!("original_sha256: digest(\"{}\")", hex(&r.original_sha256)),
+        format!("sha256: digest(\"{}\")", hex(&r.sha256)),
+    ];
+    let body: String = fields.iter().map(|f| format!("        {f},\n")).collect();
+    format!("    ListedModel {{\n{body}    }},\n")
+}
+
+/// The text of `builtin_list.rs` with `rows`.
+#[must_use]
+pub fn render(rows: &[ListedModel]) -> String {
+    let body: String = rows.iter().map(row).collect();
+    format!(
+        "//! The closed list the binary carries (026 FR-002, FR-013, FR-014). Written by `tools/teseladb-embedgen` from \
+         the\n//! pinned originals; do not edit.\n\nuse crate::import::{{Quantize, ScoreActivation}};\nuse \
+         crate::listed::{{ListedModel, ListedSource, digest}};\nuse crate::weights::descriptor::{{Kind, \
+         Pooling}};\n\n/// The rows of the list, in the order of `contracts/model-catalog.md`.\npub const CLOSED_LIST: \
+         &[ListedModel] = &[\n{body}];\n"
+    )
+}
+
+/// `teseladb-embedgen [--check]` under the repository `root`.
+///
+/// # Errors
+///
+/// An option it does not take, a failed generation and, with `--check`, a committed file that differs.
+pub fn run(args: &[String], root: &Path) -> Result<String, String> {
+    let check = match args {
+        [] => false,
+        [flag] if flag == "--check" => true,
+        _ => return Err("usage: teseladb-embedgen [--check]".to_owned()),
+    };
+    let generated = generate(root, &RECIPES)?;
+    let outputs = [
+        (LIST_RS, render(&generated.rows).into_bytes()),
+        (DEFAULT_TMODEL, generated.default_model),
+    ];
+    let mut differing = Vec::new();
+    for (path, bytes) in &outputs {
+        let full = root.join(path);
+        let same = std::fs::read(&full).is_ok_and(|committed| committed == *bytes);
+        if same {
+            continue;
+        }
+        if check {
+            differing.push(*path);
+        } else {
+            if let Some(dir) = full.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+            std::fs::write(&full, bytes).map_err(|e| format!("{path}: {e}"))?;
+        }
+    }
+    if !differing.is_empty() {
+        return Err(format!(
+            "{} differ from what the pinned originals give; run teseladb-embedgen",
+            differing.join(" and ")
+        ));
+    }
+    let names: Vec<String> =
+        generated.rows.iter().map(|r| format!("{} {}", r.name, hex(&r.sha256))).collect();
+    Ok(format!("{} rows: {}", generated.rows.len(), names.join(", ")))
+}

@@ -1,0 +1,17 @@
+[package]
+name = "teseladb-embed-default"
+version = "0.1.0"
+description = "The default embedding model's file inside the binary, read-only and aligned to 64 bytes."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+teseladb-embed = { path = "../teseladb-embed" }
+
+[dev-dependencies]
+teseladb-names.workspace = true
+
+[lints]
+workspace = true

@@ -115,6 +115,8 @@ pub struct ImportOptions {
     pub score_activation: ScoreActivation,
     /// Whether the importer quantizes.
     pub quantize: Quantize,
+    /// The first columns a static model's table keeps (026 FR-005); `None` keeps them all. A graph keeps its output.
+    pub dimensions: Option<u32>,
 }
 
 impl ImportOptions {
@@ -138,6 +140,7 @@ impl ImportOptions {
             output: None,
             score_activation: ScoreActivation::Identity,
             quantize: Quantize::None,
+            dimensions: None,
         }
     }
 }
