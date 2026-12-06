@@ -7,9 +7,10 @@
 //! transaction's commit mark: each such version is pending under local key `13 · index · version · document`, whose
 //! value is the next ordinal the version waits for and the retired bytes its first order brought,
 //! until the last order of the version applies.
-//! The embedding mark of an index is just below the oldest pending version, or the range's last
-//! mark when none is pending: it only goes up to the oldest committed version that lacks its
-//! order, and it counts a version another one replaced. Applying reads nothing from the disk, so
+//! The embedding mark of an index is just below the oldest pending version, at most the closed
+//! mark the range's log published, and never below the mark it published before
+//! (module `mark`): it only goes up to the oldest committed version that lacks its order, and it
+//! counts a version another one replaced. Applying reads nothing from the disk, so
 //! every rule depends on the state the log built, the same on every replica:
 //!
 //! - an order of a version that is not pending, or a chunk below the ordinal the version waits
@@ -24,12 +25,17 @@
 //! A deletion, or a version without text in the index's fields, of a document of an index's
 //! collection waits for a «no vector» order of reason 5 too, which carries the bytes of the
 //! derived writes of the version before it. Once the last order of a version applied, it stays
-//! under local key `13` with [`RETIRING`] until the mark passes it; then the derived writes of the
-//! versions before it retire and the retired bytes leave the range's live bytes, which
+//! under local key `13` with [`RETIRING`] until the mark and the GC threshold pass it; then the
+//! derived writes of the versions before it retire and the retired bytes leave the range's live bytes, which
 //! `storageBytes` reads, as what each order stores entered them. A range with no index of levels 2
 //! and 3 writes nothing more.
 
 mod backfill;
+mod mark;
+mod snap;
+
+pub use mark::closed_bound_key;
+use mark::take_passed;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,8 +65,14 @@ const PENDING: u8 = 0x13;
 /// mark does, the derived writes of the versions it replaced retire (026 FR-066).
 const RETIRING: u32 = u32::MAX;
 
-/// What the range keeps of a version it tracks: the next ordinal it waits for ([`RETIRING`] once
-/// its last order applied) and the retired bytes its first order brought.
+/// The next ordinal of a copy whose order applied before the mark passed it. A copy inherits the
+/// derived writes of its origin, the version just before it, so once the mark passes it retires
+/// nothing: those derived writes retire with the version that replaces the copy (026 FR-066,
+/// `derived-writes.md`), and a copy keeps no retired bytes.
+const COPY_RETIRING: u32 = u32::MAX - 1;
+
+/// What the range keeps of a version it tracks: the next ordinal it waits for ([`RETIRING`] or
+/// [`COPY_RETIRING`] once its last order applied) and the retired bytes its first order brought.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Track {
     next: u32,
@@ -81,6 +93,17 @@ impl Track {
         let next = u32::from_be_bytes(value.get(..4)?.try_into().ok()?);
         let retired = u64::from_be_bytes(value.get(4..)?.try_into().ok()?);
         Some(Track { next, retired })
+    }
+
+    /// Whether the version's order applied and it waits for the mark to retire what it replaced.
+    fn retiring(self) -> bool {
+        matches!(self.next, RETIRING | COPY_RETIRING)
+    }
+
+    /// Whether, once the mark and the GC threshold pass it, the version retires the derived writes
+    /// of the versions before it: a copy does not.
+    fn retires_before(self) -> bool {
+        self.next != COPY_RETIRING
     }
 }
 
@@ -170,9 +193,14 @@ pub(crate) struct Derived {
     pending: BTreeMap<u64, BTreeMap<Waiting, Track>>,
     /// Per index, the versions whose last order applied and that the mark has not passed, with
     /// their retired bytes: once it does, the derived writes of the versions they replaced retire.
-    retiring: BTreeMap<u64, BTreeMap<Waiting, u64>>,
-    /// The indexes the range has a mark for.
+    retiring: BTreeMap<u64, BTreeMap<Waiting, Track>>,
+    /// The indexes the range has a mark for, with the mark it published last: the mark never
+    /// goes below it.
     marks: BTreeMap<u64, Hlc>,
+    /// The highest closed mark the range's log published while it had an index of levels 2 and
+    /// 3 (local key `15`): no version at or below it comes after, so the mark of an index with
+    /// nothing waiting reaches it and never passes it.
+    closed_bound: Option<Hlc>,
     /// The indexes built over the range's documents, with the version of the definition built
     /// (local key `14`).
     backfilled: BTreeMap<u64, u64>,
@@ -181,6 +209,9 @@ pub(crate) struct Derived {
     /// The host reads the vectors back from the derived space by version
     /// ([`RangeSm::stored_passages`]) and takes no deliveries: none is queued.
     reads_back: bool,
+    /// The term of the last order applied (faulty variant `embed_vector_lost_after_leader_change`).
+    #[cfg(teseladb_bug = "embed_vector_lost_after_leader_change")]
+    term: u64,
 }
 
 /// A version whose last order applied, before the indexer takes it.
@@ -199,6 +230,28 @@ pub enum DerivedReadError {
     Lsm(LsmError),
     /// A stored value that no order writes, under this key.
     Stored(Vec<u8>),
+    /// A block the read needs did not come after [`MAX_IO_ROUNDS`] rounds of the LSM's I/O (a
+    /// disk that does not answer): the caller reads again later.
+    Unavailable,
+}
+
+/// Rounds of the LSM's I/O a read of derived writes runs before it gives up, as the range's other
+/// reads of a local key.
+pub(crate) const MAX_IO_ROUNDS: usize = 1000;
+
+/// A wait that runs the LSM's I/O on `disk` up to [`MAX_IO_ROUNDS`] times and then says to stop.
+pub(crate) fn bounded_io(
+    disk: &mut dyn teseladb_raftlog::Disk,
+) -> impl FnMut(&RefCell<Lsm>) -> bool + '_ {
+    let mut rounds = 0;
+    move |lsm: &RefCell<Lsm>| {
+        if rounds >= MAX_IO_ROUNDS {
+            return false;
+        }
+        rounds += 1;
+        lsm.borrow_mut().run_io(disk, teseladb_types::Nanos::ZERO);
+        true
+    }
 }
 
 impl std::fmt::Display for DerivedReadError {
@@ -208,11 +261,16 @@ impl std::fmt::Display for DerivedReadError {
             DerivedReadError::Stored(k) => {
                 write!(f, "a derived write that no order writes: {k:x?}")
             }
+            DerivedReadError::Unavailable => write!(f, "a block of derived writes did not come"),
         }
     }
 }
 
 impl std::error::Error for DerivedReadError {}
+
+/// Copies a read follows at most: a copy names a version with its own vectors, and more hops cover
+/// a copy of a copy, each of which inherits the derived writes of the one it names.
+const MAX_COPY_HOPS: usize = 4;
 
 /// The local key of a pending version.
 fn pending_key(range: GroupId, index: u64, version: Hlc, document: &[u8]) -> Vec<u8> {
@@ -294,6 +352,9 @@ impl Derived {
                 d.marks.insert(m.index, m.mark);
             }
         }
+        if d.load_closed_bound(lsm, range, wait)?.is_none() {
+            return Ok(None);
+        }
         Ok(d.load_backfilled(lsm, range, wait)?.map(|()| d))
     }
 
@@ -330,22 +391,25 @@ impl Derived {
     /// of a pending one, [`RETIRING`] for a retiring one.
     fn tracked(&self) -> impl Iterator<Item = (u64, &Waiting, Track)> {
         let pending = self.pending.iter().flat_map(|(i, w)| w.iter().map(|(id, t)| (*i, id, *t)));
-        let retiring = self.retiring.iter().flat_map(|(i, r)| {
-            r.iter().map(|(id, retired)| (*i, id, Track { next: RETIRING, retired: *retired }))
-        });
+        let retiring = self.retiring.iter().flat_map(|(i, r)| r.iter().map(|(id, t)| (*i, id, *t)));
         pending.chain(retiring)
     }
 
     /// Notes a version of `index` with the next ordinal it waits for, or as retiring.
     fn note(&mut self, index: u64, id: Waiting, track: Track) {
-        match track.next {
-            RETIRING => {
-                self.retiring.entry(index).or_default().insert(id, track.retired);
-            }
-            _ => {
-                self.pending.entry(index).or_default().insert(id, track);
-            }
-        }
+        let to = if track.retiring() { &mut self.retiring } else { &mut self.pending };
+        to.entry(index).or_default().insert(id, track);
+    }
+
+    /// Takes the versions, marks and builds of `loaded`, read from the LSM after a snapshot's data
+    /// came, keeping the catalog, how the host takes the vectors and what the indexer has not
+    /// taken yet.
+    pub(super) fn reload(&mut self, loaded: Derived) {
+        self.pending = loaded.pending;
+        self.retiring = loaded.retiring;
+        self.marks = loaded.marks;
+        self.closed_bound = loaded.closed_bound;
+        self.backfilled = loaded.backfilled;
     }
 
     /// Notes the versions [`Derived::pending_writes`] gave as pending.
@@ -354,6 +418,12 @@ impl Derived {
             self.pending.entry(index).or_default().insert((version, document), Track::default());
         }
     }
+}
+
+/// The versions of `passed` that retire the derived writes of the versions before them: all but
+/// the copies, whose origin's derived writes are their own.
+fn retiring_before(passed: &[(Waiting, Track)]) -> Vec<Waiting> {
+    passed.iter().filter(|(_, t)| t.retires_before()).map(|(id, _)| id.clone()).collect()
 }
 
 /// Zero bytes: the value of a version that waits for its first ordinal, with no retired bytes.
@@ -457,13 +527,10 @@ impl RangeSm {
     }
 
     /// The embedding mark of `index` in the range (026 FR-044): just below its oldest version
-    /// that lacks its order, or the range's last mark when none does.
+    /// that lacks its order, at most the closed mark its log published, or that closed mark (the
+    /// range's last mark before it has one) when none lacks it; never below the mark it published.
     pub fn embed_mark(&self, index: u64) -> Hlc {
-        self.derived
-            .pending
-            .get(&index)
-            .and_then(|p| p.keys().next())
-            .map_or(self.last_mark, |(v, _)| below(*v))
+        self.derived.mark_of(index, self.derived.pending.get(&index), self.last_mark)
     }
 
     /// The indexes of the range with a mark or a version waiting for its order.
@@ -487,10 +554,8 @@ impl RangeSm {
         &mut self,
         disk: &mut dyn teseladb_raftlog::Disk,
     ) -> Result<Vec<Delivery>, DerivedReadError> {
-        self.take_derived_with(&mut |lsm| {
-            lsm.borrow_mut().run_io(disk, teseladb_types::Nanos::ZERO);
-            true
-        })
+        // A block that never comes leaves the version and those after it for the next call.
+        self.take_derived_with(&mut bounded_io(disk))
     }
 
     fn take_derived_with(
@@ -565,12 +630,9 @@ impl RangeSm {
         version: Hlc,
         disk: &mut dyn teseladb_raftlog::Disk,
     ) -> Result<Option<Vec<Passage>>, DerivedReadError> {
-        let mut wait = |lsm: &RefCell<Lsm>| {
-            lsm.borrow_mut().run_io(disk, teseladb_types::Nanos::ZERO);
-            true
-        };
-        let read = self.stored_with(index, document, version, &mut wait)?;
-        Ok(read.flatten().map(StoredDerived::into_passages))
+        let read = self.stored_with(index, document, version, &mut bounded_io(disk))?;
+        let read = read.ok_or(DerivedReadError::Unavailable)?;
+        Ok(read.map(StoredDerived::into_passages))
     }
 
     /// What the stored derived writes of a version give, reading with `wait`: `None` once `wait`
@@ -582,9 +644,6 @@ impl RangeSm {
         version: Hlc,
         wait: &mut dyn FnMut(&RefCell<Lsm>) -> bool,
     ) -> Result<Option<Option<StoredDerived>>, DerivedReadError> {
-        /// Copies a read follows at most: a copy names a version with its own vectors, and one
-        /// more hop covers a copy of a copy the leader proposed before the first one applied.
-        const MAX_HOPS: usize = 4;
         let waits = |v: Hlc| {
             self.derived
                 .pending
@@ -592,7 +651,7 @@ impl RangeSm {
                 .is_some_and(|p| p.contains_key(&(v, document.to_vec())))
         };
         let mut at = version;
-        for _ in 0..MAX_HOPS {
+        for _ in 0..MAX_COPY_HOPS {
             if waits(at) {
                 return Ok(Some(None));
             }
@@ -641,12 +700,9 @@ impl RangeSm {
         version: Hlc,
         disk: &mut dyn teseladb_raftlog::Disk,
     ) -> Result<u64, DerivedReadError> {
-        let mut wait = |lsm: &RefCell<Lsm>| {
-            lsm.borrow_mut().run_io(disk, teseladb_types::Nanos::ZERO);
-            true
-        };
-        let read = self.derived_bytes_before_with(index, document, version, &mut wait)?;
-        Ok(read.unwrap_or_default())
+        let read =
+            self.derived_bytes_before_with(index, document, version, &mut bounded_io(disk))?;
+        read.ok_or(DerivedReadError::Unavailable)
     }
 
     /// The retired bytes of `version`, reading with `wait`: `None` once `wait` says not to go on.
@@ -667,20 +723,28 @@ impl RangeSm {
             return Ok(None);
         };
         // The span also holds the derived writes of documents whose key starts with this one's.
-        let mut newest: Option<(Hlc, u64)> = None;
+        // Per version, its bytes and the version it copies, if it is a copy.
+        let mut versions: BTreeMap<Hlc, (u64, Option<Hlc>)> = BTreeMap::new();
         for (k, v) in &pairs {
             let Some(d) = teseladb_keys::space::DerivedKey::of(k) else { continue };
             if d.document != document || d.version > version || (d.version == version && !own) {
                 continue;
             }
-            let size = derived_size(k, v);
-            newest = match newest {
-                Some((at, bytes)) if at == d.version => Some((at, bytes + size)),
-                Some((at, _)) if at > d.version => newest,
-                _ => Some((d.version, size)),
-            };
+            let entry = versions.entry(d.version).or_default();
+            entry.0 += derived_size(k, v);
+            if v.get(1) == Some(&CONTENT_COPY) {
+                entry.1 = v.get(2..).and_then(decode_hlc);
+            }
         }
-        Ok(Some(newest.map_or(0, |(_, bytes)| bytes)))
+        // A copy retires with its origin's derived writes, which it inherited.
+        let mut total = 0;
+        let mut at = versions.keys().next_back().copied();
+        for _ in 0..MAX_COPY_HOPS {
+            let Some((bytes, origin)) = at.and_then(|v| versions.get(&v)) else { break };
+            total += bytes;
+            at = origin.filter(|o| at.is_some_and(|v| *o < v));
+        }
+        Ok(Some(total))
     }
 
     /// `DerivedWrite` (026 FR-065): applies the order of `body` by the rules of the contract.
@@ -712,6 +776,19 @@ impl RangeSm {
                     .get(&h.index)
                     .is_some_and(|p| p.contains_key(&(from, h.document.clone())))
         };
+        // Faulty variant (026 T201): the first order applied after a change of leader takes its
+        // version off the waiting list without storing it, so its vectors are lost.
+        #[cfg(teseladb_bug = "embed_vector_lost_after_leader_change")]
+        {
+            let changed = self.derived.term != 0 && ctx.term > self.derived.term;
+            self.derived.term = self.derived.term.max(ctx.term);
+            if changed {
+                if let Some(p) = self.derived.pending.get_mut(&h.index) {
+                    p.remove(&id);
+                }
+                return Ok(RangeOutput::DerivedDiscarded);
+            }
+        }
         let duplicate = first < next || (next > 0 && !matches!(w.content, Content::Passages(_)));
         if duplicate || matches!(w.content, Content::Copy(from) if origin_pending(from)) {
             return Ok(RangeOutput::DerivedDiscarded);
@@ -725,9 +802,10 @@ impl RangeSm {
     fn write_derived(&mut self, w: &DerivedWrite, ctx: &ApplyCtx) -> Result<(), ApplyError> {
         let h = &w.header;
         let stored = stored_values(w);
+        let at = self.stored_version(h);
         let keys: Vec<Vec<u8>> = stored
             .iter()
-            .map(|(ordinal, _)| KeyBuilder::derived(h.index, &h.document, h.version, *ordinal))
+            .map(|(ordinal, _)| KeyBuilder::derived(h.index, &h.document, at, *ordinal))
             .map(|k| k.as_bytes().to_vec())
             .collect();
         let added: u64 = keys.iter().zip(&stored).map(|(k, (_, v))| derived_size(k, v)).sum();
@@ -743,33 +821,44 @@ impl RangeSm {
         let mut retiring = self.derived.retiring.get(&h.index).cloned().unwrap_or_default();
         // The first order of a version brings its retired bytes; the later ones keep them.
         let track = after.get(&id).copied().unwrap_or_default();
-        let retired_bytes = if track.next == 0 { w.retired } else { track.retired };
+        let copy = matches!(w.content, Content::Copy(_));
+        let retired_bytes = match (copy, track.next) {
+            (true, _) => 0,
+            (false, 0) => w.retired,
+            (false, _) => track.retired,
+        };
         match w.last {
             true => {
                 after.remove(&id);
-                retiring.insert(id.clone(), retired_bytes);
+                // Faulty variant (026 T201): the versions this one replaced stop waiting for
+                // their own orders, and the mark passes them without their derived writes.
+                #[cfg(teseladb_bug = "embed_replaced_version_loses_write")]
+                after.retain(|(v, d), _| !(*d == h.document && *v < h.version));
+                #[cfg(not(teseladb_bug = "embed_gc_retires_before_copy"))]
+                let next = if copy { COPY_RETIRING } else { RETIRING };
+                // Faulty variant (026 T201): a copy waits as any version, and once the mark and
+                // the GC threshold pass it, it retires its origin's derived writes, which it reads.
+                #[cfg(teseladb_bug = "embed_gc_retires_before_copy")]
+                let next = RETIRING;
+                retiring.insert(id.clone(), Track { next, retired: retired_bytes });
             }
             false => {
                 after.insert(id.clone(), Track { next, retired: retired_bytes });
             }
         }
-        let mark = after.keys().next().map_or(ctx.ts.max(self.last_mark), |(v, _)| below(*v));
-        // The versions the mark passed retire what they replaced (026 FR-066).
-        let passed: Vec<(Waiting, u64)> = retiring
+        let mark = self.derived.mark_of(h.index, Some(&after), ctx.ts.max(self.last_mark));
+        // The versions the mark and the GC threshold passed retire what they replaced (026
+        // FR-066): no read asks for a mark between them and what they replaced.
+        let passed = take_passed(&mut retiring, mark.min(self.gc_threshold));
+        let retired_keys: Vec<Vec<u8>> = passed
             .iter()
-            .take_while(|((v, _), _)| *v <= mark)
-            .map(|(id, bytes)| (id.clone(), *bytes))
+            .filter(|(r, _)| *r != id)
+            .map(|((v, d), _)| pending_key(self.range, h.index, *v, d))
             .collect();
-        retiring.retain(|(v, _), _| *v > mark);
-        let retired: Vec<Waiting> = passed.iter().map(|(id, _)| id.clone()).collect();
-        let retired_keys: Vec<Vec<u8>> = retired
-            .iter()
-            .filter(|r| **r != id)
-            .map(|(v, d)| pending_key(self.range, h.index, *v, d))
-            .collect();
+        let retired = retiring_before(&passed);
         let own_value = match (w.last, retiring.get(&id)) {
             (false, _) => Some(Track { next, retired: retired_bytes }.value()),
-            (true, Some(bytes)) => Some(Track { next: RETIRING, retired: *bytes }.value()),
+            (true, Some(t)) => Some(t.value()),
             (true, None) => None,
         };
         writes.push(match &own_value {
@@ -781,7 +870,7 @@ impl RangeSm {
             kind: Kind::Delete,
             value: &[],
         }));
-        let live = self.live_after_derived(ctx, added, passed.iter().map(|(_, b)| *b).sum());
+        let live = self.live_after_derived(ctx, added, passed.iter().map(|(_, t)| t.retired).sum());
         let (live_key, live_value) = (super::live_key(self.range), live.to_be_bytes());
         writes.push(EntryWrite { key: &live_key, kind: Kind::Put, value: &live_value });
         let (mark_key, mark_value) = (embed_mark_key(self.range, h.index), encode_hlc(mark));
@@ -800,6 +889,19 @@ impl RangeSm {
         self.derived.marks.insert(h.index, mark);
         self.deliver(w, id);
         Ok(())
+    }
+
+    /// The version whose keys an order of `h` writes: its own.
+    fn stored_version(&self, h: &Header) -> Hlc {
+        // Faulty variant (026 T201): the order lands on another version of its document that
+        // waits too, and the simulator's `embed` finds a version with another text's passages.
+        #[cfg(teseladb_bug = "embed_order_to_other_version")]
+        if let Some(other) = self.derived.pending.get(&h.index).and_then(|p| {
+            p.keys().filter(|(v, d)| *d == h.document && *v != h.version).map(|(v, _)| *v).last()
+        }) {
+            return other;
+        }
+        h.version
     }
 
     /// The range's live bytes after an order at `ctx` that stores `added` bytes and whose mark
@@ -884,6 +986,7 @@ impl RangeSm {
         out.extend(
             crate::local_keys::embed_mark_writes(new_range, &self.own_embed_marks())
                 .into_iter()
+                .chain(self.split_closed_bound(new_range))
                 .chain(self.split_backfilled(new_range))
                 .map(|(k, v)| (k, Kind::Put, v)),
         );

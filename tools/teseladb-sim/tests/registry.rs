@@ -110,6 +110,7 @@ fn names_are_unique_and_the_builtin_workloads_are_there() {
             "reshard",
             "search",
             "vector",
+            "embed",
             "zones",
             "authz-fence",
             "tenants",

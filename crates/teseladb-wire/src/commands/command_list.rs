@@ -51,7 +51,7 @@ pub(crate) fn in_api_v1(name: &str) -> bool {
 const T: bool = true;
 const F: bool = false;
 
-pub(super) const COMMANDS: [CommandInfo; 173] = [
+pub(super) const COMMANDS: [CommandInfo; 174] = [
     c("_mergeAuthzCollections", "no help defined", [T, T, F, T, F, F]),
     c(
         "abortMoveCollection",
@@ -377,6 +377,11 @@ pub(super) const COMMANDS: [CommandInfo; 173] = [
         [F, F, T, F, F, T],
     ),
     c("saslStart", "First step in a SASL authentication conversation.", [F, F, T, F, F, T]),
+    c(
+        teseladb_names::SEARCH_INDEX_RECALL,
+        teseladb_names::HELP_SEARCH_INDEX_RECALL,
+        [T, T, T, F, F, F],
+    ),
     c(
         "serverStatus",
         "returns lots of administrative server statistics. Optionally set {..., all: 1} to retrieve all server status sections.",

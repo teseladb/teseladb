@@ -4,6 +4,7 @@
 mod bitpack;
 pub mod data;
 pub mod file;
+pub mod flat;
 pub mod fst;
 pub mod hnsw;
 mod lanes;

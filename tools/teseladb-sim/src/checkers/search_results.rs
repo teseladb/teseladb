@@ -68,14 +68,14 @@ pub enum Segments {
     /// A search index.
     Text(Box<Indexer>),
     /// A vector search index.
-    Vector(VectorIndexer),
+    Vector(Box<VectorIndexer>),
 }
 
 impl Segments {
     /// Empty segments of the workload's index, a vector one or not.
     pub fn new(vector: bool) -> Segments {
         match vector {
-            true => Segments::Vector(VectorIndexer::new(vector_definition())),
+            true => Segments::Vector(Box::new(VectorIndexer::new(vector_definition()))),
             false => Segments::Text(Box::new(Indexer::new(definition()))),
         }
     }

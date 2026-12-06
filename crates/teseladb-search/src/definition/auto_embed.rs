@@ -8,6 +8,9 @@ use teseladb_bson::{Document, Value};
 
 use super::chunking::{CHUNKING, Chunking};
 use super::fields::{Dynamic, FieldMapping, Mapping, SIMILARITIES, int32};
+use super::graph::{
+    CANDIDATE_DIMENSIONS, GraphOptions, HNSW_OPTIONS, INDEXING_METHOD, OVERSAMPLING, RESCORE,
+};
 use super::{
     DefinitionError, StoredSource, embedding_model, int_of, join, no_embedding_service, one_of,
     string_of, unrecognized,
@@ -177,6 +180,11 @@ impl AutoEmbedForm {
                 "similarity",
                 "quantization",
                 CHUNKING,
+                INDEXING_METHOD,
+                HNSW_OPTIONS,
+                OVERSAMPLING,
+                RESCORE,
+                CANDIDATE_DIMENSIONS,
             ],
             AutoEmbedForm::VectorText => &[
                 "type",
@@ -195,6 +203,8 @@ impl AutoEmbedForm {
                 "similarity",
                 "quantization",
                 CHUNKING,
+                INDEXING_METHOD,
+                HNSW_OPTIONS,
             ],
             AutoEmbedForm::SearchAutoEmbedVector => &[
                 "type",
@@ -242,6 +252,8 @@ pub struct AutoEmbedField {
     pub quantization: Option<Quantization>,
     /// How the text is cut into passages, when the field asks for it (an `autoEmbed` field only).
     pub chunking: Option<Chunking>,
+    /// `indexingMethod` and `hnswOptions` (026 FR-074, FR-077).
+    pub graph: GraphOptions,
 }
 
 /// A model of the field that the tenant's provider would give, had it one.
@@ -279,6 +291,9 @@ impl AutoEmbedField {
                 DefinitionError::shape(&join(at, "quantization"), what)
             })?),
         };
+        let graph = GraphOptions::parse(d, at)?;
+        let whole = matches!(quantization, None | Some(Quantization::Float));
+        graph.check_rescoring(at, !whole)?;
         Ok(AutoEmbedField {
             form,
             source,
@@ -288,6 +303,7 @@ impl AutoEmbedField {
             similarity: one_of(d, at, "similarity", &SIMILARITIES)?.map(str::to_owned),
             quantization,
             chunking: Chunking::parse(d, at)?,
+            graph,
         })
     }
 
@@ -306,14 +322,21 @@ impl AutoEmbedField {
             return Err(Ok(NeedsProvider(self.model.clone())));
         };
         check_model(model, &self.model, self.form.model_kind(), ctx).map_err(Err)?;
+        let sparse = self.form == AutoEmbedForm::SearchAutoEmbedSparse;
+        let dimensions = if sparse {
+            None
+        } else {
+            let dimensions = self.dimensions_of(model).map_err(Err)?;
+            self.check_candidate_dimensions(model, dimensions).map_err(Err)?;
+            Some(dimensions)
+        };
         if let Some(p) = encrypted(&self.source, ctx.encrypted_paths) {
             return Err(Err(invalid(format!("cannot embed an encrypted field: {p}"))));
         }
-        if self.form == AutoEmbedForm::SearchAutoEmbedSparse {
+        let Some(dimensions) = dimensions else {
             // A sparse vector has a weight per term of the vocabulary: no dimensions, similarity or quantization.
             return Ok(self.clone());
-        }
-        let dimensions = self.dimensions_of(model).map_err(Err)?;
+        };
         let chunking = match &self.chunking {
             None => None,
             Some(c) => Some(c.resolve(&self.source, model.max_tokens).map_err(Err)?),
@@ -366,6 +389,27 @@ impl AutoEmbedField {
         )))
     }
 
+    /// Checks `candidateDimensions` (026 FR-093): one of the model's Matryoshka dimensions below
+    /// the field's `dimensions`, those its first components keep the meaning of.
+    fn check_candidate_dimensions(
+        &self,
+        model: &CatalogModel,
+        dimensions: i64,
+    ) -> Result<(), DefinitionError> {
+        let Some(asked) = self.graph.candidate_dimensions else { return Ok(()) };
+        let shorter: Vec<i64> =
+            model.matryoshka_dimensions.iter().copied().filter(|&n| n < dimensions).collect();
+        if shorter.contains(&asked) {
+            return Ok(());
+        }
+        let list: Vec<String> = shorter.iter().map(i64::to_string).collect();
+        Err(invalid(format!(
+            "{CANDIDATE_DIMENSIONS} {asked} is not a Matryoshka dimension of embedding model {} below numDimensions {dimensions}; it takes [{}]",
+            self.model,
+            list.join(", ")
+        )))
+    }
+
     /// The field as the definition shows it.
     pub fn normalized(&self) -> Document {
         let mut d = Document::new().with("type", self.form.type_name());
@@ -394,6 +438,7 @@ impl AutoEmbedField {
         if let Some(c) = &self.chunking {
             d.push(CHUNKING, c.normalized());
         }
+        self.graph.push_to(&mut d);
         d
     }
 }

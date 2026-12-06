@@ -293,6 +293,8 @@ pub struct MultiRangeWorkload {
     opened_empty: BTreeSet<(u32, GroupId)>,
     /// The first replica that applied an entry with nothing of its range.
     empty_violation: Option<Violation>,
+    /// The history window of every host, when shorter than the default day (007 FR-019).
+    gc_ttl_ms: Option<u64>,
 }
 
 impl MultiRangeWorkload {
@@ -344,7 +346,16 @@ impl MultiRangeWorkload {
             restarts: 0,
             opened_empty: BTreeSet::new(),
             empty_violation: None,
+            gc_ttl_ms: None,
         }
+    }
+
+    /// Every host keeps `ttl_ms` of history (the cluster parameter `teselaHistoryRetention`, 007
+    /// FR-019): the leaders raise each range's GC threshold to «now − ttl» every thirtieth of it,
+    /// at least every second.
+    pub(crate) fn with_history(mut self, ttl_ms: u64) -> MultiRangeWorkload {
+        self.gc_ttl_ms = Some(ttl_ms);
+        self
     }
 
     /// The `merge-refreeze` workload over `nodes` nodes of `cores` cores.
@@ -480,6 +491,11 @@ impl MultiRangeWorkload {
             .map(|(g, _)| *g)
     }
 
+    /// The ranges of the table, as Group 0 records them.
+    pub(crate) fn ranges(&self) -> Vec<GroupId> {
+        self.table.keys().copied().collect()
+    }
+
     /// The bounds Group 0 records for range `g`.
     pub(crate) fn bounds(&self, g: GroupId) -> Option<&(Vec<u8>, Vec<u8>)> {
         self.table.get(&g)
@@ -522,6 +538,9 @@ impl MultiRangeWorkload {
         host.set_counted_writes(node.is_multiple_of(2));
         // Two nodes in three number the new documents of the writes they lead (009 FR-023).
         host.set_local_ids(!node.is_multiple_of(3));
+        if let Some(ttl) = self.gc_ttl_ms {
+            host.set_gc_ttl_ms(ttl);
+        }
         let Some(c) = w.cluster_core(node, core) else { return };
         for g in c.group_ids() {
             if let Some(sm) = c.state_machine(g).and_then(as_range) {
@@ -574,6 +593,9 @@ impl MultiRangeWorkload {
             let Some(lsm) = w.nodes[node as usize].cores[core as usize].lsm.clone() else { return };
             let Ok(Some(mut sm)) = RangeSm::try_open(g, start, end, lsm) else { return };
             sm.expect_snapshot();
+            if let Some(catalog) = &w.embed_catalog {
+                sm.set_embed_catalog(catalog.clone());
+            }
             let (s, e) = (sm.bounds().0.to_vec(), sm.bounds().1.to_vec());
             let born = sm.born();
             let empty = StateMachine::needs_snapshot(&sm);
@@ -1108,12 +1130,11 @@ impl MultiRangeWorkload {
             let Some(lsm) = w.nodes[source as usize].cores[core as usize].lsm.clone() else {
                 continue;
             };
-            let (local_start, local_end) = local_interval(g);
+            let intervals = snapshot_intervals(w, g, &(start.clone(), end.clone()));
             self.attempt += 1;
             let dir = format!("export-n{node}-g{}-0-{}", g.0, self.attempt);
-            let (local, data) =
-                export(&lsm, (g, self.attempt), (&local_start, &local_end), (&start, &end), &dir);
-            let t = Transfer::exporting(source, vec![local, data], dir);
+            let exports = export(&lsm, (g, self.attempt), &intervals, &dir);
+            let t = Transfer::exporting(source, exports, dir);
             self.transfers.insert((node, g), (0, (start, end), t));
             w.pump(source, core);
         }
@@ -1196,12 +1217,11 @@ impl MultiRangeWorkload {
             let Some(lsm) = w.nodes[source as usize].cores[core as usize].lsm.clone() else {
                 continue;
             };
-            let (local_start, local_end) = local_interval(g);
+            let intervals = snapshot_intervals(w, g, &(start.clone(), end.clone()));
             self.attempt += 1;
             let dir = format!("export-n{node}-g{}-{index}-{}", g.0, self.attempt);
-            let (local, data) =
-                export(&lsm, (g, self.attempt), (&local_start, &local_end), (&start, &end), &dir);
-            let t = Transfer::exporting(source, vec![local, data], dir);
+            let exports = export(&lsm, (g, self.attempt), &intervals, &dir);
+            let t = Transfer::exporting(source, exports, dir);
             self.transfers.insert((node, g), (index, (start, end), t));
             w.pump(source, core);
         }
@@ -1215,7 +1235,7 @@ impl MultiRangeWorkload {
         let core = self.core();
         let cu = core as usize;
         let (index, bounds, t) = self.transfers.remove(&(node, g)).expect("a transfer");
-        let intervals = vec![local_interval(g), bounds.clone()];
+        let intervals = snapshot_intervals(w, g, &bounds);
         let next = match t {
             Transfer::Exporting { source, mut exports, mut files, dir, mut reached } => {
                 if !w.nodes[source as usize].alive {
@@ -1421,22 +1441,30 @@ pub(crate) fn record_answer(
     rec.complete = Some(now);
 }
 
-/// Exports a range's local and data intervals from `lsm` into `dir`, every other attempt
-/// linking the files that go whole (004 FR-033): the ingestion meets both kinds of export.
+/// The intervals of range `g`'s snapshot over `bounds`: its local keys, its data and, with the
+/// world's search indexes with derived writes, their derived writes, which travel with the
+/// documents (026 FR-066), as `RangeSm::intervals` gives them.
+fn snapshot_intervals(w: &World, g: GroupId, (start, end): &Bounds) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let derived =
+        w.embed_indexes.iter().map(|i| teseladb_keys::space::derived_span(*i, start, end));
+    [local_interval(g), (start.clone(), end.clone())].into_iter().chain(derived).collect()
+}
+
+/// Exports `intervals` of range `g` from `lsm` into `dir`, every other attempt linking the files
+/// that go whole (004 FR-033): the ingestion meets both kinds of export.
 fn export(
     lsm: &Rc<RefCell<Lsm>>,
     (g, attempt): (GroupId, u64),
-    (local_start, local_end): (&[u8], &[u8]),
-    (start, end): (&[u8], &[u8]),
+    intervals: &[(Vec<u8>, Vec<u8>)],
     dir: &str,
-) -> (u64, u64) {
+) -> Vec<u64> {
     let mut lsm = lsm.borrow_mut();
     // Each reports the last entry of `g` its files hold (007 FR-039).
     let mut one = |s: &[u8], e: &[u8]| match carry::links(attempt) {
         true => lsm.export_linked_for(g, (s, e), NEWEST, dir.into()),
         false => lsm.export_for(g, (s, e), NEWEST, dir.into()),
     };
-    (one(local_start, local_end), one(start, end))
+    intervals.iter().map(|(s, e)| one(s, e)).collect()
 }
 
 pub(crate) fn remove_tree(disk: &mut SimDisk, dir: &str) {

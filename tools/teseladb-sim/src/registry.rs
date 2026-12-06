@@ -68,6 +68,8 @@ impl Registry {
         r.register_workload("reshard", Reshard::boxed).expect("a new name");
         r.register_workload("search", SplitsWorkload::searching).expect("a new name");
         r.register_workload("vector", SplitsWorkload::vectors).expect("a new name");
+        r.register_workload("embed", crate::workloads::embed::EmbedWorkload::boxed)
+            .expect("a new name");
         r.register_workload("zones", ZonesWorkload::boxed).expect("a new name");
         r.register_workload("authz-fence", AuthzFence::boxed).expect("a new name");
         r.register_workload("tenants", Tenants::boxed).expect("a new name");

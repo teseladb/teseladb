@@ -12,8 +12,11 @@
 
 use teseladb_bson::{Document, Value};
 
-use super::search::SearchError;
-use crate::definition::{AutoEmbedField, Quantization, VectorDefinition, VectorField};
+use super::search::{STORED_SOURCE_MISSING, SearchError};
+use crate::definition::graph::{OVERSAMPLING, OVERSAMPLING_RANGE, RESCORE};
+use crate::definition::{
+    AutoEmbedField, Quantization, StoredSource, VectorDefinition, VectorField,
+};
 
 pub mod passages;
 
@@ -56,6 +59,83 @@ pub struct VectorQuery {
     pub filter_paths: Vec<String>,
     /// `nestedOptions.scoreMode`: how the passages of a document score it (026 FR-041).
     pub score_mode: ScoreMode,
+    /// `returnStoredSource`: the documents come back as the index's `storedSource` keeps them
+    /// (026 FR-076).
+    pub return_stored_source: bool,
+    /// `explainOptions.traceDocumentIds`: the `_id` values `explain` traces (026 FR-075).
+    pub trace_ids: Vec<Value>,
+    /// `searchNodePreference.key`, accepted and without effect (DV-124).
+    pub node_preference: Option<String>,
+    /// `parentFilter`, as given: over an index with `nestedRoot`, the prefilter of the documents
+    /// while `filter` reads their nested elements (026 FR-073).
+    pub parent_filter: Option<Document>,
+    /// The paths `parentFilter` reads, in the order given.
+    pub parent_filter_paths: Vec<String>,
+    /// `oversampling`: in this query, instead of the field's (026 FR-092).
+    pub oversampling: Option<usize>,
+    /// `rescore`: in this query, instead of the field's (026 FR-092).
+    pub rescore: Option<bool>,
+}
+
+/// The prefilter of the documents over an index with `nestedRoot` (026 FR-073).
+pub const PARENT_FILTER: &str = "parentFilter";
+
+/// The option of `$vectorSearch` that returns what the index keeps (026 FR-076).
+pub const RETURN_STORED_SOURCE: &str = "returnStoredSource";
+/// The options `explain` reads (026 FR-075).
+pub const EXPLAIN_OPTIONS: &str = "explainOptions";
+/// The documents `explain` traces.
+pub const TRACE_DOCUMENT_IDS: &str = "traceDocumentIds";
+/// Which search node answers; every node of TeselaDB answers alike (DV-124).
+pub const SEARCH_NODE_PREFERENCE: &str = "searchNodePreference";
+/// Why a traced document did not come back: the prefilter left it out.
+pub const DROP_FILTER: &str = "FILTER";
+/// It was scored, past `limit`.
+pub const DROP_LIMIT: &str = "LIMIT";
+/// The search did not reach it among its candidates.
+pub const DROP_NOT_CANDIDATE: &str = "NOT_CANDIDATE";
+/// It has no vector the index takes at the path.
+pub const DROP_NO_VECTOR: &str = "NO_VECTOR";
+/// The index has no document with that `_id`.
+pub const DROP_NOT_FOUND: &str = "NOT_FOUND";
+
+/// `explainOptions.traceDocumentIds` of `spec`: the `_id` values to trace, in the order given.
+fn trace_ids(spec: &Document) -> Result<Vec<Value>, SearchError> {
+    let options = match spec.get(EXPLAIN_OPTIONS) {
+        None => return Ok(Vec::new()),
+        Some(Value::Document(d)) => d,
+        Some(_) => return Err(shape(EXPLAIN_OPTIONS, "must be a document")),
+    };
+    if let Some((k, _)) = options.iter().find(|(k, _)| *k != TRACE_DOCUMENT_IDS) {
+        return Err(SearchError(format!("\"{EXPLAIN_OPTIONS}\" unrecognized field \"{k}\"")));
+    }
+    match options.get(TRACE_DOCUMENT_IDS) {
+        None => Ok(Vec::new()),
+        Some(Value::Array(ids)) => Ok(ids.clone()),
+        Some(_) => {
+            Err(shape(&format!("{EXPLAIN_OPTIONS}.{TRACE_DOCUMENT_IDS}"), "must be an array"))
+        }
+    }
+}
+
+/// `searchNodePreference.key` of `spec`, read and kept: every node of TeselaDB answers alike.
+fn node_preference(spec: &Document) -> Result<Option<String>, SearchError> {
+    let pref = match spec.get(SEARCH_NODE_PREFERENCE) {
+        None => return Ok(None),
+        Some(Value::Document(d)) => d,
+        Some(_) => return Err(shape(SEARCH_NODE_PREFERENCE, "must be a document")),
+    };
+    if let Some((k, _)) = pref.iter().find(|(k, _)| *k != "key") {
+        return Err(SearchError(format!(
+            "\"{SEARCH_NODE_PREFERENCE}\" unrecognized field \"{k}\""
+        )));
+    }
+    let at = format!("{SEARCH_NODE_PREFERENCE}.key");
+    match pref.get("key") {
+        None => Err(shape(&at, "is required")),
+        Some(Value::String(k)) => Ok(Some(k.clone())),
+        Some(_) => Err(shape(&at, "must be a string")),
+    }
 }
 
 /// The text of a query that the coordinator embeds with the model of the index's field (026
@@ -382,7 +462,28 @@ impl VectorQuery {
             Some(_) => return Err(shape("filter", FILTER_TYPES)),
         };
         let score_mode = ScoreMode::parse(spec)?;
+        let return_stored_source = match spec.get(RETURN_STORED_SOURCE) {
+            None => false,
+            Some(Value::Boolean(b)) => *b,
+            Some(_) => return Err(shape(RETURN_STORED_SOURCE, "must be a boolean")),
+        };
+        let (trace_ids, node_preference) = (trace_ids(spec)?, node_preference(spec)?);
+        let mut parent_filter_paths = Vec::new();
+        let parent_filter = match spec.get(PARENT_FILTER) {
+            None => None,
+            Some(Value::Document(f)) => {
+                check_filter(f, PARENT_FILTER, &mut parent_filter_paths)?;
+                Some(f.clone())
+            }
+            Some(_) => return Err(shape(PARENT_FILTER, FILTER_TYPES)),
+        };
+        let (oversampling, rescore) = VectorQuery::rerank(spec, exact)?;
         Ok(VectorQuery {
+            parent_filter,
+            parent_filter_paths,
+            return_stored_source,
+            trace_ids,
+            node_preference,
             index,
             path,
             exact,
@@ -393,7 +494,32 @@ impl VectorQuery {
             filter,
             filter_paths,
             score_mode,
+            oversampling,
+            rescore,
         })
+    }
+
+    /// `oversampling` and `rescore` of `spec` (026 FR-092): neither with `exact`, which scores
+    /// every vector whole.
+    fn rerank(spec: &Document, exact: bool) -> Result<(Option<usize>, Option<bool>), SearchError> {
+        let given = [OVERSAMPLING, RESCORE].into_iter().find(|n| spec.get(n).is_some());
+        if let Some(name) = given.filter(|_| exact) {
+            return Err(shape(name, "must be omitted when \"exact\" is set to true"));
+        }
+        let oversampling = match integer(spec, OVERSAMPLING)? {
+            None => None,
+            Some(n) if OVERSAMPLING_RANGE.contains(&n) => usize::try_from(n).ok(),
+            Some(_) => {
+                let (lo, hi) = (OVERSAMPLING_RANGE.start(), OVERSAMPLING_RANGE.end());
+                return Err(shape(OVERSAMPLING, &format!("must be within bounds [{lo}..{hi}]")));
+            }
+        };
+        let rescore = match spec.get(RESCORE) {
+            None => None,
+            Some(Value::Boolean(b)) => Some(*b),
+            Some(_) => return Err(shape(RESCORE, "must be a boolean")),
+        };
+        Ok((oversampling, rescore))
     }
 
     /// The automatic embedding field a query with text reads: the field of the definition whose
@@ -425,7 +551,7 @@ impl VectorQuery {
                 .fields
                 .iter()
                 .find_map(|f| match f {
-                    VectorField::Vector { path, dimensions, similarity, quantization }
+                    VectorField::Vector { path, dimensions, similarity, quantization, .. }
                         if *path == self.path =>
                     {
                         Some((*dimensions, similarity.clone(), quantization.clone()))
@@ -441,7 +567,27 @@ impl VectorQuery {
                 self.vector.len()
             )));
         }
-        for p in &self.filter_paths {
+        let whole = field.2.as_deref().is_none_or(|q| {
+            q == crate::vector::Quantization::None.name() || q == Quantization::Float.name()
+        });
+        let asked =
+            [(OVERSAMPLING, self.oversampling.is_some()), (RESCORE, self.rescore.is_some())];
+        if let Some((name, _)) = asked.iter().find(|(_, set)| *set).filter(|_| whole) {
+            return Err(shape(
+                name,
+                "needs a field with \"quantization\" \"scalar\" or \"binary\"",
+            ));
+        }
+        if self.return_stored_source && def.stored_source == StoredSource::None {
+            return Err(SearchError(STORED_SOURCE_MISSING.to_owned()));
+        }
+        if self.parent_filter.is_some() && def.nested_root.is_none() {
+            return Err(SearchError(format!(
+                "\"{PARENT_FILTER}\" needs an index with \"{}\"",
+                crate::definition::NESTED_ROOT
+            )));
+        }
+        for p in self.filter_paths.iter().chain(&self.parent_filter_paths) {
             let filtered =
                 def.fields.iter().any(|f| matches!(f, VectorField::Filter { path } if path == p));
             if !filtered {

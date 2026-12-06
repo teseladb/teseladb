@@ -100,6 +100,8 @@ const ROWS: &[Row] = &[
     ("updateSearchIndex", On::Coll, &[A::UpdateSearchIndex]),
     ("dropSearchIndex", On::Coll, &[A::DropSearchIndex]),
     ("listSearchIndexes", On::Coll, &[A::ListSearchIndexes]),
+    // It reads the index's definition and runs its searches over the collection (026 FR-098).
+    (teseladb_names::SEARCH_INDEX_RECALL, On::Coll, &[A::ListSearchIndexes, A::Find]),
     ("recreateRangeDeletionTasks", On::Coll, &[A::CleanupOrphaned]),
     ("dataSize", On::FullNs, &[A::Find]),
     ("splitVector", On::FullNs, &[A::SplitVector]),

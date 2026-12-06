@@ -120,7 +120,6 @@ impl RangeSm {
         let track = Track { next: 0, retired };
         let tracked = |d: &Derived, id: &(Hlc, Vec<u8>)| {
             d.pending.get(&index).is_some_and(|p| p.contains_key(id))
-                || d.retiring.get(&index).is_some_and(|r| r.contains_key(id))
         };
         let added: Vec<(Hlc, Vec<u8>)> = documents
             .iter()
@@ -143,8 +142,27 @@ impl RangeSm {
         let (last_key, last_value) =
             (crate::sm::last_mark_key(self.range), { crate::sm::encode_hlc(ctx.ts) });
         writes.push(EntryWrite { key: &last_key, kind: Kind::Put, value: &last_value });
+        // A version whose order applied and that still waits to retire what it replaced embeds
+        // again: the vectors of the earlier definition serve no search of the new one, so what
+        // it replaced retires now and its bytes leave the live bytes.
+        let retiring = self.derived.retiring.get(&index);
+        let rebuilt: Vec<((Hlc, Vec<u8>), u64)> = added
+            .iter()
+            .filter_map(|id| retiring.and_then(|r| r.get(id)).map(|t| (id.clone(), t.retired)))
+            .collect();
+        let live = self.live_after_derived(ctx, 0, rebuilt.iter().map(|(_, b)| *b).sum());
+        let (live_key, live_value) = (crate::sm::live_key(self.range), live.to_be_bytes());
+        if !rebuilt.is_empty() {
+            writes.push(EntryWrite { key: &live_key, kind: Kind::Put, value: &live_value });
+        }
         self.write(ctx.index, ctx.ts, &writes)?;
         self.last_mark = self.last_mark.max(ctx.ts);
+        let ids: Vec<(Hlc, Vec<u8>)> = rebuilt.into_iter().map(|(id, _)| id).collect();
+        self.retire_before(index, &ids, ctx)?;
+        self.live = live;
+        if let Some(r) = self.derived.retiring.get_mut(&index) {
+            r.retain(|id, _| !ids.contains(id));
+        }
         for id in added {
             self.derived.note(index, id, track);
         }

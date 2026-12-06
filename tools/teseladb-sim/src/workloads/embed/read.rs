@@ -1,0 +1,216 @@
+//! What the `embed` workload reads off a replica's LSM, as the server's reads do with the core's
+//! I/O run in place: a document's version at a mark, the versions the derived writes of an index
+//! hold, and the views of every replica the oracle checks (026 T112).
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+use teseladb_embed::derived::Passage;
+use teseladb_hlc::Hlc;
+use teseladb_lsm::{Kind, Lsm, LsmError, Step};
+use teseladb_multiraft::StateMachine;
+use teseladb_raftlog::SimDisk;
+use teseladb_range::sm::{RangeSm, split_value};
+use teseladb_types::Nanos;
+
+use crate::checkers::embed::{ReplicaView, Stored};
+use crate::workloads::multirange::as_range;
+use crate::world::World;
+
+/// The newest mark of the LSM.
+const NEWEST: Hlc = Hlc { physical: u64::MAX, logical: u32::MAX };
+
+/// An item a scan gave: key, mark, kind and stored value.
+type Item = (Vec<u8>, Hlc, Kind, Vec<u8>);
+
+/// The items of `[start, end)` at `mark`, running the I/O a missing block needs on `disk`.
+fn scan(
+    lsm: &RefCell<Lsm>,
+    disk: &mut SimDisk,
+    (start, end): (&[u8], &[u8]),
+    mark: Hlc,
+) -> Result<Vec<Item>, LsmError> {
+    let mut cursor = lsm.borrow().view().scan(start, end, mark);
+    let mut out = Vec::new();
+    let mut misses = 0;
+    loop {
+        let step = cursor.next(&mut lsm.borrow_mut());
+        match step {
+            Step::Item(i) => out.push((i.key.clone(), i.ts, i.kind, i.value.to_vec())),
+            Step::Done => return Ok(out),
+            Step::Failed(e) => return Err(e),
+            // A block the disk does not give (a stopped LSM, an injected error): the read ends
+            // and the caller looks again later.
+            Step::Miss(_) if misses >= MAX_MISSES => return Err(LsmError::ReadOnly),
+            Step::Miss(_) => {
+                misses += 1;
+                lsm.borrow_mut().run_io(disk, Nanos::ZERO);
+            }
+        }
+    }
+}
+
+/// Blocks a read waits for before it gives up.
+const MAX_MISSES: u32 = 64;
+
+/// The version of document `key` at `mark` with its value: `None` when it has none there (never
+/// written, or deleted).
+pub(super) fn read_at(
+    lsm: &RefCell<Lsm>,
+    disk: &mut SimDisk,
+    key: &[u8],
+    mark: Hlc,
+) -> Result<Option<(Hlc, Vec<u8>)>, LsmError> {
+    let end = [key, &[0]].concat();
+    let items = scan(lsm, disk, (key, &end), mark)?;
+    let put = items.into_iter().find(|(k, _, kind, _)| k == key && *kind == Kind::Put);
+    Ok(put.map(|(_, ts, _, v)| {
+        let value = split_value(&v).map_or(v.clone(), |(_, body)| body.to_vec());
+        (ts, value)
+    }))
+}
+
+/// The text of document `key` at exactly `version`: `None` for a deletion there (or a version the
+/// document never had).
+pub(super) fn text_at(
+    lsm: &RefCell<Lsm>,
+    disk: &mut SimDisk,
+    key: &[u8],
+    version: Hlc,
+) -> Result<Option<String>, LsmError> {
+    let found = read_at(lsm, disk, key, version)?;
+    Ok(found
+        .filter(|(ts, _)| *ts == version)
+        .map(|(_, v)| String::from_utf8_lossy(&v).into_owned()))
+}
+
+/// The documents and versions whose derived writes of `index` the range of `sm` holds now.
+fn derived_versions(
+    sm: &RangeSm,
+    lsm: &RefCell<Lsm>,
+    disk: &mut SimDisk,
+    index: u64,
+) -> Result<BTreeSet<(Vec<u8>, Hlc)>, LsmError> {
+    let (start, end) = sm.bounds();
+    let (lo, hi) = teseladb_keys::space::derived_span(index, start, end);
+    let items = scan(lsm, disk, (&lo, &hi), NEWEST)?;
+    let parts = items.iter().filter_map(|(k, ..)| teseladb_keys::space::DerivedKey::of(k));
+    Ok(parts.map(|d| (d.document.to_vec(), d.version)).collect())
+}
+
+/// The view of each open replica of `core` on every live node for each of `indexes`: the versions
+/// its derived writes hold above its GC threshold, and the newest version of each of `docs` once
+/// its embedding mark passed it, and each of the `committed` versions the mark passed, with their
+/// texts and stored passages.
+pub(super) fn replica_views(
+    w: &mut World,
+    core: u16,
+    indexes: &[u64],
+    (docs, committed): (&[Vec<u8>], &[(Vec<u8>, Hlc)]),
+) -> Result<Vec<ReplicaView>, String> {
+    // A replica behind the others may hold data a snapshot brought from past its own entries, whose
+    // derived writes those entries retire (026 FR-066): it is looked at once it caught up.
+    let mut newest: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    for n in w.nodes.iter().filter(|n| n.alive) {
+        let Some(cluster) = n.cores[core as usize].cluster.as_deref() else { continue };
+        for g in cluster.group_ids() {
+            if let Some(sm) = cluster.state_machine(g).and_then(as_range) {
+                let at = newest.entry(g.0).or_default();
+                *at = (*at).max(StateMachine::applied_index(sm));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for node in 0..w.nodes.len() as u32 {
+        let n = &mut w.nodes[node as usize];
+        if !n.alive {
+            continue;
+        }
+        let c = &mut n.cores[core as usize];
+        let (Some(cluster), Some(lsm)) = (c.cluster.as_deref(), c.lsm.clone()) else { continue };
+        let disk = &mut c.disk;
+        for g in cluster.group_ids() {
+            let Some(sm) = cluster.state_machine(g).and_then(as_range) else { continue };
+            let behind = newest.get(&g.0).is_some_and(|n| StateMachine::applied_index(sm) < *n);
+            if StateMachine::needs_snapshot(sm) || behind {
+                continue;
+            }
+            for &index in indexes {
+                let view = view_of(sm, &lsm, disk, (node, g.0, index), (docs, committed))
+                    .map_err(|e| format!("node {node} range {}: {e}", g.0))?;
+                out.extend(view);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The view of one replica of one index.
+fn view_of(
+    sm: &RangeSm,
+    lsm: &Rc<RefCell<Lsm>>,
+    disk: &mut SimDisk,
+    (node, range, index): (u32, u64, u64),
+    (docs, committed): (&[Vec<u8>], &[(Vec<u8>, Hlc)]),
+) -> Result<Option<ReplicaView>, String> {
+    let (start, end) = (sm.bounds().0.to_vec(), sm.bounds().1.to_vec());
+    let inside = |k: &[u8]| start.as_slice() <= k && (end.is_empty() || k < end.as_slice());
+    let (gc, mark) = (sm.gc_threshold(), sm.embed_mark(index));
+    // A replica whose disk does not give a block now is looked at the next time.
+    let Ok(mut versions) = derived_versions(sm, lsm, disk, index) else { return Ok(None) };
+    versions.retain(|(d, v)| *v > gc && inside(d));
+    // The newest version of each document, once the mark passed it, keeps its derived write: no
+    // later version retires it. An older one's may have retired since a later mark passed its
+    // successor (026 FR-066), which a search reads at its own mark.
+    for doc in docs.iter().filter(|d| inside(d)) {
+        let Ok(newest) = read_at(lsm, disk, doc, NEWEST) else { return Ok(None) };
+        if let Some((ts, _)) = newest.filter(|(ts, _)| *ts <= mark) {
+            versions.insert((doc.clone(), ts));
+        }
+    }
+    // The version of each document a read at the GC threshold sees keeps its derived write once
+    // the mark passed it: no version after it is at or below the threshold, so none retired it,
+    // and a copy keeps its origin's (026 FR-066, T201).
+    for doc in docs.iter().filter(|d| inside(d)) {
+        let Ok(at_gc) = read_at(lsm, disk, doc, gc) else { return Ok(None) };
+        if let Some((ts, _)) = at_gc.filter(|(ts, _)| *ts <= mark) {
+            versions.insert((doc.clone(), ts));
+        }
+    }
+    // Every committed version the mark passed keeps its derived write while the GC threshold has
+    // not passed its successor (026 FR-044, FR-068): a search at a mark between two versions
+    // reads the first one's vectors (026 T201).
+    for (doc, ts) in committed.iter().filter(|(d, ts)| inside(d) && *ts > gc && *ts <= mark) {
+        versions.insert((doc.clone(), *ts));
+    }
+    let mut stored = Vec::with_capacity(versions.len());
+    for (document, version) in versions {
+        let Ok(text) = text_at(lsm, disk, &document, version) else { return Ok(None) };
+        let Some(passages) = passages_at(sm, lsm, disk, (index, &document, version))? else {
+            return Ok(None);
+        };
+        stored.push(Stored { document, version, text, passages });
+    }
+    Ok(Some(ReplicaView { node, range, index, mark, stored }))
+}
+
+/// The passages the stored derived writes of a version give (`RangeSm::stored_passages`), running
+/// the I/O a missing block needs: `None` when the disk does not give it, `Some(None)` when nothing
+/// of the version is stored. A stored value no order writes is an error.
+pub(super) fn passages_at(
+    sm: &RangeSm,
+    lsm: &RefCell<Lsm>,
+    disk: &mut SimDisk,
+    (index, document, version): (u64, &[u8], Hlc),
+) -> Result<Option<Option<Vec<Passage>>>, String> {
+    for _ in 0..MAX_MISSES {
+        match sm.stored_passages(index, document, version).map_err(|e| e.to_string())? {
+            Some(p) => return Ok(Some(p)),
+            None => {
+                lsm.borrow_mut().run_io(disk, Nanos::ZERO);
+            }
+        }
+    }
+    Ok(None)
+}

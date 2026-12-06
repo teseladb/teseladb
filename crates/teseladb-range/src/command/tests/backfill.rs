@@ -145,6 +145,7 @@ fn a_range_that_never_built_an_earlier_definition_retires_its_derived_writes_all
     assert_eq!(r.derived(ts(21), &w), RangeOutput::Applied { ts: ts(21) });
     let read = r.sm.stored_passages_reading(INDEX, b"\x01b", ts(5), &mut r.disk).unwrap();
     assert_eq!(read, Some(vec![passage(0)]), "the earlier passages 1 and 2 are hidden");
+    r.gc(ts(22), ts(5));
     assert_eq!(r.sm.live_bytes(), passages_size(b"\x01b", ts(5), &[0]));
 }
 
@@ -190,5 +191,6 @@ fn a_new_definition_embeds_again_and_its_first_order_retires_the_earlier_passage
     assert_eq!(r.derived(ts(21), &w), RangeOutput::Applied { ts: ts(21) });
     let read = r.sm.stored_passages_reading(INDEX, b"\x01b", ts(5), &mut r.disk).unwrap();
     assert_eq!(read, Some(vec![passage(0)]), "the earlier passages 1 and 2 are hidden");
+    r.gc(ts(22), ts(5));
     assert_eq!(r.sm.live_bytes(), passages_size(b"\x01b", ts(5), &[0]));
 }

@@ -326,6 +326,11 @@ pub fn count_document(total: bool, n: usize) -> Document {
     Document::new().with("count", Document::new().with(name, n))
 }
 
+/// The error of `returnStoredSource: true` on an index without `storedSource` (measured).
+pub(crate) const STORED_SOURCE_MISSING: &str = "storedSource is not configured for this index. \
+     For queries on 'embeddedDocument' fields with 'storedSource', the 'returnScope' option must \
+     be populated";
+
 fn parse_root(index: &MemIndex, spec: &Document) -> Result<Operator, SearchError> {
     // The reference search server's check, which `$searchMeta` reaches (the reference server checks it first for `$search`).
     if spec.get("scoreDetails").is_some_and(|v| !matches!(v, Value::Boolean(_))) {
@@ -338,11 +343,7 @@ fn parse_root(index: &MemIndex, spec: &Document) -> Result<Operator, SearchError
     if matches!(spec.get("returnStoredSource"), Some(Value::Boolean(true)))
         && index.definition().stored_source == crate::definition::StoredSource::None
     {
-        return Err(SearchError(
-            "storedSource is not configured for this index. For queries on 'embeddedDocument' \
-             fields with 'storedSource', the 'returnScope' option must be populated"
-                .to_owned(),
-        ));
+        return Err(SearchError(STORED_SOURCE_MISSING.to_owned()));
     }
     let op = match collector(index, spec)? {
         Some(c) => c.operator.map_or(Operator::All, |op| *op),

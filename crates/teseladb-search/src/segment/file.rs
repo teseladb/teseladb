@@ -38,7 +38,9 @@ use teseladb_types::GroupId;
 use crate::query::bm25::TermScorer;
 use crate::segment::data::{DocEntry, FieldData, Passage, SegmentData, VectorData};
 use crate::segment::fst::{Builder, Fst};
-use crate::segment::hnsw::{DEFAULT_M, Hnsw};
+#[cfg(test)]
+use crate::segment::hnsw::DEFAULT_M;
+use crate::segment::hnsw::{GraphParams, Hnsw};
 use crate::segment::postings::{self, DiskCursor};
 use crate::segment::table::{self, Table};
 use crate::segment::{Corrupt, norms, varint};
@@ -252,7 +254,9 @@ fn parts(data: &SegmentData) -> (Vec<u8>, Vec<Section>, u64, Hlc, Hlc) {
         // The vectors of an automatic embedding field are its passages' (026 FR-035).
         let nodes = data.passages.get(name).map_or(n, Vec::len);
         assert_eq!(v.values.len(), nodes, "one vector entry per document or passage");
-        let graph = Hnsw::build(v.dims, v.similarity, v.quantization, DEFAULT_M, v.values.clone());
+        let params = data.graphs.get(name).copied().unwrap_or_default();
+        let space = (v.similarity, v.quantization);
+        let graph = Hnsw::build_with(v.dims, space, params, v.values.clone());
         sections.push((Kind::Hnsw as u8, name.clone(), graph.encode()));
     }
     for (name, rows) in &data.passages {
@@ -736,6 +740,9 @@ impl<'a> Segment<'a> {
         }
         for (name, payload) in &self.hnsw {
             let g = Hnsw::decode(payload)?;
+            if g.params() != GraphParams::default() {
+                data.graphs.insert(name.clone(), g.params());
+            }
             data.vectors.insert(
                 name.clone(),
                 VectorData {

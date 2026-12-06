@@ -6,13 +6,22 @@ use teseladb_bson::{Document, Value};
 use super::auto_embed::{
     AutoEmbedField, AutoEmbedForm, EmbedContext, TYPE_AUTO_EMBED, TYPE_TEXT, resolve_vector_fields,
 };
+use super::chunking::CHUNKING;
 use super::fields::{MAX_DIMENSIONS, SIMILARITIES, int32};
-use super::{DefinitionError, int_of, join, one_of, string_of, unrecognized};
+use super::graph::{GraphOptions, HNSW_OPTIONS, INDEXING_METHOD, OVERSAMPLING, RESCORE};
+use super::{DefinitionError, StoredSource, int_of, join, one_of, string_of, unrecognized};
+
+/// The option of what the index keeps of each document (026 FR-076).
+pub const STORED_SOURCE: &str = "storedSource";
+/// The option naming the array of embedded documents of nested vectors (026 FR-073).
+pub const NESTED_ROOT: &str = "nestedRoot";
 
 /// The field types of a `vectorSearch` index, in the reference search server's order.
 pub const VECTOR_FIELD_TYPES: [&str; 5] =
     [TYPE_AUTO_EMBED, "embeddedDocuments", "filter", TYPE_TEXT, "vector"];
-const QUANTIZATIONS: [&str; 3] = ["binary", "none", "scalar"];
+/// The quantization of a `vector` field that keeps the whole vectors.
+const QUANTIZATION_NONE: &str = "none";
+const QUANTIZATIONS: [&str; 3] = ["binary", QUANTIZATION_NONE, "scalar"];
 
 /// A field of a `vectorSearch` index.
 #[derive(Clone, Debug, PartialEq)]
@@ -27,6 +36,8 @@ pub enum VectorField {
         similarity: String,
         /// Quantization, as given.
         quantization: Option<String>,
+        /// `indexingMethod` and `hnswOptions` (026 FR-074, FR-077).
+        graph: GraphOptions,
     },
     /// A field the pre-filter may use.
     Filter {
@@ -46,6 +57,11 @@ pub enum VectorField {
 pub struct VectorDefinition {
     /// Fields, in the order given.
     pub fields: Vec<VectorField>,
+    /// `nestedRoot`: the path of the array of embedded documents whose elements are each a vector
+    /// of their document (026 FR-073).
+    pub nested_root: Option<String>,
+    /// What the index keeps of each document for `returnStoredSource` (026 FR-076).
+    pub stored_source: StoredSource,
 }
 
 impl VectorDefinition {
@@ -62,7 +78,7 @@ impl VectorDefinition {
         ctx: &EmbedContext<'_>,
     ) -> Result<VectorDefinition, DefinitionError> {
         let read = VectorDefinition::read(def)?;
-        Ok(VectorDefinition { fields: resolve_vector_fields(read.fields, ctx)? })
+        Ok(VectorDefinition { fields: resolve_vector_fields(read.fields, ctx)?, ..read })
     }
 
     /// Reads a `vectorSearch` definition as stored, with its automatic embedding fields as given:
@@ -85,13 +101,40 @@ impl VectorDefinition {
                 }
             })
             .collect::<Result<Vec<VectorField>, _>>()?;
-        Ok(VectorDefinition { fields })
+        let nested_root = string_of(def, "", NESTED_ROOT)?.map(str::to_owned);
+        if nested_root.is_some() {
+            // Passages and nested elements both make several vectors of one document (026 FR-073).
+            let chunked = fields
+                .iter()
+                .position(|f| matches!(f, VectorField::AutoEmbed(a) if a.chunking.is_some()));
+            if let Some(i) = chunked {
+                let what = format!("cannot be set in an index with \"{NESTED_ROOT}\"");
+                return Err(DefinitionError::shape(&format!("fields[{i}].{CHUNKING}"), what));
+            }
+        }
+        let stored_source = StoredSource::parse(def.get(STORED_SOURCE), STORED_SOURCE)?;
+        Ok(VectorDefinition { fields, nested_root, stored_source })
+    }
+
+    /// The path of the nested elements that `path` lies in, and its path inside each element:
+    /// `Some` for a path under `nestedRoot` (026 FR-073).
+    pub fn nested_path<'p>(&self, path: &'p str) -> Option<(&str, &'p str)> {
+        let root = self.nested_root.as_deref()?;
+        let rest = path.strip_prefix(root)?.strip_prefix('.')?;
+        Some((root, rest))
     }
 
     /// The definition as the reference search server shows it.
     pub fn normalized(&self) -> Document {
         let all = self.fields.iter().map(|f| Value::Document(f.normalized())).collect();
-        Document::new().with("fields", Value::Array(all))
+        let mut d = Document::new().with("fields", Value::Array(all));
+        if let Some(root) = &self.nested_root {
+            d.push(NESTED_ROOT, root.as_str());
+        }
+        if let Some(s) = self.stored_source.normalized() {
+            d.push(STORED_SOURCE, s);
+        }
+        d
     }
 }
 
@@ -114,7 +157,17 @@ impl VectorField {
         };
         match kind {
             "vector" => {
-                only(&["type", "path", "numDimensions", "similarity", "quantization"])?;
+                only(&[
+                    "type",
+                    "path",
+                    "numDimensions",
+                    "similarity",
+                    "quantization",
+                    INDEXING_METHOD,
+                    HNSW_OPTIONS,
+                    OVERSAMPLING,
+                    RESCORE,
+                ])?;
                 let path = path()?;
                 let dimensions = int_of(d, at, "numDimensions")?.ok_or_else(|| {
                     DefinitionError::shape(&join(at, "numDimensions"), "is required")
@@ -128,7 +181,10 @@ impl VectorField {
                     .to_owned();
                 let quantization =
                     one_of(d, at, "quantization", &QUANTIZATIONS)?.map(str::to_owned);
-                Ok(VectorField::Vector { path, dimensions, similarity, quantization })
+                let graph = GraphOptions::parse(d, at)?;
+                let quantized = quantization.as_deref().is_some_and(|q| q != QUANTIZATION_NONE);
+                graph.check_rescoring(at, quantized)?;
+                Ok(VectorField::Vector { path, dimensions, similarity, quantization, graph })
             }
             "filter" => {
                 only(&["type", "path"])?;
@@ -148,7 +204,7 @@ impl VectorField {
 
     fn normalized(&self) -> Document {
         match self {
-            VectorField::Vector { path, dimensions, similarity, quantization } => {
+            VectorField::Vector { path, dimensions, similarity, quantization, graph } => {
                 let mut d = Document::new()
                     .with("type", "vector")
                     .with("path", path.as_str())
@@ -157,6 +213,7 @@ impl VectorField {
                 if let Some(q) = quantization {
                     d.push("quantization", q.as_str());
                 }
+                graph.push_to(&mut d);
                 d
             }
             VectorField::Filter { path } => {
