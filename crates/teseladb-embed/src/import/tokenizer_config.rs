@@ -17,10 +17,20 @@
 use teseladb_json::Value;
 
 use super::ImportTokenizer;
+use crate::convert::bpe::ConvertedBpe;
 use crate::convert::tokenizer::{Cap, ConvertedTokenizer, TokenizerJsonError};
-use crate::tokenizer::IMPLEMENTED;
-use crate::tokenizer::stream::Scratch;
+use crate::executor::{
+    PADDING_RIGHT, TENSOR_ADDED_TOKENS, TENSOR_CHARSMAP, TENSOR_UNIGRAM_SCORES, TENSOR_VOCABULARY,
+};
+use crate::tokenizer::added::AddedTokens;
+use crate::tokenizer::bpe::Merges;
+use crate::tokenizer::graph::{GraphScratch, GraphTokenizer, TokenizerTensors};
+use crate::tokenizer::graph_settings::{
+    GraphTokenizerSettings, ModelSettings, PairTemplate, PostSettings, TemplateItem, TemplatePart,
+};
+use crate::tokenizer::{BPE_VERSION, IMPLEMENTED};
 use crate::weights::descriptor::TokenizerKind;
+use crate::weights::model_writer::TensorData;
 
 /// The added tokens that pad a batch when the file has no padding, in the order they are looked for.
 pub const PADDING_TOKENS: [&str; 2] = ["[PAD]", "<pad>"];
@@ -28,14 +38,27 @@ pub const PADDING_TOKENS: [&str; 2] = ["[PAD]", "<pad>"];
 const RIGHT: &str = "Right";
 /// The sequence of a single text in a template.
 const SEQUENCE_A: &str = "A";
+/// The second sequence of a pair in a template.
+const SEQUENCE_B: &str = "B";
+
+/// The algorithm's part of a tokenizer to import.
+#[derive(Debug, Clone, PartialEq)]
+enum Converted {
+    /// WordPiece or Unigram, as a static model's.
+    Static(ConvertedTokenizer),
+    /// BPE, with its merges read.
+    Bpe(ConvertedBpe, Merges),
+}
 
 /// The tokenizer of a model to import.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TokenizerConfig {
-    converted: ConvertedTokenizer,
+    converted: Converted,
     prefix: Vec<u32>,
     suffix: Vec<u32>,
     padding: u32,
+    pair_template: String,
+    max_tokens: u32,
 }
 
 fn unsupported(what: impl Into<String>) -> TokenizerJsonError {
@@ -63,10 +86,25 @@ impl TokenizerConfig {
     /// [`TokenizerJsonError`] with the component or parameter the node does not run.
     pub fn from_json(json: &[u8], cap: Cap) -> Result<TokenizerConfig, TokenizerJsonError> {
         let root = teseladb_json::parse(json).map_err(TokenizerJsonError::Json)?;
-        truncation(field(&root, "truncation")?)?;
+        let max_tokens = truncation(field(&root, "truncation")?)?;
         let padding = padding(field(&root, "padding")?)?;
-        let converted = ConvertedTokenizer::from_parts(&root, cap)?;
-        let (prefix, suffix) = special_tokens(field(&root, "post_processor")?)?;
+        let converted = match text(field(&root, "model")?, "type")? {
+            "BPE" => {
+                let bpe = ConvertedBpe::from_parts(&root)?;
+                let merges = Merges::from_bytes(bpe.merges(), bpe.pieces())
+                    .map_err(|e| unsupported(e.to_string()))?;
+                Converted::Bpe(bpe, merges)
+            }
+            _ => Converted::Static(ConvertedTokenizer::from_parts(&root, cap)?),
+        };
+        let post = field(&root, "post_processor")?;
+        let (prefix, suffix) = special_tokens(post)?;
+        for side in [&prefix, &suffix] {
+            if side.len() > 1 {
+                return Err(unsupported(format!("the special tokens {side:?} around a text")));
+            }
+        }
+        let pair_template = pair_template(post, &prefix, &suffix)?.text();
         let padding = match padding {
             Some(id) => id,
             None => padding_token(&converted)?,
@@ -79,16 +117,42 @@ impl TokenizerConfig {
                 "the special token {far}, outside the vocabulary of {pieces}"
             )));
         }
-        let config = TokenizerConfig { converted, prefix, suffix, padding };
+        let config =
+            TokenizerConfig { converted, prefix, suffix, padding, pair_template, max_tokens };
         // The tokenizer builds once here, so that encoding never fails.
-        config.converted.tokenizer(config.converted.settings().limits(1))?;
+        config.tokenizer(u32::MAX)?;
         Ok(config)
     }
 
-    /// The converted normalizer, pre-tokenizer, model and added tokens.
+    /// The converted normalizer, pre-tokenizer, model and added tokens of a WordPiece or Unigram tokenizer.
     #[must_use]
-    pub fn converted(&self) -> &ConvertedTokenizer {
-        &self.converted
+    pub fn converted(&self) -> Option<&ConvertedTokenizer> {
+        match &self.converted {
+            Converted::Static(c) => Some(c),
+            Converted::Bpe(..) => None,
+        }
+    }
+
+    /// The tokenizer a graph model with these tensors and settings runs, for a model of `max_tokens` tokens.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenizerJsonError::Unsupported`] with the reason it does not build.
+    pub fn tokenizer(&self, max_tokens: u32) -> Result<GraphTokenizer<'_>, TokenizerJsonError> {
+        let tensors = self.tensors();
+        let find = |name: &str| tensors.iter().find(|t| t.name == name).map(|t| t.bytes);
+        let view = TokenizerTensors {
+            vocabulary: self.vocabulary(),
+            added_tokens: find(TENSOR_ADDED_TOKENS).unwrap_or_default(),
+            unigram_scores: find(TENSOR_UNIGRAM_SCORES),
+            charsmap: find(TENSOR_CHARSMAP),
+            merges: match &self.converted {
+                Converted::Bpe(_, merges) => Some(merges),
+                Converted::Static(_) => None,
+            },
+        };
+        GraphTokenizer::new(&self.settings(), max_tokens, view)
+            .map_err(|e| unsupported(e.to_string()))
     }
 
     /// The special tokens the post-processor puts before and after a text.
@@ -98,10 +162,11 @@ impl TokenizerConfig {
     }
 }
 
-/// The truncation of the original's runtime: on the right and without a stride, which is how the node cuts.
-fn truncation(v: &Value) -> Result<(), TokenizerJsonError> {
+/// The truncation of the original's runtime: on the right and without a stride, which is how the node cuts. Gives
+/// its length, 0 without one.
+fn truncation(v: &Value) -> Result<u32, TokenizerJsonError> {
     if v.is_null() {
-        return Ok(());
+        return Ok(0);
     }
     let direction = text(v, "direction")?;
     if direction != RIGHT {
@@ -110,7 +175,88 @@ fn truncation(v: &Value) -> Result<(), TokenizerJsonError> {
     if field(v, "stride")?.as_u64() != Some(0) {
         return Err(unsupported("a truncation stride"));
     }
-    Ok(())
+    id_of(field(v, "max_length")?, "max_length")
+}
+
+/// The template of a pair of texts of the post-processor, whose special tokens are those around a single text.
+fn pair_template(
+    v: &Value,
+    prefix: &[u32],
+    suffix: &[u32],
+) -> Result<PairTemplate, TokenizerJsonError> {
+    let item = |part, type_id| TemplateItem { part, type_id };
+    if v.is_null() {
+        return Ok(PairTemplate(vec![item(TemplatePart::A, 0), item(TemplatePart::B, 0)]));
+    }
+    match text(v, "type")? {
+        "BertProcessing" => Ok(PairTemplate(vec![
+            item(TemplatePart::Cls, 0),
+            item(TemplatePart::A, 0),
+            item(TemplatePart::Sep, 0),
+            item(TemplatePart::B, 1),
+            item(TemplatePart::Sep, 1),
+        ])),
+        "RobertaProcessing" => Ok(PairTemplate(vec![
+            item(TemplatePart::Cls, 0),
+            item(TemplatePart::A, 0),
+            item(TemplatePart::Sep, 0),
+            item(TemplatePart::Sep, 0),
+            item(TemplatePart::B, 0),
+            item(TemplatePart::Sep, 0),
+        ])),
+        _ => {
+            let items = field(v, "pair")?.as_array().ok_or(TokenizerJsonError::Field("pair"))?;
+            let specials = field(v, "special_tokens")?;
+            let mut out = Vec::with_capacity(items.len());
+            for entry in items {
+                let (inner, sequence) = match (entry.get("SpecialToken"), entry.get("Sequence")) {
+                    (Some(s), None) => (s, false),
+                    (None, Some(s)) => (s, true),
+                    _ => return Err(TokenizerJsonError::Field("pair")),
+                };
+                let type_id = match field(inner, "type_id")?.as_u64() {
+                    Some(t @ (0 | 1)) => t as u8,
+                    _ => return Err(unsupported("a pair template's type_id other than 0 or 1")),
+                };
+                let name = text(inner, "id")?;
+                let part = match (sequence, name) {
+                    (true, SEQUENCE_A) => TemplatePart::A,
+                    (true, SEQUENCE_B) => TemplatePart::B,
+                    (true, other) => {
+                        return Err(unsupported(format!("the pair template's Sequence {other}")));
+                    }
+                    (false, _) => {
+                        let ids = specials
+                            .get(name)
+                            .and_then(|s| s.get("ids"))
+                            .and_then(Value::as_array)
+                            .map(|ids| ids.iter().map(Value::as_u64).collect::<Vec<_>>());
+                        let id = match ids.as_deref() {
+                            Some([Some(id)]) => Some(*id),
+                            _ => None,
+                        };
+                        match id {
+                            Some(id) if prefix.iter().any(|&p| u64::from(p) == id) => {
+                                TemplatePart::Cls
+                            }
+                            Some(id) if suffix.iter().any(|&s| u64::from(s) == id) => {
+                                TemplatePart::Sep
+                            }
+                            _ => {
+                                return Err(unsupported(format!(
+                                    "the pair template's special token {name}"
+                                )));
+                            }
+                        }
+                    }
+                };
+                out.push(item(part, type_id));
+            }
+            let template = PairTemplate(out);
+            PairTemplate::parse(&template.text())
+                .ok_or_else(|| unsupported(format!("the pair template {}", template.text())))
+        }
+    }
 }
 
 /// The padding of the original's runtime, on the right as the node pads: its token.
@@ -126,7 +272,7 @@ fn padding(v: &Value) -> Result<Option<u32>, TokenizerJsonError> {
 }
 
 /// The added token that pads a batch when the file has no padding.
-fn padding_token(converted: &ConvertedTokenizer) -> Result<u32, TokenizerJsonError> {
+fn padding_token(converted: &Converted) -> Result<u32, TokenizerJsonError> {
     let added = converted.added_tokens()?;
     PADDING_TOKENS
         .iter()
@@ -197,13 +343,44 @@ fn template(v: &Value) -> Result<(Vec<u32>, Vec<u32>), TokenizerJsonError> {
     Ok((prefix, suffix))
 }
 
+impl Converted {
+    fn pieces(&self) -> usize {
+        match self {
+            Converted::Static(c) => c.pieces(),
+            Converted::Bpe(b, _) => b.pieces(),
+        }
+    }
+
+    fn vocabulary(&self) -> &[u8] {
+        match self {
+            Converted::Static(c) => c.vocabulary(),
+            Converted::Bpe(b, _) => b.vocabulary(),
+        }
+    }
+
+    fn added_tokens(&self) -> Result<AddedTokens<'_>, TokenizerJsonError> {
+        match self {
+            Converted::Static(c) => c.added_tokens(),
+            Converted::Bpe(b, _) => {
+                AddedTokens::from_bytes(b.added_tokens()).map_err(TokenizerJsonError::AddedTokens)
+            }
+        }
+    }
+}
+
 impl ImportTokenizer for TokenizerConfig {
     fn kind(&self) -> TokenizerKind {
-        self.converted.settings().kind()
+        match &self.converted {
+            Converted::Static(c) => c.settings().kind(),
+            Converted::Bpe(..) => TokenizerKind::Bpe,
+        }
     }
 
     fn version(&self) -> u32 {
         let kind = self.kind();
+        if kind == TokenizerKind::Bpe {
+            return BPE_VERSION;
+        }
         IMPLEMENTED.iter().find(|(k, _)| *k == kind).map_or(0, |(_, version)| *version)
     }
 
@@ -220,15 +397,41 @@ impl ImportTokenizer for TokenizerConfig {
     }
 
     fn encode(&self, text: &str, max_tokens: usize) -> Vec<u32> {
-        let room = max_tokens.saturating_sub(self.prefix.len() + self.suffix.len());
-        let limits = self.converted.settings().limits(u32::try_from(room).unwrap_or(u32::MAX));
-        let mut ids = self.prefix.clone();
-        // Built once in `from_json` with the same parts: only the caps differ.
-        if let Ok(tokenizer) = self.converted.tokenizer(limits) {
-            tokenizer.encode(text, &mut Scratch::new(), &mut ids);
+        let mut ids = Vec::new();
+        // Built once in `from_json` with the same parts: only the maximum length differs.
+        if let Ok(tokenizer) = self.tokenizer(u32::try_from(max_tokens).unwrap_or(u32::MAX)) {
+            tokenizer.encode(text, &mut GraphScratch::new(), &mut ids);
         }
-        ids.extend_from_slice(&self.suffix);
         ids.truncate(max_tokens);
         ids
+    }
+
+    fn settings(&self) -> GraphTokenizerSettings<'_> {
+        let model = match &self.converted {
+            Converted::Static(c) => ModelSettings::Static(c.settings()),
+            Converted::Bpe(b, _) => ModelSettings::Bpe(b.settings()),
+        };
+        GraphTokenizerSettings {
+            model,
+            post: PostSettings {
+                cls_id: self.prefix.first().copied(),
+                sep_id: self.suffix.first().copied(),
+                pad_id: self.padding,
+                pair_template: &self.pair_template,
+                max_tokens: self.max_tokens,
+                padding_side: PADDING_RIGHT,
+            },
+        }
+    }
+
+    fn tensors(&self) -> Vec<TensorData<'_>> {
+        match &self.converted {
+            Converted::Static(c) => {
+                let mut out = c.tensors();
+                out.retain(|t| t.name != TENSOR_VOCABULARY);
+                out
+            }
+            Converted::Bpe(b, _) => b.tensors(),
+        }
     }
 }

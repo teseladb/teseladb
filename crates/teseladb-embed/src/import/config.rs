@@ -20,7 +20,7 @@ use teseladb_json::Value;
 use super::pipeline::origin_of;
 use super::{ImportError, ImportOptions, Imported, Quantize, Step, TokenizerConfig};
 use crate::convert::static_table::{FloatTable, find_table, quantize, token_weights};
-use crate::convert::tokenizer::Cap;
+use crate::convert::tokenizer::{Cap, ConvertedTokenizer, TokenizerJsonError};
 use crate::executor::{
     PARAM_SCALE, STATIC_MAX_TOKENS, STATIC_MAX_VOCABULARY, STATIC_NAME, TENSOR_EMBEDDINGS,
     TENSOR_TOKEN_WEIGHTS,
@@ -98,7 +98,7 @@ pub fn import_static(
     let cap = config.map_or(Cap::None, |c| c.cap);
     let tokenizer =
         TokenizerConfig::from_json(sources.tokenizer, cap).map_err(ImportError::Tokenizer)?;
-    let converted = tokenizer.converted();
+    let converted = static_part(&tokenizer)?;
     let weights = SafeTensors::parse(sources.weights).map_err(ImportError::Weights)?;
     let tensor = find_table(&weights, None).map_err(ImportError::Table)?;
     let shape = tensor.shape().dims();
@@ -203,13 +203,22 @@ struct StaticTensors<'a> {
     origin: &'a str,
 }
 
+/// The WordPiece or Unigram tokenizer of a static model: a BPE one, which only graph models run, is refused.
+fn static_part(tokenizer: &TokenizerConfig) -> Result<&ConvertedTokenizer, ImportError> {
+    tokenizer.converted().ok_or_else(|| {
+        ImportError::Tokenizer(TokenizerJsonError::Unsupported(
+            "the model BPE in a static model".to_owned(),
+        ))
+    })
+}
+
 /// Writes the model file: the table, the token weights and the tokenizer's tensors, in that order.
 fn write_static(
     options: &ImportOptions,
     tokenizer: &TokenizerConfig,
     t: &StaticTensors<'_>,
 ) -> Result<Vec<u8>, ImportError> {
-    let converted = tokenizer.converted();
+    let converted = static_part(tokenizer)?;
     let settings = converted.settings();
     let mut architecture = vec![Parameter { key: PARAM_SCALE, value: ParamValue::Float(t.scale) }];
     architecture.extend(settings.parameters());
