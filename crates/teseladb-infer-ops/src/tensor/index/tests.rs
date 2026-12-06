@@ -386,6 +386,7 @@ mod gather_nd;
 mod nonzero;
 mod scatter;
 mod scatter_nd;
+mod split;
 mod tensor_scatter;
 mod topk;
 mod unique;

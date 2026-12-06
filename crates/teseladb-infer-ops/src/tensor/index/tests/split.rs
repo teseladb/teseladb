@@ -1,0 +1,135 @@
+//! The split of the indexing kernels over the job's threads as the original's (026 T280, FR-124): the tasks of
+//! Gather, GatherElements, GatherND, ScatterND, TopK and Expand at 4 threads, with the same outputs as on one thread.
+
+use teseladb_infer::exec::parallel::{TensorOpCost, blocks};
+use teseladb_infer::tensor::Element;
+
+use crate::tests::support::OpTester;
+
+/// The tasks at 4 threads of the node `build` gives, after checking every output, read as `T`, against one thread's,
+/// which runs on the calling thread.
+fn tasks_at_four<T: Element + PartialEq + std::fmt::Debug>(build: &dyn Fn() -> OpTester) -> usize {
+    let run = |threads: usize| {
+        let mut tester = build();
+        tester.set_threads(threads);
+        let outputs = tester.outputs().expect("the node runs");
+        let first = outputs[0].as_slice::<T>().expect("the output's type").to_vec();
+        (first, tester.tasks_run())
+    };
+    let (alone, none) = run(1);
+    assert_eq!(none, 0, "one thread runs on the calling thread");
+    let (shared, tasks) = run(4);
+    assert_eq!(shared, alone, "4 threads");
+    tasks
+}
+
+/// The blocks `TryParallelFor` cuts `units` units of `cycles` cycles into at 4 threads, as tasks: 0 for one block.
+fn split(units: usize, cycles: usize) -> usize {
+    let count = blocks(units, &TensorOpCost::cycles(cycles as f64), 4).len();
+    assert!(count > 1, "the case must split");
+    count
+}
+
+fn floats(len: usize) -> Vec<f32> {
+    (0..len).map(|i| ((i * 37) % 1001) as f32 * 0.25 - 100.0).collect()
+}
+
+/// A permutation of `0..len` as indices.
+fn shuffled(len: usize) -> Vec<i64> {
+    (0..len).map(|i| ((i * 7 + 3) % len) as i64).collect()
+}
+
+/// `gather.cc:97-103`: `TryParallelFor` over the 1,024 rows taken at their 1,024 bytes as cycles.
+#[test]
+fn gather_splits_its_runs_by_their_bytes() {
+    let build = || {
+        let mut t = OpTester::new("Gather");
+        t.add_input::<f32>(&[1024, 256], &floats(1024 * 256));
+        t.add_input::<i64>(&[1024], &shuffled(1024));
+        t.add_output::<f32>(&[1024, 256], &[0.0; 1024 * 256]);
+        t
+    };
+    assert_eq!(tasks_at_four::<f32>(&build), split(1024, 1024));
+}
+
+/// `gather_elements.cc:131`: `TryBatchParallelFor` over the 64 rows of the indices, one batch per thread.
+#[test]
+fn gather_elements_splits_its_rows_into_one_batch_per_thread() {
+    let build = || {
+        let mut t = OpTester::new("GatherElements");
+        t.add_attribute_int("axis", 1);
+        t.add_input::<f32>(&[64, 128], &floats(64 * 128));
+        let indices: Vec<i64> = (0..64 * 128).map(|i| ((i * 5) % 128) as i64).collect();
+        t.add_input::<i64>(&[64, 128], &indices);
+        t.add_output::<f32>(&[64, 128], &[0.0; 64 * 128]);
+        t
+    };
+    assert_eq!(tasks_at_four::<f32>(&build), 4);
+}
+
+/// `gather_nd.cc:121, 203`: the offsets of 1,024 slices at one coordinate each do not pay a second thread; their
+/// copies at 1,024 bytes each split.
+#[test]
+fn gather_nd_splits_its_copies_by_their_bytes() {
+    let build = || {
+        let mut t = OpTester::new("GatherND");
+        t.add_input::<f32>(&[1024, 256], &floats(1024 * 256));
+        t.add_input::<i64>(&[1024, 1], &shuffled(1024));
+        t.add_output::<f32>(&[1024, 256], &[0.0; 1024 * 256]);
+        t
+    };
+    assert_eq!(tasks_at_four::<f32>(&build), split(1024, 1024));
+}
+
+/// `scatter_nd.cc:346-352`: `TryParallelFor` over the 1,024 updates at their 256 elements as cycles. Updates that
+/// land on the same place race in the original; here they run in order on the calling thread.
+#[test]
+fn scatter_nd_splits_its_updates_and_keeps_the_order_of_updates_that_meet() {
+    let build = |indices: Vec<i64>| {
+        move || {
+            let mut t = OpTester::new("ScatterND");
+            t.add_attribute_string("reduction", "add");
+            t.add_input::<f32>(&[1024, 256], &floats(1024 * 256));
+            t.add_input::<i64>(&[1024, 1], &indices);
+            t.add_input::<f32>(&[1024, 256], &floats(1024 * 256));
+            t.add_output::<f32>(&[1024, 256], &[0.0; 1024 * 256]);
+            t
+        }
+    };
+    assert_eq!(tasks_at_four::<f32>(&build(shuffled(1024))), split(1024, 256));
+    let meeting: Vec<i64> = (0..1024).map(|i| (i % 16) as i64).collect();
+    assert_eq!(tasks_at_four::<f32>(&build(meeting)), 0);
+}
+
+/// `top_k.cc:167-174`: `min(threads, rows, ⌊size · k / 131072⌋)` threads, at least one: 64 rows of 4,096 give 4
+/// threads for `k` 4 and 2 for `k` 1.
+#[test]
+fn top_k_takes_threads_by_its_work() {
+    let build = |k: i64| {
+        move || {
+            let mut t = OpTester::new("TopK");
+            t.add_input::<f32>(&[64, 4096], &floats(64 * 4096));
+            t.add_input::<i64>(&[1], &[k]);
+            let k = k as usize;
+            t.add_output::<f32>(&[64, k], &vec![0.0; 64 * k]);
+            t.add_output::<i64>(&[64, k], &vec![0; 64 * k]);
+            t
+        }
+    };
+    assert_eq!(tasks_at_four::<f32>(&build(4)), 4);
+    assert_eq!(tasks_at_four::<f32>(&build(1)), 2);
+}
+
+/// `expand.cc:133-184`: 256 runs of 256 floats, 64 a thread: the first copy (more than 4 a thread) and the doubling
+/// of each of the two groups (more than 20) go to `TryParallelFor` at 1,024 bytes a run.
+#[test]
+fn expand_splits_its_copies_as_the_original() {
+    let build = || {
+        let mut t = OpTester::new("Expand");
+        t.add_input::<f32>(&[256, 1, 256], &floats(256 * 256));
+        t.add_input::<i64>(&[3], &[256, 8, 256]);
+        t.add_output::<f32>(&[256, 8, 256], &[0.0; 256 * 8 * 256]);
+        t
+    };
+    assert_eq!(tasks_at_four::<f32>(&build), 3 * split(256, 1024));
+}
