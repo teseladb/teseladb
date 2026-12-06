@@ -53,20 +53,17 @@ impl Lcg {
     }
 }
 
-/// The kernels of the CPU, the scalar one first. Miri has no NEON minimum, maximum or conversion to integer
-/// (`fmaxnm`, `fcvtns`), so under Miri on aarch64 the NEON kernels are left to the native runs, as the symmetric
-/// convolution's are; their loads and stores take slices cut to the vector, which bounds-check every access. Miri
-/// checks the SSE2 and AVX2 kernels on x86_64.
+/// The kernels of the CPU, the scalar one first. Under Miri the NEON kernels run the instructions the interpreter
+/// lacks lane by lane (`kernels::neon::lanes`); Miri checks the SSE2 and AVX2 kernels on x86_64.
 fn kernels() -> Vec<FloatKernel> {
-    let neon_under_miri = |k: &FloatKernel| cfg!(miri) && k.name() == "neon";
-    FloatKernel::available().into_iter().filter(|k| !neon_under_miri(k)).collect()
+    FloatKernel::available()
 }
 
 #[test]
 fn the_tests_run_the_vector_kernels_of_the_architecture() {
     let names: Vec<&str> = kernels().iter().map(|k| k.name()).collect();
     assert_eq!(names[0], "scalar");
-    if cfg!(all(target_arch = "aarch64", not(miri))) {
+    if cfg!(target_arch = "aarch64") {
         assert!(names.contains(&"neon"), "{names:?}");
     }
     if cfg!(target_arch = "x86_64") {

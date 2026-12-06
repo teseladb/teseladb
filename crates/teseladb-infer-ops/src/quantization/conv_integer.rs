@@ -10,7 +10,9 @@ use teseladb_infer::exec::{
     KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
 };
 use teseladb_infer::tensor::DataType;
-use teseladb_infer_math::qgemm::{QGemm, QuantB, QuantKernel, QuantOperand, ZeroPointB};
+use teseladb_infer_math::qgemm::{
+    QGemm, QuantB, QuantKernel, QuantOperand, ZeroPointB, qgemm_batch,
+};
 
 use super::common::{bytes, def, first_byte, invalid, is_scalar_or_1_element_vector};
 use crate::nn::conv::conv_attributes::{ConvAttributes, signed_dims};
@@ -132,6 +134,7 @@ impl OpKernel for ConvInteger {
         let x_data = bytes(x)?;
         let w_data = bytes(w)?;
         let (x_signed, w_signed) = (x.dtype() == DataType::I8, w.dtype() == DataType::I8);
+        let parallel = ctx.parallel();
         let y = ctx.required_output(0, shape_of(&y_dims)?)?.as_mut_slice::<i32>()?;
         if y.is_empty() {
             return Ok(());
@@ -170,7 +173,7 @@ impl OpKernel for ConvInteger {
                     im2col_bytes(&geometry, kernel_dim, x_group, &mut col, input_offset);
                 }
                 let b_data = if pointwise { x_group } else { &col[..] };
-                QGemm {
+                let product = QGemm {
                     m: gm,
                     n: gn,
                     k: gk,
@@ -182,9 +185,12 @@ impl OpKernel for ConvInteger {
                     zero_point_a: filter_offset,
                     b: QuantB::Plain(QuantOperand { data: b_data, ld: gn, signed: x_signed }),
                     zero_point_b: ZeroPointB::Tensor(input_offset),
-                }
-                .run(self.kernel, &mut y[y_at..], gn)
-                .map_err(|e| invalid(e.to_string()))?;
+                };
+                // `conv_integer.cc:211`: `MlasGemm` with the operator's pool, a batch of one.
+                let end = (y_at + gm * gn).min(y.len());
+                let c = &mut y[y_at..end];
+                qgemm_batch(parallel, self.kernel, &[product], vec![c], gn)
+                    .map_err(|e| invalid(e.to_string()))?;
                 x_at += x_offset;
                 y_at += y_offset;
             }

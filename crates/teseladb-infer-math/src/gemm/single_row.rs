@@ -8,6 +8,7 @@
 
 use super::kernels::{SingleRowArgs, SingleRowKernel};
 use super::{Element, Gemm, Transpose};
+use crate::inplace::StridedMut;
 use crate::platform::FloatKernel;
 
 /// How a product maps onto a kernel of one row: whether its operands are swapped, and the transposition of the
@@ -47,38 +48,36 @@ pub(crate) fn path<T: Element>(
 pub(crate) fn run<T: Element>(
     g: &Gemm<'_, T>,
     kernel: FloatKernel,
-    c: &mut [T],
-    ldc: usize,
+    c: &mut StridedMut<'_, T>,
 ) -> bool {
-    let chosen = path(g, kernel, ldc);
+    let chosen = path(g, kernel, c.ld());
     if chosen == SingleRowKernel::None {
         return false;
     }
     // A kernel was chosen, so `shape` matched: one row of a plain `A`, or else one column with swapped operands.
     let swapped = !(g.m == 1 && g.trans_a == Transpose::No);
     let zero_mode = g.beta == T::from(0.0);
-    let args = if swapped {
-        // `op(B)` is one column of `k` contiguous elements and `C` one column of `m`.
-        SingleRowArgs {
+    if swapped {
+        // `op(B)` is one column of `k` contiguous elements and `C` one column of `m`, contiguous with `ldc = 1`.
+        let mut column = c.sub(0..g.m, 0..1);
+        let Some(column) = column.contiguous_mut() else {
+            unreachable!("one column with a leading dimension of 1 is contiguous")
+        };
+        let args = SingleRowArgs {
             a: &g.b[..g.k],
             b: g.a,
             ldb: g.lda,
-            c: &mut c[..g.m],
+            c: column,
             k: g.k,
             n: g.m,
             zero_mode,
-        }
+        };
+        T::run_single_row(chosen, args);
     } else {
-        SingleRowArgs {
-            a: &g.a[..g.k],
-            b: g.b,
-            ldb: g.ldb,
-            c: &mut c[..g.n],
-            k: g.k,
-            n: g.n,
-            zero_mode,
-        }
-    };
-    T::run_single_row(chosen, args);
+        let row = &mut c.row_mut(0)[..g.n];
+        let args =
+            SingleRowArgs { a: &g.a[..g.k], b: g.b, ldb: g.ldb, c: row, k: g.k, n: g.n, zero_mode };
+        T::run_single_row(chosen, args);
+    }
     true
 }

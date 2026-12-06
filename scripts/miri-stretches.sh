@@ -15,7 +15,11 @@
 # Miri ignores opt-level and warns about it: it builds without the optimization of the dev profile.
 MIRI=("${TESELADB_MIRI_CARGO:-cargo}" +nightly miri test --config profile.dev.opt-level=0
   --config profile.dev.package.teseladb-crypto.opt-level=0 -q)
-export MIRIFLAGS="-Zmiri-disable-isolation"
+# Miri adds a small random error to the results of float operations such as `exp` on purpose, a different one at each
+# call; some tests compare two runs of the same computation bit for bit (flash attention over every batch at once and
+# one batch at a time), which that error breaks in the last bit. Deterministic floats give each operation one result
+# for the same operands, as the hardware does.
+export MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-deterministic-floats"
 
 # Splits `[<VARIABLE>=<value> ...] <arguments>` into the arrays `variables` and `arguments`, and sets `packages` to
 # MIRI_PACKAGES unless the arguments name their own crates.

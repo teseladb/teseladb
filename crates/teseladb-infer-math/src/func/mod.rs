@@ -8,8 +8,8 @@
 //! eight lanes with fused products, and the softmax's maximum and last step run the AVX kernels of eight lanes on
 //! AVX and above; AVX-512F runs its kernels of sixteen lanes for the exponential, the softmax's sum of exponentials
 //! and maximum, GELU and SiLU, and the FMA3 and AVX ones for the rest; AArch64 runs the NEON kernels; the scalar
-//! kernel runs the same code on four plain lanes. The original's threaded softmax and transpose run on the caller's
-//! thread here.
+//! kernel runs the same code on four plain lanes. The softmax and the transpose also come in the original's threaded
+//! form, which splits the rows over a caller's [`Parallel`] (T280).
 
 mod activate;
 #[cfg(any(target_arch = "x86_64", test))]
@@ -39,9 +39,13 @@ mod tests_flashattn;
 #[cfg(test)]
 mod tests_flashattn_gqa;
 
+use std::ops::Range;
+
 use crate::gemm::GemmError;
+use crate::inplace::{Region, StridedMut, split_regions};
+use crate::parallel::{Parallel, maximum_thread_count, partition_work, try_simple_parallel};
 use crate::platform::FloatKernel;
-pub use activate::{Activation, activation};
+pub use activate::{Activation, activation, activation_strided};
 pub use flashattn::FlashAttention;
 pub use flashattn_gqa::{FlashAttentionGqa, GqaAttentionBias};
 use lanes::{Lanes, Portable4};
@@ -350,6 +354,52 @@ pub fn softmax(
     Ok(())
 }
 
+/// Elements a thread of a softmax takes at the least before another thread is used (`MinimumElementsPerThread`).
+const SOFTMAX_ELEMENTS_PER_THREAD: usize = 16_384;
+
+/// The tasks [`softmax_threaded`] splits `rows` rows of `d` elements into over `max_threads` threads: no more than the
+/// rows, and one per 16,384 elements and one more (`MlasComputeSoftmax`).
+#[must_use]
+pub fn softmax_tasks(rows: usize, d: usize, max_threads: usize) -> usize {
+    max_threads.max(1).min(rows).min(rows.saturating_mul(d) / SOFTMAX_ELEMENTS_PER_THREAD + 1)
+}
+
+/// [`softmax`] with its rows split over the threads of `parallel` as the original's `MlasComputeSoftmax` splits them:
+/// [`softmax_tasks`] tasks, each a share of the rows ([`partition_work`](crate::parallel::partition_work)).
+///
+/// # Errors
+///
+/// Those of [`softmax`].
+pub fn softmax_threaded(
+    parallel: &dyn crate::parallel::Parallel,
+    kernel: FloatKernel,
+    input: &[f32],
+    output: &mut [f32],
+    d: usize,
+    mode: SoftmaxMode,
+) -> Result<(), FuncError> {
+    same_length(input.len(), output.len())?;
+    if d == 0 || !input.len().is_multiple_of(d) {
+        return Err(FuncError::RowWidth(d));
+    }
+    let rows = input.len() / d;
+    let tasks = softmax_tasks(rows, d, crate::parallel::maximum_thread_count(parallel));
+    if tasks <= 1 {
+        return softmax(kernel, input, output, d, mode);
+    }
+    let mut rest = output;
+    let shares: Vec<_> = (0..tasks)
+        .map(|task| {
+            let share = crate::parallel::partition_work(task, tasks, rows);
+            let (out, tail) = std::mem::take(&mut rest).split_at_mut(share.len() * d);
+            rest = tail;
+            let x = &input[share.start * d..share.end * d];
+            move || softmax(kernel, x, out, d, mode)
+        })
+        .collect();
+    crate::parallel::try_simple_parallel(parallel, shares)
+}
+
 /// The sum of `exp(x + negative_maximum)` over `input`, each term into `output` when there is one.
 fn sum_exp(
     kernel: FloatKernel,
@@ -478,8 +528,53 @@ pub fn transpose<T: TransposeElement>(
         m.checked_mul(n).ok_or(FuncError::Length { expected: usize::MAX, found: input.len() })?;
     same_length(len, input.len())?;
     same_length(len, output.len())?;
-    transpose::transpose(input, output, m, n);
+    let mut view = StridedMut::new(output, n, m, m)
+        .map_err(|_| FuncError::Length { expected: len, found: len })?;
+    transpose::transpose(input, &mut view, m, n);
     Ok(())
+}
+
+/// [`transpose`] with the rows of `input` split over the threads of `parallel` as the original's `MlasTranspose`:
+/// `min(threads, m)` tasks, the rows shared with [`partition_work`], each task writing its columns of `output` in
+/// place; one task runs on the calling thread.
+///
+/// # Errors
+///
+/// [`FuncError::Length`] when a buffer does not hold `m · n` elements.
+pub fn transpose_threaded<T: TransposeElement + Send + Sync>(
+    parallel: &dyn Parallel,
+    input: &[T],
+    output: &mut [T],
+    m: usize,
+    n: usize,
+) -> Result<(), FuncError> {
+    let tasks = maximum_thread_count(parallel).min(m);
+    if tasks <= 1 {
+        return transpose(input, output, m, n);
+    }
+    let len =
+        m.checked_mul(n).ok_or(FuncError::Length { expected: usize::MAX, found: input.len() })?;
+    same_length(len, input.len())?;
+    same_length(len, output.len())?;
+    let shares: Vec<Range<usize>> = (0..tasks).map(|t| partition_work(t, tasks, m)).collect();
+    let regions: Vec<Region> = shares
+        .iter()
+        .map(|rows| Region { offset: rows.start, rows: n, cols: rows.len(), ld: m })
+        .collect();
+    let views = split_regions(output, &regions)
+        .map_err(|_| FuncError::Length { expected: len, found: len })?;
+    let work: Vec<_> = shares
+        .into_iter()
+        .zip(views)
+        .map(|(rows, mut view)| {
+            let input = &input[rows.start * n..rows.end * n];
+            move || -> Result<(), FuncError> {
+                transpose::transpose(input, &mut view, rows.len(), n);
+                Ok(())
+            }
+        })
+        .collect();
+    try_simple_parallel(parallel, work)
 }
 
 /// 16-bit floats (their bits) to `f32`, exactly; the kernels with a conversion instruction (NEON, and F16C with

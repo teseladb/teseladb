@@ -11,12 +11,18 @@
 //! copies `B` into panels and `A` into rows ([`pack`]), each with the sum of its rows or columns, runs the kernel of
 //! [`QuantKernel`] on 4 rows by 16 columns at a time ([`kernels`], [`scalar`]), and takes the zero points out with
 //! `Σ a·b - zb · Σa - za · Σb + K · za · zb`; the sums wrap in 32 bits as the original's. `B` can be packed once for
-//! one kernel and one sign of `A` ([`PackedQuantB`]) and used by many products. The original splits a large product
-//! among threads and its depth in slices; here a product runs on the thread that calls it with its whole depth, and the
-//! executor's parallel trait (T280) splits the work above it.
+//! one kernel and one sign of `A` ([`PackedQuantB`]) and used by many products. The original runs a product's depth in
+//! slices; here a product runs with its whole depth, which gives the same sums since they wrap in 32 bits.
+//! [`QGemm::run`] runs on the thread that calls it; [`qgemm_batch`] splits a batch over the threads of the caller's
+//! [`Parallel`](crate::parallel::Parallel) as the original's quantized `MlasGemmBatch` ([`qgemm_batch_split`]), each
+//! share writing its rows and columns of `C` in place.
 
 use std::fmt;
+use std::ops::Range;
 
+use crate::inplace::StridedMut;
+
+mod batch;
 pub(crate) mod kernel;
 mod kernels;
 mod pack;
@@ -25,6 +31,7 @@ pub mod symm;
 #[cfg(test)]
 mod tests;
 
+pub use batch::{ShareProcessor, qgemm_batch, qgemm_batch_split, qgemm_batch_with};
 use kernel::Path;
 pub use kernel::QuantKernel;
 use pack::{GROUP_BYTES, PANEL, ROWS, padded_k, to_sign, value};
@@ -197,6 +204,15 @@ impl QGemm<'_> {
     /// [`QGemmError`] if a leading dimension, a slice or the zero points are too short for the shape, or a packed `B`
     /// is for another kernel, sign of `A` or shape; `C` is then untouched.
     pub fn run(&self, kernel: QuantKernel, c: &mut [i32], ldc: usize) -> Result<(), QGemmError> {
+        let b_signed = self.check(kernel)?;
+        check(c.len(), (self.m, self.n), ldc, QGemmError::ShortC)?;
+        let view = StridedMut::new(c, self.m, self.n, ldc).map_err(|_| QGemmError::ShortC)?;
+        self.run_share(kernel, b_signed, (0..self.m, 0..self.n), view);
+        Ok(())
+    }
+
+    /// Checks the operands and the zero points against the shape, and returns the sign of `B`.
+    fn check(&self, kernel: QuantKernel) -> Result<bool, QGemmError> {
         let (m, n, k) = (self.m, self.n, self.k);
         check(self.a.data.len(), (m, k), self.a.ld, QGemmError::ShortA)?;
         let b_signed = match self.b {
@@ -211,34 +227,49 @@ impl QGemm<'_> {
                 p.b_signed
             }
         };
-        check(c.len(), (m, n), ldc, QGemmError::ShortC)?;
         if let ZeroPointB::Column(z) = self.zero_point_b
             && z.len() < n
         {
             return Err(QGemmError::ShortZeroPoints);
         }
+        Ok(b_signed)
+    }
+
+    /// Rows `rows` and columns `columns` of the checked product into the region `c`, which holds them, as the
+    /// original's `MlasGemmQuantOperation` on the share of one thread. A share of columns starts on a panel.
+    fn run_share(
+        &self,
+        kernel: QuantKernel,
+        b_signed: bool,
+        (rows, columns): (Range<usize>, Range<usize>),
+        mut c: StridedMut<'_, i32>,
+    ) {
+        let (m, n, k) = (rows.len(), columns.len(), self.k);
         if m == 0 || n == 0 {
-            return Ok(());
+            return;
         }
         if k == 0 {
-            for row in c.chunks_mut(ldc).take(m) {
-                row[..n].fill(0);
-            }
-            return Ok(());
+            c.sub(0..m, 0..n).fill(0);
+            return;
         }
         let path = kernel.path(self.a.signed, b_signed);
         let (to_a, to_b) = domain(path, self.a.signed, b_signed);
+        let kp = padded_k(k);
+        let panel_len = kp / 4 * GROUP_BYTES;
         let owned;
         let (panels, col_sums) = match self.b {
             QuantB::Plain(b) => {
-                owned = pack::pack_b(b.data, b.ld, (n, k), (b_signed, to_b));
+                owned = pack::pack_b(&b.data[columns.start..], b.ld, (n, k), (b_signed, to_b));
                 (&owned.0[..], &owned.1[..])
             }
-            QuantB::Packed(p) => (&p.panels[..], &p.sums[..]),
+            QuantB::Packed(p) => {
+                (&p.panels[columns.start / PANEL * panel_len..], &p.sums[columns.start..])
+            }
         };
-        let (rows, row_sums) = pack::pack_a(self.a.data, self.a.ld, (m, k), (self.a.signed, to_a));
+        let a = &self.a.data[rows.start * self.a.ld..];
+        let (packed_a, row_sums) = pack::pack_a(a, self.a.ld, (m, k), (self.a.signed, to_a));
         let za = value(to_sign(self.zero_point_a, self.a.signed, to_a), to_a);
-        let zb: Vec<i32> = (0..n)
+        let zb: Vec<i32> = columns
             .map(|j| {
                 let z = match self.zero_point_b {
                     ZeroPointB::Tensor(z) => z,
@@ -248,19 +279,16 @@ impl QGemm<'_> {
             })
             .collect();
         let sums = Sums { rows: &row_sums, cols: col_sums, za, zb: &zb, k: k as i32 };
-        let kp = padded_k(k);
-        let panel_len = kp / 4 * GROUP_BYTES;
         let mut raw = [0i32; ROWS * PANEL];
-        for (rb, a_block) in rows.chunks_exact(ROWS * kp).enumerate() {
-            for (p, panel) in panels.chunks_exact(panel_len).enumerate() {
+        for (rb, a_block) in packed_a.chunks_exact(ROWS * kp).enumerate() {
+            for (p, panel) in panels.chunks_exact(panel_len).take(n.div_ceil(PANEL)).enumerate() {
                 match path {
                     Path::Scalar => scalar::raw(a_block, kp, panel, (to_a, to_b), &mut raw),
                     simd => kernels::run(simd, a_block, kp, panel, &mut raw),
                 }
-                sums.write(&raw, (rb * ROWS, p * PANEL), (m, n), c, ldc);
+                sums.write(&raw, (rb * ROWS, p * PANEL), (m, n), &mut c);
             }
         }
-        Ok(())
     }
 }
 
@@ -280,12 +308,11 @@ impl Sums<'_> {
         raw: &[i32; ROWS * PANEL],
         (r0, c0): (usize, usize),
         (m, n): (usize, usize),
-        c: &mut [i32],
-        ldc: usize,
+        c: &mut StridedMut<'_, i32>,
     ) {
         for r in 0..ROWS.min(m - r0) {
             let row_sum = self.rows[r0 + r];
-            let out = &mut c[(r0 + r) * ldc..];
+            let out = c.row_mut(r0 + r);
             for j in 0..PANEL.min(n - c0) {
                 let col = c0 + j;
                 let zb = self.zb[col];

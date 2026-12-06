@@ -441,6 +441,35 @@ fn transpose_every_type_and_shape() {
     check_transpose::<u32>(|i| 0x7fa0_0000 | i as u32);
 }
 
+/// `transpose.cpp:1148-1156`: `min(threads, M)` tasks over the rows of the input, each writing its columns of the
+/// output in place, the same bits as the transpose on one thread.
+#[test]
+fn threaded_transpose_splits_the_rows_as_the_original() {
+    use crate::parallel::testing::Counting;
+    fn tasks<T: super::TransposeElement + Send + Sync + PartialEq + std::fmt::Debug>(
+        make: fn(usize) -> T,
+        (m, n, threads): (usize, usize, usize),
+    ) -> usize {
+        let input: Vec<T> = (0..m * n).map(make).collect();
+        let mut alone = vec![make(usize::MAX); m * n];
+        super::transpose(&input, &mut alone, m, n).unwrap();
+        let mut output = vec![make(usize::MAX); m * n];
+        let pool = Counting::new(threads);
+        super::transpose_threaded(&pool, &input, &mut output, m, n).unwrap();
+        assert_eq!(output, alone, "[{m},{n}] on {threads} threads");
+        pool.tasks.get()
+    }
+    // 4 threads over 19 rows: 4 tasks of 5, 5, 5 and 4 rows; the blocks of 8 and of 4 cross the shares' edges.
+    assert_eq!(tasks::<u8>(|i| (i % 251) as u8, (19, 21, 4)), 4);
+    assert_eq!(tasks::<u16>(|i| i as u16, (19, 21, 4)), 4);
+    assert_eq!(tasks::<f32>(|i| i as f32, (19, 21, 4)), 4);
+    // More threads than rows: one task per row.
+    assert_eq!(tasks::<u8>(|i| (i % 251) as u8, (3, 40, 16)), 3);
+    // One row, or one thread: the calling thread.
+    assert_eq!(tasks::<u8>(|i| (i % 251) as u8, (1, 40, 16)), 0);
+    assert_eq!(tasks::<u32>(|i| i as u32, (64, 64, 1)), 0);
+}
+
 #[test]
 fn transpose_rejects_a_wrong_shape() {
     let mut out = [0u8; 6];
@@ -535,4 +564,27 @@ fn half_and_float_round_trip() {
     super::half_to_float(FloatKernel::scalar(), &[0x0001], &mut smallest).unwrap();
     // 2^-24, written by its bits: Miri gives `powi` a random error of a few units of the last place.
     assert_eq!(smallest[0], f32::from_bits(0x3380_0000));
+}
+
+#[test]
+fn softmax_threaded_splits_rows_as_the_original() {
+    use crate::parallel::testing::Counting;
+    // No more tasks than threads, rows, and one per 16,384 elements and one more.
+    assert_eq!(super::softmax_tasks(1000, 10, 8), 1);
+    assert_eq!(super::softmax_tasks(1000, 100, 8), 7);
+    assert_eq!(super::softmax_tasks(3, 100_000, 8), 3);
+    assert_eq!(super::softmax_tasks(1000, 100, 1), 1);
+    for (rows, d, tasks) in [(1000, 100, 7), (1000, 10, 0), (5, 40_000, 5)] {
+        let x: Vec<f32> = (0..rows * d).map(|i| ((i * 37) % 101) as f32 / 17.0).collect();
+        for log in [false, true] {
+            let mode = SoftmaxMode { log, smooth: false, sink: 0.0 };
+            let mut whole = vec![0.0; x.len()];
+            super::softmax(FloatKernel::scalar(), &x, &mut whole, d, mode).unwrap();
+            let pool = Counting::new(8);
+            let mut split = vec![0.0; x.len()];
+            super::softmax_threaded(&pool, FloatKernel::scalar(), &x, &mut split, d, mode).unwrap();
+            assert_eq!(whole, split);
+            assert_eq!(pool.tasks.get(), tasks);
+        }
+    }
 }

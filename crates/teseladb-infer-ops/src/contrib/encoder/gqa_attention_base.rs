@@ -12,12 +12,13 @@
 //! second-level cache, the batches over the job's threads. The original's quantized cache (`ApplyAttentionQuantized`
 //! and `ApplyAttentionQuantizedFlash`) stays out with its kernels.
 
+use teseladb_infer::exec::parallel::TensorOpCost;
 use teseladb_infer::exec::{KernelError, KernelInfo, Parallel};
 use teseladb_infer_math::func::{self, FlashAttentionGqa, GqaAttentionBias, SoftmaxMode};
 use teseladb_infer_math::gemm::{Gemm, Transpose};
 use teseladb_infer_math::platform::FloatKernel;
 
-use super::attention_cpu_base::{for_each_chunk, math_error};
+use super::attention_cpu_base::{ChunkSplit, for_each_chunk, for_each_chunk_split, math_error};
 use super::group_query_attention_helper::{GqaParameters, QK_OUTPUT_TYPES};
 
 /// The bytes of a float, which the original's sizes of blocks count in.
@@ -446,7 +447,9 @@ impl GqaAttentionBase {
     ) -> Result<(), KernelError> {
         let (s, m) = (run.p.sequence_length, run.present_buffer);
         let Some(output_qk) = output_qk else {
-            return for_each_chunk(parallel, probs, s * m, &|i, out| {
+            // `bert/gqa_attention_base.h:1338-1356`: `TryParallelFor` over the heads with the cost of one.
+            let split = ChunkSplit::Cost(probs_cost(s, run.p.head_size, m));
+            return for_each_chunk_split(parallel, (probs, None), s * m, &split, &|i, out, _| {
                 self.head_probs(run, a, present_key, i, out, None)
             });
         };
@@ -587,7 +590,9 @@ impl GqaAttentionBase {
         let (s, h, m, n) = (p.sequence_length, p.head_size, run.present_buffer, self.num_heads);
         let factor = n / self.kv_num_heads;
         let mut heads = vec![0.0f32; p.batch_size * n * s * h];
-        for_each_chunk(parallel, &mut heads, s * h, &|i, out| {
+        // `bert/gqa_attention_base.h:1586-1614`: `TryParallelFor` over the heads with the cost of one.
+        let split = ChunkSplit::Cost(vx_cost(s, h, m));
+        for_each_chunk_split(parallel, (&mut heads, None), s * h, &split, &|i, out, _| {
             let (batch_index, head_index) = (i / n, i % n);
             let total_seqlen = run.total_seqlen(batch_index)?;
             let kv_head = batch_index * self.kv_num_heads + head_index / factor;
@@ -634,4 +639,34 @@ struct RowRun<'a> {
 fn copy_scores(row: &[f32], dest: &mut [f32]) {
     let len = dest.len().min(row.len());
     dest[..len].copy_from_slice(&row[..len]);
+}
+
+/// The bytes of an `f32`.
+const F32_BYTES: f64 = 4.0;
+
+/// The cost of the scores of one head (`bert/gqa_attention_base.h:1338-1354`): `2·S·H·M` cycles; Q, K and the scores
+/// read, the scores written twice, and the head's keys copied into the present ones.
+pub(super) fn probs_cost(s: usize, h: usize, m: usize) -> TensorOpCost {
+    let (s, h, m) = (s as f64, h as f64, m as f64);
+    let probs = s * m * F32_BYTES;
+    let key = m * h * F32_BYTES;
+    TensorOpCost {
+        compute_cycles: 2.0 * s * h * m,
+        bytes_loaded: (s + m) * h * F32_BYTES + probs + key,
+        bytes_stored: probs + probs + key,
+    }
+}
+
+/// The cost of the output of one head (`bert/gqa_attention_base.h:1589-1605`): `2·S·H·M` cycles; the probabilities
+/// and the values read, the output written, the head's values copied into the present ones and the output's rows
+/// moved to their place.
+pub(super) fn vx_cost(s: usize, h: usize, m: usize) -> TensorOpCost {
+    let (s, h, m) = (s as f64, h as f64, m as f64);
+    let value = m * h * F32_BYTES;
+    let moved = s * h * F32_BYTES;
+    TensorOpCost {
+        compute_cycles: 2.0 * s * h * m,
+        bytes_loaded: (s + h) * m * F32_BYTES + value + moved,
+        bytes_stored: s * h * F32_BYTES + value + moved,
+    }
 }

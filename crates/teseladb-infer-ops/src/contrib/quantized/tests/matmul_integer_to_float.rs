@@ -245,3 +245,38 @@ fn no_zero_point_no_bias_test_u8s8() {
 fn has_zero_point_has_bias_test_u8s8() {
     run_matmul_integer_to_float_test::<u8, i8>(true, true);
 }
+
+/// Not a test of the original (026 T280): `dynamic_quantize_matmul.cc:136-161` runs one `MlasGemmBatch` with the
+/// pool, each share scaling its sums and adding the bias. A of 3 × 64 × 32 by B of 32 × 64 folds into one product of
+/// 192 rows asking for 192 · 64 · 32 / 65,536 + 1 = 7 threads: 4 tasks on 4 threads, 7 on 8, none on one; the same
+/// bits on every count.
+#[test]
+fn split_over_the_threads_as_one_quantized_batch_with_scale_and_bias() {
+    let a: Vec<u8> = (0..3 * 64 * 32).map(|i| ((i * 31 + 7) % 253) as u8).collect();
+    let b: Vec<u8> = (0..32 * 64).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+    let b_scale: Vec<f32> = (0..64).map(|c| 0.01 * (1 + c % 5) as f32).collect();
+    let bias: Vec<f32> = (0..64).map(|c| c as f32 * 0.25 - 4.0).collect();
+    let run = |threads: usize| {
+        let mut test = OpTester::with_domain("MatMulIntegerToFloat", 1, ONNX_DOMAIN_CONTRIB);
+        test.add_input::<u8>(&[3, 64, 32], &a);
+        test.add_input::<u8>(&[32, 64], &b);
+        test.add_input::<f32>(&[1], &[0.05]);
+        test.add_input::<f32>(&[64], &b_scale);
+        test.add_input::<u8>(&[1], &[120]);
+        test.add_input::<u8>(&[64], &[128; 64]);
+        test.add_input::<f32>(&[64], &bias);
+        test.add_output::<f32>(&[3, 64, 64], &vec![0.0; 3 * 64 * 64]);
+        test.set_threads(threads);
+        let outputs = test.outputs().expect("the node runs");
+        let bits: Vec<u32> =
+            outputs[0].as_slice::<f32>().expect("f32").iter().map(|v| v.to_bits()).collect();
+        (bits, test.tasks_run())
+    };
+    let (alone, none) = run(1);
+    assert_eq!(none, 0);
+    for (threads, tasks) in [(4, 4), (8, 7)] {
+        let (bits, got) = run(threads);
+        assert_eq!(bits, alone, "{threads} threads");
+        assert_eq!(got, tasks, "{threads} threads");
+    }
+}

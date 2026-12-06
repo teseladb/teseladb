@@ -6,17 +6,20 @@
 //! version 13 a row runs along axis `axis` alone (the last by default), which the original reaches by moving that
 //! axis last, computing, and moving it back, and which here reads and writes each row at its stride.
 //!
-//! The rows of float go to the softmax of `teseladb-infer-math`, as the original's go to its math library; those of
-//! double follow the original's own loop: the row's maximum, the exponentials of the differences and their sum, then
-//! the quotient or, for the logarithm, the difference less the logarithm of the sum (at least 1e-20). Hardmax puts 1
+//! The rows of float go with the job's threads to the softmax of `teseladb-infer-math`, which splits them as the
+//! original's `MlasComputeSoftmax` (T280); those of double follow the original's `SoftmaxCPU`: the row's maximum, its
+//! difference from each element as a product of the rows by one column with the job's threads (`math::Gemm<double>`
+//! with the pool), the exponentials and their sum on the calling thread, then the quotient or, for the logarithm, the
+//! difference less the logarithm of the sum (at least 1e-20). Hardmax puts 1
 //! at the first element equal to the row's maximum and 0 elsewhere.
 
 use teseladb_infer::exec::{
     KernelContext, KernelCreateFn, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
-    OpKernel,
+    OpKernel, Parallel,
 };
 use teseladb_infer::tensor::{DataType, Element};
 use teseladb_infer_math::func::{self, SoftmaxMode};
+use teseladb_infer_math::gemm::{Gemm, Transpose, gemm_batch};
 use teseladb_infer_math::platform::FloatKernel;
 
 use crate::math::unary::{Range, def, elements};
@@ -98,6 +101,7 @@ impl RowKernel {
         let input = ctx.required_input(0)?;
         let rows = self.rows(input.shape().dims())?;
         let x = elements::<E>(input)?;
+        let parallel = ctx.parallel();
         let y = ctx.required_output(0, *input.shape())?.as_mut_slice::<E>()?;
         if x.is_empty() {
             return Ok(());
@@ -109,7 +113,7 @@ impl RowKernel {
                 Ok(())
             }
             Kind::Softmax | Kind::LogSoftmax => {
-                E::softmax(kernel, x, y, width, kind == Kind::LogSoftmax)
+                E::softmax(parallel, kernel, x, y, width, kind == Kind::LogSoftmax)
             }
         })
     }
@@ -131,6 +135,7 @@ trait RowFloat: Element + PartialOrd + Sync + Send {
     const ONE: Self;
     /// The softmax, or its logarithm, of each row of `width` elements of `x` into `y`.
     fn softmax(
+        parallel: &dyn Parallel,
         kernel: FloatKernel,
         x: &[Self],
         y: &mut [Self],
@@ -142,13 +147,15 @@ trait RowFloat: Element + PartialOrd + Sync + Send {
 impl RowFloat for f32 {
     const ONE: f32 = 1.0;
     fn softmax(
+        parallel: &dyn Parallel,
         kernel: FloatKernel,
         x: &[f32],
         y: &mut [f32],
         width: usize,
         log: bool,
     ) -> Result<(), KernelError> {
-        func::softmax(kernel, x, y, width, SoftmaxMode { log, smooth: false, sink: 0.0 })
+        let mode = SoftmaxMode { log, smooth: false, sink: 0.0 };
+        func::softmax_threaded(parallel, kernel, x, y, width, mode)
             .map_err(|e| KernelError::Invalid(e.to_string()))
     }
 }
@@ -156,16 +163,40 @@ impl RowFloat for f32 {
 impl RowFloat for f64 {
     const ONE: f64 = 1.0;
     fn softmax(
-        _kernel: FloatKernel,
+        parallel: &dyn Parallel,
+        kernel: FloatKernel,
         x: &[f64],
         y: &mut [f64],
         width: usize,
         log: bool,
     ) -> Result<(), KernelError> {
-        for (row, out) in x.chunks_exact(width).zip(y.chunks_exact_mut(width)) {
-            let max = row.iter().copied().fold(row[0], |m, v| if m < v { v } else { m });
-            for (o, &v) in out.iter_mut().zip(row) {
-                *o = (v - max).exp();
+        let rows = x.len() / width.max(1);
+        let rowmax: Vec<f64> = x
+            .chunks_exact(width)
+            .map(|row| row.iter().copied().fold(row[0], |m, v| if m < v { v } else { m }))
+            .collect();
+        // `softmax_shared.cc:56-61`: X copied into Y, then Y - rowmax · 1ᵀ as a product of `rows × width × 1` with the
+        // pool.
+        y.copy_from_slice(x);
+        let ones = vec![1.0f64; width];
+        let product = Gemm {
+            trans_a: Transpose::No,
+            trans_b: Transpose::No,
+            m: rows,
+            n: width,
+            k: 1,
+            alpha: -1.0,
+            a: &rowmax,
+            lda: 1,
+            b: &ones,
+            ldb: width,
+            beta: 1.0,
+        };
+        gemm_batch(parallel, kernel, &[product], vec![&mut *y], width)
+            .map_err(|e| KernelError::Invalid(e.to_string()))?;
+        for ((row, out), max) in x.chunks_exact(width).zip(y.chunks_exact_mut(width)).zip(rowmax) {
+            for o in out.iter_mut() {
+                *o = o.exp();
             }
             let sum: f64 = out.iter().sum();
             if log {

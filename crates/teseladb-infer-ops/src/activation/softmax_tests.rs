@@ -1282,3 +1282,24 @@ fn softmax_and_log_softmax_of_double() {
         test.run();
     }
 }
+
+/// The original's `MlasComputeSoftmax` (`mlas/lib/compute.cpp:1063-1079`) splits the rows of float into no more tasks
+/// than threads and rows, and one per 16,384 elements and one more.
+#[test]
+fn softmax_of_floats_splits_its_rows_as_the_math_library() {
+    // One task per 16,384 elements and one more, no more than the threads or the rows. Under Miri, where these sizes
+    // ran for five minutes, a size that splits in two and one that does not split.
+    let cases: &[(usize, usize, usize)] = if cfg!(miri) {
+        &[(100, 10, 0), (2, 8192, 2)]
+    } else {
+        &[(1000, 100, 3), (1000, 10, 0), (2, 20_000, 2)]
+    };
+    for &(rows, width, tasks) in cases {
+        let mut test = OpTester::with_opset("Softmax", 13);
+        test.set_threads(3);
+        let y = vec![1.0 / width as f32; rows * width];
+        test.add_input::<f32>(&[rows, width], &vec![0.0; rows * width]);
+        test.add_output::<f32>(&[rows, width], &y).run();
+        assert_eq!(test.tasks_run(), tasks);
+    }
+}

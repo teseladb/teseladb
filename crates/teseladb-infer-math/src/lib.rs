@@ -15,13 +15,18 @@
 //! - [`func`], vectorized functions.
 //! - [`quant`], quantization and dequantization of buffers.
 //! - [`plain`], the elements of a weight read where the model file holds them.
+//! - [`parallel`], the threads a caller lends to the entry points that split their work as the original's do; the
+//!   crate starts none.
+//! - [`inplace`], the disjoint regions of one output the tasks of a split write in place.
 #![deny(unsafe_code)]
 
 pub mod conv;
 pub mod func;
 pub mod gemm;
+pub mod inplace;
 #[cfg(test)]
 mod miri_sample;
+pub mod parallel;
 pub mod plain;
 pub mod platform;
 pub mod pool;

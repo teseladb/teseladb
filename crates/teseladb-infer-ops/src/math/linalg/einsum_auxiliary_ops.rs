@@ -7,8 +7,8 @@
 //! An intermediate tensor is an [`Operand`]: its elements, borrowed from an input of the node or its own, and the
 //! dimensions they are read with, so that a reshape only changes the dimensions as the original's `Reshape` does. The
 //! matrix product of floats goes to `teseladb-infer-math` (the original's `math::MatMul` over MLAS) and that of the
-//! integers multiplies as Eigen does, wrapping; the batches of a product, in blocks of rows, go to the job's threads
-//! (D-237, T280). The sum along axes keeps them as 1 and adds the elements of each group in their order, starting from
+//! integers multiplies as Eigen does, wrapping, on the calling thread; each matrix of floats is one call of the math
+//! library, which splits it over the job's threads as the original's `MlasGemm` (T280). The sum along axes keeps them as 1 and adds the elements of each group in their order, starting from
 //! 0, as the reductions of T248 do.
 
 use std::borrow::Cow;
@@ -18,8 +18,8 @@ use teseladb_infer::tensor::Element;
 use teseladb_infer_math::gemm::{Gemm, Transpose};
 use teseladb_infer_math::platform::FloatKernel;
 
-use super::gemm_error;
-use super::matmul::{for_each_block, integer_mat_mul};
+use super::gemm_each;
+use super::matmul::integer_mat_mul;
 
 /// An intermediate tensor: its elements in row-major order and the dimensions they are read with.
 #[derive(Clone, Debug)]
@@ -77,22 +77,22 @@ macro_rules! float {
                 output: &mut [$t],
                 MatMulSizes { batches, m, k, n }: MatMulSizes,
             ) -> Result<(), KernelError> {
-                for_each_block(parallel, output, (batches, m, n), &|block, c| {
-                    let gemm = Gemm {
+                let products: Vec<Gemm<'_, $t>> = (0..batches)
+                    .map(|batch| Gemm {
                         trans_a: Transpose::No,
                         trans_b: Transpose::No,
-                        m: block.rows,
+                        m,
                         n,
                         k,
                         alpha: 1.0,
-                        a: &a[block.batch * m * k + block.row * k..],
+                        a: &a[batch * m * k..],
                         lda: k,
-                        b: &b[block.batch * k * n..],
+                        b: &b[batch * k * n..],
                         ldb: n,
                         beta: 0.0,
-                    };
-                    gemm.run(kernel, c, n).map_err(gemm_error)
-                })
+                    })
+                    .collect();
+                gemm_each(parallel, kernel, &products, output, (m, n))
             }
         }
     )*};
@@ -105,18 +105,18 @@ macro_rules! integer {
                 self.wrapping_add(other)
             }
 
+            /// The original's Eigen product, on the calling thread.
             fn device_mat_mul(
-                parallel: &dyn Parallel,
+                _parallel: &dyn Parallel,
                 _kernel: FloatKernel,
                 (a, b): (&[$t], &[$t]),
                 output: &mut [$t],
                 MatMulSizes { batches, m, k, n }: MatMulSizes,
             ) -> Result<(), KernelError> {
-                for_each_block(parallel, output, (batches, m, n), &|block, c| {
-                    let left = &a[block.batch * m * k + block.row * k..];
-                    integer_mat_mul(left, &b[block.batch * k * n..], c, (block.rows, n, k));
-                    Ok(())
-                })
+                for (batch, c) in output.chunks_mut(m * n).take(batches).enumerate() {
+                    integer_mat_mul(&a[batch * m * k..], &b[batch * k * n..], c, (m, n, k));
+                }
+                Ok(())
             }
         }
     )*};

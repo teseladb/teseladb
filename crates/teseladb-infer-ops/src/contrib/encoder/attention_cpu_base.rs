@@ -7,10 +7,10 @@
 //! thread pool splits it. [`apply_attention_with_beams`] is the original's `ApplyAttentionWithBeams`, which
 //! MultiHeadAttention runs for one new token over a past shared with the present and a cache of beams.
 
-use teseladb_infer::exec::parallel::{TensorOpCost, blocks, degree_of_parallelism, partition_work};
+use teseladb_infer::exec::parallel::{TensorOpCost, blocks, degree_of_parallelism};
 use teseladb_infer::exec::{KernelError, Parallel};
 use teseladb_infer_math::func::{self, SoftmaxMode};
-use teseladb_infer_math::gemm::{Gemm, Transpose};
+use teseladb_infer_math::gemm::{Gemm, Transpose, gemm_batch};
 use teseladb_infer_math::platform::FloatKernel;
 
 use super::attention_base::AttentionBase;
@@ -63,32 +63,6 @@ pub(crate) fn for_each_chunk(
 pub(super) enum ChunkSplit {
     /// `TryParallelFor` over the chunks with the cost of one.
     Cost(TensorOpCost),
-    /// This many batches of chunks by `PartitionWork`, as the original's math library runs a batch of products or a
-    /// softmax on a count of threads it chooses itself.
-    Batches(usize),
-}
-
-/// The threads the original's math library gives a softmax of `rows` rows of `cols` (`mlas/lib/compute.cpp:1063-1079`):
-/// one per thread of the job, at most one per row and one per 16,384 elements and one.
-pub(super) fn softmax_batches(parallel: &dyn Parallel, rows: usize, cols: usize) -> usize {
-    const MINIMUM_ELEMENTS_PER_THREAD: usize = 16_384;
-    degree_of_parallelism(parallel).min(rows).min(rows * cols / MINIMUM_ELEMENTS_PER_THREAD + 1)
-}
-
-/// The tasks of the original math library's batch of `batch` products of `m × n × k` (`MlasGemmBatch`,
-/// `mlas/lib/sgemm.cpp:1545-1595`): `min(threads, m·n·k / 65,536 + 1)` threads, divided among the products, and one
-/// task per product at the least. A product the original splits further among several threads, by rows or by
-/// stretches of 16 columns, is one task here.
-pub(super) fn gemm_batches(
-    parallel: &dyn Parallel,
-    batch: usize,
-    (m, n, k): (usize, usize, usize),
-) -> usize {
-    const THREAD_COMPLEXITY: f64 = 65_536.0;
-    let complexity = m as f64 * n as f64 * k as f64;
-    let target =
-        ((complexity / THREAD_COMPLEXITY) as usize + 1).min(degree_of_parallelism(parallel));
-    if target.div_ceil(batch.max(1)) * batch <= 1 { 1 } else { batch }
 }
 
 /// The work on one chunk: its index, the chunk and the matching chunk of the extra output.
@@ -111,10 +85,6 @@ pub(super) fn for_each_chunk_split(
     let threads = degree_of_parallelism(parallel);
     let ranges = match split {
         ChunkSplit::Cost(cost) => blocks(chunks, cost, threads),
-        ChunkSplit::Batches(batches) => {
-            let batches = if threads <= 1 { 1 } else { (*batches).min(chunks).max(1) };
-            (0..batches).map(|b| partition_work(b, batches, chunks)).collect::<Vec<_>>()
-        }
     };
     let run = |first: usize, block: &mut [f32], mut extra: Option<&mut [f32]>| {
         block.chunks_mut(width).enumerate().try_for_each(|(i, c)| {
@@ -147,6 +117,21 @@ pub(super) fn for_each_chunk_split(
     drop(refs);
     drop(tasks);
     results.into_iter().collect()
+}
+
+/// The softmax of each row of `width` elements of `rows`, in place, split over the job's threads by the math
+/// library as the original's `MlasComputeSoftmax` (`mlas/lib/compute.cpp:1063-1079`).
+pub(super) fn softmax_threaded_in_place(
+    parallel: &dyn Parallel,
+    kernel: FloatKernel,
+    rows: &mut [f32],
+    width: usize,
+) -> Result<(), KernelError> {
+    if rows.is_empty() || width == 0 {
+        return Ok(());
+    }
+    let input = rows.to_vec();
+    func::softmax_threaded(parallel, kernel, &input, rows, width, SOFTMAX).map_err(math_error)
 }
 
 /// The softmax of each row of `width` elements of `rows`, in place.
@@ -396,10 +381,9 @@ pub(crate) fn apply_attention(
     let mut key_scratch = Vec::new();
     let keys = with_past(a.k, a.past_key, o.present_key, &mut key_scratch, (bh, p, t, head_size));
     let mut probs = vec![0.0f32; bh * s * t];
-    // `bert/attention_cpu_base.h:363-368`: the products go to `MlasGemmBatch`.
-    let step1 = ChunkSplit::Batches(gemm_batches(parallel, bh, (s, t, head_size)));
-    for_each_chunk_split(parallel, (&mut probs, None), s * t, &step1, &|i, out, _| {
-        Gemm {
+    // `bert/attention_cpu_base.h:363-368`: the products go to `MlasGemmBatch`, which splits them.
+    let products: Vec<Gemm<'_, f32>> = (0..bh)
+        .map(|i| Gemm {
             trans_a: Transpose::No,
             trans_b: Transpose::Yes,
             m: s,
@@ -411,19 +395,18 @@ pub(crate) fn apply_attention(
             b: &keys[i * t * head_size..(i + 1) * t * head_size],
             ldb: head_size,
             beta: 0.0,
-        }
-        .run(kernel, out, t)
-        .map_err(math_error)
-    })?;
+        })
+        .collect();
+    if s * t > 0 {
+        let outputs = probs.chunks_mut(s * t).collect();
+        gemm_batch(parallel, kernel, &products, outputs, t).map_err(math_error)?;
+    }
 
     // Step 2: probs = softmax(probs + mask + attention bias), the scores before the softmax copied out when asked.
     if bh > 0 && s > 0 {
         if mask_data.is_empty() && a.attention_bias.is_none() && o.output_qk.is_none() {
             // `bert/attention_cpu_base.h:417-420`: the softmax of the math library over every row.
-            let rows = ChunkSplit::Batches(softmax_batches(parallel, bh * s, t));
-            for_each_chunk_split(parallel, (&mut probs, None), t, &rows, &|_, row, _| {
-                softmax_in_place(kernel, row, t)
-            })?;
+            softmax_threaded_in_place(parallel, kernel, &mut probs, t)?;
         } else {
             // `bert/attention_cpu_base.h:426-436`: one pass per row adds the mask and the bias, copies the scores
             // out when asked and takes the softmax, split by the cost of a row.
@@ -702,10 +685,7 @@ pub(crate) fn apply_attention_with_beams(
         output_qk.copy_from_slice(&probs);
     }
     // `bert/attention_cpu_base.h:695`: the softmax of the math library over the rows.
-    let rows = ChunkSplit::Batches(softmax_batches(parallel, bh, t));
-    for_each_chunk_split(parallel, (&mut probs, None), t, &rows, &|_, row, _| {
-        softmax_in_place(kernel, row, t)
-    })?;
+    softmax_threaded_in_place(parallel, kernel, &mut probs, t)?;
 
     // out(B, N, 1, H_v) = attention_probs(B, N, 1, T) × V(B, N, T, H_v), the past values of the cache's beams.
     let probs = &probs;

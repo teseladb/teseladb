@@ -90,13 +90,23 @@ fn simple_parallel_for_runs_each_item_once_as_its_own_task() {
         }
         Ok(())
     };
-    for threads in [1, 3] {
+    // One thread has no pool in the original: the items run in order on the calling thread.
+    for (threads, tasks) in [(1, 0), (3, 4)] {
         let job = Threads::new(threads);
         let mut data = vec![usize::MAX; 10];
         assert_eq!(try_simple_parallel_for(&job, data.chunks_mut(3).collect(), &fill), Ok(()));
         assert_eq!(data, [0, 0, 0, 1, 1, 1, 2, 2, 2, 3]);
-        assert_eq!(job.tasks(), 4);
+        assert_eq!(job.tasks(), tasks);
     }
+    let job = Threads::new(1);
+    let mut data = vec![usize::MAX; 10];
+    let failing_one = |t: usize, chunk: &mut [usize]| -> Result<(), String> {
+        fill(t, chunk)?;
+        if t >= 1 { Err(format!("task {t}")) } else { Ok(()) }
+    };
+    let failed = try_simple_parallel_for(&job, data.chunks_mut(3).collect(), &failing_one);
+    assert_eq!(failed, Err("task 1".to_string()));
+    assert_eq!(data, [0, 0, 0, 1, 1, 1, 2, 2, 2, 3], "every item ran on one thread too");
     let job = Threads::new(3);
     let mut data = vec![usize::MAX; 10];
     let failing = |t: usize, chunk: &mut [usize]| -> Result<(), String> {

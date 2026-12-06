@@ -258,11 +258,14 @@ fn expand_graph(value: f32, dims: &[i64]) -> (Graph, Vec<Weight<'static>>) {
 
 #[test]
 fn constant_folding_output_size_limit() {
-    let (mut g, mut w) = expand_graph(1.0, &[1024, 1024]);
-    fold_limited(1 << 20, &mut g, &mut w);
+    // An output of 4 MiB against limits of 1 and 8 MiB; under Miri, where that size ran for over 25 minutes, 256 KiB
+    // against 64 and 512 KiB.
+    let (side, limit) = if cfg!(miri) { (256, 64 << 10) } else { (1024, 1 << 20) };
+    let (mut g, mut w) = expand_graph(1.0, &[side, side]);
+    fold_limited(limit, &mut g, &mut w);
     assert_eq!(count(&g, "Expand"), 1);
-    let (mut g, mut w) = expand_graph(1.0, &[1024, 1024]);
-    fold_limited(8 << 20, &mut g, &mut w);
+    let (mut g, mut w) = expand_graph(1.0, &[side, side]);
+    fold_limited(8 * limit, &mut g, &mut w);
     assert_eq!(count(&g, "Expand"), 0);
 }
 

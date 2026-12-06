@@ -16,16 +16,35 @@
 use std::arch::aarch64::{
     float32x4_t, int16x8_t, int32x4_t, uint8x8_t, uint8x16_t, vaddl_s8, vaddl_u8, vaddq_f32,
     vaddq_s16, vaddq_s32, vaddq_u16, vaddvq_s32, vaddw_s8, vaddw_s16, vaddw_u8, vcombine_s16,
-    vcombine_u8, vcvtnq_s32_f32, vcvtq_f32_s32, vdivq_f32, vdup_n_s8, vdup_n_u8, vdupq_n_f32,
-    vdupq_n_s16, vdupq_n_s32, vget_high_s16, vget_high_u8, vget_lane_u32, vget_lane_u64,
-    vget_low_s16, vget_low_u8, vgetq_lane_s32, vld1_u8, vld1q_f32, vld1q_s32, vld1q_u8,
-    vmaxnmq_f32, vminnmq_f32, vmlal_high_s16, vmlal_s16, vmlaq_s32, vmovl_high_s16, vmovl_s8,
-    vmovl_s16, vmovl_u8, vmovn_s16, vmovn_s32, vmull_high_s16, vmull_s16, vmulq_f32, vmulq_s32,
-    vqaddq_s16, vqmovn_high_s32, vqmovn_s16, vqmovn_s32, vqmovun_s16, vreinterpret_s8_u8,
+    vcombine_u8, vcvtq_f32_s32, vdivq_f32, vdup_n_s8, vdup_n_u8, vdupq_n_f32, vdupq_n_s16,
+    vdupq_n_s32, vget_high_s16, vget_high_u8, vget_lane_u32, vget_lane_u64, vget_low_s16,
+    vget_low_u8, vgetq_lane_s32, vld1_u8, vld1q_f32, vld1q_s32, vld1q_u8, vmlal_high_s16,
+    vmlal_s16, vmlaq_s32, vmovl_high_s16, vmovl_s8, vmovl_s16, vmovl_u8, vmovn_s16, vmovn_s32,
+    vmull_high_s16, vmull_s16, vmulq_f32, vmulq_s32, vqaddq_s16, vreinterpret_s8_u8,
     vreinterpret_u8_s8, vreinterpret_u32_s8, vreinterpret_u32_u8, vreinterpret_u64_s16,
-    vreinterpretq_s16_u16, vrshlq_s32, vsraq_n_s32, vst1q_f32, vst1q_s32, vst1q_u8, vsubl_s8,
-    vsubl_u8, vsubq_s16,
+    vreinterpretq_s16_u16, vsraq_n_s32, vst1q_f32, vst1q_s32, vst1q_u8, vsubl_s8, vsubl_u8,
+    vsubq_s16,
 };
+// Miri does not interpret these instructions (`core::arch` sends them to LLVM's own operations of aarch64); under Miri
+// the same results come lane by lane from [`lanes`], which its tests hold to the instructions natively.
+#[cfg(not(miri))]
+use std::arch::aarch64::{
+    vcvtnq_s32_f32, vmaxnmq_f32, vminnmq_f32, vqmovn_s16, vqmovn_s32, vqmovun_s16, vrshlq_s32,
+};
+
+#[cfg(miri)]
+use lanes::{
+    vcvtnq_s32_f32, vmaxnmq_f32, vminnmq_f32, vqmovn_s16, vqmovn_s32, vqmovun_s16, vrshlq_s32,
+};
+
+#[cfg(any(miri, test))]
+mod lanes;
+
+/// `vqmovn_high_s32` from its two halves, so that it narrows through [`vqmovn_s32`] under Miri too.
+#[target_feature(enable = "neon")]
+fn vqmovn_high_s32(low: std::arch::aarch64::int16x4_t, a: int32x4_t) -> int16x8_t {
+    vcombine_s16(low, vqmovn_s32(a))
+}
 
 use super::super::{DepthwiseParams, FixedPoint, Kind, QLinearParams, RowRequant, RowScale};
 
