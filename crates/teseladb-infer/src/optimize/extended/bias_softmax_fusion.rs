@@ -115,14 +115,21 @@ fn select_input_and_bias(graph: &Editor, add: usize, softmax: usize) -> Option<A
         let lhs_is_input = pos == new_axis || !is(&s1[pos], 1);
         let mask = if lhs_is_input { &s2 } else { &s1 };
         if (pos..new_axis).all(|i| is(&mask[i], 1)) {
-            return Some(Alignment { bias_is_second: lhs_is_input, axis, is_inner_broadcast: true });
+            return Some(Alignment {
+                bias_is_second: lhs_is_input,
+                axis,
+                is_inner_broadcast: true,
+            });
         }
     }
     // Outer broadcast: walk back from B-1 while the sizes agree.
     let mut pos1 = isize::try_from(n1 - single_batch_rank).ok()? - 1;
     let mut pos2 = isize::try_from(n2 - single_batch_rank).ok()? - 1;
     let at = |s: &[Dim], p: isize| usize::try_from(p).ok().and_then(|p| s.get(p).cloned());
-    while pos1 >= 0 && pos2 >= 0 && at(&s1, pos1).zip(at(&s2, pos2)).is_some_and(|(a, b)| same(&a, &b)) {
+    while pos1 >= 0
+        && pos2 >= 0
+        && at(&s1, pos1).zip(at(&s2, pos2)).is_some_and(|(a, b)| same(&a, &b))
+    {
         pos1 -= 1;
         pos2 -= 1;
     }
@@ -169,7 +176,8 @@ impl GraphTransformer for BiasSoftmaxFusion {
             };
             let name = graph.generate_node_name("BiasSoftmax");
             let mut node = new_node(name, CONTRIB, CONTRIB_OPSET, "BiasSoftmax", vec![input, bias]);
-            node.attributes.push(Attribute { name: "axis".to_string(), value: AttrValue::Int(a.axis) });
+            node.attributes
+                .push(Attribute { name: "axis".to_string(), value: AttrValue::Int(a.axis) });
             node.attributes.push(Attribute {
                 name: "is_inner_broadcast".to_string(),
                 value: AttrValue::Int(i64::from(a.is_inner_broadcast)),

@@ -37,23 +37,33 @@ impl MatMulScaleFusion {
     /// The fusion that takes no constant of `names` as a scale.
     #[must_use]
     pub fn excluding(names: &[&str]) -> MatMulScaleFusion {
-        MatMulScaleFusion { excluded_initializer_names: names.iter().map(|n| (*n).to_string()).collect() }
+        MatMulScaleFusion {
+            excluded_initializer_names: names.iter().map(|n| (*n).to_string()).collect(),
+        }
     }
 
     fn is_excluded(&self, graph: &Editor, value: Option<u32>) -> bool {
-        value.is_some_and(|v| self.excluded_initializer_names.iter().any(|n| n == graph.value_name(v)))
+        value.is_some_and(|v| {
+            self.excluded_initializer_names.iter().any(|n| n == graph.value_name(v))
+        })
     }
 
     /// The scale of a `Mul` or `Div` by a constant scalar and the input that holds it, as the original's
     /// `GetScaleFromNode`.
-    fn scale_of(&self, graph: &Editor, weights: &[Weight<'_>], node: usize) -> Option<(f32, usize)> {
+    fn scale_of(
+        &self,
+        graph: &Editor,
+        weights: &[Weight<'_>],
+        node: usize,
+    ) -> Option<(f32, usize)> {
         let n = graph.node(node)?;
         if is_supported_optype_version_and_domain(n, "Div", BINARY_VERSIONS, DOMAIN) {
             let divisor = input_at(graph, node, 1);
             if self.is_excluded(graph, divisor) {
                 return None;
             }
-            let divisor = scalar_constant(graph, weights, divisor, rank(graph, input_at(graph, node, 0)))?;
+            let divisor =
+                scalar_constant(graph, weights, divisor, rank(graph, input_at(graph, node, 0)))?;
             return Some((1.0 / divisor, 1));
         }
         if is_supported_optype_version_and_domain(n, "Mul", BINARY_VERSIONS, DOMAIN) {
@@ -79,9 +89,17 @@ fn rank(graph: &Editor, value: Option<u32>) -> usize {
 
 /// The value of a constant of one element and at most `max_rank` dimensions, as the original's
 /// `GetScalarConstantInitializer`.
-fn scalar_constant(graph: &Editor, weights: &[Weight<'_>], value: Option<u32>, max_rank: usize) -> Option<f32> {
+fn scalar_constant(
+    graph: &Editor,
+    weights: &[Weight<'_>],
+    value: Option<u32>,
+    max_rank: usize,
+) -> Option<f32> {
     let w = constant_weight(graph, weights, value)?;
-    if w.dims.iter().product::<usize>() != 1 || w.dims.len() > max_rank || !SCALE_TYPES.contains(&w.dtype) {
+    if w.dims.iter().product::<usize>() != 1
+        || w.dims.len() > max_rank
+        || !SCALE_TYPES.contains(&w.dtype)
+    {
         return None;
     }
     // The original casts the element to single precision.
@@ -124,11 +142,18 @@ impl MatMulScaleFusion {
     /// The original's `ProcessNode`.
     fn process_node(&self, graph: &mut Editor, weights: &[Weight<'_>], index: usize) -> bool {
         let Some(node) = graph.node(index) else { return false };
-        let fused_matmul = is_supported_optype_version_and_domain(node, "FusedMatMul", &[1], CONTRIB);
-        if !is_supported_optype_version_and_domain(node, "MatMul", &[9, 13], DOMAIN) && !fused_matmul {
+        let fused_matmul =
+            is_supported_optype_version_and_domain(node, "FusedMatMul", &[1], CONTRIB);
+        if !is_supported_optype_version_and_domain(node, "MatMul", &[9, 13], DOMAIN)
+            && !fused_matmul
+        {
             return false;
         }
-        if !node.inputs.iter().all(|&v| value_dtype(graph, v).is_some_and(|t| SUPPORTED_TYPES.contains(&t))) {
+        if !node
+            .inputs
+            .iter()
+            .all(|&v| value_dtype(graph, v).is_some_and(|t| SUPPORTED_TYPES.contains(&t)))
+        {
             return false;
         }
         let inputs = self.input_merges(graph, weights, index);
@@ -180,7 +205,9 @@ impl MatMulScaleFusion {
         for e in graph.input_edges(index) {
             let Some((scale, scale_input)) = self.scale_of(graph, weights, e.src) else { continue };
             let unscaled_input = 1 - scale_input;
-            if value_dims(graph, input_at(graph, e.src, unscaled_input)).is_none_or(|d| d.is_empty()) {
+            if value_dims(graph, input_at(graph, e.src, unscaled_input))
+                .is_none_or(|d| d.is_empty())
+            {
                 continue;
             }
             merges.push(Merge { node: e.src, scale, matmul_input: e.dst_input, unscaled_input });
@@ -196,7 +223,12 @@ impl MatMulScaleFusion {
         let mut merges = Vec::new();
         for e in graph.output_edges(index) {
             let Some((scale, _)) = self.scale_of(graph, weights, e.dst) else { continue };
-            merges.push(Merge { node: e.dst, scale, matmul_input: e.src_output, unscaled_input: 0 });
+            merges.push(Merge {
+                node: e.dst,
+                scale,
+                matmul_input: e.src_output,
+                unscaled_input: 0,
+            });
         }
         merges
     }

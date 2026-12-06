@@ -38,6 +38,7 @@ macro_rules! graph_file {
 }
 
 mod layer_norm_built;
+mod scale_softmax;
 mod skip_layer_norm;
 
 /// The element of half precision of `bits` in single precision.

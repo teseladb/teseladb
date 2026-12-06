@@ -31,10 +31,12 @@ mod tests;
 
 pub use bias_gelu_fusion::BiasGeluFusion;
 pub use bias_skip_layer_norm_fusion::BiasSkipLayerNormFusion;
+pub use bias_softmax_fusion::BiasSoftmaxFusion;
 pub use fast_gelu_fusion::FastGeluFusion;
 pub use gelu_approximation::GeluApproximation;
 pub use gelu_fusion::GeluFusion;
 pub use layer_norm_fusion::{LayerNormFusion, SimplifiedLayerNormFusion};
+pub use matmul_scale_fusion::MatMulScaleFusion;
 pub use quick_gelu_fusion::QuickGeluFusion;
 pub use skip_layer_norm_fusion::SkipLayerNormFusion;
 
