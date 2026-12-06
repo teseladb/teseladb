@@ -39,6 +39,7 @@ dependencies = [
  "teseladb-hash",
  "teseladb-http",
  "teseladb-index",
+ "teseladb-infer-math",
  "teseladb-io",
  "teseladb-js",
  "teseladb-json",
