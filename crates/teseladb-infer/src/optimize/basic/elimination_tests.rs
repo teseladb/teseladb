@@ -756,6 +756,159 @@ fn constant_sharing_should_not_share_for_graph_output() {
     assert_eq!(count(&g, "Add"), 1);
 }
 
+/// The original's `ConstantSharing_Share2DFloatOrHalfTypedInitializer`, in single precision: the half precision
+/// half of the case needs float16 weights, which the executor's types leave out (the importer turns them into single
+/// precision before it optimizes).
+#[test]
+fn constant_sharing_share_2d_float_typed_initializer() {
+    let values: Vec<f32> = (0..8u8).map(f32::from).collect();
+    for opset in [12, 13, 14, 23] {
+        let mut b = Builder::named("sharing");
+        b.input("input0", ty(DataType::F32, &[1, 1, 256, 8]));
+        b.input("input1", ty(DataType::F32, &[1, 1, 256, 8]));
+        b.node("div", "Div", &["input0", "input1"], &["div_out"]);
+        for i in 0..12 {
+            b.f32_weight(&format!("mul_init_{i}"), &[1, 8], &values);
+            b.node(
+                &format!("mul_{i}"),
+                "Mul",
+                &["div_out", &format!("mul_init_{i}")],
+                &[&format!("mul_out_{i}")],
+            );
+            b.output(&format!("mul_out_{i}"));
+        }
+        for n in &mut b.graph.nodes {
+            n.version = opset;
+        }
+        let (mut g, mut w) = infer(b, opset);
+        assert_eq!(g.initializers.len(), 12);
+        run(&[&ConstantSharing::default()], &mut g, &mut w);
+        assert_eq!(g.initializers.len(), 1, "opset {opset}");
+        assert_eq!((count(&g, "Div"), count(&g, "Mul")), (1, 12));
+        let mut read = None;
+        for node in g.nodes.iter().filter(|n| n.op_type == "Mul") {
+            let (name, rank, elements) = weight_read(&g, &w, node, 1);
+            assert_eq!(rank, 2);
+            assert_eq!(elements, (0..8u8).map(f64::from).collect::<Vec<f64>>());
+            assert_eq!(*read.get_or_insert(name), name);
+        }
+    }
+}
+
+/// The names of `values` of `graph`, sorted, as the original's `GetSortedNames`.
+fn sorted_names(graph: &Graph, values: &[u32]) -> Vec<String> {
+    let mut names: Vec<String> =
+        values.iter().map(|&v| value_name(graph, Some(v)).to_string()).collect();
+    names.sort();
+    names
+}
+
+/// How many nodes of `graph` have the name `name`.
+fn named(graph: &Graph, name: &str) -> usize {
+    graph.nodes.iter().filter(|n| n.name == name).count()
+}
+
+/// The names of the nodes of `graph` and of its subgraphs, sorted, as the original's `GetAllNodeNamesSorted`.
+fn all_node_names(graph: &Graph) -> Vec<String> {
+    fn walk(graph: &Graph, out: &mut Vec<String>) {
+        for n in &graph.nodes {
+            out.push(n.name.clone());
+            n.subgraphs().for_each(|g| walk(g, out));
+        }
+    }
+    let mut out = Vec::new();
+    walk(graph, &mut out);
+    out.sort();
+    out
+}
+
+fn cse(graph: &mut Graph, weights: &mut Vec<Weight<'_>>) {
+    apply_transformers(&[&CommonSubexpressionElimination], graph, weights, 1)
+        .expect("the transformer applies");
+}
+
+#[test]
+fn cse_graph_output() {
+    let (mut g, mut w) = load_graph(graph_file!("cse_graph_output"));
+    cse(&mut g, &mut w);
+    assert_eq!(sorted_names(&g, &g.inputs), ["x"]);
+    assert_eq!(sorted_names(&g, &g.outputs), ["res1", "res2"]);
+    assert_eq!(count(&g, "Add"), 2);
+}
+
+#[test]
+fn cse_optional_args() {
+    let (mut g, mut w) = load_graph(graph_file!("cse_optional_args"));
+    assert_eq!(count(&g, "Clip"), 5);
+    cse(&mut g, &mut w);
+    assert_eq!(sorted_names(&g, &g.inputs), ["x"]);
+    assert_eq!(sorted_names(&g, &g.outputs), ["Result"]);
+    assert_eq!(count(&g, "Clip"), 3);
+    assert_eq!((named(&g, "clip_3"), named(&g, "clip_4")), (1, 1));
+}
+
+#[test]
+fn cse_random() {
+    // The executor's inference has no random operators: the graph keeps the types its file declares.
+    let (mut g, mut w) = load_declared(graph_file!("cse_random"));
+    assert_eq!(count(&g, "RandomUniform"), 4);
+    cse(&mut g, &mut w);
+    assert_eq!(sorted_names(&g, &g.inputs), ["x"]);
+    assert_eq!(sorted_names(&g, &g.outputs), ["Result"]);
+    assert_eq!(count(&g, "RandomUniform"), 4);
+    for i in 1..=4 {
+        assert_eq!(named(&g, &format!("random_uniform_{i}")), 1);
+    }
+}
+
+#[test]
+fn cse_subgraph() {
+    let (mut g, mut w) = load_graph(graph_file!("cse_subgraph"));
+    let before = [
+        "if_0",
+        "iffalse_intermediate_1",
+        "iffalse_intermediate_2",
+        "iffalse_res_1",
+        "iffalse_res_2",
+        "iffalse_res_3",
+        "iftrue_intermediate_1",
+        "iftrue_intermediate_2",
+        "iftrue_res_1",
+        "iftrue_res_2",
+        "iftrue_res_3",
+    ];
+    assert_eq!(all_node_names(&g), before);
+    cse(&mut g, &mut w);
+    assert_eq!(sorted_names(&g, &g.inputs), ["b", "x"]);
+    assert_eq!(sorted_names(&g, &g.outputs), ["Result1", "Result2", "Result3"]);
+    let node = g.nodes.iter().find(|n| n.op_type == "If").expect("an If node");
+    let branch = |name: &str| match node.attribute(name).map(|a| &a.value) {
+        Some(AttrValue::Graph(sub)) => sub,
+        _ => panic!("no {name}"),
+    };
+    for (name, mul, sum) in [("then_branch", 1, 3), ("else_branch", 3, 1)] {
+        let sub = branch(name);
+        assert_eq!(sorted_names(sub, &sub.outputs), ["Result1", "Result2", "Result3"]);
+        assert_eq!((count(sub, "Mul"), count(sub, "Sum")), (mul, sum), "{name}");
+    }
+}
+
+#[test]
+fn cse_merged_value_and_graph_output_are_outputs_of_same_node() {
+    let (mut g, mut w) = load_graph(graph_file!("cse_only_one_graph_output"));
+    cse(&mut g, &mut w);
+    assert_eq!(sorted_names(&g, &g.inputs), ["x"]);
+    assert_eq!(sorted_names(&g, &g.outputs), ["Add", "Split1Output2", "Split2Output2"]);
+    assert_eq!(count(&g, "ReduceSum"), 1);
+    assert_eq!(count(&g, "Add"), 1);
+    // Nodes that write graph outputs are not merged.
+    assert_eq!(count(&g, "Split"), 2);
+}
+
+// The original's `CseTests.StringTensorAttr` merges Constant nodes of string tensors: the executor's types leave
+// strings out, and the loader turns each Constant node into a weight. `CseTests.MergeConstants` runs constant folding
+// after the merge and is in the tests of constant folding.
+
 #[test]
 fn cse_simple_test() {
     let (mut g, mut w) = load_graph(graph_file!("cse1"));
