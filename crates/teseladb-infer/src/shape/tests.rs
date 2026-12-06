@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use super::infer::{check, merge};
 use super::symbolic::{broadcast, merge_shape};
 use super::{FailureKind, InferenceError, TypeInfo, infer_model};
-use crate::model::{Loaded, load};
+use crate::model::{AttrValue, Loaded, load};
 use crate::onnx::{Limits, NoExternalFiles};
 use crate::tensor::{DataType, Dim};
 
@@ -705,4 +705,67 @@ fn propagated_data_keeps_its_rank_and_its_elements() {
     assert_eq!((multi.dims.clone(), multi.ints()), (vec![2], Some(vec![3, 4])));
     let named = ShapeData::list(vec![ShapeValue::of(&Dim::Param("N".into()))]);
     assert_eq!(named.to_const(), None);
+}
+
+/// The value of an attribute of a node.
+fn attribute_value<'n>(node: &'n crate::model::Node, name: &str) -> Option<&'n AttrValue> {
+    node.attribute(name).map(|a| &a.value)
+}
+
+/// A loaded node gets the attributes it leaves out that its schema gives a default, as the original's graph writes
+/// them when it resolves: a DequantizeLinear of a test graph without `axis` reads the schema's 1.
+#[test]
+fn a_loaded_node_reads_the_schema_default_of_an_attribute_it_leaves_out() {
+    let bytes = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/optimize/transpose/testdata/transpose_optimizer_shared_initializers.onnx"
+    ));
+    let loaded = load(bytes, &Limits::default(), &NoExternalFiles).expect("the model loads");
+    let dq = loaded.model.graph.nodes.iter().find(|n| n.name == "DQ1").expect("a node DQ1");
+    assert!(dq.attribute("axis").is_none(), "the file leaves the axis out");
+    let model = infer_model(&loaded.model, &loaded.weights).expect("the model resolves");
+    let dq = model.graph.nodes.iter().find(|n| n.name == "DQ1").expect("a node DQ1");
+    assert_eq!(attribute_value(dq, "axis"), Some(&AttrValue::Int(1)));
+}
+
+/// Every node of a resolved model, those of subgraphs included, gets the defaults of its schema for the attributes it
+/// leaves out; an attribute it gives keeps its value, and one whose schema has no default stays out.
+#[test]
+fn a_resolved_model_has_the_schema_defaults_of_every_node() {
+    use crate::model::{Model, Opset};
+    use crate::optimize::tests::{Builder, ty};
+    let mut body = Builder::named("then");
+    body.node("leaky", "LeakyRelu", &["p"], &["body_out"]);
+    body.output("body_out");
+    let mut b = Builder::named("g");
+    b.input("x", ty(DataType::F32, &[1, 1, 4, 4]));
+    b.input("cond", ty(DataType::Bool, &[]));
+    let pool = b.node("pool", "AveragePool", &["x"], &["a"]);
+    b.attribute(pool, "kernel_shape", AttrValue::Ints(vec![2, 2]));
+    b.attribute(pool, "ceil_mode", AttrValue::Int(1));
+    let pads: Vec<u8> = [0i64, 0, 1, 1, 0, 0, 1, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
+    b.weight("pads", DataType::I64, &[8], pads);
+    b.node_in("", 17, "pad", "Pad", &["a", "pads"], &["p"]);
+    let branch = b.node("if", "If", &["cond"], &["y"]);
+    b.attribute(branch, "then_branch", AttrValue::Graph(body.graph.clone()));
+    b.attribute(branch, "else_branch", AttrValue::Graph(body.graph));
+    b.output("y");
+    let opsets = vec![Opset { domain: String::new(), version: 17 }];
+    let model = Model { opsets, graph: b.graph, functions: Vec::new() };
+    let model = infer_model(&model, &b.weights).expect("the model resolves");
+    let node = |name: &str| model.graph.nodes.iter().find(|n| n.name == name).expect("a node");
+    let pool = node("pool");
+    assert_eq!(attribute_value(pool, "count_include_pad"), Some(&AttrValue::Int(0)));
+    assert_eq!(attribute_value(pool, "auto_pad"), Some(&AttrValue::String(b"NOTSET".to_vec())));
+    assert_eq!(attribute_value(pool, "ceil_mode"), Some(&AttrValue::Int(1)));
+    assert_eq!(attribute_value(pool, "kernel_shape"), Some(&AttrValue::Ints(vec![2, 2])));
+    assert_eq!(attribute_value(pool, "pads"), None, "pads has no default");
+    let pad = node("pad");
+    assert_eq!(attribute_value(pad, "mode"), Some(&AttrValue::String(b"constant".to_vec())));
+    for branch in ["then_branch", "else_branch"] {
+        let Some(AttrValue::Graph(g)) = attribute_value(node("if"), branch) else {
+            panic!("a branch {branch}")
+        };
+        assert_eq!(attribute_value(&g.nodes[0], "alpha"), Some(&AttrValue::Float(0.01)));
+    }
 }
