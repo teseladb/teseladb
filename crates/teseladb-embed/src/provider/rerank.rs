@@ -121,5 +121,6 @@ pub fn score_of(result: &TextResult) -> Result<f64, String> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 #[path = "rerank_tests.rs"]
 mod tests;

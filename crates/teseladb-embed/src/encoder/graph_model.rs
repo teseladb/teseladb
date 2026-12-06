@@ -403,4 +403,5 @@ fn check_output_dimension(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub(crate) mod tests;

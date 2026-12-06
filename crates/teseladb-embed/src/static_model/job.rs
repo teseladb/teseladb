@@ -307,4 +307,5 @@ impl<'m> StaticJob<'m> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

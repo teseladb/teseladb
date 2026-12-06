@@ -203,6 +203,7 @@ fn next_sentence(text: &str, from: usize, limit: usize, sentences: bool) -> Piec
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
 
 /// The passages of the whole of `text`.

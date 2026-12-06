@@ -43,6 +43,7 @@ fn bounded<R>(input: usize, per_byte: usize, slack: usize, what: &str, f: impl F
 /// What the targets take from outside the crate, which its logic never does (principle II): the budget from the
 /// environment, the time from the clock and the seeds from the pinned files.
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod outside {
     use std::time::Instant;
 

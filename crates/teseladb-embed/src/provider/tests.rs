@@ -198,8 +198,10 @@ fn a_429_and_a_5xx_are_retried_after_a_growing_wait() {
     let mut job = Job::new(config(ApiShape::WithMode), Mode::Document, texts(3), None);
     let first = send(&mut job, 1_000);
     assert_eq!(job.step(1_000), Step::AwaitReply { deadline_ms: 1_000 + TIMEOUT_MS });
+    assert_eq!(job.last_failure(), "");
     job.on_reply(1_010, &status(429, b"slow down"));
     assert_eq!(job.step(1_010), Step::Wait { until_ms: 1_010 + FIRST_WAIT_MS });
+    assert!(!job.last_failure().is_empty(), "the retried failure is kept");
     assert_eq!(job.step(1_100), Step::Wait { until_ms: 1_010 + FIRST_WAIT_MS });
     let again = send(&mut job, 1_210);
     assert_eq!(again, first, "the same batch again");

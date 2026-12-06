@@ -204,4 +204,5 @@ pub fn split_words<'t>(text: &'t str, cs: &mut Vec<char>, out: &mut impl FnMut(&
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

@@ -209,6 +209,7 @@ pub fn ascii_mask(text: &str) -> Option<u128> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::executor::PARAM_SCALE;

@@ -204,6 +204,7 @@ fn put_text(out: &mut Vec<u8>, s: &str) -> Result<(), ModelFileError> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{TensorData, WriteError, write_model};
     use crate::executor;

@@ -24,6 +24,7 @@
 //! - [`executor`], [`derived`], [`queue`], [`cache`], [`distance`], [`sparse`]: the executor a model names, the derived
 //!   writes, the queue of pending documents, the query cache, the distances and the sparse vectors.
 #![deny(unsafe_code)]
+#![cfg_attr(coverage, feature(coverage_attribute))]
 
 #[rustfmt::skip]
 pub mod builtin_list;
@@ -35,9 +36,13 @@ pub mod distance;
 pub mod encoder;
 pub mod executor;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod fuzz;
 pub mod import;
 pub mod listed;
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod messages_tests;
 pub mod provider;
 pub mod query;
 pub mod queue;

@@ -432,3 +432,75 @@ fn the_tokenizer_counts_the_tokens_of_a_model() {
         assert_eq!(counter.count(&text[p.start..p.end]), 2 * per_sentence);
     }
 }
+
+/// The text of each block of `text` read as `format`, with whether it is a heading.
+fn block_texts(text: &str, format: Format) -> Vec<(&str, bool)> {
+    blocks(text, format).iter().map(|b| (&text[b.start..b.end], b.heading)).collect()
+}
+
+#[test]
+fn a_code_block_closes_only_at_a_fence_of_its_character_and_length() {
+    let text = "~~~~\n```\n~~~\n~~~~\nfin\n";
+    assert_eq!(
+        block_texts(text, Format::Markdown),
+        [("~~~~\n```\n~~~\n~~~~\n", false), ("fin\n", false)]
+    );
+}
+
+#[test]
+fn a_heading_or_an_item_on_the_last_line_without_text_after_its_marker_starts_a_block() {
+    assert_eq!(block_texts("uno\n#", Format::Markdown), [("uno\n", false), ("#", true)]);
+    assert_eq!(block_texts("uno\n\n-", Format::Markdown), [("uno\n\n", false), ("-", false)]);
+    // Seven marks or a mark with a letter after it are text of the paragraph.
+    assert_eq!(block_texts("uno\n#######\n#a", Format::Markdown).len(), 1);
+}
+
+#[test]
+fn a_rule_or_a_self_closed_element_opens_no_element_of_the_stack() {
+    assert_eq!(
+        block_texts("<p>a</p><hr><p>b</p>", Format::Html),
+        [("<p>a</p>", false), ("<hr>", false), ("<p>b</p>", false)]
+    );
+    // The text after `<div/>` is in its block, and the closing of the `p` after it closes no `div`.
+    assert_eq!(
+        block_texts("<div/>x<p>y</p>z", Format::Html),
+        [("<div/>x", false), ("<p>y</p>", false), ("z", false)]
+    );
+    // A rule past the last level does not count as an element left open there: the 70 closings match the 70
+    // openings and the paragraph after them starts its own block.
+    let depth = 70;
+    let html = format!("{}<hr>{}<p>after</p>", "<div>x".repeat(depth), "</div>".repeat(depth));
+    let got = block_texts(&html, Format::Html);
+    assert_eq!(got.len(), MAX_NESTING + 1);
+    assert_eq!(got.last().unwrap().0, "<p>after</p>");
+}
+
+#[test]
+fn a_declaration_after_a_closed_element_goes_on_with_its_block() {
+    assert_eq!(block_texts("<p>a</p><!DOCTYPE x>b", Format::Html).len(), 1);
+    assert_eq!(block_texts("<p>a</p><span>b", Format::Html).len(), 2);
+}
+
+#[test]
+fn raw_text_ends_at_the_closing_tag_of_its_own_element() {
+    // `</b>` inside the script does not end it; the text after the script's closing tag is read as markup.
+    let html = "<p>a<script>x</b>y<p></script>z</p><p>c</p>";
+    assert_eq!(
+        block_texts(html, Format::Html),
+        [("<p>a<script>x</b>y<p></script>z</p>", false), ("<p>c</p>", false)]
+    );
+    // A script never closed takes the rest of the text.
+    let open = "<p>a<script>x<p>y";
+    assert_eq!(block_texts(open, Format::Html), [(open, false)]);
+}
+
+#[test]
+fn an_html_block_past_the_scan_comes_in_pieces_that_go_on() {
+    let html =
+        format!("<p>{}</p><p>b</p>", "<b>x</b>".repeat(structure::BLOCK_SCAN_BYTES / 8 + 10));
+    let got = blocks(&html, Format::Html);
+    assert!(got[0].continues && got[0].end - got[0].start >= structure::BLOCK_SCAN_BYTES);
+    let last = got.last().unwrap();
+    assert!(!last.continues && &html[last.start..] == "<p>b</p>");
+    assert!(got[got.len() - 2].end == last.start && !got[got.len() - 2].continues);
+}

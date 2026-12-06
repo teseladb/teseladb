@@ -563,3 +563,9 @@ fn the_tokenizers_announced_are_wordpiece_unigram_and_bpe() {
         ]
     );
 }
+
+#[test]
+fn the_scores_hold_one_per_piece_up_to_the_highest_id() {
+    let bytes = scores_bytes(&[(0, 0.0), (3, -1.5)]);
+    assert_eq!(Scores::from_bytes(&bytes).unwrap().len(), 4);
+}

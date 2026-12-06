@@ -299,6 +299,85 @@ fn a_graph_model_takes_a_byte_level_bpe_tokenizer() {
     assert!(error.to_string().contains("BPE"), "{error}");
 }
 
+fn bpe_refusal(from: &str, to: &str) -> TokenizerJsonError {
+    assert!(BPE_JSON.contains(from), "{from}");
+    TokenizerConfig::from_json(BPE_JSON.replace(from, to).as_bytes(), Cap::Graph)
+        .expect_err("the tokenizer is refused")
+}
+
+#[test]
+fn refuses_a_bpe_tokenizer_it_does_not_run_the_same_way() {
+    let byte_level = r#"{"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}"#;
+    let split = |fields: &str| {
+        format!(
+            r#"{{"type": "Sequence", "pretokenizers": [{{"type": "Split"{fields}}}, {byte_level}]}}"#
+        )
+    };
+    let isolated = r#", "pattern": {"Regex": "x"}, "behavior": "Isolated", "invert": false"#;
+    let cases = [
+        ("a dropout", r#""dropout": null"#.to_owned(), r#""dropout": 0.1"#.to_owned()),
+        (
+            "a fused unknown token",
+            r#""fuse_unk": false"#.to_owned(),
+            r#""fuse_unk": true"#.to_owned(),
+        ),
+        (
+            "a normalizer",
+            r#""normalizer": null"#.to_owned(),
+            r#""normalizer": {"type": "NFC"}"#.to_owned(),
+        ),
+        ("another pre-tokenizer", byte_level.to_owned(), r#"{"type": "Whitespace"}"#.to_owned()),
+        (
+            "a byte level with its own expression",
+            r#""use_regex": false"#.to_owned(),
+            r#""use_regex": true"#.to_owned(),
+        ),
+        (
+            "a sequence of one",
+            byte_level.to_owned(),
+            format!(r#"{{"type": "Sequence", "pretokenizers": [{byte_level}]}}"#),
+        ),
+        (
+            "a sequence that does not start with a Split",
+            byte_level.to_owned(),
+            format!(
+                r#"{{"type": "Sequence", "pretokenizers": [{{"type": "Digits"}}, {byte_level}]}}"#
+            ),
+        ),
+        (
+            "a Split that removes",
+            byte_level.to_owned(),
+            split(&isolated.replace("Isolated", "Removed")),
+        ),
+        (
+            "a Split inverted",
+            byte_level.to_owned(),
+            split(&isolated.replace(r#""invert": false"#, r#""invert": true"#)),
+        ),
+        ("a Split of another expression", byte_level.to_owned(), split(isolated)),
+        (
+            "a merge repeated",
+            r#""merges": [["a", "b"]]"#.to_owned(),
+            r#""merges": [["a", "b"], ["a", "b"]]"#.to_owned(),
+        ),
+    ];
+    for (what, from, to) in &cases {
+        assert!(matches!(bpe_refusal(from, to), TokenizerJsonError::Unsupported(_)), "{what}");
+    }
+    // A merge that is not two pieces is a damaged list, in either of its two forms.
+    for merges in [r#"[["a"]]"#, r#"["ab"]"#, "[1]"] {
+        assert_eq!(
+            bpe_refusal(r#"[["a", "b"]]"#, merges),
+            TokenizerJsonError::Field("merges"),
+            "{merges}"
+        );
+    }
+    // The merge written as one text with a space reads as the pair.
+    let as_text = BPE_JSON.replace(r#"[["a", "b"]]"#, r#"["a b"]"#);
+    let t = TokenizerConfig::from_json(as_text.as_bytes(), Cap::Graph).unwrap();
+    assert_eq!(t.encode("ab ab", 512), [4, 2, 3, 2]);
+}
+
 #[test]
 fn the_importer_takes_the_tokenizer_read_from_its_configuration() {
     let t = read(&Parts::bert());

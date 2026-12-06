@@ -114,6 +114,10 @@ fn an_entry_larger_than_the_cache_is_not_kept() {
     let mut c = QueryCache::new(QueryKey::entry_bytes(&key(1, "a"), 4) - 1);
     assert!(!c.insert(key(1, "a"), vector(1.0)));
     assert_eq!((c.len(), c.bytes()), (0, 0));
+    assert!(c.is_empty());
+    let mut kept = QueryCache::new(1 << 20);
+    assert!(kept.insert(key(1, "a"), vector(1.0)));
+    assert!(!kept.is_empty());
 }
 
 #[test]

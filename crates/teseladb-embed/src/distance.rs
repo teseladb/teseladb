@@ -72,6 +72,7 @@ pub fn cosine_of_nonzero(a: &[f32], b: &[f32]) -> Option<f32> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 
@@ -95,6 +96,7 @@ mod tests {
 /// A vector longer than 32 dimensions adds in four accumulators first (`m87.js` of lane 3: the
 /// euclidean score of these 41 dimensions on the reference search server 1.70.6).
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod long_vectors {
     use super::squared_distance;
 

@@ -60,7 +60,7 @@ fn descriptor(parts: &Parts) -> Descriptor<'_> {
         pooling: Pooling::Mean,
         normalize: true,
         query_prefix: "q: ",
-        document_prefix: "",
+        document_prefix: "d: ",
         license: "MIT",
         origin: "test",
     }
@@ -232,6 +232,7 @@ fn the_views_are_the_file_s_bytes() {
     assert_eq!((row, weight), (&[3i8, -1][..], 1));
     assert_eq!(model.dimensions(), DIMENSIONS);
     assert_eq!(model.matryoshka_dimensions(), [1]);
+    assert_eq!(model.document_prefix(), "d: ");
     assert_eq!(model.digest(), &file[file.len() - 32..]);
     let mut ids = Vec::new();
     model.tokenizer(&file).unwrap().encode("[CLS]Hola mundos", &mut Scratch::new(), &mut ids);

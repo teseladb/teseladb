@@ -28,13 +28,11 @@ use crate::tokenizer::added::{
     AddedTokenEntry, AddedTokenError, AddedTokens, FLAG_LSTRIP, FLAG_NORMALIZED, FLAG_RSTRIP,
     FLAG_SINGLE_WORD, FLAG_SPECIAL, encode,
 };
-use crate::tokenizer::max_length::{Limits, median_piece_chars};
-use crate::tokenizer::normalize::{BertNormalizer, Charsmap, MetaspaceNormalizer};
-use crate::tokenizer::settings::{Common, TokenizerSettings, ascii_mask};
-use crate::tokenizer::stream::{METASPACE, Pipeline, Tokenizer};
-use crate::tokenizer::unigram::{Scores, Unigram};
-use crate::tokenizer::vocab::{Vocab, VocabError, build};
-use crate::tokenizer::wordpiece::WordPiece;
+use crate::tokenizer::max_length::median_piece_chars;
+use crate::tokenizer::normalize::BertNormalizer;
+use crate::tokenizer::settings::{Common, TokenizerSettings};
+use crate::tokenizer::stream::METASPACE;
+use crate::tokenizer::vocab::{VocabError, build};
 use crate::weights::format::DType;
 use crate::weights::model_writer::TensorData;
 
@@ -143,11 +141,11 @@ fn unsupported(what: impl Into<String>) -> TokenizerJsonError {
     TokenizerJsonError::Unsupported(what.into())
 }
 
-/// Every field of `v` that is not null and is not one of `known` is a part the conversion would leave out.
+/// Every field of `v` that is not null and is not one of `known` is a part the conversion would leave out. `v` is an
+/// object: each caller has read its `type` first, which only an object has.
 fn only(v: &Value, part: &str, known: &[&str]) -> Result<(), TokenizerJsonError> {
-    let object =
-        v.as_object().ok_or_else(|| unsupported(format!("{part} that is not an object")))?;
-    match object.iter().find(|(k, value)| !known.contains(k) && !value.is_null()) {
+    let mut fields = v.as_object().into_iter().flat_map(|object| object.iter());
+    match fields.find(|(k, value)| !known.contains(k) && !value.is_null()) {
         Some((k, _)) => Err(unsupported(format!("{part} field {k}"))),
         None => Ok(()),
     }
@@ -308,55 +306,6 @@ impl ConvertedTokenizer {
     /// None for a converted tokenizer: its list was read back when it was converted.
     pub fn added_tokens(&self) -> Result<AddedTokens<'_>, TokenizerJsonError> {
         AddedTokens::from_bytes(&self.added_tokens).map_err(TokenizerJsonError::AddedTokens)
-    }
-
-    /// The tokenizer over the converted parts, with `limits` as its caps.
-    ///
-    /// # Errors
-    ///
-    /// [`TokenizerJsonError::Unsupported`] for a Unigram tokenizer without a cut in characters, which the node cannot
-    /// bound, and the error of a reader of the parts, which a converted tokenizer does not give.
-    pub fn tokenizer(&self, limits: Limits) -> Result<Tokenizer<'_>, TokenizerJsonError> {
-        let vocab = Vocab::from_bytes(&self.vocabulary).map_err(TokenizerJsonError::Vocab)?;
-        let pipeline = match &self.kind {
-            Kind::WordPiece { normalizer, prefix, max_word_chars } => Pipeline::WordPiece {
-                normalizer: *normalizer,
-                model: WordPiece {
-                    vocab,
-                    unk_id: self.common.unknown_id,
-                    prefix: prefix.as_bytes(),
-                    max_input_chars_per_word: *max_word_chars as usize,
-                },
-            },
-            Kind::Unigram { scores, charsmap, spaced_ascii, collapse_whitespace } => {
-                let scores = Scores::from_bytes(scores).map_err(|e| unsupported(e.to_string()))?;
-                let charsmap = if charsmap.is_empty() {
-                    None
-                } else {
-                    Some(Charsmap::from_bytes(charsmap).map_err(|e| unsupported(e.to_string()))?)
-                };
-                let spaced_ascii = ascii_mask(spaced_ascii).ok_or_else(|| {
-                    unsupported(format!("the spaced characters {spaced_ascii:?}"))
-                })?;
-                let min_score = scores.min();
-                Pipeline::Unigram {
-                    normalizer: MetaspaceNormalizer {
-                        charsmap,
-                        spaced_ascii,
-                        collapse_whitespace: *collapse_whitespace,
-                    },
-                    model: Unigram::with_min_score(
-                        vocab,
-                        scores,
-                        self.common.unknown_id,
-                        min_score,
-                    )
-                    .map_err(|e| unsupported(e.to_string()))?,
-                }
-            }
-        };
-        Tokenizer::new(pipeline, self.added_tokens()?, limits)
-            .map_err(|e| unsupported(e.to_string()))
     }
 }
 
@@ -540,7 +489,8 @@ fn metaspace_normalizer(n: &Value) -> Result<(Vec<u8>, String, bool), TokenizerJ
                     (Some("\\s+"), None) if content == " " && !collapse => collapse = true,
                     (None, Some(s)) => {
                         let c = s.as_str().ok_or(TokenizerJsonError::Field("pattern"))?;
-                        let one = c.len() == 1 && c.is_ascii() && !c.trim().is_empty();
+                        // One byte of UTF-8 is one ASCII character.
+                        let one = c.len() == 1 && !c.trim().is_empty();
                         if !one || content != format!(" {c} ") || spaced.contains(c) || collapse {
                             return Err(unsupported(format!("a Replace of {c:?} by {content:?}")));
                         }
@@ -634,4 +584,5 @@ fn base64(s: &str) -> Result<Vec<u8>, TokenizerJsonError> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

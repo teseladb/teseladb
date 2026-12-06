@@ -144,4 +144,5 @@ pub fn cut_dimensions(mut v: Vec<f32>, dimensions: usize, normalize: bool) -> Op
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;

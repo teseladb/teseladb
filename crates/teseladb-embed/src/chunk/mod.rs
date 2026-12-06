@@ -268,4 +268,5 @@ impl TokenCounter for TokenizerCounter<'_, '_> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests;
