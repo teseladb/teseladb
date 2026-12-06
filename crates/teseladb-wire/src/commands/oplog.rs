@@ -32,8 +32,9 @@ use teseladb_topology::oplog::{
 use teseladb_topology::replset::{OpTime, Timestamp};
 
 use super::Backend;
-use super::change_stream::{Watched, history_floor, previous, watched_all};
-use super::query::documents_of;
+use super::change_stream::{
+    Watched, document_spans, history_floor, previous, watched_all, watched_by_id,
+};
 use super::txn_ddl::is_scratch;
 use crate::error::{Code, CommandError, INTERNAL_ERROR, INVALID_NAMESPACE};
 
@@ -677,13 +678,13 @@ pub fn read<B: Backend + ?Sized>(backend: &mut B, from: Hlc) -> Result<OplogRead
     let mut resolved = ddl.resolved;
     let mut rows = Vec::new();
     for w in &colls {
-        let (start, end) = documents_of(&w.entry);
-        let (more, mark) = backend.changes(&start, &end, ask)?;
-        resolved = resolved.min(mark);
-        rows.extend(more);
+        for (start, end) in document_spans(backend, w) {
+            let (more, mark) = backend.changes(&start, &end, ask)?;
+            resolved = resolved.min(mark);
+            rows.extend(more);
+        }
     }
-    let by_id: BTreeMap<(u32, u32), &Watched> =
-        colls.iter().map(|w| ((w.entry.tenant, w.entry.id), w)).collect();
+    let by_id = watched_by_id(backend, &colls);
     let versions = rows
         .into_iter()
         .filter(|r| r.ts > from && r.ts <= resolved)

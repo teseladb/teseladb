@@ -282,10 +282,63 @@ fn an_encoder_waits_for_the_inference_threads() {
     assert_eq!(code(&models, &pins, ENCODER).0, EMBEDDING_INFERENCE_UNAVAILABLE.code);
 }
 
+/// A model of the tenant's provider the index does not pin, or asked of the catalog, has no provider to ask.
 #[test]
-fn a_model_of_the_tenants_provider_waits_for_the_provider_client() {
+fn a_model_of_the_tenants_provider_the_catalog_cannot_embed() {
     let models = catalog();
     assert_eq!(code(&models, &[], PROVIDER_MODEL).0, EMBEDDING_PROVIDER_UNAVAILABLE.code);
+    let pins = [SearchModelPin::provider(PROVIDER_MODEL, 1)];
+    assert_eq!(code(&models, &pins, PROVIDER_MODEL).0, EMBEDDING_PROVIDER_UNAVAILABLE.code);
+}
+
+/// 026 T189 (FR-039, FR-072): the text of a query on an index of a model of the tenant's provider is asked of that
+/// provider in the query mode, once: the same query again comes from the core's cache, and a new version of the
+/// provider's configuration is another key. A tenant without the provider hears `EmbeddingProviderUnavailable`.
+#[test]
+fn a_providers_model_asks_its_provider_once_per_configuration_version() {
+    use std::cell::Cell;
+
+    use teseladb_embed::provider::Mode;
+    use teseladb_meta::embedding_providers::{ProviderApi, ProviderConfig, ProviderModel};
+    use teseladb_server::embed_provider::ProviderAsk;
+
+    let config = |version| ProviderConfig {
+        version,
+        models: vec![ProviderModel {
+            name: PROVIDER_MODEL.to_owned(),
+            dimensions: 1024,
+            matryoshka_dimensions: Vec::new(),
+        }],
+        ..ProviderConfig::new("remote", ProviderApi::WithRerank, "https://localhost:1")
+    };
+    let pins = [SearchModelPin::provider(PROVIDER_MODEL, 1)];
+    let f = field(PROVIDER_MODEL);
+    let t = QueryText { text: "a query only this test asks".to_owned(), model: None };
+    let ask = QueryToEmbed { tenant: TENANT, pins: &pins, field: &f, text: &t };
+    assert!(embed_query::is_provided(&ask));
+    assert_eq!(embed_query::key_of(&ask), None, "its key needs the provider's configuration");
+    let calls = Cell::new(0);
+    let send = |p: &ProviderAsk<'_>, text: &str| {
+        calls.set(calls.get() + 1);
+        assert_eq!(
+            (p.tenant, p.mode, p.model, p.dimensions),
+            (TENANT, Mode::Query, PROVIDER_MODEL, DIMS)
+        );
+        assert_eq!(text, t.text);
+        Ok(vec![0.5; DIMS as usize])
+    };
+    let ok = || Ok(());
+    let first = config(3);
+    let got = embed_query::embed_provided(&ask, Some(&first), ok, send).unwrap();
+    assert_eq!((got.vector.len(), got.cache_hit), (DIMS as usize, false));
+    assert!(embed_query::embed_provided(&ask, Some(&first), ok, send).unwrap().cache_hit);
+    assert_eq!(calls.get(), 1, "one call to the provider");
+    let changed = config(4);
+    assert!(!embed_query::embed_provided(&ask, Some(&changed), ok, send).unwrap().cache_hit);
+    assert_eq!(calls.get(), 2, "another configuration asks again");
+    let e = embed_query::embed_provided(&ask, None, ok, send).expect_err("no provider");
+    assert_eq!(e.code.code, EMBEDDING_PROVIDER_UNAVAILABLE.code);
+    assert_eq!(calls.get(), 2);
 }
 
 #[test]

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use teseladb_meta::embedding_models::{
     EmbeddingModels, ModelEntry, ModelKind, ModelLevel, ModelState,
 };
+use teseladb_meta::embedding_providers::ProviderConfig;
 use teseladb_meta::indexes::SearchModelPin;
 use teseladb_wire::commands::search_indexes::{CatalogModel, EmbedCatalog};
 
@@ -23,35 +24,46 @@ pub fn chunker_version() -> Option<u32> {
 }
 
 /// The catalog tenant `tenant` sees in `models`: the models of the cluster, one entry per name, and those of its
-/// providers; with `chunker`, the pin of each `READY` model of the cluster at that chunker version.
+/// providers `providers`, with the dimensions each configuration gives its model; with `chunker`, the pin of each
+/// `READY` model of the cluster and of each model of its providers at that chunker version (FR-017).
 #[must_use]
 pub fn of(
     models: &EmbeddingModels,
+    providers: &[&ProviderConfig],
     tenant: u32,
     chunker: Option<u32>,
     inference_threads: bool,
 ) -> EmbedCatalog {
     let shown = by_name(models);
-    let providers = models.provider_models.get(&tenant);
-    let provider_models = providers.into_iter().flatten().map(|name| CatalogModel {
-        name: name.clone(),
-        level: ModelLevel::Provider,
-        kind: ModelKind::Embedding,
-        state: ModelState::Ready,
-        // A provider's model takes the dimensions its documentation lists, which the check knows.
-        dimensions: 0,
-        matryoshka_dimensions: Vec::new(),
-        // Nor does the catalog know its maximum length: `chunking` takes the chunker's largest.
-        max_tokens: None,
+    let provided = models.provider_models.get(&tenant);
+    let configured =
+        |name: &str| providers.iter().flat_map(|p| p.models.iter()).find(|m| m.name == name);
+    let provider_models = provided.into_iter().flatten().map(|name| {
+        let model = configured(name);
+        CatalogModel {
+            name: name.clone(),
+            level: ModelLevel::Provider,
+            kind: ModelKind::Embedding,
+            state: ModelState::Ready,
+            // The dimensions the provider's configuration gives the model.
+            dimensions: model.map_or(0, |m| i64::from(m.dimensions)),
+            matryoshka_dimensions: model
+                .map(|m| m.matryoshka_dimensions.iter().map(|&d| i64::from(d)).collect())
+                .unwrap_or_default(),
+            // The catalog does not know its maximum length: `chunking` takes the chunker's largest.
+            max_tokens: None,
+        }
     });
     let pins = match chunker {
         Some(c) => shown
             .iter()
             .filter(|e| e.state == ModelState::Ready)
             .map(|e| SearchModelPin::of(e, c))
+            .chain(provided.into_iter().flatten().map(|name| SearchModelPin::provider(name, c)))
             .collect(),
         None => Vec::new(),
     };
+    let providers = provided;
     EmbedCatalog {
         models: shown.iter().map(|e| catalog_model(e)).chain(provider_models).collect(),
         provider_configured: providers.is_some(),
@@ -145,7 +157,7 @@ mod tests {
             entry(STATIC, 1, ModelLevel::Static, ModelState::Ready),
             entry(ENCODER, 1, ModelLevel::Encoder, ModelState::Registering),
         ]);
-        let c = of(&models, 0, Some(3), true);
+        let c = of(&models, &[], 0, Some(3), true);
         let names: Vec<&str> = c.models.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, [ENCODER, STATIC]);
         let s = c.models.iter().find(|m| m.name == STATIC).expect("static");
@@ -172,7 +184,7 @@ mod tests {
             entry(ENCODER, 1, ModelLevel::Encoder, ModelState::Retiring),
             entry(ENCODER, 2, ModelLevel::Encoder, ModelState::Registering),
         ]);
-        let c = of(&models, 0, Some(1), false);
+        let c = of(&models, &[], 0, Some(1), false);
         assert_eq!(c.models.len(), 2, "one entry per name");
         assert_eq!(c.pins.len(), 1);
         assert_eq!((c.pins[0].name.as_str(), c.pins[0].version), (STATIC, 1));
@@ -180,27 +192,39 @@ mod tests {
         assert_eq!(e.state, ModelState::Registering, "the newest without a READY one");
     }
 
-    /// Only the tenant's providers' models are listed, as models of level 3, and only that tenant has a provider.
+    /// Only the tenant's providers' models are listed, as models of level 3 with the dimensions their configuration
+    /// gives, and only that tenant has a provider; each pins the model's name at the chunker version (026 T188).
     #[test]
     fn a_tenant_sees_its_own_providers_models() {
+        use teseladb_meta::embedding_providers::{ProviderApi, ProviderConfig, ProviderModel};
         let mut models = catalog(&[entry(STATIC, 1, ModelLevel::Static, ModelState::Ready)]);
         models.provider_models.insert(7, BTreeSet::from(["gen-4".to_owned()]));
         models.provider_models.insert(8, BTreeSet::from(["other".to_owned()]));
-        let c = of(&models, 7, Some(1), false);
+        let config = ProviderConfig {
+            models: vec![ProviderModel {
+                name: "gen-4".to_owned(),
+                dimensions: 1024,
+                matryoshka_dimensions: vec![256, 512],
+            }],
+            ..ProviderConfig::new("remote", ProviderApi::WithRerank, "https://e.example.net")
+        };
+        let c = of(&models, &[&config], 7, Some(1), false);
         assert!(c.provider_configured);
         let p = c.models.iter().find(|m| m.name == "gen-4").expect("its provider's model");
         assert_eq!((p.level, p.state), (ModelLevel::Provider, ModelState::Ready));
+        assert_eq!((p.dimensions, p.matryoshka_dimensions.clone()), (1024, vec![256, 512]));
         assert_eq!(p.max_tokens, None, "a provider's model has no length the catalog knows");
         assert!(c.models.iter().all(|m| m.name != "other"), "another tenant's");
-        assert_eq!(c.pins.len(), 1, "a provider's model pins nothing");
-        assert!(!of(&models, 9, Some(1), false).provider_configured);
+        assert_eq!(c.pins.len(), 2);
+        assert_eq!(c.pins[1], SearchModelPin::provider("gen-4", 1));
+        assert!(!of(&models, &[], 9, Some(1), false).provider_configured);
     }
 
     /// Without a chunker version the catalog carries no pin: the indexes are checked, and created without pinning.
     #[test]
     fn without_a_chunker_nothing_is_pinned() {
         let models = catalog(&[entry(STATIC, 1, ModelLevel::Static, ModelState::Ready)]);
-        let c = of(&models, 0, None, false);
+        let c = of(&models, &[], 0, None, false);
         assert_eq!(c.models.len(), 1);
         assert!(c.pins.is_empty());
         assert_eq!(chunker_version(), crate::node_versions::CHUNKERS.iter().copied().max());

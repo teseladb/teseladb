@@ -43,6 +43,19 @@ fn a_version_is_searchable_once_its_vectors_arrive() {
 }
 
 #[test]
+fn the_oldest_version_waiting_for_vectors_bounds_what_the_index_embedded() {
+    let mut ix = VectorIndexer::new(auto_definition());
+    assert_eq!(ix.oldest_waiting(), None);
+    ix.apply_versions([body_at(1, v(30), "gato"), body_at(2, v(10), "perro")]);
+    ix.apply_versions([(vec![3], v(5), Some(Document::new().with("_id", 3)))]);
+    assert_eq!(ix.oldest_waiting(), Some(v(10)), "a document without text waits for nothing");
+    ix.apply_derived([vectors_of(2, v(10), "perro")]);
+    assert_eq!(ix.oldest_waiting(), Some(v(30)));
+    ix.apply_derived([vectors_of(1, v(30), "gato")]);
+    assert_eq!(ix.oldest_waiting(), None);
+}
+
+#[test]
 fn a_replaced_version_stays_visible_until_the_vectors_of_the_next_arrive() {
     let mut ix = VectorIndexer::new(auto_definition());
     ix.apply_versions([body_at(1, v(10), "gato")]);
@@ -197,4 +210,53 @@ fn no_vector_deletions_and_versions_without_text_take_no_passage() {
     ix.apply_versions([(vec![6], v(73), None)]);
     assert!(!finds(&ix, 6, "gato"));
     assert_eq!(ix.len(), 2);
+}
+
+/// 026 FR-071: the tenant's `maxPassagesPerIndex` holds for the vectors of derived writes too. The
+/// passages past it are not linked and count in `teseladb_embed_passages_dropped_total`, the
+/// document stays marked, and once the index finds room it takes the document's passages again
+/// from the vectors its derived writes gave, without another write.
+#[test]
+fn the_tenant_cap_holds_for_derived_vectors_and_room_takes_them_again() {
+    let mut ix = VectorIndexer::new(auto_definition());
+    ix.set_passage_cap(Some(1));
+    ix.apply_versions([body_at(1, v(10), "uno"), body_at(2, v(11), "dos")]);
+    ix.apply_derived([vectors_of(1, v(10), "uno"), vectors_of(2, v(11), "dos")]);
+    assert_eq!(ix.passages_indexed(), 1);
+    assert_eq!(ix.take_tally().passages_dropped, 1);
+    assert_eq!(ix.held_documents(), 1);
+    assert!(finds(&ix, 1, "uno"));
+    assert!(!finds(&ix, 2, "dos"), "the passage past the cap is not linked");
+    // Room comes back when document 1 goes: document 2 takes its passage again.
+    ix.apply_versions([(vec![1], v(20), None)]);
+    assert_eq!(ix.passages_indexed(), 1);
+    assert_eq!(ix.held_documents(), 0);
+    assert!(finds(&ix, 2, "dos"));
+    assert_eq!(ix.take_tally().passages_dropped, 0);
+}
+
+/// 026 FR-071: a document the cap left passages of out stays marked across a restart, which drops
+/// the passages the indexer kept; once the index has room the host reads its stored derived writes
+/// back and the indexer links them, as it would have from memory.
+#[test]
+fn a_held_document_takes_its_stored_passages_again_after_a_restart() {
+    let mut ix = VectorIndexer::new(auto_definition());
+    ix.set_passage_cap(Some(1));
+    ix.apply_versions([body_at(1, v(10), "uno"), body_at(2, v(11), "dos")]);
+    ix.apply_derived([vectors_of(1, v(10), "uno"), vectors_of(2, v(11), "dos")]);
+    assert!(ix.to_read_back().is_empty(), "no room and the passages still in memory");
+    let mut ix = VectorIndexer::load(auto_definition(), &ix.dump(v(12))).expect("loads");
+    ix.set_passage_cap(Some(1));
+    assert_eq!(ix.held_documents(), 1);
+    assert!(ix.to_read_back().is_empty(), "no room yet");
+    ix.set_passage_cap(None);
+    assert_eq!(ix.to_read_back(), vec![vec![2]], "room: document 2 needs its stored passages");
+    let DerivedContent::Passages(stored) = vectors_of(2, v(11), "dos").content else {
+        unreachable!()
+    };
+    ix.read_back(vec![2], v(11), stored);
+    assert_eq!(ix.held_documents(), 0);
+    assert_eq!(ix.passages_indexed(), 2);
+    assert!(finds(&ix, 2, "dos"));
+    assert!(ix.to_read_back().is_empty());
 }

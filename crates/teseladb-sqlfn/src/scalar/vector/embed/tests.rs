@@ -273,6 +273,24 @@ fn a_model_out_of_the_process_embeds_at_most_its_rows_a_statement() {
 }
 
 #[test]
+fn over_a_column_a_model_with_a_limit_asks_its_operator_to_hold_the_rows() {
+    let (embed, calls) = node();
+    let far = ScalarValue::Utf8(Some(FAR.to_owned()));
+    let near = ScalarValue::Utf8(Some(NEAR.to_owned()));
+    let constant = ScalarValue::Utf8(Some("x".to_owned()));
+    let limit = embed.rows_per_statement(&[Some(&far), None]).unwrap().expect("a limit");
+    assert_eq!(limit.rows, CAP);
+    assert!(limit.refusal.contains("at most 3 rows a statement with embedding model far"));
+    // A constant text, a model without a limit and a function without a node hold nothing.
+    assert_eq!(embed.rows_per_statement(&[Some(&far), Some(&constant)]).unwrap(), None);
+    assert_eq!(embed.rows_per_statement(&[Some(&near), None]).unwrap(), None);
+    let bare = ScalarUDF::new_from_impl(Embed::default());
+    assert_eq!(bare.rows_per_statement(&[Some(&far), None]).unwrap(), None);
+    assert!(embed.rows_per_statement(&[None, None]).is_err(), "the model is a constant");
+    assert!(calls.borrow().is_empty(), "asking for the limit embeds nothing");
+}
+
+#[test]
 fn a_model_that_gives_other_dimensions_is_an_error() {
     let models = Models { short: true, ..Models::default() };
     let embed = embed_function(Box::new(models));

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use teseladb_crypto::at_rest::Encryption;
 use teseladb_meta::embedding_providers::{
-    KeyUse, SealedSecret, open_secret, seal_secret, secret_aad,
+    KeyUse, ProviderConfig, SealedSecret, open_secret, seal_secret, secret_aad,
 };
 use teseladb_wire::error::{CommandError, INTERNAL_ERROR, INVALID_OPTIONS};
 
@@ -80,6 +80,26 @@ pub fn seal(
     let aad = secret_aad(tenant, provider, key);
     let sealed = seal_secret(ring.ring(), &aad, plain).map_err(failed)?;
     Ok(SealedSecret { key_id, sealed })
+}
+
+/// Takes the cluster's archive keys again when this node lacks one that seals a key of `config`: a node that sealed no
+/// key itself (another node of the cluster, or one a restore brought the providers to) takes them at its first request
+/// to the provider, as [`seal`] does.
+///
+/// # Errors
+///
+/// Group 0 does not answer.
+pub fn take_for(
+    backend: &mut crate::backend::ServerBackend,
+    rings: Option<&Arc<ProviderRings>>,
+    config: &ProviderConfig,
+) -> Result<(), CommandError> {
+    let Some(rings) = rings else { return Ok(()) };
+    let sealed = [&config.indexing_key, &config.query_key];
+    if sealed.into_iter().flatten().all(|s| rings.keys.ring(s.key_id).is_some()) {
+        return Ok(());
+    }
+    crate::archive_keys::refresh(backend, rings.node_rings(), &rings.keys)
 }
 
 /// The key `sealed` of provider `provider` of tenant `tenant` for `key`, opened with the archive key it names.

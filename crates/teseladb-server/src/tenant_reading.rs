@@ -11,6 +11,11 @@
 //! changed, a count is estimated, an index is being built, or the part held a key of a
 //! collection the catalog no longer has (a dropped collection not purged yet).
 //!
+//! The derived writes of a tenant's documents (026 FR-066) count too: a range wholly the tenant's
+//! has them in its live bytes, and a shared part reads them from the span of the part in each of
+//! the tenant's indexes that derive their vectors. Their coming and retiring changes none of the
+//! documents' counts, so a shared part with such an index is read every time.
+//!
 //! A tenant without a storage quota is read for `/metrics` and `GET /admin/tenants/<name>/usage`
 //! only, never to admit a write: when its data changes, it is read again once the time since its
 //! last reading is [`UNCAPPED_SPACING`] times what that reading took, so that such readings take
@@ -61,6 +66,12 @@ pub trait UsageSource {
     fn indexes(&mut self, collection: u32) -> Result<Vec<IndexEntry>, CommandError>;
     /// The bytes of the archive objects of `tenant` (025 FR-079).
     fn archive_bytes(&mut self, tenant: u32) -> u64;
+    /// The identifiers in the derived writes of the search indexes of collection `collection`
+    /// whose vectors come from derived writes (026 FR-066).
+    fn derived_indexes(&mut self, collection: u32) -> Result<Vec<u64>, CommandError>;
+    /// The bytes the derived writes of the documents of `span` take, from the leaders of its
+    /// ranges.
+    fn derived_bytes(&mut self, span: (&[u8], &[u8])) -> Result<u64, CommandError>;
 }
 
 impl UsageSource for crate::backend::ServerBackend {
@@ -95,6 +106,15 @@ impl UsageSource for crate::backend::ServerBackend {
 
     fn archive_bytes(&mut self, tenant: u32) -> u64 {
         Backend::archive_bytes(self, tenant)
+    }
+
+    fn derived_indexes(&mut self, collection: u32) -> Result<Vec<u64>, CommandError> {
+        let indexes = Backend::search_indexes(self, collection)?;
+        Ok(indexes.iter().filter(|e| e.derives()).map(|e| e.derived_index()).collect())
+    }
+
+    fn derived_bytes(&mut self, span: (&[u8], &[u8])) -> Result<u64, CommandError> {
+        self.derived_bytes_in(span)
     }
 }
 
@@ -202,6 +222,13 @@ impl ReadingMemo {
         let mut total = 0u64;
         let mut read_keys = false;
         let mut seen: BTreeSet<(u32, Vec<u8>, Vec<u8>)> = BTreeSet::new();
+        // The derived writes of the tenant's documents (026 FR-066) are in their ranges under the
+        // derived space, by index: a range wholly the tenant's counts them in its live bytes, and
+        // a shared part reads them from each index's span of the part.
+        let mut derived = Vec::new();
+        for c in collections.into_iter().flatten().filter(|c| c.tenant == tenant) {
+            derived.extend(source.derived_indexes(c.id)?);
+        }
         for e in source.route_entries()? {
             // An empty end is no end.
             let range_end = if e.end.is_empty() { None } else { Some(e.end.as_slice()) };
@@ -217,10 +244,15 @@ impl ReadingMemo {
             }
             let from = e.start.clone().max(start.clone());
             let to = range_end.map_or(end.clone(), |re| re.min(end.as_slice()).to_vec());
+            // The documents' counts do not change when their derived writes come or retire: a
+            // part with an index that derives its vectors is read each time.
             let signature = match collections {
-                Some(cols) => signature(source, tenant, cols, (&from, &to))?,
-                None => None,
+                Some(cols) if derived.is_empty() => signature(source, tenant, cols, (&from, &to))?,
+                _ => None,
             };
+            if !derived.is_empty() {
+                total += source.derived_bytes((&from, &to))?;
+            }
             let key = (tenant, from, to);
             let kept = self.parts.get(&key).filter(|k| Some(&k.signature) == signature.as_ref());
             let bytes = match kept {
@@ -334,6 +366,8 @@ mod tests {
         /// The counts of each collection number; a number without them is estimated.
         tallies: BTreeMap<(u32, u32), (u64, u64, u64)>,
         indexes: BTreeMap<u32, Vec<IndexEntry>>,
+        /// The indexes of each collection whose vectors come from derived writes.
+        derived: BTreeMap<u32, Vec<u64>>,
         keys_read: usize,
         pause: Duration,
     }
@@ -385,6 +419,59 @@ mod tests {
         fn archive_bytes(&mut self, _tenant: u32) -> u64 {
             0
         }
+
+        fn derived_indexes(&mut self, collection: u32) -> Result<Vec<u64>, CommandError> {
+            Ok(self.derived.get(&collection).cloned().unwrap_or_default())
+        }
+
+        fn derived_bytes(&mut self, (start, end): (&[u8], &[u8])) -> Result<u64, CommandError> {
+            let of_span = |k: &[u8]| {
+                teseladb_keys::space::DerivedKey::of(k)
+                    .is_some_and(|d| d.document >= start && d.document < end)
+            };
+            let derived = self.keys.iter().filter(|(k, _)| of_span(k));
+            Ok(derived.map(|(k, v)| (k.len() + v.len()) as u64).sum())
+        }
+    }
+
+    /// The key of passage `ordinal` of a derived write of document `doc` for `index`.
+    fn derived_key(index: u64, doc: &[u8], ordinal: u32) -> Vec<u8> {
+        let version = teseladb_hlc::Hlc { physical: 5, logical: 0 };
+        KeyBuilder::derived(index, doc, version, ordinal).as_bytes().to_vec()
+    }
+
+    #[test]
+    fn a_shared_part_counts_the_tenants_derived_writes_as_they_come_and_retire() {
+        let mut f = shared(3);
+        let cols = [collection(1, 10), collection(2, 20)];
+        f.derived.insert(10, vec![7]);
+        f.derived.insert(20, vec![8]);
+        let vector = |f: &mut Fake, index: u64, doc: Vec<u8>, ordinal: u32| {
+            f.keys.insert(derived_key(index, &doc, ordinal), vec![1; 1024]);
+        };
+        vector(&mut f, 7, doc_key(1, 10, 0), 0);
+        vector(&mut f, 8, doc_key(2, 20, 0), 0);
+        let own = |f: &Fake| -> u64 {
+            let derived = f.keys.iter().filter(|(k, _)| {
+                teseladb_keys::space::DerivedKey::of(k)
+                    .is_some_and(|d| d.document[1..5] == [0, 0, 0, 1])
+            });
+            bytes_of(f, 1) + derived.map(|(k, v)| (k.len() + v.len()) as u64).sum::<u64>()
+        };
+        let mut memo = ReadingMemo::default();
+        let now = Instant::now();
+        let first = memo.read(&mut f, 1, (CAPPED, Some(&cols)), now).unwrap();
+        assert_eq!(first, Reading::Now(own(&f)), "the tenant's vector, not the other tenant's");
+        assert!(first.bytes() > bytes_of(&f, 1) + 1024);
+        // A vector comes for another document: the documents' counts do not change, the bytes do.
+        vector(&mut f, 7, doc_key(1, 10, 1), 0);
+        let second = memo.read(&mut f, 1, (CAPPED, Some(&cols)), now).unwrap();
+        assert_eq!(second, Reading::Now(own(&f)));
+        assert!(second.bytes() > first.bytes());
+        // Both retire.
+        f.keys.retain(|k, _| teseladb_keys::space::DerivedKey::of(k).is_none());
+        let third = memo.read(&mut f, 1, (CAPPED, Some(&cols)), now).unwrap();
+        assert_eq!(third, Reading::Now(bytes_of(&f, 1)));
     }
 
     fn range(g: u64, start: Vec<u8>, end: Vec<u8>) -> RouteEntry {

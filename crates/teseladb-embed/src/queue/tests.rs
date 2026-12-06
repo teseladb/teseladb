@@ -42,6 +42,21 @@ fn versions_come_out_in_commit_order_and_once() {
     assert_eq!(q.used(), 0);
 }
 
+/// The documents one entry wrote share its mark: each is a version of its own, taken once and in key order, and a
+/// batch holds them all.
+#[test]
+fn the_documents_of_one_entry_are_taken_together() {
+    let mut q = EmbedQueue::new(MIB);
+    q.open(Q, at(10));
+    assert_eq!(q.offer(Q, item("a", 10, 4)), Offer::Seen, "the mark's own entry is embedded");
+    for doc in ["a", "b", "c"] {
+        assert_eq!(q.offer(Q, item(doc, 11, 4)), Offer::Taken, "{doc}");
+    }
+    assert_eq!(q.offer(Q, item("b", 11, 4)), Offer::Seen, "taken once");
+    assert_eq!(q.take(Q, 10).len(), 3);
+    assert_eq!(q.offer(Q, item("a", 12, 4)), Offer::Taken);
+}
+
 #[test]
 fn a_full_queue_stops_taking_versions_and_reads_them_again_once_there_is_room() {
     let size = 1 + 1000 + ITEM_OVERHEAD;
@@ -133,4 +148,24 @@ fn a_version_bigger_than_the_cap_goes_when_the_queues_are_empty() {
     q.done(Q, &t[0].document, t[0].version);
     assert_eq!(q.resume(Q), Some(at(1)));
     assert_eq!(q.offer(Q, item("big", 2, 2 * MIB)), Offer::Taken);
+}
+
+/// A version whose request the encoder failed goes back to the head of its queue with its bytes,
+/// to be asked for again before the versions after it (026 `derived-writes.md`, «Líder»).
+#[test]
+fn a_version_tried_again_goes_back_to_the_head_of_its_queue() {
+    let mut q = EmbedQueue::new(MIB);
+    q.open(Q, at(0));
+    q.offer(Q, item("a", 1, 10));
+    q.offer(Q, item("b", 2, 10));
+    let used = q.used();
+    let first = q.take(Q, 1);
+    q.retry(Q, first[0].clone());
+    assert_eq!(q.used(), used, "its bytes stay counted once");
+    let again = q.take(Q, 2);
+    let docs: Vec<&[u8]> = again.iter().map(|p| p.document.as_slice()).collect();
+    assert_eq!(docs, vec![b"a".as_slice(), b"b".as_slice()]);
+    // A version not in flight is not put back.
+    q.retry(Q, item("c", 3, 10));
+    assert!(q.take(Q, 1).is_empty());
 }

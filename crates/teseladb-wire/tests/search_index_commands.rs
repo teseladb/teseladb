@@ -1715,6 +1715,33 @@ fn create_pins_the_model_of_an_auto_embed_index() {
     assert_eq!(kept_pin(&m, "plain"), Vec::new());
 }
 
+/// 026 FR-017, FR-072 (T188): with the tenant's provider configured, an `autoEmbed` index of one
+/// of its models is created with the provider's pin of that model;
+/// without the provider the same index is refused with `BadValue`.
+#[test]
+fn create_pins_the_providers_model_of_an_auto_embed_index() {
+    let mut m = with_pins(true);
+    let auto = || auto_embed_field("t", PROVIDER_MODEL_GEN4);
+    let r = create(&mut m, "c", vec![vector_index("none", vec![auto()])]);
+    assert_eq!(error(&r).0, BAD_VALUE, "no provider yet: {r:?}");
+    m.embed_catalog.provider_configured = true;
+    m.embed_catalog.models.push(CatalogModel {
+        name: PROVIDER_MODEL_GEN4.to_owned(),
+        level: ModelLevel::Provider,
+        kind: ModelKind::Embedding,
+        state: ModelState::Ready,
+        dimensions: 1024,
+        matryoshka_dimensions: Vec::new(),
+        max_tokens: None,
+    });
+    let pin = SearchModelPin::provider(PROVIDER_MODEL_GEN4, 3);
+    m.embed_catalog.pins.push(pin.clone());
+    let made = create(&mut m, "c", vec![vector_index("remote", vec![auto()])]);
+    assert_eq!(made.get("ok"), Some(&Value::Double(1.0)), "{made:?}");
+    assert_eq!(last_pin(&m), vec![pin.clone()]);
+    assert_eq!(kept_pin(&m, "remote"), vec![pin]);
+}
+
 /// 026 FR-017: each `autoEmbed` field carries its own model, so an index whose fields use two
 /// models of the catalog pins both, in the order of the definition, and one whose two fields use
 /// the same model (here once by name and once by the default alias) pins it once.

@@ -61,6 +61,8 @@ audit_types! {
     DropIndex => "dropIndex",
     DropRole => "dropRole",
     DropUser => "dropUser",
+    EmbeddingIndexChange => "embeddingIndexChange",
+    EmbeddingModelUse => "embeddingModelUse",
     EnableSharding => "enableSharding",
     GetClusterParameter => "getClusterParameter",
     GrantPrivilegesToRole => "grantPrivilegesToRole",

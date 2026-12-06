@@ -365,7 +365,9 @@ fn create_layer_norm(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelE
     create(info, false)
 }
 
-fn create_rms_norm(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+/// The kernel of the simplified form (the original's `LayerNormImpl` with `simplified`), that of RMSNormalization and
+/// of the original's own SimplifiedLayerNormalization.
+pub(crate) fn create_rms_norm(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     create(info, true)
 }
 

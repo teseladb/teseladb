@@ -13,7 +13,7 @@
 
 use super::*;
 use crate::command::CopiedRecord;
-use crate::local_keys::{LiveScan, RecordScan};
+use crate::local_keys::{LiveScan, RecordScan, split_count_spans};
 
 /// Where a leader's split is.
 pub(crate) enum SplitJob {
@@ -106,7 +106,7 @@ impl RangeHost {
 
     /// Moves the split of range `g` if this host leads it and its range applied the entries of
     /// earlier terms; `true` if it moved.
-    pub(super) fn split_step<S: StateMachine>(
+    pub(super) fn split_step<S: StateMachine + RangeState>(
         &mut self,
         core: &mut MultiRaftCore<S>,
         g: GroupId,
@@ -144,7 +144,13 @@ impl RangeHost {
                     true
                 }
                 Some(Ok(records)) => {
-                    let scan = Box::new(LiveScan::new(&lsm, at, &end));
+                    // The right half's derived writes go with its data (026 FR-066).
+                    let derived = core
+                        .state_machine(g)
+                        .map(RangeState::embed_gc_intervals)
+                        .unwrap_or_default();
+                    let spans = split_count_spans(at, &end, &derived);
+                    let scan = Box::new(LiveScan::over(&lsm, spans));
                     let (at, new_range) = (at.clone(), *new_range);
                     l.split = SplitJob::Counting { at, new_range, records, scan };
                     true

@@ -90,6 +90,16 @@ pub fn derived_span(index: u64, start: &[u8], end: &[u8]) -> (Vec<u8>, Vec<u8>) 
     (lo, hi)
 }
 
+/// The index whose derived writes a key starting with `05 · index` belongs to, such as the first
+/// key of a [`derived_span`]; `None` for a key of another space.
+#[must_use]
+pub fn derived_index(key: &[u8]) -> Option<u64> {
+    if key.first() != Some(&DERIVED) {
+        return None;
+    }
+    Some(u64::from_be_bytes(key.get(1..DERIVED_PREFIX)?.try_into().ok()?))
+}
+
 /// The interval of every derived write of `index`: what dropping the index retires.
 #[must_use]
 pub fn derived_index_interval(index: u64) -> (Vec<u8>, Vec<u8>) {

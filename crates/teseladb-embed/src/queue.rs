@@ -65,6 +65,10 @@ struct Queue {
     in_flight: BTreeMap<(Vec<u8>, Hlc), usize>,
     /// The mark of the last version the queue took: the embedding mark when it opened.
     read_to: Hlc,
+    /// The document of the last version the queue took at `read_to`: one entry writes several documents at one
+    /// mark, each a version of its own, offered in key order. `None` when the queue opened at `read_to`, whose
+    /// versions are all embedded.
+    read_doc: Option<Vec<u8>>,
     /// It refused a version for lack of room, and takes none until it resumes.
     stopped: bool,
 }
@@ -98,6 +102,7 @@ impl EmbedQueue {
             waiting: VecDeque::new(),
             in_flight: BTreeMap::new(),
             read_to: mark,
+            read_doc: None,
             stopped: false,
         };
         self.queues.insert(id, queue);
@@ -121,14 +126,21 @@ impl EmbedQueue {
         }
     }
 
-    /// Offers the next committed version of queue `id`, in commit order. A version bigger than the
-    /// cap goes in when every queue of the core is empty.
+    /// Offers the next committed version of queue `id`, in commit order, and the documents of one
+    /// mark in key order. A version bigger than the cap goes in when every queue of the core is
+    /// empty.
     pub fn offer(&mut self, id: QueueId, pending: Pending) -> Offer {
         let (used, cap) = (self.used, self.cap);
         let Some(q) = self.queues.get_mut(&id) else {
             return Offer::Closed;
         };
-        if pending.version <= q.read_to {
+        let seen = match &q.read_doc {
+            _ if pending.version < q.read_to => true,
+            Some(doc) if pending.version == q.read_to => pending.document <= *doc,
+            None => pending.version == q.read_to,
+            Some(_) => false,
+        };
+        if seen {
             return Offer::Seen;
         }
         let bytes = pending.bytes();
@@ -137,6 +149,7 @@ impl EmbedQueue {
             return Offer::Full;
         }
         q.read_to = pending.version;
+        q.read_doc = Some(pending.document.clone());
         q.waiting.push_back(pending);
         self.used += bytes;
         Offer::Taken
@@ -156,6 +169,18 @@ impl EmbedQueue {
         out
     }
 
+    /// Version `pending`, in flight, is asked for again: it goes back to the head of its queue
+    /// with its bytes, before the versions after it. One not in flight changes nothing.
+    pub fn retry(&mut self, id: QueueId, pending: Pending) {
+        let Some(q) = self.queues.get_mut(&id) else {
+            return;
+        };
+        let key = (pending.document.clone(), pending.version);
+        if q.in_flight.remove(&key).is_some() {
+            q.waiting.push_front(pending);
+        }
+    }
+
     /// The derived write of version `version` of `document` was proposed: its bytes go. An
     /// answer for a closed queue, or for a version not in flight, changes nothing.
     pub fn done(&mut self, id: QueueId, document: &[u8], version: Hlc) {
@@ -168,7 +193,8 @@ impl EmbedQueue {
     }
 
     /// For a queue that stopped, once the core's queues have room again: the mark of the last
-    /// version it took, past which the leader reads the committed versions of the range again.
+    /// version it took, from which the leader reads the committed versions of the range again: the
+    /// documents at that mark it did not take yet are offered again, those it took are seen.
     /// `None` while there is no room, or if the queue did not stop.
     pub fn resume(&mut self, id: QueueId) -> Option<Hlc> {
         if self.used >= self.cap {

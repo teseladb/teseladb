@@ -16,6 +16,7 @@ pub mod search;
 mod double_filter_tests;
 
 mod answer;
+pub mod embed_audit;
 mod job;
 mod tables;
 
@@ -512,7 +513,8 @@ fn parse_one(text: &str) -> Result<Analysed, CommandError> {
 /// The codes of `contracts/sql-command.md`.
 pub fn sql<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, CommandError> {
     let want = SqlWant { arrow: arrow_asked(ctx.cmd)?, empty: false };
-    let job = prepare(ctx)?;
+    let uses = embed_audit::EmbedUses::default();
+    let job = prepare(ctx, &uses)?;
     let sampled: Vec<(u32, u64, Option<u64>)> = job
         .tables
         .iter()
@@ -530,19 +532,22 @@ pub fn sql<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Comman
         // A column a sampled schema lacks may have come to the documents since the sample (FR-019): the schemas old
         // enough are sampled again and the statement runs once more.
         Err(e) if is_unknown_column(&e) && resample(ctx, &sampled)? => {
-            let job = prepare(ctx)?;
-            ctx.backend.sql_open(job)?
+            uses.write(ctx.backend);
+            let job = prepare(ctx, &uses)?;
+            ctx.backend.sql_open(job)
         }
-        opened => opened?,
+        opened => opened,
     };
-    match opened {
+    // The texts the statement sent out so far, whether it ran or failed.
+    uses.write(ctx.backend);
+    match opened? {
         SqlOpened::Whole(answer) if !want.arrow => reply(ctx, answer),
         SqlOpened::Whole(_) => Err(CommandError::new(
             COMMAND_NOT_SUPPORTED,
             "this node gives the rows of a statement as Arrow only from its SQL group",
         )),
         SqlOpened::Stream { columns, rows } => {
-            let source = super::query::Source::Sql { rows, want };
+            let source = super::query::Source::Sql { rows, want, uses };
             cursor_reply(ctx, columns, source, VecDeque::new())
         }
     }
@@ -612,15 +617,21 @@ pub fn explain<B: Backend + ?Sized>(
     analyze: bool,
 ) -> Result<Document, CommandError> {
     let mut sub = Ctx { backend: &mut *ctx.backend, shared: ctx.shared, db: ctx.db, cmd: inner };
-    let job = SqlJob { explain: Some(ExplainAsk { analyze }), ..prepare(&mut sub)? };
-    let answer = ctx.backend.sql_run(job)?;
+    let uses = embed_audit::EmbedUses::default();
+    let job = SqlJob { explain: Some(ExplainAsk { analyze }), ..prepare(&mut sub, &uses)? };
+    let answer = ctx.backend.sql_run(job);
+    uses.write(ctx.backend);
+    let answer = answer?;
     let explained = answer.explained.unwrap_or_default();
     Ok(explained.with("command", inner.clone()).with("ok", 1.0))
 }
 
 /// The job of the statement of the command: its text parsed, its tables authorized and resolved, their schemas and
 /// where their rows come from.
-fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandError> {
+fn prepare<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    uses: &embed_audit::EmbedUses,
+) -> Result<SqlJob, CommandError> {
     let params = lock(ctx.shared).params.sql;
     // The node's switch and its user's tenant's (FR-079): every port of the SQL runs its statements here.
     let tenant = ctx.backend.tenant();
@@ -745,7 +756,11 @@ fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandE
         }),
         passages: ctx.backend.sql_passage_models(),
         // The tenant of the command's operation, whose `embedTokensPerSecond` its texts count against (FR-071).
-        embedder: ctx.backend.sql_embedder(tenant, ctx.db, privileges),
+        // Its batches sent to a provider leave their audit lines (FR-078).
+        embedder: ctx.backend.sql_embedder(tenant, ctx.db, privileges).map(|inner| {
+            Box::new(embed_audit::Audited::new(inner, uses.clone()))
+                as Box<dyn teseladb_sql::embed::SqlEmbedder>
+        }),
     })
 }
 
@@ -798,7 +813,7 @@ fn cursor_reply<B: Backend + ?Sized>(
     };
     // A failure here drops the state, and with it the statement.
     let (batch, short) = state.batch(&mut *ctx.backend, Some(first))?;
-    if let super::query::Source::Sql { rows, want } = &state.source
+    if let super::query::Source::Sql { rows, want, .. } = &state.source
         && first == 0
     {
         // A first batch of no rows computes none: the statement lets go of its place until the first `getMore`.

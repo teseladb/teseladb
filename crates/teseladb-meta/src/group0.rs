@@ -729,15 +729,31 @@ impl Group0Sm {
         mark: Option<teseladb_hlc::Hlc>,
         c: &IndexCommand,
     ) -> Result<Group0Result, Group0Error> {
-        let pins = c
-            .pinned_models()
-            .iter()
+        let touched = self.indexes.collection_of(c);
+        let (provided, cluster): (Vec<_>, Vec<_>) =
+            c.pinned_models().iter().partition(|m| m.is_provider());
+        // A model of a provider is the provider's of the tenant of the index's collection (026 FR-062).
+        let searched = match c {
+            IndexCommand::CreateSearch { collection, .. }
+            | IndexCommand::UpdateSearch { collection, .. } => Some(*collection),
+            _ => None,
+        };
+        let tenant = searched
+            .and_then(|id| self.catalog.by_number(id))
+            .map(|(ns, _)| crate::tenants::split_db(&ns.db).0);
+        let unprovided = provided.iter().any(|m| {
+            tenant.is_none_or(|t| self.embedding_providers.with_model(t, &m.name).is_none())
+        });
+        if unprovided {
+            return Err(Group0Error::EmbeddingModel(ModelError::NotFound));
+        }
+        let pins = cluster
+            .into_iter()
             .map(|m| m.check(&self.embedding_models))
             .collect::<Result<Vec<_>, _>>()
             .map_err(Group0Error::EmbeddingModel)?;
         let unpinned = self.indexes.unpinned_by(c);
         let ddl = crate::ddl_log::index_changes(&self.catalog, &self.indexes, c);
-        let touched = self.indexes.collection_of(c);
         let live: BTreeSet<u32> = self.catalog.collections.values().map(|e| e.id).collect();
         let r = self
             .indexes
@@ -1102,6 +1118,19 @@ impl Group0Sm {
             .embedding_models
             .restored(backup_models, indexes)
             .map_err(Group0Error::EmbeddingModel)?;
+        // A provider's model an index pins is a model of the backup's provider of the tenant of the index's collection
+        // (026 FR-062), as when the index was created.
+        let providers = security.map(|s| &s.providers);
+        for s in indexes.search.values() {
+            let tenant =
+                catalog.by_number(s.collection).map(|(ns, _)| crate::tenants::split_db(&ns.db).0);
+            let unprovided = s.models.iter().filter(|p| p.is_provider()).any(|p| {
+                !tenant.zip(providers).is_some_and(|(t, all)| all.with_model(t, &p.name).is_some())
+            });
+            if unprovided {
+                return Err(Group0Error::EmbeddingModel(ModelError::NotFound));
+            }
+        }
         let mut restored = (*self.embedding_models).clone();
         restored.models = models;
         // The backup's embedding providers in place of the cluster's (026 FR-018), their models in the catalog as

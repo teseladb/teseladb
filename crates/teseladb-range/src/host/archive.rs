@@ -16,9 +16,9 @@ use crate::command::Command;
 use crate::fence::Span;
 
 impl RangeHost {
-    /// Asks the leader of range `g` to propose `cmd`, one of the archive's range commands; the
-    /// reply is [`Reply::Fenced`] with the entry's mark once applied. Another command is
-    /// refused with [`RangeError::Unsatisfiable`].
+    /// Asks the leader of range `g` to propose `cmd`, one of the archive's range commands or an
+    /// embedding leader's `DerivedWrite` or `EmbedBackfill`; the reply is [`Reply::Fenced`] with the entry's mark
+    /// once applied. Another command is refused with [`RangeError::Unsatisfiable`].
     pub fn archive<S: StateMachine>(
         &mut self,
         core: &mut MultiRaftCore<S>,
@@ -28,11 +28,18 @@ impl RangeHost {
     ) -> ReqId {
         self.now = now;
         // From now on the writes of this process look at the freezes and cuts.
-        crate::archive::note_in_use();
+        if !matches!(cmd, Command::DerivedWrite { .. } | Command::EmbedBackfill { .. }) {
+            crate::archive::note_in_use();
+        }
         let id = self.new_id();
         let freeze: Option<Span> = match &cmd {
             Command::Freeze { start, end, .. } => Some((start.clone(), end.clone())),
-            Command::Release { .. } | Command::ClearedIndexes { .. } => None,
+            // The embedding leader's orders (026 FR-065) go the same way: no latch, answered once
+            // applied.
+            Command::Release { .. }
+            | Command::ClearedIndexes { .. }
+            | Command::DerivedWrite { .. }
+            | Command::EmbedBackfill { .. } => None,
             _ => {
                 self.reply(id, Err(RangeError::Unsatisfiable));
                 return id;

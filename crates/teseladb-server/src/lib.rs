@@ -48,12 +48,15 @@ pub mod dev;
 pub mod diag;
 pub mod diagnostic_capture;
 pub mod embed_catalog;
+pub mod embed_driver;
 pub mod embed_leader;
 pub mod embed_metrics;
 pub mod embed_models;
 pub mod embed_outbound;
+pub mod embed_provider;
 pub mod embed_providers;
 pub mod embed_query;
+pub mod embed_ranges;
 pub mod engine_jobs;
 pub mod enroll;
 pub mod fold_pool;
@@ -700,8 +703,18 @@ pub fn start(
     let mut cfg = node_config(o);
     // The cache of embedded queries of each core (026 FR-040).
     embed_query::set_capacity(o.embed.query_cache_bytes_per_core);
+    // The networks and the mode of the connections to the embedding providers (026 FR-063).
+    match embed_outbound::allowed_networks(&o.embed.provider_allowed_networks) {
+        Ok(allowed) => embed_provider::configure(allowed, o.tls.fips_mode),
+        Err(e) => {
+            let _ = writeln!(err, "teseladb: {e}");
+            return 1;
+        }
+    }
     // The memory a document's embedding job keeps from one text to the next (026 FR-028, FR-049).
     search_builder::set_job_memory(o.embed.job_memory_bytes);
+    // How long an error of a provider's whole index repeats before the index turns FAILED (026 FR-069).
+    embed_driver::set_fail_after(o.embed.provider_fail_after);
     let steps = log.clone();
     cfg.startup_log = node::StartupLog::new(move |msg, fields| steps.info(msg, fields));
     if o.insecure {

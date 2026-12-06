@@ -12,6 +12,7 @@ use crate::driver::{Node, PlanStats};
 use crate::error::Invariant;
 use crate::expand::Expand;
 use crate::filter::Filter;
+use crate::hold::{HoldRows, rows_per_statement};
 use crate::join::{HashJoin, NestedLoopJoin};
 use crate::limit::Limit;
 use crate::operator::Operator;
@@ -156,6 +157,20 @@ impl PhysicalPlan {
                 SqlError::Internal(format!("{} lacks its input {index}", self.op.name()))
             })
         };
+        // An expression that calls a function with a limit of rows a statement gets its rows whole, or none
+        // (026 FR-056).
+        let held = match &self.op {
+            OperatorSpec::Filter { predicate } => rows_per_statement([predicate])?,
+            OperatorSpec::Projection { exprs } => rows_per_statement(exprs.iter().map(|(e, _)| e))?,
+            _ => None,
+        };
+        if let Some(limit) = held
+            && children.len() == 1
+        {
+            let child = children.remove(0);
+            let schema = child.op().schema();
+            children.push(Node::new(Box::new(HoldRows::new(schema, limit)), vec![child]));
+        }
         let op: Box<dyn Operator> = match &self.op {
             OperatorSpec::Scan(spec) => {
                 let reader = Node::leaf(scans.scan(spec)?);

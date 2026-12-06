@@ -264,6 +264,17 @@ impl Lsm {
         self.push_ingest(files, vec![(start.to_vec(), end.to_vec())], None)
     }
 
+    /// As [`Lsm::ingest`], into several `intervals` at once: each file stays inside one of them.
+    /// A restore ingests a range's data and the derived writes of its documents this way (026
+    /// FR-018).
+    pub fn ingest_intervals(
+        &mut self,
+        files: Vec<FileRef>,
+        intervals: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> u64 {
+        self.push_ingest(files, intervals, None)
+    }
+
     /// Ingests a range's snapshot (005 FR-012): `files` into `intervals` (its local keys and its
     /// data), with `flushed.1` as the flushed index of range `flushed.0`, in one manifest edit.
     /// The outcome arrives in [`Completions::ingested`](super::Completions::ingested).

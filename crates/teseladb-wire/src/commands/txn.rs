@@ -2031,6 +2031,19 @@ impl Backend for TxnBackend<'_> {
         self.inner.embed_documents(tenant, pins, apply)
     }
 
+    fn derived_vectors(
+        &mut self,
+        span: (&[u8], &[u8]),
+        index: u64,
+        wanted: &[(Vec<u8>, teseladb_hlc::Hlc)],
+    ) -> Result<Vec<teseladb_search::vector_indexer::DerivedVectors>, CommandError> {
+        self.inner.derived_vectors(span, index, wanted)
+    }
+
+    fn passage_cap(&mut self, tenant: u32) -> Option<u64> {
+        self.inner.passage_cap(tenant)
+    }
+
     fn voters(&mut self, start: &[u8], end: &[u8]) -> Result<usize, CommandError> {
         self.inner.voters(start, end)
     }

@@ -8,6 +8,7 @@
 mod across;
 pub mod archive;
 mod barrier;
+mod embed;
 mod intent_wait;
 mod leader_first;
 mod linearizable;
@@ -2521,8 +2522,21 @@ impl Backend for ServerBackend {
                 crate::tenant_limits::embed_refusal(&name, rate)
             })
         };
-        let embedded =
-            crate::embed_query::embed(ask, || self.embed_models().map(|v| v.models), admit)?;
+        let embedded = if crate::embed_query::is_provided(ask) {
+            // A model of the tenant's provider: its configuration names the key of the cache (FR-072).
+            let view = self.embed_models()?;
+            let rings = self.h.routes.provider_keys();
+            let provider = view.providers.with_model(tenant, ask.field.catalog_name());
+            if let Some(config) = provider {
+                crate::embed_providers::take_for(self, rings.as_ref(), config)?;
+            }
+            let keys = rings.as_ref().map(|r| &r.keys);
+            crate::embed_query::embed_provided(ask, provider, admit, |p, text| {
+                crate::embed_provider::query(keys, p, text)
+            })?
+        } else {
+            crate::embed_query::embed(ask, || self.embed_models().map(|v| v.models), admit)?
+        };
         if rate > 0 && !embedded.cache_hit {
             let tokens = crate::embed_query::tokens_of(ask);
             let limiter = self.routes().limiter();
@@ -2554,6 +2568,23 @@ impl Backend for ServerBackend {
             _ => None,
         };
         crate::search_builder::with_embedder(budget, pins, apply)
+    }
+
+    fn derived_vectors(
+        &mut self,
+        span: (&[u8], &[u8]),
+        index: u64,
+        wanted: &[(Vec<u8>, Hlc)],
+    ) -> Result<Vec<teseladb_search::vector_indexer::DerivedVectors>, CommandError> {
+        // Read back by version from the leaders of the documents' ranges (026 FR-065).
+        let rows = self.derived_rows(span, index, 0, wanted)?;
+        Ok(rows.into_iter().filter_map(crate::embed_driver::vectors_of).collect())
+    }
+
+    fn passage_cap(&mut self, tenant: u32) -> Option<u64> {
+        let cap =
+            self.routes().tenants().get(&tenant).map_or(0, |s| s.limits.max_passages_per_index);
+        (cap > 0).then_some(cap)
     }
 
     fn embed_models(
@@ -3107,6 +3138,16 @@ impl Backend for ServerBackend {
         let (h, seed, max_until) = (self.h.clone(), self.random(), self.max_until);
         let caller = crate::sql_embed::Caller { tenant, database: database.to_owned(), privileges };
         let account = crate::sql_embed::TenantAccount::new(self.routes().clone(), tenant);
+        let (h2, seed2) = (h.clone(), seed.wrapping_add(1));
+        // The tenant's providers, for a provider's model: a backend of their own, made at the first one.
+        let providers = crate::sql_embed::NodeProviders::new(
+            tenant,
+            Box::new(move || {
+                let mut b = ServerBackend::new(h2.clone(), seed2);
+                b.max_until = max_until;
+                b
+            }),
+        );
         Some(Box::new(crate::sql_embed::NodeEmbedder::new(
             Box::new(move || {
                 let mut catalog = ServerBackend::new(h.clone(), seed);
@@ -3117,6 +3158,7 @@ impl Backend for ServerBackend {
             }),
             Box::new(account),
             caller,
+            Box::new(providers),
         )))
     }
 

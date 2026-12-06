@@ -7,6 +7,7 @@
 //! fake that answers the client's requests in this process: no network, no key.
 
 use teseladb_embed::derived::{Content, Reason, digest};
+use teseladb_embed::provider::TextResult;
 use teseladb_embed::provider::{
     ApiShape, BatchLimits, ClientConfig, Job, Mode, Outcome, Reply, Request, Step,
 };
@@ -14,7 +15,7 @@ use teseladb_embed::queue::{Offer, QueueId};
 use teseladb_keys::Hlc;
 use teseladb_range::sm::{Delivered, Delivery};
 use teseladb_search::vector_indexer::DerivedContent;
-use teseladb_server::embed_leader::{Committed, EmbedLeader, Shape, vectors_of};
+use teseladb_server::embed_leader::{Committed, EmbedLeader, FieldText, Shape, vectors_of};
 
 const DIMS: u32 = 4;
 const ID: QueueId = QueueId { index: 70, range: 7 };
@@ -120,10 +121,30 @@ fn committed(document: u8, version: u64, text: &str) -> Committed {
     Committed {
         document: vec![document],
         version: v(version),
-        text: text.to_owned(),
+        fields: vec![FieldText::whole(text)],
         successor: None,
         next: 0,
+        retired: 0,
     }
+}
+
+/// 026 T172 (FR-066, «Bytes retirados»): a deletion, or a version without text in the index's
+/// fields, gets a «no vector» order of reason 5 without a request, with the bytes of the derived
+/// writes it makes stale; the first order of a version with vectors carries its own.
+#[test]
+fn a_deletion_gets_a_reason_5_order_and_every_first_order_carries_the_retired_bytes() {
+    let mut leader = EmbedLeader::new(CAP);
+    let gone = Committed { fields: vec![], retired: 120, ..committed(1, 20, "") };
+    let new = Committed { retired: 64, ..committed(2, 21, "gato") };
+    leader.assume(ID, SHAPE, v(9), v(0), [gone, new]);
+    let batch = leader.next_batch(ID, 16);
+    assert_eq!(batch.texts(), vec!["gato"], "nothing is asked for the deletion");
+    assert_eq!(batch.settled.len(), 1);
+    assert_eq!(batch.settled[0].content, Content::NoVector(Reason::Deleted));
+    assert_eq!(batch.settled[0].retired, 120);
+    let (outcome, _) = embed(batch.texts());
+    let orders = leader.orders(ID, &batch, &outcome).unwrap();
+    assert_eq!(orders[0].retired, 64);
 }
 
 #[test]
@@ -220,12 +241,81 @@ fn losing_the_leadership_drops_what_was_in_flight() {
     assert_eq!(leader.next_batch(ID, 16).texts(), vec!["gato"]);
 }
 
+/// `derived-writes.md`, «Espacio de claves»: the passages of a version go field by field in the
+/// order the definition names them, each passage a text of the request, with ordinals across the
+/// fields and its bytes within its own field's value; a field without text takes none.
+#[test]
+fn the_passages_of_each_field_go_in_definition_order_with_ordinals_across_them() {
+    let mut leader = EmbedLeader::new(CAP);
+    let title = FieldText { text: "uno dos".to_owned(), cuts: vec![(0, 3), (4, 7)] };
+    let fields = vec![title, FieldText::whole(""), FieldText::whole("tres")];
+    let both = Committed { fields, ..committed(1, 10, "") };
+    leader.assume(ID, SHAPE, v(9), v(0), [both]);
+    let batch = leader.next_batch(ID, 16);
+    assert_eq!(batch.texts(), vec!["uno", "dos", "tres"]);
+    let (outcome, _) = embed(batch.texts());
+    let orders = leader.orders(ID, &batch, &outcome).unwrap();
+    assert_eq!(orders.len(), 1);
+    let Content::Passages(p) = &orders[0].content else { panic!("{:?}", orders[0].content) };
+    let got: Vec<(u32, u32, u32)> = p.iter().map(|p| (p.ordinal, p.start, p.end)).collect();
+    assert_eq!(got, vec![(0, 0, 3), (1, 4, 7), (2, 0, 4)]);
+    assert_eq!(p[2].vector, vector_of("tres"));
+}
+
+/// A version with more than 1 MiB of passages goes in several orders, the first with the retired
+/// bytes and the last marked so.
+#[test]
+fn a_version_over_one_mib_of_passages_goes_in_several_orders() {
+    let mut leader = EmbedLeader::new(CAP * 8);
+    let n: u32 = 50_000;
+    let text = "a".repeat(n as usize);
+    let cuts: Vec<(u32, u32)> = (0..n).map(|i| (i, i + 1)).collect();
+    let big =
+        Committed { fields: vec![FieldText { text, cuts }], retired: 9, ..committed(1, 10, "") };
+    leader.assume(ID, SHAPE, v(9), v(0), [big]);
+    let batch = leader.next_batch(ID, 1);
+    assert_eq!(batch.texts().len(), n as usize);
+    let results = (0..n).map(|_| TextResult::Vector(vector_of("a"))).collect();
+    let outcome = Outcome::Embedded { results, tokens: u64::from(n) };
+    let orders = leader.orders(ID, &batch, &outcome).unwrap();
+    assert!(orders.len() > 1, "{} orders", orders.len());
+    assert_eq!(orders[0].retired, 9);
+    assert!(orders[1..].iter().all(|w| w.retired == 0));
+    assert!(orders.last().unwrap().last);
+    assert!(orders[..orders.len() - 1].iter().all(|w| !w.last));
+    let total: usize = orders
+        .iter()
+        .map(|w| match &w.content {
+            Content::Passages(p) => p.len(),
+            other => panic!("{other:?}"),
+        })
+        .sum();
+    assert_eq!(total, n as usize);
+}
+
+/// `derived-writes.md`, «Líder»: a text the encoder fails with is embedded again, before the
+/// versions after it; if it fails again the leader proposes «no vector» for its version.
+#[test]
+fn an_encoder_failure_is_tried_again_and_then_gives_no_vector() {
+    let mut leader = EmbedLeader::new(CAP);
+    let first = Committed { retired: 7, ..committed(1, 10, "gato") };
+    leader.assume(ID, SHAPE, v(9), v(0), [first, committed(2, 11, "perro")]);
+    let batch = leader.next_batch(ID, 1);
+    assert_eq!(batch.texts(), vec!["gato"]);
+    assert_eq!(leader.encoder_failed(ID, &batch.requests[0]), None, "tried again first");
+    assert_eq!(leader.next_batch(ID, 1).texts(), vec!["gato"], "before the versions after it");
+    let again = leader.encoder_failed(ID, &batch.requests[0]).expect("no vector the second time");
+    assert_eq!(again.content, Content::NoVector(Reason::EncoderFailed));
+    assert_eq!((again.header.version, again.retired), (v(10), 7));
+    assert_eq!(leader.next_batch(ID, 1).texts(), vec!["perro"]);
+}
+
 #[test]
 fn a_version_halfway_proposes_only_the_chunks_that_are_missing() {
     let mut leader = EmbedLeader::new(CAP);
     // The first chunk of version 10 applied: the leader proposes from ordinal 1 on, which a
     // version of one passage does not have, so it proposes nothing but the last chunk's mark.
-    let halfway = Committed { next: 1, ..committed(1, 10, "gato") };
+    let halfway = Committed { next: 1, retired: 50, ..committed(1, 10, "gato") };
     leader.assume(ID, SHAPE, v(9), v(0), [halfway]);
     let batch = leader.next_batch(ID, 16);
     let (outcome, _) = embed(batch.texts());
@@ -234,6 +324,7 @@ fn a_version_halfway_proposes_only_the_chunks_that_are_missing() {
     assert!(orders[0].last);
     assert_eq!(orders[0].first, 1);
     assert_eq!(orders[0].content, Content::Passages(vec![]));
+    assert_eq!(orders[0].retired, 0, "the first chunk carried the retired bytes");
 }
 
 #[test]
