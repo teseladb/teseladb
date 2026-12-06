@@ -223,7 +223,8 @@ fn the_last_portion_checks_the_whole_file() {
     let mut m = node(&f);
     let cases = [
         (file(4), Err("tensor vocabulary is missing".to_owned()), "vocabulary"),
-        (file(5), Ok(entry("acme/m", &file(5), "Proprietary")), "licence"),
+        // A model of the user's own takes any licence it declares (026 FR-091), but not none.
+        (file(5), Ok(entry("acme/m", &file(5), "")), "licence"),
         (file(6), Ok(entry("acme/other", &file(6), "MIT")), "acme/other"),
         (file(7), Ok(ModelEntry { memory_bytes: 1, ..entry("acme/m", &file(7), "MIT") }), "memory"),
         (

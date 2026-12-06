@@ -6,49 +6,55 @@
 // Each test binary that includes this module uses only part of it.
 #![allow(dead_code)]
 
-use teseladb_embed::import::{ImportOptions, ImportTokenizer, import_onnx};
-use teseladb_embed::weights::descriptor::{Kind, TokenizerKind};
+use teseladb_embed::convert::tokenizer::Cap;
+use teseladb_embed::import::{ImportOptions, TokenizerConfig, import_onnx};
+use teseladb_embed::weights::descriptor::Kind;
 
 use crate::onnx::{self, D, FLOAT, INT64, attr_int, floats, ints, node, value};
 
-/// Tokens of the vocabulary of the test model.
+/// Tokens of the table of the test model, more than its tokenizer has.
 pub const VOCABULARY: i64 = 100;
 /// Width of its table, the dimensions of its vectors.
 pub const WIDTH: i64 = 4;
 /// The standard opset of the graph.
 const OPSET: i64 = 17;
 
-/// The importer's tokenizer for the tests: a start token, one token per byte of the text and an end token.
-pub struct ImportBytes;
+/// The start token of the tokenizer of the test models (`[CLS]`).
+pub const CLS: u32 = 2;
+/// Its end token, also between the two texts of a pair (`[SEP]`).
+pub const SEP: u32 = 3;
 
-impl ImportTokenizer for ImportBytes {
-    fn kind(&self) -> TokenizerKind {
-        TokenizerKind::WordPiece
-    }
+/// The `tokenizer.json` of the test models: a lowercase WordPiece tokenizer of thirteen pieces, `[CLS] A [SEP]` around
+/// a text and `[CLS] A [SEP] B [SEP]` around a pair, the second text of token type 1. The model file carries it whole.
+pub const TOKENIZER_JSON: &str = r###"{"version": "1.0",
+    "truncation": {"direction": "Right", "max_length": 128, "strategy": "LongestFirst", "stride": 0},
+    "padding": {"strategy": "BatchLongest", "direction": "Right", "pad_to_multiple_of": null, "pad_id": 0,
+        "pad_type_id": 0, "pad_token": "[PAD]"},
+    "added_tokens": [
+        {"id": 0, "content": "[PAD]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 1, "content": "[UNK]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 2, "content": "[CLS]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 3, "content": "[SEP]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+    "normalizer": {"type": "BertNormalizer", "clean_text": true, "handle_chinese_chars": true, "strip_accents": null,
+        "lowercase": true},
+    "pre_tokenizer": {"type": "BertPreTokenizer"},
+    "post_processor": {"type": "TemplateProcessing",
+        "single": [{"SpecialToken": {"id": "[CLS]", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}},
+            {"SpecialToken": {"id": "[SEP]", "type_id": 0}}],
+        "pair": [{"SpecialToken": {"id": "[CLS]", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}},
+            {"SpecialToken": {"id": "[SEP]", "type_id": 0}}, {"Sequence": {"id": "B", "type_id": 1}},
+            {"SpecialToken": {"id": "[SEP]", "type_id": 1}}],
+        "special_tokens": {"[CLS]": {"id": "[CLS]", "ids": [2], "tokens": ["[CLS]"]},
+            "[SEP]": {"id": "[SEP]", "ids": [3], "tokens": ["[SEP]"]}}},
+    "decoder": null,
+    "model": {"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "##",
+        "max_input_chars_per_word": 100,
+        "vocab": {"[PAD]": 0, "[UNK]": 1, "[CLS]": 2, "[SEP]": 3, "hola": 4, "mundo": 5, "##s": 6, "gato": 7,
+            "negro": 8, "perro": 9, "come": 10, "raton": 11, "##es": 12}}}"###;
 
-    fn version(&self) -> u32 {
-        1
-    }
-
-    fn vocabulary(&self) -> &[u8] {
-        b"test vocabulary"
-    }
-
-    fn vocabulary_size(&self) -> usize {
-        VOCABULARY as usize
-    }
-
-    fn padding_token(&self) -> u32 {
-        0
-    }
-
-    fn encode(&self, text: &str, max_tokens: usize) -> Vec<u32> {
-        let mut ids = vec![1];
-        ids.extend(text.bytes().map(|b| 4 + u32::from(b) % 90));
-        ids.push(2);
-        ids.truncate(max_tokens);
-        ids
-    }
+/// The tokenizer of the test models, read from [`TOKENIZER_JSON`].
+pub fn tokenizer() -> TokenizerConfig {
+    TokenizerConfig::from_json(TOKENIZER_JSON.as_bytes(), Cap::None).expect("the tokenizer")
 }
 
 /// The model file of `name` whose graph is one node: the rows of a table for the tokens (`Gather`). The attention mask
@@ -141,7 +147,7 @@ fn import_kind(name: &str, graph: &onnx::Graph, kind: Kind) -> Vec<u8> {
     let registry = teseladb_infer_ops::cpu_kernels().expect("the kernels of the binary");
     let options = ImportOptions::new(name, "Apache-2.0", kind);
     let model = onnx::model(&[("", OPSET)], graph, &[]);
-    import_onnx(&model, &teseladb_infer::onnx::NoExternalFiles, &ImportBytes, &options, &registry)
+    import_onnx(&model, &teseladb_infer::onnx::NoExternalFiles, &tokenizer(), &options, &registry)
         .expect("the import")
         .file
 }

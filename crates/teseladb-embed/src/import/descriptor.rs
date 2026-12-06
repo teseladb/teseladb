@@ -210,6 +210,7 @@ pub fn build_descriptor<'a>(options: &'a ImportOptions, p: &DescriptorParts<'a>)
     }
     architecture.push(uint(PARAM_OPERATOR_SET, u64::from(p.operator_set)));
     architecture.push(uint(PARAM_MEMORY_BYTES, p.memory_bytes));
+    architecture.extend(p.tokenizer.settings().parameters());
     Descriptor {
         name: &options.name,
         version: options.version,
@@ -261,12 +262,14 @@ pub fn weight_shapes(weights: &[Weight<'_>]) -> Vec<Vec<u64>> {
     weights.iter().map(|w| w.dims.iter().map(|&d| d as u64).collect()).collect()
 }
 
-/// The tensors of the model file: the weights of the graph in the order of their index, then the vocabulary.
+/// The tensors of the model file: the weights of the graph in the order of their index, the tensors of the
+/// tokenizer beside the vocabulary, then the vocabulary.
 #[must_use]
 pub fn tensors<'t>(
     weights: &'t [Weight<'_>],
     names: &'t [String],
     shapes: &'t [Vec<u64>],
+    tokenizer: Vec<TensorData<'t>>,
     vocabulary: &'t [u8],
     vocabulary_shape: &'t [u64],
 ) -> Vec<TensorData<'t>> {
@@ -281,6 +284,7 @@ pub fn tensors<'t>(
             bytes: &w.data,
         })
         .collect();
+    out.extend(tokenizer);
     out.push(TensorData {
         name: TENSOR_VOCABULARY,
         dtype: DType::U8,

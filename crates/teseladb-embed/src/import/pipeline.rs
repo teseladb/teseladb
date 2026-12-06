@@ -103,6 +103,11 @@ pub fn import_onnx<'a>(
 ) -> Result<Imported, ImportError> {
     let mut steps = Vec::new();
     let mut warnings = Vec::new();
+    if options.dimensions.is_some() {
+        warnings.push(
+            "the dimensions cut only the table of a static model; a graph keeps its output".into(),
+        );
+    }
     let read = onnx::read_model(bytes, &Limits::default(), files)
         .map_err(|e| ImportError::Read(e.into()))?;
     steps.push(Step::Read);
@@ -182,7 +187,8 @@ pub fn import_onnx<'a>(
             origin: &origin,
         },
     );
-    let table = tensors(&weights, &names, &shapes, vocabulary, &vocabulary_shape);
+    let table =
+        tensors(&weights, &names, &shapes, tokenizer.tensors(), vocabulary, &vocabulary_shape);
     let file = write_model(&descriptor, &section, &table).map_err(ImportError::Write)?;
     let inputs = iface.inputs();
     let check = ModelInterface {

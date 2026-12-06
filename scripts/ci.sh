@@ -80,6 +80,9 @@ gate "2. collation tables match their generator (D-043)" cargo run -q --offline 
 gate "2. Unicode data of the embedding tokenizers (026)" scripts/fetch-pinned.sh scripts/unicode-embed.sha256
 gate "2. tokenizer tables match their generator (026 T064)" \
   cargo run -q --offline -p teseladb-unicodegen -- embed --check
+gate "2. originals of the embedding models (026)" scripts/fetch-pinned.sh scripts/embed-weights.sha256
+gate "2. closed list and default model match their generator (026 T060)" \
+  cargo run -q --offline -p teseladb-embedgen -- --check
 gate "2. IANA time zone database 2024a (D-169)" scripts/fetch-pinned.sh scripts/tzdata.sha256
 gate "2. time zone tables match their generator (D-169)" \
   cargo run -q --offline -p teseladb-tzgen -- .tools/tzdata/tzdata2024a.tar.gz --check

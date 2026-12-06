@@ -8,6 +8,10 @@
 # and scripts/fetch-pinned.sh says so and skips it.
 # local the embedding tests compute these digests (crates/teseladb-embed/tests/vectors.rs, tokenizer_reference.rs)
 2c1cc1fbdf3c486074ac66097f99f68e27385c980bd9207e6be2259850bc93cb crates/teseladb-embed/tests/data/tokenizer_ids.bin
+# graph_tokenizer_ids.bin holds the ids, with the special tokens and cut to the model's maximum length, that the
+# reference gives the same 20,000 texts with each tokenizer of the level-2 models (026 T310); it is written by
+# embed/differential/tokenizer/graph_diff.py --ids-out of the compatibility repository.
+159b72ccce134d24807d97981ccf70f90ff39f55012c3002f6c4fee8f7e138c6 crates/teseladb-embed/tests/data/graph_tokenizer_ids.bin
 # The vectors of the first 3 seeded texts (the ones Miri runs) and of the first 5,000, per tokenizer.
 433da5c64447875252d6e92118141c222eff6418a74bbd19875b9158a8524b3f vectors/unigram-capped/3
 348c2286dea17936fa60e04c5431dbce23be69049a98b6a5965225d3f80e821e vectors/wordpiece-capped/3

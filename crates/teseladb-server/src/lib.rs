@@ -13,6 +13,7 @@ pub const USER_AGENT: &str = "teseladb";
 pub mod admin;
 pub mod admin_apikeys;
 pub mod admin_http;
+pub mod admin_model_import;
 pub mod admin_models;
 pub mod admin_providers;
 pub mod admin_tenant_state;

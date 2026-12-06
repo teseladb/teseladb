@@ -11,7 +11,8 @@
 //!
 //! A static model gives embeddings pooled by the mean, so another kind or pooling is refused, and so are the limits of
 //! `contracts/model-catalog.md` that the importer of graphs also checks: the dimensions, the vocabulary and the
-//! maximum length. The table becomes int8 with the default scale ([`quantize`]); every token weighs the same. The
+//! maximum length. The table keeps the first columns the options give (all without them) and becomes int8 with the
+//! default scale of those columns ([`quantize`]); every token weighs the same. The
 //! file written is read back as the node reads a static model before it is handed out, and the memory it declares is
 //! its length.
 
@@ -20,7 +21,7 @@ use teseladb_json::Value;
 use super::pipeline::origin_of;
 use super::{ImportError, ImportOptions, Imported, Quantize, Step, TokenizerConfig};
 use crate::convert::static_table::{FloatTable, find_table, quantize, token_weights};
-use crate::convert::tokenizer::Cap;
+use crate::convert::tokenizer::{Cap, ConvertedTokenizer, TokenizerJsonError};
 use crate::executor::{
     PARAM_SCALE, STATIC_MAX_TOKENS, STATIC_MAX_VOCABULARY, STATIC_NAME, TENSOR_EMBEDDINGS,
     TENSOR_TOKEN_WEIGHTS,
@@ -98,7 +99,7 @@ pub fn import_static(
     let cap = config.map_or(Cap::None, |c| c.cap);
     let tokenizer =
         TokenizerConfig::from_json(sources.tokenizer, cap).map_err(ImportError::Tokenizer)?;
-    let converted = tokenizer.converted();
+    let converted = static_part(&tokenizer)?;
     let weights = SafeTensors::parse(sources.weights).map_err(ImportError::Weights)?;
     let tensor = find_table(&weights, None).map_err(ImportError::Table)?;
     let shape = tensor.shape().dims();
@@ -137,7 +138,8 @@ pub fn import_static(
             converted.pieces()
         )));
     }
-    let quantized = quantize(&table, table.columns(), None).map_err(ImportError::Table)?;
+    let dimensions = options.dimensions.map_or(table.columns(), |d| d as usize);
+    let quantized = quantize(&table, dimensions, None).map_err(ImportError::Table)?;
     let weights = token_weights(None, table.rows()).map_err(ImportError::Table)?;
     let normalize = config.and_then(|c| c.normalize).unwrap_or(options.normalize);
     let file = write_static(
@@ -146,7 +148,7 @@ pub fn import_static(
         &StaticTensors {
             rows: quantized.rows(),
             scale: quantized.scale(),
-            dimensions: table.columns(),
+            dimensions,
             weights: &weights,
             normalize,
             origin: &origin_of(sources.weights),
@@ -203,13 +205,22 @@ struct StaticTensors<'a> {
     origin: &'a str,
 }
 
+/// The WordPiece or Unigram tokenizer of a static model: a BPE one, which only graph models run, is refused.
+fn static_part(tokenizer: &TokenizerConfig) -> Result<&ConvertedTokenizer, ImportError> {
+    tokenizer.converted().ok_or_else(|| {
+        ImportError::Tokenizer(TokenizerJsonError::Unsupported(
+            "the model BPE in a static model".to_owned(),
+        ))
+    })
+}
+
 /// Writes the model file: the table, the token weights and the tokenizer's tensors, in that order.
 fn write_static(
     options: &ImportOptions,
     tokenizer: &TokenizerConfig,
     t: &StaticTensors<'_>,
 ) -> Result<Vec<u8>, ImportError> {
-    let converted = tokenizer.converted();
+    let converted = static_part(tokenizer)?;
     let settings = converted.settings();
     let mut architecture = vec![Parameter { key: PARAM_SCALE, value: ParamValue::Float(t.scale) }];
     architecture.extend(settings.parameters());

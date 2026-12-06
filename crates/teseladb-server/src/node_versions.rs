@@ -371,11 +371,12 @@ pub fn fcv_limit(sm: &Group0Sm) -> Option<String> {
 }
 
 /// The tokenizers this binary runs, as the model file's algorithm code with the version of its implementation (026
-/// FR-017, FR-019): those of `teseladb-embed` (WordPiece and Unigram). A node lacking the pair an index pins does not
-/// join the cluster (`EmbeddingModelsLacking`), and a model is pinned only with the pair of its descriptor.
-pub const TOKENIZERS: [(u8, u32); 2] = [
+/// FR-017, FR-019): those of `teseladb-embed` (WordPiece, Unigram and BPE). A node lacking the pair an index pins does
+/// not join the cluster (`EmbeddingModelsLacking`), and a model is pinned only with the pair of its descriptor.
+pub const TOKENIZERS: [(u8, u32); 3] = [
     (TokenizerKind::WordPiece.code(), teseladb_embed::tokenizer::WORDPIECE_VERSION),
     (TokenizerKind::Unigram.code(), teseladb_embed::tokenizer::UNIGRAM_VERSION),
+    (TokenizerKind::Bpe.code(), teseladb_embed::tokenizer::BPE_VERSION),
 ];
 
 /// The chunker versions this binary runs (026 FR-017, FR-022): the one of `teseladb-embed`, which an index created on
@@ -814,9 +815,16 @@ mod tests {
         let implemented: Vec<(u8, u32)> =
             teseladb_embed::tokenizer::IMPLEMENTED.iter().map(|(k, v)| (k.code(), *v)).collect();
         assert_eq!(TOKENIZERS.to_vec(), implemented);
-        let codes: Vec<u8> = TOKENIZERS.iter().map(|t| t.0).collect();
-        assert_eq!(codes, [TokenizerKind::WordPiece.code(), TokenizerKind::Unigram.code()]);
-        assert!(!codes.contains(&TokenizerKind::Bpe.code()), "no level-1 model uses BPE");
+        let codes: Vec<u8> = implemented.iter().map(|t| t.0).collect();
+        assert_eq!(
+            codes,
+            [
+                TokenizerKind::WordPiece.code(),
+                TokenizerKind::Unigram.code(),
+                TokenizerKind::Bpe.code()
+            ],
+            "BPE, which graph models run, is announced with the two of the static models"
+        );
 
         let node = inference(&[], 1 << 30);
         let pin = |tokenizer: TokenizerKind, version: u32| {
