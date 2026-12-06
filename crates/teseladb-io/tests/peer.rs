@@ -202,6 +202,9 @@ fn every_kind_round_trips() {
     // The frames of the native SQL (025 FR-046); their own round trips are in the server's
     // `tests/sql_frames.rs`.
     kinds.extend(teseladb_io::peer::SQL_FRAGMENT_KIND..=teseladb_io::peer::SQL_END_KIND);
+    // The frames of embedding on another node (026 FR-083); their cases are in the server's
+    // `tests/embed_remote.rs` and their round trips in `peer/infer.rs`.
+    kinds.insert(teseladb_io::peer::INFER_KIND);
     // Every other kind is rejected as unknown: the decoder knows exactly these.
     for kind in 0..=u8::MAX {
         let unknown = decode_frame(&[4, 0, 0, 0, kind]) == Err(FrameError::UnknownKind(kind));

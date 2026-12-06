@@ -1239,6 +1239,11 @@ impl NodeLogic {
         routes.publish_sql_frames(sql_frames);
         routes.publish_spanned_counts(sql_frames);
         routes.publish_stage_chains(crate::node_versions::stage_chains(sm));
+        // The nodes that embed for this node's leaders and coordinators (026 FR-083).
+        crate::embed_remote::publish(crate::node_versions::inference_view(
+            sm,
+            self.me.as_ref().map(|m| m.0),
+        ));
         // `ClearedIndexes` is of the latest format of the archive's commands.
         let cleared = teseladb_range::command::Command::ClearedIndexes {
             start: Vec::new(),
@@ -2565,6 +2570,9 @@ impl CoreLogic for NodeLogic {
         // The native SQL's frames go to their statement's endpoints, on whichever shard they run (025 FR-046).
         let msg = match msg {
             PeerMsg::Sql(frame) => return crate::sql_exchange::deliver(from, frame),
+            // Embedding on another node (026 FR-083): the requests go to the inference threads, the answers to the
+            // request that waits for them.
+            PeerMsg::Infer(frame) => return crate::embed_remote::deliver(from, frame),
             other => other,
         };
         let msg = match &self.me {

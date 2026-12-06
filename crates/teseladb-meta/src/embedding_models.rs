@@ -148,6 +148,15 @@ impl ModelEntry {
     }
 }
 
+/// The tag of a node that embeds for the leaders of other nodes (FR-083).
+pub const INFERENCE_TAG: (&str, &str) = ("workload", "inference");
+
+/// Whether `tags` (a node's, sorted by name) carry [`INFERENCE_TAG`].
+#[must_use]
+pub fn tagged_for_inference(tags: &[(String, String)]) -> bool {
+    tags.iter().any(|(k, v)| k == INFERENCE_TAG.0 && v == INFERENCE_TAG.1)
+}
+
 /// The name and version of a model.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ModelKey {
@@ -418,6 +427,19 @@ impl EmbeddingModels {
             Some(i) => ready.all(|e| i.has_copy(e)),
             None => ready.next().is_none(),
         }
+    }
+
+    /// Whether `node` embeds with the model of file `sha256` for the leaders of other nodes (FR-083): it runs
+    /// inference threads and has the model, in its binary or as a whole copy, and the model is `READY` in the catalog.
+    /// The tag [`INFERENCE_TAG`] and the protocol of the node are the caller's to check.
+    #[must_use]
+    pub fn serves(&self, node: NodeId, sha256: &[u8; 32]) -> bool {
+        let Some(i) = self.nodes.get(&node).filter(|i| i.inference_threads > 0) else {
+            return false;
+        };
+        self.models
+            .values()
+            .any(|e| &e.sha256 == sha256 && e.state == ModelState::Ready && i.has(e))
     }
 
     /// The nodes of `live` that lack the model `key` (`missingOn` of `listEmbeddingModels`).

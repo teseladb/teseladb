@@ -96,7 +96,7 @@ impl Cancellation for Slot {
 }
 
 /// A deadline on the monotonic clock.
-struct Until(Instant);
+pub(crate) struct Until(pub(crate) Instant);
 
 impl Deadline for Until {
     fn expired(&self) -> bool {
@@ -104,12 +104,26 @@ impl Deadline for Until {
     }
 }
 
-/// The vectors of `texts` with the model of `ask`, from this node's inference threads.
+/// The vectors of `texts` with the model of `ask`: from this node's inference threads when it runs them and holds the
+/// model prepared, otherwise from a node tagged `workload=inference` ([`crate::embed_remote`], FR-083, FR-085), which
+/// turns back to this node's threads when no such node answers.
 ///
 /// # Errors
 ///
 /// [`InferError`].
 pub fn embed(ask: &InferAsk<'_>, texts: Vec<String>) -> Result<Vec<TextOutput>, InferError> {
+    if inference_pool::node_pool().is_some() && embed_prepare::prepared(&ask.sha256).is_some() {
+        return embed_here(ask, texts);
+    }
+    crate::embed_remote::embed_elsewhere(ask, texts)
+}
+
+/// The vectors of `texts` with the model of `ask`, from this node's inference threads.
+///
+/// # Errors
+///
+/// [`InferError`].
+pub fn embed_here(ask: &InferAsk<'_>, texts: Vec<String>) -> Result<Vec<TextOutput>, InferError> {
     let Some(pool) = inference_pool::node_pool() else {
         return Err(InferError::Unavailable(unavailable(&format!(
             "embedding model {} needs inference threads, which this node does not run",
@@ -177,7 +191,7 @@ fn job(
 
 /// Runs the encoder of `prepared` over `texts` on the thread of `run`: the outputs, or why the whole job failed, and
 /// the failure the pool counts.
-fn run_texts(
+pub(crate) fn run_texts(
     prepared: &PreparedGraph,
     run: &mut JobRun<'_>,
     texts: &[String],
