@@ -32,6 +32,8 @@ const SIGN_FLIP: u8 = 0x80;
 const SEVEN_BITS: i8 = 64;
 /// The number of inputs of a Q or DQ node with a zero point.
 const INPUTS_WITH_ZERO_POINT: usize = 3;
+/// The number of inputs of a DQ node whose zero point is left out.
+const INPUTS_WITHOUT_ZERO_POINT: usize = 2;
 
 /// The constant `i8` weight a value is, by its index in the table.
 fn constant_i8(graph: &Editor, weights: &[Weight<'_>], value: Option<u32>) -> Option<u32> {
@@ -46,17 +48,26 @@ fn qdq_s8_to_u8(graph: &mut Editor, weights: &mut Vec<Weight<'_>>, q: usize, dq:
         return false;
     };
     if q_node.inputs.len() != INPUTS_WITH_ZERO_POINT
-        || dq_node.inputs.len() != INPUTS_WITH_ZERO_POINT
+        || !(INPUTS_WITHOUT_ZERO_POINT..=INPUTS_WITH_ZERO_POINT).contains(&dq_node.inputs.len())
     {
         return false;
     }
-    let q_zp = constant_i8(graph, weights, q_node.inputs[ZERO_POINT_ID]);
-    let dq_zp = constant_i8(graph, weights, dq_node.inputs[ZERO_POINT_ID]);
-    let (Some(q_zp), Some(dq_zp)) = (q_zp, dq_zp) else { return false };
     let single = |t: u32| {
         weights.get(t as usize).filter(|w| w.data.len() == 1).map(|w| w.data[0] ^ SIGN_FLIP)
     };
-    let (Some(q_value), Some(dq_value)) = (single(q_zp), single(dq_zp)) else { return false };
+    let Some(q_zp) = constant_i8(graph, weights, q_node.inputs[ZERO_POINT_ID]) else {
+        return false;
+    };
+    let Some(q_value) = single(q_zp) else { return false };
+    // A DQ without a zero point, left out or empty, reads 0: 128 once raised.
+    let dq_value = match dq_node.inputs.get(ZERO_POINT_ID).copied().flatten() {
+        Some(value) => {
+            let Some(dq_zp) = constant_i8(graph, weights, Some(value)) else { return false };
+            let Some(dq_value) = single(dq_zp) else { return false };
+            dq_value
+        }
+        None => SIGN_FLIP,
+    };
     if q_value != dq_value {
         return false;
     }
@@ -77,6 +88,7 @@ fn qdq_s8_to_u8(graph: &mut Editor, weights: &mut Vec<Weight<'_>>, q: usize, dq:
     }
     if let Some(node) = graph.node_mut(dq) {
         node.inputs[INPUT_ID] = Some(output);
+        node.inputs.resize(INPUTS_WITH_ZERO_POINT, None);
         node.inputs[ZERO_POINT_ID] = Some(zp);
     }
     true
