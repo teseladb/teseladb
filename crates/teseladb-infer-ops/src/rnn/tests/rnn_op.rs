@@ -59,6 +59,20 @@ fn memory_layout_transpose_rnn_output_cntk_to_executor(
     x_data_onnx
 }
 
+// RNNTest.RuntimeScalarInputRejected (fix between 1.29.0 and 1.31.1, 026 T338)
+#[test]
+fn runtime_scalar_input_rejected() {
+    let mut test = OpTester::with_opset("RNN", 14);
+    test.add_shape_to_tensor_data(false);
+    test.add_attribute_int("hidden_size", 1);
+    test.add_input::<f32>(&[], &[1.0]);
+    test.add_input::<f32>(&[1, 1, 1], &[1.0]);
+    test.add_input::<f32>(&[1, 1, 1], &[1.0]);
+    test.add_output::<f32>(&[1, 1, 1, 1], &[0.0]);
+    test.add_optional_output_edge::<f32>();
+    test.run_expect_failure("Input X must have 3 dimensions only");
+}
+
 // RNNTest.RNN_bidirectional_bias_initial_zigged_batch
 #[test]
 fn rnn_bidirectional_bias_initial_zigged_batch() {

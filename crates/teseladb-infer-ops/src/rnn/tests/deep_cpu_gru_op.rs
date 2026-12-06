@@ -8,6 +8,20 @@
 use crate::rnn::helpers::calculate_buffer_element_count;
 use crate::tests::support::{OpTester, dims};
 
+// GRUTest.RuntimeScalarInputRejected (fix between 1.29.0 and 1.31.1, 026 T338)
+#[test]
+fn runtime_scalar_input_rejected() {
+    let mut test = OpTester::with_opset("GRU", 14);
+    test.add_shape_to_tensor_data(false);
+    test.add_attribute_int("hidden_size", 1);
+    test.add_input::<f32>(&[], &[1.0]);
+    test.add_input::<f32>(&[1, 3, 1], &[1.0, 1.0, 1.0]);
+    test.add_input::<f32>(&[1, 3, 1], &[1.0, 1.0, 1.0]);
+    test.add_output::<f32>(&[1, 1, 1, 1], &[0.0]);
+    test.add_optional_output_edge::<f32>();
+    test.run_expect_failure("Input X must have 3 dimensions only");
+}
+
 // GRUTest.CalculateBufferElementCountThrowsOnOverflow
 #[test]
 fn calculate_buffer_element_count_throws_on_overflow() {
