@@ -58,6 +58,16 @@ impl GraphKernels {
         let own: usize = self.kernels.iter().map(|k| k.packed_bytes()).sum();
         own + self.subgraphs.iter().flatten().map(GraphKernels::packed_bytes).sum::<usize>()
     }
+
+    /// The buffers every kernel keeps after packing, added to `out`.
+    pub(crate) fn packed_buffers<'s>(&'s self, out: &mut Vec<&'s [u8]>) {
+        for kernel in &self.kernels {
+            kernel.packed_buffers(out);
+        }
+        for sub in self.subgraphs.iter().flatten() {
+            sub.packed_buffers(out);
+        }
+    }
 }
 
 /// The tensor of the table that value `value` of the innermost graph of `scopes` reads, if it reads a constant: a

@@ -391,13 +391,6 @@ fn finish<B: Backend + ?Sized>(
     if entry.name != rec.name {
         return Err(rejected(format!("the file is of model {}, not {}", entry.name, rec.name)));
     }
-    if !MODEL_LICENSES.contains(&entry.license.as_str()) {
-        return Err(rejected(format!(
-            "the licence {} is not one the closed list takes ({})",
-            entry.license,
-            MODEL_LICENSES.join(", ")
-        )));
-    }
     if entry.memory_bytes != rec.memory {
         return Err(rejected(format!(
             "the model declares {} bytes of memory and its first portion {}",
@@ -406,6 +399,23 @@ fn finish<B: Backend + ?Sized>(
     }
     let view = backend.embed_models()?;
     let source = check_name(&view, &rec.name, &rec.sha256)?;
+    // A model of the list carries one of the licences of its weights (constitution, principle V); one of the user's
+    // own, the licence whoever loads it declares (FR-091), which TeselaDB does not distribute.
+    match source {
+        ModelSource::Custom if entry.license.is_empty() => {
+            return Err(rejected("a model of your own needs the licence you declare for it"));
+        }
+        ModelSource::Loaded | ModelSource::Builtin
+            if !MODEL_LICENSES.contains(&entry.license.as_str()) =>
+        {
+            return Err(rejected(format!(
+                "the licence {} is not one the closed list takes ({})",
+                entry.license,
+                MODEL_LICENSES.join(", ")
+            )));
+        }
+        ModelSource::Custom | ModelSource::Loaded | ModelSource::Builtin => {}
+    }
     let entry = ModelEntry { source, state: ModelState::Registering, ..entry };
     match backend
         .embed_model_change(Group0Command::RegisterEmbeddingModel(Box::new(entry.clone())))?
@@ -476,8 +486,8 @@ fn list<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, CommandEr
             let i = view.models.nodes.get(n)?;
             Some(Value::Document(
                 Document::new()
-                    .with("_id", int64(n.0))
-                    .with("modelMemoryFreeBytes", int64(i.model_memory_free)),
+                    .with("nodeId", int64(n.0))
+                    .with("freeModelMemoryBytes", int64(i.model_memory_free)),
             ))
         })
         .collect();

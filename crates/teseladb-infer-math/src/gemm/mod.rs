@@ -493,6 +493,12 @@ impl PackedB {
         self.data.len() * size_of::<f32>()
     }
 
+    /// Its panels as bytes, [`PackedB::size_in_bytes`] of them.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        crate::plain::bytes_of(&self.data)
+    }
+
     /// The bytes an `op(B)` of `k × n` takes once packed, the same with every kernel: a panel is as wide as the widest
     /// register. `None` past the address space.
     #[must_use]

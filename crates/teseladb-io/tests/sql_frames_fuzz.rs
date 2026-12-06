@@ -6,6 +6,8 @@
 //! `TESELADB_FUZZ_SECS=<n>` runs `n` seconds with seeds that change every batch (`scripts/fuzz-sql-24h.sh`), and
 //! `TESELADB_FUZZ_SEED` replays one seed.
 
+#![cfg(target_os = "linux")]
+
 use std::time::{Duration, Instant};
 
 use teseladb_io::peer::{

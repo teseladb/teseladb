@@ -418,6 +418,47 @@ fn constant_folding_if_constant_inlining() {
     }
 }
 
+/// A branch that applies `op` to the value `x` of a graph around it.
+fn branch_of_x(name: &str, op: &str) -> Graph {
+    let mut sub = Builder::named(name);
+    sub.typed("x", ty(DataType::F32, &[1]));
+    sub.node_in("", 13, &format!("{name}_op"), op, &["x"], &["r"]);
+    sub.output("r");
+    sub.graph
+}
+
+/// An `If` of a constant condition inside the branch of another `If` folds even when the branch it takes reads a
+/// value of the main graph that the outer branch itself does not read (in the original, one of the inner `If`'s
+/// implicit inputs): the moved node reads it by name from the outer branch.
+#[test]
+fn constant_folding_if_constant_inlining_reads_a_value_of_a_scope_further_out() {
+    let mut b = Builder::named("main");
+    b.input("x", ty(DataType::F32, &[1]));
+    b.input("c", ty(DataType::Bool, &[1]));
+    b.weight("flag", DataType::Bool, &[1], vec![1]);
+    let outer = b.node_in("", 13, "outer", "If", &["c"], &["outer_out"]);
+    let mut then_branch = Builder::named("outer_then");
+    then_branch.typed("flag", ty(DataType::Bool, &[1]));
+    let inner = then_branch.node_in("", 13, "inner", "If", &["flag"], &["inner_out"]);
+    then_branch.attribute(inner, "then_branch", AttrValue::Graph(branch_of_x("inner_then", "Neg")));
+    then_branch.attribute(inner, "else_branch", AttrValue::Graph(branch_of_x("inner_else", "Abs")));
+    then_branch.output("inner_out");
+    b.attribute(outer, "then_branch", AttrValue::Graph(then_branch.graph));
+    b.attribute(outer, "else_branch", AttrValue::Graph(branch_of_x("outer_else", "Identity")));
+    b.output("outer_out");
+    let (mut g, mut w) = infer(b, 13);
+    fold(&registry(), &mut g, &mut w);
+
+    let outer = g.nodes.iter().find(|n| n.op_type == "If").expect("the outer If stays");
+    let Some(AttrValue::Graph(taken)) = outer.attribute("then_branch").map(|a| &a.value) else {
+        panic!("a then branch");
+    };
+    let ops: Vec<&str> = taken.nodes.iter().map(|n| n.op_type.as_str()).collect();
+    assert_eq!(ops, ["Neg"]);
+    assert_eq!(value_name(taken, taken.nodes[0].inputs[0]), "x");
+    assert_eq!(value_name(taken, taken.nodes[0].outputs[0]), "inner_out");
+}
+
 /// A DequantizeLinear of a constant feeding a Transpose, and the QuantizeLinear after it when `then_quantize`.
 fn dequantize_graph(then_quantize: bool) -> (Graph, Vec<Weight<'static>>) {
     let mut b = Builder::named("qdq");
@@ -526,6 +567,26 @@ fn constant_folding_infers_again_after_a_fold() {
     let shape = g.values[y as usize].ty.as_ref().and_then(|t| t.shape.as_ref());
     assert_eq!(shape.and_then(|s| s.fixed()).map(|s| s.dims().to_vec()), Some(vec![2, 3]));
     assert_eq!(weight_of(&g, &w, "dims").and_then(weight_i64s), Some(vec![2, 3]));
+}
+
+/// The inference redone after a fold disagrees with the declared rank of the Reshape's output (two sizes in its shape
+/// input, three declared): as the original's `MergeShapeInfo` when the inference is not strict, the session option's
+/// default, the declared shape gives way to the union of both, which of another rank has no shape, and folding goes on.
+#[test]
+fn constant_folding_merges_a_disagreeing_inference_leniently() {
+    let (mut g, mut w) = load_graph(graph_file!("reshape_fusion_with_graph_inputs"));
+    let result = g.value_id("Result").expect("the output");
+    assert_eq!(
+        g.values[result as usize].ty.as_ref().and_then(|t| t.shape.as_ref()).map(|s| s.rank()),
+        Some(3)
+    );
+    let kernels = registry();
+    apply_transformer(&ConstantFolding::new(&kernels, false), &mut g, &mut w)
+        .expect("folding goes on");
+    assert_eq!(count(&g, "Reshape"), 1);
+    let result = g.value_id("Result").expect("the output");
+    let ty = g.values[result as usize].ty.as_ref().expect("its type");
+    assert_eq!((ty.dtype, ty.shape.as_ref()), (DataType::F32, None));
 }
 
 #[test]

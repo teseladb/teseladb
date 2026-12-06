@@ -286,6 +286,11 @@ pub struct Stream<'t, 's> {
 }
 
 impl Stream<'_, '_> {
+    /// The byte of the text the next step reads from.
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
     /// Where the stream stands, to go on later with [`Tokenizer::resume`] over the same text.
     pub fn park(self) -> Place {
         Place {

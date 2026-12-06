@@ -5,9 +5,9 @@
 //! and hands it to every core and to the node's embedding leader ([`crate::embed_driver`]). Each core keeps one
 //! [`RangeCatalog`], shared by all its ranges ([`teseladb_range::sm::RangeSm::set_embed_catalog`]): a new view
 //! replaces what it holds, so a range opened before sees an index created after. An index derives its vectors when
-//! it is a `vectorSearch` index whose every pinned model is one of its tenant's provider (level 3,
-//! [`teseladb_meta::indexes::SearchIndexEntry::derives`]); the models of level 1 embed on the core that indexes and
-//! those of level 2 wait for the inference threads (026 T316).
+//! it is a `vectorSearch` index whose every pinned model is one of its tenant's provider (level 3) or a model of level
+//! 2 of the catalog, which the leader's inference threads run ([`teseladb_meta::indexes::SearchIndexEntry::derives_in`],
+//! 026 FR-084); the models of level 1 embed on the core that indexes.
 //!
 //! A write asks the catalog once per key it puts: without any such index the answer is an empty map's, so a node
 //! without one pays one borrow and one comparison per key.
@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use teseladb_keys::partition::Partitions;
+use teseladb_meta::embedding_models::{EmbeddingModels, ModelKey};
 use teseladb_meta::group0::Group0Sm;
 use teseladb_meta::indexes::SearchIndexEntry;
 use teseladb_range::sm::{EmbedCatalog, IndexShape};
@@ -35,8 +36,10 @@ pub struct EmbedIndex {
     pub definition: u64,
     /// The dimensions of its vectors.
     pub dims: usize,
-    /// The provider's name of its model.
+    /// The provider's name of its model, or the catalog's.
     pub model: String,
+    /// The pin of its model of level 2, whose inference threads embed its texts; `None` for a provider's.
+    pub encoder: Option<teseladb_meta::indexes::SearchModelPin>,
     /// Its definition as stored.
     pub spec: Vec<u8>,
     /// The keys of its collection, every partition included.
@@ -77,9 +80,10 @@ impl EmbedIndexes {
             .map(|c| (c.id, (c.tenant, c.partitions().unwrap_or(Partitions::single(c.id)))))
             .collect();
         let mut out = EmbedIndexes::default();
-        for entry in sm.indexes.search.values().filter(|e| e.derives()) {
+        let models = &*sm.embedding_models;
+        for entry in sm.indexes.search.values().filter(|e| e.derives_in(models)) {
             let Some((tenant, parts)) = collections.get(&entry.collection) else { continue };
-            let Some(mut index) = index_of(entry, *tenant) else { continue };
+            let Some(mut index) = index_of(entry, *tenant, models) else { continue };
             index.span =
                 (parts.start(*tenant).as_bytes().to_vec(), parts.end(*tenant).as_bytes().to_vec());
             let id = entry.derived_index();
@@ -119,9 +123,15 @@ impl EmbedIndexes {
     }
 }
 
-/// What the derived writes of `entry`, of a collection of `tenant`, carry: `None` for a definition that does not
-/// read back or whose fields ask for vectors of different dimensions, which no single order holds.
-fn index_of(entry: &SearchIndexEntry, tenant: u32) -> Option<EmbedIndex> {
+/// What the derived writes of `entry`, of a collection of `tenant`, carry with the catalog `models`: `None` for a
+/// definition that does not read back or whose fields ask for vectors of different dimensions, which no single order
+/// holds. A field of a model of level 2 without `numDimensions` takes the model's.
+fn index_of(entry: &SearchIndexEntry, tenant: u32, models: &EmbeddingModels) -> Option<EmbedIndex> {
+    let encoder = entry.models.iter().find(|p| !p.is_provider()).cloned();
+    let model_dims = encoder.as_ref().and_then(|p| {
+        let key = ModelKey { name: p.name.clone(), version: p.version };
+        models.get(&key).map(|e| i64::from(e.dimensions))
+    });
     let mut index = EmbedIndex {
         id: entry.id,
         tenant,
@@ -129,6 +139,7 @@ fn index_of(entry: &SearchIndexEntry, tenant: u32) -> Option<EmbedIndex> {
         definition: u64::from(entry.version),
         dims: 0,
         model: String::new(),
+        encoder,
         spec: entry.definition.clone(),
         span: (Vec::new(), Vec::new()),
     };
@@ -138,7 +149,8 @@ fn index_of(entry: &SearchIndexEntry, tenant: u32) -> Option<EmbedIndex> {
         _ => None,
     });
     let first = fields.next()?;
-    let dims_of = |d: Option<i64>| usize::try_from(d.unwrap_or(PROVIDER_DEFAULT_DIMENSIONS)).ok();
+    let default = model_dims.unwrap_or(PROVIDER_DEFAULT_DIMENSIONS);
+    let dims_of = |d: Option<i64>| usize::try_from(d.unwrap_or(default)).ok();
     let dims = dims_of(first.dimensions)?;
     if fields.any(|f| dims_of(f.dimensions) != Some(dims)) {
         return None;
@@ -228,8 +240,12 @@ mod tests {
     /// dimensions; one of the cluster's models derives nothing.
     #[test]
     fn a_providers_index_answers_for_its_collections_documents() {
-        let index = index_of(&entry(vec![SearchModelPin::provider("gen-4", 1)], Some(8)), 3)
-            .expect("a provider's index");
+        let index = index_of(
+            &entry(vec![SearchModelPin::provider("gen-4", 1)], Some(8)),
+            3,
+            &EmbeddingModels::default(),
+        )
+        .expect("a provider's index");
         assert_eq!((index.dims, index.definition, index.model.as_str()), (8, 2, "gen-4"));
         let id = entry(vec![], None).derived_index();
         assert_eq!(id, 9);
@@ -249,8 +265,60 @@ mod tests {
         let other = document(3, 6);
         catalog.indexes_of(&other, &mut out);
         assert!(out.is_empty(), "another collection's document");
-        let defaults = index_of(&entry(vec![SearchModelPin::provider("gen-4", 1)], None), 3);
+        let defaults = index_of(
+            &entry(vec![SearchModelPin::provider("gen-4", 1)], None),
+            3,
+            &EmbeddingModels::default(),
+        );
         assert_eq!(defaults.map(|i| i.dims), usize::try_from(PROVIDER_DEFAULT_DIMENSIONS).ok());
         assert!(!entry(vec![], Some(8)).derives(), "no pinned model");
+    }
+
+    /// 026 T317 (FR-084): an index of a model of level 2 derives its vectors with the pin of its model, in the model's
+    /// dimensions when its field names none.
+    #[test]
+    fn an_index_of_level_two_derives_in_the_dimensions_of_its_model() {
+        use teseladb_meta::embedding_models::{
+            ModelEntry, ModelKind, ModelLevel, ModelSource, ModelState,
+        };
+        let pin = SearchModelPin {
+            name: "acme/graph".into(),
+            version: 1,
+            sha256: [7; 32],
+            tokenizer_version: 1,
+            chunker_version: 1,
+        };
+        let mut models = EmbeddingModels::default();
+        let key = ModelKey { name: pin.name.clone(), version: 1 };
+        let model = ModelEntry {
+            name: pin.name.clone(),
+            version: 1,
+            level: ModelLevel::Encoder,
+            sha256: pin.sha256,
+            dimensions: 4,
+            kind: ModelKind::Embedding,
+            executor: "graph".into(),
+            architecture: Vec::new(),
+            matryoshka_dimensions: Vec::new(),
+            tokenizer: 0,
+            tokenizer_version: 1,
+            max_tokens: 64,
+            pooling: 1,
+            normalize: true,
+            query_prefix: String::new(),
+            document_prefix: String::new(),
+            license: "MIT".into(),
+            origin: "origin@1".into(),
+            source: ModelSource::Custom,
+            state: ModelState::Ready,
+            pinned_by: std::collections::BTreeMap::new(),
+            memory_bytes: 0,
+            operator_set: 0,
+        };
+        models.models.insert(key, model);
+        let e = entry(vec![pin.clone()], None);
+        assert!(e.derives_in(&models));
+        let index = index_of(&e, 3, &models).expect("an index of level 2");
+        assert_eq!((index.dims, index.encoder), (4, Some(pin)));
     }
 }

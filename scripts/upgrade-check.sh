@@ -3,9 +3,14 @@
 # load, replaced one by one, with a snapshot to a node of 0.2.2 midway, one node rolled back while another still runs
 # 0.2.2, the MQL indicators checked at every step, the SQL only once every node runs the new binary, and the way down
 # of the feature compatibility version with column pieces in the files (tools/teseladb-upgrade says each step).
-#   TESELADB_LINUX_VOLUME=<volume> scripts/upgrade-check.sh [--min-ratio 0.5] [--window-secs 10] [--keep]
-# The image of 0.2.2 is pinned below by digest (UPGRADE_OLD_IMAGE replaces it, by digest too) and must be in the local
-# engine already (this script downloads nothing: docker pull it first). The new image is built with scripts/release/local-image.sh as teseladb/teseladb:upgrade-local, unless
+# With --scenario embed (026 FR-115, tasks T116 and T321) the upgrade goes from the published 0.2.3, the version before
+# this one: the built-in model enters the catalog only once every node runs the new binary, an autoEmbed index and a
+# graph model (which needs the binary's operator set) are refused while a node of 0.2.3 runs and served after, and both
+# indexes answer through the next upgrade, node by node, with the built-in model and the indexes' definitions kept.
+#   TESELADB_LINUX_VOLUME=<volume> scripts/upgrade-check.sh [--scenario sql|embed] [--min-ratio 0.5] [--window-secs 10]
+#     [--keep]
+# The image of each scenario's old version is pinned below by digest (UPGRADE_OLD_IMAGE replaces it, by digest too) and
+# must be in the local engine already (this script downloads nothing: docker pull it first). The new image is built with scripts/release/local-image.sh as teseladb/teseladb:upgrade-local, unless
 # UPGRADE_NEW_IMAGE names one already built. It runs on the Mac's Docker: the nodes' clients' ports are published on
 # 127.0.0.1:27331-27333, and the network teseladb-upgrade (172.30.23.0/24) and the volumes teseladb-upgrade-data-1..3
 # are made for the run and taken away after it (kept with --keep).
@@ -16,7 +21,19 @@ fail() { echo "upgrade-check: $*" >&2; exit 1; }
 
 # The published 0.2.2 (teseladb/teseladb:0.2.2), pinned by the digest of its manifest list.
 PUBLISHED_0_2_2=teseladb/teseladb@sha256:59e6b38870d24deea73158c118533de28255373a07bc0535711eaef71c568e4e
-OLD=${UPGRADE_OLD_IMAGE:-$PUBLISHED_0_2_2}
+# The published 0.2.3 (teseladb/teseladb:0.2.3), pinned the same way.
+PUBLISHED_0_2_3=teseladb/teseladb@sha256:fdc343afd9845b97ac682e089cebbdce413b7ba974d8549bf5901f887b312946
+scenario=sql
+previous=
+for a in "$@"; do
+  [[ $previous == --scenario ]] && scenario=$a
+  previous=$a
+done
+case $scenario in
+  embed) DEFAULT_OLD=$PUBLISHED_0_2_3 ;;
+  *) DEFAULT_OLD=$PUBLISHED_0_2_2 ;;
+esac
+OLD=${UPGRADE_OLD_IMAGE:-$DEFAULT_OLD}
 [[ $OLD == *@sha256:* ]] || fail "UPGRADE_OLD_IMAGE=$OLD: give it by digest, not by tag"
 docker image inspect "$OLD" >/dev/null 2>&1 || fail "$OLD is not in the local engine: docker pull $OLD first"
 

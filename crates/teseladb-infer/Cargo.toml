@@ -12,6 +12,17 @@ license = "MIT AND Apache-2.0"
 teseladb-names.workspace = true
 # The view of a weight's bytes as its elements, where the model file holds them (the only unsafe code it reads).
 teseladb-infer-math = { path = "../teseladb-infer-math" }
+# The random draws of the graph generator of the fuzzing targets, with the `fuzz` feature only.
+teseladb-sqltest = { path = "../teseladb-sqltest", optional = true }
+
+[dev-dependencies]
+# The loop and the mutations of the fuzzing targets (026 FR-113, SC-021).
+teseladb-sqltest = { path = "../teseladb-sqltest" }
+
+[features]
+# The graph generator of the fuzzing targets, for the tests of the crates that run the graphs with their kernels
+# (teseladb-embed's dev-dependency); never in the binary.
+fuzz = ["dep:teseladb-sqltest"]
 
 [lints]
 workspace = true

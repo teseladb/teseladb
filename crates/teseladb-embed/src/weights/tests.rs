@@ -113,6 +113,21 @@ impl Desc {
                 (executor::PARAM_PADDING_TOKEN, P::U(0)),
                 (executor::PARAM_OPERATOR_SET, P::U(u64::from(executor::GRAPH_OPERATOR_SET))),
                 (executor::PARAM_MEMORY_BYTES, P::U(4096)),
+                (executor::PARAM_TOKENIZER_UNKNOWN_ID, P::U(1)),
+                (executor::PARAM_TOKENIZER_CHARS_PER_TOKEN, P::U(0)),
+                (executor::PARAM_TOKENIZER_DROP_UNKNOWN, P::U(0)),
+                (executor::PARAM_TOKENIZER_LOWERCASE, P::U(1)),
+                (executor::PARAM_TOKENIZER_STRIP_ACCENTS, P::U(1)),
+                (executor::PARAM_TOKENIZER_CLEAN_TEXT, P::U(1)),
+                (executor::PARAM_TOKENIZER_CHINESE_CHARS, P::U(1)),
+                (executor::PARAM_TOKENIZER_CONTINUATION_PREFIX, P::T("##")),
+                (executor::PARAM_TOKENIZER_MAX_WORD_CHARS, P::U(100)),
+                (executor::PARAM_TOKENIZER_CLS_ID, P::U(2)),
+                (executor::PARAM_TOKENIZER_SEP_ID, P::U(3)),
+                (executor::PARAM_TOKENIZER_PAD_ID, P::U(0)),
+                (executor::PARAM_TOKENIZER_PAIR_TEMPLATE, P::T("CLS A SEP B:1 SEP:1")),
+                (executor::PARAM_TOKENIZER_MAX_TOKENS, P::U(0)),
+                (executor::PARAM_TOKENIZER_PADDING_SIDE, P::T(executor::PADDING_RIGHT)),
             ],
             dimensions: 2,
             matryoshka: vec![],
@@ -188,7 +203,7 @@ fn tensor(name: &str, dtype: DType, dims: &[u64], data: Vec<u8>) -> RawTensor {
 }
 
 #[derive(Clone)]
-pub(super) struct Raw {
+pub(crate) struct Raw {
     magic: [u8; 8],
     version: u32,
     desc: Desc,
@@ -206,7 +221,7 @@ fn align(n: usize) -> usize {
 }
 
 impl Raw {
-    pub(super) fn static_model() -> Raw {
+    pub(crate) fn static_model() -> Raw {
         Raw {
             magic: *MAGIC,
             version: 1,
@@ -229,7 +244,7 @@ impl Raw {
         }
     }
 
-    pub(super) fn unigram_model() -> Raw {
+    pub(crate) fn unigram_model() -> Raw {
         let scores: Vec<u8> = [-1.5f64, -2.0, -3.25].iter().flat_map(|s| s.to_le_bytes()).collect();
         let mut raw = Raw::static_model();
         raw.desc = Desc::unigram_model();
@@ -243,7 +258,7 @@ impl Raw {
         raw
     }
 
-    pub(super) fn graph_model() -> Raw {
+    pub(crate) fn graph_model() -> Raw {
         let weight: Vec<u8> =
             [1.0f32, -2.0, 0.5, 4.0].iter().flat_map(|f| f.to_le_bytes()).collect();
         Raw {
@@ -252,6 +267,7 @@ impl Raw {
             tensors: vec![
                 tensor(executor::TENSOR_VOCABULARY, DType::U8, &[4], b"wxyz".to_vec()),
                 tensor("graph/0", DType::F32, &[2, 2], weight),
+                tensor(executor::TENSOR_ADDED_TOKENS, DType::U8, &[4], vec![0; 4]),
             ],
             ..Raw::static_model()
         }
@@ -299,7 +315,7 @@ impl Raw {
         out
     }
 
-    pub(super) fn build(&self) -> Vec<u8> {
+    pub(crate) fn build(&self) -> Vec<u8> {
         seal(self.body())
     }
 }
@@ -568,6 +584,81 @@ fn rejects_dimensions_out_of_range_and_a_wrong_matryoshka_list() {
     }
 }
 
+/// A sparse model of `dimensions` terms with its query weight table and its activation.
+fn sparse_model(dimensions: u32) -> Raw {
+    let mut raw = Raw::graph_model();
+    raw.desc.kind = Kind::Sparse.code();
+    raw.desc.dimensions = dimensions;
+    raw.desc.params.push((executor::PARAM_SPARSE_ACTIVATION, P::T(executor::SPARSE_LOG1P_RELU)));
+    let table = vec![0; dimensions as usize * 4];
+    raw.tensors.push(tensor(
+        executor::TENSOR_QUERY_WEIGHTS,
+        DType::F32,
+        &[u64::from(dimensions)],
+        table,
+    ));
+    raw
+}
+
+#[test]
+fn a_sparse_model_needs_its_query_weight_table_and_its_activation_and_no_other_does() {
+    assert!(ModelFile::parse(&sparse_model(8).build()).is_ok());
+    let mut raw = sparse_model(8);
+    raw.tensors.retain(|t| t.name != executor::TENSOR_QUERY_WEIGHTS);
+    assert_eq!(reject_raw(&raw), ModelFileError::MissingTensor(executor::TENSOR_QUERY_WEIGHTS));
+    let mut raw = sparse_model(8);
+    raw.tensors.last_mut().unwrap().dims = vec![7];
+    raw.tensors.last_mut().unwrap().data = vec![0; 28];
+    assert_eq!(
+        reject_raw(&raw),
+        ModelFileError::TensorShapeMismatch(executor::TENSOR_QUERY_WEIGHTS)
+    );
+    let mut raw = sparse_model(8);
+    raw.desc.params.retain(|(k, _)| *k != executor::PARAM_SPARSE_ACTIVATION);
+    assert_eq!(
+        reject_raw(&raw),
+        ModelFileError::MissingParameter(executor::PARAM_SPARSE_ACTIVATION)
+    );
+    let mut raw = sparse_model(8);
+    raw.desc.params.last_mut().unwrap().1 = P::T("gelu");
+    assert_eq!(
+        reject_raw(&raw),
+        ModelFileError::InvalidParameter(executor::PARAM_SPARSE_ACTIVATION)
+    );
+    // An embedding model with the table or the activation of a sparse one.
+    let mut raw = sparse_model(4);
+    raw.desc.kind = Kind::Embedding.code();
+    raw.desc.params.pop();
+    assert_eq!(
+        reject_raw(&raw),
+        ModelFileError::UnexpectedTensor(executor::TENSOR_QUERY_WEIGHTS.to_owned())
+    );
+    let mut raw = sparse_model(4);
+    raw.desc.kind = Kind::Embedding.code();
+    raw.tensors.pop();
+    assert_eq!(
+        reject_raw(&raw),
+        ModelFileError::UnexpectedParameter(executor::PARAM_SPARSE_ACTIVATION.to_owned())
+    );
+}
+
+#[test]
+fn a_sparse_model_has_the_vocabulary_limit_and_a_dense_one_the_dimension_limit() {
+    // A sparse model gives one weight per term: its dimensions are its vocabulary.
+    for dimensions in [30_522, 300_000] {
+        let file = sparse_model(dimensions).build();
+        assert_eq!(ModelFile::parse(&file).unwrap().descriptor().dimensions, dimensions);
+    }
+    let raw = sparse_model(300_001);
+    assert!(matches!(reject_raw(&raw), ModelFileError::DimensionsOutOfRange(300_001)));
+    for kind in [Kind::Embedding, Kind::CrossEncoder] {
+        let mut raw = Raw::graph_model();
+        raw.desc.kind = kind.code();
+        raw.desc.dimensions = 4097;
+        assert!(matches!(reject_raw(&raw), ModelFileError::DimensionsOutOfRange(4097)));
+    }
+}
+
 #[test]
 fn rejects_a_max_length_out_of_the_executors_range() {
     let mut raw = Raw::static_model();
@@ -724,7 +815,7 @@ fn rejects_an_operator_set_later_than_the_nodes() {
     raw.desc.params[at].1 = P::U(u64::from(executor::GRAPH_OPERATOR_SET) + 1);
     assert!(matches!(
         reject_raw(&raw),
-        ModelFileError::OperatorSetTooNew { file, node }
+        ModelFileError::OperatorSetTooNew { file, node, .. }
             if file == u64::from(executor::GRAPH_OPERATOR_SET) + 1 && node == executor::GRAPH_OPERATOR_SET
     ));
 }
@@ -967,12 +1058,19 @@ fn a_static_model_needs_the_tensors_of_its_tokenizer_and_no_other() {
             "{name}"
         );
     }
-    // A graph model's tokenizer is not in tensors of these names.
+    // A graph model carries its tokenizer's tensors as a static one: a WordPiece one without its added tokens, or
+    // with the merges of a BPE one, is refused.
     let mut raw = Raw::graph_model();
-    raw.tensors.push(tensor(executor::TENSOR_ADDED_TOKENS, DType::U8, &[4], vec![0; 4]));
+    raw.tensors.retain(|t| t.name != executor::TENSOR_ADDED_TOKENS);
     assert!(matches!(
         reject_raw(&raw),
-        ModelFileError::UnexpectedTensor(n) if n == executor::TENSOR_ADDED_TOKENS
+        ModelFileError::MissingTensor(n) if n == executor::TENSOR_ADDED_TOKENS
+    ));
+    let mut raw = Raw::graph_model();
+    raw.tensors.push(tensor(executor::TENSOR_BPE_MERGES, DType::U8, &[4], vec![0; 4]));
+    assert!(matches!(
+        reject_raw(&raw),
+        ModelFileError::UnexpectedTensor(n) if n == executor::TENSOR_BPE_MERGES
     ));
 }
 
@@ -1067,12 +1165,22 @@ fn a_static_model_needs_the_settings_of_its_tokenizer_and_no_other() {
     assert!(
         matches!(reject_raw(&raw), ModelFileError::UnexpectedParameter(k) if k == "tokenizer.other")
     );
-    // A graph model reads none of them.
-    let mut raw = Raw::graph_model();
-    raw.desc.params.push((executor::PARAM_TOKENIZER_UNKNOWN_ID, P::U(0)));
+    // A graph model reads those of its tokenizer too, and its special tokens: one missing or one of BPE is refused.
+    let raw = without_param(Raw::graph_model(), executor::PARAM_TOKENIZER_UNKNOWN_ID);
     assert!(matches!(
         reject_raw(&raw),
-        ModelFileError::UnexpectedParameter(k) if k == executor::PARAM_TOKENIZER_UNKNOWN_ID
+        ModelFileError::MissingParameter(k) if k == executor::PARAM_TOKENIZER_UNKNOWN_ID
+    ));
+    let raw = without_param(Raw::graph_model(), executor::PARAM_TOKENIZER_PAIR_TEMPLATE);
+    assert!(matches!(
+        reject_raw(&raw),
+        ModelFileError::MissingParameter(k) if k == executor::PARAM_TOKENIZER_PAIR_TEMPLATE
+    ));
+    let mut raw = Raw::graph_model();
+    raw.desc.params.push((executor::PARAM_TOKENIZER_BYTE_LEVEL, P::U(1)));
+    assert!(matches!(
+        reject_raw(&raw),
+        ModelFileError::UnexpectedParameter(k) if k == executor::PARAM_TOKENIZER_BYTE_LEVEL
     ));
 }
 

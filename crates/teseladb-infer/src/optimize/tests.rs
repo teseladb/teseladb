@@ -633,6 +633,56 @@ fn rule_based_transformer_recurses_into_subgraphs() {
     assert_checks(&b.graph, &b.weights);
 }
 
+/// Turns the node named `neg` into a LeakyRelu without attributes, when `change` is on.
+struct NegToLeakyRelu {
+    change: bool,
+}
+
+impl GraphTransformer for NegToLeakyRelu {
+    fn name(&self) -> &str {
+        "NegToLeakyRelu"
+    }
+
+    fn apply_impl(
+        &self,
+        graph: &mut Editor,
+        _: &mut Vec<Weight<'_>>,
+        _: usize,
+    ) -> Result<bool, OptimizeError> {
+        if !self.change {
+            return Ok(false);
+        }
+        let neg = graph
+            .node_indices()
+            .into_iter()
+            .find(|&n| graph.node(n).is_some_and(|node| node.name == "neg"));
+        let Some(node) = neg.and_then(|n| graph.node_mut(n)) else { return Ok(false) };
+        node.op_type = "LeakyRelu".to_string();
+        Ok(true)
+    }
+}
+
+/// The graph a transformer changed is resolved again: a node it leaves without an attribute its schema gives a
+/// default gets that default, as the original's `Graph::Resolve` after a transformer that modified the graph. A
+/// transformer that changes nothing leaves the graph as it was.
+#[test]
+fn a_changed_graph_gets_the_schema_defaults_of_its_nodes() {
+    let mut b = identity_chain();
+    let modified =
+        apply_transformer(&NegToLeakyRelu { change: false }, &mut b.graph, &mut b.weights)
+            .expect("applies");
+    assert!(!modified);
+    assert!(b.graph.nodes.iter().all(|n| n.attributes.is_empty()));
+    let modified =
+        apply_transformer(&NegToLeakyRelu { change: true }, &mut b.graph, &mut b.weights)
+            .expect("applies");
+    assert!(modified);
+    let leaky = node_named(&b.graph, "neg");
+    assert_eq!(leaky.op_type, "LeakyRelu");
+    assert_eq!(leaky.attribute("alpha").map(|a| &a.value), Some(&AttrValue::Float(0.01)));
+    assert_checks(&b.graph, &b.weights);
+}
+
 #[test]
 fn transformers_run_in_steps_until_nothing_changes() {
     // The original's manager runs its transformers up to its number of steps, stopping at the first pass that changes

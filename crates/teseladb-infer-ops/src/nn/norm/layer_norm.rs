@@ -192,7 +192,8 @@ impl<T: Float> Rows<'_, T> {
                 let delta = v - mean;
                 mean = mean + delta / T::from_usize(h + 1);
                 let delta2 = v - mean;
-                m2 = m2 + delta * delta2;
+                // The original's compiler contracts `M2 += delta * delta2` into one fused multiply-add.
+                m2 = delta.mul_add(delta2, m2);
             }
             (m2 / T::from_usize(n) + epsilon).sqrt()
         };
@@ -202,7 +203,8 @@ impl<T: Float> Rows<'_, T> {
             } else {
                 match self.bias {
                     None => (v - mean) / std_dev * self.scale[i],
-                    Some(b) => (v - mean) / std_dev * self.scale[i] + b[i],
+                    // The original's compiler contracts `... * scale + bias` into one fused multiply-add.
+                    Some(b) => ((v - mean) / std_dev).mul_add(self.scale[i], b[i]),
                 }
             };
             i += 1;

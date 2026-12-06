@@ -13,4 +13,4 @@ pub mod model_writer;
 pub mod safetensors;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

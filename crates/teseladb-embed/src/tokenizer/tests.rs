@@ -548,3 +548,18 @@ fn an_added_token_is_found_in_the_raw_text_and_cuts_the_word() {
     // Lowercase or split, it is text.
     assert_eq!(hand("[mask]"), ids(&["[UNK]", "[UNK]", "[UNK]"]));
 }
+
+/// 026 FR-017, FR-019: a node announces every tokenizer it runs, BPE of the graph models with the two of the static
+/// models, so an index that pins a graph model with BPE finds it on every node of the binary.
+#[test]
+fn the_tokenizers_announced_are_wordpiece_unigram_and_bpe() {
+    use crate::weights::descriptor::TokenizerKind;
+    assert_eq!(
+        super::IMPLEMENTED,
+        [
+            (TokenizerKind::WordPiece, super::WORDPIECE_VERSION),
+            (TokenizerKind::Unigram, super::UNIGRAM_VERSION),
+            (TokenizerKind::Bpe, super::BPE_VERSION),
+        ]
+    );
+}

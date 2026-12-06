@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU16, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -83,16 +83,31 @@ static PROCESS: Mutex<Process> =
 /// Signalled when the turn, the gate, the client engine or its leases change.
 static CHANGED: Condvar = Condvar::new();
 
-/// Whether the engine that is the process's `alien` default has its queues: from its first task
-/// until its application returns. Its instance is the default from the moment the application is
-/// made, before its reactors give it queues, and `alien::run_on` aborts the process on an instance
-/// without them; a thread that is not a shard posts only while this holds ([`queues_ready`]).
-static QUEUES_READY: AtomicBool = AtomicBool::new(false);
+/// The `alien` instance known to have its queues: the process's default one once a shard of its
+/// engine ran ([`mark_queues_ready`]), null when none is known. An instance is the default from the
+/// moment its application is made, before its reactors give it queues, and `alien::run_on` aborts
+/// the process on an instance without them; a thread that is not a shard posts only while the
+/// default instance is this one ([`queues_ready`]). A node's engine marks it in its first task and
+/// clears it when its application returns, before its instance goes; any other engine (the tests'
+/// runner) is marked by its shards as they make answer channels and park, since a shard that runs
+/// means its reactors gave the instance its queues. Kept by instance and not as a flag, so that a
+/// mark is never taken for an engine that starts after the marked one.
+static READY_INSTANCE: AtomicPtr<alien::Instance> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Whether a thread that is not a shard may queue a closure on the process's default `alien`
-/// instance: an engine runs and has run its first task.
+/// instance: a shard of its engine has run.
 pub(crate) fn queues_ready() -> bool {
-    QUEUES_READY.load(Ordering::Acquire)
+    let default = alien::internal::default_instance();
+    !default.is_null() && READY_INSTANCE.load(Ordering::Acquire) == default
+}
+
+/// Marks the process's default `alien` instance as having its queues; called on a shard, whose
+/// running says so. One load when the mark is already there.
+pub(crate) fn mark_queues_ready() {
+    let default = alien::internal::default_instance();
+    if READY_INSTANCE.load(Ordering::Relaxed) != default {
+        READY_INSTANCE.store(default, Ordering::Release);
+    }
 }
 
 fn process() -> std::sync::MutexGuard<'static, Process> {
@@ -293,7 +308,7 @@ impl NodeEngine {
             let mut app = AppTemplate::new(config);
             let code = app.run(args, move || {
                 // The first task: the reactors run and the `alien` queues are in.
-                QUEUES_READY.store(true, Ordering::Release);
+                mark_queues_ready();
                 let wake = Rc::new(Wake::default());
                 EXIT.with(|e| *e.borrow_mut() = Some(wake.clone()));
                 // SIGINT and SIGTERM through shard 0's reactor (023 FR-031).
@@ -304,7 +319,7 @@ impl NodeEngine {
                 })
             });
             // The reactors ended: nothing is queued on their instance any more.
-            QUEUES_READY.store(false, Ordering::Release);
+            READY_INSTANCE.store(std::ptr::null_mut(), Ordering::Release);
             drop(app);
             // The next engine of the process registers its own instance.
             alien::internal::DEFAULT_INSTANCE.store(std::ptr::null_mut(), Ordering::Release);

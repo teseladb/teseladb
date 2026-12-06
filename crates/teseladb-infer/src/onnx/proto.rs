@@ -630,7 +630,7 @@ fn parse_value_info<'a>(
             _ => {}
         }
     }
-    let ty = ty_bytes.map(|b| parse_type(b, name, ctx, depth)).transpose()?;
+    let ty = ty_bytes.map(|b| parse_type_if_set(b, name, ctx, depth)).transpose()?.flatten();
     Ok(ValueInfo { name, ty })
 }
 
@@ -641,6 +641,20 @@ fn parse_type<'a>(
     ctx: &Ctx<'a, '_>,
     depth: usize,
 ) -> Result<TypeInfo<'a>, OnnxError> {
+    parse_type_if_set(bytes, value, ctx, depth)?.ok_or(OnnxError::UnsupportedValueType {
+        value: value.to_string(),
+        kind: "value without type",
+    })
+}
+
+/// [`parse_type`] of a value's type, `None` for a type set to no kind (an empty `TypeProto`), which the original's
+/// `NodeArg` keeps as no type.
+fn parse_type_if_set<'a>(
+    bytes: &'a [u8],
+    value: &str,
+    ctx: &Ctx<'a, '_>,
+    depth: usize,
+) -> Result<Option<TypeInfo<'a>>, OnnxError> {
     let depth = ctx.deeper(depth)?;
     let mut r = Reader::new(bytes);
     let mut tensor = None;
@@ -658,10 +672,7 @@ fn parse_type<'a>(
         };
         return Err(OnnxError::UnsupportedValueType { value: value.to_string(), kind });
     }
-    let bytes = tensor.ok_or(OnnxError::UnsupportedValueType {
-        value: value.to_string(),
-        kind: "value without type",
-    })?;
+    let Some(bytes) = tensor else { return Ok(None) };
     let depth = ctx.deeper(depth)?;
     let mut r = Reader::new(bytes);
     let mut elem = 0i32;
@@ -678,7 +689,7 @@ fn parse_type<'a>(
             _ => {}
         }
     }
-    Ok(TypeInfo { elem: ElemType::of(elem, value)?, shape })
+    Ok(Some(TypeInfo { elem: ElemType::of(elem, value)?, shape }))
 }
 
 fn parse_shape<'a>(

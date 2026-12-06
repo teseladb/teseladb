@@ -93,6 +93,10 @@ impl OpKernel for QGemm {
         self.base.packed_bytes()
     }
 
+    fn packed_buffers<'s>(&'s self, out: &mut Vec<&'s [u8]>) {
+        self.base.packed_buffers(out);
+    }
+
     fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
         self.base.pre_pack_bound(input, weight)
     }

@@ -186,6 +186,16 @@ impl OpKernel for DynamicQuantizeLstm {
             .sum()
     }
 
+    fn packed_buffers<'s>(&'s self, out: &mut Vec<&'s [u8]>) {
+        out.extend(
+            [&self.packed_w, &self.packed_r]
+                .into_iter()
+                .flatten()
+                .flat_map(|p| &p.directions)
+                .flat_map(PackedQuantB::buffers),
+        );
+    }
+
     /// The weight of each direction packed, the same with every kernel: the panels have one layout for all of them.
     fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
         if input != IN_W && input != IN_R {

@@ -1978,7 +1978,8 @@ pub fn parse(args: &[String]) -> Result<AdminOpts, String> {
             continue;
         }
         // `--clear` of `tenant access` takes no value.
-        if name == "clear" {
+        // Nor does `--normalize` of `model import`.
+        if name == "clear" || name == crate::admin_model_import::NORMALIZE {
             opts.push((name.to_owned(), String::new()));
             continue;
         }
@@ -2019,6 +2020,9 @@ pub fn parse(args: &[String]) -> Result<AdminOpts, String> {
                 opts.push((name.to_owned(), value));
             }
             limit if crate::admin_tenants::LIMIT_OPTIONS.contains(&limit) => {
+                opts.push((name.to_owned(), value));
+            }
+            import if crate::admin_model_import::VALUE_OPTIONS.contains(&import) => {
                 opts.push((name.to_owned(), value));
             }
             other => return Err(format!("unknown option --{other}")),
@@ -2180,7 +2184,14 @@ usage: teseladb admin [--node <ip:port>] [--format text|json] [--dbpath <dir>]
   apikey list [--user <u>]
   apikey revoke <keyId>
   model list
-  model load <file> | <name> --from <dir> | --from-onnx <file>
+  model load <file> | <name> --from <dir> | --from-onnx <file> <import options>
+  model import --from-onnx <file> | --from-safetensors <dir> <import options> --out <file>
+    import options: --name <organization>/<name> --license <licence> [--tokenizer <tokenizer.json>]
+    [--kind embedding|cross-encoder|sparse] [--pooling none|mean|first|last] [--normalize]
+    [--query-prefix <text>] [--document-prefix <text>] [--max-tokens <n>] [--matryoshka-dimensions <d1,d2,...>]
+    [--input-ids <name>] [--attention-mask <name>] [--token-type-ids <name>] [--output <name>]
+    [--score-activation identity|sigmoid] [--quantize none|dynamic]
+    [--query-weights <model.safetensors>] [--sparse-activation relu|log1p_relu]
   model drop <name>
   embedding provider set [--tenant <name>] --name <n> --api <form> --endpoint <url>
     [--model <name>:<dims>[:<d1,d2,...>]]... [--rerank-model <name>]...

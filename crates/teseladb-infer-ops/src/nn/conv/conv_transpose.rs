@@ -83,6 +83,14 @@ impl OpKernel for ConvTranspose {
         self.transposed_filter.as_ref().map_or(0, |(data, _)| data.len() * size_of::<f32>())
     }
 
+    fn packed_buffers<'s>(&'s self, out: &mut Vec<&'s [u8]>) {
+        out.extend(
+            self.transposed_filter
+                .as_ref()
+                .map(|(data, _)| teseladb_infer_math::plain::bytes_of(data)),
+        );
+    }
+
     fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
         (Some(self.kernel.name()), None)
     }

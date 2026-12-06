@@ -23,7 +23,8 @@ use std::fmt;
 
 use teseladb_names::{ONNX_DOMAIN_DEFAULT, ONNX_DOMAIN_STANDARD};
 
-use super::parser::proto::{AttrText, FunctionText, GraphText, NodeText, TensorText, code};
+use super::parser::model::tensor_bytes;
+use super::parser::proto::{AttrText, FunctionText, GraphText, NodeText, TensorText};
 use crate::model::{AttrValue, Attribute, Graph, Model, Node, TensorValue, Value, ValueType};
 use crate::schema::AttrType;
 use crate::tensor::DataType;
@@ -524,20 +525,7 @@ fn tensor(t: &TensorText) -> Result<TensorValue, FunctionError> {
         .map(|&d| usize::try_from(d))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| FunctionError::Unsupported("a negative dimension".into()))?;
-    let data: Vec<u8> = match t.data_type {
-        code::FLOAT => t.float_data.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        code::DOUBLE => t.double_data.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        code::INT64 => t.int64_data.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        code::UINT64 => t.uint64_data.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        // The format keeps the narrow integer types in 32-bit elements; each one is truncated to its width.
-        code::UINT32 => t.uint64_data.iter().flat_map(|&v| (v as u32).to_le_bytes()).collect(),
-        code::INT32 => t.int32_data.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        code::INT16 | code::UINT16 => {
-            t.int32_data.iter().flat_map(|&v| (v as u16).to_le_bytes()).collect()
-        }
-        _ => t.int32_data.iter().map(|&v| v as u8).collect(),
-    };
-    Ok(TensorValue::Inline { dtype, dims, data })
+    Ok(TensorValue::Inline { dtype, dims, data: tensor_bytes(t) })
 }
 
 /// A subgraph of a body as a graph with its own values.

@@ -149,6 +149,8 @@ pub fn channel<T: Send + 'static>() -> (Sender<T>, Receiver<T>) {
         let (tx, rx) = mpsc::channel();
         return (Sender { route: Route::Thread(tx) }, Receiver { inner: Inner::Thread(rx) });
     };
+    // An answer from a thread that is not a shard is posted to this shard.
+    wait::mark_queues_ready();
     let id = slots::open::<T>();
     let shared = Arc::new(Shared {
         senders: AtomicUsize::new(1),

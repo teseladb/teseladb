@@ -4,6 +4,7 @@
 //!   vocabulary.
 //! - [`tokenizer`], from the original's `tokenizer.json` to the tokenizer the static model file carries.
 
+pub mod bpe;
 pub mod static_table;
 pub mod tokenizer;
 

@@ -245,6 +245,18 @@ impl<'w> PreparedModel<'w> {
     pub fn memory_bytes(&self) -> usize {
         self.memory
     }
+
+    /// The memory of the prepared model outside the model file, read-only: the weights the kernels packed and the
+    /// constants copied from the file (not aligned, or adjusted to the CPU). With the constants still borrowed from
+    /// the file, they are [`PreparedModel::memory_bytes`]; the node locks them in memory as it locks the file's pages.
+    #[must_use]
+    pub fn heap_buffers(&self) -> Vec<&[u8]> {
+        let mut out: Vec<&[u8]> =
+            self.constants.iter().flatten().filter_map(Tensor::owned_bytes).collect();
+        self.graph.kernels.packed_buffers(&mut out);
+        out.retain(|b| !b.is_empty());
+        out
+    }
 }
 
 /// Builds the kernel of each node of `graph` and of its subgraphs for `cpu`. Each kernel sees, while it is built, the

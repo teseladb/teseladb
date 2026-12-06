@@ -19,6 +19,8 @@
 #![forbid(unsafe_code)]
 
 pub mod exec;
+#[cfg(any(test, feature = "fuzz"))]
+pub mod fuzz;
 #[cfg(test)]
 mod miri_sample;
 pub mod model;

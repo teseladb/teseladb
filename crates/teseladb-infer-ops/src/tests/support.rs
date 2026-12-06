@@ -45,6 +45,33 @@ fn check_packed_bytes(
     }
 }
 
+/// The buffers a kernel gives of what it packed are all it keeps (`packed_bytes`), none of them in the model file's
+/// bytes (`files`): the node locks exactly them in memory (026 FR-121).
+fn check_packed_buffers(
+    kernel: &dyn teseladb_infer::exec::OpKernel,
+    files: &[Option<FileBytes>],
+) -> Result<(), String> {
+    let mut buffers = Vec::new();
+    kernel.packed_buffers(&mut buffers);
+    let given: usize = buffers.iter().map(|b| b.len()).sum();
+    if given != kernel.packed_bytes() {
+        return Err(format!(
+            "the packed buffers hold {given} bytes and the kernel keeps {}",
+            kernel.packed_bytes()
+        ));
+    }
+    let in_file = |b: &[u8]| {
+        files.iter().flatten().any(|f| {
+            let (start, at) = (f.bytes().as_ptr() as usize, b.as_ptr() as usize);
+            !b.is_empty() && at >= start && at < start + f.bytes().len()
+        })
+    };
+    match buffers.iter().any(|b| in_file(b)) {
+        true => Err("a packed buffer lies in the model file".to_owned()),
+        false => Ok(()),
+    }
+}
+
 /// The opset version of the standard domain a test runs at unless it names one: the last the executor loads.
 pub(crate) const LATEST_OPSET: i64 = 26;
 /// The opset of the original's `OpTester` when a test names none (`op_tester.h`, `opset_version = 7`).
@@ -615,6 +642,7 @@ impl OpTester {
                     self.pre_packed.set(self.pre_packed.get() + 1);
                 }
             }
+            check_packed_buffers(kernel.as_ref(), &files)?;
         }
         let inputs: Vec<Option<&Tensor<'_>>> = self
             .inputs

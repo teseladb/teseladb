@@ -287,7 +287,9 @@ impl<'k> ConstantFolding<'k> {
 }
 
 /// Infers node `index` again, alone in a graph of its values and its constant inputs, as the original's
-/// `Graph::UpdateShapeInference`: the types of its outputs take what a folded input now tells.
+/// `Graph::UpdateShapeInference`: the types of its outputs take what a folded input now tells. The node is inferred
+/// without the types its outputs have, and each inferred shape is merged into the one there as the original's
+/// `InferAndVerifyTypeMatch` with inference not strict (the default of its session).
 fn update_shape_inference(
     graph: &mut Editor,
     weights: &[Weight<'_>],
@@ -304,6 +306,11 @@ fn update_shape_inference(
             mini.initializers.push(crate::model::Initializer { value: m, tensor });
         }
     }
+    for m in mini_node.outputs.iter().flatten() {
+        if let Some(value) = mini.values.get_mut(*m as usize) {
+            value.ty = None;
+        }
+    }
     let inferred = infer_graph(&mini, weights)
         .map_err(|e| OptimizeError::new("ConstantFolding", &e.to_string()))?;
     let outputs: Vec<(u32, u32)> =
@@ -311,10 +318,50 @@ fn update_shape_inference(
     for (v, m) in outputs {
         let ty = inferred.value(m).and_then(|x| x.ty.clone());
         if let (Some(ty), Some(value)) = (ty, graph.values.get_mut(v as usize)) {
-            value.ty = Some(ty);
+            let shape = match value.ty.as_ref().and_then(|t| t.shape.as_ref()) {
+                Some(existing) => merge_shape_info(ty.shape.as_ref(), existing),
+                None => ty.shape,
+            };
+            value.ty = Some(ValueType { dtype: ty.dtype, shape });
         }
     }
     Ok(())
+}
+
+/// An inferred shape merged into the existing one, as the format's `mergeInShapeInfo`: of the same rank, each size the
+/// inferred one fixes is taken, a name fills a dimension that has nothing, and an inferred shape of no rank leaves the
+/// existing one. When they disagree (another rank, or two different sizes) the result is their union, as the original's
+/// lenient `MergeShapeInfo` (`UnionShapeInfo`): no shape for another rank, an unknown size for each dimension that
+/// differs.
+fn merge_shape_info(
+    inferred: Option<&SymbolicShape>,
+    existing: &SymbolicShape,
+) -> Option<SymbolicShape> {
+    let Some(inferred) = inferred else { return Some(existing.clone()) };
+    let (source, target) = (inferred.dims(), existing.dims());
+    if source.len() != target.len() {
+        return None;
+    }
+    let conflict = source
+        .iter()
+        .zip(target)
+        .any(|pair| matches!(pair, (Dim::Value(a), Dim::Value(b)) if a != b));
+    let dims: Vec<Dim> = source
+        .iter()
+        .zip(target)
+        .map(|(s, t)| match (s, t) {
+            _ if conflict => {
+                if s == t {
+                    t.clone()
+                } else {
+                    Dim::Unknown
+                }
+            }
+            (Dim::Value(_), _) | (Dim::Param(_), Dim::Unknown) => s.clone(),
+            _ => t.clone(),
+        })
+        .collect();
+    SymbolicShape::new(dims).ok()
 }
 
 /// The node alone in a graph of its own values, for its kernel.

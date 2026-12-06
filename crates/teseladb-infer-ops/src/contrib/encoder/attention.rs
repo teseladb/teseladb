@@ -241,6 +241,12 @@ impl OpKernel for Attention {
             .map_or(0, |(heads, _)| heads.iter().flatten().map(PackedB::size_in_bytes).sum())
     }
 
+    fn packed_buffers<'s>(&'s self, out: &mut Vec<&'s [u8]>) {
+        if let Some((heads, _)) = &self.packed {
+            out.extend(heads.iter().flatten().map(PackedB::bytes));
+        }
+    }
+
     /// The panels of each head have one layout with every kernel.
     fn pre_pack_bound(&self, input: usize, weights: &Tensor<'_>) -> Option<usize> {
         if input != WEIGHTS || weights.dtype() != DataType::F32 || weights.shape().rank() != 2 {

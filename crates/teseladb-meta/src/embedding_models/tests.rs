@@ -78,6 +78,8 @@ fn node() -> NodeInference {
         chunkers: BTreeSet::from([CHUNKER_VERSION]),
         copies: BTreeSet::new(),
         model_memory_free: 512 * MIB,
+        cpu: Default::default(),
+        inference_threads: 2,
     }
 }
 
@@ -218,6 +220,26 @@ fn a_custom_model_is_named_organization_slash_name() {
         Err(ModelError::InvalidName)
     );
     assert_eq!(m.register(&entry(CUSTOM, ModelSource::Custom, STATIC), &live()), Ok(()));
+}
+
+/// 026 T303 (FR-091): a custom model enters with the licence whoever loads it declares, one of the list's or not, and
+/// not without one.
+#[test]
+fn a_custom_model_enters_with_its_declared_licence() {
+    let mut m = cluster();
+    let own = ModelEntry {
+        license: "LicenseRef-Acme".to_owned(),
+        ..entry(CUSTOM, ModelSource::Custom, GRAPH)
+    };
+    assert_eq!(m.register(&own, &live()), Ok(()));
+    let key = own.key();
+    assert_eq!(
+        m.get(&key).map(|e| (e.license.as_str(), e.source)),
+        Some(("LicenseRef-Acme", ModelSource::Custom))
+    );
+    let bare =
+        ModelEntry { license: String::new(), ..entry("acme/bare", ModelSource::Custom, STATIC) };
+    assert_eq!(m.register(&bare, &live()), Err(ModelError::InvalidEntry));
 }
 
 #[test]
@@ -450,4 +472,25 @@ fn a_truncated_catalog_is_refused() {
     for cut in [1, bytes.len() / 2, bytes.len() - 1] {
         assert!(EmbeddingModels::decode(&mut Decoder::new(&bytes[..cut])).is_err(), "{cut}");
     }
+}
+
+/// 026 T320 (FR-083): a node embeds for other leaders with a `READY` model it has and threads to run it.
+#[test]
+fn a_node_serves_a_model_it_has_ready_with_inference_threads() {
+    let mut m = ready_custom();
+    assert!(m.serves(NodeId(1), &SHA_A));
+    assert!(!m.serves(NodeId(1), &SHA_B), "a model it does not have");
+    assert!(!m.serves(NodeId(3), &SHA_A), "a node that announced nothing");
+    m.announce(
+        NodeId(2),
+        NodeInference { inference_threads: 0, ..with_copy(node(), &key(CUSTOM), SHA_A) },
+    );
+    assert!(!m.serves(NodeId(2), &SHA_A), "a node without inference threads");
+    m.announce(NodeId(2), node());
+    assert!(!m.serves(NodeId(2), &SHA_A), "a node without the copy");
+    let tag =
+        |k: &str, v: &str| vec![("dc".to_owned(), "a".to_owned()), (k.to_owned(), v.to_owned())];
+    assert!(tagged_for_inference(&tag(INFERENCE_TAG.0, INFERENCE_TAG.1)));
+    assert!(!tagged_for_inference(&tag(INFERENCE_TAG.0, "analytics")));
+    assert!(!tagged_for_inference(&[]));
 }

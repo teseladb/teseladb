@@ -191,6 +191,12 @@ impl OpKernel for QAttention {
         self.packed.as_ref().map_or(0, |p| p.heads.iter().map(PackedQuantB::size_in_bytes).sum())
     }
 
+    fn packed_buffers<'s>(&'s self, out: &mut Vec<&'s [u8]>) {
+        if let Some(p) = &self.packed {
+            out.extend(p.heads.iter().flat_map(PackedQuantB::buffers));
+        }
+    }
+
     /// The weights of each head of Q, K and V packed, the same with every kernel: the panels have one layout for all
     /// of them.
     fn pre_pack_bound(&self, input: usize, weights: &Tensor<'_>) -> Option<usize> {

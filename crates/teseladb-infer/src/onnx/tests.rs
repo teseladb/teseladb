@@ -365,12 +365,17 @@ fn external_data_file_too_small_or_offset_past_its_end() {
         err,
         OnnxError::ExternalOutOfBounds {
             tensor: "span".into(),
+            location: "ext.bin".into(),
             offset: 8,
             length: 16,
             file_len: 16
         }
     );
-    assert!(err.to_string().contains("out of bounds"));
+    // The contract's refusal names the file (`contracts/onnx-import.md`, «Rechazos»).
+    assert_eq!(
+        err.to_string(),
+        "external data of tensor 'span' at 'ext.bin': offset 8 and length 16 are out of bounds of a file of 16 bytes"
+    );
     let t = tensor_external("far", FLOAT, &[0], &[("location", "ext.bin"), ("offset", "17")]);
     let file = model_with_initializer(&t);
     assert!(matches!(read_initializer(&file, &files), Err(OnnxError::ExternalOutOfBounds { .. })));
@@ -779,6 +784,17 @@ fn nested_messages_over_the_depth_limit() {
     }
     let file = model(8, &[opset13()], &inner).finish();
     assert_eq!(read(&file, &NoExternalFiles).err(), Some(OnnxError::SubgraphTooDeep { limit: 8 }));
+}
+
+/// A value whose type is set to no kind at all (an empty `TypeProto`, as a function body's value may carry) has no
+/// type, as the original's `NodeArg` keeps it, and the model reads.
+#[test]
+fn a_value_of_an_empty_type_has_no_type() {
+    let mut vi = Writer::new();
+    vi.string(1, "self_0").message(2, &Writer::new());
+    let g = graph("g", &[], &[], &[vi], &[]);
+    let file = model(8, &[opset13()], &g).finish();
+    assert_eq!(read(&file, &NoExternalFiles).err(), None);
 }
 
 #[test]

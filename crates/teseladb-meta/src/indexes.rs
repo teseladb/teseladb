@@ -319,6 +319,18 @@ impl SearchIndexEntry {
             && self.models.iter().all(SearchModelPin::is_provider)
     }
 
+    /// Whether its vectors come from derived writes with the catalog `models` (026 FR-065, FR-084): a `vectorSearch`
+    /// index whose every pinned model is one of its tenant's provider or a model of level 2 of the catalog. A pin the
+    /// catalog lost counts as not derived.
+    #[must_use]
+    pub fn derives_in(&self, models: &EmbeddingModels) -> bool {
+        self.kind == SearchIndexKind::VectorSearch
+            && !self.models.is_empty()
+            && self.models.iter().all(|pin| {
+                pin.is_provider() || Self::pinned_level(models, pin) == Some(ModelLevel::Encoder)
+            })
+    }
+
     /// The embedding `$listSearchIndexes` shows of the index (026 FR-037): each pinned model with the version and the
     /// level the catalog gives, with `progress`. `None` for an index that pins no model, or one with a model neither
     /// the cluster's catalog nor a tenant's provider names.

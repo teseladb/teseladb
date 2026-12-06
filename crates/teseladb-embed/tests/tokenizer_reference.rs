@@ -127,3 +127,190 @@ fn wordpiece_multilingual_gives_the_reference_ids() {
 fn wordpiece_english_gives_the_reference_ids() {
     matches_the_reference(file(), RECORDS[3]);
 }
+
+/// The tokenizers of the level-2 models (026 T310, FR-020, SC-002): each `tokenizer.json` of the list, found by its
+/// SHA-256 among the files `scripts/fetch-pinned.sh scripts/embed-weights.sha256` brings, read by the importer and run
+/// as a graph model file carries it, gives the reference's ids of `tests/data/graph_tokenizer_ids.bin` for every
+/// seeded text: the special tokens around the text and the cut at the model's maximum length. That file keeps no text
+/// either; its layout is in `embed/differential/tokenizer/graph_diff.py` of the compatibility repository.
+mod graph {
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    use super::support::model_data::Reader;
+    use super::support::reference::{self, Answer};
+    use super::support::texts::{SEED, texts};
+    use super::texts_read;
+    use teseladb_embed::convert::tokenizer::Cap;
+    use teseladb_embed::import::TokenizerConfig;
+    use teseladb_embed::tokenizer::graph::GraphScratch;
+
+    /// The file's path in the repository, as `scripts/embed-vectors.sha256` names it.
+    const PATH: &str = "crates/teseladb-embed/tests/data/graph_tokenizer_ids.bin";
+    const DATA: &[u8] = include_bytes!("data/graph_tokenizer_ids.bin");
+    const MAGIC: &[u8] = b"TGID";
+    const VERSION: u32 = 1;
+    /// The records of the file, in its order: one per `tokenizer.json` of the level-2 models.
+    pub const RECORDS: [&str; 6] = [
+        "wordpiece-uncased-a",
+        "wordpiece-uncased-b",
+        "wordpiece-uncased-c",
+        "wordpiece-multilingual-uncased",
+        "unigram-multilingual",
+        "bpe-multilingual",
+    ];
+
+    struct Record {
+        name: String,
+        sha256: String,
+        max_tokens: u32,
+        answers: Vec<Answer>,
+    }
+
+    struct File {
+        seed: u64,
+        count: usize,
+        texts_digest: [u8; 32],
+        records: Vec<Record>,
+    }
+
+    fn file() -> &'static File {
+        static FILE: OnceLock<File> = OnceLock::new();
+        FILE.get_or_init(|| read(texts_read()))
+    }
+
+    fn read(texts: usize) -> File {
+        let mut r = Reader::new(DATA);
+        assert_eq!(r.take(4), MAGIC);
+        assert_eq!(r.u32(), VERSION);
+        let seed = r.u64();
+        let count = r.u32() as usize;
+        let texts_digest: [u8; 32] = r.take(32).try_into().unwrap();
+        let records = (0..r.u32())
+            .map(|_| {
+                let len = r.u32() as usize;
+                let name = String::from_utf8(r.take(len).to_vec()).unwrap();
+                let sha256 = reference::hex(r.take(32));
+                let max_tokens = r.u32();
+                let len = r.u32() as usize;
+                let mut section = Reader::new(r.take(len));
+                let answers = (0..count.min(texts))
+                    .map(|_| {
+                        let head = section.varint();
+                        let ids = (0..head / 2).map(|_| section.varint() as u32).collect();
+                        Answer { ids, cut: head % 2 == 1 }
+                    })
+                    .collect();
+                Record { name, sha256, max_tokens, answers }
+            })
+            .collect();
+        assert!(r.at_end(), "bytes left after the records");
+        File { seed, count, texts_digest, records }
+    }
+
+    /// Every file called `name` under `dir`.
+    fn files_named(dir: &Path, name: &str, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files_named(&path, name, out);
+            } else if path.file_name().is_some_and(|n| n == name) {
+                out.push(path);
+            }
+        }
+    }
+
+    /// The pinned `tokenizer.json` whose SHA-256 is `sha256`.
+    fn pinned_tokenizer(sha256: &str) -> Vec<u8> {
+        let mut paths = Vec::new();
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tools/embed");
+        files_named(&dir, "tokenizer.json", &mut paths);
+        paths
+            .iter()
+            .filter_map(|p| std::fs::read(p).ok())
+            .find(|bytes| reference::hex(&teseladb_hash::sha256(bytes)) == sha256)
+            .unwrap_or_else(|| {
+                panic!("no tokenizer.json of SHA-256 {sha256}; run scripts/fetch-pinned.sh scripts/embed-weights.sha256")
+            })
+    }
+
+    #[test]
+    fn the_file_is_the_pinned_one_of_the_seeded_texts() {
+        let pinned =
+            reference::pinned(PATH).expect("a line for the file in scripts/embed-vectors.sha256");
+        if !cfg!(miri) {
+            assert_eq!(reference::hex(&teseladb_hash::sha256(DATA)), pinned);
+        }
+        let file = file();
+        assert_eq!((file.seed, file.count), (SEED, super::TEXTS));
+        let names: Vec<&str> = file.records.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, RECORDS);
+        if !cfg!(miri) {
+            let mut framed = Vec::new();
+            for text in texts(file.seed).take(file.count) {
+                framed.extend_from_slice(&(text.len() as u32).to_le_bytes());
+                framed.extend_from_slice(text.as_bytes());
+            }
+            assert_eq!(teseladb_hash::sha256(&framed), file.texts_digest);
+        }
+    }
+
+    /// Every text gives the reference's ids and cut with the tokenizer of `record`.
+    pub fn matches_the_reference(record: &str) {
+        let r = file().records.iter().find(|r| r.name == record).unwrap();
+        let json = pinned_tokenizer(&r.sha256);
+        let config = TokenizerConfig::from_json(&json, Cap::Graph).expect("the importer reads it");
+        let tokenizer = config.tokenizer(r.max_tokens).expect("the tokenizer builds");
+        let mut scratch = GraphScratch::new();
+        let mut differing = Vec::new();
+        for (i, (text, answer)) in texts(SEED).zip(&r.answers).enumerate() {
+            let mut ids = Vec::new();
+            let summary = tokenizer.encode(&text, &mut scratch, &mut ids);
+            if ids != answer.ids || summary.truncated != answer.cut {
+                differing.push(format!(
+                    "text {i} {text:?}: ids {ids:?} cut {}, reference {:?} cut {}",
+                    summary.truncated, answer.ids, answer.cut
+                ));
+            }
+        }
+        assert!(
+            differing.is_empty(),
+            "{record}: {} texts differ, the first: {}",
+            differing.len(),
+            differing[0]
+        );
+    }
+}
+
+#[test]
+fn graph_wordpiece_uncased_a_gives_the_reference_ids() {
+    graph::matches_the_reference(graph::RECORDS[0]);
+}
+
+#[test]
+fn graph_wordpiece_uncased_b_gives_the_reference_ids() {
+    graph::matches_the_reference(graph::RECORDS[1]);
+}
+
+#[test]
+fn graph_wordpiece_uncased_c_gives_the_reference_ids() {
+    graph::matches_the_reference(graph::RECORDS[2]);
+}
+
+#[test]
+fn graph_wordpiece_multilingual_gives_the_reference_ids() {
+    graph::matches_the_reference(graph::RECORDS[3]);
+}
+
+#[test]
+fn graph_unigram_multilingual_gives_the_reference_ids() {
+    graph::matches_the_reference(graph::RECORDS[4]);
+}
+
+#[test]
+fn graph_bpe_multilingual_gives_the_reference_ids() {
+    graph::matches_the_reference(graph::RECORDS[5]);
+}

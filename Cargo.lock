@@ -135,9 +135,30 @@ name = "teseladb-embed"
 version = "0.1.0"
 dependencies = [
  "teseladb-hash",
+ "teseladb-infer",
+ "teseladb-infer-ops",
  "teseladb-json",
  "teseladb-keys",
+ "teseladb-names",
+ "teseladb-sqltest",
  "teseladb-types",
+]
+
+[[package]]
+name = "teseladb-embed-default"
+version = "0.1.0"
+dependencies = [
+ "teseladb-embed",
+ "teseladb-names",
+]
+
+[[package]]
+name = "teseladb-embedgen"
+version = "0.1.0"
+dependencies = [
+ "teseladb-embed",
+ "teseladb-hash",
+ "teseladb-names",
 ]
 
 [[package]]
@@ -207,6 +228,7 @@ version = "0.1.0"
 dependencies = [
  "teseladb-infer-math",
  "teseladb-names",
+ "teseladb-sqltest",
 ]
 
 [[package]]
@@ -235,6 +257,7 @@ dependencies = [
  "teseladb-lsm",
  "teseladb-raft",
  "teseladb-raftlog",
+ "teseladb-sqltest",
  "teseladb-stages",
  "teseladb-sys",
  "teseladb-tls",
@@ -458,10 +481,14 @@ dependencies = [
  "teseladb-columns",
  "teseladb-crypto",
  "teseladb-embed",
+ "teseladb-embed-default",
  "teseladb-exec",
  "teseladb-hash",
  "teseladb-hlc",
  "teseladb-http",
+ "teseladb-infer",
+ "teseladb-infer-math",
+ "teseladb-infer-ops",
  "teseladb-io",
  "teseladb-json",
  "teseladb-keys",
@@ -713,6 +740,9 @@ name = "teseladb-upgrade"
 version = "0.1.0"
 dependencies = [
  "teseladb-bson",
+ "teseladb-embed",
+ "teseladb-infer",
+ "teseladb-infer-ops",
 ]
 
 [[package]]

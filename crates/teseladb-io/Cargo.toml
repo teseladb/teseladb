@@ -28,6 +28,8 @@ teseladb = { path = "../teseladb-engine", default-features = false }
 [dev-dependencies]
 teseladb-crypto = { workspace = true }
 teseladb-lsm = { path = "../teseladb-lsm" }
+# The fuzzing loop and the counting allocator of infer_frames_fuzz (026 T332).
+teseladb-sqltest = { path = "../teseladb-sqltest" }
 
 # One engine per process (D4): its cases run in order in one `main`.
 [[test]]

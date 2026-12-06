@@ -5,7 +5,7 @@
 //! and the shapes of its values.
 
 use crate::model::{AttrValue, Node, Weight};
-use crate::optimize::graph_edit::{Editor, is_scalar, since_version, weight_f64s};
+use crate::optimize::graph_edit::{Editor, is_scalar, since_version, weight_f64s, weight_i64s};
 use crate::tensor::{DataType, Dim};
 
 /// The absolute tolerance of [`is_initializer_with_expected_value`].
@@ -32,11 +32,23 @@ pub fn is_initializer_with_expected_value(
     value: Option<u32>,
     expected: f32,
 ) -> bool {
-    let Some(v) = value.and_then(|v| graph.value(v)) else { return false };
-    if !is_scalar(v) {
-        return false;
-    }
-    let Some(weight) = constant_weight(graph, weights, value) else { return false };
+    scalar_weight(graph, weights, value, true).is_some_and(|w| float_weight_is(w, expected))
+}
+
+/// Whether a value is a scalar weight of this graph, constant or not, of a floating type equal to `expected`, as the
+/// original's `IsInitializerWithExpectedValue` of a float that does not ask for a constant.
+#[must_use]
+pub fn is_initialized_with_expected_value(
+    graph: &Editor,
+    weights: &[Weight<'_>],
+    value: Option<u32>,
+    expected: f32,
+) -> bool {
+    scalar_weight(graph, weights, value, false).is_some_and(|w| float_weight_is(w, expected))
+}
+
+/// Whether the first element of a floating weight is `expected` within the original's tolerance.
+fn float_weight_is(weight: &Weight<'_>, expected: f32) -> bool {
     let Some(&first) = weight_f64s(weight).first() else { return false };
     let expected = f64::from(expected);
     match weight.dtype {
@@ -46,15 +58,19 @@ pub fn is_initializer_with_expected_value(
                     && expected.is_infinite()
                     && first.is_sign_negative() == expected.is_sign_negative();
             }
-            (first - expected).abs() <= ATOL + RTOL * expected.abs()
+            within_tolerance(first, expected)
         }
         DataType::F64 => {
-            !first.is_nan()
-                && !first.is_infinite()
-                && (first - expected).abs() <= ATOL + RTOL * expected.abs()
+            !first.is_nan() && !first.is_infinite() && within_tolerance(first, expected)
         }
         _ => false,
     }
+}
+
+/// The original's comparison `!(diff > atol + rtol * |expected|)`: an expected NaN matches any finite element.
+fn within_tolerance(first: f64, expected: f64) -> bool {
+    let diff = (first - expected).abs();
+    diff.partial_cmp(&(ATOL + RTOL * expected.abs())) != Some(std::cmp::Ordering::Greater)
 }
 
 /// The element type of a value, if it is known.
@@ -230,4 +246,175 @@ pub fn standard_opset(graph: &Editor) -> i64 {
         .map(|n| n.version)
         .max()
         .unwrap_or(0)
+}
+
+/// Whether a value is a weight of this graph or a constant one of a graph around it, as the original's
+/// `IsInitializer` that looks at the outer scope.
+#[must_use]
+pub fn is_initializer(graph: &Editor, value: Option<u32>) -> bool {
+    value.is_some_and(|v| graph.initializer_tensor(v).is_some())
+        || graph.constant_value(value).is_some()
+}
+
+/// The weight of this graph a value is, constant or not, as the original's `GetInitializedTensor`.
+#[must_use]
+pub fn initialized_weight<'a, 'w>(
+    graph: &Editor,
+    weights: &'a [Weight<'w>],
+    value: Option<u32>,
+) -> Option<&'a Weight<'w>> {
+    let tensor = graph.initializer_tensor(value?)?;
+    weights.get(tensor as usize)
+}
+
+/// The weight a scalar value is: a constant one when `is_constant`, any weight of this graph otherwise.
+fn scalar_weight<'a, 'w>(
+    graph: &Editor,
+    weights: &'a [Weight<'w>],
+    value: Option<u32>,
+    is_constant: bool,
+) -> Option<&'a Weight<'w>> {
+    if !value.and_then(|v| graph.value(v)).is_some_and(is_scalar) {
+        return None;
+    }
+    if is_constant {
+        constant_weight(graph, weights, value)
+    } else {
+        initialized_weight(graph, weights, value)
+    }
+}
+
+/// Whether a value is a constant scalar of an integer type equal to `expected`, as the original's
+/// `IsInitializerWithExpectedValue` of an integer.
+#[must_use]
+pub fn is_initializer_with_expected_int(
+    graph: &Editor,
+    weights: &[Weight<'_>],
+    value: Option<u32>,
+    expected: i64,
+) -> bool {
+    scalar_weight(graph, weights, value, true)
+        .and_then(weight_i64s)
+        .is_some_and(|v| v.first() == Some(&expected))
+}
+
+/// Whether a value is a scalar weight of this graph, constant or not, of an integer type equal to `expected`, as the
+/// original's `IsInitializerWithExpectedValue` of an integer that does not ask for a constant: a weight that is also
+/// a graph input counts.
+#[must_use]
+pub fn is_initialized_with_expected_int(
+    graph: &Editor,
+    weights: &[Weight<'_>],
+    value: Option<u32>,
+    expected: i64,
+) -> bool {
+    scalar_weight(graph, weights, value, false)
+        .and_then(weight_i64s)
+        .is_some_and(|v| v.first() == Some(&expected))
+}
+
+/// The value of a scalar weight of single precision, as the original's `GetScalarInitializerValue` of a float: a
+/// constant one when `is_constant`, any weight of this graph otherwise.
+#[must_use]
+pub fn scalar_initializer_f32(
+    graph: &Editor,
+    weights: &[Weight<'_>],
+    value: Option<u32>,
+    is_constant: bool,
+) -> Option<f32> {
+    let weight = scalar_weight(graph, weights, value, is_constant)?;
+    if weight.dtype != DataType::F32 {
+        return None;
+    }
+    weight.data.as_chunks::<4>().0.first().map(|c| f32::from_le_bytes(*c))
+}
+
+/// The elements of a constant weight of this graph of 32 or 64-bit integers, as the original's
+/// `AppendTensorFromInitializer` that asks for a constant.
+#[must_use]
+pub fn tensor_from_initializer(
+    graph: &Editor,
+    weights: &[Weight<'_>],
+    value: Option<u32>,
+) -> Option<Vec<i64>> {
+    let tensor = graph.constant_initializer(graph.value_name(value?), false)?;
+    weights.get(tensor as usize).and_then(weight_i64s)
+}
+
+/// Whether a value has the shape `expected`, as the original's `ValidateShape`: a size of 0 or less matches any.
+#[must_use]
+pub fn validate_shape(graph: &Editor, value: Option<u32>, expected: &[i64]) -> bool {
+    let Some(dims) = value_dims(graph, value) else { return false };
+    dims.len() == expected.len()
+        && dims.iter().zip(expected).all(|(d, &e)| {
+            e <= 0 || matches!(d, Dim::Value(v) if i64::try_from(*v).is_ok_and(|v| v == e))
+        })
+}
+
+/// The fixed sizes of a value of rank `rank`, when all of them are known, as the original's `IsShapeKnownOnAllDims`.
+#[must_use]
+pub fn known_dims(graph: &Editor, value: Option<u32>, rank: usize) -> Option<Vec<i64>> {
+    let dims = value_dims(graph, value)?;
+    if dims.len() != rank {
+        return None;
+    }
+    dims.iter()
+        .map(|d| match d {
+            Dim::Value(v) => i64::try_from(*v).ok(),
+            Dim::Param(_) | Dim::Unknown => None,
+        })
+        .collect()
+}
+
+/// The integers of an attribute of integers, as the original's `GetRepeatedNodeAttributeValues`.
+#[must_use]
+pub fn ints_attribute(node: &Node, name: &str) -> Option<Vec<i64>> {
+    match node.attribute(name).map(|a| &a.value) {
+        Some(AttrValue::Ints(v)) => Some(v.clone()),
+        _ => None,
+    }
+}
+
+/// Whether an attribute of integers is `expected`, as the original's `IsAttributeWithExpectedValues`.
+#[must_use]
+pub fn is_attribute_with_expected_values(node: &Node, name: &str, expected: &[i64]) -> bool {
+    ints_attribute(node, name).is_some_and(|v| v == expected)
+}
+
+/// Whether a `Shape` gives every dimension, as the original's `IsFullShapeNode`: no `start` but 0 and no `end` but
+/// the largest integer.
+#[must_use]
+pub fn is_full_shape_node(node: &Node) -> bool {
+    let int = |name: &str| node.attribute(name).and_then(crate::model::Attribute::as_int);
+    int("start").is_none_or(|s| s == 0) && int("end").is_none_or(|e| e == i64::MAX)
+}
+
+/// Removes a node and, up from it, every node left with no reader that writes no graph output, as the original's
+/// `RemoveNodesWithOneOutputBottomUp`; whether it removed any.
+pub fn remove_nodes_with_one_output_bottom_up(graph: &mut Editor, start: usize) -> bool {
+    let mut queue = std::collections::VecDeque::from([start]);
+    let mut removed: Vec<usize> = Vec::new();
+    while let Some(current) = queue.pop_front() {
+        if removed.contains(&current) || graph.node(current).is_none() {
+            continue;
+        }
+        let edges = graph.output_edges(current).len();
+        if edges > 1 || graph.node_produces_graph_output(current) {
+            continue;
+        }
+        let inputs = graph.node(current).map(|n| n.inputs.clone()).unwrap_or_default();
+        for (i, input) in inputs.iter().enumerate() {
+            if is_initializer(graph, *input) || input.is_some_and(|v| graph.is_graph_input(v)) {
+                continue;
+            }
+            if let Some(parent) = graph.input_node(current, i) {
+                queue.push_back(parent);
+            }
+        }
+        if current == start || edges == 0 {
+            graph.remove_node(current);
+            removed.push(current);
+        }
+    }
+    !removed.is_empty()
 }
