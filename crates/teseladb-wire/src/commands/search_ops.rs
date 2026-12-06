@@ -376,8 +376,9 @@ pub trait SegmentStore: Send + Sync + std::fmt::Debug {
     fn remove(&self, id: &[u8; 12]) -> Result<(), String>;
 
     /// Replaces graph file `graph` of index `id` with `bytes`, whole or not at all, as `put` its segment file: the
-    /// records of an HNSW graph kept as data of the store (026 FR-097, [`super::search_graphs`]). A store that keeps
-    /// no graph files says so.
+    /// records of an HNSW graph kept as data of the store (026 FR-097, [`super::search_graphs`]). The graph files
+    /// describe the index's segment file: a store that keeps them removes them with each `put` and `remove` of the
+    /// segment file that comes after them. A store that keeps no graph files says so.
     fn put_graph(&self, id: &[u8; 12], graph: u32, bytes: &[u8]) -> Result<(), String> {
         let _ = (id, graph, bytes);
         Err(NO_GRAPH_FILES.to_owned())

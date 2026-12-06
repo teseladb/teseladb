@@ -193,6 +193,11 @@ harness = false
 name = "search_segments_stop"
 harness = false
 
+# Its own `main`: a node whose index is written again, redefined, dropped and started again (D4).
+[[test]]
+name = "search_graph_files"
+harness = false
+
 [[test]]
 name = "sessions"
 harness = false

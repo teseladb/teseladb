@@ -16,7 +16,9 @@
 //!
 //! An index may also have graph files, `<id>-<graph>.hnsw` (026 FR-097): the records of an HNSW graph kept as data
 //! of the store, written by the same ordered writer and read by ranges off the shard, so that a search reads only
-//! the nodes its walk reaches. A restart leaves them where they are; whoever writes one removes it.
+//! the nodes its walk reaches. They describe the index's segment file: a change of the segment file (written again or
+//! removed, whatever the path: a drop, a redefinition, more changes, segments that came with a range) removes them,
+//! and a start removes those of an index without a segment file.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -78,12 +80,32 @@ struct Pending {
 }
 
 impl Pending {
-    /// Records `change` of index `id`; whether a writer has to start for it.
-    fn record(&mut self, id: File, change: Change) -> bool {
-        self.last += 1;
-        self.newest.insert(id, (self.last, change));
-        self.queue.push_back((self.last, id));
+    /// Records `change` of `file`; whether a writer has to start for it. The graph files of an index describe its
+    /// segment file, so a change of the segment file also removes those not on disk yet ([`write_change`] removes
+    /// those on disk).
+    fn record(&mut self, file: File, change: Change) -> bool {
+        self.push(file, change);
+        if file.graph.is_none() {
+            let graphs =
+                File { id: file.id, graph: Some(0) }..=File { id: file.id, graph: Some(u32::MAX) };
+            let put: Vec<File> = self
+                .newest
+                .range(graphs)
+                .filter(|(_, (_, c))| matches!(c, Change::Put(_)))
+                .map(|(f, _)| *f)
+                .collect();
+            for graph in put {
+                self.push(graph, Change::Remove);
+            }
+        }
         !std::mem::replace(&mut self.writing, true)
+    }
+
+    /// Queues `change` of `file` as its newest.
+    fn push(&mut self, file: File, change: Change) {
+        self.last += 1;
+        self.newest.insert(file, (self.last, change));
+        self.queue.push_back((self.last, file));
     }
 
     /// What `get` gives of index `id` from memory: `Some` while a change of it is not on disk.
@@ -128,9 +150,52 @@ pub struct SegmentDir {
     pending: Arc<Mutex<Pending>>,
 }
 
+/// Index `id` in hexadecimal, as its files are named.
+fn hex_of(id: &Id) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The index of a file named `<hex>`, its identifier in hexadecimal.
+fn id_of(hex: &str) -> Option<Id> {
+    if hex.len() != 2 * 12 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut id = [0u8; 12];
+    for (i, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(id)
+}
+
+/// The index of the graph file at `path`, `<id>-<graph>.hnsw`; `None` for any other file.
+fn graph_of(path: &Path) -> Option<Id> {
+    if path.extension()? != GRAPH_EXT {
+        return None;
+    }
+    let (hex, graph) = path.file_stem()?.to_str()?.split_once('-')?;
+    graph.parse::<u32>().ok()?;
+    id_of(hex)
+}
+
+/// Removes from `dir` every graph file of index `id`, and syncs the directory when one went.
+fn remove_graph_files(dir: &Path, id: &Id) -> std::io::Result<()> {
+    let mut removed = false;
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if graph_of(&path) == Some(*id) {
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                r => r?,
+            }
+            removed = true;
+        }
+    }
+    if removed { teseladb_io::files::sync_dir(dir) } else { Ok(()) }
+}
+
 /// The path of `file` in `dir`.
 fn file_of(dir: &Path, file: &File) -> PathBuf {
-    let hex: String = file.id.iter().map(|b| format!("{b:02x}")).collect();
+    let hex = hex_of(&file.id);
     match file.graph {
         None => dir.join(format!("{hex}.{SEGMENT_EXT}")),
         Some(n) => dir.join(format!("{hex}-{n}.{GRAPH_EXT}")),
@@ -160,22 +225,32 @@ fn read_range(path: &Path, offset: u64, len: usize) -> std::io::Result<Option<Ve
 }
 
 /// Writes `change` of index `id` to its file in `dir`: whole under another name, synced, renamed
-/// and the directory synced; or removed and the directory synced.
+/// and the directory synced; or removed and the directory synced. A change of a segment file also removes the
+/// index's graph files on disk, which describe the segment file it replaces or removes.
 fn write_change(dir: &Path, id: &File, change: &Change) -> Result<(), String> {
     let path = file_of(dir, id);
-    let done = match change {
+    let written = write_file_change(dir, &path, change);
+    let done = match id.graph {
+        None => written.and_then(|()| remove_graph_files(dir, &id.id)),
+        Some(_) => written,
+    };
+    done.map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Writes `change` to the file at `path` in `dir`.
+fn write_file_change(dir: &Path, path: &Path, change: &Change) -> std::io::Result<()> {
+    match change {
         Change::Put(bytes) => {
             let tmp = path.with_extension(WRITING_EXT);
             teseladb_io::files::write_whole(&tmp, bytes)
-                .and_then(|()| std::fs::rename(&tmp, &path))
+                .and_then(|()| std::fs::rename(&tmp, path))
                 .and_then(|()| teseladb_io::files::sync_dir(dir))
         }
-        Change::Remove => match std::fs::remove_file(&path) {
+        Change::Remove => match std::fs::remove_file(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             r => r.and_then(|()| teseladb_io::files::sync_dir(dir)),
         },
-    };
-    done.map_err(|e| format!("{}: {e}", path.display()))
+    }
 }
 
 /// The changes, locked.
@@ -291,21 +366,32 @@ impl SegmentStore for SegmentDir {
 /// Opens the segment files of `data`'s directory for `indexes`: creates the directory, gives
 /// `indexes` every file already there and removes those that cannot be read (their index is
 /// built again), and keeps the segments in that directory from now on. Runs before the engine.
+/// The graph files of an index left without a segment file (dropped before their removal reached the disk, or
+/// whose segment file was damaged) go too (026 FR-097).
 pub fn open(data: &Path, indexes: &mut SearchIndexes) -> std::io::Result<()> {
     let dir = data.join(DIRECTORY);
     std::fs::create_dir_all(&dir)?;
+    let mut kept = std::collections::BTreeSet::new();
+    let mut graphs = Vec::new();
     for entry in std::fs::read_dir(&dir)? {
         let path = entry?.path();
         match path.extension().and_then(|e| e.to_str()) {
             Some(SEGMENT_EXT) => {
                 if !indexes.restore(&std::fs::read(&path)?) {
                     std::fs::remove_file(&path)?;
+                    continue;
                 }
+                let stem = path.file_stem().and_then(|s| s.to_str());
+                kept.extend(stem.and_then(id_of));
             }
             // A file a crash left half written.
             Some(WRITING_EXT) => std::fs::remove_file(&path)?,
+            Some(GRAPH_EXT) => graphs.extend(graph_of(&path).map(|id| (id, path))),
             _ => {}
         }
+    }
+    for (_, path) in graphs.iter().filter(|(id, _)| !kept.contains(id)) {
+        std::fs::remove_file(path)?;
     }
     indexes.set_store(Arc::new(SegmentDir::at(dir)));
     Ok(())
@@ -436,6 +522,7 @@ mod tests {
         open(&data, &mut SearchIndexes::default()).expect("open");
         let store = SegmentDir::at(data.join(DIRECTORY));
         let id = [5u8; 12];
+        store.put(&id, &shipped().encode(&id)).expect("its segment file");
         let bytes: Vec<u8> = (0..5_000u32).map(|i| (i % 251) as u8).collect();
         store.put_graph(&id, 3, &bytes).expect("put");
         let path = data.join(DIRECTORY).join("050505050505050505050505-3.hnsw");
@@ -444,8 +531,8 @@ mod tests {
         assert_eq!(store.read_graph(&id, 3, 4_990, 10).unwrap(), Some(bytes[4_990..].to_vec()));
         assert!(store.read_graph(&id, 3, 4_995, 10).is_err(), "past the end");
         assert_eq!(store.read_graph(&id, 4, 0, 1).unwrap(), None, "another graph");
-        assert_eq!(store.get(&id).unwrap(), None, "the segment file is another file");
-        // A restart leaves graph files alone.
+        assert_eq!(store.get(&id).unwrap(), Some(shipped().encode(&id)), "another file");
+        // A restart leaves the graph files of an index with a segment file.
         open(&data, &mut SearchIndexes::default()).expect("reopen");
         assert!(path.exists());
         store.remove_graph(&id, 3).expect("remove");
@@ -502,6 +589,96 @@ mod tests {
             let most = if q == Quantization::None { 1_000 } else { 1_400 };
             assert!(stored.nodes_read() < most, "{} nodes read", stored.nodes_read());
         }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    /// The graph files in `dir`, by name.
+    fn graph_files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".hnsw"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// 026 FR-097: the graph files of an index describe its segment file, so a segment file written again (a rewrite,
+    /// a redefinition, segments that came with a range) or removed (a drop) takes them away, on disk and in memory;
+    /// those of another index stay.
+    #[test]
+    fn a_segment_file_written_or_removed_takes_its_graph_files() {
+        let data = scratch("graph-follow");
+        open(&data, &mut SearchIndexes::default()).expect("open");
+        let dir = data.join(DIRECTORY);
+        let store = SegmentDir::at(dir.clone());
+        let (id, other) = ([5u8; 12], [6u8; 12]);
+        store.put(&id, &shipped().encode(&id)).expect("put");
+        for graph in [0, 3, 12] {
+            store.put_graph(&id, graph, b"graph").expect("put");
+        }
+        store.put_graph(&other, 0, b"other").expect("put");
+        // A graph file a writer of an earlier start left on disk.
+        std::fs::write(dir.join("050505050505050505050505-40.hnsw"), b"old").unwrap();
+        assert_eq!(graph_files(&dir).len(), 5);
+        // A rewrite.
+        store.put(&id, &shipped().encode(&id)).expect("rewritten");
+        assert_eq!(graph_files(&dir), ["060606060606060606060606-0.hnsw"]);
+        assert_eq!(store.read_graph(&id, 3, 0, 1).unwrap(), None);
+        assert_eq!(store.read_graph(&other, 0, 0, 5).unwrap(), Some(b"other".to_vec()));
+        // A graph written after the segment file stays until the next change of it.
+        store.put_graph(&id, 1, b"graph").expect("put");
+        assert_eq!(graph_files(&dir).len(), 2);
+        // A drop.
+        store.remove(&id).expect("removed");
+        assert_eq!(graph_files(&dir), ["060606060606060606060606-0.hnsw"]);
+        assert_eq!(store.read_graph(&id, 1, 0, 1).unwrap(), None);
+        assert_eq!(store.failed(), 0);
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    /// A graph change not on disk yet goes with the change of its segment file that comes after it: the read gives
+    /// none at once, and nothing of it reaches the disk.
+    #[test]
+    fn a_graph_change_in_memory_goes_with_a_later_segment_change() {
+        let mut p = Pending::default();
+        let (id, other) = ([5u8; 12], [6u8; 12]);
+        let graph = |id, g| File { id, graph: Some(g) };
+        p.record(graph(id, 2), put(b"graph"));
+        p.record(graph(other, 2), put(b"other"));
+        p.record(segment(id), put(b"segment"));
+        assert_eq!(p.newest(&graph(id, 2)), Some(None), "removed with its segment file");
+        assert_eq!(p.newest(&graph(other, 2)), Some(Some(b"other".to_vec())));
+        let mut order = Vec::new();
+        while let Some((n, file, change)) = p.next() {
+            order.push((file, change));
+            p.done(n, &file, true);
+        }
+        let want = [
+            (graph(other, 2), put(b"other")),
+            (segment(id), put(b"segment")),
+            (graph(id, 2), Change::Remove),
+        ];
+        assert_eq!(order, want);
+        assert!(p.newest.is_empty());
+    }
+
+    /// At start the node removes the graph files of an index without a segment file (dropped while their removal had
+    /// not reached the disk, or whose file was damaged) and keeps those of an index it serves.
+    #[test]
+    fn a_start_removes_the_graph_files_of_an_index_without_a_segment_file() {
+        let data = scratch("graph-orphans");
+        open(&data, &mut SearchIndexes::default()).expect("open");
+        let dir = data.join(DIRECTORY);
+        let id = [5u8; 12];
+        std::fs::write(dir.join("050505050505050505050505.seg"), shipped().encode(&id)).unwrap();
+        std::fs::write(dir.join("050505050505050505050505-0.hnsw"), b"kept").unwrap();
+        std::fs::write(dir.join("060606060606060606060606-0.hnsw"), b"no segment").unwrap();
+        std::fs::write(dir.join("070707070707070707070707.seg"), b"damaged").unwrap();
+        std::fs::write(dir.join("070707070707070707070707-1.hnsw"), b"damaged segment").unwrap();
+        std::fs::write(dir.join("notes.hnsw"), b"not a graph file").unwrap();
+        open(&data, &mut SearchIndexes::default()).expect("reopen");
+        assert_eq!(graph_files(&dir), ["050505050505050505050505-0.hnsw", "notes.hnsw"]);
         std::fs::remove_dir_all(&data).unwrap();
     }
 }
