@@ -166,6 +166,12 @@ crates/teseladb-infer-ops/src/contrib/encoder/simplified_layer_norm.rs
 crates/teseladb-infer-ops/src/contrib/encoder/simplified_layer_norm_tests.rs
 crates/teseladb-infer-ops/src/contrib/encoder/skip_layer_norm.rs
 crates/teseladb-infer-ops/src/contrib/encoder/skip_layer_norm_tests.rs
+crates/teseladb-infer-ops/src/contrib/fused/tests/activation_op.rs
+crates/teseladb-infer-ops/src/contrib/fused/tests/dynamic_slice_op.rs
+crates/teseladb-infer-ops/src/contrib/fused/tests/element_wise_ops.rs
+crates/teseladb-infer-ops/src/contrib/fused/tests/fastgelu_op.rs
+crates/teseladb-infer-ops/src/contrib/fused/tests/fused_conv.rs
+crates/teseladb-infer-ops/src/contrib/fused/tests/fused_matmul_op.rs
 crates/teseladb-infer-ops/src/llm/attention.rs
 crates/teseladb-infer-ops/src/llm/attention_helper.rs
 crates/teseladb-infer-ops/src/llm/rotary_embedding.rs

@@ -684,6 +684,71 @@ pub(crate) fn activation_inputs_f32() -> Vec<Vec<f32>> {
     sets
 }
 
+/// The error function in double, by its series near 0 and its continued fraction away from it.
+pub(crate) fn erf(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    let a = x.abs();
+    // Beyond 6 the complement is below half the double's epsilon: the error function rounds to 1.
+    if a >= 6.0 {
+        return 1f64.copysign(x);
+    }
+    if a < 2.5 {
+        let (mut term, mut sum, mut n) = (a, a, 0.0);
+        while term.abs() > 1e-17 * sum.abs() {
+            n += 1.0;
+            term *= -a * a / n;
+            sum += term / (2.0 * n + 1.0);
+        }
+        return (2.0 / std::f64::consts::PI.sqrt() * sum).copysign(x);
+    }
+    let mut fraction = 0.0;
+    for k in (1..60).rev() {
+        fraction = f64::from(k) / 2.0 / (a + fraction);
+    }
+    let erfc = (-a * a).exp() / std::f64::consts::PI.sqrt() / (a + fraction);
+    (1.0 - erfc).copysign(x)
+}
+
+/// The original's expected Gelu with the error function, `x * 0.5 * (1 + erf(x / sqrt(2)))`, worked in double and
+/// rounded once to float so that its tails hold.
+pub(crate) fn gelu_erf(x: f32) -> f32 {
+    (0.5 * f64::from(x) * (1.0 + erf(f64::from(x) * std::f64::consts::FRAC_1_SQRT_2))) as f32
+}
+
+/// The absolute tolerance the original's `TestActivationOp` gives QuickGelu.
+const QUICK_GELU_ABS_ERROR: f64 = 0.0001;
+
+/// The original's `TestActivationOp`: `op` of `domain` at `opset` with float `attributes` and `strings` on each set of
+/// `inputs`, a run per set, against `f` of each element; QuickGelu with the original's tolerance.
+pub(crate) fn test_activation_op<T: Element>(
+    op: &'static str,
+    opset: i64,
+    domain: &'static str,
+    inputs: &[Vec<T>],
+    f: impl Fn(T) -> T,
+    attributes: &[(&str, f32)],
+    strings: &[(&str, &str)],
+) {
+    for input in inputs {
+        let mut test = OpTester::with_domain(op, opset, domain);
+        for &(name, value) in attributes {
+            test.add_attribute_float(name, value);
+        }
+        for &(name, value) in strings {
+            test.add_attribute_string(name, value);
+        }
+        let output: Vec<T> = input.iter().map(|&x| f(x)).collect();
+        test.add_input::<T>(&[input.len()], input);
+        test.add_output::<T>(&[output.len()], &output);
+        if op == "QuickGelu" {
+            test.set_output_abs_err(QUICK_GELU_ABS_ERROR);
+        }
+        test.run();
+    }
+}
+
 /// Whether `got` is `expected`: the same type and shape and each element equal, floats within the tolerance.
 pub(crate) fn compare(
     expected: &Tensor<'_>,
