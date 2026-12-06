@@ -2,7 +2,8 @@
 # Tests of scripts/fetch-pinned.sh (D-042, D-043) with a local source over file://: the files of
 # a list arrive with their SHA-256, in subdirectories too; a second run downloads nothing; a file
 # whose SHA-256 does not match is refused and not left in place; a source without the file fails;
-# a list without its source or destination is a usage error.
+# a missing source directory is named; a `# local` list is skipped with its reason; an empty list,
+# a list without file lines and a list without its source or destination are usage errors.
 #   scripts/tests/fetch_pinned_test.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -134,11 +135,75 @@ ok=1
 [[ $rc -eq 1 && ! -e $origin/sub/two.json ]] && grep -q "sub/two.json has SHA-256 .*; not used" <<<"$out" && ok=0
 check "a compat file with another SHA-256 fails (exit $rc)" "$ok" "$out"
 
+# A file:// source whose directory does not exist fails and says so, besides the files it lacks.
+NOWHERE_LIST=$WORK/repo/scripts/nowhere.sha256
+{
+  echo "# source file://$WORK/nowhere"
+  echo "# dest .tools/nowhere"
+  (cd "$WORK/source" && shasum -a 256 one.json)
+} >"$NOWHERE_LIST"
+out=$(TESELADB_FETCH_RETRIES=0 "$WORK/repo/scripts/fetch-pinned.sh" "$NOWHERE_LIST" 2>&1) && rc=0 || rc=$?
+ok=1
+[[ $rc -eq 1 ]] && grep -q "$WORK/nowhere does not exist" <<<"$out" &&
+  grep -q "1 of 1 files of .*nowhere.sha256 not fetched" <<<"$out" && ok=0
+check "a missing source directory fails and is named (exit $rc)" "$ok" "$out"
+
+# A `# local <how>` list holds files made on this machine, not downloaded. With no source it is skipped with that
+# message; with a source directory that is not there yet it is skipped too, naming the directory; with the
+# directory there its files are copied and checked like any other.
+LOCAL_ONLY=$WORK/repo/scripts/local-only.sha256
+{
+  echo "# local the tests compute these digests"
+  (cd "$WORK/source" && shasum -a 256 one.json)
+} >"$LOCAL_ONLY"
+out=$("$WORK/repo/scripts/fetch-pinned.sh" "$LOCAL_ONLY" 2>&1) && rc=0 || rc=$?
+ok=1
+[[ $rc -eq 0 ]] && grep -q "local-only.sha256 is produced locally, not downloaded: the tests compute these digests" \
+  <<<"$out" && grep -q "skipped" <<<"$out" && ok=0
+check "a local list without a source is skipped with its reason (exit $rc)" "$ok" "$out"
+
+LOCAL_SOURCE=$WORK/repo/scripts/local-source.sha256
+{
+  echo "# local written by the export tool"
+  echo "# source file://$WORK/exported"
+  echo "# dest .tools/exported"
+  (cd "$WORK/source" && shasum -a 256 one.json)
+} >"$LOCAL_SOURCE"
+out=$("$WORK/repo/scripts/fetch-pinned.sh" "$LOCAL_SOURCE" 2>&1) && rc=0 || rc=$?
+ok=1
+[[ $rc -eq 0 && ! -e $WORK/repo/.tools/exported/one.json ]] &&
+  grep -q "local-source.sha256 is produced locally, not downloaded: written by the export tool" <<<"$out" &&
+  grep -q "$WORK/exported does not exist; skipped" <<<"$out" && ok=0
+check "a local list whose source is not there yet is skipped (exit $rc)" "$ok" "$out"
+
+mkdir -p "$WORK/exported"
+cp "$WORK/source/one.json" "$WORK/exported/one.json"
+out=$("$WORK/repo/scripts/fetch-pinned.sh" "$LOCAL_SOURCE" 2>&1) && rc=0 || rc=$?
+ok=1
+[[ $rc -eq 0 ]] && cmp -s "$WORK/repo/.tools/exported/one.json" "$WORK/source/one.json" &&
+  grep -q "1 downloaded" <<<"$out" && ok=0
+check "a local list whose source is there is copied and checked (exit $rc)" "$ok" "$out"
+
+# An empty list, a list with no file lines and a header-less list are usage errors that say why.
+: >"$WORK/empty.sha256"
+out=$("$WORK/repo/scripts/fetch-pinned.sh" "$WORK/empty.sha256" 2>&1) && rc=0 || rc=$?
+check "an empty list (exit $rc)" "$([[ $rc -eq 2 ]] && grep -q "empty.sha256 is empty" <<<"$out" && echo 0 || echo 1)" \
+  "$out"
+grep '^#' "$LIST" >"$WORK/headers-only.sha256"
+out=$("$WORK/repo/scripts/fetch-pinned.sh" "$WORK/headers-only.sha256" 2>&1) && rc=0 || rc=$?
+check "a list with no file lines (exit $rc)" \
+  "$([[ $rc -eq 2 ]] && grep -q "headers-only.sha256 has no file lines" <<<"$out" && echo 0 || echo 1)" "$out"
+grep -v '^#' "$LIST" >"$WORK/headerless.sha256"
+out=$("$WORK/repo/scripts/fetch-pinned.sh" "$WORK/headerless.sha256" 2>&1) && rc=0 || rc=$?
+check "a header-less list (exit $rc)" "$([[ $rc -eq 2 ]] && grep -q "headerless.sha256 has no '# source <url>' line" \
+  <<<"$out" && grep -q "'# local <how it is produced>'" <<<"$out" && echo 0 || echo 1)" "$out"
+
 # A list without its source or destination, and no list at all, are usage errors.
 for header in "# source" "# dest"; do
   grep -v "^$header " "$LIST" >"$WORK/partial.sha256"
   out=$("$WORK/repo/scripts/fetch-pinned.sh" "$WORK/partial.sha256" 2>&1) && rc=0 || rc=$?
-  check "a list without '$header' (exit $rc)" "$([[ $rc -eq 2 ]] && echo 0 || echo 1)" "$out"
+  check "a list without '$header' (exit $rc)" "$([[ $rc -eq 2 ]] && grep -q "partial.sha256 has no '$header " <<<"$out" \
+    && echo 0 || echo 1)" "$out"
 done
 out=$("$WORK/repo/scripts/fetch-pinned.sh" 2>&1) && rc=0 || rc=$?
 check "no list (exit $rc)" "$([[ $rc -eq 2 ]] && echo 0 || echo 1)" "$out"
