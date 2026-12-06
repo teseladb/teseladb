@@ -187,6 +187,7 @@ crates/teseladb-infer-ops/src/contrib/quantized/attention_quant.rs
 crates/teseladb-infer-ops/src/contrib/quantized/common.rs
 crates/teseladb-infer-ops/src/contrib/quantized/dynamic_quantize_matmul.rs
 crates/teseladb-infer-ops/src/contrib/quantized/matmul_integer16.rs
+crates/teseladb-infer-ops/src/contrib/quantized/qembed_layer_norm.rs
 crates/teseladb-infer-ops/src/contrib/quantized/qlinear_activations.rs
 crates/teseladb-infer-ops/src/contrib/quantized/qlinear_binary_op.rs
 crates/teseladb-infer-ops/src/contrib/quantized/qlinear_concat.rs

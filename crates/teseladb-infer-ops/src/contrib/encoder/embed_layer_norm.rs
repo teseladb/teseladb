@@ -18,7 +18,7 @@ use teseladb_infer::tensor::{DataType, Tensor, TensorShape};
 use super::def;
 
 /// Default epsilon of the operator's schema.
-const DEFAULT_EPSILON: f32 = 1e-12;
+pub(crate) const DEFAULT_EPSILON: f32 = 1e-12;
 /// The output of the mask index.
 const MASK_INDEX: usize = 1;
 /// The output of the sum of the embeddings.
@@ -46,7 +46,7 @@ fn required<'a>(ctx: &KernelContext<'a>, index: usize) -> Result<&'a Tensor<'a>,
 }
 
 /// The original's `embed_layer_norm::CheckInputs`, without the check of `position_ids` when `quantized` holds.
-pub(super) fn check_inputs(ctx: &KernelContext<'_>, quantized: bool) -> Result<(), KernelError> {
+pub(crate) fn check_inputs(ctx: &KernelContext<'_>, quantized: bool) -> Result<(), KernelError> {
     let input_ids = required(ctx, 0)?.shape();
     let ids = input_ids.dims();
     if !quantized && let Some(position_ids) = ctx.input(8) {
@@ -125,7 +125,7 @@ pub(super) fn check_inputs(ctx: &KernelContext<'_>, quantized: bool) -> Result<(
 }
 
 /// The row of an embedding of `rows` rows for index `index`, `None` when it is outside.
-fn row(index: i32, rows: usize) -> Option<usize> {
+pub(crate) fn row(index: i32, rows: usize) -> Option<usize> {
     usize::try_from(index).ok().filter(|&i| i < rows)
 }
 
@@ -190,23 +190,34 @@ impl Embeddings<'_> {
             total += subtotal;
         }
         sum.copy_from_slice(y);
-        let mean = total / h as f32;
-        let mut squares = 0.0f32;
-        for v in y.iter_mut() {
-            let a = *v - mean;
-            *v = a;
-            squares += a * a;
-        }
-        let e = (squares / h as f32 + epsilon).sqrt();
-        for (i, v) in y.iter_mut().enumerate() {
-            *v = *v / e * self.gamma[i] + self.beta[i];
-        }
+        normalize(y, total, epsilon, self.gamma, self.beta);
         Ok(())
     }
 }
 
+/// The original's normalization of the sum `y` of one token, whose elements add up to `total`: minus its mean, over
+/// the square root of its variance plus `epsilon`, times `gamma` plus `beta`. QEmbedLayerNormalization shares it.
+pub(crate) fn normalize(y: &mut [f32], total: f32, epsilon: f32, gamma: &[f32], beta: &[f32]) {
+    let h = y.len() as f32;
+    let mean = total / h;
+    let mut squares = 0.0f32;
+    for v in y.iter_mut() {
+        let a = *v - mean;
+        *v = a;
+        squares += a * a;
+    }
+    let e = (squares / h + epsilon).sqrt();
+    for (i, v) in y.iter_mut().enumerate() {
+        *v = *v / e * gamma[i] + beta[i];
+    }
+}
+
 /// The number of ones of each sequence of `mask`, as the original's mask index.
-fn mask_index(mask: Option<&[i32]>, batch_size: usize, sequence_length: usize) -> Vec<i32> {
+pub(crate) fn mask_index(
+    mask: Option<&[i32]>,
+    batch_size: usize,
+    sequence_length: usize,
+) -> Vec<i32> {
     match mask {
         None => vec![0; batch_size],
         Some(mask) => (0..batch_size)
@@ -279,6 +290,6 @@ impl OpKernel for EmbedLayerNorm {
 /// # Errors
 ///
 /// Those of [`KernelRegistry::register`].
-pub(super) fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError> {
+pub(crate) fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError> {
     registry.register(def("EmbedLayerNormalization", &[DataType::F32]), create)
 }
