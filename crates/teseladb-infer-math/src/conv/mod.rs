@@ -10,18 +10,31 @@
 //! per group, stride 2 and padding 3; and otherwise the expansion by segments of the original's tile (128 columns by
 //! 128 rows of the product), each followed by its product, with a working buffer of one tile. The expansion of one and
 //! three dimensions is the one of two with axes of size 1 in front, which gives the same columns as the original's
-//! `MlasConvIm2Col` and `MlasConvVol2Col`. The original splits the batches and groups among threads; here a
-//! convolution runs on the thread that calls it, and the executor's parallel trait (T280) splits the work above it.
+//! `MlasConvIm2Col` and `MlasConvVol2Col`.
+//!
+//! The work splits over the threads of the caller's pool as the original's (T280): [`Conv::prepare_threaded`] sizes
+//! the segments of the expansion by segments for the pool, as `MlasConvPrepare`, and [`ConvPlan::run_threaded`]
+//! shares the images and groups among the threads when there are several (`MlasConv` for the direct product, the
+//! segments and the depthwise kernels), or else runs each one with the pool: the products split by
+//! [`gemm_batch`], and the segments of one image as one task each (`MlasConvTryMultithread`). A segment's columns are
+//! not contiguous in the output, so each computes into a buffer of its own that is copied into the output once all
+//! are done.
 
 use std::fmt;
+use std::ops::Range;
 
-use crate::gemm::{Gemm, Transpose};
+use crate::gemm::{Gemm, Transpose, gemm_batch};
+use crate::parallel::{
+    CallingThread, Parallel, maximum_thread_count, partition_work, try_simple_parallel,
+};
 use crate::platform::FloatKernel;
 
 mod kernels;
 pub mod sym;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod threading_tests;
 
 /// The columns of one tile of the original's `f32` product (`MLAS_SGEMM_STRIDEN`).
 const SGEMM_STRIDE_N: usize = 128;
@@ -31,6 +44,12 @@ const SGEMM_STRIDE_K: usize = 128;
 const WORKING_BUFFER_PER_THREAD: usize = SGEMM_STRIDE_N * SGEMM_STRIDE_K;
 /// The spatial axes of the work, those of a shape with fewer axes of size 1 in front.
 const AXES: usize = 3;
+/// The original's cap of the threads of one product before the pool's (`MLAS_MAXIMUM_THREAD_COUNT`).
+const MAXIMUM_THREAD_COUNT: usize = 16;
+/// Multiplications of a product per thread it asks for (`MLAS_SGEMM_THREAD_COMPLEXITY`).
+const THREAD_COMPLEXITY: f64 = 65_536.0;
+/// The columns a segment of a thread is a multiple of (`MLAS_SGEMM_STRIDEN_THREAD_ALIGN`).
+const THREAD_ALIGN_N: usize = 16;
 
 /// The activation applied after the bias, the original's `MLAS_ACTIVATION`.
 pub use crate::func::Activation;
@@ -129,6 +148,9 @@ pub struct ConvPlan {
     /// The transposition and leading dimension of the input for [`Algorithm::GemmDirect`].
     direct: (Transpose, usize),
     working_buffer_size: usize,
+    /// The output columns of one segment of the expansion by segments run as a task of its own
+    /// (`ThreadStrideN`); the whole output for one thread.
+    thread_stride_n: usize,
     kernel: FloatKernel,
 }
 
@@ -166,9 +188,34 @@ impl Conv<'_> {
     ///
     /// [`ConvError`] if the shapes do not describe a convolution or their sizes overflow.
     pub fn prepare(&self, kernel: FloatKernel) -> Result<ConvPlan, ConvError> {
+        self.prepare_threaded(kernel, 1)
+    }
+
+    /// [`Conv::prepare`] for a pool of `max_threads` threads, as the original's `MlasConvPrepare` with its pool: the
+    /// segments of the expansion by segments and the working buffer sized for the threads.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Conv::prepare`].
+    pub fn prepare_threaded(
+        &self,
+        kernel: FloatKernel,
+        max_threads: usize,
+    ) -> Result<ConvPlan, ConvError> {
         let work = self.work()?;
         let (algorithm, direct, working_buffer_size) = choose(&work, kernel)?;
-        Ok(ConvPlan { work, algorithm, direct, working_buffer_size, kernel })
+        let mut plan = ConvPlan {
+            work,
+            algorithm,
+            direct,
+            working_buffer_size,
+            thread_stride_n: work.output_size,
+            kernel,
+        };
+        if algorithm == Algorithm::ExpandThenGemmSegmented {
+            plan.segment_for_threads(max_threads.max(1))?;
+        }
+        Ok(plan)
     }
 
     fn work(&self) -> Result<Work, ConvError> {
@@ -292,6 +339,37 @@ fn choose(
 }
 
 impl ConvPlan {
+    /// The original's sizing of the expansion by segments for a pool of `max_threads` threads: one thread per 65,536
+    /// multiplications and one more (no more than 16 or the pool's), the output's columns cut into as many segments
+    /// rounded up to 16 columns, and the working buffer of one tile per thread, or per image and group shared among
+    /// the threads when there are several.
+    fn segment_for_threads(&mut self, max_threads: usize) -> Result<(), ConvError> {
+        let w = &self.work;
+        let complexity = w.filters as f64 * w.output_size as f64 * w.k as f64;
+        let mut threads = if complexity < THREAD_COMPLEXITY * MAXIMUM_THREAD_COUNT as f64 {
+            (complexity / THREAD_COMPLEXITY) as usize + 1
+        } else {
+            MAXIMUM_THREAD_COUNT
+        };
+        threads = threads.min(max_threads);
+        let mut stride_n = w.output_size.div_ceil(threads);
+        if threads > 1 {
+            stride_n = stride_n.div_ceil(THREAD_ALIGN_N) * THREAD_ALIGN_N;
+            if stride_n >= w.output_size {
+                threads = 1;
+            } else if stride_n * (threads - 1) >= w.output_size {
+                threads -= 1;
+            }
+        }
+        self.thread_stride_n = stride_n;
+        if w.batch * w.groups > 1 {
+            threads = max_threads.min(w.batch * w.groups);
+        }
+        self.working_buffer_size =
+            threads.checked_mul(WORKING_BUFFER_PER_THREAD).ok_or(ConvError::TooLarge)?;
+        Ok(())
+    }
+
     /// The algorithm the preparation picked.
     pub fn algorithm(&self) -> Algorithm {
         self.algorithm
@@ -302,13 +380,32 @@ impl ConvPlan {
         self.working_buffer_size
     }
 
-    /// Runs the convolution on `output`, which holds the initial output when `beta` is not 0.
+    /// Runs the convolution on `output`, which holds the initial output when `beta` is not 0, on the calling thread.
     ///
     /// # Errors
     ///
     /// [`ConvError`] if a slice is shorter than the shape; `output` is then untouched.
     pub fn run(
         &self,
+        input: &[f32],
+        filter: &[f32],
+        bias: Option<&[f32]>,
+        output: &mut [f32],
+    ) -> Result<(), ConvError> {
+        self.run_threaded(&CallingThread, input, filter, bias, output)
+    }
+
+    /// [`ConvPlan::run`] over the threads of `parallel`, as the original's `MlasConv` with its pool: the images and
+    /// groups shared among the threads when there are several and the algorithm is the direct product, the segments
+    /// or a depthwise kernel; otherwise each image and group in turn, its products and segments split over the
+    /// threads.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`ConvPlan::run`].
+    pub fn run_threaded(
+        &self,
+        parallel: &dyn Parallel,
         input: &[f32],
         filter: &[f32],
         bias: Option<&[f32]>,
@@ -325,82 +422,179 @@ impl ConvPlan {
         if let Some(&(_, error)) = checks.iter().find(|(short, _)| *short) {
             return Err(error);
         }
-        let mut working = vec![0.0f32; self.working_buffer_size];
-        let mut overlap = Vec::new();
-        let input_group = w.channels * w.input_size;
-        let output_group = w.filters * w.output_size;
-        let filter_group = w.filters * w.k;
-        for bg in 0..w.batch * w.groups {
-            let group = bg % w.groups;
-            let input = &input[bg * input_group..][..input_group];
-            let filter = &filter[group * filter_group..][..filter_group];
-            let output = &mut output[bg * output_group..][..output_group];
-            let bias = bias.map(|b| &b[group * w.filters..][..w.filters]);
-            match self.algorithm {
-                Algorithm::GemmDirect => {
-                    let (trans_b, ldb) = self.direct;
-                    let rows = overlapping_rows(w, input, trans_b, ldb, &mut overlap);
-                    self.gemm((w.filters, w.output_size, w.k), (filter, w.k), rows, output)?;
-                    activation(self.kernel, w, output, bias, w.output_size);
-                }
-                Algorithm::ExpandThenGemm => {
-                    expand(w, input, &mut working, (0, w.k), (0, w.output_size));
-                    let columns = (&working[..], w.output_size, Transpose::No);
-                    self.gemm((w.filters, w.output_size, w.k), (filter, w.k), columns, output)?;
-                    activation(self.kernel, w, output, bias, w.output_size);
-                }
-                Algorithm::Depthwise => {
-                    kernels::depthwise(w, self.kernel, input, filter, output);
-                    activation(self.kernel, w, output, bias, w.output_size);
-                }
-                Algorithm::DepthwiseMultiplierGreaterThan1 => {
-                    kernels::multiplier_two(w, self.kernel, input, filter, output);
-                    activation(self.kernel, w, output, bias, w.output_size);
-                }
-                Algorithm::ExpandThenGemmSegmented => {
-                    self.segmented(input, filter, bias, &mut working, output)?;
+        let operands = Operands { input, filter, bias };
+        let output = &mut output[..output_len];
+        let batch_groups = w.batch * w.groups;
+        let shared = matches!(
+            self.algorithm,
+            Algorithm::GemmDirect
+                | Algorithm::ExpandThenGemmSegmented
+                | Algorithm::DepthwiseMultiplierGreaterThan1
+                | Algorithm::Depthwise
+        );
+        if batch_groups > 1 && shared {
+            let threads = maximum_thread_count(parallel).min(batch_groups);
+            let output_group = w.filters * w.output_size;
+            let mut rest = output;
+            let tasks: Vec<_> = (0..threads)
+                .map(|thread| {
+                    let range = partition_work(thread, threads, batch_groups);
+                    let (part, tail) =
+                        std::mem::take(&mut rest).split_at_mut(range.len() * output_group);
+                    rest = tail;
+                    move || {
+                        let mut working = vec![0.0f32; self.working_per_thread()];
+                        for (bg, out) in range.clone().zip(part.chunks_exact_mut(output_group)) {
+                            self.one(None, bg, &operands, &mut working, out)?;
+                        }
+                        Ok(())
+                    }
+                })
+                .collect();
+            return try_simple_parallel(parallel, tasks);
+        }
+        let mut working = vec![0.0f32; self.working_per_thread()];
+        for (bg, out) in output.chunks_exact_mut(w.filters * w.output_size).enumerate() {
+            self.one(Some(parallel), bg, &operands, &mut working, out)?;
+        }
+        Ok(())
+    }
+
+    /// The working buffer of one thread: one tile for the segments, the whole for the other algorithms.
+    fn working_per_thread(&self) -> usize {
+        match self.algorithm {
+            Algorithm::ExpandThenGemmSegmented => WORKING_BUFFER_PER_THREAD,
+            _ => self.working_buffer_size,
+        }
+    }
+
+    /// Image and group `bg` into `output`, its products and segments split over `parallel` when there is one.
+    fn one(
+        &self,
+        parallel: Option<&dyn Parallel>,
+        bg: usize,
+        operands: &Operands<'_>,
+        working: &mut [f32],
+        output: &mut [f32],
+    ) -> Result<(), ConvError> {
+        let w = &self.work;
+        let (input_group, filter_group) = (w.channels * w.input_size, w.filters * w.k);
+        let group = bg % w.groups;
+        let input = &operands.input[bg * input_group..][..input_group];
+        let filter = &operands.filter[group * filter_group..][..filter_group];
+        let bias = operands.bias.map(|b| &b[group * w.filters..][..w.filters]);
+        let ld = w.output_size;
+        match self.algorithm {
+            Algorithm::GemmDirect => {
+                let (trans_b, ldb) = self.direct;
+                let mut overlap = Vec::new();
+                let rows = overlapping_rows(w, input, trans_b, ldb, &mut overlap);
+                let shape = (w.filters, w.output_size, w.k);
+                self.gemm(parallel, shape, (filter, w.k), rows, (output, ld, w.beta))?;
+                activation(self.kernel, w, output, bias, w.output_size, ld);
+            }
+            Algorithm::ExpandThenGemm => {
+                expand(w, input, working, (0, w.k), (0, w.output_size));
+                let columns = (&working[..], w.output_size, Transpose::No);
+                let shape = (w.filters, w.output_size, w.k);
+                self.gemm(parallel, shape, (filter, w.k), columns, (output, ld, w.beta))?;
+                activation(self.kernel, w, output, bias, w.output_size, ld);
+            }
+            Algorithm::Depthwise => {
+                kernels::depthwise(w, self.kernel, input, filter, output);
+                activation(self.kernel, w, output, bias, w.output_size, ld);
+            }
+            Algorithm::DepthwiseMultiplierGreaterThan1 => {
+                kernels::multiplier_two(w, self.kernel, input, filter, output);
+                activation(self.kernel, w, output, bias, w.output_size, ld);
+            }
+            Algorithm::ExpandThenGemmSegmented => {
+                let operands = Operands { input, filter, bias };
+                match parallel {
+                    Some(parallel) if self.thread_stride_n < w.output_size => {
+                        self.segments_threaded(parallel, &operands, output)?;
+                    }
+                    _ => self.segmented(&operands, working, output, ld, 0..w.output_size)?,
                 }
             }
         }
         Ok(())
     }
 
-    /// One product `C = op(A) · op(B) + beta · C` of `m × n` by `k`, with `C` of leading dimension `output_size`.
-    fn gemm(
+    /// The original's `MlasConvTryMultithread`: the output's columns in segments of `thread_stride_n`, one task each
+    /// with its own tile, each into a buffer of its own copied into `output` once every task is done.
+    fn segments_threaded(
         &self,
-        (m, n, k): (usize, usize, usize),
-        (a, lda): (&[f32], usize),
-        (b, ldb, trans_b): (&[f32], usize, Transpose),
-        c: &mut [f32],
-    ) -> Result<(), ConvError> {
-        self.gemm_beta((m, n, k), (a, lda), (b, ldb, trans_b), c, self.work.beta)
-    }
-
-    fn gemm_beta(
-        &self,
-        (m, n, k): (usize, usize, usize),
-        (a, lda): (&[f32], usize),
-        (b, ldb, trans_b): (&[f32], usize, Transpose),
-        c: &mut [f32],
-        beta: f32,
-    ) -> Result<(), ConvError> {
-        Gemm { trans_a: Transpose::No, trans_b, m, n, k, alpha: 1.0, a, lda, b, ldb, beta }
-            .run(self.kernel, c, self.work.output_size)
-            // The slices were checked against the shape; a refusal here is a defect of this module.
-            .map_err(|_| ConvError::TooLarge)
-    }
-
-    /// The original's `MlasConvOperation` on the whole output: segments of the output's columns and of the product's
-    /// rows of one tile, each expanded and multiplied, then the bias and the activation of each column segment.
-    fn segmented(
-        &self,
-        input: &[f32],
-        filter: &[f32],
-        bias: Option<&[f32]>,
-        columns: &mut [f32],
+        parallel: &dyn Parallel,
+        operands: &Operands<'_>,
         output: &mut [f32],
     ) -> Result<(), ConvError> {
         let w = &self.work;
+        let (filters, size) = (w.filters, w.output_size);
+        let mut buffers: Vec<(Range<usize>, Vec<f32>)> = (0..size)
+            .step_by(self.thread_stride_n)
+            .map(|start| {
+                let columns = start..(start + self.thread_stride_n).min(size);
+                let mut buffer = vec![0.0f32; filters * columns.len()];
+                if w.beta != 0.0 {
+                    for (row, out) in buffer.chunks_exact_mut(columns.len()).enumerate() {
+                        out.copy_from_slice(&output[row * size..][columns.clone()]);
+                    }
+                }
+                (columns, buffer)
+            })
+            .collect();
+        let tasks: Vec<_> = buffers
+            .iter_mut()
+            .map(|(columns, buffer)| {
+                move || {
+                    let mut working = vec![0.0f32; WORKING_BUFFER_PER_THREAD];
+                    self.segmented(operands, &mut working, buffer, columns.len(), columns.clone())
+                }
+            })
+            .collect();
+        try_simple_parallel(parallel, tasks)?;
+        for (columns, buffer) in &buffers {
+            for (row, values) in buffer.chunks_exact(columns.len()).enumerate() {
+                output[row * size..][columns.clone()].copy_from_slice(values);
+            }
+        }
+        Ok(())
+    }
+
+    /// One product `C = op(A) · op(B) + beta · C` of `m × n` by `k`, with `C` of leading dimension `ldc`: split over
+    /// `parallel` as the original's `MlasGemm` with its pool, or on the calling thread (`MlasSgemmOperation`).
+    fn gemm(
+        &self,
+        parallel: Option<&dyn Parallel>,
+        (m, n, k): (usize, usize, usize),
+        (a, lda): (&[f32], usize),
+        (b, ldb, trans_b): (&[f32], usize, Transpose),
+        (c, ldc, beta): (&mut [f32], usize, f32),
+    ) -> Result<(), ConvError> {
+        let product =
+            Gemm { trans_a: Transpose::No, trans_b, m, n, k, alpha: 1.0, a, lda, b, ldb, beta };
+        let done = match parallel {
+            Some(parallel) => gemm_batch(parallel, self.kernel, &[product], vec![c], ldc),
+            None => product.run(self.kernel, c, ldc),
+        };
+        // The slices were checked against the shape; a refusal here is a defect of this module.
+        done.map_err(|_| ConvError::TooLarge)
+    }
+
+    /// The original's `MlasConvOperation` on the output's columns `columns`: segments of those columns and of the
+    /// product's rows of one tile, each expanded and multiplied, then the bias and the activation of each column
+    /// segment. `output` starts at the first of `columns` and has leading dimension `ldc`.
+    fn segmented(
+        &self,
+        operands: &Operands<'_>,
+        working: &mut [f32],
+        output: &mut [f32],
+        ldc: usize,
+        columns: Range<usize>,
+    ) -> Result<(), ConvError> {
+        let w = &self.work;
+        let (input, filter) = (operands.input, operands.filter);
         let (count, k) = (w.output_size, w.k);
         let (mut stride_n, mut stride_k) = (SGEMM_STRIDE_N, SGEMM_STRIDE_K);
         if count >= k {
@@ -414,26 +608,34 @@ impl ConvPlan {
                 stride_n /= 2;
             }
         }
-        let mut n = 0;
-        while n < count {
-            let count_n = (count - n).min(stride_n);
-            let segment = &mut output[n..];
+        let mut n = columns.start;
+        while n < columns.end {
+            let count_n = (columns.end - n).min(stride_n);
+            let segment = &mut output[n - columns.start..];
             let mut beta = w.beta;
             let mut k0 = 0;
             while k0 < k {
                 let count_k = (k - k0).min(stride_k);
-                expand(w, input, columns, (k0, count_k), (n, count_n));
+                expand(w, input, working, (k0, count_k), (n, count_n));
                 let a = (&filter[k0..], k);
-                let b = (&columns[..count_k * count_n], count_n, Transpose::No);
-                self.gemm_beta((w.filters, count_n, count_k), a, b, segment, beta)?;
+                let b = (&working[..count_k * count_n], count_n, Transpose::No);
+                self.gemm(None, (w.filters, count_n, count_k), a, b, (&mut *segment, ldc, beta))?;
                 beta = 1.0;
                 k0 += count_k;
             }
-            activation(self.kernel, w, segment, bias, count_n);
+            activation(self.kernel, w, segment, operands.bias, count_n, ldc);
             n += count_n;
         }
         Ok(())
     }
+}
+
+/// The operands of a convolution, or of one image and group.
+#[derive(Clone, Copy)]
+struct Operands<'a> {
+    input: &'a [f32],
+    filter: &'a [f32],
+    bias: Option<&'a [f32]>,
 }
 
 /// The input of the direct product as `B`. When the kernel is as wide as the input and taller than one row, the
@@ -511,6 +713,7 @@ fn activation(
     output: &mut [f32],
     bias: Option<&[f32]>,
     count: usize,
+    ld: usize,
 ) {
-    crate::func::activation(kernel, w.activation, output, bias, w.filters, count, w.output_size);
+    crate::func::activation(kernel, w.activation, output, bias, w.filters, count, ld);
 }

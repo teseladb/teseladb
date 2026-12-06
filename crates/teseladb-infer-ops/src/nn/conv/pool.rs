@@ -167,6 +167,7 @@ impl PoolKernel {
         let output_dims =
             self.attrs.set_output_size(x_shape, x_shape.dims()[1] as i64, &mut pads)?;
         let output_shape = shape_of(&output_dims)?;
+        let parallel = ctx.parallel();
         let y = ctx.required_output(0, output_shape)?.as_mut_slice::<f32>()?;
         if y.is_empty() {
             return Ok(());
@@ -192,7 +193,7 @@ impl PoolKernel {
             strides: (!global).then_some(strides.as_slice()),
             output_shape: &output,
         };
-        pool.run(x.as_slice::<f32>()?, y).map_err(|e| invalid(e.to_string()))
+        pool.run_threaded(parallel, x.as_slice::<f32>()?, y).map_err(|e| invalid(e.to_string()))
     }
 
     /// The original's `Pool<float, PoolType>::Compute`: the plain loop of [`pool_task`].

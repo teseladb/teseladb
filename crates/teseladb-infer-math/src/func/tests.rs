@@ -536,3 +536,26 @@ fn half_and_float_round_trip() {
     // 2^-24, written by its bits: Miri gives `powi` a random error of a few units of the last place.
     assert_eq!(smallest[0], f32::from_bits(0x3380_0000));
 }
+
+#[test]
+fn softmax_threaded_splits_rows_as_the_original() {
+    use crate::parallel::testing::Counting;
+    // No more tasks than threads, rows, and one per 16,384 elements and one more.
+    assert_eq!(super::softmax_tasks(1000, 10, 8), 1);
+    assert_eq!(super::softmax_tasks(1000, 100, 8), 7);
+    assert_eq!(super::softmax_tasks(3, 100_000, 8), 3);
+    assert_eq!(super::softmax_tasks(1000, 100, 1), 1);
+    for (rows, d, tasks) in [(1000, 100, 7), (1000, 10, 0), (5, 40_000, 5)] {
+        let x: Vec<f32> = (0..rows * d).map(|i| ((i * 37) % 101) as f32 / 17.0).collect();
+        for log in [false, true] {
+            let mode = SoftmaxMode { log, smooth: false, sink: 0.0 };
+            let mut whole = vec![0.0; x.len()];
+            super::softmax(FloatKernel::scalar(), &x, &mut whole, d, mode).unwrap();
+            let pool = Counting::new(8);
+            let mut split = vec![0.0; x.len()];
+            super::softmax_threaded(&pool, FloatKernel::scalar(), &x, &mut split, d, mode).unwrap();
+            assert_eq!(whole, split);
+            assert_eq!(pool.tasks.get(), tasks);
+        }
+    }
+}

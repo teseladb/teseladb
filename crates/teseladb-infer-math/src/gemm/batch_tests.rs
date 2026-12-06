@@ -1,0 +1,150 @@
+//! The split of a batch of products (`MlasGemmBatch`): the number of tasks, and the same result as each product run
+//! whole on the calling thread.
+
+use super::{BatchSplit, batch_split, gemm_batch, packed_gemm_batch};
+use crate::gemm::{Element, Gemm, GemmError, PackedB, PackedGemm, Transpose};
+use crate::parallel::testing::Counting;
+use crate::platform::FloatKernel;
+
+fn values<T: Element>(len: usize, seed: usize) -> Vec<T> {
+    (0..len).map(|i| T::from_f64((((i * 7 + seed * 13) % 23) as f64 - 11.0) / 8.0)).collect()
+}
+
+#[test]
+fn split_follows_the_complexity_of_one_product() {
+    // 64 × 64 × 16 = 65,536 multiplications ask for 2 threads.
+    assert_eq!(
+        batch_split::<f32>((64, 64, 16), 1, 8),
+        BatchSplit { threads_per_gemm: 2, count_m: 2, count_n: 1 }
+    );
+    // A small product asks for one thread, and a batch of them for one task each.
+    assert_eq!(batch_split::<f32>((4, 4, 4), 1, 8).tasks(1), 1);
+    assert_eq!(batch_split::<f32>((4, 4, 4), 12, 8).tasks(12), 12);
+    // The pool caps the threads; the batch shares them, rounded up.
+    assert_eq!(batch_split::<f32>((512, 512, 512), 1, 6).threads_per_gemm, 6);
+    assert_eq!(batch_split::<f32>((512, 512, 512), 4, 6).threads_per_gemm, 2);
+    // More columns than rows: shares of 16 columns, no more shares than blocks.
+    assert_eq!(
+        batch_split::<f32>((1, 40, 65_536), 1, 8),
+        BatchSplit { threads_per_gemm: 3, count_m: 1, count_n: 3 }
+    );
+    // No more shares of rows than rows.
+    assert_eq!(batch_split::<f32>((3, 2, 1_000_000), 1, 8).threads_per_gemm, 3);
+    // A pool of one thread.
+    assert_eq!(batch_split::<f32>((512, 512, 512), 1, 1).threads_per_gemm, 1);
+}
+
+#[test]
+fn split_of_double_is_capped_by_the_platform() {
+    assert_eq!(batch_split::<f64>((1024, 1024, 1024), 1, 32).threads_per_gemm, 16);
+    assert_eq!(batch_split::<f32>((1024, 1024, 1024), 1, 32).threads_per_gemm, 32);
+    // Columns of a double share are a multiple of 8.
+    assert_eq!(batch_split::<f64>((1, 20, 1_000_000), 1, 8).count_n, 3);
+}
+
+/// Runs `batch` products of `m × n × k` whole and as a batch on a pool of `threads`, and compares them.
+fn check_batch<T: Element + Send + Sync>(
+    (m, n, k): (usize, usize, usize),
+    batch: usize,
+    trans: (Transpose, Transpose),
+    beta: T,
+    threads: usize,
+) -> usize {
+    let a = values::<T>(batch * m * k, 1);
+    let b = values::<T>(batch * k * n, 2);
+    let c0 = values::<T>(batch * m * n, 3);
+    let lda = if trans.0 == Transpose::No { k } else { m };
+    let ldb = if trans.1 == Transpose::No { n } else { k };
+    let products: Vec<Gemm<'_, T>> = (0..batch)
+        .map(|i| Gemm {
+            trans_a: trans.0,
+            trans_b: trans.1,
+            m,
+            n,
+            k,
+            alpha: T::from(1.5),
+            a: &a[i * m * k..],
+            lda,
+            b: &b[i * k * n..],
+            ldb,
+            beta,
+        })
+        .collect();
+    let kernel = FloatKernel::scalar();
+    let mut whole = c0.clone();
+    for (g, c) in products.iter().zip(whole.chunks_mut(m * n)) {
+        g.run(kernel, c, n).expect("a valid product");
+    }
+    let pool = Counting::new(threads);
+    let mut split = c0;
+    gemm_batch(&pool, kernel, &products, split.chunks_mut(m * n).collect(), n)
+        .expect("a valid batch");
+    assert_eq!(whole, split);
+    pool.tasks.get()
+}
+
+#[test]
+fn batch_split_along_rows_matches_the_whole_products() {
+    let no = (Transpose::No, Transpose::No);
+    assert_eq!(check_batch::<f32>((64, 64, 16), 1, no, 0.0, 8), 2);
+    assert_eq!(check_batch::<f32>((96, 32, 128), 2, (Transpose::Yes, Transpose::Yes), 0.5, 8), 8);
+    assert_eq!(check_batch::<f64>((64, 64, 16), 3, no, 1.0, 4), 3);
+    assert_eq!(check_batch::<f32>((64, 64, 16), 1, no, 0.0, 1), 0);
+}
+
+#[test]
+fn batch_split_along_columns_matches_the_whole_products() {
+    assert_eq!(check_batch::<f32>((2, 100, 1024), 1, (Transpose::No, Transpose::No), 0.0, 8), 4);
+    assert_eq!(check_batch::<f32>((3, 70, 1024), 2, (Transpose::No, Transpose::Yes), 2.0, 8), 4);
+    assert_eq!(check_batch::<f64>((2, 50, 2048), 1, (Transpose::Yes, Transpose::No), 1.0, 8), 4);
+}
+
+#[test]
+fn packed_batch_matches_the_whole_products() {
+    for (m, n, k) in [(64, 64, 16), (2, 100, 1024)] {
+        let a = values::<f32>(m * k, 1);
+        let b = values::<f32>(k * n, 2);
+        let packed = PackedB::new(Transpose::No, n, k, &b, n).expect("a valid B");
+        let g = PackedGemm {
+            trans_a: Transpose::No,
+            m,
+            alpha: 1.0,
+            a: &a,
+            lda: k,
+            b: &packed,
+            beta: 0.5,
+        };
+        let kernel = FloatKernel::scalar();
+        let mut whole = values::<f32>(m * n, 3);
+        let mut split = whole.clone();
+        g.run(kernel, &mut whole, n).expect("a valid product");
+        let pool = Counting::new(8);
+        packed_gemm_batch(&pool, kernel, &[g], vec![&mut split[..]], n).expect("a valid batch");
+        assert_eq!(whole, split);
+        assert!(pool.tasks.get() > 1);
+    }
+}
+
+#[test]
+fn batch_of_mixed_shapes_is_refused() {
+    let a = [1.0_f32; 4];
+    let g = |m| Gemm {
+        trans_a: Transpose::No,
+        trans_b: Transpose::No,
+        m,
+        n: 1,
+        k: 1,
+        alpha: 1.0,
+        a: &a,
+        lda: 1,
+        b: &a,
+        ldb: 1,
+        beta: 0.0,
+    };
+    let (mut c1, mut c2) = ([0.0_f32; 2], [0.0_f32; 2]);
+    let pool = Counting::new(4);
+    let err = gemm_batch(&pool, FloatKernel::scalar(), &[g(1), g(2)], vec![&mut c1, &mut c2], 1);
+    assert_eq!(err, Err(GemmError::BatchShape));
+    let err = gemm_batch(&pool, FloatKernel::scalar(), &[g(1)], vec![&mut c1, &mut c2], 1);
+    assert_eq!(err, Err(GemmError::BatchShape));
+}

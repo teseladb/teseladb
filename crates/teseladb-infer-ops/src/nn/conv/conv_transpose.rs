@@ -12,7 +12,7 @@
 //! it runs on the job's thread (D-237, T280).
 
 use teseladb_infer::exec::{
-    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
+    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel, Parallel,
 };
 use teseladb_infer::tensor::{DataType, Tensor};
 use teseladb_infer_math::gemm::Transpose;
@@ -51,11 +51,12 @@ impl OpKernel for ConvTranspose {
         )?;
         let x_data = x.as_slice::<f32>()?;
         let b_data = b.map(Tensor::as_slice::<f32>).transpose()?;
+        let parallel = ctx.parallel();
         let y = ctx.required_output(0, shape_of(&p.y_dims)?)?.as_mut_slice::<f32>()?;
         if y.is_empty() {
             return Ok(());
         }
-        self.do_conv_transpose(&p, (x_data, filter.0, filter.2), b_data, y)
+        self.do_conv_transpose(parallel, &p, (x_data, filter.0, filter.2), b_data, y)
     }
 
     /// The original's `ConvTranspose<float>::PrePack`: the filter (input 1) transposed group by group.
@@ -120,6 +121,7 @@ impl ConvTranspose {
     /// The original's `ConvTranspose<float>::DoConvTranspose` without dynamic padding.
     fn do_conv_transpose(
         &self,
+        parallel: &dyn Parallel,
         p: &Prepare,
         (x_data, filter_data, trans_a): (&[f32], &[f32], Transpose),
         b_data: Option<&[f32]>,
@@ -155,7 +157,8 @@ impl ConvTranspose {
             for group_id in 0..group as usize {
                 let a = &filter_data[group_id * w_offset..];
                 let b = &x_image[group_id * x_offset..];
-                gemm(self.kernel, (trans_a, Transpose::No), sizes, (a, b), 0.0, &mut col)?;
+                let pool = (parallel, self.kernel);
+                gemm(pool, (trans_a, Transpose::No), sizes, (a, b), 0.0, &mut col)?;
                 let y_group = &mut y_image[group_id * y_offset..];
                 if p.y_dims.len() == 4 {
                     col2im(

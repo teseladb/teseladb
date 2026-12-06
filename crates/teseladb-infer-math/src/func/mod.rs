@@ -350,6 +350,52 @@ pub fn softmax(
     Ok(())
 }
 
+/// Elements a thread of a softmax takes at the least before another thread is used (`MinimumElementsPerThread`).
+const SOFTMAX_ELEMENTS_PER_THREAD: usize = 16_384;
+
+/// The tasks [`softmax_threaded`] splits `rows` rows of `d` elements into over `max_threads` threads: no more than the
+/// rows, and one per 16,384 elements and one more (`MlasComputeSoftmax`).
+#[must_use]
+pub fn softmax_tasks(rows: usize, d: usize, max_threads: usize) -> usize {
+    max_threads.max(1).min(rows).min(rows.saturating_mul(d) / SOFTMAX_ELEMENTS_PER_THREAD + 1)
+}
+
+/// [`softmax`] with its rows split over the threads of `parallel` as the original's `MlasComputeSoftmax` splits them:
+/// [`softmax_tasks`] tasks, each a share of the rows ([`partition_work`](crate::parallel::partition_work)).
+///
+/// # Errors
+///
+/// Those of [`softmax`].
+pub fn softmax_threaded(
+    parallel: &dyn crate::parallel::Parallel,
+    kernel: FloatKernel,
+    input: &[f32],
+    output: &mut [f32],
+    d: usize,
+    mode: SoftmaxMode,
+) -> Result<(), FuncError> {
+    same_length(input.len(), output.len())?;
+    if d == 0 || !input.len().is_multiple_of(d) {
+        return Err(FuncError::RowWidth(d));
+    }
+    let rows = input.len() / d;
+    let tasks = softmax_tasks(rows, d, crate::parallel::maximum_thread_count(parallel));
+    if tasks <= 1 {
+        return softmax(kernel, input, output, d, mode);
+    }
+    let mut rest = output;
+    let shares: Vec<_> = (0..tasks)
+        .map(|task| {
+            let share = crate::parallel::partition_work(task, tasks, rows);
+            let (out, tail) = std::mem::take(&mut rest).split_at_mut(share.len() * d);
+            rest = tail;
+            let x = &input[share.start * d..share.end * d];
+            move || softmax(kernel, x, out, d, mode)
+        })
+        .collect();
+    crate::parallel::try_simple_parallel(parallel, shares)
+}
+
 /// The sum of `exp(x + negative_maximum)` over `input`, each term into `output` when there is one.
 fn sum_exp(
     kernel: FloatKernel,
