@@ -121,6 +121,15 @@ crates/teseladb-infer/src/optimize/node_unit.rs
 crates/teseladb-infer/src/optimize/rule.rs
 crates/teseladb-infer/src/optimize/selector_action.rs
 crates/teseladb-infer/src/optimize/tests.rs
+crates/teseladb-infer/src/optimize/transpose/api.rs
+crates/teseladb-infer/src/optimize/transpose/core.rs
+crates/teseladb-infer/src/optimize/transpose/handlers.rs
+crates/teseladb-infer/src/optimize/transpose/handlers_more.rs
+crates/teseladb-infer/src/optimize/transpose/mod.rs
+crates/teseladb-infer/src/optimize/transpose/optimize.rs
+crates/teseladb-infer/src/optimize/transpose/ort.rs
+crates/teseladb-infer/src/optimize/transpose/quant.rs
+crates/teseladb-infer/src/optimize/transpose/reshape.rs
 crates/teseladb-infer/src/optimize/transpose/tests.rs
 crates/teseladb-infer/src/optimize/transpose/tests/arg_softmax.rs
 crates/teseladb-infer/src/optimize/transpose/tests/broadcast.rs
@@ -133,6 +142,7 @@ crates/teseladb-infer/src/optimize/transpose/tests/shape.rs
 crates/teseladb-infer/src/optimize/transpose/tests/slice_gather_tile.rs
 crates/teseladb-infer/src/optimize/transpose/tests/split_concat_pad.rs
 crates/teseladb-infer/src/optimize/transpose/tests/squeeze.rs
+crates/teseladb-infer/src/optimize/transpose/util.rs
 crates/teseladb-infer/src/tensor/dtype.rs
 crates/teseladb-infer/src/tensor/shape.rs
 crates/teseladb-infer/src/tensor/tensor.rs

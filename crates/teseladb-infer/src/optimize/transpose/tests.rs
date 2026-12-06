@@ -186,7 +186,7 @@ fn check(b: TestBuilder, check: impl Fn(&Graph)) {
 
 /// Runs the transpose optimizer on a graph.
 fn optimize(graph: &mut Graph, weights: &mut Vec<Weight<'_>>) {
-    let optimizer = TransposeOptimizer;
+    let optimizer = TransposeOptimizer::basic();
     let transformers: [&dyn GraphTransformer; 1] = [&optimizer];
     apply_transformers(&transformers, graph, weights, STEPS).expect("the optimizer applies");
 }
