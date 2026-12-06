@@ -352,8 +352,7 @@ fn the_cache_keeps_the_64_plans_used_last_per_model_and_per_thread() {
     }
     assert_eq!((cache.len(), computed), (PLAN_CACHE_ENTRIES, PLAN_CACHE_ENTRIES));
     // A hit computes nothing and moves the plan to the front; the 65th evicts the one used longest ago (batch 2).
-    let peak =
-        cache.get_or_plan(&shapes(1), || unreachable_plan()).expect("hit").pattern().peak_size();
+    let peak = cache.get_or_plan(&shapes(1), unreachable_plan).expect("hit").pattern().peak_size();
     assert_eq!(peak, 12 * F32);
     cache
         .get_or_plan(&shapes(PLAN_CACHE_ENTRIES + 1), || plan_memory(&g, &plan, &shapes(65)))
