@@ -5,6 +5,11 @@
 //!
 //! Every answer also goes through the graph of the search indexes with quantized vectors and with
 //! Matryoshka candidates, scored again with the whole vectors (026 T351): the same top-k.
+//!
+//! A third index runs a small graph model of level 2 on simulated inference threads that are slow
+//! and fail, and its searches rerank what they found with a small cross encoder (026 T330): every
+//! replica keeps the vectors the oracle computes on its own, and every `$rerank` gives the oracle's
+//! scores in its order.
 
 use teseladb_sim::faults::FaultPlan;
 use teseladb_sim::registry::Registry;
@@ -69,4 +74,18 @@ fn with_the_provider_failing_seeds_1_to_12_keep_the_oracles_vectors() {
         passes(FaultPlan::Default, seed);
     }
     passes(FaultPlan::Heavy, 1);
+}
+
+/// 026 T330: with the inference threads of level 2 slow, busy and failing whole jobs, texts the
+/// graph model fails and nodes that go down while their jobs run, the graph index keeps the
+/// oracle's vectors on every replica and every `$rerank` of its searches the oracle's order and
+/// scores; without faults the graph index answers searches with `$rerank` (a liveness check of the
+/// workload).
+#[test]
+fn with_the_inference_threads_slow_and_failing_the_graph_index_and_its_rerank_keep_the_oracle() {
+    passes(FaultPlan::None, 2);
+    for seed in [5, 7] {
+        passes(FaultPlan::Default, seed);
+    }
+    passes(FaultPlan::Heavy, 2);
 }

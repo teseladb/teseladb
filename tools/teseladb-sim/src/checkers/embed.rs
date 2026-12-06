@@ -12,6 +12,10 @@
 //! The model is a static model (level 1's executor, 026 FR-025) whose table comes from a seed over
 //! a fixed list of words: the leader of the simulated cluster runs it with the kernel the CPU has
 //! (`RowSums::detect`), the oracle with the scalar one, and level 1 gives the same bits on both.
+//! The index of the graph model of level 2 and the `$rerank` of its searches have their oracle in
+//! [`graph`] (026 T330).
+
+pub mod graph;
 
 use std::collections::BTreeMap;
 
@@ -49,6 +53,8 @@ pub struct Model {
     /// The phrase whose texts the model's provider rejects (level 3): their versions keep no
     /// passage.
     rejects: Option<&'static str>,
+    /// The graph model of level 2 ([`graph`]) instead of a static table.
+    graph: bool,
 }
 
 /// A step of a 64-bit generator (SplitMix64): the model's table is the same on every run.
@@ -67,12 +73,17 @@ impl Model {
         let rows = (0..WORDS.len() * dims).map(|_| (next(&mut state) % 255) as i64 - 127);
         let rows = rows.map(|v| v as i8).collect();
         let weights = (0..WORDS.len()).map(|_| 1 + (next(&mut state) % 255) as u8).collect();
-        Model { version, dims, rows, weights, rejects: None }
+        Model { version, dims, rows, weights, rejects: None, graph: false }
     }
 
     /// The model of `version` behind a provider of level 3 that rejects the texts with `phrase`.
     pub fn behind_provider(version: u32, dims: usize, phrase: &'static str) -> Model {
         Model { rejects: Some(phrase), ..Model::new(version, dims) }
+    }
+
+    /// The graph model of level 2 ([`graph`]), whose vectors the oracle computes token by token.
+    pub fn graph(version: u32) -> Model {
+        Model { graph: true, ..Model::new(version, graph::WIDTH) }
     }
 
     /// Whether its provider rejects `text`.
@@ -91,8 +102,12 @@ impl Model {
     }
 
     /// The vector of `text` with `kernel`; `None` when it has no token of [`WORDS`] or its sum
-    /// has norm zero.
+    /// has norm zero. A graph model's is the oracle's ([`graph::oracle_vector`]): the workload
+    /// runs the code's encoder on its inference threads instead.
     pub fn embed(&self, text: &str, kernel: RowSums) -> Option<Vec<f32>> {
+        if self.graph {
+            return graph::oracle_vector(text);
+        }
         let table = StaticTableView::new(&self.rows, &self.weights, self.dims, SCALE, true)
             .expect("the table has one row per word");
         embed(&table, &tokens(text), kernel).expect("every token is a row")
@@ -168,11 +183,12 @@ pub fn expected_passages(model: &Model, text: Option<&str>) -> Vec<Passage> {
     passages.unwrap_or_default()
 }
 
-/// Whether two lists of passages are the same, vector bits included.
+/// Whether two lists of passages are the same, vector bits included; a zero of either sign is the
+/// same, since its sign is the order in which a graph's kernel adds (026 T330).
 fn same_passages(a: &[Passage], b: &[Passage]) -> bool {
-    let bits = |p: &Passage| {
-        (p.ordinal, p.start, p.end, p.vector.iter().map(|x| x.to_bits()).collect::<Vec<_>>())
-    };
+    let bit = |x: &f32| if *x == 0.0 { 0 } else { x.to_bits() };
+    let bits =
+        |p: &Passage| (p.ordinal, p.start, p.end, p.vector.iter().map(bit).collect::<Vec<_>>());
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| bits(x) == bits(y))
 }
 

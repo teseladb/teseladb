@@ -517,6 +517,9 @@ pub struct World {
     pub embed_indexes: Vec<u64>,
     /// How the simulated embedding provider of level 3 fails under the run's plan (026 T200).
     pub provider_faults: crate::faults::ProviderFaults,
+    /// How the simulated inference threads of level 2 are slow and fail under the run's plan (026
+    /// T330).
+    pub inference_faults: crate::faults::InferenceFaults,
     /// The pending `Bootstrap` of Group 0: node, core and operation.
     bootstrap_op: Option<(u32, u16, OpId)>,
     /// No more `Bootstrap` proposals: the cluster already existed (the final check).
@@ -660,6 +663,7 @@ impl World {
             embed_catalog: None,
             embed_indexes: Vec::new(),
             provider_faults: crate::faults::ProviderFaults::NONE,
+            inference_faults: crate::faults::InferenceFaults::NONE,
             bootstrap_op: None,
             bootstrap_closed: false,
             events: Vec::new(),

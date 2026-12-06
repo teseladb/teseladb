@@ -65,6 +65,35 @@ impl FaultPlan {
             }
         }
     }
+
+    /// How the simulated inference threads of level 2 are slow and fail (026 T330).
+    pub fn inference_faults(self) -> InferenceFaults {
+        match self {
+            FaultPlan::None => InferenceFaults { max_delay_ms: 20, ..InferenceFaults::NONE },
+            FaultPlan::Light => InferenceFaults { threads: 2, max_delay_ms: 300, failed: 0.02 },
+            FaultPlan::Default => InferenceFaults { threads: 2, max_delay_ms: 1_500, failed: 0.08 },
+            FaultPlan::Heavy => InferenceFaults { threads: 1, max_delay_ms: 3_000, failed: 0.15 },
+        }
+    }
+}
+
+/// How the simulated inference threads of a node run the jobs of level 2 (026 T330, FR-082): a
+/// node runs at most `threads` jobs at once (the others wait in its queue), each job ends after up
+/// to `max_delay_ms` and fails whole with probability `failed` (its thread was lost, or its
+/// deadline passed): its texts are left for a later job.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InferenceFaults {
+    /// Jobs a node runs at once.
+    pub threads: u32,
+    /// The longest a job takes, in milliseconds.
+    pub max_delay_ms: u64,
+    /// A job that fails whole.
+    pub failed: f64,
+}
+
+impl InferenceFaults {
+    /// Threads that never fail and answer at once.
+    pub const NONE: InferenceFaults = InferenceFaults { threads: 4, max_delay_ms: 0, failed: 0.0 };
 }
 
 /// How the simulated embedding provider fails: each request answers after up to `max_delay_ms`

@@ -16,12 +16,20 @@
 //!   reads each document's version at the mark and its stored passages at the range's leader, and
 //!   answers the exact top-k by cosine.
 //!
+//! - An index of level 2 runs a small graph model on simulated inference threads that are slow and
+//!   fail ([`inference`], 026 T330); its searches embed their text with the same model and run the
+//!   code's `$rerank` over what they found, with the scores of a small cross encoder.
+//!
 //! The `embed` checker ([`crate::checkers::embed`]) looks at every replica now and then and at the
-//! end, and at the end checks each search against the versions the writers committed.
+//! end, and at the end checks each search and each `$rerank` against the versions the writers
+//! committed.
 
 mod chunks;
+mod graph;
+mod inference;
 mod provider;
 mod read;
+mod rerank;
 mod second_pass;
 
 use std::cell::RefCell;
@@ -29,6 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use teseladb_embed::derived::{DerivedWrite, Header, Passage, Reason, cut_version, digest};
+use teseladb_embed::encoder::input::Role;
 use teseladb_embed::static_model::kernels::RowSums;
 use teseladb_hlc::Hlc;
 use teseladb_meta::embedding_models::{
@@ -45,6 +54,7 @@ use teseladb_search::vector_indexer::embedded_reached;
 use teseladb_types::{GroupId, Nanos, NodeId};
 
 use crate::checkers::Violation;
+use crate::checkers::embed::graph::{BROKEN_WORD, RerankLog};
 use crate::checkers::embed::{self, Model, SearchLog, WORDS, Write};
 use crate::history::History;
 use crate::workloads::Workload;
@@ -63,10 +73,15 @@ const PROFILE: Profile = Profile {
     restart_left: false,
 };
 
-/// The search indexes of level 2 over the collection, with their dimensions.
-pub(crate) const INDEXES: [(u64, usize); 2] = [(1, 8), (PROVIDER_INDEX, 6)];
+/// The search indexes with derived writes over the collection, with their dimensions.
+pub(crate) const INDEXES: [(u64, usize); 3] =
+    [(1, 8), (PROVIDER_INDEX, 6), (GRAPH_INDEX, crate::checkers::embed::graph::WIDTH)];
 /// The index of level 3, whose vectors come from the simulated provider (026 T200).
 const PROVIDER_INDEX: u64 = 3;
+/// The index of level 2 whose graph model runs on the inference threads (026 T330).
+const GRAPH_INDEX: u64 = 4;
+/// One text in this many has the word the graph model fails.
+const BROKEN_ONE_IN: u64 = 10;
 /// The index of level 1, with its dimensions: the search's indexer embeds each version with the
 /// static model as it indexes it, with no derived write (026 FR-025).
 const LEVEL1_INDEX: (u64, usize) = (2, 4);
@@ -204,10 +219,17 @@ struct Search {
     index: u64,
     query: String,
     mark: Hlc,
+    /// The node that coordinates it: its `$rerank` runs on that node's inference threads.
+    node: u32,
+    /// The `numDocsToRerank` of its `$rerank` (searches of [`GRAPH_INDEX`]).
+    num_docs: usize,
 }
 
 /// A document a search read, with its passages at the search's mark.
 type Hit = (Vec<u8>, Vec<Passage>);
+
+/// The text of each document a search read, at its mark.
+type Texts = BTreeMap<Vec<u8>, String>;
 
 /// An order of the embedding leader: range, index, document, version and first ordinal.
 type OrderKey = (GroupId, u64, Vec<u8>, Hlc, u32);
@@ -226,6 +248,13 @@ pub struct EmbedWorkload {
     chunker: chunks::LeaderChunker,
     /// The provider of the index of level 3 and the leader's requests to it.
     provider: provider::Provider,
+    /// The inference threads of the index of level 2 and of the `$rerank` of its searches.
+    inference: inference::Inference,
+    /// The `$rerank` the searchers ran, with when each search began.
+    reranks: Vec<(Nanos, RerankLog)>,
+    /// Searches whose `$rerank` found no inference thread within their `maxTimeMS`
+    /// (`EmbeddingInferenceUnavailable`).
+    pub unavailable: u64,
     /// The node that led each range at the embedding leader's last turn: a new one drops what
     /// the old one had in flight with the provider.
     led: BTreeMap<GroupId, u32>,
@@ -281,6 +310,7 @@ impl EmbedWorkload {
                 PROVIDER_INDEX => {
                     Model::behind_provider(MODEL_VERSION, *dims, provider::REJECTED_PHRASE)
                 }
+                GRAPH_INDEX => Model::graph(MODEL_VERSION),
                 _ => Model::new(MODEL_VERSION, *dims),
             };
             (*i, model)
@@ -288,6 +318,9 @@ impl EmbedWorkload {
         EmbedWorkload {
             chunker: chunks::LeaderChunker::new(),
             provider: provider::Provider::new(crate::faults::ProviderFaults::NONE),
+            inference: inference::Inference::new(crate::faults::InferenceFaults::NONE),
+            reranks: Vec::new(),
+            unavailable: 0,
             led: BTreeMap::new(),
             engine: MultiRangeWorkload::new(nodes, cores, PROFILE).with_history(HISTORY_MS),
             nodes,
@@ -342,10 +375,13 @@ impl EmbedWorkload {
             let text = match again {
                 Some(t) => Some(t.clone()),
                 None => (w.rng.range(0, DELETE_ONE_IN) != 0).then(|| {
-                    let words = (0..w.rng.range(1, MAX_WORDS))
-                        .map(|_| WORDS[w.rng.range(0, WORDS.len() as u64) as usize]);
+                    let words: Vec<&str> = (0..w.rng.range(1, MAX_WORDS))
+                        .map(|_| WORDS[w.rng.range(0, WORDS.len() as u64) as usize])
+                        .collect();
+                    // Now and then a word the graph model of level 2 fails (026 FR-069).
+                    let broken = (w.rng.range(0, BROKEN_ONE_IN) == 0).then_some(BROKEN_WORD);
                     std::iter::once(format!("w{id}"))
-                        .chain(words.map(str::to_owned))
+                        .chain(words.into_iter().chain(broken).map(str::to_owned))
                         .collect::<Vec<_>>()
                         .join(" ")
                 }),
@@ -408,12 +444,14 @@ impl EmbedWorkload {
                 self.fetch_copy(w.now(), node);
             }
         }
+        self.inference.collect(w.now());
         for g in self.engine.ranges() {
             let Some(node) = self.hosted_leader(w, g) else { continue };
             // A new leader drops what the old one had in flight with the provider
             // (`derived-writes.md`, «Líder»).
             if self.led.insert(g, node).is_some_and(|before| before != node) {
                 self.provider.forget(g);
+                self.inference.forget(g);
             }
             // A node without the whole copy of every ready model leads no range (026 FR-014):
             // its leadership goes to the next node while it takes the copy from the system
@@ -494,11 +532,15 @@ impl EmbedWorkload {
             let model = &Model::new(self.copy_version(node), dims);
             let waiting: BTreeSet<(Hlc, Vec<u8>)> =
                 sm.embed_pending(index, usize::MAX).into_iter().map(|(v, d, _)| (v, d)).collect();
+            // The versions of the graph index that go to the inference threads as one job.
+            let mut to_infer = Vec::new();
             for (version, document, next) in sm.embed_pending(index, BATCH) {
                 // The encoder takes its time with some texts: their vectors come after searches
-                // at marks past them began. The provider has delays of its own.
+                // at marks past them began. The provider and the inference threads have delays of
+                // their own.
                 let delay = embed_delay_ms(&document, version);
-                if index != PROVIDER_INDEX && wall < version.physical + delay {
+                let own_delays = matches!(index, PROVIDER_INDEX | GRAPH_INDEX);
+                if !own_delays && wall < version.physical + delay {
                     continue;
                 }
                 let Ok(Some(retired)) = sm.derived_bytes_before(index, &document, version) else {
@@ -558,6 +600,27 @@ impl EmbedWorkload {
                             provider::Poll::Vectors(v) => provider_passages(&windows, v),
                         }
                     }
+                    (GRAPH_INDEX, Some(t)) => {
+                        let key = (g, index, document.clone(), version);
+                        let windows = self.chunker.windows(t);
+                        let Some(results) = self.inference.take(&key) else {
+                            if !self.inference.in_flight(&key) {
+                                let texts = windows
+                                    .iter()
+                                    .map(|(s, e)| t[*s as usize..*e as usize].to_owned());
+                                to_infer.push((key, texts.collect()));
+                            }
+                            continue;
+                        };
+                        let vectors: Option<Vec<Vec<f32>>> =
+                            results.iter().map(|r| graph::dense(r).cloned()).collect();
+                        match vectors {
+                            Some(v) => provider_passages(&windows, v),
+                            // The model failed a text: tried again, then «no vector» (FR-069).
+                            None if self.inference.text_failed(&key) => None,
+                            None => continue,
+                        }
+                    }
                     _ => self.chunker.passages(model, text.as_deref(), RowSums::detect()),
                 };
                 let orders = match (written, passages) {
@@ -574,6 +637,7 @@ impl EmbedWorkload {
                     out.push(((g, index, document.clone(), version, o.first), o.encode()));
                 }
             }
+            self.inference.submit(node, (g, index), to_infer, now, rng);
         }
         out
     }
@@ -603,33 +667,59 @@ impl EmbedWorkload {
             let words =
                 (0..w.rng.range(1, 3)).map(|_| WORDS[w.rng.range(0, WORDS.len() as u64) as usize]);
             let query = words.collect::<Vec<_>>().join(" ");
-            self.searches.insert(client, Search { started: w.now(), index, query, mark });
+            let num_docs = w.rng.range(1, embed::LIMIT as u64 + 1) as usize;
+            let search = Search { started: w.now(), index, query, mark, node, num_docs };
+            self.searches.insert(client, search);
             return;
         };
         // A range refuses a read below its history (007 FR-019): the search ends with that error.
         if s.mark < history_floor(w, self.engine.core()) {
-            self.searches.remove(&client);
+            self.end_search(client);
             self.expired += 1;
             return;
         }
-        let Some((query, docs)) = self.answer(w, &s) else {
+        let Some((query, docs, texts)) = self.answer(w, &s) else {
             // Past its `maxTimeMS` the search answers the error of 011 for an indexer that lags
             // (026 FR-042): no range it touches embedded up to its mark in time.
             if w.now().saturating_since(s.started) > MAX_TIME {
-                self.searches.remove(&client);
+                self.end_search(client);
                 self.lagging += 1;
             }
             return;
         };
-        self.searches.remove(&client);
         let held = docs.iter().map(|(k, p)| (k.as_slice(), p.as_slice()));
         let log = SearchLog {
             index: s.index,
             mark: s.mark,
-            query: s.query,
+            query: s.query.clone(),
             found: embed::exact_search(&query, held),
             second_pass: None,
         };
+        // The searches of the graph index rerank what they found with the cross encoder, on the
+        // inference threads of the node that coordinates them (026 T330).
+        if s.index == GRAPH_INDEX {
+            let alive = |n: u32| w.nodes[n as usize].alive;
+            let node = (0..self.nodes).map(|i| (s.node + i) % self.nodes).find(|n| alive(*n));
+            let ask =
+                rerank::Ask { client, node: node.unwrap_or(s.node), search: &s, texts: &texts };
+            let deadline = s.started + MAX_TIME;
+            match rerank::step(
+                &mut self.inference,
+                &ask,
+                &log.found,
+                deadline,
+                (w.now(), &mut w.rng),
+            ) {
+                rerank::Step::Wait => return,
+                rerank::Step::Unavailable => {
+                    self.end_search(client);
+                    self.unavailable += 1;
+                    return;
+                }
+                rerank::Step::Done(r) => self.reranks.push((s.started, r)),
+            }
+        }
+        self.end_search(client);
         // The same passages through the graphs with a second pass (026 T351).
         for (shape, name) in second_pass::SHAPES {
             let found = second_pass::search(shape, &query, &docs);
@@ -654,21 +744,35 @@ impl EmbedWorkload {
         Some(just_below(at))
     }
 
-    /// The query's vector of search `s` and the passages of each document at its mark, once every
-    /// document's range embedded up to its mark at its leader.
-    fn answer(&mut self, w: &mut World, s: &Search) -> Option<(Vec<f32>, Vec<Hit>)> {
-        let model = &self.models[&s.index];
-        let query = model.embed(&s.query, RowSums::detect())?;
+    /// Searcher `client`'s search ends: its `$rerank` job, if any, goes too.
+    fn end_search(&mut self, client: u32) {
+        self.searches.remove(&client);
+        self.inference.drop_rerank(client);
+    }
+
+    /// The query's vector of search `s`, the passages of each document at its mark and its text
+    /// there, once every document's range embedded up to its mark at its leader. The graph index
+    /// embeds the query with the code's encoder, as a node does.
+    fn answer(&mut self, w: &mut World, s: &Search) -> Option<(Vec<f32>, Vec<Hit>, Texts)> {
+        let query = match s.index {
+            GRAPH_INDEX => {
+                let out = graph::Models::get().embed(&[&s.query], Role::Query);
+                graph::dense(out.first()?)?.clone()
+            }
+            _ => self.models[&s.index].embed(&s.query, RowSums::detect())?,
+        };
         let mut docs: Vec<(Vec<u8>, Vec<Passage>)> = Vec::new();
+        let mut texts = Texts::new();
         for key in text_docs() {
             let g = self.engine.range_of(&key)?;
             let found =
                 (0..w.nodes.len() as u32).find_map(|n| self.read_one(w, (n, g), s, &key))?;
-            if let Some(passages) = found {
+            if let Some((passages, text)) = found {
+                texts.insert(key.clone(), text);
                 docs.push((key, passages));
             }
         }
-        Some((query, docs))
+        Some((query, docs, texts))
     }
 
     /// The passages of document `key`'s version at the mark of search `s` on replica `(node, g)`:
@@ -682,7 +786,7 @@ impl EmbedWorkload {
         (node, g): (u32, GroupId),
         s: &Search,
         key: &[u8],
-    ) -> Option<Option<Vec<Passage>>> {
+    ) -> Option<Option<(Vec<Passage>, String)>> {
         let core = self.engine.core();
         let n = &mut w.nodes[node as usize];
         let c = n.alive.then_some(&mut n.cores[core as usize])?;
@@ -701,13 +805,13 @@ impl EmbedWorkload {
         let Some((ts, value)) = read::read_at(&lsm, disk, key, s.mark).ok()? else {
             return Some(None);
         };
+        let text = String::from_utf8_lossy(&value).into_owned();
         // Level 1: the indexer embeds the version it reads with the static model, cut by the
         // index's chunking, and waits for no derived write (026 FR-025).
         if s.index == LEVEL1_INDEX.0 {
-            let text = String::from_utf8_lossy(&value);
             let model = &self.models[&s.index];
             let passages = self.chunker.passages(model, Some(&text), RowSums::detect());
-            return Some(Some(passages.unwrap_or_default()));
+            return Some(Some((passages.unwrap_or_default(), text)));
         }
         // A version still waiting for its vectors: the index keeps the one it linked before, as
         // the vector indexer does (026 FR-068).
@@ -716,7 +820,7 @@ impl EmbedWorkload {
                 (s.index, key.to_vec(), Hlc { physical: 0, logical: 0 })
                     ..(s.index, key.to_vec(), ts),
             );
-            return Some(linked.last().map(|(_, p)| p.clone()));
+            return Some(linked.last().map(|(_, p)| (p.clone(), text)));
         }
         let id = (s.index, key.to_vec(), ts);
         let passages = match self.held.get(&id) {
@@ -724,7 +828,7 @@ impl EmbedWorkload {
             None => read::passages_at(sm, &lsm, disk, (s.index, key, ts)).ok()???,
         };
         self.held.entry(id).or_insert_with(|| passages.clone());
-        Some(Some(passages))
+        Some(Some((passages, text)))
     }
 
     /// The `embed` checker over every replica now; the first violation goes to the world.
@@ -791,12 +895,12 @@ impl EmbedWorkload {
         let open: Vec<&Op> =
             self.unresolved.iter().chain(self.ops.values()).filter(|op| !seen(op)).collect();
         let first_open = open.iter().map(|op| op.invoke).min();
-        let logs: Vec<SearchLog> = self
-            .logs
-            .iter()
-            .filter(|(started, _)| first_open.is_none_or(|t| *started < t))
-            .map(|(_, l)| l.clone())
-            .collect();
+        let before_open = |started: &Nanos| first_open.is_none_or(|t| *started < t);
+        let logs: Vec<SearchLog> =
+            self.logs.iter().filter(|(s, _)| before_open(s)).map(|(_, l)| l.clone()).collect();
+        let reranks: Vec<RerankLog> =
+            self.reranks.iter().filter(|(s, _)| before_open(s)).map(|(_, l)| l.clone()).collect();
+        embed::graph::check_reranks(&writes, &reranks)?;
         // A run shorter than a search's wait answers none, and a search whose ranges did not
         // embed up to its mark within its `maxTimeMS` answers the error of 011: every search
         // answered, with nothing to judge.
@@ -924,6 +1028,7 @@ impl Workload for EmbedWorkload {
         w.embed_catalog = Some(self.catalog.clone());
         w.embed_indexes = INDEXES.iter().map(|(i, _)| *i).collect();
         self.provider = provider::Provider::new(w.provider_faults);
+        self.inference = inference::Inference::new(w.inference_faults);
         self.engine.start(w);
         for client in FIRST_WRITER..=SAMPLER {
             MultiRangeWorkload::next_turn(w, client);
@@ -955,6 +1060,7 @@ impl Workload for EmbedWorkload {
 
     fn on_crash(&mut self, w: &mut World, node: u32) {
         self.engine.on_crash(w, node);
+        self.inference.crash(node);
         self.drain(w);
         let lost: Vec<Asker> =
             self.pending.iter().filter(|((n, _), _)| *n == node).map(|(_, a)| *a).collect();
@@ -984,6 +1090,11 @@ impl Workload for EmbedWorkload {
         if self.applied == 0 {
             return Err(Violation::liveness(embed::NAME, "no derived write applied"));
         }
+        // Without faults the inference threads never fail: the graph index answers searches and
+        // reranks what they found (026 T330).
+        if w.inference_faults.failed == 0.0 && self.reranks.is_empty() {
+            return Err(Violation::liveness(embed::NAME, "no $rerank answered"));
+        }
         self.check_searches()
     }
 }
@@ -994,12 +1105,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_catalog_names_both_indexes_for_the_collections_documents_only() {
+    fn the_catalog_names_the_indexes_with_derived_writes_for_the_collections_documents_only() {
         let c = Catalog::new();
         let mut out = Vec::new();
         c.indexes_of(&text_doc(3), &mut out);
-        // Levels 2 and 3 have derived writes; level 1 (index 2) has none.
-        assert_eq!(out, vec![1, PROVIDER_INDEX]);
+        // Levels 2 (the static and the graph model) and 3 have derived writes; level 1 (index 2)
+        // has none.
+        assert_eq!(out, vec![1, PROVIDER_INDEX, GRAPH_INDEX]);
         out.clear();
         c.indexes_of(&crate::workloads::multirange::doc(3), &mut out);
         c.embeds(&[1, 12 + 16 * DOCS as u8], 1, b"", &mut out);
