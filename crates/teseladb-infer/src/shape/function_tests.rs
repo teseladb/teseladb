@@ -556,6 +556,30 @@ fn function_test_rejects_recursive_local_functions() {
     assert_eq!(e, FunctionError::Recursive { op: "recursive_if".into() });
 }
 
+/// The original's `FunctionTest.RejectFunctionConstantWithUnexpectedOutputCount`,
+/// `RejectFunctionNodeWithUnexpectedInputCount` and `RejectFunctionWithInvalidOpsetImports`: a node of a function body
+/// with more outputs or inputs than its schema takes, or a body without the opset of its nodes, is refused; one
+/// Constant of one output loads.
+#[test]
+fn function_test_rejects_function_nodes_with_unexpected_counts() {
+    let main =
+        r#"<opset_import: [ "" : 16, "local" : 1 ]> agraph (x) => (y) { y = local.fun (x) }"#;
+    let body = |opset: &str, node: &str| {
+        format!(r#"<opset_import: [ {opset} ], domain: "local"> fun (lx) => (ly) {{ {node} }}"#)
+    };
+    // The load expands the functions and then infers the types, which checks each node against its schema.
+    let expand = |f: String| super::infer_model(&local_model(main, &[f.as_str()]), &[]);
+    let one = r#"ly = Constant <value = float[1] {2.0}> ()"#;
+    assert!(expand(body(r#""" : 16"#, one)).is_ok());
+    for refused in [
+        r#"ly, extra = Constant <value = float[1] {2.0}> ()"#,
+        r#"ly = Constant <value = float[1] {2.0}> (lx)"#,
+    ] {
+        assert!(expand(body(r#""" : 16"#, refused)).is_err(), "{refused}");
+    }
+    assert!(expand(body(r#""other" : 1"#, one)).is_err(), "no opset of the standard domain");
+}
+
 /// The original's `FunctionTest.RejectsZeroInputFunctionCalledWithInput`: a call may not give inputs to a function
 /// that declares none. The expansion refuses more actual than formal inputs, with its own message.
 #[test]
