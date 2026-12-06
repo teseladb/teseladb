@@ -10,6 +10,7 @@ fn arg_min_no_axis_keepdims_true() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, -1, 3]));
+        b.feed_range(input0_arg, &[2, 4, 6, 3], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let argmin_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -31,6 +32,7 @@ fn arg_min_no_axis_keepdims_false() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, -1, 3]));
+        b.feed_range(input0_arg, &[2, 4, 6, 3], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let argmin_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -52,6 +54,7 @@ fn arg_min_no_axis() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, -1, 3]));
+        b.feed_range(input0_arg, &[2, 4, 6, 3], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let argmin_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -72,6 +75,7 @@ fn arg_min_keepdims_true() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, -1, 3]));
+        b.feed_range(input0_arg, &[2, 4, 6, 3], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let argmin_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -94,6 +98,7 @@ fn arg_min_keepdims_false() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, -1, 3]));
+        b.feed_range(input0_arg, &[2, 4, 6, 3], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let argmin_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -116,6 +121,7 @@ fn arg_min() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, -1, 3]));
+        b.feed_range(input0_arg, &[2, 4, 6, 3], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let argmin_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -137,6 +143,7 @@ fn arg_max() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, -1, 3]));
+        b.feed_range(input0_arg, &[2, 4, 6, 3], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let argmax_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -159,6 +166,7 @@ fn softmax() {
     for opset in [12, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, None);
+        b.feed_range(input0_arg, &[2, 3, 4, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let softmax_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -168,6 +176,7 @@ fn softmax() {
         b.int(softmax_1, "axis", 0);
         let transpose_2 = b.node("Transpose", &[softmax_1_out_0], &[transpose_2_out_0]);
         b.ints(transpose_2, "perm", &[0, 2, 3, 1]);
+        b.tolerance(1e-07, 1e-06);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });
@@ -180,6 +189,7 @@ fn softmax_no_axis() {
     for opset in [12, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, None);
+        b.feed_range(input0_arg, &[2, 3, 4, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let softmax_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -188,6 +198,7 @@ fn softmax_no_axis() {
         b.node("Softmax", &[transpose_1_out_0], &[softmax_1_out_0]);
         let transpose_2 = b.node("Transpose", &[softmax_1_out_0], &[transpose_2_out_0]);
         b.ints(transpose_2, "perm", &[0, 2, 3, 1]);
+        b.tolerance(1e-07, 1e-06);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });
@@ -200,6 +211,7 @@ fn softmax_2() {
     for opset in [12, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, None);
+        b.feed_range(input0_arg, &[2, 3, 4, 5, 6], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let softmax_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -209,6 +221,7 @@ fn softmax_2() {
         b.int(softmax_1, "axis", -3);
         let transpose_2 = b.node("Transpose", &[softmax_1_out_0], &[transpose_2_out_0]);
         b.ints(transpose_2, "perm", &[1, 0, 3, 2, 4]);
+        b.tolerance(1e-07, 1e-06);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });
@@ -221,6 +234,7 @@ fn softmax_no_optimization() {
     for opset in [12, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, None);
+        b.feed_range(input0_arg, &[2, 3, 4, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let softmax_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -230,6 +244,7 @@ fn softmax_no_optimization() {
         b.int(softmax_1, "axis", 2);
         let transpose_2 = b.node("Transpose", &[softmax_1_out_0], &[transpose_2_out_0]);
         b.ints(transpose_2, "perm", &[0, 2, 3, 1]);
+        b.tolerance(1e-07, 1e-06);
         check(b, |_| {});
     }
 }
@@ -240,6 +255,7 @@ fn softmax_no_optimization_2() {
     for opset in [12, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, None);
+        b.feed_range(input0_arg, &[2, 3, 4, 5, 6], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let softmax_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -249,6 +265,7 @@ fn softmax_no_optimization_2() {
         b.int(softmax_1, "axis", -2);
         let transpose_2 = b.node("Transpose", &[softmax_1_out_0], &[transpose_2_out_0]);
         b.ints(transpose_2, "perm", &[1, 0, 3, 2, 4]);
+        b.tolerance(1e-07, 1e-06);
         check(b, |_| {});
     }
 }
@@ -259,6 +276,7 @@ fn softmax_no_optimization_3() {
     for opset in [12, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, None);
+        b.feed_range(input0_arg, &[2, 3, 4, 5, 6], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let softmax_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -268,6 +286,7 @@ fn softmax_no_optimization_3() {
         b.int(softmax_1, "axis", -3);
         let transpose_2 = b.node("Transpose", &[softmax_1_out_0], &[transpose_2_out_0]);
         b.ints(transpose_2, "perm", &[0, 2, 3, 1, 4]);
+        b.tolerance(1e-07, 1e-06);
         check(b, |_| {});
     }
 }
@@ -279,6 +298,7 @@ fn softmax_no_axis_opset15() {
         let opset = 15;
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, None);
+        b.feed_range(input0_arg, &[2, 3, 4, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let softmax_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -287,6 +307,7 @@ fn softmax_no_axis_opset15() {
         b.node("Softmax", &[transpose_1_out_0], &[softmax_1_out_0]);
         let transpose_2 = b.node("Transpose", &[softmax_1_out_0], &[transpose_2_out_0]);
         b.ints(transpose_2, "perm", &[0, 2, 3, 1]);
+        b.tolerance(1e-07, 1e-06);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });
@@ -300,6 +321,7 @@ fn softmax_opset15() {
         let opset = 15;
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, None);
+        b.feed_range(input0_arg, &[2, 3, 4, 5, 6], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let softmax_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -309,6 +331,7 @@ fn softmax_opset15() {
         b.int(softmax_1, "axis", -3);
         let transpose_2 = b.node("Transpose", &[softmax_1_out_0], &[transpose_2_out_0]);
         b.ints(transpose_2, "perm", &[0, 2, 3, 1, 4]);
+        b.tolerance(1e-07, 1e-06);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });
@@ -321,6 +344,7 @@ fn hardmax_and_log_softmax_no_axis() {
     for opset in [15, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, None);
+        b.feed_range(input0_arg, &[2, 3, 4, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let hardmax_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -329,6 +353,7 @@ fn hardmax_and_log_softmax_no_axis() {
         b.node("Hardmax", &[transpose_1_out_0], &[hardmax_1_out_0]);
         let transpose_2 = b.node("Transpose", &[hardmax_1_out_0], &[transpose_2_out_0]);
         b.ints(transpose_2, "perm", &[0, 2, 3, 1]);
+        b.tolerance(1e-07, 1e-06);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });
@@ -341,6 +366,7 @@ fn hardmax_and_log_softmax_no_axis_2() {
     for opset in [15, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, None);
+        b.feed_range(input0_arg, &[2, 3, 4, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let logsoftmax_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -349,6 +375,7 @@ fn hardmax_and_log_softmax_no_axis_2() {
         b.node("LogSoftmax", &[transpose_1_out_0], &[logsoftmax_1_out_0]);
         let transpose_2 = b.node("Transpose", &[logsoftmax_1_out_0], &[transpose_2_out_0]);
         b.ints(transpose_2, "perm", &[0, 2, 3, 1]);
+        b.tolerance(1e-07, 1e-06);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });

@@ -5,10 +5,12 @@
 //!
 //! The original builds each graph with its test model builder, optimizes it at the level of the optimizer for each
 //! opset of the case, and checks the cost of the transposes left (one for each dimension that is not 1, five for a
-//! transpose of unknown shape) or the operators left. It also runs the graph before and after and compares the results;
-//! that comparison is the optimization pipeline's (T296), which has the operator kernels. Here every optimized graph
-//! also passes the check of structure of the load and the inference of types again: a value the optimizer moved keeps
-//! the type and shape it has.
+//! transpose of unknown shape) or the operators left. It also runs the graph before and after on the inputs it feeds
+//! and compares the results within the case's tolerance; that comparison is in the pipeline's tests
+//! (`teseladb-infer-ops/tests/pipeline/transpose.rs`), which has the operator kernels and includes these same case
+//! files with a `TestBuilder` and a `check` of the same signatures. Here every optimized graph also passes the check
+//! of structure of the load and the inference of types again (a value the optimizer moved keeps the type and shape it
+//! has), and every input of a case has a feed that fits the shape it declares.
 
 use super::TransposeOptimizer;
 use crate::model::check::{GraphLimits, check_model};
@@ -23,6 +25,7 @@ mod broadcast;
 mod by_hand;
 mod cancel;
 mod graph_files;
+mod helpers;
 mod quantize;
 mod reduce;
 mod reshape;
@@ -30,6 +33,8 @@ mod shape;
 mod slice_gather_tile;
 mod split_concat_pad;
 mod squeeze;
+
+use helpers::*;
 
 /// The steps of the original's transformer manager.
 const STEPS: usize = 5;
@@ -40,16 +45,24 @@ const EMPTY: u32 = u32::MAX;
 /// The original's own domain.
 const CONTRIB: &str = teseladb_names::ONNX_DOMAIN_CONTRIB;
 
+/// The tensor an input of a case is fed: its shape and its values, or the range of its random values.
+struct Feed {
+    input: u32,
+    dims: Vec<usize>,
+    values: Option<usize>,
+}
+
 /// Builds the graph of a case as the original's test model builder: values named in order of creation.
 pub(super) struct TestBuilder {
     b: Builder,
     opset: i64,
     next: usize,
+    feeds: Vec<Feed>,
 }
 
 impl TestBuilder {
     fn new(opset: i64) -> TestBuilder {
-        TestBuilder { b: Builder::named("graph"), opset, next: 0 }
+        TestBuilder { b: Builder::named("graph"), opset, next: 0, feeds: Vec::new() }
     }
 
     /// The standard opset of the model.
@@ -72,6 +85,26 @@ impl TestBuilder {
         });
         self.b.input(&name, ValueType { dtype, shape })
     }
+
+    /// An input fed with random values from `low` to `high`, of the shape `dims`.
+    fn feed_range(&mut self, input: u32, dims: &[usize], low: f64, high: f64) {
+        assert!(low <= high, "a range of values");
+        self.feeds.push(Feed { input, dims: dims.to_vec(), values: None });
+    }
+
+    /// An input fed with `values`, of the shape `dims`.
+    fn feed_values(&mut self, input: u32, dims: &[usize], values: &[f64]) {
+        self.feeds.push(Feed { input, dims: dims.to_vec(), values: Some(values.len()) });
+    }
+
+    /// The tolerances of the comparison of results, which only the pipeline's tests run.
+    fn tolerance(&mut self, atol: f64, rtol: f64) {
+        assert!(atol >= 0.0 && rtol >= 0.0, "tolerances");
+    }
+
+    /// The case only initializes its session, as the original's: the pipeline's tests then run neither graph. Here
+    /// nothing runs in any case.
+    fn initialize_only(&mut self) {}
 
     /// A value between two nodes.
     fn intermediate(&mut self) -> u32 {
@@ -159,6 +192,35 @@ impl TestBuilder {
     fn string(&mut self, node: usize, name: &str, value: &str) {
         self.b.attribute(node, name, AttrValue::String(value.as_bytes().to_vec()));
     }
+
+    /// Each graph input has one feed, of a shape its declared shape admits and with as many values as elements.
+    fn check_feeds(&self) {
+        for &input in &self.b.graph.inputs {
+            let value = &self.b.graph.values[input as usize];
+            let feeds: Vec<&Feed> = self.feeds.iter().filter(|f| f.input == input).collect();
+            assert_eq!(feeds.len(), 1, "input '{}' has one feed", value.name);
+            let feed = feeds[0];
+            let declared = value.ty.as_ref().and_then(|t| t.shape.as_ref());
+            if let Some(shape) = declared {
+                assert_eq!(shape.dims().len(), feed.dims.len(), "the rank of '{}'", value.name);
+                for (d, &n) in shape.dims().iter().zip(&feed.dims) {
+                    assert!(
+                        *d == Dim::Value(n) || *d == Dim::Unknown,
+                        "the shape of '{}'",
+                        value.name
+                    );
+                }
+            }
+            if let Some(count) = feed.values {
+                assert_eq!(
+                    count,
+                    feed.dims.iter().product::<usize>(),
+                    "the values of '{}'",
+                    value.name
+                );
+            }
+        }
+    }
 }
 
 fn opsets(opset: i64) -> Vec<Opset> {
@@ -177,6 +239,7 @@ fn inferred(graph: Graph, weights: &[Weight<'_>], opset: i64) -> Graph {
 /// Builds the graph, optimizes it with the transpose optimizer and checks it with `check`, as the original's
 /// `TransformerTester` at the level of the optimizer.
 fn check(b: TestBuilder, check: impl Fn(&Graph)) {
+    b.check_feeds();
     let opset = b.opset;
     let mut weights: Vec<Weight<'static>> = b.b.weights;
     let mut graph = inferred(b.b.graph, &weights, opset);
@@ -198,161 +261,4 @@ fn check_graph(graph: &Graph, weights: &[Weight<'_>], opset: i64) {
     check_model(&model, weights.len(), &GraphLimits::default())
         .expect("the graph passes its checks");
     inferred(graph.clone(), weights, opset);
-}
-
-/// The cost of the transposes of a graph and its subgraphs, as the original's `EstimateTransposeCost`: one for each
-/// dimension of the output that is not 1, five for an output of unknown shape.
-fn transpose_cost(graph: &Graph) -> usize {
-    graph
-        .nodes
-        .iter()
-        .map(|n| {
-            let own = if n.op_type == "Transpose" {
-                let ty = n
-                    .outputs
-                    .first()
-                    .copied()
-                    .flatten()
-                    .and_then(|v| graph.value(v))
-                    .and_then(|v| v.ty.as_ref());
-                match ty.and_then(|t| t.shape.as_ref()) {
-                    None => 5,
-                    Some(shape) => shape.dims().iter().filter(|d| **d != Dim::Value(1)).count(),
-                }
-            } else {
-                0
-            };
-            own + n.subgraphs().map(transpose_cost).sum::<usize>()
-        })
-        .sum()
-}
-
-/// How many nodes of an operator of the standard domain the graph has, those of its subgraphs included.
-fn count(graph: &Graph, op: &str) -> usize {
-    graph
-        .nodes
-        .iter()
-        .map(|n| {
-            let standard = n.domain.is_empty() || n.domain == teseladb_names::ONNX_DOMAIN_STANDARD;
-            usize::from(standard && n.op_type == op)
-                + n.subgraphs().map(|g| count(g, op)).sum::<usize>()
-        })
-        .sum()
-}
-
-/// The `perm` of a node.
-fn perm_of(node: &crate::model::Node) -> Vec<i64> {
-    node.attribute("perm").and_then(|a| a.as_ints()).expect("a perm").to_vec()
-}
-
-/// The `perm` of every transpose of the graph, sorted.
-fn sorted_perms(graph: &Graph) -> Vec<Vec<i64>> {
-    let mut perms: Vec<Vec<i64>> =
-        graph.nodes.iter().filter(|n| n.op_type == "Transpose").map(perm_of).collect();
-    perms.sort();
-    perms
-}
-
-/// What the optimizer does with a transpose read by a reshape, in the original's `TestTransposeReshape`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Reshaped {
-    /// Both stay.
-    Unchanged,
-    /// They become one transpose.
-    Merge,
-    /// Both go.
-    Cancel,
-}
-
-/// Mul -> Transpose(perms) -> Reshape(shape) -> Identity, with the Mul's output a graph output so the transpose does
-/// not read a graph input, as the original's helpers build it.
-fn reshape_graph(
-    opset: i64,
-    input_shape: &[usize],
-    perms: &[i64],
-    shape: &[i64],
-    allow_zero: bool,
-) -> TestBuilder {
-    let mut b = TestBuilder::new(opset);
-    let dims: Vec<i64> = input_shape.iter().map(|&d| i64::try_from(d).expect("a size")).collect();
-    let input = b.input(DataType::F32, Some(&dims));
-    let mul_arg = b.input(DataType::F32, Some(&[1]));
-    let shape_value = b.init_i64(&[shape.len()], shape);
-    let mul_out = b.output();
-    let transpose_out = b.intermediate();
-    let reshape_out = b.intermediate();
-    let identity_out = b.output();
-    b.node("Mul", &[input, mul_arg], &[mul_out]);
-    let transpose = b.node("Transpose", &[mul_out], &[transpose_out]);
-    b.ints(transpose, "perm", perms);
-    let reshape = b.node("Reshape", &[transpose_out, shape_value], &[reshape_out]);
-    if allow_zero {
-        b.int(reshape, "allowzero", 1);
-    }
-    b.node("Identity", &[reshape_out], &[identity_out]);
-    b
-}
-
-fn only_transpose(graph: &Graph) -> &crate::model::Node {
-    graph.nodes.iter().find(|n| n.op_type == "Transpose").expect("a transpose")
-}
-
-/// The original's `TestTransposeReshape`.
-fn transpose_reshape(
-    input_shape: &[usize],
-    perms: &[i64],
-    shape: &[i64],
-    expected: Reshaped,
-    merged_perms: &[i64],
-    allow_zero: bool,
-) {
-    for opset in [15, 23] {
-        let b = reshape_graph(opset, input_shape, perms, shape, allow_zero);
-        check(b, |g| match expected {
-            Reshaped::Cancel => {
-                assert_eq!(count(g, "Transpose"), 0);
-                assert_eq!(count(g, "Reshape"), 0);
-            }
-            Reshaped::Merge => {
-                assert_eq!(count(g, "Transpose"), 1);
-                assert_eq!(count(g, "Reshape"), 0);
-                assert_eq!(perm_of(only_transpose(g)), merged_perms);
-            }
-            Reshaped::Unchanged => {
-                assert_eq!(count(g, "Transpose"), 1);
-                assert_eq!(count(g, "Reshape"), 1);
-            }
-        });
-    }
-}
-
-/// The original's `TestTransposeReshapeSplit`.
-fn transpose_reshape_split(
-    input_shape: &[usize],
-    perms: &[i64],
-    shape: &[i64],
-    expected_new_perms: &[i64],
-) {
-    for opset in [15, 23] {
-        let b = reshape_graph(opset, input_shape, perms, shape, false);
-        check(b, |g| {
-            assert_eq!(count(g, "Transpose"), 1);
-            assert_eq!(count(g, "Reshape"), 1);
-            assert_eq!(perm_of(only_transpose(g)), expected_new_perms);
-        });
-    }
-}
-
-/// The original's `TestTransposeReshapeSplitUnchanged`.
-fn transpose_reshape_split_unchanged(input_shape: &[usize], perms: &[i64], shape: &[i64]) {
-    for opset in [15, 23] {
-        let b = reshape_graph(opset, input_shape, perms, shape, false);
-        check(b, |g| {
-            assert_eq!(count(g, "Transpose"), 1);
-            assert_eq!(count(g, "Reshape"), 1);
-            let transpose = only_transpose(g);
-            let reshape = g.nodes.iter().find(|n| n.op_type == "Reshape").expect("a reshape");
-            assert_eq!(reshape.inputs[0], transpose.outputs[0]);
-        });
-    }
 }

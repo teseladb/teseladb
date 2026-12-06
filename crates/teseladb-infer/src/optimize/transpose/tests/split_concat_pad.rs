@@ -10,6 +10,7 @@ fn split() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[4, 6, 10]));
+        b.feed_range(input0_arg, &[4, 6, 10], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let split_1_out_0 = b.intermediate();
         let split_1_out_1 = b.intermediate();
@@ -38,6 +39,7 @@ fn split_default_axis() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[4, 6, 10]));
+        b.feed_range(input0_arg, &[4, 6, 10], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let split_1_out_0 = b.intermediate();
         let split_1_out_1 = b.intermediate();
@@ -65,6 +67,7 @@ fn split_negative_axis() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[4, 6, 10]));
+        b.feed_range(input0_arg, &[4, 6, 10], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let split_1_out_0 = b.intermediate();
         let split_1_out_1 = b.intermediate();
@@ -93,7 +96,9 @@ fn concat() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[4, -1, 2, -1]));
+        b.feed_range(input0_arg, &[4, 6, 2, 10], 0.0, 1.0);
         let input1_arg = b.input(DataType::F32, Some(&[4, -1, 2, -1]));
+        b.feed_range(input1_arg, &[4, 7, 2, 10], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.intermediate();
         let concat_1_out_0 = b.intermediate();
@@ -118,6 +123,7 @@ fn pad() {
     for opset in [10, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[4, -1, 2, -1]));
+        b.feed_range(input0_arg, &[4, 6, 2, 10], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let pad_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -148,6 +154,7 @@ fn pad_opset15() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[4, -1, 2, -1]));
+        b.feed_range(input0_arg, &[4, 6, 2, 10], 0.0, 1.0);
         let const_1 = b.init_i64(&[8], &[1, -2, 3, 4, 5, 6, 7, 8]);
         let const_2 = b.init_f32(&[], &[2.3]);
         let transpose_1_out_0 = b.intermediate();
@@ -171,7 +178,9 @@ fn pad_nonconst() {
     for opset in [11, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[4, -1, 2, -1]));
+        b.feed_range(input0_arg, &[4, 6, 2, 10], 0.0, 1.0);
         let input1_arg = b.input(DataType::I64, Some(&[8]));
+        b.feed_values(input1_arg, &[8], &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 1.0]);
         let const_1 = b.init_i64(&[8], &[1, -2, 3, 4, 5, 6, 7, 8]);
         let const_2 = b.init_f32(&[], &[2.3]);
         let transpose_1_out_0 = b.intermediate();

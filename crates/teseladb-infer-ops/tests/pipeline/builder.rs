@@ -5,12 +5,14 @@
 use std::borrow::Cow;
 use std::path::Path;
 
+use teseladb_infer::exec::KernelRegistry;
 use teseladb_infer::model::{
     self, AttrValue, Attribute, Graph, Initializer, Model, Node, Opset, Value, ValueType, Weight,
 };
-use teseladb_infer::onnx::{Limits, NoExternalFiles};
+use teseladb_infer::onnx::{Limits, NoExternalFiles, normalize_domain};
 use teseladb_infer::optimize::pipeline::{PipelineOptions, TransformerLevel, manager};
-use teseladb_infer::shape::function::expand_model;
+use teseladb_infer::plan::prepare::prepare;
+use teseladb_infer::shape::function::{self, SchemaFunctions, expand_model};
 use teseladb_infer::shape::infer::infer_model;
 use teseladb_infer::tensor::{DataType, Dim, JobMemory, SymbolicShape, Tensor, TensorShape};
 
@@ -121,6 +123,40 @@ impl GraphBuilder {
         name
     }
 
+    /// An input of `dtype` whose declared shape is `shape` (`None` for an unknown rank), fed as [`GraphBuilder::feed`]
+    /// says.
+    pub fn input_declared(&mut self, dtype: DataType, shape: Option<SymbolicShape>) -> String {
+        let name = self.value("input", Some(ValueType { dtype, shape }));
+        let id = self.id(&name);
+        self.graph.inputs.push(id);
+        self.feeds.push(Feed { dtype, dims: Vec::new(), low: 0.0, high: 0.0, values: None });
+        name
+    }
+
+    /// Feeds the input `name` with a tensor of `dims` whose elements are `values`.
+    pub fn feed(&mut self, name: &str, dims: &[usize], values: &[f64]) {
+        let id = self.id(name);
+        let index = self.graph.inputs.iter().position(|&i| i == id).expect("a graph input");
+        let feed = &mut self.feeds[index];
+        feed.dims = dims.to_vec();
+        feed.values = Some(values.to_vec());
+    }
+
+    /// A weight of `dtype` and `dims` with its little-endian bytes.
+    pub fn initializer_bytes(&mut self, dtype: DataType, dims: &[usize], data: Vec<u8>) -> String {
+        let name = self.value("constant", Some(value_type(dtype, dims)));
+        let id = self.id(&name);
+        let tensor = u32::try_from(self.weights.len()).expect("an index");
+        self.weights.push(Weight {
+            name: name.clone(),
+            dtype,
+            dims: dims.to_vec(),
+            data: Cow::Owned(data),
+        });
+        self.graph.initializers.push(Initializer { value: id, tensor });
+        name
+    }
+
     pub fn intermediate(&mut self) -> String {
         self.value("node", None)
     }
@@ -134,17 +170,7 @@ impl GraphBuilder {
 
     /// A weight of `dtype` and `dims` with `values`.
     pub fn initializer(&mut self, dtype: DataType, dims: &[usize], values: &[f64]) -> String {
-        let name = self.value("constant", Some(value_type(dtype, dims)));
-        let id = self.id(&name);
-        let tensor = u32::try_from(self.weights.len()).expect("an index");
-        self.weights.push(Weight {
-            name: name.clone(),
-            dtype,
-            dims: dims.to_vec(),
-            data: Cow::Owned(bytes(dtype, values)),
-        });
-        self.graph.initializers.push(Initializer { value: id, tensor });
-        name
+        self.initializer_bytes(dtype, dims, bytes(dtype, values))
     }
 
     pub fn scalar(&mut self, dtype: DataType, value: f64) -> String {
@@ -315,6 +341,30 @@ pub fn count(graph: &Graph, domain: &str, op: &str) -> usize {
     graph.nodes.iter().filter(|n| n.domain == domain && n.op_type == op).count()
 }
 
+/// A graph as the session's partition leaves it: each node of an operator that no kernel of `registry` takes and whose
+/// schema has a body (CastLike, for one) expanded into that body, and the types of the values the bodies add inferred.
+/// A graph with nothing to expand stays as it is.
+fn inlined(
+    registry: &KernelRegistry,
+    model: &Model,
+    graph: Graph,
+    weights: &[Weight<'_>],
+) -> Graph {
+    let has_kernel = |n: &Node| {
+        let domain = normalize_domain(&n.domain);
+        registry.iter().any(|k| k.def().domain() == domain && k.def().op_name() == n.op_type)
+    };
+    let expanded = function::expand(&graph, &SchemaFunctions(|n: &Node| !has_kernel(n)))
+        .expect("the bodies of the functions expand");
+    if expanded.nodes.len() == graph.nodes.len()
+        && expanded.nodes.iter().zip(&graph.nodes).all(|(a, b)| a.op_type == b.op_type)
+    {
+        return graph;
+    }
+    let model = Model { opsets: model.opsets.clone(), graph: expanded, functions: Vec::new() };
+    infer_model(&model, weights).expect("the inlined graph infers").graph
+}
+
 /// The original's `TransformerTester`: the graph is run optimized by the pipeline's levels up to `baseline` (none for
 /// the session's level 0) and up to `target`; the check sees the target's graph, and each output must match the
 /// baseline's within `atol` and `rtol` (the original's per-sample tolerances, 0 by default).
@@ -324,12 +374,20 @@ pub struct Tester {
     pub target: TransformerLevel,
     pub atol: f64,
     pub rtol: f64,
+    /// Whether the graphs run; a case of the original that only initializes its session does not.
+    pub runs: bool,
 }
 
 impl Tester {
     /// The level 0 baseline and no tolerance, the original's defaults.
     pub fn new(opset: i64, target: TransformerLevel) -> Tester {
-        Tester { opset, baseline: None, target, atol: 0.0, rtol: 0.0 }
+        Tester { opset, baseline: None, target, atol: 0.0, rtol: 0.0, runs: true }
+    }
+
+    /// Only the optimized graph, checked and prepared for the CPU, as a session the original initializes and does not
+    /// run.
+    pub fn initialize_only(self) -> Tester {
+        Tester { runs: false, ..self }
     }
 
     pub fn baseline(self, level: TransformerLevel) -> Tester {
@@ -343,6 +401,11 @@ impl Tester {
     pub fn run(&self, build: impl Fn(&mut GraphBuilder), check: impl Fn(&Graph)) {
         let mut b = GraphBuilder::new(self.opset);
         build(&mut b);
+        self.run_built(&b, check);
+    }
+
+    /// The same with a graph already built.
+    pub fn run_built(&self, b: &GraphBuilder, check: impl Fn(&Graph)) {
         let model = Model {
             opsets: vec![
                 Opset { domain: String::new(), version: self.opset },
@@ -351,7 +414,7 @@ impl Tester {
             graph: b.graph.clone(),
             functions: Vec::new(),
         };
-        self.run_model(&b, &model, check);
+        self.run_model(b, &model, check);
     }
 
     /// The same with a pinned graph of the original (`path` under the folder of the optimizers), fed with values of
@@ -391,16 +454,36 @@ impl Tester {
         let standard_opset = model.opsets.iter().find(|o| o.domain.is_empty()).map(|o| o.version);
         let options = PipelineOptions { standard_opset, ..PipelineOptions::default() };
         let manager = manager(&options, &registry).expect("the pipeline");
+        // As the session: level 1, then the partition, which inlines the functions no kernel takes, then the rest.
         let up_to = |level: Option<TransformerLevel>| {
             let (mut graph, mut weights) = (model.graph.clone(), b.weights.clone());
             let last = level.map_or(0, TransformerLevel::number);
             for level in TransformerLevel::ALL.into_iter().filter(|l| l.number() <= last) {
+                if level == TransformerLevel::Level2 {
+                    graph = inlined(&registry, &model, graph, &weights);
+                }
                 manager
                     .apply_transformers(level, &mut graph, &mut weights)
                     .expect("the level applies");
             }
+            if last <= 1 {
+                graph = inlined(&registry, &model, graph, &weights);
+            }
             (Model { graph, ..model.clone() }, weights)
         };
+        if !self.runs {
+            let (target, weights) = up_to(Some(self.target));
+            check(&target.graph);
+            prepare(
+                target,
+                &weights,
+                &registry,
+                teseladb_infer_ops::cpu::detected_cpu(),
+                usize::MAX,
+            )
+            .expect("the session initializes");
+            return;
+        }
         let (baseline, weights) = up_to(self.baseline);
         let expected = run(&registry, baseline, &weights, &data).expect("the baseline runs");
         let (target, weights) = up_to(Some(self.target));

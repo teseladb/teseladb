@@ -11,8 +11,11 @@ fn quantize_linear_scalar_opset10() {
         let opset = 10;
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, -1, 6, 3]));
+        b.feed_range(input0_arg, &[2, 4, 6, 3], 0.0, 1.0);
         let input1_arg = b.input(DataType::F32, Some(&[]));
+        b.feed_values(input1_arg, &[], &[2.3]);
         let input2_arg = b.input(DataType::U8, Some(&[]));
+        b.feed_values(input2_arg, &[], &[10.0]);
         let transpose_1_out_0 = b.intermediate();
         let quantizelinear_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -37,6 +40,7 @@ fn cast() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::I32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], -1.0, 5.0);
         let transpose_1_out_0 = b.intermediate();
         let cast_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -58,6 +62,7 @@ fn q_linear_softmax() {
     for opset in [13, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::U8, None);
+        b.feed_range(input0_arg, &[1, 384, 384, 21], 0.0, 255.0);
         let transpose_1_out_0 = b.intermediate();
         let input_x_scale = b.init_f32(&[], &[0.50863546]);
         let input_x_zero_point = b.init_u8(&[], &[74]);
@@ -83,6 +88,7 @@ fn q_linear_softmax() {
         b.int(qlinearsoftmax_1, "opset", 13);
         let transpose_2 = b.node("Transpose", &[qlinearsoftmax_1_out_0], &[transpose_2_out_0]);
         b.ints(transpose_2, "perm", &[0, 2, 3, 1]);
+        b.tolerance(0.0, 0.0);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });

@@ -10,7 +10,9 @@ fn simple_reshape_as_transpose() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[1, 1, 1, 3]));
+        b.feed_range(input0_arg, &[1, 1, 1, 3], 0.0, 1.0);
         let input1_arg = b.input(DataType::F32, Some(&[1, 3]));
+        b.feed_range(input1_arg, &[1, 3], 0.0, 1.0);
         let const_1 = b.init_i64(&[4], &[1, 1, 1, 3]);
         let mul_1_out_0 = b.output();
         let transpose_1_out_0 = b.intermediate();
@@ -35,7 +37,9 @@ fn reshape_as_transpose_graph_output() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[1, 1, 1, 3]));
+        b.feed_range(input0_arg, &[1, 1, 1, 3], 0.0, 1.0);
         let input1_arg = b.input(DataType::F32, Some(&[1, 3]));
+        b.feed_range(input1_arg, &[1, 3], 0.0, 1.0);
         let const_1 = b.init_i64(&[4], &[1, 1, 1, 3]);
         let mul_1_out_0 = b.intermediate();
         let transpose_1_out_0 = b.intermediate();
@@ -173,8 +177,11 @@ fn non_canceling_reshape_due_to_non_const_shape() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[1, 1, 1, 3]));
+        b.feed_range(input0_arg, &[1, 1, 1, 3], 0.0, 1.0);
         let input1_arg = b.input(DataType::F32, Some(&[1, 3]));
+        b.feed_range(input1_arg, &[1, 3], 0.0, 1.0);
         let input3_arg = b.input(DataType::I64, Some(&[4]));
+        b.feed_values(input3_arg, &[4], &[1.0, 1.0, 1.0, 3.0]);
         let mul_1_out_0 = b.output();
         let transpose_1_out_0 = b.intermediate();
         let reshape_1_out_0 = b.intermediate();

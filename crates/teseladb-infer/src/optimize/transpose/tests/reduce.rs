@@ -10,6 +10,7 @@ fn reduce_sum_keepdims_true() {
     for opset in [7, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reducesum_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -26,6 +27,7 @@ fn reduce_sum_keepdims_true() {
         }
         let transpose_2 = b.node("Transpose", &[reducesum_1_out_0], &[transpose_2_out_0]);
         b.ints(transpose_2, "perm", &[0, 2, 3, 1]);
+        b.tolerance(1e-07, 1e-06);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });
@@ -38,12 +40,14 @@ fn reduce_sum_empty_axes_keepdims_true() {
     for opset in [7, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reducesum_1_out_0 = b.output();
         let transpose_1 = b.node("Transpose", &[input0_arg], &[transpose_1_out_0]);
         b.ints(transpose_1, "perm", &[0, 3, 1, 2]);
         let reducesum_1 = b.node("ReduceSum", &[transpose_1_out_0], &[reducesum_1_out_0]);
         b.int(reducesum_1, "keepdims", 1);
+        b.tolerance(1e-07, 1e-06);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });
@@ -56,6 +60,7 @@ fn reduce_sum_keepdims_false() {
     for opset in [7, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reducesum_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -72,6 +77,7 @@ fn reduce_sum_keepdims_false() {
         }
         let transpose_2 = b.node("Transpose", &[reducesum_1_out_0], &[transpose_2_out_0]);
         b.ints(transpose_2, "perm", &[1, 0]);
+        b.tolerance(1e-07, 1e-06);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });
@@ -84,12 +90,14 @@ fn reduce_sum_empty_axes_keepdims_false() {
     for opset in [7, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reducesum_1_out_0 = b.output();
         let transpose_1 = b.node("Transpose", &[input0_arg], &[transpose_1_out_0]);
         b.ints(transpose_1, "perm", &[0, 3, 1, 2]);
         let reducesum_1 = b.node("ReduceSum", &[transpose_1_out_0], &[reducesum_1_out_0]);
         b.int(reducesum_1, "keepdims", 0);
+        b.tolerance(1e-07, 1e-06);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });
@@ -103,6 +111,7 @@ fn reduce_sum_keepdims_true_opset15() {
         let opset = 15;
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let const_1 = b.init_i64(&[2], &[0, -2]);
         let transpose_1_out_0 = b.intermediate();
         let reducesum_1_out_0 = b.intermediate();
@@ -113,6 +122,7 @@ fn reduce_sum_keepdims_true_opset15() {
         b.int(reducesum_1, "keepdims", 1);
         let transpose_2 = b.node("Transpose", &[reducesum_1_out_0], &[transpose_2_out_0]);
         b.ints(transpose_2, "perm", &[0, 2, 3, 1]);
+        b.tolerance(1e-07, 1e-06);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });
@@ -126,6 +136,7 @@ fn reduce_sum_empty_axes_keepdims_true_opset15() {
         let opset = 15;
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let const_1 = b.init_i64(&[0], &[]);
         let transpose_1_out_0 = b.intermediate();
         let reducesum_1_out_0 = b.output();
@@ -133,6 +144,7 @@ fn reduce_sum_empty_axes_keepdims_true_opset15() {
         b.ints(transpose_1, "perm", &[0, 3, 1, 2]);
         let reducesum_1 = b.node("ReduceSum", &[transpose_1_out_0, const_1], &[reducesum_1_out_0]);
         b.int(reducesum_1, "keepdims", 1);
+        b.tolerance(1e-07, 1e-06);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });
@@ -146,6 +158,7 @@ fn reduce_sum_empty_axes_keepdims_true_noop_empty_true_opset15() {
         let opset = 15;
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let const_1 = b.init_i64(&[0], &[]);
         let transpose_1_out_0 = b.intermediate();
         let reducesum_1_out_0 = b.intermediate();
@@ -157,6 +170,7 @@ fn reduce_sum_empty_axes_keepdims_true_noop_empty_true_opset15() {
         b.int(reducesum_1, "noop_with_empty_axes", 1);
         let transpose_2 = b.node("Transpose", &[reducesum_1_out_0], &[transpose_2_out_0]);
         b.ints(transpose_2, "perm", &[0, 2, 3, 1]);
+        b.tolerance(1e-07, 1e-06);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });
@@ -170,6 +184,7 @@ fn reduce_sum_empty_axes_keepdims_true_noop_empty_false_opset15() {
         let opset = 15;
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let const_1 = b.init_i64(&[0], &[]);
         let transpose_1_out_0 = b.intermediate();
         let reducesum_1_out_0 = b.output();
@@ -178,6 +193,7 @@ fn reduce_sum_empty_axes_keepdims_true_noop_empty_false_opset15() {
         let reducesum_1 = b.node("ReduceSum", &[transpose_1_out_0, const_1], &[reducesum_1_out_0]);
         b.int(reducesum_1, "keepdims", 1);
         b.int(reducesum_1, "noop_with_empty_axes", 0);
+        b.tolerance(1e-07, 1e-06);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });
@@ -191,6 +207,7 @@ fn reduce_sum_no_axes_input_opset15() {
         let opset = 15;
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reducesum_1_out_0 = b.output();
         let transpose_1 = b.node("Transpose", &[input0_arg], &[transpose_1_out_0]);
@@ -198,6 +215,7 @@ fn reduce_sum_no_axes_input_opset15() {
         let reducesum_1 = b.node("ReduceSum", &[transpose_1_out_0], &[reducesum_1_out_0]);
         b.int(reducesum_1, "keepdims", 1);
         b.int(reducesum_1, "noop_with_empty_axes", 0);
+        b.tolerance(1e-07, 1e-06);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });
@@ -211,6 +229,7 @@ fn reduce_sum_keepdims_false_opset15() {
         let opset = 15;
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let const_1 = b.init_i64(&[2], &[0, -2]);
         let transpose_1_out_0 = b.intermediate();
         let reducesum_1_out_0 = b.intermediate();
@@ -221,6 +240,7 @@ fn reduce_sum_keepdims_false_opset15() {
         b.int(reducesum_1, "keepdims", 0);
         let transpose_2 = b.node("Transpose", &[reducesum_1_out_0], &[transpose_2_out_0]);
         b.ints(transpose_2, "perm", &[1, 0]);
+        b.tolerance(1e-07, 1e-06);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });
@@ -234,6 +254,7 @@ fn reduce_sum_empty_axes_keepdims_false_opset15() {
         let opset = 15;
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let const_1 = b.init_i64(&[0], &[]);
         let transpose_1_out_0 = b.intermediate();
         let reducesum_1_out_0 = b.output();
@@ -241,6 +262,7 @@ fn reduce_sum_empty_axes_keepdims_false_opset15() {
         b.ints(transpose_1, "perm", &[0, 3, 1, 2]);
         let reducesum_1 = b.node("ReduceSum", &[transpose_1_out_0, const_1], &[reducesum_1_out_0]);
         b.int(reducesum_1, "keepdims", 0);
+        b.tolerance(1e-07, 1e-06);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });
@@ -254,6 +276,7 @@ fn reduce_sum_empty_axes_keepdims_false_noop_empty_true_opset15() {
         let opset = 15;
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let const_1 = b.init_i64(&[0], &[]);
         let transpose_1_out_0 = b.intermediate();
         let reducesum_1_out_0 = b.intermediate();
@@ -265,6 +288,7 @@ fn reduce_sum_empty_axes_keepdims_false_noop_empty_true_opset15() {
         b.int(reducesum_1, "noop_with_empty_axes", 1);
         let transpose_2 = b.node("Transpose", &[reducesum_1_out_0], &[transpose_2_out_0]);
         b.ints(transpose_2, "perm", &[0, 2, 3, 1]);
+        b.tolerance(1e-07, 1e-06);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });
@@ -278,6 +302,7 @@ fn reduce_sum_empty_axes_keepdims_false_noop_empty_false_opset15() {
         let opset = 15;
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let const_1 = b.init_i64(&[0], &[]);
         let transpose_1_out_0 = b.intermediate();
         let reducesum_1_out_0 = b.output();
@@ -286,6 +311,7 @@ fn reduce_sum_empty_axes_keepdims_false_noop_empty_false_opset15() {
         let reducesum_1 = b.node("ReduceSum", &[transpose_1_out_0, const_1], &[reducesum_1_out_0]);
         b.int(reducesum_1, "keepdims", 0);
         b.int(reducesum_1, "noop_with_empty_axes", 0);
+        b.tolerance(1e-07, 1e-06);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });
@@ -299,6 +325,7 @@ fn reduce_sum_no_axes_input_2_opset15() {
         let opset = 15;
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reducesum_1_out_0 = b.output();
         let transpose_1 = b.node("Transpose", &[input0_arg], &[transpose_1_out_0]);
@@ -306,6 +333,7 @@ fn reduce_sum_no_axes_input_2_opset15() {
         let reducesum_1 = b.node("ReduceSum", &[transpose_1_out_0], &[reducesum_1_out_0]);
         b.int(reducesum_1, "keepdims", 0);
         b.int(reducesum_1, "noop_with_empty_axes", 0);
+        b.tolerance(1e-07, 1e-06);
         check(b, |g| {
             assert_eq!(transpose_cost(g), 0);
         });
@@ -319,7 +347,9 @@ fn reduce_sum_nonconst_keepdims_true_no_opt_opset13() {
         let opset = 13;
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let input1_arg = b.input(DataType::I64, Some(&[]));
+        b.feed_values(input1_arg, &[], &[-1.0]);
         let const_1 = b.init_i64(&[2], &[0, -1]);
         let transpose_1_out_0 = b.intermediate();
         let add_1_out_0 = b.intermediate();
@@ -341,7 +371,9 @@ fn reduce_sum_nonconst_keepdims_false_no_opt_opset13() {
         let opset = 13;
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let input1_arg = b.input(DataType::I64, Some(&[]));
+        b.feed_values(input1_arg, &[], &[-1.0]);
         let const_1 = b.init_i64(&[2], &[0, -1]);
         let transpose_1_out_0 = b.intermediate();
         let add_1_out_0 = b.intermediate();
@@ -362,6 +394,7 @@ fn reduce_max_keepdims_true() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reducemax_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -390,6 +423,7 @@ fn reduce_max_keepdims_true_default_axes() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reducemax_1_out_0 = b.output();
         let transpose_1 = b.node("Transpose", &[input0_arg], &[transpose_1_out_0]);
@@ -408,6 +442,7 @@ fn reduce_max_keepdims_false() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reducemax_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -436,6 +471,7 @@ fn reduce_max_keepdims_false_default_axes() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reducemax_1_out_0 = b.output();
         let transpose_1 = b.node("Transpose", &[input0_arg], &[transpose_1_out_0]);
@@ -454,6 +490,7 @@ fn reduce_max() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reducemax_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -480,6 +517,7 @@ fn reduce_max_default_axes() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reducemax_1_out_0 = b.output();
         let transpose_1 = b.node("Transpose", &[input0_arg], &[transpose_1_out_0]);
@@ -497,6 +535,7 @@ fn reduce_ops_reduce_log_sum() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reducelogsum_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -527,6 +566,7 @@ fn reduce_ops_reduce_log_sum_exp() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reducelogsumexp_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -557,6 +597,7 @@ fn reduce_ops_reduce_max() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reducemax_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -585,6 +626,7 @@ fn reduce_ops_reduce_mean() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reducemean_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -614,6 +656,7 @@ fn reduce_ops_reduce_min() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reducemin_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -642,6 +685,7 @@ fn reduce_ops_reduce_prod() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reduceprod_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -671,6 +715,7 @@ fn reduce_ops_reduce_sum_square() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reducesumsquare_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -701,6 +746,7 @@ fn reduce_ops_reduce_l1() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reducel1_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -729,6 +775,7 @@ fn reduce_ops_reduce_l2() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reducel2_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();

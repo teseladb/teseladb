@@ -11,6 +11,7 @@ fn slice() {
         let opset = 7;
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, 6, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let slice_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -35,6 +36,7 @@ fn slice_no_axes() {
         let opset = 7;
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, 6, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let slice_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -57,6 +59,7 @@ fn slice_opset15() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, 6, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let const_1 = b.init_i64(&[1], &[1]);
         let const_2 = b.init_i64(&[1], &[-1]);
         let const_3 = b.init_i64(&[1], &[2]);
@@ -80,6 +83,7 @@ fn slice_no_axes_opset15() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, 6, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let const_1 = b.init_i64(&[4], &[1, -3, 0, 0]);
         let const_2 = b.init_i64(&[4], &[2, 4, 10, 10]);
         let transpose_1_out_0 = b.intermediate();
@@ -102,6 +106,7 @@ fn slice_negative_axes_int32() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, 6, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let const_1 = b.init_i32(&[2], &[1, -3]);
         let const_2 = b.init_i32(&[2], &[2, 4]);
         let const_3 = b.init_i32(&[2], &[1, -2]);
@@ -125,6 +130,7 @@ fn slice_steps_int32() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, 6, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let const_1 = b.init_i32(&[2], &[1, 4]);
         let const_2 = b.init_i32(&[2], &[2, -3]);
         let const_3 = b.init_i32(&[2], &[1, -2]);
@@ -149,6 +155,7 @@ fn slice_negative_axes() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, 6, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let const_1 = b.init_i64(&[2], &[1, -3]);
         let const_2 = b.init_i64(&[2], &[2, 4]);
         let const_3 = b.init_i64(&[2], &[1, -2]);
@@ -172,6 +179,7 @@ fn slice_steps() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, 6, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let const_1 = b.init_i64(&[2], &[1, 4]);
         let const_2 = b.init_i64(&[2], &[2, -3]);
         let const_3 = b.init_i64(&[2], &[1, -2]);
@@ -196,7 +204,9 @@ fn slice_nonconst_no_opt() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, 6, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let input1_arg = b.input(DataType::I64, Some(&[2]));
+        b.feed_values(input1_arg, &[2], &[1.0, -2.0]);
         let const_1 = b.init_i64(&[2], &[1, -3]);
         let const_2 = b.init_i64(&[2], &[2, 4]);
         let transpose_1_out_0 = b.intermediate();
@@ -217,7 +227,9 @@ fn slice_nonconst_int32_no_opt() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, 6, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let input1_arg = b.input(DataType::I32, Some(&[2]));
+        b.feed_values(input1_arg, &[2], &[1.0, -2.0]);
         let const_1 = b.init_i32(&[2], &[1, -3]);
         let const_2 = b.init_i32(&[2], &[2, 4]);
         let transpose_1_out_0 = b.intermediate();
@@ -238,8 +250,11 @@ fn slice_default_axes_nonconst_starts() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, 6, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let input1_arg = b.input(DataType::I64, Some(&[4]));
+        b.feed_values(input1_arg, &[4], &[1.0, -3.0, 0.0, 0.0]);
         let input2_arg = b.input(DataType::I64, Some(&[4]));
+        b.feed_values(input2_arg, &[4], &[2.0, 4.0, 10.0, 10.0]);
         let transpose_1_out_0 = b.intermediate();
         let slice_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -260,8 +275,11 @@ fn slice_default_axes_nonconst_starts_unknown_length_no_opt() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, 6, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let input1_arg = b.input(DataType::I64, None);
+        b.feed_values(input1_arg, &[4], &[1.0, -3.0, 0.0, 0.0]);
         let input2_arg = b.input(DataType::I64, None);
+        b.feed_values(input2_arg, &[4], &[2.0, 4.0, 10.0, 10.0]);
         let transpose_1_out_0 = b.intermediate();
         let slice_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -280,8 +298,11 @@ fn slice_default_axes_nonconst_starts_int32() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, 6, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let input1_arg = b.input(DataType::I32, Some(&[4]));
+        b.feed_values(input1_arg, &[4], &[1.0, -3.0, 0.0, 0.0]);
         let input2_arg = b.input(DataType::I32, Some(&[4]));
+        b.feed_values(input2_arg, &[4], &[2.0, 4.0, 10.0, 10.0]);
         let transpose_1_out_0 = b.intermediate();
         let slice_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -302,8 +323,11 @@ fn slice_default_axes_nonconst_starts_unknown_length_int32_no_opt() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, 6, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let input1_arg = b.input(DataType::I32, None);
+        b.feed_values(input1_arg, &[4], &[1.0, -3.0, 0.0, 0.0]);
         let input2_arg = b.input(DataType::I32, None);
+        b.feed_values(input2_arg, &[4], &[2.0, 4.0, 10.0, 10.0]);
         let transpose_1_out_0 = b.intermediate();
         let slice_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -322,6 +346,7 @@ fn gather_scalar_indices() {
     for opset in [13, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, 6, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let indices_const = b.init_i64(&[], &[2]);
         let transpose_1_out_0 = b.intermediate();
         let gather_1_out_0 = b.intermediate();
@@ -344,6 +369,7 @@ fn gather_negative_axis() {
     for opset in [13, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, 6, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let indices_const = b.init_i64(&[], &[0]);
         let transpose_1_out_0 = b.intermediate();
         let gather_1_out_0 = b.intermediate();
@@ -366,6 +392,7 @@ fn gather_rank1_indices_no_opt() {
     for opset in [13, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, 6, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let indices_const = b.init_i64(&[1], &[2]);
         let transpose_1_out_0 = b.intermediate();
         let gather_1_out_0 = b.intermediate();
@@ -390,7 +417,9 @@ fn gather_nonconst_indices_no_opt() {
     for opset in [13, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, 4, 6, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let indices_arg = b.input(DataType::I64, Some(&[]));
+        b.feed_values(indices_arg, &[], &[2.0]);
         let transpose_1_out_0 = b.intermediate();
         let gather_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -414,6 +443,7 @@ fn tile() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, -1, 6, 3]));
+        b.feed_range(input0_arg, &[2, 4, 6, 3], 0.0, 1.0);
         let const_1 = b.init_i64(&[4], &[1, 2, 1, 3]);
         let transpose_1_out_0 = b.intermediate();
         let tile_1_out_0 = b.intermediate();
@@ -435,7 +465,9 @@ fn tile_nonconst_reps() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[2, -1, 6, 3]));
+        b.feed_range(input0_arg, &[2, 4, 6, 3], 0.0, 1.0);
         let input1_arg = b.input(DataType::I64, None);
+        b.feed_values(input1_arg, &[4], &[1.0, 2.0, 1.0, 3.0]);
         let transpose_1_out_0 = b.intermediate();
         let tile_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();

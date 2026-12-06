@@ -10,6 +10,7 @@ fn transpose_graph_output() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, -1, -1, -1]));
+        b.feed_range(input0_arg, &[1, 2, 3, 4], 0.0, 1.0);
         let transpose_1_out_0 = b.output();
         let transpose_2_out_0 = b.output();
         let transpose_3_out_0 = b.output();
@@ -31,7 +32,9 @@ fn canceling_nodes_graph_outputs() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[1, 1, 1, 3]));
+        b.feed_range(input0_arg, &[1, 1, 1, 3], 0.0, 1.0);
         let input1_arg = b.input(DataType::F32, Some(&[1, 3]));
+        b.feed_range(input1_arg, &[1, 3], 0.0, 1.0);
         let const_1 = b.init_i64(&[4], &[1, 1, 1, 3]);
         let mul_1_out_0 = b.output();
         let transpose_1_out_0 = b.intermediate();
@@ -54,7 +57,9 @@ fn push_broadcast_unsqueeze_transpose() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[4, 6, 10]));
+        b.feed_range(input0_arg, &[4, 6, 10], 0.0, 1.0);
         let input1_arg = b.input(DataType::F32, Some(&[4, 10]));
+        b.feed_range(input1_arg, &[4, 10], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let relu_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.intermediate();
@@ -82,7 +87,9 @@ fn optimize_towards_transpose() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[4, 6, 10]));
+        b.feed_range(input0_arg, &[4, 6, 10], 0.0, 1.0);
         let input1_arg = b.input(DataType::F32, Some(&[10, 4]));
+        b.feed_range(input1_arg, &[10, 4], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let mul_1_out_0 = b.intermediate();
         let relu_1_out_0 = b.intermediate();
@@ -105,7 +112,9 @@ fn only_optimize_towards_transpose() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[4, 6, 10]));
+        b.feed_range(input0_arg, &[4, 6, 10], 0.0, 1.0);
         let input1_arg = b.input(DataType::F32, Some(&[10, 4]));
+        b.feed_range(input1_arg, &[10, 4], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let mul_1_out_0 = b.intermediate();
         let relu_1_out_0 = b.output();
@@ -125,7 +134,9 @@ fn dont_optimize_wrong_input() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::I32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], -1.0, 5.0);
         let input1_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input1_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let castlike_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.output();
@@ -144,7 +155,9 @@ fn optimize_both_inputs() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[4, 6, 10]));
+        b.feed_range(input0_arg, &[4, 6, 10], 0.0, 1.0);
         let input1_arg = b.input(DataType::F32, Some(&[4, 6, 10]));
+        b.feed_range(input1_arg, &[4, 6, 10], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let transpose_2_out_0 = b.intermediate();
         let mul_1_out_0 = b.output();
@@ -165,6 +178,7 @@ fn omit_identity_transpose() {
     for opset in [15, 18, 23] {
         let mut b = TestBuilder::new(opset);
         let input0_arg = b.input(DataType::F32, Some(&[-1, 4, -1, 5]));
+        b.feed_range(input0_arg, &[2, 4, 6, 5], 0.0, 1.0);
         let transpose_1_out_0 = b.intermediate();
         let reducemax_1_out_0 = b.output();
         let transpose_1 = b.node("Transpose", &[input0_arg], &[transpose_1_out_0]);

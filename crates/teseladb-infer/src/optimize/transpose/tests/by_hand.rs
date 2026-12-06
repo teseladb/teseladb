@@ -12,24 +12,49 @@ enum QuantOp {
     Dequantize,
 }
 
+/// The smallest and largest value of a quantized type.
+fn limits(qtype: DataType) -> (f64, f64) {
+    match qtype {
+        DataType::U8 => (0.0, 255.0),
+        DataType::U16 => (0.0, 65535.0),
+        DataType::I16 => (-32768.0, 32767.0),
+        other => panic!("a quantized type of the cases, not {other}"),
+    }
+}
+
 /// The original's `RunQuantizeLinearTestCase` and `RunDequantizeLinearTestCase`: Transpose -> (De)QuantizeLinear ->
 /// Transpose, where the transposes cancel. `declared` is the declared shape of the scale and zero point: `None` for
-/// an unknown rank, -1 for an unknown dimension. The original also gives their data, which only its run reads.
+/// an unknown rank, -1 for an unknown dimension; `fed` the shape they are fed with: empty for a quantization per
+/// tensor (scale 0.05 and the zero point halfway between the limits of the type, rounded towards zero as the
+/// original's integer division), else per axis (scales from 0 to 1 and zero points between the limits).
 fn quantize_case(
     op: QuantOp,
     qtype: DataType,
-    declared: Option<&[i64]>,
+    (declared, fed): (Option<&[i64]>, &[usize]),
     axis: Option<i64>,
     contrib: bool,
 ) {
     let sixteen_bits = matches!(qtype, DataType::U16 | DataType::I16);
     let opsets: &[i64] = if sixteen_bits && !contrib { &[21] } else { &[15, 18, 21] };
+    let (qmin, qmax) = limits(qtype);
     for &opset in opsets {
         let mut b = TestBuilder::new(opset);
         let data_type = if op == QuantOp::Quantize { DataType::F32 } else { qtype };
         let input0 = b.input(data_type, Some(&[2, -1, 6, 3]));
+        if op == QuantOp::Quantize {
+            b.feed_range(input0, &[2, 4, 6, 3], 0.0, 1.0);
+        } else {
+            b.feed_range(input0, &[2, 4, 6, 3], qmin, qmax);
+        }
         let scale = b.input(DataType::F32, declared);
         let zero_point = b.input(qtype, declared);
+        if fed.is_empty() {
+            b.feed_values(scale, fed, &[0.05]);
+            b.feed_values(zero_point, fed, &[((qmax + qmin) / 2.0).trunc()]);
+        } else {
+            b.feed_range(scale, fed, 0.0, 1.0);
+            b.feed_range(zero_point, fed, qmin, qmax);
+        }
         let transpose_1_out = b.intermediate();
         let q_out = b.intermediate();
         let transpose_2_out = b.output();
@@ -48,10 +73,10 @@ fn quantize_case(
 }
 
 /// The six runs of a case: three element types, in the standard domain and in the original's own.
-fn quantize_runs(op: QuantOp, declared: Option<&[i64]>, axis: Option<i64>) {
+fn quantize_runs(op: QuantOp, shapes: (Option<&[i64]>, &[usize]), axis: Option<i64>) {
     for contrib in [false, true] {
         for qtype in [DataType::U8, DataType::U16, DataType::I16] {
-            quantize_case(op, qtype, declared, axis, contrib);
+            quantize_case(op, qtype, shapes, axis, contrib);
         }
     }
 }
@@ -59,49 +84,51 @@ fn quantize_runs(op: QuantOp, declared: Option<&[i64]>, axis: Option<i64>) {
 /// The original's `TestQuantizeLinearScalar`.
 #[test]
 fn quantize_linear_scalar() {
-    quantize_runs(QuantOp::Quantize, Some(&[]), None);
+    quantize_runs(QuantOp::Quantize, (Some(&[]), &[]), None);
 }
 
 /// The original's `TestQuantizeLinearScalarIgnoreAxis`: the axis of a quantization per tensor is ignored.
 #[test]
 fn quantize_linear_scalar_ignore_axis() {
-    quantize_runs(QuantOp::Quantize, Some(&[]), Some(10));
+    quantize_runs(QuantOp::Quantize, (Some(&[]), &[]), Some(10));
 }
 
 /// The original's `TestQuantizeLinearVector`.
 #[test]
 fn quantize_linear_vector() {
-    quantize_runs(QuantOp::Quantize, Some(&[-1]), Some(0));
+    quantize_runs(QuantOp::Quantize, (Some(&[-1]), &[2]), Some(0));
 }
 
 /// The original's `TestQuantizeLinearVectorUnknownRank`.
 #[test]
 fn quantize_linear_vector_unknown_rank() {
-    quantize_runs(QuantOp::Quantize, None, Some(1));
+    quantize_runs(QuantOp::Quantize, (None, &[3]), Some(1));
 }
 
 /// The original's `TestDequantizeLinearScalarIgnoreAxis`.
 #[test]
 fn dequantize_linear_scalar_ignore_axis() {
-    quantize_runs(QuantOp::Dequantize, Some(&[]), Some(10));
+    quantize_runs(QuantOp::Dequantize, (Some(&[]), &[]), Some(10));
 }
 
 /// The original's `TestDequantizeLinearVector`.
 #[test]
 fn dequantize_linear_vector() {
-    quantize_runs(QuantOp::Dequantize, Some(&[2]), Some(-4));
+    quantize_runs(QuantOp::Dequantize, (Some(&[2]), &[2]), Some(-4));
 }
 
 /// The original's `TestDequantizeLinearNoAxis`.
 #[test]
 fn dequantize_linear_no_axis() {
-    quantize_runs(QuantOp::Dequantize, Some(&[]), None);
+    quantize_runs(QuantOp::Dequantize, (Some(&[]), &[]), None);
 }
 
 fn dequantize_no_zero_point(opset: i64) -> TestBuilder {
     let mut b = TestBuilder::new(opset);
     let input0 = b.input(DataType::I8, Some(&[2, -1, 6, 3]));
+    b.feed_range(input0, &[2, 4, 6, 3], -128.0, 127.0);
     let scale = b.input(DataType::F32, Some(&[]));
+    b.feed_values(scale, &[], &[0.05]);
     let transpose_1_out = b.intermediate();
     let dq_out = b.intermediate();
     let transpose_2_out = b.output();
@@ -122,11 +149,13 @@ fn dequantize_linear_no_zero_point() {
 }
 
 /// The original's `RegressionTest_Permute1DConstantEmptyPerm`: a transpose of a scalar with an empty `perm` read by
-/// a Pad whose pads are an empty weight.
+/// a Pad whose pads are an empty weight. The original only initializes its session at level 1.
 #[test]
 fn regression_permute_1d_constant_empty_perm() {
     let mut b = TestBuilder::new(13);
+    b.initialize_only();
     let scalar = b.input(DataType::F32, Some(&[]));
+    b.feed_range(scalar, &[], 0.0, 1.0);
     let transpose_out = b.intermediate();
     let transpose = b.node("Transpose", &[scalar], &[transpose_out]);
     b.ints(transpose, "perm", &[]);

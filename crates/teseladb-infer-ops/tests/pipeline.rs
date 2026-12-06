@@ -16,7 +16,8 @@ use teseladb_infer::optimize::pipeline::{PipelineOptions, optimize};
 use teseladb_infer::plan::memory_plan::PlanCache;
 use teseladb_infer::plan::prepare::prepare;
 use teseladb_infer::shape::infer::infer_model;
-use teseladb_infer::tensor::{DataType, Dim, Element, JobMemory, Tensor, TensorShape};
+// `tensor` and `model` are also the paths the transpose optimizer's case files name their types by.
+use teseladb_infer::tensor::{self, DataType, Dim, Element, JobMemory, Tensor, TensorShape};
 
 #[path = "pipeline/builder.rs"]
 mod builder;
@@ -24,6 +25,8 @@ mod builder;
 mod cases;
 #[path = "pipeline/fusion_cases.rs"]
 mod fusion_cases;
+#[path = "pipeline/transpose.rs"]
+mod transpose;
 
 /// The folder of the optimizers, whose `testdata` folders hold the pinned graphs.
 const OPTIMIZE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../teseladb-infer/src/optimize");
