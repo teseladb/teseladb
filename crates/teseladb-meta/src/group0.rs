@@ -22,7 +22,7 @@ use crate::embedding_models::{
     EmbeddingModels, JoinGap, ModelError, ModelKey, NodeInference, StateChange,
 };
 use crate::enroll_tokens::{EnrollTokens, TokenError};
-use crate::indexes::{IndexCommand, IndexEntry, Indexes};
+use crate::indexes::{IndexCommand, IndexEntry, Indexes, SearchIndexStatus};
 use crate::meta2::{Meta1, Meta2Range};
 use crate::request::Requests;
 use crate::security::{Principal, Security, SecurityError};
@@ -721,8 +721,9 @@ impl Group0Sm {
     }
 
     /// A command on the indexes (kind 41). A search index that pins models of the catalog of embedding models pins
-    /// them all in this same entry, and the pins of the definition it replaces or drops go (026 FR-017): one model it
-    /// cannot pin refuses the whole command.
+    /// them all in this same entry (026 FR-017): one model it cannot pin refuses the whole command. A drop lets its
+    /// pins go; a change keeps the pins of the definition it replaces, which answers until the new one is built, and
+    /// lets those it no longer uses go when its status becomes `Ready` (FR-033).
     fn apply_indexes(
         &mut self,
         index: u64,
@@ -752,7 +753,7 @@ impl Group0Sm {
             .map(|m| m.check(&self.embedding_models))
             .collect::<Result<Vec<_>, _>>()
             .map_err(Group0Error::EmbeddingModel)?;
-        let unpinned = self.indexes.unpinned_by(c);
+        let changed = self.indexes.unpinned_by(c);
         let ddl = crate::ddl_log::index_changes(&self.catalog, &self.indexes, c);
         let live: BTreeSet<u32> = self.catalog.collections.values().map(|e| e.id).collect();
         let r = self
@@ -761,12 +762,35 @@ impl Group0Sm {
             .map_err(catalog_error)
             .map(|entry| entry.map_or(Group0Result::Ok, Group0Result::Index));
         if r.is_ok() {
-            if let Some(id) = unpinned {
-                self.embedding_models.unpin(id);
+            match c {
+                // A drop lets every pin go; a change keeps those of the definition it replaces while that one still
+                // answers (026 FR-033).
+                IndexCommand::DropSearch { .. } => {
+                    if let Some(id) = changed {
+                        self.embedding_models.unpin(id);
+                    }
+                }
+                // The new definition built: it replaces the old one, whose models no longer in use are let go.
+                IndexCommand::SetSearchStatus {
+                    collection,
+                    name,
+                    status: SearchIndexStatus::Ready,
+                } => {
+                    if let Some(s) = self.indexes.search.get(&(*collection, name.clone())) {
+                        let keep: Vec<ModelKey> = s
+                            .models
+                            .iter()
+                            .map(|p| ModelKey { name: p.name.clone(), version: p.version })
+                            .collect();
+                        self.embedding_models.retain_pins(s.id, &keep);
+                    }
+                }
+                _ => {}
             }
             let created = match c {
                 IndexCommand::CreateSearch { id, .. } => Some(*id),
-                _ => unpinned,
+                IndexCommand::UpdateSearch { .. } => changed,
+                _ => None,
             };
             if let Some(id) = created {
                 for (key, p) in pins {

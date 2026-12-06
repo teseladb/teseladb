@@ -597,13 +597,40 @@ pub fn build_pending<B: Backend + ?Sized>(
                 break;
             }
             match search_ops::build_index(backend, shared, &coll, &e) {
-                Ok(()) => built += 1,
+                Ok(()) => {
+                    built += 1;
+                    replaced(backend, &coll, &e)?;
+                }
                 Err(err) if err.code == UNKNOWN_ERROR => {}
                 Err(err) => return Err(err),
             }
         }
     }
     Ok(built)
+}
+
+/// After this node built a new definition of `e` over one it replaces, tells Group 0 that the index is `Ready`, which
+/// lets go of the models only the definition before pinned (026 FR-033). A first definition replaces nothing, and one
+/// already `Ready` was told before.
+fn replaced<B: Backend + ?Sized>(
+    backend: &mut B,
+    coll: &CollectionEntry,
+    e: &SearchIndexEntry,
+) -> Result<(), CommandError> {
+    if e.version == 0 || e.status == SearchIndexStatus::Ready {
+        return Ok(());
+    }
+    // A change that came during the build is not built yet: its status stays.
+    let now = backend.search_indexes(coll.id)?.into_iter().find(|n| n.id == e.id);
+    if now.is_none_or(|n| n.version != e.version) {
+        return Ok(());
+    }
+    let ready = IndexCommand::SetSearchStatus {
+        collection: coll.id,
+        name: e.name.clone(),
+        status: SearchIndexStatus::Ready,
+    };
+    backend.index_write(ready)
 }
 
 /// The status name `$listSearchIndexes` shows.
@@ -885,6 +912,7 @@ mod tests {
             version: 0,
             defined_ms: e.defined_ms,
             definition: completed.clone(),
+            pins: Vec::new(),
             failure: None,
         };
         let d = described(&e, 1, None, Some(&building), None).expect("described");

@@ -1,6 +1,10 @@
 //! 026 T132 (FR-023, FR-031, FR-033) on a node in a process of its own: an `autoEmbed` index with `chunking` cuts a
 //! long text into passages and embeds each one, a new version of the document retires every passage of the one
 //! before, and a change of `chunking` builds the new index while the old one keeps answering, then serves the new one.
+//!
+//! 026 T095 (FR-033): a change of `model`, `numDimensions` or `quantization` builds the new index while the old one
+//! answers, a query's text embedding with the model and dimensions of the segments it reads, replaces it at the end,
+//! and only then lets go of the pin of the model before, which cannot be dropped until then.
 
 #[cfg(target_os = "linux")]
 #[path = "common/mod.rs"]
@@ -18,21 +22,34 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 use common::{Client, until};
 #[cfg(target_os = "linux")]
-use embed::{MEMORY, MODEL, found, insert, listed, load, passages_embedded, static_file, status};
+use embed::{
+    MEMORY, MODEL, ROWS, found, insert, listed, load, load_of, passages_embedded, static_file,
+    static_file_of, status,
+};
 #[cfg(target_os = "linux")]
 use teseladb_bson::{Document, Value};
 #[cfg(target_os = "linux")]
 use teseladb_server::node::NodeConfig;
 #[cfg(target_os = "linux")]
 use teseladb_server::procs::{NodeArgs, start_self};
+#[cfg(target_os = "linux")]
+use teseladb_wire::commands::embedding_models::{DROP_EMBEDDING_MODEL, MODELS_DB};
+#[cfg(target_os = "linux")]
+use teseladb_wire::error::EMBEDDING_MODEL_IN_USE;
 
 #[cfg(target_os = "linux")]
 fn main() {
     procs::main(
-        &[(
-            "chunking_embeds_passages_and_a_new_chunking_builds_while_the_old_answers",
-            chunking_embeds_passages_and_a_new_chunking_builds_while_the_old_answers,
-        )],
+        &[
+            (
+                "chunking_embeds_passages_and_a_new_chunking_builds_while_the_old_answers",
+                chunking_embeds_passages_and_a_new_chunking_builds_while_the_old_answers,
+            ),
+            (
+                "a_new_model_dimensions_or_quantization_builds_while_the_old_answers",
+                a_new_model_dimensions_or_quantization_builds_while_the_old_answers,
+            ),
+        ],
         &[("one", node)],
     );
 }
@@ -219,5 +236,155 @@ fn chunking_embeds_passages_and_a_new_chunking_builds_while_the_old_answers() {
     // blanco» comes first.
     let perro = found(&mut c, "ix", "perro");
     assert_eq!(perro.first(), Some(&2), "{perro:?}");
+    assert!(n.stop().success());
+}
+
+/// The second model: the rows of `gato` and `perro` of [`MODEL`] swapped, so that a query embedded with one model and
+/// searched in segments of the other does not find «gato» first.
+#[cfg(target_os = "linux")]
+const OTHER: &str = "acme/static-other";
+
+/// Filler documents, so that a build takes long enough to be seen. Their text has no word the models know, so they
+/// have no vector and the search finds only the documents of [`embed::TEXTS`].
+#[cfg(target_os = "linux")]
+const FILLER: i32 = 20_000;
+
+/// The definition of an `autoEmbed` index over `t` of `model`, `dims` dimensions and `quantization`.
+#[cfg(target_os = "linux")]
+fn defined(model: &str, dims: i32, quantization: &str) -> Document {
+    let field = Document::new()
+        .with("type", "autoEmbed")
+        .with("path", "t")
+        .with("model", model)
+        .with("modality", "text")
+        .with("numDimensions", dims)
+        .with("quantization", quantization);
+    Document::new().with("fields", Value::Array(vec![Value::Document(field)]))
+}
+
+/// The first field of the latest definition of the listing `l`.
+#[cfg(target_os = "linux")]
+fn latest_field(l: &Document) -> Document {
+    let Some(Value::Document(def)) = l.get("latestDefinition") else { panic!("{l:?}") };
+    let Some(Value::Array(fields)) = def.get("fields") else { panic!("{l:?}") };
+    match fields.first() {
+        Some(Value::Document(f)) => f.clone(),
+        other => panic!("{other:?} in {l:?}"),
+    }
+}
+
+/// Whether index `ix` is `READY` with the definition `want` (model, dimensions, quantization).
+#[cfg(target_os = "linux")]
+fn ready_with(c: &mut Client, want: &Document) -> bool {
+    let l = listed(c, "ix");
+    let f = latest_field(&l);
+    let same = ["model", "numDimensions", "quantization"].iter().all(|k| f.get(k) == want.get(k));
+    status(&l) == "READY" && same
+}
+
+/// What `dropEmbeddingModel` of `name` answers.
+#[cfg(target_os = "linux")]
+fn drop_model(c: &mut Client, name: &str) -> Document {
+    c.run(MODELS_DB, Document::new().with(DROP_EMBEDDING_MODEL, name))
+}
+
+#[cfg(target_os = "linux")]
+fn code(r: &Document) -> Option<i32> {
+    match r.get("code") {
+        Some(Value::Int32(c)) => Some(*c),
+        _ => None,
+    }
+}
+
+/// Changes index `ix` to `definition` and, until the change is served, checks on each query that «gato» still finds a
+/// document with «gato» first: the old index answers, its query embedded with its own model and dimensions.
+#[cfg(target_os = "linux")]
+fn redefine_while_answering(c: &mut Client, definition: &Document) {
+    let r = c.run(
+        "db",
+        Document::new()
+            .with("updateSearchIndex", "c")
+            .with("name", "ix")
+            .with("definition", definition.clone()),
+    );
+    assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
+    let Some(Value::Array(fields)) = definition.get("fields") else { panic!("{definition:?}") };
+    let Some(Value::Document(want)) = fields.first() else { panic!("{definition:?}") };
+    until("the new definition READY", || {
+        let ids = found(c, "ix", "gato");
+        assert!(
+            matches!(ids.first(), Some(1 | 3)),
+            "«gato» first while the change builds: {ids:?}"
+        );
+        ready_with(c, want).then_some(())
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn a_new_model_dimensions_or_quantization_builds_while_the_old_answers() {
+    let d = common::DataDir::new("embed-redefine-model");
+    let n = start_self("one", &[], Some(&d.0), &[]);
+    assert!(n.wait_ready(common::READY));
+    let mut c = Client::new(&n);
+    load(&mut c, &static_file());
+    let swapped = [ROWS[0], ROWS[3], ROWS[2], ROWS[1], ROWS[4]];
+    load_of(&mut c, OTHER, &static_file_of(OTHER, &swapped));
+    insert(&mut c, embed::texts());
+    for start in (0..FILLER).step_by(1000) {
+        let docs = (start..start + 1000)
+            .map(|i| Document::new().with("_id", 100 + i).with("t", "xyz qwe rty"))
+            .collect();
+        insert(&mut c, docs);
+    }
+    let spec = Document::new()
+        .with("name", "ix")
+        .with("type", "vectorSearch")
+        .with("definition", defined(MODEL, 4, "float"));
+    let r = c.run(
+        "db",
+        Document::new()
+            .with("createSearchIndexes", "c")
+            .with("indexes", Value::Array(vec![Value::Document(spec)])),
+    );
+    assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
+    until("the index READY", || (status(&listed(&mut c, "ix")) == "READY").then_some(()));
+    assert!(matches!(found(&mut c, "ix", "gato").first(), Some(1 | 3)));
+
+    // Fewer dimensions, then another quantization: the old index answers while each builds, and the model stays
+    // pinned.
+    redefine_while_answering(&mut c, &defined(MODEL, 2, "float"));
+    redefine_while_answering(&mut c, &defined(MODEL, 2, "scalar"));
+    let r = drop_model(&mut c, MODEL);
+    assert_eq!(code(&r), Some(EMBEDDING_MODEL_IN_USE.code), "the index still uses it: {r:?}");
+
+    // Another model, with its own dimensions: the model before stays pinned while its index answers.
+    let to_other = defined(OTHER, 4, "float");
+    let r = c.run(
+        "db",
+        Document::new()
+            .with("updateSearchIndex", "c")
+            .with("name", "ix")
+            .with("definition", to_other.clone()),
+    );
+    assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
+    let dropped = drop_model(&mut c, MODEL);
+    let Some(Value::Array(fields)) = to_other.get("fields") else { panic!() };
+    let Some(Value::Document(want)) = fields.first() else { panic!() };
+    assert!(
+        code(&dropped) == Some(EMBEDDING_MODEL_IN_USE.code) || ready_with(&mut c, want),
+        "the model before dropped while its index still answered: {dropped:?}"
+    );
+    until("the new model READY", || {
+        let ids = found(&mut c, "ix", "gato");
+        assert!(
+            matches!(ids.first(), Some(1 | 3)),
+            "«gato» first while the change builds: {ids:?}"
+        );
+        ready_with(&mut c, want).then_some(())
+    });
+    // Replaced: the pin of the model before goes, and the model can be dropped.
+    until("the model before let go", || common::ok(&drop_model(&mut c, MODEL)).then_some(()));
+    let r = drop_model(&mut c, OTHER);
+    assert_eq!(code(&r), Some(EMBEDDING_MODEL_IN_USE.code), "the index still uses it: {r:?}");
     assert!(n.stop().success());
 }

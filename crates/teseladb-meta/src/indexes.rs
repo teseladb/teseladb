@@ -420,8 +420,8 @@ pub enum IndexCommand {
         /// The models it pins, one per distinct model, in the same entry (026 FR-017).
         models: Vec<SearchModelPin>,
     },
-    /// Replaces a search index's definition, one version later; it goes back to `Pending`. The pins of the models
-    /// before go, and those of `models` come, in the same entry (026 FR-017).
+    /// Replaces a search index's definition, one version later; it goes back to `Pending`. The pins of `models` come
+    /// in the same entry (026 FR-017); those of the models before stay until the new definition is `Ready` (FR-033).
     UpdateSearch {
         /// When it was asked for, in milliseconds since the epoch.
         at_ms: i64,
