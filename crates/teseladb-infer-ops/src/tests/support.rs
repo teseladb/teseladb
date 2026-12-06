@@ -11,9 +11,12 @@
 //! are those of [`DEFAULT_RTOL`] and [`DEFAULT_ATOL`]; a test may set its own, as the original's tests do.
 
 use std::cell::Cell;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::OnceLock;
 
-use teseladb_infer::exec::{KernelContext, KernelOutput, KernelRegistry, Parallel};
+use teseladb_infer::exec::{
+    KernelContext, KernelCreateInfo, KernelOutput, KernelRegistry, Parallel,
+};
 use teseladb_infer::model::{
     AttrValue, Attribute, Graph, Initializer, Model, Node, Opset, Value, ValueType,
 };
@@ -42,6 +45,56 @@ fn registry() -> Result<&'static KernelRegistry, String> {
         .get_or_init(|| crate::cpu_kernels().map_err(|e| e.to_string()))
         .as_ref()
         .map_err(Clone::clone)
+}
+
+/// What the kernel a node finds depends on: its domain, operator and opset version, which give its schema, and the
+/// element types of its inputs and outputs by place (`None` for one left out), which the type constraints check.
+type LookupKey = (String, String, i64, Vec<Option<DataType>>, Vec<Option<DataType>>);
+
+/// The places of the table of kernels found under Miri ([`find_kernel`]): more than the keys the tests meet.
+const FOUND_SLOTS: usize = 4096;
+
+/// The kernel of `node` in the registry of the CPU. Natively every run looks it up; under Miri a lookup costs as much
+/// as a small kernel's run (resolving the schema and checking every candidate's type constraints), so the kernel found
+/// for a [`LookupKey`] is kept, in a table of places each set once, for the next node of the same key. A node that
+/// finds none is looked up every time, so that its test sees the registry's reason.
+fn find_kernel(graph: &Graph, node: &Node) -> Result<&'static KernelCreateInfo, String> {
+    type Found = (LookupKey, &'static KernelCreateInfo);
+    static FOUND: [OnceLock<Found>; FOUND_SLOTS] = [const { OnceLock::new() }; FOUND_SLOTS];
+    let registry = registry()?;
+    if !cfg!(miri) {
+        return registry.find(graph, node).map_err(|e| e.to_string());
+    }
+    let types = |ids: &[Option<u32>]| -> Vec<Option<DataType>> {
+        ids.iter()
+            .map(|id| {
+                id.and_then(|id| graph.value(id)).and_then(|v| v.ty.as_ref()).map(|t| t.dtype)
+            })
+            .collect()
+    };
+    let key: LookupKey = (
+        node.domain.clone(),
+        node.op_type.clone(),
+        node.version,
+        types(&node.inputs),
+        types(&node.outputs),
+    );
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    let start = hasher.finish() as usize % FOUND_SLOTS;
+    for slot in (0..FOUND_SLOTS).map(|i| &FOUND[(start + i) % FOUND_SLOTS]) {
+        match slot.get() {
+            Some((k, kernel)) if *k == key => return Ok(kernel),
+            Some(_) => continue,
+            None => {
+                let kernel = registry.find(graph, node).map_err(|e| e.to_string())?;
+                // Another thread may have taken the place first: the kernel found is the same either way.
+                let _ = slot.set((key, kernel));
+                return Ok(kernel);
+            }
+        }
+    }
+    registry.find(graph, node).map_err(|e| e.to_string())
 }
 
 /// One input or expected output.
@@ -412,13 +465,12 @@ impl OpTester {
 
     /// Runs the node and gives its outputs, or the reason it does not run; a left-out output is `None`.
     fn produced(&mut self) -> Result<Vec<Option<Tensor<'static>>>, String> {
-        let registry = match self.registry {
-            Some(registry) => registry,
-            None => registry()?,
-        };
         let graph = self.graph();
         let node = &graph.nodes[0];
-        let kernel = registry.find(&graph, node).map_err(|e| e.to_string())?;
+        let kernel = match self.registry {
+            Some(registry) => registry.find(&graph, node).map_err(|e| e.to_string())?,
+            None => find_kernel(&graph, node)?,
+        };
         let mut kernel = kernel.create(node, &graph).map_err(|e| e.to_string())?;
         if self.pre_pack {
             for (i, operand) in self.inputs.iter().enumerate() {

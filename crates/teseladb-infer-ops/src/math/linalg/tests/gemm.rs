@@ -7,6 +7,7 @@
 
 use teseladb_infer::tensor::Element;
 
+use crate::tests::miri_sample::{Sample, size};
 use crate::tests::support::{ORIGINAL_DEFAULT_OPSET, OpTester};
 
 // GemmOpTypedTests.TestGemmScalarBroadcast<float>
@@ -637,26 +638,28 @@ fn run_gemm_alpha_beta_test<T: Element + std::ops::Add<Output = T> + std::ops::M
     test.add_attribute_int("transB", 0);
     test.add_attribute_float("alpha", alpha);
     test.add_attribute_float("beta", beta);
-    let a_data: Vec<T> = (0..64 * 64).map(|i| of(((i % 7) + 1) as f32)).collect();
-    let b_data = vec![of(1.0); 64 * 64];
-    let c_data: Vec<T> = (0..64 * 64).map(|i| of(((i % 3) + 1) as f32)).collect();
-    let mut y_data = vec![of(0.0); 64 * 64];
-    for i in 0..64 {
+    // 64 by 64, 8 by 8 under Miri.
+    let side = size(64, 8);
+    let a_data: Vec<T> = (0..side * side).map(|i| of(((i % 7) + 1) as f32)).collect();
+    let b_data = vec![of(1.0); side * side];
+    let c_data: Vec<T> = (0..side * side).map(|i| of(((i % 3) + 1) as f32)).collect();
+    let mut y_data = vec![of(0.0); side * side];
+    for i in 0..side {
         let mut row_sum = of(0.0);
-        for k in 0..64 {
-            row_sum = row_sum + a_data[i * 64 + k];
+        for k in 0..side {
+            row_sum = row_sum + a_data[i * side + k];
         }
-        for j in 0..64 {
+        for j in 0..side {
             // The original writes each test's own formula; with a zero factor its term is left out.
             let product = if alpha == 0.0 { of(0.0) } else { of(alpha) * row_sum };
-            let bias = if beta == 0.0 { of(0.0) } else { of(beta) * c_data[i * 64 + j] };
-            y_data[i * 64 + j] = product + bias;
+            let bias = if beta == 0.0 { of(0.0) } else { of(beta) * c_data[i * side + j] };
+            y_data[i * side + j] = product + bias;
         }
     }
-    test.add_input::<T>(&[64, 64], &a_data);
-    test.add_input::<T>(&[64, 64], &b_data);
-    test.add_input::<T>(&[64, 64], &c_data);
-    test.add_output::<T>(&[64, 64], &y_data);
+    test.add_input::<T>(&[side, side], &a_data);
+    test.add_input::<T>(&[side, side], &b_data);
+    test.add_input::<T>(&[side, side], &c_data);
+    test.add_output::<T>(&[side, side], &y_data);
     test.run();
 }
 
@@ -829,15 +832,24 @@ const GEMM_OPTIMIZE_PACKED_SIZES: &[(usize, usize, usize)] = &[
     (16, 768, 191),
 ];
 
+/// Under Miri, every this many of the optimize-packed cases of at most [`PACKED_MIRI_PRODUCTS`] products run.
+const PACKED_MIRI_STRIDE: usize = 6;
+/// The largest case, in products `m * k * n`, of those that run under Miri.
+const PACKED_MIRI_PRODUCTS: usize = 512;
+
 // GemmOptimizePackedVariants/GemmOptimizePackedTest.TestVariants: every case of `GenerateGemmParams`, in its order.
 #[test]
 fn gemm_optimize_packed_test_variants() {
     let bias_types = [BiasType::Absent, BiasType::M, BiasType::Scalar, BiasType::Mn, BiasType::N];
+    let mut cases = Sample::small(PACKED_MIRI_STRIDE, PACKED_MIRI_PRODUCTS);
     for (trans_a, trans_b) in [(false, false), (true, false), (false, true), (true, true)] {
-        for &size in GEMM_OPTIMIZE_PACKED_SIZES {
+        for &(m, k, n) in GEMM_OPTIMIZE_PACKED_SIZES {
             for bias_type in bias_types {
-                run_gemm_optimize_packed_test(size, bias_type, trans_a, trans_b);
+                if cases.runs(m * k * n) {
+                    run_gemm_optimize_packed_test((m, k, n), bias_type, trans_a, trans_b);
+                }
             }
         }
     }
+    assert_eq!(cases.offered(), 4 * GEMM_OPTIMIZE_PACKED_SIZES.len() * bias_types.len());
 }

@@ -9,7 +9,11 @@
 //! ExplicitEinsumAsReduceOp_2D_input_0_Half, ExplicitEinsumAsTensorContraction_Half,
 //! ExplicitEinsumAsTransposeOp_2D_input_Half.
 
+use crate::tests::miri_sample::sample;
 use crate::tests::support::OpTester;
+
+/// Under Miri, every this many cases of the original's parametrized suites run.
+const SUITE_MIRI_STRIDE: usize = 16;
 
 // Einsum.ExplicitEinsumAsIdentity_1D_input
 #[test]
@@ -1211,7 +1215,7 @@ const CASE1: &[(&str, &[usize], &[f32])] = &[
 fn einsum_transpose_mat_mul_two_inputs_test_suite() {
     let m1 = [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
     let m2 = [0.0f32, 1.0, 2.0, 3.0];
-    for &(equation, shape, expected) in CASE0 {
+    for &(equation, shape, expected) in sample(CASE0, SUITE_MIRI_STRIDE) {
         let mut test = OpTester::with_opset("Einsum", 12);
         test.add_attribute_string("equation", equation);
         test.add_input::<f32>(&[2, 2, 2], &m1);
@@ -1227,7 +1231,7 @@ fn einsum_transpose_mat_mul_three_inputs_test_suite() {
     let m1 = [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
     let m2 = [0.0f32, 1.0, 2.0, 3.0];
     let m3 = [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
-    for &(equation, shape, expected) in CASE1 {
+    for &(equation, shape, expected) in sample(CASE1, SUITE_MIRI_STRIDE * 4) {
         let mut test = OpTester::with_opset("Einsum", 12);
         test.add_attribute_string("equation", equation);
         test.add_input::<f32>(&[2, 2, 2], &m1);

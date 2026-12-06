@@ -4,9 +4,20 @@
 //! and expected values.
 
 use crate::reduction::{FastReduceKind, optimize_shape_for_fast_reduce};
+use crate::tests::miri_sample::{Sample, sample, size};
 use crate::tests::support::{
     ClockRand, ORIGINAL_DEFAULT_OPSET, OpTester, RandomValueGenerator, dims,
 };
+
+/// Under Miri the sweeps of `test_apex_reduce_sum` run every this many of their cases of at most
+/// [`APEX_MIRI_ELEMENTS`] elements.
+const APEX_MIRI_STRIDE: usize = 8;
+/// The largest case of those sweeps that runs under Miri.
+const APEX_MIRI_ELEMENTS: usize = 256;
+/// The rows of a case of the original's large reductions under Miri, where every case has thousands of rows.
+const APEX_MIRI_ROWS: usize = 2;
+/// A stride that keeps the first case of a table alone under Miri.
+const FIRST_CASE: usize = usize::MAX;
 
 fn test_empty_set(op: &'static str, opset: i64, axes_as_input: bool, empty_value: f32) {
     let mut test = OpTester::with_opset(op, opset);
@@ -4348,34 +4359,38 @@ fn test_apex_reduce_sum(m: usize, n: usize) {
 #[test]
 fn reduce_sum_apex_matrix_large() {
     let threshold = 32768;
+    let mut cases = Sample::small(APEX_MIRI_STRIDE, APEX_MIRI_ELEMENTS);
     let mut m = 1;
     while m < 2049 {
         let mut n = 2;
         while n < 2049 {
             if m * n <= threshold {
                 for extra in [0, 1, 3, 5, 23, 47, 97] {
-                    test_apex_reduce_sum(m + extra, n);
+                    if cases.runs((m + extra) * n) {
+                        test_apex_reduce_sum(m + extra, n);
+                    }
                 }
             }
             n *= 8;
         }
         m *= 8;
     }
+    assert_eq!(cases.offered(), 91);
 }
 
 // ReductionOpTest.ReduceSum_apex_bert
 #[test]
 fn reduce_sum_apex_bert() {
-    test_apex_reduce_sum(6 * 128, 128);
-    test_apex_reduce_sum(8 * 128, 128);
-    test_apex_reduce_sum(6 * 384, 128);
-    test_apex_reduce_sum(8 * 384, 128);
+    let cases = [(6 * 128, 128), (8 * 128, 128), (6 * 384, 128), (8 * 384, 128)];
+    for (m, n) in sample(cases, FIRST_CASE) {
+        test_apex_reduce_sum(size(m, APEX_MIRI_ROWS), n);
+    }
 }
 
 // ReductionOpTest.ReduceSum_batch_by_two
 #[test]
 fn reduce_sum_batch_by_two() {
-    for i in 1..128 {
+    for i in sample(1..128, APEX_MIRI_STRIDE * 4) {
         test_apex_reduce_sum(i, 2);
     }
 }
@@ -4383,35 +4398,44 @@ fn reduce_sum_batch_by_two() {
 // ReductionOpTest.ReduceSum_batch_by_seq_by_128
 #[test]
 fn reduce_sum_batch_by_seq_by_128() {
+    let mut cases = Sample::new(FIRST_CASE);
     for i in 1..16 {
         for (m, n) in [(128, 128), (512, 128), (128, 768), (512, 768), (128, 1024), (512, 1024)] {
-            test_apex_reduce_sum(i * m, n);
+            if cases.next() {
+                test_apex_reduce_sum(size(i * m, APEX_MIRI_ROWS), n);
+            }
         }
     }
+    assert_eq!(cases.offered(), 90);
 }
 
 // ReductionOpTest.ReduceSum_bert_selected_batch_size
 #[test]
 fn reduce_sum_bert_selected_batch_size() {
-    test_apex_reduce_sum(85 * 128, 768);
-    test_apex_reduce_sum(86 * 128, 768);
+    for m in sample([85 * 128, 86 * 128], FIRST_CASE) {
+        test_apex_reduce_sum(size(m, APEX_MIRI_ROWS), 768);
+    }
 }
 
 // ReductionOpTest.ReduceSum_apex_more
 #[test]
 fn reduce_sum_apex_more() {
+    let mut cases = Sample::new(APEX_MIRI_STRIDE * 7);
     for m in 1..16 {
         for n in 1..16 {
-            test_apex_reduce_sum(2 * m, 2 * n);
+            if cases.next() {
+                test_apex_reduce_sum(2 * m, 2 * n);
+            }
         }
     }
+    assert_eq!(cases.offered(), 225);
 }
 
 /// The original's `ArgMax_float_first_index_random` and `ArgMin_float_first_index_random`: eight places of 64Ki zeros
-/// set to `extreme` (the original draws them from a random device; here from a fixed seed), and the first of them
-/// expected.
+/// (1Ki under Miri) set to `extreme` (the original draws them from a random device; here from a fixed seed), and the
+/// first of them expected.
 fn first_index_random(op: &'static str, opset: i64, extreme: f32) {
-    let vector_size = 64 * 1024;
+    let vector_size = size(64 * 1024, 1024);
     let mut test = OpTester::with_opset(op, opset);
     test.add_attribute_int("axis", 0);
     test.add_attribute_int("keepdims", 1);
@@ -4472,20 +4496,22 @@ fn reduce_sum_reduce_dim_with_zero3() {
     test.run();
 }
 
-/// The input of the original's `*_RK_parallel` tests: 1 + (i mod 17) / 17 in float.
-fn rk_parallel_input() -> Vec<f32> {
-    (0..65536).map(|i| 1.0 + (i % 17) as f32 / 17.0).collect()
+/// The input of the original's `*_RK_parallel` tests, `rows` by 32: 1 + (i mod 17) / 17 in float.
+fn rk_parallel_input(rows: usize) -> Vec<f32> {
+    (0..rows * 32).map(|i| 1.0 + (i % 17) as f32 / 17.0).collect()
 }
 
-/// ReduceMax, ReduceMin or ReduceSum over the first axis of 2048 by 32, against `fold` from `start` column by column.
+/// ReduceMax, ReduceMin or ReduceSum over the first axis of 2048 by 32 (16 rows under Miri), against `fold` from
+/// `start` column by column.
 fn rk_parallel(op: &'static str, start: f32, fold: fn(f32, f32) -> f32) {
-    let x = rk_parallel_input();
+    let rows = size(2048, 16);
+    let x = rk_parallel_input(rows);
     let expected: Vec<f32> =
-        (0..32).map(|i| (0..2048).fold(start, |acc, j| fold(acc, x[i + j * 32]))).collect();
+        (0..32).map(|i| (0..rows).fold(start, |acc, j| fold(acc, x[i + j * 32]))).collect();
     let mut test = OpTester::with_opset(op, ORIGINAL_DEFAULT_OPSET);
     test.add_attribute_ints("axes", &[0]);
     test.add_attribute_int("keepdims", 0);
-    test.add_input::<f32>(&[2048, 32], &x);
+    test.add_input::<f32>(&[rows, 32], &x);
     test.add_output::<f32>(&[32], &expected);
     test.run();
 }

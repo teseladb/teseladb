@@ -296,8 +296,10 @@ fn the_short_list_of_the_original_gives_the_reference_bits() {
     cases.push(clip(64, 64, 3, 7, 3, 2));
     cases.push(clip(64, 64, 2, 5, 2, 2));
     cases.push(clip(64, 64, 2, 7, 3, 1));
+    // Under Miri one case in eleven: eleven is prime to the thirteen shapes of each size, so the sample moves over
+    // them.
     let cases = cases.into_iter().filter(|s| !cfg!(miri) || s.input[0] <= 2);
-    for s in miri_sample::sample(cases, 7) {
+    for s in miri_sample::sample(cases, 11) {
         case(&s);
     }
 }
@@ -361,9 +363,10 @@ fn the_long_list_of_the_original_with_tall_kernels_and_batches_gives_the_referen
     // Under Miri a narrower input, one image and two groups, so that each case stays short.
     let w = if cfg!(miri) { 9 } else { 89 };
     let (b, g) = if cfg!(miri) { (1, 2) } else { (4, 18) };
-    // Under Miri the batches up to 2 on a plane of 5 by 5.
+    // Under Miri the batches up to 2 on a plane of 5 by 5, into 16 filters.
     let batches = 1..if cfg!(miri) { 3 } else { 64 };
     let side = if cfg!(miri) { 5 } else { 11 };
+    let filters = if cfg!(miri) { 16 } else { 128 };
     let offered = miri_sample::walk(96, |walk| {
         for i in 1..=32 {
             walk.offer(|| Shape::two([b, g, 1, 32, w, 48], [i, w], [0; 4], [1, 1], [1, 1]), run);
@@ -372,7 +375,7 @@ fn the_long_list_of_the_original_with_tall_kernels_and_batches_gives_the_referen
         }
         for b in batches.clone() {
             walk.offer(
-                || Shape::two([b, 1, 64, side, side, 128], [1, 1], [0; 4], [1, 1], [1, 1]),
+                || Shape::two([b, 1, 64, side, side, filters], [1, 1], [0; 4], [1, 1], [1, 1]),
                 run,
             );
         }
@@ -398,7 +401,7 @@ fn the_long_list_of_the_original_in_depthwise_gives_the_reference_bits() {
 
 /// The general long list, one test per input channel count so that they run side by side.
 fn general_long_list(channels: usize) {
-    let offered = miri_sample::walk(24, |walk| {
+    let offered = miri_sample::walk(48, |walk| {
         for h in sizes() {
             for w in sizes() {
                 for filters in CHANNELS {

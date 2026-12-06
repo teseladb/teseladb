@@ -91,15 +91,18 @@ fn the_float_weight_of_mat_mul_and_gemm_gives_the_same_result_reordered_or_not()
     }
 }
 
-/// `bij,bjk->bik` of 4 batches of 64 × 128 by 128 × 32, as the original's pairwise step computes it: the one pair of
-/// operands goes through one call of its matrix product, and every element is the exact sum of its products.
+/// `bij,bjk->bik` of 4 batches of 64 × 128 by 128 × 32 (2 of 4 × 8 by 8 × 4 under Miri), as the original's pairwise
+/// step computes it: the one pair of operands goes through one call of its matrix product, and every element is the
+/// exact sum of its products.
 #[test]
 fn a_large_contraction_of_einsum_goes_through_one_matrix_product() {
     use teseladb_infer::exec::Sequential;
     use teseladb_infer::tensor::TensorShape;
     use teseladb_infer_math::platform::FloatKernel;
 
-    let (b, i, j, k) = (4usize, 64usize, 128usize, 32usize);
+    use crate::tests::miri_sample::size;
+
+    let (b, i, j, k) = (size(4, 2), size(64, 4), size(128, 8), size(32, 4));
     let left: Vec<i64> = (0..b * i * j).map(|v| (v % 13) as i64 - 6).collect();
     let right: Vec<i64> = (0..b * j * k).map(|v| (v % 7) as i64 - 3).collect();
     let left_shape = TensorShape::new(&[b, i, j]).expect("shape");

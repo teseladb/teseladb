@@ -5,6 +5,7 @@
 //! Out with their types (strings and 16-bit floats are not element types of the executor):
 //! Gather_axis1_indices2d_string.
 
+use crate::tests::miri_sample::size;
 use crate::tests::support::{ORIGINAL_DEFAULT_OPSET, OpTester};
 
 fn test_gather_axis1_indices2_d_int_data_i64() {
@@ -254,12 +255,14 @@ fn gather_axis1_indices2d_uint8() {
 fn gather_perf() {
     let mut test = OpTester::with_opset("Gather", ORIGINAL_DEFAULT_OPSET);
     test.add_attribute_int("axis", 0);
-    let input: Vec<i32> = vec![1; 50000 * 100];
-    let indices: Vec<i32> = vec![5; 800];
-    let output: Vec<i32> = vec![1; 800 * 100];
-    test.add_input::<i32>(&[50000, 100], &input);
-    test.add_input::<i32>(&[800, 1], &indices);
-    test.add_output::<i32>(&[800, 1, 100], &output);
+    // 50000 rows of 100 and 800 indices, 10 rows and 8 indices under Miri.
+    let (rows, picks) = (size(50000, 10), size(800, 8));
+    let input: Vec<i32> = vec![1; rows * 100];
+    let indices: Vec<i32> = vec![5; picks];
+    let output: Vec<i32> = vec![1; picks * 100];
+    test.add_input::<i32>(&[rows, 100], &input);
+    test.add_input::<i32>(&[picks, 1], &indices);
+    test.add_output::<i32>(&[picks, 1, 100], &output);
     test.run();
 }
 
@@ -307,7 +310,8 @@ fn gather_axis1_scalar_indices() {
 // GatherOpTest.Gather_overflow_check: an output of 46341 by 46341 bytes, beyond 2^31 elements.
 #[test]
 fn gather_overflow_check() {
-    let dim_val: usize = 46341;
+    // Past 2^31 output elements natively; under Miri the same gather of a few rows, its path without the size.
+    let dim_val = size(46341, 3);
     let mut test = OpTester::with_opset("Gather", ORIGINAL_DEFAULT_OPSET);
     test.add_attribute_int("axis", 1);
     test.add_input::<u8>(&[dim_val, 2], &vec![1; dim_val * 2]);

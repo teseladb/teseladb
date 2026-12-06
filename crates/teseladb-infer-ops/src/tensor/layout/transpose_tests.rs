@@ -10,6 +10,7 @@
 use teseladb_infer::tensor::{DataType, Element};
 
 use super::transpose::is_transpose_reshape;
+use crate::tests::miri_sample::{Sample, size};
 use crate::tests::support::{LATEST_OPSET, OpTester, uniform};
 
 /// The opsets of most of the original's tests.
@@ -201,20 +202,29 @@ fn reference(x: &[f32], dims: &[usize], perm: &[usize]) -> (Vec<usize>, Vec<f32>
 }
 
 // The original runs these shapes on another provider against its CPU kernel (Transpose0213, Transpose0213_V2 and
-// Transpose3DImpl); here the kernel runs against the definition with the original's shapes (an outer dimension of 1
-// under Miri).
+// Transpose3DImpl); here the kernel runs against the definition with the original's shapes (under Miri the same
+// permutations of an outer dimension of 1 and short inner ones).
 #[test]
 fn transpose_0213_and_3d_impl_shapes() {
-    let outer = if cfg!(miri) { 1 } else { 64 };
-    let cases: [(&[usize], &[usize]); 6] = [
-        (&[outer, 128, 16, 64], &[0, 2, 1, 3]),
-        (&[outer, 128, 64, 2], &[0, 2, 1, 3]),
-        (&[outer, 128, 16, 64], &[0, 2, 3, 1]),
-        (&[outer, 16, 64, 128], &[0, 3, 1, 2]),
-        (&[outer, 12, 128], &[0, 2, 1]),
-        (&[outer, 99, 24], &[0, 2, 1]),
+    let (outer, d12, d16, d24, d64, d99, d128) = (
+        size(64, 1),
+        size(12, 3),
+        size(16, 2),
+        size(24, 3),
+        size(64, 4),
+        size(99, 5),
+        size(128, 8),
+    );
+    let cases: [(Vec<usize>, &[usize]); 6] = [
+        (vec![outer, d128, d16, d64], &[0, 2, 1, 3]),
+        (vec![outer, d128, d64, 2], &[0, 2, 1, 3]),
+        (vec![outer, d128, d16, d64], &[0, 2, 3, 1]),
+        (vec![outer, d16, d64, d128], &[0, 3, 1, 2]),
+        (vec![outer, d12, d128], &[0, 2, 1]),
+        (vec![outer, d99, d24], &[0, 2, 1]),
     ];
     for (i, (dims, perm)) in cases.into_iter().enumerate() {
+        let dims = dims.as_slice();
         let x = uniform(i as u64 + 1, dims.iter().product(), -10.0, 10.0);
         let (out_dims, y) = reference(&x, dims, perm);
         let perm: Vec<i64> = perm.iter().map(|&p| p as i64).collect();
@@ -242,11 +252,15 @@ fn sweep<T: Element>(opset: i64, x: &[T]) {
     transpose(&[2, 3], x, Some(&[1, 0]), &[3, 2], &y, &[opset]);
 }
 
+/// Under Miri, every this many kernels of the sweep run.
+const SWEEP_MIRI_STRIDE: usize = 23;
+
 #[test]
 fn every_kernel_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
+    let mut cases = Sample::new(SWEEP_MIRI_STRIDE);
     for &(since, until) in RANGES {
         for opset in [since.max(7), until.unwrap_or(LATEST_OPSET)] {
-            for dtype in DataType::ALL {
+            for dtype in DataType::ALL.into_iter().filter(|_| cases.next()) {
                 match dtype {
                     DataType::F32 => sweep::<f32>(opset, &small::<f32>()),
                     DataType::F64 => sweep::<f64>(opset, &small::<f64>()),
@@ -265,4 +279,5 @@ fn every_kernel_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
             }
         }
     }
+    assert_eq!(cases.offered(), RANGES.len() * 2 * DataType::ALL.len());
 }

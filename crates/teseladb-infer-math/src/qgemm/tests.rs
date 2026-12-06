@@ -187,12 +187,22 @@ fn the_short_list_of_the_original_gives_the_reference_bits() {
     // with two pairs of zero points: the original's whole grid is bounded here to keep the run short.
     let edge: &[(usize, usize)] = if MIRI { &[(0, 0)] } else { &[(0, 0), (1, 15), (15, 1)] };
     let few_ks: &[usize] = if MIRI { &[3] } else { &[1, 4, 7, 20, 121] };
+    // Under Miri one case in three of that bounded grid runs: three is prime to the two zero points, the two pairs
+    // and the two offsets, so every sign meets each of them.
+    let mut case_index = 0;
+    let mut sampled = |run: &mut dyn FnMut()| {
+        if miri_sample::runs(case_index, MIRI_SHORT_LIST_STRIDE) {
+            run();
+        }
+        case_index += 1;
+    };
     for signs in SIGNS {
         for &za in zero_points {
             for &zb in zero_points {
                 for &k in few_ks {
                     for &(dm, dn) in edge {
-                        fill_case(signs, [base[0] + dm, base[0] + dn, k, 1], (za, Some(zb)), 0);
+                        let dims = [base[0] + dm, base[0] + dn, k, 1];
+                        sampled(&mut || fill_case(signs, dims, (za, Some(zb)), 0));
                     }
                 }
             }
@@ -201,7 +211,8 @@ fn the_short_list_of_the_original_gives_the_reference_bits() {
             for &mb in base {
                 for &k in ks {
                     for &(dm, dn) in offsets {
-                        fill_case(signs, [mb + dm, mb + dn, k, 1], (za, Some(zb)), 0);
+                        let dims = [mb + dm, mb + dn, k, 1];
+                        sampled(&mut || fill_case(signs, dims, (za, Some(zb)), 0));
                     }
                 }
                 if !MIRI {
@@ -212,6 +223,9 @@ fn the_short_list_of_the_original_gives_the_reference_bits() {
     }
 }
 
+/// Under Miri, every this many cases of the bounded short list run.
+const MIRI_SHORT_LIST_STRIDE: usize = 3;
+
 #[test]
 fn every_small_shape_gives_the_reference_bits() {
     let limit = if MIRI { 5 } else { 34 };
@@ -221,9 +235,9 @@ fn every_small_shape_gives_the_reference_bits() {
             (1..limit).flat_map(move |n| ks.iter().map(move |&k| (signs, [m, n, k, 1])))
         })
     });
-    // Under Miri one shape in five: five is prime to the four depths, the four rows and the four columns, so the
+    // Under Miri one shape in eleven: eleven is prime to the four depths, the four rows and the four columns, so the
     // sample still holds every sign, row count, column count and depth.
-    for (signs, dims) in miri_sample::sample(shapes, 5) {
+    for (signs, dims) in miri_sample::sample(shapes, 11) {
         fill_case(signs, dims, (18, Some(24)), 0);
     }
 }
@@ -232,12 +246,12 @@ fn every_small_shape_gives_the_reference_bits() {
 fn a_zero_point_per_column_of_b_gives_the_reference_bits() {
     let shapes: &[[usize; 3]] =
         if MIRI { &[[3, 17, 5]] } else { &[[1, 1, 1], [16, 16, 16], [17, 33, 9], [40, 65, 121]] };
-    for signs in SIGNS {
-        for &[m, n, k] in shapes {
-            for za in [0, 128, 255] {
-                fill_case(signs, [m, n, k, 1], (za, None), 0);
-            }
-        }
+    // Under Miri one case in four of the twelve: three of the signs, each with another zero point of A.
+    let cases = SIGNS.into_iter().flat_map(|signs| {
+        shapes.iter().flat_map(move |&mnk| [0, 128, 255].map(move |za| (signs, mnk, za)))
+    });
+    for (signs, [m, n, k], za) in miri_sample::sample(cases, 4) {
+        fill_case(signs, [m, n, k, 1], (za, None), 0);
     }
 }
 
@@ -249,8 +263,8 @@ fn every_alignment_of_the_rows_gives_the_reference_bits() {
             [[5, 19, 13], [2, 16, 31]].into_iter().map(move |mnk| (signs, mnk, pad))
         })
     });
-    // Under Miri one case in three of the sixteen: every sign and every pair of a pad and a shape stays in the sample.
-    for (signs, [m, n, k], pad) in miri_sample::sample(shapes, 3) {
+    // Under Miri one case in five of the sixteen: every sign, both pads and both shapes stay in the sample.
+    for (signs, [m, n, k], pad) in miri_sample::sample(shapes, 5) {
         fill_case(signs, [m, n, k, 2], (75, Some(231)), pad);
     }
 }
@@ -268,20 +282,29 @@ fn the_extreme_values_give_the_reference_bits_or_the_saturated_ones() {
     let zps: &[(u8, u8)] =
         if MIRI { &[(0, 0), (255, 255)] } else { &[(0, 0), (255, 255), (128, 127), (0, 128)] };
     let zas: &[u8] = if MIRI { &[0, 255] } else { &[0, 1, 127, 128, 254, 255] };
+    // Under Miri one case in three: three is prime to the two fills, the two pairs of zero points and the two zero
+    // points of A, so every sign meets each of them.
+    let mut case_index = 0;
+    let mut sampled = |run: &mut dyn FnMut()| {
+        if miri_sample::runs(case_index, 3) {
+            run();
+        }
+        case_index += 1;
+    };
     for signs in SIGNS {
         for &k in ks {
             for &(fa, fb) in fills {
                 let a = vec![fa; m * k];
                 let b = vec![fb; k * n];
                 for &(za, zb) in zps {
-                    case(signs, [m, n, k, 1], (za, Some(zb)), (&a, &b), 0);
+                    sampled(&mut || case(signs, [m, n, k, 1], (za, Some(zb)), (&a, &b), 0));
                 }
             }
             let a = any_bytes(m * k, k as u64);
             let b = any_bytes(k * n, 7 + k as u64);
             for &za in zas {
-                case(signs, [m, n, k, 1], (za, Some(255 - za)), (&a, &b), 0);
-                case(signs, [m, n, k, 1], (za, None), (&a, &b), 0);
+                sampled(&mut || case(signs, [m, n, k, 1], (za, Some(255 - za)), (&a, &b), 0));
+                sampled(&mut || case(signs, [m, n, k, 1], (za, None), (&a, &b), 0));
             }
         }
     }

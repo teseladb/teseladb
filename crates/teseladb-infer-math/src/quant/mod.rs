@@ -21,8 +21,8 @@
 //! arithmetic.
 //!
 //! The 5×5 symmetric depthwise kernels of `qdwconv_kernelsize.cpp`, the whole of that file, are in
-//! [`crate::conv`]. The reduction of a buffer to its minimum and maximum (`MlasFindMinMaxElement`) calls the
-//! reduction kernels of the original's `compute.cpp` and goes with them.
+//! [`crate::conv`]. [`find_min_max_element`] runs the reduction kernels of `compute.cpp` and `min_max_elements.cpp`,
+//! which live with the other reductions in [`crate::func`].
 
 mod kernels;
 #[cfg(test)]
@@ -145,6 +145,14 @@ fn path(kernel: FloatKernel) -> Path {
         #[cfg(target_arch = "x86_64")]
         FloatChoice::Avx512F => Path::Avx512F,
     }
+}
+
+/// The smallest and the largest element of `input` (`MlasFindMinMaxElement`): `f32::MAX` and the lowest `f32` when it
+/// is empty. The kernel is the platform table's: the AVX one of eight lanes from [`FloatKernel`] `avx` up, the generic
+/// one of four lanes on SSE2 and NEON, and the same loop on four plain lanes for `scalar`.
+#[must_use]
+pub fn find_min_max_element(kernel: FloatKernel, input: &[f32]) -> (f32, f32) {
+    crate::func::min_max(kernel, input)
 }
 
 fn same_length(a: usize, b: usize) -> Result<(), QuantError> {

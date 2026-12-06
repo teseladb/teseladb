@@ -6,6 +6,7 @@
 
 use teseladb_infer::tensor::Element;
 
+use crate::tests::miri_sample::{sample, size};
 use crate::tests::support::{ClockRand, OpTester, dims};
 
 // GatherElementsOpTest.IndicesOutOfBounds
@@ -24,7 +25,7 @@ fn indices_out_of_bounds() {
 fn big_indices() {
     let mut test = OpTester::with_opset("GatherElements", 11);
     test.add_attribute_int("axis", 0);
-    let k_num_indices: i64 = 10 * 1000;
+    let k_num_indices = size(10 * 1000, 100) as i64;
     let input: Vec<f32> = vec![0.0; 2 * k_num_indices as usize];
     let input: Vec<f32> = (0..input.len()).map(|i| i as f32).collect();
     test.add_input::<f32>(&[2, k_num_indices as usize], &input);
@@ -103,31 +104,53 @@ fn run_typed<T: Element + Copy, I: Element + Copy>(
     test.run();
 }
 
+/// The original's indices are int32 (`false`) or int64 (`true`).
+const I64: bool = true;
+const I32: bool = false;
+
+/// The cases of the original's `RunTestWrapper<T>`, in its order: input and indices dims, `has_axis`, `axis` and the
+/// type of the indices.
+type WrapperCase = (&'static [i64], &'static [i64], bool, i64, bool);
+const WRAPPER_CASES: &[WrapperCase] = &[
+    (&[2, 3], &[1, 2], false, 0, I32),
+    (&[2, 2], &[2, 2], true, 1, I32),
+    (&[2, 2], &[2, 2], true, -1, I64),
+    (&[2, 2, 2], &[1, 2, 1], true, 1, I32),
+    (&[2, 2, 1], &[1, 2, 1], true, 1, I32),
+    (&[1, 2, 2], &[1, 2, 1], true, 1, I32),
+    (&[2, 2, 2], &[1, 2, 1], true, 2, I64),
+    (&[3, 3], &[3, 2], true, 1, I32),
+    (&[3, 3], &[3, 2], false, 0, I64),
+    (&[3], &[2], true, 0, I32),
+    (&[2, 2, 2], &[2, 2, 2], false, 0, I32),
+    (&[2, 2, 2], &[3, 2, 2], true, 0, I64),
+    (&[2, 2, 2, 3], &[3, 2, 2, 2], true, 0, I32),
+    (&[2, 2, 3, 3, 2], &[2, 2, 3, 2, 2], false, 0, I64),
+    (&[2, 2, 1, 3, 1], &[2, 2, 1, 2, 1], false, 0, I32),
+    (&[2, 3, 2], &[2, 3, 2], true, -2, I64),
+    (&[2, 2, 2], &[2, 2, 3], true, 2, I64),
+    (&[2, 2, 3, 2], &[2, 2, 2, 3], true, -1, I32),
+    (&[2, 1, 2, 3, 1, 2], &[2, 1, 2, 2, 1, 2], true, 5, I64),
+    (&[2, 1, 2, 2, 3, 2, 2], &[2, 1, 2, 3, 2, 2, 2], true, 3, I32),
+    (&[2, 1, 1, 2, 3, 2, 3], &[2, 1, 1, 2, 3, 2, 2], true, -5, I64),
+];
+
+/// Under Miri, every this many cases of the wrapper run for each type.
+const WRAPPER_MIRI_STRIDE: usize = 7;
+
 /// The original's `RunTestWrapper<T>`, with `element` the conversion of 1, 2, 3... to `T`.
 fn run_test_wrapper<T: Element + Copy>(element: fn(usize) -> T) {
     let i32s: fn(i64) -> i32 = |v| v as i32;
     let i64s: fn(i64) -> i64 = |v| v;
-    run_typed(element, i32s, &[2, 3], &[1, 2], false, 0);
-    run_typed(element, i32s, &[2, 2], &[2, 2], true, 1);
-    run_typed(element, i64s, &[2, 2], &[2, 2], true, -1);
-    run_typed(element, i32s, &[2, 2, 2], &[1, 2, 1], true, 1);
-    run_typed(element, i32s, &[2, 2, 1], &[1, 2, 1], true, 1);
-    run_typed(element, i32s, &[1, 2, 2], &[1, 2, 1], true, 1);
-    run_typed(element, i64s, &[2, 2, 2], &[1, 2, 1], true, 2);
-    run_typed(element, i32s, &[3, 3], &[3, 2], true, 1);
-    run_typed(element, i64s, &[3, 3], &[3, 2], false, 0);
-    run_typed(element, i32s, &[3], &[2], true, 0);
-    run_typed(element, i32s, &[2, 2, 2], &[2, 2, 2], false, 0);
-    run_typed(element, i64s, &[2, 2, 2], &[3, 2, 2], true, 0);
-    run_typed(element, i32s, &[2, 2, 2, 3], &[3, 2, 2, 2], true, 0);
-    run_typed(element, i64s, &[2, 2, 3, 3, 2], &[2, 2, 3, 2, 2], false, 0);
-    run_typed(element, i32s, &[2, 2, 1, 3, 1], &[2, 2, 1, 2, 1], false, 0);
-    run_typed(element, i64s, &[2, 3, 2], &[2, 3, 2], true, -2);
-    run_typed(element, i64s, &[2, 2, 2], &[2, 2, 3], true, 2);
-    run_typed(element, i32s, &[2, 2, 3, 2], &[2, 2, 2, 3], true, -1);
-    run_typed(element, i64s, &[2, 1, 2, 3, 1, 2], &[2, 1, 2, 2, 1, 2], true, 5);
-    run_typed(element, i32s, &[2, 1, 2, 2, 3, 2, 2], &[2, 1, 2, 3, 2, 2, 2], true, 3);
-    run_typed(element, i64s, &[2, 1, 1, 2, 3, 2, 3], &[2, 1, 1, 2, 3, 2, 2], true, -5);
+    for &(input_dims, indices_dims, has_axis, axis, wide) in
+        sample(WRAPPER_CASES, WRAPPER_MIRI_STRIDE)
+    {
+        if wide {
+            run_typed(element, i64s, input_dims, indices_dims, has_axis, axis);
+        } else {
+            run_typed(element, i32s, input_dims, indices_dims, has_axis, axis);
+        }
+    }
 }
 
 // GatherElementsOpTest.int8_t ... double

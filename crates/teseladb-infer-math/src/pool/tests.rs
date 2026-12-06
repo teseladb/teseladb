@@ -207,7 +207,7 @@ fn run(s: Shape) {
 }
 
 /// Under Miri, one case of every this many of the long lists runs.
-const LONG_2D_MIRI_STRIDE: usize = 9;
+const LONG_2D_MIRI_STRIDE: usize = 19;
 const LONG_3D_MIRI_STRIDE: usize = 137;
 
 #[test]
@@ -221,8 +221,9 @@ fn the_short_list_of_the_original_in_two_dimensions_gives_the_reference_bits() {
         cases.push(shape2([1, 16, i, i], [i, 1], [0; 4], [1, 1]));
         cases.push(shape2([1, 16, i, i], [1, i], [0; 4], [1, 1]));
     }
+    // Under Miri one case in five of those of planes up to 8: five is prime to the six shapes of each size.
     let cases = cases.into_iter().filter(|s| !cfg!(miri) || s.input[0] <= 8);
-    for s in miri_sample::sample(cases, 3) {
+    for s in miri_sample::sample(cases, 5) {
         case(&s);
     }
 }

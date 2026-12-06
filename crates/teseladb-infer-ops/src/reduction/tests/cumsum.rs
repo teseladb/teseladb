@@ -3,6 +3,7 @@
 //! its name, opset, data
 //! and expected values.
 
+use crate::tests::miri_sample::size;
 use crate::tests::support::OpTester;
 
 fn run_empty_axis_failure_test() {
@@ -471,7 +472,7 @@ fn cum_sum_test_1_d_testdouble_with_int64_axis() {
 #[test]
 fn cum_sum_test_1_d_test_long() {
     let mut test = OpTester::with_opset("CumSum", 11);
-    let n: i64 = 100000;
+    let n = size(100_000, 1000) as i64;
     let output_value: Vec<i32> = vec![0; n as usize];
     let output_value: Vec<i32> = (0..output_value.len()).map(|i| i as i32 + 1).collect();
     test.add_input::<i32>(&[n as usize], &vec![1; n as usize]);

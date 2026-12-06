@@ -9,6 +9,7 @@
 //! AveragePool_CUDA_asymmetric_tail_pad_1d_fp16, GlobalAveragePool_22_CUDA, MaxPool_ZeroDilation_Dml,
 //! MaxPool_ZeroStride_Dml.
 
+use crate::tests::miri_sample::size;
 use crate::tests::support::{ORIGINAL_DEFAULT_OPSET, OpTester, dims};
 
 fn max_pool_8_with_index_test(has_index: bool, storage_order: i64) {
@@ -2187,8 +2188,10 @@ fn global_average_pool() {
 #[test]
 fn global_average_pool_large_128() {
     let mut test = OpTester::with_opset("GlobalAveragePool", ORIGINAL_DEFAULT_OPSET);
-    let x_vals: Vec<f32> = vec![271_828.0 / 100_000.0; 16384];
-    let x_dims: Vec<i64> = vec![1, 1, 128, 128];
+    // A plane of 128 by 128, 16 by 16 under Miri.
+    let side = size(128, 16);
+    let x_vals: Vec<f32> = vec![271_828.0 / 100_000.0; side * side];
+    let x_dims: Vec<i64> = vec![1, 1, side as i64, side as i64];
     let expected_dims: Vec<i64> = vec![1, 1, 1, 1];
     let expected_vals: Vec<f32> = vec![271_828.0 / 100_000.0];
     test.add_input::<f32>(&dims(&x_dims), &x_vals);
@@ -2202,8 +2205,10 @@ fn global_average_pool_large_128() {
 #[test]
 fn global_average_pool_large_256() {
     let mut test = OpTester::with_opset("GlobalAveragePool", ORIGINAL_DEFAULT_OPSET);
-    let x_vals: Vec<f32> = vec![314_159.0 / 100_000.0; 65536];
-    let x_dims: Vec<i64> = vec![1, 1, 256, 256];
+    // A plane of 256 by 256, 32 by 32 under Miri.
+    let side = size(256, 32);
+    let x_vals: Vec<f32> = vec![314_159.0 / 100_000.0; side * side];
+    let x_dims: Vec<i64> = vec![1, 1, side as i64, side as i64];
     let expected_dims: Vec<i64> = vec![1, 1, 1, 1];
     let expected_vals: Vec<f32> = vec![314_159.0 / 100_000.0];
     test.add_input::<f32>(&dims(&x_dims), &x_vals);

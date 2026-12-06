@@ -7,6 +7,7 @@
 use teseladb_infer::tensor::Element;
 
 use crate::math::binary::num::Num;
+use crate::tests::miri_sample::sample;
 use crate::tests::support::{LATEST_OPSET, OpTester};
 
 /// The format's code of int64 and of float, as the original's tests write them in `dtype`.
@@ -108,14 +109,14 @@ fn sweep_input<I: Element>(opset: i64) {
 
 #[test]
 fn every_kernel_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
-    for &(since, until) in RANGES {
-        for opset in [since, until.unwrap_or(LATEST_OPSET)] {
-            sweep_input::<f32>(opset);
-            sweep_input::<f64>(opset);
-            sweep_input::<u64>(opset);
-            sweep_input::<i64>(opset);
-            sweep_input::<i32>(opset);
-        }
+    // Under Miri, the kernels of every third opset run.
+    let opsets = RANGES.iter().flat_map(|&(since, until)| [since, until.unwrap_or(LATEST_OPSET)]);
+    for opset in sample(opsets, 3) {
+        sweep_input::<f32>(opset);
+        sweep_input::<f64>(opset);
+        sweep_input::<u64>(opset);
+        sweep_input::<i64>(opset);
+        sweep_input::<i32>(opset);
     }
     // A type the original does not enable has no kernel.
     let mut test = OpTester::with_opset("EyeLike", 22);

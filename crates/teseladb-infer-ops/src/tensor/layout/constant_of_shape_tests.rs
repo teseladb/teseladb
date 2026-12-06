@@ -7,6 +7,7 @@
 use teseladb_infer::model::{AttrValue, TensorValue};
 use teseladb_infer::tensor::{DataType, Element};
 
+use crate::tests::miri_sample::sample;
 use crate::tests::support::{LATEST_OPSET, OpTester};
 
 /// ConstantOfShape at `opset` of `shape` with `value` (its type and its bytes) when given, against `fill`.
@@ -75,13 +76,15 @@ fn constant_of_shape_refuses_a_scalar_shape_and_a_value_of_several_elements() {
 const RANGES: &[(i64, Option<i64>)] =
     &[(9, Some(19)), (20, Some(20)), (21, Some(22)), (23, Some(23)), (24, Some(24)), (25, None)];
 
+/// Under Miri, every this many opsets of the sweep run their kernels.
+const SWEEP_MIRI_STRIDE: usize = 6;
+
 #[test]
 fn every_kernel_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
-    for &(since, until) in RANGES {
-        for opset in [since, until.unwrap_or(LATEST_OPSET)] {
-            typed!(opset, I8 3i8, I16 3i16, F32 3f32, F64 3f64, I32 3i32, I64 3i64, U8 3u8, U16 3u16, U32 3u32,
-                U64 3u64);
-            constant_of_shape(opset, Some((DataType::Bool, vec![1])), &[2, 3], true).run();
-        }
+    let opsets = RANGES.iter().flat_map(|&(since, until)| [since, until.unwrap_or(LATEST_OPSET)]);
+    for opset in sample(opsets, SWEEP_MIRI_STRIDE) {
+        typed!(opset, I8 3i8, I16 3i16, F32 3f32, F64 3f64, I32 3i32, I64 3i64, U8 3u8, U16 3u16, U32 3u32,
+            U64 3u64);
+        constant_of_shape(opset, Some((DataType::Bool, vec![1])), &[2, 3], true).run();
     }
 }

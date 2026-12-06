@@ -8,6 +8,7 @@
 use teseladb_infer::tensor::Element;
 
 use crate::math::binary::num::Num;
+use crate::tests::miri_sample::sample;
 use crate::tests::support::{LATEST_OPSET, OpTester};
 
 const INDICES: [i64; 6] = [1, 9, 8, 2, 4, 6];
@@ -209,7 +210,8 @@ fn one_hot_default_axis_opset9() {
 #[test]
 fn every_kernel_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
     let (f, i) = (floats(&INDICES), int32s(&INDICES));
-    for opset in [9, 10, 11, LATEST_OPSET] {
+    // Under Miri, the kernels of every fourth opset (the first) run.
+    for opset in sample([9, 10, 11, LATEST_OPSET], 4) {
         run::<i64, i64, i64>(opset, None, &INDICES, 10, [0, 1], &DEFAULT, &AXIS_2);
         run::<f32, i64, i64>(opset, None, &f, 10, [0, 1], &DEFAULT, &AXIS_2);
         run::<i64, f32, i64>(opset, None, &INDICES, 10, [0.0, 1.0], &DEFAULT, &AXIS_2);

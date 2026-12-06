@@ -8,6 +8,7 @@
 use teseladb_infer::tensor::Element;
 
 use crate::math::binary::num::Num;
+use crate::tests::miri_sample::{Sample, size};
 use crate::tests::support::{LATEST_OPSET, ORIGINAL_DEFAULT_OPSET, OpTester};
 
 /// The original's `RunTest` at `opset`: Tile of `0, 1, 2, ...` of `dims` by `repeats` (a weight of the graph when
@@ -42,48 +43,64 @@ fn run_test<T: Num>(dims: &[usize], repeats: &[i64], initializer: bool) {
     run_test_at::<T>(ORIGINAL_DEFAULT_OPSET, dims, repeats, initializer);
 }
 
-/// The original's `RunTestWrapper`.
-fn run_test_wrapper<T: Num>() {
+/// The original's `RunTestWrapper`, each run a case of `cases` of as many elements as its output.
+fn run_test_wrapper<T: Num>(cases: &mut Sample) {
+    let mut run = |dims: &[usize], repeats: &[i64], initializer: bool| {
+        let copies: i64 = repeats.iter().product();
+        let elements = dims.iter().product::<usize>() * copies as usize;
+        if cases.runs(elements) {
+            run_test::<T>(dims, repeats, initializer);
+        }
+    };
     // Zero repeats give an empty output.
-    run_test::<T>(&[3], &[0], false);
-    run_test::<T>(&[2, 2], &[2, 0], false);
+    run(&[3], &[0], false);
+    run(&[2, 2], &[2, 0], false);
     for initializer in [false, true] {
-        run_test::<T>(&[3], &[3], initializer);
-        run_test::<T>(&[2, 2], &[2, 1], initializer);
-        run_test::<T>(&[2, 3], &[2, 1], initializer);
-        run_test::<T>(&[2, 2], &[2, 2], initializer);
-        run_test::<T>(&[2, 4], &[2, 2], initializer);
-        run_test::<T>(&[2, 1, 3], &[1, 2, 1], initializer);
-        run_test::<T>(&[1, 2, 3, 4], &[2, 1, 2, 1], initializer);
-        run_test::<T>(&[2, 3, 2, 3, 2], &[2, 1, 2, 1, 2], initializer);
-        run_test::<T>(&[2, 1, 3], &[1, 1, 1], initializer);
-        run_test::<T>(&[1, 1, 3], &[2, 2, 1], initializer);
-        run_test::<T>(&[1, 1, 3], &[3, 1, 1], initializer);
-        run_test::<T>(&[2, 1, 3], &[2, 2, 1], initializer);
+        run(&[3], &[3], initializer);
+        run(&[2, 2], &[2, 1], initializer);
+        run(&[2, 3], &[2, 1], initializer);
+        run(&[2, 2], &[2, 2], initializer);
+        run(&[2, 4], &[2, 2], initializer);
+        run(&[2, 1, 3], &[1, 2, 1], initializer);
+        run(&[1, 2, 3, 4], &[2, 1, 2, 1], initializer);
+        run(&[2, 3, 2, 3, 2], &[2, 1, 2, 1, 2], initializer);
+        run(&[2, 1, 3], &[1, 1, 1], initializer);
+        run(&[1, 1, 3], &[2, 2, 1], initializer);
+        run(&[1, 1, 3], &[3, 1, 1], initializer);
+        run(&[2, 1, 3], &[2, 2, 1], initializer);
     }
     // A scalar.
-    run_test::<T>(&[], &[], false);
+    run(&[], &[], false);
     // The shapes the original runs on other providers.
-    run_test::<T>(&[256, 512], &[3, 1], false);
-    run_test::<T>(&[258, 257], &[4, 1], false);
-    run_test::<T>(&[129, 257], &[5, 1], false);
-    run_test::<T>(&[512, 256], &[1, 3], false);
-    run_test::<T>(&[257, 258], &[2, 2], false);
-    run_test::<T>(&[129, 257], &[3, 2], false);
+    run(&[256, 512], &[3, 1], false);
+    run(&[258, 257], &[4, 1], false);
+    run(&[129, 257], &[5, 1], false);
+    run(&[512, 256], &[1, 3], false);
+    run(&[257, 258], &[2, 2], false);
+    run(&[129, 257], &[3, 2], false);
 }
+
+/// The runs of the original's `RunTestWrapper` for one type.
+const WRAPPER_RUNS: usize = 33;
+/// Under Miri, every this many runs of the wrapper of at most [`WRAPPER_MIRI_ELEMENTS`] output elements run.
+const WRAPPER_MIRI_STRIDE: usize = 45;
+/// The largest output of a run of the wrapper under Miri.
+const WRAPPER_MIRI_ELEMENTS: usize = 64;
 
 #[test]
 fn tile_float_double_and_integer_types() {
-    run_test_wrapper::<f32>();
-    run_test_wrapper::<f64>();
-    run_test_wrapper::<i8>();
-    run_test_wrapper::<u8>();
-    run_test_wrapper::<i16>();
-    run_test_wrapper::<u16>();
-    run_test_wrapper::<i32>();
-    run_test_wrapper::<u32>();
-    run_test_wrapper::<i64>();
-    run_test_wrapper::<u64>();
+    let mut cases = Sample::small(WRAPPER_MIRI_STRIDE, WRAPPER_MIRI_ELEMENTS);
+    run_test_wrapper::<f32>(&mut cases);
+    run_test_wrapper::<f64>(&mut cases);
+    run_test_wrapper::<i8>(&mut cases);
+    run_test_wrapper::<u8>(&mut cases);
+    run_test_wrapper::<i16>(&mut cases);
+    run_test_wrapper::<u16>(&mut cases);
+    run_test_wrapper::<i32>(&mut cases);
+    run_test_wrapper::<u32>(&mut cases);
+    run_test_wrapper::<i64>(&mut cases);
+    run_test_wrapper::<u64>(&mut cases);
+    assert_eq!(cases.offered(), 10 * WRAPPER_RUNS);
 }
 
 /// The original's `RunTestForBool`.
@@ -159,7 +176,8 @@ fn tile_overflow_repeats() {
 #[test]
 fn tile_output_size_limit() {
     fails(&[1], &[1.0f32], &[1], &[4_294_967_296], EXCEEDS);
-    run_test::<f32>(&[1], &[1_000_000], false);
+    // A million copies natively, a thousand under Miri.
+    run_test::<f32>(&[1], &[size(1_000_000, 1000) as i64], false);
     fails(&[2, 2], &SIX[..4], &[2], &[32768, 32768], EXCEEDS);
     fails(&[1], &[1.0f64], &[1], &[536_870_913], EXCEEDS);
 }

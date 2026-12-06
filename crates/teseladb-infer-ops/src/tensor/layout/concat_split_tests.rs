@@ -8,6 +8,7 @@
 
 use teseladb_infer::tensor::{DataType, Element};
 
+use crate::tests::miri_sample::Sample;
 use crate::tests::support::{LATEST_OPSET, ORIGINAL_DEFAULT_OPSET, OpTester};
 
 /// The opset of the original's tests that name none.
@@ -500,10 +501,11 @@ fn small<T: Element + TryFrom<u8>>() -> Vec<T> {
 
 #[test]
 fn every_kernel_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
+    let mut cases = Sample::new(SWEEP_MIRI_STRIDE);
     for (op, ranges) in [("Concat", CONCAT), ("Split", SPLIT)] {
         for &(since, until) in ranges {
             for opset in [since.max(7), until.unwrap_or(LATEST_OPSET)] {
-                for dtype in DataType::ALL {
+                for dtype in DataType::ALL.into_iter().filter(|_| cases.next()) {
                     match dtype {
                         DataType::F32 => sweep::<f32>(op, opset, &small::<f32>()),
                         DataType::F64 => sweep::<f64>(op, opset, &small::<f64>()),
@@ -523,4 +525,8 @@ fn every_kernel_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
             }
         }
     }
+    assert_eq!(cases.offered(), (CONCAT.len() + SPLIT.len()) * 2 * DataType::ALL.len());
 }
+
+/// Under Miri, every this many kernels of the sweep run.
+const SWEEP_MIRI_STRIDE: usize = 23;

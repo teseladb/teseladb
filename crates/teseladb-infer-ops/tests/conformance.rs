@@ -67,16 +67,28 @@ fn conformance(operator: &str) {
     }
 }
 
+/// The tests of the operators in two modules, from A to L and from M to Z, so that `scripts/miri-infer.sh` runs each
+/// half in a stretch of its own.
 macro_rules! operators {
-    ($($test:ident => $operator:literal,)*) => {
+    ($($first:ident => $first_operator:literal,)* ; $($second:ident => $second_operator:literal,)*) => {
         /// Every operator with a test, as the cases name it.
-        const OPERATORS: &[&str] = &[$($operator),*];
-        $(
-            #[test]
-            fn $test() {
-                conformance($operator);
-            }
-        )*
+        const OPERATORS: &[&str] = &[$($first_operator,)* $($second_operator),*];
+        mod a_to_l {
+            $(
+                #[test]
+                fn $first() {
+                    super::conformance($first_operator);
+                }
+            )*
+        }
+        mod m_to_z {
+            $(
+                #[test]
+                fn $second() {
+                    super::conformance($second_operator);
+                }
+            )*
+        }
     };
 }
 
@@ -157,6 +169,7 @@ operators! {
     loop_ => "Loop",
     lp_normalization => "LpNormalization",
     lp_pool => "LpPool",
+    ;
     mat_mul => "MatMul",
     mat_mul_integer => "MatMulInteger",
     max => "Max",

@@ -16,6 +16,7 @@
 
 use teseladb_names::ONNX_DOMAIN_CONTRIB;
 
+use crate::tests::miri_sample::size;
 use crate::tests::support::{OpTester, RandomValueGenerator};
 
 const ATTENTION: &str = "Attention";
@@ -312,7 +313,8 @@ fn bias_data_of_the_tests() -> Vec<f32> {
 fn attention_past_state_dynamic() {
     const DYNAMIC_SEED: u32 = 0;
     let mut random = RandomValueGenerator::new(DYNAMIC_SEED);
-    let (b, s, d, n, p) = (2, 5, 768, 12, 15);
+    // Twelve heads of 64, two of four under Miri.
+    let (b, s, d, n, p) = (2, 5, size(768, 8), size(12, 2), 15);
     let input_data = gaussian(&mut random, b * s * d, 0.0, 0.3);
     let weight_data = gaussian(&mut random, d * 3 * d, 0.0, 0.3);
     let bias_data = gaussian(&mut random, 3 * d, 0.0, 0.3);
@@ -350,14 +352,14 @@ fn run_model_with_random_input(
     mask_index_dims: &[usize],
     mask_index_data: &[i32],
 ) {
-    const HIDDEN_SIZE: usize = 768;
-    const NUM_HEADS: usize = 12;
     const CPU_THRESHOLD: f64 = 0.002;
+    // Twelve heads of 64, two of four under Miri.
+    let (hidden_size, num_heads) = (size(768, 8), size(12, 2));
     let mut random = RandomValueGenerator::new(234);
-    let batch_input_data = random.uniform(sequence_length * HIDDEN_SIZE, -1.0, 1.0);
+    let batch_input_data = random.uniform(sequence_length * hidden_size, -1.0, 1.0);
     let input_data: Vec<f32> = batch_input_data.repeat(batch_size);
-    let weight_data = random.uniform(HIDDEN_SIZE * 3 * HIDDEN_SIZE, -1.0, 1.0);
-    let bias_data = random.uniform(3 * HIDDEN_SIZE, -1.0, 1.0);
+    let weight_data = random.uniform(hidden_size * 3 * hidden_size, -1.0, 1.0);
+    let bias_data = random.uniform(3 * hidden_size, -1.0, 1.0);
     let mask = if mask_index_dims.len() == 1 {
         ReferenceMask::KeyLength(mask_index_data)
     } else {
@@ -369,19 +371,19 @@ fn run_model_with_random_input(
         bias: &bias_data,
         batch_size,
         sequence_length,
-        hidden_size: HIDDEN_SIZE,
-        num_heads: NUM_HEADS,
+        hidden_size,
+        num_heads,
         mask,
         past: None,
         unidirectional: false,
     });
     let mut test = OpTester::with_domain(ATTENTION, CONTRIB_VERSION, ONNX_DOMAIN_CONTRIB);
-    test.add_attribute_int("num_heads", NUM_HEADS as i64);
-    test.add_input::<f32>(&[batch_size, sequence_length, HIDDEN_SIZE], &input_data);
-    test.add_input::<f32>(&[HIDDEN_SIZE, 3 * HIDDEN_SIZE], &weight_data);
-    test.add_input::<f32>(&[3 * HIDDEN_SIZE], &bias_data);
+    test.add_attribute_int("num_heads", num_heads as i64);
+    test.add_input::<f32>(&[batch_size, sequence_length, hidden_size], &input_data);
+    test.add_input::<f32>(&[hidden_size, 3 * hidden_size], &weight_data);
+    test.add_input::<f32>(&[3 * hidden_size], &bias_data);
     test.add_input::<i32>(mask_index_dims, mask_index_data);
-    test.add_output::<f32>(&[batch_size, sequence_length, HIDDEN_SIZE], &output);
+    test.add_output::<f32>(&[batch_size, sequence_length, hidden_size], &output);
     test.set_output_abs_err(CPU_THRESHOLD);
     test.run();
 }
@@ -389,7 +391,8 @@ fn run_model_with_random_input(
 // ContribOpAttentionTest.Attention_Mask2D_Fp32_B2_S32
 #[test]
 fn attention_mask_2d_fp32_b2_s32() {
-    let (batch_size, sequence_length) = (2, 32);
+    // A sequence of 32, of 8 under Miri.
+    let (batch_size, sequence_length) = (2, size(32, 8));
     let mask_index_data: Vec<i32> = (0..batch_size)
         .flat_map(|i| {
             (0..sequence_length).map(move |j| i32::from(i == 0 || j < sequence_length / 2))
@@ -406,7 +409,8 @@ fn attention_mask_2d_fp32_b2_s32() {
 // ContribOpAttentionTest.Attention_Mask1D_Fp32_B2_S64
 #[test]
 fn attention_mask_1d_fp32_b2_s64() {
-    let (batch_size, sequence_length): (usize, i32) = (2, 64);
+    // A sequence of 64, of 8 under Miri.
+    let (batch_size, sequence_length): (usize, i32) = (2, size(64, 8) as i32);
     let mask_index_data: Vec<i32> = (0..batch_size)
         .map(|i| if i == 0 { sequence_length } else { sequence_length / 2 })
         .collect();

@@ -2,9 +2,10 @@
 // Origin: 4fe03a6199271dd11ec8a5909ad19a66e4d7bef5312c751737875d08821390b3
 // Origin: 469f6d4969c5bded19e05b273bd49aca9fadc41b5f0500f24d34cc96ec2fb510
 // Origin: 83a2e300f72e080a214d6c954c3049aae2a4f09cf389a85f9d2dfe8d80100d29
+// Origin: a25f137735d470af2daee6ccfb8bf623a6459060cdbb1bb6b6f328a27752ec90
 //! Tests of the quantization of buffers (026 T231): the original's tests of `QuantizeLinear` (8, 16 and 4 bits),
-//! `DequantizeLinear`, `QLinearAdd`, `QLinearMul` and the quantized global average pool, with their sizes, zero
-//! points and scales, run on every kernel the CPU has. Each kernel is held to the original's reference within the
+//! `DequantizeLinear`, `QLinearAdd`, `QLinearMul`, the quantized global average pool and `MlasFindMinMaxElement`,
+//! with their sizes, zero points and scales, run on every kernel the CPU has. Each kernel is held to the original's reference within the
 //! original's tolerance, and to the arithmetic of its own instructions exactly: the fixed-point sum of NEON, the
 //! `cvtps2dq` and the fused products of x86_64, the conversion of NEON that saturates. The requantization of a block,
 //! the quantized depthwise convolution and the step that turns `i8` weights into `u8` ones have no unit test in the
@@ -17,9 +18,9 @@
 use super::{
     DepthwiseParams, NhwcShape, PoolQuant, QLinearParams, QuantByte, QuantError, QuantInt, Requant,
     RequantScale, S8_TO_U8_ZERO_POINT, Window, add_fixed_point_parameters, conv_depthwise,
-    dequantize_linear, global_average_pool_nchw, global_average_pool_nhwc, qlinear_add,
-    qlinear_mul, quantize_linear, quantize_linear_int4, requantize_output, s8_weights_to_u8,
-    safe_padding_element_count,
+    dequantize_linear, find_min_max_element, global_average_pool_nchw, global_average_pool_nhwc,
+    qlinear_add, qlinear_mul, quantize_linear, quantize_linear_int4, requantize_output,
+    s8_weights_to_u8, safe_padding_element_count,
 };
 use crate::miri_sample::{runs, walk};
 use crate::platform::FloatKernel;
@@ -648,7 +649,7 @@ fn gavgpool_grid<T: QuantByte>(zero_points: &[i32]) {
     const STRIDE: [usize; 4] = [7, 8, 63, 256];
     const IMAGE: [usize; 3] = [7, 8, 64];
     for kernel in kernels() {
-        walk(MIRI_STRIDE * 12, |w| {
+        walk(MIRI_STRIDE * 24, |w| {
             for channel_last in [false, true] {
                 for &b in &BATCH {
                     for &xzp in zero_points {
@@ -808,7 +809,7 @@ fn depthwise_sums_exactly_with_every_sign_on_every_kernel() {
                 for outputs in [1, 3] {
                     for signs in [(false, false), (false, true), (true, false), (true, true)] {
                         case += 1;
-                        if runs(case, 29) {
+                        if runs(case, 59) {
                             depthwise_case(kernel, &mut g, (channels, kernel_size, outputs), signs);
                         }
                     }
@@ -916,4 +917,37 @@ fn every_routine_refuses_buffers_of_the_wrong_length() {
     let narrow = requantize_output(kernel, &[0; 4], 1, &mut [0_u8; 4], 2, &per_tensor, all);
     assert_eq!(narrow, Err(QuantError::Length));
     assert_eq!(requantize_output(kernel, &[0; 4], 2, &mut [0_u8; 4], 2, &per_tensor, all), Ok(()));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// MlasFindMinMaxElement (test_minmax.cpp).
+
+/// Under Miri, every this many lengths of the original's loop run.
+const MIRI_LENGTH_STRIDE: usize = 9;
+
+#[test]
+fn find_min_max_element_of_every_length_is_that_of_the_scalar_kernel() {
+    // The original draws each length's buffer from -10 to 10 and compares with `std::minmax_element` within 1e-6;
+    // the minimum and maximum of finite values are exact, so here every kernel gives the reference and the scalar
+    // kernel's pair bit for bit. A buffer of n elements runs the four-vector loop, the one-vector loop and the tail.
+    for n in (1..128).filter(|n| runs(n - 1, MIRI_LENGTH_STRIDE)) {
+        let mut rng = Lcg::new(n);
+        let input: Vec<f32> = (0..n).map(|_| rng.float(-10.0, 10.0)).collect();
+        let min_ref = input.iter().copied().fold(f32::MAX, f32::min);
+        let max_ref = input.iter().copied().fold(f32::MIN, f32::max);
+        let scalar = find_min_max_element(FloatKernel::scalar(), &input);
+        assert_eq!(scalar, (min_ref, max_ref), "scalar of {n}");
+        for kernel in kernels() {
+            let got = find_min_max_element(kernel, &input);
+            assert_eq!(got.0.to_bits(), scalar.0.to_bits(), "{} minimum of {n}", kernel.name());
+            assert_eq!(got.1.to_bits(), scalar.1.to_bits(), "{} maximum of {n}", kernel.name());
+        }
+    }
+}
+
+#[test]
+fn find_min_max_element_of_an_empty_buffer_is_the_starting_pair() {
+    for kernel in kernels() {
+        assert_eq!(find_min_max_element(kernel, &[]), (f32::MAX, f32::MIN), "{}", kernel.name());
+    }
 }
