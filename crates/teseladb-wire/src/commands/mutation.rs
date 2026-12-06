@@ -1281,6 +1281,19 @@ impl Bound {
         )
     }
 
+    /// Whether the write may go to its range again when the outcome of a send is unknown (a
+    /// forward or a leader that did not answer in time): an index build's backfill, which writes
+    /// the entries of its documents as they stand, and writes the same ones again. Any other write
+    /// goes again only with its statement's number (a retryable write).
+    pub fn sends_again_alike(&self) -> bool {
+        matches!(self.mutation, DocMutation::Backfill { .. })
+    }
+
+    /// [`Bound::sends_again_alike`] of an encoded write; `false` for bytes that are not one.
+    pub fn encoded_sends_again_alike(encoded: &[u8]) -> bool {
+        Bound::decode(encoded).is_ok_and(|b| b.sends_again_alike())
+    }
+
     /// Whether the write keeps secondary indexes, whose entries may be in another range.
     pub fn keeps_indexes(&self) -> bool {
         !self.rules().indexes.is_empty()

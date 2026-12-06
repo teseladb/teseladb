@@ -188,6 +188,19 @@ fn writes_retry_what_was_not_proposed() {
     assert_eq!(b.write(op(false)).unwrap_err().code.code, 89);
     let mut b = backend(vec![Err(RangeError::Timeout), written(&[8])], vec![]);
     assert_eq!(b.write(op(true)), Ok(vec![8]));
+    // An index build's backfill writes the same entries again: it goes again after a timeout,
+    // and after a range that stopped while it was proposed (026 T192, a unique `createIndexes`
+    // that answered 89 after a forward of 5 s).
+    let backfill = || {
+        let rules = teseladb_wire::commands::mutation::Rules::default();
+        let mutation = teseladb_wire::commands::mutation::DocMutation::Backfill { rules };
+        let bound = teseladb_wire::commands::mutation::Bound { mutation, keys: vec![vec![1]] };
+        WriteOp { mutation: bound.encode().unwrap(), ..op(false) }
+    };
+    for unknown in [RangeError::Timeout, RangeError::Unavailable] {
+        let mut b = backend(vec![Err(unknown), written(&[7])], vec![]);
+        assert_eq!(b.write(backfill()), Ok(vec![7]));
+    }
     let mut b = backend(vec![Err(RangeError::Mutation(MutationError("66\u{0}no".into())))], vec![]);
     assert_eq!(b.write(op(false)).unwrap_err().code.code, 66);
     let mut b = backend(vec![Ok(DataReply::Remote(RemoteReply::Rows(vec![])))], vec![]);
