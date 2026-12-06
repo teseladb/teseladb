@@ -23,6 +23,8 @@ use crate::optimize::tests::{Builder, ty};
 use crate::shape::infer_model;
 use crate::tensor::{DataType, Dim, SymbolicShape};
 
+mod layer_norm_built;
+
 /// The steps of the original's transformer manager in these tests.
 const STEPS: usize = 5;
 

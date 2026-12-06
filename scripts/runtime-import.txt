@@ -97,6 +97,7 @@ crates/teseladb-infer/src/optimize/extended/gelu_fusion.rs
 crates/teseladb-infer/src/optimize/extended/layer_norm_fusion.rs
 crates/teseladb-infer/src/optimize/extended/quick_gelu_fusion.rs
 crates/teseladb-infer/src/optimize/extended/tests.rs
+crates/teseladb-infer/src/optimize/extended/tests/layer_norm_built.rs
 crates/teseladb-infer/src/optimize/extended/utils.rs
 crates/teseladb-infer/src/optimize/graph_edit.rs
 crates/teseladb-infer/src/optimize/node_unit.rs
