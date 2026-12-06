@@ -255,7 +255,13 @@ fn check_rotary_caches(
 ) -> Result<usize, KernelError> {
     let cos_dims = cos_cache.shape().dims();
     let sin_dims = sin_cache.shape().dims();
-    if cos_dims.len() != 2 || sin_dims.len() != 2 {
+    if cos_dims != sin_dims {
+        return Err(invalid(format!(
+            "cos_cache and sin_cache must have the same shape. Got cos_cache shape {cos_dims:?} and sin_cache \
+             shape {sin_dims:?}."
+        )));
+    }
+    if cos_dims.len() != 2 {
         return Err(invalid("cos_cache and sin_cache must have 2 dimensions."));
     }
     if !head_size.is_multiple_of(16) {
@@ -267,17 +273,8 @@ fn check_rotary_caches(
     if cos_dims[0] < total_sequence_length {
         return Err(invalid("cos_cache dimension 0 shall not be less than total_sequence_length."));
     }
-    if sin_dims[0] < total_sequence_length {
-        return Err(invalid("sin_cache dimension 0 shall not be less than total_sequence_length."));
-    }
     if cos_dims[1] > (head_size / 16) * 8 || cos_dims[1] % 8 != 0 {
         return Err(invalid("cos_cache dimension 1 must be <= head_size / 2 and a multiple of 8."));
-    }
-    if sin_dims[1] > (head_size / 16) * 8 || sin_dims[1] % 8 != 0 {
-        return Err(invalid("sin_cache dimension 1 must be <= head_size / 2 and a multiple of 8."));
-    }
-    if cos_dims[1] != sin_dims[1] {
-        return Err(invalid("cos_cache and sin_cache dimension 1 must be the same."));
     }
     Ok(cos_dims[1] * 2)
 }
@@ -316,6 +313,32 @@ fn total_sequence_length(total_seqlen: &Tensor<'_>) -> Result<usize, KernelError
         return Err(invalid(format!("total_sequence_length must be positive, got {value}.")));
     }
     Ok(value as usize)
+}
+
+/// The original's check of a non-windowed cache: the total length is the past plus the new keys (a dynamic
+/// cache) or fits in the past buffer (a static cache), and never falls below the new keys.
+fn check_cache_layout(
+    total_sequence_length: usize,
+    past_sequence_length: usize,
+    kv_sequence_length: usize,
+) -> Result<(), KernelError> {
+    if total_sequence_length < kv_sequence_length {
+        return Err(invalid(format!(
+            "total_sequence_length must be at least kv_sequence_length for a non-sliding cache. Got \
+             {total_sequence_length} and {kv_sequence_length}."
+        )));
+    }
+    if total_sequence_length > past_sequence_length
+        && total_sequence_length - kv_sequence_length != past_sequence_length
+    {
+        return Err(invalid(format!(
+            "total_sequence_length must equal past_sequence_length + kv_sequence_length for a dynamic cache, or \
+             be no greater than past_sequence_length for a static cache. Got \
+             total_sequence_length={total_sequence_length}, past_sequence_length={past_sequence_length}, \
+             kv_sequence_length={kv_sequence_length}."
+        )));
+    }
+    Ok(())
 }
 
 /// The original's windowed-cache checks: the capacity of the cache.
@@ -424,6 +447,9 @@ pub(super) fn check_inputs(
 
     check_seqlens_k_shape(inputs.seqlens_k, batch_size)?;
     let total_sequence_length = total_sequence_length(inputs.total_seqlen)?;
+    if !attributes.sliding_window_cache {
+        check_cache_layout(total_sequence_length, past_sequence_length, sizes.kv_sequence_length)?;
+    }
     let mut present_sequence_length = total_sequence_length.max(past_sequence_length);
 
     let mut kv_cache_capacity = 0;
@@ -439,8 +465,8 @@ pub(super) fn check_inputs(
         (Some(cos_cache), Some(sin_cache)) => {
             rotary_dim =
                 check_rotary_caches(cos_cache, sin_cache, sizes.head_size, total_sequence_length)?;
-            // The positions derived from seqlens_k index the caches.
-            let max_seq = cos_cache.shape().dims()[0].min(sin_cache.shape().dims()[0]);
+            // The positions derived from seqlens_k index the caches, which have the same shape.
+            let max_seq = cos_cache.shape().dims()[0];
             let seqlens = inputs.seqlens_k.as_slice::<i32>().map_err(|e| invalid(e.to_string()))?;
             for (b, &k) in seqlens.iter().enumerate().take(batch_size) {
                 if k < 0 || k as usize >= max_seq {
