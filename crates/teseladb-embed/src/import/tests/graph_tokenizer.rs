@@ -67,7 +67,7 @@ fn the_importer_writes_the_whole_tokenizer_and_reads_it_back() {
     assert_eq!(settings.post.pair_template, "CLS A SEP B:1 SEP:1");
     assert_eq!(settings.post.max_tokens, 128);
     let added = model.tensor(TENSOR_ADDED_TOKENS).expect("the added tokens");
-    let converted = t.converted().tensors();
+    let converted = t.converted().unwrap().tensors();
     let original = converted.iter().find(|x| x.name == TENSOR_ADDED_TOKENS).unwrap();
     assert_eq!(added.bytes(), original.bytes);
 }

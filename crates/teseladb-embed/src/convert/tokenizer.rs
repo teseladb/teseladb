@@ -21,7 +21,8 @@ use std::fmt;
 use teseladb_json::Value;
 
 use crate::executor::{
-    TENSOR_ADDED_TOKENS, TENSOR_CHARSMAP, TENSOR_UNIGRAM_SCORES, TENSOR_VOCABULARY,
+    MAX_CHARS_PER_TOKEN, TENSOR_ADDED_TOKENS, TENSOR_CHARSMAP, TENSOR_UNIGRAM_SCORES,
+    TENSOR_VOCABULARY,
 };
 use crate::tokenizer::added::{
     AddedTokenEntry, AddedTokenError, AddedTokens, FLAG_LSTRIP, FLAG_NORMALIZED, FLAG_RSTRIP,
@@ -45,6 +46,9 @@ pub enum Cap {
     Capped,
     /// The plain tokenizer: no cap, the unknown token kept.
     None,
+    /// The tokenizer of a graph model: the unknown token kept and, for Unigram, the text cut in characters at the
+    /// model's maximum length times [`MAX_CHARS_PER_TOKEN`], which bounds its words.
+    Graph,
 }
 
 /// Why a `tokenizer.json` is not converted.
@@ -178,7 +182,12 @@ impl ConvertedTokenizer {
             "Unigram" => unigram(root, model)?,
             other => return Err(unsupported(format!("the model {other}"))),
         };
-        let keys: Vec<(&[u8], u32)> = entries.iter().map(|(p, i)| (p.as_bytes(), *i)).collect();
+        // An empty piece is a row no text reaches: the original never matches it, so the trie leaves it out.
+        let keys: Vec<(&[u8], u32)> = entries
+            .iter()
+            .filter(|(p, _)| !p.is_empty())
+            .map(|(p, i)| (p.as_bytes(), *i))
+            .collect();
         let vocabulary = build(&keys).map_err(TokenizerJsonError::Vocab)?;
         let added = added_tokens(root)?;
         let added_tokens = encode(&added);
@@ -197,6 +206,10 @@ impl ConvertedTokenizer {
                     .map_err(|_| TokenizerJsonError::TooLarge("the median piece"))?
             }
             Cap::None => 0,
+            Cap::Graph => match &kind {
+                Kind::Unigram { .. } => MAX_CHARS_PER_TOKEN as u32,
+                Kind::WordPiece { .. } => 0,
+            },
         };
         let common = Common { unknown_id, chars_per_token, drop_unknown: cap == Cap::Capped };
         // One score per piece, as the vocabulary is read.
@@ -400,7 +413,7 @@ fn wordpiece(root: &Value, model: &Value) -> Result<Converted, TokenizerJsonErro
 }
 
 /// The ids are 0 to the size, each once; the entries end sorted by id.
-fn check_ids(entries: &mut [(String, u32)]) -> Result<(), TokenizerJsonError> {
+pub(crate) fn check_ids(entries: &mut [(String, u32)]) -> Result<(), TokenizerJsonError> {
     entries.sort_by_key(|e| e.1);
     if entries.iter().enumerate().any(|(i, e)| e.1 as usize != i) {
         return Err(TokenizerJsonError::VocabularyIds);
@@ -410,23 +423,34 @@ fn check_ids(entries: &mut [(String, u32)]) -> Result<(), TokenizerJsonError> {
 
 fn unigram(root: &Value, model: &Value) -> Result<Converted, TokenizerJsonError> {
     only(model, "the Unigram model", &["type", "unk_id", "vocab", "byte_fallback"])?;
-    if field(model, "byte_fallback")?.as_bool() != Some(false) {
+    // Files written before the switch existed do not have it: they have no byte fallback.
+    if model.get("byte_fallback").is_some_and(|v| v.as_bool() != Some(false)) {
         return Err(unsupported("Unigram byte_fallback"));
     }
     let pre = field(root, "pre_tokenizer")?;
-    only(pre, "the Metaspace pre-tokenizer", &["type", "replacement", "prepend_scheme", "split"])?;
-    let metaspace = METASPACE.to_string();
-    if text(pre, "type")? != "Metaspace"
-        || text(pre, "replacement")? != metaspace
-        || text(pre, "prepend_scheme")? != "always"
-        || boolean(pre, "split")?
-    {
-        return Err(unsupported(
-            "a Unigram pre-tokenizer other than Metaspace ▁, always, no split",
-        ));
+    let words_first = whitespace_split_metaspace(pre)?;
+    if !words_first {
+        only(
+            pre,
+            "the Metaspace pre-tokenizer",
+            &["type", "replacement", "prepend_scheme", "split"],
+        )?;
+        let metaspace = METASPACE.to_string();
+        if text(pre, "type")? != "Metaspace"
+            || text(pre, "replacement")? != metaspace
+            || text(pre, "prepend_scheme")? != "always"
+            || boolean(pre, "split")?
+        {
+            return Err(unsupported(
+                "a Unigram pre-tokenizer other than Metaspace ▁, always, no split",
+            ));
+        }
     }
     let (charsmap, spaced_ascii, collapse_whitespace) =
         metaspace_normalizer(field(root, "normalizer")?)?;
+    // Splitting on white space before Metaspace drops every white space and marks each word: the folding of white
+    // space with its strip gives the same pieces.
+    let collapse_whitespace = collapse_whitespace || words_first;
     let vocab = field(model, "vocab")?.as_array().ok_or(TokenizerJsonError::Field("vocab"))?;
     let mut entries = Vec::with_capacity(vocab.len());
     let mut scores = Vec::with_capacity(vocab.len() * 8);
@@ -448,6 +472,40 @@ fn unigram(root: &Value, model: &Value) -> Result<Converted, TokenizerJsonError>
     }
     let kind = Kind::Unigram { scores, charsmap, spaced_ascii, collapse_whitespace };
     Ok((entries, unknown_id, kind))
+}
+
+/// Whether the pre-tokenizer is a split on white space followed by Metaspace with `▁` that marks every word: the
+/// sequence of the multilingual cross encoder's tokenizer.
+fn whitespace_split_metaspace(pre: &Value) -> Result<bool, TokenizerJsonError> {
+    if text(pre, "type")? != "Sequence" {
+        return Ok(false);
+    }
+    let list = field(pre, "pretokenizers")?
+        .as_array()
+        .ok_or(TokenizerJsonError::Field("pretokenizers"))?;
+    let [split, meta] = list else {
+        return Err(unsupported("a Unigram sequence of pre-tokenizers other than two"));
+    };
+    if text(split, "type")? != "WhitespaceSplit" || text(meta, "type")? != "Metaspace" {
+        return Err(unsupported("a Unigram sequence other than WhitespaceSplit and Metaspace"));
+    }
+    only(
+        meta,
+        "the Metaspace pre-tokenizer",
+        &["type", "replacement", "add_prefix_space", "prepend_scheme", "split"],
+    )?;
+    let marks_words =
+        match (meta.get("prepend_scheme").and_then(Value::as_str), meta.get("add_prefix_space")) {
+            (Some(scheme), _) => scheme == "always",
+            (None, Some(v)) => v.as_bool() == Some(true),
+            (None, None) => false,
+        };
+    if text(meta, "replacement")? != METASPACE.to_string() || !marks_words {
+        return Err(unsupported(
+            "a Metaspace after WhitespaceSplit other than ▁ before every word",
+        ));
+    }
+    Ok(true)
 }
 
 /// The normalizer of a Unigram model flattened into its steps, read into the character map, the ASCII characters
@@ -516,7 +574,7 @@ fn flatten<'v>(n: &'v Value, out: &mut Vec<&'v Value>) -> Result<(), TokenizerJs
     Ok(())
 }
 
-fn added_tokens(root: &Value) -> Result<Vec<AddedTokenEntry<'_>>, TokenizerJsonError> {
+pub(crate) fn added_tokens(root: &Value) -> Result<Vec<AddedTokenEntry<'_>>, TokenizerJsonError> {
     let list =
         field(root, "added_tokens")?.as_array().ok_or(TokenizerJsonError::Field("added_tokens"))?;
     let mut out = Vec::with_capacity(list.len());

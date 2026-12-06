@@ -17,13 +17,18 @@
 use teseladb_json::Value;
 
 use super::ImportTokenizer;
+use crate::convert::bpe::ConvertedBpe;
 use crate::convert::tokenizer::{Cap, ConvertedTokenizer, TokenizerJsonError};
-use crate::executor::{PADDING_RIGHT, TENSOR_VOCABULARY};
-use crate::tokenizer::IMPLEMENTED;
+use crate::executor::{
+    PADDING_RIGHT, TENSOR_ADDED_TOKENS, TENSOR_CHARSMAP, TENSOR_UNIGRAM_SCORES, TENSOR_VOCABULARY,
+};
+use crate::tokenizer::added::AddedTokens;
+use crate::tokenizer::bpe::Merges;
+use crate::tokenizer::graph::{GraphScratch, GraphTokenizer, TokenizerTensors};
 use crate::tokenizer::graph_settings::{
     GraphTokenizerSettings, ModelSettings, PairTemplate, PostSettings, TemplateItem, TemplatePart,
 };
-use crate::tokenizer::stream::Scratch;
+use crate::tokenizer::{BPE_VERSION, IMPLEMENTED};
 use crate::weights::descriptor::TokenizerKind;
 use crate::weights::model_writer::TensorData;
 
@@ -36,10 +41,19 @@ const SEQUENCE_A: &str = "A";
 /// The second sequence of a pair in a template.
 const SEQUENCE_B: &str = "B";
 
+/// The algorithm's part of a tokenizer to import.
+#[derive(Debug, Clone, PartialEq)]
+enum Converted {
+    /// WordPiece or Unigram, as a static model's.
+    Static(ConvertedTokenizer),
+    /// BPE, with its merges read.
+    Bpe(ConvertedBpe, Merges),
+}
+
 /// The tokenizer of a model to import.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TokenizerConfig {
-    converted: ConvertedTokenizer,
+    converted: Converted,
     prefix: Vec<u32>,
     suffix: Vec<u32>,
     padding: u32,
@@ -74,7 +88,15 @@ impl TokenizerConfig {
         let root = teseladb_json::parse(json).map_err(TokenizerJsonError::Json)?;
         let max_tokens = truncation(field(&root, "truncation")?)?;
         let padding = padding(field(&root, "padding")?)?;
-        let converted = ConvertedTokenizer::from_parts(&root, cap)?;
+        let converted = match text(field(&root, "model")?, "type")? {
+            "BPE" => {
+                let bpe = ConvertedBpe::from_parts(&root)?;
+                let merges = Merges::from_bytes(bpe.merges(), bpe.pieces())
+                    .map_err(|e| unsupported(e.to_string()))?;
+                Converted::Bpe(bpe, merges)
+            }
+            _ => Converted::Static(ConvertedTokenizer::from_parts(&root, cap)?),
+        };
         let post = field(&root, "post_processor")?;
         let (prefix, suffix) = special_tokens(post)?;
         for side in [&prefix, &suffix] {
@@ -98,14 +120,39 @@ impl TokenizerConfig {
         let config =
             TokenizerConfig { converted, prefix, suffix, padding, pair_template, max_tokens };
         // The tokenizer builds once here, so that encoding never fails.
-        config.converted.tokenizer(config.converted.settings().limits(1))?;
+        config.tokenizer(u32::MAX)?;
         Ok(config)
     }
 
-    /// The converted normalizer, pre-tokenizer, model and added tokens.
+    /// The converted normalizer, pre-tokenizer, model and added tokens of a WordPiece or Unigram tokenizer.
     #[must_use]
-    pub fn converted(&self) -> &ConvertedTokenizer {
-        &self.converted
+    pub fn converted(&self) -> Option<&ConvertedTokenizer> {
+        match &self.converted {
+            Converted::Static(c) => Some(c),
+            Converted::Bpe(..) => None,
+        }
+    }
+
+    /// The tokenizer a graph model with these tensors and settings runs, for a model of `max_tokens` tokens.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenizerJsonError::Unsupported`] with the reason it does not build.
+    pub fn tokenizer(&self, max_tokens: u32) -> Result<GraphTokenizer<'_>, TokenizerJsonError> {
+        let tensors = self.tensors();
+        let find = |name: &str| tensors.iter().find(|t| t.name == name).map(|t| t.bytes);
+        let view = TokenizerTensors {
+            vocabulary: self.vocabulary(),
+            added_tokens: find(TENSOR_ADDED_TOKENS).unwrap_or_default(),
+            unigram_scores: find(TENSOR_UNIGRAM_SCORES),
+            charsmap: find(TENSOR_CHARSMAP),
+            merges: match &self.converted {
+                Converted::Bpe(_, merges) => Some(merges),
+                Converted::Static(_) => None,
+            },
+        };
+        GraphTokenizer::new(&self.settings(), max_tokens, view)
+            .map_err(|e| unsupported(e.to_string()))
     }
 
     /// The special tokens the post-processor puts before and after a text.
@@ -225,7 +272,7 @@ fn padding(v: &Value) -> Result<Option<u32>, TokenizerJsonError> {
 }
 
 /// The added token that pads a batch when the file has no padding.
-fn padding_token(converted: &ConvertedTokenizer) -> Result<u32, TokenizerJsonError> {
+fn padding_token(converted: &Converted) -> Result<u32, TokenizerJsonError> {
     let added = converted.added_tokens()?;
     PADDING_TOKENS
         .iter()
@@ -296,13 +343,44 @@ fn template(v: &Value) -> Result<(Vec<u32>, Vec<u32>), TokenizerJsonError> {
     Ok((prefix, suffix))
 }
 
+impl Converted {
+    fn pieces(&self) -> usize {
+        match self {
+            Converted::Static(c) => c.pieces(),
+            Converted::Bpe(b, _) => b.pieces(),
+        }
+    }
+
+    fn vocabulary(&self) -> &[u8] {
+        match self {
+            Converted::Static(c) => c.vocabulary(),
+            Converted::Bpe(b, _) => b.vocabulary(),
+        }
+    }
+
+    fn added_tokens(&self) -> Result<AddedTokens<'_>, TokenizerJsonError> {
+        match self {
+            Converted::Static(c) => c.added_tokens(),
+            Converted::Bpe(b, _) => {
+                AddedTokens::from_bytes(b.added_tokens()).map_err(TokenizerJsonError::AddedTokens)
+            }
+        }
+    }
+}
+
 impl ImportTokenizer for TokenizerConfig {
     fn kind(&self) -> TokenizerKind {
-        self.converted.settings().kind()
+        match &self.converted {
+            Converted::Static(c) => c.settings().kind(),
+            Converted::Bpe(..) => TokenizerKind::Bpe,
+        }
     }
 
     fn version(&self) -> u32 {
         let kind = self.kind();
+        if kind == TokenizerKind::Bpe {
+            return BPE_VERSION;
+        }
         IMPLEMENTED.iter().find(|(k, _)| *k == kind).map_or(0, |(_, version)| *version)
     }
 
@@ -319,21 +397,22 @@ impl ImportTokenizer for TokenizerConfig {
     }
 
     fn encode(&self, text: &str, max_tokens: usize) -> Vec<u32> {
-        let room = max_tokens.saturating_sub(self.prefix.len() + self.suffix.len());
-        let limits = self.converted.settings().limits(u32::try_from(room).unwrap_or(u32::MAX));
-        let mut ids = self.prefix.clone();
-        // Built once in `from_json` with the same parts: only the caps differ.
-        if let Ok(tokenizer) = self.converted.tokenizer(limits) {
-            tokenizer.encode(text, &mut Scratch::new(), &mut ids);
+        let mut ids = Vec::new();
+        // Built once in `from_json` with the same parts: only the maximum length differs.
+        if let Ok(tokenizer) = self.tokenizer(u32::try_from(max_tokens).unwrap_or(u32::MAX)) {
+            tokenizer.encode(text, &mut GraphScratch::new(), &mut ids);
         }
-        ids.extend_from_slice(&self.suffix);
         ids.truncate(max_tokens);
         ids
     }
 
     fn settings(&self) -> GraphTokenizerSettings<'_> {
+        let model = match &self.converted {
+            Converted::Static(c) => ModelSettings::Static(c.settings()),
+            Converted::Bpe(b, _) => ModelSettings::Bpe(b.settings()),
+        };
         GraphTokenizerSettings {
-            model: ModelSettings::Static(self.converted.settings()),
+            model,
             post: PostSettings {
                 cls_id: self.prefix.first().copied(),
                 sep_id: self.suffix.first().copied(),
@@ -346,8 +425,13 @@ impl ImportTokenizer for TokenizerConfig {
     }
 
     fn tensors(&self) -> Vec<TensorData<'_>> {
-        let mut out = self.converted.tensors();
-        out.retain(|t| t.name != TENSOR_VOCABULARY);
-        out
+        match &self.converted {
+            Converted::Static(c) => {
+                let mut out = c.tensors();
+                out.retain(|t| t.name != TENSOR_VOCABULARY);
+                out
+            }
+            Converted::Bpe(b, _) => b.tensors(),
+        }
     }
 }

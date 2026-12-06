@@ -108,7 +108,7 @@ fn reads_a_wordpiece_tokenizer_with_its_special_tokens() {
     assert_eq!(t.padding_token(), 0);
     assert_eq!(t.special_tokens(), (&[2u32][..], &[3u32][..]));
     assert!(!t.vocabulary().is_empty());
-    assert_eq!(t.vocabulary(), t.converted().vocabulary());
+    assert_eq!(t.vocabulary(), t.converted().unwrap().vocabulary());
     assert_eq!(t.encode("Hola mundos", 512), [2, 4, 5, 6, 3]);
     // An added token in the text is found as it is.
     assert_eq!(t.encode("[CLS]hola", 512), [2, 2, 4, 3]);
@@ -227,6 +227,52 @@ fn a_unigram_tokenizer_needs_the_cut_of_its_reference() {
     // Without a cut in characters its words would have no bound.
     let error = TokenizerConfig::from_json(json.as_bytes(), Cap::None).unwrap_err();
     assert!(error.to_string().contains("Unigram"), "{error}");
+}
+
+#[test]
+fn a_graph_model_takes_a_unigram_tokenizer_that_splits_words_before_metaspace() {
+    let json = unigram_json().replace(
+        r#"{"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": false}"#,
+        r#"{"type": "Sequence", "pretokenizers": [{"type": "WhitespaceSplit"},
+            {"type": "Metaspace", "replacement": "▁", "add_prefix_space": true}]}"#,
+    );
+    let t = TokenizerConfig::from_json(json.as_bytes(), Cap::Graph).unwrap();
+    assert_eq!(t.kind(), TokenizerKind::Unigram);
+    assert_eq!(t.encode("  hola\thola ", 512), [2, 2]);
+}
+
+/// A byte-level BPE `tokenizer.json`: four pieces, one merge and the padding token.
+const BPE_JSON: &str = r#"{"version": "1.0", "truncation": null,
+    "padding": {"strategy": "BatchLongest", "direction": "Right", "pad_to_multiple_of": null, "pad_id": 3,
+        "pad_type_id": 0, "pad_token": "Ġ"},
+    "added_tokens": [{"id": 4, "content": "<s>", "single_word": false, "lstrip": false, "rstrip": false,
+        "normalized": false, "special": true}],
+    "normalizer": null,
+    "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+    "post_processor": {"type": "TemplateProcessing",
+        "single": [{"SpecialToken": {"id": "<s>", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}],
+        "pair": [{"SpecialToken": {"id": "<s>", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}},
+            {"Sequence": {"id": "B", "type_id": 1}}],
+        "special_tokens": {"<s>": {"id": "<s>", "ids": [4], "tokens": ["<s>"]}}},
+    "decoder": null,
+    "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null,
+        "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false, "ignore_merges": true,
+        "vocab": {"a": 0, "b": 1, "ab": 2, "Ġ": 3}, "merges": [["a", "b"]]}}"#;
+
+#[test]
+fn a_graph_model_takes_a_byte_level_bpe_tokenizer() {
+    let t = TokenizerConfig::from_json(BPE_JSON.as_bytes(), Cap::Graph).unwrap();
+    assert_eq!(t.kind(), TokenizerKind::Bpe);
+    assert_eq!(t.vocabulary_size(), 5);
+    assert_eq!(t.padding_token(), 3);
+    assert_eq!(t.special_tokens(), (&[4u32][..], &[][..]));
+    // The space is the byte-level «Ġ»; the pair merges into «ab».
+    assert_eq!(t.encode("ab ab", 512), [4, 2, 3, 2]);
+    // A static model does not run BPE.
+    let static_bpe =
+        crate::import::StaticSources { weights: &[], config: None, tokenizer: BPE_JSON.as_bytes() };
+    let error = crate::import::import_static(&static_bpe, &options(Kind::Embedding)).unwrap_err();
+    assert!(error.to_string().contains("BPE"), "{error}");
 }
 
 #[test]
