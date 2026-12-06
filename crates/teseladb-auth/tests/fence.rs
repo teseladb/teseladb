@@ -383,6 +383,30 @@ fn a_node_whose_copy_moved_asks_again_once_its_request_is_answered() {
     assert!(d.tick(&mut host, 2, ASK_EVERY + 4 * MS, &|_| 5).is_empty());
 }
 
+/// The leader holds one request of each node: a request the next one replaced is never answered,
+/// and the node does not wait for it. Once its last request is answered, a copy that moved asks
+/// again at once (seen on 06-12-2026: every `createIndexes` of a cluster took 0.6, 1.1 or 1.6 s,
+/// each change of the indexes waiting for the next period of requests).
+#[test]
+fn a_request_the_next_one_replaced_holds_back_no_request_ahead_of_the_period() {
+    let mut d = LeaseDriver::new(ASK_EVERY);
+    let at =
+        |applied| Some(Group0View { term: 1, leads: false, leader: 1, commit: applied, applied });
+    let mut host = FakeHost { view: at(4), ..FakeHost::default() };
+    let out = d.tick(&mut host, 2, ASK_EVERY, &same);
+    let [FenceMsg::Ask { applied: 4, .. }] = out[..] else { panic!("{out:?}") };
+    // The copy moves while that request is unanswered, and the period's request replaces it.
+    host.view = at(5);
+    assert!(d.tick(&mut host, 2, ASK_EVERY + MS, &same).is_empty());
+    let out = d.tick(&mut host, 2, 2 * ASK_EVERY, &same);
+    let [FenceMsg::Ask { seq: last, applied: 5, .. }] = out[..] else { panic!("{out:?}") };
+    d.on_grant(last, 5, 5, 5);
+    // A change of Group 0 is applied: the node acknowledges it now, not one period later.
+    host.view = at(6);
+    let out = d.tick(&mut host, 2, 2 * ASK_EVERY + 2 * MS, &same);
+    let [FenceMsg::Ask { applied: 6, .. }] = out[..] else { panic!("{out:?}") };
+}
+
 /// The leader grants nothing, to itself or to others, until a majority acknowledges a round sent
 /// after each request, and it takes over only once its copy holds every committed entry (D-073).
 #[test]
