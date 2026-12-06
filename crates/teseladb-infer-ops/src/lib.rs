@@ -54,5 +54,6 @@ pub fn cpu_kernels() -> Result<KernelRegistry, KernelRegistryError> {
     llm::register(&mut registry)?;
     contrib::register(&mut registry)?;
     quantization::register(&mut registry)?;
+    teseladb_infer::exec::controlflow::register(&mut registry)?;
     Ok(registry)
 }

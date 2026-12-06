@@ -36,6 +36,8 @@ use crate::plan::memory_plan::PlanCache;
 use crate::plan::prepare::prepare;
 use crate::tensor::{DataType, Dim, JobMemory, SymbolicShape, Tensor, TensorError, TensorShape};
 
+/// The last opset the test models import.
+const LAST_TEST_OPSET: i64 = 17;
 /// Memory of a thread that holds every test job.
 const THREAD_MEMORY: usize = 1 << 20;
 /// The `to` of a Cast to `f32` and to `i64`.
@@ -252,7 +254,9 @@ fn registry() -> KernelRegistry {
         ("Split", create_split),
     ];
     for (op, create) in defs {
-        r.register(KernelDef::builder(op).since_version(1).build(), create).expect("registered");
+        // Every schema version of the operator up to the last opset of the tests.
+        r.register(KernelDef::builder(op).since_versions(1, LAST_TEST_OPSET).build(), create)
+            .expect("registered");
     }
     register(&mut r).expect("the control flow kernels are registered");
     r
@@ -555,13 +559,15 @@ fn if_subgraph(then_branch: bool, options: IfOptions, opset: i64) -> Graph {
     b.graph()
 }
 
-/// Split of `split_input`, an Identity of `if_graph_input_0`, and the If on `if_cond`.
+/// Split of `split_input`, an Identity of `if_graph_input_0`, and the If on `if_cond`. With a symbolic dimension in the
+/// main graph, `split_input` names its own: the executor holds one size per name (the original only warns).
 fn if_model(options: IfOptions, opset: i64) -> Model {
     let main_dims = |d: usize| {
         if !options.include_dim_values_in_main_graph {
             None
         } else if options.symbolic_dim_value_in_main_graph {
-            Some(vec![Dim::Param("symbolic".into())])
+            let name = if d == 1 { "symbolic" } else { "symbolic_split" };
+            Some(vec![Dim::Param(name.into())])
         } else {
             fixed(&[d])
         }
@@ -982,7 +988,8 @@ fn loop_zero_iterations() {
 /// An `M` of two elements is refused as the original's `LoopImpl::Initialize` refuses it.
 #[test]
 fn loop_max_trip_count_that_is_not_a_scalar_is_refused() {
-    let model = loop_model(loop_subgraph(LoopOptions::default()), &LOOP_INPUTS, &LOOP_OUTPUTS, 8, false);
+    let model =
+        loop_model(loop_subgraph(LoopOptions::default()), &LOOP_INPUTS, &LOOP_OUTPUTS, 8, false);
     let inputs = [
         input_i64(&[2], &[5, 5]),
         input_bool(&[1], &[true]),
@@ -991,7 +998,12 @@ fn loop_max_trip_count_that_is_not_a_scalar_is_refused() {
         input_f32(&[1], &[OUTER_NODE_ADD_VALUE_LOOP]),
     ];
     let weights = [weight_f32("max_value_out", &[1], &[SUM_MAX])];
-    expect_failure(model, &weights, &inputs, "'Loop' input 'M' should be a scalar tensor. Got shape of {2}");
+    expect_failure(
+        model,
+        &weights,
+        &inputs,
+        "'Loop' input 'M' should be a scalar tensor. Got shape of {2}",
+    );
 }
 
 /// The body forwards its `cond` and outer `outer_scope_0`: it never ends by itself.

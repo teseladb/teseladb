@@ -175,3 +175,8 @@ DequantizeLinear
 MatMulInteger
 QLinearConv
 QLinearMatMul
+
+# Control flow (exec/controlflow, T278).
+If
+Loop
+Scan

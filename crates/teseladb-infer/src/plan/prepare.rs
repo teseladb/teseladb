@@ -98,6 +98,12 @@ pub struct PreparedGraph {
 }
 
 impl PreparedGraph {
+    /// The prepared graph as a [`PreparedGraphRef`], the form its subgraphs have.
+    #[must_use]
+    pub fn view(&self) -> PreparedGraphRef<'_> {
+        PreparedGraphRef { kernels: &self.kernels }
+    }
+
     /// The kernel of node `index`.
     #[must_use]
     pub fn kernel(&self, index: usize) -> Option<&dyn OpKernel> {

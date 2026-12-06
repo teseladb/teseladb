@@ -3,6 +3,10 @@
 # and has its row in import/runtime-files.tsv of the specification; scripts/check-runtime-import.sh checks both.
 crates/teseladb-infer/src/exec/arena.rs
 crates/teseladb-infer/src/exec/arena_tests.rs
+crates/teseladb-infer/src/exec/controlflow/if_op.rs
+crates/teseladb-infer/src/exec/controlflow/loop_op.rs
+crates/teseladb-infer/src/exec/controlflow/mod.rs
+crates/teseladb-infer/src/exec/controlflow/scan.rs
 crates/teseladb-infer/src/exec/controlflow/tests.rs
 crates/teseladb-infer/src/exec/executor.rs
 crates/teseladb-infer/src/exec/frame.rs
