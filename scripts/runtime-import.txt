@@ -85,6 +85,10 @@ crates/teseladb-infer/src/plan/prepack.rs
 crates/teseladb-infer/src/plan/prepare.rs
 crates/teseladb-infer/src/plan/sequence.rs
 crates/teseladb-infer/src/plan/memory_plan.rs
+crates/teseladb-infer/src/optimize/graph_edit.rs
+crates/teseladb-infer/src/optimize/node_unit.rs
+crates/teseladb-infer/src/optimize/rule.rs
+crates/teseladb-infer/src/optimize/selector_action.rs
 crates/teseladb-infer/src/optimize/tests.rs
 crates/teseladb-infer/src/tensor/dtype.rs
 crates/teseladb-infer/src/tensor/shape.rs

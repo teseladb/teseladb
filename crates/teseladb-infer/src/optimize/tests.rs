@@ -7,7 +7,9 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::rc::Rc;
 
+use super::OptimizeError;
 use super::graph_edit::{Editor, is_scalar};
 use super::node_unit::{NodeGroup, NodeUnit, NodeUnitType, is_qdq_pair_supported};
 use super::rule::{
@@ -15,13 +17,14 @@ use super::rule::{
     apply_transformers,
 };
 use super::selector_action::{
-    ArgType, MergeIntoTargetFixed, Merge, NodeLocation, NodeSelector, NodeType, NodesToOptimize,
+    ArgType, Merge, MergeIntoTargetFixed, NodeLocation, NodeSelector, NodeType, NodesToOptimize,
     RemoveNodes, Replace, ReplaceWithNewFixed, SelectorActionRegistry, SelectorActionTransformer,
     move_all, move_and_append, move_to_slot,
 };
-use super::OptimizeError;
 use crate::model::check::{GraphLimits, check_model};
-use crate::model::{AttrValue, Attribute, Graph, Initializer, Model, Node, Value, ValueType, Weight};
+use crate::model::{
+    AttrValue, Attribute, Graph, Initializer, Model, Node, Value, ValueType, Weight,
+};
 use crate::tensor::{DataType, Dim, SymbolicShape};
 
 /// Builds a graph by hand, as the original's tests build theirs with `Graph::AddNode`.
@@ -128,7 +131,8 @@ fn float1() -> ValueType {
 /// The graph passes the check of structure of the load.
 fn assert_checks(graph: &Graph, weights: &[Weight<'_>]) {
     let model = Model { opsets: Vec::new(), graph: graph.clone(), functions: Vec::new() };
-    check_model(&model, weights.len(), &GraphLimits::default()).expect("the graph passes its checks");
+    check_model(&model, weights.len(), &GraphLimits::default())
+        .expect("the graph passes its checks");
 }
 
 fn name_of(graph: &Graph, id: Option<u32>) -> &str {
@@ -141,7 +145,11 @@ fn node_named<'g>(graph: &'g Graph, name: &str) -> &'g Node {
 
 // The subgraph of the original's node removal tests: a local constant added to the outer scope value `outer_scope_0`,
 // and, one level up, a Cast of the sum feeding a nested If with two such subgraphs.
-fn removal_subgraph(new_output_name: &str, second_level: bool, nested_new_output_name: &str) -> Graph {
+fn removal_subgraph(
+    new_output_name: &str,
+    second_level: bool,
+    nested_new_output_name: &str,
+) -> Graph {
     let suffix = if second_level { ".top" } else { ".bottom" };
     let constant = if new_output_name.is_empty() {
         format!("constant_in_0{suffix}")
@@ -270,7 +278,10 @@ fn multi_edge_removal_nodes() {
     for i in [3, 4] {
         let node = editor.node(i).expect("the node");
         assert_eq!(node.inputs.len(), 1);
-        assert_eq!(editor.value(node.inputs[0].expect("an input")).expect("a value").name, "id_0_out");
+        assert_eq!(
+            editor.value(node.inputs[0].expect("an input")).expect("a value").name,
+            "id_0_out"
+        );
     }
 
     assert!(editor.remove_node_and_merge(0));
@@ -369,7 +380,13 @@ fn add_initializer_takes_a_free_name_and_a_new_tensor() {
     b.output("y");
     let mut weights = b.weights.clone();
     let mut editor = Editor::new(b.graph);
-    let v = editor.add_initializer(&mut weights, "w", DataType::F32, vec![1], 3f32.to_le_bytes().to_vec());
+    let v = editor.add_initializer(
+        &mut weights,
+        "w",
+        DataType::F32,
+        vec![1],
+        3f32.to_le_bytes().to_vec(),
+    );
     assert_ne!(editor.value(v).expect("a value").name, "w");
     assert_eq!(weights.len(), 2);
     editor.replace_node_input(0, 1, v);
@@ -460,12 +477,12 @@ fn scalars() {
 struct DummyRewriteRule {
     name: &'static str,
     targets: &'static [&'static str],
-    invoked: Cell<usize>,
+    invoked: Rc<Cell<usize>>,
 }
 
 impl DummyRewriteRule {
     fn new(name: &'static str, targets: &'static [&'static str]) -> DummyRewriteRule {
-        DummyRewriteRule { name, targets, invoked: Cell::new(0) }
+        DummyRewriteRule { name, targets, invoked: Rc::new(Cell::new(0)) }
     }
 }
 
@@ -551,34 +568,15 @@ fn rule_for_an_operator_runs_only_on_its_nodes() {
     let b = identity_chain();
     let rule = DummyRewriteRule::new("OnNeg", &["Neg"]);
     let any = DummyRewriteRule::new("OnAny", &[]);
+    let (rule_count, any_count) = (Rc::clone(&rule.invoked), Rc::clone(&any.invoked));
     let mut editor = Editor::new(b.graph);
     let mut weights = b.weights;
-    struct Borrowed<'r>(&'r DummyRewriteRule);
-    impl RewriteRule for Borrowed<'_> {
-        fn name(&self) -> &str {
-            self.0.name()
-        }
-        fn target_op_types(&self) -> &[&str] {
-            self.0.target_op_types()
-        }
-        fn satisfy_condition(&self, g: &Editor, w: &[Weight<'_>], n: usize) -> bool {
-            self.0.satisfy_condition(g, w, n)
-        }
-        fn apply(
-            &self,
-            g: &mut Editor,
-            w: &mut Vec<Weight<'_>>,
-            n: usize,
-        ) -> Result<RuleEffect, OptimizeError> {
-            self.0.apply(g, w, n)
-        }
-    }
     let mut transformer = RuleBasedTransformer::new("t");
-    transformer.register(Box::new(Borrowed(&rule)));
-    transformer.register(Box::new(Borrowed(&any)));
+    transformer.register(Box::new(rule));
+    transformer.register(Box::new(any));
     transformer.apply_impl(&mut editor, &mut weights, 0).expect("applies");
-    assert_eq!(rule.invoked.get(), 1);
-    assert_eq!(any.invoked.get(), 4);
+    assert_eq!(rule_count.get(), 1);
+    assert_eq!(any_count.get(), 4);
 }
 
 #[test]
@@ -697,7 +695,10 @@ fn node_unit_of_a_qdq_group() {
     assert_eq!(editor.value(input.value.expect("a value")).expect("a value").name, "x");
     let quant = input.quant_param.as_ref().expect("quantized");
     assert_eq!(editor.value(quant.scale).expect("a value").name, "scale");
-    assert_eq!(quant.zero_point.map(|z| editor.value(z).expect("a value").name.clone()), Some("zp".into()));
+    assert_eq!(
+        quant.zero_point.map(|z| editor.value(z).expect("a value").name.clone()),
+        Some("zp".into())
+    );
     let output = &unit.outputs()[0];
     assert_eq!(editor.value(output.value.expect("a value")).expect("a value").name, "y");
     assert_eq!(unit.all_nodes(), vec![0, 1, 2]);
@@ -730,7 +731,8 @@ impl NodeSelector for DqReluQ {
         let dq = graph.input_node(node, 0)?;
         let consumers = graph.output_edges(node);
         let q = consumers.first()?.dst;
-        (graph.node(dq)?.op_type == "DequantizeLinear" && graph.node(q)?.op_type == "QuantizeLinear")
+        (graph.node(dq)?.op_type == "DequantizeLinear"
+            && graph.node(q)?.op_type == "QuantizeLinear")
             .then(|| NodesToOptimize::new(&[Some(dq)], node, &[Some(q)], None, None))
     }
 }
@@ -752,7 +754,11 @@ fn replace_with_new_takes_the_values_of_the_selected_nodes() {
         move_and_append(output_location(0), ArgType::Input, 2, ArgType::Input, false, false),
         move_all(output_location(0), ArgType::Output, false),
     ];
-    let action = Replace(ReplaceWithNewFixed::new(teseladb_names::ONNX_DOMAIN_CONTRIB, "QLinearRelu", moves));
+    let action = Replace(ReplaceWithNewFixed::new(
+        teseladb_names::ONNX_DOMAIN_CONTRIB,
+        "QLinearRelu",
+        moves,
+    ));
     let mut registry = SelectorActionRegistry::default();
     registry.register("relu", &[("Relu", "", &[])], Box::new(DqReluQ), Box::new(action));
     assert!(registry.look_up("relu").is_some());
@@ -784,7 +790,8 @@ fn merge_into_target_keeps_the_target_and_a_node_read_outside() {
         ArgType::Output,
         0,
     )]));
-    super::selector_action::Action::run(&action, &mut editor, &mut weights, &selected).expect("runs");
+    super::selector_action::Action::run(&action, &mut editor, &mut weights, &selected)
+        .expect("runs");
     assert!(editor.node(0).is_some());
     assert!(editor.node(1).is_some());
     assert!(editor.node(2).is_none());
@@ -800,7 +807,8 @@ fn remove_nodes_keeps_a_node_with_readers_outside_the_selection() {
     let mut editor = Editor::new(b.graph);
     let selected = NodesToOptimize::new(&[Some(0)], 1, &[], None, None);
     let action = RemoveNodes { preserve_target: false };
-    super::selector_action::Action::run(&action, &mut editor, &mut weights, &selected).expect("runs");
+    super::selector_action::Action::run(&action, &mut editor, &mut weights, &selected)
+        .expect("runs");
     // The Relu has readers outside the selection too (the Q node), so both stay.
     assert!(editor.node(0).is_some());
     assert!(editor.node(1).is_some());
