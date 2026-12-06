@@ -1,0 +1,672 @@
+//! `embed` workload (026 T113, FR-110, SC-003): the ranges of `multirange` split and merge, change
+//! leaders, restart and lose the network while writers put, change and delete documents of a
+//! collection with two search indexes of level 2 (`autoEmbed` over one field), an embedding leader
+//! proposes the derived writes of every committed version and searchers search the indexes with
+//! text at a mark.
+//!
+//! - The ranges open with a catalog of the indexes ([`Catalog`]), as the server's do: each version
+//!   of a document of the collection waits on every replica for its derived write.
+//! - The embedding leader plays the node that leads each range (`embed_leader` of the server): it
+//!   takes the versions the leader's replica waits for, reads each one's text at its version,
+//!   embeds it with the index's model and proposes its orders (`RangeHost::archive`).
+//! - A search takes a leader's mark, waits until the embedding mark of every range reaches it,
+//!   reads each document's version at the mark and its stored passages at the range's leader, and
+//!   answers the exact top-k by cosine.
+//!
+//! The `embed` checker ([`crate::checkers::embed`]) looks at every replica now and then and at the
+//! end, and at the end checks each search against the versions the writers committed.
+
+mod read;
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+use teseladb_embed::derived::{DerivedWrite, Header, Passage, Reason, cut_version, digest};
+use teseladb_embed::static_model::kernels::RowSums;
+use teseladb_hlc::Hlc;
+use teseladb_raftlog::Completions;
+use teseladb_range::ack::{W, WriteConcern};
+use teseladb_range::command::{Command, DedupKey, Put};
+use teseladb_range::host::{Mutation, MutationError, RangeError, Reply, ReqId, WriteReq};
+use teseladb_range::mutate::Outcome;
+use teseladb_range::sm::{EmbedCatalog, IndexShape};
+use teseladb_types::{GroupId, Nanos};
+
+use crate::checkers::Violation;
+use crate::checkers::embed::{self, Model, SearchLog, WORDS, Write};
+use crate::history::History;
+use crate::workloads::Workload;
+use crate::workloads::multirange::{CLIENTS, MultiRangeWorkload, Profile, as_range};
+use crate::world::World;
+
+/// The space and its cuts: the documents of `multirange` and those of the collection.
+const PROFILE: Profile = Profile {
+    name: "embed",
+    end: b"\x02",
+    merges: true,
+    max_ranges: 5,
+    cuts: &[1],
+    adverse: false,
+    refreeze: false,
+    restart_left: false,
+};
+
+/// The search indexes of level 2 over the collection, with their dimensions.
+pub(crate) const INDEXES: [(u64, usize); 2] = [(1, 8), (2, 4)];
+/// The version of the model the indexes pin.
+pub(crate) const MODEL_VERSION: u32 = 1;
+/// The version of each index's definition.
+const DEFINITION: u64 = teseladb_embed::derived::FIRST_DEFINITION;
+/// Documents of the collection.
+const DOCS: u64 = 8;
+/// Writers of the collection; each one owns the documents of its number.
+const WRITERS: u32 = 3;
+/// Searchers.
+const SEARCHERS: u32 = 2;
+/// The client numbers past the single documents' clients of `multirange`.
+const FIRST_WRITER: u32 = CLIENTS;
+const FIRST_SEARCHER: u32 = FIRST_WRITER + WRITERS;
+const EMBEDDER: u32 = FIRST_SEARCHER + SEARCHERS;
+const SAMPLER: u32 = EMBEDDER + 1;
+/// Value type of a document.
+const DOC_TYPE: u8 = 1;
+/// Versions of a range the embedding leader takes at once, per index.
+const BATCH: usize = 8;
+/// An order proposed and not applied after this long goes again.
+const RESEND: Nanos = Nanos::from_millis(400);
+/// A search not answered after this long starts again.
+const SEARCH_GIVE_UP: Nanos = Nanos::from_secs(8);
+/// One in this many writes is a deletion.
+const DELETE_ONE_IN: u64 = 6;
+const MAJORITY: WriteConcern = WriteConcern { w: W::Majority, j: true };
+
+/// The key of document `k` of the collection.
+pub(crate) fn text_doc(k: u64) -> Vec<u8> {
+    vec![1, (k * 16 + 12) as u8]
+}
+
+/// Whether `key` is a document of the collection.
+fn is_text_doc(key: &[u8]) -> bool {
+    matches!(key, [1, b] if b % 16 == 12 && u64::from(b / 16) < DOCS)
+}
+
+/// Every document of the collection.
+fn text_docs() -> Vec<Vec<u8>> {
+    (0..DOCS).map(text_doc).collect()
+}
+
+/// The catalog of the search indexes with derived writes, as the server's ranges ask it.
+pub(crate) struct Catalog {
+    shapes: RefCell<BTreeMap<u64, IndexShape>>,
+}
+
+impl Catalog {
+    /// The catalog of [`INDEXES`].
+    pub(crate) fn new() -> Catalog {
+        let shapes = INDEXES
+            .iter()
+            .map(|(i, dims)| (*i, IndexShape { definition: DEFINITION, dims: *dims }));
+        Catalog { shapes: RefCell::new(shapes.collect()) }
+    }
+}
+
+impl EmbedCatalog for Catalog {
+    fn shape(&self, index: u64) -> Option<IndexShape> {
+        self.shapes.borrow().get(&index).copied()
+    }
+
+    fn embeds(&self, key: &[u8], _value_type: u8, _value: &[u8], out: &mut Vec<u64>) {
+        self.indexes_of(key, out);
+    }
+
+    fn indexes_of(&self, key: &[u8], out: &mut Vec<u64>) {
+        if is_text_doc(key) {
+            out.extend(self.shapes.borrow().keys().copied());
+        }
+    }
+}
+
+/// Puts text `.1` on document `.0`.
+struct PutText(Vec<u8>, String);
+
+impl Mutation for PutText {
+    fn eval(&self, _: &[Option<(u8, &[u8])>], _: Hlc) -> Result<Outcome, MutationError> {
+        let put =
+            Put { key: self.0.clone(), value_type: DOC_TYPE, value: self.1.clone().into_bytes() };
+        Ok(Outcome { puts: vec![put], deletes: Vec::new(), change: Vec::new(), result: Vec::new() })
+    }
+}
+
+/// Deletes document `.0`.
+struct DeleteDoc(Vec<u8>);
+
+impl Mutation for DeleteDoc {
+    fn eval(&self, _: &[Option<(u8, &[u8])>], _: Hlc) -> Result<Outcome, MutationError> {
+        let deletes = vec![self.0.clone()];
+        Ok(Outcome { puts: Vec::new(), deletes, change: Vec::new(), result: Vec::new() })
+    }
+}
+
+/// A writer's write: sent again with the same statement until a range answers it.
+#[derive(Clone, Debug)]
+struct Op {
+    id: u64,
+    key: Vec<u8>,
+    /// The text it puts; `None`: a deletion.
+    text: Option<String>,
+    invoke: Nanos,
+    sent: bool,
+}
+
+/// A search in progress.
+#[derive(Clone, Debug)]
+struct Search {
+    started: Nanos,
+    index: u64,
+    query: String,
+    mark: Hlc,
+}
+
+/// An order of the embedding leader: range, index, document, version and first ordinal.
+type OrderKey = (GroupId, u64, Vec<u8>, Hlc, u32);
+
+/// Who waits for a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asker {
+    Writer(u32),
+    /// An order of the embedding leader.
+    Order,
+}
+
+/// The `embed` workload.
+pub struct EmbedWorkload {
+    engine: MultiRangeWorkload,
+    catalog: Rc<Catalog>,
+    /// The model of each index, the oracle's.
+    models: BTreeMap<u64, Model>,
+    pending: BTreeMap<(u32, ReqId), Asker>,
+    ops: BTreeMap<u32, Op>,
+    next_op: u64,
+    /// The writes ranges answered.
+    acked: Vec<Write>,
+    /// The writes that never got an answer: key, text and when they were sent first.
+    unresolved: Vec<Op>,
+    /// The versions the embedding leader read: committed, since a replica applied them.
+    observed: BTreeSet<(Vec<u8>, Hlc, Option<String>)>,
+    /// Orders proposed and when.
+    proposed: BTreeMap<OrderKey, Nanos>,
+    searches: BTreeMap<u32, Search>,
+    /// The searches answered, with when each began.
+    logs: Vec<(Nanos, SearchLog)>,
+    /// The passages of each version of each index the replicas stored, as the searches' indexer
+    /// keeps them once delivered: by index, document and version.
+    held: BTreeMap<(u64, Vec<u8>, Hlc), Vec<Passage>>,
+    /// Searches given up after [`SEARCH_GIVE_UP`].
+    pub dropped: u64,
+    /// Orders the ranges applied.
+    pub applied: u64,
+}
+
+impl EmbedWorkload {
+    /// The workload over `nodes` nodes of `cores` cores.
+    pub fn boxed(nodes: u32, cores: u16) -> Box<dyn Workload> {
+        Box::new(EmbedWorkload::new(nodes, cores))
+    }
+
+    fn new(nodes: u32, cores: u16) -> EmbedWorkload {
+        let models = INDEXES.iter().map(|(i, dims)| (*i, Model::new(MODEL_VERSION, *dims)));
+        EmbedWorkload {
+            engine: MultiRangeWorkload::new(nodes, cores, PROFILE),
+            catalog: Rc::new(Catalog::new()),
+            models: models.collect(),
+            pending: BTreeMap::new(),
+            ops: BTreeMap::new(),
+            next_op: 1,
+            acked: Vec::new(),
+            unresolved: Vec::new(),
+            observed: BTreeSet::new(),
+            proposed: BTreeMap::new(),
+            searches: BTreeMap::new(),
+            logs: Vec::new(),
+            held: BTreeMap::new(),
+            dropped: 0,
+            applied: 0,
+        }
+    }
+
+    /// The node that leads range `g`, with a host.
+    fn hosted_leader(&mut self, w: &mut World, g: GroupId) -> Option<u32> {
+        self.engine.leader(w, g).filter(|n| self.engine.host(*n).is_some())
+    }
+
+    /// A writer's turn: it sends its write again, or starts the next one on a document it owns.
+    fn write_turn(&mut self, w: &mut World, client: u32) {
+        if self.ops.get(&client).is_some_and(|op| op.sent) {
+            return;
+        }
+        if !self.ops.contains_key(&client) {
+            let owned =
+                (0..DOCS).filter(|k| *k % u64::from(WRITERS) == u64::from(client - FIRST_WRITER));
+            let owned: Vec<u64> = owned.collect();
+            let k = owned[w.rng.range(0, owned.len() as u64) as usize];
+            let id = self.next_op;
+            self.next_op += 1;
+            let text = (w.rng.range(0, DELETE_ONE_IN) != 0).then(|| {
+                let words = (0..w.rng.range(1, 5))
+                    .map(|_| WORDS[w.rng.range(0, WORDS.len() as u64) as usize]);
+                std::iter::once(format!("w{id}"))
+                    .chain(words.map(str::to_owned))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            });
+            let op = Op { id, key: text_doc(k), text, invoke: w.now(), sent: false };
+            self.ops.insert(client, op);
+        }
+        let op = self.ops[&client].clone();
+        let Some(g) = self.engine.range_of(&op.key) else { return };
+        let Some(node) = self.hosted_leader(w, g) else { return };
+        let (now, wall) = MultiRangeWorkload::times(w, node);
+        let core = self.engine.core();
+        let m: Box<dyn Mutation> = match &op.text {
+            Some(t) => Box::new(PutText(op.key.clone(), t.clone())),
+            None => Box::new(DeleteDoc(op.key.clone())),
+        };
+        let dedup = DedupKey {
+            lsid: 0x00e1_0000 + u128::from(client),
+            txn_number: op.id as i64,
+            stmt_id: 0,
+        };
+        let req = WriteReq { g, keys: vec![op.key.clone()], m, dedup: Some(dedup), wc: MAJORITY };
+        let (Some(host), Some(c)) = (self.engine.host(node), w.cluster_core(node, core)) else {
+            return;
+        };
+        let id = host.mutate(c, req, now, wall);
+        self.ops.get_mut(&client).expect("inserted above").sent = true;
+        self.pending.insert((node, id), Asker::Writer(client));
+        self.engine.pump(w, node);
+        w.settle(node, core);
+    }
+
+    /// The answer of a writer's write.
+    fn write_done(&mut self, client: u32, r: Result<Reply, RangeError>) {
+        let Some(op) = self.ops.get_mut(&client) else { return };
+        match r {
+            Ok(Reply::Mutated { ts, .. }) => {
+                let op = self.ops.remove(&client).expect("found above");
+                self.acked.push(Write { key: op.key, ts, text: op.text });
+            }
+            Err(RangeError::Mutation(_)) => {
+                let op = self.ops.remove(&client).expect("found above");
+                self.unresolved.push(op);
+            }
+            _ => op.sent = false,
+        }
+    }
+
+    /// The embedding leader's turn: for each range, the versions its leader's replica waits for
+    /// get their orders.
+    fn embed_turn(&mut self, w: &mut World) {
+        for g in self.engine.ranges() {
+            let Some(node) = self.hosted_leader(w, g) else { continue };
+            let orders = self.orders_of(w, node, g);
+            let core = self.engine.core();
+            for (key, body) in orders {
+                let now = w.now();
+                if self.proposed.get(&key).is_some_and(|at| now.saturating_since(*at) < RESEND) {
+                    continue;
+                }
+                let (local, _) = MultiRangeWorkload::times(w, node);
+                let (Some(host), Some(c)) = (self.engine.host(node), w.cluster_core(node, core))
+                else {
+                    break;
+                };
+                let id = host.archive(c, g, Command::DerivedWrite { body }, local);
+                self.proposed.insert(key, now);
+                self.pending.insert((node, id), Asker::Order);
+            }
+            self.engine.pump(w, node);
+            w.settle(node, core);
+        }
+    }
+
+    /// The orders of the versions range `g` waits for on `node`, each with its key in
+    /// [`EmbedWorkload::proposed`].
+    fn orders_of(&mut self, w: &mut World, node: u32, g: GroupId) -> Vec<(OrderKey, Vec<u8>)> {
+        let core = self.engine.core();
+        let c = &mut w.nodes[node as usize].cores[core as usize];
+        let (Some(cluster), Some(lsm)) = (c.cluster.as_deref(), c.lsm.clone()) else {
+            return Vec::new();
+        };
+        let Some(sm) = cluster.state_machine(g).and_then(as_range) else { return Vec::new() };
+        let disk = &mut c.disk;
+        let gc = sm.gc_threshold();
+        let mut out = Vec::new();
+        for (index, dims) in INDEXES {
+            let model = &self.models[&index];
+            for (version, document, next) in sm.embed_pending(index, BATCH) {
+                let Ok(Some(retired)) = sm.derived_bytes_before(index, &document, version) else {
+                    continue;
+                };
+                let Ok(found) = read::read_at(&lsm, disk, &document, version) else { continue };
+                let text = match found {
+                    Some((ts, v)) if ts == version => {
+                        Some(String::from_utf8_lossy(&v).into_owned())
+                    }
+                    // A version the GC collapsed into a later one: no read reaches it.
+                    Some(_) if version <= gc => {
+                        let header = header_of(index, &document, version, b"");
+                        let order = DerivedWrite::no_vector(header, Reason::Replaced, retired);
+                        out.push(((g, index, document.clone(), version, 0), order.encode()));
+                        continue;
+                    }
+                    _ => None,
+                };
+                self.observed.insert((document.clone(), version, text.clone()));
+                let header =
+                    header_of(index, &document, version, text.as_deref().unwrap_or("").as_bytes());
+                let passages = passages_of(model, text.as_deref(), RowSums::detect());
+                let orders = match (text.as_deref().filter(|t| !t.is_empty()), passages) {
+                    (None, _) => vec![DerivedWrite::no_vector(header, Reason::Deleted, retired)],
+                    (Some(_), None) => {
+                        vec![DerivedWrite::no_vector(header, Reason::EncoderFailed, retired)]
+                    }
+                    (Some(_), Some(p)) => match cut_version(&header, dims, p, retired) {
+                        Ok(orders) => orders,
+                        Err(_) => continue,
+                    },
+                };
+                for o in orders.into_iter().filter(|o| next == 0 || o.first >= next) {
+                    out.push(((g, index, document.clone(), version, o.first), o.encode()));
+                }
+            }
+        }
+        out
+    }
+
+    /// A searcher's turn: it starts a search at a leader's mark, or answers the one it has once
+    /// every range embedded up to its mark.
+    fn search_turn(&mut self, w: &mut World, client: u32) {
+        let Some(s) = self.searches.get(&client).cloned() else {
+            let Some(g) = self.engine.range_of(&text_doc(0)) else { return };
+            let Some(node) = self.hosted_leader(w, g) else { return };
+            let local = w.local(node);
+            let core = self.engine.core();
+            let Some(c) = w.cluster_core(node, core) else { return };
+            // The leader's clock now, which the search waits for, or the mark its range closed,
+            // which a read at an older cluster time takes.
+            let (now, closed) = (c.read_mark(local), c.closed(g).map(|(m, _)| m));
+            let Some(mark) = (if w.rng.chance(0.5) { now } else { closed }) else { return };
+            let index = INDEXES[w.rng.range(0, INDEXES.len() as u64) as usize].0;
+            let words =
+                (0..w.rng.range(1, 3)).map(|_| WORDS[w.rng.range(0, WORDS.len() as u64) as usize]);
+            let query = words.collect::<Vec<_>>().join(" ");
+            self.searches.insert(client, Search { started: w.now(), index, query, mark });
+            return;
+        };
+        let Some(found) = self.answer(w, &s) else {
+            // A search whose version's vectors retired before the indexer took them (a later
+            // version replaced it) starts again at a newer mark.
+            if w.now().saturating_since(s.started) > SEARCH_GIVE_UP {
+                self.searches.remove(&client);
+                self.dropped += 1;
+            }
+            return;
+        };
+        self.searches.remove(&client);
+        let log = SearchLog { index: s.index, mark: s.mark, query: s.query, found };
+        self.logs.push((s.started, log));
+    }
+
+    /// The answer of search `s` if every document's range embedded up to its mark at its leader.
+    fn answer(&mut self, w: &mut World, s: &Search) -> Option<Vec<(Vec<u8>, u32)>> {
+        let model = &self.models[&s.index];
+        let query = model.embed(&s.query, RowSums::detect())?;
+        let mut docs: Vec<(Vec<u8>, Vec<Passage>)> = Vec::new();
+        for key in text_docs() {
+            let g = self.engine.range_of(&key)?;
+            let found =
+                (0..w.nodes.len() as u32).find_map(|n| self.read_one(w, (n, g), s, &key))?;
+            if let Some(passages) = found {
+                docs.push((key, passages));
+            }
+        }
+        Some(embed::exact_search(&query, docs.iter().map(|(k, p)| (k.as_slice(), p.as_slice()))))
+    }
+
+    /// The passages of document `key`'s version at the mark of search `s` on replica `(node, g)`:
+    /// `None` when that replica cannot answer yet; `Some(None)` when the document has no version
+    /// there. The replica answers once it heard a closed mark at or above the search's and applied
+    /// up to its entry (007 FR-012: no write at or below it comes after), and its embedding mark
+    /// reached the search's.
+    fn read_one(
+        &mut self,
+        w: &mut World,
+        (node, g): (u32, GroupId),
+        s: &Search,
+        key: &[u8],
+    ) -> Option<Option<Vec<Passage>>> {
+        let core = self.engine.core();
+        let n = &mut w.nodes[node as usize];
+        let c = n.alive.then_some(&mut n.cores[core as usize])?;
+        let (Some(cluster), Some(lsm)) = (c.cluster.as_deref(), c.lsm.clone()) else { return None };
+        let (closed, at) = cluster.closed(g)?;
+        let sm = cluster.state_machine(g).and_then(as_range)?;
+        let (start, end) = sm.bounds();
+        let inside = start <= key && (end.is_empty() || key < end);
+        let applied = teseladb_multiraft::StateMachine::applied_index(sm) >= at;
+        if !inside || !applied || closed < s.mark || !reached(sm.embed_mark(s.index), s.mark) {
+            return None;
+        }
+        let disk = &mut c.disk;
+        let Some((ts, _)) = read::read_at(&lsm, disk, key, s.mark).ok()? else { return Some(None) };
+        let id = (s.index, key.to_vec(), ts);
+        let passages = match self.held.get(&id) {
+            Some(p) => p.clone(),
+            None => read::passages_at(sm, &lsm, disk, (s.index, key, ts)).ok()???,
+        };
+        self.held.entry(id).or_insert_with(|| passages.clone());
+        Some(Some(passages))
+    }
+
+    /// The `embed` checker over every replica now; the first violation goes to the world.
+    fn sample(&mut self, w: &mut World) -> Result<(), Violation> {
+        let indexes: Vec<u64> = INDEXES.iter().map(|(i, _)| *i).collect();
+        let views = read::replica_views(w, self.engine.core(), &indexes, &text_docs())
+            .map_err(|e| Violation::safety(embed::NAME, e))?;
+        views.iter().try_for_each(|v| embed::check_replica(&self.models[&v.index], v))?;
+        // What the replicas stored, the oracle's by now, is what the searches' indexer links.
+        for v in &views {
+            for s in &v.stored {
+                if let Some(p) = &s.passages {
+                    self.held
+                        .entry((v.index, s.document.clone(), s.version))
+                        .or_insert_with(|| p.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Hands the answers the hosts gave to who waits for them.
+    fn drain(&mut self, w: &mut World) {
+        let _ = w;
+        while !self.engine.foreign.is_empty() {
+            for (node, req, r) in std::mem::take(&mut self.engine.foreign) {
+                match self.pending.remove(&(node, req)) {
+                    Some(Asker::Writer(client)) => self.write_done(client, r),
+                    Some(Asker::Order) if matches!(r, Ok(Reply::Fenced { .. })) => {
+                        self.applied += 1
+                    }
+                    Some(Asker::Order) | None => {}
+                }
+            }
+        }
+    }
+
+    /// The `embed` checker over the searches: the committed versions are the writes answered and
+    /// the versions the embedding leader read; a search that began after a write without an answer
+    /// is left out.
+    fn check_searches(&self) -> Result<(), Violation> {
+        let mut writes = self.acked.clone();
+        for (key, ts, text) in &self.observed {
+            let w = Write { key: key.clone(), ts: *ts, text: text.clone() };
+            if !writes.contains(&w) {
+                writes.push(w);
+            }
+        }
+        let seen = |op: &Op| {
+            let id = format!("w{} ", op.id);
+            op.text.is_some()
+                && self.observed.iter().any(|(k, _, t)| {
+                    *k == op.key && t.as_deref().is_some_and(|t| t.starts_with(&id))
+                })
+        };
+        let open: Vec<&Op> =
+            self.unresolved.iter().chain(self.ops.values()).filter(|op| !seen(op)).collect();
+        let first_open = open.iter().map(|op| op.invoke).min();
+        let logs: Vec<SearchLog> = self
+            .logs
+            .iter()
+            .filter(|(started, _)| first_open.is_none_or(|t| *started < t))
+            .map(|(_, l)| l.clone())
+            .collect();
+        // A run shorter than a search's wait answers none and gives none up: nothing to judge.
+        if logs.is_empty() && self.dropped == 0 {
+            return Ok(());
+        }
+        embed::check_searches(&self.models, &writes, &logs)
+    }
+}
+
+/// The header of an order of `index` for `version` of `document`, whose embedded value is `value`.
+fn header_of(index: u64, document: &[u8], version: Hlc, value: &[u8]) -> Header {
+    Header {
+        index,
+        definition: DEFINITION,
+        document: document.to_vec(),
+        version,
+        digest: digest(value),
+    }
+}
+
+/// The passages of `text` with `model` and `kernel`: one, the whole text; `None` when it has no
+/// vector.
+fn passages_of(model: &Model, text: Option<&str>, kernel: RowSums) -> Option<Vec<Passage>> {
+    let text = text?;
+    let vector = model.embed(text, kernel)?;
+    let end = u32::try_from(text.len()).unwrap_or(u32::MAX);
+    Some(vec![Passage { ordinal: 0, start: 0, end, vector }])
+}
+
+/// Whether a range whose embedding mark is `embedded` holds the vectors a search at `mark` needs
+/// (026 FR-042).
+fn reached(embedded: Hlc, mark: Hlc) -> bool {
+    embedded >= mark
+}
+
+impl Workload for EmbedWorkload {
+    fn name(&self) -> &'static str {
+        PROFILE.name
+    }
+
+    fn cluster(&self) -> bool {
+        true
+    }
+
+    fn start(&mut self, w: &mut World) {
+        w.embed_catalog = Some(self.catalog.clone());
+        w.embed_indexes = INDEXES.iter().map(|(i, _)| *i).collect();
+        self.engine.start(w);
+        for client in FIRST_WRITER..=SAMPLER {
+            MultiRangeWorkload::next_turn(w, client);
+        }
+    }
+
+    fn on_client(&mut self, w: &mut World, client: u32) {
+        match client {
+            c if c < CLIENTS => self.engine.on_client(w, c),
+            c if c < FIRST_SEARCHER => self.write_turn(w, c),
+            c if c < EMBEDDER => self.search_turn(w, c),
+            EMBEDDER => self.embed_turn(w),
+            _ => {
+                if let Err(v) = self.sample(w) {
+                    w.violation.get_or_insert(v);
+                }
+            }
+        }
+        if client >= CLIENTS {
+            MultiRangeWorkload::next_turn(w, client);
+        }
+        self.drain(w);
+    }
+
+    fn on_completions(&mut self, w: &mut World, node: u32, core: u16, c: Completions) {
+        self.engine.on_completions(w, node, core, c);
+        self.drain(w);
+    }
+
+    fn on_crash(&mut self, w: &mut World, node: u32) {
+        self.engine.on_crash(w, node);
+        self.drain(w);
+        let lost: Vec<Asker> =
+            self.pending.iter().filter(|((n, _), _)| *n == node).map(|(_, a)| *a).collect();
+        self.pending.retain(|(n, _), _| *n != node);
+        for asker in lost {
+            if let Asker::Writer(client) = asker {
+                self.write_done(client, Err(RangeError::Unavailable));
+            }
+        }
+    }
+
+    fn on_restart(&mut self, w: &mut World, node: u32) -> Result<(), Violation> {
+        self.engine.on_restart(w, node)
+    }
+
+    fn on_heal(&mut self, w: &mut World) {
+        self.engine.on_heal(w);
+    }
+
+    fn history(&self) -> Option<&History> {
+        self.engine.history()
+    }
+
+    fn finish(&mut self, w: &mut World) -> Result<(), Violation> {
+        self.engine.finish(w)?;
+        self.sample(w)?;
+        if self.applied == 0 {
+            return Err(Violation::liveness(embed::NAME, "no derived write applied"));
+        }
+        self.check_searches()
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_catalog_names_both_indexes_for_the_collections_documents_only() {
+        let c = Catalog::new();
+        let mut out = Vec::new();
+        c.indexes_of(&text_doc(3), &mut out);
+        assert_eq!(out, vec![1, 2]);
+        out.clear();
+        c.indexes_of(&crate::workloads::multirange::doc(3), &mut out);
+        c.embeds(&[1, 12 + 16 * DOCS as u8], 1, b"", &mut out);
+        assert!(out.is_empty());
+        assert_eq!(c.shape(2), Some(IndexShape { definition: DEFINITION, dims: 4 }));
+        assert_eq!(c.shape(9), None);
+    }
+
+    #[test]
+    fn the_leaders_passages_are_the_oracles() {
+        let m = Model::new(MODEL_VERSION, 8);
+        let p = passages_of(&m, Some("w1 rio lago"), RowSums::detect()).expect("a vector");
+        assert_eq!(p, embed::expected_passages(&m, Some("w1 rio lago")));
+        assert_eq!(passages_of(&m, Some("w2"), RowSums::detect()), None);
+        assert!(reached(Hlc { physical: 3, logical: 0 }, Hlc { physical: 3, logical: 0 }));
+        assert!(!reached(Hlc { physical: 2, logical: 9 }, Hlc { physical: 3, logical: 0 }));
+    }
+}
