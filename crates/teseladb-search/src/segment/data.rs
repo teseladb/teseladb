@@ -99,7 +99,8 @@ pub struct VectorData {
     pub similarity: crate::vector::Similarity,
     /// `quantization`.
     pub quantization: crate::vector::Quantization,
-    /// The vector of each document, by number.
+    /// The vector of each document, by number, whole whatever the quantization: the second pass
+    /// of a search over quantized vectors scores the candidates with it (026 FR-092).
     pub values: Vec<Option<Vec<f32>>>,
 }
 

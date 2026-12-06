@@ -8,7 +8,7 @@ use teseladb_bson::{Document, Value};
 
 use super::chunking::{CHUNKING, Chunking};
 use super::fields::{Dynamic, FieldMapping, Mapping, SIMILARITIES, int32};
-use super::graph::{GraphOptions, HNSW_OPTIONS, INDEXING_METHOD};
+use super::graph::{GraphOptions, HNSW_OPTIONS, INDEXING_METHOD, OVERSAMPLING, RESCORE};
 use super::{
     DefinitionError, StoredSource, embedding_model, int_of, join, no_embedding_service, one_of,
     string_of, unrecognized,
@@ -174,6 +174,8 @@ impl AutoEmbedForm {
                 CHUNKING,
                 INDEXING_METHOD,
                 HNSW_OPTIONS,
+                OVERSAMPLING,
+                RESCORE,
             ],
             AutoEmbedForm::VectorText => &[
                 "type",
@@ -268,6 +270,9 @@ impl AutoEmbedField {
                 DefinitionError::shape(&join(at, "quantization"), what)
             })?),
         };
+        let graph = GraphOptions::parse(d, at)?;
+        let whole = matches!(quantization, None | Some(Quantization::Float));
+        graph.check_rescoring(at, !whole)?;
         Ok(AutoEmbedField {
             form,
             source,
@@ -277,7 +282,7 @@ impl AutoEmbedField {
             similarity: one_of(d, at, "similarity", &SIMILARITIES)?.map(str::to_owned),
             quantization,
             chunking: Chunking::parse(d, at)?,
-            graph: GraphOptions::parse(d, at)?,
+            graph,
         })
     }
 

@@ -13,6 +13,7 @@ use crate::indexer::{Found, FoundPassage};
 use crate::query::search::SearchError;
 use crate::query::vector_search::VectorQuery;
 use crate::query::vector_search::passages::{Candidate, Grouped, group};
+use crate::segment::hnsw::Rerank;
 use crate::vector;
 
 impl VectorIndexer {
@@ -45,7 +46,7 @@ impl VectorIndexer {
         reached: &mut Option<std::collections::BTreeSet<Vec<u8>>>,
     ) -> Result<Vec<Found>, SearchError> {
         let (_, similarity, quantization) = query.check(&self.definition)?;
-        let (similarity, _) = space(&similarity, quantization.as_deref());
+        let (similarity, quantization) = space(&similarity, quantization.as_deref());
         let filter = compile(query.filter.as_ref())?;
         let parent = compile(query.parent_filter.as_ref())?;
         let ctx = MatchContext { collation: None, ext: &NoExtensions, vars: None };
@@ -54,8 +55,10 @@ impl VectorIndexer {
         };
         // Over nested elements `filter` reads the element: the document with its root replaced
         // by that element alone (026 FR-073).
-        let nested =
-            self.fields.iter().find(|f| f.path == query.path).and_then(|f| f.nested.as_ref());
+        let field = self.fields.iter().find(|f| f.path == query.path);
+        let nested = field.and_then(|f| f.nested.as_ref());
+        // The second pass of 011 unless the query or the field declares its own (026 FR-092).
+        let rerank = field.map_or(Rerank::defaults(quantization), |f| f.rerank(query));
         let mut found = Vec::new();
         let overlaps = |s: &Segment| {
             (end.is_empty() || s.start.as_slice() < end) && (s.end.is_empty() || start < &s.end[..])
@@ -94,7 +97,7 @@ impl VectorIndexer {
                 true => {
                     vector::exact(graph.hnsw.vectors(), &query.vector, similarity, usize::MAX, keep)
                 }
-                false => candidates_by_document(graph, query, by_passage, keep),
+                false => candidates_by_document(graph, query, (by_passage, rerank), keep),
             };
             if let Some(reached) = reached.as_mut() {
                 reached.extend(hits.iter().filter_map(|h| stored(h.doc)).map(|(k, _)| k.clone()));
@@ -149,13 +152,13 @@ impl VectorIndexer {
 fn candidates_by_document(
     graph: &Graph,
     query: &VectorQuery,
-    by_passage: bool,
+    (by_passage, rerank): (bool, Rerank),
     keep: impl Fn(u32) -> bool,
 ) -> Vec<vector::Scored> {
     let want = query.num_candidates.max(query.limit);
     let mut asked = want;
     loop {
-        let hits = graph.hnsw.candidates(&query.vector, asked, &keep);
+        let hits = graph.hnsw.candidates_with(&query.vector, asked, &keep, rerank);
         if !by_passage || hits.len() < asked || asked >= graph.owners.len() {
             return hits;
         }

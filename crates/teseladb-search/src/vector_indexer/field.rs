@@ -8,7 +8,8 @@ use teseladb_embed::chunk::{ChunkConfig, ChunkingSpec, DEFAULT_MAX_TOKENS, MIN_M
 use crate::definition::graph::{GraphOptions, IndexingMethod};
 use crate::definition::{AutoEmbedField, Chunking};
 use crate::query::search::value_at;
-use crate::segment::hnsw::{DEFAULT_EF_CONSTRUCTION, DEFAULT_M, GraphParams, Hnsw};
+use crate::query::vector_search::VectorQuery;
+use crate::segment::hnsw::{DEFAULT_EF_CONSTRUCTION, DEFAULT_M, GraphParams, Hnsw, Rerank};
 use crate::vector::{Quantization, Similarity};
 
 /// The BSON binary subtype of a vector.
@@ -54,6 +55,22 @@ pub(super) struct Field {
     /// For a `vector` field under `nestedRoot`, the path of the elements and the field's path
     /// inside each: each element is a vector of its document (026 FR-073).
     pub(super) nested: Option<(String, String)>,
+    /// The options of the definition its graph is built and searched with, `oversampling` and
+    /// `rescore` among them (026 FR-092).
+    pub(super) options: GraphOptions,
+}
+
+impl Field {
+    /// The second pass of `query` over this field (026 FR-092): the query's `oversampling` and
+    /// `rescore`, else the field's, else those of 011 for its quantization.
+    pub(super) fn rerank(&self, query: &VectorQuery) -> Rerank {
+        let defaults = Rerank::defaults(self.quantization);
+        let declared = self.options.oversampling.and_then(|n| usize::try_from(n).ok());
+        Rerank {
+            oversampling: query.oversampling.or(declared).unwrap_or(defaults.oversampling),
+            rescore: query.rescore.or(self.options.rescore).unwrap_or(defaults.rescore),
+        }
+    }
 }
 
 /// The graph parameters of `options`, a field's `hnswOptions` or their defaults.
@@ -111,8 +128,18 @@ impl Field {
         let (similarity, quantization) = auto_space(f);
         let (path, auto) = (f.source.clone(), Some(f.clone()));
         let chunks = f.chunking.as_ref().and_then(chunk_config);
-        let params = graph_params(&f.graph);
-        Some(Field { path, dims, similarity, quantization, auto, chunks, params, nested: None })
+        let (params, options) = (graph_params(&f.graph), f.graph);
+        Some(Field {
+            path,
+            dims,
+            similarity,
+            quantization,
+            auto,
+            chunks,
+            params,
+            nested: None,
+            options,
+        })
     }
 
     pub(super) fn graph(&self, vectors: Vec<Option<Vec<f32>>>, owners: Vec<Owner>) -> Graph {

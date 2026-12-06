@@ -8,7 +8,7 @@ use super::auto_embed::{
 };
 use super::chunking::CHUNKING;
 use super::fields::{MAX_DIMENSIONS, SIMILARITIES, int32};
-use super::graph::{GraphOptions, HNSW_OPTIONS, INDEXING_METHOD};
+use super::graph::{GraphOptions, HNSW_OPTIONS, INDEXING_METHOD, OVERSAMPLING, RESCORE};
 use super::{DefinitionError, StoredSource, int_of, join, one_of, string_of, unrecognized};
 
 /// The option of what the index keeps of each document (026 FR-076).
@@ -19,7 +19,9 @@ pub const NESTED_ROOT: &str = "nestedRoot";
 /// The field types of a `vectorSearch` index, in the reference search server's order.
 pub const VECTOR_FIELD_TYPES: [&str; 5] =
     [TYPE_AUTO_EMBED, "embeddedDocuments", "filter", TYPE_TEXT, "vector"];
-const QUANTIZATIONS: [&str; 3] = ["binary", "none", "scalar"];
+/// The quantization of a `vector` field that keeps the whole vectors.
+const QUANTIZATION_NONE: &str = "none";
+const QUANTIZATIONS: [&str; 3] = ["binary", QUANTIZATION_NONE, "scalar"];
 
 /// A field of a `vectorSearch` index.
 #[derive(Clone, Debug, PartialEq)]
@@ -163,6 +165,8 @@ impl VectorField {
                     "quantization",
                     INDEXING_METHOD,
                     HNSW_OPTIONS,
+                    OVERSAMPLING,
+                    RESCORE,
                 ])?;
                 let path = path()?;
                 let dimensions = int_of(d, at, "numDimensions")?.ok_or_else(|| {
@@ -178,6 +182,8 @@ impl VectorField {
                 let quantization =
                     one_of(d, at, "quantization", &QUANTIZATIONS)?.map(str::to_owned);
                 let graph = GraphOptions::parse(d, at)?;
+                let quantized = quantization.as_deref().is_some_and(|q| q != QUANTIZATION_NONE);
+                graph.check_rescoring(at, quantized)?;
                 Ok(VectorField::Vector { path, dimensions, similarity, quantization, graph })
             }
             "filter" => {

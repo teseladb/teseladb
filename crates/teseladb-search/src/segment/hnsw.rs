@@ -496,12 +496,27 @@ impl Hnsw {
 
     /// Every candidate a search for `num_candidates` finds, best first, scored on the full
     /// vectors, among those `keep` accepts: with the binary quantization, more than
-    /// `num_candidates`.
+    /// `num_candidates` ([`Rerank::defaults`]).
     pub fn candidates(
         &self,
         query: &[f32],
         num_candidates: usize,
         keep: impl Fn(u32) -> bool,
+    ) -> Vec<Scored> {
+        let rerank = Rerank::defaults(self.space.quantization);
+        self.candidates_with(query, num_candidates, keep, rerank)
+    }
+
+    /// [`Hnsw::candidates`] with the second pass `rerank` (026 FR-092): the graph ranks
+    /// `num_candidates` times its oversampling with the vectors as it sees them, and they are
+    /// scored with the whole vectors, or, without `rescore`, with the vectors as the graph sees
+    /// them.
+    pub fn candidates_with(
+        &self,
+        query: &[f32],
+        num_candidates: usize,
+        keep: impl Fn(u32) -> bool,
+        rerank: Rerank,
     ) -> Vec<Scored> {
         if self.flat {
             return super::flat::scan(&self.vectors, query, self.space.similarity, keep);
@@ -515,29 +530,21 @@ impl Hnsw {
             ep = vec![self.search_layer(&q, &ep, 1, l, &|_| true)[0].1];
         }
         // With sign bits the graph only ranks coarsely: more candidates are scored again.
-        let factor =
-            if self.space.quantization == Quantization::Binary { BINARY_OVERSAMPLING } else { 1 };
-        let found = self.search_layer(&q, &ep, num_candidates * factor, 0, &keep);
+        let ef = num_candidates.saturating_mul(rerank.oversampling.max(1));
+        let found = self.search_layer(&q, &ep, ef, 0, &keep);
+        let similarity = self.space.similarity;
         let mut scored: Vec<Scored> = found
             .iter()
             .filter_map(|n| {
-                let v = self.vectors[n.1 as usize].as_deref()?;
-                Some(Scored { score: self.space.similarity.score(v, query), doc: n.1 })
+                let score = match rerank.rescore {
+                    true => similarity.score(self.vectors[n.1 as usize].as_deref()?, query),
+                    false => similarity.score(self.views[n.1 as usize].as_deref()?, &q),
+                };
+                Some(Scored { score, doc: n.1 })
             })
             .collect();
         sort_best_first(&mut scored);
         scored
-    }
-
-    /// [`Hnsw::candidates`] with the second pass `rerank` (026 FR-092).
-    pub fn candidates_with(
-        &self,
-        query: &[f32],
-        num_candidates: usize,
-        keep: impl Fn(u32) -> bool,
-        _rerank: Rerank,
-    ) -> Vec<Scored> {
-        self.candidates(query, num_candidates, keep)
     }
 
     /// The section payload.

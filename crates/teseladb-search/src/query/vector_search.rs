@@ -13,6 +13,7 @@
 use teseladb_bson::{Document, Value};
 
 use super::search::{STORED_SOURCE_MISSING, SearchError};
+use crate::definition::graph::{OVERSAMPLING, OVERSAMPLING_RANGE, RESCORE};
 use crate::definition::{
     AutoEmbedField, Quantization, StoredSource, VectorDefinition, VectorField,
 };
@@ -476,6 +477,7 @@ impl VectorQuery {
             }
             Some(_) => return Err(shape(PARENT_FILTER, FILTER_TYPES)),
         };
+        let (oversampling, rescore) = VectorQuery::rerank(spec, exact)?;
         Ok(VectorQuery {
             parent_filter,
             parent_filter_paths,
@@ -492,9 +494,32 @@ impl VectorQuery {
             filter,
             filter_paths,
             score_mode,
-            oversampling: None,
-            rescore: None,
+            oversampling,
+            rescore,
         })
+    }
+
+    /// `oversampling` and `rescore` of `spec` (026 FR-092): neither with `exact`, which scores
+    /// every vector whole.
+    fn rerank(spec: &Document, exact: bool) -> Result<(Option<usize>, Option<bool>), SearchError> {
+        let given = [OVERSAMPLING, RESCORE].into_iter().find(|n| spec.get(n).is_some());
+        if let Some(name) = given.filter(|_| exact) {
+            return Err(shape(name, "must be omitted when \"exact\" is set to true"));
+        }
+        let oversampling = match integer(spec, OVERSAMPLING)? {
+            None => None,
+            Some(n) if OVERSAMPLING_RANGE.contains(&n) => usize::try_from(n).ok(),
+            Some(_) => {
+                let (lo, hi) = (OVERSAMPLING_RANGE.start(), OVERSAMPLING_RANGE.end());
+                return Err(shape(OVERSAMPLING, &format!("must be within bounds [{lo}..{hi}]")));
+            }
+        };
+        let rescore = match spec.get(RESCORE) {
+            None => None,
+            Some(Value::Boolean(b)) => Some(*b),
+            Some(_) => return Err(shape(RESCORE, "must be a boolean")),
+        };
+        Ok((oversampling, rescore))
     }
 
     /// The automatic embedding field a query with text reads: the field of the definition whose
@@ -541,6 +566,17 @@ impl VectorQuery {
                 field.0,
                 self.vector.len()
             )));
+        }
+        let whole = field.2.as_deref().is_none_or(|q| {
+            q == crate::vector::Quantization::None.name() || q == Quantization::Float.name()
+        });
+        let asked =
+            [(OVERSAMPLING, self.oversampling.is_some()), (RESCORE, self.rescore.is_some())];
+        if let Some((name, _)) = asked.iter().find(|(_, set)| *set).filter(|_| whole) {
+            return Err(shape(
+                name,
+                "needs a field with \"quantization\" \"scalar\" or \"binary\"",
+            ));
         }
         if self.return_stored_source && def.stored_source == StoredSource::None {
             return Err(SearchError(STORED_SOURCE_MISSING.to_owned()));

@@ -89,6 +89,7 @@ impl VectorIndexer {
                         chunks,
                         params,
                         nested,
+                        options: *graph,
                     })
                 }
                 VectorField::AutoEmbed(f) => Field::auto(f),

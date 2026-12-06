@@ -2,14 +2,16 @@
 //! `indexingMethod`, `hnsw` (a graph, the default) or `flat` (every vector compared), and
 //! `hnswOptions` with `maxEdges` (the neighbours of each node, 16 to 64, 16 when absent) and
 //! `numEdgeCandidates` (the candidates weighed when a node is linked, 100 to 3,200, 100 when
-//! absent), as the reference documents them.
+//! absent), as the reference documents them. As extensions of a field with quantized vectors (026
+//! FR-092), `oversampling` (1 to 20) and `rescore`: how many times `numCandidates` the graph ranks
+//! with the quantized vectors, and whether the candidates are scored again with the whole vector.
 
 use std::ops::RangeInclusive;
 
 use teseladb_bson::{Document, Value};
 
 use super::fields::int32;
-use super::{DefinitionError, int_of, join, one_of, unrecognized};
+use super::{DefinitionError, bool_of, int_of, join, one_of, unrecognized};
 
 /// The option naming the method.
 pub const INDEXING_METHOD: &str = "indexingMethod";
@@ -39,6 +41,8 @@ pub const OVERSAMPLING: &str = "oversampling";
 pub const RESCORE: &str = "rescore";
 /// The values `oversampling` takes.
 pub const OVERSAMPLING_RANGE: RangeInclusive<i64> = 1..=20;
+/// Why `oversampling` or `rescore` is refused on a field whose vectors are kept whole.
+pub const QUANTIZED_ONLY: &str = "can only be set with \"quantization\" \"scalar\" or \"binary\"";
 
 /// How the vectors of a field are searched.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -126,7 +130,25 @@ impl GraphOptions {
             let what = format!("cannot be set with \"{INDEXING_METHOD}\" \"{METHOD_FLAT}\"");
             return Err(DefinitionError::shape(&join(at, HNSW_OPTIONS), what));
         }
-        Ok(GraphOptions { method, hnsw, oversampling: None, rescore: None })
+        let oversampling = match d.get(OVERSAMPLING) {
+            None => None,
+            Some(_) => Some(bounded(d, at, OVERSAMPLING, (OVERSAMPLING_RANGE, 1))?),
+        };
+        let rescore = bool_of(d, at, RESCORE)?;
+        Ok(GraphOptions { method, hnsw, oversampling, rescore })
+    }
+
+    /// Refuses `oversampling` and `rescore` on field `at` when its vectors are not `quantized`
+    /// (026 FR-092): without a quantization the graph already ranks with the whole vectors.
+    pub(crate) fn check_rescoring(&self, at: &str, quantized: bool) -> Result<(), DefinitionError> {
+        let given =
+            [(OVERSAMPLING, self.oversampling.is_some()), (RESCORE, self.rescore.is_some())];
+        match given.iter().find(|(_, set)| *set) {
+            Some((name, _)) if !quantized => {
+                Err(DefinitionError::shape(&join(at, name), QUANTIZED_ONLY))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The method, `hnsw` when absent.
@@ -149,6 +171,12 @@ impl GraphOptions {
                 .with(MAX_EDGES, int32(h.max_edges))
                 .with(NUM_EDGE_CANDIDATES, int32(h.num_edge_candidates));
             d.push(HNSW_OPTIONS, shown);
+        }
+        if let Some(n) = self.oversampling {
+            d.push(OVERSAMPLING, int32(n));
+        }
+        if let Some(r) = self.rescore {
+            d.push(RESCORE, r);
         }
     }
 }
