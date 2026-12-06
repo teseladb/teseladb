@@ -11,6 +11,7 @@ pub mod graph_edit;
 pub mod node_unit;
 pub mod rule;
 pub mod selector_action;
+pub mod transpose;
 
 #[cfg(test)]
 mod tests;
