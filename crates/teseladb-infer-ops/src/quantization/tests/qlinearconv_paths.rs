@@ -419,9 +419,10 @@ fn a_run_split_over_threads_gives_the_values_of_one_thread() {
             assert_eq!(got, one, "{path:?}, {threads} threads");
         }
     }
-    // The symmetric convolution (or the products where it packs nothing) and the symmetric product.
+    // The symmetric convolution (or the products where it packs nothing) and the symmetric product. 64 pixels: the
+    // general product of an `i8` input on x86_64 takes 16 per task, the stride of its portable kernel.
     for conv in [
-        I8Conv::new([1, 64, 4, 4], [16, 64, 3, 3], 1, 1),
+        I8Conv::new([1, 64, 8, 8], [16, 64, 3, 3], 1, 1),
         I8Conv::new([2, 8, 60, 60], [6, 8, 1, 1], 1, 0),
     ] {
         let (one, path, tasks) = conv.run(true, true, 1);
