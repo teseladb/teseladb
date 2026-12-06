@@ -370,6 +370,16 @@ impl LstmBase {
             self.hidden_size,
         )?;
 
+        // The original's check of 1.31.1: the output strides must fit an int (the sequence lengths are int too), and
+        // it runs before any output or buffer is allocated.
+        if self.hidden_size > 0 && batch_size > i64::from(i32::MAX) / self.hidden_size / nd as i64 {
+            return Err(KernelError::Invalid(format!(
+                "LSTM output stride exceeds the maximum supported int value. batch_size={batch_size}, \
+                 hidden_size={}, num_directions={nd}",
+                self.hidden_size
+            )));
+        }
+
         let y_dims = [seq_length, nd as i64, batch_size, self.hidden_size];
         let state_dims = [nd as i64, batch_size, self.hidden_size];
         let produce_y = ctx.output(0, shape_of(&y_dims)?)?.is_some();
