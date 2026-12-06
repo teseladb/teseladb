@@ -148,7 +148,7 @@ impl RangeSm {
         let retiring = self.derived.retiring.get(&index);
         let rebuilt: Vec<((Hlc, Vec<u8>), u64)> = added
             .iter()
-            .filter_map(|id| retiring.and_then(|r| r.get(id)).map(|b| (id.clone(), *b)))
+            .filter_map(|id| retiring.and_then(|r| r.get(id)).map(|t| (id.clone(), t.retired)))
             .collect();
         let live = self.live_after_derived(ctx, 0, rebuilt.iter().map(|(_, b)| *b).sum());
         let (live_key, live_value) = (crate::sm::live_key(self.range), live.to_be_bytes());

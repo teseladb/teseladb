@@ -65,8 +65,14 @@ const PENDING: u8 = 0x13;
 /// mark does, the derived writes of the versions it replaced retire (026 FR-066).
 const RETIRING: u32 = u32::MAX;
 
-/// What the range keeps of a version it tracks: the next ordinal it waits for ([`RETIRING`] once
-/// its last order applied) and the retired bytes its first order brought.
+/// The next ordinal of a copy whose order applied before the mark passed it. A copy inherits the
+/// derived writes of its origin, the version just before it, so once the mark passes it retires
+/// nothing: those derived writes retire with the version that replaces the copy (026 FR-066,
+/// `derived-writes.md`), and a copy keeps no retired bytes.
+const COPY_RETIRING: u32 = u32::MAX - 1;
+
+/// What the range keeps of a version it tracks: the next ordinal it waits for ([`RETIRING`] or
+/// [`COPY_RETIRING`] once its last order applied) and the retired bytes its first order brought.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Track {
     next: u32,
@@ -87,6 +93,17 @@ impl Track {
         let next = u32::from_be_bytes(value.get(..4)?.try_into().ok()?);
         let retired = u64::from_be_bytes(value.get(4..)?.try_into().ok()?);
         Some(Track { next, retired })
+    }
+
+    /// Whether the version's order applied and it waits for the mark to retire what it replaced.
+    fn retiring(self) -> bool {
+        matches!(self.next, RETIRING | COPY_RETIRING)
+    }
+
+    /// Whether, once the mark and the GC threshold pass it, the version retires the derived writes
+    /// of the versions before it: a copy does not.
+    fn retires_before(self) -> bool {
+        self.next != COPY_RETIRING
     }
 }
 
@@ -157,7 +174,7 @@ pub(crate) struct Derived {
     pending: BTreeMap<u64, BTreeMap<Waiting, Track>>,
     /// Per index, the versions whose last order applied and that the mark has not passed, with
     /// their retired bytes: once it does, the derived writes of the versions they replaced retire.
-    retiring: BTreeMap<u64, BTreeMap<Waiting, u64>>,
+    retiring: BTreeMap<u64, BTreeMap<Waiting, Track>>,
     /// The indexes the range has a mark for, with the mark it published last: the mark never
     /// goes below it.
     marks: BTreeMap<u64, Hlc>,
@@ -228,6 +245,10 @@ impl std::fmt::Display for DerivedReadError {
 }
 
 impl std::error::Error for DerivedReadError {}
+
+/// Copies a read follows at most: a copy names a version with its own vectors, and more hops cover
+/// a copy of a copy, each of which inherits the derived writes of the one it names.
+const MAX_COPY_HOPS: usize = 4;
 
 /// The local key of a pending version.
 fn pending_key(range: GroupId, index: u64, version: Hlc, document: &[u8]) -> Vec<u8> {
@@ -348,22 +369,14 @@ impl Derived {
     /// of a pending one, [`RETIRING`] for a retiring one.
     fn tracked(&self) -> impl Iterator<Item = (u64, &Waiting, Track)> {
         let pending = self.pending.iter().flat_map(|(i, w)| w.iter().map(|(id, t)| (*i, id, *t)));
-        let retiring = self.retiring.iter().flat_map(|(i, r)| {
-            r.iter().map(|(id, retired)| (*i, id, Track { next: RETIRING, retired: *retired }))
-        });
+        let retiring = self.retiring.iter().flat_map(|(i, r)| r.iter().map(|(id, t)| (*i, id, *t)));
         pending.chain(retiring)
     }
 
     /// Notes a version of `index` with the next ordinal it waits for, or as retiring.
     fn note(&mut self, index: u64, id: Waiting, track: Track) {
-        match track.next {
-            RETIRING => {
-                self.retiring.entry(index).or_default().insert(id, track.retired);
-            }
-            _ => {
-                self.pending.entry(index).or_default().insert(id, track);
-            }
-        }
+        let to = if track.retiring() { &mut self.retiring } else { &mut self.pending };
+        to.entry(index).or_default().insert(id, track);
     }
 
     /// Takes the versions, marks and builds of `loaded`, read from the LSM after a snapshot's data
@@ -383,6 +396,12 @@ impl Derived {
             self.pending.entry(index).or_default().insert((version, document), Track::default());
         }
     }
+}
+
+/// The versions of `passed` that retire the derived writes of the versions before them: all but
+/// the copies, whose origin's derived writes are their own.
+fn retiring_before(passed: &[(Waiting, Track)]) -> Vec<Waiting> {
+    passed.iter().filter(|(_, t)| t.retires_before()).map(|(id, _)| id.clone()).collect()
 }
 
 /// Zero bytes: the value of a version that waits for its first ordinal, with no retired bytes.
@@ -582,9 +601,6 @@ impl RangeSm {
         version: Hlc,
         wait: &mut dyn FnMut(&RefCell<Lsm>) -> bool,
     ) -> Result<Option<Option<Vec<Passage>>>, DerivedReadError> {
-        /// Copies a read follows at most: a copy names a version with its own vectors, and one
-        /// more hop covers a copy of a copy the leader proposed before the first one applied.
-        const MAX_HOPS: usize = 4;
         let waits = |v: Hlc| {
             self.derived
                 .pending
@@ -592,7 +608,7 @@ impl RangeSm {
                 .is_some_and(|p| p.contains_key(&(v, document.to_vec())))
         };
         let mut at = version;
-        for _ in 0..MAX_HOPS {
+        for _ in 0..MAX_COPY_HOPS {
             if waits(at) {
                 return Ok(Some(None));
             }
@@ -658,20 +674,28 @@ impl RangeSm {
             return Ok(None);
         };
         // The span also holds the derived writes of documents whose key starts with this one's.
-        let mut newest: Option<(Hlc, u64)> = None;
+        // Per version, its bytes and the version it copies, if it is a copy.
+        let mut versions: BTreeMap<Hlc, (u64, Option<Hlc>)> = BTreeMap::new();
         for (k, v) in &pairs {
             let Some(d) = teseladb_keys::space::DerivedKey::of(k) else { continue };
             if d.document != document || d.version > version || (d.version == version && !own) {
                 continue;
             }
-            let size = derived_size(k, v);
-            newest = match newest {
-                Some((at, bytes)) if at == d.version => Some((at, bytes + size)),
-                Some((at, _)) if at > d.version => newest,
-                _ => Some((d.version, size)),
-            };
+            let entry = versions.entry(d.version).or_default();
+            entry.0 += derived_size(k, v);
+            if v.get(1) == Some(&CONTENT_COPY) {
+                entry.1 = v.get(2..).and_then(decode_hlc);
+            }
         }
-        Ok(Some(newest.map_or(0, |(_, bytes)| bytes)))
+        // A copy retires with its origin's derived writes, which it inherited.
+        let mut total = 0;
+        let mut at = versions.keys().next_back().copied();
+        for _ in 0..MAX_COPY_HOPS {
+            let Some((bytes, origin)) = at.and_then(|v| versions.get(&v)) else { break };
+            total += bytes;
+            at = origin.filter(|o| at.is_some_and(|v| *o < v));
+        }
+        Ok(Some(total))
     }
 
     /// `DerivedWrite` (026 FR-065): applies the order of `body` by the rules of the contract.
@@ -734,11 +758,17 @@ impl RangeSm {
         let mut retiring = self.derived.retiring.get(&h.index).cloned().unwrap_or_default();
         // The first order of a version brings its retired bytes; the later ones keep them.
         let track = after.get(&id).copied().unwrap_or_default();
-        let retired_bytes = if track.next == 0 { w.retired } else { track.retired };
+        let copy = matches!(w.content, Content::Copy(_));
+        let retired_bytes = match (copy, track.next) {
+            (true, _) => 0,
+            (false, 0) => w.retired,
+            (false, _) => track.retired,
+        };
         match w.last {
             true => {
                 after.remove(&id);
-                retiring.insert(id.clone(), retired_bytes);
+                let next = if copy { COPY_RETIRING } else { RETIRING };
+                retiring.insert(id.clone(), Track { next, retired: retired_bytes });
             }
             false => {
                 after.insert(id.clone(), Track { next, retired: retired_bytes });
@@ -748,15 +778,15 @@ impl RangeSm {
         // The versions the mark and the GC threshold passed retire what they replaced (026
         // FR-066): no read asks for a mark between them and what they replaced.
         let passed = take_passed(&mut retiring, mark.min(self.gc_threshold));
-        let retired: Vec<Waiting> = passed.iter().map(|(id, _)| id.clone()).collect();
-        let retired_keys: Vec<Vec<u8>> = retired
+        let retired_keys: Vec<Vec<u8>> = passed
             .iter()
-            .filter(|r| **r != id)
-            .map(|(v, d)| pending_key(self.range, h.index, *v, d))
+            .filter(|(r, _)| *r != id)
+            .map(|((v, d), _)| pending_key(self.range, h.index, *v, d))
             .collect();
+        let retired = retiring_before(&passed);
         let own_value = match (w.last, retiring.get(&id)) {
             (false, _) => Some(Track { next, retired: retired_bytes }.value()),
-            (true, Some(bytes)) => Some(Track { next: RETIRING, retired: *bytes }.value()),
+            (true, Some(t)) => Some(t.value()),
             (true, None) => None,
         };
         writes.push(match &own_value {
@@ -768,7 +798,7 @@ impl RangeSm {
             kind: Kind::Delete,
             value: &[],
         }));
-        let live = self.live_after_derived(ctx, added, passed.iter().map(|(_, b)| *b).sum());
+        let live = self.live_after_derived(ctx, added, passed.iter().map(|(_, t)| t.retired).sum());
         let (live_key, live_value) = (super::live_key(self.range), live.to_be_bytes());
         writes.push(EntryWrite { key: &live_key, kind: Kind::Put, value: &live_value });
         let (mark_key, mark_value) = (embed_mark_key(self.range, h.index), encode_hlc(mark));

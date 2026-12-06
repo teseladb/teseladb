@@ -3,6 +3,7 @@
 //! delivery of its vectors to the indexer with their version, and the embedding mark.
 
 mod backfill;
+mod copy;
 mod mark;
 mod stall;
 
@@ -657,11 +658,13 @@ fn the_stored_passages_of_a_version_read_back() {
     assert_eq!(read(&mut r, b"\x01b", ts(20)), both, "a copy gives its origin's passages");
     assert_eq!(read(&mut r, b"\x01c", ts(15)), None, "still waiting for its order");
     assert_eq!(read(&mut r, b"\x01d", ts(31)), Some(vec![]), "no vector");
-    // Once the mark and the threshold pass 20 the origin's derived writes retire: the copy gives
-    // nothing.
+    // Once the mark and the threshold pass 20 the copy still gives its origin's passages: a copy
+    // inherits them, and they retire with it (`derived-writes.md`).
     r.derived(ts(33), &vectors(b"\x01c", ts(15), &[0], true));
     r.gc(ts(34), ts(20));
-    assert_eq!(read(&mut r, b"\x01b", ts(20)), None);
+    assert_eq!(read(&mut r, b"\x01b", ts(20)), both, "the copy keeps its origin's passages");
+    let mut r = reopen(r);
+    assert_eq!(read(&mut r, b"\x01b", ts(20)), both, "also after a restart");
 }
 
 /// 026 FR-066 («Bytes retirados»): the leader reads the bytes the stored derived writes of the

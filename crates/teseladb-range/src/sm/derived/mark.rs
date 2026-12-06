@@ -12,7 +12,7 @@ use teseladb_lsm::{EntryWrite, Kind, Lsm, LsmError};
 use teseladb_multiraft::{ApplyCtx, ApplyError};
 use teseladb_types::GroupId;
 
-use super::{Derived, Track, Waiting, below, pending_key, scan_local};
+use super::{Derived, Track, Waiting, below, pending_key, retiring_before, scan_local};
 use crate::sm::{RangeSm, decode_hlc, encode_hlc, local_key};
 
 /// Local key of the highest closed mark the range published with an index of levels 2 and 3:
@@ -25,15 +25,15 @@ pub fn closed_bound_key(range: GroupId) -> Vec<u8> {
     local_key(range, CLOSED_BOUND)
 }
 
-/// Takes from `retiring` the versions at or below `limit`, with their retired bytes.
+/// Takes from `retiring` the versions at or below `limit`, with their tracks.
 pub(super) fn take_passed(
-    retiring: &mut BTreeMap<Waiting, u64>,
+    retiring: &mut BTreeMap<Waiting, Track>,
     limit: Hlc,
-) -> Vec<(Waiting, u64)> {
-    let passed: Vec<(Waiting, u64)> = retiring
+) -> Vec<(Waiting, Track)> {
+    let passed: Vec<(Waiting, Track)> = retiring
         .iter()
         .take_while(|((v, _), _)| *v <= limit)
-        .map(|(id, bytes)| (id.clone(), *bytes))
+        .map(|(id, track)| (id.clone(), *track))
         .collect();
     retiring.retain(|(v, _), _| *v > limit);
     passed
@@ -111,7 +111,7 @@ impl RangeSm {
             }
             let keys: Vec<Vec<u8>> =
                 passed.iter().map(|((v, d), _)| pending_key(self.range, index, *v, d)).collect();
-            let bytes = passed.iter().map(|(_, b)| *b).sum();
+            let bytes = passed.iter().map(|(_, t)| t.retired).sum();
             let live = self.live_after_derived(ctx, 0, bytes);
             let (live_key, live_value) = (crate::sm::live_key(self.range), live.to_be_bytes());
             let mut writes: Vec<EntryWrite<'_>> = keys
@@ -120,8 +120,7 @@ impl RangeSm {
                 .collect();
             writes.push(EntryWrite { key: &live_key, kind: Kind::Put, value: &live_value });
             self.write(ctx.index, ctx.ts, &writes)?;
-            let retired: Vec<Waiting> = passed.into_iter().map(|(id, _)| id).collect();
-            self.retire_before(index, &retired, ctx)?;
+            self.retire_before(index, &retiring_before(&passed), ctx)?;
             self.live = live;
             self.derived.retiring.insert(index, retiring);
         }
