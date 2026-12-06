@@ -261,6 +261,38 @@ fn functions_nest_down_to_the_limit() {
     assert_eq!(e, FunctionError::TooDeep { op: format!("F{MAX_FUNCTION_DEPTH}") });
 }
 
+/// `levels` functions, each calling the next `fan_out` times in a row, the last one `Identity`.
+fn fan_out_tree(levels: usize, fan_out: usize) -> Vec<String> {
+    (0..levels)
+        .map(|i| {
+            let callee = if i + 1 == levels { "Identity".to_string() } else { format!("{TEST}.F{}", i + 1) };
+            let calls: Vec<String> = (0..fan_out)
+                .map(|k| {
+                    let input = if k == 0 { "a".to_string() } else { format!("t{}", k - 1) };
+                    let output = if k + 1 == fan_out { "b".to_string() } else { format!("t{k}") };
+                    format!("{output} = {callee} ({input})")
+                })
+                .collect();
+            format!(
+                "<domain: \"{TEST}\", opset_import: [\"\" : 22, \"{TEST}\" : 1]> F{i} (a) => (b) {{ {} }}",
+                calls.join(" ")
+            )
+        })
+        .collect()
+}
+
+// FunctionTest of the original's cumulative expansion limit (fix between 1.29.0 and 1.31.1, 026 T338): a tree of
+// calls within the depth limit that would expand past a million nodes is refused while it expands.
+#[test]
+fn function_expansion_past_the_node_limit_is_refused() {
+    let g = main_graph(&format!("y = {TEST}.F0 (x)"));
+    let small = expand(&g, &source(&fan_out_tree(3, 10))).expect("a thousand nodes expand");
+    assert_eq!(small.nodes.len(), 1000);
+    let e = expand(&g, &source(&fan_out_tree(6, 10))).expect_err("past the limit");
+    assert!(matches!(e, FunctionError::ExpansionLimit { .. }), "{e}");
+    assert!(e.to_string().contains("expansion limit"), "{e}");
+}
+
 #[test]
 fn a_recursive_function_is_refused() {
     let g = main_graph(&format!("y = {TEST}.R (x)"));
