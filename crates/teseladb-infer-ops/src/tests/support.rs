@@ -210,6 +210,14 @@ impl OpTester {
         self
     }
 
+    /// Leaves out an optional output of element type `T`, as the original's `AddOptionalOutputEdge`: the node does
+    /// not produce it and the run does not compare it.
+    pub(crate) fn add_optional_output_edge<T: Element>(&mut self) -> &mut Self {
+        let operand = Operand { missing: true, ..self.operand::<T>(&[0], &[]) };
+        self.outputs.push(operand);
+        self
+    }
+
     /// Adds an expected output of shape `dims`.
     pub(crate) fn add_output<T: Element>(&mut self, dims: &[usize], values: &[T]) -> &mut Self {
         let operand = self.operand(dims, values);
@@ -254,6 +262,21 @@ impl OpTester {
         self
     }
 
+    /// Adds an attribute of floats.
+    pub(crate) fn add_attribute_floats(&mut self, name: &str, values: &[f32]) -> &mut Self {
+        self.attributes
+            .push(Attribute { name: name.to_string(), value: AttrValue::Floats(values.to_vec()) });
+        self
+    }
+
+    /// Adds an attribute of strings.
+    pub(crate) fn add_attribute_strings(&mut self, name: &str, values: &[&str]) -> &mut Self {
+        let values = values.iter().map(|v| v.as_bytes().to_vec()).collect();
+        self.attributes
+            .push(Attribute { name: name.to_string(), value: AttrValue::Strings(values) });
+        self
+    }
+
     /// Adds a string attribute.
     pub(crate) fn add_attribute_string(&mut self, name: &str, value: &str) -> &mut Self {
         self.attributes.push(Attribute {
@@ -292,7 +315,9 @@ impl OpTester {
             overload: String::new(),
             version: self.version,
             inputs: (0..inputs).map(|i| (!self.inputs[i as usize].missing).then_some(i)).collect(),
-            outputs: (inputs..count).map(Some).collect(),
+            outputs: (inputs..count)
+                .map(|i| (!self.outputs[(i - inputs) as usize].missing).then_some(i))
+                .collect(),
             attributes: self.attributes.clone(),
         };
         let weight = |i: &u32| self.inputs[*i as usize].initializer;
@@ -306,7 +331,9 @@ impl OpTester {
             name: String::new(),
             values,
             inputs: (0..inputs).filter(|i| !weight(i) && given(i)).collect(),
-            outputs: (inputs..count).collect(),
+            outputs: (inputs..count)
+                .filter(|&i| !self.outputs[(i - inputs) as usize].missing)
+                .collect(),
             initializers,
             nodes: vec![node],
         }
@@ -331,24 +358,36 @@ impl OpTester {
         }
         let inputs: Vec<Option<&Tensor<'_>>> =
             self.inputs.iter().map(|t| (!t.missing).then_some(&t.tensor)).collect();
-        let mut slots: Vec<KernelOutput> =
-            self.outputs.iter().map(|t| KernelOutput::new(t.tensor.dtype())).collect();
+        let mut slots: Vec<KernelOutput> = self
+            .outputs
+            .iter()
+            .map(|t| {
+                if t.missing { KernelOutput::unused() } else { KernelOutput::new(t.tensor.dtype()) }
+            })
+            .collect();
         let mut memory = JobMemory::new(TEST_MEMORY_BYTES);
         let mut ctx = KernelContext::new(node, &inputs, &mut slots, &mut memory, &self.parallel);
         kernel.compute(&mut ctx).map_err(|e| e.to_string())?;
         slots
             .iter_mut()
+            .zip(&self.outputs)
             .enumerate()
-            .map(|(i, s)| s.take().ok_or_else(|| format!("output {i} not produced")))
+            .filter(|(_, (_, want))| !want.missing)
+            .map(|(i, (s, _))| s.take().ok_or_else(|| format!("output {i} not produced")))
             .collect()
+    }
+
+    /// The expected outputs the node produces: all but those left out.
+    fn given_outputs(&self) -> impl Iterator<Item = &Operand> {
+        self.outputs.iter().filter(|t| !t.missing)
     }
 
     /// Runs the node and fails unless every output is the expected one.
     pub(crate) fn run(&mut self) {
         let label = format!("{} at opset {}", self.op_type, self.version);
         let got = self.outputs().unwrap_or_else(|e| panic!("{label}: {e}"));
-        assert_eq!(got.len(), self.outputs.len(), "{label}: number of outputs");
-        for (i, (have, want)) in got.iter().zip(&self.outputs).enumerate() {
+        assert_eq!(got.len(), self.given_outputs().count(), "{label}: number of outputs");
+        for (i, (have, want)) in got.iter().zip(self.given_outputs()).enumerate() {
             let result = if want.sorted {
                 compare_sorted(&want.tensor, have, self.rtol, self.atol)
             } else {
@@ -395,11 +434,13 @@ impl OpTester {
             return None;
         }
         let inferred = model.graph.values.iter().skip(given).map(|v| v.ty.as_ref());
-        self.outputs.iter().zip(inferred).find_map(|(want, ty)| {
-            let source = ty.and_then(|t| t.shape.as_ref())?;
-            let mut target = SymbolicShape::from_fixed(want.tensor.shape()).dims().to_vec();
-            merge_shape(source.dims(), &mut target).err().map(|e| e.to_string())
-        })
+        self.outputs.iter().zip(inferred).filter(|(want, _)| !want.missing).find_map(
+            |(want, ty)| {
+                let source = ty.and_then(|t| t.shape.as_ref())?;
+                let mut target = SymbolicShape::from_fixed(want.tensor.shape()).dims().to_vec();
+                merge_shape(source.dims(), &mut target).err().map(|e| e.to_string())
+            },
+        )
     }
 
     /// Runs the node and fails unless it fails with a reason that holds `expected`: the reason of the shape

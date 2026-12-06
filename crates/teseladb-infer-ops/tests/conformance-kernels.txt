@@ -148,3 +148,8 @@ MaxPool
 # The convolutions (nn/conv, T254).
 Conv
 ConvTranspose
+
+# The recurrent operators (rnn, T256).
+GRU
+LSTM
+RNN
