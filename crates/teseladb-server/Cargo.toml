@@ -82,6 +82,9 @@ name = "embed_redefine"
 harness = false
 
 [[test]]
+name = "embed_views"
+harness = false
+[[test]]
 name = "embed_large_document"
 harness = false
 
