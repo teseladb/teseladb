@@ -10,3 +10,4 @@ mod qlinearconv_op;
 mod qlinearconv_paths;
 mod quantize_linear;
 mod quantize_linear_matmul;
+mod split;

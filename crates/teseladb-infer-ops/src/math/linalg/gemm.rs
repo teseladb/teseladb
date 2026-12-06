@@ -9,18 +9,21 @@
 //! `M × N` ([`GemmHelper`]). As the original, C is first copied into Y and the product then runs with `beta` on Y;
 //! with no C, or `beta` 0, the product overwrites Y. With `K` 0 Y keeps C as it is broadcast, without `beta`, or zeros.
 //! An `f32` B that is a weight of the graph is packed once before the first run, as the original's `PrePack`. The
-//! original's thread pool splits the product; here blocks of rows of Y go to the job's threads (D-237, T280).
+//! product goes with the job's threads to the math library, which splits it as the original's `MlasGemm` does (T280).
 
 use teseladb_infer::exec::{
     KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
 };
 use teseladb_infer::tensor::{DataType, Element, Tensor, TensorShape};
-use teseladb_infer_math::gemm::{Gemm as Product, PackedB, PackedGemm, Transpose};
+use teseladb_infer_math::gemm::{
+    Gemm as Product, PackedB, PackedGemm, Transpose, gemm_batch, packed_gemm_batch,
+};
 use teseladb_infer_math::platform::FloatKernel;
 
-use super::matmul::for_each_block;
 use super::{Range, T, def_with, gemm_error};
 use crate::activation::Activation;
+use crate::cpu::float_kernel;
+use crate::math::unary::elements;
 
 const RANGES: &[Range] = &[(7, Some(8)), (9, Some(10)), (11, Some(12)), (13, None)];
 const TYPES: &[DataType] = &[DataType::F32, DataType::F64];
@@ -203,22 +206,20 @@ impl Gemm {
         let (a, b) = (a.as_slice::<F>()?, b.as_slice::<F>()?);
         let lda = if self.trans_a { p.m } else { p.k };
         let ldb = if self.trans_b { p.k } else { p.n };
-        for_each_block(parallel, y, (1, p.m, p.n), &|block, out| {
-            let gemm = Product {
-                trans_a: transpose(self.trans_a),
-                trans_b: transpose(self.trans_b),
-                m: block.rows,
-                n: p.n,
-                k: p.k,
-                alpha,
-                a: &a[if self.trans_a { block.row } else { block.row * lda }..],
-                lda,
-                b,
-                ldb,
-                beta,
-            };
-            gemm.run(self.kernel, out, p.n).map_err(gemm_error)
-        })?;
+        let gemm = Product {
+            trans_a: transpose(self.trans_a),
+            trans_b: transpose(self.trans_b),
+            m: p.m,
+            n: p.n,
+            k: p.k,
+            alpha,
+            a,
+            lda,
+            b,
+            ldb,
+            beta,
+        };
+        gemm_batch(parallel, self.kernel, &[gemm], vec![&mut *y], p.n).map_err(gemm_error)?;
         self.activate(y);
         Ok(())
     }
@@ -239,18 +240,17 @@ impl Gemm {
         };
         let a = a.as_slice::<f32>()?;
         let lda = if self.trans_a { p.m } else { p.k };
-        for_each_block(parallel, y, (1, p.m, p.n), &|block, out| {
-            let gemm = PackedGemm {
-                trans_a: transpose(self.trans_a),
-                m: block.rows,
-                alpha: self.alpha,
-                a: &a[if self.trans_a { block.row } else { block.row * lda }..],
-                lda,
-                b: &packed.0,
-                beta,
-            };
-            gemm.run(self.kernel, out, p.n).map_err(gemm_error)
-        })?;
+        let gemm = PackedGemm {
+            trans_a: transpose(self.trans_a),
+            m: p.m,
+            alpha: self.alpha,
+            a,
+            lda,
+            b: &packed.0,
+            beta,
+        };
+        packed_gemm_batch(parallel, self.kernel, &[gemm], vec![&mut *y], p.n)
+            .map_err(gemm_error)?;
         self.activate(y);
         Ok(())
     }
@@ -273,10 +273,33 @@ impl OpKernel for Gemm {
         }
         let dims = weight.shape().dims();
         let (k, n) = if self.trans_b { (dims[1], dims[0]) } else { (dims[0], dims[1]) };
-        let b = PackedB::new(transpose(self.trans_b), n, k, weight.as_slice::<f32>()?, dims[1])
-            .map_err(gemm_error)?;
+        // A weight of the file is borrowed: its elements are read, not viewed.
+        let values = elements::<f32>(weight)?;
+        let b = PackedB::new(transpose(self.trans_b), n, k, values, dims[1]).map_err(gemm_error)?;
         self.packed = Some((b, *weight.shape()));
         Ok(true)
+    }
+
+    fn packed_bytes(&self) -> usize {
+        self.packed.as_ref().map_or(0, |(b, _)| b.size_in_bytes())
+    }
+
+    fn packed_buffers<'s>(&'s self, out: &mut Vec<&'s [u8]>) {
+        out.extend(self.packed.as_ref().map(|(b, _)| b.bytes()));
+    }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
+    }
+
+    /// The panels of B have one layout with every kernel.
+    fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
+        if input != 1 || weight.dtype() != DataType::F32 || weight.shape().rank() != 2 {
+            return None;
+        }
+        let dims = weight.shape().dims();
+        let (k, n) = if self.trans_b { (dims[1], dims[0]) } else { (dims[0], dims[1]) };
+        Some(PackedB::bytes_for(n, k).unwrap_or(usize::MAX))
     }
 }
 
@@ -305,7 +328,7 @@ pub(crate) fn create_with_activation(
         alpha: info.attr_float_or("alpha", 1.0)?,
         beta: info.attr_float_or("beta", 1.0)?,
         packed: None,
-        kernel: FloatKernel::detect(),
+        kernel: float_kernel(info),
         activation,
     }))
 }

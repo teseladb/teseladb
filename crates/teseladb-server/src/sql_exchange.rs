@@ -573,17 +573,24 @@ pub fn send(me: NodeId, to: NodeId, frame: SqlFrame) -> bool {
         return true;
     }
     let bytes = rows_len(&frame);
-    let core = wait::this_shard().unwrap_or(0) as usize;
-    let cores = CORES.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(sender) = cores.get(core).or_else(|| cores.first()) else {
-        return false;
-    };
-    let sent = sender.send(CoreInput::App(NodeMsg::SqlOut(to, PeerMsg::Sql(frame)))).is_ok();
+    let sent = send_peer(to, PeerMsg::Sql(frame));
     if sent {
         FRAMES_OUT.fetch_add(1, Ordering::Relaxed);
         BYTES_OUT.fetch_add(bytes, Ordering::Relaxed);
     }
     sent
+}
+
+/// Sends `msg`, a frame that is not the core's own, to node `to` through the core of the caller's shard (or core 0, from
+/// a thread that is not a shard, such as an inference thread), which writes it on its connection; whether a core took
+/// it.
+pub fn send_peer(to: NodeId, msg: PeerMsg) -> bool {
+    let core = wait::this_shard().unwrap_or(0) as usize;
+    let cores = CORES.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(sender) = cores.get(core).or_else(|| cores.first()) else {
+        return false;
+    };
+    sender.send(CoreInput::App(NodeMsg::SqlOut(to, msg))).is_ok()
 }
 
 /// The statement ended on this node: its endpoints and the frames that wait for them go.

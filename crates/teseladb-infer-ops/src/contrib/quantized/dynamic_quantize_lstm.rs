@@ -48,7 +48,7 @@ struct DynamicQuantizeLstm {
 pub(super) fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     Ok(Box::new(DynamicQuantizeLstm {
         base: LstmBase::new(info)?,
-        quant_kernel: QuantKernel::detect(),
+        quant_kernel: crate::cpu::quant_kernel(info),
         packed_w: None,
         packed_r: None,
     }))
@@ -175,6 +175,46 @@ impl OpKernel for DynamicQuantizeLstm {
             self.packed_r = packed;
         }
         Ok(is_packed)
+    }
+
+    fn packed_bytes(&self) -> usize {
+        [&self.packed_w, &self.packed_r]
+            .into_iter()
+            .flatten()
+            .flat_map(|p| &p.directions)
+            .map(PackedQuantB::size_in_bytes)
+            .sum()
+    }
+
+    fn packed_buffers<'s>(&'s self, out: &mut Vec<&'s [u8]>) {
+        out.extend(
+            [&self.packed_w, &self.packed_r]
+                .into_iter()
+                .flatten()
+                .flat_map(|p| &p.directions)
+                .flat_map(PackedQuantB::buffers),
+        );
+    }
+
+    /// The weight of each direction packed, the same with every kernel: the panels have one layout for all of them.
+    fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
+        if input != IN_W && input != IN_R {
+            return None;
+        }
+        let dims = weight.shape().dims();
+        let nd = self.base.num_directions();
+        if dims.len() != 3
+            || dims[0] != nd
+            || i64::try_from(dims[2]).ok() != Some(4 * self.base.hidden_size())
+        {
+            return None;
+        }
+        let direction = PackedQuantB::bytes_for(dims[2], dims[1]);
+        Some(direction.and_then(|d| d.checked_mul(nd)).unwrap_or(usize::MAX))
+    }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (None, Some(self.quant_kernel.name()))
     }
 
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {

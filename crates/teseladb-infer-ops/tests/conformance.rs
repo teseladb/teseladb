@@ -11,19 +11,29 @@
 //! The cases are fetched with `scripts/fetch-pinned.sh scripts/conformance-cases.sha256`; the harness is in
 //! `support/`. The list of tests is checked against the operators of the cases, so none is left without its test, and
 //! the ledger against the list. Under Miri a listed operator runs its first case only and the others none.
+//!
+//! The cases run with the fastest math kernels of the CPU, or with those `TESELADB_INFER_FLOAT_KERNEL` and
+//! `TESELADB_INFER_QUANT_KERNEL` name (T328): `scripts/infer-conformance.sh` runs them with each kernel of the CPU
+//! forced in turn, reading the kernels and the registry from the lines two tests here print.
 
 mod support;
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use support::{Case, CaseFailure, Suite, compare, platform, run_case};
+use support::{Case, CaseFailure, Suite, case_cpu, compare, forced_cpu, platform, run_case};
 use teseladb_infer::exec::KernelRegistry;
 use teseladb_infer::onnx::normalize_domain;
 use teseladb_infer::tensor::{JobMemory, Tensor, TensorShape};
+use teseladb_infer_math::platform::FloatKernel;
+use teseladb_infer_math::qgemm::QuantKernel;
 
 /// The ledger of the operators whose cases pass.
 const LEDGER: &str = include_str!("conformance-kernels.txt");
+/// The first word of the lines `scripts/infer-conformance.sh` reads.
+const FLOAT_KERNEL_LINE: &str = "float-kernel";
+const QUANT_KERNEL_LINE: &str = "quant-kernel";
+const KERNEL_LINE: &str = "kernel";
 
 /// The operators of the ledger, in its order: every line that is not empty or a comment.
 fn ledger() -> Vec<&'static str> {
@@ -245,6 +255,56 @@ operators! {
 }
 
 // The harness itself.
+
+#[test]
+fn a_forced_kernel_is_the_target_of_the_cases() {
+    let scalar =
+        forced_cpu(Some("scalar"), Some("scalar")).expect("every CPU has the scalar kernels");
+    assert_eq!((scalar.float_kernel(), scalar.quant_kernel()), ("scalar", "scalar"));
+    let float_only = forced_cpu(Some("scalar"), None).expect("scalar");
+    assert_eq!(float_only.float_kernel(), "scalar");
+    assert_eq!(float_only.quant_kernel(), QuantKernel::detect().name());
+    assert_eq!(forced_cpu(None, None), Ok(teseladb_infer_ops::cpu::detected_cpu()));
+    let absent = forced_cpu(Some("no-such-kernel"), None).expect_err("an unknown kernel");
+    assert!(absent.contains("no-such-kernel"), "{absent}");
+    let absent = forced_cpu(None, Some("no-such-kernel")).expect_err("an unknown kernel");
+    assert!(absent.contains("no-such-kernel"), "{absent}");
+}
+
+/// The math kernels of this CPU, one line each (`float-kernel <name>`, `quant-kernel <name>`), which
+/// `scripts/infer-conformance.sh` reads to force each one in turn.
+#[test]
+fn the_math_kernels_of_this_cpu() {
+    let floats: Vec<&str> = FloatKernel::available().into_iter().map(FloatKernel::name).collect();
+    let quants: Vec<&str> = QuantKernel::available().into_iter().map(QuantKernel::name).collect();
+    for name in &floats {
+        println!("{FLOAT_KERNEL_LINE} {name}");
+    }
+    for name in &quants {
+        println!("{QUANT_KERNEL_LINE} {name}");
+    }
+    assert_eq!((floats[0], quants[0]), ("scalar", "scalar"));
+    let cpu = case_cpu();
+    assert!(floats.contains(&cpu.float_kernel()) && quants.contains(&cpu.quant_kernel()));
+}
+
+/// Every kernel of the registry, one line each (`kernel`, domain, operator, first and last version, by tabs), which
+/// `scripts/infer-conformance.sh` checks the in-scope rows of the table of operators against.
+#[test]
+fn the_registry_lists_its_kernels() {
+    let lines: Vec<String> = cpu_kernels()
+        .iter()
+        .map(|k| {
+            let def = k.def();
+            let (since, until) = def.since_version();
+            format!("{KERNEL_LINE}\t{}\t{}\t{since}\t{until}", def.domain(), def.op_name())
+        })
+        .collect();
+    for line in &lines {
+        println!("{line}");
+    }
+    assert!(lines.iter().any(|l| l.contains("\tAbs\t")), "no kernel of Abs");
+}
 
 #[test]
 fn every_operator_of_the_cases_has_its_test() {

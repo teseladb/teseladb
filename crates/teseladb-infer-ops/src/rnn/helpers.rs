@@ -11,7 +11,7 @@
 
 use teseladb_infer::exec::{KernelError, KernelInfo, Parallel};
 use teseladb_infer::model::AttrValue;
-use teseladb_infer_math::gemm::{Element as GemmElement, Gemm, Transpose};
+use teseladb_infer_math::gemm::{Element as GemmElement, Gemm, Transpose, gemm_batch};
 use teseladb_infer_math::platform::FloatKernel;
 use teseladb_infer_math::qgemm::{QGemm, QuantB, QuantKernel, QuantOperand, ZeroPointB};
 
@@ -297,12 +297,15 @@ pub(crate) fn reverse_sequence<T: Copy>(
 }
 
 /// The original's `ComputeGemm` with unpacked weights: `C = alpha · A · B^T + beta · C`, with `A` of `m × k`,
-/// `B` the weights of `n × k` and `C` of `m × n` with leading dimension `ldc`.
+/// `B` the weights of `n × k` and `C` of `m × n` with leading dimension `ldc`, split over the threads of `parallel` as
+/// the original's `GemmEx` passes its pool to `MlasGemm` (`rnn_helpers.cc:216-250`).
 ///
 /// # Errors
 ///
 /// [`KernelError::Invalid`] when a slice is shorter than its matrix (the original's `ORT_ENFORCE`).
-pub(crate) fn compute_gemm<T: GemmElement>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_gemm<T: GemmElement + Send + Sync>(
+    parallel: &dyn Parallel,
     kernel: FloatKernel,
     (m, n, k): (usize, usize, usize),
     (alpha, beta): (T, T),
@@ -311,7 +314,7 @@ pub(crate) fn compute_gemm<T: GemmElement>(
     c: &mut [T],
     ldc: usize,
 ) -> Result<(), KernelError> {
-    Gemm {
+    let product = Gemm {
         trans_a: Transpose::No,
         trans_b: Transpose::Yes,
         m,
@@ -323,9 +326,8 @@ pub(crate) fn compute_gemm<T: GemmElement>(
         b: weights,
         ldb: k,
         beta,
-    }
-    .run(kernel, c, ldc)
-    .map_err(|e| invalid(e.to_string()))
+    };
+    gemm_batch(parallel, kernel, &[product], vec![c], ldc).map_err(|e| invalid(e.to_string()))
 }
 
 /// Quantized weights of `k × n` (the original's `GemmWeights<uint8_t>` with its `QuantizationParameter`): as stored or

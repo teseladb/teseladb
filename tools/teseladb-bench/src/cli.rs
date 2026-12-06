@@ -52,7 +52,16 @@ pub struct Args {
     pub model_file: Option<PathBuf>,
     /// Where `embed` writes its measure file for `teseladb-runs/embed_record.py` (`--measure`).
     pub measure: Option<PathBuf>,
+    /// Repetitions of each case of `infer-kernels` (`--repetitions`, 026 T233).
+    pub repetitions: usize,
+    /// The CPU the caller pinned `infer-kernels` to (`--cpu`), for its measure file.
+    pub cpu: u64,
+    /// The cases of `infer-kernels` whose name holds it (`--filter`), every case without it.
+    pub filter: Option<String>,
 }
+
+/// Repetitions of `infer-kernels` by default, as the original's kernel bench is run (026 T049).
+pub const DEFAULT_REPETITIONS: usize = 5;
 
 /// Output format of `--format`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -94,6 +103,9 @@ impl Default for Args {
             model: None,
             model_file: None,
             measure: None,
+            repetitions: DEFAULT_REPETITIONS,
+            cpu: 0,
+            filter: None,
         }
     }
 }
@@ -104,11 +116,13 @@ pub const USAGE: &str = "usage: teseladb-bench --scenario raftlog|raftlog-recove
                          split|add-node|rebalance|reference|wire|crud|rest|index-write|index-read|\
                          index-build-load|aggregate|sort|group-large|spill|ingest|open-read|open-insert|profile-a..profile-e|fle-query|txn|txn-readers|contention|\
                          tls-handshake|scram|timeseries|changestream-lag|reshard|search-term|search-multi|\
-                         search-phrase|search-fuzzy|search-visibility|vector-search|vector|embed|cores-curve|disk-usage|\
+                         search-phrase|search-fuzzy|search-visibility|vector-search|vector|vector-sql|embed|infer-kernels|\
+                         cores-curve|disk-usage|\
                          ycsb-a..ycsb-f [--data dir] [--json file] \
                          [--duration 3s] [--warmup 10s] [--records N] [--groups N] [--format text|json] \
                          [--target host:port] [--concurrency N] [--rate ops/s] [--max-cores N] [--skip-load] \
                          [--corpus file] [--model name] [--model-file file] [--measure file] \
+                         [--repetitions N] [--cpu N] [--filter text] \
                          [--baseline file] [--save-baseline file]\n       \
                          teseladb-bench --compare report.json --baseline file\n       \
                          teseladb-bench --versus a.json,b.json --reference c.json,d.json";
@@ -192,6 +206,15 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--model" => out.model = Some(value()?),
             "--model-file" => out.model_file = Some(PathBuf::from(value()?)),
             "--measure" => out.measure = Some(PathBuf::from(value()?)),
+            "--repetitions" => {
+                out.repetitions = value()?
+                    .parse()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or("--repetitions needs a number above 0")?
+            }
+            "--cpu" => out.cpu = value()?.parse().map_err(|_| "--cpu needs a CPU number")?,
+            "--filter" => out.filter = Some(value()?),
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("unknown option: {other}\n{USAGE}")),
         }

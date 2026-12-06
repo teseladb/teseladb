@@ -6,14 +6,155 @@
 //! carries the offset of the element it reads in each input, and an input of one element, or of the output's shape,
 //! is read without the walk.
 //!
-//! The work is split over the job's threads in stretches of [`ELEMENTS_PER_TASK`] output elements, as the unary
-//! family splits its own; each stretch starts its walk at its first element.
+//! The work is split over the job's threads as the original's `UntypedBroadcastTwo` with a cost per element splits it
+//! ([`Split::of_two`], `math/element_wise_ops.cc:2353-2400`, `element_wise_ops.h:971-1003`); each block starts its
+//! walk at its first element. The operators the original broadcasts without its thread pool walk on the calling
+//! thread.
 
+use teseladb_infer::exec::parallel::{TensorOpCost, try_parallel_for};
 use teseladb_infer::exec::{KernelError, Parallel};
 use teseladb_infer::tensor::TensorShape;
 use teseladb_infer::tensor::broadcast::{BroadcastError, broadcast_all, broadcast_strides};
 
-use crate::math::unary::ELEMENTS_PER_TASK;
+/// How the broadcast of two inputs splits over the job's threads: units of `unit` output elements of `cost` each.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Split {
+    /// Output elements of a unit: 1 when the whole output is one span, the span otherwise.
+    pub(crate) unit: usize,
+    /// The cost of a unit.
+    pub(crate) cost: TensorOpCost,
+}
+
+impl Split {
+    /// The split of the original's `UntypedBroadcastTwo(context, funcs, unit_cost)` for inputs of shapes `a` and `b`
+    /// and elements of `sizes` bytes (input 0, input 1, output): with the output one span, `TryParallelFor` over its
+    /// elements of cost `{max(size 0, size 1), output size, unit_cost}`; otherwise over its spans, of cost
+    /// `{size 0 * span, output size * span, unit_cost * span}`.
+    pub(crate) fn of_two(
+        a: &[usize],
+        b: &[usize],
+        sizes: (usize, usize, usize),
+        unit_cost: f64,
+    ) -> Split {
+        let output: usize = broadcast_dims(a, b).iter().product();
+        let span = span_size(a, b);
+        let (in0, in1, out) = (sizes.0 as f64, sizes.1 as f64, sizes.2 as f64);
+        if span == output {
+            return Split {
+                unit: 1,
+                cost: TensorOpCost {
+                    bytes_loaded: in0.max(in1),
+                    bytes_stored: out,
+                    compute_cycles: unit_cost,
+                },
+            };
+        }
+        let s = span as f64;
+        Split {
+            unit: span.max(1),
+            cost: TensorOpCost {
+                bytes_loaded: in0 * s,
+                bytes_stored: out * s,
+                compute_cycles: unit_cost * s,
+            },
+        }
+    }
+}
+
+/// The dimensions of the broadcast of `a` and `b`, aligned at their last axes; an axis of 0 against 1 gives 0.
+fn broadcast_dims(a: &[usize], b: &[usize]) -> Vec<usize> {
+    let rank = a.len().max(b.len());
+    (0..rank)
+        .map(|i| {
+            let x = if i + a.len() >= rank { a[i + a.len() - rank] } else { 1 };
+            let y = if i + b.len() >= rank { b[i + b.len() - rank] } else { 1 };
+            if x.min(y) == 0 { 0 } else { x.max(y) }
+        })
+        .collect()
+}
+
+/// The first count of one input's walk in the original's `BroadcastIterator`: the output elements from the last axis
+/// on while the input keeps advancing, or keeps repeating, as on its first axis.
+struct FirstCount {
+    count: usize,
+    advancing: bool,
+    closed: bool,
+}
+
+impl FirstCount {
+    /// `Init(axis, largest)`.
+    fn init(axis: usize, largest: usize) -> FirstCount {
+        FirstCount { count: largest, advancing: axis > 1, closed: false }
+    }
+
+    /// `Append(axis, largest)`: an input that starts or stops repeating closes the first count.
+    fn append(&mut self, axis: usize, largest: usize) {
+        let advancing = axis > 1;
+        if advancing != self.advancing {
+            self.advancing = advancing;
+            self.closed = true;
+        }
+        if !self.closed {
+            self.count *= largest;
+        }
+    }
+}
+
+/// The span of the original's `Broadcaster` (`math/element_wise_ops.h:619-722`): the lesser of the first counts of
+/// the walks of `a` and `b`, built from their last axes as its constructor builds them.
+pub(crate) fn span_size(a: &[usize], b: &[usize]) -> usize {
+    let (min, max) = (a.len().min(b.len()), a.len().max(b.len()));
+    let at = |shape: &[usize], index: usize| shape[shape.len() - 1 - index];
+    let mut index = 0;
+    let (mut first, mut second);
+    if min == 0 {
+        (first, second) = match (a.is_empty(), b.is_empty()) {
+            (true, true) => (FirstCount::init(1, 1), FirstCount::init(1, 1)),
+            (true, false) => {
+                let axis = at(b, 0);
+                (FirstCount::init(1, axis), FirstCount::init(axis, axis))
+            }
+            (false, _) => {
+                let axis = at(a, 0);
+                (FirstCount::init(axis, axis), FirstCount::init(1, axis))
+            }
+        };
+        index = 1;
+    } else {
+        loop {
+            let (x, y) = (at(a, index), at(b, index));
+            let dim = if x.min(y) == 0 { 0 } else { x.max(y) };
+            if dim <= 1 && index + 1 < min {
+                index += 1;
+                continue;
+            }
+            (first, second) = (FirstCount::init(x, dim), FirstCount::init(y, dim));
+            index += 1;
+            break;
+        }
+    }
+    for i in index..min {
+        let (x, y) = (at(a, i), at(b, i));
+        if x.max(y) == 1 {
+            continue;
+        }
+        let dim = if x.min(y) == 0 { 0 } else { x.max(y) };
+        first.append(x, dim);
+        second.append(y, dim);
+    }
+    for i in index.max(min)..max {
+        if max == b.len() {
+            let axis = at(b, i);
+            first.append(1, axis);
+            second.append(axis, axis);
+        } else {
+            let axis = at(a, i);
+            first.append(axis, axis);
+            second.append(1, axis);
+        }
+    }
+    first.count.min(second.count)
+}
 
 /// How the output's elements map to those of the inputs.
 pub(crate) struct Layout {
@@ -75,25 +216,22 @@ impl Layout {
         self.shape
     }
 
-    /// Writes into `out` `f` of the offsets in each input of each output element, over the job's threads.
+    /// Writes into `out` `f` of the offsets in each input of each output element, on the calling thread, or over the
+    /// job's threads by `split`.
     pub(crate) fn fill<O: Send>(
         &self,
         parallel: &dyn Parallel,
+        split: Option<&Split>,
         out: &mut [O],
         f: &(dyn Fn(&[usize]) -> O + Sync),
     ) {
-        if parallel.degree_of_parallelism() <= 1 || out.len() <= ELEMENTS_PER_TASK {
+        let Some(split) = split else {
             self.walk(out, 0, f);
             return;
-        }
-        let mut tasks: Vec<_> = out
-            .chunks_mut(ELEMENTS_PER_TASK)
-            .enumerate()
-            .map(|(i, chunk)| move || self.walk(chunk, i * ELEMENTS_PER_TASK, f))
-            .collect();
-        let mut refs: Vec<&mut (dyn FnMut() + Send)> =
-            tasks.iter_mut().map(|t| t as &mut (dyn FnMut() + Send)).collect();
-        parallel.run(&mut refs);
+        };
+        try_parallel_for(parallel, out, split.unit, &split.cost, |units, chunk| {
+            self.walk(chunk, units.start * split.unit, f);
+        });
     }
 
     /// Writes the output elements from `start` on into `out`.

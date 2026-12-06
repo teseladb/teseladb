@@ -148,6 +148,15 @@ impl ModelEntry {
     }
 }
 
+/// The tag of a node that embeds for the leaders of other nodes (FR-083).
+pub const INFERENCE_TAG: (&str, &str) = ("workload", "inference");
+
+/// Whether `tags` (a node's, sorted by name) carry [`INFERENCE_TAG`].
+#[must_use]
+pub fn tagged_for_inference(tags: &[(String, String)]) -> bool {
+    tags.iter().any(|(k, v)| k == INFERENCE_TAG.0 && v == INFERENCE_TAG.1)
+}
+
 /// The name and version of a model.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ModelKey {
@@ -196,6 +205,23 @@ pub struct NodeInference {
     pub copies: BTreeSet<ModelCopy>,
     /// The memory of models it has left (`--embed-model-memory-bytes` less its copies).
     pub model_memory_free: u64,
+    /// The instructions of its CPU and the math kernels it picked with them (FR-009).
+    pub cpu: CpuKernels,
+    /// Its inference threads (`--inference-threads`, FR-082): with none on every node the cluster runs no model of
+    /// level 2.
+    pub inference_threads: u32,
+}
+
+/// What a node announces of its CPU (FR-009): the instructions the math kernels use that it has, and the kernels of
+/// the floating-point and of the 8-bit products it picked with them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CpuKernels {
+    /// The instructions, by the names the node gives them (`neon`, `dotprod`, `avx2`…).
+    pub instructions: BTreeSet<String>,
+    /// The kernel of the floating-point products.
+    pub float_kernel: String,
+    /// The kernel of the 8-bit products.
+    pub quant_kernel: String,
 }
 
 impl NodeInference {
@@ -252,7 +278,8 @@ pub enum ModelError {
     NoMemory,
     /// The cluster has its most loaded models.
     TooManyModels,
-    /// An entry the command cannot take: a level-3 model, which comes with its provider.
+    /// An entry the command cannot take: a level-3 model, which comes with its provider, or a custom model without a
+    /// licence.
     InvalidEntry,
     /// No such model.
     NotFound,
@@ -388,6 +415,12 @@ impl EmbeddingModels {
             chunkers: BTreeSet::new(),
             copies: BTreeSet::new(),
             model_memory_free: 0,
+            cpu: CpuKernels {
+                instructions: BTreeSet::new(),
+                float_kernel: String::new(),
+                quant_kernel: String::new(),
+            },
+            inference_threads: 0,
         };
         live.iter().map(|n| (*n, self.nodes.get(n).unwrap_or(&NOTHING)))
     }
@@ -403,6 +436,19 @@ impl EmbeddingModels {
         }
     }
 
+    /// Whether `node` embeds with the model of file `sha256` for the leaders of other nodes (FR-083): it runs
+    /// inference threads and has the model, in its binary or as a whole copy, and the model is `READY` in the catalog.
+    /// The tag [`INFERENCE_TAG`] and the protocol of the node are the caller's to check.
+    #[must_use]
+    pub fn serves(&self, node: NodeId, sha256: &[u8; 32]) -> bool {
+        let Some(i) = self.nodes.get(&node).filter(|i| i.inference_threads > 0) else {
+            return false;
+        };
+        self.models
+            .values()
+            .any(|e| &e.sha256 == sha256 && e.state == ModelState::Ready && i.has(e))
+    }
+
     /// The nodes of `live` that lack the model `key` (`missingOn` of `listEmbeddingModels`).
     #[must_use]
     pub fn missing_on(&self, key: &ModelKey, live: &[NodeId]) -> Vec<NodeId> {
@@ -413,7 +459,10 @@ impl EmbeddingModels {
     /// `RegisterEmbeddingModel` (kind 57) of `entry` with the nodes `live` that are not removed: a built-in model
     /// enters `READY`, a loaded or custom one `REGISTERING`. The same entry again changes nothing.
     pub fn register(&mut self, entry: &ModelEntry, live: &[NodeId]) -> Result<(), ModelError> {
-        if entry.level == ModelLevel::Provider {
+        // A model of the user's own carries the licence whoever loads it declares (FR-091): any one, but one.
+        if entry.level == ModelLevel::Provider
+            || (entry.source == ModelSource::Custom && entry.license.is_empty())
+        {
             return Err(ModelError::InvalidEntry);
         }
         self.check_name(entry, live)?;
@@ -587,6 +636,15 @@ impl EmbeddingModels {
     pub fn unpin(&mut self, index: IndexId) {
         for e in self.models.values_mut() {
             e.pinned_by.remove(&index);
+        }
+    }
+
+    /// Search index `index` pins only the models of `keep`: the pins of a definition it replaced go (026 FR-033).
+    pub fn retain_pins(&mut self, index: IndexId, keep: &[ModelKey]) {
+        for (key, e) in &mut self.models {
+            if !keep.contains(key) {
+                e.pinned_by.remove(&index);
+            }
         }
     }
 

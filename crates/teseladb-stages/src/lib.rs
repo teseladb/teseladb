@@ -231,11 +231,14 @@ pub enum Stage {
     /// What a piece of a fold waits in the node's queue of pieces before a reactor takes it
     /// (012 FR-039).
     FoldPieceWait,
+    /// One call of a `$rerank` stage that scores a batch of its documents with the rerank model (026 FR-086,
+    /// FR-088).
+    Rerank,
 }
 
 impl Stage {
     /// Every stage, in the order `/metrics` gives them.
-    pub const ALL: [Stage; 80] = [
+    pub const ALL: [Stage; 81] = [
         Stage::WriteLatchWait,
         Stage::WriteProposeToApplied,
         Stage::WriteRange,
@@ -316,6 +319,7 @@ impl Stage {
         Stage::IndexBuildReady,
         Stage::OutsideBlockRead,
         Stage::FoldPieceWait,
+        Stage::Rerank,
     ];
 
     /// Its label in the metrics.
@@ -401,6 +405,7 @@ impl Stage {
             Stage::IndexBuildReady => "index_build_ready",
             Stage::OutsideBlockRead => "outside_block_read",
             Stage::FoldPieceWait => "fold_piece_wait",
+            Stage::Rerank => "rerank",
         }
     }
 }

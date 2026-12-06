@@ -225,6 +225,16 @@ fn tensor_empty() {
     assert!(owned.as_slice::<f32>().unwrap().is_empty());
 }
 
+/// An empty weight's bytes may sit at an address of no alignment: its slice is still read, empty (the Transpose of an
+/// empty weight read it so).
+#[test]
+fn an_empty_borrowed_tensor_at_any_address_reads_an_empty_slice() {
+    let buffer = Aligned::new(8);
+    let t = Tensor::borrowed(DataType::F32, shape(&[0, 3]), &buffer.slice()[1..1]).unwrap();
+    assert_eq!(t.as_slice::<f32>().map(<[f32]>::len), Ok(0));
+    assert_eq!(t.to_vec::<f32>(), Ok(Vec::new()));
+}
+
 #[test]
 fn tensor_convert_to_string() {
     let s = shape(&[2, 3, 4]);
@@ -365,7 +375,12 @@ fn a_borrowed_tensor_reads_its_elements_without_a_copy() {
         Err(TensorError::TypeMismatch { expected: DataType::I32, actual: DataType::F32 })
     );
     assert_eq!(t.to_vec::<f32>(), Ok(vec![1.0, -2.0, 3.5, 4.25]));
-    assert_eq!(t.as_slice::<f32>().err(), Some(TensorError::Borrowed));
+    // The typed slice is the borrowed bytes themselves, read in place; they are never written.
+    let slice = t.as_slice::<f32>().unwrap();
+    assert_eq!(slice, [1.0, -2.0, 3.5, 4.25]);
+    assert_eq!(slice.as_ptr().cast::<u8>(), buffer.slice().as_ptr());
+    let mut t = t;
+    assert_eq!(t.as_mut_slice::<f32>().err(), Some(TensorError::Borrowed));
 }
 
 #[test]

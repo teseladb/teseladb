@@ -90,12 +90,54 @@ pub trait SqlEmbedder {
     fn provider_of(&mut self, _name: &str) -> Option<String> {
         None
     }
+
+    /// The tokens of the texts of the last [`SqlEmbedder::embed`] that answered: counted with the model's own
+    /// tokenizer for a model of the cluster (levels 1 and 2), estimated as the client of the providers does for a
+    /// provider's (026 FR-099, the usage of `POST /v1/embeddings`). `None` by default and before any call.
+    fn embedded_tokens(&self) -> Option<u64> {
+        None
+    }
+
+    /// Resolves the rerank model `name` of `rerank()` (026 FR-087): a rerank model of the tenant's provider or a cross
+    /// encoder of the node's catalog, with the caller's privileges on it checked.
+    ///
+    /// # Errors
+    ///
+    /// The node's error for a model it cannot score with; by default every name is one it does not have.
+    fn rerank_model(&mut self, name: &str) -> Result<()> {
+        Err(SqlError::Plan(format!("rerank model not found: {name}")))
+    }
+
+    /// The scores of `texts` against `query` with the rerank model `name`, one per text in their order, in `out`;
+    /// within the statement's time and the tenant's `embedTokensPerSecond` (026 FR-087, FR-088).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`SqlEmbedder::rerank_model`], the tenant past its limit, the time run out, or the node's error
+    /// for the model.
+    fn rerank(
+        &mut self,
+        name: &str,
+        _query: &str,
+        _texts: &[&str],
+        _out: &mut Vec<f64>,
+    ) -> Result<()> {
+        self.rerank_model(name)
+    }
 }
+
+/// A statement's embedder, which its `embed` and `rerank` share.
+pub type SharedEmbedder = Rc<RefCell<Box<dyn SqlEmbedder>>>;
 
 /// `embed` with the models of `embedder`, a statement's.
 pub fn embed_function(embedder: Box<dyn SqlEmbedder>) -> ScalarUDF {
+    embed_function_shared(Rc::new(RefCell::new(embedder)))
+}
+
+/// `embed` with the models of `embedder`, which other functions of the statement share.
+pub fn embed_function_shared(embedder: SharedEmbedder) -> ScalarUDF {
     let node = Node {
-        embedder: RefCell::new(embedder),
+        embedder,
         rows: RefCell::new(BTreeMap::new()),
         planned: RefCell::new(BTreeMap::new()),
     };
@@ -104,7 +146,7 @@ pub fn embed_function(embedder: Box<dyn SqlEmbedder>) -> ScalarUDF {
 
 /// The models of a statement and what the function kept of them.
 struct Node {
-    embedder: RefCell<Box<dyn SqlEmbedder>>,
+    embedder: SharedEmbedder,
     /// The rows each model with a limit embedded in the statement.
     rows: RefCell<BTreeMap<String, u64>>,
     /// The vectors computed when planned, by model, mode and text.

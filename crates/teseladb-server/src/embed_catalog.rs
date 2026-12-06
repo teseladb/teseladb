@@ -12,9 +12,12 @@ use teseladb_meta::embedding_providers::ProviderConfig;
 use teseladb_meta::indexes::SearchModelPin;
 use teseladb_wire::commands::search_indexes::{CatalogModel, EmbedCatalog};
 
-/// Whether this node runs inference threads for the models of level 2: none until `--inference-threads` (026 T316)
-/// gives them, whose default is 0.
-pub const INFERENCE_THREADS: bool = false;
+/// Whether the cluster runs models of level 2: some node announces inference threads (`--inference-threads`, whose
+/// default is 0, FR-082). With none on every node an index of level 2 is refused.
+#[must_use]
+pub fn inference_threads(models: &EmbeddingModels) -> bool {
+    models.nodes.values().any(|n| n.inference_threads > 0)
+}
 
 /// The chunker version an index created on this node pins (FR-017): the newest one this binary runs. `None` while
 /// the binary runs none ([`crate::node_versions::CHUNKERS`]), and then the catalog carries no pin.
@@ -38,12 +41,14 @@ pub fn of(
     let provided = models.provider_models.get(&tenant);
     let configured =
         |name: &str| providers.iter().flat_map(|p| p.models.iter()).find(|m| m.name == name);
+    // A rerank model of a provider is its cross encoder, which `$rerank` and `rerank()` take (026 FR-086).
+    let reranks = |name: &str| providers.iter().any(|p| p.rerank_models.iter().any(|m| m == name));
     let provider_models = provided.into_iter().flatten().map(|name| {
         let model = configured(name);
         CatalogModel {
             name: name.clone(),
             level: ModelLevel::Provider,
-            kind: ModelKind::Embedding,
+            kind: if reranks(name) { ModelKind::CrossEncoder } else { ModelKind::Embedding },
             state: ModelState::Ready,
             // The dimensions the provider's configuration gives the model.
             dimensions: model.map_or(0, |m| i64::from(m.dimensions)),
@@ -218,6 +223,23 @@ mod tests {
         assert_eq!(c.pins.len(), 2);
         assert_eq!(c.pins[1], SearchModelPin::provider("gen-4", 1));
         assert!(!of(&models, &[], 9, Some(1), false).provider_configured);
+    }
+
+    /// 026 T326: a rerank model of the tenant's provider is listed as a cross encoder, so `$rerank` takes it and an
+    /// index does not.
+    #[test]
+    fn a_providers_rerank_model_is_a_cross_encoder() {
+        use teseladb_meta::embedding_providers::{ProviderApi, ProviderConfig};
+        let mut models = catalog(&[]);
+        models.provider_models.insert(7, BTreeSet::from(["gen-4".to_owned(), "rr-2".to_owned()]));
+        let config = ProviderConfig {
+            rerank_models: vec!["rr-2".to_owned()],
+            ..ProviderConfig::new("remote", ProviderApi::WithRerank, "https://e.example.net")
+        };
+        let c = of(&models, &[&config], 7, None, false);
+        let kind = |name: &str| c.models.iter().find(|m| m.name == name).map(|m| m.kind);
+        assert_eq!(kind("rr-2"), Some(ModelKind::CrossEncoder));
+        assert_eq!(kind("gen-4"), Some(ModelKind::Embedding));
     }
 
     /// Without a chunker version the catalog carries no pin: the indexes are checked, and created without pinning.

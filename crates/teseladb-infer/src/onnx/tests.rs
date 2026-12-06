@@ -781,6 +781,17 @@ fn nested_messages_over_the_depth_limit() {
     assert_eq!(read(&file, &NoExternalFiles).err(), Some(OnnxError::SubgraphTooDeep { limit: 8 }));
 }
 
+/// A value whose type is set to no kind at all (an empty `TypeProto`, as a function body's value may carry) has no
+/// type, as the original's `NodeArg` keeps it, and the model reads.
+#[test]
+fn a_value_of_an_empty_type_has_no_type() {
+    let mut vi = Writer::new();
+    vi.string(1, "self_0").message(2, &Writer::new());
+    let g = graph("g", &[], &[], &[vi], &[]);
+    let file = model(8, &[opset13()], &g).finish();
+    assert_eq!(read(&file, &NoExternalFiles).err(), None);
+}
+
 #[test]
 fn unsupported_types_are_refused_with_the_name_of_their_value() {
     for code in [14, 15, 17, 21, 22, 23, 24, 25, 26, 0, 99] {

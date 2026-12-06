@@ -3,12 +3,15 @@
 //! paper: for each head and each block of `Br` queries, the keys and values go by blocks of `Bc`, and a running maximum
 //! `m` and sum `l` of each query row rescale what the earlier blocks left in the output, so the scores of a row are
 //! never held whole. The products are those of [`crate::gemm`], the row maximum and the sum of exponentials the
-//! kernels of the softmax. The original splits its tasks (batch, head, query block) among the threads of a pool; here
-//! [`FlashAttention::run_batch`] runs the tasks of one batch, which write only that batch's rows of the output, so a
-//! caller can hand the batches to its threads, and [`FlashAttention::run`] runs them all on the caller's thread.
+//! kernels of the softmax. [`FlashAttention::run_threaded`] splits the tasks (batch, head, query block) among the
+//! threads of a pool as the original does; [`FlashAttention::run`] runs them all on the caller's thread and
+//! [`FlashAttention::run_batch`] those of one batch.
 
+use super::flash_split::{Shape, shares};
 use super::{FuncError, reduce_max, same_length, sum_exp};
 use crate::gemm::{Gemm, Transpose};
+use crate::inplace::StridedMut;
+use crate::parallel::{CallingThread, Parallel, maximum_thread_count, try_simple_parallel};
 use crate::platform::FloatKernel;
 
 /// The arguments of the attention by blocks, the original's `MlasFlashAttentionThreadedArgs` without its threads and
@@ -74,17 +77,53 @@ impl FlashAttention<'_> {
     ///
     /// [`FuncError::BlockSize`] for a block of no rows, [`FuncError::Length`] for buffers that do not hold the shape.
     pub fn run(&self, kernel: FloatKernel, output: &mut [f32]) -> Result<(), FuncError> {
+        self.run_threaded(&CallingThread, kernel, output)
+    }
+
+    /// The attention of every batch into `output` of `(B, S, N, H_v)`, the tasks (batch, head, query block) split
+    /// over the threads of `parallel` as the original's `MlasFlashAttention`: one share per thread of the pool, thread
+    /// `t` taking `MlasPartitionWork(t, threads, tasks)` with a scratch of its own and writing its rows in place; a pool
+    /// of one thread runs every task on the calling thread.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FlashAttention::run`].
+    pub fn run_threaded(
+        &self,
+        parallel: &dyn Parallel,
+        kernel: FloatKernel,
+        output: &mut [f32],
+    ) -> Result<(), FuncError> {
         self.check()?;
         same_length(self.batch_size * self.batch_len(), output.len())?;
-        let mut scratch = self.scratch();
-        let batch_len = self.batch_len();
-        if batch_len == 0 {
+        if self.batch_len() == 0 {
             return Ok(());
         }
-        for (batch, out) in output.chunks_mut(batch_len).enumerate() {
-            self.batch(kernel, batch, out, &mut scratch)?;
-        }
-        Ok(())
+        let shape = Shape {
+            bn: self.batch_size * self.num_heads,
+            s: self.q_sequence_length,
+            n: self.num_heads,
+            h: self.v_head_size,
+            q_block: self.q_block_size,
+        };
+        let q_chunks = shape.q_chunks();
+        let work: Vec<_> = shares(output, shape, maximum_thread_count(parallel))?
+            .into_iter()
+            .map(|mut share| {
+                move || -> Result<(), FuncError> {
+                    let mut scratch = self.scratch();
+                    for task in share.tasks.clone() {
+                        let (bh, q_idx) = (task / q_chunks, task % q_chunks * self.q_block_size);
+                        self.task(kernel, bh, q_idx, &mut scratch)?;
+                        if let Some((view, first)) = share.rows(bh, q_idx) {
+                            self.write_rows(q_idx, &scratch.temp_output, &scratch.l, view, first);
+                        }
+                    }
+                    Ok(())
+                }
+            })
+            .collect();
+        try_simple_parallel(parallel, work)
     }
 
     /// The attention of batch `batch` into `output` of `(S, N, H_v)`, that batch's part of the whole output.
@@ -127,21 +166,15 @@ impl FlashAttention<'_> {
         scratch: &mut Scratch,
     ) -> Result<(), FuncError> {
         let q_chunk_count = self.q_sequence_length.div_ceil(self.q_block_size);
-        for head in 0..self.num_heads {
+        let (s, n, hv) = (self.q_sequence_length, self.num_heads, self.v_head_size);
+        for head in 0..n {
+            let len = output.len();
+            let mut view = StridedMut::new(&mut output[head * hv..], s, hv, n * hv)
+                .map_err(|_| FuncError::Length { expected: len, found: len })?;
             for chunk in 0..q_chunk_count {
-                self.task(
-                    kernel,
-                    batch * self.num_heads + head,
-                    chunk * self.q_block_size,
-                    scratch,
-                )?;
-                self.write_rows(
-                    head,
-                    chunk * self.q_block_size,
-                    &scratch.temp_output,
-                    &scratch.l,
-                    output,
-                );
+                let q_idx = chunk * self.q_block_size;
+                self.task(kernel, batch * n + head, q_idx, scratch)?;
+                self.write_rows(q_idx, &scratch.temp_output, &scratch.l, &mut view, q_idx);
             }
         }
         Ok(())
@@ -220,20 +253,19 @@ impl FlashAttention<'_> {
         Ok(())
     }
 
-    /// The rows of a task, each divided by its sum, into the output of the batch at `(q_idx.., head)`.
+    /// The rows of the task of queries `q_idx..`, each divided by its sum, into the rows of its head from `first` on.
     fn write_rows(
         &self,
-        head: usize,
         q_idx: usize,
         temp_output: &[f32],
         l: &[f32],
-        output: &mut [f32],
+        view: &mut StridedMut<'_, f32>,
+        first: usize,
     ) {
-        let (n, hv) = (self.num_heads, self.v_head_size);
+        let hv = self.v_head_size;
         let rows = self.q_block_size.min(self.q_sequence_length - q_idx);
         for irow in 0..rows {
-            let dest = ((q_idx + irow) * n + head) * hv;
-            for (o, &t) in output[dest..dest + hv].iter_mut().zip(&temp_output[irow * hv..]) {
+            for (o, &t) in view.row_mut(first + irow).iter_mut().zip(&temp_output[irow * hv..]) {
                 *o = t / l[irow];
             }
         }

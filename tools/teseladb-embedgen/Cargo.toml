@@ -1,0 +1,16 @@
+[package]
+name = "teseladb-embedgen"
+version = "0.1.0"
+description = "Generator of the closed list of embedding models the binary carries and of the default model's file, from the pinned originals."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+teseladb-embed = { path = "../../crates/teseladb-embed" }
+teseladb-hash.workspace = true
+teseladb-names.workspace = true

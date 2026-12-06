@@ -28,6 +28,8 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use teseladb_infer::exec::{KernelError, KernelInfo, KernelRegistry, OpKernel};
+#[cfg(target_arch = "aarch64")]
+use teseladb_infer_math::platform::cache::{SysfsCache, l2_from_sysfs};
 use teseladb_names::ONNX_DOMAIN_CONTRIB;
 
 use super::multihead_attention::{Options, create_with, register_with};
@@ -168,8 +170,9 @@ enum KernelRun {
     Unfused,
     /// The kernel as the executor registers it (the original's `AttentionKernel_Default`).
     Registered,
-    /// The kernel as registered, the run given a second-level cache of [`SMALL_L2_CACHE_BYTES`].
-    SmallCache,
+    /// The kernel as registered, the run given a second-level cache of these bytes, as the node gives the size it read
+    /// ([`SMALL_L2_CACHE_BYTES`] for blocks that split every case).
+    Cache(usize),
 }
 
 /// The original's `RunMultiHeadAttentionTest` on the CPU in 32-bit floats.
@@ -184,7 +187,7 @@ fn run_multi_head_attention_test(d: &AttentionTestData, run: KernelRun) {
     match run {
         KernelRun::Unfused => tester.set_registry(unfused_registry()),
         KernelRun::Registered => &mut tester,
-        KernelRun::SmallCache => tester.set_l2_cache_size(SMALL_L2_CACHE_BYTES),
+        KernelRun::Cache(bytes) => tester.set_l2_cache_size(bytes),
     };
     tester.add_attribute_int("num_heads", n as i64);
     tester.add_attribute_int("unidirectional", 0);
@@ -256,7 +259,7 @@ fn run_multi_head_attention_tests(d: &AttentionTestData) {
     assert!(!d.fp32_output_data.is_empty(), "a test the original does not run on its CPU provider");
     run_multi_head_attention_test(d, KernelRun::Unfused);
     run_multi_head_attention_test(d, KernelRun::Registered);
-    run_multi_head_attention_test(d, KernelRun::SmallCache);
+    run_multi_head_attention_test(d, KernelRun::Cache(SMALL_L2_CACHE_BYTES));
 }
 
 fn get_cross_attention_data_head_size40() -> AttentionTestData {
@@ -596,6 +599,30 @@ fn empty_key_value_sequence() {
 fn cache_indirection_beam_width_one_invalid_index() {
     cache_indirection_tester(2, &[2, 1, 4], &[0, 1, 0, 0, 0, 0, 0, 0])
         .run_expect_failure("cache_indirection beam index out of range");
+}
+
+/// The caches of the first core of an aarch64 machine as sysfs lists them (`/sys/devices/system/cpu/cpu0/cache`):
+/// two of level 1 and a unified one of level 2 of 2 MiB.
+#[cfg(target_arch = "aarch64")]
+const AARCH64_SYSFS_CACHES: [SysfsCache<'static>; 3] = [
+    SysfsCache { level: "1\n", cache_type: "Data\n", size: "64K\n" },
+    SysfsCache { level: "1\n", cache_type: "Instruction\n", size: "64K\n" },
+    SysfsCache { level: "2\n", cache_type: "Unified\n", size: "2048K\n" },
+];
+
+/// On aarch64 the identification words of the CPU give no second-level cache (as `sysconf` gives none to the
+/// original), so the attention by blocks is off unless the run gets the size the node read from sysfs at start, which
+/// the executor gives every kernel (026 T276); with it, the kernel takes the attention by blocks and gives the
+/// original's outputs.
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn the_attention_by_blocks_turns_on_on_aarch64_when_sysfs_lists_the_cache() {
+    let options = Options::detect();
+    assert_eq!(options.l2_cache_size_given(0), 0, "no cache known: the attention by blocks is off");
+    let read = l2_from_sysfs(&AARCH64_SYSFS_CACHES);
+    assert_eq!(read, 2048 * 1024);
+    assert_eq!(options.l2_cache_size_given(read), read, "the size the node read turns it on");
+    run_multi_head_attention_test(&get_cross_attention_data_head_size40(), KernelRun::Cache(read));
 }
 
 // Test fused cross attention kernel

@@ -434,6 +434,14 @@ it as a constant; over a column the projection embeds the rows its step budget p
 tenant's `embedTokensPerSecond` (`EmbeddingQuotaExceeded` past it). The function is volatile, so no fragment carries it
 to another node.
 
+The score of a pair. `rerank(model, query, text)` (`teseladb-sqlfn/src/scalar/vector/rerank.rs`, FR-087) gives a
+`DOUBLE` a row: the score a rerank model of the tenant's provider, or a cross encoder of the node's catalog, gives the
+query and the text, as `$rerank` scores. The model is a constant text; the query and the text may be columns, and a
+NULL in either gives NULL. It shares the statement's `SqlEmbedder` with `embed()`; the node's side
+(`teseladb-server/src/sql_rerank.rs`) checks the `embed` privilege for a provider's model when the statement is planned
+and scores within the statement's `maxTimeMS` and the tenant's `embedTokensPerSecond`. A statement scores at most 1,000
+rows, and a statement over more fails before any text leaves.
+
 The table functions. `vector_search()`, `text_search()` and `hybrid_search()` in `FROM` give the rows of
 `$vectorSearch`, of `$search` and of their fusion at the statement's mark (`teseladb-sql/src/table_search.rs`; the
 node's side is `teseladb-wire/src/commands/sql/search.rs`); their `_id` joins the collection. `chunks()` gives the

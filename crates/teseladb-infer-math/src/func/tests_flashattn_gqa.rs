@@ -8,6 +8,7 @@
 
 use super::tests::Lcg;
 use super::{FlashAttentionGqa, FuncError, GqaAttentionBias};
+use crate::parallel::testing::Counting;
 use crate::platform::FloatKernel;
 
 /// How far the result may land from the reference, absolute and relative.
@@ -155,6 +156,16 @@ fn check(c: Case, blocks: (usize, usize), split: bool) {
             a.run_batch(kernel, bi, chunk).unwrap();
         }
         assert_eq!(by_batch, out, "{kernel:?} {c:?}: one batch at a time");
+        // `MlasFlashAttentionGQA` (`flashattn_gqa.cpp:774-817`): one `MlasExecuteThreaded` of one iteration per
+        // thread, two for the flash decoding (the chunks, then their reduction); one thread runs on the caller's.
+        let runs = if split && c.s == 1 { 2 } else { 1 };
+        for threads in [1, 3, 4] {
+            let pool = Counting::new(threads);
+            let mut shared = vec![f32::NAN; out.len()];
+            a.run_threaded(&pool, kernel, &mut shared).unwrap();
+            assert_eq!(shared, out, "{kernel:?} {c:?}: {threads} threads");
+            assert_eq!(pool.tasks.get(), if threads == 1 { 0 } else { runs * threads });
+        }
     }
 }
 

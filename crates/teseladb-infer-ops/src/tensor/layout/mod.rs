@@ -286,6 +286,7 @@ mod range;
 mod reshape;
 mod reverse_sequence;
 pub(crate) mod slice;
+pub(crate) mod strided_copy;
 mod tile;
 mod transpose;
 mod trilu;

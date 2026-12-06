@@ -10,14 +10,15 @@
 //! The original's `Conv<float>` also serves the fused convolution of its own domain (FusedConv): a sum input `Z`,
 //! copied into the output, which the convolution then adds to (its `beta` 1), and an activation after the bias. A Conv
 //! node of the standard domain has neither, so its activation is the identity. The channels-last layout of
-//! `NhwcFusedConv`, registered only in builds with KleidiAI, stays out. The original splits the work among the threads
-//! of its pool; here a convolution runs on the job's thread (D-237, T280). The constructor of `conv.h` reads the
-//! filters and the bias as constants only for `NhwcFusedConv` built with KleidiAI, a library the copy does not carry,
-//! so the kernel reads them at each run.
+//! `NhwcFusedConv`, registered only in builds with KleidiAI, stays out. The convolution of 1 to 3 axes goes with the
+//! job's threads to the math library, which splits it as the original's `MlasConv` with its pool (T280); the loop of
+//! any other rank hands its products to the math library with the threads, as the original's `math::Gemm`. The
+//! constructor of `conv.h` reads the filters and the bias as constants only for `NhwcFusedConv` built with KleidiAI, a
+//! library the copy does not carry, so the kernel reads them at each run.
 
 use teseladb_infer::exec::{
     KernelContext, KernelDef, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
-    OpKernel,
+    OpKernel, Parallel,
 };
 use teseladb_infer::tensor::{DataType, TensorShape};
 use teseladb_infer_math::conv::{Activation, Conv as MathConv};
@@ -86,6 +87,7 @@ impl OpKernel for Conv {
         let w_data = w.as_slice::<f32>()?;
         let b_data = b.map(|b| b.as_slice::<f32>()).transpose()?;
         let y_shape = shape_of(&y_dims)?;
+        let parallel = ctx.parallel();
         let y = ctx.required_output(0, y_shape)?.as_mut_slice::<f32>()?;
         // The sum input is copied into Y, which the convolution then adds to.
         let mut beta = 0.0;
@@ -118,13 +120,22 @@ impl OpKernel for Conv {
                 activation: self.activation,
                 beta,
             };
-            let plan = conv.prepare(self.kernel).map_err(|e| invalid(e.to_string()))?;
-            return plan.run(x_data, w_data, b_data, y).map_err(|e| invalid(e.to_string()));
+            let threads = parallel.degree_of_parallelism();
+            let plan =
+                conv.prepare_threaded(self.kernel, threads).map_err(|e| invalid(e.to_string()))?;
+            return plan
+                .run_threaded(parallel, x_data, w_data, b_data, y)
+                .map_err(|e| invalid(e.to_string()));
         }
         let shapes =
             Shapes { input_shape, output_shape: &output_shape, kernel_shape: &kernel_shape };
         let geometry = (&strides[..], &dilations[..], &pads[..]);
-        self.compute_any_rank((n, c, m), shapes, geometry, (x_data, w_data, b_data), beta, y)
+        let operands = (x_data, w_data, b_data);
+        self.compute_any_rank(parallel, (n, c, m), shapes, geometry, operands, (beta, y))
+    }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
     }
 }
 
@@ -141,12 +152,12 @@ impl Conv {
     /// filter added and the activation applied by the original's `MlasActivation`.
     fn compute_any_rank(
         &self,
+        parallel: &dyn Parallel,
         (n, c, m): (i64, i64, i64),
         shapes: Shapes<'_>,
         (strides, dilations, pads): (&[i64], &[i64], &[i64]),
         (x_data, w_data, b_data): (&[f32], &[f32], Option<&[f32]>),
-        beta: f32,
-        y: &mut [f32],
+        (beta, y): (f32, &mut [f32]),
     ) -> Result<(), KernelError> {
         let group = self.conv_attrs.group;
         let input_image_size: i64 = shapes.input_shape.iter().product();
@@ -173,7 +184,8 @@ impl Conv {
                 im2col_nd(&geometry, kernel_dim, &x_image[group_id * x_offset..], &mut col_data);
                 let a = &w_data[group_id * w_offset..];
                 let c = &mut y_image[group_id * y_offset..];
-                gemm(self.kernel, (Transpose::No, Transpose::No), sizes, (a, &col_data), beta, c)?;
+                let pool = (parallel, self.kernel);
+                gemm(pool, (Transpose::No, Transpose::No), sizes, (a, &col_data), beta, c)?;
             }
             let size = output_image_size as usize;
             func::activation(self.kernel, self.activation, y_image, b_data, m as usize, size, size);
@@ -198,7 +210,7 @@ pub(crate) fn create_with_activation(
 ) -> Result<Box<dyn OpKernel>, KernelError> {
     Ok(Box::new(Conv {
         conv_attrs: ConvAttributes::new(info)?,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
         activation,
     }))
 }

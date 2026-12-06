@@ -72,6 +72,8 @@ fn complete() -> NodeInference {
         chunkers: BTreeSet::from([3]),
         copies: BTreeSet::new(),
         model_memory_free: 512 * MIB,
+        cpu: Default::default(),
+        inference_threads: 0,
     }
 }
 

@@ -9,10 +9,10 @@
 //! The original registers `f64` too and then refuses it in `Compute`; so does this kernel. Its products run on the
 //! gemm of `teseladb-infer-math` where the original calls MLAS, with the weights as they come: the original's
 //! pre-packing of `W` and `R` into MLAS's layout has no counterpart, so the kernel keeps no weight (T280, D-237). The
-//! original splits the work among the threads of its pool; here it runs on the job's thread.
+//! products split over the job's threads, as the original passes its pool to every `ComputeGemm`.
 
 use teseladb_infer::exec::{
-    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
+    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel, Parallel,
 };
 use teseladb_infer::tensor::{DataType, Tensor};
 use teseladb_infer_math::platform::FloatKernel;
@@ -82,6 +82,7 @@ impl UniDirectionalGru<'_> {
     /// the input's order) when the node produces `Y`, `final_hidden_state` the last state of each batch.
     fn compute(
         &self,
+        parallel: &dyn Parallel,
         inputs: &[f32],
         sequence_lengths: &[i32],
         (w, r): (&[f32], &[f32]),
@@ -115,6 +116,7 @@ impl UniDirectionalGru<'_> {
         // apply weights to all the inputs
         let mut zrh = vec![0.0f32; self.sizes.count(&[h3, total_rows])?];
         compute_gemm(
+            parallel,
             self.kernel,
             (total_rows, h3, input),
             (1.0, 0.0),
@@ -151,7 +153,8 @@ impl UniDirectionalGru<'_> {
             let base = step * batch * h3;
             let zrh_step = &mut zrh[base..base + batch * h3];
             // Ht-1 * R[zr] + Xt*(W[zr]^T)
-            compute_gemm(self.kernel, (batch, h2, hidden), (1.0, 1.0), &prev, r_zr, zrh_step, h3)?;
+            let zr_rows = (batch, h2, hidden);
+            compute_gemm(parallel, self.kernel, zr_rows, (1.0, 1.0), &prev, r_zr, zrh_step, h3)?;
 
             if self.linear_before_reset {
                 // Ht-1 * (Rh^T) + Rbh
@@ -162,6 +165,7 @@ impl UniDirectionalGru<'_> {
                 }
                 let beta = if bias.is_some() { 1.0 } else { 0.0 };
                 compute_gemm(
+                    parallel,
                     self.kernel,
                     (batch, hidden, hidden),
                     (1.0, beta),
@@ -193,6 +197,7 @@ impl UniDirectionalGru<'_> {
             } else {
                 // Xt*(Wh^T) + rt (.) Ht-1 * Rh
                 compute_gemm(
+                    parallel,
                     self.kernel,
                     (batch, hidden, hidden),
                     (1.0, 1.0),
@@ -362,6 +367,7 @@ impl OpKernel for Gru {
             };
             let outputs = if produce_y { Some(&mut y[d * frame..]) } else { None };
             gru.compute(
+                ctx.parallel(),
                 x_data,
                 lens,
                 (&w_data[d * w_size..(d + 1) * w_size], &r_data[d * r_size..(d + 1) * r_size]),
@@ -436,7 +442,7 @@ fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
         clip,
         linear_before_reset: info.attr_int_or("linear_before_reset", 0)? != 0,
         hidden_size,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
     }))
 }
 

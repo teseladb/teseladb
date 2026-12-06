@@ -12,6 +12,7 @@
 //! by loops below; the pairs of batch and head go over the job's threads. The kernel is that of float, the one type
 //! the original registers.
 
+use teseladb_infer::exec::parallel::TensorOpCost;
 use teseladb_infer::exec::{
     KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
 };
@@ -19,8 +20,16 @@ use teseladb_infer::tensor::{DataType, Tensor, TensorShape};
 use teseladb_infer_math::gemm::{Gemm, Transpose};
 use teseladb_infer_math::platform::FloatKernel;
 
-use super::attention_cpu_base::{for_each_chunk, math_error};
+use teseladb_infer_math::inplace::{Region, StridedMut, split_regions};
+
+use super::attention_cpu_base::{for_each_item, math_error};
 use super::def;
+
+/// The cost of one task, a batch and head of the values (`linear_attention.cc:476-477`): about `3 · d_k · d_v`
+/// operations for each of the `L` tokens.
+pub(super) fn task_cost(seq_len: usize, d_k: usize, d_v: usize) -> TensorOpCost {
+    TensorOpCost::cycles(seq_len as f64 * (d_k * d_v) as f64 * 3.0)
+}
 
 const LINEAR_ATTENTION: &str = "LinearAttention";
 const QUERY: usize = 0;
@@ -227,7 +236,7 @@ impl LinearAttention {
     /// and the output of the task's heads into `out` of `(T, heads, d_v)`.
     fn process_head(
         &self,
-        (s, out): (&mut [f32], &mut [f32]),
+        (s, out): (&mut [f32], &mut StridedMut<'_, f32>),
         x: Qkv<'_>,
         g: Gates<'_>,
         d: Dims,
@@ -268,7 +277,7 @@ impl LinearAttention {
                 add_outer(self.kernel, use_product, s, kt, vt, (d_k, d_v))?;
             }
             // Step 4: o_t = scale · q_tᵀ S for each head of the query of this group.
-            let out_t = &mut out[t * d.out_heads_per_task * d_v..][..d.out_heads_per_task * d_v];
+            let out_t = out.row_mut(t);
             for (g_i, ot) in out_t.chunks_mut(d_v).enumerate() {
                 let h_q = if d.heads_per_group > 0 {
                     h_kv * d.heads_per_group + g_i
@@ -414,46 +423,58 @@ impl OpKernel for LinearAttention {
         };
         let kernel = LinearAttention { scale, ..*self };
 
-        // Each task holds the state of its batch and head of the values, then the output of its heads.
+        // Each task updates the state of its batch and head of the values in the present state, which starts as the
+        // past one, and writes the output of its heads in place, as the original's tasks write through `state_data`
+        // and `output_data` (`linear_attention.cc:481-504`).
         let state_len = d_k * d_v;
-        let task_out_len = seq_len * d.out_heads_per_task * d_v;
-        let width = state_len + task_out_len;
         let tasks = batch_size * kv_num;
-        let mut work = vec![0.0f32; tasks * width];
+        let parallel = ctx.parallel();
+        let mut present = match ctx.output_type(PRESENT_STATE) {
+            Some(_) => Some(Tensor::zeroed(DataType::F32, state_shape, ctx.memory())?),
+            None => None,
+        };
+        let mut own_state = Vec::new();
+        let state: &mut [f32] = match present.as_mut() {
+            Some(t) => t.as_mut_slice::<f32>()?,
+            None => {
+                own_state.resize(tasks * state_len, 0.0);
+                &mut own_state
+            }
+        };
         if let Some(past) = past_state {
-            for (task, state) in
-                work.chunks_mut(width).zip(past.as_slice::<f32>()?.chunks(state_len))
-            {
-                task[..state_len].copy_from_slice(state);
-            }
-        }
-        for_each_chunk(ctx.parallel(), &mut work, width, &|task, buffer| {
-            let (s, out) = buffer.split_at_mut(state_len);
-            kernel.process_head((s, out), x, gates, d, (task / kv_num, task % kv_num))
-        })?;
-
-        let mut output = vec![0.0f32; batch_size * seq_len * d.output_hidden];
-        let mut state = vec![0.0f32; tasks * state_len];
-        for (task, buffer) in work.chunks(width).enumerate() {
-            let (b, h_kv) = (task / kv_num, task % kv_num);
-            state[task * state_len..][..state_len].copy_from_slice(&buffer[..state_len]);
-            let first_head = if heads_per_group > 0 { h_kv * heads_per_group } else { h_kv };
-            let span = d.out_heads_per_task * d_v;
-            if span == 0 {
-                continue;
-            }
-            for (t, src) in buffer[state_len..].chunks(span).enumerate() {
-                let at = (b * seq_len + t) * d.output_hidden + first_head * d_v;
-                output[at..at + span].copy_from_slice(src);
-            }
+            state.copy_from_slice(past.as_slice::<f32>()?);
         }
         let output_shape = TensorShape::new(&[batch_size, seq_len, d.output_hidden])
             .map_err(|e| KernelError::Tensor(e.into()))?;
-        ctx.required_output(0, output_shape)?.as_mut_slice::<f32>()?.copy_from_slice(&output);
-        if let Some(out) = ctx.output(PRESENT_STATE, state_shape)? {
-            out.as_mut_slice::<f32>()?.copy_from_slice(&state);
+        let output = ctx.required_output(0, output_shape)?.as_mut_slice::<f32>()?;
+        let span = d.out_heads_per_task * d_v;
+        let regions: Vec<Region> = (0..tasks)
+            .map(|task| {
+                let (b, h_kv) = (task / kv_num, task % kv_num);
+                let first_head = if heads_per_group > 0 { h_kv * heads_per_group } else { h_kv };
+                Region {
+                    offset: b * seq_len * d.output_hidden + first_head * d_v,
+                    rows: seq_len,
+                    cols: span,
+                    ld: d.output_hidden,
+                }
+            })
+            .collect();
+        let views = split_regions(output, &regions).map_err(|e| invalid(format!("{e:?}")))?;
+        let mut items: Vec<_> = state.chunks_mut(state_len.max(1)).zip(views).collect();
+        // `linear_attention.cc:474-504`: `TryParallelFor` over the tasks at `3 · L · d_k · d_v` cycles each.
+        for_each_item(parallel, &mut items, &task_cost(seq_len, d_k, d_v), &|task, (s, out)| {
+            kernel.process_head((s, out), x, gates, d, (task / kv_num, task % kv_num))
+        })?;
+        drop(items);
+        if let Some(t) = present {
+            ctx.set_output(PRESENT_STATE, t)?;
         }
         Ok(())
+    }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
     }
 }
 
@@ -485,7 +506,7 @@ fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
         kv_num_heads,
         update_rule,
         scale,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
     }))
 }
 

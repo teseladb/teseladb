@@ -332,7 +332,7 @@ impl EmbedLeader {
                 .iter()
                 .map(|r| match r {
                     TextResult::Vector(v) => Some(v),
-                    TextResult::Rejected(_) => None,
+                    TextResult::Rejected(_) | TextResult::Score(_) => None,
                 })
                 .collect();
             // A version with a passage the provider rejects stays without vectors.
@@ -356,6 +356,49 @@ impl EmbedLeader {
         Ok(out)
     }
 
+    /// The orders of `batch` once the inference threads gave `results`, one per text of [`Batch::texts`] in its order
+    /// (026 FR-069, FR-084): the passages of each version whose every text has a vector, and for a version with a text
+    /// the encoder gave none [`EmbedLeader::encoder_failed`]: the first time it goes back to its queue, in
+    /// [`EncoderOrders::retried`], and the second it gets its «no vector» order.
+    ///
+    /// # Errors
+    ///
+    /// A vector has other dimensions than the index.
+    pub fn encoder_orders(
+        &mut self,
+        id: QueueId,
+        batch: &Batch,
+        results: &[Result<Vec<f32>, String>],
+    ) -> Result<EncoderOrders, LeaderError> {
+        let mut out = EncoderOrders::default();
+        let mut whole = Batch { requests: Vec::new(), settled: Vec::new(), pieces: Vec::new() };
+        let mut vectors = Vec::new();
+        let mut at = 0;
+        for (p, pieces) in batch.requests.iter().zip(&batch.pieces) {
+            let mine = results.get(at..at + pieces.len()).unwrap_or_default();
+            at += pieces.len();
+            let all: Option<Vec<&Vec<f32>>> = mine.iter().map(|r| r.as_ref().ok()).collect();
+            match all.filter(|v| v.len() == pieces.len()) {
+                Some(all) => {
+                    vectors.extend(all.into_iter().map(|v| TextResult::Vector(v.clone())));
+                    whole.requests.push(p.clone());
+                    whole.pieces.push(pieces.clone());
+                }
+                None => match self.encoder_failed(id, p) {
+                    Some(order) => {
+                        out.orders.push(order);
+                        out.done.push(p.clone());
+                    }
+                    None => out.retried.push(p.clone()),
+                },
+            }
+        }
+        let outcome = Outcome::Embedded { results: vectors, tokens: 0 };
+        out.orders.extend(self.orders(id, &whole, &outcome)?);
+        out.done.extend(whole.requests);
+        Ok(out)
+    }
+
     /// The order of version `version` of `document` was proposed: it leaves the queue.
     pub fn proposed(&mut self, id: QueueId, document: &[u8], version: Hlc) {
         self.queue.done(id, document, version);
@@ -363,6 +406,17 @@ impl EmbedLeader {
             led.known.remove(&(document.to_vec(), version));
         }
     }
+}
+
+/// What [`EmbedLeader::encoder_orders`] made of a batch.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EncoderOrders {
+    /// The orders to propose.
+    pub orders: Vec<DerivedWrite>,
+    /// The versions whose orders those are, which leave the queue once proposed.
+    pub done: Vec<Pending>,
+    /// The versions back at the head of their queue after a first failure of the encoder.
+    pub retried: Vec<Pending>,
 }
 
 /// The header of the orders of `p` in queue `id`.

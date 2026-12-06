@@ -12,6 +12,7 @@
 //! and GlobalLpPool take the plain loop of [`pool_task`], and LpPool from opset 18 its loop with dilations. The
 //! original splits the channels among the threads of its pool; here they go to the job's threads (D-237, T280).
 
+use teseladb_infer::exec::parallel::{TensorOpCost, blocks, degree_of_parallelism};
 use teseladb_infer::exec::{
     KernelContext, KernelDef, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
     OpKernel, Parallel,
@@ -66,10 +67,13 @@ fn shape_of(dims: &[i64]) -> Result<TensorShape, KernelError> {
 type ChannelTask<'a, T> = dyn Fn(usize, &mut [T], Option<&mut [i64]>) + Sync + 'a;
 
 /// Runs `f` on every channel (its index, its output and the matching part of `indices`), the channels split among
-/// the job's threads as the original's `TryParallelFor` splits them among its pool's.
+/// the job's threads as the original's `RunLoop` splits them (`nn/pool.cc:40-42`): `TryParallelFor` over the
+/// channels with the cost of its task, `{L, L, L}` for `L` the output elements of a channel times the elements of
+/// the kernel (`nn/pool_functors.h:22-705`).
 fn run_channels<T: Send>(
     parallel: &dyn Parallel,
     (total_channels, y_step): (usize, usize),
+    kernel_shape: &[i64],
     y: &mut [T],
     indices: Option<&mut [i64]>,
     f: &ChannelTask<'_, T>,
@@ -77,25 +81,39 @@ fn run_channels<T: Send>(
     if total_channels == 0 || y_step == 0 {
         return;
     }
-    let per_task = total_channels.div_ceil(parallel.degree_of_parallelism().max(1));
-    let y_chunks = y.chunks_mut(per_task * y_step);
-    let mut i_chunks: Vec<Option<&mut [i64]>> = match indices {
-        Some(i) => i.chunks_mut(per_task * y_step).map(Some).collect(),
-        None => Vec::new(),
+    let loop_count = (y_step as i64 * kernel_shape.iter().product::<i64>()) as f64;
+    let cost = TensorOpCost {
+        bytes_loaded: loop_count,
+        bytes_stored: loop_count,
+        compute_cycles: loop_count,
     };
-    i_chunks.resize_with(total_channels.div_ceil(per_task), || None);
-    let mut tasks: Vec<_> = y_chunks
-        .zip(i_chunks)
-        .enumerate()
-        .map(|(task, (y, mut i))| {
-            move || {
-                for (k, y_d) in y.chunks_mut(y_step).enumerate() {
-                    let i_d = i.as_deref_mut().map(|i| &mut i[k * y_step..(k + 1) * y_step]);
-                    f(task * per_task + k, y_d, i_d);
-                }
+    let ranges = blocks(total_channels, &cost, degree_of_parallelism(parallel));
+    let channel = |first: usize, y: &mut [T], mut i: Option<&mut [i64]>| {
+        for (k, y_d) in y.chunks_mut(y_step).enumerate() {
+            let i_d = i.as_deref_mut().map(|i| &mut i[k * y_step..(k + 1) * y_step]);
+            f(first + k, y_d, i_d);
+        }
+    };
+    if ranges.len() <= 1 {
+        channel(0, y, indices);
+        return;
+    }
+    let (mut y_rest, mut i_rest) = (y, indices);
+    let mut tasks = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let (y_block, y_tail) = std::mem::take(&mut y_rest).split_at_mut(range.len() * y_step);
+        y_rest = y_tail;
+        let i_block = match i_rest.take() {
+            Some(i) => {
+                let (block, tail) = i.split_at_mut(range.len() * y_step);
+                i_rest = Some(tail);
+                Some(block)
             }
-        })
-        .collect();
+            None => None,
+        };
+        let mut i_block = i_block;
+        tasks.push(move || channel(range.start, &mut *y_block, i_block.take()));
+    }
     let mut refs: Vec<&mut (dyn FnMut() + Send)> =
         tasks.iter_mut().map(|t| t as &mut (dyn FnMut() + Send)).collect();
     parallel.run(&mut refs);
@@ -149,6 +167,7 @@ impl PoolKernel {
         let output_dims =
             self.attrs.set_output_size(x_shape, x_shape.dims()[1] as i64, &mut pads)?;
         let output_shape = shape_of(&output_dims)?;
+        let parallel = ctx.parallel();
         let y = ctx.required_output(0, output_shape)?.as_mut_slice::<f32>()?;
         if y.is_empty() {
             return Ok(());
@@ -174,7 +193,7 @@ impl PoolKernel {
             strides: (!global).then_some(strides.as_slice()),
             output_shape: &output,
         };
-        pool.run(x.as_slice::<f32>()?, y).map_err(|e| invalid(e.to_string()))
+        pool.run_threaded(parallel, x.as_slice::<f32>()?, y).map_err(|e| invalid(e.to_string()))
     }
 
     /// The original's `Pool<float, PoolType>::Compute`: the plain loop of [`pool_task`].
@@ -201,7 +220,7 @@ impl PoolKernel {
         let y = ctx.required_output(0, shape_of(&output_dims)?)?.as_mut_slice::<f32>()?;
         let (x_step, y_step) = (steps(&x_dims), steps(&output_dims));
         let total_channels = (x_dims[0] * x_dims[1]) as usize;
-        run_channels(parallel, (total_channels, y_step), y, None, &|c, y_d, _| {
+        run_channels(parallel, (total_channels, y_step), &kernel_shape, y, None, &|c, y_d, _| {
             pool_task(&geometry, pool, &x_data[c * x_step..(c + 1) * x_step], y_d);
         });
         Ok(())
@@ -231,7 +250,8 @@ impl PoolKernel {
         let (x_step, y_step) = (steps(&x_dims), steps(&output_dims));
         let total_channels = (x_dims[0] * x_dims[1]) as usize;
         let count_include_pad = self.attrs.count_include_pad;
-        run_channels(parallel, (total_channels, y_step), y, None, &|c, y_d, _| {
+        let kernel_shape = &self.attrs.kernel_shape;
+        run_channels(parallel, (total_channels, y_step), kernel_shape, y, None, &|c, y_d, _| {
             average_pool_task(
                 &geometry,
                 count_include_pad,
@@ -280,6 +300,7 @@ impl PoolKernel {
         run_channels(
             parallel,
             (total_channels, y_step),
+            &self.attrs.kernel_shape,
             y,
             wants_indices.then_some(indices.as_mut_slice()),
             &|c, y_d, i_d| {
@@ -313,7 +334,8 @@ impl PoolKernel {
         let y = ctx.required_output(0, shape_of(&output_dims)?)?.as_mut_slice::<f32>()?;
         let (x_step, y_step) = (steps(&x_dims), steps(&output_dims));
         let total_channels = (x_dims[0] * x_dims[1]) as usize;
-        run_channels(parallel, (total_channels, y_step), y, None, &|c, y_d, _| {
+        let kernel_shape = &self.attrs.kernel_shape;
+        run_channels(parallel, (total_channels, y_step), kernel_shape, y, None, &|c, y_d, _| {
             lp_pool_task(&geometry, p, &x_data[c * x_step..(c + 1) * x_step], y_d);
         });
         Ok(())

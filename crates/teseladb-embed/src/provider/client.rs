@@ -21,6 +21,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 use super::batch::{BatchLimits, next_batch};
+use super::rerank::{parse_scores, rerank_body, rerank_path};
 use super::response::{ResponseError, detail, parse_embeddings};
 use super::retry::Backoff;
 use super::shapes::{ApiShape, BodySpec, KeyChoice, Mode, embeddings_path, request_body};
@@ -97,6 +98,8 @@ pub enum Step {
 pub enum TextResult {
     /// Its vector.
     Vector(Vec<f32>),
+    /// Its score in a rerank, as the provider wrote it.
+    Score(f64),
     /// The provider refused it alone; its document stays without a vector with this reason.
     Rejected(String),
 }
@@ -150,6 +153,8 @@ struct InFlight {
 pub struct Job {
     config: ClientConfig,
     mode: Mode,
+    /// The query of a rerank ([`super::rerank`]); `None` for the embeddings.
+    rerank: Option<String>,
     texts: Vec<String>,
     deadline_ms: Option<u64>,
     results: Vec<Option<TextResult>>,
@@ -181,6 +186,7 @@ impl Job {
         Job {
             config,
             mode,
+            rerank: None,
             texts,
             deadline_ms,
             results,
@@ -195,6 +201,16 @@ impl Job {
             failed: None,
             last_failure: String::new(),
         }
+    }
+
+    /// A job that scores `texts` against `query` ([`super::rerank`]), always with the provider's `queryKey`.
+    pub(super) fn rerank(
+        config: ClientConfig,
+        query: String,
+        texts: Vec<String>,
+        deadline_ms: Option<u64>,
+    ) -> Job {
+        Job { rerank: Some(query), ..Job::new(config, Mode::Query, texts, deadline_ms) }
     }
 
     /// What to do at `now_ms`.
@@ -234,6 +250,15 @@ impl Job {
 
     fn request(&self, batch: &Range<usize>) -> Request {
         let c = &self.config;
+        if let Some(query) = &self.rerank {
+            let texts: Vec<&str> = self.texts[batch.clone()].iter().map(String::as_str).collect();
+            return Request {
+                path: rerank_path(&c.base_path),
+                body: rerank_body(&c.model, query, &texts),
+                key: KeyChoice::Query,
+                texts: batch.len(),
+            };
+        }
         let spec = BodySpec {
             shape: c.shape,
             model: &c.model,
@@ -275,12 +300,33 @@ impl Job {
 
     /// A 2xx answer to `batch`: its vectors in their places, or the answer refused whole.
     fn embedded(&mut self, batch: Range<usize>, body: &[u8]) {
+        if self.rerank.is_some() {
+            return self.scored(batch, body);
+        }
         match parse_embeddings(body, batch.len(), self.config.dimensions) {
             Ok(e) => {
                 self.backoff.reset();
                 self.tokens = self.tokens.saturating_add(e.tokens);
                 for (place, vector) in batch.zip(e.vectors) {
                     self.results[place] = Some(TextResult::Vector(vector));
+                }
+            }
+            Err(e) => {
+                self.errors += 1;
+                self.failed = Some(IndexError::BadResponse(e));
+            }
+        }
+    }
+
+    /// A 2xx answer to the rerank of `batch`: each text's score in its place, or the answer refused whole.
+    fn scored(&mut self, batch: Range<usize>, body: &[u8]) {
+        match parse_scores(body, batch.len()) {
+            Ok(s) => {
+                self.backoff.reset();
+                self.tokens = self.tokens.saturating_add(s.tokens);
+                for (place, score) in batch.zip(s.scores) {
+                    // The score stays the double the provider wrote: `$rerank` gives it as it came.
+                    self.results[place] = Some(TextResult::Score(score));
                 }
             }
             Err(e) => {

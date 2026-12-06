@@ -54,7 +54,7 @@ pub(super) fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelE
         clip,
         input_forget,
         activations,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
     }))
 }
 

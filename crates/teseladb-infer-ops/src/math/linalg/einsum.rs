@@ -471,12 +471,16 @@ impl OpKernel for Einsum {
             ))),
         }
     }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
+    }
 }
 
 fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     let equation =
         info.attr_string("equation").map_err(|_| invalid("Missing 'equation' attribute"))?.to_vec();
-    Ok(Box::new(Einsum { equation, kernel: FloatKernel::detect() }))
+    Ok(Box::new(Einsum { equation, kernel: crate::cpu::float_kernel(info) }))
 }
 
 /// Registers the kernel of Einsum.

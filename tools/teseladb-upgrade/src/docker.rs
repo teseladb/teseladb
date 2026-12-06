@@ -44,8 +44,14 @@ impl Node {
 }
 
 /// The arguments of `docker run` for `node` on `image`: joining node 1 when `join`, with the
-/// environment `env` (`NAME=value`).
-pub fn run_args(node: Node, image: &str, join: bool, env: &[String]) -> Vec<String> {
+/// environment `env` (`NAME=value`) and the options `extra` of `teseladb start` after the common ones.
+pub fn run_args(
+    node: Node,
+    image: &str,
+    join: bool,
+    env: &[String],
+    extra: &[String],
+) -> Vec<String> {
     let mut a: Vec<String> = ["run", "-d", "--name"].map(str::to_owned).to_vec();
     a.push(node.container());
     a.extend(["--network".to_owned(), NETWORK.to_owned(), "--ip".to_owned(), node.ip()]);
@@ -74,6 +80,7 @@ pub fn run_args(node: Node, image: &str, join: bool, env: &[String]) -> Vec<Stri
     );
     a.extend(["--peer-listen".to_owned(), format!("0.0.0.0:{PEER_PORT}")]);
     a.extend(["--advertise".to_owned(), node.ip()]);
+    a.extend(extra.iter().cloned());
     // Only at its first start: a node that already joined finds its cluster in its data.
     if join {
         a.extend(["--join".to_owned(), format!("{}:{PEER_PORT}", Node(1).ip())]);
@@ -117,9 +124,15 @@ pub fn remove() {
     let _ = docker_strs(&["network", "rm", NETWORK]);
 }
 
-/// Starts `node` on `image`.
-pub fn start(node: Node, image: &str, join: bool, env: &[String]) -> Result<(), String> {
-    docker(&run_args(node, image, join, env)).map(drop)
+/// Starts `node` on `image`, with the options `extra` of `teseladb start`.
+pub fn start(
+    node: Node,
+    image: &str,
+    join: bool,
+    env: &[String],
+    extra: &[String],
+) -> Result<(), String> {
+    docker(&run_args(node, image, join, env, extra)).map(drop)
 }
 
 /// Stops `node` as an operator does (its shutdown runs, within 60 s) and takes its container
@@ -152,7 +165,7 @@ mod tests {
 
     #[test]
     fn a_node_runs_on_its_address_volume_and_port_and_joins_only_once() {
-        let a = run_args(Node(2), "img@sha256:ab", true, &["X=1".to_owned()]);
+        let a = run_args(Node(2), "img@sha256:ab", true, &["X=1".to_owned()], &[]);
         let joined = a.join(" ");
         assert!(joined.starts_with("run -d --name teseladb-upgrade-2 --network teseladb-upgrade"));
         assert!(joined.contains("--ip 172.30.23.12"));
@@ -161,8 +174,11 @@ mod tests {
         assert!(joined.contains("-e X=1 img@sha256:ab start --dbpath /data"));
         assert!(joined.contains("--advertise 172.30.23.12"));
         assert!(joined.ends_with("--join 172.30.23.11:27100"));
-        let again = run_args(Node(2), "img", false, &[]).join(" ");
+        let again = run_args(Node(2), "img", false, &[], &[]).join(" ");
         assert!(!again.contains("--join"));
+        let extra = ["--inference-threads".to_owned(), "1".to_owned()];
+        let with = run_args(Node(1), "img", false, &[], &extra).join(" ");
+        assert!(with.ends_with("--advertise 172.30.23.11 --inference-threads 1"), "{with}");
     }
 
     #[test]

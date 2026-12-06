@@ -170,10 +170,19 @@ fn embed_keyed(
     deadline: Option<Duration>,
     fixed: Option<KeyChoice>,
 ) -> Result<Vec<TextResult>, IndexError> {
+    embed_with(ask, texts, deadline, key_opener(keys, ask, fixed))
+}
+
+/// What opens the key of each request of `ask`: the one `fixed` names, or without it the one the request takes.
+fn key_opener(
+    keys: Option<&KeyCell>,
+    ask: &ProviderAsk<'_>,
+    fixed: Option<KeyChoice>,
+) -> impl Fn(KeyChoice) -> Result<Vec<u8>, String> + Send + 'static {
     let (tenant, provider) = (ask.tenant, ask.config.name.clone());
     let sealed = (ask.config.indexing_key.clone(), ask.config.query_key.clone());
     let keys = keys.cloned();
-    let open = move |k: KeyChoice| {
+    move |k: KeyChoice| {
         let (sealed, using) = match fixed.unwrap_or(k) {
             KeyChoice::Indexing => (&sealed.0, KeyUse::Indexing),
             KeyChoice::Query => (&sealed.1, KeyUse::Query),
@@ -182,8 +191,101 @@ fn embed_keyed(
             sealed.as_ref().ok_or_else(|| format!("provider {provider} has no such key"))?;
         let keys = keys.as_ref().ok_or_else(|| "this node holds no archive key".to_owned())?;
         crate::embed_providers::open(keys, (tenant, &provider, using), sealed)
+    }
+}
+
+/// Runs `job` against `target` on the core's own client, waiting on this engine thread for it to end.
+fn run_job(
+    target: Target,
+    open: impl Fn(KeyChoice) -> Result<Vec<u8>, String> + Send + 'static,
+    job: Job,
+) -> Outcome {
+    // The client is the core's own, taken on the shard that runs the job.
+    crate::outbound::call(move || match outbound() {
+        Ok(out) => crate::embed_outbound::embed(out, target, open, job),
+        Err(why) => make_ready_future(Outcome::Failed(IndexError::NotSent(why))),
+    })
+    .unwrap_or_else(|why| Outcome::Failed(IndexError::NotSent(why)))
+}
+
+/// The scores of a rerank by a provider: one per text, and the tokens its answers declared.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderScores {
+    /// One score per text, in their order.
+    pub scores: Vec<f64>,
+    /// The tokens the answers declared, which `embedTokensPerSecond` counts.
+    pub tokens: u64,
+}
+
+/// The scores the rerank model of `ask` gives `texts` against `query` (026 FR-086, `contracts/rerank.md`): `POST
+/// <endpoint>/v1/rerank` with the provider's `queryKey`, in the batches and with the retries and checks of the
+/// embeddings, until `deadline` from now.
+///
+/// # Errors
+///
+/// `EmbeddingProviderUnavailable` with the reason when the job fails or a score is missing, `BadValue` when the
+/// provider refuses a text.
+pub fn rerank(
+    keys: Option<&KeyCell>,
+    ask: &ProviderAsk<'_>,
+    query: &str,
+    texts: &[&str],
+    deadline: Duration,
+) -> Result<ProviderScores, CommandError> {
+    rerank_with(ask, query, texts, deadline, key_opener(keys, ask, Some(KeyChoice::Query)))
+}
+
+/// [`rerank`] with each request's key from `open`.
+///
+/// # Errors
+///
+/// What [`rerank`] answers.
+pub(crate) fn rerank_with(
+    ask: &ProviderAsk<'_>,
+    query: &str,
+    texts: &[&str],
+    deadline: Duration,
+    open: impl Fn(KeyChoice) -> Result<Vec<u8>, String> + Send + 'static,
+) -> Result<ProviderScores, CommandError> {
+    let unavailable = |why: String| {
+        CommandError::new(
+            EMBEDDING_PROVIDER_UNAVAILABLE,
+            format!("rerank model {} of provider {}: {why}", ask.model, ask.config.name),
+        )
     };
-    embed_with(ask, texts, deadline, open)
+    let (client, target) = client_config(ask).map_err(unavailable)?;
+    let now = crate::embed_outbound::now_ms();
+    let deadline_ms = now.saturating_add(u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX));
+    let owned = texts.iter().map(|t| (*t).to_owned()).collect();
+    let job =
+        teseladb_embed::provider::rerank::job(client, query.to_owned(), owned, Some(deadline_ms));
+    let (results, tokens) = match run_job(target, open, job) {
+        Outcome::Embedded { results, tokens } => (results, tokens),
+        Outcome::Failed(e) => return Err(unavailable(describe(&e))),
+    };
+    if results.len() != texts.len() {
+        return Err(unavailable(format!(
+            "{} scores came back for {} texts",
+            results.len(),
+            texts.len()
+        )));
+    }
+    let mut scores = Vec::with_capacity(results.len());
+    for r in &results {
+        match (r, teseladb_embed::provider::rerank::score_of(r)) {
+            (_, Ok(s)) => scores.push(s),
+            (TextResult::Rejected(_), Err(why)) => {
+                return Err(CommandError::new(
+                    BAD_VALUE,
+                    format!("rerank model {} refused a text: {why}", ask.model),
+                ));
+            }
+            (TextResult::Vector(_) | TextResult::Score(_), Err(why)) => {
+                return Err(unavailable(why));
+            }
+        }
+    }
+    Ok(ProviderScores { scores, tokens })
 }
 
 /// [`embed`] with each request's key from `open`.
@@ -202,13 +304,7 @@ pub(crate) fn embed_with(
     let deadline_ms =
         deadline.map(|d| now.saturating_add(u64::try_from(d.as_millis()).unwrap_or(u64::MAX)));
     let job = Job::new(client, ask.mode, texts, deadline_ms);
-    // The client is the core's own, taken on the shard that runs the job.
-    let outcome = crate::outbound::call(move || match outbound() {
-        Ok(out) => crate::embed_outbound::embed(out, target, open, job),
-        Err(why) => make_ready_future(Outcome::Failed(IndexError::NotSent(why))),
-    })
-    .map_err(IndexError::NotSent)?;
-    match outcome {
+    match run_job(target, open, job) {
         Outcome::Embedded { results, .. } => Ok(results),
         Outcome::Failed(e) => Err(e),
     }
@@ -240,7 +336,7 @@ pub fn query(
             BAD_VALUE,
             format!("embedding model {} refused the query's text: {why}", ask.model),
         )),
-        None => Err(unavailable("no vector came back".to_owned())),
+        Some(TextResult::Score(_)) | None => Err(unavailable("no vector came back".to_owned())),
     }
 }
 
@@ -277,6 +373,9 @@ pub fn statement(
     for r in results {
         match r {
             TextResult::Vector(v) => out.extend_from_slice(&v),
+            TextResult::Score(_) => {
+                return Err(unavailable("a score came back for a vector".to_owned()));
+            }
             TextResult::Rejected(why) => {
                 return Err(CommandError::new(
                     BAD_VALUE,

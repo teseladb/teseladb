@@ -7,6 +7,8 @@ use teseladb_bson::{Document, RawDoc, Value as Bson, extjson};
 use teseladb_json::{Number, Object, Value, parse, to_string};
 use teseladb_rest::api::Executor;
 
+mod search;
+
 /// The limits of a call (`mcpOptions`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -627,6 +629,8 @@ pub fn call<E: Executor + ?Sized>(
             ]);
             Ok(Output { data: Some(text), ..out(summary, st) })
         }
+        "semantic-search" => search::semantic(c, &db, &coll, args, bytes),
+        "hybrid-search" => search::hybrid(c, &db, &coll, args, bytes),
         "count" => {
             let r = c.run(
                 &db,

@@ -920,6 +920,21 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.call(|b| b.embed_query(&ask))
     }
 
+    fn rerank(
+        &mut self,
+        _tenant: u32,
+        ask: &teseladb_exec::pipeline::rerank::RerankAsk<'_>,
+    ) -> Result<Vec<f64>, CommandError> {
+        // The command's own tenant, whose `embedTokensPerSecond` the pairs count against (026 FR-088).
+        let tenant = self.tenant;
+        self.call(|b| b.rerank(tenant, ask))
+    }
+
+    fn rerank_provider(&mut self, _tenant: u32, model: &str) -> Option<String> {
+        // The command's own tenant, whose provider the texts went to.
+        self.inner.rerank_provider(self.tenant, model)
+    }
+
     fn embed_documents(
         &mut self,
         tenant: u32,
@@ -1025,6 +1040,10 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
 
     fn holds_data_in(&mut self, start: &[u8], end: &[u8]) -> bool {
         self.inner.holds_data_in(start, end)
+    }
+
+    fn data_nodes_in(&mut self, start: &[u8], end: &[u8]) -> Vec<u64> {
+        self.inner.data_nodes_in(start, end)
     }
 
     fn set_read_preference(&mut self, pref: Option<teseladb_router::read_pref::ReadPreference>) {

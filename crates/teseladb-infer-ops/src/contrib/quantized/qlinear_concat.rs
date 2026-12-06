@@ -79,7 +79,7 @@ pub(super) fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelE
         return Err(invalid("Each input must be (tensor, scale, zero_point) tuple!"));
     }
     let axis = info.attr_int("axis")?;
-    let kernel = FloatKernel::detect();
+    let kernel = crate::cpu::float_kernel(info);
     let input_count = (input_def_count - 2) / 3;
     let mut fixed = vec![None; input_count];
     if let (Some(y_scale), Some(y_zp)) =

@@ -146,8 +146,10 @@ impl Path {
         }
     }
 
-    /// The rows of one call of the kernel (`StrideM` of the original's dispatch). On x86_64 the AVX-VNNI and AVX-512
-    /// levels keep the AVX2 dispatches, whose stride is 6.
+    /// The rows of the output one call of the kernel computes, the `StrideM` of the original's dispatch the path
+    /// runs under: the portable one 16, `MlasGemmU8X8DispatchNeon` and `MlasGemmX8S8DispatchNeon` 4, `UDOT`, `SDOT`,
+    /// `UMMLA` and `SMMLA` 8, SSE2 and SSE4.1 1, the AVX2 dispatches (also with the AVX-VNNI and AVX-512 kernels) 6,
+    /// AVX-VNNI-INT8 4 and AMX 32.
     pub(crate) fn stride_m(self) -> usize {
         match self {
             Path::Scalar => 16,
@@ -301,7 +303,8 @@ impl QuantKernel {
         self.path(a_signed, b_signed).saturates()
     }
 
-    /// The rows of one call of the kernel of a product of these signs (`MlasQgemmGetKernelOutputCnt`).
+    /// The rows of the output one call of the kernel computes for these signs, the original's
+    /// `MlasQgemmGetKernelOutputCnt`.
     #[must_use]
     pub fn kernel_output_count(self, a_signed: bool, b_signed: bool) -> usize {
         self.path(a_signed, b_signed).stride_m()

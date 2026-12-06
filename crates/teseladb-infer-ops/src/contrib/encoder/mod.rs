@@ -53,7 +53,11 @@ mod simplified_layer_norm;
 mod skip_layer_norm;
 
 #[cfg(test)]
+mod attention_split_tests;
+#[cfg(test)]
 pub(crate) mod attention_tests;
+#[cfg(test)]
+mod attention_threads_tests;
 #[cfg(test)]
 pub(crate) mod embed_layer_norm_tests;
 #[cfg(test)]

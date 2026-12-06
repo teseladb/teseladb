@@ -11,6 +11,14 @@
 #[path = "common/mod.rs"]
 mod common;
 #[cfg(target_os = "linux")]
+#[path = "common/graph_model.rs"]
+mod graph_model;
+/// The writer of the graph format of the importer's tests.
+#[cfg(target_os = "linux")]
+#[path = "../../teseladb-embed/src/import/tests/onnx.rs"]
+#[allow(dead_code)]
+mod onnx;
+#[cfg(target_os = "linux")]
 #[path = "common/procs.rs"]
 mod procs;
 
@@ -74,12 +82,20 @@ fn main() {
                 each_node_must_run_the_executor_and_fit_the_memory,
             ),
             (
+                "a_graph_model_needs_its_executor_on_every_node",
+                a_graph_model_needs_its_executor_on_every_node,
+            ),
+            (
                 "a_static_model_with_a_tokenizer_the_node_does_not_run_is_refused",
                 a_static_model_with_a_tokenizer_the_node_does_not_run_is_refused,
             ),
             (
                 "a_model_is_ready_once_every_node_has_its_whole_copy",
                 a_model_is_ready_once_every_node_has_its_whole_copy,
+            ),
+            (
+                "a_custom_model_enters_with_its_declared_licence_and_the_limits",
+                a_custom_model_enters_with_its_declared_licence_and_the_limits,
             ),
         ],
         &[
@@ -92,8 +108,9 @@ fn main() {
                 embed_load_abandon: Duration::from_secs(1),
                 ..node(a, listed_inference(MEMORY))
             }),
-            ("small", |a| {
-                let mut i = listed_inference(SMALL_MEMORY);
+            ("small", |a| node(a, listed_inference(SMALL_MEMORY))),
+            ("no_graph", |a| {
+                let mut i = listed_inference(MEMORY);
                 i.executors.remove(executor::GRAPH_NAME);
                 node(a, i)
             }),
@@ -107,12 +124,9 @@ fn main() {}
 /// The memory of models of the nodes, as `--embed-model-memory-bytes` gives it.
 #[cfg(target_os = "linux")]
 const MEMORY: u64 = 64 * 1024 * 1024;
-/// The memory of models of a node that takes the graph model ([`GRAPH_MEMORY`]) and not a static file of a few KiB.
+/// The memory of models of a node that does not take a static file of a few KiB.
 #[cfg(target_os = "linux")]
 const SMALL_MEMORY: u64 = 1024;
-/// The memory the graph model declares.
-#[cfg(target_os = "linux")]
-const GRAPH_MEMORY: u64 = 512;
 /// Bytes of each portion the tests send: several portions per file.
 #[cfg(target_os = "linux")]
 const PORTION: usize = 256;
@@ -223,52 +237,21 @@ fn wordpiece_settings() -> TokenizerSettings<'static> {
     }
 }
 
-/// A model file of the executor `graph`, which a node without it cannot run.
+/// The graph model file of `name` ([`graph_model::graph_file`]) written again with a descriptor that gives
+/// `max_tokens`, for the limits checked before the graph.
 #[cfg(target_os = "linux")]
-fn graph_file(name: &str) -> Vec<u8> {
-    let descriptor = Descriptor {
-        name,
-        version: 1,
-        level: Level::Encoder,
-        kind: Kind::Embedding,
-        executor: executor::GRAPH_NAME,
-        architecture: vec![
-            Parameter { key: executor::PARAM_INPUT_IDS, value: ParamValue::Text("input_ids") },
-            Parameter {
-                key: executor::PARAM_ATTENTION_MASK,
-                value: ParamValue::Text("attention_mask"),
-            },
-            Parameter { key: executor::PARAM_OUTPUT, value: ParamValue::Text("last_hidden_state") },
-            Parameter { key: executor::PARAM_PADDING_TOKEN, value: ParamValue::UInt(0) },
-            Parameter {
-                key: executor::PARAM_OPERATOR_SET,
-                value: ParamValue::UInt(u64::from(executor::GRAPH_OPERATOR_SET)),
-            },
-            Parameter { key: executor::PARAM_MEMORY_BYTES, value: ParamValue::UInt(GRAPH_MEMORY) },
-        ],
-        dimensions: 2,
-        matryoshka_dimensions: vec![],
-        tokenizer: TokenizerKind::WordPiece,
-        tokenizer_version: 1,
-        max_tokens: 256,
-        pooling: Pooling::Mean,
-        normalize: true,
-        query_prefix: "",
-        document_prefix: "",
-        license: "Apache-2.0",
-        origin: "test origin at revision 0",
-    };
-    let weight: Vec<u8> = [1.0f32, -2.0, 0.5, 4.0].iter().flat_map(|f| f.to_le_bytes()).collect();
-    let tensors = [
-        TensorData {
-            name: executor::TENSOR_VOCABULARY,
-            dtype: DType::U8,
-            shape: &[4],
-            bytes: b"wxyz",
-        },
-        TensorData { name: "graph/0", dtype: DType::F32, shape: &[2, 2], bytes: &weight },
-    ];
-    write_model(&descriptor, b"an opaque graph section", &tensors).unwrap()
+fn graph_file_with(name: &str, max_tokens: u32) -> Vec<u8> {
+    let file = graph_model::graph_file(name);
+    let model = teseladb_embed::weights::model_file::ModelFile::parse(&file).unwrap();
+    let descriptor = Descriptor { max_tokens, ..model.descriptor().clone() };
+    let shapes: Vec<Vec<u64>> = model.tensors().iter().map(|t| t.shape().dims().to_vec()).collect();
+    let tensors: Vec<TensorData<'_>> = model
+        .tensors()
+        .iter()
+        .zip(&shapes)
+        .map(|(t, shape)| TensorData { name: t.name(), dtype: t.dtype(), shape, bytes: t.bytes() })
+        .collect();
+    write_model(&descriptor, model.graph(), &tensors).unwrap()
 }
 
 /// The SHA-256 of a model file: its closing digest, the one the catalog keeps.
@@ -331,15 +314,15 @@ fn builtin() -> ModelEntry {
     }
 }
 
-/// The memory a model file declares: its length with `static`, its descriptor's `memoryBytes` with `graph`.
+/// The memory a model file declares: its length with `static`, its descriptor's `memoryBytes` with `graph`, and its
+/// length for a file the reader refuses, which the node refuses at its last portion.
 #[cfg(target_os = "linux")]
 fn declared_memory(file: &[u8]) -> u64 {
-    let parsed = teseladb_embed::weights::model_file::ModelFile::parse(file).unwrap();
-    match parsed.descriptor().parameter(executor::PARAM_MEMORY_BYTES).and_then(ParamValue::as_uint)
-    {
-        Some(m) => m,
-        None => file.len() as u64,
-    }
+    let parsed = teseladb_embed::weights::model_file::ModelFile::parse(file).ok();
+    let declared = parsed.as_ref().and_then(|p| {
+        p.descriptor().parameter(executor::PARAM_MEMORY_BYTES).and_then(ParamValue::as_uint)
+    });
+    declared.unwrap_or(file.len() as u64)
 }
 
 /// The portion of `file` at `offset`, with what the first one carries.
@@ -536,8 +519,8 @@ fn a_model_goes_by_portions_resumes_and_is_checked_whole() {
     // A portion after the end changes nothing either.
     r = c.run(MODELS_DB, portion(LISTED, &file, sha(&file), 0, PORTION));
     assert_eq!(int(&r, "nextOffset"), file.len() as i64, "{r:?}");
-    // A model of the user's: a name taken by another file is refused, a licence the list does not take is refused at
-    // the end, and a file whose SHA-256 is not the declared one too.
+    // A model of the user's: a name taken by another file is refused, a file without a licence is refused at the end
+    // (FR-091: the licence is the one whoever loads it declares), and a file whose SHA-256 is not the declared one too.
     let own = static_file("acme/one", "MIT", 1);
     assert!(common::ok(&load(&mut c, "acme/one", &own)));
     let taken = static_file("acme/one", "MIT", 2);
@@ -546,7 +529,7 @@ fn a_model_goes_by_portions_resumes_and_is_checked_whole() {
         EMBEDDING_MODEL_REJECTED,
         "name",
     );
-    let closed = static_file("acme/closed", "Proprietary", 3);
+    let closed = static_file("acme/closed", "", 3);
     refused(&load(&mut c, "acme/closed", &closed), EMBEDDING_MODEL_REJECTED, "licen");
     let wrong = static_file("acme/wrong", "MIT", 4);
     refused(
@@ -611,11 +594,26 @@ fn each_node_must_run_the_executor_and_fit_the_memory() {
         EMBEDDING_MODEL_REJECTED,
         "memory",
     );
-    // The graph file fits, and the second node does not run its executor.
-    let g = graph_file("acme/graph");
+    small.stop();
+    one.stop();
+}
+
+/// A graph model that passes the check is refused while some node does not run the executor `graph`.
+#[cfg(target_os = "linux")]
+fn a_graph_model_needs_its_executor_on_every_node() {
+    let one = start_self("one", &[], None, &[]);
+    assert!(one.wait_ready(common::READY));
+    let other = start_self("no_graph", &[one.peer_addr().to_string()], None, &[]);
+    assert!(other.wait_ready(common::READY));
+    let mut c = Client::new(&one);
+    settle("both nodes announced", || {
+        let r = list(&mut c);
+        r.get("nodes").is_some_and(|n| matches!(n, Value::Array(a) if a.len() == 2))
+    });
+    let g = graph_model::graph_file("acme/graph");
     refused(&load(&mut c, "acme/graph", &g), EMBEDDING_MODEL_REJECTED, "executor");
     assert!(model(&mut c, "acme/graph").is_none());
-    small.stop();
+    other.stop();
     one.stop();
 }
 
@@ -638,6 +636,49 @@ fn a_static_model_with_a_tokenizer_the_node_does_not_run_is_refused() {
     let file = static_file_with("acme/own", "MIT", 9, (TokenizerKind::WordPiece, 1));
     assert!(common::ok(&load(&mut c, "acme/own", &file)));
     one.stop();
+}
+
+/// 026 T303 (FR-014, FR-091): a model of the user's own enters the catalog as `custom`, with a name outside the prefix
+/// `teseladb/` and the licence whoever loads it declares, kept with its SHA-256; a name of the prefix outside the
+/// closed list and a file over the limits of `contracts/encoder.md` are refused. Its indexes pin its SHA-256 and the
+/// backup keeps it as any other model's (`embed_backup.rs`, whose model is one of the user's).
+#[cfg(target_os = "linux")]
+fn a_custom_model_enters_with_its_declared_licence_and_the_limits() {
+    let n = start_self("one", &[], None, &[]);
+    assert!(n.wait_ready(common::READY));
+    let mut c = Client::new(&n);
+    let own = static_file("acme/licensed", "LicenseRef-Acme", 11);
+    let r = load(&mut c, "acme/licensed", &own);
+    assert!(common::ok(&r), "{r:?}");
+    settle("acme/licensed READY", || {
+        model(&mut c, "acme/licensed")
+            .is_some_and(|m| m.get("state") == Some(&Value::from("READY")))
+    });
+    let m = model(&mut c, "acme/licensed").unwrap();
+    assert_eq!(text(&m, "source"), "custom");
+    assert_eq!(text(&m, "license"), "LicenseRef-Acme");
+    assert_eq!(text(&m, "sha256"), hex(&sha(&own)));
+    // Without a licence.
+    let bare = static_file("acme/unlicensed", "", 12);
+    refused(&load(&mut c, "acme/unlicensed", &bare), EMBEDDING_MODEL_REJECTED, "licen");
+    assert!(model(&mut c, "acme/unlicensed").is_none());
+    // A name of the prefix that is no row of the closed list.
+    let reserved = static_file("teseladb/mine", "MIT", 13);
+    refused(&load(&mut c, "teseladb/mine", &reserved), EMBEDDING_MODEL_REJECTED, "closed list");
+    // Longer than the 8,192 tokens of a model of level 2: the writer refuses such a file, so the length of one it wrote
+    // is changed in its descriptor and its closing SHA-256 made again.
+    let mut long = graph_file_with("acme/long", executor::GRAPH_MAX_TOKENS - 1);
+    let was = (executor::GRAPH_MAX_TOKENS - 1).to_le_bytes();
+    let found: Vec<usize> =
+        long.windows(4).enumerate().filter(|(_, w)| *w == was).map(|(i, _)| i).collect();
+    assert_eq!(found.len(), 1, "the length is written once");
+    long[found[0]..found[0] + 4].copy_from_slice(&(executor::GRAPH_MAX_TOKENS + 1).to_le_bytes());
+    let body = long.len() - 32;
+    let digest = teseladb_hash::sha256(&long[..body]);
+    long[body..].copy_from_slice(&digest);
+    refused(&load(&mut c, "acme/long", &long), EMBEDDING_MODEL_REJECTED, "8193 tokens");
+    assert!(model(&mut c, "acme/long").is_none());
+    n.stop();
 }
 
 #[cfg(target_os = "linux")]

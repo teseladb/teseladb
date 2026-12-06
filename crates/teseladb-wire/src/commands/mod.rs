@@ -94,11 +94,13 @@ pub mod query_stats;
 pub mod range_stats;
 pub mod registry;
 pub mod replset;
+pub(crate) mod rerank;
 pub mod reshard;
 pub mod roles;
 pub mod router_info;
 pub mod search_indexes;
 pub mod search_ops;
+pub mod search_read_at;
 pub mod search_recall;
 pub mod server_params;
 pub mod session;
@@ -663,6 +665,13 @@ pub trait Backend {
         let _ = (start, end);
         true
     }
+    /// The nodes with a replica of a range with keys in `[start, end)` (an empty `end`: up to the end of the keys), as
+    /// this node's routes know them: those that serve the search indexes over those keys (026 FR-033). A backend
+    /// without ranges is the only node that serves them.
+    fn data_nodes_in(&mut self, start: &[u8], end: &[u8]) -> Vec<u64> {
+        let _ = (start, end);
+        vec![self.node()]
+    }
     /// The ranges as this node's router knows them (018 FR-004, FR-006); none by default.
     fn route_entries(&mut self) -> Result<Vec<teseladb_router::table::RouteEntry>, CommandError> {
         Ok(Vec::new())
@@ -1027,6 +1036,29 @@ pub trait Backend {
             crate::error::UNKNOWN_ERROR,
             "cannot embed the query text: this node has no embedding service",
         ))
+    }
+    /// The score of each text of `ask` against its query with the rerank model it names, for tenant `tenant` (026
+    /// FR-086, FR-088): the model is one the tenant's catalog lists as a `READY` cross encoder, checked before. The
+    /// backend admits the pairs to the tenant's `embedTokensPerSecond` (`EmbeddingQuotaExceeded` past it), scores them
+    /// on its inference threads, or with the tenant's provider for a provider's model, and counts their tokens. A
+    /// backend without inference threads refuses it.
+    fn rerank(
+        &mut self,
+        _tenant: u32,
+        ask: &teseladb_exec::pipeline::rerank::RerankAsk<'_>,
+    ) -> Result<Vec<f64>, CommandError> {
+        Err(CommandError::new(
+            crate::error::EMBEDDING_INFERENCE_UNAVAILABLE,
+            format!(
+                "rerank model {} needs inference threads, which this node does not run",
+                ask.model
+            ),
+        ))
+    }
+    /// The name of tenant `tenant`'s provider that scores with rerank model `model`, `None` for a model of the
+    /// catalog: the provider a `$rerank` with that model sends its texts to, which its audit line names (026 FR-078).
+    fn rerank_provider(&mut self, _tenant: u32, _model: &str) -> Option<String> {
+        None
     }
     /// Runs `apply` over one batch of versions of a search index with automatic embedding fields of tenant `tenant`,
     /// with the embedder of the models `pins` names (026 FR-028, FR-031): the server's binds each pin to its table,

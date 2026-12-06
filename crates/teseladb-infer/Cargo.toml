@@ -10,6 +10,8 @@ license = "MIT AND Apache-2.0"
 
 [dependencies]
 teseladb-names.workspace = true
+# The view of a weight's bytes as its elements, where the model file holds them (the only unsafe code it reads).
+teseladb-infer-math = { path = "../teseladb-infer-math" }
 
 [lints]
 workspace = true

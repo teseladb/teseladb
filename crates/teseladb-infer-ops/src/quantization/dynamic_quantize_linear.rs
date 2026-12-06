@@ -32,10 +32,14 @@ impl OpKernel for DynamicQuantizeLinear {
         par_quantize_linear_std(parallel, self.kernel, x_data, y, scale, zero_point)
             .map_err(|e| invalid(format!("{e:?}")))
     }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
+    }
 }
 
-fn create(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    Ok(Box::new(DynamicQuantizeLinear { kernel: FloatKernel::detect() }))
+fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(Box::new(DynamicQuantizeLinear { kernel: crate::cpu::float_kernel(info) }))
 }
 
 /// Registers the kernel of DynamicQuantizeLinear.

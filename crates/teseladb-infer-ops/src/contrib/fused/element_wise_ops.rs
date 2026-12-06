@@ -6,21 +6,17 @@
 
 use teseladb_infer::exec::{KernelContext, KernelError, KernelInfo, OpKernel};
 
-use crate::activation::stretches;
-use crate::math::unary::ELEMENTS_PER_TASK;
+use crate::math::unary::{Split, map as map_elements};
 
-/// Output 0, of the shape of input 0, each element `f` of the input's, in stretches over the job's threads.
+/// Output 0, of the shape of input 0, each element `f` of the input's, on the calling thread: the original's Affine
+/// and Scale compute with Eigen in one call (`contrib_ops/cpu/element_wise_ops.h`).
 fn map(ctx: &mut KernelContext<'_>, f: &(dyn Fn(f32) -> f32 + Sync)) -> Result<(), KernelError> {
     let input = ctx.required_input(0)?;
     let parallel = ctx.parallel();
     let x = input.as_slice::<f32>()?;
     let y = ctx.required_output(0, *input.shape())?.as_mut_slice::<f32>()?;
-    stretches(parallel, x, y, ELEMENTS_PER_TASK, &|input, output| {
-        for (o, &v) in output.iter_mut().zip(input) {
-            *o = f(v);
-        }
-        Ok::<(), KernelError>(())
-    })
+    map_elements(parallel, Split::None, x, y, f);
+    Ok(())
 }
 
 /// The kernel of Affine.

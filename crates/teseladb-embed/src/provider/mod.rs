@@ -16,6 +16,7 @@
 
 pub mod batch;
 pub mod client;
+pub mod rerank;
 pub mod response;
 pub mod retry;
 pub mod shapes;

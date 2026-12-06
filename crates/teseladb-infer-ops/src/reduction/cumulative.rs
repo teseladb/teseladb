@@ -9,6 +9,7 @@
 //! to it: from the start, or from the end with `reverse`, and with `exclusive` without the element itself, so that
 //! the first is 0 (1). Integers wrap as the original's arithmetic does.
 
+use teseladb_infer::exec::parallel::try_batch_parallel_for;
 use teseladb_infer::exec::{
     KernelContext, KernelDef, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
     OpKernel,
@@ -62,7 +63,7 @@ impl Cumulative {
         handle_negative_axis(value, rank)
     }
 
-    fn run<V: Value>(
+    fn run<V: Value + Send + Sync>(
         &self,
         ctx: &mut KernelContext<'_>,
         input: &Tensor<'_>,
@@ -76,6 +77,7 @@ impl Cumulative {
         }
         // The original reads the axis only when the output has elements.
         let axis = self.axis(ctx.input(1), dims.len());
+        let parallel = ctx.parallel();
         let output = ctx.required_output(0, *input.shape())?;
         if output.is_empty() {
             return Ok(());
@@ -90,22 +92,32 @@ impl Cumulative {
         let y = output.as_mut_slice::<V>()?;
         let start = if self.product { V::one() } else { V::zero() };
         let combine = |a: V, b: V| if self.product { a.mul(b) } else { a.add(b) };
-        for o in 0..outer {
-            for i in 0..inner {
-                let at = |k: usize| (o * n + k) * inner + i;
-                let order: Vec<usize> =
-                    if self.reverse { (0..n).rev().collect() } else { (0..n).collect() };
-                let mut acc = start;
-                for (step, &k) in order.iter().enumerate() {
-                    if self.exclusive {
-                        y[at(k)] = acc;
-                        acc = combine(acc, x[at(k)]);
-                    } else {
-                        acc = if step == 0 { x[at(k)] } else { combine(acc, x[at(k)]) };
-                        y[at(k)] = acc;
+        let slice = n * inner;
+        let slices = |outers: std::ops::Range<usize>, y: &mut [V]| {
+            for (o, y) in outers.zip(y.chunks_mut(slice.max(1))) {
+                let x = &x[o * slice..(o + 1) * slice];
+                for i in 0..inner {
+                    let at = |k: usize| k * inner + i;
+                    let order: Vec<usize> =
+                        if self.reverse { (0..n).rev().collect() } else { (0..n).collect() };
+                    let mut acc = start;
+                    for (step, &k) in order.iter().enumerate() {
+                        if self.exclusive {
+                            y[at(k)] = acc;
+                            acc = combine(acc, x[at(k)]);
+                        } else {
+                            acc = if step == 0 { x[at(k)] } else { combine(acc, x[at(k)]) };
+                            y[at(k)] = acc;
+                        }
                     }
                 }
             }
+        };
+        if self.product {
+            // `cumprod.cc:153-240`: `TryBatchParallelFor` over the slices before the axis, one batch per thread.
+            try_batch_parallel_for(parallel, y, slice, 0, |_, outers, y| slices(outers, y));
+        } else {
+            slices(0..outer, y);
         }
         Ok(())
     }

@@ -80,6 +80,58 @@ fn a_query_goes_to_the_provider_with_the_query_key_and_the_query_mode() {
     assert!(text.contains(r#""truncation":false"#), "a query is not cut: {text}");
 }
 
+/// 026 T326: `$rerank` with a provider's rerank model posts the query and the texts to `/v1/rerank` with the query key
+/// and reads a score per text by its index, with the tokens the answer declares.
+#[test]
+fn a_rerank_goes_to_the_provider_with_the_query_key_and_reads_the_scores() {
+    let _one = TRUST.lock().unwrap_or_else(PoisonError::into_inner);
+    let _engine = crate::outbound::test_engine::scoped();
+    let pki = test_pki("provider-rerank");
+    let ok = r#"{"data":[{"relevance_score":0.25,"index":1},{"relevance_score":0.75,"index":0}],"usage":{"total_tokens":11}}"#;
+    let fake = fake(pki.config.clone(), vec![http("200 OK", "", ok)]);
+    trust_for_tests(Trust::anchors(vec![pki.ca.clone()]), loopback());
+    let c = ProviderConfig { rerank_models: vec!["rr-test".to_owned()], ..config(fake.port) };
+    let rr = ProviderAsk { model: "rr-test", dimensions: 1, ..ask(&c) };
+    let open = move |k: KeyChoice| {
+        assert_eq!(k, KeyChoice::Query, "a rerank takes the query key");
+        Ok(QUERY_KEY.to_vec())
+    };
+    let texts = ["el búho caza ratones", "un gato negro"];
+    let got = rerank_with(&rr, "qué come ratones", &texts, Duration::from_secs(5), open);
+    assert_eq!(got, Ok(ProviderScores { scores: vec![0.75, 0.25], tokens: 11 }));
+    let requests = fake.requests.lock().unwrap();
+    let text = String::from_utf8_lossy(&requests[0]).into_owned();
+    assert!(text.starts_with("POST /api/v1/rerank HTTP/1.1\r\n"), "{text}");
+    assert!(text.contains("Authorization: Bearer query-key-of-the-test\r\n"), "the query key");
+    assert!(text.contains(r#""model":"rr-test""#), "{text}");
+    assert!(text.contains(r#""documents":["#), "{text}");
+}
+
+/// 026 T326: an answer with a score missing is refused whole, and a provider that refuses the key is unavailable with
+/// its status and never the key.
+#[test]
+fn a_rerank_refused_by_the_provider_is_unavailable() {
+    let _one = TRUST.lock().unwrap_or_else(PoisonError::into_inner);
+    let _engine = crate::outbound::test_engine::scoped();
+    let pki = test_pki("provider-rerank-refused");
+    let short = r#"{"data":[{"relevance_score":0.25,"index":0}]}"#;
+    let fake = fake(
+        pki.config.clone(),
+        vec![http("200 OK", "", short), http("401 Unauthorized", "", "bad key")],
+    );
+    trust_for_tests(Trust::anchors(vec![pki.ca.clone()]), loopback());
+    let c = ProviderConfig { rerank_models: vec!["rr-test".to_owned()], ..config(fake.port) };
+    let rr = ProviderAsk { model: "rr-test", dimensions: 1, ..ask(&c) };
+    let texts = ["a", "b"];
+    for want in ["Count", "401"] {
+        let open = |_| Ok(QUERY_KEY.to_vec());
+        let e = rerank_with(&rr, "q", &texts, Duration::from_secs(5), open).expect_err("refused");
+        assert_eq!(e.code.code, EMBEDDING_PROVIDER_UNAVAILABLE.code, "{e:?}");
+        assert!(e.errmsg.contains(want) && e.errmsg.contains("rr-test"), "{}", e.errmsg);
+        assert!(!e.errmsg.contains("query-key-of-the-test"), "{}", e.errmsg);
+    }
+}
+
 #[test]
 fn a_refused_query_names_the_status_and_never_the_key() {
     let _one = TRUST.lock().unwrap_or_else(PoisonError::into_inner);

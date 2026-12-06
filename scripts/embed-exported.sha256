@@ -5,7 +5,10 @@
 # embed/reference/onnx/fetch.sh). One line per graph: its SHA-256 and its path under that folder.
 # `scripts/fetch-pinned.sh scripts/embed-exported.sha256` brings them to .tools/embed-exported/, ignored by git, from
 # the teseladb-compat checkout beside the repository or the one at TESELADB_COMPAT_DIR, and fails on a SHA-256 that
-# does not match. Nothing is fetched at build or start. Model names may appear here (constitution 4.4.0).
+# does not match. The graphs are produced locally, not downloaded: until the export has run that folder does not
+# exist, and fetch-pinned.sh says so and skips the list. Nothing is fetched at build or start. Model names may appear
+# here (constitution 4.4.0).
+# local exported by teseladb-compat's embed/reference/onnx/fetch.sh (embed/tools/export_onnx/export.sh)
 # source compat:embed/reference/onnx/.models
 # dest .tools/embed-exported
 21ea1b0cda6b4f35b9597110373023910dd40fdd36d0fbf585513e90b383532c  opensearch-neural-sparse-encoding-doc-v3-distill/onnx/model.onnx

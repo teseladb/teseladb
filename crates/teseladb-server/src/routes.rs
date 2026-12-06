@@ -494,6 +494,21 @@ impl SharedRoutes {
             overlaps && self.hosting.holds_data(e.group)
         })
     }
+
+    /// The nodes with a replica, voter or learner, of a range with keys in `[start, end)` (an empty `end`: up to the
+    /// end of the keys): those that serve the search indexes over those keys (026 FR-033).
+    pub fn data_nodes_in(&self, start: &[u8], end: &[u8]) -> Vec<NodeId> {
+        let mut nodes = std::collections::BTreeSet::new();
+        for e in self.table().entries() {
+            let overlaps = (e.end.is_empty() || start < e.end.as_slice())
+                && (end.is_empty() || e.start.as_slice() < end);
+            if overlaps {
+                nodes.extend(e.voters.iter().copied());
+                nodes.extend(self.learners(e.group));
+            }
+        }
+        nodes.into_iter().collect()
+    }
 }
 
 /// The replicas of each of `ranges`, with their roles in its descriptor.

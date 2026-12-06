@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::shape::data_propagation as dp;
-use crate::shape::symbolic::{self, broadcast, fail, unify_dim};
+use crate::shape::symbolic::{self, broadcast, fail, fail_type, unify_dim};
 use crate::shape::{DataPropagationFn, InferenceContext, InferenceFailure, InferenceFn};
 use crate::tensor::{DataType, Dim};
 
@@ -232,7 +232,7 @@ fn matmul(ctx: Ctx<'_, '_, '_>) -> Res {
 
 fn matmul_integer(ctx: Ctx<'_, '_, '_>) -> Res {
     if ctx.input_type(0).is_none() || ctx.input_type(1).is_none() {
-        return Err(fail(
+        return Err(fail_type(
             "inputs are expected to have tensor type and output type should not be null.",
         ));
     }
@@ -243,13 +243,13 @@ fn matmul_integer(ctx: Ctx<'_, '_, '_>) -> Res {
 fn qlinear_matmul(ctx: Ctx<'_, '_, '_>) -> Res {
     let elem = |ctx: &InferenceContext<'_, '_>, i: usize| ctx.input_type(i).map(|t| t.elem);
     let (Some(a), Some(b)) = (elem(ctx, 0), elem(ctx, 3)) else {
-        return Err(fail("inputs are expected to have tensor type."));
+        return Err(fail_type("inputs are expected to have tensor type."));
     };
     if elem(ctx, 2).is_none_or(|z| z != a) {
-        return Err(fail("input and zero_point pair is expected to have be same type."));
+        return Err(fail_type("input and zero_point pair is expected to have be same type."));
     }
     if elem(ctx, 5).is_none_or(|z| z != b) {
-        return Err(fail("input and zero_point pair is expected to have same type."));
+        return Err(fail_type("input and zero_point pair is expected to have same type."));
     }
     ctx.propagate_elem(7, 0)?;
     matmul_shape(ctx, 0, 3)

@@ -9,13 +9,17 @@
 //! reduction buffer of 2048; the plain loop otherwise. The 4 columns are 4 lanes of plain `f32` with the operations of
 //! the original's vectors lane by lane, so they give its bits on any machine without `unsafe`; the compiler makes
 //! vectors of them. The original also takes that kernel when a padding is as wide as its kernel, where its row bounds
-//! wrap around; here that shape goes to the plain loop. The original splits the channels among threads; here a
-//! pooling runs on the thread that calls it, and the executor's parallel trait (T280) splits the work above it.
+//! wrap around; here that shape goes to the plain loop. [`Pool::run_threaded`] shares the channels among the threads of
+//! the caller's pool as the original does (`TryBatchParallelFor` with one batch per thread, T280).
 //!
 //! The output shape is the caller's, as in the original, and has to be the one of rounding down or of rounding up
 //! (the operator's `ceil_mode`) on every axis.
 
 use std::fmt;
+
+use crate::parallel::{
+    CallingThread, Parallel, maximum_thread_count, partition_work, try_simple_parallel,
+};
 
 mod kernels;
 #[cfg(test)]
@@ -117,6 +121,21 @@ impl Pool<'_> {
     ///
     /// [`PoolError`] if the shapes disagree or a slice is too short; `output` is then untouched.
     pub fn run(&self, input: &[f32], output: &mut [f32]) -> Result<(), PoolError> {
+        self.run_threaded(&CallingThread, input, output)
+    }
+
+    /// [`Pool::run`] with the channels shared among the threads of `parallel` as the original's `MlasPool` shares
+    /// them: `TryBatchParallelFor` over the channels with one batch per thread, no more batches than channels.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Pool::run`].
+    pub fn run_threaded(
+        &self,
+        parallel: &dyn Parallel,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<(), PoolError> {
         let (work, channels) = self.work()?;
         let in_len = channels.checked_mul(work.input_size).ok_or(PoolError::TooLarge)?;
         let out_len = channels.checked_mul(work.output_size).ok_or(PoolError::TooLarge)?;
@@ -131,10 +150,26 @@ impl Pool<'_> {
         }
         let routine = kernels::choose(&work);
         let (is, os) = (work.input_size, work.output_size);
-        for c in 0..channels {
-            routine(&work, &input[c * is..(c + 1) * is], &mut output[c * os..(c + 1) * os]);
+        let run = |first: usize, output: &mut [f32]| -> Result<(), PoolError> {
+            for (c, out) in (first..).zip(output.chunks_exact_mut(os)) {
+                routine(&work, &input[c * is..(c + 1) * is], out);
+            }
+            Ok(())
+        };
+        let batches = channels.min(maximum_thread_count(parallel));
+        if batches <= 1 {
+            return run(0, &mut output[..out_len]);
         }
-        Ok(())
+        let mut rest = &mut output[..out_len];
+        let tasks: Vec<_> = (0..batches)
+            .map(|batch| {
+                let range = partition_work(batch, batches, channels);
+                let (part, tail) = std::mem::take(&mut rest).split_at_mut(range.len() * os);
+                rest = tail;
+                move || run(range.start, part)
+            })
+            .collect();
+        try_simple_parallel(parallel, tasks)
     }
 
     /// The checked parameters and the number of channels (`N · C`).

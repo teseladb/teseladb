@@ -6,7 +6,7 @@
 //! and they go when the dropped collection's documents are purged. Group 0 kind 41; how indexes
 //! are built and used is 009's and 011's.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use teseladb_types::{DecodeError, Decoder, Encoder};
 
@@ -116,6 +116,16 @@ fn decode_pins(d: &mut Decoder<'_>) -> Result<Vec<SearchModelPin>, DecodeError> 
 /// The pins after a search command's definition, if its code says it has them.
 fn pinned(d: &mut Decoder<'_>, has: bool) -> Result<Vec<SearchModelPin>, DecodeError> {
     if has { decode_pins(d) } else { Ok(Vec::new()) }
+}
+
+/// Reads a list of node identifiers: how many, then each; a count the bytes left cannot hold is refused.
+fn node_list(d: &mut Decoder<'_>) -> Result<Vec<u64>, DecodeError> {
+    let at = d.position();
+    let n = usize::try_from(d.var()?)
+        .ok()
+        .filter(|&n| n <= d.remaining() / 8)
+        .ok_or(DecodeError::InvalidValue { offset: at })?;
+    (0..n).map(|_| d.u64()).collect()
 }
 
 /// Reads the 12 bytes of a search index identifier.
@@ -319,6 +329,18 @@ impl SearchIndexEntry {
             && self.models.iter().all(SearchModelPin::is_provider)
     }
 
+    /// Whether its vectors come from derived writes with the catalog `models` (026 FR-065, FR-084): a `vectorSearch`
+    /// index whose every pinned model is one of its tenant's provider or a model of level 2 of the catalog. A pin the
+    /// catalog lost counts as not derived.
+    #[must_use]
+    pub fn derives_in(&self, models: &EmbeddingModels) -> bool {
+        self.kind == SearchIndexKind::VectorSearch
+            && !self.models.is_empty()
+            && self.models.iter().all(|pin| {
+                pin.is_provider() || Self::pinned_level(models, pin) == Some(ModelLevel::Encoder)
+            })
+    }
+
     /// The embedding `$listSearchIndexes` shows of the index (026 FR-037): each pinned model with the version and the
     /// level the catalog gives, with `progress`. `None` for an index that pins no model, or one with a model neither
     /// the cluster's catalog nor a tenant's provider names.
@@ -420,8 +442,8 @@ pub enum IndexCommand {
         /// The models it pins, one per distinct model, in the same entry (026 FR-017).
         models: Vec<SearchModelPin>,
     },
-    /// Replaces a search index's definition, one version later; it goes back to `Pending`. The pins of the models
-    /// before go, and those of `models` come, in the same entry (026 FR-017).
+    /// Replaces a search index's definition, one version later; it goes back to `Pending`. The pins of `models` come
+    /// in the same entry (026 FR-017); those of the models before stay until the new definition is `Ready` (FR-033).
     UpdateSearch {
         /// When it was asked for, in milliseconds since the epoch.
         at_ms: i64,
@@ -450,6 +472,41 @@ pub enum IndexCommand {
         /// Name.
         name: String,
     },
+    /// Node `node` built version `version` of a search index's definition, which replaces an older one (026 FR-033,
+    /// `contracts/model-catalog.md`, «Modelo que fija un índice»). `serving` are the nodes that serve the index as the
+    /// node's routes know them: those with a replica of a range of its collection. Once each of them that is still
+    /// in the cluster reported the version, the index is `Ready` and the models only the definition before pinned
+    /// are let go.
+    SearchBuilt {
+        /// Collection.
+        collection: u32,
+        /// Name.
+        name: String,
+        /// The version of the definition built.
+        version: u32,
+        /// The node that built it.
+        node: u64,
+        /// The nodes that serve the index.
+        serving: Vec<u64>,
+    },
+}
+
+/// What the nodes reported of the build of a search index's latest definition ([`IndexCommand::SearchBuilt`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchBuilds {
+    /// The version of the definition the reports are of.
+    pub version: u32,
+    /// The nodes that built it.
+    pub built: BTreeSet<u64>,
+    /// The nodes that serve the index, as the reports named them.
+    pub serving: BTreeSet<u64>,
+}
+
+impl SearchBuilds {
+    /// The nodes that serve the index and have not built the definition yet, of those `live` keeps.
+    pub fn missing(&self, live: impl Fn(u64) -> bool) -> Vec<u64> {
+        self.serving.iter().copied().filter(|n| live(*n) && !self.built.contains(n)).collect()
+    }
 }
 
 const CREATE: u8 = 0;
@@ -465,6 +522,8 @@ const SWAP: u8 = 8;
 const CREATE_SEARCH_PINNED: u8 = 9;
 /// [`UPDATE_SEARCH`] with the models it pins after the definition.
 const UPDATE_SEARCH_PINNED: u8 = 10;
+/// [`IndexCommand::SearchBuilt`] (026 FR-033).
+const SEARCH_BUILT: u8 = 11;
 
 impl IndexCommand {
     /// The models of the catalog of embedding models the command pins (026 FR-017): they came with Group 0's format
@@ -525,6 +584,13 @@ impl IndexCommand {
             IndexCommand::DropSearch { collection, name } => {
                 e.u8(DROP_SEARCH).u32(*collection).str(name);
             }
+            IndexCommand::SearchBuilt { collection, name, version, node, serving } => {
+                e.u8(SEARCH_BUILT).u32(*collection).str(name).u32(*version).u64(*node);
+                e.var(serving.len() as u64);
+                for n in serving {
+                    e.u64(*n);
+                }
+            }
         }
     }
 
@@ -568,6 +634,13 @@ impl IndexCommand {
             DROP_SEARCH => {
                 IndexCommand::DropSearch { collection: d.u32()?, name: d.str()?.to_owned() }
             }
+            SEARCH_BUILT => IndexCommand::SearchBuilt {
+                collection: d.u32()?,
+                name: d.str()?.to_owned(),
+                version: d.u32()?,
+                node: d.u64()?,
+                serving: node_list(d)?,
+            },
             _ => return Err(DecodeError::InvalidValue { offset: at }),
         })
     }
@@ -586,6 +659,9 @@ pub struct Indexes {
     /// 009 FR-007): the identifier of the first index of that place. The others are listed at
     /// their own identifier.
     pub places: BTreeMap<u32, u32>,
+    /// What the nodes reported of the build of each search index's latest definition, by collection and name, while
+    /// it replaces an older one and is not `Ready` yet (026 FR-033).
+    pub builds: BTreeMap<(u32, String), SearchBuilds>,
 }
 
 impl Indexes {
@@ -603,7 +679,8 @@ impl Indexes {
             IndexCommand::CreateSearch { .. }
             | IndexCommand::UpdateSearch { .. }
             | IndexCommand::SetSearchStatus { .. }
-            | IndexCommand::DropSearch { .. } => None,
+            | IndexCommand::DropSearch { .. }
+            | IndexCommand::SearchBuilt { .. } => None,
         }
     }
 
@@ -729,18 +806,39 @@ impl Indexes {
                 s.status = SearchIndexStatus::Pending;
                 s.version += 1;
                 s.defined_ms = *at_ms;
+                self.builds.remove(&(*collection, name.clone()));
                 Ok(None)
             }
             IndexCommand::SetSearchStatus { collection, name, status } => {
                 self.search_mut(*collection, name)?.status = *status;
                 Ok(None)
             }
-            IndexCommand::DropSearch { collection, name } => self
-                .search
-                .remove(&(*collection, name.clone()))
-                .map(|_| None)
-                .ok_or(CatalogError::IndexNotFound),
+            IndexCommand::DropSearch { collection, name } => {
+                let key = (*collection, name.clone());
+                self.builds.remove(&key);
+                self.search.remove(&key).map(|_| None).ok_or(CatalogError::IndexNotFound)
+            }
+            IndexCommand::SearchBuilt { collection, name, version, node, serving } => {
+                let s = self.search_mut(*collection, name)?;
+                // A report of an older definition, or of one already `Ready`, changes nothing.
+                if s.version != *version || s.status == SearchIndexStatus::Ready {
+                    return Ok(None);
+                }
+                let b = self.builds.entry((*collection, name.clone())).or_default();
+                if b.version != *version {
+                    *b = SearchBuilds { version: *version, ..SearchBuilds::default() };
+                }
+                b.built.insert(*node);
+                b.serving.extend(serving.iter().copied());
+                Ok(None)
+            }
         }
+    }
+
+    /// What the nodes reported of the build of search index `name` of collection `collection`'s latest definition.
+    #[must_use]
+    pub fn builds_of(&self, collection: u32, name: &str) -> Option<&SearchBuilds> {
+        self.builds.get(&(collection, name.to_owned()))
     }
 
     /// The documents of collection `id` were purged: its indexes go with them.
@@ -749,6 +847,7 @@ impl Indexes {
         let indexes = &self.indexes;
         self.places.retain(|i, _| indexes.contains_key(i));
         self.search.retain(|(c, _), _| *c != id);
+        self.builds.retain(|(c, _), _| *c != id);
     }
 
     /// Writes the places of the indexes into Group 0's snapshot (from its format 19).
@@ -836,6 +935,33 @@ impl Indexes {
             let models = decode_pins(d)?;
             let s = self.search.get_mut(&key).ok_or(DecodeError::InvalidValue { offset: at })?;
             s.models = models;
+        }
+        Ok(())
+    }
+
+    /// Writes what the nodes reported of the builds into Group 0's snapshot (026 FR-033): last of its format 29, a
+    /// snapshot written before it ends without them.
+    pub fn encode_builds(&self, e: &mut Encoder) {
+        e.var(self.builds.len() as u64);
+        for ((collection, name), b) in &self.builds {
+            e.u32(*collection).str(name).u32(b.version);
+            for nodes in [&b.built, &b.serving] {
+                e.var(nodes.len() as u64);
+                for n in nodes {
+                    e.u64(*n);
+                }
+            }
+        }
+    }
+
+    /// Reads what [`Indexes::encode_builds`] wrote.
+    pub fn decode_builds(&mut self, d: &mut Decoder<'_>) -> Result<(), DecodeError> {
+        for _ in 0..d.var()? {
+            let key = (d.u32()?, d.str()?.to_owned());
+            let version = d.u32()?;
+            let built = node_list(d)?.into_iter().collect();
+            let serving = node_list(d)?.into_iter().collect();
+            self.builds.insert(key, SearchBuilds { version, built, serving });
         }
         Ok(())
     }

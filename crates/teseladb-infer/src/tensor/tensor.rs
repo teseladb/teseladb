@@ -12,9 +12,10 @@
 //! made: their length, their alignment to the element size and, for bools, that each byte is 0 or 1. The original has
 //! no check of a bool byte; the format writes bools as 0 or 1, and the executor refuses a weight that does not.
 //!
-//! The crate has no unsafe code (FR-130), so a borrowed tensor is read element by element ([`Tensor::get`],
-//! [`Tensor::to_vec`]) or handed whole as bytes ([`Tensor::borrowed_bytes`]) to a kernel of `teseladb-infer-math`,
-//! which views them as its type. An owned tensor is a typed slice.
+//! The crate has no unsafe code (FR-130): a borrowed tensor's typed slice ([`Tensor::as_slice`]) is the view of its
+//! bytes that `teseladb-infer-math` gives ([`teseladb_infer_math::plain::view`]), read in place, so a kernel reads a
+//! weight of the file as it reads any tensor. Bytes the preparation finds not aligned are copied once into a buffer the
+//! prepared model owns. An owned tensor is a typed slice of its buffer.
 
 use std::fmt;
 
@@ -66,7 +67,8 @@ pub enum TensorError {
         /// Type of the tensor.
         actual: DataType,
     },
-    /// A typed slice asked of a tensor over borrowed bytes.
+    /// A slice to write asked of a tensor over borrowed bytes, or a typed slice of borrowed bytes the CPU cannot read in
+    /// place.
     Borrowed,
     /// An element past the end of the tensor.
     IndexOutOfRange {
@@ -98,7 +100,9 @@ impl fmt::Display for TensorError {
             TensorError::TypeMismatch { expected, actual } => {
                 write!(f, "a tensor of {actual} read as {expected}")
             }
-            TensorError::Borrowed => f.write_str("a tensor over borrowed bytes has no typed slice"),
+            TensorError::Borrowed => {
+                f.write_str("the borrowed bytes of the tensor cannot be viewed as that slice")
+            }
             TensorError::IndexOutOfRange { index, len } => {
                 write!(f, "element {index} of a tensor of {len}")
             }
@@ -120,24 +124,53 @@ impl From<ShapeError> for TensorError {
 }
 
 /// The memory a job has for its tensors (`contracts/graph-runtime.md`, «Ejecución»): a limit in bytes and what is
-/// reserved. A tensor that does not fit fails before it reserves anything.
+/// reserved. A tensor that does not fit fails before it reserves anything. It keeps the statistics of the original's
+/// arena (`AllocatorStats`): the reservations of one byte or more, the most bytes reserved at once and the largest
+/// reservation.
 #[derive(Debug)]
 pub struct JobMemory {
     limit: usize,
     used: usize,
+    allocations: u64,
+    peak: usize,
+    largest: usize,
 }
 
 impl JobMemory {
     /// Memory of `limit` bytes, none reserved.
     #[must_use]
     pub fn new(limit: usize) -> JobMemory {
-        JobMemory { limit, used: 0 }
+        JobMemory { limit, used: 0, allocations: 0, peak: 0, largest: 0 }
+    }
+
+    /// The limit in bytes.
+    #[must_use]
+    pub fn limit(&self) -> usize {
+        self.limit
     }
 
     /// Bytes reserved.
     #[must_use]
     pub fn used(&self) -> usize {
         self.used
+    }
+
+    /// Reservations of one byte or more so far.
+    #[must_use]
+    pub fn allocations(&self) -> u64 {
+        self.allocations
+    }
+
+    /// The most bytes reserved at once so far.
+    #[must_use]
+    pub fn peak(&self) -> usize {
+        self.peak
+    }
+
+    /// The largest reservation so far.
+    #[must_use]
+    pub fn largest(&self) -> usize {
+        self.largest
     }
 
     /// Bytes left.
@@ -152,10 +185,25 @@ impl JobMemory {
     ///
     /// [`TensorError::OutOfMemory`] if they do not fit; nothing is reserved then.
     pub fn reserve(&mut self, bytes: usize) -> Result<(), TensorError> {
+        self.check(bytes)?;
+        if bytes > 0 {
+            self.used += bytes;
+            self.allocations += 1;
+            self.peak = self.peak.max(self.used);
+            self.largest = self.largest.max(bytes);
+        }
+        Ok(())
+    }
+
+    /// Whether `bytes` fit, without reserving them.
+    ///
+    /// # Errors
+    ///
+    /// [`TensorError::OutOfMemory`] if they do not.
+    pub fn check(&self, bytes: usize) -> Result<(), TensorError> {
         if bytes > self.available() {
             return Err(TensorError::OutOfMemory { requested: bytes, available: self.available() });
         }
-        self.used += bytes;
         Ok(())
     }
 
@@ -207,6 +255,24 @@ impl Buffer {
             DataType::U64 => Buffer::U64(vec![0; len]),
             DataType::F32 => Buffer::F32(vec![0.0; len]),
             DataType::F64 => Buffer::F64(vec![0.0; len]),
+        }
+    }
+
+    /// Its elements as bytes, where they lie.
+    fn bytes(&self) -> &[u8] {
+        use teseladb_infer_math::plain::bytes_of;
+        match self {
+            Buffer::Bool(v) => bytes_of(v),
+            Buffer::I8(v) => bytes_of(v),
+            Buffer::U8(v) => v,
+            Buffer::I16(v) => bytes_of(v),
+            Buffer::U16(v) => bytes_of(v),
+            Buffer::I32(v) => bytes_of(v),
+            Buffer::U32(v) => bytes_of(v),
+            Buffer::I64(v) => bytes_of(v),
+            Buffer::U64(v) => bytes_of(v),
+            Buffer::F32(v) => bytes_of(v),
+            Buffer::F64(v) => bytes_of(v),
         }
     }
 }
@@ -290,6 +356,15 @@ impl<'a> Tensor<'a> {
         match self.data {
             Data::Borrowed(b) => Some(b),
             Data::Owned(_) => None,
+        }
+    }
+
+    /// The bytes of a tensor that owns its elements, where they lie; `None` for one over borrowed bytes.
+    #[must_use]
+    pub fn owned_bytes(&self) -> Option<&[u8]> {
+        match &self.data {
+            Data::Borrowed(_) => None,
+            Data::Owned(buffer) => Some(buffer.bytes()),
         }
     }
 }
@@ -382,16 +457,20 @@ impl Tensor<'_> {
         }
     }
 
-    /// The elements of an owned tensor.
+    /// The elements, read where they lie: an owned tensor's buffer, or the borrowed bytes viewed as the element type
+    /// ([`teseladb_infer_math::plain::view`]), which [`Tensor::borrowed`] checked to be aligned and whole.
     ///
     /// # Errors
     ///
-    /// [`TensorError::TypeMismatch`] for another type and [`TensorError::Borrowed`] for a tensor over borrowed bytes.
+    /// [`TensorError::TypeMismatch`] for another type, and [`TensorError::Borrowed`] for borrowed bytes the CPU cannot
+    /// read in place (a big-endian one).
     pub fn as_slice<T: Element>(&self) -> Result<&[T], TensorError> {
         self.check_type::<T>()?;
         match &self.data {
             Data::Owned(buffer) => T::view(buffer).ok_or(TensorError::Borrowed),
-            Data::Borrowed(_) => Err(TensorError::Borrowed),
+            Data::Borrowed(bytes) => {
+                teseladb_infer_math::plain::view::<T>(bytes).ok_or(TensorError::Borrowed)
+            }
         }
     }
 
@@ -399,7 +478,8 @@ impl Tensor<'_> {
     ///
     /// # Errors
     ///
-    /// As [`Tensor::as_slice`].
+    /// [`TensorError::TypeMismatch`] for another type and [`TensorError::Borrowed`] for a tensor over borrowed bytes,
+    /// which are the model file's and never written.
     pub fn as_mut_slice<T: Element>(&mut self) -> Result<&mut [T], TensorError> {
         self.check_type::<T>()?;
         match &mut self.data {

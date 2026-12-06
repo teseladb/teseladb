@@ -4,11 +4,11 @@
 //!
 //! `load <file>` sends a model file by portions of [`PORTION`] bytes, whose request stays under the port's 1 MiB body
 //! cap once its data is Extended JSON base64; it starts at offset 0 and follows the `nextOffset` of each answer, so a
-//! load an earlier run left half done goes on where it stopped. `load <name> --from <dir>` would first convert the
-//! originals of a model of the closed list outside the node: the conversion of a static table
-//! (`teseladb_embed::convert::static_table`) needs the vocabulary of the tokenizer (`tokenizer::vocab`, the format
-//! T066 builds and T067 reads), which this binary does not build from the originals yet, so the line says so and sends
-//! nothing. `--from-onnx` waits likewise for the importer (`teseladb_embed::import`). Nothing is downloaded.
+//! load an earlier run left half done goes on where it stopped. `load <name> --from <dir>` first converts the
+//! originals of a model of the closed list in the folder, on this machine, and sends the result only if its SHA-256 is
+//! the one of the list the binary carries ([`crate::admin_model_import::convert_listed`]). `load --from-onnx` imports
+//! a model of the user's own on this machine and sends the model file that results; `import` writes it to `--out` and
+//! says its SHA-256 and its declared memory. Nothing is downloaded.
 
 use std::io::Write;
 
@@ -19,6 +19,9 @@ use teseladb_wire::commands::embedding_models::{
 
 use crate::admin::{AdminBackend, AdminError, AdminOpts, body_doc, component, json};
 use crate::admin_http::{HttpRequest, HttpResponse, Method};
+use crate::admin_model_import::{
+    FROM_ONNX, FROM_SAFETENSORS, ImportRequest, NORMALIZE, VALUE_OPTIONS, import, request,
+};
 
 /// `GET`: the catalog; `POST /admin/models/load` with a portion, and `POST /admin/models/<name>/drop`.
 pub const MODELS: &str = "/admin/models";
@@ -45,10 +48,29 @@ pub enum ModelAction {
         /// The folder of its originals.
         from: String,
     },
-    /// `model load --from-onnx <file>`.
-    Import(String),
+    /// `model load --from-onnx <file>` with the options of the import: imports, then sends.
+    LoadImport(Box<ImportRequest>),
+    /// `model import … --out <file>`: imports and writes the model file.
+    Import {
+        /// What is imported, with its options.
+        request: Box<ImportRequest>,
+        /// The model file written.
+        out: String,
+    },
     /// `model drop <name>`.
     Drop(String),
+}
+
+/// The options of an import, `--name` and the source of `model load` or, with `out`, of `model import`.
+fn import_options(out: bool) -> Vec<&'static str> {
+    let mut all: Vec<&str> = VALUE_OPTIONS.to_vec();
+    all.extend([NORMALIZE, "name"]);
+    if out {
+        all.push("out");
+    } else {
+        all.retain(|o| *o != FROM_SAFETENSORS);
+    }
+    all
 }
 
 /// The words and options of `teseladb admin` that name a `model` subcommand.
@@ -61,11 +83,16 @@ pub fn parse(words: &[&str], opts: &[(String, String)]) -> Option<Result<ModelAc
     Some(match words {
         ["model", "list"] => allow(&[]).map(|()| ModelAction::List),
         ["model", "drop", name] => allow(&[]).map(|()| ModelAction::Drop((*name).to_owned())),
-        ["model", "load"] => allow(&["from-onnx"]).and_then(|()| {
-            one("from-onnx").map(ModelAction::Import).ok_or_else(|| {
-                "model load takes a model file, a name of the list with --from, or --from-onnx"
-                    .to_owned()
-            })
+        ["model", "load"] => allow(&import_options(false)).and_then(|()| match one(FROM_ONNX) {
+            Some(_) => request(opts).map(|r| ModelAction::LoadImport(Box::new(r))),
+            None => {
+                Err("model load takes a model file, a name of the list with --from, or --from-onnx"
+                    .to_owned())
+            }
+        }),
+        ["model", "import"] => allow(&import_options(true)).and_then(|()| {
+            let out = one("out").ok_or("model import needs --out <file>")?;
+            Ok(ModelAction::Import { request: Box::new(request(opts)?), out })
         }),
         ["model", "load", what] => allow(&["from"]).map(|()| match one("from") {
             Some(from) => ModelAction::Convert { name: (*what).to_owned(), from },
@@ -172,6 +199,13 @@ pub fn run(o: &AdminOpts, m: &ModelAction, out: &mut dyn Write, err: &mut dyn Wr
         let _ = writeln!(err, "teseladb admin: {msg}");
         1
     };
+    // An import alone runs on this machine and asks nothing of the node.
+    if let ModelAction::Import { request, out: path } = m {
+        return match import_to(request, path) {
+            Ok(doc) => answer(o, m, &doc, out, err),
+            Err(e) => fail(err, &e),
+        };
+    }
     let tls = match o.tls.client() {
         Ok(t) => t,
         Err(e) => return fail(err, &e),
@@ -195,42 +229,81 @@ pub fn run(o: &AdminOpts, m: &ModelAction, out: &mut dyn Write, err: &mut dyn Wr
         ModelAction::Drop(name) => {
             send(Method::Post, &format!("{MODELS}/{}/{DROP}", component(name)), b"")
         }
-        ModelAction::Load(path) => load_file(path, &send),
-        ModelAction::Convert { name, from } => Err(format!(
-            "the conversion of {name} from the originals of {from} needs the tokenizer's vocabulary (026 T066, T067), \
-             which this binary does not build yet: load the model file instead"
-        )),
-        ModelAction::Import(file) => Err(format!(
-            "the import of {file} needs the importer of models of your own (026 contracts/onnx-import.md), which this \
-             binary does not have yet"
-        )),
+        ModelAction::Load(path) => {
+            std::fs::read(path).map_err(|e| format!("{path}: {e}")).and_then(|f| load(&f, &send))
+        }
+        ModelAction::Convert { name, from } => crate::admin_model_import::convert_listed(
+            name,
+            std::path::Path::new(from),
+            crate::admin_model_import::CLOSED_LIST,
+        )
+        .and_then(|imported| load(&imported.file, &send)),
+        ModelAction::LoadImport(request) => import(request).and_then(|imported| {
+            warn(err, &imported.warnings);
+            load(&imported.file, &send)
+        }),
+        // Answered above, without the node.
+        ModelAction::Import { .. } => Err("an import asks nothing of the node".to_owned()),
     };
     match done {
-        Ok(doc) if o.json => {
-            let encoded = teseladb_rest::media::encode(&doc, teseladb_rest::media::Format::Relaxed);
-            let _ = out.write_all(&encoded.unwrap_or_default());
-            let _ = writeln!(out);
-            0
-        }
-        Ok(doc) => {
-            let _ = out.write_all(text(m, Some(&doc)).as_bytes());
-            0
-        }
+        Ok(doc) => answer(o, m, &doc, out, err),
         Err(e) => fail(err, &e),
     }
 }
 
-/// Sends the model file at `path` by portions, from offset 0 and then where each answer says.
-fn load_file(
-    path: &str,
+/// Writes the answer `doc` to `m` as Extended JSON or as text; the exit code.
+fn answer(
+    o: &AdminOpts,
+    m: &ModelAction,
+    doc: &Document,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let written = if o.json {
+        let encoded = teseladb_rest::media::encode(doc, teseladb_rest::media::Format::Relaxed)
+            .unwrap_or_default();
+        out.write_all(&encoded).and_then(|()| writeln!(out))
+    } else {
+        out.write_all(text(m, Some(doc)).as_bytes())
+    };
+    match written {
+        Ok(()) => 0,
+        Err(e) => {
+            let _ = writeln!(err, "teseladb admin: {e}");
+            1
+        }
+    }
+}
+
+/// What the importer changed that whoever imports should know, on the error output.
+fn warn(err: &mut dyn Write, warnings: &[String]) {
+    for w in warnings {
+        let _ = writeln!(err, "teseladb admin: warning: {w}");
+    }
+}
+
+/// Imports `request` and writes the model file to `path`: its SHA-256, the memory it declares and the file.
+fn import_to(request: &ImportRequest, path: &str) -> Result<Document, String> {
+    let imported = import(request)?;
+    std::fs::write(path, &imported.file).map_err(|e| format!("{path}: {e}"))?;
+    let warnings = imported.warnings.iter().map(|w| Value::String(w.clone())).collect();
+    Ok(Document::new()
+        .with("sha256", teseladb_wire::commands::embedding_models::hex(&imported.sha256))
+        .with("memoryBytes", Value::Int64(i64::try_from(imported.memory_bytes).unwrap_or(i64::MAX)))
+        .with("out", path)
+        .with("warnings", Value::Array(warnings)))
+}
+
+/// Sends the model file `file` by portions, from offset 0 and then where each answer says.
+fn load(
+    file: &[u8],
     send: &dyn Fn(Method, &str, &[u8]) -> Result<Document, String>,
 ) -> Result<Document, String> {
-    let file = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let (name, memory, sha) = file_facts(&file)?;
+    let (name, memory, sha) = file_facts(file)?;
     let target = format!("{MODELS}/{LOAD}");
     let mut at = 0usize;
     loop {
-        let doc = send(Method::Post, &target, &portion_body(&name, &file, &sha, memory, at)?)?;
+        let doc = send(Method::Post, &target, &portion_body(&name, file, &sha, memory, at)?)?;
         let next = match doc.get("nextOffset") {
             Some(Value::Int64(n)) => usize::try_from(*n).unwrap_or(usize::MAX),
             Some(Value::Int32(n)) => usize::try_from(*n).unwrap_or(usize::MAX),
@@ -285,7 +358,23 @@ pub fn text(m: &ModelAction, doc: Option<&Document>) -> String {
             }
             out
         }
-        ModelAction::Load(_) | ModelAction::Convert { .. } | ModelAction::Import(_) => doc
+        ModelAction::Import { .. } => doc.map_or_else(String::new, |d| {
+            let mut out = format!(
+                "sha256\t{}\nmemoryBytes\t{}\n",
+                field(d, "sha256"),
+                show(d, "memoryBytes")
+            );
+            if let Some(Value::Array(warnings)) = d.get("warnings") {
+                for w in warnings.iter().filter_map(|w| match w {
+                    Value::String(s) => Some(s),
+                    _ => None,
+                }) {
+                    out.push_str(&format!("warning\t{w}\n"));
+                }
+            }
+            out
+        }),
+        ModelAction::Load(_) | ModelAction::Convert { .. } | ModelAction::LoadImport(_) => doc
             .map_or_else(String::new, |d| {
                 format!("model {} {}\n", field(d, "name"), field(d, "state"))
             }),
@@ -317,8 +406,20 @@ mod tests {
                 from: "/o".into()
             }))
         );
-        let onnx = parse(&["model", "load"], &opts(&[("from-onnx", "m.onnx")]));
-        assert_eq!(onnx, Some(Ok(ModelAction::Import("m.onnx".into()))));
+        let own = [("from-onnx", "m.onnx"), ("name", "acme/m"), ("license", "MIT")];
+        let Some(Ok(ModelAction::LoadImport(r))) = parse(&["model", "load"], &opts(&own)) else {
+            panic!("load --from-onnx")
+        };
+        assert_eq!((r.options.name.as_str(), r.options.license.as_str()), ("acme/m", "MIT"));
+        let Some(Ok(ModelAction::Import { out, .. })) =
+            parse(&["model", "import"], &opts(&[&own[..], &[("out", "m.tmodel")]].concat()))
+        else {
+            panic!("import --out")
+        };
+        assert_eq!(out, "m.tmodel");
+        assert!(parse(&["model", "import"], &opts(&own)).unwrap().is_err(), "--out is needed");
+        let safetensors = [("from-safetensors", "d"), ("name", "acme/m"), ("license", "MIT")];
+        assert!(parse(&["model", "load"], &opts(&safetensors)).unwrap().is_err());
         assert_eq!(
             parse(&["model", "drop", "acme/m"], &[]),
             Some(Ok(ModelAction::Drop("acme/m".into())))

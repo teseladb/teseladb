@@ -484,6 +484,18 @@ impl Executor for NodeExecutor {
         teseladb_wire::commands::Backend::wall_ms(&self.backend)
     }
 
+    /// `POST /v1/embeddings` (026 FR-099): authorized with the request's credential, embedded as `embed()` of the SQL
+    /// embeds, with the call's line in the audit log.
+    fn embeddings(
+        &mut self,
+        ask: &teseladb_rest::embeddings::EmbeddingsAsk,
+    ) -> Result<teseladb_rest::embeddings::Embedded, CommandError> {
+        let shared = std::sync::Arc::clone(&self.shared);
+        let embedded = crate::rest_embed::embed(&mut self.conn, &mut self.backend, &shared, ask);
+        teseladb_wire::commands::Backend::end_operation(&mut self.backend);
+        embedded
+    }
+
     fn principal(&self) -> String {
         self.conn
             .auth

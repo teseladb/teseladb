@@ -5,6 +5,7 @@
 
 use super::tests::Lcg;
 use super::{FlashAttention, FuncError};
+use crate::parallel::testing::Counting;
 use crate::platform::FloatKernel;
 
 /// How far the result may land from the reference, absolute and relative.
@@ -90,6 +91,15 @@ fn check(shape: Shape, q_block_size: usize, kv_block_size: usize) {
             args.run_batch(kernel, bi, chunk).unwrap();
         }
         assert_eq!(by_batch, out, "{kernel:?} {shape:?}: one batch at a time");
+        // `MlasFlashAttention` runs `MlasExecuteThreaded` with one iteration per thread of the pool, each taking
+        // `MlasPartitionWork` of the tasks; one thread runs on the caller's.
+        for threads in [1, 3, 4] {
+            let pool = Counting::new(threads);
+            let mut split = vec![f32::NAN; out.len()];
+            args.run_threaded(&pool, kernel, &mut split).unwrap();
+            assert_eq!(split, out, "{kernel:?} {shape:?}: {threads} threads");
+            assert_eq!(pool.tasks.get(), if threads == 1 { 0 } else { threads });
+        }
     }
 }
 

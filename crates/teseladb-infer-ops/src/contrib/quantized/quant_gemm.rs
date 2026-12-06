@@ -16,7 +16,7 @@ use super::common::{invalid, is_scalar_or_1_element_vector, quant_error};
 use crate::math::linalg::gemm::{GemmHelper, broadcast_bias};
 use crate::quantization::common::bytes;
 use crate::quantization::matmul_integer::{
-    Batch, MatMulIntegerBase, gemm, transpose_bytes as transpose,
+    Batch, MatMulIntegerBase, gemm_batch, transpose_bytes as transpose,
 };
 
 const IN_A: usize = 0;
@@ -47,7 +47,7 @@ pub(super) fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelE
         trans_a: info.attr_int_or("transA", 0)? != 0,
         trans_b,
         alpha: info.attr_float_or("alpha", 1.0)?,
-        float_kernel: FloatKernel::detect(),
+        float_kernel: crate::cpu::float_kernel(info),
     }))
 }
 
@@ -87,6 +87,22 @@ fn check_inputs(ctx: &KernelContext<'_>, n: usize) -> Result<(), KernelError> {
 impl OpKernel for QGemm {
     fn pre_pack(&mut self, input: usize, weight: &Tensor<'_>) -> Result<bool, KernelError> {
         self.base.pre_pack(input, weight)
+    }
+
+    fn packed_bytes(&self) -> usize {
+        self.base.packed_bytes()
+    }
+
+    fn packed_buffers<'s>(&'s self, out: &mut Vec<&'s [u8]>) {
+        self.base.packed_buffers(out);
+    }
+
+    fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
+        self.base.pre_pack_bound(input, weight)
+    }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.float_kernel.name()), Some(self.base.kernel.name()))
     }
 
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
@@ -134,13 +150,15 @@ impl OpKernel for QGemm {
         let mut sums = vec![0i32; m * n];
         let at = Batch { a: 0, b: 0, b_zero_point: 0 };
         if m > 0 && n > 0 {
-            gemm(
+            // `quant_gemm.cc`: `MlasGemm` with the operator's pool.
+            gemm_batch(
                 &self.base,
+                ctx.parallel(),
                 (m, n, k),
                 (&a_data, a_signed, a_zp),
                 (b_data.as_deref(), b_signed),
                 (&b_zp, per_column_zp),
-                &at,
+                std::slice::from_ref(&at),
                 &mut sums,
             )?;
         }

@@ -8,7 +8,7 @@ use super::super::bert::inference::{attention_shape, embed_layer_normalization};
 use super::super::nhwc::inference::scalar_quant_param;
 use crate::schema::standard::math::inference::{broadcast_shapes, matmul_shape};
 use crate::schema::standard::rnn::inference::rnn;
-use crate::shape::symbolic::{self, fail, merge_dim};
+use crate::shape::symbolic::{self, fail, fail_type, merge_dim};
 use crate::shape::{DataPropagationFn, InferenceContext, InferenceFailure, InferenceFn};
 use crate::tensor::{DataType, Dim};
 
@@ -86,7 +86,7 @@ fn operand_types(
 ) -> Result<(Option<DataType>, Option<DataType>), InferenceFailure> {
     match (ctx.input_type(a), ctx.input_type(b)) {
         (Some(x), Some(y)) => Ok((x.elem, y.elem)),
-        _ => Err(fail("inputs are expected to have tensor type.")),
+        _ => Err(fail_type("inputs are expected to have tensor type.")),
     }
 }
 

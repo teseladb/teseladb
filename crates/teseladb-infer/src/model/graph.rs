@@ -10,10 +10,11 @@
 //! the graphs around them by name.
 //!
 //! [`from_onnx`] builds the graph of a model the reader of [`crate::onnx`] read, as the original builds its graph
-//! when it loads one: each Constant node becomes a weight named after its output and the node goes away; the nodes
+//! when it loads one: each Constant node becomes a weight named after its output, listed in [`Loaded::constants`],
+//! and the node goes away; the nodes
 //! are put in topological order, the first of the file first; weights and types of values that nothing reads are
 //! dropped, except a weight that backs a graph input; and in a model of IR version 3 or older every weight of the file
-//! must be a graph input. The weights go out in the order of their index, borrowed from the file where they lie, for
+//! must be a graph input, a node's input or output or a typed graph output, and is a constant all the same. The weights go out in the order of their index, borrowed from the file where they lie, for
 //! the importer to write them into the model file. A tensor attribute over 1 MiB goes to that table too. The model's
 //! functions go with it as [`super::function`] converts them. The result passes [`super::check::check_model`].
 
@@ -132,6 +133,9 @@ pub struct Loaded<'a> {
     pub model: Model,
     /// Its weights, in the order of their index.
     pub weights: Vec<Weight<'a>>,
+    /// The names of the weights that were Constant nodes in the file, in every graph: the original's quantization
+    /// tool takes them as nodes and not as weights.
+    pub constants: BTreeSet<String>,
 }
 
 /// Reads a file of the format and builds its graph.
@@ -162,18 +166,20 @@ pub fn from_onnx(model: onnx::Model<'_>) -> Result<Loaded<'_>, GraphError> {
         versions: opsets.iter().map(|o| (o.domain.clone(), o.version)).collect(),
         ir_version: model.ir_version,
         weights: Vec::new(),
+        constants: BTreeSet::new(),
     };
     let functions = functions_of(&model)?;
     let graph = convert.graph(model.graph)?;
     let model = Model { opsets, graph, functions };
     check_model(&model, convert.weights.len(), &GraphLimits::default())?;
-    Ok(Loaded { model, weights: convert.weights })
+    Ok(Loaded { model, weights: convert.weights, constants: convert.constants })
 }
 
 struct Convert<'a> {
     versions: BTreeMap<String, i64>,
     ir_version: i64,
     weights: Vec<Weight<'a>>,
+    constants: BTreeSet<String>,
 }
 
 /// The table of values of a graph under construction.
@@ -318,6 +324,24 @@ fn is_constant(node: &onnx::Node<'_>) -> bool {
     node.op_type == CONSTANT && normalize_domain(node.domain).is_empty()
 }
 
+/// The original's graph constructor in IR version 3 or older: a weight does not make a value of its own, so each
+/// weight needs one from a graph input, from a node of the graph that reads or writes it, or from a graph output with
+/// a type. Such a weight is a constant like any other; one without a value fails the load.
+fn old_ir_weights_have_values(
+    g: &onnx::Graph<'_>,
+    input_names: &BTreeSet<&str>,
+) -> Result<(), GraphError> {
+    let mut named: BTreeSet<&str> = input_names.clone();
+    for node in g.nodes.iter().filter(|n| !is_constant(n)) {
+        named.extend(node.inputs.iter().chain(&node.outputs).copied().filter(|n| !n.is_empty()));
+    }
+    named.extend(g.outputs.iter().filter(|v| v.ty.is_some()).map(|v| v.name));
+    match g.initializers.iter().find(|t| !named.contains(t.name)) {
+        Some(t) => Err(GraphError::InitializerNotInput { name: t.name.to_string() }),
+        None => Ok(()),
+    }
+}
+
 impl<'a> Convert<'a> {
     fn weight(&mut self, name: String, t: onnx::TensorProto<'a>) -> Result<u32, GraphError> {
         let dtype = data_type(t.elem, &name)?;
@@ -330,16 +354,16 @@ impl<'a> Convert<'a> {
 
     fn graph(&mut self, g: onnx::Graph<'a>) -> Result<Graph, GraphError> {
         let input_names: BTreeSet<&str> = g.inputs.iter().map(|v| v.name).collect();
-        if self.ir_version < IR_VERSION_WEIGHTS_NOT_INPUTS
-            && let Some(t) = g.initializers.iter().find(|t| !input_names.contains(t.name))
-        {
-            return Err(GraphError::InitializerNotInput { name: t.name.to_string() });
+        if self.ir_version < IR_VERSION_WEIGHTS_NOT_INPUTS {
+            old_ir_weights_have_values(&g, &input_names)?;
         }
         let mut weights = g.initializers;
         let mut nodes = Vec::with_capacity(g.nodes.len());
         for node in g.nodes {
             if is_constant(&node) {
-                weights.push(constant_weight(&node)?);
+                let weight = constant_weight(&node)?;
+                self.constants.insert(weight.name.to_string());
+                weights.push(weight);
             } else {
                 nodes.push(node);
             }

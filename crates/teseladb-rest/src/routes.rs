@@ -96,6 +96,8 @@ pub enum Op {
     OpenApi,
     /// A statement of the native SQL (025 FR-073).
     Sql,
+    /// The vectors of texts with a model of the catalog (026 FR-099).
+    Embeddings,
 }
 
 /// A route of the table.
@@ -171,6 +173,7 @@ pub const ROUTES: &[Route] = &[
     r("DELETE", "/cursors/{id}", Op::KillCursor, "killCursors"),
     r("POST", "/transactions", Op::Transaction, "transaction"),
     r("POST", "/sql", Op::Sql, "sql"),
+    r("POST", "/embeddings", Op::Embeddings, "embeddings"),
     r("GET", "/apiKeys", Op::ListApiKeys, "listApiKeys"),
     r("POST", "/apiKeys", Op::CreateApiKey, "createApiKey"),
     r("DELETE", "/apiKeys/{id}", Op::RevokeApiKey, "revokeApiKey"),

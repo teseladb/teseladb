@@ -75,6 +75,8 @@ pub const STAGES: &[Stage] = &[
     Stage { name: "$redact", reach: Reach::Reads },
     Stage { name: "$replaceRoot", reach: Reach::Reads },
     Stage { name: "$replaceWith", reach: Reach::Reads },
+    // 026 FR-086: the stage the documentation gives on 4-12-2026.
+    Stage { name: "$rerank", reach: Reach::Reads },
     Stage { name: "$sample", reach: Reach::Reads },
     Stage { name: "$score", reach: Reach::Reads },
     Stage { name: "$scoreFusion", reach: Reach::Reads },

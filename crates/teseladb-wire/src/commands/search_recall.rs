@@ -139,7 +139,7 @@ fn vectors_of<B: Backend + ?Sized>(
             Asked::Vector(v) => v,
             Asked::Text(text) => {
                 let text = QueryText { text, model: None };
-                embed_text(backend, entry, &field()?, &text)?.vector
+                embed_text(backend, &entry.models, &field()?, &text)?.vector
             }
         });
     }

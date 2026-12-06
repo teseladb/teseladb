@@ -2,7 +2,7 @@
 // Origin: 0a77431f7ebc545011efeb342c0fe48f2f3080f49e70e4e111f9a46b2426b8ea
 //! The inference functions of the family `quantization`, from its schemas of the format, version by version.
 
-use crate::shape::symbolic::fail;
+use crate::shape::symbolic::fail_type;
 use crate::shape::{DataPropagationFn, InferenceContext, InferenceFailure, InferenceFn};
 use crate::tensor::DataType;
 use crate::tensor::dtype::format_type_name;
@@ -48,7 +48,7 @@ fn quantize_linear(ctx: Ctx<'_, '_, '_>) -> Res {
         if output_dtype != 0 {
             let code = i32::try_from(output_dtype).unwrap_or(0);
             if DataType::from_format_code(code).ok() != zp {
-                return Err(fail(format!(
+                return Err(fail_type(format!(
                     "output_dtype {} does not match y_zero_point type {}.",
                     format_type_name(code).to_uppercase(),
                     enum_name(zp)

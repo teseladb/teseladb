@@ -1,9 +1,10 @@
 // Origin: 948c0fc59facc58ca0ae7c31450ad30cd96d7535fb14870d95d2181f6b4cc27e
 //! The split of QLinearConv over the job's threads, from the original's `ComputeOutputStride` and the
 //! `TrySimpleParallelFor` of `Compute` (`qlinearconv.cc`): the outputs of an image in slices of `stride_m` pixels, one
-//! task per slice, each writing its own pixels of the output. The executor's parallel trait (T280) runs the tasks.
+//! task per slice, each writing its own pixels of the output. The executor's `try_simple_parallel_for` (T280) runs the
+//! tasks.
 
-use teseladb_infer::exec::{KernelError, Parallel};
+use teseladb_infer::exec::Parallel;
 
 /// The work a task should have at least (`MIN_COMPLEXITY`).
 const MIN_COMPLEXITY: f64 = 64.0 * 1024.0;
@@ -55,61 +56,9 @@ pub(crate) struct Split<'a> {
     pub(crate) parallel: &'a dyn Parallel,
 }
 
-/// Runs `work` once per chunk, task `t` on chunk `t`, over the job's threads (`TrySimpleParallelFor`); the error of the
-/// first task that failed is the run's.
-pub(crate) fn run_tasks<C: Send>(
-    parallel: &dyn Parallel,
-    chunks: Vec<C>,
-    work: &(dyn Fn(usize, C) -> Result<(), KernelError> + Sync),
-) -> Result<(), KernelError> {
-    let mut slots: Vec<(Option<C>, Result<(), KernelError>)> =
-        chunks.into_iter().map(|c| (Some(c), Ok(()))).collect();
-    {
-        let mut tasks: Vec<_> = slots
-            .iter_mut()
-            .enumerate()
-            .map(|(t, (chunk, result))| {
-                move || {
-                    if let Some(c) = chunk.take() {
-                        *result = work(t, c);
-                    }
-                }
-            })
-            .collect();
-        let mut refs: Vec<&mut (dyn FnMut() + Send)> =
-            tasks.iter_mut().map(|t| t as &mut (dyn FnMut() + Send)).collect();
-        parallel.run(&mut refs);
-    }
-    slots.into_iter().try_for_each(|(_, result)| result)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-
-    use teseladb_infer::exec::{KernelError, Parallel};
-
-    use super::{compute_output_stride, run_tasks};
-    use crate::quantization::common::invalid;
-
-    /// A job of `threads` threads whose tasks run last first, counted.
-    struct Reverse {
-        threads: usize,
-        tasks: Cell<usize>,
-    }
-
-    impl Parallel for Reverse {
-        fn degree_of_parallelism(&self) -> usize {
-            self.threads
-        }
-
-        fn run(&self, tasks: &mut [&mut (dyn FnMut() + Send)]) {
-            self.tasks.set(self.tasks.get() + tasks.len());
-            for task in tasks.iter_mut().rev() {
-                task();
-            }
-        }
-    }
+    use super::compute_output_stride;
 
     #[test]
     fn the_stride_is_the_kernel_stride_raised_to_the_least_work_of_a_task() {
@@ -135,25 +84,5 @@ mod tests {
         assert_eq!(compute_output_stride(64, 10, 1024, 1024, 4), 1);
         // With 16 threads the 3 tasks are not fewer than 16 / 8 = 2: the kernel stride.
         assert_eq!(compute_output_stride(16, 10, 1024, 1024, 4), 4);
-    }
-
-    #[test]
-    fn every_chunk_runs_once_and_the_first_error_is_the_runs() {
-        let job = Reverse { threads: 3, tasks: Cell::new(0) };
-        let mut data = vec![usize::MAX; 10];
-        let work = |t: usize, chunk: &mut [usize]| -> Result<(), KernelError> {
-            for v in chunk.iter_mut() {
-                assert_eq!(*v, usize::MAX, "written twice");
-                *v = t;
-            }
-            Ok(())
-        };
-        assert_eq!(run_tasks(&job, data.chunks_mut(3).collect(), &work), Ok(()));
-        assert_eq!(data, [0, 0, 0, 1, 1, 1, 2, 2, 2, 3]);
-        assert_eq!(job.tasks.get(), 4);
-        let failing = |t: usize, _: &mut [usize]| {
-            if t >= 1 { Err(invalid(format!("task {t}"))) } else { Ok(()) }
-        };
-        assert_eq!(run_tasks(&job, data.chunks_mut(3).collect(), &failing), Err(invalid("task 1")));
     }
 }

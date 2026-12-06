@@ -1,7 +1,7 @@
 [package]
 name = "teseladb-upgrade"
 version = "0.1.0"
-description = "The rolling upgrade of a cluster from the published 0.2.2 to the binary of this checkout, node by node in Docker, with an MQL load checked at every step (025 FR-056)."
+description = "The rolling upgrade of a cluster to the binary of this checkout, node by node in Docker: from the published 0.2.2 with an MQL load checked at every step (025 FR-056), and from the previous version with the catalog of embedding models, the autoEmbed indexes and the operator sets (026 FR-115)."
 edition.workspace = true
 rust-version.workspace = true
 publish = false
@@ -12,3 +12,7 @@ workspace = true
 
 [dependencies]
 teseladb-bson = { workspace = true }
+# The `graph` model of the scenario `embed`, written by the importer with the kernels of the binary.
+teseladb-embed = { path = "../../crates/teseladb-embed" }
+teseladb-infer = { path = "../../crates/teseladb-infer" }
+teseladb-infer-ops = { path = "../../crates/teseladb-infer-ops" }

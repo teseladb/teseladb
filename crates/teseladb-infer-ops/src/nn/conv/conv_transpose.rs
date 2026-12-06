@@ -12,7 +12,7 @@
 //! it runs on the job's thread (D-237, T280).
 
 use teseladb_infer::exec::{
-    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
+    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel, Parallel,
 };
 use teseladb_infer::tensor::{DataType, Tensor};
 use teseladb_infer_math::gemm::Transpose;
@@ -22,6 +22,7 @@ use super::columns::{Geometry, col2im, col2im_nd, gemm};
 use super::conv_attributes::signed_dims;
 use super::conv_transpose_attributes::{ConvTransposeAttributes, Prepare};
 use super::convolution::{def, shape_of};
+use crate::math::unary::elements;
 
 /// The kernel of ConvTranspose.
 struct ConvTranspose {
@@ -50,31 +51,22 @@ impl OpKernel for ConvTranspose {
         )?;
         let x_data = x.as_slice::<f32>()?;
         let b_data = b.map(Tensor::as_slice::<f32>).transpose()?;
+        let parallel = ctx.parallel();
         let y = ctx.required_output(0, shape_of(&p.y_dims)?)?.as_mut_slice::<f32>()?;
         if y.is_empty() {
             return Ok(());
         }
-        self.do_conv_transpose(&p, (x_data, filter.0, filter.2), b_data, y)
+        self.do_conv_transpose(parallel, &p, (x_data, filter.0, filter.2), b_data, y)
     }
 
     /// The original's `ConvTranspose<float>::PrePack`: the filter (input 1) transposed group by group.
     fn pre_pack(&mut self, input: usize, weight: &Tensor<'_>) -> Result<bool, KernelError> {
-        if input != 1 || weight.dtype() != DataType::F32 || weight.shape().rank() <= 2 {
-            return Ok(false);
-        }
+        let Some((k, n, group)) = self.packing(input, weight) else { return Ok(false) };
         let dims = signed_dims(weight.shape());
-        let group = self.attrs.conv.group;
-        if group <= 0 {
-            return Ok(false);
-        }
-        let k = (dims[0] / group) as usize;
-        let n: usize = dims[1..].iter().map(|&d| d as usize).product();
-        if n * k == 0 || n == 1 || k == 1 {
-            return Ok(false);
-        }
-        let data = weight.as_slice::<f32>()?;
+        // A weight of the file is borrowed: its elements are read, not viewed.
+        let data = elements::<f32>(weight)?;
         let per_group = n * k;
-        let mut packed = vec![0.0f32; per_group * group as usize];
+        let mut packed = vec![0.0f32; per_group * group];
         for (src, dst) in data.chunks_exact(per_group).zip(packed.chunks_exact_mut(per_group)) {
             // The original's `MlasTranspose` of `k` rows by `n` columns.
             for r in 0..k {
@@ -86,12 +78,58 @@ impl OpKernel for ConvTranspose {
         self.transposed_filter = Some((packed, dims));
         Ok(true)
     }
+
+    fn packed_bytes(&self) -> usize {
+        self.transposed_filter.as_ref().map_or(0, |(data, _)| data.len() * size_of::<f32>())
+    }
+
+    fn packed_buffers<'s>(&'s self, out: &mut Vec<&'s [u8]>) {
+        out.extend(
+            self.transposed_filter
+                .as_ref()
+                .map(|(data, _)| teseladb_infer_math::plain::bytes_of(data)),
+        );
+    }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
+    }
+
+    /// The transposed filter has as many values as the filter, with every kernel.
+    fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
+        let (k, n, group) = self.packing(input, weight)?;
+        Some(
+            k.checked_mul(n)
+                .and_then(|x| x.checked_mul(group))
+                .and_then(|x| x.checked_mul(size_of::<f32>()))
+                .unwrap_or(usize::MAX),
+        )
+    }
 }
 
 impl ConvTranspose {
+    /// The rows and columns of the filter of one group, and the groups, when the kernel packs input `input`.
+    fn packing(&self, input: usize, weight: &Tensor<'_>) -> Option<(usize, usize, usize)> {
+        if input != 1 || weight.dtype() != DataType::F32 || weight.shape().rank() <= 2 {
+            return None;
+        }
+        let dims = signed_dims(weight.shape());
+        let group = self.attrs.conv.group;
+        if group <= 0 {
+            return None;
+        }
+        let k = (dims[0] / group) as usize;
+        let n: usize = dims[1..].iter().map(|&d| d as usize).product();
+        if n * k == 0 || n == 1 || k == 1 {
+            return None;
+        }
+        Some((k, n, group as usize))
+    }
+
     /// The original's `ConvTranspose<float>::DoConvTranspose` without dynamic padding.
     fn do_conv_transpose(
         &self,
+        parallel: &dyn Parallel,
         p: &Prepare,
         (x_data, filter_data, trans_a): (&[f32], &[f32], Transpose),
         b_data: Option<&[f32]>,
@@ -127,7 +165,8 @@ impl ConvTranspose {
             for group_id in 0..group as usize {
                 let a = &filter_data[group_id * w_offset..];
                 let b = &x_image[group_id * x_offset..];
-                gemm(self.kernel, (trans_a, Transpose::No), sizes, (a, b), 0.0, &mut col)?;
+                let pool = (parallel, self.kernel);
+                gemm(pool, (trans_a, Transpose::No), sizes, (a, b), 0.0, &mut col)?;
                 let y_group = &mut y_image[group_id * y_offset..];
                 if p.y_dims.len() == 4 {
                     col2im(
@@ -158,7 +197,7 @@ impl ConvTranspose {
 fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     Ok(Box::new(ConvTranspose {
         attrs: ConvTransposeAttributes::new(info)?,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
         transposed_filter: None,
     }))
 }

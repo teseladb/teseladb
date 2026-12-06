@@ -210,6 +210,18 @@ fn run_fused_mat_mul_test<T: Value>(
     alpha: f32,
     is_b_constant: bool,
 ) {
+    let trans = (transa, transb, is_trans_batch_a, is_trans_batch_b);
+    run_mat_mul_test::<T>("FusedMatMul", trans, alpha, is_b_constant);
+}
+
+/// The body of the original's `RunFusedMatMulTest` for operator `op`, its transpositions in the order
+/// `(transA, transB, transBatchA, transBatchB)`.
+fn run_mat_mul_test<T: Value>(
+    op: &'static str,
+    (transa, transb, is_trans_batch_a, is_trans_batch_b): (bool, bool, bool, bool),
+    alpha: f32,
+    is_b_constant: bool,
+) {
     let common_input_vals: Vec<T> = (0..16).map(|v| T::of(f64::from(v))).collect();
     for t in generate_simple_test_cases() {
         // A transposed batch needs rank 3 or more and the same rank on both sides.
@@ -218,7 +230,7 @@ fn run_fused_mat_mul_test<T: Value>(
         {
             continue;
         }
-        let mut test = OpTester::with_domain("FusedMatMul", 1, ONNX_DOMAIN_CONTRIB);
+        let mut test = OpTester::with_domain(op, 1, ONNX_DOMAIN_CONTRIB);
         let (input0_dims, input0_vals) =
             process_inputs(&t.input0_dims, &common_input_vals, transa, is_trans_batch_a);
         let (input1_dims, input1_vals) =
@@ -349,6 +361,22 @@ fn float_type_transpose_batch() {
     run_fused_mat_mul_test::<f32>(true, true, true, false, 2.0, true);
     run_fused_mat_mul_test::<f32>(true, true, false, true, 1.0, false);
     run_fused_mat_mul_test::<f32>(true, true, true, true, 1.0, false);
+}
+
+/// TransposeMatMul has no test of its own in the original, which runs it with the kernel of FusedMatMul: the cases of
+/// `GenerateSimpleTestCases`, whose expected values are the plain product, through TransposeMatMul of float with each
+/// transposition, a scale and B a weight.
+#[test]
+fn transpose_mat_mul_float_against_the_plain_product() {
+    let op = "TransposeMatMul";
+    for (transa, transb) in [(false, false), (true, false), (false, true), (true, true)] {
+        for is_b_constant in [false, true] {
+            run_mat_mul_test::<f32>(op, (transa, transb, false, false), 1.0, is_b_constant);
+        }
+    }
+    run_mat_mul_test::<f32>(op, (true, true, false, false), 4.0, false);
+    run_mat_mul_test::<f32>(op, (false, false, true, false), 1.0, false);
+    run_mat_mul_test::<f32>(op, (true, false, false, true), 0.5, true);
 }
 
 /// A FusedMatMul of double with the original's attributes of its checks; `trans_batch_a` set when given.

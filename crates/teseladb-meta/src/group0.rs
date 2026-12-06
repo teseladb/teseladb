@@ -22,7 +22,7 @@ use crate::embedding_models::{
     EmbeddingModels, JoinGap, ModelError, ModelKey, NodeInference, StateChange,
 };
 use crate::enroll_tokens::{EnrollTokens, TokenError};
-use crate::indexes::{IndexCommand, IndexEntry, Indexes};
+use crate::indexes::{IndexCommand, IndexEntry, Indexes, SearchIndexStatus};
 use crate::meta2::{Meta1, Meta2Range};
 use crate::request::Requests;
 use crate::security::{Principal, Security, SecurityError};
@@ -721,8 +721,9 @@ impl Group0Sm {
     }
 
     /// A command on the indexes (kind 41). A search index that pins models of the catalog of embedding models pins
-    /// them all in this same entry, and the pins of the definition it replaces or drops go (026 FR-017): one model it
-    /// cannot pin refuses the whole command.
+    /// them all in this same entry (026 FR-017): one model it cannot pin refuses the whole command. A drop lets its
+    /// pins go; a change keeps the pins of the definition it replaces, which answers until the new one is built, and
+    /// lets those it no longer uses go when its status becomes `Ready` (FR-033).
     fn apply_indexes(
         &mut self,
         index: u64,
@@ -752,7 +753,7 @@ impl Group0Sm {
             .map(|m| m.check(&self.embedding_models))
             .collect::<Result<Vec<_>, _>>()
             .map_err(Group0Error::EmbeddingModel)?;
-        let unpinned = self.indexes.unpinned_by(c);
+        let changed = self.indexes.unpinned_by(c);
         let ddl = crate::ddl_log::index_changes(&self.catalog, &self.indexes, c);
         let live: BTreeSet<u32> = self.catalog.collections.values().map(|e| e.id).collect();
         let r = self
@@ -761,12 +762,30 @@ impl Group0Sm {
             .map_err(catalog_error)
             .map(|entry| entry.map_or(Group0Result::Ok, Group0Result::Index));
         if r.is_ok() {
-            if let Some(id) = unpinned {
-                self.embedding_models.unpin(id);
+            match c {
+                // A drop lets every pin go; a change keeps those of the definition it replaces while that one still
+                // answers (026 FR-033).
+                IndexCommand::DropSearch { .. } => {
+                    if let Some(id) = changed {
+                        self.embedding_models.unpin(id);
+                    }
+                }
+                // The new definition built: it replaces the old one, whose models no longer in use are let go.
+                IndexCommand::SetSearchStatus {
+                    collection,
+                    name,
+                    status: SearchIndexStatus::Ready,
+                } => self.release_replaced(*collection, name),
+                // A node built the new definition: once every node that serves the index did, it is `Ready`.
+                IndexCommand::SearchBuilt { collection, name, .. } => {
+                    self.built_everywhere(*collection, name);
+                }
+                _ => {}
             }
             let created = match c {
                 IndexCommand::CreateSearch { id, .. } => Some(*id),
-                _ => unpinned,
+                IndexCommand::UpdateSearch { .. } => changed,
+                _ => None,
             };
             if let Some(id) = created {
                 for (key, p) in pins {
@@ -780,6 +799,39 @@ impl Group0Sm {
         }
         self.record_ddl(mark, &r, ddl);
         r
+    }
+
+    /// Search index `name` of collection `collection` serves its latest definition: the pins of the models only the
+    /// definition it replaced used go (026 FR-033).
+    fn release_replaced(&mut self, collection: u32, name: &str) {
+        if let Some(s) = self.indexes.search.get(&(collection, name.to_owned())) {
+            let keep: Vec<ModelKey> = s
+                .models
+                .iter()
+                .map(|p| ModelKey { name: p.name.clone(), version: p.version })
+                .collect();
+            self.embedding_models.retain_pins(s.id, &keep);
+        }
+    }
+
+    /// After a node reported that it built search index `name`'s latest definition: when every node that serves the
+    /// index and is still in the cluster reported it, the index becomes `Ready` and the models only the definition
+    /// before pinned are let go (026 FR-033, `contracts/model-catalog.md`, «Modelo que fija un índice»). A node that
+    /// still serves the definition before keeps its models until then.
+    fn built_everywhere(&mut self, collection: u32, name: &str) {
+        let nodes = &self.nodes;
+        let live = |n: u64| nodes.get(&NodeId(n)).is_some_and(|i| i.state != NodeState::Removed);
+        let done =
+            self.indexes.builds_of(collection, name).is_some_and(|b| b.missing(live).is_empty());
+        if !done {
+            return;
+        }
+        let key = (collection, name.to_owned());
+        if let Some(s) = self.indexes.search.get_mut(&key) {
+            s.status = SearchIndexStatus::Ready;
+        }
+        self.indexes.builds.remove(&key);
+        self.release_replaced(collection, name);
     }
 
     /// `CreateTenant`: a valid name no tenant has, with the next number.
@@ -856,6 +908,12 @@ impl Group0Sm {
                     // A removed node's inference holds no model back (026 FR-012).
                     if *state == NodeState::Removed {
                         self.embedding_models.forget(*node);
+                        // Nor does it hold back a definition the other nodes built (FR-033).
+                        let pending: Vec<(u32, String)> =
+                            self.indexes.builds.keys().cloned().collect();
+                        for (collection, name) in pending {
+                            self.built_everywhere(collection, &name);
+                        }
                     }
                     Ok(Group0Result::Ok)
                 }
@@ -1300,8 +1358,10 @@ impl Group0Sm {
             self.embedding_models.encode(&mut e);
             // The models the search indexes pin (026 FR-017).
             self.indexes.encode_models(&mut e);
-            // The embedding providers last (026 FR-062); a format-29 snapshot written before them ends without them.
+            // The embedding providers (026 FR-062).
             self.embedding_providers.encode(&mut e);
+            // What the nodes reported of the builds last (FR-033).
+            self.indexes.encode_builds(&mut e);
         }
         e.finish()
     }
@@ -1436,10 +1496,11 @@ impl Group0Sm {
         if version > SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS {
             sm.embedding_models = Box::new(EmbeddingModels::decode(&mut d)?);
             sm.indexes.decode_models(&mut d)?;
-            if d.remaining() > 0 {
-                sm.embedding_providers =
-                    Box::new(crate::embedding_providers::EmbeddingProviders::decode(&mut d)?);
-            }
+            // Format 29 is not in any release yet: its providers and builds are always there, so a snapshot cut
+            // short at either fails instead of reading as one without them.
+            sm.embedding_providers =
+                Box::new(crate::embedding_providers::EmbeddingProviders::decode(&mut d)?);
+            sm.indexes.decode_builds(&mut d)?;
         }
         d.finish()?;
         Ok(sm)

@@ -6,6 +6,7 @@
 //! each row once its bias is added, as the original calls them.
 
 use super::{logistic_in_place, tanh_in_place};
+use crate::inplace::StridedMut;
 use crate::platform::FloatKernel;
 
 /// The activations of the original's `MLAS_ACTIVATION`, with their parameters.
@@ -96,11 +97,28 @@ pub fn activation(
         return;
     }
     assert!(n <= ldc, "a row of {n} columns is wider than its leading dimension {ldc}");
+    let mut region = StridedMut::new(buffer, m, n, ldc)
+        .unwrap_or_else(|_| panic!("the buffer is shorter than {m} rows of {n}, {ldc} apart"));
+    activation_strided(kernel, activation, &mut region, bias);
+}
+
+/// [`activation`] on the region `buffer` of an output, in place: the bias of each of its rows added, then
+/// `activation`.
+///
+/// # Panics
+///
+/// If `bias` holds fewer elements than the region has rows.
+pub fn activation_strided(
+    kernel: FloatKernel,
+    activation: Activation,
+    buffer: &mut StridedMut<'_, f32>,
+    bias: Option<&[f32]>,
+) {
     if activation == Activation::Identity && bias.is_none() {
         return;
     }
-    for row in 0..m {
-        let values = &mut buffer[row * ldc..][..n];
+    for row in 0..buffer.rows() {
+        let values = buffer.row_mut(row);
         let add = bias.map(|b| b[row]);
         for v in values.iter_mut() {
             let x = match add {

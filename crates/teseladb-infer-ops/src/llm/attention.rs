@@ -14,6 +14,7 @@
 
 use std::borrow::Cow;
 
+use teseladb_infer::exec::parallel::{TensorOpCost, blocks, degree_of_parallelism};
 use teseladb_infer::exec::{
     KernelContext, KernelDef, KernelDefBuilder, KernelError, KernelInfo, KernelRegistry,
     KernelRegistryError, OpKernel, Parallel,
@@ -93,12 +94,13 @@ type HeadWork<'a> =
     dyn Fn(usize, &mut [f32], Option<&mut [f32]>) -> Result<(), KernelError> + Sync + 'a;
 
 /// Runs `f` on each head's chunk of `width` elements of `data`, with the matching chunk of `extra` when there is one,
-/// the heads in stretches over the job's threads as the original's `TryParallelFor` splits them.
+/// the heads split over the job's threads as the original's `TryParallelFor` splits them with the cost `cost` of a
+/// head (`llm/attention.cc:431,750`).
 fn for_each_head(
     parallel: &dyn Parallel,
-    data: &mut [f32],
-    extra: Option<&mut [f32]>,
+    (data, extra): (&mut [f32], Option<&mut [f32]>),
     width: usize,
+    cost: &TensorOpCost,
     f: &HeadWork<'_>,
 ) -> Result<(), KernelError> {
     if width == 0 || data.is_empty() {
@@ -110,14 +112,13 @@ fn for_each_head(
         None => (0..heads).map(|_| None).collect(),
     };
     let mut items: Vec<_> = data.chunks_mut(width).zip(extras).enumerate().collect();
-    let threads = parallel.degree_of_parallelism();
-    if threads <= 1 || heads <= 1 {
+    let ranges = blocks(heads, cost, degree_of_parallelism(parallel));
+    if ranges.len() <= 1 {
         return items.into_iter().try_for_each(|(i, (d, e))| f(i, d, e));
     }
-    let per_task = heads.div_ceil(threads);
-    let mut groups = Vec::new();
-    while !items.is_empty() {
-        let rest = items.split_off(per_task.min(items.len()));
+    let mut groups = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let rest = items.split_off(range.len().min(items.len()));
         groups.push(items);
         items = rest;
     }
@@ -288,7 +289,15 @@ fn compute_attention_probs(
     let mode = p.qk_matmul_output_mode;
     let softcap_active = p.softcap > 0.0;
     let mut probs = vec![0.0f32; p.batch_size * qn * st];
-    for_each_head(parallel, &mut probs, output_qk, st, &|i, out, out_qk| {
+    // `llm/attention.cc:320-335`: the cost of one head's product of Q by K.
+    let f32_bytes = size_of::<f32>() as f64;
+    let copy_key = if present_key.is_some() { present_chunk as f64 * f32_bytes } else { 0.0 };
+    let cost = TensorOpCost {
+        bytes_loaded: ((s + t) * h) as f64 * f32_bytes + copy_key,
+        bytes_stored: st as f64 * f32_bytes + copy_key,
+        compute_cycles: (2 * h * st) as f64,
+    };
+    for_each_head(parallel, (&mut probs, output_qk), st, &cost, &|i, out, out_qk| {
         let (batch_i, head_i) = (i / qn, i % qn);
         let mask_slice = mask.map(|m| {
             let at = st * (head_i % mask_num_heads + (batch_i % mask_batch_size) * mask_num_heads);
@@ -408,7 +417,15 @@ fn compute_vx_attention_score(
     let present_chunk = t * hv;
     let transposed_v = p.transpose_output && present_value.is_none();
     let mut heads = vec![0.0f32; p.batch_size * qn * s * hv];
-    for_each_head(parallel, &mut heads, None, s * hv, &|i, out, _| {
+    // `llm/attention.cc:722-733`: the cost of one head's product by V and of its copy into the output.
+    let f32_bytes = size_of::<f32>() as f64;
+    let copy = (s * hv) as f64 * f32_bytes;
+    let cost = TensorOpCost {
+        bytes_loaded: ((s + hv) * t) as f64 * f32_bytes + copy,
+        bytes_stored: (s * hv) as f64 * f32_bytes + copy,
+        compute_cycles: (2 * s * hv * t) as f64,
+    };
+    for_each_head(parallel, (&mut heads, None), s * hv, &cost, &|i, out, _| {
         let (batch_i, head_i) = (i / qn, i % qn);
         let head_vi = head_i * kvn / qn;
         let vi = batch_i * kvn + head_vi;
@@ -529,7 +546,7 @@ fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
         qk_matmul_output_mode,
         scale,
         softcap: info.attr_float_or("softcap", 0.0)?,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
     }))
 }
 
@@ -611,6 +628,10 @@ impl OpKernel for Attention {
             results.present_value.as_deref(),
         )?;
         write_output(ctx, OUTPUT_QK, &shapes.output_qk, results.output_qk.as_deref())
+    }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
     }
 }
 

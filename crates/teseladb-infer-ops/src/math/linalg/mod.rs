@@ -9,7 +9,8 @@
 
 use teseladb_infer::exec::{KernelDef, KernelError, KernelRegistry, KernelRegistryError, Parallel};
 use teseladb_infer::tensor::DataType;
-use teseladb_infer_math::gemm::GemmError;
+use teseladb_infer_math::gemm::{Gemm, GemmError, gemm_batch};
+use teseladb_infer_math::platform::FloatKernel;
 
 pub mod det;
 pub mod einsum;
@@ -23,8 +24,6 @@ pub mod matmul_helper;
 const T: &str = "T";
 /// A range of opsets, the last one included; `None` for a range still open.
 type Range = (i64, Option<i64>);
-/// The fewest rows of a block of a product given to a thread of its own.
-const MIN_ROWS_PER_TASK: usize = 16;
 
 /// The definition of a kernel of `op` for `range` with `constraints`.
 fn def_with(
@@ -48,15 +47,24 @@ fn gemm_error(e: GemmError) -> KernelError {
     KernelError::Invalid(e.to_string())
 }
 
-/// The rows of each block when `batches` matrices of `m × n` go to the job's threads: whole matrices when there are
-/// enough of them, or else blocks of no fewer than [`MIN_ROWS_PER_TASK`] rows.
-fn rows_per_task(parallel: &dyn Parallel, batches: usize, m: usize, n: usize) -> usize {
-    let threads = parallel.degree_of_parallelism();
-    if threads <= 1 || batches >= threads || n == 0 {
-        return m.max(1);
+/// The products of `products` one after the other, product `i` into the `i`-th matrix of `m × n` of `y`, each split
+/// over the job's threads by the math library as the original's `MlasGemm` splits it: the original's loops of
+/// `math::MatMul` and `GemmEx`, one call per matrix.
+fn gemm_each<F>(
+    parallel: &dyn Parallel,
+    kernel: FloatKernel,
+    products: &[Gemm<'_, F>],
+    y: &mut [F],
+    (m, n): (usize, usize),
+) -> Result<(), KernelError>
+where
+    F: teseladb_infer_math::gemm::Element + Send + Sync,
+{
+    for (product, c) in products.iter().zip(y.chunks_mut(m * n)) {
+        gemm_batch(parallel, kernel, std::slice::from_ref(product), vec![c], n)
+            .map_err(gemm_error)?;
     }
-    let per_matrix = threads.div_ceil(batches.max(1));
-    m.div_ceil(per_matrix).max(MIN_ROWS_PER_TASK).min(m).max(1)
+    Ok(())
 }
 
 /// Registers the kernels of the linear algebra operators.
@@ -72,5 +80,7 @@ pub(crate) fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegist
     Ok(())
 }
 
+#[cfg(test)]
+mod split_tests;
 #[cfg(test)]
 mod tests;

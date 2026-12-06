@@ -270,6 +270,29 @@ fn the_tokens_count_against_the_tenants_limit() {
     assert_eq!(ledger.spent.borrow().len(), 1);
 }
 
+/// The tokens of the last batch, which the usage of `POST /v1/embeddings` gives: counted with the static model's own
+/// tokenizer, limited tenant or not, and as the client of the providers estimates them for a provider's model.
+#[test]
+fn the_tokens_of_a_batch_are_counted_with_the_models_tokenizer() {
+    let (_held, model) = held("sql-embed-usage", "");
+    let on_db = Privilege {
+        resource: Resource::Ns { db: DB.to_owned(), collection: String::new() },
+        actions: vec![ActionType::Embed],
+    };
+    let dims = BTreeMap::from([("acme/listed".to_owned(), 3)]);
+    let (mut e, _, ledger, _) = embedder_with(vec![model], Some(vec![on_db]), dims);
+    assert_eq!(e.embedded_tokens(), None, "nothing embedded yet");
+    let mut out = Vec::new();
+    e.embed(NAME, EmbedMode::Query, &["gato negro", "perro"], &mut out).unwrap();
+    assert!(ledger.spent.borrow().is_empty(), "a tenant without a limit spends nothing");
+    assert_eq!(e.embedded_tokens(), Some(3), "one token a word of the static model");
+    e.embed(NAME, EmbedMode::Document, &["gato"], &mut out).unwrap();
+    assert_eq!(e.embedded_tokens(), Some(1), "the last batch only");
+    // Three bytes a token, rounded up.
+    e.embed("acme/listed", EmbedMode::Query, &["cat", "dog dog"], &mut out).unwrap();
+    assert_eq!(e.embedded_tokens(), Some(4));
+}
+
 /// The models the function cannot embed with on this node, each with its error.
 #[test]
 fn the_models_it_cannot_embed_with_answer_their_errors() {
@@ -292,7 +315,6 @@ fn the_models_it_cannot_embed_with_answer_their_errors() {
         ("acme/far", EMBEDDING_MODEL_NOT_READY.code, "does not hold its copy"),
         ("acme/builtin", EMBEDDING_MODEL_NOT_READY.code, "table"),
         (teseladb_names::MODEL_DEFAULT, EMBEDDING_MODEL_NOT_READY.code, "table"),
-        ("acme/encoder", EMBEDDING_INFERENCE_UNAVAILABLE.code, "inference threads"),
         ("acme/reranker", EMBEDDING_MODEL_KIND_MISMATCH.code, "embedding model"),
         ("acme/provided", EMBEDDING_PROVIDER_UNAVAILABLE.code, "no provider"),
         ("acme/listed", EMBEDDING_PROVIDER_UNAVAILABLE.code, "no provider"),
@@ -301,6 +323,20 @@ fn the_models_it_cannot_embed_with_answer_their_errors() {
         assert_eq!(got, code, "{name}: {message}");
         assert!(message.contains(says), "{name}: {message}");
     }
+    // 026 T318 (FR-056, FR-085): a model of level 2 is computed when the statement runs, at most 1,000 texts a
+    // statement, on the inference threads; a process without them answers `EmbeddingInferenceUnavailable`.
+    let planned = e.model("acme/encoder").expect("planned");
+    assert_eq!(
+        (planned.dimensions, planned.at_planning, planned.rows_per_statement),
+        (4, false, Some(1_000))
+    );
+    crate::inference_pool::set_node_pool(None);
+    let Err(error) = e.embed("acme/encoder", EmbedMode::Query, &["gato"], &mut Vec::new()) else {
+        panic!("embedded without inference threads");
+    };
+    let (got, message) = coded(error);
+    assert_eq!(got, EMBEDDING_INFERENCE_UNAVAILABLE.code, "{message}");
+    assert!(message.contains("inference threads"), "{message}");
 }
 
 /// A provider's model needs the `embed` privilege on the statement's database.

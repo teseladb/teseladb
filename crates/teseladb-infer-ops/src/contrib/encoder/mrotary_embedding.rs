@@ -320,7 +320,7 @@ fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
         is_packed_batching: info.attr_int_or("is_packed_batching", 0)? == 1,
         mrope_layout: info.attr_int_or("mrope_layout", 0)?,
         mrope_section,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
     }))
 }
 
@@ -355,6 +355,10 @@ impl OpKernel for MRotaryEmbedding {
         };
         let y = ctx.required_output(0, *input.shape())?.as_mut_slice::<f32>()?;
         run(self.kernel, &p, &r, y)
+    }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
     }
 }
 

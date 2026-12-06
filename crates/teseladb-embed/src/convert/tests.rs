@@ -3,7 +3,9 @@
 //! The fixed tables of `tests/data/static/` were converted once by the conversion tool of the compatibility
 //! repository (`embed/tools/quantize_static.py`, with `generate.py` of the same folder): `<case>.in.safetensors` is the
 //! original table, `<case>.out.safetensors` what the tool wrote. The conversion here has to give the same bytes. The
-//! tests pin the SHA-256 of each file so that the data cannot change without the tests saying so.
+//! tests pin the SHA-256 of each file so that the data cannot change without the tests saying so. The default model's
+//! table, too large for the repository, is read from the pinned original by `tests/default_table.rs` (a logic crate's
+//! sources read no file, principle II) and checked against the SHA-256 of the rows the tool wrote for it.
 
 use super::static_table::{
     ConvertError, FloatTable, StaticTable, find_table, quantize, token_weights, vocabulary_in_order,

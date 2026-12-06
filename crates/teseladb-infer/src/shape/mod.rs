@@ -29,20 +29,47 @@ use std::borrow::Cow;
 use std::fmt;
 
 pub use data_propagation::{DataPropagationContext, ShapeData, ShapeValue};
-pub use infer::{InferenceError, infer_model};
-use symbolic::fail;
+pub use infer::{InferenceError, add_default_attributes, infer_model};
 pub use symbolic::{broadcast, merge_shape};
+use symbolic::{fail, fail_type};
 
 use crate::model::{AttrValue, Attribute, Graph, Node, ValueType};
 use crate::tensor::{DataType, Dim};
 
-/// Why an inference function refuses a node: the original's message.
+/// The kind of a failure of inference, which the original puts before its message: `fail_shape_inference` raises a
+/// failure of shape, `fail_type_inference` one of type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureKind {
+    /// `[ShapeInferenceError]`.
+    Shape,
+    /// `[TypeInferenceError]`.
+    Type,
+}
+
+impl FailureKind {
+    /// The name the original writes between brackets before the message.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            FailureKind::Shape => "ShapeInferenceError",
+            FailureKind::Type => "TypeInferenceError",
+        }
+    }
+}
+
+/// Why an inference function refuses a node: the kind and the message of the original's failure. It displays as the
+/// original's (`[ShapeInferenceError] Incompatible dimensions`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InferenceFailure(pub String);
+pub struct InferenceFailure {
+    /// The kind the original raises this failure with.
+    pub kind: FailureKind,
+    /// The original's message, without its kind.
+    pub message: String,
+}
 
 impl fmt::Display for InferenceFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        write!(f, "[{}] {}", self.kind.label(), self.message)
     }
 }
 
@@ -360,7 +387,7 @@ impl<'a, 'g> InferenceContext<'a, 'g> {
     pub fn input_shape(&self, i: usize) -> Result<&[Dim], InferenceFailure> {
         let t = self
             .input_type(i)
-            .ok_or_else(|| fail(format!("Input {i} is null in {}.", self.display_name())))?;
+            .ok_or_else(|| fail_type(format!("Input {i} is null in {}.", self.display_name())))?;
         t.shape.as_deref().ok_or_else(|| {
             fail(format!("Input {i} must have a non null shape in {}.", self.display_name()))
         })
@@ -378,10 +405,10 @@ impl<'a, 'g> InferenceContext<'a, 'g> {
     ///
     /// The input has no type, or its element type is unknown.
     pub fn input_elem(&self, i: usize) -> Result<DataType, InferenceFailure> {
-        let t = self
-            .input_type(i)
-            .ok_or_else(|| fail(format!("Input {i} expected to have type but instead is null")))?;
-        t.elem.ok_or_else(|| fail(format!("Element type of input {i} unknown")))
+        let t = self.input_type(i).ok_or_else(|| {
+            fail_type(format!("Input {i} expected to have type but instead is null"))
+        })?;
+        t.elem.ok_or_else(|| fail_type(format!("Element type of input {i} unknown")))
     }
 
     /// Copies the element type of input `i` to output `o`.
@@ -412,8 +439,9 @@ impl<'a, 'g> InferenceContext<'a, 'g> {
     ///
     /// A code of a type the executor does not take.
     pub fn set_elem_code(&mut self, o: usize, code: i64) -> Result<(), InferenceFailure> {
-        let code = i32::try_from(code).map_err(|_| fail(format!("invalid data type {code}")))?;
-        let elem = DataType::from_format_code(code).map_err(|e| fail(e.to_string()))?;
+        let code =
+            i32::try_from(code).map_err(|_| fail_type(format!("invalid data type {code}")))?;
+        let elem = DataType::from_format_code(code).map_err(|e| fail_type(e.to_string()))?;
         self.set_elem(o, elem)
     }
 
@@ -431,14 +459,14 @@ impl<'a, 'g> InferenceContext<'a, 'g> {
         let Some(a) = self.attribute(name) else {
             return match default {
                 Some(d) => self.set_elem(o, d),
-                None => Err(fail(format!(
+                None => Err(fail_type(format!(
                     "Value of attribute {name} not specified in {}.",
                     self.display_name()
                 ))),
             };
         };
         let code = a.as_int().ok_or_else(|| {
-            fail(format!(
+            fail_type(format!(
                 "Attribute {name} should be of integer type and specify a type in {}.",
                 self.display_name()
             ))

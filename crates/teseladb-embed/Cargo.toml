@@ -9,8 +9,12 @@ license.workspace = true
 
 [dependencies]
 teseladb-hash.workspace = true
+# The importer reads, checks, optimizes, quantizes and runs the graph of a model of level 2 (026 FR-089).
+teseladb-infer = { path = "../teseladb-infer" }
+teseladb-infer-ops = { path = "../teseladb-infer-ops" }
 teseladb-json.workspace = true
 teseladb-keys = { path = "../teseladb-keys" }
+teseladb-names.workspace = true
 teseladb-types.workspace = true
 
 [lints]

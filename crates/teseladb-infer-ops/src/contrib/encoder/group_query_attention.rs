@@ -274,7 +274,12 @@ struct Laid {
 impl GroupQueryAttention {
     /// The original's transposes and rotary embedding: the query, key and value `(B, N, S, H)`, or the three packed
     /// `(B, N + 2 N_kv, S, H)`.
-    fn lay_out(&self, x: &Inputs<'_>, p: &GqaParameters) -> Result<Laid, KernelError> {
+    fn lay_out(
+        &self,
+        parallel: &dyn Parallel,
+        x: &Inputs<'_>,
+        p: &GqaParameters,
+    ) -> Result<Laid, KernelError> {
         let (b, s, h) = (p.batch_size, p.sequence_length, p.head_size);
         let (n, kv_n) = (self.base.num_heads, self.base.kv_num_heads);
         let query = floats(x.query)?;
@@ -291,7 +296,7 @@ impl GroupQueryAttention {
             }
         };
         if self.base.do_rotary {
-            self.rotary(x, p, &mut laid)?;
+            self.rotary(parallel, x, p, &mut laid)?;
         }
         Ok(laid)
     }
@@ -319,6 +324,7 @@ impl GroupQueryAttention {
     /// The original's rotary embedding of the query and of the key (none for shared KV), the packed value copied.
     fn rotary(
         &self,
+        parallel: &dyn Parallel,
         x: &Inputs<'_>,
         p: &GqaParameters,
         laid: &mut Laid,
@@ -348,7 +354,8 @@ impl GroupQueryAttention {
         };
         let positions = Self::positions(x, p)?;
         let interleaved = self.base.rotary_interleaved;
-        let kernel = self.kernel;
+        // The original's `RunRotaryEmbedding` with the operator's pool (`group_query_attention.cc`).
+        let kernel = (self.kernel, parallel);
         if p.is_packed_qkv {
             let mut rotated = vec![0.0f32; laid.q.len()];
             run_rotary_embedding(
@@ -581,7 +588,7 @@ impl OpKernel for GroupQueryAttention {
             ));
         }
 
-        let laid = self.lay_out(&x, &p)?;
+        let laid = self.lay_out(ctx.parallel(), &x, &p)?;
         let past = match (x.past_key, x.past_value) {
             (Some(k), Some(v)) => Some((floats(k)?, floats(v)?)),
             _ => None,
@@ -683,6 +690,10 @@ impl OpKernel for GroupQueryAttention {
         }
         Ok(())
     }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
+    }
 }
 
 /// The kernel with `options`, which the tests set as the original's tests set its environment.
@@ -701,7 +712,7 @@ pub(super) fn create_with(
         base,
         sliding_window_cache,
         options,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
     }))
 }
 

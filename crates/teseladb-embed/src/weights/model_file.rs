@@ -136,6 +136,8 @@ pub enum ModelFileError {
         file: u64,
         /// Operator set of the node.
         node: u32,
+        /// The operators of the graph the node does not run, with their domain, name and opset.
+        missing: Vec<String>,
     },
     /// The tensor table runs past the space before the digest.
     TensorTableTruncated,
@@ -267,8 +269,12 @@ impl fmt::Display for ModelFileError {
             ModelFileError::InvalidParameter(k) => {
                 write!(f, "parameter {k} has a wrong type or value")
             }
-            ModelFileError::OperatorSetTooNew { file, node } => {
-                write!(f, "the graph needs operator set {file} and this node has {node}")
+            ModelFileError::OperatorSetTooNew { file, node, missing } => {
+                write!(f, "the graph needs operator set {file} and this node has {node}")?;
+                if !missing.is_empty() {
+                    write!(f, "; missing: {}", missing.join("; "))?;
+                }
+                Ok(())
             }
             ModelFileError::TensorTableTruncated => {
                 f.write_str("the tensor table runs past the file")
