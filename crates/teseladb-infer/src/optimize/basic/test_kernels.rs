@@ -413,7 +413,20 @@ fn fill_of(info: &KernelInfo<'_>) -> f64 {
     }
 }
 
+/// Refuses an integer divisor that is a constant holding a 0, as the original's Div refuses it when it is built.
+fn check_constant_divisor(info: &KernelInfo<'_>) -> Result<(), KernelError> {
+    let Some(divisor) = info.try_get_constant_input(1) else { return Ok(()) };
+    let integer = !matches!(divisor.dtype(), DataType::F32 | DataType::F64 | DataType::Bool);
+    if integer && read(divisor)?.contains(&0.0) {
+        return Err(invalid("Integer division by zero"));
+    }
+    Ok(())
+}
+
 fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    if info.def().op_name() == "Div" {
+        check_constant_divisor(info)?;
+    }
     let compute: Compute = match info.def().op_name() {
         "Identity" => identity,
         "Reshape" | "Unsqueeze" | "Squeeze" | "Flatten" => reshaped,

@@ -356,6 +356,36 @@ fn constant_folding_skips_a_node_without_kernel() {
     assert_eq!(count(&g, "Abs"), 1);
 }
 
+/// `q = a / d` of `i32` weights, `d` holding `divisor`.
+fn constant_division(divisor: i32) -> (Graph, Vec<Weight<'static>>) {
+    let mut b = Builder::named("division");
+    b.weight("a", DataType::I32, &[2], i32_bytes(&[6, 9]));
+    b.weight("d", DataType::I32, &[1], i32_bytes(&[divisor]));
+    b.node("div", "Div", &["a", "d"], &["q"]);
+    b.output("q");
+    infer(b, 13)
+}
+
+fn i32_bytes(values: &[i32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// The kernel of a folded node is built with its constant inputs, as the original's execution frame of the optimizer
+/// builds it with the constant initializers: an integer Div whose constant divisor holds a 0 refuses to be built, and
+/// the node stays; with another divisor it folds.
+#[test]
+fn constant_folding_builds_the_kernel_with_its_constant_inputs() {
+    let (mut g, mut w) = constant_division(0);
+    fold(&registry(), &mut g, &mut w);
+    assert_eq!(count(&g, "Div"), 1, "a constant divisor of 0 is refused when the kernel is built");
+
+    let (mut g, mut w) = constant_division(3);
+    fold(&registry(), &mut g, &mut w);
+    assert_eq!(count(&g, "Div"), 0);
+    let q = weight_of(&g, &w, "q").expect("the folded output");
+    assert_eq!(q.data.as_ref(), i32_bytes(&[2, 3]).as_slice());
+}
+
 /// An `If` whose condition is a constant is replaced by the nodes of the branch it takes.
 #[test]
 fn constant_folding_if_constant_inlining() {

@@ -11,7 +11,9 @@
 //! `If` whose condition is a constant is replaced by the nodes of its branch ([`super::inline_if`]).
 //!
 //! The kernels come from the caller through [`FoldKernels`]: the operator registry of the kernels crate, which depends
-//! on this one. A node with no kernel, or whose kernel fails, stays as it is. Before a node runs, the bytes of its
+//! on this one. Its kernel is built with the tensors of its constant inputs, as the original's optimizer execution
+//! frame builds it with the constant initializers. A node with no kernel, whose kernel refuses to be built or whose
+//! kernel fails, stays as it is. Before a node runs, the bytes of its
 //! outputs are worked out from the types inference gave them (for ConstantOfShape, from its shape weight); a node whose
 //! outputs would take more than the limit, or whose size is unknown, is not run, and the run reserves its outputs from a
 //! memory of the job bounded by that limit, so nothing over it is ever allocated. With `skip_dequantize_linear`, a
@@ -41,13 +43,25 @@ use crate::tensor::{DataType, Dim, Element, JobMemory, SymbolicShape, Tensor, Te
 
 /// The kernels constant folding runs nodes with, which its caller gives.
 pub trait FoldKernels {
-    /// The kernel of `node`, whose values are those of `graph`; `None` when there is none.
-    fn kernel(&self, graph: &Graph, node: &Node) -> Option<Box<dyn OpKernel>>;
+    /// The kernel of `node`, whose values are those of `graph`, built with `constants`, the tensors of its constant
+    /// inputs by value of `graph` (borrowed views), as the original's optimizer execution frame builds it with its
+    /// constant initializers; `None` when there is none or it refuses to be built.
+    fn kernel(
+        &self,
+        graph: &Graph,
+        node: &Node,
+        constants: &[(u32, &Tensor<'_>)],
+    ) -> Option<Box<dyn OpKernel>>;
 }
 
 impl FoldKernels for KernelRegistry {
-    fn kernel(&self, graph: &Graph, node: &Node) -> Option<Box<dyn OpKernel>> {
-        self.find(graph, node).ok()?.create(node, graph).ok()
+    fn kernel(
+        &self,
+        graph: &Graph,
+        node: &Node,
+        constants: &[(u32, &Tensor<'_>)],
+    ) -> Option<Box<dyn OpKernel>> {
+        self.find(graph, node).ok()?.create_with_constants(node, graph, constants).ok()
     }
 }
 
@@ -171,7 +185,6 @@ impl<'k> ConstantFolding<'k> {
     ) -> Result<bool, OptimizeError> {
         let Some(node) = graph.node(index) else { return Ok(false) };
         let (mini, mini_node) = node_graph(graph, node);
-        let Some(kernel) = self.kernels.kernel(&mini, &mini_node) else { return Ok(false) };
         let mut inputs: Vec<Option<Tensor<'static>>> = Vec::with_capacity(tensors.len());
         for &t in tensors {
             match t {
@@ -182,6 +195,16 @@ impl<'k> ConstantFolding<'k> {
                 },
             }
         }
+        // Every input is a constant: the kernel sees each one by its value in the node's own graph.
+        let constants: Vec<(u32, &Tensor<'_>)> = mini_node
+            .inputs
+            .iter()
+            .zip(&inputs)
+            .filter_map(|(&v, t)| Some((v?, t.as_ref()?)))
+            .collect();
+        let Some(kernel) = self.kernels.kernel(&mini, &mini_node, &constants) else {
+            return Ok(false);
+        };
         let mut slots: Vec<KernelOutput> = Vec::with_capacity(node.outputs.len());
         for &out in &node.outputs {
             match out {
