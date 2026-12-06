@@ -10,7 +10,9 @@
 //!   its longest input. A text with no token the model knows has no vector and is refused with `BadValue`. A node that
 //!   does not hold the copy yet answers `EmbeddingModelNotReady`, and so does a built-in model while the binary carries
 //!   no table (026 T061).
-//! - Level 2 answers `EmbeddingInferenceUnavailable` until the inference threads run encoders (T316).
+//! - Level 2 runs on this node's inference threads, in their queue of queries ([`crate::embed_infer`]), when the
+//!   statement runs, at most [`ROWS_PER_STATEMENT`] texts a statement and within the statement's deadline; a node
+//!   whose threads cannot take the texts, or take them too late, answers `EmbeddingInferenceUnavailable` (FR-085).
 //! - Level 3, a model of one of the tenant's providers, needs the `embed` privilege on the statement's database
 //!   (`Unauthorized` without it). Its texts go to the provider when the statement runs, in the statement's mode and
 //!   with the provider's `queryKey` (`contracts/provider.md`), at most [`ROWS_PER_STATEMENT`] a statement
@@ -23,15 +25,17 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use teseladb_auth::actions::ActionType;
 use teseladb_auth::authz::{self, Target};
 use teseladb_auth::privileges::Privilege;
 use teseladb_embed::cache::EmbedMode;
+use teseladb_embed::encoder::input::Role;
 use teseladb_embed::query::QueryScratch;
 use teseladb_embed::tokenizer::stream::{Progress as TokenProgress, Scratch};
 use teseladb_meta::embedding_models::{
-    EmbeddingModels, ModelKind, ModelLevel, ModelSource, ModelState,
+    EmbeddingModels, ModelEntry, ModelKind, ModelLevel, ModelSource, ModelState,
 };
 use teseladb_meta::embedding_providers::EmbeddingProviders;
 use teseladb_search::embed_source::{EmbedJob, Progress};
@@ -266,7 +270,11 @@ pub struct NodeEmbedder {
     resolved: BTreeMap<String, Arc<LoadedStatic>>,
     scratch: QueryScratch,
     tokens: Scratch,
+    deadline: Option<Instant>,
 }
+
+/// How long the texts of a statement wait for the inference threads when the statement has no deadline.
+const ENCODER_WAIT: Duration = Duration::from_secs(30);
 
 impl NodeEmbedder {
     /// The models of a statement of `caller`, with the catalog `catalog` gives, the tenant's `account` and its
@@ -287,7 +295,63 @@ impl NodeEmbedder {
             resolved: BTreeMap::new(),
             scratch: QueryScratch::default(),
             tokens: Scratch::new(),
+            deadline: None,
         }
+    }
+
+    /// The same, whose texts of a model of level 2 wait for the inference threads until `deadline`, the statement's.
+    #[must_use]
+    pub fn with_deadline(mut self, deadline: Option<Instant>) -> NodeEmbedder {
+        self.deadline = deadline;
+        self
+    }
+
+    /// The catalog's entry of `asked` when it is a `READY` embedding model of level 2.
+    fn encoder_entry(&mut self, asked: &str) -> Result<Option<ModelEntry>, CommandError> {
+        if self.models.is_none() {
+            self.models = Some((self.catalog)()?);
+        }
+        let models = self.models.as_ref().expect("read above");
+        let Some(entry) = entry_of(models, catalog_name(asked)) else { return Ok(None) };
+        if entry.level != ModelLevel::Encoder {
+            return Ok(None);
+        }
+        // The kind and the state answer as for any model of the catalog.
+        if entry.kind != ModelKind::Embedding || entry.state != ModelState::Ready {
+            resolve(models, &self.caller, asked, catalog_name(asked))?;
+        }
+        Ok(Some(entry.clone()))
+    }
+
+    /// The vectors of `texts` with the model of level 2 `entry` in `mode`, from this node's inference threads in the
+    /// queue of queries, in `out`; the tokens they took.
+    fn encoded(
+        &mut self,
+        entry: &ModelEntry,
+        mode: EmbedMode,
+        texts: &[&str],
+        out: &mut Vec<f32>,
+    ) -> Result<u64, CommandError> {
+        let ask = crate::embed_infer::InferAsk {
+            queue: crate::inference_pool::QueueKind::Query,
+            tenant: self.caller.tenant,
+            model: &entry.name,
+            sha256: entry.sha256,
+            role: match mode {
+                EmbedMode::Query => Role::Query,
+                EmbedMode::Document => Role::Document,
+            },
+            dimensions: None,
+            deadline: self.deadline.unwrap_or_else(|| Instant::now() + ENCODER_WAIT),
+        };
+        let texts: Vec<String> = texts.iter().map(|t| (*t).to_owned()).collect();
+        let outputs = crate::embed_infer::embed(&ask, texts).map_err(|e| e.into_command())?;
+        let mut tokens = 0;
+        for o in outputs {
+            tokens += o.tokens as u64;
+            out.extend(crate::embed_query::encoded_vector(&entry.name, Some(o))?);
+        }
+        Ok(tokens)
     }
 
     /// Whether `asked` names a model of the tenant's providers, or one of level 3 of the catalog; then the user needs
@@ -477,6 +541,14 @@ impl SqlEmbedder for NodeEmbedder {
         if self.provided(name).map_err(from_command)? {
             return self.provider_model(catalog_name(name)).map_err(from_command);
         }
+        if let Some(entry) = self.encoder_entry(name).map_err(from_command)? {
+            // Computed when the statement runs, at most [`ROWS_PER_STATEMENT`] texts (026 FR-056).
+            return Ok(SqlModel {
+                dimensions: entry.dimensions as usize,
+                at_planning: false,
+                rows_per_statement: Some(ROWS_PER_STATEMENT),
+            });
+        }
         let loaded = self.resolve(name).map_err(from_command)?;
         let dimensions = loaded.model().dimensions();
         Ok(SqlModel { dimensions, at_planning: true, rows_per_statement: None })
@@ -495,6 +567,14 @@ impl SqlEmbedder for NodeEmbedder {
             if self.account.limited() {
                 let tokens =
                     texts.iter().map(|t| teseladb_embed::provider::estimate_tokens(t)).sum();
+                self.account.spend(tokens);
+            }
+            return Ok(());
+        }
+        if let Some(entry) = self.encoder_entry(name).map_err(from_command)? {
+            self.account.admit().map_err(from_command)?;
+            let tokens = self.encoded(&entry, mode, texts, out).map_err(from_command)?;
+            if self.account.limited() {
                 self.account.spend(tokens);
             }
             return Ok(());

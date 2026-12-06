@@ -473,3 +473,24 @@ fn a_truncated_catalog_is_refused() {
         assert!(EmbeddingModels::decode(&mut Decoder::new(&bytes[..cut])).is_err(), "{cut}");
     }
 }
+
+/// 026 T320 (FR-083): a node embeds for other leaders with a `READY` model it has and threads to run it.
+#[test]
+fn a_node_serves_a_model_it_has_ready_with_inference_threads() {
+    let mut m = ready_custom();
+    assert!(m.serves(NodeId(1), &SHA_A));
+    assert!(!m.serves(NodeId(1), &SHA_B), "a model it does not have");
+    assert!(!m.serves(NodeId(3), &SHA_A), "a node that announced nothing");
+    m.announce(
+        NodeId(2),
+        NodeInference { inference_threads: 0, ..with_copy(node(), &key(CUSTOM), SHA_A) },
+    );
+    assert!(!m.serves(NodeId(2), &SHA_A), "a node without inference threads");
+    m.announce(NodeId(2), node());
+    assert!(!m.serves(NodeId(2), &SHA_A), "a node without the copy");
+    let tag =
+        |k: &str, v: &str| vec![("dc".to_owned(), "a".to_owned()), (k.to_owned(), v.to_owned())];
+    assert!(tagged_for_inference(&tag(INFERENCE_TAG.0, INFERENCE_TAG.1)));
+    assert!(!tagged_for_inference(&tag(INFERENCE_TAG.0, "analytics")));
+    assert!(!tagged_for_inference(&[]));
+}

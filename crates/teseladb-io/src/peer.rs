@@ -8,10 +8,16 @@
 use std::fmt;
 
 mod chunk;
+mod infer;
 mod sql;
 
 pub use chunk::{
     FORWARD_CHUNK_VERSION, MAX_CHUNKED_LEN, MAX_PIECE_LEN, RAFT_CHUNK_KIND, RAFT_CHUNK_VERSION,
+};
+pub use infer::{
+    INFER_FRAMES_VERSION, INFER_KIND, InferFrame, InferMode, InferRefusal, InferReply,
+    InferRequest, InferResponse, InferText, MAX_INFER_FRAME_LEN, REASON_MAX, RESPONSE_BOUND,
+    request_bound, request_text_bound, response_text_bound,
 };
 pub use sql::{
     KeySpan, MAX_SQL_FRAME_LEN, SQL_BATCH_KIND, SQL_CREDIT_KIND, SQL_END_KIND, SQL_FILTER_KIND,
@@ -31,7 +37,8 @@ pub const HEADER_LEN: usize = 8;
 pub(crate) const LEN_COVERED: usize = 4;
 /// Handshake marker.
 pub const MAGIC: &[u8; 8] = b"TSLPEER1";
-/// The highest protocol version this binary speaks: 10 since a `JoinRequest` carries what the
+/// The highest protocol version this binary speaks: 11 since the frames of embedding on another
+/// node (`0x5F`, 026 FR-083, [`INFER_FRAMES_VERSION`]). 10 since a `JoinRequest` carries what the
 /// joining node announces of its inference (026 FR-017, [`JOIN_INFERENCE_VERSION`]). 9 since its
 /// nodes read keyed stages fed by other stages (025 FR-043, [`STAGE_CHAINS_VERSION`]), with the same
 /// frames. 8 since the frames
@@ -40,7 +47,7 @@ pub const MAGIC: &[u8; 8] = b"TSLPEER1";
 /// pieces ([`encode_frame_for`]). 5 since a forwarded request asks a node
 /// whether it applies the cluster's write gates (007 FR-029). 4 since a heartbeat carries its
 /// range's closed mark (007 FR-012).
-pub const PROTOCOL_VERSION: u16 = 10;
+pub const PROTOCOL_VERSION: u16 = 11;
 /// The first protocol version whose nodes read the inference of a joining node in its `JoinRequest`
 /// (026 FR-017).
 pub const JOIN_INFERENCE_VERSION: u16 = 10;
@@ -411,6 +418,9 @@ pub enum PeerMsg {
     /// `0x5A` to `0x5E`: a frame of the native SQL (025 FR-046), from protocol
     /// [`SQL_FRAMES_VERSION`].
     Sql(SqlFrame),
+    /// `0x5F`: a request or an answer of embedding on another node (026 FR-083), from protocol
+    /// [`INFER_FRAMES_VERSION`].
+    Infer(InferFrame),
     /// `0x7F`.
     Goodbye {
         /// Reason.
@@ -447,6 +457,7 @@ impl PeerMsg {
             PeerMsg::EnrollResponse(_) => 0x49,
             PeerMsg::RangeRetire { .. } => 0x1a,
             PeerMsg::Sql(f) => f.kind(),
+            PeerMsg::Infer(_) => INFER_KIND,
             PeerMsg::Goodbye { .. } => 0x7f,
         }
     }
@@ -567,6 +578,7 @@ impl PeerMsg {
                 e.u64(node.0).bool(*suspect);
             }
             PeerMsg::Sql(f) => f.encode(e),
+            PeerMsg::Infer(f) => f.encode(e),
             PeerMsg::Goodbye { reason } => {
                 e.str(reason);
             }
@@ -765,6 +777,7 @@ impl PeerMsg {
             0x1a => PeerMsg::RangeRetire { group: GroupId(d.u64()?) },
             0x7f => PeerMsg::Goodbye { reason: d.str()?.to_owned() },
             k if is_sql_kind(k) => PeerMsg::Sql(SqlFrame::decode(k, d)?),
+            INFER_KIND => PeerMsg::Infer(InferFrame::decode(d)?),
             // `decode_frame` checks the kind first; this answer is for a direct call.
             _ => return Err(DecodeError::InvalidValue { offset: 0 }),
         })
@@ -782,6 +795,7 @@ fn known_kind(kind: u8) -> bool {
             | 0x21
             | 0x30..=0x36
             | SQL_FRAGMENT_KIND..=SQL_END_KIND
+            | INFER_KIND
             | 0x40
             | 0x41
             | 0x42
@@ -837,8 +851,13 @@ pub fn encode_frame(msg: &PeerMsg, compress: bool, out: &mut Vec<u8>) -> Result<
         payload = teseladb_deflate::deflate(&payload, 1);
         flags = FLAG_DEFLATE;
     }
-    // `len` counts what follows itself: an SQL frame of 1 MiB has 4 bytes less of it.
-    let max = if matches!(msg, PeerMsg::Sql(_)) { MAX_SQL_FRAME_LEN - 4 } else { MAX_FRAME_LEN };
+    // `len` counts what follows itself: an SQL frame of 1 MiB has 4 bytes less of it, and an
+    // inference frame of 4 MiB too.
+    let max = match msg {
+        PeerMsg::Sql(_) => MAX_SQL_FRAME_LEN - 4,
+        PeerMsg::Infer(_) => MAX_INFER_FRAME_LEN - 4,
+        _ => MAX_FRAME_LEN,
+    };
     if payload.len() > max - LEN_COVERED {
         return Err(FrameError::TooLarge { len: (payload.len() + LEN_COVERED) as u64 });
     }
@@ -872,6 +891,9 @@ pub fn encode_frame_for(
     {
         return Err(FrameError::NeedsVersion { kind: f.kind(), version: SQL_FRAMES_VERSION });
     }
+    if matches!(msg, PeerMsg::Infer(_)) && version < INFER_FRAMES_VERSION {
+        return Err(FrameError::NeedsVersion { kind: INFER_KIND, version: INFER_FRAMES_VERSION });
+    }
     let forward = matches!(
         msg,
         PeerMsg::Forward { .. } | PeerMsg::ForwardResp { .. } | PeerMsg::Sql(SqlFrame::Batch(_))
@@ -899,14 +921,24 @@ pub fn encode_frame_for(
 /// sends one only once every node speaks it (025 FR-056). Written for 0, it was refused and dropped
 /// without a word, and its statement waited for its deadline.
 pub fn version_for(link: u16, msg: &PeerMsg) -> u16 {
-    if link == 0 && matches!(msg, PeerMsg::Sql(_)) { SQL_FRAMES_VERSION } else { link }
+    match msg {
+        PeerMsg::Sql(_) if link == 0 => SQL_FRAMES_VERSION,
+        // An inference frame goes only to a node that recorded protocol 11 (026 FR-083).
+        PeerMsg::Infer(_) if link == 0 => INFER_FRAMES_VERSION,
+        _ => link,
+    }
 }
 
 /// Whether a connection whose nodes agreed on protocol `version` carries `msg`: an SQL frame needs
-/// [`SQL_FRAMES_VERSION`]. A node that sends one on a connection of an older protocol breaks it,
-/// and the connection closes as at any other invalid frame.
+/// [`SQL_FRAMES_VERSION`] and an inference frame [`INFER_FRAMES_VERSION`]. A node that sends one on
+/// a connection of an older protocol breaks it, and the connection closes as at any other invalid
+/// frame.
 pub fn carries(version: u16, msg: &PeerMsg) -> bool {
-    !matches!(msg, PeerMsg::Sql(_)) || version >= SQL_FRAMES_VERSION
+    match msg {
+        PeerMsg::Sql(_) => version >= SQL_FRAMES_VERSION,
+        PeerMsg::Infer(_) => version >= INFER_FRAMES_VERSION,
+        _ => true,
+    }
 }
 
 /// `msg` without its sender's HLC, for a node of a protocol that does not read it (`None`: `msg` has
@@ -948,6 +980,8 @@ pub fn decode_frame(buf: &[u8]) -> Result<Option<(PeerMsg, usize)>, FrameError> 
             MAX_PIECE_LEN
         } else if is_sql_kind(kind) {
             MAX_SQL_FRAME_LEN
+        } else if kind == INFER_KIND {
+            MAX_INFER_FRAME_LEN
         } else {
             usize::MAX
         };

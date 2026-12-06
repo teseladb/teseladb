@@ -69,11 +69,12 @@ pub struct Run {
     step: usize,
 }
 
-fn addr(node: Node) -> SocketAddr {
+/// The host's address of `node`'s clients' port.
+pub(crate) fn addr(node: Node) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], node.host_port()))
 }
 
-fn nodes() -> [Node; 3] {
+pub(crate) fn nodes() -> [Node; 3] {
     [Node(1), Node(2), Node(3)]
 }
 
@@ -137,7 +138,7 @@ impl Run {
         join: bool,
         env: &[String],
     ) -> Result<(), String> {
-        docker::start(node, image, join, env)?;
+        docker::start(node, image, join, env, &[])?;
         self.images.insert(node.0, label);
         self.say(&format!("node {} started", node.0));
         ready(node)
@@ -401,7 +402,7 @@ fn count_is(d: &Document, want: i64, node: Node) -> Result<(), String> {
 }
 
 /// Waits until `node` answers `ping` and takes a write.
-fn ready(node: Node) -> Result<(), String> {
+pub(crate) fn ready(node: Node) -> Result<(), String> {
     let until = Instant::now() + READY;
     let mut last = String::new();
     while Instant::now() < until {

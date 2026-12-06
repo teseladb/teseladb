@@ -873,7 +873,7 @@ fn index_at<B: Backend + ?Sized, R>(
             };
             let shipped = out.and_then(|(_, store)| read_back(&*store, &entry.id));
             let built = match shipped {
-                Some(s) => fresh(coll, entry, Some(s)),
+                Some(s) => fresh(coll, entry, Some(s), derives(backend, entry)),
                 None => Err(query_error(state_message(entry, coll, ns, "INITIAL_SYNC"))),
             };
             let mut indexes = lock(shared);
@@ -920,7 +920,7 @@ pub fn build_index<B: Backend + ?Sized>(
     // A file that came after the unfinished build (a range's snapshot) is newer than it.
     let mut built = match (unfinished, received) {
         (Some(b), None) if b.version == entry.version => b,
-        (_, received) => fresh(coll, entry, received)?,
+        (_, received) => fresh(coll, entry, received, derives(backend, entry))?,
     };
     let serving = built.served();
     lock(shared).search.building.insert(entry.id, serving);
@@ -1051,6 +1051,7 @@ fn fresh(
     coll: &CollectionEntry,
     entry: &SearchIndexEntry,
     received: Option<Shipped>,
+    derived: bool,
 ) -> Result<Built, CommandError> {
     let (indexer, definition, view) = definition_of(entry)?;
     let shipped = received.and_then(|r| from_received(r, entry));
@@ -1072,8 +1073,18 @@ fn fresh(
         lag_documents: 0,
         pins: entry.models.clone(),
         embeds,
-        derived: entry.derives().then(|| entry.derived_index()),
+        derived: derived.then(|| entry.derived_index()),
     })
+}
+
+/// Whether the vectors of `entry` come from derived writes (026 FR-065, FR-084): its models are a provider's, or of
+/// level 2 in the catalog `backend` reads, which only an index pinning a model of the catalog asks for.
+fn derives<B: Backend + ?Sized>(backend: &mut B, entry: &SearchIndexEntry) -> bool {
+    if entry.derives() {
+        return true;
+    }
+    let pins_catalog = entry.kind == SearchIndexKind::VectorSearch && !entry.models.is_empty();
+    pins_catalog && backend.embed_models().is_ok_and(|v| entry.derives_in(&v.models))
 }
 
 /// Records that building `built` failed with `e` when a document cannot be analyzed: the index
@@ -1122,7 +1133,7 @@ fn with_built<B: Backend + ?Sized, R>(
     let received = received.or_else(|| out.and_then(|(_, store)| read_back(&*store, &entry.id)));
     let (mut built, fresh_build) = match taken {
         Some(b) if b.version == entry.version => (b, false),
-        _ => (fresh(coll, entry, received)?, true),
+        _ => (fresh(coll, entry, received, derives(backend, entry))?, true),
     };
     let target = match catch_up(backend, coll, &mut built) {
         Ok(target) => target,

@@ -538,6 +538,20 @@ fn propose_all(
         if batch.requests.is_empty() {
             continue;
         }
+        if let Some(pin) = &index.encoder {
+            // A model of level 2: the node's inference threads, in their queue of indexing (026 FR-084).
+            let Some(made) = encoded(leader, qid, index, pin.sha256, &batch)? else {
+                // The queue is full: the versions stay pending for the next pass (FR-069).
+                return Ok(());
+            };
+            for order in &made.orders {
+                backend.derived_order(&order.header.document, order.encode())?;
+            }
+            for p in &made.done {
+                leader.proposed(qid, &p.document, p.version);
+            }
+            continue;
+        }
         let outcome = embed_texts(backend, index, batch.texts())?;
         note_health(index.id, &outcome, backend.now_micros() / 1000);
         let orders = leader.orders(qid, &batch, &outcome).map_err(|e| {
@@ -553,6 +567,68 @@ fn propose_all(
             leader.proposed(qid, &p.document, p.version);
         }
     }
+}
+
+/// How long the leader waits for the inference threads to embed one batch of an index of level 2: a batch behind a
+/// long queue of queries is asked again at the next pass.
+const ENCODER_BATCH_WAIT: Duration = Duration::from_secs(30);
+
+/// The orders of `batch` of index `index`, of the level-2 model of file `sha256`, from this node's inference threads
+/// (026 FR-069, FR-084); `None` when their queue of indexing is full. A text the encoder gives no vector goes back to
+/// its queue once and then gets «no vector», counted among the index's documents without a vector.
+fn encoded(
+    leader: &mut EmbedLeader,
+    qid: QueueId,
+    index: &EmbedIndex,
+    sha256: [u8; 32],
+    batch: &crate::embed_leader::Batch,
+) -> Result<Option<crate::embed_leader::EncoderOrders>, CommandError> {
+    use crate::embed_infer::{InferAsk, InferError};
+    use teseladb_embed::encoder::job::Embedding;
+    let ask = InferAsk {
+        queue: crate::inference_pool::QueueKind::Indexing,
+        tenant: index.tenant,
+        model: &index.model,
+        sha256,
+        role: teseladb_embed::encoder::input::Role::Document,
+        dimensions: u32::try_from(index.dims).ok(),
+        deadline: std::time::Instant::now() + ENCODER_BATCH_WAIT,
+    };
+    let outputs = match crate::embed_infer::embed(&ask, batch.texts()) {
+        Ok(outputs) => outputs,
+        Err(InferError::QueueFull) => return Ok(None),
+        Err(e) => return Err(e.into_command()),
+    };
+    let results: Vec<Result<Vec<f32>, String>> = outputs
+        .into_iter()
+        .map(|o| match o.result {
+            Ok(Embedding::Dense(v)) => Ok(v),
+            Ok(Embedding::Sparse(_)) => Err("a sparse model gives no dense vector".to_owned()),
+            Ok(Embedding::Score(_)) => Err("a cross encoder gives no dense vector".to_owned()),
+            Err(why) => Err(why),
+        })
+        .collect();
+    let made = leader.encoder_orders(qid, batch, &results).map_err(|e| {
+        CommandError::new(INTERNAL_ERROR, format!("embedding model {}: {e}", index.model))
+    })?;
+    let failed: Vec<&String> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+    let without = made
+        .orders
+        .iter()
+        .filter(|o| {
+            o.content
+                == teseladb_embed::derived::Content::NoVector(
+                    teseladb_embed::derived::Reason::EncoderFailed,
+                )
+        })
+        .count();
+    embed_health::update(index.id, |h| {
+        h.answered();
+        if let (Some(why), true) = (failed.last(), without > 0) {
+            h.refused(without as u64, why);
+        }
+    });
+    Ok(Some(made))
 }
 
 /// The node's `--embed-provider-fail-after`, in milliseconds.

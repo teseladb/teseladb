@@ -37,6 +37,8 @@ pub enum ModelBytes {
     Map(ModelMap),
     /// The file in memory.
     Heap(Vec<u8>),
+    /// The file of a built-in model, in the binary's read-only pages.
+    Static(&'static [u8]),
 }
 
 impl ModelBytes {
@@ -46,6 +48,7 @@ impl ModelBytes {
         match self {
             ModelBytes::Map(m) => m.bytes(),
             ModelBytes::Heap(v) => v,
+            ModelBytes::Static(s) => s,
         }
     }
 }
@@ -118,6 +121,15 @@ impl PreparedGraph {
     /// ejecutor»), built once with the model.
     pub fn with_tokenizer<R>(&self, f: impl for<'q> FnOnce(&'q GraphTokenizer<'q>) -> R) -> R {
         self.chain.with(|_, _, (_, tokenizer)| f(tokenizer))
+    }
+
+    /// Runs `f` with the model file and the prepared model: an inference thread reads the tokenizer from the first and
+    /// makes its executor from the second.
+    pub fn with_file_model<R>(
+        &self,
+        f: impl for<'q> FnOnce(&'q ModelFile<'q>, &'q GraphModel<'q>) -> R,
+    ) -> R {
+        self.chain.with(|_, (file, _, _), (model, _)| f(file, model))
     }
 }
 

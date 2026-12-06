@@ -16,6 +16,7 @@
 
 pub mod batch;
 pub mod cross;
+pub mod file_tokenizer;
 pub mod graph_model;
 pub mod input;
 pub mod job;

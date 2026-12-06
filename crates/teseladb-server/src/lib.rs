@@ -50,6 +50,7 @@ pub mod diag;
 pub mod diagnostic_capture;
 pub mod embed_catalog;
 pub mod embed_driver;
+pub mod embed_infer;
 pub mod embed_leader;
 pub mod embed_metrics;
 pub mod embed_models;
@@ -59,6 +60,7 @@ pub mod embed_provider;
 pub mod embed_providers;
 pub mod embed_query;
 pub mod embed_ranges;
+pub mod embed_remote;
 pub mod embed_rerank;
 pub mod engine_jobs;
 pub mod enroll;
@@ -330,13 +332,13 @@ pub fn node_config(o: &StartOpts) -> NodeConfig {
         )
         .with_l0_trigger_from(std::env::var(teseladb_lsm::L0_TRIGGER_ENV).ok().as_deref())
         .with_l0_down_from(std::env::var(teseladb_lsm::L0_DOWN_ENV).ok().as_deref()),
-        // The node announces as its memory of models what `--embed-model-memory-bytes` gives
-        // (026 FR-014).
-        // and its inference threads (FR-082).
+        // The node announces the rows of the closed list, the default model's as built-in (026 FR-012, FR-013), as
+        // its memory of models what `--embed-model-memory-bytes` gives (FR-014) and its inference threads (FR-082).
         inference: teseladb_meta::embedding_models::NodeInference {
             inference_threads: u32::try_from(o.embed.inference.threads).unwrap_or(u32::MAX),
-            ..node_versions::inference(&[], o.embed.model_memory_bytes)
+            ..node_versions::inference(&embed_models::listed_rows(), o.embed.model_memory_bytes)
         },
+        builtin_models: embed_models::builtin_entries(),
         inference_pool: o.embed.inference.clone(),
         ..NodeConfig::default()
     }

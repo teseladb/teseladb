@@ -99,6 +99,34 @@ fn the_tokenizer_of_the_model_file_cuts_as_the_one_the_import_read() {
     assert_eq!(pair.second, 3, "type 1 from the second text");
 }
 
+/// 026 T317: the node's tokenizer of a graph model, read from the file alone, gives the ids the importer's tokenizer
+/// gives, with the special tokens apart so that the input step puts the prefix inside them.
+#[test]
+fn the_node_reads_the_tokenizer_of_a_graph_model_from_its_file() {
+    use crate::encoder::file_tokenizer::{FileTokenizer, merges_of};
+    use crate::encoder::input::{TextTokenizer, encode_text};
+    use crate::tokenizer::stream::Scratch;
+    let t = config(&Parts::bert());
+    let file = imported(&t);
+    let model = ModelFile::parse(&file).unwrap();
+    let merges = merges_of(&model).unwrap();
+    assert!(merges.is_none(), "a WordPiece tokenizer has no merges");
+    let node = FileTokenizer::new(&model, merges.as_ref()).unwrap();
+    assert_eq!(node.special_tokens(), (&[2][..], &[3][..]));
+    let mut scratch = Scratch::new();
+    for text in ["hello world", "the quick brown fox", ""] {
+        let mut ids = Vec::new();
+        let cut = encode_text(&node, "", text, 128, &mut scratch, &mut ids);
+        assert!(!cut);
+        assert_eq!(ids, t.encode(text, 128), "{text:?}");
+    }
+    // Cut to the maximum length, both special tokens kept.
+    let mut ids = Vec::new();
+    assert!(encode_text(&node, "", "hello world hello world", 4, &mut scratch, &mut ids));
+    assert_eq!(ids.len(), 4);
+    assert_eq!((ids[0], ids[3]), (2, 3));
+}
+
 #[test]
 fn the_pair_template_of_each_post_processor() {
     let roberta = r#"{"type": "RobertaProcessing", "sep": ["[SEP]", 3], "cls": ["[CLS]", 2],

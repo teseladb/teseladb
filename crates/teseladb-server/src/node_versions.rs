@@ -9,6 +9,7 @@ use teseladb_embed::weights::descriptor::TokenizerKind;
 use teseladb_meta::command::{Group0Command, NodeState};
 use teseladb_meta::embedding_models::{ListedModel, ModelEntry, NodeInference};
 use teseladb_meta::group0::Group0Sm;
+use teseladb_types::NodeId;
 use teseladb_wire::commands::fcv::VERSIONS;
 
 use teseladb_meta::node_versions::FORMAT;
@@ -346,16 +347,52 @@ pub fn stage_chains(sm: &Group0Sm) -> bool {
 /// The rule itself is `teseladb_sqlexec::gates::every_node_at_least`, which the simulator's `sql-exchange` workload runs
 /// too.
 fn protocols_at_least(sm: &Group0Sm, least: u16) -> bool {
-    let recorded = sm.nodes.values().filter(|n| n.state != NodeState::Removed).map(|n| {
-        sm.settings.get(&key(n.id)).map(|v| {
-            match RawDoc::from_bytes(v).ok().and_then(|d| d.get(PROTOCOL)) {
-                Some(teseladb_bson::RawValue::Int64(p)) => u16::try_from(p).unwrap_or(0),
-                Some(teseladb_bson::RawValue::Int32(p)) => u16::try_from(p).unwrap_or(0),
-                _ => 0,
-            }
-        })
-    });
+    let recorded = sm
+        .nodes
+        .values()
+        .filter(|n| n.state != NodeState::Removed)
+        .map(|n| recorded_protocol(sm, n.id));
     teseladb_sqlexec::gates::every_node_at_least(recorded, least)
+}
+
+/// The highest protocol `node` recorded: `None` without a record, 0 for a record without a protocol.
+fn recorded_protocol(sm: &Group0Sm, node: NodeId) -> Option<u16> {
+    sm.settings.get(&key(node)).map(|v| {
+        match RawDoc::from_bytes(v).ok().and_then(|d| d.get(PROTOCOL)) {
+            Some(teseladb_bson::RawValue::Int64(p)) => u16::try_from(p).unwrap_or(0),
+            Some(teseladb_bson::RawValue::Int32(p)) => u16::try_from(p).unwrap_or(0),
+            _ => 0,
+        }
+    })
+}
+
+/// The nodes other than `me` that embed for this node's leaders and coordinators (026 FR-083): not removed, tagged
+/// `workload=inference`, with protocol 11 recorded (a node of a build before does not read the frames `0x5F`), each
+/// with the `READY` models it serves; and the version and dimensions of every `READY` model.
+pub fn inference_view(sm: &Group0Sm, me: Option<NodeId>) -> crate::embed_remote::InferenceView {
+    let catalog = &sm.embedding_models;
+    let ready: Vec<&teseladb_meta::embedding_models::ModelEntry> = catalog
+        .models
+        .values()
+        .filter(|e| e.state == teseladb_meta::embedding_models::ModelState::Ready)
+        .collect();
+    let nodes = sm
+        .nodes
+        .values()
+        .filter(|n| n.state != NodeState::Removed && Some(n.id) != me)
+        .filter(|n| teseladb_meta::embedding_models::tagged_for_inference(&n.tags))
+        .filter(|n| {
+            recorded_protocol(sm, n.id)
+                .is_some_and(|p| p >= teseladb_io::peer::INFER_FRAMES_VERSION)
+        })
+        .map(|n| {
+            let serves = ready.iter().filter(|e| catalog.serves(n.id, &e.sha256)).map(|e| e.sha256);
+            (n.id, serves.collect())
+        })
+        .filter(|(_, serves): &(NodeId, std::collections::BTreeSet<[u8; 32]>)| !serves.is_empty())
+        .collect();
+    let models = ready.iter().map(|e| (e.sha256, (e.version, e.dimensions))).collect();
+    crate::embed_remote::InferenceView { nodes, models }
 }
 
 /// The highest feature compatibility version every node that is not removed runs, if one runs
@@ -462,7 +499,6 @@ mod tests {
     use super::*;
     use teseladb_meta::command::NodeAddrs;
     use teseladb_meta::group0::NodeInfo;
-    use teseladb_types::NodeId;
 
     fn with_nodes(states: &[(u64, NodeState, Option<&str>)]) -> Group0Sm {
         let mut sm = Group0Sm::default();
@@ -919,6 +955,55 @@ mod tests {
         assert!(builtins_to_register(&sm, &[builtin_entry(name, 3)]).is_empty(), "another file");
         sm.embedding_models.models.insert(binary[0].key(), binary[0].clone());
         assert!(builtins_to_register(&sm, &binary).is_empty(), "it is in the catalog");
+    }
+
+    /// 026 T320 (FR-083): a request goes only to another node tagged `workload=inference` that recorded protocol 11,
+    /// runs inference threads and has the `READY` model.
+    #[test]
+    fn requests_go_to_tagged_nodes_of_protocol_eleven_that_serve_the_model() {
+        use NodeState::Active;
+        use teseladb_meta::embedding_models::INFERENCE_TAG;
+        let name = teseladb_names::MODEL_STATIC_MULTILINGUAL_1;
+        let mut sm = with_nodes(&[
+            (1, Active, None),
+            (2, Active, None),
+            (3, Active, None),
+            (4, Active, None),
+        ]);
+        let entry = builtin_entry(name, 1);
+        sm.embedding_models.models.insert(entry.key(), entry.clone());
+        let tag = vec![(INFERENCE_TAG.0.to_owned(), INFERENCE_TAG.1.to_owned())];
+        let before = i64::from(teseladb_io::peer::INFER_FRAMES_VERSION) - 1;
+        let before = Document::new().with(PROTOCOL, Value::Int64(before)).to_bytes().unwrap();
+        for (id, tagged, record, threads) in [
+            (1, true, ours(), 2),
+            (2, true, ours(), 2),
+            (3, true, before, 2),
+            (4, false, ours(), 2),
+        ] {
+            let id = NodeId(id);
+            if tagged {
+                sm.nodes.get_mut(&id).unwrap().tags = tag.clone();
+            }
+            sm.settings.insert(key(id), record);
+            let mut i = inference(
+                &[listed(name, 1, true)],
+                crate::cli::EmbedOpts::default().model_memory_bytes,
+            );
+            i.inference_threads = threads;
+            sm.embedding_models.announce(id, i);
+        }
+        let view = inference_view(&sm, Some(NodeId(1)));
+        assert_eq!(view.nodes, vec![(NodeId(2), std::collections::BTreeSet::from([entry.sha256]))]);
+        assert_eq!(view.models.get(&entry.sha256), Some(&(entry.version, entry.dimensions)));
+        // Without inference threads node 2 serves nothing.
+        let mut i = inference(
+            &[listed(name, 1, true)],
+            crate::cli::EmbedOpts::default().model_memory_bytes,
+        );
+        i.inference_threads = 0;
+        sm.embedding_models.announce(NodeId(2), i);
+        assert!(inference_view(&sm, Some(NodeId(1))).nodes.is_empty());
     }
 
     #[test]

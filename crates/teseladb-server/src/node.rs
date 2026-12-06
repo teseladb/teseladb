@@ -1582,7 +1582,8 @@ impl Node {
         });
         // The built-in models' tables are paged in and locked before any port takes a client, and the copies of the
         // loaded models have their keeper (026 FR-014).
-        crate::embed_models::pin_builtin_tables(crate::embed_models::BUILTIN_TABLES);
+        crate::embed_models::pin_builtin_tables(&crate::embed_models::builtin_files());
+        crate::embed_models::hold_builtins();
         // The instructions of the CPU, the math kernels and the second-level cache are read once, at the start: the
         // models are prepared for them and every job of the graph executor gets the cache's size (026 FR-009).
         let cpu = crate::embed_prepare::node_machine();

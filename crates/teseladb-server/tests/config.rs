@@ -378,6 +378,39 @@ fn the_announced_model_memory_follows_the_option() {
     assert_eq!(free("start"), teseladb_server::cli::EmbedOpts::default().model_memory_bytes);
 }
 
+/// `teseladb start` carries the default model (026 FR-012, FR-013, FR-014): the node announces every row of the
+/// closed list, the default model's as built-in with the version and SHA-256 of the file in the binary and the others
+/// as loadable, and gives Group 0's leader the default model's entry, `READY` and built-in, to register once every node
+/// announces it. The process holds the file's static model, which a query finds by the file's SHA-256.
+#[test]
+fn the_node_carries_and_announces_the_default_model() {
+    use teseladb_embed::builtin_list::CLOSED_LIST;
+    use teseladb_meta::embedding_models::{ModelSource, ModelState};
+    let o = with_file("start", "").unwrap();
+    let cfg = teseladb_server::node_config(&o);
+    let listed = &cfg.inference.listed;
+    assert_eq!(listed.len(), CLOSED_LIST.len(), "every row of the closed list");
+    for (row, closed) in listed.iter().zip(CLOSED_LIST) {
+        assert_eq!(
+            (row.name.as_str(), row.version, row.sha256),
+            (closed.name, closed.version, closed.sha256)
+        );
+        let default = row.name == teseladb_names::MODEL_STATIC_MULTILINGUAL_1;
+        assert_eq!(row.builtin, default, "{}: built-in only for the default model", row.name);
+    }
+    let [entry] = cfg.builtin_models.as_slice() else {
+        panic!("one built-in model: {:?}", cfg.builtin_models)
+    };
+    assert_eq!(entry.name, teseladb_names::MODEL_STATIC_MULTILINGUAL_1);
+    assert_eq!((entry.source, entry.state), (ModelSource::Builtin, ModelState::Ready));
+    let file = teseladb_embed_default::default_model();
+    assert_eq!(entry.sha256, file[file.len() - 32..], "the SHA-256 the file ends with");
+    teseladb_server::embed_models::hold_builtins();
+    let held = teseladb_server::embed_models::static_model(&entry.sha256)
+        .expect("the built-in static model");
+    assert_eq!(held.bytes().as_ptr(), file.as_ptr(), "read in place, in the binary's pages");
+}
+
 /// Each limit is a usage error that names the option, its value and its range; the edges pass.
 #[test]
 fn the_embedding_options_out_of_their_limits_are_usage_errors() {

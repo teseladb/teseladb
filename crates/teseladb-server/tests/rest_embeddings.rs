@@ -180,10 +180,7 @@ fn sql_vector(c: &mut Client, model: &str, text: &str, mode: &str) -> Vec<f64> {
     // A BSON vector of float32 (subtype 9): its kind, its padding, then the little-endian floats.
     let Some(Value::Binary { subtype: 9, bytes }) = row.get("v") else { panic!("{row:?}") };
     assert_eq!(bytes[0], 0x27, "a vector of float32: {row:?}");
-    bytes[2..]
-        .chunks_exact(4)
-        .map(|b| f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
-        .collect()
+    bytes[2..].as_chunks::<4>().0.iter().map(|b| f64::from(f32::from_le_bytes(*b))).collect()
 }
 
 /// `code` of a problem.

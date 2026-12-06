@@ -479,6 +479,7 @@ dependencies = [
  "teseladb-columns",
  "teseladb-crypto",
  "teseladb-embed",
+ "teseladb-embed-default",
  "teseladb-exec",
  "teseladb-hash",
  "teseladb-hlc",
@@ -737,6 +738,9 @@ name = "teseladb-upgrade"
 version = "0.1.0"
 dependencies = [
  "teseladb-bson",
+ "teseladb-embed",
+ "teseladb-infer",
+ "teseladb-infer-ops",
 ]
 
 [[package]]

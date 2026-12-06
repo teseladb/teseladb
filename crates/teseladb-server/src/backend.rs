@@ -2628,7 +2628,14 @@ impl Backend for ServerBackend {
                 crate::embed_provider::query(keys, p, text)
             })?
         } else {
-            crate::embed_query::embed(ask, || self.embed_models().map(|v| v.models), admit)?
+            // A model of level 2 waits for the inference threads within the operation's deadline (FR-085).
+            let deadline = self.max_until.unwrap_or_else(|| Instant::now() + self.deadline);
+            crate::embed_query::embed_until(
+                ask,
+                || self.embed_models().map(|v| v.models),
+                admit,
+                deadline,
+            )?
         };
         if rate > 0 && !embedded.cache_hit {
             let tokens = crate::embed_query::tokens_of(ask);
@@ -3268,7 +3275,8 @@ impl Backend for ServerBackend {
             Box::new(account),
             caller,
             Box::new(providers),
-        );
+        )
+        .with_deadline(max_until);
         Some(Box::new(crate::sql_rerank::NodeReranking::new(
             Box::new(embedder),
             Box::new(move || {
