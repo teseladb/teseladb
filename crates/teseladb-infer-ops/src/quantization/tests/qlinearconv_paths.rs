@@ -412,6 +412,8 @@ fn a_run_split_over_threads_gives_the_values_of_one_thread() {
     ] {
         let (one, got_path, tasks) = conv.run_on(true, 1);
         assert_eq!(got_path, path);
+        assert_eq!(tasks, 0, "{path:?}: one thread runs on the calling thread");
+        let (_, _, tasks) = conv.run_on(true, 2);
         assert!(tasks > conv.x_dims[0], "{path:?}: {tasks} tasks");
         assert_close(&one, &conv.reference(), 0, "one thread");
         for &threads in THREAD_COUNTS {
@@ -426,6 +428,8 @@ fn a_run_split_over_threads_gives_the_values_of_one_thread() {
         I8Conv::new([2, 8, 60, 60], [6, 8, 1, 1], 1, 0),
     ] {
         let (one, path, tasks) = conv.run(true, true, 1);
+        assert_eq!(tasks, 0, "{path:?}: one thread runs on the calling thread");
+        let (_, _, tasks) = conv.run(true, true, 2);
         assert!(tasks > conv.x_dims[0], "{path:?}: {tasks} tasks");
         for &threads in THREAD_COUNTS {
             let (got, _, _) = conv.run(true, true, threads);

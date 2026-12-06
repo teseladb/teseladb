@@ -100,6 +100,50 @@ fn batch_split_along_columns_matches_the_whole_products() {
 }
 
 #[test]
+fn shares_of_columns_write_c_in_place_with_its_leading_dimension() {
+    // 2 × 40 by 65,536 asks for 3 shares of columns (16, 16, 8); `C` has 4 more columns per row than the product,
+    // which no share may touch. Every kernel of the CPU gives the same bits split as whole, at 1 and 8 threads.
+    let (m, n, k, ldc) = (2, 40, 65_536 / 40 + 1, 44);
+    let a = values::<f32>(m * k, 1);
+    let b = values::<f32>(k * n, 2);
+    let c0 = values::<f32>(m * ldc, 3);
+    for kernel in FloatKernel::available() {
+        for beta in [0.0, 0.5] {
+            let g = Gemm {
+                trans_a: Transpose::No,
+                trans_b: Transpose::No,
+                m,
+                n,
+                k,
+                alpha: 1.0,
+                a: &a,
+                lda: k,
+                b: &b,
+                ldb: n,
+                beta,
+            };
+            let mut whole = c0.clone();
+            g.run(kernel, &mut whole, ldc).expect("a valid product");
+            for threads in [1, 8] {
+                let pool = Counting::new(threads);
+                let mut split = c0.clone();
+                gemm_batch(&pool, kernel, &[g], vec![&mut split[..]], ldc).expect("a valid batch");
+                assert_eq!(pool.tasks.get(), if threads == 1 { 0 } else { 3 }, "{}", kernel.name());
+                assert_eq!(
+                    whole.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    split.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "{} beta {beta} threads {threads}",
+                    kernel.name()
+                );
+                for row in 0..m {
+                    assert_eq!(split[row * ldc + n..][..ldc - n], c0[row * ldc + n..][..ldc - n]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn packed_batch_matches_the_whole_products() {
     for (m, n, k) in [(64, 64, 16), (2, 100, 1024)] {
         let a = values::<f32>(m * k, 1);

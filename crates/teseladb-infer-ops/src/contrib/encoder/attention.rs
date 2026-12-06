@@ -83,7 +83,7 @@ impl Attention {
         let qkv_hidden_size = 2 * params.hidden_size + params.v_hidden_size;
         let head_sizes = [params.head_size, params.head_size, params.v_head_size];
         // `bert/attention.cc:253-262`: one `TryParallelFor` over the 3·B·N projections, Q, K and V of each head in turn,
-        // each costing S·H·D_in; each projection goes to a buffer of its own, scattered into Q, K and V after.
+        // each costing S·H·D_in; each projection writes its head of Q, K or V in place.
         let units = 3 * b * n;
         let unit_len = |i: usize| s * head_sizes[i % 3];
         let cost = TensorOpCost::cycles(s as f64 * params.head_size as f64 * d_in as f64);
@@ -126,37 +126,35 @@ impl Attention {
             }
             .map_err(math_error)
         };
-        let mut projections = vec![0.0f32; (0..units).map(unit_len).sum()];
-        let mut rest = projections.as_mut_slice();
-        let tasks: Vec<_> = ranges
-            .into_iter()
-            .map(|range| {
-                let len = range.clone().map(unit_len).sum();
-                let (block, tail) = std::mem::take(&mut rest).split_at_mut(len);
-                rest = tail;
-                move || {
-                    let mut block = &mut *block;
-                    for i in range.clone() {
-                        let (dest, tail) = std::mem::take(&mut block).split_at_mut(unit_len(i));
-                        block = tail;
-                        project(i, dest)?;
-                    }
-                    Ok::<(), KernelError>(())
-                }
-            })
-            .collect();
-        try_simple_parallel(ctx.parallel(), tasks)?;
         let mut buffers = [
             vec![0.0f32; b * n * s * head_sizes[0]],
             vec![0.0f32; b * n * s * head_sizes[1]],
             vec![0.0f32; b * n * s * head_sizes[2]],
         ];
-        let mut offset = 0;
-        for i in 0..units {
-            let len = unit_len(i);
-            buffers[i % 3][(i / 3) * len..(i / 3 + 1) * len]
-                .copy_from_slice(&projections[offset..offset + len]);
-            offset += len;
+        if s > 0 {
+            // Unit `i` writes its head of Q, K or V in place, as the original's projections write theirs.
+            let [q, k, v] = &mut buffers;
+            let mut heads =
+                [q.chunks_mut(unit_len(0)), k.chunks_mut(unit_len(1)), v.chunks_mut(unit_len(2))];
+            let mut dests: Vec<&mut [f32]> =
+                (0..units).filter_map(|i| heads[i % 3].next()).collect();
+            let tasks: Vec<_> = ranges
+                .into_iter()
+                .rev()
+                .map(|range| {
+                    let mut block = dests.split_off(range.start);
+                    move || {
+                        for (i, dest) in range.clone().zip(block.iter_mut()) {
+                            project(i, dest)?;
+                        }
+                        Ok::<(), KernelError>(())
+                    }
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            try_simple_parallel(ctx.parallel(), tasks)?;
         }
         let [q, k, v] = buffers;
         Ok(Projections { q, k, v })

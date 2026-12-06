@@ -11,6 +11,7 @@ use std::borrow::Cow;
 
 use teseladb_infer::exec::{KernelContext, KernelError, KernelInfo, OpKernel};
 use teseladb_infer::tensor::{DataType, Tensor, TensorShape};
+use teseladb_infer_math::parallel::CallingThread;
 use teseladb_infer_math::platform::FloatKernel;
 use teseladb_infer_math::qgemm::{OutputScale, scale_bias_output};
 
@@ -18,7 +19,7 @@ use super::common::{first, invalid, is_scalar_or_1_element_vector, quant_error};
 use crate::math::binary::broadcast::Layout;
 use crate::math::linalg::matmul_helper::MatMulComputeHelper;
 use crate::quantization::common::{bytes, is_b_quant_param_supported, quant_param_offsets};
-use crate::quantization::matmul_integer::{Batch, MatMulIntegerBase, gemm};
+use crate::quantization::matmul_integer::{Batch, MatMulIntegerBase, gemm_batch};
 use crate::quantization::qmath::{get_quantization_parameter, par_quantize_linear_std};
 
 /// A of the product: its bytes, shape, scale, zero point and sign.
@@ -85,13 +86,14 @@ fn compute_common(
             b: helper.right_offsets()[i],
             b_zero_point: zp_offsets[i],
         };
-        gemm(
+        gemm_batch(
             base,
+            &CallingThread,
             (m, n, k),
             (a.data, a.signed, a.zero_point),
             (b_data.as_deref(), b_signed),
             (&b_zero_points, per_column),
-            &at,
+            std::slice::from_ref(&at),
             &mut c,
         )?;
         let scale = if scale_per_column {

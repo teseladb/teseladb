@@ -16,7 +16,7 @@ use super::common::{invalid, is_scalar_or_1_element_vector, quant_error};
 use crate::math::linalg::gemm::{GemmHelper, broadcast_bias};
 use crate::quantization::common::bytes;
 use crate::quantization::matmul_integer::{
-    Batch, MatMulIntegerBase, gemm, transpose_bytes as transpose,
+    Batch, MatMulIntegerBase, gemm_batch, transpose_bytes as transpose,
 };
 
 const IN_A: usize = 0;
@@ -146,13 +146,15 @@ impl OpKernel for QGemm {
         let mut sums = vec![0i32; m * n];
         let at = Batch { a: 0, b: 0, b_zero_point: 0 };
         if m > 0 && n > 0 {
-            gemm(
+            // `quant_gemm.cc`: `MlasGemm` with the operator's pool.
+            gemm_batch(
                 &self.base,
+                ctx.parallel(),
                 (m, n, k),
                 (&a_data, a_signed, a_zp),
                 (b_data.as_deref(), b_signed),
                 (&b_zp, per_column_zp),
-                &at,
+                std::slice::from_ref(&at),
                 &mut sums,
             )?;
         }

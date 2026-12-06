@@ -7,13 +7,14 @@
 //! shares that are a multiple of 16 columns (8 for `f64`), never more shares than such blocks; otherwise along `M`,
 //! never more shares than rows. Each share is a task of the pool.
 //!
-//! A share of rows writes its stretch of `C` directly. A share of columns is not contiguous in `C`: it computes into a
-//! buffer of its own, filled first from `C` when `beta` reads it, and the buffer is copied into `C` once every task
-//! is done.
+//! Every share writes its rows and columns of `C` in place, as the original's threads do through `C` and its leading
+//! dimension: a share of columns is not contiguous in `C`, so each task gets its region of `C`
+//! ([`crate::inplace::split_regions`]).
 
 use std::ops::Range;
 
-use super::{Element, Gemm, GemmError, PackedGemm, Transpose, check};
+use super::{Element, Gemm, GemmError, PackedGemm, Transpose};
+use crate::inplace::{Region, StridedMut, split_regions};
 use crate::parallel::{Parallel, maximum_thread_count, partition_work, try_simple_parallel};
 use crate::platform::FloatKernel;
 
@@ -69,17 +70,14 @@ pub fn batch_split<T: Element>(
 trait Product<T>: Sync {
     fn shape(&self) -> (usize, usize, usize);
     fn check(&self, c: &[T], ldc: usize) -> Result<(), GemmError>;
-    /// Rows `rows` and columns `columns` of the product into `C`, whose first element is that of the share.
+    /// Rows `rows` and columns `columns` of the product into the region `c` of `C`, which holds them.
     fn run_share(
         &self,
         kernel: FloatKernel,
         rows: Range<usize>,
         columns: Range<usize>,
-        c: &mut [T],
-        ldc: usize,
+        c: StridedMut<'_, T>,
     ) -> Result<(), GemmError>;
-    /// Whether the share reads `C` before it writes it.
-    fn reads_c(&self) -> bool;
 }
 
 /// The first element of row `row` of a stored `op(X)` with leading dimension `ld`.
@@ -104,8 +102,7 @@ impl<T: Element + Sync> Product<T> for Gemm<'_, T> {
         kernel: FloatKernel,
         rows: Range<usize>,
         columns: Range<usize>,
-        c: &mut [T],
-        ldc: usize,
+        c: StridedMut<'_, T>,
     ) -> Result<(), GemmError> {
         let b_first = match self.trans_b {
             Transpose::No => columns.start,
@@ -118,11 +115,7 @@ impl<T: Element + Sync> Product<T> for Gemm<'_, T> {
             b: &self.b[b_first..],
             ..*self
         };
-        share.run(kernel, c, ldc)
-    }
-
-    fn reads_c(&self) -> bool {
-        self.beta != T::from(0.0)
+        share.run_strided(kernel, c)
     }
 }
 
@@ -140,29 +133,20 @@ impl Product<f32> for PackedGemm<'_> {
         kernel: FloatKernel,
         rows: Range<usize>,
         columns: Range<usize>,
-        c: &mut [f32],
-        ldc: usize,
+        c: StridedMut<'_, f32>,
     ) -> Result<(), GemmError> {
         let share = PackedGemm {
             m: rows.len(),
             a: &self.a[row_offset(self.trans_a, rows.start, self.lda)..],
             ..*self
         };
-        check(c, Transpose::No, (rows.len(), columns.len()), ldc, GemmError::ShortC)?;
-        share.run_columns(kernel, c, ldc, columns);
+        share.check_operands()?;
+        if c.rows() < rows.len() || c.cols() < columns.len() {
+            return Err(GemmError::ShortC);
+        }
+        share.run_columns(kernel, c, columns);
         Ok(())
     }
-
-    fn reads_c(&self) -> bool {
-        self.beta != 0.0
-    }
-}
-
-/// A share of columns of one product: its rows and columns, and the buffer it computes into.
-struct ColumnShare<T> {
-    product: usize,
-    columns: Range<usize>,
-    buffer: Vec<T>,
 }
 
 /// Runs the batch: product `i` into `outputs[i]`, with leading dimension `ldc`.
@@ -170,7 +154,7 @@ fn run_batch<T: Element + Send + Sync, P: Product<T>>(
     parallel: &dyn Parallel,
     kernel: FloatKernel,
     products: &[P],
-    mut outputs: Vec<&mut [T]>,
+    outputs: Vec<&mut [T]>,
     ldc: usize,
 ) -> Result<(), GemmError> {
     let Some(first) = products.first() else {
@@ -187,56 +171,48 @@ fn run_batch<T: Element + Send + Sync, P: Product<T>>(
         return Ok(());
     }
     let split = batch_split::<T>((m, n, k), products.len(), maximum_thread_count(parallel));
-    if split.count_n == 1 {
-        let mut tasks = Vec::with_capacity(split.tasks(products.len()));
-        for (product, c) in products.iter().zip(outputs.iter_mut()) {
-            let mut rest: &mut [T] = c;
-            for share in 0..split.count_m {
-                let rows = partition_work(share, split.count_m, m);
-                let len = if share + 1 == split.count_m { rest.len() } else { rows.len() * ldc };
-                let (stretch, tail) = std::mem::take(&mut rest).split_at_mut(len);
-                rest = tail;
-                tasks.push(move || product.run_share(kernel, rows.clone(), 0..n, stretch, ldc));
-            }
-        }
-        return try_simple_parallel(parallel, tasks);
-    }
-    let blocked_n = n.div_ceil(T::THREAD_ALIGN_N);
-    let mut shares: Vec<ColumnShare<T>> = Vec::with_capacity(split.tasks(products.len()));
-    for (index, c) in outputs.iter().enumerate() {
-        for share in 0..split.count_n {
-            let blocks = partition_work(share, split.count_n, blocked_n);
-            let start = (blocks.start * T::THREAD_ALIGN_N).min(n);
-            let columns = start..(blocks.end * T::THREAD_ALIGN_N).min(n);
-            let mut buffer = vec![T::default(); m * columns.len()];
-            if products[index].reads_c() {
-                for (row, out) in buffer.chunks_exact_mut(columns.len()).enumerate() {
-                    out.copy_from_slice(&c[row * ldc + columns.start..row * ldc + columns.end]);
-                }
-            }
-            shares.push(ColumnShare { product: index, columns, buffer });
-        }
-    }
-    let tasks: Vec<_> = shares
-        .iter_mut()
-        .map(|share| {
-            let product = &products[share.product];
-            move || {
-                let width = share.columns.len();
-                product.run_share(kernel, 0..m, share.columns.clone(), &mut share.buffer, width)
-            }
+    let shares = shares::<T>(split, m, n);
+    let regions: Vec<Region> = shares
+        .iter()
+        .map(|(rows, columns)| Region {
+            offset: rows.start * ldc + columns.start,
+            rows: rows.len(),
+            cols: columns.len(),
+            ld: ldc,
         })
         .collect();
-    try_simple_parallel(parallel, tasks)?;
-    for share in &shares {
-        let c = &mut outputs[share.product];
-        let width = share.columns.len();
-        for (row, values) in share.buffer.chunks_exact(width).enumerate() {
-            c[row * ldc + share.columns.start..row * ldc + share.columns.end]
-                .copy_from_slice(values);
+    let mut tasks = Vec::with_capacity(split.tasks(products.len()));
+    for (product, c) in products.iter().zip(outputs) {
+        // The shares were checked against `C` with the product; a refusal here is a defect of this module.
+        let views = split_regions(c, &regions).map_err(|_| GemmError::ShortC)?;
+        for ((rows, columns), view) in shares.iter().zip(views) {
+            let (rows, columns) = (rows.clone(), columns.clone());
+            let mut view = Some(view);
+            tasks.push(move || match view.take() {
+                Some(view) => product.run_share(kernel, rows.clone(), columns.clone(), view),
+                None => Ok(()),
+            });
         }
     }
-    Ok(())
+    try_simple_parallel(parallel, tasks)
+}
+
+/// The rows and columns of each share of one product of `m × n`: shares of rows, or of columns a multiple of
+/// `THREAD_ALIGN_N` (`MlasGemmBatch`).
+fn shares<T: Element>(split: BatchSplit, m: usize, n: usize) -> Vec<(Range<usize>, Range<usize>)> {
+    if split.count_n == 1 {
+        return (0..split.count_m)
+            .map(|share| (partition_work(share, split.count_m, m), 0..n))
+            .collect();
+    }
+    let blocked_n = n.div_ceil(T::THREAD_ALIGN_N);
+    (0..split.count_n)
+        .map(|share| {
+            let blocks = partition_work(share, split.count_n, blocked_n);
+            let start = (blocks.start * T::THREAD_ALIGN_N).min(n);
+            (0..m, start..(blocks.end * T::THREAD_ALIGN_N).min(n))
+        })
+        .collect()
 }
 
 /// Runs a batch of products of one shape, product `i` into `outputs[i]` with leading dimension `ldc`, split over the

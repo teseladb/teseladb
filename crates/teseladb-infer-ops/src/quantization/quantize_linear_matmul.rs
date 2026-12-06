@@ -19,7 +19,7 @@ use super::common::{
     bytes, def, first_byte, invalid, is_b_quant_param_supported, is_scalar_or_1_element_vector,
     quant_param_offsets,
 };
-use super::matmul_integer::{Batch, MatMulIntegerBase, gemm};
+use super::matmul_integer::{Batch, MatMulIntegerBase, gemm_batch};
 use crate::math::linalg::matmul_helper::MatMulComputeHelper;
 
 const IN_A: usize = 0;
@@ -140,25 +140,30 @@ impl OpKernel for QLinearMatMul {
         let zero_point_a = first_byte(a_offset)?;
         let b_zero_points: Cow<'_, [u8]> = bytes(b_offset)?;
         let per_column = !is_scalar_or_1_element_vector(b_offset);
+        let parallel = ctx.parallel();
         let y = ctx.required_output(0, helper.output_shape()?)?;
         if y.is_empty() {
             return Ok(());
         }
         let (m, n) = (helper.m(), helper.n());
         let mut sums = vec![0i32; m * n * helper.output_offsets().len()];
-        for i in 0..helper.output_offsets().len() {
-            let at =
-                Batch { a: helper.left_offsets()[i], b: right[i], b_zero_point: zp_offsets[i] };
-            gemm(
-                &self.base,
-                (m, n, k),
-                (&a_bytes, a_signed, zero_point_a),
-                (b_data.as_deref(), b_signed),
-                (&b_zero_points, per_column),
-                &at,
-                &mut sums[i * m * n..],
-            )?;
-        }
+        let batch: Vec<Batch> = (0..helper.output_offsets().len())
+            .map(|i| Batch {
+                a: helper.left_offsets()[i],
+                b: right[i],
+                b_zero_point: zp_offsets[i],
+            })
+            .collect();
+        gemm_batch(
+            &self.base,
+            parallel,
+            (m, n, k),
+            (&a_bytes, a_signed, zero_point_a),
+            (b_data.as_deref(), b_signed),
+            (&b_zero_points, per_column),
+            &batch,
+            &mut sums,
+        )?;
         let params = (&output_scales[..], &scale_offsets[..], output_offset);
         let offsets = helper.output_offsets();
         match y.dtype() {

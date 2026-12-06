@@ -219,8 +219,9 @@ pub fn try_parallel_for<T: Send>(
 
 /// Runs `f` once per item of `items`, item `i` as task `i` with its index (the original's `TrySimpleParallelFor`,
 /// which schedules each index as a block of its own): the tasks go to the job's [`Parallel`], which runs them at once
-/// on its threads or in turn on one, and a single item runs on the calling thread. Every item runs whatever the others
-/// give.
+/// on its threads. A single item, or a job of one thread (the original has no pool then: `CreateThreadPool` gives none
+/// for one thread, `thread_utils.cc:126-128`), runs every item on the calling thread in order. Every item runs
+/// whatever the others give.
 ///
 /// # Errors
 ///
@@ -230,8 +231,10 @@ pub fn try_simple_parallel_for<C: Send, E: Send>(
     items: Vec<C>,
     f: &(dyn Fn(usize, C) -> Result<(), E> + Sync),
 ) -> Result<(), E> {
-    if items.len() <= 1 {
-        return items.into_iter().enumerate().try_for_each(|(i, item)| f(i, item));
+    if items.len() <= 1 || !should_parallelize(parallel) {
+        let results: Vec<Result<(), E>> =
+            items.into_iter().enumerate().map(|(i, item)| f(i, item)).collect();
+        return results.into_iter().collect();
     }
     let mut slots: Vec<(Option<C>, Result<(), E>)> =
         items.into_iter().map(|item| (Some(item), Ok(()))).collect();
