@@ -283,21 +283,19 @@ pub(crate) fn build_kernels<'g>(
     Ok(GraphKernels { kernels, subgraphs })
 }
 
-/// The constants of `model` once adjusted to `cpu` (every candidate weight converted when `every_candidate`), with
-/// their uses.
+/// The constants of `model` once adjusted to a CPU that turns the `i8` weights that saturate into `u8` (`converts`)
+/// or not, with their uses.
 pub(crate) fn adjusted_constants<'w>(
     model: &mut Model,
     weights: &'w [Weight<'w>],
-    cpu: CpuTarget,
-    every_candidate: bool,
+    converts: bool,
 ) -> Result<Constants<'w>, PrepareError> {
     let weight_error = |(index, error)| PrepareError::Weight { index, error };
     // The copies are as large as the weights of the file they replace, which the load check bounded; the bound of the
     // model is checked on the whole once the kernels packed.
     let mut memory = JobMemory::new(usize::MAX);
-    let added =
-        turn_i8_weights_into_u8(&mut model.graph, weights, cpu, every_candidate, &mut memory)
-            .map_err(weight_error)?;
+    let added = turn_i8_weights_into_u8(&mut model.graph, weights, converts, &mut memory)
+        .map_err(weight_error)?;
     Constants::new(weights, added, &model.graph, memory).map_err(weight_error)
 }
 
@@ -316,7 +314,7 @@ pub fn prepare<'w>(
     cpu: CpuTarget,
     bound: usize,
 ) -> Result<PreparedModel<'w>, PrepareError> {
-    let mut constants = adjusted_constants(&mut model, weights, cpu, false)?;
+    let mut constants = adjusted_constants(&mut model, weights, cpu.converts_i8_weights())?;
     let mut kernels = build_kernels(&mut Vec::new(), &model.graph, &constants, registry, cpu)?;
     constants.pack(&mut Vec::new(), &model.graph, &mut kernels, PackPass::Pack)?;
     let needed = constants.kept_bytes().saturating_add(kernels.packed_bytes());

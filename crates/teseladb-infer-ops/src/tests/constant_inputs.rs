@@ -1,12 +1,14 @@
 //! A prepared model gives each kernel the constants its node reads when it builds it (026 FR-121), as the original's
 //! session state hands its kernels the constant initializers: QLinearConv packs its filters for the route its constant
 //! zero points and bias allow, within the import bound, and Div checks a constant divisor at creation, a divisor of 0
-//! failing the preparation.
+//! failing the preparation. The bound turns `i8` filters into `u8` only as the preparation does on x86_64 without VNNI:
+//! a convolution of `i8` activations keeps a kernel and a bound.
 
 use std::borrow::Cow;
 
 use teseladb_infer::exec::kernel::{KernelContext, KernelOutput, OpKernel, Sequential};
 use teseladb_infer::model::{Graph, Initializer, Model, Node, Opset, Value, ValueType, Weight};
+use teseladb_infer::plan::cpu_adjust::CpuTarget;
 use teseladb_infer::plan::memory_bound::memory_bound;
 use teseladb_infer::plan::prepare::{PrepareError, prepare};
 use teseladb_infer::tensor::{DataType, Element, JobMemory, Tensor, TensorShape};
@@ -15,6 +17,8 @@ use crate::cpu::detected_cpu;
 
 /// The standard opset of the test models.
 const OPSET: i64 = 17;
+/// The name of the portable kernels in both families.
+const PORTABLE: &str = "scalar";
 
 fn value(name: &str, dtype: DataType) -> Value {
     Value { name: name.to_string(), ty: Some(ValueType { dtype, shape: None }) }
@@ -87,36 +91,56 @@ fn conv_weight<T: Element>(
     (weight, tensor)
 }
 
-/// A zero point of the `u8` activations.
-fn activation_zero_point(name: &str) -> (Weight<'static>, Tensor<'static>) {
-    conv_weight(name, DataType::U8, &[], vec![128u8], vec![128])
+/// A zero point of the activations of `dtype`, `u8` or `i8`.
+fn activation_zero_point(name: &str, dtype: DataType) -> (Weight<'static>, Tensor<'static>) {
+    if dtype == DataType::I8 {
+        conv_weight(name, DataType::I8, &[], vec![0i8], vec![0])
+    } else {
+        conv_weight(name, DataType::U8, &[], vec![128u8], vec![128])
+    }
 }
 
-/// `y = QLinearConv(x)` of `u8` activations with symmetric `i8` filters of values within 7 bits (no CPU turns them
-/// into `u8`): every input but `x` is a weight. The tensors of the weights in memory come with it.
+/// Filters of values within 7 bits, which no CPU turns into `u8`.
+fn narrow_filters() -> Vec<i8> {
+    (0..CONV_M * CONV_C * CONV_K * CONV_K).map(|i| (i % 7) as i8 - 3).collect()
+}
+
+/// Filters with values outside 7 bits, which x86_64 without VNNI turns into `u8`.
+fn wide_filters() -> Vec<i8> {
+    (0..CONV_M * CONV_C * CONV_K * CONV_K).map(|i| ((i % 201) as i16 - 100) as i8).collect()
+}
+
+/// `y = QLinearConv(x)` of `u8` activations with symmetric `i8` filters of values within 7 bits.
 fn convolution() -> (Model, Vec<Weight<'static>>, Vec<Tensor<'static>>) {
+    convolution_of(DataType::U8, narrow_filters())
+}
+
+/// `y = QLinearConv(x)` of activations of `activation` (`u8` or `i8`) with symmetric `i8` `filters`: every input but
+/// `x` is a weight. The tensors of the weights in memory come with it.
+fn convolution_of(
+    activation: DataType,
+    filters: Vec<i8>,
+) -> (Model, Vec<Weight<'static>>, Vec<Tensor<'static>>) {
     let f32_of = |v: f32| v.to_le_bytes().to_vec();
-    let filters: Vec<i8> =
-        (0..CONV_M * CONV_C * CONV_K * CONV_K).map(|i| (i % 7) as i8 - 3).collect();
     let filter_bytes = filters.iter().map(|v| v.to_le_bytes()[0]).collect();
     let bias: Vec<i32> = (0..CONV_M).map(|i| i as i32 * 10 - 15).collect();
     let bias_bytes = bias.iter().flat_map(|v| v.to_le_bytes()).collect();
     let (weights, tensors): (Vec<_>, Vec<_>) = [
         conv_weight("x_scale", DataType::F32, &[], vec![0.05f32], f32_of(0.05)),
-        activation_zero_point("x_zp"),
+        activation_zero_point("x_zp", activation),
         conv_weight("w", DataType::I8, &[CONV_M, CONV_C, CONV_K, CONV_K], filters, filter_bytes),
         conv_weight("w_scale", DataType::F32, &[], vec![0.02f32], f32_of(0.02)),
         conv_weight("w_zp", DataType::I8, &[], vec![0i8], vec![0]),
         conv_weight("y_scale", DataType::F32, &[], vec![0.1f32], f32_of(0.1)),
-        activation_zero_point("y_zp"),
+        activation_zero_point("y_zp", activation),
         conv_weight("bias", DataType::I32, &[CONV_M], bias, bias_bytes),
     ]
     .into_iter()
     .unzip();
     let names = ["x_scale", "x_zp", "w", "w_scale", "w_zp", "y_scale", "y_zp", "bias"];
-    let mut values = vec![value("x", DataType::U8)];
+    let mut values = vec![value("x", activation)];
     values.extend(names.iter().zip(&weights).map(|(n, w)| value(n, w.dtype)));
-    values.push(value("y", DataType::U8));
+    values.push(value("y", activation));
     let graph = Graph {
         name: "convolution".into(),
         values,
@@ -158,6 +182,65 @@ fn a_prepared_convolution_takes_the_route_its_constant_zero_points_and_bias_allo
         "the route of the kernel built with its constants on {}",
         cpu.quant_kernel()
     );
+}
+
+/// QLinearConv's input of the zero point of its filters.
+const CONV_W_ZP_INPUT: usize = 5;
+
+/// The element type and the name of input `input` of the only node of `model`.
+fn input_of(model: &Model, input: usize) -> (Option<DataType>, String) {
+    let graph = &model.graph;
+    let value = graph.nodes[0].inputs[input].and_then(|v| graph.value(v)).expect("the input");
+    (value.ty.as_ref().map(|t| t.dtype), value.name.clone())
+}
+
+#[test]
+fn a_convolution_of_i8_activations_is_accepted_by_the_bound_and_prepared_within_it() {
+    let registry = crate::cpu_kernels().expect("the kernels");
+    let (model, weights, _) = convolution_of(DataType::I8, narrow_filters());
+    let bound = memory_bound(&model, &weights, &registry).expect("a bound of the i8 convolution");
+    let p = prepare(model, &weights, &registry, detected_cpu(), usize::MAX).expect("prepared");
+    assert_eq!(input_of(p.model(), CONV_W_INPUT).0, Some(DataType::I8), "the filters stay i8");
+    assert!(p.memory_bytes() <= bound, "{} bytes over the bound of {bound}", p.memory_bytes());
+    // Filters outside 7 bits would turn into u8 on x86_64 without VNNI, where no kernel of i8 activations reads them,
+    // as in the original; the other CPUs prepare the model, and the bound covers them.
+    let (model, weights, _) = convolution_of(DataType::I8, wide_filters());
+    memory_bound(&model, &weights, &registry).expect("a bound of the wide filters");
+}
+
+#[test]
+fn a_convolution_of_u8_activations_turns_its_wide_filters_into_u8_where_the_products_saturate() {
+    let registry = crate::cpu_kernels().expect("the kernels");
+    let (model, weights, _) = convolution_of(DataType::U8, wide_filters());
+    let bound = memory_bound(&model, &weights, &registry).expect("a bound");
+    // x86_64 without VNNI, on the portable kernels: only there do the sums of products saturate.
+    let saturating = CpuTarget::new(PORTABLE, PORTABLE, true);
+    for cpu in [CpuTarget::portable(), saturating, detected_cpu()] {
+        let p = prepare(model.clone(), &weights, &registry, cpu, usize::MAX).expect("prepared");
+        let (filters, filters_name) = input_of(p.model(), CONV_W_INPUT);
+        let (zero_point, zero_point_name) = input_of(p.model(), CONV_W_ZP_INPUT);
+        if cpu.converts_i8_weights() {
+            assert_eq!((filters, filters_name.as_str()), (Some(DataType::U8), "w_s8_2_u8"));
+            assert_eq!(
+                (zero_point, zero_point_name.as_str()),
+                (Some(DataType::U8), "w_zp_s8_2_u8")
+            );
+            let tensor = p.constant(p.model().graph.nodes[0].inputs[CONV_W_ZP_INPUT].expect("zp"));
+            let zp =
+                tensor.expect("the zero point is read at each run").to_vec::<u8>().expect("u8");
+            assert_eq!(zp, vec![128], "the zero point of 0 gets its top bit flipped");
+        } else {
+            assert_eq!((filters, filters_name.as_str()), (Some(DataType::I8), "w"));
+            assert_eq!((zero_point, zero_point_name.as_str()), (Some(DataType::I8), "w_zp"));
+        }
+        assert!(
+            p.memory_bytes() <= bound,
+            "{} bytes on {}/{} over the bound of {bound}",
+            p.memory_bytes(),
+            cpu.quant_kernel(),
+            cpu.converts_i8_weights()
+        );
+    }
 }
 
 /// The output of `kernel` for an input of every value, the weights of the graph and `bias` in place of its own.

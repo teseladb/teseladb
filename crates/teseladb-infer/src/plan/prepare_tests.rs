@@ -9,7 +9,7 @@
 //! of 8-bit integers that packs its weight as 32-bit values, and an addition that packs nothing.
 
 use super::cpu_adjust::CpuTarget;
-use super::memory_bound::memory_bound;
+use super::memory_bound::{bound_graphs, memory_bound};
 use super::prepare::{PrepareError, PreparedModel, prepare};
 use crate::exec::kernel::{
     KernelContext, KernelError, KernelInfo, KernelOutput, OpKernel, Sequential,
@@ -596,6 +596,31 @@ fn the_memory_of_the_prepared_model_is_within_the_import_bound_on_every_cpu() {
         let kept = K * N * size_of::<f32>() + zero_point;
         let added = usize::from(!with_zero_point);
         assert_eq!(bound, kept + packed_f32 + K * N * size_of::<i32>() + added);
+    }
+}
+
+/// The bound adjusts the model as the preparation does on each CPU: the graph a target prepares is one the bound works
+/// out, and a weight within 7 bits stays `i8` in every one of them, as on every CPU.
+#[test]
+fn the_preparation_and_the_bound_turn_the_same_weights_into_u8() {
+    for narrow in [false, true] {
+        let (model, mut weights) = model(true);
+        if narrow {
+            let values: Vec<u8> =
+                qw_values().iter().map(|&v| v.clamp(-64, 64).to_le_bytes()[0]).collect();
+            weights[QW_TENSOR as usize].data = values.into();
+        }
+        let graphs = bound_graphs(&model, &weights).expect("the graphs of the bound");
+        for cpu in targets() {
+            let p = prepared(model.clone(), &weights, cpu);
+            assert!(
+                graphs.contains(p.graph()),
+                "the graph of {} is in the bound",
+                cpu.quant_kernel()
+            );
+        }
+        let converted = graphs.iter().filter(|g| **g != model.graph).count();
+        assert_eq!(converted, usize::from(!narrow), "the graphs that turn a weight into u8");
     }
 }
 
