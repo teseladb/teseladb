@@ -116,7 +116,8 @@ const RETRY_PAUSE: Duration = Duration::from_millis(20);
 /// from Group 0 within a few ticks; a range that still refuses the key with the table unchanged refuses what was
 /// asked of it (a collection it holds no documents of), and waiting out the command's time would hide that.
 pub const OUT_OF_RANGE_MOST: u32 = 100;
-/// The longest a request waits for the table to change while one range at one generation refuses its key.
+/// The longest a request waits for the table to change while one range at one generation refuses its key, when
+/// Group 0 records no cut of that range in progress.
 pub const OUT_OF_RANGE_WAIT: Duration = Duration::from_secs(2);
 /// How often the wait for a core's compaction looks at the order's time limit (007 FR-018).
 const COMPACTION_LOOK: Duration = Duration::from_millis(50);
@@ -974,7 +975,9 @@ impl ServerBackend {
             if let (RangeError::OutOfRange, Some(at)) = (&e, asked_of) {
                 let run = OutOfRangeRun::after(refused, at, Instant::now());
                 log_out_of_range(&run, key);
-                if run.exhausted(Instant::now()) {
+                // A range with a cut Group 0 has not completed refuses the keys past it until this node's copy
+                // completes the cut: the table is behind, so the request waits for it up to its deadline (007 FR-007).
+                if run.exhausted(Instant::now()) && !self.h.routes.cut_pending(at.0) {
                     return Err(run.error(key));
                 }
                 refused = Some(run);

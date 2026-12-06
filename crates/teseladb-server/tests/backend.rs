@@ -270,6 +270,33 @@ fn a_range_that_keeps_refusing_a_key_fails_the_request_fast_with_the_range_and_i
     assert!(began.elapsed() < OUT_OF_RANGE_WAIT + Duration::from_secs(2));
 }
 
+/// A range whose cut Group 0 recorded and has not completed refuses the keys past the cut until this node's copy of
+/// Group 0 completes it: its refusals say the table is behind, not that the request is wrong, so the request goes
+/// on to its deadline instead of failing with `StaleConfig` after [`OUT_OF_RANGE_WAIT`] (026 T192: the ruby driver's
+/// `find` gave up after 2 s on a range cut at its collection's edge while the node had not applied the cut).
+#[test]
+fn a_range_whose_cut_is_pending_is_asked_again_past_the_bound_of_its_refusals() {
+    use teseladb_server::backend::{OUT_OF_RANGE_MOST, OUT_OF_RANGE_WAIT};
+    let rows = vec![(vec![1, 5], vec![2])];
+    // More than the bound of refusals, over more than its wait (each retry pauses 20 ms); fewer than the 4,000 turns
+    // of the scripted core.
+    let refusals = usize::try_from(OUT_OF_RANGE_MOST).unwrap() + 20;
+    let mut script: VecDeque<_> = (0..refusals).map(|_| Err(RangeError::OutOfRange)).collect();
+    script.push_back(Ok(DataReply::Remote(RemoteReply::Rows(rows.clone()))));
+    let h = cores(
+        Arc::new(Mutex::new(script)),
+        Arc::default(),
+        Arc::new(Mutex::new(vec![true, false].into())),
+    );
+    // Range 1 is being cut at [1, 3]: Group 0 recorded the cut and the range applied it.
+    let cutting = RangeDesc { pending_split: Some(vec![1, 3]), ..range(1, &[1], &[2]) };
+    h.routes.publish(&[cutting, range(2, &[2], &[4])]);
+    let mut b = ServerBackend::new(h, 7).with_deadline(Duration::from_secs(30));
+    let began = std::time::Instant::now();
+    assert_eq!(b.scan(&[1], &[1, 9], 10, ReadConcern::Local), Ok(rows));
+    assert!(began.elapsed() > OUT_OF_RANGE_WAIT, "{refusals} refusals took {:?}", began.elapsed());
+}
+
 #[test]
 fn the_catalog_is_read_and_changed_through_core_zero() {
     let entry =
