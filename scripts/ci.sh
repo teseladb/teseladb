@@ -178,6 +178,7 @@ gate "1. Miri on the embeddings (026)" scripts/miri-embed.sh
 gate "1. Miri on the graph executor (026)" scripts/miri-infer.sh
 gate "2. tests of check-deps" scripts/tests/check_deps_test.sh
 gate "2. tests of miri-embed and miri-infer" scripts/tests/miri_embed_infer_test.sh
+gate "2. tests of infer-conformance" scripts/tests/infer_conformance_test.sh
 gate "2. tests of embed-phase-close" scripts/tests/embed_phase_close_test.sh
 gate "2. tests of check-sql-import" scripts/tests/check_sql_import_test.sh
 gate "2. tests of check-engine" scripts/tests/check_engine_test.sh
@@ -204,6 +205,8 @@ gate "3. real crashes with SIGKILL (50 kills)" env TESELADB_KILL_ROUNDS=50 \
 gate "3. real crashes of log and LSM with SIGKILL (50 kills, 004)" env TESELADB_KILL_ROUNDS=50 \
   scripts/test-linux.sh --release --test crash_real_lsm teseladb-io
 gate "3. tests on x86_64 Linux" scripts/test-x86_64.sh
+gate "3. conformance cases with each math kernel forced, and the table of operators (026 FR-128, SC-019)" \
+  scripts/infer-conformance.sh
 gate "3. vectors of the static model with each kernel on Linux (026 FR-026, FR-027)" \
   scripts/test-linux.sh --test vectors --test row_sums teseladb-embed
 gate "3. tests on the Linux kernel, io_uring included (012, 023 FR-007)" \

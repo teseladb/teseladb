@@ -31,11 +31,14 @@ use teseladb_infer::model::{self, Graph, GraphError, Model, Node, Weight};
 use teseladb_infer::onnx::{
     self, ElemType, Limits, NoExternalFiles, OnnxError, TensorProto, normalize_domain,
 };
+use teseladb_infer::plan::cpu_adjust::CpuTarget;
 use teseladb_infer::plan::memory_plan::PlanCache;
 use teseladb_infer::plan::prepare::prepare;
 use teseladb_infer::shape::function::{self, SchemaFunctions};
 use teseladb_infer::shape::infer::infer_model;
 use teseladb_infer::tensor::{DataType, Element, JobMemory, Tensor, TensorShape};
+use teseladb_infer_math::platform::FloatKernel;
+use teseladb_infer_math::qgemm::QuantKernel;
 
 /// Where `scripts/fetch-pinned.sh` leaves the cases, from the crate's folder.
 const CASES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.tools/conformance");
@@ -108,6 +111,45 @@ fn number<T: std::str::FromStr>(row: &BTreeMap<String, String>, name: &str, path
     let text = column(row, name, path);
     text.parse()
         .unwrap_or_else(|_| panic!("{}: column {name} is not a number: {text}", path.display()))
+}
+
+/// The variables that force the math kernels the cases run with, by their names in the math crate; the fastest of
+/// this CPU without them. `scripts/infer-conformance.sh` sets one at a time to run the cases with each kernel.
+pub const FLOAT_KERNEL_VAR: &str = "TESELADB_INFER_FLOAT_KERNEL";
+pub const QUANT_KERNEL_VAR: &str = "TESELADB_INFER_QUANT_KERNEL";
+
+/// The target of the cases with the floating-point kernel `float` and the 8-bit kernel `quant`, each the fastest of
+/// this CPU when not named.
+///
+/// # Errors
+///
+/// A kernel this CPU does not have, by its name.
+pub fn forced_cpu(float: Option<&str>, quant: Option<&str>) -> Result<CpuTarget, String> {
+    let float = match float {
+        None => FloatKernel::detect(),
+        Some(name) => FloatKernel::by_name(name)
+            .ok_or_else(|| format!("this CPU has no floating-point kernel {name}"))?,
+    };
+    let quant = match quant {
+        None => QuantKernel::detect(),
+        Some(name) => QuantKernel::by_name(name)
+            .ok_or_else(|| format!("this CPU has no 8-bit kernel {name}"))?,
+    };
+    Ok(teseladb_infer_ops::cpu::cpu_target(float, quant))
+}
+
+/// The target every case runs with: the kernels [`FLOAT_KERNEL_VAR`] and [`QUANT_KERNEL_VAR`] name, read once.
+///
+/// # Panics
+///
+/// When a variable names a kernel this CPU does not have.
+pub fn case_cpu() -> CpuTarget {
+    static CPU: OnceLock<CpuTarget> = OnceLock::new();
+    *CPU.get_or_init(|| {
+        let float = std::env::var(FLOAT_KERNEL_VAR).ok();
+        let quant = std::env::var(QUANT_KERNEL_VAR).ok();
+        forced_cpu(float.as_deref(), quant.as_deref()).unwrap_or_else(|e| panic!("{e}"))
+    })
 }
 
 /// The platform as the original's results name it: `<system>-<machine>`, as Python's `platform` writes them.
@@ -482,7 +524,7 @@ fn run_executor(
                 .ok_or_else(|| "the data set has fewer inputs than the graph".to_string()),
         })
         .collect::<Result<_, String>>()?;
-    let cpu = teseladb_infer_ops::cpu::detected_cpu();
+    let cpu = case_cpu();
     let prepared = prepare(model, table, registry, cpu, usize::MAX).map_err(|e| e.to_string())?;
     let executor = SequentialExecutor::new(&prepared);
     let mut arena = Arena::new(CASE_MEMORY_BYTES);
@@ -527,15 +569,10 @@ fn run_graph(
     let mut memory = JobMemory::new(CASE_MEMORY_BYTES);
     for node in &graph.nodes {
         let kernel = registry.find(graph, node).map_err(|e| e.to_string())?;
-        // The fastest math kernels of this CPU, those the node prepares its models for; the weights are the graph's
-        // constants, which a kernel may read when it is built.
+        // The math kernels of the cases ([`case_cpu`]), by default the fastest of this CPU, those the node prepares its
+        // models for; the weights are the graph's constants, which a kernel may read when it is built.
         let kernel = kernel
-            .create_for_with_constants(
-                node,
-                graph,
-                teseladb_infer_ops::cpu::detected_cpu(),
-                weights,
-            )
+            .create_for_with_constants(node, graph, case_cpu(), weights)
             .map_err(|e| format!("node '{}': {e}", node.label()))?;
         let mut outputs = node
             .outputs
