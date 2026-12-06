@@ -4,11 +4,10 @@
 //!
 //! `load <file>` sends a model file by portions of [`PORTION`] bytes, whose request stays under the port's 1 MiB body
 //! cap once its data is Extended JSON base64; it starts at offset 0 and follows the `nextOffset` of each answer, so a
-//! load an earlier run left half done goes on where it stopped. `load <name> --from <dir>` would first convert the
-//! originals of a model of the closed list outside the node: the conversion of a static table
-//! (`teseladb_embed::convert::static_table`) needs the vocabulary of the tokenizer (`tokenizer::vocab`, the format
-//! T066 builds and T067 reads), which this binary does not build from the originals yet, so the line says so and sends
-//! nothing. `--from-onnx` waits likewise for the importer (`teseladb_embed::import`). Nothing is downloaded.
+//! load an earlier run left half done goes on where it stopped. `load <name> --from <dir>` first converts the
+//! originals of a model of the closed list in the folder, on this machine, and sends the result only if its SHA-256 is
+//! the one of the list the binary carries ([`crate::admin_model_import::convert_listed`]). `--from-onnx` waits for
+//! the importer (`teseladb_embed::import`). Nothing is downloaded.
 
 use std::io::Write;
 
@@ -195,11 +194,15 @@ pub fn run(o: &AdminOpts, m: &ModelAction, out: &mut dyn Write, err: &mut dyn Wr
         ModelAction::Drop(name) => {
             send(Method::Post, &format!("{MODELS}/{}/{DROP}", component(name)), b"")
         }
-        ModelAction::Load(path) => load_file(path, &send),
-        ModelAction::Convert { name, from } => Err(format!(
-            "the conversion of {name} from the originals of {from} needs the tokenizer's vocabulary (026 T066, T067), \
-             which this binary does not build yet: load the model file instead"
-        )),
+        ModelAction::Load(path) => {
+            std::fs::read(path).map_err(|e| format!("{path}: {e}")).and_then(|f| load(&f, &send))
+        }
+        ModelAction::Convert { name, from } => crate::admin_model_import::convert_listed(
+            name,
+            std::path::Path::new(from),
+            crate::admin_model_import::CLOSED_LIST,
+        )
+        .and_then(|imported| load(&imported.file, &send)),
         ModelAction::Import(file) => Err(format!(
             "the import of {file} needs the importer of models of your own (026 contracts/onnx-import.md), which this \
              binary does not have yet"
@@ -220,17 +223,16 @@ pub fn run(o: &AdminOpts, m: &ModelAction, out: &mut dyn Write, err: &mut dyn Wr
     }
 }
 
-/// Sends the model file at `path` by portions, from offset 0 and then where each answer says.
-fn load_file(
-    path: &str,
+/// Sends the model file `file` by portions, from offset 0 and then where each answer says.
+fn load(
+    file: &[u8],
     send: &dyn Fn(Method, &str, &[u8]) -> Result<Document, String>,
 ) -> Result<Document, String> {
-    let file = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let (name, memory, sha) = file_facts(&file)?;
+    let (name, memory, sha) = file_facts(file)?;
     let target = format!("{MODELS}/{LOAD}");
     let mut at = 0usize;
     loop {
-        let doc = send(Method::Post, &target, &portion_body(&name, &file, &sha, memory, at)?)?;
+        let doc = send(Method::Post, &target, &portion_body(&name, file, &sha, memory, at)?)?;
         let next = match doc.get("nextOffset") {
             Some(Value::Int64(n)) => usize::try_from(*n).unwrap_or(usize::MAX),
             Some(Value::Int32(n)) => usize::try_from(*n).unwrap_or(usize::MAX),

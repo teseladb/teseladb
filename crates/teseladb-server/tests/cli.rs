@@ -758,14 +758,113 @@ fn the_model_subcommands_load_list_and_drop_by_portions() {
     let (code, _, err) = admin(&at, &["model", "drop", "acme/none"]);
     assert_eq!(code, 1);
     assert!(err.contains("acme/none"), "{err}");
+    // A name the binary's closed list does not convert: refused before anything is read or sent.
     let (code, _, err) =
         admin(&at, &["model", "load", "teseladb/static-en-1", "--from", "/originals"]);
     assert_eq!(code, 1);
-    assert!(err.contains("tokenizer"), "{err}");
+    assert!(err.contains("closed list"), "{err}");
+    assert!(!admin_ok(&at, &["model", "list"]).contains("load\t"));
     let (code, _, err) = admin(&at, &["model", "load"]);
     assert_eq!(code, 2, "{err}");
     let _ = std::fs::remove_file(&path);
     node.stop();
+}
+
+/// A `tokenizer.json` of WordPiece with the BERT normalization and seven pieces, without post-processor.
+const ORIGINAL_TOKENIZER: &str = r###"{"version": "1.0", "truncation": null, "padding": null,
+    "added_tokens": [
+        {"id": 0, "content": "[PAD]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 1, "content": "[UNK]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 2, "content": "[CLS]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 3, "content": "[SEP]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+    "normalizer": {"type": "BertNormalizer", "clean_text": true, "handle_chinese_chars": true, "strip_accents": null, "lowercase": true},
+    "pre_tokenizer": {"type": "BertPreTokenizer"}, "post_processor": null, "decoder": null,
+    "model": {"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "##",
+        "max_input_chars_per_word": 100,
+        "vocab": {"[PAD]": 0, "[UNK]": 1, "[CLS]": 2, "[SEP]": 3, "hola": 4, "mundo": 5, "##s": 6}}}"###;
+
+/// The pieces of [`ORIGINAL_TOKENIZER`], the rows of the tables of the originals.
+const ORIGINAL_ROWS: usize = 7;
+
+/// A safetensors file with the float32 table `embeddings` of [`ORIGINAL_ROWS`] × 2.
+fn original_table() -> Vec<u8> {
+    let data: Vec<u8> =
+        (0..ORIGINAL_ROWS * 2).flat_map(|i| ((i % 5) as f32 / 4.0 - 0.5).to_le_bytes()).collect();
+    let header = format!(
+        r#"{{"embeddings":{{"dtype":"F32","shape":[{ORIGINAL_ROWS},2],"data_offsets":[0,{}]}}}}"#,
+        data.len()
+    );
+    let mut out = (header.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(&data);
+    out
+}
+
+/// A new empty folder of the test `name`.
+fn fresh_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("teseladb-cli-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// 026 T085 (FR-014): `model load <name> --from <dir>` converts the originals of a model of the closed list in the
+/// folder, off the node, and the SHA-256 of the result has to be the one of the row of the list; a link is not
+/// followed and nothing is downloaded.
+#[test]
+fn a_load_from_the_originals_converts_them_and_checks_their_sha256() {
+    use teseladb_embed::import::{StaticSources, import_static};
+    use teseladb_embed::weights::model_file::ModelFile;
+    use teseladb_server::admin_model_import::{
+        ListedRow, MODEL_SAFETENSORS, TOKENIZER_JSON, convert_listed,
+    };
+    let dir = fresh_dir("originals");
+    std::fs::write(dir.join(MODEL_SAFETENSORS), original_table()).unwrap();
+    std::fs::write(dir.join(TOKENIZER_JSON), ORIGINAL_TOKENIZER).unwrap();
+    let row = ListedRow {
+        name: teseladb_names::MODEL_STATIC_EN_1,
+        version: 1,
+        license: "Apache-2.0",
+        max_tokens: 256,
+        normalize: true,
+        query_prefix: "query: ",
+        document_prefix: "",
+        matryoshka_dimensions: &[],
+        sha256: [0; 32],
+    };
+    let sources = StaticSources {
+        weights: &original_table(),
+        config: None,
+        tokenizer: ORIGINAL_TOKENIZER.as_bytes(),
+    };
+    let expected = import_static(&sources, &row.options()).unwrap();
+    let pinned = ListedRow { sha256: expected.sha256, ..row };
+    let got = convert_listed(row.name, &dir, &[pinned]).unwrap();
+    assert_eq!(got.file, expected.file);
+    let parsed = ModelFile::parse(&got.file).unwrap();
+    let d = parsed.descriptor();
+    assert_eq!((d.name, d.license, d.max_tokens, d.normalize), (row.name, "Apache-2.0", 256, true));
+    assert_eq!(d.query_prefix, "query: ");
+    // Other originals than the pinned ones: refused with both SHA-256.
+    let err = convert_listed(row.name, &dir, &[row]).unwrap_err();
+    assert!(err.contains("SHA-256") && err.contains(&"00".repeat(32)), "{err}");
+    // A name of no row.
+    let err = convert_listed(teseladb_names::MODEL_ENCODER_EN_1, &dir, &[pinned]).unwrap_err();
+    assert!(err.contains("closed list"), "{err}");
+    // A link in place of the table is not followed, and a missing tokenizer is named.
+    let linked = fresh_dir("originals-link");
+    std::os::unix::fs::symlink(dir.join(MODEL_SAFETENSORS), linked.join(MODEL_SAFETENSORS))
+        .unwrap();
+    std::fs::write(linked.join(TOKENIZER_JSON), ORIGINAL_TOKENIZER).unwrap();
+    let err = convert_listed(row.name, &linked, &[pinned]).unwrap_err();
+    assert!(err.contains(MODEL_SAFETENSORS) && err.contains("not a regular file"), "{err}");
+    let bare = fresh_dir("originals-bare");
+    std::fs::copy(dir.join(MODEL_SAFETENSORS), bare.join(MODEL_SAFETENSORS)).unwrap();
+    let err = convert_listed(row.name, &bare, &[pinned]).unwrap_err();
+    assert!(err.contains(TOKENIZER_JSON), "{err}");
+    let _ = std::fs::remove_dir_all(&bare);
+    let _ = std::fs::remove_dir_all(&linked);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 026 T181 (FR-063, FR-101): `teseladb admin embedding provider set|show|clear` by the routes
