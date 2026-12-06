@@ -23,6 +23,8 @@ pub use linux::netns;
 /// AF_XDP and its XDP program (012 FR-033).
 pub use linux::xdp;
 pub mod process;
+/// An owner kept with the values that borrow from it: a prepared model over its copy (026 FR-121).
+pub mod self_ref;
 
 use linux as os;
 

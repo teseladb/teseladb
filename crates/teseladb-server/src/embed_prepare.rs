@@ -1,11 +1,28 @@
 //! The check and the preparation of a model of the executor `graph` in the node (026 FR-014, FR-120, FR-121,
-//! `contracts/graph-runtime.md`, «Carga y preparación en el nodo»). Red stub of T312.
+//! `contracts/graph-runtime.md`, «Carga y preparación en el nodo»).
+//!
+//! - [`check`] is what `loadEmbeddingModel` runs on the whole file before the catalog entry exists: the load check of
+//!   the graph against its descriptor and the preparation for the node's CPU within the bound the descriptor declares.
+//!   A file that does not pass is refused with its reason.
+//! - [`prepare`] is what the keeper of the copies runs before it announces a copy: the model prepared over the copy's
+//!   bytes, once per process. The weights the kernels do not pack stay borrowed from the copy, whose pages the keeper
+//!   locked; the prepared model does not change after, and the inference threads share it ([`PreparedGraph`]).
+//! - Both run in the pool of blocking calls (023 FR-029) and refuse to run on a reactor's thread, so a model that
+//!   reaches `READY` was checked and prepared there.
+//! - The node's CPU ([`node_cpu`]) picks the math kernels of each product; `/metrics` gives each prepared model's time
+//!   of preparation and its bytes (`teseladb_embed_model_prepare_seconds`, `teseladb_embed_model_prepared_bytes`).
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::time::Instant;
 
-use teseladb_embed::encoder::graph_model::GraphModel;
+use teseladb_embed::encoder::graph_model::{GraphModel, graph_weights};
+use teseladb_embed::weights::model_file::ModelFile;
+use teseladb_infer::exec::KernelRegistry;
+use teseladb_infer::model::Weight;
 use teseladb_infer::plan::cpu_adjust::CpuTarget;
 use teseladb_sys::model_map::ModelMap;
+use teseladb_sys::self_ref::{Chain, Family};
 
 /// The bytes of a copy: a mapped file, or memory on a node without a data directory.
 pub enum ModelBytes {
@@ -15,35 +32,179 @@ pub enum ModelBytes {
     Heap(Vec<u8>),
 }
 
-/// A model of the executor `graph` prepared for the node's CPU.
+impl ModelBytes {
+    /// The bytes of the file.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            ModelBytes::Map(m) => m.bytes(),
+            ModelBytes::Heap(v) => v,
+        }
+    }
+}
+
+/// The model file read from the copy's bytes, with the weights of its graph borrowed from them.
+struct FileWeights;
+
+impl Family for FileWeights {
+    type Of<'a> = (ModelFile<'a>, Vec<Weight<'a>>);
+}
+
+/// The model prepared over the file's weights.
+struct Prepared;
+
+impl Family for Prepared {
+    type Of<'a> = GraphModel<'a>;
+}
+
+/// A model of the executor `graph` prepared for the node's CPU, once per process, with the copy it reads.
 pub struct PreparedGraph {
-    _bytes: ModelBytes,
+    chain: Chain<ModelBytes, FileWeights, Prepared>,
+    sha256: [u8; 32],
+    name: String,
+    prepared_bytes: u64,
+    prepare_seconds: f64,
 }
 
 impl PreparedGraph {
-    /// The memory of the prepared model.
+    /// The SHA-256 of its file.
     #[must_use]
-    pub fn prepared_bytes(&self) -> u64 {
-        0
+    pub fn sha256(&self) -> &[u8; 32] {
+        &self.sha256
     }
 
-    /// Runs `f` with the prepared model.
-    pub fn with_model<R>(&self, _f: impl for<'q> FnOnce(&'q GraphModel<'q>) -> R) -> R {
-        unreachable!("T313 prepares the model")
+    /// The memory of the prepared model: the file's tensors that no kernel packs and the packed weights, what counts
+    /// in `--embed-model-memory-bytes`.
+    #[must_use]
+    pub fn prepared_bytes(&self) -> u64 {
+        self.prepared_bytes
+    }
+
+    /// How long its preparation took.
+    #[must_use]
+    pub fn prepare_seconds(&self) -> f64 {
+        self.prepare_seconds
+    }
+
+    /// Runs `f` with the prepared model: an inference thread makes its executor from it.
+    pub fn with_model<R>(&self, f: impl for<'q> FnOnce(&'q GraphModel<'q>) -> R) -> R {
+        self.chain.with(|_, _, model| f(model))
     }
 }
 
-/// Prepares the model of `bytes` for `cpu`.
+impl Drop for PreparedGraph {
+    fn drop(&mut self) {
+        crate::embed_metrics::forget_prepared(&self.name);
+    }
+}
+
+/// The prepared models of this process, by the SHA-256 of their file. The keeper holds each one while the model is
+/// loaded; a model it dropped is gone from here once no inference thread holds it.
+static PREPARED: Mutex<BTreeMap<[u8; 32], Weak<PreparedGraph>>> = Mutex::new(BTreeMap::new());
+
+/// The CPU the node prepares its models for, set once at the start.
+static NODE_CPU: OnceLock<CpuTarget> = OnceLock::new();
+
+/// Sets the CPU the node prepares its models for (026 FR-009); `false` when it was already set.
+pub fn set_node_cpu(cpu: CpuTarget) -> bool {
+    NODE_CPU.set(cpu).is_ok()
+}
+
+/// The CPU the node prepares its models for: the one set at the start, or the fastest kernels of this CPU.
+#[must_use]
+pub fn node_cpu() -> CpuTarget {
+    *NODE_CPU.get_or_init(teseladb_infer_ops::cpu::detected_cpu)
+}
+
+/// The kernels of the binary.
+fn registry() -> Result<&'static KernelRegistry, String> {
+    static REGISTRY: OnceLock<Result<KernelRegistry, String>> = OnceLock::new();
+    REGISTRY
+        .get_or_init(|| teseladb_infer_ops::cpu_kernels().map_err(|e| e.to_string()))
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// Fails on a reactor's thread: the check and the preparation of a model run in the pool of blocking calls.
+fn off_the_reactors(what: &str) -> Result<(), String> {
+    match teseladb_io::engine::wait::this_shard() {
+        Some(shard) => {
+            Err(format!("the {what} of a graph model ran on the reactor of shard {shard}"))
+        }
+        None => Ok(()),
+    }
+}
+
+/// The model of `file` with the weights of its graph, prepared for `cpu`.
+fn load<'a>(
+    file: &'a (ModelFile<'a>, Vec<Weight<'a>>),
+    cpu: CpuTarget,
+) -> Result<GraphModel<'a>, String> {
+    GraphModel::load(&file.0, &file.1, registry()?, cpu).map_err(|e| e.to_string())
+}
+
+fn read(bytes: &[u8]) -> Result<(ModelFile<'_>, Vec<Weight<'_>>), String> {
+    let file = ModelFile::parse(bytes).map_err(|e| e.to_string())?;
+    let weights = graph_weights(&file).map_err(|e| e.to_string())?;
+    Ok((file, weights))
+}
+
+/// Checks the whole model file `bytes` of the executor `graph` and prepares it for `cpu` (FR-120, FR-121): the bytes
+/// it takes once prepared, within the bound of its descriptor.
 ///
 /// # Errors
 ///
-/// Why the model is not prepared.
-pub fn prepare(_bytes: ModelBytes, _cpu: CpuTarget) -> Result<Arc<PreparedGraph>, String> {
-    Err("T313 prepares the model".to_owned())
+/// Why the file is refused; also on a reactor's thread.
+pub fn check(bytes: &[u8], cpu: CpuTarget) -> Result<u64, String> {
+    off_the_reactors("check")?;
+    let file = read(bytes)?;
+    let model = load(&file, cpu)?;
+    Ok(model.prepared().memory_bytes() as u64)
+}
+
+/// The prepared model of the copy `bytes` for `cpu`: the one this process holds for the same file, or a new one
+/// (FR-121).
+///
+/// # Errors
+///
+/// Why the model is not prepared; also on a reactor's thread.
+pub fn prepare(bytes: ModelBytes, cpu: CpuTarget) -> Result<Arc<PreparedGraph>, String> {
+    off_the_reactors("preparation")?;
+    let tail = bytes.bytes().len().checked_sub(32).ok_or("the file is too short")?;
+    let sha256: [u8; 32] = bytes.bytes()[tail..].try_into().map_err(|_| "the file is too short")?;
+    if let Some(held) = prepared(&sha256) {
+        return Ok(held);
+    }
+    let began = Instant::now();
+    let chain = Chain::<ModelBytes, FileWeights, Prepared>::new(
+        bytes,
+        |b| read(b.bytes()),
+        |_, file| {
+            if file.0.digest() == &sha256 {
+                load(file, cpu)
+            } else {
+                Err("the file's digest is not its SHA-256".to_owned())
+            }
+        },
+    )?;
+    let (name, prepared_bytes) = chain.with(|_, (file, _), model| {
+        (file.descriptor().name.to_owned(), model.prepared().memory_bytes() as u64)
+    });
+    let prepare_seconds = began.elapsed().as_secs_f64();
+    let mut all = PREPARED.lock().unwrap_or_else(PoisonError::into_inner);
+    all.retain(|_, w| w.strong_count() > 0);
+    // Another thread may have prepared the same file meanwhile: its model stays the only one.
+    if let Some(held) = all.get(&sha256).and_then(Weak::upgrade) {
+        return Ok(held);
+    }
+    let made = Arc::new(PreparedGraph { chain, sha256, name, prepared_bytes, prepare_seconds });
+    all.insert(sha256, Arc::downgrade(&made));
+    crate::embed_metrics::set_prepared(&made.name, prepare_seconds, prepared_bytes);
+    Ok(made)
 }
 
 /// The prepared model of the file of SHA-256 `sha`, if this process holds it.
 #[must_use]
-pub fn prepared(_sha: &[u8; 32]) -> Option<Arc<PreparedGraph>> {
-    None
+pub fn prepared(sha: &[u8; 32]) -> Option<Arc<PreparedGraph>> {
+    PREPARED.lock().unwrap_or_else(PoisonError::into_inner).get(sha).and_then(Weak::upgrade)
 }

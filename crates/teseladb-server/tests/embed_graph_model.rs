@@ -14,6 +14,9 @@
 #[cfg(target_os = "linux")]
 #[path = "common/mod.rs"]
 mod common;
+#[cfg(target_os = "linux")]
+#[path = "common/graph_model.rs"]
+mod graph_model;
 /// The writer of the graph format of the importer's tests.
 #[cfg(target_os = "linux")]
 #[path = "../../teseladb-embed/src/import/tests/onnx.rs"]
@@ -39,11 +42,9 @@ use teseladb_embed::encoder::job::{EmbedRequest, Encoder, TextOutput, ThreadMemo
 #[cfg(target_os = "linux")]
 use teseladb_embed::executor::{self, GRAPH_NAME, GRAPH_OPERATOR_SET};
 #[cfg(target_os = "linux")]
-use teseladb_embed::import::{ImportOptions, ImportTokenizer, import_onnx};
-#[cfg(target_os = "linux")]
 use teseladb_embed::tokenizer::stream::Scratch;
 #[cfg(target_os = "linux")]
-use teseladb_embed::weights::descriptor::{Descriptor, Kind, ParamValue, TokenizerKind};
+use teseladb_embed::weights::descriptor::{Descriptor, ParamValue};
 #[cfg(target_os = "linux")]
 use teseladb_embed::weights::model_file::ModelFile;
 #[cfg(target_os = "linux")]
@@ -71,8 +72,6 @@ use teseladb_wire::error::EMBEDDING_MODEL_REJECTED;
 
 #[cfg(target_os = "linux")]
 use common::Client;
-#[cfg(target_os = "linux")]
-use onnx::{D, FLOAT, INT64, attr_int, floats, ints, node, value};
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -131,11 +130,6 @@ const SETTLE: Duration = Duration::from_secs(60);
 /// The file in a node's data directory that makes the recipe `one` announce the operator set before the binary's.
 #[cfg(target_os = "linux")]
 const OLDER_FLAG: &str = "announce-older-operator-set";
-/// Tokens of the vocabulary of the test model, and width of its table.
-#[cfg(target_os = "linux")]
-const VOCABULARY: i64 = 100;
-#[cfg(target_os = "linux")]
-const WIDTH: i64 = 4;
 /// The memory of one inference thread of the in-process test.
 #[cfg(target_os = "linux")]
 const THREAD_BYTES: usize = 16 << 20;
@@ -168,41 +162,6 @@ fn older(cfg: NodeConfig) -> NodeConfig {
     NodeConfig { inference: i, ..cfg }
 }
 
-/// The importer's tokenizer for the test: a start token, one token per byte of the text and an end token.
-#[cfg(target_os = "linux")]
-struct ImportBytes;
-
-#[cfg(target_os = "linux")]
-impl ImportTokenizer for ImportBytes {
-    fn kind(&self) -> TokenizerKind {
-        TokenizerKind::WordPiece
-    }
-
-    fn version(&self) -> u32 {
-        1
-    }
-
-    fn vocabulary(&self) -> &[u8] {
-        b"test vocabulary"
-    }
-
-    fn vocabulary_size(&self) -> usize {
-        VOCABULARY as usize
-    }
-
-    fn padding_token(&self) -> u32 {
-        0
-    }
-
-    fn encode(&self, text: &str, max_tokens: usize) -> Vec<u32> {
-        let mut ids = vec![1];
-        ids.extend(text.bytes().map(|b| 4 + u32::from(b) % 90));
-        ids.push(2);
-        ids.truncate(max_tokens);
-        ids
-    }
-}
-
 /// The same tokens as the node's encoder reads them.
 #[cfg(target_os = "linux")]
 struct Bytes;
@@ -217,40 +176,6 @@ impl TextTokenizer for Bytes {
     fn special_tokens(&self) -> (&[u32], &[u32]) {
         (&[], &[])
     }
-}
-
-/// A token embedding: the rows of a table masked by the attention mask, then a product by a square weight.
-#[cfg(target_os = "linux")]
-fn graph_file() -> Vec<u8> {
-    let table: Vec<f32> = (0..VOCABULARY * WIDTH).map(|i| ((i % 17) as f32 - 8.0) / 16.0).collect();
-    let square: Vec<f32> = (0..WIDTH * WIDTH).map(|i| (i % 5) as f32 / 4.0 - 0.5).collect();
-    let token_input = |name: &str| value(name, INT64, &[D::P("batch"), D::P("tokens")]);
-    let graph = onnx::Graph {
-        nodes: vec![
-            node("Gather", "", "gather", &["table", "input_ids"], &["rows"], &[]),
-            node("Cast", "", "cast", &["attention_mask"], &["maskf"], &[attr_int("to", FLOAT)]),
-            node("Unsqueeze", "", "unsqueeze", &["maskf", "axes"], &["mask3"], &[]),
-            node("Mul", "", "mul", &["rows", "mask3"], &["masked"], &[]),
-            node("MatMul", "", "mm", &["masked", "square"], &["last_hidden_state"], &[]),
-        ],
-        initializers: vec![
-            floats("table", &[VOCABULARY, WIDTH], &table),
-            ints("axes", &[1], &[-1]),
-            floats("square", &[WIDTH, WIDTH], &square),
-        ],
-        inputs: vec![token_input("input_ids"), token_input("attention_mask")],
-        outputs: vec![value(
-            "last_hidden_state",
-            FLOAT,
-            &[D::P("batch"), D::P("tokens"), D::V(WIDTH)],
-        )],
-    };
-    let registry = teseladb_infer_ops::cpu_kernels().expect("the kernels of the binary");
-    let options = ImportOptions::new(MODEL, "Apache-2.0", Kind::Embedding);
-    let model = onnx::model(&[("", 17)], &graph, &[]);
-    import_onnx(&model, &teseladb_infer::onnx::NoExternalFiles, &ImportBytes, &options, &registry)
-        .expect("the import")
-        .file
 }
 
 /// `file` written again with the parameter `key` of its descriptor set to `value`.
@@ -444,7 +369,7 @@ fn a_graph_model_is_checked_and_prepared_off_the_reactors() {
     let n = start_self("one", &[], Some(&d.0), &[]);
     assert!(n.wait_ready(common::READY));
     let mut c = Client::new(&n);
-    let file = graph_file();
+    let file = graph_model::graph_file(MODEL);
     // A file whose descriptor names an output the graph does not have fails the check of its interface, and leaves
     // neither an entry nor a load.
     let wrong = with_parameter(&file, executor::PARAM_OUTPUT, ParamValue::Text("no_such_output"));
@@ -487,7 +412,7 @@ fn the_declared_memory_is_checked_on_every_node_before_the_first_portion() {
     assert!(small.wait_ready(common::READY));
     let mut c = Client::new(&one);
     settle("both nodes announced", || array(&list(&mut c), "nodes").len() == 2);
-    let file = graph_file();
+    let file = graph_model::graph_file(MODEL);
     assert!(declared(&file) > SMALL_MEMORY);
     refused(&load(&mut c, MODEL, &file), "memory");
     let r = c.run(MODELS_DB, Document::new().with("count", WEIGHTS_COLL));
@@ -511,7 +436,7 @@ fn an_earlier_operator_set_keeps_the_model_from_ready_and_the_node_out() {
     settle("three nodes announced", || array(&list(&mut c), "nodes").len() == 3);
     // One node goes down, two keep Group 0's majority, and the model enters while it is away.
     n2.terminate();
-    let file = graph_file();
+    let file = graph_model::graph_file(MODEL);
     let r = load(&mut c, MODEL, &file);
     assert!(common::ok(&r), "{r:?}");
     assert_eq!(state(&mut c).as_deref(), Some("REGISTERING"));
@@ -554,7 +479,7 @@ fn a_joining_node_prepares_the_model_before_it_announces_it() {
     let n1 = start_self("one", &[], Some(&d1.0), &[]);
     assert!(n1.wait_ready(common::READY));
     let mut c = Client::new(&n1);
-    let file = graph_file();
+    let file = graph_model::graph_file(MODEL);
     assert!(common::ok(&load(&mut c, MODEL, &file)));
     settle("the model READY", || state(&mut c).as_deref() == Some("READY"));
     let n2 = start_self("one", &[n1.peer_addr().to_string()], Some(&d2.0), &[]);
@@ -591,7 +516,7 @@ fn embed_texts(prepared: &embed_prepare::PreparedGraph) -> Vec<TextOutput> {
 /// In this process: the model is prepared once, and eight threads run jobs on that one copy.
 #[cfg(target_os = "linux")]
 fn one_prepared_model_serves_eight_inference_threads() {
-    let file = graph_file();
+    let file = graph_model::graph_file(MODEL);
     let cpu = teseladb_infer_ops::cpu::detected_cpu();
     let first = embed_prepare::prepare(ModelBytes::Heap(file.clone()), cpu).expect("prepared");
     let again = embed_prepare::prepare(ModelBytes::Heap(file.clone()), cpu).expect("prepared");
