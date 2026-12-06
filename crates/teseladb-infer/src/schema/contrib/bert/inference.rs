@@ -56,11 +56,6 @@ fn shape_or_empty(ctx: &InferenceContext<'_, '_>, i: usize) -> Vec<Dim> {
     ctx.optional_input_shape(i).map(<[Dim]>::to_vec).unwrap_or_default()
 }
 
-/// Dimension `i` of a shape, unknown past its rank.
-fn at(shape: &[Dim], i: usize) -> Dim {
-    shape.get(i).cloned().unwrap_or(Dim::Unknown)
-}
-
 fn first_input(ctx: Ctx<'_, '_, '_>) -> Res {
     ctx.propagate_shape_and_type_from_first_input()
 }
@@ -400,12 +395,10 @@ pub(crate) fn embed_layer_normalization(ctx: Ctx<'_, '_, '_>) -> Res {
     let gamma = shape_or_empty(ctx, 5);
     if !matches(&gamma, 1) {
         return Err(fail(
-            "gamma should have 2 dimension, dimension size known, and same hidden size as word_embedding.",
+            "gamma should have 1 dimension, dimension size known, and same hidden size as word_embedding.",
         ));
     }
-    // The original checks the rank and the size of gamma here, and the value of beta's first dimension.
-    let beta = shape_or_empty(ctx, 6);
-    if gamma.len() != 1 || symbolic::value(&gamma[0]).is_none() || size(&at(&beta, 0)) != hidden {
+    if !matches(&shape_or_empty(ctx, 6), 1) {
         return Err(fail(
             "beta should have 1 dimension, dimension size known, and same hidden size as word_embedding.",
         ));

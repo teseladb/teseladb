@@ -215,6 +215,38 @@ fn embed_layer_normalization_adds_the_hidden_size_and_checks_the_tables() {
     );
 }
 
+/// The node of [`embed`] with gamma and beta of the given shapes.
+fn embed_with_norms(gamma: &[usize], beta: &[usize]) -> OneNode {
+    OneNode::new(MS, "EmbedLayerNormalization")
+        .input("input_ids", I32, &[2, 5])
+        .input("segment_ids", I32, &[2, 5])
+        .input("word_embedding", F32, &[100, 8])
+        .input("position_embedding", F32, &[50, 8])
+        .input("segment_embedding", F32, &[2, 8])
+        .input("gamma", F32, gamma)
+        .input("beta", F32, beta)
+        .outputs(&["y", "mask_index"])
+}
+
+/// The original read the rank of gamma in place of beta's, so a beta of rank 2 or a scalar passed; and its message
+/// for gamma said 2 dimensions.
+#[test]
+fn embed_layer_normalization_checks_the_rank_of_beta() {
+    for beta in [&[8, 3][..], &[][..]] {
+        let e = embed_with_norms(&[8], beta).infer().expect_err("refused");
+        assert_eq!(
+            e.message,
+            "beta should have 1 dimension, dimension size known, and same hidden size as word_embedding.",
+            "{beta:?}"
+        );
+    }
+    let e = embed_with_norms(&[8, 8], &[8]).infer().expect_err("refused");
+    assert_eq!(
+        e.message,
+        "gamma should have 1 dimension, dimension size known, and same hidden size as word_embedding."
+    );
+}
+
 #[test]
 fn skip_layer_normalization_types_its_statistics_as_float() {
     for op in ["SkipLayerNormalization", "SkipSimplifiedLayerNormalization"] {
