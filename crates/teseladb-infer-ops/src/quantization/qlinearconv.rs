@@ -334,6 +334,20 @@ impl OpKernel for QLinearConv {
         Ok(true)
     }
 
+    fn packed_bytes(&self) -> usize {
+        self.packed_w.as_ref().map_or(0, |w| w.groups.iter().map(PackedQuantB::size_in_bytes).sum())
+    }
+
+    /// The filters of each group packed, the same with every kernel: the panels have one layout for all of them.
+    fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
+        if input != IN_W || weight.shape().rank() <= 2 {
+            return None;
+        }
+        let shape = GroupShape::of(&signed_dims(weight.shape()), self.conv_attrs.group)?;
+        let group = PackedQuantB::bytes_for(shape.output_channels, shape.kernel_dim);
+        Some(group.and_then(|g| g.checked_mul(shape.groups)).unwrap_or(usize::MAX))
+    }
+
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
         if self.act_signed { self.run::<i8>(ctx) } else { self.run::<u8>(ctx) }
     }

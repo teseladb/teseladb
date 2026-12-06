@@ -275,6 +275,30 @@ impl OpKernel for Attention {
         self.packed = Some((packed, *weights.shape()));
         Ok(true)
     }
+
+    fn packed_bytes(&self) -> usize {
+        self.packed
+            .as_ref()
+            .map_or(0, |(heads, _)| heads.iter().flatten().map(PackedB::size_in_bytes).sum())
+    }
+
+    /// The panels of each head have one layout with every kernel.
+    fn pre_pack_bound(&self, input: usize, weights: &Tensor<'_>) -> Option<usize> {
+        if input != WEIGHTS || weights.dtype() != DataType::F32 || weights.shape().rank() != 2 {
+            return None;
+        }
+        let dims = weights.shape().dims();
+        let sizes = self.qkv_hidden_sizes(dims)?;
+        if dims[1] != sizes.iter().sum::<usize>() {
+            return None;
+        }
+        let n = self.base.num_heads;
+        let bytes = sizes.iter().try_fold(0usize, |acc, &size| {
+            let head = PackedB::bytes_for(size / n, dims[0])?;
+            acc.checked_add(head.checked_mul(n)?)
+        });
+        Some(bytes.unwrap_or(usize::MAX))
+    }
 }
 
 fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {

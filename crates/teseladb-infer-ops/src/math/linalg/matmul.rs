@@ -264,6 +264,20 @@ impl OpKernel for MatMul {
         self.packed = Some(Packed { b, shape: *weight.shape() });
         Ok(true)
     }
+
+    fn packed_bytes(&self) -> usize {
+        self.packed.as_ref().map_or(0, |p| p.b.size_in_bytes())
+    }
+
+    /// The panels of B have one layout with every kernel.
+    fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
+        if input != 1 || weight.dtype() != DataType::F32 || weight.shape().rank() != 2 {
+            return None;
+        }
+        let dims = weight.shape().dims();
+        let (k, n) = if self.trans_b { (dims[1], dims[0]) } else { (dims[0], dims[1]) };
+        Some(PackedB::bytes_for(n, k).unwrap_or(usize::MAX))
+    }
 }
 
 /// Builds the kernel from the node's attributes, as the original's constructor.

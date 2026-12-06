@@ -79,6 +79,14 @@ impl OpKernel for QLinearMatMul {
         self.base.pre_pack(input, weight)
     }
 
+    fn packed_bytes(&self) -> usize {
+        self.base.packed_bytes()
+    }
+
+    fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
+        self.base.pre_pack_bound(input, weight)
+    }
+
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
         let a = ctx.required_input(IN_A)?;
         let b_input = if self.base.packed_b.is_some() { None } else { ctx.input(IN_B) };

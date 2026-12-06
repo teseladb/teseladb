@@ -59,22 +59,11 @@ impl OpKernel for ConvTranspose {
 
     /// The original's `ConvTranspose<float>::PrePack`: the filter (input 1) transposed group by group.
     fn pre_pack(&mut self, input: usize, weight: &Tensor<'_>) -> Result<bool, KernelError> {
-        if input != 1 || weight.dtype() != DataType::F32 || weight.shape().rank() <= 2 {
-            return Ok(false);
-        }
+        let Some((k, n, group)) = self.packing(input, weight) else { return Ok(false) };
         let dims = signed_dims(weight.shape());
-        let group = self.attrs.conv.group;
-        if group <= 0 {
-            return Ok(false);
-        }
-        let k = (dims[0] / group) as usize;
-        let n: usize = dims[1..].iter().map(|&d| d as usize).product();
-        if n * k == 0 || n == 1 || k == 1 {
-            return Ok(false);
-        }
         let data = weight.as_slice::<f32>()?;
         let per_group = n * k;
-        let mut packed = vec![0.0f32; per_group * group as usize];
+        let mut packed = vec![0.0f32; per_group * group];
         for (src, dst) in data.chunks_exact(per_group).zip(packed.chunks_exact_mut(per_group)) {
             // The original's `MlasTranspose` of `k` rows by `n` columns.
             for r in 0..k {
@@ -86,9 +75,42 @@ impl OpKernel for ConvTranspose {
         self.transposed_filter = Some((packed, dims));
         Ok(true)
     }
+
+    fn packed_bytes(&self) -> usize {
+        self.transposed_filter.as_ref().map_or(0, |(data, _)| data.len() * size_of::<f32>())
+    }
+
+    /// The transposed filter has as many values as the filter, with every kernel.
+    fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
+        let (k, n, group) = self.packing(input, weight)?;
+        Some(
+            k.checked_mul(n)
+                .and_then(|x| x.checked_mul(group))
+                .and_then(|x| x.checked_mul(size_of::<f32>()))
+                .unwrap_or(usize::MAX),
+        )
+    }
 }
 
 impl ConvTranspose {
+    /// The rows and columns of the filter of one group, and the groups, when the kernel packs input `input`.
+    fn packing(&self, input: usize, weight: &Tensor<'_>) -> Option<(usize, usize, usize)> {
+        if input != 1 || weight.dtype() != DataType::F32 || weight.shape().rank() <= 2 {
+            return None;
+        }
+        let dims = signed_dims(weight.shape());
+        let group = self.attrs.conv.group;
+        if group <= 0 {
+            return None;
+        }
+        let k = (dims[0] / group) as usize;
+        let n: usize = dims[1..].iter().map(|&d| d as usize).product();
+        if n * k == 0 || n == 1 || k == 1 {
+            return None;
+        }
+        Some((k, n, group as usize))
+    }
+
     /// The original's `ConvTranspose<float>::DoConvTranspose` without dynamic padding.
     fn do_conv_transpose(
         &self,

@@ -72,6 +72,20 @@ impl MatMulIntegerBase {
         Ok(true)
     }
 
+    /// The bytes of the packed `B`.
+    pub(crate) fn packed_bytes(&self) -> usize {
+        self.packed_b.as_ref().map_or(0, |p| p.packed.size_in_bytes())
+    }
+
+    /// The bytes of `B` once packed, the same with every kernel: the panels have one layout for all of them.
+    pub(crate) fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
+        if input != self.b_index || weight.shape().rank() != 2 {
+            return None;
+        }
+        let (k, n) = (weight.shape().dims()[0], weight.shape().dims()[1]);
+        Some(PackedQuantB::bytes_for(n, k).unwrap_or(usize::MAX))
+    }
+
     /// `B` of the run: the packed weight, or the input's bytes, with its shape and sign.
     pub(crate) fn b<'t>(
         &'t self,
@@ -131,6 +145,14 @@ const IN_B: usize = 1;
 impl OpKernel for MatMulInteger {
     fn pre_pack(&mut self, input: usize, weight: &Tensor<'_>) -> Result<bool, KernelError> {
         self.base.pre_pack(input, weight)
+    }
+
+    fn packed_bytes(&self) -> usize {
+        self.base.packed_bytes()
+    }
+
+    fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
+        self.base.pre_pack_bound(input, weight)
     }
 
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {

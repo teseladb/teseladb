@@ -4,7 +4,9 @@
 //! original's operator tester for the translated tests, on the CPU only. A job has one thread unless the test gives it
 //! more ([`OpTester::set_threads`]); its tasks then run in turn on the test's thread, and the tester counts them.
 //! Before the run the kernel gets each weight of the graph to reorder, as a prepared model gives it, unless the test
-//! turns that off ([`OpTester::set_pre_pack`]); the tester counts the weights it keeps.
+//! turns that off ([`OpTester::set_pre_pack`]); the tester counts the weights it keeps, and checks that a kernel that
+//! keeps one counts its bytes and that the bound it gave beforehand covers them, and that one that keeps none gave none
+//! (026 FR-121: the memory of a prepared model and the bound the importer works out).
 //!
 //! The comparison takes the same element type and shape and, element by element, equal integers and booleans, and
 //! floats within `atol + rtol * |expected|` (two NaN equal, an infinity only equal to itself). The default tolerances
@@ -19,6 +21,24 @@ use teseladb_infer::model::{
 };
 use teseladb_infer::shape::{infer_model, merge_shape};
 use teseladb_infer::tensor::{DataType, Element, JobMemory, SymbolicShape, Tensor, TensorShape};
+
+/// A kernel that packed the weight of input `input` (`packed`) kept bytes (`kept`) within the bound it gave before
+/// (`bound`); one that did not pack it kept nothing and gave no bound.
+fn check_packed_bytes(
+    input: usize,
+    packed: bool,
+    bound: Option<usize>,
+    kept: usize,
+) -> Result<(), String> {
+    match (packed, bound) {
+        // An empty weight packs into nothing.
+        (true, Some(b)) if kept <= b && (kept > 0 || b == 0) => Ok(()),
+        (false, None) if kept == 0 => Ok(()),
+        _ => Err(format!(
+            "input {input}: packed {packed}, {kept} bytes kept, bound {bound:?} given beforehand"
+        )),
+    }
+}
 
 /// The opset version of the standard domain a test runs at unless it names one: the last the executor loads.
 pub(crate) const LATEST_OPSET: i64 = 26;
@@ -405,10 +425,14 @@ impl OpTester {
         let mut kernel = kernel.create(node, &graph).map_err(|e| e.to_string())?;
         if self.pre_pack {
             for (i, operand) in self.inputs.iter().enumerate() {
-                if operand.initializer
-                    && !operand.missing
-                    && kernel.pre_pack(i, &operand.tensor).map_err(|e| e.to_string())?
-                {
+                if !operand.initializer || operand.missing {
+                    continue;
+                }
+                let bound = kernel.pre_pack_bound(i, &operand.tensor);
+                let before = kernel.packed_bytes();
+                let packed = kernel.pre_pack(i, &operand.tensor).map_err(|e| e.to_string())?;
+                check_packed_bytes(i, packed, bound, kernel.packed_bytes() - before)?;
+                if packed {
                     self.pre_packed.set(self.pre_packed.get() + 1);
                 }
             }
