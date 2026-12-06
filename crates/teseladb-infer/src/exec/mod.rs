@@ -13,10 +13,13 @@ pub mod controlflow;
 pub mod executor;
 pub mod frame;
 pub mod kernel;
+pub mod parallel;
 pub mod registry;
 
 #[cfg(test)]
 mod kernel_tests;
+#[cfg(test)]
+mod parallel_tests;
 #[cfg(test)]
 mod tests;
 
