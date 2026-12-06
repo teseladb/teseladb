@@ -7,3 +7,4 @@ mod matmul_integer;
 mod qlinearconv_op;
 mod quantize_linear;
 mod quantize_linear_matmul;
+mod split;

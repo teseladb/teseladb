@@ -145,6 +145,33 @@ impl Path {
         }
     }
 
+    /// The rows of the output one call of the kernel computes, the `StrideM` of the original's dispatch the path
+    /// runs under: the portable one 16, `MlasGemmU8X8DispatchNeon` and `MlasGemmX8S8DispatchNeon` 4, `UDOT`, `SDOT`,
+    /// `UMMLA` and `SMMLA` 8, SSE2 and SSE4.1 1, the AVX2 dispatches (also with the AVX-VNNI and AVX-512 kernels) 6,
+    /// AVX-VNNI-INT8 4 and AMX 32.
+    pub(crate) fn stride_m(self) -> usize {
+        match self {
+            Path::Scalar => 16,
+            #[cfg(target_arch = "aarch64")]
+            Path::NeonWiden => 4,
+            #[cfg(target_arch = "aarch64")]
+            Path::Udot | Path::Sdot | Path::Ummla | Path::Smmla => 8,
+            #[cfg(target_arch = "x86_64")]
+            Path::Sse2Widen | Path::Sse41Maddubs => 1,
+            #[cfg(target_arch = "x86_64")]
+            Path::Avx2Maddubs
+            | Path::Avx2Widen
+            | Path::AvxVnni
+            | Path::Avx512Maddubs
+            | Path::Avx512Vnni
+            | Path::Avx512Widen => 6,
+            #[cfg(target_arch = "x86_64")]
+            Path::VnniInt8Uu | Path::VnniInt8Ss | Path::VnniInt8Su => 4,
+            #[cfg(target_arch = "x86_64")]
+            Path::Amx => 32,
+        }
+    }
+
     /// Whether the kernel adds the products of each pair of `K` in 16 bits with saturation.
     pub(crate) fn saturates(self) -> bool {
         #[cfg(target_arch = "x86_64")]
@@ -273,6 +300,13 @@ impl QuantKernel {
     #[must_use]
     pub fn saturates(self, a_signed: bool, b_signed: bool) -> bool {
         self.path(a_signed, b_signed).saturates()
+    }
+
+    /// The rows of the output one call of the kernel computes for these signs, the original's
+    /// `MlasQgemmGetKernelOutputCnt`.
+    #[must_use]
+    pub fn output_count(self, a_signed: bool, b_signed: bool) -> usize {
+        self.path(a_signed, b_signed).stride_m()
     }
 
     /// The kernel that runs a product of these signs.

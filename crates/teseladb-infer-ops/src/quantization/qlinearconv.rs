@@ -16,10 +16,12 @@
 
 use std::borrow::Cow;
 
+use teseladb_infer::exec::parallel::degree_of_parallelism;
 use teseladb_infer::exec::{
     KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
 };
 use teseladb_infer::tensor::{DataType, Element, Tensor};
+use teseladb_infer_math::parallel::try_simple_parallel;
 use teseladb_infer_math::platform::FloatKernel;
 use teseladb_infer_math::qgemm::{
     PackedQuantB, QGemm, QuantB, QuantKernel, QuantOperand, ZeroPointB,
@@ -137,7 +139,91 @@ struct Params<'a> {
     bias: Option<&'a [i32]>,
 }
 
+/// The original's `ComputeOutputStride` (`qlinearconv.cc:126-167`): the output pixels of one task, a multiple of the
+/// rows the kernel computes at once, at least enough for 65,536 multiplications, no more tasks than a bound on the
+/// threads, and the pixels shared among the threads when the filters are large and the output small.
+fn output_stride(
+    degree_of_parallelism: usize,
+    output_image_size: usize,
+    weights: usize,
+    compute_stride: usize,
+) -> usize {
+    const MIN_COMPLEXITY: f64 = 64.0 * 1024.0;
+    const BIG_WEIGHT: usize = 1024 * 1024;
+    let compute_stride = compute_stride.max(1);
+    let min_stride = (MIN_COMPLEXITY / weights.max(1) as f64).ceil() as usize;
+    let mut stride = compute_stride;
+    if stride < min_stride {
+        stride = min_stride.div_ceil(stride) * stride;
+    }
+    let task_count = output_image_size.div_ceil(stride);
+    let large_jobs = if cfg!(target_arch = "aarch64") {
+        degree_of_parallelism << 6
+    } else {
+        degree_of_parallelism * 5
+    };
+    if task_count > large_jobs {
+        stride = output_image_size.div_ceil(large_jobs).div_ceil(compute_stride) * compute_stride;
+    }
+    if weights >= BIG_WEIGHT && task_count < degree_of_parallelism / 8 {
+        stride = output_image_size.div_ceil(degree_of_parallelism).max(min_stride);
+    }
+    stride.max(1)
+}
+
+/// The sizes a stripe of output pixels works with.
+#[derive(Clone, Copy)]
+struct Stripe {
+    kernel_dim: usize,
+    output_image_size: usize,
+    gout: usize,
+    m: usize,
+}
+
 impl QLinearConv {
+    /// One task of the original's `conv_worker`: the pixels from `start` on, as many as `sums` has rows; for each group
+    /// the product of their columns by the group's filters into `sums`, then their requantization into `out`.
+    fn stripe<T: QuantByte>(
+        &self,
+        s: &Stripe,
+        start: usize,
+        (cols, packs): (&[u8], &[PackedQuantB]),
+        params: &Params<'_>,
+        requant: &Requant<'_>,
+        (sums, out): (&mut [i32], &mut [T]),
+    ) -> Result<(), KernelError> {
+        let count = sums.len() / s.m.max(1);
+        let mut rows = vec![0u8; count * s.kernel_dim];
+        for (g, packed) in packs.iter().enumerate() {
+            let col = &cols[g * s.kernel_dim * s.output_image_size..];
+            // The columns as the rows of the product: one row per output pixel (channels last).
+            for (pixel, row) in rows.chunks_exact_mut(s.kernel_dim.max(1)).enumerate() {
+                for (kd, v) in row.iter_mut().enumerate() {
+                    *v = col[kd * s.output_image_size + start + pixel];
+                }
+            }
+            let zero_point_b = if params.w_zero_point_is_uniform {
+                ZeroPointB::Tensor(params.w_zero_points[0])
+            } else {
+                ZeroPointB::Column(&params.w_zero_points[g * s.gout..])
+            };
+            QGemm {
+                m: count,
+                n: s.gout,
+                k: s.kernel_dim,
+                a: QuantOperand { data: &rows, ld: s.kernel_dim, signed: self.act_signed },
+                zero_point_a: params.x_zero_point,
+                b: QuantB::Packed(packed),
+                zero_point_b,
+            }
+            .run(self.kernel, &mut sums[g * s.gout..], s.m)
+            .map_err(|e| invalid(e.to_string()))?;
+        }
+        let window = Window { start_m: 0, start_n: 0, count_m: count, count_n: s.m };
+        requantize_output(self.float_kernel, sums, s.m, out, s.m, requant, window)
+            .map_err(|e| invalid(format!("{e:?}")))
+    }
+
     /// The original's `ComputeOffset`, `ComputeOutputScale` and checks of the filters' zero point and the bias.
     fn params<'a>(&self, ctx: &KernelContext<'a>, m: i64) -> Result<Params<'a>, KernelError> {
         let x_zero_point = ctx.required_input(IN_X_ZERO_POINT)?;
@@ -247,6 +333,7 @@ impl QLinearConv {
             (None, None) => return Err(KernelError::MissingInput { index: IN_W }),
         };
         let x_data = bytes(x)?;
+        let parallel = ctx.parallel();
         let y = ctx.required_output(0, shape_of(&y_dims)?)?.as_mut_slice::<T>()?;
         if y.is_empty() {
             return Ok(());
@@ -264,10 +351,17 @@ impl QLinearConv {
             dilations: &dilations,
             pads: &pads,
         };
-        let mut col = vec![0u8; kernel_dim * output_image_size];
-        let mut rows = vec![0u8; kernel_dim * output_image_size];
+        let mut cols = vec![0u8; packs.len() * kernel_dim * output_image_size];
         let mut sums = vec![0i32; output_image_size * m];
         let mut nhwc = vec![T::from_i32(0); output_image_size * m];
+        // `qlinearconv.cc:733-752`: stripes of output pixels, as many rows as the product's kernel computes at once.
+        let compute_stride = self.kernel.output_count(self.act_signed, w_signed);
+        let stride_m = output_stride(
+            degree_of_parallelism(parallel),
+            output_image_size,
+            gout * kernel_dim,
+            compute_stride,
+        );
         let requant = Requant {
             bias: params.bias,
             scale: if params.output_scales.len() > 1 {
@@ -277,37 +371,36 @@ impl QLinearConv {
             },
             zero_point: params.y_zero_point,
         };
+        let stripe = Stripe { kernel_dim, output_image_size, gout, m };
         for image in 0..n as usize {
             let x_image = &x_data[image * channels * input_image_size..];
-            for (g, packed) in packs.iter().enumerate() {
+            for (g, col) in
+                cols.chunks_exact_mut((kernel_dim * output_image_size).max(1)).enumerate()
+            {
                 let x_group = &x_image[g * group_input * input_image_size..];
-                im2col_bytes(&geometry, kernel_dim as i64, x_group, &mut col, params.x_zero_point);
-                // The columns as the rows of the product: one row per output pixel (channels last).
-                for (kd, row) in col.chunks_exact(output_image_size.max(1)).enumerate() {
-                    for (p, &v) in row.iter().enumerate() {
-                        rows[p * kernel_dim + kd] = v;
-                    }
-                }
-                let zero_point_b = if params.w_zero_point_is_uniform {
-                    ZeroPointB::Tensor(params.w_zero_points[0])
-                } else {
-                    ZeroPointB::Column(&params.w_zero_points[g * gout..])
-                };
-                QGemm {
-                    m: output_image_size,
-                    n: gout,
-                    k: kernel_dim,
-                    a: QuantOperand { data: &rows, ld: kernel_dim, signed: self.act_signed },
-                    zero_point_a: params.x_zero_point,
-                    b: QuantB::Packed(packed),
-                    zero_point_b,
-                }
-                .run(self.kernel, &mut sums[g * gout..], m)
-                .map_err(|e| invalid(e.to_string()))?;
+                im2col_bytes(&geometry, kernel_dim as i64, x_group, col, params.x_zero_point);
             }
-            let window = Window { start_m: 0, start_n: 0, count_m: output_image_size, count_n: m };
-            requantize_output(self.float_kernel, &sums, m, &mut nhwc, m, &requant, window)
-                .map_err(|e| invalid(format!("{e:?}")))?;
+            // `qlinearconv.cc:853-1033`: one task per stripe, each with its rows of the product of every group and
+            // their requantization, written in place.
+            let tasks: Vec<_> = sums
+                .chunks_mut(stride_m * m)
+                .zip(nhwc.chunks_mut(stride_m * m))
+                .enumerate()
+                .map(|(task, (sums, out))| {
+                    let (cols, packs, params, requant) = (&cols, packs, &params, &requant);
+                    move || {
+                        self.stripe(
+                            &stripe,
+                            task * stride_m,
+                            (cols, packs),
+                            params,
+                            requant,
+                            (sums, out),
+                        )
+                    }
+                })
+                .collect();
+            try_simple_parallel(parallel, tasks)?;
             let y_image = &mut y[image * m * output_image_size..];
             for (p, pixel) in nhwc.chunks_exact(m).enumerate() {
                 for (c, &v) in pixel.iter().enumerate() {

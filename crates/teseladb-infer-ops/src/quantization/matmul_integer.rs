@@ -12,11 +12,11 @@
 use std::borrow::Cow;
 
 use teseladb_infer::exec::{
-    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
+    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel, Parallel,
 };
 use teseladb_infer::tensor::{DataType, Tensor, TensorShape};
 use teseladb_infer_math::qgemm::{
-    PackedQuantB, QGemm, QuantB, QuantKernel, QuantOperand, ZeroPointB,
+    PackedQuantB, QGemm, QuantB, QuantKernel, QuantOperand, ZeroPointB, qgemm_batch,
 };
 
 use super::common::{
@@ -106,33 +106,41 @@ pub(crate) struct Batch {
     pub(crate) b_zero_point: usize,
 }
 
-/// The original's `MlasGemm` of one matrix of the batch into `c`.
+/// The original's `MlasGemmBatch` of the matrices `batch` of the output (`matmul_integer.cc:123`,
+/// `quantize_linear_matmul.cc:172`): one quantized product per matrix, product `i` into the `i`-th `m × n` of `c`, the
+/// batch split over the job's threads.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gemm(
+pub(crate) fn gemm_batch(
     base: &MatMulIntegerBase,
+    parallel: &dyn Parallel,
     (m, n, k): (usize, usize, usize),
     (a, a_signed, zero_point_a): (&[u8], bool, u8),
     (b_data, b_signed): (Option<&[u8]>, bool),
     (b_zero_points, per_column): (&[u8], bool),
-    at: &Batch,
+    batch: &[Batch],
     c: &mut [i32],
 ) -> Result<(), KernelError> {
-    let b = match (&base.packed_b, b_data) {
-        (Some(p), _) => QuantB::Packed(&p.packed),
-        (None, Some(data)) => {
-            QuantB::Plain(QuantOperand { data: &data[at.b..], ld: n, signed: b_signed })
-        }
-        (None, None) => return Err(KernelError::MissingInput { index: base.b_index }),
-    };
-    let zero_point_b = if per_column {
-        ZeroPointB::Column(&b_zero_points[at.b_zero_point..])
-    } else {
-        ZeroPointB::Tensor(b_zero_points[0])
-    };
-    let a = QuantOperand { data: &a[at.a..], ld: k, signed: a_signed };
-    QGemm { m, n, k, a, zero_point_a, b, zero_point_b }
-        .run(base.kernel, c, n)
-        .map_err(|e| invalid(e.to_string()))
+    let products = batch
+        .iter()
+        .map(|at| {
+            let b = match (&base.packed_b, b_data) {
+                (Some(p), _) => QuantB::Packed(&p.packed),
+                (None, Some(data)) => {
+                    QuantB::Plain(QuantOperand { data: &data[at.b..], ld: n, signed: b_signed })
+                }
+                (None, None) => return Err(KernelError::MissingInput { index: base.b_index }),
+            };
+            let zero_point_b = if per_column {
+                ZeroPointB::Column(&b_zero_points[at.b_zero_point..])
+            } else {
+                ZeroPointB::Tensor(b_zero_points[0])
+            };
+            let a = QuantOperand { data: &a[at.a..], ld: k, signed: a_signed };
+            Ok(QGemm { m, n, k, a, zero_point_a, b, zero_point_b })
+        })
+        .collect::<Result<Vec<_>, KernelError>>()?;
+    let outputs = c.chunks_mut((m * n).max(1)).take(batch.len()).collect();
+    qgemm_batch(parallel, base.kernel, &products, outputs, n).map_err(|e| invalid(e.to_string()))
 }
 
 /// The kernel of MatMulInteger.
@@ -186,28 +194,33 @@ impl OpKernel for MatMulInteger {
         };
         let a_bytes = bytes(a)?;
         let a_signed = a.dtype() == DataType::I8;
+        let parallel = ctx.parallel();
         let y = ctx.required_output(0, helper.output_shape()?)?.as_mut_slice::<i32>()?;
         if y.is_empty() {
             return Ok(());
         }
         let (m, n, k) = (helper.m(), helper.n(), helper.k());
-        for (i, &out) in helper.output_offsets().iter().enumerate() {
-            let at = Batch {
+        let batch: Vec<Batch> = (0..helper.output_offsets().len())
+            .map(|i| Batch {
                 a: helper.left_offsets()[i],
                 b: helper.right_offsets()[i],
                 b_zero_point: zp_offsets[i],
-            };
-            gemm(
-                &self.base,
-                (m, n, k),
-                (&a_bytes, a_signed, a_offset),
-                (b_data.as_deref(), b_signed),
-                (&b_offsets, per_column),
-                &at,
-                &mut y[out..],
-            )?;
+            })
+            .collect();
+        // The output's matrices follow one another, as the original's `Y + helper.OutputOffsets()[i]` of `M · N`.
+        if helper.output_offsets().iter().enumerate().any(|(i, &out)| out != i * m * n) {
+            return Err(invalid("MatmulInteger : the output's matrices are not contiguous"));
         }
-        Ok(())
+        gemm_batch(
+            &self.base,
+            parallel,
+            (m, n, k),
+            (&a_bytes, a_signed, a_offset),
+            (b_data.as_deref(), b_signed),
+            (&b_offsets, per_column),
+            &batch,
+            y,
+        )
     }
 
     fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
