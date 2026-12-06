@@ -272,6 +272,10 @@ impl OpKernel for MatMul {
         self.packed.as_ref().map_or(0, |p| p.b.size_in_bytes())
     }
 
+    fn packed_buffers<'s>(&'s self, out: &mut Vec<&'s [u8]>) {
+        out.extend(self.packed.as_ref().map(|p| p.b.bytes()));
+    }
+
     fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
         (Some(self.kernel.name()), None)
     }

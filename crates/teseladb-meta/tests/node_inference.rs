@@ -67,6 +67,8 @@ fn inference(sha: [u8; 32]) -> NodeInference {
         chunkers: BTreeSet::from([1]),
         copies: BTreeSet::from([ModelCopy { name: "acme/m".to_owned(), version: 2, sha256: SHA }]),
         model_memory_free: 256 * MIB,
+        cpu: Default::default(),
+        inference_threads: 4,
     }
 }
 

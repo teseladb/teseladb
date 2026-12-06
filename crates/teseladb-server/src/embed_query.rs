@@ -14,7 +14,9 @@
 //!   the first ones normalized again ([`teseladb_embed::query::cut_dimensions`]), and any other number of dimensions
 //!   is `EmbeddingDimensionMismatch`. A node that does not hold the copy yet answers `EmbeddingModelNotReady`, and so
 //!   does a built-in model while the binary carries no table (026 T061).
-//! - Level 2 answers `EmbeddingInferenceUnavailable` until the inference threads of phase 4 run encoders (T316).
+//! - Level 2 runs on this node's inference threads, in their queue of queries ([`crate::embed_infer`]), within the
+//!   query's deadline, and its vector goes to the core's cache as any other; threads that cannot take the text, or
+//!   take it too late, answer `EmbeddingInferenceUnavailable` (FR-085).
 //! - Level 3, a model of the tenant's provider that the index pins by name, asks the provider with its `queryKey`
 //!   and the query mode ([`embed_provided`], [`crate::embed_provider`]); a tenant without a provider of the model,
 //!   or a provider that does not answer, gives `EmbeddingProviderUnavailable` with the reason.
@@ -31,6 +33,7 @@
 use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use teseladb_embed::cache::{EmbedMode, ModelIdentity, QueryCache, QueryKey};
 use teseladb_embed::provider::Mode;
@@ -53,6 +56,9 @@ use teseladb_wire::error::{
 
 use crate::embed_provider::ProviderAsk;
 use crate::{embed_metrics, embed_models};
+
+/// How long a query text of a model of level 2 waits for the inference threads when its caller gives no deadline.
+const QUERY_WAIT: Duration = Duration::from_secs(30);
 
 /// `--embed-query-cache-bytes` by default: 16 MiB per core (`contracts/options-metrics.md`).
 const DEFAULT_CAPACITY: u64 = 16 << 20;
@@ -149,9 +155,24 @@ pub fn embed(
     models: impl FnOnce() -> Result<EmbeddingModels, CommandError>,
     admit: impl FnOnce() -> Result<(), CommandError>,
 ) -> Result<EmbeddedQuery, CommandError> {
+    embed_until(ask, models, admit, Instant::now() + QUERY_WAIT)
+}
+
+/// [`embed`] within the deadline of the query's operation, which a text of a model of level 2 waits for at most on
+/// the inference threads (026 FR-085).
+///
+/// # Errors
+///
+/// What [`embed`] answers.
+pub fn embed_until(
+    ask: &QueryToEmbed<'_>,
+    models: impl FnOnce() -> Result<EmbeddingModels, CommandError>,
+    admit: impl FnOnce() -> Result<(), CommandError>,
+    deadline: Instant,
+) -> Result<EmbeddedQuery, CommandError> {
     let missed = || {
         admit()?;
-        embed_missed(&models()?, ask)
+        embed_missed_until(&models()?, ask, deadline)
     };
     match key_of(ask) {
         Some(key) => cached(key, missed),
@@ -246,6 +267,19 @@ pub fn embed_missed(
     models: &EmbeddingModels,
     ask: &QueryToEmbed<'_>,
 ) -> Result<Vec<f32>, CommandError> {
+    embed_missed_until(models, ask, Instant::now() + QUERY_WAIT)
+}
+
+/// [`embed_missed`] within `deadline`.
+///
+/// # Errors
+///
+/// What [`embed_missed`] answers.
+pub fn embed_missed_until(
+    models: &EmbeddingModels,
+    ask: &QueryToEmbed<'_>,
+    deadline: Instant,
+) -> Result<Vec<f32>, CommandError> {
     let name = ask.field.catalog_name();
     let Some(pin) = pin_of(ask) else {
         let provided = models.provider_models.get(&ask.tenant).is_some_and(|n| n.contains(name));
@@ -264,14 +298,53 @@ pub fn embed_missed(
     let entry = pinned_entry(models, pin)?;
     match entry.level {
         ModelLevel::Static => embed_static(entry, ask),
-        ModelLevel::Encoder => Err(CommandError::new(
-            EMBEDDING_INFERENCE_UNAVAILABLE,
-            format!(
-                "embedding model {} needs inference threads, which this node does not run",
-                entry.name
-            ),
-        )),
+        ModelLevel::Encoder => embed_encoded(entry, ask, deadline),
         ModelLevel::Provider => Err(provider_unavailable(&entry.name)),
+    }
+}
+
+/// The vector of `ask`'s text with the model of level 2 of `entry`, on this node's inference threads in the queue of
+/// queries, within `deadline` (026 FR-085).
+fn embed_encoded(
+    entry: &ModelEntry,
+    ask: &QueryToEmbed<'_>,
+    deadline: Instant,
+) -> Result<Vec<f32>, CommandError> {
+    let dimensions = ask.field.dimensions.and_then(|d| u32::try_from(d).ok());
+    let infer = crate::embed_infer::InferAsk {
+        queue: crate::inference_pool::QueueKind::Query,
+        tenant: ask.tenant,
+        model: &entry.name,
+        sha256: entry.sha256,
+        role: teseladb_embed::encoder::input::Role::Query,
+        dimensions,
+        deadline,
+    };
+    let texts = vec![ask.text.text.clone()];
+    let mut out = crate::embed_infer::embed(&infer, texts).map_err(|e| e.into_command())?;
+    encoded_vector(&entry.name, out.pop())
+}
+
+/// The dense vector of one text's output of the encoder of model `name`.
+pub(crate) fn encoded_vector(
+    name: &str,
+    out: Option<teseladb_embed::encoder::job::TextOutput>,
+) -> Result<Vec<f32>, CommandError> {
+    use teseladb_embed::encoder::job::Embedding;
+    match out.map(|o| o.result) {
+        Some(Ok(Embedding::Dense(v))) => Ok(v),
+        Some(Ok(Embedding::Sparse(_))) => Err(CommandError::new(
+            BAD_VALUE,
+            format!("embedding model {name} gives the weights of terms, not a vector"),
+        )),
+        Some(Err(why)) => Err(CommandError::new(
+            BAD_VALUE,
+            format!("embedding model {name} gives no vector: {why}"),
+        )),
+        None => Err(CommandError::new(
+            EMBEDDING_INFERENCE_UNAVAILABLE,
+            format!("embedding model {name} gave no output"),
+        )),
     }
 }
 

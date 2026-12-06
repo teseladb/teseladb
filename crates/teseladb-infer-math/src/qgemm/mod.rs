@@ -175,6 +175,12 @@ impl PackedQuantB {
         self.panels.len() + self.sums.len() * size_of::<i32>()
     }
 
+    /// Its panels and its sums as bytes, [`PackedQuantB::size_in_bytes`] of them in all.
+    #[must_use]
+    pub fn buffers(&self) -> [&[u8]; 2] {
+        [&self.panels, crate::plain::bytes_of(&self.sums)]
+    }
+
     /// The bytes a `B` of `k × n` takes once packed, the same with every kernel: the panels have one layout for all of
     /// them. `None` past the address space.
     #[must_use]

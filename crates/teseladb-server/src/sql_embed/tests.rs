@@ -292,7 +292,6 @@ fn the_models_it_cannot_embed_with_answer_their_errors() {
         ("acme/far", EMBEDDING_MODEL_NOT_READY.code, "does not hold its copy"),
         ("acme/builtin", EMBEDDING_MODEL_NOT_READY.code, "table"),
         (teseladb_names::MODEL_DEFAULT, EMBEDDING_MODEL_NOT_READY.code, "table"),
-        ("acme/encoder", EMBEDDING_INFERENCE_UNAVAILABLE.code, "inference threads"),
         ("acme/reranker", EMBEDDING_MODEL_KIND_MISMATCH.code, "embedding model"),
         ("acme/provided", EMBEDDING_PROVIDER_UNAVAILABLE.code, "no provider"),
         ("acme/listed", EMBEDDING_PROVIDER_UNAVAILABLE.code, "no provider"),
@@ -301,6 +300,20 @@ fn the_models_it_cannot_embed_with_answer_their_errors() {
         assert_eq!(got, code, "{name}: {message}");
         assert!(message.contains(says), "{name}: {message}");
     }
+    // 026 T318 (FR-056, FR-085): a model of level 2 is computed when the statement runs, at most 1,000 texts a
+    // statement, on the inference threads; a process without them answers `EmbeddingInferenceUnavailable`.
+    let planned = e.model("acme/encoder").expect("planned");
+    assert_eq!(
+        (planned.dimensions, planned.at_planning, planned.rows_per_statement),
+        (4, false, Some(1_000))
+    );
+    crate::inference_pool::set_node_pool(None);
+    let Err(error) = e.embed("acme/encoder", EmbedMode::Query, &["gato"], &mut Vec::new()) else {
+        panic!("embedded without inference threads");
+    };
+    let (got, message) = coded(error);
+    assert_eq!(got, EMBEDDING_INFERENCE_UNAVAILABLE.code, "{message}");
+    assert!(message.contains("inference threads"), "{message}");
 }
 
 /// A provider's model needs the `embed` privilege on the statement's database.

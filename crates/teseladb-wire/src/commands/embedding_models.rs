@@ -486,8 +486,8 @@ fn list<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, CommandEr
             let i = view.models.nodes.get(n)?;
             Some(Value::Document(
                 Document::new()
-                    .with("_id", int64(n.0))
-                    .with("modelMemoryFreeBytes", int64(i.model_memory_free)),
+                    .with("nodeId", int64(n.0))
+                    .with("freeModelMemoryBytes", int64(i.model_memory_free)),
             ))
         })
         .collect();

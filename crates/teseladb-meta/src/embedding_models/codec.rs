@@ -212,6 +212,11 @@ pub(crate) fn put_inference(e: &mut Encoder, n: &NodeInference) {
         e.str(&c.name).u32(c.version).raw(&c.sha256);
     }
     e.u64(n.model_memory_free);
+    e.var(n.cpu.instructions.len() as u64);
+    for i in &n.cpu.instructions {
+        e.str(i);
+    }
+    e.str(&n.cpu.float_kernel).str(&n.cpu.quant_kernel).u32(n.inference_threads);
 }
 
 /// Reads what [`put_inference`] wrote.
@@ -235,6 +240,12 @@ pub(crate) fn get_inference(d: &mut Decoder<'_>) -> Result<NodeInference, Decode
         n.copies.insert(ModelCopy { name: string(d)?, version: d.u32()?, sha256: sha(d)? });
     }
     n.model_memory_free = d.u64()?;
+    for _ in 0..count(d, 1)? {
+        n.cpu.instructions.insert(string(d)?);
+    }
+    n.cpu.float_kernel = string(d)?;
+    n.cpu.quant_kernel = string(d)?;
+    n.inference_threads = d.u32()?;
     Ok(n)
 }
 

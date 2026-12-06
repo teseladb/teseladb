@@ -331,8 +331,11 @@ check_unsafe_forbidden() {
 # (value_track.rs, 004 FR-052).
 # The handles of a disk that writes through share the table of the files they opened, which each takes the first
 # time it meets a file (durable_files.rs: the log's writer on a thread of its own, a diagnosis run).
+# The board of a level-2 job's split is shared by the inference thread that runs the job and those lent to it, never
+# by a shard (task_board.rs, 026 FR-124).
 LOCK_FILES=(crates/teseladb-io/src/engine/node_engine.rs crates/teseladb-io/src/engine/blocking.rs
-  crates/teseladb-lsm/src/value_track.rs crates/teseladb-io/src/durable_files.rs)
+  crates/teseladb-lsm/src/value_track.rs crates/teseladb-io/src/durable_files.rs
+  crates/teseladb-sys/src/task_board.rs)
 
 check_hot_path_locks() {
   local crate f files=()
@@ -434,7 +437,10 @@ ENGINE_CRATES=(teseladb-io teseladb-sys teseladb-server)
 # thread of its own for a diagnosis run (thread_writer.rs); a node starts neither unless it is told to.
 # The offload threads of blocking.rs are the process's threads that are not shards: a blocking call
 # (a file system call, a file written and synced) waits there instead of on a shard (023 FR-029).
-THREAD_FILES=(crates/teseladb-io/src/engine/node_engine.rs crates/teseladb-io/src/engine/blocking.rs
+# The inference threads run the models of level 2 away from the reactors (026 FR-082); a node starts them only with
+# `--inference-threads`.
+THREAD_FILES=(crates/teseladb-server/src/inference_pool.rs
+crates/teseladb-io/src/engine/node_engine.rs crates/teseladb-io/src/engine/blocking.rs
   crates/teseladb-server/src/shard_client.rs
   crates/teseladb-server/src/procs.rs crates/teseladb-server/src/procs/parent.rs
   crates/teseladb-sys/src/linux/netns.rs

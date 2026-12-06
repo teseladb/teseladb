@@ -941,6 +941,21 @@ impl OpKernel for QLinearConv {
         }
     }
 
+    fn packed_buffers<'s>(&'s self, out: &mut Vec<&'s [u8]>) {
+        use teseladb_infer_math::plain::bytes_of;
+        let Some(prepared) = &self.prepared else { return };
+        match &prepared.w {
+            PreparedW::Gemm(groups) => out.extend(groups.iter().flat_map(PackedQuantB::buffers)),
+            PreparedW::Reordered(reordered) => out.push(reordered),
+            PreparedW::Symmetric { packed, column_sums } => {
+                out.extend([bytes_of(packed), bytes_of(column_sums)]);
+            }
+            PreparedW::SymmetricGemm(packs) => {
+                out.extend(packs.iter().flat_map(SymmPackedB::buffers));
+            }
+        }
+    }
+
     /// The largest of the routes [`OpKernel::pre_pack`] may keep the filters for: packed per group for the general
     /// product (one layout for every kernel), reordered for the depthwise convolution (the filters' bytes), and
     /// packed for the symmetric convolution or the symmetric product with each 8-bit kernel of this machine.

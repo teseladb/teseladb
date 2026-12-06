@@ -15,12 +15,15 @@
 //!   once) and found by its SHA-256 from any core with [`static_model`], so that a core embeds a query text with the
 //!   file alone (026 FR-039). The keeper holds it while the model is loaded; a copy that does not read as a static
 //!   model is not made, and the model does not reach `READY`.
+//! - The file of a `graph` model is checked and prepared when it is loaded, and its copy prepared by the keeper before
+//!   it is announced, once per process ([`crate::embed_prepare`]); it counts the prepared model's bytes in the memory
+//!   of models.
 //! - As Group 0's leader the node moves a model to `READY` once every node has its whole copy and its executor, and
 //!   out of the catalog once a `RETIRING` one is on no node ([`due_state_change`]).
-//! - The built-in models' tables ([`BUILTIN_TABLES`]) are paged in and locked at the start, before any port takes a
-//!   client ([`pin_builtin_tables`]). The binary carries none yet: T061 (`teseladb-embed-default`) puts the default
-//!   model's table there, and T060's `builtin_list.rs` gives the rows each node announces
-//!   (`node_versions::inference`).
+//! - The built-in models' files ([`builtin_files`], the default model's of `teseladb-embed-default`) are paged in and
+//!   locked at the start, before any port takes a client ([`pin_builtin_tables`]), and their static models are held
+//!   for the process ([`hold_builtins`]). The node announces every row of the closed list ([`listed_rows`]) and gives
+//!   Group 0's leader the built-in entries to register ([`builtin_entries`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -46,6 +49,7 @@ use teseladb_wire::commands::embedding_models::{EmbedModelsView, hex, read_porti
 
 use crate::backend::{NodeHandle, ServerBackend};
 use crate::catalog_ops::{CatalogAnswer, CatalogReq};
+use crate::embed_prepare::{ModelBytes, PreparedGraph};
 use crate::logic::NodeMsg;
 
 /// The folder of the copies in the data directory.
@@ -64,12 +68,60 @@ const CORE_WAIT: Duration = Duration::from_secs(5);
 pub const MLOCK_REFUSED_ID: i32 = 9_026_014;
 /// The log line of a copy that could not be made.
 pub const COPY_FAILED_ID: i32 = 9_026_015;
+/// The log line of what the node read of its CPU at the start (FR-009).
+pub const CPU_READ_ID: i32 = 9_026_016;
 /// Where the header of a model file gives the file's length (`contracts/model-catalog.md`, «Fichero de modelo»).
 const HEADER_TOTAL: std::ops::Range<usize> = 32..40;
 
-/// The tables of the built-in models the binary carries, paged in and locked at the start: none until T061 brings the
-/// default model's (`teseladb-embed-default`).
-pub const BUILTIN_TABLES: &[&[u8]] = &[];
+/// The files of the built-in models the binary carries (FR-013): the default model's (`teseladb-embed-default`).
+#[must_use]
+pub fn builtin_files() -> [&'static [u8]; 1] {
+    [teseladb_embed_default::default_model()]
+}
+
+/// The catalog entries of the built-in models (FR-012): each file's, built-in and `READY`, with no memory of models
+/// counted, since the binary's pages hold it. Group 0's leader registers one once every node announces it.
+#[must_use]
+pub fn builtin_entries() -> Vec<ModelEntry> {
+    builtin_files()
+        .iter()
+        .filter_map(|f| entry_of(f).ok())
+        .map(|e| ModelEntry {
+            source: ModelSource::Builtin,
+            state: ModelState::Ready,
+            memory_bytes: 0,
+            ..e
+        })
+        .collect()
+}
+
+/// The rows of the closed list this node announces (FR-012, FR-014): every row with its version and SHA-256, built-in
+/// when the binary carries the row's file, loadable otherwise.
+#[must_use]
+pub fn listed_rows() -> Vec<teseladb_meta::embedding_models::ListedModel> {
+    let carried: Vec<[u8; 32]> = builtin_entries().iter().map(|e| e.sha256).collect();
+    teseladb_embed::builtin_list::CLOSED_LIST
+        .iter()
+        .map(|r| teseladb_meta::embedding_models::ListedModel {
+            name: r.name.to_owned(),
+            version: r.version,
+            sha256: r.sha256,
+            builtin: carried.contains(&r.sha256),
+        })
+        .collect()
+}
+
+/// Makes the static models of the built-in files findable by [`static_model`] for the whole process, read in place
+/// from the binary's pages; once.
+pub fn hold_builtins() {
+    static HELD: std::sync::OnceLock<Vec<Arc<LoadedStatic>>> = std::sync::OnceLock::new();
+    HELD.get_or_init(|| {
+        builtin_files()
+            .into_iter()
+            .filter_map(|f| LoadedStatic::new(ModelBytes::Static(f)).ok())
+            .collect()
+    });
+}
 
 /// The copy of the file `sha` in the data directory `dir`.
 #[must_use]
@@ -81,15 +133,14 @@ fn part_path(dir: &Path, sha: &[u8; 32]) -> PathBuf {
     dir.join(COPIES_DIR).join(format!("{}.{PART_EXT}", hex(sha)))
 }
 
-fn warn(id: i32, msg: &str, attr: String) {
+pub(crate) fn warn(id: i32, msg: &str, attr: String) {
     crate::log::defer(crate::log::Pending { id, msg: msg.to_owned(), attr });
 }
 
 /// Pages in and locks `tables` (FR-014), each in the pool of blocking calls, with a warning when the system refuses
 /// the lock; the node goes on.
-pub fn pin_builtin_tables(tables: &'static [&'static [u8]]) {
-    for t in tables {
-        let t: &'static [u8] = t;
+pub fn pin_builtin_tables(tables: &[&'static [u8]]) {
+    for &t in tables {
         match off_shard(move || teseladb_sys::model_map::pin_static(t)) {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => warn(
@@ -166,8 +217,14 @@ pub fn entry_of(file: &[u8]) -> Result<ModelEntry, String> {
     let param = |k: &str| d.parameter(k).and_then(ParamValue::as_uint);
     let memory_bytes = match m.executor() {
         Executor::Static => file.len() as u64,
-        Executor::Graph => param(exec::PARAM_MEMORY_BYTES)
-            .ok_or_else(|| format!("parameter {} is missing", exec::PARAM_MEMORY_BYTES))?,
+        Executor::Graph => {
+            let bound = param(exec::PARAM_MEMORY_BYTES)
+                .ok_or_else(|| format!("parameter {} is missing", exec::PARAM_MEMORY_BYTES))?;
+            // The graph checked against its descriptor and prepared within that bound, off the reactors (FR-120,
+            // FR-121): a file that does not pass has no entry.
+            crate::embed_prepare::check(file, crate::embed_prepare::node_cpu())?;
+            bound
+        }
     };
     let operator_set = u32::try_from(param(exec::PARAM_OPERATOR_SET).unwrap_or(0))
         .map_err(|_| "the operator set is out of range".to_owned())?;
@@ -279,7 +336,8 @@ pub fn check_part(
         if part.len() as u64 != total {
             return Err(format!("the copy has {} bytes of {total}", part.len()));
         }
-        return entry_of(&part);
+        // Checked in the pool of blocking calls, as the copy of a data directory is.
+        return off_shard(move || entry_of(&part)).map_err(|e| e.to_string())?;
     };
     let (part, path) = (part_path(dir, sha), copy_path(dir, sha));
     let sha = *sha;
@@ -314,24 +372,9 @@ pub struct Keep {
     pub abandon: Duration,
 }
 
-/// The bytes of a copy: a mapped file, or memory on a node without a data directory.
-enum Bytes {
-    Map(ModelMap),
-    Heap(Vec<u8>),
-}
-
-impl Bytes {
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Bytes::Map(m) => m.bytes(),
-            Bytes::Heap(v) => v,
-        }
-    }
-}
-
 /// A static model this process holds: the bytes of its file and where its tokenizer and table lie in them.
 pub struct LoadedStatic {
-    bytes: Bytes,
+    bytes: ModelBytes,
     model: StaticModelFile,
 }
 
@@ -341,7 +384,7 @@ static STATIC_MODELS: Mutex<BTreeMap<[u8; 32], Weak<LoadedStatic>>> = Mutex::new
 
 impl LoadedStatic {
     /// Reads `bytes` as a static model whole and makes it findable by its SHA-256 while it lives.
-    fn new(bytes: Bytes) -> Result<Arc<LoadedStatic>, String> {
+    fn new(bytes: ModelBytes) -> Result<Arc<LoadedStatic>, String> {
         let model = StaticModelFile::read(bytes.bytes()).map_err(|e| e.to_string())?;
         let loaded = Arc::new(LoadedStatic { bytes, model });
         let mut all = STATIC_MODELS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -357,7 +400,7 @@ impl LoadedStatic {
     ///
     /// The reason the file is not a static model.
     pub fn from_file(file: Vec<u8>) -> Result<Arc<LoadedStatic>, String> {
-        LoadedStatic::new(Bytes::Heap(file))
+        LoadedStatic::new(ModelBytes::Heap(file))
     }
 
     /// What was read of the file.
@@ -388,12 +431,13 @@ pub fn static_model(sha: &[u8; 32]) -> Option<Arc<LoadedStatic>> {
     STATIC_MODELS.lock().unwrap_or_else(PoisonError::into_inner).get(sha).and_then(Weak::upgrade)
 }
 
-/// A copy the node holds, alive while it is here: its bytes, or for a static model the model read from them.
+/// A copy the node holds, alive while it is here: the model read from its bytes, static or prepared (`graph`).
 struct Held {
     copy: ModelCopy,
+    /// What it counts in the memory of models: the declared memory of a static model, the bytes of a prepared one.
     memory: u64,
-    _bytes: Option<Bytes>,
     _static: Option<Arc<LoadedStatic>>,
+    _graph: Option<Arc<PreparedGraph>>,
 }
 
 /// Starts the keeper of the node of `h` in the background of shard 0.
@@ -506,7 +550,7 @@ impl Keeper {
                 let p = path.clone();
                 let found = off_shard(move || open_checked(&p, &sha)).map_err(|e| e.to_string())?;
                 match found {
-                    Ok(map) => Bytes::Map(map),
+                    Ok(map) => ModelBytes::Map(map),
                     Err(_) => {
                         let part = part_path(&dir, &sha);
                         if !self.rebuild(&sha, |at, data| {
@@ -521,7 +565,7 @@ impl Keeper {
                             open_checked(&to, &sha)
                         })
                         .map_err(|e| e.to_string())??;
-                        Bytes::Map(map)
+                        ModelBytes::Map(map)
                     }
                 }
             }
@@ -533,7 +577,7 @@ impl Keeper {
                 })? {
                     return Ok(None);
                 }
-                let b = Bytes::Heap(heap);
+                let b = ModelBytes::Heap(heap);
                 if !ModelFile::parse(b.bytes()).is_ok_and(|m| *m.digest() == sha) {
                     return Err("the system collection's portions do not make the file".to_owned());
                 }
@@ -541,16 +585,22 @@ impl Keeper {
             }
         };
         let bytes = pin(bytes, &e.name)?;
-        let (bytes, loaded) = match e.level {
+        let held = match e.level {
             // Read whole once, off the shard: the queries of every core then embed with it.
             ModelLevel::Static => {
                 let loaded =
                     off_shard(move || LoadedStatic::new(bytes)).map_err(|e| e.to_string())??;
-                (None, Some(loaded))
+                Held { copy, memory: e.memory_bytes, _static: Some(loaded), _graph: None }
             }
-            ModelLevel::Encoder | ModelLevel::Provider => (Some(bytes), None),
+            // Prepared once per process in the pool of blocking calls, before the copy is announced (FR-121).
+            ModelLevel::Encoder | ModelLevel::Provider => {
+                let cpu = crate::embed_prepare::node_cpu();
+                let graph = off_shard(move || crate::embed_prepare::prepare(bytes, cpu))
+                    .map_err(|e| e.to_string())??;
+                Held { copy, memory: graph.prepared_bytes(), _static: None, _graph: Some(graph) }
+            }
         };
-        Ok(Some(Held { copy, memory: e.memory_bytes, _bytes: bytes, _static: loaded }))
+        Ok(Some(held))
     }
 
     /// Reads the portions of the file `sha` from the system collection in order, up to the length its header gives,
@@ -586,6 +636,7 @@ impl Keeper {
     fn announce(&mut self) {
         let copies: BTreeSet<ModelCopy> = self.held.values().map(|h| h.copy.clone()).collect();
         let used: u64 = self.held.values().map(|h| h.memory).fold(0, u64::saturating_add);
+        crate::embed_metrics::set_model_bytes(used);
         let now = (copies, self.keep.budget.saturating_sub(used));
         if self.announced.as_ref() == Some(&now) {
             return;
@@ -616,8 +667,8 @@ fn open_checked(path: &Path, sha: &[u8; 32]) -> Result<ModelMap, String> {
 }
 
 /// Pages a mapped copy in and locks it in the pool of blocking calls, with a warning when the system refuses the lock.
-fn pin(bytes: Bytes, name: &str) -> Result<Bytes, String> {
-    let Bytes::Map(mut map) = bytes else { return Ok(bytes) };
+fn pin(bytes: ModelBytes, name: &str) -> Result<ModelBytes, String> {
+    let ModelBytes::Map(mut map) = bytes else { return Ok(bytes) };
     let (map, locked) = off_shard(move || {
         map.page_in();
         let locked = map.lock().map_err(|e| e.to_string());
@@ -631,5 +682,5 @@ fn pin(bytes: Bytes, name: &str) -> Result<Bytes, String> {
             format!("{{\"model\":{name:?},\"error\":{e:?}}}"),
         );
     }
-    Ok(Bytes::Map(map))
+    Ok(ModelBytes::Map(map))
 }

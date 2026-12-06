@@ -60,9 +60,28 @@ pub fn view<T: Plain>(bytes: &[u8]) -> Option<&[T]> {
     Some(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<T>(), bytes.len() / size) })
 }
 
+/// The bytes of `values` where they lie, in the CPU's order: what the node locks in memory for a packed weight.
+#[must_use]
+pub fn bytes_of<T: Plain>(values: &[T]) -> &[u8] {
+    // SAFETY: `T` is one of the sealed plain types, without padding, so each of its bytes is initialized; the slice of
+    // `size_of_val(values)` bytes covers exactly the elements and borrows them for its life, read-only.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(values)) }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::view;
+    use super::{bytes_of, view};
+
+    #[test]
+    fn the_bytes_of_values_are_where_the_values_lie() {
+        let values = [1.0f32, -2.5];
+        let bytes = bytes_of(&values);
+        assert_eq!(bytes.as_ptr(), values.as_ptr().cast::<u8>());
+        assert_eq!(bytes.len(), 8);
+        assert_eq!(view::<f32>(bytes).unwrap(), values);
+        assert!(bytes_of::<i32>(&[]).is_empty());
+        assert_eq!(bytes_of(&[true, false]), [1, 0]);
+    }
 
     #[test]
     fn aligned_bytes_are_read_in_place() {

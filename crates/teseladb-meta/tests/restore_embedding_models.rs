@@ -88,6 +88,8 @@ fn cluster(models: &[&str]) -> Group0Sm {
         executors: BTreeMap::from([("static".to_owned(), 0)]),
         copies,
         model_memory_free: 1 << 30,
+        cpu: Default::default(),
+        inference_threads: 0,
         tokenizers: BTreeSet::new(),
         ..NodeInference::default()
     };

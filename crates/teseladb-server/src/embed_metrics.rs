@@ -23,6 +23,13 @@ use teseladb_range::metrics::{EmbedIndexMetrics, EmbedIndexSeries, level_label};
 use teseladb_types::ModelLevel;
 use teseladb_wire::commands::search_ops::EmbedIndexState;
 
+/// The series of the inference threads (FR-082).
+mod inference;
+pub use inference::{
+    inference_busy, inference_job, inference_job_failed, set_inference_memory,
+    set_inference_queue_depth,
+};
+
 /// The value of the label `reason` of `teseladb_embed_documents_failed_total` for a text the node's model gave no
 /// vector of (`contracts/options-metrics.md`).
 pub const FAILED_BY_MODEL: &str = "model";
@@ -185,6 +192,45 @@ pub fn jobs_bytes() -> u64 {
 /// What the loaded models, with their prepared weights, hold now.
 pub fn set_model_bytes(bytes: u64) {
     MODEL_BYTES.store(bytes, Ordering::Relaxed);
+}
+
+/// `teseladb_embed_model_prepare_seconds{model}` and `teseladb_embed_model_prepared_bytes{model}`: each `graph`
+/// model this process holds prepared, by name, with the seconds its preparation took and its bytes (026 FR-121).
+static PREPARED: std::sync::Mutex<BTreeMap<String, (f64, u64)>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Model `name` was prepared in `seconds` and takes `bytes`.
+pub fn set_prepared(name: &str, seconds: f64, bytes: u64) {
+    let mut all = PREPARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    all.insert(name.to_owned(), (seconds, bytes));
+}
+
+/// The prepared model `name` is no longer held.
+pub fn forget_prepared(name: &str) {
+    PREPARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(name);
+}
+
+/// The seconds of preparation and the bytes of the prepared model `name`, if this process holds it.
+#[must_use]
+pub fn prepared_of(name: &str) -> Option<(f64, u64)> {
+    PREPARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(name).copied()
+}
+
+fn prepared_series(out: &mut String) {
+    use crate::sql::metrics::escape;
+    let all = PREPARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let name = "teseladb_embed_model_prepare_seconds";
+    let _ = writeln!(out, "# HELP {name} Seconds the preparation of each graph model took.");
+    let _ = writeln!(out, "# TYPE {name} gauge");
+    for (model, (seconds, _)) in &all {
+        let _ = writeln!(out, "{name}{{model=\"{}\"}} {seconds}", escape(model));
+    }
+    let name = "teseladb_embed_model_prepared_bytes";
+    let _ = writeln!(out, "# HELP {name} Bytes of each prepared graph model.");
+    let _ = writeln!(out, "# TYPE {name} gauge");
+    for (model, (_, bytes)) in &all {
+        let _ = writeln!(out, "{name}{{model=\"{}\"}} {bytes}", escape(model));
+    }
 }
 
 /// `teseladb_embed_queue_bytes`: the texts waiting in the queues of levels 2 and 3 (`--embed-queue-bytes`).
@@ -412,7 +458,9 @@ pub fn render(out: &mut String, cores: usize, indexes: &[EmbedIndexSeries]) {
     ] {
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}");
     }
+    prepared_series(out);
     provider_series(out);
+    inference::inference_series(out);
 }
 
 /// The four labels that name the index of `s`: `tenant`, `db`, `coll` and `index`, escaped.
