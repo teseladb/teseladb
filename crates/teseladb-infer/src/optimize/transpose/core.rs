@@ -13,7 +13,8 @@ use super::api::{Api, ValueConsumers};
 use super::handlers::help_handle_unsqueeze;
 use super::optimize::get_handler;
 use super::quant::{
-    DqToLookPast, dq_with_const_input_and_single_consumer, make_qdq_node_unit,
+    DqToLookPast, QuantizationMode, can_transpose_input_with_qdq,
+    dq_with_const_input_and_single_consumer, is_axis_in_range_for_perm, make_qdq_node_unit,
     make_squeeze_or_unsqueeze, make_transpose, quantization_info, replace_value_references,
 };
 use super::util::{
@@ -243,11 +244,16 @@ pub fn transpose_input(
     perm_inv: &[i64],
 ) {
     let Some(input) = api.inputs(node).get(i).copied().flatten() else { return };
+    // A DequantizeLinear per axis whose axis `perm_inv` does not index cannot be transposed.
+    if !can_transpose_input_with_qdq(api, Some(input), perm_inv) {
+        return;
+    }
     let mut constant = api.get_local_constant(Some(input));
     let mut dq_to_look_past: Option<DqToLookPast> = None;
     let mut constant_dq_input = None;
     if constant.is_none()
         && let Some(dq) = dq_with_const_input_and_single_consumer(api, Some(input))
+            .filter(|dq| dq.can_set_transposed_input(perm_inv))
     {
         let dq_input = dq.input0(api);
         constant = api.get_local_constant(dq_input);
@@ -298,7 +304,11 @@ pub fn transpose_input(
     let mut inp_node = api.producer(Some(input));
     if let Some(p) = inp_node
         && api.op_type(p) == "DequantizeLinear"
-        && let Some(info) = quantization_info(api, p).filter(|q| q.mode.is_supported())
+        && let Some(info) = quantization_info(api, p).filter(|q| {
+            q.mode.is_supported()
+                && (q.mode != QuantizationMode::PerAxis
+                    || is_axis_in_range_for_perm(q.norm_axis, perm_inv))
+        })
     {
         dq_to_look_past = Some(DqToLookPast::new(p, info));
         let dq_input = api.inputs(p)[0];

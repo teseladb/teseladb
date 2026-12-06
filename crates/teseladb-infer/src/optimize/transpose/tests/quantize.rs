@@ -94,3 +94,40 @@ fn q_linear_softmax() {
         });
     }
 }
+
+/// The original's `PerAxisQAxisExceedsTransposePermNoOpt`: a QuantizeLinear of axis 4 after a Transpose of perm
+/// `[1, 0]` whose output is declared of rank 5; the optimizer leaves the Transpose before the Q.
+#[test]
+fn per_axis_q_axis_exceeds_transpose_perm_no_opt() {
+    let mut b = TestBuilder::new(18);
+    let input = b.input(DataType::F32, None);
+    b.feed_range(input, &[1, 1], 0.0, 1.0);
+    let identity_out = b.intermediate();
+    let transpose_out = b.intermediate();
+    b.b.graph.values[transpose_out as usize].ty = Some(ValueType {
+        dtype: DataType::F32,
+        shape: Some(SymbolicShape::new(vec![Dim::Unknown; 5]).expect("a shape")),
+    });
+    let output = b.output();
+    let dq_input = b.input(DataType::U8, Some(&[1]));
+    b.feed_values(dq_input, &[1], &[1.0]);
+    let dq_output = b.output();
+    b.node("Identity", &[input], &[identity_out]);
+    let transpose = b.node("Transpose", &[identity_out], &[transpose_out]);
+    b.ints(transpose, "perm", &[1, 0]);
+    let q_scale = b.init_f32(&[3], &[0.05; 3]);
+    let q_zero_point = b.init_u8(&[3], &[0; 3]);
+    let quantize = b.node("QuantizeLinear", &[transpose_out, q_scale, q_zero_point], &[output]);
+    b.int(quantize, "axis", 4);
+    let dq_scale = b.init_f32(&[], &[0.05]);
+    let dq_zero_point = b.init_u8(&[], &[0]);
+    b.node("DequantizeLinear", &[dq_input, dq_scale, dq_zero_point], &[dq_output]);
+    check(b, |g| {
+        assert_eq!(count(g, "Transpose"), 1);
+        assert_eq!(count(g, "QuantizeLinear"), 1);
+        assert_eq!(count(g, "DequantizeLinear"), 1);
+        let q = g.nodes.iter().find(|n| n.op_type == "QuantizeLinear").expect("the Q");
+        let producer = g.nodes.iter().find(|n| n.outputs.contains(&q.inputs[0]));
+        assert_eq!(producer.map(|n| n.op_type.as_str()), Some("Transpose"));
+    });
+}
