@@ -437,6 +437,29 @@ fn gather_nonconst_indices_no_opt() {
     }
 }
 
+/// The original's `TestSliceDefaultAxesStartsLengthExceedsRankNoOpt`: 3 starts for a Transpose of rank 2.
+#[test]
+fn slice_default_axes_starts_length_exceeds_rank_no_opt() {
+    let mut b = TestBuilder::new(18);
+    let input0_arg = b.input(DataType::F32, None);
+    b.feed_range(input0_arg, &[2, 4], 0.0, 1.0);
+    let input1_arg = b.input(DataType::I64, Some(&[3]));
+    b.feed_values(input1_arg, &[3], &[0.0, 0.0, 0.0]);
+    let input2_arg = b.input(DataType::I64, Some(&[3]));
+    b.feed_values(input2_arg, &[3], &[1.0, 1.0, 1.0]);
+    let transpose_1_out_0 = b.intermediate();
+    let slice_1_out_0 = b.intermediate();
+    let transpose_2_out_0 = b.output();
+    let transpose_1 = b.node("Transpose", &[input0_arg], &[transpose_1_out_0]);
+    b.ints(transpose_1, "perm", &[1, 0]);
+    b.node("Slice", &[transpose_1_out_0, input1_arg, input2_arg], &[slice_1_out_0]);
+    let transpose_2 = b.node("Transpose", &[slice_1_out_0], &[transpose_2_out_0]);
+    b.ints(transpose_2, "perm", &[1, 0]);
+    check(b, |g| {
+        assert_eq!(count(g, "Transpose"), 2);
+    });
+}
+
 /// The original's `TestTile`.
 #[test]
 fn tile() {
