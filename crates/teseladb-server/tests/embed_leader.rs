@@ -6,7 +6,7 @@
 //! the queue from the embedding mark; losing it drops what was in flight. The provider is a local
 //! fake that answers the client's requests in this process: no network, no key.
 
-use teseladb_embed::derived::{Content, Reason, digest};
+use teseladb_embed::derived::{Content, Reason, TermPassage, digest};
 use teseladb_embed::provider::TextResult;
 use teseladb_embed::provider::{
     ApiShape, BatchLimits, ClientConfig, Job, Mode, Outcome, Reply, Request, Step,
@@ -336,6 +336,34 @@ fn a_batch_of_the_inference_threads_gives_passages_and_tries_a_failed_text_again
     assert_eq!(made.orders.len(), 1);
     assert_eq!(made.orders[0].content, Content::NoVector(Reason::EncoderFailed));
     assert_eq!((made.done.len(), made.retried.len()), (1, 0));
+}
+
+/// 026 T345 (FR-065, FR-095): a sparse model's ids and weights become the terms of each passage, one order per
+/// version with the retired bytes, the term of an id its decimal; a failed text goes back once like a vector's.
+#[test]
+fn a_batch_of_a_sparse_model_gives_the_terms_of_each_passage() {
+    let mut leader = EmbedLeader::new(CAP);
+    let first = Committed { retired: 40, ..committed(1, 10, "gato") };
+    leader.assume(ID, SHAPE, v(9), v(0), [first, committed(2, 11, "broken")]);
+    let batch = leader.next_batch(ID, 2);
+    let results = vec![Ok(vec![(7, 1.5), (2054, 0.25)]), Err("not a number".to_owned())];
+    let made = leader.encoder_term_orders(ID, &batch, &results);
+    assert_eq!(made.orders.len(), 1);
+    let order = &made.orders[0];
+    assert_eq!((order.first, order.last, order.retired), (0, true, 40));
+    let terms = vec![("7".to_owned(), 1.5), ("2054".to_owned(), 0.25)];
+    let passage = TermPassage { ordinal: 0, start: 0, end: 4, terms };
+    assert_eq!(order.content, Content::Terms(vec![passage]));
+    assert_eq!(made.done.iter().map(|p| p.version).collect::<Vec<_>>(), [v(10)]);
+    assert_eq!(made.retried.iter().map(|p| p.version).collect::<Vec<_>>(), [v(11)]);
+    // A version halfway, whose one passage applied, gets its last order without terms.
+    let mut leader = EmbedLeader::new(CAP);
+    leader.assume(ID, SHAPE, v(9), v(0), [Committed { next: 1, ..committed(3, 12, "gato") }]);
+    let batch = leader.next_batch(ID, 1);
+    let made = leader.encoder_term_orders(ID, &batch, &[Ok(vec![(7, 1.0)])]);
+    assert_eq!(made.orders.len(), 1);
+    assert_eq!((made.orders[0].first, made.orders[0].last), (1, true));
+    assert_eq!(made.orders[0].content, Content::Terms(vec![]));
 }
 
 #[test]

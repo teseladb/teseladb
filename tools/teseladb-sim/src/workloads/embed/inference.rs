@@ -160,7 +160,11 @@ impl Inference {
         }
         let texts: Vec<&str> =
             versions.iter().flat_map(|(_, t)| t.iter().map(String::as_str)).collect();
-        let mut all = Models::get().embed(&texts, Role::Document).into_iter();
+        let mut all = match index {
+            super::SPARSE_INDEX => Models::get().expand(&texts),
+            _ => Models::get().embed(&texts, Role::Document),
+        }
+        .into_iter();
         let results = versions
             .iter()
             .map(|(k, t)| (Some(k.clone()), all.by_ref().take(t.len()).collect()))

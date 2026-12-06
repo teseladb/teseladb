@@ -263,6 +263,51 @@ fn import_with(
         .file
 }
 
+/// Terms of the sparse test model: one per token of [`TOKENIZER_JSON`].
+pub const SPARSE_TERMS: u32 = 13;
+/// The first token of [`TOKENIZER_JSON`] that is a word: the ones before are special.
+const FIRST_WORD: u32 = 4;
+
+/// The logit the sparse test model gives term `term` for token `token`: a word weighs its own term and, less, the
+/// next one; every other pair, and every special token, is below 0.
+pub fn sparse_logit(token: u32, term: u32) -> f32 {
+    match () {
+        () if token < FIRST_WORD => -1.0,
+        () if term == token => 1.0 + token as f32 / 4.0,
+        () if term == token + 1 => 0.5,
+        () => -1.0,
+    }
+}
+
+/// The weight of token `token` in the query weight table of the sparse test model.
+pub fn sparse_query_weight(token: u32) -> f32 {
+    (token % 5) as f32 / 2.0 + 0.25
+}
+
+/// The model file of the sparse model `name`: the logits of each token's row of a table ([`sparse_logit`]), with
+/// the activation `relu` and the query weight table of [`sparse_query_weight`].
+pub fn sparse_file(name: &str) -> Vec<u8> {
+    let n = SPARSE_TERMS;
+    let table: Vec<f32> = (0..n * n).map(|i| sparse_logit(i / n, i % n)).collect();
+    let width = i64::from(n);
+    let token_input = |name: &str| value(name, INT64, &[D::P("batch"), D::P("tokens")]);
+    let graph = onnx::Graph {
+        nodes: vec![node("Gather", "", "gather", &["table", "input_ids"], &["logits"], &[])],
+        initializers: vec![floats("table", &[width, width], &table)],
+        inputs: vec![token_input("input_ids"), token_input("attention_mask")],
+        outputs: vec![value("logits", FLOAT, &[D::P("batch"), D::P("tokens"), D::V(width)])],
+    };
+    let weights: Vec<u8> = (0..n).flat_map(|t| sparse_query_weight(t).to_le_bytes()).collect();
+    let mut options = ImportOptions::new(name, "Apache-2.0", Kind::Sparse);
+    options.pooling = teseladb_embed::weights::descriptor::Pooling::None;
+    options.query_weights = Some(weights);
+    let registry = teseladb_infer_ops::cpu_kernels().expect("the kernels of the binary");
+    let model = onnx::model(&[("", OPSET)], &graph, &[]);
+    import_onnx(&model, &teseladb_infer::onnx::NoExternalFiles, &tokenizer(), &options, &registry)
+        .expect("the import")
+        .file
+}
+
 /// The model file of `name`: the rows of a table masked by the attention mask, then a product by a square weight. The
 /// row of [`BROKEN_WORD`] is not a number, and no text of the importer's own run reaches it.
 pub fn graph_file(name: &str) -> Vec<u8> {

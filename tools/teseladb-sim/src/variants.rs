@@ -111,6 +111,9 @@ variants!(
     // T114): `embed` finds an answer that ranks a document by the vectors of an older version
     // (seed 3, measured 06-12-2026 on lane/e026-ge once searches no longer starved).
     ("embed_search_without_wait", "embed", Default, 1000),
+    // A `sparse` search weighs each token of its text with the next token's weight of the
+    // model's table (026 T351): `embed` finds a sparse answer whose scores are not the oracle's.
+    ("embed_sparse_query_other_token", "embed", Default, 1000),
     // The first derived write applied after a change of leader takes its version off the
     // waiting list without storing it (026 T201): `embed` finds a version the embedding mark
     // passed without its derived write.

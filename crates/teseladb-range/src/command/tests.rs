@@ -10,7 +10,7 @@ mod stall;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use teseladb_embed::derived::{Content, DerivedWrite, Header, Passage, Reason};
+use teseladb_embed::derived::{Content, DerivedWrite, Header, Passage, Reason, TermPassage};
 use teseladb_hlc::Hlc;
 use teseladb_lsm::{Lookup, Lsm, LsmConfig};
 use teseladb_multiraft::{ApplyCtx, StateMachine};
@@ -18,7 +18,9 @@ use teseladb_raftlog::MemDisk;
 use teseladb_types::{GroupId, Nanos};
 
 use crate::command::{Command, Put};
-use crate::sm::{Delivered, Delivery, EmbedCatalog, IndexShape, RangeOutput, RangeSm};
+use crate::sm::{
+    Delivered, Delivery, EmbedCatalog, IndexShape, RangeOutput, RangeSm, StoredDerived,
+};
 
 const G: GroupId = GroupId(7);
 const START: &[u8] = b"\x01a";
@@ -665,6 +667,35 @@ fn the_stored_passages_of_a_version_read_back() {
     assert_eq!(read(&mut r, b"\x01b", ts(20)), both, "the copy keeps its origin's passages");
     let mut r = reopen(r);
     assert_eq!(read(&mut r, b"\x01b", ts(20)), both, "also after a restart");
+}
+
+/// 026 T345 (FR-065, FR-095): the terms a version's stored derived writes give, which the segments
+/// of a `search` index read back by version; as passages with vectors they are none.
+#[test]
+fn the_stored_terms_of_a_version_read_back() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    let terms = |ordinal| TermPassage {
+        ordinal,
+        start: 0,
+        end: 4,
+        terms: vec![("7".to_owned(), 1.5), ("8".to_owned(), 0.25)],
+    };
+    let w = DerivedWrite {
+        header: header(b"\x01b", ts(10)),
+        first: 0,
+        last: true,
+        retired: 0,
+        content: Content::Terms(vec![terms(0), terms(1)]),
+    };
+    assert_eq!(r.derived(ts(11), &w), RangeOutput::Applied { ts: ts(11) });
+    let read = r.sm.stored_derived(INDEX, b"\x01b", ts(10)).unwrap();
+    assert_eq!(read, Some(Some(StoredDerived::Terms(vec![terms(0), terms(1)]))));
+    let as_vectors = r.sm.stored_passages(INDEX, b"\x01b", ts(10)).unwrap();
+    assert_eq!(as_vectors, Some(Some(vec![])), "terms are no vectors");
+    r.write(b"\x01c", ts(15));
+    let none = r.sm.stored_derived(INDEX, b"\x01c", ts(15)).unwrap();
+    assert_eq!(none, Some(None), "still waiting for its order");
 }
 
 /// 026 FR-066 («Bytes retirados»): the leader reads the bytes the stored derived writes of the

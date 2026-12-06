@@ -11,7 +11,7 @@
 use teseladb_bson::{Document, Value};
 
 use super::values::types_at;
-use crate::definition::{AutoEmbedField, Definition, FieldMapping};
+use crate::definition::{AutoEmbedField, AutoEmbedForm, Definition, FieldMapping};
 use crate::query::vector_search::{QueryText, read_query_text};
 
 /// The operator whose texts are embedded.
@@ -110,7 +110,8 @@ fn operator_text(definition: &Definition, args: &Document) -> Option<OperatorTex
     let Some(Value::String(path)) = args.get("path") else { return None };
     let text = read_query_text(args, "").ok().flatten()?;
     let field = types_at(definition, path).into_iter().find_map(|t| match t {
-        FieldMapping::AutoEmbed(f) => Some(f),
+        // A sparse field reads its text with the `sparse` operator.
+        FieldMapping::AutoEmbed(f) if f.form != AutoEmbedForm::SearchAutoEmbedSparse => Some(f),
         _ => None,
     })?;
     let field = AutoEmbedField {

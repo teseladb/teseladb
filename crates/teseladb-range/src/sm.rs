@@ -30,7 +30,7 @@ mod derived;
 mod txn;
 
 pub use derived::{
-    DERIVED_VALUE, Delivered, Delivery, DerivedReadError, EmbedCatalog, IndexShape,
+    DERIVED_VALUE, Delivered, Delivery, DerivedReadError, EmbedCatalog, IndexShape, StoredDerived,
     closed_bound_key,
 };
 #[cfg(test)]

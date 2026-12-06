@@ -19,9 +19,11 @@ use std::sync::Arc;
 use teseladb_keys::partition::Partitions;
 use teseladb_meta::embedding_models::{EmbeddingModels, ModelKey};
 use teseladb_meta::group0::Group0Sm;
-use teseladb_meta::indexes::SearchIndexEntry;
+use teseladb_meta::indexes::{SearchIndexEntry, SearchIndexKind};
 use teseladb_range::sm::{EmbedCatalog, IndexShape};
-use teseladb_search::definition::{PROVIDER_DEFAULT_DIMENSIONS, VectorDefinition, VectorField};
+use teseladb_search::definition::{
+    Definition, PROVIDER_DEFAULT_DIMENSIONS, VectorDefinition, VectorField,
+};
 
 /// One index whose vectors come from derived writes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +46,18 @@ pub struct EmbedIndex {
     pub spec: Vec<u8>,
     /// The keys of its collection, every partition included.
     pub span: (Vec<u8>, Vec<u8>),
+    /// Whether it is a `search` index whose derived writes carry the terms of its `autoEmbedSparse` fields (026
+    /// FR-095), not vectors.
+    pub sparse: bool,
+}
+
+/// The definition of an index with derived writes, as [`EmbedIndex::read`] gives it.
+#[derive(Clone, Debug)]
+pub enum EmbedDefinition {
+    /// A `vectorSearch` index with its automatic embedding fields.
+    Vector(VectorDefinition),
+    /// A `search` index with its `autoEmbedSparse` fields.
+    Search(Box<Definition>),
 }
 
 impl EmbedIndex {
@@ -52,10 +66,14 @@ impl EmbedIndex {
     /// # Errors
     ///
     /// The stored definition does not read back.
-    pub fn read(&self) -> Result<VectorDefinition, String> {
+    pub fn read(&self) -> Result<EmbedDefinition, String> {
         let (raw, _) = teseladb_wire::commands::search_indexes::split_definition(&self.spec)
             .map_err(|e| e.errmsg)?;
-        VectorDefinition::read(&raw).map_err(|e| e.message(""))
+        match self.sparse {
+            true => Definition::read(&raw).map(|d| EmbedDefinition::Search(Box::new(d))),
+            false => VectorDefinition::read(&raw).map(EmbedDefinition::Vector),
+        }
+        .map_err(|e| e.message(""))
     }
 }
 
@@ -127,6 +145,9 @@ impl EmbedIndexes {
 /// definition that does not read back or whose fields ask for vectors of different dimensions, which no single order
 /// holds. A field of a model of level 2 without `numDimensions` takes the model's.
 fn index_of(entry: &SearchIndexEntry, tenant: u32, models: &EmbeddingModels) -> Option<EmbedIndex> {
+    if entry.kind == SearchIndexKind::Search {
+        return sparse_index_of(entry, tenant, models);
+    }
     let encoder = entry.models.iter().find(|p| !p.is_provider()).cloned();
     let model_dims = encoder.as_ref().and_then(|p| {
         let key = ModelKey { name: p.name.clone(), version: p.version };
@@ -142,8 +163,9 @@ fn index_of(entry: &SearchIndexEntry, tenant: u32, models: &EmbeddingModels) -> 
         encoder,
         spec: entry.definition.clone(),
         span: (Vec::new(), Vec::new()),
+        sparse: false,
     };
-    let def = index.read().ok()?;
+    let EmbedDefinition::Vector(def) = index.read().ok()? else { return None };
     let mut fields = def.fields.iter().filter_map(|f| match f {
         VectorField::AutoEmbed(a) => Some(a),
         _ => None,
@@ -158,6 +180,30 @@ fn index_of(entry: &SearchIndexEntry, tenant: u32, models: &EmbeddingModels) -> 
     index.dims = dims;
     index.model = first.catalog_name().to_owned();
     Some(index)
+}
+
+/// What the derived writes of `search` index `entry` carry: the terms of its `autoEmbedSparse` fields, expanded by
+/// the sparse model of level 2 it pins (026 FR-095), which have no dimensions. `None` for a definition that does not
+/// read back or a pin the catalog `models` does not list as such a model.
+fn sparse_index_of(
+    entry: &SearchIndexEntry,
+    tenant: u32,
+    models: &EmbeddingModels,
+) -> Option<EmbedIndex> {
+    let pin = entry.models.iter().find(|p| SearchIndexEntry::is_sparse(models, p))?.clone();
+    let index = EmbedIndex {
+        id: entry.id,
+        tenant,
+        collection: entry.collection,
+        definition: u64::from(entry.version),
+        dims: 0,
+        model: pin.name.clone(),
+        encoder: Some(pin),
+        spec: entry.definition.clone(),
+        span: (Vec::new(), Vec::new()),
+        sparse: true,
+    };
+    matches!(index.read().ok()?, EmbedDefinition::Search(_)).then_some(index)
 }
 
 /// The catalog a core's ranges ask (`EmbedCatalog`), one per core, over the last [`EmbedIndexes`] the core received.
@@ -319,6 +365,35 @@ mod tests {
         let e = entry(vec![pin.clone()], None);
         assert!(e.derives_in(&models));
         let index = index_of(&e, 3, &models).expect("an index of level 2");
-        assert_eq!((index.dims, index.encoder), (4, Some(pin)));
+        assert_eq!((index.dims, index.encoder), (4, Some(pin.clone())));
+
+        // 026 T345 (FR-095): a `search` index of a sparse model of level 2 derives the terms of its sparse fields,
+        // which have no dimensions.
+        let sparse_key = ModelKey { name: "acme/sparse".into(), version: 1 };
+        let dense_key = ModelKey { name: pin.name.clone(), version: 1 };
+        let mut sparse_model = models.models[&dense_key].clone();
+        sparse_model.name = sparse_key.name.clone();
+        sparse_model.kind = ModelKind::Sparse;
+        models.models.insert(sparse_key.clone(), sparse_model);
+        let sparse_pin = SearchModelPin { name: sparse_key.name.clone(), ..pin };
+        let field = Document::new()
+            .with("type", "autoEmbedSparse")
+            .with("model", sparse_key.name.as_str())
+            .with("sourceField", "body");
+        let fields = Document::new().with("terms", field);
+        let def = Document::new()
+            .with("mappings", Document::new().with("dynamic", false).with("fields", fields));
+        let search = SearchIndexEntry {
+            kind: SearchIndexKind::Search,
+            definition: def.to_bytes().expect("a definition"),
+            models: vec![sparse_pin.clone()],
+            ..entry(vec![], None)
+        };
+        assert!(search.derives_in(&models));
+        let index = index_of(&search, 3, &models).expect("a search index of a sparse model");
+        assert_eq!((index.dims, index.sparse, index.encoder.clone()), (0, true, Some(sparse_pin)));
+        let Ok(EmbedDefinition::Search(read)) = index.read() else { panic!("a search definition") };
+        let doc = Document::new().with("body", "gato");
+        assert_eq!(teseladb_search::indexer::sparse_texts(&read, &doc), vec!["gato".to_owned()]);
     }
 }

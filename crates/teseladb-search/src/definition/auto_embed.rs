@@ -23,6 +23,8 @@ pub const TYPE_TEXT: &str = "text";
 /// The earlier form of `autoEmbed` in a `search` index, measured on the reference search server
 /// 1.70.6 (011 T052).
 pub const TYPE_AUTO_EMBED_VECTOR: &str = "autoEmbedVector";
+/// The learned sparse vector of a `search` index, a TeselaDB extension (026 FR-095, DV-126).
+pub const TYPE_AUTO_EMBED_SPARSE: &str = "autoEmbedSparse";
 /// The one modality the fields take.
 pub const MODALITY_TEXT: &str = "text";
 const MODALITIES: [&str; 1] = [MODALITY_TEXT];
@@ -154,6 +156,8 @@ pub enum AutoEmbedForm {
     SearchAutoEmbed,
     /// `autoEmbedVector` of a `search` index.
     SearchAutoEmbedVector,
+    /// `autoEmbedSparse` of a `search` index: the terms of a sparse model with their weights.
+    SearchAutoEmbedSparse,
 }
 
 impl AutoEmbedForm {
@@ -162,6 +166,7 @@ impl AutoEmbedForm {
             AutoEmbedForm::VectorAutoEmbed | AutoEmbedForm::SearchAutoEmbed => TYPE_AUTO_EMBED,
             AutoEmbedForm::VectorText => TYPE_TEXT,
             AutoEmbedForm::SearchAutoEmbedVector => TYPE_AUTO_EMBED_VECTOR,
+            AutoEmbedForm::SearchAutoEmbedSparse => TYPE_AUTO_EMBED_SPARSE,
         }
     }
 
@@ -173,6 +178,7 @@ impl AutoEmbedForm {
             }
             AutoEmbedForm::VectorText => &[],
             AutoEmbedForm::SearchAutoEmbedVector => &["model", "modality", "sourceField"],
+            AutoEmbedForm::SearchAutoEmbedSparse => &["model", "sourceField"],
         }
     }
 
@@ -224,6 +230,18 @@ impl AutoEmbedForm {
                 "similarity",
                 "quantization",
             ],
+            AutoEmbedForm::SearchAutoEmbedSparse => &["type", "model", "sourceField"],
+        }
+    }
+
+    /// The kind of model the field takes.
+    fn model_kind(self) -> ModelKind {
+        match self {
+            AutoEmbedForm::SearchAutoEmbedSparse => ModelKind::Sparse,
+            AutoEmbedForm::VectorAutoEmbed
+            | AutoEmbedForm::VectorText
+            | AutoEmbedForm::SearchAutoEmbed
+            | AutoEmbedForm::SearchAutoEmbedVector => ModelKind::Embedding,
         }
     }
 }
@@ -271,7 +289,7 @@ impl AutoEmbedField {
             AutoEmbedForm::VectorAutoEmbed | AutoEmbedForm::VectorText => string_of(d, at, "path")?
                 .ok_or_else(|| DefinitionError::shape(&join(at, "path"), "is required"))?
                 .to_owned(),
-            AutoEmbedForm::SearchAutoEmbedVector => {
+            AutoEmbedForm::SearchAutoEmbedVector | AutoEmbedForm::SearchAutoEmbedSparse => {
                 string_of(d, at, "sourceField")?.unwrap_or_default().to_owned()
             }
             AutoEmbedForm::SearchAutoEmbed => String::new(),
@@ -318,12 +336,22 @@ impl AutoEmbedField {
             }
             return Err(Ok(NeedsProvider(self.model.clone())));
         };
-        check_model(model, &self.model, ctx).map_err(Err)?;
-        let dimensions = self.dimensions_of(model).map_err(Err)?;
-        self.check_candidate_dimensions(model, dimensions).map_err(Err)?;
+        check_model(model, &self.model, self.form.model_kind(), ctx).map_err(Err)?;
+        let sparse = self.form == AutoEmbedForm::SearchAutoEmbedSparse;
+        let dimensions = if sparse {
+            None
+        } else {
+            let dimensions = self.dimensions_of(model).map_err(Err)?;
+            self.check_candidate_dimensions(model, dimensions).map_err(Err)?;
+            Some(dimensions)
+        };
         if let Some(p) = encrypted(&self.source, ctx.encrypted_paths) {
             return Err(Err(invalid(format!("cannot embed an encrypted field: {p}"))));
         }
+        let Some(dimensions) = dimensions else {
+            // A sparse vector has a weight per term of the vocabulary: no dimensions, similarity or quantization.
+            return Ok(self.clone());
+        };
         let chunking = match &self.chunking {
             None => None,
             Some(c) => Some(c.resolve(&self.source, model.max_tokens).map_err(Err)?),
@@ -406,7 +434,9 @@ impl AutoEmbedField {
             AutoEmbedForm::VectorAutoEmbed | AutoEmbedForm::VectorText => {
                 d.push("path", self.source.as_str());
             }
-            AutoEmbedForm::SearchAutoEmbedVector => d.push("sourceField", self.source.as_str()),
+            AutoEmbedForm::SearchAutoEmbedVector | AutoEmbedForm::SearchAutoEmbedSparse => {
+                d.push("sourceField", self.source.as_str());
+            }
             AutoEmbedForm::SearchAutoEmbed => {}
         }
         d.push("model", self.model.as_str());
@@ -492,6 +522,7 @@ fn pinned_field(d: &Document, vector_search: bool, ctx: &EmbedContext<'_>) -> Do
         (Some(Value::String(t)), false) if t == TYPE_AUTO_EMBED_VECTOR => {
             AutoEmbedForm::SearchAutoEmbedVector
         }
+        // A sparse field has no dimensions to pin.
         _ => return d.clone(),
     };
     let Ok(field) = AutoEmbedField::parse(d, "", form) else { return d.clone() };
@@ -520,6 +551,7 @@ fn invalid(message: String) -> DefinitionError {
 fn check_model(
     model: &CatalogModel,
     named: &str,
+    kind: ModelKind,
     ctx: &EmbedContext<'_>,
 ) -> Result<(), DefinitionError> {
     if model.state != ModelState::Ready {
@@ -528,7 +560,7 @@ fn check_model(
             model.state.name()
         )));
     }
-    if model.kind != ModelKind::Embedding {
+    if model.kind != kind {
         return Err(invalid(format!(
             "embedding model kind mismatch: {named} is {}",
             model.kind.name()
@@ -601,13 +633,13 @@ pub(crate) fn resolve_search(
     }
     let mut walk = Walk::default();
     walk.mapping(parts.mappings, "", "mappings", false)?;
-    if walk.sources.is_empty() {
+    if walk.sources.is_empty() && walk.sparse == 0 {
         return Ok(parts.mappings.clone());
     }
-    if let Some(at) = walk.dynamic.first() {
+    if let (Some(at), false) = (walk.dynamic.first(), walk.sources.is_empty()) {
         return Err(DefinitionError::shape(at, "must be false in an index with autoEmbed fields"));
     }
-    if *parts.stored_source != StoredSource::None {
+    if *parts.stored_source != StoredSource::None && !walk.sources.is_empty() {
         let what = "must not be set in an index with autoEmbed fields";
         return Err(DefinitionError::shape("storedSource", what));
     }
@@ -622,6 +654,8 @@ pub(crate) fn resolve_search(
 struct Walk {
     sources: Vec<String>,
     dynamic: Vec<String>,
+    /// The `autoEmbedSparse` fields.
+    sparse: usize,
 }
 
 impl Walk {
@@ -689,6 +723,12 @@ impl Walk {
         }
         for f in autos {
             let embedded = match f.form {
+                // A sparse field is an extension outside the type's limits: it may expand a text a dense field
+                // embeds, for a hybrid search.
+                AutoEmbedForm::SearchAutoEmbedSparse => {
+                    self.sparse += 1;
+                    continue;
+                }
                 AutoEmbedForm::SearchAutoEmbedVector => f.source.clone(),
                 _ => source.to_owned(),
             };

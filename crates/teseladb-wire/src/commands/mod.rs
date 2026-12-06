@@ -1038,6 +1038,19 @@ pub trait Backend {
             "cannot embed the query text: this node has no embedding service",
         ))
     }
+    /// The terms of the query text of a `sparse` operator of `$search` with their weights (026 FR-095,
+    /// `contracts/embed-index.md`, «Vector disperso»): tokenized with the tokenizer of the sparse model `ask` names,
+    /// each token's weight from the model file's table, without running the model. A backend without the model's
+    /// file refuses it.
+    fn sparse_query(
+        &mut self,
+        _ask: &QueryToEmbed<'_>,
+    ) -> Result<Vec<(String, f32)>, CommandError> {
+        Err(CommandError::new(
+            crate::error::UNKNOWN_ERROR,
+            "cannot weigh the query text: this node has no embedding service",
+        ))
+    }
     /// The score of each text of `ask` against its query with the rerank model it names, for tenant `tenant` (026
     /// FR-086, FR-088): the model is one the tenant's catalog lists as a `READY` cross encoder, checked before. The
     /// backend admits the pairs to the tenant's `embedTokensPerSecond` (`EmbeddingQuotaExceeded` past it), scores them
@@ -1082,6 +1095,17 @@ pub trait Backend {
         _index: u64,
         _wanted: &[(Vec<u8>, teseladb_hlc::Hlc)],
     ) -> Result<Vec<teseladb_search::vector_indexer::DerivedVectors>, CommandError> {
+        Ok(Vec::new())
+    }
+    /// The terms the ranges' derived writes hold for the versions of `wanted` (documents and marks, in key order) of
+    /// the `search` index `index` names in them (026 FR-065, FR-095), over the documents of `[start, end)`: only the
+    /// versions whose orders all applied. A backend without derived writes has none.
+    fn derived_terms(
+        &mut self,
+        _span: (&[u8], &[u8]),
+        _index: u64,
+        _wanted: &[(Vec<u8>, teseladb_hlc::Hlc)],
+    ) -> Result<Vec<teseladb_search::indexer::DerivedTerms>, CommandError> {
         Ok(Vec::new())
     }
     /// The tenant's `maxPassagesPerIndex` (026 FR-071); `None` without one.

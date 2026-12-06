@@ -2022,6 +2022,13 @@ impl Backend for TxnBackend<'_> {
         self.inner.embed_query(ask)
     }
 
+    fn sparse_query(
+        &mut self,
+        ask: &super::QueryToEmbed<'_>,
+    ) -> Result<Vec<(String, f32)>, CommandError> {
+        self.inner.sparse_query(ask)
+    }
+
     fn rerank(
         &mut self,
         tenant: u32,
@@ -2050,6 +2057,15 @@ impl Backend for TxnBackend<'_> {
         wanted: &[(Vec<u8>, teseladb_hlc::Hlc)],
     ) -> Result<Vec<teseladb_search::vector_indexer::DerivedVectors>, CommandError> {
         self.inner.derived_vectors(span, index, wanted)
+    }
+
+    fn derived_terms(
+        &mut self,
+        span: (&[u8], &[u8]),
+        index: u64,
+        wanted: &[(Vec<u8>, teseladb_hlc::Hlc)],
+    ) -> Result<Vec<teseladb_search::indexer::DerivedTerms>, CommandError> {
+        self.inner.derived_terms(span, index, wanted)
     }
 
     fn passage_cap(&mut self, tenant: u32) -> Option<u64> {

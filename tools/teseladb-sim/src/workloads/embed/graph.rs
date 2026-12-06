@@ -8,14 +8,15 @@
 //! file.
 
 use teseladb_embed::convert::tokenizer::Cap;
+use teseladb_embed::encoder::file_tokenizer::{FileTokenizer, merges_of};
 use teseladb_embed::encoder::graph_model::{GraphModel, graph_weights};
 use teseladb_embed::encoder::input::Role;
 use teseladb_embed::encoder::job::{
     EmbedRequest, Embedding, Encoder, ScoreRequest, TextOutput, ThreadMemory,
 };
-use teseladb_embed::import::{ImportOptions, TokenizerConfig, import_onnx};
+use teseladb_embed::import::{ImportOptions, SparseActivation, TokenizerConfig, import_onnx};
 use teseladb_embed::tokenizer::graph::GraphTokenizer;
-use teseladb_embed::weights::descriptor::Kind;
+use teseladb_embed::weights::descriptor::{Kind, Pooling};
 use teseladb_embed::weights::model_file::ModelFile;
 use teseladb_infer::exec::{Budget, NoDeadline, NotCancelled, Sequential};
 
@@ -23,9 +24,14 @@ use crate::checkers::embed::graph::{
     CLS, CROSS_BIAS, CROSS_HEAD, PAD, SEP, VOCABULARY, WIDTH, cross_table, embedding_table, pieces,
     square,
 };
+use crate::checkers::embed::sparse::{logits_table, query_table};
 
 /// The name of the embedding model in the catalog.
 pub(crate) const EMBEDDING_MODEL: &str = "sim/graph-encoder";
+/// The name of the sparse model in the catalog (026 T351).
+pub(crate) const SPARSE_MODEL: &str = "sim/sparse";
+/// The most tokens of a query the coordinator weighs: the catalog's `maxTokens` of the model.
+pub(crate) const MAX_QUERY_TOKENS: usize = 512;
 /// The name of the cross encoder in the catalog, as `$rerank` names it.
 pub(crate) const CROSS_MODEL: &str = "sim/graph-cross";
 /// The standard opset of the graphs.
@@ -272,8 +278,25 @@ fn cross_file() -> Vec<u8> {
     import(CROSS_MODEL, Kind::CrossEncoder, &graph, |_| {})
 }
 
+/// The sparse model's file (026 T351): the logits of each token's row of its table, `relu` as
+/// activation and its table of query weights.
+fn sparse_file() -> Vec<u8> {
+    let n = VOCABULARY as i64;
+    let graph = model(
+        &[node("Gather", &["table", "input_ids"], &["logits"], &[])],
+        &[floats("table", &[n, n], &logits_table())],
+        &value("logits", FLOAT, &[Dim::Named("batch"), Dim::Named("tokens"), Dim::Fixed(n)]),
+    );
+    import(SPARSE_MODEL, Kind::Sparse, &graph, |o| {
+        o.pooling = Pooling::None;
+        o.query_weights = Some(query_table().iter().flat_map(|w| w.to_le_bytes()).collect());
+        o.sparse_activation = Some(SparseActivation::Relu);
+    })
+}
+
 /// A model prepared for this CPU with the tokenizer its file carries.
 struct Loaded {
+    file: &'static ModelFile<'static>,
     model: GraphModel<'static>,
     tokenizer: GraphTokenizer<'static>,
 }
@@ -288,17 +311,19 @@ fn load(bytes: Vec<u8>) -> &'static Loaded {
     let cpu = teseladb_infer_ops::cpu::detected_cpu();
     let model = GraphModel::load(file, weights, registry, cpu).expect("the model prepares");
     let tokenizer = GraphTokenizer::of_file(file, None).expect("the tokenizer of the file");
-    Box::leak(Box::new(Loaded { model, tokenizer }))
+    Box::leak(Box::new(Loaded { file, model, tokenizer }))
 }
 
-/// Both models, prepared.
+/// The three models, prepared.
 pub(crate) struct Models {
     embedding: &'static Loaded,
     cross: &'static Loaded,
+    sparse: &'static Loaded,
 }
 
 thread_local! {
-    static MODELS: (&'static Loaded, &'static Loaded) = (load(embedding_file()), load(cross_file()));
+    static MODELS: [&'static Loaded; 3] =
+        [load(embedding_file()), load(cross_file()), load(sparse_file())];
 }
 
 /// The result of one text: its vector or score, or why it has none.
@@ -307,14 +332,34 @@ pub(crate) type TextResult = Result<Embedding, String>;
 impl Models {
     /// The models of this thread.
     pub(crate) fn get() -> Models {
-        let (embedding, cross) = MODELS.with(|m| *m);
-        Models { embedding, cross }
+        let [embedding, cross, sparse] = MODELS.with(|m| *m);
+        Models { embedding, cross, sparse }
     }
 
     /// The vectors of `texts` with the role `role`, as one job of an inference thread with no
     /// deadline runs them.
     pub(crate) fn embed(&self, texts: &[&str], role: Role) -> Vec<TextResult> {
-        let Loaded { model, tokenizer } = self.embedding;
+        Self::run(self.embedding, texts, role)
+    }
+
+    /// The terms of each of `texts` with the sparse model, as one job of an inference thread with
+    /// no deadline runs them (026 T351).
+    pub(crate) fn expand(&self, texts: &[&str]) -> Vec<TextResult> {
+        Self::run(self.sparse, texts, Role::Document)
+    }
+
+    /// The weights of `query`'s tokens with the sparse model's tokenizer and table, as the
+    /// coordinator resolves a `sparse` operator: no model runs (026 FR-095).
+    pub(crate) fn query_weights(&self, query: &str) -> Vec<(String, f32)> {
+        let file = self.sparse.file;
+        let table = teseladb_embed::sparse::query_weights(file).expect("the table of the file");
+        let merges = merges_of(file).expect("the merges of the file");
+        let tokenizer = FileTokenizer::new(file, merges.as_ref()).expect("the file's tokenizer");
+        teseladb_embed::sparse::query_terms(&tokenizer, MAX_QUERY_TOKENS, &table, query)
+    }
+
+    fn run(loaded: &Loaded, texts: &[&str], role: Role) -> Vec<TextResult> {
+        let Loaded { model, tokenizer, .. } = loaded;
         let encoder = Encoder::new(model, tokenizer, &Sequential, 0);
         let request = EmbedRequest { texts, role, dimensions: None };
         let mut thread = ThreadMemory::new(THREAD_BYTES);
@@ -325,7 +370,7 @@ impl Models {
 
     /// The scores of the pairs `query` with each of `texts` with the cross encoder.
     pub(crate) fn score(&self, query: &str, texts: &[&str]) -> Vec<TextResult> {
-        let Loaded { model, tokenizer } = self.cross;
+        let Loaded { model, tokenizer, .. } = self.cross;
         let encoder = Encoder::new(model, tokenizer, &Sequential, 0);
         let mut thread = ThreadMemory::new(THREAD_BYTES);
         let mut budget = Budget::new(&NoDeadline, &NotCancelled);
@@ -344,10 +389,36 @@ pub(crate) fn dense(r: &TextResult) -> Option<&Vec<f32>> {
     }
 }
 
+/// The terms of a result of the sparse model, named as the leader replicates them
+/// (`teseladb_embed::sparse::expanded`), if it has them.
+pub(crate) fn terms(r: &TextResult) -> Option<Vec<(String, f32)>> {
+    match r {
+        Ok(Embedding::Sparse(ids)) => Some(teseladb_embed::sparse::expanded(ids)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
+    use crate::checkers::embed::sparse::{oracle_query, oracle_terms};
+
+    #[test]
+    fn the_sparse_model_gives_the_oracles_terms_and_the_query_its_weights() {
+        let m = Models::get();
+        let texts = ["w1 rio lago", "w2 monte valle costa isla lago selva", "w3", "w4 rio roto"];
+        for (t, r) in texts.iter().zip(m.expand(&texts)) {
+            let got = terms(&r).unwrap_or_else(|| panic!("{t}: {r:?}"));
+            let bits = |v: &[(String, f32)]| {
+                v.iter().map(|(t, w)| (t.clone(), w.to_bits())).collect::<Vec<_>>()
+            };
+            assert_eq!(bits(&got), bits(&oracle_terms(t)), "{t}");
+        }
+        for q in ["rio", "lago rio lago", "monte desierto"] {
+            assert_eq!(m.query_weights(q), oracle_query(q), "{q}");
+        }
+    }
     use crate::checkers::embed::graph::{BROKEN_WORD, oracle_score, oracle_vector};
 
     /// Equal values, a zero of either sign the same: the sign of a zero is the order of the adds.

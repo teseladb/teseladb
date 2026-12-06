@@ -3,7 +3,9 @@
 
 use teseladb_bson::{Document, Value};
 
-use super::auto_embed::{AutoEmbedField, AutoEmbedForm, TYPE_AUTO_EMBED, TYPE_AUTO_EMBED_VECTOR};
+use super::auto_embed::{
+    AutoEmbedField, AutoEmbedForm, TYPE_AUTO_EMBED, TYPE_AUTO_EMBED_SPARSE, TYPE_AUTO_EMBED_VECTOR,
+};
 use super::{
     DefinitionError, StoredSource, bool_of, int_of, join, one_of, string_of, unrecognized,
 };
@@ -345,7 +347,8 @@ impl FieldMapping {
     fn parse(d: &Document, path: &str) -> Result<FieldMapping, DefinitionError> {
         let kind = string_of(d, path, "type")?
             .ok_or_else(|| DefinitionError::shape(&join(path, "type"), "is required"))?;
-        if !FIELD_TYPES.contains(&kind) {
+        // `autoEmbedSparse` is TeselaDB's extension (026 FR-095): the reference's list of types stays as it is.
+        if !FIELD_TYPES.contains(&kind) && kind != TYPE_AUTO_EMBED_SPARSE {
             let what = format!("must be one of [{}]", FIELD_TYPES.join(", "));
             return Err(DefinitionError::shape(&join(path, "type"), what));
         }
@@ -399,6 +402,11 @@ impl FieldMapping {
                 d,
                 path,
                 AutoEmbedForm::SearchAutoEmbedVector,
+            )?),
+            TYPE_AUTO_EMBED_SPARSE => FieldMapping::AutoEmbed(AutoEmbedField::parse(
+                d,
+                path,
+                AutoEmbedForm::SearchAutoEmbedSparse,
             )?),
             _ => FieldMapping::Other(d.clone()),
         })

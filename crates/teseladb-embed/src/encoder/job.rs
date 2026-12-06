@@ -428,16 +428,19 @@ impl<'a, 'w> Encoder<'a, 'w> {
             #[cfg(teseladb_bug = "embed_inference_other_text")]
             let t = batch.texts[(row + 1) % batch.texts.len()];
             let length = batch.ids[row].len();
-            let embedding = if kind == Kind::Sparse {
-                let mut terms = Vec::new();
-                sparse_terms(&vectors, row, length, self.model.sparse_activation(), &mut terms);
-                Embedding::Sparse(terms)
-            } else {
-                let pooling = if tokens == 1 { Pooling::None } else { self.model.pooling() };
-                let mut v = Vec::with_capacity(width);
-                pool(pooling, &vectors, row, length, &mut v);
-                finish_dense(&mut v, dimensions, self.model.normalize());
-                Embedding::Dense(v)
+            let embedding = match kind {
+                Kind::Sparse => {
+                    let mut terms = Vec::new();
+                    sparse_terms(&vectors, row, length, self.model.sparse_activation(), &mut terms);
+                    Embedding::Sparse(terms)
+                }
+                Kind::Embedding | Kind::CrossEncoder => {
+                    let pooling = if tokens == 1 { Pooling::None } else { self.model.pooling() };
+                    let mut v = Vec::with_capacity(width);
+                    pool(pooling, &vectors, row, length, &mut v);
+                    finish_dense(&mut v, dimensions, self.model.normalize());
+                    Embedding::Dense(v)
+                }
             };
             outputs[t].result = finite(embedding);
         }

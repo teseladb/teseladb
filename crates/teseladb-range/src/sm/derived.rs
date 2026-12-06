@@ -150,6 +150,25 @@ pub enum Delivered {
     NoVector(Reason),
 }
 
+/// What the stored derived writes of a version give an index that reads them back.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StoredDerived {
+    /// Its passages with their vectors; none for a «no vector» order.
+    Passages(Vec<Passage>),
+    /// Its passages with their terms.
+    Terms(Vec<TermPassage>),
+}
+
+impl StoredDerived {
+    /// Its passages with their vectors: terms are none.
+    fn into_passages(self) -> Vec<Passage> {
+        match self {
+            StoredDerived::Passages(p) => p,
+            StoredDerived::Terms(_) => Vec::new(),
+        }
+    }
+}
+
 /// The vectors of one version of a document for one index, as the indexer takes them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Delivery {
@@ -461,7 +480,26 @@ impl RangeSm {
         document: &[u8],
         version: Hlc,
     ) -> Result<Option<Option<Vec<Passage>>>, DerivedReadError> {
-        self.stored_passages_with(index, document, version, &mut |_| false)
+        let read = self.stored_with(index, document, version, &mut |_| false)?;
+        Ok(read.map(|r| r.map(StoredDerived::into_passages)))
+    }
+
+    /// What the stored derived writes of version `version` of `document` give `index`, with what
+    /// the LSM holds in memory (026 FR-095): the passages with their vectors, or those with their
+    /// terms of an `autoEmbedSparse` field. The outer `None` when a block it needs is not there,
+    /// whose read is queued for the core's I/O; the inner one while the version waits for its
+    /// order or once nothing of it is stored.
+    ///
+    /// # Errors
+    ///
+    /// The LSM failed, or a stored value is not one an order writes.
+    pub fn stored_derived(
+        &self,
+        index: u64,
+        document: &[u8],
+        version: Hlc,
+    ) -> Result<Option<Option<StoredDerived>>, DerivedReadError> {
+        self.stored_with(index, document, version, &mut |_| false)
     }
 
     /// The bytes the derived writes of the documents of `[start, end)` take now, every index of
@@ -592,18 +630,20 @@ impl RangeSm {
         version: Hlc,
         disk: &mut dyn teseladb_raftlog::Disk,
     ) -> Result<Option<Vec<Passage>>, DerivedReadError> {
-        let read = self.stored_passages_with(index, document, version, &mut bounded_io(disk))?;
-        read.ok_or(DerivedReadError::Unavailable)
+        let read = self.stored_with(index, document, version, &mut bounded_io(disk))?;
+        let read = read.ok_or(DerivedReadError::Unavailable)?;
+        Ok(read.map(StoredDerived::into_passages))
     }
 
-    /// The stored passages of a version, reading with `wait`: `None` once `wait` says not to go on.
-    fn stored_passages_with(
+    /// What the stored derived writes of a version give, reading with `wait`: `None` once `wait`
+    /// says not to go on.
+    fn stored_with(
         &self,
         index: u64,
         document: &[u8],
         version: Hlc,
         wait: &mut dyn FnMut(&RefCell<Lsm>) -> bool,
-    ) -> Result<Option<Option<Vec<Passage>>>, DerivedReadError> {
+    ) -> Result<Option<Option<StoredDerived>>, DerivedReadError> {
         let waits = |v: Hlc| {
             self.derived
                 .pending
@@ -625,7 +665,13 @@ impl RangeSm {
             match first.get(1).copied() {
                 Some(CONTENT_PASSAGES) => {
                     let passages = pairs.iter().map(|(k, v)| passage_of(k, v));
-                    return passages.collect::<Result<Vec<_>, _>>().map(|p| Some(Some(p)));
+                    let passages = passages.collect::<Result<Vec<_>, _>>()?;
+                    return Ok(Some(Some(StoredDerived::Passages(passages))));
+                }
+                Some(CONTENT_TERMS) => {
+                    let terms = pairs.iter().map(|(k, v)| terms_of(k, v));
+                    let terms = terms.collect::<Result<Vec<_>, _>>()?;
+                    return Ok(Some(Some(StoredDerived::Terms(terms))));
                 }
                 Some(CONTENT_COPY) => {
                     at = first
@@ -633,7 +679,7 @@ impl RangeSm {
                         .and_then(decode_hlc)
                         .ok_or_else(|| DerivedReadError::Stored(first_key.clone()))?;
                 }
-                Some(CONTENT_NONE | CONTENT_TERMS) => return Ok(Some(Some(Vec::new()))),
+                Some(CONTENT_NONE) => return Ok(Some(Some(StoredDerived::Passages(Vec::new())))),
                 _ => return Err(DerivedReadError::Stored(first_key.clone())),
             }
         }

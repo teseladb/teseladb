@@ -109,6 +109,8 @@ enum Operator {
     Values(values::ValueOp),
     /// `knnBeta`.
     Knn(knn::Knn),
+    /// `sparse`, over an `autoEmbedSparse` field (026 FR-095).
+    Sparse(sparse::Sparse),
     /// The documents with a term of `path` between the bounds, each with whether it is
     /// inclusive (`queryString`'s `[a TO b]`): a constant score.
     TermRange {
@@ -292,7 +294,7 @@ pub fn meta_finish(
 /// The `facet` collector of `spec`, if it has one (measured: never beside an operator).
 fn collector(index: &MemIndex, spec: &Document) -> Result<Option<facet::Collector>, SearchError> {
     let Some(v) = spec.get("facet") else { return Ok(None) };
-    if spec.iter().any(|(k, _)| OPERATORS.contains(&k)) {
+    if spec.iter().any(|(k, _)| is_operator(k)) {
         return Err(SearchError(
             "Top-level operator is not allowed to be used with collector".to_owned(),
         ));
@@ -353,7 +355,7 @@ fn parse_root(index: &MemIndex, spec: &Document) -> Result<Operator, SearchError
 
 /// The operator of `spec`, at `at` of the query (empty at its root).
 fn parse_at(index: &MemIndex, spec: &Document, at: &str) -> Result<Operator, SearchError> {
-    let ops: Vec<(&str, &Value)> = spec.iter().filter(|(k, _)| OPERATORS.contains(k)).collect();
+    let ops: Vec<(&str, &Value)> = spec.iter().filter(|(k, _)| is_operator(k)).collect();
     match ops.as_slice() {
         [] => Err(SearchError(format!(
             "Query should contain either an operator [{}] or a collector [facet]",
@@ -364,11 +366,17 @@ fn parse_at(index: &MemIndex, spec: &Document, at: &str) -> Result<Operator, Sea
         _ => Err(SearchError(format!("at most one of [{}] may be present", OPERATORS.join(", ")))),
     }
     .and_then(|op| {
-        match spec.iter().find(|(k, _)| !OPERATORS.contains(k) && !STAGE_OPTIONS.contains(k)) {
+        match spec.iter().find(|(k, _)| !is_operator(k) && !STAGE_OPTIONS.contains(k)) {
             Some((k, _)) => Err(SearchError(format!("unrecognized field \"{k}\""))),
             None => Ok(op),
         }
     })
+}
+
+/// Whether `key` names an operator: one of the reference's or TeselaDB's `sparse`, an extension its list of
+/// operators leaves out (026 FR-095).
+fn is_operator(key: &str) -> bool {
+    OPERATORS.contains(&key) || key == sparse::SPARSE
 }
 
 /// Operator `name` with argument `v` at `path` of the query.
@@ -384,6 +392,7 @@ fn parse(index: &MemIndex, name: &str, v: &Value, path: &str) -> Result<Operator
         "term" | "search" => parse_term(index, d, path),
         "knnBeta" => knn::parse(index, d, path),
         "vectorSearch" => knn::parse_vector_search(index, d, path),
+        sparse::SPARSE => sparse::parse(index, d, path),
         "hasRoot" => match d.get("operator") {
             Some(Value::Document(o)) => Ok(Operator::HasRoot(o.clone())),
             Some(_) => Err(shape(&format!("{path}.operator"), "must be a document")),
@@ -916,6 +925,10 @@ fn eval(index: &MemIndex, op: &Operator) -> Result<BTreeMap<u32, f32>, SearchErr
             let s = k.scores(index, boost_of(&k.score))?;
             rescored(index, s, &k.score)
         }
+        Operator::Sparse(sp) => {
+            let s = sp.scores(index, boost_of(&sp.score));
+            rescored(index, s, &sp.score)
+        }
         Operator::Values(v) => {
             let s = values::scores(index, v, boost_of(v.score()));
             rescored(index, s, v.score())
@@ -1086,6 +1099,8 @@ mod pattern;
 mod query_string;
 mod query_texts;
 pub use query_texts::{OperatorText, query_texts, with_query_vectors};
+mod sparse;
+pub use sparse::{SparseQuery, sparse_queries, with_query_weights};
 mod sloppy;
 mod span;
 mod synonyms;

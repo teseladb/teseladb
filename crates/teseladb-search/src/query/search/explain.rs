@@ -178,6 +178,7 @@ fn score_of(op: &Operator) -> Option<&Score> {
         Operator::Autocomplete(a) => &a.score,
         Operator::Embedded(e) => &e.score,
         Operator::Knn(k) => &k.score,
+        Operator::Sparse(sp) => &sp.score,
         Operator::Synonyms(s) => &s.score,
         Operator::AllTerms(inner) => return score_of(inner),
         Operator::Empty
@@ -339,6 +340,7 @@ fn boolean(mut clauses: Vec<Desc>) -> Desc {
 fn operator_name(op: &Operator) -> &'static str {
     match op {
         Operator::Knn(_) => "knnBeta",
+        Operator::Sparse(_) => super::sparse::SPARSE,
         Operator::Empty => "empty",
         Operator::All => "*:*",
         Operator::Embedded(_) => "embeddedDocument",
@@ -498,6 +500,9 @@ fn native(
         Operator::Knn(_) => {
             let k = eval(ctx.index, op)?.len();
             Some(Explanation::leaf(score, format!("within top {k} docs")))
+        }
+        Operator::Sparse(_) => {
+            Some(Explanation::leaf(score, "sum of the query weights times the impacts".to_owned()))
         }
         Operator::Values(v) => super::describe::near(ctx, v, boost, doc, score),
         Operator::Geo(g) => g.explain_near(ctx.index, boost, doc, score),
