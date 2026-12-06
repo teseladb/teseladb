@@ -87,6 +87,17 @@ pub enum Embedding {
     Dense(Vec<f32>),
     /// The terms with their weight above 0, by id.
     Sparse(Vec<(u32, f32)>),
+    /// The score of a pair of a cross encoder, after its activation.
+    Score(f32),
+}
+
+/// The pairs of a score job: one query and the texts it is scored against.
+#[derive(Clone, Copy, Debug)]
+pub struct ScoreRequest<'r> {
+    /// The query.
+    pub query: &'r str,
+    /// The texts.
+    pub texts: &'r [&'r str],
 }
 
 /// The result of one text of a job.
@@ -207,6 +218,20 @@ impl<'a, 'w> Encoder<'a, 'w> {
             self.run_batch(thread, &run, dimensions, budget, &mut outputs)?;
         }
         Ok(outputs)
+    }
+
+    /// Scores the pairs of `request` (stub).
+    ///
+    /// # Errors
+    ///
+    /// [`JobError`].
+    pub fn score(
+        &self,
+        _thread: &mut ThreadMemory,
+        _request: &ScoreRequest<'_>,
+        _budget: &mut Budget<'_>,
+    ) -> Result<Vec<TextOutput>, JobError> {
+        Err(JobError::Kind(self.model.kind()))
     }
 
     /// Runs one batch and writes the result of each of its texts; a batch refused for a value that is not a finite
@@ -336,6 +361,7 @@ fn finite(embedding: Embedding) -> Result<Embedding, String> {
     let bad = match &embedding {
         Embedding::Dense(v) => v.iter().position(|x| !x.is_finite()),
         Embedding::Sparse(terms) => terms.iter().position(|t| !t.1.is_finite()),
+        Embedding::Score(s) => (!s.is_finite()).then_some(0),
     };
     match bad {
         None => Ok(embedding),

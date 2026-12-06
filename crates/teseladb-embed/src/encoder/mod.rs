@@ -13,6 +13,7 @@
 //!   the memory of its inference thread.
 
 pub mod batch;
+pub mod cross;
 pub mod graph_model;
 pub mod input;
 pub mod job;
@@ -21,6 +22,8 @@ pub mod pooling;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_cross;
 
 /// The multiple the tokens of a batch are padded to (`contracts/encoder.md`, «Lotes»).
 pub const PAD_MULTIPLE: usize = 16;

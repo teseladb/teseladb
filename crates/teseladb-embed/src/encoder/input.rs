@@ -31,6 +31,12 @@ pub trait TextTokenizer {
 
     /// The special tokens the model's template puts before and after a text.
     fn special_tokens(&self) -> (&[u32], &[u32]);
+
+    /// The special tokens the model's template puts between the two texts of a pair: by default the ones after a
+    /// text, as the template of one start token and one separator (`[CLS] A [SEP] B [SEP]`).
+    fn pair_separator(&self) -> &[u32] {
+        self.special_tokens().1
+    }
 }
 
 /// The stream tokenizer, whose template has no special tokens: the caps it was built with cut first, then
@@ -231,6 +237,33 @@ fn input_tensor(
 /// [`InputError`] for an input of another type, a token id an `i32` cannot hold or a batch over the memory of the job;
 /// nothing stays reserved then.
 pub fn batch_tensors(
+    inputs: &[GraphInput],
+    texts: &[&[u32]],
+    tokens: usize,
+    padding: u32,
+    memory: &mut JobMemory,
+) -> Result<Vec<Tensor<'static>>, InputError> {
+    batch_tensors_stub(inputs, texts, tokens, padding, memory)
+}
+
+/// The token tensors of a batch of pairs: as [`batch_tensors`], with the token types at 1 from `seconds[i]`, where the
+/// second text of pair `i` starts, to its last token, and at 0 before and on the padding.
+///
+/// # Errors
+///
+/// As [`batch_tensors`].
+pub fn pair_batch_tensors(
+    inputs: &[GraphInput],
+    texts: &[&[u32]],
+    _seconds: &[usize],
+    tokens: usize,
+    padding: u32,
+    memory: &mut JobMemory,
+) -> Result<Vec<Tensor<'static>>, InputError> {
+    batch_tensors_stub(inputs, texts, tokens, padding, memory)
+}
+
+fn batch_tensors_stub(
     inputs: &[GraphInput],
     texts: &[&[u32]],
     tokens: usize,

@@ -32,6 +32,7 @@ use crate::executor::{
     Executor, GRAPH_WEIGHT_PREFIX, PARAM_ATTENTION_MASK, PARAM_INPUT_IDS, PARAM_MEMORY_BYTES,
     PARAM_OPERATOR_SET, PARAM_OUTPUT, PARAM_PADDING_TOKEN, PARAM_TOKEN_TYPE_IDS,
 };
+use crate::import::ScoreActivation;
 use crate::weights::descriptor::{Descriptor, Kind, Pooling};
 use crate::weights::format::DType;
 use crate::weights::model_file::ModelFile;
@@ -334,6 +335,12 @@ impl<'w> GraphModel<'w> {
     #[must_use]
     pub fn prefixes(&self) -> Prefixes<'w> {
         self.prefixes
+    }
+
+    /// The activation of the score of a cross encoder (stub).
+    #[must_use]
+    pub fn score_activation(&self) -> ScoreActivation {
+        ScoreActivation::Identity
     }
 }
 
