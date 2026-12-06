@@ -11,7 +11,8 @@
 #     [--keep]
 # The image of each scenario's old version is pinned below by digest (UPGRADE_OLD_IMAGE replaces it, by digest too) and
 # must be in the local engine already (this script downloads nothing: docker pull it first). The new image is built with scripts/release/local-image.sh as teseladb/teseladb:upgrade-local, unless
-# UPGRADE_NEW_IMAGE names one already built. It runs on the Mac's Docker: the nodes' clients' ports are published on
+# UPGRADE_NEW_IMAGE names one already built; a build that is refused or fails ends the check with status 1 and its
+# message (scripts/tests/upgrade_check_test.sh). It runs on the Mac's Docker: the nodes' clients' ports are published on
 # 127.0.0.1:27331-27333, and the network teseladb-upgrade (172.30.23.0/24) and the volumes teseladb-upgrade-data-1..3
 # are made for the run and taken away after it (kept with --keep).
 set -euo pipefail
@@ -41,10 +42,14 @@ NEW=${UPGRADE_NEW_IMAGE:-}
 if [[ -z $NEW ]]; then
   NEW=teseladb/teseladb:upgrade-local
   echo "== upgrade-check: building $NEW from this checkout"
-  scripts/release/local-image.sh "$NEW"
+  # A refusal (the disks' room) or a failed build stops the check here with local-image.sh's reason above: an image
+  # of the same tag left by an earlier build must not be taken for this checkout's.
+  status=0
+  scripts/release/local-image.sh "$NEW" || status=$?
+  [[ $status -eq 0 ]] || fail "the new image $NEW did not build (scripts/release/local-image.sh exited $status, its reason above)"
 fi
 docker image inspect "$NEW" >/dev/null 2>&1 || fail "$NEW is not in the local engine"
 
 echo "== upgrade-check: $OLD -> $NEW"
-cargo build -q --offline -p teseladb-upgrade
+cargo build -q --offline -p teseladb-upgrade || fail "the upgrade tool tools/teseladb-upgrade did not build"
 exec target/debug/teseladb-upgrade --old "$OLD" --new "$NEW" "$@"
