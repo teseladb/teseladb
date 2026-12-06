@@ -257,6 +257,7 @@ dependencies = [
  "teseladb-lsm",
  "teseladb-raft",
  "teseladb-raftlog",
+ "teseladb-sqltest",
  "teseladb-stages",
  "teseladb-sys",
  "teseladb-tls",

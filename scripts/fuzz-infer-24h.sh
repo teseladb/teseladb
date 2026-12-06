@@ -3,7 +3,10 @@
 # the reader of the format and the graph section with its load check (crates/teseladb-infer/src/fuzz.rs), and, with
 # the binary's kernels and the memory of each reading bounded, the generated and damaged graphs prepared and run within
 # a job's budget, damaged graph files through the importer and damaged model files loaded with their preparation
-# (crates/teseladb-embed/src/fuzz/graph.rs). Each target runs the given duration (24 hours by default) with seeds that
+# (crates/teseladb-embed/src/fuzz/graph.rs); and the reader of the inference frames between nodes, kind 0x5F, with
+# generated, damaged and random frames and headers over the 4 MiB cap (crates/teseladb-io/tests/infer_frames_fuzz.rs).
+# teseladb-io builds only on Linux: elsewhere that target runs in Docker through scripts/test-linux.sh, with its build
+# under TESELADB_LINUX_TARGET_DIR (/target/fuzz-026 by default). Each target runs the given duration (24 hours by default) with seeds that
 # change every batch, one target after another so that each has the machine to itself (the tests of one target run
 # side by side, a thread each). A failure prints the seed that replays it (TESELADB_FUZZ_SEED=<seed>) and fails its
 # test with the input's own message. Logs go to target/fuzz-026/<crate>-<target>.log, ending with the inputs each test
@@ -16,11 +19,15 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
-# crate target, in the order they run: `lib:<filter>` is the module of the crate's library whose tests run.
+# crate target, in the order they run: `lib:<filter>` is the module of the crate's library whose tests run; any
+# other target is a test file of the crate.
 targets=(
   "teseladb-infer lib:fuzz::targets"
   "teseladb-embed lib:fuzz::graph"
+  "teseladb-io infer_frames_fuzz"
 )
+# The crates that build only on Linux (023 FR-007).
+linux_only=" teseladb-io "
 
 if [[ ${1:-} == --list ]]; then
   for t in "${targets[@]}"; do echo "${t/ //}"; done
@@ -64,8 +71,23 @@ for t in "${targets[@]}"; do
   wanted "$crate/$test" || continue
   log="$out/$crate-${test//:/_}.log"
   echo "fuzz: $crate/$test for ${secs}s, log $log"
-  if ! env TESELADB_FUZZ_SECS="$secs" CARGO_INCREMENTAL=0 cargo test -j "${CARGO_BUILD_JOBS:-4}" \
-    ${profile[@]+"${profile[@]}"} -p "$crate" --lib -- "${test#lib:}" --nocapture >"$log" 2>&1; then
+  # What runs: the library's tests whose name holds the filter, or a test file.
+  if [[ $test == lib:* ]]; then
+    linux_sel=(--lib --filter "${test#lib:}")
+    cargo_sel=(--lib -- "${test#lib:}")
+  else
+    linux_sel=(--test "$test")
+    cargo_sel=(--test "$test" --)
+  fi
+  if [[ $linux_only == *" $crate "* && $(uname -s) != Linux ]]; then
+    run=(env TESELADB_FUZZ_SECS="$secs"
+      TESELADB_LINUX_TARGET_DIR="${TESELADB_LINUX_TARGET_DIR:-/target/fuzz-026}"
+      scripts/test-linux.sh ${profile[@]+"${profile[@]}"} "${linux_sel[@]}" "$crate")
+  else
+    run=(env TESELADB_FUZZ_SECS="$secs" CARGO_INCREMENTAL=0 cargo test -j "${CARGO_BUILD_JOBS:-4}"
+      ${profile[@]+"${profile[@]}"} -p "$crate" "${cargo_sel[@]}" --nocapture)
+  fi
+  if ! "${run[@]}" >"$log" 2>&1; then
     echo "fuzz: $crate/$test FOUND A FAILURE (see $log)"
     failed=1
   fi
