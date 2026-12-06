@@ -140,6 +140,7 @@ dependencies = [
  "teseladb-json",
  "teseladb-keys",
  "teseladb-names",
+ "teseladb-sqltest",
  "teseladb-types",
 ]
 
@@ -227,6 +228,7 @@ version = "0.1.0"
 dependencies = [
  "teseladb-infer-math",
  "teseladb-names",
+ "teseladb-sqltest",
 ]
 
 [[package]]

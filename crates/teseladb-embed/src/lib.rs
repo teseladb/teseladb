@@ -34,6 +34,8 @@ pub mod derived;
 pub mod distance;
 pub mod encoder;
 pub mod executor;
+#[cfg(test)]
+mod fuzz;
 pub mod import;
 pub mod listed;
 pub mod provider;

@@ -17,5 +17,9 @@ teseladb-keys = { path = "../teseladb-keys" }
 teseladb-names.workspace = true
 teseladb-types.workspace = true
 
+[dev-dependencies]
+# The loop, the mutations and the allocation bound of the fuzzing targets (026 FR-113).
+teseladb-sqltest = { path = "../teseladb-sqltest" }
+
 [lints]
 workspace = true

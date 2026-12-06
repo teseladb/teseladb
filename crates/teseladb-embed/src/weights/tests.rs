@@ -203,7 +203,7 @@ fn tensor(name: &str, dtype: DType, dims: &[u64], data: Vec<u8>) -> RawTensor {
 }
 
 #[derive(Clone)]
-pub(super) struct Raw {
+pub(crate) struct Raw {
     magic: [u8; 8],
     version: u32,
     desc: Desc,
@@ -221,7 +221,7 @@ fn align(n: usize) -> usize {
 }
 
 impl Raw {
-    pub(super) fn static_model() -> Raw {
+    pub(crate) fn static_model() -> Raw {
         Raw {
             magic: *MAGIC,
             version: 1,
@@ -244,7 +244,7 @@ impl Raw {
         }
     }
 
-    pub(super) fn unigram_model() -> Raw {
+    pub(crate) fn unigram_model() -> Raw {
         let scores: Vec<u8> = [-1.5f64, -2.0, -3.25].iter().flat_map(|s| s.to_le_bytes()).collect();
         let mut raw = Raw::static_model();
         raw.desc = Desc::unigram_model();
@@ -258,7 +258,7 @@ impl Raw {
         raw
     }
 
-    pub(super) fn graph_model() -> Raw {
+    pub(crate) fn graph_model() -> Raw {
         let weight: Vec<u8> =
             [1.0f32, -2.0, 0.5, 4.0].iter().flat_map(|f| f.to_le_bytes()).collect();
         Raw {
@@ -315,7 +315,7 @@ impl Raw {
         out
     }
 
-    pub(super) fn build(&self) -> Vec<u8> {
+    pub(crate) fn build(&self) -> Vec<u8> {
         seal(self.body())
     }
 }
