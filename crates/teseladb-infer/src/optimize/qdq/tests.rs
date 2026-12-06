@@ -8,16 +8,27 @@
 //! the original runs a level of its pipeline, [`level1`] and [`level2`] run the optimizers of that level that check or
 //! rewrite quantization nodes, in the original's order.
 
+mod conv_pool;
 mod double_qdq;
+mod drop;
 mod ensure_unique_dq;
 mod final_cleanup;
+mod fused_weights;
+mod level2_matmul;
+mod level2_rules;
 mod matmul_fusion;
+mod propagation;
+mod qlinear;
+mod qlinear_ops;
 mod quant_fusion;
+mod s8_to_u8;
+mod selectors;
+mod weight_bias;
 mod where_dummy_dq;
 
 use super::{
     ClipQuantFusion, DoubleQdqPairsRemover, EnsureUniqueDqForNodeUnit, QdqFinalCleanup,
-    ReluQuantFusion, WhereDummyDq,
+    QdqPropagationTransformer, ReluQuantFusion, WeightBiasQuantization, WhereDummyDq,
 };
 use crate::model::check::{GraphLimits, check_model};
 use crate::model::{AttrValue, Graph, Model, Opset, Weight};
@@ -199,6 +210,100 @@ impl QdqBuilder {
     }
 }
 
+/// The bytes of a graph file of `qdq/testdata`.
+macro_rules! graph_file {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/optimize/qdq/testdata/",
+            $name,
+            ".onnx"
+        ))
+    };
+}
+pub(super) use graph_file;
+
+/// A graph file of the original loaded with its types inferred, and its weights.
+pub(super) fn load_graph(bytes: &'static [u8]) -> (Graph, Vec<Weight<'static>>) {
+    let loaded =
+        crate::model::load(bytes, &crate::onnx::Limits::default(), &crate::onnx::NoExternalFiles)
+            .expect("the model loads");
+    let model = infer_model(&loaded.model, &loaded.weights).expect("the types are inferred");
+    (model.graph, loaded.weights)
+}
+
+/// A graph file whose opsets import domains out of the port (FR-090) that no node of the file uses: the load refuses
+/// the file and the case runs on the file without those opsets. The checks of the load still refuse a node of one.
+pub(super) fn load_graph_without_unused_opsets(
+    bytes: &'static [u8],
+) -> (Graph, Vec<Weight<'static>>) {
+    let limits = crate::onnx::Limits::default();
+    let refused = crate::model::load(bytes, &limits, &crate::onnx::NoExternalFiles);
+    assert!(refused.is_err(), "the load refuses the opsets out of the port");
+    let mut model = crate::onnx::proto::parse_model(bytes, &limits, &crate::onnx::NoExternalFiles)
+        .expect("the file parses");
+    model.opset_import.retain(|o| {
+        let domain = crate::onnx::normalize_domain(o.domain);
+        domain == STANDARD || teseladb_names::ONNX_DOMAINS.contains(&domain)
+    });
+    crate::onnx::check_model(&model).expect("the file without those opsets passes its checks");
+    let loaded = crate::model::from_onnx(model).expect("the model loads");
+    let model = infer_model(&loaded.model, &loaded.weights).expect("the types are inferred");
+    (model.graph, loaded.weights)
+}
+
+/// The order the original's graph viewer gives the nodes: a walk back from the nodes no node reads, the last of them
+/// first, the inputs of a node by index (`graph_viewer.cc`, `Graph::ReverseDFSFrom`).
+pub(super) fn viewer_order(g: &Graph) -> Vec<usize> {
+    let editor = crate::optimize::graph_edit::Editor::new(g.clone());
+    let count = g.nodes.len();
+    let inputs: Vec<std::collections::BTreeSet<usize>> =
+        (0..count).map(|n| editor.input_edges(n).iter().map(|e| e.src).collect()).collect();
+    let mut has_consumer = vec![false; count];
+    for &p in inputs.iter().flatten() {
+        has_consumer[p] = true;
+    }
+    let mut stack: Vec<(usize, bool)> =
+        (0..count).filter(|&n| !has_consumer[n]).map(|n| (n, false)).collect();
+    let mut visited = vec![false; count];
+    let mut order = Vec::with_capacity(count);
+    while let Some((n, leave)) = stack.pop() {
+        if leave {
+            order.push(n);
+            continue;
+        }
+        if visited[n] {
+            continue;
+        }
+        visited[n] = true;
+        stack.push((n, true));
+        stack.extend(inputs[n].iter().filter(|&&p| !visited[p]).map(|&p| (p, false)));
+    }
+    order
+}
+
+/// The graph with its nodes in the order the original writes them to a model file, the order of its graph viewer: its
+/// tester writes the graph it builds to a file and its session loads that file.
+pub(super) fn as_written(mut g: Graph) -> Graph {
+    let order = viewer_order(&g);
+    let mut nodes: Vec<Option<crate::model::Node>> = g.nodes.drain(..).map(Some).collect();
+    g.nodes = order.into_iter().filter_map(|i| nodes[i].take()).collect();
+    g
+}
+
+/// The operators of the graph in the order of the original's graph viewer, those of a domain other than the standard
+/// one with the domain in front, as the original's `GetNodeOpTypesInTopologicalOrder` with domains.
+pub(super) fn op_types_in_order(g: &Graph) -> Vec<String> {
+    viewer_order(g)
+        .into_iter()
+        .map(|i| {
+            let n = &g.nodes[i];
+            let domain = crate::onnx::normalize_domain(&n.domain);
+            if domain.is_empty() { n.op_type.clone() } else { format!("{domain}.{}", n.op_type) }
+        })
+        .collect()
+}
+
 /// How many nodes of an operator of a domain the graph has, those of its subgraphs included.
 pub(super) fn count_in(graph: &Graph, domain: &str, op: &str) -> usize {
     let domain = crate::onnx::normalize_domain(domain);
@@ -249,8 +354,14 @@ pub(super) fn run(
 /// The options of the original's session the tests set.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Options {
-    /// `session.disable_quant_qdq`: no optimizer of quantization at level 1.
+    /// `session.disable_quant_qdq`: no optimizer of quantization at level 1, nor the selectors and actions of level 2.
     pub(super) disable_quant_qdq: bool,
+    /// The original's `QDQIsInt8Allowed` of the build (true on ARM): without it level 2 turns signed 8-bit pairs into
+    /// unsigned ones before the selectors and actions.
+    pub(super) int8_allowed: bool,
+    /// `session.x64quantprecision` of the original's x86 build: level 2 also turns the `i8` weights of lone DQ nodes
+    /// into `u8` ones.
+    pub(super) avx2_precision_mode: bool,
 }
 
 /// The optimizers of quantization of the original's level 1, after the unique DQ nodes the session ensures before
@@ -264,12 +375,19 @@ pub(super) fn level1(
     let unique = EnsureUniqueDqForNodeUnit;
     let double = DoubleQdqPairsRemover;
     let where_dummy = WhereDummyDq;
+    let propagation = QdqPropagationTransformer;
+    let weight_bias = WeightBiasQuantization;
     if !options.disable_quant_qdq {
         run(&[&unique], graph, weights);
     }
     let mut transformers: Vec<&dyn GraphTransformer> = vec![&double];
     if !options.disable_quant_qdq {
-        transformers.extend([&unique as &dyn GraphTransformer, &where_dummy]);
+        transformers.extend([
+            &propagation as &dyn GraphTransformer,
+            &weight_bias,
+            &unique,
+            &where_dummy,
+        ]);
     }
     run(&transformers, graph, weights);
     if !extra.is_empty() {
@@ -277,13 +395,36 @@ pub(super) fn level1(
     }
 }
 
-/// The level 1 of [`level1`] and the optimizers of quantization of the original's level 2 that these cases reach:
-/// the rules that fuse a Clip or a Relu into the Q after it and the final cleanup of DQ and Q pairs.
+/// A built graph after [`level1`] with `QDQSelectorActionTransformer` registered, as the original's tester runs it
+/// when given that transformer; `int8` is the value of the original's `QDQIsInt8Allowed`.
+pub(super) fn with_selector_actions(t: QdqBuilder, int8: bool) -> Graph {
+    let (mut g, mut w) = t.build();
+    let transformer = super::QdqSelectorActionTransformer::new(int8);
+    level1(&mut g, &mut w, Options::default(), &[&transformer]);
+    g
+}
+
+/// The level 1 of [`level1`] and the optimizers of quantization of the original's level 2 that these cases reach, in
+/// its order: the rules that fuse a Clip or a Relu into the Q after it, the turn of signed 8-bit pairs into unsigned
+/// ones and the selectors and actions, the fusions of the integer matrix products and the final cleanup of DQ and Q
+/// pairs.
 pub(super) fn level2(graph: &mut Graph, weights: &mut Vec<Weight<'_>>, options: Options) {
     level1(graph, weights, options, &[]);
     let mut rules = RuleBasedTransformer::new("Level2_RuleBasedTransformer");
     rules.register(Box::new(ClipQuantFusion));
     rules.register(Box::new(ReluQuantFusion));
+    let s8_to_u8 = super::QdqS8ToU8Transformer { weights_to_u8: options.avx2_precision_mode };
+    let selector_actions = super::QdqSelectorActionTransformer::new(options.int8_allowed);
     let cleanup = QdqFinalCleanup { enable_q_dq_cleanup: false };
-    run(&[&rules, &cleanup], graph, weights);
+    let integer_to_float = super::MatMulIntegerToFloatFusion;
+    let dynamic = super::DynamicQuantizeMatMulFusion;
+    let mut transformers: Vec<&dyn GraphTransformer> = vec![&rules];
+    if !options.disable_quant_qdq {
+        if !options.int8_allowed {
+            transformers.push(&s8_to_u8);
+        }
+        transformers.push(&selector_actions);
+    }
+    transformers.extend([&integer_to_float as &dyn GraphTransformer, &dynamic, &cleanup]);
+    run(&transformers, graph, weights);
 }
