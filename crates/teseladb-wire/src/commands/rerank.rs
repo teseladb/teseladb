@@ -54,6 +54,32 @@ pub(crate) fn check_model(catalog: &EmbedCatalog, model: &str) -> Result<(), Com
     Ok(())
 }
 
+/// Checks that a caller with `privileges` (`None`: a node without authorization) may send texts to `model` from
+/// database `db`: a model of the tenant's provider needs the `embed` action on the database besides the privileges of
+/// `aggregate` (`contracts/rerank.md`, «Privilegios»); a model of the catalog needs nothing more.
+///
+/// # Errors
+///
+/// `Unauthorized` for a provider's model without the `embed` action on `db`.
+pub(crate) fn check_embed(
+    catalog: &EmbedCatalog,
+    model: &str,
+    privileges: Option<&[teseladb_auth::privileges::Privilege]>,
+    db: &str,
+) -> Result<(), CommandError> {
+    let provider =
+        catalog.models.iter().any(|m| m.name == model && m.level == ModelLevel::Provider);
+    let target = teseladb_auth::authz::Target::database(db);
+    let embed = teseladb_auth::actions::ActionType::Embed;
+    if !provider || privileges.is_none_or(|p| teseladb_auth::authz::allows(p, &target, embed)) {
+        return Ok(());
+    }
+    Err(CommandError::new(
+        crate::error::UNAUTHORIZED,
+        format!("not authorized on {db} to rerank with provider model {model}"),
+    ))
+}
+
 /// What the `$rerank` stages of one run scored on this thread: the model, the documents and the time.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Scored {
@@ -116,5 +142,45 @@ mod tests {
         assert_eq!(shown.get("documentsScored"), Some(&Value::Int64(7)));
         assert_eq!(shown.get("millis"), Some(&Value::Int64(7)));
         assert_eq!(Scored::default().explained("x").get("model"), Some(&Value::from("x")));
+    }
+
+    /// 026 T327 (`contracts/rerank.md`, «Privilegios»): a provider's rerank model needs the `embed` action on the
+    /// database; a cross encoder of the catalog does not, and a node without authorization checks nothing.
+    #[test]
+    fn a_providers_rerank_model_needs_the_embed_action_on_the_database() {
+        use teseladb_auth::actions::ActionType;
+        use teseladb_auth::privileges::{Privilege, Resource};
+        use teseladb_search::definition::CatalogModel;
+        let model = |name: &str, level| CatalogModel {
+            name: name.to_owned(),
+            level,
+            kind: ModelKind::CrossEncoder,
+            state: ModelState::Ready,
+            dimensions: 1,
+            matryoshka_dimensions: Vec::new(),
+            max_tokens: None,
+        };
+        let catalog = EmbedCatalog {
+            models: vec![
+                model("remote/rr", ModelLevel::Provider),
+                model("acme/cross", ModelLevel::Encoder),
+            ],
+            provider_configured: true,
+            inference_threads: true,
+            pins: Vec::new(),
+        };
+        let on = |db: &str, action| Privilege {
+            resource: Resource::Ns { db: db.to_owned(), collection: String::new() },
+            actions: vec![action],
+        };
+        let reads = [on("shop", ActionType::Find)];
+        let embeds = [on("shop", ActionType::Find), on("shop", ActionType::Embed)];
+        let elsewhere = [on("other", ActionType::Embed)];
+        let refused = check_embed(&catalog, "remote/rr", Some(&reads), "shop").unwrap_err();
+        assert_eq!(refused.code, crate::error::UNAUTHORIZED);
+        assert!(check_embed(&catalog, "remote/rr", Some(&elsewhere), "shop").is_err());
+        assert!(check_embed(&catalog, "remote/rr", Some(&embeds), "shop").is_ok());
+        assert!(check_embed(&catalog, "remote/rr", None, "shop").is_ok());
+        assert!(check_embed(&catalog, "acme/cross", Some(&reads), "shop").is_ok());
     }
 }

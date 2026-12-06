@@ -332,7 +332,7 @@ impl EmbedLeader {
                 .iter()
                 .map(|r| match r {
                     TextResult::Vector(v) => Some(v),
-                    TextResult::Rejected(_) => None,
+                    TextResult::Rejected(_) | TextResult::Score(_) => None,
                 })
                 .collect();
             // A version with a passage the provider rejects stays without vectors.

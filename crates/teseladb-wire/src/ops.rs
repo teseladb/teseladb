@@ -930,6 +930,11 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.call(|b| b.rerank(tenant, ask))
     }
 
+    fn rerank_provider(&mut self, _tenant: u32, model: &str) -> Option<String> {
+        // The command's own tenant, whose provider the texts went to.
+        self.inner.rerank_provider(self.tenant, model)
+    }
+
     fn embed_documents(
         &mut self,
         tenant: u32,

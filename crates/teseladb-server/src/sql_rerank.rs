@@ -130,7 +130,7 @@ impl SqlEmbedder for NodeReranking {
         let tenant = self.tenant;
         let ask = RerankAsk { model: name, query, texts };
         let backend = self.backend();
-        let scores = backend.rerank_pairs(tenant, &ask, None);
+        let scores = backend.rerank_pairs(tenant, &ask);
         backend.end_operation();
         out.extend(scores.map_err(from_command)?);
         Ok(())

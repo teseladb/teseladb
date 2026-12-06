@@ -1046,6 +1046,11 @@ pub trait Backend {
             ),
         ))
     }
+    /// The name of tenant `tenant`'s provider that scores with rerank model `model`, `None` for a model of the
+    /// catalog: the provider a `$rerank` with that model sends its texts to, which its audit line names (026 FR-078).
+    fn rerank_provider(&mut self, _tenant: u32, _model: &str) -> Option<String> {
+        None
+    }
     /// Runs `apply` over one batch of versions of a search index with automatic embedding fields of tenant `tenant`,
     /// with the embedder of the models `pins` names (026 FR-028, FR-031): the server's binds each pin to its table,
     /// once per process, and holds the batch to the tenant's limits of the embeddings (FR-071). Only an index with

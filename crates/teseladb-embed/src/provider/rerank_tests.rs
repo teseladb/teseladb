@@ -193,9 +193,19 @@ fn a_rerank_with_a_deadline_fails_as_unavailable() {
 }
 
 #[test]
-fn the_score_of_a_result_is_its_one_value() {
-    assert_eq!(score_of(&TextResult::Vector(vec![0.5])), Ok(0.5));
-    assert!(score_of(&TextResult::Vector(vec![0.5, 1.0])).is_err());
+fn a_rerank_keeps_the_double_the_provider_wrote() {
+    let mut job = job(config(128), QUERY.to_owned(), texts(1), None);
+    let _ = send(&mut job, 0);
+    let third = 1.0 / 3.0;
+    job.on_reply(0, &ok(&answer(&[(0, third)], 1)));
+    let (got, _) = scores(job);
+    assert_eq!(got, vec![third], "no digit lost to a 32-bit number");
+}
+
+#[test]
+fn the_score_of_a_result_is_its_score() {
+    assert_eq!(score_of(&TextResult::Score(0.5)), Ok(0.5));
+    assert!(score_of(&TextResult::Vector(vec![0.5])).is_err());
     assert_eq!(score_of(&TextResult::Rejected("400: no".into())), Err("400: no".to_owned()));
     let body = rerank_body(MODEL, "q \"quoted\"", &["a", "b"]);
     let parsed = teseladb_json::parse(body.as_bytes()).unwrap();

@@ -280,7 +280,9 @@ pub(crate) fn rerank_with(
                     format!("rerank model {} refused a text: {why}", ask.model),
                 ));
             }
-            (TextResult::Vector(_), Err(why)) => return Err(unavailable(why)),
+            (TextResult::Vector(_) | TextResult::Score(_), Err(why)) => {
+                return Err(unavailable(why));
+            }
         }
     }
     Ok(ProviderScores { scores, tokens })
@@ -334,7 +336,7 @@ pub fn query(
             BAD_VALUE,
             format!("embedding model {} refused the query's text: {why}", ask.model),
         )),
-        None => Err(unavailable("no vector came back".to_owned())),
+        Some(TextResult::Score(_)) | None => Err(unavailable("no vector came back".to_owned())),
     }
 }
 
@@ -371,6 +373,9 @@ pub fn statement(
     for r in results {
         match r {
             TextResult::Vector(v) => out.extend_from_slice(&v),
+            TextResult::Score(_) => {
+                return Err(unavailable("a score came back for a vector".to_owned()));
+            }
             TextResult::Rejected(why) => {
                 return Err(CommandError::new(
                     BAD_VALUE,

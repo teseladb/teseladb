@@ -98,6 +98,8 @@ pub enum Step {
 pub enum TextResult {
     /// Its vector.
     Vector(Vec<f32>),
+    /// Its score in a rerank, as the provider wrote it.
+    Score(f64),
     /// The provider refused it alone; its document stays without a vector with this reason.
     Rejected(String),
 }
@@ -316,16 +318,15 @@ impl Job {
         }
     }
 
-    /// A 2xx answer to the rerank of `batch`: each text's score in its place as a vector of one value, or the answer
-    /// refused whole.
+    /// A 2xx answer to the rerank of `batch`: each text's score in its place, or the answer refused whole.
     fn scored(&mut self, batch: Range<usize>, body: &[u8]) {
         match parse_scores(body, batch.len()) {
             Ok(s) => {
                 self.backoff.reset();
                 self.tokens = self.tokens.saturating_add(s.tokens);
                 for (place, score) in batch.zip(s.scores) {
-                    // The provider's scores are 32-bit numbers written in decimal (`contracts/provider.md`).
-                    self.results[place] = Some(TextResult::Vector(vec![score as f32]));
+                    // The score stays the double the provider wrote: `$rerank` gives it as it came.
+                    self.results[place] = Some(TextResult::Score(score));
                 }
             }
             Err(e) => {

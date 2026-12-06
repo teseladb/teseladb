@@ -587,7 +587,7 @@ fn note_health(id: [u8; 12], outcome: &Outcome, now_ms: u64) {
                 .iter()
                 .filter_map(|r| match r {
                     TextResult::Rejected(why) => Some(why),
-                    TextResult::Vector(_) => None,
+                    TextResult::Vector(_) | TextResult::Score(_) => None,
                 })
                 .collect();
             if let Some(why) = refused.last() {

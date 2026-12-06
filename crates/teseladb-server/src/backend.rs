@@ -1285,20 +1285,27 @@ impl ServerBackend {
     }
 }
 
+/// The provider of `tenant` with rerank model `model` among `providers`, if any.
+fn rerank_provider_of<'a>(
+    providers: &'a teseladb_meta::embedding_providers::EmbeddingProviders,
+    tenant: u32,
+    model: &str,
+) -> Option<&'a teseladb_meta::embedding_providers::ProviderConfig> {
+    providers.with_model(tenant, model).filter(|p| p.rerank_models.iter().any(|m| m == model))
+}
+
 /// `$rerank` with a rerank model of the tenant's provider (026 FR-078, FR-086, FR-088, `contracts/rerank.md`).
 impl ServerBackend {
     /// The scores the provider of `config` gives the texts of `ask`: the tenant's `embedTokensPerSecond` checked
     /// before and the tokens the answers declare counted after, the request within the provider's `timeoutMillis` and
-    /// the operation's `maxTimeMS`, and, with `audit`, an `embeddingModelUse` line of that source in the audit for the
-    /// texts that leave (`rerank()` of the SQL leaves its line through the statement's audited embedder instead).
+    /// the operation's `maxTimeMS`. The command's operation writes the audit line of the texts that leave: `$rerank`
+    /// with [`Backend::rerank_provider`], `rerank()` of the SQL through the statement's audited embedder.
     fn provider_rerank(
         &mut self,
         tenant: u32,
         config: &teseladb_meta::embedding_providers::ProviderConfig,
         ask: &teseladb_exec::pipeline::rerank::RerankAsk<'_>,
-        audit: Option<teseladb_auth::audit_param::ModelUseSource>,
     ) -> Result<Vec<f64>, CommandError> {
-        use teseladb_auth::audit_param::embedding_model_use;
         let rings = self.h.routes.provider_keys();
         crate::embed_providers::take_for(self, rings.as_ref(), config)?;
         let keys = rings.as_ref().map(|r| &r.keys);
@@ -1314,10 +1321,6 @@ impl ServerBackend {
         if let Some(m) = self.max_until {
             deadline = deadline.min(m.saturating_duration_since(Instant::now()));
         }
-        if let Some(source) = audit {
-            let line = embedding_model_use(source, ask.model, Some(&config.name), ask.texts.len());
-            self.audit_event(teseladb_auth::audit::AuditType::EmbeddingModelUse, line);
-        }
         let provider = crate::embed_provider::ProviderAsk {
             tenant,
             config,
@@ -1330,22 +1333,18 @@ impl ServerBackend {
         Ok(got.scores)
     }
 
-    /// The scores of the texts of `ask` for `tenant`: with the tenant's provider of a rerank model ([`Self::provider_rerank`],
-    /// its audit line of `audit`), or with a cross encoder of the catalog on this node's inference threads, within the
+    /// The scores of the texts of `ask` for `tenant`: with the tenant's provider of a rerank model
+    /// ([`Self::provider_rerank`]), or with a cross encoder of the catalog on this node's inference threads, within the
     /// operation's `maxTimeMS` and the tenant's `embedTokensPerSecond` (026 FR-086, FR-087, FR-088). `$rerank` and
     /// `rerank()` of the SQL ([`crate::sql_rerank`]) both score here.
     pub(crate) fn rerank_pairs(
         &mut self,
         tenant: u32,
         ask: &teseladb_exec::pipeline::rerank::RerankAsk<'_>,
-        audit: Option<teseladb_auth::audit_param::ModelUseSource>,
     ) -> Result<Vec<f64>, CommandError> {
         let view = self.embed_models()?;
-        let reranks = |p: &&teseladb_meta::embedding_providers::ProviderConfig| {
-            p.rerank_models.iter().any(|m| m == ask.model)
-        };
-        if let Some(config) = view.providers.with_model(tenant, ask.model).filter(reranks) {
-            return self.provider_rerank(tenant, config, ask, audit);
+        if let Some(config) = rerank_provider_of(&view.providers, tenant, ask.model) {
+            return self.provider_rerank(tenant, config, ask);
         }
         let entry = crate::embed_rerank::catalog_entry(&view.models, ask.model)?;
         let model = crate::embed_rerank::held(entry)?;
@@ -2640,8 +2639,12 @@ impl Backend for ServerBackend {
         tenant: u32,
         ask: &teseladb_exec::pipeline::rerank::RerankAsk<'_>,
     ) -> Result<Vec<f64>, CommandError> {
-        let stage = Some(teseladb_auth::audit_param::ModelUseSource::RerankStage);
-        self.rerank_pairs(tenant, ask, stage)
+        self.rerank_pairs(tenant, ask)
+    }
+
+    fn rerank_provider(&mut self, tenant: u32, model: &str) -> Option<String> {
+        let view = self.embed_models().ok()?;
+        rerank_provider_of(&view.providers, tenant, model).map(|p| p.name.clone())
     }
 
     fn embed_documents(

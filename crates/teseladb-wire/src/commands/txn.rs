@@ -2030,6 +2030,10 @@ impl Backend for TxnBackend<'_> {
         self.inner.rerank(tenant, ask)
     }
 
+    fn rerank_provider(&mut self, tenant: u32, model: &str) -> Option<String> {
+        self.inner.rerank_provider(tenant, model)
+    }
+
     fn embed_documents(
         &mut self,
         tenant: u32,

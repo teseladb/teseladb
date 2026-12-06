@@ -4,8 +4,8 @@
 //! A rerank is a [`Job`] of [`super::client`] with the same batches, retries and checks as the embeddings: a batch the
 //! provider refuses is split until the text at fault is isolated, 429 and 5xx are retried after the growing wait, and
 //! an answer is refused whole when a score is missing, repeated, outside the batch or not a finite number. It always
-//! takes the provider's `queryKey`. Each text's score comes back as a [`super::TextResult::Vector`] of one value,
-//! which [`score_of`] reads.
+//! takes the provider's `queryKey`. Each text's score comes back as a [`super::TextResult::Score`] with the double
+//! the provider wrote, which [`score_of`] reads.
 
 use teseladb_json::{Object, Value};
 
@@ -107,15 +107,15 @@ pub fn job(
     Job::rerank(config, query, texts, deadline_ms)
 }
 
-/// The score a rerank job gave one text: its vector of one value.
+/// The score a rerank job gave one text.
 ///
 /// # Errors
 ///
 /// The reason the provider refused the text alone, or a result that is not a score.
 pub fn score_of(result: &TextResult) -> Result<f64, String> {
     match result {
-        TextResult::Vector(v) if v.len() == 1 => Ok(f64::from(v[0])),
-        TextResult::Vector(v) => Err(format!("a result of {} values is not a score", v.len())),
+        TextResult::Score(s) => Ok(*s),
+        TextResult::Vector(v) => Err(format!("a vector of {} values is not a score", v.len())),
         TextResult::Rejected(why) => Err(why.clone()),
     }
 }
