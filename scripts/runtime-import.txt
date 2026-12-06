@@ -90,6 +90,8 @@ crates/teseladb-infer/src/optimize/basic/elimination/cse.rs
 crates/teseladb-infer/src/optimize/basic/elimination/remove.rs
 crates/teseladb-infer/src/optimize/basic/elimination/unsqueeze.rs
 crates/teseladb-infer/src/optimize/basic/elimination_tests.rs
+crates/teseladb-infer/src/optimize/extended/attention_fusion.rs
+crates/teseladb-infer/src/optimize/extended/attention_fusion_helper.rs
 crates/teseladb-infer/src/optimize/extended/bias_gelu_fusion.rs
 crates/teseladb-infer/src/optimize/extended/bias_skip_layer_norm_fusion.rs
 crates/teseladb-infer/src/optimize/extended/bias_softmax_fusion.rs

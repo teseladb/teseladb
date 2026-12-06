@@ -480,7 +480,7 @@ pub(super) fn attention_past_unidir() -> (Graph, Vec<Weight<'static>>) {
     b.weight("372", DataType::I64, &[1], i64s(&[1]));
     b.weight("379", DataType::I64, &[1], i64s(&[1]));
     b.weight("196", DataType::I64, &[2], i64s(&[-1, 0]));
-    b.f32_weight("353", &[], &[1.4142135]);
+    b.f32_weight("353", &[], &[std::f32::consts::SQRT_2]);
     b.weight("413", DataType::I64, &[], i64s(&[0]));
     b.weight("416", DataType::I64, &[], i64s(&[1]));
     b.weight("419", DataType::I64, &[1], i64s(&[0]));
@@ -756,7 +756,7 @@ pub(super) fn attention_past_unidir() -> (Graph, Vec<Weight<'static>>) {
     b.node_in(CONTRIB, 1, "FastGelu_1", "FastGelu", &["473"], &["486"]);
     b.output("present_0");
     b.output("511");
-    infer(b, 11)
+    infer(sorted(b), 11)
 }
 /// `fusion/attention_past_no_unidir` of the original's test data, node for node.
 pub(super) fn attention_past_no_unidir() -> (Graph, Vec<Weight<'static>>) {
@@ -1233,7 +1233,7 @@ pub(super) fn attention_past_no_unidir() -> (Graph, Vec<Weight<'static>>) {
     b.weight("372", DataType::I64, &[1], i64s(&[1]));
     b.weight("379", DataType::I64, &[1], i64s(&[1]));
     b.weight("196", DataType::I64, &[2], i64s(&[-1, 0]));
-    b.f32_weight("353", &[], &[1.4142135]);
+    b.f32_weight("353", &[], &[std::f32::consts::SQRT_2]);
     b.weight("413", DataType::I64, &[], i64s(&[0]));
     b.weight("416", DataType::I64, &[], i64s(&[1]));
     b.weight("419", DataType::I64, &[1], i64s(&[0]));
@@ -1509,7 +1509,7 @@ pub(super) fn attention_past_no_unidir() -> (Graph, Vec<Weight<'static>>) {
     b.node_in(CONTRIB, 1, "FastGelu_1", "FastGelu", &["473"], &["486"]);
     b.output("present_0");
     b.output("511");
-    infer(b, 11)
+    infer(sorted(b), 11)
 }
 /// `fusion/gpt2_past_mask_one_layer` of the original's test data, node for node.
 pub(super) fn gpt2_past_mask_one_layer() -> (Graph, Vec<Weight<'static>>) {
@@ -1545,7 +1545,7 @@ pub(super) fn gpt2_past_mask_one_layer() -> (Graph, Vec<Weight<'static>>) {
     b.weight("286", DataType::I64, &[4], i64s(&[0, 0, 2, -1]));
     b.weight("337", DataType::I64, &[], i64s(&[0]));
     b.weight("340", DataType::I64, &[], i64s(&[1]));
-    b.f32_weight("349", &[], &[1.4142135]);
+    b.f32_weight("349", &[], &[std::f32::consts::SQRT_2]);
     b.weight("352", DataType::I64, &[1], i64s(&[0]));
     b.weight("353", DataType::I64, &[1], i64s(&[-2]));
     b.weight("354", DataType::I64, &[1], i64s(&[-1]));
@@ -2273,7 +2273,7 @@ pub(super) fn gpt2_past_mask_one_layer() -> (Graph, Vec<Weight<'static>>) {
     b.attribute(n, "split", AttrValue::Ints(vec![4, 4, 4]));
     b.output("present_0");
     b.output("505");
-    infer(b, 11)
+    infer(sorted(b), 11)
 }
 /// `fusion/gpt2_past_one_layer` of the original's test data, node for node.
 pub(super) fn gpt2_past_one_layer() -> (Graph, Vec<Weight<'static>>) {
@@ -2308,7 +2308,7 @@ pub(super) fn gpt2_past_one_layer() -> (Graph, Vec<Weight<'static>>) {
     b.weight("245", DataType::I64, &[1], i64s(&[9223372036854775807]));
     b.weight("335", DataType::I64, &[], i64s(&[0]));
     b.weight("338", DataType::I64, &[], i64s(&[1]));
-    b.f32_weight("347", &[], &[1.4142135]);
+    b.f32_weight("347", &[], &[std::f32::consts::SQRT_2]);
     b.weight("350", DataType::I64, &[1], i64s(&[0]));
     b.weight("351", DataType::I64, &[1], i64s(&[-2]));
     b.weight("352", DataType::I64, &[1], i64s(&[-1]));
@@ -3031,7 +3031,7 @@ pub(super) fn gpt2_past_one_layer() -> (Graph, Vec<Weight<'static>>) {
     b.attribute(n, "split", AttrValue::Ints(vec![4, 4, 4]));
     b.output("present_0");
     b.output("502");
-    infer(b, 11)
+    infer(sorted(b), 11)
 }
 /// `fusion/gpt2_one_layer` of the original's test data, node for node.
 pub(super) fn gpt2_one_layer() -> (Graph, Vec<Weight<'static>>) {
@@ -3059,7 +3059,7 @@ pub(super) fn gpt2_one_layer() -> (Graph, Vec<Weight<'static>>) {
     b.weight("223", DataType::I64, &[1], i64s(&[0]));
     b.weight("224", DataType::I64, &[1], i64s(&[-1]));
     b.weight("225", DataType::I64, &[1], i64s(&[9223372036854775807]));
-    b.f32_weight("316", &[], &[1.4142135]);
+    b.f32_weight("316", &[], &[std::f32::consts::SQRT_2]);
     b.weight("319", DataType::I64, &[1], i64s(&[0]));
     b.weight("320", DataType::I64, &[1], i64s(&[-2]));
     b.weight("321", DataType::I64, &[1], i64s(&[-1]));
@@ -3723,5 +3723,5 @@ pub(super) fn gpt2_one_layer() -> (Graph, Vec<Weight<'static>>) {
     b.attribute(n, "axis", AttrValue::Int(2));
     b.attribute(n, "split", AttrValue::Ints(vec![4, 4, 4]));
     b.output("471");
-    infer(b, 11)
+    infer(sorted(b), 11)
 }
