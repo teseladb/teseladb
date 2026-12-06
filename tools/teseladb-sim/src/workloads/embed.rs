@@ -22,6 +22,7 @@
 mod chunks;
 mod provider;
 mod read;
+mod second_pass;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -204,6 +205,9 @@ struct Search {
     query: String,
     mark: Hlc,
 }
+
+/// A document a search read, with its passages at the search's mark.
+type Hit = (Vec<u8>, Vec<Passage>);
 
 /// An order of the embedding leader: range, index, document, version and first ordinal.
 type OrderKey = (GroupId, u64, Vec<u8>, Hlc, u32);
@@ -608,7 +612,7 @@ impl EmbedWorkload {
             self.expired += 1;
             return;
         }
-        let Some(found) = self.answer(w, &s) else {
+        let Some((query, docs)) = self.answer(w, &s) else {
             // Past its `maxTimeMS` the search answers the error of 011 for an indexer that lags
             // (026 FR-042): no range it touches embedded up to its mark in time.
             if w.now().saturating_since(s.started) > MAX_TIME {
@@ -618,7 +622,20 @@ impl EmbedWorkload {
             return;
         };
         self.searches.remove(&client);
-        let log = SearchLog { index: s.index, mark: s.mark, query: s.query, found };
+        let held = docs.iter().map(|(k, p)| (k.as_slice(), p.as_slice()));
+        let log = SearchLog {
+            index: s.index,
+            mark: s.mark,
+            query: s.query,
+            found: embed::exact_search(&query, held),
+            second_pass: None,
+        };
+        // The same passages through the graphs with a second pass (026 T351).
+        for (shape, name) in second_pass::SHAPES {
+            let found = second_pass::search(shape, &query, &docs);
+            let log = SearchLog { found, second_pass: Some(name), ..log.clone() };
+            self.logs.push((s.started, log));
+        }
         self.logs.push((s.started, log));
     }
 
@@ -637,8 +654,9 @@ impl EmbedWorkload {
         Some(just_below(at))
     }
 
-    /// The answer of search `s` if every document's range embedded up to its mark at its leader.
-    fn answer(&mut self, w: &mut World, s: &Search) -> Option<Vec<(Vec<u8>, u32)>> {
+    /// The query's vector of search `s` and the passages of each document at its mark, once every
+    /// document's range embedded up to its mark at its leader.
+    fn answer(&mut self, w: &mut World, s: &Search) -> Option<(Vec<f32>, Vec<Hit>)> {
         let model = &self.models[&s.index];
         let query = model.embed(&s.query, RowSums::detect())?;
         let mut docs: Vec<(Vec<u8>, Vec<Passage>)> = Vec::new();
@@ -650,7 +668,7 @@ impl EmbedWorkload {
                 docs.push((key, passages));
             }
         }
-        Some(embed::exact_search(&query, docs.iter().map(|(k, p)| (k.as_slice(), p.as_slice()))))
+        Some((query, docs))
     }
 
     /// The passages of document `key`'s version at the mark of search `s` on replica `(node, g)`:

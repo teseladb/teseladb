@@ -20,6 +20,7 @@ use teseladb_embed::distance::cosine;
 use teseladb_embed::static_model::kernels::RowSums;
 use teseladb_embed::static_model::{StaticTableView, embed};
 use teseladb_hlc::Hlc;
+use teseladb_search::vector::Similarity;
 
 use crate::checkers::Violation;
 
@@ -269,6 +270,9 @@ pub struct SearchLog {
     pub query: String,
     /// What it answered.
     pub found: Vec<(Vec<u8>, u32)>,
+    /// The graph that answered it with a second pass over the whole vectors (026 T351): the name
+    /// of its shape; `None` for the exact search by the embedding's cosine.
+    pub second_pass: Option<&'static str>,
 }
 
 /// The exact top-[`LIMIT`] of `query`'s vector over the passages of `docs`: a document scores the
@@ -278,6 +282,24 @@ pub fn exact_search<'a>(
     docs: impl IntoIterator<Item = (&'a [u8], &'a [Passage])>,
 ) -> Vec<(Vec<u8>, u32)> {
     let best = |p: &[Passage]| p.iter().map(|x| cosine(query, &x.vector)).reduce(f32::max);
+    let mut scored: Vec<(Vec<u8>, f32)> = docs
+        .into_iter()
+        .filter_map(|(key, passages)| best(passages).map(|s| (key.to_vec(), s)))
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored.into_iter().take(LIMIT).map(|(k, s)| (k, s.to_bits())).collect()
+}
+
+/// The exact top-[`LIMIT`] of `query` over the passages of `docs` with the search index's score
+/// of the cosine similarity, which the second pass of a quantized or Matryoshka graph gives each
+/// candidate from its whole vector (026 FR-092, FR-093): a document scores its best passage; ties
+/// go by key.
+pub fn exact_rescored<'a>(
+    query: &[f32],
+    docs: impl IntoIterator<Item = (&'a [u8], &'a [Passage])>,
+) -> Vec<(Vec<u8>, u32)> {
+    let score = |p: &Passage| Similarity::Cosine.score(&p.vector, query);
+    let best = |p: &[Passage]| p.iter().map(score).reduce(f32::max);
     let mut scored: Vec<(Vec<u8>, f32)> = docs
         .into_iter()
         .filter_map(|(key, passages)| best(passages).map(|s| (key.to_vec(), s)))
@@ -319,11 +341,16 @@ pub fn check_searches(
             .into_iter()
             .map(|(k, t)| (k, expected_passages(model, Some(t))))
             .collect();
-        let want = exact_search(&query, held.iter().map(|(k, p)| (*k, p.as_slice())));
+        let docs = held.iter().map(|(k, p)| (*k, p.as_slice()));
+        let want = match log.second_pass {
+            None => exact_search(&query, docs),
+            Some(_) => exact_rescored(&query, docs),
+        };
         if want != log.found {
+            let pass = log.second_pass.map_or(String::new(), |s| format!(" through the {s} graph"));
             let detail = format!(
-                "a search of index {} for {:?} at {:?} answered {:x?}; the committed documents \
-                 at that mark give {:x?}",
+                "a search of index {}{pass} for {:?} at {:?} answered {:x?}; the committed \
+                 documents at that mark give {:x?}",
                 log.index, log.query, log.mark, log.found, want
             );
             return Err(Violation::safety(NAME, detail));
@@ -463,6 +490,7 @@ mod tests {
             mark: at(7),
             query: "rio".into(),
             found: docs_at(vec![(b"a", Some("w1 rio")), (b"b", Some("w2 lago"))]),
+            second_pass: None,
         };
         assert_eq!(check_searches(&models, &writes, std::slice::from_ref(&good)), Ok(()));
         // At 8 the first document is gone.
@@ -479,5 +507,33 @@ mod tests {
         // No search at all.
         let v = check_searches(&models, &writes, &[]).expect_err("nothing");
         assert!(v.liveness);
+    }
+
+    #[test]
+    fn a_second_pass_answer_is_checked_against_the_whole_vectors_scores() {
+        let m = Model::new(1, 4);
+        let models = BTreeMap::from([(3, m.clone())]);
+        let writes = vec![
+            Write { key: b"a".to_vec(), ts: at(5), text: Some("w1 rio monte".into()) },
+            Write { key: b"b".to_vec(), ts: at(6), text: Some("w2 lago".into()) },
+        ];
+        let q = m.oracle("rio").expect("a vector");
+        let pa = expected_passages(&m, Some("w1 rio monte"));
+        let pb = expected_passages(&m, Some("w2 lago"));
+        let whole = exact_rescored(&q, [(&b"a"[..], pa.as_slice()), (&b"b"[..], pb.as_slice())]);
+        let log = SearchLog {
+            index: 3,
+            mark: at(7),
+            query: "rio".into(),
+            found: whole.clone(),
+            second_pass: Some("binary"),
+        };
+        assert_eq!(check_searches(&models, &writes, std::slice::from_ref(&log)), Ok(()));
+        // Scores of the quantized vectors, with no second pass, are not the whole vectors'.
+        let mut first_pass = whole;
+        first_pass[0].1 ^= 1;
+        let wrong = SearchLog { found: first_pass, ..log };
+        let v = check_searches(&models, &writes, &[wrong]).expect_err("not rescored");
+        assert!(v.detail.contains("through the binary graph"), "{}", v.detail);
     }
 }

@@ -2,6 +2,9 @@
 //! with two indexes of level 2 while the ranges split, merge, change leaders, restart and lose the
 //! network; every replica keeps the oracle's vectors and every text search answers at its mark what
 //! the committed documents give.
+//!
+//! Every answer also goes through the graph of the search indexes with quantized vectors and with
+//! Matryoshka candidates, scored again with the whole vectors (026 T351): the same top-k.
 
 use teseladb_sim::faults::FaultPlan;
 use teseladb_sim::registry::Registry;
