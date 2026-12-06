@@ -101,12 +101,13 @@ fn derived_versions(
 
 /// The view of each open replica of `core` on every live node for each of `indexes`: the versions
 /// its derived writes hold above its GC threshold, and the newest version of each of `docs` once
-/// its embedding mark passed it, with their texts and stored passages.
+/// its embedding mark passed it, and each of the `committed` versions the mark passed, with their
+/// texts and stored passages.
 pub(super) fn replica_views(
     w: &mut World,
     core: u16,
     indexes: &[u64],
-    docs: &[Vec<u8>],
+    (docs, committed): (&[Vec<u8>], &[(Vec<u8>, Hlc)]),
 ) -> Result<Vec<ReplicaView>, String> {
     // A replica behind the others may hold data a snapshot brought from past its own entries, whose
     // derived writes those entries retire (026 FR-066): it is looked at once it caught up.
@@ -136,7 +137,7 @@ pub(super) fn replica_views(
                 continue;
             }
             for &index in indexes {
-                let view = view_of(sm, &lsm, disk, (node, g.0, index), docs)
+                let view = view_of(sm, &lsm, disk, (node, g.0, index), (docs, committed))
                     .map_err(|e| format!("node {node} range {}: {e}", g.0))?;
                 out.extend(view);
             }
@@ -151,7 +152,7 @@ fn view_of(
     lsm: &Rc<RefCell<Lsm>>,
     disk: &mut SimDisk,
     (node, range, index): (u32, u64, u64),
-    docs: &[Vec<u8>],
+    (docs, committed): (&[Vec<u8>], &[(Vec<u8>, Hlc)]),
 ) -> Result<Option<ReplicaView>, String> {
     let (start, end) = (sm.bounds().0.to_vec(), sm.bounds().1.to_vec());
     let inside = |k: &[u8]| start.as_slice() <= k && (end.is_empty() || k < end.as_slice());
@@ -167,6 +168,12 @@ fn view_of(
         if let Some((ts, _)) = newest.filter(|(ts, _)| *ts <= mark) {
             versions.insert((doc.clone(), ts));
         }
+    }
+    // Every committed version the mark passed keeps its derived write while the GC threshold has
+    // not passed its successor (026 FR-044, FR-068): a search at a mark between two versions
+    // reads the first one's vectors (026 T201).
+    for (doc, ts) in committed.iter().filter(|(d, ts)| inside(d) && *ts > gc && *ts <= mark) {
+        versions.insert((doc.clone(), *ts));
     }
     let mut stored = Vec::with_capacity(versions.len());
     for (document, version) in versions {

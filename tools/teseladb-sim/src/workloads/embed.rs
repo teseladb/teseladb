@@ -661,7 +661,15 @@ impl EmbedWorkload {
     /// The `embed` checker over every replica now; the first violation goes to the world.
     fn sample(&mut self, w: &mut World) -> Result<(), Violation> {
         let indexes: Vec<u64> = INDEXES.iter().map(|(i, _)| *i).collect();
-        let views = read::replica_views(w, self.engine.core(), &indexes, &text_docs())
+        // The committed versions: the writes answered and the versions the leader read.
+        let committed: Vec<(Vec<u8>, Hlc)> = self
+            .acked
+            .iter()
+            .map(|a| (a.key.clone(), a.ts))
+            .chain(self.observed.iter().map(|(k, ts, _)| (k.clone(), *ts)))
+            .collect();
+        let docs = text_docs();
+        let views = read::replica_views(w, self.engine.core(), &indexes, (&docs, &committed))
             .map_err(|e| Violation::safety(embed::NAME, e))?;
         views.iter().try_for_each(|v| embed::check_replica(&self.models[&v.index], v))?;
         // What the replicas stored, the oracle's by now, is what the searches' indexer links.

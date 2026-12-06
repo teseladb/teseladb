@@ -190,6 +190,9 @@ pub(crate) struct Derived {
     /// The host reads the vectors back from the derived space by version
     /// ([`RangeSm::stored_passages`]) and takes no deliveries: none is queued.
     reads_back: bool,
+    /// The term of the last order applied (faulty variant `embed_vector_lost_after_leader_change`).
+    #[cfg(teseladb_bug = "embed_vector_lost_after_leader_change")]
+    term: u64,
 }
 
 /// A version whose last order applied, before the indexer takes it.
@@ -727,6 +730,19 @@ impl RangeSm {
                     .get(&h.index)
                     .is_some_and(|p| p.contains_key(&(from, h.document.clone())))
         };
+        // Faulty variant (026 T201): the first order applied after a change of leader takes its
+        // version off the waiting list without storing it, so its vectors are lost.
+        #[cfg(teseladb_bug = "embed_vector_lost_after_leader_change")]
+        {
+            let changed = self.derived.term != 0 && ctx.term > self.derived.term;
+            self.derived.term = self.derived.term.max(ctx.term);
+            if changed {
+                if let Some(p) = self.derived.pending.get_mut(&h.index) {
+                    p.remove(&id);
+                }
+                return Ok(RangeOutput::DerivedDiscarded);
+            }
+        }
         let duplicate = first < next || (next > 0 && !matches!(w.content, Content::Passages(_)));
         if duplicate || matches!(w.content, Content::Copy(from) if origin_pending(from)) {
             return Ok(RangeOutput::DerivedDiscarded);
@@ -740,9 +756,10 @@ impl RangeSm {
     fn write_derived(&mut self, w: &DerivedWrite, ctx: &ApplyCtx) -> Result<(), ApplyError> {
         let h = &w.header;
         let stored = stored_values(w);
+        let at = self.stored_version(h);
         let keys: Vec<Vec<u8>> = stored
             .iter()
-            .map(|(ordinal, _)| KeyBuilder::derived(h.index, &h.document, h.version, *ordinal))
+            .map(|(ordinal, _)| KeyBuilder::derived(h.index, &h.document, at, *ordinal))
             .map(|k| k.as_bytes().to_vec())
             .collect();
         let added: u64 = keys.iter().zip(&stored).map(|(k, (_, v))| derived_size(k, v)).sum();
@@ -767,6 +784,10 @@ impl RangeSm {
         match w.last {
             true => {
                 after.remove(&id);
+                // Faulty variant (026 T201): the versions this one replaced stop waiting for
+                // their own orders, and the mark passes them without their derived writes.
+                #[cfg(teseladb_bug = "embed_replaced_version_loses_write")]
+                after.retain(|(v, d), _| !(*d == h.document && *v < h.version));
                 let next = if copy { COPY_RETIRING } else { RETIRING };
                 retiring.insert(id.clone(), Track { next, retired: retired_bytes });
             }
@@ -817,6 +838,19 @@ impl RangeSm {
         self.derived.marks.insert(h.index, mark);
         self.deliver(w, id);
         Ok(())
+    }
+
+    /// The version whose keys an order of `h` writes: its own.
+    fn stored_version(&self, h: &Header) -> Hlc {
+        // Faulty variant (026 T201): the order lands on another version of its document that
+        // waits too, and the simulator's `embed` finds a version with another text's passages.
+        #[cfg(teseladb_bug = "embed_order_to_other_version")]
+        if let Some(other) = self.derived.pending.get(&h.index).and_then(|p| {
+            p.keys().filter(|(v, d)| *d == h.document && *v != h.version).map(|(v, _)| *v).last()
+        }) {
+            return other;
+        }
+        h.version
     }
 
     /// The range's live bytes after an order at `ctx` that stores `added` bytes and whose mark
