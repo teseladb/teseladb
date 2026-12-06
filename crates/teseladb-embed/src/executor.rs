@@ -12,6 +12,7 @@
 //! and its parameters are those of `contracts/encoder.md`. It carries its whole tokenizer too: the tensors and
 //! settings of a static model's for WordPiece and Unigram, the merges, added tokens and settings of a BPE tokenizer,
 //! which only `graph` runs, and for any of them the special tokens, the pair template, the truncation and the padding.
+//! A sparse model of `graph` also carries its query weight table, `query_weights`, and the activation of its output.
 //! Adding an executor is adding a variant here with its code.
 
 use teseladb_infer::model::{Graph, section::read_section};
@@ -49,6 +50,8 @@ pub const PARAM_SCORE_ACTIVATION: &str = "scoreActivation";
 pub const PARAM_OPERATOR_SET: &str = "operatorSet";
 /// Bound of the memory of the prepared model.
 pub const PARAM_MEMORY_BYTES: &str = "memoryBytes";
+/// Activation of a sparse model's output before the maximum over the tokens.
+pub const PARAM_SPARSE_ACTIVATION: &str = "sparseActivation";
 
 /// Id of the unknown token of a static model's tokenizer.
 pub const PARAM_TOKENIZER_UNKNOWN_ID: &str = "tokenizer.unknownId";
@@ -115,6 +118,12 @@ pub const SPLIT_PATTERNS: [&str; 2] = ["", SPLIT_LETTERS_DIGITS_PUNCTUATION];
 pub const ACTIVATION_IDENTITY: &str = "identity";
 /// The score of a cross encoder through the logistic function.
 pub const ACTIVATION_SIGMOID: &str = "sigmoid";
+/// `log(1 + ReLU(x))`, an activation of a sparse model's output, by its original's name.
+pub const SPARSE_RELU: &str = "relu";
+/// `log(1 + log(1 + ReLU(x)))`, the other one, by its original's name.
+pub const SPARSE_LOG1P_RELU: &str = "log1p_relu";
+/// The query weight table of a sparse model, one float32 per token of the vocabulary.
+pub const TENSOR_QUERY_WEIGHTS: &str = "query_weights";
 
 /// The int8 rows of a static model, one per token: `[vocabulary, dimensions]`.
 pub const TENSOR_EMBEDDINGS: &str = "embeddings";
@@ -225,7 +234,12 @@ const GRAPH_PARAMETERS: &[&str] = &[
     PARAM_SCORE_ACTIVATION,
     PARAM_OPERATOR_SET,
     PARAM_MEMORY_BYTES,
+    PARAM_SPARSE_ACTIVATION,
 ];
+
+/// The tensor a sparse model of `graph` has beside the others.
+const SPARSE_TENSORS: &[TensorSpec] =
+    &[TensorSpec { name: TENSOR_QUERY_WEIGHTS, dtype: DType::F32, rank: 1 }];
 
 /// An executor this binary has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -379,7 +393,7 @@ impl Executor {
         self.check_tensor_set(d, tensors)?;
         match self {
             Executor::Static => check_static_shapes(d, tensors),
-            Executor::Graph => Ok(()),
+            Executor::Graph => check_query_weights(d, tensors),
         }
     }
 
@@ -394,7 +408,8 @@ impl Executor {
         let tokenizer = self.tokenizer_parameters(d.tokenizer);
         for p in &d.architecture {
             let read = (self.parameters().contains(&p.key) || tokenizer.contains(&p.key))
-                && (p.key != PARAM_SCORE_ACTIVATION || cross_encoder);
+                && (p.key != PARAM_SCORE_ACTIVATION || cross_encoder)
+                && (p.key != PARAM_SPARSE_ACTIVATION || d.kind == Kind::Sparse);
             if !read {
                 return Err(ModelFileError::UnexpectedParameter(p.key.to_owned()));
             }
@@ -418,6 +433,12 @@ impl Executor {
                     let activation = required_text(d, PARAM_SCORE_ACTIVATION)?;
                     if ![ACTIVATION_IDENTITY, ACTIVATION_SIGMOID].contains(&activation) {
                         return Err(ModelFileError::InvalidParameter(PARAM_SCORE_ACTIVATION));
+                    }
+                }
+                if d.kind == Kind::Sparse {
+                    let activation = required_text(d, PARAM_SPARSE_ACTIVATION)?;
+                    if ![SPARSE_RELU, SPARSE_LOG1P_RELU].contains(&activation) {
+                        return Err(ModelFileError::InvalidParameter(PARAM_SPARSE_ACTIVATION));
                     }
                 }
                 required_uint(d, PARAM_PADDING_TOKEN)?;
@@ -447,7 +468,10 @@ impl Executor {
         d: &Descriptor<'_>,
         tensors: &[Entry<'_>],
     ) -> Result<(), ModelFileError> {
-        let specs = || self.tensors().iter().chain(self.tokenizer_tensors(d.tokenizer));
+        let sparse: &[TensorSpec] =
+            if self == Executor::Graph && d.kind == Kind::Sparse { SPARSE_TENSORS } else { &[] };
+        let specs =
+            || self.tensors().iter().chain(self.tokenizer_tensors(d.tokenizer)).chain(sparse);
         for t in tensors {
             match specs().find(|s| s.name == t.name) {
                 Some(spec) => {
@@ -530,6 +554,16 @@ fn check_static_shapes(d: &Descriptor<'_>, tensors: &[Entry<'_>]) -> Result<(), 
         return Err(ModelFileError::InvalidParameter(PARAM_TOKENIZER_UNKNOWN_ID));
     }
     Ok(())
+}
+
+/// The query weight table of a sparse model has one weight per dimension of the descriptor, its vocabulary.
+fn check_query_weights(d: &Descriptor<'_>, tensors: &[Entry<'_>]) -> Result<(), ModelFileError> {
+    match find(tensors, TENSOR_QUERY_WEIGHTS) {
+        Some(t) if t.shape.dims() != [u64::from(d.dimensions)] => {
+            Err(ModelFileError::TensorShapeMismatch(TENSOR_QUERY_WEIGHTS))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The scalar settings of a graph model's tokenizer: those of its kind, as a static model's for WordPiece and

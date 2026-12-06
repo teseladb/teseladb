@@ -9,6 +9,7 @@
 //!   parameters; [`selftest`], the run of the result on the fixed set of texts.
 //! - [`tokenizer_config`], the tokenizer read from `tokenizer.json`, which an import from ONNX takes through
 //!   [`ImportTokenizer`]; [`config`], the import of a static model from safetensors with its `config.json`.
+//! - [`sparse`], the query weight table and the activation of a sparse model.
 //! - [`error`], why an import is refused.
 //!
 //! The importer runs outside the node and reads no file: the bytes of the model, of its files of external data and of
@@ -22,6 +23,7 @@ pub mod halfs;
 pub mod pipeline;
 pub mod scope;
 pub mod selftest;
+pub mod sparse;
 pub mod tokenizer_config;
 
 #[cfg(test)]
@@ -30,6 +32,7 @@ pub(crate) mod tests;
 pub use config::{StaticConfig, StaticSources, import_static, read_config};
 pub use error::ImportError;
 pub use pipeline::{Imported, Step, import_onnx};
+pub use sparse::{SparseActivation, read_query_weights};
 pub use tokenizer_config::TokenizerConfig;
 
 use crate::executor::{ACTIVATION_IDENTITY, ACTIVATION_SIGMOID};
@@ -117,6 +120,11 @@ pub struct ImportOptions {
     pub quantize: Quantize,
     /// The first columns a static model's table keeps (026 FR-005); `None` keeps them all. A graph keeps its output.
     pub dimensions: Option<u32>,
+    /// The query weight table of a sparse model (`--query-weights`), float32 in little-endian, one per token, as
+    /// [`sparse::read_query_weights`] gives it.
+    pub query_weights: Option<Vec<u8>>,
+    /// The activation of a sparse model's output (`--sparse-activation`); `None` takes `relu` in a sparse model.
+    pub sparse_activation: Option<SparseActivation>,
 }
 
 impl ImportOptions {
@@ -141,6 +149,8 @@ impl ImportOptions {
             score_activation: ScoreActivation::Identity,
             quantize: Quantize::None,
             dimensions: None,
+            query_weights: None,
+            sparse_activation: None,
         }
     }
 }

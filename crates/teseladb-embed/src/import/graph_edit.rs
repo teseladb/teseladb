@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use teseladb_infer::model::{AttrValue, Graph, Model, TensorValue, ValueType, Weight};
-use teseladb_infer::shape::{InferenceError, infer_model};
+use teseladb_infer::shape::{InferenceError, infer_model, infer_model_with_symbols};
 use teseladb_infer::tensor::{Dim, SymbolicShape};
 
 /// Infers the types and shapes of every value of a model; gives the model with them and a warning for each declared
@@ -31,6 +31,42 @@ pub fn infer_types(
     let mut warnings = Vec::new();
     resolve(&model.graph, &inferred.graph, &mut resolved.graph, &mut warnings);
     Ok((infer_model(&resolved, weights)?, warnings))
+}
+
+/// The types the original's quantization tool reads before it quantizes: the format's tool infers the file with its
+/// symbol table and without data propagation (`infer_shapes_path`), from the types the file declares. Each value that
+/// is neither an input nor a weight starts from the type `file` declares for its name, when it fits the type `model`
+/// has, and from none otherwise.
+///
+/// # Errors
+///
+/// [`InferenceError`] as [`infer_types`].
+pub fn infer_file_types(
+    model: &Model,
+    file: &Graph,
+    weights: &[Weight<'_>],
+) -> Result<Model, InferenceError> {
+    let declared: BTreeMap<&str, &ValueType> =
+        file.values.iter().filter_map(|v| v.ty.as_ref().map(|t| (v.name.as_str(), t))).collect();
+    let kept: BTreeSet<u32> = model
+        .graph
+        .inputs
+        .iter()
+        .copied()
+        .chain(model.graph.initializers.iter().map(|i| i.value))
+        .collect();
+    let mut start = model.clone();
+    for (id, value) in start.graph.values.iter_mut().enumerate() {
+        if kept.contains(&(id as u32)) {
+            continue;
+        }
+        let from_file = declared
+            .get(value.name.as_str())
+            .copied()
+            .filter(|d| value.ty.as_ref().is_none_or(|t| t.dtype == d.dtype && compatible(t, d)));
+        value.ty = from_file.cloned();
+    }
+    infer_model_with_symbols(&start, weights)
 }
 
 /// Forgets the declared type of every value that is neither an input nor a weight, in a graph and its subgraphs.

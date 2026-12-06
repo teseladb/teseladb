@@ -15,13 +15,14 @@ use crate::encoder::graph_model::tests::typed_graph;
 use crate::encoder::graph_model::{GraphModel, graph_weights};
 use crate::encoder::input::{Role, TextTokenizer, WithSpecialTokens};
 use crate::import::tests::onnx::{self, floats};
+use crate::import::tests::sparse_tables::{TERMS as SPARSE_TERMS, sparse_options};
 use crate::import::tests::{
-    TestTokenizer, VOCABULARY, WIDTH, embedding_graph, model_of, options, options_with_pooling,
-    registry, sparse_graph, table_values,
+    TestTokenizer, VOCABULARY, WIDTH, embedding_graph, model_of, options, registry, sparse_graph,
+    table_values,
 };
-use crate::import::{ImportOptions, import_onnx};
+use crate::import::{ImportOptions, SparseActivation, import_onnx};
 use crate::tokenizer::stream::Scratch;
-use crate::weights::descriptor::{Kind, Pooling};
+use crate::weights::descriptor::Kind;
 use crate::weights::model_file::ModelFile;
 
 /// The start and end tokens of the template of the tests.
@@ -212,8 +213,15 @@ fn runs_a_graph_of_int32_inputs_with_token_types() {
 
 #[test]
 fn a_sparse_model_gives_the_weight_of_each_term() {
-    let options = options_with_pooling(Kind::Sparse, Pooling::None);
-    let bytes = import(&sparse_graph(TERMS), &options, TERMS as usize);
+    for activation in SparseActivation::ALL {
+        a_sparse_model_gives_the_weight_of_each_term_with(activation);
+    }
+}
+
+fn a_sparse_model_gives_the_weight_of_each_term_with(activation: SparseActivation) {
+    assert_eq!(TERMS as usize, SPARSE_TERMS);
+    let bytes = import(&sparse_graph(TERMS), &sparse_options(Some(activation)), TERMS as usize);
+    let twice = activation == SparseActivation::Log1pRelu;
     let request =
         EmbedRequest { texts: &["sparse terms", "x"], role: Role::Document, dimensions: None };
     let out = run_all(&bytes, &request);
@@ -231,7 +239,10 @@ fn a_sparse_model_gives_the_weight_of_each_term() {
                             .map(|k| table[id as usize * w + k] * head[k * terms + v])
                             .sum::<f64>()
                     })
-                    .map(|x| (1.0 + x.max(0.0)).ln())
+                    .map(|x| {
+                        let once = (1.0 + x.max(0.0)).ln();
+                        if twice { (1.0 + once).ln() } else { once }
+                    })
                     .fold(0.0, f64::max);
                 (weight > 0.0).then_some((v as u32, weight))
             })

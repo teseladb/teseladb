@@ -17,8 +17,8 @@ use teseladb_infer::onnx::{self, ExternalFiles, ExternalRefusal, Limits};
 
 use crate::convert::tokenizer::Cap;
 use crate::import::{
-    ImportOptions, Imported, Quantize, ScoreActivation, StaticSources, TokenizerConfig,
-    import_onnx, import_static,
+    ImportOptions, Imported, Quantize, ScoreActivation, SparseActivation, StaticSources,
+    TokenizerConfig, import_onnx, import_static, read_query_weights,
 };
 use crate::weights::descriptor::{Kind, Pooling};
 use crate::weights::format::DIGEST_LEN;
@@ -42,6 +42,22 @@ pub enum ListedSource {
         graph: &'static str,
         /// The tokenizer.
         tokenizer: &'static str,
+    },
+    /// A sparse model of level 2 (D-234): the graph of its document side exported by the pinned exporter (whose
+    /// SHA-256 is the row's [`ListedModel::original_sha256`], pinned in `scripts/embed-exported.sha256`), its
+    /// `tokenizer.json`, its query weight table and the activation of its pooling module. In the folder of `--from`
+    /// the exported graph goes at `graph`, beside the author's files.
+    Sparse {
+        /// The exported graph.
+        graph: &'static str,
+        /// The tokenizer.
+        tokenizer: &'static str,
+        /// The `model.safetensors` of the query module.
+        query_weights: &'static str,
+        /// SHA-256 of the query weight table, as `scripts/embed-weights.sha256` pins it.
+        query_weights_sha256: [u8; DIGEST_LEN],
+        /// The activation of the document side's pooling module.
+        activation: SparseActivation,
     },
 }
 
@@ -111,9 +127,25 @@ impl ListedSource {
     pub fn main(&self) -> &'static str {
         match *self {
             ListedSource::Static { table, .. } => table,
-            ListedSource::Onnx { graph, .. } => graph,
+            ListedSource::Onnx { graph, .. } | ListedSource::Sparse { graph, .. } => graph,
         }
     }
+}
+
+/// The folder of a sparse row's author files in the pinned list `list` (the text of `scripts/embed-weights.sha256`):
+/// the path of the line with the SHA-256 of its query weight table without the table's path. `None` for a row that
+/// is not sparse or whose table is not in the list.
+#[must_use]
+pub fn sparse_originals_in_list(list: &str, row: &ListedModel) -> Option<String> {
+    let ListedSource::Sparse { query_weights, query_weights_sha256, .. } = row.source else {
+        return None;
+    };
+    let digest = hex(&query_weights_sha256);
+    list.lines()
+        .filter_map(|line| line.split_once("  "))
+        .find(|(sha, _)| *sha == digest)
+        .and_then(|(_, path)| path.trim().strip_suffix(query_weights))
+        .map(|folder| folder.trim_end_matches('/').to_owned())
 }
 
 /// The folder of `row`'s originals in the pinned list `list` (the text of `scripts/embed-weights.sha256`): the path of
@@ -181,19 +213,63 @@ pub fn convert(row: &ListedModel, read: &mut ReadFile<'_>) -> Result<Imported, S
         ListedSource::Onnx { graph, tokenizer } => {
             let bytes = read(graph)?;
             pinned(graph, &bytes)?;
-            let json = read(tokenizer)?;
-            let tokenizer = TokenizerConfig::from_json(&json, Cap::Graph)
-                .map_err(|e| format!("{tokenizer}: {e}"))?;
-            let folder = graph.rsplit_once('/').map_or("", |(dir, _)| dir);
-            let files = external_files(&bytes, &mut |name: &str| {
-                read(&if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") })
-            })?;
-            let view = ExternalMap::new(&files);
-            let registry = teseladb_infer_ops::cpu_kernels()
-                .map_err(|e| format!("the kernels of the binary: {e:?}"))?;
-            import_onnx(&bytes, &view, &tokenizer, &options, &registry).map_err(|e| refused(&e))
+            let tokenizer = graph_tokenizer(read, tokenizer)?;
+            import_graph(&bytes, graph, &tokenizer, &options, read).map_err(|e| refused(&e))
+        }
+        ListedSource::Sparse {
+            graph,
+            tokenizer,
+            query_weights,
+            query_weights_sha256,
+            activation,
+        } => {
+            let bytes = read(graph)?;
+            pinned(graph, &bytes)?;
+            let tokenizer = graph_tokenizer(read, tokenizer)?;
+            let table = read(query_weights)?;
+            let digest = teseladb_hash::sha256(&table);
+            if digest != query_weights_sha256 {
+                return Err(format!(
+                    "{query_weights} has SHA-256 {}, and the closed list pins {} for {}: it is not the pinned \
+                     original",
+                    hex(&digest),
+                    hex(&query_weights_sha256),
+                    row.name
+                ));
+            }
+            let table = read_query_weights(&table).map_err(|e| refused(&e))?;
+            let options = ImportOptions {
+                query_weights: Some(table),
+                sparse_activation: Some(activation),
+                ..options
+            };
+            import_graph(&bytes, graph, &tokenizer, &options, read).map_err(|e| refused(&e))
         }
     }
+}
+
+/// The tokenizer of a graph model from its `tokenizer.json` at `path`.
+fn graph_tokenizer(read: &mut ReadFile<'_>, path: &str) -> Result<TokenizerConfig, String> {
+    let json = read(path)?;
+    TokenizerConfig::from_json(&json, Cap::Graph).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Imports the graph `bytes` read from `graph`, whose files of external data are read beside it.
+fn import_graph(
+    bytes: &[u8],
+    graph: &str,
+    tokenizer: &TokenizerConfig,
+    options: &ImportOptions,
+    read: &mut ReadFile<'_>,
+) -> Result<Imported, String> {
+    let folder = graph.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let files = external_files(bytes, &mut |name: &str| {
+        read(&if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") })
+    })?;
+    let view = ExternalMap::new(&files);
+    let registry = teseladb_infer_ops::cpu_kernels()
+        .map_err(|e| format!("the kernels of the binary: {e:?}"))?;
+    import_onnx(bytes, &view, tokenizer, options, &registry).map_err(|e| e.to_string())
 }
 
 /// [`convert`], with the SHA-256 of the result checked against the row's.

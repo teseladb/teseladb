@@ -93,6 +93,8 @@ trait NormFloat: Element + Copy {
     fn mul(self, o: Self) -> Self;
     fn div(self, o: Self) -> Self;
     fn sqrt(self) -> Self;
+    /// `self * a + b` with one rounding, as the original's compiler contracts that expression on the nodes' CPU.
+    fn mul_add(self, a: Self, b: Self) -> Self;
 }
 
 macro_rules! norm_float {
@@ -118,6 +120,9 @@ macro_rules! norm_float {
             }
             fn sqrt(self) -> $t {
                 <$t>::sqrt(self)
+            }
+            fn mul_add(self, a: $t, b: $t) -> $t {
+                <$t>::mul_add(self, a, b)
             }
         }
     };
@@ -163,16 +168,18 @@ impl<E: NormFloat> Rows<'_, E> {
         let deviation = if simplified {
             mean_square.div(n).add(eps).sqrt()
         } else {
-            mean_square.div(n).sub(mean.mul(mean)).add(eps).sqrt()
+            // The original's compiler contracts `mean_square / n - mean * mean` into one fused multiply-subtract.
+            E::of_f32(0.0).sub(mean).mul_add(mean, mean_square.div(n)).add(eps).sqrt()
         };
         for (h, o) in out.iter_mut().enumerate() {
             *o = if simplified {
                 o.div(deviation).mul(self.gamma[h])
             } else {
-                let scaled = o.sub(mean).div(deviation).mul(self.gamma[h]);
+                let normalized = o.sub(mean).div(deviation);
                 match self.beta {
-                    None => scaled,
-                    Some(beta) => scaled.add(beta[h]),
+                    None => normalized.mul(self.gamma[h]),
+                    // The original's compiler contracts `normalized * gamma + beta` into one fused multiply-add.
+                    Some(beta) => normalized.mul_add(self.gamma[h], beta[h]),
                 }
             };
         }

@@ -162,13 +162,22 @@ impl TokenizerConfig {
     }
 }
 
+/// The side of a truncation or a padding: its `direction`, or the right when it has none, as the original reads the
+/// files its versions wrote before the field existed.
+fn direction(v: &Value) -> Result<&str, TokenizerJsonError> {
+    match v.get("direction") {
+        None => Ok(RIGHT),
+        Some(d) => d.as_str().ok_or(TokenizerJsonError::Field("direction")),
+    }
+}
+
 /// The truncation of the original's runtime: on the right and without a stride, which is how the node cuts. Gives
 /// its length, 0 without one.
 fn truncation(v: &Value) -> Result<u32, TokenizerJsonError> {
     if v.is_null() {
         return Ok(0);
     }
-    let direction = text(v, "direction")?;
+    let direction = direction(v)?;
     if direction != RIGHT {
         return Err(unsupported(format!("the truncation direction {direction}")));
     }
@@ -264,7 +273,7 @@ fn padding(v: &Value) -> Result<Option<u32>, TokenizerJsonError> {
     if v.is_null() {
         return Ok(None);
     }
-    let direction = text(v, "direction")?;
+    let direction = direction(v)?;
     if direction != RIGHT {
         return Err(unsupported(format!("the padding direction {direction}")));
     }

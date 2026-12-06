@@ -260,6 +260,8 @@ pub enum OnnxError {
     ExternalOutOfBounds {
         /// The tensor.
         tensor: String,
+        /// The name of its file.
+        location: String,
         /// Its offset.
         offset: u64,
         /// Its length.
@@ -366,11 +368,13 @@ impl fmt::Display for OnnxError {
             OnnxError::ExternalRefused { tensor, location, refusal } => {
                 write!(f, "external data of tensor '{tensor}' at '{location}': {refusal}")
             }
-            OnnxError::ExternalOutOfBounds { tensor, offset, length, file_len } => write!(
-                f,
-                "external data of tensor '{tensor}' at offset {offset} and length {length} is out of bounds of a \
-                 file of {file_len} bytes"
-            ),
+            OnnxError::ExternalOutOfBounds { tensor, location, offset, length, file_len } => {
+                write!(
+                    f,
+                    "external data of tensor '{tensor}' at '{location}': offset {offset} and length {length} are out \
+                 of bounds of a file of {file_len} bytes"
+                )
+            }
             OnnxError::AttributeType { attribute } => {
                 write!(f, "attribute '{attribute}' does not match its type")
             }

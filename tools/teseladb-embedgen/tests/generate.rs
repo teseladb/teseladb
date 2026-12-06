@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use teseladb_embed::builtin_list::CLOSED_LIST;
-use teseladb_embed::listed::{ListedModel, hex};
+use teseladb_embed::listed::{ListedModel, ListedSource, hex};
 use teseladb_embedgen::{
-    DEFAULT_MODEL, DEFAULT_TMODEL, LIST_RS, RECIPES, WEIGHTS_DIR, WEIGHTS_LIST, generate,
-    pinned_digests, read_pinned, render, run,
+    DEFAULT_MODEL, DEFAULT_TMODEL, EXPORTED_LIST, LIST_RS, RECIPES, WEIGHTS_DIR, WEIGHTS_LIST,
+    generate, pinned_digests, read_pinned, render, run,
 };
 
 fn root() -> &'static Path {
@@ -71,8 +71,23 @@ fn a_model_whose_original_is_not_in_the_list_is_refused() {
 fn the_pinned_list_is_read_line_by_line() {
     let list = std::fs::read_to_string(root().join(WEIGHTS_LIST)).unwrap();
     let digests = pinned_digests(&list).unwrap();
+    let exported = std::fs::read_to_string(root().join(EXPORTED_LIST)).unwrap();
+    let exported = pinned_digests(&exported).unwrap();
+    let pinned = |list: &BTreeMap<String, String>, digest: &[u8; 32]| {
+        list.values().any(|d| *d == hex(digest))
+    };
     for recipe in &RECIPES {
-        assert!(digests.values().any(|d| *d == hex(&recipe.original_sha256)), "{}", recipe.name);
+        // A sparse model's graph is the exporter's (D-234); its query weight table is the author's.
+        let (graphs, original) = match recipe.source {
+            ListedSource::Sparse { query_weights_sha256, .. } => {
+                assert!(pinned(&digests, &query_weights_sha256), "{}", recipe.name);
+                (&exported, &recipe.original_sha256)
+            }
+            ListedSource::Static { .. } | ListedSource::Onnx { .. } => {
+                (&digests, &recipe.original_sha256)
+            }
+        };
+        assert!(pinned(graphs, original), "{}", recipe.name);
     }
     assert!(pinned_digests("short  a/b").is_err());
 }

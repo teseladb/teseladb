@@ -584,19 +584,72 @@ fn rejects_dimensions_out_of_range_and_a_wrong_matryoshka_list() {
     }
 }
 
+/// A sparse model of `dimensions` terms with its query weight table and its activation.
+fn sparse_model(dimensions: u32) -> Raw {
+    let mut raw = Raw::graph_model();
+    raw.desc.kind = Kind::Sparse.code();
+    raw.desc.dimensions = dimensions;
+    raw.desc.params.push((executor::PARAM_SPARSE_ACTIVATION, P::T(executor::SPARSE_LOG1P_RELU)));
+    let table = vec![0; dimensions as usize * 4];
+    raw.tensors.push(tensor(
+        executor::TENSOR_QUERY_WEIGHTS,
+        DType::F32,
+        &[u64::from(dimensions)],
+        table,
+    ));
+    raw
+}
+
+#[test]
+fn a_sparse_model_needs_its_query_weight_table_and_its_activation_and_no_other_does() {
+    assert!(ModelFile::parse(&sparse_model(8).build()).is_ok());
+    let mut raw = sparse_model(8);
+    raw.tensors.retain(|t| t.name != executor::TENSOR_QUERY_WEIGHTS);
+    assert_eq!(reject_raw(&raw), ModelFileError::MissingTensor(executor::TENSOR_QUERY_WEIGHTS));
+    let mut raw = sparse_model(8);
+    raw.tensors.last_mut().unwrap().dims = vec![7];
+    raw.tensors.last_mut().unwrap().data = vec![0; 28];
+    assert_eq!(
+        reject_raw(&raw),
+        ModelFileError::TensorShapeMismatch(executor::TENSOR_QUERY_WEIGHTS)
+    );
+    let mut raw = sparse_model(8);
+    raw.desc.params.retain(|(k, _)| *k != executor::PARAM_SPARSE_ACTIVATION);
+    assert_eq!(
+        reject_raw(&raw),
+        ModelFileError::MissingParameter(executor::PARAM_SPARSE_ACTIVATION)
+    );
+    let mut raw = sparse_model(8);
+    raw.desc.params.last_mut().unwrap().1 = P::T("gelu");
+    assert_eq!(
+        reject_raw(&raw),
+        ModelFileError::InvalidParameter(executor::PARAM_SPARSE_ACTIVATION)
+    );
+    // An embedding model with the table or the activation of a sparse one.
+    let mut raw = sparse_model(4);
+    raw.desc.kind = Kind::Embedding.code();
+    raw.desc.params.pop();
+    assert_eq!(
+        reject_raw(&raw),
+        ModelFileError::UnexpectedTensor(executor::TENSOR_QUERY_WEIGHTS.to_owned())
+    );
+    let mut raw = sparse_model(4);
+    raw.desc.kind = Kind::Embedding.code();
+    raw.tensors.pop();
+    assert_eq!(
+        reject_raw(&raw),
+        ModelFileError::UnexpectedParameter(executor::PARAM_SPARSE_ACTIVATION.to_owned())
+    );
+}
+
 #[test]
 fn a_sparse_model_has_the_vocabulary_limit_and_a_dense_one_the_dimension_limit() {
     // A sparse model gives one weight per term: its dimensions are its vocabulary.
     for dimensions in [30_522, 300_000] {
-        let mut raw = Raw::graph_model();
-        raw.desc.kind = Kind::Sparse.code();
-        raw.desc.dimensions = dimensions;
-        let file = raw.build();
+        let file = sparse_model(dimensions).build();
         assert_eq!(ModelFile::parse(&file).unwrap().descriptor().dimensions, dimensions);
     }
-    let mut raw = Raw::graph_model();
-    raw.desc.kind = Kind::Sparse.code();
-    raw.desc.dimensions = 300_001;
+    let raw = sparse_model(300_001);
     assert!(matches!(reject_raw(&raw), ModelFileError::DimensionsOutOfRange(300_001)));
     for kind in [Kind::Embedding, Kind::CrossEncoder] {
         let mut raw = Raw::graph_model();

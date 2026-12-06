@@ -6,6 +6,7 @@
 mod graph_tokenizer;
 pub(crate) mod onnx;
 mod rejections;
+pub(crate) mod sparse_tables;
 mod static_import;
 mod tokenizer_config;
 
@@ -22,7 +23,10 @@ use teseladb_infer::tensor::DataType;
 
 use self::onnx::{D, FLOAT, INT64, attr_int, attr_ints, floats, ints, node, value};
 use super::halfs::{bf16_to_f32, f16_to_f32};
-use super::{ImportError, ImportOptions, ImportTokenizer, Imported, Quantize, Step, import_onnx};
+use super::{
+    ImportError, ImportOptions, ImportTokenizer, Imported, Quantize, Step, import_onnx,
+    read_query_weights,
+};
 use crate::executor::{
     GRAPH_NAME, GRAPH_OPERATOR_SET, GRAPH_WEIGHT_PREFIX, PADDING_RIGHT, PARAM_ATTENTION_MASK,
     PARAM_INPUT_IDS, PARAM_MEMORY_BYTES, PARAM_OPERATOR_SET, PARAM_OUTPUT, PARAM_PADDING_TOKEN,
@@ -219,8 +223,9 @@ fn runs_the_ten_steps_of_the_contract_in_order() {
             Step::ConvertTypes,
             Step::ExpandFunctions,
             Step::InferTypes,
-            Step::Optimize,
+            // The original quantizes the graph as read and optimizes the quantized one when a session loads it.
             Step::Quantize,
+            Step::Optimize,
             Step::Descriptor,
             Step::SelfTest,
             Step::Write,
@@ -240,7 +245,7 @@ fn runs_the_ten_steps_of_the_contract_in_order() {
 }
 
 #[test]
-fn without_quantization_the_graph_keeps_its_types_and_skips_step_seven() {
+fn without_quantization_the_graph_keeps_its_types_and_skips_step_six() {
     let imported = run(&model_of(&embedding_graph()), &options(Kind::Embedding)).unwrap();
     assert!(!imported.steps.contains(&Step::Quantize));
     assert_eq!(imported.steps.len(), 9);
@@ -458,7 +463,11 @@ fn checks_the_inputs_and_the_output_against_each_kind_of_output() {
     g.nodes[4] = node("MatMul", "", "terms", &["masked", "head"], &["logits"], &[]);
     g.initializers[2] = floats("head", &[WIDTH, 8], &[0.5; 32]);
     g.outputs = vec![value("logits", FLOAT, &[D::P("batch"), D::P("tokens"), D::V(8)])];
-    let imported = run(&model_of(&g), &options_with_pooling(Kind::Sparse, Pooling::None)).unwrap();
+    let sparse = ImportOptions {
+        query_weights: Some(read_query_weights(&sparse_tables::query_table(8)).unwrap()),
+        ..options_with_pooling(Kind::Sparse, Pooling::None)
+    };
+    let imported = run(&model_of(&g), &sparse).unwrap();
     assert_eq!(ModelFile::parse(&imported.file).unwrap().descriptor().dimensions, 8);
 
     // An embedding without pooling gives one vector per text; with a pooling it needs one per token.
@@ -506,11 +515,16 @@ pub(crate) fn sparse_graph(terms: i64) -> onnx::Graph {
 fn a_sparse_model_takes_the_vocabulary_limit_and_a_dense_one_the_dimension_limit() {
     // A sparse model's dimensions are its vocabulary, over the dimension limit and under the vocabulary limit.
     let terms = 30_522;
+    let table = sparse_tables::query_table(terms as usize);
+    let sparse = ImportOptions {
+        query_weights: Some(read_query_weights(&table).unwrap()),
+        ..options_with_pooling(Kind::Sparse, Pooling::None)
+    };
     let imported = import_onnx(
         &model_of(&sparse_graph(terms)),
         &NoExternalFiles,
         &TestTokenizer { size: terms as usize },
-        &options_with_pooling(Kind::Sparse, Pooling::None),
+        &sparse,
         &registry(),
     )
     .unwrap();
@@ -530,6 +544,23 @@ fn a_sparse_model_takes_the_vocabulary_limit_and_a_dense_one_the_dimension_limit
 
 pub(crate) fn options_with_pooling(kind: Kind, pooling: Pooling) -> ImportOptions {
     ImportOptions { pooling, ..options(kind) }
+}
+
+/// A product by a scalar after a matrix product is fused into an operator of the original's own domain, as the
+/// original's optimizer does on the attention of an exported transformer (the importer's test list, 026 T306): the file
+/// imports that domain, so the load check and the node take the fused node. Without the quantization, whose step adds
+/// the domain for its own nodes, the file used to import only the standard domain and failed its load check.
+#[test]
+fn a_node_fused_into_the_original_domain_brings_its_domain_into_the_file() {
+    let mut g = embedding_graph();
+    g.nodes[4] = node("MatMul", "", "mm", &["masked", "square"], &["product"], &[]);
+    g.nodes.push(node("Mul", "", "scale", &["product", "half"], &["last_hidden_state"], &[]));
+    g.initializers.push(floats("half", &[], &[0.5]));
+    let imported = run(&model_of(&g), &options(Kind::Embedding)).unwrap();
+    let (model, _) = read_back(&ModelFile::parse(&imported.file).unwrap());
+    let contrib = teseladb_names::ONNX_DOMAIN_CONTRIB;
+    assert!(model.graph.nodes.iter().any(|n| n.domain == contrib), "{:?}", model.graph.nodes);
+    assert!(model.opsets.iter().any(|o| o.domain == contrib), "{:?}", model.opsets);
 }
 
 #[test]

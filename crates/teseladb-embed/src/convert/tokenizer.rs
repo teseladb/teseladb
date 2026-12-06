@@ -369,8 +369,9 @@ fn wordpiece(root: &Value, model: &Value) -> Result<Converted, TokenizerJsonErro
         &["type", "unk_token", "continuing_subword_prefix", "max_input_chars_per_word", "vocab"],
     )?;
     let normalizer = field(root, "normalizer")?;
-    if text(normalizer, "type")? != "BertNormalizer" {
-        return Err(unsupported("a WordPiece normalizer other than BertNormalizer"));
+    let kind = text(normalizer, "type")?;
+    if kind != "BertNormalizer" {
+        return Err(unsupported(format!("the WordPiece normalizer {kind}, not BertNormalizer,")));
     }
     only(
         normalizer,
@@ -383,8 +384,11 @@ fn wordpiece(root: &Value, model: &Value) -> Result<Converted, TokenizerJsonErro
         v => v.as_bool().ok_or(TokenizerJsonError::Field("strip_accents"))?,
     };
     let pre = field(root, "pre_tokenizer")?;
-    if text(pre, "type")? != "BertPreTokenizer" {
-        return Err(unsupported("a WordPiece pre-tokenizer other than BertPreTokenizer"));
+    let kind = text(pre, "type")?;
+    if kind != "BertPreTokenizer" {
+        return Err(unsupported(format!(
+            "the WordPiece pre-tokenizer {kind}, not BertPreTokenizer,"
+        )));
     }
     let vocab = field(model, "vocab")?.as_object().ok_or(TokenizerJsonError::Field("vocab"))?;
     let mut entries = Vec::with_capacity(vocab.len());

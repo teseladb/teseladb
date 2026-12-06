@@ -165,6 +165,7 @@ impl<'a> ExternalInfo<'a> {
         let file_len = file.len() as u64;
         let out_of_bounds = || OnnxError::ExternalOutOfBounds {
             tensor: tensor.to_string(),
+            location: self.location.to_string(),
             offset: self.offset,
             length: self.length.unwrap_or(0),
             file_len: file.len(),

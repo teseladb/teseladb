@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 
 use teseladb_embed::convert::tokenizer::Cap;
 use teseladb_embed::import::{
-    ImportOptions, Imported, Quantize, ScoreActivation, StaticSources, TokenizerConfig,
-    import_onnx, import_static,
+    ImportOptions, Imported, Quantize, ScoreActivation, SparseActivation, StaticSources,
+    TokenizerConfig, import_onnx, import_static, read_query_weights,
 };
 use teseladb_embed::listed::{self, ExternalMap, ListedModel};
 use teseladb_embed::weights::descriptor::{Kind, Pooling};
@@ -114,7 +114,7 @@ pub fn convert_listed(name: &str, dir: &Path, rows: &[ListedModel]) -> Result<Im
 
 /// The options of `model import` and `model load --from-onnx` that take a value (`contracts/onnx-import.md`,
 /// «Entradas»), besides `--name` and `--out` of the other subcommands.
-pub const VALUE_OPTIONS: [&str; 16] = [
+pub const VALUE_OPTIONS: [&str; 18] = [
     FROM_ONNX,
     FROM_SAFETENSORS,
     "tokenizer",
@@ -131,7 +131,13 @@ pub const VALUE_OPTIONS: [&str; 16] = [
     "output",
     "score-activation",
     "quantize",
+    QUERY_WEIGHTS,
+    SPARSE_ACTIVATION,
 ];
+/// `--query-weights <file>`: the query weight table of a sparse model.
+pub const QUERY_WEIGHTS: &str = "query-weights";
+/// `--sparse-activation relu|log1p_relu`: the activation of a sparse model's output.
+pub const SPARSE_ACTIVATION: &str = "sparse-activation";
 /// `--from-onnx <file>`.
 pub const FROM_ONNX: &str = "from-onnx";
 /// `--from-safetensors <dir>`.
@@ -174,6 +180,8 @@ pub struct ImportRequest {
     pub source: ImportSource,
     /// `--tokenizer`: the `tokenizer.json`; by default the one of the model's folder.
     pub tokenizer: Option<PathBuf>,
+    /// `--query-weights`: the query weight table of a sparse model.
+    pub query_weights: Option<PathBuf>,
     /// What the originals do not say.
     pub options: ImportOptions,
 }
@@ -253,7 +261,25 @@ pub fn request(opts: &[(String, String)]) -> Result<ImportRequest, String> {
     if let Some(q) = one("quantize") {
         o.quantize = named("quantize", q, &QUANTIZATIONS)?;
     }
-    Ok(ImportRequest { source, tokenizer: one("tokenizer").map(PathBuf::from), options: o })
+    if let Some(a) = one(SPARSE_ACTIVATION) {
+        let names: Vec<(&str, SparseActivation)> =
+            SparseActivation::ALL.iter().map(|a| (a.name(), *a)).collect();
+        o.sparse_activation = Some(named(SPARSE_ACTIVATION, a, &names)?);
+    }
+    let query_weights = one(QUERY_WEIGHTS).map(PathBuf::from);
+    if (query_weights.is_some() || o.sparse_activation.is_some())
+        && !matches!(source, ImportSource::Onnx(_))
+    {
+        return Err(format!(
+            "--{QUERY_WEIGHTS} and --{SPARSE_ACTIVATION} go with --{FROM_ONNX}: a static model is not sparse"
+        ));
+    }
+    Ok(ImportRequest {
+        source,
+        tokenizer: one("tokenizer").map(PathBuf::from),
+        query_weights,
+        options: o,
+    })
 }
 
 /// Imports the model of `req` on this machine.
@@ -280,6 +306,14 @@ pub fn import(req: &ImportRequest) -> Result<Imported, String> {
     let view = ExternalMap::new(&files);
     let registry = teseladb_infer_ops::cpu_kernels()
         .map_err(|e| format!("the kernels of the binary: {e:?}"))?;
-    import_onnx(&bytes, &view, &tokenizer, &req.options, &registry)
+    let options = match &req.query_weights {
+        None => req.options.clone(),
+        Some(path) => {
+            let table = read_query_weights(&read_regular(path)?)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            ImportOptions { query_weights: Some(table), ..req.options.clone() }
+        }
+    };
+    import_onnx(&bytes, &view, &tokenizer, &options, &registry)
         .map_err(|e| format!("the import of {} is refused: {e}", file.display()))
 }

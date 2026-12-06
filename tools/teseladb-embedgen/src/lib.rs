@@ -16,8 +16,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use teseladb_embed::executor::STATIC_MAX_TOKENS;
-use teseladb_embed::import::{Quantize, ScoreActivation};
-use teseladb_embed::listed::{ListedModel, ListedSource, convert, digest, folder_in_list, hex};
+use teseladb_embed::import::{Quantize, ScoreActivation, SparseActivation};
+use teseladb_embed::listed::{
+    ListedModel, ListedSource, convert, digest, folder_in_list, hex, sparse_originals_in_list,
+};
 use teseladb_embed::weights::descriptor::{Kind, Pooling};
 
 /// The generated list, under the repository.
@@ -28,6 +30,10 @@ pub const DEFAULT_TMODEL: &str = "crates/teseladb-embed-default/data/default.tmo
 pub const WEIGHTS_LIST: &str = "scripts/embed-weights.sha256";
 /// Where `scripts/fetch-pinned.sh` leaves the originals, under the repository.
 pub const WEIGHTS_DIR: &str = ".tools/embed";
+/// The pinned list of the sparse models' exported graphs (D-234), under the repository.
+pub const EXPORTED_LIST: &str = "scripts/embed-exported.sha256";
+/// Where `scripts/fetch-pinned.sh` leaves them, under the repository.
+pub const EXPORTED_DIR: &str = ".tools/embed-exported";
 /// The row the binary carries as its default model (`teseladb/default` stands for it).
 pub const DEFAULT_MODEL: &str = teseladb_names::MODEL_STATIC_MULTILINGUAL_1;
 
@@ -45,6 +51,39 @@ const ONNX_GRAPH: ListedSource =
 const CROSS_ENCODER_MAX_TOKENS: u32 = 512;
 /// The longest text of the multilingual encoder: the level-2 limit (`contracts/model-catalog.md`, «Límites»).
 const ENCODER_MULTILINGUAL_MAX_TOKENS: u32 = 8192;
+/// The longest text of a sparse model of the list, as its configuration gives it.
+const SPARSE_MAX_TOKENS: u32 = 512;
+/// The longest text of an English encoder, as its configuration gives it.
+const ENCODER_EN_MAX_TOKENS: u32 = 512;
+/// The query prompt of the English encoders, from their configuration; a document has none.
+const ENCODER_EN_QUERY_PREFIX: &str = "Represent this sentence for searching relevant passages: ";
+/// The output of an English encoder's graph with the text's vector, after its pooling and dense layer.
+const SENTENCE_EMBEDDING: &str = "sentence_embedding";
+
+/// An English encoder of the list: its author's graph pools by the mean and applies the dense layer of `2_Dense`
+/// (and the normalization, when its modules end with one), so the row reads the output with the text's vector and
+/// pools nothing; with the query prompt of its configuration and the dynamic quantization (FR-127).
+const fn encoder_en(name: &'static str, original: &str, normalize: bool) -> ListedModel {
+    ListedModel {
+        name,
+        version: 1,
+        license: "Apache-2.0",
+        source: ONNX_GRAPH,
+        kind: Kind::Embedding,
+        pooling: Pooling::None,
+        normalize,
+        max_tokens: ENCODER_EN_MAX_TOKENS,
+        query_prefix: ENCODER_EN_QUERY_PREFIX,
+        document_prefix: "",
+        matryoshka_dimensions: &[],
+        dimensions: None,
+        output: Some(SENTENCE_EMBEDDING),
+        score_activation: ScoreActivation::Identity,
+        quantize: Quantize::Dynamic,
+        original_sha256: digest(original),
+        sha256: [0; 32],
+    }
+}
 
 /// A cross encoder of the list: one score per pair from the graph's `logits`, as the model gives it (its
 /// configuration names the identity as the activation), with the dynamic quantization (FR-127).
@@ -76,11 +115,12 @@ const fn cross_encoder(name: &'static str, original: &str) -> ListedModel {
 /// multilingual one with Matryoshka cut to 256 dimensions, whose 27.1 MB in int8 set the 30 MB budget of FR-005, and
 /// the English one with Matryoshka at its 1,024 dimensions. Their reference runs the plain tokenizer, without a cap.
 ///
-/// The level-2 rows are the models whose author publishes in the graph everything up to the token vectors or the
-/// score, so the native steps of `contracts/encoder.md` finish them: the multilingual encoder, pooled by its first
-/// token and normalized, and the two cross encoders. All are quantized with the importer's dynamic quantization
-/// (FR-127) until the measures of `research.md` R4 say otherwise.
-pub const RECIPES: [ListedModel; 5] = [
+/// The level-2 rows are the models whose author publishes in the graph everything up to the token vectors, the text's
+/// vector or the score, so the native steps of `contracts/encoder.md` finish them: the two English encoders, read from
+/// the text's vector of their graph, the multilingual encoder, pooled by its first token and normalized, and the two
+/// cross encoders. All are quantized with the importer's dynamic quantization (FR-127) until the measures of
+/// `research.md` R4 say otherwise.
+pub const RECIPES: [ListedModel; 9] = [
     ListedModel {
         name: teseladb_names::MODEL_STATIC_MULTILINGUAL_1,
         version: 1,
@@ -119,6 +159,16 @@ pub const RECIPES: [ListedModel; 5] = [
         original_sha256: digest("164fc63ee9f9267be7378fcbd7df99d09788a2f45244c92aa99ae5a574925716"),
         sha256: [0; 32],
     },
+    encoder_en(
+        teseladb_names::MODEL_ENCODER_EN_1,
+        "9546f40fdbf194103951b7dd3bbf82a14489cab8cc55e9540c13f1dce957573f",
+        true,
+    ),
+    encoder_en(
+        teseladb_names::MODEL_ENCODER_EN_2,
+        "a3baf4329593c418e720da8634d67ec4eb75a929e9cb197ab3463941a2bd4a39",
+        false,
+    ),
     ListedModel {
         name: teseladb_names::MODEL_ENCODER_MULTILINGUAL_1,
         version: 1,
@@ -146,7 +196,56 @@ pub const RECIPES: [ListedModel; 5] = [
         teseladb_names::MODEL_CROSS_ENCODER_MULTILINGUAL_1,
         "3e9a03ed1e966f7c5288dd4230e3d6a9bf5e3a170a06f1f4241c5bca12c6487c",
     ),
+    sparse(
+        teseladb_names::MODEL_SPARSE_EN_1,
+        "21ea1b0cda6b4f35b9597110373023910dd40fdd36d0fbf585513e90b383532c",
+        "711ec64837a7962d2ae106996079782b7ee87860089a0b2348bf7cb840f252d3",
+        SparseActivation::Log1pRelu,
+    ),
+    sparse(
+        teseladb_names::MODEL_SPARSE_MULTILINGUAL_1,
+        "4bf342e40fbc1c1444adfa994fdeb2dc94c6034d0016eb5fb3fab457f32527df",
+        "336ae862c6ee224095e2155085bbe79f076af77caa4b403a11e8cd0ec9f0ceb5",
+        SparseActivation::Relu,
+    ),
 ];
+
+/// A sparse model of the list (D-234): the graph of its document side exported by the pinned exporter
+/// (`scripts/embed-exported.sha256`), the query weight table of its module `query_0_SparseStaticEmbedding`, the
+/// activation its module `document_1_SpladePooling` names, 512 tokens as its configuration gives, and the dynamic
+/// quantization (FR-127).
+const fn sparse(
+    name: &'static str,
+    graph: &str,
+    query_table: &str,
+    activation: SparseActivation,
+) -> ListedModel {
+    ListedModel {
+        name,
+        version: 1,
+        license: "Apache-2.0",
+        source: ListedSource::Sparse {
+            graph: "onnx/model.onnx",
+            tokenizer: "tokenizer.json",
+            query_weights: "query_0_SparseStaticEmbedding/model.safetensors",
+            query_weights_sha256: digest(query_table),
+            activation,
+        },
+        kind: Kind::Sparse,
+        pooling: Pooling::None,
+        normalize: false,
+        max_tokens: SPARSE_MAX_TOKENS,
+        query_prefix: "",
+        document_prefix: "",
+        matryoshka_dimensions: &[],
+        dimensions: None,
+        output: None,
+        score_activation: ScoreActivation::Identity,
+        quantize: Quantize::Dynamic,
+        original_sha256: digest(graph),
+        sha256: [0; 32],
+    }
+}
 
 /// What [`generate`] makes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,17 +283,37 @@ pub fn generate(root: &Path, recipes: &[ListedModel]) -> Result<Generated, Strin
     let list = std::fs::read_to_string(root.join(WEIGHTS_LIST))
         .map_err(|e| format!("{WEIGHTS_LIST}: {e}"))?;
     let pinned = pinned_digests(&list)?;
+    let exported_list = std::fs::read_to_string(root.join(EXPORTED_LIST))
+        .map_err(|e| format!("{EXPORTED_LIST}: {e}"))?;
+    let exported = pinned_digests(&exported_list)?;
     let mut rows = Vec::with_capacity(recipes.len());
     let mut default_model = None;
     for recipe in recipes {
-        let folder = folder_in_list(&list, recipe).ok_or_else(|| {
+        let missing = |list: &str| {
             format!(
-                "{}: its original {} is not in {WEIGHTS_LIST}",
+                "{}: its original {} is not in {list}",
                 recipe.name,
                 hex(&recipe.original_sha256)
             )
-        })?;
-        let mut read = |path: &str| read_pinned(root, &pinned, &format!("{folder}/{path}"));
+        };
+        let (folder, graph) = match recipe.source {
+            ListedSource::Sparse { graph, .. } => {
+                let at =
+                    folder_in_list(&exported_list, recipe).ok_or_else(|| missing(EXPORTED_LIST))?;
+                let folder =
+                    sparse_originals_in_list(&list, recipe).ok_or_else(|| missing(WEIGHTS_LIST))?;
+                (folder, Some((graph, format!("{at}/{graph}"))))
+            }
+            ListedSource::Static { .. } | ListedSource::Onnx { .. } => {
+                (folder_in_list(&list, recipe).ok_or_else(|| missing(WEIGHTS_LIST))?, None)
+            }
+        };
+        let mut read = |path: &str| match &graph {
+            Some((name, at)) if path == *name => {
+                read_listed(root, EXPORTED_DIR, EXPORTED_LIST, &exported, at)
+            }
+            _ => read_pinned(root, &pinned, &format!("{folder}/{path}")),
+        };
         let imported = convert(recipe, &mut read)?;
         rows.push(ListedModel { sha256: imported.sha256, ..*recipe });
         if recipe.name == DEFAULT_MODEL {
@@ -216,14 +335,25 @@ pub fn read_pinned(
     pinned: &BTreeMap<String, String>,
     path: &str,
 ) -> Result<Vec<u8>, String> {
-    let expected = pinned.get(path).ok_or_else(|| format!("{path} is not in {WEIGHTS_LIST}"))?;
-    let full = root.join(WEIGHTS_DIR).join(path);
+    read_listed(root, WEIGHTS_DIR, WEIGHTS_LIST, pinned, path)
+}
+
+/// The bytes of the file `path` under `dir`, checked against its SHA-256 in `pinned`, the digests of `list`.
+fn read_listed(
+    root: &Path,
+    dir: &str,
+    list: &str,
+    pinned: &BTreeMap<String, String>,
+    path: &str,
+) -> Result<Vec<u8>, String> {
+    let expected = pinned.get(path).ok_or_else(|| format!("{path} is not in {list}"))?;
+    let full = root.join(dir).join(path);
     let bytes = std::fs::read(&full).map_err(|e| {
-        format!("{}: {e}; fetch it with scripts/fetch-pinned.sh {WEIGHTS_LIST}", full.display())
+        format!("{}: {e}; fetch it with scripts/fetch-pinned.sh {list}", full.display())
     })?;
     let got = hex(&teseladb_hash::sha256(&bytes));
     if &got != expected {
-        return Err(format!("{path} has SHA-256 {got}, and {WEIGHTS_LIST} pins {expected}"));
+        return Err(format!("{path} has SHA-256 {got}, and {list} pins {expected}"));
     }
     Ok(bytes)
 }
@@ -245,6 +375,22 @@ fn source(s: &ListedSource) -> String {
             text(graph),
             text(tokenizer)
         ),
+        ListedSource::Sparse {
+            graph,
+            tokenizer,
+            query_weights,
+            query_weights_sha256,
+            activation,
+        } => {
+            format!(
+                "ListedSource::Sparse {{ graph: {}, tokenizer: {}, query_weights: {}, query_weights_sha256: \
+                 digest(\"{}\"), activation: SparseActivation::{activation:?} }}",
+                text(graph),
+                text(tokenizer),
+                text(query_weights),
+                hex(query_weights_sha256)
+            )
+        }
     }
 }
 
@@ -279,7 +425,7 @@ pub fn render(rows: &[ListedModel]) -> String {
     let body: String = rows.iter().map(row).collect();
     format!(
         "//! The closed list the binary carries (026 FR-002, FR-013, FR-014). Written by `tools/teseladb-embedgen` from \
-         the\n//! pinned originals; do not edit.\n\nuse crate::import::{{Quantize, ScoreActivation}};\nuse \
+         the\n//! pinned originals; do not edit.\n\nuse crate::import::{{Quantize, ScoreActivation, SparseActivation}};\nuse \
          crate::listed::{{ListedModel, ListedSource, digest}};\nuse crate::weights::descriptor::{{Kind, \
          Pooling}};\n\n/// The rows of the list, in the order of `contracts/model-catalog.md`.\npub const CLOSED_LIST: \
          &[ListedModel] = &[\n{body}];\n"

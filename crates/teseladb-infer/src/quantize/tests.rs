@@ -194,6 +194,10 @@ fn opset_older_than_ten_is_refused() {
     let err = quantize_dynamic(&model, &weights, &BTreeSet::new(), &DynamicOptions::default())
         .expect_err("opset 9");
     assert_eq!(err, QuantizeError::OpsetTooOld { version: 9 });
+    assert_eq!(
+        err.to_string(),
+        "OpsetTooOld: opset 9: dynamic quantization needs opset 10 or later; export the model again at opset 10 or later"
+    );
 }
 
 #[test]
