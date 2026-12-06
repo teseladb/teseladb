@@ -231,7 +231,7 @@ fn the_embedding_options_have_their_defaults() {
                 cpu_quota_percent: 100,
                 memory_bytes: 1 << 30,
                 job_threads: 1,
-                queue_jobs: PoolOpts::default().queue_jobs,
+                queue_jobs: 0,
             },
         }
     );

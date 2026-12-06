@@ -526,7 +526,8 @@ fn the_memory_of_a_thread_is_at_rest_after_each_job_and_a_job_too_large_fails_al
     assert!(!texts.is_empty() && texts.iter().all(Result::is_err), "{texts:?}");
     assert!(texts.iter().flatten().count() == 0);
     let reason = texts[0].as_ref().unwrap_err();
-    assert!(reason.contains("memory"), "{reason}");
+    // The reason of the memory refused: what the job had left and what it needed.
+    assert!(reason.contains("bytes left") && reason.contains("needs"), "{reason}");
     quiet(&tight);
     assert_eq!(tight.failed(MODEL, JobFailure::Memory), 1);
     // The threads go on: the next job that fits runs.

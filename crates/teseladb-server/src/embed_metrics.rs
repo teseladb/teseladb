@@ -23,6 +23,13 @@ use teseladb_range::metrics::{EmbedIndexMetrics, EmbedIndexSeries, level_label};
 use teseladb_types::ModelLevel;
 use teseladb_wire::commands::search_ops::EmbedIndexState;
 
+/// The series of the inference threads (FR-082).
+mod inference;
+pub use inference::{
+    inference_busy, inference_job, inference_job_failed, set_inference_memory,
+    set_inference_queue_depth,
+};
+
 /// The value of the label `reason` of `teseladb_embed_documents_failed_total` for a text the node's model gave no
 /// vector of (`contracts/options-metrics.md`).
 pub const FAILED_BY_MODEL: &str = "model";
@@ -453,6 +460,7 @@ pub fn render(out: &mut String, cores: usize, indexes: &[EmbedIndexSeries]) {
     }
     prepared_series(out);
     provider_series(out);
+    inference::inference_series(out);
 }
 
 /// The four labels that name the index of `s`: `tenant`, `db`, `coll` and `index`, escaped.

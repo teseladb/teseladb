@@ -28,6 +28,8 @@ pub use linux::xdp;
 pub mod process;
 /// An owner kept with the values that borrow from it: a prepared model over its copy (026 FR-121).
 pub mod self_ref;
+/// The split of one job's tasks over the inference threads lent to it (026 FR-124).
+pub mod task_board;
 
 use linux as os;
 
