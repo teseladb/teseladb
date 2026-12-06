@@ -16,7 +16,9 @@
 # `tensor::` modules, and the rest) and their conformance cases in two more (the operators from A to L, in the module
 # `a_to_l` of tests/conformance.rs, and the rest with the harness's own tests): together they took over 15 minutes, and
 # on x86_64 they would only reach the kernels that the math crate's own tests check there. The gate runs in the Linux
-# container, so the target is the Linux one. How the stretches run: scripts/miri-stretches.sh.
+# container, so the target is the Linux one. How the stretches run: scripts/miri-stretches.sh. Measured on 6-12-2026
+# on the development machine (load 14-53): alone, the longest stretch, operators, took 472 s and the nine 2557 s in
+# all; the whole script, two at a time, 2171 s, its longest stretch operators again, 789 s.
 #   scripts/miri-infer.sh [<dir>]
 # TESELADB_INFER_DIR names another copy of teseladb-infer for the check (the scripts' test gives one).
 set -uo pipefail
