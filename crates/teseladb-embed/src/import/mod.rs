@@ -13,9 +13,12 @@
 //! from whoever calls it (the server's admin command), and so does the tokenizer, already read from `tokenizer.json`
 //! ([`ImportTokenizer`]).
 
+pub mod descriptor;
 pub mod error;
+pub mod graph_edit;
 pub mod halfs;
 pub mod pipeline;
+pub mod scope;
 pub mod selftest;
 
 #[cfg(test)]

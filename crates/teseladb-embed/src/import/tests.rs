@@ -306,8 +306,9 @@ fn converts_the_16_bit_floats_to_float32() {
         .find(|t| t.shape().dims() == [VOCABULARY as u64, WIDTH as u64])
         .expect("the table");
     assert_eq!(rows.dtype(), DType::F32);
-    let got: Vec<f32> =
-        rows.bytes().chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+    let (elements, rest) = rows.bytes().as_chunks::<4>();
+    assert!(rest.is_empty());
+    let got: Vec<f32> = elements.iter().map(|b| f32::from_le_bytes(*b)).collect();
     let want: Vec<f32> =
         (0..VOCABULARY * WIDTH).map(|i| f16_to_f32(halfs[(i % 5) as usize])).collect();
     assert_eq!(got, want);
