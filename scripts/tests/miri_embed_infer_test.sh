@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Tests of scripts/miri-embed.sh (026 T027) and scripts/miri-infer.sh (026 T051) with a cargo that only records its
-# calls: each script builds once for every target before its stretches and runs every stretch once; every call names
-# the script's crates and no other; the host stretch runs the unit tests and those outside the crates with the host's
-# kernels, through `--tests` and not a pattern of test names, which fails on a crate without tests/; the x86_64 stretches
-# name the Linux target the gate's container has, and the AVX2 stretch has its flags and its own build directory in
-# its environment and not as arguments; a stretch that fails is reported FAILED and fails the script; a build that
-# fails runs no stretch.
+# calls: each script builds once for every target and set of crates before its stretches and runs every stretch once;
+# every crate of the script runs on the host and no call names another crate; the crates with SIMD kernels also run
+# in both x86_64 stretches, which name the Linux target the gate's container has; the host stretch runs the unit tests
+# and those outside the crates with the host's kernels, through `--tests` and not a pattern of test names, which fails
+# on a crate without tests/ (the operators' conformance cases, in tests/ of teseladb-infer-ops, are the one pattern,
+# in a stretch of their own beside two of the operators' unit tests, split by module); the AVX2 stretch has its flags
+# and its own build directory in its environment and not as arguments; a stretch that fails is reported FAILED and
+# fails the script; a build that fails runs no stretch.
 #   scripts/tests/miri_embed_infer_test.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -42,12 +44,13 @@ run() { # <script> <record> [<text that fails>]
     "$PWD/scripts/$1" "$WORK/logs-$(basename "$2")"
 }
 
-for case in "miri-embed.sh|miri-embed|teseladb-embed" \
-  "miri-infer.sh|miri-infer|teseladb-infer teseladb-infer-ops teseladb-infer-math"; do
-  IFS='|' read -r script label crates <<<"$case"
+# <script>|<label>|<crates>|<crates of the x86_64 stretches>|<stretches>
+for case in "miri-embed.sh|miri-embed|teseladb-embed|teseladb-embed|4" \
+  "miri-infer.sh|miri-infer|teseladb-infer teseladb-infer-ops teseladb-infer-math|teseladb-infer teseladb-infer-math|7"; do
+  IFS='|' read -r script label crates x86_crates expected <<<"$case"
   record=$WORK/$label
   stretches=$(grep -cE '^  "[a-z0-9-]+\|' "scripts/$script")
-  check "$script declares its stretches ($stretches)" "$(holds test "$stretches" -eq 4)"
+  check "$script declares its stretches ($stretches)" "$(holds test "$stretches" -eq "$expected")"
 
   out=$(run "$script" "$record-all" 2>&1) && rc=0 || rc=$?
   check "$script passes when every stretch does (exit $rc)" "$rc" "$out"
@@ -60,20 +63,28 @@ for case in "miri-embed.sh|miri-embed|teseladb-embed" \
   oks=$(grep -c "^$label: .* OK$" <<<"$out" || true)
   check "$script: each stretch is reported OK ($oks of $stretches)" "$(holds test "$oks" -eq "$stretches")"
 
-  # Every call names each crate of the script and no other.
+  # Every call names crates of the script and no other; each crate runs on the host, those with SIMD kernels on x86_64.
+  stretch_calls=$(grep -v -- '--no-run' "$record-all")
+  host=$(grep -v -- '--target' <<<"$stretch_calls")
+  x86=$(grep -- '--target x86_64-unknown-linux-gnu --lib' <<<"$stretch_calls" || true)
   for crate in $crates; do
-    check "$script: every call names $crate" \
-      "$(holds test "$(grep -c -- "-p $crate\( \|$\)" "$record-all")" -eq "$calls")"
+    check "$script: $crate runs on the host" "$(holds grep -q -- "-p $crate\( \|$\)" <<<"$host")"
+  done
+  for crate in $x86_crates; do
+    check "$script: both x86_64 stretches run $crate" \
+      "$(holds test "$(grep -c -- "-p $crate\( \|$\)" <<<"$x86")" -eq 2)" "$x86"
   done
   others=$(grep -oE -- '-p [a-z0-9-]+' "$record-all" | sort -u | grep -cvE -- "-p ($(tr ' ' '|' <<<"$crates"))$" || true)
   check "$script: no call names another crate" "$(holds test "$others" -eq 0)"
+  check "$script: no call names no crate" \
+    "$(holds test "$(grep -c -- ' -p ' "$record-all")" -eq "$calls")"
 
   # The host, the x86_64 Linux target and AVX2.
   check "$script: the unit tests and those outside the crates run on the host" \
     "$(holds grep -qE '^rustflags= target_dir= args=.* --tests$' "$record-all")"
-  check "$script: no stretch names a test pattern, which fails on a crate without tests/" \
-    "$(holds test "$(grep -c -- '--test ' "$record-all")" -eq 0)"
-  x86=$(grep -- '--target x86_64-unknown-linux-gnu --lib' "$record-all" | grep -v -- '--no-run' || true)
+  patterns=$(grep -- '--test ' "$record-all" | grep -cv -- '-p teseladb-infer-ops --test conformance$' || true)
+  check "$script: no stretch names a test pattern but the operators' conformance cases" \
+    "$(holds test "$patterns" -eq 0)"
   check "$script: the unit tests run for x86_64 Linux, with and without AVX2" \
     "$(holds test "$(grep -c . <<<"$x86")" -eq 2)" "$x86"
   avx2=$(grep -- 'rustflags=-C' "$record-all" | grep -v -- '--no-run' || true)
@@ -83,6 +94,14 @@ for case in "miri-embed.sh|miri-embed|teseladb-embed" \
     "$(holds test "$(grep -cE 'args=.*(RUSTFLAGS|CARGO_TARGET_DIR)' "$record-all")" -eq 0)"
   check "$script: no stretch names a target of macOS" "$(holds test "$(grep -c 'apple-darwin' "$record-all")" -eq 0)"
   check "$script: the examples of the documentation run" "$(holds grep -q -- '--doc$' "$record-all")"
+  if [[ $script == miri-infer.sh ]]; then
+    check "$script: the unit tests of the tensor operators run on the host in a stretch of their own" \
+      "$(holds grep -qE '^rustflags= target_dir= args=.* -p teseladb-infer-ops --lib -- tensor::$' <<<"$host")"
+    check "$script: the operators' other unit tests run on the host in another" \
+      "$(holds grep -qE '^rustflags= target_dir= args=.* -p teseladb-infer-ops --lib -- --skip tensor::$' <<<"$host")"
+    check "$script: the operators' conformance cases run on the host in a stretch of their own" \
+      "$(holds grep -qE '^rustflags= target_dir= args=.* -p teseladb-infer-ops --test conformance$' <<<"$host")"
+  fi
 
   # A stretch that fails.
   out=$(run "$script" "$record-one" '--doc' 2>&1) && rc=0 || rc=$?

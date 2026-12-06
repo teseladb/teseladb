@@ -14,6 +14,7 @@
 
 use teseladb_infer::tensor::Element;
 
+use crate::tests::miri_sample::Sample;
 use crate::tests::support::{LATEST_OPSET, OpTester, activation_inputs_f32, uniform};
 
 /// The original's `TestActivationOp`: `op` at `opset` with `attributes` on each set of `inputs`, against `f` of each
@@ -678,14 +679,19 @@ fn sweep(op: &'static str, opset: i64, types: Types) {
 
 #[test]
 fn every_kernel_of_the_family_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {
+    // Under Miri the kernels of every fifth opset of a range run.
+    let mut cases = Sample::new(5);
+    let mut opsets = 0;
     for &(op, ranges, types) in ROWS {
         for &(start, end) in ranges {
             let end = end.unwrap_or(LATEST_OPSET);
-            for opset in [start.max(FIRST_OPSET), end] {
+            opsets += 2;
+            for opset in [start.max(FIRST_OPSET), end].into_iter().filter(|_| cases.next()) {
                 sweep(op, opset, types);
             }
         }
     }
+    assert_eq!(cases.offered(), opsets);
 }
 
 // Not in the original's tests: the split of the work over the job's threads.

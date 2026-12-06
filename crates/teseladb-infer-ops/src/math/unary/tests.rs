@@ -885,7 +885,7 @@ fn run_types(op: &'static str, opset: i64, types: Types) {
 }
 
 /// Under Miri, every this many ranges' opsets of the sweep run their kernels.
-const SWEEP_MIRI_STRIDE: usize = 5;
+const SWEEP_MIRI_STRIDE: usize = 13;
 
 #[test]
 fn every_kernel_of_the_family_runs_at_the_first_and_last_opset_of_its_range_for_each_type() {

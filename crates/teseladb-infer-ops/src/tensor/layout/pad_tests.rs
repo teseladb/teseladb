@@ -55,8 +55,8 @@ fn run_all_of<T: Num>(mode: &str, case: &Case<'_>, failure: Option<&str>) {
     run_opset::<T>(13, mode, case, failure);
 }
 
-/// Under Miri, every this many types of `PadTypes` run a case.
-const TYPES_MIRI_STRIDE: usize = 4;
+/// Under Miri, every this many types of `PadTypes` run a case: float alone, the type of every mode's kernel.
+const TYPES_MIRI_STRIDE: usize = 8;
 
 /// The types of the original's `PadTypes`.
 const PAD_TYPES: usize = 8;
