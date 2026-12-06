@@ -11,7 +11,9 @@
 //! copied into the output, which the convolution then adds to (its `beta` 1), and an activation after the bias. A Conv
 //! node of the standard domain has neither, so its activation is the identity. The channels-last layout of
 //! `NhwcFusedConv`, registered only in builds with KleidiAI, stays out. The original splits the work among the threads
-//! of its pool; here a convolution runs on the job's thread (D-237, T280).
+//! of its pool; here a convolution runs on the job's thread (D-237, T280). The constructor of `conv.h` reads the
+//! filters and the bias as constants only for `NhwcFusedConv` built with KleidiAI, a library the copy does not carry,
+//! so the kernel reads them at each run.
 
 use teseladb_infer::exec::{
     KernelContext, KernelDef, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,

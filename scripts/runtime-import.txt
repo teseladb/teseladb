@@ -117,6 +117,9 @@ crates/teseladb-infer-math/src/qgemm/kernels/x86.rs
 crates/teseladb-infer-math/src/qgemm/mod.rs
 crates/teseladb-infer-math/src/qgemm/pack.rs
 crates/teseladb-infer-math/src/qgemm/scalar.rs
+crates/teseladb-infer-math/src/qgemm/symm/kernels.rs
+crates/teseladb-infer-math/src/qgemm/symm/mod.rs
+crates/teseladb-infer-math/src/qgemm/symm/tests.rs
 crates/teseladb-infer-math/src/qgemm/tests.rs
 crates/teseladb-infer-math/src/gemm/tests.rs
 crates/teseladb-infer-math/src/platform/cores.rs
@@ -294,6 +297,7 @@ crates/teseladb-infer-ops/src/quantization/conv_integer.rs
 crates/teseladb-infer-ops/src/quantization/dynamic_quantize_linear.rs
 crates/teseladb-infer-ops/src/quantization/matmul_integer.rs
 crates/teseladb-infer-ops/src/quantization/qlinearconv.rs
+crates/teseladb-infer-ops/src/quantization/qlinearconv_split.rs
 crates/teseladb-infer-ops/src/quantization/qmath.rs
 crates/teseladb-infer-ops/src/quantization/quantize_linear.rs
 crates/teseladb-infer-ops/src/quantization/quantize_linear_matmul.rs

@@ -81,6 +81,7 @@ fn every_pooling_kernel_runs_at_the_first_and_last_opset_of_its_range_for_each_t
     assert_eq!(cases.offered(), 10 + 2 + 4 + 16 + 8 + 2 + 8);
 }
 
+mod constant_inputs;
 mod conv_op;
 mod conv_transpose_op;
 mod pool_op;

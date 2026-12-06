@@ -7,7 +7,9 @@
 //! before the first run (the original's `PrePack`), for the sign of `A` the node declares.
 //!
 //! The original's base also holds the dynamic quantization of its contrib operators with the kernels of an external
-//! library (`USE_KLEIDIAI`), which a build without that library leaves out, as this one does.
+//! library (`USE_KLEIDIAI`), which a build without that library leaves out, as this one does; its reads of the zero
+//! point, the scale and the bias of `B` as constants of the graph belong to that path, so the zero points are read at
+//! each run.
 
 use std::borrow::Cow;
 

@@ -15,6 +15,7 @@ pub mod conv_integer;
 pub mod dynamic_quantize_linear;
 pub mod matmul_integer;
 pub mod qlinearconv;
+mod qlinearconv_split;
 pub mod qmath;
 pub mod quantize_linear;
 pub mod quantize_linear_matmul;

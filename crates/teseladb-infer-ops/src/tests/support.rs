@@ -479,6 +479,31 @@ impl OpTester {
         }
     }
 
+    /// The weights are the graph's constants, which the kernel may read when it is built (the original's tester makes
+    /// an input added as an initializer a constant initializer of the session).
+    fn constants(&self, graph: &Graph) -> Vec<(u32, Tensor<'static>)> {
+        graph
+            .initializers
+            .iter()
+            .map(|init| (init.value, self.inputs[init.value as usize].tensor.clone()))
+            .collect()
+    }
+
+    /// Builds the node's kernel with the graph's constants without running it: the reason the creation refuses it,
+    /// as the original's session fails to create a kernel whose constructor throws.
+    pub(crate) fn create_kernel(&self) -> Result<(), String> {
+        let graph = self.graph();
+        let node = &graph.nodes[0];
+        let kernel = match self.registry {
+            Some(registry) => registry.find(&graph, node).map_err(|e| e.to_string())?,
+            None => find_kernel(&graph, node)?,
+        };
+        kernel
+            .create_with_constants(node, &graph, &self.constants(&graph))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     /// Runs the node and gives its outputs, or the reason it does not run; a left-out output is `None`.
     fn produced(&mut self) -> Result<Vec<Option<Tensor<'static>>>, String> {
         let graph = self.graph();
@@ -487,13 +512,7 @@ impl OpTester {
             Some(registry) => registry.find(&graph, node).map_err(|e| e.to_string())?,
             None => find_kernel(&graph, node)?,
         };
-        // The weights are the graph's constants, which the kernel may read when it is built (the original's tester
-        // makes an input added as an initializer a constant initializer of the session).
-        let constants: Vec<(u32, Tensor<'_>)> = graph
-            .initializers
-            .iter()
-            .map(|init| (init.value, self.inputs[init.value as usize].tensor.clone()))
-            .collect();
+        let constants = self.constants(&graph);
         let mut kernel =
             kernel.create_with_constants(node, &graph, &constants).map_err(|e| e.to_string())?;
         if self.pre_pack {
