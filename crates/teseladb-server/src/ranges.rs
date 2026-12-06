@@ -687,8 +687,10 @@ impl Replicas {
     }
 
     /// Creates and opens, in key order, the replicas Group 0 gives this core that are not open
-    /// yet; it stops at the first one that has to wait (a read from the disk, or its parent's
-    /// cut).
+    /// yet; it stops at the first one that has to read from the disk. One that waits for the cut
+    /// of the range it was cut from is passed over: the ranges cut from it wait with it, and the
+    /// others of the core open (stopped there, one range whose parent never cut it on this node
+    /// held up every later range of the core, 026 drivers' battery, 6-12-2026).
     pub fn open(
         &mut self,
         core: &mut MultiRaftCore<CoreSm>,
@@ -720,7 +722,7 @@ impl Replicas {
                 continue;
             }
             if self.parent_uncut(core, &opened, &d.start) || self.parent_away(core, &opened, d) {
-                break;
+                continue;
             }
             let sm = RangeSm::try_open(d.group, d.start.clone(), d.end.clone(), lsm.clone());
             let Ok(Some(mut sm)) = sm else { break };
@@ -2561,6 +2563,26 @@ mod tests {
             o.r.open(&mut o.core, &mut o.host, &lsm);
         }
         assert!(o.r.is_open(born), "it opens once the range it was cut from is open here");
+    }
+
+    /// 026 drivers' battery (csharp, 6-12-2026): on tdb2 core 1 the halves its replicas cut for
+    /// core 0 (ranges 267 and 269) were never exported, while core 0 cleared their keys and waited
+    /// for them, and the statistics of those ranges timed out for 45 minutes. A range that waits for
+    /// the one it was cut from held up every range after it on the core: the pass stopped there.
+    /// Only a range cut from the waiting one waits with it.
+    #[test]
+    fn a_range_that_waits_for_its_parent_holds_up_no_unrelated_range_of_the_core() {
+        let mut o = One::new();
+        let hosting = Hosting::default();
+        o.r.set_hosting(hosting.clone());
+        // Another core of the node still holds the range that moves here.
+        hosting.add(G, 1);
+        let (born, other) = (GroupId(7), GroupId(9));
+        o.set(vec![desc(1, &[1], &[2]), desc(born.0, &[2], &[4]), desc(other.0, &[5], &[6])], &[]);
+        let lsm = o.lsm.clone();
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        assert!(!o.r.is_open(born), "the new range waits for the range it was cut from");
+        assert!(o.r.is_open(other), "a range cut from neither opens without waiting for them");
     }
 
     /// 025 drivers' battery, run `arc2b` (2-12-2026): tdb1 ran range 28 on core 9 while its leader
