@@ -649,7 +649,7 @@ fn gavgpool_grid<T: QuantByte>(zero_points: &[i32]) {
     const STRIDE: [usize; 4] = [7, 8, 63, 256];
     const IMAGE: [usize; 3] = [7, 8, 64];
     for kernel in kernels() {
-        walk(MIRI_STRIDE * 12, |w| {
+        walk(MIRI_STRIDE * 24, |w| {
             for channel_last in [false, true] {
                 for &b in &BATCH {
                     for &xzp in zero_points {
@@ -809,7 +809,7 @@ fn depthwise_sums_exactly_with_every_sign_on_every_kernel() {
                 for outputs in [1, 3] {
                     for signs in [(false, false), (false, true), (true, false), (true, true)] {
                         case += 1;
-                        if runs(case, 29) {
+                        if runs(case, 59) {
                             depthwise_case(kernel, &mut g, (channels, kernel_size, outputs), signs);
                         }
                     }

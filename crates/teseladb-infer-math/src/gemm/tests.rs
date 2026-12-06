@@ -28,7 +28,11 @@ const MIRI: bool = cfg!(miri);
 const MULTIPLIERS: [f32; 6] = [0.0, -0.0, 0.25, -0.5, 1.0, -1.0];
 
 /// Under Miri, the long list runs one pair of `alpha` and `beta` in this many on each edge shape.
-const MIRI_PAIR_STRIDE: usize = 9;
+const MIRI_PAIR_STRIDE: usize = 18;
+
+/// Under Miri, the tolerance tests run one case in this many of their shapes, transpositions and multipliers: prime
+/// to the four transpositions and the three multipliers, so that each one stays in the sample.
+const MIRI_TOLERANCE_STRIDE: usize = 5;
 
 const NN: (Transpose, Transpose) = (Transpose::No, Transpose::No);
 
@@ -407,11 +411,15 @@ fn tolerance_cases<T: Element>() {
         ]
     };
     let multipliers: &[f32] = if MIRI { &[0.0, -0.5, 1.0] } else { &MULTIPLIERS };
+    let mut i = 0;
     for &dims in shapes {
         for (ta, tb) in TRANSPOSITIONS {
             for &alpha in multipliers {
                 for &beta in multipliers {
-                    tolerance_case::<T>(ta, tb, dims, alpha, beta);
+                    if miri_sample::runs(i, MIRI_TOLERANCE_STRIDE) {
+                        tolerance_case::<T>(ta, tb, dims, alpha, beta);
+                    }
+                    i += 1;
                 }
             }
         }

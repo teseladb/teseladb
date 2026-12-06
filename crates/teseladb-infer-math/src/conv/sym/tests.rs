@@ -12,7 +12,10 @@ use crate::miri_sample::runs;
 use crate::qgemm::QuantKernel;
 
 /// Under Miri, every this many cases of a table run.
-const MIRI_STRIDE: usize = 120;
+const MIRI_STRIDE: usize = 240;
+/// Under Miri, every this many of the long or wide cases run (251 outputs, 64 input channels), counted over every
+/// kernel set so that the sample moves from one zero point (and input form) to the next across them.
+const MIRI_WIDE_STRIDE: usize = 11;
 
 /// A small deterministic generator.
 struct Lcg(u64);
@@ -327,13 +330,15 @@ fn every_kernel_with_direct_input_gives_the_reference_bytes() {
 #[test]
 fn every_kernel_crosses_the_block_of_240_outputs() {
     let mut rng = Lcg(3);
+    let mut n = 0usize;
     for conv in every_conv() {
         let d = conv.dispatch;
         let ic = d.input_channel_alignment.max(8);
         let oc = d.output_channel_alignment.max(d.filter_output_channel_pack);
         for (direct, ks) in [(true, 1), (false, 9)] {
-            for (i, zero_point) in zero_points(&conv).into_iter().enumerate() {
-                if !runs(i, MIRI_STRIDE) {
+            for zero_point in zero_points(&conv) {
+                n += 1;
+                if !runs(n - 1, MIRI_WIDE_STRIDE) {
                     continue;
                 }
                 let case = Case {
@@ -413,10 +418,15 @@ fn every_depthwise_kernel_gives_the_reference_bytes() {
 #[test]
 fn the_folded_input_zero_point_gives_the_convolution_of_the_centred_input() {
     let mut rng = Lcg(5);
+    let mut n = 0usize;
     for conv in every_conv() {
         let d = conv.dispatch;
         let (ic, oc, ks, outputs) = (64, d.filter_output_channel_pack.max(16), 9, 5);
         for input_zero_point in zero_points(&conv) {
+            n += 1;
+            if !runs(n - 1, MIRI_WIDE_STRIDE) {
+                continue;
+            }
             let case = Case {
                 input_channels: ic,
                 output_channels: oc,
