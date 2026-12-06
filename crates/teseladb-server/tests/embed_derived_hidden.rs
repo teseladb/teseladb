@@ -254,7 +254,11 @@ fn a_tenants_derived_writes_count_in_its_storage_bytes_and_leave_it_when_retired
     let with_vectors =
         settled(&node, "the vectors in the tenant's bytes", |b| b >= plain + derived);
 
-    // Deleting the documents retires their vectors with them once the embedding mark passes the deletions.
+    // Deleting the documents retires their vectors with them once the embedding mark and the GC threshold pass the
+    // deletions (`contracts/derived-writes.md`): a second of history keeps the threshold close behind.
+    let window = Document::new().with("seconds", 1);
+    let retain = Document::new().with("teselaHistoryRetention", window);
+    run_ok(&mut c, ADMIN, Document::new().with("setClusterParameter", retain));
     let delete = Document::new()
         .with("delete", "pets")
         .with("deletes", arr(vec![Document::new().with("q", Document::new()).with("limit", 0)]));
