@@ -87,7 +87,7 @@ fn part_path(dir: &Path, sha: &[u8; 32]) -> PathBuf {
     dir.join(COPIES_DIR).join(format!("{}.{PART_EXT}", hex(sha)))
 }
 
-fn warn(id: i32, msg: &str, attr: String) {
+pub(crate) fn warn(id: i32, msg: &str, attr: String) {
     crate::log::defer(crate::log::Pending { id, msg: msg.to_owned(), attr });
 }
 

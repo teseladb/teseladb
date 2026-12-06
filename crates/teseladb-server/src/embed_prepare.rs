@@ -6,7 +6,9 @@
 //!   A file that does not pass is refused with its reason.
 //! - [`prepare`] is what the keeper of the copies runs before it announces a copy: the model prepared over the copy's
 //!   bytes, once per process. The weights the kernels do not pack stay borrowed from the copy, whose pages the keeper
-//!   locked; the prepared model does not change after, and the inference threads share it ([`PreparedGraph`]).
+//!   locked; the weights the kernels packed and the constants copied from the file live on the heap, and are locked
+//!   too, all counted in `--embed-model-memory-bytes`. The prepared model does not change after, and the inference
+//!   threads share it ([`PreparedGraph`]).
 //! - Both run in the pool of blocking calls (023 FR-029) and refuse to run on a reactor's thread, so a model that
 //!   reaches `READY` was checked and prepared there.
 //! - The node's CPU ([`node_cpu`]) picks the math kernels of each product; `/metrics` gives each prepared model's time
@@ -24,7 +26,7 @@ use teseladb_infer::exec::KernelRegistry;
 use teseladb_infer::exec::Parallel;
 use teseladb_infer::model::Weight;
 use teseladb_infer::plan::cpu_adjust::CpuTarget;
-use teseladb_sys::model_map::ModelMap;
+use teseladb_sys::model_map::{LockedRanges, ModelMap};
 use teseladb_sys::self_ref::{Chain, Family};
 
 /// The bytes of a copy: a mapped file, or memory on a node without a data directory.
@@ -62,6 +64,9 @@ impl Family for Prepared {
 
 /// A model of the executor `graph` prepared for the node's CPU, once per process, with the copy it reads.
 pub struct PreparedGraph {
+    /// The lock of the memory of the model outside the copy, dropped before the model (fields drop in order).
+    locked: Option<LockedRanges>,
+    heap_bytes: u64,
     chain: Chain<ModelBytes, FileWeights, Prepared>,
     sha256: [u8; 32],
     name: String,
@@ -81,6 +86,18 @@ impl PreparedGraph {
     #[must_use]
     pub fn prepared_bytes(&self) -> u64 {
         self.prepared_bytes
+    }
+
+    /// The bytes of the prepared model outside the copy: the weights its kernels packed and the constants it copied.
+    #[must_use]
+    pub fn heap_bytes(&self) -> u64 {
+        self.heap_bytes
+    }
+
+    /// Whether those bytes are locked in memory.
+    #[must_use]
+    pub fn heap_locked(&self) -> bool {
+        self.locked.is_some()
     }
 
     /// How long its preparation took.
@@ -261,6 +278,26 @@ pub fn prepare(bytes: ModelBytes, cpu: CpuTarget) -> Result<Arc<PreparedGraph>, 
     let (name, prepared_bytes) = chain.with(|_, (file, _), model| {
         (file.descriptor().name.to_owned(), model.prepared().memory_bytes() as u64)
     });
+    // The packed weights and the copied constants are locked as the keeper locks the copy's pages (FR-014, FR-121).
+    let (locked, heap_bytes) = chain.with(|_, _, model| {
+        let heap = model.prepared().heap_buffers();
+        let bytes = heap.iter().map(|b| b.len() as u64).sum::<u64>();
+        (teseladb_sys::model_map::lock_ranges(&heap), bytes)
+    });
+    let locked = match locked {
+        Ok(l) => Some(l),
+        Err(e) => {
+            crate::embed_models::warn(
+                crate::embed_models::MLOCK_REFUSED_ID,
+                "The system did not lock the packed weights of an embedding model",
+                format!(
+                    "{{\"model\":{name:?},\"bytes\":{heap_bytes},\"error\":{:?}}}",
+                    e.to_string()
+                ),
+            );
+            None
+        }
+    };
     let prepare_seconds = began.elapsed().as_secs_f64();
     let mut all = PREPARED.lock().unwrap_or_else(PoisonError::into_inner);
     all.retain(|_, w| w.strong_count() > 0);
@@ -268,7 +305,15 @@ pub fn prepare(bytes: ModelBytes, cpu: CpuTarget) -> Result<Arc<PreparedGraph>, 
     if let Some(held) = all.get(&sha256).and_then(Weak::upgrade) {
         return Ok(held);
     }
-    let made = Arc::new(PreparedGraph { chain, sha256, name, prepared_bytes, prepare_seconds });
+    let made = Arc::new(PreparedGraph {
+        locked,
+        heap_bytes,
+        chain,
+        sha256,
+        name,
+        prepared_bytes,
+        prepare_seconds,
+    });
     all.insert(sha256, Arc::downgrade(&made));
     crate::embed_metrics::set_prepared(&made.name, prepare_seconds, prepared_bytes);
     Ok(made)

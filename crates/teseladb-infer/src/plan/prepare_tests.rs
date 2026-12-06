@@ -17,6 +17,7 @@ use crate::exec::kernel::{
 use crate::exec::registry::{KernelDef, KernelRegistry};
 use crate::model::{Graph, Initializer, Model, Node, Opset, Value, ValueType, Weight};
 use crate::tensor::{DataType, JobMemory, SymbolicShape, Tensor, TensorError, TensorShape};
+use teseladb_infer_math::plain::bytes_of;
 
 /// The standard opset of the test model.
 const OPSET: i64 = 17;
@@ -140,6 +141,10 @@ impl OpKernel for TestMatMul {
         self.packed.as_ref().map_or(0, |(b, _, _)| b.len() * size_of::<f32>())
     }
 
+    fn packed_buffers<'s>(&'s self, out: &mut Vec<&'s [u8]>) {
+        out.extend(self.packed.as_ref().map(|(b, _, _)| bytes_of(b)));
+    }
+
     fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
         (input == 1).then(|| {
             let (k, n) = (weight.shape().dims()[0], weight.shape().dims()[1]);
@@ -204,6 +209,10 @@ impl OpKernel for TestMatMulInteger {
 
     fn packed_bytes(&self) -> usize {
         self.packed.as_ref().map_or(0, |(b, _, _)| b.len() * size_of::<i32>())
+    }
+
+    fn packed_buffers<'s>(&'s self, out: &mut Vec<&'s [u8]>) {
+        out.extend(self.packed.as_ref().map(|(b, _, _)| bytes_of(b)));
     }
 
     fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
@@ -596,6 +605,35 @@ fn the_memory_of_the_prepared_model_is_within_the_import_bound_on_every_cpu() {
         let kept = K * N * size_of::<f32>() + zero_point;
         let added = usize::from(!with_zero_point);
         assert_eq!(bound, kept + packed_f32 + K * N * size_of::<i32>() + added);
+    }
+}
+
+/// Whether `inner` lies within `outer`.
+fn within(inner: &[u8], outer: &[u8]) -> bool {
+    let (start, end) = (outer.as_ptr() as usize, outer.as_ptr() as usize + outer.len());
+    let at = inner.as_ptr() as usize;
+    at >= start && at + inner.len() <= end
+}
+
+/// 026 T312 (FR-121): the memory of the prepared model outside the file, the packed weights and the copied constants,
+/// is exposed read-only so that the node locks it; with the constants borrowed from the file it is all its memory.
+#[test]
+fn the_heap_buffers_of_a_prepared_model_are_its_packed_weights_and_copies() {
+    for cpu in targets() {
+        let (model, weights) = model(true);
+        let p = prepared(model, &weights, cpu);
+        let heap = p.heap_buffers();
+        let in_file = |b: &[u8]| weights.iter().any(|w| within(b, &w.data));
+        assert!(heap.iter().all(|b| !in_file(b)), "no buffer of the file");
+        let heap_bytes: usize = heap.iter().map(|b| b.len()).sum();
+        let borrowed: usize = (0..64)
+            .filter_map(|t| p.constant_at(t))
+            .filter_map(Tensor::borrowed_bytes)
+            .map(<[u8]>::len)
+            .sum();
+        assert_eq!(heap_bytes + borrowed, p.memory_bytes(), "on {}", cpu.float_kernel());
+        let packed_f32 = 2 * K * N.div_ceil(panel(cpu.float_kernel())) * panel(cpu.float_kernel());
+        assert!(heap_bytes >= packed_f32 * size_of::<f32>(), "the packed weights are there");
     }
 }
 

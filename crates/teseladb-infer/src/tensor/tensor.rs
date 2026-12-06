@@ -257,6 +257,24 @@ impl Buffer {
             DataType::F64 => Buffer::F64(vec![0.0; len]),
         }
     }
+
+    /// Its elements as bytes, where they lie.
+    fn bytes(&self) -> &[u8] {
+        use teseladb_infer_math::plain::bytes_of;
+        match self {
+            Buffer::Bool(v) => bytes_of(v),
+            Buffer::I8(v) => bytes_of(v),
+            Buffer::U8(v) => v,
+            Buffer::I16(v) => bytes_of(v),
+            Buffer::U16(v) => bytes_of(v),
+            Buffer::I32(v) => bytes_of(v),
+            Buffer::U32(v) => bytes_of(v),
+            Buffer::I64(v) => bytes_of(v),
+            Buffer::U64(v) => bytes_of(v),
+            Buffer::F32(v) => bytes_of(v),
+            Buffer::F64(v) => bytes_of(v),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -338,6 +356,15 @@ impl<'a> Tensor<'a> {
         match self.data {
             Data::Borrowed(b) => Some(b),
             Data::Owned(_) => None,
+        }
+    }
+
+    /// The bytes of a tensor that owns its elements, where they lie; `None` for one over borrowed bytes.
+    #[must_use]
+    pub fn owned_bytes(&self) -> Option<&[u8]> {
+        match &self.data {
+            Data::Borrowed(_) => None,
+            Data::Owned(buffer) => Some(buffer.bytes()),
         }
     }
 }

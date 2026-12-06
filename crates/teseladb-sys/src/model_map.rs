@@ -135,6 +135,49 @@ pub fn pin_static(bytes: &'static [u8]) -> io::Result<u64> {
     Ok(sum)
 }
 
+/// Memory of the process locked with `mlock` by [`lock_ranges`], unlocked when the value drops. The owner of the
+/// memory drops it before the memory goes.
+#[derive(Debug)]
+pub struct LockedRanges {
+    /// The address and length of each range.
+    ranges: Vec<(usize, usize)>,
+}
+
+impl LockedRanges {
+    /// The bytes locked, as the ranges give them (the system locks whole pages).
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.ranges.iter().map(|&(_, len)| len as u64).sum()
+    }
+}
+
+/// Brings the pages of each of `ranges` into memory and locks them (`mlock`), as [`ModelMap::lock`] does with a file:
+/// the memory of a prepared model that lives on the heap. Empty ranges are left out.
+///
+/// # Errors
+///
+/// When the system does not allow a lock: those already locked are unlocked again.
+pub fn lock_ranges(ranges: &[&[u8]]) -> io::Result<LockedRanges> {
+    let mut locked = LockedRanges { ranges: Vec::with_capacity(ranges.len()) };
+    for range in ranges.iter().filter(|r| !r.is_empty()) {
+        // SAFETY: locks the pages of a slice that is valid now; the caller keeps it alive until the value drops.
+        if unsafe { mlock(range.as_ptr(), range.len()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        locked.ranges.push((range.as_ptr() as usize, range.len()));
+    }
+    Ok(locked)
+}
+
+impl Drop for LockedRanges {
+    fn drop(&mut self) {
+        for &(at, len) in &self.ranges {
+            // SAFETY: unlocks pages this value locked; `munlock` changes no byte and only fails for an unmapped range.
+            let _ = unsafe { munlock(at as *const u8, len) };
+        }
+    }
+}
+
 impl Drop for ModelMap {
     fn drop(&mut self) {
         // SAFETY: the mapping of `open`, unlocked if it was locked and unmapped once; no view of it outlives `self`.
@@ -150,7 +193,19 @@ impl Drop for ModelMap {
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
-    use super::ModelMap;
+    use super::{ModelMap, lock_ranges};
+
+    #[test]
+    fn ranges_of_the_heap_are_locked_and_unlocked() {
+        let a = vec![7u8; 10_000];
+        let b = vec![1u8; 3];
+        // A container may refuse the lock; then nothing stays locked.
+        if let Ok(locked) = lock_ranges(&[&a, &[], &b]) {
+            assert_eq!(locked.bytes(), 10_003);
+            drop(locked);
+        }
+        assert_eq!(a[9_999], 7);
+    }
 
     #[test]
     fn a_file_is_mapped_paged_in_and_locked() {

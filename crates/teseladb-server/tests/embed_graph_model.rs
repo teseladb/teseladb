@@ -105,6 +105,10 @@ fn main() {
                 one_prepared_model_serves_eight_inference_threads,
             ),
             (
+                "the_packed_weights_of_a_prepared_model_are_locked_and_counted",
+                the_packed_weights_of_a_prepared_model_are_locked_and_counted,
+            ),
+            (
                 "the_second_level_cache_the_node_read_reaches_the_kernels",
                 the_second_level_cache_the_node_read_reaches_the_kernels,
             ),
@@ -524,9 +528,14 @@ fn embed_texts(prepared: &embed_prepare::PreparedGraph) -> Vec<TextOutput> {
     })
 }
 
+/// The cases that prepare a model in this process run one at a time: the memory the process locks is theirs.
+#[cfg(target_os = "linux")]
+static PREPARING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// In this process: the model is prepared once, and eight threads run jobs on that one copy.
 #[cfg(target_os = "linux")]
 fn one_prepared_model_serves_eight_inference_threads() {
+    let _alone = PREPARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let file = graph_model::graph_file(MODEL);
     let cpu = teseladb_infer_ops::cpu::detected_cpu();
     let first = embed_prepare::prepare(ModelBytes::Heap(file.clone()), cpu).expect("prepared");
@@ -553,6 +562,26 @@ fn one_prepared_model_serves_eight_inference_threads() {
     assert_eq!(Arc::strong_count(&first), 3, "no thread kept a copy");
     drop((first, again, found));
     assert!(embed_prepare::prepared(&sha(&file)).is_none(), "gone with its last holder");
+}
+
+/// In this process: the memory of the prepared model outside the copy (the weights its kernels packed and the
+/// constants it copied) is locked as the copy's pages are, and it is within the bytes that count in
+/// `--embed-model-memory-bytes`; it is unlocked when the model goes.
+#[cfg(target_os = "linux")]
+fn the_packed_weights_of_a_prepared_model_are_locked_and_counted() {
+    let _alone = PREPARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let file = graph_model::graph_file("acme/locked");
+    let cpu = teseladb_infer_ops::cpu::detected_cpu();
+    let before = locked_bytes(std::process::id());
+    let prepared = embed_prepare::prepare(ModelBytes::Heap(file), cpu).expect("prepared");
+    let heap = prepared.heap_bytes();
+    assert!(heap > 0, "the product packs its weight");
+    assert!(heap <= prepared.prepared_bytes(), "counted in the memory of models");
+    assert!(prepared.heap_locked(), "the packed weights are locked");
+    let locked = locked_bytes(std::process::id());
+    assert!(locked >= before + heap, "{locked} locked bytes, {before} before and {heap} packed");
+    drop(prepared);
+    assert_eq!(locked_bytes(std::process::id()), before, "unlocked with the model");
 }
 
 /// The second-level cache the node of the in-process test says it read at the start.
