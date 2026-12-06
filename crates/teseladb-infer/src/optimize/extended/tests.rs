@@ -23,16 +23,22 @@ use crate::optimize::tests::{Builder, ty};
 use crate::shape::infer_model;
 use crate::tensor::{DataType, Dim, SymbolicShape};
 
-mod layer_norm_built;
-
 /// The steps of the original's transformer manager in these tests.
 const STEPS: usize = 5;
 
 macro_rules! graph_file {
     ($name:literal) => {
-        include_bytes!(concat!("testdata/", $name, ".onnx"))
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/optimize/extended/testdata/",
+            $name,
+            ".onnx"
+        ))
     };
 }
+
+mod layer_norm_built;
+mod skip_layer_norm;
 
 /// The element of half precision of `bits` in single precision.
 fn half_to_f32(bits: u16) -> f32 {
