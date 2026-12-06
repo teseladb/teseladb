@@ -49,6 +49,43 @@ fn qdq_pair_of_different_zero_points_stays() {
     assert!(!run(&[&QdqS8ToU8Transformer { weights_to_u8: false }], &mut g, &mut w));
 }
 
+/// The original's `RunQDQOmittedDQZeroPointTest`: a Q of zero point 0 and a DQ without one, left out or as an empty
+/// input; both take one shared `u8` zero point of 128.
+fn qdq_omitted_dq_zero_point(use_explicit_empty_input: bool) {
+    let mut t = QdqBuilder::new(13, false);
+    let input = t.input(DataType::F32, &[1]);
+    let q_scale = t.scalar(DataType::F32, 0.5);
+    let q_zero_point = t.scalar(DataType::I8, 0.0);
+    let q_output = t.intermediate();
+    t.node(Q_OP_NAME, &[&input, &q_scale, &q_zero_point], &[&q_output]);
+    let dq_scale = t.scalar(DataType::F32, 0.5);
+    let output = t.output();
+    if use_explicit_empty_input {
+        t.node(DQ_OP_NAME, &[&q_output, &dq_scale, ""], &[&output]);
+    } else {
+        t.node(DQ_OP_NAME, &[&q_output, &dq_scale], &[&output]);
+    }
+    let (mut g, mut w) = t.build();
+    assert!(run(&[&QdqS8ToU8Transformer { weights_to_u8: false }], &mut g, &mut w));
+    let (q, dq) = (node(&g, Q_OP_NAME), node(&g, DQ_OP_NAME));
+    assert_eq!((q.inputs.len(), dq.inputs.len()), (3, 3));
+    assert_eq!(q.inputs[ZERO_POINT_ID], dq.inputs[ZERO_POINT_ID]);
+    let zp = weight_of(&g, &w, q.inputs[ZERO_POINT_ID]);
+    assert_eq!((zp.dtype, zp.data.as_ref()), (DataType::U8, [128u8].as_slice()));
+}
+
+// QDQTransformerTests.QDQ_S8_to_U8_TruncatedDQZeroPoint
+#[test]
+fn qdq_s8_to_u8_truncated_dq_zero_point() {
+    qdq_omitted_dq_zero_point(false);
+}
+
+// QDQTransformerTests.QDQ_S8_to_U8_ExplicitEmptyDQZeroPoint
+#[test]
+fn qdq_s8_to_u8_explicit_empty_dq_zero_point() {
+    qdq_omitted_dq_zero_point(true);
+}
+
 /// A DQ node of an `i8` weight of `values` and zero point -10 before a MatMul.
 fn lone_dq(values: &[f64]) -> (Graph, Vec<Weight<'static>>) {
     let mut t = QdqBuilder::new(13, false);

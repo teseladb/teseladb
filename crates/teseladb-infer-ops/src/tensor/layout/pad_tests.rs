@@ -172,6 +172,46 @@ fn pad_spec_example_and_1d() {
     );
 }
 
+// The three wrap tests below come with the original's fix between 1.29.0 and 1.31.1 (026 T338): padding wider than
+// the axis wraps around it again.
+
+// PadOpTest.Pad_Wrap_PadsGreaterThanExtent_1D
+#[test]
+fn pad_wrap_pads_greater_than_extent_1d() {
+    let y = [2.0, 3.0, 1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 1.0];
+    run_19(
+        "wrap",
+        &Case { dims: &[3], x: &[1.0, 2.0, 3.0], pads: &[5, 4], value: 0.0, out: &[12], y: &y },
+    );
+}
+
+// PadOpTest.Pad_Wrap_PrePadGreaterThanSlicedExtent
+#[test]
+fn pad_wrap_pre_pad_greater_than_sliced_extent() {
+    let y = [2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0];
+    run_19(
+        "wrap",
+        &Case {
+            dims: &[4],
+            x: &[1.0, 2.0, 3.0, 4.0],
+            pads: &[5, -2],
+            value: 0.0,
+            out: &[7],
+            y: &y,
+        },
+    );
+}
+
+// PadOpTest.Pad_Wrap_PrePadGreaterThanOuterExtent
+#[test]
+fn pad_wrap_pre_pad_greater_than_outer_extent() {
+    let y = [4.0, 5.0, 6.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    run_19(
+        "wrap",
+        &Case { dims: &[2, 3], x: &SIX, pads: &[3, 0, 0, 0], value: 0.0, out: &[5, 3], y: &y },
+    );
+}
+
 #[test]
 fn pad_constant_2d_3d_and_4d_with_negative_pads() {
     let x = [11.0, 21.0, 12.0, 22.0];

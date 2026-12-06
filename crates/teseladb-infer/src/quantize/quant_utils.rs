@@ -64,7 +64,11 @@ pub(crate) fn compute_scale_zp(
         rmin = -absmax;
         rmax = absmax;
     }
-    let dr = f64::from(rmax - rmin);
+    // The width of the range in single precision, as the 1.29.0 tool whose results the references pin; when it
+    // overflows, in double precision, as the fix of 1.31.1 (which takes it in double precision always, a change of one
+    // unit in the last place of some scales against those references).
+    let narrow = rmax - rmin;
+    let dr = if narrow.is_finite() { f64::from(narrow) } else { f64::from(rmax) - f64::from(rmin) };
     let dq = f64::from(qmax) - f64::from(qmin);
     let scale = dr / dq;
     if scale < f64::from(f32::MIN_POSITIVE) {

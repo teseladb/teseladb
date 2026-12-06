@@ -224,6 +224,16 @@ harness = false
 name = "search_segments_stop"
 harness = false
 
+# Its own `main`: a node whose index is written again, redefined, dropped and started again (D4).
+[[test]]
+name = "search_graph_files"
+harness = false
+
+# Its own `main`: nodes whose collection's range splits, merges and leaves one of them (D4).
+[[test]]
+name = "search_segments_leave"
+harness = false
+
 [[test]]
 name = "sessions"
 harness = false

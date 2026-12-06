@@ -265,6 +265,37 @@ fn run_small(
     });
 }
 
+/// The original's `RejectsQNumHeadsOverflow` and `RejectsKvNumHeadsOverflow` (fix between 1.29.0 and 1.31.1, 026
+/// T338): a head count past int is refused at kernel creation.
+fn rejects_num_heads_overflow(q_num_heads: i64, kv_num_heads: i64, message: &str) {
+    let mut tester = OpTester::with_domain("LinearAttention", 1, ONNX_DOMAIN_CONTRIB);
+    tester.add_attribute_string("update_rule", "linear");
+    tester.add_attribute_float("scale", 1.0);
+    tester.add_attribute_int("q_num_heads", q_num_heads);
+    tester.add_attribute_int("kv_num_heads", kv_num_heads);
+    for _ in 0..3 {
+        tester.add_input::<f32>(&[1, 1, 0], &[]);
+    }
+    for _ in 0..3 {
+        tester.add_optional_input_edge::<f32>();
+    }
+    tester.add_output::<f32>(&[1, 1, 0], &[]);
+    tester.add_output::<f32>(&[1, kv_num_heads as usize, 0, 0], &[]);
+    tester.run_expect_failure(message);
+}
+
+// ContribOpLinearAttentionTest.RejectsQNumHeadsOverflow
+#[test]
+fn rejects_q_num_heads_overflow() {
+    rejects_num_heads_overflow(1 << 32, 1, "q_num_heads must be an integer in [1, INT_MAX]");
+}
+
+// ContribOpLinearAttentionTest.RejectsKvNumHeadsOverflow
+#[test]
+fn rejects_kv_num_heads_overflow() {
+    rejects_num_heads_overflow(1, 1 << 32, "kv_num_heads must be an integer in [1, INT_MAX]");
+}
+
 #[test]
 fn linear_rule_single_token() {
     run_small(LINEAR, mha(1, 1, 1, 4, 4), (&Q4, &K4, &V4), (None, None, None));

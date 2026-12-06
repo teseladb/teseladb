@@ -8,9 +8,8 @@
 //!
 //! - NEON (`SymQgemmS8KernelNeon.S`): `B` in blocks of 4 columns, each column 16 values of `K` at a time
 //!   (`MlasGemmQuantCopyPackB<MLAS_GEMM_X8S8_KERNEL_NEON>`); 4, 2 or 1 rows per call. For each 16 values of `K` it
-//!   multiplies values `i` and `i + 8` into 16 bits and adds the two products in 16 bits that wrap (`smull`, `smlal`),
-//!   then adds the 8 sums into 32 bits (`sadalp`). Two products of -128 · -128 overflow those 16 bits, as in the
-//!   original.
+//!   multiplies values 0 to 7 into 16 bits (`smull`) and adds them pairwise into 32 bits (`sadalp`), then values 8 to
+//!   15 the same way, so no two products share a 16-bit sum; exact sums.
 //! - `SDOT` (`SymQgemmS8KernelSdot.S`, and `SymQgemmS8KernelSdotLd64.S` for the cores with narrow loads, which loads
 //!   `B` 64 bits at a time): `B` in blocks of 16 columns, each column 4 values of `K` at a time
 //!   (`MlasGemmQuantCopyPackB<MLAS_SYMM_GEMM_S8S8_KERNEL_SDOT>`); up to 4 rows per call; exact sums.
@@ -24,7 +23,7 @@
 
 use std::arch::aarch64::{
     int8x16_t, int32x4_t, vaddq_s32, vcombine_s8, vdotq_s32, vdupq_n_s32, vdupq_n_u32, vget_low_s8,
-    vld1_s8, vld1q_s8, vld1q_s32, vmlal_high_s8, vmull_s8, vpadalq_s16, vpaddq_s32,
+    vld1_s8, vld1q_s8, vld1q_s32, vmull_high_s8, vmull_s8, vpadalq_s16, vpaddq_s32,
     vreinterpretq_s8_u32, vst1q_s32,
 };
 
@@ -155,8 +154,11 @@ unsafe fn neon_rows<const R: usize>(p: &KernelArgs) -> usize {
                 // SAFETY: each row holds `blocks_k · 16` bytes.
                 let av = unsafe { vld1q_s8(p.a.add(r * p.lda + g * 16).cast()) };
                 for (j, acc_rj) in acc_r.iter_mut().enumerate() {
+                    // Each group of 8 products goes into 32 bits before the next multiply: two products of
+                    // -128 · -128 overflow a 16-bit sum.
                     let low = vmull_s8(vget_low_s8(av), vget_low_s8(bv[j]));
-                    *acc_rj = vpadalq_s16(*acc_rj, vmlal_high_s8(low, av, bv[j]));
+                    *acc_rj = vpadalq_s16(*acc_rj, low);
+                    *acc_rj = vpadalq_s16(*acc_rj, vmull_high_s8(av, bv[j]));
                 }
             }
         }

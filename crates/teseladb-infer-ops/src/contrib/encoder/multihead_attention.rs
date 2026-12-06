@@ -285,6 +285,9 @@ impl MultiHeadAttention {
         output: &mut [f32],
     ) -> Result<(), KernelError> {
         let p = &r.params;
+        if p.past_present_share_buffer {
+            return self.shared_attention(ctx, r, (q, k, v), output);
+        }
         let (b, n, s, l) =
             (p.batch_size, self.base.num_heads, p.sequence_length, p.kv_sequence_length);
         let (qk, hv) = (p.head_size, p.v_head_size);
@@ -345,6 +348,82 @@ impl MultiHeadAttention {
             output_qk: (!output_qk.is_empty()).then_some(&mut output_qk[..]),
         };
         apply_attention(&self.base, self.kernel, ctx.parallel(), &inputs, outputs)?;
+        write_output(ctx, PRESENT_KEY, &[b, n, m, qk], &present_key)?;
+        write_output(ctx, PRESENT_VALUE, &[b, n, m, hv], &present_value)?;
+        write_output(ctx, OUTPUT_QK, &[b, n, s, p.total_sequence_length], &output_qk)
+    }
+
+    /// The original's `ApplyAttention` over a shared past and present buffer of `M` positions: the first `P` rows
+    /// of each head are the past, the new keys and values follow them, and the rows past `P + L` keep the buffer's
+    /// values, as the present is the past's own memory in the original.
+    fn shared_attention(
+        &self,
+        ctx: &mut KernelContext<'_>,
+        r: &Run<'_>,
+        (q, k, v): (&[f32], &[f32], &[f32]),
+        output: &mut [f32],
+    ) -> Result<(), KernelError> {
+        let p = &r.params;
+        let (b, n, s, l) =
+            (p.batch_size, self.base.num_heads, p.sequence_length, p.kv_sequence_length);
+        let (qk, hv) = (p.head_size, p.v_head_size);
+        let (past, m) = (p.past_sequence_length, p.max_sequence_length);
+        let t = past + l;
+        let (Some(past_key), Some(past_value)) = (r.inputs.past_key, r.inputs.past_value) else {
+            return Err(invalid(
+                "Input 'past_key' and 'past_value' are expected for a shared buffer",
+            ));
+        };
+        let (past_key, past_value) = (past_key.as_slice::<f32>()?, past_value.as_slice::<f32>()?);
+        let leading_key = leading_rows(past_key, b * n, (m, past), qk);
+        let leading_value = leading_rows(past_value, b * n, (m, past), hv);
+        let mut present_key = vec![0.0f32; b * n * t * qk];
+        let mut present_value = vec![0.0f32; b * n * t * hv];
+        let mut output_qk =
+            vec![0.0f32; if ctx.output_type(OUTPUT_QK).is_some() { b * n * s * t } else { 0 }];
+        let inputs = Inputs {
+            q,
+            k,
+            v,
+            mask_index: r
+                .inputs
+                .key_padding_mask
+                .map(|m| {
+                    Ok::<_, KernelError>(MaskIndex {
+                        data: m.as_slice::<i32>()?,
+                        dims: m.shape().dims(),
+                    })
+                })
+                .transpose()?,
+            past_key: Some(&leading_key),
+            past_value: Some(&leading_value),
+            attention_bias: r
+                .inputs
+                .attention_bias
+                .map(|t| {
+                    Ok::<_, KernelError>(AttentionBias {
+                        data: t.as_slice::<f32>()?,
+                        dims: t.shape().dims(),
+                    })
+                })
+                .transpose()?,
+            batch_size: b,
+            sequence_length: s,
+            kv_sequence_length: l,
+            past_sequence_length: past,
+            qk_head_size: qk,
+            v_head_size: hv,
+            v_hidden_size: p.v_hidden_size,
+        };
+        let outputs = Outputs {
+            output,
+            present_key: Some(&mut present_key),
+            present_value: Some(&mut present_value),
+            output_qk: (!output_qk.is_empty()).then_some(&mut output_qk[..]),
+        };
+        apply_attention(&self.base, self.kernel, ctx.parallel(), &inputs, outputs)?;
+        let present_key = overwrite_leading_rows(past_key, &present_key, b * n, (m, t), qk);
+        let present_value = overwrite_leading_rows(past_value, &present_value, b * n, (m, t), hv);
         write_output(ctx, PRESENT_KEY, &[b, n, m, qk], &present_key)?;
         write_output(ctx, PRESENT_VALUE, &[b, n, m, hv], &present_value)?;
         write_output(ctx, OUTPUT_QK, &[b, n, s, p.total_sequence_length], &output_qk)
@@ -417,6 +496,42 @@ impl MultiHeadAttention {
     }
 }
 
+/// The first `rows` rows of each of `heads` blocks of `capacity` rows of `size` values.
+fn leading_rows(
+    buffer: &[f32],
+    heads: usize,
+    (capacity, rows): (usize, usize),
+    size: usize,
+) -> Vec<f32> {
+    buffer
+        .chunks_exact(capacity * size)
+        .take(heads)
+        .flat_map(|head| &head[..rows * size])
+        .copied()
+        .collect()
+}
+
+/// A copy of `buffer` of `heads` blocks of `capacity` rows whose first `rows` rows of each block are those of
+/// `leading`, which holds `rows` rows per block.
+fn overwrite_leading_rows(
+    buffer: &[f32],
+    leading: &[f32],
+    heads: usize,
+    (capacity, rows): (usize, usize),
+    size: usize,
+) -> Vec<f32> {
+    let mut out = buffer.to_vec();
+    if rows * size == 0 {
+        return out;
+    }
+    for (block, head) in
+        out.chunks_exact_mut(capacity * size).zip(leading.chunks_exact(rows * size)).take(heads)
+    {
+        block[..rows * size].copy_from_slice(head);
+    }
+    out
+}
+
 /// Writes `values` into output `index` of shape `dims` when the node asks for it.
 fn write_output(
     ctx: &mut KernelContext<'_>,
@@ -458,6 +573,13 @@ impl OpKernel for MultiHeadAttention {
         let past_present_share_buffer =
             inputs.past_key.is_some() && inputs.past_sequence_length.is_some();
         let params = check_inputs(&inputs, self.base.num_heads, past_present_share_buffer)?;
+        if params.past_present_share_buffer
+            && (ctx.output_type(PRESENT_KEY).is_none() || ctx.output_type(PRESENT_VALUE).is_none())
+        {
+            return Err(invalid(
+                "Shared past/present buffer requires both present_key and present_value outputs.",
+            ));
+        }
         let r = Run { inputs, params };
         let p = &r.params;
         let (b, n, s, l) =

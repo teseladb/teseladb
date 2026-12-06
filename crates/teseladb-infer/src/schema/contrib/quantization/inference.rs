@@ -27,7 +27,7 @@ pub(super) fn inference(name: &str, _since: i64) -> Option<InferenceFn> {
         "DynamicQuantizeMatMul" => dynamic_quantize_matmul,
         "MatMulIntegerToFloat" => matmul_integer_to_float,
         "QAttention" => qattention,
-        "QEmbedLayerNormalization" => embed_layer_normalization,
+        "QEmbedLayerNormalization" => qembed_layer_normalization,
         "QGemm" => qgemm,
         "QLinearAdd" | "QLinearMul" => qlinear_math,
         "QLinearConcat" => qlinear_concat,
@@ -42,6 +42,19 @@ pub(super) fn inference(name: &str, _since: i64) -> Option<InferenceFn> {
 /// The family has no data propagation function.
 pub(super) fn data_propagation(_name: &str, _since: i64) -> Option<DataPropagationFn> {
     None
+}
+
+/// The original's inference of `QEmbedLayerNormalization` of 1.31.1: the segment inputs (ids, embedding, its scale
+/// and its zero point) come all together or not at all, then the float operator's function.
+fn qembed_layer_normalization(ctx: Ctx<'_, '_, '_>) -> Res {
+    let has_segment_ids = ctx.input_type(1).is_some();
+    if [4, 10, 15].iter().any(|&i| ctx.input_type(i).is_some() != has_segment_ids) {
+        return Err(fail_type(
+            "segment_ids, segment_embedding, segment_embedding_scale, and segment_embedding_zero_point must either \
+             all be provided or all be omitted",
+        ));
+    }
+    embed_layer_normalization(ctx)
 }
 
 fn first_input(ctx: Ctx<'_, '_, '_>) -> Res {

@@ -219,6 +219,35 @@ fn simple_weights_no_bias_two_rows(
     }
 }
 
+// LSTMTest.RejectsUnrepresentableOutputStrideBeforeAllocation (fix between 1.29.0 and 1.31.1, 026 T338): a
+// zero-length sequence keeps the input and the expected output empty even for a batch this large.
+#[test]
+fn rejects_unrepresentable_output_stride_before_allocation() {
+    let batch_size = (i32::MAX / 2 + 1) as usize;
+    for direction in ["forward", "reverse", "bidirectional"] {
+        for hidden_size in [1usize, 2, 4] {
+            if direction != "bidirectional" && hidden_size == 1 {
+                continue;
+            }
+            let num_directions = if direction == "bidirectional" { 2 } else { 1 };
+            let gates = 4 * hidden_size;
+            let mut test = OpTester::with_opset("LSTM", ORIGINAL_DEFAULT_OPSET);
+            test.add_attribute_string("direction", direction);
+            test.add_attribute_int("hidden_size", hidden_size as i64);
+            test.add_input::<f32>(&[0, batch_size, 1], &[]);
+            test.add_input::<f32>(&[num_directions, gates, 1], &vec![0.0; num_directions * gates]);
+            test.add_input::<f32>(
+                &[num_directions, gates, hidden_size],
+                &vec![0.0; num_directions * gates * hidden_size],
+            );
+            test.add_output::<f32>(&[0, num_directions, batch_size, hidden_size], &[]);
+            test.add_optional_output_edge::<f32>();
+            test.add_optional_output_edge::<f32>();
+            test.run_expect_failure("LSTM output stride exceeds the maximum supported int value");
+        }
+    }
+}
+
 // LSTMTest.ForwardSimpleWeightsNoBiasTwoRows
 #[test]
 fn forward_simple_weights_no_bias_two_rows() {

@@ -59,7 +59,16 @@ pub enum FunctionError {
     },
     /// An attribute or tensor the executor cannot hold.
     Unsupported(String),
+    /// An expansion that would add more than [`MAX_EXPANDED_NODES`] nodes in all.
+    ExpansionLimit {
+        /// The operator whose body would go past the limit.
+        op: String,
+    },
 }
+
+/// Most nodes the expansion of one graph adds from bodies, its subgraphs included: the original's default cumulative
+/// limit of 1.31.1 (`session.function_expansion_node_limit`, 1,000,000).
+pub const MAX_EXPANDED_NODES: usize = 1_000_000;
 
 impl fmt::Display for FunctionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -81,6 +90,10 @@ impl fmt::Display for FunctionError {
                 "No opset import registered for domain '{domain}' in function proto (node {op})"
             ),
             FunctionError::Unsupported(what) => f.write_str(what),
+            FunctionError::ExpansionLimit { op } => write!(
+                f,
+                "Function inlining exceeded the configured cumulative node expansion limit while expanding '{op}'."
+            ),
         }
     }
 }
@@ -306,7 +319,7 @@ impl Builder {
         &mut self,
         node: Node,
         source: &dyn FunctionSource,
-        active: &mut Vec<FunctionKey>,
+        active: &mut Expansion,
     ) -> Result<(), FunctionError> {
         let input_types: Vec<Option<ValueType>> = node
             .inputs
@@ -319,11 +332,16 @@ impl Builder {
             return Ok(());
         };
         let key = (node.domain.clone(), node.op_type.clone(), node.overload.clone());
-        if active.contains(&key) {
+        if active.chain.contains(&key) {
             return Err(FunctionError::Recursive { op: node.op_type });
         }
-        if active.len() >= MAX_FUNCTION_DEPTH {
+        if active.chain.len() >= MAX_FUNCTION_DEPTH {
             return Err(FunctionError::TooDeep { op: node.op_type });
+        }
+        // The original's cumulative charge of 1.31.1, before the body is added.
+        active.nodes = active.nodes.saturating_add(body.nodes.len());
+        if active.nodes > MAX_EXPANDED_NODES {
+            return Err(FunctionError::ExpansionLimit { op: node.op_type });
         }
         let prefix = self.generate_node_name(&format!("_inlfunc_{}", node.op_type));
         let inputs: Vec<String> = node.inputs.iter().map(|&i| self.name_of(i)).collect();
@@ -337,12 +355,12 @@ impl Builder {
         let mut attrs: BTreeMap<&str, &AttrValue> =
             node.attributes.iter().map(|a| (a.name.as_str(), &a.value)).collect();
         attrs.extend(defaults.iter().map(|(name, value)| (*name, value)));
-        active.push(key);
+        active.chain.push(key);
         for n in &body.nodes {
             let converted = self.node(n, &imports, &attrs)?;
             self.add(converted, source, active)?;
         }
-        active.pop();
+        active.chain.pop();
         Ok(())
     }
 
@@ -414,7 +432,7 @@ pub fn body_graph(f: &FunctionText, call: &Node) -> Result<Graph, FunctionError>
 /// [`FunctionError`] for a body nested too deep, a recursive one, or one the executor cannot hold.
 pub fn expand(graph: &Graph, source: &dyn FunctionSource) -> Result<Graph, FunctionError> {
     let mut b = Builder::over(graph);
-    let mut active = Vec::new();
+    let mut active = Expansion::default();
     for n in &graph.nodes {
         b.add(n.clone(), source, &mut active)?;
     }
@@ -432,10 +450,18 @@ pub fn expand_model(model: &Model) -> Result<Model, FunctionError> {
     Ok(Model { opsets: model.opsets.clone(), graph, functions: Vec::new() })
 }
 
+/// The state of one expansion: the calls being expanded, innermost last, and the nodes added from bodies so far, its
+/// subgraphs included.
+#[derive(Default)]
+struct Expansion {
+    chain: Vec<FunctionKey>,
+    nodes: usize,
+}
+
 fn expand_subgraphs(
     mut node: Node,
     source: &dyn FunctionSource,
-    active: &mut Vec<FunctionKey>,
+    active: &mut Expansion,
 ) -> Result<Node, FunctionError> {
     for a in &mut node.attributes {
         match &mut a.value {
@@ -454,7 +480,7 @@ fn expand_subgraphs(
 fn expand_nested(
     g: &Graph,
     source: &dyn FunctionSource,
-    active: &mut Vec<FunctionKey>,
+    active: &mut Expansion,
 ) -> Result<Graph, FunctionError> {
     let mut b = Builder::over(g);
     for n in &g.nodes {

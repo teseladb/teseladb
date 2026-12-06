@@ -337,6 +337,76 @@ fn fast_gelu_fusion_test() {
     assert_eq!(count(&g, &contrib("FastGelu")), 1);
 }
 
+/// The first node of `op` with an input that is a single-precision weight of `value`.
+fn node_with_constant(g: &Graph, w: &[Weight<'_>], op: &str, value: f32) -> usize {
+    let is_value = |v: Option<u32>| {
+        g.initializers.iter().any(|i| {
+            Some(i.value) == v
+                && w[i.tensor as usize].dtype == DataType::F32
+                && w[i.tensor as usize]
+                    .data
+                    .get(..4)
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    == Some(value)
+        })
+    };
+    g.nodes
+        .iter()
+        .position(|n| n.op_type == op && n.inputs.iter().any(|&v| is_value(v)))
+        .expect("the node")
+}
+
+/// The node that reads the single output of node `index`.
+fn reader_of(g: &Graph, index: usize) -> usize {
+    let out = g.nodes[index].outputs[0];
+    g.nodes.iter().position(|n| n.inputs.contains(&out)).expect("a reader")
+}
+
+/// Runs FastGeluFusion on a graph made malformed by hand, without the check of structure of the load.
+fn fast_gelu_count_after(mut g: Graph, mut w: Vec<Weight<'static>>) -> usize {
+    apply_transformers(&[&FastGeluFusion], &mut g, &mut w, STEPS).expect("the fusion applies");
+    count(&g, &contrib("FastGelu"))
+}
+
+/// The value of `sqrt(2 / pi)` the graphs of the original hold.
+const SQRT_TWO_BY_PI: f32 = 0.797_884_6;
+
+#[test]
+fn fast_gelu_fusion_skips_malformed_scale_mul() {
+    let (mut g, w) = load_graph(graph_file!("fusion/fast_gelu"));
+    let scale_mul = node_with_constant(&g, &w, "Mul", SQRT_TWO_BY_PI);
+    g.nodes[scale_mul].inputs.pop();
+    assert_eq!(fast_gelu_count_after(g, w), 0);
+}
+
+#[test]
+fn fast_gelu_fusion_skips_malformed_first_formula_intermediate_mul() {
+    let (mut g, w) = load_graph(graph_file!("fusion/fast_gelu"));
+    let coefficient_mul = node_with_constant(&g, &w, "Mul", 0.044_715);
+    let intermediate_mul = reader_of(&g, coefficient_mul);
+    g.nodes[intermediate_mul].inputs.pop();
+    assert_eq!(fast_gelu_count_after(g, w), 0);
+}
+
+#[test]
+fn fast_gelu_fusion_skips_malformed_second_formula_intermediate_mul() {
+    let (mut g, w) = load_graph(graph_file!("fusion/fast_gelu2"));
+    let pow = g.nodes.iter().position(|n| n.op_type == "Pow").expect("the Pow");
+    let intermediate_mul = reader_of(&g, pow);
+    g.nodes[intermediate_mul].inputs.pop();
+    assert_eq!(fast_gelu_count_after(g, w), 0);
+}
+
+/// The node of `sqrt(2 / pi)` of the first formula must be a Mul: the original checked the next node's type in its
+/// place until the change that brought the tests above.
+#[test]
+fn fast_gelu_fusion_skips_a_scale_node_that_is_not_mul() {
+    let (mut g, w) = load_graph(graph_file!("fusion/fast_gelu"));
+    let scale_mul = node_with_constant(&g, &w, "Mul", SQRT_TWO_BY_PI);
+    g.nodes[scale_mul].op_type = "Div".to_string();
+    assert_eq!(fast_gelu_count_after(g, w), 0);
+}
+
 #[test]
 fn fast_gelu_use_graph_input_fusion_test() {
     let (mut g, mut w) = load_graph(graph_file!("fusion/fast_gelu_use_graph_input"));
@@ -616,6 +686,173 @@ fn quick_gelu_fusion_current_opset_test() {
     assert_eq!(count(&g, &contrib("QuickGelu")), 1);
     assert_eq!(count(&g, "Mul"), 0);
     assert_eq!(count(&g, "Sigmoid"), 0);
+}
+
+/// The original's `GraphTransformationTests.FusionPreservesPublicAndSharedValues`: each graph has a value that is a
+/// graph output or that another node reads inside a pattern a fusion would take; the whole pipeline (with the Q/DQ
+/// cleanup where the original turns it on) leaves a graph that passes the check of structure of the load.
+#[test]
+fn fusion_preserves_public_and_shared_values() {
+    use crate::optimize::basic::test_kernels::registry;
+    use crate::optimize::pipeline::{PipelineOptions, optimize};
+    let models: [(&str, &'static [u8], bool); 7] = [
+        ("matmul_transpose_public_cast", graph_file!("fusion/matmul_transpose_public_cast"), false),
+        ("gather_to_slice_public_range", graph_file!("fusion/gather_to_slice_public_range"), false),
+        ("fast_gelu_public_entry", graph_file!("fusion/fast_gelu_public_entry"), false),
+        (
+            "attention_public_past_key_transpose",
+            graph_file!("fusion/attention_public_past_key_transpose"),
+            false,
+        ),
+        (
+            "attention_public_qk_intermediate",
+            graph_file!("fusion/attention_public_qk_intermediate"),
+            false,
+        ),
+        ("qdq_public_first_node", graph_file!("fusion/qdq_public_first_node"), true),
+        ("qdq_shared_source_value", graph_file!("fusion/qdq_shared_source_value"), true),
+    ];
+    // Some files import domains out of the port (FR-090) that none of their nodes uses: they load without them.
+    let load = |bytes: &'static [u8]| {
+        let limits = Limits::default();
+        let mut model = onnx::proto::parse_model(bytes, &limits, &NoExternalFiles).expect("parses");
+        model.opset_import.retain(|o| {
+            let domain = onnx::normalize_domain(o.domain);
+            domain == teseladb_names::ONNX_DOMAIN_DEFAULT
+                || teseladb_names::ONNX_DOMAINS.contains(&domain)
+        });
+        single_precision(&mut model.graph);
+        onnx::check_model(&model).expect("the file passes its checks");
+        let loaded = from_onnx(model).expect("the model loads");
+        let model = infer_model(&loaded.model, &loaded.weights).expect("the types are inferred");
+        (model.graph, loaded.weights)
+    };
+    let kernels = registry();
+    for (name, bytes, enable_quant_qdq_cleanup) in models {
+        let (mut g, mut w) = load(bytes);
+        let outputs: Vec<String> =
+            g.outputs.iter().map(|&o| g.values[o as usize].name.clone()).collect();
+        let options = PipelineOptions { enable_quant_qdq_cleanup, ..PipelineOptions::default() };
+        optimize(&mut g, &mut w, &options, &kernels).expect("the pipeline runs");
+        let model = Model { opsets: Vec::new(), graph: g.clone(), functions: Vec::new() };
+        if let Err(e) = check_model(&model, w.len(), &GraphLimits::default()) {
+            panic!("{name}: the graph fails its checks: {e:?}");
+        }
+        for output in &outputs {
+            let id = g.value_id(output).expect("the output value");
+            let produced = g.nodes.iter().any(|n| n.outputs.contains(&Some(id)))
+                || g.inputs.contains(&id)
+                || g.initializers.iter().any(|i| i.value == id);
+            assert!(produced && g.outputs.contains(&id), "{name}: output {output} is lost");
+        }
+        // Every value a node reads is still written by a node, a graph input or a weight.
+        for node in &g.nodes {
+            for &v in node.inputs.iter().flatten() {
+                let written = g.nodes.iter().any(|n| n.outputs.contains(&Some(v)))
+                    || g.inputs.contains(&v)
+                    || g.initializers.iter().any(|i| i.value == v);
+                assert!(written, "{name}: {} reads an unwritten value", node.name);
+            }
+        }
+    }
+}
+
+/// The original's `BuildCpuErfGeluPattern<T>`: `x * (Erf(x / sqrt 2) + 1) * 0.5` of `dtype`.
+fn erf_gelu_of(dtype: DataType, opset: i64) -> (Graph, Vec<Weight<'static>>) {
+    let mut b = Builder::named("erf_gelu");
+    b.input("input", ty(dtype, &[1, 4]));
+    for (name, value) in [("sqrt_two", 1.414_209_961_891_174_3_f64), ("one", 1.0), ("half", 0.5)] {
+        let bytes = if dtype == DataType::F64 {
+            value.to_le_bytes().to_vec()
+        } else {
+            (value as f32).to_le_bytes().to_vec()
+        };
+        b.weight(name, dtype, &[], bytes);
+    }
+    b.node_in("", opset, "div", "Div", &["input", "sqrt_two"], &["div_out"]);
+    b.node_in("", opset, "erf", "Erf", &["div_out"], &["erf_out"]);
+    b.node_in("", opset, "add", "Add", &["erf_out", "one"], &["add_out"]);
+    b.node_in("", opset, "mul", "Mul", &["input", "add_out"], &["mul_out"]);
+    b.node_in("", opset, "final_mul", "Mul", &["mul_out", "half"], &["output"]);
+    b.output("output");
+    infer(b, opset)
+}
+
+/// The Gelu nodes of the original's domain and of the standard one, and the Div nodes.
+fn gelu_counts(g: &Graph) -> (usize, usize, usize) {
+    (count(g, &contrib("Gelu")), count(g, "Gelu"), count(g, "Div"))
+}
+
+// GeluFusionDtypeTest.CpuFloatContribGeluIsFused and CpuDoubleContribGeluIsNotFused (the executor has no half
+// precision element type, so CpuFloat16ContribGeluIsNotFused has no case here).
+#[test]
+fn gelu_fusion_dtype_cpu_contrib_gelu() {
+    let (mut g, mut w) = erf_gelu_of(DataType::F32, 17);
+    run_levels(&mut g, &mut w, &[&[&GeluFusion::new(Level::L2)]]);
+    assert_eq!(gelu_counts(&g), (1, 0, 0));
+    let (mut g, mut w) = erf_gelu_of(DataType::F64, 17);
+    run_levels(&mut g, &mut w, &[&[&GeluFusion::new(Level::L2)]]);
+    assert_eq!(gelu_counts(&g), (0, 0, 1));
+}
+
+/// The original's `UnassignedDoubleOnnxGeluIsFused` keeps a node of no provider yet eligible at level 1 for providers
+/// with more types. The port has one provider, the CPU, known at every level, whose standard Gelu takes single
+/// precision only: a double pattern stays.
+#[test]
+fn gelu_fusion_dtype_level_1_double_onnx_gelu_is_not_fused() {
+    let (mut g, mut w) = erf_gelu_of(DataType::F64, 20);
+    run_levels(&mut g, &mut w, &[&[&GeluFusion::new(Level::L1)]]);
+    assert_eq!(gelu_counts(&g), (0, 0, 1));
+    let (mut g, mut w) = erf_gelu_of(DataType::F32, 20);
+    run_levels(&mut g, &mut w, &[&[&GeluFusion::new(Level::L1)]]);
+    assert_eq!(gelu_counts(&g), (0, 1, 0));
+}
+
+/// The original's `BuildQuickGeluGraph<T>`: `x * Sigmoid(1.702 * x)` of `dtype`.
+fn quick_gelu_of(dtype: DataType) -> (Graph, Vec<Weight<'static>>) {
+    let mut b = Builder::named("quick_gelu");
+    b.input("input", ty(dtype, &[2, 3]));
+    let alpha = if dtype == DataType::F64 {
+        1.702f64.to_le_bytes().to_vec()
+    } else {
+        1.702f32.to_le_bytes().to_vec()
+    };
+    b.weight("alpha", dtype, &[], alpha);
+    b.node("mul1", "Mul", &["input", "alpha"], &["scaled"]);
+    b.node("sigmoid", "Sigmoid", &["scaled"], &["sigmoid_out"]);
+    b.node("mul2", "Mul", &["input", "sigmoid_out"], &["output"]);
+    b.output("output");
+    infer(b, 13)
+}
+
+// QuickGeluFusionTest.CpuFloatIsFused
+#[test]
+fn quick_gelu_fusion_cpu_float_is_fused() {
+    let (mut g, mut w) = quick_gelu_of(DataType::F32);
+    run_levels(&mut g, &mut w, &[&[&QuickGeluFusion]]);
+    assert_eq!((count(&g, &contrib("QuickGelu")), count(&g, "Sigmoid")), (1, 0));
+}
+
+// QuickGeluFusionTest.CpuDoubleIsNotFused: the kernel takes single precision only.
+#[test]
+fn quick_gelu_fusion_cpu_double_is_not_fused() {
+    let (mut g, mut w) = quick_gelu_of(DataType::F64);
+    run_levels(&mut g, &mut w, &[&[&QuickGeluFusion]]);
+    assert_eq!((count(&g, &contrib("QuickGelu")), count(&g, "Sigmoid")), (0, 1));
+}
+
+// QuickGeluFusionTest.CpuNodeWithEmptyOptionalInputDoesNotCrash, with a Clip whose min is an empty input in place of
+// the original's Resize, which is out of the port.
+#[test]
+fn quick_gelu_fusion_cpu_node_with_empty_optional_input_does_not_crash() {
+    let mut b = Builder::named("clip");
+    b.input("input", ty(DataType::F32, &[1, 1, 2, 2]));
+    b.f32_weight("max", &[], &[3.0]);
+    b.node("clip", "Clip", &["input", "", "max"], &["output"]);
+    b.output("output");
+    let (mut g, mut w) = infer(b, 13);
+    run_levels(&mut g, &mut w, &[&[&QuickGeluFusion]]);
+    assert_eq!((count(&g, "Clip"), count(&g, &contrib("QuickGelu"))), (1, 0));
 }
 
 #[test]

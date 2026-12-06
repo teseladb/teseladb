@@ -34,16 +34,18 @@ impl Tensor {
         self.data.len() / self.dtype.size()
     }
 
-    /// The elements of a tensor of 64-bit integers.
+    /// The elements of a tensor of 64-bit integers; `None` for another element type, as the original's `DataInt64`.
     #[must_use]
-    pub fn data_i64(&self) -> Vec<i64> {
-        self.data.as_chunks::<8>().0.iter().map(|c| i64::from_le_bytes(*c)).collect()
+    pub fn data_i64(&self) -> Option<Vec<i64>> {
+        (self.dtype == DataType::I64)
+            .then(|| self.data.as_chunks::<8>().0.iter().map(|c| i64::from_le_bytes(*c)).collect())
     }
 
-    /// The elements of a tensor of 32-bit integers.
+    /// The elements of a tensor of 32-bit integers; `None` for another element type, as the original's `DataInt32`.
     #[must_use]
-    pub fn data_i32(&self) -> Vec<i32> {
-        self.data.as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes(*c)).collect()
+    pub fn data_i32(&self) -> Option<Vec<i32>> {
+        (self.dtype == DataType::I32)
+            .then(|| self.data.as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes(*c)).collect())
     }
 }
 

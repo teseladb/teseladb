@@ -34,6 +34,8 @@ use crate::tensor::DataType;
 
 /// The element types `Gelu` takes; half precision reaches the optimizers in single precision.
 const SUPPORTED_TYPES: [DataType; 2] = [DataType::F32, DataType::F64];
+/// The element types of the CPU kernels of `Gelu`, the operator the fusion writes.
+const GELU_KERNEL_TYPES: [DataType; 1] = [DataType::F32];
 /// The standard opset from which `Gelu` is a standard operator.
 const STANDARD_GELU_OPSET: i64 = 20;
 /// The approximation of the square root of 2 some exported encoders use, `1.4142099618911743`: by its bits, since it
@@ -71,7 +73,12 @@ fn is_op(graph: &Editor, node: usize, op: &str) -> bool {
 
 /// The nodes of a match: the `Div` first, the node whose output the `Gelu` takes last.
 fn match_at(graph: &Editor, weights: &[Weight<'_>], div: usize) -> Option<Vec<usize>> {
-    if !is_op(graph, div, "Div") || !graph.check_output_edges(div, 1) {
+    // The original's `IsSupportedCpuGeluTargetDataType`: the Gelu kernels of the CPU, of both domains, take single
+    // precision only (half precision is not an element type of the executor).
+    if !is_op(graph, div, "Div")
+        || !graph.check_output_edges(div, 1)
+        || !is_supported_data_type(graph, div, &GELU_KERNEL_TYPES)
+    {
         return None;
     }
     let divisor = input_at(graph, div, 1);

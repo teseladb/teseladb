@@ -314,6 +314,34 @@ fn constant_folding_constant_of_shape_blocked_when_output_shape_missing() {
 }
 
 #[test]
+fn constant_folding_constant_of_shape_small_outputs() {
+    for dims in [&[][..], &[0][..], &[2, 3][..]] {
+        let b = constant_of_shape_graph(dims, DataType::F32, 0f32.to_le_bytes().to_vec());
+        let (mut g, mut w) = infer(b, 14);
+        fold_limited(1024, &mut g, &mut w);
+        assert_eq!(count(&g, "ConstantOfShape"), 0, "{dims:?}");
+        let weight = weight_of(&g, &w, "output").expect("the output is a weight");
+        let want: Vec<usize> = dims.iter().map(|&d| usize::try_from(d).expect("a size")).collect();
+        assert_eq!(weight.dims, want);
+    }
+}
+
+/// The output keeps a stale shape of one element: the size comes from the shape input, whose product overflows.
+#[test]
+fn constant_folding_skips_overflowing_constant_of_shape() {
+    let b = constant_of_shape_graph(&[i64::MAX, 2], DataType::F32, 0f32.to_le_bytes().to_vec());
+    let (mut g, mut w) = infer(b, 14);
+    let out = g.value_id("output").expect("the output");
+    if let Some(t) = g.values[out as usize].ty.as_mut() {
+        t.shape = Some(
+            crate::tensor::SymbolicShape::new(vec![crate::tensor::Dim::Value(1)]).expect("a shape"),
+        );
+    }
+    fold_limited(1024, &mut g, &mut w);
+    assert_eq!(count(&g, "ConstantOfShape"), 1);
+}
+
+#[test]
 fn constant_folding_small_output_allowed() {
     let (mut g, mut w) = expand_graph(42.0, &[4, 4]);
     fold_limited(DEFAULT_MAX_OUTPUT_BYTES, &mut g, &mut w);

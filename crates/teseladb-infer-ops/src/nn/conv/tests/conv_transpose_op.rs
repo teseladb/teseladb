@@ -2546,6 +2546,43 @@ fn conv_transpose_2_d_valid_output_padding_consistency_check() {
     );
 }
 
+// The three tests below come with the original's fix between 1.29.0 and 1.31.1 (026 T338).
+
+// ConvTransposeTest.ZeroInputChannelsWithLargeSpatialDimensions
+#[test]
+fn zero_input_channels_with_large_spatial_dimensions() {
+    let large = 1i64 << 32;
+    let mut test = OpTester::with_opset("ConvTranspose", 11);
+    test.add_shape_to_tensor_data(false);
+    test.add_attribute_ints("kernel_shape", &[large]);
+    test.add_attribute_ints("pads", &[large - 1, large - 1]);
+    test.add_input::<f32>(&[1, 0, large as usize], &[]);
+    test.add_input::<f32>(&[0, 1, large as usize], &[]);
+    test.add_output::<f32>(&[1, 1, 1], &[0.0]);
+    test.run();
+}
+
+// ConvTransposeTest.ZeroInputChannelsFillOutputWithBias
+#[test]
+fn zero_input_channels_fill_output_with_bias() {
+    let mut test = OpTester::with_opset("ConvTranspose", 11);
+    test.add_attribute_ints("kernel_shape", &[1]);
+    test.add_input::<f32>(&[2, 0, 2], &[]);
+    test.add_input::<f32>(&[0, 3, 1], &[]);
+    test.add_input::<f32>(&[3], &[1.0, 2.0, 3.0]);
+    test.add_output::<f32>(
+        &[2, 3, 2],
+        &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0],
+    );
+    test.run();
+}
+
+// ConvTransposeTest.NonzeroInputChannelsRejectColBufferSizeOverflow
+#[test]
+fn nonzero_input_channels_reject_col_buffer_size_overflow() {
+    assert!(crate::nn::conv::conv_transpose::col_buffer_len(usize::MAX, 2).is_err());
+}
+
 // ConvTransposeTest.ConvTranspose_OverflowInPadComputation
 #[test]
 fn conv_transpose_overflow_in_pad_computation() {

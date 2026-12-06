@@ -2217,6 +2217,29 @@ fn conv2_d_zero_dilation() {
     test.run_expect_failure("All dilation values must be positive");
 }
 
+// ConvTest.Conv2D_InvalidBiasSize (fix between 1.29.0 and 1.31.1, 026 T338)
+#[test]
+fn conv2_d_invalid_bias_size() {
+    let mut test = OpTester::with_opset("Conv", 22);
+    test.add_input::<f32>(&[1, 1, 1, 1], &[1.0]);
+    test.add_input::<f32>(&[4, 1, 1, 1], &[0.0; 4]);
+    test.add_input::<f32>(&[1], &[0.0]);
+    test.add_output::<f32>(&[1, 4, 1, 1], &[0.0; 4]);
+    test.run_expect_failure("bias must be a 1D tensor of size output_channels");
+}
+
+// ConvTest.Conv2D_InvalidBiasRank (fix between 1.29.0 and 1.31.1, 026 T338)
+#[test]
+fn conv2_d_invalid_bias_rank() {
+    let mut test = OpTester::with_opset("Conv", 22);
+    test.add_shape_to_tensor_data(false);
+    test.add_input::<f32>(&[1, 1, 1, 1], &[1.0]);
+    test.add_input::<f32>(&[4, 1, 1, 1], &[0.0; 4]);
+    test.add_input::<f32>(&[1, 4], &[0.0; 4]);
+    test.add_output::<f32>(&[1, 4, 1, 1], &[0.0; 4]);
+    test.run_expect_failure("bias must be a 1D tensor of size output_channels");
+}
+
 /// The original's `ComputeDepthwiseMultiplier2Reference`: the depthwise convolution with two filters per channel,
 /// summed from the bias in the order of the kernel's rows and columns.
 fn compute_depthwise_multiplier2_reference(

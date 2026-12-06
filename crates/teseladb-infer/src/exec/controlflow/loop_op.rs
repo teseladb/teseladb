@@ -11,8 +11,8 @@
 //! the body (FR-122).
 
 use super::{
-    declared_dims, declared_rank, info_subgraph, place, release_all, set_outputs, shape, single,
-    subgraph,
+    check_body_inputs, declared_dims, declared_rank, info_subgraph, place, release_all,
+    set_outputs, shape, single, subgraph,
 };
 use crate::exec::frame::copy_tensor;
 use crate::exec::kernel::{KernelContext, KernelError, KernelInfo, OpKernel};
@@ -52,6 +52,8 @@ pub fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
             body.outputs.len()
         )));
     }
+    // The session's check after the kernel's own.
+    check_body_inputs(info, body)?;
     Ok(Box::new(Loop { carried }))
 }
 

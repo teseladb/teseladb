@@ -153,6 +153,21 @@ fn qdq_selector_test_conv_relu() {
     assert_eq!((units.len(), unit_of.len()), (6, 6));
 }
 
+/// The original's `ConvRedundantActivationNotFusedIntoQ` (its Relu case): a Q without a zero point makes the Relu
+/// redundant, but the Relu fusion into the Q needs a zero point; the Relu goes with the group.
+#[test]
+fn conv_redundant_activation_not_fused_into_q() {
+    let mut t = QdqBuilder::new(18, false);
+    let conv_output = conv_with_dqs(&mut t);
+    let relu_output = t.intermediate();
+    t.node("Relu", &[&conv_output], &[&relu_output]);
+    let q_output = t.output();
+    t.q(&relu_output, 0.0039, None, &q_output);
+    let g = super::with_selector_actions(t, false);
+    let count = |op: &str| super::count(&g, op);
+    assert_eq!((count("QLinearConv"), count("Conv"), count("Relu")), (1, 0, 0));
+}
+
 /// An Add of two DQ nodes, a Clip of `min` and `max` and a Q.
 fn add_clip(min: f64, max: f64) -> (Editor, Vec<crate::model::Weight<'static>>) {
     let mut t = QdqBuilder::new(18, false);

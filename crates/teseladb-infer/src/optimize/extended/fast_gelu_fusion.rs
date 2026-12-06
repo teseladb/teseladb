@@ -65,19 +65,27 @@ fn is_op(graph: &Editor, node: usize, op: &str, versions: &[i64]) -> bool {
         .is_some_and(|n| is_supported_optype_version_and_domain(n, op, versions, DOMAIN))
 }
 
+/// The index of the other input of a node of exactly two inputs than input `at`, as the original's `OtherInputIndex`.
+fn other_index(graph: &Editor, node: usize, at: usize) -> Option<usize> {
+    (graph.node(node)?.inputs.len() == 2 && at < 2).then(|| 1 - at)
+}
+
 /// The other input of a binary node than the one that reads the output of `from`.
 fn other_input(graph: &Editor, node: usize, from: usize) -> Option<Option<u32>> {
     let at = index_of_node_input(graph.node(node)?, output0(graph, from))?;
-    Some(input_at(graph, node, (at + 1) % 2))
+    Some(input_at(graph, node, other_index(graph, node, at)?))
 }
 
-/// The input of a binary node that is a constant scalar of `value`.
+/// The input of a node of exactly two inputs that is a constant scalar of `value`.
 fn constant_input(
     graph: &Editor,
     weights: &[Weight<'_>],
     node: usize,
     value: f32,
 ) -> Option<usize> {
+    if graph.node(node)?.inputs.len() != 2 {
+        return None;
+    }
     (0..2).find(|&i| {
         is_initializer_with_expected_value(graph, weights, input_at(graph, node, i), value)
     })
@@ -97,12 +105,13 @@ fn first_formula(
 ) -> Option<Formula> {
     if !is_op(graph, mul1, "Mul", &BINARY_VERSIONS)
         || output_edges_count(graph, mul1) != 1
+        || graph.node_produces_graph_output(mul1)
         || !is_supported_data_type(graph, mul1, &SUPPORTED_TYPES)
     {
         return None;
     }
     let at = constant_input(graph, weights, mul1, CUBE_COEFFICIENT)?;
-    let input = input_at(graph, mul1, (at + 1) % 2);
+    let input = input_at(graph, mul1, 1 - at);
     nodes.push(mul1);
     let mul2 = next_op(graph, mul1, "Mul")?;
     if other_input(graph, mul2, mul1)? != input {
@@ -117,12 +126,12 @@ fn first_formula(
     let mul3 = next_op(graph, add1, "Mul")?;
     nodes.push(mul3);
     let at = index_of_node_input(graph.node(mul3)?, output0(graph, add1))?;
-    let mul4 = graph.input_node(mul3, (at + 1) % 2)?;
-    if !check_node(graph, mul4, true) {
+    let mul4 = graph.input_node(mul3, other_index(graph, mul3, at)?)?;
+    if !is_op(graph, mul4, "Mul", &BINARY_VERSIONS) || !check_node(graph, mul4, true) {
         return None;
     }
     let at = constant_input(graph, weights, mul4, SQRT_TWO_BY_PI)?;
-    if input_at(graph, mul4, (at + 1) % 2) != input {
+    if input_at(graph, mul4, 1 - at) != input {
         return None;
     }
     nodes.push(mul4);
@@ -136,7 +145,9 @@ fn second_formula(
     nodes: &mut Vec<usize>,
 ) -> Option<Formula> {
     if !is_op(graph, pow1, "Pow", &[7, 12, 13, 15])
+        || graph.node(pow1).is_none_or(|n| n.inputs.len() != 2)
         || output_edges_count(graph, pow1) != 1
+        || graph.node_produces_graph_output(pow1)
         || !is_supported_data_type(graph, pow1, &SUPPORTED_TYPES)
         || !is_initializer_with_expected_value(graph, weights, input_at(graph, pow1, 1), 3.0)
     {
@@ -204,7 +215,7 @@ fn match_at(
         return None;
     }
     let at = index_of_node_input(graph.node(mul5)?, output0(graph, add2))?;
-    let mut mul6 = graph.input_node(mul5, (at + 1) % 2)?;
+    let mut mul6 = graph.input_node(mul5, other_index(graph, mul5, at)?)?;
     let mut cast_input = None;
     if second && let Some(cast1) = first_parent_by_type(graph, index, "Cast") {
         cast_input = Some(input_at(graph, cast1, 0));
@@ -219,7 +230,7 @@ fn match_at(
         return None;
     }
     let at = constant_input(graph, weights, mul6, 0.5)?;
-    let other = input_at(graph, mul6, (at + 1) % 2);
+    let other = input_at(graph, mul6, 1 - at);
     if other != cast_input.unwrap_or(formula.input) {
         return None;
     }

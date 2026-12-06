@@ -7,9 +7,8 @@
 //! where `MlasSymmQgemmPackBSize(16, 16, true)` is not 0 (aarch64, outside Miri here); elsewhere the tests check that it
 //! is 0.
 //!
-//! The original skips its cases of extreme values on a CPU without the dot instructions, because the NEON kernel adds
-//! pairs of products in 16 bits that wrap. Here they run on every kernel: the NEON one against a reference that wraps
-//! the same pairs, the `SDOT` ones against the exact sum. Each kernel runs with the kernel of the cores with narrow loads
+//! The cases of extreme values run on every kernel against the exact sum, as the original's since its NEON kernel
+//! adds each product into 32 bits before the next. Each kernel runs with the kernel of the cores with narrow loads
 //! and with the other.
 
 use super::{
@@ -76,10 +75,8 @@ struct Case<'a> {
 }
 
 impl Case<'_> {
-    /// The original's `ReferenceQgemm`: `Σ (b - 0) · (a - offa)` in 32 bits. With `wrapped`, the NEON kernel's sum:
-    /// in each 16 values of `K`, values `i` and `i + 8` multiplied and added in 16 bits that wrap, then the column sums
-    /// times `-offa`.
-    fn reference(&self, wrapped: bool) -> Vec<i32> {
+    /// The original's `ReferenceQgemm`: `Σ (b - 0) · (a - offa)` in 32 bits.
+    fn reference(&self) -> Vec<i32> {
         let SymmShape { m, n, k } = self.shape;
         let mut out = vec![0i32; m * n * self.batch];
         for batch in 0..self.batch {
@@ -87,40 +84,21 @@ impl Case<'_> {
             let b = &self.b[k * n * batch..];
             for row in 0..m {
                 for col in 0..n {
-                    let av = |kk: usize| if kk < k { i32::from(a[row * k + kk] as i8) } else { 0 };
-                    let bv = |kk: usize| if kk < k { i32::from(b[kk * n + col]) } else { 0 };
-                    let sum = if wrapped {
-                        let column: i32 = (0..k).map(bv).sum();
-                        let raw = (0..k.div_ceil(16)).fold(0i32, |acc, g| {
-                            (0..8).fold(acc, |acc, i| {
-                                let (x, y) = (g * 16 + i, g * 16 + i + 8);
-                                let pair =
-                                    ((av(x) * bv(x)) as i16).wrapping_add((av(y) * bv(y)) as i16);
-                                acc.wrapping_add(i32::from(pair))
-                            })
-                        });
-                        raw.wrapping_add(column.wrapping_mul(self.offa.wrapping_neg()))
-                    } else {
-                        (0..k).fold(0i32, |acc, kk| acc.wrapping_add(bv(kk) * (av(kk) - self.offa)))
-                    };
-                    out[batch * m * n + row * n + col] = sum;
+                    let av = |kk: usize| i32::from(a[row * k + kk] as i8);
+                    let bv = |kk: usize| i32::from(b[kk * n + col]);
+                    out[batch * m * n + row * n + col] = (0..k)
+                        .fold(0i32, |acc, kk| acc.wrapping_add(bv(kk) * (av(kk) - self.offa)));
                 }
             }
         }
         out
     }
 
-    /// Runs the case on every product, whole and split among threads, against the reference of each kernel.
+    /// Runs the case on every product, whole and split among threads, against the reference.
     fn run(&self, products: &[SymmQgemm]) {
         let SymmShape { m, n, k } = self.shape;
-        let exact = self.reference(false);
-        let mut wrapped = None;
+        let want = &self.reference();
         for p in products {
-            let want = if p.name() == "neon" {
-                wrapped.get_or_insert_with(|| self.reference(true))
-            } else {
-                &exact
-            };
             let packed: Vec<SymmPackedB> = (0..self.batch)
                 .map(|i| {
                     p.pack_b((n, k), &self.b[k * n * i..], n, true, self.offa).expect("packed")
@@ -232,13 +210,12 @@ fn the_extreme_signed_values_give_the_reference_bits() {
 }
 
 #[test]
-fn the_neon_kernel_wraps_two_products_of_minus_128_as_the_original() {
+fn every_kernel_sums_two_products_of_minus_128_exactly() {
     let Some(products) = products_or_none() else { return };
-    let a = vec![0x80u8; 16];
+    let a = vec![0x80u8; 16 + OVERRUN];
     let b = vec![-128i8; 16];
     let case = Case { shape: SymmShape { m: 1, n: 1, k: 16 }, batch: 1, offa: 0, a: &a, b: &b };
-    assert_eq!(case.reference(false), vec![16 * 16_384]);
-    assert_eq!(case.reference(true), vec![8 * -32_768]);
+    assert_eq!(case.reference(), vec![16 * 16_384]);
     case.run(&products);
 }
 

@@ -1006,6 +1006,40 @@ fn loop_max_trip_count_that_is_not_a_scalar_is_refused() {
     );
 }
 
+/// The original's `Loop.BodyInputAlsoInitializerIsRejected`: the carried input of the body is also one of its
+/// weights.
+#[test]
+fn loop_body_input_also_initializer_is_rejected() {
+    let mut b = Body::new("Loop body with initializer-backed input", 13);
+    b.val("iter_num_in", DataType::I64, fixed(&[1]))
+        .val("cond_in", DataType::Bool, fixed(&[1]))
+        .val("state_in", DataType::F32, fixed(&[1]))
+        .val("cond_out", DataType::Bool, fixed(&[1]))
+        .val("state_out", DataType::F32, fixed(&[1]))
+        .inputs(&["iter_num_in", "cond_in", "state_in"])
+        .outputs(&["cond_out", "state_out"])
+        .weight("state_in", 0)
+        .node("cond_identity", "Identity", &["cond_in"], &["cond_out"], Vec::new())
+        .node("state_identity", "Identity", &["state_in"], &["state_out"], Vec::new());
+    let model = loop_model(b.graph(), &["M", "cond", "state"], &["final_state"], 13, true);
+    let weights = [weight_f32("state_in", &[1], &[0.0])];
+    let inputs = [
+        input_i64(&[1], &[1]),
+        input_bool(&[1], &[true]),
+        input_f32(&[1], &[1.0]),
+        input_f32(&[1], &[OUTER_NODE_ADD_VALUE_LOOP]),
+    ];
+    expect_failure(
+        model,
+        &weights,
+        &inputs,
+        "Subgraph input count does not match the number of inputs provided by the parent node 'loop' (OpType: \
+         Loop). Parent provides 3 inputs but the subgraph has 2 inputs that are not also initializers. The subgraph \
+         declares a graph input that is also one of its initializers, which is not supported for the body of a Loop \
+         or Scan node.",
+    );
+}
+
 /// The body forwards its `cond` and outer `outer_scope_0`: it never ends by itself.
 fn endless_loop_model() -> Model {
     let mut b = Body::new("Infinite Loop subgraph", 8);
@@ -1717,6 +1751,36 @@ fn invalid_input(is_v8: bool) {
 #[test]
 fn scan8_invalid_input() {
     invalid_input(true);
+}
+
+/// The original's `Scan8.NumScanInputs*` (fix between 1.29.0 and 1.31.1, 026 T338): the opset 8 Scan of
+/// `RunTest_v8` with `num_scan_inputs` set to `value`, which must fail with `message`.
+fn scan8_num_scan_inputs_fails(value: i64, message: &str) {
+    let model = scan_model(
+        scan_subgraph(ScanOptions { is_v8: true, ..ScanOptions::default() }),
+        8,
+        &["", "scan_loop_state_in_0", "scan_input_0", "scan_input_1"],
+        &SCAN_OUTPUTS,
+        vec![int("num_scan_inputs", value)],
+    );
+    let inputs = [
+        input_f32(&[1, 1], &[0.0]),
+        input_f32(&[1, 2, 2], &[1.0, 2.0, 3.0, 4.0]),
+        input_f32(&[1, 2, 2], &[-1.0, -2.0, -3.0, -4.0]),
+    ];
+    let failure =
+        run_with(model, &scan_weights(false), &inputs, &Run::default()).expect_err("it fails");
+    assert!(failure.message().contains(message), "{} does not say {message}", failure.message());
+}
+
+// Scan8.NumScanInputsExceedsVariadicInputs and Scan8.NumScanInputsIsZero
+#[test]
+fn scan8_num_scan_inputs_out_of_range() {
+    scan8_num_scan_inputs_fails(
+        10,
+        "Invalid 'num_scan_inputs' of 10. Value must be between 1 and 3",
+    );
+    scan8_num_scan_inputs_fails(0, "Invalid 'num_scan_inputs' of 0. Value must be between 1 and 3");
 }
 
 #[test]

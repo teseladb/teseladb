@@ -581,15 +581,18 @@ fn build<B: Backend + ?Sized>(
 /// whose definition version this node neither serves nor failed to build, each over the
 /// documents written up to the cluster's mark when its build starts. It gives how many it built; an
 /// index that fails is left `FAILED` and the pass goes on. The indexes of a collection of which
-/// this node holds no range with its data wait (026 FR-035, [`search_ops::holds_collection`]).
+/// this node holds no range with its data wait (026 FR-035, [`search_ops::holds_collection`]), and the node lets go of
+/// what it kept of them once it no longer holds any ([`release_left`]).
 pub fn build_pending<B: Backend + ?Sized>(
     backend: &mut B,
     shared: &Shared,
 ) -> Result<usize, CommandError> {
     let mut built = 0;
     for (_, coll) in backend.collections()? {
+        let entries = backend.search_indexes(coll.id)?;
+        release_left(backend, shared, &coll, &entries)?;
         let mut held = None;
-        for e in backend.search_indexes(coll.id)? {
+        for e in entries {
             if lock(shared).search.served(&e.id).is_some_and(|s| s.version == e.version) {
                 // Built before a restart, or a report that failed: told again until Group 0 has it.
                 replaced(backend, shared, &coll, &e)?;
@@ -647,6 +650,38 @@ fn replaced<B: Backend + ?Sized>(
     };
     backend.index_write(built)?;
     lock(shared).search.note_reported(e.id, e.version);
+    Ok(())
+}
+
+/// How long a node holds no range of a collection with its data before it lets go of what it keeps of the
+/// collection's search indexes: a replica that takes a snapshot again holds no data for a moment.
+pub const RELEASE_AFTER_MS: u64 = 2_000;
+
+/// Lets go of what this node keeps of `entries`, the search indexes of `coll`, once it has held no range of the
+/// collection with its data for [`RELEASE_AFTER_MS`] (011 FR-013, 026 FR-035): their segments in memory and their
+/// files, the graph files with them ([`search_ops::SearchIndexes::release`]). The node keeps one file per index with
+/// the segments of the whole collection, so a split, a merge or a range that leaves while another stays changes none.
+fn release_left<B: Backend + ?Sized>(
+    backend: &mut B,
+    shared: &Shared,
+    coll: &CollectionEntry,
+    entries: &[SearchIndexEntry],
+) -> Result<(), CommandError> {
+    let kept: Vec<[u8; 12]> = {
+        let indexes = lock(shared);
+        entries.iter().map(|e| e.id).filter(|id| indexes.search.keeps(id)).collect()
+    };
+    let held = kept.is_empty() || !search_ops::left_collection(backend, coll);
+    let now = backend.now_ms();
+    let mut indexes = lock(shared);
+    if !indexes.search.unheld_for(coll.id, held, now, RELEASE_AFTER_MS) {
+        return Ok(());
+    }
+    for id in kept {
+        indexes.search.release(&id).map_err(|e| {
+            CommandError::new(INTERNAL_ERROR, format!("cannot remove a search segment: {e}"))
+        })?;
+    }
     Ok(())
 }
 

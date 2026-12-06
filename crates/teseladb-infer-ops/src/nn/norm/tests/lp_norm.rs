@@ -367,6 +367,25 @@ fn l2_normalization() {
     l2_normalization_f64();
 }
 
+fn lp_normalization_zero_extent_axis<T: teseladb_infer::tensor::Element>(p: i64) {
+    let mut test = OpTester::with_opset("LpNormalization", ORIGINAL_DEFAULT_OPSET);
+    test.add_attribute_int("axis", 1);
+    test.add_attribute_int("p", p);
+    let input_dims: Vec<i64> = vec![2, 0, 3];
+    test.add_input::<T>(&dims(&input_dims), &[]);
+    test.add_output::<T>(&dims(&input_dims), &[]);
+    test.run();
+}
+
+// LpNormalizationTest.ZeroExtentAxis (fix between 1.29.0 and 1.31.1, 026 T338)
+#[test]
+fn zero_extent_axis() {
+    lp_normalization_zero_extent_axis::<f32>(1);
+    lp_normalization_zero_extent_axis::<f32>(2);
+    lp_normalization_zero_extent_axis::<f64>(1);
+    lp_normalization_zero_extent_axis::<f64>(2);
+}
+
 // LpNormalizationTest.LpNormalizationDefaultAxisAndP
 #[test]
 fn lp_normalization_default_axis_and_p() {

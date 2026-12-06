@@ -20,8 +20,9 @@ use super::handlers_more::{
 };
 use super::ort::extended_handler;
 use super::quant::{
-    QuantizationMode, QuantizeAttrs, check_qdq_node_pair_match, make_dequantize_op,
-    make_qdq_node_unit, make_quantize_op, output_single_consumer, quantization_info,
+    QuantizationMode, QuantizeAttrs, can_transpose_input_with_qdq, check_qdq_node_pair_match,
+    is_axis_in_range_for_perm, make_dequantize_op, make_qdq_node_unit, make_quantize_op,
+    output_single_consumer, quantization_info,
 };
 use super::reshape::{RESHAPE_HANDLER, TRANSPOSE_HANDLER};
 use super::util::{
@@ -206,11 +207,18 @@ pub fn process_transpose(
     if cost == CostCheckResult::Stop {
         return false;
     }
+    let perm_inv = invert_perm(perm);
+    let inputs = ctx.api.inputs(node);
+    if indices.iter().any(|&i| {
+        !can_transpose_input_with_qdq(&ctx.api, inputs.get(i).copied().flatten(), &perm_inv)
+    }) {
+        return false;
+    }
     let mut args = HandlerArgs {
         transpose,
         node,
         perm: perm.to_vec(),
-        perm_inv: invert_perm(perm),
+        perm_inv,
         transposible_inputs: indices,
         outputs_leading_to_transpose: leading.clone(),
     };
@@ -310,7 +318,11 @@ fn try_fix_transpose_missing_dq(ctx: &mut Ctx<'_, '_, '_>, transpose: usize) -> 
     };
     let mut axis = info.norm_axis;
     if info.mode == QuantizationMode::PerAxis {
-        let Some(perm) = perm_attr_if_valid(api, transpose) else { return false };
+        let Some(perm) =
+            perm_attr_if_valid(api, transpose).filter(|p| is_axis_in_range_for_perm(axis, p))
+        else {
+            return false;
+        };
         axis = perm[to_usize(axis)];
     }
     let input_shape = api.shape(input);

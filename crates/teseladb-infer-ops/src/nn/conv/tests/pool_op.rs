@@ -2788,6 +2788,20 @@ fn max_pool_dim_with_zero_for_n() {
     test.run();
 }
 
+// PoolTest.MaxPool_NegativePad (fix between 1.29.0 and 1.31.1, 026 T338)
+#[test]
+fn max_pool_negative_pad() {
+    let mut test = OpTester::with_opset("MaxPool", ORIGINAL_DEFAULT_OPSET);
+    test.add_shape_to_tensor_data(false);
+    test.add_attribute_string("auto_pad", "");
+    test.add_attribute_ints("strides", &[1, 1]);
+    test.add_attribute_ints("pads", &[0, 0, 0, -1]);
+    test.add_attribute_ints("kernel_shape", &[1, 3]);
+    test.add_input::<f32>(&[1, 1, 1, 4], &[1.0, 2.0, 3.0, 4.0]);
+    test.add_output::<f32>(&[0], &[]);
+    test.run_expect_failure("Pad values must be non-negative");
+}
+
 // PoolTest.MaxPool_ZeroStride
 #[test]
 fn max_pool_zero_stride() {

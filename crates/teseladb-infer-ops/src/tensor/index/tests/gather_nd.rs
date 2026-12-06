@@ -195,3 +195,14 @@ fn gather_nd_zero_dim_error() {
     test.add_output::<f32>(&[1, 3], &[0.0, 0.0, 0.0]);
     test.run_expect_failure("invalid index found, index = 0");
 }
+
+// GatherNDOpTest.GatherND_runtime_scalar_indices_error (fix between 1.29.0 and 1.31.1, 026 T338)
+#[test]
+fn gather_nd_runtime_scalar_indices_error() {
+    let mut test = OpTester::with_opset("GatherND", 12);
+    test.add_shape_to_tensor_data(false);
+    test.add_input::<f32>(&[2], &[1.0, 2.0]);
+    test.add_input::<i64>(&[], &[0]);
+    test.add_output::<f32>(&[], &[0.0]);
+    test.run_expect_failure("indices tensor must has rank larger than 0");
+}

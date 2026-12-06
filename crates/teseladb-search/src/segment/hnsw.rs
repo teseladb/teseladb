@@ -8,29 +8,44 @@
 //! build the same graph. Level 0 keeps up to `2M` neighbours per node and the
 //! upper levels `M`; a node's neighbours are chosen with the heuristic of algorithm 4, and a
 //! search walks greedily down the upper levels and then keeps `ef` candidates on level 0. The
-//! prefilter is applied on level 0: rejected nodes are still walked but never returned.
+//! prefilter is applied on level 0: rejected nodes are still walked but never returned. The
+//! experiments of 026 FR-097 walk level 0 with the filter inside the graph ([`FilterWalk`]) and
+//! search the graph kept as records of the store ([`stored`]).
 //!
-//! The graph compares vectors through a [`Space`]: the full vectors, or their scalar or binary
-//! quantization; with a quantization, the candidates are scored again on the full vectors.
+//! The graph compares vectors through a [`Space`]: the full vectors, or their scalar, binary or
+//! RaBitQ quantization; with a quantization, the candidates are scored again on the full vectors.
+//! The binary quantization and RaBitQ keep one bit per dimension packed in `u64` words and compare them with
+//! population counts; with RaBitQ the walk compares a probe, the query turned by the rotation and quantized to a
+//! few bits, with the codes of the nodes, and a node being linked is the probe of its own vector.
 //!
 //! Layout of the section payload (little-endian): `u32` dimensions, `u8` similarity, `u8`
 //! quantization, `u16` M, the lowest and highest component of the scalar quantization as `f32`,
+//! with RaBitQ (026 FR-094) the `u32` length and the `f32` components of its centroid,
 //! `u32` documents, then per document a `u8` flag (1 when it has a vector)
 //! and its components as `f32`; then the entry point (`u32`, `u32::MAX` for none), the top level,
 //! and per document with a vector its level and per level the `u32` count and numbers of its
 //! neighbours; last the `u16` candidates kept while building (`numEdgeCandidates`, 026 FR-077),
 //! which a section written before it leaves out and then reads as [`DEFAULT_EF_CONSTRUCTION`];
-//! and a `u8` 1 for a field with `indexingMethod: "flat"` (026 FR-074), whose nodes have no links.
-//! M is `maxEdges`.
+//! and a `u8` of flags when one is set: 1 for a field with `indexingMethod: "flat"` (026 FR-074), whose nodes
+//! have no links, and 2 when the packed codes of the binary quantization or RaBitQ follow, one per document
+//! (a `u8` 1 and the code, or 0 without one; 026 FR-094), which a graph comparing every component writes and a section written before
+//! them leaves out. M is `maxEdges`.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
 
 use crate::segment::Corrupt;
-use crate::vector::{
-    QUANTIZATIONS, Quantization, SIMILARITIES, Scored, Similarity, sort_best_first,
-    squared_distance,
-};
+use crate::vector::bits::Signs;
+use crate::vector::rabitq::Rabitq;
+use crate::vector::{QUANTIZATIONS, Quantization, SIMILARITIES, Scored, Similarity};
+
+pub mod stored;
+mod view;
+mod walk;
+
+use view::{EMPTY, Probe, View};
+
+pub use walk::{FILTER_WALK, FilterWalk};
 
 /// The default number of neighbours per node on the upper levels.
 pub const DEFAULT_M: usize = 16;
@@ -78,8 +93,11 @@ impl Rerank {
     /// The pass of 011 for `quantization`: 8 times the candidates with `binary`, as many with
     /// the others, always scored again with the whole vectors.
     pub fn defaults(quantization: Quantization) -> Rerank {
-        let oversampling =
-            if quantization == Quantization::Binary { BINARY_OVERSAMPLING } else { 1 };
+        // RaBitQ ranks as many as the sign bits, so that the campaign compares the estimates alone (026 FR-094).
+        let oversampling = match quantization {
+            Quantization::Binary | Quantization::Rabitq => BINARY_OVERSAMPLING,
+            Quantization::None | Quantization::Scalar => 1,
+        };
         Rerank { oversampling, rescore: true }
     }
 }
@@ -93,6 +111,8 @@ pub struct Space {
     range: (f32, f32),
     /// The first components the graph compares, when fewer than all (026 FR-093).
     prefix: Option<usize>,
+    /// The quantizer of RaBitQ, fitted on the vectors the graph is built with.
+    rabitq: Option<Rabitq>,
 }
 
 /// The lowest and highest component of `v`.
@@ -102,8 +122,9 @@ fn bounds(v: &[f32]) -> (f32, f32) {
 
 impl Space {
     fn new(
-        similarity: Similarity,
-        quantization: Quantization,
+        dims: usize,
+        (similarity, quantization): (Similarity, Quantization),
+        prefix: Option<usize>,
         vectors: &[Option<Vec<f32>>],
     ) -> Space {
         let mut range = (f32::INFINITY, f32::NEG_INFINITY);
@@ -113,20 +134,75 @@ impl Space {
         if range.0 > range.1 {
             range = (0.0, 0.0);
         }
-        Space { similarity, quantization, range, prefix: None }
+        let prefix = prefix.filter(|&p| p > 0 && p < dims);
+        let mut space = Space { similarity, quantization, range, prefix, rabitq: None };
+        if quantization == Quantization::Rabitq {
+            let full = vectors.iter().flatten().filter(|v| v.len() == dims);
+            let prepared: Vec<Vec<f32>> = full.map(|v| space.prepared(v)).collect();
+            let compared = prefix.unwrap_or(dims);
+            space.rabitq = Some(Rabitq::fit(compared, prepared.iter().map(Vec::as_slice)));
+        }
+        space
     }
 
-    /// `v` as the graph sees it: its first components with `candidateDimensions`, quantized.
-    fn view(&self, v: &[f32]) -> Vec<f32> {
+    /// `v` as RaBitQ takes it: its first components with `candidateDimensions`, normalized for `cosine`, whose
+    /// score is the inner product of the normalized vectors.
+    fn prepared(&self, v: &[f32]) -> Vec<f32> {
         let v = &v[..self.prefix.map_or(v.len(), |p| p.min(v.len()))];
-        match self.quantization {
-            Quantization::None => v.to_vec(),
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        match self.similarity == Similarity::Cosine && norm > 0.0 {
+            true => v.iter().map(|x| x / norm).collect(),
+            false => v.to_vec(),
+        }
+    }
+
+    /// `v` as the graph sees it: its first components with `candidateDimensions`, quantized; none with RaBitQ for
+    /// a vector of other dimensions.
+    fn view(&self, v: &[f32]) -> Option<View> {
+        if let Some(r) = &self.rabitq {
+            return r.code(&self.prepared(v)).map(View::Rabitq);
+        }
+        let v = &v[..self.prefix.map_or(v.len(), |p| p.min(v.len()))];
+        Some(match self.quantization {
+            Quantization::None | Quantization::Rabitq => View::Floats(v.to_vec()),
             Quantization::Scalar => {
                 let (lo, hi) = self.range;
                 let step = if hi > lo { (hi - lo) / 255.0 } else { 1.0 };
-                v.iter().map(|&x| lo + ((x.clamp(lo, hi) - lo) / step).round() * step).collect()
+                View::Floats(
+                    v.iter()
+                        .map(|&x| lo + ((x.clamp(lo, hi) - lo) / step).round() * step)
+                        .collect(),
+                )
             }
-            Quantization::Binary => v.iter().map(|&x| if x > 0.0 { 1.0 } else { -1.0 }).collect(),
+            Quantization::Binary => View::Signs(Signs::of(v)),
+        })
+    }
+
+    /// The query `q` as the walk compares it with the views: its view, or with RaBitQ its quantized rotation.
+    fn probe(&self, q: &[f32]) -> Option<Probe<'static>> {
+        match &self.rabitq {
+            Some(r) => r.probe(&self.prepared(q)).map(Probe::Rabitq),
+            None => self.view(q).map(|v| Probe::Same(Cow::Owned(v))),
+        }
+    }
+
+    /// The score of a probe against a view, with RaBitQ from the estimates: what a search without `rescore`
+    /// gives. The sign bits score as the `±1` vectors they stand for.
+    fn view_score(&self, probe: &Probe<'_>, view: &View) -> f32 {
+        let similarity = self.similarity;
+        match (probe, view, &self.rabitq) {
+            (Probe::Rabitq(p), View::Rabitq(c), Some(r)) => match similarity {
+                Similarity::Euclidean => 1.0 / (1.0 + r.squared_distance(p, c)),
+                Similarity::Cosine | Similarity::DotProduct => (1.0 + r.inner_product(p, c)) / 2.0,
+            },
+            (Probe::Same(a), b, _) => match (a.as_ref(), b) {
+                (View::Floats(a), View::Floats(b)) => similarity.score(b, a),
+                (View::Signs(a), View::Signs(b)) => {
+                    similarity.score(&b.to_floats(), &a.to_floats())
+                }
+                _ => f32::NEG_INFINITY,
+            },
+            _ => f32::NEG_INFINITY,
         }
     }
 
@@ -136,11 +212,21 @@ impl Space {
         self.quantization == Quantization::Scalar && (lo < self.range.0 || hi > self.range.1)
     }
 
-    /// How near two viewed vectors are (higher is nearer).
-    fn nearness(&self, a: &[f32], b: &[f32]) -> f32 {
-        match self.quantization {
-            Quantization::Binary => -squared_distance(a, b),
-            _ => self.similarity.score(a, b),
+    /// How near a probe and a view are (higher is nearer): the score of the components, minus the squared
+    /// distance of the sign bits from their population count, or the estimates of RaBitQ; a view without a vector
+    /// is the farthest.
+    fn nearness(&self, probe: &Probe<'_>, view: &View) -> f32 {
+        match (probe, view, &self.rabitq) {
+            (Probe::Same(a), b, _) => match (a.as_ref(), b) {
+                (View::Floats(a), View::Floats(b)) => self.similarity.score(a, b),
+                (View::Signs(a), View::Signs(b)) => a.nearness(b),
+                _ => f32::NEG_INFINITY,
+            },
+            (Probe::Rabitq(p), View::Rabitq(c), Some(r)) => match self.similarity {
+                Similarity::Euclidean => -r.squared_distance(p, c),
+                Similarity::Cosine | Similarity::DotProduct => r.inner_product(p, c),
+            },
+            _ => f32::NEG_INFINITY,
         }
     }
 }
@@ -173,7 +259,8 @@ pub struct Hnsw {
     flat: bool,
     space: Space,
     vectors: Vec<Option<Vec<f32>>>,
-    views: Vec<Option<Vec<f32>>>,
+    /// Per document the vector as the walk compares it: packed bits with the binary quantization and RaBitQ.
+    views: Vec<Option<View>>,
     /// Per document its neighbours on each of its levels (empty without a vector).
     links: Vec<Vec<Vec<u32>>>,
     entry: Option<u32>,
@@ -236,8 +323,7 @@ impl Hnsw {
         prefix: Option<usize>,
         vectors: Vec<Option<Vec<f32>>>,
     ) -> Hnsw {
-        let mut space = Space::new(similarity, quantization, &vectors);
-        space.prefix = prefix.filter(|&p| p > 0 && p < dims);
+        let space = Space::new(dims, (similarity, quantization), prefix, &vectors);
         let mut g = Hnsw {
             dims,
             m: params.max_edges.max(2),
@@ -275,7 +361,7 @@ impl Hnsw {
             return doc;
         }
         let linked = usable.is_some();
-        self.views.push(vector.as_ref().map(|v| self.space.view(v)));
+        self.views.push(vector.as_deref().and_then(|v| self.space.view(v)));
         self.vectors.push(vector);
         self.links.push(Vec::new());
         if linked {
@@ -306,7 +392,8 @@ impl Hnsw {
 
     /// Views and links every document again, in document order.
     fn link_all(&mut self) {
-        self.views = self.vectors.iter().map(|v| v.as_ref().map(|v| self.space.view(v))).collect();
+        self.views =
+            self.vectors.iter().map(|v| v.as_deref().and_then(|v| self.space.view(v))).collect();
         self.links = vec![Vec::new(); self.vectors.len()];
         self.entry = None;
         for doc in 0..self.vectors.len() as u32 {
@@ -317,17 +404,20 @@ impl Hnsw {
     }
 
     /// An estimate of the bytes the graph takes, from its counts alone so that it costs the same with any size: each
-    /// node's vector and its view at full width, and the links of its bottom level, twice `m`, with the headers of
-    /// their lists.
+    /// node's vector, its view as it is kept (the components compared as `f32`, or the words of packed bits with
+    /// the binary quantization and RaBitQ, 026 FR-094), and the links of its bottom level, twice `m`, with the
+    /// headers of their lists.
     pub fn memory_bytes(&self) -> u64 {
         const HEADER: usize = std::mem::size_of::<Vec<f32>>();
         let vector = HEADER + self.dims * std::mem::size_of::<f32>();
+        let compared = self.space.prefix.unwrap_or(self.dims);
+        let view = std::mem::size_of::<Option<View>>() + view::heap_bytes(&self.space, compared);
         let links = match self.flat {
             true => 0,
             false => 2 * HEADER + 2 * self.m * std::mem::size_of::<u32>(),
         };
         let bytes =
-            self.vectors.len() * vector + self.views.len() * vector + self.links.len() * links;
+            self.vectors.len() * vector + self.views.len() * view + self.links.len() * links;
         bytes as u64
     }
 
@@ -381,8 +471,17 @@ impl Hnsw {
         ((-unit(doc).ln() * ml).floor() as usize).min(32)
     }
 
-    fn view(&self, doc: u32) -> &[f32] {
-        self.views[doc as usize].as_deref().unwrap_or(&[])
+    fn view(&self, doc: u32) -> &View {
+        self.views[doc as usize].as_ref().unwrap_or(&EMPTY)
+    }
+
+    /// Document `doc` as the walk compares it with the views: its view, or with RaBitQ the probe of its vector.
+    fn probe_of(&self, doc: u32) -> Probe<'_> {
+        let rabitq = match self.space.rabitq.is_some() {
+            true => self.vectors[doc as usize].as_deref().and_then(|v| self.space.probe(v)),
+            false => None,
+        };
+        rabitq.unwrap_or_else(|| Probe::Same(Cow::Borrowed(self.view(doc))))
     }
 
     fn top(&self) -> usize {
@@ -401,7 +500,7 @@ impl Hnsw {
             self.entry = Some(doc);
             return;
         };
-        let q = self.view(doc).to_vec();
+        let q = self.probe_of(doc).into_owned();
         let mut ep = vec![entry];
         for l in (level + 1..=self.top()).rev() {
             ep = vec![self.search_layer(&q, &ep, 1, l, &|_| true)[0].1];
@@ -426,7 +525,7 @@ impl Hnsw {
 
     /// Keeps the `max` neighbours of `n` on level `l` the heuristic chooses.
     fn shrink(&mut self, n: u32, l: usize, max: usize) {
-        let q = self.view(n).to_vec();
+        let q = self.probe_of(n);
         let cands: Vec<Near> = self.links[n as usize][l]
             .iter()
             .map(|&c| Near(self.space.nearness(&q, self.view(c)), c))
@@ -445,8 +544,8 @@ impl Hnsw {
             if chosen.len() == m {
                 break;
             }
-            let v = self.view(c.1);
-            if chosen.iter().all(|&s| self.space.nearness(v, self.view(s)) < c.0) {
+            let v = self.probe_of(c.1);
+            if chosen.iter().all(|&s| self.space.nearness(&v, self.view(s)) < c.0) {
                 chosen.push(c.1);
             } else {
                 skipped.push(c.1);
@@ -460,47 +559,13 @@ impl Hnsw {
     /// first, among those `keep` accepts (the others are walked but not returned).
     fn search_layer(
         &self,
-        q: &[f32],
+        q: &Probe<'_>,
         ep: &[u32],
         ef: usize,
         l: usize,
         keep: &dyn Fn(u32) -> bool,
     ) -> Vec<Near> {
-        let mut visited: HashSet<u32> = ep.iter().copied().collect();
-        let mut frontier: BinaryHeap<Near> = BinaryHeap::new();
-        let mut found: BinaryHeap<std::cmp::Reverse<Near>> = BinaryHeap::new();
-        for &e in ep {
-            let near = Near(self.space.nearness(q, self.view(e)), e);
-            frontier.push(near);
-            if keep(e) {
-                found.push(std::cmp::Reverse(near));
-            }
-        }
-        while let Some(c) = frontier.pop() {
-            let worst = found.peek().map(|r| r.0);
-            if found.len() >= ef && worst.is_some_and(|w| c < w) {
-                break;
-            }
-            for &n in self.links[c.1 as usize].get(l).map_or(&[][..], |v| &v[..]) {
-                if !visited.insert(n) {
-                    continue;
-                }
-                let near = Near(self.space.nearness(q, self.view(n)), n);
-                let worst = found.peek().map(|r| r.0);
-                if found.len() < ef || worst.is_some_and(|w| near > w) {
-                    frontier.push(near);
-                    if keep(n) {
-                        found.push(std::cmp::Reverse(near));
-                        if found.len() > ef {
-                            found.pop();
-                        }
-                    }
-                }
-            }
-        }
-        let mut out: Vec<Near> = found.into_iter().map(|r| r.0).collect();
-        out.sort_by(|a, b| b.cmp(a));
-        out
+        walk::search_layer(self, q, (ep, ef, l), keep, FilterWalk::Prefilter)
     }
 
     /// Algorithm 5: the `limit` documents nearest to `query` among `num_candidates` candidates,
@@ -541,33 +606,27 @@ impl Hnsw {
         keep: impl Fn(u32) -> bool,
         rerank: Rerank,
     ) -> Vec<Scored> {
+        self.candidates_walk(query, num_candidates, keep, (rerank, FILTER_WALK))
+    }
+
+    /// [`Hnsw::candidates_with`] walking level 0 as `walk` says (026 FR-097): the prefilter of 011 or the filter
+    /// inside the graph.
+    pub fn candidates_walk(
+        &self,
+        query: &[f32],
+        num_candidates: usize,
+        keep: impl Fn(u32) -> bool,
+        (rerank, walk): (Rerank, FilterWalk),
+    ) -> Vec<Scored> {
         if self.flat {
             return super::flat::scan(&self.vectors, query, self.space.similarity, keep);
         }
         let Some(entry) = self.entry.filter(|_| query.len() == self.dims) else {
             return Vec::new();
         };
-        let q = self.space.view(query);
-        let mut ep = vec![entry];
-        for l in (1..=self.top()).rev() {
-            ep = vec![self.search_layer(&q, &ep, 1, l, &|_| true)[0].1];
-        }
         // With sign bits the graph only ranks coarsely: more candidates are scored again.
-        let ef = num_candidates.saturating_mul(rerank.oversampling.max(1));
-        let found = self.search_layer(&q, &ep, ef, 0, &keep);
-        let similarity = self.space.similarity;
-        let mut scored: Vec<Scored> = found
-            .iter()
-            .filter_map(|n| {
-                let score = match rerank.rescore {
-                    true => similarity.score(self.vectors[n.1 as usize].as_deref()?, query),
-                    false => similarity.score(self.views[n.1 as usize].as_deref()?, &q),
-                };
-                Some(Scored { score, doc: n.1 })
-            })
-            .collect();
-        sort_best_first(&mut scored);
-        scored
+        let ef = walk::ef_of(num_candidates, rerank);
+        walk::rank(self, query, (entry, self.top(), ef), &keep, (rerank.rescore, walk))
     }
 
     /// The section payload.
@@ -584,6 +643,9 @@ impl Hnsw {
         out.extend_from_slice(&(self.m as u16).to_le_bytes());
         out.extend_from_slice(&self.space.range.0.to_le_bytes());
         out.extend_from_slice(&self.space.range.1.to_le_bytes());
+        if let Some(r) = &self.space.rabitq {
+            r.encode(&mut out);
+        }
         out.extend_from_slice(&(self.vectors.len() as u32).to_le_bytes());
         for v in &self.vectors {
             match v {
@@ -605,8 +667,13 @@ impl Hnsw {
         }
         let ef = u16::try_from(self.ef_construction).unwrap_or(u16::MAX);
         out.extend_from_slice(&ef.to_le_bytes());
-        if self.flat {
-            out.push(1);
+        let codes = view::codes_in_section(&self.space);
+        let flags = u8::from(self.flat) | u8::from(codes) << 1;
+        if flags != 0 {
+            out.push(flags);
+        }
+        if codes {
+            self.views.iter().for_each(|v| view::encode(v.as_ref(), &mut out));
         }
         out
     }
@@ -614,14 +681,7 @@ impl Hnsw {
     /// Reads a section payload written by [`Hnsw::encode`].
     pub fn decode(bytes: &[u8]) -> Result<Hnsw, Corrupt> {
         let mut r = Reader { bytes, at: 0 };
-        let dims = r.u32()? as usize;
-        let similarity = SIMILARITIES.get(usize::from(r.u8()?)).ok_or(BAD)?.0;
-        let quantization = QUANTIZATIONS.get(usize::from(r.u8()?)).ok_or(BAD)?.0;
-        let m = usize::from(r.u16()?);
-        let range = (f32::from_bits(r.u32()?), f32::from_bits(r.u32()?));
-        if range.0.is_nan() || range.1.is_nan() || range.0 > range.1 {
-            return Err(BAD);
-        }
+        let (dims, space, m) = read_head(&mut r)?;
         let docs = r.u32()? as usize;
         let mut vectors: Vec<Option<Vec<f32>>> = Vec::with_capacity(docs.min(bytes.len()));
         for _ in 0..docs {
@@ -653,22 +713,51 @@ impl Hnsw {
             true => DEFAULT_EF_CONSTRUCTION,
             false => usize::from(r.u16()?),
         };
-        // A flat field's section ends with a 1.
-        let flat = match r.at < bytes.len() {
-            true if r.u8()? == 1 => true,
+        // Then a byte of flags, when any is set: 1 for a flat field, 2 when the codes of the views follow.
+        // The byte is only written with a flag set.
+        let flags = match r.at < bytes.len() {
+            true => Some(r.u8()?).filter(|f| (1..=3).contains(f)).ok_or(BAD)?,
+            false => 0,
+        };
+        let (flat, codes) = (flags & 1 == 1, flags & 2 == 2);
+        let views = match codes {
+            true if view::codes_in_section(&space) => vectors
+                .iter()
+                .map(|v| view::read(&mut r, &space, v.as_deref()))
+                .collect::<Result<_, _>>()?,
             true => return Err(BAD),
-            false => false,
+            false => vectors.iter().map(|v| v.as_deref().and_then(|v| space.view(v))).collect(),
         };
         if r.at != bytes.len() || entry.is_some_and(|e| links[e as usize].is_empty()) {
             return Err(BAD);
         }
-        // The section keeps no `candidateDimensions`: the index of the field builds its graph again
-        // from the vectors with the definition's (026 FR-093).
-        let space = Space { similarity, quantization, range, prefix: None };
-        let views = vectors.iter().map(|v| v.as_ref().map(|v| space.view(v))).collect();
         let insertions = 0;
         Ok(Hnsw { dims, m, ef_construction, flat, space, vectors, views, links, entry, insertions })
     }
+}
+
+/// The header of a section, up to its documents: the dimensions, how the graph compares vectors and M. The section
+/// keeps no `candidateDimensions`: the index of the field builds its graph again from the vectors with the
+/// definition's (026 FR-093).
+fn read_head(r: &mut Reader<'_>) -> Result<(usize, Space, usize), Corrupt> {
+    let dims = r.u32()? as usize;
+    let similarity = SIMILARITIES.get(usize::from(r.u8()?)).ok_or(BAD)?.0;
+    let quantization = QUANTIZATIONS.get(usize::from(r.u8()?)).ok_or(BAD)?.0;
+    let m = usize::from(r.u16()?);
+    let range = (f32::from_bits(r.u32()?), f32::from_bits(r.u32()?));
+    if range.0.is_nan() || range.1.is_nan() || range.0 > range.1 {
+        return Err(BAD);
+    }
+    let rabitq = match quantization == Quantization::Rabitq {
+        true => {
+            let n = r.u32()? as usize;
+            let c: Vec<f32> =
+                (0..n).map(|_| r.u32().map(f32::from_bits)).collect::<Result<_, _>>()?;
+            Some(Rabitq::new(c))
+        }
+        false => None,
+    };
+    Ok((dims, Space { similarity, quantization, range, prefix: None, rabitq }, m))
 }
 
 /// The error of a malformed HNSW section.
@@ -700,5 +789,10 @@ impl Reader<'_> {
     fn u32(&mut self) -> Result<u32, Corrupt> {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn u64(&mut self) -> Result<u64, Corrupt> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
     }
 }

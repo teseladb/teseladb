@@ -43,6 +43,16 @@ fn trilu<E: Element>(
     if matrix == 0 {
         return Ok(());
     }
+    // The original's guards of 1.31.1 against a `k` past either corner: every matrix is kept whole or zeroed, and no
+    // arithmetic below sees an extreme `k`.
+    let (keep_all, zero_all) = if upper { (k <= 1 - h, k >= w) } else { (k >= w - 1, k <= -h) };
+    if keep_all {
+        return Ok(());
+    }
+    if zero_all {
+        y.fill(E::default());
+        return Ok(());
+    }
     for batch in y.chunks_exact_mut(matrix) {
         let mut zero = |i: i64, j: i64| batch[(i * w + j) as usize] = E::default();
         if upper {

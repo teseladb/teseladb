@@ -273,3 +273,51 @@ fn scatter_nd_empty_indices() {
     test.add_output::<f32>(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     test.run();
 }
+
+// The three tests below come with the original's fix between 1.29.0 and 1.31.1 (026 T338).
+
+// ScatterNDOpTest.ScatterND_zero_index_depth_updates_entire_tensor
+#[test]
+fn scatter_nd_zero_index_depth_updates_entire_tensor() {
+    let mut test = OpTester::with_opset("ScatterND", 18);
+    test.add_input::<f32>(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    test.add_input::<i64>(&[1, 0], &[]);
+    test.add_input::<f32>(&[1, 2, 3], &[10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
+    test.add_output::<f32>(&[2, 3], &[10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
+    test.run();
+}
+
+// ScatterNDOpTest.ScatterND_zero_index_depth_adds_multiple_updates
+#[test]
+fn scatter_nd_zero_index_depth_adds_multiple_updates() {
+    let mut test = OpTester::with_opset("ScatterND", 18);
+    test.add_attribute_string("reduction", "add");
+    test.add_input::<f32>(&[2], &[1.0, 2.0]);
+    test.add_input::<i64>(&[2, 0], &[]);
+    test.add_input::<f32>(&[2, 2], &[10.0, 20.0, 100.0, 200.0]);
+    test.add_output::<f32>(&[2], &[111.0, 222.0]);
+    test.run();
+}
+
+// ScatterNDOpTest.ScatterND_nonempty_indices_reject_indexed_zero_dimension (fix between 1.29.0 and 1.31.1)
+#[test]
+fn scatter_nd_nonempty_indices_reject_indexed_zero_dimension() {
+    let status = super::super::scatter::validate_scatter_nd(&[1, 0, 2], &[1, 2], &[1, 2]);
+    let message =
+        status.expect_err("an indexed zero dimension with indices is refused").to_string();
+    assert!(
+        message.contains("indices must be empty when an indexed data dimension has size 0"),
+        "{message}"
+    );
+}
+
+// ScatterNDOpTest.ScatterND_zero_index_depth_empty_data
+#[test]
+fn scatter_nd_zero_index_depth_empty_data() {
+    let mut test = OpTester::with_opset("ScatterND", 18);
+    test.add_input::<f32>(&[0, 3], &[]);
+    test.add_input::<i64>(&[1, 0], &[]);
+    test.add_input::<f32>(&[1, 0, 3], &[]);
+    test.add_output::<f32>(&[0, 3], &[]);
+    test.run();
+}

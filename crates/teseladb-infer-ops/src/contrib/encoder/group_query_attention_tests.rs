@@ -54,6 +54,8 @@ struct SeqlensKCase<'a> {
     provide_past: bool,
     past_seq_len: i64,
     seqlens_k_shape: Option<&'a [i64]>,
+    /// The shape, values and whether it is a weight of `total_sequence_length`, in place of `[1]` of `total_seq_len`.
+    total_seq_len_input: Option<(&'a [usize], &'a [i32], bool)>,
 }
 
 /// The original's `RunGQASeqlensKTest`: a minimal node (one head of eight) with the given `seqlens_k` and
@@ -84,7 +86,14 @@ fn run_seqlens_k_case(case: &SeqlensKCase<'_>) {
         None => vec![b],
     };
     tester.add_input::<i32>(&shape, case.seqlens_k_data);
-    tester.add_input::<i32>(&[1], &[case.total_seq_len]);
+    match case.total_seq_len_input {
+        Some((dims, values, is_initializer)) => {
+            tester.add_input_initializer::<i32>(dims, values, is_initializer);
+        }
+        None => {
+            tester.add_input::<i32>(&[1], &[case.total_seq_len]);
+        }
+    }
     tester.add_optional_input_edge::<f32>(); // cos_cache
     tester.add_optional_input_edge::<f32>(); // sin_cache
     tester.add_optional_input_edge::<i64>(); // position_ids
@@ -123,6 +132,7 @@ macro_rules! run_gqa_seqlens_k_test {
             provide_past: $past,
             past_seq_len: $past_len,
             seqlens_k_shape: $shape,
+            total_seq_len_input: None,
         })
     };
 }
@@ -430,15 +440,15 @@ fn non_prompt_seqlens_k_underflow_oob() {
             ExpectResult::Failure,
             "is too small for sequence_length",
             true,
-            4,
+            2,
             None
         );
     });
 }
 
-// GroupQueryAttentionTest.SeqlensKExceedsPastBuffer_OOBRead
+// GroupQueryAttentionTest.InvalidDynamicCacheLayout
 #[test]
-fn seqlens_k_exceeds_past_buffer_oob_read() {
+fn invalid_dynamic_cache_layout() {
     on_both_paths(|| {
         run_gqa_seqlens_k_test!(
             &[50],
@@ -446,7 +456,7 @@ fn seqlens_k_exceeds_past_buffer_oob_read() {
             1,
             1,
             ExpectResult::Failure,
-            "exceeds the past buffer sequence length",
+            "must equal past_sequence_length + kv_sequence_length",
             true,
             2,
             None
@@ -454,9 +464,9 @@ fn seqlens_k_exceeds_past_buffer_oob_read() {
     });
 }
 
-// GroupQueryAttentionTest.SeqlensKExceedsEmptyPastBuffer_OOBRead
+// GroupQueryAttentionTest.InvalidDynamicCacheLayoutWithEmptyPast
 #[test]
-fn seqlens_k_exceeds_empty_past_buffer_oob_read() {
+fn invalid_dynamic_cache_layout_with_empty_past() {
     on_both_paths(|| {
         run_gqa_seqlens_k_test!(
             &[50],
@@ -464,7 +474,7 @@ fn seqlens_k_exceeds_empty_past_buffer_oob_read() {
             1,
             1,
             ExpectResult::Failure,
-            "exceeds the past buffer sequence length",
+            "must equal past_sequence_length + kv_sequence_length",
             true,
             0,
             None
@@ -547,6 +557,43 @@ fn total_seq_len_negative() {
             "total_sequence_length must be positive",
             false,
             0,
+            None
+        );
+    });
+}
+
+// GroupQueryAttentionTest.EmptyTotalSequenceLengthInitializerRejected
+#[test]
+fn empty_total_sequence_length_initializer_rejected() {
+    on_both_paths(|| {
+        run_seqlens_k_case(&SeqlensKCase {
+            seqlens_k_data: &[0],
+            total_seq_len: 1,
+            batch_size: 1,
+            sequence_length: 1,
+            expect: ExpectResult::Failure,
+            expected_message: "total_sequence_length input must contain a single element",
+            provide_past: false,
+            past_seq_len: 0,
+            seqlens_k_shape: None,
+            total_seq_len_input: Some((&[0], &[], true)),
+        });
+    });
+}
+
+// GroupQueryAttentionTest.TotalSeqLenLessThanKvSequenceLength
+#[test]
+fn total_seq_len_less_than_kv_sequence_length() {
+    on_both_paths(|| {
+        run_gqa_seqlens_k_test!(
+            &[0],
+            1,
+            1,
+            2,
+            ExpectResult::Failure,
+            "total_sequence_length must be at least kv_sequence_length",
+            true,
+            4,
             None
         );
     });
@@ -1303,6 +1350,35 @@ fn seqlens_k_within_cos_cache_rotary() {
         );
         test.set_output_abs_err(1000000.0);
         test.run();
+    });
+}
+
+// GroupQueryAttentionTest.MismatchedRotaryCacheShapes
+#[test]
+fn mismatched_rotary_cache_shapes() {
+    on_both_paths(|| {
+        let head_size = 16_usize;
+        let half_rotary_dimension = head_size / 2;
+        let mut test = new_tester();
+        test.add_attribute_int("num_heads", 1);
+        test.add_attribute_int("kv_num_heads", 1);
+        test.add_attribute_int("do_rotary", 1);
+        test.add_input::<f32>(&[1, 1, head_size], &vec![0.1; head_size]);
+        test.add_input::<f32>(&[1, 1, head_size], &vec![0.2; head_size]);
+        test.add_input::<f32>(&[1, 1, head_size], &vec![0.3; head_size]);
+        test.add_optional_input_edge::<f32>();
+        test.add_optional_input_edge::<f32>();
+        test.add_input::<i32>(&[1], &[0]);
+        test.add_input::<i32>(&[1], &[1]);
+        test.add_input::<f32>(&[2, half_rotary_dimension], &vec![1.0; 2 * half_rotary_dimension]);
+        test.add_input::<f32>(&[1, half_rotary_dimension], &vec![0.0; half_rotary_dimension]);
+        test.add_optional_input_edge::<i64>();
+        test.add_optional_input_edge::<f32>();
+        test.add_optional_input_edge::<f32>();
+        test.add_output::<f32>(&[1, 1, head_size], &vec![0.0; head_size]);
+        test.add_output::<f32>(&[1, 1, 1, head_size], &vec![0.0; head_size]);
+        test.add_output::<f32>(&[1, 1, 1, head_size], &vec![0.0; head_size]);
+        test.run_expect_failure("cos_cache and sin_cache must have the same shape");
     });
 }
 

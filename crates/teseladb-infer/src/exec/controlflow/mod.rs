@@ -72,6 +72,29 @@ fn info_subgraph<'i>(info: &KernelInfo<'i>, name: &str) -> Result<&'i Graph, Ker
     subgraph(info.node(), name)
 }
 
+/// The original's check of `OuterScopeNodeArgLocationAccumulator` for a Loop and a Scan from opset 9, whose inputs map
+/// one to one onto the body's: the body has as many inputs that are not also its weights as the node has inputs.
+fn check_body_inputs(info: &KernelInfo<'_>, body: &Graph) -> Result<(), KernelError> {
+    let parent = info.input_count();
+    let is_weight = |v: &u32| body.initializers.iter().any(|i| i.value == *v);
+    let plain = body.inputs.iter().filter(|v| !is_weight(v)).count();
+    if plain == parent {
+        return Ok(());
+    }
+    let hint = if plain == body.inputs.len() {
+        ""
+    } else {
+        " The subgraph declares a graph input that is also one of its initializers, which is not supported for the \
+         body of a Loop or Scan node."
+    };
+    let node = info.node();
+    Err(KernelError::Invalid(format!(
+        "Subgraph input count does not match the number of inputs provided by the parent node '{}' (OpType: {}). \
+         Parent provides {parent} inputs but the subgraph has {plain} inputs that are not also initializers.{hint}",
+        node.name, node.op_type
+    )))
+}
+
 fn shape(dims: &[usize]) -> Result<TensorShape, KernelError> {
     TensorShape::new(dims).map_err(|e| KernelError::Tensor(TensorError::from(e)))
 }

@@ -131,6 +131,12 @@ impl PoolAttributes {
             if attrs.kernel_shape[dim] <= 0 {
                 return Err(invalid("kernel_shape[dim] > 0"));
             }
+            // The original's check of 1.31.1: explicit padding is never negative.
+            if attrs.auto_pad == AutoPadType::NotSet
+                && (attrs.pads[dim] < 0 || attrs.pads[dim + rank] < 0)
+            {
+                return Err(invalid("Pad values must be non-negative."));
+            }
             if attrs.pads[dim] >= attrs.kernel_shape[dim]
                 || attrs.pads[dim + rank] >= attrs.kernel_shape[dim]
             {

@@ -164,8 +164,24 @@ impl Split {
             }
             sizes = vec![dim / count; outputs];
         }
-        let sum: i64 = sizes.iter().sum();
-        if sizes.len() != outputs || sum != dim {
+        // The original's walk of 1.31.1: each size is checked against what is left of the axis, so no sum overflows.
+        let mut remaining = dim;
+        for &s in &sizes {
+            if s < 0 {
+                return Err(KernelError::Invalid(
+                    "Invalid negative value in 'split'. All split sizes must be >= 0.".into(),
+                ));
+            }
+            if s > remaining {
+                return Err(KernelError::Invalid(format!(
+                    "Invalid value in 'split'. Split size {s} exceeds the remaining size of the selected axis, \
+                     {remaining}."
+                )));
+            }
+            remaining -= s;
+        }
+        let sum = dim - remaining;
+        if sizes.len() != outputs || remaining != 0 {
             return Err(KernelError::Invalid(format!(
                 "Cannot split using values in 'split' attribute. Axis={} Input shape={} NumOutputs={count} Num \
                  entries in 'split' (must equal number of outputs) was {} Sum of sizes in 'split' (must equal size of \

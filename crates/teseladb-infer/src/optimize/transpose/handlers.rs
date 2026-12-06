@@ -12,6 +12,7 @@ use super::util::{
     normalize_and_validate_axes, normalize_and_validate_axis, sorted_axes_for_transposed_input,
     squeeze_perm, to_i64, to_usize,
 };
+use crate::tensor::DataType;
 
 pub use super::handlers_more::{help_handle_unsqueeze, transpose_quantize_dequantize_axis};
 
@@ -286,6 +287,9 @@ pub fn handle_reduce_ops(ctx: &mut Ctx<'_, '_, '_>, args: &mut HandlerArgs) -> b
     let inputs = ctx.api.inputs(args.node);
     let axes_input = inputs.get(1).copied().flatten();
     let axes_const = axes_input.and_then(|v| ctx.api.get_constant(Some(v)));
+    if axes_const.as_ref().is_some_and(|c| c.dtype != DataType::I64) {
+        return false;
+    }
     let empty_axes =
         axes_input.is_none() || axes_const.as_ref().is_some_and(|c| c.num_elements() == 0);
     if empty_axes {
@@ -297,7 +301,7 @@ pub fn handle_reduce_ops(ctx: &mut Ctx<'_, '_, '_>, args: &mut HandlerArgs) -> b
         return true;
     }
     let (Some(axes_const), Some(axes_input)) = (axes_const, axes_input) else { return false };
-    let mut axes = axes_const.data_i64();
+    let Some(mut axes) = axes_const.data_i64() else { return false };
     if !normalize_and_validate_axes(&mut axes, args.perm.len()) {
         return false;
     }

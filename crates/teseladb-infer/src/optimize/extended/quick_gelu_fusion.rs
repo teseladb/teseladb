@@ -82,6 +82,10 @@ fn match_at(graph: &Editor, weights: &[Weight<'_>], index: usize) -> Option<Matc
         return None;
     }
     nodes.push(mul);
+    // The kernel of QuickGelu takes single precision only.
+    if graph.value(input?)?.ty.as_ref()?.dtype != DataType::F32 {
+        return None;
+    }
     Some(Match { nodes, input, alpha })
 }
 

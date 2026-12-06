@@ -114,6 +114,10 @@ impl Pass {
         graph: &mut Editor,
         cast: usize,
     ) -> Option<(usize, Trans)> {
+        // A Cast whose output is a graph output stays: the reordering removes it.
+        if graph.node_produces_graph_output(cast) {
+            return None;
+        }
         let cast_node = graph.node(cast)?.clone();
         let (transpose, trans) = transpose_of(graph, cast_node.inputs.first().copied().flatten())?;
         let transpose_node = graph.node(transpose)?.clone();

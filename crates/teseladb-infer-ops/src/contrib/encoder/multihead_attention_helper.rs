@@ -359,6 +359,14 @@ pub(super) fn check_inputs(
         }
     }
 
+    if past_present_share_buffer && kv_sequence_length > max_sequence_length - past_sequence_length
+    {
+        return Err(invalid(format!(
+            "past_sequence_length ({past_sequence_length}) plus kv_sequence_length ({kv_sequence_length}) must \
+             not exceed max_sequence_length ({max_sequence_length})."
+        )));
+    }
+
     let total_sequence_length = past_sequence_length + kv_sequence_length;
     let mask_type = match inputs.key_padding_mask {
         None => MaskType::None,

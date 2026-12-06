@@ -716,6 +716,11 @@ impl OpTester {
         }
     }
 
+    /// [`Self::inference_failure`] for a test of the schema alone, without the kernel.
+    pub(crate) fn schema_failure(&self) -> Option<String> {
+        self.inference_failure()
+    }
+
     /// The reason the shape inference of the node's schema refuses it, given the shapes of its inputs, as the
     /// original's tester resolves its graph before it runs the kernel; `None` when inference takes it. Weights stay
     /// weights, so inference sees their shapes and their values, as the original's graph gives them; an operator of

@@ -403,6 +403,14 @@ const NOT_RUNNABLE: &[(&str, &str)] = &[
         "qdq/testdata/qdq_with_multi_consumer_dq_nodes.onnx",
         "the blocked-layout domain, outside the operator set",
     ),
+    (
+        "extended/testdata/fusion/attention_public_past_key_transpose.onnx",
+        "imports the blocked-layout domain, outside the operator set; the optimizer test loads it without that import",
+    ),
+    (
+        "extended/testdata/fusion/gather_to_slice_public_range.onnx",
+        "its Range reads a delta the feeds of this test make zero; the original only initializes its session",
+    ),
 ];
 
 /// The pinned graphs the pipeline does not keep equal, with why; each one is a defect of the pipeline or of the original
@@ -491,6 +499,12 @@ const SECOND_PASS_CHANGES: &[(&str, &str)] = &[
         "ConstantSharing (level 1, first step only) shares the Unsqueeze axes constant the TransposeOptimizer added \
          after it",
     ),
+    (
+        "extended/testdata/fusion/fast_gelu_public_entry.onnx",
+        "ReshapeFusion (level 1, after ConstantSharing) turns the shape Concats of the query and the key, outputs \
+         `55` and `70`, into weights of those names with equal bytes; ConstantSharing (level 1, first step only) \
+         shares them on the next optimization, and the Reshape of the key reads `55`",
+    ),
 ];
 
 /// Each pinned graph that loads, optimized twice from the start and once more after that: the same graph and weights
@@ -525,12 +539,16 @@ fn each_test_graph_gives_the_same_graph_in_two_runs_and_a_second_pass_changes_no
                 }
             }
             Ok(_) if SECOND_PASS_CHANGES.iter().any(|(n, _)| *n == name) => {}
-            Ok(again) => failures.push(format!(
-                "{name}: a second pass changes the graph: {} nodes to {}; {}",
-                first.0.nodes.len(),
-                again.0.nodes.len(),
-                first_difference(&first.0, &again.0)
-            )),
+            Ok(again) => {
+                let (a, b) = (canonical(&first.0, &first.1), canonical(&again.0, &again.1));
+                let named = a.iter().zip(&b).find(|(x, y)| x != y);
+                failures.push(format!(
+                    "{name}: a second pass changes the graph: {} nodes to {}; {}; by name {named:?}",
+                    first.0.nodes.len(),
+                    again.0.nodes.len(),
+                    first_difference(&first.0, &again.0)
+                ))
+            }
             Err(e) => failures.push(format!("{name}: a second pass fails: {e}")),
         }
     }

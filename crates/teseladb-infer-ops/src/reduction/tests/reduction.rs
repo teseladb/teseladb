@@ -3756,6 +3756,61 @@ fn reduce_sum_rkrk_keepdims() {
     test.run();
 }
 
+// The four tests below come with the original's fix between 1.29.0 and 1.31.1 (026 T338).
+
+// ReductionOpTest.EmptySetMissingOptionalAxesReducesAllDimensions
+#[test]
+fn empty_set_missing_optional_axes_reduces_all_dimensions() {
+    let mut test = OpTester::with_opset("ReduceSum", 20);
+    test.add_input::<f32>(&[2, 0, 4], &[]);
+    test.add_optional_input_edge::<i64>();
+    test.add_output::<f32>(&[1, 1, 1], &[0.0]);
+    test.run();
+}
+
+// ReductionOpTest.EmptySetAxesMustBeVector
+#[test]
+fn empty_set_axes_must_be_vector() {
+    let cases: [(&[usize], &[i64]); 2] = [(&[], &[1]), (&[2, 0], &[])];
+    for op in ["ReduceSum", "ReduceLogSumExp"] {
+        for (axes_shape, axes_data) in cases {
+            let mut test = OpTester::with_opset(op, 20);
+            test.add_input::<f32>(&[2, 0, 4], &[]);
+            test.add_input::<i64>(axes_shape, axes_data);
+            test.add_output::<f32>(&[1, 1, 1], &[0.0]);
+            test.run_expect_failure("An axes tensor must be a vector tensor.");
+        }
+    }
+}
+
+/// The original's `TestEmptySetNoopWithEmptyAxes`.
+fn empty_set_noop_with_empty_axes_case(op: &'static str, omit_axes: bool) {
+    let mut test = OpTester::with_opset(op, 20);
+    test.add_input::<f32>(&[2, 0, 4], &[]);
+    if omit_axes {
+        test.add_optional_input_edge::<i64>();
+    } else {
+        test.add_input_initializer::<i64>(&[0], &[], true);
+    }
+    test.add_attribute_int("noop_with_empty_axes", 1);
+    test.add_output::<f32>(&[2, 0, 4], &[]);
+    test.run();
+}
+
+// ReductionOpTest.EmptySetNoopWithMissingAxes
+#[test]
+fn empty_set_noop_with_missing_axes() {
+    empty_set_noop_with_empty_axes_case("ReduceSum", true);
+    empty_set_noop_with_empty_axes_case("ReduceLogSumExp", true);
+}
+
+// ReductionOpTest.EmptySetNoopWithEmptyAxes
+#[test]
+fn empty_set_noop_with_empty_axes() {
+    empty_set_noop_with_empty_axes_case("ReduceSum", false);
+    empty_set_noop_with_empty_axes_case("ReduceLogSumExp", false);
+}
+
 // ReductionOpTest.empty_set_ReduceL1
 #[test]
 fn empty_set_reduce_l1() {

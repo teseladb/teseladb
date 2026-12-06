@@ -365,11 +365,13 @@ fn split_refuses_an_invalid_axis_and_split() {
     split(&case, false, None, true)
         .run_expect_failure("Cannot split using values in 'split' attribute");
     let outputs: [Operand<'_, f32>; 2] = [(&[1, 2], &[1.0, 2.0]), (&[3, 2], &X8[2..])];
+    // Sizes past the axis: since the original's fix between 1.29.0 and 1.31.1 the walk over the sizes refuses them
+    // before the count is compared (026 T338).
     let case = SplitCase { axis: -1, split: &[1, 0, 3], input: (&[4, 2], &X8), outputs: &outputs };
     split(&case, true, None, true)
-        .run_expect_failure("Cannot split using values in 'split' attribute");
+        .run_expect_failure("Split size 3 exceeds the remaining size of the selected axis, 1.");
     split(&case, false, None, true)
-        .run_expect_failure("Cannot split using values in 'split' attribute");
+        .run_expect_failure("Split size 3 exceeds the remaining size of the selected axis, 1.");
 }
 
 #[test]
@@ -473,6 +475,19 @@ fn invalid_value_in_split_input_negative_entry() {
         test.add_output::<f32>(&out, &[0.0; 2]).add_output::<f32>(&out, &[0.0; 2]);
         test.run_expect_failure("Invalid value in 'split' input. All values must be >= 0.");
     }
+}
+
+// SplitOperatorTest.InvalidValueInSplitInput_Overflow (fix between 1.29.0 and 1.31.1, 026 T338)
+#[test]
+fn invalid_value_in_split_input_overflow() {
+    let x: Vec<f32> = create_input(8);
+    let mut test = OpTester::with_opset("Split", 13);
+    test.add_attribute_int("axis", 0);
+    test.add_input::<f32>(&[4, 2], &x).add_input::<i64>(&[3], &[6, i64::MAX, i64::MAX]);
+    for _ in 0..3 {
+        test.add_output::<f32>(&[1, 2], &[0.0; 2]);
+    }
+    test.run_expect_failure("exceeds the remaining size of the selected axis");
 }
 
 // Every kernel of these operators in import/runtime-ops.tsv, each version range at its first and last opset (7 at

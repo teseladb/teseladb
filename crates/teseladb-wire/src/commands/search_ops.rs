@@ -383,7 +383,38 @@ pub trait SegmentStore: Send + Sync + std::fmt::Debug {
     fn get(&self, id: &[u8; 12]) -> Result<Option<Vec<u8>>, String>;
     /// Removes the file of index `id`; one that is not there is already removed.
     fn remove(&self, id: &[u8; 12]) -> Result<(), String>;
+
+    /// Replaces graph file `graph` of index `id` with `bytes`, whole or not at all, as `put` its segment file: the
+    /// records of an HNSW graph kept as data of the store (026 FR-097, [`super::search_graphs`]). The graph files
+    /// describe the index's segment file: a store that keeps them removes them with each `put` and `remove` of the
+    /// segment file that comes after them. A store that keeps no graph files says so.
+    fn put_graph(&self, id: &[u8; 12], graph: u32, bytes: &[u8]) -> Result<(), String> {
+        let _ = (id, graph, bytes);
+        Err(NO_GRAPH_FILES.to_owned())
+    }
+
+    /// `len` bytes from position `offset` of graph file `graph` of index `id`, if the file is there; a range past
+    /// its end is an error. It may wait, as `get`.
+    fn read_graph(
+        &self,
+        id: &[u8; 12],
+        graph: u32,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let _ = (id, graph, offset, len);
+        Err(NO_GRAPH_FILES.to_owned())
+    }
+
+    /// Removes graph file `graph` of index `id`; one that is not there is already removed.
+    fn remove_graph(&self, id: &[u8; 12], graph: u32) -> Result<(), String> {
+        let _ = (id, graph);
+        Err(NO_GRAPH_FILES.to_owned())
+    }
 }
+
+/// The error of a [`SegmentStore`] that keeps no graph files.
+pub const NO_GRAPH_FILES: &str = "this store keeps no graph files";
 
 /// The indexes this node built, by identifier.
 #[derive(Clone, Debug, Default)]
@@ -422,6 +453,12 @@ pub struct SearchIndexes {
     embedded: BTreeMap<[u8; 12], Hlc>,
     /// The definition version of each index this node told Group 0 it built over an older one (026 FR-033).
     reported: BTreeMap<[u8; 12], u32>,
+    /// The indexes among `received` whose file the node read from its directory at start, not one that came with a
+    /// range's snapshot.
+    from_disk: std::collections::BTreeSet<[u8; 12]>,
+    /// The collections of whose ranges this node held none with its data at the builder's last look, since when
+    /// (milliseconds of the backend's clock).
+    unheld: BTreeMap<u32, u64>,
 }
 
 /// An estimate of the bytes `built`'s segments take: those of a `vectorSearch` index too (026 T138), whose documents
@@ -532,8 +569,55 @@ impl SearchIndexes {
         self.out.remove(id);
         self.embedding.remove(id);
         self.embedded.remove(id);
+        self.from_disk.remove(id);
         super::embed_health::forget(id);
         self.store.as_ref().map_or(Ok(()), |store| store.remove(id))
+    }
+
+    /// Whether this node keeps something of index `id` that it lets go of once it no longer holds the index's
+    /// collection ([`SearchIndexes::release`]): segments it built (in memory, held, written out or unfinished), a
+    /// failed build, or a file read from its directory at start.
+    pub fn keeps(&self, id: &[u8; 12]) -> bool {
+        self.built.contains_key(id)
+            || self.borrowed.contains_key(id)
+            || self.out.contains_key(id)
+            || self.unfinished.contains_key(id)
+            || self.failed.contains_key(id)
+            || (self.from_disk.contains(id) && self.received.contains_key(id))
+    }
+
+    /// Notes whether this node holds, at `now_ms`, a range of collection `coll` with its data; gives whether it has
+    /// held none for `after_ms` or more.
+    pub fn unheld_for(&mut self, coll: u32, held: bool, now_ms: u64, after_ms: u64) -> bool {
+        if held {
+            self.unheld.remove(&coll);
+            return false;
+        }
+        let since = *self.unheld.entry(coll).or_insert(now_ms);
+        now_ms.saturating_sub(since) >= after_ms
+    }
+
+    /// Lets go of index `id` on a node that holds no range of its collection any longer (011 FR-013, 026 FR-035): its
+    /// segments, what it serves or failed to build, its unfinished build, its embedding's state, a file read at
+    /// start, and its file in the store, whose graph files go with it (026 FR-097). Its index is built again, or comes
+    /// with a snapshot, if a range of the collection comes back. Segments that came with a range's snapshot stay: the
+    /// snapshot may come before its replica holds the data. An index a query holds or the builder builds stays until
+    /// the next look; `false` then.
+    pub fn release(&mut self, id: &[u8; 12]) -> Result<bool, String> {
+        if self.borrowed.contains_key(id) || self.building.contains_key(id) {
+            return Ok(false);
+        }
+        self.unfinished.remove(id);
+        self.built.remove(id);
+        self.failed.remove(id);
+        self.out.remove(id);
+        self.embedding.remove(id);
+        self.embedded.remove(id);
+        if self.from_disk.remove(id) {
+            self.received.remove(id);
+        }
+        super::embed_health::forget(id);
+        self.store.as_ref().map_or(Ok(()), |store| store.remove(id)).map(|()| true)
     }
 
     /// Adds what the embedding jobs of `built`, the segments of index `id`, did since the last time, with the lag of
@@ -613,10 +697,15 @@ impl SearchIndexes {
     /// document again (FR-012, FR-013): `false` for a damaged file, which the caller removes so
     /// that the index is built again. A file of a version this node already serves or passed is
     /// left: what the node built is at least as new.
+    /// Files read before the store is set are the node's own, read from its directory at start.
     pub fn restore(&mut self, bytes: &[u8]) -> bool {
         let Ok((id, shipped)) = Shipped::decode(bytes) else { return false };
         if self.built.get(&id).is_none_or(|b| b.version < shipped.version) {
             self.received.insert(id, shipped);
+            match self.store {
+                None => self.from_disk.insert(id),
+                Some(_) => self.from_disk.remove(&id),
+            };
         }
         true
     }
@@ -673,6 +762,7 @@ impl SearchIndexes {
     /// them the first time a query needs the index (FR-013).
     pub fn receive(&mut self, id: [u8; 12], shipped: Shipped) {
         self.built.remove(&id);
+        self.from_disk.remove(&id);
         self.received.insert(id, shipped);
     }
 }
@@ -944,6 +1034,13 @@ pub fn holds_collection<B: Backend + ?Sized>(backend: &mut B, coll: &CollectionE
     let (start, end) = documents_of(coll);
     let spans = super::partition_spans(backend, &start, &end).unwrap_or_else(|| vec![(start, end)]);
     spans.iter().any(|(start, end)| backend.holds_data_in(start, end))
+}
+
+/// Whether this node knows the ranges of `coll` and holds none of them with its data (011 FR-013, 026 FR-035): its
+/// replicas left (moved away, removed, the node drained). A node that does not know the ranges yet (starting, its
+/// routing table not whole: [`Backend::route_entries`] gives it only once it covers every key) has not left.
+pub fn left_collection<B: Backend + ?Sized>(backend: &mut B, coll: &CollectionEntry) -> bool {
+    !holds_collection(backend, coll) && backend.route_entries().is_ok_and(|r| !r.is_empty())
 }
 
 /// What an initial build leaves as it goes (026 FR-032, 011 FR-008): after each window of changes, its embedding's
@@ -2262,6 +2359,57 @@ mod tests {
         give_back(&shared, id, held, false).expect("given back");
         assert!(lock(&shared).search.stored_over(&all).is_none());
         assert_eq!(lock(&shared).search.ship_over(&all), written);
+    }
+
+    /// 011 FR-013, 026 FR-035: a node that has held no range of a collection for a while lets go of what it kept of
+    /// the collection's indexes, segments and files (the store takes the graph files with them): those it built, and a
+    /// file it read from its directory at start. Segments that came with a range's snapshot stay, and an index a query
+    /// holds waits for the next look.
+    #[test]
+    fn a_node_that_left_a_collection_lets_go_of_its_segments_and_files() {
+        let shared = Shared::default();
+        let files = std::sync::Arc::new(Files::default());
+        let (read_at_start, snapshot, built_here) = ([1; 12], [2; 12], [3; 12]);
+        let shipped = Shipped { collection: 1, version: 0, files: Vec::new() };
+        assert!(lock(&shared).search.restore(&shipped.encode(&read_at_start)));
+        files.put(&read_at_start, &shipped.encode(&read_at_start)).expect("on disk");
+        lock(&shared).search.set_store(files.clone());
+        assert!(lock(&shared).search.restore(&shipped.encode(&snapshot)));
+        give_back(&shared, built_here, Built { embeds: true, ..auto_built() }, true)
+            .expect("given back and written");
+        assert!(files.get(&built_here).expect("read").is_some());
+        {
+            let indexes = lock(&shared);
+            assert!(indexes.search.keeps(&read_at_start));
+            assert!(
+                !indexes.search.keeps(&snapshot),
+                "it may come before its replica holds the data"
+            );
+            assert!(indexes.search.keeps(&built_here));
+        }
+
+        // The clock: held again starts it over.
+        let mut indexes = lock(&shared);
+        assert!(!indexes.search.unheld_for(1, false, 1_000, 2_000));
+        assert!(!indexes.search.unheld_for(1, false, 2_999, 2_000));
+        assert!(indexes.search.unheld_for(1, false, 3_000, 2_000));
+        assert!(!indexes.search.unheld_for(1, true, 3_100, 2_000));
+        assert!(!indexes.search.unheld_for(1, false, 5_000, 2_000));
+        drop(indexes);
+
+        let held = take(&shared, &built_here).expect("free").expect("built");
+        assert_eq!(lock(&shared).search.release(&built_here), Ok(false), "a query holds it");
+        give_back(&shared, built_here, held, false).expect("given back");
+        let mut indexes = lock(&shared);
+        assert_eq!(indexes.search.release(&built_here), Ok(true));
+        assert_eq!(indexes.search.release(&read_at_start), Ok(true));
+        assert!(!indexes.search.keeps(&built_here) && !indexes.search.keeps(&read_at_start));
+        assert_eq!(indexes.search.served(&built_here), None);
+        assert!(!indexes.search.received.contains_key(&read_at_start));
+        assert!(indexes.search.received.contains_key(&snapshot));
+        assert!(indexes.search.embedding_state(&built_here).is_none());
+        drop(indexes);
+        assert!(files.0.lock().expect("files").is_empty());
     }
 
     fn embed_into(built: &mut Built, texts: &[(u8, &str)]) {

@@ -540,6 +540,142 @@ fn cache_indirection_batch_beam_not_divisible_by_num_beams() {
         .run_expect_failure("must equal batch_beam_size");
 }
 
+/// A node over a shared past and present buffer of one head: query, key and value of `(1, S, H)`, the past of
+/// `(1, N, M, H)` and its length, every input a weight as in the original's tests.
+fn shared_cache_tester(
+    num_heads: i64,
+    (q, k, v): (&[usize], &[usize], &[usize]),
+    (key, value): (&[f32], &[f32]),
+    (past_k, past_v): (&[usize], &[usize]),
+    (past_key, past_value): (&[f32], &[f32]),
+    past_sequence_length: i32,
+) -> OpTester {
+    let mut tester =
+        OpTester::with_domain(MULTI_HEAD_ATTENTION, CONTRIB_VERSION, ONNX_DOMAIN_CONTRIB);
+    tester.add_attribute_int("num_heads", num_heads);
+    let query = vec![0.0; q.iter().product()];
+    tester.add_input_initializer::<f32>(q, &query, true);
+    tester.add_input_initializer::<f32>(k, key, true);
+    tester.add_input_initializer::<f32>(v, value, true);
+    tester.add_optional_input_edge::<f32>();
+    tester.add_optional_input_edge::<i32>();
+    tester.add_optional_input_edge::<f32>();
+    tester.add_input_initializer::<f32>(past_k, past_key, true);
+    tester.add_input_initializer::<f32>(past_v, past_value, true);
+    tester.add_input_initializer::<i32>(&[1], &[past_sequence_length], true);
+    tester
+}
+
+// MultiHeadAttentionTest.CpuSharedCacheInitializerOnlyUsesPastSequenceLength
+#[test]
+fn cpu_shared_cache_initializer_only_uses_past_sequence_length() {
+    type Case<'a> = (i32, usize, [&'a [f32]; 5]);
+    let cases: [Case<'_>; 2] = [
+        (0, 2, [&[-1.0, -1.0], &[-1.0, -1.0], &[2.0, 3.0], &[20.0, 30.0], &[25.0, 25.0]]),
+        (
+            1,
+            3,
+            [
+                &[10.0, -1.0, -1.0],
+                &[100.0, -1.0, -1.0],
+                &[10.0, 2.0, 3.0],
+                &[100.0, 20.0, 30.0],
+                &[50.0, 50.0],
+            ],
+        ),
+    ];
+    for (past_sequence_length, m, [past_key, past_value, present_key, present_value, output]) in
+        cases
+    {
+        let past = [1, 1, m, 1];
+        let mut tester = shared_cache_tester(
+            1,
+            (&[1, 2, 1], &[1, 2, 1], &[1, 2, 1]),
+            (&[2.0, 3.0], &[20.0, 30.0]),
+            (&past, &past),
+            (past_key, past_value),
+            past_sequence_length,
+        );
+        tester.add_output::<f32>(&[1, 2, 1], output);
+        tester.add_output::<f32>(&past, present_key);
+        tester.add_output::<f32>(&past, present_value);
+        tester.run();
+    }
+}
+
+// MultiHeadAttentionTest.CpuSharedCacheCopiesEachHeadFromCorrectInputStride
+#[test]
+fn cpu_shared_cache_copies_each_head_from_correct_input_stride() {
+    let past = [1, 2, 3, 1];
+    let mut tester = shared_cache_tester(
+        2,
+        (&[1, 2, 2], &[1, 2, 2], &[1, 2, 2]),
+        (&[2.0, 20.0, 3.0, 30.0], &[20.0, 200.0, 30.0, 300.0]),
+        (&past, &past),
+        (&[10.0, -1.0, -1.0, 100.0, -1.0, -1.0], &[100.0, -1.0, -1.0, 1000.0, -1.0, -1.0]),
+        1,
+    );
+    tester.add_output::<f32>(&[1, 2, 2], &[50.0, 500.0, 50.0, 500.0]);
+    tester.add_output::<f32>(&past, &[10.0, 2.0, 3.0, 100.0, 20.0, 30.0]);
+    tester.add_output::<f32>(&past, &[100.0, 20.0, 30.0, 1000.0, 200.0, 300.0]);
+    tester.run();
+}
+
+// MultiHeadAttentionTest.SharedCacheRejectsDistinctValueHeadSize
+#[test]
+fn shared_cache_rejects_distinct_value_head_size() {
+    let mut tester = shared_cache_tester(
+        1,
+        (&[1, 2, 2], &[1, 2, 2], &[1, 2, 1]),
+        (&[2.0, 3.0, 4.0, 5.0], &[20.0, 30.0]),
+        (&[1, 1, 3, 2], &[1, 1, 3, 1]),
+        (&[10.0, 11.0, -1.0, -1.0, -1.0, -1.0], &[100.0, -1.0, -1.0]),
+        1,
+    );
+    tester.add_output::<f32>(&[1, 2, 1], &[0.0, 0.0]);
+    tester.add_output::<f32>(&[1, 1, 3, 2], &[0.0; 6]);
+    tester.add_output::<f32>(&[1, 1, 3, 1], &[0.0; 3]);
+    tester.run_expect_failure("Input 'past_value' dimension 3 should be same as head_size");
+}
+
+// MultiHeadAttentionTest.SharedCacheRequiresPresentOutputs
+#[test]
+fn shared_cache_requires_present_outputs() {
+    let past = [1, 1, 3, 1];
+    let mut tester = shared_cache_tester(
+        1,
+        (&[1, 2, 1], &[1, 2, 1], &[1, 2, 1]),
+        (&[2.0, 3.0], &[20.0, 30.0]),
+        (&past, &past),
+        (&[10.0, -1.0, -1.0], &[100.0, -1.0, -1.0]),
+        1,
+    );
+    tester.add_output::<f32>(&[1, 2, 1], &[0.0, 0.0]);
+    tester.add_optional_output_edge::<f32>();
+    tester.add_optional_output_edge::<f32>();
+    tester.run_expect_failure(
+        "Shared past/present buffer requires both present_key and present_value outputs.",
+    );
+}
+
+// MultiHeadAttentionTest.SharedCacheRejectsSequenceBeyondCapacity
+#[test]
+fn shared_cache_rejects_sequence_beyond_capacity() {
+    let past = [1, 1, 3, 1];
+    let mut tester = shared_cache_tester(
+        1,
+        (&[1, 2, 1], &[1, 2, 1], &[1, 2, 1]),
+        (&[2.0, 3.0], &[20.0, 30.0]),
+        (&past, &past),
+        (&[10.0, 11.0, -1.0], &[100.0, 110.0, -1.0]),
+        2,
+    );
+    tester.add_output::<f32>(&[1, 2, 1], &[0.0, 0.0]);
+    tester.add_output::<f32>(&past, &[0.0; 3]);
+    tester.add_output::<f32>(&past, &[0.0; 3]);
+    tester.run_expect_failure("must not exceed max_sequence_length");
+}
+
 #[test]
 fn output_qk_with_padding_mask_and_attention_bias() {
     let mut tester =

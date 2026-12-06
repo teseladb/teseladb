@@ -73,13 +73,12 @@ impl FloatWeight {
     /// Multiplies each block of the dimensions from `axis` on by its scaler, or every element by the only one, as the
     /// original's `scale_by_axis` in row-major order; `false` when the scalers fit neither.
     pub(super) fn scale_by_axis(&mut self, scalers: &FloatWeight, axis: usize) -> bool {
+        if !self.fits(scalers, axis, false) {
+            return false;
+        }
         let block: usize = self.dims.iter().skip(axis).product();
         if block == 0 {
             return true;
-        }
-        let blocks = self.size() / block;
-        if scalers.size() != 1 && scalers.size() != blocks {
-            return false;
         }
         let scaled: Vec<f64> = self
             .values
@@ -103,12 +102,12 @@ impl FloatWeight {
         scalers: &FloatWeight,
         axis: usize,
     ) -> bool {
+        if !self.fits(scalers, axis, true) {
+            return false;
+        }
         let block: usize = self.dims.iter().skip(axis).product();
         if block == 0 {
             return true;
-        }
-        if scalers.size() != 1 && scalers.size() != block {
-            return false;
         }
         let scaled: Vec<f64> = self
             .values
@@ -124,11 +123,52 @@ impl FloatWeight {
         true
     }
 
+    /// Whether `scalers` fit a scale of this weight along `axis`: of its type, and one value, or one per block
+    /// (`column_major` false) or per place in a block (true), the blocks being the dimensions from `axis` on.
+    fn fits(&self, scalers: &FloatWeight, axis: usize, column_major: bool) -> bool {
+        let block: usize = self.dims.iter().skip(axis).product();
+        let blocks: usize = self.dims.iter().take(axis).product();
+        scalers.dtype == self.dtype
+            && (scalers.size() == 1 || scalers.size() == if column_major { block } else { blocks })
+    }
+
     /// Its elements, little-endian.
     pub(super) fn bytes(&self) -> Vec<u8> {
         match self.dtype {
             DataType::F32 => self.values.iter().flat_map(|&v| (v as f32).to_le_bytes()).collect(),
             _ => self.values.iter().flat_map(|&v| v.to_le_bytes()).collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FloatWeight;
+    use crate::tensor::DataType;
+
+    fn zeros(dtype: DataType, dims: &[usize]) -> FloatWeight {
+        FloatWeight { dtype, dims: dims.to_vec(), values: vec![0.0; dims.iter().product()] }
+    }
+
+    // OptimizerInitializerTest.ScaleByAxisEmptyTensor
+    #[test]
+    fn scale_by_axis_empty_tensor() {
+        let mut target = zeros(DataType::F32, &[2, 0]);
+        assert!(target.scale_by_axis(&zeros(DataType::F32, &[2]), 1));
+        assert_eq!(target.size(), 0);
+
+        let mut target = zeros(DataType::F32, &[2, 0]);
+        assert!(target.scale_by_axis_column_major(&zeros(DataType::F32, &[0]), 1));
+        assert_eq!(target.size(), 0);
+
+        let mut target = zeros(DataType::F32, &[0]);
+        assert!(target.scale_by_axis(&zeros(DataType::F32, &[]), 0));
+        assert_eq!(target.size(), 0);
+
+        let mut target = zeros(DataType::F32, &[2, 0]);
+        assert!(!target.scale_by_axis(&zeros(DataType::F32, &[3]), 1));
+
+        let mut target = zeros(DataType::F32, &[2, 0]);
+        assert!(!target.scale_by_axis(&zeros(DataType::F64, &[2]), 1));
     }
 }

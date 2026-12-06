@@ -9,6 +9,39 @@ use super::{QParams, QuantType, quantization_parameter, quantize_test_vector};
 use crate::tests::support::{OpTester, RandomValueGenerator, dims};
 
 // DynamicQuantLSTMTest.MismatchedWeightShapeIsRejected
+// DynamicQuantLSTMTest.RejectsUnrepresentableOutputStrideBeforeAllocation (fix between 1.29.0 and 1.31.1, 026 T338)
+#[test]
+fn rejects_unrepresentable_output_stride_before_allocation() {
+    let batch_size = (i32::MAX / 2 + 1) as usize;
+    let hidden_size = 2usize;
+    for direction in ["forward", "reverse", "bidirectional"] {
+        let num_directions = if direction == "bidirectional" { 2 } else { 1 };
+        let gates = 4 * hidden_size;
+        let mut test = OpTester::with_domain("DynamicQuantizeLSTM", 1, ONNX_DOMAIN_CONTRIB);
+        test.add_attribute_string("direction", direction);
+        test.add_attribute_int("hidden_size", hidden_size as i64);
+        test.add_input::<f32>(&[0, batch_size, 1], &[]);
+        test.add_input::<u8>(&[num_directions, 1, gates], &vec![0; num_directions * gates]);
+        test.add_input::<u8>(
+            &[num_directions, hidden_size, gates],
+            &vec![0; num_directions * gates * hidden_size],
+        );
+        test.add_optional_input_edge::<f32>();
+        test.add_optional_input_edge::<i32>();
+        test.add_optional_input_edge::<f32>();
+        test.add_optional_input_edge::<f32>();
+        test.add_optional_input_edge::<f32>();
+        test.add_input::<f32>(&[num_directions], &vec![1.0; num_directions]);
+        test.add_input::<u8>(&[num_directions], &vec![0; num_directions]);
+        test.add_input::<f32>(&[num_directions], &vec![1.0; num_directions]);
+        test.add_input::<u8>(&[num_directions], &vec![0; num_directions]);
+        test.add_output::<f32>(&[0, num_directions, batch_size, hidden_size], &[]);
+        test.add_optional_output_edge::<f32>();
+        test.add_optional_output_edge::<f32>();
+        test.run_expect_failure("LSTM output stride exceeds the maximum supported int value");
+    }
+}
+
 #[test]
 fn mismatched_weight_shape_is_rejected() {
     let mut test = OpTester::with_domain("DynamicQuantizeLSTM", 1, ONNX_DOMAIN_CONTRIB);

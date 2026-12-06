@@ -47,8 +47,16 @@ const NAMES: [&str; SCALES] =
 
 /// The original's `CheckQuantizedInputs`: whether the inputs are `i8`, from the word embedding's zero point.
 fn check_quantized_inputs(ctx: &KernelContext<'_>) -> Result<bool, KernelError> {
-    let signed = ctx.required_input(IN_FIRST_SCALE + SCALES)?.dtype() == DataType::I8;
     let has_segment = ctx.input(IN_SEGMENT_IDS).is_some();
+    // The original's check of 1.31.1: the four segment inputs come all together or not at all.
+    let segment_inputs = [IN_SEGMENT, IN_FIRST_SCALE + 2, IN_FIRST_SCALE + SCALES + 2];
+    if segment_inputs.iter().any(|&i| ctx.input(i).is_some() != has_segment) {
+        return Err(invalid(
+            "segment_ids, segment_embedding, segment_embedding_scale, and segment_embedding_zero_point must either \
+             all be provided or all be omitted",
+        ));
+    }
+    let signed = ctx.required_input(IN_FIRST_SCALE + SCALES)?.dtype() == DataType::I8;
     let word_scale = ctx.required_input(IN_FIRST_SCALE)?;
     if !is_scalar_or_1_element_vector(word_scale) {
         return Err(invalid("Word embedding scale must be a scalar or 1D tensor of size 1"));

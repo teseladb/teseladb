@@ -295,6 +295,47 @@ fn data_size_large_dims_without_their_data_rejected() {
     );
 }
 
+/// The original's `ShapeInferenceDataPropagationTest.RejectsMalformed*`: the axes of an Unsqueeze of 10000 values with
+/// one, the shape of a Reshape of 2 with one, the indices of a Gather of none with two. The original refuses them
+/// before its inference reads them; the reader refuses them when it loads the model.
+#[test]
+fn data_size_malformed_int64_initializers_rejected() {
+    for (name, dims, values, expected) in [
+        ("axes", &[10_000i64][..], &[0i64][..], 10_000),
+        ("shape", &[2][..], &[6][..], 2),
+        ("indices", &[][..], &[0, 1][..], 1),
+    ] {
+        let file = tensor_with(name, INT64, dims, |t| {
+            t.packed_ints(7, values);
+        });
+        assert_eq!(
+            read_initializer(&file, &NoExternalFiles),
+            Err(OnnxError::TensorDataMismatch {
+                tensor: name.into(),
+                expected,
+                actual: values.len()
+            }),
+            "{name}"
+        );
+    }
+}
+
+// TensorProtoDataSizeShapeValidationTest.UnpackInitializerDataRejectsInlineRawDataShapeMismatch
+#[test]
+fn data_size_inline_raw_data_shape_mismatch_rejected() {
+    let file = tensor_with("inline_raw_mismatch", FLOAT, &[2], |t| {
+        t.bytes(9, &1.0f32.to_le_bytes());
+    });
+    assert_eq!(
+        read_initializer(&file, &NoExternalFiles),
+        Err(OnnxError::TensorDataMismatch {
+            tensor: "inline_raw_mismatch".into(),
+            expected: 8,
+            actual: 4
+        })
+    );
+}
+
 #[test]
 fn data_size_embedded_tensor_over_2_gib_rejected() {
     let file = tensor_with("too_large", FLOAT, &[536_870_913], |_| {});
@@ -578,6 +619,30 @@ fn model_local_functions_that_call_each_other_in_a_cycle() {
     let fb = function("local", "B", &["a"], &["b"], &[call_a], &[opset("local", 1)]);
     let file = local_function_model(&[fa, fb], "A");
     assert!(matches!(read(&file, &NoExternalFiles), Err(OnnxError::FunctionCycle { .. })));
+}
+
+// FunctionTest.RejectDuplicateFunctionIdentifiersFromModelProto (fix between 1.29.0 and 1.31.1, 026 T338): two
+// functions with the same domain, name and overload are refused instead of one replacing the other.
+#[test]
+fn reject_duplicate_function_identifiers_from_model_proto() {
+    let identity = |overload: &str| {
+        let mut f = function(
+            "local",
+            "myfun",
+            &["x"],
+            &["y"],
+            &[node("Identity", &["x"], &["y"])],
+            &[opset13()],
+        );
+        f.string(13, overload);
+        f
+    };
+    let file = local_function_model(&[identity(""), identity("")], "myfun");
+    let err = read(&file, &NoExternalFiles).unwrap_err();
+    assert!(err.to_string().contains("Duplicate model-local function identifier"), "{err}");
+    let file =
+        local_function_model(&[identity("same_overload"), identity("same_overload")], "myfun");
+    assert!(read(&file, &NoExternalFiles).is_err());
 }
 
 // The executor's own cases (026 T209).

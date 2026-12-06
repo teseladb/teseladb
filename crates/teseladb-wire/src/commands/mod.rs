@@ -98,6 +98,7 @@ pub(crate) mod rerank;
 pub mod reshard;
 pub mod roles;
 pub mod router_info;
+pub mod search_graphs;
 pub mod search_indexes;
 pub mod search_ops;
 pub mod search_read_at;

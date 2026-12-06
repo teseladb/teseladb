@@ -101,6 +101,37 @@ fn weight_bias_quantization_skip_if_output_not_quantized() {
     }
 }
 
+/// The original's `WeightBiasQuantization_NonNegativeAxisWithUnknownWeightShape`: a per-channel DQ of axis 0 over a
+/// weight of no shape; the bias stays as it is and nothing breaks.
+#[test]
+fn weight_bias_quantization_non_negative_axis_with_unknown_weight_shape() {
+    const CHANNELS: usize = 24;
+    let mut t = QdqBuilder::new(18, false);
+    let input = t.input(U8, &[1, CHANNELS, 8, 8]);
+    let weight = t.input(U8, &[1]);
+    let weight_id = t.b.graph.value_id(&weight).expect("the weight");
+    t.b.graph.values[weight_id as usize].ty =
+        Some(crate::model::ValueType { dtype: U8, shape: None });
+    let bias = t.initializer(DataType::F32, &[CHANNELS], &sweep(CHANNELS, -0.1, 0.1));
+    let input_dq = t.intermediate();
+    let weight_dq = t.intermediate();
+    let conv_out = t.intermediate();
+    let output = t.output();
+    t.dq(&input, 0.07, Some((U8, 0.0)), &input_dq);
+    let scale = t.initializer(DataType::F32, &[CHANNELS], &[0.05; CHANNELS]);
+    let zero_point = t.initializer(U8, &[CHANNELS], &[0.0; CHANNELS]);
+    let dq = t.node(DQ_OP_NAME, &[&weight, &scale, &zero_point], &[&weight_dq]);
+    t.attribute(dq, "axis", AttrValue::Int(0));
+    let conv = t.node("Conv", &[&input_dq, &weight_dq, &bias], &[&conv_out]);
+    t.attribute(conv, "kernel_shape", AttrValue::Ints(vec![3, 3]));
+    t.attribute(conv, "group", AttrValue::Int(CHANNELS as i64));
+    t.attribute(conv, "pads", AttrValue::Ints(vec![1; 4]));
+    t.q(&conv_out, 0.14, Some((U8, 127.0)), &output);
+    let g = transform(t);
+    assert_eq!((count(&g, DQ_OP_NAME), count(&g, Q_OP_NAME), count(&g, "Conv")), (3, 1, 1));
+    assert_eq!(count(&g, "QLinearConv"), 0);
+}
+
 #[test]
 fn weight_bias_quantization_gemm_handle_negative_dq_axis() {
     for contrib in [false, true] {

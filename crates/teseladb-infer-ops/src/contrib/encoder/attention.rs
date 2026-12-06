@@ -204,12 +204,27 @@ impl OpKernel for Attention {
             return Ok(false);
         }
         let dims = weights.shape().dims();
+        let given = &self.base.qkv_hidden_sizes;
+        if !given.is_empty() {
+            if given.len() != 3 {
+                return Err(invalid("qkv_hidden_sizes attribute should have 3 elements"));
+            }
+            if given.iter().any(|&size| size <= 0) {
+                return Err(invalid("qkv_hidden_sizes values should be positive"));
+            }
+        }
         let Some(sizes) = self.qkv_hidden_sizes(dims) else { return Ok(false) };
         let n = self.base.num_heads;
         let input_hidden_size = dims[0];
-        let col_size: usize = sizes.iter().sum();
+        let col_size = sizes.iter().try_fold(0usize, |acc, &size| acc.checked_add(size));
+        if col_size != Some(dims[1]) {
+            return Err(invalid(
+                "Input 'weights' dimension 1 should have same length as sum of Q/K/V hidden sizes",
+            ));
+        }
+        let col_size = dims[1];
         let data = weights.as_slice::<f32>()?;
-        if dims[1] != col_size || data.len() < input_hidden_size * col_size {
+        if data.len() < input_hidden_size * col_size {
             return Ok(false);
         }
         let mut packed: [Vec<PackedB>; 3] = Default::default();

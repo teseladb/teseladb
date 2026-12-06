@@ -291,6 +291,11 @@ pub enum OnnxError {
         /// A function of the cycle.
         function: String,
     },
+    /// Two functions of the model with the same domain, name and overload.
+    DuplicateFunction {
+        /// The identifier, `domain:name:overload` as the original writes it.
+        function: String,
+    },
 }
 
 impl fmt::Display for OnnxError {
@@ -382,6 +387,9 @@ impl fmt::Display for OnnxError {
                 write!(f, "attribute '{attribute}' is a {kind}")
             }
             OnnxError::Cycle { node } => write!(f, "the graph has a cycle through node '{node}'"),
+            OnnxError::DuplicateFunction { function } => {
+                write!(f, "Duplicate model-local function identifier: {function}")
+            }
             OnnxError::FunctionCycle { function } => {
                 write!(f, "the model's functions call each other in a cycle through '{function}'")
             }
@@ -422,6 +430,15 @@ pub fn read_model<'a>(
 /// [`OnnxError`] for the first check that fails.
 pub fn check_model(model: &Model<'_>) -> Result<(), OnnxError> {
     let opsets = model_opsets(model)?;
+    // The original's check of 1.31.1: a function identifier names one function, never two.
+    let mut identifiers = BTreeSet::new();
+    for f in &model.functions {
+        if !identifiers.insert((normalize_domain(f.domain), f.name, f.overload)) {
+            return Err(OnnxError::DuplicateFunction {
+                function: format!("{}:{}:{}", f.domain, f.name, f.overload),
+            });
+        }
+    }
     let functions: BTreeMap<(&str, &str), &Function<'_>> =
         model.functions.iter().map(|f| ((normalize_domain(f.domain), f.name), f)).collect();
     for node in nodes_of_graph(&model.graph) {

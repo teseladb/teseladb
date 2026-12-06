@@ -3,11 +3,12 @@
 //! The fusion of the Transposes around a Gemm into its `transA` and `transB` (026 FR-126), from the original's
 //! `GemmTransposeFusion`. A Transpose that writes A or B and whose readers are all Gemms goes into the flag of that
 //! input; it stays while another Gemm still reads it. A Transpose after a Gemm without C turns `(AB)'` into `B'A'`.
-//! As in the original, the permutation of the Transpose is not looked at.
+//! Only a Transpose that swaps the two dimensions of a matrix is fused, as the original since it stopped folding a
+//! Transpose of the identity permutation.
 
 use super::STANDARD;
 use super::gemm_sum::{float_attribute, gemm_attributes, int_attribute};
-use crate::model::{Node, Weight};
+use crate::model::{AttrValue, Node, Weight};
 use crate::optimize::OptimizeError;
 use crate::optimize::graph_edit::{Editor, is_supported_optype_version_and_domain};
 use crate::optimize::rule::{RewriteRule, RuleEffect};
@@ -23,6 +24,24 @@ const TRANSPOSE_VERSIONS: [i64; 6] = [1, 13, 21, 23, 24, 25];
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GemmTransposeFusion;
 
+/// Whether node `index` is a Transpose that swaps the two dimensions of a matrix, as the original's
+/// `IsMatrixTranspose`: a `perm` of `[1, 0]`, or no `perm` and an input of rank 2.
+fn is_matrix_transpose(graph: &Editor, index: usize) -> bool {
+    let Some(node) = graph.node(index) else { return false };
+    if node.op_type != "Transpose" {
+        return false;
+    }
+    if let Some(perm) = node.attribute("perm") {
+        return matches!(&perm.value, AttrValue::Ints(p) if p.as_slice() == [1, 0]);
+    }
+    node.inputs
+        .first()
+        .copied()
+        .flatten()
+        .and_then(|v| graph.value(v)?.ty.as_ref()?.shape.as_ref().map(|s| s.dims().len()))
+        == Some(2)
+}
+
 /// Whether every reader of node `index` is a Gemm, as the original's `FindChildrenByType` against its edge count.
 fn only_gemm_readers(graph: &Editor, index: usize) -> bool {
     graph.output_edges(index).iter().all(|e| graph.node(e.dst).is_some_and(|n| n.op_type == "Gemm"))
@@ -31,7 +50,7 @@ fn only_gemm_readers(graph: &Editor, index: usize) -> bool {
 /// The Transpose that writes input `input` of node `index` and only Gemms read, if there is one.
 fn transposed_input(graph: &Editor, index: usize, input: usize) -> Option<usize> {
     let src = graph.input_node(index, input)?;
-    (graph.node(src)?.op_type == "Transpose" && only_gemm_readers(graph, src)).then_some(src)
+    (is_matrix_transpose(graph, src) && only_gemm_readers(graph, src)).then_some(src)
 }
 
 impl RewriteRule for GemmTransposeFusion {
@@ -59,7 +78,8 @@ impl RewriteRule for GemmTransposeFusion {
                     &TRANSPOSE_VERSIONS,
                     STANDARD,
                 )
-            }) && !graph.node_produces_graph_output(e.src)
+            }) && is_matrix_transpose(graph, e.src)
+                && !graph.node_produces_graph_output(e.src)
                 && only_gemm_readers(graph, e.src)
         });
         if transposed {
@@ -83,7 +103,8 @@ impl RewriteRule for GemmTransposeFusion {
                     &TRANSPOSE_VERSIONS,
                     STANDARD,
                 )
-            }) && graph.input_edges(e.dst).len() == 1
+            }) && is_matrix_transpose(graph, e.dst)
+                && graph.input_edges(e.dst).len() == 1
         })
     }
 
@@ -110,7 +131,7 @@ impl RewriteRule for GemmTransposeFusion {
         let next = graph.output_edges(node).first().map(|e| e.dst);
         if let Some(next) = next
             && gemm.inputs.len() <= 2
-            && graph.node(next).is_some_and(|n| n.op_type == "Transpose")
+            && is_matrix_transpose(graph, next)
         {
             inputs.reverse();
             (trans_a, trans_b) = (!trans_b, !trans_a);

@@ -237,6 +237,25 @@ fn gather_slice_to_split_fusion_invalid_axis() {
     does_not_split(g, w);
 }
 
+/// The original's `GatherSliceToSplitFusion_OutOfRangeAxis`: the first Gather reads axis 100 of a value of rank 4,
+/// with an index of no shape so that the inference of shapes cannot refuse it; the fusion leaves both Gathers.
+#[test]
+fn gather_slice_to_split_fusion_out_of_range_axis() {
+    const OPSET: i64 = 14;
+    const SHAPE: [usize; 4] = [2, 3, 3, 3];
+    let mut b = reshaped(OPSET, 54, &SHAPE);
+    b.input("index_1", crate::model::ValueType { dtype: DataType::I64, shape: None });
+    int64(&mut b, "index_2", &[], &[1]);
+    gather(&mut b, OPSET, "reshape_out", "index_1", "g1", 100);
+    gather(&mut b, OPSET, "reshape_out", "index_2", "g2", 1);
+    transpose(&mut b, OPSET, "g1", "t1", &[0, 2, 1]);
+    transpose(&mut b, OPSET, "g2", "t2", &[0, 2, 1]);
+    let (mut g, mut w) = infer_declared(b, OPSET, &SHAPE);
+    assert_eq!(count(&g, "Gather"), 2);
+    run(&GatherSliceToSplitFusion, &mut g, &mut w);
+    assert_eq!((count(&g, "Gather"), count(&g, "Split")), (2, 0));
+}
+
 /// `Range(0, 8, 1) -> Gather(axis 2)` of `[8, 8, 8, 8]`, the Range of `dtype`.
 fn range_gather(opset: i64, dtype: DataType) -> (Graph, Vec<Weight<'static>>) {
     let mut b = Builder::named("range_gather");

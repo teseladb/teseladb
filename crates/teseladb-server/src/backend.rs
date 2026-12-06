@@ -2261,7 +2261,7 @@ impl Backend for ServerBackend {
     }
 
     fn holds_data_in(&mut self, start: &[u8], end: &[u8]) -> bool {
-        self.h.routes.holds_data_in(start, end)
+        self.h.routes.holds_data_in(self.h.node, start, end)
     }
 
     fn data_nodes_in(&mut self, start: &[u8], end: &[u8]) -> Vec<u64> {

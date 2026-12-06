@@ -2,6 +2,7 @@
 
 pub mod bm25;
 pub mod fuzzy;
+pub mod late_interaction;
 pub(crate) mod paginate;
 pub mod postings;
 pub mod regex;

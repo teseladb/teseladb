@@ -261,6 +261,38 @@ fn functions_nest_down_to_the_limit() {
     assert_eq!(e, FunctionError::TooDeep { op: format!("F{MAX_FUNCTION_DEPTH}") });
 }
 
+/// `levels` functions, each calling the next `fan_out` times in a row, the last one `Identity`.
+fn fan_out_tree(levels: usize, fan_out: usize) -> Vec<String> {
+    (0..levels)
+        .map(|i| {
+            let callee = if i + 1 == levels { "Identity".to_string() } else { format!("{TEST}.F{}", i + 1) };
+            let calls: Vec<String> = (0..fan_out)
+                .map(|k| {
+                    let input = if k == 0 { "a".to_string() } else { format!("t{}", k - 1) };
+                    let output = if k + 1 == fan_out { "b".to_string() } else { format!("t{k}") };
+                    format!("{output} = {callee} ({input})")
+                })
+                .collect();
+            format!(
+                "<domain: \"{TEST}\", opset_import: [\"\" : 22, \"{TEST}\" : 1]> F{i} (a) => (b) {{ {} }}",
+                calls.join(" ")
+            )
+        })
+        .collect()
+}
+
+// FunctionTest of the original's cumulative expansion limit (fix between 1.29.0 and 1.31.1, 026 T338): a tree of
+// calls within the depth limit that would expand past a million nodes is refused while it expands.
+#[test]
+fn function_expansion_past_the_node_limit_is_refused() {
+    let g = main_graph(&format!("y = {TEST}.F0 (x)"));
+    let small = expand(&g, &source(&fan_out_tree(3, 10))).expect("a thousand nodes expand");
+    assert_eq!(small.nodes.len(), 1000);
+    let e = expand(&g, &source(&fan_out_tree(6, 10))).expect_err("past the limit");
+    assert!(matches!(e, FunctionError::ExpansionLimit { .. }), "{e}");
+    assert!(e.to_string().contains("expansion limit"), "{e}");
+}
+
 #[test]
 fn a_recursive_function_is_refused() {
     let g = main_graph(&format!("y = {TEST}.R (x)"));
@@ -522,6 +554,46 @@ fn function_test_rejects_recursive_local_functions() {
     let e =
         expand_model(&local_model(&main("recursive_if"), &[&recursive_if])).expect_err("refused");
     assert_eq!(e, FunctionError::Recursive { op: "recursive_if".into() });
+}
+
+/// The original's `FunctionTest.RejectFunctionConstantWithUnexpectedOutputCount`,
+/// `RejectFunctionNodeWithUnexpectedInputCount` and `RejectFunctionWithInvalidOpsetImports`: a node of a function body
+/// with more outputs or inputs than its schema takes, or a body without the opset of its nodes, is refused; one
+/// Constant of one output loads.
+#[test]
+fn function_test_rejects_function_nodes_with_unexpected_counts() {
+    let main =
+        r#"<opset_import: [ "" : 16, "local" : 1 ]> agraph (x) => (y) { y = local.fun (x) }"#;
+    let body = |opset: &str, node: &str| {
+        format!(r#"<opset_import: [ {opset} ], domain: "local"> fun (lx) => (ly) {{ {node} }}"#)
+    };
+    // The load expands the functions and then infers the types, which checks each node against its schema.
+    let expand = |f: String| super::infer_model(&local_model(main, &[f.as_str()]), &[]);
+    let one = r#"ly = Constant <value = float[1] {2.0}> ()"#;
+    assert!(expand(body(r#""" : 16"#, one)).is_ok());
+    for refused in [
+        r#"ly, extra = Constant <value = float[1] {2.0}> ()"#,
+        r#"ly = Constant <value = float[1] {2.0}> (lx)"#,
+    ] {
+        assert!(expand(body(r#""" : 16"#, refused)).is_err(), "{refused}");
+    }
+    assert!(expand(body(r#""other" : 1"#, one)).is_err(), "no opset of the standard domain");
+}
+
+/// The original's `FunctionTest.RejectsZeroInputFunctionCalledWithInput`: a call may not give inputs to a function
+/// that declares none. The expansion refuses more actual than formal inputs, with its own message.
+#[test]
+fn function_test_rejects_zero_input_function_called_with_input() {
+    let main =
+        r#"<opset_import: [ "" : 16, "local" : 1 ]> agraph (x) => (y) { y = local.zerofun (x) }"#;
+    let zerofun = r#"<opset_import: [ "" : 16 ], domain: "local"> zerofun () => (ly) {
+        ly = Constant <value = float[1] {2.0}> ()
+    }"#;
+    let e = expand_model(&local_model(main, &[zerofun])).expect_err("refused");
+    assert!(
+        e.to_string().contains("cannot exceed number of formal parameters in a call of 'zerofun'"),
+        "{e}"
+    );
 }
 
 #[test]

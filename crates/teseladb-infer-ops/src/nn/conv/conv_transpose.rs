@@ -136,15 +136,29 @@ impl ConvTranspose {
         y: &mut [f32],
     ) -> Result<(), KernelError> {
         let group = self.attrs.conv.group;
+        // The original's path of 1.31.1 for no input channels: every output channel is its bias, or zero, with no
+        // product and no column buffer whatever the spatial sizes.
+        if p.num_input_channels == 0 {
+            let spatial =
+                y.len().checked_div(p.n as usize * p.num_output_channels as usize).unwrap_or(0);
+            for (plane, out) in y.chunks_mut(spatial.max(1)).enumerate() {
+                let c = plane % p.num_output_channels.max(1) as usize;
+                out.fill(b_data.map_or(0.0, |b| b[c]));
+            }
+            return Ok(());
+        }
         let input_image_size: i64 = p.input_shape.iter().product();
         let x_offset = (p.num_input_channels / group * input_image_size) as usize;
         let y_offset = y.len() / p.n as usize / group as usize;
         let w_offset = filter_data.len() / group as usize;
         let kernel_size: i64 = p.kernel_shape.iter().product();
-        let kernel_dim = p.num_output_channels / group * kernel_size;
+        let kernel_dim =
+            (p.num_output_channels / group).checked_mul(kernel_size).ok_or_else(|| {
+                KernelError::Invalid("ConvTranspose: the kernel dimension overflows".into())
+            })?;
         let output_shape = &p.y_dims[2..];
         let output_size: i64 = output_shape.iter().product();
-        let mut col = vec![0.0f32; (kernel_dim * input_image_size) as usize];
+        let mut col = vec![0.0f32; col_buffer_len(kernel_dim as usize, input_image_size as usize)?];
         let sizes = (
             kernel_dim as usize,
             input_image_size as usize,
@@ -192,6 +206,17 @@ impl ConvTranspose {
         }
         Ok(())
     }
+}
+
+/// The original's `conv_transpose_internal::CalculateColBufferSize` of 1.31.1, in elements: the column buffer of
+/// `kernel_dim` rows by `input_image_size` columns, refused when its size overflows.
+pub(crate) fn col_buffer_len(
+    kernel_dim: usize,
+    input_image_size: usize,
+) -> Result<usize, KernelError> {
+    kernel_dim.checked_mul(input_image_size).ok_or_else(|| {
+        KernelError::Invalid("ConvTranspose: the column buffer size overflows".into())
+    })
 }
 
 fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {

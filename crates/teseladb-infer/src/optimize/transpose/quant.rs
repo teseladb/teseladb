@@ -184,6 +184,29 @@ pub fn quantization_info(api: &Api<'_, '_, '_>, node: usize) -> Option<Quantizat
     Some(QuantizationInfo { mode, norm_axis: axis })
 }
 
+/// Whether `axis` indexes `perm`, as the original's `IsAxisInRangeForPerm`.
+#[must_use]
+pub fn is_axis_in_range_for_perm(axis: i64, perm: &[i64]) -> bool {
+    usize::try_from(axis).is_ok_and(|a| a < perm.len())
+}
+
+/// Whether input `value` can be transposed by `perm` through the DequantizeLinear that may write it: not one per axis
+/// whose axis `perm` does not index, as the original's `CanTransposeInputWithQDQ`.
+#[must_use]
+pub fn can_transpose_input_with_qdq(
+    api: &Api<'_, '_, '_>,
+    value: Option<u32>,
+    perm: &[i64],
+) -> bool {
+    let Some(producer) = api.producer(value) else { return true };
+    if api.op_type(producer) != "DequantizeLinear" {
+        return true;
+    }
+    quantization_info(api, producer).is_none_or(|info| {
+        info.mode != QuantizationMode::PerAxis || is_axis_in_range_for_perm(info.norm_axis, perm)
+    })
+}
+
 /// A DequantizeLinear whose constant input the optimizer can transpose or unsqueeze in place.
 #[derive(Clone, Copy, Debug)]
 pub struct DqToLookPast {
@@ -219,6 +242,13 @@ impl DqToLookPast {
     #[must_use]
     pub fn output(&self, api: &Api<'_, '_, '_>) -> Option<u32> {
         api.outputs(self.dq)[0]
+    }
+
+    /// Whether [`Self::set_transposed_input`] can take `perm_inv`: its axis, if per axis, indexes it.
+    #[must_use]
+    pub fn can_set_transposed_input(&self, perm_inv: &[i64]) -> bool {
+        self.info.mode != QuantizationMode::PerAxis
+            || is_axis_in_range_for_perm(self.info.norm_axis, perm_inv)
     }
 
     /// The node reads `new_input`, the transposed input; its axis and output shape follow.
@@ -284,7 +314,7 @@ pub fn is_quantize_linear_output_type(dtype: DataType) -> bool {
 /// The axis of a per-axis quantization after the Transpose or Unsqueeze that reads the DequantizeLinear.
 fn axis_after(api: &Api<'_, '_, '_>, dq: usize, next: usize, axis: i64) -> Option<i64> {
     if api.op_type(next) == "Transpose" {
-        let perm = perm_attr_if_valid(api, next)?;
+        let perm = perm_attr_if_valid(api, next).filter(|p| is_axis_in_range_for_perm(axis, p))?;
         return Some(invert_perm(&perm)[to_usize(axis)]);
     }
     let mut axes = read_from_attr_or_input(api, next, "axes", 1, 13)?;

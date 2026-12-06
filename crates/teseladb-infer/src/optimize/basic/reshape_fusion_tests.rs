@@ -200,6 +200,47 @@ fn reshape_fusion_contiguous_reshapes_with_zero_dim() {
     assert_eq!(y.shape.expect("a shape").dims(), expected);
 }
 
+/// Two Reshapes whose first takes its shape from a Where; with `shared`, an Identity reads the Where too.
+fn reshapes_with_node_produced_shape(shared: bool) -> (Graph, Vec<Weight<'static>>) {
+    const OPSET: i64 = 18;
+    let mut b = Builder::named("node_produced_shape");
+    b.input("input", ty(DataType::F32, &[2, 3]));
+    b.input("cond", ty(DataType::Bool, &[2]));
+    shape_weight(&mut b, "target_shape", &[2, 3]);
+    shape_weight(&mut b, "final_shape", &[6]);
+    b.node_in(
+        "",
+        OPSET,
+        "where",
+        "Where",
+        &["cond", "target_shape", "target_shape"],
+        &["where_out"],
+    );
+    if shared {
+        b.node_in("", OPSET, "identity", "Identity", &["where_out"], &["shape_output"]);
+        b.output("shape_output");
+    }
+    b.node_in("", OPSET, "reshape1", "Reshape", &["input", "where_out"], &["r1"]);
+    b.node_in("", OPSET, "reshape2", "Reshape", &["r1", "final_shape"], &["output"]);
+    b.output("output");
+    infer(b, OPSET)
+}
+
+/// The original's `ReshapeFusionContiguousReshapesWithNodeProducedShape` and
+/// `ReshapeFusionContiguousReshapesWithSharedShapeProducer`: the Where that only the first Reshape read goes with it;
+/// one the Identity also reads stays.
+#[test]
+fn reshape_fusion_contiguous_reshapes_with_node_produced_shape() {
+    let (mut g, mut w) = reshapes_with_node_produced_shape(false);
+    assert_eq!((count(&g, "Reshape"), count(&g, "Where")), (2, 1));
+    run(&mut g, &mut w);
+    assert_eq!((count(&g, "Reshape"), count(&g, "Where")), (1, 0));
+    assert_eq!(reshape_shape(&g, &w), Some(vec![6]));
+    let (mut g, mut w) = reshapes_with_node_produced_shape(true);
+    run(&mut g, &mut w);
+    assert_eq!((count(&g, "Reshape"), count(&g, "Where"), count(&g, "Identity")), (1, 1, 1));
+}
+
 #[test]
 fn reshape_fusion_contiguous_reshape() {
     const OPSET: i64 = 18;

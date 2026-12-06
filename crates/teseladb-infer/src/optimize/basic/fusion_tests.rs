@@ -320,6 +320,74 @@ fn gemm_transpose_fusion_input_output_2() {
     gemm_transpose_fuses(bytes, 2, (&["B", "A"], false, false));
 }
 
+/// A Gemm with `transA`, `transB`, `alpha` and `beta` as given.
+fn gemm_node(b: &mut Builder, inputs: &[&str], output: &str, attributes: (i64, i64, f32, f32)) {
+    let (trans_a, trans_b, alpha, beta) = attributes;
+    let gemm = b.node("gemm", "Gemm", inputs, &[output]);
+    b.attribute(gemm, "transA", AttrValue::Int(trans_a));
+    b.attribute(gemm, "transB", AttrValue::Int(trans_b));
+    b.attribute(gemm, "alpha", AttrValue::Float(alpha));
+    b.attribute(gemm, "beta", AttrValue::Float(beta));
+}
+
+fn transpose_node(b: &mut Builder, input: &str, output: &str, perm: &[i64]) {
+    let t = b.node(&format!("transpose_{output}"), "Transpose", &[input], &[output]);
+    b.attribute(t, "perm", AttrValue::Ints(perm.to_vec()));
+}
+
+#[test]
+fn gemm_transpose_fusion_does_not_fuse_identity_transpose() {
+    let mut b = Builder::named("gemm_identity_transpose");
+    b.input("input", ty(DataType::F32, &[3, 4]));
+    b.input("weight", ty(DataType::F32, &[4, 5]));
+    transpose_node(&mut b, "weight", "transposed_weight", &[0, 1]);
+    gemm_node(&mut b, &["input", "transposed_weight"], "output", (0, 0, 1.0, 1.0));
+    b.output("output");
+    let (mut g, mut w) = infer(b, 13);
+    run_rule(Box::new(GemmTransposeFusion), &mut g, &mut w);
+    assert_eq!((count(&g, "Transpose"), count(&g, "Gemm")), (1, 1));
+    assert_eq!(gemm_of(&g, only_gemm(&g)).0, names(&["input", "transposed_weight"]));
+}
+
+#[test]
+fn gemm_transpose_fusion_does_not_fuse_identity_transpose_at_output() {
+    let mut b = Builder::named("gemm_identity_transpose_output");
+    b.input("A", ty(DataType::F32, &[4, 3]));
+    b.input("B", ty(DataType::F32, &[4, 5]));
+    gemm_node(&mut b, &["A", "B"], "gemm_output", (1, 0, 2.0, 3.0));
+    transpose_node(&mut b, "gemm_output", "output", &[0, 1]);
+    b.output("output");
+    let (mut g, mut w) = infer(b, 13);
+    run_rule(Box::new(GemmTransposeFusion), &mut g, &mut w);
+    assert_eq!((count(&g, "Transpose"), count(&g, "Gemm")), (1, 1));
+    assert_eq!(gemm_of(&g, only_gemm(&g)), (names(&["A", "B"]), true, false, 2.0, 3.0));
+}
+
+#[test]
+fn gemm_transpose_fusion_preserves_identity_output_when_fusing_input() {
+    for transpose_input_b in [false, true] {
+        let mut b = Builder::named("gemm_identity_output");
+        b.input("A", ty(DataType::F32, if transpose_input_b { &[3, 4] } else { &[4, 3] }));
+        b.input("B", ty(DataType::F32, if transpose_input_b { &[5, 4] } else { &[4, 5] }));
+        transpose_node(&mut b, if transpose_input_b { "B" } else { "A" }, "transposed", &[1, 0]);
+        let inputs = if transpose_input_b { ["A", "transposed"] } else { ["transposed", "B"] };
+        gemm_node(&mut b, &inputs, "gemm_output", (0, 0, 2.0, 3.0));
+        transpose_node(&mut b, "gemm_output", "output", &[0, 1]);
+        b.output("output");
+        let (mut g, mut w) = infer(b, 13);
+        run_rule(Box::new(GemmTransposeFusion), &mut g, &mut w);
+        assert_eq!((count(&g, "Transpose"), count(&g, "Gemm")), (1, 1), "{transpose_input_b}");
+        let want = (names(&["A", "B"]), !transpose_input_b, transpose_input_b, 2.0, 3.0);
+        assert_eq!(gemm_of(&g, only_gemm(&g)), want, "{transpose_input_b}");
+        let transpose = g.nodes.iter().find(|n| n.op_type == "Transpose").expect("the Transpose");
+        assert_eq!(
+            transpose.attribute("perm").map(|a| &a.value),
+            Some(&AttrValue::Ints(vec![0, 1]))
+        );
+        assert!(g.outputs.iter().any(|&o| transpose.outputs.contains(&Some(o))));
+    }
+}
+
 /// (A')'B' = AB' where the Transpose has a reader that is not a Gemm: it stays.
 #[test]
 fn gemm_transpose_fusion_2_outputs_from_transpose() {

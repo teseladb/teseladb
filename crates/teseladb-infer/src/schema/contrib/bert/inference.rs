@@ -56,11 +56,6 @@ fn shape_or_empty(ctx: &InferenceContext<'_, '_>, i: usize) -> Vec<Dim> {
     ctx.optional_input_shape(i).map(<[Dim]>::to_vec).unwrap_or_default()
 }
 
-/// Dimension `i` of a shape, unknown past its rank.
-fn at(shape: &[Dim], i: usize) -> Dim {
-    shape.get(i).cloned().unwrap_or(Dim::Unknown)
-}
-
 fn first_input(ctx: Ctx<'_, '_, '_>) -> Res {
     ctx.propagate_shape_and_type_from_first_input()
 }
@@ -177,7 +172,10 @@ fn total_sequence_length(ctx: &InferenceContext<'_, '_>) -> Result<i64, Inferenc
             data.dtype.name()
         )));
     }
-    Ok(data.ints().and_then(|v| v.first().copied()).unwrap_or(0))
+    match data.ints().as_deref() {
+        Some(&[value]) => Ok(value),
+        _ => Err(fail("total_sequence_length input must contain a single element")),
+    }
 }
 
 fn group_query_attention(ctx: Ctx<'_, '_, '_>) -> Res {
@@ -208,7 +206,8 @@ fn group_query_attention_shape(
         if query.len() != 3 {
             return Err(fail("Inputs 0 (query) shall be 3 dimensions"));
         }
-        if ctx.has_input_shape(2) {
+        // A value that is given but of no known shape is not a packed QKV.
+        if ctx.has_input(2) {
             ctx.propagate_shape(0, 0);
             let value = shape_or_empty(ctx, 2);
             if value.len() == 3
@@ -217,9 +216,22 @@ fn group_query_attention_shape(
                 kv_sequence_length = v;
             }
         } else {
-            let heads = num_heads + 2 * kv_num_heads;
-            let head_size = size(&query[2]).checked_div(heads).unwrap_or(0);
-            let hidden = symbolic::dim(head_size * num_heads);
+            if num_heads <= 0 || kv_num_heads <= 0 {
+                return Err(fail("num_heads and kv_num_heads must be positive."));
+            }
+            if kv_num_heads > (i64::MAX - num_heads) / 2 {
+                return Err(fail("num_heads + 2 * kv_num_heads must not overflow."));
+            }
+            let grouped_heads = num_heads + 2 * kv_num_heads;
+            let hidden = match symbolic::value(&query[2]) {
+                Some(hidden_size) if hidden_size % grouped_heads != 0 => {
+                    return Err(fail(
+                        "Packed query hidden size must be divisible by the grouped head count.",
+                    ));
+                }
+                Some(hidden_size) => symbolic::dim(hidden_size / grouped_heads * num_heads),
+                None => Dim::Unknown,
+            };
             ctx.set_shape(0, vec![query[0].clone(), query[1].clone(), hidden]);
             if let Some(v) = symbolic::value(&query[1]) {
                 kv_sequence_length = v;
@@ -258,7 +270,7 @@ fn group_query_attention_shape(
         && query.len() == 3
         && let Some(hidden) = symbolic::value(&query[2])
     {
-        let head_size = if ctx.has_input_shape(2) {
+        let head_size = if ctx.has_input(2) {
             hidden / num_heads
         } else {
             hidden / (num_heads + 2 * kv_num_heads)
@@ -400,12 +412,10 @@ pub(crate) fn embed_layer_normalization(ctx: Ctx<'_, '_, '_>) -> Res {
     let gamma = shape_or_empty(ctx, 5);
     if !matches(&gamma, 1) {
         return Err(fail(
-            "gamma should have 2 dimension, dimension size known, and same hidden size as word_embedding.",
+            "gamma should have 1 dimension, dimension size known, and same hidden size as word_embedding.",
         ));
     }
-    // The original checks the rank and the size of gamma here, and the value of beta's first dimension.
-    let beta = shape_or_empty(ctx, 6);
-    if gamma.len() != 1 || symbolic::value(&gamma[0]).is_none() || size(&at(&beta, 0)) != hidden {
+    if !matches(&shape_or_empty(ctx, 6), 1) {
         return Err(fail(
             "beta should have 1 dimension, dimension size known, and same hidden size as word_embedding.",
         ));
