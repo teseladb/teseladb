@@ -59,6 +59,34 @@ fn matmul_integer_to_float_test() {
     assert_eq!(count(&g, "Add"), 1);
 }
 
+/// The original's `MatMulIntegerToFloatFusionRejectsOverlappingPatterns`: the output of a first fused pattern is the
+/// scale of a second; only one of them is fused.
+#[test]
+fn matmul_integer_to_float_fusion_rejects_overlapping_patterns() {
+    let mut t = QdqBuilder::new(13, false);
+    let cast_to_float = |t: &mut QdqBuilder, input: &str, output: &str| {
+        let node = t.node("Cast", &[input], &[output]);
+        t.attribute(node, "to", AttrValue::Int(i64::from(DataType::F32.format_code())));
+    };
+    let [lhs_1, rhs_1, lhs_2, rhs_2] = [(); 4].map(|()| t.input(DataType::U8, &[2, 2]));
+    let scale_1 = t.input(DataType::F32, &[1]);
+    let scale_2 = t.input(DataType::F32, &[1]);
+    let [matmul_1_out, cast_1_out, scale_product_out, shared_mul_out, matmul_2_out, cast_2_out] =
+        [(); 6].map(|()| t.intermediate());
+    let output = t.output();
+    t.node("MatMulInteger", &[&lhs_1, &rhs_1], &[&matmul_1_out]);
+    cast_to_float(&mut t, &matmul_1_out, &cast_1_out);
+    t.node("Mul", &[&scale_1, &scale_2], &[&scale_product_out]);
+    t.node("Mul", &[&cast_1_out, &scale_product_out], &[&shared_mul_out]);
+    t.node("MatMulInteger", &[&lhs_2, &rhs_2], &[&matmul_2_out]);
+    cast_to_float(&mut t, &matmul_2_out, &cast_2_out);
+    t.node("Mul", &[&cast_2_out, &shared_mul_out], &[&output]);
+    let (mut g, mut w) = t.build();
+    run(&[&MatMulIntegerToFloatFusion], &mut g, &mut w);
+    assert_eq!(count_in(&g, CONTRIB, "MatMulIntegerToFloat"), 1);
+    assert_eq!((count(&g, "MatMulInteger"), count(&g, "Cast"), count(&g, "Mul")), (1, 1, 1));
+}
+
 /// The bias of 8 bits folded into the fusion whichever input of the Add it takes: `position` is the input the graph
 /// gives it before the optimizer runs.
 fn assert_int8_bias_fused(bytes: &'static [u8], position: usize) {
