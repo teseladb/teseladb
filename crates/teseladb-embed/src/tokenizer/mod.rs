@@ -17,17 +17,22 @@ use crate::weights::descriptor::TokenizerKind;
 pub const WORDPIECE_VERSION: u32 = 1;
 /// The version of this crate's Unigram tokenizer, under the same rule.
 pub const UNIGRAM_VERSION: u32 = 1;
-/// The tokenizers this crate runs, each algorithm with its version: what a node announces and an index pins. BPE is
-/// not among them: no model of level 1 uses it.
+/// The version of this crate's BPE tokenizer, under the same rule.
+pub const BPE_VERSION: u32 = 1;
+/// The tokenizers a node announces and an index pins, each algorithm with its version. BPE, which only graph models
+/// run, joins them when the node runs graph models (the server's list of tokenizers changes with it).
 pub const IMPLEMENTED: [(TokenizerKind, u32); 2] =
     [(TokenizerKind::WordPiece, WORDPIECE_VERSION), (TokenizerKind::Unigram, UNIGRAM_VERSION)];
 
 pub mod added;
+pub mod bpe;
+pub mod graph;
 pub mod graph_settings;
 pub mod grapheme;
 pub mod max_length;
 pub mod normalize;
 pub mod settings;
+pub mod split;
 pub mod stream;
 #[rustfmt::skip]
 pub mod tables;

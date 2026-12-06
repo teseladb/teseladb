@@ -11,6 +11,9 @@
 
 use std::fmt;
 
+use super::tables::CLASS_WHITE_SPACE;
+use super::unicode::class;
+
 /// Flag: the token is special (the original skips it when decoding; it matches the same way).
 pub const FLAG_SPECIAL: u8 = 1;
 /// Flag: the original matches the token in the normalized text.
@@ -21,8 +24,10 @@ pub const FLAG_SINGLE_WORD: u8 = 1 << 2;
 pub const FLAG_LSTRIP: u8 = 1 << 3;
 /// Flag: the original takes the spaces on the token's right with it.
 pub const FLAG_RSTRIP: u8 = 1 << 4;
-/// The flags this tokenizer follows.
-pub const SUPPORTED_FLAGS: u8 = FLAG_SPECIAL;
+/// The flags this tokenizer follows: a token that takes the white space on its left matches with the whole run of
+/// white space before it (Unicode's `White_Space`, as the original reads it), and one bound to word edges matches
+/// only without a letter or digit on either side.
+pub const SUPPORTED_FLAGS: u8 = FLAG_SPECIAL | FLAG_LSTRIP | FLAG_SINGLE_WORD;
 /// Bytes of a token's entry before its text: id, flags and length.
 const ENTRY_HEAD: usize = 9;
 
@@ -118,20 +123,28 @@ struct Encoded<'a> {
 }
 
 impl<'a> Iterator for Encoded<'a> {
-    type Item = (&'a [u8], u32);
+    type Item = (&'a [u8], u32, u8);
 
-    fn next(&mut self) -> Option<(&'a [u8], u32)> {
+    fn next(&mut self) -> Option<(&'a [u8], u32, u8)> {
         if self.left == 0 {
             return None;
         }
         let id = u32_at(self.rest, 0)?;
+        let flags = *self.rest.get(4)?;
         let len = usize::try_from(u32_at(self.rest, 5)?).ok()?;
         let end = ENTRY_HEAD.checked_add(len)?;
         let text = self.rest.get(ENTRY_HEAD..end)?;
         self.left -= 1;
         self.rest = &self.rest[end..];
-        Some((text, id))
+        Some((text, id, flags))
     }
+}
+
+/// The length in bytes of the run of white space at the start of `rest`.
+fn white_space_run(rest: &str) -> usize {
+    rest.char_indices()
+        .find(|&(_, c)| class(c) & CLASS_WHITE_SPACE == 0)
+        .map_or(rest.len(), |(i, _)| i)
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
@@ -191,7 +204,7 @@ impl<'a> AddedTokens<'a> {
 
     /// The length in bytes of the longest token; 0 without tokens.
     pub fn longest(&self) -> usize {
-        self.pieces().map(|(text, _)| text.len()).max().unwrap_or(0)
+        self.pieces().map(|(text, _, _)| text.len()).max().unwrap_or(0)
     }
 
     /// Whether there is no token.
@@ -205,27 +218,58 @@ impl<'a> AddedTokens<'a> {
     /// The tokens, in the order of the list.
     pub fn iter(&self) -> impl Iterator<Item = AddedToken<'a>> + use<'a> {
         // `from_bytes` checked every text, so none is dropped here.
-        self.pieces().filter_map(|(text, id)| {
+        self.pieces().filter_map(|(text, id, _)| {
             std::str::from_utf8(text).ok().map(|content| AddedToken { content, id })
         })
     }
 
-    /// The texts as bytes and the ids.
-    fn pieces(&self) -> impl Iterator<Item = (&'a [u8], u32)> + use<'a> {
+    /// The texts as bytes, the ids and the flags.
+    fn pieces(&self) -> impl Iterator<Item = (&'a [u8], u32, u8)> + use<'a> {
         let (slice, encoded) = match self.list {
             List::Slice(s) => (s, Encoded { left: 0, rest: &[] }),
             List::Encoded { count, entries } => (&[][..], Encoded { left: count, rest: entries }),
         };
-        slice.iter().map(|t| (t.content.as_bytes(), t.id)).chain(encoded)
+        slice.iter().map(|t| (t.content.as_bytes(), t.id, 0)).chain(encoded)
     }
 
-    /// The longest token that starts at byte `pos` of `text`: its length in bytes and its id.
+    /// Whether some token takes the white space on its left.
+    fn has_lstrip(&self) -> bool {
+        self.pieces().any(|(_, _, flags)| flags & FLAG_LSTRIP != 0)
+    }
+
+    /// The longest token that starts at byte `pos` of `text`, or that takes the white space on its left and follows
+    /// the run of white space that starts there: its length in bytes, the white space included, and its id.
     pub fn match_at(&self, text: &str, pos: usize) -> Option<(usize, u32)> {
         let rest = text.as_bytes().get(pos..)?;
-        let mut best: Option<(usize, u32)> = None;
-        for (content, id) in self.pieces() {
+        let mut best: Option<(usize, u32, u8)> = None;
+        for (content, id, flags) in self.pieces() {
             if rest.starts_with(content) && best.is_none_or(|b| content.len() > b.0) {
-                best = Some((content.len(), id));
+                best = Some((content.len(), id, flags));
+            }
+        }
+        if let Some((len, id, flags)) = best {
+            // A token bound to word edges is no match next to a letter or digit, as the original discards it.
+            let alone = |c: Option<char>| !c.is_some_and(char::is_alphanumeric);
+            let bound = flags & FLAG_SINGLE_WORD != 0;
+            let free =
+                alone(text[..pos].chars().next_back()) && alone(text[pos + len..].chars().next());
+            return (!bound || free).then_some((len, id));
+        }
+        if !self.has_lstrip() {
+            return None;
+        }
+        let mut best: Option<(usize, u32)> = None;
+        let space = text.get(pos..).map_or(0, white_space_run);
+        if space == 0 {
+            return None;
+        }
+        let after = &rest[space..];
+        for (content, id, flags) in self.pieces() {
+            if flags & FLAG_LSTRIP != 0
+                && after.starts_with(content)
+                && best.is_none_or(|b| space + content.len() > b.0)
+            {
+                best = Some((space + content.len(), id));
             }
         }
         best
@@ -238,8 +282,9 @@ impl<'a> AddedTokens<'a> {
         }
         let to = to.min(text.len());
         let bytes = text.as_bytes();
+        let lstrip = self.has_lstrip();
         (from..to).find(|&at| {
-            self.pieces().any(|(content, _)| content.first() == Some(&bytes[at]))
+            (lstrip || self.pieces().any(|(content, _, _)| content.first() == Some(&bytes[at])))
                 && text.is_char_boundary(at)
                 && self.match_at(text, at).is_some()
         })
@@ -327,7 +372,7 @@ mod tests {
 
     #[test]
     fn refuses_a_token_the_original_matches_another_way() {
-        for flag in [FLAG_NORMALIZED, FLAG_SINGLE_WORD, FLAG_LSTRIP, FLAG_RSTRIP, 1 << 5] {
+        for flag in [FLAG_NORMALIZED, FLAG_RSTRIP, 1 << 5] {
             let bytes = encode(&entries(FLAG_SPECIAL | flag));
             assert_eq!(
                 AddedTokens::from_bytes(&bytes).unwrap_err(),
@@ -335,5 +380,32 @@ mod tests {
             );
         }
         assert!(AddedTokens::from_bytes(&encode(&entries(0))).is_ok());
+    }
+
+    #[test]
+    fn a_token_that_strips_on_its_left_takes_the_white_space_before_it() {
+        let bytes = encode(&[
+            AddedTokenEntry { content: "<mask>", id: 7, flags: FLAG_SPECIAL | FLAG_LSTRIP },
+            AddedTokenEntry { content: "<s>", id: 0, flags: FLAG_SPECIAL },
+        ]);
+        let added = AddedTokens::from_bytes(&bytes).unwrap();
+        let text = "a \u{a0}\t<mask> <s>";
+        assert_eq!(added.match_at(text, 1), Some((2 + "\u{a0}".len() + "<mask>".len(), 7)));
+        assert_eq!(added.next_match(text, 0, text.len()), Some(1));
+        // A token without the flag keeps the space before it out.
+        let at = text.rfind(' ').unwrap();
+        assert_eq!(added.match_at(text, at), None);
+        assert_eq!(added.match_at(text, at + 1), Some((3, 0)));
+    }
+
+    #[test]
+    fn a_token_bound_to_word_edges_matches_only_between_non_words() {
+        let bytes = encode(&[AddedTokenEntry { content: "<r>", id: 5, flags: FLAG_SINGLE_WORD }]);
+        let added = AddedTokens::from_bytes(&bytes).unwrap();
+        assert_eq!(added.match_at("a <r> b", 2), Some((3, 5)));
+        assert_eq!(added.match_at("<r>", 0), Some((3, 5)));
+        assert_eq!(added.match_at("a<r> b", 1), None);
+        assert_eq!(added.match_at("a <r>b", 2), None);
+        assert_eq!(added.match_at("é<r>", "é".len()), None);
     }
 }
