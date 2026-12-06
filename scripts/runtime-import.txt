@@ -100,9 +100,11 @@ crates/teseladb-infer/src/optimize/basic/fusion/float_weight.rs
 crates/teseladb-infer/src/optimize/basic/fusion/gemm_sum.rs
 crates/teseladb-infer/src/optimize/basic/fusion/gemm_transpose.rs
 crates/teseladb-infer/src/optimize/basic/fusion/not_where.rs
+crates/teseladb-infer/src/optimize/basic/fusion/pad.rs
 crates/teseladb-infer/src/optimize/basic/fusion/relu_clip.rs
 crates/teseladb-infer/src/optimize/basic/fusion_tests.rs
 crates/teseladb-infer/src/optimize/basic/inline_if.rs
+crates/teseladb-infer/src/optimize/basic/pad_fusion_tests.rs
 crates/teseladb-infer/src/optimize/graph_edit.rs
 crates/teseladb-infer/src/optimize/node_unit.rs
 crates/teseladb-infer/src/optimize/rule.rs
