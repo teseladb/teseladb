@@ -688,6 +688,57 @@ fn quick_gelu_fusion_current_opset_test() {
     assert_eq!(count(&g, "Sigmoid"), 0);
 }
 
+/// The original's `BuildCpuErfGeluPattern<T>`: `x * (Erf(x / sqrt 2) + 1) * 0.5` of `dtype`.
+fn erf_gelu_of(dtype: DataType, opset: i64) -> (Graph, Vec<Weight<'static>>) {
+    let mut b = Builder::named("erf_gelu");
+    b.input("input", ty(dtype, &[1, 4]));
+    for (name, value) in [("sqrt_two", 1.414_209_961_891_174_3_f64), ("one", 1.0), ("half", 0.5)] {
+        let bytes = if dtype == DataType::F64 {
+            value.to_le_bytes().to_vec()
+        } else {
+            (value as f32).to_le_bytes().to_vec()
+        };
+        b.weight(name, dtype, &[], bytes);
+    }
+    b.node_in("", opset, "div", "Div", &["input", "sqrt_two"], &["div_out"]);
+    b.node_in("", opset, "erf", "Erf", &["div_out"], &["erf_out"]);
+    b.node_in("", opset, "add", "Add", &["erf_out", "one"], &["add_out"]);
+    b.node_in("", opset, "mul", "Mul", &["input", "add_out"], &["mul_out"]);
+    b.node_in("", opset, "final_mul", "Mul", &["mul_out", "half"], &["output"]);
+    b.output("output");
+    infer(b, opset)
+}
+
+/// The Gelu nodes of the original's domain and of the standard one, and the Div nodes.
+fn gelu_counts(g: &Graph) -> (usize, usize, usize) {
+    (count(g, &contrib("Gelu")), count(g, "Gelu"), count(g, "Div"))
+}
+
+// GeluFusionDtypeTest.CpuFloatContribGeluIsFused and CpuDoubleContribGeluIsNotFused (the executor has no half
+// precision element type, so CpuFloat16ContribGeluIsNotFused has no case here).
+#[test]
+fn gelu_fusion_dtype_cpu_contrib_gelu() {
+    let (mut g, mut w) = erf_gelu_of(DataType::F32, 17);
+    run_levels(&mut g, &mut w, &[&[&GeluFusion::new(Level::L2)]]);
+    assert_eq!(gelu_counts(&g), (1, 0, 0));
+    let (mut g, mut w) = erf_gelu_of(DataType::F64, 17);
+    run_levels(&mut g, &mut w, &[&[&GeluFusion::new(Level::L2)]]);
+    assert_eq!(gelu_counts(&g), (0, 0, 1));
+}
+
+/// The original's `UnassignedDoubleOnnxGeluIsFused` keeps a node of no provider yet eligible at level 1 for providers
+/// with more types. The port has one provider, the CPU, known at every level, whose standard Gelu takes single
+/// precision only: a double pattern stays.
+#[test]
+fn gelu_fusion_dtype_level_1_double_onnx_gelu_is_not_fused() {
+    let (mut g, mut w) = erf_gelu_of(DataType::F64, 20);
+    run_levels(&mut g, &mut w, &[&[&GeluFusion::new(Level::L1)]]);
+    assert_eq!(gelu_counts(&g), (0, 0, 1));
+    let (mut g, mut w) = erf_gelu_of(DataType::F32, 20);
+    run_levels(&mut g, &mut w, &[&[&GeluFusion::new(Level::L1)]]);
+    assert_eq!(gelu_counts(&g), (0, 1, 0));
+}
+
 /// The original's `BuildQuickGeluGraph<T>`: `x * Sigmoid(1.702 * x)` of `dtype`.
 fn quick_gelu_of(dtype: DataType) -> (Graph, Vec<Weight<'static>>) {
     let mut b = Builder::named("quick_gelu");
