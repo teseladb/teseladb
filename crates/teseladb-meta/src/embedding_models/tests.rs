@@ -220,6 +220,26 @@ fn a_custom_model_is_named_organization_slash_name() {
     assert_eq!(m.register(&entry(CUSTOM, ModelSource::Custom, STATIC), &live()), Ok(()));
 }
 
+/// 026 T303 (FR-091): a custom model enters with the licence whoever loads it declares, one of the list's or not, and
+/// not without one.
+#[test]
+fn a_custom_model_enters_with_its_declared_licence() {
+    let mut m = cluster();
+    let own = ModelEntry {
+        license: "LicenseRef-Acme".to_owned(),
+        ..entry(CUSTOM, ModelSource::Custom, GRAPH)
+    };
+    assert_eq!(m.register(&own, &live()), Ok(()));
+    let key = own.key();
+    assert_eq!(
+        m.get(&key).map(|e| (e.license.as_str(), e.source)),
+        Some(("LicenseRef-Acme", ModelSource::Custom))
+    );
+    let bare =
+        ModelEntry { license: String::new(), ..entry("acme/bare", ModelSource::Custom, STATIC) };
+    assert_eq!(m.register(&bare, &live()), Err(ModelError::InvalidEntry));
+}
+
 #[test]
 fn a_level_three_model_does_not_enter_by_registration() {
     let mut m = cluster();

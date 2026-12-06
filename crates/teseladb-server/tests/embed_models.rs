@@ -81,6 +81,10 @@ fn main() {
                 "a_model_is_ready_once_every_node_has_its_whole_copy",
                 a_model_is_ready_once_every_node_has_its_whole_copy,
             ),
+            (
+                "a_custom_model_enters_with_its_declared_licence_and_the_limits",
+                a_custom_model_enters_with_its_declared_licence_and_the_limits,
+            ),
         ],
         &[
             ("one", |a| node(a, listed_inference(MEMORY))),
@@ -226,6 +230,12 @@ fn wordpiece_settings() -> TokenizerSettings<'static> {
 /// A model file of the executor `graph`, which a node without it cannot run.
 #[cfg(target_os = "linux")]
 fn graph_file(name: &str) -> Vec<u8> {
+    graph_file_with(name, 256)
+}
+
+/// [`graph_file`] whose descriptor gives `max_tokens`.
+#[cfg(target_os = "linux")]
+fn graph_file_with(name: &str, max_tokens: u32) -> Vec<u8> {
     let descriptor = Descriptor {
         name,
         version: 1,
@@ -250,7 +260,7 @@ fn graph_file(name: &str) -> Vec<u8> {
         matryoshka_dimensions: vec![],
         tokenizer: TokenizerKind::WordPiece,
         tokenizer_version: 1,
-        max_tokens: 256,
+        max_tokens,
         pooling: Pooling::Mean,
         normalize: true,
         query_prefix: "",
@@ -331,15 +341,15 @@ fn builtin() -> ModelEntry {
     }
 }
 
-/// The memory a model file declares: its length with `static`, its descriptor's `memoryBytes` with `graph`.
+/// The memory a model file declares: its length with `static`, its descriptor's `memoryBytes` with `graph`, and its
+/// length for a file the reader refuses, which the node refuses at its last portion.
 #[cfg(target_os = "linux")]
 fn declared_memory(file: &[u8]) -> u64 {
-    let parsed = teseladb_embed::weights::model_file::ModelFile::parse(file).unwrap();
-    match parsed.descriptor().parameter(executor::PARAM_MEMORY_BYTES).and_then(ParamValue::as_uint)
-    {
-        Some(m) => m,
-        None => file.len() as u64,
-    }
+    let parsed = teseladb_embed::weights::model_file::ModelFile::parse(file).ok();
+    let declared = parsed.as_ref().and_then(|p| {
+        p.descriptor().parameter(executor::PARAM_MEMORY_BYTES).and_then(ParamValue::as_uint)
+    });
+    declared.unwrap_or(file.len() as u64)
 }
 
 /// The portion of `file` at `offset`, with what the first one carries.
@@ -536,8 +546,8 @@ fn a_model_goes_by_portions_resumes_and_is_checked_whole() {
     // A portion after the end changes nothing either.
     r = c.run(MODELS_DB, portion(LISTED, &file, sha(&file), 0, PORTION));
     assert_eq!(int(&r, "nextOffset"), file.len() as i64, "{r:?}");
-    // A model of the user's: a name taken by another file is refused, a licence the list does not take is refused at
-    // the end, and a file whose SHA-256 is not the declared one too.
+    // A model of the user's: a name taken by another file is refused, a file without a licence is refused at the end
+    // (FR-091: the licence is the one whoever loads it declares), and a file whose SHA-256 is not the declared one too.
     let own = static_file("acme/one", "MIT", 1);
     assert!(common::ok(&load(&mut c, "acme/one", &own)));
     let taken = static_file("acme/one", "MIT", 2);
@@ -546,7 +556,7 @@ fn a_model_goes_by_portions_resumes_and_is_checked_whole() {
         EMBEDDING_MODEL_REJECTED,
         "name",
     );
-    let closed = static_file("acme/closed", "Proprietary", 3);
+    let closed = static_file("acme/closed", "", 3);
     refused(&load(&mut c, "acme/closed", &closed), EMBEDDING_MODEL_REJECTED, "licen");
     let wrong = static_file("acme/wrong", "MIT", 4);
     refused(
@@ -638,6 +648,49 @@ fn a_static_model_with_a_tokenizer_the_node_does_not_run_is_refused() {
     let file = static_file_with("acme/own", "MIT", 9, (TokenizerKind::WordPiece, 1));
     assert!(common::ok(&load(&mut c, "acme/own", &file)));
     one.stop();
+}
+
+/// 026 T303 (FR-014, FR-091): a model of the user's own enters the catalog as `custom`, with a name outside the prefix
+/// `teseladb/` and the licence whoever loads it declares, kept with its SHA-256; a name of the prefix outside the
+/// closed list and a file over the limits of `contracts/encoder.md` are refused. Its indexes pin its SHA-256 and the
+/// backup keeps it as any other model's (`embed_backup.rs`, whose model is one of the user's).
+#[cfg(target_os = "linux")]
+fn a_custom_model_enters_with_its_declared_licence_and_the_limits() {
+    let n = start_self("one", &[], None, &[]);
+    assert!(n.wait_ready(common::READY));
+    let mut c = Client::new(&n);
+    let own = static_file("acme/licensed", "LicenseRef-Acme", 11);
+    let r = load(&mut c, "acme/licensed", &own);
+    assert!(common::ok(&r), "{r:?}");
+    settle("acme/licensed READY", || {
+        model(&mut c, "acme/licensed")
+            .is_some_and(|m| m.get("state") == Some(&Value::from("READY")))
+    });
+    let m = model(&mut c, "acme/licensed").unwrap();
+    assert_eq!(text(&m, "source"), "custom");
+    assert_eq!(text(&m, "license"), "LicenseRef-Acme");
+    assert_eq!(text(&m, "sha256"), hex(&sha(&own)));
+    // Without a licence.
+    let bare = static_file("acme/unlicensed", "", 12);
+    refused(&load(&mut c, "acme/unlicensed", &bare), EMBEDDING_MODEL_REJECTED, "licen");
+    assert!(model(&mut c, "acme/unlicensed").is_none());
+    // A name of the prefix that is no row of the closed list.
+    let reserved = static_file("teseladb/mine", "MIT", 13);
+    refused(&load(&mut c, "teseladb/mine", &reserved), EMBEDDING_MODEL_REJECTED, "closed list");
+    // Longer than the 8,192 tokens of a model of level 2: the writer refuses such a file, so the length of one it wrote
+    // is changed in its descriptor and its closing SHA-256 made again.
+    let mut long = graph_file_with("acme/long", executor::GRAPH_MAX_TOKENS - 1);
+    let was = (executor::GRAPH_MAX_TOKENS - 1).to_le_bytes();
+    let found: Vec<usize> =
+        long.windows(4).enumerate().filter(|(_, w)| *w == was).map(|(i, _)| i).collect();
+    assert_eq!(found.len(), 1, "the length is written once");
+    long[found[0]..found[0] + 4].copy_from_slice(&(executor::GRAPH_MAX_TOKENS + 1).to_le_bytes());
+    let body = long.len() - 32;
+    let digest = teseladb_hash::sha256(&long[..body]);
+    long[body..].copy_from_slice(&digest);
+    refused(&load(&mut c, "acme/long", &long), EMBEDDING_MODEL_REJECTED, "8193 tokens");
+    assert!(model(&mut c, "acme/long").is_none());
+    n.stop();
 }
 
 #[cfg(target_os = "linux")]
