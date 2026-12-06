@@ -15,6 +15,7 @@ mod matmul_fusion;
 mod propagation;
 mod quant_fusion;
 mod s8_to_u8;
+mod selectors;
 mod weight_bias;
 mod where_dummy_dq;
 

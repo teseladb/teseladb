@@ -21,6 +21,9 @@ mod integer_matmul;
 mod propagation;
 mod quant_fusion;
 mod s8_to_u8;
+mod selector_kinds;
+mod selector_manager;
+mod selectors;
 mod util;
 mod weight_bias;
 mod where_dummy_dq;
@@ -35,5 +38,19 @@ pub use integer_matmul::{DynamicQuantizeMatMulFusion, MatMulIntegerToFloatFusion
 pub use propagation::QdqPropagationTransformer;
 pub use quant_fusion::{ClipQuantFusion, ReluQuantFusion};
 pub use s8_to_u8::QdqS8ToU8Transformer;
+pub use selector_kinds::{
+    BatchNormalizationNodeGroupSelector, ClipNodeGroupSelector, CumSumNodeGroupSelector,
+    EinsumNodeGroupSelector, InstanceAndLayerNormalizationNodeGroupSelector,
+    LogicalComparisonNodeGroupSelector, PadNodeGroupSelector, ReciprocalNodeGroupSelector,
+    RmsNormalizationNodeGroupSelector, ScatterElementsNodeGroupSelector, TopKNodeGroupSelector,
+};
+pub use selector_manager::{SelectorManager, all_node_units};
+pub use selectors::{
+    BaseSelector, BinaryNodeGroupSelector, BuilderUpdate, ConvNodeGroupSelector,
+    DropDqNodeGroupSelector, DropQdqNodeGroupSelector, GemmNodeGroupSelector,
+    MatMulNodeGroupSelector, NodeGroupSelector, Selection, SplitNodeGroupSelector,
+    UnaryNodeGroupSelector, VariadicNodeGroupSelector, WhereNodeGroupSelector, get_qdq_selection,
+    is_clip_made_redundant_by_q,
+};
 pub use weight_bias::WeightBiasQuantization;
 pub use where_dummy_dq::WhereDummyDq;
