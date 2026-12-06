@@ -70,6 +70,17 @@ fn vectors(n: usize, dims: usize, seed: u64) -> Vec<Option<Vec<f32>>> {
 
 const ID: [u8; 12] = [4; 12];
 
+/// The nodes of the graph of [`a_graph_written_to_the_store_searches_like_the_graph_in_memory`].
+const NODES: usize = 6_000;
+/// The candidates its searches ask for.
+const CANDIDATES: usize = 20;
+
+/// The most nodes a walk without a filter reads: level 0 keeps `numCandidates` times the oversampling of the
+/// quantization, and each of those reads at most the neighbours a node keeps there, twice `DEFAULT_M`.
+fn most_read(rerank: Rerank) -> usize {
+    CANDIDATES * rerank.oversampling.max(1) * 2 * DEFAULT_M
+}
+
 #[test]
 fn a_graph_written_to_the_store_searches_like_the_graph_in_memory() {
     let store = Files::default();
@@ -78,9 +89,12 @@ fn a_graph_written_to_the_store_searches_like_the_graph_in_memory() {
     {
         let graph = graph as u32;
         let g =
-            Hnsw::build(16, Similarity::Euclidean, quantization, DEFAULT_M, vectors(3_000, 16, 61));
+            Hnsw::build(16, Similarity::Euclidean, quantization, DEFAULT_M, vectors(NODES, 16, 61));
         put_graph(&store, &ID, graph, &g).expect("written");
         let rerank = Rerank::defaults(quantization);
+        // The bound is below the whole graph: a walk that reads every node fails it.
+        let most = most_read(rerank);
+        assert!(most < NODES, "{quantization:?}: {most}");
         for q in vectors(10, 16, 62).iter().flatten() {
             for (walk, keep, all) in [
                 (FilterWalk::Prefilter, (|_| true) as fn(u32) -> bool, true),
@@ -90,12 +104,15 @@ fn a_graph_written_to_the_store_searches_like_the_graph_in_memory() {
                 // Opened again for each search: the table and the header, then the nodes the walk reaches.
                 let file = graph_file(&store, &ID, graph).expect("its table");
                 let stored = open_graph(&file).expect("its header");
-                let got = stored.candidates_walk(q, 20, keep, (rerank, walk)).expect("searched");
-                assert_eq!(got, g.candidates_walk(q, 20, keep, (rerank, walk)), "{quantization:?}");
-                // The quantized graphs keep eight times the candidates on level 0, 160 here: they reach more nodes.
-                let most =
-                    if quantization == Quantization::None { 3_000 / 2 } else { 3_000 * 2 / 3 };
-                assert!(!all || file.reads() < most, "{} records read", file.reads());
+                let got =
+                    stored.candidates_walk(q, CANDIDATES, keep, (rerank, walk)).expect("searched");
+                let want = g.candidates_walk(q, CANDIDATES, keep, (rerank, walk));
+                assert_eq!(got, want, "{quantization:?}");
+                let read = stored.nodes_read();
+                assert!(
+                    !all || read <= most,
+                    "{quantization:?}: {read} nodes read, at most {most}"
+                );
                 assert_eq!(file.reads(), stored.nodes_read() + 1, "the header and each node once");
             }
         }

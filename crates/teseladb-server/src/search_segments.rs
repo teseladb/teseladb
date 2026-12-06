@@ -565,17 +565,25 @@ mod tests {
     /// reading only the nodes its walk reaches.
     #[test]
     fn a_graph_in_the_segment_directory_searches_like_the_graph_in_memory() {
-        use teseladb_search::segment::hnsw::{DEFAULT_M, Hnsw};
+        use teseladb_search::segment::hnsw::{DEFAULT_M, Hnsw, Rerank};
         use teseladb_search::vector::{Quantization, Similarity};
         use teseladb_wire::commands::search_graphs::{graph_file, open_graph, put_graph};
+        const NODES: usize = 6_000;
+        const CANDIDATES: usize = 20;
         let data = scratch("graph-search");
         open(&data, &mut SearchIndexes::default()).expect("open");
         let store = SegmentDir::at(data.join(DIRECTORY));
-        let vectors: Vec<Option<Vec<f32>>> = (0..2_000u32)
-            .map(|i| {
-                Some((0..8u32).map(|d| ((i * 31 + d * 17) % 97) as f32 / 97.0 - 0.5).collect())
-            })
-            .collect();
+        // Pseudo-random components in [-0.5, 0.5) (SplitMix64).
+        let mut s = 0u64;
+        let mut next = move || {
+            s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let vectors: Vec<Option<Vec<f32>>> =
+            (0..NODES).map(|_| Some((0..8).map(|_| next()).collect())).collect();
         for (graph, q) in [Quantization::None, Quantization::Binary].into_iter().enumerate() {
             let g = Hnsw::build(8, Similarity::Euclidean, q, DEFAULT_M, vectors.clone());
             put_graph(&store, &[9u8; 12], graph as u32, &g).expect("written");
@@ -583,11 +591,14 @@ mod tests {
             let file = graph_file(&store, &[9u8; 12], graph as u32).expect("its table");
             let stored = open_graph(&file).expect("its header");
             let query = [0.1, -0.2, 0.3, 0.0, 0.25, -0.4, 0.05, 0.2];
-            let got = stored.search(&query, 20, 10, |_| true).expect("searched");
-            assert_eq!(got, g.search(&query, 20, 10, |_| true), "{q:?}");
-            // The binary graph keeps eight times the candidates on level 0: it reaches more nodes.
-            let most = if q == Quantization::None { 1_000 } else { 1_400 };
-            assert!(stored.nodes_read() < most, "{} nodes read", stored.nodes_read());
+            let got = stored.search(&query, CANDIDATES, 10, |_| true).expect("searched");
+            assert_eq!(got, g.search(&query, CANDIDATES, 10, |_| true), "{q:?}");
+            // Level 0 keeps the candidates times the oversampling of the quantization, and each reads at most the
+            // neighbours a node keeps there, twice DEFAULT_M; the bound is below the whole graph.
+            let most = CANDIDATES * Rerank::defaults(q).oversampling.max(1) * 2 * DEFAULT_M;
+            assert!(most < NODES, "{q:?}: {most}");
+            let read = stored.nodes_read();
+            assert!(read <= most, "{q:?}: {read} nodes read, at most {most}");
         }
         std::fs::remove_dir_all(&data).unwrap();
     }
