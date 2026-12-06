@@ -37,19 +37,29 @@ pub struct TransposeOptimizer {
     /// Whether it runs on the nodes the CPU runs, with the handlers and cost check of the CPU; the original's
     /// instance of level 1 runs before nodes are assigned and has them off.
     pub cpu: bool,
+    /// The version of the standard domain the model imports, which the original reads from the model
+    /// (`ApiGraph::Opset("")`): a graph of contributed nodes alone still has it. `None` takes the highest version of
+    /// the graph's standard nodes.
+    pub opset: Option<i64>,
 }
 
 impl TransposeOptimizer {
     /// The transformer of the run before nodes are assigned to a device.
     #[must_use]
     pub fn basic() -> TransposeOptimizer {
-        TransposeOptimizer { cpu: false }
+        TransposeOptimizer { cpu: false, opset: None }
     }
 
     /// The transformer of the run on the nodes of the CPU.
     #[must_use]
     pub fn for_cpu() -> TransposeOptimizer {
-        TransposeOptimizer { cpu: true }
+        TransposeOptimizer { cpu: true, opset: None }
+    }
+
+    /// The same transformer for a model that imports version `opset` of the standard domain.
+    #[must_use]
+    pub fn with_opset(self, opset: Option<i64>) -> TransposeOptimizer {
+        TransposeOptimizer { opset, ..self }
     }
 }
 
@@ -82,7 +92,7 @@ impl GraphTransformer for TransposeOptimizer {
         level: usize,
     ) -> Result<bool, OptimizeError> {
         let mut modified = false;
-        if let Some(opset) = standard_opset(graph) {
+        if let Some(opset) = self.opset.or_else(|| standard_opset(graph)) {
             modified = optimize::optimize(api::Api::new(graph, weights, opset), opset, self.cpu);
         }
         for node in graph.topological_order() {

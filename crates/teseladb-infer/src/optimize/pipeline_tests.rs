@@ -341,6 +341,43 @@ fn a_second_pass_changes_nothing() {
     assert_eq!(once.weights, twice.weights);
 }
 
+/// Q, DQ, Q and DQ of the contributed domain alone, of the same scale and zero point, the first Q's output a graph
+/// output: a graph with no standard node.
+fn contributed_double_qdq() -> Builder {
+    const CONTRIB: &str = teseladb_names::ONNX_DOMAIN_CONTRIB;
+    let mut b = Builder::named("contributed-double-qdq");
+    b.input("x", ty(DataType::F32, &[2, 3]));
+    b.f32_weight("scale", &[], &[0.003]);
+    b.u8_weight("zp", 127);
+    let names = ["q0", "dq1", "q2", "dq3"];
+    let mut input = "x";
+    for (i, name) in names.iter().enumerate() {
+        let op = if i % 2 == 0 { "QuantizeLinear" } else { "DequantizeLinear" };
+        b.node_in(CONTRIB, 1, name, op, &[input, "scale", "zp"], &[name]);
+        let dtype = if i % 2 == 0 { DataType::U8 } else { DataType::F32 };
+        b.typed(name, ty(dtype, &[2, 3]));
+        input = name;
+    }
+    b.output("q0");
+    b.output("dq3");
+    b
+}
+
+// The transpose optimizer reads the standard opset the model imports, as the original's `ApiGraph::Opset("")`: in a
+// graph of contributed nodes alone it still removes the DQ and Q pair in the middle (QDQTransformerTests.
+// DoubleQDQ_Without_Last_Node_Being_Output with the contributed nodes).
+#[test]
+fn the_transpose_optimizer_reads_the_standard_opset_of_the_model() {
+    let kernels = registry();
+    let mut b = contributed_double_qdq();
+    let options = PipelineOptions { standard_opset: Some(12), ..PipelineOptions::default() };
+    let manager = manager(&options, &kernels).expect("the pipeline");
+    manager
+        .apply_transformers(TransformerLevel::Level1, &mut b.graph, &mut b.weights)
+        .expect("level 1");
+    assert_eq!((count(&b, "QuantizeLinear"), count(&b, "DequantizeLinear")), (1, 1));
+}
+
 #[test]
 fn no_transformer_depends_on_the_cpu() {
     let kernels = registry();

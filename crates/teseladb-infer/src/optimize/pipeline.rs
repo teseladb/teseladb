@@ -95,6 +95,10 @@ pub struct PipelineOptions {
     pub enable_quant_qdq_cleanup: bool,
     /// The rules and transformers to leave out, by name.
     pub disabled: BTreeSet<String>,
+    /// The version of the standard domain the model imports, which the transpose optimizer reads as the original
+    /// does; `None` takes the highest version of the graph's standard nodes, which a graph of contributed nodes alone
+    /// has not.
+    pub standard_opset: Option<i64>,
 }
 
 /// The name of the transformer of the rules of a level, as the original's `GenerateRuleBasedTransformerName`.
@@ -212,7 +216,7 @@ fn level1<'k>(
         list.push(Box::new(EnsureUniqueDqForNodeUnit));
         list.push(Box::new(WhereDummyDq));
     }
-    list.push(Box::new(TransposeOptimizer::basic()));
+    list.push(Box::new(TransposeOptimizer::basic().with_opset(options.standard_opset)));
     list
 }
 
@@ -225,7 +229,7 @@ fn level2<'k>(options: &PipelineOptions) -> Vec<Box<dyn GraphTransformer + 'k>> 
     ) {
         list.push(Box::new(rules));
     }
-    list.push(Box::new(TransposeOptimizer::for_cpu()));
+    list.push(Box::new(TransposeOptimizer::for_cpu().with_opset(options.standard_opset)));
     if !options.disable_quant_qdq {
         list.push(Box::new(QdqSelectorActionTransformer::new(QDQ_IS_INT8_ALLOWED)));
     }
