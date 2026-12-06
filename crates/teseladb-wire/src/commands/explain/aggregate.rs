@@ -402,8 +402,17 @@ pub(super) fn aggregate<B: Backend + ?Sized>(
                     _ => {}
                 }
                 next += span;
+                // What a `$rerank` scored in the run up to it (026 FR-086); nothing is scored without the run.
+                let reranked = rerank_model(&d);
+                if reranked.is_some() {
+                    let _ = super::super::rerank::take();
+                }
                 let (n, spilled) = through_counted(ctx, ns, &upto, allow_disk_use)?;
                 d = with_counters(d, n, spilled.minus(before_spilled));
+                if let Some(model) = reranked {
+                    let shown = super::super::rerank::take().explained(&model);
+                    d.push(teseladb_names::RERANK_EXPLAIN, shown);
+                }
                 before_spilled = spilled;
                 extend(&mut d, &more);
             }
@@ -422,6 +431,17 @@ pub(super) fn aggregate<B: Backend + ?Sized>(
     out.push("command", command);
     out.push("ok", 1.0);
     Ok(out)
+}
+
+/// The model of stage `d` when it is a `$rerank`.
+fn rerank_model(d: &Document) -> Option<String> {
+    match d.get(teseladb_names::STAGE_RERANK) {
+        Some(Value::Document(spec)) => match spec.get("model") {
+            Some(Value::String(m)) => Some(m.clone()),
+            _ => Some(String::new()),
+        },
+        _ => None,
+    }
 }
 
 /// The `_id` a pipeline reads by the reference server's express path: its leading filter is that

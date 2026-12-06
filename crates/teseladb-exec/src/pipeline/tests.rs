@@ -371,8 +371,8 @@ fn only_the_first_documents_with_text_are_scored() {
         docs(&[Some("pear"), None, Some("red apple"), Some("red apple red"), Some("apple")]);
     let (out, metas) = run(&p, input, &env).expect("runs");
     assert_eq!(ids(&out), vec![2, 0, 1, 3, 4]);
-    assert!(metas[2].get(meta::SCORE).is_none());
-    assert!(metas[4].get(meta::SCORE).is_none());
+    assert!(!metas[2].contains_key(meta::SCORE));
+    assert!(!metas[4].contains_key(meta::SCORE));
     assert_eq!(env.asked.borrow()[0].2, vec!["pear", "red apple"]);
 }
 

@@ -94,6 +94,7 @@ pub mod query_stats;
 pub mod range_stats;
 pub mod registry;
 pub mod replset;
+pub(crate) mod rerank;
 pub mod reshard;
 pub mod roles;
 pub mod router_info;

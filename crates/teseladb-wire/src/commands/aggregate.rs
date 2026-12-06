@@ -60,6 +60,9 @@ struct WireEnv<'a, B: Backend + ?Sized> {
     searched: RefCell<Vec<Planned>>,
     /// The node's temporary store and the memory of a stage (010 FR-010, D-105).
     spill: super::Spill,
+    /// The rerank models checked against the tenant's catalog in this run (026 FR-086): the catalog is read once
+    /// per model, not once per batch.
+    reranked: RefCell<Vec<String>>,
 }
 
 /// A search stage's query run while the pipeline was planned: the stage, its specification, the
@@ -471,6 +474,26 @@ impl<B: Backend + ?Sized> Env for WireEnv<'_, B> {
         self.allow_disk_use
     }
 
+    fn rerank(
+        &self,
+        ask: &teseladb_exec::pipeline::rerank::RerankAsk<'_>,
+    ) -> Result<Vec<f64>, MqlError> {
+        let mut backend = self.backend.borrow_mut();
+        let tenant = backend.tenant();
+        if !self.reranked.borrow().iter().any(|m| m == ask.model) {
+            let catalog = backend.embed_catalog(tenant).map_err(to_mql)?;
+            super::rerank::check_model(&catalog, ask.model).map_err(to_mql)?;
+            self.reranked.borrow_mut().push(ask.model.to_owned());
+        }
+        // The node's clock: a logic crate reads none of its own.
+        let began = backend.now_micros();
+        let scores = backend.rerank(tenant, ask).map_err(to_mql)?;
+        let micros = backend.now_micros().saturating_sub(began);
+        teseladb_stages::record(teseladb_stages::Stage::Rerank, micros.saturating_mul(1_000));
+        super::rerank::note(ask.model, ask.texts.len(), std::time::Duration::from_micros(micros));
+        Ok(scores)
+    }
+
     fn stage_memory_limit(&self) -> usize {
         self.spill.stage_limit()
     }
@@ -812,6 +835,7 @@ fn read_through_on<B: Backend + ?Sized>(
         allow_disk_use,
         node: shared.map(|sh| (sh, base.clone())),
         searched: RefCell::new(Vec::new()),
+        reranked: RefCell::new(Vec::new()),
         spill,
     };
     let sbe = pipeline.runs_in_sbe();
@@ -840,6 +864,7 @@ pub(crate) fn run_stages<B: Backend + ?Sized>(
         allow_disk_use: true,
         node: None,
         searched: RefCell::new(Vec::new()),
+        reranked: RefCell::new(Vec::new()),
         spill: super::Spill::default(),
     };
     pipeline.run(docs, &env).map_err(from_mql)
@@ -1151,6 +1176,7 @@ pub(crate) fn aggregate_from<B: Backend + ?Sized>(
         allow_disk_use: a.allow_disk_use,
         node: Some((ctx.shared, ns.clone())),
         searched: RefCell::new(Vec::new()),
+        reranked: RefCell::new(Vec::new()),
         spill: super::lock(ctx.shared).spill.clone(),
     };
     let executor = |mut err: CommandError| {

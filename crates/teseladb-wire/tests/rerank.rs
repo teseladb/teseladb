@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::Mem;
+use common::{Mem, doc, field};
 use teseladb_bson::{Document, RawDoc, Value, extjson};
 use teseladb_search::definition::{ModelKind, ModelLevel, ModelState};
 use teseladb_wire::commands::search_indexes::CatalogModel;
@@ -114,8 +114,10 @@ fn rerank_answers_as_the_contract() {
 #[test]
 fn the_node_is_asked_for_the_tenant_the_model_the_query_and_the_texts() {
     let mut m = node(true);
-    let r = run(&mut m, &pipeline(&format!("[{}]", rerank(10))));
-    assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
+    let r = run(&mut m, &pipeline(&format!(r#"[{{"$sort":{{"_id":1}}}},{}]"#, rerank(10))));
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    let first = doc(&[("_id", Value::Int32(2)), ("t", Value::from("red apple pie"))]);
+    assert_eq!(field(&r, "cursor.firstBatch.0"), &Value::Document(first), "{r:?}");
     let texts: Vec<String> = ["green pear", "red apple pie", "a red car", "apple"]
         .iter()
         .map(|t| (*t).to_owned())
