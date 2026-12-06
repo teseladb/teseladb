@@ -1,26 +1,11 @@
 // Origin: 78502c3bf3707d5bed7054aed3c38fa2382821d04ebbde41d18a2af2e1f1dc37
 //! The original's tests of `MatMulIntegerToFloatFusion` and `DynamicQuantizeMatMulFusion`, on its graphs of
-//! `test/testdata/transform/fusion`. Its cases of a bias of 8 bits read graphs the pinned copy does not have, and its
-//! cases of half precision and of large tensors run only on another execution provider.
+//! `test/testdata/transform/fusion` and `test/testdata`. Its cases of half precision and of large tensors run only on
+//! another execution provider.
 
-use super::{CONTRIB, count, count_in, run};
-use crate::model::load;
-use crate::model::{Graph, Weight};
-use crate::onnx::{Limits, NoExternalFiles};
+use super::{CONTRIB, count, count_in, graph_file, load_graph, run};
+use crate::model::Graph;
 use crate::optimize::qdq::{DynamicQuantizeMatMulFusion, MatMulIntegerToFloatFusion};
-use crate::shape::infer_model;
-
-macro_rules! graph_file {
-    ($name:literal) => {
-        include_bytes!(concat!("../testdata/", $name, ".onnx"))
-    };
-}
-
-fn load_graph(bytes: &'static [u8]) -> (Graph, Vec<Weight<'static>>) {
-    let loaded = load(bytes, &Limits::default(), &NoExternalFiles).expect("the model loads");
-    let model = infer_model(&loaded.model, &loaded.weights).expect("the types are inferred");
-    (model.graph, loaded.weights)
-}
 
 /// Both fusions, as the original registers them at level 2.
 fn fuse(bytes: &'static [u8]) -> Graph {
@@ -69,4 +54,29 @@ fn matmul_integer_to_float_test() {
     assert_eq!(count(&g, "Mul"), 0);
     assert_eq!(count_in(&g, CONTRIB, "MatMulIntegerToFloat"), 3);
     assert_eq!(count(&g, "Add"), 1);
+}
+
+/// The bias of 8 bits folded into the fusion whichever input of the Add it takes: `position` is the input the graph
+/// gives it before the optimizer runs.
+fn assert_int8_bias_fused(bytes: &'static [u8], position: usize) {
+    let (mut g, mut w) = load_graph(bytes);
+    let add = g.nodes.iter().find(|n| n.op_type == "Add").expect("Expected Add node not found.");
+    assert_eq!(add.inputs.len(), 2);
+    assert_eq!(add.inputs[position], g.value_id("bias"), "Expected bias in input {position}.");
+    run(&[&MatMulIntegerToFloatFusion], &mut g, &mut w);
+    assert_eq!(count(&g, "MatMulInteger"), 0);
+    assert_eq!(count(&g, "Cast"), 0);
+    assert_eq!(count(&g, "Mul"), 0);
+    assert_eq!(count_in(&g, CONTRIB, "MatMulIntegerToFloat"), 1);
+    assert_eq!(count(&g, "Add"), 0);
+}
+
+#[test]
+fn matmul_integer_to_float_fusion_int8_bias_input0() {
+    assert_int8_bias_fused(graph_file!("matmul_integer_to_float_int8_bias_initializer_index1"), 1);
+}
+
+#[test]
+fn matmul_integer_to_float_fusion_int8_bias_input1() {
+    assert_int8_bias_fused(graph_file!("matmul_integer_to_float_int8_bias_initializer_index0"), 0);
 }

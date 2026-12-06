@@ -199,6 +199,48 @@ impl QdqBuilder {
     }
 }
 
+/// The bytes of a graph file of `qdq/testdata`.
+macro_rules! graph_file {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/optimize/qdq/testdata/",
+            $name,
+            ".onnx"
+        ))
+    };
+}
+pub(super) use graph_file;
+
+/// A graph file of the original loaded with its types inferred, and its weights.
+pub(super) fn load_graph(bytes: &'static [u8]) -> (Graph, Vec<Weight<'static>>) {
+    let loaded =
+        crate::model::load(bytes, &crate::onnx::Limits::default(), &crate::onnx::NoExternalFiles)
+            .expect("the model loads");
+    let model = infer_model(&loaded.model, &loaded.weights).expect("the types are inferred");
+    (model.graph, loaded.weights)
+}
+
+/// A graph file whose opsets import domains out of the port (FR-090) that no node of the file uses: the load refuses
+/// the file and the case runs on the file without those opsets. The checks of the load still refuse a node of one.
+pub(super) fn load_graph_without_unused_opsets(
+    bytes: &'static [u8],
+) -> (Graph, Vec<Weight<'static>>) {
+    let limits = crate::onnx::Limits::default();
+    let refused = crate::model::load(bytes, &limits, &crate::onnx::NoExternalFiles);
+    assert!(refused.is_err(), "the load refuses the opsets out of the port");
+    let mut model = crate::onnx::proto::parse_model(bytes, &limits, &crate::onnx::NoExternalFiles)
+        .expect("the file parses");
+    model.opset_import.retain(|o| {
+        let domain = crate::onnx::normalize_domain(o.domain);
+        domain == STANDARD || teseladb_names::ONNX_DOMAINS.contains(&domain)
+    });
+    crate::onnx::check_model(&model).expect("the file without those opsets passes its checks");
+    let loaded = crate::model::from_onnx(model).expect("the model loads");
+    let model = infer_model(&loaded.model, &loaded.weights).expect("the types are inferred");
+    (model.graph, loaded.weights)
+}
+
 /// How many nodes of an operator of a domain the graph has, those of its subgraphs included.
 pub(super) fn count_in(graph: &Graph, domain: &str, op: &str) -> usize {
     let domain = crate::onnx::normalize_domain(domain);

@@ -1,7 +1,10 @@
 // Origin: c891fc166580edfd484ef5eae70716b1a3f5cfa0ec9e0ffdb8f797bf16cd7bf4
 //! The original's tests of `EnsureUniqueDQForNodeUnit`.
 
-use super::{CONTRIB, Options, QdqBuilder, STANDARD, count_in, level1, run};
+use super::{
+    CONTRIB, Options, QdqBuilder, STANDARD, count, count_in, graph_file, level1, load_graph,
+    load_graph_without_unused_opsets, run,
+};
 use crate::model::{AttrValue, Graph, Node, Value};
 use crate::optimize::node_unit::DQ_OP_NAME;
 use crate::optimize::qdq::EnsureUniqueDqForNodeUnit;
@@ -144,4 +147,47 @@ fn dq_shared_among_node_inputs_with_subgraph_consumer() {
 #[test]
 fn dq_shared_among_node_inputs_with_subgraph_consumer_and_graph_output() {
     run_test(config(2, 5, true, true), 11);
+}
+
+/// The DQ nodes of a graph file before and after the unique DQ nodes the session ensures and its level 1.
+/// The first file imports opsets of domains out of the port that no node uses.
+fn dq_nodes_before_and_after(bytes: &'static [u8], unused_opsets: bool) -> (usize, Graph) {
+    let (mut g, mut w) =
+        if unused_opsets { load_graph_without_unused_opsets(bytes) } else { load_graph(bytes) };
+    let before = count(&g, DQ_OP_NAME);
+    run(&[&EnsureUniqueDqForNodeUnit], &mut g, &mut w);
+    level1(&mut g, &mut w, Options::default(), &[]);
+    (before, g)
+}
+
+#[test]
+fn qdq_with_multi_consumer_dq_nodes() {
+    let (before, g) =
+        dq_nodes_before_and_after(graph_file!("qdq_with_multi_consumer_dq_nodes"), true);
+    // Three DQ nodes have two consumers (an earlier Conv and a later Add), and the last one also gives a graph
+    // output: three new DQ nodes for the consumers inside and one for the graph output.
+    assert_eq!(before + 4, count(&g, DQ_OP_NAME));
+}
+
+#[test]
+fn qdq_with_multi_consumer_dq_nodes_preserving_attributes() {
+    let (before, g) =
+        dq_nodes_before_and_after(graph_file!("qdq_with_multi_consumer_q_dq_axis"), false);
+    assert_eq!(before + 8, count(&g, DQ_OP_NAME));
+    // These four DQ nodes and their copies keep their axis 0.
+    let prefixes = [
+        "Convolution28_Output_0/fusedmuladd_B/DequantizeLinear",
+        "Parameter5/DequantizeLinear",
+        "Convolution110_Output_0/fusedmuladd_B/DequantizeLinear",
+        "Parameter87/DequantizeLinear",
+    ];
+    let mut checked = 0;
+    for node in g.nodes.iter().filter(|n| n.op_type == DQ_OP_NAME) {
+        if prefixes.iter().any(|p| node.name.starts_with(p)) {
+            let axis = node.attribute("axis").expect("the DQ node keeps its axis");
+            assert_eq!(axis.as_int(), Some(0), "{}", node.name);
+            checked += 1;
+        }
+    }
+    assert!(checked >= prefixes.len(), "{checked} DQ nodes of those names");
 }
