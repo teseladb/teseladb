@@ -484,14 +484,18 @@ impl SharedRoutes {
         self.table().entries().cloned().map(|e| self.local(e)).collect()
     }
 
-    /// Whether a core of this node holds, with its data, a range with keys in `[start, end)` (an
-    /// empty `end`: up to the end of the keys): the search indexes over those keys are built here
-    /// only then (026 FR-035).
-    pub fn holds_data_in(&self, start: &[u8], end: &[u8]) -> bool {
+    /// Whether a core of node `me` (this node) holds, with its data, a replica of a range with keys in `[start, end)`
+    /// (an empty `end`: up to the end of the keys): the search indexes over those keys are built here only then, and
+    /// the node lets go of them once it holds none (026 FR-035, 011 FR-013). The range's descriptor has to name the
+    /// node among its replicas: a replica removed from it (moved away, the node drained) no longer counts, though its
+    /// core may still hold the range in its log.
+    pub fn holds_data_in(&self, me: NodeId, start: &[u8], end: &[u8]) -> bool {
+        let replicas = read(&self.learners);
+        let named = |g: GroupId| replicas.get(&g).is_some_and(|r| r.iter().any(|(n, _)| *n == me));
         self.table().entries().any(|e| {
             let overlaps = (e.end.is_empty() || start < e.end.as_slice())
                 && (end.is_empty() || e.start.as_slice() < end);
-            overlaps && self.hosting.holds_data(e.group)
+            overlaps && self.hosting.holds_data(e.group) && named(e.group)
         })
     }
 }
@@ -651,17 +655,39 @@ mod tests {
     /// 026 FR-035: the keys of a range count as held here once a core holds it with its data.
     #[test]
     fn keys_are_held_here_once_a_core_holds_their_range_with_its_data() {
+        let me = NodeId(1);
         let hosting = Hosting::default();
         let routes = SharedRoutes::default().with_hosting(hosting.clone());
         routes.publish(&[range(1, &[1], &[3]), range(2, &[3], &[])]);
-        assert!(!routes.holds_data_in(&[1], &[]), "no replica here");
+        assert!(!routes.holds_data_in(me, &[1], &[]), "no replica here");
         hosting.await_data(GroupId(2));
         hosting.add(GroupId(2), 0);
-        assert!(!routes.holds_data_in(&[3], &[]), "its snapshot has not come");
+        assert!(!routes.holds_data_in(me, &[3], &[]), "its snapshot has not come");
         hosting.has_data(GroupId(2));
-        assert!(routes.holds_data_in(&[3], &[]));
-        assert!(routes.holds_data_in(&[2], &[4]), "an interval across both ranges");
-        assert!(routes.holds_data_in(&[], &[]), "every key");
-        assert!(!routes.holds_data_in(&[1], &[3]), "range 1 alone");
+        assert!(routes.holds_data_in(me, &[3], &[]));
+        assert!(routes.holds_data_in(me, &[2], &[4]), "an interval across both ranges");
+        assert!(routes.holds_data_in(me, &[], &[]), "every key");
+        assert!(!routes.holds_data_in(me, &[1], &[3]), "range 1 alone");
+        assert!(!routes.holds_data_in(NodeId(2), &[3], &[]), "another node's replica");
+    }
+
+    /// 011 FR-013, 026 FR-035: a replica the range's descriptor no longer names (moved away, the node drained) holds
+    /// no keys here, though a core of the node still holds the range in its log.
+    #[test]
+    fn a_replica_removed_from_its_range_holds_no_keys() {
+        let me = NodeId(1);
+        let hosting = Hosting::default();
+        let routes = SharedRoutes::default().with_hosting(hosting.clone());
+        routes.publish(&[range(1, &[1], &[])]);
+        hosting.add(GroupId(1), 0);
+        assert!(routes.holds_data_in(me, &[1], &[]));
+        let moved =
+            RangeDesc { replicas: vec![(NodeId(2), ReplicaRole::Voter)], ..range(1, &[1], &[]) };
+        routes.publish(&[moved]);
+        assert!(!routes.holds_data_in(me, &[1], &[]), "the range left this node");
+        let learner =
+            RangeDesc { replicas: vec![(me, ReplicaRole::Learner)], ..range(1, &[1], &[]) };
+        routes.publish(&[learner]);
+        assert!(routes.holds_data_in(me, &[1], &[]), "a learner with its data holds them");
     }
 }
