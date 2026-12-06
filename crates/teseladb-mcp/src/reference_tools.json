@@ -1886,6 +1886,92 @@
   "annotations": {
    "destructiveHint": false,
    "openWorldHint": true,
+   "readOnlyHint": true
+  },
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "collection": {
+     "type": "string"
+    },
+    "connectionId": {
+     "type": "string"
+    },
+    "database": {
+     "type": "string"
+    },
+    "limit": {
+     "minimum": 1,
+     "type": "integer"
+    },
+    "method": {
+     "default": "rrf",
+     "enum": [
+      "rrf",
+      "score"
+     ],
+     "type": "string"
+    },
+    "query": {
+     "type": "string"
+    },
+    "responseBytesLimit": {
+     "default": 1048576,
+     "type": "number"
+    },
+    "textIndex": {
+     "type": "string"
+    },
+    "vectorIndex": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "connectionId",
+    "database",
+    "collection",
+    "vectorIndex",
+    "textIndex",
+    "query",
+    "limit"
+   ],
+   "type": "object"
+  },
+  "name": "hybrid-search",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "appliedLimits": {
+     "items": {
+      "enum": [
+       "config.maxDocumentsPerQuery",
+       "config.maxBytesPerQuery",
+       "tool.responseBytesLimit"
+      ],
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "count": {
+     "type": "number"
+    },
+    "documents": {
+     "items": {},
+     "type": "array"
+    }
+   },
+   "required": [
+    "documents",
+    "count",
+    "appliedLimits"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "openWorldHint": true,
    "readOnlyHint": false
   },
   "inputSchema": {
@@ -2231,6 +2317,94 @@
     "oldCollection",
     "newCollection",
     "renamed"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "openWorldHint": true,
+   "readOnlyHint": true
+  },
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "collection": {
+     "type": "string"
+    },
+    "connectionId": {
+     "type": "string"
+    },
+    "database": {
+     "type": "string"
+    },
+    "exact": {
+     "default": false,
+     "type": "boolean"
+    },
+    "filter": {
+     "additionalProperties": {},
+     "properties": {},
+     "type": "object"
+    },
+    "index": {
+     "type": "string"
+    },
+    "limit": {
+     "minimum": 1,
+     "type": "integer"
+    },
+    "numCandidates": {
+     "maximum": 10000,
+     "minimum": 1,
+     "type": "integer"
+    },
+    "query": {
+     "type": "string"
+    },
+    "responseBytesLimit": {
+     "default": 1048576,
+     "type": "number"
+    }
+   },
+   "required": [
+    "connectionId",
+    "database",
+    "collection",
+    "index",
+    "query",
+    "limit"
+   ],
+   "type": "object"
+  },
+  "name": "semantic-search",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "appliedLimits": {
+     "items": {
+      "enum": [
+       "config.maxDocumentsPerQuery",
+       "config.maxBytesPerQuery",
+       "tool.responseBytesLimit"
+      ],
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "count": {
+     "type": "number"
+    },
+    "documents": {
+     "items": {},
+     "type": "array"
+    }
+   },
+   "required": [
+    "documents",
+    "count",
+    "appliedLimits"
    ],
    "type": "object"
   }

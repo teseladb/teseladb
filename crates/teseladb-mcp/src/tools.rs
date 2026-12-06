@@ -176,6 +176,39 @@ pub const TOOLS: &[Tool] = &[
         &["columns", "rows", "count", "appliedLimits"],
     ),
     read(
+        "semantic-search",
+        "Find the documents of a collection whose meaning is closest to a text, with the autoEmbed index's model; \
+         each comes with its score and its best passage.",
+        &[
+            DB,
+            COLL,
+            req("index", Kind::Str),
+            req("query", Kind::Str),
+            req("limit", Kind::Int(10)),
+            opt("filter", Kind::Obj),
+            opt("numCandidates", Kind::Int(100)),
+            opt("exact", Kind::Bool),
+            BYTES,
+        ],
+        &["documents", "count", "appliedLimits"],
+    ),
+    read(
+        "hybrid-search",
+        "Find the documents of a collection by the meaning and by the words of a text, fusing a vector search and a \
+         text search by rank (rrf) or by score; each comes with its fused score.",
+        &[
+            DB,
+            COLL,
+            req("vectorIndex", Kind::Str),
+            req("textIndex", Kind::Str),
+            req("query", Kind::Str),
+            req("limit", Kind::Int(10)),
+            opt("method", Kind::Enum(&["rrf", "score"])),
+            BYTES,
+        ],
+        &["documents", "count", "appliedLimits"],
+    ),
+    read(
         "count",
         "Count the documents of a collection that match a query.",
         &[DB, COLL, opt("query", Kind::Obj)],

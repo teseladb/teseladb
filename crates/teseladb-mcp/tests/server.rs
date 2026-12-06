@@ -33,7 +33,7 @@ impl Executor for Fake {
         self.ran.push(command);
         if search {
             return d(
-                r#"{"cursor":{"id":0,"ns":"db.c","firstBatch":[{"id":"x1","name":"s","type":"search","status":"READY","queryable":true,"latestDefinition":{"mappings":{"dynamic":true}},"latestVersion":0}]},"ok":1}"#,
+                r#"{"cursor":{"id":0,"ns":"db.c","firstBatch":[{"id":"x1","name":"s","type":"search","status":"READY","queryable":true,"latestDefinition":{"mappings":{"dynamic":true}},"latestVersion":0},{"id":"x2","name":"v","type":"vectorSearch","status":"READY","queryable":true,"latestDefinition":{"fields":[{"type":"autoEmbed","path":"t","model":"teseladb/default"}]},"latestVersion":0}]},"ok":1}"#,
             );
         }
         match name.as_str() {
