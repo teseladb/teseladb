@@ -227,7 +227,8 @@ impl Reduce {
             handle_negative_axis(a, dims.len().max(1))?;
         }
         let x = input.as_slice::<V>()?;
-        if x.is_empty() {
+        // As the original of 1.31.1, `noop_with_empty_axes` with no axes wins over the empty-set reduction.
+        if x.is_empty() && !(axes.is_empty() && self.noop_with_empty_axes && !self.is_arg()) {
             return self.empty_set::<V>(ctx, dims, &axes);
         }
         if axes.is_empty() && self.noop_with_empty_axes && !self.is_arg() {
