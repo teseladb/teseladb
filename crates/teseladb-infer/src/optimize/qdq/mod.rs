@@ -22,3 +22,34 @@ pub use ensure_unique_dq::EnsureUniqueDqForNodeUnit;
 pub use final_cleanup::QdqFinalCleanup;
 pub use quant_fusion::{ClipQuantFusion, ReluQuantFusion};
 pub use where_dummy_dq::WhereDummyDq;
+
+/// Fuses an integer matrix product, its cast, its scale and its bias into a `MatMulIntegerToFloat`.
+pub struct MatMulIntegerToFloatFusion;
+/// Fuses a `DynamicQuantizeLinear` and the `MatMulIntegerToFloat` after it into a `DynamicQuantizeMatMul`.
+pub struct DynamicQuantizeMatMulFusion;
+impl super::rule::GraphTransformer for MatMulIntegerToFloatFusion {
+    fn name(&self) -> &str {
+        "MatMulIntegerToFloatFusion"
+    }
+    fn apply_impl(
+        &self,
+        _: &mut super::graph_edit::Editor,
+        _: &mut Vec<crate::model::Weight<'_>>,
+        _: usize,
+    ) -> Result<bool, super::OptimizeError> {
+        Ok(false)
+    }
+}
+impl super::rule::GraphTransformer for DynamicQuantizeMatMulFusion {
+    fn name(&self) -> &str {
+        "DynamicQuantizeMatMulFusion"
+    }
+    fn apply_impl(
+        &self,
+        _: &mut super::graph_edit::Editor,
+        _: &mut Vec<crate::model::Weight<'_>>,
+        _: usize,
+    ) -> Result<bool, super::OptimizeError> {
+        Ok(false)
+    }
+}

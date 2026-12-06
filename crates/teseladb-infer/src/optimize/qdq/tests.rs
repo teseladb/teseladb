@@ -11,6 +11,7 @@
 mod double_qdq;
 mod ensure_unique_dq;
 mod final_cleanup;
+mod matmul_fusion;
 mod quant_fusion;
 mod where_dummy_dq;
 
