@@ -1006,6 +1006,40 @@ fn loop_max_trip_count_that_is_not_a_scalar_is_refused() {
     );
 }
 
+/// The original's `Loop.BodyInputAlsoInitializerIsRejected`: the carried input of the body is also one of its
+/// weights.
+#[test]
+fn loop_body_input_also_initializer_is_rejected() {
+    let mut b = Body::new("Loop body with initializer-backed input", 13);
+    b.val("iter_num_in", DataType::I64, fixed(&[1]))
+        .val("cond_in", DataType::Bool, fixed(&[1]))
+        .val("state_in", DataType::F32, fixed(&[1]))
+        .val("cond_out", DataType::Bool, fixed(&[1]))
+        .val("state_out", DataType::F32, fixed(&[1]))
+        .inputs(&["iter_num_in", "cond_in", "state_in"])
+        .outputs(&["cond_out", "state_out"])
+        .weight("state_in", 0)
+        .node("cond_identity", "Identity", &["cond_in"], &["cond_out"], Vec::new())
+        .node("state_identity", "Identity", &["state_in"], &["state_out"], Vec::new());
+    let model = loop_model(b.graph(), &["M", "cond", "state"], &["final_state"], 13, true);
+    let weights = [weight_f32("state_in", &[1], &[0.0])];
+    let inputs = [
+        input_i64(&[1], &[1]),
+        input_bool(&[1], &[true]),
+        input_f32(&[1], &[1.0]),
+        input_f32(&[1], &[OUTER_NODE_ADD_VALUE_LOOP]),
+    ];
+    expect_failure(
+        model,
+        &weights,
+        &inputs,
+        "Subgraph input count does not match the number of inputs provided by the parent node 'loop' (OpType: \
+         Loop). Parent provides 3 inputs but the subgraph has 2 inputs that are not also initializers. The subgraph \
+         declares a graph input that is also one of its initializers, which is not supported for the body of a Loop \
+         or Scan node.",
+    );
+}
+
 /// The body forwards its `cond` and outer `outer_scope_0`: it never ends by itself.
 fn endless_loop_model() -> Model {
     let mut b = Body::new("Infinite Loop subgraph", 8);
