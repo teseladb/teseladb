@@ -30,7 +30,7 @@ pub const SELF_TEST_TEXTS: [&str; 6] = [
 /// The memory a run takes at most: far over what a batch of one text needs.
 pub const SELF_TEST_MEMORY_BYTES: usize = 1 << 30;
 /// The multiple the tokens of a batch are padded to (`contracts/encoder.md`, «Lotes»).
-pub const PAD_MULTIPLE: usize = 16;
+pub use crate::encoder::PAD_MULTIPLE;
 
 /// Runs the model on each text of the set and gives the last dimension of its output.
 ///
