@@ -376,8 +376,16 @@ impl ReshapeFusion {
             outputs: vec![last_output],
             ..first
         };
+        // The node that wrote the first Reshape's shape goes too when nothing else reads it.
+        let shape_producer = graph.input_node(reshape, 1);
         let end = graph.add_node(fused);
         graph.finalize_fusion(&chain, end);
+        if let Some(producer) = shape_producer
+            && graph.output_edges(producer).is_empty()
+            && !graph.node_produces_graph_output(producer)
+        {
+            remove_nodes_with_one_output_bottom_up(graph, producer);
+        }
         true
     }
 }
