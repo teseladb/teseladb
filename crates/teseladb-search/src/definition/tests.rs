@@ -575,6 +575,8 @@ fn catalog_model(
         dimensions,
         matryoshka_dimensions: matryoshka.to_vec(),
         max_tokens: (level != ModelLevel::Provider).then_some(MODEL_MAX_TOKENS),
+        // As in the closed list: the static models' vectors are not normalized, the encoders' are.
+        normalized: level != ModelLevel::Static,
     }
 }
 
@@ -670,11 +672,15 @@ fn a_catalog_model_fills_dimensions_similarity_and_float_quantization() {
     let ctx = context(&models, &[]);
     let got =
         first_field(&vector_with(auto_field(MODEL_STATIC_MULTILINGUAL_1), &ctx).expect("valid"));
+    // The static model's vectors are not normalized: the field takes `cosine`, the similarity its
+    // original pipeline declares (026 `contracts/embed-index.md`).
     let want = auto_field(MODEL_STATIC_MULTILINGUAL_1)
         .with("numDimensions", STATIC_DIMENSIONS)
-        .with("similarity", "dotProduct")
+        .with("similarity", "cosine")
         .with("quantization", Quantization::Float.name());
     assert_eq!(got, want);
+    let encoder = first_field(&vector_with(auto_field(MODEL_ENCODER_EN_1), &ctx).expect("valid"));
+    assert_eq!(encoder.get("similarity"), Some(&Value::from("dotProduct")), "normalized");
     // The alias of the default model resolves to the model it names.
     assert!(vector_with(auto_field(MODEL_DEFAULT), &ctx).is_ok());
     // A Matryoshka dimension of the model is taken; one the model lacks is refused with the ones it has.
@@ -690,6 +696,32 @@ fn a_catalog_model_fills_dimensions_similarity_and_float_quantization() {
             "numDimensions 100 is not a dimension of embedding model {MODEL_STATIC_MULTILINGUAL_1}; it takes [64, 128, 256]"
         )))
     );
+}
+
+/// 026 `contracts/embed-index.md`: the definition the catalog stores pins the similarity of a field
+/// of a model whose vectors are not normalized, so the segments and the queries that read it
+/// without the catalog score with `cosine`; a field of a normalized model or one that names its
+/// similarity is kept as given.
+#[test]
+fn the_stored_definition_pins_cosine_for_a_model_that_does_not_normalize() {
+    let models = catalog(false);
+    let ctx = context(&models, &[]);
+    let pinned =
+        |field: Document| first_field(&pin_dimensions(&vector_def(vec![field]), true, &ctx));
+    let got = pinned(auto_field(MODEL_DEFAULT));
+    assert_eq!(got.get("similarity"), Some(&Value::from("cosine")));
+    assert_eq!(got.get("numDimensions"), Some(&Value::Int32(STATIC_DIMENSIONS)));
+    let given = pinned(auto_field(MODEL_STATIC_MULTILINGUAL_1).with("similarity", "euclidean"));
+    assert_eq!(given.get("similarity"), Some(&Value::from("euclidean")));
+    let binary = pinned(auto_field(MODEL_STATIC_MULTILINGUAL_1).with("quantization", "binary"));
+    assert_eq!(binary.get("similarity"), None, "binary keeps its documented default");
+    assert_eq!(pinned(auto_field(MODEL_ENCODER_EN_1)).get("similarity"), None);
+    // The pinned similarity holds whatever the catalog says when the definition is read again.
+    let normalized: Vec<CatalogModel> =
+        models.iter().map(|m| CatalogModel { normalized: true, ..m.clone() }).collect();
+    let later = context(&normalized, &[]);
+    let stored = vector_with(got, &later).expect("valid");
+    assert_eq!(first_field(&stored).get("similarity"), Some(&Value::from("cosine")));
 }
 
 #[test]
@@ -877,7 +909,7 @@ fn an_auto_embed_field_of_a_search_index_embeds_the_field_it_is_mapped_to() {
     let def = one("body", search_auto(MODEL_STATIC_MULTILINGUAL_1));
     let want = search_auto(MODEL_STATIC_MULTILINGUAL_1)
         .with("numDimensions", STATIC_DIMENSIONS)
-        .with("similarity", "dotProduct")
+        .with("similarity", "cosine")
         .with("quantization", Quantization::Float.name());
     let got = Definition::parse_with(&def, &ctx).expect("valid").normalized();
     assert_eq!(got, normalized_fields(Document::new().with("body", want)));

@@ -27,6 +27,7 @@ fn model(name: &str, kind: ModelKind, state: ModelState) -> CatalogModel {
         dimensions: 1,
         matryoshka_dimensions: Vec::new(),
         max_tokens: Some(512),
+        normalized: true,
     }
 }
 

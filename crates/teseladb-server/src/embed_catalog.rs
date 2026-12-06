@@ -57,6 +57,8 @@ pub fn of(
                 .unwrap_or_default(),
             // The catalog does not know its maximum length: `chunking` takes the chunker's largest.
             max_tokens: None,
+            // The documentation's default `dotProduct` takes a provider's vectors as normalized.
+            normalized: true,
         }
     });
     let pins = match chunker {
@@ -101,6 +103,7 @@ fn catalog_model(e: &ModelEntry) -> CatalogModel {
         dimensions: i64::from(e.dimensions),
         matryoshka_dimensions: e.matryoshka_dimensions.iter().map(|&d| i64::from(d)).collect(),
         max_tokens: usize::try_from(e.max_tokens).ok(),
+        normalized: e.normalize,
     }
 }
 

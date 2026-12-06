@@ -1381,6 +1381,7 @@ fn catalog_model(
         dimensions: MODEL_DIMENSIONS,
         matryoshka_dimensions: vec![64],
         max_tokens: Some(MODEL_MAX_TOKENS),
+        normalized: true,
     }
 }
 
@@ -1733,6 +1734,7 @@ fn create_pins_the_providers_model_of_an_auto_embed_index() {
         dimensions: 1024,
         matryoshka_dimensions: Vec::new(),
         max_tokens: None,
+        normalized: true,
     });
     let pin = SearchModelPin::provider(PROVIDER_MODEL_GEN4, 3);
     m.embed_catalog.pins.push(pin.clone());

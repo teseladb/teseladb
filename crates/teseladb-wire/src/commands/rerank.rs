@@ -159,6 +159,7 @@ mod tests {
             dimensions: 1,
             matryoshka_dimensions: Vec::new(),
             max_tokens: None,
+            normalized: true,
         };
         let catalog = EmbedCatalog {
             models: vec![

@@ -24,6 +24,7 @@ pub const TYPE_AUTO_EMBED_VECTOR: &str = "autoEmbedVector";
 pub const MODALITY_TEXT: &str = "text";
 const MODALITIES: [&str; 1] = [MODALITY_TEXT];
 
+const SIMILARITY_COSINE: &str = SIMILARITIES[0];
 const SIMILARITY_DOT_PRODUCT: &str = SIMILARITIES[1];
 const SIMILARITY_EUCLIDEAN: &str = SIMILARITIES[2];
 
@@ -77,6 +78,16 @@ impl Quantization {
             Quantization::Binary | Quantization::BinaryNoRescore => SIMILARITY_EUCLIDEAN,
         }
     }
+
+    /// The similarity a field of `model` takes when it names none: [`Self::default_similarity`],
+    /// except `cosine` in place of `dotProduct` for a model whose vectors are not normalized,
+    /// which is the similarity the original pipeline of the static models declares.
+    fn default_similarity_of(self, model: &CatalogModel) -> &'static str {
+        match self.default_similarity() {
+            SIMILARITY_DOT_PRODUCT if !model.normalized => SIMILARITY_COSINE,
+            other => other,
+        }
+    }
 }
 
 /// The model's level, kind and state, as Group 0's catalog keeps them (`data-model.md` §1 of 026).
@@ -100,6 +111,10 @@ pub struct CatalogModel {
     /// Its maximum length in tokens, which bounds `chunking.maxTokens`; `None` for a model
     /// without one of its own (a provider's).
     pub max_tokens: Option<usize>,
+    /// Whether its vectors come out of unit length: a field of a model whose vectors do not takes
+    /// `cosine` when it names no similarity. A provider's model is taken as normalized, as the
+    /// documentation's default `dotProduct` assumes.
+    pub normalized: bool,
 }
 
 /// What checking an automatic embedding field needs besides the definition.
@@ -297,8 +312,10 @@ impl AutoEmbedField {
             Some(c) => Some(c.resolve(&self.source, model.max_tokens).map_err(Err)?),
         };
         let quantization = self.quantization.unwrap_or(Quantization::Float);
-        let similarity =
-            self.similarity.clone().unwrap_or_else(|| quantization.default_similarity().to_owned());
+        let similarity = self
+            .similarity
+            .clone()
+            .unwrap_or_else(|| quantization.default_similarity_of(model).to_owned());
         Ok(AutoEmbedField {
             dimensions: Some(dimensions),
             similarity: Some(similarity),
@@ -425,7 +442,9 @@ fn pinned_mapping_value(v: &Value, ctx: &EmbedContext<'_>) -> Value {
 }
 
 /// Field `d` with `numDimensions` set to its model's when it is an automatic embedding field that
-/// names none and `ctx` lists its model; otherwise `d` as it is.
+/// names none and `ctx` lists its model, and with `similarity` set when it names none and its
+/// model's vectors are not normalized (the stored definition is read without the catalog);
+/// otherwise `d` as it is.
 fn pinned_field(d: &Document, vector_search: bool, ctx: &EmbedContext<'_>) -> Document {
     let form = match (d.get("type"), vector_search) {
         (Some(Value::String(t)), true) if t == TYPE_AUTO_EMBED => AutoEmbedForm::VectorAutoEmbed,
@@ -436,16 +455,21 @@ fn pinned_field(d: &Document, vector_search: bool, ctx: &EmbedContext<'_>) -> Do
         }
         _ => return d.clone(),
     };
-    if d.get("numDimensions").is_some() {
-        return d.clone();
-    }
     let Ok(field) = AutoEmbedField::parse(d, "", form) else { return d.clone() };
     let wanted = field.catalog_name();
     let Some(model) = ctx.models.iter().find(|m| m.name == wanted) else { return d.clone() };
-    match field.dimensions_of(model) {
-        Ok(n) => d.clone().with("numDimensions", int32(n)),
-        Err(_) => d.clone(),
+    let mut out = d.clone();
+    if d.get("numDimensions").is_none()
+        && let Ok(n) = field.dimensions_of(model)
+    {
+        out.push("numDimensions", int32(n));
     }
+    let quantization = field.quantization.unwrap_or(Quantization::Float);
+    let similarity = quantization.default_similarity_of(model);
+    if field.similarity.is_none() && similarity != quantization.default_similarity() {
+        out.push("similarity", similarity);
+    }
+    out
 }
 
 fn invalid(message: String) -> DefinitionError {
