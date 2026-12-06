@@ -68,6 +68,22 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
             crate::quantization::qlinearconv::create,
         )?;
     }
+    registry.register(
+        def("DynamicQuantizeMatMul", &[("T1", FLOAT), ("T2", BYTES)]),
+        dynamic_quantize_matmul::create_dynamic,
+    )?;
+    for (a, b) in [(u8s, BYTES), (i8s, i8s)] {
+        registry.register(
+            def("MatMulIntegerToFloat", &[("T1", a), ("T2", b), ("T3", FLOAT)]),
+            dynamic_quantize_matmul::create_to_float,
+        )?;
+    }
+    let (u8_out, i8_out): (&[DataType], &[DataType]) =
+        (&[DataType::F32, DataType::U8], &[DataType::F32, DataType::I8]);
+    for (a, b, y) in [(u8s, BYTES, u8_out), (i8s, i8s, i8_out)] {
+        let constraints = [("T", FLOAT), ("TA", a), ("TB", b), ("TC", i32s), ("TYZ", a), ("TY", y)];
+        registry.register(def("QGemm", &constraints), quant_gemm::create)?;
+    }
     // The standard kernels of QuantizeLinear and DequantizeLinear, with the 16-bit types (`quantize_linear.cc`).
     for ty in [DataType::U8, DataType::I8, DataType::U16, DataType::I16, DataType::I32] {
         let one = std::slice::from_ref(&ty);
@@ -82,6 +98,7 @@ pub fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError
 }
 
 mod common;
+mod dynamic_quantize_matmul;
 mod matmul_integer16;
 mod qlinear_activations;
 mod qlinear_binary_op;
@@ -91,6 +108,7 @@ mod qlinear_lookup_table;
 mod qlinear_pool;
 mod qlinear_softmax;
 mod qlinear_where;
+mod quant_gemm;
 
 #[cfg(test)]
 mod tests;
