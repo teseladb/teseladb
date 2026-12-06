@@ -12,9 +12,12 @@ use teseladb_meta::embedding_providers::ProviderConfig;
 use teseladb_meta::indexes::SearchModelPin;
 use teseladb_wire::commands::search_indexes::{CatalogModel, EmbedCatalog};
 
-/// Whether this node runs inference threads for the models of level 2: none until `--inference-threads` (026 T316)
-/// gives them, whose default is 0.
-pub const INFERENCE_THREADS: bool = false;
+/// Whether the cluster runs models of level 2: some node announces inference threads (`--inference-threads`, whose
+/// default is 0, FR-082). With none on every node an index of level 2 is refused.
+#[must_use]
+pub fn inference_threads(models: &EmbeddingModels) -> bool {
+    models.nodes.values().any(|n| n.inference_threads > 0)
+}
 
 /// The chunker version an index created on this node pins (FR-017): the newest one this binary runs. `None` while
 /// the binary runs none ([`crate::node_versions::CHUNKERS`]), and then the catalog carries no pin.

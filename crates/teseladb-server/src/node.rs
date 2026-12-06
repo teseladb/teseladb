@@ -360,6 +360,8 @@ pub struct NodeConfig {
     /// What the node announces of its inference (026 `data-model.md` §12), in Group 0 and with its join: what this
     /// binary has ([`crate::node_versions::inference`]).
     pub inference: teseladb_meta::embedding_models::NodeInference,
+    /// The inference threads of the node (026 FR-082, `--inference-*`): none by default.
+    pub inference_pool: crate::inference_pool::PoolOpts,
     /// The built-in models of this binary with the fields of their descriptors (026 FR-012): as Group 0's leader, the
     /// node registers each once every node announces it.
     pub builtin_models: Vec<teseladb_meta::embedding_models::ModelEntry>,
@@ -423,6 +425,7 @@ impl Default for NodeConfig {
                 &[],
                 crate::cli::EmbedOpts::default().model_memory_bytes,
             ),
+            inference_pool: crate::inference_pool::PoolOpts::default(),
             builtin_models: Vec::new(),
             embed_load_abandon: Duration::from_millis(
                 teseladb_wire::commands::embedding_models::ABANDON_MS,
@@ -1138,6 +1141,13 @@ impl Node {
             teseladb_io::engine::Placement::List(cpus) => Some(Cpus::of(cpus)),
             _ => Cpus::of_this_thread().ok(),
         };
+        // The inference threads' own CPUs may not be the reactors' (026 FR-082): the node does not start.
+        let reactor_cpus = match &cfg.placement {
+            teseladb_io::engine::Placement::List(cpus) => cpus.clone(),
+            _ => Vec::new(),
+        };
+        crate::inference_pool::check_cpu_list(&cfg.inference_pool.cpu_list, &reactor_cpus)
+            .map_err(NodeError::Config)?;
         // `node.meta` and the data format size the engine: read before it starts.
         let mut meta_disk = place.startup_disk()?;
         let existing = read_node_meta(&mut meta_disk)?;
@@ -1533,6 +1543,11 @@ impl Node {
             random_u64(),
             fold_cpus,
         );
+        // The inference threads (026 FR-082), outside the engine like the fold threads.
+        crate::inference_pool::set_node_pool(crate::inference_pool::InferencePool::start(
+            &cfg.inference_pool,
+            fold_cpus,
+        ));
         // The two diagnosis switches of the index scans, which their crate cannot read by itself.
         teseladb_wire::commands::index_runs::configure(
             std::env::var(teseladb_wire::commands::index_runs::RUNS_ENV).ok().as_deref(),

@@ -89,6 +89,7 @@ fn cluster(models: &[&str]) -> Group0Sm {
         copies,
         model_memory_free: 1 << 30,
         cpu: Default::default(),
+        inference_threads: 0,
         tokenizers: BTreeSet::new(),
         ..NodeInference::default()
     };

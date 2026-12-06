@@ -216,7 +216,7 @@ pub(crate) fn put_inference(e: &mut Encoder, n: &NodeInference) {
     for i in &n.cpu.instructions {
         e.str(i);
     }
-    e.str(&n.cpu.float_kernel).str(&n.cpu.quant_kernel);
+    e.str(&n.cpu.float_kernel).str(&n.cpu.quant_kernel).u32(n.inference_threads);
 }
 
 /// Reads what [`put_inference`] wrote.
@@ -245,6 +245,7 @@ pub(crate) fn get_inference(d: &mut Decoder<'_>) -> Result<NodeInference, Decode
     }
     n.cpu.float_kernel = string(d)?;
     n.cpu.quant_kernel = string(d)?;
+    n.inference_threads = d.u32()?;
     Ok(n)
 }
 

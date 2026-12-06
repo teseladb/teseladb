@@ -79,6 +79,7 @@ fn node() -> NodeInference {
         copies: BTreeSet::new(),
         model_memory_free: 512 * MIB,
         cpu: Default::default(),
+        inference_threads: 2,
     }
 }
 

@@ -103,6 +103,10 @@ name = "embed_graph_model"
 harness = false
 
 [[test]]
+name = "inference_pool"
+harness = false
+
+[[test]]
 name = "embed_providers"
 harness = false
 

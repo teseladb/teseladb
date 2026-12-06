@@ -404,6 +404,7 @@ pub fn inference(listed: &[ListedModel], model_memory_free: u64) -> NodeInferenc
         copies: std::collections::BTreeSet::new(),
         model_memory_free,
         cpu: cpu_kernels(crate::embed_prepare::node_machine()),
+        inference_threads: 0,
     }
 }
 
