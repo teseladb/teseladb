@@ -182,7 +182,7 @@ pub fn convert(row: &ListedModel, read: &mut ReadFile<'_>) -> Result<Imported, S
             let bytes = read(graph)?;
             pinned(graph, &bytes)?;
             let json = read(tokenizer)?;
-            let tokenizer = TokenizerConfig::from_json(&json, Cap::None)
+            let tokenizer = TokenizerConfig::from_json(&json, Cap::Graph)
                 .map_err(|e| format!("{tokenizer}: {e}"))?;
             let folder = graph.rsplit_once('/').map_or("", |(dir, _)| dir);
             let files = external_files(&bytes, &mut |name: &str| {

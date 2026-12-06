@@ -765,9 +765,14 @@ fn the_model_subcommands_load_list_and_drop_by_portions() {
     assert!(err.contains("acme/none"), "{err}");
     // A name the binary's closed list does not convert: refused before anything is read or sent.
     let (code, _, err) =
-        admin(&at, &["model", "load", "teseladb/static-en-1", "--from", "/originals"]);
+        admin(&at, &["model", "load", teseladb_names::MODEL_SPARSE_EN_1, "--from", "/originals"]);
     assert_eq!(code, 1);
     assert!(err.contains("closed list"), "{err}");
+    // A model of the list without its originals in the folder: the missing file is named and nothing is sent.
+    let (code, _, err) =
+        admin(&at, &["model", "load", teseladb_names::MODEL_STATIC_EN_1, "--from", "/originals"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("/originals/") && err.contains("No such file"), "{err}");
     assert!(!admin_ok(&at, &["model", "list"]).contains("load\t"));
     let (code, _, err) = admin(&at, &["model", "load"]);
     assert_eq!(code, 2, "{err}");
@@ -881,6 +886,54 @@ fn a_load_from_the_originals_converts_them_and_checks_their_sha256() {
     assert!(err.contains(TOKENIZER_JSON), "{err}");
     let _ = std::fs::remove_dir_all(&bare);
     let _ = std::fs::remove_dir_all(&linked);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 026 T305 (FR-014, FR-080): `model load <name> --from <dir>` of a level-2 model of the list reads its graph from
+/// the folder by the row's path, refuses a graph whose SHA-256 is not the pinned one before importing it, and imports
+/// the pinned one with the row's options; the binary's list carries the level-2 rows.
+#[test]
+fn a_load_of_a_level_two_model_reads_its_pinned_graph_from_the_folder() {
+    use teseladb_embed::import::{Quantize, ScoreActivation};
+    use teseladb_embed::listed::{ListedModel, ListedSource};
+    use teseladb_embed::weights::descriptor::{Kind, Pooling};
+    use teseladb_server::admin_model_import::{CLOSED_LIST, TOKENIZER_JSON, convert_listed};
+    let names: Vec<&str> = CLOSED_LIST
+        .iter()
+        .filter(|r| matches!(r.source, ListedSource::Onnx { .. }))
+        .map(|r| r.name)
+        .collect();
+    assert!(names.contains(&teseladb_names::MODEL_CROSS_ENCODER_EN_1), "{names:?}");
+    let dir = fresh_dir("graph-originals");
+    std::fs::create_dir_all(dir.join("onnx")).unwrap();
+    let graph = b"not a graph".to_vec();
+    std::fs::write(dir.join("onnx/model.onnx"), &graph).unwrap();
+    std::fs::write(dir.join(TOKENIZER_JSON), ORIGINAL_TOKENIZER).unwrap();
+    let row = ListedModel {
+        name: teseladb_names::MODEL_CROSS_ENCODER_EN_1,
+        version: 1,
+        license: "Apache-2.0",
+        source: ListedSource::Onnx { graph: "onnx/model.onnx", tokenizer: TOKENIZER_JSON },
+        kind: Kind::CrossEncoder,
+        pooling: Pooling::None,
+        normalize: false,
+        max_tokens: 512,
+        query_prefix: "",
+        document_prefix: "",
+        matryoshka_dimensions: &[],
+        dimensions: None,
+        output: None,
+        score_activation: ScoreActivation::Identity,
+        quantize: Quantize::Dynamic,
+        original_sha256: [3; 32],
+        sha256: [0; 32],
+    };
+    let err = convert_listed(row.name, &dir, &[row]).unwrap_err();
+    assert!(err.contains("onnx/model.onnx") && err.contains("pinned original"), "{err}");
+    // The pinned digest passes the check and reaches the importer, which refuses these bytes.
+    let pinned = ListedModel { original_sha256: teseladb_hash::sha256(&graph), ..row };
+    let err = convert_listed(row.name, &dir, &[pinned]).unwrap_err();
+    assert!(err.contains("refused") && !err.contains("pinned original"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

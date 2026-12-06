@@ -51,7 +51,10 @@ fn each_level_two_model_imports_to_the_same_bytes_and_the_sha256_of_the_list() {
         let d = file.descriptor();
         assert_eq!((d.level, d.executor, d.kind), (Level::Encoder, GRAPH_NAME, row.kind));
         assert_eq!((d.name, d.version, d.license), (row.name, row.version, row.license));
-        assert_eq!((d.pooling, d.normalize, d.max_tokens), (row.pooling, row.normalize, row.max_tokens));
+        assert_eq!(
+            (d.pooling, d.normalize, d.max_tokens),
+            (row.pooling, row.normalize, row.max_tokens)
+        );
         assert_eq!(d.origin, format!("sha256:{}", hex(&row.original_sha256)));
         let eight_bits = file.tensors().iter().any(|t| {
             t.name().starts_with(GRAPH_TENSORS) && matches!(t.dtype(), DType::I8 | DType::U8)

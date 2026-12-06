@@ -38,12 +38,49 @@ const STATIC_MODULE: ListedSource = ListedSource::Static {
     config: None,
 };
 
+/// The graph and tokenizer of a level-2 model as its author publishes them.
+const ONNX_GRAPH: ListedSource =
+    ListedSource::Onnx { graph: "onnx/model.onnx", tokenizer: "tokenizer.json" };
+/// The longest text of a cross encoder of the list, as its configuration gives it.
+const CROSS_ENCODER_MAX_TOKENS: u32 = 512;
+/// The longest text of the multilingual encoder: the level-2 limit (`contracts/model-catalog.md`, «Límites»).
+const ENCODER_MULTILINGUAL_MAX_TOKENS: u32 = 8192;
+
+/// A cross encoder of the list: one score per pair from the graph's `logits`, as the model gives it (its
+/// configuration names the identity as the activation), with the dynamic quantization (FR-127).
+const fn cross_encoder(name: &'static str, original: &str) -> ListedModel {
+    ListedModel {
+        name,
+        version: 1,
+        license: "Apache-2.0",
+        source: ONNX_GRAPH,
+        kind: Kind::CrossEncoder,
+        pooling: Pooling::None,
+        normalize: false,
+        max_tokens: CROSS_ENCODER_MAX_TOKENS,
+        query_prefix: "",
+        document_prefix: "",
+        matryoshka_dimensions: &[],
+        dimensions: None,
+        output: None,
+        score_activation: ScoreActivation::Identity,
+        quantize: Quantize::Dynamic,
+        original_sha256: digest(original),
+        sha256: [0; 32],
+    }
+}
+
 /// The rows of the list with what their conversion takes; [`generate`] fills in each `sha256`.
 ///
 /// The two static models are the recommended ones of `research.md` R2 until T038 and T040 measure them: the
 /// multilingual one with Matryoshka cut to 256 dimensions, whose 27.1 MB in int8 set the 30 MB budget of FR-005, and
 /// the English one with Matryoshka at its 1,024 dimensions. Their reference runs the plain tokenizer, without a cap.
-pub const RECIPES: [ListedModel; 2] = [
+///
+/// The level-2 rows are the models whose author publishes in the graph everything up to the token vectors or the
+/// score, so the native steps of `contracts/encoder.md` finish them: the multilingual encoder, pooled by its first
+/// token and normalized, and the two cross encoders. All are quantized with the importer's dynamic quantization
+/// (FR-127) until the measures of `research.md` R4 say otherwise.
+pub const RECIPES: [ListedModel; 5] = [
     ListedModel {
         name: teseladb_names::MODEL_STATIC_MULTILINGUAL_1,
         version: 1,
@@ -82,6 +119,33 @@ pub const RECIPES: [ListedModel; 2] = [
         original_sha256: digest("164fc63ee9f9267be7378fcbd7df99d09788a2f45244c92aa99ae5a574925716"),
         sha256: [0; 32],
     },
+    ListedModel {
+        name: teseladb_names::MODEL_ENCODER_MULTILINGUAL_1,
+        version: 1,
+        license: "Apache-2.0",
+        source: ONNX_GRAPH,
+        kind: Kind::Embedding,
+        pooling: Pooling::First,
+        normalize: true,
+        max_tokens: ENCODER_MULTILINGUAL_MAX_TOKENS,
+        query_prefix: "",
+        document_prefix: "",
+        matryoshka_dimensions: &[],
+        dimensions: None,
+        output: None,
+        score_activation: ScoreActivation::Identity,
+        quantize: Quantize::Dynamic,
+        original_sha256: digest("68e592b160673d30250824c1116bc6ab33f70efb22b97c9e1d7ce1e69c1c9d70"),
+        sha256: [0; 32],
+    },
+    cross_encoder(
+        teseladb_names::MODEL_CROSS_ENCODER_EN_1,
+        "5d3e70fd0c9ff14b9b5169a51e957b7a9c74897afd0a35ce4bd318150c1d4d4a",
+    ),
+    cross_encoder(
+        teseladb_names::MODEL_CROSS_ENCODER_MULTILINGUAL_1,
+        "3e9a03ed1e966f7c5288dd4230e3d6a9bf5e3a170a06f1f4241c5bca12c6487c",
+    ),
 ];
 
 /// What [`generate`] makes.

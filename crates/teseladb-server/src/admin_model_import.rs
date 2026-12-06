@@ -272,7 +272,8 @@ pub fn import(req: &ImportRequest) -> Result<Imported, String> {
     let bytes = read_regular(file)?;
     let tokenizer_path = req.tokenizer.clone().unwrap_or_else(|| dir.join(TOKENIZER_JSON));
     let json = read_regular(&tokenizer_path)?;
-    let tokenizer = TokenizerConfig::from_json(&json, Cap::None)
+    // A graph model's tokenizer: a Unigram one is cut in characters, as the node cuts it (`Cap::Graph`).
+    let tokenizer = TokenizerConfig::from_json(&json, Cap::Graph)
         .map_err(|e| format!("{}: {e}", tokenizer_path.display()))?;
     // The reader checks each name (no path separator, no `..`) before it asks for the file.
     let files = listed::external_files(&bytes, &mut |name: &str| read_regular(&dir.join(name)))?;
