@@ -7,6 +7,7 @@
 //! thread pool splits it. [`apply_attention_with_beams`] is the original's `ApplyAttentionWithBeams`, which
 //! MultiHeadAttention runs for one new token over a past shared with the present and a cache of beams.
 
+use teseladb_infer::exec::parallel::{TensorOpCost, blocks, degree_of_parallelism, partition_work};
 use teseladb_infer::exec::{KernelError, Parallel};
 use teseladb_infer_math::func::{self, SoftmaxMode};
 use teseladb_infer_math::gemm::{Gemm, Transpose};
@@ -54,6 +55,96 @@ pub(super) fn for_each_chunk(
     let mut refs: Vec<&mut (dyn FnMut() + Send)> =
         tasks.iter_mut().map(|t| t as &mut (dyn FnMut() + Send)).collect();
     parallel.run(&mut refs);
+    drop(tasks);
+    results.into_iter().collect()
+}
+
+/// How the chunks of a step split over the job's threads, as the original's step splits them.
+pub(super) enum ChunkSplit {
+    /// `TryParallelFor` over the chunks with the cost of one.
+    Cost(TensorOpCost),
+    /// This many batches of chunks by `PartitionWork`, as the original's math library runs a batch of products or a
+    /// softmax on a count of threads it chooses itself.
+    Batches(usize),
+}
+
+/// The threads the original's math library gives a softmax of `rows` rows of `cols` (`mlas/lib/compute.cpp:1063-1079`):
+/// one per thread of the job, at most one per row and one per 16,384 elements and one.
+pub(super) fn softmax_batches(parallel: &dyn Parallel, rows: usize, cols: usize) -> usize {
+    const MINIMUM_ELEMENTS_PER_THREAD: usize = 16_384;
+    degree_of_parallelism(parallel).min(rows).min(rows * cols / MINIMUM_ELEMENTS_PER_THREAD + 1)
+}
+
+/// The tasks of the original math library's batch of `batch` products of `m × n × k` (`MlasGemmBatch`,
+/// `mlas/lib/sgemm.cpp:1545-1595`): `min(threads, m·n·k / 65,536 + 1)` threads, divided among the products, and one
+/// task per product at the least. A product the original splits further among several threads, by rows or by
+/// stretches of 16 columns, is one task here.
+pub(super) fn gemm_batches(
+    parallel: &dyn Parallel,
+    batch: usize,
+    (m, n, k): (usize, usize, usize),
+) -> usize {
+    const THREAD_COMPLEXITY: f64 = 65_536.0;
+    let complexity = m as f64 * n as f64 * k as f64;
+    let target =
+        ((complexity / THREAD_COMPLEXITY) as usize + 1).min(degree_of_parallelism(parallel));
+    if target.div_ceil(batch.max(1)) * batch <= 1 { 1 } else { batch }
+}
+
+/// The work on one chunk: its index, the chunk and the matching chunk of the extra output.
+pub(super) type ChunkWork<'a> =
+    dyn Fn(usize, &mut [f32], Option<&mut [f32]>) -> Result<(), KernelError> + Sync + 'a;
+
+/// Runs `f` on each chunk of `width` elements of `data` with its index and the matching chunk of `extra` when there
+/// is one, the chunks split over the job's threads by `split`.
+pub(super) fn for_each_chunk_split(
+    parallel: &dyn Parallel,
+    (data, extra): (&mut [f32], Option<&mut [f32]>),
+    width: usize,
+    split: &ChunkSplit,
+    f: &ChunkWork<'_>,
+) -> Result<(), KernelError> {
+    if width == 0 || data.is_empty() {
+        return Ok(());
+    }
+    let chunks = data.len() / width;
+    let threads = degree_of_parallelism(parallel);
+    let ranges = match split {
+        ChunkSplit::Cost(cost) => blocks(chunks, cost, threads),
+        ChunkSplit::Batches(batches) => {
+            let batches = if threads <= 1 { 1 } else { (*batches).min(chunks).max(1) };
+            (0..batches).map(|b| partition_work(b, batches, chunks)).collect::<Vec<_>>()
+        }
+    };
+    let run = |first: usize, block: &mut [f32], mut extra: Option<&mut [f32]>| {
+        block.chunks_mut(width).enumerate().try_for_each(|(i, c)| {
+            let e = extra.as_deref_mut().map(|e| &mut e[i * width..(i + 1) * width]);
+            f(first + i, c, e)
+        })
+    };
+    if ranges.len() <= 1 {
+        return run(0, data, extra);
+    }
+    let mut results = vec![Ok(()); ranges.len()];
+    let (mut rest, mut extra_rest) = (data, extra);
+    let mut tasks = Vec::with_capacity(ranges.len());
+    for (range, result) in ranges.into_iter().zip(results.iter_mut()) {
+        let (block, tail) = std::mem::take(&mut rest).split_at_mut(range.len() * width);
+        rest = tail;
+        let mut extra_block = match extra_rest.take() {
+            Some(e) => {
+                let (head, tail) = e.split_at_mut(range.len() * width);
+                extra_rest = Some(tail);
+                Some(head)
+            }
+            None => None,
+        };
+        tasks.push(move || *result = run(range.start, &mut *block, extra_block.take()));
+    }
+    let mut refs: Vec<&mut (dyn FnMut() + Send)> =
+        tasks.iter_mut().map(|t| t as &mut (dyn FnMut() + Send)).collect();
+    parallel.run(&mut refs);
+    drop(refs);
     drop(tasks);
     results.into_iter().collect()
 }
@@ -305,7 +396,9 @@ pub(super) fn apply_attention(
     let mut key_scratch = Vec::new();
     let keys = with_past(a.k, a.past_key, o.present_key, &mut key_scratch, (bh, p, t, head_size));
     let mut probs = vec![0.0f32; bh * s * t];
-    for_each_chunk(parallel, &mut probs, s * t, &|i, out| {
+    // `bert/attention_cpu_base.h:363-368`: the products go to `MlasGemmBatch`.
+    let step1 = ChunkSplit::Batches(gemm_batches(parallel, bh, (s, t, head_size)));
+    for_each_chunk_split(parallel, (&mut probs, None), s * t, &step1, &|i, out, _| {
         Gemm {
             trans_a: Transpose::No,
             trans_b: Transpose::Yes,
@@ -326,41 +419,63 @@ pub(super) fn apply_attention(
     // Step 2: probs = softmax(probs + mask + attention bias), the scores before the softmax copied out when asked.
     if bh > 0 && s > 0 {
         if mask_data.is_empty() && a.attention_bias.is_none() && o.output_qk.is_none() {
-            for_each_chunk(parallel, &mut probs, s * t, &|_, rows| {
-                softmax_in_place(kernel, rows, t)
+            // `bert/attention_cpu_base.h:417-420`: the softmax of the math library over every row.
+            let rows = ChunkSplit::Batches(softmax_batches(parallel, bh * s, t));
+            for_each_chunk_split(parallel, (&mut probs, None), t, &rows, &|_, row, _| {
+                softmax_in_place(kernel, row, t)
             })?;
         } else {
+            // `bert/attention_cpu_base.h:426-436`: one pass per row adds the mask and the bias, copies the scores
+            // out when asked and takes the softmax, split by the cost of a row.
             let mask_data = &mask_data;
-            for_each_chunk(parallel, &mut probs, t, &|r, row| {
-                let (s_i, bn) = (r % s, r / s);
-                let batch_index = bn / n;
-                if let Some(bias) = &a.attention_bias {
-                    let head_index = bn % n;
-                    let mut offset = 0;
-                    if bias.dims[0] != 1 {
-                        offset += batch_index * bias.dims[1] * s * t;
+            let addends =
+                usize::from(!mask_data.is_empty()) + usize::from(a.attention_bias.is_some());
+            let row_bytes = (t * size_of::<f32>()) as f64;
+            let row_cost = ChunkSplit::Cost(TensorOpCost {
+                bytes_loaded: row_bytes * (1 + addends) as f64,
+                bytes_stored: row_bytes * if o.output_qk.is_some() { 2.0 } else { 1.0 },
+                compute_cycles: (t * (addends + 6)) as f64,
+            });
+            for_each_chunk_split(
+                parallel,
+                (&mut probs, o.output_qk),
+                t,
+                &row_cost,
+                &|r, row, qk| {
+                    let (s_i, bn) = (r % s, r / s);
+                    let batch_index = bn / n;
+                    if let Some(bias) = &a.attention_bias {
+                        let head_index = bn % n;
+                        let mut offset = 0;
+                        if bias.dims[0] != 1 {
+                            offset += batch_index * bias.dims[1] * s * t;
+                        }
+                        if bias.dims[1] != 1 {
+                            offset += head_index * s * t;
+                        }
+                        offset += s_i * t;
+                        row.iter_mut()
+                            .zip(&bias.data[offset..offset + t])
+                            .for_each(|(x, y)| *x += y);
                     }
-                    if bias.dims[1] != 1 {
-                        offset += head_index * s * t;
+                    if !mask_data.is_empty() {
+                        let offset = batch_index * mask_batch_stride + s_i * mask_seq_stride;
+                        row.iter_mut()
+                            .zip(&mask_data[offset..offset + t])
+                            .for_each(|(x, y)| *x += y);
                     }
-                    offset += s_i * t;
-                    row.iter_mut().zip(&bias.data[offset..offset + t]).for_each(|(x, y)| *x += y);
-                }
-                if !mask_data.is_empty() {
-                    let offset = batch_index * mask_batch_stride + s_i * mask_seq_stride;
-                    row.iter_mut().zip(&mask_data[offset..offset + t]).for_each(|(x, y)| *x += y);
-                }
-                Ok(())
-            })?;
-            if let Some(output_qk) = o.output_qk {
-                output_qk.copy_from_slice(&probs);
-            }
-            for_each_chunk(parallel, &mut probs, t, &|_, row| softmax_in_place(kernel, row, t))?;
+                    if let Some(qk) = qk {
+                        qk.copy_from_slice(row);
+                    }
+                    softmax_in_place(kernel, row, t)
+                },
+            )?;
         }
     }
 
     // Step 3: out(B, N, S, H_v) = probs × V, the values with the past ones before them; then to (B, S, N, H_v).
     let mut value_scratch = Vec::new();
+    let o_has_present_value = o.present_value.is_some();
     let values = with_past(
         a.v,
         a.past_value,
@@ -374,7 +489,16 @@ pub(super) fn apply_attention(
     let hv = a.v_head_size;
     let mut out_tmp = vec![0.0f32; bh * s * hv];
     let probs = &probs;
-    for_each_chunk(parallel, &mut out_tmp, s * hv, &|i, out| {
+    // `bert/attention_cpu_base.h:518-538`: the cost of one head's product by V and of its copies.
+    let f32_bytes = size_of::<f32>() as f64;
+    let copy_value = if o_has_present_value { (t * hv) as f64 * f32_bytes } else { 0.0 };
+    let copy_out = (s * hv) as f64 * f32_bytes;
+    let step3 = ChunkSplit::Cost(TensorOpCost {
+        bytes_loaded: ((s + hv) * t) as f64 * f32_bytes + copy_value + copy_out,
+        bytes_stored: (s * hv) as f64 * f32_bytes + copy_value + copy_out,
+        compute_cycles: (2 * s * hv * t) as f64,
+    });
+    for_each_chunk_split(parallel, (&mut out_tmp, None), s * hv, &step3, &|i, out, _| {
         Gemm {
             trans_a: Transpose::No,
             trans_b: Transpose::No,
@@ -494,7 +618,18 @@ fn attention_probs_with_beams(
     let (n, p, h) = (base.num_heads, a.past_sequence_length, a.head_size);
     let t = p + 1;
     let scale = if base.scale == 0.0 { 1.0 / (h as f32).sqrt() } else { base.scale };
-    for_each_chunk(parallel, probs, t, &|i, row| {
+    // `bert/attention_cpu_base.h:600-624`: the cost of one head's scores and of appending its key.
+    let f32_bytes = size_of::<f32>() as f64;
+    let probs_bytes = t as f64 * f32_bytes;
+    let bias =
+        if a.attention_bias.is_some() { (probs_bytes * 2.0, probs_bytes) } else { (0.0, 0.0) };
+    let mask = if a.mask_index.is_some() { probs_bytes } else { 0.0 };
+    let cost = ChunkSplit::Cost(TensorOpCost {
+        bytes_loaded: (2 * h * t) as f64 * f32_bytes + bias.0 + h as f64,
+        bytes_stored: (h * t) as f64 * f32_bytes + bias.1 + mask,
+        compute_cycles: ((2 * h).saturating_sub(1) * t + h) as f64,
+    });
+    for_each_chunk_split(parallel, (probs, None), t, &cost, &|i, row, _| {
         let (batch_index, head_index) = (i / n, i % n);
         let beam_batch_index = batch_index / a.beam_width;
         let bias_base = ((if a.broadcast_attn_bias_dim_0 { 0 } else { beam_batch_index * n })
@@ -566,11 +701,22 @@ pub(super) fn apply_attention_with_beams(
     if let Some(output_qk) = o.output_qk {
         output_qk.copy_from_slice(&probs);
     }
-    for_each_chunk(parallel, &mut probs, t, &|_, row| softmax_in_place(kernel, row, t))?;
+    // `bert/attention_cpu_base.h:695`: the softmax of the math library over the rows.
+    let rows = ChunkSplit::Batches(softmax_batches(parallel, bh, t));
+    for_each_chunk_split(parallel, (&mut probs, None), t, &rows, &|_, row, _| {
+        softmax_in_place(kernel, row, t)
+    })?;
 
     // out(B, N, 1, H_v) = attention_probs(B, N, 1, T) × V(B, N, T, H_v), the past values of the cache's beams.
     let probs = &probs;
-    for_each_chunk(parallel, o.output, hv, &|i, out| {
+    // `bert/attention_cpu_base.h:716-725`: the cost of one head's product by V and of appending its value.
+    let f32_bytes = size_of::<f32>() as f64;
+    let cost = ChunkSplit::Cost(TensorOpCost {
+        bytes_loaded: (3 * hv * t) as f64 * f32_bytes + hv as f64,
+        bytes_stored: (2 * hv * t) as f64 * f32_bytes,
+        compute_cycles: (2 * hv * t + hv) as f64,
+    });
+    for_each_chunk_split(parallel, (o.output, None), hv, &cost, &|i, out, _| {
         let (batch_index, head_index) = (i / n, i % n);
         let row = &probs[i * t..(i + 1) * t];
         for (x, &v) in out.iter_mut().zip(&a.v[i * hv..(i + 1) * hv]) {
