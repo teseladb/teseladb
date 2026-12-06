@@ -541,4 +541,6 @@ fn type_sets(def: &Document) -> Result<Vec<(String, Vec<FieldMapping>)>, Definit
 #[cfg(test)]
 mod graph_tests;
 #[cfg(test)]
+mod rescore_tests;
+#[cfg(test)]
 mod tests;

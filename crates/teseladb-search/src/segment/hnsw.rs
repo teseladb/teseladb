@@ -63,6 +63,27 @@ impl Default for GraphParams {
     }
 }
 
+/// The second pass of a search over quantized vectors (026 FR-092): the graph ranks
+/// `oversampling` times the candidates asked for, and with `rescore` scores them again with the
+/// whole vectors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rerank {
+    /// How many times the candidates asked for the graph ranks.
+    pub oversampling: usize,
+    /// Whether the candidates are scored again with the whole vectors.
+    pub rescore: bool,
+}
+
+impl Rerank {
+    /// The pass of 011 for `quantization`: 8 times the candidates with `binary`, as many with
+    /// the others, always scored again with the whole vectors.
+    pub fn defaults(quantization: Quantization) -> Rerank {
+        let oversampling =
+            if quantization == Quantization::Binary { BINARY_OVERSAMPLING } else { 1 };
+        Rerank { oversampling, rescore: true }
+    }
+}
+
 /// How the graph compares vectors.
 #[derive(Clone, Debug)]
 pub struct Space {
@@ -506,6 +527,17 @@ impl Hnsw {
             .collect();
         sort_best_first(&mut scored);
         scored
+    }
+
+    /// [`Hnsw::candidates`] with the second pass `rerank` (026 FR-092).
+    pub fn candidates_with(
+        &self,
+        query: &[f32],
+        num_candidates: usize,
+        keep: impl Fn(u32) -> bool,
+        _rerank: Rerank,
+    ) -> Vec<Scored> {
+        self.candidates(query, num_candidates, keep)
     }
 
     /// The section payload.

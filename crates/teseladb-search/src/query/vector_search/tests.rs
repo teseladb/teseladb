@@ -408,6 +408,8 @@ fn checks_against_the_index() {
     assert_eq!(not_search("ve").0, "Cannot execute $search over vectorSearch index 've'");
 }
 
+mod rescoring;
+
 /// 026 T133 (FR-041): a search over passages. Each document is a key of one byte with `body`
 /// cut by `fixed` passages of 16 words and a filter field `g`.
 mod over_passages {

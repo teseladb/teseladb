@@ -33,6 +33,12 @@ pub const MAX_EDGES_RANGE: RangeInclusive<i64> = 16..=64;
 pub const DEFAULT_NUM_EDGE_CANDIDATES: i64 = 100;
 /// The values `numEdgeCandidates` takes.
 pub const NUM_EDGE_CANDIDATES_RANGE: RangeInclusive<i64> = 100..=3200;
+/// How many times `numCandidates` the graph ranks with the quantized vectors (026 FR-092).
+pub const OVERSAMPLING: &str = "oversampling";
+/// Whether the candidates are scored again with the whole vector (026 FR-092).
+pub const RESCORE: &str = "rescore";
+/// The values `oversampling` takes.
+pub const OVERSAMPLING_RANGE: RangeInclusive<i64> = 1..=20;
 
 /// How the vectors of a field are searched.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -84,6 +90,10 @@ pub struct GraphOptions {
     pub method: Option<IndexingMethod>,
     /// `hnswOptions`, when given.
     pub hnsw: Option<HnswOptions>,
+    /// `oversampling`, when given (026 FR-092).
+    pub oversampling: Option<i64>,
+    /// `rescore`, when given (026 FR-092).
+    pub rescore: Option<bool>,
 }
 
 /// A whole number option of `d` at `at` within `range`, or `default`.
@@ -116,7 +126,7 @@ impl GraphOptions {
             let what = format!("cannot be set with \"{INDEXING_METHOD}\" \"{METHOD_FLAT}\"");
             return Err(DefinitionError::shape(&join(at, HNSW_OPTIONS), what));
         }
-        Ok(GraphOptions { method, hnsw })
+        Ok(GraphOptions { method, hnsw, oversampling: None, rescore: None })
     }
 
     /// The method, `hnsw` when absent.

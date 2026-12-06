@@ -70,6 +70,10 @@ pub struct VectorQuery {
     pub parent_filter: Option<Document>,
     /// The paths `parentFilter` reads, in the order given.
     pub parent_filter_paths: Vec<String>,
+    /// `oversampling`: in this query, instead of the field's (026 FR-092).
+    pub oversampling: Option<usize>,
+    /// `rescore`: in this query, instead of the field's (026 FR-092).
+    pub rescore: Option<bool>,
 }
 
 /// The prefilter of the documents over an index with `nestedRoot` (026 FR-073).
@@ -488,6 +492,8 @@ impl VectorQuery {
             filter,
             filter_paths,
             score_mode,
+            oversampling: None,
+            rescore: None,
         })
     }
 
