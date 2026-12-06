@@ -360,6 +360,29 @@ fn an_orphan_weight_in_an_old_ir_version() {
     assert_eq!(loaded.model.graph.initializers.len(), 1);
 }
 
+// The original's graph constructor in IR version 3: a weight that is not a graph input still loads as a constant
+// when a node reads it or a typed graph output names it, as the fuse-conv-*-no-bias graphs of its optimizer tests.
+
+#[test]
+fn an_old_ir_weight_a_node_reads_or_a_typed_output_names_is_a_constant() {
+    let g = graph(
+        "test_graph",
+        &[node("Add", &["X", "w"], &["Y"])],
+        &[tensor_floats("w", &[2], &[1.0, 2.0]), tensor_floats("v", &[2], &[3.0, 4.0])],
+        &[value_info("X", FLOAT, &[2])],
+        &[value_info("Y", FLOAT, &[2]), value_info("v", FLOAT, &[2])],
+    );
+    let file = model(3, &[opset13()], &g).finish();
+    let loaded = load_bytes(&file).unwrap();
+    let graph = &loaded.model.graph;
+    let names = |ids: &[_]| -> Vec<String> {
+        ids.iter().map(|&id| graph.values[id as usize].name.clone()).collect()
+    };
+    assert_eq!(names(&graph.inputs), ["X"]);
+    let weights: Vec<u32> = graph.initializers.iter().map(|i| i.value).collect();
+    assert_eq!(names(&weights), ["w", "v"]);
+}
+
 // GraphTest.MalformedModelEmptySubgraph.
 
 #[test]

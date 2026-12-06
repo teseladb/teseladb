@@ -13,7 +13,7 @@
 //! when it loads one: each Constant node becomes a weight named after its output and the node goes away; the nodes
 //! are put in topological order, the first of the file first; weights and types of values that nothing reads are
 //! dropped, except a weight that backs a graph input; and in a model of IR version 3 or older every weight of the file
-//! must be a graph input. The weights go out in the order of their index, borrowed from the file where they lie, for
+//! must be a graph input, a node's input or output or a typed graph output, and is a constant all the same. The weights go out in the order of their index, borrowed from the file where they lie, for
 //! the importer to write them into the model file. A tensor attribute over 1 MiB goes to that table too. The model's
 //! functions go with it as [`super::function`] converts them. The result passes [`super::check::check_model`].
 
@@ -318,6 +318,24 @@ fn is_constant(node: &onnx::Node<'_>) -> bool {
     node.op_type == CONSTANT && normalize_domain(node.domain).is_empty()
 }
 
+/// The original's graph constructor in IR version 3 or older: a weight does not make a value of its own, so each
+/// weight needs one from a graph input, from a node of the graph that reads or writes it, or from a graph output with
+/// a type. Such a weight is a constant like any other; one without a value fails the load.
+fn old_ir_weights_have_values(
+    g: &onnx::Graph<'_>,
+    input_names: &BTreeSet<&str>,
+) -> Result<(), GraphError> {
+    let mut named: BTreeSet<&str> = input_names.clone();
+    for node in g.nodes.iter().filter(|n| !is_constant(n)) {
+        named.extend(node.inputs.iter().chain(&node.outputs).copied().filter(|n| !n.is_empty()));
+    }
+    named.extend(g.outputs.iter().filter(|v| v.ty.is_some()).map(|v| v.name));
+    match g.initializers.iter().find(|t| !named.contains(t.name)) {
+        Some(t) => Err(GraphError::InitializerNotInput { name: t.name.to_string() }),
+        None => Ok(()),
+    }
+}
+
 impl<'a> Convert<'a> {
     fn weight(&mut self, name: String, t: onnx::TensorProto<'a>) -> Result<u32, GraphError> {
         let dtype = data_type(t.elem, &name)?;
@@ -330,10 +348,8 @@ impl<'a> Convert<'a> {
 
     fn graph(&mut self, g: onnx::Graph<'a>) -> Result<Graph, GraphError> {
         let input_names: BTreeSet<&str> = g.inputs.iter().map(|v| v.name).collect();
-        if self.ir_version < IR_VERSION_WEIGHTS_NOT_INPUTS
-            && let Some(t) = g.initializers.iter().find(|t| !input_names.contains(t.name))
-        {
-            return Err(GraphError::InitializerNotInput { name: t.name.to_string() });
+        if self.ir_version < IR_VERSION_WEIGHTS_NOT_INPUTS {
+            old_ir_weights_have_values(&g, &input_names)?;
         }
         let mut weights = g.initializers;
         let mut nodes = Vec::with_capacity(g.nodes.len());
