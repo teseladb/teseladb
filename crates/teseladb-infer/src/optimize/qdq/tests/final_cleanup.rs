@@ -186,7 +186,7 @@ fn basic_dqqs(
 #[test]
 fn qdq_final_cleanup_transformer_basic_dq_qs_cleanup() {
     // The original turns the optimizers of quantization off at level 1 for these graphs.
-    let options = Options { disable_quant_qdq: true };
+    let options = Options { disable_quant_qdq: true, ..Options::default() };
     for contrib in [false, true] {
         for (a, b, c) in FLAGS {
             for opset in OPSETS {

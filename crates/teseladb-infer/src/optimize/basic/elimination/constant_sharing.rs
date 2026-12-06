@@ -40,6 +40,11 @@ impl GraphTransformer for ConstantSharing {
         "ConstantSharing"
     }
 
+    /// The original's build for inference runs it once a level.
+    fn should_only_apply_once(&self) -> bool {
+        true
+    }
+
     fn apply_impl(
         &self,
         graph: &mut Editor,

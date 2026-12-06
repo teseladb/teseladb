@@ -1,26 +1,14 @@
 // Origin: 78502c3bf3707d5bed7054aed3c38fa2382821d04ebbde41d18a2af2e1f1dc37
+// Origin: 3b98918ecc0bb2d5b7bd3590a08e5fb1298c72dcc6075f85db0b3e22bf69423d
+// Origin: ea1e2eec0b376c857faa87d1ea9e2b44c57fe14a6cc678e7b7a17750842b2b01
 //! The original's tests of `MatMulIntegerToFloatFusion` and `DynamicQuantizeMatMulFusion`, on its graphs of
-//! `test/testdata/transform/fusion`. Its cases of a bias of 8 bits read graphs the pinned copy does not have, and its
-//! cases of half precision and of large tensors run only on another execution provider.
+//! `test/testdata/transform/fusion` and `test/testdata`, and the two cases of its contrib operator tests that check
+//! those fusions at level 2. Its cases of half precision and of large tensors run only on another execution provider.
 
-use super::{CONTRIB, count, count_in, run};
-use crate::model::load;
-use crate::model::{Graph, Weight};
-use crate::onnx::{Limits, NoExternalFiles};
+use super::{CONTRIB, Options, QdqBuilder, count, count_in, graph_file, level2, load_graph, run};
+use crate::model::{AttrValue, Graph};
 use crate::optimize::qdq::{DynamicQuantizeMatMulFusion, MatMulIntegerToFloatFusion};
-use crate::shape::infer_model;
-
-macro_rules! graph_file {
-    ($name:literal) => {
-        include_bytes!(concat!("../testdata/", $name, ".onnx"))
-    };
-}
-
-fn load_graph(bytes: &'static [u8]) -> (Graph, Vec<Weight<'static>>) {
-    let loaded = load(bytes, &Limits::default(), &NoExternalFiles).expect("the model loads");
-    let model = infer_model(&loaded.model, &loaded.weights).expect("the types are inferred");
-    (model.graph, loaded.weights)
-}
+use crate::tensor::DataType;
 
 /// Both fusions, as the original registers them at level 2.
 fn fuse(bytes: &'static [u8]) -> Graph {
@@ -69,4 +57,99 @@ fn matmul_integer_to_float_test() {
     assert_eq!(count(&g, "Mul"), 0);
     assert_eq!(count_in(&g, CONTRIB, "MatMulIntegerToFloat"), 3);
     assert_eq!(count(&g, "Add"), 1);
+}
+
+/// The bias of 8 bits folded into the fusion whichever input of the Add it takes: `position` is the input the graph
+/// gives it before the optimizer runs.
+fn assert_int8_bias_fused(bytes: &'static [u8], position: usize) {
+    let (mut g, mut w) = load_graph(bytes);
+    let add = g.nodes.iter().find(|n| n.op_type == "Add").expect("Expected Add node not found.");
+    assert_eq!(add.inputs.len(), 2);
+    assert_eq!(add.inputs[position], g.value_id("bias"), "Expected bias in input {position}.");
+    run(&[&MatMulIntegerToFloatFusion], &mut g, &mut w);
+    assert_eq!(count(&g, "MatMulInteger"), 0);
+    assert_eq!(count(&g, "Cast"), 0);
+    assert_eq!(count(&g, "Mul"), 0);
+    assert_eq!(count_in(&g, CONTRIB, "MatMulIntegerToFloat"), 1);
+    assert_eq!(count(&g, "Add"), 0);
+}
+
+/// The shapes of the input, the weight and the scale and zero point of the weight of the two contrib cases below:
+/// scalar, per column of a 2D weight, and per column of an ND weight.
+const PER_COLUMN_CASES: [(&[usize], &[usize], &[usize]); 4] = [
+    (&[5, 4, 3], &[3, 4], &[1]),
+    (&[5, 4, 3], &[3, 4], &[4]),
+    (&[5, 4, 3], &[3, 4], &[1, 4]),
+    (&[15, 14, 13], &[15, 13, 27], &[15, 1, 27]),
+];
+
+/// An `i8` weight of `dims` with values of half the range of the type, in place of the original's random ones.
+fn half_range_i8(t: &mut QdqBuilder, dims: &[usize]) -> String {
+    let n: usize = dims.iter().product();
+    let values: Vec<f64> = (0..n).map(|i| f64::from(i8::MIN / 2) + (i % 128) as f64).collect();
+    t.initializer(DataType::I8, dims, &values)
+}
+
+/// `Cast(MatMulInteger) * (a_scale * b_scale)` as the two contrib cases build it, at level 2 of opset 12.
+fn integer_matmul_then_scales(
+    t: &mut QdqBuilder,
+    a: &str,
+    a_zp: &str,
+    a_scale: &str,
+    weight: &str,
+    b: &[usize],
+) {
+    let output = t.output();
+    let b_zp = t.input(DataType::I8, b);
+    let product = t.intermediate();
+    t.node("MatMulInteger", &[a, weight, a_zp, &b_zp], &[&product]);
+    let cast = t.intermediate();
+    let node = t.node("Cast", &[&product], &[&cast]);
+    t.attribute(node, "to", AttrValue::Int(i64::from(DataType::F32.format_code())));
+    let b_scale = t.input(DataType::F32, b);
+    let scales = t.intermediate();
+    t.node("Mul", &[a_scale, &b_scale], &[&scales]);
+    t.node("Mul", &[&scales, &cast], &[&output]);
+}
+
+/// The original's `MatMulIntegerToFloat.MatMulInteger_With_ZeroPoint` (`contrib_ops/matmul_integer_to_float_test.cc`).
+#[test]
+fn matmul_integer_with_zero_point() {
+    for (input, weight, b) in PER_COLUMN_CASES {
+        let mut t = QdqBuilder::new(12, false);
+        let a = t.input(DataType::U8, input);
+        let weight = half_range_i8(&mut t, weight);
+        let a_zp = t.input(DataType::U8, &[1]);
+        let a_scale = t.input(DataType::F32, &[1]);
+        integer_matmul_then_scales(&mut t, &a, &a_zp, &a_scale, &weight, b);
+        let (mut g, mut w) = t.build();
+        level2(&mut g, &mut w, Options::default());
+        assert_eq!(count_in(&g, CONTRIB, "MatMulIntegerToFloat"), 1, "{input:?} {b:?}");
+    }
+}
+
+/// The original's `DynamicQuantizeMatMul.B_PerColumn_ND` (`contrib_ops/dynamic_quantize_matmul_test.cc`).
+#[test]
+fn dynamic_quantize_matmul_b_per_column_nd() {
+    for (input, weight, b) in PER_COLUMN_CASES {
+        let mut t = QdqBuilder::new(12, false);
+        let x = t.input(DataType::F32, input);
+        let weight = half_range_i8(&mut t, weight);
+        let (quantized, scale, zp) = (t.intermediate(), t.intermediate(), t.intermediate());
+        t.node("DynamicQuantizeLinear", &[&x], &[&quantized, &scale, &zp]);
+        integer_matmul_then_scales(&mut t, &quantized, &zp, &scale, &weight, b);
+        let (mut g, mut w) = t.build();
+        level2(&mut g, &mut w, Options::default());
+        assert_eq!(count_in(&g, CONTRIB, "DynamicQuantizeMatMul"), 1, "{input:?} {b:?}");
+    }
+}
+
+#[test]
+fn matmul_integer_to_float_fusion_int8_bias_input0() {
+    assert_int8_bias_fused(graph_file!("matmul_integer_to_float_int8_bias_initializer_index1"), 1);
+}
+
+#[test]
+fn matmul_integer_to_float_fusion_int8_bias_input1() {
+    assert_int8_bias_fused(graph_file!("matmul_integer_to_float_int8_bias_initializer_index0"), 0);
 }
