@@ -75,7 +75,13 @@ impl Options {
 
     /// The bytes of the second-level cache for the run of `ctx`.
     fn l2_cache_size(&self, ctx: &KernelContext<'_>) -> usize {
-        [self.l2_cache_size, ctx.l2_cache_size()]
+        self.l2_cache_size_given(ctx.l2_cache_size())
+    }
+
+    /// The bytes of the second-level cache for a run the executor gives `given` bytes (0 for none): the kernel's own,
+    /// else `given`, else those of the CPU's identification words. The attention by blocks runs only when it is not 0.
+    pub(super) fn l2_cache_size_given(&self, given: usize) -> usize {
+        [self.l2_cache_size, given]
             .into_iter()
             .find(|&size| size > 0)
             .unwrap_or_else(platform::cache::l2_cache_size)

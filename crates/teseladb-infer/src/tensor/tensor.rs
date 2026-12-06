@@ -124,24 +124,53 @@ impl From<ShapeError> for TensorError {
 }
 
 /// The memory a job has for its tensors (`contracts/graph-runtime.md`, «Ejecución»): a limit in bytes and what is
-/// reserved. A tensor that does not fit fails before it reserves anything.
+/// reserved. A tensor that does not fit fails before it reserves anything. It keeps the statistics of the original's
+/// arena (`AllocatorStats`): the reservations of one byte or more, the most bytes reserved at once and the largest
+/// reservation.
 #[derive(Debug)]
 pub struct JobMemory {
     limit: usize,
     used: usize,
+    allocations: u64,
+    peak: usize,
+    largest: usize,
 }
 
 impl JobMemory {
     /// Memory of `limit` bytes, none reserved.
     #[must_use]
     pub fn new(limit: usize) -> JobMemory {
-        JobMemory { limit, used: 0 }
+        JobMemory { limit, used: 0, allocations: 0, peak: 0, largest: 0 }
+    }
+
+    /// The limit in bytes.
+    #[must_use]
+    pub fn limit(&self) -> usize {
+        self.limit
     }
 
     /// Bytes reserved.
     #[must_use]
     pub fn used(&self) -> usize {
         self.used
+    }
+
+    /// Reservations of one byte or more so far.
+    #[must_use]
+    pub fn allocations(&self) -> u64 {
+        self.allocations
+    }
+
+    /// The most bytes reserved at once so far.
+    #[must_use]
+    pub fn peak(&self) -> usize {
+        self.peak
+    }
+
+    /// The largest reservation so far.
+    #[must_use]
+    pub fn largest(&self) -> usize {
+        self.largest
     }
 
     /// Bytes left.
@@ -156,10 +185,25 @@ impl JobMemory {
     ///
     /// [`TensorError::OutOfMemory`] if they do not fit; nothing is reserved then.
     pub fn reserve(&mut self, bytes: usize) -> Result<(), TensorError> {
+        self.check(bytes)?;
+        if bytes > 0 {
+            self.used += bytes;
+            self.allocations += 1;
+            self.peak = self.peak.max(self.used);
+            self.largest = self.largest.max(bytes);
+        }
+        Ok(())
+    }
+
+    /// Whether `bytes` fit, without reserving them.
+    ///
+    /// # Errors
+    ///
+    /// [`TensorError::OutOfMemory`] if they do not.
+    pub fn check(&self, bytes: usize) -> Result<(), TensorError> {
         if bytes > self.available() {
             return Err(TensorError::OutOfMemory { requested: bytes, available: self.available() });
         }
-        self.used += bytes;
         Ok(())
     }
 
