@@ -1367,6 +1367,25 @@ fn top_3_all_same_f64(opset_version: i64, largest: i64) {
     );
 }
 
+// TopKOperator.EmptyOuterDimension (fix between 1.29.0 and 1.31.1, 026 T338)
+#[test]
+fn empty_outer_dimension() {
+    for opset in [9, 11] {
+        let mut test = OpTester::with_opset("TopK", opset);
+        test.add_attribute_int("axis", 1);
+        if opset == 9 {
+            test.add_attribute_int("k", 1);
+        }
+        test.add_input::<f32>(&[0, 5], &[]);
+        if opset >= 10 {
+            test.add_input::<i64>(&[1], &[1]);
+        }
+        test.add_output::<f32>(&[0, 1], &[]);
+        test.add_output::<i64>(&[0, 1], &[]);
+        test.run();
+    }
+}
+
 // TopKOperator.Top1DefaultAxisOpset9
 #[test]
 fn top1_default_axis_opset9() {
