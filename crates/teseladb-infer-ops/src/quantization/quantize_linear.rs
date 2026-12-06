@@ -332,6 +332,10 @@ impl OpKernel for QuantizeLinear {
             other => Err(invalid(format!("QuantizeLinear does not write {other:?}"))),
         }
     }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
+    }
 }
 
 pub(crate) fn create_quantize(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
@@ -339,7 +343,7 @@ pub(crate) fn create_quantize(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>
     Ok(Box::new(QuantizeLinear {
         axis,
         block_size: block_size as usize,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
     }))
 }
 

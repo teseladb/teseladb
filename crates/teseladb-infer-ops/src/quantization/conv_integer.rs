@@ -191,12 +191,16 @@ impl OpKernel for ConvInteger {
         }
         Ok(())
     }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (None, Some(self.kernel.name()))
+    }
 }
 
 fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     Ok(Box::new(ConvInteger {
         conv_attrs: ConvAttributes::new(info)?,
-        kernel: QuantKernel::detect(),
+        kernel: crate::cpu::quant_kernel(info),
     }))
 }
 

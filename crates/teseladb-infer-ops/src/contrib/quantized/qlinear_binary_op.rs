@@ -13,7 +13,7 @@ use teseladb_infer_math::platform::FloatKernel;
 use teseladb_infer_math::quant::{QLinearParams, QuantError, qlinear_add, qlinear_mul};
 
 use super::common::{Q8, quant_error, scale_at, zero_point_at};
-use crate::math::binary::broadcast::Layout;
+use crate::math::binary::broadcast::{Layout, Split};
 
 /// A binary kernel of `teseladb-infer-math`.
 type BinaryFn<T> =
@@ -26,18 +26,18 @@ struct QLinearBinary<T> {
     _t: PhantomData<T>,
 }
 
-pub(super) fn create_add<T: Q8>(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+pub(super) fn create_add<T: Q8>(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     Ok(Box::new(QLinearBinary::<T> {
         op: qlinear_add::<T>,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
         _t: PhantomData,
     }))
 }
 
-pub(super) fn create_mul<T: Q8>(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+pub(super) fn create_mul<T: Q8>(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     Ok(Box::new(QLinearBinary::<T> {
         op: qlinear_mul::<T>,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
         _t: PhantomData,
     }))
 }
@@ -123,7 +123,9 @@ impl<T: Q8> OpKernel for QLinearBinary<T> {
                 Err(_) => T::default(),
             }
         };
-        layout.fill(parallel, c, &one);
+        // Split as the original's `QLinearImpl` splits its broadcast: elements of one byte, a unit cost of 1.
+        let split = Split::of_two(shapes[0].dims(), shapes[1].dims(), (1, 1, 1), 1.0);
+        layout.fill(parallel, Some(&split), c, &one);
         Ok(())
     }
 }

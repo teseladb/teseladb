@@ -151,6 +151,12 @@ impl SymmPackedB {
     pub fn k(&self) -> usize {
         self.k
     }
+
+    /// The bytes the packed `B` keeps: its column sums and its panels.
+    #[must_use]
+    pub fn size_in_bytes(&self) -> usize {
+        self.sums.len() * size_of::<i32>() + self.panels.len()
+    }
 }
 
 /// The shape of every product of a batch (`MLAS_GEMM_QUANT_SHAPE_PARAMS`, with both signs set).

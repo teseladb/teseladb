@@ -49,8 +49,8 @@ pub(super) fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelE
     Ok(Box::new(QAttention {
         base: AttentionBase::new(info, true)?,
         packed: None,
-        quant_kernel: QuantKernel::detect(),
-        kernel: FloatKernel::detect(),
+        quant_kernel: crate::cpu::quant_kernel(info),
+        kernel: crate::cpu::float_kernel(info),
     }))
 }
 
@@ -185,6 +185,31 @@ impl OpKernel for QAttention {
             .collect::<Result<Vec<_>, _>>()?;
         self.packed = Some(PackedWeights { heads, shape: *weights.shape() });
         Ok(true)
+    }
+
+    fn packed_bytes(&self) -> usize {
+        self.packed.as_ref().map_or(0, |p| p.heads.iter().map(PackedQuantB::size_in_bytes).sum())
+    }
+
+    /// The weights of each head of Q, K and V packed, the same with every kernel: the panels have one layout for all
+    /// of them.
+    fn pre_pack_bound(&self, input: usize, weights: &Tensor<'_>) -> Option<usize> {
+        if input != IN_WEIGHTS || weights.shape().rank() != 2 {
+            return None;
+        }
+        let dims = weights.shape().dims();
+        let (input_hidden_size, hidden_size_x3) = (dims[0], dims[1]);
+        let hidden_size = hidden_size_x3 / 3;
+        let n = self.base.num_heads;
+        if hidden_size == 0 || hidden_size % n != 0 || hidden_size_x3 != 3 * hidden_size {
+            return None;
+        }
+        let head = PackedQuantB::bytes_for(hidden_size / n, input_hidden_size);
+        Some(head.and_then(|h| h.checked_mul(3 * n)).unwrap_or(usize::MAX))
+    }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), Some(self.quant_kernel.name()))
     }
 
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {

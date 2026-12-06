@@ -22,6 +22,12 @@ pub(crate) fn is_scalar_or_1_element_vector(t: &Tensor<'_>) -> bool {
 /// The bytes of a tensor of `u8` or `i8`, each `i8` as its two's complement byte (the original reads both through
 /// `DataRaw`).
 pub(crate) fn bytes<'t>(t: &'t Tensor<'_>) -> Result<Cow<'t, [u8]>, KernelError> {
+    // A weight of the file is borrowed: its bytes are those of its elements, one per element.
+    if let Some(raw) = t.borrowed_bytes()
+        && matches!(t.dtype(), DataType::U8 | DataType::I8)
+    {
+        return Ok(Cow::Borrowed(raw));
+    }
     match t.dtype() {
         DataType::U8 => Ok(Cow::Borrowed(t.as_slice::<u8>()?)),
         DataType::I8 => Ok(Cow::Owned(t.as_slice::<i8>()?.iter().map(|&v| v as u8).collect())),

@@ -48,6 +48,34 @@ fn mean_variance_normalization_case(opset: i64) {
     test.add_output::<f32>(&[1, 1, 1, 2], &[-1.0, 1.0]).run();
 }
 
+/// Tasks LayerNormalization of `rows` rows of `[1, -1, 1, -1]` and InstanceNormalization of the same values as
+/// `[rows, 1, 4]` run with 3 threads.
+fn tasks_of_norms(rows: usize) -> (usize, usize) {
+    let x: Vec<f32> = (0..rows * 4).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+    let mut layer = OpTester::with_opset("LayerNormalization", LATEST_OPSET);
+    layer.set_threads(3);
+    layer.add_attribute_float("epsilon", 0.0);
+    layer.add_input::<f32>(&[rows, 4], &x).add_input::<f32>(&[4], &[1.0; 4]);
+    layer.add_output::<f32>(&[rows, 4], &x).run();
+    let mut instance = OpTester::with_opset("InstanceNormalization", LATEST_OPSET);
+    instance.set_threads(3);
+    instance.add_attribute_float("epsilon", 0.0);
+    instance.add_input::<f32>(&[rows, 1, 4], &x);
+    instance.add_input::<f32>(&[1], &[1.0]).add_input::<f32>(&[1], &[0.0]);
+    instance.add_output::<f32>(&[rows, 1, 4], &x).run();
+    (layer.tasks_run(), instance.tasks_run())
+}
+
+/// LayerNormalization hands its rows to `TryBatchParallelFor` with 0 batches (`nn/layer_norm_impl.cc:612-626`): one
+/// batch per thread, at most one per row; InstanceNormalization loops over its rows on the calling thread
+/// (`nn/instance_norm.cc:38`).
+#[test]
+fn layer_norm_splits_its_rows_one_batch_per_thread_and_instance_norm_does_not_split() {
+    assert_eq!(tasks_of_norms(1), (0, 0));
+    assert_eq!(tasks_of_norms(2), (2, 0));
+    assert_eq!(tasks_of_norms(1_000), (3, 0));
+}
+
 fn layer_norm_case<T: Element>(opset: i64, of: fn(f64) -> T) {
     let mut test = OpTester::with_opset("LayerNormalization", opset);
     test.add_attribute_float("epsilon", 0.0);

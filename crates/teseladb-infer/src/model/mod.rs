@@ -67,7 +67,8 @@ pub enum GraphError {
         /// The subgraph.
         graph: String,
     },
-    /// A weight that is not an input of its graph, in a model of IR version 3 or older.
+    /// A weight that is not an input of its graph, nor read or written by one of its nodes, nor a typed graph
+    /// output, in a model of IR version 3 or older.
     InitializerNotInput {
         /// The weight.
         name: String,
@@ -229,7 +230,11 @@ impl fmt::Display for GraphError {
             }
             GraphError::NoOutputs { graph } => write!(f, "subgraph '{graph}' has no outputs"),
             GraphError::InitializerNotInput { name } => {
-                write!(f, "initializer '{name}' is not a graph input, as IR version 3 requires")
+                write!(
+                    f,
+                    "initializer '{name}' has no value: in IR version 3 it must be a graph input, a node's input \
+                     or output, or a typed graph output"
+                )
             }
             GraphError::ConstantWithoutValue { node } => {
                 write!(f, "Constant node '{node}' has no data attributes")

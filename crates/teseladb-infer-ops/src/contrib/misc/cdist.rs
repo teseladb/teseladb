@@ -34,7 +34,7 @@ pub(super) fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelE
         b"euclidean" => Mode::Euclidean,
         _ => return Err(invalid("Not implemented")),
     };
-    Ok(Box::new(CDist { mode, kernel: FloatKernel::detect() }))
+    Ok(Box::new(CDist { mode, kernel: crate::cpu::float_kernel(info) }))
 }
 
 /// The floats of the kernel.

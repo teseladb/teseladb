@@ -183,3 +183,8 @@ MatMulInteger
 QLinearConv
 QLinearMatMul
 QuantizeLinear
+
+# Control flow (exec/controlflow, T278).
+If
+Loop
+Scan

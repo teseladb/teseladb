@@ -50,7 +50,7 @@ pub(crate) struct MatMulIntegerBase {
 impl MatMulIntegerBase {
     pub(crate) fn new(info: &KernelInfo<'_>, b_index: usize) -> MatMulIntegerBase {
         MatMulIntegerBase {
-            kernel: QuantKernel::detect(),
+            kernel: crate::cpu::quant_kernel(info),
             a_signed: info.input_type(0) == Some(DataType::I8),
             b_index,
             packed_b: None,
@@ -81,6 +81,21 @@ impl MatMulIntegerBase {
             .map_err(|e| invalid(e.to_string()))?;
         self.packed_b = Some(PackedB { packed, shape: *weight.shape(), signed });
         Ok(true)
+    }
+
+    /// The bytes of the packed `B`.
+    pub(crate) fn packed_bytes(&self) -> usize {
+        self.packed_b.as_ref().map_or(0, |p| p.packed.size_in_bytes())
+    }
+
+    /// The bytes of `B` once packed, the same with every kernel: the panels have one layout for all of them.
+    pub(crate) fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
+        if input != self.b_index || weight.shape().rank() != 2 {
+            return None;
+        }
+        let (rows, cols) = (weight.shape().dims()[0], weight.shape().dims()[1]);
+        let (k, n) = if self.b_transposed { (cols, rows) } else { (rows, cols) };
+        Some(PackedQuantB::bytes_for(n, k).unwrap_or(usize::MAX))
     }
 
     /// `B` of the run: the packed weight, or the input's bytes, with its shape and sign.
@@ -155,6 +170,14 @@ impl OpKernel for MatMulInteger {
         self.base.pre_pack(input, weight)
     }
 
+    fn packed_bytes(&self) -> usize {
+        self.base.packed_bytes()
+    }
+
+    fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
+        self.base.pre_pack_bound(input, weight)
+    }
+
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
         let a = ctx.required_input(0)?;
         let b_input = if self.base.packed_b.is_some() { None } else { ctx.input(IN_B) };
@@ -208,6 +231,10 @@ impl OpKernel for MatMulInteger {
             )?;
         }
         Ok(())
+    }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (None, Some(self.base.kernel.name()))
     }
 }
 

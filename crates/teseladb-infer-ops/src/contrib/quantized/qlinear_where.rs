@@ -75,7 +75,7 @@ struct QLinearWhere<T> {
 }
 
 fn create_typed<T: Q8>(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    let kernel = FloatKernel::detect();
+    let kernel = crate::cpu::float_kernel(info);
     let constant = |i: usize| info.try_get_constant_input(i);
     let (mut x_fixed, mut y_fixed) = (None, None);
     if let (Some(z_scale), Some(z_zp)) = (constant(7), constant(8)) {
@@ -145,7 +145,8 @@ impl<T: Q8> OpKernel for QLinearWhere<T> {
             vec![0u8; layout.shape().size().map_err(|e| KernelError::Tensor(e.into()))?];
         let pick =
             |o: &[usize]| if condition[o[0]] { x_map.apply(x[o[1]]) } else { y_map.apply(y[o[2]]) };
-        layout.fill(parallel, &mut z_bytes, &pick);
+        // The original's variadic broadcast of Where walks on the calling thread.
+        layout.fill(parallel, None, &mut z_bytes, &pick);
         let z = ctx.required_output(0, layout.shape())?.as_mut_slice::<T>()?;
         for (out, &byte) in z.iter_mut().zip(&z_bytes) {
             *out = T::from_i32(i32::from(byte));

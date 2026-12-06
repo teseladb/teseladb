@@ -122,7 +122,7 @@ pub(super) fn create_dynamic(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>,
     let mut base = MatMulIntegerBase::new(info, IN_B);
     // A is quantized to uint8.
     base.a_signed = false;
-    Ok(Box::new(DynamicQuantizeMatMul { base, kernel: FloatKernel::detect() }))
+    Ok(Box::new(DynamicQuantizeMatMul { base, kernel: crate::cpu::float_kernel(info) }))
 }
 
 pub(super) fn create_to_float(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
@@ -132,6 +132,18 @@ pub(super) fn create_to_float(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>
 impl OpKernel for DynamicQuantizeMatMul {
     fn pre_pack(&mut self, input: usize, weight: &Tensor<'_>) -> Result<bool, KernelError> {
         self.base.pre_pack(input, weight)
+    }
+
+    fn packed_bytes(&self) -> usize {
+        self.base.packed_bytes()
+    }
+
+    fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
+        self.base.pre_pack_bound(input, weight)
+    }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), Some(self.base.kernel.name()))
     }
 
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
@@ -192,6 +204,18 @@ impl OpKernel for MatMulIntegerToFloat {
         self.base.pre_pack(input, weight)
     }
 
+    fn packed_bytes(&self) -> usize {
+        self.base.packed_bytes()
+    }
+
+    fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
+        self.base.pre_pack_bound(input, weight)
+    }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (None, Some(self.base.kernel.name()))
+    }
+
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
         let a = ctx.required_input(0)?;
         let b = if self.base.packed_b.is_some() { None } else { ctx.input(IN_B) };
@@ -243,6 +267,7 @@ fn apply_scale(
     let layout = Layout::with_shape(shape, &[shape, *scale.shape()])?;
     let values = y.as_slice::<f32>()?.to_vec();
     let out = y.as_mut_slice::<f32>()?;
-    layout.fill(parallel, out, &|o: &[usize]| values[o[0]] * scale_values[o[1]]);
+    // The original's `ScaleOutput` broadcasts without its thread pool: the calling thread.
+    layout.fill(parallel, None, out, &|o: &[usize]| values[o[0]] * scale_values[o[1]]);
     Ok(())
 }

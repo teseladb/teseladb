@@ -126,6 +126,10 @@ impl OpKernel for Conv {
         let geometry = (&strides[..], &dilations[..], &pads[..]);
         self.compute_any_rank((n, c, m), shapes, geometry, (x_data, w_data, b_data), beta, y)
     }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
+    }
 }
 
 /// The spatial shapes of a convolution.
@@ -198,7 +202,7 @@ pub(crate) fn create_with_activation(
 ) -> Result<Box<dyn OpKernel>, KernelError> {
     Ok(Box::new(Conv {
         conv_attrs: ConvAttributes::new(info)?,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
         activation,
     }))
 }

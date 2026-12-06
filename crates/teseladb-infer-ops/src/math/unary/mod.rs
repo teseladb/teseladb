@@ -21,22 +21,65 @@
 //! error function and hyperbolic tangent of `teseladb-infer-math` with the fastest kernel of the CPU, as the original
 //! runs those of its math library; their double kernels, Eigen's in the original, the functions of Rust's library.
 //!
-//! The work is split over the job's threads in stretches of [`ELEMENTS_PER_TASK`] elements, as the original splits
-//! its element-wise work over its thread pool.
+//! The work is split over the job's threads as each original kernel splits it ([`Split`]): the kernels of the
+//! original's `ElementWiseRangedTransform` (Abs, Neg, Floor, Ceil, Reciprocal, Sqrt, Exp, Log and Tanh) by the cost of
+//! their functor, Erf in its stretches of [`ELEMENTS_PER_TASK`] elements, and the rest, which the original computes
+//! with Eigen in one call, on the calling thread.
 
-use std::borrow::Cow;
 use std::marker::PhantomData;
 
+use teseladb_infer::exec::parallel::{
+    TensorOpCost, try_batch_parallel_for_stretches, try_parallel_for_result,
+};
 use teseladb_infer::exec::{
     KernelContext, KernelDef, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
     OpKernel, Parallel,
 };
-use teseladb_infer::tensor::{DataType, Element, Tensor, TensorError};
+use teseladb_infer::tensor::{DataType, Element, Tensor};
 use teseladb_infer_math::func::{self, FuncError};
 use teseladb_infer_math::platform::FloatKernel;
 
-/// Elements of one task of the split over the job's threads; the original's Erf uses the same length per task.
+/// Elements of one task of the original's Erf (`math/element_wise_ops.cc:2041`) and Gelu (`tensor/gelu.cc:59`).
 pub const ELEMENTS_PER_TASK: usize = 4096;
+
+/// How a kernel splits its element-wise work over the job's threads, as its original kernel does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Split {
+    /// On the calling thread, in one call: the original computes with Eigen without its thread pool.
+    None,
+    /// The original's `TryParallelFor` over the elements with the cost of its functor, `{sizeof(T), sizeof(T),
+    /// Cost()}` (`element_wise_ranged_transform.h:101`): the functor's cycles per element.
+    Cost(f64),
+    /// The original's tasks of a fixed number of elements handed to `TryBatchParallelFor` with 0 batches.
+    Stretches(usize),
+}
+
+/// `f` over `x` into `y`, of the same length, split over the job's threads by `split`; `f` gets a stretch of `x` and
+/// the same stretch of `y`. The first error of a stretch, in their order.
+pub(crate) fn split_map<I: Element + Sync, O: Element + Send, E: Send>(
+    parallel: &dyn Parallel,
+    split: Split,
+    x: &[I],
+    y: &mut [O],
+    f: &(dyn Fn(&[I], &mut [O]) -> Result<(), E> + Sync),
+) -> Result<(), E> {
+    match split {
+        Split::None => f(x, y),
+        Split::Cost(cycles) => {
+            let cost = TensorOpCost {
+                bytes_loaded: size_of::<I>() as f64,
+                bytes_stored: size_of::<O>() as f64,
+                compute_cycles: cycles,
+            };
+            try_parallel_for_result(parallel, y, 1, &cost, |range, out| f(&x[range], out))
+        }
+        Split::Stretches(stretch) => {
+            try_batch_parallel_for_stretches(parallel, y, stretch, |first, out| {
+                f(&x[first..first + out.len()], out)
+            })
+        }
+    }
+}
 
 /// The name of the type constraint of the input and the output of most of the family.
 const T: &str = "T";
@@ -51,6 +94,8 @@ pub trait UnaryFn: 'static {
     type In: Element + Sync;
     /// Element type of the output.
     type Out: Element + Send;
+    /// How the work splits over the job's threads: none unless the original's kernel is a functor with a cost.
+    const SPLIT: Split = Split::None;
     /// The output element of an input element.
     fn apply(x: Self::In) -> Self::Out;
 }
@@ -58,59 +103,45 @@ pub trait UnaryFn: 'static {
 /// The kernel of an element-wise function.
 struct Unary<F>(PhantomData<fn() -> F>);
 
-/// The elements of a tensor: borrowed from an owned one, copied from one over borrowed bytes (a weight).
-pub(crate) fn elements<'t, E: Element>(
-    tensor: &'t Tensor<'_>,
-) -> Result<Cow<'t, [E]>, KernelError> {
-    match tensor.as_slice::<E>() {
-        Ok(values) => Ok(Cow::Borrowed(values)),
-        Err(TensorError::Borrowed) => Ok(Cow::Owned(tensor.to_vec::<E>()?)),
-        Err(e) => Err(e.into()),
-    }
+/// The elements of a tensor, read where they lie: an owned buffer or a weight over the bytes of the model file.
+pub(crate) fn elements<'t, E: Element>(tensor: &'t Tensor<'_>) -> Result<&'t [E], KernelError> {
+    Ok(tensor.as_slice::<E>()?)
 }
 
-/// Writes `f` of each element of `x` to `y`, in stretches of [`ELEMENTS_PER_TASK`] over the job's threads.
-fn map<I: Element + Sync, O: Element + Send>(
+/// Writes `f` of each element of `x` to `y`, split over the job's threads by `split`.
+pub(crate) fn map<I: Element + Sync, O: Element + Send>(
     parallel: &dyn Parallel,
+    split: Split,
     x: &[I],
     y: &mut [O],
-    f: fn(I) -> O,
+    f: &(dyn Fn(I) -> O + Sync),
 ) {
-    let apply = |out: &mut [O], input: &[I]| {
-        for (o, &v) in out.iter_mut().zip(input) {
+    let done: Result<(), std::convert::Infallible> = split_map(parallel, split, x, y, &|x, y| {
+        for (o, &v) in y.iter_mut().zip(x) {
             *o = f(v);
         }
-    };
-    if parallel.degree_of_parallelism() <= 1 || x.len() <= ELEMENTS_PER_TASK {
-        apply(y, x);
-        return;
-    }
-    let mut tasks: Vec<_> = y
-        .chunks_mut(ELEMENTS_PER_TASK)
-        .zip(x.chunks(ELEMENTS_PER_TASK))
-        .map(|(out, input)| move || apply(out, input))
-        .collect();
-    let mut refs: Vec<&mut (dyn FnMut() + Send)> =
-        tasks.iter_mut().map(|t| t as &mut (dyn FnMut() + Send)).collect();
-    parallel.run(&mut refs);
+        Ok(())
+    });
+    let Ok(()) = done;
 }
 
-/// Computes output 0, of the shape of input 0, element by element with `f`.
+/// Computes output 0, of the shape of input 0, element by element with `f`, split by `split`.
 fn compute_with<I: Element + Sync, O: Element + Send>(
     ctx: &mut KernelContext<'_>,
+    split: Split,
     f: fn(I) -> O,
 ) -> Result<(), KernelError> {
     let input = ctx.required_input(0)?;
     let parallel = ctx.parallel();
     let x = elements::<I>(input)?;
     let y = ctx.required_output(0, *input.shape())?;
-    map(parallel, &x, y.as_mut_slice::<O>()?, f);
+    map(parallel, split, x, y.as_mut_slice::<O>()?, &f);
     Ok(())
 }
 
 impl<F: UnaryFn> OpKernel for Unary<F> {
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
-        compute_with::<F::In, F::Out>(ctx, F::apply)
+        compute_with::<F::In, F::Out>(ctx, F::SPLIT, F::apply)
     }
 }
 
@@ -122,11 +153,12 @@ fn create<F: UnaryFn>(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, Kerne
 /// A vectorized function of `teseladb-infer-math` from one buffer of `f32` into another of the same length.
 type VectorFn = fn(FloatKernel, &[f32], &mut [f32]) -> Result<(), FuncError>;
 
-/// The float kernel of Exp, Erf or Tanh: the vectorized function on the CPU's fastest kernel, chosen when the kernel
-/// is built, over stretches of [`ELEMENTS_PER_TASK`] on the job's threads.
+/// The float kernel of Exp, Erf or Tanh: the vectorized function on the float kernel of the CPU the model is prepared
+/// for, chosen when the kernel is built, split over the job's threads as the original's kernel splits it.
 struct Vectorized {
     f: VectorFn,
     kernel: FloatKernel,
+    split: Split,
 }
 
 fn func_error(e: FuncError) -> KernelError {
@@ -141,51 +173,48 @@ impl OpKernel for Vectorized {
         let y = ctx.required_output(0, *input.shape())?;
         let y = y.as_mut_slice::<f32>()?;
         let (f, kernel) = (self.f, self.kernel);
-        if parallel.degree_of_parallelism() <= 1 || x.len() <= ELEMENTS_PER_TASK {
-            return f(kernel, &x, y).map_err(func_error);
-        }
-        let mut results: Vec<Result<(), FuncError>> =
-            vec![Ok(()); x.len().div_ceil(ELEMENTS_PER_TASK)];
-        let mut tasks: Vec<_> = y
-            .chunks_mut(ELEMENTS_PER_TASK)
-            .zip(x.chunks(ELEMENTS_PER_TASK))
-            .zip(results.iter_mut())
-            .map(|((out, input), result)| move || *result = f(kernel, input, out))
-            .collect();
-        let mut refs: Vec<&mut (dyn FnMut() + Send)> =
-            tasks.iter_mut().map(|t| t as &mut (dyn FnMut() + Send)).collect();
-        parallel.run(&mut refs);
-        drop(tasks);
-        results.into_iter().collect::<Result<(), FuncError>>().map_err(func_error)
+        split_map(parallel, self.split, x, y, &|x, y| f(kernel, x, y)).map_err(func_error)
+    }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
     }
 }
 
-/// Builds the float kernel of `f`.
-fn create_vectorized(f: VectorFn) -> Box<dyn OpKernel> {
-    Box::new(Vectorized { f, kernel: FloatKernel::detect() })
+/// Builds the float kernel of `f` on the float kernel of the CPU of `info`, split by `split`.
+fn create_vectorized(info: &KernelInfo<'_>, f: VectorFn, split: Split) -> Box<dyn OpKernel> {
+    Box::new(Vectorized { f, kernel: crate::cpu::float_kernel(info), split })
 }
 
-fn create_exp(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    Ok(create_vectorized(func::exp))
+/// The cycles per element of the original's functors (`math/element_wise_ops.h:35-196`,
+/// `activation/activations.h:189`): Abs, Neg, Floor, Ceil, Reciprocal and Tanh 1, Sqrt and Exp 2, Log 15.
+const CYCLES_OF_ONE: f64 = 1.0;
+const CYCLES_OF_SQRT_AND_EXP: f64 = 2.0;
+const CYCLES_OF_LOG: f64 = 15.0;
+
+fn create_exp(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(create_vectorized(info, func::exp, Split::Cost(CYCLES_OF_SQRT_AND_EXP)))
 }
 
-fn create_erf(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    Ok(create_vectorized(func::erf))
+fn create_erf(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(create_vectorized(info, func::erf, Split::Stretches(ELEMENTS_PER_TASK)))
 }
 
-fn create_tanh(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    Ok(create_vectorized(func::tanh))
+fn create_tanh(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(create_vectorized(info, func::tanh, Split::Cost(CYCLES_OF_ONE)))
 }
 
-/// Declares an element-wise function per element type: `name<type> = |x| expression`.
+/// Declares an element-wise function per element type: `name<type> = |x| expression`, or
+/// `name<type> @ cycles = |x| expression` for a kernel the original splits by the cost of its functor.
 macro_rules! unary_fns {
-    ($($name:ident<$in:ty => $out:ty> = |$x:ident| $body:expr;)*) => {
+    ($($name:ident<$in:ty => $out:ty> $(@ $cycles:ident)? =|$x:ident| $body:expr;)*) => {
         $(
             #[doc = concat!("`", stringify!($name), "` over `", stringify!($in), "`.")]
             pub struct $name;
             impl UnaryFn for $name {
                 type In = $in;
                 type Out = $out;
+                $(const SPLIT: Split = Split::Cost($cycles);)?
                 fn apply($x: $in) -> $out {
                     $body
                 }
@@ -247,32 +276,32 @@ fn float_sign<E: Float>(x: E) -> E {
 }
 
 unary_fns! {
-    AbsF32<f32 => f32> = |x| x.abs();
-    AbsF64<f64 => f64> = |x| x.abs();
-    AbsI8<i8 => i8> = |x| x.wrapping_abs();
-    AbsI16<i16 => i16> = |x| x.wrapping_abs();
-    AbsI32<i32 => i32> = |x| x.wrapping_abs();
-    AbsI64<i64 => i64> = |x| x.wrapping_abs();
-    AbsU8<u8 => u8> = |x| x;
-    AbsU16<u16 => u16> = |x| x;
-    AbsU32<u32 => u32> = |x| x;
-    AbsU64<u64 => u64> = |x| x;
-    NegF32<f32 => f32> = |x| -x;
-    NegF64<f64 => f64> = |x| -x;
-    NegI8<i8 => i8> = |x| x.wrapping_neg();
-    NegI16<i16 => i16> = |x| x.wrapping_neg();
-    NegI32<i32 => i32> = |x| x.wrapping_neg();
-    NegI64<i64 => i64> = |x| x.wrapping_neg();
-    FloorF32<f32 => f32> = |x| x.floor();
-    FloorF64<f64 => f64> = |x| x.floor();
-    CeilF32<f32 => f32> = |x| x.ceil();
-    CeilF64<f64 => f64> = |x| x.ceil();
-    ReciprocalF32<f32 => f32> = |x| 1.0 / x;
-    ReciprocalF64<f64 => f64> = |x| 1.0 / x;
-    SqrtF32<f32 => f32> = |x| x.sqrt();
-    SqrtF64<f64 => f64> = |x| x.sqrt();
-    LogF32<f32 => f32> = |x| x.ln();
-    LogF64<f64 => f64> = |x| x.ln();
+    AbsF32<f32 => f32> @ CYCLES_OF_ONE = |x| x.abs();
+    AbsF64<f64 => f64> @ CYCLES_OF_ONE = |x| x.abs();
+    AbsI8<i8 => i8> @ CYCLES_OF_ONE = |x| x.wrapping_abs();
+    AbsI16<i16 => i16> @ CYCLES_OF_ONE = |x| x.wrapping_abs();
+    AbsI32<i32 => i32> @ CYCLES_OF_ONE = |x| x.wrapping_abs();
+    AbsI64<i64 => i64> @ CYCLES_OF_ONE = |x| x.wrapping_abs();
+    AbsU8<u8 => u8> @ CYCLES_OF_ONE = |x| x;
+    AbsU16<u16 => u16> @ CYCLES_OF_ONE = |x| x;
+    AbsU32<u32 => u32> @ CYCLES_OF_ONE = |x| x;
+    AbsU64<u64 => u64> @ CYCLES_OF_ONE = |x| x;
+    NegF32<f32 => f32> @ CYCLES_OF_ONE = |x| -x;
+    NegF64<f64 => f64> @ CYCLES_OF_ONE = |x| -x;
+    NegI8<i8 => i8> @ CYCLES_OF_ONE = |x| x.wrapping_neg();
+    NegI16<i16 => i16> @ CYCLES_OF_ONE = |x| x.wrapping_neg();
+    NegI32<i32 => i32> @ CYCLES_OF_ONE = |x| x.wrapping_neg();
+    NegI64<i64 => i64> @ CYCLES_OF_ONE = |x| x.wrapping_neg();
+    FloorF32<f32 => f32> @ CYCLES_OF_ONE = |x| x.floor();
+    FloorF64<f64 => f64> @ CYCLES_OF_ONE = |x| x.floor();
+    CeilF32<f32 => f32> @ CYCLES_OF_ONE = |x| x.ceil();
+    CeilF64<f64 => f64> @ CYCLES_OF_ONE = |x| x.ceil();
+    ReciprocalF32<f32 => f32> @ CYCLES_OF_ONE = |x| 1.0 / x;
+    ReciprocalF64<f64 => f64> @ CYCLES_OF_ONE = |x| 1.0 / x;
+    SqrtF32<f32 => f32> @ CYCLES_OF_SQRT_AND_EXP = |x| x.sqrt();
+    SqrtF64<f64 => f64> @ CYCLES_OF_SQRT_AND_EXP = |x| x.sqrt();
+    LogF32<f32 => f32> @ CYCLES_OF_LOG = |x| x.ln();
+    LogF64<f64 => f64> @ CYCLES_OF_LOG = |x| x.ln();
     NotBool<bool => bool> = |x| !x;
     BitwiseNotI8<i8 => i8> = |x| !x;
     BitwiseNotI16<i16 => i16> = |x| !x;
@@ -299,8 +328,8 @@ unary_fns! {
     RoundF64<f64 => f64> = |x| x.round_ties_even();
     IsNaNF32<f32 => bool> = |x| x.is_nan_();
     IsNaNF64<f64 => bool> = |x| x.is_nan_();
-    ExpF64<f64 => f64> = |x| x.exp();
-    TanhF64<f64 => f64> = |x| x.tanh();
+    ExpF64<f64 => f64> @ CYCLES_OF_SQRT_AND_EXP = |x| x.exp();
+    TanhF64<f64 => f64> @ CYCLES_OF_ONE = |x| x.tanh();
 }
 
 /// The kernel of Sign: one kernel for every numeric type, as the original's, which dispatches on the input's type.
@@ -310,16 +339,16 @@ impl OpKernel for Sign {
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
         let dtype = ctx.required_input(0)?.dtype();
         match dtype {
-            DataType::F32 => compute_with::<f32, f32>(ctx, float_sign),
-            DataType::F64 => compute_with::<f64, f64>(ctx, float_sign),
-            DataType::I8 => compute_with::<i8, i8>(ctx, i8::signum),
-            DataType::I16 => compute_with::<i16, i16>(ctx, i16::signum),
-            DataType::I32 => compute_with::<i32, i32>(ctx, i32::signum),
-            DataType::I64 => compute_with::<i64, i64>(ctx, i64::signum),
-            DataType::U8 => compute_with::<u8, u8>(ctx, |x| u8::from(x > 0)),
-            DataType::U16 => compute_with::<u16, u16>(ctx, |x| u16::from(x > 0)),
-            DataType::U32 => compute_with::<u32, u32>(ctx, |x| u32::from(x > 0)),
-            DataType::U64 => compute_with::<u64, u64>(ctx, |x| u64::from(x > 0)),
+            DataType::F32 => compute_with::<f32, f32>(ctx, Split::None, float_sign),
+            DataType::F64 => compute_with::<f64, f64>(ctx, Split::None, float_sign),
+            DataType::I8 => compute_with::<i8, i8>(ctx, Split::None, i8::signum),
+            DataType::I16 => compute_with::<i16, i16>(ctx, Split::None, i16::signum),
+            DataType::I32 => compute_with::<i32, i32>(ctx, Split::None, i32::signum),
+            DataType::I64 => compute_with::<i64, i64>(ctx, Split::None, i64::signum),
+            DataType::U8 => compute_with::<u8, u8>(ctx, Split::None, |x| u8::from(x > 0)),
+            DataType::U16 => compute_with::<u16, u16>(ctx, Split::None, |x| u16::from(x > 0)),
+            DataType::U32 => compute_with::<u32, u32>(ctx, Split::None, |x| u32::from(x > 0)),
+            DataType::U64 => compute_with::<u64, u64>(ctx, Split::None, |x| u64::from(x > 0)),
             DataType::Bool => Err(KernelError::Invalid(format!("Sign of {dtype}"))),
         }
     }
@@ -351,8 +380,8 @@ impl OpKernel for IsInf {
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
         let dtype = ctx.required_input(0)?.dtype();
         match dtype {
-            DataType::F32 => compute_with::<f32, bool>(ctx, self.test()),
-            DataType::F64 => compute_with::<f64, bool>(ctx, self.test()),
+            DataType::F32 => compute_with::<f32, bool>(ctx, Split::None, self.test()),
+            DataType::F64 => compute_with::<f64, bool>(ctx, Split::None, self.test()),
             other => Err(KernelError::Invalid(format!("IsInf of {other}"))),
         }
     }

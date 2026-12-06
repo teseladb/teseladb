@@ -8,7 +8,7 @@
 //! exported model.
 
 use crate::schema::standard::nn::inference::conv_pool_shape;
-use crate::shape::symbolic::{self, fail};
+use crate::shape::symbolic::{self, fail, fail_type};
 use crate::shape::{ConstData, DataPropagationFn, InferenceContext, InferenceFailure, InferenceFn};
 use crate::tensor::{DataType, Dim};
 
@@ -128,7 +128,7 @@ fn expand_dims(ctx: Ctx<'_, '_, '_>) -> Res {
 
 fn matmul_integer16(ctx: Ctx<'_, '_, '_>) -> Res {
     if ctx.input_type(0).is_none() || ctx.input_type(1).is_none() {
-        return Err(fail(
+        return Err(fail_type(
             "inputs are expected to have tensor type and output type should not be null.",
         ));
     }

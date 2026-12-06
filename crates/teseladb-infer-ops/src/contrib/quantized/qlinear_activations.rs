@@ -55,7 +55,7 @@ struct QLinearLookup<T> {
 impl<T: Q8> QLinearLookup<T> {
     /// The kernel, with its table built when the four parameters are constant (`BuildLookupTableIfFixed`).
     fn new(info: &KernelInfo<'_>, activation: Activation) -> Result<Self, KernelError> {
-        let kernel = FloatKernel::detect();
+        let kernel = crate::cpu::float_kernel(info);
         let transform = |x: &[f32], y: &mut [f32]| activation.apply(kernel, x, y);
         let fixed = match (
             info.try_get_constant_input(1),

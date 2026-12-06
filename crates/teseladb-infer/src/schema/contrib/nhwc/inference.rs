@@ -4,7 +4,7 @@
 //! NHWC, as the original's adapter context does.
 
 use crate::schema::standard::nn::inference::conv_pool_shape;
-use crate::shape::symbolic::fail;
+use crate::shape::symbolic::fail_type;
 use crate::shape::{DataPropagationFn, InferenceContext, InferenceFailure, InferenceFn};
 use crate::tensor::{DataType, Dim};
 
@@ -36,16 +36,16 @@ pub(crate) fn scalar_quant_param(
     if ctx.num_inputs() > i {
         let t = ctx
             .input_type(i)
-            .ok_or_else(|| fail("Input data type does not match the expected data type"))?;
+            .ok_or_else(|| fail_type("Input data type does not match the expected data type"))?;
         if t.elem != expected {
-            return Err(fail(format!(
+            return Err(fail_type(format!(
                 "Input data type does not match the expected data type. Current data type is {}",
                 t.elem.map_or(0, DataType::format_code)
             )));
         }
     }
     if ctx.optional_input_shape(i).is_some_and(|s| !s.is_empty()) {
-        return Err(fail("Scale and Zero-point must be a scalar"));
+        return Err(fail_type("Scale and Zero-point must be a scalar"));
     }
     Ok(())
 }
@@ -104,7 +104,7 @@ fn qlinear_average_pool(ctx: Ctx<'_, '_, '_>) -> Res {
     let x = ctx
         .input_type(0)
         .map(|t| t.elem)
-        .ok_or_else(|| fail("inputs are expected to have tensor type."))?;
+        .ok_or_else(|| fail_type("inputs are expected to have tensor type."))?;
     scalar_quant_param(ctx, 1, Some(DataType::F32))?;
     scalar_quant_param(ctx, 2, x)?;
     scalar_quant_param(ctx, 3, Some(DataType::F32))?;
@@ -119,13 +119,13 @@ fn qlinear_average_pool(ctx: Ctx<'_, '_, '_>) -> Res {
 fn qlinear_conv(ctx: Ctx<'_, '_, '_>) -> Res {
     let elem = |ctx: &InferenceContext<'_, '_>, i: usize| ctx.input_type(i).map(|t| t.elem);
     let (Some(x), Some(w)) = (elem(ctx, 0), elem(ctx, 3)) else {
-        return Err(fail("inputs are expected to have tensor type."));
+        return Err(fail_type("inputs are expected to have tensor type."));
     };
     if elem(ctx, 2).is_none_or(|z| z != x) {
-        return Err(fail("input and zero_point pair is expected to have be same type."));
+        return Err(fail_type("input and zero_point pair is expected to have be same type."));
     }
     if elem(ctx, 5).is_none_or(|z| z != w) {
-        return Err(fail("weight and zero_point pair is expected to have same type."));
+        return Err(fail_type("weight and zero_point pair is expected to have same type."));
     }
     ctx.propagate_elem(7, 0)?;
     if ctx.attr_int("channels_last", 0) == 0 {

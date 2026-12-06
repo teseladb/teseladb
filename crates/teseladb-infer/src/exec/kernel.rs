@@ -22,8 +22,10 @@
 
 use std::fmt;
 
+use super::executor::RunError;
 use super::registry::KernelDef;
 use crate::model::{AttrValue, Graph, Node};
+use crate::plan::cpu_adjust::CpuTarget;
 use crate::schema::AttrType;
 use crate::tensor::{DataType, JobMemory, SymbolicShape, Tensor, TensorError, TensorShape};
 
@@ -72,6 +74,9 @@ pub enum KernelError {
     Tensor(TensorError),
     /// An input or an attribute the kernel refuses, with its reason.
     Invalid(String),
+    /// A run of a subgraph of the node failed: the job fails with that failure (the budget, or the node of the
+    /// subgraph that failed).
+    Subgraph(Box<RunError>),
 }
 
 impl fmt::Display for KernelError {
@@ -96,6 +101,7 @@ impl fmt::Display for KernelError {
             }
             KernelError::Tensor(e) => write!(f, "{e}"),
             KernelError::Invalid(reason) => f.write_str(reason),
+            KernelError::Subgraph(e) => write!(f, "{e}"),
         }
     }
 }
@@ -127,29 +133,66 @@ pub trait OpKernel: Send + Sync {
         let _ = (input, weight);
         Ok(false)
     }
+
+    /// The bytes of the weights the kernel keeps after [`OpKernel::pre_pack`], which count in the memory of the
+    /// prepared model; 0 for a kernel that kept none.
+    fn packed_bytes(&self) -> usize {
+        0
+    }
+
+    /// The bytes [`OpKernel::pre_pack`] would keep for the constant weight of input `input`, with the math kernel that
+    /// takes the most among those of every instruction set, whatever the CPU this runs on: the importer works out the
+    /// bound of the prepared model's memory with it. `None` for an input the kernel does not pack.
+    fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
+        let _ = (input, weight);
+        None
+    }
+
+    /// The math kernels the kernel computes with, by the names the math crate gives them: that of the floating-point
+    /// products and that of the 8-bit products, each `None` for a family it does not use. A kernel that chooses one
+    /// takes it from [`KernelInfo::cpu`], so that the prepared model, the bound of its memory and its kernels agree.
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (None, None)
+    }
 }
 
-/// What a kernel is built from: its node, the graph that holds it, its definition and the graph's constant tensors.
+/// What a kernel is built from: its node, the graph that holds it, its definition, the graph's constant tensors and
+/// the CPU it runs on.
 #[derive(Clone, Copy, Debug)]
 pub struct KernelInfo<'a> {
     node: &'a Node,
     graph: &'a Graph,
     def: &'a KernelDef,
-    /// The original's `constant_initialized_tensors_`: the value of each constant of the graph and its tensor.
-    constants: &'a [(u32, Tensor<'a>)],
+    /// The original's `constant_initialized_tensors_`: the value of each constant of the graph and its tensor, borrowed
+    /// from whoever holds the constants (the prepared model, over the bytes of the model file or its own copies).
+    constants: &'a [(u32, &'a Tensor<'a>)],
+    cpu: CpuTarget,
 }
 
 impl<'a> KernelInfo<'a> {
-    /// The information of `node` of `graph`, for the kernel of `def`, with no constant input.
+    /// The information of `node` of `graph`, for the kernel of `def`, with no constant input, on the portable math
+    /// kernels.
     #[must_use]
     pub fn new(node: &'a Node, graph: &'a Graph, def: &'a KernelDef) -> KernelInfo<'a> {
-        KernelInfo { node, graph, def, constants: &[] }
+        KernelInfo { node, graph, def, constants: &[], cpu: CpuTarget::portable() }
+    }
+
+    /// The information for a kernel that runs on `cpu`.
+    #[must_use]
+    pub fn with_cpu(self, cpu: CpuTarget) -> KernelInfo<'a> {
+        KernelInfo { cpu, ..self }
+    }
+
+    /// The math kernels of the CPU the kernel runs on, which choose the layout of the weights it packs (FR-081).
+    #[must_use]
+    pub fn cpu(&self) -> CpuTarget {
+        self.cpu
     }
 
     /// The same information with the constant tensors of the graph, each by its value: the initializers the executor
     /// holds and a graph input cannot replace.
     #[must_use]
-    pub fn with_constant_inputs(self, constants: &'a [(u32, Tensor<'a>)]) -> KernelInfo<'a> {
+    pub fn with_constant_inputs(self, constants: &'a [(u32, &'a Tensor<'a>)]) -> KernelInfo<'a> {
         KernelInfo { constants, ..self }
     }
 
@@ -159,7 +202,7 @@ impl<'a> KernelInfo<'a> {
     #[must_use]
     pub fn try_get_constant_input(&self, index: usize) -> Option<&'a Tensor<'a>> {
         let value = (*self.node.inputs.get(index)?)?;
-        self.constants.iter().find(|(v, _)| *v == value).map(|(_, t)| t)
+        self.constants.iter().find(|(v, _)| *v == value).map(|(_, t)| *t)
     }
 
     /// The node.
@@ -379,6 +422,25 @@ impl Parallel for Sequential {
     }
 }
 
+/// The subgraphs of the node a kernel runs, as the executor of its job runs them (the original's
+/// `SubgraphSessionState` with `utils::ExecuteSubgraph`): with the budget, the memory and the threads of the job that
+/// holds them, and reading by name the values of the graphs around them.
+pub trait Subgraphs {
+    /// Runs the subgraph of attribute `attribute` of the node once, with `feeds` as its inputs in their order, and
+    /// gives its outputs, reserved from `memory`; the caller gives them back.
+    ///
+    /// # Errors
+    ///
+    /// [`KernelError::Subgraph`] with the failure of the run, [`KernelError::MissingAttribute`] for a node without
+    /// that subgraph, and [`KernelError::Invalid`] for feeds that do not match its inputs.
+    fn run(
+        &mut self,
+        attribute: &str,
+        feeds: &[&Tensor<'_>],
+        memory: &mut JobMemory,
+    ) -> Result<Vec<Tensor<'static>>, KernelError>;
+}
+
 /// The slot of an output of a node for one run: the element type it is planned with, `None` for an output the node
 /// does not produce, and the tensor once the kernel asks for it.
 #[derive(Clone, Debug, PartialEq)]
@@ -429,6 +491,8 @@ pub struct KernelContext<'a> {
     /// The bytes of the second-level cache of the machine, as the program read them from its system; 0 when it gave
     /// none.
     l2_cache_size: usize,
+    /// The subgraphs of the node, for a node that has them.
+    subgraphs: Option<&'a mut dyn Subgraphs>,
 }
 
 impl fmt::Debug for KernelContext<'_> {
@@ -454,7 +518,66 @@ impl<'a> KernelContext<'a> {
         memory: &'a mut JobMemory,
         parallel: &'a dyn Parallel,
     ) -> KernelContext<'a> {
-        KernelContext { node, inputs, outputs, memory, parallel, l2_cache_size: 0 }
+        KernelContext { node, inputs, outputs, memory, parallel, l2_cache_size: 0, subgraphs: None }
+    }
+
+    /// The context with the subgraphs of the node, which the kernels of control flow run.
+    #[must_use]
+    pub fn with_subgraphs(mut self, subgraphs: &'a mut dyn Subgraphs) -> KernelContext<'a> {
+        self.subgraphs = Some(subgraphs);
+        self
+    }
+
+    /// Runs the subgraph of attribute `attribute` of the node with `feeds`, and gives its outputs, reserved from the
+    /// memory of the job.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Subgraphs::run`], and [`KernelError::MissingAttribute`] when the context has no subgraphs.
+    pub fn run_subgraph(
+        &mut self,
+        attribute: &str,
+        feeds: &[&Tensor<'_>],
+    ) -> Result<Vec<Tensor<'static>>, KernelError> {
+        match self.subgraphs.as_deref_mut() {
+            Some(subgraphs) => subgraphs.run(attribute, feeds, self.memory),
+            None => Err(KernelError::MissingAttribute { name: attribute.to_string() }),
+        }
+    }
+
+    /// Sets output `index` to `tensor`, reserved from the memory of the job, which the kernel computed whole (the
+    /// original's control flow nodes give their subgraph's outputs this way). For an output the node does not produce
+    /// the tensor is given back.
+    ///
+    /// # Errors
+    ///
+    /// [`KernelError::Invalid`] for a tensor of another element type than the output's, or an output already set; the
+    /// tensor is given back then.
+    pub fn set_output(&mut self, index: usize, tensor: Tensor<'static>) -> Result<(), KernelError> {
+        let Some(slot) = self.outputs.get_mut(index) else {
+            tensor.release(self.memory);
+            return Ok(());
+        };
+        let Some(dtype) = slot.dtype else {
+            tensor.release(self.memory);
+            return Ok(());
+        };
+        let refused = if slot.tensor.is_some() {
+            Some(format!("output {index} set twice"))
+        } else if dtype != tensor.dtype() {
+            Some(format!(
+                "output {index} is of type {dtype} and the node set a tensor of type {}",
+                tensor.dtype()
+            ))
+        } else {
+            None
+        };
+        if let Some(reason) = refused {
+            tensor.release(self.memory);
+            return Err(KernelError::Invalid(reason));
+        }
+        slot.tensor = Some(tensor);
+        Ok(())
     }
 
     /// The context with the size in bytes of the machine's second-level cache, which the program reads from its

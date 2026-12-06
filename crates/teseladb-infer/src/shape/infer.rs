@@ -37,8 +37,10 @@ use super::bodies;
 use super::data_propagation::{DataPropagationContext, ShapeData};
 use super::function::{self, FunctionError, FunctionSource, MAX_FUNCTION_DEPTH, ModelFunctions};
 use super::parser::proto::FunctionText;
-use super::symbolic::fail;
-use super::{ConstData, GraphInferencer, InferenceContext, InferenceFailure, TypeInfo};
+use super::symbolic::{fail, fail_type};
+use super::{
+    ConstData, FailureKind, GraphInferencer, InferenceContext, InferenceFailure, TypeInfo,
+};
 use crate::model::{AttrValue, Attribute, Graph, Model, Node, TensorValue, ValueType, Weight};
 use crate::schema::{self, OpSchema};
 use crate::tensor::{DataType, Dim, SymbolicShape};
@@ -53,35 +55,61 @@ pub struct InferenceError {
     pub op_type: String,
     /// The node's name; may be empty.
     pub node: String,
-    /// The original's message.
+    /// The kind the original raises the failure with; `None` for a refusal that is not one of its inference
+    /// (a node its schema does not take, a value the graph does not hold).
+    pub kind: Option<FailureKind>,
+    /// The original's message, without its kind.
     pub message: String,
 }
 
 impl fmt::Display for InferenceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match (self.op_type.is_empty(), self.node.is_empty()) {
-            (true, _) => f.write_str(&self.message),
-            (false, true) => write!(f, "(op_type:{}): {}", self.op_type, self.message),
-            (false, false) => {
-                write!(f, "(op_type:{}, node name: {}): {}", self.op_type, self.node, self.message)
-            }
+            (true, _) => {}
+            (false, true) => write!(f, "(op_type:{}): ", self.op_type)?,
+            (false, false) => write!(f, "(op_type:{}, node name: {}): ", self.op_type, self.node)?,
         }
+        f.write_str(&self.reason())
     }
 }
 
 impl std::error::Error for InferenceError {}
 
 impl InferenceError {
+    /// The message with the kind the original puts before it (`[TypeInferenceError] ...`), as the original gives it
+    /// after the node it names.
+    #[must_use]
+    pub fn reason(&self) -> String {
+        match self.kind {
+            Some(kind) => format!("[{}] {}", kind.label(), self.message),
+            None => self.message.clone(),
+        }
+    }
+
     fn graph(message: impl Into<String>) -> InferenceError {
-        InferenceError { op_type: String::new(), node: String::new(), message: message.into() }
+        InferenceError {
+            op_type: String::new(),
+            node: String::new(),
+            kind: None,
+            message: message.into(),
+        }
+    }
+
+    fn graph_failure(failure: InferenceFailure) -> InferenceError {
+        InferenceError { kind: Some(failure.kind), ..InferenceError::graph(failure.message) }
     }
 
     fn node(node: &Node, message: impl Into<String>) -> InferenceError {
         InferenceError {
             op_type: node.op_type.clone(),
             node: node.name.clone(),
+            kind: None,
             message: message.into(),
         }
+    }
+
+    fn node_failure(node: &Node, failure: InferenceFailure) -> InferenceError {
+        InferenceError { kind: Some(failure.kind), ..InferenceError::node(node, failure.message) }
     }
 }
 
@@ -104,6 +132,26 @@ pub fn infer_model(model: &Model, weights: &[Weight<'_>]) -> Result<Model, Infer
     engine.graph(&model.graph, &BTreeMap::new(), None)?;
     let mut out = model.clone();
     apply(&engine.inferred, &model.graph, &mut out.graph)?;
+    Ok(out)
+}
+
+/// Infers the types and shapes of the values of a graph of no model functions, and returns the graph with them; the
+/// optimizers infer a node again this way, alone in a graph of its values and constant inputs.
+///
+/// # Errors
+///
+/// [`InferenceError`] as [`infer_model`].
+pub(crate) fn infer_graph(graph: &Graph, weights: &[Weight<'_>]) -> Result<Graph, InferenceError> {
+    let mut engine = Engine {
+        weights,
+        functions: &[],
+        symbolic: BTreeMap::new(),
+        inferred: HashMap::new(),
+        depth: 0,
+    };
+    engine.graph(graph, &BTreeMap::new(), None)?;
+    let mut out = graph.clone();
+    apply(&engine.inferred, graph, &mut out)?;
     Ok(out)
 }
 
@@ -164,7 +212,7 @@ impl<'a, 'd> Engine<'a, 'd> {
                 shape: Some(w.dims.iter().map(|&d| Dim::Value(d)).collect()),
             };
             match scope.types.get(name) {
-                Some(existing) => check(&ty, existing).map_err(|e| InferenceError::graph(e.0))?,
+                Some(existing) => check(&ty, existing).map_err(InferenceError::graph_failure)?,
                 None => {
                     scope.types.insert(name.to_string(), ty);
                 }
@@ -200,22 +248,22 @@ impl<'a, 'd> Engine<'a, 'd> {
         inputs: &[Option<TypeInfo>],
     ) -> Result<(), InferenceError> {
         if graph.inputs.len() != inputs.len() {
-            return Err(InferenceError::graph(format!(
+            return Err(InferenceError::graph_failure(fail(format!(
                 "Graph has {} inputs but {} were provided",
                 graph.inputs.len(),
                 inputs.len()
-            )));
+            ))));
         }
         for (&id, given) in graph.inputs.iter().zip(inputs) {
             let Some(given) = given else { continue };
             let name = value_name(graph, id)?;
             if graph.initializers.iter().any(|i| i.value == id) {
-                return Err(InferenceError::graph(format!(
+                return Err(InferenceError::graph_failure(fail(format!(
                     "Cannot use the same name as both a subgraph initializer and subgraph input: {name}"
-                )));
+                ))));
             }
             let slot = scope.types.entry(name.to_string()).or_default();
-            check(given, slot).map_err(|e| InferenceError::graph(e.0))?;
+            check(given, slot).map_err(InferenceError::graph_failure)?;
             merge(given, slot);
         }
         Ok(())
@@ -271,7 +319,7 @@ impl<'a, 'd> Engine<'a, 'd> {
                 let mut ctx =
                     InferenceContext::new(node, input_types, data, symbolic, &mut subgraphs)
                         .with_names(inputs.clone());
-                infer(&mut ctx).map_err(|e| InferenceError::node(node, e.0))?;
+                infer(&mut ctx).map_err(|e| InferenceError::node_failure(node, e))?;
                 ctx.into_outputs()
             }
             None if bodies::has_function(schema) => match bodies::function_body(schema, None) {
@@ -287,7 +335,7 @@ impl<'a, 'd> Engine<'a, 'd> {
                 continue;
             }
             let slot = scope.types.entry((*name).to_string()).or_default();
-            check(&inferred, slot).map_err(|e| InferenceError::node(node, e.0))?;
+            check(&inferred, slot).map_err(|e| InferenceError::node_failure(node, e))?;
             merge(&inferred, slot);
         }
         if node.domain.is_empty()
@@ -372,7 +420,7 @@ impl<'a, 'd> Engine<'a, 'd> {
                 continue;
             }
             let slot = scope.types.entry((*name).to_string()).or_default();
-            check(&inferred, slot).map_err(|e| InferenceError::node(node, e.0))?;
+            check(&inferred, slot).map_err(|e| InferenceError::node_failure(node, e))?;
             merge(&inferred, slot);
         }
         Ok(())
@@ -435,7 +483,7 @@ impl<'a, 'd> Engine<'a, 'd> {
             })
             .collect();
         let mut ctx = DataPropagationContext::new(node, types, data);
-        propagate(&mut ctx).map_err(|e| InferenceError::node(node, e.0))?;
+        propagate(&mut ctx).map_err(|e| InferenceError::node_failure(node, e))?;
         for (name, written) in outputs.iter().zip(ctx.into_outputs()) {
             if let (Some(name), Some(d)) = (name, written) {
                 self.symbolic.insert((*name).to_string(), d);
@@ -498,9 +546,17 @@ impl<'a> GraphInferencer<'a> for Subgraphs<'_, 'a, '_> {
         graph: &'a Graph,
         inputs: &[Option<TypeInfo>],
     ) -> Result<Vec<Option<TypeInfo>>, InferenceFailure> {
-        self.engine
-            .graph(graph, self.outer, Some(inputs))
-            .map_err(|e| InferenceFailure(e.to_string()))
+        // As the format's `GraphInferencerImpl::doInferencing`: a failure of the subgraph itself goes out as it is,
+        // and a node's goes out as the failure of shape its `InferShapesImpl` raises with every node's error.
+        self.engine.graph(graph, self.outer, Some(inputs)).map_err(|e| {
+            match (e.kind, e.op_type.is_empty()) {
+                (Some(kind), true) => InferenceFailure { kind, message: e.message },
+                _ => InferenceFailure {
+                    kind: FailureKind::Shape,
+                    message: format!("Inference error(s): {e}"),
+                },
+            }
+        })
     }
 }
 
@@ -527,7 +583,7 @@ pub(crate) fn check(inferred: &TypeInfo, existing: &TypeInfo) -> Result<(), Infe
     if let (Some(i), Some(e)) = (inferred.elem, existing.elem)
         && i != e
     {
-        return Err(fail(format!(
+        return Err(fail_type(format!(
             "Inferred elem type differs from existing elem type: ({}) vs ({})",
             i.name(),
             e.name()

@@ -1475,29 +1475,82 @@ fn every_kernel_of_pow_runs_for_each_base_and_exponent_type() {
 
 // Not in the original's tests: the split of the work over the job's threads, and the types refused.
 
-#[test]
-fn the_work_is_split_over_the_threads_of_the_job_in_stretches() {
-    let a: Vec<f32> = (0..10_000).map(|i| i as f32).collect();
+/// Tasks Add of `a` of `rows` rows by a scalar 1 runs with 3 threads.
+fn tasks_of_add_scalar(rows: usize) -> usize {
+    let a: Vec<f32> = (0..rows * 100).map(|i| (i % 977) as f32).collect();
     let out: Vec<f32> = a.iter().map(|v| v + 1.0).collect();
     let mut test = OpTester::new("Add");
     test.set_threads(3);
-    test.add_input::<f32>(&[100, 100], &a).add_input::<f32>(&[1], &[1.0]);
-    test.add_output::<f32>(&[100, 100], &out);
+    test.add_input::<f32>(&[rows, 100], &a).add_input::<f32>(&[1], &[1.0]);
+    test.add_output::<f32>(&[rows, 100], &out);
     test.run();
-    assert_eq!(test.tasks_run(), a.len().div_ceil(crate::math::unary::ELEMENTS_PER_TASK));
+    test.tasks_run()
 }
 
+/// An output of one span splits over its elements by the original's cost `{4, 4, 1}` (`element_wise_ops.h:971-1003`):
+/// 10,000 elements cost 23,750 cycles and do not pay a second thread; 200,000 pay three, 12 blocks of 16,842.
 #[test]
-fn a_broadcast_over_several_axes_is_split_at_any_element() {
-    let a: Vec<i64> = (0..9000).collect();
+fn an_output_of_one_span_is_split_over_its_elements_by_their_cost() {
+    assert_eq!(tasks_of_add_scalar(100), 0);
+    assert_eq!(tasks_of_add_scalar(2_000), 12);
+}
+
+/// Tasks Add of `[rows, 30]` by `[30]` of 64-bit integers runs with 4 threads.
+fn tasks_of_add_rows(rows: usize) -> usize {
+    let len = rows * 30;
+    let a: Vec<i64> = (0..len as i64).collect();
     let b: Vec<i64> = (0..30).map(|v| v * 1000).collect();
-    let out: Vec<i64> = (0..9000).map(|i| i + (i % 30) * 1000).collect();
+    let out: Vec<i64> = (0..len as i64).map(|i| i + (i % 30) * 1000).collect();
     let mut test = OpTester::new("Add");
     test.set_threads(4);
-    test.add_input::<i64>(&[10, 30, 30], &a).add_input::<i64>(&[30], &b);
-    test.add_output::<i64>(&[10, 30, 30], &out);
+    test.add_input::<i64>(&[rows, 30], &a).add_input::<i64>(&[30], &b);
+    test.add_output::<i64>(&[rows, 30], &out);
     test.run();
-    assert_eq!(test.tasks_run(), 9000usize.div_ceil(crate::math::unary::ELEMENTS_PER_TASK));
+    test.tasks_run()
+}
+
+/// An output of several spans splits over its spans of 30 elements by `{8 * 30, 8 * 30, 30}` each
+/// (`element_wise_ops.cc:2381-2398`): 300 spans cost 33,750 cycles and do not pay a second thread; 4,000 pay four,
+/// in blocks of 355 spans, 12 blocks.
+#[test]
+fn an_output_of_several_spans_is_split_over_its_spans_by_their_cost() {
+    assert_eq!(tasks_of_add_rows(300), 0);
+    assert_eq!(tasks_of_add_rows(4_000), 12);
+}
+
+/// The span of the original's broadcaster: the run of last axes over which each input keeps advancing or keeps
+/// repeating.
+#[test]
+fn the_span_of_a_broadcast_is_the_originals() {
+    use super::broadcast::span_size;
+    assert_eq!(span_size(&[100, 100], &[1]), 10_000);
+    assert_eq!(span_size(&[10, 30, 30], &[30]), 30);
+    assert_eq!(span_size(&[], &[4, 5]), 20);
+    assert_eq!(span_size(&[4, 1], &[1, 5]), 5);
+    assert_eq!(span_size(&[2, 3, 4], &[2, 1, 4]), 4);
+    assert_eq!(span_size(&[1, 1, 6], &[3, 1, 6]), 6);
+}
+
+/// Mod and Where, which the original broadcasts without its thread pool, do not split at any length.
+#[test]
+fn mod_and_where_are_not_split() {
+    let a: Vec<i64> = (1..=120_000).collect();
+    let out: Vec<i64> = a.iter().map(|v| v % 7).collect();
+    let mut test = OpTester::new("Mod");
+    test.set_threads(4);
+    test.add_input::<i64>(&[a.len()], &a).add_input::<i64>(&[1], &[7]);
+    test.add_output::<i64>(&[a.len()], &out);
+    test.run();
+    assert_eq!(test.tasks_run(), 0);
+    let cond: Vec<bool> = (0..120_000).map(|i| i % 2 == 0).collect();
+    let picked: Vec<i64> = cond.iter().map(|&c| if c { 1 } else { 2 }).collect();
+    let mut test = OpTester::new("Where");
+    test.set_threads(4);
+    test.add_input::<bool>(&[cond.len()], &cond);
+    test.add_input::<i64>(&[1], &[1]).add_input::<i64>(&[1], &[2]);
+    test.add_output::<i64>(&[picked.len()], &picked);
+    test.run();
+    assert_eq!(test.tasks_run(), 0);
 }
 
 #[test]

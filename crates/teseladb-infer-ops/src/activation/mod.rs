@@ -13,7 +13,8 @@
 //! expressions, which here are the same expressions on each element; where it calls its math library (Sigmoid of
 //! float, the two Gelu), the kernels call the vectorized functions of `teseladb-infer-math` with the CPU's fastest
 //! kernel. An attribute missing from the node takes the default of the operator's schema. The work is split over the
-//! job's threads in stretches of [`ELEMENTS_PER_TASK`] elements.
+//! job's threads as the original's kernel splits it: the functors by their cost ([`Activation::cycles`]), Gelu in
+//! tasks of [`ELEMENTS_PER_TASK`] elements, Clip in tasks of 16,384, Shrink not at all.
 //!
 //! [`Activation`] is also the original's `ElementWiseRangedTransform`: [`Activation::create`] builds one by name, with
 //! Tanh and the ScaledTanh and ParametricSoftplus of the original's own operators, for FusedGemm and for those two
@@ -23,7 +24,7 @@ mod softmax;
 
 use teseladb_infer::exec::{
     KernelContext, KernelCreateFn, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
-    OpKernel, Parallel,
+    OpKernel,
 };
 use teseladb_infer::model::AttrValue;
 use teseladb_infer::tensor::{DataType, Element, Tensor};
@@ -31,47 +32,22 @@ use teseladb_infer_math::func::{self, FuncError};
 use teseladb_infer_math::platform::FloatKernel;
 
 use crate::math::binary::num::Num;
-use crate::math::unary::{ELEMENTS_PER_TASK, Range, def, elements};
+use crate::math::unary::{ELEMENTS_PER_TASK, Range, Split, def, elements, map, split_map};
 
 /// The name of the type constraint of the family.
 const T: &str = "T";
 
-/// Writes `f` of each element of `x` into `y`, in stretches over the job's threads.
-fn map<I: Element + Sync, O: Element + Send>(
-    parallel: &dyn Parallel,
-    x: &[I],
-    y: &mut [O],
-    f: &(dyn Fn(I) -> O + Sync),
-) {
-    let apply = |out: &mut [O], input: &[I]| {
-        for (o, &v) in out.iter_mut().zip(input) {
-            *o = f(v);
-        }
-    };
-    if parallel.degree_of_parallelism() <= 1 || x.len() <= ELEMENTS_PER_TASK {
-        apply(y, x);
-        return;
-    }
-    let mut tasks: Vec<_> = y
-        .chunks_mut(ELEMENTS_PER_TASK)
-        .zip(x.chunks(ELEMENTS_PER_TASK))
-        .map(|(out, input)| move || apply(out, input))
-        .collect();
-    let mut refs: Vec<&mut (dyn FnMut() + Send)> =
-        tasks.iter_mut().map(|t| t as &mut (dyn FnMut() + Send)).collect();
-    parallel.run(&mut refs);
-}
-
-/// Output 0, of the shape of input 0, each element `f` of the input's.
+/// Output 0, of the shape of input 0, each element `f` of the input's, split over the job's threads by `split`.
 fn unary<E: Element + Sync + Send>(
     ctx: &mut KernelContext<'_>,
+    split: Split,
     f: &(dyn Fn(E) -> E + Sync),
 ) -> Result<(), KernelError> {
     let input = ctx.required_input(0)?;
     let parallel = ctx.parallel();
     let x = elements::<E>(input)?;
     let y = ctx.required_output(0, *input.shape())?;
-    map(parallel, &x, y.as_mut_slice::<E>()?, f);
+    map(parallel, split, x, y.as_mut_slice::<E>()?, f);
     Ok(())
 }
 
@@ -80,46 +56,17 @@ pub(crate) fn func_error(e: FuncError) -> KernelError {
     KernelError::Invalid(e.to_string())
 }
 
-/// `f` of each stretch of `stretch` elements of `x` into the same stretch of `y` (the last one shorter), over the
-/// job's threads; the first error of a stretch, if any.
-pub(crate) fn stretches<E: Send>(
-    parallel: &dyn Parallel,
-    x: &[f32],
-    y: &mut [f32],
-    stretch: usize,
-    f: &(dyn Fn(&[f32], &mut [f32]) -> Result<(), E> + Sync),
-) -> Result<(), E> {
-    let stretch = stretch.max(1);
-    if parallel.degree_of_parallelism() <= 1 || x.len() <= stretch {
-        return x.chunks(stretch).zip(y.chunks_mut(stretch)).try_for_each(|(i, o)| f(i, o));
-    }
-    let mut results: Vec<Option<E>> = (0..x.len().div_ceil(stretch)).map(|_| None).collect();
-    let mut tasks: Vec<_> = y
-        .chunks_mut(stretch)
-        .zip(x.chunks(stretch))
-        .zip(results.iter_mut())
-        .map(|((out, input), result)| move || *result = f(input, out).err())
-        .collect();
-    let mut refs: Vec<&mut (dyn FnMut() + Send)> =
-        tasks.iter_mut().map(|t| t as &mut (dyn FnMut() + Send)).collect();
-    parallel.run(&mut refs);
-    drop(tasks);
-    results.into_iter().flatten().next().map_or(Ok(()), Err)
-}
-
-/// Output 0 of a function of `teseladb-infer-math` over input 0, a float, in stretches over the job's threads.
+/// Output 0 of a function of `teseladb-infer-math` over input 0, a float, split over the job's threads by `split`.
 pub(crate) fn vectorized(
     ctx: &mut KernelContext<'_>,
+    split: Split,
     f: &(dyn Fn(&[f32], &mut [f32]) -> Result<(), FuncError> + Sync),
 ) -> Result<(), KernelError> {
     let input = ctx.required_input(0)?;
     let parallel = ctx.parallel();
     let x = elements::<f32>(input)?;
     let y = ctx.required_output(0, *input.shape())?.as_mut_slice::<f32>()?;
-    if parallel.degree_of_parallelism() <= 1 {
-        return f(&x, y).map_err(func_error);
-    }
-    stretches(parallel, &x, y, ELEMENTS_PER_TASK, f).map_err(func_error)
+    split_map(parallel, split, x, y, f).map_err(func_error)
 }
 
 /// The floats of the family, with the functions of Eigen's array expressions.
@@ -192,6 +139,25 @@ pub(crate) enum Activation {
 }
 
 impl Activation {
+    /// The cycles per element of the original's functor (`Cost()` of `activation/activations.h:20-225` and of
+    /// `contrib_ops/cpu/activations.h:23,38`), by which its `ElementWiseKernel` splits the work.
+    pub(crate) fn cycles(self) -> f64 {
+        match self {
+            Activation::Celu { .. }
+            | Activation::Relu
+            | Activation::Softsign
+            | Activation::Tanh
+            | Activation::ThresholdedRelu { .. } => 1.0,
+            Activation::HardSigmoid { .. } => 0.5,
+            Activation::Sigmoid => 2.0,
+            Activation::Selu { .. } => 4.0,
+            Activation::ScaledTanh { .. } => 5.0,
+            Activation::Softplus | Activation::ParametricSoftplus { .. } => 15.0,
+            Activation::LeakyRelu { .. } => 25.0,
+            Activation::Elu { .. } => 30.0,
+        }
+    }
+
     /// The activation of one element of type `E`.
     fn apply<E: Float>(self, x: E) -> E {
         match self {
@@ -339,48 +305,63 @@ impl OpKernel for ActivationKernel {
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
         let a = self.activation;
         let kernel = self.kernel;
+        let split = Split::Cost(a.cycles());
         match ctx.required_input(0)?.dtype() {
             DataType::F32 if matches!(a, Activation::Sigmoid) => {
-                vectorized(ctx, &|x, y| func::logistic(kernel, x, y))
+                vectorized(ctx, split, &|x, y| func::logistic(kernel, x, y))
             }
             DataType::F32 if matches!(a, Activation::Tanh) => {
-                vectorized(ctx, &|x, y| func::tanh(kernel, x, y))
+                vectorized(ctx, split, &|x, y| func::tanh(kernel, x, y))
             }
-            DataType::F32 => unary::<f32>(ctx, &|x| a.apply(x)),
-            DataType::F64 => unary::<f64>(ctx, &|x| a.apply(x)),
-            DataType::I8 if matches!(a, Activation::Relu) => unary::<i8>(ctx, &|x| max_of(x, 0)),
-            DataType::I32 if matches!(a, Activation::Relu) => unary::<i32>(ctx, &|x| max_of(x, 0)),
+            DataType::F32 => unary::<f32>(ctx, split, &|x| a.apply(x)),
+            DataType::F64 => unary::<f64>(ctx, split, &|x| a.apply(x)),
+            DataType::I8 if matches!(a, Activation::Relu) => {
+                unary::<i8>(ctx, split, &|x| max_of(x, 0))
+            }
+            DataType::I32 if matches!(a, Activation::Relu) => {
+                unary::<i32>(ctx, split, &|x| max_of(x, 0))
+            }
             other => Err(KernelError::Invalid(format!("{} of {other}", ctx.op_type()))),
         }
+    }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
     }
 }
 
 /// The kernel of an element-wise activation.
-pub(crate) fn boxed(activation: Activation) -> Result<Box<dyn OpKernel>, KernelError> {
-    Ok(Box::new(ActivationKernel { activation, kernel: FloatKernel::detect() }))
+pub(crate) fn boxed(
+    info: &KernelInfo<'_>,
+    activation: Activation,
+) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(Box::new(ActivationKernel { activation, kernel: crate::cpu::float_kernel(info) }))
 }
 
 fn create_celu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::Celu { alpha: info.attr_float_or("alpha", 1.0)? })
+    boxed(info, Activation::Celu { alpha: info.attr_float_or("alpha", 1.0)? })
 }
 
 fn create_elu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::Elu { alpha: info.attr_float_or("alpha", 1.0)? })
+    boxed(info, Activation::Elu { alpha: info.attr_float_or("alpha", 1.0)? })
 }
 
 fn create_hard_sigmoid(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::HardSigmoid {
-        alpha: info.attr_float_or("alpha", 0.2)?,
-        beta: info.attr_float_or("beta", 0.5)?,
-    })
+    boxed(
+        info,
+        Activation::HardSigmoid {
+            alpha: info.attr_float_or("alpha", 0.2)?,
+            beta: info.attr_float_or("beta", 0.5)?,
+        },
+    )
 }
 
 fn create_leaky_relu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::LeakyRelu { alpha: info.attr_float_or("alpha", 0.01)? })
+    boxed(info, Activation::LeakyRelu { alpha: info.attr_float_or("alpha", 0.01)? })
 }
 
-fn create_relu(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::Relu)
+fn create_relu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    boxed(info, Activation::Relu)
 }
 
 /// The defaults of Selu's attributes in the operator's schema.
@@ -388,26 +369,29 @@ const SELU_ALPHA: f32 = 1.673_263_2;
 const SELU_GAMMA: f32 = 1.050_701;
 
 fn create_selu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::Selu {
-        alpha: info.attr_float_or("alpha", SELU_ALPHA)?,
-        gamma: info.attr_float_or("gamma", SELU_GAMMA)?,
-    })
+    boxed(
+        info,
+        Activation::Selu {
+            alpha: info.attr_float_or("alpha", SELU_ALPHA)?,
+            gamma: info.attr_float_or("gamma", SELU_GAMMA)?,
+        },
+    )
 }
 
-fn create_sigmoid(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::Sigmoid)
+fn create_sigmoid(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    boxed(info, Activation::Sigmoid)
 }
 
-fn create_softplus(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::Softplus)
+fn create_softplus(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    boxed(info, Activation::Softplus)
 }
 
-fn create_softsign(_info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::Softsign)
+fn create_softsign(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    boxed(info, Activation::Softsign)
 }
 
 fn create_thresholded_relu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
-    boxed(Activation::ThresholdedRelu { alpha: info.attr_float_or("alpha", 1.0)? })
+    boxed(info, Activation::ThresholdedRelu { alpha: info.attr_float_or("alpha", 1.0)? })
 }
 
 /// The kernel of Gelu over floats: with the error function, or with its approximation by the hyperbolic tangent.
@@ -423,10 +407,12 @@ const GELU_C: f32 = 0.035_677_407;
 impl OpKernel for Gelu {
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
         let kernel = self.kernel;
+        // `tensor/gelu.cc:59-104`: tasks of 4,096 elements to `TryBatchParallelFor`.
+        let split = Split::Stretches(ELEMENTS_PER_TASK);
         if !self.tanh {
-            return vectorized(ctx, &|x, y| func::gelu_erf(kernel, x, y));
+            return vectorized(ctx, split, &|x, y| func::gelu_erf(kernel, x, y));
         }
-        vectorized(ctx, &|x, y| {
+        vectorized(ctx, split, &|x, y| {
             for (o, &v) in y.iter_mut().zip(x) {
                 *o = v * (GELU_C * v * v + GELU_B);
             }
@@ -437,6 +423,10 @@ impl OpKernel for Gelu {
             }
             Ok(())
         })
+    }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
     }
 }
 
@@ -453,7 +443,7 @@ pub(crate) fn create_gelu(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, Ke
             )));
         }
     };
-    Ok(Box::new(Gelu { tanh, kernel: FloatKernel::detect() }))
+    Ok(Box::new(Gelu { tanh, kernel: crate::cpu::float_kernel(info) }))
 }
 
 /// The kernel of Clip before version 11, its bounds in attributes.
@@ -465,9 +455,12 @@ struct Clip6 {
 impl OpKernel for Clip6 {
     fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
         let (min, max) = (self.min, self.max);
-        unary::<f32>(ctx, &|x| min_of(max_of(x, min), max))
+        unary::<f32>(ctx, CLIP_SPLIT, &|x| min_of(max_of(x, min), max))
     }
 }
+
+/// Clip's tasks of 16,384 elements to `TryBatchParallelFor` (`math/clip.cc:78-95,119-135`).
+const CLIP_SPLIT: Split = Split::Stretches(16_384);
 
 fn create_clip_6(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     Ok(Box::new(Clip6 {
@@ -502,7 +495,7 @@ fn bound<E: Num>(
 fn clip_typed<E: Num + Bounded>(ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
     let min = bound(ctx, 1, "min", E::LOWEST)?;
     let max = bound(ctx, 2, "max", E::HIGHEST)?;
-    unary::<E>(ctx, &|x| min_of(max_of(x, min), max))
+    unary::<E>(ctx, CLIP_SPLIT, &|x| min_of(max_of(x, min), max))
 }
 
 /// The lowest and largest values of a type.
@@ -562,7 +555,8 @@ impl Shrink {
     }
 
     fn compute_typed<E: Num>(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
-        unary::<E>(ctx, &|x| self.apply(x))
+        // `nn/shrink.cc` computes on the calling thread.
+        unary::<E>(ctx, Split::None, &|x| self.apply(x))
     }
 }
 

@@ -1,0 +1,28 @@
+//! The optimizers of quantization (026 FR-126), from the original's `core/optimizer` and
+//! `core/optimizer/qdq_transformer`.
+//!
+//! - [`DoubleQdqPairsRemover`] removes a DQ and Q pair between two Q and DQ pairs.
+//! - [`EnsureUniqueDqForNodeUnit`] gives each input that a DQ node feeds a DQ node of its own.
+//! - [`WhereDummyDq`] gives the scalar branch of a Where a DQ node.
+//! - [`ClipQuantFusion`] and [`ReluQuantFusion`] remove a Clip or a Relu that the Q after it makes useless.
+//! - [`MatMulIntegerToFloatFusion`] and [`DynamicQuantizeMatMulFusion`] fuse an integer matrix product with the nodes
+//!   around it.
+//! - [`QdqFinalCleanup`] removes the Q and DQ nodes left that undo each other.
+
+mod double_qdq;
+mod ensure_unique_dq;
+mod final_cleanup;
+mod integer_matmul;
+mod quant_fusion;
+mod util;
+mod where_dummy_dq;
+
+#[cfg(test)]
+mod tests;
+
+pub use double_qdq::DoubleQdqPairsRemover;
+pub use ensure_unique_dq::EnsureUniqueDqForNodeUnit;
+pub use final_cleanup::QdqFinalCleanup;
+pub use integer_matmul::{DynamicQuantizeMatMulFusion, MatMulIntegerToFloatFusion};
+pub use quant_fusion::{ClipQuantFusion, ReluQuantFusion};
+pub use where_dummy_dq::WhereDummyDq;

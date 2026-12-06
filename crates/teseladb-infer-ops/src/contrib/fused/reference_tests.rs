@@ -342,7 +342,9 @@ fn fast_gelu(x: f64) -> f64 {
     0.5 * x * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x)).tanh())
 }
 
-/// The rows of `hidden` of more than one stretch of the original, over four threads.
+/// The rows of `hidden` of more than one stretch of the original, over four threads: with a bias the original
+/// hands one task per row to `TryBatchParallelFor` (`bert/bias_gelu.cc:84-95`), 3 batches; without one, and in
+/// QuickGelu, tasks of 4,096 elements (`bert/bias_gelu.cc:49-70`, `cpu/activations.h:71-99`), 2 for 6,999.
 const ROWS: usize = 3;
 const HIDDEN: usize = 2333;
 const THREADS: usize = 4;
@@ -364,7 +366,7 @@ fn bias_gelu_and_fast_gelu_split_over_threads_are_the_reference() {
         test.add_input::<f32>(&[HIDDEN], &bias);
         test.add_output::<f32>(&[ROWS, HIDDEN], &expected);
         test.run();
-        assert!(test.tasks_run() > 1, "{op} ran in one task");
+        assert_eq!(test.tasks_run(), ROWS, "{op}: one batch per row");
     }
     let expected: Vec<f32> = x.iter().map(|&v| fast_gelu(f64::from(v)) as f32).collect();
     let mut test = OpTester::with_domain("FastGelu", 1, ONNX_DOMAIN_CONTRIB);
@@ -372,7 +374,7 @@ fn bias_gelu_and_fast_gelu_split_over_threads_are_the_reference() {
     test.add_input::<f32>(&[ROWS, HIDDEN], &x);
     test.add_output::<f32>(&[ROWS, HIDDEN], &expected);
     test.run();
-    assert!(test.tasks_run() > 1, "FastGelu without bias ran in one task");
+    assert_eq!(test.tasks_run(), 2, "FastGelu without bias: two stretches of 4,096");
 }
 
 #[test]
@@ -393,7 +395,7 @@ fn quick_gelu_split_over_threads_is_the_reference() {
         test.add_input::<f32>(&[ROWS * HIDDEN], &x);
         test.add_output::<f32>(&[ROWS * HIDDEN], &expected);
         test.run();
-        assert!(test.tasks_run() > 1, "QuickGelu ran in one task");
+        assert_eq!(test.tasks_run(), 2, "QuickGelu: two stretches of 4,096");
     }
 }
 

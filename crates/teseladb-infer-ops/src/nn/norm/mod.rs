@@ -10,6 +10,7 @@
 
 use std::ops::{Add, Div, Mul, Sub};
 
+use teseladb_infer::exec::parallel::{degree_of_parallelism, partition_work};
 use teseladb_infer::exec::{KernelDef, KernelError, KernelRegistry, KernelRegistryError, Parallel};
 use teseladb_infer::tensor::{DataType, Element};
 
@@ -21,8 +22,6 @@ pub mod mean_variance_normalization;
 
 /// A range of opsets, the last one included; `None` for a range still open.
 type Range = (i64, Option<i64>);
-/// The fewest elements of rows given to a thread of its own.
-const MIN_ELEMENTS_PER_TASK: usize = 1 << 14;
 
 /// The floats of the family: `f32` and `f64`, with the arithmetic of their type.
 trait Float:
@@ -110,8 +109,10 @@ fn handle_negative_axis(axis: i64, rank: usize) -> Result<usize, KernelError> {
         .map_err(|_| KernelError::Invalid(format!("axis {axis} is out of range")))
 }
 
-/// Runs `f` on each row of `width` elements of `y` with its index, keeping what it returns in `stats`, the rows in
-/// stretches over the job's threads.
+/// Runs `f` on each row of `width` elements of `y` with its index, keeping what it returns in `stats`, as the
+/// original's LayerNormalization hands its rows to `TryBatchParallelFor` with 0 batches
+/// (`nn/layer_norm_impl.cc:612-626`): one batch per thread of the job, at most one per row, each with the rows of
+/// `PartitionWork`; a job of one thread, or a single row, runs every row on the calling thread.
 fn for_each_row<V: Send, S: Send>(
     parallel: &dyn Parallel,
     y: &mut [V],
@@ -122,27 +123,28 @@ fn for_each_row<V: Send, S: Send>(
     if width == 0 {
         return;
     }
-    let rows_per_task = (MIN_ELEMENTS_PER_TASK / width).max(1);
-    if parallel.degree_of_parallelism() <= 1 || stats.len() <= rows_per_task {
+    let rows = stats.len();
+    let batches = rows.min(degree_of_parallelism(parallel));
+    if rows <= 1 || batches <= 1 {
         for (row, (out, stat)) in y.chunks_mut(width).zip(stats.iter_mut()).enumerate() {
             *stat = f(row, out);
         }
         return;
     }
-    let mut tasks: Vec<_> = y
-        .chunks_mut(width * rows_per_task)
-        .zip(stats.chunks_mut(rows_per_task))
-        .enumerate()
-        .map(|(task, (block, block_stats))| {
-            move || {
-                for (i, (out, stat)) in
-                    block.chunks_mut(width).zip(block_stats.iter_mut()).enumerate()
-                {
-                    *stat = f(task * rows_per_task + i, out);
-                }
+    let (mut y_rest, mut stats_rest) = (y, stats);
+    let mut tasks = Vec::with_capacity(batches);
+    for batch in 0..batches {
+        let range = partition_work(batch, batches, rows);
+        let (block, y_tail) = std::mem::take(&mut y_rest).split_at_mut(range.len() * width);
+        let (block_stats, stats_tail) = std::mem::take(&mut stats_rest).split_at_mut(range.len());
+        (y_rest, stats_rest) = (y_tail, stats_tail);
+        tasks.push(move || {
+            for (i, (out, stat)) in block.chunks_mut(width).zip(block_stats.iter_mut()).enumerate()
+            {
+                *stat = f(range.start + i, out);
             }
-        })
-        .collect();
+        });
+    }
     let mut refs: Vec<&mut (dyn FnMut() + Send)> =
         tasks.iter_mut().map(|t| t as &mut (dyn FnMut() + Send)).collect();
     parallel.run(&mut refs);

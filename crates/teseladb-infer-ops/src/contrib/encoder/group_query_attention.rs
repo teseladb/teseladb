@@ -683,6 +683,10 @@ impl OpKernel for GroupQueryAttention {
         }
         Ok(())
     }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
+    }
 }
 
 /// The kernel with `options`, which the tests set as the original's tests set its environment.
@@ -701,7 +705,7 @@ pub(super) fn create_with(
         base,
         sliding_window_cache,
         options,
-        kernel: FloatKernel::detect(),
+        kernel: crate::cpu::float_kernel(info),
     }))
 }
 

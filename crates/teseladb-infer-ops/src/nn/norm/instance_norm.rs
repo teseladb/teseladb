@@ -13,7 +13,7 @@ use teseladb_infer::exec::{
 };
 use teseladb_infer::tensor::{DataType, Tensor};
 
-use super::{Range, def_with, for_each_row};
+use super::{Range, def_with};
 
 const RANGES: &[Range] = &[(6, Some(21)), (22, None)];
 const TYPES: &[DataType] = &[DataType::F32];
@@ -65,11 +65,10 @@ impl OpKernel for InstanceNorm {
         let shape = *input.shape();
         let (x, scale, b) =
             (input.as_slice::<f32>()?, scale.as_slice::<f32>()?, b.as_slice::<f32>()?);
-        let parallel = ctx.parallel();
         let y = ctx.required_output(0, shape)?.as_mut_slice::<f32>()?;
-        let mut done = vec![(); n * c];
         let epsilon = self.epsilon;
-        for_each_row(parallel, y, w, &mut done, &|i, out| {
+        // `nn/instance_norm.cc:38`: one loop over the rows on the calling thread.
+        for (i, out) in y.chunks_mut(w.max(1)).take(n * c).enumerate() {
             let xi = &x[i * w..(i + 1) * w];
             let mean = xi.iter().fold(0.0f32, |acc, &v| acc + v) / w as f32;
             let squared_norm = xi.iter().fold(0.0f32, |acc, &v| acc + (v - mean) * (v - mean));
@@ -79,7 +78,7 @@ impl OpKernel for InstanceNorm {
             for (o, &v) in out.iter_mut().zip(xi) {
                 *o = v * channel_scale + channel_shift;
             }
-        });
+        }
         Ok(())
     }
 }

@@ -45,7 +45,7 @@ struct QLinearGlobalAveragePool<T> {
 
 pub(super) fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
     let channels_last = info.attr_int_or("channels_last", 0)? != 0;
-    let kernel = FloatKernel::detect();
+    let kernel = crate::cpu::float_kernel(info);
     Ok(match info.input_type(0) {
         Some(DataType::I8) => {
             Box::new(QLinearGlobalAveragePool::<i8> { channels_last, kernel, _t: PhantomData })

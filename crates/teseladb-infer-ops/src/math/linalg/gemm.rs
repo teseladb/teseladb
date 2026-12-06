@@ -21,6 +21,8 @@ use teseladb_infer_math::platform::FloatKernel;
 use super::matmul::for_each_block;
 use super::{Range, T, def_with, gemm_error};
 use crate::activation::Activation;
+use crate::cpu::float_kernel;
+use crate::math::unary::elements;
 
 const RANGES: &[Range] = &[(7, Some(8)), (9, Some(10)), (11, Some(12)), (13, None)];
 const TYPES: &[DataType] = &[DataType::F32, DataType::F64];
@@ -273,10 +275,29 @@ impl OpKernel for Gemm {
         }
         let dims = weight.shape().dims();
         let (k, n) = if self.trans_b { (dims[1], dims[0]) } else { (dims[0], dims[1]) };
-        let b = PackedB::new(transpose(self.trans_b), n, k, weight.as_slice::<f32>()?, dims[1])
-            .map_err(gemm_error)?;
+        // A weight of the file is borrowed: its elements are read, not viewed.
+        let values = elements::<f32>(weight)?;
+        let b = PackedB::new(transpose(self.trans_b), n, k, values, dims[1]).map_err(gemm_error)?;
         self.packed = Some((b, *weight.shape()));
         Ok(true)
+    }
+
+    fn packed_bytes(&self) -> usize {
+        self.packed.as_ref().map_or(0, |(b, _)| b.size_in_bytes())
+    }
+
+    fn math_kernels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        (Some(self.kernel.name()), None)
+    }
+
+    /// The panels of B have one layout with every kernel.
+    fn pre_pack_bound(&self, input: usize, weight: &Tensor<'_>) -> Option<usize> {
+        if input != 1 || weight.dtype() != DataType::F32 || weight.shape().rank() != 2 {
+            return None;
+        }
+        let dims = weight.shape().dims();
+        let (k, n) = if self.trans_b { (dims[1], dims[0]) } else { (dims[0], dims[1]) };
+        Some(PackedB::bytes_for(n, k).unwrap_or(usize::MAX))
     }
 }
 
@@ -305,7 +326,7 @@ pub(crate) fn create_with_activation(
         alpha: info.attr_float_or("alpha", 1.0)?,
         beta: info.attr_float_or("beta", 1.0)?,
         packed: None,
-        kernel: FloatKernel::detect(),
+        kernel: float_kernel(info),
         activation,
     }))
 }

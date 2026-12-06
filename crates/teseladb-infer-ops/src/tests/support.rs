@@ -4,7 +4,10 @@
 //! original's operator tester for the translated tests, on the CPU only. A job has one thread unless the test gives it
 //! more ([`OpTester::set_threads`]); its tasks then run in turn on the test's thread, and the tester counts them.
 //! Before the run the kernel gets each weight of the graph to reorder, as a prepared model gives it, unless the test
-//! turns that off ([`OpTester::set_pre_pack`]); the tester counts the weights it keeps.
+//! turns that off ([`OpTester::set_pre_pack`]); the tester counts the weights it keeps, and checks that a kernel that
+//! keeps one counts its bytes and that the bound it gave beforehand covers them, and that one that keeps none gave none
+//! (026 FR-121: the memory of a prepared model and the bound the importer works out). A weight reaches the kernel, to
+//! reorder and to compute, as a prepared model gives it: a tensor over the bytes of the model file, not one it owns.
 //!
 //! The comparison takes the same element type and shape and, element by element, equal integers and booleans, and
 //! floats within `atol + rtol * |expected|` (two NaN equal, an infinity only equal to itself). The default tolerances
@@ -24,6 +27,24 @@ use teseladb_infer::model::{
 use teseladb_infer::shape::{infer_model, merge_shape};
 use teseladb_infer::tensor::{DataType, Element, JobMemory, SymbolicShape, Tensor, TensorShape};
 
+/// A kernel that packed the weight of input `input` (`packed`) kept bytes (`kept`) within the bound it gave before
+/// (`bound`); one that did not pack it kept nothing and gave no bound.
+fn check_packed_bytes(
+    input: usize,
+    packed: bool,
+    bound: Option<usize>,
+    kept: usize,
+) -> Result<(), String> {
+    match (packed, bound) {
+        // An empty weight packs into nothing.
+        (true, Some(b)) if kept <= b && (kept > 0 || b == 0) => Ok(()),
+        (false, None) if kept == 0 => Ok(()),
+        _ => Err(format!(
+            "input {input}: packed {packed}, {kept} bytes kept, bound {bound:?} given beforehand"
+        )),
+    }
+}
+
 /// The opset version of the standard domain a test runs at unless it names one: the last the executor loads.
 pub(crate) const LATEST_OPSET: i64 = 26;
 /// The opset of the original's `OpTester` when a test names none (`op_tester.h`, `opset_version = 7`).
@@ -32,8 +53,6 @@ pub(crate) const ORIGINAL_DEFAULT_OPSET: i64 = 7;
 pub(crate) const DEFAULT_RTOL: f64 = 1e-4;
 /// Absolute tolerance of a float output unless the test sets one.
 pub(crate) const DEFAULT_ATOL: f64 = 1e-5;
-/// The kinds the original puts before a reason of its inference, which some tests expect alone.
-const INFERENCE_ERROR_KINDS: [&str; 2] = ["ShapeInferenceError", "TypeInferenceError"];
 /// Memory of the job a test runs in: a bound on what the job may reserve, not memory taken up front. The original's
 /// tests reach 4 GiB (Gather's output of 46341 by 46341 bytes, beyond 2^31 elements, with its expected values).
 const TEST_MEMORY_BYTES: usize = 1 << 33;
@@ -96,6 +115,52 @@ fn find_kernel(graph: &Graph, node: &Node) -> Result<&'static KernelCreateInfo, 
         }
     }
     registry.find(graph, node).map_err(|e| e.to_string())
+}
+
+/// Alignment of a weight in the tester's model file: that of a page's cache line, above every element's size.
+const FILE_ALIGN: usize = 64;
+
+/// The bytes of a weight as a model file holds them: its elements little-endian, from an address aligned to
+/// [`FILE_ALIGN`].
+struct FileBytes {
+    raw: Vec<u8>,
+    start: usize,
+    len: usize,
+}
+
+impl FileBytes {
+    /// The bytes of `tensor`'s elements.
+    fn of(tensor: &Tensor<'_>) -> FileBytes {
+        fn write<T: Element>(tensor: &Tensor<'_>, out: &mut [u8]) {
+            let size = T::DATA_TYPE.size();
+            let values = tensor.to_vec::<T>().expect("elements of the weight");
+            for (value, place) in values.into_iter().zip(out.chunks_exact_mut(size)) {
+                value.write_le(place);
+            }
+        }
+        let len = tensor.size_in_bytes();
+        let mut raw = vec![0u8; len + FILE_ALIGN];
+        let start = raw.as_ptr().align_offset(FILE_ALIGN);
+        let out = &mut raw[start..start + len];
+        match tensor.dtype() {
+            DataType::Bool => write::<bool>(tensor, out),
+            DataType::I8 => write::<i8>(tensor, out),
+            DataType::U8 => write::<u8>(tensor, out),
+            DataType::I16 => write::<i16>(tensor, out),
+            DataType::U16 => write::<u16>(tensor, out),
+            DataType::I32 => write::<i32>(tensor, out),
+            DataType::U32 => write::<u32>(tensor, out),
+            DataType::I64 => write::<i64>(tensor, out),
+            DataType::U64 => write::<u64>(tensor, out),
+            DataType::F32 => write::<f32>(tensor, out),
+            DataType::F64 => write::<f64>(tensor, out),
+        }
+        FileBytes { raw, start, len }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.raw[self.start..self.start + self.len]
+    }
 }
 
 /// One input or expected output.
@@ -481,11 +546,11 @@ impl OpTester {
 
     /// The weights are the graph's constants, which the kernel may read when it is built (the original's tester makes
     /// an input added as an initializer a constant initializer of the session).
-    fn constants(&self, graph: &Graph) -> Vec<(u32, Tensor<'static>)> {
+    fn constants(&self, graph: &Graph) -> Vec<(u32, &Tensor<'static>)> {
         graph
             .initializers
             .iter()
-            .map(|init| (init.value, self.inputs[init.value as usize].tensor.clone()))
+            .map(|init| (init.value, &self.inputs[init.value as usize].tensor))
             .collect()
     }
 
@@ -499,7 +564,12 @@ impl OpTester {
             None => find_kernel(&graph, node)?,
         };
         kernel
-            .create_with_constants(node, &graph, &self.constants(&graph))
+            .create_for_with_constants(
+                node,
+                &graph,
+                crate::cpu::detected_cpu(),
+                &self.constants(&graph),
+            )
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
@@ -513,20 +583,48 @@ impl OpTester {
             None => find_kernel(&graph, node)?,
         };
         let constants = self.constants(&graph);
-        let mut kernel =
-            kernel.create_with_constants(node, &graph, &constants).map_err(|e| e.to_string())?;
+        // The node's math kernels are the fastest of this CPU, those the node prepares its models for.
+        let mut kernel = kernel
+            .create_for_with_constants(node, &graph, crate::cpu::detected_cpu(), &constants)
+            .map_err(|e| e.to_string())?;
+        // A weight reaches the kernel as a prepared model gives it: a tensor over the bytes of the model file.
+        let files: Vec<Option<FileBytes>> = self
+            .inputs
+            .iter()
+            .map(|t| (t.initializer && !t.missing).then(|| FileBytes::of(&t.tensor)))
+            .collect();
+        let weights: Vec<Option<Tensor<'_>>> = self
+            .inputs
+            .iter()
+            .zip(&files)
+            .map(|(t, file)| {
+                file.as_ref().map(|f| {
+                    Tensor::borrowed(t.tensor.dtype(), *t.tensor.shape(), f.bytes())
+                        .expect("a weight over the bytes of the file")
+                })
+            })
+            .collect();
         if self.pre_pack {
-            for (i, operand) in self.inputs.iter().enumerate() {
-                if operand.initializer
-                    && !operand.missing
-                    && kernel.pre_pack(i, &operand.tensor).map_err(|e| e.to_string())?
-                {
+            for (i, weight) in weights.iter().enumerate() {
+                let Some(weight) = weight else { continue };
+                let bound = kernel.pre_pack_bound(i, weight);
+                let before = kernel.packed_bytes();
+                let packed = kernel.pre_pack(i, weight).map_err(|e| e.to_string())?;
+                check_packed_bytes(i, packed, bound, kernel.packed_bytes() - before)?;
+                if packed {
                     self.pre_packed.set(self.pre_packed.get() + 1);
                 }
             }
         }
-        let inputs: Vec<Option<&Tensor<'_>>> =
-            self.inputs.iter().map(|t| (!t.missing).then_some(&t.tensor)).collect();
+        let inputs: Vec<Option<&Tensor<'_>>> = self
+            .inputs
+            .iter()
+            .zip(&weights)
+            .map(|(t, weight)| match weight {
+                Some(weight) => Some(weight),
+                None => (!t.missing).then_some(&t.tensor),
+            })
+            .collect();
         let mut slots: Vec<KernelOutput> = self
             .outputs
             .iter()
@@ -653,9 +751,9 @@ impl OpTester {
     /// Runs the node and fails unless it fails with a reason that holds `expected`: the reason of the shape
     /// inference of its schema, which the original meets first, or else that of its kernel.
     pub(crate) fn run_expect_failure(&mut self, expected: &str) {
-        // The executor's inference gives its reasons without the kind the original puts before them
-        // (`[ShapeInferenceError] `, `[TypeInferenceError] `), nor the node and output the original names before
-        // a reason of its graph's resolution (`Node:node1 Output:Y `).
+        // The inference gives each reason with the kind the original puts before it (`[ShapeInferenceError] `,
+        // `[TypeInferenceError] `), but not the node and output the original names before a reason of its graph's
+        // resolution (`Node:node1 Output:Y `): the tester merges the declared outputs itself.
         let mut reason = expected;
         if let Some(rest) = reason.strip_prefix("Node:") {
             let mut words = rest.splitn(3, ' ');
@@ -665,14 +763,7 @@ impl OpTester {
                 reason = rest;
             }
         }
-        while let Some(rest) =
-            reason.strip_prefix('[').and_then(|r| r.split_once("] ")).map(|(_, r)| r)
-        {
-            reason = rest;
-        }
-        // A test that names only the kind of the original's inference error takes any refusal of the inference.
-        let kind_only = INFERENCE_ERROR_KINDS.contains(&reason);
-        if self.inference_failure().is_some_and(|e| kind_only || e.contains(reason)) {
+        if self.inference_failure().is_some_and(|e| e.contains(reason)) {
             return;
         }
         match self.outputs() {

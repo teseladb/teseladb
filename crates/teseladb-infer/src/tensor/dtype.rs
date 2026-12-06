@@ -176,7 +176,15 @@ mod sealed {
 }
 
 /// A Rust type that holds one element of a [`DataType`].
-pub trait Element: Copy + PartialEq + fmt::Debug + Default + sealed::Sealed + 'static {
+pub trait Element:
+    Copy
+    + PartialEq
+    + fmt::Debug
+    + Default
+    + sealed::Sealed
+    + teseladb_infer_math::plain::Plain
+    + 'static
+{
     /// The type of the elements.
     const DATA_TYPE: DataType;
 

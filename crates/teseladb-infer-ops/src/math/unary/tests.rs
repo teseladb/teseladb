@@ -905,16 +905,47 @@ fn every_kernel_of_the_family_runs_at_the_first_and_last_opset_of_its_range_for_
 
 // Not in the original's tests: the split of the work over the job's threads, and a weight as input.
 
-#[test]
-fn the_work_is_split_over_the_threads_of_the_job_in_stretches() {
-    let input: Vec<f32> = (0..10_000).map(|i| i as f32).collect();
-    let output: Vec<f32> = input.iter().map(|v| -v).collect();
-    let mut test = OpTester::new("Neg");
+/// Tasks a unary operator of `len` elements `0, 1, …` runs with 3 threads, checked against `expected` of each.
+fn tasks_of(op: &'static str, len: usize, expected: fn(f32) -> f32) -> usize {
+    let input: Vec<f32> = (0..len).map(|i| (i % 1000) as f32 / 1000.0 + 0.5).collect();
+    let output: Vec<f32> = input.iter().map(|&v| expected(v)).collect();
+    let mut test = OpTester::new(op);
     test.set_threads(3);
-    test.add_input::<f32>(&[input.len()], &input);
-    test.add_output::<f32>(&[output.len()], &output);
+    test.add_input::<f32>(&[len], &input);
+    test.add_output::<f32>(&[len], &output);
     test.run();
-    assert_eq!(test.tasks_run(), input.len().div_ceil(super::ELEMENTS_PER_TASK));
+    test.tasks_run()
+}
+
+/// Neg splits by the cost of the original's functor, `{4, 4, 1}` per element (`element_wise_ranged_transform.h:101`):
+/// 10,000 elements cost 23,750 cycles and do not pay a second thread; 200,000 pay three, in blocks of 16,842
+/// elements, the elements 40,000 cycles of work hold, 12 blocks.
+#[test]
+fn the_work_is_split_over_the_threads_of_the_job_by_the_cost_of_the_functor() {
+    assert_eq!(tasks_of("Neg", 10_000, |v| -v), 0);
+    assert_eq!(tasks_of("Neg", 200_000, |v| -v), 12);
+}
+
+/// Erf hands its stretches of 4,096 elements to `TryBatchParallelFor` (`element_wise_ops.cc:2041-2053`): 10,000
+/// elements are 3 stretches, one batch each with 3 threads; Sin, which the original computes with Eigen in one call,
+/// is not split at any length.
+#[test]
+fn erf_splits_in_stretches_of_4096_and_sin_does_not_split() {
+    assert_eq!(tasks_of("Erf", 10_000, erf_of), 3);
+    assert_eq!(tasks_of("Erf", 4_096, erf_of), 0);
+    assert_eq!(tasks_of("Sin", 200_000, f32::sin), 0);
+}
+
+/// The error function of a float, to the tolerance of the tests.
+fn erf_of(v: f32) -> f32 {
+    let mut out = [0.0f32];
+    teseladb_infer_math::func::erf(
+        teseladb_infer_math::platform::FloatKernel::detect(),
+        &[v],
+        &mut out,
+    )
+    .expect("erf");
+    out[0]
 }
 
 #[test]
@@ -933,7 +964,7 @@ fn the_elements_of_a_weight_over_borrowed_bytes_are_read() {
     let bytes = [1u8, 0, 1];
     let weight = Tensor::borrowed(DataType::Bool, TensorShape::new(&[3]).expect("shape"), &bytes)
         .expect("weight");
-    assert_eq!(&*super::elements::<bool>(&weight).expect("elements"), &[true, false, true]);
+    assert_eq!(super::elements::<bool>(&weight).expect("elements"), &[true, false, true]);
     assert!(super::elements::<u8>(&weight).is_err());
 }
 

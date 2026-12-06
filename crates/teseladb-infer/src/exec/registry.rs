@@ -26,6 +26,7 @@ use std::fmt;
 use super::kernel::{KernelError, KernelInfo, OpKernel};
 use crate::model::{Graph, Node};
 use crate::onnx::normalize_domain;
+use crate::plan::cpu_adjust::CpuTarget;
 use crate::schema::{FormalParameter, OpSchema, SchemaError, registry as schemas};
 use crate::tensor::{DataType, Tensor};
 
@@ -248,9 +249,41 @@ impl KernelCreateInfo {
         &self,
         node: &Node,
         graph: &Graph,
-        constants: &[(u32, Tensor<'_>)],
+        constants: &[(u32, &Tensor<'_>)],
     ) -> Result<Box<dyn OpKernel>, KernelError> {
         (self.create)(&KernelInfo::new(node, graph, &self.def).with_constant_inputs(constants))
+    }
+
+    /// Builds the kernel of `node` of `graph` for the math kernels of `cpu`.
+    ///
+    /// # Errors
+    ///
+    /// The [`KernelError`] of a node the kernel refuses.
+    pub fn create_for(
+        &self,
+        node: &Node,
+        graph: &Graph,
+        cpu: CpuTarget,
+    ) -> Result<Box<dyn OpKernel>, KernelError> {
+        (self.create)(&KernelInfo::new(node, graph, &self.def).with_cpu(cpu))
+    }
+
+    /// Builds the kernel of `node` of `graph` for the math kernels of `cpu`, which sees `constants`, the graph's
+    /// constant tensors by value.
+    ///
+    /// # Errors
+    ///
+    /// The [`KernelError`] of a node the kernel refuses.
+    pub fn create_for_with_constants(
+        &self,
+        node: &Node,
+        graph: &Graph,
+        cpu: CpuTarget,
+        constants: &[(u32, &Tensor<'_>)],
+    ) -> Result<Box<dyn OpKernel>, KernelError> {
+        (self.create)(
+            &KernelInfo::new(node, graph, &self.def).with_cpu(cpu).with_constant_inputs(constants),
+        )
     }
 }
 
@@ -420,10 +453,25 @@ impl KernelRegistry {
     /// [`KernelLookupError::Schema`] for an operator with no schema in the node's opset, and
     /// [`KernelLookupError::NotFound`] with the node's domain, operator and opset version when no kernel admits it.
     pub fn find(&self, graph: &Graph, node: &Node) -> Result<&KernelCreateInfo, KernelLookupError> {
+        self.find_retyped(graph, node, &[])
+    }
+
+    /// The kernel `node` of `graph` would have if each input of `retyped` held its element type, present even where
+    /// the node leaves it out: the kernel of a node an adjustment would change, before changing it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`KernelRegistry::find`].
+    pub fn find_retyped(
+        &self,
+        graph: &Graph,
+        node: &Node,
+        retyped: &[(usize, DataType)],
+    ) -> Result<&KernelCreateInfo, KernelLookupError> {
         let schema = schemas::resolve(node).map_err(KernelLookupError::Schema)?.schema;
         self.best(&node.domain, &node.op_type, |def| {
             verify_version(schema.since_version, def)?;
-            match_node_types(def, schema, graph, node)
+            match_node_types(def, schema, graph, node, retyped)
         })
         .map_err(|reasons| not_found(node, reasons))
     }
@@ -485,12 +533,13 @@ fn constraint_args(schema: &OpSchema, name: &str) -> Vec<(bool, usize)> {
 
 /// Whether the element types of the node's values match the type constraints of `def`: for each constraint, the
 /// first value of the node it types, a missing optional one skipped. A formal variadic parameter is the last one, so
-/// its first value is at its own index.
+/// its first value is at its own index. An input of `retyped` holds the element type given there.
 fn match_node_types(
     def: &KernelDef,
     schema: &OpSchema,
     graph: &Graph,
     node: &Node,
+    retyped: &[(usize, DataType)],
 ) -> Result<(), String> {
     for (name, enabled) in &def.type_constraints {
         let args = constraint_args(schema, name);
@@ -501,14 +550,15 @@ fn match_node_types(
             ));
         }
         for (input, index) in args {
-            let values = if input { &node.inputs } else { &node.outputs };
-            let Some(id) = values.get(index).copied().flatten() else { continue };
-            let value = graph.value(id).ok_or_else(|| format!("value {id} is not in the graph"))?;
-            let dtype = value
-                .ty
-                .as_ref()
-                .map(|t| t.dtype)
-                .ok_or_else(|| format!("value '{}' has no type", value.name))?;
+            let given = retyped.iter().find(|(i, _)| input && *i == index).map(|&(_, t)| t);
+            let dtype = match given {
+                Some(dtype) => dtype,
+                None => {
+                    let values = if input { &node.inputs } else { &node.outputs };
+                    let Some(id) = values.get(index).copied().flatten() else { continue };
+                    value_dtype(graph, id)?
+                }
+            };
             if !enabled.contains(&dtype) {
                 return Err(format!(
                     "type constraint {name} of the kernel takes {} and the node has {dtype}",
@@ -519,6 +569,12 @@ fn match_node_types(
         }
     }
     Ok(())
+}
+
+/// The element type of value `id` of `graph`.
+fn value_dtype(graph: &Graph, id: u32) -> Result<DataType, String> {
+    let value = graph.value(id).ok_or_else(|| format!("value {id} is not in the graph"))?;
+    value.ty.as_ref().map(|t| t.dtype).ok_or_else(|| format!("value '{}' has no type", value.name))
 }
 
 /// Whether each given type constraint is one of `def` and admits its element type.
