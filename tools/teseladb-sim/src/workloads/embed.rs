@@ -8,7 +8,10 @@
 //!   of a document of the collection waits on every replica for its derived write.
 //! - The embedding leader plays the node that leads each range (`embed_leader` of the server): it
 //!   takes the versions the leader's replica waits for, reads each one's text at its version,
-//!   embeds it with the index's model and proposes its orders (`RangeHost::archive`).
+//!   embeds it with the index's model and proposes its orders (`RangeHost::archive`); a version
+//!   that puts again the text of the one before it gets a copy of that one's vectors.
+//! - The ranges keep a short history ([`HISTORY_MS`]): the GC threshold passes versions, copies
+//!   among them, and a search whose mark it passed ends with the error of a read below it.
 //! - A search takes a leader's mark, waits until the embedding mark of every range reaches it,
 //!   reads each document's version at the mark and its stored passages at the range's leader, and
 //!   answers the exact top-k by cosine.
@@ -36,7 +39,7 @@ use teseladb_range::ack::{W, WriteConcern};
 use teseladb_range::command::{Command, DedupKey, Put};
 use teseladb_range::host::{Mutation, MutationError, RangeError, Reply, ReqId, WriteReq};
 use teseladb_range::mutate::Outcome;
-use teseladb_range::sm::{EmbedCatalog, IndexShape};
+use teseladb_range::sm::{EmbedCatalog, IndexShape, RangeSm};
 use teseladb_search::vector_indexer::embedded_reached;
 use teseladb_types::{GroupId, Nanos, NodeId};
 
@@ -105,6 +108,12 @@ const MAX_TIME: Nanos = Nanos::from_secs(8);
 const MAX_WORDS: u64 = 40;
 /// One in this many writes is a deletion.
 const DELETE_ONE_IN: u64 = 6;
+/// One in this many writes puts again the text of the document's last write, when that one was
+/// answered and was not itself a repeat: the embedding leader proposes a copy of it (026 FR-066).
+const REPEAT_ONE_IN: u64 = 4;
+/// The history every range keeps (007 FR-019): short, so that the GC threshold passes versions,
+/// copies among them, within a run (026 T201).
+const HISTORY_MS: u64 = 6_000;
 const MAJORITY: WriteConcern = WriteConcern { w: W::Majority, j: true };
 
 /// The key of document `k` of the collection.
@@ -183,6 +192,8 @@ struct Op {
     text: Option<String>,
     invoke: Nanos,
     sent: bool,
+    /// It puts the text of the document's last write again.
+    repeat: bool,
 }
 
 /// A search in progress.
@@ -232,6 +243,12 @@ pub struct EmbedWorkload {
     acked: Vec<Write>,
     /// The writes that never got an answer: key, text and when they were sent first.
     unresolved: Vec<Op>,
+    /// The text of each document's last write, while that write was answered and was not a
+    /// repeat: a writer may put it again.
+    repeatable: BTreeMap<Vec<u8>, String>,
+    /// Searches whose mark the GC threshold passed before they could answer: the ranges refuse a
+    /// read below their history (007 FR-019).
+    pub expired: u64,
     /// The versions the embedding leader read: committed, since a replica applied them.
     observed: BTreeSet<(Vec<u8>, Hlc, Option<String>)>,
     /// Orders proposed and when.
@@ -268,7 +285,7 @@ impl EmbedWorkload {
             chunker: chunks::LeaderChunker::new(),
             provider: provider::Provider::new(crate::faults::ProviderFaults::NONE),
             led: BTreeMap::new(),
-            engine: MultiRangeWorkload::new(nodes, cores, PROFILE),
+            engine: MultiRangeWorkload::new(nodes, cores, PROFILE).with_history(HISTORY_MS),
             nodes,
             model_catalog: model_catalog(nodes),
             transferred: BTreeMap::new(),
@@ -280,6 +297,8 @@ impl EmbedWorkload {
             next_op: 1,
             acked: Vec::new(),
             unresolved: Vec::new(),
+            repeatable: BTreeMap::new(),
+            expired: 0,
             observed: BTreeSet::new(),
             proposed: BTreeMap::new(),
             searches: BTreeMap::new(),
@@ -311,18 +330,23 @@ impl EmbedWorkload {
             let owned =
                 (0..DOCS).filter(|k| *k % u64::from(WRITERS) == u64::from(client - FIRST_WRITER));
             let owned: Vec<u64> = owned.collect();
-            let k = owned[w.rng.range(0, owned.len() as u64) as usize];
+            let key = text_doc(owned[w.rng.range(0, owned.len() as u64) as usize]);
             let id = self.next_op;
             self.next_op += 1;
-            let text = (w.rng.range(0, DELETE_ONE_IN) != 0).then(|| {
-                let words = (0..w.rng.range(1, MAX_WORDS))
-                    .map(|_| WORDS[w.rng.range(0, WORDS.len() as u64) as usize]);
-                std::iter::once(format!("w{id}"))
-                    .chain(words.map(str::to_owned))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            });
-            let op = Op { id, key: text_doc(k), text, invoke: w.now(), sent: false };
+            let again = self.repeatable.get(&key).filter(|_| w.rng.range(0, REPEAT_ONE_IN) == 0);
+            let repeat = again.is_some();
+            let text = match again {
+                Some(t) => Some(t.clone()),
+                None => (w.rng.range(0, DELETE_ONE_IN) != 0).then(|| {
+                    let words = (0..w.rng.range(1, MAX_WORDS))
+                        .map(|_| WORDS[w.rng.range(0, WORDS.len() as u64) as usize]);
+                    std::iter::once(format!("w{id}"))
+                        .chain(words.map(str::to_owned))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }),
+            };
+            let op = Op { id, key, text, invoke: w.now(), sent: false, repeat };
             self.ops.insert(client, op);
         }
         let op = self.ops[&client].clone();
@@ -356,10 +380,15 @@ impl EmbedWorkload {
         match r {
             Ok(Reply::Mutated { ts, .. }) => {
                 let op = self.ops.remove(&client).expect("found above");
+                match op.text.as_ref().filter(|_| !op.repeat) {
+                    Some(t) => self.repeatable.insert(op.key.clone(), t.clone()),
+                    None => self.repeatable.remove(&op.key),
+                };
                 self.acked.push(Write { key: op.key, ts, text: op.text });
             }
             Err(RangeError::Mutation(_)) => {
                 let op = self.ops.remove(&client).expect("found above");
+                self.repeatable.remove(&op.key);
                 self.unresolved.push(op);
             }
             _ => op.sent = false,
@@ -459,6 +488,8 @@ impl EmbedWorkload {
         for (index, dims) in INDEXES {
             // The node embeds with the copy of the model it has (026 FR-014).
             let model = &Model::new(self.copy_version(node), dims);
+            let waiting: BTreeSet<(Hlc, Vec<u8>)> =
+                sm.embed_pending(index, usize::MAX).into_iter().map(|(v, d, _)| (v, d)).collect();
             for (version, document, next) in sm.embed_pending(index, BATCH) {
                 // The encoder takes its time with some texts: their vectors come after searches
                 // at marks past them began. The provider has delays of its own.
@@ -487,6 +518,21 @@ impl EmbedWorkload {
                 let header =
                     header_of(index, &document, version, text.as_deref().unwrap_or("").as_bytes());
                 let written = text.as_deref().filter(|t| !t.is_empty());
+                // A version that puts again the text of the one just before it, whose derived
+                // write applied, gets a copy of that one's vectors (026 FR-066,
+                // `derived-writes.md`).
+                if let Some(t) = written.filter(|_| next == 0) {
+                    let before = read::read_at(&lsm, disk, &document, just_below(version));
+                    let origin = before.ok().flatten().filter(|(from, v)| {
+                        v.as_slice() == t.as_bytes()
+                            && !waiting.contains(&(*from, document.clone()))
+                    });
+                    if let Some((from, _)) = origin {
+                        let order = DerivedWrite::copy(header, from, retired);
+                        out.push(((g, index, document.clone(), version, 0), order.encode()));
+                        continue;
+                    }
+                }
                 let passages = match (index, written) {
                     (PROVIDER_INDEX, Some(t)) => {
                         let key = (g, index, document.clone(), version);
@@ -556,6 +602,12 @@ impl EmbedWorkload {
             self.searches.insert(client, Search { started: w.now(), index, query, mark });
             return;
         };
+        // A range refuses a read below its history (007 FR-019): the search ends with that error.
+        if s.mark < history_floor(w, self.engine.core()) {
+            self.searches.remove(&client);
+            self.expired += 1;
+            return;
+        }
         let Some(found) = self.answer(w, &s) else {
             // Past its `maxTimeMS` the search answers the error of 011 for an indexer that lags
             // (026 FR-042): no range it touches embedded up to its mark in time.
@@ -573,17 +625,16 @@ impl EmbedWorkload {
     /// A mark just below a committed version of a document that replaced another one answered
     /// before it: a search there reads the replaced version. Drawn among the answered writes.
     fn between_versions(&self, w: &mut World) -> Option<Hlc> {
+        let floor = history_floor(w, self.engine.core());
         let pairs: Vec<Hlc> = self
             .acked
             .iter()
+            .filter(|b| just_below(b.ts) >= floor)
             .filter(|b| self.acked.iter().any(|a| a.key == b.key && a.ts < b.ts))
             .map(|b| b.ts)
             .collect();
         let at = *pairs.get(w.rng.range(0, pairs.len().max(1) as u64) as usize)?;
-        Some(match (at.physical, at.logical) {
-            (p, 0) => Hlc { physical: p - 1, logical: u32::MAX },
-            (p, l) => Hlc { physical: p, logical: l - 1 },
-        })
+        Some(just_below(at))
     }
 
     /// The answer of search `s` if every document's range embedded up to its mark at its leader.
@@ -735,6 +786,25 @@ impl EmbedWorkload {
             return Ok(());
         }
         embed::check_searches(&self.models, &writes, &logs)
+    }
+}
+
+/// The highest GC threshold of the open replicas of `core`: below it some range refuses a read.
+fn history_floor(w: &World, core: u16) -> Hlc {
+    let zero = Hlc { physical: 0, logical: 0 };
+    let replicas = w.nodes.iter().filter(|n| n.alive).filter_map(|n| {
+        let cluster = n.cores[core as usize].cluster.as_deref()?;
+        let sms = cluster.group_ids().into_iter().filter_map(|g| cluster.state_machine(g));
+        sms.filter_map(as_range).map(RangeSm::gc_threshold).max()
+    });
+    replicas.max().unwrap_or(zero)
+}
+
+/// The mark just below `t` (a committed version is never at mark zero).
+fn just_below(t: Hlc) -> Hlc {
+    match (t.physical, t.logical) {
+        (p, 0) => Hlc { physical: p.saturating_sub(1), logical: u32::MAX },
+        (p, l) => Hlc { physical: p, logical: l - 1 },
     }
 }
 

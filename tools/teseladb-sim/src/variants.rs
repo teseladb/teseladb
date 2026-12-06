@@ -89,6 +89,10 @@ variants!(
     // cuts its documents elsewhere than the oracle, which chunks on its own, and a replica keeps
     // passages with other offsets (`embed`).
     ("embed_chunker_cuts_elsewhere", "embed", Default, 1000),
+    // A copy waits as any version and, once the embedding mark and the GC threshold pass it,
+    // retires the derived writes of its origin (026 T201): `embed`, whose writers repeat texts and
+    // whose ranges keep a short history, finds a copy a read at the threshold sees without vectors.
+    ("embed_gc_retires_before_copy", "embed", Default, 1000),
     // A derived write lands on another version of its document than its order's (026 T201):
     // `embed` finds a replica whose version holds another text's passages.
     ("embed_order_to_other_version", "embed", Default, 1000),

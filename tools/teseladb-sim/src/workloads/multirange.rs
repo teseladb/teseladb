@@ -293,6 +293,8 @@ pub struct MultiRangeWorkload {
     opened_empty: BTreeSet<(u32, GroupId)>,
     /// The first replica that applied an entry with nothing of its range.
     empty_violation: Option<Violation>,
+    /// The history window of every host, when shorter than the default day (007 FR-019).
+    gc_ttl_ms: Option<u64>,
 }
 
 impl MultiRangeWorkload {
@@ -344,7 +346,16 @@ impl MultiRangeWorkload {
             restarts: 0,
             opened_empty: BTreeSet::new(),
             empty_violation: None,
+            gc_ttl_ms: None,
         }
+    }
+
+    /// Every host keeps `ttl_ms` of history (the cluster parameter `teselaHistoryRetention`, 007
+    /// FR-019): the leaders raise each range's GC threshold to «now − ttl» every thirtieth of it,
+    /// at least every second.
+    pub(crate) fn with_history(mut self, ttl_ms: u64) -> MultiRangeWorkload {
+        self.gc_ttl_ms = Some(ttl_ms);
+        self
     }
 
     /// The `merge-refreeze` workload over `nodes` nodes of `cores` cores.
@@ -527,6 +538,9 @@ impl MultiRangeWorkload {
         host.set_counted_writes(node.is_multiple_of(2));
         // Two nodes in three number the new documents of the writes they lead (009 FR-023).
         host.set_local_ids(!node.is_multiple_of(3));
+        if let Some(ttl) = self.gc_ttl_ms {
+            host.set_gc_ttl_ms(ttl);
+        }
         let Some(c) = w.cluster_core(node, core) else { return };
         for g in c.group_ids() {
             if let Some(sm) = c.state_machine(g).and_then(as_range) {

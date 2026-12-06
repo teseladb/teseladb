@@ -169,6 +169,15 @@ fn view_of(
             versions.insert((doc.clone(), ts));
         }
     }
+    // The version of each document a read at the GC threshold sees keeps its derived write once
+    // the mark passed it: no version after it is at or below the threshold, so none retired it,
+    // and a copy keeps its origin's (026 FR-066, T201).
+    for doc in docs.iter().filter(|d| inside(d)) {
+        let Ok(at_gc) = read_at(lsm, disk, doc, gc) else { return Ok(None) };
+        if let Some((ts, _)) = at_gc.filter(|(ts, _)| *ts <= mark) {
+            versions.insert((doc.clone(), ts));
+        }
+    }
     // Every committed version the mark passed keeps its derived write while the GC threshold has
     // not passed its successor (026 FR-044, FR-068): a search at a mark between two versions
     // reads the first one's vectors (026 T201).

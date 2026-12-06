@@ -788,7 +788,12 @@ impl RangeSm {
                 // their own orders, and the mark passes them without their derived writes.
                 #[cfg(teseladb_bug = "embed_replaced_version_loses_write")]
                 after.retain(|(v, d), _| !(*d == h.document && *v < h.version));
+                #[cfg(not(teseladb_bug = "embed_gc_retires_before_copy"))]
                 let next = if copy { COPY_RETIRING } else { RETIRING };
+                // Faulty variant (026 T201): a copy waits as any version, and once the mark and
+                // the GC threshold pass it, it retires its origin's derived writes, which it reads.
+                #[cfg(teseladb_bug = "embed_gc_retires_before_copy")]
+                let next = RETIRING;
                 retiring.insert(id.clone(), Track { next, retired: retired_bytes });
             }
             false => {
