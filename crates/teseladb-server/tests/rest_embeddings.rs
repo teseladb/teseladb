@@ -50,10 +50,16 @@ use teseladb_wire::error::EMBEDDING_QUOTA_EXCEEDED;
 #[cfg(target_os = "linux")]
 fn main() {
     procs::main(
-        &[(
-            "the_route_embeds_with_the_catalog_under_the_keys_and_limits_of_019",
-            the_route_embeds_with_the_catalog_under_the_keys_and_limits_of_019,
-        )],
+        &[
+            (
+                "the_route_embeds_with_the_catalog_under_the_keys_and_limits_of_019",
+                the_route_embeds_with_the_catalog_under_the_keys_and_limits_of_019,
+            ),
+            (
+                "the_mcp_tools_search_as_the_table_functions_beside_the_route",
+                the_mcp_tools_search_as_the_table_functions_beside_the_route,
+            ),
+        ],
         &[("rest", node)],
     );
 }
@@ -389,5 +395,172 @@ fn the_route_embeds_with_the_catalog_under_the_keys_and_limits_of_019() {
     for l in &lines {
         assert!(!l.contains("gato negro") && !l.contains("blanco"), "a text in the audit: {l}");
     }
+    assert!(n.stop().success());
+}
+
+/// The `result` of the MCP request `method` with `params`, sent with `key` to node `at`.
+#[cfg(target_os = "linux")]
+fn mcp(at: SocketAddr, key: &str, method: &str, params: &str) -> Document {
+    const META: &str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}"#;
+    let params = match params {
+        "{}" => format!("{{{META}}}"),
+        _ => params.replacen('{', &format!("{{{META},"), 1),
+    };
+    let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
+    let req = Request::new("POST", "/mcp")
+        .header("Authorization", &format!("Bearer {key}"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .body(body.into_bytes());
+    let r = send(at, req);
+    let text = String::from_utf8_lossy(&r.body).into_owned();
+    assert_eq!(r.status, 200, "{text}");
+    // A stream answers with one `data:` line.
+    let json = text.lines().find_map(|l| l.strip_prefix("data:")).unwrap_or(&text).trim();
+    let reply = extjson::parse(json).unwrap_or_else(|e| panic!("{e:?}: {json}"));
+    reply.get("result").and_then(Value::as_document).cloned().unwrap_or_else(|| panic!("{reply:?}"))
+}
+
+/// The `_id` and score of each document of the MCP tool `tool` called with `args`.
+#[cfg(target_os = "linux")]
+fn tool_rows(at: SocketAddr, key: &str, tool: &str, args: &str) -> Vec<(i64, f64)> {
+    let params = format!(r#"{{"name":"{tool}","arguments":{args}}}"#);
+    let result = mcp(at, key, "tools/call", &params);
+    assert_ne!(result.get("isError"), Some(&Value::Boolean(true)), "{result:?}");
+    let content = result.get("structuredContent").and_then(Value::as_document).expect("structured");
+    let Some(Value::Array(docs)) = content.get("documents") else { panic!("{content:?}") };
+    docs.iter().map(|d| id_score(d.as_document().expect("a document"))).collect()
+}
+
+/// The `_id` and `score` of the row or document `d`.
+#[cfg(target_os = "linux")]
+fn id_score(d: &Document) -> (i64, f64) {
+    let number = |v: Option<&Value>| match v {
+        Some(Value::Int32(n)) => f64::from(*n),
+        Some(Value::Int64(n)) => *n as f64,
+        Some(Value::Double(x)) => *x,
+        other => panic!("{other:?} in {d:?}"),
+    };
+    (number(d.get("_id")) as i64, number(d.get("score")))
+}
+
+/// The `_id` and score of each row of the statement `sql` on database `db`.
+#[cfg(target_os = "linux")]
+fn sql_rows(c: &mut Client, sql: &str) -> Vec<(i64, f64)> {
+    let r = c.run("db", Document::new().with("sql", sql));
+    assert!(ok(&r), "{sql}: {r:?}");
+    common::batch(&r, "firstBatch")
+        .iter()
+        .map(|row| id_score(row.as_document().expect("a row")))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn same(a: &[(i64, f64)], b: &[(i64, f64)]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.0 == y.0 && (x.1 - y.1).abs() < 1e-9)
+}
+
+/// 026 T356 (FR-100, FR-107, DV-127) with T354: beside `POST /v1/embeddings`, the MCP server lists `semantic-search`
+/// and `hybrid-search` as read-only, and their documents are those `vector_search()` and `hybrid_search()` give with
+/// the same arguments, in the same order and with the same scores; a key that cannot read the collection is refused.
+#[cfg(target_os = "linux")]
+fn the_mcp_tools_search_as_the_table_functions_beside_the_route() {
+    let dir = common::DataDir::new("rest-embeddings-mcp");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let n = start(&dir.0.join("audit.json"));
+    let at = n.http_addrs()[0];
+    let mut c = Client::new(&n);
+    assert!(ok(&login(&mut c, "root", ROOT_PASSWORD)));
+    embed::load(&mut c, &embed::static_file());
+    embed::insert(&mut c, embed::texts());
+    embed::create_with(&mut c, "vi", None);
+    let mappings = Document::new().with("mappings", Document::new().with("dynamic", true));
+    let text_index = Document::new().with("name", "ti").with("definition", mappings);
+    let r = c.run(
+        "db",
+        Document::new()
+            .with("createSearchIndexes", "c")
+            .with("indexes", Value::Array(vec![Value::Document(text_index)])),
+    );
+    assert!(ok(&r), "{r:?}");
+    let root = admin_out(&n, &["apikey", "create", "--user", "root", "--db", "admin"]);
+    let root = root.trim().to_owned();
+    until("the key taken", || {
+        (post(at, Some(&root), "/v1/databases/admin/command", r#"{"ping":1}"#).status == 200)
+            .then_some(())
+    });
+    embed::settle("both indexes READY", || {
+        embed::index_ready(&mut c, "vi") && embed::index_ready(&mut c, "ti")
+    });
+    embed::settle("the texts embedded", || embed::found(&mut c, "vi", "gato").len() >= 4);
+
+    // The route and the two tools, read-only.
+    let one = format!(r#"{{"model":"{}","input":"gato"}}"#, embed::MODEL);
+    assert_eq!(embeddings(at, &root, &one).0, 200);
+    let listed = mcp(at, &root, "tools/list", "{}");
+    let Some(Value::Array(tools)) = listed.get("tools") else { panic!("{listed:?}") };
+    for name in ["semantic-search", "hybrid-search"] {
+        let tool = tools
+            .iter()
+            .filter_map(Value::as_document)
+            .find(|t| t.get("name") == Some(&Value::from(name)))
+            .unwrap_or_else(|| panic!("{name} listed"));
+        let hints = tool.get("annotations").and_then(Value::as_document).expect("annotations");
+        assert_eq!(hints.get("readOnlyHint"), Some(&Value::Boolean(true)), "{name}");
+    }
+    let connect = mcp(
+        at,
+        &root,
+        "tools/call",
+        r#"{"name":"connect","arguments":{"connectionString":"teseladb://local"}}"#,
+    );
+    let content =
+        connect.get("structuredContent").and_then(Value::as_document).expect("structured");
+    let Some(Value::String(conn)) = content.get("connectionId").cloned() else {
+        panic!("{connect:?}")
+    };
+
+    // The documents of the functions, with the same arguments.
+    let base = format!(
+        r#""connectionId":"{conn}","database":"db","collection":"c","query":"gato","limit":3"#
+    );
+    let semantic = tool_rows(at, &root, "semantic-search", &format!(r#"{{{base},"index":"vi"}}"#));
+    let want = sql_rows(&mut c, "SELECT _id, score FROM vector_search('c', 'vi', 'gato', 3)");
+    assert_eq!(semantic.len(), 3, "{semantic:?}");
+    assert!(same(&semantic, &want), "{semantic:?} {want:?}");
+    let exact = tool_rows(
+        at,
+        &root,
+        "semantic-search",
+        &format!(r#"{{{base},"index":"vi","exact":true}}"#),
+    );
+    let want = sql_rows(
+        &mut c,
+        "SELECT _id, score FROM vector_search('c', 'vi', 'gato', 3, NULL, NULL, true)",
+    );
+    assert!(same(&exact, &want), "{exact:?} {want:?}");
+    for (method, sql) in [
+        ("", "SELECT _id, score FROM hybrid_search('c', 'vi', 'ti', 'gato', 3)"),
+        (
+            r#","method":"score""#,
+            "SELECT _id, score FROM hybrid_search('c', 'vi', 'ti', 'gato', 3, 'score')",
+        ),
+    ] {
+        let args = format!(r#"{{{base},"vectorIndex":"vi","textIndex":"ti"{method}}}"#);
+        let hybrid = tool_rows(at, &root, "hybrid-search", &args);
+        let want = sql_rows(&mut c, sql);
+        assert!(!hybrid.is_empty(), "{method}");
+        assert!(same(&hybrid, &want), "{method}: {hybrid:?} {want:?}");
+    }
+
+    // A key whose user reads another database is refused on this collection (FR-107).
+    let reads =
+        Value::Array(vec![Value::Document(Document::new().with("role", "read").with("db", "app"))]);
+    let ann = user_key(&mut c, at, &root, "ann", reads);
+    let params = format!(r#"{{"name":"semantic-search","arguments":{{{base},"index":"vi"}}}}"#);
+    let refused = mcp(at, &ann, "tools/call", &params);
+    assert_eq!(refused.get("isError"), Some(&Value::Boolean(true)), "{refused:?}");
+    assert!(format!("{refused:?}").contains("not authorized"), "{refused:?}");
     assert!(n.stop().success());
 }
