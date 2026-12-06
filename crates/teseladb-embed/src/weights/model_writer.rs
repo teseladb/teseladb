@@ -273,6 +273,27 @@ mod tests {
     }
 
     fn graph_descriptor() -> Descriptor<'static> {
+        let uint = |key, v| Parameter { key, value: ParamValue::UInt(v) };
+        let text = |key, v| Parameter { key, value: ParamValue::Text(v) };
+        // The static model's WordPiece settings, then the special tokens, truncation and padding.
+        let tokenizer = static_descriptor()
+            .architecture
+            .into_iter()
+            .filter(|p| p.key != executor::PARAM_SCALE)
+            .chain([
+                uint(executor::PARAM_TOKENIZER_CLS_ID, 2),
+                uint(executor::PARAM_TOKENIZER_SEP_ID, 3),
+                uint(executor::PARAM_TOKENIZER_PAD_ID, 0),
+                text(executor::PARAM_TOKENIZER_PAIR_TEMPLATE, "CLS A SEP B:1 SEP:1"),
+                uint(executor::PARAM_TOKENIZER_MAX_TOKENS, 0),
+                text(executor::PARAM_TOKENIZER_PADDING_SIDE, executor::PADDING_RIGHT),
+            ]);
+        let mut d = graph_base();
+        d.architecture.extend(tokenizer);
+        d
+    }
+
+    fn graph_base() -> Descriptor<'static> {
         Descriptor {
             name: "teseladb/encoder-test-1",
             level: Level::Encoder,

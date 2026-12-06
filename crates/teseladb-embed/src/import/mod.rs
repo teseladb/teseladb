@@ -33,7 +33,9 @@ pub use pipeline::{Imported, Step, import_onnx};
 pub use tokenizer_config::TokenizerConfig;
 
 use crate::executor::{ACTIVATION_IDENTITY, ACTIVATION_SIGMOID};
+use crate::tokenizer::graph_settings::GraphTokenizerSettings;
 use crate::weights::descriptor::{Kind, Pooling, TokenizerKind};
+use crate::weights::model_writer::TensorData;
 
 /// Name of the input of the token identifiers that the exporters of the test list write.
 pub const DEFAULT_INPUT_IDS: &str = "input_ids";
@@ -154,4 +156,8 @@ pub trait ImportTokenizer {
     fn padding_token(&self) -> u32;
     /// The token identifiers of a text with the special tokens of the model, at most `max_tokens`.
     fn encode(&self, text: &str, max_tokens: usize) -> Vec<u32>;
+    /// Its settings, which the model file carries in `architecture` under `tokenizer.*`.
+    fn settings(&self) -> GraphTokenizerSettings<'_>;
+    /// Its tensors beside the vocabulary, which the model file carries so the node cuts as the import did.
+    fn tensors(&self) -> Vec<TensorData<'_>>;
 }

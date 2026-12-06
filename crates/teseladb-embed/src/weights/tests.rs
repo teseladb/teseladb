@@ -113,6 +113,21 @@ impl Desc {
                 (executor::PARAM_PADDING_TOKEN, P::U(0)),
                 (executor::PARAM_OPERATOR_SET, P::U(u64::from(executor::GRAPH_OPERATOR_SET))),
                 (executor::PARAM_MEMORY_BYTES, P::U(4096)),
+                (executor::PARAM_TOKENIZER_UNKNOWN_ID, P::U(1)),
+                (executor::PARAM_TOKENIZER_CHARS_PER_TOKEN, P::U(0)),
+                (executor::PARAM_TOKENIZER_DROP_UNKNOWN, P::U(0)),
+                (executor::PARAM_TOKENIZER_LOWERCASE, P::U(1)),
+                (executor::PARAM_TOKENIZER_STRIP_ACCENTS, P::U(1)),
+                (executor::PARAM_TOKENIZER_CLEAN_TEXT, P::U(1)),
+                (executor::PARAM_TOKENIZER_CHINESE_CHARS, P::U(1)),
+                (executor::PARAM_TOKENIZER_CONTINUATION_PREFIX, P::T("##")),
+                (executor::PARAM_TOKENIZER_MAX_WORD_CHARS, P::U(100)),
+                (executor::PARAM_TOKENIZER_CLS_ID, P::U(2)),
+                (executor::PARAM_TOKENIZER_SEP_ID, P::U(3)),
+                (executor::PARAM_TOKENIZER_PAD_ID, P::U(0)),
+                (executor::PARAM_TOKENIZER_PAIR_TEMPLATE, P::T("CLS A SEP B:1 SEP:1")),
+                (executor::PARAM_TOKENIZER_MAX_TOKENS, P::U(0)),
+                (executor::PARAM_TOKENIZER_PADDING_SIDE, P::T(executor::PADDING_RIGHT)),
             ],
             dimensions: 2,
             matryoshka: vec![],
@@ -252,6 +267,7 @@ impl Raw {
             tensors: vec![
                 tensor(executor::TENSOR_VOCABULARY, DType::U8, &[4], b"wxyz".to_vec()),
                 tensor("graph/0", DType::F32, &[2, 2], weight),
+                tensor(executor::TENSOR_ADDED_TOKENS, DType::U8, &[4], vec![0; 4]),
             ],
             ..Raw::static_model()
         }
@@ -989,12 +1005,19 @@ fn a_static_model_needs_the_tensors_of_its_tokenizer_and_no_other() {
             "{name}"
         );
     }
-    // A graph model's tokenizer is not in tensors of these names.
+    // A graph model carries its tokenizer's tensors as a static one: a WordPiece one without its added tokens, or
+    // with the merges of a BPE one, is refused.
     let mut raw = Raw::graph_model();
-    raw.tensors.push(tensor(executor::TENSOR_ADDED_TOKENS, DType::U8, &[4], vec![0; 4]));
+    raw.tensors.retain(|t| t.name != executor::TENSOR_ADDED_TOKENS);
     assert!(matches!(
         reject_raw(&raw),
-        ModelFileError::UnexpectedTensor(n) if n == executor::TENSOR_ADDED_TOKENS
+        ModelFileError::MissingTensor(n) if n == executor::TENSOR_ADDED_TOKENS
+    ));
+    let mut raw = Raw::graph_model();
+    raw.tensors.push(tensor(executor::TENSOR_BPE_MERGES, DType::U8, &[4], vec![0; 4]));
+    assert!(matches!(
+        reject_raw(&raw),
+        ModelFileError::UnexpectedTensor(n) if n == executor::TENSOR_BPE_MERGES
     ));
 }
 
@@ -1089,12 +1112,22 @@ fn a_static_model_needs_the_settings_of_its_tokenizer_and_no_other() {
     assert!(
         matches!(reject_raw(&raw), ModelFileError::UnexpectedParameter(k) if k == "tokenizer.other")
     );
-    // A graph model reads none of them.
-    let mut raw = Raw::graph_model();
-    raw.desc.params.push((executor::PARAM_TOKENIZER_UNKNOWN_ID, P::U(0)));
+    // A graph model reads those of its tokenizer too, and its special tokens: one missing or one of BPE is refused.
+    let raw = without_param(Raw::graph_model(), executor::PARAM_TOKENIZER_UNKNOWN_ID);
     assert!(matches!(
         reject_raw(&raw),
-        ModelFileError::UnexpectedParameter(k) if k == executor::PARAM_TOKENIZER_UNKNOWN_ID
+        ModelFileError::MissingParameter(k) if k == executor::PARAM_TOKENIZER_UNKNOWN_ID
+    ));
+    let raw = without_param(Raw::graph_model(), executor::PARAM_TOKENIZER_PAIR_TEMPLATE);
+    assert!(matches!(
+        reject_raw(&raw),
+        ModelFileError::MissingParameter(k) if k == executor::PARAM_TOKENIZER_PAIR_TEMPLATE
+    ));
+    let mut raw = Raw::graph_model();
+    raw.desc.params.push((executor::PARAM_TOKENIZER_BYTE_LEVEL, P::U(1)));
+    assert!(matches!(
+        reject_raw(&raw),
+        ModelFileError::UnexpectedParameter(k) if k == executor::PARAM_TOKENIZER_BYTE_LEVEL
     ));
 }
 

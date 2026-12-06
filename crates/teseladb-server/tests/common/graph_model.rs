@@ -6,8 +6,18 @@
 // Each test binary that includes this module uses only part of it.
 #![allow(dead_code)]
 
+use std::sync::OnceLock;
+
+use teseladb_embed::executor::{PADDING_RIGHT, TENSOR_ADDED_TOKENS};
 use teseladb_embed::import::{ImportOptions, ImportTokenizer, import_onnx};
+use teseladb_embed::tokenizer::graph_settings::{
+    GraphTokenizerSettings, ModelSettings, PostSettings,
+};
+use teseladb_embed::tokenizer::normalize::BertNormalizer;
+use teseladb_embed::tokenizer::settings::{Common, TokenizerSettings};
 use teseladb_embed::weights::descriptor::{Kind, TokenizerKind};
+use teseladb_embed::weights::format::DType;
+use teseladb_embed::weights::model_writer::TensorData;
 
 use crate::onnx::{self, D, FLOAT, INT64, attr_int, floats, ints, node, value};
 
@@ -17,8 +27,39 @@ pub const VOCABULARY: i64 = 100;
 pub const WIDTH: i64 = 4;
 /// The standard opset of the graph.
 const OPSET: i64 = 17;
+/// The word of the node's tokenizer whose row of [`graph_file`]'s table is not a number: the encoder fails with any
+/// text that has it.
+pub const BROKEN_WORD: &str = "broken";
+/// Its token.
+const BROKEN_TOKEN: i64 = VOCABULARY - 1;
+/// The unknown token of the node's tokenizer.
+const UNKNOWN: u32 = 3;
+/// An empty list of added tokens: its count, 0.
+const NO_ADDED: [u8; 4] = [0; 4];
+const NO_ADDED_SHAPE: [u64; 1] = [NO_ADDED.len() as u64];
 
-/// The importer's tokenizer for the tests: a start token, one token per byte of the text and an end token.
+/// The vocabulary the node's tokenizer reads: the padding, start, end and unknown tokens, each letter and digit alone
+/// and as a continuation, [`BROKEN_WORD`] as the last token, and unused tokens between.
+fn vocabulary() -> &'static [u8] {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES.get_or_init(|| {
+        let mut pieces: Vec<String> =
+            ["[PAD]", "[CLS]", "[SEP]", "[UNK]"].iter().map(|s| (*s).to_owned()).collect();
+        let chars: Vec<char> = ('a'..='z').chain('0'..='9').collect();
+        pieces.extend(chars.iter().map(char::to_string));
+        pieces.extend(chars.iter().map(|c| format!("##{c}")));
+        while pieces.len() < BROKEN_TOKEN as usize {
+            pieces.push(format!("[unused{}]", pieces.len()));
+        }
+        pieces.push(BROKEN_WORD.to_owned());
+        let entries: Vec<(&[u8], u32)> =
+            pieces.iter().zip(0u32..).map(|(p, id)| (p.as_bytes(), id)).collect();
+        teseladb_embed::tokenizer::vocab::build(&entries).expect("the vocabulary")
+    })
+}
+
+/// The importer's tokenizer for the tests: a start token, one token per byte of the text and an end token. The file
+/// carries a WordPiece tokenizer for the node over [`vocabulary`], which the importer does not run.
 pub struct ImportBytes;
 
 impl ImportTokenizer for ImportBytes {
@@ -31,7 +72,7 @@ impl ImportTokenizer for ImportBytes {
     }
 
     fn vocabulary(&self) -> &[u8] {
-        b"test vocabulary"
+        vocabulary()
     }
 
     fn vocabulary_size(&self) -> usize {
@@ -48,6 +89,34 @@ impl ImportTokenizer for ImportBytes {
         ids.push(2);
         ids.truncate(max_tokens);
         ids
+    }
+
+    fn settings(&self) -> GraphTokenizerSettings<'_> {
+        GraphTokenizerSettings {
+            model: ModelSettings::Static(TokenizerSettings::WordPiece {
+                common: Common { unknown_id: UNKNOWN, chars_per_token: 0, drop_unknown: false },
+                normalizer: BertNormalizer::BERT,
+                continuation_prefix: "##",
+                max_word_chars: 100,
+            }),
+            post: PostSettings {
+                cls_id: Some(1),
+                sep_id: Some(2),
+                pad_id: 0,
+                pair_template: "CLS A SEP B:1 SEP:1",
+                max_tokens: 0,
+                padding_side: PADDING_RIGHT,
+            },
+        }
+    }
+
+    fn tensors(&self) -> Vec<TensorData<'_>> {
+        vec![TensorData {
+            name: TENSOR_ADDED_TOKENS,
+            dtype: DType::U8,
+            shape: &NO_ADDED_SHAPE,
+            bytes: &NO_ADDED,
+        }]
     }
 }
 
@@ -85,9 +154,15 @@ fn import(name: &str, graph: &onnx::Graph) -> Vec<u8> {
         .file
 }
 
-/// The model file of `name`: the rows of a table masked by the attention mask, then a product by a square weight.
+/// The model file of `name`: the rows of a table masked by the attention mask, then a product by a square weight. The
+/// row of [`BROKEN_WORD`] is not a number, and no text of the importer's own run reaches it.
 pub fn graph_file(name: &str) -> Vec<u8> {
-    let table: Vec<f32> = (0..VOCABULARY * WIDTH).map(|i| ((i % 17) as f32 - 8.0) / 16.0).collect();
+    let table: Vec<f32> = (0..VOCABULARY * WIDTH)
+        .map(|i| match i / WIDTH {
+            BROKEN_TOKEN => f32::NAN,
+            _ => ((i % 17) as f32 - 8.0) / 16.0,
+        })
+        .collect();
     let square: Vec<f32> = (0..WIDTH * WIDTH).map(|i| (i % 5) as f32 / 4.0 - 0.5).collect();
     let token_input = |name: &str| value(name, INT64, &[D::P("batch"), D::P("tokens")]);
     let graph = onnx::Graph {
