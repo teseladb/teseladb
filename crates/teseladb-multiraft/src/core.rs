@@ -2890,6 +2890,27 @@ impl<S: StateMachine> MultiRaftCore<S> {
         store.term(index).ok().or_else(|| grp.terms.term_of(index))
     }
 
+    /// The index of the last entry `g` applied and the terms of its log up to it, as runs
+    /// `(first index, term)`: what a range merged away keeps of its log for the barriers that
+    /// still name its entries (005 FR-036). `None` if `g` is unknown or its terms have a gap.
+    pub fn applied_terms(&self, g: GroupId) -> Option<(u64, Vec<(u64, u64)>)> {
+        let grp = self.groups.get(&g)?;
+        let applied = grp.sm.applied_index();
+        let log = self.store.group(g)?;
+        if grp.terms.upto() < log.snapshot_index || applied > log.last_index() {
+            return None;
+        }
+        let mut terms = grp.terms.clone();
+        let gap = std::cell::Cell::new(false);
+        terms.extend(applied, |i| {
+            log.term(i).unwrap_or_else(|| {
+                gap.set(true);
+                0
+            })
+        });
+        (!gap.get()).then(|| (applied, terms.runs().to_vec()))
+    }
+
     /// Index of the last snapshot of a group (0: none, its log starts at its first entry).
     pub fn snapshot_index(&self, g: GroupId) -> Option<u64> {
         self.groups.get(&g).map(|grp| grp.snap_index)

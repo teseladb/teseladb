@@ -532,6 +532,10 @@ impl Merges {
             if !durable {
                 continue;
             }
+            // What the barriers of the commands that wrote in it check their entries against.
+            if let Some((applied, runs)) = core.applied_terms(right) {
+                replicas.note_merged(right, crate::hosting::MergedAway { applied, runs });
+            }
             let removed = core.remove_group(right).is_ok();
             let was_open = replicas.retire(right);
             if removed || was_open {

@@ -506,6 +506,27 @@ impl SharedRoutes {
             overlaps && self.hosting.holds_data(e.group)
         })
     }
+
+    /// Where range `g`, gone from the table, stands on this node (005 FR-036): what a replica
+    /// of it here kept when another range absorbed it, or whether a core still holds it.
+    pub fn gone(&self, g: GroupId) -> Gone {
+        match self.hosting.merged_away(g) {
+            Some(kept) => Gone::Merged(kept),
+            None if self.hosting.held(g) => Gone::Leaving,
+            None => Gone::Unknown,
+        }
+    }
+}
+
+/// Where a range gone from the routing table stands on this node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Gone {
+    /// A replica of it here was absorbed by another range, with what it kept of its log.
+    Merged(crate::hosting::MergedAway),
+    /// A core of this node still holds it: its replica goes in a moment.
+    Leaving,
+    /// No replica of it was here.
+    Unknown,
 }
 
 /// The replicas of each of `ranges`, with their roles in its descriptor.

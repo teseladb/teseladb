@@ -24,11 +24,62 @@ use crate::published::Published;
 /// The cores that hold each range.
 type Table = BTreeMap<GroupId, BTreeSet<u16>>;
 
-/// The node's table of which cores hold each range, and the ranges that wait for their data.
+/// What a replica of this node kept of a range another range absorbed (007 FR-009) when it
+/// went: the last entry it applied and the terms of its log up to it, as runs `(first index,
+/// term)`. Every entry up to `applied` was committed before the range was frozen and reached
+/// every replica's disk before the merge (`MergeProbe`), so a command's barrier that still
+/// names one of them holds at any write concern (005 FR-036).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergedAway {
+    /// The last entry it applied.
+    pub applied: u64,
+    /// The terms of its log up to `applied`.
+    pub runs: Vec<(u64, u64)>,
+}
+
+impl MergedAway {
+    /// Whether entry `index` of term `term` is one the range applied.
+    pub fn holds(&self, term: u64, index: u64) -> bool {
+        let after = self.runs.partition_point(|&(first, _)| first <= index);
+        index <= self.applied && after.checked_sub(1).is_some_and(|k| self.runs[k].1 == term)
+    }
+}
+
+/// How many ranges merged away the node remembers: a barrier names one only for the moments
+/// its command runs.
+const MERGED_KEPT: usize = 256;
+
+/// The node's table of which cores hold each range, the ranges that wait for their data, and
+/// the ranges merged away from its cores.
 #[derive(Clone, Debug, Default)]
-pub struct Hosting(Published<Table>, Published<BTreeSet<GroupId>>);
+pub struct Hosting(
+    Published<Table>,
+    Published<BTreeSet<GroupId>>,
+    Published<BTreeMap<GroupId, MergedAway>>,
+);
 
 impl Hosting {
+    /// A replica of range `g` went, absorbed by another range, with `kept` of its log.
+    pub fn merged(&self, g: GroupId, kept: MergedAway) {
+        self.2.update(|m| {
+            m.insert(g, kept);
+            while m.len() > MERGED_KEPT {
+                m.pop_first();
+            }
+            (true, ())
+        });
+    }
+
+    /// What this node kept of range `g` if a replica of it here was merged away.
+    pub fn merged_away(&self, g: GroupId) -> Option<MergedAway> {
+        self.2.get().get(&g).cloned()
+    }
+
+    /// Whether a core of this node holds range `g`.
+    pub fn held(&self, g: GroupId) -> bool {
+        self.0.get().contains_key(&g)
+    }
+
     /// Core `core` holds range `g`.
     pub fn add(&self, g: GroupId, core: u16) {
         self.0.update(|t| (t.entry(g).or_default().insert(core), ()));
@@ -101,6 +152,25 @@ mod tests {
     use super::*;
 
     const G: GroupId = GroupId(4);
+
+    /// 005 FR-036: the node keeps what its replicas of ranges merged away applied, for the
+    /// barriers that name them, and only the latest [`MERGED_KEPT`].
+    #[test]
+    fn the_node_keeps_what_its_ranges_merged_away_applied() {
+        let h = Hosting::default();
+        let kept = MergedAway { applied: 7, runs: vec![(1, 2)] };
+        assert_eq!(h.merged_away(G), None);
+        h.merged(G, kept.clone());
+        assert_eq!(h.merged_away(G), Some(kept));
+        for g in 100..100 + MERGED_KEPT as u64 {
+            h.merged(GroupId(g), MergedAway { applied: 1, runs: vec![(1, 1)] });
+        }
+        assert_eq!(h.merged_away(G), None, "the oldest range goes first");
+        assert!(h.merged_away(GroupId(100)).is_some());
+        assert!(!h.held(G));
+        h.add(G, 0);
+        assert!(h.held(G));
+    }
 
     #[test]
     fn a_range_moves_from_one_core_to_another() {

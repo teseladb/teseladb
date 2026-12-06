@@ -24,6 +24,11 @@ impl TermRuns {
         after.checked_sub(1).map(|k| self.runs[k].1)
     }
 
+    /// The runs, `(first index, term)`.
+    pub(crate) fn runs(&self) -> &[(u64, u64)] {
+        &self.runs
+    }
+
     /// The last index the runs cover.
     pub(crate) fn upto(&self) -> u64 {
         self.upto
