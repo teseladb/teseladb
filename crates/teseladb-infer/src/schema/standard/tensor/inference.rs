@@ -5,7 +5,7 @@
 //! The inference functions of the family `tensor`, from its schemas of the format, version by version.
 
 use crate::shape::data_propagation as dp;
-use crate::shape::symbolic::{self, fail, merge_dim};
+use crate::shape::symbolic::{self, fail, fail_type, merge_dim};
 use crate::shape::{
     DataPropagationFn, InferenceContext, InferenceFailure, InferenceFn, ShapeValue,
 };
@@ -155,7 +155,7 @@ fn non_zero(ctx: Ctx<'_, '_, '_>) -> Res {
 
 fn one_hot(ctx: Ctx<'_, '_, '_>) -> Res {
     if ctx.num_inputs() != 3 {
-        return Err(fail("OneHot node must have three inputs."));
+        return Err(fail_type("OneHot node must have three inputs."));
     }
     let mut depth = None;
     if ctx.has_input_shape(1) {
@@ -168,19 +168,19 @@ fn one_hot(ctx: Ctx<'_, '_, '_>) -> Res {
             };
         }
         if depth_shape.len() > 1 {
-            return Err(fail("Input 'depth' must be a scalar or rank 1 tensor."));
+            return Err(fail_type("Input 'depth' must be a scalar or rank 1 tensor."));
         }
         if depth_shape.len() == 1 && symbolic::value(&depth_shape[0]).is_some_and(|v| v != 1) {
-            return Err(fail("Input 'depth' must have exactly one element."));
+            return Err(fail_type("Input 'depth' must have exactly one element."));
         }
     }
     if ctx.has_input_shape(2) {
         let values = ctx.input_shape(2)?.to_vec();
         if values.len() != 1 {
-            return Err(fail("Input 'values' must be rank 1 tensor."));
+            return Err(fail_type("Input 'values' must be rank 1 tensor."));
         }
         if symbolic::value(&values[0]).is_some_and(|v| v != 2) {
-            return Err(fail("Input 'values' must have exactly two elements."));
+            return Err(fail_type("Input 'values' must have exactly two elements."));
         }
     }
     ctx.propagate_elem(2, 0)?;
@@ -525,7 +525,7 @@ struct SliceInputs {
 fn slice_inputs(ctx: Ctx<'_, '_, '_>) -> Result<Option<SliceInputs>, InferenceFailure> {
     let n = ctx.num_inputs();
     if !(3..=5).contains(&n) {
-        return Err(fail("Slice op must have either three, four or five inputs."));
+        return Err(fail_type("Slice op must have either three, four or five inputs."));
     }
     ctx.propagate_elem(0, 0)?;
     if !ctx.has_n_input_shapes(1) {
@@ -685,7 +685,9 @@ fn split_start(ctx: Ctx<'_, '_, '_>) -> Result<Option<(Vec<Dim>, usize, i64)>, I
     let rank = i64::try_from(shape.len()).unwrap_or(i64::MAX);
     let axis = ctx.attr_int("axis", 0);
     if axis < -rank || axis >= rank {
-        return Err(fail(format!("Invalid value of attribute 'axis'. Rank={rank} Value={axis}")));
+        return Err(fail_type(format!(
+            "Invalid value of attribute 'axis'. Rank={rank} Value={axis}"
+        )));
     }
     let axis = usize::try_from(if axis < 0 { axis + rank } else { axis }).unwrap_or(0);
     match symbolic::value(&shape[axis]) {
@@ -803,12 +805,12 @@ fn transpose(ctx: Ctx<'_, '_, '_>) -> Res {
                     let dims = shape.iter().map(|d| symbolic::value(d).unwrap_or(0).to_string());
                     let dims = dims.collect::<Vec<_>>().join(", ");
                     let tail = if rank > 0 { format!("{dims}}}") } else { String::new() };
-                    return Err(fail(format!(
+                    return Err(fail_type(format!(
                         "Invalid attribute perm {{{list}}}, input shape = {{{tail}"
                     )));
                 };
                 if *slot {
-                    return Err(fail(format!(
+                    return Err(fail_type(format!(
                         "Attribute perm for Transpose has repeated value: {p}"
                     )));
                 }

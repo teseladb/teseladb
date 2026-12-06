@@ -7,12 +7,17 @@
 //! gives an unknown one otherwise. The broadcast keeps a name when every operand that is not 1 has that name. A merge
 //! prefers a size over a name and a declared name over an inferred one, and refuses two different sizes.
 
-use super::InferenceFailure;
+use super::{FailureKind, InferenceFailure};
 use crate::tensor::Dim;
 
-/// A failure of inference with the original's message.
+/// A failure of shape with the original's message, where the original calls `fail_shape_inference`.
 pub(crate) fn fail(message: impl Into<String>) -> InferenceFailure {
-    InferenceFailure(message.into())
+    InferenceFailure { kind: FailureKind::Shape, message: message.into() }
+}
+
+/// A failure of type with the original's message, where the original calls `fail_type_inference`.
+pub(crate) fn fail_type(message: impl Into<String>) -> InferenceFailure {
+    InferenceFailure { kind: FailureKind::Type, message: message.into() }
 }
 
 /// The fixed size of a dimension.

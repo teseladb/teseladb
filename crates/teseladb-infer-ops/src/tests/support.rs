@@ -28,8 +28,6 @@ pub(crate) const ORIGINAL_DEFAULT_OPSET: i64 = 7;
 pub(crate) const DEFAULT_RTOL: f64 = 1e-4;
 /// Absolute tolerance of a float output unless the test sets one.
 pub(crate) const DEFAULT_ATOL: f64 = 1e-5;
-/// The kinds the original puts before a reason of its inference, which some tests expect alone.
-const INFERENCE_ERROR_KINDS: [&str; 2] = ["ShapeInferenceError", "TypeInferenceError"];
 /// Memory of the job a test runs in: a bound on what the job may reserve, not memory taken up front. The original's
 /// tests reach 4 GiB (Gather's output of 46341 by 46341 bytes, beyond 2^31 elements, with its expected values).
 const TEST_MEMORY_BYTES: usize = 1 << 33;
@@ -522,9 +520,9 @@ impl OpTester {
     /// Runs the node and fails unless it fails with a reason that holds `expected`: the reason of the shape
     /// inference of its schema, which the original meets first, or else that of its kernel.
     pub(crate) fn run_expect_failure(&mut self, expected: &str) {
-        // The executor's inference gives its reasons without the kind the original puts before them
-        // (`[ShapeInferenceError] `, `[TypeInferenceError] `), nor the node and output the original names before
-        // a reason of its graph's resolution (`Node:node1 Output:Y `).
+        // The inference gives each reason with the kind the original puts before it (`[ShapeInferenceError] `,
+        // `[TypeInferenceError] `), but not the node and output the original names before a reason of its graph's
+        // resolution (`Node:node1 Output:Y `): the tester merges the declared outputs itself.
         let mut reason = expected;
         if let Some(rest) = reason.strip_prefix("Node:") {
             let mut words = rest.splitn(3, ' ');
@@ -534,14 +532,7 @@ impl OpTester {
                 reason = rest;
             }
         }
-        while let Some(rest) =
-            reason.strip_prefix('[').and_then(|r| r.split_once("] ")).map(|(_, r)| r)
-        {
-            reason = rest;
-        }
-        // A test that names only the kind of the original's inference error takes any refusal of the inference.
-        let kind_only = INFERENCE_ERROR_KINDS.contains(&reason);
-        if self.inference_failure().is_some_and(|e| kind_only || e.contains(reason)) {
+        if self.inference_failure().is_some_and(|e| e.contains(reason)) {
             return;
         }
         match self.outputs() {

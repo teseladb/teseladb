@@ -5,7 +5,7 @@
 //! The inference functions of the family `generator`, from its schemas of the format, version by version.
 
 use crate::model::{AttrValue, TensorValue};
-use crate::shape::symbolic::{self, fail};
+use crate::shape::symbolic::{self, fail, fail_type};
 use crate::shape::{
     DataPropagationFn, InferenceContext, InferenceFailure, InferenceFn, ShapeValue,
 };
@@ -89,7 +89,7 @@ fn constant_of_shape(ctx: Ctx<'_, '_, '_>) -> Res {
     match ctx.attribute("value").map(|a| a.value.clone()) {
         Some(AttrValue::Tensor(TensorValue::Inline { dtype, dims, .. })) => {
             if dims.len() != 1 {
-                return Err(fail(format!(
+                return Err(fail_type(format!(
                     "Attribute expected to have a one-dim tensor in {}.",
                     ctx.display_name()
                 )));
@@ -98,7 +98,7 @@ fn constant_of_shape(ctx: Ctx<'_, '_, '_>) -> Res {
         }
         Some(AttrValue::Tensor(TensorValue::Table(_))) => {}
         Some(_) => {
-            return Err(fail(format!(
+            return Err(fail_type(format!(
                 "Attribute expected to have tensor or sparse tensor type in {}.",
                 ctx.display_name()
             )));
