@@ -1,3 +1,4 @@
+// Origin: 332412d484f1b159f9e2019083e447f6348f344ac11b0129785e019699b8b24c
 //! The check of a model file at load (026 FR-120, `contracts/graph-runtime.md`, «Carga y preparación en el nodo»).
 //!
 //! A model file is untrusted input, also when the importer wrote it. [`validate_model`] checks it in the contract's
