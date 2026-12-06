@@ -29,22 +29,22 @@ use crate::tensor::{DataType, Dim, SymbolicShape};
 
 /// Builds a graph by hand, as the original's tests build theirs with `Graph::AddNode`.
 #[derive(Default)]
-struct Builder {
-    graph: Graph,
-    weights: Vec<Weight<'static>>,
+pub(crate) struct Builder {
+    pub(crate) graph: Graph,
+    pub(crate) weights: Vec<Weight<'static>>,
 }
 
-fn ty(dtype: DataType, dims: &[usize]) -> ValueType {
+pub(crate) fn ty(dtype: DataType, dims: &[usize]) -> ValueType {
     let dims = dims.iter().map(|&d| Dim::Value(d)).collect();
     ValueType { dtype, shape: Some(SymbolicShape::new(dims).expect("a shape")) }
 }
 
 impl Builder {
-    fn named(name: &str) -> Builder {
+    pub(crate) fn named(name: &str) -> Builder {
         Builder { graph: Graph { name: name.to_string(), ..Graph::default() }, weights: Vec::new() }
     }
 
-    fn value(&mut self, name: &str) -> u32 {
+    pub(crate) fn value(&mut self, name: &str) -> u32 {
         if let Some(id) = self.graph.value_id(name) {
             return id;
         }
@@ -52,24 +52,24 @@ impl Builder {
         u32::try_from(self.graph.values.len() - 1).expect("an index")
     }
 
-    fn typed(&mut self, name: &str, t: ValueType) -> u32 {
+    pub(crate) fn typed(&mut self, name: &str, t: ValueType) -> u32 {
         let id = self.value(name);
         self.graph.values[id as usize].ty = Some(t);
         id
     }
 
-    fn input(&mut self, name: &str, t: ValueType) -> u32 {
+    pub(crate) fn input(&mut self, name: &str, t: ValueType) -> u32 {
         let id = self.typed(name, t);
         self.graph.inputs.push(id);
         id
     }
 
-    fn output(&mut self, name: &str) {
+    pub(crate) fn output(&mut self, name: &str) {
         let id = self.value(name);
         self.graph.outputs.push(id);
     }
 
-    fn weight(&mut self, name: &str, dtype: DataType, dims: &[usize], data: Vec<u8>) -> u32 {
+    pub(crate) fn weight(&mut self, name: &str, dtype: DataType, dims: &[usize], data: Vec<u8>) -> u32 {
         let id = self.typed(name, ty(dtype, dims));
         let tensor = u32::try_from(self.weights.len()).expect("an index");
         self.weights.push(Weight {
@@ -82,20 +82,20 @@ impl Builder {
         id
     }
 
-    fn f32_weight(&mut self, name: &str, dims: &[usize], values: &[f32]) -> u32 {
+    pub(crate) fn f32_weight(&mut self, name: &str, dims: &[usize], values: &[f32]) -> u32 {
         let data = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.weight(name, DataType::F32, dims, data)
     }
 
-    fn u8_weight(&mut self, name: &str, value: u8) -> u32 {
+    pub(crate) fn u8_weight(&mut self, name: &str, value: u8) -> u32 {
         self.weight(name, DataType::U8, &[], vec![value])
     }
 
-    fn node(&mut self, name: &str, op: &str, inputs: &[&str], outputs: &[&str]) -> usize {
+    pub(crate) fn node(&mut self, name: &str, op: &str, inputs: &[&str], outputs: &[&str]) -> usize {
         self.node_in("", 13, name, op, inputs, outputs)
     }
 
-    fn node_in(
+    pub(crate) fn node_in(
         &mut self,
         domain: &str,
         version: i64,
@@ -119,7 +119,7 @@ impl Builder {
         self.graph.nodes.len() - 1
     }
 
-    fn attribute(&mut self, node: usize, name: &str, value: AttrValue) {
+    pub(crate) fn attribute(&mut self, node: usize, name: &str, value: AttrValue) {
         self.graph.nodes[node].attributes.push(Attribute { name: name.to_string(), value });
     }
 }

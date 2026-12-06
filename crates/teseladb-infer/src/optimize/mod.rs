@@ -5,6 +5,7 @@
 //! - [`selector_action`], selectors of groups of nodes and the actions that rewrite them.
 //! - [`node_unit`], a node or a group of a node with its quantize and dequantize nodes, seen as one operation.
 
+pub mod basic;
 pub mod graph_edit;
 pub mod node_unit;
 pub mod rule;
