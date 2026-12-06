@@ -109,7 +109,7 @@ fn single_precision(g: &mut onnx::Graph<'_>) {
 }
 
 /// A graph of the original's test data of half precision, in single precision and with its types inferred.
-fn load_single(bytes: &'static [u8]) -> (Graph, Vec<Weight<'static>>) {
+pub(super) fn load_single(bytes: &'static [u8]) -> (Graph, Vec<Weight<'static>>) {
     let mut model =
         onnx::read_model(bytes, &Limits::default(), &NoExternalFiles).expect("the model reads");
     single_precision(&mut model.graph);
