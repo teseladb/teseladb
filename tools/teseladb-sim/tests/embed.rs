@@ -33,7 +33,25 @@ fn with_faults_every_replica_keeps_the_oracles_vectors_seed_2() {
     passes(FaultPlan::Default, 2);
 }
 
+/// Seed 3 answered no write after the heal: a restore that met a block not in memory stopped the
+/// group, and the node restarted over and over.
+#[test]
+fn with_faults_every_replica_keeps_the_oracles_vectors_seed_3() {
+    passes(FaultPlan::Default, 3);
+}
+
 #[test]
 fn with_faults_every_replica_keeps_the_oracles_vectors_seed_4() {
     passes(FaultPlan::Default, 4);
+}
+
+/// Seeds 6 and 12 restarted a node over and over for the same reason; seeds 1 and 10 starved
+/// searches and passed versions without their derived
+/// writes (the order of a version applied after its successor's retired its own vectors, and a
+/// restored replica took the waiting list of data newer than its snapshot).
+#[test]
+fn with_faults_every_replica_keeps_the_oracles_vectors_seeds_1_6_10_12() {
+    for seed in [1, 6, 10, 12] {
+        passes(FaultPlan::Default, seed);
+    }
 }

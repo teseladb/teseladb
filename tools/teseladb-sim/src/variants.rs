@@ -90,7 +90,8 @@ variants!(
     // vectors other than the oracle's (`embed`).
     ("embed_other_model_version", "embed", Default, 1000),
     // A search with text answers without waiting for the vectors of the versions at its mark (026
-    // T114): `embed` finds an answer that ranks a document by the vectors of an older version.
+    // T114): `embed` finds an answer that ranks a document by the vectors of an older version
+    // (seed 3, measured 06-12-2026 on lane/e026-ge once searches no longer starved).
     ("embed_search_without_wait", "embed", Default, 1000),
     // A cursor whose resolved mark ignores the pending intents (014 T020): a transaction commits
     // at its intents' mark below what the cursor read past, and `changestream` never emits it

@@ -86,8 +86,9 @@ const RESEND: Nanos = Nanos::from_millis(400);
 const TRANSFER_EVERY: Nanos = Nanos::from_secs(1);
 /// The longest the encoder takes with a text.
 const MAX_EMBED_DELAY_MS: u64 = 2_000;
-/// A search not answered after this long starts again.
-const SEARCH_GIVE_UP: Nanos = Nanos::from_secs(8);
+/// The `maxTimeMS` of a search: past it, one whose ranges have not embedded up to its mark answers
+/// the error of an indexer that lags (026 FR-042).
+const MAX_TIME: Nanos = Nanos::from_secs(8);
 /// One in this many writes is a deletion.
 const DELETE_ONE_IN: u64 = 6;
 const MAJORITY: WriteConcern = WriteConcern { w: W::Majority, j: true };
@@ -218,8 +219,8 @@ pub struct EmbedWorkload {
     /// The passages of each version of each index the replicas stored, as the searches' indexer
     /// keeps them once delivered: by index, document and version.
     held: BTreeMap<(u64, Vec<u8>, Hlc), Vec<Passage>>,
-    /// Searches given up after [`SEARCH_GIVE_UP`].
-    pub dropped: u64,
+    /// Searches answered with the error of an indexer that lags, past [`MAX_TIME`].
+    pub lagging: u64,
     /// Orders the ranges applied.
     pub applied: u64,
 }
@@ -249,7 +250,7 @@ impl EmbedWorkload {
             searches: BTreeMap::new(),
             logs: Vec::new(),
             held: BTreeMap::new(),
-            dropped: 0,
+            lagging: 0,
             applied: 0,
         }
     }
@@ -459,11 +460,11 @@ impl EmbedWorkload {
             return;
         };
         let Some(found) = self.answer(w, &s) else {
-            // A search whose version's vectors retired before the indexer took them (a later
-            // version replaced it) starts again at a newer mark.
-            if w.now().saturating_since(s.started) > SEARCH_GIVE_UP {
+            // Past its `maxTimeMS` the search answers the error of 011 for an indexer that lags
+            // (026 FR-042): no range it touches embedded up to its mark in time.
+            if w.now().saturating_since(s.started) > MAX_TIME {
                 self.searches.remove(&client);
-                self.dropped += 1;
+                self.lagging += 1;
             }
             return;
         };
@@ -596,8 +597,10 @@ impl EmbedWorkload {
             .filter(|(started, _)| first_open.is_none_or(|t| *started < t))
             .map(|(_, l)| l.clone())
             .collect();
-        // A run shorter than a search's wait answers none and gives none up: nothing to judge.
-        if logs.is_empty() && self.dropped == 0 {
+        // A run shorter than a search's wait answers none, and a search whose ranges did not
+        // embed up to its mark within its `maxTimeMS` answers the error of 011: every search
+        // answered, with nothing to judge.
+        if logs.is_empty() {
             return Ok(());
         }
         embed::check_searches(&self.models, &writes, &logs)
