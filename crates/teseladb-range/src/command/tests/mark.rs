@@ -63,6 +63,42 @@ fn the_retired_bytes_leave_when_the_threshold_retires_them_also_after_a_restart(
     assert!(r.get(old.as_bytes()).is_none());
 }
 
+/// Heavy seed 1 of the simulator's `embed`: a replica retired the derived writes of a version
+/// once a new GC threshold passed its successor, flushed them, and after a restart restored its
+/// own snapshot from before that threshold. It replayed the log from the snapshot with the
+/// snapshot's threshold, so it answered for reads at a threshold whose version's vectors its
+/// files no longer held. The threshold it answers for is the one its files hold until the
+/// replay passes it, and the replay retires nothing again.
+#[test]
+fn a_replica_restoring_an_older_snapshot_keeps_the_threshold_its_files_retired_at() {
+    let mut r = Replica::new();
+    r.write(b"\x01b", ts(10));
+    r.derived(ts(11), &vectors(b"\x01b", ts(10), &[0], true));
+    r.write(b"\x01b", ts(20));
+    r.derived(ts(21), &vectors(b"\x01b", ts(20), &[0], true));
+    r.gc(ts(22), ts(15));
+    let snap = r.sm.snapshot();
+    let at_snapshot = r.index;
+    let live = r.sm.live_bytes();
+    r.gc(ts(30), ts(25));
+    let retired = r.sm.live_bytes();
+    let old = teseladb_keys::KeyBuilder::derived(INDEX, b"\x01b", ts(10), 0);
+    assert!(r.get(old.as_bytes()).is_none(), "the threshold passed 20");
+    let mut r = reopen(r);
+    r.sm.restore(&snap).unwrap();
+    assert_eq!(StateMachine::applied_index(&r.sm), at_snapshot);
+    assert_eq!(r.sm.live_bytes(), live, "the snapshot's live bytes");
+    assert!(r.get(old.as_bytes()).is_none(), "the files hold the retirement");
+    assert_eq!(r.sm.gc_threshold(), ts(25), "no read at 15 finds the vectors of 10");
+    // The replay of the threshold's entry retires as it did the first time.
+    r.index = at_snapshot;
+    r.gc(ts(30), ts(25));
+    assert_eq!(r.sm.gc_threshold(), ts(25));
+    assert_eq!(r.sm.live_bytes(), retired, "the retired bytes leave once");
+    r.gc(ts(40), ts(35));
+    assert_eq!(r.sm.live_bytes(), retired, "and not again");
+}
+
 /// The mark of an index with nothing waiting reaches the closed mark the log published, not the
 /// mark of the last order: a write below that order's mark and above the closed one may still
 /// come, and the mark would go back to wait for it.
