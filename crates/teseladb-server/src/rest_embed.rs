@@ -6,7 +6,8 @@
 //! - A model of the cluster asks for a key or a user that reads some database; a provider's model asks for the
 //!   `embed` privilege on some database (the embedder checks it on the database it is given, the first the caller
 //!   may embed on).
-//! - The usage counts the tokens of the texts as the client of the providers estimates them.
+//! - The usage counts the tokens of the texts with the model's own tokenizer for a model of the cluster (levels 1 and
+//!   2), and as the client of the providers estimates them for a provider's model.
 
 use teseladb_auth::actions::ActionType;
 use teseladb_auth::audit::AuditType;
@@ -130,7 +131,9 @@ pub(crate) fn embed(
         return Err(CommandError::new(INTERNAL_ERROR, "the model gave vectors of another length"));
     }
     let vectors = out.chunks(model.dimensions).map(|v| cut(v, dims)).collect();
-    let tokens = texts.iter().map(|t| teseladb_embed::provider::estimate_tokens(t)).sum();
+    let tokens = embedder.embedded_tokens().unwrap_or_else(|| {
+        texts.iter().map(|t| teseladb_embed::provider::estimate_tokens(t)).sum()
+    });
     let provider = embedder.provider_of(&ask.model);
     let line = embedding_model_use(
         ModelUseSource::Embeddings,

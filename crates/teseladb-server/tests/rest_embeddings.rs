@@ -65,6 +65,9 @@ fn main() {}
 /// The cross encoder of the catalog, a model whose kind is not `embedding`.
 #[cfg(target_os = "linux")]
 const CROSS: &str = "acme/cross";
+/// An embedding model of level 2 of the catalog.
+#[cfg(target_os = "linux")]
+const ENCODER: &str = "acme/encoder";
 /// The path of the route.
 #[cfg(target_os = "linux")]
 const PATH: &str = "/v1/embeddings";
@@ -183,6 +186,17 @@ fn sql_vector(c: &mut Client, model: &str, text: &str, mode: &str) -> Vec<f64> {
     bytes[2..].as_chunks::<4>().0.iter().map(|b| f64::from(f32::from_le_bytes(*b))).collect()
 }
 
+/// `usage.prompt_tokens` of the answer `d`, checked equal to its `total_tokens`.
+#[cfg(target_os = "linux")]
+fn prompt_tokens(d: &Document) -> i32 {
+    let usage = d.get("usage").and_then(Value::as_document).expect("usage");
+    assert_eq!(usage.get("prompt_tokens"), usage.get("total_tokens"), "{usage:?}");
+    match usage.get("prompt_tokens") {
+        Some(Value::Int32(t)) => *t,
+        other => panic!("{other:?}"),
+    }
+}
+
 /// `code` of a problem.
 #[cfg(target_os = "linux")]
 fn code(d: &Document) -> Option<i32> {
@@ -264,6 +278,7 @@ fn the_route_embeds_with_the_catalog_under_the_keys_and_limits_of_019() {
     assert!(ok(&login(&mut c, "root", ROOT_PASSWORD)));
     embed::load(&mut c, &embed::static_file());
     load_declared(&mut c, CROSS, &graph_model::cross_file(CROSS));
+    load_declared(&mut c, ENCODER, &graph_model::graph_file(ENCODER));
     let root = admin_out(&n, &["apikey", "create", "--user", "root", "--db", "admin"]);
     let root = root.trim().to_owned();
     until("the key taken", || {
@@ -278,9 +293,8 @@ fn the_route_embeds_with_the_catalog_under_the_keys_and_limits_of_019() {
     assert_eq!(d.get("object"), Some(&Value::from("list")));
     assert_eq!(d.get("model"), Some(&Value::from(embed::MODEL)));
     assert_eq!(vectors(&d), [sql_vector(&mut c, embed::MODEL, "gato negro", "document")]);
-    let usage = d.get("usage").and_then(Value::as_document).expect("usage").clone();
-    assert!(matches!(usage.get("prompt_tokens"), Some(Value::Int32(t)) if *t > 0), "{usage:?}");
-    assert_eq!(usage.get("prompt_tokens"), usage.get("total_tokens"));
+    // The static model's tokenizer cuts «gato negro» into two tokens (the providers' estimate would say four).
+    assert_eq!(prompt_tokens(&d), 2, "{d:?}");
     // Several, in the query mode and in the model's Matryoshka dimension of two.
     let several = format!(
         r#"{{"model":"{}","input":["gato","perro","blanco"],"input_type":"query"}}"#,
@@ -297,6 +311,17 @@ fn the_route_embeds_with_the_catalog_under_the_keys_and_limits_of_019() {
     let (st, d) = embeddings(at, &root, &short);
     assert_eq!(st, 200, "{d:?}");
     assert_eq!(vectors(&d)[0].len(), 2, "{d:?}");
+
+    // A model of level 2: the node's inference thread embeds the texts as `embed()` does, and the usage counts the
+    // tokens of the model's own tokenizer, start and end tokens included: «gato negro» is [CLS] g ##a ##t ##o n ##e
+    // ##g ##r ##o [SEP], eleven, and «ab» is [CLS] a ##b [SEP], four.
+    let encoder = format!(r#"{{"model":"{ENCODER}","input":["gato negro","ab"]}}"#);
+    let (st, d) = embeddings(at, &root, &encoder);
+    assert_eq!(st, 200, "{d:?}");
+    let want: Vec<Vec<f64>> =
+        ["gato negro", "ab"].iter().map(|t| sql_vector(&mut c, ENCODER, t, "document")).collect();
+    assert_eq!(vectors(&d), want);
+    assert_eq!(prompt_tokens(&d), 15, "{d:?}");
 
     // The node's refusals.
     let missing = r#"{"model":"acme/none","input":"gato"}"#;

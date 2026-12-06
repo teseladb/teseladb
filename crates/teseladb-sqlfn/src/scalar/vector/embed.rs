@@ -91,6 +91,13 @@ pub trait SqlEmbedder {
         None
     }
 
+    /// The tokens of the texts of the last [`SqlEmbedder::embed`] that answered: counted with the model's own
+    /// tokenizer for a model of the cluster (levels 1 and 2), estimated as the client of the providers does for a
+    /// provider's (026 FR-099, the usage of `POST /v1/embeddings`). `None` by default and before any call.
+    fn embedded_tokens(&self) -> Option<u64> {
+        None
+    }
+
     /// Resolves the rerank model `name` of `rerank()` (026 FR-087): a rerank model of the tenant's provider or a cross
     /// encoder of the node's catalog, with the caller's privileges on it checked.
     ///

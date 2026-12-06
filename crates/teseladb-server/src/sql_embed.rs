@@ -271,6 +271,8 @@ pub struct NodeEmbedder {
     scratch: QueryScratch,
     tokens: Scratch,
     deadline: Option<Instant>,
+    /// The tokens of the last batch embedded, for [`SqlEmbedder::embedded_tokens`].
+    embedded: Option<u64>,
 }
 
 /// How long the texts of a statement wait for the inference threads when the statement has no deadline.
@@ -296,6 +298,7 @@ impl NodeEmbedder {
             scratch: QueryScratch::default(),
             tokens: Scratch::new(),
             deadline: None,
+            embedded: None,
         }
     }
 
@@ -561,32 +564,29 @@ impl SqlEmbedder for NodeEmbedder {
         texts: &[&str],
         out: &mut Vec<f32>,
     ) -> PlanResult<()> {
-        if self.provided(name).map_err(from_command)? {
+        self.embedded = None;
+        let tokens = if self.provided(name).map_err(from_command)? {
             self.account.admit().map_err(from_command)?;
             self.providers.embed(catalog_name(name), mode, texts, out).map_err(from_command)?;
-            if self.account.limited() {
-                let tokens =
-                    texts.iter().map(|t| teseladb_embed::provider::estimate_tokens(t)).sum();
-                self.account.spend(tokens);
-            }
-            return Ok(());
-        }
-        if let Some(entry) = self.encoder_entry(name).map_err(from_command)? {
+            texts.iter().map(|t| teseladb_embed::provider::estimate_tokens(t)).sum()
+        } else if let Some(entry) = self.encoder_entry(name).map_err(from_command)? {
             self.account.admit().map_err(from_command)?;
-            let tokens = self.encoded(&entry, mode, texts, out).map_err(from_command)?;
-            if self.account.limited() {
-                self.account.spend(tokens);
-            }
-            return Ok(());
-        }
-        let loaded = self.resolve(name).map_err(from_command)?;
-        self.account.admit().map_err(from_command)?;
-        self.vectors(name, &loaded, mode, texts, out).map_err(from_command)?;
+            self.encoded(&entry, mode, texts, out).map_err(from_command)?
+        } else {
+            let loaded = self.resolve(name).map_err(from_command)?;
+            self.account.admit().map_err(from_command)?;
+            self.vectors(name, &loaded, mode, texts, out).map_err(from_command)?;
+            self.count(&loaded, texts)
+        };
         if self.account.limited() {
-            let tokens = self.count(&loaded, texts);
             self.account.spend(tokens);
         }
+        self.embedded = Some(tokens);
         Ok(())
+    }
+
+    fn embedded_tokens(&self) -> Option<u64> {
+        self.embedded
     }
 
     fn provider_of(&mut self, name: &str) -> Option<String> {

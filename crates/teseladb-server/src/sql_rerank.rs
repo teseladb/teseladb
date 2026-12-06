@@ -108,6 +108,10 @@ impl SqlEmbedder for NodeReranking {
         self.inner.embed(name, mode, texts, out)
     }
 
+    fn embedded_tokens(&self) -> Option<u64> {
+        self.inner.embedded_tokens()
+    }
+
     fn provider_of(&mut self, name: &str) -> Option<String> {
         match self.provider(name) {
             Ok(Some(config)) => Some(config.name),

@@ -270,6 +270,29 @@ fn the_tokens_count_against_the_tenants_limit() {
     assert_eq!(ledger.spent.borrow().len(), 1);
 }
 
+/// The tokens of the last batch, which the usage of `POST /v1/embeddings` gives: counted with the static model's own
+/// tokenizer, limited tenant or not, and as the client of the providers estimates them for a provider's model.
+#[test]
+fn the_tokens_of_a_batch_are_counted_with_the_models_tokenizer() {
+    let (_held, model) = held("sql-embed-usage", "");
+    let on_db = Privilege {
+        resource: Resource::Ns { db: DB.to_owned(), collection: String::new() },
+        actions: vec![ActionType::Embed],
+    };
+    let dims = BTreeMap::from([("acme/listed".to_owned(), 3)]);
+    let (mut e, _, ledger, _) = embedder_with(vec![model], Some(vec![on_db]), dims);
+    assert_eq!(e.embedded_tokens(), None, "nothing embedded yet");
+    let mut out = Vec::new();
+    e.embed(NAME, EmbedMode::Query, &["gato negro", "perro"], &mut out).unwrap();
+    assert!(ledger.spent.borrow().is_empty(), "a tenant without a limit spends nothing");
+    assert_eq!(e.embedded_tokens(), Some(3), "one token a word of the static model");
+    e.embed(NAME, EmbedMode::Document, &["gato"], &mut out).unwrap();
+    assert_eq!(e.embedded_tokens(), Some(1), "the last batch only");
+    // Three bytes a token, rounded up.
+    e.embed("acme/listed", EmbedMode::Query, &["cat", "dog dog"], &mut out).unwrap();
+    assert_eq!(e.embedded_tokens(), Some(4));
+}
+
 /// The models the function cannot embed with on this node, each with its error.
 #[test]
 fn the_models_it_cannot_embed_with_answer_their_errors() {
