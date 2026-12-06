@@ -32,6 +32,7 @@
 
 mod backfill;
 mod mark;
+mod snap;
 
 pub use mark::closed_bound_key;
 use mark::take_passed;

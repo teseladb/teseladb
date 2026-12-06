@@ -214,7 +214,9 @@ fn ship(from: &mut Replica, to: &mut Replica, index: u64) {
     for op in ops {
         to.disk.execute(op);
     }
-    let intervals = to.sm.intervals();
+    // The intervals the data covers, the derived writes' among them, which a replica that holds
+    // none yet does not know.
+    let intervals = from.sm.intervals();
     let id = to.lsm.borrow_mut().ingest_range(files, intervals, (G, index));
     assert_eq!(to.run_io().ingested, vec![(id, Ok(()))]);
 }
@@ -264,6 +266,55 @@ fn a_restored_replica_waits_for_the_derived_writes_its_snapshot_waits_for() {
         restored = b.sm.restore(&snap);
     }
     restored.unwrap();
+    assert_eq!(b.sm.embed_pending(1, 8), a.sm.embed_pending(1, 8));
+    assert_eq!(b.sm.embed_mark(1), a.sm.embed_mark(1));
+}
+
+/// The derived write of `pk`'s version at `index` for index 1, one passage.
+fn derived_of(pk: &[u8], version: u64) -> Command {
+    use teseladb_embed::derived::{Content, DerivedWrite, Header, Passage};
+    let header = Header {
+        index: 1,
+        definition: 0,
+        document: doc_key(pk),
+        version: ts(version),
+        digest: [1; 32],
+    };
+    let passage = Passage { ordinal: 0, start: 0, end: 1, vector: vec![1.0, 0.0] };
+    let w = DerivedWrite {
+        header,
+        first: 0,
+        last: true,
+        retired: 0,
+        content: Content::Passages(vec![passage]),
+    };
+    Command::DerivedWrite { body: w.encode() }
+}
+
+/// A snapshot's data comes from a replica that may have applied entries past its index: there
+/// the derived write of a version the snapshot still waits for already applied. The replica that
+/// restores it takes the versions waiting at the snapshot's index from the snapshot, at once and
+/// with no block to read, and the derived write the log replays applies there as it did on the
+/// serving replica. Seeds 10 and 2 of the simulator's `embed`: the restored replica read the
+/// newer local keys, discarded the replayed order as a duplicate and passed versions without
+/// their derived writes; and a restore that met a block not in memory stopped the group, which
+/// restarted the node, whose own snapshot met the same cold block again (seeds 6 and 12).
+#[test]
+fn a_restored_replica_replays_the_derived_writes_past_its_snapshot_from_the_snapshots_list() {
+    let mut a = Replica::new();
+    let mut b = Replica::new();
+    for r in [&mut a, &mut b] {
+        r.sm.set_embed_catalog(Rc::new(OneIndex));
+    }
+    apply(&mut a.sm, 1, &counted(b"a"));
+    apply(&mut a.sm, 2, &counted(b"b"));
+    let (snap, index) = (a.sm.snapshot(), a.sm.applied_index());
+    apply(&mut a.sm, 3, &derived_of(b"a", 1));
+    assert_eq!(a.sm.embed_pending(1, 8).len(), 1);
+    ship(&mut a, &mut b, index);
+    b.sm.restore(&snap).expect("restored at once");
+    assert_eq!(b.sm.embed_pending(1, 8).len(), 2, "the snapshot's index waits for both");
+    apply(&mut b.sm, 3, &derived_of(b"a", 1));
     assert_eq!(b.sm.embed_pending(1, 8), a.sm.embed_pending(1, 8));
     assert_eq!(b.sm.embed_mark(1), a.sm.embed_mark(1));
 }
