@@ -3,6 +3,9 @@
 //! `#[path = "common/graph_model.rs"] mod graph_model;` beside the writer of the format,
 //! `#[path = "../../teseladb-embed/src/import/tests/onnx.rs"] mod onnx;`.
 
+// Each test binary that includes this module uses only part of it.
+#![allow(dead_code)]
+
 use teseladb_embed::import::{ImportOptions, ImportTokenizer, import_onnx};
 use teseladb_embed::weights::descriptor::{Kind, TokenizerKind};
 
@@ -48,6 +51,40 @@ impl ImportTokenizer for ImportBytes {
     }
 }
 
+/// The model file of `name` whose graph is one node: the rows of a table for the tokens (`Gather`). The attention mask
+/// is an input the graph does not read.
+pub fn gather_file(name: &str) -> Vec<u8> {
+    let table: Vec<f32> = (0..VOCABULARY * WIDTH).map(|i| i as f32).collect();
+    let token_input = |name: &str| value(name, INT64, &[D::P("batch"), D::P("tokens")]);
+    let graph = onnx::Graph {
+        nodes: vec![node(
+            "Gather",
+            "",
+            "gather",
+            &["table", "input_ids"],
+            &["last_hidden_state"],
+            &[],
+        )],
+        initializers: vec![floats("table", &[VOCABULARY, WIDTH], &table)],
+        inputs: vec![token_input("input_ids"), token_input("attention_mask")],
+        outputs: vec![value(
+            "last_hidden_state",
+            FLOAT,
+            &[D::P("batch"), D::P("tokens"), D::V(WIDTH)],
+        )],
+    };
+    import(name, &graph)
+}
+
+fn import(name: &str, graph: &onnx::Graph) -> Vec<u8> {
+    let registry = teseladb_infer_ops::cpu_kernels().expect("the kernels of the binary");
+    let options = ImportOptions::new(name, "Apache-2.0", Kind::Embedding);
+    let model = onnx::model(&[("", OPSET)], graph, &[]);
+    import_onnx(&model, &teseladb_infer::onnx::NoExternalFiles, &ImportBytes, &options, &registry)
+        .expect("the import")
+        .file
+}
+
 /// The model file of `name`: the rows of a table masked by the attention mask, then a product by a square weight.
 pub fn graph_file(name: &str) -> Vec<u8> {
     let table: Vec<f32> = (0..VOCABULARY * WIDTH).map(|i| ((i % 17) as f32 - 8.0) / 16.0).collect();
@@ -73,10 +110,5 @@ pub fn graph_file(name: &str) -> Vec<u8> {
             &[D::P("batch"), D::P("tokens"), D::V(WIDTH)],
         )],
     };
-    let registry = teseladb_infer_ops::cpu_kernels().expect("the kernels of the binary");
-    let options = ImportOptions::new(name, "Apache-2.0", Kind::Embedding);
-    let model = onnx::model(&[("", OPSET)], &graph, &[]);
-    import_onnx(&model, &teseladb_infer::onnx::NoExternalFiles, &ImportBytes, &options, &registry)
-        .expect("the import")
-        .file
+    import(name, &graph)
 }

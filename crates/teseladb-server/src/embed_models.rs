@@ -68,6 +68,8 @@ const CORE_WAIT: Duration = Duration::from_secs(5);
 pub const MLOCK_REFUSED_ID: i32 = 9_026_014;
 /// The log line of a copy that could not be made.
 pub const COPY_FAILED_ID: i32 = 9_026_015;
+/// The log line of what the node read of its CPU at the start (FR-009).
+pub const CPU_READ_ID: i32 = 9_026_016;
 /// Where the header of a model file gives the file's length (`contracts/model-catalog.md`, «Fichero de modelo»).
 const HEADER_TOTAL: std::ops::Range<usize> = 32..40;
 

@@ -17,8 +17,11 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Instant;
 
 use teseladb_embed::encoder::graph_model::{GraphModel, graph_weights};
+use teseladb_embed::encoder::input::TextTokenizer;
+use teseladb_embed::encoder::job::Encoder;
 use teseladb_embed::weights::model_file::ModelFile;
 use teseladb_infer::exec::KernelRegistry;
+use teseladb_infer::exec::Parallel;
 use teseladb_infer::model::Weight;
 use teseladb_infer::plan::cpu_adjust::CpuTarget;
 use teseladb_sys::model_map::ModelMap;
@@ -102,18 +105,86 @@ impl Drop for PreparedGraph {
 /// loaded; a model it dropped is gone from here once no inference thread holds it.
 static PREPARED: Mutex<BTreeMap<[u8; 32], Weak<PreparedGraph>>> = Mutex::new(BTreeMap::new());
 
-/// The CPU the node prepares its models for, set once at the start.
-static NODE_CPU: OnceLock<CpuTarget> = OnceLock::new();
+/// What the node reads of its CPU at the start (026 FR-009).
+#[derive(Clone, Debug)]
+pub struct NodeCpu {
+    /// The math kernels its models are prepared for.
+    pub target: CpuTarget,
+    /// The instructions of FR-009 it has.
+    pub instructions: Vec<&'static str>,
+    /// The size of its second-level cache, 0 when the system does not report it.
+    pub l2_cache_size: usize,
+}
 
-/// Sets the CPU the node prepares its models for (026 FR-009); `false` when it was already set.
-pub fn set_node_cpu(cpu: CpuTarget) -> bool {
+impl NodeCpu {
+    /// Reads this CPU: its instructions, the fastest math kernels it runs, and the size of its second-level cache as
+    /// the original's `PosixEnv::GetL2CacheSize` reads it on Linux (`core/platform/posix/env.cc`, lines 308 to 328):
+    /// the identification words of the CPU, which glibc's `sysconf(_SC_LEVEL2_CACHE_SIZE)` reads on x86, and when they
+    /// give none the caches of the first core in sysfs.
+    #[must_use]
+    pub fn read() -> NodeCpu {
+        use teseladb_infer_math::platform::cache::{SysfsCache, l2_cache_size, l2_from_sysfs};
+        let l2_cache_size = match l2_cache_size() {
+            0 => {
+                let files = teseladb_sys::cpu::cache_files();
+                let caches: Vec<SysfsCache<'_>> = files
+                    .iter()
+                    .map(|c| SysfsCache {
+                        level: &c.level,
+                        cache_type: &c.cache_type,
+                        size: &c.size,
+                    })
+                    .collect();
+                l2_from_sysfs(&caches)
+            }
+            identified => identified,
+        };
+        let target = teseladb_infer_ops::cpu::detected_cpu();
+        NodeCpu { target, instructions: instructions_of(target), l2_cache_size }
+    }
+}
+
+/// The name of AMX among the instructions the node announces.
+const AMX: &str = "amx";
+
+/// The instructions of FR-009 of this CPU: those the system reports, and AMX when the 8-bit kernel of `target` runs on
+/// it, since only the math crate asks the system for its tiles.
+fn instructions_of(target: CpuTarget) -> Vec<&'static str> {
+    let mut have = teseladb_sys::cpu::instructions();
+    if target.quant_kernel().contains(AMX) {
+        have.push(AMX);
+    }
+    have
+}
+
+/// The CPU of the node, read once at the start.
+static NODE_CPU: OnceLock<NodeCpu> = OnceLock::new();
+
+/// Sets the CPU of the node; `false` when it was already set.
+pub fn set_node_cpu(cpu: NodeCpu) -> bool {
     NODE_CPU.set(cpu).is_ok()
 }
 
-/// The CPU the node prepares its models for: the one set at the start, or the fastest kernels of this CPU.
+/// The CPU of the node: the one set at the start, or this CPU read now.
+#[must_use]
+pub fn node_machine() -> &'static NodeCpu {
+    NODE_CPU.get_or_init(NodeCpu::read)
+}
+
+/// The math kernels the node prepares its models for.
 #[must_use]
 pub fn node_cpu() -> CpuTarget {
-    *NODE_CPU.get_or_init(teseladb_infer_ops::cpu::detected_cpu)
+    node_machine().target
+}
+
+/// The encoder of `model` on an inference thread, whose jobs get the node's second-level cache (`Job::l2_cache_size`).
+#[must_use]
+pub fn encoder<'a, 'w>(
+    model: &'a GraphModel<'w>,
+    tokenizer: &'a dyn TextTokenizer,
+    parallel: &'a dyn Parallel,
+) -> Encoder<'a, 'w> {
+    Encoder::new(model, tokenizer, parallel, node_machine().l2_cache_size)
 }
 
 /// The kernels of the binary.
@@ -207,4 +278,53 @@ pub fn prepare(bytes: ModelBytes, cpu: CpuTarget) -> Result<Arc<PreparedGraph>, 
 #[must_use]
 pub fn prepared(sha: &[u8; 32]) -> Option<Arc<PreparedGraph>> {
     PREPARED.lock().unwrap_or_else(PoisonError::into_inner).get(sha).and_then(Weak::upgrade)
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use teseladb_infer_math::platform::cache::{SysfsCache, l2_cache_size, l2_from_sysfs};
+
+    use super::NodeCpu;
+
+    /// 026 T314: the size of the second-level cache as the original's `GetL2CacheSize` reads it on Linux: the
+    /// identification words of the CPU (glibc's `sysconf` on x86) and, when they give none, the caches of the first
+    /// core in sysfs.
+    #[test]
+    fn the_node_reads_its_second_level_cache_as_the_original_does() {
+        let dir = "/sys/devices/system/cpu/cpu0/cache";
+        let read = |i: usize, f: &str| std::fs::read_to_string(format!("{dir}/index{i}/{f}"));
+        let mut texts = Vec::new();
+        for i in 0.. {
+            let (Ok(level), Ok(kind), Ok(size)) =
+                (read(i, "level"), read(i, "type"), read(i, "size"))
+            else {
+                break;
+            };
+            texts.push((level, kind, size));
+        }
+        let caches: Vec<SysfsCache<'_>> = texts
+            .iter()
+            .map(|(level, cache_type, size)| SysfsCache { level, cache_type, size })
+            .collect();
+        let expected = match l2_cache_size() {
+            0 => l2_from_sysfs(&caches),
+            identified => identified,
+        };
+        assert_eq!(NodeCpu::read().l2_cache_size, expected);
+    }
+
+    /// 026 T314 (FR-009): the instructions of the CPU and the math kernels picked with them.
+    #[test]
+    fn the_node_reads_the_instructions_of_its_cpu() {
+        let cpu = NodeCpu::read();
+        assert_eq!(cpu.target, teseladb_infer_ops::cpu::detected_cpu());
+        let mut expected = teseladb_sys::cpu::instructions();
+        if cpu.target.quant_kernel().contains("amx") {
+            expected.push("amx");
+        }
+        assert_eq!(cpu.instructions, expected);
+        #[cfg(target_arch = "aarch64")]
+        assert!(cpu.instructions.contains(&"neon"), "{:?}", cpu.instructions);
+    }
 }

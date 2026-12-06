@@ -90,6 +90,7 @@ fn cluster(format: u8) -> (Group0Sm, u32) {
         executors: BTreeMap::from([("static".to_owned(), 0)]),
         copies,
         model_memory_free: 1 << 30,
+        cpu: Default::default(),
         tokenizers: BTreeSet::new(),
         ..NodeInference::default()
     };

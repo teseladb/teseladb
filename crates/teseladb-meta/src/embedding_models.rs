@@ -196,6 +196,20 @@ pub struct NodeInference {
     pub copies: BTreeSet<ModelCopy>,
     /// The memory of models it has left (`--embed-model-memory-bytes` less its copies).
     pub model_memory_free: u64,
+    /// The instructions of its CPU and the math kernels it picked with them (FR-009).
+    pub cpu: CpuKernels,
+}
+
+/// What a node announces of its CPU (FR-009): the instructions the math kernels use that it has, and the kernels of
+/// the floating-point and of the 8-bit products it picked with them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CpuKernels {
+    /// The instructions, by the names the node gives them (`neon`, `dotprod`, `avx2`…).
+    pub instructions: BTreeSet<String>,
+    /// The kernel of the floating-point products.
+    pub float_kernel: String,
+    /// The kernel of the 8-bit products.
+    pub quant_kernel: String,
 }
 
 impl NodeInference {
@@ -381,6 +395,11 @@ impl EmbeddingModels {
             chunkers: BTreeSet::new(),
             copies: BTreeSet::new(),
             model_memory_free: 0,
+            cpu: CpuKernels {
+                instructions: BTreeSet::new(),
+                float_kernel: String::new(),
+                quant_kernel: String::new(),
+            },
         };
         live.iter().map(|n| (*n, self.nodes.get(n).unwrap_or(&NOTHING)))
     }

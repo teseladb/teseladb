@@ -36,9 +36,11 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 use teseladb_bson::{Document, Value};
 #[cfg(target_os = "linux")]
+use teseladb_embed::encoder::graph_model::{GraphModel, graph_weights};
+#[cfg(target_os = "linux")]
 use teseladb_embed::encoder::input::{Role, TextTokenizer, WithSpecialTokens};
 #[cfg(target_os = "linux")]
-use teseladb_embed::encoder::job::{EmbedRequest, Encoder, TextOutput, ThreadMemory};
+use teseladb_embed::encoder::job::{EmbedRequest, Embedding, Encoder, TextOutput, ThreadMemory};
 #[cfg(target_os = "linux")]
 use teseladb_embed::executor::{self, GRAPH_NAME, GRAPH_OPERATOR_SET};
 #[cfg(target_os = "linux")]
@@ -50,13 +52,18 @@ use teseladb_embed::weights::model_file::ModelFile;
 #[cfg(target_os = "linux")]
 use teseladb_embed::weights::model_writer::{TensorData, write_model};
 #[cfg(target_os = "linux")]
-use teseladb_infer::exec::{Budget, NoDeadline, NotCancelled, Sequential};
+use teseladb_infer::exec::{
+    Budget, KernelContext, KernelDef, KernelError, KernelInfo, KernelRegistry, NoDeadline,
+    NotCancelled, OpKernel, Sequential,
+};
+#[cfg(target_os = "linux")]
+use teseladb_infer::tensor::{TensorError, TensorShape};
 #[cfg(target_os = "linux")]
 use teseladb_meta::embedding_models::NodeInference;
 #[cfg(target_os = "linux")]
 use teseladb_server::admin_http::{Method, request};
 #[cfg(target_os = "linux")]
-use teseladb_server::embed_prepare::{self, ModelBytes};
+use teseladb_server::embed_prepare::{self, ModelBytes, NodeCpu};
 #[cfg(target_os = "linux")]
 use teseladb_server::node::NodeConfig;
 #[cfg(target_os = "linux")]
@@ -96,6 +103,10 @@ fn main() {
             (
                 "one_prepared_model_serves_eight_inference_threads",
                 one_prepared_model_serves_eight_inference_threads,
+            ),
+            (
+                "the_second_level_cache_the_node_read_reaches_the_kernels",
+                the_second_level_cache_the_node_read_reaches_the_kernels,
             ),
         ],
         &[
@@ -542,4 +553,64 @@ fn one_prepared_model_serves_eight_inference_threads() {
     assert_eq!(Arc::strong_count(&first), 3, "no thread kept a copy");
     drop((first, again, found));
     assert!(embed_prepare::prepared(&sha(&file)).is_none(), "gone with its last holder");
+}
+
+/// The second-level cache the node of the in-process test says it read at the start.
+#[cfg(target_os = "linux")]
+const L2_BYTES: usize = 3 << 20;
+/// The width of the vectors of the test models.
+#[cfg(target_os = "linux")]
+const WIDTH: usize = graph_model::WIDTH as usize;
+
+/// Stands for any kernel that sizes its work to the second-level cache, in place of `Gather`: each value of its output
+/// is the size the job gave it.
+#[cfg(target_os = "linux")]
+struct CacheProbe;
+
+#[cfg(target_os = "linux")]
+impl OpKernel for CacheProbe {
+    fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
+        let mut dims = ctx.required_input(1)?.shape().dims().to_vec();
+        dims.push(WIDTH);
+        let shape =
+            TensorShape::new(&dims).map_err(|e| KernelError::Tensor(TensorError::from(e)))?;
+        let size = ctx.l2_cache_size() as f32;
+        ctx.required_output(0, shape)?.as_mut_slice::<f32>()?.fill(size);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn create_probe(_: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(Box::new(CacheProbe))
+}
+
+/// In this process: the node's second-level cache, read at the start, goes with every job of its encoders to the
+/// kernels (`Job::l2_cache_size`).
+#[cfg(target_os = "linux")]
+fn the_second_level_cache_the_node_read_reaches_the_kernels() {
+    assert!(embed_prepare::set_node_cpu(NodeCpu { l2_cache_size: L2_BYTES, ..NodeCpu::read() }));
+    let file = graph_model::gather_file(MODEL);
+    let parsed = ModelFile::parse(&file).expect("a model file");
+    let weights = graph_weights(&parsed).expect("its weights");
+    let mut probe = KernelRegistry::new();
+    probe
+        .register(KernelDef::builder("Gather").since_version(13).build(), create_probe)
+        .expect("registered");
+    let model =
+        GraphModel::load(&parsed, &weights, &probe, embed_prepare::node_cpu()).expect("loaded");
+    let tokenizer = WithSpecialTokens { tokenizer: Bytes, before: vec![1], after: vec![2] };
+    let request = EmbedRequest { texts: &TEXTS, role: Role::Query, dimensions: None };
+    let mut thread = ThreadMemory::new(THREAD_BYTES);
+    let mut budget = Budget::new(&NoDeadline, &NotCancelled);
+    let out = embed_prepare::encoder(&model, &tokenizer, &Sequential)
+        .run(&mut thread, &request, &mut budget)
+        .expect("the job");
+    for t in out {
+        assert_eq!(
+            t.result,
+            Ok(Embedding::Dense(vec![L2_BYTES as f32; WIDTH])),
+            "the kernels got the size"
+        );
+    }
 }

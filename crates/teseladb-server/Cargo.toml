@@ -342,6 +342,8 @@ teseladb-embed = { path = "../teseladb-embed" }
 # (026 FR-121).
 teseladb-infer = { path = "../teseladb-infer" }
 teseladb-infer-ops = { path = "../teseladb-infer-ops" }
+# The size of the second-level cache from the identification words of the CPU and the text of sysfs (026 FR-009).
+teseladb-infer-math = { path = "../teseladb-infer-math" }
 teseladb-router = { path = "../teseladb-router" }
 teseladb-lsm = { path = "../teseladb-lsm" }
 teseladb-range = { path = "../teseladb-range" }

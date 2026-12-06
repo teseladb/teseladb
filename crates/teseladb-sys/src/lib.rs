@@ -6,6 +6,9 @@
 #![cfg_attr(coverage, feature(coverage_attribute))]
 #![allow(unsafe_code)]
 
+/// The instructions of the CPU the math kernels use, and the caches of sysfs (026 FR-009).
+pub mod cpu;
+
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
