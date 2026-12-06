@@ -1,0 +1,208 @@
+// Origin: 3d0ec0f01c3759f641eec26fb6ff8e4e3d21acc749d7b78ed64bf3bae6eb1e5b
+// Origin: bcf07a4e066296a430b383a0c9bdd19d8957a7d99040907a877980818d52b394
+//! MatMulInteger of the standard domain (026 T260, FR-117), from the original's `matmul_integer.cc` and the base it
+//! shares with QLinearMatMul (`matmul_integer_base.h`): the shapes of the batched product from
+//! [`MatMulComputeHelper`], then one quantized product `(A - za) · (B - zb)` of `teseladb-infer-math` per matrix of
+//! the output, with the zero point of `B` for the tensor or per column. A weight `B` of two dimensions is packed once
+//! before the first run (the original's `PrePack`), for the sign of `A` the node declares.
+//!
+//! The original's base also holds the dynamic quantization of its contrib operators with the kernels of an external
+//! library (`USE_KLEIDIAI`), which a build without that library leaves out, as this one does.
+
+use std::borrow::Cow;
+
+use teseladb_infer::exec::{
+    KernelContext, KernelError, KernelInfo, KernelRegistry, KernelRegistryError, OpKernel,
+};
+use teseladb_infer::tensor::{DataType, Tensor, TensorShape};
+use teseladb_infer_math::qgemm::{
+    PackedQuantB, QGemm, QuantB, QuantKernel, QuantOperand, ZeroPointB,
+};
+
+use super::common::{
+    bytes, def, first_byte, invalid, is_b_quant_param_supported, is_scalar_or_1_element_vector,
+    quant_param_offsets,
+};
+use crate::math::linalg::matmul_helper::MatMulComputeHelper;
+
+const BYTES: &[DataType] = &[DataType::U8, DataType::I8];
+
+/// The weight `B` packed before the first run, with its shape and sign.
+pub(crate) struct PackedB {
+    pub(crate) packed: PackedQuantB,
+    pub(crate) shape: TensorShape,
+    pub(crate) signed: bool,
+}
+
+/// The original's `MatMulIntegerBase`: the kernel of the quantized product and the weight `B` it packed.
+pub(crate) struct MatMulIntegerBase {
+    pub(crate) kernel: QuantKernel,
+    /// Whether `A` is `i8`, from the node's declared type.
+    pub(crate) a_signed: bool,
+    pub(crate) b_index: usize,
+    pub(crate) packed_b: Option<PackedB>,
+}
+
+impl MatMulIntegerBase {
+    pub(crate) fn new(info: &KernelInfo<'_>, b_index: usize) -> MatMulIntegerBase {
+        MatMulIntegerBase {
+            kernel: QuantKernel::detect(),
+            a_signed: info.input_type(0) == Some(DataType::I8),
+            b_index,
+            packed_b: None,
+        }
+    }
+
+    /// The original's `PrePack`: a weight `B` of two dimensions packed for the product.
+    pub(crate) fn pre_pack(
+        &mut self,
+        input: usize,
+        weight: &Tensor<'_>,
+    ) -> Result<bool, KernelError> {
+        if input != self.b_index || weight.shape().rank() != 2 {
+            return Ok(false);
+        }
+        let (k, n) = (weight.shape().dims()[0], weight.shape().dims()[1]);
+        let signed = weight.dtype() == DataType::I8;
+        let data = bytes(weight)?;
+        let b = QuantOperand { data: &data, ld: n, signed };
+        let packed = PackedQuantB::new(self.kernel, self.a_signed, n, k, b)
+            .map_err(|e| invalid(e.to_string()))?;
+        self.packed_b = Some(PackedB { packed, shape: *weight.shape(), signed });
+        Ok(true)
+    }
+
+    /// `B` of the run: the packed weight, or the input's bytes, with its shape and sign.
+    pub(crate) fn b<'t>(
+        &'t self,
+        input: Option<&'t Tensor<'t>>,
+    ) -> Result<(Option<Cow<'t, [u8]>>, &'t TensorShape, bool), KernelError> {
+        match (&self.packed_b, input) {
+            (Some(p), _) => Ok((None, &p.shape, p.signed)),
+            (None, Some(b)) => Ok((Some(bytes(b)?), b.shape(), b.dtype() == DataType::I8)),
+            (None, None) => Err(KernelError::MissingInput { index: self.b_index }),
+        }
+    }
+}
+
+/// One product of a batch: the offsets of its `A`, `B`, zero points of `B` and output.
+pub(crate) struct Batch {
+    pub(crate) a: usize,
+    pub(crate) b: usize,
+    pub(crate) b_zero_point: usize,
+}
+
+/// The original's `MlasGemm` of one matrix of the batch into `c`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm(
+    base: &MatMulIntegerBase,
+    (m, n, k): (usize, usize, usize),
+    (a, a_signed, zero_point_a): (&[u8], bool, u8),
+    (b_data, b_signed): (Option<&[u8]>, bool),
+    (b_zero_points, per_column): (&[u8], bool),
+    at: &Batch,
+    c: &mut [i32],
+) -> Result<(), KernelError> {
+    let b = match (&base.packed_b, b_data) {
+        (Some(p), _) => QuantB::Packed(&p.packed),
+        (None, Some(data)) => {
+            QuantB::Plain(QuantOperand { data: &data[at.b..], ld: n, signed: b_signed })
+        }
+        (None, None) => return Err(KernelError::MissingInput { index: base.b_index }),
+    };
+    let zero_point_b = if per_column {
+        ZeroPointB::Column(&b_zero_points[at.b_zero_point..])
+    } else {
+        ZeroPointB::Tensor(b_zero_points[0])
+    };
+    let a = QuantOperand { data: &a[at.a..], ld: k, signed: a_signed };
+    QGemm { m, n, k, a, zero_point_a, b, zero_point_b }
+        .run(base.kernel, c, n)
+        .map_err(|e| invalid(e.to_string()))
+}
+
+/// The kernel of MatMulInteger.
+struct MatMulInteger {
+    base: MatMulIntegerBase,
+}
+
+const IN_B: usize = 1;
+
+impl OpKernel for MatMulInteger {
+    fn pre_pack(&mut self, input: usize, weight: &Tensor<'_>) -> Result<bool, KernelError> {
+        self.base.pre_pack(input, weight)
+    }
+
+    fn compute(&self, ctx: &mut KernelContext<'_>) -> Result<(), KernelError> {
+        let a = ctx.required_input(0)?;
+        let b_input = if self.base.packed_b.is_some() { None } else { ctx.input(IN_B) };
+        let (b_data, b_shape, b_signed) = self.base.b(b_input)?;
+        let mut a_offset = 0u8;
+        if let Some(z) = ctx.input(2) {
+            if !is_scalar_or_1_element_vector(z) {
+                return Err(invalid(
+                    "MatmulInteger : input1 zero point must be a scalar or 1D tensor of size 1",
+                ));
+            }
+            a_offset = first_byte(z)?;
+        }
+        let b_zero_point = ctx.input(3);
+        let (b_offsets, per_column): (Cow<'_, [u8]>, bool) = match b_zero_point {
+            Some(z) => {
+                if !is_b_quant_param_supported(z.shape(), b_shape) {
+                    return Err(invalid("MatmulInteger : B zero point is not valid"));
+                }
+                (bytes(z)?, !is_scalar_or_1_element_vector(z))
+            }
+            None => (Cow::Owned(vec![0]), false),
+        };
+        let helper =
+            MatMulComputeHelper::compute(a.shape(), b_shape, (false, false), (false, false))?;
+        let zp_offsets = match b_zero_point {
+            Some(z) => quant_param_offsets(z.shape(), b_shape, helper.right_offsets(), helper.k())?,
+            None => vec![0; helper.right_offsets().len()],
+        };
+        let a_bytes = bytes(a)?;
+        let a_signed = a.dtype() == DataType::I8;
+        let y = ctx.required_output(0, helper.output_shape()?)?.as_mut_slice::<i32>()?;
+        if y.is_empty() {
+            return Ok(());
+        }
+        let (m, n, k) = (helper.m(), helper.n(), helper.k());
+        for (i, &out) in helper.output_offsets().iter().enumerate() {
+            let at = Batch {
+                a: helper.left_offsets()[i],
+                b: helper.right_offsets()[i],
+                b_zero_point: zp_offsets[i],
+            };
+            gemm(
+                &self.base,
+                (m, n, k),
+                (&a_bytes, a_signed, a_offset),
+                (b_data.as_deref(), b_signed),
+                (&b_offsets, per_column),
+                &at,
+                &mut y[out..],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn create(info: &KernelInfo<'_>) -> Result<Box<dyn OpKernel>, KernelError> {
+    Ok(Box::new(MatMulInteger { base: MatMulIntegerBase::new(info, IN_B) }))
+}
+
+/// Registers the kernels of MatMulInteger: `A` of `u8` or `i8`, `B` of either.
+///
+/// # Errors
+///
+/// Those of [`KernelRegistry::register`].
+pub(super) fn register(registry: &mut KernelRegistry) -> Result<(), KernelRegistryError> {
+    for a in [DataType::U8, DataType::I8] {
+        let constraints: [(&'static str, &[DataType]); 3] =
+            [("T1", std::slice::from_ref(&a)), ("T2", BYTES), ("T3", &[DataType::I32])];
+        registry.register(def("MatMulInteger", (10, None), &constraints), create)?;
+    }
+    Ok(())
+}

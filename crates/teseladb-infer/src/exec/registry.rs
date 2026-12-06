@@ -27,7 +27,7 @@ use super::kernel::{KernelError, KernelInfo, OpKernel};
 use crate::model::{Graph, Node};
 use crate::onnx::normalize_domain;
 use crate::schema::{FormalParameter, OpSchema, SchemaError, registry as schemas};
-use crate::tensor::DataType;
+use crate::tensor::{DataType, Tensor};
 
 /// End of the range of a kernel registered for its first version and every later one.
 pub const OPEN_END: i64 = i64::MAX;
@@ -236,6 +236,21 @@ impl KernelCreateInfo {
     /// The [`KernelError`] of a node the kernel refuses, an attribute for instance.
     pub fn create(&self, node: &Node, graph: &Graph) -> Result<Box<dyn OpKernel>, KernelError> {
         (self.create)(&KernelInfo::new(node, graph, &self.def))
+    }
+
+    /// Builds the kernel of `node` of `graph`, which sees `constants`, the graph's constant tensors by value
+    /// ([`KernelInfo::try_get_constant_input`]).
+    ///
+    /// # Errors
+    ///
+    /// The [`KernelError`] of a node the kernel refuses, an attribute for instance.
+    pub fn create_with_constants(
+        &self,
+        node: &Node,
+        graph: &Graph,
+        constants: &[(u32, Tensor<'_>)],
+    ) -> Result<Box<dyn OpKernel>, KernelError> {
+        (self.create)(&KernelInfo::new(node, graph, &self.def).with_constant_inputs(constants))
     }
 }
 
