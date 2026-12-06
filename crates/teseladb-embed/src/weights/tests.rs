@@ -746,7 +746,7 @@ fn rejects_an_operator_set_later_than_the_nodes() {
     raw.desc.params[at].1 = P::U(u64::from(executor::GRAPH_OPERATOR_SET) + 1);
     assert!(matches!(
         reject_raw(&raw),
-        ModelFileError::OperatorSetTooNew { file, node }
+        ModelFileError::OperatorSetTooNew { file, node, .. }
             if file == u64::from(executor::GRAPH_OPERATOR_SET) + 1 && node == executor::GRAPH_OPERATOR_SET
     ));
 }

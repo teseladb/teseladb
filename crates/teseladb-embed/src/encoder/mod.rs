@@ -13,6 +13,7 @@
 //!   the memory of its inference thread.
 
 pub mod batch;
+pub mod graph_model;
 pub mod input;
 pub mod output;
 pub mod pooling;

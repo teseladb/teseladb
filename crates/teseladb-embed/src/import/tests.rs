@@ -3,7 +3,7 @@
 //! the inference that replaces a declared shape it contradicts, the expansion of functions, the quantization and the
 //! memory bound the descriptor declares. The rejections of the contract's table are in [`rejections`].
 
-mod onnx;
+pub(crate) mod onnx;
 mod rejections;
 mod static_import;
 mod tokenizer_config;
@@ -32,15 +32,15 @@ use crate::weights::format::DType;
 use crate::weights::model_file::ModelFile;
 
 /// Tokens of the vocabulary of the test tokenizer.
-pub(super) const VOCABULARY: i64 = 100;
+pub(crate) const VOCABULARY: i64 = 100;
 /// Width of the test table.
-pub(super) const WIDTH: i64 = 4;
+pub(crate) const WIDTH: i64 = 4;
 /// The standard opset of the test graphs.
-pub(super) const OPSET: i64 = 17;
+pub(crate) const OPSET: i64 = 17;
 
 /// A tokenizer for the tests: a start token, one token per byte of the text and an end token.
-pub(super) struct TestTokenizer {
-    pub(super) size: usize,
+pub(crate) struct TestTokenizer {
+    pub(crate) size: usize,
 }
 
 impl ImportTokenizer for TestTokenizer {
@@ -73,29 +73,29 @@ impl ImportTokenizer for TestTokenizer {
     }
 }
 
-pub(super) fn registry() -> KernelRegistry {
+pub(crate) fn registry() -> KernelRegistry {
     teseladb_infer_ops::cpu_kernels().expect("the kernels of the binary")
 }
 
-pub(super) fn options(kind: Kind) -> ImportOptions {
+pub(crate) fn options(kind: Kind) -> ImportOptions {
     ImportOptions::new("acme/test-model", "Apache-2.0", kind)
 }
 
-pub(super) fn run(bytes: &[u8], options: &ImportOptions) -> Result<Imported, ImportError> {
+pub(crate) fn run(bytes: &[u8], options: &ImportOptions) -> Result<Imported, ImportError> {
     import_onnx(bytes, &NoExternalFiles, &TestTokenizer { size: 100 }, options, &registry())
 }
 
-pub(super) fn token_input(name: &str) -> Vec<u8> {
+pub(crate) fn token_input(name: &str) -> Vec<u8> {
     value(name, INT64, &[D::P("batch"), D::P("tokens")])
 }
 
 /// The table of the tests, `[VOCABULARY, WIDTH]`.
-pub(super) fn table_values() -> Vec<f32> {
+pub(crate) fn table_values() -> Vec<f32> {
     (0..VOCABULARY * WIDTH).map(|i| ((i % 17) as f32 - 8.0) / 16.0).collect()
 }
 
 /// A token embedding: the rows of the table masked by the attention mask, then a product by a square weight.
-pub(super) fn embedding_graph() -> onnx::Graph {
+pub(crate) fn embedding_graph() -> onnx::Graph {
     let square: Vec<f32> = (0..WIDTH * WIDTH).map(|i| (i % 5) as f32 / 4.0 - 0.5).collect();
     onnx::Graph {
         nodes: vec![
@@ -119,7 +119,7 @@ pub(super) fn embedding_graph() -> onnx::Graph {
     }
 }
 
-pub(super) fn model_of(graph: &onnx::Graph) -> Vec<u8> {
+pub(crate) fn model_of(graph: &onnx::Graph) -> Vec<u8> {
     onnx::model(&[("", OPSET)], graph, &[])
 }
 
@@ -380,7 +380,7 @@ fn the_constants_of_an_expanded_function_become_weights() {
 }
 
 /// A cross encoder: the mean of the masked rows, then a product to one score.
-pub(super) fn cross_encoder_graph(scores: i64) -> onnx::Graph {
+pub(crate) fn cross_encoder_graph(scores: i64) -> onnx::Graph {
     let mut g = embedding_graph();
     g.nodes[4] = node(
         "ReduceMean",
@@ -486,7 +486,7 @@ fn a_sparse_model_takes_the_vocabulary_limit_and_a_dense_one_the_dimension_limit
     assert!(matches!(error, ImportError::Limit { value: 4097, limit: 4096, .. }), "{error}");
 }
 
-pub(super) fn options_with_pooling(kind: Kind, pooling: Pooling) -> ImportOptions {
+pub(crate) fn options_with_pooling(kind: Kind, pooling: Pooling) -> ImportOptions {
     ImportOptions { pooling, ..options(kind) }
 }
 

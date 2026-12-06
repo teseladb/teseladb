@@ -3,6 +3,7 @@
 
 /// Element type codes of the format.
 pub const FLOAT: i64 = 1;
+pub const INT32: i64 = 6;
 pub const INT64: i64 = 7;
 pub const FLOAT16: i64 = 10;
 pub const BFLOAT16: i64 = 16;

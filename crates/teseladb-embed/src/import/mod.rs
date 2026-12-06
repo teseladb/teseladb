@@ -25,7 +25,7 @@ pub mod selftest;
 pub mod tokenizer_config;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use config::{StaticConfig, StaticSources, import_static, read_config};
 pub use error::ImportError;
