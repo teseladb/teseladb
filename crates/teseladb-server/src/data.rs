@@ -50,6 +50,7 @@ use crate::merges::{MERGE_BYTES, MERGE_COLD, Merges};
 use crate::pressure::{CorePressure, NodePressure};
 use crate::ranges::{Ranges, Replicas};
 use crate::relocations::{RelocateMsg, Relocations};
+use crate::removals::Removals;
 use crate::transfer::Transfers;
 
 /// Value type of the values the node's handle writes: a document (as the simulator's
@@ -719,6 +720,8 @@ pub struct DataCore {
     unserved: BTreeMap<GroupId, Nanos>,
     /// The core changes of this core's ranges (007 FR-011).
     relocations: Relocations,
+    /// The replicas of this core removed from their range (007 FR-041).
+    removals: Removals,
     /// Backups and restores of the ranges this core leads (007 FR-021).
     backups: Backups,
     /// Who waits for each answer of `backups`.
@@ -786,6 +789,7 @@ impl DataCore {
             flushes_asked: [0; 6],
             unserved: BTreeMap::new(),
             relocations: Relocations::new(core, PathBuf::from("relocate"), Hosting::default()),
+            removals: Removals::new(me, core),
             backups: Backups::new(PathBuf::from("backup"), 0),
             backup_clients: BTreeMap::new(),
             backup_next: 0,
@@ -923,6 +927,26 @@ impl DataCore {
     /// The other core of the node that runs range `g`, if one does (007 FR-011).
     pub fn holder(&self, g: GroupId) -> Option<u16> {
         self.relocations.holder(g)
+    }
+
+    /// The leader of range `g` said this node left it (007 FR-041): the replica of this core, if
+    /// it has one, goes at the next poll.
+    pub fn on_retire(&mut self, g: GroupId) {
+        self.removals.told(g);
+    }
+
+    /// The nodes that left a range this core leads and still reach it, each with the range: each
+    /// is told it left (007 FR-041).
+    pub fn take_retires(
+        &mut self,
+        core: &mut MultiRaftCore<CoreSm>,
+        now: Nanos,
+    ) -> Vec<(NodeId, GroupId)> {
+        let outsiders = core.take_outsiders();
+        if outsiders.is_empty() {
+            return Vec::new();
+        }
+        self.removals.tell(outsiders, &self.replicas, now)
     }
 
     /// Core change messages for other cores of the node, with their core.
@@ -2156,6 +2180,12 @@ impl DataCore {
         let cmds = self.leaders.step(core, self.me, now);
         self.group0.extend(cmds);
         self.relocations.step(core, &mut self.host, &mut self.replicas, &lsm, now);
+        for g in self.relocations.take_removed() {
+            self.removals.removed(g, &mut self.replicas, &lsm);
+        }
+        let (relocations, sink) = (&self.relocations, self.transfers.sink_group());
+        let busy = |g| relocations.handles(g) || sink == Some(g);
+        self.removals.step(core, &mut self.host, &mut self.replicas, busy, now);
         // A range whose leader is about to propose `Relocate` proposes no more writes (H-025).
         self.host.set_moving(self.relocations.leaving());
         self.group0.extend(self.relocations.take_group0());

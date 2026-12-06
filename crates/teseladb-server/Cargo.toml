@@ -238,6 +238,11 @@ harness = false
 name = "search_segments_leave"
 harness = false
 
+# Its own `main`: nodes whose replica of a range a drain removes, while up and while down.
+[[test]]
+name = "removed_replica"
+harness = false
+
 [[test]]
 name = "sessions"
 harness = false

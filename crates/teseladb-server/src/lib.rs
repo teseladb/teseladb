@@ -106,6 +106,7 @@ pub mod published;
 pub mod pushed;
 pub mod ranges;
 pub mod relocations;
+pub mod removals;
 pub mod replica_port;
 pub mod replicas;
 mod rest_embed;
