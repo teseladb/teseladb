@@ -10,10 +10,16 @@
 //! the original's `OptimizeShapeForFastReduce` folds it; a reduction of every element runs as the original's
 //! `aggall`, the others group by group in the order of the elements. An empty input gives the value of an empty set
 //! for each output element; reducing a dimension of 0 without `keepdims` is refused unless it is the only element.
+//!
+//! The groups split over the job's threads as the original splits its outputs (026 T280): each output is computed by
+//! one task, so the split leaves the bits as on one thread; the units and their cost are those of the original's fast
+//! path or `NoTransposeReduce` loop for the case ([`split_of`]). A reduction of every element stays on the calling
+//! thread, as the original's `aggall`.
 
+use teseladb_infer::exec::parallel::{TensorOpCost, degree_of_parallelism, try_parallel_for};
 use teseladb_infer::exec::{
     KernelContext, KernelDef, KernelError, KernelInfo, KernelRegistry, KernelRegistryError,
-    OpKernel,
+    OpKernel, Parallel,
 };
 use teseladb_infer::tensor::{DataType, Tensor, TensorError, TensorShape};
 
@@ -150,6 +156,64 @@ pub fn optimize_shape_for_fast_reduce(
     FastReduce { kind, shape, output_shape, axes }
 }
 
+/// Operations a unit of the fast paths and of `NoTransposeReduce1Loop` counts per byte.
+const ONE_LOOP_OPS: usize = 6;
+/// Operations a unit of `NoTransposeReduce2Loops` (ReduceLogSumExp) counts per byte.
+const TWO_LOOPS_OPS: usize = 8;
+/// Rows per thread the first axis of a fast reduction of kind RK passes before it is taken.
+const RK_ROWS_PER_THREAD: usize = 16;
+/// Elements per thread the larger run of a fast reduction of kind RK passes before it is taken.
+const RK_RUN_PER_THREAD: usize = 256;
+
+/// The original's `ParallelReduceFastCost` (`reduction_ops.h:47-51`): `rows · cols` elements of `element` bytes read,
+/// `rows` written, `ops` operations a byte.
+fn reduce_fast_cost(rows: usize, cols: usize, element: usize, ops: usize) -> TensorOpCost {
+    TensorOpCost {
+        bytes_loaded: (rows * cols * element) as f64,
+        bytes_stored: (rows * element) as f64,
+        compute_cycles: (rows * cols * element * ops) as f64,
+    }
+}
+
+/// How the original splits the outputs of a reduction of `op` over the folded shape `folded` of kind `kind`, with
+/// `reduced` elements per output of `element` bytes, over `threads` threads: the outputs of a unit and its cost.
+///
+/// ReduceSum, ReduceMean, ReduceMax and ReduceMin have the fast paths of `reduction_ops.h:304-1081`, taken under the
+/// conditions of `CommonFastReduceSwitch` (`reduction_ops.cc:798-843`): KR over the rows, RK over the columns when
+/// the rows pass 16 per thread and the larger run 256 per thread, KRK over the outer rows (a unit is one row of the
+/// last run) when there is one per thread and two at least, RKR over the middle positions under the same condition.
+/// Every other case is `NoTransposeReduce1Loop` (`NoTransposeReduce2Loops` for ReduceLogSumExp) over the outputs
+/// (`reduction_ops.cc:554-557, 626-629`).
+fn split_of(
+    op: Op,
+    (kind, folded): (FastReduceKind, &[usize]),
+    reduced: usize,
+    element: usize,
+    threads: usize,
+) -> (usize, TensorOpCost) {
+    let cost = |rows: usize, cols: usize| reduce_fast_cost(rows, cols, element, ONE_LOOP_OPS);
+    if matches!(op, Op::Sum | Op::Mean | Op::Max | Op::Min) {
+        match kind {
+            FastReduceKind::Kr => return (1, cost(1, folded[1])),
+            FastReduceKind::Rk
+                if folded[0] > threads * RK_ROWS_PER_THREAD
+                    && folded[0].max(folded[1]) > threads * RK_RUN_PER_THREAD =>
+            {
+                return (1, cost(1, folded[0]));
+            }
+            FastReduceKind::Krk if folded[0] >= threads.max(2) => {
+                return (folded[2], cost(folded[1], folded[2]));
+            }
+            FastReduceKind::Rkr if folded[1] >= threads.max(2) => {
+                return (1, cost(folded[1], folded[0] * folded[2]));
+            }
+            _ => {}
+        }
+    }
+    let ops = if op.two_passes() { TWO_LOOPS_OPS } else { ONE_LOOP_OPS };
+    (1, reduce_fast_cost(1, reduced, element, ops))
+}
+
 /// The shape of `dims`.
 fn shape_of(dims: &[usize]) -> Result<TensorShape, KernelError> {
     TensorShape::new(dims).map_err(|e| KernelError::from(TensorError::from(e)))
@@ -216,11 +280,12 @@ impl Reduce {
         Ok(self.axes.clone())
     }
 
-    fn run<V: Value>(
+    fn run<V: Value + Send + Sync>(
         &self,
         ctx: &mut KernelContext<'_>,
         input: &Tensor<'_>,
     ) -> Result<(), KernelError> {
+        let parallel = ctx.parallel();
         let dims = input.shape().dims();
         let axes = self.axes(ctx)?;
         for &a in &axes {
@@ -265,12 +330,20 @@ impl Reduce {
             }
             return Ok(());
         }
-        self.groups(x, &folded, &fast.axes, &mut out);
+        self.groups(parallel, x, (fast.kind, &folded), &fast.axes, &mut out);
         Ok(())
     }
 
-    /// Reduces each group of the folded shape `folded`, whose axes `axes` are reduced, in the order of the elements.
-    fn groups<V: Value>(&self, x: &[V], folded: &[usize], axes: &[i64], out: &mut Out<'_, V>) {
+    /// Reduces each group of the folded shape `folded` of kind `kind`, whose axes `axes` are reduced, in the order of
+    /// the elements; the groups split over the job's threads as the original splits its outputs ([`split_of`]).
+    fn groups<V: Value + Send + Sync>(
+        &self,
+        parallel: &dyn Parallel,
+        x: &[V],
+        (kind, folded): (FastReduceKind, &[usize]),
+        axes: &[i64],
+        out: &mut Out<'_, V>,
+    ) {
         let reduced: Vec<bool> = (0..folded.len()).map(|d| axes.contains(&(d as i64))).collect();
         let mut strides = vec![1usize; folded.len()];
         for d in (1..folded.len()).rev() {
@@ -291,7 +364,8 @@ impl Reduce {
             offsets
         };
         let (bases, within) = (offsets(true), offsets(false));
-        for (at, &base) in bases.iter().enumerate() {
+        let one = |at: usize| {
+            let base = bases[at];
             let mut agg = Aggregator::new(self.op, within.len(), x[base + within[0]]);
             if self.op.two_passes() {
                 for &w in &within {
@@ -301,7 +375,24 @@ impl Reduce {
             for &w in &within {
                 agg.update(x[base + w]);
             }
-            out.set(at, &agg);
+            agg
+        };
+        let element = size_of::<V>();
+        let threads = degree_of_parallelism(parallel);
+        let (unit, cost) = split_of(self.op, (kind, folded), within.len(), element, threads);
+        match out {
+            Out::Values(values) => try_parallel_for(parallel, values, unit, &cost, |units, y| {
+                for (i, y) in y.iter_mut().enumerate() {
+                    *y = one(units.start * unit + i).value();
+                }
+            }),
+            Out::Indices(indices) => {
+                try_parallel_for(parallel, indices, unit, &cost, |units, y| {
+                    for (i, y) in y.iter_mut().enumerate() {
+                        *y = one(units.start * unit + i).arg();
+                    }
+                })
+            }
         }
     }
 
