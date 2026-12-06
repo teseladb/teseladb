@@ -11,24 +11,6 @@ use crate::optimize::extended::AttentionFusion;
 
 mod graphs;
 
-const CONTRIB: &str = teseladb_names::ONNX_DOMAIN_CONTRIB;
-
-/// A shape of fixed and named sizes of an element type: a number is a fixed size, a name a named one.
-fn sym(dtype: DataType, dims: &[&str]) -> ValueType {
-    ValueType { dtype, ..symbolic(dims) }
-}
-
-/// The bytes of 64-bit integers.
-fn i64s(values: &[i64]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
-
-/// A built graph with its nodes in topological order, as the original's `Model::Load` sorts a graph file's nodes.
-fn sorted(mut b: Builder) -> Builder {
-    b.graph = crate::optimize::graph_edit::Editor::new(b.graph).into_graph();
-    b
-}
-
 fn run_attention_fusion(g: &mut Graph, w: &mut Vec<Weight<'static>>) {
     run_levels(g, w, &[&[&AttentionFusion]]);
 }

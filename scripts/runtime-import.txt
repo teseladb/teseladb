@@ -109,6 +109,8 @@ crates/teseladb-infer/src/optimize/extended/tests.rs
 crates/teseladb-infer/src/optimize/extended/tests/activation.rs
 crates/teseladb-infer/src/optimize/extended/tests/attention.rs
 crates/teseladb-infer/src/optimize/extended/tests/attention/graphs.rs
+crates/teseladb-infer/src/optimize/extended/tests/embed_layer_norm.rs
+crates/teseladb-infer/src/optimize/extended/tests/embed_layer_norm/graphs.rs
 crates/teseladb-infer/src/optimize/extended/tests/layer_norm_built.rs
 crates/teseladb-infer/src/optimize/extended/tests/scale_softmax.rs
 crates/teseladb-infer/src/optimize/extended/tests/skip_layer_norm.rs
