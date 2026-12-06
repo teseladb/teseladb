@@ -3,7 +3,9 @@
 //! The fixed tables of `tests/data/static/` were converted once by the conversion tool of the compatibility
 //! repository (`embed/tools/quantize_static.py`, with `generate.py` of the same folder): `<case>.in.safetensors` is the
 //! original table, `<case>.out.safetensors` what the tool wrote. The conversion here has to give the same bytes. The
-//! tests pin the SHA-256 of each file so that the data cannot change without the tests saying so.
+//! tests pin the SHA-256 of each file so that the data cannot change without the tests saying so. The default model's
+//! table, too large for the repository, is read from the pinned original and checked against the SHA-256 of the rows
+//! the tool wrote for it.
 
 use super::static_table::{
     ConvertError, FloatTable, StaticTable, find_table, quantize, token_weights, vocabulary_in_order,
@@ -255,6 +257,46 @@ fn the_vocabulary_keeps_the_order_of_the_original() {
     );
     let repeated = vec!["a".to_owned(), "b".to_owned(), "a".to_owned()];
     assert_eq!(vocabulary_in_order(&repeated, 3), Err(ConvertError::RepeatedToken { row: 2 }));
+}
+
+/// The repository, from the crate's folder.
+const REPOSITORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+/// The pinned list of the weights, whose files `scripts/fetch-pinned.sh` brings under `.tools/embed/`.
+const WEIGHTS_LIST: &str = "scripts/embed-weights.sha256";
+/// The SHA-256 of the table of the default model's original, by which its line of [`WEIGHTS_LIST`] is found (the
+/// origin is named only in the list, D-218).
+const DEFAULT_TABLE_SHA256: &str =
+    "8245ab78ee71dded845a82d2270fcb9e785b29dad0e1619f69d5390c47d9ba00";
+/// The dimensions the default model keeps.
+const DEFAULT_DIMENSIONS: usize = 256;
+/// What the tool wrote for the default model with `--dims 256` and the default scale: the SHA-256 of its int8 rows
+/// (105,879 × 256) and the bytes of its float32 scale. Its run printed `"saturated": 0`.
+const DEFAULT_ROWS_SHA256: &str =
+    "36c7f4344df356580a24c1bd27ecb38fc30ffbc76e30fbbbced20c8e4e908617";
+const DEFAULT_SCALE_BYTES: [u8; 4] = [0x11, 0x2c, 0x52, 0x3f];
+const DEFAULT_ROWS: usize = 105_879;
+
+#[test]
+fn the_default_model_converts_to_the_bytes_of_the_tool() {
+    let list = std::fs::read_to_string(format!("{REPOSITORY}/{WEIGHTS_LIST}")).expect("the list");
+    let relative = list
+        .lines()
+        .find_map(|line| line.strip_prefix(DEFAULT_TABLE_SHA256))
+        .map(str::trim)
+        .expect("the default model's table in the list");
+    let path = format!("{REPOSITORY}/.tools/embed/{relative}");
+    let original = std::fs::read(&path).unwrap_or_else(|e| {
+        panic!("cannot open {path} ({e}); fetch it with scripts/fetch-pinned.sh {WEIGHTS_LIST}")
+    });
+    let file = SafeTensors::parse(&original).expect("the original parses");
+    let table = FloatTable::from_safetensor(find_table(&file, None).expect("a table"))
+        .expect("a float table");
+    let ours = quantize(&table, DEFAULT_DIMENSIONS, None).expect("the conversion");
+    assert_eq!((ours.vocabulary_rows(), ours.dimensions()), (DEFAULT_ROWS, DEFAULT_DIMENSIONS));
+    let bytes: Vec<u8> = ours.rows().iter().map(|&v| v.to_le_bytes()[0]).collect();
+    assert_eq!(hex(&teseladb_hash::sha256(&bytes)), DEFAULT_ROWS_SHA256, "the rows");
+    assert_eq!(ours.scale().to_le_bytes(), DEFAULT_SCALE_BYTES, "the scale");
+    assert_eq!(ours.saturated(), 0);
 }
 
 /// A safetensors file with one tensor, as the format lays it out.
