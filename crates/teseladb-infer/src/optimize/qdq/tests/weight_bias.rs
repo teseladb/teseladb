@@ -1,0 +1,127 @@
+// Origin: 2dc093b5759da5d6a32aa398cb12e8ada8c855c29f2e51a76c2e12adb147fb86
+//! The original's tests of `WeightBiasQuantization` that run the transformer alone. Its cases that run level 2 and
+//! check a QLinearConv or a QGemm need the selectors of level 2 (`qdq_selector_action.rs`), and its two ConvTranspose
+//! cases count the nodes the folding of constants leaves, which runs with the pipeline (T295).
+
+use super::{CONTRIB, QdqBuilder, count, count_in, run};
+use crate::model::{AttrValue, Graph};
+use crate::optimize::node_unit::{DQ_OP_NAME, Q_OP_NAME};
+use crate::optimize::qdq::{EnsureUniqueDqForNodeUnit, WeightBiasQuantization};
+use crate::tensor::DataType;
+
+const U8: DataType = DataType::U8;
+
+/// `n` values from `lo` to `hi`, in place of the original's random values of that range.
+fn sweep(n: usize, lo: f64, hi: f64) -> Vec<f64> {
+    let last = (n.max(2) - 1) as f64;
+    (0..n).map(|i| lo + (hi - lo) * i as f64 / last).collect()
+}
+
+/// The transformer alone, as the original's tester registers it, after the unique DQ nodes its session ensures.
+fn transform(t: QdqBuilder) -> Graph {
+    let (mut g, mut w) = t.build();
+    run(&[&EnsureUniqueDqForNodeUnit], &mut g, &mut w);
+    run(&[&WeightBiasQuantization], &mut g, &mut w);
+    g
+}
+
+fn q_and_dq(g: &Graph) -> (usize, usize) {
+    (
+        count(g, Q_OP_NAME) + count_in(g, CONTRIB, Q_OP_NAME),
+        count(g, DQ_OP_NAME) + count_in(g, CONTRIB, DQ_OP_NAME),
+    )
+}
+
+fn conv_attributes(
+    t: &mut QdqBuilder,
+    conv: usize,
+    kernel: i64,
+    stride: i64,
+    group: i64,
+    pad: i64,
+) {
+    t.attribute(conv, "dilations", AttrValue::Ints(vec![1, 1]));
+    t.attribute(conv, "kernel_shape", AttrValue::Ints(vec![kernel, kernel]));
+    t.attribute(conv, "strides", AttrValue::Ints(vec![stride, stride]));
+    t.attribute(conv, "group", AttrValue::Int(group));
+    t.attribute(conv, "pads", AttrValue::Ints(vec![pad; 4]));
+}
+
+#[test]
+fn weight_bias_quantization_conv_with_relu() {
+    for contrib in [false, true] {
+        let mut t = QdqBuilder::new(20, contrib);
+        let input = t.input(DataType::F32, &[1, 1, 4, 4]);
+        let weight = t.initializer(DataType::F32, &[2, 1, 3, 3], &sweep(18, -1.0, 1.0));
+        let input_q = t.intermediate();
+        let input_dq = t.intermediate();
+        let conv_out = t.intermediate();
+        let relu_out = t.intermediate();
+        let relu_q = t.intermediate();
+        let relu_dq = t.output();
+        t.q(&input, 0.18, Some((U8, 127.0)), &input_q);
+        t.dq(&input_q, 0.18, Some((U8, 127.0)), &input_dq);
+        let conv = t.node("Conv", &[&input_dq, &weight], &[&conv_out]);
+        conv_attributes(&mut t, conv, 3, 1, 1, 0);
+        t.node("Relu", &[&conv_out], &[&relu_out]);
+        t.q(&relu_out, 0.69, Some((U8, 127.0)), &relu_q);
+        t.dq(&relu_q, 0.69, Some((U8, 127.0)), &relu_dq);
+        let g = transform(t);
+        // The weight is quantized: one more Q and DQ pair.
+        assert_eq!(q_and_dq(&g), (2 + 1, 2 + 1), "{contrib}");
+        assert_eq!(count(&g, "Conv"), 1);
+        assert_eq!(count(&g, "Relu"), 1);
+    }
+}
+
+#[test]
+fn weight_bias_quantization_skip_if_output_not_quantized() {
+    for add_final_reshape in [false, true] {
+        let mut t = QdqBuilder::new(21, false);
+        let input = t.input(U8, &[1, 24, 67, 67]);
+        let weight = t.initializer(DataType::F32, &[24, 1, 5, 5], &sweep(600, -0.1, 0.1));
+        let bias = t.initializer(DataType::F32, &[24], &sweep(24, -0.1, 0.1));
+        let input_dq = t.intermediate();
+        let conv_out = if add_final_reshape { t.intermediate() } else { t.output() };
+        t.dq(&input, 0.014, Some((U8, 127.0)), &input_dq);
+        let conv = t.node("Conv", &[&input_dq, &weight, &bias], &[&conv_out]);
+        conv_attributes(&mut t, conv, 5, 2, 24, 0);
+        if add_final_reshape {
+            let output = t.output();
+            let shape = t.initializer(DataType::I64, &[2], &[1.0, -1.0]);
+            t.node("Reshape", &[&conv_out, &shape], &[&output]);
+        }
+        let g = transform(t);
+        // The graph keeps its nodes.
+        assert_eq!(count(&g, DQ_OP_NAME), 1);
+        assert_eq!(count(&g, "Conv"), 1);
+        assert_eq!(count(&g, Q_OP_NAME), 0);
+        assert_eq!(count(&g, "Reshape"), usize::from(add_final_reshape));
+    }
+}
+
+#[test]
+fn weight_bias_quantization_gemm_handle_negative_dq_axis() {
+    for contrib in [false, true] {
+        let mut t = QdqBuilder::new(20, contrib);
+        let input = t.input(U8, &[2, 16]);
+        let weight = t.initializer(U8, &[16, 16], &sweep(256, 0.0, 255.0));
+        let bias = t.initializer(DataType::F32, &[16], &sweep(16, -0.1, 0.1));
+        let input_dq = t.intermediate();
+        let weight_dq = t.intermediate();
+        let gemm_out = t.intermediate();
+        let output = t.output();
+        t.dq(&input, 0.001, Some((U8, 0.0)), &input_dq);
+        // A weight quantized per channel, with a negative axis.
+        let scales = t.initializer(DataType::F32, &[16], &[f64::from(0.05f32); 16]);
+        let zps = t.initializer(U8, &[16], &[0.0; 16]);
+        let domain = if contrib { CONTRIB } else { "" };
+        let dq = t.node_in(domain, DQ_OP_NAME, &[&weight, &scales, &zps], &[&weight_dq]);
+        t.attribute(dq, "axis", AttrValue::Int(-1));
+        t.node("Gemm", &[&input_dq, &weight_dq, &bias], &[&gemm_out]);
+        t.q(&gemm_out, 0.144, Some((U8, 69.0)), &output);
+        let g = transform(t);
+        // The bias gets a DQ node.
+        assert_eq!(q_and_dq(&g), (1, 2 + 1), "{contrib}");
+    }
+}

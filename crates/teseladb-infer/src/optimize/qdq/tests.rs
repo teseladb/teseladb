@@ -14,11 +14,12 @@ mod final_cleanup;
 mod matmul_fusion;
 mod propagation;
 mod quant_fusion;
+mod weight_bias;
 mod where_dummy_dq;
 
 use super::{
     ClipQuantFusion, DoubleQdqPairsRemover, EnsureUniqueDqForNodeUnit, QdqFinalCleanup,
-    QdqPropagationTransformer, ReluQuantFusion, WhereDummyDq,
+    QdqPropagationTransformer, ReluQuantFusion, WeightBiasQuantization, WhereDummyDq,
 };
 use crate::model::check::{GraphLimits, check_model};
 use crate::model::{AttrValue, Graph, Model, Opset, Weight};
@@ -360,6 +361,7 @@ pub(super) fn level1(
     let double = DoubleQdqPairsRemover;
     let where_dummy = WhereDummyDq;
     let propagation = QdqPropagationTransformer;
+    let weight_bias = WeightBiasQuantization;
     if !options.disable_quant_qdq {
         run(&[&unique], graph, weights);
     }
@@ -367,7 +369,8 @@ pub(super) fn level1(
     if !options.disable_quant_qdq {
         transformers.extend([
             &propagation as &dyn GraphTransformer,
-            &unique as &dyn GraphTransformer,
+            &weight_bias,
+            &unique,
             &where_dummy,
         ]);
     }

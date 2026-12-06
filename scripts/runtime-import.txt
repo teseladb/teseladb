@@ -105,7 +105,9 @@ crates/teseladb-infer/src/optimize/qdq/tests/final_cleanup.rs
 crates/teseladb-infer/src/optimize/qdq/tests/matmul_fusion.rs
 crates/teseladb-infer/src/optimize/qdq/tests/propagation.rs
 crates/teseladb-infer/src/optimize/qdq/tests/quant_fusion.rs
+crates/teseladb-infer/src/optimize/qdq/tests/weight_bias.rs
 crates/teseladb-infer/src/optimize/qdq/tests/where_dummy_dq.rs
+crates/teseladb-infer/src/optimize/qdq/weight_bias.rs
 crates/teseladb-infer/src/optimize/qdq/where_dummy_dq.rs
 crates/teseladb-infer/src/optimize/rule.rs
 crates/teseladb-infer/src/optimize/selector_action.rs
