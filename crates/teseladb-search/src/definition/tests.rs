@@ -558,6 +558,8 @@ const MODEL_MAX_TOKENS: usize = 512;
 
 #[path = "chunking_tests.rs"]
 mod chunking;
+#[path = "sparse_tests.rs"]
+mod sparse;
 
 fn catalog_model(
     name: &str,
