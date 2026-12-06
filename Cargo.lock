@@ -737,6 +737,9 @@ name = "teseladb-upgrade"
 version = "0.1.0"
 dependencies = [
  "teseladb-bson",
+ "teseladb-embed",
+ "teseladb-infer",
+ "teseladb-infer-ops",
 ]
 
 [[package]]
