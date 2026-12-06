@@ -1,12 +1,32 @@
-//! The preparation of a loaded model (026 FR-121).
+// Origin: fe38c97116f1f2c6d9868649a094b029ded299dbf2aa423eaf6c4cb791cb189c
+// Origin: 0a8fa381af0f1c084f75dda21de84cf1c090223544405a076d73cc3fae8aa540
+// Origin: 6777965c1ad793a325a28b4ff8c0d8a7ca35810febf6297ac90cac6ce64cf510
+// Origin: e4587ed803090c8715bfe23d78b806430fb1ad04301807348f7cf9f3a0a59265
+//! The preparation of a loaded model (026 FR-081, FR-121, `contracts/graph-runtime.md`, «Carga y preparación en el
+//! nodo»), from the original's session state and its utilities: what the node does once per process with a model the
+//! load check passed, in the pool of blocking calls, before it announces the model.
+//!
+//! 1. The adjustment to the CPU ([`super::cpu_adjust`]): on x86_64 where the 8-bit products saturate, their `i8`
+//!    weights turn into `u8`.
+//! 2. The kernels: each node of the graph and of its subgraphs gets the kernel the registry has for it, built for the
+//!    math kernels of the CPU ([`crate::exec::kernel::KernelInfo::cpu`]). A node without one refuses the model.
+//! 3. The packing ([`super::prepack`]): each kernel keeps the constant weights it reads in the layout of its math
+//!    kernel, once, and a weight every reader packed is released.
+//! 4. The memory: the constants still read, those of the file and the copies, plus what the kernels keep. A model
+//!    that takes more than the bound its descriptor declares is refused.
+//!
+//! The order of execution and the plan of memory of each run are not part of it (T274). The prepared model
+//! ([`PreparedModel`]) has no interior mutability: every inference thread reads it through shared references, and a
+//! kernel computes through `&self`.
 
 use std::fmt;
 
-use super::cpu_adjust::CpuTarget;
+use super::cpu_adjust::{CpuTarget, turn_i8_weights_into_u8};
+use super::prepack::{Constants, GraphKernels, PackFailure, PackPass, constant_of};
 use crate::exec::kernel::{KernelError, OpKernel};
 use crate::exec::registry::{KernelLookupError, KernelRegistry};
 use crate::model::{Graph, Model, Weight};
-use crate::tensor::{Tensor, TensorError};
+use crate::tensor::{JobMemory, Tensor, TensorError};
 
 /// Why a model cannot be prepared.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,18 +67,95 @@ pub enum PrepareError {
 
 impl fmt::Display for PrepareError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            PrepareError::Kernel(e) => write!(f, "{e}"),
+            PrepareError::Create { node, error } => write!(f, "node '{node}': {error}"),
+            PrepareError::PrePack { node, input, error } => {
+                write!(f, "node '{node}': the weight of input {input} cannot be packed: {error}")
+            }
+            PrepareError::Weight { index, error } => {
+                write!(f, "tensor {index} of the table: {error}")
+            }
+            PrepareError::OverBound { bound, needed } => write!(
+                f,
+                "the prepared model takes {needed} bytes and its descriptor bounds it to {bound}"
+            ),
+        }
     }
 }
 
 impl std::error::Error for PrepareError {}
 
-/// A model prepared for the CPU of the node.
+impl From<PackFailure> for PrepareError {
+    fn from(f: PackFailure) -> PrepareError {
+        PrepareError::PrePack { node: f.node, input: f.input, error: f.error }
+    }
+}
+
+/// The kernels of a prepared graph and of the subgraphs of its nodes.
+pub struct PreparedGraph {
+    kernels: GraphKernels,
+}
+
+impl PreparedGraph {
+    /// The kernel of node `index`.
+    #[must_use]
+    pub fn kernel(&self, index: usize) -> Option<&dyn OpKernel> {
+        self.kernels.kernels.get(index).map(AsRef::as_ref)
+    }
+
+    /// The prepared subgraphs of node `index`, in the order of its attributes.
+    pub fn subgraphs(&self, index: usize) -> impl Iterator<Item = PreparedGraphRef<'_>> {
+        self.kernels
+            .subgraphs
+            .get(index)
+            .into_iter()
+            .flatten()
+            .map(|kernels| PreparedGraphRef { kernels })
+    }
+}
+
+/// A prepared subgraph.
+#[derive(Clone, Copy)]
+pub struct PreparedGraphRef<'a> {
+    kernels: &'a GraphKernels,
+}
+
+impl fmt::Debug for PreparedGraphRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedGraphRef").field("kernels", &self.kernels.count()).finish()
+    }
+}
+
+impl<'a> PreparedGraphRef<'a> {
+    /// The kernel of node `index`.
+    #[must_use]
+    pub fn kernel(&self, index: usize) -> Option<&'a dyn OpKernel> {
+        self.kernels.kernels.get(index).map(AsRef::as_ref)
+    }
+
+    /// The prepared subgraphs of node `index`, in the order of its attributes.
+    pub fn subgraphs(&self, index: usize) -> impl Iterator<Item = PreparedGraphRef<'a>> {
+        self.kernels
+            .subgraphs
+            .get(index)
+            .into_iter()
+            .flatten()
+            .map(|kernels| PreparedGraphRef { kernels })
+    }
+}
+
+/// A model prepared for the CPU of the node: its graph after the adjustment to the CPU, a kernel per node with the
+/// weights it packed, and the constants still read. It borrows the pages of the model file (`'w`), which the node
+/// keeps in memory while the model is loaded.
 pub struct PreparedModel<'w> {
     model: Model,
     cpu: CpuTarget,
-    kernels: Vec<Box<dyn OpKernel>>,
+    graph: PreparedGraph,
     constants: Vec<Option<Tensor<'w>>>,
+    prepacks: usize,
+    released: Vec<u32>,
+    memory: usize,
 }
 
 impl fmt::Debug for PreparedModel<'_> {
@@ -66,13 +163,20 @@ impl fmt::Debug for PreparedModel<'_> {
         f.debug_struct("PreparedModel")
             .field("graph", &self.model.graph.name)
             .field("cpu", &self.cpu)
-            .field("kernels", &self.kernels.len())
+            .field("kernels", &self.graph.kernels.count())
+            .field("memory", &self.memory)
             .finish_non_exhaustive()
     }
 }
 
 impl<'w> PreparedModel<'w> {
-    /// The graph, after the adjustments to the CPU.
+    /// The model, after the adjustment to the CPU.
+    #[must_use]
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    /// The main graph, after the adjustment to the CPU.
     #[must_use]
     pub fn graph(&self) -> &Graph {
         &self.model.graph
@@ -84,55 +188,128 @@ impl<'w> PreparedModel<'w> {
         self.cpu
     }
 
+    /// The kernels of the main graph and of its subgraphs.
+    #[must_use]
+    pub fn prepared_graph(&self) -> &PreparedGraph {
+        &self.graph
+    }
+
     /// The kernel of node `index` of the main graph.
     #[must_use]
     pub fn kernel(&self, index: usize) -> Option<&dyn OpKernel> {
-        self.kernels.get(index).map(AsRef::as_ref)
+        self.graph.kernel(index)
     }
 
-    /// Number of kernels.
+    /// Number of kernels, one per node of the graph and of its subgraphs.
     #[must_use]
     pub fn kernel_count(&self) -> usize {
-        self.kernels.len()
+        self.graph.kernels.count()
     }
 
-    /// The constant of value `value` of the main graph, while a kernel reads it.
+    /// The constant that value `value` of the main graph reads, while a kernel still reads it; `None` for a value
+    /// that is not a weight and for a weight every reader packed.
     #[must_use]
     pub fn constant(&self, value: u32) -> Option<&Tensor<'w>> {
-        self.constants.get(value as usize)?.as_ref()
+        let tensor = constant_of(&[&self.model.graph], value)?;
+        self.constant_at(tensor)
     }
 
-    /// Number of weights packed.
+    /// The constant of index `tensor` of the table, while a kernel still reads it.
+    #[must_use]
+    pub fn constant_at(&self, tensor: u32) -> Option<&Tensor<'w>> {
+        self.constants.get(tensor as usize)?.as_ref()
+    }
+
+    /// Number of weights a kernel packed, one per kernel and input.
     #[must_use]
     pub fn prepack_count(&self) -> usize {
-        0
+        self.prepacks
     }
 
-    /// The tensors of the table no kernel reads any more.
+    /// The tensors of the table of the model file that no kernel reads, by index: the node may let their pages go.
     #[must_use]
     pub fn released_weights(&self) -> &[u32] {
-        &[]
+        &self.released
     }
 
-    /// The memory the prepared model takes.
+    /// The bytes the prepared model takes: the constants still read and what the kernels keep (FR-121).
     #[must_use]
     pub fn memory_bytes(&self) -> usize {
-        0
+        self.memory
     }
 }
 
-/// Prepares `model` for `cpu`.
+/// Builds the kernel of each node of `graph` and of its subgraphs for `cpu`.
+pub(crate) fn build_kernels(
+    graph: &Graph,
+    registry: &KernelRegistry,
+    cpu: CpuTarget,
+) -> Result<GraphKernels, PrepareError> {
+    let mut kernels = Vec::with_capacity(graph.nodes.len());
+    let mut subgraphs = Vec::with_capacity(graph.nodes.len());
+    for node in &graph.nodes {
+        let info = registry.find(graph, node).map_err(PrepareError::Kernel)?;
+        let kernel = info
+            .create_for(node, graph, cpu)
+            .map_err(|error| PrepareError::Create { node: node.label().to_string(), error })?;
+        kernels.push(kernel);
+        let subs = node
+            .subgraphs()
+            .map(|sub| build_kernels(sub, registry, cpu))
+            .collect::<Result<Vec<_>, _>>()?;
+        subgraphs.push(subs);
+    }
+    Ok(GraphKernels { kernels, subgraphs })
+}
+
+/// The constants of `model` once adjusted to `cpu` (every candidate weight converted when `every_candidate`), with
+/// their uses.
+pub(crate) fn adjusted_constants<'w>(
+    model: &mut Model,
+    weights: &'w [Weight<'w>],
+    cpu: CpuTarget,
+    every_candidate: bool,
+) -> Result<Constants<'w>, PrepareError> {
+    let weight_error = |(index, error)| PrepareError::Weight { index, error };
+    // The copies are as large as the weights of the file they replace, which the load check bounded; the bound of the
+    // model is checked on the whole once the kernels packed.
+    let mut memory = JobMemory::new(usize::MAX);
+    let added =
+        turn_i8_weights_into_u8(&mut model.graph, weights, cpu, every_candidate, &mut memory)
+            .map_err(weight_error)?;
+    Constants::new(weights, added, &model.graph, memory).map_err(weight_error)
+}
+
+/// Prepares `model`, which the load check passed with its table of tensors `weights`, for the math kernels of `cpu`
+/// with the kernels of `registry`, and checks that it takes no more than `bound` bytes.
 ///
 /// # Errors
 ///
-/// [`PrepareError`].
+/// [`PrepareError::Kernel`] for a node without a kernel, [`PrepareError::Create`] and [`PrepareError::PrePack`] for a
+/// node or a weight its kernel refuses, [`PrepareError::Weight`] for a weight that cannot be held, and
+/// [`PrepareError::OverBound`] for a model over its bound.
 pub fn prepare<'w>(
-    model: Model,
+    mut model: Model,
     weights: &'w [Weight<'w>],
     registry: &KernelRegistry,
     cpu: CpuTarget,
     bound: usize,
 ) -> Result<PreparedModel<'w>, PrepareError> {
-    let _ = (weights, registry, bound);
-    Ok(PreparedModel { model, cpu, kernels: Vec::new(), constants: Vec::new() })
+    let mut constants = adjusted_constants(&mut model, weights, cpu, false)?;
+    let mut kernels = build_kernels(&model.graph, registry, cpu)?;
+    constants.pack(&mut Vec::new(), &model.graph, &mut kernels, PackPass::Pack)?;
+    let needed = constants.kept_bytes().saturating_add(kernels.packed_bytes());
+    if needed > bound {
+        return Err(PrepareError::OverBound { bound, needed });
+    }
+    let (constants, prepacks, released) = constants.into_tensors();
+    Ok(PreparedModel {
+        model,
+        cpu,
+        graph: PreparedGraph { kernels },
+        constants,
+        prepacks,
+        released,
+        memory: needed,
+    })
 }

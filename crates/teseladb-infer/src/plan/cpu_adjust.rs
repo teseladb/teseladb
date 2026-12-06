@@ -27,8 +27,248 @@
 //! A weight converts when it is a constant of `i8` and its zero point, if
 //! the node has one, is too; and only when one of its values is outside `[-64, 64]`, since a weight of seven bits
 //! cannot make a sum saturate. Each byte gets its top bit flipped, which adds 128; the zero point too, or one of 128
-//! when the node had none. `DynamicQuantizeLSTM`, which the original converts with its two weights, is not in the set of
+//! when the node had none. Only a weight of the node's own graph converts, as in the original, which looks the weight up
+//! in that graph. `DynamicQuantizeLSTM`, which the original converts with its two weights, is not in the set of
 //! operators of the executor.
+
+use std::collections::BTreeMap;
+
+use crate::model::{AttrValue, Graph, Initializer, Node, Value, ValueType, Weight};
+use crate::onnx::normalize_domain;
+use crate::schema::resolve;
+use crate::tensor::{DataType, JobMemory, SymbolicShape, Tensor, TensorError, TensorShape};
+
+/// An 8-bit product whose sums saturate: its operator, the versions of its schema, and the inputs of its weight and of
+/// the weight's zero point.
+struct S8OverflowOp {
+    op: &'static str,
+    domain: &'static str,
+    versions: &'static [i64],
+    weight: usize,
+    zero_point: usize,
+}
+
+const STANDARD: &str = teseladb_names::ONNX_DOMAIN_DEFAULT;
+const CONTRIB: &str = teseladb_names::ONNX_DOMAIN_CONTRIB;
+
+/// The original's table of the operators whose weight turns into `u8`.
+const S8_OVERFLOW_OPS: [S8OverflowOp; 8] = [
+    S8OverflowOp { op: "QAttention", domain: CONTRIB, versions: &[1], weight: 1, zero_point: 7 },
+    S8OverflowOp {
+        op: "MatMulIntegerToFloat",
+        domain: CONTRIB,
+        versions: &[1],
+        weight: 1,
+        zero_point: 5,
+    },
+    S8OverflowOp {
+        op: "DynamicQuantizeMatMul",
+        domain: CONTRIB,
+        versions: &[1],
+        weight: 1,
+        zero_point: 3,
+    },
+    S8OverflowOp { op: "QGemm", domain: CONTRIB, versions: &[1], weight: 3, zero_point: 5 },
+    S8OverflowOp {
+        op: "MatMulInteger",
+        domain: STANDARD,
+        versions: &[10],
+        weight: 1,
+        zero_point: 3,
+    },
+    S8OverflowOp {
+        op: "QLinearMatMul",
+        domain: STANDARD,
+        versions: &[10],
+        weight: 3,
+        zero_point: 5,
+    },
+    S8OverflowOp { op: "QLinearConv", domain: STANDARD, versions: &[10], weight: 3, zero_point: 5 },
+    S8OverflowOp {
+        op: "DequantizeLinear",
+        domain: CONTRIB,
+        versions: &[10, 13],
+        weight: 0,
+        zero_point: 2,
+    },
+];
+
+/// The largest magnitude of a weight value that no sum of two products saturates on.
+const SEVEN_BITS: i8 = 64;
+/// What flipping the top bit of a byte adds to it, and the zero point of a weight that had none.
+const SIGN_FLIP: u8 = 0x80;
+/// The suffix the original gives the name of a converted weight.
+const U8_SUFFIX: &str = "_s8_2_u8";
+
+/// The entry of [`S8_OVERFLOW_OPS`] of a node, if it has one.
+fn overflow_op(node: &Node) -> Option<&'static S8OverflowOp> {
+    let entry = S8_OVERFLOW_OPS.iter().find(|o| {
+        o.op == node.op_type && normalize_domain(o.domain) == normalize_domain(&node.domain)
+    })?;
+    let since = resolve(node).ok()?.schema.since_version;
+    entry.versions.contains(&since).then_some(entry)
+}
+
+/// Turns into `u8` the constant `i8` weights of the 8-bit products of `graph` and its subgraphs, with their zero
+/// points: those of the products that saturate on `cpu`, or every one that may (`every_candidate`, for the bound of
+/// the memory, whatever the CPU and the values). The copies come back in the order of their index in the table, which
+/// goes on after the `weights` of the file; the nodes read them in place of the weights of the file.
+///
+/// # Errors
+///
+/// The index of a weight that cannot be copied and why.
+pub(crate) fn turn_i8_weights_into_u8(
+    graph: &mut Graph,
+    weights: &[Weight<'_>],
+    cpu: CpuTarget,
+    every_candidate: bool,
+    memory: &mut JobMemory,
+) -> Result<Vec<Tensor<'static>>, (u32, TensorError)> {
+    if !every_candidate && !cpu.converts_i8_weights() {
+        return Ok(Vec::new());
+    }
+    let mut converter = Converter { weights, every_candidate, added: Vec::new(), memory };
+    converter.graph(graph)?;
+    Ok(converter.added)
+}
+
+struct Converter<'a, 'w> {
+    weights: &'a [Weight<'w>],
+    every_candidate: bool,
+    added: Vec<Tensor<'static>>,
+    memory: &'a mut JobMemory,
+}
+
+type ConvertResult<T> = Result<T, (u32, TensorError)>;
+
+impl Converter<'_, '_> {
+    /// The nodes of `graph` in order, the subgraphs of each before it, as the original recurses.
+    fn graph(&mut self, graph: &mut Graph) -> ConvertResult<()> {
+        // The weight of the file each converted one replaces, and the value of its copy in this graph.
+        let mut copies = BTreeMap::new();
+        for index in 0..graph.nodes.len() {
+            for attr in &mut graph.nodes[index].attributes {
+                match &mut attr.value {
+                    AttrValue::Graph(sub) => self.graph(sub)?,
+                    AttrValue::Graphs(subs) => {
+                        for sub in subs {
+                            self.graph(sub)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(op) = overflow_op(&graph.nodes[index]) {
+                self.node(graph, index, op, &mut copies)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The tensor of the file of the `i8` weight that `value` of `graph` is, if it is one.
+    fn file_i8(&self, graph: &Graph, value: u32) -> Option<u32> {
+        let init = graph.initializers.iter().find(|i| i.value == value)?;
+        let weight = self.weights.get(init.tensor as usize)?;
+        (weight.dtype == DataType::I8).then_some(init.tensor)
+    }
+
+    fn node(
+        &mut self,
+        graph: &mut Graph,
+        index: usize,
+        op: &S8OverflowOp,
+        copies: &mut BTreeMap<u32, u32>,
+    ) -> ConvertResult<()> {
+        let node = &graph.nodes[index];
+        let Some(weight_value) = node.inputs.get(op.weight).copied().flatten() else {
+            return Ok(());
+        };
+        let Some(weight) = self.file_i8(graph, weight_value) else { return Ok(()) };
+        let zero_point = match node.inputs.get(op.zero_point).copied().flatten() {
+            None => None,
+            Some(v) => match self.file_i8(graph, v) {
+                Some(t) => Some((v, t)),
+                None => return Ok(()),
+            },
+        };
+        let saturates = self.weights[weight as usize]
+            .data
+            .iter()
+            .any(|&b| !(-SEVEN_BITS..=SEVEN_BITS).contains(&i8::from_le_bytes([b])));
+        if !self.every_candidate && !saturates {
+            return Ok(());
+        }
+        let label = node.label().to_string();
+        let new_weight = self.copy(graph, weight_value, weight, copies)?;
+        let new_zero_point = match zero_point {
+            Some((value, tensor)) => self.copy(graph, value, tensor, copies)?,
+            None => self.zero_point_128(graph, &label)?,
+        };
+        let node = &mut graph.nodes[index];
+        set_input(node, op.weight, new_weight);
+        set_input(node, op.zero_point, new_zero_point);
+        Ok(())
+    }
+
+    /// The value of the `u8` copy of weight `tensor` (value `value` of `graph`), made the first time.
+    fn copy(
+        &mut self,
+        graph: &mut Graph,
+        value: u32,
+        tensor: u32,
+        copies: &mut BTreeMap<u32, u32>,
+    ) -> ConvertResult<u32> {
+        if let Some(&copy) = copies.get(&tensor) {
+            return Ok(copy);
+        }
+        let weight = &self.weights[tensor as usize];
+        let bytes: Vec<u8> = weight.data.iter().map(|&b| b ^ SIGN_FLIP).collect();
+        let shape = graph.value(value).and_then(|v| v.ty.as_ref()).and_then(|t| t.shape.clone());
+        let name = format!("{}{U8_SUFFIX}", weight.name);
+        let dims = weight.dims.clone();
+        let copy = self.add(graph, name, &dims, shape, bytes).map_err(|e| (tensor, e))?;
+        copies.insert(tensor, copy);
+        Ok(copy)
+    }
+
+    /// The value of a zero point of 128 for the weight of node `label`, which had none.
+    fn zero_point_128(&mut self, graph: &mut Graph, label: &str) -> ConvertResult<u32> {
+        let name = format!("{label}_weight_zp{U8_SUFFIX}");
+        let shape = SymbolicShape::new(Vec::new()).ok();
+        let index = self.next_index();
+        self.add(graph, name, &[], shape, vec![SIGN_FLIP]).map_err(|e| (index, e))
+    }
+
+    fn next_index(&self) -> u32 {
+        u32::try_from(self.weights.len() + self.added.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Adds a weight of `u8` to the table and a value that reads it to `graph`.
+    fn add(
+        &mut self,
+        graph: &mut Graph,
+        name: String,
+        dims: &[usize],
+        shape: Option<SymbolicShape>,
+        bytes: Vec<u8>,
+    ) -> Result<u32, TensorError> {
+        let tensor = Tensor::from_vec(TensorShape::new(dims)?, bytes, self.memory)?;
+        let index = self.next_index();
+        self.added.push(tensor);
+        let value = u32::try_from(graph.values.len()).map_err(|_| TensorError::Overflow)?;
+        graph.values.push(Value { name, ty: Some(ValueType { dtype: DataType::U8, shape }) });
+        graph.initializers.push(Initializer { value, tensor: index });
+        Ok(value)
+    }
+}
+
+/// Input `index` of `node` reads `value`; missing optional inputs before it stay missing.
+fn set_input(node: &mut Node, index: usize, value: u32) {
+    if node.inputs.len() <= index {
+        node.inputs.resize(index + 1, None);
+    }
+    node.inputs[index] = Some(value);
+}
 
 /// The math kernels of the CPU a model is prepared for, by the names the math crate gives them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

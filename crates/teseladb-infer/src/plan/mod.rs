@@ -8,6 +8,7 @@
 
 pub mod cpu_adjust;
 pub mod memory_bound;
+mod prepack;
 pub mod prepare;
 pub mod validate;
 

@@ -8,8 +8,6 @@
 //! panels whose width depends on the float kernel of the CPU (16 columns for the widest, 8 for the others), a product
 //! of 8-bit integers that packs its weight as 32-bit values, and an addition that packs nothing.
 
-use std::thread;
-
 use super::cpu_adjust::CpuTarget;
 use super::memory_bound::memory_bound;
 use super::prepare::{PrepareError, PreparedModel, prepare};
@@ -424,8 +422,10 @@ fn reference_product(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<
 fn weight_f32(weights: &[Weight<'_>], tensor: u32) -> Vec<f32> {
     weights[tensor as usize]
         .data
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect()
 }
 
@@ -515,6 +515,18 @@ fn a_weight_within_seven_bits_stays_i8() {
     assert_eq!(dtype, Some(DataType::I8), "no sum of two products saturates");
 }
 
+/// Threads that run a prepared model at once.
+const THREADS: usize = 4;
+
+/// Runs `f` on `threads` threads at once and gives what each returned. Test code: the crate starts no thread.
+#[cfg(test)]
+fn on_threads<T: Send>(threads: usize, f: impl Fn() -> T + Sync) -> Vec<T> {
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads).map(|_| s.spawn(&f)).collect();
+        handles.into_iter().map(|h| h.join().expect("the thread ends")).collect()
+    })
+}
+
 #[test]
 fn a_prepared_model_is_shared_by_threads_and_does_not_change() {
     fn shared<T: Send + Sync>(_: &T) {}
@@ -523,12 +535,8 @@ fn a_prepared_model_is_shared_by_threads_and_does_not_change() {
     shared(&p);
     let memory = p.memory_bytes();
     let first = run(&p, MATMUL_NODE).to_vec::<f32>().expect("f32");
-    let results: Vec<Vec<f32>> = thread::scope(|s| {
-        let handles: Vec<_> = (0..4)
-            .map(|_| s.spawn(|| run(&p, MATMUL_NODE).to_vec::<f32>().expect("f32")))
-            .collect();
-        handles.into_iter().map(|h| h.join().expect("the thread ends")).collect()
-    });
+    let results = on_threads(THREADS, || run(&p, MATMUL_NODE).to_vec::<f32>().expect("f32"));
+    assert_eq!(results.len(), THREADS);
     assert!(results.iter().all(|r| *r == first), "every thread computes the same");
     assert_eq!(p.memory_bytes(), memory, "running the model does not change it");
     assert_eq!(p.prepack_count(), 3, "nothing is packed again");
